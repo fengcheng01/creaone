@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { createKeychain } from '../electron/keychain.ts';
+import { Store } from '../src/storage/db.ts';
+import { McpManager } from '../src/tools/mcp-manager.ts';
+import { fakeMcp } from './fixtures/fake-mcp.mjs';
+
+test('MCP stdio 参数中的凭证从工具调用参数和结果中脱敏', { timeout: 12_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-mcp-'));
+  const store = new Store(home);
+  const host = createKeychain();
+  const manager = new McpManager(store, host);
+  t.after(async () => {
+    await manager.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const record = join(home, 'calls.txt');
+  const args = [fileURLToPath(new URL('./fixtures/fake-mcp.mjs', import.meta.url)), record,
+    '--header', 'Authorization: Bearer stdio-header-token',
+    '--header=Authorization: Bearer stdio-inline-header-token',
+    '--header', 'X-Api-Key: stdio-custom-header-token',
+    '--auth', 'stdio-auth-token', '--bearer=stdio-bearer-token',
+    'prefix AUTHORIZATION: Basic stdio-basic-token', 'prefix bEaReR stdio-standalone-token'];
+  const saved = store.saveMcpServer({ name: '模拟 MCP', transport: 'stdio', command: process.execPath, args }, host);
+  const [tool] = await manager.tools(AbortSignal.timeout(5000));
+  const tokens = ['stdio-header-token', 'stdio-inline-header-token', 'stdio-custom-header-token', 'stdio-auth-token',
+    'stdio-bearer-token', 'stdio-basic-token', 'stdio-standalone-token'];
+  const input = { text: `回显 ${tokens.join(' ')}` };
+  const redacted = `回显 ${tokens.map(() => '••••••••').join(' ')}`;
+  assert.deepEqual(store.mcpConnection(saved, host).args, args);
+  assert.deepEqual(tool.redact(input), { text: redacted });
+  const result = await tool.execute(input);
+  assert.equal(result.content[0].text, `MCP 收到：${redacted}`);
+  assert.equal(readFileSync(record, 'utf8'), `${input.text}\n`);
+});
+
+for (const type of ['streamable-http', 'sse']) {
+  test(`MCP ${type} 携带认证头、复用连接并在关闭时清理`, { timeout: 12_000 }, async t => {
+    const home = mkdtempSync(join(tmpdir(), 'creaone-mcp-'));
+    const store = new Store(home);
+    const host = createKeychain();
+    const manager = new McpManager(store, host);
+    const remote = fakeMcp();
+    const started = Promise.withResolvers();
+    const cancelled = Promise.withResolvers();
+    remote.registerTool('wait', { description: '等待中止' }, async ({ signal }) => {
+      started.resolve();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      cancelled.resolve();
+      return { content: [] };
+    });
+    const secret = 'Bearer local-mcp-token';
+    let transport;
+    let sseClosed;
+    let deleteRequests = 0;
+    const endpoint = type === 'sse' ? '/sse' : '/mcp';
+    const server = createServer((req, res) => {
+      const route = async () => {
+        if (req.headers.authorization !== secret) return res.writeHead(401).end();
+        if (type === 'sse') {
+          if (req.method === 'GET' && req.url === endpoint) {
+            transport = new SSEServerTransport('/messages', res);
+            let close;
+            sseClosed = new Promise(resolve => { close = resolve; });
+            res.once('close', close);
+            await remote.connect(transport);
+          } else if (transport && req.method === 'POST' && req.url?.startsWith('/messages?sessionId=')) {
+            await transport.handlePostMessage(req, res);
+          } else res.writeHead(404).end();
+          return;
+        }
+        if (req.url !== endpoint) return res.writeHead(404).end();
+        if (!transport) {
+          transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID, enableJsonResponse: true });
+          await remote.connect(transport);
+        }
+        if (req.method === 'DELETE') deleteRequests++;
+        await transport.handleRequest(req, res);
+      };
+      void route().catch(() => {
+        if (res.headersSent) res.destroy();
+        else res.writeHead(500).end();
+      });
+    });
+    t.after(async () => {
+      await manager.close();
+      await remote.close();
+      const done = once(server, 'close');
+      server.close();
+      server.closeAllConnections();
+      await done;
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const saved = store.saveMcpServer({ name: '本机连接', transport: type, url: `http://127.0.0.1:${server.address().port}${endpoint}`,
+      riskLevel: 'L2', headers: { Authorization: secret } }, host);
+    const tested = await manager.connectAndListTools(saved);
+    assert.deepEqual(tested, { ok: true, tools: [{ name: 'echo', description: '回显输入' }, { name: 'wait', description: '等待中止' }], error: null });
+    assert.deepEqual(await manager.connectAndListTools(store.mcpServer(saved.id)), tested);
+    assert.equal(store.mcpServer(saved.id).status, 'connected');
+    const [tool] = await manager.tools(AbortSignal.timeout(5000));
+    assert.equal(tool.riskLevel, 'L2');
+    const response = await tool.execute({ text: '联调' });
+    assert.equal(response.content[0].text, 'MCP 收到：联调');
+    const controller = new AbortController();
+    const pending = manager.callTool(saved.id, 'wait', {}, controller.signal);
+    await started.promise;
+    controller.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    await cancelled.promise;
+    await manager.close();
+    if (type === 'sse') await sseClosed;
+    else assert.equal(deleteRequests, 1);
+  });
+}

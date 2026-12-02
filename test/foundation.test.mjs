@@ -1,0 +1,309 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+
+function fixture(t, beforeCleanup = () => {}) {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-test-'));
+  t.after(() => {
+    beforeCleanup();
+    rmSync(home, { recursive: true, force: true });
+  });
+  return home;
+}
+
+test('拒绝路径穿越和指向空间外的链接', async t => {
+  const { workspacePath } = await import('../src/platform/paths.ts');
+  const home = fixture(t);
+  const root = join(home, 'root');
+  mkdirSync(root);
+  mkdirSync(join(home, 'outside'));
+  symlinkSync(join(home, 'outside'), join(root, 'link'), 'junction');
+  assert.throws(() => workspacePath(root, '../outside'), { code: 40301 });
+  assert.throws(() => workspacePath(root, 'link/new.txt', true), { code: 40301 });
+  assert.equal(workspacePath(root, 'new.txt', true), join(root, 'new.txt'));
+});
+
+test('初始化 WAL、种子数据并同步索引标题和事件', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  let store;
+  store = new Store(fixture(t, () => store?.close()));
+  assert.equal(store.db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal');
+  assert.equal(store.extensions().plugins.length, 4);
+  const workspace = store.workspaces()[0];
+  const session = store.createSession({ workspaceId: workspace.id, title: '计划讨论' });
+  store.append(session.id, 'user', 'user_message', { content: '修复登录异常' });
+  assert.equal(store.sessions(undefined, '登录')[0].id, session.id);
+  assert.equal(store.sessions(undefined, '计划')[0].id, session.id);
+  store.updateSession(session.id, { title: '新标题' });
+  assert.equal(store.sessions(undefined, '计划').length, 0);
+  store.deleteSession(session.id);
+  assert.equal(store.sessions(undefined, '登录').length, 0);
+});
+
+test('旧技能与 MCP 表迁移后保留已有记录并支持重复初始化', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  const { createKeychain } = await import('../electron/keychain.ts');
+  const home = fixture(t);
+  const old = new DatabaseSync(join(home, 'creaone.sqlite'));
+  old.exec(`
+    CREATE TABLE skills (id TEXT PRIMARY KEY, plugin_id TEXT, source TEXT, scene TEXT, name TEXT, content_md TEXT, enabled INTEGER);
+    CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, plugin_id TEXT, name TEXT, transport TEXT, config_json TEXT, auth_ref TEXT, enabled INTEGER);
+    INSERT INTO skills VALUES ('old-skill', NULL, 'local', 'coding', '既有技能', '既有内容', 0);
+    INSERT INTO mcp_servers VALUES ('old-server', NULL, '既有服务', 'stdio', '{}', NULL, 0);
+  `);
+  const headers = { Authorization: 'Bearer old-mcp-credential' };
+  old.prepare('INSERT INTO mcp_servers VALUES (?,NULL,?,?,?,NULL,0)').run('old-http', '既有 HTTP 服务', 'sse',
+    JSON.stringify({ url: 'http://127.0.0.1/sse', headers, riskLevel: 'L2' }));
+  old.close();
+  const host = createKeychain();
+  for (let i = 0; i < 2; i++) {
+    const store = new Store(home);
+    try {
+      store.initializeMcp(host);
+      const skill = store.extensions().skills.find(item => item.id === 'old-skill');
+      assert.deepEqual([skill.description, skill.installPath, skill.enabled, skill.contentMd], ['', null, false, '既有内容']);
+      const server = store.mcpServer('old-server');
+      assert.deepEqual([server.riskLevel, server.status, server.lastError, server.enabled], ['L3', 'idle', null, false]);
+      assert.ok(Number.isFinite(Date.parse(server.updatedAt)));
+      const http = store.mcpServer('old-http');
+      assert.equal(http.riskLevel, 'L2');
+      assert.deepEqual(store.mcpConnection(http, host), { url: 'http://127.0.0.1/sse', headers });
+      assert.ok(!store.db.prepare("SELECT config_json FROM mcp_servers WHERE id='old-http'").get().config_json.includes(headers.Authorization));
+      assert.ok(store.db.prepare('PRAGMA table_info(skills)').all().some(column => column.name === 'scanned_at'));
+    } finally { store.close(); }
+  }
+});
+
+test('旧会话迁移后保留历史摘要并在重开数据库时还原压缩游标和统计', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  const home = fixture(t);
+  const old = new DatabaseSync(join(home, 'creaone.sqlite'));
+  old.exec(`
+    CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL);
+    INSERT INTO workspaces VALUES ('personal', '个人助手空间', 'personal', NULL, '2026-01-01');
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      scene TEXT NOT NULL, title TEXT NOT NULL, title_auto INTEGER NOT NULL, summary_text TEXT, updated_at TEXT NOT NULL
+    );
+    INSERT INTO sessions VALUES ('old-session', 'personal', 'office', '既有会话', 0, '旧摘要', '2026-01-01');
+  `);
+  old.close();
+  const initial = new Store(home);
+  try {
+    const session = initial.session('old-session');
+    assert.equal(session.summaryText, '旧摘要');
+    assert.equal(session.compactedBeforeSeq, 0);
+    assert.deepEqual(session.stats, {
+      rounds: 0, steps: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0,
+      lastContextTokens: 0, contextWindow: 128000, tokensPerSec: 0, cacheHitRate: 0,
+    });
+    const stats = { ...session.stats, rounds: 1, steps: 1, inputTokens: 100, outputTokens: 10, totalTokens: 110 };
+    initial.updateSessionStats(session.id, stats);
+    assert.deepEqual(initial.session(session.id).stats, stats);
+    initial.saveSessionCompaction(session.id, '新摘要', 3, { ...stats, lastContextTokens: 2 });
+  } finally { initial.close(); }
+  const reopened = new Store(home);
+  try {
+    const [session] = reopened.sessions('personal');
+    assert.deepEqual([session.summaryText, session.compactedBeforeSeq, session.stats.rounds, session.stats.lastContextTokens],
+      ['新摘要', 3, 1, 2]);
+  } finally { reopened.close(); }
+});
+
+test('默认技能目录区分用户与项目来源，并跳过指向项目外的链接', t => {
+  const home = fixture(t);
+  const workspace = join(home, 'workspace');
+  const global = join(home, '.gemini', 'antigravity', 'builtin', 'skills', 'global');
+  const project = join(workspace, '.agents', 'skills', 'project');
+  mkdirSync(global, { recursive: true });
+  mkdirSync(project, { recursive: true });
+  writeFileSync(join(global, 'SKILL.md'), '---\nname: 本机排查\n---\n本机技能');
+  writeFileSync(join(project, 'SKILL.md'), '---\nname: 项目约定\nscene: coding\n---\n项目技能');
+  symlinkSync(join(home, '.gemini'), join(project, 'outside'), 'junction');
+  const moduleUrl = new URL('../src/tools/skill-scanner.ts', import.meta.url).href;
+  const script = `
+    import { scanSkills } from ${JSON.stringify(moduleUrl)};
+    console.log(JSON.stringify(await scanSkills([process.argv[1]], AbortSignal.timeout(5000))));
+  `;
+  const env = { ...process.env, HOME: home, USERPROFILE: home };
+  delete env.CREAONE_SKILL_DIRS;
+  const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script, workspace], { env, encoding: 'utf8' });
+  const skills = JSON.parse(stdout);
+  assert.deepEqual(skills.map(({ source, name, scene }) => ({ source, name, scene })), [
+    { source: 'discovered', name: '本机排查', scene: 'triage' },
+    { source: 'project', name: '项目约定', scene: 'coding' },
+  ]);
+});
+
+test('整轮撤销先检测所有冲突，并逆序恢复重复修改和新文件', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  const { Snapshots } = await import('../src/storage/snapshots.ts');
+  let store;
+  const home = fixture(t, () => store?.close());
+  const root = join(home, 'root');
+  mkdirSync(root);
+  const storage = join(home, 'data');
+  store = new Store(storage);
+  const workspace = store.createWorkspace({ name: '测试', kind: 'coding', rootPath: root });
+  const { id } = store.createSession({ workspaceId: workspace.id });
+  const snapshots = new Snapshots(store, storage);
+  const file = join(root, 'a.txt');
+  const created = join(root, 'b.txt');
+  writeFileSync(file, '原始\n');
+  assert.match(snapshots.write(id, 'turn', root, file, '第一版\n').diffText, /\+第一版/);
+  snapshots.write(id, 'turn', root, file, '第二版\n');
+  snapshots.write(id, 'turn', root, created, '新建\n');
+  writeFileSync(file, '外部修改\n');
+  assert.throws(() => snapshots.revertTurn(id, 'turn', false), { code: 40901 });
+  assert.equal(readFileSync(created, 'utf8'), '新建\n');
+  snapshots.revertTurn(id, 'turn', true);
+  assert.equal(readFileSync(file, 'utf8'), '原始\n');
+  assert.equal(existsSync(created), false);
+  assert.equal(snapshots.list(id).filter(item => item.reverted).length, 3);
+});
+
+test('分段读取与局部补丁保存快照，并可单独撤销', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  const { Snapshots } = await import('../src/storage/snapshots.ts');
+  const { FileTools } = await import('../src/tools/fs-tools.ts');
+  let store;
+  const home = fixture(t, () => store?.close());
+  const root = join(home, 'workspace');
+  mkdirSync(root);
+  const target = join(root, '记录.txt');
+  writeFileSync(target, '第一行\n第二行\n第三行\n');
+  const storage = join(home, 'data');
+  store = new Store(storage);
+  const { id: workspaceId } = store.createWorkspace({ name: '测试', kind: 'coding', rootPath: root });
+  const { id } = store.createSession({ workspaceId });
+  const snapshots = new Snapshots(store, storage);
+  const emitted = [];
+  const files = new FileTools(root, snapshots, id, 'patch-turn', snapshot => emitted.push(snapshot));
+  assert.deepEqual(files.search({ query: '*.txt' }).paths, ['记录.txt']);
+  assert.equal(files.read({ path: '记录.txt', startLine: 2, endLine: 2 }).content, '第二行');
+  const change = files.patch({
+    path: '记录.txt', patch: '--- a/记录.txt\n+++ b/记录.txt\n@@ -2 +2 @@\n-第二行\n+补丁行\n',
+  });
+  assert.equal(change.snapshotId, emitted[0].id);
+  assert.equal(readFileSync(target, 'utf8'), '第一行\n补丁行\n第三行\n');
+  snapshots.revert(change.snapshotId, false);
+  assert.equal(readFileSync(target, 'utf8'), '第一行\n第二行\n第三行\n');
+});
+
+test('审批按会话和工作区放行 L2，L3 仍需审批并可拒绝、中止', async () => {
+  const { PermissionGate } = await import('../src/runtime/permission-gate.ts');
+  const events = [];
+  const gate = new PermissionGate((type, data) => events.push({ type, data }));
+  const args = { sessionId: 'session', turnId: 'turn', workspaceId: 'workspace',
+    callId: 'call', toolName: 'write_file', riskLevel: 'L2', commandOrPath: 'a.txt' };
+  const controller = new AbortController();
+  const first = gate.wait(args, controller.signal);
+  const approval = events.at(-1).data.approvalId;
+  gate.resolve(approval, 'allow_session');
+  assert.equal(await first, true);
+  assert.equal(await gate.wait(args, controller.signal), true);
+  const third = gate.wait({ ...args, riskLevel: 'L3' }, controller.signal);
+  const highRisk = events.at(-1).data.approvalId;
+  assert.throws(() => gate.resolve(highRisk, 'allow_session'), { code: 40001 });
+  assert.equal(gate.hasPending('session'), true);
+  gate.resolve(highRisk, 'reject');
+  assert.equal(await third, false);
+  const fourth = gate.wait({ ...args, workspaceId: 'other' }, controller.signal);
+  controller.abort();
+  await assert.rejects(fourth, { name: 'AbortError' });
+  assert.equal(gate.hasPending('session'), false);
+});
+
+test('子进程保留中文 UTF-8 输出，支持超时停止和输出截断', { timeout: 8000 }, async t => {
+  const { runProcess, runWindowsScript } = await import('../src/platform/process.ts');
+  const cwd = fixture(t);
+  const output = process.platform === 'win32'
+    ? await runWindowsScript("[Console]::WriteLine('中文路径')", cwd, AbortSignal.timeout(5000), 5000)
+    : await runProcess(process.execPath, ['-e', "console.log('中文路径')"], cwd, AbortSignal.timeout(5000), 5000);
+  assert.match(output.stdout, /中文路径/);
+  const timed = await runProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], cwd, new AbortController().signal, 200);
+  assert.equal(timed.timedOut, true);
+  assert.notEqual(timed.exitCode, 0);
+  if (process.platform !== 'win32') assert.equal(timed.treeTerminated, true);
+  const large = await runProcess(process.execPath, ['-e', "process.stdout.write('x'.repeat(80_000))"], cwd,
+    AbortSignal.timeout(5000), 5000);
+  assert.equal(large.truncated, true);
+  assert.equal(large.stdout.length, 64 * 1024);
+});
+
+test('Windows 超时后父进程和孙进程均已退出', { skip: process.platform !== 'win32', timeout: 12_000 }, async t => {
+  const { runProcess } = await import('../src/platform/process.ts');
+  const cwd = fixture(t);
+  const marker = join(cwd, 'pids.json');
+  const parent = `
+    const { spawn } = require('node:child_process');
+    spawn(process.execPath, ['-e', ${JSON.stringify(`
+      require('node:fs').writeFileSync(process.argv[1], JSON.stringify([process.ppid, process.pid]));
+      setInterval(() => {}, 1000);
+    `)}, process.argv[1]], { stdio: 'ignore', windowsHide: true });
+    setInterval(() => {}, 1000);
+  `;
+  const result = await runProcess(process.execPath, ['-e', parent, marker], cwd, new AbortController().signal, 3000);
+  assert.equal(result.timedOut, true);
+  const pids = JSON.parse(readFileSync(marker, 'utf8'));
+  try {
+    assert.equal(result.treeTerminated, true);
+    assert.equal(pids.length, 2);
+    for (const pid of pids) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  } finally {
+    for (const pid of pids) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* 已退出。 */ }
+    }
+  }
+});
+
+test('非 Electron 测试宿主支持密钥往返与前缀校验', async () => {
+  const { createKeychain } = await import('../electron/keychain.ts');
+  const keychain = createKeychain();
+  const ciphertext = keychain.encrypt('example-secret');
+  assert.ok(!ciphertext.includes('example-secret'));
+  assert.equal(keychain.decrypt(ciphertext), 'example-secret');
+  assert.throws(() => keychain.decrypt('example-secret'));
+});
+
+test('沙盒 preload 在精简的 CommonJS 环境只暴露四个 IPC 方法', () => {
+  const source = readFileSync(new URL('../electron/preload.cts', import.meta.url), 'utf8');
+  const config = JSON.parse(readFileSync(new URL('../tsconfig.json', import.meta.url), 'utf8'));
+  const { options } = ts.convertCompilerOptionsFromJson(config.compilerOptions, process.cwd());
+  const { outputText } = ts.transpileModule(source, { fileName: 'preload.cts', compilerOptions: options });
+  let bridge;
+  runInNewContext(outputText, { require(name) {
+    assert.equal(name, 'electron');
+    return {
+      contextBridge: { exposeInMainWorld(key, value) {
+        assert.equal(key, 'creaoneHost');
+        bridge = value;
+      } },
+      ipcRenderer: { invoke: (...args) => args },
+    };
+  } });
+  assert.deepEqual(Object.keys(bridge).sort(), ['getPlatformInfo', 'getRuntimeConfig', 'pickDirectory', 'windowControl']);
+  assert.deepEqual(bridge.windowControl('minimize'), ['creaone:window', 'minimize']);
+});
+
+test('Shell 命令串需要审批且不能作为脚本执行', async t => {
+  const { FileTools } = await import('../src/tools/fs-tools.ts');
+  const { runShell, shellRisk } = await import('../src/tools/shell-tool.ts');
+  const root = fixture(t);
+  const protectedHome = join(root, '.runtime');
+  const files = new FileTools(root, { home: protectedHome }, 'session', 'turn', () => {});
+  const signal = new AbortController().signal;
+  writeFileSync(join(root, '中文.txt'), '工作空间内容');
+  assert.equal(shellRisk('pwd'), 'L1');
+  assert.equal(shellRisk('cat 中文.txt'), 'L3');
+  assert.equal((await runShell({ command: 'cat 中文.txt' }, root, protectedHome, files, signal)).stdout, '工作空间内容');
+  assert.equal(shellRisk('pwd && pwd'), 'L3');
+  await assert.rejects(runShell({ command: 'pwd && pwd' }, root, protectedHome, files, signal), { code: 40301 });
+  await assert.rejects(runShell({ command: 'cat ../outside' }, root, protectedHome, files, signal), { code: 40301 });
+});

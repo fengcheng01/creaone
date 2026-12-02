@@ -1,0 +1,650 @@
+/**
+ * CreaOne 前后端通信与 Electron Preload 契约类型定义
+ * 严格对应 .orchestrator/.../01-spec.md 第四章唯一事实源
+ */
+
+/** 四大核心工作场景 */
+export type SceneType = "coding" | "triage" | "review" | "office";
+
+/** 右侧上下文面板 Tab */
+export type RightTabType = "diff" | "table" | "review" | "browser";
+
+/** 设置中心 Tab */
+export type SettingsTabType = "plugins" | "models" | "mcp" | "memory";
+
+/** 工作空间类型 */
+export type WorkspaceKind = "coding" | "personal";
+
+/** 会话列表分组视图模式 */
+export type SessionGroupMode = "space" | "time";
+
+/** 工具风险等级 */
+export type RiskLevel = "L1" | "L2" | "L3";
+
+/** 审批决议类型 */
+export type ApprovalDecision = "allow_once" | "allow_session" | "reject";
+
+/** 模型供应商接口类型 */
+export type ApiType = "openai" | "anthropic" | "openai-compatible";
+
+/** 统一接口响应包装 */
+export interface ApiResponse<T> {
+  code: number;
+  message: string;
+  data: T;
+}
+
+/** 运行时连接配置 */
+export interface RuntimeConfig {
+  baseUrl: string;
+  token: string;
+}
+
+/** 健康检查响应（接口 1） */
+export interface HealthData {
+  status: string;
+  version: string;
+  uptimeSec: number;
+}
+
+/** 工作空间对象（接口 2） */
+export interface Workspace {
+  id: string;
+  name: string;
+  kind: WorkspaceKind;
+  rootPath: string | null;
+  lastOpenedAt: string;
+}
+
+/** 创建工作空间请求体 */
+export interface CreateWorkspaceInput {
+  name: string;
+  kind: WorkspaceKind;
+  rootPath?: string;
+}
+
+/** 会话遥测统计指标（契约扩展 F） */
+export interface SessionStats {
+  /** 已完成对话轮次 */
+  rounds: number;
+  /** 累计工具/推理步数 */
+  steps: number;
+  /** 累计输入 Token */
+  inputTokens: number;
+  /** 累计输出 Token */
+  outputTokens: number;
+  /** 累计命中缓存 Token */
+  cachedInputTokens: number;
+  /** 累计总 Token（inputTokens + outputTokens） */
+  totalTokens: number;
+  /** 当前上下文窗口实际占用估算 Token */
+  lastContextTokens: number;
+  /** 当前模型上下文上限（默认 128000） */
+  contextWindow: number;
+  /** 最近输出速率（tok/s，保留 1 位小数或整数） */
+  tokensPerSec: number;
+  /** 缓存命中百分比（0-100） */
+  cacheHitRate: number;
+}
+
+/** 创建默认零值会话遥测统计对象 */
+export function createEmptySessionStats(contextWindow = 128000): SessionStats {
+  return {
+    rounds: 0,
+    steps: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedInputTokens: 0,
+    totalTokens: 0,
+    lastContextTokens: 0,
+    contextWindow,
+    tokensPerSec: 0,
+    cacheHitRate: 0
+  };
+}
+
+/** 会话对象（接口 3，含扩展遥测统计与压缩摘要） */
+export interface Session {
+  id: string;
+  workspaceId: string;
+  workspaceName: string;
+  workspaceKind: WorkspaceKind;
+  scene: SceneType;
+  title: string;
+  updatedAt: string;
+  stats?: SessionStats;
+  summaryText?: string | null;
+  compactedBeforeSeq?: number;
+}
+
+/** 压缩当前会话历史请求体（接口组 15） */
+export interface CompactSessionInput {
+  providerId?: string;
+  modelId?: string;
+}
+
+/** 压缩当前会话历史响应（接口组 15） */
+export interface CompactSessionResult {
+  sessionId: string;
+  summaryText: string;
+  compactedBeforeSeq: number;
+  compactedCount: number;
+  stats: SessionStats;
+}
+
+/** 新建会话请求体 */
+export interface CreateSessionInput {
+  workspaceId: string;
+  scene?: SceneType;
+  title?: string;
+}
+
+/** 更新会话请求体 */
+export interface UpdateSessionInput {
+  scene?: SceneType;
+  title?: string;
+}
+
+/** 持久化历史事件（接口 4） */
+export interface SessionEventRecord {
+  id: string;
+  sessionId: string;
+  seq: number;
+  role: "user" | "assistant" | "tool" | "system";
+  type: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+/** 发送用户消息请求体（接口 5） */
+export interface SendMessageInput {
+  content: string;
+  scene?: SceneType;
+  providerId?: string;
+  modelId?: string;
+  skillIds?: string[];
+  attachedFiles?: string[];
+}
+
+/** 发送用户消息响应（接口 5） */
+export interface SendMessageResult {
+  turnId: string;
+  accepted: boolean;
+}
+
+/** 中断生成响应（接口 6） */
+export interface AbortSessionResult {
+  aborted: boolean;
+}
+
+/** 审批处理请求体（接口 8） */
+export interface ResolveApprovalInput {
+  decision: ApprovalDecision;
+  reason?: string;
+}
+
+/** 审批处理响应（接口 8） */
+export interface ResolveApprovalResult {
+  approvalId: string;
+  decision: string;
+}
+
+/** 文件变更快照（接口 9） */
+export interface FileSnapshot {
+  id: string;
+  turnId: string;
+  filePath: string;
+  isNew: boolean;
+  beforeHash: string;
+  afterHash: string;
+  additions: number;
+  deletions: number;
+  diffText: string;
+  reverted: boolean;
+  createdAt: string;
+}
+
+/** 撤销快照响应（接口 9） */
+export interface RevertSnapshotResult {
+  reverted: boolean;
+  snapshotId?: string;
+  turnId?: string;
+  revertedIds?: string[];
+}
+
+/** 模型供应商配置（接口 10，绝不含明文 API Key） */
+export interface ModelProvider {
+  id: string;
+  name: string;
+  apiType: ApiType;
+  baseUrl: string;
+  hasApiKey: boolean;
+  maskedKey: string;
+  models: string[];
+  isDefault: boolean;
+  isUtility: boolean;
+}
+
+/** 新增或更新模型供应商请求体 */
+export interface UpsertModelProviderInput {
+  id?: string;
+  name: string;
+  apiType: ApiType;
+  baseUrl: string;
+  apiKey?: string;
+  models: string[];
+  isDefault?: boolean;
+  isUtility?: boolean;
+}
+
+/** 模型连通性测试响应 */
+export interface TestModelResult {
+  ok: boolean;
+  latencyMs: number;
+  replyPreview: string;
+}
+
+/** 实时拉取可用模型列表请求体（扩展接口 10） */
+export interface DiscoverModelsInput {
+  providerId?: string;
+  apiType: ApiType;
+  baseUrl: string;
+  apiKey?: string;
+}
+
+/** 发现的模型条目 */
+export interface DiscoveredModelItem {
+  id: string;
+  displayName: string;
+  ownedBy?: string;
+  isRoutingGroup?: boolean;
+  contextWindow?: number;
+}
+
+/** 实时拉取可用模型列表响应 */
+export interface DiscoverModelsResult {
+  models: DiscoveredModelItem[];
+}
+
+/** Magpie 路由模型条目（接口组 14） */
+export interface MagpieModelItem {
+  id: string;
+  displayName: string;
+  label: string;
+  ownedBy: string;
+  isRoutingGroup: boolean;
+  contextWindow?: number;
+}
+
+/** Magpie 本地网关探测响应（接口组 14） */
+export interface MagpieStatusData {
+  online: boolean;
+  baseUrl: string;
+  dashboardUrl: string;
+  error: string | null;
+  models: MagpieModelItem[];
+}
+
+/** 一键同步 Magpie 模型请求体（接口组 14） */
+export interface SyncMagpieInput {
+  models: string[];
+  isDefault?: boolean;
+  isUtility?: boolean;
+  baseUrl?: string;
+}
+
+/** 插件状态枚举（兼容后端 ready/disabled/error 与通用 ok） */
+export type PluginStatus = "ready" | "disabled" | "ok" | "error" | string;
+
+/** 插件信息（接口 11） */
+export interface ExtensionPlugin {
+  id: string;
+  name: string;
+  version: string;
+  source: "builtin" | "team" | "local" | string;
+  description: string;
+  enabled: boolean;
+  status: PluginStatus;
+  lastError: string | null;
+}
+
+/** 判定插件是否处于异常隔离状态 */
+export function isPluginError(plugin: Pick<ExtensionPlugin, "status" | "lastError">): boolean {
+  return plugin.status === "error" || Boolean(plugin.lastError);
+}
+
+/** Skill 信息（接口 11，含本机扫描与启停扩展字段） */
+export interface ExtensionSkill {
+  id: string;
+  pluginId: string | null;
+  source: "builtin" | "team" | "local" | "discovered" | "project" | string;
+  scene: SceneType;
+  name: string;
+  description?: string | null;
+  installPath?: string | null;
+  contentMd: string;
+  enabled: boolean;
+}
+
+/** 扩展清单响应（接口 11） */
+export interface ExtensionsData {
+  plugins: ExtensionPlugin[];
+  skills: ExtensionSkill[];
+}
+
+/** 新建或保存自定义 Skill 请求体 */
+export interface UpsertSkillInput {
+  id?: string;
+  name: string;
+  scene: SceneType;
+  contentMd: string;
+}
+
+/** 扫描本机已安装 Skills 请求体 */
+export interface ScanSkillsInput {
+  workspaceId?: string;
+}
+
+/** 扫描本机已安装 Skills 响应 */
+export interface ScanSkillsResult {
+  added: number;
+  updated: number;
+  skills: ExtensionSkill[];
+}
+
+/** 切换 Skill 启用状态或场景请求体 */
+export interface UpdateSkillStateInput {
+  enabled?: boolean;
+  scene?: SceneType;
+}
+
+/** 两级记忆条目（接口 12） */
+export interface MemoryItem {
+  id: string;
+  scope: "user" | "project";
+  workspaceId: string | null;
+  title: string;
+  content: string;
+  updatedAt: string;
+}
+
+/** 新增记忆请求体 */
+export interface CreateMemoryInput {
+  scope: "user" | "project";
+  workspaceId?: string;
+  title: string;
+  content: string;
+}
+
+/* ============================================================================
+   标准 MCP 客户端管理契约（接口组 13）
+   ============================================================================ */
+
+/** MCP 传输协议类型 */
+export type McpTransport = "stdio" | "streamable-http" | "sse";
+
+/** MCP 服务连接状态 */
+export type McpStatus = "idle" | "connected" | "error";
+
+/** MCP 远端工具信息 */
+export interface McpToolInfo {
+  name: string;
+  description: string;
+}
+
+/** MCP 服务配置与状态对象 */
+export interface McpServer {
+  id: string;
+  name: string;
+  transport: McpTransport;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  riskLevel: RiskLevel;
+  enabled: boolean;
+  status: McpStatus;
+  lastError: string | null;
+  tools: McpToolInfo[];
+  updatedAt: string;
+}
+
+/** 新增或更新 MCP 服务请求体 */
+export interface UpsertMcpServerInput {
+  id?: string;
+  name: string;
+  transport: McpTransport;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+  riskLevel?: RiskLevel;
+  enabled?: boolean;
+}
+
+/** 测试 MCP 连接并刷新工具列表响应 */
+export interface TestMcpServerResult {
+  ok: boolean;
+  tools: McpToolInfo[];
+  error: string | null;
+}
+
+/* ============================================================================
+   SSE 实时事件载荷类型（接口 7 规定的 14 种事件）
+   ============================================================================ */
+
+export interface SseTurnStartedPayload {
+  sessionId: string;
+  turnId: string;
+  scene: SceneType;
+  modelId: string;
+}
+
+export interface SseTextDeltaPayload {
+  sessionId: string;
+  turnId: string;
+  delta: string;
+}
+
+export interface SseReasoningDeltaPayload {
+  sessionId: string;
+  turnId: string;
+  delta: string;
+}
+
+export interface SseToolCallPayload {
+  sessionId: string;
+  turnId: string;
+  callId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  riskLevel: RiskLevel;
+}
+
+export interface SseToolResultPayload {
+  sessionId: string;
+  turnId: string;
+  callId: string;
+  toolName: string;
+  ok: boolean;
+  summary: string;
+  output: unknown;
+  durationMs: number;
+}
+
+export interface SseApprovalRequiredPayload {
+  sessionId: string;
+  turnId: string;
+  approvalId: string;
+  callId: string;
+  toolName: string;
+  riskLevel: "L2" | "L3";
+  title: string;
+  detail: string;
+  commandOrPath: string;
+}
+
+export interface SseApprovalResolvedPayload {
+  sessionId: string;
+  turnId: string;
+  approvalId: string;
+  decision: ApprovalDecision;
+}
+
+export interface SseSnapshotCreatedPayload {
+  sessionId: string;
+  turnId: string;
+  snapshot: {
+    id: string;
+    filePath: string;
+    isNew: boolean;
+    additions: number;
+    deletions: number;
+    diffText: string;
+  };
+}
+
+export interface SseSessionTitleUpdatedPayload {
+  sessionId: string;
+  title: string;
+}
+
+export interface SseTurnCompletedPayload {
+  sessionId: string;
+  turnId: string;
+  finishReason: "stop" | "aborted";
+}
+
+export interface SseTurnErrorPayload {
+  sessionId: string;
+  turnId: string;
+  code: number;
+  message: string;
+}
+
+export interface SseHeartbeatPayload {
+  ts: number;
+}
+
+export interface SseTurnMetricsPayload {
+  sessionId: string;
+  turnId: string;
+  stats: SessionStats;
+}
+
+export interface SseSessionCompactedPayload {
+  sessionId: string;
+  summaryText: string;
+  compactedBeforeSeq: number;
+  stats: SessionStats;
+}
+
+/* ============================================================================
+   Electron Preload IPC 桥接契约
+   ============================================================================ */
+
+export interface CreaOneHostBridge {
+  getRuntimeConfig(): Promise<RuntimeConfig>;
+  pickDirectory(): Promise<string | null>;
+  windowControl(action: "minimize" | "maximize" | "close-to-tray"): Promise<void>;
+  getPlatformInfo(): Promise<{ platform: "win32" | "darwin" | "linux"; version: string }>;
+}
+
+declare global {
+  interface Window {
+    creaoneHost?: CreaOneHostBridge;
+  }
+}
+
+/* ============================================================================
+   前端对话视图归并模型与场景元数据映射
+   ============================================================================ */
+
+/** 单个工具调用状态条目 */
+export interface ToolTraceItem {
+  callId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  riskLevel: RiskLevel;
+  status: "running" | "done" | "error";
+  ok?: boolean;
+  summary?: string;
+  output?: unknown;
+  durationMs?: number;
+}
+
+/** 单个风险审批交互卡片状态 */
+export interface ApprovalCardItem {
+  approvalId: string;
+  callId: string;
+  toolName: string;
+  riskLevel: "L2" | "L3";
+  title: string;
+  detail: string;
+  commandOrPath: string;
+  status: "pending" | ApprovalDecision;
+  submitting?: boolean;
+}
+
+/** 前端展示用消息/轮次项 */
+export interface ChatEntry {
+  id: string;
+  role: "user" | "assistant" | "system";
+  type?: string;
+  turnId?: string;
+  content: string;
+  attachedFiles?: string[];
+  skillNames?: string[];
+  reasoning?: string;
+  modelId?: string;
+  scene?: SceneType;
+  toolCalls: ToolTraceItem[];
+  approvals: ApprovalCardItem[];
+  errorMessage?: string;
+  finishReason?: "stop" | "aborted";
+  isStreaming?: boolean;
+  createdAt?: string;
+  compactedBeforeSeq?: number;
+  compactedCount?: number;
+  contextTokensAfter?: number;
+}
+
+/** Toast 消息条 */
+export interface ToastMessage {
+  id: string;
+  text: string;
+  kind: "info" | "error";
+}
+
+/** 四大场景元数据常量 */
+export const SCENE_META: Record<
+  SceneType,
+  { label: string; shortLabel: string; toolsBadge: string; defaultRightTab: RightTabType }
+> = {
+  coding: {
+    label: "编码工作",
+    shortLabel: "编码",
+    toolsBadge: "按需挂载: 文件快照 · Shell (UTF-8) · 本地编码工具",
+    defaultRightTab: "diff"
+  },
+  triage: {
+    label: "问题排查",
+    shortLabel: "排查",
+    toolsBadge: "按需挂载: 日志检索 · 分段读取 · 只读诊断命令",
+    defaultRightTab: "browser"
+  },
+  review: {
+    label: "需求评审",
+    shortLabel: "评审",
+    toolsBadge: "按需挂载: 需求文档解析 · 代码影响面检索 · 结构化评审",
+    defaultRightTab: "review"
+  },
+  office: {
+    label: "办公文档与数据",
+    shortLabel: "办公",
+    toolsBadge: "按需挂载: 办公文档处理 · 表格汇总与导出",
+    defaultRightTab: "table"
+  }
+};

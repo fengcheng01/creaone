@@ -1,0 +1,75 @@
+/* ============================================================================
+   精密瑞士工业编辑风 × 温润纸墨桌面工作台 —— CSS 设计令牌
+   严格对齐 docs/ui-prototype.html 暖瓷浅色与深邃石墨暗色双主题规范
+   ============================================================================ */
+
+:root {
+  /* 背景层级令牌（暖瓷浅色主题） */
+  --bg-shell: #f3f1ec;
+  --bg-panel: #faf9f6;
+  --bg-elevated: #ffffff;
+  --bg-muted: #ebe8e0;
+  --bg-hover: rgba(24, 23, 21, 0.045);
+
+  /* 边框令牌 */
+  --border-hairline: #e3dfd7;
+  --border-strong: #cfc9bd;
+
+  /* 文本层级令牌 */
+  --text-primary: #181715;
+  --text-secondary: #66625b;
+  --text-muted: #938e85;
+
+  /* 品牌与语义功能色 */
+  --accent: #d9532f;
+  --accent-soft: rgba(217, 83, 47, 0.1);
+  --accent-hover: #c24523;
+  --green: #1d7a56;
+  --green-soft: rgba(29, 122, 86, 0.11);
+  --amber: #c27812;
+  --amber-soft: rgba(194, 120, 18, 0.12);
+  --red: #c93b30;
+  --red-soft: rgba(201, 59, 48, 0.11);
+
+  /* 阴影层次 */
+  --shadow-sm: 0 1px 2px rgba(24, 23, 21, 0.05);
+  --shadow-md: 0 8px 24px rgba(24, 23, 21, 0.08);
+  --shadow-lg: 0 20px 56px rgba(24, 23, 21, 0.16);
+
+  /* 字体栈（离线优雅回退系统字体） */
+  --font-sans: "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-serif: "Instrument Serif", "Songti SC", "SimSun", Georgia, serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
+
+  /* 圆角与缓动曲线 */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 深邃石墨暗色主题令牌 */
+html[data-theme="dark"] {
+  --bg-shell: #131312;
+  --bg-panel: #191816;
+  --bg-elevated: #21201d;
+  --bg-muted: #262521;
+  --bg-hover: rgba(236, 234, 228, 0.06);
+  --border-hairline: #2d2b27;
+  --border-strong: #413e38;
+  --text-primary: #eceae4;
+  --text-secondary: #a8a399;
+  --text-muted: #767168;
+  --accent: #e5633f;
+  --accent-soft: rgba(229, 99, 63, 0.14);
+  --accent-hover: #f0724f;
+  --green: #38a87c;
+  --green-soft: rgba(56, 168, 124, 0.14);
+  --amber: #e29d38;
+  --amber-soft: rgba(226, 157, 56, 0.15);
+  --red: #e2584d;
+  --red-soft: rgba(226, 88, 77, 0.15);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.56);
+}

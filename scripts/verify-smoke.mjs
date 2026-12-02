@@ -1,0 +1,401 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createKeychain } from '../electron/keychain.ts';
+import { startRuntime } from '../src/runtime/server.ts';
+import { fakeMagpieModels, fakeSummary, startFakeModel } from '../test/fixtures/fake-model.mjs';
+
+async function* stream(response) {
+  assert.equal(response.status, 200);
+  let buffer = '';
+  for await (const text of response.body.pipeThrough(new TextDecoderStream())) {
+    buffer += text;
+    let end;
+    while ((end = buffer.indexOf('\n\n')) >= 0) {
+      const frame = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      const type = frame.match(/^event: (.+)$/mu)?.[1];
+      const data = frame.match(/^data: (.+)$/mu)?.[1];
+      if (type && data) yield { type, data: JSON.parse(data) };
+    }
+  }
+}
+
+async function verifyExtensions({ api, raw, fake, temp, workspace, endpoint, token, timeout }) {
+  const skillsRoot = join(temp, 'skills');
+  const skillDir = join(skillsRoot, 'nested', 'review');
+  const brokenDir = join(skillsRoot, 'broken');
+  mkdirSync(skillDir, { recursive: true });
+  mkdirSync(brokenDir);
+  const file = join(skillDir, 'SKILL.md');
+  const writeSkill = (description, text) => writeFileSync(file,
+    `---\nname: "联调审核"\ndescription: >\n  ${description}\n  复核结果\n---\n${text}`);
+  writeSkill('初次描述', '发现技能标记');
+  writeFileSync(join(brokenDir, 'SKILL.md'), '---\nname: [\n---\n跳过内容');
+  process.env.CREAONE_SKILL_DIRS = [join(temp, 'missing'), skillsRoot].join(';');
+  const scan = await api('/extensions/skills/scan', 'POST', { workspaceId: workspace.id });
+  assert.deepEqual([scan.added, scan.updated, scan.skills.length], [1, 0, 1]);
+  const [skill] = scan.skills;
+  assert.equal(skill.enabled, false);
+  assert.equal(skill.scene, 'review');
+  assert.equal(skill.source, 'discovered');
+  assert.equal(skill.installPath, file);
+  assert.equal(skill.description, '初次描述 复核结果');
+
+  const session = await api('/sessions', 'POST', { workspaceId: 'personal', title: '扩展验证' });
+  async function runTurn(content, options = {}, onApproval) {
+    const { turnId } = await api(`/sessions/${session.id}/messages`, 'POST', { content, ...options });
+    const response = await fetch(`${endpoint}/sessions/${session.id}/stream`, {
+      headers: { Authorization: `Bearer ${token}` }, signal: timeout,
+    });
+    const events = [];
+    for await (const frame of stream(response)) {
+      const { type, data } = frame;
+      if (data.turnId !== turnId) continue;
+      events.push(frame);
+      if (type === 'turn_error') assert.fail(data.message);
+      if (type === 'approval_required') {
+        assert.equal(typeof onApproval, 'function');
+        await onApproval(data);
+      }
+      if (type === 'turn_completed') {
+        assert.equal(data.finishReason, 'stop');
+        return events;
+      }
+    }
+    assert.fail('轮次完成事件缺失');
+  }
+  const firstSkillTurn = await runTurn('鉴别技能：未启用', { skillIds: [skill.id] });
+  assert.equal(firstSkillTurn.findLast(event => event.type === 'turn_metrics').data.stats.cacheHitRate, 75);
+  assert.ok(!JSON.stringify(fake.contexts.at(-1).messages).includes('发现技能标记'));
+  assert.equal((await api(`/extensions/skills/${skill.id}`, 'PATCH', { enabled: true, scene: 'office' })).enabled, true);
+  writeSkill('更新描述', '发现技能标记（更新）');
+  const rescan = await api('/extensions/skills/scan', 'POST', {});
+  assert.deepEqual([rescan.added, rescan.updated], [0, 1]);
+  assert.deepEqual(rescan.skills.map(item => [item.id, item.enabled, item.scene]), [[skill.id, true, 'office']]);
+  await runTurn('鉴别技能：已启用');
+  assert.ok(JSON.stringify(fake.contexts.at(-1).messages).includes('发现技能标记（更新）'));
+
+  const model = (await api('/models')).find(provider => provider.isDefault);
+  const discover = await api('/models/discover', 'POST', { providerId: model.id });
+  assert.deepEqual(discover.models, [{ id: 'primary', displayName: '主模型', ownedBy: 'local', contextWindow: 96000 },
+    { id: 'utility', displayName: 'utility' }]);
+  assert.deepEqual(await api('/models/discover', 'POST', { apiType: 'openai', baseUrl: fake.baseUrl, apiKey: 'smoke-secret' }), discover);
+  const anthropic = await api('/models/discover', 'POST', { apiType: 'anthropic', baseUrl: fake.baseUrl.replace('/v1', '/anthropic'),
+    apiKey: 'anthropic-secret' });
+  assert.deepEqual(anthropic.models.map(item => item.id), ['claude-one', 'claude-two']);
+  const unsupported = await raw('/models/discover', 'POST', { apiType: 'openai', baseUrl: fake.baseUrl + '/unsupported' });
+  assert.equal(unsupported.status, 400);
+  assert.match((await unsupported.json()).message, /不支持自动列举/u);
+  process.env.CREAONE_MAGPIE_URL = fake.baseUrl.slice(0, -3) + '/offline';
+  const offline = await api('/magpie/status');
+  assert.equal(offline.online, false);
+  assert.deepEqual(offline.models, []);
+
+  process.env.CREAONE_MAGPIE_URL = fake.baseUrl.slice(0, -3);
+  const status = await api('/magpie/status');
+  assert.equal(status.online, true);
+  assert.equal(status.baseUrl, fake.baseUrl);
+  assert.equal(status.dashboardUrl, process.env.CREAONE_MAGPIE_URL);
+  assert.deepEqual(status.models.map(item => item.id), fakeMagpieModels.map(item => item.id));
+  assert.deepEqual(status.models.filter(item => item.isRoutingGroup).map(item => item.id), ['group/test', 'auto/test', 'custom-routing']);
+  assert.equal(status.models[0].ownedBy, 'magpie');
+  assert.deepEqual(status.models.slice(0, 2).map(item => item.contextWindow), [524288, 256000]);
+  const provider = await api('/magpie/sync', 'POST', { models: ['group/test'], isDefault: true });
+  assert.equal(provider.id, 'magpie-router');
+  assert.equal(provider.hasApiKey, false);
+  assert.equal((await api('/models')).length, 3);
+  const updated = await api('/magpie/sync', 'POST', { models: ['group/test', 'auto/test'], isUtility: true, baseUrl: status.baseUrl });
+  assert.equal(updated.id, provider.id);
+  assert.equal(updated.isDefault, true);
+  assert.equal(updated.isUtility, true);
+
+  const record = join(temp, 'mcp-calls.txt');
+  const mcpSecret = 'test-mcp-secret';
+  const serverConfig = {
+    name: '模拟 MCP', transport: 'stdio', command: process.execPath,
+    args: [fileURLToPath(new URL('../test/fixtures/fake-mcp.mjs', import.meta.url)), record],
+  };
+  const invalidMcp = await raw('/mcp', 'POST', { name: '错误配置', transport: 'sse', url: 'file:///local' });
+  assert.equal(invalidMcp.status, 400);
+  assert.equal((await invalidMcp.json()).code, 40001);
+  const mcp = await api('/mcp', 'POST', { ...serverConfig, enabled: false, env: { CREAONE_FAKE_MCP_SECRET: mcpSecret } });
+  assert.equal(mcp.riskLevel, 'L3');
+  assert.equal(mcp.status, 'idle');
+  assert.equal(mcp.enabled, false);
+  const tested = await api(`/mcp/${mcp.id}/test`, 'POST');
+  assert.equal(tested.ok, true);
+  assert.deepEqual(tested.tools.map(item => item.name), ['echo']);
+  assert.ok(!JSON.stringify(await api('/mcp')).includes(mcpSecret));
+  const db = new DatabaseSync(join(process.env.CREAONE_HOME, 'creaone.sqlite'), { readOnly: true });
+  try {
+    const config = db.prepare('SELECT config_json FROM mcp_servers WHERE id=?');
+    assert.ok(!config.get(mcp.id).config_json.includes(mcpSecret));
+    const credentialArgs = [
+      ['--header', ['--header', 'Authorization: Bearer smoke-header-token'], 'smoke-header-token'],
+      ['--header=', ['--header=Authorization: Bearer smoke-inline-header-token'], 'smoke-inline-header-token'],
+      ['--auth', ['--auth', 'smoke-auth-token'], 'smoke-auth-token'],
+      ['--bearer', ['--bearer', 'smoke-bearer-token'], 'smoke-bearer-token'],
+      ['Authorization:', ['prefixAuthorization: Basic smoke-basic-token'], 'smoke-basic-token'],
+      ['Bearer', ['prefixBearer smoke-standalone-token'], 'smoke-standalone-token'],
+    ];
+    for (const [label, args, secret] of credentialArgs) {
+      const saved = await api('/mcp', 'POST', { ...serverConfig, enabled: false, args: [...serverConfig.args, ...args] });
+      assert.ok(!config.get(saved.id).config_json.includes(secret), `${label} 不应出现在 config_json`);
+      assert.ok(!JSON.stringify(await api('/mcp')).includes(secret), `${label} 不应出现在 GET /mcp`);
+      assert.ok(!JSON.stringify(saved).includes(secret), `${label} 不应出现在 POST /mcp`);
+      await api(`/mcp/${saved.id}`, 'DELETE');
+    }
+  } finally { db.close(); }
+  const unavailable = await runTurn('调用模拟 MCP：停用中');
+  assert.ok(unavailable.some(event => event.type === 'text_delta' && event.data.delta.includes('没有可用')));
+  assert.equal((await api(`/mcp/${mcp.id}`, 'PATCH', { enabled: true })).enabled, true);
+  const approval = async (data, decision) => {
+    assert.equal(data.riskLevel, 'L3');
+    assert.equal(data.toolName, `mcp__${mcp.id}__echo`);
+    assert.equal(existsSync(record), false);
+    const route = `/approvals/${data.approvalId}/resolve`;
+    assert.equal((await raw(route, 'POST', { decision: 'allow_session' })).status, 400);
+    await api(route, 'POST', { decision });
+  };
+  const rejected = await runTurn('调用模拟 MCP：拒绝', {}, data => approval(data, 'reject'));
+  assert.equal(rejected.find(event => event.type === 'tool_result').data.ok, false);
+  assert.equal(existsSync(record), false);
+  const executed = await runTurn('调用模拟 MCP：批准', {}, data => approval(data, 'allow_once'));
+  const output = executed.find(event => event.type === 'tool_result').data;
+  assert.equal(output.ok, true);
+  assert.match(output.output.content[0].text, /MCP 收到：调用模拟 MCP：批准/u);
+  assert.ok(!JSON.stringify(output).includes(mcpSecret));
+  assert.equal(readFileSync(record, 'utf8'), '调用模拟 MCP：批准\n');
+  assert.equal(fake.contexts.at(-1).model, 'group/test');
+  assert.equal(executed.findLast(event => event.type === 'turn_metrics').data.stats.contextWindow, 524288);
+  assert.equal((await api('/mcp', 'POST', { ...serverConfig, id: mcp.id, riskLevel: 'L1' })).riskLevel, 'L1');
+  const readOnly = await runTurn('调用模拟 MCP：免审批');
+  assert.ok(readOnly.some(event => event.type === 'tool_result' && event.data.ok));
+  assert.equal((await api(`/mcp/${mcp.id}`, 'DELETE')).deleted, true);
+  assert.deepEqual(await api('/mcp'), []);
+}
+
+/** 使用真实 Runtime 与本机模拟模型校验 REST、流式事件和落盘结果。 */
+export async function verifySmoke() {
+  const temp = mkdtempSync(join(tmpdir(), 'creaone-smoke-'));
+  const environment = new Map(['CREAONE_HOME', 'CREAONE_MAGPIE_URL', 'CREAONE_SKILL_DIRS'].map(key => [key, process.env[key]]));
+  process.env.CREAONE_HOME = join(temp, 'data');
+  const project = join(temp, 'project');
+  let fake;
+  let runtime;
+  const subscription = new AbortController();
+  const abortedSubscription = new AbortController();
+  const timeout = AbortSignal.timeout(25_000);
+  let stage = '启动运行时';
+  try {
+    mkdirSync(project);
+    writeFileSync(join(project, 'demo.txt'), '初始内容\n');
+    fake = await startFakeModel();
+    runtime = await startRuntime({ host: createKeychain() });
+    const { baseUrl, token } = runtime.config;
+    const endpoint = baseUrl.endsWith('/api/v1') ? baseUrl : baseUrl + '/api/v1';
+    const raw = (path, method = 'GET', body) => fetch(endpoint + path, {
+      signal: timeout, method,
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const api = async (path, method, body) => {
+      const response = await raw(path, method, body);
+      const result = await response.json();
+      assert.equal(result.code, 0, JSON.stringify(result));
+      return result.data;
+    };
+    assert.equal((await api('/health')).status, 'ok');
+    assert.equal((await fetch(endpoint + '/workspaces', { signal: timeout })).status, 401);
+    const preflight = await fetch(endpoint + '/workspaces', {
+      method: 'OPTIONS', signal: timeout, headers: {
+        Origin: 'http://localhost:5173', 'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'authorization, content-type',
+      },
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), 'http://localhost:5173');
+    const workspace = await api('/workspaces', 'POST', { name: '联调项目', kind: 'coding', rootPath: project });
+    const { id, stats: initialStats } = await api('/sessions', 'POST', { workspaceId: workspace.id });
+    assert.equal(initialStats?.rounds, 0);
+    assert.equal(initialStats.contextWindow, 128000);
+    const modelConfig = { apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret' };
+    const model = await api('/models', 'POST', { ...modelConfig, name: '模拟主模型', models: ['primary'], isDefault: true });
+    await api('/models', 'POST', { ...modelConfig, name: '模拟辅助模型', models: ['utility'], isUtility: true });
+    await api('/models/discover', 'POST', { providerId: model.id });
+    assert.equal((await fetch(endpoint + '/sessions/' + id + '/compact', { method: 'POST', signal: timeout })).status, 401);
+    const insufficient = await raw('/sessions/' + id + '/compact', 'POST');
+    assert.equal(insufficient.status, 400);
+    assert.equal((await insufficient.json()).message, '当前暂无足够的可压缩历史对话');
+    assert.equal(model.hasApiKey, true);
+    assert.ok(!JSON.stringify(await api('/models')).includes('smoke-secret'));
+    const database = new DatabaseSync(join(process.env.CREAONE_HOME, 'creaone.sqlite'), { readOnly: true });
+    try {
+      const { key_cipher } = database.prepare('SELECT key_cipher FROM model_providers WHERE id=?').get(model.id);
+      assert.match(key_cipher, /^test:v1:/u);
+      assert.notEqual(key_cipher, 'smoke-secret');
+    } finally {
+      database.close();
+    }
+    assert.equal((await api('/models/' + model.id + '/test', 'POST', {})).replyPreview, 'pong');
+    const skill = await api('/extensions/skills', 'POST', { name: '验证', scene: 'coding', contentMd: '工作区技能标记' });
+    const memory = await api('/memories', 'POST', { scope: 'project', workspaceId: workspace.id, title: '约定', content: '工作区记忆标记' });
+    assert.equal((await api('/memories?workspaceId=' + workspace.id))[0].id, memory.id);
+    const { turnId, accepted } = await api('/sessions/' + id + '/messages', 'POST', { content: '请验证写入', skillIds: [skill.id] });
+    assert.equal(accepted, true);
+    const response = await fetch(endpoint + '/sessions/' + id + '/stream?token=' + token, {
+      signal: AbortSignal.any([timeout, subscription.signal]),
+    });
+    stage = '处理 L2/L3 审批并等待会话标题';
+    let completed = false;
+    let snapshotId;
+    let finishedTitle;
+    let started = false;
+    let stats;
+    let liveMetrics = false;
+    const risks = [];
+    const live = stream(response);
+    for await (const { type, data } of live) {
+      if (type === 'turn_error') assert.fail(JSON.stringify(data));
+      if (type === 'turn_started') started = data.turnId === turnId;
+      if (type === 'approval_required') {
+        assert.equal(data.turnId, turnId);
+        if (risks.length === 0) {
+          const conflict = await raw('/sessions/' + id + '/compact', 'POST', {});
+          assert.equal(conflict.status, 403);
+          assert.deepEqual(await conflict.json(), { code: 40301, message: '请先停止当前回复再压缩会话', data: null });
+        }
+        risks.push(data.riskLevel);
+        await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+      }
+      if (type === 'snapshot_created') snapshotId = data.snapshot.id;
+      if (type === 'turn_metrics') {
+        liveMetrics ||= data.stats.rounds === 0 && data.stats.steps === 3 && data.stats.tokensPerSec > 0;
+        stats = data.stats;
+      }
+      if (type === 'turn_completed') {
+        completed = data.finishReason === 'stop';
+        assert.deepEqual(data.stats, stats);
+      }
+      if (type === 'session_title_updated') finishedTitle = data.title;
+      if (completed && finishedTitle) break;
+    }
+    assert.deepEqual(risks, ['L2', 'L3']);
+    assert.equal(started, true);
+    assert.ok(liveMetrics);
+    assert.ok(stats.tokensPerSec > 0);
+    assert.deepEqual({ ...stats, tokensPerSec: undefined }, {
+      rounds: 1, steps: 3, inputTokens: 3840, outputTokens: 72, cachedInputTokens: 2880, totalTokens: 3912,
+      lastContextTokens: 1304, contextWindow: 96000, tokensPerSec: undefined, cacheHitRate: 75,
+    });
+    assert.deepEqual((await api('/sessions?workspaceId=' + workspace.id))[0].stats, stats);
+    stage = '校验落盘、检索与快照回滚';
+    assert.equal(finishedTitle, '工作区冒烟验证');
+    assert.equal(readFileSync(join(project, 'demo.txt'), 'utf8'), '冒烟检索标记\n');
+    const [snapshot] = await api('/sessions/' + id + '/snapshots');
+    assert.equal(snapshot.id, snapshotId);
+    assert.match(snapshot.diffText, /\+冒烟检索标记/u);
+    assert.equal((await api('/sessions?q=' + encodeURIComponent('冒烟检索')))[0].id, id);
+    assert.equal((await api('/sessions?q=' + encodeURIComponent('冒烟验证')))[0].id, id);
+    const events = await api('/sessions/' + id + '/events');
+    assert.equal(events.at(-1).type, 'session_title_updated');
+    assert.ok(events.some(event => event.type === 'assistant_message' && event.payload.content.includes('项目写入')));
+    assert.ok(fake.contexts.some(body => JSON.stringify(body.messages).includes('工作区技能标记') &&
+      JSON.stringify(body.messages).includes('工作区记忆标记')));
+    writeFileSync(join(project, 'demo.txt'), '外部写入\n');
+    const conflict = await raw('/snapshots/' + snapshot.id + '/revert', 'POST', {});
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).code, 40901);
+    await api('/sessions/' + id + '/turns/' + turnId + '/revert', 'POST', { force: true });
+    assert.equal(readFileSync(join(project, 'demo.txt'), 'utf8'), '初始内容\n');
+    assert.equal((await api('/snapshots/' + snapshot.id + '/revert', 'POST', {})).reverted, true);
+
+    // 订阅同一会话的新轮次，验证仅思考或空输出的两次重试与显式停止。
+    const secondResponse = await fetch(endpoint + '/sessions/' + id + '/stream', {
+      headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.any([timeout, abortedSubscription.signal]),
+    });
+    const second = stream(secondResponse);
+    stage = '验证会话压缩、事件推送与摘要落盘';
+    const beforeCompact = await api('/sessions/' + id + '/events');
+    const compacted = await api('/sessions/' + id + '/compact', 'POST');
+    assert.deepEqual(compacted, {
+      sessionId: id, summaryText: fakeSummary, compactedBeforeSeq: beforeCompact.at(-1).seq, compactedCount: 2,
+      stats: { ...stats, lastContextTokens: Math.ceil(fakeSummary.length / 2) },
+    });
+    assert.equal(fake.contexts.at(-1).model, 'utility');
+    assert.deepEqual((await api('/sessions?workspaceId=' + workspace.id))[0].stats, compacted.stats);
+    const afterCompact = await api('/sessions/' + id + '/events');
+    assert.deepEqual(afterCompact.slice(0, -1), beforeCompact);
+    assert.equal(afterCompact.at(-1).type, 'session_compacted');
+    const { compactedCount, ...compactionEvent } = compacted;
+    assert.deepEqual(afterCompact.at(-1).payload, compactionEvent);
+    for (;;) {
+      const { value, done } = await second.next();
+      if (done) assert.fail('事件流提前关闭');
+      if (value.type !== 'session_compacted') continue;
+      assert.deepEqual(value.data, compactionEvent);
+      break;
+    }
+    assert.deepEqual((await second.next()).value, { type: 'turn_metrics', data: { sessionId: id, turnId, stats: compacted.stats } });
+    stage = '等待空响应重试';
+    const retry = await api('/sessions/' + id + '/messages', 'POST', { content: '测试空响应' });
+    let retried = false;
+    for (;;) {
+      const { value, done } = await second.next();
+      if (done) assert.fail('事件流提前关闭');
+      const { type, data } = value;
+      if (data.turnId !== retry.turnId) continue;
+      if (type === 'turn_error') assert.fail(JSON.stringify(data));
+      if (type === 'text_delta') retried ||= data.delta.includes('空响应重试成功');
+      if (type === 'turn_completed') break;
+    }
+    assert.equal(retried, true);
+    const modelMessages = JSON.stringify(fake.contexts.at(-1).messages);
+    assert.ok(modelMessages.includes('[历史对话压缩摘要]'));
+    assert.ok(modelMessages.includes('测试空响应'));
+    assert.ok(!modelMessages.includes('请验证写入'));
+    assert.ok(!modelMessages.includes('已验证项目写入与审批'));
+    const compactedAgain = await api('/sessions/' + id + '/compact', 'POST', { providerId: model.id });
+    assert.equal(compactedAgain.compactedCount, 2);
+    assert.ok(compactedAgain.compactedBeforeSeq > compacted.compactedBeforeSeq);
+    const summaryRequest = JSON.stringify(fake.contexts.at(-1).messages);
+    assert.ok(summaryRequest.includes('已完成任务：验证项目写入'));
+    assert.ok(!summaryRequest.includes('请验证写入'));
+    stage = '等待轮次中止';
+    const stopped = await api('/sessions/' + id + '/messages', 'POST', { content: '测试主动停止' });
+    assert.equal((await api('/sessions/' + id + '/abort', 'POST')).aborted, true);
+    for await (const { type, data } of second) {
+      if (data.turnId !== stopped.turnId) continue;
+      if (type === 'turn_error') assert.fail(JSON.stringify(data));
+      if (type === 'turn_completed') {
+        assert.equal(data.finishReason, 'aborted');
+        stage = '验证本机技能、模型发现、Magpie 和 MCP';
+        await verifyExtensions({ api, raw, fake, temp, workspace, endpoint, token, timeout });
+        return;
+      }
+    }
+    assert.fail('缺少停止事件');
+  } catch (error) {
+    if (timeout.aborted) throw new Error('冒烟验证超时：' + stage, { cause: error });
+    throw error;
+  } finally {
+    subscription.abort();
+    abortedSubscription.abort();
+    await runtime?.close();
+    await fake?.close();
+    for (const [key, value] of environment) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await verifySmoke();
+  console.log('冒烟验证通过');
+}

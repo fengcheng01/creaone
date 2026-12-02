@@ -1,0 +1,11 @@
+type Host = import('../src/shared/contract.ts').CreaOneHostBridge;
+const { contextBridge, ipcRenderer } = require('electron') as typeof import('electron');
+
+const bridge: Host = {
+  getRuntimeConfig: () => ipcRenderer.invoke('creaone:runtime'),
+  pickDirectory: () => ipcRenderer.invoke('creaone:directory'),
+  windowControl: action => ipcRenderer.invoke('creaone:window', action),
+  getPlatformInfo: () => ipcRenderer.invoke('creaone:platform'),
+};
+
+contextBridge.exposeInMainWorld('creaoneHost', bridge);

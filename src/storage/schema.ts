@@ -1,0 +1,121 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { PERSONAL_WORKSPACE_ID } from '../shared/contract.ts';
+
+const schema = /* sql */ `
+  CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    scene TEXT NOT NULL, title TEXT NOT NULL, title_auto INTEGER NOT NULL,
+    summary_text TEXT, updated_at TEXT NOT NULL,
+    compacted_before_seq INTEGER NOT NULL DEFAULT 0, stats_json TEXT NOT NULL DEFAULT '{}'
+  );
+  CREATE TABLE IF NOT EXISTS events (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL, role TEXT NOT NULL, type TEXT NOT NULL, payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL, UNIQUE(session_id, seq)
+  );
+  CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+    session_id UNINDEXED, entry_id UNINDEXED, content, tokenize='trigram'
+  );
+  CREATE TRIGGER IF NOT EXISTS events_index_insert AFTER INSERT ON events
+  WHEN new.type IN ('user_message', 'assistant_message', 'tool_result')
+  BEGIN
+    INSERT INTO events_fts VALUES (new.session_id, new.id,
+      coalesce(new.payload_json ->> 'content', new.payload_json ->> 'text',
+               new.payload_json -> 'output', new.payload_json ->> 'summary', ''));
+  END;
+  CREATE TRIGGER IF NOT EXISTS events_index_delete AFTER DELETE ON events
+  BEGIN DELETE FROM events_fts WHERE entry_id = old.id; END;
+  CREATE TRIGGER IF NOT EXISTS sessions_index_insert AFTER INSERT ON sessions
+  BEGIN INSERT INTO events_fts VALUES (new.id, 'title:' || new.id, new.title); END;
+  CREATE TRIGGER IF NOT EXISTS sessions_index_update AFTER UPDATE OF title ON sessions
+  WHEN old.title <> new.title
+  BEGIN UPDATE events_fts SET content = new.title WHERE entry_id = 'title:' || new.id; END;
+  CREATE TRIGGER IF NOT EXISTS sessions_index_delete AFTER DELETE ON sessions
+  BEGIN DELETE FROM events_fts WHERE entry_id = 'title:' || old.id; END;
+
+  CREATE TABLE IF NOT EXISTS file_snapshots (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL, file_path TEXT NOT NULL, is_new INTEGER NOT NULL,
+    before_hash TEXT NOT NULL, after_hash TEXT NOT NULL, snapshot_path TEXT,
+    mode INTEGER, additions INTEGER NOT NULL, deletions INTEGER NOT NULL,
+    diff_text TEXT NOT NULL, reverted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS snapshots_session ON file_snapshots(session_id, turn_id);
+  CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS plugins (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL, source TEXT NOT NULL,
+    description TEXT NOT NULL, install_path TEXT, manifest_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL, status TEXT NOT NULL, last_error TEXT, updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS skills (
+    id TEXT PRIMARY KEY, plugin_id TEXT REFERENCES plugins(id) ON DELETE CASCADE, source TEXT NOT NULL,
+    scene TEXT NOT NULL, name TEXT NOT NULL, content_md TEXT NOT NULL, enabled INTEGER NOT NULL,
+    description TEXT NOT NULL DEFAULT '', install_path TEXT, scanned_at TEXT
+  );
+  CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY, plugin_id TEXT REFERENCES plugins(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, transport TEXT NOT NULL, config_json TEXT NOT NULL,
+    auth_ref TEXT, enabled INTEGER NOT NULL, last_error TEXT,
+    status TEXT NOT NULL DEFAULT 'idle', updated_at TEXT NOT NULL DEFAULT ''
+  );
+  CREATE TABLE IF NOT EXISTS model_providers (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, api_type TEXT NOT NULL, base_url TEXT NOT NULL,
+    key_cipher TEXT, models_json TEXT NOT NULL, is_default INTEGER NOT NULL, is_utility INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS model_default ON model_providers(is_default) WHERE is_default = 1;
+  CREATE UNIQUE INDEX IF NOT EXISTS model_utility ON model_providers(is_utility) WHERE is_utility = 1;
+  CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+`;
+
+const plugins = [
+  ['coding-essentials', '编码基础', '编码辅助、重构与单测检查'],
+  ['office-suite', '办公套件', '办公文档与数据处理'],
+  ['review-triage-kit', '评审与排查工具包', '结构化评审与问题排查'],
+  ['work-browser', '工作浏览器', '工作浏览器与采集快捷动作'],
+] as const;
+
+const skills = [
+  ['coding-checklist', 'coding-essentials', 'coding', '代码变更检查', '逐项核对改动范围、兼容性、错误处理和测试结果。'],
+  ['office-report', 'office-suite', 'office', '工作报告', '先整理事实与数据，再输出工作进展、问题和下一步计划。'],
+  ['review-checklist', 'review-triage-kit', 'review', '需求评审', '核对范围、约束、异常流程和验收标准，标明待确认项。'],
+  ['triage-checklist', 'review-triage-kit', 'triage', '问题排查', '记录现象和环境，按证据验证假设，再给出结论。'],
+  ['browser-notes', 'work-browser', 'office', '网页资料整理', '整理用户提供的网页资料，保留出处并区分事实与推断。'],
+] as const;
+
+function addMissingColumns(db: DatabaseSync, table: string, definitions: Record<string, string>) {
+  const columns = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(column => column.name));
+  for (const [name, definition] of Object.entries(definitions)) {
+    if (!columns.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+  }
+}
+
+export function migrate(db: DatabaseSync): void {
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+  try {
+    db.exec(schema);
+    const now = new Date().toISOString();
+    addMissingColumns(db, 'sessions', {
+      compacted_before_seq: 'INTEGER NOT NULL DEFAULT 0', stats_json: "TEXT NOT NULL DEFAULT '{}'",
+    });
+    addMissingColumns(db, 'skills', { description: "TEXT NOT NULL DEFAULT ''", install_path: 'TEXT', scanned_at: 'TEXT' });
+    addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
+    db.prepare("UPDATE mcp_servers SET updated_at=? WHERE updated_at=''").run(now);
+    db.prepare("INSERT OR IGNORE INTO workspaces VALUES (?, '个人助手空间', 'personal', NULL, ?)").run(PERSONAL_WORKSPACE_ID, now);
+    const plugin = db.prepare(
+      "INSERT OR IGNORE INTO plugins(id,name,version,source,description,enabled,status,updated_at) VALUES (?,?,'0.1.0','builtin',?,1,'ready',?)",
+    );
+    for (const [id, name, description] of plugins) plugin.run(id, name, description, now);
+    const skill = db.prepare("INSERT OR IGNORE INTO skills(id,plugin_id,source,scene,name,content_md,enabled) VALUES (?,?,'builtin',?,?,?,1)");
+    for (const values of skills) skill.run(...values);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}

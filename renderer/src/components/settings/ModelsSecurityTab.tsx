@@ -1,0 +1,972 @@
+/**
+ * 设置中心 Tab 2：模型供应商配置、拉取最新模型列表、Magpie 本地路由管理与钥匙串安全
+ */
+
+import React, { useEffect, useMemo, useState } from "react";
+import type {
+  ApiType,
+  DiscoveredModelItem,
+  ModelProvider
+} from "../../types/contract";
+import { MODEL_PROVIDER_PRESETS, type ModelProviderPreset } from "../../data/modelPresets";
+import { useWorkbench } from "../../stores/workbench";
+
+/** 判断 API Base URL 是否为本机回环地址（Magpie / Ollama 等可免真实 Key） */
+function isLoopbackBaseUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(trimmed);
+  }
+}
+
+/** 拆解逗号/换行分隔的模型列表为去重数组 */
+function parseModelIdList(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[,，\n]/)) {
+    const id = part.trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      result.push(id);
+    }
+  }
+  return result;
+}
+
+/** 复用的可搜索多选模型 Chip 面板 */
+const DiscoveredModelPicker: React.FC<{
+  items: DiscoveredModelItem[];
+  selectedIds: string[];
+  onToggleId: (id: string) => void;
+  onSelectAll: (ids: string[]) => void;
+  onClearAll: () => void;
+  onClose?: () => void;
+  footerActions?: React.ReactNode;
+}> = ({
+  items,
+  selectedIds,
+  onToggleId,
+  onSelectAll,
+  onClearAll,
+  onClose,
+  footerActions
+}) => {
+  const [query, setQuery] = useState("");
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (item) =>
+        item.id.toLowerCase().includes(q) ||
+        item.displayName.toLowerCase().includes(q) ||
+        (item.ownedBy ?? "").toLowerCase().includes(q)
+    );
+  }, [items, query]);
+
+  return (
+    <div className="discover-panel">
+      <div className="discover-head">
+        <input
+          type="text"
+          className="form-input discover-search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="搜索模型 ID、显示名称或来源…"
+        />
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          <button
+            type="button"
+            className="btn btn-subtle"
+            style={{ padding: "3px 8px", fontSize: 11 }}
+            onClick={() => onSelectAll(filtered.map((m) => m.id))}
+          >
+            全选当前 ({filtered.length})
+          </button>
+          <button
+            type="button"
+            className="btn btn-subtle"
+            style={{ padding: "3px 8px", fontSize: 11 }}
+            onClick={onClearAll}
+          >
+            清空已选
+          </button>
+          {onClose && (
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ padding: "2px 6px", fontSize: 11 }}
+              onClick={onClose}
+            >
+              收起
+            </button>
+          )}
+        </div>
+      </div>
+
+      {filtered.length === 0 ? (
+        <div style={{ fontSize: 11.5, color: "var(--text-muted)", padding: "6px 2px" }}>
+          无匹配模型，请调整筛选关键词。
+        </div>
+      ) : (
+        <div className="discover-chips">
+          {filtered.map((item) => {
+            const active = selectedSet.has(item.id);
+            const hasFriendly = item.displayName && item.displayName !== item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className={`model-chip ${active ? "selected" : ""}`}
+                onClick={() => onToggleId(item.id)}
+                title={[item.displayName, item.id, item.ownedBy].filter(Boolean).join(" · ")}
+              >
+                <span className="chip-check">{active ? "✓" : "+"}</span>
+                {item.isRoutingGroup && <span className="routing-badge">路由组</span>}
+                <span className="chip-id">{hasFriendly ? item.displayName : item.id}</span>
+                {hasFriendly && <span className="chip-sub">{item.id}</span>}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {footerActions && (
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 4 }}>
+          <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+            已选 {selectedIds.length} 个模型
+          </span>
+          <div style={{ display: "flex", gap: 6 }}>{footerActions}</div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export const ModelsSecurityTab: React.FC = () => {
+  const {
+    models,
+    upsertModel,
+    deleteModel,
+    testModel,
+    discoverModels,
+    magpieStatus,
+    refreshMagpieStatus,
+    syncMagpieModels,
+    pushToast
+  } = useWorkbench();
+
+  // ---------------- Magpie 路由管理状态 ----------------
+  const [probingMagpie, setProbingMagpie] = useState(false);
+  const [magpieManageOpen, setMagpieManageOpen] = useState(false);
+  const [magpieSearch, setMagpieSearch] = useState("");
+  const [selectedMagpieIds, setSelectedMagpieIds] = useState<string[]>([]);
+  const [magpieIsDefault, setMagpieIsDefault] = useState(true);
+  const [magpieIsUtility, setMagpieIsUtility] = useState(false);
+  const [syncingMagpie, setSyncingMagpie] = useState(false);
+
+  // ---------------- 新增/编辑模型供应商表单状态 ----------------
+  const [modelFormOpen, setModelFormOpen] = useState(false);
+  const [editingModelId, setEditingModelId] = useState<string | undefined>(undefined);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>("magpie-router");
+  const [presetHint, setPresetHint] = useState<string>("");
+  const [providerName, setProviderName] = useState("");
+  const [apiType, setApiType] = useState<ApiType>("openai-compatible");
+  const [baseUrl, setBaseUrl] = useState("http://127.0.0.1:3425/v1");
+  const [apiKey, setApiKey] = useState("");
+  const [modelsText, setModelsText] = useState("");
+  const [isDefaultModel, setIsDefaultModel] = useState(false);
+  const [isUtilityModel, setIsUtilityModel] = useState(false);
+  const [savingModel, setSavingModel] = useState(false);
+
+  // 表单内模型拉取状态
+  const [discoveringForm, setDiscoveringForm] = useState(false);
+  const [formDiscoveredModels, setFormDiscoveredModels] = useState<DiscoveredModelItem[] | null>(null);
+
+  // 已保存供应商卡片的连通测试与模型刷新状态
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<
+    Record<string, { ok: boolean; latencyMs: number; replyPreview: string }>
+  >({});
+  const [refreshingProviderId, setRefreshingProviderId] = useState<string | null>(null);
+  const [cardDiscoveredMap, setCardDiscoveredMap] = useState<
+    Record<string, { items: DiscoveredModelItem[]; selected: string[] }>
+  >({});
+  const [savingCardId, setSavingCardId] = useState<string | null>(null);
+
+  /** 打开模型设置 Tab 时自动探测本机 Magpie 状态 */
+  useEffect(() => {
+    let mounted = true;
+    setProbingMagpie(true);
+    void refreshMagpieStatus(true).finally(() => {
+      if (mounted) setProbingMagpie(false);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [refreshMagpieStatus]);
+
+  const currentMagpieProvider = useMemo(
+    () =>
+      models.find(
+        (m) =>
+          m.id === "magpie-router" ||
+          m.baseUrl.includes("127.0.0.1:3425") ||
+          m.baseUrl.includes("localhost:3425")
+      ) ?? null,
+    [models]
+  );
+
+  const magpieRoutingGroupsCount = useMemo(
+    () => (magpieStatus?.models ?? []).filter((m) => m.isRoutingGroup).length,
+    [magpieStatus]
+  );
+
+  const filteredMagpieModels = useMemo(() => {
+    const list = magpieStatus?.models ?? [];
+    const q = magpieSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (item) =>
+        item.id.toLowerCase().includes(q) ||
+        item.displayName.toLowerCase().includes(q) ||
+        item.label.toLowerCase().includes(q) ||
+        item.ownedBy.toLowerCase().includes(q)
+    );
+  }, [magpieStatus, magpieSearch]);
+
+  const handleProbeMagpie = async () => {
+    setProbingMagpie(true);
+    try {
+      await refreshMagpieStatus(false);
+    } finally {
+      setProbingMagpie(false);
+    }
+  };
+
+  const handleToggleMagpieManager = async () => {
+    if (magpieManageOpen) {
+      setMagpieManageOpen(false);
+      return;
+    }
+    let latest = magpieStatus;
+    if (!latest) {
+      setProbingMagpie(true);
+      try {
+        latest = await refreshMagpieStatus(true);
+      } finally {
+        setProbingMagpie(false);
+      }
+    }
+    const available = latest?.models ?? [];
+    if (currentMagpieProvider && currentMagpieProvider.models.length > 0) {
+      setSelectedMagpieIds(currentMagpieProvider.models);
+      setMagpieIsDefault(currentMagpieProvider.isDefault);
+      setMagpieIsUtility(currentMagpieProvider.isUtility);
+    } else {
+      const groups = available.filter((m) => m.isRoutingGroup).map((m) => m.id);
+      setSelectedMagpieIds(groups.length > 0 ? groups : available.slice(0, 4).map((m) => m.id));
+      setMagpieIsDefault(models.length === 0);
+      setMagpieIsUtility(false);
+    }
+    setMagpieManageOpen(true);
+  };
+
+  const handleToggleMagpieModel = (id: string) => {
+    setSelectedMagpieIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleSyncMagpie = async () => {
+    if (selectedMagpieIds.length === 0) {
+      pushToast("请至少勾选一个 Magpie 模型或路由组", "error");
+      return;
+    }
+    setSyncingMagpie(true);
+    try {
+      const ok = await syncMagpieModels({
+        models: selectedMagpieIds,
+        isDefault: magpieIsDefault,
+        isUtility: magpieIsUtility,
+        baseUrl: magpieStatus?.baseUrl
+      });
+      if (ok) {
+        setMagpieManageOpen(false);
+      }
+    } finally {
+      setSyncingMagpie(false);
+    }
+  };
+
+  const handleCopyMagpieDashboard = async () => {
+    const url = magpieStatus?.dashboardUrl || "http://127.0.0.1:3425";
+    try {
+      await navigator.clipboard.writeText(url);
+      pushToast(`已复制 Magpie 控制台地址：${url}`);
+    } catch {
+      pushToast(`Magpie 控制台地址：${url}`);
+    }
+  };
+
+  /* -------------------- 新增/编辑模型表单逻辑 -------------------- */
+  const applyModelPreset = (preset: ModelProviderPreset) => {
+    setSelectedPresetId(preset.id);
+    setProviderName(preset.name);
+    setApiType(preset.apiType);
+    setBaseUrl(preset.baseUrl);
+    setModelsText(preset.models.join(", "));
+    setPresetHint(preset.hint ?? "");
+    setFormDiscoveredModels(null);
+  };
+
+  const openNewModelForm = () => {
+    setEditingModelId(undefined);
+    const defaultPreset =
+      MODEL_PROVIDER_PRESETS.find((p) => p.id === "deepseek") ?? MODEL_PROVIDER_PRESETS[0];
+    applyModelPreset(defaultPreset);
+    setApiKey("");
+    setIsDefaultModel(models.length === 0);
+    setIsUtilityModel(false);
+    setFormDiscoveredModels(null);
+    setModelFormOpen(true);
+  };
+
+  const openEditModelForm = (provider: ModelProvider) => {
+    setEditingModelId(provider.id);
+    setSelectedPresetId("custom");
+    setPresetHint("");
+    setProviderName(provider.name);
+    setApiType(provider.apiType);
+    setBaseUrl(provider.baseUrl);
+    setApiKey("");
+    setModelsText(provider.models.join(", "));
+    setIsDefaultModel(provider.isDefault);
+    setIsUtilityModel(provider.isUtility);
+    setFormDiscoveredModels(null);
+    setModelFormOpen(true);
+  };
+
+  const loopback = isLoopbackBaseUrl(baseUrl);
+  const currentFormModelIds = useMemo(() => parseModelIdList(modelsText), [modelsText]);
+
+  const handleDiscoverInForm = async () => {
+    if (!baseUrl.trim()) {
+      pushToast("请先填写 API Base URL", "error");
+      return;
+    }
+    setDiscoveringForm(true);
+    try {
+      const res = await discoverModels({
+        providerId: editingModelId,
+        apiType,
+        baseUrl: baseUrl.trim(),
+        apiKey: apiKey.trim() || undefined
+      });
+      if (res) {
+        setFormDiscoveredModels(res.models);
+      }
+    } finally {
+      setDiscoveringForm(false);
+    }
+  };
+
+  const toggleFormModelId = (id: string) => {
+    const exists = currentFormModelIds.includes(id);
+    const next = exists
+      ? currentFormModelIds.filter((item) => item !== id)
+      : [...currentFormModelIds, id];
+    setModelsText(next.join(", "));
+  };
+
+  const mergeFormModelIds = (idsToAdd: string[]) => {
+    const merged = Array.from(new Set([...currentFormModelIds, ...idsToAdd]));
+    setModelsText(merged.join(", "));
+  };
+
+  const handleSaveModel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedModels = parseModelIdList(modelsText);
+    if (!providerName.trim() || !baseUrl.trim() || parsedModels.length === 0) {
+      pushToast("请完整填写供应商名称、API 地址和至少一个模型名", "error");
+      return;
+    }
+    // 本机回环地址（如 Magpie / Ollama）允许留空 API Key
+    if (!editingModelId && !apiKey.trim() && !loopback) {
+      pushToast("新增远程模型供应商时必须提供 API Key", "error");
+      return;
+    }
+    setSavingModel(true);
+    try {
+      const ok = await upsertModel({
+        id: editingModelId,
+        name: providerName.trim(),
+        apiType,
+        baseUrl: baseUrl.trim(),
+        apiKey: apiKey.trim() || undefined,
+        models: parsedModels,
+        isDefault: isDefaultModel,
+        isUtility: isUtilityModel
+      });
+      if (ok) {
+        setModelFormOpen(false);
+      }
+    } finally {
+      setSavingModel(false);
+    }
+  };
+
+  /* -------------------- 已保存供应商卡片操作 -------------------- */
+  const handleTestProvider = async (provider: ModelProvider) => {
+    setTestingId(provider.id);
+    try {
+      const res = await testModel(provider.id, provider.models[0]);
+      if (res) {
+        setTestResults((prev) => ({ ...prev, [provider.id]: res }));
+      }
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleRefreshProviderModels = async (provider: ModelProvider) => {
+    setRefreshingProviderId(provider.id);
+    try {
+      const res = await discoverModels({
+        providerId: provider.id,
+        apiType: provider.apiType,
+        baseUrl: provider.baseUrl
+      });
+      if (res) {
+        setCardDiscoveredMap((prev) => ({
+          ...prev,
+          [provider.id]: {
+            items: res.models,
+            selected: [...provider.models]
+          }
+        }));
+      }
+    } finally {
+      setRefreshingProviderId(null);
+    }
+  };
+
+  const handleToggleCardModel = (providerId: string, modelId: string) => {
+    setCardDiscoveredMap((prev) => {
+      const entry = prev[providerId];
+      if (!entry) return prev;
+      const exists = entry.selected.includes(modelId);
+      const nextSelected = exists
+        ? entry.selected.filter((x) => x !== modelId)
+        : [...entry.selected, modelId];
+      return {
+        ...prev,
+        [providerId]: { ...entry, selected: nextSelected }
+      };
+    });
+  };
+
+  const handleApplyCardModels = async (provider: ModelProvider) => {
+    const entry = cardDiscoveredMap[provider.id];
+    if (!entry || entry.selected.length === 0) {
+      pushToast("请至少保留一个可用模型", "error");
+      return;
+    }
+    setSavingCardId(provider.id);
+    try {
+      const ok = await upsertModel({
+        id: provider.id,
+        name: provider.name,
+        apiType: provider.apiType,
+        baseUrl: provider.baseUrl,
+        models: entry.selected,
+        isDefault: provider.isDefault,
+        isUtility: provider.isUtility
+      });
+      if (ok) {
+        setCardDiscoveredMap((prev) => {
+          const next = { ...prev };
+          delete next[provider.id];
+          return next;
+        });
+      }
+    } finally {
+      setSavingCardId(null);
+    }
+  };
+
+  return (
+    <>
+      {/* 顶部：Magpie 本地模型路由管理专属卡片 */}
+      <div className="ext-card magpie-card">
+        <div className="ext-top">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong>🪶 Magpie 本地模型路由管理</strong>
+            <span
+              className={`risk-pill ${
+                probingMagpie ? "" : magpieStatus?.online ? "ok" : "no"
+              }`}
+            >
+              {probingMagpie
+                ? "探测中…"
+                : magpieStatus?.online
+                  ? `● 在线 · ${magpieRoutingGroupsCount} 路由组 / ${magpieStatus.models.length} 模型`
+                  : "○ 未在线"}
+            </span>
+            {currentMagpieProvider && (
+              <span className="source-tag builtin">
+                已同步 {currentMagpieProvider.models.length} 个模型
+              </span>
+            )}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-subtle"
+              style={{ padding: "4px 9px", fontSize: 11.5 }}
+              disabled={probingMagpie}
+              onClick={() => void handleProbeMagpie()}
+            >
+              {probingMagpie ? "探测中…" : "↻ 探测"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-accent"
+              style={{ padding: "4px 10px", fontSize: 11.5 }}
+              onClick={() => void handleToggleMagpieManager()}
+            >
+              {magpieManageOpen ? "收起同步面板" : "管理 / 同步 Magpie 模型"}
+            </button>
+          </div>
+        </div>
+
+        <div className="magpie-meta-row">
+          <span>
+            路由地址：<code>{magpieStatus?.baseUrl || "http://127.0.0.1:3425/v1"}</code>
+          </span>
+          <span>
+            本地控制台：<code>{magpieStatus?.dashboardUrl || "http://127.0.0.1:3425"}</code>
+          </span>
+          <button
+            type="button"
+            className="btn btn-subtle"
+            style={{ padding: "1px 7px", fontSize: 11 }}
+            onClick={() => void handleCopyMagpieDashboard()}
+          >
+            复制控制台地址
+          </button>
+        </div>
+
+        {!probingMagpie && magpieStatus && !magpieStatus.online && (
+          <div className="magpie-offline-note">
+            未检测到本机 Magpie 网关运行：{magpieStatus.error || "连接被拒绝"}。请在本地启动 Magpie 后点击「↻ 探测」，或打开控制台地址配置上游渠道。
+          </div>
+        )}
+
+        {magpieManageOpen && (
+          <div className="discover-panel" style={{ marginTop: 4 }}>
+            <div className="discover-head">
+              <input
+                type="text"
+                className="form-input discover-search"
+                value={magpieSearch}
+                onChange={(e) => setMagpieSearch(e.target.value)}
+                placeholder="筛选 Magpie 路由组 (group/*, auto/*) 或渠道模型…"
+              />
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  onClick={() => {
+                    const groups = (magpieStatus?.models ?? [])
+                      .filter((m) => m.isRoutingGroup)
+                      .map((m) => m.id);
+                    setSelectedMagpieIds(groups);
+                  }}
+                >
+                  仅选路由组 ({magpieRoutingGroupsCount})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  onClick={() =>
+                    setSelectedMagpieIds(filteredMagpieModels.map((m) => m.id))
+                  }
+                >
+                  全选当前
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  onClick={() => setSelectedMagpieIds([])}
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+
+            {(magpieStatus?.models ?? []).length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "6px 2px" }}>
+                当前未从 Magpie 获取到可用模型，请确认 Magpie 网关已在线并至少启用了 1 个模型或路由组。
+              </div>
+            ) : (
+              <div className="magpie-model-list">
+                {filteredMagpieModels.map((item) => {
+                  const checked = selectedMagpieIds.includes(item.id);
+                  return (
+                    <label
+                      key={item.id}
+                      className={`magpie-model-row ${checked ? "selected" : ""}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => handleToggleMagpieModel(item.id)}
+                      />
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+                        {item.isRoutingGroup && <span className="routing-badge">路由组</span>}
+                        <strong style={{ fontSize: 12 }}>{item.displayName || item.id}</strong>
+                        {item.displayName !== item.id && (
+                          <code style={{ fontSize: 11, color: "var(--text-muted)" }}>{item.id}</code>
+                        )}
+                      </div>
+                      <span className="magpie-model-owner">
+                        {item.label || item.ownedBy}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="magpie-sync-footer">
+              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 12 }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={magpieIsDefault}
+                    onChange={(e) => setMagpieIsDefault(e.target.checked)}
+                  />
+                  <span>设为默认主模型</span>
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={magpieIsUtility}
+                    onChange={(e) => setMagpieIsUtility(e.target.checked)}
+                  />
+                  <span>设为辅助小模型</span>
+                </label>
+              </div>
+              <button
+                type="button"
+                className="btn btn-accent"
+                disabled={syncingMagpie || selectedMagpieIds.length === 0}
+                onClick={() => void handleSyncMagpie()}
+              >
+                {syncingMagpie
+                  ? "同步中…"
+                  : `一键同步到 CreaOne (${selectedMagpieIds.length})`}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 普通供应商标题与添加按钮 */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+        <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+          API Key 由 Electron <code>safeStorage</code> 加密保存，接口绝不回传明文；本机回环网关可留空 Key
+        </span>
+        <button type="button" className="btn btn-accent" onClick={openNewModelForm}>
+          + 添加模型供应商
+        </button>
+      </div>
+
+      {modelFormOpen && (
+        <form className="ext-card" onSubmit={handleSaveModel} style={{ borderColor: "var(--accent)" }}>
+          <div className="ext-top">
+            <strong>{editingModelId ? "编辑模型供应商" : "新增模型供应商"}</strong>
+            <button type="button" className="icon-btn" onClick={() => setModelFormOpen(false)}>
+              取消
+            </button>
+          </div>
+
+          <div className="form-grid">
+            {!editingModelId && (
+              <div className="form-field">
+                <span className="form-label">选择厂商预设（自动填充默认 API 地址与常用模型）</span>
+                <div className="preset-grid">
+                  {MODEL_PROVIDER_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`preset-chip ${selectedPresetId === preset.id ? "active" : ""}`}
+                      onClick={() => applyModelPreset(preset)}
+                    >
+                      <span>{preset.label}</span>
+                      <span className="preset-tag">{preset.tag}</span>
+                    </button>
+                  ))}
+                </div>
+                {presetHint && <div className="preset-hint">{presetHint}</div>}
+              </div>
+            )}
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 180px", gap: 8 }}>
+              <label className="form-field">
+                <span className="form-label">供应商显示名称</span>
+                <input
+                  className="form-input"
+                  value={providerName}
+                  onChange={(e) => setProviderName(e.target.value)}
+                  placeholder="例如：Magpie 本地路由 / 小米 MiMo / 智谱 AI"
+                  required
+                />
+              </label>
+              <label className="form-field">
+                <span className="form-label">协议类型</span>
+                <select
+                  className="form-select"
+                  value={apiType}
+                  onChange={(e) => setApiType(e.target.value as ApiType)}
+                >
+                  <option value="openai-compatible">OpenAI Compatible</option>
+                  <option value="openai">OpenAI 官方</option>
+                  <option value="anthropic">Anthropic Claude</option>
+                </select>
+              </label>
+            </div>
+
+            <label className="form-field">
+              <span className="form-label">API Base URL</span>
+              <input
+                className="form-input"
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder="https://api.openai.com/v1"
+                required
+              />
+            </label>
+
+            <label className="form-field">
+              <span className="form-label">
+                API Key{" "}
+                {editingModelId
+                  ? "（留空则保留原加密密钥）"
+                  : loopback
+                    ? "（本机回环网关可留空，自动使用占位密钥）"
+                    : "（必填，将加密存储）"}
+              </span>
+              <input
+                type="password"
+                className="form-input"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder={loopback ? "可留空（本机网关无需真实 Key）" : "sk-..."}
+              />
+            </label>
+
+            <div className="form-field">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <span className="form-label">可用模型 ID 列表（英文逗号分隔，或点击右侧实时拉取）</span>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "3px 9px", fontSize: 11.5 }}
+                  disabled={discoveringForm}
+                  onClick={() => void handleDiscoverInForm()}
+                >
+                  {discoveringForm ? "拉取中…" : "↻ 拉取最新模型列表"}
+                </button>
+              </div>
+              <input
+                className="form-input"
+                value={modelsText}
+                onChange={(e) => setModelsText(e.target.value)}
+                placeholder="gpt-4o, claude-sonnet-4-5, deepseek-chat"
+                required
+              />
+
+              {formDiscoveredModels && (
+                <DiscoveredModelPicker
+                  items={formDiscoveredModels}
+                  selectedIds={currentFormModelIds}
+                  onToggleId={toggleFormModelId}
+                  onSelectAll={mergeFormModelIds}
+                  onClearAll={() => setModelsText("")}
+                  onClose={() => setFormDiscoveredModels(null)}
+                />
+              )}
+            </div>
+
+            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", fontSize: 12 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={isDefaultModel}
+                  onChange={(e) => setIsDefaultModel(e.target.checked)}
+                />
+                <span>设为默认主模型</span>
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={isUtilityModel}
+                  onChange={(e) => setIsUtilityModel(e.target.checked)}
+                />
+                <span>设为辅助小模型（用于异步生成会话标题）</span>
+              </label>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button type="submit" className="btn btn-accent" disabled={savingModel}>
+              {savingModel ? "加密保存中…" : "保存配置"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {models.length === 0 ? (
+        <div className="phase-placeholder">
+          尚未配置任何模型供应商。可使用上方「Magpie 本地模型路由管理」一键同步，或点击「+ 添加模型供应商」接入 OpenAI、Anthropic 及国内大模型。
+        </div>
+      ) : (
+        models.map((m) => {
+          const testRes = testResults[m.id];
+          const discoveredEntry = cardDiscoveredMap[m.id];
+          return (
+            <div key={m.id} className="ext-card">
+              <div className="ext-top">
+                <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                  <strong>{m.name}</strong>
+                  <span className="source-tag">{m.apiType}</span>
+                  {m.isDefault && <span className="source-tag builtin">默认主模型</span>}
+                  {m.isUtility && <span className="source-tag team">辅助小模型</span>}
+                </div>
+                <span className={`risk-pill ${m.hasApiKey ? "ok" : ""}`}>
+                  {m.hasApiKey
+                    ? `🔒 ${m.maskedKey || "safeStorage 已加密"}`
+                    : isLoopbackBaseUrl(m.baseUrl)
+                      ? "本机免密网关"
+                      : "未设置 Key"}
+                </span>
+              </div>
+
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                接口地址：<code>{m.baseUrl}</code>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                模型列表：<code>{m.models.join(", ")}</code>
+              </div>
+
+              {testRes && (
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    padding: "6px 8px",
+                    borderRadius: "var(--radius-sm)",
+                    background: testRes.ok ? "var(--green-soft)" : "var(--red-soft)",
+                    color: testRes.ok ? "var(--green)" : "var(--red)"
+                  }}
+                >
+                  {testRes.ok
+                    ? `✓ 连通性测试通过 (${testRes.latencyMs}ms)：${testRes.replyPreview}`
+                    : `✕ 连通失败 (${testRes.latencyMs}ms)：${testRes.replyPreview}`}
+                </div>
+              )}
+
+              {discoveredEntry && (
+                <DiscoveredModelPicker
+                  items={discoveredEntry.items}
+                  selectedIds={discoveredEntry.selected}
+                  onToggleId={(id) => handleToggleCardModel(m.id, id)}
+                  onSelectAll={(ids) =>
+                    setCardDiscoveredMap((prev) => ({
+                      ...prev,
+                      [m.id]: {
+                        ...prev[m.id],
+                        selected: Array.from(new Set([...prev[m.id].selected, ...ids]))
+                      }
+                    }))
+                  }
+                  onClearAll={() =>
+                    setCardDiscoveredMap((prev) => ({
+                      ...prev,
+                      [m.id]: { ...prev[m.id], selected: [] }
+                    }))
+                  }
+                  onClose={() =>
+                    setCardDiscoveredMap((prev) => {
+                      const next = { ...prev };
+                      delete next[m.id];
+                      return next;
+                    })
+                  }
+                  footerActions={
+                    <button
+                      type="button"
+                      className="btn btn-accent"
+                      style={{ padding: "4px 10px", fontSize: 11.5 }}
+                      disabled={savingCardId === m.id || discoveredEntry.selected.length === 0}
+                      onClick={() => void handleApplyCardModels(m)}
+                    >
+                      {savingCardId === m.id ? "保存中…" : "应用模型更改"}
+                    </button>
+                  }
+                />
+              )}
+
+              <div style={{ display: "flex", gap: 8, marginTop: 2, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                  disabled={testingId === m.id}
+                  onClick={() => void handleTestProvider(m)}
+                >
+                  {testingId === m.id ? "测试中…" : "测试连通性"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                  disabled={refreshingProviderId === m.id}
+                  onClick={() => void handleRefreshProviderModels(m)}
+                >
+                  {refreshingProviderId === m.id ? "拉取中…" : "↻ 刷新模型"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "4px 10px", fontSize: 11.5 }}
+                  onClick={() => openEditModelForm(m)}
+                >
+                  编辑
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  style={{ padding: "4px 10px", fontSize: 11.5, marginLeft: "auto" }}
+                  onClick={() => void deleteModel(m.id)}
+                >
+                  删除
+                </button>
+              </div>
+            </div>
+          );
+        })
+      )}
+    </>
+  );
+};

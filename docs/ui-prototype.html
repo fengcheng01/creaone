@@ -1,0 +1,1680 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-os="mac">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CreaOne 桌面端原型</title>
+  <!-- 渐进增强字体：离线时自动优雅回退至中文字体栈 -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    /* ============================================================
+       精密瑞士工业编辑风 × 温润纸墨桌面工作台 —— CSS 设计令牌
+       ============================================================ */
+    :root {
+      --bg-shell: #f3f1ec;
+      --bg-panel: #faf9f6;
+      --bg-elevated: #ffffff;
+      --bg-muted: #ebe8e0;
+      --bg-hover: rgba(24, 23, 21, 0.045);
+      --border-hairline: #e3dfd7;
+      --border-strong: #cfc9bd;
+      --text-primary: #181715;
+      --text-secondary: #66625b;
+      --text-muted: #938e85;
+      --accent: #d9532f;
+      --accent-soft: rgba(217, 83, 47, 0.1);
+      --accent-hover: #c24523;
+      --green: #1d7a56;
+      --green-soft: rgba(29, 122, 86, 0.11);
+      --amber: #c27812;
+      --amber-soft: rgba(194, 120, 18, 0.12);
+      --red: #c93b30;
+      --red-soft: rgba(201, 59, 48, 0.11);
+      --shadow-sm: 0 1px 2px rgba(24, 23, 21, 0.05);
+      --shadow-md: 0 8px 24px rgba(24, 23, 21, 0.08);
+      --shadow-lg: 0 20px 56px rgba(24, 23, 21, 0.16);
+      --font-sans: "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-serif: "Instrument Serif", "Songti SC", "SimSun", serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    html[data-theme="dark"] {
+      --bg-shell: #131312;
+      --bg-panel: #191816;
+      --bg-elevated: #21201d;
+      --bg-muted: #262521;
+      --bg-hover: rgba(236, 234, 228, 0.06);
+      --border-hairline: #2d2b27;
+      --border-strong: #413e38;
+      --text-primary: #eceae4;
+      --text-secondary: #a8a399;
+      --text-muted: #767168;
+      --accent: #e5633f;
+      --accent-soft: rgba(229, 99, 63, 0.14);
+      --accent-hover: #f0724f;
+      --green: #38a87c;
+      --green-soft: rgba(56, 168, 124, 0.14);
+      --amber: #e29d38;
+      --amber-soft: rgba(226, 157, 56, 0.15);
+      --red: #e2584d;
+      --red-soft: rgba(226, 88, 77, 0.15);
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.36);
+      --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.56);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--bg-shell);
+      color: var(--text-primary);
+      height: 100vh;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      font-size: 13.5px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      font-variant-numeric: tabular-nums;
+      background-image: radial-gradient(rgba(128, 120, 106, 0.08) 1px, transparent 0);
+      background-size: 20px 20px;
+    }
+
+    button, input, select, textarea {
+      font-family: inherit;
+      color: inherit;
+      outline: none;
+    }
+    button { cursor: pointer; background: none; border: none; }
+
+    /* 自定义极细滚动条 */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+
+    /* 入场动画 */
+    @keyframes fadeSlideUp {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.84); }
+    }
+    .anim-in { animation: fadeSlideUp 0.28s var(--ease) both; }
+
+    /* ============================================================
+       1. 自定义桌面端标题栏（支持 Mac / Win 控件样式实时切换）
+       ============================================================ */
+    .titlebar {
+      height: 44px;
+      flex-shrink: 0;
+      background: var(--bg-shell);
+      border-bottom: 1px solid var(--border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 12px;
+      gap: 12px;
+      user-select: none;
+    }
+    .tb-left, .tb-center, .tb-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .tb-left { flex: 1; }
+    .tb-right { flex: 1; justify-content: flex-end; }
+
+    /* Mac 红黄绿灯 */
+    .mac-lights { display: flex; align-items: center; gap: 7px; padding: 0 4px 0 2px; }
+    html[data-os="win"] .mac-lights { display: none; }
+    .mac-dot { width: 11px; height: 11px; border-radius: 50%; border: 0.5px solid rgba(0,0,0,0.12); }
+    .mac-dot.close { background: #ff5f57; }
+    .mac-dot.min { background: #febc2e; }
+    .mac-dot.max { background: #28c840; }
+
+    /* Win 右侧窗口控件 */
+    .win-controls { display: none; align-items: center; margin-left: 4px; border-left: 1px solid var(--border-hairline); padding-left: 6px; }
+    html[data-os="win"] .win-controls { display: flex; }
+    .win-btn {
+      width: 30px; height: 28px; display: grid; place-items: center; border-radius: 5px;
+      color: var(--text-secondary); transition: background 0.15s;
+    }
+    .win-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .win-btn.close:hover { background: var(--red); color: #fff; }
+
+    .brand-mark { display: flex; align-items: center; gap: 7px; font-weight: 700; letter-spacing: -0.02em; font-size: 13.5px; }
+    .brand-serif { font-family: var(--font-serif); font-style: italic; font-weight: 400; font-size: 15px; color: var(--accent); margin-left: 1px; }
+
+    .pill-badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 8px; border-radius: 99px; font-size: 11.5px;
+      background: var(--bg-panel); border: 1px solid var(--border-hairline);
+      color: var(--text-secondary); white-space: nowrap;
+    }
+    .status-dot { width: 6.5px; height: 6.5px; border-radius: 50%; background: var(--green); animation: pulseDot 2.2s infinite; }
+
+    .os-switch-btn, .icon-btn {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 8px; border-radius: var(--radius-sm);
+      font-size: 11.5px; color: var(--text-secondary);
+      border: 1px solid transparent; transition: all 0.15s;
+    }
+    .os-switch-btn:hover, .icon-btn:hover { background: var(--bg-panel); border-color: var(--border-hairline); color: var(--text-primary); }
+    .icon-btn.primary { background: var(--bg-panel); border-color: var(--border-hairline); color: var(--text-primary); box-shadow: var(--shadow-sm); }
+
+    .breadcrumb {
+      display: flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: var(--radius-sm);
+      background: var(--bg-panel); border: 1px solid var(--border-hairline);
+      font-size: 12px; color: var(--text-secondary);
+    }
+    .kbd {
+      font-family: var(--font-mono); font-size: 10.5px; padding: 1px 5px;
+      border-radius: 4px; background: var(--bg-muted); border: 1px solid var(--border-strong); color: var(--text-secondary);
+    }
+
+    .model-select {
+      background: var(--bg-panel); border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm); padding: 4px 8px; font-size: 12px; font-weight: 500;
+      cursor: pointer;
+    }
+
+    /* ============================================================
+       2. 主三栏工作台容器
+       ============================================================ */
+    .workspace-layout {
+      flex: 1; min-height: 0;
+      display: grid;
+      grid-template-columns: 248px minmax(420px, 1fr) 410px;
+      transition: grid-template-columns 0.22s var(--ease);
+    }
+    .workspace-layout.right-collapsed {
+      grid-template-columns: 248px minmax(420px, 1fr) 0px;
+    }
+
+    /* 左侧边栏 */
+    .sidebar {
+      background: var(--bg-shell);
+      border-right: 1px solid var(--border-hairline);
+      display: flex; flex-direction: column; min-height: 0; padding: 12px 10px; gap: 10px;
+    }
+    .new-chat-btn {
+      display: flex; align-items: center; justify-content: center; gap: 7px;
+      height: 36px; border-radius: var(--radius-md);
+      background: var(--text-primary); color: var(--bg-panel);
+      font-weight: 600; font-size: 12.5px; transition: opacity 0.15s, transform 0.12s;
+      box-shadow: var(--shadow-sm);
+    }
+    .new-chat-btn:hover { opacity: 0.92; }
+    .new-chat-btn:active { transform: scale(0.985); }
+
+    .search-box {
+      position: relative; display: flex; align-items: center;
+      background: var(--bg-panel); border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm); padding: 0 8px; height: 32px;
+    }
+    .search-box:focus-within { border-color: var(--accent); }
+    .search-box input {
+      width: 100%; border: none; background: transparent; font-size: 12px; padding-left: 6px;
+    }
+    .fts-tag { font-family: var(--font-mono); font-size: 9.5px; color: var(--text-muted); background: var(--bg-muted); padding: 1px 4px; border-radius: 3px; }
+
+    .sidebar-scroll { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; padding-right: 2px; }
+    .nav-group-title {
+      font-size: 11px; font-weight: 600; color: var(--text-muted);
+      letter-spacing: 0.04em; padding: 0 8px; margin-bottom: 4px;
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .nav-item {
+      width: 100%; text-align: left; display: flex; align-items: center; gap: 8px;
+      padding: 7px 8px; border-radius: var(--radius-sm); font-size: 12.5px;
+      color: var(--text-secondary); transition: background 0.14s, color 0.14s;
+    }
+    .nav-item:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .nav-item.active {
+      background: var(--bg-panel); color: var(--text-primary); font-weight: 600;
+      box-shadow: var(--shadow-sm); border: 1px solid var(--border-hairline);
+    }
+    .nav-item .sub { margin-left: auto; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
+
+    .session-item {
+      width: 100%; text-align: left; padding: 7px 9px; border-radius: var(--radius-sm);
+      display: flex; flex-direction: column; gap: 3px; border: 1px solid transparent;
+      transition: all 0.14s;
+    }
+    .session-item:hover { background: var(--bg-hover); }
+    .session-item.active { background: var(--bg-panel); border-color: var(--border-hairline); box-shadow: var(--shadow-sm); }
+    .session-title { font-size: 12.5px; font-weight: 500; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .session-meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); }
+    .scene-chip { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--bg-muted); color: var(--text-secondary); }
+
+    /* 按空间分组会话样式 */
+    .view-mode-switch {
+      display: inline-flex; background: var(--bg-panel); border: 1px solid var(--border-hairline);
+      border-radius: 5px; padding: 1px; gap: 1px;
+    }
+    .view-mode-btn {
+      font-size: 10.5px; padding: 1px 6px; border-radius: 4px; color: var(--text-muted); font-weight: 500;
+    }
+    .view-mode-btn.active { background: var(--bg-muted); color: var(--text-primary); font-weight: 600; }
+    .session-group { display: flex; flex-direction: column; gap: 2px; margin-bottom: 6px; }
+    .session-group-head {
+      display: flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: var(--radius-sm);
+      font-size: 11.5px; font-weight: 600; color: var(--text-secondary); transition: background 0.14s;
+    }
+    .session-group-head:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .session-group-toggle {
+      flex: 1; display: flex; align-items: center; gap: 5px; text-align: left; min-width: 0;
+    }
+    .session-group-toggle .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .session-group-cnt { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); margin-left: auto; }
+    .group-add-btn {
+      width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center;
+      font-size: 13px; color: var(--text-muted); opacity: 0; transition: opacity 0.12s, background 0.12s;
+    }
+    .session-group-head:hover .group-add-btn { opacity: 1; }
+    .group-add-btn:hover { background: var(--bg-panel); color: var(--accent); }
+    .session-group-list {
+      display: flex; flex-direction: column; gap: 2px; padding-left: 10px;
+      border-left: 1px solid var(--border-hairline); margin-left: 9px;
+    }
+    .session-group.collapsed .session-group-list { display: none; }
+
+    .sidebar-footer {
+      border-top: 1px solid var(--border-hairline); padding-top: 10px;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .plugin-status-card {
+      background: var(--bg-panel); border: 1px solid var(--border-hairline); border-radius: var(--radius-md);
+      padding: 9px 10px; text-align: left; transition: border-color 0.15s;
+    }
+    .plugin-status-card:hover { border-color: var(--accent); }
+    .plugin-status-card .top { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 600; }
+    .plugin-status-card .bot { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+
+    /* ============================================================
+       3. 中间主交互区
+       ============================================================ */
+    .main-stage {
+      background: var(--bg-panel);
+      display: flex; flex-direction: column; min-width: 0; min-height: 0;
+      position: relative;
+    }
+    .stage-header {
+      height: 48px; flex-shrink: 0;
+      border-bottom: 1px solid var(--border-hairline);
+      padding: 0 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .scene-tabs {
+      display: flex; align-items: center; gap: 4px;
+      background: var(--bg-shell); padding: 3px; border-radius: var(--radius-md);
+      border: 1px solid var(--border-hairline);
+    }
+    .scene-tab {
+      padding: 5px 11px; border-radius: 7px; font-size: 12px; font-weight: 500;
+      color: var(--text-secondary); transition: all 0.16s; display: inline-flex; align-items: center; gap: 5px;
+    }
+    .scene-tab:hover { color: var(--text-primary); }
+    .scene-tab.active {
+      background: var(--bg-elevated); color: var(--text-primary); font-weight: 600;
+      box-shadow: var(--shadow-sm);
+    }
+    .scene-tab.active .dot { background: var(--accent); }
+    .scene-tab .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--border-strong); }
+
+    .cache-notice {
+      display: none; align-items: center; justify-content: space-between; gap: 10px;
+      background: var(--amber-soft); border-bottom: 1px solid rgba(194, 120, 18, 0.25);
+      padding: 6px 18px; font-size: 12px; color: var(--amber);
+    }
+    .cache-notice.show { display: flex; }
+
+    .chat-scroll {
+      flex: 1; overflow-y: auto; padding: 20px 26px; display: flex; flex-direction: column; gap: 18px;
+    }
+    .msg-row { max-width: 820px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+    .msg-user {
+      align-self: flex-end; max-width: 82%;
+      background: var(--bg-shell); border: 1px solid var(--border-hairline);
+      padding: 10px 14px; border-radius: 12px 12px 3px 12px; font-size: 13.5px;
+    }
+    .msg-assistant { display: flex; flex-direction: column; gap: 10px; }
+    .msg-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-muted); }
+    .agent-avatar {
+      width: 22px; height: 22px; border-radius: 6px; background: var(--accent); color: #fff;
+      display: grid; place-items: center; font-weight: 700; font-size: 11px;
+    }
+    .msg-prose { font-size: 13.5px; line-height: 1.65; color: var(--text-primary); }
+    .msg-prose p + p { margin-top: 8px; }
+    .msg-prose code {
+      font-family: var(--font-mono); font-size: 12px; padding: 1px 5px;
+      border-radius: 4px; background: var(--bg-muted); border: 1px solid var(--border-hairline);
+    }
+
+    /* 工具轨迹折叠卡 */
+    .trace-card {
+      border: 1px solid var(--border-hairline); border-radius: var(--radius-md);
+      background: var(--bg-elevated); overflow: hidden; box-shadow: var(--shadow-sm);
+    }
+    .trace-summary {
+      width: 100%; padding: 8px 12px; display: flex; align-items: center; justify-content: space-between;
+      font-size: 12px; color: var(--text-secondary); background: var(--bg-shell);
+    }
+    .trace-summary:hover { color: var(--text-primary); }
+    .trace-body { padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--border-hairline); }
+    .trace-body.collapsed { display: none; }
+    .trace-step { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-secondary); }
+    .trace-step .badge { font-family: var(--font-mono); font-size: 10.5px; padding: 1px 6px; border-radius: 4px; background: var(--green-soft); color: var(--green); }
+    .trace-step .badge.sub { background: var(--accent-soft); color: var(--accent); }
+    .trace-step .time { margin-left: auto; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
+
+    /* L3 风险审批卡 */
+    .approval-card {
+      border: 1px solid rgba(194, 120, 18, 0.45); background: var(--bg-elevated);
+      border-radius: var(--radius-md); padding: 12px 14px; box-shadow: var(--shadow-sm);
+      display: flex; flex-direction: column; gap: 9px;
+    }
+    .approval-card.done { border-color: rgba(29, 122, 86, 0.4); }
+    .approval-card.rejected { border-color: rgba(201, 59, 48, 0.4); }
+    .approval-top { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; font-weight: 600; }
+    .risk-pill { font-size: 11px; padding: 2px 7px; border-radius: 99px; background: var(--amber-soft); color: var(--amber); font-weight: 600; }
+    .risk-pill.ok { background: var(--green-soft); color: var(--green); }
+    .risk-pill.no { background: var(--red-soft); color: var(--red); }
+    .cmd-box {
+      font-family: var(--font-mono); font-size: 12px; padding: 8px 10px; border-radius: var(--radius-sm);
+      background: var(--bg-shell); border: 1px solid var(--border-hairline); color: var(--text-primary); overflow-x: auto;
+    }
+    .approval-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .btn {
+      padding: 6px 12px; border-radius: var(--radius-sm); font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border-hairline); transition: all 0.14s; display: inline-flex; align-items: center; gap: 5px;
+    }
+    .btn-accent { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .btn-accent:hover { background: var(--accent-hover); }
+    .btn-subtle { background: var(--bg-panel); color: var(--text-primary); }
+    .btn-subtle:hover { background: var(--bg-muted); }
+    .btn-danger { color: var(--red); background: var(--red-soft); border-color: transparent; }
+
+    /* 结构化评审 & 产出物卡片 */
+    .struct-card {
+      border: 1px solid var(--border-hairline); border-radius: var(--radius-md);
+      background: var(--bg-elevated); padding: 13px 15px; display: flex; flex-direction: column; gap: 10px;
+      box-shadow: var(--shadow-sm);
+    }
+    .struct-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .stat-mini {
+      background: var(--bg-shell); border: 1px solid var(--border-hairline); border-radius: var(--radius-sm);
+      padding: 8px 10px;
+    }
+    .stat-mini .k { font-size: 11px; color: var(--text-muted); }
+    .stat-mini .v { font-size: 16px; font-weight: 700; margin-top: 2px; }
+    .artifact-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg-shell); border: 1px solid var(--border-hairline);
+    }
+
+    /* 底部复合输入区 */
+    .composer-wrap {
+      padding: 10px 22px 16px; flex-shrink: 0;
+      border-top: 1px solid var(--border-hairline); background: var(--bg-panel);
+    }
+    .composer-box {
+      max-width: 820px; margin: 0 auto;
+      background: var(--bg-elevated); border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg); padding: 10px 12px; box-shadow: var(--shadow-sm);
+      display: flex; flex-direction: column; gap: 8px; position: relative;
+    }
+    .composer-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+    .composer-tags { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .tag-chip {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px;
+      padding: 2px 8px; border-radius: 6px; background: var(--bg-shell); border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+    }
+    .tag-chip.skill { background: var(--accent-soft); border-color: rgba(217, 83, 47, 0.25); color: var(--accent); font-weight: 600; }
+    .composer-input {
+      width: 100%; border: none; background: transparent; resize: none;
+      font-size: 13.5px; line-height: 1.5; min-height: 44px; max-height: 120px;
+    }
+    .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .composer-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .send-btn {
+      background: var(--accent); color: #fff; border-radius: 8px; padding: 6px 14px;
+      font-size: 12.5px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .send-btn:hover { background: var(--accent-hover); }
+
+    /* Skill 弹出选择菜单 */
+    .skill-popover {
+      display: none; position: absolute; bottom: calc(100% + 8px); left: 10px; width: 320px;
+      background: var(--bg-elevated); border: 1px solid var(--border-strong); border-radius: var(--radius-md);
+      box-shadow: var(--shadow-lg); padding: 6px; z-index: 40;
+    }
+    .skill-popover.open { display: block; animation: fadeSlideUp 0.16s var(--ease); }
+    .skill-opt {
+      width: 100%; text-align: left; padding: 7px 9px; border-radius: var(--radius-sm);
+      display: flex; flex-direction: column; gap: 2px;
+    }
+    .skill-opt:hover { background: var(--bg-hover); }
+    .skill-opt .t { font-size: 12.5px; font-weight: 600; display: flex; justify-content: space-between; }
+    .skill-opt .d { font-size: 11px; color: var(--text-muted); }
+
+    /* ============================================================
+       4. 右侧按需上下文面板
+       ============================================================ */
+    .right-panel {
+      background: var(--bg-shell); border-left: 1px solid var(--border-hairline);
+      display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden;
+    }
+    .workspace-layout.right-collapsed .right-panel { border-left: none; }
+    .right-tabs {
+      height: 48px; flex-shrink: 0; padding: 0 10px;
+      border-bottom: 1px solid var(--border-hairline);
+      display: flex; align-items: center; gap: 4px; overflow-x: auto;
+    }
+    .right-tab {
+      padding: 5px 9px; border-radius: var(--radius-sm); font-size: 12px; font-weight: 500;
+      color: var(--text-secondary); white-space: nowrap;
+    }
+    .right-tab:hover { color: var(--text-primary); background: var(--bg-hover); }
+    .right-tab.active { background: var(--bg-panel); color: var(--text-primary); font-weight: 600; box-shadow: var(--shadow-sm); border: 1px solid var(--border-hairline); }
+
+    .right-content { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+    .panel-card {
+      background: var(--bg-panel); border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-md); padding: 11px 12px; box-shadow: var(--shadow-sm);
+    }
+    .panel-title { font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+
+    /* Diff 视图 */
+    .diff-file-row { display: flex; align-items: center; justify-content: space-between; font-size: 12px; padding: 4px 0; font-family: var(--font-mono); }
+    .diff-code {
+      font-family: var(--font-mono); font-size: 11.5px; line-height: 1.55;
+      border-radius: var(--radius-sm); overflow-x: auto; border: 1px solid var(--border-hairline); background: var(--bg-elevated);
+    }
+    .diff-line { display: flex; padding: 1px 8px; white-space: pre; }
+    .diff-ln { width: 28px; flex-shrink: 0; color: var(--text-muted); user-select: none; }
+    .diff-del { background: var(--red-soft); color: var(--red); }
+    .diff-add { background: var(--green-soft); color: var(--green); }
+
+    /* 表格与图表 */
+    table.data-tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.data-tbl th, table.data-tbl td {
+      padding: 6px 8px; border-bottom: 1px solid var(--border-hairline); text-align: left;
+    }
+    table.data-tbl th { color: var(--text-muted); font-weight: 600; font-size: 11px; }
+
+    /* 评审清单 */
+    .check-item {
+      display: flex; align-items: flex-start; gap: 8px; padding: 7px 0;
+      border-bottom: 1px solid var(--border-hairline); font-size: 12.5px; cursor: pointer;
+    }
+    .check-item:last-child { border-bottom: none; }
+    .check-item input { margin-top: 3px; accent-color: var(--accent); }
+    .check-item.checked span { text-decoration: line-through; color: var(--text-muted); }
+
+    /* 模拟工作浏览器 */
+    .browser-frame {
+      border: 1px solid var(--border-strong); border-radius: var(--radius-md);
+      overflow: hidden; background: var(--bg-elevated);
+    }
+    .browser-bar {
+      background: var(--bg-muted); padding: 6px 8px; display: flex; align-items: center; gap: 6px;
+      border-bottom: 1px solid var(--border-hairline); font-size: 11px; font-family: var(--font-mono);
+    }
+    .browser-viewport { padding: 12px; position: relative; min-height: 195px; background: var(--bg-panel); }
+    .sem-box {
+      border: 1.5px dashed var(--accent); background: var(--accent-soft);
+      border-radius: 6px; padding: 7px 9px; margin-top: 8px; position: relative; font-size: 12px;
+    }
+    .sem-tag {
+      position: absolute; top: -9px; left: 8px; background: var(--accent); color: #fff;
+      font-family: var(--font-mono); font-size: 10px; padding: 0 5px; border-radius: 4px;
+    }
+
+    /* ============================================================
+       5. 设置与扩展中心模态弹窗
+       ============================================================ */
+    .modal-backdrop {
+      display: none; position: fixed; inset: 0; background: rgba(18, 17, 15, 0.52);
+      backdrop-filter: blur(4px); z-index: 100; align-items: center; justify-content: center; padding: 20px;
+    }
+    .modal-backdrop.open { display: flex; animation: fadeSlideUp 0.18s var(--ease); }
+    .modal-shell {
+      width: 100%; max-width: 820px; height: 560px; max-height: 88vh;
+      background: var(--bg-panel); border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg); box-shadow: var(--shadow-lg);
+      display: grid; grid-template-columns: 196px 1fr; overflow: hidden;
+    }
+    .modal-nav {
+      background: var(--bg-shell); border-right: 1px solid var(--border-hairline);
+      padding: 16px 10px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .modal-nav-title { font-size: 13px; font-weight: 700; padding: 0 8px 10px; }
+    .modal-tab {
+      text-align: left; padding: 8px 10px; border-radius: var(--radius-sm);
+      font-size: 12.5px; color: var(--text-secondary);
+    }
+    .modal-tab:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .modal-tab.active { background: var(--bg-panel); color: var(--text-primary); font-weight: 600; box-shadow: var(--shadow-sm); }
+    .modal-main { display: flex; flex-direction: column; min-height: 0; }
+    .modal-head {
+      padding: 14px 18px; border-bottom: 1px solid var(--border-hairline);
+      display: flex; align-items: center; justify-content: space-between; font-weight: 700; font-size: 14px;
+    }
+    .modal-body { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 12px; }
+
+    .ext-card {
+      background: var(--bg-elevated); border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-md); padding: 11px 13px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .ext-card.error { border-color: rgba(201, 59, 48, 0.45); background: var(--red-soft); }
+    .ext-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .source-tag { font-size: 10.5px; padding: 1px 6px; border-radius: 4px; font-family: var(--font-mono); background: var(--bg-muted); color: var(--text-secondary); }
+    .source-tag.builtin { background: var(--green-soft); color: var(--green); }
+    .source-tag.team { background: var(--amber-soft); color: var(--amber); }
+    .source-tag.local { background: var(--accent-soft); color: var(--accent); }
+
+    /* 开关控件 */
+    .switch {
+      width: 34px; height: 19px; border-radius: 99px; background: var(--border-strong);
+      position: relative; transition: background 0.16s; flex-shrink: 0;
+    }
+    .switch::after {
+      content: ""; position: absolute; top: 2.5px; left: 2.5px; width: 14px; height: 14px;
+      border-radius: 50%; background: #fff; transition: transform 0.16s var(--ease);
+    }
+    .switch.on { background: var(--accent); }
+    .switch.on::after { transform: translateX(15px); }
+
+    /* Toast 轻提示 */
+    .toast-box {
+      position: fixed; bottom: 20px; right: 20px; z-index: 200;
+      display: flex; flex-direction: column; gap: 8px; pointer-events: none;
+    }
+    .toast {
+      background: var(--text-primary); color: var(--bg-panel);
+      padding: 9px 14px; border-radius: var(--radius-md); font-size: 12.5px;
+      box-shadow: var(--shadow-md); animation: fadeSlideUp 0.2s var(--ease);
+    }
+  </style>
+</head>
+<body>
+  <!-- 1. 自定义桌面端标题栏 -->
+  <header class="titlebar">
+    <div class="tb-left">
+      <div class="mac-lights" title="macOS 窗口控件">
+        <span class="mac-dot close"></span>
+        <span class="mac-dot min"></span>
+        <span class="mac-dot max"></span>
+      </div>
+      <div class="brand-mark">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="19" height="19" rx="5.5" stroke="currentColor" stroke-width="1.8" />
+          <circle cx="8.5" cy="9" r="2" fill="var(--accent)" />
+          <circle cx="15.5" cy="9" r="2" fill="currentColor" />
+          <circle cx="12" cy="15.5" r="2" fill="currentColor" />
+          <path d="M10.2 9h3.6M9.5 10.6l1.7 3.2M14.5 10.6l-1.7 3.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+        </svg>
+        <span>CreaOne</span><span class="brand-serif">Workbench</span>
+      </div>
+      <span class="pill-badge" title="本地常驻 Daemon 解耦运行">
+        <span class="status-dot"></span>本地 Runtime · 127.0.0.1
+      </span>
+      <button class="os-switch-btn" id="osSwitchBtn" title="预览 Mac 与 Windows 标题栏样式切换">
+        <span id="osSwitchLabel">切换 Win 样式</span>
+      </button>
+    </div>
+
+    <div class="tb-center">
+      <div class="breadcrumb">
+        <span id="crumbSpace">项目空间</span>
+        <span>/</span>
+        <strong id="crumbTarget" style="color:var(--text-primary)">creaone-api</strong>
+        <span class="kbd" title="全局快捷呼出">Alt+Space</span>
+      </div>
+    </div>
+
+    <div class="tb-right">
+      <select class="model-select" id="modelSelect" title="切换当前主模型">
+        <option value="Claude Sonnet 4.5">主模型: Claude Sonnet 4.5</option>
+        <option value="DeepSeek-V3">主模型: DeepSeek-V3 (中转)</option>
+        <option value="GPT-4o">主模型: GPT-4o</option>
+      </select>
+      <span class="pill-badge" title="系统提示词前缀稳定，辅助模型已就绪">
+        Cache 命中 · 辅助: Haiku
+      </span>
+      <button class="icon-btn" id="themeBtn" title="切换浅色 / 暗色主题">☀ 浅色</button>
+      <button class="icon-btn" id="toggleRightBtn" title="展开/折叠右侧上下文面板">面板</button>
+      <button class="icon-btn primary" id="openSettingsBtn">⚙ 插件与设置</button>
+      <div class="win-controls" title="Windows 窗口控件（关闭将最小化至托盘）">
+        <button class="win-btn" onclick="showToast('已最小化窗口，本地 Runtime 在托盘继续保活')">─</button>
+        <button class="win-btn">□</button>
+        <button class="win-btn close" onclick="showToast('点击 × 已最小化到系统托盘，任务不中断')">✕</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 2. 主三栏工作台 -->
+  <div class="workspace-layout" id="workspaceLayout">
+    <!-- 左侧导航栏 -->
+    <aside class="sidebar">
+      <button class="new-chat-btn" id="newChatBtn">+ 新建对话</button>
+      <div class="search-box">
+        <span style="color:var(--text-muted)">⌕</span>
+        <input id="sessionSearch" type="text" placeholder="检索历史会话..." />
+        <span class="fts-tag">FTS5</span>
+      </div>
+
+      <div class="sidebar-scroll">
+        <div>
+          <div class="nav-group-title"><span>工作空间</span><span>项目 / 个人</span></div>
+          <button class="nav-item active" data-space="creaone-api" data-kind="项目空间">
+            <span>⌘</span><span>creaone-api</span><span class="sub">编码</span>
+          </button>
+          <button class="nav-item" data-space="order-web" data-kind="项目空间">
+            <span>⌘</span><span>order-web</span><span class="sub">排查</span>
+          </button>
+          <button class="nav-item" data-space="日常办公与数据" data-kind="个人空间">
+            <span>◈</span><span>日常办公与数据</span><span class="sub">个人</span>
+          </button>
+          <button class="nav-item" data-space="产品评审台" data-kind="个人空间">
+            <span>◈</span><span>产品评审台</span><span class="sub">个人</span>
+          </button>
+        </div>
+
+        <div>
+          <div class="nav-group-title">
+            <span>最近会话 <span id="sessionCount" style="font-weight:400">(8)</span></span>
+            <div class="view-mode-switch" title="切换会话分组方式">
+              <button class="view-mode-btn active" data-gmode="space" onclick="setSessionGroupMode('space')">按空间</button>
+              <button class="view-mode-btn" data-gmode="time" onclick="setSessionGroupMode('time')">按时间</button>
+            </div>
+          </div>
+          <div id="sessionList" style="display:flex;flex-direction:column;gap:4px;"></div>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="plugin-status-card" id="footerExtBtn">
+          <div class="top">
+            <span>已启用插件 <span id="pluginCountText" style="color:var(--accent)">4/5</span></span>
+            <span style="font-size:11px;color:var(--green)">● 正常</span>
+          </div>
+          <div class="bot">团队配置已同步 · 1 个损坏插件已隔离</div>
+        </button>
+      </div>
+    </aside>
+
+    <!-- 中间主交互区 -->
+    <main class="main-stage">
+      <div class="stage-header">
+        <div class="scene-tabs" id="sceneTabs">
+          <button class="scene-tab active" data-scene="coding"><span class="dot"></span>编码工作</button>
+          <button class="scene-tab" data-scene="triage"><span class="dot"></span>问题排查</button>
+          <button class="scene-tab" data-scene="review"><span class="dot"></span>需求评审</button>
+          <button class="scene-tab" data-scene="office"><span class="dot"></span>办公文档与数据</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-muted)">
+          <span>权限模式:</span>
+          <span class="pill-badge" style="color:var(--text-primary)">L2 自动快照 · L3 弹窗审批</span>
+        </div>
+      </div>
+
+      <!-- Prompt Cache 延迟生效提示条 -->
+      <div class="cache-notice" id="cacheNotice">
+        <span>⚡ 检测到插件/技能或记忆变更：为保护当前对话 Prompt Cache，新配置将在下个会话生效。</span>
+        <button class="btn btn-subtle" style="padding:3px 9px;font-size:11px" onclick="refreshContextCache()">立即刷新上下文</button>
+      </div>
+
+      <!-- 消息流 -->
+      <div class="chat-scroll" id="chatScroll"></div>
+
+      <!-- 底部复合输入区 -->
+      <div class="composer-wrap">
+        <div class="composer-box">
+          <!-- Skill 弹出选择面板 -->
+          <div class="skill-popover" id="skillPopover"></div>
+
+          <div class="composer-tags" id="composerTags">
+            <span class="tag-chip" id="mountedToolsBadge">按需挂载: 文件快照 · Shell · 只读Subagent</span>
+          </div>
+
+          <textarea class="composer-input" id="composerInput" placeholder="输入任务指令，或点击下方「⚡ 选择 Skill」快速调用团队工作法（按 Enter 发送）..."></textarea>
+
+          <div class="composer-bar">
+            <div class="composer-tools">
+              <button class="btn btn-subtle" id="attachFileBtn" style="padding:4px 9px;font-size:12px">📎 拖入/附加文件</button>
+              <button class="btn btn-subtle" id="skillMenuBtn" style="padding:4px 9px;font-size:12px">⚡ 选择 Skill</button>
+              <button class="btn btn-subtle" onclick="openSettingsModal('mcp')" style="padding:4px 9px;font-size:12px">🔌 MCP (2 在线)</button>
+            </div>
+            <button class="send-btn" id="sendBtn">发送 ↵</button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- 右侧按需上下文面板 -->
+    <aside class="right-panel" id="rightPanel">
+      <div class="right-tabs" id="rightTabs">
+        <button class="right-tab active" data-rtab="diff">代码与 Diff</button>
+        <button class="right-tab" data-rtab="table">表格与图表</button>
+        <button class="right-tab" data-rtab="review">评审清单</button>
+        <button class="right-tab" data-rtab="browser">工作浏览器</button>
+      </div>
+      <div class="right-content" id="rightContent"></div>
+    </aside>
+  </div>
+
+  <!-- 3. 设置与扩展中心模态弹窗 -->
+  <div class="modal-backdrop" id="settingsModal">
+    <div class="modal-shell">
+      <nav class="modal-nav">
+        <div class="modal-nav-title">CreaOne 设置中心</div>
+        <button class="modal-tab active" data-mtab="plugins">🧩 插件与技能</button>
+        <button class="modal-tab" data-mtab="models">🔑 模型与安全</button>
+        <button class="modal-tab" data-mtab="mcp">🔌 MCP 与团队包</button>
+        <button class="modal-tab" data-mtab="memory">🧠 两级记忆</button>
+      </nav>
+      <div class="modal-main">
+        <div class="modal-head">
+          <span id="modalTitle">插件与 Skill 扩展体系</span>
+          <button class="icon-btn" id="closeModalBtn">✕ 关闭</button>
+        </div>
+        <div class="modal-body" id="modalBody"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-box" id="toastBox"></div>
+
+  <script>
+    /* ============================================================
+       全局应用状态与示例数据（完整映射 DESIGN.md）
+       ============================================================ */
+    const state = {
+      scene: "coding",
+      rtab: "diff",
+      mtab: "plugins",
+      rightCollapsed: false,
+      activeSessionId: "s1",
+      sessionGroupMode: "space", // space | time
+      collapsedSpaces: {},
+      approvalStatus: "pending", // pending | approved | rejected
+      diffReverted: false,
+      browserPartition: "persist", // persist | ephemeral
+      browserHandoff: false,
+      attachedFiles: [],
+      selectedSkill: null,
+      cacheDirty: false,
+      plugins: [
+        { id: "coding-essentials", name: "编码与快照套件", ver: "1.2.0", source: "builtin", desc: "含代码检索、Patch 快照拦截、单测排查 Skill", enabled: true, status: "ok" },
+        { id: "office-suite", name: "纯 Node 办公套件", ver: "1.1.0", source: "builtin", desc: "零 Python 依赖读写 Excel/Word/CSV/PDF 并输出图表", enabled: true, status: "ok" },
+        { id: "review-triage-kit", name: "评审与排查工具箱", ver: "1.0.3", source: "builtin", desc: "结构化需求评审卡片与线上日志定位模板", enabled: true, status: "ok" },
+        { id: "work-browser", name: "内置双会话工作浏览器", ver: "1.0.0", source: "builtin", desc: "CDP 语义定位、observationId 校验与人工接管", enabled: true, status: "ok" },
+        { id: "team-release-helper", name: "发版与变更检查插件", ver: "1.0.0", source: "team", desc: "团队订阅同步：含发版核对 Skill 与 GitLab 只读 MCP", enabled: false, status: "ok" },
+        { id: "broken-legacy-demo", name: "旧版工单导出插件", ver: "0.2.1", source: "local", desc: "位于 ~/.creaone/plugins/broken-legacy-demo/", enabled: true, status: "error", error: "Zod 校验失败：plugin.json 缺少必填字段 tools[0].riskLevel（已单插件隔离，不影响主程序运行）" }
+      ],
+      skills: [
+        { id: "code-review", name: "代码变更审查与风险扫描", scene: "coding", source: "内置", desc: "检查边界条件、并发隐患与快照可回滚性" },
+        { id: "bug-triage", name: "502/超时根因排查 SOP", scene: "triage", source: "内置", desc: "串联日志关键词、只读 DB 与内网监控观察" },
+        { id: "prd-review", name: "团队需求评审五维检查", scene: "review", source: "团队", desc: "输出风险/边界/影响模块/测试建议结构化报告" },
+        { id: "excel-clean", name: "Excel 清洗与部门汇总", scene: "office", source: "内置", desc: "纯 Node 聚合统计并生成图表与周报草稿" }
+      ],
+      spaces: [
+        { name: "creaone-api", kind: "项目空间", icon: "⌘", defaultScene: "coding" },
+        { name: "order-web", kind: "项目空间", icon: "⌘", defaultScene: "triage" },
+        { name: "日常办公与数据", kind: "个人空间", icon: "◈", defaultScene: "office" },
+        { name: "产品评审台", kind: "个人空间", icon: "◈", defaultScene: "review" }
+      ],
+      sessions: [
+        { id: "s1", title: "修复 Token 刷新并发 502 隐患", scene: "coding", sceneLabel: "编码", space: "creaone-api", time: "刚刚" },
+        { id: "s5", title: "重构 SQLite 快照清理定时任务", scene: "coding", sceneLabel: "编码", space: "creaone-api", time: "昨天" },
+        { id: "s2", title: "排查网关早高峰 504 告警日志", scene: "triage", sceneLabel: "排查", space: "order-web", time: "25 分钟前" },
+        { id: "s6", title: "支付回调签名校验失败定位", scene: "triage", sceneLabel: "排查", space: "order-web", time: "2 天前" },
+        { id: "s3", title: "订单改价需求 PRD v2.3 评审", scene: "review", sceneLabel: "评审", space: "产品评审台", time: "2 小时前" },
+        { id: "s7", title: "积分清零规则交互稿边界评审", scene: "review", sceneLabel: "评审", space: "产品评审台", time: "3 天前" },
+        { id: "s4", title: "Q4 各部门采购明细清洗与汇总", scene: "office", sceneLabel: "办公", space: "日常办公与数据", time: "昨天" },
+        { id: "s8", title: "11 月研发效能周报模板生成", scene: "office", sceneLabel: "办公", space: "日常办公与数据", time: "上周" }
+      ],
+      reviewItems: [
+        { id: "r1", level: "高危", text: "改价后未校验优惠券门槛重算，可能导致负金额下单", done: true },
+        { id: "r2", level: "高危", text: "缺少并发锁：客服后台与用户端同时触发退款/改价存在竞态", done: false },
+        { id: "r3", level: "边界", text: "部分退款订单是否允许再次改价未在 PRD 第 3.2 节明确", done: false },
+        { id: "r4", level: "测试", text: "需补充小数精度四舍五入与跨币种对账回归用例", done: true }
+      ],
+      memories: [
+        { id: "m1", scope: "user", title: "工作汇报习惯", content: "输出周报或排查总结时先给 3 条核心结论，再列具体数据与行动项。" },
+        { id: "m2", scope: "user", title: "办公输出偏好", content: "表格清洗后优先保留原始列命名，同时单独输出一页汇总 Sheet。" },
+        { id: "m3", scope: "project", title: "creaone-api 构建约定", content: "使用 pnpm test:unit 跑单测，禁止直接修改 production.env。" }
+      ],
+      mcps: [
+        { id: "gitlab-readonly", name: "GitLab 只读检索 MCP", transport: "streamable-http", enabled: true },
+        { id: "pg-readonly", name: "测试库只读查询 MCP", transport: "stdio", enabled: true },
+        { id: "feishu-docs", name: "飞书文档协作 MCP", transport: "sse", enabled: false }
+      ]
+    };
+
+    const sceneToolMap = {
+      coding: "按需挂载: 文件快照 · Shell (UTF-8) · 只读 Subagent",
+      triage: "按需挂载: 日志检索 · 工作浏览器 (CDP) · GitLab/DB MCP",
+      review: "按需挂载: 纯 Node Word/PDF 解析 · 结构化评审 · 并行复核 Subagent",
+      office: "按需挂载: 纯 Node Excel/Word/CSV 引擎 · 数据统计图表"
+    };
+
+    const sceneDefaultRTab = {
+      coding: "diff",
+      triage: "browser",
+      review: "review",
+      office: "table"
+    };
+
+    /* ============================================================
+       轻量 Toast 通知
+       ============================================================ */
+    function showToast(msg) {
+      const box = document.getElementById("toastBox");
+      const el = document.createElement("div");
+      el.className = "toast";
+      el.textContent = msg;
+      box.appendChild(el);
+      setTimeout(() => el.remove(), 2800);
+    }
+
+    /* ============================================================
+       渲染左侧会话列表（支持按项目空间分组 / 按时间平铺 + FTS5 搜索）
+       ============================================================ */
+    function renderSessions() {
+      const q = document.getElementById("sessionSearch").value.trim().toLowerCase();
+      const filtered = state.sessions.filter(s =>
+        !q || s.title.toLowerCase().includes(q) || s.sceneLabel.includes(q) || s.space.toLowerCase().includes(q)
+      );
+      document.getElementById("sessionCount").textContent = `(${filtered.length})`;
+      document.querySelectorAll(".view-mode-btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.gmode === state.sessionGroupMode);
+      });
+      const container = document.getElementById("sessionList");
+
+      if (filtered.length === 0) {
+        container.innerHTML = `<div style="padding:12px;font-size:12px;color:var(--text-muted)">无匹配会话</div>`;
+        return;
+      }
+
+      if (state.sessionGroupMode === "time") {
+        container.innerHTML = filtered.map(s => `
+          <button class="session-item ${s.id === state.activeSessionId ? "active" : ""}" onclick="selectSession('${s.id}')">
+            <div class="session-title">${s.title}</div>
+            <div class="session-meta">
+              <span class="scene-chip">${s.sceneLabel}</span>
+              <span>${s.space}</span>
+              <span style="margin-left:auto">${s.time}</span>
+            </div>
+          </button>
+        `).join("");
+        return;
+      }
+
+      // 默认按工作空间分组展示
+      container.innerHTML = state.spaces.map(sp => {
+        const items = filtered.filter(s => s.space === sp.name);
+        if (items.length === 0) return "";
+        const isCollapsed = !q && !!state.collapsedSpaces[sp.name];
+        return `
+          <div class="session-group ${isCollapsed ? "collapsed" : ""}">
+            <div class="session-group-head">
+              <button class="session-group-toggle" onclick="toggleSpaceGroup('${sp.name}')">
+                <span>${isCollapsed ? "▸" : "▾"}</span>
+                <span>${sp.icon}</span>
+                <span class="name">${sp.name}</span>
+                <span class="session-group-cnt">${items.length}</span>
+              </button>
+              <button class="group-add-btn" title="在 ${sp.name} 中新建会话" onclick="createSessionInSpace('${sp.name}')">+</button>
+            </div>
+            <div class="session-group-list">
+              ${items.map(s => `
+                <button class="session-item ${s.id === state.activeSessionId ? "active" : ""}" onclick="selectSession('${s.id}')">
+                  <div class="session-title">${s.title}</div>
+                  <div class="session-meta">
+                    <span class="scene-chip">${s.sceneLabel}</span>
+                    <span style="margin-left:auto">${s.time}</span>
+                  </div>
+                </button>
+              `).join("")}
+            </div>
+          </div>`;
+      }).join("");
+    }
+
+    function setSessionGroupMode(mode) {
+      state.sessionGroupMode = mode;
+      renderSessions();
+    }
+
+    function toggleSpaceGroup(spaceName) {
+      state.collapsedSpaces[spaceName] = !state.collapsedSpaces[spaceName];
+      renderSessions();
+    }
+
+    function selectSession(sessionId) {
+      const s = state.sessions.find(x => x.id === sessionId);
+      if (!s) return;
+      state.activeSessionId = s.id;
+      state.collapsedSpaces[s.space] = false;
+      syncActiveSpaceNav(s.space);
+      switchScene(s.scene, s.space);
+    }
+
+    function syncActiveSpaceNav(spaceName) {
+      document.querySelectorAll(".nav-item").forEach(n => {
+        n.classList.toggle("active", n.dataset.space === spaceName);
+      });
+    }
+
+    function createSessionInSpace(spaceName) {
+      const sp = state.spaces.find(x => x.name === spaceName) || state.spaces[0];
+      const sceneLabelMap = { coding: "编码", triage: "排查", review: "评审", office: "办公" };
+      const newId = `s-${Date.now()}`;
+      state.sessions.unshift({
+        id: newId,
+        title: `新对话 · ${sp.name}`,
+        scene: sp.defaultScene,
+        sceneLabel: sceneLabelMap[sp.defaultScene],
+        space: sp.name,
+        time: "刚刚"
+      });
+      state.activeSessionId = newId;
+      state.collapsedSpaces[sp.name] = false;
+      syncActiveSpaceNav(sp.name);
+      switchScene(sp.defaultScene, sp.name);
+      document.getElementById("chatScroll").innerHTML = `
+        <div class="msg-row anim-in" style="margin-top:40px;text-align:center;color:var(--text-secondary)">
+          <div style="font-family:var(--font-serif);font-size:26px;color:var(--text-primary)">${sp.name} · 新会话已就绪</div>
+          <p style="font-size:13px;margin-top:6px">切换上方场景模式，或拖入代码/Excel/Word/截图直接开始协作。</p>
+        </div>`;
+      showToast(`已在「${sp.name}」创建新会话`);
+    }
+
+    /* ============================================================
+       渲染中间主对话流（按 4 大场景真实呈现）
+       ============================================================ */
+    function renderChat() {
+      const chat = document.getElementById("chatScroll");
+      let html = "";
+
+      if (state.scene === "coding") {
+        const appr = state.approvalStatus;
+        html = `
+          <div class="msg-row anim-in">
+            <div class="msg-user">排查并修复 <code>src/auth/token.ts</code> 在并发刷新时偶发 502 的问题，改前记得留快照，改完帮我跑下认证单测。</div>
+          </div>
+          <div class="msg-row anim-in">
+            <div class="msg-assistant">
+              <div class="msg-head"><span class="agent-avatar">C</span><strong>CreaOne Main</strong><span>· 编码模式 · 已命中 2 条项目记忆</span></div>
+              <div class="trace-card">
+                <button class="trace-summary" onclick="this.nextElementSibling.classList.toggle('collapsed')">
+                  <span>✓ 已完成 3 步前置分析与快照保护（含 1 个同进程只读 Subagent）</span>
+                  <span style="font-family:var(--font-mono)">展开/收起 ▾</span>
+                </button>
+                <div class="trace-body">
+                  <div class="trace-step"><span class="badge sub">Subagent</span><span>只读调研：分析 <code>token.ts</code> 与调用方重试逻辑</span><span class="time">0.9s</span></div>
+                  <div class="trace-step"><span class="badge">Snapshot</span><span>写入前自动快照已存入 <code>~/.creaone/snapshots/</code></span><span class="time">0.1s</span></div>
+                  <div class="trace-step"><span class="badge">Patch</span><span>已为 <code>refreshToken()</code> 增加单飞互斥 Promise 锁</span><span class="time">0.2s</span></div>
+                </div>
+              </div>
+              <div class="msg-prose">
+                <p>定位原因：并发请求同时遇到 Token 过期时各自发起刷新请求，旧 Refresh Token 立即失效导致第二个请求返回 502。</p>
+                <p>已在 <code>src/auth/token.ts</code> 加入 <code>inflightRefresh</code> 合并锁并写入防护，右侧 <strong>代码与 Diff</strong> 面板可查看改动或随时一键撤销。下一步需运行单测验证：</p>
+              </div>
+              <div class="approval-card ${appr === "approved" ? "done" : appr === "rejected" ? "rejected" : ""}">
+                <div class="approval-top">
+                  <span>终端命令审批 · Windows UTF-8 / 进程树受控</span>
+                  <span class="risk-pill ${appr === "approved" ? "ok" : appr === "rejected" ? "no" : ""}">
+                    ${appr === "pending" ? "L3 等待确认" : appr === "approved" ? "✓ 已允许并执行通过" : "✕ 已拒绝执行"}
+                  </span>
+                </div>
+                <div class="cmd-box">pnpm test:unit src/auth/token.test.ts</div>
+                ${appr === "pending" ? `
+                  <div class="approval-actions">
+                    <button class="btn btn-accent" onclick="handleApproval('approved')">允许本次</button>
+                    <button class="btn btn-subtle" onclick="handleApproval('approved', true)">本会话项目内放行</button>
+                    <button class="btn btn-danger" onclick="handleApproval('rejected')">拒绝</button>
+                  </div>
+                ` : appr === "approved" ? `
+                  <div class="cmd-box" style="color:var(--green)">✓ [UTF-8] PASS src/auth/token.test.ts (6/6 测试通过, 耗时 412ms)</div>
+                ` : `
+                  <div style="font-size:12px;color:var(--red)">已将拒绝反馈注入上下文，等待用户进一步指示。</div>
+                `}
+              </div>
+            </div>
+          </div>`;
+      } else if (state.scene === "triage") {
+        html = `
+          <div class="msg-row anim-in">
+            <div class="msg-user">早高峰 9:15 网关出现一波 504 超时告警，帮我结合本地日志和公司内网监控看板查下根因。</div>
+          </div>
+          <div class="msg-row anim-in">
+            <div class="msg-assistant">
+              <div class="msg-head"><span class="agent-avatar">C</span><strong>CreaOne Main</strong><span>· 问题排查模式</span></div>
+              <div class="trace-card">
+                <button class="trace-summary" onclick="this.nextElementSibling.classList.toggle('collapsed')">
+                  <span>✓ 已检索本地日志与内网监控观察（obs_8f3a）</span><span>展开/收起 ▾</span>
+                </button>
+                <div class="trace-body">
+                  <div class="trace-step"><span class="badge">LogSearch</span><span>匹配到 47 条 <code>upstream timed out (order-service)</code></span><span class="time">0.4s</span></div>
+                  <div class="trace-step"><span class="badge">Browser</span><span>持久化工作浏览器已读取内网 Grafana 面板，校验 <code>obs_8f3a</code></span><span class="time">1.1s</span></div>
+                </div>
+              </div>
+              <div class="msg-prose">
+                <p>初步排查结论：9:14 分 <code>order-service</code> 数据库连接池等待队列打满，原因是慢查询 <code>SELECT * FROM order_snapshot...</code> 未命中索引。</p>
+                <p>提示：如需进一步点开内网告警详情页中的受保护审计日志，可在右侧 <strong>工作浏览器</strong> 点击「人工接管登录」完成 SSO 二次验证后交还给我。</p>
+              </div>
+            </div>
+          </div>`;
+      } else if (state.scene === "review") {
+        html = `
+          <div class="msg-row anim-in">
+            <div class="msg-user">📎 已附加 <code>订单改价需求_PRD_v2.3.docx</code>，请结合 <code>order-web</code> 代码做一轮结构化需求评审。</div>
+          </div>
+          <div class="msg-row anim-in">
+            <div class="msg-assistant">
+              <div class="msg-head"><span class="agent-avatar">C</span><strong>CreaOne Main</strong><span>· 需求评审模式 · 结构化输出</span></div>
+              <div class="trace-card">
+                <button class="trace-summary" onclick="this.nextElementSibling.classList.toggle('collapsed')">
+                  <span>✓ 纯 Node 解析 Word 文档 + 并行 Subagent 代码影响面分析</span><span>展开/收起 ▾</span>
+                </button>
+                <div class="trace-body">
+                  <div class="trace-step"><span class="badge">Office</span><span><code>mammoth</code> 提取 18 页 PRD 文本（零 Python 依赖）</span><span class="time">0.3s</span></div>
+                  <div class="trace-step"><span class="badge sub">Subagent</span><span>并行检查 <code>pricing-calc.ts</code> 与退款状态机实现</span><span class="time">1.2s</span></div>
+                </div>
+              </div>
+              <div class="struct-card">
+                <div style="display:flex;justify-content:space-between;align-items:center">
+                  <strong>📋 结构化需求评审报告（已同步右侧可勾选清单）</strong>
+                  <span class="source-tag team">PRD Review Skill</span>
+                </div>
+                <div class="struct-grid">
+                  <div class="stat-mini"><div class="k">高危阻塞风险</div><div class="v" style="color:var(--red)">2 项</div></div>
+                  <div class="stat-mini"><div class="k">缺失边界定义</div><div class="v" style="color:var(--amber)">1 项</div></div>
+                  <div class="stat-mini"><div class="k">核心影响模块</div><div class="v">4 个</div></div>
+                </div>
+                <div class="artifact-row">
+                  <span style="font-size:12px">📄 订单改价_需求评审意见书.docx（纯 Node 生成）</span>
+                  <button class="btn btn-subtle" style="padding:4px 10px" onclick="showToast('已导出 Word 评审报告至工作目录')">导出 Word</button>
+                </div>
+              </div>
+            </div>
+          </div>`;
+      } else {
+        html = `
+          <div class="msg-row anim-in">
+            <div class="msg-user">📎 已附加 <code>Q4各部门采购明细.xlsx</code>，帮我清洗异常空行，按部门统计金额并生成可视化汇总表。</div>
+          </div>
+          <div class="msg-row anim-in">
+            <div class="msg-assistant">
+              <div class="msg-head"><span class="agent-avatar">C</span><strong>CreaOne Main</strong><span>· 办公文档与数据模式</span></div>
+              <div class="trace-card">
+                <button class="trace-summary" onclick="this.nextElementSibling.classList.toggle('collapsed')">
+                  <span>✓ 纯 Node 办公引擎处理完成（exceljs + 统计汇总，无需安装 Python）</span><span>展开/收起 ▾</span>
+                </button>
+                <div class="trace-body">
+                  <div class="trace-step"><span class="badge">ExcelJS</span><span>读取 1,420 行明细，自动剔除 14 条重复与空金额行</span><span class="time">0.3s</span></div>
+                  <div class="trace-step"><span class="badge">Chart</span><span>生成部门采购对比柱状图，已推送至右侧面板</span><span class="time">0.1s</span></div>
+                </div>
+              </div>
+              <div class="struct-card">
+                <strong>📊 Q4 采购数据清洗摘要</strong>
+                <div class="struct-grid">
+                  <div class="stat-mini"><div class="k">有效记录</div><div class="v">1,406 条</div></div>
+                  <div class="stat-mini"><div class="k">总金额</div><div class="v" style="color:var(--accent)">¥ 84.6 万</div></div>
+                  <div class="stat-mini"><div class="k">已清洗异常</div><div class="v" style="color:var(--green)">14 行</div></div>
+                </div>
+                <div class="artifact-row">
+                  <span style="font-size:12px">📊 Q4采购汇总_已清洗.xlsx（含原始页 + 统计 Sheet）</span>
+                  <button class="btn btn-accent" style="padding:4px 10px" onclick="showToast('已导出清洗后的 Excel 文件')">导出 .xlsx</button>
+                </div>
+              </div>
+            </div>
+          </div>`;
+      }
+
+      chat.innerHTML = html;
+      chat.scrollTop = chat.scrollHeight;
+    }
+
+    /* ============================================================
+       渲染右侧按需上下文面板（4 个 Tab）
+       ============================================================ */
+    function renderRightPanel() {
+      document.querySelectorAll(".right-tab").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.rtab === state.rtab);
+      });
+      const box = document.getElementById("rightContent");
+
+      if (state.rtab === "diff") {
+        const rev = state.diffReverted;
+        box.innerHTML = `
+          <div class="panel-card anim-in">
+            <div class="panel-title">
+              <span>本轮变更文件 (1)</span>
+              <span style="font-family:var(--font-mono);color:${rev ? "var(--text-muted)" : "var(--green)"}">${rev ? "已回滚快照" : "+11 / -2"}</span>
+            </div>
+            <div class="diff-file-row">
+              <span>${rev ? "↺" : "M"} src/auth/token.ts</span>
+              <span style="color:var(--text-muted)">SHA256 快照就绪</span>
+            </div>
+          </div>
+          <div class="panel-card anim-in">
+            <div class="panel-title">
+              <span>Unified Diff 对比</span>
+              <button class="btn ${rev ? "btn-subtle" : "btn-danger"}" style="padding:4px 9px;font-size:11.5px" onclick="toggleRevertDiff()">
+                ${rev ? "重做演示修改" : "↺ 一键撤销本轮修改"}
+              </button>
+            </div>
+            <div class="diff-code">
+              <div class="diff-line"><span class="diff-ln">38</span><span>let inflight: Promise&lt;string&gt; | null = null;</span></div>
+              <div class="diff-line"><span class="diff-ln">39</span><span>export async function refreshToken() {</span></div>
+              <div class="diff-line diff-del"><span class="diff-ln">40</span><span>- return await requestNewToken();</span></div>
+              <div class="diff-line diff-add"><span class="diff-ln">40</span><span>+ if (inflight) return inflight;</span></div>
+              <div class="diff-line diff-add"><span class="diff-ln">41</span><span>+ inflight = requestNewToken().finally(() =&gt; {</span></div>
+              <div class="diff-line diff-add"><span class="diff-ln">42</span><span>+   inflight = null;</span></div>
+              <div class="diff-line diff-add"><span class="diff-ln">43</span><span>+ });</span></div>
+              <div class="diff-line diff-add"><span class="diff-ln">44</span><span>+ return inflight;</span></div>
+              <div class="diff-line"><span class="diff-ln">45</span><span>}</span></div>
+            </div>
+          </div>`;
+      } else if (state.rtab === "table") {
+        box.innerHTML = `
+          <div class="panel-card anim-in">
+            <div class="panel-title">
+              <span>部门采购汇总（纯 Node 统计）</span>
+              <button class="btn btn-subtle" style="padding:3px 8px;font-size:11px" onclick="showToast('已导出 Excel 汇总文件')">导出 .xlsx</button>
+            </div>
+            <table class="data-tbl">
+              <thead><tr><th>部门</th><th>单数</th><th>金额(万)</th><th>环比</th></tr></thead>
+              <tbody>
+                <tr><td>研发中心</td><td>612</td><td>38.4</td><td style="color:var(--green)">-4.2%</td></tr>
+                <tr><td>产品与设计</td><td>284</td><td>19.8</td><td style="color:var(--amber)">+6.1%</td></tr>
+                <tr><td>市场运营</td><td>340</td><td>17.2</td><td style="color:var(--green)">-1.8%</td></tr>
+                <tr><td>行政人事</td><td>170</td><td>9.2</td><td style="color:var(--text-muted)">+0.3%</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="panel-card anim-in">
+            <div class="panel-title"><span>支出分布图（内联 SVG 图表）</span><span style="font-size:11px;color:var(--text-muted)">单位: 万元</span></div>
+            <svg viewBox="0 0 340 150" width="100%" aria-label="部门支出柱状图">
+              <line x1="30" y1="120" x2="325" y2="120" stroke="var(--border-strong)" stroke-width="1"/>
+              <g font-size="10" fill="var(--text-muted)" font-family="var(--font-sans)">
+                <rect x="48" y="24" width="38" height="96" rx="4" fill="var(--accent)" />
+                <text x="67" y="18" text-anchor="middle" fill="var(--text-primary)" font-weight="600">38.4</text>
+                <text x="67" y="136" text-anchor="middle">研发</text>
+
+                <rect x="122" y="70" width="38" height="50" rx="4" fill="var(--green)" />
+                <text x="141" y="64" text-anchor="middle" fill="var(--text-primary)" font-weight="600">19.8</text>
+                <text x="141" y="136" text-anchor="middle">产品</text>
+
+                <rect x="196" y="77" width="38" height="43" rx="4" fill="var(--accent)" opacity="0.72" />
+                <text x="215" y="71" text-anchor="middle" fill="var(--text-primary)" font-weight="600">17.2</text>
+                <text x="215" y="136" text-anchor="middle">市场</text>
+
+                <rect x="270" y="97" width="38" height="23" rx="4" fill="var(--border-strong)" />
+                <text x="289" y="91" text-anchor="middle" fill="var(--text-primary)" font-weight="600">9.2</text>
+                <text x="289" y="136" text-anchor="middle">行政</text>
+              </g>
+            </svg>
+          </div>`;
+      } else if (state.rtab === "review") {
+        const doneCnt = state.reviewItems.filter(i => i.done).length;
+        box.innerHTML = `
+          <div class="panel-card anim-in">
+            <div class="panel-title">
+              <span>评审确认清单 (${doneCnt}/${state.reviewItems.length})</span>
+              <button class="btn btn-subtle" style="padding:3px 8px;font-size:11px" onclick="showToast('已生成 Word 评审报告')">导出 Word</button>
+            </div>
+            <div>
+              ${state.reviewItems.map(item => `
+                <label class="check-item ${item.done ? "checked" : ""}">
+                  <input type="checkbox" ${item.done ? "checked" : ""} onchange="toggleReviewItem('${item.id}')" />
+                  <div>
+                    <span class="source-tag ${item.level === "高危" ? "local" : ""}" style="margin-right:5px">${item.level}</span>
+                    <span>${item.text}</span>
+                  </div>
+                </label>
+              `).join("")}
+            </div>
+          </div>`;
+      } else {
+        const isPersist = state.browserPartition === "persist";
+        box.innerHTML = `
+          <div class="panel-card anim-in" style="display:flex;flex-direction:column;gap:8px">
+            <div class="panel-title" style="margin-bottom:0">
+              <span>内置双会话浏览器</span>
+              <span class="source-tag builtin">免装 Chrome 扩展</span>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button class="btn ${isPersist ? "btn-accent" : "btn-subtle"}" style="flex:1;justify-content:center;font-size:11.5px;padding:5px" onclick="setBrowserMode('persist')">持久化工作浏览器</button>
+              <button class="btn ${!isPersist ? "btn-accent" : "btn-subtle"}" style="flex:1;justify-content:center;font-size:11.5px;padding:5px" onclick="setBrowserMode('ephemeral')">隔离临时浏览器</button>
+            </div>
+            <div style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">
+              Partition: ${isPersist ? "persist:creaone-work (保留登录态)" : "ephemeral:task-92a (用完即焚)"}
+            </div>
+          </div>
+
+          <div class="browser-frame anim-in">
+            <div class="browser-bar">
+              <span style="color:var(--green)">🔒</span>
+              <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${isPersist ? "https://grafana.internal/d/gateway-504" : "https://example.org/docs"}</span>
+              <span class="source-tag">obs_8f3a</span>
+            </div>
+            <div class="browser-viewport">
+              ${state.browserHandoff ? `
+                <div style="padding:14px;border:1px solid var(--amber);background:var(--amber-soft);border-radius:8px;display:flex;flex-direction:column;gap:8px">
+                  <strong style="color:var(--amber)">✋ 人工接管中（工作浏览器窗口已置顶）</strong>
+                  <p style="font-size:12px">请在弹出的内置浏览器窗口内完成 SSO 扫码或验证码校验，Agent 不会触碰您的密码。</p>
+                  <button class="btn btn-accent" onclick="toggleBrowserHandoff()">已完成验证，交还给 Agent</button>
+                </div>
+              ` : `
+                <div style="font-size:12px;color:var(--text-secondary)">CDP 语义观察视图（先看再动 · observationId 一次性失效）</div>
+                <div class="sem-box">
+                  <span class="sem-tag">@e1 · button</span>
+                  查看 order-service 慢查询堆栈详情 →
+                </div>
+                <div class="sem-box" style="border-color:var(--green);background:var(--green-soft)">
+                  <span class="sem-tag" style="background:var(--green)">@e2 · region</span>
+                  09:15 峰值连接池等待：98 / 100（P99 耗时 3,420ms）
+                </div>
+              `}
+            </div>
+          </div>
+
+          <div style="display:flex;gap:8px">
+            <button class="btn btn-subtle" style="flex:1;justify-content:center" onclick="toggleBrowserHandoff()">
+              ${state.browserHandoff ? "返回观察视图" : "✋ 人工接管登录"}
+            </button>
+            <button class="btn btn-subtle" onclick="showToast('已清除持久化工作浏览器登录态')">清除 Cookie</button>
+          </div>`;
+      }
+    }
+
+    /* ============================================================
+       设置与扩展中心弹窗渲染
+       ============================================================ */
+    function renderModal() {
+      document.querySelectorAll(".modal-tab").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.mtab === state.mtab);
+      });
+      const titles = {
+        plugins: "插件与 Skill 扩展体系（支持内置 + 自行扩展）",
+        models: "多模型配置与系统钥匙串安全",
+        mcp: "标准 MCP 客户端与团队配置包",
+        memory: "两级记忆管理（个人全局 / 当前项目）"
+      };
+      document.getElementById("modalTitle").textContent = titles[state.mtab];
+      const body = document.getElementById("modalBody");
+
+      if (state.mtab === "plugins") {
+        body.innerHTML = `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <div style="font-size:12px;color:var(--text-muted)">扫描目录：<code>assets/builtin/</code> · <code>~/.creaone/plugins/</code> · <code>~/.creaone/skills/</code></div>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-subtle" onclick="addCustomSkillDemo()">+ 新建自定义 Skill</button>
+              <button class="btn btn-accent" onclick="installLocalPluginDemo()">+ 导入本地插件 (.zip)</button>
+            </div>
+          </div>
+          ${state.plugins.map(p => `
+            <div class="ext-card ${p.status === "error" ? "error" : ""}">
+              <div class="ext-top">
+                <div style="display:flex;align-items:center;gap:7px">
+                  <strong>${p.name}</strong>
+                  <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted)">v${p.ver}</span>
+                  <span class="source-tag ${p.source}">${p.source === "builtin" ? "内置" : p.source === "team" ? "团队" : "自行扩展"}</span>
+                </div>
+                ${p.status === "error"
+                  ? `<span class="risk-pill no">已隔离</span>`
+                  : `<button class="switch ${p.enabled ? "on" : ""}" onclick="togglePlugin('${p.id}')" aria-label="切换插件状态"></button>`}
+              </div>
+              <div style="font-size:12px;color:${p.status === "error" ? "var(--red)" : "var(--text-secondary)"}">
+                ${p.status === "error" ? p.error : p.desc}
+              </div>
+            </div>
+          `).join("")}`;
+      } else if (state.mtab === "models") {
+        body.innerHTML = `
+          <div class="ext-card">
+            <div class="ext-top">
+              <strong>公司统一模型中转（OpenAI / Anthropic 兼容）</strong>
+              <span class="risk-pill ok">🔒 safeStorage 钥匙串已加密</span>
+            </div>
+            <div style="font-size:12px;color:var(--text-secondary)">API 地址：<code>https://ai-gateway.example.com/v1</code></div>
+            <div style="font-size:12px;color:var(--text-secondary)">个人子 Key：<code>sk-team-••••••••••••8f2a</code>（仅在内存解密，绝不落盘明文）</div>
+          </div>
+          <div class="ext-card">
+            <div class="ext-top">
+              <strong>辅助小模型（Utility Model）</strong>
+              <span class="source-tag builtin">省钱提速</span>
+            </div>
+            <div style="font-size:12px;color:var(--text-secondary)">用于异步生成会话标题与上下文达 75% 时的换窗压缩摘要，当前配置：<code>Claude Haiku / DeepSeek-Chat</code>。</div>
+          </div>`;
+      } else if (state.mtab === "mcp") {
+        body.innerHTML = `
+          <div class="ext-card">
+            <div class="ext-top">
+              <strong>团队配置包订阅（零服务端运维）</strong>
+              <button class="btn btn-accent" onclick="showToast('已从团队配置包增量同步 2 个技能与 1 个中转预设（个人 Key 未受影响）')">立即同步团队配置</button>
+            </div>
+            <div style="font-size:12px;color:var(--text-secondary)">订阅地址：<code>https://static.example.com/creaone/team-bundle.json</code></div>
+          </div>
+          ${state.mcps.map(m => `
+            <div class="ext-card">
+              <div class="ext-top">
+                <div><strong>${m.name}</strong> <span class="source-tag">${m.transport}</span></div>
+                <button class="switch ${m.enabled ? "on" : ""}" onclick="toggleMcp('${m.id}')"></button>
+              </div>
+            </div>
+          `).join("")}`;
+      } else {
+        body.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span style="font-size:12px;color:var(--text-muted)">个人记忆跨空间生效；项目记忆存放在 <code>.creaone/memory.md</code></span>
+            <button class="btn btn-accent" onclick="addMemoryDemo()">+ 记录新偏好</button>
+          </div>
+          ${state.memories.map(m => `
+            <div class="ext-card">
+              <div class="ext-top">
+                <div><span class="source-tag ${m.scope === "user" ? "builtin" : "team"}" style="margin-right:6px">${m.scope === "user" ? "个人记忆" : "项目记忆"}</span><strong>${m.title}</strong></div>
+                <button class="btn btn-subtle" style="padding:2px 8px;font-size:11px" onclick="deleteMemory('${m.id}')">删除</button>
+              </div>
+              <div style="font-size:12px;color:var(--text-secondary)">${m.content}</div>
+            </div>
+          `).join("")}`;
+      }
+    }
+
+    /* ============================================================
+       交互动作处理函数
+       ============================================================ */
+    function switchScene(scene, spaceName) {
+      state.scene = scene;
+      state.rtab = sceneDefaultRTab[scene];
+      document.querySelectorAll(".scene-tab").forEach(b => b.classList.toggle("active", b.dataset.scene === scene));
+      document.getElementById("mountedToolsBadge").textContent = sceneToolMap[scene];
+      if (spaceName) {
+        document.getElementById("crumbTarget").textContent = spaceName;
+        document.getElementById("crumbSpace").textContent = (scene === "review" || scene === "office") ? "个人空间" : "项目空间";
+      }
+      renderSessions();
+      renderChat();
+      renderRightPanel();
+    }
+
+    function handleApproval(status, allowSession = false) {
+      state.approvalStatus = status;
+      renderChat();
+      showToast(status === "approved"
+        ? (allowSession ? "已在本会话该项目内放行同类只读/单测命令" : "已执行单测命令，全部 6 条用例通过")
+        : "已拒绝该终端命令");
+    }
+
+    function toggleRevertDiff() {
+      state.diffReverted = !state.diffReverted;
+      renderRightPanel();
+      showToast(state.diffReverted ? "已从快照恢复 src/auth/token.ts（零残留）" : "已重新展示本轮 Diff 预览");
+    }
+
+    function toggleReviewItem(id) {
+      const item = state.reviewItems.find(i => i.id === id);
+      if (item) item.done = !item.done;
+      renderRightPanel();
+    }
+
+    function setBrowserMode(mode) {
+      state.browserPartition = mode;
+      renderRightPanel();
+    }
+
+    function toggleBrowserHandoff() {
+      state.browserHandoff = !state.browserHandoff;
+      renderRightPanel();
+      showToast(state.browserHandoff ? "已置顶持久化工作浏览器，等待人工完成登录" : "已交还给 Agent，正在重新观察页面");
+    }
+
+    function refreshContextCache() {
+      state.cacheDirty = false;
+      document.getElementById("cacheNotice").classList.remove("show");
+      showToast("已刷新系统上下文与前缀缓存");
+    }
+
+    function updatePluginCounter() {
+      const healthy = state.plugins.filter(p => p.status === "ok");
+      const enabled = healthy.filter(p => p.enabled).length;
+      document.getElementById("pluginCountText").textContent = `${enabled}/${healthy.length}`;
+    }
+
+    function togglePlugin(id) {
+      const p = state.plugins.find(x => x.id === id);
+      if (!p) return;
+      p.enabled = !p.enabled;
+      state.cacheDirty = true;
+      document.getElementById("cacheNotice").classList.add("show");
+      updatePluginCounter();
+      renderModal();
+      showToast(`${p.enabled ? "已启用" : "已停用"}插件：${p.name}`);
+    }
+
+    function addCustomSkillDemo() {
+      const idx = state.skills.length + 1;
+      state.skills.push({
+        id: `custom-skill-${idx}`,
+        name: `自定义 Skill #${idx}（周报润色）`,
+        scene: "office",
+        source: "本地",
+        desc: "写入 ~/.creaone/skills/，免重编译即时热加载"
+      });
+      renderSkillPopover();
+      showToast("已新增本地自定义 Skill，可在输入框「⚡ 选择 Skill」中调用");
+    }
+
+    function installLocalPluginDemo() {
+      const id = `local-plugin-${Date.now().toString().slice(-3)}`;
+      state.plugins.unshift({
+        id,
+        name: "自定义 SQL 诊断插件",
+        ver: "0.1.0",
+        source: "local",
+        desc: "通过本地 .zip 热安装至 ~/.creaone/plugins/，自带 L1 只读查询工具",
+        enabled: true,
+        status: "ok"
+      });
+      updatePluginCounter();
+      renderModal();
+      showToast("本地插件热加载成功！");
+    }
+
+    function toggleMcp(id) {
+      const m = state.mcps.find(x => x.id === id);
+      if (m) m.enabled = !m.enabled;
+      renderModal();
+    }
+
+    function addMemoryDemo() {
+      state.memories.unshift({
+        id: `m-${Date.now()}`,
+        scope: "user",
+        title: "新记录的工作偏好",
+        content: "代码改动后自动给出影响回归范围列表。"
+      });
+      renderModal();
+      showToast("已写入个人全局记忆");
+    }
+
+    function deleteMemory(id) {
+      state.memories = state.memories.filter(m => m.id !== id);
+      renderModal();
+    }
+
+    function renderSkillPopover() {
+      const pop = document.getElementById("skillPopover");
+      pop.innerHTML = `<div style="font-size:11px;color:var(--text-muted);padding:4px 8px">选择工作法 Skill（支持内置/团队/本地）</div>` +
+        state.skills.map(s => `
+          <button class="skill-opt" onclick="pickSkill('${s.id}')">
+            <div class="t"><span>⚡ ${s.name}</span><span class="source-tag">${s.source}</span></div>
+            <div class="d">${s.desc}</div>
+          </button>
+        `).join("");
+    }
+
+    function pickSkill(id) {
+      state.selectedSkill = state.skills.find(s => s.id === id);
+      document.getElementById("skillPopover").classList.remove("open");
+      renderComposerTags();
+      if (state.selectedSkill) switchScene(state.selectedSkill.scene);
+    }
+
+    function renderComposerTags() {
+      const box = document.getElementById("composerTags");
+      let tags = `<span class="tag-chip" id="mountedToolsBadge">${sceneToolMap[state.scene]}</span>`;
+      if (state.selectedSkill) {
+        tags += `<span class="tag-chip skill">⚡ ${state.selectedSkill.name} <button onclick="state.selectedSkill=null;renderComposerTags()">✕</button></span>`;
+      }
+      state.attachedFiles.forEach((f, idx) => {
+        tags += `<span class="tag-chip">📎 ${f} <button onclick="state.attachedFiles.splice(${idx},1);renderComposerTags()">✕</button></span>`;
+      });
+      box.innerHTML = tags;
+    }
+
+    function sendUserMessage() {
+      const input = document.getElementById("composerInput");
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = "";
+
+      const chat = document.getElementById("chatScroll");
+      const userNode = document.createElement("div");
+      userNode.className = "msg-row anim-in";
+      userNode.innerHTML = `<div class="msg-user">${text.replace(/</g, "&lt;")}</div>`;
+      chat.appendChild(userNode);
+
+      const botNode = document.createElement("div");
+      botNode.className = "msg-row anim-in";
+      botNode.innerHTML = `
+        <div class="msg-assistant">
+          <div class="msg-head"><span class="agent-avatar">C</span><strong>CreaOne Main</strong><span>· ${document.getElementById("modelSelect").value}</span></div>
+          <div class="msg-prose"><p id="streamReply">正在分析工作区上下文并规划工具调用…</p></div>
+        </div>`;
+      chat.appendChild(botNode);
+      chat.scrollTop = chat.scrollHeight;
+
+      setTimeout(() => {
+        const reply = botNode.querySelector("#streamReply");
+        reply.innerHTML = `已收到指令「<strong>${text.replace(/</g, "&lt;")}</strong>」。当前为前端交互原型演示环境：正式版将通过本地 <code>Vercel AI SDK</code> 状态机执行工具、自动保存写入前快照并由右侧面板实时联动预览。`;
+        chat.scrollTop = chat.scrollHeight;
+      }, 480);
+    }
+
+    function openSettingsModal(tab = "plugins") {
+      state.mtab = tab;
+      document.getElementById("settingsModal").classList.add("open");
+      renderModal();
+    }
+
+    /* ============================================================
+       事件绑定初始化
+       ============================================================ */
+    document.getElementById("osSwitchBtn").onclick = () => {
+      const root = document.documentElement;
+      const next = root.getAttribute("data-os") === "mac" ? "win" : "mac";
+      root.setAttribute("data-os", next);
+      document.getElementById("osSwitchLabel").textContent = next === "mac" ? "切换 Win 样式" : "切换 Mac 样式";
+      showToast(`已切换为 ${next === "mac" ? "macOS" : "Windows"} 窗口栏预览`);
+    };
+
+    document.getElementById("themeBtn").onclick = () => {
+      const root = document.documentElement;
+      const next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
+      root.setAttribute("data-theme", next);
+      document.getElementById("themeBtn").textContent = next === "light" ? "☀ 浅色" : "☾ 暗色";
+    };
+
+    document.getElementById("toggleRightBtn").onclick = () => {
+      state.rightCollapsed = !state.rightCollapsed;
+      document.getElementById("workspaceLayout").classList.toggle("right-collapsed", state.rightCollapsed);
+    };
+
+    document.querySelectorAll(".scene-tab").forEach(btn => {
+      btn.onclick = () => switchScene(btn.dataset.scene);
+    });
+
+    document.querySelectorAll(".right-tab").forEach(btn => {
+      btn.onclick = () => { state.rtab = btn.dataset.rtab; renderRightPanel(); };
+    });
+
+    document.querySelectorAll(".nav-item").forEach(btn => {
+      btn.onclick = () => {
+        syncActiveSpaceNav(btn.dataset.space);
+        const space = btn.dataset.space;
+        state.collapsedSpaces[space] = false;
+        const firstInSpace = state.sessions.find(s => s.space === space);
+        if (firstInSpace) {
+          selectSession(firstInSpace.id);
+        } else {
+          const sp = state.spaces.find(x => x.name === space);
+          switchScene(sp ? sp.defaultScene : "coding", space);
+        }
+      };
+    });
+
+    document.getElementById("sessionSearch").oninput = renderSessions;
+    document.getElementById("newChatBtn").onclick = () => {
+      const curSpace = document.getElementById("crumbTarget").textContent || "creaone-api";
+      createSessionInSpace(curSpace);
+    };
+
+    document.getElementById("attachFileBtn").onclick = () => {
+      const samples = ["销售数据_2026Q4.xlsx", "异常堆栈截图.png", "需求说明书_v3.docx"];
+      const pick = samples[state.attachedFiles.length % samples.length];
+      state.attachedFiles.push(pick);
+      renderComposerTags();
+      showToast(`已附加文件：${pick}`);
+    };
+
+    document.getElementById("skillMenuBtn").onclick = (e) => {
+      e.stopPropagation();
+      document.getElementById("skillPopover").classList.toggle("open");
+    };
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest("#skillPopover")) document.getElementById("skillPopover").classList.remove("open");
+    });
+
+    document.getElementById("sendBtn").onclick = sendUserMessage;
+    document.getElementById("composerInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendUserMessage(); }
+    });
+
+    document.getElementById("openSettingsBtn").onclick = () => openSettingsModal("plugins");
+    document.getElementById("footerExtBtn").onclick = () => openSettingsModal("plugins");
+    document.getElementById("closeModalBtn").onclick = () => document.getElementById("settingsModal").classList.remove("open");
+    document.getElementById("settingsModal").onclick = (e) => {
+      if (e.target.id === "settingsModal") document.getElementById("settingsModal").classList.remove("open");
+    };
+    document.querySelectorAll(".modal-tab").forEach(btn => {
+      btn.onclick = () => { state.mtab = btn.dataset.mtab; renderModal(); };
+    });
+
+    // 初始化渲染
+    renderSessions();
+    renderChat();
+    renderRightPanel();
+    renderSkillPopover();
+    updatePluginCounter();
+  </script>
+</body>
+</html>

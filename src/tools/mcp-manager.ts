@@ -1,0 +1,265 @@
+import { createHash } from 'node:crypto';
+import { addAbortListener } from 'node:events';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { Tool } from '@modelcontextprotocol/sdk/types.js';
+import { VERSION } from '../shared/contract.ts';
+import type { HostBridge, McpConnection, McpServer, McpToolSummary } from '../shared/contract.ts';
+import { ApiError } from '../shared/errors.ts';
+import type { Store } from '../storage/db.ts';
+
+const connectTimeoutMs = 15_000;
+const connectionError = 'MCP 连接或工具列表请求失败，请检查配置和服务状态';
+const credentialFlag = /^--?(?:[\w-]*[-_])?(token|api[-_]?key|secret|password|authorization|client[-_]?secret|header|auth|bearer)(?:=|$)/iu;
+const inlineCredential = /(?:Authorization:|Bearer[ \t])/iu;
+
+function waitWithSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const listener = addAbortListener(signal, () => reject(signal.reason));
+    void work.then(resolve, reject).finally(() => listener[Symbol.dispose]());
+  });
+}
+
+function redactArgs(args: McpConnection['args']) {
+  return args?.some(arg => credentialFlag.test(arg) || inlineCredential.test(arg)) ? undefined : args;
+}
+
+function redactor({ args = [], env, headers, url }: McpConnection) {
+  const secrets = [...Object.values(env ?? {}), ...Object.values(headers ?? {})];
+  for (let i = 0; i < args.length; i++) {
+    const flag = credentialFlag.exec(args[i])?.[1];
+    if (!flag) continue;
+    const separator = args[i].indexOf('=');
+    const value = separator < 0 ? args[i + 1] ?? '' : args[i].slice(separator + 1);
+    secrets.push(value);
+    if (flag.toLowerCase() === 'header') {
+      const headerValue = /^[\w-]+[ \t]*:[ \t]*(.+)$/u.exec(value.trim())?.[1];
+      if (headerValue) secrets.push(headerValue);
+    }
+  }
+  if (url) secrets.push(...new URL(url).searchParams.values());
+  for (const secret of [...secrets, ...args.filter(arg => inlineCredential.test(arg))]) {
+    const authorization = /Authorization:[ \t]*([^\r\n]+)/iu.exec(secret)?.[1].trim();
+    if (authorization) secrets.push(authorization);
+    const token = /^(?:Bearer|Basic)\s+(.+)$/iu.exec(authorization ?? secret)?.[1];
+    if (token) secrets.push(token);
+    for (const [, bearerToken] of secret.matchAll(/Bearer[ \t]+([A-Z\d._~+/-]+=*)/giu)) secrets.push(bearerToken);
+  }
+  const values = [...new Set(secrets.filter(Boolean))].sort((a, b) => b.length - a.length);
+  const text = (value: string) => values.reduce((result, secret) => result.replaceAll(secret, '••••••••'), value);
+  function scrub<T>(value: T): T {
+    if (typeof value === 'string') return text(value) as T;
+    if (Array.isArray(value)) return value.map(item => scrub(item)) as T;
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [text(key), scrub(item)])) as T;
+    }
+    return value;
+  }
+  return scrub;
+}
+
+type Transport = StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport;
+type Redact = ReturnType<typeof redactor>;
+type RemoteTool = { name: string; inputSchema: Tool['inputSchema']; summary: McpToolSummary };
+type Connection = {
+  controller: AbortController; ready: Promise<RemoteTool[]>; refresh?: Promise<RemoteTool[]>; established: boolean;
+  client: Client; transport: Transport; redact: Redact;
+};
+
+function transportFor(server: McpServer, connection: McpConnection, lifetime: AbortSignal): Transport {
+  if (server.transport === 'stdio' && connection.command) {
+    return new StdioClientTransport({ command: connection.command, args: connection.args, env: connection.env, stderr: 'ignore' });
+  }
+  if (server.transport !== 'stdio' && connection.url) {
+    const url = new URL(connection.url);
+    const options = {
+      requestInit: { headers: connection.headers },
+      fetch: (input: string | URL, init?: RequestInit) => {
+        const signal = init?.method === 'DELETE' ? AbortSignal.timeout(2000) : lifetime;
+        return fetch(input, { ...init, redirect: 'error', signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal });
+      },
+    };
+    if (server.transport === 'sse') return new SSEClientTransport(url, options);
+    return new StreamableHTTPClientTransport(url, options);
+  }
+  throw new ApiError(40001, 'MCP 服务配置不完整，请重新保存');
+}
+
+function alias(serverId: string, toolName: string, visibleToolName: string) {
+  const safe = (name: string) => name.replace(/[^A-Za-z0-9_-]/gu, '_');
+  const name = `mcp__${safe(serverId)}__${safe(visibleToolName)}`;
+  if (name.length <= 64 && name === `mcp__${serverId}__${toolName}`) return name;
+  const hash = createHash('sha256').update(JSON.stringify([serverId, toolName])).digest('hex').slice(0, 12);
+  return name.slice(0, 51) + '_' + hash;
+}
+
+export class McpManager {
+  private readonly store: Store;
+  private readonly host: HostBridge;
+  private readonly connections = new Map<string, Connection>();
+  private readonly closing = new Set<Promise<void>>();
+  private closed = false;
+
+  constructor(store: Store, host: HostBridge) {
+    this.store = store;
+    this.host = host;
+    this.store.initializeMcp(host);
+  }
+
+  publicServer({ connectionCipher, ...server }: McpServer) {
+    try {
+      const connection = this.store.mcpConnection({ ...server, connectionCipher }, this.host);
+      const redact = redactor(connection);
+      const { command, args, url } = connection;
+      const visibleUrl = url ? new URL(url) : undefined;
+      if (visibleUrl) visibleUrl.search = '';
+      return { ...server, command: redact(command), args: redact(redactArgs(args)), url: redact(visibleUrl?.href) };
+    } catch {
+      return server;
+    }
+  }
+
+  async connectAndListTools(server: McpServer) {
+    try {
+      const entry = this.connection(server);
+      try {
+        if (entry.established && !entry.refresh) {
+          entry.refresh = this.discover(server.id, entry).finally(() => { entry.refresh = undefined; });
+          entry.ready = entry.refresh;
+        }
+        const tools = await entry.ready;
+        return { ok: true, tools: tools.map(tool => tool.summary), error: null };
+      } finally {
+        if (!server.enabled && this.connections.get(server.id) === entry) await this.disconnect(server.id);
+      }
+    } catch (error) {
+      return { ok: false, tools: [], error: error instanceof ApiError ? error.message : connectionError };
+    }
+  }
+
+  async tools(signal: AbortSignal) {
+    const tools = await waitWithSignal(Promise.all(this.store.mcpServers().filter(server => server.enabled).map(async server => {
+      try {
+        const entry = this.connection(server);
+        const remote = await entry.ready;
+        if (this.connections.get(server.id) !== entry) return [];
+        return remote.map(({ name, inputSchema, summary }) => ({
+          name: alias(server.id, name, summary.name), description: summary.description, inputSchema,
+          riskLevel: server.riskLevel, target: `${entry.redact(server.name)} / ${summary.name}`, redact: entry.redact,
+          execute: (args: Record<string, unknown>) => {
+            if (this.connections.get(server.id) !== entry) throw new ApiError(40901, 'MCP 连接已变更，请重新发起请求');
+            return this.callTool(server.id, name, args, signal);
+          },
+        }));
+      } catch {
+        // 有故障的配置不影响其余工具和普通对话。
+        return [];
+      }
+    })), signal);
+    return tools.flat();
+  }
+
+  async callTool(serverId: string, toolName: string, args: Record<string, unknown>, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const server = this.store.mcpServer(serverId);
+    if (!server.enabled) throw new ApiError(40301, 'MCP 服务已停用');
+    const entry = this.connection(server);
+    const requestSignal = AbortSignal.any([signal, entry.controller.signal]);
+    const tools = await waitWithSignal(entry.ready, requestSignal);
+    if (!tools.some(tool => tool.name === toolName)) throw new ApiError(40401, 'MCP 工具不存在');
+    try {
+      const result = await entry.client.callTool({ name: toolName, arguments: args }, undefined, { signal: requestSignal, timeout: 120_000 });
+      return entry.redact(result);
+    } catch {
+      signal.throwIfAborted();
+      throw new ApiError(50001, 'MCP 工具调用失败或超时');
+    }
+  }
+
+  disconnect(id: string): Promise<void> {
+    const entry = this.connections.get(id);
+    if (!entry) return Promise.resolve();
+    this.connections.delete(id);
+    entry.controller.abort();
+    const task = (async () => {
+      if (entry.transport instanceof StreamableHTTPClientTransport) await entry.transport.terminateSession().catch(() => {});
+      await entry.client.close().catch(() => {});
+    })().finally(() => this.closing.delete(task));
+    this.closing.add(task);
+    return task;
+  }
+
+  async close() {
+    this.closed = true;
+    for (const id of this.connections.keys()) void this.disconnect(id);
+    await Promise.all(this.closing);
+  }
+
+  private connection(server: McpServer): Connection {
+    if (this.closed) throw new ApiError(50001, '运行时正在关闭');
+    const existing = this.connections.get(server.id);
+    if (existing) return existing;
+    try {
+      const configuration = this.store.mcpConnection(server, this.host);
+      const controller = new AbortController();
+      const transport = transportFor(server, configuration, controller.signal);
+      const client = new Client({ name: 'CreaOne', version: VERSION });
+      const entry: Connection = {
+        controller, client, transport, redact: redactor(configuration), established: false,
+        ready: Promise.resolve().then(() => this.discover(server.id, entry)),
+      };
+      client.onclose = () => {
+        if (entry.established && this.connections.get(server.id) === entry) {
+          void this.disconnect(server.id);
+          this.store.updateMcpDiscovery(server.id, 'error', [], 'MCP 连接已断开');
+        }
+      };
+      this.connections.set(server.id, entry);
+      return entry;
+    } catch (error) {
+      const message = error instanceof ApiError ? error.message : connectionError;
+      this.store.updateMcpDiscovery(server.id, 'error', [], message);
+      throw new ApiError(50001, message);
+    }
+  }
+
+  private async discover(id: string, entry: Connection): Promise<RemoteTool[]> {
+    const deadline = AbortSignal.timeout(connectTimeoutMs);
+    const signal = AbortSignal.any([entry.controller.signal, deadline]);
+    const options = { signal, timeout: connectTimeoutMs };
+    const { client, transport, redact } = entry;
+    try {
+      signal.throwIfAborted();
+      if (!entry.established) await waitWithSignal(client.connect(transport, options), signal);
+      const tools = new Map<string, RemoteTool>();
+      if (client.getServerCapabilities()?.tools) {
+        let cursor: string | undefined;
+        const seen = new Set<string>();
+        do {
+          const page = await client.listTools(cursor ? { cursor } : undefined, options);
+          for (const tool of page.tools) {
+            tools.set(tool.name, { name: tool.name, inputSchema: redact(tool.inputSchema),
+              summary: { name: redact(tool.name), description: redact(tool.description ?? '') } });
+          }
+          cursor = page.nextCursor;
+          if (cursor && seen.has(cursor)) throw new Error('MCP 工具分页游标重复');
+          if (cursor) seen.add(cursor);
+        } while (cursor);
+      }
+      signal.throwIfAborted();
+      const result = [...tools.values()];
+      this.store.updateMcpDiscovery(id, 'connected', result.map(tool => tool.summary), null);
+      entry.established = true;
+      return result;
+    } catch {
+      const message = deadline.aborted ? 'MCP 连接或工具列表请求超时' : connectionError;
+      if (this.connections.get(id) === entry) {
+        this.store.updateMcpDiscovery(id, 'error', [], message);
+        void this.disconnect(id);
+      }
+      throw new ApiError(50001, message);
+    }
+  }
+}
