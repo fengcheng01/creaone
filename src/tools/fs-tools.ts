@@ -1,5 +1,6 @@
-import { readdirSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { opendirSync, readdirSync, realpathSync } from 'node:fs';
+import { dirname, join, parse, relative, sep } from 'node:path';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { applyPatch, parsePatch } from 'diff';
 import { z } from 'zod';
 import { fileInfo, resolveHostPath, within } from '../platform/paths.ts';
@@ -13,10 +14,49 @@ const limit = z.number().int().min(1).max(300).optional();
 export const fsInputs = {
   list_dir: z.object({ path: path.optional(), limit }),
   search_files: z.object({ path: path.optional(), query: z.string().min(1).max(256), limit }),
+  search_text: z.object({
+    query: z.string().min(1).max(256),
+    path: path.optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+    contextLines: z.number().int().min(0).max(5).optional(),
+    caseSensitive: z.boolean().optional(),
+  }),
   read_file: z.object({ path, startLine: z.number().int().positive().optional(), endLine: z.number().int().positive().optional() }),
   write_file: z.object({ path, content: z.string().max(2_000_000) }),
   patch_file: z.object({ path, patch: z.string().min(1).max(2_000_000) }),
 };
+
+export interface TextSearchMatch {
+  path: string;
+  line: number;
+  lineText: string;
+  before: string[];
+  after: string[];
+}
+
+export interface TextSearchResult {
+  query: string;
+  matches: TextSearchMatch[];
+  scannedFiles: number;
+  scannedBytes: number;
+  truncated: boolean;
+  truncatedReason: 'none' | 'match_limit' | 'file_limit' | 'byte_limit' | 'aborted';
+  noMatch: boolean;
+}
+
+const ignoredTextDirectories = new Set(['.git', 'target', 'node_modules', 'build', 'dist', 'out', '.idea', '.mvn', '.gradle', '.creaone']);
+const maxTextFileBytes = 1024 * 1024;
+const maxTextScanFiles = 5000;
+const maxTextScanBytes = 64 * maxTextFileBytes;
+const maxTextLineLength = 400;
+
+function textSearchSnippet(line: string) {
+  if (line.length <= maxTextLineLength) return line;
+  const end = maxTextLineLength - 1;
+  // 为省略号留出位置，且不截断代理对。
+  const next = line.charCodeAt(end);
+  return line.slice(0, next >= 0xdc00 && next <= 0xdfff ? end - 1 : end) + '…';
+}
 
 export class FileTools {
   private readonly root: string;
@@ -64,9 +104,9 @@ export class FileTools {
       .filter(entry => entry.isDirectory() || entry.isFile());
   }
 
-  private visible(path: string) {
+  private visible(path: string, rejectLinks = false) {
     try {
-      this.resolve(path);
+      this.resolvePath(path, false, rejectLinks);
       return true;
     } catch (error) {
       if (error instanceof ApiError && (error.code === 40301 || error.code === 40401)) return false;
@@ -108,6 +148,97 @@ export class FileTools {
       }
     }
     return { paths: results, truncated: false };
+  }
+
+  async searchText({ path = '.', query, limit = 40, contextLines = 2, caseSensitive = true }: z.infer<typeof fsInputs.search_text>,
+    signal?: AbortSignal): Promise<TextSearchResult> {
+    const matches: TextSearchMatch[] = [];
+    let scannedFiles = 0;
+    let scannedBytes = 0;
+    const finish = (truncatedReason: TextSearchResult['truncatedReason'] = 'none'): TextSearchResult => ({
+      query, matches, scannedFiles, scannedBytes, truncated: truncatedReason !== 'none', truncatedReason, noMatch: matches.length === 0,
+    });
+    if (signal?.aborted) return finish('aborted');
+
+    const { target: start, outsideWorkspace } = this.resolvePath(path, false, true);
+    const startInfo = fileInfo(start);
+    if (!startInfo) throw new ApiError(40401, '目标文件或目录不存在');
+    if (!startInfo.isDirectory() && !startInfo.isFile()) throw new ApiError(40001, '需要目录或文件路径');
+    const canonicalStart = realpathSync.native(start);
+    const startDirectory = startInfo.isDirectory() ? canonicalStart : dirname(canonicalStart);
+    const scanRoot = outsideWorkspace ? parse(startDirectory).root : this.root;
+    if (relative(scanRoot, startDirectory).split(sep).some(name => ignoredTextDirectories.has(name))) return finish();
+
+    const needle = caseSensitive ? query : query.toLowerCase();
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    const scanFile = (target: string): TextSearchResult['truncatedReason'] | undefined => {
+      if (!this.visible(target, true)) return;
+      const info = fileInfo(target);
+      if (!info?.isFile() || info.size > maxTextFileBytes) return;
+      if (scannedFiles === maxTextScanFiles) return 'file_limit';
+      const remainingBytes = maxTextScanBytes - scannedBytes;
+      if (info.size > remainingBytes) return 'byte_limit';
+      let state: ReturnType<typeof readFileState>;
+      try {
+        state = readFileState(target, Math.min(maxTextFileBytes, remainingBytes));
+      } catch (error) {
+        if ((error instanceof ApiError && [40001, 40301, 40901].includes(error.code)) ||
+            ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '')) return;
+        throw error;
+      }
+      if (!state || state.bytes.includes(0)) return;
+      let content: string;
+      try {
+        content = decoder.decode(state.bytes);
+      } catch {
+        // 解码失败的文件按二进制文件跳过。
+        return;
+      }
+      scannedFiles++;
+      scannedBytes += state.bytes.length;
+      const lines = content.split(/\r\n|\n|\r/u);
+      if (lines.at(-1) === '') lines.pop();
+      const display = this.displayPath(target);
+      for (const [index, line] of lines.entries()) {
+        if (!(caseSensitive ? line : line.toLowerCase()).includes(needle)) continue;
+        matches.push({
+          path: display, line: index + 1, lineText: textSearchSnippet(line),
+          before: lines.slice(Math.max(0, index - contextLines), index).map(textSearchSnippet),
+          after: lines.slice(index + 1, index + contextLines + 1).map(textSearchSnippet),
+        });
+        if (matches.length === limit) return 'match_limit';
+      }
+    };
+
+    if (startInfo.isFile()) return finish(scanFile(start));
+
+    const pending = [start];
+    let visited = 0;
+    while (pending.length) {
+      // 定期交还事件循环，让运行时能够接收入站取消请求。
+      if (++visited % 16 === 0) await yieldToEventLoop();
+      if (signal?.aborted) return finish('aborted');
+      const directory = pending.pop()!;
+      if (!this.visible(directory, true)) continue;
+      const entries = opendirSync(directory);
+      try {
+        let entry;
+        while ((entry = entries.readSync())) {
+          if (++visited % 16 === 0) await yieldToEventLoop();
+          if (signal?.aborted) return finish('aborted');
+          if (entry.isSymbolicLink()) continue;
+          const target = join(directory, entry.name);
+          if (entry.isDirectory() && !ignoredTextDirectories.has(entry.name)) pending.push(target);
+          if (entry.isFile()) {
+            const reason = scanFile(target);
+            if (reason) return finish(reason);
+          }
+        }
+      } finally {
+        entries.closeSync();
+      }
+    }
+    return finish();
   }
 
   read({ path, startLine = 1, endLine }: z.infer<typeof fsInputs.read_file>) {

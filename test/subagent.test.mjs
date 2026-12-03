@@ -67,7 +67,7 @@ test('子代理并行运行独立只读对话，结果写入 SSE 与主代理上
       if (!toolCount) {
         if (++started === 2) pending.resolve();
         await pending.promise;
-        writeToolCalls(write, ['read_file', { path: 'context.txt' }]);
+        writeToolCalls(write, ['read_file', { path: 'context.txt' }], ['search_text', { query: '子代理可读取' }]);
       } else write({ content: '调研确认：' + JSON.parse(task).role }, 'stop');
     } else if (!toolCount) {
       writeToolCalls(write, spawn('甲', '定位文件'), spawn('乙', '独立复核'));
@@ -90,12 +90,18 @@ test('子代理并行运行独立只读对话，结果写入 SSE 与主代理上
   assert.equal(calls.length, 4);
   for (const call of calls) {
     assert.deepEqual(call.tools.map(tool => tool.function.name).sort(), [
-      'list_dir', 'office_read_document', 'office_read_spreadsheet', 'read_file', 'search_files',
+      'list_dir', 'office_read_document', 'office_read_spreadsheet', 'read_file', 'search_files', 'search_text',
     ]);
     assert.ok(!JSON.stringify(call.messages).includes('主对话私有内容'));
   }
   assert.ok(calls.filter(call => call.messages.some(message => message.role === 'tool'))
     .every(call => JSON.stringify(call.messages).includes('子代理可读取的文件')));
+  for (const call of calls.filter(call => call.messages.some(message => message.role === 'tool'))) {
+    const results = call.messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content));
+    assert.deepEqual(results.find(result => result.output?.query === '子代理可读取')?.output.matches, [
+      { path: 'context.txt', line: 1, lineText: '子代理可读取的文件', before: [], after: [] },
+    ]);
+  }
   const final = JSON.stringify(fake.contexts.at(-1).messages);
   assert.ok(final.includes('调研确认：甲') && final.includes('调研确认：乙'));
   const history = await api(route + '/events');

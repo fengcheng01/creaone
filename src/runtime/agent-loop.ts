@@ -514,6 +514,8 @@ export class AgentLoop {
     const tools: ToolSet = root && files ? {
       list_dir: define('list_dir', '列出目录中的文件与子目录', fsInputs.list_dir, (input, mode) => fileTools(mode).list(input), fileRisk('L1')),
       search_files: define('search_files', '按文件名子串或带星号的模式搜索', fsInputs.search_files, (input, mode) => fileTools(mode).search(input), fileRisk('L1')),
+      search_text: define('search_text', '按字面量在代码正文中搜索文本（自动跳过二进制与 target/node_modules 等生成目录）',
+        fsInputs.search_text, (input, mode) => fileTools(mode).searchText(input, turn.signal), fileRisk('L1')),
       read_file: define('read_file', '读取 UTF-8 文本，可指定起止行（从 1 开始）', fsInputs.read_file, (input, mode) => fileTools(mode).read(input), fileRisk('L1')),
       patch_file: define('patch_file', '将单文件 Unified Diff 应用到目标文件并保存快照', fsInputs.patch_file, (input, mode) => fileTools(mode).patch(input), fileRisk('L2')),
       write_file: define('write_file', '写入完整 UTF-8 文件并保存快照，上级目录须存在', fsInputs.write_file, (input, mode) => fileTools(mode).write(input), fileRisk('L2', true)),
