@@ -1,90 +1,658 @@
-import { readdirSync } from 'node:fs';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { accessSync, constants, readdirSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
-import { fileInfo, within, workspacePath } from '../platform/paths.ts';
+import { dataHome, expandHostPath, fileInfo, hostPathProtection, realHostPath, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { findExecutable, runProcess, runWindowsScript } from '../platform/process.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Risk } from '../shared/contract.ts';
 import { readFileState } from '../storage/snapshots.ts';
 import type { FileTools } from './fs-tools.ts';
 
-const readOnly = new Set(['git status', 'git diff', 'git log', 'ls', 'dir', 'pwd', 'node -v', 'npm -v']);
-const gitArgs = new Map([
-  ['git status', ['status', '--untracked-files=no', '--ignore-submodules=all']],
-  ['git diff', ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all']],
-  ['git log', ['log', '-20', '--oneline']],
-  ['git show', ['show', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all']],
+const readCommands = new Set('ls dir pwd cat type head tail wc stat file tree rg grep get-childitem get-content select-string find fd'.split(' '));
+const developmentCommands = new Set('npm pnpm yarn npx bun tsc vite vitest jest eslint prettier pytest pip pip3 uv mvn gradle cargo go make cmake dotnet mkdir md touch cp copy mv move'.split(' '));
+const gitReads = new Set('status log diff show rev-parse ls-files describe remote branch tag'.split(' '));
+const gitWrites = new Set('clone checkout switch pull fetch add commit stash merge rebase init'.split(' '));
+const versionCommands = new Set('node npm pnpm yarn git python python3 tsc'.split(' '));
+// 常见命令包装器与需要吞掉后继参数值的选项，用于辅助识别真实命令头；通用后缀扫描不依赖此列表穷举。
+const launcherOptions = new Map([
+  ['sudo', ['-C', '-D', '-g', '-h', '-p', '-R', '-r', '-t', '-T', '-u', '--chdir', '--close-from', '--command-timeout',
+    '--group', '--host', '--prompt', '--chroot', '--role', '--type', '--user']],
+  ['doas', ['-C', '-u']],
+  ['env', ['-C', '-S', '-u', '--chdir', '--split-string', '--unset']],
+  ['exec', ['-a']], ['command', []], ['nohup', []], ['builtin', []], ['busybox', []],
+  ['nice', ['-n', '--adjustment']],
+  ['timeout', ['-k', '-s', '--kill-after', '--signal']],
+  ['time', ['-f', '-o', '--format', '--output']],
+  ['xargs', ['-a', '-d', '-E', '-I', '-L', '-n', '-P', '-s', '--arg-file', '--delimiter', '--eof', '--replace',
+    '--max-lines', '--max-args', '--max-procs', '--max-chars', '--process-slot-var']],
 ]);
+const assignment = /^[A-Za-z_][\w]*=/u;
+const systemCommands = /^(?:format|diskpart|mkfs(?:\..+)?|wipefs|fdisk|parted|shutdown|reboot|halt|poweroff|stop-computer|restart-computer)$/u;
+const removalCommands = /^(?:rm|del|erase|rd|rmdir|remove-item|ri)$/u;
+const elevationCommands = /^(?:sudo|su|doas|runas|pkexec|runuser|set-executionpolicy)$/u;
+const interpreterCommands = /^(?:sh|bash|zsh|dash|ksh|fish|pwsh|powershell|cmd|iex|invoke-expression|source|\.)$/u;
+const plainTextQueryCommands = new Set(['echo', 'printf', 'write-output', 'write-host', 'which', 'where', 'rg', 'grep', 'select-string']);
+// 常规研发工具与非子命令式只读工具：其后参数为脚本名、目标名或路径（如 npm run format / dotnet format），不作为独立 OS 系统命令头扫描。
+const nonWrapperCommands = new Set([
+  ...developmentCommands,
+  'git', 'node', 'python', 'python3',
+  ...[...readCommands].filter(command => command !== 'find' && command !== 'fd'),
+]);
+const runtimeReason = '运行时数据目录受保护，禁止通过终端访问或修改';
+const destructReason = '禁止执行可能破坏系统或磁盘的命令';
+
+type Assessment = {
+  riskLevel: Risk;
+  guardrail: 'none' | 'hard_deny' | 'force_confirm';
+  guardrailReason?: string;
+  outsideWorkspace: boolean;
+};
 
 export const shellInput = z.object({
-  command: z.string().trim().min(1).max(4096),
+  command: z.string().trim().min(1).max(4096).refine(command => !command.includes('\0'), '终端命令不能包含空字符'),
   timeoutMs: z.number().int().min(100).max(120_000).optional(),
 });
 
-export function shellRisk(command: string): Risk {
-  return readOnly.has(command.trim()) ? 'L1' : 'L3';
+function commandName(path: string) {
+  return path.split(/[\\/]/u).at(-1)!.toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/u, '');
 }
 
-/** 只运行实现过的命令，审批不会解除工作空间边界。 */
+function splitSubstitutions(command: string) {
+  type Frame = { start: number; quote?: string; closer?: ')' | '`'; parentheses: number; kind?: 'cmd' | 'proc' };
+  const frames: Frame[] = [{ start: 0, parentheses: 0 }];
+  const scripts: string[] = [];
+  let source = '';
+  let cursor = 0;
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index];
+    const frame = frames.at(-1)!;
+    if (frame.quote === "'") {
+      if (char === "'") frame.quote = undefined;
+      continue;
+    }
+    if (char === '\\') {
+      index++;
+      continue;
+    }
+    if (char === frame.closer && (char === '`' || (!frame.quote && frame.parentheses === 0))) {
+      frames.pop();
+      if (frames.length === 1) {
+        const body = command.slice(frame.start + (char === ')' ? 2 : 1), index);
+        scripts.push(char === '`' ? body.replace(/\\([\\$`])/gu, '$1') : body);
+        source += command.slice(cursor, frame.start) + (frame.kind === 'proc' ? '\u0008' : '\u0007');
+        cursor = index + 1;
+      }
+    } else if (char === '`' || (char === '$' && command[index + 1] === '(') ||
+        (!frame.quote && char === '<' && command[index + 1] === '(')) {
+      const kind = char === '<' ? 'proc' : 'cmd';
+      frames.push({ start: index, closer: char === '`' ? '`' : ')', parentheses: 0, kind });
+      if (char === '$' || char === '<') index++;
+    } else if (frame.quote) {
+      if (char === frame.quote) frame.quote = undefined;
+    } else if (char === '"' || char === "'") {
+      frame.quote = char;
+    } else if (frame.closer === ')') {
+      if (char === '(') frame.parentheses++;
+      if (char === ')') frame.parentheses--;
+    }
+  }
+  // 保留替换在外层词中的位置，替换正文单独按命令分析。
+  return { source: source + command.slice(cursor), scripts };
+}
+
+function inspectSyntax(command: string) {
+  const { source, scripts } = splitSubstitutions(command);
+  const stages: string[][] = [[]];
+  const piped = [false];
+  const stageProcSub = [false];
+  const stageHereInput = [false];
+  const stageCmdSubWords: Set<number>[] = [new Set()];
+  let compound = command.includes('<(') ||
+    /[$`]/u.test(command.replace(/\$\{?(?:env:)?(?:HOME|USERPROFILE)\}?|\$env:(?:HOME|USERPROFILE)/giu, ''));
+  const tokens = source.match(/(?:'[^']*'|"(?:\\["\\]|[^"])*"|\$\{[A-Za-z_][\w:]*\}|[^\s'"&|;><(){}])+|[|&;><(){}\r\n]+|['"]/gu) ?? [];
+  for (const token of tokens) {
+    if (token === '|' || /^[|&;><(){}\r\n]+$/u.test(token)) {
+      compound ||= token !== '|';
+      if (/^<<<?$/u.test(token)) {
+        stageHereInput[stages.length - 1] = true;
+      }
+      stages.push([]);
+      piped.push(token === '|');
+      stageProcSub.push(false);
+      stageHereInput.push(false);
+      stageCmdSubWords.push(new Set());
+    } else {
+      if (token === "'" || token === '"') compound = true;
+      let word = token.replace(/'([^']*)'|"((?:\\["\\]|[^"])*)"/gu, (_, single, double) => single ?? double)
+        .replace(/`(.)/gu, '$1');
+      const stageIndex = stages.length - 1;
+      if (word.includes('\u0008')) stageProcSub[stageIndex] = true;
+      if (word.includes('\u0007')) stageCmdSubWords[stageIndex].add(stages[stageIndex].length);
+      word = word.replaceAll('\u0008', '$').replaceAll('\u0007', '$');
+      stages[stageIndex].push(word);
+    }
+  }
+  return { stages, piped, stageProcSub, stageHereInput, stageCmdSubWords, compound, scripts };
+}
+
+function invocation(words: string[]) {
+  let index = 0;
+  let elevated = false;
+  while (assignment.test(words[index] ?? '')) index++;
+  while (index < words.length) {
+    const commandIndex = index;
+    // Unix 允许用反斜杠引用命令名中的单个字符。
+    const executable = words[index++];
+    const name = commandName(process.platform !== 'win32' && !executable.includes('/') && !executable.includes(':')
+      ? executable.replace(/\\(?=[\w-])/gu, '') : executable);
+    const options = launcherOptions.get(name);
+    if (!options) return { name, args: words.slice(index), elevated, commandIndex, queryOnly: false };
+    elevated ||= elevationCommands.test(name);
+    let stoppedOptions = false;
+    while (words[index]?.startsWith('-')) {
+      const option = words[index++];
+      if (option === '--') {
+        stoppedOptions = true;
+        break;
+      }
+      if (name === 'command' && /^-[pvV]*[vV][pvV]*$/u.test(option)) {
+        return { name, args: [], elevated, commandIndex, queryOnly: true };
+      }
+      if (options.includes(option)) index++;
+    }
+    if (name === 'timeout') {
+      if (index < words.length) index++;
+      // 处理 `timeout 5 -- <cmd>`：时长后跟随 `--` 选项终止符时应跳过 `--`。
+      if (!stoppedOptions && words[index] === '--') index++;
+    }
+    if (name === 'env' || name === 'sudo') {
+      while (assignment.test(words[index] ?? '')) index++;
+    }
+  }
+  return { name: '', args: [], elevated, commandIndex: words.length, queryOnly: false };
+}
+
+/** 识别阶段内仅作说明文本或搜索关键词的参数索引，避免提交日志或检索模式触发路径/命令误判。 */
+function collectTextArgumentIndices(words: string[], executable: ReturnType<typeof invocation>): Set<number> {
+  const skipped = new Set<number>();
+  const { name, commandIndex, queryOnly } = executable;
+  if (queryOnly || plainTextQueryCommands.has(name)) {
+    if (name === 'rg' || name === 'grep' || name === 'select-string') {
+      let consumedPattern = false;
+      for (let i = commandIndex + 1; i < words.length; i++) {
+        const arg = words[i];
+        if (arg === '--') continue;
+        if (/^(?:-e|--regexp|-Pattern)$/iu.test(arg)) {
+          skipped.add(i + 1);
+          consumedPattern = true;
+          i++;
+          continue;
+        }
+        if (/^(?:--regexp=|-Pattern[:=])/iu.test(arg)) {
+          skipped.add(i);
+          consumedPattern = true;
+          continue;
+        }
+        if (arg.startsWith('-')) {
+          if (/^(?:-f|--file|-g|--glob|--iglob|-t|--type|-T|--type-not|-m|--max-count|-A|-B|-C|--context)$/u.test(arg)) {
+            i++;
+          }
+          continue;
+        }
+        if (!consumedPattern) {
+          skipped.add(i);
+          consumedPattern = true;
+        }
+      }
+      return skipped;
+    }
+    for (let i = commandIndex + 1; i < words.length; i++) skipped.add(i);
+    return skipped;
+  }
+  if (name === 'git') {
+    let i = commandIndex + 1;
+    while (i < words.length && words[i].startsWith('-')) {
+      if (['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env'].includes(words[i])) i++;
+      i++;
+    }
+    const verb = words[i]?.toLowerCase();
+    if (verb === 'commit' || verb === 'tag' || verb === 'notes') {
+      for (let j = i + 1; j < words.length; j++) {
+        if (words[j] === '--') break;
+        if (words[j] === '--message' || /^-[a-zA-Z]*m$/u.test(words[j])) {
+          skipped.add(j + 1);
+          j++;
+        } else if (words[j].startsWith('--message=') || /^-[a-zA-Z]*m.+/u.test(words[j])) {
+          skipped.add(j);
+        }
+      }
+    } else if (verb === 'log' || verb === 'rev-list' || verb === 'shortlog') {
+      for (let j = i + 1; j < words.length; j++) {
+        if (words[j] === '--') break;
+        if (/^(?:--grep|--author|--committer|-[SG])$/u.test(words[j])) {
+          skipped.add(j + 1);
+          j++;
+        } else if (/^--(?:grep|author|committer)=/u.test(words[j]) || /^-[SG].+/u.test(words[j])) {
+          skipped.add(j);
+        }
+      }
+    }
+  }
+  return skipped;
+}
+
+/** 从带引号拼接或 `--flag=value` 参数中提取逗号分隔词元与含空格内嵌脚本文本。 */
+function expandNestedWordParts(words: string[], textIndices: Set<number>) {
+  const expanded: string[] = [];
+  const nestedScripts: string[] = [];
+  for (const [index, raw] of words.entries()) {
+    if (textIndices.has(index)) {
+      expanded.push(raw);
+      continue;
+    }
+    const candidates = [raw];
+    if (/^--?[\w-]+=([\s\S]+)$/u.test(raw)) {
+      candidates.push(raw.slice(raw.indexOf('=') + 1));
+    }
+    for (const candidate of candidates) {
+      if (/\s/u.test(candidate.trim())) nestedScripts.push(candidate);
+      if (candidate.includes(',')) {
+        for (const part of candidate.split(',')) {
+          const trimmed = part.trim();
+          if (!trimmed) continue;
+          expanded.push(trimmed);
+          if (/\s/u.test(trimmed)) nestedScripts.push(trimmed);
+        }
+      } else if (candidate !== raw) {
+        expanded.push(candidate);
+      }
+    }
+    expanded.push(raw);
+  }
+  return { expanded, nestedScripts };
+}
+
+function gitCommand(args: string[]) {
+  let index = 0;
+  while (args[index]?.startsWith('-')) {
+    if (['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env'].includes(args[index])) index++;
+    index++;
+  }
+  return { name: args[index]?.toLowerCase(), args: args.slice(index + 1) };
+}
+
+function readOnlyCommand(words: string[]) {
+  const [executable = '', ...args] = words;
+  const name = commandName(executable);
+  if (/[\\/]/u.test(executable)) return false;
+  if (versionCommands.has(name) && args.length === 1 && ['-v', '--version'].includes(args[0])) {
+    return !['git', 'python', 'python3'].includes(name) || args[0] === '--version';
+  }
+  if (name === 'git') {
+    const verb = args[0]?.toLowerCase();
+    const flags = args.slice(1);
+    if (!gitReads.has(verb) || flags.some(flag => /^--(?:output|ext-diff|textconv|open-files-in-pager)(?:=|$)/u.test(flag))) return false;
+    if (verb === 'remote') return flags.every(flag => ['-v', '--verbose'].includes(flag));
+    if (verb === 'branch' || verb === 'tag') {
+      const shortWrite = verb === 'branch' ? /^-[^-]*[dDmMcCfu]/u : /^-[^-]*[dafsumF]/u;
+      if (flags.some(flag => /^--(?:delete|move|copy|force|edit-description|set-upstream-to|unset-upstream|annotate|sign|local-user|message|file|create-reflog)(?:=|$)/u.test(flag) ||
+        shortWrite.test(flag))) return false;
+      return flags.includes('-l') || flags.includes('--list') || flags.every(flag => flag.startsWith('-')) ||
+        flags.some(flag => /^--(?:contains|no-contains|merged|no-merged|points-at)(?:=|$)/u.test(flag));
+    }
+    return true;
+  }
+  if (!readCommands.has(name)) return false;
+  if (name === 'find') return args.every(arg => !/^-(?:delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls|L|follow)$/u.test(arg));
+  if (name === 'fd') return args.every(arg => !/^(?:-[^-]*[xX]|--(?:exec|exec-batch|follow)(?:=|$)|-[^-]*L)/u.test(arg));
+  if (name === 'rg') return args.every(arg => !/^(?:--pre(?:=|$)|--follow$|-[^-]*L)/u.test(arg));
+  if (name === 'grep') return args.every(arg => !/^(?:--dereference-recursive$|-[^-]*R)/u.test(arg));
+  return !args.some(arg => /^(?:-followSymlink|-[^-]*l)$/iu.test(arg) && name === 'tree');
+}
+
+function extractPackageExecScripts(name: string, args: string[]) {
+  const isDirectExec = name === 'npx' || name === 'bunx' || name === 'uvx';
+  const isPkgManager = /^(?:npm|pnpm|yarn|bun)$/u.test(name);
+  const isEnvRunner = /^(?:uv|poetry|pipenv|conda)$/u.test(name);
+  if (!isDirectExec && !isPkgManager && !isEnvRunner) {
+    return { isExecForm: false, hasInlineCall: false, execScripts: [] as string[] };
+  }
+  const argOptions = new Set(['--prefix', '-C', '--cwd', '--workspace', '-w', '--filter', '-p', '--package', '--directory', '--project', '-n', '--name']);
+  let sub = '';
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') break;
+    if (arg.startsWith('-')) {
+      if (argOptions.has(arg)) i++;
+      continue;
+    }
+    sub = arg.toLowerCase();
+    break;
+  }
+  const hasCallFlag = args.some(arg => /^(?:-c|--call(?:=|$))$/u.test(arg));
+  const isExecForm = isDirectExec ||
+    (isPkgManager && (/^(?:exec|x|dlx)$/u.test(sub) || hasCallFlag)) ||
+    (isEnvRunner && sub === 'run');
+  if (!isExecForm) {
+    return { isExecForm: false, hasInlineCall: false, execScripts: [] as string[] };
+  }
+  const execScripts: string[] = [];
+  let hasInlineCall = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') {
+      const rest = args.slice(i + 1).join(' ');
+      if (rest) execScripts.push(rest);
+      break;
+    }
+    if (arg === '-c' || arg === '--call') {
+      hasInlineCall = true;
+      if (args[i + 1]) execScripts.push(args[i + 1]);
+      i++;
+    } else if (/^(?:-c=|--call=)/u.test(arg)) {
+      hasInlineCall = true;
+      const inline = arg.slice(arg.indexOf('=') + 1);
+      if (inline) execScripts.push(inline);
+    }
+  }
+  return { isExecForm: true, hasInlineCall, execScripts };
+}
+
+function developmentCommand(words: string[]) {
+  const [executable = '', ...rest] = words;
+  if (/[\\/]/u.test(executable)) return false;
+  const name = commandName(executable);
+  const pkgExec = extractPackageExecScripts(name, rest);
+  if (pkgExec.hasInlineCall) return false;
+  return developmentCommands.has(name) || (name === 'git' && gitWrites.has(rest[0]?.toLowerCase()));
+}
+
+function pathArgument(word: string) {
+  if (/^(?:--?[\w-]+[=:]|of=)/iu.test(word)) word = word.slice(word.search(/[=:]/u) + 1);
+  if (!word || /^--?/u.test(word) || /^[a-z][\w+.-]*:\/\//iu.test(word)) return '';
+  return word;
+}
+
+function rootOrHome(word: string) {
+  if (/^(?:~-|~[A-Za-z0-9_.-]+|%HOMEDRIVE%(?:%HOMEPATH%)?|%HOMEPATH%)(?:[\\/]+|\/*\*+)?$/iu.test(word)) {
+    return true;
+  }
+  const path = expandHostPath(word).replaceAll('\\', '/').replace(/(?:\/\*+|\/\.)+$/u, '');
+  return /^(?:\/+|[a-z]:\/*)?$/iu.test(path) || path.replace(/\/+$/u, '').toLowerCase() ===
+    homedir().replaceAll('\\', '/').replace(/\/+$/u, '').toLowerCase();
+}
+
+function commandGuardrail({ name, args, elevated }: { name: string; args: string[]; elevated: boolean }, cwd: string): { hard?: string; force?: string } {
+  const flags = args.map(arg => arg.toLowerCase());
+  const git = name === 'git' ? gitCommand(args) : undefined;
+  const hasFlag = (pattern: RegExp) => flags.some(arg => pattern.test(arg));
+  const targetsRoot = (arg: string) => rootOrHome(arg) || rootOrHome(resolve(cwd, expandHostPath(arg)));
+  if (systemCommands.test(name) || (name === 'dd' && hasFlag(/^of=\/dev(?:\/|$)/u)) ||
+    (removalCommands.test(name) && (flags.includes('--no-preserve-root') ||
+      (hasFlag(/^(?:--recursive|-[^-]*r[frvdi]*|-rec(?:u(?:r(?:s(?:e)?)?)?)?|\/s|\/s\/q)$/iu) &&
+        args.map(pathArgument).filter(Boolean).some(targetsRoot))))) {
+    return { hard: destructReason };
+  }
+  if (elevated || elevationCommands.test(name) ||
+    (name === 'reg' && (flags[0] === 'delete' || (flags[0] === 'add' && /^(?:hklm|hkey_local_machine)(?:\\|$)/u.test(flags[1] ?? '')))) ||
+    (name === 'sc' && flags[0] === 'delete') ||
+    (name === 'chmod' && flags.some(flag => /^(?:0?777|[augo]*[+=]rwx)$/u.test(flag)) && args.some(rootOrHome)) ||
+    (name === 'chown' && hasFlag(/^(?:--recursive|-[^-]*r)$/iu) && args.some(rootOrHome))) {
+    return { force: '提权或修改系统配置须逐次确认' };
+  }
+  if ((git?.name === 'push' && git.args.some(arg => /^(?:--force$|-[^-]*f|\+(?!$))/u.test(arg))) ||
+    (git?.name === 'reset' && git.args.includes('--hard')) ||
+    (git?.name === 'clean' && git.args.some(arg => /^(?:--force|-[^-]*f)/u.test(arg)))) {
+    return { force: '可能造成不可逆的 Git 改动，须逐次确认' };
+  }
+  return {};
+}
+
+export function assessShellCommand(command: string, root: string, protectedHome: string): Assessment {
+  const { stages, piped, stageProcSub, stageHereInput, stageCmdSubWords, compound, scripts } = inspectSyntax(command);
+  const nestedOnlyScripts: string[] = [];
+  let outsideWorkspace = false;
+  let uncertainPath = false;
+  let hard: string | undefined;
+  let force: string | undefined;
+  if (/:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;?\s*:/u.test(command)) hard = destructReason;
+  const portableHome = protectedHome.replaceAll('\\', '/').replace(/\/$/u, '');
+  const runtimeLiteral = portableHome
+    ? new RegExp('(?:^|[\\s\'"=(:,])' + portableHome.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '(?=$|[\\s/\'":;,|&<>)])',
+      process.platform === 'win32' ? 'iu' : 'u')
+    : undefined;
+
+  const inspectRuntimeWord = (word: string) => {
+    // 仅针对非说明文本的命令词元/脚本参数检测环境变量赋值引用或完整运行时目录路径，避免误杀 commit message 等文本。
+    if (/(?:\$\{?(?:env:)?CREAONE_HOME\}?|\$env:CREAONE_HOME|%CREAONE_HOME%|^CREAONE_HOME=)/iu.test(word)) {
+      hard = runtimeReason;
+    }
+    if (runtimeLiteral?.test(word.replace(/\\+/gu, '/'))) {
+      hard = runtimeReason;
+    }
+  };
+
+  const inspectPath = (word: string) => {
+    const input = pathArgument(word);
+    if (!input) return;
+    let effective = input;
+    // POSIX `~+` 表示当前工作目录（工作区根），去掉前缀后按工作区相对路径检查。
+    if (/^~\+(?=$|[\\/])/u.test(effective)) {
+      effective = effective.length === 2 ? '.' : effective.slice(3) || '.';
+    }
+    const portable = effective.replaceAll('\\', '/');
+    if (/(?:^|\/)\.creaone(?:\/|$)/iu.test(portable)) {
+      hard = runtimeReason;
+    }
+    if (/^(?:\/etc\/(?:shadow|gshadow|sudoers(?:\.d)?)(?:\/|$))|(?:^|\/)system32\/config(?:\/|$)/iu.test(portable)) {
+      force ??= '访问本机敏感凭据路径须逐次确认';
+    }
+    const expanded = expandHostPath(effective);
+    // 未能在本机展开的 ~user / ~- / %HOMEDRIVE% / %HOMEPATH% 由目标 Shell 展开为外部路径，严禁视作工作区内只读 L1。
+    if (/^(?:~(?:[A-Za-z0-9_.-]+|-)|%(?:HOMEDRIVE|HOMEPATH)%)(?=$|[\\/])/iu.test(expanded)) {
+      outsideWorkspace = true;
+      uncertainPath = true;
+      if (/(?:^|\/)\.(?:ssh|aws|kube|gnupg)(?:\/|$)/iu.test(portable)) {
+        force ??= '访问本机敏感凭据路径须逐次确认';
+      }
+      return;
+    }
+    const glob = /[*?[\]]/u.exec(expanded);
+    const prefix = glob ? expanded.slice(0, glob.index).replace(/[^\\/]*$/u, '') : expanded;
+    const path = resolve(root, prefix || '.');
+    // 相对路径的链接与 Windows 短路径同样按真实目标评估。
+    if (portable.split('/').includes('..') || !within(root, path) ||
+        (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/u.test(effective))) outsideWorkspace = true;
+    try {
+      if (!within(root, realHostPath(path))) outsideWorkspace = true;
+    } catch {
+      uncertainPath = true;
+    }
+    const protection = hostPathProtection(path, protectedHome);
+    if (protection === 'runtime') hard = runtimeReason;
+    else if (protection === 'credential') force ??= '访问本机敏感凭据路径须逐次确认';
+  };
+
+  let downloading = false;
+  for (const [index, words] of stages.entries()) {
+    const executable = invocation(words);
+    const { name, args, queryOnly } = executable;
+    const textIndices = collectTextArgumentIndices(words, executable);
+    const isPlainOrQuery = queryOnly || plainTextQueryCommands.has(name);
+
+    const applyGuardrail = (candidateName: string, candidateArgs: string[], elevated = false, wordArgOffset?: number) => {
+      const guardrail = commandGuardrail({ name: candidateName, args: candidateArgs, elevated }, root);
+      hard ??= guardrail.hard;
+      force ??= guardrail.force;
+      if (/^(?:eval|iex|invoke-expression)$/u.test(candidateName)) {
+        force ??= '动态求值执行命令须逐次确认';
+      }
+      if (/^(?:pwsh|powershell)$/u.test(candidateName) && candidateArgs.some(arg =>
+        /^-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)$/iu.test(arg))) {
+        force ??= '编码后的 PowerShell 命令须逐次确认';
+      }
+      if (interpreterCommands.test(candidateName)) {
+        if (stageProcSub[index]) {
+          force ??= '通过进程替换向终端解释器执行动态脚本须逐次确认';
+        }
+        if (stageHereInput[index]) {
+          force ??= '通过重导向输入向终端解释器执行动态脚本须逐次确认';
+        }
+        const flag = candidateArgs.findIndex(arg => /^(?:-[a-z]*c|-command|\/[ck])$/iu.test(arg));
+        if (flag >= 0 && candidateArgs[flag + 1]) {
+          scripts.push(candidateArgs.slice(flag + 1).join(' '));
+          for (let j = flag + 1; j < candidateArgs.length; j++) {
+            const hasCmdSub = wordArgOffset !== undefined
+              ? stageCmdSubWords[index].has(wordArgOffset + j)
+              : stageCmdSubWords[index].size > 0 && candidateArgs[j].includes('$');
+            if (hasCmdSub) {
+              force ??= '通过命令替换向终端解释器执行动态脚本须逐次确认';
+            }
+          }
+        }
+      }
+      const pkgExec = extractPackageExecScripts(candidateName, candidateArgs);
+      if (pkgExec.isExecForm) {
+        scripts.push(...pkgExec.execScripts);
+      }
+    };
+
+    applyGuardrail(name, args, executable.elevated, executable.commandIndex + 1);
+    const stageInterpreter = interpreterCommands.test(name);
+    const topPkgExec = extractPackageExecScripts(name, args);
+    if (downloading && stageInterpreter) {
+      force ??= '下载的脚本管道执行须逐次确认';
+    } else if (piped[index] && stageInterpreter) {
+      // 防止 base64 解码或标准输入拼接向终端解释器注入隐蔽命令。
+      force ??= '通过管道向终端解释器执行动态脚本须逐次确认';
+    }
+    downloading ||= /^(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)$/u.test(name);
+
+    for (const [wordIndex, word] of words.entries()) {
+      if (!textIndices.has(wordIndex)) {
+        inspectRuntimeWord(word);
+        inspectPath(word);
+      }
+    }
+
+    // 仅对非已知常规工具（或带子命令执行参数 -exec/-x 的 find/fd，以及包管理器 exec/x/dlx/-c/--call）启用后缀扫描，防止 npm run format 误杀。
+    const findOrFdWithExec = (name === 'find' || name === 'fd') && args.some(arg =>
+      /^(?:-(?:exec|execdir|ok|okdir)|-[^-]*[xX]|--(?:exec|exec-batch)(?:=|$))/u.test(arg));
+    const skipTailScan = isPlainOrQuery || (!topPkgExec.isExecForm && (
+      (nonWrapperCommands.has(name) && !findOrFdWithExec) ||
+      ((name === 'find' || name === 'fd') && !findOrFdWithExec)
+    ));
+    if (!skipTailScan) {
+      const { expanded, nestedScripts } = expandNestedWordParts(words, textIndices);
+      for (const nested of nestedScripts) nestedOnlyScripts.push(nested);
+      for (let pos = 0; pos < expanded.length; pos++) {
+        const token = expanded[pos];
+        if (!token || token === '--' || token.startsWith('-') || assignment.test(token)) continue;
+        const candidateName = commandName(process.platform !== 'win32' && !token.includes('/') && !token.includes(':')
+          ? token.replace(/\\(?=[\w-])/gu, '') : token);
+        applyGuardrail(candidateName, expanded.slice(pos + 1), elevationCommands.test(candidateName));
+      }
+    }
+  }
+  for (const script of scripts) {
+    if (script.length >= command.length) continue;
+    const assessment = assessShellCommand(script, root, protectedHome);
+    outsideWorkspace ||= assessment.outsideWorkspace;
+    if (assessment.guardrail === 'hard_deny') hard ??= assessment.guardrailReason;
+    if (assessment.guardrail === 'force_confirm') force ??= assessment.guardrailReason;
+  }
+  for (const script of nestedOnlyScripts) {
+    if (script.length >= command.length) continue;
+    const assessment = assessShellCommand(script, root, protectedHome);
+    if (assessment.guardrail === 'hard_deny') hard ??= assessment.guardrailReason;
+    if (assessment.guardrail === 'force_confirm') force ??= assessment.guardrailReason;
+  }
+
+  if (hard) return { riskLevel: 'L3', guardrail: 'hard_deny', guardrailReason: hard, outsideWorkspace };
+  if (force) return { riskLevel: 'L3', guardrail: 'force_confirm', guardrailReason: force, outsideWorkspace };
+  let riskLevel: Risk = 'L3';
+  if (!compound && !outsideWorkspace && !uncertainPath) {
+    if (stages.every(readOnlyCommand)) riskLevel = 'L1';
+    else if (stages.length === 1 && developmentCommand(stages[0])) riskLevel = 'L2';
+  }
+  return { riskLevel, guardrail: 'none', outsideWorkspace };
+}
+
+export function shellRisk(command: string, root = process.cwd(), protectedHome = dataHome()): Risk {
+  return assessShellCommand(command, root, protectedHome).riskLevel;
+}
+
 export async function runShell(
   { command, timeoutMs = 15_000 }: z.infer<typeof shellInput>,
-  root: string, protectedHome: string, files: FileTools, signal: AbortSignal,
+  root: string, protectedHome: string, _files: FileTools | undefined, signal: AbortSignal,
 ) {
   signal.throwIfAborted();
-  workspacePath(root, '.', false, protectedHome);
-  const format = (stdout: string, truncated = false) => ({ exitCode: 0, stdout, stderr: '', timedOut: false, truncated });
-  if (command === 'pwd') return format(root + '\n');
-  if (command === 'ls' || command === 'dir') {
-    const { entries, truncated } = files.list({ limit: 300 });
-    return format(entries.map(entry => entry.name).join('\n'), truncated);
-  }
-  if (command === 'node -v') {
-    if (process.platform === 'win32') return runWindowsScript('[Console]::WriteLine(' + "'" + process.version + "')", root, signal, timeoutMs);
-    return format(process.version + '\n');
-  }
-  if (command === 'npm -v') {
-    const env = shellEnvironment(root);
-    if (process.platform === 'win32') return runWindowsScript('npm.cmd --global --version; exit $LASTEXITCODE', root, signal, timeoutMs, env);
-    return runProcess(findExecutable('npm', root, env), ['--global', '--version'], root, signal, timeoutMs, env);
-  }
-
-  const args = gitArgs.get(command);
-  if (args) {
-    if (within(root, protectedHome)) throw new ApiError(40301, '当前工作空间包含运行时数据，不能调用 Git');
+  resolveHostPath(root, '.', { protectedHome });
+  const assessment = assessShellCommand(command, root, protectedHome);
+  if (assessment.guardrail === 'hard_deny') throw new ApiError(40301, assessment.guardrailReason ?? destructReason);
+  const env = shellEnvironment(root, protectedHome);
+  if (assessment.riskLevel === 'L1' && inspectSyntax(command).stages.some(words => commandName(words[0]) === 'git' && words[1] !== '--version')) {
     checkGitRepository(root, protectedHome);
-    const env = shellEnvironment(root);
     Object.assign(env, {
       GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
-      GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_DIR: join(root, '.git'), GIT_WORK_TREE: root,
+      GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat',
+      GIT_CONFIG_COUNT: '3',
+      GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
+      GIT_CONFIG_KEY_1: 'core.untrackedCache', GIT_CONFIG_VALUE_1: 'false',
+      GIT_CONFIG_KEY_2: 'core.quotePath', GIT_CONFIG_VALUE_2: 'false',
     });
-    return runProcess(findExecutable(process.platform === 'win32' ? 'git.exe' : 'git', root, env),
-      ['--no-pager', '--no-optional-locks', '-c', 'core.fsmonitor=false',
-      '-c', 'core.untrackedCache=false', '-c', 'color.ui=false', ...args], root, signal, timeoutMs, env);
   }
-
-  const read = /^(?:cat|type) (?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;&|<>]+))$/u.exec(command);
-  if (read) {
-    const result = files.read({ path: read[1] ?? read[2] ?? read[3] });
-    return format(result.content, result.truncated);
+  if (process.platform === 'win32') {
+    const script = command + '\n' +
+      'if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }; exit 0';
+    return runWindowsScript(script, root, signal, timeoutMs, env);
   }
-  throw new ApiError(40301, '该命令超出受控终端支持范围');
+  return runProcess(unixShell(root, env), ['-c', command], root, signal, timeoutMs, env);
 }
 
-function shellEnvironment(root: string): NodeJS.ProcessEnv {
-  // 排除工作空间内的可执行文件目录和可能改变命令行为的 Git、npm、Node 环境变量。
+function unixShell(root: string, env: NodeJS.ProcessEnv) {
+  for (const name of ['/bin/zsh', 'zsh', 'bash', 'sh', '/bin/sh']) {
+    try {
+      const shell = isAbsolute(name) ? realpathSync.native(name) : findExecutable(name, root, env);
+      accessSync(shell, constants.X_OK);
+      return shell;
+    } catch {
+      // 当前系统没有此 Shell，继续查找。
+    }
+  }
+  throw new ApiError(50001, '未找到可用的终端程序');
+}
+
+function shellEnvironment(root: string, protectedHome: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (/^(systemroot|windir|comspec|temp|tmp|lang|lc_ctype)$/iu.test(key)) env[key] = value;
+    if (/^(?:systemroot|systemdrive|windir|comspec|pathext|temp|tmp|tmpdir|home|userprofile|homedrive|homepath|appdata|localappdata|programdata|programfiles(?:\(x86\))?|lang|lc_[a-z_]+|java_home|maven_home|gradle_home|dotnet_root|goroot|gopath|cargo_home|rustup_home|pnpm_home|npm_config_cache|https?_proxy|no_proxy)$/iu.test(key)) {
+      env[key] = value;
+    }
   }
-  const path = process.env.PATH ?? '';
-  env.PATH = path.split(delimiter).filter(part => isAbsolute(part) && !within(root, part)).join(delimiter);
+  const path = Object.entries(process.env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? '';
+  env.PATH = path.split(delimiter).flatMap(part => {
+    if (!isAbsolute(part) || within(root, part)) return [];
+    try {
+      const canonical = realpathSync.native(part);
+      return within(root, canonical) || hostPathProtection(canonical, protectedHome) ? [] : [canonical];
+    } catch {
+      return [];
+    }
+  }).join(delimiter);
+  env.GIT_TERMINAL_PROMPT = '0';
+  env.GIT_CEILING_DIRECTORIES = dirname(root);
+  env.NoDefaultCurrentDirectoryInExePath = '1';
   env.NPM_CONFIG_USERCONFIG = process.platform === 'win32' ? 'NUL' : '/dev/null';
-  env.NPM_CONFIG_GLOBALCONFIG = env.NPM_CONFIG_USERCONFIG;
+  env.NPM_CONFIG_GLOBALCONFIG = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'NUL') : '/dev/null.global';
   return env;
 }
 
 function checkGitRepository(root: string, protectedHome: string) {
   const denied = () => new ApiError(40301, '仅支持元数据完整位于工作空间内的普通 Git 仓库');
+  if (within(root, protectedHome)) throw new ApiError(40301, '当前工作空间包含运行时数据，不能调用 Git');
+  if (!fileInfo(join(root, '.git'))) return;
   const git = workspacePath(root, '.git', false, protectedHome);
   if (!fileInfo(git)?.isDirectory()) throw denied();
   const pending = [git];

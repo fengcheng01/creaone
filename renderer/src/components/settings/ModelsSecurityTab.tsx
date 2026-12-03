@@ -5,10 +5,17 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type {
   ApiType,
+  DefaultPermissionMode,
   DiscoveredModelItem,
   ModelProvider
 } from "../../types/contract";
 import { MODEL_PROVIDER_PRESETS, type ModelProviderPreset } from "../../data/modelPresets";
+import {
+  DEFAULT_PERMISSION_MODE_OPTIONS,
+  FORCE_CONFIRM_GUARDRAILS,
+  HARD_DENY_GUARDRAILS,
+  normalizeDefaultPermissionMode
+} from "../../utils/permissions";
 import { formatContextWindowTag } from "../../utils/telemetry";
 import { useWorkbench } from "../../stores/workbench";
 
@@ -163,8 +170,23 @@ export const ModelsSecurityTab: React.FC = () => {
     magpieStatus,
     refreshMagpieStatus,
     syncMagpieModels,
+    agentConfig,
+    saveAgentConfig,
     pushToast
   } = useWorkbench();
+
+  const [savingDefaultPerm, setSavingDefaultPerm] = useState(false);
+  const currentDefaultPermission = normalizeDefaultPermissionMode(agentConfig.defaultPermissionMode);
+
+  const handleSelectDefaultPermission = async (mode: DefaultPermissionMode) => {
+    if (savingDefaultPerm || mode === currentDefaultPermission) return;
+    setSavingDefaultPerm(true);
+    try {
+      await saveAgentConfig({ defaultPermissionMode: mode });
+    } finally {
+      setSavingDefaultPerm(false);
+    }
+  };
 
   // ---------------- Magpie 路由管理状态 ----------------
   const [probingMagpie, setProbingMagpie] = useState(false);
@@ -507,7 +529,68 @@ export const ModelsSecurityTab: React.FC = () => {
 
   return (
     <>
-      {/* 顶部：Magpie 本地模型路由管理专属卡片 */}
+      {/* 顶部：默认会话权限模式与分级安全护栏 */}
+      <div className="ext-card security-guardrail-card">
+        <div className="ext-top">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong>🛡 新会话默认权限模式与分级安全护栏</strong>
+            <span className="source-tag builtin">
+              当前默认：{currentDefaultPermission === "workspace" ? "工作区自动" : "标准审批"}
+            </span>
+          </div>
+          <span className="risk-pill ok">命令与路径安全护栏已启用</span>
+        </div>
+
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+          此处配置<strong>新建会话</strong>时的默认权限策略；「完整访问（full）」禁止设为全局默认，仅支持在单个会话输入框左下角按需手动确认后开启。
+        </div>
+
+        <div className="default-perm-options">
+          {DEFAULT_PERMISSION_MODE_OPTIONS.map((opt) => {
+            const active = currentDefaultPermission === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={savingDefaultPerm}
+                className={`default-perm-card ${active ? "active" : ""}`}
+                onClick={() => void handleSelectDefaultPermission(opt.id)}
+              >
+                <div className="default-perm-head">
+                  <span>
+                    {opt.icon} {opt.label}
+                  </span>
+                  <span className={`source-tag ${active ? "builtin" : ""}`}>
+                    {active ? "当前默认" : "切换默认"}
+                  </span>
+                </div>
+                <div className="default-perm-desc">{opt.description}</div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="security-guardrail-grid">
+          <div className="guardrail-box deny">
+            <div className="guardrail-box-title">⛔ 绝对红线（全模式硬拒绝 40301）</div>
+            <ul>
+              {HARD_DENY_GUARDRAILS.map((item) => (
+                <li key={item}>{item}</li>
+              ))}
+            </ul>
+          </div>
+          <div className="guardrail-box confirm">
+            <div className="guardrail-box-title">⚠ 次高危红线（强制二次确认，禁止本会话放行）</div>
+            <ul>
+              {FORCE_CONFIRM_GUARDRAILS.map((item) => (
+                <li key={item}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      {/* Magpie 本地模型路由管理专属卡片 */}
       <div className="ext-card magpie-card">
         <div className="ext-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

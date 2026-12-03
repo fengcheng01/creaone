@@ -14,6 +14,13 @@ import {
   type SceneType
 } from "../types/contract";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import {
+  FORCE_CONFIRM_GUARDRAILS,
+  HARD_DENY_GUARDRAILS,
+  PERMISSION_MODE_OPTIONS,
+  canAllowSessionForApproval,
+  resolvePermissionModeMeta
+} from "../utils/permissions";
 import { filterEnabledChatSkills } from "../utils/skills";
 import {
   formatCompactTokens,
@@ -299,6 +306,13 @@ const AssistantMessageCard: React.FC<{
                 <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{appr.detail}</div>
               )}
 
+              {appr.guardrailReason && (
+                <div className="approval-guardrail-note">
+                  <span>🛡 安全护栏触发：</span>
+                  <span>{appr.guardrailReason}</span>
+                </div>
+              )}
+
               {appr.commandOrPath && <div className="cmd-box">{appr.commandOrPath}</div>}
 
               {isPending && (
@@ -323,7 +337,7 @@ const AssistantMessageCard: React.FC<{
                     >
                       允许本次
                     </button>
-                    {appr.riskLevel === "L2" && (
+                    {canAllowSessionForApproval(appr) && (
                       <button
                         type="button"
                         className="btn btn-subtle"
@@ -400,6 +414,7 @@ export const ChatStage: React.FC = () => {
     activeWorkspace,
     activeSession,
     activeScene,
+    activePermissionMode,
     scenes,
     chatEntries,
     loadingSessionData,
@@ -419,6 +434,7 @@ export const ChatStage: React.FC = () => {
     cacheDirty,
     createSession,
     switchScene,
+    switchPermissionMode,
     sendMessage,
     abortGeneration,
     resolveApproval,
@@ -433,6 +449,8 @@ export const ChatStage: React.FC = () => {
   const [inputText, setInputText] = useState("");
   const [skillPopoverOpen, setSkillPopoverOpen] = useState(false);
   const [scenePopoverOpen, setScenePopoverOpen] = useState(false);
+  const [permPopoverOpen, setPermPopoverOpen] = useState(false);
+  const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
   const [slashSubView, setSlashSubView] = useState<"skill" | null>(null);
@@ -444,6 +462,7 @@ export const ChatStage: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const scenePopoverWrapRef = useRef<HTMLDivElement | null>(null);
+  const permPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -465,6 +484,10 @@ export const ChatStage: React.FC = () => {
       }
       if (scenePopoverWrapRef.current && !scenePopoverWrapRef.current.contains(target)) {
         setScenePopoverOpen(false);
+      }
+      if (permPopoverWrapRef.current && !permPopoverWrapRef.current.contains(target)) {
+        setPermPopoverOpen(false);
+        setPendingFullConfirm(false);
       }
       if (modelPopoverWrapRef.current && !modelPopoverWrapRef.current.contains(target)) {
         setModelPopoverOpen(false);
@@ -488,6 +511,11 @@ export const ChatStage: React.FC = () => {
   const activeSceneMeta = useMemo(
     () => resolveSceneMeta(activeScene, scenes),
     [activeScene, scenes]
+  );
+
+  const activePermMeta = useMemo(
+    () => resolvePermissionModeMeta(activePermissionMode),
+    [activePermissionMode]
   );
 
   /** 仅展示已启用且所属插件未停用/未隔离的 Skills */
@@ -1005,6 +1033,8 @@ export const ChatStage: React.FC = () => {
                   onClick={(e) => {
                     e.stopPropagation();
                     setSkillPopoverOpen(false);
+                    setPermPopoverOpen(false);
+                    setPendingFullConfirm(false);
                     setModelPopoverOpen(false);
                     setScenePopoverOpen((v) => !v);
                   }}
@@ -1072,6 +1102,147 @@ export const ChatStage: React.FC = () => {
                 )}
               </div>
 
+              {/* 输入框左下角：会话级权限模式开关（标准 / 工作区自动 / 完整访问） */}
+              <div className="composer-perm-wrap" ref={permPopoverWrapRef}>
+                <button
+                  type="button"
+                  className={`composer-perm-trigger mode-${activePermissionMode} ${permPopoverOpen ? "open" : ""}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSkillPopoverOpen(false);
+                    setScenePopoverOpen(false);
+                    setModelPopoverOpen(false);
+                    setPendingFullConfirm(false);
+                    setPermPopoverOpen((v) => !v);
+                  }}
+                  title={`当前会话权限策略：${activePermMeta.label}\n${activePermMeta.guardrailSummary}`}
+                >
+                  <span>{activePermMeta.icon}</span>
+                  <span className="perm-trigger-name">{activePermMeta.shortLabel}</span>
+                  {activePermissionMode === "full" && (
+                    <span className="perm-trigger-warn">护栏</span>
+                  )}
+                  <span className="model-trigger-caret">▾</span>
+                </button>
+
+                {permPopoverOpen && (
+                  <div
+                    className="composer-perm-popover"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setPermPopoverOpen(false);
+                        setPendingFullConfirm(false);
+                        textareaRef.current?.focus();
+                      }
+                    }}
+                  >
+                    <div className="scene-popover-head">
+                      当前会话权限策略（仅对本会话生效，新建会话恢复默认）
+                    </div>
+
+                    {pendingFullConfirm ? (
+                      <div className="perm-confirm-box">
+                        <div className="perm-confirm-title">⚡ 确认开启「完整访问」权限？</div>
+                        <div className="perm-confirm-desc">
+                          开启后仅对当前会话生效。常规构建/测试命令及工作空间外常规目录只读将自动放行，但以下<strong>命令与路径级安全护栏不受完整访问开关跳过</strong>（当前为本机非沙箱执行环境）：
+                        </div>
+                        <ul className="perm-confirm-list">
+                          <li>
+                            <strong>绝对红线（直接拒绝）：</strong>
+                            {HARD_DENY_GUARDRAILS[0]}；{HARD_DENY_GUARDRAILS[1]}
+                          </li>
+                          <li>
+                            <strong>次高危与越界写入（强制确认）：</strong>
+                            {FORCE_CONFIRM_GUARDRAILS[0]}、{FORCE_CONFIRM_GUARDRAILS[2]}，以及写工作区外文件
+                          </li>
+                        </ul>
+                        <div className="perm-confirm-actions">
+                          <button
+                            type="button"
+                            className="btn btn-accent"
+                            onClick={() => {
+                              setPendingFullConfirm(false);
+                              setPermPopoverOpen(false);
+                              void switchPermissionMode("full");
+                              textareaRef.current?.focus();
+                            }}
+                          >
+                            确认开启完整访问
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-subtle"
+                            onClick={() => setPendingFullConfirm(false)}
+                          >
+                            暂不开启
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="scene-popover-list">
+                        {PERMISSION_MODE_OPTIONS.map((opt) => {
+                          const isCur = opt.id === activePermissionMode;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              className={`composer-scene-opt ${isCur ? "active" : ""} ${
+                                opt.id === "full" ? "perm-opt-full" : ""
+                              }`}
+                              onClick={() => {
+                                if (opt.id === "full" && activePermissionMode !== "full") {
+                                  setPendingFullConfirm(true);
+                                  return;
+                                }
+                                setPermPopoverOpen(false);
+                                setPendingFullConfirm(false);
+                                if (!isCur) {
+                                  void switchPermissionMode(opt.id);
+                                }
+                                textareaRef.current?.focus();
+                              }}
+                            >
+                              <div className="scene-opt-main">
+                                <div className="scene-opt-title">
+                                  <span>
+                                    {opt.icon} {opt.label}
+                                  </span>
+                                  <span
+                                    className={`source-tag ${
+                                      opt.id === "full" ? "perm-full-badge" : "builtin"
+                                    }`}
+                                  >
+                                    {opt.badge}
+                                  </span>
+                                </div>
+                                <div className="scene-opt-desc">{opt.description}</div>
+                              </div>
+                              {isCur && <span className="model-check">✓</span>}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="model-popover-foot">
+                      <button
+                        type="button"
+                        className="model-manage-link"
+                        onClick={() => {
+                          setPermPopoverOpen(false);
+                          setPendingFullConfirm(false);
+                          openSettings("models");
+                        }}
+                      >
+                        ⚙ 设置新会话默认权限模式与查看护栏
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1097,6 +1268,8 @@ export const ChatStage: React.FC = () => {
                 onClick={(e) => {
                   e.stopPropagation();
                   setScenePopoverOpen(false);
+                  setPermPopoverOpen(false);
+                  setPendingFullConfirm(false);
                   setModelPopoverOpen(false);
                   setSkillPopoverOpen((v) => !v);
                 }}
@@ -1123,6 +1296,8 @@ export const ChatStage: React.FC = () => {
                     e.stopPropagation();
                     setSkillPopoverOpen(false);
                     setScenePopoverOpen(false);
+                    setPermPopoverOpen(false);
+                    setPendingFullConfirm(false);
                     setModelPopoverOpen((v) => !v);
                   }}
                   title={

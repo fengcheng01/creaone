@@ -26,7 +26,8 @@ type SubagentScope = {
   completed: (event: StreamEvents['subagent_completed']) => void;
 };
 
-function readOnlyTools({ root, protectedHome, files, officeEnabled, signal }: SubagentScope) {
+function readOnlyTools({ root, protectedHome, files: sessionFiles, officeEnabled, signal }: SubagentScope) {
+  const files = sessionFiles?.forWorkspace();
   const read = <I, O>(description: string, inputSchema: z.ZodType<I>, run: (input: I) => O | Promise<O>) =>
     tool({
       description, inputSchema,

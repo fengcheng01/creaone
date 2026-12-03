@@ -46,14 +46,22 @@ export interface UpdateSceneInput {
   defaultRightTab?: RightTabType;
 }
 
+/** 会话级权限模式 */
+export type PermissionMode = "standard" | "workspace" | "full";
+
+/** 设置中心允许作为新会话默认值的权限模式（严禁默认 full） */
+export type DefaultPermissionMode = "standard" | "workspace";
+
 /** Agent 运行时行为配置 */
 export interface AgentRuntimeConfig {
   maxModelSteps: number;
+  defaultPermissionMode: DefaultPermissionMode;
 }
 
 /** 默认 Agent 运行时配置 */
 export const DEFAULT_AGENT_CONFIG: AgentRuntimeConfig = {
-  maxModelSteps: 40
+  maxModelSteps: 40,
+  defaultPermissionMode: "standard"
 };
 
 /** 工作空间类型 */
@@ -154,6 +162,7 @@ export interface Session {
   workspaceName: string;
   workspaceKind: WorkspaceKind;
   scene: SceneType;
+  permissionMode: PermissionMode;
   title: string;
   updatedAt: string;
   stats?: SessionStats;
@@ -180,12 +189,14 @@ export interface CompactSessionResult {
 export interface CreateSessionInput {
   workspaceId: string;
   scene?: SceneType;
+  permissionMode?: PermissionMode;
   title?: string;
 }
 
 /** 更新会话请求体 */
 export interface UpdateSessionInput {
   scene?: SceneType;
+  permissionMode?: PermissionMode;
   title?: string;
 }
 
@@ -204,6 +215,7 @@ export interface SessionEventRecord {
 export interface SendMessageInput {
   content: string;
   scene?: SceneType;
+  permissionMode?: PermissionMode;
   providerId?: string;
   modelId?: string;
   skillIds?: string[];
@@ -632,6 +644,8 @@ export interface SseApprovalRequiredPayload {
   title: string;
   detail: string;
   commandOrPath: string;
+  guardrailReason?: string;
+  allowSession?: boolean;
 }
 
 export interface SseApprovalResolvedPayload {
@@ -913,6 +927,8 @@ export interface ApprovalCardItem {
   title: string;
   detail: string;
   commandOrPath: string;
+  guardrailReason?: string;
+  allowSession?: boolean;
   status: "pending" | ApprovalDecision;
   submitting?: boolean;
 }

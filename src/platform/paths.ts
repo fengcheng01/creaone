@@ -1,7 +1,15 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { homedir, userInfo } from 'node:os';
+import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { ApiError } from '../shared/errors.ts';
+
+function currentUsername(): string {
+  try {
+    return userInfo().username;
+  } catch {
+    return process.env.USER ?? process.env.USERNAME ?? '';
+  }
+}
 
 export function dataHome(): string {
   return resolve(process.env.CREAONE_HOME || join(homedir(), '.creaone'));
@@ -69,4 +77,82 @@ export function workspacePath(root: string | null, input: string, allowMissing =
     }
   }
   return target;
+}
+
+export function expandHostPath(input: string): string {
+  const home = /^(?:~|\$(?:HOME|USERPROFILE)|\$env:(?:HOME|USERPROFILE)|\$\{(?:env:)?(?:HOME|USERPROFILE)\}|%HOMEDRIVE%%HOMEPATH%|%(?:USERPROFILE|HOMEPATH)%)(?=$|[\\/])/iu.exec(input);
+  if (home) return homedir() + input.slice(home[0].length);
+  const tildeUser = /^~([A-Za-z0-9_.-]+)(?=$|[\\/])/u.exec(input);
+  const current = tildeUser ? currentUsername() : '';
+  if (tildeUser && current && (process.platform === 'win32'
+    ? tildeUser[1].toLowerCase() === current.toLowerCase()
+    : tildeUser[1] === current)) {
+    return homedir() + input.slice(tildeUser[0].length);
+  }
+  return input;
+}
+
+/** 解析已存在的上级目录，保留尚未创建的路径段。 */
+export function realHostPath(target: string): string {
+  let current = target;
+  for (;;) {
+    try {
+      return resolve(realpathSync.native(current), relative(current, target));
+    } catch (error) {
+      const parent = dirname(current);
+      if (parent === current || !['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      current = parent;
+    }
+  }
+}
+
+export function hostPathProtection(target: string, protectedHome: string): 'runtime' | 'credential' | undefined {
+  const runtime = [protectedHome, join(homedir(), '.creaone')];
+  const credentials = ['.ssh', '.aws', '.kube', '.gnupg'].map(name => join(homedir(), name));
+  if (process.platform === 'win32') {
+    credentials.push(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'config'));
+  } else {
+    credentials.push('/etc/shadow', '/etc/gshadow', '/etc/sudoers', '/etc/sudoers.d');
+  }
+  const canonical = (path: string) => {
+    try { return realHostPath(path); } catch { return path; }
+  };
+  const real = canonical(target);
+  const matches = (paths: string[]) => paths.some(path => within(path, target) || within(path, real) || within(canonical(path), real));
+  if (matches(runtime)) return 'runtime';
+  if (matches(credentials)) return 'credential';
+}
+
+export function resolveHostPath(root: string | null, input: string, {
+  allowMissing = false, allowOutside = false, protectedHome = dataHome(), rejectLinks = false,
+}: { allowMissing?: boolean; allowOutside?: boolean; protectedHome?: string; rejectLinks?: boolean } = {}) {
+  const denied = () => new ApiError(40301, '目标路径未授权或受安全护栏保护');
+  if (!root || !input || input.includes('\0')) throw denied();
+  const expanded = expandHostPath(input);
+  const target = resolve(root, expanded);
+  if (hostPathProtection(target, protectedHome)) throw denied();
+  if (!allowOutside || within(root, target)) {
+    return { target: workspacePath(root, expanded, allowMissing, protectedHome), outsideWorkspace: false };
+  }
+  // 验证原始路径段，并检查现存目标及上级目录的真实路径。
+  if ((process.platform !== 'win32' && expanded.includes('\\')) ||
+      (process.platform === 'win32' && (/^[A-Za-z]:(?![\\/])/u.test(expanded) || /^[\\/]{2}[?.][\\/]/u.test(expanded) ||
+        expanded.slice(parse(expanded).root.length).split(/[\\/]/u).some(part => part && part !== '.' && part !== '..' && !isPortablePathSegment(part))))) {
+    throw denied();
+  }
+  let info;
+  let canonical: string;
+  try {
+    canonical = realHostPath(target);
+    if (hostPathProtection(canonical, protectedHome) || (rejectLinks && relative(target, canonical) !== '')) throw denied();
+    if (rejectLinks && fileInfo(target)?.isSymbolicLink()) throw denied();
+    info = fileInfo(canonical);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') throw new ApiError(40401, '目标路径的上级目录不存在');
+    throw denied();
+  }
+  if (!info && !allowMissing) throw new ApiError(40401, '目标文件或目录不存在');
+  if (info && (!info.isDirectory() && (!info.isFile() || info.nlink > 1))) throw denied();
+  if (within(root, canonical)) return { target: workspacePath(root, canonical, allowMissing, protectedHome), outsideWorkspace: false };
+  return { target: canonical, outsideWorkspace: true };
 }

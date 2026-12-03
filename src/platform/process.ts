@@ -200,7 +200,7 @@ export function runProcess(
   });
 }
 
-/** 由后端传入固定脚本，模型输入不作为 PowerShell 源码。 */
+/** 初始化 UTF-8 后运行调用方已校验的 PowerShell 脚本。 */
 export async function runWindowsScript(
   script: string, cwd: string, signal: AbortSignal, timeoutMs: number, env?: NodeJS.ProcessEnv,
 ) {
@@ -209,12 +209,19 @@ export async function runWindowsScript(
     '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     '$OutputEncoding = [Console]::OutputEncoding',
     script,
-  ].join('; ');
+  ].join('\n');
   const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(source, 'utf16le').toString('base64')];
   try {
     return await runProcess(findExecutable('pwsh.exe', cwd, env), args, cwd, signal, timeoutMs, env);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return runProcess(findExecutable('powershell.exe', cwd, env), args, cwd, signal, timeoutMs, env);
+    let executable: string;
+    try {
+      executable = findExecutable('powershell.exe', cwd, env);
+    } catch {
+      executable = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      if (within(cwd, executable)) throw error;
+    }
+    return runProcess(executable, args, cwd, signal, timeoutMs, env);
   }
 }

@@ -604,7 +604,7 @@ class CreaOneApiClient {
     return this.request<AgentRuntimeConfig>("/app/agent/config");
   }
 
-  public saveAgentConfig(input: AgentRuntimeConfig): Promise<AgentRuntimeConfig> {
+  public saveAgentConfig(input: Partial<AgentRuntimeConfig>): Promise<AgentRuntimeConfig> {
     return this.request<AgentRuntimeConfig>("/app/agent/config", {
       method: "PATCH",
       body: JSON.stringify(input)

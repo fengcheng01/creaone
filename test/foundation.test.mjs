@@ -92,11 +92,15 @@ test('旧会话迁移后保留历史摘要并在重开数据库时还原压缩�
       scene TEXT NOT NULL, title TEXT NOT NULL, title_auto INTEGER NOT NULL, summary_text TEXT, updated_at TEXT NOT NULL
     );
     INSERT INTO sessions VALUES ('old-session', 'personal', 'office', '既有会话', 0, '旧摘要', '2026-01-01');
+    CREATE TABLE app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+    INSERT INTO app_settings VALUES ('agent_config', '{"maxModelSteps":25}');
   `);
   old.close();
   const initial = new Store(home);
   try {
     const session = initial.session('old-session');
+    assert.equal(session.permissionMode, 'standard');
+    assert.deepEqual(initial.agentConfig(), { maxModelSteps: 25, defaultPermissionMode: 'standard' });
     assert.equal(session.summaryText, '旧摘要');
     assert.equal(session.compactedBeforeSeq, 0);
     assert.deepEqual(session.stats, {
@@ -293,18 +297,18 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
   assert.deepEqual(bridge.openExternal('https://example.test/'), ['creaone:open-external', 'https://example.test/']);
 });
 
-test('Shell 命令串需要审批且不能作为脚本执行', async t => {
-  const { FileTools } = await import('../src/tools/fs-tools.ts');
+test('Shell 保留 UTF-8，复合命令和越界读取均判定为 L3', async t => {
   const { runShell, shellRisk } = await import('../src/tools/shell-tool.ts');
   const root = fixture(t);
   const protectedHome = join(root, '.runtime');
-  const files = new FileTools(root, { home: protectedHome }, 'session', 'turn', () => {});
   const signal = new AbortController().signal;
   writeFileSync(join(root, '中文.txt'), '工作空间内容');
   assert.equal(shellRisk('pwd'), 'L1');
-  assert.equal(shellRisk('cat 中文.txt'), 'L3');
-  assert.equal((await runShell({ command: 'cat 中文.txt' }, root, protectedHome, files, signal)).stdout, '工作空间内容');
-  assert.equal(shellRisk('pwd && pwd'), 'L3');
-  await assert.rejects(runShell({ command: 'pwd && pwd' }, root, protectedHome, files, signal), { code: 40301 });
-  await assert.rejects(runShell({ command: 'cat ../outside' }, root, protectedHome, files, signal), { code: 40301 });
+  assert.equal(shellRisk('cat 中文.txt', root, protectedHome), 'L1');
+  assert.equal((await runShell({ command: 'cat 中文.txt' }, root, protectedHome, undefined, signal)).stdout.trim(), '工作空间内容');
+  assert.equal(shellRisk('pwd && pwd', root, protectedHome), 'L3');
+  assert.equal(shellRisk('cat ../outside', root, protectedHome), 'L3');
+  const compound = process.platform === 'win32' ? 'Write-Output 甲; Write-Output 乙' : 'echo 甲; echo 乙';
+  assert.deepEqual((await runShell({ command: compound }, root, protectedHome, undefined, signal)).stdout.trim().split(/\r?\n/u), ['甲', '乙']);
+  await assert.rejects(runShell({ command: `cat "${join(protectedHome, 'private.txt')}"` }, root, protectedHome, undefined, signal), { code: 40301 });
 });

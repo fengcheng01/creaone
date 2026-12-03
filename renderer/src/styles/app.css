@@ -1222,6 +1222,20 @@ html[data-os="win"] .win-controls {
   border-color: rgba(201, 59, 48, 0.4);
 }
 
+.approval-guardrail-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  border: 1px solid rgba(194, 120, 18, 0.38);
+  color: var(--amber);
+  font-size: 11.5px;
+  line-height: 1.45;
+  font-weight: 500;
+}
+
 .approval-top {
   display: flex;
   align-items: center;
@@ -3758,4 +3772,220 @@ html[data-os="win"] .win-controls {
   color: var(--text-secondary);
   line-height: 1.5;
   white-space: pre-wrap;
+}
+
+/* 输入框左下角会话权限模式选择器与完整访问警示样式 */
+.composer-perm-wrap {
+  position: relative;
+}
+
+.composer-perm-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.composer-perm-trigger:hover,
+.composer-perm-trigger.open {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.composer-perm-trigger.mode-workspace {
+  border-color: rgba(29, 122, 86, 0.38);
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.composer-perm-trigger.mode-full {
+  border-color: rgba(217, 83, 47, 0.55);
+  background: var(--amber-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.perm-trigger-name {
+  white-space: nowrap;
+}
+
+.perm-trigger-warn {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 99px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.composer-perm-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: 360px;
+  max-width: calc(100vw - 48px);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  z-index: 41;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.composer-scene-opt.perm-opt-full.active {
+  background: var(--amber-soft);
+}
+
+.perm-full-badge {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.perm-confirm-box {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.perm-confirm-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--accent);
+}
+
+.perm-confirm-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.perm-confirm-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.perm-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+/* 设置中心：默认权限与安全护栏卡片 */
+.security-guardrail-card {
+  gap: 10px;
+}
+
+.default-perm-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.default-perm-card {
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.default-perm-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.default-perm-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.default-perm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.default-perm-desc {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.security-guardrail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.guardrail-box {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.guardrail-box.deny {
+  border-color: rgba(201, 59, 48, 0.35);
+}
+
+.guardrail-box.confirm {
+  border-color: rgba(194, 120, 18, 0.35);
+}
+
+.guardrail-box-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+  color: var(--text-primary);
+}
+
+.guardrail-box.deny .guardrail-box-title {
+  color: var(--red);
+}
+
+.guardrail-box.confirm .guardrail-box-title {
+  color: var(--amber);
+}
+
+.guardrail-box ul {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+@media (max-width: 720px) {
+  .default-perm-options,
+  .security-guardrail-grid {
+    grid-template-columns: 1fr;
+  }
 }

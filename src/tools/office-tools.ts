@@ -8,7 +8,7 @@ import mammoth from 'mammoth';
 import Papa from 'papaparse';
 import { getDocumentProxy } from 'unpdf';
 import { z } from 'zod';
-import { isPortablePathSegment, workspacePath } from '../platform/paths.ts';
+import { isPortablePathSegment, resolveHostPath, workspacePath } from '../platform/paths.ts';
 import { reviewChecklistSchema, tablePreviewSchema } from '../shared/contract.ts';
 import type { Input, Snapshot } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -112,7 +112,7 @@ export function isOfficeFile(path: string) {
 
 export async function readSpreadsheet(root: string | null, protectedHome: string, input: z.infer<typeof officeInputs.office_read_spreadsheet>) {
   const { path, sheet, maxRows = 50 } = input;
-  const file = workspacePath(root, path, false, protectedHome);
+  const { target: file } = resolveHostPath(root, path, { protectedHome });
   const extension = extname(file).toLowerCase();
   if (extension !== '.xlsx' && extension !== '.csv') throw new ApiError(40001, '仅支持 .xlsx 和 .csv 表格');
   const state = readFileState(file, maxOfficeBytes);
@@ -151,7 +151,7 @@ export async function readSpreadsheet(root: string | null, protectedHome: string
 export async function readDocument(root: string | null, protectedHome: string,
   { path, maxChars = 24_000 }: z.infer<typeof officeInputs.office_read_document>, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const file = workspacePath(root, path, false, protectedHome);
+  const { target: file } = resolveHostPath(root, path, { protectedHome });
   const extension = extname(file).toLowerCase();
   if (extension !== '.docx' && extension !== '.pdf') throw new ApiError(40001, '仅支持 .docx 和 .pdf 文档');
   const state = readFileState(file, maxOfficeBytes);

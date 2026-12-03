@@ -118,16 +118,21 @@ const sceneFields = z.object({
 }).strict();
 export const sceneCreateSchema = sceneFields.extend({ id: scene.optional() });
 export const sceneUpdateSchema = sceneFields.partial();
-export const agentConfigSchema = z.object({ maxModelSteps: z.number().int().min(8).max(100) }).strict();
-export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = { maxModelSteps: 40 };
+export const permissionModeSchema = z.enum(['standard', 'workspace', 'full']);
+export const defaultPermissionModeSchema = z.enum(['standard', 'workspace']);
+const agentConfigFields = { maxModelSteps: z.number().int().min(8).max(100), defaultPermissionMode: defaultPermissionModeSchema };
+export const agentConfigSchema = z.strictObject({ ...agentConfigFields, defaultPermissionMode: defaultPermissionModeSchema.default('standard') });
+export const agentConfigPatchSchema = z.strictObject(agentConfigFields).partial()
+  .refine(config => config.maxModelSteps !== undefined || config.defaultPermissionMode !== undefined, '至少提供一项配置');
+export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = { maxModelSteps: 40, defaultPermissionMode: 'standard' };
 export const emptyBodySchema = z.object({}).strict();
 export const schemas = {
   workspace: z.object({ name: label, kind, rootPath: z.string().min(1).optional() }),
-  session: z.object({ workspaceId: id, scene: scene.optional(), title: label.optional() }),
-  sessionUpdate: z.object({ scene: scene.optional(), title: label.optional() }),
+  session: z.object({ workspaceId: id, scene: scene.optional(), title: label.optional(), permissionMode: permissionModeSchema.optional() }),
+  sessionUpdate: z.object({ scene: scene.optional(), title: label.optional(), permissionMode: permissionModeSchema.optional() }),
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
   message: z.object({
-    content: content.refine(value => Boolean(value.trim())), scene: scene.optional(),
+    content: content.refine(value => Boolean(value.trim())), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
     providerId: id.optional(), modelId: label.optional(),
     skillIds: z.array(id).max(64).optional(), attachedFiles: z.array(z.string().min(1).max(4096)).max(32).optional(),
   }),
@@ -161,6 +166,8 @@ export type RightTabType = z.infer<typeof RightTab>;
 export type SceneCreateInput = z.infer<typeof sceneCreateSchema>;
 export type SceneUpdateInput = z.infer<typeof sceneUpdateSchema>;
 export type AgentRuntimeConfig = z.infer<typeof agentConfigSchema>;
+export type PermissionMode = z.infer<typeof permissionModeSchema>;
+export type DefaultPermissionMode = z.infer<typeof defaultPermissionModeSchema>;
 
 export interface SceneConfig {
   id: SceneType;
@@ -225,6 +232,7 @@ export interface Session {
   workspaceName: string;
   workspaceKind: WorkspaceKind;
   scene: Scene;
+  permissionMode: PermissionMode;
   title: string;
   updatedAt: string;
   stats: SessionStats;
@@ -450,10 +458,11 @@ export interface StreamEvents {
   text_delta: Turn & { delta: string };
   reasoning_delta: Turn & { delta: string };
   tool_call: Turn & { callId: string; toolName: string; args: object; riskLevel: Risk };
-  tool_result: Turn & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; durationMs: number };
+  tool_result: Turn & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; durationMs: number; code?: number };
   approval_required: Turn & {
     approvalId: string; callId: string; toolName: string; riskLevel: 'L2' | 'L3';
     title: string; detail: string; commandOrPath: string;
+    guardrailReason?: string; allowSession?: boolean;
   };
   approval_resolved: Turn & { approvalId: string; decision: Decision };
   snapshot_created: Turn & { snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };

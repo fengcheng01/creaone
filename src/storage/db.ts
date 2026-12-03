@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import {
-  agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_SCENES, DEFAULT_TITLE, DEFAULT_UPDATE_CONFIG,
+  agentConfigPatchSchema, agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_SCENES, DEFAULT_TITLE, DEFAULT_UPDATE_CONFIG,
   PERSONAL_WORKSPACE_ID, schemas, updateConfigSchema,
 } from '../shared/contract.ts';
 import type {
@@ -18,7 +18,8 @@ import { migrate } from './schema.ts';
 const now = () => new Date().toISOString();
 const workspaceColumns = 'id, name, kind, root_path AS rootPath, last_opened_at AS lastOpenedAt';
 const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspaceName, w.kind AS workspaceKind, s.scene, s.title, ' +
-  's.updated_at AS updatedAt, s.summary_text AS summaryText, s.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson';
+  's.permission_mode AS permissionMode, s.updated_at AS updatedAt, s.summary_text AS summaryText, ' +
+  's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson';
 const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id';
 const memoryColumns = 'id, scope, workspace_id AS workspaceId, title, content, updated_at AS updatedAt';
 const skillColumns = 'id, plugin_id AS pluginId, source, scene, name, description, install_path AS installPath, content_md AS contentMd, enabled';
@@ -176,9 +177,9 @@ export class Store {
     const id = randomUUID();
     const timestamp = now();
     this.transaction(() => {
-      this.run('INSERT INTO sessions(id,workspace_id,scene,title,title_auto,updated_at) VALUES (?,?,?,?,?,?)',
+      this.run('INSERT INTO sessions(id,workspace_id,scene,permission_mode,title,title_auto,updated_at) VALUES (?,?,?,?,?,?,?)',
         id, workspace.id, input.scene ?? (workspace.kind === 'coding' ? 'coding' : 'office'),
-        input.title ?? DEFAULT_TITLE, Number(!input.title), timestamp);
+        input.permissionMode ?? this.agentConfig().defaultPermissionMode, input.title ?? DEFAULT_TITLE, Number(!input.title), timestamp);
       this.run('UPDATE workspaces SET last_opened_at=? WHERE id=?', timestamp, workspace.id);
     });
     return this.session(id);
@@ -186,8 +187,9 @@ export class Store {
 
   updateSession(id: string, update: Input<'sessionUpdate'>) {
     this.session(id);
-    this.run('UPDATE sessions SET scene=coalesce(?,scene), title=coalesce(?,title), title_auto=CASE WHEN ? IS NULL THEN title_auto ELSE 0 END, updated_at=? WHERE id=?',
-      update.scene ?? null, update.title ?? null, update.title ?? null, now(), id);
+    this.run('UPDATE sessions SET scene=coalesce(?,scene), permission_mode=coalesce(?,permission_mode), title=coalesce(?,title), ' +
+      'title_auto=CASE WHEN ? IS NULL THEN title_auto ELSE 0 END, updated_at=? WHERE id=?',
+      update.scene ?? null, update.permissionMode ?? null, update.title ?? null, update.title ?? null, now(), id);
     return this.session(id);
   }
 
@@ -378,9 +380,14 @@ export class Store {
     return row ? agentConfigSchema.parse(JSON.parse(row.value)) : { ...DEFAULT_AGENT_CONFIG };
   }
 
-  patchAgentConfig(config: AgentRuntimeConfig): AgentRuntimeConfig {
-    this.run("INSERT INTO app_settings VALUES ('agent_config',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", JSON.stringify(config));
-    return config;
+  patchAgentConfig(patch: Partial<AgentRuntimeConfig>): AgentRuntimeConfig {
+    const parsed = agentConfigPatchSchema.safeParse(patch);
+    if (!parsed.success) throw new ApiError(40001, 'Agent 运行配置无效');
+    return this.transaction(() => {
+      const config = agentConfigSchema.parse({ ...this.agentConfig(), ...parsed.data });
+      this.run("INSERT INTO app_settings VALUES ('agent_config',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", JSON.stringify(config));
+      return config;
+    });
   }
 
   togglePlugin(id: string, enabled: boolean) {

@@ -45,6 +45,7 @@ import {
   type McpServer,
   type MemoryItem,
   type ModelProvider,
+  type PermissionMode,
   type ReviewChecklistItem,
   type ReviewChecklistPayload,
   type ReviewItemLevel,
@@ -80,6 +81,12 @@ import {
   normalizeBrowserUrl,
   normalizeUpdateFeedPatch
 } from "../utils/browserUpdate";
+import {
+  normalizeDefaultPermissionMode,
+  normalizePermissionMode,
+  resolveNewSessionPermissionMode,
+  resolvePermissionModeMeta
+} from "../utils/permissions";
 import { refreshSkillsAfterScan } from "../utils/skills";
 import { resolveModelContextWindow } from "../utils/telemetry";
 
@@ -374,6 +381,8 @@ function projectEventsToChatEntries(events: SessionEventRecord[]): ChatEntry[] {
           title: typeof p.title === "string" ? p.title : "操作风险确认",
           detail: typeof p.detail === "string" ? p.detail : "",
           commandOrPath: typeof p.commandOrPath === "string" ? p.commandOrPath : "",
+          guardrailReason: typeof p.guardrailReason === "string" ? p.guardrailReason : undefined,
+          allowSession: typeof p.allowSession === "boolean" ? p.allowSession : undefined,
           status: "pending"
         });
       }
@@ -492,12 +501,13 @@ export interface WorkbenchContextValue {
   sessions: Session[];
   activeSession: Session | null;
   activeScene: SceneType;
+  activePermissionMode: PermissionMode;
   scenes: SceneConfig[];
   agentConfig: AgentRuntimeConfig;
   createCustomScene: (input: CreateSceneInput) => Promise<SceneConfig | null>;
   updateSceneConfig: (id: string, patch: UpdateSceneInput) => Promise<SceneConfig | null>;
   deleteCustomScene: (id: string) => Promise<boolean>;
-  saveAgentConfig: (input: AgentRuntimeConfig) => Promise<AgentRuntimeConfig | null>;
+  saveAgentConfig: (input: Partial<AgentRuntimeConfig>) => Promise<AgentRuntimeConfig | null>;
   sessionGroupMode: SessionGroupMode;
   collapsedSpaces: Record<string, boolean>;
   searchQuery: string;
@@ -508,9 +518,10 @@ export interface WorkbenchContextValue {
   createWorkspace: (input: CreateWorkspaceInput) => Promise<Workspace | null>;
   deleteWorkspace: (id: string) => Promise<void>;
   selectSession: (sessionId: string) => Promise<void>;
-  createSession: (workspaceId?: string, scene?: SceneType) => Promise<Session | null>;
+  createSession: (workspaceId?: string, scene?: SceneType, permissionMode?: PermissionMode) => Promise<Session | null>;
   deleteSession: (sessionId: string) => Promise<void>;
   switchScene: (scene: SceneType) => Promise<void>;
+  switchPermissionMode: (mode: PermissionMode) => Promise<void>;
 
   // 对话消息、输入与流式控制
   chatEntries: ChatEntry[];
@@ -645,6 +656,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [activeScene, setActiveScene] = useState<SceneType>("coding");
+  const [activePermissionMode, setActivePermissionMode] = useState<PermissionMode>("standard");
   const [scenes, setScenes] = useState<SceneConfig[]>(BUILTIN_SCENES);
   const [agentConfig, setAgentConfig] = useState<AgentRuntimeConfig>(DEFAULT_AGENT_CONFIG);
   const [sessionGroupMode, setSessionGroupMode] = useState<SessionGroupMode>("space");
@@ -697,6 +709,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   skillsRef.current = skills;
   const scenesRef = useRef<SceneConfig[]>(scenes);
   scenesRef.current = scenes;
+  const agentConfigRef = useRef<AgentRuntimeConfig>(agentConfig);
+  agentConfigRef.current = agentConfig;
   const sessionsRef = useRef<Session[]>(sessions);
   sessionsRef.current = sessions;
   const activeSessionIdRef = useRef<string | null>(null);
@@ -796,7 +810,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       scenesRef.current = sceneList;
     }
     if (agentCfg) {
-      setAgentConfig(agentCfg);
+      const normalizedConfig: AgentRuntimeConfig = {
+        maxModelSteps: agentCfg.maxModelSteps,
+        defaultPermissionMode: normalizeDefaultPermissionMode(agentCfg.defaultPermissionMode)
+      };
+      agentConfigRef.current = normalizedConfig;
+      setAgentConfig(normalizedConfig);
+      if (!activeSessionIdRef.current) {
+        setActivePermissionMode(normalizedConfig.defaultPermissionMode);
+      }
     }
 
     setSelectedModelKey((prev) => {
@@ -912,6 +934,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (firstSession) {
           setActiveSessionId(firstSession.id);
           setActiveScene(firstSession.scene);
+          setActivePermissionMode(normalizePermissionMode(firstSession.permissionMode));
           setRightTab(resolveSceneMeta(firstSession.scene, scenesRef.current).defaultRightTab);
           await loadSessionDetail(firstSession.id);
         } else {
@@ -919,6 +942,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           const ws = wsList.find((w) => w.id === targetWorkspaceId);
           const defaultScene: SceneType = ws?.kind === "personal" ? "office" : "coding";
           setActiveScene(defaultScene);
+          setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
           setRightTab(resolveSceneMeta(defaultScene, scenesRef.current).defaultRightTab);
           setChatEntries([]);
           setSnapshots([]);
@@ -1143,6 +1167,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   title: p.title,
                   detail: p.detail,
                   commandOrPath: p.commandOrPath,
+                  guardrailReason: p.guardrailReason,
+                  allowSession: p.allowSession,
                   status: "pending"
                 }
               ]
@@ -1506,6 +1532,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setActiveSessionId(target.id);
       setActiveWorkspaceId(target.workspaceId);
       setActiveScene(target.scene);
+      setActivePermissionMode(normalizePermissionMode(target.permissionMode));
       setRightTab(resolveSceneMeta(target.scene, scenesRef.current).defaultRightTab);
       setCollapsedSpaces((prev) => ({ ...prev, [target.workspaceId]: false }));
       setCacheDirty(false);
@@ -1528,6 +1555,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActiveSessionId(null);
         const nextScene: SceneType = ws.kind === "personal" ? "office" : "coding";
         setActiveScene(nextScene);
+        setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
         setRightTab(resolveSceneMeta(nextScene, scenesRef.current).defaultRightTab);
         setChatEntries([]);
         setSnapshots([]);
@@ -1549,6 +1577,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActiveSessionId(null);
         const nextScene: SceneType = created.kind === "personal" ? "office" : "coding";
         setActiveScene(nextScene);
+        setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
         setRightTab(resolveSceneMeta(nextScene, scenesRef.current).defaultRightTab);
         setChatEntries([]);
         setSnapshots([]);
@@ -1584,8 +1613,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           if (activeSessionId && !rest.some((s) => s.id === activeSessionId)) {
             setActiveSessionId(rest[0]?.id ?? null);
             if (rest[0]) {
+              setActiveScene(rest[0].scene);
+              setActivePermissionMode(normalizePermissionMode(rest[0].permissionMode));
               void loadSessionDetail(rest[0].id);
             } else {
+              setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
               setChatEntries([]);
               setSnapshots([]);
               setTablePreviews([]);
@@ -1606,7 +1638,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 创建新会话 */
   const createSession = useCallback(
-    async (workspaceId?: string, scene?: SceneType): Promise<Session | null> => {
+    async (workspaceId?: string, scene?: SceneType, permissionMode?: PermissionMode): Promise<Session | null> => {
       const targetWsId = workspaceId ?? activeWorkspaceId ?? workspaces[0]?.id;
       if (!targetWsId) {
         pushToast("请先创建一个工作空间", "error");
@@ -1614,15 +1646,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       const ws = workspaces.find((w) => w.id === targetWsId);
       const targetScene = scene ?? (ws?.kind === "personal" ? "office" : activeScene);
+      const targetPermissionMode = resolveNewSessionPermissionMode({
+        activeSessionId,
+        activePermissionMode,
+        explicitPermissionMode: permissionMode
+      });
       try {
         const created = await apiClient.createSession({
           workspaceId: targetWsId,
-          scene: targetScene
+          scene: targetScene,
+          ...(targetPermissionMode ? { permissionMode: targetPermissionMode } : {})
         });
         setSessions((prev) => [created, ...prev]);
         setActiveWorkspaceId(created.workspaceId);
         setActiveSessionId(created.id);
         setActiveScene(created.scene);
+        setActivePermissionMode(normalizePermissionMode(created.permissionMode));
         setRightTab(resolveSceneMeta(created.scene, scenesRef.current).defaultRightTab);
         setCollapsedSpaces((prev) => ({ ...prev, [created.workspaceId]: false }));
         setChatEntries([]);
@@ -1643,7 +1682,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return null;
       }
     },
-    [activeWorkspaceId, workspaces, activeScene, currentModelContextWindow, pushToast]
+    [
+      activeSessionId,
+      activeWorkspaceId,
+      workspaces,
+      activeScene,
+      activePermissionMode,
+      currentModelContextWindow,
+      pushToast
+    ]
   );
 
   /** 删除会话 */
@@ -1658,8 +1705,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             setActiveSessionId(next?.id ?? null);
             if (next) {
               setActiveScene(next.scene);
+              setActivePermissionMode(normalizePermissionMode(next.permissionMode));
               void loadSessionDetail(next.id);
             } else {
+              setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
               setChatEntries([]);
               setSnapshots([]);
               setTablePreviews([]);
@@ -1694,6 +1743,38 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     },
     [activeSessionId, pushToast]
+  );
+
+  /** 切换当前会话权限模式并持久化（按会话生效，绝不污染全局默认） */
+  const switchPermissionMode = useCallback(
+    async (mode: PermissionMode) => {
+      const prevMode = activePermissionMode;
+      setActivePermissionMode(mode);
+      const meta = resolvePermissionModeMeta(mode);
+      if (activeSessionId) {
+        try {
+          const updated = await apiClient.updateSession(activeSessionId, { permissionMode: mode });
+          setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+          setActivePermissionMode(normalizePermissionMode(updated.permissionMode));
+          pushToast(
+            mode === "full"
+              ? "已为当前会话开启完整访问权限（仍受命令与路径级安全护栏约束）"
+              : `当前会话已切换为「${meta.shortLabel}」模式`
+          );
+        } catch (err) {
+          setActivePermissionMode(prevMode);
+          const msg = err instanceof Error ? err.message : "切换会话权限模式失败";
+          pushToast(msg, "error");
+        }
+      } else {
+        pushToast(
+          mode === "full"
+            ? "已为即将创建的新对话开启完整访问权限（仍受命令与路径级安全护栏约束）"
+            : `已选择「${meta.shortLabel}」权限模式`
+        );
+      }
+    },
+    [activePermissionMode, activeSessionId, pushToast]
   );
 
   /** 新增自定义工作场景 */
@@ -1790,14 +1871,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeScene, chatEntries.length, pushToast]
   );
 
-  /** 保存 Agent 单轮步数上限等行为配置 */
+  /** 保存 Agent 单轮步数上限与新会话默认权限模式等配置 */
   const saveAgentConfig = useCallback(
-    async (input: AgentRuntimeConfig): Promise<AgentRuntimeConfig | null> => {
+    async (input: Partial<AgentRuntimeConfig>): Promise<AgentRuntimeConfig | null> => {
       try {
         const saved = await apiClient.saveAgentConfig(input);
-        setAgentConfig(saved);
-        pushToast(`已更新单轮工具调用上限为 ${saved.maxModelSteps} 步`);
-        return saved;
+        const normalized: AgentRuntimeConfig = {
+          maxModelSteps: saved.maxModelSteps,
+          defaultPermissionMode: normalizeDefaultPermissionMode(saved.defaultPermissionMode)
+        };
+        agentConfigRef.current = normalized;
+        setAgentConfig(normalized);
+        if (!activeSessionIdRef.current && input.defaultPermissionMode !== undefined) {
+          setActivePermissionMode(normalized.defaultPermissionMode);
+        }
+        if (input.defaultPermissionMode !== undefined && input.maxModelSteps === undefined) {
+          const meta = resolvePermissionModeMeta(normalized.defaultPermissionMode);
+          pushToast(`已将新会话默认权限模式设为「${meta.shortLabel}」`);
+        } else {
+          pushToast(`已更新单轮工具调用上限为 ${normalized.maxModelSteps} 步`);
+        }
+        return normalized;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "保存 Agent 执行配置失败";
         pushToast(msg, "error");
@@ -1834,7 +1928,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       let targetSessionId = activeSessionId;
       if (!targetSessionId) {
-        const created = await createSession(activeWorkspaceId ?? undefined, activeScene);
+        const created = await createSession(activeWorkspaceId ?? undefined, activeScene, activePermissionMode);
         if (!created) return false;
         targetSessionId = created.id;
       }
@@ -1865,6 +1959,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const res = await apiClient.sendMessage(targetSessionId, {
           content,
           scene: activeScene,
+          permissionMode: activePermissionMode,
           providerId: modelParsed?.providerId,
           modelId: modelParsed?.modelId,
           skillIds,
@@ -1901,6 +1996,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       activeSessionId,
       activeWorkspaceId,
       activeScene,
+      activePermissionMode,
       attachedFiles,
       createSession,
       pushToast,
@@ -2948,6 +3044,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     sessions,
     activeSession,
     activeScene,
+    activePermissionMode,
     scenes,
     agentConfig,
     createCustomScene,
@@ -2967,6 +3064,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     createSession,
     deleteSession,
     switchScene,
+    switchPermissionMode,
 
     chatEntries,
     loadingSessionData,

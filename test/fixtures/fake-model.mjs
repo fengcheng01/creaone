@@ -107,7 +107,7 @@ export async function startFakeModel({ summarize = () => fakeSummary, respond } 
     } else if (toolCount < 2) {
       const [name, args] = toolCount === 0
         ? ['write_file', { path: 'demo.txt', content: '冒烟检索标记\n' }]
-        : ['run_shell', { command: 'cat demo.txt' }];
+        : ['run_shell', { command: `node -e "process.stdout.write(require('node:fs').readFileSync('demo.txt', 'utf8'))"` }];
       write({ tool_calls: [{ index: 0, id: 'call-' + toolCount, type: 'function',
         function: { name, arguments: JSON.stringify(args) } }] });
       write({}, 'tool_calls');

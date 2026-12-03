@@ -7,7 +7,7 @@ const schema = /* sql */ `
   );
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    scene TEXT NOT NULL, title TEXT NOT NULL, title_auto INTEGER NOT NULL,
+    scene TEXT NOT NULL, permission_mode TEXT NOT NULL DEFAULT 'standard', title TEXT NOT NULL, title_auto INTEGER NOT NULL,
     summary_text TEXT, updated_at TEXT NOT NULL,
     compacted_before_seq INTEGER NOT NULL DEFAULT 0, stats_json TEXT NOT NULL DEFAULT '{}'
   );
@@ -101,6 +101,7 @@ export function migrate(db: DatabaseSync): void {
     db.exec(schema);
     const now = new Date().toISOString();
     addMissingColumns(db, 'sessions', {
+      permission_mode: "TEXT NOT NULL DEFAULT 'standard'",
       compacted_before_seq: 'INTEGER NOT NULL DEFAULT 0', stats_json: "TEXT NOT NULL DEFAULT '{}'",
     });
     addMissingColumns(db, 'skills', { description: "TEXT NOT NULL DEFAULT ''", install_path: 'TEXT', scanned_at: 'TEXT' });

@@ -63,7 +63,7 @@ test('场景 CRUD 与 Agent 步数配置按契约校验并跨重启保存', asyn
   const builtins = await api('/scenes');
   assert.deepEqual(new Set(builtins.map(scene => scene.id)), new Set(['coding', 'triage', 'review', 'office']));
   assert.ok(builtins.every(scene => scene.isBuiltin && scene.instruction));
-  assert.deepEqual(await api(config), { maxModelSteps: 40 });
+  assert.deepEqual(await api(config), { maxModelSteps: 40, defaultPermissionMode: 'standard' });
 
   const create = { id: ' report_2 ', label: '报告整理', instruction: '梳理关键证据。' };
   const report = await api('/scenes', 'POST', create);
@@ -90,10 +90,13 @@ test('场景 CRUD 与 Agent 步数配置按契约校验并跨重启保存', asyn
 
   for (const maxModelSteps of [7, 101, 8.5, '40']) await expectError(400, 40001, config, 'PATCH', { maxModelSteps });
   await expectError(400, 40001, config, 'PATCH', { maxModelSteps: 40, unexpected: true });
-  assert.deepEqual(await api(config, 'PATCH', { maxModelSteps: 8 }), { maxModelSteps: 8 });
-  assert.deepEqual(await api(config, 'PATCH', { maxModelSteps: 100 }), { maxModelSteps: 100 });
+  await expectError(400, 40001, config, 'PATCH', {});
+  await expectError(400, 40001, config, 'PATCH', { defaultPermissionMode: 'full' });
+  assert.deepEqual(await api(config, 'PATCH', { maxModelSteps: 8 }), { maxModelSteps: 8, defaultPermissionMode: 'standard' });
+  assert.deepEqual(await api(config, 'PATCH', { maxModelSteps: 100 }), { maxModelSteps: 100, defaultPermissionMode: 'standard' });
+  assert.deepEqual(await api(config, 'PATCH', { defaultPermissionMode: 'workspace' }), { maxModelSteps: 100, defaultPermissionMode: 'workspace' });
   await restart();
-  assert.deepEqual(await api(config), { maxModelSteps: 100 });
+  assert.deepEqual(await api(config), { maxModelSteps: 100, defaultPermissionMode: 'workspace' });
   const saved = await api('/scenes');
   assert.deepEqual(saved.find(scene => scene.id === 'coding'), coding);
   assert.deepEqual(saved.find(scene => scene.id === report.id), updated);
