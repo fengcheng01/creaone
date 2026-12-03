@@ -64,6 +64,7 @@ type Transport = StdioClientTransport | StreamableHTTPClientTransport | SSEClien
 type Redact = ReturnType<typeof redactor>;
 type RemoteTool = { name: string; inputSchema: Tool['inputSchema']; summary: McpToolSummary };
 type Connection = {
+  connectionCipher: McpServer['connectionCipher'];
   controller: AbortController; ready: Promise<RemoteTool[]>; refresh?: Promise<RemoteTool[]>; established: boolean;
   client: Client; transport: Transport; redact: Redact;
 };
@@ -140,7 +141,7 @@ export class McpManager {
   }
 
   async tools(signal: AbortSignal) {
-    const tools = await waitWithSignal(Promise.all(this.store.mcpServers().filter(server => server.enabled).map(async server => {
+    const tools = await waitWithSignal(Promise.all(this.store.enabledMcpServers().map(async server => {
       try {
         const entry = this.connection(server);
         const remote = await entry.ready;
@@ -164,7 +165,9 @@ export class McpManager {
   async callTool(serverId: string, toolName: string, args: Record<string, unknown>, signal: AbortSignal) {
     signal.throwIfAborted();
     const server = this.store.mcpServer(serverId);
-    if (!server.enabled) throw new ApiError(40301, 'MCP 服务已停用');
+    if (!server.enabled || !this.store.enabledMcpServers().some(item => item.id === serverId)) {
+      throw new ApiError(40301, 'MCP 服务或其所属插件已停用');
+    }
     const entry = this.connection(server);
     const requestSignal = AbortSignal.any([signal, entry.controller.signal]);
     const tools = await waitWithSignal(entry.ready, requestSignal);
@@ -191,6 +194,12 @@ export class McpManager {
     return task;
   }
 
+  async reconcileExtensions() {
+    const enabled = new Map(this.store.enabledMcpServers().map(server => [server.id, server.connectionCipher]));
+    await Promise.all([...this.connections].filter(([id, entry]) => !enabled.has(id) || enabled.get(id) !== entry.connectionCipher)
+      .map(([id]) => this.disconnect(id)));
+  }
+
   async close() {
     this.closed = true;
     for (const id of this.connections.keys()) void this.disconnect(id);
@@ -207,7 +216,7 @@ export class McpManager {
       const transport = transportFor(server, configuration, controller.signal);
       const client = new Client({ name: 'CreaOne', version: VERSION });
       const entry: Connection = {
-        controller, client, transport, redact: redactor(configuration), established: false,
+        controller, client, transport, redact: redactor(configuration), established: false, connectionCipher: server.connectionCipher,
         ready: Promise.resolve().then(() => this.discover(server.id, entry)),
       };
       client.onclose = () => {

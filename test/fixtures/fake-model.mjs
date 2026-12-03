@@ -11,7 +11,7 @@ export const fakeMagpieModels = [
 
 export const fakeSummary = '已完成任务：验证项目写入。\n关键代码与文件：demo.txt。\n待办与约束：修改前需审批。';
 
-export async function startFakeModel({ summarize = () => fakeSummary } = {}) {
+export async function startFakeModel({ summarize = () => fakeSummary, respond } = {}) {
   const contexts = [];
   let emptyReplies = 0;
   const server = createServer(async (req, res) => {
@@ -74,8 +74,21 @@ export async function startFakeModel({ summarize = () => fakeSummary } = {}) {
     const task = body.messages.filter(message => message.role === 'user' &&
       !(typeof message.content === 'string' && message.content.startsWith('上一轮模型未返回可见内容'))).at(-1)?.content;
     const toolCount = body.messages.filter(message => message.role === 'tool').length;
+    const handled = await respond?.({ body, task, toolCount, write, res });
+    if (handled === 'hold' || res.destroyed) return;
     if (typeof task === 'string' && task.includes('主动停止')) return;
-    if (typeof task === 'string' && task.includes('调用模拟 MCP')) {
+    if (handled) {
+      // 自定义用例已输出文本或工具调用，继续发送用量与结束帧。
+    } else if (typeof task === 'string' && task.includes('发布办公预览')) {
+      if (toolCount) write({ content: '办公预览已发布' }, 'stop');
+      else {
+        writeToolCalls(write,
+          ['emit_table_preview', { title: '支出汇总', columns: ['类别', '金额'], rows: [{ 类别: '差旅', 金额: 300 }],
+            chart: { type: 'bar', labelKey: '类别', valueKey: '金额' } }],
+          ['emit_review_checklist', { title: '报销复核', summary: '需要核对票据', items: [{ id: 'test', level: '测试', text: '核对金额', done: false }] }],
+        );
+      }
+    } else if (typeof task === 'string' && task.includes('调用模拟 MCP')) {
       if (!toolCount) {
         const name = body.tools?.find(tool => tool.function.name.startsWith('mcp__'))?.function.name;
         if (!name) {
@@ -122,4 +135,11 @@ export async function startFakeModel({ summarize = () => fakeSummary } = {}) {
       await done;
     },
   };
+}
+
+export function writeToolCalls(write, ...inputs) {
+  write({ tool_calls: inputs.map(([name, args], index) => ({
+    index, id: 'fake-tool-' + index, type: 'function', function: { name, arguments: JSON.stringify(args) },
+  })) });
+  write({}, 'tool_calls');
 }

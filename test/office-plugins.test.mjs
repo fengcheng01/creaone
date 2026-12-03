@@ -1,0 +1,362 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import { test } from 'node:test';
+import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
+import { stream } from '../scripts/verify-smoke.mjs';
+import { startRuntime } from '../src/runtime/server.ts';
+import { Store } from '../src/storage/db.ts';
+import { Snapshots } from '../src/storage/snapshots.ts';
+import { exportSpreadsheet, exportWord, readDocument, readSpreadsheet } from '../src/tools/office-tools.ts';
+import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
+
+const host = {
+  encrypt: value => Buffer.from(value).toString('base64'),
+  decrypt: value => Buffer.from(value, 'base64').toString(),
+};
+
+function sandbox(t) {
+  const temp = mkdtempSync(join(tmpdir(), 'creaone-phase2-'));
+  const home = join(temp, 'data');
+  const project = join(temp, 'project');
+  const appPath = join(temp, 'application');
+  mkdirSync(project);
+  let runtime;
+  t.after(async () => {
+    await runtime?.close();
+    rmSync(temp, { recursive: true, force: true });
+  });
+  return { home, project, appPath, async start() {
+    runtime = await startRuntime({ host, home, appPath });
+    const { baseUrl, token } = runtime.config;
+    const request = async (route, method = 'GET', body) => (await fetch(baseUrl + route, {
+      method, signal: AbortSignal.timeout(5000), headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })).json();
+    const api = async (route, method, body) => {
+      const result = await request(route, method, body);
+      assert.equal(result.code, 0, JSON.stringify(result));
+      return result.data;
+    };
+    return { api, request, async connect(id) {
+      return stream(await fetch(baseUrl + '/sessions/' + id + '/stream', {
+        headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(8000),
+      }));
+    } };
+  } };
+}
+
+test('个人会话通过接口导出报告，拒绝越界文件名', async t => {
+  const { start, home } = sandbox(t);
+  const { api, request } = await start();
+  const session = await api('/sessions', 'POST', { workspaceId: 'personal', scene: 'office' });
+  const sheet = { title: '采购汇总', columns: ['数量'], rows: [{ 数量: 3 }] };
+  const excel = await api('/sessions/' + session.id + '/export/excel', 'POST', sheet);
+  assert.equal(excel.filePath, join(home, 'exports', session.id, '采购汇总.xlsx'));
+  assert.equal(readFileSync(excel.filePath).length, excel.bytes);
+  const word = await api('/sessions/' + session.id + '/export/word', 'POST', {
+    title: '检查报告', summary: '已复核', items: [{ level: '测试', text: '检查导出', done: true }],
+  });
+  assert.equal(readFileSync(word.filePath).length, word.bytes);
+  const rejected = await request('/sessions/' + session.id + '/export/excel', 'POST', { ...sheet, fileName: '../outside.xlsx' });
+  assert.equal(rejected.code, 40301);
+});
+
+test('项目导出接口保存二进制快照并可还原覆盖前的字节', async t => {
+  const { start, project } = sandbox(t);
+  const { api } = await start();
+  const workspace = await api('/workspaces', 'POST', { name: '导出项目', kind: 'coding', rootPath: project });
+  const { id } = await api('/sessions', 'POST', { workspaceId: workspace.id });
+  const route = '/sessions/' + id;
+  const payload = { title: '核算', columns: ['金额'], rows: [{ 金额: 10 }] };
+  const { filePath } = await api(route + '/export/excel', 'POST', payload);
+  assert.equal(filePath, join(project, '核算.xlsx'));
+  const original = readFileSync(filePath);
+  await api(route + '/export/excel', 'POST', { ...payload, rows: [{ 金额: 100 }] });
+  assert.notDeepEqual(readFileSync(filePath), original);
+  const [overwrite, creation] = await api(route + '/snapshots');
+  assert.equal(overwrite.filePath, '核算.xlsx');
+  assert.equal(overwrite.isNew, false);
+  await api('/snapshots/' + overwrite.id + '/revert', 'POST', {});
+  assert.deepEqual(readFileSync(filePath), original);
+  await api('/snapshots/' + creation.id + '/revert', 'POST', {});
+  assert.equal(existsSync(filePath), false);
+});
+
+function pdfSample() {
+  const stream = phrase => {
+    const text = 'BT /F1 12 Tf 20 100 Td (' + phrase + ') Tj ET\n';
+    return '<< /Length ' + text.length + ' >>\nstream\n' + text + 'endstream';
+  };
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R >>',
+    stream('Office PDF first page'),
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>',
+    stream('Second page totals'),
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((object, index) => {
+    const offset = pdf.length;
+    pdf += (index + 1) + ' 0 obj\n' + object + '\nendobj\n';
+    return String(offset).padStart(10, '0') + ' 00000 n \n';
+  });
+  const startxref = pdf.length;
+  return pdf + 'xref\n0 8\n0000000000 65535 f \n' + offsets.join('') +
+    'trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n' + startxref + '\n%%EOF\n';
+}
+
+test('纯 Node 真实读写 Excel、CSV、Word 和分页 PDF', async t => {
+  const { home, project } = sandbox(t);
+  const store = new Store(home);
+  try {
+    const workspace = store.createWorkspace({ name: '办公项目', kind: 'coding', rootPath: project });
+    const { id } = store.createSession({ workspaceId: workspace.id });
+    const snapshots = new Snapshots(store, home);
+    const context = { sessionId: id, turnId: 'office', snapshots };
+    const sheet = { name: '费用', columns: ['类别', '金额'], rows: [{ 类别: '交通', 金额: 10 }, { 类别: '住宿', 金额: 30 }] };
+    const excel = await exportSpreadsheet(workspace.rootPath, { path: 'read.xlsx', sheets: [sheet, { ...sheet, name: '备用', rows: [] }] }, context);
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.readFile(excel.filePath);
+    assert.equal(workbook.getWorksheet('费用').getRow(1).font.bold, true);
+    const parsed = await readSpreadsheet(project, home, { path: 'read.xlsx', sheet: '费用', maxRows: 1 });
+    assert.deepEqual(parsed, {
+      sheets: ['费用', '备用'], sheet: '费用', columns: sheet.columns, totalRows: 2, rows: [sheet.rows[0]],
+      numericSummary: { 金额: { sum: 40, min: 10, max: 30, avg: 20 } },
+    });
+    await assert.rejects(readSpreadsheet(project, home, { path: 'read.xlsx', sheet: '不存在' }), { code: 40401 });
+    await assert.rejects(exportSpreadsheet(project, { path: '../out.xlsx', sheets: [sheet] }, context), { code: 40301 });
+
+    writeFileSync(join(project, 'input.csv'), '\uFEFF名称;数量;编号\r\n"苹果;青";3;0003\r\n梨;9;0009\r\n');
+    const csv = await readSpreadsheet(project, home, { path: 'input.csv', maxRows: 1 });
+    assert.equal(csv.totalRows, 2);
+    assert.deepEqual(csv.rows, [{ 名称: '苹果;青', 数量: 3, 编号: '0003' }]);
+    assert.deepEqual(csv.numericSummary, { 数量: { sum: 12, avg: 6, min: 3, max: 9 } });
+
+    await exportWord(project, {
+      path: 'input.docx', title: '模拟报告', sections: [
+        { heading: '核对记录', paragraphs: ['包含两项费用'], table: { columns: ['类别', '金额'], rows: [['差旅', 12]] } },
+      ],
+    }, context);
+    const word = await readDocument(project, home, { path: 'input.docx' });
+    for (const value of ['模拟报告', '核对记录', '包含两项费用', '差旅', '12']) assert.ok(word.text.includes(value));
+    assert.equal(word.truncated, false);
+    assert.equal((await readDocument(project, home, { path: 'input.docx', maxChars: 3 })).text, '模拟报');
+    assert.equal(snapshots.list(id).length, 2);
+
+    writeFileSync(join(project, 'manual.pdf'), pdfSample());
+    const pdf = await readDocument(project, home, { path: 'manual.pdf' });
+    assert.equal(pdf.totalPages, 2);
+    assert.deepEqual(pdf.pages, [{ page: 1, text: 'Office PDF first page' }, { page: 2, text: 'Second page totals' }]);
+    const short = await readDocument(project, home, { path: 'manual.pdf', maxChars: 8 });
+    assert.equal(short.totalPages, 2);
+    assert.equal(short.text, 'Office P');
+    assert.equal(short.truncated, true);
+  } finally { store.close(); }
+});
+
+test('主代理读取办公文件，并在用户批准后导出文件和快照', { timeout: 12_000 }, async t => {
+  const { start, home, project } = sandbox(t);
+  const { api, connect } = await start();
+  writeFileSync(join(project, 'input.csv'), '名称,金额\n办公用品,30\n');
+  const fake = await startFakeModel({
+    respond({ toolCount, write }) {
+      if (toolCount === 0) writeToolCalls(write, ['office_read_spreadsheet', { path: 'input.csv' }]);
+      else if (toolCount === 1) writeToolCalls(write, ['office_export_word', {
+        path: 'report.docx', title: '办公支出', sections: [{ paragraphs: ['办公用品合计 30 元'] }],
+      }]);
+      else write({ content: '报告已生成' }, 'stop');
+      return true;
+    },
+  });
+  t.after(() => fake.close());
+  await api('/models', 'POST', {
+    name: '本地模拟模型', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret', models: ['primary'],
+  });
+  const workspace = await api('/workspaces', 'POST', { name: '办公项目', kind: 'coding', rootPath: project });
+  const { id } = await api('/sessions', 'POST', { workspaceId: workspace.id, scene: 'office', title: '验证办公工具' });
+  const live = await connect(id);
+  await api('/sessions/' + id + '/messages', 'POST', { content: '从 input.csv 读取支出并生成 Word' });
+  const events = [];
+  for await (const event of live) {
+    events.push(event);
+    const { type, data } = event;
+    if (type === 'turn_error') assert.fail(data.message);
+    if (type === 'approval_required') {
+      assert.equal(data.toolName, 'office_export_word');
+      assert.equal(data.riskLevel, 'L2');
+      assert.equal(existsSync(join(project, 'report.docx')), false);
+      await api('/approvals/' + data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+    }
+    if (type === 'turn_completed') break;
+  }
+  assert.equal(events.at(-1).data.finishReason, 'stop');
+  const outputs = events.filter(event => event.type === 'tool_result').map(event => event.data);
+  assert.equal(outputs[0].output.numericSummary.金额.sum, 30);
+  assert.equal(outputs[1].ok, true);
+  assert.equal(events.find(event => event.type === 'snapshot_created').data.snapshot.filePath, 'report.docx');
+  assert.match((await readDocument(project, home, { path: 'report.docx' })).text, /办公用品合计 30 元/u);
+});
+
+function saveManifest(path, manifest) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(manifest));
+}
+
+test('启动和重载扫描插件目录，隔离损坏插件并保留健康插件', async t => {
+  const { start, home, appPath, project } = sandbox(t);
+  const overrides = process.env.CREAONE_PLUGIN_DIRS;
+  process.env.CREAONE_PLUGIN_DIRS = [join(project, 'missing'), project].join(delimiter);
+  t.after(() => {
+    if (overrides === undefined) delete process.env.CREAONE_PLUGIN_DIRS;
+    else process.env.CREAONE_PLUGIN_DIRS = overrides;
+  });
+  const brokenPath = join(project, 'broken', 'plugin.json');
+  saveManifest(join(home, 'plugins', 'ignored', 'plugin.json'), { id: 'ignored', name: '应被目录覆盖', version: '1' });
+  saveManifest(brokenPath, { id: 'broken', name: 123, version: '1.0' });
+  saveManifest(join(appPath, 'assets', 'builtin', 'plugins', 'asset', 'plugin.json'), { id: 'asset', name: '内置插件', version: '1' });
+  saveManifest(join(home, 'team-extensions', 'team', 'plugin.json'), { id: 'team', name: '团队磁盘插件', version: '1' });
+  saveManifest(join(project, 'override', 'plugin.json'), { id: 'override', name: '外部目录插件', version: '1' });
+  const { api, request } = await start();
+  assert.equal((await api('/health')).status, 'ok');
+  const { plugins } = await api('/extensions');
+  const byId = new Map(plugins.map(plugin => [plugin.id, plugin]));
+  assert.equal(byId.get('asset').source, 'builtin');
+  assert.equal(byId.get('team').source, 'team');
+  assert.equal(byId.get('override').source, 'local');
+  assert.equal(byId.has('ignored'), false);
+  assert.equal(byId.get('broken').status, 'error');
+  assert.match(byId.get('broken').lastError, /plugin.json 校验失败.*name/u);
+  assert.equal((await api('/extensions/plugins/broken', 'PATCH', { enabled: false })).status, 'error');
+  saveManifest(brokenPath, { id: 'broken', name: '已修复插件', version: '2' });
+  const reloaded = await api('/extensions/plugins/reload', 'POST');
+  assert.equal(reloaded.plugins.find(plugin => plugin.id === 'broken').status, 'disabled');
+  assert.equal((await api('/extensions/plugins/broken', 'PATCH', { enabled: true })).status, 'ready');
+  assert.equal((await request('/extensions/plugins/asset', 'DELETE')).code, 40301);
+  assert.equal((await api('/extensions/plugins/team', 'DELETE')).deleted, true);
+  assert.equal(existsSync(join(home, 'team-extensions', 'team')), false);
+});
+
+function pluginZip(version = '1') {
+  const zip = new JSZip();
+  zip.file('plugin.json', JSON.stringify({
+    id: 'test-plugin', name: '测试插件', version,
+    skills: [{ id: 'check', name: '测试技能', scene: 'review', path: 'skills/评审.md' }],
+    mcpServers: [{ id: 'demo', name: '本地 MCP 模板', transport: 'stdio', command: process.execPath, env: { TEMPLATE_SECRET: 'testing' } }],
+  }));
+  zip.file('skills/评审.md', '插件内容 ' + version);
+  return zip;
+}
+
+test('插件 ZIP 热安装、替换、加载声明的技能与 MCP 模板并卸载', async t => {
+  const { start, home } = sandbox(t);
+  const { api } = await start();
+  const install = async zip => api('/extensions/plugins/install', 'POST', {
+    fileName: 'plugin.zip', base64Data: await zip.generateAsync({ type: 'base64' }),
+  });
+  // 超过旧通用请求上限的合法安装包仍应成功。
+  const first = await install(pluginZip().file('content.bin', Buffer.alloc(4 * 1024 * 1024)));
+  assert.equal(first.plugin.status, 'ready');
+  assert.equal(first.plugin.source, 'local');
+  assert.equal(first.skillsAdded, 1);
+  assert.ok(existsSync(join(home, 'plugins', 'test-plugin', 'skills', '评审.md')));
+  const override = process.env.CREAONE_PLUGIN_DIRS;
+  process.env.CREAONE_PLUGIN_DIRS = join(home, 'another-plugin-directory');
+  t.after(() => {
+    if (override === undefined) delete process.env.CREAONE_PLUGIN_DIRS;
+    else process.env.CREAONE_PLUGIN_DIRS = override;
+  });
+  const reload = await api('/extensions/plugins/reload', 'POST');
+  const skill = reload.skills.find(skill => skill.pluginId === first.plugin.id);
+  assert.equal(skill.contentMd, '插件内容 1');
+  const [template] = await api('/mcp');
+  assert.equal(template.name, '本地 MCP 模板');
+  assert.equal(template.enabled, false);
+  assert.ok(!JSON.stringify(template).includes('testing'));
+  await api('/extensions/skills/' + skill.id, 'PATCH', { enabled: false });
+  const replaced = await install(pluginZip('2'));
+  assert.equal(replaced.skillsAdded, 0);
+  assert.equal(replaced.plugin.version, '2');
+  const updated = (await api('/extensions')).skills.find(item => item.id === skill.id);
+  assert.equal(updated.contentMd, '插件内容 2');
+  assert.equal(updated.enabled, false);
+  await api('/extensions/plugins/test-plugin', 'DELETE');
+  assert.equal(existsSync(join(home, 'plugins', 'test-plugin')), false);
+  assert.equal((await api('/mcp')).length, 0);
+  assert.ok(!(await api('/extensions/plugins/reload', 'POST')).skills.some(skill => skill.pluginId === 'test-plugin'));
+});
+
+test('拒绝越界 ZIP 文件名、越界目录条目和超限解压包', async t => {
+  const { start, home } = sandbox(t);
+  const { api, request } = await start();
+  const install = async (zip, compression = 'STORE') => request('/extensions/plugins/install', 'POST', {
+    fileName: 'plugin.zip', base64Data: await zip.generateAsync({ type: 'base64', compression }),
+  });
+  for (const name of ['../escape.txt', '/absolute.txt', 'nested/..\\escape.txt', 'C:/drive.txt', 'CON.txt']) {
+    const result = await install(pluginZip().file(name, '禁止写入'));
+    assert.ok([40001, 40301].includes(result.code), name + ' ' + JSON.stringify(result));
+  }
+  const directory = pluginZip();
+  directory.folder('safe/../outside');
+  assert.equal((await install(directory)).code, 40301);
+  const large = pluginZip().file('large', Buffer.alloc(20 * 1024 * 1024));
+  const rejected = await install(large, 'DEFLATE');
+  assert.equal(rejected.code, 40001);
+  assert.match(rejected.message, /解压后超过/u);
+  assert.equal(existsSync(join(home, 'plugins')), false);
+  assert.ok(!(await api('/extensions')).plugins.some(plugin => plugin.id === 'test-plugin'));
+});
+
+test('团队包通过 JSON 与本机 HTTP 增量同步，保留已有供应商加密 Key', async t => {
+  const { start, home } = sandbox(t);
+  const { api, request } = await start();
+  const config = '/extensions/team-bundle';
+  const sync = config + '/sync';
+  assert.deepEqual(await api(config), { subscriptionUrl: '', lastSyncedAt: null, teamName: null });
+  const preset = { name: '团队大模型', apiType: 'openai-compatible', baseUrl: 'http://localhost:45000/v1' };
+  const { id } = await api('/models', 'POST', { ...preset, apiKey: 'private-local-key', models: ['local'] });
+  const bundle = {
+    teamName: '评审团队',
+    modelPresets: [{ ...preset, baseUrl: preset.baseUrl + '/', apiKey: 'bad-secret', keyCipher: 'ignored', models: ['team'] }],
+    plugins: [{ id: 'team-meta', name: '团队插件元数据', version: '1' }],
+    skills: [{ id: 'check', pluginId: 'team-meta', name: '评审技能', scene: 'review', contentMd: '团队共享说明' }],
+    mcpTemplates: [{ id: 'http', name: '团队 MCP', transport: 'streamable-http', url: 'http://localhost:45000/mcp' }],
+  };
+  const imported = await api(sync, 'POST', { bundleJson: JSON.stringify(bundle) });
+  assert.deepEqual([imported.modelsMerged, imported.pluginsMerged, imported.skillsMerged, imported.mcpsMerged], [1, 1, 1, 1]);
+  assert.equal((await request(sync, 'POST', { url: 'http://user:password@localhost/bundle' })).code, 40001);
+  const rejected = { ...bundle, modelPresets: [{ ...preset, models: ['rollback'] }], skills: [{ ...bundle.skills[0], pluginId: 'missing' }] };
+  assert.equal((await request(sync, 'POST', { bundleJson: JSON.stringify(rejected) })).code, 40001);
+  assert.deepEqual((await api('/models'))[0].models, ['local', 'team']);
+  const server = createServer((req, res) => {
+    if (req.url === '/redirect') return res.writeHead(302, { Location: '/bundle' }).end();
+    res.end(JSON.stringify({ ...bundle, modelPresets: [{ ...preset, models: ['remote'] },
+      { ...preset, baseUrl: 'http://localhost:46000/v1', apiKey: 'remote-key', models: ['isolated'] }] }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port + '/redirect';
+  const pulled = await api(sync, 'POST', { url });
+  assert.deepEqual([pulled.modelsMerged, pulled.pluginsMerged, pulled.skillsMerged, pulled.mcpsMerged], [2, 0, 0, 0]);
+  assert.deepEqual(await api(config), { subscriptionUrl: url, lastSyncedAt: pulled.syncedAt, teamName: '评审团队' });
+  assert.equal((await api(sync, 'POST', {})).modelsMerged, 0);
+  const db = new Store(home);
+  try {
+    assert.equal(db.provider(id).keyCipher, host.encrypt('private-local-key'));
+    assert.deepEqual(db.provider(id).models, ['local', 'team', 'remote']);
+    assert.equal(db.providers().find(provider => provider.baseUrl === 'http://localhost:46000/v1').keyCipher, null);
+    assert.equal(db.teamBundleConfig().subscriptionUrl, url);
+  } finally { db.close(); }
+  await api('/extensions/plugins/reload', 'POST');
+  const extensions = await api('/extensions');
+  assert.equal(extensions.plugins.find(plugin => plugin.id === 'team-meta').source, 'team');
+  assert.equal(extensions.skills.find(skill => skill.pluginId === 'team-meta').source, 'team');
+  assert.equal((await api('/mcp'))[0].enabled, false);
+});

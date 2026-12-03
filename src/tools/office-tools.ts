@@ -1,0 +1,318 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { extname, join, relative } from 'node:path';
+import { AlignmentType, Document, HeadingLevel, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType } from 'docx';
+import ExcelJS from 'exceljs';
+import type { CellValue } from 'exceljs';
+import mammoth from 'mammoth';
+import Papa from 'papaparse';
+import { getDocumentProxy } from 'unpdf';
+import { z } from 'zod';
+import { isPortablePathSegment, workspacePath } from '../platform/paths.ts';
+import { reviewChecklistSchema, tablePreviewSchema } from '../shared/contract.ts';
+import type { Input, Snapshot } from '../shared/contract.ts';
+import { ApiError } from '../shared/errors.ts';
+import { readFileState } from '../storage/snapshots.ts';
+import type { Snapshots } from '../storage/snapshots.ts';
+
+const maxOfficeBytes = 20 * 1024 * 1024;
+const path = z.string().min(1).max(4096);
+const title = z.string().trim().min(1).max(256);
+const columns = z.array(title).min(1).max(256).refine(values => new Set(values).size === values.length);
+const cell = z.union([z.string().max(32_767), z.number(), z.boolean(), z.null()]);
+const sectionTable = z.object({ columns, rows: z.array(z.array(cell).max(256)).max(2_000) });
+const withinPreviewLimit = (input: object) => Buffer.byteLength(JSON.stringify(input)) <= 1_000_000;
+
+export const officeInputs = {
+  office_read_spreadsheet: z.object({ path, sheet: title.optional(), maxRows: z.number().int().min(1).max(1_000).optional() }),
+  office_read_document: z.object({ path, maxChars: z.number().int().min(1).max(100_000).optional() }),
+  office_export_spreadsheet: z.object({
+    path, sheets: z.array(z.object({
+      name: title, columns, rows: z.array(z.record(z.string(), cell)).max(10_000),
+    })).min(1).max(32),
+  }),
+  office_export_word: z.object({
+    path, title, sections: z.array(z.object({
+      heading: title.optional(), paragraphs: z.array(z.string().max(32_767)).max(200).optional(), table: sectionTable.optional(),
+    })).min(1).max(100),
+  }),
+  emit_table_preview: tablePreviewSchema.refine(withinPreviewLimit, '预览数据过大'),
+  emit_review_checklist: reviewChecklistSchema.refine(withinPreviewLimit, '评审清单数据过大'),
+};
+
+type Sheet = { name: string; columns: string[]; rows: Record<string, unknown>[] };
+type Section = z.infer<typeof officeInputs.office_export_word>['sections'][number];
+type PreviewCell = z.infer<typeof cell>;
+type ExportContext = {
+  snapshots: Snapshots;
+  sessionId: string;
+  turnId: string;
+  onSnapshot?: (snapshot: Snapshot) => void;
+  beforeSave?: () => void;
+  signal?: AbortSignal;
+};
+
+function excelCell(value: CellValue): PreviewCell {
+  if (value == null) return null;
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value !== 'object') return value;
+  if ('richText' in value) return value.richText.map(part => part.text).join('');
+  if ('text' in value) return value.text;
+  if ('error' in value) return value.error;
+  return excelCell(value.result);
+}
+
+function csvCell(value: string): PreviewCell {
+  if (value === '') return null;
+  if (/^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?$/iu.test(value)) {
+    const number = Number(value);
+    if (Number.isFinite(number) && Math.abs(number) <= Number.MAX_SAFE_INTEGER) return number;
+  }
+  return value;
+}
+
+function summarize(headers: PreviewCell[], rows: Iterable<PreviewCell[]>, maxRows: number) {
+  const used = new Set<string>();
+  const columns = headers.map((value, index) => {
+    const base = String(value ?? '').trim() || '列 ' + (index + 1);
+    let name = base;
+    for (let suffix = 2; used.has(name); suffix++) name = base + ' (' + suffix + ')';
+    used.add(name);
+    return name;
+  });
+  const samples: Record<string, PreviewCell>[] = [];
+  const totals = new Map<string, { count: number; sum: number; min: number; max: number }>();
+  let totalRows = 0;
+  for (const row of rows) {
+    totalRows++;
+    const getValue = (index: number) => row[index] ?? null;
+    if (samples.length < maxRows) samples.push(Object.fromEntries(columns.map((column, index) => [column, getValue(index)])));
+    columns.forEach((column, index) => {
+      const value = getValue(index);
+      if (typeof value !== 'number' || !Number.isFinite(value)) return;
+      const entry = totals.get(column);
+      if (entry) {
+        entry.count++;
+        entry.sum += value;
+        entry.min = Math.min(entry.min, value);
+        entry.max = Math.max(entry.max, value);
+      } else {
+        totals.set(column, { count: 1, sum: value, min: value, max: value });
+      }
+    });
+  }
+  const numericSummary = Object.fromEntries([...totals].map(([column, { count, ...stats }]) =>
+    [column, { ...stats, avg: stats.sum / count }]));
+  return { columns, totalRows, rows: samples, numericSummary };
+}
+
+export function isOfficeFile(path: string) {
+  return ['.xlsx', '.csv', '.docx', '.pdf'].includes(extname(path).toLowerCase());
+}
+
+export async function readSpreadsheet(root: string | null, protectedHome: string, input: z.infer<typeof officeInputs.office_read_spreadsheet>) {
+  const { path, sheet, maxRows = 50 } = input;
+  const file = workspacePath(root, path, false, protectedHome);
+  const extension = extname(file).toLowerCase();
+  if (extension !== '.xlsx' && extension !== '.csv') throw new ApiError(40001, '仅支持 .xlsx 和 .csv 表格');
+  const state = readFileState(file, maxOfficeBytes);
+  if (!state) throw new ApiError(40401, '表格文件不存在');
+  try {
+    if (extension === '.csv') {
+      if (sheet && sheet !== 'CSV') throw new ApiError(40401, '工作表不存在');
+      const parsed = Papa.parse<string[]>(new TextDecoder('utf-8', { fatal: true }).decode(state.bytes), { skipEmptyLines: 'greedy' });
+      if (parsed.errors.some(error => error.type !== 'Delimiter')) throw new ApiError(40001, 'CSV 表格格式无效');
+      const [headers = [], ...rows] = parsed.data;
+      return { sheets: ['CSV'], sheet: 'CSV', ...summarize(headers, rows.map(row => row.map(csvCell)), maxRows) };
+    }
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.load(Uint8Array.from(state.bytes).buffer);
+    const selected = sheet ? workbook.getWorksheet(sheet) : workbook.worksheets[0];
+    if (!selected) throw new ApiError(40401, '工作表不存在');
+    // 按实际单元格数取表头，保留缺失的列名。
+    const headers = Array.from({ length: selected.actualColumnCount ? selected.columnCount : 0 },
+      (_, index) => excelCell(selected.getRow(1).getCell(index + 1).value));
+    function* rows() {
+      if (!selected) return;
+      const numbers: number[] = [];
+      selected.eachRow((_, index) => { if (index > 1) numbers.push(index); });
+      for (const number of numbers) {
+        const row = selected.getRow(number);
+        yield headers.map((_, index) => excelCell(row.findCell(index + 1)?.value));
+      }
+    }
+    return { sheets: workbook.worksheets.map(item => item.name), sheet: selected.name, ...summarize(headers, rows(), maxRows) };
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    throw new ApiError(40001, '无法读取表格，请检查文件格式');
+  }
+}
+
+export async function readDocument(root: string | null, protectedHome: string,
+  { path, maxChars = 24_000 }: z.infer<typeof officeInputs.office_read_document>, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const file = workspacePath(root, path, false, protectedHome);
+  const extension = extname(file).toLowerCase();
+  if (extension !== '.docx' && extension !== '.pdf') throw new ApiError(40001, '仅支持 .docx 和 .pdf 文档');
+  const state = readFileState(file, maxOfficeBytes);
+  if (!state) throw new ApiError(40401, '文档文件不存在');
+  try {
+    if (extension === '.docx') {
+      const { value } = await mammoth.extractRawText({ buffer: state.bytes });
+      const text = value.trim();
+      return { format: 'docx', text: text.slice(0, maxChars), truncated: text.length > maxChars };
+    }
+    const pdf = await getDocumentProxy(Uint8Array.from(state.bytes));
+    try {
+      const pages: { page: number; text: string }[] = [];
+      let remaining = maxChars;
+      let truncated = false;
+      for (let page = 1; page <= pdf.numPages; page++) {
+        signal?.throwIfAborted();
+        const proxy = await pdf.getPage(page);
+        const { items } = await proxy.getTextContent();
+        const value = items.map(item => 'str' in item ? item.str + (item.hasEOL ? '\n' : ' ') : '').join('').trim();
+        const separator = pages.length ? 2 : 0;
+        if (remaining < separator) {
+          truncated = true;
+          break;
+        }
+        remaining -= separator;
+        const text = value.slice(0, remaining);
+        pages.push({ page, text });
+        remaining -= text.length;
+        if (value.length > text.length || (!remaining && page < pdf.numPages)) {
+          truncated = true;
+          break;
+        }
+      }
+      return { format: 'pdf', totalPages: pdf.numPages, pages, text: pages.map(page => page.text).join('\n\n'), truncated };
+    } finally {
+      await pdf.loadingTask.destroy();
+    }
+  } catch {
+    signal?.throwIfAborted();
+    throw new ApiError(40001, '无法读取文档，请检查文件格式或是否加密');
+  }
+}
+
+function cellText(value: unknown) {
+  return (typeof value === 'string' ? value : JSON.stringify(value) ?? '').slice(0, 32_767);
+}
+
+async function makeExcel(sheets: Sheet[]) {
+  const workbook = new ExcelJS.Workbook();
+  const used = new Set<string>();
+  for (const { name, columns, rows } of sheets) {
+    const base = name.replace(/[\\/*?:[\]]/gu, ' ').trim().replace(/^'+|'+$/gu, '').slice(0, 31).replace(/'+$/u, '') || '表格';
+    let sheetName = base.toLowerCase() === 'history' ? base + ' 1' : base;
+    for (let index = 2; used.has(sheetName.toLowerCase()); index++) {
+      const suffix = ' ' + index;
+      sheetName = base.slice(0, 31 - suffix.length) + suffix;
+    }
+    used.add(sheetName.toLowerCase());
+    const sheet = workbook.addWorksheet(sheetName, { views: [{ state: 'frozen', ySplit: 1 }] });
+    sheet.columns = columns.map(header => ({ header, width: Math.min(48, Math.max(14, header.length * 2 + 4)) }));
+    sheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
+    sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF28445E' } };
+    sheet.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: columns.length } };
+    for (const row of rows) {
+      sheet.addRow(columns.map(column => {
+        const value = Object.hasOwn(row, column) ? row[column] : null;
+        return value == null || typeof value === 'boolean' || typeof value === 'number' ? value : cellText(value);
+      }));
+    }
+  }
+  return Buffer.from(await workbook.xlsx.writeBuffer());
+}
+
+function wordTable({ columns, rows }: NonNullable<Section['table']>) {
+  const tableRow = (values: PreviewCell[], header = false) => new TableRow({
+    tableHeader: header,
+    children: columns.map((_, index) => new TableCell({
+      ...(header ? { shading: { fill: 'E7EEF6' } } : {}),
+      children: [new Paragraph({ children: [new TextRun({ text: String(values[index] ?? ''), bold: header })] })],
+    })),
+  });
+  return new Table({
+    width: { size: 100, type: WidthType.PERCENTAGE },
+    rows: [tableRow(columns, true), ...rows.map(row => tableRow(row))],
+  });
+}
+
+function makeWord(title: string, sections: Section[]) {
+  const children: (Paragraph | Table)[] = [
+    new Paragraph({ text: title, heading: HeadingLevel.TITLE, alignment: AlignmentType.CENTER }),
+  ];
+  for (const section of sections) {
+    if (section.heading) children.push(new Paragraph({ text: section.heading, heading: HeadingLevel.HEADING_1 }));
+    for (const text of section.paragraphs ?? []) {
+      for (const line of text.split(/\r\n|\r|\n/u)) children.push(new Paragraph({ text: line, spacing: { after: 100 } }));
+    }
+    if (section.table) children.push(wordTable(section.table));
+  }
+  return Packer.toBuffer(new Document({ title, sections: [{ children }] }));
+}
+
+function exportName(title: string, extension: string, fileName?: string) {
+  if (fileName !== undefined && !isPortablePathSegment(fileName)) throw new ApiError(40301, '导出文件名不能包含路径或保留字符');
+  const base = title.replace(/[\\/<>:"|?*\x00-\x1f]/gu, ' ').trim().slice(0, 80).replace(/[. ]+$/u, '');
+  const name = fileName ?? (isPortablePathSegment(base) ? base : '报告');
+  const fullName = name.toLowerCase().endsWith(extension) ? name : name + extension;
+  if (Buffer.byteLength(fullName) > 255) throw new ApiError(40001, '导出文件名过长');
+  return fullName;
+}
+
+function saveExport(rootPath: string | null, path: string, bytes: Buffer, context: ExportContext) {
+  context.signal?.throwIfAborted();
+  context.beforeSave?.();
+  if (bytes.length > maxOfficeBytes) throw new ApiError(40001, '导出文件超过大小限制');
+  const { snapshots, sessionId, turnId, onSnapshot } = context;
+  if (rootPath) {
+    const filePath = workspacePath(rootPath, path, true, snapshots.home);
+    const snapshot = snapshots.write(sessionId, turnId, rootPath, path, bytes);
+    onSnapshot?.(snapshot);
+    return { filePath, bytes: bytes.length };
+  }
+  const folder = workspacePath(snapshots.home, join('exports', sessionId), true);
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const filePath = workspacePath(folder, path, true);
+  const staging = join(folder, '.creaone-' + randomUUID() + '.tmp');
+  try {
+    writeFileSync(staging, bytes, { flag: 'wx', mode: 0o600 });
+    renameSync(staging, filePath);
+  } finally {
+    rmSync(staging, { force: true });
+  }
+  return { filePath, bytes: bytes.length };
+}
+
+export async function exportExcelToWorkspace(rootPath: string | null, payload: Input<'exportExcel'>, context: ExportContext) {
+  const name = exportName(payload.title, '.xlsx', payload.fileName);
+  const bytes = await makeExcel([{ ...payload, name: payload.title }]);
+  return saveExport(rootPath, name, bytes, context);
+}
+
+export async function exportWordToWorkspace(rootPath: string | null, payload: Input<'exportWord'>, context: ExportContext) {
+  const name = exportName(payload.title, '.docx', payload.fileName);
+  const bytes = await makeWord(payload.title, [{
+    paragraphs: [payload.summary],
+    table: { columns: ['级别', '复核事项', '完成状态'], rows: payload.items.map(item => [item.level, item.text, item.done ? '已完成' : '待完成']) },
+  }]);
+  return saveExport(rootPath, name, bytes, context);
+}
+
+function officePath(root: string, input: string, extension: string, home: string) {
+  if (extname(input).toLowerCase() !== extension) throw new ApiError(40001, '导出路径必须以 ' + extension + ' 结尾');
+  return workspacePath(root, input, true, home);
+}
+
+export async function exportSpreadsheet(root: string, input: z.infer<typeof officeInputs.office_export_spreadsheet>, context: ExportContext) {
+  const file = officePath(root, input.path, '.xlsx', context.snapshots.home);
+  return saveExport(root, relative(root, file), await makeExcel(input.sheets), context);
+}
+
+export async function exportWord(root: string, input: z.infer<typeof officeInputs.office_export_word>, context: ExportContext) {
+  const file = officePath(root, input.path, '.docx', context.snapshots.home);
+  return saveExport(root, relative(root, file), await makeWord(input.title, input.sections), context);
+}

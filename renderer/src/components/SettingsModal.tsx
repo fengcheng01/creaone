@@ -1,6 +1,6 @@
 /**
  * 设置与扩展中心模态弹窗组件
- * 包含 4 个 Tab：插件与技能、模型与安全、标准 MCP 服务、两级记忆管理
+ * 包含 5 个 Tab：插件与技能、模型与安全、标准 MCP 服务、两级记忆管理、版本与更新
  */
 
 import React from "react";
@@ -10,16 +10,18 @@ import { PluginsSkillsTab } from "./settings/PluginsSkillsTab";
 import { ModelsSecurityTab } from "./settings/ModelsSecurityTab";
 import { McpServersTab } from "./settings/McpServersTab";
 import { MemoryTab } from "./settings/MemoryTab";
+import { AboutUpdateTab } from "./settings/AboutUpdateTab";
 
 const MODAL_TABS: Array<{ id: SettingsTabType; label: string; title: string }> = [
   { id: "plugins", label: "🧩 插件与技能", title: "插件与 Skill 扩展体系（内置 + 本机扫描 + 自定义）" },
   { id: "models", label: "🔑 模型与安全", title: "多模型配置、Magpie 本地路由与系统钥匙串加密" },
   { id: "mcp", label: "🔌 MCP 服务", title: "标准 MCP 客户端管理（stdio / Streamable HTTP / SSE）" },
-  { id: "memory", label: "🧠 两级记忆", title: "两级记忆管理（个人全局 / 当前项目）" }
+  { id: "memory", label: "🧠 两级记忆", title: "两级记忆管理（个人全局 / 当前项目）" },
+  { id: "about", label: "📦 版本与更新", title: "版本信息、轻量检查更新与双端首次放行指引" }
 ];
 
 export const SettingsModal: React.FC = () => {
-  const { settingsOpen, settingsTab, closeSettings, setSettingsTab } = useWorkbench();
+  const { settingsOpen, settingsTab, closeSettings, setSettingsTab, updateCheckResult } = useWorkbench();
 
   if (!settingsOpen) return null;
 
@@ -38,7 +40,10 @@ export const SettingsModal: React.FC = () => {
               className={`modal-tab ${settingsTab === tab.id ? "active" : ""}`}
               onClick={() => setSettingsTab(tab.id)}
             >
-              {tab.label}
+              <span>{tab.label}</span>
+              {tab.id === "about" && updateCheckResult?.hasUpdate && (
+                <span className="modal-tab-dot" title="发现可用新版本" />
+              )}
             </button>
           ))}
         </nav>
@@ -57,6 +62,7 @@ export const SettingsModal: React.FC = () => {
             {settingsTab === "models" && <ModelsSecurityTab />}
             {settingsTab === "mcp" && <McpServersTab />}
             {settingsTab === "memory" && <MemoryTab />}
+            {settingsTab === "about" && <AboutUpdateTab />}
           </div>
         </div>
       </div>

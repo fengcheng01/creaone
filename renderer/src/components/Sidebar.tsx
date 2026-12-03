@@ -6,6 +6,7 @@
 import React, { useMemo, useState } from "react";
 import { isPluginError, SCENE_META, type WorkspaceKind } from "../types/contract";
 import { useWorkbench } from "../stores/workbench";
+import { formatVersionTag, shouldShowUpdateBanner } from "../utils/browserUpdate";
 
 /** 格式化相对时间展示 */
 function formatRelativeTime(isoString: string): string {
@@ -40,7 +41,10 @@ export const Sidebar: React.FC = () => {
     createSession,
     deleteSession,
     openSettings,
-    pushToast
+    pushToast,
+    updateCheckResult,
+    updateBannerDismissed,
+    dismissUpdateBanner
   } = useWorkbench();
 
   // 新建工作空间弹窗状态
@@ -359,8 +363,37 @@ export const Sidebar: React.FC = () => {
           </div>
         </div>
 
-        {/* 底部插件状态卡 */}
+        {/* 底部温和更新提示条与插件状态卡 */}
         <div className="sidebar-footer">
+          {shouldShowUpdateBanner(updateCheckResult, updateBannerDismissed) && updateCheckResult && (
+            <div className="update-banner" role="status">
+              <div className="update-banner-head">
+                <span className="update-banner-title">
+                  ✨ 发现新版本 {formatVersionTag(updateCheckResult.latestVersion)}
+                </span>
+                <button
+                  type="button"
+                  className="update-banner-close"
+                  title="本轮不再提醒"
+                  aria-label="关闭更新提醒"
+                  onClick={dismissUpdateBanner}
+                >
+                  ×
+                </button>
+              </div>
+              <div className="update-banner-sub">
+                当前 {formatVersionTag(updateCheckResult.currentVersion)}，点击查看更新说明与下载
+              </div>
+              <button
+                type="button"
+                className="update-banner-action"
+                onClick={() => openSettings("about")}
+              >
+                查看详情 →
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
             className="plugin-status-card"

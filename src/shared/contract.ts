@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const VERSION = '0.1.0';
+export const VERSION = '1.0.0';
 export const DEFAULT_TITLE = '新会话';
 export const PERSONAL_WORKSPACE_ID = 'personal';
 export const DEFAULT_CONTEXT_WINDOW = 128000;
@@ -32,11 +32,85 @@ const mcpFields = z.object({
   headers: z.record(z.string().regex(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/u), z.string().max(16384)
     .regex(/^[\t\x20-\x7e\xa0-\xff]*$/u)).optional(),
 });
+const provider = z.object({
+  id: id.optional(), name: label, apiType, baseUrl, apiKey,
+  models: modelIds, isDefault: z.boolean().optional(), isUtility: z.boolean().optional(),
+});
+const mcp = mcpFields.extend({ id: id.optional(), name: label, transport, riskLevel: risk.optional(), enabled: z.boolean().optional() })
+  .refine(input => input.transport === 'stdio' ? Boolean(input.command) : Boolean(input.url));
+const fileName = z.string().min(1).max(255).optional();
+const columns = z.array(label).min(1).max(256).refine(values => new Set(values).size === values.length);
+const tableCell = z.union([z.string().max(32_767), z.number(), z.boolean(), z.null()]);
+const reviewFields = { title: label, summary: z.string().max(100_000) };
+const reviewItem = z.object({ level: label, text: z.string().trim().min(1).max(16_000), done: z.boolean() });
+export const tablePreviewSchema = z.object({
+  title: label, columns, rows: z.array(z.record(z.string(), tableCell)).max(1_000),
+  chart: z.object({ type: z.enum(['bar', 'line']), labelKey: label, valueKey: label, unit: label.optional() }).optional(),
+}).refine(({ columns, chart }) => !chart || (columns.includes(chart.labelKey) && columns.includes(chart.valueKey)));
+export const reviewChecklistSchema = z.object({
+  ...reviewFields,
+  items: z.array(reviewItem.extend({ id, level: z.enum(['高危', '中危', '边界', '测试']) })).max(500)
+    .refine(items => new Set(items.map(item => item.id)).size === items.length),
+});
+export const zipBytesLimit = 20 * 1024 * 1024;
+export const teamBundleBytesLimit = 4 * 1024 * 1024;
+const extensionId = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u);
+const extensionSkill = z.object({
+  id: id.optional(), name: label, scene, description: z.string().max(4096).default(''), contentMd: content,
+});
+const manifestSkill = extensionSkill.omit({ contentMd: true }).extend({
+  contentMd: content.optional(), path: z.string().min(1).max(4096).optional(),
+}).refine(input => (input.contentMd === undefined) !== (input.path === undefined), '技能须提供内容或相对路径');
+const pluginMetadata = z.object({ id: extensionId, name: label, version: label, description: z.string().max(4096).default('') });
+export const pluginManifestSchema = pluginMetadata.extend({
+  skills: z.array(manifestSkill).max(128).default([]),
+  mcpServers: z.array(mcp).max(128).default([]),
+});
+export const teamBundleSchema = z.object({
+  teamName: label,
+  modelPresets: z.array(provider.omit({ id: true, apiKey: true })).max(128).default([]),
+  plugins: z.array(pluginMetadata).max(128).default([]),
+  skills: z.array(extensionSkill.extend({ pluginId: extensionId.optional() })).max(256).default([]),
+  mcpTemplates: z.array(mcp).max(128).default([]),
+});
 
 export function isLoopbackUrl(value: string) {
   return ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(value).hostname);
 }
 
+export function isHttpUrl(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  try {
+    const url = new URL(value);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
+export const httpUrl = z.string().trim().max(8192).refine(isHttpUrl, '请输入 HTTP 或 HTTPS 地址');
+const browserMode = z.enum(['work', 'ephemeral']);
+const browserAction = z.enum(['click', 'type', 'press', 'select', 'scroll', 'back', 'reload']);
+const handoffAction = z.enum(['resume', 'cancel']);
+export const browserOpenSchema = z.object({ mode: browserMode.optional(), url: httpUrl }).strict();
+export const browserObserveSchema = z.object({ mode: browserMode.optional() }).strict();
+export const browserActSchema = z.object({
+  observationId: id, action: browserAction, targetId: id.optional(),
+  text: z.string().max(32_768).optional(), key: z.string().min(1).max(32).optional(),
+  deltaY: z.number().min(-100_000).max(100_000).optional(),
+}).strict().refine(input => {
+  if (input.action === 'click') return input.targetId !== undefined;
+  if (input.action === 'type' || input.action === 'select') return input.targetId !== undefined && input.text !== undefined;
+  if (input.action === 'press') return input.key !== undefined;
+  return input.action !== 'scroll' || input.deltaY !== undefined;
+});
+export const browserVisibilitySchema = z.object({ visible: z.boolean() }).strict();
+export const browserHandoffSchema = z.object({ reason: label }).strict();
+export const browserResolveSchema = z.object({ action: handoffAction }).strict();
+export const updateConfigSchema = z.object({ feedUrl: httpUrl, autoCheckOnStartup: z.boolean() });
+export const updatePatchSchema = updateConfigSchema.partial().strict();
+export const updateCheckSchema = updateConfigSchema.pick({ feedUrl: true }).partial().strict();
+export const emptyBodySchema = z.object({}).strict();
 export const schemas = {
   workspace: z.object({ name: label, kind, rootPath: z.string().min(1).optional() }),
   session: z.object({ workspaceId: id, scene: scene.optional(), title: label.optional() }),
@@ -49,21 +123,24 @@ export const schemas = {
   }),
   approval: z.object({ decision, reason: z.string().max(4096).optional() }),
   revert: z.object({ force: z.boolean().optional() }),
-  provider: z.object({
-    id: id.optional(), name: label, apiType, baseUrl, apiKey,
-    models: modelIds, isDefault: z.boolean().optional(), isUtility: z.boolean().optional(),
-  }),
+  provider,
   modelTest: z.object({ modelId: label.optional() }),
   modelDiscover: z.object({ providerId: id.optional(), apiType: apiType.optional(), baseUrl: baseUrl.optional(), apiKey })
     .refine(input => Boolean(input.providerId || (input.apiType && input.baseUrl))),
   magpieSync: z.object({ models: modelIds, isDefault: z.boolean().optional(), isUtility: z.boolean().optional(), baseUrl: baseUrl.optional() }),
   plugin: z.object({ enabled: z.boolean() }),
+  pluginInstall: z.object({
+    fileName: z.string().min(5).max(255).regex(/\.zip$/iu),
+    base64Data: z.string().min(1).max(Math.ceil(zipBytesLimit / 3) * 4),
+  }),
+  teamBundleSync: z.object({ url: mcpUrl.optional(), bundleJson: z.string().min(1).max(teamBundleBytesLimit).optional() }),
+  exportExcel: z.object({ title: label, columns, rows: z.array(z.record(z.string(), z.unknown())).max(50_000), fileName }),
+  exportWord: z.object({ ...reviewFields, items: z.array(reviewItem).max(500), fileName }),
   skill: z.object({ id: id.optional(), name: label, scene, contentMd: content }),
   skillScan: z.object({ workspaceId: id.optional() }),
   skillUpdate: z.object({ enabled: z.boolean().optional(), scene: scene.optional() })
     .refine(input => input.enabled !== undefined || input.scene !== undefined),
-  mcp: mcpFields.extend({ id: id.optional(), name: label, transport, riskLevel: risk.optional(), enabled: z.boolean().optional() })
-    .refine(input => input.transport === 'stdio' ? Boolean(input.command) : Boolean(input.url)),
+  mcp,
   mcpToggle: z.object({ enabled: z.boolean() }),
   memory: z.object({ scope: z.enum(['user', 'project']), workspaceId: id.optional(), title: label, content }),
 };
@@ -208,8 +285,107 @@ export interface Memory {
 
 type Turn = { sessionId: string; turnId: string };
 export type SseTurnMetricsPayload = Turn & { stats: SessionStats };
-type SessionCompactedPayload = { sessionId: string; summaryText: string; compactedBeforeSeq: number; stats: SessionStats };
+type SessionCompactedPayload = { sessionId: string; summaryText: string; compactedBeforeSeq: number; stats: SessionStats; auto?: boolean };
 export type CompactSessionResult = SessionCompactedPayload & { compactedCount: number };
+export type TablePreviewPayload = { kind: 'table' } & z.infer<typeof tablePreviewSchema>;
+export type ReviewChecklistPayload = { kind: 'review' } & z.infer<typeof reviewChecklistSchema>;
+export type ArtifactPreviewPayload = Turn & (
+  { kind: 'table'; payload: TablePreviewPayload } | { kind: 'review'; payload: ReviewChecklistPayload }
+);
+export type SubagentEventPayload = Turn & { subagentId: string; role: string };
+export interface TeamBundleConfig {
+  subscriptionUrl: string;
+  lastSyncedAt: string | null;
+  teamName: string | null;
+}
+export interface TeamBundleSyncResult {
+  teamName: string;
+  modelsMerged: number;
+  pluginsMerged: number;
+  skillsMerged: number;
+  mcpsMerged: number;
+  syncedAt: string;
+}
+
+export type BrowserMode = z.infer<typeof browserMode>;
+export type BrowserActionType = z.infer<typeof browserAction>;
+export type BrowserAction = z.infer<typeof browserActSchema>;
+export type BrowserHandoffAction = z.infer<typeof handoffAction>;
+
+export interface BrowserElementInfo {
+  targetId: string;
+  role: string;
+  name: string;
+  tag: string;
+  disabled?: boolean;
+  valuePreview?: string;
+  box?: { x: number; y: number; width: number; height: number };
+}
+
+export interface BrowserSessionState {
+  sessionId: string;
+  supported: boolean;
+  mode: BrowserMode;
+  isOpen: boolean;
+  isVisible: boolean;
+  url: string;
+  title: string;
+  handoffRequired: boolean;
+  handoffReason: string | null;
+  lastObservationId: string | null;
+  screenshotDataUrl: string | null;
+  elements: BrowserElementInfo[];
+  error: string | null;
+  updatedAt: string;
+}
+
+export function emptyBrowserState(sessionId: string, mode: BrowserMode, supported = true): BrowserSessionState {
+  return {
+    sessionId, supported, mode, isOpen: false, isVisible: false, url: '', title: '', handoffRequired: false,
+    handoffReason: null, lastObservationId: null, screenshotDataUrl: null, elements: [],
+    error: supported ? null : '当前运行时未接入桌面工作浏览器', updatedAt: new Date().toISOString(),
+  };
+}
+
+export function withoutObservation(state: BrowserSessionState): BrowserSessionState {
+  return { ...state, lastObservationId: null, screenshotDataUrl: null, elements: [] };
+}
+
+export interface BrowserHostBridge {
+  open(sessionId: string, mode: BrowserMode, url: string): Promise<BrowserSessionState>;
+  observe(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;
+  act(sessionId: string, mode: BrowserMode, action: BrowserAction): Promise<BrowserSessionState>;
+  setVisibility(sessionId: string, mode: BrowserMode, visible: boolean): Promise<BrowserSessionState>;
+  requestHumanHandoff(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;
+  resolveHandoff(sessionId: string, mode: BrowserMode, action: BrowserHandoffAction): Promise<BrowserSessionState>;
+  clearWorkStorage(): Promise<void>;
+  closeSession(sessionId: string): Promise<void>;
+  onStateChanged?(listener: (state: BrowserSessionState) => void): () => void;
+}
+
+export type UpdateConfig = z.infer<typeof updateConfigSchema>;
+export const DEFAULT_UPDATE_CONFIG: Readonly<UpdateConfig> = {
+  feedUrl: 'https://github.com/fengcheng01/creaone/releases/latest/download/latest.json',
+  autoCheckOnStartup: true,
+};
+
+export interface UpdateDownloadAsset {
+  fileName: string;
+  url: string;
+  sha256?: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  notes: string;
+  publishedAt: string | null;
+  downloadUrl: string | null;
+  feedUrl: string;
+  checkedAt: string;
+  downloads?: Record<string, UpdateDownloadAsset>;
+}
 
 export interface StreamEvents {
   turn_started: Turn & { scene: Scene; modelId: string };
@@ -226,16 +402,23 @@ export interface StreamEvents {
   session_title_updated: { sessionId: string; title: string };
   turn_metrics: SseTurnMetricsPayload;
   session_compacted: SessionCompactedPayload;
+  artifact_preview: ArtifactPreviewPayload;
+  subagent_started: SubagentEventPayload & { task: string };
+  subagent_completed: SubagentEventPayload & { ok: boolean; summary: string; durationMs: number };
+  browser_state_updated: BrowserSessionState & { turnId?: string };
+  browser_handoff_required: Turn & { mode: BrowserMode; reason: string; url: string };
+  browser_handoff_resolved: { sessionId: string; action: BrowserHandoffAction; url: string };
   turn_completed: SseTurnMetricsPayload & { finishReason: 'stop' | 'aborted' };
   turn_error: Turn & { code: number; message: string };
   heartbeat: { ts: number };
 }
 
-export type Publish = <K extends keyof StreamEvents>(type: K, data: StreamEvents[K]) => void;
+export type Publish = <K extends keyof StreamEvents>(type: K, data: StreamEvents[K], replayTurnId?: string) => void;
 
 export interface HostBridge {
   encrypt(value: string): string;
   decrypt(ciphertext: string): string;
+  browser?: BrowserHostBridge;
 }
 
 export interface RuntimeConfig {
@@ -248,4 +431,5 @@ export interface CreaOneHostBridge {
   pickDirectory(): Promise<string | null>;
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;
   getPlatformInfo(): Promise<{ platform: 'win32' | 'darwin' | 'linux'; version: string }>;
+  openExternal(url: string): Promise<{ opened: boolean }>;
 }

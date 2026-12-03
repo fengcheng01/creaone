@@ -5,6 +5,7 @@ dist/
 electron/dist/
 renderer/dist/
 release/
+build/release/
 *.tsbuildinfo
 
 # 本地运行时数据与多 Agent 编排临时目录

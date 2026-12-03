@@ -3,7 +3,7 @@
  * 支持内置插件启停、扫描本机已安装 SKILL.md、来源筛选、关键词检索及每条 Skill 独立启停控制
  */
 
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   isPluginError,
   SCENE_META,
@@ -17,10 +17,24 @@ type SkillSourceFilter = "all" | "builtin" | "discovered" | "local";
 const SOURCE_LABELS: Record<string, string> = {
   builtin: "内置",
   team: "团队",
-  local: "自定义",
+  local: "本地",
   discovered: "本机已安装",
   project: "项目 Skill"
 };
+
+/** 将浏览器 File 读取为纯 Base64 字符串（去除 data URL 前缀） */
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error("读取 .zip 文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
 
 export const PluginsSkillsTab: React.FC = () => {
   const {
@@ -28,12 +42,21 @@ export const PluginsSkillsTab: React.FC = () => {
     plugins,
     skills,
     togglePlugin,
+    installPluginZip,
+    reloadPlugins,
+    deletePlugin,
     upsertSkill,
     scanSkills,
     toggleSkill,
     updateSkillScene,
     pushToast
   } = useWorkbench();
+
+  // .zip 插件安装与热重载状态
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
+  const [installingZip, setInstallingZip] = useState(false);
+  const [reloadingPlugins, setReloadingPlugins] = useState(false);
+  const [deletingPluginId, setDeletingPluginId] = useState<string | null>(null);
 
   // Skill 新建/编辑表单状态
   const [skillFormOpen, setSkillFormOpen] = useState(false);
@@ -124,13 +147,84 @@ export const PluginsSkillsTab: React.FC = () => {
     }
   };
 
+  /** 上传并安装本地 .zip 插件包 */
+  const handlePluginZipSelected = async (file: File | undefined) => {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".zip")) {
+      pushToast("请选择 .zip 格式的插件压缩包", "error");
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      pushToast("插件包大小超过 20 MiB 上限，请精简后重试", "error");
+      return;
+    }
+    setInstallingZip(true);
+    try {
+      const base64Data = await readFileAsBase64(file);
+      await installPluginZip(file.name, base64Data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "读取插件包失败";
+      pushToast(msg, "error");
+    } finally {
+      setInstallingZip(false);
+    }
+  };
+
+  /** 热重载插件目录 */
+  const handleReloadPlugins = async () => {
+    setReloadingPlugins(true);
+    try {
+      await reloadPlugins();
+    } finally {
+      setReloadingPlugins(false);
+    }
+  };
+
+  /** 卸载非内置插件 */
+  const handleDeletePlugin = async (id: string) => {
+    setDeletingPluginId(id);
+    try {
+      await deletePlugin(id);
+    } finally {
+      setDeletingPluginId(null);
+    }
+  };
+
   return (
     <>
+      <input
+        ref={zipInputRef}
+        type="file"
+        accept=".zip,application/zip"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const picked = e.target.files?.[0];
+          void handlePluginZipSelected(picked);
+          e.target.value = "";
+        }}
+      />
+
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-          新扫描发现的本机 Skill 默认处于未启用状态，请按需打开开关后再在对话「⚡ 选择 Skill」中使用
+          支持本地 <code>.zip</code> 插件热安装与故障隔离；新扫描本机 Skill 默认未启用，按需开启使用
         </span>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-subtle"
+            disabled={installingZip}
+            onClick={() => zipInputRef.current?.click()}
+          >
+            {installingZip ? "安装中…" : "+ 导入插件 (.zip)"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-subtle"
+            disabled={reloadingPlugins}
+            onClick={() => void handleReloadPlugins()}
+          >
+            {reloadingPlugins ? "重载中…" : "↻ 热重载插件"}
+          </button>
           <button
             type="button"
             className="btn btn-subtle"
@@ -202,6 +296,7 @@ export const PluginsSkillsTab: React.FC = () => {
       </div>
       {plugins.map((p) => {
         const errored = isPluginError(p);
+        const canUninstall = p.source !== "builtin";
         return (
           <div key={p.id} className={`ext-card ${errored ? "error" : ""}`}>
             <div className="ext-top">
@@ -219,16 +314,29 @@ export const PluginsSkillsTab: React.FC = () => {
                   </span>
                 )}
               </div>
-              {errored ? (
-                <span className="risk-pill no">已隔离</span>
-              ) : (
-                <button
-                  type="button"
-                  className={`switch ${p.enabled ? "on" : ""}`}
-                  aria-label={`切换插件 ${p.name}`}
-                  onClick={() => void togglePlugin(p.id, !p.enabled)}
-                />
-              )}
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                {canUninstall && (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    style={{ padding: "2px 8px", fontSize: 11 }}
+                    disabled={deletingPluginId === p.id}
+                    onClick={() => void handleDeletePlugin(p.id)}
+                  >
+                    {deletingPluginId === p.id ? "卸载中…" : "卸载"}
+                  </button>
+                )}
+                {errored ? (
+                  <span className="risk-pill no">已隔离</span>
+                ) : (
+                  <button
+                    type="button"
+                    className={`switch ${p.enabled ? "on" : ""}`}
+                    aria-label={`切换插件 ${p.name}`}
+                    onClick={() => void togglePlugin(p.id, !p.enabled)}
+                  />
+                )}
+              </div>
             </div>
             <div
               style={{

@@ -21,11 +21,11 @@ function publicSnapshot(row: SnapshotRow): Snapshot {
   return { id, turnId, filePath, isNew: Boolean(isNew), beforeHash, afterHash, additions, deletions, diffText, reverted: Boolean(reverted), createdAt };
 }
 
-export function readFileState(file: string): FileState {
+export function readFileState(file: string, limit = maxFileBytes): FileState {
   const info = fileInfo(file);
   if (!info) return null;
   if (!info.isFile() || info.nlink > 1) throw new ApiError(40301, '仅允许操作工作空间内的普通文件');
-  if (info.size > maxFileBytes) throw new ApiError(40001, '文件超过大小限制');
+  if (info.size > limit) throw new ApiError(40001, '文件超过大小限制');
   const flags = constants.O_RDONLY | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const fd = openSync(file, flags);
   try {
@@ -33,7 +33,7 @@ export function readFileState(file: string): FileState {
     if (!opened.isFile() || opened.nlink > 1 || opened.ino !== info.ino || opened.dev !== info.dev) {
       throw new ApiError(40301, '文件在读取前发生变化');
     }
-    if (opened.size > maxFileBytes) throw new ApiError(40001, '文件超过大小限制');
+    if (opened.size > limit) throw new ApiError(40001, '文件超过大小限制');
     const buffer = Buffer.allocUnsafe(opened.size + 1);
     let length = 0;
     while (length < buffer.length) {
@@ -79,21 +79,22 @@ export class Snapshots {
       .map(publicSnapshot);
   }
 
-  write(sessionId: string, turnId: string, root: string, input: string, content: string, expected?: string): Snapshot {
+  write(sessionId: string, turnId: string, root: string, input: string, content: string | Buffer, expected?: string): Snapshot {
     const session = this.store.session(sessionId);
     if (this.store.workspace(session.workspaceId).rootPath !== root) throw new ApiError(40301, '无权修改该工作空间');
     const path = workspacePath(root, input, true, this.home);
     if (!fileInfo(dirname(path))?.isDirectory()) throw new ApiError(40401, '文件的上级目录不存在');
-    const before = readFileState(path);
+    const limit = typeof content === 'string' ? maxFileBytes : 20 * 1024 * 1024;
+    const before = readFileState(path, limit);
     if (expected !== undefined && !before?.bytes.equals(Buffer.from(expected))) throw conflict();
     const after = { bytes: Buffer.from(content), mode: before?.mode ?? 0o644 };
-    if (after.bytes.length > maxFileBytes) throw new ApiError(40001, '文件超过大小限制');
+    if (after.bytes.length > limit) throw new ApiError(40001, '文件超过大小限制');
     const filePath = relative(root, path);
     const label = filePath.replaceAll('\\', '/').replace(/[\r\n\t]/gu, ' ');
-    const patch = structuredPatch(before ? 'a/' + label : '/dev/null', 'b/' + label,
-      before?.bytes.toString('utf8') ?? '', content, undefined, undefined, { timeout: 1000 });
-    if (!patch) throw new ApiError(40001, '文件改动过大，无法生成差异');
-    const changes = patch.hunks.flatMap(hunk => hunk.lines);
+    const patch = typeof content === 'string' ? structuredPatch(before ? 'a/' + label : '/dev/null', 'b/' + label,
+      before?.bytes.toString('utf8') ?? '', content, undefined, undefined, { timeout: 1000 }) : undefined;
+    if (typeof content === 'string' && !patch) throw new ApiError(40001, '文件改动过大，无法生成差异');
+    const changes = patch?.hunks.flatMap(hunk => hunk.lines) ?? [];
     const id = randomUUID();
     const backupDirectory = join(this.home, 'snapshots', sessionId, turnId);
     const row = {
@@ -101,7 +102,7 @@ export class Snapshots {
       snapshotPath: before ? join(backupDirectory, id + '.bak') : null, mode: before?.mode ?? null,
       additions: changes.filter(line => line.startsWith('+')).length,
       deletions: changes.filter(line => line.startsWith('-')).length,
-      diffText: formatPatch(patch), reverted: 0, createdAt: new Date().toISOString(),
+      diffText: patch ? formatPatch(patch) : '二进制文件，已保存可回滚快照', reverted: 0, createdAt: new Date().toISOString(),
     };
     let changed = false;
     try {
@@ -110,7 +111,7 @@ export class Snapshots {
         writeFileSync(row.snapshotPath, before.bytes, { flag: 'wx', mode: 0o600, flush: true });
       }
       this.store.transaction(() => {
-        if (hash(readFileState(workspacePath(root, input, true, this.home))) !== row.beforeHash) throw conflict();
+        if (hash(readFileState(workspacePath(root, input, true, this.home), limit)) !== row.beforeHash) throw conflict();
         this.store.run('INSERT INTO file_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
           id, sessionId, turnId, filePath, row.isNew, row.beforeHash, row.afterHash, row.snapshotPath, row.mode,
           row.additions, row.deletions, row.diffText, row.reverted, row.createdAt);
@@ -148,7 +149,7 @@ export class Snapshots {
     for (const row of rows) {
       const path = workspacePath(root, row.filePath, true, this.home);
       const plan = plans.get(path) ?? (() => {
-        const current = readFileState(path);
+        const current = readFileState(path, 20 * 1024 * 1024);
         return { original: current, next: current };
       })();
       if (!force && hash(plan.next) !== row.afterHash) throw conflict();
@@ -162,7 +163,7 @@ export class Snapshots {
       this.store.transaction(() => {
         for (const [path, plan] of plans) {
           const checked = workspacePath(root, path, true, this.home);
-          if (hash(readFileState(checked)) !== hash(plan.original)) throw conflict();
+          if (hash(readFileState(checked, 20 * 1024 * 1024)) !== hash(plan.original)) throw conflict();
           replaceFile(checked, plan.next);
           applied.push(checked);
         }
@@ -172,7 +173,7 @@ export class Snapshots {
       for (const path of applied.reverse()) {
         const plan = plans.get(path)!;
         // 外部进程此时写入的新内容应保留。
-        if (hash(readFileState(workspacePath(root, path, true, this.home))) === hash(plan.next)) replaceFile(path, plan.original);
+        if (hash(readFileState(workspacePath(root, path, true, this.home), 20 * 1024 * 1024)) === hash(plan.next)) replaceFile(path, plan.original);
       }
       throw error;
     }

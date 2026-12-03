@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { createKeychain } from '../electron/keychain.ts';
+import { stream } from '../scripts/verify-smoke.mjs';
+import { startRuntime } from '../src/runtime/server.ts';
+import { Store } from '../src/storage/db.ts';
+import { fakeSummary, startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
+
+async function setup(t, respond, seedHistory) {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-subagent-'));
+  const project = join(home, 'project');
+  const data = join(home, 'data');
+  mkdirSync(project);
+  writeFileSync(join(project, 'context.txt'), '子代理可读取的文件');
+  const store = new Store(data);
+  let session;
+  try {
+    const workspace = store.createWorkspace({ name: '验证只读子代理', kind: 'coding', rootPath: project });
+    session = store.createSession({ workspaceId: workspace.id, title: '已有会话' });
+    seedHistory?.(store, session);
+  } finally { store.close(); }
+  const fake = await startFakeModel({ respond });
+  const runtime = await startRuntime({ host: createKeychain(), home: data });
+  t.after(async () => {
+    await runtime.close();
+    await fake.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { baseUrl, token } = runtime.config;
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const api = async (path, method = 'GET', body) => {
+    const response = await fetch(baseUrl + path, { method, headers, body: JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+    const result = await response.json();
+    assert.equal(result.code, 0, JSON.stringify(result));
+    return result.data;
+  };
+  const provider = { apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret' };
+  await api('/models', 'POST', { ...provider, name: '主模型', models: ['primary'], isDefault: true });
+  await api('/models', 'POST', { ...provider, name: '辅助模型', models: ['utility'], isUtility: true });
+  const route = '/sessions/' + session.id;
+  const connect = async () => stream(await fetch(baseUrl + route + '/stream', { headers, signal: AbortSignal.timeout(8000) }));
+  return { fake, api, route, session, connect };
+}
+
+async function collect(live, onEvent) {
+  const events = [];
+  for await (const event of live) {
+    events.push(event);
+    if (event.type === 'turn_error') assert.fail(JSON.stringify(event.data));
+    if (onEvent) await onEvent(event);
+    if (event.type === 'turn_completed') return events;
+  }
+  assert.fail('事件流未返回轮次完成');
+}
+
+const isSubagent = body => body.messages[0].role === 'system' && body.messages[0].content.includes('CreaOne 只读子代理');
+const spawn = (role, task) => ['spawn_subagent', { role, task, maxSteps: 3 }];
+
+test('子代理并行运行独立只读对话，结果写入 SSE 与主代理上下文', { timeout: 12_000 }, async t => {
+  const pending = Promise.withResolvers();
+  let started = 0;
+  const { fake, api, route, connect } = await setup(t, async ({ body, task, toolCount, write }) => {
+    if (isSubagent(body)) {
+      if (!toolCount) {
+        if (++started === 2) pending.resolve();
+        await pending.promise;
+        writeToolCalls(write, ['read_file', { path: 'context.txt' }]);
+      } else write({ content: '调研确认：' + JSON.parse(task).role }, 'stop');
+    } else if (!toolCount) {
+      writeToolCalls(write, spawn('甲', '定位文件'), spawn('乙', '独立复核'));
+    } else write({ content: '主代理汇总完成' }, 'stop');
+    return true;
+  });
+  t.after(() => pending.resolve());
+  const live = await connect();
+  const request = await api(route + '/messages', 'POST', { content: '主对话私有内容，组织两项调研' });
+  const events = await collect(live);
+  const dispatched = events.filter(event => event.type === 'subagent_started').map(event => event.data);
+  const completed = events.filter(event => event.type === 'subagent_completed').map(event => event.data);
+  assert.equal(events.at(-1).data.finishReason, 'stop');
+  assert.deepEqual(dispatched.map(event => event.role).sort(), ['乙', '甲']);
+  assert.equal(dispatched.every(event => event.turnId === request.turnId && event.task), true);
+  assert.equal(completed.length, 2);
+  assert.ok(completed.every(event => event.ok && event.summary.includes(event.role) && event.durationMs >= 0));
+  assert.deepEqual(completed.map(event => event.subagentId).sort(), dispatched.map(event => event.subagentId).sort());
+  const calls = fake.contexts.filter(isSubagent);
+  assert.equal(calls.length, 4);
+  for (const call of calls) {
+    assert.deepEqual(call.tools.map(tool => tool.function.name).sort(), [
+      'list_dir', 'office_read_document', 'office_read_spreadsheet', 'read_file', 'search_files',
+    ]);
+    assert.ok(!JSON.stringify(call.messages).includes('主对话私有内容'));
+  }
+  assert.ok(calls.filter(call => call.messages.some(message => message.role === 'tool'))
+    .every(call => JSON.stringify(call.messages).includes('子代理可读取的文件')));
+  const final = JSON.stringify(fake.contexts.at(-1).messages);
+  assert.ok(final.includes('调研确认：甲') && final.includes('调研确认：乙'));
+  const history = await api(route + '/events');
+  assert.deepEqual(history.filter(event => event.type === 'subagent_started').map(event => event.payload), dispatched);
+  assert.deepEqual(history.filter(event => event.type === 'subagent_completed').map(event => event.payload), completed);
+});
+
+test('主会话中止会关闭全部在途子代理并记录完成状态', { timeout: 12_000 }, async t => {
+  const running = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  let activeCount = 0;
+  let closedCount = 0;
+  const { api, route, connect } = await setup(t, ({ body, write, res }) => {
+    if (isSubagent(body)) {
+      res.once('close', () => { if (++closedCount === 2) closed.resolve(); });
+      if (++activeCount === 2) running.resolve();
+      return 'hold';
+    }
+    writeToolCalls(write, spawn('甲', '阻塞调研'), spawn('乙', '阻塞复核'));
+    return true;
+  });
+  const live = await connect();
+  await api(route + '/messages', 'POST', { content: '开始后中止' });
+  const events = await collect(live, async event => {
+    if (event.type === 'subagent_started' && event.data.role === '乙') {
+      await running.promise;
+      assert.equal((await api(route + '/abort', 'POST')).aborted, true);
+    }
+  });
+  assert.equal(events.at(-1).data.finishReason, 'aborted');
+  const completed = events.filter(event => event.type === 'subagent_completed');
+  assert.equal(completed.length, 2);
+  assert.ok(completed.every(event => !event.data.ok && event.data.summary.includes('中止')));
+  await closed.promise;
+});
+
+function historyWithUsage(store, session, previousTurns, tokens) {
+  for (let index = 0; index < previousTurns; index++) {
+    const turnId = 'past-' + index;
+    store.append(session.id, 'user', 'user_message', { turnId, content: '早前问题 ' + index });
+    store.append(session.id, 'assistant', 'assistant_message', { turnId, content: '早前答复 ' + index });
+  }
+  store.updateSessionStats(session.id, { ...session.stats, lastContextTokens: tokens, contextWindow: 128_000 });
+}
+
+for (const [previousTurns, tokens, expected] of [[2, 96_000, true], [2, 95_999, false], [1, 96_000, false]]) {
+  test('自动摘要，历史轮次 ' + previousTurns + '，上下文 token ' + tokens, { timeout: 12_000 }, async t => {
+    const { fake, api, route, session, connect } = await setup(t, ({ write }) => {
+      write({ content: '继续本轮推理' }, 'stop');
+      return true;
+    }, (store, seeded) => historyWithUsage(store, seeded, previousTurns, tokens));
+    const live = await connect();
+    await api(route + '/messages', 'POST', { content: '本轮的独有任务' });
+    const events = await collect(live);
+    const compacted = events.find(event => event.type === 'session_compacted')?.data;
+    assert.equal(Boolean(compacted), expected);
+    const history = await api(route + '/events');
+    const forModel = JSON.stringify(fake.contexts.at(-1).messages);
+    assert.ok(forModel.includes('本轮的独有任务'));
+    if (expected) {
+      assert.equal(compacted.auto, true);
+      assert.equal(compacted.summaryText, fakeSummary);
+      assert.equal(fake.contexts[0].model, 'utility');
+      const summaryInput = JSON.stringify(fake.contexts[0].messages);
+      assert.ok(summaryInput.includes('早前问题 0'));
+      assert.ok(!summaryInput.includes('本轮的独有任务'));
+      assert.ok(forModel.includes(fakeSummary.split('\n')[0]));
+      assert.ok(!forModel.includes('早前问题 0'));
+      assert.deepEqual(history.find(event => event.type === 'session_compacted').payload, compacted);
+      assert.ok(history.find(event => event.payload.content === '本轮的独有任务').seq > compacted.compactedBeforeSeq);
+      assert.equal((await api('/sessions')).find(item => item.id === session.id).summaryText, fakeSummary);
+    } else {
+      assert.equal(fake.contexts.length, 1);
+      assert.ok(forModel.includes('早前问题 0'));
+    }
+  });
+}

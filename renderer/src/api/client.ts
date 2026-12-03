@@ -5,7 +5,10 @@
 
 import type {
   AbortSessionResult,
+  ActBrowserInput,
   ApiResponse,
+  BrowserSessionState,
+  CheckUpdateInput,
   CompactSessionInput,
   CompactSessionResult,
   CreateMemoryInput,
@@ -13,15 +16,21 @@ import type {
   CreateWorkspaceInput,
   DiscoverModelsInput,
   DiscoverModelsResult,
+  ExportArtifactResult,
+  ExportExcelInput,
+  ExportWordInput,
   ExtensionPlugin,
   ExtensionSkill,
   ExtensionsData,
   FileSnapshot,
   HealthData,
+  InstallPluginZipResult,
   MagpieStatusData,
   McpServer,
   MemoryItem,
   ModelProvider,
+  ObserveBrowserInput,
+  OpenBrowserInput,
   ResolveApprovalInput,
   ResolveApprovalResult,
   RevertSnapshotResult,
@@ -33,11 +42,17 @@ import type {
   SessionEventRecord,
   SseApprovalRequiredPayload,
   SseApprovalResolvedPayload,
+  SseArtifactPreviewPayload,
+  SseBrowserHandoffRequiredPayload,
+  SseBrowserHandoffResolvedPayload,
+  SseBrowserStateUpdatedPayload,
   SseHeartbeatPayload,
   SseReasoningDeltaPayload,
   SseSessionCompactedPayload,
   SseSessionTitleUpdatedPayload,
   SseSnapshotCreatedPayload,
+  SseSubagentCompletedPayload,
+  SseSubagentStartedPayload,
   SseTextDeltaPayload,
   SseToolCallPayload,
   SseToolResultPayload,
@@ -46,8 +61,14 @@ import type {
   SseTurnMetricsPayload,
   SseTurnStartedPayload,
   SyncMagpieInput,
+  SyncTeamBundleInput,
+  TeamBundleConfig,
+  TeamBundleSyncResult,
   TestMcpServerResult,
   TestModelResult,
+  UpdateCheckResult,
+  UpdateConfig,
+  UpdateConfigPatch,
   UpdateSessionInput,
   UpdateSkillStateInput,
   UpsertMcpServerInput,
@@ -368,6 +389,37 @@ class CreaOneApiClient {
     });
   }
 
+  /* -------------------- 契约扩展 J：.zip 插件热安装与团队配置包 -------------------- */
+  public installPluginZip(fileName: string, base64Data: string): Promise<InstallPluginZipResult> {
+    return this.request<InstallPluginZipResult>("/extensions/plugins/install", {
+      method: "POST",
+      body: JSON.stringify({ fileName, base64Data })
+    });
+  }
+
+  public reloadPlugins(): Promise<ExtensionsData> {
+    return this.request<ExtensionsData>("/extensions/plugins/reload", {
+      method: "POST"
+    });
+  }
+
+  public deletePlugin(id: string): Promise<{ deleted: boolean }> {
+    return this.request<{ deleted: boolean }>(`/extensions/plugins/${encodeURIComponent(id)}`, {
+      method: "DELETE"
+    });
+  }
+
+  public getTeamBundleConfig(): Promise<TeamBundleConfig> {
+    return this.request<TeamBundleConfig>("/extensions/team-bundle");
+  }
+
+  public syncTeamBundle(input: SyncTeamBundleInput): Promise<TeamBundleSyncResult> {
+    return this.request<TeamBundleSyncResult>("/extensions/team-bundle/sync", {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
   /* -------------------- 接口 12：两级记忆 -------------------- */
   public listMemories(workspaceId?: string): Promise<MemoryItem[]> {
     const qs = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : "";
@@ -438,6 +490,87 @@ class CreaOneApiClient {
     });
   }
 
+  /* -------------------- 接口组 16：结构化办公预览与导出 -------------------- */
+  public exportExcelArtifact(sessionId: string, payload: ExportExcelInput): Promise<ExportArtifactResult> {
+    return this.request<ExportArtifactResult>(`/sessions/${encodeURIComponent(sessionId)}/export/excel`, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  }
+
+  public exportWordArtifact(sessionId: string, payload: ExportWordInput): Promise<ExportArtifactResult> {
+    return this.request<ExportArtifactResult>(`/sessions/${encodeURIComponent(sessionId)}/export/word`, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  }
+
+  /* -------------------- Wave 2：双会话工作浏览器与人工接管 -------------------- */
+  public getBrowserState(sessionId: string): Promise<BrowserSessionState> {
+    return this.request<BrowserSessionState>(`/sessions/${encodeURIComponent(sessionId)}/browser`);
+  }
+
+  public openBrowserUrl(sessionId: string, input: OpenBrowserInput): Promise<BrowserSessionState> {
+    return this.request<BrowserSessionState>(`/sessions/${encodeURIComponent(sessionId)}/browser/open`, {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public observeBrowser(sessionId: string, input?: ObserveBrowserInput): Promise<BrowserSessionState> {
+    return this.request<BrowserSessionState>(`/sessions/${encodeURIComponent(sessionId)}/browser/observe`, {
+      method: "POST",
+      body: JSON.stringify(input ?? {})
+    });
+  }
+
+  public actBrowser(sessionId: string, input: ActBrowserInput): Promise<BrowserSessionState> {
+    return this.request<BrowserSessionState>(`/sessions/${encodeURIComponent(sessionId)}/browser/act`, {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public setBrowserVisibility(sessionId: string, visible: boolean): Promise<BrowserSessionState> {
+    return this.request<BrowserSessionState>(`/sessions/${encodeURIComponent(sessionId)}/browser/visibility`, {
+      method: "POST",
+      body: JSON.stringify({ visible })
+    });
+  }
+
+  public resolveBrowserHandoff(sessionId: string, action: "resume" | "cancel"): Promise<BrowserSessionState> {
+    return this.request<BrowserSessionState>(`/sessions/${encodeURIComponent(sessionId)}/browser/handoff/resolve`, {
+      method: "POST",
+      body: JSON.stringify({ action })
+    });
+  }
+
+  public clearWorkBrowserStorage(): Promise<{ cleared: boolean }> {
+    return this.request<{ cleared: boolean }>("/browser/work/clear", {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+  }
+
+  /* -------------------- Wave 2：轻量检查更新 -------------------- */
+  public getUpdateConfig(): Promise<UpdateConfig> {
+    return this.request<UpdateConfig>("/app/update/config");
+  }
+
+  public saveUpdateConfig(input: UpdateConfigPatch): Promise<UpdateConfig> {
+    return this.request<UpdateConfig>("/app/update/config", {
+      method: "PATCH",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public checkAppUpdate(input?: CheckUpdateInput): Promise<UpdateCheckResult> {
+    return this.request<UpdateCheckResult>("/app/update/check", {
+      method: "POST",
+      body: JSON.stringify(input ?? {})
+    });
+  }
+
   /* -------------------- 接口 7：会话 SSE 实时事件流 -------------------- */
   public subscribeSessionStream(
     sessionId: string,
@@ -458,6 +591,12 @@ class CreaOneApiClient {
       onHeartbeat?: (p: SseHeartbeatPayload) => void;
       onTurnMetrics?: (p: SseTurnMetricsPayload) => void;
       onSessionCompacted?: (p: SseSessionCompactedPayload) => void;
+      onArtifactPreview?: (p: SseArtifactPreviewPayload) => void;
+      onSubagentStarted?: (p: SseSubagentStartedPayload) => void;
+      onSubagentCompleted?: (p: SseSubagentCompletedPayload) => void;
+      onBrowserStateUpdated?: (p: SseBrowserStateUpdatedPayload) => void;
+      onBrowserHandoffRequired?: (p: SseBrowserHandoffRequiredPayload) => void;
+      onBrowserHandoffResolved?: (p: SseBrowserHandoffResolvedPayload) => void;
     }
   ): () => void {
     let closed = false;
@@ -507,6 +646,12 @@ class CreaOneApiClient {
       bind<SseHeartbeatPayload>("heartbeat", handlers.onHeartbeat);
       bind<SseTurnMetricsPayload>("turn_metrics", handlers.onTurnMetrics);
       bind<SseSessionCompactedPayload>("session_compacted", handlers.onSessionCompacted);
+      bind<SseArtifactPreviewPayload>("artifact_preview", handlers.onArtifactPreview);
+      bind<SseSubagentStartedPayload>("subagent_started", handlers.onSubagentStarted);
+      bind<SseSubagentCompletedPayload>("subagent_completed", handlers.onSubagentCompleted);
+      bind<SseBrowserStateUpdatedPayload>("browser_state_updated", handlers.onBrowserStateUpdated);
+      bind<SseBrowserHandoffRequiredPayload>("browser_handoff_required", handlers.onBrowserHandoffRequired);
+      bind<SseBrowserHandoffResolvedPayload>("browser_handoff_resolved", handlers.onBrowserHandoffResolved);
 
       es.onerror = () => {
         es.close();

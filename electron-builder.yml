@@ -1,0 +1,36 @@
+appId: com.creaone.workbench
+productName: CreaOne
+directories:
+  buildResources: build
+  output: build/release
+asar: true
+electronFuses:
+  enableCookieEncryption: true
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+files:
+  - electron/dist/**/*
+  - renderer/dist/**/*
+  - assets/builtin/**/*
+  - assets/builtin/plugins/.keep
+asarUnpack:
+  - assets/builtin/**/*
+  - node_modules/unpdf/**/*
+win:
+  target:
+    - nsis
+  icon: build/icon.ico
+  artifactName: ${productName}-${version}-win-x64.${ext}
+mac:
+  target:
+    - dmg
+  icon: build/icon.png
+  category: public.app-category.productivity
+  identity: "-"
+  hardenedRuntime: false
+  notarize: false
+  artifactName: ${productName}-${version}-mac-universal.${ext}
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

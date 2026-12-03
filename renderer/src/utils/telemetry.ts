@@ -23,28 +23,17 @@ export function buildModelOptionKey(providerId: string, modelId: string): string
   return `${providerId}::${modelId}`;
 }
 
-/** 根据模型 ID 或显式值推断上下文窗口上限（对齐后端 resolveContextWindow 规则） */
+/** 根据模型 ID 或显式值推断上下文窗口上限（与后端 src/runtime/models.ts 规则逐项对齐） */
 export function resolveModelContextWindow(modelId: string, explicitWindow?: number): number {
-  if (typeof explicitWindow === "number" && Number.isFinite(explicitWindow) && explicitWindow > 0) {
-    return Math.round(explicitWindow);
+  if (typeof explicitWindow === "number" && Number.isSafeInteger(explicitWindow) && explicitWindow > 0) {
+    return explicitWindow;
   }
   const normalized = modelId.trim().toLowerCase();
-  if (!normalized) return 128000;
-  if (normalized.includes("gemini-1.5") || normalized.includes("gemini-2")) return 1000000;
-  if (normalized.includes("claude-")) return 200000;
-  if (
-    normalized.includes("mimo-") ||
-    normalized.includes("glm-5") ||
-    normalized.includes("glm-4-long") ||
-    normalized.startsWith("auto/") ||
-    normalized.startsWith("group/")
-  ) {
-    return 256000;
-  }
-  if (normalized.includes("deepseek-") || normalized.includes("gpt-4o")) return 128000;
-  if (normalized.includes("moonshot-v1-32k") || normalized.includes("32k")) return 32000;
-  if (normalized.includes("moonshot-v1-128k") || normalized.includes("128k")) return 128000;
-  return 128000;
+  if (!normalized) return 128_000;
+  if (/^group\//u.test(normalized)) return 1_000_000;
+  if (/^(mimo-|glm-5|auto\/)/u.test(normalized)) return 256_000;
+  if (/^claude-/u.test(normalized)) return 200_000;
+  return 128_000;
 }
 
 /** 将上下文窗口数值格式化为简短标签（例如 128K、200K、1M） */
@@ -95,8 +84,10 @@ export function isMagpieModelProvider(provider: Pick<ModelProvider, "id" | "base
 export function resolveModelOptionMeta(
   provider: ModelProvider,
   modelId: string,
-  magpieMap: Map<string, MagpieModelItem>
+  magpieMap: Map<string, MagpieModelItem>,
+  discoveredWindowMap?: Record<string, number>
 ): ModelOptionMeta {
+  const key = buildModelOptionKey(provider.id, modelId);
   const isMagpie = isMagpieModelProvider(provider);
   const magpieInfo = isMagpie ? magpieMap.get(modelId) : undefined;
   const isRoutingGroup =
@@ -123,10 +114,14 @@ export function resolveModelOptionMeta(
     triggerLabel = `${displayName} · routing group`;
   }
 
-  const contextWindow = resolveModelContextWindow(modelId, magpieInfo?.contextWindow);
+  const explicitWindow =
+    magpieInfo?.contextWindow ??
+    discoveredWindowMap?.[key] ??
+    discoveredWindowMap?.[modelId];
+  const contextWindow = resolveModelContextWindow(modelId, explicitWindow);
 
   return {
-    key: buildModelOptionKey(provider.id, modelId),
+    key,
     providerId: provider.id,
     providerName: provider.name,
     modelId,

@@ -90,16 +90,19 @@ function renderInlineCodeText(text: string): React.ReactNode {
   });
 }
 
-/** 会话压缩摘要分割卡片组件 */
+/** 会话压缩摘要分割卡片组件（区分自动换窗摘要与手动 /compact 压缩） */
 const CompactedSummaryCard: React.FC<{ entry: ChatEntry }> = ({ entry }) => {
   const [expanded, setExpanded] = useState(false);
+  const isAuto = Boolean(entry.compactAuto);
 
   return (
     <div className="msg-row anim-in">
-      <div className="compact-divider">
+      <div className={`compact-divider ${isAuto ? "auto" : ""}`}>
         <div className="compact-divider-head">
           <div className="compact-divider-title">
-            <span className="compact-badge">🗜 上下文已压缩</span>
+            <span className={`compact-badge ${isAuto ? "auto" : ""}`}>
+              {isAuto ? "⚡ 自动换窗摘要（≥75% 触发）" : "🗜 手动 /compact 压缩"}
+            </span>
             <span className="compact-meta">
               {typeof entry.compactedCount === "number"
                 ? `已浓缩 ${entry.compactedCount} 条早期消息`
@@ -141,8 +144,12 @@ const AssistantMessageCard: React.FC<{
   const [reasoningOpen, setReasoningOpen] = useState(false);
   const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
 
-  const runningCount = entry.toolCalls.filter((t) => t.status === "running").length;
-  const doneCount = entry.toolCalls.filter((t) => t.status !== "running").length;
+  const subagents = entry.subagents ?? [];
+  const runningToolCount = entry.toolCalls.filter((t) => t.status === "running").length;
+  const runningSubCount = subagents.filter((s) => s.status === "running").length;
+  const runningCount = runningToolCount + runningSubCount;
+  const doneCount =
+    entry.toolCalls.length - runningToolCount + (subagents.length - runningSubCount);
 
   return (
     <div className="msg-row anim-in">
@@ -170,8 +177,8 @@ const AssistantMessageCard: React.FC<{
           </div>
         )}
 
-        {/* 工具调用轨迹折叠卡 */}
-        {entry.toolCalls.length > 0 && (
+        {/* 工具与 Subagent 调度轨迹折叠卡 */}
+        {(entry.toolCalls.length > 0 || subagents.length > 0) && (
           <div className="trace-card">
             <button
               type="button"
@@ -180,14 +187,45 @@ const AssistantMessageCard: React.FC<{
             >
               <span>
                 {runningCount > 0
-                  ? `⏳ 正在执行工具调用（已完成 ${doneCount} 步，进行中 ${runningCount} 步）`
-                  : `✓ 已完成 ${doneCount} 步工具调用`}
+                  ? `⏳ 正在执行工具与子代理调用（已完成 ${doneCount} 步，进行中 ${runningCount} 步）`
+                  : `✓ 已完成 ${doneCount} 步调用`}
+                {subagents.length > 0 ? ` · 含 ${subagents.length} 个 Subagent` : ""}
               </span>
               <span style={{ fontFamily: "var(--font-mono)" }}>{traceOpen ? "收起 ▾" : "展开 ▸"}</span>
             </button>
             {traceOpen && (
               <div className="trace-body">
+                {subagents.map((sub) => {
+                  const statusClass =
+                    sub.status === "running"
+                      ? "badge running"
+                      : sub.status === "error"
+                        ? "badge fail"
+                        : "badge";
+                  const statusLabel =
+                    sub.status === "running" ? "并发调研中" : sub.status === "error" ? "异常" : "已完成";
+                  return (
+                    <div key={sub.subagentId} className={`subagent-trace-item ${sub.status}`}>
+                      <div className="trace-step">
+                        <span className="badge sub">Subagent</span>
+                        <span className={statusClass}>{statusLabel}</span>
+                        <strong style={{ color: "var(--text-primary)" }}>{sub.role}</strong>
+                        {typeof sub.durationMs === "number" && (
+                          <span className="time">{sub.durationMs}ms</span>
+                        )}
+                      </div>
+                      {sub.task && (
+                        <div className="subagent-task-line">任务：{sub.task}</div>
+                      )}
+                      {sub.summary && (
+                        <div className="subagent-summary-line">结论：{sub.summary}</div>
+                      )}
+                    </div>
+                  );
+                })}
+
                 {entry.toolCalls.map((tool) => {
+                  const isSubagentTool = tool.toolName === "spawn_subagent";
                   const badgeClass =
                     tool.status === "running"
                       ? "badge running"
@@ -197,9 +235,13 @@ const AssistantMessageCard: React.FC<{
                   const statusLabel =
                     tool.status === "running" ? "执行中" : tool.status === "error" ? "失败" : tool.riskLevel;
                   return (
-                    <div key={tool.callId} className="trace-step-wrap">
+                    <div
+                      key={tool.callId}
+                      className={`trace-step-wrap ${isSubagentTool ? "subagent-tool-row" : ""}`}
+                    >
                       <div className="trace-step">
                         <span className={badgeClass}>{statusLabel}</span>
+                        {isSubagentTool && <span className="badge sub">Subagent</span>}
                         {tool.toolName.startsWith("mcp__") && (
                           <span className="source-tag local" style={{ fontSize: 10 }}>
                             MCP
@@ -347,6 +389,7 @@ export const ChatStage: React.FC = () => {
     plugins,
     skills,
     models,
+    discoveredContextWindows,
     magpieStatus,
     selectedModelKey,
     setSelectedModelKey,
@@ -424,7 +467,7 @@ export const ChatStage: React.FC = () => {
     [enabledSkills, selectedSkillId]
   );
 
-  /** 聚合所有可用模型元数据（含 Magpie 路由组与上下文窗口） */
+  /** 聚合所有可用模型元数据（含 Magpie 路由组与发现结果上下文窗口） */
   const modelOptions = useMemo<ModelOptionMeta[]>(() => {
     const magpieMap = new Map(
       (magpieStatus?.models ?? []).map((item) => [item.id, item])
@@ -432,11 +475,11 @@ export const ChatStage: React.FC = () => {
     const items: ModelOptionMeta[] = [];
     for (const provider of models) {
       for (const m of provider.models) {
-        items.push(resolveModelOptionMeta(provider, m, magpieMap));
+        items.push(resolveModelOptionMeta(provider, m, magpieMap, discoveredContextWindows));
       }
     }
     return items;
-  }, [models, magpieStatus]);
+  }, [models, magpieStatus, discoveredContextWindows]);
 
   const selectedModelMeta = useMemo(
     () => modelOptions.find((m) => m.key === selectedModelKey) ?? modelOptions[0] ?? null,

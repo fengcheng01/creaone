@@ -21,12 +21,18 @@ import {
 import {
   SCENE_META,
   createEmptySessionStats,
+  type ActBrowserInput,
   type ApprovalDecision,
+  type BrowserMode,
+  type BrowserSessionState,
   type ChatEntry,
   type CreateMemoryInput,
   type CreateWorkspaceInput,
   type DiscoverModelsInput,
   type DiscoverModelsResult,
+  type ExportArtifactResult,
+  type ExportExcelInput,
+  type ExportWordInput,
   type ExtensionPlugin,
   type ExtensionSkill,
   type FileSnapshot,
@@ -35,6 +41,9 @@ import {
   type McpServer,
   type MemoryItem,
   type ModelProvider,
+  type ReviewChecklistItem,
+  type ReviewChecklistPayload,
+  type ReviewItemLevel,
   type RightTabType,
   type RuntimeConfig,
   type ScanSkillsResult,
@@ -45,15 +54,131 @@ import {
   type SessionStats,
   type SettingsTabType,
   type SyncMagpieInput,
+  type SyncTeamBundleInput,
+  type TablePreviewPayload,
+  type TeamBundleConfig,
+  type TeamBundleSyncResult,
   type TestMcpServerResult,
   type ToastMessage,
+  type UpdateCheckResult,
+  type UpdateConfig,
+  type UpdateConfigPatch,
   type UpsertMcpServerInput,
   type UpsertModelProviderInput,
   type UpsertSkillInput,
   type Workspace
 } from "../types/contract";
+import {
+  mergeBrowserStateOnHandoffRequired,
+  mergeBrowserStateOnHandoffResolved,
+  normalizeBrowserUrl,
+  normalizeUpdateFeedPatch
+} from "../utils/browserUpdate";
 import { refreshSkillsAfterScan } from "../utils/skills";
 import { resolveModelContextWindow } from "../utils/telemetry";
+
+const DISCOVERED_CTX_STORAGE_KEY = "creaone.discoveredContextWindows";
+
+/** 读取已缓存的模型发现上下文窗口映射 */
+function loadSavedDiscoveredContextWindows(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(DISCOVERED_CTX_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const clean: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+        clean[k] = Math.round(v);
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+/** 规范化评审条目级别 */
+function normalizeReviewLevel(raw: unknown): ReviewItemLevel {
+  if (raw === "高危" || raw === "中危" || raw === "边界" || raw === "测试") {
+    return raw;
+  }
+  return "边界";
+}
+
+/** 规范化评审清单载荷，确保每条具有唯一 id 与合法 level */
+function normalizeReviewChecklistPayload(raw: Record<string, unknown>, fallbackPrefix: string): ReviewChecklistPayload {
+  const rawItems = Array.isArray(raw.items) ? raw.items : [];
+  const items: ReviewChecklistItem[] = rawItems.map((item, idx) => {
+    const obj = (typeof item === "object" && item !== null ? item : {}) as Record<string, unknown>;
+    return {
+      id: typeof obj.id === "string" && obj.id ? obj.id : `${fallbackPrefix}-${idx}`,
+      level: normalizeReviewLevel(obj.level),
+      text: typeof obj.text === "string" ? obj.text : String(obj.text ?? ""),
+      done: Boolean(obj.done)
+    };
+  });
+  return {
+    kind: "review",
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "需求评审清单",
+    summary: typeof raw.summary === "string" ? raw.summary : "",
+    items
+  };
+}
+
+/** 规范化表格预览载荷 */
+function normalizeTablePreviewPayload(raw: Record<string, unknown>): TablePreviewPayload {
+  const columns = Array.isArray(raw.columns)
+    ? raw.columns.filter((c): c is string => typeof c === "string")
+    : [];
+  const rows = Array.isArray(raw.rows)
+    ? raw.rows.filter((r): r is Record<string, string | number | boolean | null> => typeof r === "object" && r !== null)
+    : [];
+  const rawChart = typeof raw.chart === "object" && raw.chart !== null ? (raw.chart as Record<string, unknown>) : null;
+  const chart =
+    rawChart && typeof rawChart.labelKey === "string" && typeof rawChart.valueKey === "string"
+      ? {
+          type: rawChart.type === "line" ? ("line" as const) : ("bar" as const),
+          labelKey: rawChart.labelKey,
+          valueKey: rawChart.valueKey,
+          unit: typeof rawChart.unit === "string" ? rawChart.unit : undefined
+        }
+      : undefined;
+
+  return {
+    kind: "table",
+    title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "数据表格预览",
+    columns,
+    rows,
+    chart
+  };
+}
+
+/** 从持久化会话历史事件中还原右侧表格预览与需求评审清单 */
+function extractArtifactPreviewsFromEvents(events: SessionEventRecord[]): {
+  tables: TablePreviewPayload[];
+  reviews: ReviewChecklistPayload[];
+} {
+  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+  const tables: TablePreviewPayload[] = [];
+  const reviews: ReviewChecklistPayload[] = [];
+
+  for (const ev of sorted) {
+    if (ev.type !== "artifact_preview") continue;
+    const p = ev.payload ?? {};
+    const inner =
+      typeof p.payload === "object" && p.payload !== null
+        ? (p.payload as Record<string, unknown>)
+        : (p as Record<string, unknown>);
+    const kind = p.kind === "table" || p.kind === "review" ? p.kind : inner.kind;
+    if (kind === "table") {
+      tables.push(normalizeTablePreviewPayload(inner));
+    } else if (kind === "review") {
+      reviews.push(normalizeReviewChecklistPayload(inner, `rev-${ev.id}`));
+    }
+  }
+
+  return { tables, reviews };
+}
 
 /** 归并历史事件记录为聊天消息流条目 */
 function projectEventsToChatEntries(events: SessionEventRecord[]): ChatEntry[] {
@@ -76,6 +201,7 @@ function projectEventsToChatEntries(events: SessionEventRecord[]): ChatEntry[] {
       turnId,
       content: "",
       toolCalls: [],
+      subagents: [],
       approvals: [],
       createdAt
     };
@@ -187,6 +313,46 @@ function projectEventsToChatEntries(events: SessionEventRecord[]): ChatEntry[] {
       continue;
     }
 
+    if (ev.type === "subagent_started") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const subagentId = typeof p.subagentId === "string" ? p.subagentId : ev.id;
+      const list = entry.subagents ?? (entry.subagents = []);
+      if (!list.some((s) => s.subagentId === subagentId)) {
+        list.push({
+          subagentId,
+          role: typeof p.role === "string" ? p.role : "只读子代理",
+          task: typeof p.task === "string" ? p.task : "",
+          status: "running"
+        });
+      }
+      continue;
+    }
+
+    if (ev.type === "subagent_completed") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const subagentId = typeof p.subagentId === "string" ? p.subagentId : "";
+      const ok = Boolean(p.ok);
+      const list = entry.subagents ?? (entry.subagents = []);
+      const target = list.find((s) => s.subagentId === subagentId);
+      if (target) {
+        target.status = ok ? "done" : "error";
+        target.ok = ok;
+        target.summary = typeof p.summary === "string" ? p.summary : "";
+        target.durationMs = typeof p.durationMs === "number" ? p.durationMs : undefined;
+      } else {
+        list.push({
+          subagentId: subagentId || ev.id,
+          role: typeof p.role === "string" ? p.role : "只读子代理",
+          task: "",
+          status: ok ? "done" : "error",
+          ok,
+          summary: typeof p.summary === "string" ? p.summary : "",
+          durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined
+        });
+      }
+      continue;
+    }
+
     if (ev.type === "approval_required") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt);
       const approvalId = typeof p.approvalId === "string" ? p.approvalId : ev.id;
@@ -253,6 +419,7 @@ function projectEventsToChatEntries(events: SessionEventRecord[]): ChatEntry[] {
         compactedBeforeSeq,
         compactedCount,
         contextTokensAfter,
+        compactAuto: Boolean(p.auto),
         toolCalls: [],
         approvals: [],
         createdAt: ev.createdAt
@@ -349,14 +516,21 @@ export interface WorkbenchContextValue {
   cacheDirty: boolean;
   refreshContextCache: () => Promise<void>;
 
-  // 右侧快照与撤销
+  // 右侧快照、表格预览、评审清单与导出
   snapshots: FileSnapshot[];
   refreshSnapshots: () => Promise<void>;
   revertSingleSnapshot: (snapshotId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
   revertTurnSnapshots: (turnId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
+  tablePreviews: TablePreviewPayload[];
+  reviewChecklists: ReviewChecklistPayload[];
+  toggleReviewItem: (checklistIndex: number, itemId: string) => void;
+  addReviewItem: (checklistIndex: number, level: ReviewItemLevel, text: string) => void;
+  exportExcelArtifact: (payload: ExportExcelInput) => Promise<ExportArtifactResult | null>;
+  exportWordArtifact: (payload: ExportWordInput) => Promise<ExportArtifactResult | null>;
 
-  // 模型、Magpie 路由、MCP、插件/Skill、两级记忆
+  // 模型、Magpie 路由、MCP、插件/Skill、团队配置包、两级记忆
   models: ModelProvider[];
+  discoveredContextWindows: Record<string, number>;
   selectedModelKey: string;
   setSelectedModelKey: (key: string) => void;
   upsertModel: (input: UpsertModelProviderInput) => Promise<boolean>;
@@ -374,6 +548,12 @@ export interface WorkbenchContextValue {
   plugins: ExtensionPlugin[];
   skills: ExtensionSkill[];
   togglePlugin: (id: string, enabled: boolean) => Promise<void>;
+  installPluginZip: (fileName: string, base64Data: string) => Promise<boolean>;
+  reloadPlugins: () => Promise<void>;
+  deletePlugin: (id: string) => Promise<void>;
+  teamBundleConfig: TeamBundleConfig | null;
+  refreshTeamBundleConfig: () => Promise<void>;
+  syncTeamBundle: (input: SyncTeamBundleInput) => Promise<TeamBundleSyncResult | null>;
   upsertSkill: (input: UpsertSkillInput) => Promise<boolean>;
   scanSkills: (workspaceId?: string) => Promise<ScanSkillsResult | null>;
   toggleSkill: (id: string, enabled: boolean) => Promise<void>;
@@ -381,6 +561,29 @@ export interface WorkbenchContextValue {
   memories: MemoryItem[];
   createMemory: (input: CreateMemoryInput) => Promise<boolean>;
   deleteMemory: (id: string) => Promise<void>;
+
+  // 宿主平台信息与工作浏览器状态（Wave 2）
+  platformInfo: { platform: "win32" | "darwin" | "linux"; version: string } | null;
+  browserState: BrowserSessionState | null;
+  browserBusy: boolean;
+  refreshBrowserState: () => Promise<BrowserSessionState | null>;
+  openBrowserUrl: (url: string, mode?: BrowserMode) => Promise<BrowserSessionState | null>;
+  observeBrowser: (mode?: BrowserMode) => Promise<BrowserSessionState | null>;
+  actBrowser: (input: ActBrowserInput) => Promise<BrowserSessionState | null>;
+  toggleBrowserVisibility: (visible?: boolean) => Promise<BrowserSessionState | null>;
+  resolveBrowserHandoff: (action: "resume" | "cancel") => Promise<BrowserSessionState | null>;
+  clearWorkBrowserStorage: () => Promise<boolean>;
+
+  // 轻量检查更新状态与配置（Wave 2）
+  updateConfig: UpdateConfig | null;
+  updateCheckResult: UpdateCheckResult | null;
+  updateBannerDismissed: boolean;
+  checkingUpdate: boolean;
+  savingUpdateConfig: boolean;
+  updateError: string | null;
+  dismissUpdateBanner: () => void;
+  saveUpdateConfig: (patch: UpdateConfigPatch) => Promise<UpdateConfig | null>;
+  checkAppUpdate: (options?: { feedUrl?: string; silent?: boolean }) => Promise<UpdateCheckResult | null>;
 
   // Toast 通知
   toasts: ToastMessage[];
@@ -440,14 +643,34 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [cacheDirty, setCacheDirty] = useState(false);
 
   const [snapshots, setSnapshots] = useState<FileSnapshot[]>([]);
+  const [tablePreviews, setTablePreviews] = useState<TablePreviewPayload[]>([]);
+  const [reviewChecklists, setReviewChecklists] = useState<ReviewChecklistPayload[]>([]);
   const [models, setModels] = useState<ModelProvider[]>([]);
+  const [discoveredContextWindows, setDiscoveredContextWindows] = useState<Record<string, number>>(
+    () => loadSavedDiscoveredContextWindows()
+  );
   const [selectedModelKey, setSelectedModelKey] = useState<string>("");
   const [magpieStatus, setMagpieStatus] = useState<MagpieStatusData | null>(null);
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [plugins, setPlugins] = useState<ExtensionPlugin[]>([]);
   const [skills, setSkills] = useState<ExtensionSkill[]>([]);
+  const [teamBundleConfig, setTeamBundleConfig] = useState<TeamBundleConfig | null>(null);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
+  const [platformInfo, setPlatformInfo] = useState<{
+    platform: "win32" | "darwin" | "linux";
+    version: string;
+  } | null>(null);
+  const [browserState, setBrowserState] = useState<BrowserSessionState | null>(null);
+  const [browserBusy, setBrowserBusy] = useState(false);
+  const [updateConfig, setUpdateConfig] = useState<UpdateConfig | null>(null);
+  const [updateCheckResult, setUpdateCheckResult] = useState<UpdateCheckResult | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [savingUpdateConfig, setSavingUpdateConfig] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const startupUpdateCheckedRef = useRef(false);
 
   const searchMountedRef = useRef(false);
   const searchQueryRef = useRef(searchQuery);
@@ -483,7 +706,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [osStyle]);
 
   useEffect(() => {
-    void detectInitialOsStyle().then(setOsStyle);
+    if (window.creaoneHost?.getPlatformInfo) {
+      void window.creaoneHost
+        .getPlatformInfo()
+        .then((info) => {
+          setPlatformInfo(info);
+          setOsStyle(info.platform === "darwin" ? "mac" : "win");
+        })
+        .catch(() => {
+          void detectInitialOsStyle().then(setOsStyle);
+        });
+    } else {
+      void detectInitialOsStyle().then(setOsStyle);
+    }
   }, []);
 
   const toggleTheme = useCallback(() => {
@@ -507,14 +742,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setSettingsOpen(false);
   }, []);
 
-  /** 拉取模型、扩展、MCP、Magpie 与记忆等全局配置 */
+  /** 拉取模型、扩展、MCP、Magpie、团队配置包、记忆与更新配置 */
   const loadGlobalConfigs = useCallback(async (workspaceId?: string | null) => {
-    const [modelList, extData, memoryList, mcpList, magpieData] = await Promise.all([
+    const [modelList, extData, memoryList, mcpList, magpieData, bundleCfg, updateCfg] = await Promise.all([
       apiClient.listModels().catch(() => [] as ModelProvider[]),
       apiClient.listExtensions().catch(() => ({ plugins: [], skills: [] })),
       apiClient.listMemories(workspaceId ?? undefined).catch(() => [] as MemoryItem[]),
       apiClient.listMcpServers().catch(() => [] as McpServer[]),
-      apiClient.getMagpieStatus().catch(() => null)
+      apiClient.getMagpieStatus().catch(() => null),
+      apiClient.getTeamBundleConfig().catch(() => null),
+      apiClient.getUpdateConfig().catch(() => null)
     ]);
 
     setModels(modelList);
@@ -524,6 +761,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setMcpServers(mcpList);
     if (magpieData) {
       setMagpieStatus(magpieData);
+    }
+    if (bundleCfg) {
+      setTeamBundleConfig(bundleCfg);
+    }
+    if (updateCfg) {
+      setUpdateConfig(updateCfg);
     }
 
     setSelectedModelKey((prev) => {
@@ -553,16 +796,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
   }, []);
 
-  /** 加载指定会话的历史事件与代码快照 */
+  /** 加载指定会话的历史事件、代码快照与工作浏览器状态 */
   const loadSessionDetail = useCallback(async (sessionId: string) => {
     setLoadingSessionData(true);
     try {
-      const [events, snaps] = await Promise.all([
+      const [events, snaps, bState] = await Promise.all([
         apiClient.listSessionEvents(sessionId),
-        apiClient.listSnapshots(sessionId)
+        apiClient.listSnapshots(sessionId),
+        apiClient.getBrowserState(sessionId).catch(() => null)
       ]);
       if (activeSessionIdRef.current !== sessionId) return;
       const entries = projectEventsToChatEntries(events);
+      const previews = extractArtifactPreviewsFromEvents(events);
       const targetSession = sessionsRef.current.find((s) => s.id === sessionId);
       // 若会话已压缩但历史事件流未记录 session_compacted 事件，兜底补一条摘要条幅
       if (
@@ -589,6 +834,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       setChatEntries(entries);
       setSnapshots(snaps);
+      setTablePreviews(previews.tables);
+      setReviewChecklists(previews.reviews);
+      setBrowserState(bState);
       const runningEntry = entries.find((e) => e.isStreaming && e.turnId);
       setStreamingTurnId(runningEntry?.turnId ?? null);
     } catch (err) {
@@ -644,6 +892,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           setRightTab(SCENE_META[defaultScene].defaultRightTab);
           setChatEntries([]);
           setSnapshots([]);
+          setTablePreviews([]);
+          setReviewChecklists([]);
+          setBrowserState(null);
         }
 
         await loadGlobalConfigs(targetWorkspaceId);
@@ -745,6 +996,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               modelId: p.modelId,
               scene: p.scene,
               toolCalls: [],
+              subagents: [],
               approvals: [],
               isStreaming: true
             }
@@ -764,6 +1016,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 turnId: p.turnId,
                 content: p.delta,
                 toolCalls: [],
+                subagents: [],
                 approvals: [],
                 isStreaming: true
               }
@@ -962,6 +1215,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 content: p.summaryText,
                 compactedBeforeSeq: p.compactedBeforeSeq,
                 contextTokensAfter: p.stats.lastContextTokens,
+                compactAuto: Boolean(p.auto),
                 toolCalls: [],
                 approvals: [],
                 createdAt: new Date().toISOString()
@@ -970,8 +1224,100 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           });
         }
       },
+      onArtifactPreview: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        if (p.kind === "table") {
+          const normalized = normalizeTablePreviewPayload(p.payload as unknown as Record<string, unknown>);
+          setTablePreviews((prev) => [...prev, normalized]);
+          setRightTab("table");
+          pushToast(`已生成表格预览「${normalized.title}」`);
+        } else if (p.kind === "review") {
+          const normalized = normalizeReviewChecklistPayload(
+            p.payload as unknown as Record<string, unknown>,
+            `rev-sse-${Date.now()}`
+          );
+          setReviewChecklists((prev) => [...prev, normalized]);
+          setRightTab("review");
+          pushToast(`已生成评审清单「${normalized.title}」`);
+        }
+      },
+      onSubagentStarted: (p) => {
+        setChatEntries((prev) => {
+          const exists = prev.some((e) => e.turnId === p.turnId && e.role === "assistant");
+          const item = {
+            subagentId: p.subagentId,
+            role: p.role,
+            task: p.task,
+            status: "running" as const
+          };
+          if (!exists) {
+            return [
+              ...prev,
+              {
+                id: `turn-${p.turnId}`,
+                role: "assistant",
+                turnId: p.turnId,
+                content: "",
+                toolCalls: [],
+                subagents: [item],
+                approvals: [],
+                isStreaming: true
+              }
+            ];
+          }
+          return prev.map((e) => {
+            if (e.turnId !== p.turnId || e.role !== "assistant") return e;
+            const current = e.subagents ?? [];
+            if (current.some((s) => s.subagentId === p.subagentId)) return e;
+            return { ...e, subagents: [...current, item] };
+          });
+        });
+      },
+      onSubagentCompleted: (p) => {
+        setChatEntries((prev) =>
+          prev.map((e) => {
+            if (e.turnId !== p.turnId || e.role !== "assistant") return e;
+            const current = e.subagents ?? [];
+            const found = current.some((s) => s.subagentId === p.subagentId);
+            const nextSubs = found
+              ? current.map((s) =>
+                  s.subagentId === p.subagentId
+                    ? {
+                        ...s,
+                        status: p.ok ? ("done" as const) : ("error" as const),
+                        ok: p.ok,
+                        summary: p.summary,
+                        durationMs: p.durationMs
+                      }
+                    : s
+                )
+              : [
+                  ...current,
+                  {
+                    subagentId: p.subagentId,
+                    role: p.role,
+                    task: "",
+                    status: p.ok ? ("done" as const) : ("error" as const),
+                    ok: p.ok,
+                    summary: p.summary,
+                    durationMs: p.durationMs
+                  }
+                ];
+            return { ...e, subagents: nextSubs };
+          })
+        );
+      },
       onTurnCompleted: (p) => {
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
+        if (p.stats) {
+          if (p.stats.tokensPerSec > 0) {
+            streamHasServerMetricsRef.current = true;
+          }
+          setSessionStatsMap((prev) => ({
+            ...prev,
+            [p.sessionId]: p.stats!
+          }));
+        }
         setChatEntries((prev) =>
           prev.map((e) =>
             e.turnId === p.turnId && e.role === "assistant"
@@ -1004,6 +1350,34 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           )
         );
         pushToast(p.message, "error");
+      },
+      onBrowserStateUpdated: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        const { turnId: _ignoredTurnId, ...cleanState } = p;
+        setBrowserState(cleanState);
+      },
+      onBrowserHandoffRequired: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setBrowserState((prev) => mergeBrowserStateOnHandoffRequired(prev, p));
+        setRightCollapsed(false);
+        setRightTab("browser");
+        pushToast(
+          `工作浏览器需要人工接管：${p.reason || "请完成登录后点击“交还给 Agent”"}`,
+          "info"
+        );
+      },
+      onBrowserHandoffResolved: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setBrowserState((prev) => mergeBrowserStateOnHandoffResolved(prev, p));
+        pushToast(p.action === "resume" ? "已将工作浏览器交还给 Agent 继续执行" : "已取消本次人工接管");
+        void apiClient
+          .getBrowserState(p.sessionId)
+          .then((latest) => {
+            if (activeSessionIdRef.current === p.sessionId) {
+              setBrowserState(latest);
+            }
+          })
+          .catch(() => {});
       }
     });
 
@@ -1011,6 +1385,32 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       unsubscribe();
     };
   }, [activeSessionId, runtimeStatus, loadSessionDetail, pushToast, bumpLocalStreamRate, mergeSessionsStats]);
+
+  /** 应用启动并连接 Runtime 后按配置异步静默检查一次更新（失败静默不弹窗） */
+  useEffect(() => {
+    if (runtimeStatus !== "online" || !updateConfig || startupUpdateCheckedRef.current) return;
+    startupUpdateCheckedRef.current = true;
+    if (!updateConfig.autoCheckOnStartup) return;
+
+    let cancelled = false;
+    void apiClient
+      .checkAppUpdate()
+      .then((res) => {
+        if (cancelled) return;
+        setUpdateCheckResult(res);
+        setUpdateError(null);
+        if (res.hasUpdate) {
+          setUpdateBannerDismissed(false);
+        }
+      })
+      .catch(() => {
+        // 启动静默检查失败时不弹窗、不打扰用户
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [runtimeStatus, updateConfig]);
 
   /** 刷新会话记忆列表 */
   useEffect(() => {
@@ -1031,13 +1431,17 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [sessions, activeSessionId]
   );
 
-  /** 当前选中模型的上下文窗口上限 */
+  /** 当前选中模型的上下文窗口上限（融合 Magpie 元数据与模型发现结果） */
   const currentModelContextWindow = useMemo(() => {
     const parsed = parseModelKey(selectedModelKey);
     if (!parsed) return 128000;
     const magpieInfo = magpieStatus?.models.find((m) => m.id === parsed.modelId);
-    return resolveModelContextWindow(parsed.modelId, magpieInfo?.contextWindow);
-  }, [selectedModelKey, magpieStatus]);
+    const explicitWindow =
+      magpieInfo?.contextWindow ??
+      discoveredContextWindows[selectedModelKey] ??
+      discoveredContextWindows[parsed.modelId];
+    return resolveModelContextWindow(parsed.modelId, explicitWindow);
+  }, [selectedModelKey, magpieStatus, discoveredContextWindows]);
 
   /** 当前活跃会话的实时遥测统计 */
   const sessionStats = useMemo<SessionStats>(() => {
@@ -1092,6 +1496,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setRightTab(SCENE_META[nextScene].defaultRightTab);
         setChatEntries([]);
         setSnapshots([]);
+        setTablePreviews([]);
+        setReviewChecklists([]);
+        setBrowserState(null);
       }
     },
     [workspaces, sessions, selectSession]
@@ -1110,6 +1517,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setRightTab(SCENE_META[nextScene].defaultRightTab);
         setChatEntries([]);
         setSnapshots([]);
+        setTablePreviews([]);
+        setReviewChecklists([]);
+        setBrowserState(null);
         pushToast(`已创建${created.kind === "coding" ? "项目" : "个人"}空间「${created.name}」`);
         return created;
       } catch (err) {
@@ -1143,6 +1553,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             } else {
               setChatEntries([]);
               setSnapshots([]);
+              setTablePreviews([]);
+              setReviewChecklists([]);
+              setBrowserState(null);
             }
           }
           return rest;
@@ -1179,6 +1592,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setCollapsedSpaces((prev) => ({ ...prev, [created.workspaceId]: false }));
         setChatEntries([]);
         setSnapshots([]);
+        setTablePreviews([]);
+        setReviewChecklists([]);
+        setBrowserState(null);
         setStreamingTurnId(null);
         setCacheDirty(false);
         setSessionStatsMap((prev) => ({
@@ -1211,6 +1627,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             } else {
               setChatEntries([]);
               setSnapshots([]);
+              setTablePreviews([]);
+              setReviewChecklists([]);
+              setBrowserState(null);
             }
           }
           return rest;
@@ -1536,6 +1955,93 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeSessionId, pushToast, refreshSnapshots]
   );
 
+  /** 切换评审清单条目勾选状态 */
+  const toggleReviewItem = useCallback((checklistIndex: number, itemId: string) => {
+    setReviewChecklists((prev) =>
+      prev.map((list, idx) =>
+        idx !== checklistIndex
+          ? list
+          : {
+              ...list,
+              items: list.items.map((item) =>
+                item.id === itemId ? { ...item, done: !item.done } : item
+              )
+            }
+      )
+    );
+  }, []);
+
+  /** 手动向评审清单追加复核条目（无现有清单时自动初始化一份） */
+  const addReviewItem = useCallback(
+    (checklistIndex: number, level: ReviewItemLevel, text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const newItem: ReviewChecklistItem = {
+        id: `chk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        level,
+        text: trimmed,
+        done: false
+      };
+      setReviewChecklists((prev) => {
+        if (prev.length === 0) {
+          return [
+            {
+              kind: "review",
+              title: activeSession?.title ? `${activeSession.title} · 评审复核清单` : "需求评审复核清单",
+              summary: "人工与 Agent 协同复核清单",
+              items: [newItem]
+            }
+          ];
+        }
+        return prev.map((list, idx) =>
+          idx === checklistIndex ? { ...list, items: [...list.items, newItem] } : list
+        );
+      });
+      pushToast("已追加复核检查项");
+    },
+    [activeSession?.title, pushToast]
+  );
+
+  /** 导出当前表格为格式化 Excel (.xlsx) */
+  const exportExcelArtifact = useCallback(
+    async (payload: ExportExcelInput): Promise<ExportArtifactResult | null> => {
+      if (!activeSessionId) {
+        pushToast("请先选择或发起一个会话再导出表格", "error");
+        return null;
+      }
+      try {
+        const res = await apiClient.exportExcelArtifact(activeSessionId, payload);
+        pushToast(`已导出 Excel：${res.filePath}`);
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "导出 Excel 失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [activeSessionId, pushToast]
+  );
+
+  /** 导出当前评审清单为 Word (.docx) */
+  const exportWordArtifact = useCallback(
+    async (payload: ExportWordInput): Promise<ExportArtifactResult | null> => {
+      if (!activeSessionId) {
+        pushToast("请先选择或发起一个会话再导出文档", "error");
+        return null;
+      }
+      try {
+        const res = await apiClient.exportWordArtifact(activeSessionId, payload);
+        pushToast(`已导出 Word 报告：${res.filePath}`);
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "导出 Word 报告失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [activeSessionId, pushToast]
+  );
+
   /** 模型管理 */
   const upsertModel = useCallback(
     async (input: UpsertModelProviderInput): Promise<boolean> => {
@@ -1586,11 +2092,32 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
-  /** 实时拉取可用模型 ID 列表 */
+  /** 实时拉取可用模型 ID 列表（同时透传并缓存发现返回的 contextWindow） */
   const discoverModels = useCallback(
     async (input: DiscoverModelsInput): Promise<DiscoverModelsResult | null> => {
       try {
         const res = await apiClient.discoverModels(input);
+        const updates: Record<string, number> = {};
+        for (const item of res.models) {
+          if (typeof item.contextWindow === "number" && Number.isFinite(item.contextWindow) && item.contextWindow > 0) {
+            const rounded = Math.round(item.contextWindow);
+            updates[item.id] = rounded;
+            if (input.providerId) {
+              updates[buildModelKey(input.providerId, item.id)] = rounded;
+            }
+          }
+        }
+        if (Object.keys(updates).length > 0) {
+          setDiscoveredContextWindows((prev) => {
+            const next = { ...prev, ...updates };
+            try {
+              localStorage.setItem(DISCOVERED_CTX_STORAGE_KEY, JSON.stringify(next));
+            } catch {
+              // 忽略存储配额错误
+            }
+            return next;
+          });
+        }
         if (res.models.length === 0) {
           pushToast("未从该接口获取到可用模型 ID", "info");
         } else {
@@ -1725,12 +2252,21 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
+  /** 插件变更后同步刷新 MCP 服务列表（对应后端 reconcileExtensions 级联变更） */
+  const syncMcpServersList = useCallback(async () => {
+    const mcpList = await apiClient.listMcpServers().catch(() => null);
+    if (mcpList) {
+      setMcpServers(mcpList);
+    }
+  }, []);
+
   /** 插件启停 */
   const togglePlugin = useCallback(
     async (id: string, enabled: boolean) => {
       try {
         const updated = await apiClient.togglePlugin(id, enabled);
         setPlugins((prev) => prev.map((p) => (p.id === id ? updated : p)));
+        await syncMcpServersList();
         if (chatEntries.length > 0) setCacheDirty(true);
         pushToast(`${enabled ? "已启用" : "已停用"}插件：${updated.name}`);
       } catch (err) {
@@ -1738,7 +2274,113 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pushToast(msg, "error");
       }
     },
-    [chatEntries.length, pushToast]
+    [chatEntries.length, pushToast, syncMcpServersList]
+  );
+
+  /** 上传并热安装本地 .zip 插件包 */
+  const installPluginZip = useCallback(
+    async (fileName: string, base64Data: string): Promise<boolean> => {
+      try {
+        const res = await apiClient.installPluginZip(fileName, base64Data);
+        const [extData] = await Promise.all([
+          apiClient.listExtensions().catch(() => null),
+          syncMcpServersList()
+        ]);
+        if (extData) {
+          setPlugins(extData.plugins);
+          setSkills(extData.skills);
+        } else {
+          setPlugins((prev) => {
+            const exists = prev.some((p) => p.id === res.plugin.id);
+            return exists ? prev.map((p) => (p.id === res.plugin.id ? res.plugin : p)) : [...prev, res.plugin];
+          });
+        }
+        if (chatEntries.length > 0) setCacheDirty(true);
+        pushToast(`已安装插件「${res.plugin.name}」（导入 ${res.skillsAdded} 个 Skills）`);
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "安装 .zip 插件失败";
+        pushToast(msg, "error");
+        return false;
+      }
+    },
+    [chatEntries.length, pushToast, syncMcpServersList]
+  );
+
+  /** 热重载全量插件目录 */
+  const reloadPlugins = useCallback(async () => {
+    try {
+      const extData = await apiClient.reloadPlugins();
+      setPlugins(extData.plugins);
+      setSkills(extData.skills);
+      await syncMcpServersList();
+      if (chatEntries.length > 0) setCacheDirty(true);
+      const errCount = extData.plugins.filter((p) => p.status === "error" || Boolean(p.lastError)).length;
+      if (errCount > 0) {
+        pushToast(`已重载 ${extData.plugins.length} 个插件（其中 ${errCount} 个存在异常并已隔离）`);
+      } else {
+        pushToast(`插件热重载完成：共加载 ${extData.plugins.length} 个插件、${extData.skills.length} 个 Skills`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "热重载插件失败";
+      pushToast(msg, "error");
+    }
+  }, [chatEntries.length, pushToast, syncMcpServersList]);
+
+  /** 卸载非内置插件 */
+  const deletePlugin = useCallback(
+    async (id: string) => {
+      try {
+        await apiClient.deletePlugin(id);
+        const [extData] = await Promise.all([
+          apiClient.listExtensions().catch(() => null),
+          syncMcpServersList()
+        ]);
+        if (extData) {
+          setPlugins(extData.plugins);
+          setSkills(extData.skills);
+        } else {
+          setPlugins((prev) => prev.filter((p) => p.id !== id));
+          setSkills((prev) => prev.filter((s) => s.pluginId !== id));
+        }
+        if (chatEntries.length > 0) setCacheDirty(true);
+        pushToast("已卸载插件及其关联扩展");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "卸载插件失败";
+        pushToast(msg, "error");
+      }
+    },
+    [chatEntries.length, pushToast, syncMcpServersList]
+  );
+
+  /** 刷新团队配置包订阅状态 */
+  const refreshTeamBundleConfig = useCallback(async () => {
+    try {
+      const cfg = await apiClient.getTeamBundleConfig();
+      setTeamBundleConfig(cfg);
+    } catch {
+      // 忽略静默查询错误
+    }
+  }, []);
+
+  /** 导入本地 JSON 或 URL 订阅同步团队配置包（绝不覆盖本地已存 API Key） */
+  const syncTeamBundle = useCallback(
+    async (input: SyncTeamBundleInput): Promise<TeamBundleSyncResult | null> => {
+      try {
+        const res = await apiClient.syncTeamBundle(input);
+        await loadGlobalConfigs(activeWorkspaceId);
+        if (chatEntries.length > 0) setCacheDirty(true);
+        pushToast(
+          `团队配置包「${res.teamName}」同步完成：模型 ${res.modelsMerged} · 插件 ${res.pluginsMerged} · 技能 ${res.skillsMerged} · MCP ${res.mcpsMerged}`
+        );
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "同步团队配置包失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [activeWorkspaceId, chatEntries.length, loadGlobalConfigs, pushToast]
   );
 
   /** 新增或保存自定义 Skill */
@@ -1859,6 +2501,281 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [chatEntries.length, pushToast]
   );
 
+  /* -------------------- Wave 2：工作浏览器控制动作 -------------------- */
+
+  /** 刷新当前会话工作浏览器状态 */
+  const refreshBrowserState = useCallback(async (): Promise<BrowserSessionState | null> => {
+    if (!activeSessionId) return null;
+    try {
+      const state = await apiClient.getBrowserState(activeSessionId);
+      if (activeSessionIdRef.current === activeSessionId) {
+        setBrowserState(state);
+      }
+      return state;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "获取工作浏览器状态失败";
+      pushToast(msg, "error");
+      return null;
+    }
+  }, [activeSessionId, pushToast]);
+
+  /** 在当前会话工作浏览器中打开 URL（严格校验 http/https） */
+  const openBrowserUrl = useCallback(
+    async (rawUrl: string, mode?: BrowserMode): Promise<BrowserSessionState | null> => {
+      const normalized = normalizeBrowserUrl(rawUrl);
+      if (!normalized.ok) {
+        pushToast(normalized.message, "error");
+        return null;
+      }
+
+      let sid = activeSessionId;
+      if (!sid) {
+        const created = await createSession(activeWorkspaceId ?? undefined, activeScene);
+        if (!created) return null;
+        sid = created.id;
+      }
+
+      setBrowserBusy(true);
+      try {
+        const state = await apiClient.openBrowserUrl(sid, {
+          url: normalized.url,
+          mode
+        });
+        if (activeSessionIdRef.current === sid) {
+          setBrowserState(state);
+        }
+        return state;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "打开网页失败";
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        setBrowserBusy(false);
+      }
+    },
+    [activeScene, activeSessionId, activeWorkspaceId, createSession, pushToast]
+  );
+
+  /** 刷新工作浏览器观察（捕获高清截图、语义交互元素与新 observationId） */
+  const observeBrowser = useCallback(
+    async (mode?: BrowserMode): Promise<BrowserSessionState | null> => {
+      let sid = activeSessionId;
+      if (!sid) {
+        const created = await createSession(activeWorkspaceId ?? undefined, activeScene);
+        if (!created) return null;
+        sid = created.id;
+      }
+
+      setBrowserBusy(true);
+      try {
+        const state = await apiClient.observeBrowser(sid, mode ? { mode } : {});
+        if (activeSessionIdRef.current === sid) {
+          setBrowserState(state);
+        }
+        return state;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "捕获工作浏览器观察失败";
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        setBrowserBusy(false);
+      }
+    },
+    [activeScene, activeSessionId, activeWorkspaceId, createSession, pushToast]
+  );
+
+  /** 执行工作浏览器受控动作（拦截 stale_observation 过期错误并引导刷新观察） */
+  const actBrowser = useCallback(
+    async (input: ActBrowserInput): Promise<BrowserSessionState | null> => {
+      if (!activeSessionId) {
+        pushToast("请先选择或创建会话", "error");
+        return null;
+      }
+      setBrowserBusy(true);
+      try {
+        const state = await apiClient.actBrowser(activeSessionId, input);
+        if (activeSessionIdRef.current === activeSessionId) {
+          setBrowserState(state);
+        }
+        return state;
+      } catch (err) {
+        if (err instanceof ApiError && (err.code === 40902 || err.message.includes("stale_observation"))) {
+          pushToast("页面观察已过期，请先点击「刷新观察」重新捕获后再操作", "error");
+          void refreshBrowserState();
+          return null;
+        }
+        const msg = err instanceof Error ? err.message : "执行浏览器操作失败";
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        setBrowserBusy(false);
+      }
+    },
+    [activeSessionId, pushToast, refreshBrowserState]
+  );
+
+  /** 切换独立工作浏览器窗口显示/隐藏 */
+  const toggleBrowserVisibility = useCallback(
+    async (visible?: boolean): Promise<BrowserSessionState | null> => {
+      if (!activeSessionId) {
+        pushToast("请先选择或创建一个会话", "error");
+        return null;
+      }
+      const targetVisible = typeof visible === "boolean" ? visible : !(browserState?.isVisible ?? false);
+      setBrowserBusy(true);
+      try {
+        const state = await apiClient.setBrowserVisibility(activeSessionId, targetVisible);
+        if (activeSessionIdRef.current === activeSessionId) {
+          setBrowserState(state);
+        }
+        return state;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "切换工作浏览器窗口显示状态失败";
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        setBrowserBusy(false);
+      }
+    },
+    [activeSessionId, browserState?.isVisible, pushToast]
+  );
+
+  /** 处置人工接管状态（交还给 Agent 或取消接管） */
+  const resolveBrowserHandoff = useCallback(
+    async (action: "resume" | "cancel"): Promise<BrowserSessionState | null> => {
+      if (!activeSessionId) {
+        pushToast("当前无激活会话", "error");
+        return null;
+      }
+      setBrowserBusy(true);
+      try {
+        const state = await apiClient.resolveBrowserHandoff(activeSessionId, action);
+        if (activeSessionIdRef.current === activeSessionId) {
+          setBrowserState(state);
+        }
+        pushToast(
+          action === "resume"
+            ? "已交还工作浏览器给 Agent 继续执行"
+            : "已取消本次人工接管请求"
+        );
+        return state;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "处理人工接管状态失败";
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        setBrowserBusy(false);
+      }
+    },
+    [activeSessionId, pushToast]
+  );
+
+  /** 清空持久化工作区（persist:creaone-work）的登录态、Cookie 与本地缓存 */
+  const clearWorkBrowserStorage = useCallback(async (): Promise<boolean> => {
+    setBrowserBusy(true);
+    try {
+      const res = await apiClient.clearWorkBrowserStorage();
+      if (res.cleared) {
+        pushToast("已清空持久化工作区（persist:creaone-work）的登录态与缓存");
+        if (activeSessionId) {
+          void refreshBrowserState();
+        }
+      } else {
+        pushToast("未清理任何工作区数据", "info");
+      }
+      return res.cleared;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "清空工作区登录态失败";
+      pushToast(msg, "error");
+      return false;
+    } finally {
+      setBrowserBusy(false);
+    }
+  }, [activeSessionId, pushToast, refreshBrowserState]);
+
+  /* -------------------- Wave 2：轻量检查更新动作 -------------------- */
+
+  const dismissUpdateBanner = useCallback(() => {
+    setUpdateBannerDismissed(true);
+  }, []);
+
+  /** 保存更新源与启动检查配置 */
+  const saveUpdateConfig = useCallback(
+    async (patch: UpdateConfigPatch): Promise<UpdateConfig | null> => {
+      const prepared = normalizeUpdateFeedPatch(patch);
+      if (!prepared.ok) {
+        pushToast(prepared.message, "error");
+        return null;
+      }
+      setSavingUpdateConfig(true);
+      try {
+        const saved = await apiClient.saveUpdateConfig(prepared.patch);
+        setUpdateConfig(saved);
+        pushToast("版本更新配置已保存");
+        return saved;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "保存更新配置失败";
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        setSavingUpdateConfig(false);
+      }
+    },
+    [pushToast]
+  );
+
+  /** 检查应用版本更新（支持传入临时 feedUrl 与静默模式） */
+  const checkAppUpdate = useCallback(
+    async (options?: { feedUrl?: string; silent?: boolean }): Promise<UpdateCheckResult | null> => {
+      const silent = Boolean(options?.silent);
+      let normalizedFeedUrl: string | undefined;
+      if (options?.feedUrl) {
+        const normalized = normalizeBrowserUrl(options.feedUrl);
+        if (!normalized.ok) {
+          if (!silent) {
+            setUpdateError(normalized.message);
+            pushToast(normalized.message, "error");
+          }
+          return null;
+        }
+        normalizedFeedUrl = normalized.url;
+      }
+
+      if (!silent) {
+        setCheckingUpdate(true);
+        setUpdateError(null);
+      }
+      try {
+        const res = await apiClient.checkAppUpdate(
+          normalizedFeedUrl ? { feedUrl: normalizedFeedUrl } : undefined
+        );
+        setUpdateCheckResult(res);
+        setUpdateError(null);
+        if (res.hasUpdate) {
+          setUpdateBannerDismissed(false);
+          if (!silent) {
+            pushToast(`发现新版本 v${res.latestVersion.replace(/^v/i, "")}`);
+          }
+        } else if (!silent) {
+          pushToast(`当前已是最新版本（v${res.currentVersion.replace(/^v/i, "")}）`);
+        }
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "检查更新失败";
+        if (!silent) {
+          setUpdateError(msg);
+          pushToast(msg, "error");
+        }
+        return null;
+      } finally {
+        if (!silent) {
+          setCheckingUpdate(false);
+        }
+      }
+    },
+    [pushToast]
+  );
+
   const value: WorkbenchContextValue = {
     theme,
     osStyle,
@@ -1921,8 +2838,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     refreshSnapshots,
     revertSingleSnapshot,
     revertTurnSnapshots,
+    tablePreviews,
+    reviewChecklists,
+    toggleReviewItem,
+    addReviewItem,
+    exportExcelArtifact,
+    exportWordArtifact,
 
     models,
+    discoveredContextWindows,
     selectedModelKey,
     setSelectedModelKey,
     upsertModel,
@@ -1940,6 +2864,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     plugins,
     skills,
     togglePlugin,
+    installPluginZip,
+    reloadPlugins,
+    deletePlugin,
+    teamBundleConfig,
+    refreshTeamBundleConfig,
+    syncTeamBundle,
     upsertSkill,
     scanSkills,
     toggleSkill,
@@ -1947,6 +2877,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     memories,
     createMemory,
     deleteMemory,
+
+    platformInfo,
+    browserState,
+    browserBusy,
+    refreshBrowserState,
+    openBrowserUrl,
+    observeBrowser,
+    actBrowser,
+    toggleBrowserVisibility,
+    resolveBrowserHandoff,
+    clearWorkBrowserStorage,
+
+    updateConfig,
+    updateCheckResult,
+    updateBannerDismissed,
+    checkingUpdate,
+    savingUpdateConfig,
+    updateError,
+    dismissUpdateBanner,
+    saveUpdateConfig,
+    checkAppUpdate,
 
     toasts,
     pushToast

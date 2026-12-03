@@ -1,0 +1,335 @@
+import { randomUUID } from 'node:crypto';
+import { BrowserWindow, session } from 'electron';
+import type { Session } from 'electron';
+import { browserActSchema, emptyBrowserState, isHttpUrl } from '../src/shared/contract.ts';
+import type { BrowserHostBridge, BrowserMode, BrowserSessionState } from '../src/shared/contract.ts';
+import { ApiError, staleObservation } from '../src/shared/errors.ts';
+import { captureScreenshot, collectTargets, detectChallenge, dispatchBrowserAction, urlChallenge } from './browser-cdp.ts';
+import type { BrowserTarget, SendCommand } from './browser-cdp.ts';
+
+type BrowserEntry = {
+  id: string;
+  mode: BrowserMode;
+  partition: Session;
+  window: BrowserWindow;
+  revision: number;
+  observation?: { id: string; targets: Map<string, BrowserTarget>; screenshotDataUrl: string };
+  reason: string | null;
+  error: string | null;
+  interaction: number;
+};
+
+function configurePartition(partition: Session) {
+  partition.setPermissionCheckHandler(() => false);
+  partition.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  partition.on('will-download', event => event.preventDefault());
+  partition.webRequest.onBeforeRequest(({ url, resourceType }, callback) => {
+    const frame = resourceType === 'mainFrame' || resourceType === 'subFrame';
+    callback({ cancel: frame && !isHttpUrl(url) });
+  });
+}
+
+async function clearPartition(partition: Session) {
+  await partition.closeAllConnections();
+  await partition.clearData();
+  await Promise.all([partition.clearCache(), partition.clearAuthCache(), partition.clearHostResolverCache()]);
+}
+
+function pageUrl(entry: BrowserEntry) {
+  const value = entry.window.webContents.getURL();
+  return isHttpUrl(value) ? value : '';
+}
+
+function invalidate(entry: BrowserEntry) {
+  entry.revision += 1;
+  entry.observation = undefined;
+}
+
+function command(entry: BrowserEntry, revision?: number): SendCommand {
+  const debuggerApi = entry.window.webContents.debugger;
+  if (!debuggerApi.isAttached()) debuggerApi.attach('1.3');
+  return async <T>(method: string, params?: object) => {
+    if (entry.window.isDestroyed() || (revision !== undefined && entry.revision !== revision)) throw staleObservation();
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        debuggerApi.sendCommand(method, params) as Promise<T>,
+        new Promise<never>((_resolve, reject) => {
+          timeout = setTimeout(() => reject(new ApiError(50001, '工作浏览器页面响应超时')), 5000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+}
+
+export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void> } {
+  const work = session.fromPartition('persist:creaone-work');
+  configurePartition(work);
+  const windows = new Map<string, Map<BrowserMode, BrowserEntry>>();
+  const listeners = new Set<(state: BrowserSessionState) => void>();
+  const scrubbing = new Set<Promise<void>>();
+  let clearing: Promise<void> | undefined;
+
+  function state(id: string, mode: BrowserMode, entry?: BrowserEntry): BrowserSessionState {
+    const blank = emptyBrowserState(id, mode);
+    if (!entry || entry.window.isDestroyed()) return blank;
+    const url = pageUrl(entry);
+    return {
+      ...blank, isOpen: Boolean(url), isVisible: entry.window.isVisible(), url, title: url ? entry.window.webContents.getTitle().slice(0, 1024) : '',
+      handoffReason: entry.reason, lastObservationId: entry.observation?.id ?? null,
+      screenshotDataUrl: entry.observation?.screenshotDataUrl ?? null,
+      elements: entry.observation ? [...entry.observation.targets.values()].map(target => target.element) : [],
+      error: entry.error,
+    };
+  }
+
+  function emit(entry: BrowserEntry, open = true) {
+    const value = state(entry.id, entry.mode, open ? entry : undefined);
+    for (const listener of listeners) listener(value);
+  }
+
+  function cleanup(partition: Session) {
+    const task = clearPartition(partition);
+    scrubbing.add(task);
+    void task.finally(() => scrubbing.delete(task)).catch(() => {});
+    return task;
+  }
+
+  function destroy(entry: BrowserEntry) {
+    const contexts = windows.get(entry.id);
+    if (contexts?.get(entry.mode) !== entry) return;
+    contexts.delete(entry.mode);
+    if (!contexts.size) windows.delete(entry.id);
+    invalidate(entry);
+    if (!entry.window.isDestroyed()) entry.window.destroy();
+    emit(entry, false);
+    if (entry.mode === 'ephemeral') return cleanup(entry.partition);
+  }
+
+  function entryFor(id: string, mode: BrowserMode) {
+    const contexts = windows.get(id) ?? new Map<BrowserMode, BrowserEntry>();
+    const existing = contexts.get(mode);
+    if (existing) return existing;
+    const partition = mode === 'work' ? work : session.fromPartition('ephemeral:creaone-' + id + '-' + randomUUID(), { cache: false });
+    if (mode === 'ephemeral') configurePartition(partition);
+    const window = new BrowserWindow({
+      width: 1100, height: 800, minWidth: 420, minHeight: 320, title: 'CreaOne 工作浏览器', show: false, autoHideMenuBar: true,
+      webPreferences: { session: partition, contextIsolation: true, sandbox: true, nodeIntegration: false,
+        webSecurity: true, webviewTag: false, devTools: false, backgroundThrottling: false },
+    });
+    const entry: BrowserEntry = { id, mode, partition, window, revision: 0, reason: null, error: null, interaction: 0 };
+    const contents = window.webContents;
+    contexts.set(mode, entry);
+    windows.set(id, contexts);
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    contents.on('will-attach-webview', event => event.preventDefault());
+    contents.on('will-frame-navigate', event => { if (!isHttpUrl(event.url)) event.preventDefault(); });
+    contents.on('will-redirect', event => { if (!isHttpUrl(event.url)) event.preventDefault(); });
+    contents.on('did-start-navigation', event => {
+      invalidate(entry);
+      if (event.isMainFrame) {
+        entry.reason = isHttpUrl(event.url) ? urlChallenge(event.url) : null;
+        entry.error = null;
+      }
+      if (!entry.interaction) emit(entry);
+    });
+    const navigated = () => {
+      invalidate(entry);
+      entry.reason = urlChallenge(pageUrl(entry));
+      if (!entry.interaction) emit(entry);
+    };
+    contents.on('did-navigate', navigated);
+    contents.on('did-navigate-in-page', navigated);
+    contents.on('page-title-updated', () => { if (!entry.interaction) emit(entry); });
+    contents.on('render-process-gone', () => {
+      invalidate(entry);
+      entry.error = '工作浏览器页面进程已退出';
+      if (!entry.interaction) emit(entry);
+    });
+    window.on('close', event => {
+      event.preventDefault();
+      if (mode === 'work') window.hide();
+      else void destroy(entry)?.catch(() => {});
+    });
+    window.on('show', () => { if (!entry.interaction) emit(entry); });
+    window.on('hide', () => { if (!entry.interaction) emit(entry); });
+    window.on('resize', () => {
+      if (!entry.observation) return;
+      invalidate(entry);
+      if (!entry.interaction) emit(entry);
+    });
+    return entry;
+  }
+
+  function switchMode(id: string, mode: BrowserMode) {
+    const previous = windows.get(id)?.get(mode === 'work' ? 'ephemeral' : 'work');
+    if (previous) {
+      invalidate(previous);
+      previous.interaction += 1;
+      try { previous.window.hide(); } finally { previous.interaction -= 1; }
+    }
+  }
+
+  async function operate<T>(entry: BrowserEntry, operation: () => Promise<T>) {
+    entry.interaction += 1;
+    try {
+      return await operation();
+    } finally {
+      entry.interaction -= 1;
+    }
+  }
+
+  async function challenge(entry: BrowserEntry, send: SendCommand) {
+    const url = pageUrl(entry);
+    const revision = entry.revision;
+    const reason = url ? await detectChallenge(send, url) : null;
+    if (revision === entry.revision) entry.reason = reason;
+  }
+
+  async function screenshot(entry: BrowserEntry, send: SendCommand) {
+    const { window } = entry;
+    if (window.isVisible() || !['win32', 'darwin'].includes(process.platform)) return captureScreenshot(send);
+    // Chromium 在 Windows 隐藏窗口上可能没有用于 CDP 截图的绘制表面。
+    window.setOpacity(0);
+    window.setSkipTaskbar(true);
+    window.setIgnoreMouseEvents(true);
+    try {
+      window.showInactive();
+      return await captureScreenshot(send);
+    } finally {
+      if (!window.isDestroyed()) {
+        window.hide();
+        window.setIgnoreMouseEvents(false);
+        window.setSkipTaskbar(false);
+        window.setOpacity(1);
+      }
+    }
+  }
+
+  const bridge: BrowserHostBridge & { close(): Promise<void> } = {
+    async open(id, mode, url) {
+      if (!isHttpUrl(url)) throw new ApiError(40001, '工作浏览器仅允许 HTTP 或 HTTPS 地址');
+      if (mode === 'work' && clearing) await clearing;
+      switchMode(id, mode);
+      const entry = entryFor(id, mode);
+      return operate(entry, async () => {
+        invalidate(entry);
+        entry.error = null;
+        entry.reason = null;
+        const contents = entry.window.webContents;
+        const timeout = setTimeout(() => { if (!contents.isDestroyed()) contents.stop(); }, 15_000);
+        try {
+          await contents.loadURL(new URL(url).href);
+          await challenge(entry, command(entry));
+        } catch {
+          if (!entry.window.isDestroyed()) entry.error = '无法打开工作浏览器页面，请检查地址或网络';
+        } finally {
+          clearTimeout(timeout);
+        }
+        return state(id, mode, entry);
+      });
+    },
+    async observe(id, mode) {
+      if (mode === 'work' && clearing) await clearing;
+      switchMode(id, mode);
+      const entry = windows.get(id)?.get(mode);
+      if (!entry || !pageUrl(entry)) return state(id, mode, entry);
+      return operate(entry, async () => {
+        invalidate(entry);
+        entry.error = null;
+        const revision = entry.revision;
+        const send = command(entry, revision);
+        try {
+          await challenge(entry, send);
+          if (entry.reason) return state(id, mode, entry);
+          const observationId = randomUUID();
+          const [targets, screenshotDataUrl] = await Promise.all([collectTargets(send, observationId), screenshot(entry, send)]);
+          if (entry.revision !== revision) throw staleObservation();
+          entry.observation = { id: observationId, targets, screenshotDataUrl };
+          return state(id, mode, entry);
+        } catch (error) {
+          emit(entry);
+          throw error;
+        }
+      });
+    },
+    async act(id, mode, input) {
+      const entry = windows.get(id)?.get(mode);
+      if (!entry || entry.observation?.id !== input.observationId) throw staleObservation();
+      const action = browserActSchema.safeParse(input);
+      if (!action.success) throw new ApiError(40001, '工作浏览器动作参数无效');
+      const target = input.targetId ? entry.observation.targets.get(input.targetId) : undefined;
+      invalidate(entry);
+      return operate(entry, async () => {
+        const send = command(entry, entry.revision);
+        try {
+          await challenge(entry, send);
+          if (!entry.reason) await dispatchBrowserAction(entry.window.webContents, send, action.data, target);
+          return state(id, mode, entry);
+        } catch (error) {
+          emit(entry);
+          if (error instanceof ApiError) throw error;
+          throw new ApiError(40001, '工作浏览器无法对当前页面执行该动作');
+        }
+      });
+    },
+    async setVisibility(id, mode, visible) {
+      const entry = windows.get(id)?.get(mode);
+      if (!entry) return state(id, mode);
+      return operate(entry, async () => {
+        if (visible) entry.window.show();
+        else entry.window.hide();
+        return state(id, mode, entry);
+      });
+    },
+    async requestHumanHandoff(id, mode) {
+      const entry = windows.get(id)?.get(mode);
+      if (!entry || !pageUrl(entry)) throw new ApiError(40001, '请先在工作浏览器打开网页');
+      return operate(entry, async () => {
+        invalidate(entry);
+        entry.window.setAlwaysOnTop(true, 'floating');
+        if (entry.window.isMinimized()) entry.window.restore();
+        entry.window.show();
+        entry.window.focus();
+        return state(id, mode, entry);
+      });
+    },
+    async resolveHandoff(id, mode) {
+      const entry = windows.get(id)?.get(mode);
+      if (entry) {
+        invalidate(entry);
+        entry.reason = urlChallenge(pageUrl(entry));
+        entry.window.setAlwaysOnTop(false);
+      }
+      return state(id, mode, entry);
+    },
+    clearWorkStorage() {
+      clearing ??= Promise.resolve().then(async () => {
+        for (const contexts of windows.values()) {
+          const entry = contexts.get('work');
+          if (entry) destroy(entry);
+        }
+        await clearPartition(work);
+        work.flushStorageData();
+        await work.cookies.flushStore();
+      }).finally(() => { clearing = undefined; });
+      return clearing;
+    },
+    async closeSession(id) {
+      await Promise.all([...(windows.get(id)?.values() ?? [])].map(destroy));
+      work.flushStorageData();
+      await work.cookies.flushStore();
+    },
+    onStateChanged(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    async close() {
+      await Promise.allSettled([...windows.keys()].map(id => bridge.closeSession(id)));
+      await Promise.allSettled([...scrubbing, clearing]);
+    },
+  };
+  return bridge;
+}

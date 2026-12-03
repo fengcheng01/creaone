@@ -28,6 +28,12 @@ export function fileInfo(path: string) {
   return lstatSync(path, { throwIfNoEntry: false });
 }
 
+export function isPortablePathSegment(value: string): boolean {
+  return Boolean(value && value !== '.' && value !== '..' &&
+    !/[\\/<>:"|?*\x00-\x1f]|[. ]$/u.test(value) &&
+    !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(value));
+}
+
 /** 从授权根逐段验证，避免通过链接、设备文件或 Windows 别名绕过边界。 */
 export function workspacePath(root: string | null, input: string, allowMissing = false, protectedHome?: string): string {
   const denied = () => new ApiError(40301, '工作空间路径未授权或越界');

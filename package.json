@@ -1,6 +1,8 @@
 {
   "name": "creaone",
-  "version": "0.1.0",
+  "version": "1.0.0",
+  "description": "CreaOne 桌面工作台",
+  "author": "CreaOne",
   "private": true,
   "type": "module",
   "main": "electron/dist/electron/main.js",
@@ -12,7 +14,13 @@
     "typecheck": "tsc --noEmit",
     "build:main": "tsc",
     "test": "node --test test/*.test.mjs",
-    "verify:smoke": "node scripts/verify-smoke.mjs"
+    "verify:smoke": "node scripts/verify-smoke.mjs",
+    "verify:browser-host": "npm run build:main && electron scripts/verify-browser-host.mjs",
+    "build": "npm run build:main && npm --prefix renderer run build",
+    "generate:icons": "node scripts/generate-icons.mjs",
+    "dist:dir": "npm run build && electron-builder --dir --publish never",
+    "dist:win": "npm run build && electron-builder --win nsis --x64 --publish never",
+    "dist:mac": "npm run build && electron-builder --mac dmg --universal --publish never"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^3.0.0",
@@ -21,12 +29,20 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "ai": "^6.0.0",
     "diff": "^8.0.0",
+    "docx": "^9.16.2",
+    "exceljs": "^4.4.0",
+    "jszip": "^3.10.2",
+    "mammoth": "^1.13.0",
+    "papaparse": "^5.7.1",
+    "unpdf": "^2.2.3",
     "yaml": "^2.9.1",
     "zod": "^4.0.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "@types/papaparse": "^5.5.2",
     "electron": "^42.0.0",
+    "electron-builder": "26.18.1",
     "typescript": "~5.9.0"
   }
 }

@@ -12,12 +12,12 @@ export class EventStreams {
   private readonly listeners = new Map<string, Set<ServerResponse>>();
   private readonly recent: { sessionId: string; frame: Frame }[] = [];
 
-  readonly publish: Publish = (type, data) => {
+  readonly publish: Publish = (type, data, replayTurnId) => {
     if (!('sessionId' in data)) return;
     const id = ++this.nextId;
     const text = 'id: ' + id + '\nevent: ' + type + '\ndata: ' + JSON.stringify(data) + '\n\n';
     const bytes = Buffer.byteLength(text);
-    this.recent.push({ sessionId: data.sessionId, frame: { id, text, bytes, turnId: 'turnId' in data ? data.turnId : undefined } });
+    this.recent.push({ sessionId: data.sessionId, frame: { id, text, bytes, turnId: 'turnId' in data ? data.turnId : replayTurnId } });
     this.recentBytes += bytes;
     while (this.recentBytes > maxReplayBytes || this.recent.length > maxReplayFrames) {
       this.recentBytes -= this.recent.shift()!.frame.bytes;

@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { parse } from 'yaml';
+import { createKeychain } from '../electron/keychain.ts';
+import { startRuntime } from '../src/runtime/server.ts';
+
+const read = path => readFileSync(new URL('../' + path, import.meta.url));
+
+test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更新', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-update-'));
+  const downloads = {
+    win32: { fileName: 'CreaOne.exe', url: 'https://example.test/win.exe' },
+    darwin: { fileName: 'CreaOne.dmg', url: 'https://example.test/mac.dmg' },
+  };
+  const manifest = createServer((req, res) => {
+    if (req.url === '/invalid') return res.end('{');
+    if (req.url === '/redirect') return res.writeHead(302, { Location: 'file:///latest.json' }).end();
+    if (req.url === '/bad-download') return res.end(JSON.stringify({ version: '9.0.0',
+      downloads: { [process.platform]: { fileName: 'invalid', url: 'javascript:alert(1)' } } }));
+    const versions = { '/older': '0.0.1', '/bad-semver': '009.0.0', '/rc': '1.0.0-rc.2',
+      '/metadata': '1.0.0+build.20261202', '/next-rc': '1.0.1-rc.1' };
+    const version = versions[req.url] ?? '9.0.0';
+    res.end(JSON.stringify({ version, publishedAt: '2026-12-02T12:00:00Z', notes: '修复记录', downloads }));
+  });
+  manifest.listen(0, '127.0.0.1');
+  await once(manifest, 'listening');
+  const base = 'http://127.0.0.1:' + manifest.address().port;
+  const previous = process.env.CREAONE_UPDATE_FEED_URL;
+  delete process.env.CREAONE_UPDATE_FEED_URL;
+  let runtime = await startRuntime({ host: createKeychain(), home });
+  t.after(async () => {
+    if (previous === undefined) delete process.env.CREAONE_UPDATE_FEED_URL;
+    else process.env.CREAONE_UPDATE_FEED_URL = previous;
+    await runtime.close();
+    await new Promise(resolve => manifest.close(resolve));
+    rmSync(home, { recursive: true, force: true });
+  });
+  async function raw(path, method = 'GET', body) {
+    const { baseUrl, token } = runtime.config;
+    const response = await fetch(baseUrl + path, { method, body: JSON.stringify(body),
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(7000) });
+    return { status: response.status, ...await response.json() };
+  }
+  async function api(...args) {
+    const result = await raw(...args);
+    assert.equal(result.code, 0, result.message);
+    return result.data;
+  }
+  const config = '/app/update/config';
+  const check = '/app/update/check';
+  assert.deepEqual(await api(config), {
+    feedUrl: 'https://github.com/fengcheng01/creaone/releases/latest/download/latest.json', autoCheckOnStartup: true,
+  });
+  assert.equal((await fetch(runtime.config.baseUrl + config)).status, 401);
+  const settings = { feedUrl: base + '/newer', autoCheckOnStartup: false };
+  assert.deepEqual(await api(config, 'PATCH', settings), settings);
+  await runtime.close();
+  runtime = await startRuntime({ host: createKeychain(), home });
+  assert.deepEqual(await api(config), settings);
+  const current = await api('/health');
+  const newer = await api(check, 'POST');
+  assert.equal(newer.currentVersion, current.version);
+  assert.equal(newer.hasUpdate, true);
+  assert.equal(newer.latestVersion, '9.0.0');
+  assert.equal(newer.notes, '修复记录');
+  assert.equal(newer.downloadUrl, downloads[process.platform]?.url ?? null);
+  assert.deepEqual(newer.downloads, downloads);
+  process.env.CREAONE_UPDATE_FEED_URL = base + '/older';
+  assert.equal((await api(check, 'POST')).hasUpdate, false);
+  assert.equal((await api(check, 'POST', { feedUrl: settings.feedUrl })).hasUpdate, true);
+  for (const [path, hasUpdate] of [['/rc', false], ['/metadata', false], ['/next-rc', true]]) {
+    assert.equal((await api(check, 'POST', { feedUrl: base + path })).hasUpdate, hasUpdate);
+  }
+  assert.equal((await raw(config, 'PATCH', { feedUrl: 'file:///tmp/latest.json' })).code, 40001);
+  assert.equal((await raw(check, 'POST', { feedUrl: 'data:application/json,{}' })).code, 40001);
+  for (const path of ['/invalid', '/bad-semver', '/redirect', '/bad-download']) {
+    const failure = await raw(check, 'POST', { feedUrl: base + path });
+    assert.equal(failure.status, 502);
+    assert.equal(failure.code, 50201);
+  }
+});
+
+test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完整', () => {
+  const pkg = JSON.parse(read('package.json'));
+  const config = parse(read('electron-builder.yml').toString());
+  assert.equal(config.appId, 'com.creaone.workbench');
+  assert.equal(config.productName, 'CreaOne');
+  assert.deepEqual(config.win.target, ['nsis']);
+  assert.deepEqual(config.mac.target, ['dmg']);
+  for (const path of ['electron/dist/**/*', 'renderer/dist/**/*', 'assets/builtin/**/*']) assert.ok(config.files.includes(path));
+  assert.deepEqual(config.asarUnpack, ['assets/builtin/**/*', 'node_modules/unpdf/**/*']);
+  assert.ok(pkg.devDependencies['electron-builder']);
+  for (const key of ['build', 'dist:dir', 'dist:win', 'dist:mac', 'generate:icons']) assert.ok(pkg.scripts[key]);
+  const png = read('build/icon.png');
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [512, 512]);
+  const ico = read('build/icon.ico');
+  assert.equal(ico.readUInt16LE(2), 1);
+  assert.ok(ico.readUInt16LE(4) > 0);
+  assert.ok(statSync(new URL('../assets/builtin/plugins/.keep', import.meta.url)).isFile());
+  const workflowText = read('.github/workflows/release.yml').toString();
+  const workflow = parse(workflowText);
+  assert.deepEqual(workflow.jobs.build.strategy.matrix.include.map(item => item.os).sort(), ['macos-latest', 'windows-latest']);
+  assert.match(workflowText, /latest\.json/u);
+  assert.match(workflowText, /verify:smoke/u);
+  assert.match(read('docs/QUICKSTART.md').toString(), /SmartScreen[\s\S]*Gatekeeper/u);
+});

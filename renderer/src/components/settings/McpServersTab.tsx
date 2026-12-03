@@ -3,11 +3,12 @@
  * 支持 stdio / Streamable HTTP / SSE 外部 MCP 服务配置、风险策略、启停开关、测试连接与远端工具展示
  */
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type {
   McpServer,
   McpTransport,
-  RiskLevel
+  RiskLevel,
+  TeamBundleSyncResult
 } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
 
@@ -66,8 +67,29 @@ export const McpServersTab: React.FC = () => {
     toggleMcpServer,
     deleteMcpServer,
     testMcpServer,
+    teamBundleConfig,
+    refreshTeamBundleConfig,
+    syncTeamBundle,
     pushToast
   } = useWorkbench();
+
+  // 团队配置包（导入 / URL 订阅）状态
+  const bundleFileRef = useRef<HTMLInputElement | null>(null);
+  const [bundleUrl, setBundleUrl] = useState(teamBundleConfig?.subscriptionUrl ?? "");
+  const [pasteJsonOpen, setPasteJsonOpen] = useState(false);
+  const [pasteJsonText, setPasteJsonText] = useState("");
+  const [syncingBundle, setSyncingBundle] = useState(false);
+  const [lastSyncResult, setLastSyncResult] = useState<TeamBundleSyncResult | null>(null);
+
+  useEffect(() => {
+    void refreshTeamBundleConfig();
+  }, [refreshTeamBundleConfig]);
+
+  useEffect(() => {
+    if (teamBundleConfig?.subscriptionUrl !== undefined) {
+      setBundleUrl(teamBundleConfig.subscriptionUrl);
+    }
+  }, [teamBundleConfig?.subscriptionUrl]);
 
   // 新增 / 编辑表单状态
   const [formOpen, setFormOpen] = useState(false);
@@ -172,6 +194,66 @@ export const McpServersTab: React.FC = () => {
 
   const toggleToolsExpanded = (id: string) => {
     setExpandedToolsMap((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  /** 通过 URL 订阅立即同步团队配置包 */
+  const handleSyncBundleUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = bundleUrl.trim();
+    if (!/^https?:\/\/.+/i.test(trimmed)) {
+      pushToast("请输入合法的 HTTP(S) 团队配置包订阅 URL", "error");
+      return;
+    }
+    setSyncingBundle(true);
+    try {
+      const res = await syncTeamBundle({ url: trimmed });
+      if (res) setLastSyncResult(res);
+    } finally {
+      setSyncingBundle(false);
+    }
+  };
+
+  /** 导入本地 creaone-team-bundle.json 文件 */
+  const handleImportBundleFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      JSON.parse(text);
+      setSyncingBundle(true);
+      const res = await syncTeamBundle({ bundleJson: text });
+      if (res) setLastSyncResult(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "读取或解析 JSON 文件失败";
+      pushToast(`团队配置包格式无效：${msg}`, "error");
+    } finally {
+      setSyncingBundle(false);
+    }
+  };
+
+  /** 导入粘贴的 JSON 文本 */
+  const handleImportBundleText = async () => {
+    const trimmed = pasteJsonText.trim();
+    if (!trimmed) {
+      pushToast("请先粘贴团队配置包 JSON 内容", "error");
+      return;
+    }
+    try {
+      JSON.parse(trimmed);
+    } catch {
+      pushToast("JSON 格式不正确，请检查后再导入", "error");
+      return;
+    }
+    setSyncingBundle(true);
+    try {
+      const res = await syncTeamBundle({ bundleJson: trimmed });
+      if (res) {
+        setLastSyncResult(res);
+        setPasteJsonOpen(false);
+        setPasteJsonText("");
+      }
+    } finally {
+      setSyncingBundle(false);
+    }
   };
 
   return (
@@ -433,6 +515,104 @@ export const McpServersTab: React.FC = () => {
           );
         })
       )}
+
+      {/* 团队配置包（导入 / URL 订阅）交互区 */}
+      <input
+        ref={bundleFileRef}
+        type="file"
+        accept=".json,application/json"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const picked = e.target.files?.[0];
+          void handleImportBundleFile(picked);
+          e.target.value = "";
+        }}
+      />
+
+      <div className="ext-card team-bundle-card" style={{ marginTop: 6 }}>
+        <div className="ext-top">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong>📦 团队配置包（导入 / URL 订阅）</strong>
+            {teamBundleConfig?.teamName && (
+              <span className="source-tag team">{teamBundleConfig.teamName}</span>
+            )}
+          </div>
+          <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+            {teamBundleConfig?.lastSyncedAt
+              ? `上次同步：${new Date(teamBundleConfig.lastSyncedAt).toLocaleString("zh-CN")}`
+              : "尚未同步"}
+          </span>
+        </div>
+
+        <div className="team-bundle-safe-note">
+          🔒 增量合并团队下发的模型预设、插件元数据、Skills 与 MCP 模板，
+          <strong>绝不会覆盖您本地已保存的 API Key</strong>。
+        </div>
+
+        <form onSubmit={handleSyncBundleUrl} className="team-bundle-url-row">
+          <input
+            type="url"
+            className="form-input"
+            style={{ flex: 1 }}
+            value={bundleUrl}
+            onChange={(e) => setBundleUrl(e.target.value)}
+            placeholder="输入团队订阅 JSON URL（如 https://team.example.com/creaone-team-bundle.json）"
+          />
+          <button type="submit" className="btn btn-accent" disabled={syncingBundle}>
+            {syncingBundle ? "同步中…" : "↻ 立即同步"}
+          </button>
+        </form>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-subtle"
+            disabled={syncingBundle}
+            onClick={() => bundleFileRef.current?.click()}
+          >
+            📁 选择 creaone-team-bundle.json 导入
+          </button>
+          <button
+            type="button"
+            className="btn btn-subtle"
+            onClick={() => setPasteJsonOpen((v) => !v)}
+          >
+            {pasteJsonOpen ? "收起 JSON 粘贴框" : "✎ 粘贴 JSON 导入"}
+          </button>
+        </div>
+
+        {pasteJsonOpen && (
+          <div className="form-grid" style={{ marginTop: 4 }}>
+            <textarea
+              className="form-textarea"
+              style={{ minHeight: 96 }}
+              value={pasteJsonText}
+              onChange={(e) => setPasteJsonText(e.target.value)}
+              placeholder='{"teamName": "示例研发团队", "modelPresets": [...], "skills": [...], "mcpTemplates": [...]}'
+            />
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn btn-accent"
+                disabled={syncingBundle}
+                onClick={() => void handleImportBundleText()}
+              >
+                {syncingBundle ? "导入中…" : "确认导入 JSON"}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {lastSyncResult && (
+          <div className="team-bundle-result">
+            <strong>✓ 已同步团队配置包「{lastSyncResult.teamName}」</strong>
+            <span>
+              模型预设 +{lastSyncResult.modelsMerged} · 插件 +{lastSyncResult.pluginsMerged} · Skills +
+              {lastSyncResult.skillsMerged} · MCP +{lastSyncResult.mcpsMerged}
+            </span>
+          </div>
+        )}
+      </div>
     </>
   );
 };

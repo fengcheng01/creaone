@@ -1,0 +1,41 @@
+import { randomUUID } from 'node:crypto';
+
+export const screenshot = 'data:image/png;base64,c2NyZWVuc2hvdA==';
+
+export function memoryBrowser() {
+  const states = new Map();
+  const work = new Map();
+  const temporary = new Map();
+  const closed = [];
+  function save(id, patch) {
+    const state = { sessionId: id, supported: true, mode: 'work', isOpen: false, isVisible: false,
+      url: '', title: '', handoffRequired: false, handoffReason: null, lastObservationId: null,
+      screenshotDataUrl: null, elements: [], error: null, ...states.get(id), ...patch, updatedAt: new Date().toISOString() };
+    states.set(id, state);
+    return state;
+  }
+  function storage(id) {
+    if (states.get(id).mode === 'work') return work;
+    if (!temporary.has(id)) temporary.set(id, new Map());
+    return temporary.get(id);
+  }
+  return {
+    closed, work, temporary, storage,
+    async open(id, mode, url) {
+      return save(id, { mode, url, isOpen: true, title: '测试页面', lastObservationId: null, screenshotDataUrl: null, elements: [],
+        handoffReason: new URL(url).pathname === '/login' ? '页面需要人工登录' : null });
+    },
+    async observe(id, mode) {
+      if (states.get(id)?.mode !== mode) return save(id, { mode, isOpen: false, url: '', title: '',
+        lastObservationId: null, screenshotDataUrl: null, elements: [] });
+      return save(id, { lastObservationId: randomUUID(), screenshotDataUrl: screenshot,
+        elements: [{ targetId: 'button', role: 'button', name: '提交', tag: 'button' }] });
+    },
+    async act(id) { return save(id, { lastObservationId: null, screenshotDataUrl: null, elements: [] }); },
+    async setVisibility(id, _mode, visible) { return save(id, { isVisible: visible }); },
+    async requestHumanHandoff(id) { return save(id, { isVisible: true, lastObservationId: null, screenshotDataUrl: null, elements: [] }); },
+    async resolveHandoff(id) { return save(id, { handoffReason: null }); },
+    async clearWorkStorage() { work.clear(); },
+    async closeSession(id) { states.delete(id); temporary.delete(id); closed.push(id); },
+  };
+}

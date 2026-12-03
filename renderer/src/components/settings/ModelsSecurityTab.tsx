@@ -9,6 +9,7 @@ import type {
   ModelProvider
 } from "../../types/contract";
 import { MODEL_PROVIDER_PRESETS, type ModelProviderPreset } from "../../data/modelPresets";
+import { formatContextWindowTag } from "../../utils/telemetry";
 import { useWorkbench } from "../../stores/workbench";
 
 /** 判断 API Base URL 是否为本机回环地址（Magpie / Ollama 等可免真实 Key） */
@@ -131,6 +132,9 @@ const DiscoveredModelPicker: React.FC<{
                 {item.isRoutingGroup && <span className="routing-badge">路由组</span>}
                 <span className="chip-id">{hasFriendly ? item.displayName : item.id}</span>
                 {hasFriendly && <span className="chip-sub">{item.id}</span>}
+                {typeof item.contextWindow === "number" && item.contextWindow > 0 && (
+                  <span className="chip-sub">{formatContextWindowTag(item.contextWindow)}</span>
+                )}
               </button>
             );
           })}

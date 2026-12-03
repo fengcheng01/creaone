@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict';
+import { statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+
+const [resources] = process.argv.slice(2);
+if (!resources) throw new Error('请传入打包后的 Resources 目录');
+const require = createRequire(import.meta.url);
+const builderRequire = createRequire(require.resolve('app-builder-lib'));
+const { listPackage, statFile } = builderRequire('@electron/asar');
+const archive = join(resources, 'app.asar');
+const paths = listPackage(archive).map(path => path.replaceAll('\\', '/'));
+for (const file of ['electron/dist/electron/main.js', 'electron/dist/electron/preload.cjs', 'renderer/dist/index.html']) {
+  assert.ok(paths.includes('/' + file), '打包缺少 ' + file);
+}
+const pdfEntry = paths.find(path => /^\/node_modules\/unpdf\/dist\/.*\.(?:mjs|cjs)$/u.test(path));
+assert.ok(pdfEntry, '打包缺少 unpdf 运行文件');
+for (const file of ['assets/builtin/plugins/.keep', pdfEntry.slice(1)]) {
+  const native = join(...file.split('/'));
+  assert.equal(statFile(archive, native).unpacked, true, '文件应在 ASAR 外解包：' + file);
+  assert.ok(statSync(join(resources, 'app.asar.unpacked', native)).isFile());
+}
+console.log('安装包资源已校验');

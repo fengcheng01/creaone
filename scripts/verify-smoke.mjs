@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import JSZip from 'jszip';
 import { createKeychain } from '../electron/keychain.ts';
 import { startRuntime } from '../src/runtime/server.ts';
+import { memoryBrowser, screenshot } from '../test/fixtures/browser-bridge.mjs';
 import { fakeMagpieModels, fakeSummary, startFakeModel } from '../test/fixtures/fake-model.mjs';
 
-async function* stream(response) {
+export async function* stream(response) {
   assert.equal(response.status, 200);
   let buffer = '';
   for await (const text of response.body.pipeThrough(new TextDecoderStream())) {
@@ -22,6 +26,90 @@ async function* stream(response) {
       if (type && data) yield { type, data: JSON.parse(data) };
     }
   }
+}
+
+async function verifyBrowserAndUpdate({ api, raw, id, browser }) {
+  const route = '/sessions/' + id + '/browser';
+  const url = 'https://example.test/';
+  await api(route + '/open', 'POST', { url, mode: 'work' });
+  browser.storage(id).set('smoke', 'work');
+  const observed = await api(route + '/observe', 'POST', {});
+  assert.equal(observed.screenshotDataUrl, screenshot);
+  assert.ok(observed.lastObservationId);
+  const action = { observationId: observed.lastObservationId, action: 'click', targetId: observed.elements[0].targetId };
+  await api(route + '/act', 'POST', action);
+  const stale = await raw(route + '/act', 'POST', action);
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).code, 40902);
+  await api(route + '/open', 'POST', { url, mode: 'ephemeral' });
+  assert.equal(browser.storage(id).has('smoke'), false);
+  assert.deepEqual(await api('/browser/work/clear', 'POST', {}), { cleared: true });
+  assert.equal(browser.work.size, 0);
+  const history = await api('/sessions/' + id + '/events');
+  assert.ok(history.some(event => event.type === 'browser_state_updated'));
+  assert.ok(!JSON.stringify(history).includes(screenshot));
+
+  const feed = createServer((_req, res) => res.end(JSON.stringify({ version: '9.0.0', notes: '冒烟更新' })));
+  feed.listen(0, '127.0.0.1');
+  await once(feed, 'listening');
+  try {
+    const feedUrl = 'http://127.0.0.1:' + feed.address().port + '/latest.json';
+    await api('/app/update/config', 'PATCH', { feedUrl, autoCheckOnStartup: false });
+    assert.deepEqual(await api('/app/update/config'), { feedUrl, autoCheckOnStartup: false });
+    const result = await api('/app/update/check', 'POST', { feedUrl });
+    assert.equal(result.hasUpdate, true);
+    assert.equal(result.latestVersion, '9.0.0');
+  } finally {
+    await new Promise(resolve => feed.close(resolve));
+  }
+}
+
+async function verifyOfficePlugins({ api, endpoint, token, timeout }) {
+  const { id } = await api('/sessions', 'POST', { workspaceId: 'personal', scene: 'office', title: '办公预览冒烟' });
+  const route = '/sessions/' + id;
+  const response = await fetch(endpoint + route + '/stream', { headers: { Authorization: 'Bearer ' + token }, signal: timeout });
+  const { turnId } = await api(route + '/messages', 'POST', { content: '发布办公预览' });
+  const previews = new Map();
+  for await (const { type, data } of stream(response)) {
+    if (data.turnId !== turnId) continue;
+    if (type === 'turn_error') assert.fail(JSON.stringify(data));
+    if (type === 'artifact_preview') previews.set(data.kind, data);
+    if (type === 'turn_completed') {
+      assert.equal(data.finishReason, 'stop');
+      break;
+    }
+  }
+  assert.equal(previews.size, 2);
+  assert.deepEqual(previews.get('table').payload.chart, { type: 'bar', labelKey: '类别', valueKey: '金额' });
+  assert.equal(previews.get('review').payload.items[0].level, '测试');
+  const history = await api(route + '/events');
+  assert.deepEqual(history.filter(event => event.type === 'artifact_preview').map(event => event.payload), [...previews.values()]);
+  for (const [kind, format] of [['table', 'excel'], ['review', 'word']]) {
+    const { filePath, bytes } = await api(route + '/export/' + format, 'POST', previews.get(kind).payload);
+    const output = readFileSync(filePath);
+    assert.equal(output.length, bytes);
+    assert.equal(output.subarray(0, 2).toString(), 'PK');
+  }
+
+  const archive = new JSZip().file('plugin.json', JSON.stringify({
+    id: 'office-smoke', name: '办公验证插件', version: '1',
+    skills: [{ name: '验证办公扩展', scene: 'office', contentMd: '验证热加载。' }],
+  }));
+  const { plugin, skillsAdded } = await api('/extensions/plugins/install', 'POST', {
+    fileName: 'office-smoke.zip', base64Data: await archive.generateAsync({ type: 'base64' }),
+  });
+  assert.equal(plugin.source, 'local');
+  assert.equal(skillsAdded, 1);
+  const reloaded = await api('/extensions/plugins/reload', 'POST');
+  assert.ok(reloaded.skills.some(skill => skill.pluginId === plugin.id));
+  assert.equal((await api('/extensions/plugins/' + plugin.id, 'DELETE')).deleted, true);
+
+  const bundle = { teamName: '本地冒烟团队', plugins: [{ id: 'team-smoke', name: '团队扩展', version: '1' }] };
+  const synced = await api('/extensions/team-bundle/sync', 'POST', { bundleJson: JSON.stringify(bundle) });
+  assert.equal(synced.pluginsMerged, 1);
+  assert.deepEqual(await api('/extensions/team-bundle'), {
+    subscriptionUrl: '', teamName: bundle.teamName, lastSyncedAt: synced.syncedAt,
+  });
 }
 
 async function verifyExtensions({ api, raw, fake, temp, workspace, endpoint, token, timeout }) {
@@ -195,7 +283,8 @@ export async function verifySmoke() {
     mkdirSync(project);
     writeFileSync(join(project, 'demo.txt'), '初始内容\n');
     fake = await startFakeModel();
-    runtime = await startRuntime({ host: createKeychain() });
+    const browser = memoryBrowser();
+    runtime = await startRuntime({ host: { ...createKeychain(), browser } });
     const { baseUrl, token } = runtime.config;
     const endpoint = baseUrl.endsWith('/api/v1') ? baseUrl : baseUrl + '/api/v1';
     const raw = (path, method = 'GET', body) => fetch(endpoint + path, {
@@ -373,8 +462,12 @@ export async function verifySmoke() {
       if (type === 'turn_error') assert.fail(JSON.stringify(data));
       if (type === 'turn_completed') {
         assert.equal(data.finishReason, 'aborted');
+        stage = '验证办公预览、导出、插件热加载与团队配置';
+        await verifyOfficePlugins({ api, endpoint, token, timeout });
         stage = '验证本机技能、模型发现、Magpie 和 MCP';
         await verifyExtensions({ api, raw, fake, temp, workspace, endpoint, token, timeout });
+        stage = '验证工作浏览器隔离、一次性观察与更新清单';
+        await verifyBrowserAndUpdate({ api, raw, id, browser });
         return;
       }
     }

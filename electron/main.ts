@@ -1,15 +1,17 @@
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, Tray } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, shell, Tray } from 'electron';
 import type { IpcMainInvokeEvent } from 'electron';
 import { startRuntime } from '../src/runtime/server.ts';
 import type { Runtime } from '../src/runtime/server.ts';
-import { VERSION } from '../src/shared/contract.ts';
+import { isHttpUrl } from '../src/shared/contract.ts';
+import { createBrowserHost } from './browser-host.ts';
 import { createKeychain } from './keychain.ts';
 
 let window: BrowserWindow | undefined;
 let tray: Tray | undefined;
 let runtime: Runtime | undefined;
+let browser: ReturnType<typeof createBrowserHost> | undefined;
 let quitting = false;
 let stopped = false;
 let rendererUrl: URL;
@@ -55,7 +57,17 @@ function setupIpc() {
   });
   ipcMain.handle('creaone:platform', event => {
     trusted(event);
-    return { platform: process.platform, version: VERSION };
+    return { platform: process.platform, version: app.getVersion() };
+  });
+  ipcMain.handle('creaone:open-external', async (event, url: unknown) => {
+    trusted(event);
+    if (!isHttpUrl(url)) return { opened: false };
+    try {
+      await shell.openExternal(new URL(url).href);
+      return { opened: true };
+    } catch {
+      return { opened: false };
+    }
   });
 }
 
@@ -84,7 +96,10 @@ async function bootstrap() {
     rendererUrl.username || rendererUrl.password)) {
     throw new Error('开发服务器必须使用本机回环地址');
   }
-  runtime = await startRuntime({ host: createKeychain(safeStorage) });
+  browser = createBrowserHost();
+  runtime = await startRuntime({
+    host: { ...createKeychain(safeStorage), browser }, appPath: app.getAppPath(), version: app.getVersion(),
+  });
   const health = await fetch(runtime.config.baseUrl + '/health', { signal: AbortSignal.timeout(5000) });
   if (!health.ok || (await health.json() as { code?: number }).code !== 0) throw new Error('本机运行时未就绪');
 
@@ -136,7 +151,7 @@ if (!app.requestSingleInstanceLock()) {
       try {
         globalShortcut.unregisterAll();
         tray?.destroy();
-        await runtime?.close();
+        try { await runtime?.close(); } finally { await browser?.close(); }
       } finally {
         stopped = true;
         app.quit();

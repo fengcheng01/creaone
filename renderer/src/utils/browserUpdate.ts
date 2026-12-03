@@ -1,0 +1,235 @@
+/**
+ * Wave 2 工作浏览器 URL 校验、SSE 接管状态归并与轻量更新检查纯函数工具模块
+ */
+
+import type {
+  BrowserSessionState,
+  CreaOneHostBridge,
+  SseBrowserHandoffRequiredPayload,
+  SseBrowserHandoffResolvedPayload,
+  UpdateCheckResult
+} from "../types/contract.ts";
+
+/**
+ * 规范化并安全校验工作浏览器目标 URL：
+ * - 严格拒绝 javascript: / file: / data: / chrome: / about: / vbscript: 等非 http/https 协议
+ * - 对无协议头的域名/本地地址自动补全 https://
+ */
+export function normalizeBrowserUrl(
+  rawUrl: string
+): { ok: true; url: string } | { ok: false; message: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { ok: false, message: "请输入要访问的网页地址" };
+  }
+
+  // 检测显式协议头（如 javascript:、file:、data:、chrome:、ftp: 等）
+  const explicitSchemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$/);
+  let candidate = trimmed;
+
+  if (explicitSchemeMatch) {
+    const scheme = explicitSchemeMatch[1].toLowerCase();
+    // 排除 localhost:3000 或 127.0.0.1:8080 这类“主机名:端口”被误判为协议的情况
+    const afterColon = explicitSchemeMatch[2];
+    const looksLikeHostPort =
+      /^[a-zA-Z0-9.-]+$/.test(explicitSchemeMatch[1]) && /^\d+(\/.*|\?.*|#.*)?$/.test(afterColon);
+
+    if (looksLikeHostPort) {
+      candidate = `http://${trimmed}`;
+    } else if (scheme !== "http" && scheme !== "https") {
+      return {
+        ok: false,
+        message: `安全门禁已拦截协议「${scheme}:」，仅允许访问 http:// 或 https:// 网页`
+      };
+    } else if (!/^https?:\/\//i.test(trimmed)) {
+      return {
+        ok: false,
+        message: "请输入完整的 http:// 或 https:// 网址"
+      };
+    }
+  } else if (trimmed.startsWith("//")) {
+    candidate = `https:${trimmed}`;
+  } else {
+    // 对回环地址默认补 http://，其余公网域名默认补 https://
+    const isLocalHost = /^(localhost|127\.0\.0\.1|\[::1\])([:/?#]|$)/i.test(trimmed);
+    candidate = `${isLocalHost ? "http" : "https"}://${trimmed}`;
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return {
+        ok: false,
+        message: `仅允许 http:// 或 https:// 协议（当前为 ${parsed.protocol}）`
+      };
+    }
+    if (!parsed.hostname) {
+      return { ok: false, message: "请输入有效的网页主机名" };
+    }
+    return { ok: true, url: parsed.toString() };
+  } catch {
+    return { ok: false, message: "网页地址格式无效，请检查后重试" };
+  }
+}
+
+/** 规范化更新配置补丁中的 feedUrl，确保提交给后端的始终是带协议的完整 http/https 地址 */
+export function normalizeUpdateFeedPatch<T extends { feedUrl?: string }>(
+  patch: T
+): { ok: true; patch: T } | { ok: false; message: string } {
+  if (patch.feedUrl === undefined) {
+    return { ok: true, patch };
+  }
+  const normalized = normalizeBrowserUrl(patch.feedUrl);
+  if (!normalized.ok) {
+    return normalized;
+  }
+  return { ok: true, patch: { ...patch, feedUrl: normalized.url } };
+}
+
+/**
+ * 收到 browser_handoff_required SSE 时合并生成最新 BrowserSessionState
+ * 若当前已有同会话状态，完整保留截图、语义元素、标题与 observationId
+ */
+export function mergeBrowserStateOnHandoffRequired(
+  prev: BrowserSessionState | null,
+  payload: SseBrowserHandoffRequiredPayload
+): BrowserSessionState {
+  const now = new Date().toISOString();
+  if (prev && prev.sessionId === payload.sessionId) {
+    return {
+      ...prev,
+      supported: true,
+      mode: payload.mode,
+      isOpen: true,
+      isVisible: true,
+      url: payload.url || prev.url,
+      handoffRequired: true,
+      handoffReason: payload.reason || "请完成登录或验证操作后交还给 Agent",
+      error: null,
+      updatedAt: now
+    };
+  }
+  return {
+    sessionId: payload.sessionId,
+    supported: true,
+    mode: payload.mode,
+    isOpen: true,
+    isVisible: true,
+    url: payload.url || "",
+    title: "",
+    handoffRequired: true,
+    handoffReason: payload.reason || "请完成登录或验证操作后交还给 Agent",
+    lastObservationId: null,
+    screenshotDataUrl: null,
+    elements: [],
+    error: null,
+    updatedAt: now
+  };
+}
+
+/**
+ * 收到 browser_handoff_resolved SSE 时清除人工接管标记并同步 URL
+ */
+export function mergeBrowserStateOnHandoffResolved(
+  prev: BrowserSessionState | null,
+  payload: SseBrowserHandoffResolvedPayload
+): BrowserSessionState | null {
+  if (!prev || prev.sessionId !== payload.sessionId) {
+    return prev;
+  }
+  return {
+    ...prev,
+    url: payload.url || prev.url,
+    handoffRequired: false,
+    handoffReason: null,
+    updatedAt: new Date().toISOString()
+  };
+}
+
+/**
+ * 判断左下角温和版本更新提示条是否应当显示
+ */
+export function shouldShowUpdateBanner(
+  result: UpdateCheckResult | null,
+  dismissed: boolean
+): boolean {
+  return Boolean(result && result.hasUpdate && !dismissed);
+}
+
+/**
+ * 统一格式化版本号展示标签（确保带小写 v 前缀）
+ */
+export function formatVersionTag(version: string | null | undefined): string {
+  const raw = (version ?? "").trim();
+  if (!raw) return "v0.1.0";
+  if (/^v/i.test(raw)) return `v${raw.slice(1)}`;
+  return `v${raw}`;
+}
+
+/**
+ * 格式化当前宿主平台展示名称
+ */
+export function formatPlatformLabel(platform?: string | null): string {
+  if (platform === "win32") return "Windows (win32)";
+  if (platform === "darwin") return "macOS (darwin)";
+  if (platform === "linux") return "Linux (linux)";
+  if (typeof navigator !== "undefined") {
+    const ua = navigator.userAgent.toLowerCase();
+    if (ua.includes("mac")) return "macOS (Web 预览)";
+    if (ua.includes("win")) return "Windows (Web 预览)";
+    if (ua.includes("linux")) return "Linux (Web 预览)";
+  }
+  return "桌面运行环境";
+}
+
+/**
+ * 安全外部打开链接：
+ * - 严格限定仅允许 http: / https: 协议
+ * - 优先通过 Electron Preload window.creaoneHost.openExternal 打开系统默认浏览器
+ * - 无宿主桥时在浏览器环境回退 window.open
+ */
+export async function openExternalSafe(
+  url: string,
+  hostBridge?: Pick<CreaOneHostBridge, "openExternal"> | null
+): Promise<{ ok: boolean; error?: string }> {
+  const trimmed = url.trim();
+  if (!trimmed) {
+    return { ok: false, error: "下载或外链地址为空" };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "外部链接格式无效" };
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return {
+      ok: false,
+      error: `安全策略禁止外部打开非 HTTP/HTTPS 链接（${parsed.protocol}）`
+    };
+  }
+
+  const safeHref = parsed.toString();
+  if (hostBridge?.openExternal) {
+    try {
+      const res = await hostBridge.openExternal(safeHref);
+      return res.opened
+        ? { ok: true }
+        : { ok: false, error: "系统未能打开该外部链接" };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "调用系统浏览器打开链接失败"
+      };
+    }
+  }
+
+  if (typeof window !== "undefined" && typeof window.open === "function") {
+    window.open(safeHref, "_blank", "noopener,noreferrer");
+    return { ok: true };
+  }
+
+  return { ok: false, error: "当前运行环境不支持外部链接打开" };
+}

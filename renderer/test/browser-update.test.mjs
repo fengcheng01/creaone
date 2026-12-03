@@ -1,0 +1,170 @@
+/**
+ * Wave 2 前端浏览器 URL 安全门禁、SSE 接管归并与轻量更新纯函数单测
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  formatPlatformLabel,
+  formatVersionTag,
+  mergeBrowserStateOnHandoffRequired,
+  mergeBrowserStateOnHandoffResolved,
+  normalizeBrowserUrl,
+  normalizeUpdateFeedPatch,
+  openExternalSafe,
+  shouldShowUpdateBanner
+} from "../src/utils/browserUpdate.ts";
+
+test("normalizeBrowserUrl 放行并规范化 http/https 与无协议域名，拒绝危险协议", () => {
+  assert.deepEqual(normalizeBrowserUrl("https://github.com/fengcheng01/creaone"), {
+    ok: true,
+    url: "https://github.com/fengcheng01/creaone"
+  });
+  assert.deepEqual(normalizeBrowserUrl("github.com/fengcheng01"), {
+    ok: true,
+    url: "https://github.com/fengcheng01"
+  });
+  assert.deepEqual(normalizeBrowserUrl("localhost:47123/health"), {
+    ok: true,
+    url: "http://localhost:47123/health"
+  });
+  assert.deepEqual(normalizeBrowserUrl("127.0.0.1:3000"), {
+    ok: true,
+    url: "http://127.0.0.1:3000/"
+  });
+
+  for (const dangerous of [
+    "",
+    "   ",
+    "javascript:alert(1)",
+    "FILE:///C:/Windows/System32",
+    "data:text/html,<script>alert(1)</script>",
+    "chrome://settings",
+    "about:blank",
+    "vbscript:msgbox(1)"
+  ]) {
+    const res = normalizeBrowserUrl(dangerous);
+    assert.equal(res.ok, false, `预期拒绝危险或空地址: ${dangerous}`);
+  }
+});
+
+test("mergeBrowserStateOnHandoffRequired 与 Resolved 正确归并并保留已有截图与元素", () => {
+  const prevState = {
+    sessionId: "sess-1",
+    supported: true,
+    mode: "work",
+    isOpen: true,
+    isVisible: false,
+    url: "https://sso.company.internal/login",
+    title: "企业统一登录",
+    handoffRequired: false,
+    handoffReason: null,
+    lastObservationId: "obs-123",
+    screenshotDataUrl: "data:image/png;base64,AAAA",
+    elements: [{ targetId: "el-1", role: "button", name: "登录", tag: "button" }],
+    error: null,
+    updatedAt: "2026-12-02T10:00:00.000Z"
+  };
+
+  const afterReq = mergeBrowserStateOnHandoffRequired(prevState, {
+    sessionId: "sess-1",
+    turnId: "turn-1",
+    mode: "work",
+    reason: "需要人工完成 SSO 扫码登录",
+    url: "https://sso.company.internal/qr"
+  });
+
+  assert.equal(afterReq.handoffRequired, true);
+  assert.equal(afterReq.handoffReason, "需要人工完成 SSO 扫码登录");
+  assert.equal(afterReq.isVisible, true);
+  assert.equal(afterReq.url, "https://sso.company.internal/qr");
+  assert.equal(afterReq.screenshotDataUrl, "data:image/png;base64,AAAA");
+  assert.equal(afterReq.elements.length, 1);
+  assert.equal(afterReq.lastObservationId, "obs-123");
+
+  const afterRes = mergeBrowserStateOnHandoffResolved(afterReq, {
+    sessionId: "sess-1",
+    action: "resume",
+    url: "https://sso.company.internal/dashboard"
+  });
+
+  assert.equal(afterRes?.handoffRequired, false);
+  assert.equal(afterRes?.handoffReason, null);
+  assert.equal(afterRes?.url, "https://sso.company.internal/dashboard");
+});
+
+test("shouldShowUpdateBanner、formatVersionTag 与 formatPlatformLabel 行为符合预期", () => {
+  const withUpdate = {
+    currentVersion: "0.1.0",
+    latestVersion: "0.2.0",
+    hasUpdate: true,
+    notes: "新增工作浏览器",
+    publishedAt: "2026-12-02T12:00:00.000Z",
+    downloadUrl: "https://example.com/CreaOne-0.2.0.exe",
+    feedUrl: "https://example.com/latest.json",
+    checkedAt: "2026-12-02T12:01:00.000Z"
+  };
+
+  assert.equal(shouldShowUpdateBanner(null, false), false);
+  assert.equal(shouldShowUpdateBanner({ ...withUpdate, hasUpdate: false }, false), false);
+  assert.equal(shouldShowUpdateBanner(withUpdate, false), true);
+  assert.equal(shouldShowUpdateBanner(withUpdate, true), false);
+
+  assert.equal(formatVersionTag("0.2.0"), "v0.2.0");
+  assert.equal(formatVersionTag("V0.2.0"), "v0.2.0");
+  assert.equal(formatVersionTag(""), "v0.1.0");
+
+  assert.equal(formatPlatformLabel("win32"), "Windows (win32)");
+  assert.equal(formatPlatformLabel("darwin"), "macOS (darwin)");
+  assert.equal(formatPlatformLabel("linux"), "Linux (linux)");
+});
+
+test("ISS-001: normalizeUpdateFeedPatch 自动补全协议并回传规范化 URL，拒绝危险协议", () => {
+  assert.deepEqual(
+    normalizeUpdateFeedPatch({
+      feedUrl: "github.com/fengcheng01/creaone/releases/latest/download/latest.json",
+      autoCheckOnStartup: true
+    }),
+    {
+      ok: true,
+      patch: {
+        feedUrl: "https://github.com/fengcheng01/creaone/releases/latest/download/latest.json",
+        autoCheckOnStartup: true
+      }
+    }
+  );
+  assert.deepEqual(
+    normalizeUpdateFeedPatch({ feedUrl: "127.0.0.1:8080/latest.json" }),
+    {
+      ok: true,
+      patch: { feedUrl: "http://127.0.0.1:8080/latest.json" }
+    }
+  );
+  assert.deepEqual(
+    normalizeUpdateFeedPatch({ autoCheckOnStartup: false }),
+    {
+      ok: true,
+      patch: { autoCheckOnStartup: false }
+    }
+  );
+  assert.equal(normalizeUpdateFeedPatch({ feedUrl: "file:///C:/latest.json" }).ok, false);
+  assert.equal(normalizeUpdateFeedPatch({ feedUrl: "javascript:alert(1)" }).ok, false);
+});
+
+test("openExternalSafe 仅允许 http/https 协议并优先通过宿主桥打开", async () => {
+  const openedUrls = [];
+  const mockHost = {
+    async openExternal(url) {
+      openedUrls.push(url);
+      return { opened: true };
+    }
+  };
+
+  const blocked = await openExternalSafe("file:///C:/test.exe", mockHost);
+  assert.equal(blocked.ok, false);
+  assert.equal(openedUrls.length, 0);
+
+  const allowed = await openExternalSafe("https://github.com/fengcheng01/creaone/releases", mockHost);
+  assert.equal(allowed.ok, true);
+  assert.deepEqual(openedUrls, ["https://github.com/fengcheng01/creaone/releases"]);
+});

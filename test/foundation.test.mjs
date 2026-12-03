@@ -272,7 +272,7 @@ test('非 Electron 测试宿主支持密钥往返与前缀校验', async () => {
   assert.throws(() => keychain.decrypt('example-secret'));
 });
 
-test('沙盒 preload 在精简的 CommonJS 环境只暴露四个 IPC 方法', () => {
+test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法', () => {
   const source = readFileSync(new URL('../electron/preload.cts', import.meta.url), 'utf8');
   const config = JSON.parse(readFileSync(new URL('../tsconfig.json', import.meta.url), 'utf8'));
   const { options } = ts.convertCompilerOptionsFromJson(config.compilerOptions, process.cwd());
@@ -288,8 +288,9 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露四个 IPC 方法', ()
       ipcRenderer: { invoke: (...args) => args },
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['getPlatformInfo', 'getRuntimeConfig', 'pickDirectory', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['getPlatformInfo', 'getRuntimeConfig', 'openExternal', 'pickDirectory', 'windowControl']);
   assert.deepEqual(bridge.windowControl('minimize'), ['creaone:window', 'minimize']);
+  assert.deepEqual(bridge.openExternal('https://example.test/'), ['creaone:open-external', 'https://example.test/']);
 });
 
 test('Shell 命令串需要审批且不能作为脚本执行', async t => {

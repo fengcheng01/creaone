@@ -3,10 +3,11 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
-import { DEFAULT_CONTEXT_WINDOW, DEFAULT_TITLE, PERSONAL_WORKSPACE_ID, schemas } from '../shared/contract.ts';
+import { DEFAULT_CONTEXT_WINDOW, DEFAULT_TITLE, DEFAULT_UPDATE_CONFIG, PERSONAL_WORKSPACE_ID, schemas, updateConfigSchema } from '../shared/contract.ts';
 import type {
   DiscoveredSkill, HistoryEvent, HostBridge, Input, McpConnection, McpServer, Memory, ModelProvider, Plugin, Role, Scene, Session, SessionStats,
   Skill, Workspace,
+  TeamBundleConfig, UpdateConfig,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
@@ -32,6 +33,11 @@ type McpConfig = Pick<McpServer, 'connectionCipher' | 'riskLevel' | 'tools'>;
 type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: string; enabled: number };
 type EventRow = Omit<HistoryEvent, 'payload'> & { payloadJson: string };
 type SessionRow = Omit<Session, 'stats'> & { statsJson: string };
+export type LoadedPlugin = Pick<Plugin, 'id' | 'name' | 'version' | 'source' | 'description' | 'lastError'> & {
+  installPath: string | null;
+  installedFromZip?: boolean;
+};
+export type LoadedSkill = Omit<Skill, 'enabled'>;
 
 function sessionValue({ statsJson, ...row }: SessionRow): Session {
   const stats: SessionStats = {
@@ -87,6 +93,19 @@ export class Store {
   }
 
   transaction<T>(work: () => T): T {
+    if (this.db.isTransaction) {
+      const point = 'nested_' + randomUUID().replaceAll('-', '');
+      this.db.exec('SAVEPOINT ' + point);
+      try {
+        const value = work();
+        this.db.exec('RELEASE ' + point);
+        return value;
+      } catch (error) {
+        this.db.exec('ROLLBACK TO ' + point);
+        this.db.exec('RELEASE ' + point);
+        throw error;
+      }
+    }
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const value = work();
@@ -250,8 +269,58 @@ export class Store {
     };
   }
 
+  pluginRecords() {
+    const rows = this.all<Omit<LoadedPlugin, 'installedFromZip'> & { installedFromZip: number }>('SELECT ' + pluginColumns +
+      ",install_path AS installPath, COALESCE(manifest_json ->> 'installedFromZip',0) AS installedFromZip FROM plugins ORDER BY rowid");
+    return rows.map(row => ({ ...row, installedFromZip: Boolean(row.installedFromZip) }));
+  }
+
+  saveLoadedPlugin({ id, name, version, source, description, installPath, lastError, installedFromZip = false }: LoadedPlugin) {
+    this.run(`INSERT INTO plugins(id,name,version,source,description,install_path,manifest_json,enabled,status,last_error,updated_at)
+      VALUES (?,?,?,?,?,?,?,1,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name,version=excluded.version,source=excluded.source,
+      description=excluded.description,install_path=excluded.install_path,manifest_json=excluded.manifest_json,
+      status=CASE WHEN excluded.last_error IS NOT NULL THEN 'error' WHEN plugins.enabled=0 THEN 'disabled' ELSE 'ready' END,
+      last_error=excluded.last_error,updated_at=excluded.updated_at`,
+    id, name, version, source, description, installPath, JSON.stringify({ id, name, version, description, installedFromZip }),
+    lastError === null ? 'ready' : 'error', lastError, now());
+  }
+
+  saveLoadedSkill(skill: LoadedSkill) {
+    const { id, pluginId, source, scene, name, description, installPath, contentMd } = skill;
+    const saved = this.run(`INSERT INTO skills(id,plugin_id,source,scene,name,description,install_path,content_md,enabled,scanned_at)
+      VALUES (?,?,?,?,?,?,?,?,1,?)
+      ON CONFLICT(id) DO UPDATE SET plugin_id=excluded.plugin_id,scene=excluded.scene,name=excluded.name,
+        description=excluded.description,install_path=excluded.install_path,content_md=excluded.content_md,scanned_at=excluded.scanned_at
+      WHERE skills.source=excluded.source AND (skills.plugin_id IS NOT excluded.plugin_id OR skills.scene IS NOT excluded.scene
+        OR skills.name IS NOT excluded.name OR skills.description IS NOT excluded.description
+        OR skills.install_path IS NOT excluded.install_path OR skills.content_md IS NOT excluded.content_md)`,
+    id, pluginId, source, scene, name, description, installPath, contentMd, now());
+    return Boolean(saved.changes);
+  }
+
+  teamBundleConfig(): TeamBundleConfig {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='team_bundle'");
+    return row ? JSON.parse(row.value) as TeamBundleConfig : { subscriptionUrl: '', lastSyncedAt: null, teamName: null };
+  }
+
+  saveTeamBundleConfig(config: TeamBundleConfig) {
+    this.run("INSERT INTO app_settings VALUES ('team_bundle',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", JSON.stringify(config));
+  }
+
+  updateConfig(): UpdateConfig {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='update_config'");
+    return row ? updateConfigSchema.parse(JSON.parse(row.value)) : { ...DEFAULT_UPDATE_CONFIG };
+  }
+
+  patchUpdateConfig(patch: Partial<UpdateConfig>): UpdateConfig {
+    const config = { ...this.updateConfig(), ...patch };
+    this.run("INSERT INTO app_settings VALUES ('update_config',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", JSON.stringify(config));
+    return config;
+  }
+
   togglePlugin(id: string, enabled: boolean) {
-    if (!this.run('UPDATE plugins SET enabled=?,status=?,updated_at=? WHERE id=?',
+    if (!this.run("UPDATE plugins SET enabled=?,status=CASE WHEN last_error IS NOT NULL THEN 'error' ELSE ? END,updated_at=? WHERE id=?",
       Number(enabled), enabled ? 'ready' : 'disabled', now(), id).changes) {
       throw new ApiError(40401, '插件不存在');
     }
@@ -307,6 +376,31 @@ export class Store {
 
   mcpServers() {
     return this.all<McpRow>('SELECT ' + mcpColumns + ' FROM mcp_servers ORDER BY rowid').map(mcpValue);
+  }
+
+  enabledMcpServers() {
+    return this.all<McpRow>('SELECT ' + mcpColumns + `
+      FROM mcp_servers WHERE enabled=1 AND (plugin_id IS NULL OR plugin_id IN
+        (SELECT id FROM plugins WHERE enabled=1 AND status='ready')) ORDER BY rowid`).map(mcpValue);
+  }
+
+  saveMcpTemplate(id: string, pluginId: string | null, input: Input<'mcp'>, host: HostBridge) {
+    const row = this.get<McpRow>('SELECT ' + mcpColumns + ' FROM mcp_servers WHERE id=?', id);
+    const old = row && mcpValue(row);
+    const connection: McpConnection = input.transport === 'stdio'
+      ? { command: input.command, args: input.args, env: input.env }
+      : { url: input.url, headers: input.headers };
+    const riskLevel = input.riskLevel ?? 'L3';
+    if (old?.name === input.name && old.transport === input.transport && old.riskLevel === riskLevel &&
+        JSON.stringify(this.mcpConnection(old, host)) === JSON.stringify(connection)) return false;
+    const config: McpConfig = { connectionCipher: host.encrypt(JSON.stringify(connection)), riskLevel, tools: [] };
+    // 新增或改动的外部模板须由用户在 MCP 设置中启用。
+    this.run(`INSERT INTO mcp_servers(id,plugin_id,name,transport,config_json,enabled,status,updated_at)
+      VALUES (?,?,?,?,?,0,'idle',?)
+      ON CONFLICT(id) DO UPDATE SET name=excluded.name,transport=excluded.transport,config_json=excluded.config_json,
+        enabled=0,status='idle',last_error=NULL,updated_at=excluded.updated_at`,
+    id, pluginId, input.name, input.transport, JSON.stringify(config), now());
+    return true;
   }
 
   mcpServer(id: string) {

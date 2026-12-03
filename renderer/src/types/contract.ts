@@ -10,7 +10,7 @@ export type SceneType = "coding" | "triage" | "review" | "office";
 export type RightTabType = "diff" | "table" | "review" | "browser";
 
 /** 设置中心 Tab */
-export type SettingsTabType = "plugins" | "models" | "mcp" | "memory";
+export type SettingsTabType = "plugins" | "models" | "mcp" | "memory" | "about";
 
 /** 工作空间类型 */
 export type WorkspaceKind = "coding" | "personal";
@@ -358,6 +358,110 @@ export interface UpdateSkillStateInput {
   scene?: SceneType;
 }
 
+/* ============================================================================
+   插件热安装、卸载与团队配置包契约（契约扩展 J）
+   ============================================================================ */
+
+/** 本地 .zip 插件安装请求体 */
+export interface InstallPluginZipInput {
+  fileName: string;
+  base64Data: string;
+}
+
+/** 本地 .zip 插件安装响应 */
+export interface InstallPluginZipResult {
+  plugin: ExtensionPlugin;
+  skillsAdded: number;
+}
+
+/** 团队配置包订阅状态响应 */
+export interface TeamBundleConfig {
+  subscriptionUrl: string;
+  lastSyncedAt: string | null;
+  teamName: string | null;
+}
+
+/** 团队配置包导入或 URL 同步请求体 */
+export interface SyncTeamBundleInput {
+  url?: string;
+  bundleJson?: string;
+}
+
+/** 团队配置包同步结果 */
+export interface TeamBundleSyncResult {
+  teamName: string;
+  modelsMerged: number;
+  pluginsMerged: number;
+  skillsMerged: number;
+  mcpsMerged: number;
+  syncedAt: string;
+}
+
+/* ============================================================================
+   结构化办公表格/评审预览与导出契约（契约扩展 I）
+   ============================================================================ */
+
+/** 表格单元格标量类型 */
+export type TableCellValue = string | number | boolean | null;
+
+/** 表格内联 SVG 图表配置 */
+export interface TablePreviewChart {
+  type: "bar" | "line";
+  labelKey: string;
+  valueKey: string;
+  unit?: string;
+}
+
+/** 表格与图表预览载荷 */
+export interface TablePreviewPayload {
+  kind: "table";
+  title: string;
+  columns: string[];
+  rows: Array<Record<string, TableCellValue>>;
+  chart?: TablePreviewChart;
+}
+
+/** 需求评审条目风险/类别等级 */
+export type ReviewItemLevel = "高危" | "中危" | "边界" | "测试";
+
+/** 需求评审清单单条条目 */
+export interface ReviewChecklistItem {
+  id: string;
+  level: ReviewItemLevel;
+  text: string;
+  done: boolean;
+}
+
+/** 需求评审清单预览载荷 */
+export interface ReviewChecklistPayload {
+  kind: "review";
+  title: string;
+  summary: string;
+  items: ReviewChecklistItem[];
+}
+
+/** 导出当前表格为 Excel 请求体 */
+export interface ExportExcelInput {
+  title: string;
+  columns: string[];
+  rows: Array<Record<string, unknown>>;
+  fileName?: string;
+}
+
+/** 导出当前评审/报告为 Word 请求体 */
+export interface ExportWordInput {
+  title: string;
+  summary: string;
+  items: Array<{ level: string; text: string; done: boolean }>;
+  fileName?: string;
+}
+
+/** 办公文档导出响应 */
+export interface ExportArtifactResult {
+  filePath: string;
+  bytes: number;
+}
+
 /** 两级记忆条目（接口 12） */
 export interface MemoryItem {
   id: string;
@@ -515,6 +619,7 @@ export interface SseTurnCompletedPayload {
   sessionId: string;
   turnId: string;
   finishReason: "stop" | "aborted";
+  stats?: SessionStats;
 }
 
 export interface SseTurnErrorPayload {
@@ -539,6 +644,172 @@ export interface SseSessionCompactedPayload {
   summaryText: string;
   compactedBeforeSeq: number;
   stats: SessionStats;
+  /** true 表示由 75% 上下文阈值自动触发换窗摘要 */
+  auto?: boolean;
+}
+
+/** SSE 结构化预览事件载荷（表格与图表 / 评审清单） */
+export type SseArtifactPreviewPayload =
+  | {
+      sessionId: string;
+      turnId: string;
+      kind: "table";
+      payload: TablePreviewPayload;
+    }
+  | {
+      sessionId: string;
+      turnId: string;
+      kind: "review";
+      payload: ReviewChecklistPayload;
+    };
+
+/** SSE Subagent 启动事件载荷（契约扩展 K） */
+export interface SseSubagentStartedPayload {
+  sessionId: string;
+  turnId: string;
+  subagentId: string;
+  role: string;
+  task: string;
+}
+
+/** SSE Subagent 完成事件载荷（契约扩展 K） */
+export interface SseSubagentCompletedPayload {
+  sessionId: string;
+  turnId: string;
+  subagentId: string;
+  role: string;
+  ok: boolean;
+  summary: string;
+  durationMs: number;
+}
+
+/** Subagent SSE 事件联合类型 */
+export type SubagentEventPayload = SseSubagentStartedPayload | SseSubagentCompletedPayload;
+
+/* ============================================================================
+   Wave 2：双会话工作浏览器、人工接管与轻量检查更新契约
+   ============================================================================ */
+
+/** 工作浏览器会话隔离模式 */
+export type BrowserMode = "work" | "ephemeral";
+
+/** 工作浏览器受控动作白名单类型 */
+export type BrowserActionType = "click" | "type" | "press" | "select" | "scroll" | "back" | "reload";
+
+/** 页面语义可交互元素信息 */
+export interface BrowserElementInfo {
+  targetId: string;
+  role: string;
+  name: string;
+  tag: string;
+  disabled?: boolean;
+  valuePreview?: string;
+  box?: { x: number; y: number; width: number; height: number };
+}
+
+/** 会话关联的工作浏览器实时状态 */
+export interface BrowserSessionState {
+  sessionId: string;
+  supported: boolean;
+  mode: BrowserMode;
+  isOpen: boolean;
+  isVisible: boolean;
+  url: string;
+  title: string;
+  handoffRequired: boolean;
+  handoffReason: string | null;
+  lastObservationId: string | null;
+  screenshotDataUrl: string | null;
+  elements: BrowserElementInfo[];
+  error: string | null;
+  updatedAt: string;
+}
+
+/** 打开工作浏览器 URL 请求体 */
+export interface OpenBrowserInput {
+  mode?: BrowserMode;
+  url: string;
+}
+
+/** 刷新工作浏览器观察截图与元素请求体 */
+export interface ObserveBrowserInput {
+  mode?: BrowserMode;
+}
+
+/** 执行工作浏览器受控动作请求体 */
+export interface ActBrowserInput {
+  observationId: string;
+  action: BrowserActionType;
+  targetId?: string;
+  text?: string;
+  key?: string;
+  deltaY?: number;
+}
+
+/** 切换工作浏览器独立窗口显隐请求体 */
+export interface SetBrowserVisibilityInput {
+  visible: boolean;
+}
+
+/** 人工接管处置请求体 */
+export interface ResolveBrowserHandoffInput {
+  action: "resume" | "cancel";
+}
+
+/** 更新检查配置 */
+export interface UpdateConfig {
+  feedUrl: string;
+  autoCheckOnStartup: boolean;
+}
+
+/** 局部更新检查配置请求体 */
+export interface UpdateConfigPatch {
+  feedUrl?: string;
+  autoCheckOnStartup?: boolean;
+}
+
+/** 单平台发布包资产描述 */
+export interface UpdateDownloadAsset {
+  fileName: string;
+  url: string;
+  sha256?: string;
+}
+
+/** 轻量检查更新响应结果 */
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  notes: string;
+  publishedAt: string | null;
+  downloadUrl: string | null;
+  feedUrl: string;
+  checkedAt: string;
+  downloads?: Record<string, UpdateDownloadAsset>;
+}
+
+/** 立即检查更新请求体 */
+export interface CheckUpdateInput {
+  feedUrl?: string;
+}
+
+/** SSE 工作浏览器状态实时更新事件载荷 */
+export type SseBrowserStateUpdatedPayload = BrowserSessionState & { turnId?: string };
+
+/** SSE 人工接管请求事件载荷 */
+export interface SseBrowserHandoffRequiredPayload {
+  sessionId: string;
+  turnId: string;
+  mode: BrowserMode;
+  reason: string;
+  url: string;
+}
+
+/** SSE 人工接管处置完成事件载荷 */
+export interface SseBrowserHandoffResolvedPayload {
+  sessionId: string;
+  action: "resume" | "cancel";
+  url: string;
 }
 
 /* ============================================================================
@@ -550,6 +821,7 @@ export interface CreaOneHostBridge {
   pickDirectory(): Promise<string | null>;
   windowControl(action: "minimize" | "maximize" | "close-to-tray"): Promise<void>;
   getPlatformInfo(): Promise<{ platform: "win32" | "darwin" | "linux"; version: string }>;
+  openExternal(url: string): Promise<{ opened: boolean }>;
 }
 
 declare global {
@@ -572,6 +844,17 @@ export interface ToolTraceItem {
   ok?: boolean;
   summary?: string;
   output?: unknown;
+  durationMs?: number;
+}
+
+/** 单个 Subagent 只读子代理调度状态条目 */
+export interface SubagentTraceItem {
+  subagentId: string;
+  role: string;
+  task: string;
+  status: "running" | "done" | "error";
+  ok?: boolean;
+  summary?: string;
   durationMs?: number;
 }
 
@@ -601,6 +884,7 @@ export interface ChatEntry {
   modelId?: string;
   scene?: SceneType;
   toolCalls: ToolTraceItem[];
+  subagents?: SubagentTraceItem[];
   approvals: ApprovalCardItem[];
   errorMessage?: string;
   finishReason?: "stop" | "aborted";
@@ -609,6 +893,8 @@ export interface ChatEntry {
   compactedBeforeSeq?: number;
   compactedCount?: number;
   contextTokensAfter?: number;
+  /** true 表示自动换窗摘要，false/undefined 表示手动 /compact */
+  compactAuto?: boolean;
 }
 
 /** Toast 消息条 */

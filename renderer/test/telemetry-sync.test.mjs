@@ -1,0 +1,33 @@
+/**
+ * 前后端模型上下文窗口推断规则对照单测（覆盖 ISS-001）
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { resolveModelContextWindow } from "../src/utils/telemetry.ts";
+import { resolveContextWindow } from "../../src/runtime/models.ts";
+
+test("ISS-001: 前端 resolveModelContextWindow 与后端 resolveContextWindow 逐项严格一致", () => {
+  const cases = [
+    ["group/workbudy", undefined, 1_000_000],
+    ["GROUP/trae", undefined, 1_000_000],
+    ["auto/glm-5.3", undefined, 256_000],
+    ["mimo-v2.6-pro", undefined, 256_000],
+    ["glm-5.4", undefined, 256_000],
+    ["claude-sonnet-4-5", undefined, 200_000],
+    ["gemini-2.0-flash", undefined, 128_000],
+    ["gemini-1.5-pro", undefined, 128_000],
+    ["glm-4-long", undefined, 128_000],
+    ["moonshot-v1-32k", undefined, 128_000],
+    ["deepseek-chat", undefined, 128_000],
+    ["gemini-2.0-flash", 1_048_576, 1_048_576],
+    ["moonshot-v1-32k", 32_768, 32_768],
+  ];
+
+  for (const [modelId, explicitWindow, expected] of cases) {
+    const feValue = resolveModelContextWindow(modelId, explicitWindow);
+    const beValue = resolveContextWindow(modelId, explicitWindow);
+    assert.equal(feValue, beValue, `模型 ${modelId} (explicit=${explicitWindow}) 前后端不一致`);
+    assert.equal(feValue, expected, `模型 ${modelId} 未命中预期上下文窗口`);
+  }
+});
