@@ -76,11 +76,12 @@ import {
   type Workspace
 } from "../types/contract";
 import {
+  normalizeBrowserUrl,
   mergeBrowserStateOnHandoffRequired,
   mergeBrowserStateOnHandoffResolved,
-  normalizeBrowserUrl,
   normalizeUpdateFeedPatch
 } from "../utils/browserUpdate";
+import { deriveDeliveryCardState, type DeliveryCardState } from "../utils/deliveryCard";
 import {
   normalizeDefaultPermissionMode,
   normalizePermissionMode,
@@ -543,8 +544,9 @@ export interface WorkbenchContextValue {
   cacheDirty: boolean;
   refreshContextCache: () => Promise<void>;
 
-  // 右侧快照、表格预览、评审清单与导出
+  // 右侧快照、交付验证卡、表格预览、评审清单与导出
   snapshots: FileSnapshot[];
+  deliveryCard: DeliveryCardState;
   refreshSnapshots: () => Promise<void>;
   revertSingleSnapshot: (snapshotId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
   revertTurnSnapshots: (turnId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
@@ -673,6 +675,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [cacheDirty, setCacheDirty] = useState(false);
 
   const [snapshots, setSnapshots] = useState<FileSnapshot[]>([]);
+  const [sessionEvents, setSessionEvents] = useState<SessionEventRecord[]>([]);
   const [tablePreviews, setTablePreviews] = useState<TablePreviewPayload[]>([]);
   const [reviewChecklists, setReviewChecklists] = useState<ReviewChecklistPayload[]>([]);
   const [models, setModels] = useState<ModelProvider[]>([]);
@@ -885,6 +888,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setSessionStatsMap((prev) => ({ ...prev, [sessionId]: statsSnapshot }));
       }
       setChatEntries(entries);
+      setSessionEvents(events);
       setSnapshots(snaps);
       setTablePreviews(previews.tables);
       setReviewChecklists(previews.reviews);
@@ -945,6 +949,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
           setRightTab(resolveSceneMeta(defaultScene, scenesRef.current).defaultRightTab);
           setChatEntries([]);
+          setSessionEvents([]);
           setSnapshots([]);
           setTablePreviews([]);
           setReviewChecklists([]);
@@ -1115,6 +1120,21 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       },
       onToolResult: (p) => {
+        setSessionEvents((prev) => {
+          const nextSeq = (prev.reduce((max, item) => Math.max(max, item.seq), 0)) + 1;
+          return [
+            ...prev,
+            {
+              id: `sse-tr-${p.callId}-${nextSeq}`,
+              sessionId: p.sessionId,
+              seq: nextSeq,
+              role: "tool",
+              type: "tool_result",
+              payload: p as unknown as Record<string, unknown>,
+              createdAt: new Date().toISOString()
+            }
+          ];
+        });
         setChatEntries((prev) =>
           prev.map((e) => {
             if (e.turnId !== p.turnId || e.role !== "assistant") return e;
@@ -1192,6 +1212,21 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       },
       onSnapshotCreated: (p) => {
+        setSessionEvents((prev) => {
+          const nextSeq = (prev.reduce((max, item) => Math.max(max, item.seq), 0)) + 1;
+          return [
+            ...prev,
+            {
+              id: `sse-snap-${p.snapshot.id}-${nextSeq}`,
+              sessionId: p.sessionId,
+              seq: nextSeq,
+              role: "tool",
+              type: "snapshot_created",
+              payload: p as unknown as Record<string, unknown>,
+              createdAt: new Date().toISOString()
+            }
+          ];
+        });
         // 乐观插入并拉取最新快照表保证完整哈希与状态
         setSnapshots((prev) => {
           if (prev.some((s) => s.id === p.snapshot.id)) return prev;
@@ -1558,6 +1593,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
         setRightTab(resolveSceneMeta(nextScene, scenesRef.current).defaultRightTab);
         setChatEntries([]);
+        setSessionEvents([]);
         setSnapshots([]);
         setTablePreviews([]);
         setReviewChecklists([]);
@@ -1580,6 +1616,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
         setRightTab(resolveSceneMeta(nextScene, scenesRef.current).defaultRightTab);
         setChatEntries([]);
+        setSessionEvents([]);
         setSnapshots([]);
         setTablePreviews([]);
         setReviewChecklists([]);
@@ -1619,6 +1656,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             } else {
               setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
               setChatEntries([]);
+              setSessionEvents([]);
               setSnapshots([]);
               setTablePreviews([]);
               setReviewChecklists([]);
@@ -1665,6 +1703,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setRightTab(resolveSceneMeta(created.scene, scenesRef.current).defaultRightTab);
         setCollapsedSpaces((prev) => ({ ...prev, [created.workspaceId]: false }));
         setChatEntries([]);
+        setSessionEvents([]);
         setSnapshots([]);
         setTablePreviews([]);
         setReviewChecklists([]);
@@ -1710,6 +1749,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             } else {
               setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
               setChatEntries([]);
+              setSessionEvents([]);
               setSnapshots([]);
               setTablePreviews([]);
               setReviewChecklists([]);
@@ -3018,6 +3058,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
+  const deliveryCard = useMemo(
+    () => deriveDeliveryCardState(sessionEvents, snapshots),
+    [sessionEvents, snapshots]
+  );
+
   const value: WorkbenchContextValue = {
     theme,
     osStyle,
@@ -3085,6 +3130,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     refreshContextCache,
 
     snapshots,
+    deliveryCard,
     refreshSnapshots,
     revertSingleSnapshot,
     revertTurnSnapshots,

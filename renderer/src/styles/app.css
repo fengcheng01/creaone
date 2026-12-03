@@ -4033,3 +4033,154 @@ html[data-os="win"] .win-controls {
     grid-template-columns: 1fr;
   }
 }
+
+/* 右侧 Diff 区：交付验证卡 */
+.delivery-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-left: 3px solid var(--border-strong);
+}
+
+.delivery-tone-success {
+  border-left-color: var(--green);
+}
+
+.delivery-tone-info {
+  border-left-color: var(--accent);
+}
+
+.delivery-tone-warn {
+  border-left-color: var(--amber);
+}
+
+.delivery-tone-error {
+  border-left-color: var(--red);
+}
+
+.delivery-card-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.delivery-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+}
+
+.delivery-badge-success {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.delivery-badge-info {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.delivery-badge-warn {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.delivery-badge-error {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.delivery-card-detail {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.delivery-card-files {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+.delivery-meta-label {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.delivery-meta-muted {
+  color: var(--text-muted);
+}
+
+.delivery-file-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.delivery-file-chip {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  color: var(--text-primary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.delivery-card-action {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.delivery-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.delivery-log-section {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.delivery-log-pre {
+  width: 100%;
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-primary);
+}
+
+.delivery-card-footnote {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  border-top: 1px dashed var(--border-hairline);
+  padding-top: 6px;
+}

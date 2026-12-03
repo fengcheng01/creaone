@@ -293,6 +293,7 @@ export const RightPanel: React.FC = () => {
     plugins,
     openSettings,
     snapshots,
+    deliveryCard,
     refreshSnapshots,
     revertSingleSnapshot,
     revertTurnSnapshots,
@@ -316,6 +317,7 @@ export const RightPanel: React.FC = () => {
   const [selectedSnapshotId, setSelectedSnapshotId] = useState<string | null>(null);
   const [busyRevertId, setBusyRevertId] = useState<string | null>(null);
   const [conflictAction, setConflictAction] = useState<ConflictPendingAction | null>(null);
+  const [deliveryLogExpanded, setDeliveryLogExpanded] = useState(false);
 
   // 表格与图表状态
   const [selectedTableIndex, setSelectedTableIndex] = useState(0);
@@ -389,6 +391,7 @@ export const RightPanel: React.FC = () => {
   useEffect(() => {
     setConfirmClearWork(false);
     setPreviewZoomOpen(false);
+    setDeliveryLogExpanded(false);
   }, [activeSession?.id]);
 
   /** 当截图被清空或替换时自动复位放大预览弹窗，避免下次观察自动重现 */
@@ -672,6 +675,84 @@ export const RightPanel: React.FC = () => {
           {/* Tab 1: 代码与 Diff（完整对接 /snapshots 与撤销接口） */}
           {rightTab === "diff" && (
             <>
+              {deliveryCard.status !== "empty" && (
+                <div className={`panel-card delivery-card delivery-tone-${deliveryCard.tone} anim-in`}>
+                  <div className="delivery-card-head">
+                    <div>
+                      <div className="delivery-card-title-row">
+                        <span className={`delivery-badge delivery-badge-${deliveryCard.tone}`}>
+                          {deliveryCard.badgeText}
+                        </span>
+                        <strong>{deliveryCard.headline}</strong>
+                      </div>
+                      <div className="delivery-card-detail">{deliveryCard.detail}</div>
+                    </div>
+                  </div>
+
+                  <div className="delivery-card-files">
+                    <span className="delivery-meta-label">
+                      本会话改文件（{deliveryCard.changedFiles.length}）：
+                    </span>
+                    {deliveryCard.changedFiles.length === 0 ? (
+                      <span className="delivery-meta-muted">当前无有效未撤销文件</span>
+                    ) : (
+                      <div className="delivery-file-chips">
+                        {deliveryCard.changedFiles.slice(0, 4).map((filePath) => (
+                          <span key={filePath} className="delivery-file-chip" title={filePath}>
+                            {filePath}
+                          </span>
+                        ))}
+                        {deliveryCard.changedFiles.length > 4 && (
+                          <span className="delivery-meta-muted">
+                            +{deliveryCard.changedFiles.length - 4} 个文件
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {deliveryCard.latestAction && (
+                    <div className="delivery-card-action">
+                      <div className="delivery-meta-row">
+                        <span>动作：{deliveryCard.latestAction.actionLabel}</span>
+                        {deliveryCard.latestAction.workingDir && (
+                          <span title={deliveryCard.latestAction.workingDir}>
+                            目录：{deliveryCard.latestAction.workingDir}
+                          </span>
+                        )}
+                        {deliveryCard.latestAction.jdkVersion && (
+                          <span>JDK：{deliveryCard.latestAction.jdkVersion}</span>
+                        )}
+                        {deliveryCard.latestAction.exitCode !== null && (
+                          <span>退出码：{deliveryCard.latestAction.exitCode}</span>
+                        )}
+                      </div>
+                      {deliveryCard.latestAction.commandPreview && (
+                        <div className="project-action-cmd">{deliveryCard.latestAction.commandPreview}</div>
+                      )}
+                    </div>
+                  )}
+
+                  {deliveryCard.failureExcerpt && (
+                    <div className="delivery-log-section">
+                      <button
+                        type="button"
+                        className="btn btn-subtle"
+                        style={{ padding: "3px 8px", fontSize: 11 }}
+                        onClick={() => setDeliveryLogExpanded((v) => !v)}
+                      >
+                        {deliveryLogExpanded ? "收起失败摘要 ▲" : "展开失败摘要 ▼"}
+                      </button>
+                      {deliveryLogExpanded && (
+                        <pre className="delivery-log-pre">{deliveryCard.failureExcerpt}</pre>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="delivery-card-footnote">{deliveryCard.externalEditNote}</div>
+                </div>
+              )}
+
               <div className="panel-card anim-in">
                 <div className="panel-title">
                   <span>写入前快照与变更文件 ({snapshots.length})</span>

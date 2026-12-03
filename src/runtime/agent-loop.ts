@@ -611,39 +611,42 @@ export class AgentLoop {
     this.store.append(sessionId, 'tool', 'tool_call', call);
     this.publish('tool_call', call);
     let output: ProjectActionResult;
-    if (!config.trusted || (actionId === 'test_class' && !config.testClass)) {
-      output = await executeProjectAction(actionId, config, root, signal, this.projectActionExecutor);
-    } else {
-      const result = projectActionResult(actionId, config, root, 'rejected', '用户拒绝了项目验证或审批已超时', started);
-      const { commandPreview, workingDir, jdkHome } = result;
-      const commandOrPath = [commandPreview, '工作目录 ' + workingDir, 'JDK ' + (jdkHome || '未配置')].join('\n');
-      let approved: boolean;
-      try {
-        approved = await this.gate.wait({
-          ...common, workspaceId, permissionMode: this.store.session(sessionId).permissionMode, riskLevel: 'L3',
-          commandOrPath, guardrail: 'force_confirm', allowSession: false,
-        }, signal);
-      } catch (error) {
-        approved = false;
-        if (signal.aborted) {
-          result.status = 'aborted';
-          result.summary = '项目验证已取消';
-        } else if (error instanceof ApiError && error.code === 40301) {
+    try {
+      if (!config.trusted || (actionId === 'test_class' && !config.testClass)) {
+        output = await executeProjectAction(actionId, config, root, signal, this.projectActionExecutor);
+      } else {
+        const result = projectActionResult(actionId, config, root, 'rejected', '用户拒绝了项目验证或审批已超时', started);
+        const { commandPreview, workingDir, jdkHome } = result;
+        const commandOrPath = [commandPreview, '工作目录 ' + workingDir, 'JDK ' + (jdkHome || '未配置')].join('\n');
+        const permissionMode = this.store.session(sessionId).permissionMode;
+        let approved: boolean;
+        try {
+          approved = await this.gate.wait({
+            ...common, workspaceId, permissionMode, riskLevel: 'L3', commandOrPath, guardrail: 'force_confirm', allowSession: false,
+          }, signal);
+        } catch (error) {
+          if (!(error instanceof ApiError) || error.code !== 40301) throw error;
+          approved = false;
           result.summary = error.message;
+        }
+        signal.throwIfAborted();
+        result.durationMs = Date.now() - started;
+        if (approved) {
+          const approvedConfig = JSON.stringify(config);
+          const configStillCurrent = () => approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(workspaceId));
+          output = configStillCurrent()
+            ? await executeProjectAction(actionId, config, root, signal, this.projectActionExecutor,
+              preview => preview === commandPreview && configStillCurrent())
+            : { ...result, status: 'env_error', summary: '本机项目验证配置已变化，请重新发起审批' };
         } else {
-          throw error;
+          output = result;
         }
       }
-      if (approved) {
-        const approvedConfig = JSON.stringify(config);
-        const configStillCurrent = () => approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(workspaceId));
-        output = configStillCurrent()
-          ? await executeProjectAction(actionId, config, root, signal, this.projectActionExecutor,
-            preview => preview === commandPreview && configStillCurrent())
-          : { ...result, status: 'env_error', summary: '本机项目验证配置已变化，请重新发起审批' };
-      } else {
-        output = { ...result, durationMs: Date.now() - started };
-      }
+    } catch (error) {
+      output = signal.aborted
+        ? projectActionResult(actionId, config, root, 'aborted', '项目验证已取消', started)
+        : projectActionResult(actionId, config, root, 'env_error',
+          error instanceof ApiError ? error.message : '项目验证运行异常，请重新发起验证', started);
     }
     const { summary } = output;
     const response = { ok: output.status === 'passed', summary, output };
