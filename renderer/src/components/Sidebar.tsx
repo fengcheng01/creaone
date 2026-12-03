@@ -4,7 +4,7 @@
  */
 
 import React, { useMemo, useState } from "react";
-import { isPluginError, SCENE_META, type WorkspaceKind } from "../types/contract";
+import { isPluginError, resolveSceneMeta, type WorkspaceKind } from "../types/contract";
 import { useWorkbench } from "../stores/workbench";
 import { formatVersionTag, shouldShowUpdateBanner } from "../utils/browserUpdate";
 
@@ -27,6 +27,7 @@ export const Sidebar: React.FC = () => {
     activeWorkspace,
     sessions,
     activeSession,
+    scenes,
     sessionGroupMode,
     collapsedSpaces,
     searchQuery,
@@ -276,7 +277,7 @@ export const Sidebar: React.FC = () => {
                     >
                       <div className="session-title">{s.title}</div>
                       <div className="session-meta">
-                        <span className="scene-chip">{SCENE_META[s.scene]?.shortLabel ?? s.scene}</span>
+                        <span className="scene-chip">{resolveSceneMeta(s.scene, scenes).shortLabel}</span>
                         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {s.workspaceName}
                         </span>
@@ -337,7 +338,7 @@ export const Sidebar: React.FC = () => {
                               <div className="session-title">{s.title}</div>
                               <div className="session-meta">
                                 <span className="scene-chip">
-                                  {SCENE_META[s.scene]?.shortLabel ?? s.scene}
+                                  {resolveSceneMeta(s.scene, scenes).shortLabel}
                                 </span>
                                 <span style={{ marginLeft: "auto" }}>
                                   {formatRelativeTime(s.updatedAt)}

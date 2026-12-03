@@ -19,14 +19,18 @@ import {
   saveDevRuntimeConfig
 } from "../api/client";
 import {
-  SCENE_META,
+  BUILTIN_SCENES,
+  DEFAULT_AGENT_CONFIG,
   createEmptySessionStats,
+  resolveSceneMeta,
   type ActBrowserInput,
+  type AgentRuntimeConfig,
   type ApprovalDecision,
   type BrowserMode,
   type BrowserSessionState,
   type ChatEntry,
   type CreateMemoryInput,
+  type CreateSceneInput,
   type CreateWorkspaceInput,
   type DiscoverModelsInput,
   type DiscoverModelsResult,
@@ -47,6 +51,7 @@ import {
   type RightTabType,
   type RuntimeConfig,
   type ScanSkillsResult,
+  type SceneConfig,
   type SceneType,
   type Session,
   type SessionEventRecord,
@@ -63,6 +68,7 @@ import {
   type UpdateCheckResult,
   type UpdateConfig,
   type UpdateConfigPatch,
+  type UpdateSceneInput,
   type UpsertMcpServerInput,
   type UpsertModelProviderInput,
   type UpsertSkillInput,
@@ -256,6 +262,9 @@ function projectEventsToChatEntries(events: SessionEventRecord[]): ChatEntry[] {
               ? p.text
               : "";
       entry.content += chunk;
+      if (p.stepLimitReached === true) {
+        entry.stepLimitReached = true;
+      }
       continue;
     }
 
@@ -391,6 +400,7 @@ function projectEventsToChatEntries(events: SessionEventRecord[]): ChatEntry[] {
     if (ev.type === "turn_completed") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt);
       entry.finishReason = p.finishReason === "aborted" ? "aborted" : "stop";
+      if (p.stepLimitReached === true) entry.stepLimitReached = true;
       entry.isStreaming = false;
       continue;
     }
@@ -482,6 +492,12 @@ export interface WorkbenchContextValue {
   sessions: Session[];
   activeSession: Session | null;
   activeScene: SceneType;
+  scenes: SceneConfig[];
+  agentConfig: AgentRuntimeConfig;
+  createCustomScene: (input: CreateSceneInput) => Promise<SceneConfig | null>;
+  updateSceneConfig: (id: string, patch: UpdateSceneInput) => Promise<SceneConfig | null>;
+  deleteCustomScene: (id: string) => Promise<boolean>;
+  saveAgentConfig: (input: AgentRuntimeConfig) => Promise<AgentRuntimeConfig | null>;
   sessionGroupMode: SessionGroupMode;
   collapsedSpaces: Record<string, boolean>;
   searchQuery: string;
@@ -629,6 +645,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [activeScene, setActiveScene] = useState<SceneType>("coding");
+  const [scenes, setScenes] = useState<SceneConfig[]>(BUILTIN_SCENES);
+  const [agentConfig, setAgentConfig] = useState<AgentRuntimeConfig>(DEFAULT_AGENT_CONFIG);
   const [sessionGroupMode, setSessionGroupMode] = useState<SessionGroupMode>("space");
   const [collapsedSpaces, setCollapsedSpaces] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState("");
@@ -677,6 +695,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   searchQueryRef.current = searchQuery;
   const skillsRef = useRef<ExtensionSkill[]>(skills);
   skillsRef.current = skills;
+  const scenesRef = useRef<SceneConfig[]>(scenes);
+  scenesRef.current = scenes;
   const sessionsRef = useRef<Session[]>(sessions);
   sessionsRef.current = sessions;
   const activeSessionIdRef = useRef<string | null>(null);
@@ -742,17 +762,20 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setSettingsOpen(false);
   }, []);
 
-  /** 拉取模型、扩展、MCP、Magpie、团队配置包、记忆与更新配置 */
+  /** 拉取模型、扩展、MCP、Magpie、团队配置包、记忆、场景、Agent 配置与更新配置 */
   const loadGlobalConfigs = useCallback(async (workspaceId?: string | null) => {
-    const [modelList, extData, memoryList, mcpList, magpieData, bundleCfg, updateCfg] = await Promise.all([
-      apiClient.listModels().catch(() => [] as ModelProvider[]),
-      apiClient.listExtensions().catch(() => ({ plugins: [], skills: [] })),
-      apiClient.listMemories(workspaceId ?? undefined).catch(() => [] as MemoryItem[]),
-      apiClient.listMcpServers().catch(() => [] as McpServer[]),
-      apiClient.getMagpieStatus().catch(() => null),
-      apiClient.getTeamBundleConfig().catch(() => null),
-      apiClient.getUpdateConfig().catch(() => null)
-    ]);
+    const [modelList, extData, memoryList, mcpList, magpieData, bundleCfg, updateCfg, sceneList, agentCfg] =
+      await Promise.all([
+        apiClient.listModels().catch(() => [] as ModelProvider[]),
+        apiClient.listExtensions().catch(() => ({ plugins: [], skills: [] })),
+        apiClient.listMemories(workspaceId ?? undefined).catch(() => [] as MemoryItem[]),
+        apiClient.listMcpServers().catch(() => [] as McpServer[]),
+        apiClient.getMagpieStatus().catch(() => null),
+        apiClient.getTeamBundleConfig().catch(() => null),
+        apiClient.getUpdateConfig().catch(() => null),
+        apiClient.listScenes().catch(() => null),
+        apiClient.getAgentConfig().catch(() => null)
+      ]);
 
     setModels(modelList);
     setPlugins(extData.plugins);
@@ -767,6 +790,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
     if (updateCfg) {
       setUpdateConfig(updateCfg);
+    }
+    if (sceneList && sceneList.length > 0) {
+      setScenes(sceneList);
+      scenesRef.current = sceneList;
+    }
+    if (agentCfg) {
+      setAgentConfig(agentCfg);
     }
 
     setSelectedModelKey((prev) => {
@@ -882,14 +912,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (firstSession) {
           setActiveSessionId(firstSession.id);
           setActiveScene(firstSession.scene);
-          setRightTab(SCENE_META[firstSession.scene].defaultRightTab);
+          setRightTab(resolveSceneMeta(firstSession.scene, scenesRef.current).defaultRightTab);
           await loadSessionDetail(firstSession.id);
         } else {
           setActiveSessionId(null);
           const ws = wsList.find((w) => w.id === targetWorkspaceId);
           const defaultScene: SceneType = ws?.kind === "personal" ? "office" : "coding";
           setActiveScene(defaultScene);
-          setRightTab(SCENE_META[defaultScene].defaultRightTab);
+          setRightTab(resolveSceneMeta(defaultScene, scenesRef.current).defaultRightTab);
           setChatEntries([]);
           setSnapshots([]);
           setTablePreviews([]);
@@ -1321,7 +1351,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setChatEntries((prev) =>
           prev.map((e) =>
             e.turnId === p.turnId && e.role === "assistant"
-              ? { ...e, isStreaming: false, finishReason: p.finishReason }
+              ? {
+                  ...e,
+                  isStreaming: false,
+                  finishReason: p.finishReason,
+                  ...(p.stepLimitReached ? { stepLimitReached: true } : {})
+                }
               : e
           )
         );
@@ -1471,7 +1506,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setActiveSessionId(target.id);
       setActiveWorkspaceId(target.workspaceId);
       setActiveScene(target.scene);
-      setRightTab(SCENE_META[target.scene].defaultRightTab);
+      setRightTab(resolveSceneMeta(target.scene, scenesRef.current).defaultRightTab);
       setCollapsedSpaces((prev) => ({ ...prev, [target.workspaceId]: false }));
       setCacheDirty(false);
       await loadSessionDetail(target.id);
@@ -1493,7 +1528,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActiveSessionId(null);
         const nextScene: SceneType = ws.kind === "personal" ? "office" : "coding";
         setActiveScene(nextScene);
-        setRightTab(SCENE_META[nextScene].defaultRightTab);
+        setRightTab(resolveSceneMeta(nextScene, scenesRef.current).defaultRightTab);
         setChatEntries([]);
         setSnapshots([]);
         setTablePreviews([]);
@@ -1514,7 +1549,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActiveSessionId(null);
         const nextScene: SceneType = created.kind === "personal" ? "office" : "coding";
         setActiveScene(nextScene);
-        setRightTab(SCENE_META[nextScene].defaultRightTab);
+        setRightTab(resolveSceneMeta(nextScene, scenesRef.current).defaultRightTab);
         setChatEntries([]);
         setSnapshots([]);
         setTablePreviews([]);
@@ -1588,7 +1623,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActiveWorkspaceId(created.workspaceId);
         setActiveSessionId(created.id);
         setActiveScene(created.scene);
-        setRightTab(SCENE_META[created.scene].defaultRightTab);
+        setRightTab(resolveSceneMeta(created.scene, scenesRef.current).defaultRightTab);
         setCollapsedSpaces((prev) => ({ ...prev, [created.workspaceId]: false }));
         setChatEntries([]);
         setSnapshots([]);
@@ -1647,7 +1682,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const switchScene = useCallback(
     async (scene: SceneType) => {
       setActiveScene(scene);
-      setRightTab(SCENE_META[scene].defaultRightTab);
+      setRightTab(resolveSceneMeta(scene, scenesRef.current).defaultRightTab);
       if (activeSessionId) {
         try {
           const updated = await apiClient.updateSession(activeSessionId, { scene });
@@ -1659,6 +1694,117 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     },
     [activeSessionId, pushToast]
+  );
+
+  /** 新增自定义工作场景 */
+  const createCustomScene = useCallback(
+    async (input: CreateSceneInput): Promise<SceneConfig | null> => {
+      try {
+        const created = await apiClient.createScene(input);
+        setScenes((prev) => {
+          const next = [...prev, created];
+          scenesRef.current = next;
+          return next;
+        });
+        if (chatEntries.length > 0) setCacheDirty(true);
+        pushToast(`已新增工作场景「${created.label}」`);
+        return created;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "新增场景失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [chatEntries.length, pushToast]
+  );
+
+  /** 编辑工作场景配置（支持内置与自定义场景） */
+  const updateSceneConfig = useCallback(
+    async (id: string, patch: UpdateSceneInput): Promise<SceneConfig | null> => {
+      try {
+        const updated = await apiClient.updateScene(id, patch);
+        setScenes((prev) => {
+          const next = prev.map((s) => (s.id === updated.id ? updated : s));
+          scenesRef.current = next;
+          return next;
+        });
+        if (chatEntries.length > 0) setCacheDirty(true);
+        pushToast(`已更新场景「${updated.label}」`);
+        return updated;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "更新场景配置失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [chatEntries.length, pushToast]
+  );
+
+  /** 删除自定义工作场景，并将绑定该场景的历史会话与 Skill 安全回退到默认编码场景 */
+  const deleteCustomScene = useCallback(
+    async (id: string): Promise<boolean> => {
+      try {
+        await apiClient.deleteScene(id);
+        setScenes((prev) => {
+          const next = prev.filter((s) => s.id !== id);
+          scenesRef.current = next;
+          return next;
+        });
+
+        // 将所有绑定该被删场景的会话持久化回退到默认编码场景，避免侧边栏与消息头显示悬空 ID
+        const affectedSessions = sessionsRef.current.filter((s) => s.scene === id);
+        if (affectedSessions.length > 0) {
+          await Promise.allSettled(
+            affectedSessions.map((s) => apiClient.updateSession(s.id, { scene: "coding" }))
+          );
+          setSessions((prev) => prev.map((s) => (s.scene === id ? { ...s, scene: "coding" } : s)));
+        }
+
+        const affectedSkills = skillsRef.current.filter((sk) => sk.scene === id);
+        if (affectedSkills.length > 0) {
+          await Promise.allSettled(
+            affectedSkills.map((sk) => apiClient.updateSkillState(sk.id, { scene: "coding" }))
+          );
+          setSkills((prev) => prev.map((sk) => (sk.scene === id ? { ...sk, scene: "coding" } : sk)));
+        }
+
+        setChatEntries((prev) => prev.map((e) => (e.scene === id ? { ...e, scene: "coding" } : e)));
+
+        if (activeScene === id) {
+          setActiveScene("coding");
+          setRightTab(resolveSceneMeta("coding", scenesRef.current).defaultRightTab);
+        }
+        if (chatEntries.length > 0) setCacheDirty(true);
+        pushToast(
+          affectedSessions.length > 0
+            ? `已删除自定义场景，并将 ${affectedSessions.length} 个关联会话回退为「编码工作」`
+            : "已删除自定义场景"
+        );
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "删除场景失败";
+        pushToast(msg, "error");
+        return false;
+      }
+    },
+    [activeScene, chatEntries.length, pushToast]
+  );
+
+  /** 保存 Agent 单轮步数上限等行为配置 */
+  const saveAgentConfig = useCallback(
+    async (input: AgentRuntimeConfig): Promise<AgentRuntimeConfig | null> => {
+      try {
+        const saved = await apiClient.saveAgentConfig(input);
+        setAgentConfig(saved);
+        pushToast(`已更新单轮工具调用上限为 ${saved.maxModelSteps} 步`);
+        return saved;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "保存 Agent 执行配置失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
   );
 
   const toggleSpaceCollapsed = useCallback((workspaceId: string) => {
@@ -2458,7 +2604,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const updated = await apiClient.updateSkillState(id, { scene });
         setSkills((prev) => prev.map((s) => (s.id === id ? updated : s)));
-        pushToast(`已更新 Skill「${updated.name}」场景为 ${SCENE_META[scene].label}`);
+        pushToast(`已更新 Skill「${updated.name}」场景为 ${resolveSceneMeta(scene, scenesRef.current).label}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : "更新 Skill 场景失败";
         pushToast(msg, "error");
@@ -2802,6 +2948,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     sessions,
     activeSession,
     activeScene,
+    scenes,
+    agentConfig,
+    createCustomScene,
+    updateSceneConfig,
+    deleteCustomScene,
+    saveAgentConfig,
     sessionGroupMode,
     collapsedSpaces,
     searchQuery,

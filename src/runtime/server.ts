@@ -7,8 +7,8 @@ import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
 import { dataHome } from '../platform/paths.ts';
 import {
-  browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
-  emptyBodySchema, schemas, updateCheckSchema, updatePatchSchema, VERSION, zipBytesLimit,
+  agentConfigSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
+  emptyBodySchema, sceneCreateSchema, sceneUpdateSchema, schemas, updateCheckSchema, updatePatchSchema, VERSION, zipBytesLimit,
 } from '../shared/contract.ts';
 import type { HostBridge, RuntimeConfig } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
@@ -233,6 +233,19 @@ export async function startRuntime({ host, home = dataHome(), port = 0, appPath 
       }
     }
 
+    if (resource === 'scenes') {
+      if (count === 1 && method === 'GET') return send(res, store.scenes());
+      if (count === 1 && method === 'POST') return send(res, store.createScene(await readBody(req, sceneCreateSchema)));
+      if (count === 2 && method === 'PATCH' && id) return send(res, store.updateScene(id, await readBody(req, sceneUpdateSchema)));
+      if (count === 2 && method === 'DELETE' && id) {
+        store.deleteScene(id);
+        return send(res, { deleted: true });
+      }
+    }
+    if (resource === 'app' && count === 3 && id === 'agent' && action === 'config') {
+      if (method === 'GET') return send(res, store.agentConfig());
+      if (method === 'PATCH') return send(res, store.patchAgentConfig(await readBody(req, agentConfigSchema)));
+    }
     if (resource === 'browser' && count === 3 && id === 'work' && action === 'clear' && method === 'POST') {
       await readBody(req, emptyBodySchema);
       return send(res, await browser.clearWorkStorage());

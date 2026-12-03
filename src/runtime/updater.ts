@@ -76,7 +76,8 @@ export async function checkUpdate(inputUrl: string, currentVersion: string, shut
     const latest = parseVersion(version);
     return {
       currentVersion, latestVersion: latest.normalized, hasUpdate: compareVersion(latest, parseVersion(currentVersion)) > 0,
-      notes, publishedAt: publishedAt ?? null, downloadUrl: downloads?.[process.platform]?.url ?? null,
+      notes, publishedAt: publishedAt ?? null,
+      downloadUrl: downloads?.[`${process.platform}-${process.arch}`]?.url ?? downloads?.[process.platform]?.url ?? null,
       feedUrl, checkedAt: new Date().toISOString(), ...(downloads && { downloads }),
     };
   } catch {

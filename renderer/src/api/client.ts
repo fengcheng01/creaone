@@ -6,12 +6,14 @@
 import type {
   AbortSessionResult,
   ActBrowserInput,
+  AgentRuntimeConfig,
   ApiResponse,
   BrowserSessionState,
   CheckUpdateInput,
   CompactSessionInput,
   CompactSessionResult,
   CreateMemoryInput,
+  CreateSceneInput,
   CreateSessionInput,
   CreateWorkspaceInput,
   DiscoverModelsInput,
@@ -36,6 +38,7 @@ import type {
   RevertSnapshotResult,
   RuntimeConfig,
   ScanSkillsResult,
+  SceneConfig,
   SendMessageInput,
   SendMessageResult,
   Session,
@@ -69,6 +72,7 @@ import type {
   UpdateCheckResult,
   UpdateConfig,
   UpdateConfigPatch,
+  UpdateSceneInput,
   UpdateSessionInput,
   UpdateSkillStateInput,
   UpsertMcpServerInput,
@@ -568,6 +572,42 @@ class CreaOneApiClient {
     return this.request<UpdateCheckResult>("/app/update/check", {
       method: "POST",
       body: JSON.stringify(input ?? {})
+    });
+  }
+
+  /* -------------------- 工作场景与 Agent 步数配置 -------------------- */
+  public listScenes(): Promise<SceneConfig[]> {
+    return this.request<SceneConfig[]>("/scenes");
+  }
+
+  public createScene(input: CreateSceneInput): Promise<SceneConfig> {
+    return this.request<SceneConfig>("/scenes", {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public updateScene(id: string, input: UpdateSceneInput): Promise<SceneConfig> {
+    return this.request<SceneConfig>(`/scenes/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public deleteScene(id: string): Promise<{ deleted: boolean }> {
+    return this.request<{ deleted: boolean }>(`/scenes/${encodeURIComponent(id)}`, {
+      method: "DELETE"
+    });
+  }
+
+  public getAgentConfig(): Promise<AgentRuntimeConfig> {
+    return this.request<AgentRuntimeConfig>("/app/agent/config");
+  }
+
+  public saveAgentConfig(input: AgentRuntimeConfig): Promise<AgentRuntimeConfig> {
+    return this.request<AgentRuntimeConfig>("/app/agent/config", {
+      method: "PATCH",
+      body: JSON.stringify(input)
     });
   }
 

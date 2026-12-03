@@ -13,7 +13,7 @@
 
 ### macOS（Apple 芯片和 Intel）
 
-下载 `CreaOne-<版本>-mac-universal.dmg`，打开后将 CreaOne 拖入「应用程序」。如果首次启动被 Gatekeeper 拦截，在确认来源后执行两步：[Apple Gatekeeper 说明](https://support.apple.com/en-us/102445)
+Apple 芯片 Mac 下载 `CreaOne-<版本>-mac-arm64.dmg`，Intel 芯片 Mac 下载 `CreaOne-<版本>-mac-x64.dmg`。打开映像后将 CreaOne 拖入「应用程序」。如果首次启动被 Gatekeeper 拦截，在确认来源后按以下步骤操作。[Apple Gatekeeper 说明](https://support.apple.com/en-us/102445)
 
 1. 尝试打开 CreaOne，关闭拦截提示后进入「系统设置 → 隐私与安全性」。
 2. 在「安全性」中找到 CreaOne，选择「仍要打开」，并按提示确认。

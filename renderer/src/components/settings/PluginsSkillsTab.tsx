@@ -6,7 +6,7 @@
 import React, { useMemo, useRef, useState } from "react";
 import {
   isPluginError,
-  SCENE_META,
+  resolveSceneMeta,
   type SceneType
 } from "../../types/contract";
 import { computeSkillSourceCounts } from "../../utils/skills";
@@ -41,6 +41,7 @@ export const PluginsSkillsTab: React.FC = () => {
     activeWorkspace,
     plugins,
     skills,
+    scenes,
     togglePlugin,
     installPluginZip,
     reloadPlugins,
@@ -266,10 +267,11 @@ export const PluginsSkillsTab: React.FC = () => {
                   value={skillScene}
                   onChange={(e) => setSkillScene(e.target.value as SceneType)}
                 >
-                  <option value="coding">编码工作</option>
-                  <option value="triage">问题排查</option>
-                  <option value="review">需求评审</option>
-                  <option value="office">办公文档与数据</option>
+                  {scenes.map((sc) => (
+                    <option key={sc.id} value={sc.id}>
+                      {sc.label}
+                    </option>
+                  ))}
                 </select>
               </label>
             </div>
@@ -415,10 +417,14 @@ export const PluginsSkillsTab: React.FC = () => {
                     title="修改默认绑定场景"
                     onChange={(e) => void updateSkillScene(sk.id, e.target.value as SceneType)}
                   >
-                    <option value="coding">{SCENE_META.coding.shortLabel}</option>
-                    <option value="triage">{SCENE_META.triage.shortLabel}</option>
-                    <option value="review">{SCENE_META.review.shortLabel}</option>
-                    <option value="office">{SCENE_META.office.shortLabel}</option>
+                    {!scenes.some((sc) => sc.id === sk.scene) && (
+                      <option value={sk.scene}>{resolveSceneMeta(sk.scene, scenes).shortLabel}</option>
+                    )}
+                    {scenes.map((sc) => (
+                      <option key={sc.id} value={sc.id}>
+                        {sc.shortLabel}
+                      </option>
+                    ))}
                   </select>
                   <span className={`source-tag ${sk.source}`}>
                     {SOURCE_LABELS[sk.source] ?? sk.source}

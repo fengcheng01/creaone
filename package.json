@@ -20,7 +20,9 @@
     "generate:icons": "node scripts/generate-icons.mjs",
     "dist:dir": "npm run build && electron-builder --dir --publish never",
     "dist:win": "npm run build && electron-builder --win nsis --x64 --publish never",
-    "dist:mac": "npm run build && electron-builder --mac dmg --universal --publish never"
+    "dist:mac": "npm run build && electron-builder --mac dmg --arm64 --x64 --publish never",
+    "dist:mac:arm64": "npm run build && electron-builder --mac dmg --arm64 --publish never",
+    "dist:mac:x64": "npm run build && electron-builder --mac dmg --x64 --publish never"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^3.0.0",

@@ -3,11 +3,13 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
-import { DEFAULT_CONTEXT_WINDOW, DEFAULT_TITLE, DEFAULT_UPDATE_CONFIG, PERSONAL_WORKSPACE_ID, schemas, updateConfigSchema } from '../shared/contract.ts';
+import {
+  agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_SCENES, DEFAULT_TITLE, DEFAULT_UPDATE_CONFIG,
+  PERSONAL_WORKSPACE_ID, schemas, updateConfigSchema,
+} from '../shared/contract.ts';
 import type {
-  DiscoveredSkill, HistoryEvent, HostBridge, Input, McpConnection, McpServer, Memory, ModelProvider, Plugin, Role, Scene, Session, SessionStats,
-  Skill, Workspace,
-  TeamBundleConfig, UpdateConfig,
+  AgentRuntimeConfig, DiscoveredSkill, HistoryEvent, HostBridge, Input, McpConnection, McpServer, Memory, ModelProvider,
+  Plugin, Role, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats, Skill, TeamBundleConfig, UpdateConfig, Workspace,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
@@ -316,6 +318,68 @@ export class Store {
   patchUpdateConfig(patch: Partial<UpdateConfig>): UpdateConfig {
     const config = { ...this.updateConfig(), ...patch };
     this.run("INSERT INTO app_settings VALUES ('update_config',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", JSON.stringify(config));
+    return config;
+  }
+
+  scenes(): SceneConfig[] {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='scenes'");
+    const scenes = new Map(DEFAULT_SCENES.map(scene => [scene.id, { ...scene }]));
+    if (row) {
+      for (const scene of JSON.parse(row.value) as SceneConfig[]) scenes.set(scene.id, scene);
+    }
+    return [...scenes.values()];
+  }
+
+  private saveScenes(scenes: SceneConfig[]) {
+    const overrides = scenes.filter(scene => !scene.isBuiltin || scene.updatedAt);
+    this.run("INSERT INTO app_settings VALUES ('scenes',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", JSON.stringify(overrides));
+  }
+
+  createScene(input: SceneCreateInput): SceneConfig {
+    return this.transaction(() => {
+      const scenes = this.scenes();
+      const id = input.id ?? randomUUID();
+      if (scenes.some(scene => scene.id === id)) throw new ApiError(40901, '场景标识已存在');
+      const scene: SceneConfig = {
+        id, label: input.label, shortLabel: input.shortLabel ?? input.label, description: input.description ?? '',
+        toolsBadge: input.toolsBadge ?? '', instruction: input.instruction, defaultRightTab: input.defaultRightTab ?? 'diff',
+        isBuiltin: false, updatedAt: now(),
+      };
+      this.saveScenes([...scenes, scene]);
+      return scene;
+    });
+  }
+
+  updateScene(id: string, patch: SceneUpdateInput): SceneConfig {
+    return this.transaction(() => {
+      const scenes = this.scenes();
+      const index = scenes.findIndex(scene => scene.id === id);
+      if (index < 0) throw new ApiError(40401, '场景不存在');
+      const scene = { ...scenes[index], ...patch, updatedAt: now() };
+      scenes[index] = scene;
+      this.saveScenes(scenes);
+      return scene;
+    });
+  }
+
+  deleteScene(id: string) {
+    this.transaction(() => {
+      const scenes = this.scenes();
+      const index = scenes.findIndex(scene => scene.id === id);
+      if (index < 0) throw new ApiError(40401, '场景不存在');
+      if (scenes[index].isBuiltin) throw new ApiError(40301, '内置场景不可删除');
+      scenes.splice(index, 1);
+      this.saveScenes(scenes);
+    });
+  }
+
+  agentConfig(): AgentRuntimeConfig {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='agent_config'");
+    return row ? agentConfigSchema.parse(JSON.parse(row.value)) : { ...DEFAULT_AGENT_CONFIG };
+  }
+
+  patchAgentConfig(config: AgentRuntimeConfig): AgentRuntimeConfig {
+    this.run("INSERT INTO app_settings VALUES ('agent_config',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", JSON.stringify(config));
     return config;
   }
 

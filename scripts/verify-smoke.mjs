@@ -10,7 +10,9 @@ import JSZip from 'jszip';
 import { createKeychain } from '../electron/keychain.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { memoryBrowser, screenshot } from '../test/fixtures/browser-bridge.mjs';
-import { fakeMagpieModels, fakeSummary, startFakeModel } from '../test/fixtures/fake-model.mjs';
+import { fakeMagpieModels, fakeSummary, startFakeModel, writeToolCalls } from '../test/fixtures/fake-model.mjs';
+
+const stepLimitTask = '验证自定义场景与步数上限';
 
 export async function* stream(response) {
   assert.equal(response.status, 200);
@@ -26,6 +28,53 @@ export async function* stream(response) {
       if (type && data) yield { type, data: JSON.parse(data) };
     }
   }
+}
+
+async function verifyScenesAndAgent({ api, raw, fake, workspace }) {
+  const builtin = await api('/scenes');
+  assert.equal(builtin.filter(scene => scene.isBuiltin).length, 4);
+  const protectedScene = await raw('/scenes/coding', 'DELETE');
+  assert.equal(protectedScene.status, 403);
+  assert.equal((await protectedScene.json()).code, 40301);
+  const scene = await api('/scenes', 'POST', { id: 'smoke-check', label: '场景冒烟', instruction: '旧指令' });
+  const updated = await api('/scenes/' + scene.id, 'PATCH', { instruction: '自定义场景冒烟指令', defaultRightTab: 'review' });
+  assert.deepEqual((await api('/scenes')).find(item => item.id === scene.id), updated);
+  const config = '/app/agent/config';
+  assert.deepEqual(await api(config), { maxModelSteps: 40 });
+  const invalid = await raw(config, 'PATCH', { maxModelSteps: 7 });
+  assert.equal(invalid.status, 400);
+  assert.equal((await invalid.json()).code, 40001);
+  await api(config, 'PATCH', { maxModelSteps: 8 });
+  assert.deepEqual(await api(config), { maxModelSteps: 8 });
+
+  const session = await api('/sessions', 'POST', { workspaceId: workspace.id, scene: scene.id });
+  assert.equal(session.scene, scene.id);
+  const route = '/sessions/' + session.id;
+  const response = await raw(route + '/stream');
+  const start = fake.contexts.length;
+  const { turnId } = await api(route + '/messages', 'POST', { content: stepLimitTask });
+  let text = '';
+  let completed;
+  for await (const { type, data } of stream(response)) {
+    if (data.turnId !== turnId) continue;
+    if (type === 'turn_error') assert.fail(JSON.stringify(data));
+    if (type === 'text_delta') text += data.delta;
+    if (type === 'turn_completed') {
+      completed = data;
+      break;
+    }
+  }
+  assert.equal(completed?.finishReason, 'stop');
+  assert.equal(completed.stepLimitReached, true);
+  assert.equal(completed.stats.steps, 9);
+  assert.equal(text, '已核对文件。\n\n## 阶段汇总');
+  const calls = fake.contexts.slice(start).filter(body => body.stream);
+  assert.equal(calls.length, 9);
+  assert.ok(calls[0].messages.some(message => message.role === 'system' && message.content.includes(updated.instruction)));
+  assert.equal(calls.at(-1).tools, undefined);
+  const history = await api(route + '/events');
+  assert.deepEqual(history.find(event => event.type === 'assistant_message').payload, { turnId, content: text, stepLimitReached: true });
+  assert.deepEqual(await api('/scenes/' + scene.id, 'DELETE'), { deleted: true });
 }
 
 async function verifyBrowserAndUpdate({ api, raw, id, browser }) {
@@ -282,7 +331,19 @@ export async function verifySmoke() {
   try {
     mkdirSync(project);
     writeFileSync(join(project, 'demo.txt'), '初始内容\n');
-    fake = await startFakeModel();
+    fake = await startFakeModel({
+      respond({ body, task, toolCount, write }) {
+        if (task === stepLimitTask) {
+          if (toolCount === 0) write({ content: '已核对文件。' });
+          writeToolCalls(write, ['read_file', { path: 'demo.txt' }]);
+          return true;
+        }
+        if (body.messages.some(message => message.role === 'user' && message.content === stepLimitTask)) {
+          write({ content: '## 阶段汇总' }, 'stop');
+          return true;
+        }
+      },
+    });
     const browser = memoryBrowser();
     runtime = await startRuntime({ host: { ...createKeychain(), browser } });
     const { baseUrl, token } = runtime.config;
@@ -468,6 +529,8 @@ export async function verifySmoke() {
         await verifyExtensions({ api, raw, fake, temp, workspace, endpoint, token, timeout });
         stage = '验证工作浏览器隔离、一次性观察与更新清单';
         await verifyBrowserAndUpdate({ api, raw, id, browser });
+        stage = '验证自定义场景、Agent 配置与触顶总结';
+        await verifyScenesAndAgent({ api, raw, fake, workspace });
         return;
       }
     }

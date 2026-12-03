@@ -182,6 +182,27 @@ export function formatPlatformLabel(platform?: string | null): string {
   return "桌面运行环境";
 }
 
+/** 将更新清单 downloads 键名映射为可读平台与芯片架构名称 */
+export function formatAssetPlatformLabel(key: string): string {
+  const lower = key.trim().toLowerCase();
+  if (lower === "darwin-arm64" || (lower.includes("darwin") && lower.includes("arm64"))) {
+    return "macOS 安装包（Apple 芯片 arm64）";
+  }
+  if (lower === "darwin-x64" || (lower.includes("darwin") && lower.includes("x64"))) {
+    return "macOS 安装包（Intel 芯片 x64）";
+  }
+  if (lower.includes("mac") || lower.includes("darwin")) {
+    return "macOS 安装包";
+  }
+  if (lower.includes("win")) {
+    return lower.includes("arm64") ? "Windows 安装包（arm64）" : "Windows 安装包（x64）";
+  }
+  if (lower.includes("linux")) {
+    return "Linux 安装包";
+  }
+  return key;
+}
+
 /**
  * 安全外部打开链接：
  * - 严格限定仅允许 http: / https: 协议

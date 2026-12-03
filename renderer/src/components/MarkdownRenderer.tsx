@@ -1,0 +1,130 @@
+/**
+ * 全功能 GFM Markdown 渲染组件
+ * 支持标题、粗斜体/删除线、列表、横向滚动表格、引用块、分割线、安全外链与带一键复制按钮的代码块
+ */
+
+import React, { useEffect, useState } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { openExternalSafe } from "../utils/browserUpdate";
+
+interface MarkdownRendererProps {
+  content: string;
+  onLinkError?: (message: string) => void;
+}
+
+/** 递归提取 React 子节点中的纯文本内容（用于代码块复制） */
+function extractPlainText(node: React.ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractPlainText).join("");
+  if (React.isValidElement<{ children?: React.ReactNode }>(node)) {
+    return extractPlainText(node.props.children);
+  }
+  return "";
+}
+
+/** 带语言标签与一键复制反馈的多行代码块卡片 */
+const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language, code }) => {
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+    } catch {
+      // 无剪贴板权限时降级使用隐藏文本域复制
+      const ta = document.createElement("textarea");
+      ta.value = code;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand("copy");
+        setCopied(true);
+      } finally {
+        document.body.removeChild(ta);
+      }
+    }
+  };
+
+  return (
+    <div className="md-code-block">
+      <div className="md-code-head">
+        <span className="md-code-lang">{language || "text"}</span>
+        <button
+          type="button"
+          className={`md-code-copy ${copied ? "copied" : ""}`}
+          onClick={() => void handleCopy()}
+        >
+          {copied ? "✓ 已复制" : "复制"}
+        </button>
+      </div>
+      <pre className="md-code-pre">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+};
+
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, onLinkError }) => {
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      components={{
+        pre({ children }) {
+          const child = Array.isArray(children) ? children[0] : children;
+          if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(child)) {
+            const langMatch = /language-([^\s]+)/i.exec(child.props.className ?? "");
+            const language = langMatch?.[1] ?? "text";
+            const rawCode = extractPlainText(child.props.children).replace(/\n$/, "");
+            return <CodeBlockCard language={language} code={rawCode} />;
+          }
+          const fallbackCode = extractPlainText(children).replace(/\n$/, "");
+          return <CodeBlockCard language="text" code={fallbackCode} />;
+        },
+        code({ className, children, node: _node, ...props }) {
+          return (
+            <code className={`md-inline-code ${className ?? ""}`.trim()} {...props}>
+              {children}
+            </code>
+          );
+        },
+        table({ children }) {
+          return (
+            <div className="md-table-wrap">
+              <table className="md-table">{children}</table>
+            </div>
+          );
+        },
+        a({ href, children }) {
+          return (
+            <a
+              href={href ?? "#"}
+              className="md-link"
+              onClick={(e) => {
+                e.preventDefault();
+                if (!href) return;
+                void openExternalSafe(href, window.creaoneHost).then((res) => {
+                  if (!res.ok && res.error) {
+                    onLinkError?.(res.error);
+                  }
+                });
+              }}
+            >
+              {children}
+            </a>
+          );
+        }
+      }}
+    >
+      {content}
+    </ReactMarkdown>
+  );
+};

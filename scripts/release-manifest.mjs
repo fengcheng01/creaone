@@ -17,9 +17,12 @@ async function asset(fileName) {
   return { fileName, url, sha256: hash.digest('hex') };
 }
 
+const macArm64 = await asset('CreaOne-' + version + '-mac-arm64.dmg');
 const downloads = {
   win32: await asset('CreaOne-' + version + '-win-x64.exe'),
-  darwin: await asset('CreaOne-' + version + '-mac-universal.dmg'),
+  'darwin-arm64': macArm64,
+  'darwin-x64': await asset('CreaOne-' + version + '-mac-x64.dmg'),
+  darwin: macArm64,
 };
 const notes = (await readFile(notesPath, 'utf8')).trim();
 await writeFile(join(directory, 'latest.json'), JSON.stringify({ version, publishedAt: new Date().toISOString(), notes, downloads }, null, 2) + '\n');

@@ -5,6 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  formatAssetPlatformLabel,
   formatPlatformLabel,
   formatVersionTag,
   mergeBrowserStateOnHandoffRequired,
@@ -14,6 +15,7 @@ import {
   openExternalSafe,
   shouldShowUpdateBanner
 } from "../src/utils/browserUpdate.ts";
+import { resolveSceneMeta } from "../src/types/contract.ts";
 
 test("normalizeBrowserUrl 放行并规范化 http/https 与无协议域名，拒绝危险协议", () => {
   assert.deepEqual(normalizeBrowserUrl("https://github.com/fengcheng01/creaone"), {
@@ -149,6 +151,35 @@ test("ISS-001: normalizeUpdateFeedPatch 自动补全协议并回传规范化 URL
   );
   assert.equal(normalizeUpdateFeedPatch({ feedUrl: "file:///C:/latest.json" }).ok, false);
   assert.equal(normalizeUpdateFeedPatch({ feedUrl: "javascript:alert(1)" }).ok, false);
+});
+
+test("formatAssetPlatformLabel 准确区分 darwin-arm64、darwin-x64 与 win32 下载项", () => {
+  assert.equal(formatAssetPlatformLabel("darwin-arm64"), "macOS 安装包（Apple 芯片 arm64）");
+  assert.equal(formatAssetPlatformLabel("darwin-x64"), "macOS 安装包（Intel 芯片 x64）");
+  assert.equal(formatAssetPlatformLabel("darwin"), "macOS 安装包");
+  assert.equal(formatAssetPlatformLabel("win32"), "Windows 安装包（x64）");
+});
+
+test("resolveSceneMeta 支持内置场景解析、动态自定义场景命中及未知 ID 安全兜底", () => {
+  const customScenes = [
+    {
+      id: "perf-audit",
+      label: "性能巡检",
+      shortLabel: "性能",
+      description: "压测与火焰图分析",
+      toolsBadge: "按需挂载: 压测脚本",
+      instruction: "检查耗时热点",
+      defaultRightTab: "table",
+      isBuiltin: false,
+      updatedAt: ""
+    }
+  ];
+  assert.equal(resolveSceneMeta("coding", customScenes).defaultRightTab, "diff");
+  assert.equal(resolveSceneMeta("perf-audit", customScenes).label, "性能巡检");
+  assert.equal(resolveSceneMeta("perf-audit", customScenes).defaultRightTab, "table");
+  const fallback = resolveSceneMeta("unknown-custom", customScenes);
+  assert.equal(fallback.id, "unknown-custom");
+  assert.equal(fallback.defaultRightTab, "diff");
 });
 
 test("openExternalSafe 仅允许 http/https 协议并优先通过宿主桥打开", async () => {

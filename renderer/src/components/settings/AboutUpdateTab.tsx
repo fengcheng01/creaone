@@ -5,6 +5,7 @@
 import React, { useEffect, useState } from "react";
 import { useWorkbench } from "../../stores/workbench";
 import {
+  formatAssetPlatformLabel,
   formatPlatformLabel,
   formatVersionTag,
   openExternalSafe
@@ -22,15 +23,6 @@ function formatDateTime(iso: string | null | undefined): string {
     hour: "2-digit",
     minute: "2-digit"
   });
-}
-
-/** 将 downloads 键名映射为可读平台名称 */
-function formatAssetPlatformLabel(key: string): string {
-  const lower = key.toLowerCase();
-  if (lower.includes("win")) return "Windows 安装包";
-  if (lower.includes("mac") || lower.includes("darwin")) return "macOS 安装包";
-  if (lower.includes("linux")) return "Linux 安装包";
-  return key;
 }
 
 export const AboutUpdateTab: React.FC = () => {
@@ -263,10 +255,11 @@ export const AboutUpdateTab: React.FC = () => {
             </ol>
           </div>
           <div className="about-guide-box">
-            <strong>🍎 macOS（Gatekeeper 门禁）</strong>
+            <strong>🍎 macOS（Apple 芯片 arm64 / Intel x64）</strong>
             <ol>
               <li>
-                将 <code>CreaOne.app</code> 拖入「应用程序」后首次右键点击打开；若提示无法验证开发者，先点「完成/取消」。
+                分别下载对应芯片包：<code>CreaOne-&lt;版本&gt;-mac-arm64.dmg</code> 或{" "}
+                <code>CreaOne-&lt;版本&gt;-mac-x64.dmg</code>；将 <code>CreaOne.app</code> 拖入「应用程序」后首次双击若提示无法验证开发者，先点「完成/取消」。
               </li>
               <li>
                 打开 <b>系统设置 → 隐私与安全性</b>，在下方点击 <b>仍要打开（Open Anyway）</b> 并输入开机密码确认。

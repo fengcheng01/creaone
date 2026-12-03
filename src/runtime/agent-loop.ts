@@ -3,7 +3,7 @@ import { generateText, jsonSchema, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
 import { relative } from 'node:path';
 import { fileInfo, within, workspacePath } from '../platform/paths.ts';
-import type { ArtifactPreviewPayload, CompactSessionResult, HistoryEvent, Input, Publish, Risk, Scene, Session, SessionStats, Snapshot } from '../shared/contract.ts';
+import type { ArtifactPreviewPayload, CompactSessionResult, HistoryEvent, Input, Publish, Risk, Session, SessionStats, Snapshot } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
@@ -18,15 +18,9 @@ import { PermissionGate } from './permission-gate.ts';
 import { runSubagent, subagentInput } from './subagent-runner.ts';
 import { collectStepStats, estimateOutputTokens, tokenRate } from './telemetry.ts';
 
-const maxModelSteps = 16;
 const metricsIntervalMs = 300;
 const summaryPrefix = '[历史对话压缩摘要]：\n';
-const sceneInstructions: Record<Scene, string> = {
-  coding: '核对工作空间内的实现，尽量用最小改动解决用户需求。',
-  triage: '按证据定位问题，区分已经验证的事实与待验证的假设。',
-  review: '根据用户提供的材料检查范围、异常场景和验收标准。',
-  office: '整理用户提供的材料，给出清晰可复核的结果。',
-};
+const stepLimitPrompt = '已达到本轮工具调用步数上限，请立即停止继续调用工具，直接用清晰的 Markdown 结构汇总已完成的工作、当前状态、关键证据以及尚未完成的下一步建议。';
 
 interface Turn {
   session: Session;
@@ -237,13 +231,23 @@ export class AgentLoop {
       messages.push({ role: 'user', content: prompt });
       let retries = 0;
       let lastMetricsMs = -Infinity;
-      for (let step = 0; step < maxModelSteps; step++) {
+      const maxSteps = this.store.agentConfig().maxModelSteps;
+      const emitText = (delta: string, separate: boolean) => {
+        if (separate && text && !text.endsWith('\n\n')) {
+          const separator = text.endsWith('\n') ? '\n' : '\n\n';
+          text += separator;
+          this.publish('text_delta', { ...scope, delta: separator });
+        }
+        text += delta;
+        this.publish('text_delta', { ...scope, delta });
+      };
+      const streamStep = async (step: number, stepTools: ToolSet | undefined) => {
         signal.throwIfAborted();
         stats = { ...stats, steps: stats.steps + 1 };
         const stepStartMs = performance.now();
         const result = streamText({
-          model, tools, system, messages, abortSignal: signal, maxRetries: 0, timeout: { totalMs: 180_000 },
-          providerOptions: needsLooseSchema ? { openai: { strictJsonSchema: false } } : undefined,
+          model, tools: stepTools, system, messages, abortSignal: signal, maxRetries: 0, timeout: { totalMs: 180_000 },
+          providerOptions: stepTools && needsLooseSchema ? { openai: { strictJsonSchema: false } } : undefined,
           onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
         });
         let stepText = '';
@@ -253,10 +257,9 @@ export class AgentLoop {
         let lastDeltaMs: number | undefined;
         for await (const part of result.fullStream) {
           if (part.type === 'error') throw part.error;
-          if (part.type === 'text-delta') {
+          if (part.type === 'text-delta' && part.text) {
+            emitText(part.text, step > 0 && !stepText);
             stepText += part.text;
-            text += part.text;
-            this.publish('text_delta', { ...scope, delta: part.text });
           }
           if (part.type === 'reasoning-delta') {
             reasoning += part.text;
@@ -286,14 +289,12 @@ export class AgentLoop {
         const finish = await result.finishReason;
         if (this.gate.hasPending(sessionId)) throw new ApiError(50001, '仍有未处理的工具审批');
         if (finish === 'error' || finish === 'content-filter') throw new ApiError(50001, '模型未能返回可用响应');
-        if (!toolCount && stepText.trim()) {
-          stats = { ...stats, rounds: stats.rounds + 1 };
-          this.finish(turn, text, reasoning, 'stop', stats);
-          if (!past.some(event => event.type === 'turn_completed' && event.payload.finishReason === 'stop')) {
-            this.launchTitle(sessionId, input.content, text, selection);
-          }
-          return;
-        }
+        return { result, toolCount, stepText };
+      };
+      let step = 0;
+      for (; step < maxSteps; step++) {
+        const { result, toolCount, stepText } = await streamStep(step, tools);
+        if (!toolCount && stepText.trim()) break;
         this.publish('turn_metrics', { ...scope, stats });
         lastMetricsMs = performance.now();
         if (toolCount) {
@@ -301,10 +302,21 @@ export class AgentLoop {
           retries = 0;
           continue;
         }
+        if (step + 1 === maxSteps) continue;
         if (retries++ >= 2) throw new ApiError(50001, '模型重试后仍未输出可用内容');
         messages.push({ role: 'user', content: '上一轮模型未返回可见内容。请继续完成请求，并给出可见答复。' });
       }
-      throw new ApiError(50001, '本轮达到模型工具调用步数上限');
+      const stepLimitReached = step === maxSteps;
+      if (stepLimitReached) {
+        messages.push({ role: 'user', content: stepLimitPrompt });
+        const { stepText } = await streamStep(step, undefined);
+        if (!stepText.trim()) emitText('已达到本轮步数上限，模型未返回阶段汇总。可继续执行剩余步骤。', !stepText);
+      }
+      stats = { ...stats, rounds: stats.rounds + 1 };
+      this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached);
+      if (!past.some(event => event.type === 'turn_completed' && event.payload.finishReason === 'stop')) {
+        this.launchTitle(sessionId, input.content, text, selection);
+      }
     } catch (error) {
       turn.subagentController.abort();
       await Promise.allSettled(turn.subagents);
@@ -324,16 +336,18 @@ export class AgentLoop {
     }
   }
 
-  private persistOutput({ session, turnId }: Turn, text: string, reasoning: string) {
+  private persistOutput({ session, turnId }: Turn, text: string, reasoning: string, stepLimitReached = false) {
     if (reasoning) this.store.append(session.id, 'assistant', 'reasoning_delta', { turnId, delta: reasoning });
-    if (text.trim()) this.store.append(session.id, 'assistant', 'assistant_message', { turnId, content: text });
+    if (text.trim()) this.store.append(session.id, 'assistant', 'assistant_message', {
+      turnId, content: text, ...(stepLimitReached ? { stepLimitReached } : {}),
+    });
   }
 
-  private finish(turn: Turn, text: string, reasoning: string, finishReason: 'stop' | 'aborted', stats: SessionStats) {
+  private finish(turn: Turn, text: string, reasoning: string, finishReason: 'stop' | 'aborted', stats: SessionStats, stepLimitReached = false) {
     const metrics = { sessionId: turn.session.id, turnId: turn.turnId, stats };
-    const event = { ...metrics, finishReason };
+    const event = { ...metrics, finishReason, ...(stepLimitReached ? { stepLimitReached } : {}) };
     this.store.transaction(() => {
-      this.persistOutput(turn, text, reasoning);
+      this.persistOutput(turn, text, reasoning, stepLimitReached);
       this.store.updateSessionStats(turn.session.id, stats);
       this.store.append(turn.session.id, 'system', 'turn_completed', event);
     });
@@ -354,7 +368,8 @@ export class AgentLoop {
       .sort((a, b) => Number(selected.has(b.id)) - Number(selected.has(a.id)))
       .map(skill => skill.name + '\n' + skill.contentMd).join('\n\n').slice(0, 48_000);
     return [
-      '你是 CreaOne 工作台助手。遵守工作空间权限和用户的审批决定。', sceneInstructions[session.scene],
+      '你是 CreaOne 工作台助手。遵守工作空间权限和用户的审批决定。',
+      this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       memories ? '会话记忆：\n' + memories : '',
       skillText ? '已启用的技能：\n' + skillText : '',
     ].filter(Boolean).join('\n\n');

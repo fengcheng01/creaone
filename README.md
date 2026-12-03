@@ -27,7 +27,7 @@
   - 基于 `session.fromPartition()` 实现「持久化工作区（`persist:creaone-work`，开启 `enableCookieEncryption` 保留登录态并支持一键清除）」与「隔离临时区（关闭即销毁，不读工作区 Cookie）」。
   - 通过 CDP 暴露受控语义动作（禁止任意脚本注入），校验一次性 `observationId`（过期返回 `stale_observation`）；遇到登录、2FA 或验证码时触发人工接管置顶窗口，完成操作后一键交还给 Agent。
 - **Win / Mac 双端打包与轻量更新检查**
-  - 基于 `electron-builder` 输出 Windows `.exe`（NSIS）与 macOS `.dmg`（通用架构）；支持启动自动检查或手动检查 GitHub Releases / 团队内网静态 `latest.json` 清单并在左下角温和提示更新。
+  - 基于 `electron-builder` 输出 Windows `.exe`（NSIS）及 Apple 芯片和 Intel 芯片各自的 macOS `.dmg`。支持启动时自动检查或手动检查 GitHub Releases / 团队内网静态 `latest.json` 清单，并在左下角提示更新。
 
 ---
 
@@ -109,15 +109,19 @@ npm run dist:dir
 
 # 按目标平台分别打包
 npm run dist:win   # 输出 Windows NSIS 安装包：CreaOne-<version>-win-x64.exe
-npm run dist:mac   # 输出 macOS 通用磁盘映像：CreaOne-<version>-mac-universal.dmg
+npm run dist:mac   # 同时构建 Apple 芯片和 Intel 芯片的两个 DMG
+npm run dist:mac:arm64   # 仅构建 Apple 芯片 DMG
+npm run dist:mac:x64     # 仅构建 Intel 芯片 DMG
 ```
+
+Apple 芯片 Mac 下载 `CreaOne-<版本>-mac-arm64.dmg`，Intel 芯片 Mac 下载 `CreaOne-<版本>-mac-x64.dmg`。
 
 ### GitHub Actions 自动发布
 
 仓库工作流 [`.github/workflows/release.yml`](./.github/workflows/release.yml) 支持两种触发方式：
 
 - **手动触发（`workflow_dispatch`）**：在 `windows-latest` 与 `macos-latest` 并行运行前后端检查、打包并上传 `.exe` 与 `.dmg` 构建产物（Artifacts）。
-- **标签发布（推送 `v*` 标签，例如 `v1.0.0`）**：要求标签版本与 `package.json` 的 `version` 一致，双端构建完成后由 `scripts/release-manifest.mjs` 生成含文件 URL 与 SHA-256 校验值的 `latest.json`，自动创建 GitHub Release 并上传 `CreaOne-<version>-win-x64.exe`、`CreaOne-<version>-mac-universal.dmg` 与 `latest.json`。
+- **标签发布（推送 `v*` 标签，例如 `v1.0.0`）** 要求标签版本与 `package.json` 的 `version` 一致。双端构建完成后，`scripts/release-manifest.mjs` 生成含下载 URL 与 SHA-256 校验值的 `latest.json`。工作流自动创建 GitHub Release 并上传 Windows EXE、两个 macOS DMG 和更新清单。
 
 ---
 

@@ -6,12 +6,14 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  SCENE_META,
+  resolveSceneMeta,
   type ApprovalCardItem,
   type ChatEntry,
   type ExtensionSkill,
+  type SceneConfig,
   type SceneType
 } from "../types/contract";
+import { MarkdownRenderer } from "./MarkdownRenderer";
 import { filterEnabledChatSkills } from "../utils/skills";
 import {
   formatCompactTokens,
@@ -21,8 +23,6 @@ import {
   type ModelOptionMeta
 } from "../utils/telemetry";
 import { useWorkbench } from "../stores/workbench";
-
-const SCENE_ORDER: SceneType[] = ["coding", "triage", "review", "office"];
 
 type SlashCommandId = "/compact" | "/skill" | "/new" | "/model" | "/mcp" | "/settings";
 
@@ -138,8 +138,12 @@ const CompactedSummaryCard: React.FC<{ entry: ChatEntry }> = ({ entry }) => {
 /** 单个助手轮次卡片组件 */
 const AssistantMessageCard: React.FC<{
   entry: ChatEntry;
+  scenes: SceneConfig[];
+  streamingBusy: boolean;
+  onContinueSteps: () => void;
+  onLinkError: (msg: string) => void;
   onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
-}> = ({ entry, onResolveApproval }) => {
+}> = ({ entry, scenes, streamingBusy, onContinueSteps, onLinkError, onResolveApproval }) => {
   const [traceOpen, setTraceOpen] = useState(true);
   const [reasoningOpen, setReasoningOpen] = useState(false);
   const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
@@ -157,7 +161,7 @@ const AssistantMessageCard: React.FC<{
         <div className="msg-head">
           <span className="agent-avatar">C</span>
           <strong>CreaOne Main</strong>
-          {entry.scene && <span>· {SCENE_META[entry.scene]?.label ?? entry.scene}</span>}
+          {entry.scene && <span>· {resolveSceneMeta(entry.scene, scenes).label}</span>}
           {entry.modelId && <span style={{ fontFamily: "var(--font-mono)" }}>· {entry.modelId}</span>}
           {entry.isStreaming && <span style={{ color: "var(--accent)" }}>· 正在执行</span>}
         </div>
@@ -350,15 +354,33 @@ const AssistantMessageCard: React.FC<{
           );
         })}
 
-        {/* 正文文本渲染 */}
+        {/* 正文文本渲染（全功能 GFM Markdown） */}
         {(entry.content || entry.isStreaming) && (
           <div className="msg-prose">
             {entry.content ? (
-              renderInlineCodeText(entry.content)
+              <MarkdownRenderer content={entry.content} onLinkError={onLinkError} />
             ) : (
               <span style={{ color: "var(--text-muted)" }}>正在分析上下文并思考中…</span>
             )}
             {entry.isStreaming && <span className="stream-caret" />}
+          </div>
+        )}
+
+        {/* 步数触顶阶段性汇总提示与一键继续 */}
+        {entry.stepLimitReached && !entry.isStreaming && (
+          <div className="step-limit-banner">
+            <span>
+              ⚡ 已达到单轮工具调用步数上限，以上为阶段性汇总结果（可在「设置 → 场景与行为」调节步数上限）。
+            </span>
+            <button
+              type="button"
+              className="btn btn-subtle"
+              style={{ padding: "4px 10px", fontSize: 11.5 }}
+              disabled={streamingBusy}
+              onClick={onContinueSteps}
+            >
+              ▶ 继续执行剩余步骤
+            </button>
           </div>
         )}
 
@@ -378,6 +400,7 @@ export const ChatStage: React.FC = () => {
     activeWorkspace,
     activeSession,
     activeScene,
+    scenes,
     chatEntries,
     loadingSessionData,
     isStreaming,
@@ -403,11 +426,13 @@ export const ChatStage: React.FC = () => {
     removeAttachedFile,
     setSelectedSkillId,
     refreshContextCache,
-    openSettings
+    openSettings,
+    pushToast
   } = useWorkbench();
 
   const [inputText, setInputText] = useState("");
   const [skillPopoverOpen, setSkillPopoverOpen] = useState(false);
+  const [scenePopoverOpen, setScenePopoverOpen] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
   const [slashSubView, setSlashSubView] = useState<"skill" | null>(null);
@@ -418,6 +443,7 @@ export const ChatStage: React.FC = () => {
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const scenePopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -430,12 +456,15 @@ export const ChatStage: React.FC = () => {
     }
   }, [chatEntries, activeSession?.id]);
 
-  /** 点击外部关闭 Skill 与模型选择气泡 */
+  /** 点击外部关闭 Skill、场景与模型选择气泡 */
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       const target = e.target as Node;
       if (popoverRef.current && !popoverRef.current.contains(target)) {
         setSkillPopoverOpen(false);
+      }
+      if (scenePopoverWrapRef.current && !scenePopoverWrapRef.current.contains(target)) {
+        setScenePopoverOpen(false);
       }
       if (modelPopoverWrapRef.current && !modelPopoverWrapRef.current.contains(target)) {
         setModelPopoverOpen(false);
@@ -455,6 +484,11 @@ export const ChatStage: React.FC = () => {
       setModelSearchQuery("");
     }
   }, [modelPopoverOpen]);
+
+  const activeSceneMeta = useMemo(
+    () => resolveSceneMeta(activeScene, scenes),
+    [activeScene, scenes]
+  );
 
   /** 仅展示已启用且所属插件未停用/未隔离的 Skills */
   const enabledSkills = useMemo(
@@ -545,7 +579,7 @@ export const ChatStage: React.FC = () => {
     const q = rawQuery.trim().toLowerCase();
     if (!q) return enabledSkills;
     return enabledSkills.filter((sk) => {
-      const sceneLabel = SCENE_META[sk.scene]?.label ?? sk.scene;
+      const sceneLabel = resolveSceneMeta(sk.scene, scenes).label;
       return (
         sk.name.toLowerCase().includes(q) ||
         (sk.description ?? "").toLowerCase().includes(q) ||
@@ -554,7 +588,7 @@ export const ChatStage: React.FC = () => {
         sk.contentMd.toLowerCase().includes(q)
       );
     });
-  }, [slashPopoverVisible, inSkillSubView, skillPrefixMatch, enabledSkills]);
+  }, [slashPopoverVisible, inSkillSubView, skillPrefixMatch, enabledSkills, scenes]);
 
   const activeSlashCount = inSkillSubView
     ? filteredSlashSkills.length
@@ -714,32 +748,13 @@ export const ChatStage: React.FC = () => {
     `窗口上限：${formatContextWindowTag(safeContextWindow)} · 点击执行 /compact 压缩历史`
   ].join("\n");
 
+  const handleContinueRemainingSteps = () => {
+    if (isStreaming || sending) return;
+    void sendMessage("请继续执行上面尚未完成的剩余步骤，并在完成后汇总最终结果。");
+  };
+
   return (
     <main className="main-stage" onDragOver={(e) => e.preventDefault()} onDrop={handleDropFiles}>
-      {/* 顶部场景切换与权限说明 */}
-      <div className="stage-header">
-        <div className="scene-tabs">
-          {SCENE_ORDER.map((sc) => (
-            <button
-              key={sc}
-              type="button"
-              className={`scene-tab ${activeScene === sc ? "active" : ""}`}
-              onClick={() => void switchScene(sc)}
-            >
-              <span className="dot" />
-              <span>{SCENE_META[sc].label}</span>
-            </button>
-          ))}
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--text-muted)" }}>
-          <span>权限模式:</span>
-          <span className="pill-badge" style={{ color: "var(--text-primary)" }}>
-            L2 自动快照 · L3 弹窗审批
-          </span>
-        </div>
-      </div>
-
       {/* Prompt Cache 延迟生效提示条 */}
       {cacheDirty && (
         <div className="cache-notice">
@@ -767,7 +782,7 @@ export const ChatStage: React.FC = () => {
               {activeWorkspace ? `${activeWorkspace.name} · 工作台已就绪` : "CreaOne Workbench"}
             </div>
             <p style={{ fontSize: 13 }}>
-              当前处于「<strong>{SCENE_META[activeScene].label}</strong>」场景
+              当前处于「<strong>{activeSceneMeta.label}</strong>」场景
               {activeWorkspace?.rootPath ? (
                 <>
                   ，授权根目录为 <code>{activeWorkspace.rootPath}</code>
@@ -819,6 +834,10 @@ export const ChatStage: React.FC = () => {
               <AssistantMessageCard
                 key={entry.id}
                 entry={entry}
+                scenes={scenes}
+                streamingBusy={isStreaming || sending}
+                onContinueSteps={handleContinueRemainingSteps}
+                onLinkError={(msg) => pushToast(msg, "error")}
                 onResolveApproval={resolveApproval}
               />
             )
@@ -876,7 +895,7 @@ export const ChatStage: React.FC = () => {
                         <div className="slash-item-main">
                           <span className="slash-cmd">⚡ {sk.name}</span>
                           <span className="source-tag">
-                            {SCENE_META[sk.scene]?.shortLabel ?? sk.scene} · {sk.source}
+                            {resolveSceneMeta(sk.scene, scenes).shortLabel} · {sk.source}
                           </span>
                         </div>
                         <div className="slash-desc">
@@ -936,7 +955,7 @@ export const ChatStage: React.FC = () => {
                     <div className="t">
                       <span>⚡ {s.name}</span>
                       <span className="source-tag">
-                        {SCENE_META[s.scene]?.shortLabel ?? s.scene} · {s.source}
+                        {resolveSceneMeta(s.scene, scenes).shortLabel} · {s.source}
                       </span>
                     </div>
                     <div className="d">{s.contentMd.replace(/\s+/g, " ").slice(0, 72)}</div>
@@ -948,7 +967,7 @@ export const ChatStage: React.FC = () => {
 
           {/* 标签徽章栏：场景挂载工具 + 选中 Skill + 附加文件 */}
           <div className="composer-tags">
-            <span className="tag-chip">{SCENE_META[activeScene].toolsBadge}</span>
+            <span className="tag-chip">{activeSceneMeta.toolsBadge}</span>
             {selectedSkill && (
               <span className="tag-chip skill">
                 ⚡ {selectedSkill.name}
@@ -978,6 +997,81 @@ export const ChatStage: React.FC = () => {
 
           <div className="composer-bar">
             <div className="composer-tools">
+              {/* 输入框左下角：场景下拉选择器（含自定义入口） */}
+              <div className="composer-scene-wrap" ref={scenePopoverWrapRef}>
+                <button
+                  type="button"
+                  className={`composer-scene-trigger ${scenePopoverOpen ? "open" : ""}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSkillPopoverOpen(false);
+                    setModelPopoverOpen(false);
+                    setScenePopoverOpen((v) => !v);
+                  }}
+                  title={`当前工作场景：${activeSceneMeta.label}\n${activeSceneMeta.description || ""}`}
+                >
+                  <span className="scene-trigger-dot" />
+                  <span className="scene-trigger-name">{activeSceneMeta.shortLabel}</span>
+                  <span className="model-trigger-caret">▾</span>
+                </button>
+
+                {scenePopoverOpen && (
+                  <div
+                    className="composer-scene-popover"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setScenePopoverOpen(false);
+                        textareaRef.current?.focus();
+                      }
+                    }}
+                  >
+                    <div className="scene-popover-head">选择工作场景（同步切换右栏与系统指令）</div>
+                    <div className="scene-popover-list">
+                      {scenes.map((sc) => {
+                        const isCur = sc.id === activeSceneMeta.id;
+                        return (
+                          <button
+                            key={sc.id}
+                            type="button"
+                            className={`composer-scene-opt ${isCur ? "active" : ""}`}
+                            onClick={() => {
+                              setScenePopoverOpen(false);
+                              void switchScene(sc.id);
+                              textareaRef.current?.focus();
+                            }}
+                          >
+                            <div className="scene-opt-main">
+                              <div className="scene-opt-title">
+                                <span>{sc.label}</span>
+                                <span className={`source-tag ${sc.isBuiltin ? "builtin" : "local"}`}>
+                                  {sc.isBuiltin ? "内置" : "自定义"}
+                                </span>
+                              </div>
+                              {sc.description && <div className="scene-opt-desc">{sc.description}</div>}
+                            </div>
+                            {isCur && <span className="model-check">✓</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="model-popover-foot">
+                      <button
+                        type="button"
+                        className="model-manage-link"
+                        onClick={() => {
+                          setScenePopoverOpen(false);
+                          openSettings("scenes");
+                        }}
+                      >
+                        ＋ 自定义工作场景 / 调整步数上限
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1002,6 +1096,7 @@ export const ChatStage: React.FC = () => {
                 style={{ padding: "4px 9px", fontSize: 12 }}
                 onClick={(e) => {
                   e.stopPropagation();
+                  setScenePopoverOpen(false);
                   setModelPopoverOpen(false);
                   setSkillPopoverOpen((v) => !v);
                 }}
@@ -1027,6 +1122,7 @@ export const ChatStage: React.FC = () => {
                   onClick={(e) => {
                     e.stopPropagation();
                     setSkillPopoverOpen(false);
+                    setScenePopoverOpen(false);
                     setModelPopoverOpen((v) => !v);
                   }}
                   title={

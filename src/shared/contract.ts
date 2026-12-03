@@ -8,7 +8,8 @@ export const DEFAULT_CONTEXT_WINDOW = 128000;
 const label = z.string().trim().min(1).max(256);
 const content = z.string().min(1).max(1_000_000);
 const id = z.string().min(1).max(256);
-const scene = z.enum(['coding', 'triage', 'review', 'office']);
+const scene = z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,47}$/u);
+export const RightTab = z.enum(['diff', 'table', 'review', 'browser']);
 const kind = z.enum(['coding', 'personal']);
 const apiType = z.enum(['openai', 'anthropic', 'openai-compatible']);
 const decision = z.enum(['allow_once', 'allow_session', 'reject']);
@@ -110,6 +111,15 @@ export const browserResolveSchema = z.object({ action: handoffAction }).strict()
 export const updateConfigSchema = z.object({ feedUrl: httpUrl, autoCheckOnStartup: z.boolean() });
 export const updatePatchSchema = updateConfigSchema.partial().strict();
 export const updateCheckSchema = updateConfigSchema.pick({ feedUrl: true }).partial().strict();
+const sceneFields = z.object({
+  label, shortLabel: label.optional(), description: z.string().trim().max(4096).optional(),
+  toolsBadge: z.string().trim().max(4096).optional(), instruction: content.trim().min(1),
+  defaultRightTab: RightTab.optional(),
+}).strict();
+export const sceneCreateSchema = sceneFields.extend({ id: scene.optional() });
+export const sceneUpdateSchema = sceneFields.partial();
+export const agentConfigSchema = z.object({ maxModelSteps: z.number().int().min(8).max(100) }).strict();
+export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = { maxModelSteps: 40 };
 export const emptyBodySchema = z.object({}).strict();
 export const schemas = {
   workspace: z.object({ name: label, kind, rootPath: z.string().min(1).optional() }),
@@ -145,7 +155,55 @@ export const schemas = {
   memory: z.object({ scope: z.enum(['user', 'project']), workspaceId: id.optional(), title: label, content }),
 };
 
-export type Scene = z.infer<typeof scene>;
+export type SceneType = z.infer<typeof scene>;
+export type Scene = SceneType;
+export type RightTabType = z.infer<typeof RightTab>;
+export type SceneCreateInput = z.infer<typeof sceneCreateSchema>;
+export type SceneUpdateInput = z.infer<typeof sceneUpdateSchema>;
+export type AgentRuntimeConfig = z.infer<typeof agentConfigSchema>;
+
+export interface SceneConfig {
+  id: SceneType;
+  label: string;
+  shortLabel: string;
+  description: string;
+  toolsBadge: string;
+  instruction: string;
+  defaultRightTab: RightTabType;
+  isBuiltin: boolean;
+  updatedAt: string;
+}
+
+export const DEFAULT_SCENES: readonly Readonly<SceneConfig>[] = [
+  {
+    id: 'coding', label: '编码工作', shortLabel: '编码',
+    description: '项目代码阅读、最小改动修复、自动写前快照与单测验证',
+    toolsBadge: '按需挂载: 文件快照 · Shell (UTF-8) · 本地编码工具',
+    instruction: '核对工作空间内的实现，尽量用最小改动解决用户需求。',
+    defaultRightTab: 'diff', isBuiltin: true, updatedAt: '',
+  },
+  {
+    id: 'triage', label: '问题排查', shortLabel: '排查',
+    description: '依据日志与真实证据定位根因，区分已验证事实与假设',
+    toolsBadge: '按需挂载: 日志检索 · 分段读取 · 只读诊断命令',
+    instruction: '按证据定位问题，区分已经验证的事实与待验证的假设。',
+    defaultRightTab: 'browser', isBuiltin: true, updatedAt: '',
+  },
+  {
+    id: 'review', label: '需求评审', shortLabel: '评审',
+    description: '需求范围核对、边界异常扫描与结构化评审清单输出',
+    toolsBadge: '按需挂载: 需求文档解析 · 代码影响面检索 · 结构化评审',
+    instruction: '根据用户提供的材料检查范围、异常场景和验收标准。',
+    defaultRightTab: 'review', isBuiltin: true, updatedAt: '',
+  },
+  {
+    id: 'office', label: '办公文档与数据', shortLabel: '办公',
+    description: 'Excel / CSV / Word / PDF 文档处理、图表分析与报告导出',
+    toolsBadge: '按需挂载: 办公文档处理 · 表格汇总与导出',
+    instruction: '整理用户提供的材料，给出清晰可复核的结果。',
+    defaultRightTab: 'table', isBuiltin: true, updatedAt: '',
+  },
+];
 export type WorkspaceKind = z.infer<typeof kind>;
 export type ApiType = z.infer<typeof apiType>;
 export type Decision = z.infer<typeof decision>;
@@ -408,7 +466,7 @@ export interface StreamEvents {
   browser_state_updated: BrowserSessionState & { turnId?: string };
   browser_handoff_required: Turn & { mode: BrowserMode; reason: string; url: string };
   browser_handoff_resolved: { sessionId: string; action: BrowserHandoffAction; url: string };
-  turn_completed: SseTurnMetricsPayload & { finishReason: 'stop' | 'aborted' };
+  turn_completed: SseTurnMetricsPayload & { finishReason: 'stop' | 'aborted'; stepLimitReached?: boolean };
   turn_error: Turn & { code: number; message: string };
   heartbeat: { ts: number };
 }

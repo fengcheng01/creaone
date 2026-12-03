@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +18,10 @@ test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更�
   const downloads = {
     win32: { fileName: 'CreaOne.exe', url: 'https://example.test/win.exe' },
     darwin: { fileName: 'CreaOne.dmg', url: 'https://example.test/mac.dmg' },
+    [process.platform]: { fileName: 'platform', url: 'https://example.test/platform' },
   };
+  const arch = process.platform + '-' + process.arch;
+  const archAsset = { fileName: 'architecture', url: 'https://example.test/architecture' };
   const manifest = createServer((req, res) => {
     if (req.url === '/invalid') return res.end('{');
     if (req.url === '/redirect') return res.writeHead(302, { Location: 'file:///latest.json' }).end();
@@ -25,7 +30,8 @@ test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更�
     const versions = { '/older': '0.0.1', '/bad-semver': '009.0.0', '/rc': '1.0.0-rc.2',
       '/metadata': '1.0.0+build.20261202', '/next-rc': '1.0.1-rc.1' };
     const version = versions[req.url] ?? '9.0.0';
-    res.end(JSON.stringify({ version, publishedAt: '2026-12-02T12:00:00Z', notes: '修复记录', downloads }));
+    res.end(JSON.stringify({ version, publishedAt: '2026-12-02T12:00:00Z', notes: '修复记录',
+      downloads: req.url === '/arch' ? { ...downloads, [arch]: archAsset } : downloads }));
   });
   manifest.listen(0, '127.0.0.1');
   await once(manifest, 'listening');
@@ -70,6 +76,7 @@ test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更�
   assert.equal(newer.notes, '修复记录');
   assert.equal(newer.downloadUrl, downloads[process.platform]?.url ?? null);
   assert.deepEqual(newer.downloads, downloads);
+  assert.equal((await api(check, 'POST', { feedUrl: base + '/arch' })).downloadUrl, archAsset.url);
   process.env.CREAONE_UPDATE_FEED_URL = base + '/older';
   assert.equal((await api(check, 'POST')).hasUpdate, false);
   assert.equal((await api(check, 'POST', { feedUrl: settings.feedUrl })).hasUpdate, true);
@@ -92,10 +99,15 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.equal(config.productName, 'CreaOne');
   assert.deepEqual(config.win.target, ['nsis']);
   assert.deepEqual(config.mac.target, ['dmg']);
+  assert.equal(config.mac.artifactName, '${productName}-${version}-mac-${arch}.${ext}');
   for (const path of ['electron/dist/**/*', 'renderer/dist/**/*', 'assets/builtin/**/*']) assert.ok(config.files.includes(path));
   assert.deepEqual(config.asarUnpack, ['assets/builtin/**/*', 'node_modules/unpdf/**/*']);
   assert.ok(pkg.devDependencies['electron-builder']);
   for (const key of ['build', 'dist:dir', 'dist:win', 'dist:mac', 'generate:icons']) assert.ok(pkg.scripts[key]);
+  const macBuild = 'npm run build && electron-builder --mac dmg';
+  assert.equal(pkg.scripts['dist:mac'], macBuild + ' --arm64 --x64 --publish never');
+  assert.equal(pkg.scripts['dist:mac:arm64'], macBuild + ' --arm64 --publish never');
+  assert.equal(pkg.scripts['dist:mac:x64'], macBuild + ' --x64 --publish never');
   const png = read('build/icon.png');
   assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
   assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [512, 512]);
@@ -108,5 +120,38 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.deepEqual(workflow.jobs.build.strategy.matrix.include.map(item => item.os).sort(), ['macos-latest', 'windows-latest']);
   assert.match(workflowText, /latest\.json/u);
   assert.match(workflowText, /verify:smoke/u);
+  assert.match(workflowText, /mac-arm64\/CreaOne\.app\/Contents\/Resources/u);
+  assert.match(workflowText, /mac-x64\/CreaOne\.app\/Contents\/Resources/u);
+  assert.match(workflowText, /mac\/CreaOne\.app\/Contents\/Resources/u);
+  assert.match(workflowText, /installers\/\*\.exe installers\/\*\.dmg/u);
   assert.match(read('docs/QUICKSTART.md').toString(), /SmartScreen[\s\S]*Gatekeeper/u);
+});
+
+test('发布清单包含 Windows 安装包、两个 macOS 架构和旧版 macOS 下载键', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-release-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { version } = JSON.parse(read('package.json'));
+  const assets = {
+    win32: `CreaOne-${version}-win-x64.exe`,
+    'darwin-arm64': `CreaOne-${version}-mac-arm64.dmg`,
+    'darwin-x64': `CreaOne-${version}-mac-x64.dmg`,
+  };
+  for (const [key, fileName] of Object.entries(assets)) writeFileSync(join(directory, fileName), key);
+  const notesPath = join(directory, 'notes.md');
+  writeFileSync(notesPath, '发布说明\n');
+  const tag = 'v' + version;
+  const repository = 'example/creaone';
+  execFileSync(process.execPath, ['scripts/release-manifest.mjs', directory, notesPath], {
+    env: { ...process.env, GITHUB_REF_NAME: tag, GITHUB_REPOSITORY: repository },
+  });
+  const manifest = JSON.parse(readFileSync(join(directory, 'latest.json'), 'utf8'));
+  assert.equal(manifest.version, version);
+  assert.equal(manifest.notes, '发布说明');
+  assert.deepEqual(manifest.downloads, {
+    ...Object.fromEntries(Object.entries(assets).map(([key, fileName]) => [key, {
+      fileName, url: `https://github.com/${repository}/releases/download/${tag}/${fileName}`,
+      sha256: createHash('sha256').update(key).digest('hex'),
+    }])),
+    darwin: manifest.downloads['darwin-arm64'],
+  });
 });

@@ -21,7 +21,6 @@ jobs:
           - os: macos-latest
             target: mac
             extension: dmg
-            resources: build/release/mac-universal/CreaOne.app/Contents/Resources
     runs-on: ${{ matrix.os }}
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -41,7 +40,17 @@ jobs:
         shell: bash
       - run: npm run generate:icons
       - run: npm run dist:${{ matrix.target }}
-      - run: node scripts/verify-package.mjs "${{ matrix.resources }}"
+      - if: matrix.target == 'win'
+        run: node scripts/verify-package.mjs "${{ matrix.resources }}"
+      - if: matrix.target == 'mac'
+        shell: bash
+        run: |
+          node scripts/verify-package.mjs build/release/mac-arm64/CreaOne.app/Contents/Resources
+          x64_resources=build/release/mac-x64/CreaOne.app/Contents/Resources
+          if [[ ! -d "$x64_resources" ]]; then
+            x64_resources=build/release/mac/CreaOne.app/Contents/Resources
+          fi
+          node scripts/verify-package.mjs "$x64_resources"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}

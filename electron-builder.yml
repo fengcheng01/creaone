@@ -30,7 +30,7 @@ mac:
   identity: "-"
   hardenedRuntime: false
   notarize: false
-  artifactName: ${productName}-${version}-mac-universal.${ext}
+  artifactName: ${productName}-${version}-mac-${arch}.${ext}
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true

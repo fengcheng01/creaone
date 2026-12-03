@@ -3,14 +3,58 @@
  * 严格对应 .orchestrator/.../01-spec.md 第四章唯一事实源
  */
 
-/** 四大核心工作场景 */
-export type SceneType = "coding" | "triage" | "review" | "office";
+/** 工作场景 ID（包含内置 4 场景及用户自定义场景） */
+export type SceneType = string;
 
 /** 右侧上下文面板 Tab */
 export type RightTabType = "diff" | "table" | "review" | "browser";
 
 /** 设置中心 Tab */
-export type SettingsTabType = "plugins" | "models" | "mcp" | "memory" | "about";
+export type SettingsTabType = "plugins" | "models" | "mcp" | "memory" | "scenes" | "about";
+
+/** 工作场景配置对象（含内置与自定义场景） */
+export interface SceneConfig {
+  id: string;
+  label: string;
+  shortLabel: string;
+  description: string;
+  toolsBadge: string;
+  instruction: string;
+  defaultRightTab: RightTabType;
+  isBuiltin: boolean;
+  updatedAt: string;
+}
+
+/** 新增自定义场景请求体 */
+export interface CreateSceneInput {
+  id?: string;
+  label: string;
+  shortLabel?: string;
+  description?: string;
+  toolsBadge?: string;
+  instruction: string;
+  defaultRightTab?: RightTabType;
+}
+
+/** 更新场景请求体 */
+export interface UpdateSceneInput {
+  label?: string;
+  shortLabel?: string;
+  description?: string;
+  toolsBadge?: string;
+  instruction?: string;
+  defaultRightTab?: RightTabType;
+}
+
+/** Agent 运行时行为配置 */
+export interface AgentRuntimeConfig {
+  maxModelSteps: number;
+}
+
+/** 默认 Agent 运行时配置 */
+export const DEFAULT_AGENT_CONFIG: AgentRuntimeConfig = {
+  maxModelSteps: 40
+};
 
 /** 工作空间类型 */
 export type WorkspaceKind = "coding" | "personal";
@@ -620,6 +664,8 @@ export interface SseTurnCompletedPayload {
   turnId: string;
   finishReason: "stop" | "aborted";
   stats?: SessionStats;
+  /** true 表示达到单轮最大工具调用步数上限并输出了阶段总结 */
+  stepLimitReached?: boolean;
 }
 
 export interface SseTurnErrorPayload {
@@ -888,6 +934,8 @@ export interface ChatEntry {
   approvals: ApprovalCardItem[];
   errorMessage?: string;
   finishReason?: "stop" | "aborted";
+  /** true 表示当前轮次达到步数上限并生成阶段性总结 */
+  stepLimitReached?: boolean;
   isStreaming?: boolean;
   createdAt?: string;
   compactedBeforeSeq?: number;
@@ -904,33 +952,87 @@ export interface ToastMessage {
   kind: "info" | "error";
 }
 
-/** 四大场景元数据常量 */
-export const SCENE_META: Record<
-  SceneType,
-  { label: string; shortLabel: string; toolsBadge: string; defaultRightTab: RightTabType }
-> = {
-  coding: {
+/** 四大内置默认场景配置（离线/未同步时作为本地兜底） */
+export const BUILTIN_SCENES: SceneConfig[] = [
+  {
+    id: "coding",
     label: "编码工作",
     shortLabel: "编码",
+    description: "项目代码阅读、最小改动修复、自动写前快照与单测验证",
     toolsBadge: "按需挂载: 文件快照 · Shell (UTF-8) · 本地编码工具",
-    defaultRightTab: "diff"
+    instruction: "核对工作空间内的实现，尽量用最小改动解决用户需求。",
+    defaultRightTab: "diff",
+    isBuiltin: true,
+    updatedAt: ""
   },
-  triage: {
+  {
+    id: "triage",
     label: "问题排查",
     shortLabel: "排查",
+    description: "依据日志与真实证据定位根因，区分已验证事实与假设",
     toolsBadge: "按需挂载: 日志检索 · 分段读取 · 只读诊断命令",
-    defaultRightTab: "browser"
+    instruction: "按证据定位问题，区分已经验证的事实与待验证的假设。",
+    defaultRightTab: "browser",
+    isBuiltin: true,
+    updatedAt: ""
   },
-  review: {
+  {
+    id: "review",
     label: "需求评审",
     shortLabel: "评审",
+    description: "需求范围核对、边界异常扫描与结构化评审清单输出",
     toolsBadge: "按需挂载: 需求文档解析 · 代码影响面检索 · 结构化评审",
-    defaultRightTab: "review"
+    instruction: "根据用户提供的材料检查范围、异常场景和验收标准。",
+    defaultRightTab: "review",
+    isBuiltin: true,
+    updatedAt: ""
   },
-  office: {
+  {
+    id: "office",
     label: "办公文档与数据",
     shortLabel: "办公",
+    description: "Excel / CSV / Word / PDF 文档处理、图表分析与报告导出",
     toolsBadge: "按需挂载: 办公文档处理 · 表格汇总与导出",
-    defaultRightTab: "table"
+    instruction: "整理用户提供的材料，给出清晰可复核的结果。",
+    defaultRightTab: "table",
+    isBuiltin: true,
+    updatedAt: ""
   }
-};
+];
+
+/** 四大场景元数据常量（保留以兼容既有只读引用） */
+export const SCENE_META: Record<
+  string,
+  { label: string; shortLabel: string; toolsBadge: string; defaultRightTab: RightTabType }
+> = Object.fromEntries(
+  BUILTIN_SCENES.map((s) => [
+    s.id,
+    {
+      label: s.label,
+      shortLabel: s.shortLabel,
+      toolsBadge: s.toolsBadge,
+      defaultRightTab: s.defaultRightTab
+    }
+  ])
+);
+
+/** 根据场景 ID 与实时场景列表安全解析显示元数据与默认右侧面板（永不返回 undefined） */
+export function resolveSceneMeta(
+  sceneId: string | undefined,
+  scenes: SceneConfig[] = BUILTIN_SCENES
+): SceneConfig {
+  const id = (sceneId ?? "").trim() || "coding";
+  const found = scenes.find((s) => s.id === id) ?? BUILTIN_SCENES.find((s) => s.id === id);
+  if (found) return found;
+  return {
+    id,
+    label: id,
+    shortLabel: id.slice(0, 6),
+    description: "自定义工作场景",
+    toolsBadge: "按需挂载: 已启用插件工具与场景指令",
+    instruction: "",
+    defaultRightTab: "diff",
+    isBuiltin: false,
+    updatedAt: ""
+  };
+}
