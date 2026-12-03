@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -269,7 +269,7 @@ async function verifyExtensions({ api, raw, fake, temp, workspace, endpoint, tok
 
 /** 使用真实 Runtime 与本机模拟模型校验 REST、流式事件和落盘结果。 */
 export async function verifySmoke() {
-  const temp = mkdtempSync(join(tmpdir(), 'creaone-smoke-'));
+  const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-smoke-')));
   const environment = new Map(['CREAONE_HOME', 'CREAONE_MAGPIE_URL', 'CREAONE_SKILL_DIRS'].map(key => [key, process.env[key]]));
   process.env.CREAONE_HOME = join(temp, 'data');
   const project = join(temp, 'project');

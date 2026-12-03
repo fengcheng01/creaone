@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { app, BrowserWindow, session } from 'electron';
 import { createBrowserHost } from '../electron/dist/electron/browser-host.js';
 
-const home = mkdtempSync(join(tmpdir(), 'creaone-browser-host-'));
+const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-browser-host-')));
 app.setPath('userData', home);
 app.setPath('sessionData', home);
 app.on('window-all-closed', () => { /* 断言和清理结束后显式退出。 */ });

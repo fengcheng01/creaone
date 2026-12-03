@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +15,7 @@ import { McpManager } from '../src/tools/mcp-manager.ts';
 import { fakeMcp } from './fixtures/fake-mcp.mjs';
 
 test('MCP stdio 参数中的凭证从工具调用参数和结果中脱敏', { timeout: 12_000 }, async t => {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-mcp-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-mcp-')));
   const store = new Store(home);
   const host = createKeychain();
   const manager = new McpManager(store, host);
@@ -47,7 +47,7 @@ test('MCP stdio 参数中的凭证从工具调用参数和结果中脱敏', { ti
 
 for (const type of ['streamable-http', 'sse']) {
   test(`MCP ${type} 携带认证头、复用连接并在关闭时清理`, { timeout: 12_000 }, async t => {
-    const home = mkdtempSync(join(tmpdir(), 'creaone-mcp-'));
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-mcp-')));
     const store = new Store(home);
     const host = createKeychain();
     const manager = new McpManager(store, host);

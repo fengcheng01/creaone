@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -46,7 +46,7 @@ test('厂商缓存字段兼容且输出用量缺失时按字符估算', async ()
 });
 
 test('压缩期间阻止新轮次，模型失败可重试且无辅助模型时使用主模型', { timeout: 10_000 }, async () => {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-compact-test-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-compact-test-')));
   const pending = Promise.withResolvers();
   const requested = Promise.withResolvers();
   let runtime;

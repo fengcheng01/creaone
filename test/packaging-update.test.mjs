@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +12,7 @@ import { startRuntime } from '../src/runtime/server.ts';
 const read = path => readFileSync(new URL('../' + path, import.meta.url));
 
 test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更新', async t => {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-update-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-update-')));
   const downloads = {
     win32: { fileName: 'CreaOne.exe', url: 'https://example.test/win.exe' },
     darwin: { fileName: 'CreaOne.dmg', url: 'https://example.test/mac.dmg' },

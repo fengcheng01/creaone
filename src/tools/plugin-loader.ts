@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { crc32 } from 'node:zlib';
@@ -188,6 +188,15 @@ function loadManifest(manifest: Manifest, installPath: string, source: Source, r
   return { plugin: { ...metadata, installPath, source, lastError: null }, skills: loadedSkills, templates };
 }
 
+/** 尝试解析本地真实规范路径，路径尚未创建时回退绝对路径。 */
+function safeRealpath(target: string): string {
+  try {
+    return realpathSync.native(target);
+  } catch {
+    return resolve(target);
+  }
+}
+
 export class PluginLoader {
   private readonly store: Store;
   private readonly host: HostBridge;
@@ -197,20 +206,20 @@ export class PluginLoader {
   constructor(store: Store, host: HostBridge, home: string, appPath: string) {
     this.store = store;
     this.host = host;
-    this.home = home;
-    this.appPath = appPath;
+    this.home = safeRealpath(home);
+    this.appPath = safeRealpath(appPath);
   }
 
   private directories(): { path: string; source: Source; installedOnly?: boolean }[] {
-    const local = join(this.home, 'plugins');
+    const local = safeRealpath(join(this.home, 'plugins'));
     const override = process.env.CREAONE_PLUGIN_DIRS;
-    const paths = override?.split(delimiter).map(part => part.trim()).filter(Boolean).map(part => resolve(part)) ?? [local];
+    const paths = override?.split(delimiter).map(part => part.trim()).filter(Boolean).map(part => safeRealpath(resolve(part))) ?? [local];
     return [
-      { path: join(this.appPath, 'assets', 'builtin', 'plugins'), source: 'builtin' },
+      { path: safeRealpath(join(this.appPath, 'assets', 'builtin', 'plugins')), source: 'builtin' },
       ...[...new Set(paths)].map(path => ({ path, source: 'local' as const })),
       // 启用目录覆盖时，仍可重载通过本机安装接口写入固定位置的插件。
       ...(!paths.includes(local) ? [{ path: local, source: 'local' as const, installedOnly: true }] : []),
-      { path: join(this.home, 'team-extensions'), source: 'team' },
+      { path: safeRealpath(join(this.home, 'team-extensions')), source: 'team' },
     ];
   }
 
@@ -240,23 +249,25 @@ export class PluginLoader {
     const retained = new Set<string>();
     const unreadable = new Set<string>();
     for (const { path, source, installedOnly } of this.directories()) {
+      let rootDir = path;
       let entries;
       try {
         if (!fileInfo(path)) continue;
-        workspacePath(path, '.');
-        entries = readdirSync(path, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+        rootDir = realpathSync.native(path);
+        workspacePath(rootDir, '.');
+        entries = readdirSync(rootDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
       } catch {
-        unreadable.add(path);
+        unreadable.add(rootDir);
         continue;
       }
       for (const entry of entries) {
         if (!entry.isDirectory() || entry.name.startsWith('.') || !isPortablePathSegment(entry.name)) continue;
-        const directory = join(path, entry.name);
+        const directory = join(rootDir, entry.name);
         const before = byPath.get(directory);
         if (installedOnly && !before?.installedFromZip) continue;
         let manifest: Manifest | undefined;
         try {
-          const root = workspacePath(path, entry.name);
+          const root = workspacePath(rootDir, entry.name);
           const read = (name: string) => readFileState(workspacePath(root, join(...safeParts(name)), true), maxManifestBytes)?.bytes;
           manifest = parseManifest(read(manifestName));
           if (occupied(manifest.id, source)) continue;

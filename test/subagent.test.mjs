@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,7 +10,7 @@ import { Store } from '../src/storage/db.ts';
 import { fakeSummary, startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
 async function setup(t, respond, seedHistory) {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-subagent-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-subagent-')));
   const project = join(home, 'project');
   const data = join(home, 'data');
   mkdirSync(project);

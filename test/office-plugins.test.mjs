@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -20,7 +20,7 @@ const host = {
 };
 
 function sandbox(t) {
-  const temp = mkdtempSync(join(tmpdir(), 'creaone-phase2-'));
+  const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-phase2-')));
   const home = join(temp, 'data');
   const project = join(temp, 'project');
   const appPath = join(temp, 'application');

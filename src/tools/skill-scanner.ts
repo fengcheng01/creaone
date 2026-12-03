@@ -76,7 +76,9 @@ export async function scanSkills(workspaceRoots: string[], signal: AbortSignal):
   for (const dir of directories) await walk(resolve(dir), 0);
   if (override === undefined) {
     for (const root of workspaceRoots) {
-      for (const dir of userDirectories.slice(0, 2)) await walk(join(root, dir), 0, root);
+      const canonicalRoot = await realpath(root).catch(() => null);
+      if (!canonicalRoot) continue;
+      for (const dir of userDirectories.slice(0, 2)) await walk(join(canonicalRoot, dir), 0, canonicalRoot);
     }
   }
   return [...found.values()];

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -10,7 +10,7 @@ import { memoryBrowser, screenshot } from './fixtures/browser-bridge.mjs';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
 async function setup(t, respond, browser = memoryBrowser()) {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-browser-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-browser-')));
   const runtime = await startRuntime({ host: { ...createKeychain(), browser }, home });
   const fake = respond && await startFakeModel({ respond });
   t.after(async () => {
