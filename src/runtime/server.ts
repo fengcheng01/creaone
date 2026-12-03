@@ -8,7 +8,8 @@ import { z } from 'zod';
 import { dataHome } from '../platform/paths.ts';
 import {
   agentConfigPatchSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
-  emptyBodySchema, sceneCreateSchema, sceneUpdateSchema, schemas, updateCheckSchema, updatePatchSchema, VERSION, zipBytesLimit,
+  checkWorkspaceProjectActionsSchema, emptyBodySchema, saveWorkspaceProjectActionsSchema, sceneCreateSchema, sceneUpdateSchema, schemas,
+  updateCheckSchema, updatePatchSchema, VERSION, zipBytesLimit,
 } from '../shared/contract.ts';
 import type { HostBridge, RuntimeConfig } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
@@ -17,6 +18,10 @@ import { Snapshots } from '../storage/snapshots.ts';
 import { McpManager } from '../tools/mcp-manager.ts';
 import { exportExcelToWorkspace, exportWordToWorkspace } from '../tools/office-tools.ts';
 import { PluginLoader, syncTeamBundle } from '../tools/plugin-loader.ts';
+import {
+  checkProjectActionsEnvironment, detectHostJavaAndMaven, projectActionPresets, validateProjectActionModule,
+} from '../tools/project-actions.ts';
+import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { scanSkills } from '../tools/skill-scanner.ts';
 import { AgentLoop } from './agent-loop.ts';
 import { BrowserManager } from './browser-manager.ts';
@@ -36,6 +41,7 @@ interface RuntimeOptions {
   port?: number;
   appPath?: string;
   version?: string;
+  projectActionExecutor?: ProjectActionExecutor;
 }
 
 export interface Runtime {
@@ -89,7 +95,9 @@ function validToken(token: string, supplied: string | null | undefined) {
 }
 
 /** 启动仅绑定回环地址的运行时，并在关闭前中止模型、工具和 SSE。 */
-export async function startRuntime({ host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION }: RuntimeOptions): Promise<Runtime> {
+export async function startRuntime({
+  host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor,
+}: RuntimeOptions): Promise<Runtime> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   home = realpathSync.native(home);
   const store = new Store(home);
@@ -106,7 +114,7 @@ export async function startRuntime({ host, home = dataHome(), port = 0, appPath 
     throw error;
   }
   const browser = new BrowserManager(store, streams.publish, host.browser);
-  const agent = new AgentLoop(store, snapshots, models, streams.publish, mcp, browser);
+  const agent = new AgentLoop(store, snapshots, models, streams.publish, mcp, browser, projectActionExecutor);
   const shutdown = new AbortController();
   const token = randomBytes(32).toString('base64url');
   const started = Date.now();
@@ -156,6 +164,26 @@ export async function startRuntime({ host, home = dataHome(), port = 0, appPath 
     if (resource === 'workspaces') {
       if (count === 1 && method === 'GET') return send(res, store.workspaces());
       if (count === 1 && method === 'POST') return send(res, store.createWorkspace(await readBody(req, schemas.workspace)));
+      if (id && action === 'project-actions') {
+        if (count === 3 && (method === 'GET' || method === 'PATCH')) {
+          const { kind, rootPath } = store.workspace(id);
+          if (method === 'PATCH') {
+            if (kind !== 'coding' || !rootPath) throw new ApiError(40001, '仅编码工作空间支持项目验证配置');
+            const input = await readBody(req, saveWorkspaceProjectActionsSchema);
+            validateProjectActionModule(rootPath, input.modulePath ?? '');
+            store.saveWorkspaceProjectActions(id, input);
+          }
+          const config = store.getWorkspaceProjectActions(id);
+          const detected = await detectHostJavaAndMaven(rootPath, shutdown.signal, projectActionExecutor);
+          return send(res, { config, presets: projectActionPresets(config, rootPath), detected });
+        }
+        if (count === 4 && nested === 'check' && method === 'POST') {
+          const { rootPath } = store.workspace(id);
+          const input = await readBody(req, checkWorkspaceProjectActionsSchema);
+          const config = store.getWorkspaceProjectActions(id);
+          return send(res, await checkProjectActionsEnvironment(rootPath, { ...config, ...input }, shutdown.signal, projectActionExecutor));
+        }
+      }
       if (count === 2 && method === 'DELETE' && id) {
         const sessions = store.sessions(id);
         if (sessions.some(session => agent.isActive(session.id))) throw new ApiError(40301, '请先停止该工作空间中的任务');

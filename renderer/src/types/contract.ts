@@ -10,7 +10,7 @@ export type SceneType = string;
 export type RightTabType = "diff" | "table" | "review" | "browser";
 
 /** 设置中心 Tab */
-export type SettingsTabType = "plugins" | "models" | "mcp" | "memory" | "scenes" | "about";
+export type SettingsTabType = "plugins" | "models" | "mcp" | "memory" | "scenes" | "project-actions" | "about";
 
 /** 工作场景配置对象（含内置与自定义场景） */
 export interface SceneConfig {
@@ -967,6 +967,95 @@ export interface ToastMessage {
   text: string;
   kind: "info" | "error";
 }
+
+/* ============================================================================
+   v1.1：Windows JDK 8 + Maven 受控验证预设与交付结果契约
+   ============================================================================ */
+
+export type ProjectActionId = "compile" | "test_class";
+
+export type ProjectActionStatus =
+  | "passed"
+  | "failed"
+  | "no_tests"
+  | "env_error"
+  | "rejected"
+  | "timed_out"
+  | "aborted";
+
+export interface WorkspaceProjectActionsConfig {
+  workspaceId: string;
+  trusted: boolean;
+  jdkHome: string;
+  mavenHome: string;
+  modulePath: string;
+  testClass: string;
+  timeoutSec: number;
+  updatedAt: string;
+}
+
+export interface SaveWorkspaceProjectActionsInput {
+  trusted: boolean;
+  jdkHome: string;
+  mavenHome: string;
+  modulePath?: string;
+  testClass?: string;
+  timeoutSec?: number;
+}
+
+export interface ProjectActionPresetSummary {
+  id: ProjectActionId;
+  label: string;
+  description: string;
+  commandPreview: string;
+  enabled: boolean;
+}
+
+export interface ProjectActionEnvironmentCheck {
+  ok: boolean;
+  jdkVersion: string | null;
+  mavenVersion: string | null;
+  normalizedJdkHome: string | null;
+  normalizedMavenHome: string | null;
+  errors: string[];
+}
+
+export interface WorkspaceProjectActionsResponse {
+  config: WorkspaceProjectActionsConfig;
+  presets: ProjectActionPresetSummary[];
+  detected: {
+    jdkHome: string | null;
+    mavenHome: string | null;
+  };
+}
+
+export interface ProjectActionTestStats {
+  run: number;
+  failures: number;
+  errors: number;
+  skipped: number;
+}
+
+export interface ProjectActionResult {
+  kind: "project_action_result";
+  actionId: ProjectActionId;
+  actionLabel: string;
+  status: ProjectActionStatus;
+  commandPreview: string;
+  workingDir: string;
+  jdkHome: string;
+  jdkVersion: string | null;
+  exitCode: number | null;
+  durationMs: number;
+  truncated: boolean;
+  summary: string;
+  logExcerpt: string;
+  testStats?: ProjectActionTestStats;
+  executedAt: string;
+}
+
+export const PROJECT_ACTIONS_STORAGE_NOTE =
+  "验证动作预设、本机 JDK/Maven 路径与项目信任状态仅保存在当前电脑的本地数据库，不会随团队配置包导出或同步。";
 
 /** 四大内置默认场景配置（离线/未同步时作为本地兜底） */
 export const BUILTIN_SCENES: SceneConfig[] = [

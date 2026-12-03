@@ -9,7 +9,8 @@ import {
 } from '../shared/contract.ts';
 import type {
   AgentRuntimeConfig, DiscoveredSkill, HistoryEvent, HostBridge, Input, McpConnection, McpServer, Memory, ModelProvider,
-  Plugin, Role, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats, Skill, TeamBundleConfig, UpdateConfig, Workspace,
+  Plugin, Role, SaveWorkspaceProjectActionsInput, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats,
+  Skill, TeamBundleConfig, UpdateConfig, Workspace, WorkspaceProjectActionsConfig,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
@@ -32,6 +33,7 @@ type ProviderRow = Omit<ModelProvider, 'models' | 'isDefault' | 'isUtility'> & {
 };
 type PluginRow = Omit<Plugin, 'enabled'> & { enabled: number };
 type SkillRow = Omit<Skill, 'enabled'> & { enabled: number };
+type ProjectActionsRow = Omit<WorkspaceProjectActionsConfig, 'trusted'> & { trusted: number };
 type McpConfig = Pick<McpServer, 'connectionCipher' | 'riskLevel' | 'tools'>;
 type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: string; enabled: number };
 type EventRow = Omit<HistoryEvent, 'payload'> & { payloadJson: string };
@@ -141,6 +143,30 @@ export class Store {
     this.workspace(id);
     if (id === PERSONAL_WORKSPACE_ID) throw new ApiError(40301, '默认个人空间不可删除');
     this.run('DELETE FROM workspaces WHERE id=?', id);
+  }
+
+  getWorkspaceProjectActions(workspaceId: string): WorkspaceProjectActionsConfig {
+    const row = this.get<ProjectActionsRow>(
+      'SELECT workspace_id AS workspaceId, trusted, jdk_home AS jdkHome, maven_home AS mavenHome, ' +
+      'module_path AS modulePath, test_class AS testClass, timeout_sec AS timeoutSec, updated_at AS updatedAt ' +
+      'FROM workspace_project_actions WHERE workspace_id=?', workspaceId,
+    );
+    return row ? { ...row, trusted: row.trusted === 1 } : {
+      workspaceId, trusted: false, jdkHome: '', mavenHome: '', modulePath: '', testClass: '', timeoutSec: 180, updatedAt: '',
+    };
+  }
+
+  saveWorkspaceProjectActions(workspaceId: string, input: SaveWorkspaceProjectActionsInput) {
+    if (this.workspace(workspaceId).kind !== 'coding') throw new ApiError(40001, '仅编码工作空间支持项目验证配置');
+    this.run(
+      'INSERT INTO workspace_project_actions (workspace_id,trusted,jdk_home,maven_home,module_path,test_class,timeout_sec,updated_at) ' +
+      'VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(workspace_id) DO UPDATE SET trusted=excluded.trusted, jdk_home=excluded.jdk_home, ' +
+      'maven_home=excluded.maven_home, module_path=excluded.module_path, test_class=excluded.test_class, ' +
+      'timeout_sec=excluded.timeout_sec, updated_at=excluded.updated_at',
+      workspaceId, input.trusted ? 1 : 0, input.jdkHome, input.mavenHome, input.modulePath ?? '', input.testClass ?? '',
+      input.timeoutSec ?? 180, now(),
+    );
+    return this.getWorkspaceProjectActions(workspaceId);
   }
 
   sessions(workspaceId?: string, query?: string) {

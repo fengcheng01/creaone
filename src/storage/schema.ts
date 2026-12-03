@@ -5,6 +5,12 @@ const schema = /* sql */ `
   CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS workspace_project_actions (
+    workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    trusted INTEGER NOT NULL DEFAULT 0, jdk_home TEXT NOT NULL DEFAULT '', maven_home TEXT NOT NULL DEFAULT '',
+    module_path TEXT NOT NULL DEFAULT '', test_class TEXT NOT NULL DEFAULT '', timeout_sec INTEGER NOT NULL DEFAULT 180,
+    updated_at TEXT NOT NULL DEFAULT ''
+  );
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     scene TEXT NOT NULL, permission_mode TEXT NOT NULL DEFAULT 'standard', title TEXT NOT NULL, title_auto INTEGER NOT NULL,

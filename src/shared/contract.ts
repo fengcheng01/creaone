@@ -126,6 +126,54 @@ export const agentConfigPatchSchema = z.strictObject(agentConfigFields).partial(
   .refine(config => config.maxModelSteps !== undefined || config.defaultPermissionMode !== undefined, '至少提供一项配置');
 export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = { maxModelSteps: 40, defaultPermissionMode: 'standard' };
 export const emptyBodySchema = z.object({}).strict();
+export const projectActionIdSchema = z.enum(['compile', 'test_class']);
+export const projectActionStatusSchema = z.enum(['passed', 'failed', 'no_tests', 'env_error', 'rejected', 'timed_out', 'aborted']);
+export const projectActionInputSchema = z.object({ actionId: projectActionIdSchema }).strict();
+const installPath = z.string().regex(/^[^\p{Cc}]*$/u, '安装路径不能包含控制字符');
+const modulePath = installPath.refine(path => path === '' || (
+  !/^[\\/!+?-]/u.test(path) && !/[,:]/u.test(path) && !path.split(/[\\/]/u).includes('..')
+), '模块目录必须是安全的单个项目相对路径');
+const testClass = z.string().regex(/^(?:[A-Za-z_][A-Za-z0-9_$.#*,-]{0,255})?$/u, '固定测试类格式无效');
+const timeoutSec = z.number().int().min(15).max(600);
+const projectActionsFields = { jdkHome: installPath, mavenHome: installPath, modulePath };
+export const saveWorkspaceProjectActionsSchema = z.strictObject({
+  ...projectActionsFields, trusted: z.boolean(), modulePath: modulePath.optional(),
+  testClass: testClass.optional(), timeoutSec: timeoutSec.optional(),
+});
+export const checkWorkspaceProjectActionsSchema = z.strictObject({ ...projectActionsFields, modulePath: installPath }).partial();
+const workspaceProjectActionsSchema = z.object({
+  ...projectActionsFields, workspaceId: z.string(), trusted: z.boolean(), testClass, timeoutSec, updatedAt: z.string(),
+});
+const projectActionPresetSummarySchema = z.object({
+  id: projectActionIdSchema, label, description: z.string(), commandPreview: z.string(), enabled: z.boolean(),
+});
+const detectedProjectToolsSchema = z.object({ jdkHome: z.string().nullable(), mavenHome: z.string().nullable() });
+export const workspaceProjectActionsResponseSchema = z.object({
+  config: workspaceProjectActionsSchema, presets: z.array(projectActionPresetSummarySchema), detected: detectedProjectToolsSchema,
+});
+export const projectActionEnvironmentCheckSchema = z.object({
+  ok: z.boolean(), jdkVersion: z.string().nullable(), mavenVersion: z.string().nullable(),
+  normalizedJdkHome: z.string().nullable(), normalizedMavenHome: z.string().nullable(), errors: z.array(z.string()),
+});
+const testCount = z.number().int().nonnegative();
+const projectActionTestStatsSchema = z.object({ run: testCount, failures: testCount, errors: testCount, skipped: testCount });
+export const projectActionResultSchema = z.object({
+  kind: z.literal('project_action_result'), actionId: projectActionIdSchema, actionLabel: z.string(),
+  status: projectActionStatusSchema, commandPreview: z.string(), workingDir: z.string(), jdkHome: z.string(),
+  jdkVersion: z.string().nullable(), exitCode: z.number().int().nullable(), durationMs: testCount, truncated: z.boolean(),
+  summary: z.string(), logExcerpt: z.string(), testStats: projectActionTestStatsSchema.optional(), executedAt: z.string(),
+});
+
+export type ProjectActionId = z.infer<typeof projectActionIdSchema>;
+export type ProjectActionStatus = z.infer<typeof projectActionStatusSchema>;
+export type WorkspaceProjectActionsConfig = z.infer<typeof workspaceProjectActionsSchema>;
+export type SaveWorkspaceProjectActionsInput = z.infer<typeof saveWorkspaceProjectActionsSchema>;
+export type ProjectActionPresetSummary = z.infer<typeof projectActionPresetSummarySchema>;
+export type ProjectActionEnvironmentCheck = z.infer<typeof projectActionEnvironmentCheckSchema>;
+export type WorkspaceProjectActionsResponse = z.infer<typeof workspaceProjectActionsResponseSchema>;
+export type ProjectActionTestStats = z.infer<typeof projectActionTestStatsSchema>;
+export type ProjectActionResult = z.infer<typeof projectActionResultSchema>;
+
 export const schemas = {
   workspace: z.object({ name: label, kind, rootPath: z.string().min(1).optional() }),
   session: z.object({ workspaceId: id, scene: scene.optional(), title: label.optional(), permissionMode: permissionModeSchema.optional() }),

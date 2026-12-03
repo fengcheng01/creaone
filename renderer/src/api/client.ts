@@ -33,10 +33,12 @@ import type {
   ModelProvider,
   ObserveBrowserInput,
   OpenBrowserInput,
+  ProjectActionEnvironmentCheck,
   ResolveApprovalInput,
   ResolveApprovalResult,
   RevertSnapshotResult,
   RuntimeConfig,
+  SaveWorkspaceProjectActionsInput,
   ScanSkillsResult,
   SceneConfig,
   SendMessageInput,
@@ -248,6 +250,38 @@ class CreaOneApiClient {
     return this.request<{ deleted: boolean }>(`/workspaces/${encodeURIComponent(id)}`, {
       method: "DELETE"
     });
+  }
+
+  public getWorkspaceProjectActions(workspaceId: string): Promise<import("../types/contract").WorkspaceProjectActionsResponse> {
+    return this.request<import("../types/contract").WorkspaceProjectActionsResponse>(
+      `/workspaces/${encodeURIComponent(workspaceId)}/project-actions`
+    );
+  }
+
+  public saveWorkspaceProjectActions(
+    workspaceId: string,
+    input: SaveWorkspaceProjectActionsInput
+  ): Promise<import("../types/contract").WorkspaceProjectActionsResponse> {
+    return this.request<import("../types/contract").WorkspaceProjectActionsResponse>(
+      `/workspaces/${encodeURIComponent(workspaceId)}/project-actions`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(input)
+      }
+    );
+  }
+
+  public checkWorkspaceProjectActions(
+    workspaceId: string,
+    input?: { jdkHome?: string; mavenHome?: string; modulePath?: string }
+  ): Promise<ProjectActionEnvironmentCheck> {
+    return this.request<ProjectActionEnvironmentCheck>(
+      `/workspaces/${encodeURIComponent(workspaceId)}/project-actions/check`,
+      {
+        method: "POST",
+        body: JSON.stringify(input ?? {})
+      }
+    );
   }
 
   /* -------------------- 接口 3：会话管理与 FTS5 搜索 -------------------- */

@@ -11,6 +11,7 @@ import { ModelsSecurityTab } from "./settings/ModelsSecurityTab";
 import { McpServersTab } from "./settings/McpServersTab";
 import { MemoryTab } from "./settings/MemoryTab";
 import { ScenesConfigTab } from "./settings/ScenesConfigTab";
+import { ProjectActionsTab } from "./settings/ProjectActionsTab";
 import { AboutUpdateTab } from "./settings/AboutUpdateTab";
 
 const MODAL_TABS: Array<{ id: SettingsTabType; label: string; title: string }> = [
@@ -19,6 +20,7 @@ const MODAL_TABS: Array<{ id: SettingsTabType; label: string; title: string }> =
   { id: "mcp", label: "🔌 MCP 服务", title: "标准 MCP 客户端管理（stdio / Streamable HTTP / SSE）" },
   { id: "memory", label: "🧠 两级记忆", title: "两级记忆管理（个人全局 / 当前项目）" },
   { id: "scenes", label: "🎯 场景与行为", title: "自定义工作场景、提示词与 Agent 单轮工具步数上限" },
+  { id: "project-actions", label: "🔨 验证动作", title: "项目本机 JDK 8 / Maven 验证预设与信任授权（仅存本机）" },
   { id: "about", label: "📦 版本与更新", title: "版本信息、轻量检查更新与双端首次放行指引" }
 ];
 
@@ -65,6 +67,7 @@ export const SettingsModal: React.FC = () => {
             {settingsTab === "mcp" && <McpServersTab />}
             {settingsTab === "memory" && <MemoryTab />}
             {settingsTab === "scenes" && <ScenesConfigTab />}
+            {settingsTab === "project-actions" && <ProjectActionsTab />}
             {settingsTab === "about" && <AboutUpdateTab />}
           </div>
         </div>

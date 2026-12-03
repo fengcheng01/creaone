@@ -3989,3 +3989,47 @@ html[data-os="win"] .win-controls {
     grid-template-columns: 1fr;
   }
 }
+
+/* 设置中心：项目验证动作预设与环境检测 */
+.project-actions-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.project-action-preset {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.project-action-cmd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: var(--bg-panel);
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  word-break: break-all;
+}
+
+.project-actions-trust-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(194, 120, 18, 0.4);
+  background: rgba(194, 120, 18, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+@media (max-width: 720px) {
+  .project-actions-grid {
+    grid-template-columns: 1fr;
+  }
+}

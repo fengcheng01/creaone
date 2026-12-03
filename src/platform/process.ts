@@ -4,6 +4,9 @@ import { delimiter, isAbsolute, join } from 'node:path';
 import { within } from './paths.ts';
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
+const HEAD_BYTES = 8 * 1024;
+const TAIL_BYTES = MAX_OUTPUT_BYTES - HEAD_BYTES;
+const truncationMarker = Buffer.from('\n... [日志已截断，已保留首部与尾部] ...\n');
 const windows = process.platform === 'win32';
 
 const windowsTreeFallback = String.raw`
@@ -113,10 +116,68 @@ async function terminateTree(pid: number): Promise<void> {
 interface ProcessResult {
   stdout: string;
   stderr: string;
+  combinedOutput?: string;
   exitCode: number | null;
   timedOut: boolean;
   truncated: boolean;
   treeTerminated: boolean | null;
+}
+
+interface OutputChunk {
+  bytes: Buffer;
+  target: Buffer[];
+}
+
+function headTailCapture() {
+  const head: Buffer[] = [];
+  const tail: (OutputChunk | undefined)[] = [];
+  let headRemaining = HEAD_BYTES;
+  let tailSize = 0;
+  let first = 0;
+  let truncated = false;
+  return {
+    collect(target: Buffer[], chunk: Buffer) {
+      const headLength = Math.min(headRemaining, chunk.length);
+      if (headLength) {
+        const bytes = chunk.subarray(0, headLength);
+        target.push(bytes);
+        head.push(bytes);
+      }
+      headRemaining -= headLength;
+      const bytes = chunk.subarray(headLength);
+      if (!bytes.length) return;
+      tail.push({ bytes, target });
+      tailSize += bytes.length;
+      while (tailSize > TAIL_BYTES) {
+        const excess = tailSize - TAIL_BYTES;
+        const oldest = tail[first]!;
+        if (oldest.bytes.length > excess) {
+          oldest.bytes = oldest.bytes.subarray(excess);
+          tailSize -= excess;
+        } else {
+          tailSize -= oldest.bytes.length;
+          tail[first++] = undefined;
+        }
+        truncated = true;
+      }
+      if (first > 1024 || first * 2 >= tail.length) {
+        tail.splice(0, first);
+        first = 0;
+      }
+    },
+    finish() {
+      if (truncated) {
+        tail[first]!.target.push(truncationMarker);
+        head.push(truncationMarker);
+      }
+      for (let i = first; i < tail.length; i++) {
+        const { target, bytes } = tail[i]!;
+        target.push(bytes);
+        head.push(bytes);
+      }
+      return { truncated, combinedOutput: Buffer.concat(head).toString('utf8') };
+    },
+  };
 }
 
 /** 只在可信 PATH 项中查找可执行文件，避免从工作空间当前目录启动程序。 */
@@ -139,6 +200,7 @@ export function findExecutable(name: string, excludedRoot: string, env: NodeJS.P
 export function runProcess(
   executable: string, args: string[], cwd: string, signal: AbortSignal, timeoutMs: number,
   env: NodeJS.ProcessEnv = process.env,
+  options?: { outputPolicy?: 'head' | 'head_tail' },
 ): Promise<ProcessResult> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -147,12 +209,14 @@ export function runProcess(
     });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
+    const headTail = options?.outputPolicy === 'head_tail' ? headTailCapture() : undefined;
     let remaining = MAX_OUTPUT_BYTES;
     let truncated = false;
     let timedOut = false;
     let termination: Promise<void> | undefined;
     let treeTerminated: boolean | null = null;
     const collect = (chunks: Buffer[]) => (chunk: Buffer) => {
+      if (headTail) return headTail.collect(chunks, chunk);
       const length = Math.min(remaining, chunk.length);
       if (length) chunks.push(chunk.subarray(0, length));
       remaining -= length;
@@ -191,11 +255,14 @@ export function runProcess(
       cleanup();
       await termination;
       if (signal.aborted) reject(signal.reason);
-      else resolve({
-        stdout: Buffer.concat(stdout).toString('utf8'),
-        stderr: Buffer.concat(stderr).toString('utf8'),
-        exitCode, timedOut, truncated, treeTerminated,
-      });
+      else {
+        const capture = headTail?.finish() ?? { truncated };
+        resolve({
+          stdout: Buffer.concat(stdout).toString('utf8'),
+          stderr: Buffer.concat(stderr).toString('utf8'),
+          exitCode, timedOut, treeTerminated, ...capture,
+        });
+      }
     });
   });
 }

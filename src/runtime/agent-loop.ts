@@ -3,7 +3,11 @@ import { generateText, jsonSchema, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
 import { relative } from 'node:path';
 import { fileInfo, resolveHostPath, within } from '../platform/paths.ts';
-import type { ArtifactPreviewPayload, CompactSessionResult, HistoryEvent, Input, PermissionMode, Publish, Risk, Session, SessionStats, Snapshot } from '../shared/contract.ts';
+import { projectActionInputSchema } from '../shared/contract.ts';
+import type {
+  ArtifactPreviewPayload, CompactSessionResult, HistoryEvent, Input, PermissionMode, ProjectActionId, ProjectActionResult,
+  Publish, Risk, Session, SessionStats, Snapshot,
+} from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
@@ -11,6 +15,8 @@ import { browserTools } from '../tools/browser-tools.ts';
 import { FileTools, fsInputs } from '../tools/fs-tools.ts';
 import type { McpManager } from '../tools/mcp-manager.ts';
 import { exportSpreadsheet, exportWord, isOfficeFile, officeInputs, readDocument, readSpreadsheet } from '../tools/office-tools.ts';
+import { executeProjectAction, projectActionResult } from '../tools/project-actions.ts';
+import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { assessShellCommand, runShell, shellInput } from '../tools/shell-tool.ts';
 import type { BrowserManager } from './browser-manager.ts';
 import type { Models } from './models.ts';
@@ -28,6 +34,7 @@ interface Turn {
   signal: AbortSignal;
   subagents: Set<Promise<unknown>>;
   subagentController: AbortController;
+  projectActions: Set<Promise<unknown>>;
 }
 
 interface ActiveTurn {
@@ -61,6 +68,7 @@ export class AgentLoop {
   private readonly publish: Publish;
   private readonly mcp?: McpManager;
   private readonly browser?: BrowserManager;
+  private readonly projectActionExecutor?: ProjectActionExecutor;
   private readonly active = new Map<string, ActiveTurn>();
   private readonly compactions = new Map<string, Promise<CompactSessionResult>>();
   private readonly titles = new Set<Promise<void>>();
@@ -68,13 +76,15 @@ export class AgentLoop {
   private readonly contextMemories = new Map<string, string>();
   readonly gate: PermissionGate;
 
-  constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager) {
+  constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
+    projectActionExecutor?: ProjectActionExecutor) {
     this.store = store;
     this.snapshots = snapshots;
     this.models = models;
     this.publish = publish;
     this.mcp = mcp;
     this.browser = browser;
+    this.projectActionExecutor = projectActionExecutor;
     this.gate = new PermissionGate((type, data) => {
       if (type === 'approval_required' || type === 'approval_resolved') {
         const turn = data as { sessionId: string };
@@ -121,7 +131,9 @@ export class AgentLoop {
       }
       this.store.append(sessionId, 'user', 'user_message', message);
     });
-    const turn: Turn = { session, turnId, signal: controller.signal, subagents: new Set(), subagentController: new AbortController() };
+    const turn: Turn = {
+      session, turnId, signal: controller.signal, subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
+    };
     const task = Promise.resolve().then(() => this.run(turn, input, model, past, root, workspaceFiles, attachmentBlocks))
       .catch(() => this.publish('turn_error', { sessionId, turnId, code: 50001, message: '无法保存轮次事件' }))
       .finally(() => this.active.delete(sessionId));
@@ -374,7 +386,7 @@ export class AgentLoop {
       }
     } catch (error) {
       turn.subagentController.abort();
-      await Promise.allSettled(turn.subagents);
+      await Promise.allSettled([...turn.subagents, ...turn.projectActions]);
       if (signal.aborted) {
         this.finish(turn, text, reasoning, 'aborted', stats);
       } else {
@@ -523,6 +535,18 @@ export class AgentLoop {
         input => runShell(input, root, this.snapshots.home, files, turn.signal),
         input => ({ ...assessShellCommand(input.command, root, this.snapshots.home), commandOrPath: input.command })),
     } : {};
+    if (root && files && session.workspaceKind === 'coding' && enabledPlugins.has('coding-essentials') &&
+        this.store.getWorkspaceProjectActions(session.workspaceId).updatedAt) {
+      tools.run_project_action = tool({
+        description: '运行本机配置中的 Maven 编译或指定测试类验证预设。已信任项目的每次执行均须获得用户批准。',
+        inputSchema: projectActionInputSchema,
+        execute: ({ actionId }, { toolCallId }) => {
+          const pending = this.runProjectAction(turn, root, actionId, toolCallId);
+          turn.projectActions.add(pending);
+          return pending.finally(() => turn.projectActions.delete(pending));
+        },
+      });
+    }
     const scope = { sessionId: session.id, turnId };
     if (this.browser && enabledPlugins.has('work-browser')) Object.assign(tools, browserTools(define, this.browser, { ...scope, signal }));
     const exportContext = { ...scope, signal, snapshots: this.snapshots, onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(session.id, turnId, snapshot) };
@@ -575,6 +599,58 @@ export class AgentLoop {
         remote.execute, () => ({ riskLevel: remote.riskLevel, commandOrPath: remote.target }), remote.redact);
     }
     return tools;
+  }
+
+  private async runProjectAction(turn: Turn, root: string, actionId: ProjectActionId, callId: string) {
+    const { session, turnId, signal } = turn;
+    const { id: sessionId, workspaceId } = session;
+    const started = Date.now();
+    const common = { sessionId, turnId, callId, toolName: 'run_project_action' };
+    const call = { ...common, args: { actionId }, riskLevel: 'L3' as const };
+    const config = this.store.getWorkspaceProjectActions(workspaceId);
+    this.store.append(sessionId, 'tool', 'tool_call', call);
+    this.publish('tool_call', call);
+    let output: ProjectActionResult;
+    if (!config.trusted || (actionId === 'test_class' && !config.testClass)) {
+      output = await executeProjectAction(actionId, config, root, signal, this.projectActionExecutor);
+    } else {
+      const result = projectActionResult(actionId, config, root, 'rejected', '用户拒绝了项目验证或审批已超时', started);
+      const { commandPreview, workingDir, jdkHome } = result;
+      const commandOrPath = [commandPreview, '工作目录 ' + workingDir, 'JDK ' + (jdkHome || '未配置')].join('\n');
+      let approved: boolean;
+      try {
+        approved = await this.gate.wait({
+          ...common, workspaceId, permissionMode: this.store.session(sessionId).permissionMode, riskLevel: 'L3',
+          commandOrPath, guardrail: 'force_confirm', allowSession: false,
+        }, signal);
+      } catch (error) {
+        approved = false;
+        if (signal.aborted) {
+          result.status = 'aborted';
+          result.summary = '项目验证已取消';
+        } else if (error instanceof ApiError && error.code === 40301) {
+          result.summary = error.message;
+        } else {
+          throw error;
+        }
+      }
+      if (approved) {
+        const approvedConfig = JSON.stringify(config);
+        const configStillCurrent = () => approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(workspaceId));
+        output = configStillCurrent()
+          ? await executeProjectAction(actionId, config, root, signal, this.projectActionExecutor,
+            preview => preview === commandPreview && configStillCurrent())
+          : { ...result, status: 'env_error', summary: '本机项目验证配置已变化，请重新发起审批' };
+      } else {
+        output = { ...result, durationMs: Date.now() - started };
+      }
+    }
+    const { summary } = output;
+    const response = { ok: output.status === 'passed', summary, output };
+    const event = { ...common, ...response, durationMs: Date.now() - started };
+    this.store.append(sessionId, 'tool', 'tool_result', event);
+    this.publish('tool_result', event);
+    return response;
   }
 
   private launchTitle(sessionId: string, question: string, answer: string, fallback: ReturnType<Models['select']>) {

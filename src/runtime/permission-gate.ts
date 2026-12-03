@@ -28,6 +28,12 @@ function approvalCopy(request: Request, allowSession: boolean) {
   if (request.kind === 'mcp') {
     return { title: '允许调用外部 MCP 工具？', detail: '该调用由外部 MCP 服务执行。' };
   }
+  if (request.toolName === 'run_project_action') {
+    return {
+      title: '允许运行项目验证动作？',
+      detail: '将在受信任的本机项目目录执行预设 Maven 动作（每次均需审批，不传递模型密钥）。',
+    };
+  }
   if (request.toolName === 'run_shell') {
     return {
       title: '允许执行终端命令？',
