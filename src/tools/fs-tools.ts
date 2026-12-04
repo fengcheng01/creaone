@@ -3,7 +3,7 @@ import { dirname, join, parse, relative, sep } from 'node:path';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { applyPatch, parsePatch } from 'diff';
 import { z } from 'zod';
-import { fileInfo, resolveHostPath, within } from '../platform/paths.ts';
+import { fileInfo, isSystemOrHomeDirectory, resolveHostPath, within } from '../platform/paths.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Snapshot } from '../shared/contract.ts';
 import { readFileState } from '../storage/snapshots.ts';
@@ -59,14 +59,14 @@ function textSearchSnippet(line: string) {
 }
 
 export class FileTools {
-  private readonly root: string;
+  private readonly root: string | null;
   private readonly snapshots: Snapshots;
   private readonly sessionId: string;
   private readonly turnId: string;
   private readonly snapshotCreated: (snapshot: Snapshot) => void;
   private readonly allowOutside: boolean;
 
-  constructor(root: string, snapshots: Snapshots, sessionId: string, turnId: string,
+  constructor(root: string | null, snapshots: Snapshots, sessionId: string, turnId: string,
     snapshotCreated: (snapshot: Snapshot) => void, allowOutside = false,
   ) {
     this.root = root;
@@ -78,11 +78,19 @@ export class FileTools {
   }
 
   forWorkspace() {
+    if (this.root === null) return undefined;
     return this.allowOutside ? new FileTools(this.root, this.snapshots, this.sessionId, this.turnId, this.snapshotCreated) : this;
   }
 
   isOutsideWorkspace(path: string, allowMissing = false, rejectLinks = false) {
     return this.resolvePath(path, allowMissing, rejectLinks).outsideWorkspace;
+  }
+
+  inspectAccess(inputPath: string, allowMissing = false, rejectLinks = false) {
+    const { target, outsideWorkspace } = this.resolvePath(inputPath, allowMissing, rejectLinks);
+    const grantDirectory = fileInfo(target)?.isDirectory() ? target : dirname(target);
+    return { target, outsideWorkspace, grantDirectory,
+      allowDirectorySessionGrant: outsideWorkspace && !isSystemOrHomeDirectory(grantDirectory) };
   }
 
   private resolvePath(path: string, allowMissing = false, rejectLinks = false) {
@@ -94,7 +102,7 @@ export class FileTools {
   }
 
   private displayPath(target: string) {
-    return within(this.root, target) ? relative(this.root, target) : target;
+    return this.root && within(this.root, target) ? relative(this.root, target) : target;
   }
 
   private entries(path: string) {
@@ -166,7 +174,7 @@ export class FileTools {
     if (!startInfo.isDirectory() && !startInfo.isFile()) throw new ApiError(40001, '需要目录或文件路径');
     const canonicalStart = realpathSync.native(start);
     const startDirectory = startInfo.isDirectory() ? canonicalStart : dirname(canonicalStart);
-    const scanRoot = outsideWorkspace ? parse(startDirectory).root : this.root;
+    const scanRoot = outsideWorkspace || !this.root ? parse(startDirectory).root : this.root;
     if (relative(scanRoot, startDirectory).split(sep).some(name => ignoredTextDirectories.has(name))) return finish();
 
     const needle = caseSensitive ? query : query.toLowerCase();
@@ -272,6 +280,7 @@ export class FileTools {
   }
 
   private save(path: string, content: string, expected?: string) {
+    if (this.root === null && !this.allowOutside) throw new ApiError(40301, '个人空间路径未授权');
     const snapshot = this.snapshots.write(this.sessionId, this.turnId, this.root, path, content, expected, this.allowOutside);
     this.snapshotCreated(snapshot);
     return { path: snapshot.filePath, snapshotId: snapshot.id, additions: snapshot.additions, deletions: snapshot.deletions };

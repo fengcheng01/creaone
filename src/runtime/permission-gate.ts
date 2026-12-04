@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { within } from '../platform/paths.ts';
 import type { Decision, PermissionMode, Publish, Risk } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 
@@ -11,20 +12,35 @@ interface Request {
   riskLevel: Risk;
   commandOrPath: string;
   kind?: 'mcp';
+  mcpServerId?: string;
   permissionMode?: PermissionMode;
   outsideWorkspace?: boolean;
   guardrail?: 'none' | 'force_confirm';
   guardrailReason?: string;
   allowSession?: boolean;
+  grantDirectory?: string;
+  sessionGrantLabel?: string;
 }
 
-function grantScopeOf(request: Pick<Request, 'kind' | 'toolName'>) {
-  if (request.kind === 'mcp') return 'mcp';
+function grantScopeOf(request: Request) {
+  if (request.kind === 'mcp') return request.mcpServerId ? `mcp:${request.mcpServerId}` : 'mcp';
   if (request.toolName.startsWith('browser_')) return 'browser';
+  if (request.toolName === 'run_shell' && request.outsideWorkspace) return 'shell_outside';
   return 'workspace';
 }
 
 function approvalCopy(request: Request, allowSession: boolean) {
+  if (request.grantDirectory) {
+    return {
+      title: '允许读取工作区外路径？',
+      detail: allowSession
+        ? '批准后仅读取该路径，选择“本会话放行该目录”可免除同目录树下后续只读弹窗。'
+        : '目标为系统根或用户主目录，仅允许本次放行读取。',
+    };
+  }
+  if (request.toolName === 'mcp_upsert') {
+    return { title: '允许新增或更新 MCP 服务？', detail: '保存后将按配置启用服务，并可测试连接。' };
+  }
   if (request.kind === 'mcp') {
     return { title: '允许调用外部 MCP 工具？', detail: '该调用由外部 MCP 服务执行。' };
   }
@@ -58,8 +74,9 @@ function approvalCopy(request: Request, allowSession: boolean) {
 export class PermissionGate {
   private readonly publish: Publish;
   private readonly timeoutMs: number;
-  private readonly pending = new Map<string, { request: Request; complete: (decision: Decision, error?: unknown) => void }>();
+  private readonly pending = new Map<string, { request: Request; complete: (decision: Decision, error?: unknown, recordGrant?: boolean) => void }>();
   private readonly grants = new Map<string, Map<string, string>>();
+  private readonly fsReadGrants = new Map<string, Set<string>>();
 
   constructor(publish: Publish, timeoutMs = 120_000) {
     this.publish = publish;
@@ -68,23 +85,45 @@ export class PermissionGate {
 
   wait(request: Request, signal: AbortSignal): Promise<boolean> {
     signal.throwIfAborted();
-    const { sessionId, turnId, workspaceId, callId, toolName, commandOrPath, guardrailReason,
+    const { sessionId, turnId, workspaceId, callId, toolName, commandOrPath, guardrailReason, grantDirectory,
       permissionMode = 'standard', outsideWorkspace = false } = request;
     const scope = grantScopeOf(request);
-    const forced = request.guardrail === 'force_confirm' || request.allowSession === false;
-    if (!forced) {
-      if (permissionMode === 'full') return Promise.resolve(true);
+    const isGuardrailForced = request.guardrail === 'force_confirm';
+    if (!isGuardrailForced && permissionMode === 'full') return Promise.resolve(true);
+    const forced = isGuardrailForced || request.allowSession === false;
+    const hasGrant = this.grants.get(sessionId)?.get(scope) === workspaceId;
+    let riskLevel = request.riskLevel === 'L1' ? 'L3' as const : request.riskLevel;
+    let allowSession = !forced && riskLevel === 'L2';
+    let sessionGrantLabel = request.sessionGrantLabel;
+    if (!isGuardrailForced && grantDirectory) {
+      if (!forced && [...this.fsReadGrants.get(sessionId) ?? []].some(dir => within(dir, grantDirectory))) {
+        return Promise.resolve(true);
+      }
+      riskLevel = 'L2';
+      allowSession = !forced;
+      sessionGrantLabel = '本会话放行该目录';
+    } else if (!isGuardrailForced && outsideWorkspace) {
+      if (scope === 'shell_outside' && request.riskLevel !== 'L3') {
+        if (!forced && hasGrant) return Promise.resolve(true);
+        riskLevel = 'L2';
+        allowSession = !forced;
+        sessionGrantLabel = '本会话放行终端';
+      } else {
+        allowSession = false;
+      }
+    } else if (!forced) {
       if (permissionMode === 'workspace' && !outsideWorkspace && request.riskLevel !== 'L3') return Promise.resolve(true);
       if (permissionMode === 'standard' && (request.riskLevel === 'L1' ||
-          (request.riskLevel === 'L2' && this.grants.get(sessionId)?.get(scope) === workspaceId))) return Promise.resolve(true);
+          (request.riskLevel === 'L2' && hasGrant))) return Promise.resolve(true);
     }
-    const riskLevel = request.riskLevel === 'L1' ? 'L3' : request.riskLevel;
-    const allowSession = !forced && riskLevel === 'L2';
+    if (request.kind === 'mcp' && allowSession && !sessionGrantLabel) {
+      sessionGrantLabel = '本会话放行该 MCP';
+    }
     const { title, detail } = approvalCopy(request, allowSession);
 
     return new Promise((resolve, reject) => {
       const approvalId = randomUUID();
-      const complete = (decision: Decision, error?: unknown) => {
+      const complete = (decision: Decision, error?: unknown, recordGrant = true) => {
         if (!this.pending.delete(approvalId)) return;
         clearTimeout(timer);
         signal.removeEventListener('abort', abort);
@@ -94,22 +133,7 @@ export class PermissionGate {
           reject(publishError);
           return;
         }
-        if (decision === 'allow_session' && riskLevel === 'L2') {
-          const sessionGrants = this.grants.get(sessionId) ?? new Map<string, string>();
-          sessionGrants.set(scope, workspaceId);
-          this.grants.set(sessionId, sessionGrants);
-          // 同一轮并行挂起的同域 L2 审批在一次「本会话放行」后同步放行，避免重复弹窗。
-          for (const [otherId, other] of [...this.pending.entries()]) {
-            if (otherId !== approvalId &&
-                other.request.sessionId === sessionId &&
-                other.request.workspaceId === workspaceId &&
-                other.request.riskLevel === 'L2' &&
-                other.request.allowSession === true &&
-                grantScopeOf(other.request) === scope) {
-              other.complete('allow_session');
-            }
-          }
-        }
+        if (decision === 'allow_session' && allowSession && recordGrant) this.grant(request);
         if (error !== undefined) reject(error);
         else resolve(decision !== 'reject');
       };
@@ -120,7 +144,7 @@ export class PermissionGate {
       try {
         this.publish('approval_required', {
           sessionId, turnId, approvalId, callId, toolName, riskLevel, commandOrPath, guardrailReason, allowSession,
-          title, detail,
+          title, detail, sessionGrantLabel: allowSession ? sessionGrantLabel : undefined,
         });
       } catch (error) {
         clearTimeout(timer);
@@ -129,6 +153,28 @@ export class PermissionGate {
         reject(error);
       }
     });
+  }
+
+  private grant(request: Request) {
+    const { sessionId, workspaceId, grantDirectory } = request;
+    const scope = grantScopeOf(request);
+    if (grantDirectory) {
+      const directories = this.fsReadGrants.get(sessionId) ?? new Set<string>();
+      directories.add(grantDirectory);
+      this.fsReadGrants.set(sessionId, directories);
+    } else {
+      const scopes = this.grants.get(sessionId) ?? new Map<string, string>();
+      scopes.set(scope, workspaceId);
+      this.grants.set(sessionId, scopes);
+    }
+    // 同目录树或同作用域内的并行审批共享此次授权。
+    for (const { request: other, complete } of [...this.pending.values()]) {
+      if (other.sessionId !== sessionId || other.workspaceId !== workspaceId || !other.allowSession) continue;
+      const matches = grantDirectory
+        ? other.grantDirectory && within(grantDirectory, other.grantDirectory)
+        : !other.grantDirectory && grantScopeOf(other) === scope;
+      if (matches) complete('allow_session', undefined, false);
+    }
   }
 
   resolve(id: string, decision: Decision, reason?: string) {
@@ -148,5 +194,6 @@ export class PermissionGate {
 
   forget(sessionId: string) {
     this.grants.delete(sessionId);
+    this.fsReadGrants.delete(sessionId);
   }
 }

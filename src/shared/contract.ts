@@ -39,6 +39,7 @@ const provider = z.object({
 });
 const mcp = mcpFields.extend({ id: id.optional(), name: label, transport, riskLevel: risk.optional(), enabled: z.boolean().optional() })
   .refine(input => input.transport === 'stdio' ? Boolean(input.command) : Boolean(input.url));
+export const mcpUpsertSchema = mcp.safeExtend({ testConnection: z.boolean().optional() });
 const fileName = z.string().min(1).max(255).optional();
 const columns = z.array(label).min(1).max(256).refine(values => new Set(values).size === values.length);
 const tableCell = z.union([z.string().max(32_767), z.number(), z.boolean(), z.null()]);
@@ -510,7 +511,7 @@ export interface StreamEvents {
   approval_required: Turn & {
     approvalId: string; callId: string; toolName: string; riskLevel: 'L2' | 'L3';
     title: string; detail: string; commandOrPath: string;
-    guardrailReason?: string; allowSession?: boolean;
+    guardrailReason?: string; allowSession?: boolean; sessionGrantLabel?: string;
   };
   approval_resolved: Turn & { approvalId: string; decision: Decision };
   snapshot_created: Turn & { snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };

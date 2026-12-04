@@ -384,6 +384,7 @@ function projectEventsToChatEntries(events: SessionEventRecord[]): ChatEntry[] {
           commandOrPath: typeof p.commandOrPath === "string" ? p.commandOrPath : "",
           guardrailReason: typeof p.guardrailReason === "string" ? p.guardrailReason : undefined,
           allowSession: typeof p.allowSession === "boolean" ? p.allowSession : undefined,
+          sessionGrantLabel: typeof p.sessionGrantLabel === "string" ? p.sessionGrantLabel : undefined,
           status: "pending"
         });
       }
@@ -1135,6 +1136,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             }
           ];
         });
+        if (p.toolName === "mcp_upsert" && p.ok) {
+          void apiClient
+            .listMcpServers()
+            .then((list) => setMcpServers(list))
+            .catch(() => {});
+        }
         setChatEntries((prev) =>
           prev.map((e) => {
             if (e.turnId !== p.turnId || e.role !== "assistant") return e;
@@ -1189,6 +1196,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   commandOrPath: p.commandOrPath,
                   guardrailReason: p.guardrailReason,
                   allowSession: p.allowSession,
+                  sessionGrantLabel: p.sessionGrantLabel,
                   status: "pending"
                 }
               ]

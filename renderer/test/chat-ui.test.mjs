@@ -1,0 +1,120 @@
+/**
+ * 对话区审批折叠与消息编辑预览纯逻辑单测
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  formatCharCount,
+  formatResolvedApprovalsSummary,
+  formatToolDisplayName,
+  partitionApprovals,
+  resolveApprovalStatusLabel,
+  summarizeEditTargetPreview,
+  summarizeToolArgs
+} from "../src/utils/chatUi.ts";
+
+function makeApproval(overrides = {}) {
+  return {
+    approvalId: "appr-1",
+    callId: "call-1",
+    toolName: "run_shell",
+    riskLevel: "L3",
+    title: "允许执行终端命令？",
+    detail: "",
+    commandOrPath: "node -v",
+    status: "pending",
+    ...overrides
+  };
+}
+
+test("partitionApprovals 能准确拆分 pending 与 resolved 并保持原始顺序与计数", () => {
+  const empty = partitionApprovals([]);
+  assert.deepEqual(empty.pending, []);
+  assert.deepEqual(empty.resolved, []);
+  assert.deepEqual(empty.counts, { allowOnce: 0, allowSession: 0, rejected: 0 });
+
+  const mixed = [
+    makeApproval({ approvalId: "a1", status: "allow_once" }),
+    makeApproval({ approvalId: "a2", status: "pending" }),
+    makeApproval({ approvalId: "a3", status: "allow_session", riskLevel: "L2" }),
+    makeApproval({ approvalId: "a4", status: "reject" }),
+    makeApproval({ approvalId: "a5", status: "allow_once" }),
+    makeApproval({ approvalId: "a6", status: "pending" })
+  ];
+
+  const partitioned = partitionApprovals(mixed);
+  assert.deepEqual(
+    partitioned.pending.map((item) => item.approvalId),
+    ["a2", "a6"]
+  );
+  assert.deepEqual(
+    partitioned.resolved.map((item) => item.approvalId),
+    ["a1", "a3", "a4", "a5"]
+  );
+  assert.deepEqual(partitioned.counts, {
+    allowOnce: 2,
+    allowSession: 1,
+    rejected: 1
+  });
+});
+
+test("formatResolvedApprovalsSummary 按各决议状态动态输出中文汇总", () => {
+  assert.equal(formatResolvedApprovalsSummary([]), "");
+
+  const onlyOnce = [
+    makeApproval({ approvalId: "a1", status: "allow_once" }),
+    makeApproval({ approvalId: "a2", status: "allow_once" })
+  ];
+  assert.equal(
+    formatResolvedApprovalsSummary(onlyOnce),
+    "✓ 已处理 2 项审批（允许本次 2）"
+  );
+
+  const combined = [
+    makeApproval({ approvalId: "a1", status: "allow_once" }),
+    makeApproval({ approvalId: "a2", status: "allow_session" }),
+    makeApproval({ approvalId: "a3", status: "reject" })
+  ];
+  assert.equal(
+    formatResolvedApprovalsSummary(combined),
+    "✓ 已处理 3 项审批（允许本次 1 · 本会话放行 1 · 已拒绝 1）"
+  );
+});
+
+test("resolveApprovalStatusLabel 返回准确的中文状态徽章", () => {
+  assert.equal(resolveApprovalStatusLabel("allow_once"), "✓ 已允许本次");
+  assert.equal(resolveApprovalStatusLabel("allow_session"), "✓ 已在本会话放行");
+  assert.equal(resolveApprovalStatusLabel("reject"), "✕ 已拒绝执行");
+  assert.equal(resolveApprovalStatusLabel("pending"), "等待确认");
+});
+
+test("summarizeEditTargetPreview 压缩空白并按长度安全截断", () => {
+  assert.equal(summarizeEditTargetPreview("  你好\n  世界  "), "你好 世界");
+  const longText = "这是一段非常长而且包含多行\n换行的任务指令文本，用于测试预览截断长度上限是否正确。";
+  const preview = summarizeEditTargetPreview(longText, 12);
+  assert.equal(preview.endsWith("…"), true);
+  assert.equal(preview.length, 13);
+});
+
+test("formatToolDisplayName、formatCharCount 与 summarizeToolArgs 规范精简显示", () => {
+  assert.equal(
+    formatToolDisplayName("mcp__2f71fa41-cb81-4003-820a-6f61163871d8__get_file_text_by_path"),
+    "MCP · get_file_text_by_path"
+  );
+  assert.equal(formatToolDisplayName("search_text"), "search_text");
+
+  assert.equal(formatCharCount(640), "640 字");
+  assert.equal(formatCharCount(12500), "1.3 万字");
+
+  assert.equal(summarizeToolArgs({}), "");
+  assert.equal(
+    summarizeToolArgs({ path: "src/main.ts", startLine: 1, endLine: 20 }),
+    "path: src/main.ts"
+  );
+  const longSummary = summarizeToolArgs({
+    command: "git log --oneline --decorate --graph --all --grep=feature-abcdefghijklmnopqrstuvwxyz-1234567890"
+  }, 24);
+  assert.equal(longSummary.endsWith("…"), true);
+  assert.equal(longSummary.length, 25);
+});

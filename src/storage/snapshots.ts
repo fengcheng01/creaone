@@ -79,10 +79,10 @@ export class Snapshots {
       .map(publicSnapshot);
   }
 
-  write(sessionId: string, turnId: string, root: string, input: string, content: string | Buffer, expected?: string, allowOutside = false): Snapshot {
+  write(sessionId: string, turnId: string, root: string | null, input: string, content: string | Buffer, expected?: string, allowOutside = false): Snapshot {
     const session = this.store.session(sessionId);
     if (this.store.workspace(session.workspaceId).rootPath !== root) throw new ApiError(40301, '无权修改该工作空间');
-    const options = { allowMissing: true, allowOutside, protectedHome: this.home, rejectLinks: true };
+    const options = { allowMissing: true, allowOutside: root === null || allowOutside, protectedHome: this.home, rejectLinks: true };
     const { target: path, outsideWorkspace } = resolveHostPath(root, input, options);
     if (!fileInfo(dirname(path))?.isDirectory()) throw new ApiError(40401, '文件的上级目录不存在');
     const limit = typeof content === 'string' ? maxFileBytes : 20 * 1024 * 1024;
@@ -90,7 +90,7 @@ export class Snapshots {
     if (expected !== undefined && !before?.bytes.equals(Buffer.from(expected))) throw conflict();
     const after = { bytes: Buffer.from(content), mode: before?.mode ?? 0o644 };
     if (after.bytes.length > limit) throw new ApiError(40001, '文件超过大小限制');
-    const filePath = outsideWorkspace ? path : relative(root, path);
+    const filePath = !root || outsideWorkspace ? path : relative(root, path);
     const label = filePath.replaceAll('\\', '/').replace(/[\r\n\t]/gu, ' ');
     const patch = typeof content === 'string' ? structuredPatch(before ? 'a/' + label : '/dev/null', 'b/' + label,
       before?.bytes.toString('utf8') ?? '', content, undefined, undefined, { timeout: 1000 }) : undefined;
@@ -131,7 +131,7 @@ export class Snapshots {
   revert(id: string, force: boolean) {
     const row = this.store.get<SnapshotRow>('SELECT ' + columns + ' FROM file_snapshots WHERE id=?', id);
     if (!row) throw new ApiError(40401, '快照不存在');
-    this.restore(row.sessionId, row.reverted ? [] : [row], force, isAbsolute(row.filePath));
+    this.restore(row.sessionId, row.reverted ? [] : [row], force);
     return { reverted: true, snapshotId: id };
   }
 
@@ -140,19 +140,19 @@ export class Snapshots {
     const rows = this.store.all<SnapshotRow>('SELECT ' + columns + ' FROM file_snapshots WHERE session_id=? AND turn_id=? ORDER BY rowid DESC', sessionId, turnId);
     if (!rows.length) throw new ApiError(40401, '该轮次没有快照');
     const active = rows.filter(row => !row.reverted);
-    this.restore(sessionId, active, force, active.some(row => isAbsolute(row.filePath)));
+    this.restore(sessionId, active, force);
     return { reverted: true, turnId, revertedIds: active.map(row => row.id) };
   }
 
-  private restore(sessionId: string, rows: SnapshotRow[], force: boolean, allowOutside = false): void {
+  private restore(sessionId: string, rows: SnapshotRow[], force: boolean): void {
     const root = this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
     const plans = new Map<string, { original: FileState; next: FileState }>();
-    const resolvePath = (path: string) => resolveHostPath(root, path, {
+    const resolvePath = (path: string, allowOutside: boolean) => resolveHostPath(root, path, {
       allowMissing: true, allowOutside, protectedHome: this.home, rejectLinks: true,
     }).target;
     // 先模拟每一步回滚，确保后续文件冲突时尚未改变磁盘。
     for (const row of rows) {
-      const path = resolvePath(row.filePath);
+      const path = resolvePath(row.filePath, root === null || isAbsolute(row.filePath));
       const plan = plans.get(path) ?? (() => {
         const current = readFileState(path, 20 * 1024 * 1024);
         return { original: current, next: current };
@@ -167,7 +167,7 @@ export class Snapshots {
     try {
       this.store.transaction(() => {
         for (const [path, plan] of plans) {
-          const checked = resolvePath(path);
+          const checked = resolvePath(path, true);
           if (hash(readFileState(checked, 20 * 1024 * 1024)) !== hash(plan.original)) throw conflict();
           replaceFile(checked, plan.next);
           applied.push(checked);
@@ -178,7 +178,7 @@ export class Snapshots {
       for (const path of applied.reverse()) {
         const plan = plans.get(path)!;
         // 外部进程此时写入的新内容应保留。
-        if (hash(readFileState(resolvePath(path), 20 * 1024 * 1024)) === hash(plan.next)) replaceFile(path, plan.original);
+        if (hash(readFileState(resolvePath(path, true), 20 * 1024 * 1024)) === hash(plan.next)) replaceFile(path, plan.original);
       }
       throw error;
     }

@@ -41,7 +41,7 @@ export const PERMISSION_MODE_OPTIONS: readonly PermissionModeMeta[] = [
     shortLabel: "完整访问",
     icon: "⚡",
     badge: "受护栏约束",
-    description: "自动放行常规及跨目录只读与命令，但命令/路径级绝对红线直接硬拒绝，次高危操作与写工作区外路径仍强制二次确认。",
+    description: "自动放行常规及跨目录文件读写（写前自动保存快照）、常规命令与已启用 MCP 工具；绝对红线直接硬拒绝，远程脚本管道、提权、强制推送及新增/修改 MCP 仍强制二次确认。",
     guardrailSummary: "仅当前会话生效，命令与路径解析层安全护栏强制生效"
   }
 ];
@@ -62,7 +62,7 @@ export const FORCE_CONFIRM_GUARDRAILS: readonly string[] = [
   "远程与混淆脚本管道/动态求值：curl | sh、iwr | iex、base64 -d | sh、eval、-EncodedCommand 等",
   "提权与系统级修改：sudo、su、reg delete、chmod 777 /、Set-ExecutionPolicy 等",
   "不可逆 Git 破坏：git push --force / -f、git reset --hard、git clean -fdx",
-  "访问本机高敏凭据路径（~/.ssh、~/.aws、~/.kube、/etc/shadow）及向工作空间外路径写入文件"
+  "新增或修改 MCP 服务配置（防止隐式引入外部进程或网络调用）"
 ];
 
 /** 将任意输入规范化为合法会话权限模式，未知值回退 standard */
@@ -91,8 +91,15 @@ export function resolvePermissionModeMeta(raw: unknown): PermissionModeMeta {
 export function canAllowSessionForApproval(approval: {
   riskLevel: RiskLevel;
   allowSession?: boolean;
+  sessionGrantLabel?: string;
 }): boolean {
   return approval.riskLevel === "L2" && approval.allowSession !== false;
+}
+
+/** 解析本会话放行按钮的展示文案 */
+export function resolveSessionGrantLabel(approval: { sessionGrantLabel?: string }): string {
+  const custom = approval.sessionGrantLabel?.trim();
+  return custom || "本会话项目放行";
 }
 
 /**

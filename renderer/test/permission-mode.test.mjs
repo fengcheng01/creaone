@@ -13,7 +13,8 @@ import {
   normalizeDefaultPermissionMode,
   normalizePermissionMode,
   resolveNewSessionPermissionMode,
-  resolvePermissionModeMeta
+  resolvePermissionModeMeta,
+  resolveSessionGrantLabel
 } from "../src/utils/permissions.ts";
 import { DEFAULT_AGENT_CONFIG } from "../src/types/contract.ts";
 
@@ -60,6 +61,9 @@ test("canAllowSessionForApproval 仅在非禁限 L2 审批时允许会话放行"
   assert.equal(canAllowSessionForApproval({ riskLevel: "L3" }), false);
   assert.equal(canAllowSessionForApproval({ riskLevel: "L3", allowSession: true }), false);
   assert.equal(canAllowSessionForApproval({ riskLevel: "L3", allowSession: false }), false);
+
+  assert.equal(resolveSessionGrantLabel({}), "本会话项目放行");
+  assert.equal(resolveSessionGrantLabel({ sessionGrantLabel: "  本会话放行该目录  " }), "本会话放行该目录");
 });
 
 test("resolveNewSessionPermissionMode 仅在无活动会话时继承草稿权限，有会话时防跨会话传染", () => {

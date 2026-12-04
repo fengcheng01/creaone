@@ -40,6 +40,7 @@ const nonWrapperCommands = new Set([
   ...[...readCommands].filter(command => command !== 'find' && command !== 'fd'),
 ]);
 const runtimeReason = '运行时数据目录受保护，禁止通过终端访问或修改';
+const credentialReason = '本机敏感凭据路径受保护，禁止通过终端访问或修改';
 const destructReason = '禁止执行可能破坏系统或磁盘的命令';
 
 type Assessment = {
@@ -446,7 +447,7 @@ export function assessShellCommand(command: string, root: string, protectedHome:
       hard = runtimeReason;
     }
     if (/^(?:\/etc\/(?:shadow|gshadow|sudoers(?:\.d)?)(?:\/|$))|(?:^|\/)system32\/config(?:\/|$)/iu.test(portable)) {
-      force ??= '访问本机敏感凭据路径须逐次确认';
+      hard = credentialReason;
     }
     const expanded = expandHostPath(effective);
     // 未能在本机展开的 ~user / ~- / %HOMEDRIVE% / %HOMEPATH% 由目标 Shell 展开为外部路径，严禁视作工作区内只读 L1。
@@ -454,7 +455,7 @@ export function assessShellCommand(command: string, root: string, protectedHome:
       outsideWorkspace = true;
       uncertainPath = true;
       if (/(?:^|\/)\.(?:ssh|aws|kube|gnupg)(?:\/|$)/iu.test(portable)) {
-        force ??= '访问本机敏感凭据路径须逐次确认';
+        hard = credentialReason;
       }
       return;
     }
@@ -471,7 +472,7 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     }
     const protection = hostPathProtection(path, protectedHome);
     if (protection === 'runtime') hard = runtimeReason;
-    else if (protection === 'credential') force ??= '访问本机敏感凭据路径须逐次确认';
+    else if (protection === 'credential') hard = credentialReason;
   };
 
   let downloading = false;

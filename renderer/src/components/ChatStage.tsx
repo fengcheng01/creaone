@@ -10,8 +10,7 @@ import {
   type ApprovalCardItem,
   type ChatEntry,
   type ExtensionSkill,
-  type SceneConfig,
-  type SceneType
+  type SceneConfig
 } from "../types/contract";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import {
@@ -19,7 +18,8 @@ import {
   HARD_DENY_GUARDRAILS,
   PERMISSION_MODE_OPTIONS,
   canAllowSessionForApproval,
-  resolvePermissionModeMeta
+  resolvePermissionModeMeta,
+  resolveSessionGrantLabel
 } from "../utils/permissions";
 import { filterEnabledChatSkills } from "../utils/skills";
 import {
@@ -29,6 +29,16 @@ import {
   resolveModelOptionMeta,
   type ModelOptionMeta
 } from "../utils/telemetry";
+import {
+  copyTextToClipboard,
+  formatCharCount,
+  formatResolvedApprovalsSummary,
+  formatToolDisplayName,
+  partitionApprovals,
+  resolveApprovalStatusLabel,
+  summarizeEditTargetPreview,
+  summarizeToolArgs
+} from "../utils/chatUi";
 import { useWorkbench } from "../stores/workbench";
 
 type SlashCommandId = "/compact" | "/skill" | "/new" | "/model" | "/mcp" | "/settings";
@@ -151,16 +161,29 @@ const AssistantMessageCard: React.FC<{
   onLinkError: (msg: string) => void;
   onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
 }> = ({ entry, scenes, streamingBusy, onContinueSteps, onLinkError, onResolveApproval }) => {
-  const [traceOpen, setTraceOpen] = useState(true);
+  const [traceOpen, setTraceOpen] = useState(false);
   const [reasoningOpen, setReasoningOpen] = useState(false);
+  const [historyApprovalsOpen, setHistoryApprovalsOpen] = useState(false);
+  const [expandedArgIds, setExpandedArgIds] = useState<Record<string, boolean>>({});
   const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
 
   const subagents = entry.subagents ?? [];
-  const runningToolCount = entry.toolCalls.filter((t) => t.status === "running").length;
+  const runningTools = entry.toolCalls.filter((t) => t.status === "running");
+  const runningToolCount = runningTools.length;
+  const failedToolCount = entry.toolCalls.filter((t) => t.status === "error").length;
   const runningSubCount = subagents.filter((s) => s.status === "running").length;
   const runningCount = runningToolCount + runningSubCount;
+  const activeTool = runningTools[runningTools.length - 1];
   const doneCount =
     entry.toolCalls.length - runningToolCount + (subagents.length - runningSubCount);
+  const { pending: pendingApprovals, resolved: resolvedApprovals, counts: resolvedCounts } = useMemo(
+    () => partitionApprovals(entry.approvals),
+    [entry.approvals]
+  );
+  const resolvedApprovalsSummary = useMemo(
+    () => formatResolvedApprovalsSummary(resolvedApprovals, resolvedCounts),
+    [resolvedApprovals, resolvedCounts]
+  );
 
   return (
     <div className="msg-row anim-in">
@@ -182,13 +205,17 @@ const AssistantMessageCard: React.FC<{
               onClick={() => setReasoningOpen((v) => !v)}
             >
               <span>{reasoningOpen ? "▾" : "▸"}</span>
-              <span>推理过程 ({entry.reasoning.length} 字符)</span>
+              <span>
+                {entry.isStreaming && !entry.content
+                  ? `💭 思考中（${formatCharCount(entry.reasoning.length)}）`
+                  : `思考过程（${formatCharCount(entry.reasoning.length)}）`}
+              </span>
             </button>
             {reasoningOpen && <div className="reasoning-text">{entry.reasoning}</div>}
           </div>
         )}
 
-        {/* 工具与 Subagent 调度轨迹折叠卡 */}
+        {/* 工具与 Subagent 调度轨迹折叠卡（默认收起，保持对话区清爽） */}
         {(entry.toolCalls.length > 0 || subagents.length > 0) && (
           <div className="trace-card">
             <button
@@ -198,9 +225,13 @@ const AssistantMessageCard: React.FC<{
             >
               <span>
                 {runningCount > 0
-                  ? `⏳ 正在执行工具与子代理调用（已完成 ${doneCount} 步，进行中 ${runningCount} 步）`
-                  : `✓ 已完成 ${doneCount} 步调用`}
-                {subagents.length > 0 ? ` · 含 ${subagents.length} 个 Subagent` : ""}
+                  ? activeTool
+                    ? `⏳ 执行中 · ${formatToolDisplayName(activeTool.toolName)}${
+                        runningCount > 1 ? ` 等 ${runningCount} 项` : ""
+                      }（已完成 ${doneCount} 步）`
+                    : `⏳ 正在执行子代理调研（已完成 ${doneCount} 步，进行中 ${runningCount} 项）`
+                  : `✓ 已执行 ${doneCount} 步工具调用${failedToolCount > 0 ? ` · ${failedToolCount} 项失败` : ""}`}
+                {subagents.length > 0 ? ` · ${subagents.length} 个 Subagent` : ""}
               </span>
               <span style={{ fontFamily: "var(--font-mono)" }}>{traceOpen ? "收起 ▾" : "展开 ▸"}</span>
             </button>
@@ -245,6 +276,9 @@ const AssistantMessageCard: React.FC<{
                         : "badge";
                   const statusLabel =
                     tool.status === "running" ? "执行中" : tool.status === "error" ? "失败" : tool.riskLevel;
+                  const argPreview = summarizeToolArgs(tool.args);
+                  const hasArgs = Object.keys(tool.args).length > 0;
+                  const argsExpanded = Boolean(expandedArgIds[tool.callId]);
                   return (
                     <div
                       key={tool.callId}
@@ -253,20 +287,37 @@ const AssistantMessageCard: React.FC<{
                       <div className="trace-step">
                         <span className={badgeClass}>{statusLabel}</span>
                         {isSubagentTool && <span className="badge sub">Subagent</span>}
-                        {tool.toolName.startsWith("mcp__") && (
-                          <span className="source-tag local" style={{ fontSize: 10 }}>
-                            MCP
-                          </span>
-                        )}
-                        <strong style={{ color: "var(--text-primary)", fontFamily: "var(--font-mono)" }}>
-                          {tool.toolName}
+                        <strong
+                          style={{ color: "var(--text-primary)", fontFamily: "var(--font-mono)" }}
+                          title={tool.toolName}
+                        >
+                          {formatToolDisplayName(tool.toolName)}
                         </strong>
                         {tool.summary && <span>{tool.summary}</span>}
+                        {!argsExpanded && argPreview && (
+                          <span className="trace-args-preview" title={argPreview}>
+                            {argPreview}
+                          </span>
+                        )}
+                        {hasArgs && (
+                          <button
+                            type="button"
+                            className="trace-args-toggle"
+                            onClick={() =>
+                              setExpandedArgIds((prev) => ({
+                                ...prev,
+                                [tool.callId]: !prev[tool.callId]
+                              }))
+                            }
+                          >
+                            {argsExpanded ? "收起参数" : "参数 ▸"}
+                          </button>
+                        )}
                         {typeof tool.durationMs === "number" && (
                           <span className="time">{tool.durationMs}ms</span>
                         )}
                       </div>
-                      {Object.keys(tool.args).length > 0 && (
+                      {hasArgs && argsExpanded && (
                         <div className="trace-args">{JSON.stringify(tool.args)}</div>
                       )}
                     </div>
@@ -277,96 +328,55 @@ const AssistantMessageCard: React.FC<{
           </div>
         )}
 
-        {/* L2 / L3 风险审批交互卡片 */}
-        {entry.approvals.map((appr: ApprovalCardItem) => {
-          const isPending = appr.status === "pending";
-          const isAllowed = appr.status === "allow_once" || appr.status === "allow_session";
-          return (
-            <div
-              key={appr.approvalId}
-              className={`approval-card ${isAllowed ? "done" : appr.status === "reject" ? "rejected" : ""}`}
+        {/* 已处理审批记录紧凑折叠汇总栏（默认收起，避免历史审批卡片遮挡正文） */}
+        {resolvedApprovals.length > 0 && (
+          <div className="approval-history-card">
+            <button
+              type="button"
+              className="approval-history-summary"
+              onClick={() => setHistoryApprovalsOpen((v) => !v)}
             >
-              <div className="approval-top">
-                <span>
-                  {appr.title || "操作风险审批"} ·{" "}
-                  <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>{appr.toolName}</code>
-                </span>
-                <span className={`risk-pill ${isAllowed ? "ok" : appr.status === "reject" ? "no" : ""}`}>
-                  {isPending
-                    ? `${appr.riskLevel} 等待确认`
-                    : appr.status === "allow_session"
-                      ? "✓ 已在本会话放行"
-                      : appr.status === "allow_once"
-                        ? "✓ 已允许本次执行"
-                        : "✕ 已拒绝执行"}
-                </span>
+              <span>{resolvedApprovalsSummary}</span>
+              <span style={{ fontFamily: "var(--font-mono)" }}>
+                {historyApprovalsOpen ? "收起 ▾" : "展开明细 ▸"}
+              </span>
+            </button>
+            {historyApprovalsOpen && (
+              <div className="approval-history-list">
+                {resolvedApprovals.map((appr) => {
+                  const isAllowed = appr.status === "allow_once" || appr.status === "allow_session";
+                  const statusLabel = resolveApprovalStatusLabel(appr.status);
+                  return (
+                    <div
+                      key={appr.approvalId}
+                      className={`approval-history-item ${isAllowed ? "done" : "rejected"}`}
+                    >
+                      <div className="approval-history-row">
+                        <span className="approval-history-title">
+                          {appr.title || "操作风险审批"} ·{" "}
+                          <code>{appr.toolName}</code>
+                        </span>
+                        <span className={`risk-pill ${isAllowed ? "ok" : "no"}`}>
+                          {statusLabel}
+                        </span>
+                      </div>
+                      {appr.commandOrPath && (
+                        <div className="approval-history-target" title={appr.commandOrPath}>
+                          {appr.commandOrPath}
+                        </div>
+                      )}
+                      {appr.guardrailReason && (
+                        <div className="approval-history-guardrail">
+                          🛡 {appr.guardrailReason}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-
-              {appr.detail && (
-                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{appr.detail}</div>
-              )}
-
-              {appr.guardrailReason && (
-                <div className="approval-guardrail-note">
-                  <span>🛡 安全护栏触发：</span>
-                  <span>{appr.guardrailReason}</span>
-                </div>
-              )}
-
-              {appr.commandOrPath && <div className="cmd-box">{appr.commandOrPath}</div>}
-
-              {isPending && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <input
-                    type="text"
-                    className="form-input"
-                    style={{ fontSize: 12, padding: "5px 8px" }}
-                    placeholder="可选：拒绝时填写给 Agent 的调整说明..."
-                    value={rejectReasons[appr.approvalId] ?? ""}
-                    onChange={(e) =>
-                      setRejectReasons((prev) => ({ ...prev, [appr.approvalId]: e.target.value }))
-                    }
-                    disabled={appr.submitting}
-                  />
-                  <div className="approval-actions">
-                    <button
-                      type="button"
-                      className="btn btn-accent"
-                      disabled={appr.submitting}
-                      onClick={() => void onResolveApproval(appr.approvalId, "allow_once")}
-                    >
-                      允许本次
-                    </button>
-                    {canAllowSessionForApproval(appr) && (
-                      <button
-                        type="button"
-                        className="btn btn-subtle"
-                        disabled={appr.submitting}
-                        onClick={() => void onResolveApproval(appr.approvalId, "allow_session")}
-                      >
-                        本会话项目放行
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      disabled={appr.submitting}
-                      onClick={() =>
-                        void onResolveApproval(
-                          appr.approvalId,
-                          "reject",
-                          rejectReasons[appr.approvalId]?.trim() || undefined
-                        )
-                      }
-                    >
-                      拒绝
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          );
-        })}
+            )}
+          </div>
+        )}
 
         {/* 正文文本渲染（全功能 GFM Markdown） */}
         {(entry.content || entry.isStreaming) && (
@@ -403,6 +413,84 @@ const AssistantMessageCard: React.FC<{
         {entry.finishReason === "aborted" && (
           <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>■ 当前回复已被用户手动中断</div>
         )}
+
+        {/* 待确认的 L2 / L3 风险审批交互卡片（置于正文与提示下方，避免被历史审批遮挡） */}
+        {pendingApprovals.map((appr: ApprovalCardItem, idx) => (
+          <div key={appr.approvalId} className="approval-card">
+            <div className="approval-top">
+              <span>
+                {appr.title || "操作风险审批"} ·{" "}
+                <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>{appr.toolName}</code>
+              </span>
+              <span className="risk-pill">
+                {pendingApprovals.length > 1
+                  ? `${appr.riskLevel} 待确认 ${idx + 1}/${pendingApprovals.length}`
+                  : `${appr.riskLevel} 等待确认`}
+              </span>
+            </div>
+
+            {appr.detail && (
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{appr.detail}</div>
+            )}
+
+            {appr.guardrailReason && (
+              <div className="approval-guardrail-note">
+                <span>🛡 安全护栏触发：</span>
+                <span>{appr.guardrailReason}</span>
+              </div>
+            )}
+
+            {appr.commandOrPath && <div className="cmd-box">{appr.commandOrPath}</div>}
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <input
+                type="text"
+                className="form-input"
+                style={{ fontSize: 12, padding: "5px 8px" }}
+                placeholder="可选：拒绝时填写给 Agent 的调整说明..."
+                value={rejectReasons[appr.approvalId] ?? ""}
+                onChange={(e) =>
+                  setRejectReasons((prev) => ({ ...prev, [appr.approvalId]: e.target.value }))
+                }
+                disabled={appr.submitting}
+              />
+              <div className="approval-actions">
+                <button
+                  type="button"
+                  className="btn btn-accent"
+                  disabled={appr.submitting}
+                  onClick={() => void onResolveApproval(appr.approvalId, "allow_once")}
+                >
+                  允许本次
+                </button>
+                {canAllowSessionForApproval(appr) && (
+                  <button
+                    type="button"
+                    className="btn btn-subtle"
+                    disabled={appr.submitting}
+                    onClick={() => void onResolveApproval(appr.approvalId, "allow_session")}
+                  >
+                    {resolveSessionGrantLabel(appr)}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={appr.submitting}
+                  onClick={() =>
+                    void onResolveApproval(
+                      appr.approvalId,
+                      "reject",
+                      rejectReasons[appr.approvalId]?.trim() || undefined
+                    )
+                  }
+                >
+                  拒绝
+                </button>
+              </div>
+            </div>
+          </div>
+        ))}
       </div>
     </div>
   );
@@ -447,7 +535,6 @@ export const ChatStage: React.FC = () => {
   } = useWorkbench();
 
   const [inputText, setInputText] = useState("");
-  const [skillPopoverOpen, setSkillPopoverOpen] = useState(false);
   const [scenePopoverOpen, setScenePopoverOpen] = useState(false);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
@@ -457,15 +544,33 @@ export const ChatStage: React.FC = () => {
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [sending, setSending] = useState(false);
+  const [copiedUserEntryId, setCopiedUserEntryId] = useState<string | null>(null);
+  const [editingMessageMeta, setEditingMessageMeta] = useState<{ entryId: string; preview: string } | null>(null);
+  const [draftBeforeEdit, setDraftBeforeEdit] = useState<string | null>(null);
+  const copyResetTimerRef = useRef<number | null>(null);
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const popoverRef = useRef<HTMLDivElement | null>(null);
   const scenePopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const permPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  /** 切换会话时重置用户消息编辑提示与草稿暂存，并清理复制定时器 */
+  useEffect(() => {
+    setEditingMessageMeta(null);
+    setDraftBeforeEdit(null);
+    setCopiedUserEntryId(null);
+  }, [activeSession?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+      }
+    };
+  }, []);
 
   /** 消息更新时自动滚动到底部 */
   useEffect(() => {
@@ -475,13 +580,10 @@ export const ChatStage: React.FC = () => {
     }
   }, [chatEntries, activeSession?.id]);
 
-  /** 点击外部关闭 Skill、场景与模型选择气泡 */
+  /** 点击外部关闭场景、权限与模型选择气泡 */
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (popoverRef.current && !popoverRef.current.contains(target)) {
-        setSkillPopoverOpen(false);
-      }
       if (scenePopoverWrapRef.current && !scenePopoverWrapRef.current.contains(target)) {
         setScenePopoverOpen(false);
       }
@@ -646,7 +748,6 @@ export const ChatStage: React.FC = () => {
     } else if (cmdId === "/new") {
       void createSession();
     } else if (cmdId === "/model") {
-      setSkillPopoverOpen(false);
       setModelPopoverOpen(true);
     } else if (cmdId === "/mcp") {
       openSettings("mcp");
@@ -681,15 +782,73 @@ export const ChatStage: React.FC = () => {
     if (!inputText.trim() || sending || isStreaming) return;
     setSending(true);
     const content = inputText;
+    const prevEditingMeta = editingMessageMeta;
+    const prevDraft = draftBeforeEdit;
     setInputText("");
+    setEditingMessageMeta(null);
+    setDraftBeforeEdit(null);
     setSlashSubView(null);
     setSlashDismissed(false);
     const ok = await sendMessage(content);
     if (!ok) {
-      // 发送失败时恢复用户输入防止丢失
+      // 发送失败时恢复用户输入及编辑上下文防止丢失
       setInputText(content);
+      setEditingMessageMeta(prevEditingMeta);
+      setDraftBeforeEdit(prevDraft);
     }
     setSending(false);
+  };
+
+  /** 复制历史用户消息内容 */
+  const handleCopyUserMessage = async (entry: ChatEntry) => {
+    const ok = await copyTextToClipboard(entry.content);
+    if (!ok) {
+      pushToast("复制失败，请手动选中文本复制", "error");
+      return;
+    }
+    setCopiedUserEntryId(entry.id);
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+    }
+    copyResetTimerRef.current = window.setTimeout(() => {
+      setCopiedUserEntryId((prev) => (prev === entry.id ? null : prev));
+    }, 1800);
+    pushToast("已复制消息内容");
+  };
+
+  /** 将历史用户消息回填至底部输入框，支持就地修改后作为新指令发送 */
+  const handleEditUserMessage = (entry: ChatEntry) => {
+    if (!editingMessageMeta) {
+      setDraftBeforeEdit(inputText.trim() ? inputText : null);
+    }
+    setInputText(entry.content);
+    if (entry.attachedFiles && entry.attachedFiles.length > 0) {
+      addAttachedFiles(entry.attachedFiles);
+    }
+    setEditingMessageMeta({
+      entryId: entry.id,
+      preview: summarizeEditTargetPreview(entry.content)
+    });
+    setSlashSubView(null);
+    setSlashDismissed(true);
+    setSlashActiveIndex(0);
+    window.setTimeout(() => {
+      const textarea = textareaRef.current;
+      if (!textarea) return;
+      textarea.focus();
+      const len = entry.content.length;
+      textarea.setSelectionRange(len, len);
+    }, 0);
+  };
+
+  /** 取消编辑历史消息并按需恢复原有草稿 */
+  const handleCancelEditMessage = () => {
+    if (!editingMessageMeta) return;
+    setInputText(draftBeforeEdit ?? "");
+    setEditingMessageMeta(null);
+    setDraftBeforeEdit(null);
+    setSlashDismissed(false);
+    textareaRef.current?.focus();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -733,12 +892,6 @@ export const ChatStage: React.FC = () => {
       e.preventDefault();
       void handleSend();
     }
-  };
-
-  const handlePickSkill = (skillId: string, scene: SceneType) => {
-    setSelectedSkillId(skillId);
-    setSkillPopoverOpen(false);
-    void switchScene(scene);
   };
 
   /** 处理原生文件选择与拖放路径提取 */
@@ -840,22 +993,42 @@ export const ChatStage: React.FC = () => {
               </div>
             ) : entry.role === "user" ? (
               <div key={entry.id} className="msg-row anim-in">
-                <div className="msg-user">
-                  <div>{renderInlineCodeText(entry.content)}</div>
-                  {(entry.attachedFiles?.length || entry.skillNames?.length) && (
-                    <div className="msg-user-attachments">
-                      {entry.skillNames?.map((sk) => (
-                        <span key={sk} className="tag-chip skill">
-                          ⚡ {sk}
-                        </span>
-                      ))}
-                      {entry.attachedFiles?.map((f) => (
-                        <span key={f} className="tag-chip">
-                          📎 {f}
-                        </span>
-                      ))}
-                    </div>
-                  )}
+                <div className="msg-user-wrap">
+                  <div className="msg-user">
+                    <div>{renderInlineCodeText(entry.content)}</div>
+                    {(entry.attachedFiles?.length || entry.skillNames?.length) && (
+                      <div className="msg-user-attachments">
+                        {entry.skillNames?.map((sk) => (
+                          <span key={sk} className="tag-chip skill">
+                            ⚡ {sk}
+                          </span>
+                        ))}
+                        {entry.attachedFiles?.map((f) => (
+                          <span key={f} className="tag-chip">
+                            📎 {f}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div className="msg-user-actions" role="group" aria-label="用户消息操作">
+                    <button
+                      type="button"
+                      className={`msg-action-btn ${copiedUserEntryId === entry.id ? "copied" : ""}`}
+                      onClick={() => void handleCopyUserMessage(entry)}
+                      title="复制该条消息文本"
+                    >
+                      {copiedUserEntryId === entry.id ? "✓ 已复制" : "复制"}
+                    </button>
+                    <button
+                      type="button"
+                      className={`msg-action-btn ${editingMessageMeta?.entryId === entry.id ? "active" : ""}`}
+                      onClick={() => handleEditUserMessage(entry)}
+                      title="回填到输入框修改后重新发送"
+                    >
+                      编辑
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : (
@@ -875,7 +1048,7 @@ export const ChatStage: React.FC = () => {
 
       {/* 底部复合输入区 */}
       <div className="composer-wrap">
-        <div className="composer-box" ref={popoverRef}>
+        <div className="composer-box">
           {/* `/` 斜杠命令弹出面板 */}
           {slashPopoverVisible && (
             <div className="slash-popover" role="listbox" aria-label="斜杠命令菜单">
@@ -962,34 +1135,20 @@ export const ChatStage: React.FC = () => {
             </div>
           )}
 
-          {/* Skill 选择菜单 */}
-          {skillPopoverOpen && !slashPopoverVisible && (
-            <div className="skill-popover">
-              <div style={{ fontSize: 11, color: "var(--text-muted)", padding: "4px 8px" }}>
-                选择工作法 Skill（支持内置 / 团队 / 自定义）
-              </div>
-              {enabledSkills.length === 0 ? (
-                <div style={{ padding: "10px 8px", fontSize: 12, color: "var(--text-muted)" }}>
-                  暂无已启用 Skill，可在「设置 → 插件与技能」中扫描或开启启用开关。
-                </div>
-              ) : (
-                enabledSkills.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    className="skill-opt"
-                    onClick={() => handlePickSkill(s.id, s.scene)}
-                  >
-                    <div className="t">
-                      <span>⚡ {s.name}</span>
-                      <span className="source-tag">
-                        {resolveSceneMeta(s.scene, scenes).shortLabel} · {s.source}
-                      </span>
-                    </div>
-                    <div className="d">{s.contentMd.replace(/\s+/g, " ").slice(0, 72)}</div>
-                  </button>
-                ))
-              )}
+          {/* 历史消息编辑回填提示条 */}
+          {editingMessageMeta && (
+            <div className="composer-edit-banner">
+              <span className="composer-edit-text">
+                ✏️ 正在编辑历史消息（发送后将作为新指令提交）
+                {editingMessageMeta.preview ? `：${editingMessageMeta.preview}` : ""}
+              </span>
+              <button
+                type="button"
+                className="composer-edit-cancel"
+                onClick={handleCancelEditMessage}
+              >
+                取消编辑
+              </button>
             </div>
           )}
 
@@ -1020,7 +1179,7 @@ export const ChatStage: React.FC = () => {
             value={inputText}
             onChange={(e) => handleInputChange(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="输入任务指令，/ 调用命令（如 /compact、/skill），可拖入文件（Enter 发送，Shift+Enter 换行）"
+            placeholder="输入任务指令，/ 调用命令，可拖入文件（Enter 发送，Shift+Enter 换行）"
           />
 
           <div className="composer-bar">
@@ -1032,7 +1191,6 @@ export const ChatStage: React.FC = () => {
                   className={`composer-scene-trigger ${scenePopoverOpen ? "open" : ""}`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    setSkillPopoverOpen(false);
                     setPermPopoverOpen(false);
                     setPendingFullConfirm(false);
                     setModelPopoverOpen(false);
@@ -1109,7 +1267,6 @@ export const ChatStage: React.FC = () => {
                   className={`composer-perm-trigger mode-${activePermissionMode} ${permPopoverOpen ? "open" : ""}`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    setSkillPopoverOpen(false);
                     setScenePopoverOpen(false);
                     setModelPopoverOpen(false);
                     setPendingFullConfirm(false);
@@ -1146,7 +1303,7 @@ export const ChatStage: React.FC = () => {
                       <div className="perm-confirm-box">
                         <div className="perm-confirm-title">⚡ 确认开启「完整访问」权限？</div>
                         <div className="perm-confirm-desc">
-                          开启后仅对当前会话生效。常规构建/测试命令及工作空间外常规目录只读将自动放行，但以下<strong>命令与路径级安全护栏不受完整访问开关跳过</strong>（当前为本机非沙箱执行环境）：
+                          开启后仅对当前会话生效。常规及跨目录文件读写（写前自动保存快照）、常规命令与已启用 MCP 工具将自动放行，但以下<strong>安全护栏不受完整访问开关跳过</strong>（当前为本机非沙箱执行环境）：
                         </div>
                         <ul className="perm-confirm-list">
                           <li>
@@ -1154,8 +1311,8 @@ export const ChatStage: React.FC = () => {
                             {HARD_DENY_GUARDRAILS[0]}；{HARD_DENY_GUARDRAILS[1]}
                           </li>
                           <li>
-                            <strong>次高危与越界写入（强制确认）：</strong>
-                            {FORCE_CONFIRM_GUARDRAILS[0]}、{FORCE_CONFIRM_GUARDRAILS[2]}，以及写工作区外文件
+                            <strong>高危操作（强制二次确认）：</strong>
+                            {FORCE_CONFIRM_GUARDRAILS[0]}、{FORCE_CONFIRM_GUARDRAILS[2]}，以及{FORCE_CONFIRM_GUARDRAILS[3]}
                           </li>
                         </ul>
                         <div className="perm-confirm-actions">
@@ -1261,29 +1418,6 @@ export const ChatStage: React.FC = () => {
               >
                 📎 附加文件
               </button>
-              <button
-                type="button"
-                className="btn btn-subtle"
-                style={{ padding: "4px 9px", fontSize: 12 }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setScenePopoverOpen(false);
-                  setPermPopoverOpen(false);
-                  setPendingFullConfirm(false);
-                  setModelPopoverOpen(false);
-                  setSkillPopoverOpen((v) => !v);
-                }}
-              >
-                ⚡ 选择 Skill
-              </button>
-              <button
-                type="button"
-                className="btn btn-subtle"
-                style={{ padding: "4px 9px", fontSize: 12 }}
-                onClick={() => openSettings("mcp")}
-              >
-                🔌 MCP 配置
-              </button>
             </div>
 
             {/* 右侧操作组：右下角可搜索模型选择器 + 发送/停止按钮 */}
@@ -1294,7 +1428,6 @@ export const ChatStage: React.FC = () => {
                   className={`composer-model-trigger ${modelPopoverOpen ? "open" : ""}`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    setSkillPopoverOpen(false);
                     setScenePopoverOpen(false);
                     setPermPopoverOpen(false);
                     setPendingFullConfirm(false);

@@ -646,6 +646,7 @@ export interface SseApprovalRequiredPayload {
   commandOrPath: string;
   guardrailReason?: string;
   allowSession?: boolean;
+  sessionGrantLabel?: string;
 }
 
 export interface SseApprovalResolvedPayload {
@@ -929,6 +930,7 @@ export interface ApprovalCardItem {
   commandOrPath: string;
   guardrailReason?: string;
   allowSession?: boolean;
+  sessionGrantLabel?: string;
   status: "pending" | ApprovalDecision;
   submitting?: boolean;
 }

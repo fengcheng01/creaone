@@ -11,8 +11,18 @@ import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createKeychain } from '../electron/keychain.ts';
 import { Store } from '../src/storage/db.ts';
-import { McpManager } from '../src/tools/mcp-manager.ts';
+import { McpManager, redactMcpInput } from '../src/tools/mcp-manager.ts';
 import { fakeMcp } from './fixtures/fake-mcp.mjs';
+
+test('MCP 审计参数隐藏驼峰凭证选项和带查询参数的地址', () => {
+  const secret = 'mock-argv-credential';
+  for (const args of [['--accessToken', secret], ['--endpoint=https://example.test/mcp?token=' + secret],
+    ['-c', '程序 --sessionToken=' + secret]]) {
+    const input = { name: secret, transport: 'stdio', command: '模拟命令', args };
+    assert.ok(!JSON.stringify(redactMcpInput(input)).includes(secret));
+    assert.equal(input.name, secret);
+  }
+});
 
 test('MCP stdio 参数中的凭证从工具调用参数和结果中脱敏', { timeout: 12_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-mcp-')));
@@ -43,6 +53,50 @@ test('MCP stdio 参数中的凭证从工具调用参数和结果中脱敏', { ti
   const result = await tool.execute(input);
   assert.equal(result.content[0].text, `MCP 收到：${redacted}`);
   assert.equal(readFileSync(record, 'utf8'), `${input.text}\n`);
+
+  const updated = await manager.upsertAndMaybeTest({
+    id: saved.id, name: '已停用的模拟 MCP', transport: 'stdio', command: process.execPath, enabled: false,
+  });
+  assert.equal(updated.server.id, saved.id);
+  assert.equal(updated.server.enabled, false);
+  assert.deepEqual([updated.tested, updated.testOk, updated.tools, updated.testError], [false, null, [], null]);
+  assert.deepEqual(store.mcpConnection(store.mcpServer(saved.id), host).args, args);
+  assert.deepEqual(manager.listPublicServers().map(server => server.id), [saved.id]);
+  assert.throws(() => tool.execute(input), { code: 40901 });
+});
+
+test('MCP 配置工具被取消时终止在途连接测试', { timeout: 7000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-mcp-abort-')));
+  const store = new Store(home);
+  const manager = new McpManager(store, createKeychain());
+  const requested = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const server = createServer((req, res) => {
+    if (req.method !== 'POST') return res.writeHead(404).end();
+    req.resume();
+    res.once('close', closed.resolve);
+    requested.resolve();
+  });
+  t.after(async () => {
+    const done = once(server, 'close');
+    server.close();
+    server.closeAllConnections();
+    await done;
+    await manager.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const controller = new AbortController();
+  const pending = manager.upsertAndMaybeTest({
+    name: '取消连接测试', transport: 'streamable-http', url: `http://127.0.0.1:${server.address().port}/mcp`,
+  }, true, controller.signal);
+  const result = assert.rejects(pending, { name: 'AbortError' });
+  await requested.promise;
+  controller.abort();
+  await result;
+  await closed.promise;
 });
 
 for (const type of ['streamable-http', 'sse']) {

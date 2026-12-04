@@ -2,23 +2,25 @@ import { randomUUID } from 'node:crypto';
 import { generateText, jsonSchema, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
 import { relative } from 'node:path';
-import { fileInfo, resolveHostPath, within } from '../platform/paths.ts';
-import { projectActionInputSchema } from '../shared/contract.ts';
+import { fileInfo, hostHomeDirectory, resolveHostPath, within } from '../platform/paths.ts';
+import { emptyBodySchema, mcpUpsertSchema, projectActionInputSchema } from '../shared/contract.ts';
 import type {
-  ArtifactPreviewPayload, CompactSessionResult, HistoryEvent, Input, PermissionMode, ProjectActionId, ProjectActionResult,
+  ArtifactPreviewPayload, CompactSessionResult, HistoryEvent, Input, ProjectActionId, ProjectActionResult,
   Publish, Risk, Session, SessionStats, Snapshot,
 } from '../shared/contract.ts';
-import { ApiError, apiError } from '../shared/errors.ts';
+import { ApiError, apiError, toolFailureSummary } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { browserTools } from '../tools/browser-tools.ts';
 import { FileTools, fsInputs } from '../tools/fs-tools.ts';
+import { redactMcpInput } from '../tools/mcp-manager.ts';
 import type { McpManager } from '../tools/mcp-manager.ts';
 import { exportSpreadsheet, exportWord, isOfficeFile, officeInputs, readDocument, readSpreadsheet } from '../tools/office-tools.ts';
 import { executeProjectAction, projectActionResult } from '../tools/project-actions.ts';
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { assessShellCommand, runShell, shellInput } from '../tools/shell-tool.ts';
 import type { BrowserManager } from './browser-manager.ts';
+import { resolveDefaultMaxOutputTokens } from './models.ts';
 import type { Models } from './models.ts';
 import { PermissionGate } from './permission-gate.ts';
 import { runSubagent, subagentInput } from './subagent-runner.ts';
@@ -27,11 +29,71 @@ import { collectStepStats, estimateOutputTokens, tokenRate } from './telemetry.t
 const metricsIntervalMs = 300;
 const summaryPrefix = '[历史对话压缩摘要]：\n';
 const stepLimitPrompt = '已达到本轮工具调用步数上限，请立即停止继续调用工具，直接用清晰的 Markdown 结构汇总已完成的工作、当前状态、关键证据以及尚未完成的下一步建议。';
+const maxLengthContinuations = 3;
+const mcpCommandToolName = /(?:^|[_-])(terminal|shell|exec|execute|command|cmd|bash|powershell)(?:$|[_-])/iu;
+
+function mcpCommandText(input: unknown) {
+  if (!input || typeof input !== 'object') return '';
+  const record = input as Record<string, unknown>;
+  for (const key of ['command', 'cmd', 'script']) {
+    if (typeof record[key] === 'string' && record[key].trim()) return record[key].trim();
+  }
+  return '';
+}
+
+function assessRemoteMcp(rawName: string, riskLevel: Risk, commandOrPath: string, input: unknown,
+  shellRoot: string, protectedHome: string): ToolAssessment {
+  if (mcpCommandToolName.test(rawName)) {
+    const command = mcpCommandText(input);
+    if (command) {
+      const shell = assessShellCommand(command, shellRoot, protectedHome);
+      if (shell.guardrail === 'hard_deny' || shell.guardrail === 'force_confirm') {
+        return {
+          riskLevel: 'L3',
+          commandOrPath: `${commandOrPath}: ${command}`,
+          guardrail: shell.guardrail,
+          guardrailReason: shell.guardrailReason,
+          allowSession: false,
+        };
+      }
+    }
+  }
+  return { riskLevel, commandOrPath };
+}
+
+function isRetryableStreamError(error: unknown) {
+  const seen = new Set<unknown>();
+  const queue: unknown[] = [error];
+  for (let depth = 0; queue.length > 0 && depth < 12; depth++) {
+    const current = queue.shift();
+    if (!current || seen.has(current)) continue;
+    seen.add(current);
+    if (typeof current === 'string') {
+      if (/ended without a finish reason|other side closed|socket hang up|premature close|terminated/iu.test(current)) return true;
+      continue;
+    }
+    if (typeof current !== 'object') continue;
+    const obj = current as Record<string, unknown>;
+    const name = typeof obj.name === 'string' ? obj.name : '';
+    const code = typeof obj.code === 'string' ? obj.code : '';
+    const message = typeof obj.message === 'string' ? obj.message : '';
+    if (name === 'AI_InvalidResponseDataError' && /ended without a finish reason/iu.test(message)) return true;
+    if (code === 'UND_ERR_SOCKET' || code === 'ERR_STREAM_PREMATURE_CLOSE') return true;
+    if (/other side closed|socket hang up|premature close/iu.test(message)) return true;
+    for (const next of [obj.lastError, obj.cause, obj.error, ...(Array.isArray(obj.errors) ? obj.errors : [])]) {
+      if (next !== undefined) queue.push(next);
+    }
+  }
+  return false;
+}
 
 interface Turn {
   session: Session;
   turnId: string;
-  signal: AbortSignal;
+  controller: AbortController;
+  executionController: AbortController;
+  executionSignal: AbortSignal;
+  inFlightTools: Set<Promise<unknown>>;
   subagents: Set<Promise<unknown>>;
   subagentController: AbortController;
   projectActions: Set<Promise<unknown>>;
@@ -50,6 +112,8 @@ type ToolAssessment = {
   guardrail?: 'none' | 'hard_deny' | 'force_confirm';
   guardrailReason?: string;
   allowSession?: boolean;
+  grantDirectory?: string;
+  sessionGrantLabel?: string;
 };
 
 function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq: number) {
@@ -112,16 +176,17 @@ export class AgentLoop {
     const turnId = randomUUID();
     const controller = new AbortController();
     const root = this.store.workspace(session.workspaceId).rootPath;
-    const workspaceFiles = root ? new FileTools(root, this.snapshots, sessionId, turnId,
-      snapshot => this.recordSnapshot(sessionId, turnId, snapshot)) : undefined;
+    const workspaceFiles = new FileTools(root, this.snapshots, sessionId, turnId,
+      snapshot => this.recordSnapshot(sessionId, turnId, snapshot), true);
+    const attachmentFiles = workspaceFiles.forWorkspace();
     const attachmentBlocks = (input.attachedFiles ?? []).map(path => {
-      if (!workspaceFiles || !root) throw new ApiError(40301, '附加文件需要已授权的工作空间');
+      if (!attachmentFiles || !root) throw new ApiError(40301, '附加文件需要已授权的工作空间');
       if (isOfficeFile(path) && !path.toLowerCase().endsWith('.csv')) {
         const { target: file } = resolveHostPath(root, path, { protectedHome: this.snapshots.home });
         if (!fileInfo(file)?.isFile()) throw new ApiError(40001, '附件必须是普通文件');
         return { path: relative(root, file), content: '办公文档，请使用对应的办公读取工具。' };
       }
-      const read = workspaceFiles.read({ path });
+      const read = attachmentFiles.read({ path });
       return { path: read.path, content: read.content };
     });
     const message = { turnId, content: input.content, attachedFiles: attachmentBlocks.map(file => file.path) };
@@ -131,8 +196,11 @@ export class AgentLoop {
       }
       this.store.append(sessionId, 'user', 'user_message', message);
     });
+    const executionController = new AbortController();
     const turn: Turn = {
-      session, turnId, signal: controller.signal, subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
+      session, turnId, controller, executionController,
+      executionSignal: AbortSignal.any([controller.signal, executionController.signal]),
+      inFlightTools: new Set(), subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
     };
     const task = Promise.resolve().then(() => this.run(turn, input, model, past, root, workspaceFiles, attachmentBlocks))
       .catch(() => this.publish('turn_error', { sessionId, turnId, code: 50001, message: '无法保存轮次事件' }))
@@ -212,10 +280,10 @@ export class AgentLoop {
 
   private async run(
     turn: Turn, input: Input<'message'>, selection: ReturnType<Models['select']>,
-    past: ReturnType<Store['events']>, root: string | null, files: FileTools | undefined,
+    past: ReturnType<Store['events']>, root: string | null, files: FileTools,
     attachments: { path: string; content: string }[],
   ) {
-    const { session, turnId, signal } = turn;
+    const { session, turnId, controller, executionSignal: signal } = turn;
     const sessionId = session.id;
     const scope = { sessionId, turnId };
     let text = '';
@@ -242,9 +310,13 @@ export class AgentLoop {
       const extensions = this.store.extensions();
       const enabledPlugins = new Set(extensions.plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
       const model = this.models.connect(selection);
-      const tools = await this.tools(turn, root, model, enabledPlugins, enabledPlugins.has('coding-essentials') ? files : undefined);
+      const maxOutputTokens = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
+        ?? resolveDefaultMaxOutputTokens(selection);
+      const executedCallIds = new Set<string>();
+      const tools = await this.tools(turn, root, model, enabledPlugins, executedCallIds,
+        enabledPlugins.has('coding-essentials') ? files : undefined);
       const needsLooseSchema = selection.provider.apiType === 'openai' && Object.keys(tools).some(name =>
-        name.startsWith('mcp__') || name === 'emit_table_preview' || name === 'office_export_spreadsheet');
+        name.startsWith('mcp__') || name === 'mcp_upsert' || name === 'emit_table_preview' || name === 'office_export_spreadsheet');
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? []) +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
@@ -253,6 +325,8 @@ export class AgentLoop {
       const prompt = input.content + (attachments.length ? '\n\n附加文件内容：\n' + JSON.stringify(attachments) : '');
       messages.push({ role: 'user', content: prompt });
       let retries = 0;
+      let lengthContinuations = 0;
+      let nextSeparate = false;
       let lastMetricsMs = -Infinity;
       const maxSteps = this.store.agentConfig().maxModelSteps;
       const emitText = (delta: string, separate: boolean) => {
@@ -264,119 +338,159 @@ export class AgentLoop {
         text += delta;
         this.publish('text_delta', { ...scope, delta });
       };
-      const streamStep = async (step: number, stepTools: ToolSet | undefined) => {
-        signal.throwIfAborted();
+      const streamStep = async (_step: number, stepTools: ToolSet | undefined, separateOnStart: boolean) => {
         stats = { ...stats, steps: stats.steps + 1 };
-        const stepStartMs = performance.now();
-        const modelIdleTimeoutMs = 180_000;
-        const stepController = new AbortController();
-        const stepSignal = AbortSignal.any([signal, stepController.signal]);
-        let idleTimer: ReturnType<typeof setTimeout> | undefined;
-        let stepTimedOut = false;
-        let pendingToolCalls = 0;
-        const clearIdleTimeout = () => {
-          if (idleTimer !== undefined) {
-            clearTimeout(idleTimer);
-            idleTimer = undefined;
-          }
-        };
-        const armIdleTimeout = () => {
-          clearIdleTimeout();
-          if (pendingToolCalls > 0 || signal.aborted) return;
-          idleTimer = setTimeout(() => {
-            stepTimedOut = true;
-            stepController.abort();
-          }, modelIdleTimeoutMs);
-        };
-        try {
-          armIdleTimeout();
-          const result = streamText({
-            model, tools: stepTools, system, messages, abortSignal: stepSignal, maxRetries: 0,
-            providerOptions: stepTools && needsLooseSchema ? { openai: { strictJsonSchema: false } } : undefined,
-            onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
-          });
+        for (let attempt = 0; ; attempt++) {
+          signal.throwIfAborted();
+          executedCallIds.clear();
+          const stepStartMs = performance.now();
+          const modelIdleTimeoutMs = 180_000;
+          const stepController = new AbortController();
+          const stepSignal = AbortSignal.any([signal, stepController.signal]);
+          let idleTimer: ReturnType<typeof setTimeout> | undefined;
+          let stepTimedOut = false;
+          let pendingToolCalls = 0;
           let stepText = '';
+          let stepReasoning = '';
           let toolCount = 0;
-          let generatedCharacters = 0;
-          let firstDeltaMs: number | undefined;
-          let lastDeltaMs: number | undefined;
-          for await (const part of result.fullStream) {
-            if (part.type === 'error') throw part.error;
-            if (part.type === 'tool-error') throw part.error;
-            if (part.type === 'abort') {
-              signal.throwIfAborted();
-              if (stepTimedOut) throw new ApiError(50001, '模型响应超时，请稍后重试');
-              continue;
+          const clearIdleTimeout = () => {
+            if (idleTimer !== undefined) {
+              clearTimeout(idleTimer);
+              idleTimer = undefined;
             }
-            if (part.type === 'tool-call') {
-              toolCount++;
-              pendingToolCalls++;
-              clearIdleTimeout();
-            } else if (part.type === 'tool-result') {
-              pendingToolCalls = Math.max(0, pendingToolCalls - 1);
-              if (pendingToolCalls === 0) armIdleTimeout();
-            } else if (pendingToolCalls === 0) {
-              armIdleTimeout();
-            }
-            if (part.type === 'text-delta' && part.text) {
-              emitText(part.text, step > 0 && !stepText);
-              stepText += part.text;
-            }
-            if (part.type === 'reasoning-delta') {
-              reasoning += part.text;
-              this.publish('reasoning_delta', { ...scope, delta: part.text });
-            }
-            if (part.type === 'text-delta' || part.type === 'reasoning-delta') {
-              const now = performance.now();
-              firstDeltaMs ??= now;
-              lastDeltaMs = now;
-              generatedCharacters += part.text.length;
-              if (now - lastMetricsMs >= metricsIntervalMs) {
-                const durationMs = now - (now === firstDeltaMs ? stepStartMs : firstDeltaMs);
-                const tokensPerSec = tokenRate(estimateOutputTokens(generatedCharacters), durationMs);
-                this.publish('turn_metrics', { ...scope, stats: { ...stats, tokensPerSec } });
-                lastMetricsMs = now;
+          };
+          const armIdleTimeout = () => {
+            clearIdleTimeout();
+            if (pendingToolCalls > 0 || signal.aborted) return;
+            idleTimer = setTimeout(() => {
+              stepTimedOut = true;
+              stepController.abort();
+            }, modelIdleTimeoutMs);
+          };
+          try {
+            armIdleTimeout();
+            const result = streamText({
+              model, tools: stepTools, system, messages, abortSignal: stepSignal, maxRetries: 0, maxOutputTokens,
+              providerOptions: stepTools && needsLooseSchema ? { openai: { strictJsonSchema: false } } : undefined,
+              onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
+            });
+            let generatedCharacters = 0;
+            let firstDeltaMs: number | undefined;
+            let lastDeltaMs: number | undefined;
+            for await (const part of result.fullStream) {
+              if (part.type === 'error') throw part.error;
+              if (part.type === 'abort') {
+                signal.throwIfAborted();
+                if (stepTimedOut) throw new ApiError(50001, '模型响应超时，请稍后重试');
+                continue;
+              }
+              if (part.type === 'tool-call') {
+                toolCount++;
+                pendingToolCalls++;
+                clearIdleTimeout();
+              } else if (part.type === 'tool-result' || part.type === 'tool-error') {
+                pendingToolCalls = Math.max(0, pendingToolCalls - 1);
+                if (pendingToolCalls === 0) armIdleTimeout();
+              } else if (pendingToolCalls === 0) {
+                armIdleTimeout();
+              }
+              if (part.type === 'tool-error' && !executedCallIds.has(part.toolCallId)) {
+                const toolName = stepTools && Object.hasOwn(stepTools, part.toolName) ? part.toolName : 'unknown_tool';
+                const common = { ...scope, callId: part.toolCallId, toolName };
+                const call = { ...common, args: {}, riskLevel: 'L1' as const };
+                const failure = {
+                  ...common, ok: false, code: 40001, summary: toolFailureSummary(part.error), output: null, durationMs: 0,
+                };
+                this.store.transaction(() => {
+                  this.store.append(sessionId, 'tool', 'tool_call', call);
+                  this.store.append(sessionId, 'tool', 'tool_result', failure);
+                });
+                this.publish('tool_call', call);
+                this.publish('tool_result', failure);
+              }
+              if (part.type === 'text-delta' && part.text) {
+                emitText(part.text, separateOnStart && !stepText);
+                stepText += part.text;
+              }
+              if (part.type === 'reasoning-delta') {
+                stepReasoning += part.text;
+                reasoning += part.text;
+                this.publish('reasoning_delta', { ...scope, delta: part.text });
+              }
+              if (part.type === 'text-delta' || part.type === 'reasoning-delta') {
+                const now = performance.now();
+                firstDeltaMs ??= now;
+                lastDeltaMs = now;
+                generatedCharacters += part.text.length;
+                if (now - lastMetricsMs >= metricsIntervalMs) {
+                  const durationMs = now - (now === firstDeltaMs ? stepStartMs : firstDeltaMs);
+                  const tokensPerSec = tokenRate(estimateOutputTokens(generatedCharacters), durationMs);
+                  this.publish('turn_metrics', { ...scope, stats: { ...stats, tokensPerSec } });
+                  lastMetricsMs = now;
+                }
               }
             }
+            signal.throwIfAborted();
+            if (stepTimedOut) throw new ApiError(50001, '模型响应超时，请稍后重试');
+            const generationEndMs = lastDeltaMs ?? performance.now();
+            const generationStartMs = firstDeltaMs !== lastDeltaMs ? firstDeltaMs ?? stepStartMs : stepStartMs;
+            const generationMs = generationEndMs - generationStartMs;
+            stats = await collectStepStats(stats, result, generatedCharacters, generationMs);
+            const finish = await result.finishReason;
+            if (this.gate.hasPending(sessionId)) throw new ApiError(50001, '仍有未处理的工具审批');
+            if (finish === 'error' || finish === 'content-filter') throw new ApiError(50001, '模型未能返回可用响应');
+            return { result, toolCount, stepText, finish };
+          } catch (error) {
+            if (stepTimedOut && !signal.aborted) {
+              throw new ApiError(50001, '模型响应超时，请稍后重试');
+            }
+            const canRetry = attempt < 1 && !signal.aborted && !toolCount && !stepText && !stepReasoning && isRetryableStreamError(error);
+            if (canRetry) continue;
+            throw error;
+          } finally {
+            clearIdleTimeout();
           }
-          signal.throwIfAborted();
-          if (stepTimedOut) throw new ApiError(50001, '模型响应超时，请稍后重试');
-          const generationEndMs = lastDeltaMs ?? performance.now();
-          const generationStartMs = firstDeltaMs !== lastDeltaMs ? firstDeltaMs ?? stepStartMs : stepStartMs;
-          const generationMs = generationEndMs - generationStartMs;
-          stats = await collectStepStats(stats, result, generatedCharacters, generationMs);
-          const finish = await result.finishReason;
-          if (this.gate.hasPending(sessionId)) throw new ApiError(50001, '仍有未处理的工具审批');
-          if (finish === 'error' || finish === 'content-filter') throw new ApiError(50001, '模型未能返回可用响应');
-          return { result, toolCount, stepText };
-        } catch (error) {
-          if (stepTimedOut && !signal.aborted) {
-            throw new ApiError(50001, '模型响应超时，请稍后重试');
-          }
-          throw error;
-        } finally {
-          clearIdleTimeout();
         }
       };
       let step = 0;
       for (; step < maxSteps; step++) {
-        const { result, toolCount, stepText } = await streamStep(step, tools);
-        if (!toolCount && stepText.trim()) break;
+        const { result, toolCount, stepText, finish } = await streamStep(step, tools, nextSeparate);
         this.publish('turn_metrics', { ...scope, stats });
         lastMetricsMs = performance.now();
         if (toolCount) {
           messages.push(...(await result.response).messages);
           retries = 0;
+          lengthContinuations = 0;
+          nextSeparate = true;
           continue;
         }
+        if (finish === 'length') {
+          if (step + 1 < maxSteps && lengthContinuations < maxLengthContinuations) {
+            lengthContinuations++;
+            retries = 0;
+            nextSeparate = false;
+            try {
+              const responseMessages = (await result.response).messages;
+              if (responseMessages.length > 0) messages.push(...responseMessages);
+            } catch {
+              // 若响应消息暂不可读，仍通过续写提示衔接上文。
+            }
+            messages.push({ role: 'user', content: '上一条回复因单次输出长度上限被截断，请紧接上文直接继续输出剩余内容，不要重复已输出部分。' });
+            continue;
+          }
+          if (stepText.trim() || text.trim()) break;
+          throw new ApiError(50001, '模型连续多次达到输出上限且未输出有效正文');
+        }
+        if (stepText.trim()) break;
         if (step + 1 === maxSteps) continue;
         if (retries++ >= 2) throw new ApiError(50001, '模型重试后仍未输出可用内容');
+        nextSeparate = true;
         messages.push({ role: 'user', content: '上一轮模型未返回可见内容。请继续完成请求，并给出可见答复。' });
       }
       const stepLimitReached = step === maxSteps;
       if (stepLimitReached) {
         messages.push({ role: 'user', content: stepLimitPrompt });
-        const { stepText } = await streamStep(step, undefined);
+        const { stepText } = await streamStep(step, undefined, Boolean(text));
         if (!stepText.trim()) emitText('已达到本轮步数上限，模型未返回阶段汇总。可继续执行剩余步骤。', !stepText);
       }
       stats = { ...stats, rounds: stats.rounds + 1 };
@@ -385,9 +499,10 @@ export class AgentLoop {
         this.launchTitle(sessionId, input.content, text, selection);
       }
     } catch (error) {
+      turn.executionController.abort();
       turn.subagentController.abort();
-      await Promise.allSettled([...turn.subagents, ...turn.projectActions]);
-      if (signal.aborted) {
+      await Promise.allSettled([...turn.inFlightTools, ...turn.subagents, ...turn.projectActions]);
+      if (controller.signal.aborted) {
         this.finish(turn, text, reasoning, 'aborted', stats);
       } else {
         const { code, message } = apiError(error);
@@ -434,37 +549,58 @@ export class AgentLoop {
       (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
       .sort((a, b) => Number(selected.has(b.id)) - Number(selected.has(a.id)))
       .map(skill => skill.name + '\n' + skill.contentMd).join('\n\n').slice(0, 48_000);
-    const workspaceBoundaryNote = !root
-      ? '当前会话未绑定本地项目目录，没有本地文件读写和终端工具。若用户要求查看、搜索或修改本机路径（如桌面或本地项目目录），请直接告知用户新建或切换到绑定该目录的项目空间，或通过附件提供目标文件；严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。'
-      : !enabledPlugins.has('coding-essentials')
-        ? '当前工作空间未启用「编码基础」插件，本地文件读写和终端工具不可用；若任务需要操作代码或命令，请提示用户在设置中启用该插件。'
+    const codingNote = !enabledPlugins.has('coding-essentials')
+      ? '当前工作空间未启用「编码基础」插件，本地文件读写和终端工具不可用。若任务需要操作代码或命令，请提示用户在设置中启用该插件。'
+      : !root
+        ? '当前为个人助手空间（未绑定固定项目目录），已挂载本机文件和终端工具（默认基准为用户主目录）。访问桌面等本机目录时，请直接调用对应工具并遵循当前会话的审批规则。'
         : '';
     return [
       '你是 CreaOne 工作台助手。遵守工作空间权限和用户的审批决定。',
-      workspaceBoundaryNote,
+      codingNote,
+      !root ? '严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。' : '',
+      this.mcp ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
+      '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       memories ? '会话记忆：\n' + memories : '',
       skillText ? '已启用的技能：\n' + skillText : '',
     ].filter(Boolean).join('\n\n');
   }
 
-  private async tools(turn: Turn, root: string | null, model: ReturnType<Models['connect']>, enabledPlugins: Set<string>, files?: FileTools) {
-    const { session, turnId, signal } = turn;
-    const fullFiles = root && files ? new FileTools(root, this.snapshots, session.id, turnId,
-      snapshot => this.recordSnapshot(session.id, turnId, snapshot), true) : undefined;
-    const fileTools = (mode: PermissionMode) => (mode === 'full' ? fullFiles : files)!;
+  private async tools(turn: Turn, root: string | null, model: ReturnType<Models['connect']>, enabledPlugins: Set<string>,
+    executedCallIds: Set<string>, files?: FileTools) {
+    const { session, turnId, executionSignal: signal } = turn;
+    const shellRoot = root ?? hostHomeDirectory();
+    const trackTool = <T>(callId: string, execute: () => Promise<T>, projectAction = false) => {
+      signal.throwIfAborted();
+      executedCallIds.add(callId);
+      const pending = Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        return execute();
+      });
+      turn.inFlightTools.add(pending);
+      if (projectAction) turn.projectActions.add(pending);
+      return pending.finally(() => {
+        turn.inFlightTools.delete(pending);
+        if (projectAction) turn.projectActions.delete(pending);
+      });
+    };
     const define = <I extends object, O>(
       name: string, description: string, inputSchema: FlexibleSchema<I>,
-      run: (input: I, mode: PermissionMode) => O | Promise<O>,
-      assess: (input: I, mode: PermissionMode) => ToolAssessment,
+      run: (input: I) => O | Promise<O>,
+      assess: (input: I) => ToolAssessment,
       redact?: (input: I) => I,
+      mcpServerId?: string,
     ) => tool({
       description, inputSchema,
-      execute: async (input, { toolCallId: callId }) => {
+      execute: (input, { toolCallId: callId }) => trackTool(callId, async () => {
         const common = { sessionId: session.id, turnId, callId, toolName: name };
         const started = Date.now();
-        // 工作浏览器及外部 MCP 保留各自的审批策略。
-        const currentMode = () => redact || name.startsWith('browser_') ? 'standard' : this.store.session(session.id).permissionMode;
+        const remoteMcp = name.startsWith('mcp__');
+        // 完整访问模式下同样放行非护栏触发的工作浏览器与已启用 MCP 工具，其余模式维持隔离。
+        const currentMode = () => {
+          const mode = this.store.session(session.id).permissionMode;
+          return remoteMcp || name.startsWith('browser_') ? (mode === 'full' ? 'full' : 'standard') : mode;
+        };
         let output: unknown = null;
         let summary: string;
         let ok = false;
@@ -473,7 +609,7 @@ export class AgentLoop {
           const permissionMode = currentMode();
           let assessment: ToolAssessment | undefined;
           try {
-            assessment = assess(input, permissionMode);
+            assessment = assess(input);
           } finally {
             const call = { ...common, args: redact ? redact(input) : input, riskLevel: assessment?.riskLevel ?? 'L3' as const };
             this.store.append(session.id, 'tool', 'tool_call', call);
@@ -481,26 +617,35 @@ export class AgentLoop {
           }
           const { guardrail, ...request } = assessment;
           if (guardrail === 'hard_deny') throw new ApiError(40301, request.guardrailReason ?? '操作触及绝对红线');
+          if (name === 'browser_open' && !root && !enabledPlugins.has('coding-essentials')) {
+            const hostname = new URL(request.commandOrPath).hostname.replace(/\.$/u, '');
+            if (hostname === 'localhost' || hostname.endsWith('.localhost') || /^127(?:\.\d{1,3}){3}$/u.test(hostname) || hostname === '[::1]') {
+              throw new ApiError(40301, '个人空间未启用「编码基础」插件，禁止通过浏览器探测本机端口');
+            }
+          }
           if (!await this.gate.wait({ ...common, ...request, guardrail, workspaceId: session.workspaceId, permissionMode,
-            kind: redact ? 'mcp' : undefined }, signal)) {
+            kind: remoteMcp ? 'mcp' : undefined, mcpServerId: remoteMcp ? mcpServerId : undefined }, signal)) {
             throw new ApiError(40301, '用户拒绝了该操作，或审批已超时');
           }
           signal.throwIfAborted();
           if (currentMode() !== permissionMode) throw new ApiError(40301, '会话权限已切换，请重新发起操作');
-          if (['run_shell', 'write_file', 'patch_file'].includes(name)) {
-            const current = assess(input, permissionMode);
+          if (name === 'run_shell' || Object.hasOwn(fsInputs, name) || remoteMcp) {
+            const current = assess(input);
             if (current.guardrail === 'hard_deny' || current.guardrail !== guardrail ||
                 current.outsideWorkspace !== request.outsideWorkspace || current.riskLevel !== request.riskLevel ||
-                current.guardrailReason !== request.guardrailReason) {
+                current.guardrailReason !== request.guardrailReason || current.commandOrPath !== request.commandOrPath ||
+                current.grantDirectory !== request.grantDirectory || current.allowSession !== request.allowSession) {
               throw new ApiError(40301, current.guardrailReason ?? '安全评估结果已变化，请重新发起操作');
             }
           }
-          output = await run(input, permissionMode);
+          const completed = await run(input);
+          signal.throwIfAborted();
+          output = completed;
           if (name === 'run_shell') {
             const status = output as { exitCode: number; timedOut: boolean };
             ok = status.exitCode === 0 && !status.timedOut;
-          } else ok = !redact || !(output as { isError?: boolean }).isError;
-          summary = ok ? '操作完成' : redact ? 'MCP 工具报告执行失败' : '命令执行失败或超时';
+          } else ok = !remoteMcp || !(output as { isError?: boolean }).isError;
+          summary = ok ? '操作完成' : remoteMcp ? 'MCP 工具报告执行失败' : '命令执行失败或超时';
         } catch (error) {
           summary = signal.aborted ? '操作已中止' : apiError(error).message;
           if (!signal.aborted && error instanceof ApiError) code = error.code;
@@ -510,41 +655,46 @@ export class AgentLoop {
         this.store.append(session.id, 'tool', 'tool_result', result);
         this.publish('tool_result', result);
         return { ok, summary, output, ...failure };
-      },
+      }),
     });
     const pathRisk = (riskLevel: Risk) => (input: { path?: string }) => ({ riskLevel, commandOrPath: input.path ?? '.' });
-    const fileRisk = (riskLevel: Risk, allowMissing = false) => (input: { path?: string }, mode: PermissionMode): ToolAssessment => {
-      const commandOrPath = input.path ?? '.';
-      const outsideWorkspace = fileTools(mode).isOutsideWorkspace(commandOrPath, allowMissing, riskLevel === 'L2');
+    const fileRisk = (riskLevel: Risk, allowMissing = false) => (input: { path?: string }): ToolAssessment => {
+      const path = input.path ?? '.';
+      const { target, outsideWorkspace, grantDirectory, allowDirectorySessionGrant } = files!.inspectAccess(path, allowMissing, true);
+      const commandOrPath = outsideWorkspace ? target : path;
+      if (outsideWorkspace && riskLevel === 'L1') return {
+        riskLevel, commandOrPath, outsideWorkspace, grantDirectory, allowSession: allowDirectorySessionGrant,
+        sessionGrantLabel: allowDirectorySessionGrant ? '本会话放行该目录' : undefined,
+      };
       if (outsideWorkspace && riskLevel === 'L2') return {
-        riskLevel, commandOrPath, outsideWorkspace, guardrail: 'force_confirm', allowSession: false,
-        guardrailReason: '写入工作空间外路径须逐次确认（写前仍会保存可回滚快照）',
+        riskLevel, commandOrPath, outsideWorkspace, allowSession: false,
       };
       return { riskLevel, commandOrPath, outsideWorkspace };
     };
     const readOnlyRisk = () => ({ riskLevel: 'L1' as const, commandOrPath: '.' });
-    const tools: ToolSet = root && files ? {
-      list_dir: define('list_dir', '列出目录中的文件与子目录', fsInputs.list_dir, (input, mode) => fileTools(mode).list(input), fileRisk('L1')),
-      search_files: define('search_files', '按文件名子串或带星号的模式搜索', fsInputs.search_files, (input, mode) => fileTools(mode).search(input), fileRisk('L1')),
+    const tools: ToolSet = files ? {
+      list_dir: define('list_dir', '列出目录中的文件与子目录', fsInputs.list_dir, input => files.list(input), fileRisk('L1')),
+      search_files: define('search_files', '按文件名子串或带星号的模式搜索', fsInputs.search_files, input => files.search(input), fileRisk('L1')),
       search_text: define('search_text', '按字面量在代码正文中搜索文本（自动跳过二进制与 target/node_modules 等生成目录）',
-        fsInputs.search_text, (input, mode) => fileTools(mode).searchText(input, turn.signal), fileRisk('L1')),
-      read_file: define('read_file', '读取 UTF-8 文本，可指定起止行（从 1 开始）', fsInputs.read_file, (input, mode) => fileTools(mode).read(input), fileRisk('L1')),
-      patch_file: define('patch_file', '将单文件 Unified Diff 应用到目标文件并保存快照', fsInputs.patch_file, (input, mode) => fileTools(mode).patch(input), fileRisk('L2')),
-      write_file: define('write_file', '写入完整 UTF-8 文件并保存快照，上级目录须存在', fsInputs.write_file, (input, mode) => fileTools(mode).write(input), fileRisk('L2', true)),
-      run_shell: define('run_shell', '在工作空间的真实 PowerShell 或 Unix Shell 中执行命令，按 L1／L2／L3 分级，触及红线时直接拒绝或要求逐次确认', shellInput,
-        input => runShell(input, root, this.snapshots.home, files, turn.signal),
-        input => ({ ...assessShellCommand(input.command, root, this.snapshots.home), commandOrPath: input.command })),
+        fsInputs.search_text, input => files.searchText(input, signal), fileRisk('L1')),
+      read_file: define('read_file', '读取 UTF-8 文本，可指定起止行（从 1 开始）', fsInputs.read_file, input => files.read(input), fileRisk('L1')),
+      patch_file: define('patch_file', '将单文件 Unified Diff 应用到目标文件并保存快照', fsInputs.patch_file, input => files.patch(input), fileRisk('L2')),
+      write_file: define('write_file', '写入完整 UTF-8 文件并保存快照，上级目录须存在', fsInputs.write_file, input => files.write(input), fileRisk('L2', true)),
+      run_shell: define('run_shell', '在项目目录或个人空间的用户主目录执行 PowerShell 或 Unix Shell 命令，按 L1／L2／L3 分级', shellInput,
+        input => runShell(input, shellRoot, this.snapshots.home, files, signal),
+        input => {
+          const assessment = assessShellCommand(input.command, shellRoot, this.snapshots.home);
+          const outsideWorkspace = assessment.outsideWorkspace || (!root && assessment.guardrail !== 'hard_deny');
+          return { ...assessment, outsideWorkspace, commandOrPath: input.command };
+        }),
     } : {};
     if (root && files && session.workspaceKind === 'coding' && enabledPlugins.has('coding-essentials') &&
         this.store.getWorkspaceProjectActions(session.workspaceId).updatedAt) {
       tools.run_project_action = tool({
         description: '运行本机配置中的 Maven 编译或指定测试类验证预设。已信任项目的每次执行均须获得用户批准。',
         inputSchema: projectActionInputSchema,
-        execute: ({ actionId }, { toolCallId }) => {
-          const pending = this.runProjectAction(turn, root, actionId, toolCallId);
-          turn.projectActions.add(pending);
-          return pending.finally(() => turn.projectActions.delete(pending));
-        },
+        execute: ({ actionId }, { toolCallId }) => trackTool(toolCallId,
+          () => this.runProjectAction(turn, root, actionId, toolCallId), true),
       });
     }
     const scope = { sessionId: session.id, turnId };
@@ -576,7 +726,7 @@ export class AgentLoop {
     }
     tools.spawn_subagent = define('spawn_subagent', '并行委派独立的只读调研或复核任务', subagentInput, async input => {
       const task = runSubagent(model, input, {
-        ...scope, root, protectedHome: this.snapshots.home, files, officeEnabled,
+        ...scope, root, protectedHome: this.snapshots.home, files: root ? files?.forWorkspace() : undefined, officeEnabled,
         signal: AbortSignal.any([signal, turn.subagentController.signal]),
         started: event => {
           this.store.append(session.id, 'tool', 'subagent_started', event);
@@ -594,15 +744,34 @@ export class AgentLoop {
         turn.subagents.delete(task);
       }
     }, readOnlyRisk);
-    for (const remote of await this.mcp?.tools(turn.signal) ?? []) {
-      tools[remote.name] = define(remote.name, remote.description, jsonSchema<Record<string, unknown>>(remote.inputSchema),
-        remote.execute, () => ({ riskLevel: remote.riskLevel, commandOrPath: remote.target }), remote.redact);
+    const mcp = this.mcp;
+    if (mcp) {
+      tools.mcp_list = define('mcp_list', '查看 CreaOne 当前已配置的 MCP 服务列表与脱敏元信息', emptyBodySchema,
+        () => ({ servers: mcp.listPublicServers() }), () => ({ riskLevel: 'L1', commandOrPath: 'MCP 服务列表' }));
+      tools.mcp_upsert = define('mcp_upsert', '新增或更新 CreaOne 的 MCP 服务配置并测试连接（须用户逐次确认）。' +
+        'stdio 模式的连接字段仅传 command/args/env（勿传 url/headers），streamable-http/sse 模式传 url/headers；env 与 headers 的值须为字符串。',
+        mcpUpsertSchema,
+        ({ testConnection, ...input }) => mcp.upsertAndMaybeTest(input, testConnection, signal),
+        input => {
+          const { name, transport, command, url } = redactMcpInput(input);
+          return {
+            riskLevel: 'L3', commandOrPath: `${name}（${transport === 'stdio' ? command : url}）`,
+            guardrail: 'force_confirm', allowSession: false,
+            guardrailReason: '新增或更新 MCP 服务可能引入外部进程或网络调用，须逐次审批',
+          };
+        }, redactMcpInput);
+      for (const remote of await mcp.tools(signal)) {
+        tools[remote.name] = define(remote.name, remote.description, jsonSchema<Record<string, unknown>>(remote.inputSchema),
+          remote.execute,
+          input => assessRemoteMcp(remote.rawName ?? remote.name, remote.riskLevel, remote.target, input, shellRoot, this.snapshots.home),
+          remote.redact, remote.serverId);
+      }
     }
     return tools;
   }
 
   private async runProjectAction(turn: Turn, root: string, actionId: ProjectActionId, callId: string) {
-    const { session, turnId, signal } = turn;
+    const { session, turnId, executionSignal: signal } = turn;
     const { id: sessionId, workspaceId } = session;
     const started = Date.now();
     const common = { sessionId, turnId, callId, toolName: 'run_project_action' };

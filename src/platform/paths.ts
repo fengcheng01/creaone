@@ -32,6 +32,20 @@ export function within(root: string, path: string): boolean {
   return suffix !== '..' && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix);
 }
 
+export function hostHomeDirectory(): string {
+  const home = homedir();
+  try {
+    return realpathSync.native(home);
+  } catch {
+    return home;
+  }
+}
+
+export function isSystemOrHomeDirectory(dir: string): boolean {
+  const target = resolve(dir);
+  return !relative(parse(target).root, target) || !relative(homedir(), target) || !relative(hostHomeDirectory(), target);
+}
+
 export function fileInfo(path: string) {
   return lstatSync(path, { throwIfNoEntry: false });
 }
@@ -127,11 +141,11 @@ export function resolveHostPath(root: string | null, input: string, {
   allowMissing = false, allowOutside = false, protectedHome = dataHome(), rejectLinks = false,
 }: { allowMissing?: boolean; allowOutside?: boolean; protectedHome?: string; rejectLinks?: boolean } = {}) {
   const denied = () => new ApiError(40301, '目标路径未授权或受安全护栏保护');
-  if (!root || !input || input.includes('\0')) throw denied();
+  if ((root === null ? !allowOutside : !root) || !input || input.includes('\0')) throw denied();
   const expanded = expandHostPath(input);
-  const target = resolve(root, expanded);
+  const target = resolve(root ?? homedir(), expanded);
   if (hostPathProtection(target, protectedHome)) throw denied();
-  if (!allowOutside || within(root, target)) {
+  if (root && (!allowOutside || within(root, target))) {
     return { target: workspacePath(root, expanded, allowMissing, protectedHome), outsideWorkspace: false };
   }
   // 验证原始路径段，并检查现存目标及上级目录的真实路径。
@@ -143,9 +157,12 @@ export function resolveHostPath(root: string | null, input: string, {
   let info;
   let canonical: string;
   try {
-    canonical = realHostPath(target);
-    if (hostPathProtection(canonical, protectedHome) || (rejectLinks && relative(target, canonical) !== '')) throw denied();
-    if (rejectLinks && fileInfo(target)?.isSymbolicLink()) throw denied();
+    // 系统配置的用户主目录可指向联接点，其下的路径段仍按原有规则拒绝链接。
+    const home = homedir();
+    const absolute = root === null && within(home, target) ? resolve(hostHomeDirectory(), relative(home, target)) : target;
+    canonical = realHostPath(absolute);
+    if (hostPathProtection(canonical, protectedHome) || (rejectLinks && relative(absolute, canonical) !== '')) throw denied();
+    if (rejectLinks && fileInfo(absolute)?.isSymbolicLink()) throw denied();
     info = fileInfo(canonical);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') throw new ApiError(40401, '目标路径的上级目录不存在');
@@ -153,6 +170,6 @@ export function resolveHostPath(root: string | null, input: string, {
   }
   if (!info && !allowMissing) throw new ApiError(40401, '目标文件或目录不存在');
   if (info && (!info.isDirectory() && (!info.isFile() || info.nlink > 1))) throw denied();
-  if (within(root, canonical)) return { target: workspacePath(root, canonical, allowMissing, protectedHome), outsideWorkspace: false };
+  if (root && within(root, canonical)) return { target: workspacePath(root, canonical, allowMissing, protectedHome), outsideWorkspace: false };
   return { target: canonical, outsideWorkspace: true };
 }

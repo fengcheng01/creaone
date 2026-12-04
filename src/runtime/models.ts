@@ -36,6 +36,17 @@ export function resolveContextWindow(modelId: string, explicitWindow?: number) {
       : DEFAULT_CONTEXT_WINDOW);
 }
 
+/** 解析 Anthropic 协议下显式传给 AI SDK 的最大输出 token 上限，避免未知模型回退 4096 截断 */
+export function resolveDefaultMaxOutputTokens({
+  id, provider,
+}: { id: string; provider: Pick<ModelProvider, 'apiType'> }): number | undefined {
+  if (provider.apiType !== 'anthropic') return undefined;
+  const modelId = id.trim();
+  if (/^claude-3-(?:haiku|opus|sonnet)(?:[-@]|$)/iu.test(modelId)) return 4096;
+  if (/^claude-3-5-/iu.test(modelId)) return 8192;
+  return 16384;
+}
+
 function deepseekCache(value: unknown) {
   const usage = (value as { usage?: { prompt_cache_hit_tokens?: unknown } } | null)?.usage;
   const count = usage?.prompt_cache_hit_tokens;
@@ -141,6 +152,10 @@ export class Models {
   contextWindow({ id, provider }: ModelSelection) {
     const key = provider.apiType + ':' + provider.baseUrl.replace(/\/+$/u, '');
     return resolveContextWindow(id, this.contextWindows.get(key)?.get(id));
+  }
+
+  maxOutputTokens(selection: ModelSelection) {
+    return resolveDefaultMaxOutputTokens(selection);
   }
 
   connect({ id, provider }: ModelSelection): LanguageModel {

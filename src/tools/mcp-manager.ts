@@ -6,14 +6,17 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { VERSION } from '../shared/contract.ts';
-import type { HostBridge, McpConnection, McpServer, McpToolSummary } from '../shared/contract.ts';
+import type { HostBridge, Input, McpConnection, McpServer, McpToolSummary } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 
 const connectTimeoutMs = 15_000;
 const connectionError = 'MCP 连接或工具列表请求失败，请检查配置和服务状态';
-const credentialFlag = /^--?(?:[\w-]*[-_])?(token|api[-_]?key|secret|password|authorization|client[-_]?secret|header|auth|bearer)(?:=|$)/iu;
+const credentialKey = /(?:^|[-_])(token|api[-_]?key|(?:access|private|client)[-_]?key(?:[-_]id)?|secret|password|passwd|authorization|header|auth|bearer|credentials?|cookie)$/iu;
+const shortHeaderFlag = /^-H(?=$|=|[\w-]+:)/u;
 const inlineCredential = /(?:Authorization:|Bearer[ \t])/iu;
+const queryUrl = /https?:\/\/[^\s"'<>?]*\?[^\s"'<>]+/giu;
+const masked = '••••••••';
 
 function waitWithSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -22,24 +25,40 @@ function waitWithSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+function credentialArgument(arg: string) {
+  const short = shortHeaderFlag.exec(arg);
+  if (short) return { key: 'header', rest: arg.slice(short[0].length) };
+  for (const match of arg.matchAll(/(?:^|[\s"'])--?([\w-]+)(?=$|[=\s"'])/gu)) {
+    const key = credentialKey.exec(match[1].replace(/([a-z0-9])([A-Z])/gu, '$1-$2'))?.[1].toLowerCase();
+    if (key) return { key, rest: arg.slice(match.index + match[0].length) };
+  }
+}
+
 function redactArgs(args: McpConnection['args']) {
-  return args?.some(arg => credentialFlag.test(arg) || inlineCredential.test(arg)) ? undefined : args;
+  return args?.some(arg => credentialArgument(arg) || inlineCredential.test(arg) || arg.match(queryUrl)) ? undefined : args;
 }
 
 function redactor({ args = [], env, headers, url }: McpConnection) {
   const secrets = [...Object.values(env ?? {}), ...Object.values(headers ?? {})];
   for (let i = 0; i < args.length; i++) {
-    const flag = credentialFlag.exec(args[i])?.[1];
-    if (!flag) continue;
-    const separator = args[i].indexOf('=');
-    const value = separator < 0 ? args[i + 1] ?? '' : args[i].slice(separator + 1);
+    const arg = args[i];
+    for (const [url] of arg.matchAll(queryUrl)) {
+      const target = URL.parse(url);
+      if (target) secrets.push(target.username, target.password, ...target.searchParams.values());
+    }
+    const credential = credentialArgument(arg);
+    if (!credential) continue;
+    const value = credential.rest ? credential.rest.trimStart().replace(/^=/u, '') : args[i + 1] ?? '';
     secrets.push(value);
-    if (flag.toLowerCase() === 'header') {
+    if (credential.key === 'header') {
       const headerValue = /^[\w-]+[ \t]*:[ \t]*(.+)$/u.exec(value.trim())?.[1];
       if (headerValue) secrets.push(headerValue);
     }
   }
-  if (url) secrets.push(...new URL(url).searchParams.values());
+  if (url) {
+    const target = new URL(url);
+    secrets.push(target.username, target.password, ...target.searchParams.values());
+  }
   for (const secret of [...secrets, ...args.filter(arg => inlineCredential.test(arg))]) {
     const authorization = /Authorization:[ \t]*([^\r\n]+)/iu.exec(secret)?.[1].trim();
     if (authorization) secrets.push(authorization);
@@ -48,7 +67,7 @@ function redactor({ args = [], env, headers, url }: McpConnection) {
     for (const [, bearerToken] of secret.matchAll(/Bearer[ \t]+([A-Z\d._~+/-]+=*)/giu)) secrets.push(bearerToken);
   }
   const values = [...new Set(secrets.filter(Boolean))].sort((a, b) => b.length - a.length);
-  const text = (value: string) => values.reduce((result, secret) => result.replaceAll(secret, '••••••••'), value);
+  const text = (value: string) => values.reduce((result, secret) => result.replaceAll(secret, masked), value);
   function scrub<T>(value: T): T {
     if (typeof value === 'string') return text(value) as T;
     if (Array.isArray(value)) return value.map(item => scrub(item)) as T;
@@ -58,6 +77,24 @@ function redactor({ args = [], env, headers, url }: McpConnection) {
     return value;
   }
   return scrub;
+}
+
+function publicUrl(url: string | undefined) {
+  if (url === undefined) return undefined;
+  const target = new URL(url);
+  target.username = '';
+  target.password = '';
+  target.search = '';
+  target.hash = '';
+  return target.href;
+}
+
+export function redactMcpInput<T extends Input<'mcp'>>(input: T): T {
+  const hideValues = (entries?: Record<string, string>) =>
+    entries && Object.fromEntries(Object.keys(entries).map(key => [key, masked]));
+  const redact = redactor(input);
+  return { ...input, name: redact(input.name), command: redact(input.command), args: redact(redactArgs(input.args)),
+    env: redact(hideValues(input.env)), headers: redact(hideValues(input.headers)), url: redact(publicUrl(input.url)) };
 }
 
 type Transport = StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport;
@@ -112,30 +149,73 @@ export class McpManager {
   publicServer({ connectionCipher, ...server }: McpServer) {
     try {
       const connection = this.store.mcpConnection({ ...server, connectionCipher }, this.host);
-      const redact = redactor(connection);
       const { command, args, url } = connection;
-      const visibleUrl = url ? new URL(url) : undefined;
-      if (visibleUrl) visibleUrl.search = '';
-      return { ...server, command: redact(command), args: redact(redactArgs(args)), url: redact(visibleUrl?.href) };
+      const redact = redactor(connection);
+      return { ...server, name: redact(server.name), lastError: redact(server.lastError),
+        tools: server.tools.map(({ name, description }) => ({ name: redact(name), description: redact(description) })),
+        command: redact(command), args: redact(redactArgs(args)), url: redact(publicUrl(url)) };
     } catch {
       return server;
     }
   }
 
-  async connectAndListTools(server: McpServer) {
+  listPublicServers() {
+    return this.store.mcpServers().map(server => this.publicServer(server));
+  }
+
+  async upsertAndMaybeTest(input: Input<'mcp'>, testConnection = true, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const saved = this.store.saveMcpServer(input, this.host);
+    await this.disconnect(saved.id);
+    signal?.throwIfAborted();
+    const tested = testConnection && saved.enabled;
+    let server = saved;
+    let testOk: boolean | null = null;
+    let tools: McpToolSummary[] = [];
+    let testError: string | null = null;
+    if (tested) {
+      try {
+        const current = this.store.mcpServer(saved.id);
+        if (!current.enabled || current.connectionCipher !== saved.connectionCipher) {
+          throw new ApiError(40901, 'MCP 服务配置已变更，请重新发起连接测试');
+        }
+        ({ ok: testOk, tools, error: testError } = await this.connectAndListTools(saved, signal));
+        const refreshed = this.store.mcpServers().find(item => item.id === saved.id);
+        if (refreshed?.connectionCipher === saved.connectionCipher && refreshed?.enabled === saved.enabled) server = refreshed;
+      } catch (error) {
+        signal?.throwIfAborted();
+        testOk = false;
+        testError = error instanceof ApiError ? error.message : connectionError;
+      }
+    }
+    return { server: this.publicServer(server), tested, testOk, tools, testError };
+  }
+
+  async connectAndListTools(server: McpServer, signal?: AbortSignal) {
     try {
+      signal?.throwIfAborted();
+      const existing = this.connections.has(server.id);
       const entry = this.connection(server);
+      let abortCleanup: Promise<void> | undefined;
+      const abortListener = signal && !existing ? addAbortListener(signal, () => {
+        if (this.connections.get(server.id) === entry) abortCleanup = this.disconnect(server.id);
+      }) : undefined;
       try {
         if (entry.established && !entry.refresh) {
           entry.refresh = this.discover(server.id, entry).finally(() => { entry.refresh = undefined; });
           entry.ready = entry.refresh;
         }
-        const tools = await entry.ready;
+        // 已共享的连接仅取消本次等待，新建连接则随调用中止。
+        const tools = await (signal && existing ? waitWithSignal(entry.ready, signal) : entry.ready);
+        signal?.throwIfAborted();
         return { ok: true, tools: tools.map(tool => tool.summary), error: null };
       } finally {
+        abortListener?.[Symbol.dispose]();
+        if (abortCleanup) await abortCleanup;
         if (!server.enabled && this.connections.get(server.id) === entry) await this.disconnect(server.id);
       }
     } catch (error) {
+      signal?.throwIfAborted();
       return { ok: false, tools: [], error: error instanceof ApiError ? error.message : connectionError };
     }
   }
@@ -148,6 +228,7 @@ export class McpManager {
         if (this.connections.get(server.id) !== entry) return [];
         return remote.map(({ name, inputSchema, summary }) => ({
           name: alias(server.id, name, summary.name), description: summary.description, inputSchema,
+          serverId: server.id, rawName: name,
           riskLevel: server.riskLevel, target: `${entry.redact(server.name)} / ${summary.name}`, redact: entry.redact,
           execute: (args: Record<string, unknown>) => {
             if (this.connections.get(server.id) !== entry) throw new ApiError(40901, 'MCP 连接已变更，请重新发起请求');
