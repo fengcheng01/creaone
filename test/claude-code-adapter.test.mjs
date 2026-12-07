@@ -1,0 +1,171 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { resolveCliExecutable, runProcess } from '../src/platform/process.ts';
+import { buildClaudeSdkOptions, ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
+
+test('Claude 仅给 Master 注入编排 MCP 并放行已配置服务的工具', async () => {
+  const mcpServers = { 'creaone-orchestrator': { type: 'http', url: 'http://127.0.0.1:1/mcp', headers: { Authorization: 'Bearer fixture' } } };
+  let master = true;
+  const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
+    assert.deepEqual(options.mcpServers, master ? mcpServers : undefined);
+    assert.equal(await options.approve('mcp__creaone-orchestrator__list_agents', {}, 'api'), master);
+    if (!master) {
+      assert.equal(await options.approve('Write', { file_path: 'file' }, 'write'), false);
+      assert.equal(await options.approve('Task', {}, 'nested'), false);
+    }
+    yield { type: 'result', subtype: 'success' };
+  });
+  const request = { executablePath: process.execPath, signal: new AbortController().signal, input: { content: '测试' }, cwd: process.cwd(), mcpServers };
+  const callbacks = { bind: () => {}, emit: () => {}, approve: () => assert.fail('该审批应在适配器处理') };
+  await adapter.run({ ...request, depth: 0 }, callbacks);
+  master = false;
+  await adapter.run({ ...request, depth: 1, worker: { mode: 'read_only', hasWorkspace: true } }, callbacks);
+});
+
+test('Claude 续接流归一化并把工具审批交给调用者', async () => {
+  const events = [];
+  const ids = [];
+  const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
+    assert.equal(options.resume, 'previous');
+    assert.equal(options.includePartialMessages, true);
+    assert.match(options.prompt, /^交接/u);
+    assert.equal(await options.approve('Bash', { command: 'echo ok' }, 'use-1'), false);
+    yield { type: 'system', session_id: 'previous' };
+    yield { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '答复' } } };
+    yield { type: 'assistant', message: { content: [{ type: 'text', text: '答复' }, { type: 'tool_use', id: 'use-1', name: 'Bash', input: {} }] } };
+    yield { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'use-1', is_error: true, content: '已拒绝' }] } };
+    yield { type: 'result', subtype: 'success' };
+  });
+  await adapter.run({
+    executablePath: process.execPath, signal: new AbortController().signal, externalSessionId: 'previous',
+    input: { content: '问题' }, handoffPrefix: '交接', cwd: process.cwd(),
+  }, {
+    bind: id => ids.push(id), emit: (type, data) => events.push([type, data]),
+    approve: input => { assert.equal(input.callId, 'use-1'); return false; },
+  });
+  assert.deepEqual(ids, ['previous']);
+  assert.deepEqual(events.map(([type]) => type), ['text_delta', 'tool_call', 'tool_result']);
+  assert.equal(events.at(-1)[1].ok, false);
+});
+
+test('Claude 终端审批同时保留原始命令和越界提示', async () => {
+  const cwd = process.cwd();
+  const blockedPath = join(cwd, '..', 'outside.txt');
+  const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
+    assert.equal(await options.approve('Bash', { command: 'cat ../outside.txt' }, 'shell', undefined, blockedPath), false);
+    yield { type: 'result', subtype: 'success' };
+  });
+  await adapter.run({
+    executablePath: process.execPath, cwd, depth: 1, worker: { mode: 'workspace_write', hasWorkspace: true },
+    signal: new AbortController().signal, input: { content: '读取文件' },
+  }, {
+    bind: () => {}, emit: () => {},
+    approve: request => {
+      assert.equal(request.commandOrPath, 'cat ../outside.txt');
+      assert.equal(request.outsideWorkspace, true);
+      assert.equal(request.blockedPath, blockedPath);
+      return false;
+    },
+  });
+});
+
+test('Windows 批处理入口可从带空格的路径启动', { skip: process.platform !== 'win32', timeout: 30000 }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone batch '));
+  try {
+    const shim = join(directory, 'fake.cmd');
+    writeFileSync(shim, '@echo off\r\necho [%~1]\r\n');
+    assert.equal(resolveCliExecutable('fake', shim), realpathSync.native(shim));
+    // cmd 的当前代码页由 Windows 用户设置决定，使用 ASCII 校验参数分组。
+    const quoted = await runProcess(shim, ['version value'], directory, new AbortController().signal, 10000);
+    assert.equal(quoted.exitCode, 0);
+    assert.equal(quoted.stdout.trim(), '[version value]');
+    await assert.rejects(runProcess(shim, ['"bad argument"'], directory, new AbortController().signal, 10000), /批处理入口参数/u);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('Claude 保留用户 settings.json 配置与认证探测，且 default 不覆盖自定义模型', async t => {
+  // 1. SDK 选项必须包含 'user' 设置源以读取 ~/.claude/settings.json 的自定义模型与鉴权配置
+  const sdkOpts = buildClaudeSdkOptions('claude', new AbortController(), new Set());
+  assert.deepEqual(sdkOpts.settingSources, ['user']);
+
+  // 2. modelId 为 'default' 时不向 runner 传 model，具体模型 ID 时原样透传
+  const passedModels = [];
+  const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
+    passedModels.push(options.model);
+    yield { type: 'result', subtype: 'success' };
+  });
+  const baseReq = { executablePath: process.execPath, signal: new AbortController().signal, input: { content: 'hi' }, cwd: process.cwd() };
+  const noop = { bind: () => {}, emit: () => {}, approve: () => true };
+  await adapter.run({ ...baseReq, modelId: 'default' }, noop);
+  await adapter.run({ ...baseReq, modelId: 'claude-sonnet-4-5' }, noop);
+  assert.deepEqual(passedModels, [undefined, 'claude-sonnet-4-5']);
+
+  // 3. 当用户仅通过 ~/.claude/settings.json 的 env 注入 token 时，probe 识别为已认证且不泄露密钥
+  const claudeDir = mkdtempSync(join(tmpdir(), 'creaone-claude-settings-'));
+  const prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  const prevKeys = [process.env.ANTHROPIC_API_KEY, process.env.ANTHROPIC_AUTH_TOKEN, process.env.CLAUDE_CODE_OAUTH_TOKEN];
+  delete process.env.ANTHROPIC_API_KEY;
+  delete process.env.ANTHROPIC_AUTH_TOKEN;
+  delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+  process.env.CLAUDE_CONFIG_DIR = claudeDir;
+  t.after(() => {
+    if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+    if (prevKeys[0] !== undefined) process.env.ANTHROPIC_API_KEY = prevKeys[0];
+    if (prevKeys[1] !== undefined) process.env.ANTHROPIC_AUTH_TOKEN = prevKeys[1];
+    if (prevKeys[2] !== undefined) process.env.CLAUDE_CODE_OAUTH_TOKEN = prevKeys[2];
+    rmSync(claudeDir, { recursive: true, force: true });
+  });
+  const fakeToken = 'sk-ant-fixture-secret-token';
+  writeFileSync(join(claudeDir, 'settings.json'), JSON.stringify({
+    env: { ANTHROPIC_BASE_URL: 'https://example.invalid', ANTHROPIC_AUTH_TOKEN: fakeToken, ANTHROPIC_MODEL: 'custom-model' },
+  }));
+  const info = await adapter.probe({ executablePath: 'missing-claude-for-probe-test' }, new AbortController().signal);
+  assert.equal(info.authenticated, true);
+  assert.equal(JSON.stringify(info).includes(fakeToken), false);
+});
+
+test('Claude 流式思考与正文紧跟 assistant 帧时不重复输出，且只读/命令审批分级正确', async () => {
+  const events = [];
+  const approvalRequests = [];
+  const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
+    assert.equal(await options.approve('Read', { file_path: 'src/a.ts' }, 'read-1'), true);
+    assert.equal(await options.approve('Grep', { path: 'src' }, 'grep-1'), true);
+    assert.equal(await options.approve('Bash', { command: 'grep -rn foo src | head -10' }, 'bash-1'), true);
+    // 消息 1：流式先发 thinking(index=0) + text(index=1)，随后分别下发 assistant 汇总帧与 tool_use
+    yield { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-1' } } };
+    yield { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '先思考' } } };
+    yield { type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: '第一段' } } };
+    yield { type: 'assistant', message: { id: 'msg-1', content: [{ type: 'thinking', thinking: '先思考' }] } };
+    yield { type: 'assistant', message: { id: 'msg-1', content: [{ type: 'text', text: '第一段' }] } };
+    yield { type: 'assistant', message: { id: 'msg-1', content: [{ type: 'tool_use', id: 'read-1', name: 'Read', input: { file_path: 'src/a.ts' } }] } };
+    yield { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'read-1', is_error: false, content: 'ok' }] } };
+    // 消息 2：新消息流式输出后跟 assistant 帧，再跟一个未走流式的纯文本消息 3 应兜底输出
+    yield { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-2' } } };
+    yield { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '第二段' } } };
+    yield { type: 'assistant', message: { id: 'msg-2', content: [{ type: 'text', text: '第二段' }] } };
+    yield { type: 'assistant', message: { id: 'msg-3', content: [{ type: 'text', text: '第三段' }] } };
+    yield { type: 'result', subtype: 'success' };
+  });
+  await adapter.run({
+    executablePath: process.execPath, signal: new AbortController().signal,
+    input: { content: '测试流式去重' }, cwd: process.cwd(),
+  }, {
+    bind: () => {},
+    emit: (type, data) => events.push([type, data]),
+    approve: request => { approvalRequests.push(request); return true; },
+  });
+  const text = events.filter(([type]) => type === 'text_delta').map(([, data]) => data.delta).join('');
+  const reasoning = events.filter(([type]) => type === 'reasoning_delta').map(([, data]) => data.delta).join('');
+  assert.equal(text, '第一段第二段第三段');
+  assert.equal(reasoning, '先思考');
+  assert.equal(approvalRequests[0].riskLevel, 'L1');
+  assert.equal(approvalRequests[1].riskLevel, 'L1');
+  assert.equal(approvalRequests[2].toolName, 'run_shell');
+  assert.equal(approvalRequests[2].allowSession, true);
+});

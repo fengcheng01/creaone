@@ -1,0 +1,225 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createKeychain } from '../electron/keychain.ts';
+import { stream } from '../scripts/verify-smoke.mjs';
+import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
+import { startRuntime } from '../src/runtime/server.ts';
+import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+import { Store } from '../src/storage/db.ts';
+import { detectGitRepo } from '../src/storage/git-checkpoints.ts';
+import { GitWorktrees } from '../src/storage/git-worktrees.ts';
+import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
+
+test('同一会话最多并行四个 Worker，级联中止覆盖运行中和排队任务', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-task-queue-'));
+  const store = new Store(home);
+  let running = 0;
+  let ended = 0;
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    registry: { get: () => ({ async run({ signal, depth, mcpServers }) {
+      assert.equal(depth, 1);
+      assert.equal(mcpServers, undefined);
+      running++;
+      const stopped = Promise.withResolvers();
+      signal.addEventListener('abort', stopped.resolve, { once: true });
+      await stopped.promise;
+      ended++;
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const otherId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const input = { workerHarness: 'creaone-native', role: '调研', taskPrompt: '查看任务' };
+  assert.throws(() => engine.dispatchTask({ ...context, depth: 1 }, input), { code: 40301 });
+  const tasks = Array.from({ length: 5 }, () => engine.dispatchTask(context, input));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(running, 4);
+  assert.equal(engine.getTaskOutput(context, tasks[4].id).status, 'queued');
+  assert.throws(() => engine.getTaskOutput({ ...context, sessionId: otherId }, tasks[0].id), { code: 40401 });
+  await engine.abortSessionTasks(sessionId);
+  assert.equal(ended, 4);
+  assert.deepEqual(store.agentTasks(sessionId).map(task => task.status), Array(5).fill('cancelled'));
+});
+
+test('原工作区丢失时丢弃与异常恢复清理工作树并重置任务记录', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-task-recovery-'));
+  const store = new Store(home);
+  const engine = new OrchestratorEngine({ store, home, publish: () => {} });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const root = join(home, 'repo');
+  const common = join(home, 'git-data');
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q', '--separate-git-dir', common]);
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
+  const sessionId = store.createSession({ workspaceId: workspace.id }).id;
+  const trees = new GitWorktrees(home);
+  const tasks = [];
+  for (const [id, status] of [['discarded1', 'completed'], ['recovery1', 'running']]) {
+    store.createAgentTask({ id, sessionId, parentTurnId: 'turn', masterHarness: 'codex',
+      workerHarness: 'codex', role: '测试', taskPrompt: '测试', mode: 'workspace_write', modelId: '' });
+    const tree = await trees.createWorktree(detectGitRepo(root), sessionId, id);
+    store.updateAgentTask(id, { ...tree, status });
+    tasks.push(tree);
+  }
+  renameSync(root, join(home, 'removed'));
+  const discarded = await engine.discardTask(sessionId, 'discarded1');
+  assert.equal(discarded.task.worktreePath, null);
+  assert.deepEqual(await engine.discardTask(sessionId, 'discarded1'), discarded);
+  await engine.recoverInterruptedTasks();
+  for (const [id, status] of [['discarded1', 'discarded'], ['recovery1', 'cancelled']]) {
+    const { worktreePath, worktreeBranch, baseTree, status: actual } = store.agentTask(id);
+    assert.deepEqual({ worktreePath, worktreeBranch, baseTree, status: actual },
+      { worktreePath: null, worktreeBranch: null, baseTree: null, status });
+  }
+  assert.equal(tasks.some(tree => existsSync(tree.worktreePath)), false);
+  assert.equal(execFileSync('git', ['--git-dir', common, 'branch', '--list', 'creaone/wt/*'], { encoding: 'utf8' }).trim(), '');
+});
+
+test('内置 Master 和 Worker 用真实模型工具链完成隔离写入，Worker 无派单工具', { timeout: 60000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-native-worker-'));
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  writeFileSync(join(root, 'note.txt'), '基线');
+  const fake = await startFakeModel({ respond({ task, toolCount, write, body }) {
+    if (task === '隔离修改') {
+      if (!toolCount) writeToolCalls(write, ['write_file', { path: 'note.txt', content: '内置 Worker 改动' }]);
+      else write({ content: '工作树修改已完成' }, 'stop');
+    } else if (!toolCount) {
+      writeToolCalls(write, ['orchestrator_dispatch_task', {
+        workerHarness: 'creaone-native', role: '编辑', taskPrompt: '隔离修改', mode: 'workspace_write',
+      }]);
+    } else if (toolCount === 1) {
+      const output = JSON.parse(body.messages.find(message => message.role === 'tool').content).output;
+      if (output) writeToolCalls(write, ['orchestrator_wait_tasks', { taskIds: [output.id], timeoutMs: 30000 }]);
+      else write({ content: '派单失败' }, 'stop');
+    } else write({ content: '主轮次已完成' }, 'stop');
+    return true;
+  } });
+  let runtime;
+  t.after(async () => { await runtime?.close(); await fake.close(); rmSync(home, { recursive: true, force: true }); });
+  runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data') });
+  const { baseUrl, token } = runtime.config;
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, { method, headers, body: JSON.stringify(body) })).json();
+  const provider = await api('/models', 'POST', {
+    name: '离线模型', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret', models: ['primary'], isDefault: true,
+  });
+  assert.equal(provider.code, 0);
+  const { data: workspace } = await api('/workspaces', 'POST', { name: '代码', kind: 'coding', rootPath: root });
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id, title: '隔离测试' });
+  const path = '/sessions/' + session.id;
+  const events = stream(await fetch(baseUrl + path + '/stream', { headers, signal: AbortSignal.timeout(50000) }));
+  assert.equal((await api(path + '/messages', 'POST', { content: '发起委派' })).code, 0);
+  const observed = [];
+  for await (const event of events) {
+    observed.push(event.type);
+    if (event.type === 'turn_error') assert.fail(JSON.stringify(event.data));
+    if (event.type === 'turn_completed') break;
+  }
+  assert.ok(observed.includes('worktree_ready') && observed.includes('task_completed'));
+  assert.ok(!observed.includes('approval_required'));
+  const { data: tasks } = await api(path + '/tasks');
+  assert.equal(tasks[0].status, 'completed', tasks[0].errorMessage);
+  assert.equal(tasks[0].files[0].filePath, 'note.txt');
+  assert.equal(readFileSync(join(root, 'note.txt'), 'utf8'), '基线');
+  assert.equal(readFileSync(join(tasks[0].worktreePath, 'note.txt'), 'utf8'), '内置 Worker 改动');
+  const ownTools = fake.contexts[0].tools.map(tool => tool.function.name);
+  const workerTools = fake.contexts.find(body => body.messages[0].content.includes('独立 Worker')).tools.map(tool => tool.function.name);
+  assert.ok(ownTools.includes('spawn_subagent') && ownTools.includes('orchestrator_dispatch_task'));
+  assert.ok(workerTools.includes('office_export_word') && workerTools.includes('write_file'));
+  assert.ok(workerTools.every(name => !name.startsWith('orchestrator_') && name !== 'spawn_subagent'));
+  assert.equal((await api(path + '/tasks/' + tasks[0].id + '/discard', 'POST', {})).data.task.status, 'discarded');
+});
+
+test('外部 Master 派单、等待、采纳及回滚使用真实 HTTP 契约', { timeout: 45000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-orchestrator-'));
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  writeFileSync(join(root, 'note.txt'), '基线');
+  writeFileSync(join(root, '.gitignore'), 'note.txt\n');
+  execFileSync('git', ['-C', root, 'add', '-f', 'note.txt']);
+  let dispatch;
+  let masterFailure;
+  const fake = {
+    id: 'codex', name: 'Codex', capabilities: { canBeMaster: true, canInjectMcp: true },
+    async probe() { return { id: 'codex', available: true }; },
+    async run(request, callbacks) {
+      if (request.depth === 1) {
+        assert.equal(request.mcpServers, undefined);
+        assert.equal(await callbacks.approve({ callId: 'normal', toolName: 'Edit', riskLevel: 'L2',
+          commandOrPath: 'note.txt', writePaths: ['note.txt'] }), true);
+        writeFileSync(join(request.cwd, 'note.txt'), '已修改');
+        callbacks.emit('text_delta', { delta: '工作树任务已完成' });
+        return;
+      }
+      try {
+        callbacks.bind('thread');
+        assert.match(request.systemAppend, /Word\/Excel\/PDF/u);
+        const { url, headers } = request.mcpServers['creaone-orchestrator'];
+        const call = async (name, args) => {
+          const response = await fetch(url, { method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+          });
+          const { result, error } = await response.json();
+          assert.equal(error, undefined);
+          assert.equal(result.isError, undefined, JSON.stringify(result));
+          return result.structuredContent.result;
+        };
+        const task = await call('dispatch_task', { workerHarness: 'codex', role: '编辑', taskPrompt: '修改文件', mode: 'workspace_write' });
+        const [completed] = await call('wait_tasks', { taskIds: [task.id] });
+        assert.equal(completed.status, 'completed', completed.errorMessage);
+        assert.equal(completed.files.length, 1);
+        dispatch = completed;
+      } catch (error) {
+        masterFailure = error;
+        throw error;
+      }
+    },
+  };
+  let runtime;
+  t.after(async () => {
+    await runtime?.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data'), externalHarnesses: [fake] });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+  })).json();
+  await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
+  const { data: workspace } = await api('/workspaces', 'POST', { name: '项目', kind: 'coding', rootPath: root });
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id });
+  const path = '/sessions/' + session.id;
+  assert.equal((await api(path + '/messages', 'POST', { content: '委派编辑', harnessId: 'codex' })).code, 0);
+  let events = [];
+  for (let round = 0; round < 150; round++) {
+    events = (await api(path + '/events')).data;
+    if (events.some(event => ['turn_error', 'turn_completed'].includes(event.type))) break;
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  if (masterFailure) throw masterFailure;
+  assert.ok(dispatch, JSON.stringify(events));
+  assert.deepEqual((await api(path + '/tasks')).data, [dispatch]);
+  assert.equal('baseTree' in dispatch, false);
+  assert.deepEqual(events.filter(event => event.type.startsWith('task_')).map(event => [event.role, event.type]),
+    [['tool', 'task_dispatched'], ['tool', 'task_completed']]);
+  writeFileSync(join(root, 'note.txt'), '主区冲突');
+  assert.equal((await api(path + '/tasks/' + dispatch.id + '/merge', 'POST', {})).code, 40901);
+  const { data: result } = await api(path + '/tasks/' + dispatch.id + '/merge', 'POST', { force: true });
+  assert.deepEqual(result.mergedFiles, ['note.txt']);
+  assert.equal(result.task.status, 'merged');
+  assert.ok(result.checkpointId);
+  assert.equal(readFileSync(join(root, 'note.txt'), 'utf8'), '已修改');
+  assert.equal((await api(path + '/checkpoints/' + result.checkpointId + '/revert', 'POST', {})).code, 0);
+  assert.equal(readFileSync(join(root, 'note.txt'), 'utf8'), '主区冲突');
+});

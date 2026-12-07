@@ -50,6 +50,7 @@ type ExportContext = {
   onSnapshot?: (snapshot: Snapshot) => void;
   beforeSave?: () => void;
   signal?: AbortSignal;
+  worktreeRoot?: string;
 };
 
 function excelCell(value: CellValue): PreviewCell {
@@ -110,9 +111,10 @@ export function isOfficeFile(path: string) {
   return ['.xlsx', '.csv', '.docx', '.pdf'].includes(extname(path).toLowerCase());
 }
 
-export async function readSpreadsheet(root: string | null, protectedHome: string, input: z.infer<typeof officeInputs.office_read_spreadsheet>) {
+export async function readSpreadsheet(root: string | null, protectedHome: string,
+  input: z.infer<typeof officeInputs.office_read_spreadsheet>, worktreeRoot?: string) {
   const { path, sheet, maxRows = 50 } = input;
-  const { target: file } = resolveHostPath(root, path, { protectedHome });
+  const { target: file } = resolveHostPath(root, path, { protectedHome, worktreeRoot });
   const extension = extname(file).toLowerCase();
   if (extension !== '.xlsx' && extension !== '.csv') throw new ApiError(40001, '仅支持 .xlsx 和 .csv 表格');
   const state = readFileState(file, maxOfficeBytes);
@@ -149,9 +151,9 @@ export async function readSpreadsheet(root: string | null, protectedHome: string
 }
 
 export async function readDocument(root: string | null, protectedHome: string,
-  { path, maxChars = 24_000 }: z.infer<typeof officeInputs.office_read_document>, signal?: AbortSignal) {
+  { path, maxChars = 24_000 }: z.infer<typeof officeInputs.office_read_document>, signal?: AbortSignal, worktreeRoot?: string) {
   signal?.throwIfAborted();
-  const { target: file } = resolveHostPath(root, path, { protectedHome });
+  const { target: file } = resolveHostPath(root, path, { protectedHome, worktreeRoot });
   const extension = extname(file).toLowerCase();
   if (extension !== '.docx' && extension !== '.pdf') throw new ApiError(40001, '仅支持 .docx 和 .pdf 文档');
   const state = readFileState(file, maxOfficeBytes);
@@ -269,9 +271,9 @@ function saveExport(rootPath: string | null, path: string, bytes: Buffer, contex
   if (bytes.length > maxOfficeBytes) throw new ApiError(40001, '导出文件超过大小限制');
   const { snapshots, sessionId, turnId, onSnapshot } = context;
   if (rootPath) {
-    const filePath = workspacePath(rootPath, path, true, snapshots.home);
-    const snapshot = snapshots.write(sessionId, turnId, rootPath, path, bytes);
-    onSnapshot?.(snapshot);
+    const filePath = resolveHostPath(rootPath, path, { allowMissing: true, protectedHome: snapshots.home, worktreeRoot: context.worktreeRoot }).target;
+    const snapshot = snapshots.write(sessionId, turnId, rootPath, path, bytes, undefined, false, context.worktreeRoot);
+    if (snapshot.id) onSnapshot?.(snapshot);
     return { filePath, bytes: bytes.length };
   }
   const folder = workspacePath(snapshots.home, join('exports', sessionId), true);
@@ -302,17 +304,17 @@ export async function exportWordToWorkspace(rootPath: string | null, payload: In
   return saveExport(rootPath, name, bytes, context);
 }
 
-function officePath(root: string, input: string, extension: string, home: string) {
+function officePath(root: string, input: string, extension: string, context: ExportContext) {
   if (extname(input).toLowerCase() !== extension) throw new ApiError(40001, '导出路径必须以 ' + extension + ' 结尾');
-  return workspacePath(root, input, true, home);
+  return resolveHostPath(root, input, { allowMissing: true, protectedHome: context.snapshots.home, worktreeRoot: context.worktreeRoot }).target;
 }
 
 export async function exportSpreadsheet(root: string, input: z.infer<typeof officeInputs.office_export_spreadsheet>, context: ExportContext) {
-  const file = officePath(root, input.path, '.xlsx', context.snapshots.home);
+  const file = officePath(root, input.path, '.xlsx', context);
   return saveExport(root, relative(root, file), await makeExcel(input.sheets), context);
 }
 
 export async function exportWord(root: string, input: z.infer<typeof officeInputs.office_export_word>, context: ExportContext) {
-  const file = officePath(root, input.path, '.docx', context.snapshots.home);
+  const file = officePath(root, input.path, '.docx', context);
   return saveExport(root, relative(root, file), await makeWord(input.title, input.sections), context);
 }

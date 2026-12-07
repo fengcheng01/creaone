@@ -5,6 +5,7 @@
 
 import type {
   FileSnapshot,
+  GitCheckpoint,
   ProjectActionResult,
   ProjectActionStatus,
   SessionEventRecord
@@ -110,16 +111,25 @@ function formatActionMeta(action: ProjectActionResult): string {
 }
 
 /**
- * 根据按 seq 排序的会话事件流与快照列表，推导右侧 Diff 区交付验证卡状态。
+ * 根据按 seq 排序的会话事件流、快照列表与 Git Checkpoint 列表，推导右侧 Diff 区交付验证卡状态。
  */
 export function deriveDeliveryCardState(
   events: SessionEventRecord[],
-  snapshots: FileSnapshot[]
+  snapshots: FileSnapshot[],
+  checkpoints: GitCheckpoint[] = []
 ): DeliveryCardState {
   const sorted = [...events].sort((a, b) => a.seq - b.seq);
-  const snapshotFiles = Array.from(
-    new Set(snapshots.filter((s) => !s.reverted && s.filePath).map((s) => s.filePath))
-  );
+  const activeFileSet = new Set<string>();
+  for (const s of snapshots) {
+    if (!s.reverted && s.filePath) activeFileSet.add(s.filePath);
+  }
+  for (const cp of checkpoints) {
+    if (cp.reverted) continue;
+    for (const f of cp.files ?? []) {
+      if (!f.reverted && f.filePath) activeFileSet.add(f.filePath);
+    }
+  }
+  const snapshotFiles = Array.from(activeFileSet);
 
   let lastEditSeq = 0;
   let lastVerifySeq = 0;
@@ -137,6 +147,21 @@ export function deriveDeliveryCardState(
           : null;
       if (snapObj && typeof snapObj.filePath === "string" && snapObj.filePath) {
         fallbackEventFiles.add(snapObj.filePath);
+      }
+      continue;
+    }
+    if (ev.type === "checkpoint_created") {
+      if (ev.seq > lastEditSeq) lastEditSeq = ev.seq;
+      const cpObj =
+        p.checkpoint && typeof p.checkpoint === "object"
+          ? (p.checkpoint as Record<string, unknown>)
+          : null;
+      const files = Array.isArray(cpObj?.files) ? cpObj.files : [];
+      for (const f of files) {
+        if (f && typeof f === "object" && typeof (f as Record<string, unknown>).filePath === "string") {
+          const fp = String((f as Record<string, unknown>).filePath);
+          if (fp) fallbackEventFiles.add(fp);
+        }
       }
       continue;
     }
@@ -172,7 +197,8 @@ export function deriveDeliveryCardState(
     }
   }
 
-  const changedFiles = snapshots.length > 0 ? snapshotFiles : Array.from(fallbackEventFiles);
+  const hasAnyDiffRecord = snapshots.length > 0 || checkpoints.length > 0;
+  const changedFiles = hasAnyDiffRecord ? snapshotFiles : Array.from(fallbackEventFiles);
 
   // 无未撤销文件变更且无验证动作
   if (changedFiles.length === 0 && !latestAction) {
@@ -208,8 +234,8 @@ export function deriveDeliveryCardState(
     };
   }
 
-  // 验证完成后又发生了新的代码编辑，或已产生的快照被全部撤销，旧验证结果失效
-  const allSnapshotsReverted = snapshots.length > 0 && changedFiles.length === 0;
+  // 验证完成后又发生了新的代码编辑，或已产生的快照/Checkpoint被全部撤销，旧验证结果失效
+  const allSnapshotsReverted = hasAnyDiffRecord && changedFiles.length === 0;
   if (lastEditSeq > lastVerifySeq || allSnapshotsReverted) {
     const refAction = previousPassedAction ?? latestAction;
     const previousDetail = formatActionMeta(refAction);

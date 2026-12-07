@@ -1,0 +1,783 @@
+/**
+ * 多 Agent Harness 元数据解析、切换交接文案、以及时间线事件投影纯逻辑工具
+ * 供前端组件与 Node 单元测试共用（无 DOM / React 运行时依赖）
+ */
+
+import type {
+  AcpHarnessPreset,
+  ChatEntry,
+  HandoffMode,
+  HarnessId,
+  HarnessInfo,
+  SessionEventRecord,
+  SessionStats,
+  SceneType,
+  WorkspaceKind
+} from "../types/contract.ts";
+
+/** 内置兜底引擎清单（尚未拉取服务端探测或离线时使用） */
+export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
+  {
+    id: "creaone-native",
+    name: "CreaOne 内置",
+    kind: "builtin",
+    available: true,
+    authenticated: true,
+    version: "builtin",
+    executablePath: null,
+    configuredPath: "",
+    defaultModel: "",
+    reason: null,
+    models: [],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: true,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: true
+    },
+    checkedAt: ""
+  },
+  {
+    id: "claude-code",
+    name: "Claude Code",
+    kind: "builtin",
+    available: false,
+    authenticated: false,
+    version: null,
+    executablePath: null,
+    configuredPath: "",
+    defaultModel: "",
+    reason: "正在检测本机 Claude Code CLI 状态…",
+    models: [],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: true,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: false
+    },
+    checkedAt: ""
+  },
+  {
+    id: "codex",
+    name: "Codex",
+    kind: "builtin",
+    available: false,
+    authenticated: false,
+    version: null,
+    executablePath: null,
+    configuredPath: "",
+    defaultModel: "",
+    reason: "正在检测本机 Codex CLI 状态…",
+    models: [],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: true,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: false
+    },
+    checkedAt: ""
+  },
+  {
+    id: "deepseek-harness",
+    name: "DeepSeek Harness",
+    kind: "acp",
+    command: "dsh",
+    args: ["--profile", "acp"],
+    available: false,
+    authenticated: false,
+    version: null,
+    executablePath: null,
+    configuredPath: "",
+    defaultModel: "",
+    reason: "正在检测本机 DeepSeek Harness CLI 状态…",
+    models: [],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: true,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: false
+    },
+    checkedAt: ""
+  },
+  {
+    id: "opencode",
+    name: "OpenCode",
+    kind: "acp",
+    command: "opencode",
+    args: ["acp"],
+    available: false,
+    authenticated: false,
+    version: null,
+    executablePath: null,
+    configuredPath: "",
+    defaultModel: "",
+    reason: "正在检测本机 OpenCode CLI 状态…",
+    models: [],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: true,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: false
+    },
+    checkedAt: ""
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity",
+    kind: "acp",
+    command: "agy",
+    args: ["acp"],
+    available: false,
+    authenticated: false,
+    version: null,
+    executablePath: null,
+    configuredPath: "",
+    defaultModel: "",
+    reason: "正在检测本机 Antigravity CLI 状态…",
+    models: [],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: false,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: false
+    },
+    checkedAt: ""
+  }
+];
+
+export interface HarnessDisplayMeta {
+  id: HarnessId;
+  name: string;
+  shortLabel: string;
+  badgeTone: "native" | "claude" | "codex" | "acp" | "custom";
+  available: boolean;
+  authenticated: boolean;
+  reason: string | null;
+}
+
+/** 内置兜底 ACP 预设清单（离线或首次打开设置页未拉取到服务端清单时使用） */
+export const DEFAULT_ACP_PRESETS: AcpHarnessPreset[] = [
+  {
+    id: "deepseek-harness",
+    name: "DeepSeek Harness (ACP)",
+    description: "DeepSeek 官方编码 Agent Harness（dsh --profile acp）",
+    command: "dsh",
+    args: ["--profile", "acp"],
+    defaultModel: ""
+  },
+  {
+    id: "opencode",
+    name: "OpenCode (ACP)",
+    description: "OpenCode 终端编程 Agent（opencode acp）",
+    command: "opencode",
+    args: ["acp"],
+    defaultModel: ""
+  },
+  {
+    id: "antigravity",
+    name: "Antigravity (ACP)",
+    description: "Google Antigravity CLI（agy acp）",
+    command: "agy",
+    args: ["acp"],
+    defaultModel: ""
+  },
+  {
+    id: "gemini-cli",
+    name: "Gemini CLI (ACP)",
+    description: "Google Gemini CLI（通过 ACP 协议接入）",
+    command: "gemini",
+    args: ["--experimental-acp"],
+    defaultModel: ""
+  },
+  {
+    id: "custom",
+    name: "自定义本地 ACP Agent",
+    description: "任意兼容 Agent Client Protocol (JSON-RPC 2.0 over stdio) 的本地命令行 Agent",
+    command: "",
+    args: [],
+    defaultModel: ""
+  }
+];
+
+/** 将 acp-* 引擎 ID 格式化为可读回退名称（当引擎不在列表中或已被删除时使用） */
+function formatAcpFallbackDisplayName(id: string): string {
+  const slug = id.replace(/^acp-/i, "").trim();
+  if (!slug) return "ACP Agent";
+  const words = slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (lower === "cli" || lower === "acp" || lower === "ai" || lower === "mcp") {
+        return lower.toUpperCase();
+      }
+      return lower.charAt(0).toUpperCase() + lower.slice(1);
+    });
+  return words.length > 0 ? words.join(" ") : id;
+}
+
+/** 规范化引擎 ID，缺失时安全回退为 creaone-native */
+export function normalizeHarnessId(raw?: string | null): HarnessId {
+  const trimmed = (raw ?? "").trim();
+  return trimmed ? (trimmed as HarnessId) : "creaone-native";
+}
+
+/** 解析引擎显示名称、简标与语义色调 */
+export function resolveHarnessDisplayMeta(
+  harnessId?: string | null,
+  harnesses: readonly HarnessInfo[] = DEFAULT_HARNESS_LIST
+): HarnessDisplayMeta {
+  const id = normalizeHarnessId(harnessId);
+  const found = harnesses.find((h) => h.id === id) ?? DEFAULT_HARNESS_LIST.find((h) => h.id === id);
+
+  if (id === "creaone-native") {
+    return {
+      id,
+      name: found?.name || "CreaOne 内置",
+      shortLabel: "CreaOne 内置",
+      badgeTone: "native",
+      available: found ? found.available : true,
+      authenticated: found ? found.authenticated : true,
+      reason: found?.reason ?? null
+    };
+  }
+  if (id === "claude-code") {
+    return {
+      id,
+      name: found?.name || "Claude Code",
+      shortLabel: "Claude Code",
+      badgeTone: "claude",
+      available: found?.available ?? false,
+      authenticated: found?.authenticated ?? false,
+      reason: found?.reason ?? null
+    };
+  }
+  if (id === "codex") {
+    return {
+      id,
+      name: found?.name || "Codex",
+      shortLabel: "Codex",
+      badgeTone: "codex",
+      available: found?.available ?? false,
+      authenticated: found?.authenticated ?? false,
+      reason: found?.reason ?? null
+    };
+  }
+
+  if (id === "deepseek-harness") {
+    return {
+      id,
+      name: found?.name || "DeepSeek Harness",
+      shortLabel: "DeepSeek",
+      badgeTone: "acp",
+      available: found?.available ?? false,
+      authenticated: found?.authenticated ?? false,
+      reason: found?.reason ?? null
+    };
+  }
+  if (id === "opencode") {
+    return {
+      id,
+      name: found?.name || "OpenCode",
+      shortLabel: "OpenCode",
+      badgeTone: "acp",
+      available: found?.available ?? false,
+      authenticated: found?.authenticated ?? false,
+      reason: found?.reason ?? null
+    };
+  }
+  if (id === "antigravity") {
+    return {
+      id,
+      name: found?.name || "Antigravity",
+      shortLabel: "Antigravity",
+      badgeTone: "acp",
+      available: found?.available ?? false,
+      authenticated: found?.authenticated ?? false,
+      reason: found?.reason ?? null
+    };
+  }
+
+  const isAcp = found?.kind === "acp" || id.startsWith("acp-");
+  const resolvedName = found?.name?.trim() || (isAcp ? formatAcpFallbackDisplayName(id) : id);
+  const shortLabel = resolvedName.length > 24 ? `${resolvedName.slice(0, 22)}…` : resolvedName;
+
+  return {
+    id,
+    name: resolvedName,
+    shortLabel,
+    badgeTone: isAcp ? "acp" : "custom",
+    available: found?.available ?? false,
+    authenticated: found?.authenticated ?? false,
+    reason: found?.reason ?? null
+  };
+}
+
+/** 解析切换引擎时的 Handoff 模式中文说明 */
+export function resolveHandoffModeLabel(mode?: HandoffMode | string): {
+  label: string;
+  desc: string;
+} {
+  switch (mode) {
+    case "resume":
+      return { label: "断点续接", desc: "复用该引擎已有会话上下文与提示缓存" };
+    case "delta_handoff":
+      return { label: "增量交接", desc: "仅补充切换期间的新增对话与 Git 状态" };
+    case "full_handoff":
+      return { label: "全量交接", desc: "已注入历史摘要、近期完整对话与 Git 变更清单" };
+    case "none":
+    default:
+      return { label: "全新起步", desc: "当前无历史上下文，直接以目标引擎开启" };
+  }
+}
+
+/** 解析指定外部引擎当前应使用的默认或选定模型 ID */
+export function resolveHarnessEffectiveModel(
+  harness: HarnessInfo | undefined,
+  preferredModelId?: string
+): string {
+  if (!harness) return preferredModelId?.trim() ?? "";
+  const preferred = (preferredModelId ?? "").trim();
+  if (preferred) {
+    if (harness.models.length === 0 || harness.models.some((m) => m.id === preferred)) {
+      return preferred;
+    }
+  }
+  const defaultOpt = harness.models.find((m) => m.isDefault);
+  if (defaultOpt?.id) return defaultOpt.id;
+  if (harness.defaultModel.trim()) return harness.defaultModel.trim();
+  return harness.models[0]?.id ?? "";
+}
+
+/** 判断在当前工作空间下选择外部编码引擎时是否需要展示轻量提示 */
+export function shouldShowPersonalHarnessHint(
+  workspaceKind: WorkspaceKind | undefined,
+  harnessId: HarnessId,
+  harnesses: readonly HarnessInfo[] = DEFAULT_HARNESS_LIST
+): boolean {
+  if (workspaceKind !== "personal") return false;
+  if (harnessId === "creaone-native") return false;
+  const info = harnesses.find((h) => h.id === harnessId);
+  return info ? !info.capabilities.supportsOfficeAndBrowser : true;
+}
+
+/** 从历史事件中提取 turnId -> harnessId 映射 */
+export function extractTurnHarnessMap(events: readonly SessionEventRecord[]): Record<string, HarnessId> {
+  const map: Record<string, HarnessId> = {};
+  for (const ev of events) {
+    if (ev.type !== "turn_started") continue;
+    const p = ev.payload ?? {};
+    const turnId = typeof p.turnId === "string" ? p.turnId : "";
+    const harnessId = typeof p.harnessId === "string" ? p.harnessId.trim() : "";
+    if (turnId && harnessId) {
+      map[turnId] = harnessId as HarnessId;
+    }
+  }
+  return map;
+}
+
+export interface HarnessDraftFields {
+  name: string;
+  command: string;
+  argsText: string;
+  executablePath: string;
+  defaultModel: string;
+}
+
+export interface HarnessDraftState extends HarnessDraftFields {
+  envText: string;
+  removedEnvKeys: string[];
+}
+
+/** 将参数数组格式化为可编辑文本 */
+export function formatHarnessArgsInput(args?: readonly string[]): string {
+  if (!args || args.length === 0) return "";
+  return args.some((a) => /\s/.test(a)) ? args.join("\n") : args.join(" ");
+}
+
+/** 提取引擎服务端配置对应的草稿基线字段 */
+export function harnessServerBaseline(harness: HarnessInfo): HarnessDraftFields {
+  return {
+    name: harness.name ?? "",
+    command: harness.command ?? "",
+    argsText: formatHarnessArgsInput(harness.args),
+    executablePath: harness.configuredPath ?? "",
+    defaultModel: harness.defaultModel ?? ""
+  };
+}
+
+/**
+ * 同步引擎列表刷新时的草稿状态：
+ * 仅当某个字段在上一轮后尚未被用户手动改脏时才跟随服务端刷新，保护未保存的表单编辑不被探测覆盖。
+ */
+export function syncHarnessDrafts(
+  harnesses: readonly HarnessInfo[],
+  prevDrafts: Readonly<Record<string, HarnessDraftState>>,
+  prevBaselines: Readonly<Record<string, HarnessDraftFields>>
+): {
+  drafts: Record<string, HarnessDraftState>;
+  baselines: Record<string, HarnessDraftFields>;
+} {
+  const drafts: Record<string, HarnessDraftState> = {};
+  const baselines: Record<string, HarnessDraftFields> = {};
+  const keys: ReadonlyArray<keyof HarnessDraftFields> = [
+    "name",
+    "command",
+    "argsText",
+    "executablePath",
+    "defaultModel"
+  ];
+
+  for (const h of harnesses) {
+    const nextBase = harnessServerBaseline(h);
+    const prevBase = prevBaselines[h.id];
+    const prevDraft = prevDrafts[h.id];
+    baselines[h.id] = nextBase;
+
+    if (!prevDraft || !prevBase) {
+      drafts[h.id] = {
+        ...nextBase,
+        envText: prevDraft?.envText ?? "",
+        removedEnvKeys: prevDraft?.removedEnvKeys ?? []
+      };
+      continue;
+    }
+
+    const merged: HarnessDraftFields = { ...nextBase };
+    for (const key of keys) {
+      merged[key] = prevDraft[key] === prevBase[key] ? nextBase[key] : prevDraft[key];
+    }
+    drafts[h.id] = {
+      ...merged,
+      envText: prevDraft.envText,
+      removedEnvKeys: prevDraft.removedEnvKeys
+    };
+  }
+
+  return { drafts, baselines };
+}
+
+/** 规范化 HandoffMode 字符串 */
+function normalizeHandoffMode(raw: unknown): HandoffMode {
+  if (raw === "resume" || raw === "full_handoff" || raw === "delta_handoff" || raw === "none") {
+    return raw;
+  }
+  return "none";
+}
+
+/** 归并历史事件记录为聊天消息流条目（支持多 Harness 徽标与切换分隔卡投影） */
+export function projectEventsToChatEntries(
+  events: readonly SessionEventRecord[],
+  harnesses: readonly HarnessInfo[] = DEFAULT_HARNESS_LIST
+): ChatEntry[] {
+  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+  const entries: ChatEntry[] = [];
+  const turnEntryMap = new Map<string, ChatEntry>();
+
+  /** 获取或创建与 turnId 关联的助手条目 */
+  const ensureAssistantEntry = (turnId: string | undefined, createdAt: string): ChatEntry => {
+    if (turnId && turnEntryMap.has(turnId)) {
+      return turnEntryMap.get(turnId)!;
+    }
+    const last = entries[entries.length - 1];
+    if (!turnId && last && last.role === "assistant" && !last.finishReason) {
+      return last;
+    }
+    const entry: ChatEntry = {
+      id: turnId ? `turn-${turnId}` : `asst-${createdAt}-${entries.length}`,
+      role: "assistant",
+      turnId,
+      content: "",
+      toolCalls: [],
+      subagents: [],
+      approvals: [],
+      createdAt
+    };
+    entries.push(entry);
+    if (turnId) turnEntryMap.set(turnId, entry);
+    return entry;
+  };
+
+  for (const ev of sorted) {
+    const p = ev.payload ?? {};
+    const turnId = typeof p.turnId === "string" ? p.turnId : undefined;
+
+    if (ev.role === "user" || ev.type === "user_message") {
+      const content =
+        typeof p.content === "string"
+          ? p.content
+          : typeof p.text === "string"
+            ? p.text
+            : "";
+      const attachedFiles = Array.isArray(p.attachedFiles)
+        ? p.attachedFiles.filter((x): x is string => typeof x === "string")
+        : undefined;
+      entries.push({
+        id: ev.id,
+        role: "user",
+        turnId,
+        content,
+        attachedFiles,
+        toolCalls: [],
+        approvals: [],
+        createdAt: ev.createdAt
+      });
+      continue;
+    }
+
+    if (ev.type === "harness_switched") {
+      const fromHarness = normalizeHarnessId(
+        typeof p.fromHarness === "string" ? p.fromHarness : undefined
+      );
+      const toHarness = normalizeHarnessId(
+        typeof p.toHarness === "string" ? p.toHarness : undefined
+      );
+      const modelId = typeof p.modelId === "string" && p.modelId.trim() ? p.modelId.trim() : undefined;
+      const handoffMode = normalizeHandoffMode(p.handoffMode);
+      const fromLabel = resolveHarnessDisplayMeta(fromHarness, harnesses).shortLabel;
+      const toLabel = resolveHarnessDisplayMeta(toHarness, harnesses).shortLabel;
+      entries.push({
+        id: ev.id,
+        role: "system",
+        type: "harness_switched",
+        content: `引擎已从「${fromLabel}」切换至「${toLabel}」`,
+        harnessSwitch: {
+          fromHarness,
+          toHarness,
+          modelId,
+          handoffMode
+        },
+        toolCalls: [],
+        approvals: [],
+        createdAt: ev.createdAt
+      });
+      continue;
+    }
+
+    if (ev.type === "turn_started") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      if (typeof p.modelId === "string") entry.modelId = p.modelId;
+      if (typeof p.scene === "string") entry.scene = p.scene as SceneType;
+      if (typeof p.harnessId === "string" && p.harnessId.trim()) {
+        entry.harnessId = p.harnessId.trim() as HarnessId;
+      }
+      entry.isStreaming = true;
+      continue;
+    }
+
+    if (ev.type === "text_delta" || ev.type === "assistant_message" || ev.type === "message") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const chunk =
+        typeof p.delta === "string"
+          ? p.delta
+          : typeof p.content === "string"
+            ? p.content
+            : typeof p.text === "string"
+              ? p.text
+              : "";
+      entry.content += chunk;
+      if (p.stepLimitReached === true) {
+        entry.stepLimitReached = true;
+      }
+      continue;
+    }
+
+    if (ev.type === "reasoning_delta" || ev.type === "reasoning") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const chunk =
+        typeof p.delta === "string"
+          ? p.delta
+          : typeof p.text === "string"
+            ? p.text
+            : "";
+      entry.reasoning = (entry.reasoning ?? "") + chunk;
+      continue;
+    }
+
+    if (ev.type === "tool_call") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const callId = typeof p.callId === "string" ? p.callId : ev.id;
+      if (!entry.toolCalls.some((t) => t.callId === callId)) {
+        entry.toolCalls.push({
+          callId,
+          toolName: typeof p.toolName === "string" ? p.toolName : "tool",
+          args: (typeof p.args === "object" && p.args !== null ? p.args : {}) as Record<string, unknown>,
+          riskLevel: (p.riskLevel === "L2" || p.riskLevel === "L3" ? p.riskLevel : "L1"),
+          status: "running"
+        });
+      }
+      continue;
+    }
+
+    if (ev.type === "tool_result") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const callId = typeof p.callId === "string" ? p.callId : "";
+      const target = entry.toolCalls.find((t) => t.callId === callId);
+      const ok = Boolean(p.ok);
+      if (target) {
+        target.status = ok ? "done" : "error";
+        target.ok = ok;
+        target.summary = typeof p.summary === "string" ? p.summary : "";
+        target.output = p.output;
+        target.durationMs = typeof p.durationMs === "number" ? p.durationMs : undefined;
+      } else {
+        entry.toolCalls.push({
+          callId: callId || ev.id,
+          toolName: typeof p.toolName === "string" ? p.toolName : "tool",
+          args: {},
+          riskLevel: "L1",
+          status: ok ? "done" : "error",
+          ok,
+          summary: typeof p.summary === "string" ? p.summary : "",
+          output: p.output,
+          durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined
+        });
+      }
+      continue;
+    }
+
+    if (ev.type === "subagent_started") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const subagentId = typeof p.subagentId === "string" ? p.subagentId : ev.id;
+      const list = entry.subagents ?? (entry.subagents = []);
+      if (!list.some((s) => s.subagentId === subagentId)) {
+        list.push({
+          subagentId,
+          role: typeof p.role === "string" ? p.role : "只读子代理",
+          task: typeof p.task === "string" ? p.task : "",
+          status: "running"
+        });
+      }
+      continue;
+    }
+
+    if (ev.type === "subagent_completed") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const subagentId = typeof p.subagentId === "string" ? p.subagentId : "";
+      const ok = Boolean(p.ok);
+      const list = entry.subagents ?? (entry.subagents = []);
+      const target = list.find((s) => s.subagentId === subagentId);
+      if (target) {
+        target.status = ok ? "done" : "error";
+        target.ok = ok;
+        target.summary = typeof p.summary === "string" ? p.summary : "";
+        target.durationMs = typeof p.durationMs === "number" ? p.durationMs : undefined;
+      } else {
+        list.push({
+          subagentId: subagentId || ev.id,
+          role: typeof p.role === "string" ? p.role : "只读子代理",
+          task: "",
+          status: ok ? "done" : "error",
+          ok,
+          summary: typeof p.summary === "string" ? p.summary : "",
+          durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined
+        });
+      }
+      continue;
+    }
+
+    if (ev.type === "approval_required") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const approvalId = typeof p.approvalId === "string" ? p.approvalId : ev.id;
+      if (!entry.approvals.some((a) => a.approvalId === approvalId)) {
+        entry.approvals.push({
+          approvalId,
+          callId: typeof p.callId === "string" ? p.callId : "",
+          toolName: typeof p.toolName === "string" ? p.toolName : "tool",
+          riskLevel: p.riskLevel === "L2" ? "L2" : "L3",
+          title: typeof p.title === "string" ? p.title : "操作风险确认",
+          detail: typeof p.detail === "string" ? p.detail : "",
+          commandOrPath: typeof p.commandOrPath === "string" ? p.commandOrPath : "",
+          guardrailReason: typeof p.guardrailReason === "string" ? p.guardrailReason : undefined,
+          allowSession: typeof p.allowSession === "boolean" ? p.allowSession : undefined,
+          sessionGrantLabel: typeof p.sessionGrantLabel === "string" ? p.sessionGrantLabel : undefined,
+          status: "pending"
+        });
+      }
+      continue;
+    }
+
+    if (ev.type === "approval_resolved") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const approvalId = typeof p.approvalId === "string" ? p.approvalId : "";
+      const card = entry.approvals.find((a) => a.approvalId === approvalId);
+      if (card && (p.decision === "allow_once" || p.decision === "allow_session" || p.decision === "reject")) {
+        card.status = p.decision;
+      }
+      continue;
+    }
+
+    if (ev.type === "turn_error") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      entry.errorMessage = typeof p.message === "string" ? p.message : "执行过程中出现异常";
+      entry.isStreaming = false;
+      continue;
+    }
+
+    if (ev.type === "turn_completed") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      entry.finishReason = p.finishReason === "aborted" ? "aborted" : "stop";
+      if (p.stepLimitReached === true) entry.stepLimitReached = true;
+      entry.isStreaming = false;
+      continue;
+    }
+
+    if (ev.type === "session_compacted") {
+      const summaryText =
+        typeof p.summaryText === "string"
+          ? p.summaryText
+          : typeof p.content === "string"
+            ? p.content
+            : "";
+      const compactedBeforeSeq =
+        typeof p.compactedBeforeSeq === "number" ? p.compactedBeforeSeq : undefined;
+      const compactedCount =
+        typeof p.compactedCount === "number" ? p.compactedCount : undefined;
+      const statsObj = p.stats as Partial<SessionStats> | undefined;
+      const contextTokensAfter =
+        statsObj && typeof statsObj.lastContextTokens === "number"
+          ? statsObj.lastContextTokens
+          : undefined;
+      entries.push({
+        id: ev.id,
+        role: "system",
+        type: "session_compacted",
+        content: summaryText,
+        compactedBeforeSeq,
+        compactedCount,
+        contextTokensAfter,
+        compactAuto: Boolean(p.auto),
+        toolCalls: [],
+        approvals: [],
+        createdAt: ev.createdAt
+      });
+      continue;
+    }
+
+    // 忽略纯内部辅助事件（如 checkpoint_created），避免把工具类占位归入未识别文本
+    if (ev.type === "checkpoint_created" || ev.type === "snapshot_created") {
+      continue;
+    }
+
+    // 兜底处理纯 assistant 文本事件
+    if (ev.role === "assistant") {
+      const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      const text = typeof p.content === "string" ? p.content : typeof p.text === "string" ? p.text : "";
+      if (text) entry.content += text;
+    }
+  }
+
+  return entries;
+}

@@ -9,7 +9,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type {
   BrowserMode,
-  FileSnapshot,
   ReviewChecklistItem,
   ReviewItemLevel,
   RightTabType,
@@ -17,6 +16,8 @@ import type {
   TablePreviewChart,
   TablePreviewPayload
 } from "../types/contract";
+import { mergeDiffTimeline, type UnifiedDiffFileItem } from "../utils/diffTimeline";
+import { resolveHarnessDisplayMeta } from "../utils/harness";
 import { useWorkbench } from "../stores/workbench";
 
 const RIGHT_TABS: Array<{ id: RightTabType; label: string }> = [
@@ -99,8 +100,11 @@ function resolveChartSpec(table: TablePreviewPayload): TablePreviewChart | null 
 
 /** 冲突二次确认待执行动作 */
 type ConflictPendingAction =
-  | { kind: "single"; snapshotId: string; filePath: string; message: string }
-  | { kind: "turn"; turnId: string; message: string };
+  | { kind: "single_snapshot"; snapshotId: string; filePath: string; message: string }
+  | { kind: "turn_snapshot"; turnId: string; message: string }
+  | { kind: "single_checkpoint"; checkpointId: string; filePath: string; message: string }
+  | { kind: "turn_checkpoint"; checkpointId: string; turnId: string; message: string }
+  | { kind: "worktree_merge"; taskId: string; taskRole: string; worktreeBranch?: string; message: string };
 
 /** 纯内联 SVG 统计图表组件（支持柱状图 bar 与折线图 line） */
 const InlineSvgChart: React.FC<{
@@ -293,10 +297,19 @@ export const RightPanel: React.FC = () => {
     plugins,
     openSettings,
     snapshots,
+    checkpoints,
+    sessionTasks,
+    turnHarnessMap,
+    harnesses,
     deliveryCard,
     refreshSnapshots,
+    refreshCheckpoints,
+    refreshSessionTasks,
     revertSingleSnapshot,
     revertTurnSnapshots,
+    revertCheckpoint,
+    mergeAgentTask,
+    discardAgentTask,
     tablePreviews,
     reviewChecklists,
     toggleReviewItem,
@@ -314,7 +327,7 @@ export const RightPanel: React.FC = () => {
     clearWorkBrowserStorage
   } = useWorkbench();
 
-  const [selectedSnapshotId, setSelectedSnapshotId] = useState<string | null>(null);
+  const [selectedDiffKey, setSelectedDiffKey] = useState<string | null>(null);
   const [busyRevertId, setBusyRevertId] = useState<string | null>(null);
   const [conflictAction, setConflictAction] = useState<ConflictPendingAction | null>(null);
   const [deliveryLogExpanded, setDeliveryLogExpanded] = useState(false);
@@ -342,16 +355,21 @@ export const RightPanel: React.FC = () => {
   const [confirmClearWork, setConfirmClearWork] = useState(false);
   const [previewZoomOpen, setPreviewZoomOpen] = useState(false);
 
-  /** 当快照列表变更时默认选中第一条 */
+  const diffTimeline = useMemo(
+    () => mergeDiffTimeline(snapshots, checkpoints, turnHarnessMap, sessionTasks),
+    [snapshots, checkpoints, turnHarnessMap, sessionTasks]
+  );
+
+  /** 当变更文件列表更新时默认选中第一条 */
   useEffect(() => {
-    if (snapshots.length === 0) {
-      setSelectedSnapshotId(null);
+    if (diffTimeline.items.length === 0) {
+      setSelectedDiffKey(null);
       return;
     }
-    if (!selectedSnapshotId || !snapshots.some((s) => s.id === selectedSnapshotId)) {
-      setSelectedSnapshotId(snapshots[0].id);
+    if (!selectedDiffKey || !diffTimeline.items.some((s) => s.key === selectedDiffKey)) {
+      setSelectedDiffKey(diffTimeline.items[0].key);
     }
-  }, [snapshots, selectedSnapshotId]);
+  }, [diffTimeline.items, selectedDiffKey]);
 
   /** 新增表格或评审清单时自动定位到最新一份 */
   useEffect(() => {
@@ -411,31 +429,14 @@ export const RightPanel: React.FC = () => {
   /** 当前前端选择的模式与后端运行中浏览器模式是否尚未同步完成 */
   const browserModeMismatch = Boolean(browserState && selectedBrowserMode !== browserState.mode);
 
-  const activeSnapshot: FileSnapshot | null = useMemo(
-    () => snapshots.find((s) => s.id === selectedSnapshotId) ?? snapshots[0] ?? null,
-    [snapshots, selectedSnapshotId]
+  const activeDiffItem: UnifiedDiffFileItem | null = useMemo(
+    () => diffTimeline.items.find((s) => s.key === selectedDiffKey) ?? diffTimeline.items[0] ?? null,
+    [diffTimeline.items, selectedDiffKey]
   );
 
-  /** 按 turnId 分组统计，便于提供整轮撤销 */
-  const turnGroups = useMemo(() => {
-    const map = new Map<string, FileSnapshot[]>();
-    for (const snap of snapshots) {
-      const list = map.get(snap.turnId) ?? [];
-      list.push(snap);
-      map.set(snap.turnId, list);
-    }
-    return Array.from(map.entries()).map(([turnId, items]) => ({
-      turnId,
-      items,
-      hasActive: items.some((i) => !i.reverted),
-      totalAdd: items.reduce((sum, i) => sum + i.additions, 0),
-      totalDel: items.reduce((sum, i) => sum + i.deletions, 0)
-    }));
-  }, [snapshots]);
-
   const diffLines = useMemo(
-    () => (activeSnapshot ? parseDiffLines(activeSnapshot.diffText) : []),
-    [activeSnapshot]
+    () => (activeDiffItem ? parseDiffLines(activeDiffItem.diffText) : []),
+    [activeDiffItem]
   );
 
   const safeTableIdx = Math.min(selectedTableIndex, Math.max(0, tablePreviews.length - 1));
@@ -495,17 +496,84 @@ export const RightPanel: React.FC = () => {
     });
   };
 
-  /** 执行单文件撤销 */
-  const handleRevertSingle = async (snap: FileSnapshot, force = false) => {
-    setBusyRevertId(snap.id);
+  /** 执行单文件撤销（兼容快照与 Git Checkpoint） */
+  const handleRevertSingleItem = async (item: UnifiedDiffFileItem, force = false) => {
+    setBusyRevertId(item.key);
     try {
-      const res = await revertSingleSnapshot(snap.id, force);
+      if (item.source === "git_checkpoint" && item.checkpointId) {
+        const res = await revertCheckpoint(item.checkpointId, item.filePath, force);
+        if (res.conflict) {
+          setConflictAction({
+            kind: "single_checkpoint",
+            checkpointId: item.checkpointId,
+            filePath: item.filePath,
+            message: res.message || "文件已被外部修改，是否确认强制覆盖回滚？"
+          });
+        }
+      } else if (item.snapshotId) {
+        const res = await revertSingleSnapshot(item.snapshotId, force);
+        if (res.conflict) {
+          setConflictAction({
+            kind: "single_snapshot",
+            snapshotId: item.snapshotId,
+            filePath: item.filePath,
+            message: res.message || "文件已被外部修改，是否确认强制覆盖回滚？"
+          });
+        }
+      }
+    } finally {
+      setBusyRevertId(null);
+    }
+  };
+
+  /** 执行整轮撤销（兼容快照与 Git Checkpoint） */
+  const handleRevertTurnGroup = async (
+    grp: { source: "git_checkpoint" | "file_snapshot"; turnId: string; checkpointId?: string; key: string },
+    force = false
+  ) => {
+    setBusyRevertId(grp.key);
+    try {
+      if (grp.source === "git_checkpoint" && grp.checkpointId) {
+        const res = await revertCheckpoint(grp.checkpointId, undefined, force);
+        if (res.conflict) {
+          setConflictAction({
+            kind: "turn_checkpoint",
+            checkpointId: grp.checkpointId,
+            turnId: grp.turnId,
+            message: res.message || "本轮存在已被外部修改的文件，是否确认整轮强制覆盖回滚？"
+          });
+        }
+      } else {
+        const res = await revertTurnSnapshots(grp.turnId, force);
+        if (res.conflict) {
+          setConflictAction({
+            kind: "turn_snapshot",
+            turnId: grp.turnId,
+            message: res.message || "本轮存在已被外部修改的文件，是否确认整轮强制覆盖回滚？"
+          });
+        }
+      }
+    } finally {
+      setBusyRevertId(null);
+    }
+  };
+
+  /** 执行 Worktree 任务改动采纳合并（处理 40901 文件冲突） */
+  const handleMergeWorktreeGroup = async (
+    grp: { key: string; taskId?: string; taskRole?: string; worktreeBranch?: string },
+    force = false
+  ) => {
+    if (!grp.taskId) return;
+    setBusyRevertId(grp.key);
+    try {
+      const res = await mergeAgentTask(grp.taskId, force);
       if (res.conflict) {
         setConflictAction({
-          kind: "single",
-          snapshotId: snap.id,
-          filePath: snap.filePath,
-          message: res.message || "文件已被外部修改，是否确认强制覆盖回滚？"
+          kind: "worktree_merge",
+          taskId: grp.taskId,
+          taskRole: grp.taskRole || "子任务",
+          worktreeBranch: grp.worktreeBranch,
+          message: res.message || "主工作区存在冲突文件，是否确认强制覆盖合并？"
         });
       }
     } finally {
@@ -513,39 +581,54 @@ export const RightPanel: React.FC = () => {
     }
   };
 
-  /** 执行整轮撤销 */
-  const handleRevertTurn = async (turnId: string, force = false) => {
-    setBusyRevertId(`turn-${turnId}`);
+  /** 执行 Worktree 任务改动丢弃并清理 */
+  const handleDiscardWorktreeGroup = async (grp: { key: string; taskId?: string }) => {
+    if (!grp.taskId) return;
+    setBusyRevertId(grp.key);
     try {
-      const res = await revertTurnSnapshots(turnId, force);
-      if (res.conflict) {
-        setConflictAction({
-          kind: "turn",
-          turnId,
-          message: res.message || "本轮存在已被外部修改的文件，是否确认整轮强制覆盖回滚？"
-        });
-      }
+      await discardAgentTask(grp.taskId);
     } finally {
       setBusyRevertId(null);
     }
   };
 
-  /** 冲突确认后强制执行覆盖回滚 */
+  /** 冲突确认后强制执行覆盖回滚或 Worktree 合并 */
   const handleConfirmForceRevert = async () => {
     if (!conflictAction) return;
     const pending = conflictAction;
     setConflictAction(null);
-    if (pending.kind === "single") {
-      setBusyRevertId(pending.snapshotId);
+    if (pending.kind === "single_snapshot") {
+      setBusyRevertId(`snap:${pending.snapshotId}`);
       try {
         await revertSingleSnapshot(pending.snapshotId, true);
       } finally {
         setBusyRevertId(null);
       }
-    } else {
-      setBusyRevertId(`turn-${pending.turnId}`);
+    } else if (pending.kind === "turn_snapshot") {
+      setBusyRevertId(`snap:${pending.turnId}`);
       try {
         await revertTurnSnapshots(pending.turnId, true);
+      } finally {
+        setBusyRevertId(null);
+      }
+    } else if (pending.kind === "single_checkpoint") {
+      setBusyRevertId(`cp:${pending.checkpointId}:${pending.filePath}`);
+      try {
+        await revertCheckpoint(pending.checkpointId, pending.filePath, true);
+      } finally {
+        setBusyRevertId(null);
+      }
+    } else if (pending.kind === "worktree_merge") {
+      setBusyRevertId(`wt:${pending.taskId}`);
+      try {
+        await mergeAgentTask(pending.taskId, true);
+      } finally {
+        setBusyRevertId(null);
+      }
+    } else {
+      setBusyRevertId(`cp:${pending.checkpointId}`);
+      try {
+        await revertCheckpoint(pending.checkpointId, undefined, true);
       } finally {
         setBusyRevertId(null);
       }
@@ -642,8 +725,8 @@ export const RightPanel: React.FC = () => {
         <div className="right-tabs">
           {RIGHT_TABS.map((tab) => {
             let badge = "";
-            if (tab.id === "diff" && snapshots.length > 0) {
-              badge = ` (${snapshots.length})`;
+            if (tab.id === "diff" && diffTimeline.totalFiles > 0) {
+              badge = ` (${diffTimeline.totalFiles})`;
             } else if (tab.id === "table" && tablePreviews.length > 0) {
               badge = ` (${tablePreviews.length})`;
             } else if (tab.id === "review" && reviewStats.total > 0) {
@@ -755,128 +838,206 @@ export const RightPanel: React.FC = () => {
 
               <div className="panel-card anim-in">
                 <div className="panel-title">
-                  <span>写入前快照与变更文件 ({snapshots.length})</span>
+                  <span>变更文件与回滚记录 ({diffTimeline.totalFiles})</span>
                   <button
                     type="button"
                     className="btn btn-subtle"
                     style={{ padding: "3px 8px", fontSize: 11 }}
                     disabled={!activeSession}
-                    onClick={() => void refreshSnapshots()}
+                    onClick={() =>
+                      void Promise.all([refreshSnapshots(), refreshCheckpoints(), refreshSessionTasks()])
+                    }
                   >
-                    刷新快照
+                    刷新记录
                   </button>
                 </div>
 
-                {snapshots.length === 0 ? (
+                {diffTimeline.groups.length === 0 ? (
                   <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.6 }}>
-                    当前会话尚无代码写入快照。每次执行 <code>write_file</code> 或 <code>patch_file</code>{" "}
-                    前，Runtime 会自动计算 SHA-256 并保存原始文件快照。
+                    当前会话尚无代码变更记录。内置引擎执行写操作前会保存文件快照；编码工作区 Git 仓库每轮结束后会自动生成无污染 Git Checkpoint；多 Agent 并发写入将在独立 Worktree 中完成并汇总至此。
                   </div>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    {turnGroups.map((grp) => (
-                      <div
-                        key={grp.turnId}
-                        style={{
-                          border: "1px solid var(--border-hairline)",
-                          borderRadius: "var(--radius-sm)",
-                          padding: 6,
-                          background: "var(--bg-shell)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 4
-                        }}
-                      >
+                    {diffTimeline.groups.map((grp) => {
+                      const hMeta = resolveHarnessDisplayMeta(grp.harnessId, harnesses);
+                      const isWorktree = grp.source === "worktree_task";
+                      const isBusyGroup = busyRevertId === grp.key;
+                      return (
                         <div
+                          key={grp.key}
+                          className={isWorktree ? "worktree-diff-group" : undefined}
                           style={{
+                            border: "1px solid var(--border-hairline)",
+                            borderRadius: "var(--radius-sm)",
+                            padding: 6,
+                            background: "var(--bg-shell)",
                             display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 6,
-                            padding: "2px 4px",
-                            fontSize: 11
+                            flexDirection: "column",
+                            gap: 4
                           }}
                         >
-                          <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
-                            轮次 {grp.turnId.slice(0, 8)} · +{grp.totalAdd} / -{grp.totalDel}
-                          </span>
-                          {grp.hasActive ? (
-                            <button
-                              type="button"
-                              className="btn btn-danger"
-                              style={{ padding: "2px 8px", fontSize: 11 }}
-                              disabled={busyRevertId === `turn-${grp.turnId}`}
-                              onClick={() => void handleRevertTurn(grp.turnId)}
-                            >
-                              {busyRevertId === `turn-${grp.turnId}` ? "撤销中…" : "↺ 整轮撤销"}
-                            </button>
-                          ) : (
-                            <span className="source-tag">已整轮回滚</span>
-                          )}
-                        </div>
-
-                        {grp.items.map((snap) => (
                           <div
-                            key={snap.id}
-                            className={`diff-file-row ${activeSnapshot?.id === snap.id ? "active" : ""}`}
-                            onClick={() => setSelectedSnapshotId(snap.id)}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 6,
+                              padding: "2px 4px",
+                              fontSize: 11,
+                              flexWrap: "wrap"
+                            }}
                           >
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                              <span
-                                style={{
-                                  color: snap.reverted
-                                    ? "var(--text-muted)"
-                                    : snap.isNew
-                                      ? "var(--green)"
-                                      : "var(--accent)",
-                                  fontWeight: 700
-                                }}
-                              >
-                                {snap.reverted ? "↺" : snap.isNew ? "A" : "M"}
+                            <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", minWidth: 0 }}>
+                              <span className={`harness-badge tone-${hMeta.badgeTone}`}>
+                                {hMeta.shortLabel}
                               </span>
-                              <span
-                                style={{
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                  textDecoration: snap.reverted ? "line-through" : "none",
-                                  color: snap.reverted ? "var(--text-muted)" : "var(--text-primary)"
-                                }}
-                                title={snap.filePath}
-                              >
-                                {snap.filePath}
+                              <span className={`diff-source-tag ${isWorktree ? "worktree" : ""}`}>
+                                {isWorktree
+                                  ? `Worktree · ${grp.taskRole || "子任务"}`
+                                  : grp.source === "git_checkpoint"
+                                    ? "Git Checkpoint"
+                                    : "快照"}
                               </span>
-                            </div>
-
-                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                              <span style={{ fontSize: 11, color: "var(--green)" }}>+{snap.additions}</span>
-                              <span style={{ fontSize: 11, color: "var(--red)" }}>-{snap.deletions}</span>
-                              {snap.reverted ? (
-                                <span className="source-tag">已撤销</span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="btn btn-subtle"
-                                  style={{ padding: "2px 7px", fontSize: 11 }}
-                                  disabled={busyRevertId === snap.id}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void handleRevertSingle(snap);
-                                  }}
-                                >
-                                  {busyRevertId === snap.id ? "…" : "撤销"}
-                                </button>
+                              {isWorktree && grp.worktreeBranch && (
+                                <span className="worktree-branch-pill" title={grp.worktreeBranch}>
+                                  {grp.worktreeBranch}
+                                </span>
                               )}
+                              <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+                                {grp.turnId.slice(0, 8)} · +{grp.totalAdd} / -{grp.totalDel}
+                              </span>
                             </div>
+                            {isWorktree ? (
+                              grp.taskStatus === "completed" ? (
+                                <div className="worktree-group-actions">
+                                  <button
+                                    type="button"
+                                    className="btn btn-accent"
+                                    style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
+                                    disabled={isBusyGroup}
+                                    onClick={() => void handleMergeWorktreeGroup(grp)}
+                                  >
+                                    {isBusyGroup ? "处理中…" : "采纳合并到主工作区"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-subtle"
+                                    style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
+                                    disabled={isBusyGroup}
+                                    onClick={() => void handleDiscardWorktreeGroup(grp)}
+                                  >
+                                    丢弃改动
+                                  </button>
+                                </div>
+                              ) : (
+                                <span
+                                  className={`worktree-status-pill ${
+                                    grp.taskStatus === "merged" ? "merged" : "discarded"
+                                  }`}
+                                >
+                                  {grp.taskStatus === "merged" ? "✓ 已合并" : "已丢弃"}
+                                </span>
+                              )
+                            ) : grp.hasActive ? (
+                              <button
+                                type="button"
+                                className="btn btn-danger"
+                                style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
+                                disabled={isBusyGroup}
+                                onClick={() =>
+                                  void handleRevertTurnGroup({
+                                    source: grp.source === "git_checkpoint" ? "git_checkpoint" : "file_snapshot",
+                                    turnId: grp.turnId,
+                                    checkpointId: grp.checkpointId,
+                                    key: grp.key
+                                  })
+                                }
+                              >
+                                {isBusyGroup ? "撤销中…" : "↺ 整轮撤销"}
+                              </button>
+                            ) : (
+                              <span className="source-tag" style={{ flexShrink: 0 }}>已整轮回滚</span>
+                            )}
                           </div>
-                        ))}
-                      </div>
-                    ))}
+
+                          {grp.items.map((item) => {
+                            const statusChar = item.reverted
+                              ? "↺"
+                              : item.isDeleted
+                                ? "D"
+                                : item.isNew
+                                  ? "A"
+                                  : "M";
+                            const statusColor = item.reverted
+                              ? "var(--text-muted)"
+                              : item.isDeleted
+                                ? "var(--red)"
+                                : item.isNew
+                                  ? "var(--green)"
+                                  : "var(--accent)";
+                            return (
+                              <div
+                                key={item.key}
+                                className={`diff-file-row ${activeDiffItem?.key === item.key ? "active" : ""}`}
+                                onClick={() => setSelectedDiffKey(item.key)}
+                              >
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                                  <span style={{ color: statusColor, fontWeight: 700 }}>
+                                    {statusChar}
+                                  </span>
+                                  <span
+                                    style={{
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                      textDecoration: item.reverted ? "line-through" : "none",
+                                      color: item.reverted ? "var(--text-muted)" : "var(--text-primary)"
+                                    }}
+                                    title={item.filePath}
+                                  >
+                                    {item.filePath}
+                                  </span>
+                                </div>
+
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                                  <span style={{ fontSize: 11, color: "var(--green)" }}>+{item.additions}</span>
+                                  <span style={{ fontSize: 11, color: "var(--red)" }}>-{item.deletions}</span>
+                                  {item.source === "worktree_task" ? (
+                                    <span className="source-tag">
+                                      {item.taskStatus === "merged"
+                                        ? "已合并"
+                                        : item.taskStatus === "discarded"
+                                          ? "已丢弃"
+                                          : "待合并"}
+                                    </span>
+                                  ) : item.reverted ? (
+                                    <span className="source-tag">已撤销</span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="btn btn-subtle"
+                                      style={{ padding: "2px 7px", fontSize: 11 }}
+                                      disabled={busyRevertId === item.key}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleRevertSingleItem(item);
+                                      }}
+                                    >
+                                      {busyRevertId === item.key ? "…" : "撤销"}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
 
-              {activeSnapshot && (
+              {activeDiffItem && (
                 <div className="panel-card anim-in">
                   <div className="panel-title">
                     <span
@@ -886,13 +1047,30 @@ export const RightPanel: React.FC = () => {
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap"
                       }}
-                      title={activeSnapshot.filePath}
+                      title={activeDiffItem.filePath}
                     >
-                      {activeSnapshot.filePath}
+                      {activeDiffItem.filePath}
                     </span>
-                    <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
-                      {activeSnapshot.reverted ? "已恢复快照" : "Unified Diff"}
-                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      <span
+                        className={`harness-badge tone-${
+                          resolveHarnessDisplayMeta(activeDiffItem.harnessId, harnesses).badgeTone
+                        }`}
+                      >
+                        {resolveHarnessDisplayMeta(activeDiffItem.harnessId, harnesses).shortLabel}
+                      </span>
+                      <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+                        {activeDiffItem.source === "worktree_task"
+                          ? activeDiffItem.taskStatus === "merged"
+                            ? "Worktree 已合并"
+                            : activeDiffItem.taskStatus === "discarded"
+                              ? "Worktree 已丢弃"
+                              : "Worktree Diff"
+                          : activeDiffItem.reverted
+                            ? "已恢复回滚"
+                            : "Unified Diff"}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="diff-code">
@@ -1593,32 +1771,44 @@ export const RightPanel: React.FC = () => {
         <div className="modal-backdrop" onClick={() => setConflictAction(null)}>
           <div className="dialog-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ color: "var(--amber)" }}>⚠ 检测到文件外部修改冲突 (40901)</strong>
+              <strong style={{ color: "var(--amber)" }}>
+                {conflictAction.kind === "worktree_merge"
+                  ? "⚠ 检测到 Worktree 合并文件冲突 (40901)"
+                  : "⚠ 检测到文件外部修改冲突 (40901)"}
+              </strong>
               <button type="button" className="icon-btn" onClick={() => setConflictAction(null)}>
                 ✕
               </button>
             </div>
             <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>
               <p>{conflictAction.message}</p>
-              {conflictAction.kind === "single" && (
+              {(conflictAction.kind === "single_snapshot" || conflictAction.kind === "single_checkpoint") && (
                 <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: 11.5 }}>
                   目标文件：{conflictAction.filePath}
                 </p>
               )}
+              {conflictAction.kind === "worktree_merge" && (
+                <p style={{ marginTop: 6, fontFamily: "var(--font-mono)", fontSize: 11.5 }}>
+                  子任务：{conflictAction.taskRole}
+                  {conflictAction.worktreeBranch ? ` (${conflictAction.worktreeBranch})` : ""}
+                </p>
+              )}
               <p style={{ marginTop: 6 }}>
-                当前磁盘内容与快照记录的 <code>afterHash</code> 不一致，强制覆盖将丢失您在快照之后对文件做出的手动编辑。
+                {conflictAction.kind === "worktree_merge"
+                  ? "主工作区文件在子任务创建后发生了变化，强制覆盖合并将直接以该 Worktree 的改动覆盖主工作区冲突文件。"
+                  : "当前磁盘内容与记录的基线版本不一致，强制覆盖将丢失您在此之后对文件做出的手动编辑。"}
               </p>
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button type="button" className="btn btn-subtle" onClick={() => setConflictAction(null)}>
-                取消回滚
+                {conflictAction.kind === "worktree_merge" ? "取消合并" : "取消回滚"}
               </button>
               <button
                 type="button"
                 className="btn btn-danger"
                 onClick={() => void handleConfirmForceRevert()}
               >
-                确认强制覆盖回滚
+                {conflictAction.kind === "worktree_merge" ? "确认强制覆盖合并" : "确认强制覆盖回滚"}
               </button>
             </div>
           </div>

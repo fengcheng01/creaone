@@ -7,12 +7,23 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   resolveSceneMeta,
+  type AgentTaskRecord,
   type ApprovalCardItem,
   type ChatEntry,
   type ExtensionSkill,
-  type SceneConfig
+  type HarnessInfo,
+  type OrchestrationPreflightResult,
+  type SceneConfig,
+  type WorkflowRun,
+  type WorkflowRunMode
 } from "../types/contract";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { WorkflowRunCard } from "./WorkflowRunCard";
+import {
+  resolveHandoffModeLabel,
+  resolveHarnessDisplayMeta,
+  shouldShowPersonalHarnessHint
+} from "../utils/harness";
 import {
   FORCE_CONFIRM_GUARDRAILS,
   HARD_DENY_GUARDRAILS,
@@ -39,9 +50,25 @@ import {
   summarizeEditTargetPreview,
   summarizeToolArgs
 } from "../utils/chatUi";
+import {
+  hasAgentTaskDiffFiles,
+  isAgentTaskActive,
+  resolveAgentTaskModeLabel,
+  resolveAgentTaskStatusMeta,
+  summarizeAgentTaskFiles,
+  type AgentTaskProgressMeta
+} from "../utils/agentTasks";
+import {
+  ORCHESTRATION_ROLE_META,
+  WORKFLOW_MODE_OPTIONS,
+  filterWorkflowRunsBySession,
+  parseOrchestrateCommand,
+  resolveModeRequiredRoles,
+  sortWorkflowRunsForTimeline
+} from "../utils/orchestration";
 import { useWorkbench } from "../stores/workbench";
 
-type SlashCommandId = "/compact" | "/skill" | "/new" | "/model" | "/mcp" | "/settings";
+type SlashCommandId = "/orchestrate" | "/compact" | "/skill" | "/new" | "/model" | "/mcp" | "/settings";
 
 interface SlashCommandItem {
   id: SlashCommandId;
@@ -52,6 +79,13 @@ interface SlashCommandItem {
 }
 
 const SLASH_COMMANDS: SlashCommandItem[] = [
+  {
+    id: "/orchestrate",
+    title: "启动多 Agent 闭环编排",
+    desc: "按规划 -> 门禁 -> 前后端实现 -> 只读审测 -> 汇报闭环交付（支持 /orchestrate 需求）",
+    badge: "编排",
+    keywords: ["orchestrate", "workflow", "pipeline", "bianpai", "编排", "协同", "流水线"]
+  },
   {
     id: "/compact",
     title: "压缩上下文历史",
@@ -152,20 +186,231 @@ const CompactedSummaryCard: React.FC<{ entry: ChatEntry }> = ({ entry }) => {
   );
 };
 
+/** 引擎切换时间线分隔卡组件 */
+const HarnessSwitchedCard: React.FC<{
+  entry: ChatEntry;
+  harnesses: HarnessInfo[];
+}> = ({ entry, harnesses }) => {
+  const sw = entry.harnessSwitch;
+  if (!sw) {
+    return (
+      <div className="msg-row anim-in">
+        <div className="harness-switch-divider">
+          <span>{entry.content}</span>
+        </div>
+      </div>
+    );
+  }
+  const fromMeta = resolveHarnessDisplayMeta(sw.fromHarness, harnesses);
+  const toMeta = resolveHarnessDisplayMeta(sw.toHarness, harnesses);
+  const handoff = resolveHandoffModeLabel(sw.handoffMode);
+
+  return (
+    <div className="msg-row anim-in">
+      <div className="harness-switch-divider" title={handoff.desc}>
+        <div className="harness-switch-left">
+          <span className="harness-switch-badge">⇄ 引擎切换</span>
+          <span className="harness-switch-flow">
+            <span className={`harness-badge tone-${fromMeta.badgeTone}`}>{fromMeta.shortLabel}</span>
+            <span className="harness-switch-arrow">→</span>
+            <span className={`harness-badge tone-${toMeta.badgeTone}`}>{toMeta.shortLabel}</span>
+          </span>
+          {sw.modelId && <span className="harness-switch-model">{sw.modelId}</span>}
+        </div>
+        <span className="harness-handoff-pill" title={handoff.desc}>
+          {handoff.label}
+        </span>
+      </div>
+    </div>
+  );
+};
+
+/** 多 Agent 协同任务卡片列表组件 */
+const AgentTaskCardsBlock: React.FC<{
+  tasks: AgentTaskRecord[];
+  harnesses: HarnessInfo[];
+  taskProgressMap: Record<string, AgentTaskProgressMeta>;
+  title?: string;
+  onCancelTask: (taskId: string) => Promise<boolean>;
+  onViewDiff: () => void;
+}> = ({ tasks, harnesses, taskProgressMap, title, onCancelTask, onViewDiff }) => {
+  const [cancellingIds, setCancellingIds] = useState<Record<string, boolean>>({});
+  const [expandedSummaryIds, setExpandedSummaryIds] = useState<Record<string, boolean>>({});
+
+  if (tasks.length === 0) return null;
+
+  const activeCount = tasks.filter((t) => isAgentTaskActive(t.status)).length;
+
+  return (
+    <div className="agent-tasks-section">
+      <div className="agent-tasks-header">
+        <span>
+          ⚡ {title || "多 Agent 协同任务"}（{tasks.length}）
+        </span>
+        {activeCount > 0 && (
+          <span className="agent-tasks-running-count">{activeCount} 项进行中</span>
+        )}
+      </div>
+      <div className="agent-tasks-list">
+        {tasks.map((task) => {
+          const workerMeta = resolveHarnessDisplayMeta(task.workerHarness, harnesses);
+          const statusMeta = resolveAgentTaskStatusMeta(task.status);
+          const modeLabel = resolveAgentTaskModeLabel(task.mode, Boolean(task.worktreeBranch));
+          const progress = taskProgressMap[task.id];
+          const fileStats = summarizeAgentTaskFiles(task);
+          const active = isAgentTaskActive(task.status);
+          const canViewDiff = hasAgentTaskDiffFiles(task);
+          const isCancelling = Boolean(cancellingIds[task.id]);
+          const summaryText = task.summary?.trim() || "";
+          const isLongSummary = summaryText.length > 140 || summaryText.includes("\n");
+          const summaryExpanded = Boolean(expandedSummaryIds[task.id]);
+
+          return (
+            <div key={task.id} className={`agent-task-card tone-${statusMeta.tone}`}>
+              <div className="agent-task-head">
+                <div className="agent-task-title-wrap">
+                  <strong className="agent-task-role">{task.role}</strong>
+                  <span className={`harness-badge tone-${workerMeta.badgeTone}`}>
+                    {workerMeta.shortLabel}
+                  </span>
+                  <span className="agent-task-mode">{modeLabel}</span>
+                  {task.modelId && <span className="agent-task-model">{task.modelId}</span>}
+                </div>
+                <span className={`agent-task-status tone-${statusMeta.tone}`}>
+                  {statusMeta.label}
+                </span>
+              </div>
+
+              {task.worktreeBranch && (
+                <div className="agent-task-branch">
+                  <span>Worktree 分支：</span>
+                  <code>{task.worktreeBranch}</code>
+                </div>
+              )}
+
+              {active && (
+                <div className="agent-task-progress">
+                  <span className="agent-task-dot" />
+                  <span>
+                    {progress?.toolName ? `[${progress.toolName}] ` : ""}
+                    {progress?.message || (task.status === "queued" ? "等待调度执行…" : "正在协同执行中…")}
+                  </span>
+                </div>
+              )}
+
+              {fileStats.filesCount > 0 && (
+                <div className="agent-task-files-stat">
+                  <span>改动 {fileStats.filesCount} 个文件</span>
+                  <span className="add">+{fileStats.additions}</span>
+                  <span className="del">-{fileStats.deletions}</span>
+                </div>
+              )}
+
+              {task.errorMessage && (
+                <div className="agent-task-error">异常：{task.errorMessage}</div>
+              )}
+
+              {summaryText && (
+                <div className="agent-task-summary">
+                  <div className="agent-task-summary-head">
+                    <span>结果摘要</span>
+                    {isLongSummary && (
+                      <button
+                        type="button"
+                        className="trace-args-toggle"
+                        onClick={() =>
+                          setExpandedSummaryIds((prev) => ({
+                            ...prev,
+                            [task.id]: !prev[task.id]
+                          }))
+                        }
+                      >
+                        {summaryExpanded ? "收起 ▾" : "展开全文 ▸"}
+                      </button>
+                    )}
+                  </div>
+                  <div className={`agent-task-summary-body ${isLongSummary && !summaryExpanded ? "clamped" : ""}`}>
+                    {summaryText}
+                  </div>
+                </div>
+              )}
+
+              {(active || canViewDiff) && (
+                <div className="agent-task-actions">
+                  {active && (
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      style={{ padding: "2px 9px", fontSize: 11 }}
+                      disabled={isCancelling}
+                      onClick={async () => {
+                        setCancellingIds((prev) => ({ ...prev, [task.id]: true }));
+                        try {
+                          await onCancelTask(task.id);
+                        } finally {
+                          setCancellingIds((prev) => ({ ...prev, [task.id]: false }));
+                        }
+                      }}
+                    >
+                      {isCancelling ? "中止中…" : "中止"}
+                    </button>
+                  )}
+                  {canViewDiff && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle"
+                      style={{ padding: "2px 9px", fontSize: 11 }}
+                      onClick={onViewDiff}
+                    >
+                      查看 Diff
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+};
+
 /** 单个助手轮次卡片组件 */
 const AssistantMessageCard: React.FC<{
   entry: ChatEntry;
   scenes: SceneConfig[];
+  harnesses: HarnessInfo[];
+  tasks: AgentTaskRecord[];
+  taskProgressMap: Record<string, AgentTaskProgressMeta>;
   streamingBusy: boolean;
   onContinueSteps: () => void;
   onLinkError: (msg: string) => void;
   onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
-}> = ({ entry, scenes, streamingBusy, onContinueSteps, onLinkError, onResolveApproval }) => {
+  onCancelTask: (taskId: string) => Promise<boolean>;
+  onViewDiff: () => void;
+}> = ({
+  entry,
+  scenes,
+  harnesses,
+  tasks,
+  taskProgressMap,
+  streamingBusy,
+  onContinueSteps,
+  onLinkError,
+  onResolveApproval,
+  onCancelTask,
+  onViewDiff
+}) => {
   const [traceOpen, setTraceOpen] = useState(false);
   const [reasoningOpen, setReasoningOpen] = useState(false);
   const [historyApprovalsOpen, setHistoryApprovalsOpen] = useState(false);
   const [expandedArgIds, setExpandedArgIds] = useState<Record<string, boolean>>({});
   const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
+
+  const harnessMeta = useMemo(
+    () => resolveHarnessDisplayMeta(entry.harnessId, harnesses),
+    [entry.harnessId, harnesses]
+  );
 
   const subagents = entry.subagents ?? [];
   const runningTools = entry.toolCalls.filter((t) => t.status === "running");
@@ -190,7 +435,10 @@ const AssistantMessageCard: React.FC<{
       <div className="msg-assistant">
         <div className="msg-head">
           <span className="agent-avatar">C</span>
-          <strong>CreaOne Main</strong>
+          <strong>{harnessMeta.id === "creaone-native" ? "CreaOne Main" : harnessMeta.shortLabel}</strong>
+          <span className={`harness-badge tone-${harnessMeta.badgeTone}`}>
+            {harnessMeta.shortLabel}
+          </span>
           {entry.scene && <span>· {resolveSceneMeta(entry.scene, scenes).label}</span>}
           {entry.modelId && <span style={{ fontFamily: "var(--font-mono)" }}>· {entry.modelId}</span>}
           {entry.isStreaming && <span style={{ color: "var(--accent)" }}>· 正在执行</span>}
@@ -326,6 +574,17 @@ const AssistantMessageCard: React.FC<{
               </div>
             )}
           </div>
+        )}
+
+        {/* 多 Agent 协同任务卡片列表 */}
+        {tasks.length > 0 && (
+          <AgentTaskCardsBlock
+            tasks={tasks}
+            harnesses={harnesses}
+            taskProgressMap={taskProgressMap}
+            onCancelTask={onCancelTask}
+            onViewDiff={onViewDiff}
+          />
         )}
 
         {/* 已处理审批记录紧凑折叠汇总栏（默认收起，避免历史审批卡片遮挡正文） */}
@@ -519,6 +778,13 @@ export const ChatStage: React.FC = () => {
     magpieStatus,
     selectedModelKey,
     setSelectedModelKey,
+    harnesses,
+    activeHarness,
+    activeHarnessInfo,
+    switchingHarness,
+    selectedHarnessModelId,
+    setSelectedHarnessModelId,
+    switchSessionHarness,
     cacheDirty,
     createSession,
     switchScene,
@@ -526,6 +792,20 @@ export const ChatStage: React.FC = () => {
     sendMessage,
     abortGeneration,
     resolveApproval,
+    sessionTasks,
+    taskProgressMap,
+    cancelAgentTask,
+    orchestrationProfile,
+    sessionWorkflows,
+    hasActiveWorkflow,
+    preflightOrchestration,
+    startWorkflow,
+    approveWorkflow,
+    abortWorkflow,
+    exportWorkflowMarkdown,
+    rightCollapsed,
+    toggleRightPanel,
+    setRightTab,
     addAttachedFiles,
     removeAttachedFile,
     setSelectedSkillId,
@@ -536,6 +816,7 @@ export const ChatStage: React.FC = () => {
 
   const [inputText, setInputText] = useState("");
   const [scenePopoverOpen, setScenePopoverOpen] = useState(false);
+  const [harnessPopoverOpen, setHarnessPopoverOpen] = useState(false);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
@@ -547,11 +828,89 @@ export const ChatStage: React.FC = () => {
   const [copiedUserEntryId, setCopiedUserEntryId] = useState<string | null>(null);
   const [editingMessageMeta, setEditingMessageMeta] = useState<{ entryId: string; preview: string } | null>(null);
   const [draftBeforeEdit, setDraftBeforeEdit] = useState<string | null>(null);
+  const [orchestrateBarOpen, setOrchestrateBarOpen] = useState(false);
+  const [orchestrateMode, setOrchestrateMode] = useState<WorkflowRunMode>("full");
+  const [orchestrating, setOrchestrating] = useState(false);
+  const [preflightBlocker, setPreflightBlocker] = useState<{
+    prompt: string;
+    mode: WorkflowRunMode;
+    result: OrchestrationPreflightResult;
+  } | null>(null);
   const copyResetTimerRef = useRef<number | null>(null);
+
+  /** 将会话多 Agent 任务按 parentTurnId 归类（无匹配 turnId 的归入汇总区） */
+  const { tasksByTurnId, orphanTasks } = useMemo(() => {
+    const turnIds = new Set<string>();
+    for (const entry of chatEntries) {
+      if (entry.role === "assistant" && entry.turnId) {
+        turnIds.add(entry.turnId);
+      }
+    }
+    const grouped = new Map<string, AgentTaskRecord[]>();
+    const orphans: AgentTaskRecord[] = [];
+    // 在单轮内按派单先后正序展示
+    const chronological = [...sessionTasks].sort(
+      (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+    );
+    for (const task of chronological) {
+      if (task.parentTurnId && turnIds.has(task.parentTurnId)) {
+        const list = grouped.get(task.parentTurnId) ?? [];
+        list.push(task);
+        grouped.set(task.parentTurnId, list);
+      } else {
+        orphans.push(task);
+      }
+    }
+    return { tasksByTurnId: grouped, orphanTasks: orphans };
+  }, [chatEntries, sessionTasks]);
+
+  /** 将普通对话条目与多 Agent 闭环流水线卡片按时间顺序穿插归并展示 */
+  const timelineItems = useMemo(() => {
+    const items: Array<
+      | { kind: "entry"; key: string; ts: number; order: number; entry: ChatEntry }
+      | { kind: "workflow"; key: string; ts: number; order: number; run: WorkflowRun }
+    > = [];
+
+    chatEntries.forEach((entry, idx) => {
+      const parsed = entry.createdAt ? Date.parse(entry.createdAt) : Number.NaN;
+      items.push({
+        kind: "entry",
+        key: `entry-${entry.id}`,
+        ts: Number.isNaN(parsed) ? idx : parsed,
+        order: idx,
+        entry
+      });
+    });
+
+    const sortedRuns = sortWorkflowRunsForTimeline(
+      filterWorkflowRunsBySession(sessionWorkflows, activeSession?.id ?? null)
+    );
+    sortedRuns.forEach((run, idx) => {
+      const parsed = run.createdAt ? Date.parse(run.createdAt) : Number.NaN;
+      items.push({
+        kind: "workflow",
+        key: `wf-${run.id}`,
+        ts: Number.isNaN(parsed) ? 1e15 + idx : parsed,
+        order: 100000 + idx,
+        run
+      });
+    });
+
+    items.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.order - b.order));
+    return items;
+  }, [chatEntries, sessionWorkflows, activeSession?.id]);
+
+  const handleOpenTaskDiffPanel = () => {
+    if (rightCollapsed) {
+      toggleRightPanel();
+    }
+    setRightTab("diff");
+  };
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scenePopoverWrapRef = useRef<HTMLDivElement | null>(null);
+  const harnessPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const permPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
@@ -562,6 +921,7 @@ export const ChatStage: React.FC = () => {
     setEditingMessageMeta(null);
     setDraftBeforeEdit(null);
     setCopiedUserEntryId(null);
+    setPreflightBlocker(null);
   }, [activeSession?.id]);
 
   useEffect(() => {
@@ -572,20 +932,23 @@ export const ChatStage: React.FC = () => {
     };
   }, []);
 
-  /** 消息更新时自动滚动到底部 */
+  /** 消息或流水线状态更新时自动滚动到底部 */
   useEffect(() => {
     const el = chatScrollRef.current;
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [chatEntries, activeSession?.id]);
+  }, [chatEntries, sessionWorkflows, activeSession?.id]);
 
-  /** 点击外部关闭场景、权限与模型选择气泡 */
+  /** 点击外部关闭场景、引擎、权限与模型选择气泡 */
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       const target = e.target as Node;
       if (scenePopoverWrapRef.current && !scenePopoverWrapRef.current.contains(target)) {
         setScenePopoverOpen(false);
+      }
+      if (harnessPopoverWrapRef.current && !harnessPopoverWrapRef.current.contains(target)) {
+        setHarnessPopoverOpen(false);
       }
       if (permPopoverWrapRef.current && !permPopoverWrapRef.current.contains(target)) {
         setPermPopoverOpen(false);
@@ -619,6 +982,32 @@ export const ChatStage: React.FC = () => {
     () => resolvePermissionModeMeta(activePermissionMode),
     [activePermissionMode]
   );
+
+  const activeHarnessMeta = useMemo(
+    () => resolveHarnessDisplayMeta(activeHarness, harnesses),
+    [activeHarness, harnesses]
+  );
+
+  const showPersonalHarnessHint = useMemo(
+    () => shouldShowPersonalHarnessHint(activeWorkspace?.kind, activeHarness, harnesses),
+    [activeWorkspace?.kind, activeHarness, harnesses]
+  );
+
+  const externalHarnessModels = useMemo(() => {
+    if (activeHarness === "creaone-native") return [];
+    const q = modelSearchQuery.trim().toLowerCase();
+    const list = activeHarnessInfo.models ?? [];
+    if (!q) return list;
+    return list.filter(
+      (m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q)
+    );
+  }, [activeHarness, activeHarnessInfo.models, modelSearchQuery]);
+
+  const selectedExternalModelOption = useMemo(() => {
+    if (activeHarness === "creaone-native") return null;
+    const list = activeHarnessInfo.models ?? [];
+    return list.find((m) => m.id === selectedHarnessModelId) ?? null;
+  }, [activeHarness, activeHarnessInfo.models, selectedHarnessModelId]);
 
   /** 仅展示已启用且所属插件未停用/未隔离的 Skills */
   const enabledSkills = useMemo(
@@ -727,8 +1116,74 @@ export const ChatStage: React.FC = () => {
   const clampedSlashIndex =
     activeSlashCount > 0 ? Math.min(slashActiveIndex, activeSlashCount - 1) : 0;
 
+  /** 发起多 Agent 闭环编排流水线（含启动前引擎就绪预检与回退拦截） */
+  const launchOrchestration = async (
+    rawPrompt: string,
+    mode: WorkflowRunMode,
+    fallbackUnavailableToNative = false
+  ): Promise<boolean> => {
+    if (orchestrating || isStreaming || sending) return false;
+    if (hasActiveWorkflow) {
+      pushToast("当前会话已有活跃的闭环编排流水线，请等待或中止后再发起", "error");
+      return false;
+    }
+
+    let prompt = rawPrompt.trim();
+    if (!prompt && mode === "review_only") {
+      prompt = "请对当前工作区代码进行全面只读审测，识别潜在缺陷并按责任端自动返工修复";
+    }
+    if (!prompt) {
+      pushToast("请输入要协同编排的需求内容", "error");
+      setOrchestrateBarOpen(true);
+      textareaRef.current?.focus();
+      return false;
+    }
+
+    setOrchestrating(true);
+    try {
+      if (!fallbackUnavailableToNative) {
+        const preflight = await preflightOrchestration({ mode });
+        if (preflight && !preflight.ok) {
+          setPreflightBlocker({
+            prompt,
+            mode,
+            result: preflight
+          });
+          return false;
+        }
+      }
+
+      const run = await startWorkflow({
+        prompt,
+        mode,
+        ...(fallbackUnavailableToNative ? { fallbackUnavailableToNative: true } : {})
+      });
+      if (!run) return false;
+
+      setPreflightBlocker(null);
+      setOrchestrateBarOpen(false);
+      setInputText("");
+      setEditingMessageMeta(null);
+      setDraftBeforeEdit(null);
+      setSlashSubView(null);
+      setSlashDismissed(false);
+      return true;
+    } finally {
+      setOrchestrating(false);
+    }
+  };
+
   /** 执行一级斜杠命令 */
   const executeSlashCommand = (cmdId: SlashCommandId) => {
+    if (cmdId === "/orchestrate") {
+      setInputText("");
+      setSlashSubView(null);
+      setSlashDismissed(false);
+      setSlashActiveIndex(0);
+      setOrchestrateBarOpen(true);
+      textareaRef.current?.focus();
+      return;
+    }
     if (cmdId === "/skill") {
       setSlashSubView("skill");
       setInputText("/skill ");
@@ -779,7 +1234,28 @@ export const ChatStage: React.FC = () => {
   };
 
   const handleSend = async () => {
-    if (!inputText.trim() || sending || isStreaming) return;
+    if (sending || isStreaming || orchestrating) return;
+    const cmdMatch = parseOrchestrateCommand(inputText);
+    if (cmdMatch.matched) {
+      if (!cmdMatch.prompt && orchestrateMode !== "review_only") {
+        setInputText("");
+        setSlashSubView(null);
+        setSlashDismissed(false);
+        setOrchestrateBarOpen(true);
+        pushToast("请在输入框填写研发需求后，点击「⚡ 发起闭环编排」", "info");
+        textareaRef.current?.focus();
+        return;
+      }
+      await launchOrchestration(cmdMatch.prompt, orchestrateMode);
+      return;
+    }
+
+    if (orchestrateBarOpen) {
+      await launchOrchestration(inputText, orchestrateMode);
+      return;
+    }
+
+    if (!inputText.trim()) return;
     setSending(true);
     const content = inputText;
     const prevEditingMeta = editingMessageMeta;
@@ -957,7 +1433,7 @@ export const ChatStage: React.FC = () => {
           <div className="empty-stage">
             <div style={{ fontSize: 13, color: "var(--text-muted)" }}>正在加载会话历史与快照…</div>
           </div>
-        ) : chatEntries.length === 0 ? (
+        ) : timelineItems.length === 0 && orphanTasks.length === 0 ? (
           <div className="empty-stage anim-in">
             <div className="empty-stage-title">
               {activeWorkspace ? `${activeWorkspace.name} · 工作台已就绪` : "CreaOne Workbench"}
@@ -969,7 +1445,7 @@ export const ChatStage: React.FC = () => {
                   ，授权根目录为 <code>{activeWorkspace.rootPath}</code>
                 </>
               ) : null}
-              。输入指令或拖入文件开始协作，所有代码写操作前均自动保存快照。
+              。输入指令或拖入文件开始协作，也可点击下方「⚡ 协同编排」或输入 <code>/orchestrate</code> 启动多 Agent 闭环流水线。
             </p>
             {runtimeStatus === "online" && models.length === 0 && (
               <button
@@ -982,9 +1458,26 @@ export const ChatStage: React.FC = () => {
             )}
           </div>
         ) : (
-          chatEntries.map((entry) =>
-            entry.role === "system" && entry.type === "session_compacted" ? (
+          timelineItems.map((item) => {
+            if (item.kind === "workflow") {
+              return (
+                <WorkflowRunCard
+                  key={item.key}
+                  run={item.run}
+                  harnesses={harnesses}
+                  onApprove={approveWorkflow}
+                  onAbort={abortWorkflow}
+                  onExport={exportWorkflowMarkdown}
+                  onOpenDiffPanel={handleOpenTaskDiffPanel}
+                  onLinkError={(msg) => pushToast(msg, "error")}
+                />
+              );
+            }
+            const entry = item.entry;
+            return entry.role === "system" && entry.type === "session_compacted" ? (
               <CompactedSummaryCard key={entry.id} entry={entry} />
+            ) : entry.role === "system" && entry.type === "harness_switched" ? (
+              <HarnessSwitchedCard key={entry.id} entry={entry} harnesses={harnesses} />
             ) : entry.role === "system" ? (
               <div key={entry.id} className="msg-row anim-in">
                 <div className="compact-divider">
@@ -1036,13 +1529,32 @@ export const ChatStage: React.FC = () => {
                 key={entry.id}
                 entry={entry}
                 scenes={scenes}
+                harnesses={harnesses}
+                tasks={entry.turnId ? (tasksByTurnId.get(entry.turnId) ?? []) : []}
+                taskProgressMap={taskProgressMap}
                 streamingBusy={isStreaming || sending}
                 onContinueSteps={handleContinueRemainingSteps}
                 onLinkError={(msg) => pushToast(msg, "error")}
                 onResolveApproval={resolveApproval}
+                onCancelTask={cancelAgentTask}
+                onViewDiff={handleOpenTaskDiffPanel}
               />
-            )
-          )
+            );
+          })
+        )}
+        {orphanTasks.length > 0 && (
+          <div className="msg-row anim-in">
+            <div className="msg-assistant">
+              <AgentTaskCardsBlock
+                tasks={orphanTasks}
+                harnesses={harnesses}
+                taskProgressMap={taskProgressMap}
+                title="当前会话协同任务汇总"
+                onCancelTask={cancelAgentTask}
+                onViewDiff={handleOpenTaskDiffPanel}
+              />
+            </div>
+          </div>
         )}
       </div>
 
@@ -1135,6 +1647,140 @@ export const ChatStage: React.FC = () => {
             </div>
           )}
 
+          {/* 多 Agent 编排缺失引擎预检拦截交互面板 */}
+          {preflightBlocker && (
+            <div className="orch-preflight-blocker" role="alert">
+              <div className="orch-preflight-head">
+                <strong>⚠ 部分编排角色引擎未就绪，已拦截本次启动</strong>
+                <button
+                  type="button"
+                  className="composer-edit-cancel"
+                  onClick={() => setPreflightBlocker(null)}
+                >
+                  关闭
+                </button>
+              </div>
+              <div className="orch-preflight-desc">
+                为保证分工结果符合预期，CreaOne 不会静默替换您配置的引擎。以下角色当前不可用或尚未登录认证：
+              </div>
+              <div className="orch-preflight-missing">
+                {preflightBlocker.result.missing.map((item) => {
+                  const roleMeta = ORCHESTRATION_ROLE_META[item.role];
+                  return (
+                    <div key={`${item.role}-${item.harnessId}`} className="orch-preflight-missing-item">
+                      <span className="orch-preflight-role">
+                        {roleMeta.icon} {roleMeta.label}
+                      </span>
+                      <span className="source-tag">{item.name || item.harnessId}</span>
+                      <span className="orch-preflight-reason">{item.reason}</span>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="orch-preflight-actions">
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  disabled={orchestrating}
+                  onClick={() => {
+                    setPreflightBlocker(null);
+                    openSettings("orchestration");
+                  }}
+                >
+                  ⚙ 去设置调整
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-accent"
+                  disabled={orchestrating}
+                  onClick={() =>
+                    void launchOrchestration(preflightBlocker.prompt, preflightBlocker.mode, true)
+                  }
+                >
+                  {orchestrating ? "启动中…" : "⚡ 本次临时回退为 CreaOne 内置并启动"}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 轻量「协同编排」启动条：模式选择 + 4 角色就绪预览 */}
+          {orchestrateBarOpen && (
+            <div className="orch-launch-bar">
+              <div className="orch-launch-head">
+                <div className="orch-launch-title">
+                  <span>⚡ 多 Agent 闭环协同编排</span>
+                  <div className="orch-mode-pills" role="group" aria-label="编排执行模式">
+                    {WORKFLOW_MODE_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`orch-mode-pill ${orchestrateMode === opt.id ? "active" : ""}`}
+                        onClick={() => setOrchestrateMode(opt.id)}
+                        title={opt.description}
+                      >
+                        {opt.shortLabel}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="composer-edit-cancel"
+                    onClick={() => openSettings("orchestration")}
+                  >
+                    ⚙ 编排规则
+                  </button>
+                  <button
+                    type="button"
+                    className="composer-edit-cancel"
+                    onClick={() => setOrchestrateBarOpen(false)}
+                  >
+                    收起
+                  </button>
+                </div>
+              </div>
+
+              <div className="orch-launch-roles">
+                {resolveModeRequiredRoles(orchestrateMode).map((roleId) => {
+                  const roleMeta = ORCHESTRATION_ROLE_META[roleId];
+                  const cfg = orchestrationProfile.roles[roleId];
+                  const hInfo = harnesses.find((h) => h.id === cfg.harnessId);
+                  const hMeta = resolveHarnessDisplayMeta(cfg.harnessId, harnesses);
+                  const ready = Boolean(hInfo?.available && hInfo?.authenticated);
+                  const dotCls = ready ? "ready" : hInfo?.available ? "unauth" : "offline";
+                  return (
+                    <span
+                      key={roleId}
+                      className="orch-launch-role-chip"
+                      title={`${roleMeta.label} -> ${hMeta.name}${cfg.modelId ? ` (${cfg.modelId})` : ""}${hInfo?.reason ? `\n${hInfo.reason}` : ""}`}
+                    >
+                      <span className={`harness-dot ${dotCls}`} />
+                      <span>
+                        {roleMeta.shortLabel}: {hMeta.shortLabel}
+                      </span>
+                    </span>
+                  );
+                })}
+                <button
+                  type="button"
+                  className="btn btn-accent"
+                  style={{ marginLeft: "auto", padding: "3px 10px", fontSize: 11.5 }}
+                  disabled={
+                    runtimeStatus !== "online" ||
+                    orchestrating ||
+                    isStreaming ||
+                    hasActiveWorkflow ||
+                    (orchestrateMode !== "review_only" && !inputText.trim())
+                  }
+                  onClick={() => void launchOrchestration(inputText, orchestrateMode)}
+                >
+                  {orchestrating ? "预检中…" : "⚡ 发起闭环编排"}
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* 历史消息编辑回填提示条 */}
           {editingMessageMeta && (
             <div className="composer-edit-banner">
@@ -1148,6 +1794,23 @@ export const ChatStage: React.FC = () => {
                 onClick={handleCancelEditMessage}
               >
                 取消编辑
+              </button>
+            </div>
+          )}
+
+          {/* 个人办公空间选择外部编码引擎时的轻量提示 */}
+          {showPersonalHarnessHint && (
+            <div className="composer-harness-hint">
+              <span>
+                💡 当前为个人办公空间，外部编码引擎（{activeHarnessMeta.shortLabel}）暂不支持内置办公文档导出与工作浏览器工具；处理表格/Word/网页任务建议切回 CreaOne 内置。
+              </span>
+              <button
+                type="button"
+                className="composer-harness-hint-btn"
+                disabled={isStreaming || switchingHarness}
+                onClick={() => void switchSessionHarness("creaone-native")}
+              >
+                切回内置
               </button>
             </div>
           )}
@@ -1179,11 +1842,138 @@ export const ChatStage: React.FC = () => {
             value={inputText}
             onChange={(e) => handleInputChange(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="输入任务指令，/ 调用命令，可拖入文件（Enter 发送，Shift+Enter 换行）"
+            placeholder={
+              orchestrateBarOpen
+                ? "输入闭环编排研发需求（Enter 或点击「发起闭环编排」启动：规划 -> 门禁 -> 实现 -> 审测）"
+                : "输入任务指令，/ 调用命令（含 /orchestrate），可拖入文件（Enter 发送，Shift+Enter 换行）"
+            }
           />
 
           <div className="composer-bar">
             <div className="composer-tools">
+              {/* 输入框左下角：Agent 引擎切换选择器 */}
+              <div className="composer-harness-wrap" ref={harnessPopoverWrapRef}>
+                <button
+                  type="button"
+                  className={`composer-harness-trigger tone-${activeHarnessMeta.badgeTone} ${
+                    harnessPopoverOpen ? "open" : ""
+                  }`}
+                  disabled={switchingHarness}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setScenePopoverOpen(false);
+                    setPermPopoverOpen(false);
+                    setPendingFullConfirm(false);
+                    setModelPopoverOpen(false);
+                    setHarnessPopoverOpen((v) => !v);
+                  }}
+                  title={`当前执行引擎：${activeHarnessMeta.name}${
+                    activeHarnessInfo.version ? ` (${activeHarnessInfo.version})` : ""
+                  }${activeHarnessInfo.reason ? `\n状态说明：${activeHarnessInfo.reason}` : ""}`}
+                >
+                  <span
+                    className={`harness-dot ${
+                      activeHarnessInfo.available
+                        ? activeHarnessInfo.authenticated
+                          ? "ready"
+                          : "unauth"
+                        : "offline"
+                    }`}
+                  />
+                  <span className="harness-trigger-name">{activeHarnessMeta.shortLabel}</span>
+                  <span className="model-trigger-caret">▾</span>
+                </button>
+
+                {harnessPopoverOpen && (
+                  <div
+                    className="composer-harness-popover"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setHarnessPopoverOpen(false);
+                        textareaRef.current?.focus();
+                      }
+                    }}
+                  >
+                    <div className="scene-popover-head">
+                      选择 Agent 执行引擎（同会话无损/增量切换）
+                    </div>
+                    <div className="scene-popover-list">
+                      {harnesses.map((h) => {
+                        const isCur = h.id === activeHarness;
+                        const canSelect = h.available && h.capabilities.canBeMaster && !isStreaming && !switchingHarness;
+                        const dotCls = h.available ? (h.authenticated ? "ready" : "unauth") : "offline";
+                        const statusText = !h.available
+                          ? "不可用"
+                          : !h.authenticated
+                            ? "未登录"
+                            : h.version && h.version !== "builtin"
+                              ? `v${h.version}`
+                              : "就绪";
+
+                        return (
+                          <button
+                            key={h.id}
+                            type="button"
+                            disabled={!canSelect && !isCur}
+                            className={`composer-scene-opt composer-harness-opt ${isCur ? "active" : ""} ${
+                              !h.available ? "disabled" : ""
+                            }`}
+                            onClick={() => {
+                              setHarnessPopoverOpen(false);
+                              if (!isCur && canSelect) {
+                                void switchSessionHarness(h.id);
+                              }
+                              textareaRef.current?.focus();
+                            }}
+                          >
+                            <div className="scene-opt-main">
+                              <div className="scene-opt-title">
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                  <span className={`harness-dot ${dotCls}`} />
+                                  <span>{h.name}</span>
+                                  {(h.kind === "acp" || h.id.startsWith("acp-")) && (
+                                    <span className="harness-badge tone-acp">ACP</span>
+                                  )}
+                                </span>
+                                <span
+                                  className={`source-tag ${
+                                    !h.available ? "" : h.authenticated ? "builtin" : "local"
+                                  }`}
+                                >
+                                  {statusText}
+                                </span>
+                              </div>
+                              <div className="scene-opt-desc">
+                                {!h.available || !h.authenticated
+                                  ? h.reason || "请前往设置中心检测 CLI 路径或完成登录认证"
+                                  : h.id === "creaone-native"
+                                    ? "支持全部内置办公导出、双会话工作浏览器与快照回滚"
+                                    : "支持代码读写、命令执行、审批穿透与 Git Checkpoint 回滚"}
+                              </div>
+                            </div>
+                            {isCur && <span className="model-check">✓</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="model-popover-foot">
+                      <button
+                        type="button"
+                        className="model-manage-link"
+                        onClick={() => {
+                          setHarnessPopoverOpen(false);
+                          openSettings("harnesses");
+                        }}
+                      >
+                        ⚙ 管理 Agent 引擎路径、认证与重新检测
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* 输入框左下角：场景下拉选择器（含自定义入口） */}
               <div className="composer-scene-wrap" ref={scenePopoverWrapRef}>
                 <button
@@ -1191,6 +1981,7 @@ export const ChatStage: React.FC = () => {
                   className={`composer-scene-trigger ${scenePopoverOpen ? "open" : ""}`}
                   onClick={(e) => {
                     e.stopPropagation();
+                    setHarnessPopoverOpen(false);
                     setPermPopoverOpen(false);
                     setPendingFullConfirm(false);
                     setModelPopoverOpen(false);
@@ -1267,6 +2058,7 @@ export const ChatStage: React.FC = () => {
                   className={`composer-perm-trigger mode-${activePermissionMode} ${permPopoverOpen ? "open" : ""}`}
                   onClick={(e) => {
                     e.stopPropagation();
+                    setHarnessPopoverOpen(false);
                     setScenePopoverOpen(false);
                     setModelPopoverOpen(false);
                     setPendingFullConfirm(false);
@@ -1418,6 +2210,18 @@ export const ChatStage: React.FC = () => {
               >
                 📎 附加文件
               </button>
+              <button
+                type="button"
+                className={`btn btn-subtle orch-composer-trigger ${orchestrateBarOpen ? "active" : ""}`}
+                style={{ padding: "4px 9px", fontSize: 12 }}
+                onClick={() => {
+                  setOrchestrateBarOpen((v) => !v);
+                  textareaRef.current?.focus();
+                }}
+                title="展开多 Agent 闭环编排启动条（/orchestrate）"
+              >
+                ⚡ 协同编排
+              </button>
             </div>
 
             {/* 右侧操作组：右下角可搜索模型选择器 + 发送/停止按钮 */}
@@ -1428,18 +2232,33 @@ export const ChatStage: React.FC = () => {
                   className={`composer-model-trigger ${modelPopoverOpen ? "open" : ""}`}
                   onClick={(e) => {
                     e.stopPropagation();
+                    setHarnessPopoverOpen(false);
                     setScenePopoverOpen(false);
                     setPermPopoverOpen(false);
                     setPendingFullConfirm(false);
                     setModelPopoverOpen((v) => !v);
                   }}
                   title={
-                    selectedModelMeta
-                      ? `当前模型：${selectedModelMeta.triggerLabel} (${selectedModelMeta.modelId})\n供应商：${selectedModelMeta.providerName}\n上下文窗口：${selectedModelMeta.contextWindowTag}`
-                      : "尚未配置模型，点击查看或前往设置"
+                    activeHarness !== "creaone-native"
+                      ? `当前引擎：${activeHarnessMeta.name}\n模型：${selectedHarnessModelId || "默认模型"}`
+                      : selectedModelMeta
+                        ? `当前模型：${selectedModelMeta.triggerLabel} (${selectedModelMeta.modelId})\n供应商：${selectedModelMeta.providerName}\n上下文窗口：${selectedModelMeta.contextWindowTag}`
+                        : "尚未配置模型，点击查看或前往设置"
                   }
                 >
-                  {selectedModelMeta ? (
+                  {activeHarness !== "creaone-native" ? (
+                    <>
+                      <span className={`harness-dot ${activeHarnessInfo.available ? "ready" : "offline"}`} />
+                      <span className="model-trigger-name">
+                        {selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}
+                      </span>
+                      <span className="model-trigger-ctx">
+                        {formatContextWindowTag(
+                          selectedExternalModelOption?.contextWindow ?? safeContextWindow
+                        )}
+                      </span>
+                    </>
+                  ) : selectedModelMeta ? (
                     <>
                       <span className={`model-dot ${selectedModelMeta.isRoutingGroup ? "routing" : ""}`} />
                       <span className="model-trigger-name">{selectedModelMeta.triggerLabel}</span>
@@ -1470,86 +2289,174 @@ export const ChatStage: React.FC = () => {
                         className="form-input model-popover-search"
                         value={modelSearchQuery}
                         onChange={(e) => setModelSearchQuery(e.target.value)}
-                        placeholder="搜索模型名称、路由组或供应商…"
+                        placeholder={
+                          activeHarness !== "creaone-native"
+                            ? `搜索 ${activeHarnessMeta.shortLabel} 模型…`
+                            : "搜索模型名称、路由组或供应商…"
+                        }
                       />
                     </div>
 
-                    {modelOptions.length === 0 ? (
-                      <div className="model-popover-empty">
-                        <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                          尚未配置可用模型或 Magpie 本地路由。
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-accent"
-                          style={{ padding: "5px 10px", fontSize: 12 }}
-                          onClick={() => {
-                            setModelPopoverOpen(false);
-                            openSettings("models");
-                          }}
-                        >
-                          前往设置 → 模型配置
-                        </button>
-                      </div>
-                    ) : groupedModelOptions.length === 0 ? (
-                      <div className="model-popover-empty">
-                        <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                          未匹配到相关模型，请尝试其他关键词。
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="model-popover-list">
-                        {groupedModelOptions.map((grp) => (
-                          <div key={grp.providerId} className="model-group">
-                            <div className="model-group-label">{grp.providerName}</div>
-                            {grp.items.map((opt) => {
-                              const active = selectedModelMeta?.key === opt.key;
-                              return (
-                                <button
-                                  key={opt.key}
-                                  type="button"
-                                  className={`composer-model-opt ${active ? "active" : ""}`}
-                                  onClick={() => {
-                                    setSelectedModelKey(opt.key);
-                                    setModelPopoverOpen(false);
-                                    textareaRef.current?.focus();
-                                  }}
-                                >
-                                  <div className="model-opt-left">
-                                    <div className="model-opt-title">
-                                      {opt.isRoutingGroup && (
-                                        <span className="routing-badge">路由组</span>
-                                      )}
-                                      <span className="model-opt-name">{opt.displayName}</span>
-                                    </div>
-                                    {opt.displayName !== opt.modelId && (
-                                      <div className="model-opt-sub">{opt.modelId}</div>
-                                    )}
-                                  </div>
-                                  <div className="model-opt-right">
-                                    <span className="model-ctx-tag">{opt.contextWindowTag}</span>
-                                    {active && <span className="model-check">✓</span>}
-                                  </div>
-                                </button>
-                              );
-                            })}
+                    {activeHarness !== "creaone-native" ? (
+                      <>
+                        {(activeHarnessInfo.models ?? []).length === 0 ? (
+                          <div className="model-popover-empty">
+                            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                              未检测到 {activeHarnessMeta.shortLabel} 预置模型清单，将使用默认配置
+                              {selectedHarnessModelId ? `（${selectedHarnessModelId}）` : ""}。
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-accent"
+                              style={{ padding: "5px 10px", fontSize: 12 }}
+                              onClick={() => {
+                                setModelPopoverOpen(false);
+                                openSettings("harnesses");
+                              }}
+                            >
+                              前往设置 → Agent 引擎
+                            </button>
                           </div>
-                        ))}
-                      </div>
-                    )}
+                        ) : externalHarnessModels.length === 0 ? (
+                          <div className="model-popover-empty">
+                            <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                              未匹配到相关模型，请尝试其他关键词。
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="model-popover-list">
+                            <div className="model-group">
+                              <div className="model-group-label">{activeHarnessMeta.name} 模型</div>
+                              {externalHarnessModels.map((opt) => {
+                                const active = selectedHarnessModelId === opt.id;
+                                return (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    className={`composer-model-opt ${active ? "active" : ""}`}
+                                    onClick={() => {
+                                      setSelectedHarnessModelId(activeHarness, opt.id);
+                                      setModelPopoverOpen(false);
+                                      textareaRef.current?.focus();
+                                    }}
+                                  >
+                                    <div className="model-opt-left">
+                                      <div className="model-opt-title">
+                                        {opt.isDefault && <span className="routing-badge">默认</span>}
+                                        <span className="model-opt-name">{opt.label || opt.id}</span>
+                                      </div>
+                                      {opt.label && opt.label !== opt.id && (
+                                        <div className="model-opt-sub">{opt.id}</div>
+                                      )}
+                                    </div>
+                                    <div className="model-opt-right">
+                                      {typeof opt.contextWindow === "number" && opt.contextWindow > 0 && (
+                                        <span className="model-ctx-tag">
+                                          {formatContextWindowTag(opt.contextWindow)}
+                                        </span>
+                                      )}
+                                      {active && <span className="model-check">✓</span>}
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
 
-                    <div className="model-popover-foot">
-                      <button
-                        type="button"
-                        className="model-manage-link"
-                        onClick={() => {
-                          setModelPopoverOpen(false);
-                          openSettings("models");
-                        }}
-                      >
-                        ⚙ 管理模型供应商与 Magpie 路由
-                      </button>
-                    </div>
+                        <div className="model-popover-foot">
+                          <button
+                            type="button"
+                            className="model-manage-link"
+                            onClick={() => {
+                              setModelPopoverOpen(false);
+                              openSettings("harnesses");
+                            }}
+                          >
+                            ⚙ 配置 {activeHarnessMeta.shortLabel} 路径与默认模型
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        {modelOptions.length === 0 ? (
+                          <div className="model-popover-empty">
+                            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                              尚未配置可用模型或 Magpie 本地路由。
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-accent"
+                              style={{ padding: "5px 10px", fontSize: 12 }}
+                              onClick={() => {
+                                setModelPopoverOpen(false);
+                                openSettings("models");
+                              }}
+                            >
+                              前往设置 → 模型配置
+                            </button>
+                          </div>
+                        ) : groupedModelOptions.length === 0 ? (
+                          <div className="model-popover-empty">
+                            <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                              未匹配到相关模型，请尝试其他关键词。
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="model-popover-list">
+                            {groupedModelOptions.map((grp) => (
+                              <div key={grp.providerId} className="model-group">
+                                <div className="model-group-label">{grp.providerName}</div>
+                                {grp.items.map((opt) => {
+                                  const active = selectedModelMeta?.key === opt.key;
+                                  return (
+                                    <button
+                                      key={opt.key}
+                                      type="button"
+                                      className={`composer-model-opt ${active ? "active" : ""}`}
+                                      onClick={() => {
+                                        setSelectedModelKey(opt.key);
+                                        setModelPopoverOpen(false);
+                                        textareaRef.current?.focus();
+                                      }}
+                                    >
+                                      <div className="model-opt-left">
+                                        <div className="model-opt-title">
+                                          {opt.isRoutingGroup && (
+                                            <span className="routing-badge">路由组</span>
+                                          )}
+                                          <span className="model-opt-name">{opt.displayName}</span>
+                                        </div>
+                                        {opt.displayName !== opt.modelId && (
+                                          <div className="model-opt-sub">{opt.modelId}</div>
+                                        )}
+                                      </div>
+                                      <div className="model-opt-right">
+                                        <span className="model-ctx-tag">{opt.contextWindowTag}</span>
+                                        {active && <span className="model-check">✓</span>}
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="model-popover-foot">
+                          <button
+                            type="button"
+                            className="model-manage-link"
+                            onClick={() => {
+                              setModelPopoverOpen(false);
+                              openSettings("models");
+                            }}
+                          >
+                            ⚙ 管理模型供应商与 Magpie 路由
+                          </button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -1562,10 +2469,23 @@ export const ChatStage: React.FC = () => {
                 <button
                   type="button"
                   className="send-btn"
-                  disabled={runtimeStatus !== "online" || sending || !inputText.trim()}
+                  disabled={
+                    runtimeStatus !== "online" ||
+                    sending ||
+                    orchestrating ||
+                    (orchestrateBarOpen
+                      ? orchestrateMode !== "review_only" && !inputText.trim()
+                      : !inputText.trim())
+                  }
                   onClick={() => void handleSend()}
                 >
-                  {sending ? "发送中…" : "发送 ↵"}
+                  {orchestrating
+                    ? "启动中…"
+                    : sending
+                      ? "发送中…"
+                      : orchestrateBarOpen
+                        ? "⚡ 发起编排"
+                        : "发送 ↵"}
                 </button>
               )}
             </div>

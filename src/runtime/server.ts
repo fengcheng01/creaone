@@ -8,12 +8,15 @@ import { z } from 'zod';
 import { dataHome } from '../platform/paths.ts';
 import {
   agentConfigPatchSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
-  checkWorkspaceProjectActionsSchema, emptyBodySchema, saveWorkspaceProjectActionsSchema, sceneCreateSchema, sceneUpdateSchema, schemas,
-  updateCheckSchema, updatePatchSchema, VERSION, zipBytesLimit,
+  checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, emptyBodySchema, mergeTaskSchema, revertCheckpointSchema, saveWorkspaceProjectActionsSchema,
+  NATIVE_HARNESS, orchestrationPreflightSchema, orchestrationProfilePatchSchema, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
+  updateCheckSchema, updateHarnessConfigSchema, updatePatchSchema, VERSION, workflowApproveSchema, workflowStartSchema, zipBytesLimit,
 } from '../shared/contract.ts';
-import type { HostBridge, RuntimeConfig } from '../shared/contract.ts';
+import type { CreateAcpHarnessInput, DeleteAcpHarnessResult, HostBridge, RuntimeConfig } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
-import { Store } from '../storage/db.ts';
+import { publicAgentTask, Store } from '../storage/db.ts';
+import type { StoredAcpHarness } from '../storage/db.ts';
+import { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { Snapshots } from '../storage/snapshots.ts';
 import { McpManager } from '../tools/mcp-manager.ts';
 import { exportExcelToWorkspace, exportWordToWorkspace } from '../tools/office-tools.ts';
@@ -26,9 +29,20 @@ import { scanSkills } from '../tools/skill-scanner.ts';
 import { AgentLoop } from './agent-loop.ts';
 import { BrowserManager } from './browser-manager.ts';
 import { EventStreams } from './event-stream.ts';
+import { AcpAdapter, ACP_HARNESS_PRESETS, createBuiltinAcpHarnesses } from './harnesses/acp-adapter.ts';
+import { ClaudeCodeAdapter } from './harnesses/claude-code-adapter.ts';
+import { CodexAdapter } from './harnesses/codex-adapter.ts';
+import { NativeAdapter } from './harnesses/native-adapter.ts';
+import { HarnessRegistry } from './harnesses/registry.ts';
+import { SessionRouter } from './harnesses/session-router.ts';
+import type { HarnessAdapter } from './harnesses/types.ts';
 import { magpieStatus, syncToStore } from './magpie.ts';
 import { Models, publicProvider } from './models.ts';
+import { OrchestratorEngine } from './orchestrator.ts';
+import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
+import { persistentPermissionGate } from './permission-gate.ts';
 import { checkUpdate } from './updater.ts';
+import { ORCHESTRATION_PRESETS, WorkflowPipelineEngine } from './workflow-pipeline.ts';
 
 const prefix = '/api/v1';
 const maxBodyBytes = 4 * 1024 * 1024;
@@ -42,6 +56,7 @@ interface RuntimeOptions {
   appPath?: string;
   version?: string;
   projectActionExecutor?: ProjectActionExecutor;
+  externalHarnesses?: HarnessAdapter[];
 }
 
 export interface Runtime {
@@ -94,15 +109,32 @@ function validToken(token: string, supplied: string | null | undefined) {
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
+function acpHarnessId(input: CreateAcpHarnessInput, registry: HarnessRegistry) {
+  if (input.id) {
+    if (registry.has(input.id)) throw new ApiError(40901, '引擎标识已存在');
+    return input.id;
+  }
+  const slug = input.name.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '');
+  const base = slug.length >= 2 ? slug : input.presetId ?? (slug ? slug + '-agent' : 'agent');
+  let id = 'acp-' + base.slice(0, 41);
+  for (let index = 2; registry.has(id); index++) {
+    const suffix = '-' + index;
+    id = 'acp-' + base.slice(0, 41 - suffix.length) + suffix;
+  }
+  return id;
+}
+
 /** 启动仅绑定回环地址的运行时，并在关闭前中止模型、工具和 SSE。 */
 export async function startRuntime({
   host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor,
+  externalHarnesses = [new ClaudeCodeAdapter(), new CodexAdapter(), ...createBuiltinAcpHarnesses()],
 }: RuntimeOptions): Promise<Runtime> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   home = realpathSync.native(home);
   const store = new Store(home);
   const streams = new EventStreams();
   const snapshots = new Snapshots(store, home);
+  const checkpoints = new GitCheckpoints(store, home);
   const models = new Models(store, host);
   const plugins = new PluginLoader(store, host, home, appPath);
   let mcp: McpManager;
@@ -114,13 +146,49 @@ export async function startRuntime({
     throw error;
   }
   const browser = new BrowserManager(store, streams.publish, host.browser);
-  const agent = new AgentLoop(store, snapshots, models, streams.publish, mcp, browser, projectActionExecutor);
+  const gate = persistentPermissionGate(store, streams.publish);
+  const loop = new AgentLoop(store, snapshots, models, streams.publish, mcp, browser, projectActionExecutor, gate);
+  const native = new NativeAdapter(loop, store, models);
+  const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
+    ...config, envKeys: Object.keys(envCipher).sort(),
+    readEnv: () => Object.fromEntries(Object.entries(envCipher).map(([key, value]) => [key, host.decrypt(value)])),
+  });
+  const registry = new HarnessRegistry(
+    [native, ...externalHarnesses, ...Object.values(store.customAcpHarnesses()).map(acpAdapter)], id => store.harnessConfig(id) ?? {},
+  );
   const shutdown = new AbortController();
+  const deletingWorkspaces = new Set<string>();
+  const deletingSessions = new Set<string>();
+  const orchestrator: OrchestratorEngine = new OrchestratorEngine({
+    store, registry, checkpoints, gate, publish: streams.publish, home,
+    isMasterActive: context => agent.isMasterActive(context) ||
+      (context.masterHarness === NATIVE_HARNESS && pipeline.isTurnActive(context.sessionId, context.turnId)),
+    onTaskRunning: task => pipeline.taskRunning(task),
+    withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
+  });
+  const orchestratorMcp = new OrchestratorMcpServer(orchestrator, context => agent.isMasterActive(context));
+  const agent: SessionRouter = new SessionRouter({
+    store, native, registry, checkpoints, snapshots, gate, publish: streams.publish, orchestrator, orchestratorMcp,
+  });
+  const pipeline = new WorkflowPipelineEngine({
+    store, registry, orchestrator, publish: streams.publish,
+    assertSessionIdle(id) {
+      assertSessionAvailable(id);
+      if (agent.isActive(id) || orchestrator.hasActiveTasks(id)) throw new ApiError(40301, '该会话已有进行中的轮次或协同任务');
+    },
+  });
   const token = randomBytes(32).toString('base64url');
   const started = Date.now();
 
+  function assertSessionAvailable(id: string) {
+    const { workspaceId } = store.session(id);
+    if (shutdown.signal.aborted || deletingSessions.has(id) || deletingWorkspaces.has(workspaceId)) {
+      throw new ApiError(40301, '会话、工作空间或运行时正在关闭');
+    }
+    if (pipeline.hasActiveRun(id)) throw new ApiError(40301, '该会话已有活跃流水线');
+  }
+
   async function forgetSession(id: string) {
-    agent.forget(id);
     streams.forget(id);
     await browser.closeSession(id);
   }
@@ -185,11 +253,76 @@ export async function startRuntime({
         }
       }
       if (count === 2 && method === 'DELETE' && id) {
+        if (deletingWorkspaces.has(id)) throw new ApiError(40301, '该工作空间正在删除');
+        store.workspace(id);
         const sessions = store.sessions(id);
-        if (sessions.some(session => agent.isActive(session.id))) throw new ApiError(40301, '请先停止该工作空间中的任务');
-        store.deleteWorkspace(id);
-        await Promise.all(sessions.map(session => forgetSession(session.id)));
-        return send(res, { deleted: true });
+        if (sessions.some(({ id }) => deletingSessions.has(id) || (agent.isActive(id) && !pipeline.hasActiveRun(id)))) {
+          throw new ApiError(40301, '请先停止该工作空间中的任务');
+        }
+        deletingWorkspaces.add(id);
+        try {
+          await Promise.all(sessions.map(session => pipeline.abortSessionRuns(session.id)));
+          await agent.forget(sessions.map(session => session.id), () => store.deleteWorkspace(id));
+          await Promise.all(sessions.map(session => forgetSession(session.id)));
+          return send(res, { deleted: true });
+        } finally {
+          deletingWorkspaces.delete(id);
+        }
+      }
+    }
+
+    if (resource === 'orchestration' && count === 2) {
+      if (id === 'presets' && method === 'GET') return send(res, ORCHESTRATION_PRESETS);
+      if (id === 'profile' && method === 'GET') return send(res, store.orchestrationProfile());
+      if (id === 'profile' && method === 'PATCH') {
+        return send(res, store.patchOrchestrationProfile(await readBody(req, orchestrationProfilePatchSchema)));
+      }
+      if (id === 'preflight' && method === 'POST') {
+        return send(res, await pipeline.preflight(await readBody(req, orchestrationPreflightSchema)));
+      }
+    }
+    if (resource === 'workflows' && id && count === 3) {
+      if (action === 'approve' && method === 'POST') return send(res, await pipeline.approve(id, await readBody(req, workflowApproveSchema)));
+      if (action === 'abort' && method === 'POST') {
+        await readBody(req, emptyBodySchema);
+        return send(res, await pipeline.abort(id));
+      }
+      if (action === 'export' && method === 'GET') return send(res, pipeline.exportMarkdown(id));
+    }
+
+    if (resource === 'harnesses') {
+      if (count === 1 && method === 'GET') return send(res, await registry.list());
+      if (id === 'acp' && count === 3 && action === 'presets' && method === 'GET') return send(res, ACP_HARNESS_PRESETS);
+      if (id === 'acp' && count === 2 && method === 'POST') {
+        const input = await readBody(req, createAcpHarnessSchema);
+        const target = acpHarnessId(input, registry);
+        registry.register(acpAdapter(store.saveCustomAcpHarness(target, input, host)));
+        return send(res, await registry.probe(target));
+      }
+      if (id === 'acp' && count === 3 && action && method === 'DELETE') {
+        if (!action.startsWith('acp-') || registry.get(action).kind !== 'acp') throw new ApiError(40301, '内置引擎不可删除');
+        if (agent.isHarnessActive(action) || orchestrator.usesHarness(action) || pipeline.usesHarness(action)) {
+          throw new ApiError(40301, '该引擎仍有运行中的轮次、协同任务或流水线');
+        }
+        store.deleteCustomAcpHarness(action);
+        registry.unregister(action);
+        const result: DeleteAcpHarnessResult = { deleted: true, id: action };
+        return send(res, result);
+      }
+      if (count === 3 && id && action === 'probe' && method === 'POST') {
+        await readBody(req, emptyBodySchema);
+        return send(res, await registry.probe(id, true));
+      }
+      if (count === 3 && id && action === 'config' && method === 'PATCH') {
+        const config = await readBody(req, updateHarnessConfigSchema);
+        if (id.startsWith('acp-') && registry.get(id).kind === 'acp') {
+          registry.replace(acpAdapter(store.saveCustomAcpHarness(id, config, host)));
+        } else {
+          const { name, command, args, env, ...builtin } = config;
+          if (name !== undefined || command !== undefined || args !== undefined || env !== undefined) throw badRequest();
+          store.saveHarnessConfig(id, builtin);
+        }
+        return send(res, await registry.probe(id, true));
       }
     }
 
@@ -199,28 +332,79 @@ export async function startRuntime({
         if (query.length > 512) throw badRequest();
         return send(res, store.sessions(url.searchParams.get('workspaceId') || undefined, query));
       }
-      if (count === 1 && method === 'POST') return send(res, store.createSession(await readBody(req, schemas.session)));
+      if (count === 1 && method === 'POST') {
+        const input = await readBody(req, schemas.session);
+        if (deletingWorkspaces.has(input.workspaceId)) throw new ApiError(40301, '该工作空间正在删除');
+        return send(res, store.createSession(input));
+      }
       if (count === 2 && method === 'PATCH' && id) return send(res, store.updateSession(id, await readBody(req, schemas.sessionUpdate)));
       if (count === 2 && method === 'DELETE' && id) {
-        if (agent.isActive(id)) throw new ApiError(40301, '请先停止该会话中的任务');
-        store.deleteSession(id);
-        await forgetSession(id);
-        return send(res, { deleted: true });
+        const { workspaceId } = store.session(id);
+        if (deletingWorkspaces.has(workspaceId) || deletingSessions.has(id) || (agent.isActive(id) && !pipeline.hasActiveRun(id))) {
+          throw new ApiError(40301, '请先停止该会话中的任务');
+        }
+        deletingSessions.add(id);
+        try {
+          await pipeline.abortSessionRuns(id);
+          await agent.forget([id], () => store.deleteSession(id));
+          await forgetSession(id);
+          return send(res, { deleted: true });
+        } finally {
+          deletingSessions.delete(id);
+        }
       }
       if (count === 3 && id) {
         if (method === 'GET' && action === 'browser') return send(res, browser.get(id));
         if (method === 'GET' && action === 'events') return send(res, store.events(id));
         if (method === 'GET' && action === 'snapshots') return send(res, snapshots.list(id));
+        if (method === 'GET' && action === 'checkpoints') return send(res, store.gitCheckpoints(id));
+        if (method === 'GET' && action === 'tasks') return send(res, store.agentTasks(id).map(publicAgentTask));
+        if (method === 'GET' && action === 'workflows') return send(res, store.workflowRuns(id));
+        if (method === 'POST' && action === 'workflows') return send(res, await pipeline.start(id, await readBody(req, workflowStartSchema)));
         if (streaming) {
           store.session(id);
           const last = req.headers['last-event-id'];
-          return streams.connect(id, res, typeof last === 'string' ? last : undefined, agent.activeTurnId(id));
+          return streams.connect(id, res, typeof last === 'string' ? last : undefined, agent.activeTurnId(id) ?? pipeline.activeTurnId(id));
         }
-        if (method === 'POST' && action === 'messages') return send(res, agent.start(id, await readBody(req, schemas.message)));
-        if (method === 'POST' && action === 'compact') return send(res, await agent.compactSession(id, await readBody(req, schemas.compact)));
+        if (method === 'POST' && action === 'messages') {
+          const input = await readBody(req, schemas.message);
+          assertSessionAvailable(id);
+          return send(res, agent.start(id, input));
+        }
+        if (method === 'POST' && action === 'harness') {
+          const input = await readBody(req, switchSessionHarnessSchema);
+          assertSessionAvailable(id);
+          return send(res, agent.switchHarness(id, input));
+        }
+        if (method === 'POST' && action === 'compact') {
+          const input = await readBody(req, schemas.compact);
+          assertSessionAvailable(id);
+          return send(res, await agent.compactSession(id, input));
+        }
         if (method === 'POST' && action === 'abort') {
           store.session(id);
-          return send(res, { aborted: agent.abort(id) });
+          if (pipeline.hasActiveRun(id)) {
+            await pipeline.abortSessionRuns(id);
+            return send(res, { aborted: true });
+          }
+          return send(res, { aborted: await agent.abort(id) });
+        }
+      }
+      if (id && action === 'tasks' && nested && count === 5 && method === 'POST') {
+        if (operation === 'merge') {
+          const { force } = await readBody(req, mergeTaskSchema);
+          assertSessionAvailable(id);
+          return send(res, await orchestrator.mergeTask(id, nested, force === true));
+        }
+        if (operation === 'cancel') {
+          await readBody(req, emptyBodySchema);
+          assertSessionAvailable(id);
+          return send(res, await orchestrator.cancelSessionTask(id, nested));
+        }
+        if (operation === 'discard') {
+          await readBody(req, emptyBodySchema);
+          assertSessionAvailable(id);
+          return send(res, await orchestrator.discardTask(id, nested));
         }
       }
       if (id && action === 'browser' && method === 'POST') {
@@ -257,7 +441,13 @@ export async function startRuntime({
       }
       if (count === 5 && id && action === 'turns' && nested && operation === 'revert' && method === 'POST') {
         const { force } = await readBody(req, schemas.revert);
-        return send(res, snapshots.revertTurn(id, nested, force === true));
+        assertSessionAvailable(id);
+        return send(res, await agent.revertTurn(id, nested, force === true));
+      }
+      if (count === 5 && id && action === 'checkpoints' && nested && operation === 'revert' && method === 'POST') {
+        const input = await readBody(req, revertCheckpointSchema);
+        assertSessionAvailable(id);
+        return send(res, await agent.revertCheckpoint(id, nested, input));
       }
     }
 
@@ -408,10 +598,14 @@ export async function startRuntime({
     requests.add(task);
   });
   try {
+    await orchestrator.recoverInterruptedTasks();
+    store.recoverInterruptedWorkflowRuns();
+    await orchestratorMcp.start();
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
   } catch (error) {
-    await browser.close();
+    await pipeline.close();
+    await Promise.allSettled([orchestratorMcp.close(), agent.close(), mcp.close(), browser.close()]);
     store.close();
     throw error;
   }
@@ -426,7 +620,7 @@ export async function startRuntime({
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
         server.closeAllConnections();
         try {
-          await Promise.allSettled([agent.close(), mcp.close(), browser.close(), ...requests]);
+          await Promise.allSettled([pipeline.close().then(() => agent.close()), orchestratorMcp.close(), mcp.close(), browser.close(), ...requests]);
           await closed;
         } finally {
           store.close();

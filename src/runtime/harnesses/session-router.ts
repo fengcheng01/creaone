@@ -1,0 +1,471 @@
+import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+import { hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
+import { NATIVE_HARNESS } from '../../shared/contract.ts';
+import type {
+  HarnessId, HarnessSwitchedPayload, Input, Publish, RevertCheckpointInput, Session, Snapshot, StreamEvents,
+  SwitchSessionHarnessInput, SwitchSessionHarnessResult,
+} from '../../shared/contract.ts';
+import { ApiError, apiError } from '../../shared/errors.ts';
+import type { CheckpointRecord, Store } from '../../storage/db.ts';
+import { detectGitRepo, gitStatus } from '../../storage/git-checkpoints.ts';
+import type { GitCheckpoints } from '../../storage/git-checkpoints.ts';
+import type { Snapshots } from '../../storage/snapshots.ts';
+import { assessShellCommand } from '../../tools/shell-tool.ts';
+import type { PermissionGate } from '../permission-gate.ts';
+import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
+import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
+import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
+import { formatOrchestrationPrompt } from '../workflow-pipeline.ts';
+import { HandoffBuilder } from './handoff.ts';
+import type { NativeAdapter } from './native-adapter.ts';
+import { resolveHarnessExecutable } from './registry.ts';
+import type { HarnessRegistry } from './registry.ts';
+import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, TurnSignal } from './types.ts';
+
+const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
+const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务。' +
+  '需要处理 Word/Excel/PDF 或工作浏览器时，可派单给 creaone-native。' +
+  '编码写入任务默认在独立 Git 工作树完成，由用户在 Diff 面板采纳。';
+type Active = { turnId: string; harnessId: HarnessId; controller: AbortController; task: Promise<void> };
+
+export class SessionRouter {
+  private readonly store: Store;
+  private readonly native: NativeAdapter;
+  private readonly registry: HarnessRegistry;
+  private readonly checkpoints: GitCheckpoints;
+  private readonly snapshots: Snapshots;
+  private readonly publish: Publish;
+  private readonly handoff = new HandoffBuilder();
+  private readonly active = new Map<string, Active>();
+  private readonly exclusive = new Set<string>();
+  private readonly repos = new Set<string>();
+  private readonly shutdown = new AbortController();
+  private readonly orchestrator?: OrchestratorEngine;
+  private readonly orchestratorMcp?: OrchestratorMcpServer;
+  readonly gate: PermissionGate;
+
+  constructor(options: {
+    store: Store; native: NativeAdapter; registry: HarnessRegistry; checkpoints: GitCheckpoints;
+    snapshots: Snapshots; gate: PermissionGate; publish: Publish;
+    orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer;
+  }) {
+    this.store = options.store;
+    this.native = options.native;
+    this.registry = options.registry;
+    this.checkpoints = options.checkpoints;
+    this.snapshots = options.snapshots;
+    this.publish = options.publish;
+    this.gate = options.gate;
+    this.orchestrator = options.orchestrator;
+    this.orchestratorMcp = options.orchestratorMcp;
+  }
+
+  isActive(id: string) {
+    return this.active.has(id) || this.exclusive.has(id) || this.native.loop.isActive(id);
+  }
+
+  activeTurnId(id: string) {
+    return this.active.get(id)?.turnId;
+  }
+
+  isHarnessActive(id: HarnessId) {
+    return [...this.active.values()].some(turn => turn.harnessId === id);
+  }
+
+  isMasterActive({ sessionId, turnId, masterHarness, depth }: OrchestratorContext) {
+    const active = this.active.get(sessionId);
+    return depth === 0 && active?.turnId === turnId && active.harnessId === masterHarness && !active.controller.signal.aborted;
+  }
+
+  private ensureIdle(id: string) {
+    this.shutdown.signal.throwIfAborted();
+    if (this.isActive(id)) throw busy();
+  }
+
+  private switching(session: Session, target: HarnessId, modelId: string, history: ReturnType<Store['events']>): HarnessSwitchedPayload | undefined {
+    const fromHarness = session.activeHarness ?? NATIVE_HARNESS;
+    if (fromHarness === target) return;
+    return {
+      sessionId: session.id, fromHarness, toHarness: target, modelId,
+      handoffMode: this.handoff.mode(session, this.binding(session.id, target, history), history),
+    };
+  }
+
+  private binding(id: string, harness: HarnessId, history: ReturnType<Store['events']>) {
+    const current = this.store.harnessBinding(id, harness);
+    if (current || harness !== NATIVE_HARNESS || !history.some(event => event.type === 'user_message')) return current;
+    // 旧版会话的内置历史直接从事件重建，无需再作为交接文本注入一次。
+    if (!history.some(event => event.type === 'turn_started' && event.payload.harnessId && event.payload.harnessId !== NATIVE_HARNESS)) {
+      return { externalSessionId: id, lastSyncedSeq: history.at(-1)!.seq };
+    }
+  }
+
+  private saveSelection(session: Session, target: HarnessId, modelId: string, providerId?: string, event?: HarnessSwitchedPayload) {
+    if (session.activeHarness !== target || session.activeModel !== modelId || this.store.sessionProvider(session.id) !== providerId) {
+      this.store.setSessionHarness(session.id, target, modelId, providerId);
+    }
+    if (event) this.store.append(session.id, 'system', 'harness_switched', event);
+    return this.store.session(session.id);
+  }
+
+  switchHarness(id: string, input: SwitchSessionHarnessInput): SwitchSessionHarnessResult {
+    this.ensureIdle(id);
+    const session = this.store.session(id);
+    this.registry.get(input.harnessId);
+    const current = input.harnessId === session.activeHarness;
+    const config = this.store.harnessConfig(input.harnessId);
+    let modelId = input.modelId ?? (input.providerId ? '' : current ? session.activeModel || config?.defaultModel : config?.defaultModel) ?? '';
+    let providerId = input.harnessId === NATIVE_HARNESS ? input.providerId ?? (current && !input.modelId ? this.store.sessionProvider(id) : undefined) : undefined;
+    if (input.harnessId === NATIVE_HARNESS && (input.modelId || input.providerId)) {
+      const selection = this.native.select(providerId, modelId || undefined);
+      modelId = selection.id;
+      providerId = selection.provider.id;
+    }
+    const event = this.switching(session, input.harnessId, modelId, this.store.events(id));
+    const next = this.store.transaction(() => this.saveSelection(session, input.harnessId, modelId, providerId, event));
+    if (event) this.publish('harness_switched', event);
+    return { session: next, switched: Boolean(event), fromHarness: session.activeHarness ?? NATIVE_HARNESS, toHarness: input.harnessId };
+  }
+
+  start(id: string, input: Input<'message'>) {
+    this.ensureIdle(id);
+    const session = this.store.session(id);
+    const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
+    const adapter = this.registry.get(target);
+    const config = this.store.harnessConfig(target);
+    const same = target === session.activeHarness;
+    let modelId = input.modelId ?? (input.providerId ? '' : same ? session.activeModel || config?.defaultModel : config?.defaultModel) ?? '';
+    let providerId: string | undefined;
+    if (target === NATIVE_HARNESS) {
+      const selected = this.native.select(input.providerId ?? (same && !input.modelId ? this.store.sessionProvider(id) : undefined), modelId || undefined);
+      modelId = selected.id;
+      providerId = selected.provider.id;
+    }
+    const { rootPath } = this.store.workspace(session.workspaceId);
+    const repo = session.workspaceKind === 'coding' && rootPath ? detectGitRepo(rootPath) : null;
+    if (repo && this.repos.has(repo)) throw new ApiError(40301, '该 Git 工作区已有进行中的轮次或回滚操作');
+    const history = this.store.events(id);
+    const binding = this.binding(id, target, history);
+    const event = this.switching(session, target, modelId, history);
+    const controller = new AbortController();
+    const turnId = randomUUID();
+    const cwd = rootPath ?? hostHomeDirectory();
+    const external = target !== NATIVE_HARNESS;
+    const executablePath = external ? resolveHarnessExecutable(target, config) : null;
+    if (external && !executablePath) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
+    const attached = external ? (input.attachedFiles ?? []).map(path => workspacePath(rootPath, path, false, this.snapshots.home)) : [];
+    const mode = this.handoff.mode(session, binding, history);
+    const needsFallbackHandoff = adapter.kind === 'acp' && Boolean(binding?.externalSessionId);
+    let checkpoint: CheckpointRecord | undefined;
+    let stopTracking: (() => void) | undefined;
+    const beforeTurn = async () => {
+      controller.signal.throwIfAborted();
+      if (repo && rootPath) {
+        checkpoint = await this.checkpoints.captureBefore(id, turnId, target, repo, rootPath);
+        if (!external) {
+          const before = checkpoint;
+          stopTracking = this.snapshots.trackCheckpoint(turnId, path => this.checkpoints.coversPath(before, rootPath, path));
+        }
+      }
+      controller.signal.throwIfAborted();
+      const status = repo && (mode === 'delta_handoff' || mode === 'full_handoff' || needsFallbackHandoff)
+        ? await gitStatus(cwd).catch(() => undefined) : undefined;
+      if (needsFallbackHandoff) request.resumeFallbackPrefix = this.handoff.build(session, undefined, history, status).prefix;
+      return this.handoff.build(session, binding, history, status).prefix;
+    };
+    const afterTurn = async () => {
+      if (controller.signal.aborted) await this.orchestrator?.abortSessionTasks(id);
+      stopTracking?.();
+      if (!checkpoint || !rootPath) return;
+      const result = await this.checkpoints.captureAfter(checkpoint, rootPath);
+      if (!result) return;
+      const data = { sessionId: id, turnId, checkpoint: result };
+      this.store.append(id, 'tool', 'checkpoint_created', data);
+      this.publish('checkpoint_created', data);
+    };
+
+    const onAccept = () => {
+      // 旧消息接口只为本轮选择供应商。显式切换和带引擎的模型选择才更新会话选项。
+      if (!external && same && (!input.harnessId || (!input.modelId && !input.providerId))) return;
+      this.saveSelection(session, target, modelId, providerId, event);
+    };
+    const request: HarnessTurnRequest = {
+      sessionId: id, turnId, cwd, input: { ...input, modelId: modelId || undefined, providerId },
+      modelId, executablePath: executablePath ?? undefined, signal: controller.signal,
+      externalSessionId: binding?.externalSessionId ?? undefined,
+      depth: 0,
+    };
+    const context = { sessionId: id, turnId, masterHarness: target, depth: 0, signal: controller.signal };
+    const synchronize = (externalSessionId: string) => this.store.saveHarnessBinding(id, target, {
+      externalSessionId, lastSyncedSeq: this.store.latestEventSeq(id),
+    });
+    let task: Promise<void>;
+    let release: (() => void) | undefined;
+    if (external) {
+      const next = this.store.transaction(() => {
+        onAccept();
+        const updated = input.scene || input.permissionMode
+          ? this.store.updateSession(id, { scene: input.scene, permissionMode: input.permissionMode }) : this.store.session(id);
+        this.store.append(id, 'user', 'user_message', { turnId, content: input.content, attachedFiles: input.attachedFiles ?? [] });
+        return updated;
+      });
+      request.systemAppend = this.externalSystemPrompt(next, rootPath, attached,
+        adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), request.depth);
+      if (adapter.kind === 'acp') release = this.registry.retain(adapter);
+      task = Promise.resolve().then(() => this.runExternal(adapter, next, request, beforeTurn, afterTurn, synchronize,
+        path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path))));
+    } else {
+      task = this.native.run(request, { bind: synchronize, approve: () => false, emit: () => {} },
+        { controller, onAccept, beforeTurn, afterTurn,
+          orchestration: this.orchestrator && adapter.capabilities.canBeMaster ? { engine: this.orchestrator, context } : undefined });
+    }
+    if (repo) this.repos.add(repo);
+    const completion = task.catch(error => {
+      const failure = { sessionId: id, turnId, ...this.errorPayload(error) };
+      this.publish('turn_error', failure);
+    }).finally(() => {
+      release?.();
+      if (repo) this.repos.delete(repo);
+      this.active.delete(id);
+    });
+    this.active.set(id, { turnId, harnessId: target, controller, task: completion });
+    if (event) this.publish('harness_switched', event, turnId);
+    return { turnId, accepted: true as const };
+  }
+
+  private errorPayload(error: unknown) {
+    const { code, message } = apiError(error);
+    return { code, message };
+  }
+
+  private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0) {
+    const { plugins, skills } = this.store.extensions();
+    const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
+    const memories = this.store.memories(session.workspaceId)
+      .map(memory => (memory.scope === 'user' ? '个人' : '工作空间') + ' · ' + memory.title + '\n' + memory.content)
+      .join('\n\n').slice(0, 2500);
+    const selectedSkills = skills.filter(skill => skill.enabled && skill.scene === session.scene &&
+      (!skill.pluginId || ready.has(skill.pluginId)) &&
+      (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
+      .map(skill => skill.name + '\n' + (skill.description || skill.contentMd)).join('\n\n').slice(0, 2000);
+    return [
+      this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
+      memories && '会话记忆：\n' + memories,
+      selectedSkills && '当前场景已启用的技能：\n' + selectedSkills,
+      attached.length && '用户附加文件：\n' + attached.join('\n'),
+      orchestrated && orchestrationInstructions,
+      depth === 0 && formatOrchestrationPrompt(this.store.orchestrationProfile()),
+    ].filter(Boolean).join('\n\n') || undefined;
+  }
+
+  private async runExternal(adapter: HarnessAdapter, session: Session, request: HarnessTurnRequest,
+    before: () => Promise<string | undefined>, after: () => Promise<void>, synchronize: (id: string) => void,
+    coveredByCheckpoint: (path: string) => boolean) {
+    const sessionId = session.id;
+    const scope = { sessionId, turnId: request.turnId };
+    const { signal } = request;
+    const started = { ...scope, scene: session.scene, modelId: request.modelId ?? '', harnessId: adapter.id };
+    let text = '';
+    let reasoning = '';
+    let externalId = '';
+    const approvals = new AbortController();
+    const watched = new Map<string, ReturnType<Snapshots['watchExternal']>>();
+    const emit = <K extends TurnSignal>(
+      type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>,
+    ) => {
+      const payload = { ...scope, ...data };
+      if (type === 'text_delta' && 'delta' in data) text += data.delta;
+      if (type === 'reasoning_delta' && 'delta' in data) reasoning += data.delta;
+      if (type === 'tool_call' || type === 'tool_result') this.store.append(sessionId, 'tool', type, payload);
+      this.publish(type, payload as StreamEvents[K]);
+    };
+    const callbacks: HarnessTurnCallbacks = {
+      emit,
+      bind: externalSessionId => {
+        externalId = externalSessionId;
+        const current = this.store.harnessBinding(sessionId, adapter.id);
+        if (current?.externalSessionId === externalId) return;
+        this.store.saveHarnessBinding(sessionId, adapter.id, { externalSessionId: externalId, lastSyncedSeq: 0 });
+      },
+      approve: async (tool, toolSignal) => {
+        const approvalSignal = AbortSignal.any([signal, approvals.signal, ...(toolSignal ? [toolSignal] : [])]);
+        if (!await this.approve(session, scope.turnId, request.cwd, tool, approvalSignal)) return false;
+        approvalSignal.throwIfAborted();
+        const root = this.store.workspace(session.workspaceId).rootPath;
+        const toolCwd = resolve(request.cwd, tool.cwd || '.');
+        for (const file of tool.writePaths ?? []) {
+          const path = resolve(toolCwd, file);
+          if (!watched.has(path) && !coveredByCheckpoint(path)) watched.set(path, this.snapshots.watchExternal(sessionId, scope.turnId, root, path));
+        }
+        return true;
+      },
+    };
+    let failure: ReturnType<SessionRouter['errorPayload']> | undefined;
+    let promptCompleted = false;
+    let token: string | undefined;
+    this.store.append(sessionId, 'system', 'turn_started', started);
+    this.publish('turn_started', started);
+    try {
+      request.handoffPrefix = await before();
+      signal.throwIfAborted();
+      const mcp = this.orchestratorMcp;
+      if (request.depth === 0 && adapter.capabilities?.canBeMaster && mcp) {
+        const enableMcp = () => {
+          token = mcp.issueSessionToken({ ...scope, masterHarness: adapter.id, depth: 0, signal });
+          return { [ORCHESTRATOR_MCP_NAME]: {
+            type: 'http' as const, url: mcp.url, headers: { Authorization: 'Bearer ' + token },
+          } };
+        };
+        if (adapter.kind === 'acp') {
+          request.enableMcp = () => {
+            request.systemAppend = [request.systemAppend, orchestrationInstructions].filter(Boolean).join('\n\n');
+            return enableMcp();
+          };
+        } else if (adapter.capabilities.canInjectMcp) {
+          request.mcpServers = enableMcp();
+        }
+      }
+      await adapter.run(request, callbacks);
+      promptCompleted = true;
+    } catch (error) {
+      if (!signal.aborted) failure = this.errorPayload(error);
+    } finally {
+      if (token) this.orchestratorMcp?.revokeSessionToken(token);
+      approvals.abort();
+      try {
+        await after();
+      } catch (error) {
+        failure = this.errorPayload(error);
+      }
+      for (const finish of watched.values()) {
+        try {
+          const snapshot = finish();
+          if (snapshot) this.recordSnapshot(sessionId, scope.turnId, snapshot);
+        } catch (error) {
+          failure ??= this.errorPayload(error);
+        }
+      }
+    }
+    const stats = { ...session.stats, rounds: session.stats.rounds + Number(!failure && !signal.aborted) };
+    const terminal = { ...scope, stats, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
+    this.store.transaction(() => {
+      if (reasoning) this.store.append(sessionId, 'assistant', 'reasoning_delta', { turnId: scope.turnId, delta: reasoning });
+      if (text.trim()) this.store.append(sessionId, 'assistant', 'assistant_message', { turnId: scope.turnId, content: text });
+      this.store.updateSessionStats(sessionId, stats);
+      if (failure) this.store.append(sessionId, 'system', 'turn_error', { ...scope, ...failure });
+      else this.store.append(sessionId, 'system', 'turn_completed', terminal);
+      const boundId = externalId || request.externalSessionId;
+      // ACP 会话创建和模型配置先于提示词发送，失败轮次的消息需要在下次续接时补发。
+      if (boundId && (adapter.kind !== 'acp' || (promptCompleted && !signal.aborted))) synchronize(boundId);
+    });
+    this.publish('turn_metrics', { ...scope, stats });
+    if (failure) this.publish('turn_error', { ...scope, ...failure });
+    else this.publish('turn_completed', terminal);
+  }
+
+  private approve(session: Session, turnId: string, cwd: string, tool: HarnessToolApproval, signal: AbortSignal) {
+    const toolCwd = resolve(cwd, tool.cwd || '.');
+    if ((tool.cwd && hostPathProtection(toolCwd, this.snapshots.home)) ||
+        (tool.blockedPath && hostPathProtection(resolve(toolCwd, tool.blockedPath), this.snapshots.home))) return false;
+    const outside = !within(cwd, toolCwd);
+    const command = tool.toolName === 'run_shell';
+    if (command) {
+      if (!tool.commandOrPath) return false;
+      const assessment = assessShellCommand(tool.commandOrPath, toolCwd, this.snapshots.home);
+      if (assessment.guardrail === 'hard_deny') return false;
+      const outsideWorkspace = Boolean(tool.outsideWorkspace || outside || assessment.outsideWorkspace);
+      const forcedConfirm = tool.guardrail === 'force_confirm' || assessment.guardrail === 'force_confirm';
+      const riskLevel = forcedConfirm ? 'L3' : assessment.riskLevel;
+      const allowSession = !forcedConfirm && !outsideWorkspace && riskLevel !== 'L3' && tool.allowSession !== false;
+      tool = {
+        ...tool,
+        riskLevel,
+        outsideWorkspace,
+        allowSession,
+        ...(forcedConfirm && {
+          guardrail: 'force_confirm' as const,
+          guardrailReason: assessment.guardrailReason ?? tool.guardrailReason,
+        }),
+      };
+    } else {
+      const paths = (tool.writePaths ?? (tool.kind === 'mcp' ? [] : tool.commandOrPath.split('\n'))).map(path => resolve(toolCwd, path));
+      if (paths.some(path => hostPathProtection(path, this.snapshots.home))) return false;
+      if (outside || paths.some(path => !within(cwd, path))) tool = { ...tool, outsideWorkspace: true, allowSession: false };
+    }
+    return this.gate.wait({ ...tool, sessionId: session.id, turnId, workspaceId: session.workspaceId, permissionMode: session.permissionMode }, signal);
+  }
+
+  compactSession(id: string, input: Input<'compact'>) {
+    this.shutdown.signal.throwIfAborted();
+    if (this.active.has(id)) throw new ApiError(40301, '请先停止当前回复再压缩会话');
+    if (this.exclusive.has(id)) throw busy();
+    return this.native.loop.compactSession(id, input);
+  }
+
+  async abort(id: string) {
+    const turn = this.active.get(id);
+    const aborted = Boolean(turn && !turn.controller.signal.aborted) || Boolean(this.orchestrator?.hasActiveTasks(id));
+    turn?.controller.abort();
+    await this.orchestrator?.abortSessionTasks(id);
+    return aborted;
+  }
+
+  recordSnapshot(sessionId: string, turnId: string, snapshot: Snapshot) {
+    this.native.loop.recordSnapshot(sessionId, turnId, snapshot);
+  }
+
+  async revertCheckpoint(id: string, checkpointId: string, input: RevertCheckpointInput) {
+    this.store.session(id);
+    const record = this.store.checkpoint(checkpointId);
+    if (!record?.afterTree || record.sessionId !== id) throw new ApiError(40401, '检查点不存在');
+    return this.withCheckpointLock(id, record.repoRoot, () => input.filePath !== undefined
+      ? this.checkpoints.revertFile(checkpointId, input.filePath, input.force === true)
+      : this.checkpoints.revertTurn(id, record.turnId, input.force === true));
+  }
+
+  async revertTurn(id: string, turnId: string, force: boolean) {
+    this.store.session(id);
+    const record = this.store.turnCheckpoint(id, turnId);
+    if (!record) return this.snapshots.revertTurn(id, turnId, force);
+    const result = await this.withCheckpointLock(id, record.repoRoot, () => this.checkpoints.revertTurn(id, turnId, force));
+    return { ...result, turnId, revertedIds: [] as string[] };
+  }
+
+  async withCheckpointLock<T>(id: string, repo: string, work: () => Promise<T>) {
+    this.ensureIdle(id);
+    if (this.repos.has(repo)) throw new ApiError(40301, '该 Git 工作区已有进行中的轮次或回滚操作');
+    this.repos.add(repo);
+    this.exclusive.add(id);
+    try {
+      return await work();
+    } finally {
+      this.repos.delete(repo);
+      this.exclusive.delete(id);
+    }
+  }
+
+  async forget(ids: string[], remove: () => void) {
+    for (const id of ids) this.ensureIdle(id);
+    const sessions = ids.map(id => this.store.session(id));
+    for (const id of ids) this.exclusive.add(id);
+    try {
+      for (const session of sessions) {
+        await this.orchestrator?.cleanupSession(session.id);
+        const root = session.workspaceKind === 'coding' ? this.store.workspace(session.workspaceId).rootPath : null;
+        await this.checkpoints.cleanupSession(session.id, root);
+      }
+      remove();
+      for (const id of ids) this.native.loop.forget(id);
+    } finally {
+      for (const id of ids) this.exclusive.delete(id);
+    }
+  }
+
+  async close() {
+    this.shutdown.abort();
+    for (const { controller } of this.active.values()) controller.abort();
+    await Promise.allSettled([this.native.loop.close(), this.orchestrator?.close(), ...[...this.active.values()].map(turn => turn.task)]);
+    await this.registry.close();
+  }
+}

@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import test from 'node:test';
+import { CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
+
+test('Codex 对新建和恢复线程传递带授权头的 MCP 配置', { timeout: 30000 }, async () => {
+  const stub = String.raw`
+const assert = require('node:assert/strict');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+rl.on('line', line => {
+  const { id, method, params, result } = JSON.parse(line);
+  if (method === 'initialize') send({ id, result: {} });
+  if (method === 'thread/start' || method === 'thread/resume') {
+    const cfg = params.config.mcp_servers['creaone-orchestrator'];
+    assert.equal(cfg.url, 'http://127.0.0.1:1/mcp');
+    assert.equal(cfg.http_headers.Authorization, 'Bearer fixture');
+    assert.equal(cfg.default_tools_approval_mode, 'approve');
+    send({ id, result: { thread: { id: params.threadId || 'thread' } } });
+  }
+  if (method === 'turn/start') {
+    send({ id, result: { turn: { id: 'turn' } } });
+    send({ id: 'mcp', method: 'mcpServer/elicitation/request', params: { threadId: params.threadId, serverName: 'creaone-orchestrator', mode: 'form' } });
+  }
+  if (id === 'mcp') {
+    assert.equal(result.action, 'accept');
+    send({ method: 'turn/completed', params: { threadId: 'thread', turn: { id: 'turn', status: 'completed' } } });
+  }
+});
+`;
+  const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', stub], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+  }));
+  try {
+    assert.equal(adapter.capabilities.canInjectMcp, true);
+    for (const externalSessionId of [undefined, 'thread']) {
+      await adapter.run({
+        executablePath: process.execPath, signal: new AbortController().signal, externalSessionId, depth: 0,
+        cwd: process.cwd(), input: { content: '测试' }, mcpServers: {
+          'creaone-orchestrator': { type: 'http', url: 'http://127.0.0.1:1/mcp', headers: { Authorization: 'Bearer fixture' } },
+        },
+      }, { emit: () => {}, bind: id => assert.equal(id, 'thread'), approve: () => assert.fail('编排工具不应产生审批') });
+    }
+  } finally {
+    await adapter.close();
+  }
+});
+
+const fakeProcess = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+let initialized = false;
+rl.on('line', line => {
+  const { id, method, params, result } = JSON.parse(line);
+  const reply = result => send({ id, result });
+  if (method === 'initialize') reply({});
+  if (method === 'initialized') initialized = true;
+  if (method === 'thread/resume' && initialized) reply({ thread: { id: params.threadId } });
+  if (method === 'turn/start') {
+    reply({ turn: { id: 'turn-2' } });
+    const context = { threadId: 'saved', turnId: 'turn-2' };
+    send({ method: 'item/agentMessage/delta', params: { ...context, itemId: 'item-1', delta: '答复' } });
+    send({ id: 'approval', method: 'item/commandExecution/requestApproval', params: { ...context, itemId: 'command-1', command: 'echo ok' } });
+  }
+  if (id === 'approval') {
+    const status = result.decision === 'accept' ? 'completed' : 'failed';
+    send({ method: 'turn/completed', params: { threadId: 'saved', turn: { id: 'turn-2', status } } });
+  }
+});
+`;
+
+test('Codex 通过本地 JSONL 续接线程、流式输出并回复审批', { timeout: 30000 }, async () => {
+  const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', fakeProcess], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+  }));
+  const events = [];
+  try {
+    await adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal, externalSessionId: 'saved',
+      input: { content: '测试' }, cwd: process.cwd(),
+    }, {
+      bind: id => assert.equal(id, 'saved'),
+      emit: (type, data) => events.push([type, data]),
+      approve: input => { assert.equal(input.callId, 'command-1'); return true; },
+    });
+    assert.deepEqual(events, [['text_delta', { delta: '答复' }]]);
+  } finally {
+    await adapter.close();
+  }
+});
+
+const workerProcess = String.raw`
+const assert = require('node:assert/strict');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const mode = process.argv[1];
+rl.on('line', line => {
+  const { id, method, params, result } = JSON.parse(line);
+  const reply = result => send({ id, result });
+  if (method === 'initialize') reply({});
+  if (method === 'config/read') reply({ config: { mcp_servers: { existing: {}, 'creaone-orchestrator': {} } } });
+  if (method === 'thread/start') {
+    assert.equal(params.mcpServers, undefined);
+    assert.equal(params.approvalPolicy, mode === 'read_only' ? 'never' : 'on-request');
+    assert.deepEqual(params.config.mcp_servers, { existing: { enabled: false }, 'creaone-orchestrator': { enabled: false } });
+    assert.equal(params.config.features.multi_agent, false);
+    assert.equal(params.config.agents.enabled, false);
+    reply({ thread: { id: 'worker' } });
+  }
+  if (method === 'turn/start') {
+    reply({ turn: { id: 'turn' } });
+    send({ id: 'approval', method: 'item/commandExecution/requestApproval',
+      params: { threadId: 'worker', turnId: 'turn', itemId: 'command', command: 'echo test' } });
+  }
+  if (id === 'approval') {
+    assert.equal(result.decision, mode === 'read_only' ? 'decline' : 'accept');
+    send({ method: 'turn/completed', params: { threadId: 'worker', turn: { id: 'turn', status: 'completed' } } });
+  }
+});
+`;
+
+for (const mode of ['read_only', 'workspace_write']) {
+  test('Codex Worker 隔离 MCP 和子代理，按模式审批并清理进程（' + mode + '）', { timeout: 30000 }, async () => {
+    let processClosed;
+    let approvalCount = 0;
+    const adapter = new CodexAdapter(() => {
+      const child = spawn(process.execPath, ['-e', workerProcess, mode], {
+        detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+      });
+      processClosed = once(child, 'close');
+      return child;
+    });
+    try {
+      const request = {
+        sessionId: 'session', turnId: 'turn', executablePath: process.execPath, signal: new AbortController().signal,
+        depth: 1, worker: { mode, hasWorkspace: true }, cwd: process.cwd(), input: { content: '测试' },
+        mcpServers: { 'creaone-orchestrator': { type: 'http', url: 'http://127.0.0.1:1/mcp' } },
+      };
+      await adapter.run(request, {
+        emit: () => {}, bind: id => assert.equal(id, 'worker'),
+        approve: input => { assert.equal(input.callId, 'command'); approvalCount++; return true; },
+      });
+      assert.equal(approvalCount, mode === 'read_only' ? 0 : 1);
+      assert.ok(processClosed);
+      await processClosed;
+    } finally {
+      await adapter.close();
+    }
+  });
+}
+
+const approvalMatrixProcess = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+rl.on('line', line => {
+  const { id, method, params, result } = JSON.parse(line);
+  const reply = result => send({ id, result });
+  if (method === 'initialize') reply({});
+  if (method === 'config/read') reply({ config: { mcp_servers: {} } });
+  if (method === 'thread/start') reply({ thread: { id: 'matrix' } });
+  if (method === 'turn/start') {
+    reply({ turn: { id: 'turn-m' } });
+    send({ method: 'item/started', params: { threadId: 'matrix', turnId: 'turn-m',
+      item: { id: 'patch-1', type: 'fileChange', changes: [{ path: 'src/a.ts', kind: { type: 'update' } }] } } });
+    send({ id: 'a1', method: 'item/fileChange/requestApproval',
+      params: { threadId: 'matrix', turnId: 'turn-m', itemId: 'patch-1' } });
+    send({ id: 'a2', method: 'item/commandExecution/requestApproval',
+      params: { threadId: 'matrix', turnId: 'turn-m', itemId: 'cmd-1', command: 'npm test' } });
+    send({ id: 'a3', method: 'item/commandExecution/requestApproval',
+      params: { threadId: 'matrix', turnId: 'turn-m', itemId: 'cmd-2', command: 'cat /etc/hosts', grantRoot: '/' } });
+  }
+  if (id === 'a3' && result) {
+    send({ method: 'turn/completed', params: { threadId: 'matrix', turn: { id: 'turn-m', status: 'completed' } } });
+  }
+});
+`;
+
+test('Codex 常规文件修改与命令允许按策略自动放行，提权请求仍强制逐次确认', { timeout: 30000 }, async () => {
+  const received = [];
+  const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', approvalMatrixProcess], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+  }));
+  try {
+    await adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      input: { content: '审批分级矩阵' }, cwd: process.cwd(),
+    }, {
+      bind: () => {}, emit: () => {},
+      approve: input => { received.push(input); return true; },
+    });
+    assert.equal(received.length, 3);
+    assert.deepEqual(
+      { callId: received[0].callId, riskLevel: received[0].riskLevel, allowSession: received[0].allowSession, guardrail: received[0].guardrail },
+      { callId: 'patch-1', riskLevel: 'L2', allowSession: true, guardrail: undefined },
+    );
+    assert.deepEqual(
+      { callId: received[1].callId, allowSession: received[1].allowSession, guardrail: received[1].guardrail },
+      { callId: 'cmd-1', allowSession: true, guardrail: undefined },
+    );
+    assert.deepEqual(
+      { callId: received[2].callId, riskLevel: received[2].riskLevel, allowSession: received[2].allowSession,
+        outsideWorkspace: received[2].outsideWorkspace, guardrail: received[2].guardrail },
+      { callId: 'cmd-2', riskLevel: 'L3', allowSession: false, outsideWorkspace: true, guardrail: 'force_confirm' },
+    );
+  } finally {
+    await adapter.close();
+  }
+});

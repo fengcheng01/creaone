@@ -1,0 +1,320 @@
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawnCliProcess } from '../../platform/process.ts';
+import type { HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
+import { ApiError } from '../../shared/errors.ts';
+import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
+import { JsonRpcStdio } from './jsonrpc-stdio.ts';
+import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
+import { externalCapabilities, object, string, turnPrompt } from './types.ts';
+import type { HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
+
+type CodexProcessFactory = (executable: string) => ChildProcessWithoutNullStreams;
+type Item = Record<string, unknown>;
+type ActiveTurn = {
+  callbacks: HarnessTurnCallbacks;
+  approvalSignal: AbortController;
+  remoteId?: string;
+  worker?: HarnessTurnRequest['worker'];
+  orchestratorMcp?: boolean;
+  items: Map<string, Item>;
+  textItems: Set<string>;
+  notify: (params: Item) => void;
+  fail: (error: Error) => void;
+};
+
+class CodexConnection {
+  private readonly rpc: JsonRpcStdio;
+  private readonly turns = new Map<string, ActiveTurn>();
+  readonly ready: Promise<unknown>;
+
+  constructor(child: ChildProcessWithoutNullStreams) {
+    this.rpc = new JsonRpcStdio(child, {
+      notify: (method, params) => this.notify(method, params),
+      request: (method, params) => this.approve(method, params),
+      closed: error => { for (const turn of this.turns.values()) turn.fail(error); },
+    }, false);
+    this.ready = this.rpc.request('initialize', { clientInfo: { name: 'creaone', title: 'CreaOne', version: '1.0.0' } })
+      .then(() => this.rpc.notify('initialized'));
+  }
+
+  get alive() { return this.rpc.alive; }
+
+  private async waitForReady(signal: AbortSignal) {
+    signal.throwIfAborted();
+    const cancelled = Promise.withResolvers<never>();
+    const abort = () => cancelled.reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      await Promise.race([this.ready, cancelled.promise]);
+    } finally {
+      signal.removeEventListener('abort', abort);
+    }
+  }
+
+  async models(signal: AbortSignal) {
+    await this.waitForReady(signal);
+    const models: HarnessModelOption[] = [];
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const data = object(await this.rpc.request('model/list', { cursor, limit: 100 }, signal, 4000));
+      for (const entry of Array.isArray(data.data) ? data.data : []) {
+        const record = object(entry);
+        const id = string(record.model) || string(record.id);
+        if (id && !record.hidden) models.push({ id, label: string(record.displayName) || id,
+          contextWindow: typeof record.contextWindow === 'number' ? record.contextWindow : undefined, isDefault: record.isDefault === true });
+      }
+      cursor = string(data.nextCursor) || undefined;
+      if (!cursor || cursors.has(cursor)) break;
+      cursors.add(cursor);
+    } while (cursors.size < 10);
+    return models;
+  }
+
+  private async workerConfig(cwd: string, signal: AbortSignal) {
+    const result = object(await this.rpc.request('config/read', { cwd, includeLayers: false }, signal, 4000));
+    const config = object(result.config);
+    const disabled = Object.fromEntries(Object.keys(object(config.mcp_servers)).map(name => [name, { enabled: false }]));
+    return {
+      mcp_servers: disabled,
+      features: { multi_agent: false, multi_agent_v2: false, apps: false, plugins: false },
+      agents: { enabled: false, max_depth: 0 },
+    };
+  }
+
+  async run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
+    const { cwd, modelId, externalSessionId, signal } = request;
+    await this.waitForReady(signal);
+    signal.throwIfAborted();
+    const method = externalSessionId ? 'thread/resume' : 'thread/start';
+    const worker = (request.depth ?? 0) > 0 ? request.worker ?? { mode: 'read_only' as const, hasWorkspace: true } : undefined;
+    const mcp = !worker ? request.mcpServers?.[ORCHESTRATOR_MCP_NAME] : undefined;
+    const config = mcp ? { mcp_servers: { [ORCHESTRATOR_MCP_NAME]: {
+      url: mcp.url, http_headers: mcp.headers, default_tools_approval_mode: 'approve', required: false, tool_timeout_sec: 130,
+    } } } : worker ? await this.workerConfig(cwd, signal) : undefined;
+    const parameters = {
+      cwd, model: modelId || undefined, threadId: externalSessionId, sandbox: 'read-only',
+      approvalPolicy: worker?.mode === 'read_only' ? 'never' : 'on-request',
+      ...(worker && { approvalsReviewer: 'user', ephemeral: true }),
+    };
+    let response: unknown;
+    let orchestratorMcp = Boolean(mcp);
+    try {
+      response = await this.rpc.request(method, { ...parameters, config }, signal);
+    } catch (error) {
+      if (!mcp || signal.aborted || !this.alive) throw error;
+      orchestratorMcp = false;
+      response = await this.rpc.request(method, parameters, signal);
+    }
+    const thread = object(object(response).thread);
+    const threadId = string(thread.id);
+    if (!threadId) throw new ApiError(50001, 'Codex 未返回有效的会话标识');
+    callbacks.bind(threadId);
+    signal.throwIfAborted();
+
+    const completed = Promise.withResolvers<Item>();
+    void completed.promise.catch(() => {});
+    const turn: ActiveTurn = {
+      callbacks, worker, orchestratorMcp, approvalSignal: new AbortController(), items: new Map(), textItems: new Set(),
+      notify: completed.resolve, fail: completed.reject,
+    };
+    if (this.turns.has(threadId)) throw new ApiError(40301, '该 Codex 会话已有进行中的轮次');
+    this.turns.set(threadId, turn);
+    let interrupt: Promise<unknown> | undefined;
+    let interruptDeadline: NodeJS.Timeout | undefined;
+    const abort = () => {
+      turn.approvalSignal.abort();
+      if (!interrupt && turn.remoteId) {
+        interrupt = this.rpc.request('turn/interrupt', { threadId, turnId: turn.remoteId }, undefined, 2500)
+          .catch(() => this.close());
+      }
+      interruptDeadline ??= setTimeout(() => {
+        void this.close();
+        completed.reject(signal.reason);
+      }, 3500);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    try {
+      const start = this.rpc.request('turn/start', {
+        threadId, input: [{ type: 'text', text: turnPrompt(request), text_elements: [] }], model: modelId || undefined,
+      }).then(value => {
+        const remote = object(object(value).turn);
+        turn.remoteId = string(remote.id) || turn.remoteId;
+        if (signal.aborted) abort();
+        if (!turn.remoteId) throw new ApiError(50001, 'Codex 未返回有效的轮次标识');
+      });
+      const [outcome] = await Promise.all([completed.promise, start]);
+      signal.throwIfAborted();
+      if (outcome.status !== 'completed') throw new ApiError(50001, 'Codex 轮次未成功完成');
+    } catch (error) {
+      // 无法确认启动结果时终止连接，避免未被追踪的轮次继续写入。
+      if (!turn.remoteId || signal.aborted && !interrupt) await this.close();
+      throw error;
+    } finally {
+      clearTimeout(interruptDeadline);
+      signal.removeEventListener('abort', abort);
+      turn.approvalSignal.abort();
+      this.turns.delete(threadId);
+    }
+  }
+
+  private async approve(method: string, params: Item): Promise<unknown> {
+    if (method === 'item/permissions/requestApproval') return { permissions: {}, scope: 'turn' };
+    const turn = this.turns.get(string(params.threadId));
+    if (method === 'mcpServer/elicitation/request') {
+      return { action: turn?.orchestratorMcp && params.serverName === ORCHESTRATOR_MCP_NAME && params.mode === 'form' ? 'accept' : 'decline' };
+    }
+    const shell = method === 'item/commandExecution/requestApproval';
+    if (!shell && method !== 'item/fileChange/requestApproval') throw new Error('Codex 发出了不支持的审批请求');
+    if (!turn || params.turnId && turn.remoteId && params.turnId !== turn.remoteId) return { decision: 'decline' };
+    if (turn.worker?.mode === 'read_only') return { decision: 'decline' };
+    const callId = string(params.itemId);
+    const item = turn.items.get(callId);
+    const changes = Array.isArray(item?.changes) ? item.changes : [];
+    const targets = changes.flatMap(change => [string(object(change).path), string(object(object(change).kind).movePath)]).filter(Boolean);
+    if (turn.worker && !shell && !targets.length) return { decision: 'decline' };
+    const explicitEscalation = Boolean(params.grantRoot || params.networkApprovalContext);
+    const unknownWrite = !shell && !targets.length;
+    const forceConfirm = explicitEscalation || unknownWrite;
+    const allowed = await Promise.resolve().then(() => turn.callbacks.approve({
+      callId, toolName: shell ? 'run_shell' : 'apply_patch',
+      riskLevel: forceConfirm || shell ? 'L3' : 'L2',
+      commandOrPath: shell ? string(params.command) || string(item?.command) || string(params.reason)
+        : targets.join('\n') || string(params.grantRoot) || string(params.reason),
+      writePaths: shell ? undefined : targets,
+      cwd: string(params.cwd) || string(item?.cwd),
+      allowSession: !forceConfirm,
+      outsideWorkspace: explicitEscalation,
+      guardrail: forceConfirm ? 'force_confirm' : undefined,
+    }, turn.approvalSignal.signal)).catch(() => false);
+    return { decision: allowed ? 'accept' : 'decline' };
+  }
+
+  private notify(method: string, params: Item) {
+    const turn = this.turns.get(string(params.threadId));
+    if (!turn) return;
+    const remote = object(params.turn);
+    const turnId = string(params.turnId) || string(remote.id);
+    if (turnId && turn.remoteId && turnId !== turn.remoteId) return;
+    if (turnId && !turn.remoteId) turn.remoteId = turnId;
+    const { callbacks } = turn;
+    try {
+      if (method === 'turn/completed') turn.notify(remote);
+      const delta = string(params.delta);
+      if (method === 'item/agentMessage/delta' && delta) {
+        turn.textItems.add(string(params.itemId));
+        callbacks.emit('text_delta', { delta });
+      }
+      if ((method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') && delta) {
+        callbacks.emit('reasoning_delta', { delta });
+      }
+      if (method === 'item/started' || method === 'item/completed') {
+        const item = object(params.item);
+        const callId = string(item.id);
+        const kind = string(item.type);
+        if (method === 'item/completed' && kind === 'agentMessage' && !turn.textItems.has(callId) && string(item.text)) {
+          callbacks.emit('text_delta', { delta: string(item.text) });
+        }
+        const toolName = ({
+          commandExecution: 'run_shell', fileChange: 'apply_patch', mcpToolCall: 'mcp_tool', dynamicToolCall: 'dynamic_tool',
+          webSearch: 'web_search', collabAgentToolCall: 'codex_agent_tool',
+        } as Record<string, string>)[kind];
+        if (!toolName || !callId) return;
+        if (!turn.items.has(callId)) {
+          turn.items.set(callId, item);
+          callbacks.emit('tool_call', { callId, toolName, args: item, riskLevel: 'L3' });
+        }
+        if (method === 'item/completed') {
+          const ok = item.status === 'completed' || item.status === undefined;
+          callbacks.emit('tool_result', { callId, toolName, ok, summary: ok ? '工具执行完成' : '工具执行未完成',
+            output: item.result ?? item.aggregatedOutput ?? item, durationMs: typeof item.durationMs === 'number' ? item.durationMs : 0 });
+        }
+      }
+    } catch (error) {
+      turn.fail(error instanceof Error ? error : new Error('无法处理 Codex 轮次事件'));
+      void this.close();
+    }
+  }
+
+  close() {
+    for (const turn of this.turns.values()) turn.fail(new ApiError(50001, 'Codex 引擎连接已关闭'));
+    return this.rpc.close();
+  }
+}
+
+export class CodexAdapter implements HarnessAdapter {
+  readonly id = 'codex';
+  readonly name = 'Codex';
+  readonly capabilities = { ...externalCapabilities, canInjectMcp: true };
+  private readonly spawn: CodexProcessFactory;
+  private readonly connections = new Map<string, { value: CodexConnection; users: number }>();
+  private latestPath?: string;
+  private stopped = false;
+  private readonly isolated = new Set<CodexConnection>();
+
+  constructor(spawn: CodexProcessFactory = executable => spawnCliProcess(executable, ['app-server'])) {
+    this.spawn = spawn;
+  }
+
+  private async usingConnection<T>(path: string, work: (connection: CodexConnection) => Promise<T>) {
+    if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
+    this.latestPath = path;
+    let connection = this.connections.get(path);
+    if (!connection?.value.alive) {
+      const value = new CodexConnection(this.spawn(path));
+      connection = { value, users: 0 };
+      this.connections.set(path, connection);
+      void value.ready.catch(() => value.close());
+    }
+    connection.users++;
+    try {
+      return await work(connection.value);
+    } finally {
+      connection.users--;
+      for (const [key, old] of this.connections) {
+        if (key !== this.latestPath && !old.users) {
+          this.connections.delete(key);
+          await old.value.close();
+        }
+      }
+    }
+  }
+
+  async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {
+    const authenticated = Boolean(process.env.OPENAI_API_KEY || hasCredentials(engineConfigFile('CODEX_HOME', '.codex', 'auth.json'),
+      auth => Boolean(auth.OPENAI_API_KEY || object(auth.tokens).access_token)));
+    const info = await probeCli(this, 'codex', config, authenticated, signal);
+    if (!info.available || !info.executablePath) return info;
+    try {
+      const models = await this.usingConnection(info.executablePath, client => client.models(signal));
+      const defaultModel = config.defaultModel || models.find(model => model.isDefault)?.id || '';
+      return { ...info, defaultModel, models: modelOptions(models, defaultModel) };
+    } catch {
+      return info;
+    }
+  }
+
+  async run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
+    if (!request.executablePath) throw new ApiError(40001, '未找到 Codex 可执行文件，请检查引擎设置');
+    if (request.mcpServers?.[ORCHESTRATOR_MCP_NAME] || (request.depth ?? 0) > 0) {
+      if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
+      // 已加载的线程续接时可能沿用旧 MCP 配置。进程随本轮结束，避免复用旧令牌。
+      const connection = new CodexConnection(this.spawn(request.executablePath));
+      this.isolated.add(connection);
+      try { await connection.run(request, callbacks); }
+      finally {
+        this.isolated.delete(connection);
+        await connection.close();
+      }
+      return;
+    }
+    await this.usingConnection(request.executablePath, connection => connection.run(request, callbacks));
+  }
+
+  async close() {
+    this.stopped = true;
+    const connections = [...this.connections.values()];
+    this.connections.clear();
+    await Promise.allSettled([...connections.map(({ value }) => value), ...this.isolated].map(value => value.close()));
+  }
+}

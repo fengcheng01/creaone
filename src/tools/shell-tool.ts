@@ -410,7 +410,7 @@ function commandGuardrail({ name, args, elevated }: { name: string; args: string
   return {};
 }
 
-export function assessShellCommand(command: string, root: string, protectedHome: string): Assessment {
+export function assessShellCommand(command: string, root: string, protectedHome: string, worktreeRoot?: string): Assessment {
   const { stages, piped, stageProcSub, stageHereInput, stageCmdSubWords, compound, scripts } = inspectSyntax(command);
   const nestedOnlyScripts: string[] = [];
   let outsideWorkspace = false;
@@ -429,7 +429,10 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     if (/(?:\$\{?(?:env:)?CREAONE_HOME\}?|\$env:CREAONE_HOME|%CREAONE_HOME%|^CREAONE_HOME=)/iu.test(word)) {
       hard = runtimeReason;
     }
-    if (runtimeLiteral?.test(word.replace(/\\+/gu, '/'))) {
+    const path = pathArgument(word);
+    const scoped = path && worktreeRoot && within(worktreeRoot, resolve(root, path)) &&
+      !hostPathProtection(resolve(root, path), protectedHome, worktreeRoot);
+    if (!scoped && runtimeLiteral?.test(word.replace(/\\+/gu, '/'))) {
       hard = runtimeReason;
     }
   };
@@ -443,7 +446,7 @@ export function assessShellCommand(command: string, root: string, protectedHome:
       effective = effective.length === 2 ? '.' : effective.slice(3) || '.';
     }
     const portable = effective.replaceAll('\\', '/');
-    if (/(?:^|\/)\.creaone(?:\/|$)/iu.test(portable)) {
+    if (/(?:^|\/)\.creaone(?:\/|$)/iu.test(portable) && (!worktreeRoot || !within(worktreeRoot, resolve(root, effective)))) {
       hard = runtimeReason;
     }
     if (/^(?:\/etc\/(?:shadow|gshadow|sudoers(?:\.d)?)(?:\/|$))|(?:^|\/)system32\/config(?:\/|$)/iu.test(portable)) {
@@ -470,7 +473,7 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     } catch {
       uncertainPath = true;
     }
-    const protection = hostPathProtection(path, protectedHome);
+    const protection = hostPathProtection(path, protectedHome, worktreeRoot);
     if (protection === 'runtime') hard = runtimeReason;
     else if (protection === 'credential') hard = credentialReason;
   };
@@ -558,14 +561,14 @@ export function assessShellCommand(command: string, root: string, protectedHome:
   }
   for (const script of scripts) {
     if (script.length >= command.length) continue;
-    const assessment = assessShellCommand(script, root, protectedHome);
+    const assessment = assessShellCommand(script, root, protectedHome, worktreeRoot);
     outsideWorkspace ||= assessment.outsideWorkspace;
     if (assessment.guardrail === 'hard_deny') hard ??= assessment.guardrailReason;
     if (assessment.guardrail === 'force_confirm') force ??= assessment.guardrailReason;
   }
   for (const script of nestedOnlyScripts) {
     if (script.length >= command.length) continue;
-    const assessment = assessShellCommand(script, root, protectedHome);
+    const assessment = assessShellCommand(script, root, protectedHome, worktreeRoot);
     if (assessment.guardrail === 'hard_deny') hard ??= assessment.guardrailReason;
     if (assessment.guardrail === 'force_confirm') force ??= assessment.guardrailReason;
   }
@@ -586,15 +589,26 @@ export function shellRisk(command: string, root = process.cwd(), protectedHome =
 
 export async function runShell(
   { command, timeoutMs = 15_000 }: z.infer<typeof shellInput>,
-  root: string, protectedHome: string, _files: FileTools | undefined, signal: AbortSignal,
+  root: string, protectedHome: string, _files: FileTools | undefined, signal: AbortSignal, worktreeRoot?: string, repoRoot?: string,
 ) {
   signal.throwIfAborted();
-  resolveHostPath(root, '.', { protectedHome });
-  const assessment = assessShellCommand(command, root, protectedHome);
+  resolveHostPath(root, '.', { protectedHome, worktreeRoot });
+  const assessment = assessShellCommand(command, root, protectedHome, worktreeRoot);
   if (assessment.guardrail === 'hard_deny') throw new ApiError(40301, assessment.guardrailReason ?? destructReason);
   const env = shellEnvironment(root, protectedHome);
   if (assessment.riskLevel === 'L1' && inspectSyntax(command).stages.some(words => commandName(words[0]) === 'git' && words[1] !== '--version')) {
-    checkGitRepository(root, protectedHome);
+    if (worktreeRoot && repoRoot) {
+      checkGitRepository(repoRoot, protectedHome);
+      const marker = readFileState(workspacePath(worktreeRoot, '.git'), 4096)?.bytes.toString('utf8').trim();
+      const gitDir = marker?.startsWith('gitdir: ') && resolve(worktreeRoot, marker.slice(8));
+      if (!gitDir || !within(join(repoRoot, '.git', 'worktrees'), gitDir) ||
+          workspacePath(repoRoot, gitDir) !== gitDir) throw new ApiError(40301, '工作树 Git 元数据已变化');
+      const common = readFileState(workspacePath(repoRoot, join(gitDir, 'commondir')), 4096)?.bytes.toString('utf8').trim();
+      if (!common || resolve(gitDir, common) !== join(repoRoot, '.git') || fileInfo(join(gitDir, 'config.worktree'))) {
+        throw new ApiError(40301, '工作树 Git 元数据已变化');
+      }
+      env.GIT_CEILING_DIRECTORIES = dirname(worktreeRoot);
+    } else checkGitRepository(root, protectedHome);
     Object.assign(env, {
       GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
       GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_PAGER: 'cat',

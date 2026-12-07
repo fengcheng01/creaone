@@ -23,12 +23,16 @@ import {
   DEFAULT_AGENT_CONFIG,
   createEmptySessionStats,
   resolveSceneMeta,
+  type AcpHarnessPreset,
   type ActBrowserInput,
   type AgentRuntimeConfig,
+  type AgentTaskRecord,
   type ApprovalDecision,
+  type ApproveWorkflowInput,
   type BrowserMode,
   type BrowserSessionState,
   type ChatEntry,
+  type CreateAcpHarnessInput,
   type CreateMemoryInput,
   type CreateSceneInput,
   type CreateWorkspaceInput,
@@ -37,14 +41,23 @@ import {
   type ExportArtifactResult,
   type ExportExcelInput,
   type ExportWordInput,
+  type ExportWorkflowResult,
   type ExtensionPlugin,
   type ExtensionSkill,
   type FileSnapshot,
+  type GitCheckpoint,
+  type HarnessId,
+  type HarnessInfo,
   type HealthData,
   type MagpieStatusData,
   type McpServer,
   type MemoryItem,
   type ModelProvider,
+  type OrchestrationPreflightInput,
+  type OrchestrationPreflightResult,
+  type OrchestrationPreset,
+  type OrchestrationProfile,
+  type OrchestrationProfilePatch,
   type PermissionMode,
   type ReviewChecklistItem,
   type ReviewChecklistPayload,
@@ -59,6 +72,7 @@ import {
   type SessionGroupMode,
   type SessionStats,
   type SettingsTabType,
+  type StartWorkflowInput,
   type SyncMagpieInput,
   type SyncTeamBundleInput,
   type TablePreviewPayload,
@@ -69,10 +83,12 @@ import {
   type UpdateCheckResult,
   type UpdateConfig,
   type UpdateConfigPatch,
+  type UpdateHarnessConfigInput,
   type UpdateSceneInput,
   type UpsertMcpServerInput,
   type UpsertModelProviderInput,
   type UpsertSkillInput,
+  type WorkflowRun,
   type Workspace
 } from "../types/contract";
 import {
@@ -90,6 +106,36 @@ import {
 } from "../utils/permissions";
 import { refreshSkillsAfterScan } from "../utils/skills";
 import { resolveModelContextWindow } from "../utils/telemetry";
+import {
+  DEFAULT_ACP_PRESETS,
+  DEFAULT_HARNESS_LIST,
+  extractTurnHarnessMap,
+  normalizeHarnessId,
+  projectEventsToChatEntries,
+  resolveHarnessDisplayMeta,
+  resolveHarnessEffectiveModel
+} from "../utils/harness";
+import {
+  applyTaskCompleted,
+  applyTaskDiscarded,
+  applyTaskDispatched,
+  applyTaskMerged,
+  applyTaskProgress,
+  applyWorktreeReady,
+  formatCancelTaskFeedback,
+  type AgentTaskProgressMeta
+} from "../utils/agentTasks";
+import {
+  DEFAULT_ORCHESTRATION_PRESETS,
+  DEFAULT_ORCHESTRATION_PROFILE,
+  filterWorkflowRunsBySession,
+  hasActiveWorkflowRun,
+  normalizeOrchestrationProfile,
+  triggerMarkdownDownload,
+  upsertWorkflowRun
+} from "../utils/orchestration";
+
+export { projectEventsToChatEntries };
 
 const DISCOVERED_CTX_STORAGE_KEY = "creaone.discoveredContextWindows";
 
@@ -194,271 +240,6 @@ function extractArtifactPreviewsFromEvents(events: SessionEventRecord[]): {
   return { tables, reviews };
 }
 
-/** 归并历史事件记录为聊天消息流条目 */
-function projectEventsToChatEntries(events: SessionEventRecord[]): ChatEntry[] {
-  const sorted = [...events].sort((a, b) => a.seq - b.seq);
-  const entries: ChatEntry[] = [];
-  const turnEntryMap = new Map<string, ChatEntry>();
-
-  /** 获取或创建与 turnId 关联的助手条目 */
-  const ensureAssistantEntry = (turnId: string | undefined, createdAt: string): ChatEntry => {
-    if (turnId && turnEntryMap.has(turnId)) {
-      return turnEntryMap.get(turnId)!;
-    }
-    const last = entries[entries.length - 1];
-    if (!turnId && last && last.role === "assistant" && !last.finishReason) {
-      return last;
-    }
-    const entry: ChatEntry = {
-      id: turnId ? `turn-${turnId}` : `asst-${createdAt}-${entries.length}`,
-      role: "assistant",
-      turnId,
-      content: "",
-      toolCalls: [],
-      subagents: [],
-      approvals: [],
-      createdAt
-    };
-    entries.push(entry);
-    if (turnId) turnEntryMap.set(turnId, entry);
-    return entry;
-  };
-
-  for (const ev of sorted) {
-    const p = ev.payload ?? {};
-    const turnId = typeof p.turnId === "string" ? p.turnId : undefined;
-
-    if (ev.role === "user" || ev.type === "user_message") {
-      const content =
-        typeof p.content === "string"
-          ? p.content
-          : typeof p.text === "string"
-            ? p.text
-            : "";
-      const attachedFiles = Array.isArray(p.attachedFiles)
-        ? p.attachedFiles.filter((x): x is string => typeof x === "string")
-        : undefined;
-      entries.push({
-        id: ev.id,
-        role: "user",
-        turnId,
-        content,
-        attachedFiles,
-        toolCalls: [],
-        approvals: [],
-        createdAt: ev.createdAt
-      });
-      continue;
-    }
-
-    if (ev.type === "turn_started") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      if (typeof p.modelId === "string") entry.modelId = p.modelId;
-      if (typeof p.scene === "string") entry.scene = p.scene as SceneType;
-      entry.isStreaming = true;
-      continue;
-    }
-
-    if (ev.type === "text_delta" || ev.type === "assistant_message" || ev.type === "message") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      const chunk =
-        typeof p.delta === "string"
-          ? p.delta
-          : typeof p.content === "string"
-            ? p.content
-            : typeof p.text === "string"
-              ? p.text
-              : "";
-      entry.content += chunk;
-      if (p.stepLimitReached === true) {
-        entry.stepLimitReached = true;
-      }
-      continue;
-    }
-
-    if (ev.type === "reasoning_delta" || ev.type === "reasoning") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      const chunk =
-        typeof p.delta === "string"
-          ? p.delta
-          : typeof p.text === "string"
-            ? p.text
-            : "";
-      entry.reasoning = (entry.reasoning ?? "") + chunk;
-      continue;
-    }
-
-    if (ev.type === "tool_call") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      const callId = typeof p.callId === "string" ? p.callId : ev.id;
-      if (!entry.toolCalls.some((t) => t.callId === callId)) {
-        entry.toolCalls.push({
-          callId,
-          toolName: typeof p.toolName === "string" ? p.toolName : "tool",
-          args: (typeof p.args === "object" && p.args !== null ? p.args : {}) as Record<string, unknown>,
-          riskLevel: (p.riskLevel === "L2" || p.riskLevel === "L3" ? p.riskLevel : "L1"),
-          status: "running"
-        });
-      }
-      continue;
-    }
-
-    if (ev.type === "tool_result") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      const callId = typeof p.callId === "string" ? p.callId : "";
-      const target = entry.toolCalls.find((t) => t.callId === callId);
-      const ok = Boolean(p.ok);
-      if (target) {
-        target.status = ok ? "done" : "error";
-        target.ok = ok;
-        target.summary = typeof p.summary === "string" ? p.summary : "";
-        target.output = p.output;
-        target.durationMs = typeof p.durationMs === "number" ? p.durationMs : undefined;
-      } else {
-        entry.toolCalls.push({
-          callId: callId || ev.id,
-          toolName: typeof p.toolName === "string" ? p.toolName : "tool",
-          args: {},
-          riskLevel: "L1",
-          status: ok ? "done" : "error",
-          ok,
-          summary: typeof p.summary === "string" ? p.summary : "",
-          output: p.output,
-          durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined
-        });
-      }
-      continue;
-    }
-
-    if (ev.type === "subagent_started") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      const subagentId = typeof p.subagentId === "string" ? p.subagentId : ev.id;
-      const list = entry.subagents ?? (entry.subagents = []);
-      if (!list.some((s) => s.subagentId === subagentId)) {
-        list.push({
-          subagentId,
-          role: typeof p.role === "string" ? p.role : "只读子代理",
-          task: typeof p.task === "string" ? p.task : "",
-          status: "running"
-        });
-      }
-      continue;
-    }
-
-    if (ev.type === "subagent_completed") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      const subagentId = typeof p.subagentId === "string" ? p.subagentId : "";
-      const ok = Boolean(p.ok);
-      const list = entry.subagents ?? (entry.subagents = []);
-      const target = list.find((s) => s.subagentId === subagentId);
-      if (target) {
-        target.status = ok ? "done" : "error";
-        target.ok = ok;
-        target.summary = typeof p.summary === "string" ? p.summary : "";
-        target.durationMs = typeof p.durationMs === "number" ? p.durationMs : undefined;
-      } else {
-        list.push({
-          subagentId: subagentId || ev.id,
-          role: typeof p.role === "string" ? p.role : "只读子代理",
-          task: "",
-          status: ok ? "done" : "error",
-          ok,
-          summary: typeof p.summary === "string" ? p.summary : "",
-          durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined
-        });
-      }
-      continue;
-    }
-
-    if (ev.type === "approval_required") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      const approvalId = typeof p.approvalId === "string" ? p.approvalId : ev.id;
-      if (!entry.approvals.some((a) => a.approvalId === approvalId)) {
-        entry.approvals.push({
-          approvalId,
-          callId: typeof p.callId === "string" ? p.callId : "",
-          toolName: typeof p.toolName === "string" ? p.toolName : "tool",
-          riskLevel: p.riskLevel === "L2" ? "L2" : "L3",
-          title: typeof p.title === "string" ? p.title : "操作风险确认",
-          detail: typeof p.detail === "string" ? p.detail : "",
-          commandOrPath: typeof p.commandOrPath === "string" ? p.commandOrPath : "",
-          guardrailReason: typeof p.guardrailReason === "string" ? p.guardrailReason : undefined,
-          allowSession: typeof p.allowSession === "boolean" ? p.allowSession : undefined,
-          sessionGrantLabel: typeof p.sessionGrantLabel === "string" ? p.sessionGrantLabel : undefined,
-          status: "pending"
-        });
-      }
-      continue;
-    }
-
-    if (ev.type === "approval_resolved") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      const approvalId = typeof p.approvalId === "string" ? p.approvalId : "";
-      const card = entry.approvals.find((a) => a.approvalId === approvalId);
-      if (card && (p.decision === "allow_once" || p.decision === "allow_session" || p.decision === "reject")) {
-        card.status = p.decision;
-      }
-      continue;
-    }
-
-    if (ev.type === "turn_error") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      entry.errorMessage = typeof p.message === "string" ? p.message : "执行过程中出现异常";
-      entry.isStreaming = false;
-      continue;
-    }
-
-    if (ev.type === "turn_completed") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      entry.finishReason = p.finishReason === "aborted" ? "aborted" : "stop";
-      if (p.stepLimitReached === true) entry.stepLimitReached = true;
-      entry.isStreaming = false;
-      continue;
-    }
-
-    if (ev.type === "session_compacted") {
-      const summaryText =
-        typeof p.summaryText === "string"
-          ? p.summaryText
-          : typeof p.content === "string"
-            ? p.content
-            : "";
-      const compactedBeforeSeq =
-        typeof p.compactedBeforeSeq === "number" ? p.compactedBeforeSeq : undefined;
-      const compactedCount =
-        typeof p.compactedCount === "number" ? p.compactedCount : undefined;
-      const statsObj = p.stats as Partial<SessionStats> | undefined;
-      const contextTokensAfter =
-        statsObj && typeof statsObj.lastContextTokens === "number"
-          ? statsObj.lastContextTokens
-          : undefined;
-      entries.push({
-        id: ev.id,
-        role: "system",
-        type: "session_compacted",
-        content: summaryText,
-        compactedBeforeSeq,
-        compactedCount,
-        contextTokensAfter,
-        compactAuto: Boolean(p.auto),
-        toolCalls: [],
-        approvals: [],
-        createdAt: ev.createdAt
-      });
-      continue;
-    }
-
-    // 兜底处理纯 assistant/system 文本事件
-    if (ev.role === "assistant") {
-      const entry = ensureAssistantEntry(turnId, ev.createdAt);
-      const text = typeof p.content === "string" ? p.content : typeof p.text === "string" ? p.text : "";
-      if (text) entry.content += text;
-    }
-  }
-
-  return entries;
-}
-
 /** 构造模型选项唯一键 */
 export function buildModelKey(providerId: string, modelId: string): string {
   return `${providerId}::${modelId}`;
@@ -545,18 +326,67 @@ export interface WorkbenchContextValue {
   cacheDirty: boolean;
   refreshContextCache: () => Promise<void>;
 
-  // 右侧快照、交付验证卡、表格预览、评审清单与导出
+  // 右侧快照、Git Checkpoint、多 Agent 协同任务、交付验证卡、表格预览、评审清单与导出
   snapshots: FileSnapshot[];
+  checkpoints: GitCheckpoint[];
+  sessionTasks: AgentTaskRecord[];
+  taskProgressMap: Record<string, AgentTaskProgressMeta>;
+  turnHarnessMap: Record<string, HarnessId>;
   deliveryCard: DeliveryCardState;
   refreshSnapshots: () => Promise<void>;
+  refreshCheckpoints: () => Promise<void>;
+  refreshSessionTasks: () => Promise<void>;
+  cancelAgentTask: (taskId: string) => Promise<boolean>;
+  mergeAgentTask: (
+    taskId: string,
+    force?: boolean
+  ) => Promise<{ conflict?: boolean; message?: string; merged?: boolean }>;
+  discardAgentTask: (taskId: string) => Promise<boolean>;
   revertSingleSnapshot: (snapshotId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
   revertTurnSnapshots: (turnId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
+  revertCheckpoint: (
+    checkpointId: string,
+    filePath?: string,
+    force?: boolean
+  ) => Promise<{ conflict?: boolean; message?: string }>;
   tablePreviews: TablePreviewPayload[];
   reviewChecklists: ReviewChecklistPayload[];
   toggleReviewItem: (checklistIndex: number, itemId: string) => void;
   addReviewItem: (checklistIndex: number, level: ReviewItemLevel, text: string) => void;
   exportExcelArtifact: (payload: ExportExcelInput) => Promise<ExportArtifactResult | null>;
   exportWordArtifact: (payload: ExportWordInput) => Promise<ExportArtifactResult | null>;
+
+  // 多 Agent Harness 控制面
+  harnesses: HarnessInfo[];
+  acpPresets: AcpHarnessPreset[];
+  probingHarnessId: HarnessId | null;
+  switchingHarness: boolean;
+  activeHarness: HarnessId;
+  activeHarnessInfo: HarnessInfo;
+  selectedHarnessModelId: string;
+  setSelectedHarnessModelId: (harnessId: HarnessId, modelId: string) => void;
+  refreshHarnesses: () => Promise<HarnessInfo[]>;
+  refreshAcpPresets: () => Promise<AcpHarnessPreset[]>;
+  probeHarness: (id: HarnessId) => Promise<HarnessInfo | null>;
+  updateHarnessConfig: (id: HarnessId, input: UpdateHarnessConfigInput) => Promise<HarnessInfo | null>;
+  createAcpHarness: (input: CreateAcpHarnessInput) => Promise<HarnessInfo | null>;
+  deleteAcpHarness: (id: HarnessId) => Promise<boolean>;
+  switchSessionHarness: (harnessId: HarnessId, modelId?: string) => Promise<boolean>;
+
+  // 内置多 Agent 闭环编排流水线
+  orchestrationPresets: OrchestrationPreset[];
+  orchestrationProfile: OrchestrationProfile;
+  sessionWorkflows: WorkflowRun[];
+  hasActiveWorkflow: boolean;
+  refreshOrchestrationConfig: () => Promise<void>;
+  updateOrchestrationProfile: (patch: OrchestrationProfilePatch) => Promise<OrchestrationProfile | null>;
+  preflightOrchestration: (
+    input?: OrchestrationPreflightInput
+  ) => Promise<OrchestrationPreflightResult | null>;
+  startWorkflow: (input: StartWorkflowInput) => Promise<WorkflowRun | null>;
+  approveWorkflow: (runId: string, input: ApproveWorkflowInput) => Promise<WorkflowRun | null>;
+  abortWorkflow: (runId: string) => Promise<boolean>;
+  exportWorkflowMarkdown: (runId: string) => Promise<ExportWorkflowResult | null>;
 
   // 模型、Magpie 路由、MCP、插件/Skill、团队配置包、两级记忆
   models: ModelProvider[];
@@ -676,6 +506,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [cacheDirty, setCacheDirty] = useState(false);
 
   const [snapshots, setSnapshots] = useState<FileSnapshot[]>([]);
+  const [checkpoints, setCheckpoints] = useState<GitCheckpoint[]>([]);
+  const [sessionTasks, setSessionTasks] = useState<AgentTaskRecord[]>([]);
+  const [taskProgressMap, setTaskProgressMap] = useState<Record<string, AgentTaskProgressMeta>>({});
+  const [harnesses, setHarnesses] = useState<HarnessInfo[]>(DEFAULT_HARNESS_LIST);
+  const [acpPresets, setAcpPresets] = useState<AcpHarnessPreset[]>(DEFAULT_ACP_PRESETS);
+  const [probingHarnessId, setProbingHarnessId] = useState<HarnessId | null>(null);
+  const [switchingHarness, setSwitchingHarness] = useState(false);
+  const [draftHarnessId, setDraftHarnessId] = useState<HarnessId>("creaone-native");
+  const [harnessModelsMap, setHarnessModelsMap] = useState<Record<string, string>>({});
+  const [orchestrationPresets, setOrchestrationPresets] = useState<OrchestrationPreset[]>(
+    DEFAULT_ORCHESTRATION_PRESETS
+  );
+  const [orchestrationProfile, setOrchestrationProfile] = useState<OrchestrationProfile>(
+    DEFAULT_ORCHESTRATION_PROFILE
+  );
+  const [sessionWorkflows, setSessionWorkflows] = useState<WorkflowRun[]>([]);
   const [sessionEvents, setSessionEvents] = useState<SessionEventRecord[]>([]);
   const [tablePreviews, setTablePreviews] = useState<TablePreviewPayload[]>([]);
   const [reviewChecklists, setReviewChecklists] = useState<ReviewChecklistPayload[]>([]);
@@ -719,6 +565,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   sessionsRef.current = sessions;
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
+  const harnessesRef = useRef<HarnessInfo[]>(harnesses);
+  harnessesRef.current = harnesses;
   const streamFirstDeltaAtRef = useRef<number | null>(null);
   const streamDeltaCharsRef = useRef<number>(0);
   const streamLastEstimateAtRef = useRef<number>(0);
@@ -780,22 +628,45 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setSettingsOpen(false);
   }, []);
 
-  /** 拉取模型、扩展、MCP、Magpie、团队配置包、记忆、场景、Agent 配置与更新配置 */
+  /** 拉取模型、引擎列表、扩展、MCP、Magpie、团队配置包、记忆、场景、Agent 配置与更新配置 */
   const loadGlobalConfigs = useCallback(async (workspaceId?: string | null) => {
-    const [modelList, extData, memoryList, mcpList, magpieData, bundleCfg, updateCfg, sceneList, agentCfg] =
-      await Promise.all([
-        apiClient.listModels().catch(() => [] as ModelProvider[]),
-        apiClient.listExtensions().catch(() => ({ plugins: [], skills: [] })),
-        apiClient.listMemories(workspaceId ?? undefined).catch(() => [] as MemoryItem[]),
-        apiClient.listMcpServers().catch(() => [] as McpServer[]),
-        apiClient.getMagpieStatus().catch(() => null),
-        apiClient.getTeamBundleConfig().catch(() => null),
-        apiClient.getUpdateConfig().catch(() => null),
-        apiClient.listScenes().catch(() => null),
-        apiClient.getAgentConfig().catch(() => null)
-      ]);
+    const [
+      modelList,
+      harnessList,
+      presetList,
+      extData,
+      memoryList,
+      mcpList,
+      magpieData,
+      bundleCfg,
+      updateCfg,
+      sceneList,
+      agentCfg,
+      orchPresets,
+      orchProfile
+    ] = await Promise.all([
+      apiClient.listModels().catch(() => [] as ModelProvider[]),
+      apiClient.listHarnesses().catch(() => [] as HarnessInfo[]),
+      apiClient.listAcpPresets().catch(() => [] as AcpHarnessPreset[]),
+      apiClient.listExtensions().catch(() => ({ plugins: [], skills: [] })),
+      apiClient.listMemories(workspaceId ?? undefined).catch(() => [] as MemoryItem[]),
+      apiClient.listMcpServers().catch(() => [] as McpServer[]),
+      apiClient.getMagpieStatus().catch(() => null),
+      apiClient.getTeamBundleConfig().catch(() => null),
+      apiClient.getUpdateConfig().catch(() => null),
+      apiClient.listScenes().catch(() => null),
+      apiClient.getAgentConfig().catch(() => null),
+      apiClient.listOrchestrationPresets().catch(() => null),
+      apiClient.getOrchestrationProfile().catch(() => null)
+    ]);
 
     setModels(modelList);
+    if (harnessList.length > 0) {
+      setHarnesses(harnessList);
+    }
+    if (presetList.length > 0) {
+      setAcpPresets(presetList);
+    }
     setPlugins(extData.plugins);
     setSkills(extData.skills);
     setMemories(memoryList);
@@ -823,6 +694,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!activeSessionIdRef.current) {
         setActivePermissionMode(normalizedConfig.defaultPermissionMode);
       }
+    }
+    if (orchPresets && orchPresets.length > 0) {
+      setOrchestrationPresets(orchPresets);
+    }
+    if (orchProfile) {
+      setOrchestrationProfile(normalizeOrchestrationProfile(orchProfile));
     }
 
     setSelectedModelKey((prev) => {
@@ -852,17 +729,36 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
   }, []);
 
-  /** 加载指定会话的历史事件、代码快照与工作浏览器状态 */
+  /** 统一重置当前激活会话关联的视图与运行态内存数据，防止新建会话或空工作空间残留旧会话流水线 */
+  const resetActiveSessionData = useCallback(() => {
+    setChatEntries([]);
+    setSessionEvents([]);
+    setSnapshots([]);
+    setCheckpoints([]);
+    setSessionTasks([]);
+    setSessionWorkflows([]);
+    setTaskProgressMap({});
+    setTablePreviews([]);
+    setReviewChecklists([]);
+    setBrowserState(null);
+    setStreamingTurnId(null);
+    setCacheDirty(false);
+  }, []);
+
+  /** 加载指定会话的历史事件、代码快照、Git Checkpoints 与工作浏览器状态 */
   const loadSessionDetail = useCallback(async (sessionId: string) => {
     setLoadingSessionData(true);
     try {
-      const [events, snaps, bState] = await Promise.all([
+      const [events, snaps, cps, tasks, workflows, bState] = await Promise.all([
         apiClient.listSessionEvents(sessionId),
         apiClient.listSnapshots(sessionId),
+        apiClient.listCheckpoints(sessionId).catch(() => [] as GitCheckpoint[]),
+        apiClient.listSessionTasks(sessionId).catch(() => [] as AgentTaskRecord[]),
+        apiClient.listSessionWorkflows(sessionId).catch(() => [] as WorkflowRun[]),
         apiClient.getBrowserState(sessionId).catch(() => null)
       ]);
       if (activeSessionIdRef.current !== sessionId) return;
-      const entries = projectEventsToChatEntries(events);
+      const entries = projectEventsToChatEntries(events, harnessesRef.current);
       const previews = extractArtifactPreviewsFromEvents(events);
       const targetSession = sessionsRef.current.find((s) => s.id === sessionId);
       // 若会话已压缩但历史事件流未记录 session_compacted 事件，兜底补一条摘要条幅
@@ -888,9 +784,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const statsSnapshot = targetSession.stats;
         setSessionStatsMap((prev) => ({ ...prev, [sessionId]: statsSnapshot }));
       }
+      if (targetSession?.activeHarness && targetSession.activeHarness !== "creaone-native" && targetSession.activeModel) {
+        const hId = targetSession.activeHarness;
+        const mId = targetSession.activeModel;
+        setHarnessModelsMap((prev) => ({ ...prev, [hId]: mId }));
+      }
       setChatEntries(entries);
       setSessionEvents(events);
       setSnapshots(snaps);
+      setCheckpoints(cps);
+      setSessionTasks(tasks);
+      setSessionWorkflows(workflows);
+      setTaskProgressMap({});
       setTablePreviews(previews.tables);
       setReviewChecklists(previews.reviews);
       setBrowserState(bState);
@@ -949,12 +854,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           setActiveScene(defaultScene);
           setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
           setRightTab(resolveSceneMeta(defaultScene, scenesRef.current).defaultRightTab);
-          setChatEntries([]);
-          setSessionEvents([]);
-          setSnapshots([]);
-          setTablePreviews([]);
-          setReviewChecklists([]);
-          setBrowserState(null);
+          resetActiveSessionData();
         }
 
         await loadGlobalConfigs(targetWorkspaceId);
@@ -964,7 +864,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setRuntimeError(msg);
       }
     },
-    [loadGlobalConfigs, loadSessionDetail, mergeSessionsStats]
+    [loadGlobalConfigs, loadSessionDetail, mergeSessionsStats, resetActiveSessionData]
   );
 
   /** 启动时自动连接本地 Runtime */
@@ -1038,11 +938,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         streamLastEstimateAtRef.current = 0;
         streamHasServerMetricsRef.current = false;
         setStreamingTurnId(p.turnId);
+        const turnHarness = p.harnessId ? normalizeHarnessId(p.harnessId) : undefined;
         setChatEntries((prev) => {
           if (prev.some((e) => e.turnId === p.turnId && e.role === "assistant")) {
             return prev.map((e) =>
               e.turnId === p.turnId && e.role === "assistant"
-                ? { ...e, isStreaming: true, modelId: p.modelId, scene: p.scene }
+                ? {
+                    ...e,
+                    isStreaming: true,
+                    modelId: p.modelId,
+                    scene: p.scene,
+                    ...(turnHarness ? { harnessId: turnHarness } : {})
+                  }
                 : e
             );
           }
@@ -1054,6 +961,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               turnId: p.turnId,
               content: "",
               modelId: p.modelId,
+              ...(turnHarness ? { harnessId: turnHarness } : {}),
               scene: p.scene,
               toolCalls: [],
               subagents: [],
@@ -1062,6 +970,90 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             }
           ];
         });
+      },
+      onHarnessSwitched: (p) => {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === p.sessionId
+              ? {
+                  ...s,
+                  activeHarness: p.toHarness,
+                  ...(p.modelId ? { activeModel: p.modelId } : {})
+                }
+              : s
+          )
+        );
+        if (activeSessionIdRef.current === p.sessionId) {
+          setDraftHarnessId(p.toHarness);
+          if (p.toHarness !== "creaone-native" && p.modelId) {
+            setHarnessModelsMap((prev) => ({ ...prev, [p.toHarness]: p.modelId! }));
+          }
+          const fromLabel = resolveHarnessDisplayMeta(p.fromHarness, harnessesRef.current).shortLabel;
+          const toLabel = resolveHarnessDisplayMeta(p.toHarness, harnessesRef.current).shortLabel;
+          setChatEntries((prev) => {
+            const last = prev[prev.length - 1];
+            if (
+              last &&
+              last.type === "harness_switched" &&
+              last.harnessSwitch?.fromHarness === p.fromHarness &&
+              last.harnessSwitch?.toHarness === p.toHarness &&
+              last.harnessSwitch?.handoffMode === p.handoffMode &&
+              last.harnessSwitch?.modelId === p.modelId
+            ) {
+              return prev;
+            }
+            return [
+              ...prev,
+              {
+                id: `harness-switch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                role: "system",
+                type: "harness_switched",
+                content: `引擎已从「${fromLabel}」切换至「${toLabel}」`,
+                harnessSwitch: {
+                  fromHarness: p.fromHarness,
+                  toHarness: p.toHarness,
+                  modelId: p.modelId,
+                  handoffMode: p.handoffMode
+                },
+                toolCalls: [],
+                approvals: [],
+                createdAt: new Date().toISOString()
+              }
+            ];
+          });
+        }
+      },
+      onCheckpointCreated: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setSessionEvents((prev) => {
+          const nextSeq = prev.reduce((max, item) => Math.max(max, item.seq), 0) + 1;
+          return [
+            ...prev,
+            {
+              id: `sse-cp-${p.checkpoint.id}-${nextSeq}`,
+              sessionId: p.sessionId,
+              seq: nextSeq,
+              role: "tool",
+              type: "checkpoint_created",
+              payload: p as unknown as Record<string, unknown>,
+              createdAt: p.checkpoint.createdAt || new Date().toISOString()
+            }
+          ];
+        });
+        setCheckpoints((prev) => {
+          const idx = prev.findIndex((c) => c.id === p.checkpoint.id);
+          if (idx >= 0) {
+            return prev.map((c) => (c.id === p.checkpoint.id ? p.checkpoint : c));
+          }
+          return [p.checkpoint, ...prev];
+        });
+        setRightTab("diff");
+        void apiClient
+          .listCheckpoints(sid)
+          .then((list) => {
+            if (activeSessionIdRef.current === sid) setCheckpoints(list);
+          })
+          .catch(() => {});
       },
       onTextDelta: (p) => {
         bumpLocalStreamRate(sid, p.delta.length);
@@ -1443,6 +1435,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             if (activeSessionIdRef.current === sid) setSnapshots(list);
           })
           .catch(() => {});
+        void apiClient
+          .listCheckpoints(sid)
+          .then((list) => {
+            if (activeSessionIdRef.current === sid) setCheckpoints(list);
+          })
+          .catch(() => {});
+        void apiClient
+          .listSessionTasks(sid)
+          .then((list) => {
+            if (activeSessionIdRef.current === sid) setSessionTasks(list);
+          })
+          .catch(() => {});
       },
       onTurnError: (p) => {
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
@@ -1482,6 +1486,64 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             }
           })
           .catch(() => {});
+      },
+      onTaskDispatched: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setSessionTasks((prev) => applyTaskDispatched(prev, p));
+      },
+      onTaskProgress: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setSessionTasks((prev) => applyTaskProgress(prev, {}, p).tasks);
+        setTaskProgressMap((prev) => applyTaskProgress([], prev, p).progressMap);
+      },
+      onTaskCompleted: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setSessionTasks((prev) => applyTaskCompleted(prev, p));
+      },
+      onWorktreeReady: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setSessionTasks((prev) => applyWorktreeReady(prev, p));
+        if (p.filesCount > 0) {
+          setRightTab("diff");
+        }
+        void apiClient
+          .listSessionTasks(sid)
+          .then((list) => {
+            if (activeSessionIdRef.current === sid) setSessionTasks(list);
+          })
+          .catch(() => {});
+      },
+      onTaskMerged: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setSessionTasks((prev) => applyTaskMerged(prev, p));
+        if (p.checkpointId || (p.mergedFiles && p.mergedFiles.length > 0)) {
+          void apiClient
+            .listCheckpoints(sid)
+            .then((list) => {
+              if (activeSessionIdRef.current === sid) setCheckpoints(list);
+            })
+            .catch(() => {});
+        }
+      },
+      onTaskDiscarded: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setSessionTasks((prev) => applyTaskDiscarded(prev, p));
+      },
+      onWorkflowUpdated: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setSessionWorkflows((prev) => upsertWorkflowRun(prev, p.run));
+        if (
+          (p.run.checkpointIds && p.run.checkpointIds.length > 0) ||
+          p.run.status === "completed" ||
+          p.run.status === "halted"
+        ) {
+          void apiClient
+            .listCheckpoints(sid)
+            .then((list) => {
+              if (activeSessionIdRef.current === sid) setCheckpoints(list);
+            })
+            .catch(() => {});
+        }
       }
     });
 
@@ -1535,8 +1597,39 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [sessions, activeSessionId]
   );
 
-  /** 当前选中模型的上下文窗口上限（融合 Magpie 元数据与模型发现结果） */
+  const activeHarness = useMemo<HarnessId>(
+    () => normalizeHarnessId(activeSession?.activeHarness ?? draftHarnessId),
+    [activeSession?.activeHarness, draftHarnessId]
+  );
+
+  const activeHarnessInfo = useMemo<HarnessInfo>(
+    () =>
+      harnesses.find((h) => h.id === activeHarness) ??
+      DEFAULT_HARNESS_LIST.find((h) => h.id === activeHarness) ??
+      DEFAULT_HARNESS_LIST[0],
+    [harnesses, activeHarness]
+  );
+
+  const selectedHarnessModelId = useMemo(() => {
+    if (activeHarness === "creaone-native") {
+      return parseModelKey(selectedModelKey)?.modelId ?? "";
+    }
+    const preferred =
+      harnessModelsMap[activeHarness] ??
+      (activeSession?.activeHarness === activeHarness ? activeSession.activeModel : undefined);
+    return resolveHarnessEffectiveModel(activeHarnessInfo, preferred);
+  }, [activeHarness, activeHarnessInfo, activeSession, harnessModelsMap, selectedModelKey]);
+
+  const setSelectedHarnessModelId = useCallback((harnessId: HarnessId, modelId: string) => {
+    setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: modelId }));
+  }, []);
+
+  /** 当前选中模型的上下文窗口上限（兼顾内置供应商与外部引擎探测模型） */
   const currentModelContextWindow = useMemo(() => {
+    if (activeHarness !== "creaone-native") {
+      const matched = activeHarnessInfo.models.find((m) => m.id === selectedHarnessModelId);
+      return resolveModelContextWindow(selectedHarnessModelId || activeHarness, matched?.contextWindow);
+    }
     const parsed = parseModelKey(selectedModelKey);
     if (!parsed) return 128000;
     const magpieInfo = magpieStatus?.models.find((m) => m.id === parsed.modelId);
@@ -1545,7 +1638,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       discoveredContextWindows[selectedModelKey] ??
       discoveredContextWindows[parsed.modelId];
     return resolveModelContextWindow(parsed.modelId, explicitWindow);
-  }, [selectedModelKey, magpieStatus, discoveredContextWindows]);
+  }, [activeHarness, activeHarnessInfo, selectedHarnessModelId, selectedModelKey, magpieStatus, discoveredContextWindows]);
 
   /** 当前活跃会话的实时遥测统计 */
   const sessionStats = useMemo<SessionStats>(() => {
@@ -1600,15 +1693,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActiveScene(nextScene);
         setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
         setRightTab(resolveSceneMeta(nextScene, scenesRef.current).defaultRightTab);
-        setChatEntries([]);
-        setSessionEvents([]);
-        setSnapshots([]);
-        setTablePreviews([]);
-        setReviewChecklists([]);
-        setBrowserState(null);
+        resetActiveSessionData();
       }
     },
-    [workspaces, sessions, selectSession]
+    [workspaces, sessions, selectSession, resetActiveSessionData]
   );
 
   /** 创建工作空间 */
@@ -1623,12 +1711,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActiveScene(nextScene);
         setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
         setRightTab(resolveSceneMeta(nextScene, scenesRef.current).defaultRightTab);
-        setChatEntries([]);
-        setSessionEvents([]);
-        setSnapshots([]);
-        setTablePreviews([]);
-        setReviewChecklists([]);
-        setBrowserState(null);
+        resetActiveSessionData();
         pushToast(`已创建${created.kind === "coding" ? "项目" : "个人"}空间「${created.name}」`);
         return created;
       } catch (err) {
@@ -1637,7 +1720,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return null;
       }
     },
-    [pushToast]
+    [pushToast, resetActiveSessionData]
   );
 
   /** 删除工作空间 */
@@ -1663,12 +1746,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               void loadSessionDetail(rest[0].id);
             } else {
               setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
-              setChatEntries([]);
-              setSessionEvents([]);
-              setSnapshots([]);
-              setTablePreviews([]);
-              setReviewChecklists([]);
-              setBrowserState(null);
+              resetActiveSessionData();
             }
           }
           return rest;
@@ -1679,7 +1757,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pushToast(msg, "error");
       }
     },
-    [activeWorkspaceId, activeSessionId, loadSessionDetail, pushToast]
+    [activeWorkspaceId, activeSessionId, loadSessionDetail, pushToast, resetActiveSessionData]
   );
 
   /** 创建新会话 */
@@ -1710,14 +1788,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActivePermissionMode(normalizePermissionMode(created.permissionMode));
         setRightTab(resolveSceneMeta(created.scene, scenesRef.current).defaultRightTab);
         setCollapsedSpaces((prev) => ({ ...prev, [created.workspaceId]: false }));
-        setChatEntries([]);
-        setSessionEvents([]);
-        setSnapshots([]);
-        setTablePreviews([]);
-        setReviewChecklists([]);
-        setBrowserState(null);
-        setStreamingTurnId(null);
-        setCacheDirty(false);
+        resetActiveSessionData();
         setSessionStatsMap((prev) => ({
           ...prev,
           [created.id]: created.stats ?? createEmptySessionStats(currentModelContextWindow)
@@ -1736,7 +1807,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       activeScene,
       activePermissionMode,
       currentModelContextWindow,
-      pushToast
+      pushToast,
+      resetActiveSessionData
     ]
   );
 
@@ -1756,12 +1828,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               void loadSessionDetail(next.id);
             } else {
               setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
-              setChatEntries([]);
-              setSessionEvents([]);
-              setSnapshots([]);
-              setTablePreviews([]);
-              setReviewChecklists([]);
-              setBrowserState(null);
+              resetActiveSessionData();
             }
           }
           return rest;
@@ -1772,7 +1839,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pushToast(msg, "error");
       }
     },
-    [activeSessionId, loadSessionDetail, pushToast]
+    [activeSessionId, loadSessionDetail, pushToast, resetActiveSessionData]
   );
 
   /** 切换工作场景并持久化到当前会话 */
@@ -1973,6 +2040,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (rawContent: string): Promise<boolean> => {
       const content = rawContent.trim();
       if (!content) return false;
+      if (hasActiveWorkflowRun(sessionWorkflows, activeSessionId)) {
+        pushToast("当前会话存在活跃的多 Agent 闭环流水线，请先完成确认或中止后再发送普通对话", "error");
+        return false;
+      }
 
       let targetSessionId = activeSessionId;
       if (!targetSessionId) {
@@ -1982,6 +2053,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       const modelParsed = parseModelKey(selectedModelKey);
+      const currentHarness = activeHarness;
+      const effectiveModelId =
+        currentHarness === "creaone-native"
+          ? modelParsed?.modelId
+          : selectedHarnessModelId || undefined;
+      const effectiveProviderId =
+        currentHarness === "creaone-native" ? modelParsed?.providerId : undefined;
       const currentFiles = [...attachedFiles];
       const skillObj = skills.find((s) => s.id === selectedSkillId && s.enabled);
       const skillIds = skillObj ? [skillObj.id] : undefined;
@@ -2008,8 +2086,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           content,
           scene: activeScene,
           permissionMode: activePermissionMode,
-          providerId: modelParsed?.providerId,
-          modelId: modelParsed?.modelId,
+          providerId: effectiveProviderId,
+          modelId: effectiveModelId,
+          harnessId: currentHarness,
           skillIds,
           attachedFiles: currentFiles.length > 0 ? currentFiles : undefined
         });
@@ -2024,7 +2103,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               role: "assistant",
               turnId: res.turnId,
               content: "",
-              modelId: modelParsed?.modelId,
+              modelId: effectiveModelId,
+              harnessId: currentHarness,
               scene: activeScene,
               toolCalls: [],
               approvals: [],
@@ -2041,6 +2121,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     },
     [
+      activeHarness,
       activeSessionId,
       activeWorkspaceId,
       activeScene,
@@ -2048,8 +2129,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       attachedFiles,
       createSession,
       pushToast,
+      selectedHarnessModelId,
       selectedModelKey,
       selectedSkillId,
+      sessionWorkflows,
       skills
     ]
   );
@@ -2204,6 +2287,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [activeSessionId, pushToast]);
 
+  /** 刷新当前会话 Git Checkpoint 列表 */
+  const refreshCheckpoints = useCallback(async () => {
+    if (!activeSessionId) return;
+    try {
+      const list = await apiClient.listCheckpoints(activeSessionId);
+      setCheckpoints(list);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "读取 Git Checkpoint 列表失败";
+      pushToast(msg, "error");
+    }
+  }, [activeSessionId, pushToast]);
+
   /** 单文件快照撤销，处理 40901 外部修改冲突 */
   const revertSingleSnapshot = useCallback(
     async (snapshotId: string, force = false): Promise<{ conflict?: boolean; message?: string }> => {
@@ -2224,13 +2319,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast, refreshSnapshots]
   );
 
-  /** 整轮快照一键撤销，处理 40901 外部修改冲突 */
+  /** 整轮撤销（兼容快照与 Git Checkpoint），处理 40901 外部修改冲突 */
   const revertTurnSnapshots = useCallback(
     async (turnId: string, force = false): Promise<{ conflict?: boolean; message?: string }> => {
       if (!activeSessionId) return {};
       try {
         await apiClient.revertTurn(activeSessionId, turnId, force);
-        await refreshSnapshots();
+        await Promise.all([refreshSnapshots(), refreshCheckpoints()]);
         pushToast("已整轮撤销本轮修改的所有文件");
         return {};
       } catch (err) {
@@ -2242,7 +2337,508 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return {};
       }
     },
-    [activeSessionId, pushToast, refreshSnapshots]
+    [activeSessionId, pushToast, refreshCheckpoints, refreshSnapshots]
+  );
+
+  /** 回滚 Git Checkpoint（支持单文件或整轮），处理 40901 冲突 */
+  const revertCheckpoint = useCallback(
+    async (
+      checkpointId: string,
+      filePath?: string,
+      force = false
+    ): Promise<{ conflict?: boolean; message?: string }> => {
+      if (!activeSessionId) return {};
+      try {
+        await apiClient.revertCheckpoint(activeSessionId, checkpointId, {
+          ...(filePath ? { filePath } : {}),
+          force
+        });
+        await refreshCheckpoints();
+        pushToast(filePath ? `已回滚文件 ${filePath}` : "已整轮回滚 Git Checkpoint 修改");
+        return {};
+      } catch (err) {
+        if (err instanceof ApiError && (err.code === 40901 || err.status === 409)) {
+          return { conflict: true, message: err.message };
+        }
+        const msg = err instanceof Error ? err.message : "回滚 Git Checkpoint 失败";
+        pushToast(msg, "error");
+        return {};
+      }
+    },
+    [activeSessionId, pushToast, refreshCheckpoints]
+  );
+
+  /** 刷新当前会话多 Agent 派单任务列表 */
+  const refreshSessionTasks = useCallback(async () => {
+    if (!activeSessionId) return;
+    try {
+      const list = await apiClient.listSessionTasks(activeSessionId);
+      setSessionTasks(list);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "读取协同任务列表失败";
+      pushToast(msg, "error");
+    }
+  }, [activeSessionId, pushToast]);
+
+  /** 中止运行中的多 Agent 子任务 */
+  const cancelAgentTask = useCallback(
+    async (taskId: string): Promise<boolean> => {
+      if (!activeSessionId) return false;
+      try {
+        const res = await apiClient.cancelSessionTask(activeSessionId, taskId);
+        setSessionTasks((prev) =>
+          applyTaskCompleted(prev, {
+            sessionId: activeSessionId,
+            turnId: res.task.parentTurnId,
+            task: res.task
+          })
+        );
+        pushToast(formatCancelTaskFeedback(res.task, res.cancelled));
+        return res.cancelled;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "中止协同任务失败";
+        pushToast(msg, "error");
+        return false;
+      }
+    },
+    [activeSessionId, pushToast]
+  );
+
+  /** 采纳合并 Worktree 任务改动到主工作区，透传 40901 文件冲突给确认弹窗 */
+  const mergeAgentTask = useCallback(
+    async (
+      taskId: string,
+      force = false
+    ): Promise<{ conflict?: boolean; message?: string; merged?: boolean }> => {
+      if (!activeSessionId) return {};
+      try {
+        const res = await apiClient.mergeSessionTask(activeSessionId, taskId, { force });
+        setSessionTasks((prev) =>
+          applyTaskMerged(prev, {
+            sessionId: activeSessionId,
+            taskId,
+            mergedFiles: res.mergedFiles,
+            checkpointId: res.checkpointId,
+            task: res.task
+          })
+        );
+        if (res.checkpointId || res.mergedFiles.length > 0) {
+          await refreshCheckpoints();
+        }
+        pushToast(`已将「${res.task.role}」的 ${res.mergedFiles.length} 个文件改动合并到主工作区`);
+        return { merged: res.merged };
+      } catch (err) {
+        if (err instanceof ApiError && (err.code === 40901 || err.status === 409)) {
+          return { conflict: true, message: err.message };
+        }
+        const msg = err instanceof Error ? err.message : "合并 Worktree 改动失败";
+        pushToast(msg, "error");
+        return {};
+      }
+    },
+    [activeSessionId, pushToast, refreshCheckpoints]
+  );
+
+  /** 丢弃 Worktree 任务改动并清理工作树 */
+  const discardAgentTask = useCallback(
+    async (taskId: string): Promise<boolean> => {
+      if (!activeSessionId) return false;
+      try {
+        const res = await apiClient.discardSessionTask(activeSessionId, taskId);
+        setSessionTasks((prev) =>
+          applyTaskDiscarded(prev, {
+            sessionId: activeSessionId,
+            taskId,
+            task: res.task
+          })
+        );
+        pushToast(`已丢弃「${res.task.role}」的 Worktree 改动并清理隔离工作树`);
+        return res.discarded;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "丢弃 Worktree 改动失败";
+        pushToast(msg, "error");
+        return false;
+      }
+    },
+    [activeSessionId, pushToast]
+  );
+
+  /* -------------------- 多 Agent Harness 控制面动作 -------------------- */
+
+  /** 刷新引擎状态列表 */
+  const refreshHarnesses = useCallback(async (): Promise<HarnessInfo[]> => {
+    try {
+      const list = await apiClient.listHarnesses();
+      setHarnesses(list);
+      setDraftHarnessId((cur) =>
+        cur !== "creaone-native" && !list.some((h) => h.id === cur) ? "creaone-native" : cur
+      );
+      return list;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "获取 Agent 引擎列表失败";
+      pushToast(msg, "error");
+      return [];
+    }
+  }, [pushToast]);
+
+  /** 刷新内置 ACP 预设模板清单 */
+  const refreshAcpPresets = useCallback(async (): Promise<AcpHarnessPreset[]> => {
+    try {
+      const list = await apiClient.listAcpPresets();
+      if (list.length > 0) {
+        setAcpPresets(list);
+      }
+      return list;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "获取 ACP 预设模板失败";
+      pushToast(msg, "error");
+      return [];
+    }
+  }, [pushToast]);
+
+  /** 新增自定义本地 ACP 引擎（创建后立即同步引擎列表与状态） */
+  const createAcpHarness = useCallback(
+    async (input: CreateAcpHarnessInput): Promise<HarnessInfo | null> => {
+      try {
+        const created = await apiClient.createAcpHarness(input);
+        const latestList = await apiClient.listHarnesses().catch(() => null);
+        if (latestList && latestList.length > 0) {
+          setHarnesses(latestList);
+        } else {
+          setHarnesses((prev) => {
+            const exists = prev.some((h) => h.id === created.id);
+            return exists ? prev.map((h) => (h.id === created.id ? created : h)) : [...prev, created];
+          });
+        }
+        if (created.available && created.authenticated) {
+          pushToast(
+            `已添加 ACP 引擎「${created.name}」${created.version ? `（v${created.version}）` : ""}`
+          );
+        } else if (created.available) {
+          pushToast(`已添加 ACP 引擎「${created.name}」，但尚未就绪：${created.reason || "请检查认证或参数"}`);
+        } else {
+          pushToast(`已添加 ACP 引擎「${created.name}」，当前未检测到命令：${created.reason || "请检查启动命令"}`);
+        }
+        return created;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "添加自定义 ACP 引擎失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 删除自定义本地 ACP 引擎并同步刷新列表与会话绑定 */
+  const deleteAcpHarness = useCallback(
+    async (id: HarnessId): Promise<boolean> => {
+      try {
+        const res = await apiClient.deleteAcpHarness(id);
+        if (!res.deleted) {
+          pushToast("未能删除该 ACP 引擎", "error");
+          return false;
+        }
+        const [latestHarnesses, latestSessions] = await Promise.all([
+          apiClient.listHarnesses().catch(() => null),
+          apiClient.listSessions({ q: searchQueryRef.current.trim() || undefined }).catch(() => null)
+        ]);
+        if (latestHarnesses && latestHarnesses.length > 0) {
+          setHarnesses(latestHarnesses);
+        } else {
+          setHarnesses((prev) => prev.filter((h) => h.id !== id));
+        }
+        if (latestSessions) {
+          setSessions(latestSessions);
+          mergeSessionsStats(latestSessions);
+        } else {
+          // 离线兜底：将本地绑定该引擎的会话安全回退至 creaone-native
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.activeHarness === id ? { ...s, activeHarness: "creaone-native", activeModel: "" } : s
+            )
+          );
+        }
+        setDraftHarnessId((cur) => (cur === id ? "creaone-native" : cur));
+        setHarnessModelsMap((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        pushToast("已删除自定义 ACP 引擎，相关空闲会话已回退为 CreaOne 内置");
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "删除自定义 ACP 引擎失败";
+        pushToast(msg, "error");
+        return false;
+      }
+    },
+    [mergeSessionsStats, pushToast]
+  );
+
+  /** 强制探测单个引擎 */
+  const probeHarness = useCallback(
+    async (id: HarnessId): Promise<HarnessInfo | null> => {
+      setProbingHarnessId(id);
+      try {
+        const info = await apiClient.probeHarness(id);
+        setHarnesses((prev) => {
+          const exists = prev.some((h) => h.id === info.id);
+          return exists ? prev.map((h) => (h.id === info.id ? info : h)) : [...prev, info];
+        });
+        if (info.available && info.authenticated) {
+          pushToast(`${info.name} 检测就绪${info.version ? `（v${info.version}）` : ""}`);
+        } else if (info.available) {
+          pushToast(`${info.name} 已检测到 CLI，但尚未登录认证：${info.reason || "请先完成登录"}`, "info");
+        } else {
+          pushToast(info.reason || `${info.name} 当前不可用`, "error");
+        }
+        return info;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "探测 Agent 引擎失败";
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        setProbingHarnessId((cur) => (cur === id ? null : cur));
+      }
+    },
+    [pushToast]
+  );
+
+  /** 保存引擎配置（自定义路径与默认模型） */
+  const updateHarnessConfig = useCallback(
+    async (id: HarnessId, input: UpdateHarnessConfigInput): Promise<HarnessInfo | null> => {
+      try {
+        const updated = await apiClient.updateHarnessConfig(id, input);
+        setHarnesses((prev) => {
+          const exists = prev.some((h) => h.id === updated.id);
+          return exists ? prev.map((h) => (h.id === updated.id ? updated : h)) : [...prev, updated];
+        });
+        pushToast(`已保存「${updated.name}」引擎配置`);
+        return updated;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "保存引擎配置失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 切换当前会话 Master 执行引擎 */
+  const switchSessionHarness = useCallback(
+    async (harnessId: HarnessId, modelId?: string): Promise<boolean> => {
+      if (streamingTurnId !== null) {
+        pushToast("当前轮次正在执行中，请先停止生成后再切换引擎", "error");
+        return false;
+      }
+
+      const targetInfo = harnesses.find((h) => h.id === harnessId);
+      const parsedNative = parseModelKey(selectedModelKey);
+      const resolvedModelId =
+        modelId ??
+        (harnessId === "creaone-native"
+          ? parsedNative?.modelId
+          : resolveHarnessEffectiveModel(targetInfo, harnessModelsMap[harnessId]));
+      const resolvedProviderId = harnessId === "creaone-native" ? parsedNative?.providerId : undefined;
+
+      if (!activeSessionId) {
+        setDraftHarnessId(harnessId);
+        if (harnessId !== "creaone-native" && resolvedModelId) {
+          setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: resolvedModelId }));
+        }
+        const label = resolveHarnessDisplayMeta(harnessId, harnesses).shortLabel;
+        pushToast(`已选择执行引擎「${label}」，发送消息后生效`);
+        return true;
+      }
+
+      setSwitchingHarness(true);
+      try {
+        const res = await apiClient.switchSessionHarness(activeSessionId, {
+          harnessId,
+          ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
+          ...(resolvedProviderId ? { providerId: resolvedProviderId } : {})
+        });
+        setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+        setDraftHarnessId(harnessId);
+        if (harnessId !== "creaone-native" && resolvedModelId) {
+          setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: resolvedModelId }));
+        }
+        const toLabel = resolveHarnessDisplayMeta(res.toHarness, harnesses).shortLabel;
+        if (res.switched) {
+          pushToast(`已切换会话引擎为「${toLabel}」`);
+        }
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "切换会话引擎失败";
+        pushToast(msg, "error");
+        return false;
+      } finally {
+        setSwitchingHarness(false);
+      }
+    },
+    [activeSessionId, harnessModelsMap, harnesses, pushToast, selectedModelKey, streamingTurnId]
+  );
+
+  /** 刷新编排预设、全局配置与引擎最新探测状态 */
+  const refreshOrchestrationConfig = useCallback(async () => {
+    try {
+      const [presets, profile, harnessList] = await Promise.all([
+        apiClient.listOrchestrationPresets().catch(() => null),
+        apiClient.getOrchestrationProfile().catch(() => null),
+        apiClient.listHarnesses().catch(() => null)
+      ]);
+      if (presets && presets.length > 0) {
+        setOrchestrationPresets(presets);
+      }
+      if (profile) {
+        setOrchestrationProfile(normalizeOrchestrationProfile(profile));
+      }
+      if (harnessList && harnessList.length > 0) {
+        setHarnesses(harnessList);
+      }
+    } catch {
+      // 刷新失败时保留现有缓存配置
+    }
+  }, []);
+
+  /** 更新并持久化全局多 Agent 编排配置 */
+  const updateOrchestrationProfile = useCallback(
+    async (patch: OrchestrationProfilePatch): Promise<OrchestrationProfile | null> => {
+      try {
+        const updated = await apiClient.patchOrchestrationProfile(patch);
+        const normalized = normalizeOrchestrationProfile(updated);
+        setOrchestrationProfile(normalized);
+        pushToast("多 Agent 编排规则已保存");
+        return normalized;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "保存多 Agent 编排规则失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 发起流水线前探测所涉角色引擎是否可用及已认证 */
+  const preflightOrchestration = useCallback(
+    async (input: OrchestrationPreflightInput = {}): Promise<OrchestrationPreflightResult | null> => {
+      try {
+        return await apiClient.preflightOrchestration(input);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "编排引擎就绪预检失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 在当前会话（或自动新建会话）发起多 Agent 闭环编排流水线 */
+  const startWorkflow = useCallback(
+    async (input: StartWorkflowInput): Promise<WorkflowRun | null> => {
+      if (streamingTurnId !== null) {
+        pushToast("当前会话正在流式执行中，请等待结束后再发起闭环编排", "error");
+        return null;
+      }
+      if (hasActiveWorkflowRun(sessionWorkflows, activeSessionId)) {
+        pushToast("当前会话已有活跃的闭环编排流水线，请等待或中止后再发起", "error");
+        return null;
+      }
+
+      let targetSessionId = activeSessionId;
+      if (!targetSessionId) {
+        const created = await createSession(
+          activeWorkspaceId ?? undefined,
+          activeScene,
+          activePermissionMode
+        );
+        if (!created) return null;
+        targetSessionId = created.id;
+      }
+
+      try {
+        const run = await apiClient.startWorkflow(targetSessionId, input);
+        setSessionWorkflows((prev) => upsertWorkflowRun(prev, run));
+        pushToast("已启动多 Agent 闭环编排流水线");
+        return run;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "启动闭环编排流水线失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [
+      activePermissionMode,
+      activeScene,
+      activeSessionId,
+      activeWorkspaceId,
+      createSession,
+      pushToast,
+      sessionWorkflows,
+      streamingTurnId
+    ]
+  );
+
+  /** 审批规划结果（确认继续、补充意见重规划或取消） */
+  const approveWorkflow = useCallback(
+    async (runId: string, input: ApproveWorkflowInput): Promise<WorkflowRun | null> => {
+      try {
+        const run = await apiClient.approveWorkflow(runId, input);
+        setSessionWorkflows((prev) => upsertWorkflowRun(prev, run));
+        if (input.decision === "approve") {
+          pushToast("已确认规划方案，开始进入编码实现阶段");
+        } else if (input.decision === "revise") {
+          pushToast("已提交修改建议，正在重新规划");
+        } else {
+          pushToast("已取消本次编排流水线");
+        }
+        return run;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "提交规划审批操作失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 中止运行中或等待中的流水线并清理残留 Worktree */
+  const abortWorkflow = useCallback(
+    async (runId: string): Promise<boolean> => {
+      try {
+        const res = await apiClient.abortWorkflow(runId);
+        setSessionWorkflows((prev) => upsertWorkflowRun(prev, res.run));
+        pushToast(res.aborted ? "已中止编排流水线并清理临时 Worktree" : "流水线当前已结束");
+        return res.aborted;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "中止编排流水线失败";
+        pushToast(msg, "error");
+        return false;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 导出流水线报告 Markdown 并触发浏览器本地下载（绝不写入目标业务仓库） */
+  const exportWorkflowMarkdown = useCallback(
+    async (runId: string): Promise<ExportWorkflowResult | null> => {
+      try {
+        const res = await apiClient.exportWorkflowMarkdown(runId);
+        const downloaded = triggerMarkdownDownload(res.filename, res.markdown);
+        if (downloaded) {
+          pushToast(`已导出 Markdown 报告：${res.filename}`);
+        } else {
+          pushToast("当前环境不支持直接触发浏览器文件下载", "error");
+        }
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "导出流水线报告失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
   );
 
   /** 切换评审清单条目勾选状态 */
@@ -3066,9 +3662,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
+  const turnHarnessMap = useMemo(() => extractTurnHarnessMap(sessionEvents), [sessionEvents]);
+
   const deliveryCard = useMemo(
-    () => deriveDeliveryCardState(sessionEvents, snapshots),
-    [sessionEvents, snapshots]
+    () => deriveDeliveryCardState(sessionEvents, snapshots, checkpoints),
+    [sessionEvents, snapshots, checkpoints]
+  );
+
+  const scopedSessionWorkflows = useMemo(
+    () => filterWorkflowRunsBySession(sessionWorkflows, activeSessionId),
+    [sessionWorkflows, activeSessionId]
   );
 
   const value: WorkbenchContextValue = {
@@ -3138,16 +3741,54 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     refreshContextCache,
 
     snapshots,
+    checkpoints,
+    sessionTasks,
+    taskProgressMap,
+    turnHarnessMap,
     deliveryCard,
     refreshSnapshots,
+    refreshCheckpoints,
+    refreshSessionTasks,
+    cancelAgentTask,
+    mergeAgentTask,
+    discardAgentTask,
     revertSingleSnapshot,
     revertTurnSnapshots,
+    revertCheckpoint,
     tablePreviews,
     reviewChecklists,
     toggleReviewItem,
     addReviewItem,
     exportExcelArtifact,
     exportWordArtifact,
+
+    harnesses,
+    acpPresets,
+    probingHarnessId,
+    switchingHarness,
+    activeHarness,
+    activeHarnessInfo,
+    selectedHarnessModelId,
+    setSelectedHarnessModelId,
+    refreshHarnesses,
+    refreshAcpPresets,
+    probeHarness,
+    updateHarnessConfig,
+    createAcpHarness,
+    deleteAcpHarness,
+    switchSessionHarness,
+
+    orchestrationPresets,
+    orchestrationProfile,
+    sessionWorkflows: scopedSessionWorkflows,
+    hasActiveWorkflow: hasActiveWorkflowRun(scopedSessionWorkflows),
+    refreshOrchestrationConfig,
+    updateOrchestrationProfile,
+    preflightOrchestration,
+    startWorkflow,
+    approveWorkflow,
+    abortWorkflow,
+    exportWorkflowMarkdown,
 
     models,
     discoveredContextWindows,

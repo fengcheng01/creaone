@@ -1,0 +1,371 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { createKeychain } from '../electron/keychain.ts';
+import { resolveCliExecutable, spawnCliProcess } from '../src/platform/process.ts';
+import { AcpAdapter, createBuiltinAcpHarnesses, extractAcpModels } from '../src/runtime/harnesses/acp-adapter.ts';
+import { resolveHarnessExecutable } from '../src/runtime/harnesses/registry.ts';
+import { startRuntime } from '../src/runtime/server.ts';
+
+const fixture = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url));
+const mcpServers = { 'creaone-orchestrator': {
+  type: 'http', url: 'http://127.0.0.1:1/mcp', headers: { Authorization: 'Bearer fixture' },
+} };
+
+function adapter(t, flags = []) {
+  const exits = [];
+  const engine = new AcpAdapter({ id: 'acp-fixture', name: '测试引擎', command: process.execPath, args: [fixture, ...flags] },
+    (exe, args, opts) => {
+      const process = spawnCliProcess(exe, args, opts);
+      exits.push(once(process, 'close'));
+      return process;
+    });
+  t.after(async () => { await engine.close(); await Promise.all(exits); });
+  return { engine, exits };
+}
+
+const request = (input, overrides = {}) => ({
+  sessionId: 'session', turnId: 'turn', depth: 0, cwd: process.cwd(), signal: AbortSignal.timeout(15000),
+  input: { content: input }, ...overrides,
+});
+const emptyCallbacks = { emit: () => {}, bind: () => {}, approve: () => false };
+
+test('ACP 探测协议与能力，握手失败也回收探测进程', { timeout: 30000 }, async t => {
+  const { engine, exits } = adapter(t);
+  const info = await engine.probe({}, AbortSignal.timeout(15000));
+  assert.equal(info.version, '1.2.3');
+  assert.equal(info.kind, 'acp');
+  assert.equal(info.available, true);
+  assert.equal(info.capabilities.canInjectMcp, true);
+  assert.equal(info.capabilities.supportsResume, true);
+  await Promise.all(exits);
+  const unsupported = adapter(t, ['--bad-version']).engine;
+  assert.equal((await unsupported.probe({}, AbortSignal.timeout(15000))).available, false);
+  const silent = adapter(t, ['--no-initialize']).engine;
+  assert.equal((await silent.probe({}, AbortSignal.timeout(20000))).available, false);
+});
+
+test('ACP 续接时注入 HTTP MCP，归一化流与审批并屏蔽历史回放', { timeout: 20000 }, async t => {
+  const { engine } = adapter(t, ['--master-mcp']);
+  const events = [], approvals = [];
+  await engine.run(request('审批', { externalSessionId: 'saved', modelId: '测试模型', mcpServers }), {
+    emit: (type, data) => events.push({ type, ...data }),
+    bind: id => assert.equal(id, 'saved'),
+    approve: tool => { approvals.push(tool); return tool.callId !== 'cmd'; },
+  });
+  assert.deepEqual(approvals.map(tool => tool.callId), ['edit', 'cmd', 'unknown-edit']);
+  assert.deepEqual(approvals[0].writePaths, [join(process.cwd(), 'note.txt')]);
+  assert.equal(approvals[1].commandOrPath, 'echo test');
+  assert.equal(approvals[1].toolName, 'run_shell');
+  assert.equal(approvals[2].riskLevel, 'L3');
+  assert.equal(approvals[2].guardrail, 'force_confirm');
+  assert.equal(approvals[2].allowSession, false);
+  assert.deepEqual(approvals[2].writePaths, []);
+  assert.match(approvals[2].commandOrPath, /目标路径未知/u);
+  assert.deepEqual(events.map(event => event.type), ['reasoning_delta', 'tool_call', 'tool_result', 'text_delta']);
+  assert.equal(events[2].ok, true);
+  assert.equal(events[3].delta, 'yes,no,yes,cancelled,yes');
+});
+
+test('ACP Worker 禁止 MCP 注入和只读写入，无续接能力或会话失效时新建', { timeout: 20000 }, async t => {
+  const unsupported = adapter(t, ['--no-mcp', '--no-resume']).engine;
+  const info = await unsupported.probe({}, AbortSignal.timeout(15000));
+  assert.equal(info.capabilities.canInjectMcp, false);
+  assert.equal(info.capabilities.supportsResume, false);
+  const chunks = [];
+  const callbacks = { ...emptyCallbacks, emit: (type, data) => { if (type === 'text_delta') chunks.push(data.delta); } };
+  const worker = adapter(t, ['--expect-no-mcp']).engine;
+  let approvalCount = 0;
+  await worker.run(request('审批', { depth: 1, worker: { mode: 'read_only', hasWorkspace: true }, mcpServers }), {
+    ...callbacks, approve: () => { approvalCount++; return true; },
+  });
+  assert.equal(approvalCount, 0);
+  assert.deepEqual(chunks, ['no,no,no,cancelled,no']);
+  const resumable = adapter(t).engine;
+  for (const [engine, externalSessionId] of [[unsupported, 'saved'], [resumable, 'invalid'], [resumable, 'disconnected']]) {
+    await engine.run(request('继续', { externalSessionId, mcpServers, handoffPrefix: '增量', resumeFallbackPrefix: '完整历史' }), callbacks);
+    assert.match(chunks.at(-1), /^新会话 .*完整历史\n\n继续$/u);
+  }
+});
+
+test('ACP 取消审批和轮次，子进程忽略取消时强制回收', { timeout: 20000 }, async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'creaone-acp-cancel-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const flags of [[], ['--no-cancel-reply']]) {
+    const { engine, exits } = adapter(t, flags);
+    const controller = new AbortController();
+    const result = engine.run(request('中止', { cwd, signal: controller.signal }), {
+      ...emptyCallbacks,
+      approve: async (_, signal) => {
+        queueMicrotask(() => controller.abort());
+        await delay(15000, undefined, { signal });
+        return true;
+      },
+    });
+    await assert.rejects(result, { name: 'AbortError' });
+    await Promise.all(exits);
+  }
+  assert.equal(readFileSync(join(cwd, 'cancelled.txt'), 'utf8'), '收到中止通知');
+});
+
+test('Windows ACP 父进程先退出时回收子进程', { skip: process.platform !== 'win32', timeout: 20000 }, async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'creaone-acp-tree-'));
+  const pidFile = join(cwd, 'child.pid');
+  t.after(() => {
+    if (existsSync(pidFile)) {
+      try { process.kill(Number(readFileSync(pidFile, 'utf8'))); } catch { /* 子进程已退出。 */ }
+    }
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  const { engine } = adapter(t);
+  await assert.rejects(engine.run(request('进程断开', { cwd }), emptyCallbacks), { code: 50001 });
+  assert.throws(() => process.kill(Number(readFileSync(pidFile, 'utf8')), 0), { code: 'ESRCH' });
+});
+
+test('ACP REST 预设、校验、加密持久化、配置更新和删除回退', { timeout: 45000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-acp-rest-'));
+  const host = createKeychain();
+  let runtime = await startRuntime({ host, home, externalHarnesses: [] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const api = async (path, method = 'GET', body) => {
+    const { baseUrl, token } = runtime.config;
+    const res = await fetch(baseUrl + path, { method, body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' } });
+    return res.json();
+  };
+  const presets = await api('/harnesses/acp/presets');
+  assert.deepEqual(presets.data.map(item => item.id), ['deepseek-harness', 'opencode', 'antigravity', 'gemini-cli', 'custom']);
+  assert.equal((await api('/harnesses')).data[0].kind, 'builtin');
+  const plain = '仅供测试的值';
+  const input = { name: '测试引擎', command: process.execPath, args: [fixture, '--env-added'],
+    env: { CREAONE_ACP_FIXTURE: plain, KEEP: '保留测试值' }, presetId: 'custom', defaultModel: '测试模型' };
+  for (const invalid of [{ id: 'acp-a' }, { name: '  ' }, { command: '' }, { args: [1] }, { env: { 'A=B': '坏键' } }]) {
+    assert.equal((await api('/harnesses/acp', 'POST', { ...input, ...invalid })).code, 40001);
+  }
+  const created = await api('/harnesses/acp', 'POST', input);
+  assert.equal(created.code, 0);
+  const harness = created.data;
+  assert.match(harness.id, /^acp-[a-z0-9][a-z0-9-]{1,40}$/u);
+  assert.equal(harness.available, true);
+  assert.equal(harness.defaultModel, '测试模型');
+  assert.deepEqual(harness.envKeys, ['CREAONE_ACP_FIXTURE', 'KEEP']);
+  assert.equal(JSON.stringify(created).includes(plain), false);
+  assert.equal((await api('/harnesses/acp', 'POST', { ...input, id: harness.id })).code, 40901);
+  const generated = (await api('/harnesses/acp', 'POST', { ...input, env: {} })).data;
+  assert.notEqual(generated.id, harness.id);
+  const db = new DatabaseSync(join(home, 'creaone.sqlite'));
+  const settings = () => db.prepare("SELECT value_json FROM app_settings WHERE key='custom_acp_harnesses'").get().value_json;
+  try {
+    assert.equal(settings().includes(plain), false);
+    assert.ok(settings().includes(host.encrypt(plain)));
+    await runtime.close();
+    runtime = await startRuntime({ host, home, externalHarnesses: [] });
+    assert.deepEqual((await api('/harnesses/' + harness.id + '/probe', 'POST', {})).data.envKeys, harness.envKeys);
+    const { data: workspaces } = await api('/workspaces');
+    const { data: session } = await api('/sessions', 'POST', { workspaceId: workspaces[0].id });
+    const path = '/sessions/' + session.id;
+    const { data: switched } = await api(path + '/harness', 'POST', { harnessId: harness.id });
+    assert.equal(switched.session.activeHarness, harness.id);
+    assert.equal(switched.session.activeModel, '测试模型');
+    const turn = await api(path + '/messages', 'POST', { content: '保存对话' });
+    await waitTurn(api, path, turn.data.turnId);
+    const failed = await api(path + '/messages', 'POST', { content: '未送达', modelId: '无效模型' });
+    await waitTurn(api, path, failed.data.turnId, 'turn_error');
+    const retried = await api(path + '/messages', 'POST', { content: '重新选择模型', modelId: '测试模型' });
+    const retriedEvents = await waitTurn(api, path, retried.data.turnId);
+    assert.match(retriedEvents.find(event => event.type === 'assistant_message').payload.content, /增量|上次运行后新增的对话/u);
+    assert.match(retriedEvents.find(event => event.type === 'assistant_message').payload.content, /未送达/u);
+    const configPath = '/harnesses/' + harness.id + '/config';
+    assert.equal((await api(configPath, 'PATCH', { name: '' })).code, 40001);
+    const patched = await api(configPath, 'PATCH', { name: '新名称', args: [fixture, '--env-removed', '--no-resume'],
+      env: { CREAONE_ACP_FIXTURE: '' } });
+    assert.equal(patched.data.name, '新名称');
+    assert.equal(patched.data.capabilities.supportsResume, false);
+    assert.deepEqual(patched.data.envKeys, ['KEEP']);
+    assert.equal(settings().includes(host.encrypt(plain)), false);
+    const resumed = await api(path + '/messages', 'POST', { content: '检查交接' });
+    const events = await waitTurn(api, path, resumed.data.turnId);
+    assert.match(events.find(event => event.type === 'assistant_message').payload.content, /会话历史.*保存对话/su);
+    assert.equal((await api('/harnesses/acp/creaone-native', 'DELETE')).code, 40301);
+    const idPath = '/harnesses/acp/' + harness.id;
+    assert.deepEqual((await api(idPath, 'DELETE')).data, { deleted: true, id: harness.id });
+    assert.equal((await api('/sessions')).data[0].activeHarness, 'creaone-native');
+    assert.equal((await api(idPath, 'DELETE')).code, 40401);
+    assert.equal((await api(configPath, 'PATCH', {})).code, 40401);
+  } finally {
+    db.close();
+  }
+});
+
+test('ACP Master 经 HTTP MCP 派单给 ACP Worker，运行时保护删除且采纳可回滚', { timeout: 60000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-acp-worktree-'));
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  writeFileSync(join(root, 'note.txt'), '原文');
+  const runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data'), externalHarnesses: [] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+  })).json();
+  for (const id of ['acp-master', 'acp-worker']) {
+    const result = await api('/harnesses/acp', 'POST', { id, name: id, command: process.execPath, args: [fixture] });
+    assert.equal(result.data.available, true);
+  }
+  const { data: workspace } = await api('/workspaces', 'POST', { name: '代码仓库', kind: 'coding', rootPath: root });
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id });
+  const path = '/sessions/' + session.id;
+  const { data: turn } = await api(path + '/messages', 'POST', { content: '委派工作树写入', harnessId: 'acp-master' });
+  let approval;
+  for (let i = 0; i < 300; i++) {
+    const { data: events } = await api(path + '/events');
+    const terminal = events.find(event => event.type === 'turn_error');
+    assert.equal(terminal, undefined, JSON.stringify(terminal));
+    approval = events.find(event => event.type === 'approval_required');
+    if (approval) break;
+    await delay(30);
+  }
+  assert.ok(approval);
+  for (const id of ['acp-master', 'acp-worker']) {
+    assert.equal((await api('/harnesses/acp/' + id, 'DELETE')).code, 40301);
+  }
+  const patched = await api('/harnesses/acp-worker/config', 'PATCH', { name: '运行中更新配置' });
+  assert.equal(patched.data.name, '运行中更新配置');
+  assert.equal((await api('/approvals/' + approval.payload.approvalId + '/resolve', 'POST', { decision: 'allow_once' })).code, 0);
+  await waitTurn(api, path, turn.turnId);
+  const { data: [task] } = await api(path + '/tasks');
+  assert.equal(task.status, 'completed');
+  assert.equal(task.workerHarness, 'acp-worker');
+  assert.notEqual(task.worktreePath, root);
+  assert.equal(readFileSync(join(root, 'note.txt'), 'utf8'), '原文');
+  const merged = await api(path + '/tasks/' + task.id + '/merge', 'POST', {});
+  assert.equal(merged.code, 0, merged.message);
+  assert.equal(existsSync(task.worktreePath), false);
+  assert.equal(readFileSync(join(root, 'note.txt'), 'utf8'), 'ACP Worker 已修改');
+  assert.equal((await api(path + '/checkpoints/' + merged.data.checkpointId + '/revert', 'POST', {})).code, 0);
+  assert.equal(readFileSync(join(root, 'note.txt'), 'utf8'), '原文');
+});
+
+test('ACP 模型解析兼容分组、扁平与 models.availableModels，且支持 session/resume 续接', { timeout: 20000 }, async t => {
+  // 1. DeepSeek 分组式 configOptions
+  const dsh = extractAcpModels({
+    configOptions: [{
+      id: 'model', category: 'model', type: 'select',
+      currentValue: '["deepseek-official","deepseek-v4-flash"]',
+      options: [{
+        group: 'deepseek-official', name: 'DeepSeek',
+        options: [
+          { value: '["deepseek-official","deepseek-v4-flash"]', name: 'deepseek-v4-flash' },
+          { value: '["deepseek-official","deepseek-v4-pro"]', name: 'DeepSeek-V4-Pro' },
+        ],
+      }],
+    }],
+  });
+  assert.equal(dsh.currentModel, '["deepseek-official","deepseek-v4-flash"]');
+  assert.deepEqual(dsh.models.map(m => m.label), ['DeepSeek · deepseek-v4-flash', 'DeepSeek · DeepSeek-V4-Pro']);
+
+  // 2. OpenCode 扁平式 configOptions
+  const opencode = extractAcpModels({
+    configOptions: [{
+      id: 'model', category: 'model', type: 'select', currentValue: 'glm-5.3',
+      options: [{ value: 'glm-5.3', name: 'GLM 5.3' }, { value: 'qwen-3', name: 'Qwen 3' }],
+    }],
+  });
+  assert.equal(opencode.currentModel, 'glm-5.3');
+  assert.deepEqual(opencode.models.map(m => m.id), ['glm-5.3', 'qwen-3']);
+
+  // 3. Antigravity models.availableModels
+  const agy = extractAcpModels({
+    models: {
+      currentModelId: 'gemini-4-neon-high',
+      availableModels: [{ modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' }],
+    },
+  });
+  assert.equal(agy.currentModel, 'gemini-4-neon-high');
+  assert.deepEqual(agy.models, [{ id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' }]);
+
+  // 4. 仅声明 sessionCapabilities.resume（未声明 loadSession）时也识别为支持续接并调用 session/resume
+  const resumeFixture = String.raw`
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    const send = m => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+    let sid = '';
+    rl.on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'initialize') {
+        send({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, close: {} } } } });
+      } else if (method === 'session/resume') {
+        sid = params.sessionId;
+        send({ id, result: { configOptions: [{ id: 'model', category: 'model', type: 'select', currentValue: 'm1', options: [{ value: 'm1', name: 'M1' }] }] } });
+      } else if (method === 'session/prompt') {
+        send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'resumed:' + sid } } } });
+        send({ id, result: { stopReason: 'end_turn' } });
+      }
+    });
+  `;
+  const resumeEngine = new AcpAdapter({ id: 'acp-resume', name: 'ResumeTest', command: process.execPath, args: ['-e', resumeFixture] });
+  t.after(async () => { await resumeEngine.close(); });
+  const events = [];
+  await resumeEngine.run(request('继续', { externalSessionId: 'prev-123' }), {
+    emit: (type, data) => events.push({ type, ...data }),
+    bind: () => {},
+    approve: () => false,
+  });
+  assert.equal(events.find(e => e.type === 'text_delta')?.delta, 'resumed:prev-123');
+});
+
+test('内置 ACP 引擎受删除保护、支持配置默认模型，且命令映射解析正确', { timeout: 20000 }, async t => {
+  // 校验命令映射（指向一个明确存在的系统可执行路径测试配置覆盖与默认映射一致性）
+  const builtins = createBuiltinAcpHarnesses();
+  assert.deepEqual(builtins.map(item => item.id), ['deepseek-harness', 'opencode', 'antigravity']);
+  const realExec = realpathSync.native(process.execPath);
+  assert.equal(resolveHarnessExecutable('deepseek-harness', { executablePath: process.execPath }), realExec);
+  assert.equal(resolveHarnessExecutable('opencode', { executablePath: process.execPath }), realExec);
+  assert.equal(resolveHarnessExecutable('antigravity', { executablePath: process.execPath }), realExec);
+  assert.equal(resolveHarnessExecutable('deepseek-harness'), resolveCliExecutable('dsh'));
+  assert.equal(resolveHarnessExecutable('opencode'), resolveCliExecutable('opencode'));
+  assert.equal(resolveHarnessExecutable('antigravity'), resolveCliExecutable('agy'));
+
+  const home = mkdtempSync(join(tmpdir(), 'creaone-builtin-acp-'));
+  const fakeBuiltin = new AcpAdapter({ id: 'opencode', name: 'OpenCode', command: process.execPath, args: [fixture], presetId: 'opencode' });
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fakeBuiltin] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const api = async (path, method = 'GET', body) => {
+    const { baseUrl, token } = runtime.config;
+    const res = await fetch(baseUrl + path, {
+      method, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    });
+    return res.json();
+  };
+  // 内置 ACP 引擎不允许通过自定义接口删除
+  assert.equal((await api('/harnesses/acp/opencode', 'DELETE')).code, 40301);
+  // 内置 ACP 引擎可通过 config PATCH 保存 defaultModel，但拒绝修改 name/command/args/env
+  assert.equal((await api('/harnesses/opencode/config', 'PATCH', { name: '禁止修改' })).code, 40001);
+  const updated = await api('/harnesses/opencode/config', 'PATCH', { defaultModel: '测试模型' });
+  assert.equal(updated.code, 0);
+  assert.equal(updated.data.defaultModel, '测试模型');
+  assert.equal(updated.data.kind, 'acp');
+});
+
+async function waitTurn(api, path, id, expected = 'turn_completed') {
+  for (let i = 0; i < 300; i++) {
+    const { data } = await api(path + '/events');
+    const events = data.filter(event => event.payload.turnId === id);
+    const terminal = events.find(event => event.type === 'turn_error' || event.type === 'turn_completed');
+    if (terminal) {
+      assert.equal(terminal.type, expected, JSON.stringify(terminal.payload));
+      return events;
+    }
+    await delay(30);
+  }
+  assert.fail('没有收到轮次结束事件');
+}

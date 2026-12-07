@@ -1,0 +1,377 @@
+import { execFile, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { copyFileSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
+import { resolveCliExecutable } from '../platform/process.ts';
+import type { GitCheckpointFile, HarnessId, RevertCheckpointResult } from '../shared/contract.ts';
+import { ApiError } from '../shared/errors.ts';
+import type { CheckpointRecord, Store } from './db.ts';
+import { readFileState, replaceFile } from './snapshots.ts';
+
+const maxBlob = 128 * 1024 * 1024;
+const previewLimit = 16_000;
+const conflict = () => new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？');
+const gitFailure = () => new ApiError(50001, 'Git 检查点操作失败，请检查仓库状态和 Git 配置');
+const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key)));
+let gitExecutable: string | undefined;
+const findGit = () => gitExecutable ??= resolveCliExecutable('git') ?? undefined;
+
+function gitArgs(args: string[]) {
+  return ['--literal-pathspecs', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false',
+    '-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), ...args];
+}
+
+export function detectGitRepo(root: string | null): string | null {
+  const executable = root && findGit();
+  if (!root || !executable) return null;
+  const result = spawnSync(executable, gitArgs(['rev-parse', '--show-toplevel']), {
+    cwd: root, env: gitEnv, encoding: 'utf8', timeout: 3000, windowsHide: true,
+  });
+  if (result.status !== 0) return null;
+  try {
+    const repo = realpathSync.native(result.stdout.replace(/\r?\n$/u, ''));
+    return within(repo, root) ? repo : null;
+  } catch {
+    return null;
+  }
+}
+
+export function git(cwd: string, args: string[], options: { index?: string; input?: Buffer; allowFailure?: boolean; preview?: boolean } = {}) {
+  const executable = findGit();
+  if (!executable) throw gitFailure();
+  return new Promise<Buffer>((resolve, reject) => {
+    const env = options.index ? { ...gitEnv, GIT_INDEX_FILE: options.index } : gitEnv;
+    const child = execFile(executable, gitArgs(args), {
+      cwd, env, encoding: 'buffer', maxBuffer: options.preview ? previewLimit : maxBlob, timeout: 60_000, windowsHide: true,
+    }, (error, stdout) => {
+      if (!error || (options.preview && error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')) resolve(stdout);
+      else if (options.allowFailure && typeof error.code === 'number') resolve(Buffer.alloc(0));
+      else reject(gitFailure());
+    });
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(options.input);
+  });
+}
+
+const gitText = async (cwd: string, args: string[]) => (await git(cwd, args)).toString('utf8').trim();
+
+export async function gitStatus(cwd: string) {
+  return (await git(cwd, ['--no-optional-locks', 'status', '--short', '--untracked-files=all', '--', '.'], { preview: true }))
+    .toString('utf8').trimEnd();
+}
+
+function refPrefix(sessionId: string) {
+  if (!/^[a-z0-9_-]+$/iu.test(sessionId)) throw new ApiError(40001, '会话标识无效');
+  return 'refs/creaone/checkpoints/' + sessionId + '/';
+}
+
+export async function captureTree(repo: string, scope: string, {
+  fromCurrentIndex = false, includeFiles = [],
+}: { fromCurrentIndex?: boolean; includeFiles?: string[] } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-index-'));
+  const options = { index: join(directory, 'index') };
+  try {
+    if (fromCurrentIndex) {
+      // 保留已暂存文件的跟踪状态，随后用磁盘上的最新内容更新临时索引。
+      const currentIndex = await gitText(repo, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
+      try {
+        copyFileSync(currentIndex, options.index);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+    if (!fileInfo(options.index)) {
+      const head = await git(repo, ['rev-parse', '--verify', 'HEAD'], { allowFailure: true });
+      if (head.length) await git(repo, ['read-tree', head.toString('utf8').trim()], options);
+    }
+    await git(scope, ['add', '-A', '--', '.'], options);
+    if (includeFiles.length) {
+      await git(repo, ['add', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], {
+        ...options, input: Buffer.from(includeFiles.join('\0') + '\0'),
+      });
+    }
+    return (await git(repo, ['write-tree'], options)).toString('utf8').trim();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+type Entry = { mode: string; hash: string };
+
+export async function entries(repo: string, tree: string) {
+  const output = (await git(repo, ['ls-tree', '-rz', tree])).toString('utf8');
+  const result = new Map<string, Entry>();
+  for (const row of output.split('\0').filter(Boolean)) {
+    const tab = row.indexOf('\t');
+    const [mode, , hash] = row.slice(0, tab).split(' ');
+    result.set(row.slice(tab + 1), { mode, hash });
+  }
+  return result;
+}
+
+export async function changedFiles(repo: string, beforeTree: string, afterTree: string,
+  binaryMessage = '二进制文件，已保存可回滚检查点'): Promise<GitCheckpointFile[]> {
+  const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv'];
+  const results = await Promise.all([
+    git(repo, [...diff, '--numstat', '-z', beforeTree, afterTree]), entries(repo, beforeTree), entries(repo, afterTree),
+  ]);
+  const [stats, before, after] = results;
+  const files: GitCheckpointFile[] = [];
+  for (const row of stats.toString('utf8').split('\0').filter(Boolean)) {
+    const [added, removed] = row.split('\t', 2);
+    const filePath = row.slice(added.length + removed.length + 2);
+    const binary = added === '-';
+    const patch = binary ? binaryMessage
+      : (await git(repo, [...diff, '-U3', beforeTree, afterTree, '--', filePath], { preview: true })).toString('utf8');
+    files.push({
+      filePath, isNew: !before.has(filePath), isDeleted: !after.has(filePath), additions: binary ? 0 : Number(added),
+      deletions: binary ? 0 : Number(removed), diffText: patch.length >= 12_000 ? patch.slice(0, 12_000) + '\n… 差异已截断' : patch,
+      reverted: false,
+    });
+  }
+  return files;
+}
+
+type FileState = { bytes: Buffer; mode: number; link?: true } | null;
+
+function safeTarget(repo: string, scope: string, filePath: string, home: string) {
+  const target = resolve(repo, filePath);
+  const parts = filePath.split('/');
+  if (isAbsolute(filePath) || !within(scope, target) || parts.some(part =>
+    !part || /^\.\.?$/u.test(part) || /^\.git$/iu.test(part) || part.includes('\\') ||
+    (process.platform === 'win32' && !isPortablePathSegment(part)))) {
+    throw new ApiError(40301, '目标路径未授权或受安全护栏保护');
+  }
+  if (hostPathProtection(target, home)) throw new ApiError(40301, '目标路径未授权或受安全护栏保护');
+  let dir = repo;
+  for (const part of relative(repo, dirname(target)).split(sep).filter(Boolean)) {
+    dir = join(dir, part);
+    const info = fileInfo(dir);
+    if (!info) break;
+    if (info.isSymbolicLink() || relative(dir, realpathSync.native(dir))) {
+      throw new ApiError(40301, '检查点目标的上级路径包含链接');
+    }
+    if (!info.isDirectory()) break;
+  }
+  return target;
+}
+
+function fileState(path: string): FileState {
+  const info = pathInfo(path);
+  if (info?.isSymbolicLink()) return { bytes: readlinkSync(path, { encoding: 'buffer' }), mode: 0, link: true };
+  return !info || info.isDirectory() ? null : readFileState(path, maxBlob);
+}
+
+function pathInfo(path: string) {
+  try {
+    return fileInfo(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOTDIR') throw error;
+  }
+}
+
+function sameState(a: FileState, b: FileState, checkMode = true) {
+  return !a || !b ? a === b : a.link === b.link && (!checkMode || a.mode === b.mode) && a.bytes.equals(b.bytes);
+}
+
+function applyFile(path: string, state: FileState, created: Set<string>) {
+  const info = pathInfo(path);
+  if (!state) {
+    if (info && !info.isDirectory()) rmSync(path, { force: true });
+    return;
+  }
+  if (info?.isDirectory()) rmdirSync(path);
+  const first = mkdirSync(dirname(path), { recursive: true });
+  if (first) {
+    for (let dir = dirname(path); within(first, dir); dir = dirname(dir)) created.add(dir);
+  }
+  if (state.link) {
+    const temporary = path + '.creaone-' + randomUUID();
+    try {
+      symlinkSync(state.bytes.toString('utf8'), temporary);
+      renameSync(temporary, path);
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+  } else {
+    replaceFile(path, state);
+  }
+}
+
+export class GitCheckpoints {
+  private readonly store: Store;
+  private readonly home: string;
+
+  constructor(store: Store, home = join(tmpdir(), 'creaone-protected-runtime')) {
+    this.store = store;
+    this.home = home;
+  }
+
+  private captureCheckpointTree(repoRoot: string, scope: string, mergeFiles: string[]) {
+    // 采纳改动的文件即使匹配忽略规则，也需要保存合并前后的内容以支持回滚。
+    const includeFiles = mergeFiles.filter(path => pathInfo(safeTarget(repoRoot, scope, path, this.home))?.isFile());
+    return captureTree(repoRoot, scope, { includeFiles });
+  }
+
+  async captureBefore(sessionId: string, turnId: string, harnessId: HarnessId, repoRoot: string, scope = repoRoot, mergeFiles: string[] = []) {
+    if (!/^[a-z0-9_-]+$/iu.test(turnId)) throw new ApiError(40001, '轮次标识无效');
+    const beforeRef = refPrefix(sessionId) + turnId + '/before';
+    const beforeTree = await this.captureCheckpointTree(repoRoot, scope, mergeFiles);
+    await git(repoRoot, ['update-ref', beforeRef, beforeTree]);
+    const row: CheckpointRecord = {
+      id: randomUUID(), sessionId, turnId, harnessId, repoRoot, beforeRef, beforeTree,
+      afterRef: null, afterTree: null, files: [], reverted: false, createdAt: new Date().toISOString(),
+    };
+    try {
+      this.store.insertCheckpoint(row);
+      return row;
+    } catch (error) {
+      await git(repoRoot, ['update-ref', '-d', beforeRef]);
+      throw error;
+    }
+  }
+
+  async captureAfter(record: CheckpointRecord, scope = record.repoRoot, mergeFiles: string[] = []) {
+    const { id, repoRoot, beforeRef, beforeTree } = record;
+    const afterRef = beforeRef.replace(/before$/u, 'after');
+    try {
+      const afterTree = await this.captureCheckpointTree(repoRoot, scope, mergeFiles);
+      if (beforeTree !== afterTree) {
+        const files = await changedFiles(repoRoot, beforeTree, afterTree);
+        if (files.length) {
+          await git(repoRoot, ['update-ref', afterRef, afterTree]);
+          return this.store.completeCheckpoint(id, afterRef, afterTree, files);
+        }
+      }
+    } catch (error) {
+      await git(repoRoot, ['update-ref', '-d', afterRef]);
+      throw error;
+    } finally {
+      if (!this.store.checkpoint(id)?.afterTree) {
+        await git(repoRoot, ['update-ref', '-d', beforeRef]);
+        this.store.deleteCheckpoint(id);
+      }
+    }
+  }
+
+  coversPath(record: CheckpointRecord, scope: string, target: string) {
+    if (!within(scope, target)) return false;
+    const executable = findGit();
+    if (!executable) return false;
+    const path = relative(record.repoRoot, target).split(sep).join('/');
+    const run = (args: string[]) => spawnSync(executable, gitArgs(args), {
+      cwd: record.repoRoot, env: gitEnv, stdio: 'ignore', timeout: 3000, windowsHide: true,
+    }).status;
+    const ignored = run(['check-ignore', '--no-index', '-q', '--', path]);
+    return ignored === 1 || ignored === 0 && run(['cat-file', '-e', record.beforeTree + ':' + path]) === 0;
+  }
+
+  async drop(record: CheckpointRecord) {
+    const current = this.store.checkpoint(record.id);
+    if (!current) return;
+    for (const ref of [current.beforeRef, current.afterRef]) {
+      if (ref) await git(record.repoRoot, ['update-ref', '-d', ref]);
+    }
+    this.store.deleteCheckpoint(record.id);
+  }
+
+  async revertFile(checkpointId: string, filePath: string, force: boolean) {
+    const record = this.store.checkpoint(checkpointId);
+    if (!record?.afterTree) throw new ApiError(40401, '检查点不存在');
+    return this.revert(record, filePath, force);
+  }
+
+  async revertTurn(sessionId: string, turnId: string, force: boolean) {
+    const record = this.store.turnCheckpoint(sessionId, turnId);
+    if (!record) throw new ApiError(40401, '该轮次没有检查点');
+    return this.revert(record, undefined, force);
+  }
+
+  private async revert(record: CheckpointRecord, filePath: string | undefined, force: boolean): Promise<RevertCheckpointResult> {
+    if (filePath !== undefined && !record.files.some(file => file.filePath === filePath)) throw new ApiError(40401, '检查点文件不存在');
+    const active = record.files.filter(file => !file.reverted && (filePath === undefined || file.filePath === filePath));
+    const result = { reverted: true as const, checkpointId: record.id, ...(filePath !== undefined && { filePath }),
+      revertedFiles: active.map(file => file.filePath) };
+    if (!active.length) return result;
+    const repo = record.repoRoot;
+    const scope = this.store.workspace(this.store.session(record.sessionId).workspaceId).rootPath;
+    if (!scope || detectGitRepo(scope) !== repo) throw new ApiError(40301, '工作区仓库已变更，无法回滚检查点');
+    const [before, after] = await Promise.all([entries(repo, record.beforeTree), entries(repo, record.afterTree!)]);
+    const plan: { key: string; path: string; current: FileState; next: FileState }[] = [];
+    for (const file of active) {
+      const key = file.filePath;
+      const path = safeTarget(repo, scope, key, this.home);
+      const current = fileState(path);
+      const expected = after.get(key);
+      const original = before.get(key);
+      if (expected?.mode === '160000' || original?.mode === '160000') throw new ApiError(40301, '检查点无法回滚 Git 子模块');
+      if (!force) {
+        const actual = current?.link ? createHash(expected?.hash.length === 64 ? 'sha256' : 'sha1')
+          .update('blob ' + current.bytes.length + '\0').update(current.bytes).digest('hex')
+          : current ? (await git(repo, ['hash-object', '--path=' + key, '--stdin'], { input: current.bytes })).toString('utf8').trim() : undefined;
+        if (actual !== expected?.hash || Boolean(current?.link) !== (expected?.mode === '120000')) throw conflict();
+      }
+      const link = original?.mode === '120000' ? true as const : undefined;
+      const next = original ? {
+        bytes: await git(repo, link ? ['cat-file', 'blob', original.hash]
+          : ['cat-file', '--filters', '--path=' + key, original.hash]),
+        mode: original.mode === '100755' ? 0o755 : 0o644, link,
+      } : null;
+      plan.push({ key, path, current, next });
+    }
+    // 先删再写，允许整轮恢复普通文件与目录之间的变换。
+    plan.sort((a, b) => Number(Boolean(a.next)) - Number(Boolean(b.next)) || b.path.length - a.path.length);
+    const replacements = plan.filter(item => item.next && pathInfo(item.path)?.isDirectory()).map(item => item.path);
+    const applied: typeof plan = [];
+    const created = new Set<string>();
+    try {
+      this.store.transaction(() => {
+        for (const item of plan) {
+          const path = safeTarget(repo, scope, item.key, this.home);
+          if (!sameState(fileState(path), item.current)) throw conflict();
+          applyFile(path, item.next, created);
+          applied.push(item);
+          if (!item.next) {
+            for (let parent = dirname(path); replacements.some(dir => parent !== dir && within(dir, parent)); parent = dirname(parent)) {
+              try {
+                rmdirSync(parent);
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw error;
+                break;
+              }
+            }
+          }
+        }
+        const reverted = new Set(result.revertedFiles);
+        this.store.updateCheckpointReverts(record.id, record.files.map(file =>
+          reverted.has(file.filePath) ? { ...file, reverted: true } : file));
+      });
+    } catch (error) {
+      for (const item of applied.reverse()) {
+        const path = safeTarget(repo, scope, item.key, this.home);
+        if (sameState(fileState(path), item.next, false)) applyFile(path, item.current, created);
+      }
+      for (const dir of [...created].sort((a, b) => b.length - a.length)) {
+        try { rmdirSync(dir); } catch { /* 保留已有内容的目录。 */ }
+      }
+      if ((error as NodeJS.ErrnoException).code === 'ENOTEMPTY' || (error as NodeJS.ErrnoException).code === 'ENOTDIR') throw conflict();
+      throw error;
+    }
+    return result;
+  }
+
+  async cleanupSession(sessionId: string, workspaceRoot?: string | null) {
+    const records = this.store.checkpointRecords(sessionId);
+    const roots = new Set(records.map(record => record.repoRoot));
+    const workspaceRepo = workspaceRoot && detectGitRepo(workspaceRoot);
+    if (workspaceRepo) roots.add(workspaceRepo);
+    for (const repo of roots) {
+      if (detectGitRepo(repo) !== repo) continue;
+      const refs = await gitText(repo, ['for-each-ref', '--format=%(refname)', refPrefix(sessionId)]);
+      if (!refs) continue;
+      await git(repo, ['update-ref', '--stdin'], { input: Buffer.from(refs.split('\n').map(ref => 'delete ' + ref + '\n').join('')) });
+    }
+  }
+}

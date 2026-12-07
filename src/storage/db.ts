@@ -5,14 +5,17 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import {
   agentConfigPatchSchema, agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_SCENES, DEFAULT_TITLE, DEFAULT_UPDATE_CONFIG,
-  PERSONAL_WORKSPACE_ID, schemas, updateConfigSchema,
+  activeWorkflowStatuses, NATIVE_HARNESS, orchestrationProfileSchema, PERSONAL_WORKSPACE_ID, schemas, updateConfigSchema,
 } from '../shared/contract.ts';
 import type {
-  AgentRuntimeConfig, DiscoveredSkill, HistoryEvent, HostBridge, Input, McpConnection, McpServer, Memory, ModelProvider,
+  AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DiscoveredSkill, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent,
+  HostBridge, Input, McpConnection, McpServer, Memory, ModelProvider,
   Plugin, Role, SaveWorkspaceProjectActionsInput, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats,
-  Skill, TeamBundleConfig, UpdateConfig, Workspace, WorkspaceProjectActionsConfig,
+  Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
+  OrchestrationProfilePatch, WorkflowRun,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
 import { migrate } from './schema.ts';
 
@@ -20,7 +23,8 @@ const now = () => new Date().toISOString();
 const workspaceColumns = 'id, name, kind, root_path AS rootPath, last_opened_at AS lastOpenedAt';
 const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspaceName, w.kind AS workspaceKind, s.scene, s.title, ' +
   's.permission_mode AS permissionMode, s.updated_at AS updatedAt, s.summary_text AS summaryText, ' +
-  's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson';
+  's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson, ' +
+  's.active_harness AS activeHarness, s.active_model AS activeModel';
 const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id';
 const memoryColumns = 'id, scope, workspace_id AS workspaceId, title, content, updated_at AS updatedAt';
 const skillColumns = 'id, plugin_id AS pluginId, source, scene, name, description, install_path AS installPath, content_md AS contentMd, enabled';
@@ -38,6 +42,77 @@ type McpConfig = Pick<McpServer, 'connectionCipher' | 'riskLevel' | 'tools'>;
 type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: string; enabled: number };
 type EventRow = Omit<HistoryEvent, 'payload'> & { payloadJson: string };
 type SessionRow = Omit<Session, 'stats'> & { statsJson: string };
+export type SessionHarnessBinding = { externalSessionId: string | null; lastSyncedSeq: number };
+export type StoredAcpHarness = {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+  defaultModel: string;
+  executablePath?: string;
+  presetId?: CreateAcpHarnessInput['presetId'];
+  envCipher: Record<string, string>;
+};
+export type CheckpointRecord = Omit<GitCheckpoint, 'afterTree'> & {
+  repoRoot: string; beforeRef: string; afterRef: string | null; afterTree: string | null;
+};
+type CheckpointRow = Omit<CheckpointRecord, 'files' | 'reverted'> & { filesJson: string; reverted: number };
+const checkpointColumns = 'id, session_id AS sessionId, turn_id AS turnId, harness_id AS harnessId, repo_root AS repoRoot, ' +
+  'before_ref AS beforeRef, before_tree AS beforeTree, after_ref AS afterRef, after_tree AS afterTree, ' +
+  'files_json AS filesJson, reverted, created_at AS createdAt';
+
+export type StoredAgentTask = AgentTaskRecord & { baseTree: string | null };
+type AgentTaskRow = Omit<StoredAgentTask, 'files'> & { filesJson: string };
+type CreateAgentTask = Pick<StoredAgentTask, 'id' | 'sessionId' | 'parentTurnId' | 'masterHarness' | 'workerHarness' |
+  'role' | 'taskPrompt' | 'mode' | 'modelId'>;
+const taskColumns = 'id, session_id AS sessionId, parent_turn_id AS parentTurnId, master_harness AS masterHarness, ' +
+  'worker_harness AS workerHarness, role, task_prompt AS taskPrompt, mode, model_id AS modelId, status, ' +
+  'worktree_path AS worktreePath, worktree_branch AS worktreeBranch, base_tree AS baseTree, summary, ' +
+  'error_message AS errorMessage, files_json AS filesJson, created_at AS createdAt, started_at AS startedAt, ' +
+  'finished_at AS finishedAt, merged_at AS mergedAt';
+const mutableTaskColumns = {
+  status: 'status', worktreePath: 'worktree_path', worktreeBranch: 'worktree_branch', baseTree: 'base_tree',
+  summary: 'summary', errorMessage: 'error_message', files: 'files_json', startedAt: 'started_at',
+  finishedAt: 'finished_at', mergedAt: 'merged_at',
+} as const;
+
+type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'stages' | 'checkpointIds';
+type WorkflowRow = Omit<WorkflowRun, WorkflowJsonKey> & Record<WorkflowJsonKey, string>;
+type CreateWorkflowRun = Pick<WorkflowRun, 'sessionId' | 'workspaceId' | 'turnId' | 'mode' | 'prompt' | 'status' |
+  'currentPhase' | 'maxRounds' | 'profileSnapshot'>;
+const mutableWorkflowColumns = {
+  status: 'status', currentPhase: 'current_phase', round: 'round', specMd: 'spec_md', tasksMd: 'tasks_md',
+  reviews: 'reviews_json', stages: 'stages_json', finalReportMd: 'final_report_md', haltReason: 'halt_reason',
+  checkpointIds: 'checkpoint_ids_json', errorMessage: 'error_message',
+} as const;
+export type WorkflowRunPatch = Partial<Pick<WorkflowRun, keyof typeof mutableWorkflowColumns>>;
+const workflowColumns = 'id, session_id AS sessionId, workspace_id AS workspaceId, turn_id AS turnId, mode, prompt, ' +
+  'status, current_phase AS currentPhase, round, max_rounds AS maxRounds, profile_snapshot_json AS profileSnapshot, ' +
+  'spec_md AS specMd, tasks_md AS tasksMd, reviews_json AS reviews, stages_json AS stages, final_report_md AS finalReportMd, ' +
+  'halt_reason AS haltReason, checkpoint_ids_json AS checkpointIds, error_message AS errorMessage, ' +
+  'created_at AS createdAt, updated_at AS updatedAt';
+const workflowStatuses = activeWorkflowStatuses.map(() => '?').join(',');
+
+function workflowValue({ profileSnapshot, reviews, stages, checkpointIds, ...row }: WorkflowRow): WorkflowRun {
+  return { ...row, profileSnapshot: JSON.parse(profileSnapshot), reviews: JSON.parse(reviews),
+    stages: JSON.parse(stages), checkpointIds: JSON.parse(checkpointIds) };
+}
+
+function taskValue({ filesJson, ...task }: AgentTaskRow): StoredAgentTask {
+  return { ...task, files: JSON.parse(filesJson) as GitCheckpointFile[] };
+}
+
+export function publicAgentTask({ baseTree: _baseTree, ...task }: StoredAgentTask): AgentTaskRecord {
+  return task;
+}
+
+function checkpointValue({ filesJson, reverted, ...row }: CheckpointRow): CheckpointRecord {
+  return { ...row, reverted: Boolean(reverted), files: JSON.parse(filesJson) as GitCheckpointFile[] };
+}
+
+function publicCheckpoint({ repoRoot: _root, beforeRef: _before, afterRef: _after, afterTree, ...record }: CheckpointRecord): GitCheckpoint {
+  return { ...record, afterTree: afterTree! };
+}
 export type LoadedPlugin = Pick<Plugin, 'id' | 'name' | 'version' | 'source' | 'description' | 'lastError'> & {
   installPath: string | null;
   installedFromZip?: boolean;
@@ -225,6 +300,238 @@ export class Store {
 
   updateSessionStats(id: string, stats: SessionStats) {
     this.run('UPDATE sessions SET stats_json=? WHERE id=?', JSON.stringify(stats), id);
+  }
+
+  setSessionHarness(id: string, harnessId: HarnessId, modelId: string, providerId = '') {
+    this.run('UPDATE sessions SET active_harness=?, active_model=?, active_provider=?, updated_at=? WHERE id=?',
+      harnessId, modelId, providerId, now(), id);
+  }
+
+  sessionProvider(id: string) {
+    return this.get<{ providerId: string }>('SELECT active_provider AS providerId FROM sessions WHERE id=?', id)?.providerId || undefined;
+  }
+
+  harnessBinding(sessionId: string, harnessId: HarnessId) {
+    return this.get<SessionHarnessBinding>('SELECT external_session_id AS externalSessionId, last_synced_seq AS lastSyncedSeq ' +
+      'FROM session_harness_bindings WHERE session_id=? AND harness_id=?', sessionId, harnessId);
+  }
+
+  saveHarnessBinding(sessionId: string, harnessId: HarnessId, binding: SessionHarnessBinding) {
+    this.run('INSERT INTO session_harness_bindings VALUES (?,?,?,?,?) ON CONFLICT(session_id,harness_id) DO UPDATE SET ' +
+      'external_session_id=excluded.external_session_id, last_synced_seq=excluded.last_synced_seq, updated_at=excluded.updated_at',
+      sessionId, harnessId, binding.externalSessionId, binding.lastSyncedSeq, now());
+  }
+
+  harnessConfigs(): Record<string, UpdateHarnessConfigInput> {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='harness_configs'");
+    return row ? JSON.parse(row.value) as Record<string, UpdateHarnessConfigInput> : {};
+  }
+
+  harnessConfig(id: HarnessId) {
+    return (id.startsWith('acp-') ? this.customAcpHarnesses()[id] : undefined) ?? this.harnessConfigs()[id];
+  }
+
+  saveHarnessConfig(id: HarnessId, patch: Pick<UpdateHarnessConfigInput, 'executablePath' | 'defaultModel'>) {
+    const configs = this.harnessConfigs();
+    const config = { ...configs[id], ...patch };
+    this.run("INSERT INTO app_settings VALUES ('harness_configs',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify({ ...configs, [id]: config }));
+    return config;
+  }
+
+  customAcpHarnesses(): Record<string, StoredAcpHarness> {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='custom_acp_harnesses'");
+    return row ? JSON.parse(row.value) as Record<string, StoredAcpHarness> : {};
+  }
+
+  private writeCustomAcpHarnesses(configs: Record<string, StoredAcpHarness>) {
+    this.run("INSERT INTO app_settings VALUES ('custom_acp_harnesses',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify(configs));
+  }
+
+  saveCustomAcpHarness(id: string, input: UpdateHarnessConfigInput & Pick<CreateAcpHarnessInput, 'presetId'>, host: HostBridge) {
+    const configs = this.customAcpHarnesses();
+    const existing = configs[id];
+    const { env, ...patch } = input;
+    const name = patch.name ?? existing?.name;
+    const command = patch.command ?? existing?.command;
+    if (!name || !command) throw new ApiError(40001, 'ACP 引擎名称和命令不能为空');
+    const envCipher = new Map(Object.entries(existing?.envCipher ?? {}));
+    for (const [key, value] of Object.entries(env ?? {})) {
+      if (process.platform === 'win32') {
+        const previous = [...envCipher.keys()].find(name => name.toUpperCase() === key.toUpperCase());
+        if (previous) envCipher.delete(previous);
+      }
+      if (existing && value === '') envCipher.delete(key);
+      else envCipher.set(key, host.encrypt(value));
+    }
+    const config: StoredAcpHarness = {
+      ...existing, ...patch, id, name, command, envCipher: Object.fromEntries(envCipher),
+      args: patch.args ?? existing?.args ?? [], defaultModel: patch.defaultModel ?? existing?.defaultModel ?? '',
+    };
+    this.writeCustomAcpHarnesses({ ...configs, [id]: config });
+    return config;
+  }
+
+  deleteCustomAcpHarness(id: string) {
+    this.transaction(() => {
+      const configs = this.customAcpHarnesses();
+      delete configs[id];
+      this.writeCustomAcpHarnesses(configs);
+      this.run("UPDATE sessions SET active_harness=?,active_model='',active_provider='',updated_at=? WHERE active_harness=?",
+        NATIVE_HARNESS, now(), id);
+      this.run('DELETE FROM session_harness_bindings WHERE harness_id=?', id);
+    });
+  }
+
+  checkpointRecords(sessionId: string) {
+    return this.all<CheckpointRow>('SELECT ' + checkpointColumns + ' FROM git_checkpoints WHERE session_id=? ORDER BY created_at DESC,rowid DESC',
+      sessionId).map(checkpointValue);
+  }
+
+  gitCheckpoints(sessionId: string) {
+    this.session(sessionId);
+    return this.checkpointRecords(sessionId).filter(row => row.afterTree).map(publicCheckpoint);
+  }
+
+  checkpoint(id: string) {
+    const row = this.get<CheckpointRow>('SELECT ' + checkpointColumns + ' FROM git_checkpoints WHERE id=?', id);
+    return row && checkpointValue(row);
+  }
+
+  turnCheckpoint(sessionId: string, turnId: string) {
+    const row = this.get<CheckpointRow>('SELECT ' + checkpointColumns + ' FROM git_checkpoints WHERE session_id=? AND turn_id=? AND after_tree IS NOT NULL',
+      sessionId, turnId);
+    return row && checkpointValue(row);
+  }
+
+  insertCheckpoint(row: CheckpointRecord) {
+    this.run('INSERT INTO git_checkpoints VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', row.id, row.sessionId, row.turnId, row.harnessId,
+      row.repoRoot, row.beforeRef, row.beforeTree, row.afterRef, row.afterTree, JSON.stringify(row.files), Number(row.reverted), row.createdAt);
+  }
+
+  completeCheckpoint(id: string, afterRef: string, afterTree: string, files: GitCheckpointFile[]) {
+    this.run('UPDATE git_checkpoints SET after_ref=?, after_tree=?, files_json=? WHERE id=?', afterRef, afterTree, JSON.stringify(files), id);
+    return publicCheckpoint(this.checkpoint(id)!);
+  }
+
+  updateCheckpointReverts(id: string, files: GitCheckpointFile[]) {
+    this.run('UPDATE git_checkpoints SET files_json=?, reverted=? WHERE id=?', JSON.stringify(files), Number(files.every(file => file.reverted)), id);
+  }
+
+  deleteCheckpoint(id: string) {
+    this.run('DELETE FROM git_checkpoints WHERE id=?', id);
+  }
+
+  agentTasks(sessionId: string) {
+    this.session(sessionId);
+    return this.all<AgentTaskRow>('SELECT ' + taskColumns + ' FROM agent_tasks WHERE session_id=? ORDER BY created_at DESC,rowid DESC',
+      sessionId).map(taskValue);
+  }
+
+  agentTask(taskId: string) {
+    const row = this.get<AgentTaskRow>('SELECT ' + taskColumns + ' FROM agent_tasks WHERE id=?', taskId);
+    return row && taskValue(row);
+  }
+
+  interruptedAgentTasks() {
+    return this.all<AgentTaskRow>('SELECT ' + taskColumns + " FROM agent_tasks WHERE status IN ('queued','running') OR " +
+      "(worktree_path IS NOT NULL AND status NOT IN ('merged','discarded') AND EXISTS (" +
+      'SELECT 1 FROM workflow_runs WHERE status IN (' + workflowStatuses + ') AND session_id=agent_tasks.session_id ' +
+      'AND turn_id=agent_tasks.parent_turn_id))', ...activeWorkflowStatuses).map(taskValue);
+  }
+
+  createAgentTask(task: CreateAgentTask) {
+    this.run('INSERT INTO agent_tasks (id,session_id,parent_turn_id,master_harness,worker_harness,role,task_prompt,mode,model_id,status,created_at) ' +
+      "VALUES (?,?,?,?,?,?,?,?,?,'queued',?)", task.id, task.sessionId, task.parentTurnId, task.masterHarness, task.workerHarness,
+      task.role, task.taskPrompt, task.mode, task.modelId, now());
+    return this.agentTask(task.id)!;
+  }
+
+  updateAgentTask(taskId: string, patch: Partial<Pick<StoredAgentTask, keyof typeof mutableTaskColumns>>) {
+    const keys = (Object.keys(mutableTaskColumns) as (keyof typeof mutableTaskColumns)[]).filter(key => patch[key] !== undefined);
+    if (keys.length) {
+      this.run('UPDATE agent_tasks SET ' + keys.map(key => mutableTaskColumns[key] + '=?').join(',') + ' WHERE id=?',
+        ...keys.map(key => key === 'files' ? JSON.stringify(patch.files) : patch[key] as string | null), taskId);
+    }
+    const task = this.agentTask(taskId);
+    if (!task) throw new ApiError(40401, '派单任务不存在');
+    return task;
+  }
+
+  deleteSessionTasks(sessionId: string) {
+    this.run('DELETE FROM agent_tasks WHERE session_id=?', sessionId);
+  }
+
+  orchestrationProfile() {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='orchestration_profile'");
+    return row ? orchestrationProfileSchema.parse(JSON.parse(row.value)) : structuredClone(DEFAULT_ORCHESTRATION_PROFILE);
+  }
+
+  patchOrchestrationProfile({ roles, ...patch }: OrchestrationProfilePatch) {
+    const current = this.orchestrationProfile();
+    const preset = patch.presetId !== current.presetId && ORCHESTRATION_PRESETS.find(item => item.id === patch.presetId);
+    const baseRoles = preset ? presetRoleConfigs(preset) : current.roles;
+    const next = orchestrationProfileSchema.parse({
+      ...current, ...patch, roles: mapOrchestrationRoles(role => ({
+        ...baseRoles[role],
+        ...(roles?.[role]?.harnessId && roles[role].harnessId !== baseRoles[role].harnessId ? { modelId: '' } : {}),
+        ...roles?.[role],
+      })),
+    });
+    this.run("INSERT INTO app_settings VALUES ('orchestration_profile',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify(next));
+    return next;
+  }
+
+  createWorkflowRun(input: CreateWorkflowRun) {
+    const id = randomUUID();
+    const timestamp = now();
+    this.run('INSERT INTO workflow_runs (id,session_id,workspace_id,turn_id,mode,prompt,status,current_phase,max_rounds,' +
+      'profile_snapshot_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+    id, input.sessionId, input.workspaceId, input.turnId, input.mode, input.prompt, input.status, input.currentPhase,
+    input.maxRounds, JSON.stringify(input.profileSnapshot), timestamp, timestamp);
+    return this.workflowRun(id);
+  }
+
+  workflowRun(id: string) {
+    const row = this.get<WorkflowRow>('SELECT ' + workflowColumns + ' FROM workflow_runs WHERE id=?', id);
+    if (!row) throw new ApiError(40401, '流水线运行记录不存在');
+    return workflowValue(row);
+  }
+
+  workflowRuns(sessionId: string) {
+    this.session(sessionId);
+    return this.all<WorkflowRow>('SELECT ' + workflowColumns + ' FROM workflow_runs WHERE session_id=? ORDER BY created_at DESC,rowid DESC',
+      sessionId).map(workflowValue);
+  }
+
+  updateWorkflowRun(id: string, patch: WorkflowRunPatch) {
+    const keys = (Object.keys(mutableWorkflowColumns) as (keyof WorkflowRunPatch)[]).filter(key => patch[key] !== undefined);
+    if (keys.length) {
+      this.run('UPDATE workflow_runs SET ' + keys.map(key => mutableWorkflowColumns[key] + '=?').join(',') +
+        ',updated_at=? WHERE id=?', ...keys.map(key => {
+        const value = patch[key]!;
+        return Array.isArray(value) ? JSON.stringify(value) : value;
+      }), now(), id);
+    }
+    return this.workflowRun(id);
+  }
+
+  recoverInterruptedWorkflowRuns() {
+    this.transaction(() => {
+      const rows = this.all<WorkflowRow>('SELECT ' + workflowColumns + ' FROM workflow_runs WHERE status IN (' + workflowStatuses + ')',
+        ...activeWorkflowStatuses);
+      for (const row of rows) {
+        const run = workflowValue(row);
+        const finishedAt = now();
+        this.updateWorkflowRun(run.id, {
+          status: 'cancelled', currentPhase: 'cancelled', errorMessage: '运行时退出，流水线已中止',
+          stages: run.stages.map(stage => stage.status === 'queued' || stage.status === 'running'
+            ? { ...stage, status: 'cancelled', finishedAt } : stage),
+        });
+      }
+    });
   }
 
   saveSessionCompaction(id: string, summaryText: string, compactedBeforeSeq: number, stats: SessionStats) {

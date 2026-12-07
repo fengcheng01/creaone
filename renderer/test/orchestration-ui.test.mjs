@@ -1,0 +1,271 @@
+/**
+ * 内置多 Agent 闭环编排流水线前端纯逻辑单元测试
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  DEFAULT_ORCHESTRATION_PRESETS,
+  DEFAULT_ORCHESTRATION_PROFILE,
+  applyOrchestrationPreset,
+  filterWorkflowRunsBySession,
+  hasActiveWorkflowRun,
+  normalizeOrchestrationProfile,
+  parseOrchestrateCommand,
+  resolveMatchingPresetId,
+  resolveModeRequiredRoles,
+  resolveWorkflowCurrentPhaseLabel,
+  resolveWorkflowHaltReasonLabel,
+  resolveWorkflowPhaseSteps,
+  resolveWorkflowStatusMeta,
+  sortWorkflowRunsForTimeline,
+  upsertWorkflowRun,
+  validateOrchestrationProfile
+} from "../src/utils/orchestration.ts";
+
+function createWorkflowRun(overrides = {}) {
+  return {
+    id: "wf-1",
+    sessionId: "sess-1",
+    workspaceId: "ws-1",
+    turnId: "turn-wf-1",
+    mode: "full",
+    prompt: "实现多 Agent 闭环编排页面",
+    status: "planning",
+    currentPhase: "正在执行规划与架构设计",
+    round: 0,
+    maxRounds: 3,
+    profileSnapshot: DEFAULT_ORCHESTRATION_PROFILE,
+    specMd: "",
+    tasksMd: "",
+    reviews: [],
+    stages: [],
+    finalReportMd: "",
+    haltReason: null,
+    checkpointIds: [],
+    errorMessage: null,
+    createdAt: "2026-12-04T10:00:00.000Z",
+    updatedAt: "2026-12-04T10:00:00.000Z",
+    ...overrides
+  };
+}
+
+test("内置 4 套编排预设匹配与一键填充逻辑准确", () => {
+  assert.equal(DEFAULT_ORCHESTRATION_PRESETS.length, 4);
+  assert.equal(
+    resolveMatchingPresetId(DEFAULT_ORCHESTRATION_PROFILE, DEFAULT_ORCHESTRATION_PRESETS),
+    "all-star"
+  );
+
+  // 切换为 Claude + Codex 双核预设
+  const claudeCodexPreset = DEFAULT_ORCHESTRATION_PRESETS.find((p) => p.id === "claude-codex");
+  assert.ok(claudeCodexPreset);
+  const applied = applyOrchestrationPreset(DEFAULT_ORCHESTRATION_PROFILE, claudeCodexPreset);
+  assert.equal(applied.presetId, "claude-codex");
+  assert.equal(applied.roles.planner.harnessId, "claude-code");
+  assert.equal(applied.roles.backend.harnessId, "codex");
+  assert.equal(
+    resolveMatchingPresetId(applied, DEFAULT_ORCHESTRATION_PRESETS),
+    "claude-codex"
+  );
+
+  // 手动修改单一角色后应识别为 custom 自定义组合
+  const customized = {
+    ...applied,
+    roles: {
+      ...applied.roles,
+      reviewer: { ...applied.roles.reviewer, harnessId: "deepseek-harness" }
+    }
+  };
+  assert.equal(resolveMatchingPresetId(customized, DEFAULT_ORCHESTRATION_PRESETS), "custom");
+});
+
+test("编排配置规范化与参数边界校验（maxReviewRounds 1..5 与引擎非空）", () => {
+  const normalized = normalizeOrchestrationProfile({
+    maxReviewRounds: 99,
+    injectIntoMasterPrompt: false
+  });
+  assert.equal(normalized.maxReviewRounds, 5);
+  assert.equal(normalized.injectIntoMasterPrompt, false);
+  assert.equal(normalized.roles.planner.harnessId, "antigravity");
+
+  assert.equal(validateOrchestrationProfile(normalized).valid, true);
+
+  const invalidRounds = { ...normalized, maxReviewRounds: 0 };
+  const resRounds = validateOrchestrationProfile(invalidRounds);
+  assert.equal(resRounds.valid, false);
+  assert.ok(resRounds.errors.some((e) => e.includes("1 到 5")));
+
+  const invalidHarness = {
+    ...normalized,
+    roles: {
+      ...normalized.roles,
+      backend: { harnessId: "", modelId: "", extraPrompt: "" }
+    }
+  };
+  const resHarness = validateOrchestrationProfile(invalidHarness);
+  assert.equal(resHarness.valid, false);
+  assert.ok(resHarness.errors.some((e) => e.includes("后端实现")));
+});
+
+test("流水线步骤条投影覆盖规划门禁、按责返工、只读模式与熔断完成态", () => {
+  // 1. 等待人工确认状态
+  const awaitingRun = createWorkflowRun({
+    status: "awaiting_approval",
+    specMd: "# 架构规格",
+    tasksMd: "- 任务1",
+    stages: [
+      {
+        id: "st-1",
+        phase: "planning",
+        role: "planner",
+        round: 0,
+        harnessId: "antigravity",
+        modelId: "",
+        status: "completed",
+        summary: "已产出规格书"
+      }
+    ]
+  });
+  const awaitingSteps = resolveWorkflowPhaseSteps(awaitingRun);
+  assert.equal(awaitingSteps.find((s) => s.id === "planning")?.state, "done");
+  assert.equal(awaitingSteps.find((s) => s.id === "approval")?.state, "active");
+  assert.equal(awaitingSteps.find((s) => s.id === "implementing")?.state, "pending");
+
+  // 2. review_only 模式应跳过规划与门禁
+  const reviewOnlyRun = createWorkflowRun({
+    mode: "review_only",
+    status: "reviewing",
+    round: 1
+  });
+  const reviewSteps = resolveWorkflowPhaseSteps(reviewOnlyRun);
+  assert.equal(reviewSteps.find((s) => s.id === "planning")?.state, "skipped");
+  assert.equal(reviewSteps.find((s) => s.id === "approval")?.state, "skipped");
+  assert.equal(reviewSteps.find((s) => s.id === "reviewing")?.state, "active");
+
+  // 3. 契约冲突熔断状态
+  const haltedRun = createWorkflowRun({
+    status: "halted",
+    haltReason: "contract_conflict",
+    round: 1,
+    specMd: "# Spec",
+    reviews: [
+      {
+        round: 1,
+        passed: false,
+        summary: "契约冲突",
+        issues: [
+          {
+            id: "iss-1",
+            severity: "blocker",
+            owner: "contract",
+            summary: "字段类型不一致"
+          }
+        ],
+        finishedAt: "2026-12-04T10:05:00.000Z"
+      }
+    ]
+  });
+  const haltedSteps = resolveWorkflowPhaseSteps(haltedRun);
+  assert.equal(haltedSteps.find((s) => s.id === "reviewing")?.state, "warning");
+  assert.equal(haltedSteps.find((s) => s.id === "delivery")?.state, "warning");
+  assert.ok(resolveWorkflowHaltReasonLabel(haltedRun.haltReason).includes("契约冲突"));
+
+  // 4. 完成交付态
+  const completedRun = createWorkflowRun({
+    status: "completed",
+    round: 2,
+    specMd: "# Spec",
+    finalReportMd: "# 终审报告"
+  });
+  const doneSteps = resolveWorkflowPhaseSteps(completedRun);
+  assert.equal(doneSteps.every((s) => s.state === "done"), true);
+  assert.equal(resolveWorkflowStatusMeta("completed").isActive, false);
+});
+
+test("流水线列表增量归并、时间线排序、活跃检测与 /orchestrate 命令解析", () => {
+  const r1 = createWorkflowRun({
+    id: "wf-1",
+    status: "completed",
+    createdAt: "2026-12-04T10:00:00.000Z"
+  });
+  const r2 = createWorkflowRun({
+    id: "wf-2",
+    status: "implementing",
+    createdAt: "2026-12-04T10:10:00.000Z"
+  });
+
+  let list = upsertWorkflowRun([], r1);
+  list = upsertWorkflowRun(list, r2);
+  assert.deepEqual(
+    list.map((r) => r.id),
+    ["wf-2", "wf-1"]
+  );
+  assert.equal(hasActiveWorkflowRun(list), true);
+
+  // 更新 r2 为终态后，不再存在活跃流水线
+  list = upsertWorkflowRun(list, { ...r2, status: "cancelled" });
+  assert.equal(hasActiveWorkflowRun(list), false);
+
+  // 时间线排序按时间正序
+  assert.deepEqual(
+    sortWorkflowRunsForTimeline(list).map((r) => r.id),
+    ["wf-1", "wf-2"]
+  );
+
+  // 不同模式涉及角色校验
+  assert.deepEqual(resolveModeRequiredRoles("frontend_only"), ["planner", "frontend", "reviewer"]);
+  assert.deepEqual(resolveModeRequiredRoles("backend_only"), ["planner", "backend", "reviewer"]);
+  assert.deepEqual(resolveModeRequiredRoles("review_only"), ["reviewer", "frontend", "backend"]);
+
+  // /orchestrate 斜杠命令解析
+  assert.deepEqual(parseOrchestrateCommand("/orchestrate 新增用户设置页"), {
+    matched: true,
+    prompt: "新增用户设置页"
+  });
+  assert.deepEqual(parseOrchestrateCommand("  /ORCHESTRATE  "), {
+    matched: true,
+    prompt: ""
+  });
+  assert.deepEqual(parseOrchestrateCommand("/compact"), {
+    matched: false,
+    prompt: ""
+  });
+});
+
+test("ISS-001 回归：跨会话切换、新建会话或空会话状态时，不沿用上一会话的活跃流水线", () => {
+  const activeRunInSessionA = createWorkflowRun({
+    id: "wf-session-a",
+    sessionId: "sess-a",
+    status: "awaiting_approval"
+  });
+  const completedRunInSessionB = createWorkflowRun({
+    id: "wf-session-b",
+    sessionId: "sess-b",
+    status: "completed"
+  });
+
+  const cachedRuns = [activeRunInSessionA, completedRunInSessionB];
+
+  // 会话 A 中存在 awaiting_approval 活跃流水线
+  assert.equal(filterWorkflowRunsBySession(cachedRuns, "sess-a").length, 1);
+  assert.equal(hasActiveWorkflowRun(cachedRuns, "sess-a"), true);
+
+  // 新建会话 C（或切换到只有已完成记录的会话 B）时，不应看到会话 A 的卡片，也不应被会话 A 的活跃态误拦截
+  assert.deepEqual(filterWorkflowRunsBySession(cachedRuns, "sess-c"), []);
+  assert.equal(hasActiveWorkflowRun(cachedRuns, "sess-c"), false);
+  assert.equal(hasActiveWorkflowRun(cachedRuns, "sess-b"), false);
+  assert.deepEqual(
+    filterWorkflowRunsBySession(cachedRuns, "sess-b").map((r) => r.id),
+    ["wf-session-b"]
+  );
+
+  // 删除最后一个会话或切换至无会话工作空间（activeSessionId 为 null）时同样完全隔离
+  assert.deepEqual(filterWorkflowRunsBySession(cachedRuns, null), []);
+  assert.equal(hasActiveWorkflowRun(cachedRuns, null), false);
+
+  // ISS-002：currentPhase 原始英文枚举稳定映射为中文进展文案
+  assert.equal(resolveWorkflowCurrentPhaseLabel("awaiting_approval"), "等待人工确认规划方案");
+  assert.equal(resolveWorkflowCurrentPhaseLabel("implementing"), "编码实现与隔离合并中");
+  assert.equal(resolveWorkflowCurrentPhaseLabel("completed"), "已完成闭环交付");
+});

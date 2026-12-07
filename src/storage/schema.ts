@@ -22,6 +22,40 @@ const schema = /* sql */ `
     seq INTEGER NOT NULL, role TEXT NOT NULL, type TEXT NOT NULL, payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL, UNIQUE(session_id, seq)
   );
+  CREATE TABLE IF NOT EXISTS session_harness_bindings (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    harness_id TEXT NOT NULL, external_session_id TEXT, last_synced_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL, PRIMARY KEY(session_id, harness_id)
+  );
+  CREATE TABLE IF NOT EXISTS git_checkpoints (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL, harness_id TEXT NOT NULL, repo_root TEXT NOT NULL, before_ref TEXT NOT NULL,
+    before_tree TEXT NOT NULL, after_ref TEXT, after_tree TEXT, files_json TEXT NOT NULL DEFAULT '[]',
+    reverted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, UNIQUE(session_id, turn_id)
+  );
+  CREATE TABLE IF NOT EXISTS agent_tasks (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    parent_turn_id TEXT NOT NULL,
+    master_harness TEXT NOT NULL,
+    worker_harness TEXT NOT NULL,
+    role TEXT NOT NULL,
+    task_prompt TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    worktree_path TEXT,
+    worktree_branch TEXT,
+    base_tree TEXT,
+    summary TEXT,
+    error_message TEXT,
+    files_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    merged_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS agent_tasks_session ON agent_tasks(session_id, created_at DESC);
   CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     session_id UNINDEXED, entry_id UNINDEXED, content, tokenize='trigram'
   );
@@ -77,6 +111,16 @@ const schema = /* sql */ `
   CREATE UNIQUE INDEX IF NOT EXISTS model_default ON model_providers(is_default) WHERE is_default = 1;
   CREATE UNIQUE INDEX IF NOT EXISTS model_utility ON model_providers(is_utility) WHERE is_utility = 1;
   CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS workflow_runs (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL, turn_id TEXT NOT NULL, mode TEXT NOT NULL, prompt TEXT NOT NULL,
+    status TEXT NOT NULL, current_phase TEXT NOT NULL, round INTEGER NOT NULL DEFAULT 0, max_rounds INTEGER NOT NULL,
+    profile_snapshot_json TEXT NOT NULL, spec_md TEXT NOT NULL DEFAULT '', tasks_md TEXT NOT NULL DEFAULT '',
+    reviews_json TEXT NOT NULL DEFAULT '[]', stages_json TEXT NOT NULL DEFAULT '[]', final_report_md TEXT NOT NULL DEFAULT '',
+    halt_reason TEXT, checkpoint_ids_json TEXT NOT NULL DEFAULT '[]', error_message TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_workflow_runs_session ON workflow_runs(session_id, created_at DESC);
 `;
 
 const plugins = [
@@ -109,6 +153,8 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'sessions', {
       permission_mode: "TEXT NOT NULL DEFAULT 'standard'",
       compacted_before_seq: 'INTEGER NOT NULL DEFAULT 0', stats_json: "TEXT NOT NULL DEFAULT '{}'",
+      active_harness: "TEXT NOT NULL DEFAULT 'creaone-native'", active_model: "TEXT NOT NULL DEFAULT ''",
+      active_provider: "TEXT NOT NULL DEFAULT ''",
     });
     addMissingColumns(db, 'skills', { description: "TEXT NOT NULL DEFAULT ''", install_path: 'TEXT', scanned_at: 'TEXT' });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });

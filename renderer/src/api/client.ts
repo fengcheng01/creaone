@@ -5,37 +5,60 @@
 
 import type {
   AbortSessionResult,
+  AbortWorkflowResult,
+  AcpHarnessPreset,
   ActBrowserInput,
   AgentRuntimeConfig,
+  AgentTaskRecord,
   ApiResponse,
+  ApproveWorkflowInput,
   BrowserSessionState,
+  CancelTaskResult,
   CheckUpdateInput,
+  CheckpointCreatedPayload,
   CompactSessionInput,
   CompactSessionResult,
+  CreateAcpHarnessInput,
   CreateMemoryInput,
   CreateSceneInput,
   CreateSessionInput,
   CreateWorkspaceInput,
+  DeleteAcpHarnessResult,
+  DiscardTaskResult,
   DiscoverModelsInput,
   DiscoverModelsResult,
   ExportArtifactResult,
   ExportExcelInput,
   ExportWordInput,
+  ExportWorkflowResult,
   ExtensionPlugin,
   ExtensionSkill,
   ExtensionsData,
   FileSnapshot,
+  GitCheckpoint,
+  HarnessId,
+  HarnessInfo,
+  HarnessSwitchedPayload,
   HealthData,
   InstallPluginZipResult,
   MagpieStatusData,
   McpServer,
   MemoryItem,
+  MergeTaskInput,
+  MergeTaskResult,
   ModelProvider,
   ObserveBrowserInput,
   OpenBrowserInput,
+  OrchestrationPreflightInput,
+  OrchestrationPreflightResult,
+  OrchestrationPreset,
+  OrchestrationProfile,
+  OrchestrationProfilePatch,
   ProjectActionEnvironmentCheck,
   ResolveApprovalInput,
   ResolveApprovalResult,
+  RevertCheckpointInput,
+  RevertCheckpointResult,
   RevertSnapshotResult,
   RuntimeConfig,
   SaveWorkspaceProjectActionsInput,
@@ -65,8 +88,17 @@ import type {
   SseTurnErrorPayload,
   SseTurnMetricsPayload,
   SseTurnStartedPayload,
+  SseWorkflowUpdatedPayload,
+  StartWorkflowInput,
+  SwitchSessionHarnessInput,
+  SwitchSessionHarnessResult,
   SyncMagpieInput,
   SyncTeamBundleInput,
+  TaskCompletedPayload,
+  TaskDiscardedPayload,
+  TaskDispatchedPayload,
+  TaskMergedPayload,
+  TaskProgressPayload,
   TeamBundleConfig,
   TeamBundleSyncResult,
   TestMcpServerResult,
@@ -74,13 +106,16 @@ import type {
   UpdateCheckResult,
   UpdateConfig,
   UpdateConfigPatch,
+  UpdateHarnessConfigInput,
   UpdateSceneInput,
   UpdateSessionInput,
   UpdateSkillStateInput,
   UpsertMcpServerInput,
   UpsertModelProviderInput,
   UpsertSkillInput,
-  Workspace
+  WorkflowRun,
+  Workspace,
+  WorktreeReadyPayload
 } from "../types/contract";
 
 const DEV_STORAGE_KEY = "creaone.devRuntimeConfig";
@@ -358,6 +393,112 @@ class CreaOneApiClient {
       {
         method: "POST",
         body: JSON.stringify({ force })
+      }
+    );
+  }
+
+  /* -------------------- M1：多 Harness 控制面与 Git Checkpoint -------------------- */
+  public listHarnesses(): Promise<HarnessInfo[]> {
+    return this.request<HarnessInfo[]>("/harnesses");
+  }
+
+  public probeHarness(id: HarnessId): Promise<HarnessInfo> {
+    return this.request<HarnessInfo>(`/harnesses/${encodeURIComponent(id)}/probe`, {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+  }
+
+  public updateHarnessConfig(id: HarnessId, input: UpdateHarnessConfigInput): Promise<HarnessInfo> {
+    return this.request<HarnessInfo>(`/harnesses/${encodeURIComponent(id)}/config`, {
+      method: "PATCH",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public listAcpPresets(): Promise<AcpHarnessPreset[]> {
+    return this.request<AcpHarnessPreset[]>("/harnesses/acp/presets");
+  }
+
+  public createAcpHarness(input: CreateAcpHarnessInput): Promise<HarnessInfo> {
+    return this.request<HarnessInfo>("/harnesses/acp", {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public deleteAcpHarness(id: HarnessId): Promise<DeleteAcpHarnessResult> {
+    return this.request<DeleteAcpHarnessResult>(`/harnesses/acp/${encodeURIComponent(id)}`, {
+      method: "DELETE"
+    });
+  }
+
+  public switchSessionHarness(
+    sessionId: string,
+    input: SwitchSessionHarnessInput
+  ): Promise<SwitchSessionHarnessResult> {
+    return this.request<SwitchSessionHarnessResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/harness`,
+      {
+        method: "POST",
+        body: JSON.stringify(input)
+      }
+    );
+  }
+
+  public listCheckpoints(sessionId: string): Promise<GitCheckpoint[]> {
+    return this.request<GitCheckpoint[]>(`/sessions/${encodeURIComponent(sessionId)}/checkpoints`);
+  }
+
+  public revertCheckpoint(
+    sessionId: string,
+    checkpointId: string,
+    input: RevertCheckpointInput = { force: false }
+  ): Promise<RevertCheckpointResult> {
+    return this.request<RevertCheckpointResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpointId)}/revert`,
+      {
+        method: "POST",
+        body: JSON.stringify(input)
+      }
+    );
+  }
+
+  /* -------------------- M2 & M3：多 Agent 派单任务与 Worktree 合并 -------------------- */
+  public listSessionTasks(sessionId: string): Promise<AgentTaskRecord[]> {
+    return this.request<AgentTaskRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/tasks`);
+  }
+
+  public cancelSessionTask(sessionId: string, taskId: string): Promise<CancelTaskResult> {
+    return this.request<CancelTaskResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/cancel`,
+      {
+        method: "POST",
+        body: JSON.stringify({})
+      }
+    );
+  }
+
+  public mergeSessionTask(
+    sessionId: string,
+    taskId: string,
+    input: MergeTaskInput = { force: false }
+  ): Promise<MergeTaskResult> {
+    return this.request<MergeTaskResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/merge`,
+      {
+        method: "POST",
+        body: JSON.stringify(input)
+      }
+    );
+  }
+
+  public discardSessionTask(sessionId: string, taskId: string): Promise<DiscardTaskResult> {
+    return this.request<DiscardTaskResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/discard`,
+      {
+        method: "POST",
+        body: JSON.stringify({})
       }
     );
   }
@@ -645,6 +786,70 @@ class CreaOneApiClient {
     });
   }
 
+  /* -------------------- 接口 13：内置多 Agent 闭环编排流水线 -------------------- */
+
+  /** 获取内置 4 套多 Agent 编排预设 */
+  public listOrchestrationPresets(): Promise<OrchestrationPreset[]> {
+    return this.request<OrchestrationPreset[]>("/orchestration/presets");
+  }
+
+  /** 获取当前全局多 Agent 编排配置 */
+  public getOrchestrationProfile(): Promise<OrchestrationProfile> {
+    return this.request<OrchestrationProfile>("/orchestration/profile");
+  }
+
+  /** 局部或全量更新全局多 Agent 编排配置 */
+  public patchOrchestrationProfile(input: OrchestrationProfilePatch): Promise<OrchestrationProfile> {
+    return this.request<OrchestrationProfile>("/orchestration/profile", {
+      method: "PATCH",
+      body: JSON.stringify(input)
+    });
+  }
+
+  /** 启动流水线前预检所涉角色引擎的可用性与认证状态 */
+  public preflightOrchestration(
+    input: OrchestrationPreflightInput = {}
+  ): Promise<OrchestrationPreflightResult> {
+    return this.request<OrchestrationPreflightResult>("/orchestration/preflight", {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  /** 在指定会话启动闭环编排流水线 */
+  public startWorkflow(sessionId: string, input: StartWorkflowInput): Promise<WorkflowRun> {
+    return this.request<WorkflowRun>(`/sessions/${encodeURIComponent(sessionId)}/workflows`, {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  /** 获取指定会话的全部闭环编排流水线记录（按创建时间倒序） */
+  public listSessionWorkflows(sessionId: string): Promise<WorkflowRun[]> {
+    return this.request<WorkflowRun[]>(`/sessions/${encodeURIComponent(sessionId)}/workflows`);
+  }
+
+  /** 对处于 awaiting_approval 状态的流水线执行审批放行、打回重规划或取消 */
+  public approveWorkflow(runId: string, input: ApproveWorkflowInput): Promise<WorkflowRun> {
+    return this.request<WorkflowRun>(`/workflows/${encodeURIComponent(runId)}/approve`, {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  /** 中止活跃流水线并清理在途子任务与临时 Worktree */
+  public abortWorkflow(runId: string): Promise<AbortWorkflowResult> {
+    return this.request<AbortWorkflowResult>(`/workflows/${encodeURIComponent(runId)}/abort`, {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+  }
+
+  /** 导出流水线规格书、各轮审测与终审报告 Markdown */
+  public exportWorkflowMarkdown(runId: string): Promise<ExportWorkflowResult> {
+    return this.request<ExportWorkflowResult>(`/workflows/${encodeURIComponent(runId)}/export`);
+  }
+
   /* -------------------- 接口 7：会话 SSE 实时事件流 -------------------- */
   public subscribeSessionStream(
     sessionId: string,
@@ -652,6 +857,8 @@ class CreaOneApiClient {
       onOpen?: () => void;
       onReconnect?: (attempt: number) => void;
       onTurnStarted?: (p: SseTurnStartedPayload) => void;
+      onHarnessSwitched?: (p: HarnessSwitchedPayload) => void;
+      onCheckpointCreated?: (p: CheckpointCreatedPayload) => void;
       onTextDelta?: (p: SseTextDeltaPayload) => void;
       onReasoningDelta?: (p: SseReasoningDeltaPayload) => void;
       onToolCall?: (p: SseToolCallPayload) => void;
@@ -671,6 +878,13 @@ class CreaOneApiClient {
       onBrowserStateUpdated?: (p: SseBrowserStateUpdatedPayload) => void;
       onBrowserHandoffRequired?: (p: SseBrowserHandoffRequiredPayload) => void;
       onBrowserHandoffResolved?: (p: SseBrowserHandoffResolvedPayload) => void;
+      onTaskDispatched?: (p: TaskDispatchedPayload) => void;
+      onTaskProgress?: (p: TaskProgressPayload) => void;
+      onTaskCompleted?: (p: TaskCompletedPayload) => void;
+      onWorktreeReady?: (p: WorktreeReadyPayload) => void;
+      onTaskMerged?: (p: TaskMergedPayload) => void;
+      onTaskDiscarded?: (p: TaskDiscardedPayload) => void;
+      onWorkflowUpdated?: (p: SseWorkflowUpdatedPayload) => void;
     }
   ): () => void {
     let closed = false;
@@ -707,6 +921,8 @@ class CreaOneApiClient {
       };
 
       bind<SseTurnStartedPayload>("turn_started", handlers.onTurnStarted);
+      bind<HarnessSwitchedPayload>("harness_switched", handlers.onHarnessSwitched);
+      bind<CheckpointCreatedPayload>("checkpoint_created", handlers.onCheckpointCreated);
       bind<SseTextDeltaPayload>("text_delta", handlers.onTextDelta);
       bind<SseReasoningDeltaPayload>("reasoning_delta", handlers.onReasoningDelta);
       bind<SseToolCallPayload>("tool_call", handlers.onToolCall);
@@ -726,6 +942,13 @@ class CreaOneApiClient {
       bind<SseBrowserStateUpdatedPayload>("browser_state_updated", handlers.onBrowserStateUpdated);
       bind<SseBrowserHandoffRequiredPayload>("browser_handoff_required", handlers.onBrowserHandoffRequired);
       bind<SseBrowserHandoffResolvedPayload>("browser_handoff_resolved", handlers.onBrowserHandoffResolved);
+      bind<TaskDispatchedPayload>("task_dispatched", handlers.onTaskDispatched);
+      bind<TaskProgressPayload>("task_progress", handlers.onTaskProgress);
+      bind<TaskCompletedPayload>("task_completed", handlers.onTaskCompleted);
+      bind<WorktreeReadyPayload>("worktree_ready", handlers.onWorktreeReady);
+      bind<TaskMergedPayload>("task_merged", handlers.onTaskMerged);
+      bind<TaskDiscardedPayload>("task_discarded", handlers.onTaskDiscarded);
+      bind<SseWorkflowUpdatedPayload>("workflow_updated", handlers.onWorkflowUpdated);
 
       es.onerror = () => {
         es.close();

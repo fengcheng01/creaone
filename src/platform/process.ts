@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
-import { realpathSync, statSync } from 'node:fs';
-import { delimiter, isAbsolute, join } from 'node:path';
-import { within } from './paths.ts';
+import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { delimiter, extname, isAbsolute, join } from 'node:path';
+import { expandHostPath, within } from './paths.ts';
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
 const HEAD_BYTES = 8 * 1024;
@@ -93,7 +93,7 @@ function runTreeCleanup(executable: string, args: string[]): Promise<boolean> {
   });
 }
 
-async function terminateTree(pid: number): Promise<void> {
+export async function terminateTree(pid: number): Promise<void> {
   if (!windows) {
     try {
       process.kill(-pid, 'SIGKILL');
@@ -197,6 +197,55 @@ export function findExecutable(name: string, excludedRoot: string, env: NodeJS.P
   throw error;
 }
 
+export function resolveCliExecutable(name: string, configuredPath = '', env: NodeJS.ProcessEnv = process.env): string | null {
+  const commandPath = expandHostPath(name);
+  const configured = expandHostPath(configuredPath) || (isAbsolute(commandPath) ? commandPath : '');
+  const path = Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? '';
+  if (!configured && /[\\/]/u.test(name)) return null;
+  const names = windows && !/\.(?:exe|cmd|bat)$/iu.test(name) ? [name + '.exe', name + '.cmd', name + '.bat'] : [name];
+  const candidates = configured ? [configured] : path.split(delimiter)
+    .map(directory => directory.replace(/^"|"$/gu, ''))
+    .filter(isAbsolute).flatMap(directory => names.map(file => join(directory, file)));
+  for (const candidate of candidates) {
+    if (!isAbsolute(candidate)) continue;
+    try {
+      const file = realpathSync.native(candidate);
+      if (windows && !/^(?:\.exe|\.cmd|\.bat)$/iu.test(extname(file))) continue;
+      if (!statSync(file).isFile()) continue;
+      accessSync(file, windows ? constants.F_OK : constants.X_OK);
+      return file;
+    } catch {
+      // 继续查找下一个可执行文件。
+    }
+  }
+  return null;
+}
+
+export function isWindowsBatch(executable: string) {
+  return windows && /\.(?:cmd|bat)$/iu.test(executable);
+}
+
+function cliCommand(executable: string, args: string[]) {
+  if (!isWindowsBatch(executable)) return { executable, args, windowsVerbatimArguments: false };
+  // 批处理 shim 会再次解析 %*，用户对话需走 stdin。拒绝会改变批处理解析的引号和变量展开。
+  const quote = (value: string) => {
+    if (/["%!\r\n\0]/u.test(value)) throw new Error('批处理入口参数包含不安全字符，请配置原生可执行文件');
+    return '"' + value.replace(/\\+$/u, suffix => suffix + suffix) + '"';
+  };
+  return {
+    executable: join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe'),
+    args: ['/d', '/v:off', '/s', '/c', '"' + [executable, ...args].map(quote).join(' ') + '"'],
+    windowsVerbatimArguments: true,
+  };
+}
+
+export function spawnCliProcess(executable: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) {
+  const command = cliCommand(executable, args);
+  return spawn(command.executable, command.args, {
+    ...options, detached: !windows, windowsHide: true, windowsVerbatimArguments: command.windowsVerbatimArguments, stdio: 'pipe',
+  });
+}
+
 export function runProcess(
   executable: string, args: string[], cwd: string, signal: AbortSignal, timeoutMs: number,
   env: NodeJS.ProcessEnv = process.env,
@@ -204,8 +253,10 @@ export function runProcess(
 ): Promise<ProcessResult> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, {
-      cwd, env, detached: !windows, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    const command = cliCommand(executable, args);
+    const child = spawn(command.executable, command.args, {
+      cwd, env, detached: !windows, windowsHide: true, windowsVerbatimArguments: command.windowsVerbatimArguments,
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];

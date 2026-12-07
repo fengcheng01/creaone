@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { OrchestratorMcpServer } from '../src/runtime/orchestrator-mcp.ts';
+
+test('编排 MCP 支持标准握手、工具调用、会话鉴权和吊销', async t => {
+  const calls = [];
+  const context = { sessionId: 'session', turnId: 'turn', depth: 0, masterHarness: 'codex' };
+  let active = true;
+  const server = await new OrchestratorMcpServer({
+    listAgents: scope => { calls.push(scope); return [{ id: 'creaone-native' }]; },
+  }, scope => active && scope.turnId === 'turn').start();
+  t.after(() => server.close());
+  const token = server.issueSessionToken(context);
+  const post = (method, params, bearer = token, id = 1) => fetch(server.url, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: method.startsWith('notifications/') ? undefined : id, method, params }),
+  });
+  assert.throws(() => server.issueSessionToken({ ...context, depth: 1 }), { code: 40301 });
+  assert.equal((await post('tools/list', {}, 'invalid')).status, 401);
+  const initialize = await post('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1' } });
+  assert.equal((await initialize.json()).result.serverInfo.name, 'creaone-orchestrator');
+  assert.equal((await post('notifications/initialized', {}, token, undefined)).status, 202);
+  const listed = await (await post('tools/list', {})).json();
+  assert.deepEqual(listed.result.tools.map(tool => tool.name), ['list_agents', 'dispatch_task', 'wait_tasks', 'get_task_output', 'cancel_task']);
+  const invalid = await (await post('tools/call', { name: 'list_agents', arguments: { extra: true } })).json();
+  assert.equal(invalid.result.isError, true);
+  const called = await (await post('tools/call', { name: 'list_agents', arguments: {} })).json();
+  assert.deepEqual(called.result.structuredContent, { result: [{ id: 'creaone-native' }] });
+  assert.equal(calls[0].sessionId, 'session');
+  active = false;
+  assert.equal((await post('tools/list', {})).status, 401);
+  active = true;
+  server.revokeSessionToken(token);
+  assert.equal((await post('tools/list', {})).status, 401);
+});

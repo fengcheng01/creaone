@@ -1,0 +1,338 @@
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import type { Options, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { runProcess, spawnCliProcess } from '../../platform/process.ts';
+import type { UpdateHarnessConfigInput } from '../../shared/contract.ts';
+import { ApiError } from '../../shared/errors.ts';
+import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
+import { stopCli } from './jsonrpc-stdio.ts';
+import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
+import { externalCapabilities, object, string, turnPrompt } from './types.ts';
+import type { HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
+
+type RunnerOptions = {
+  cwd: string; prompt: string; model?: string; resume?: string; signal: AbortSignal; includePartialMessages: true;
+  mcpServers?: HarnessTurnRequest['mcpServers'];
+  tools?: string[];
+  approve: (name: string, input: Record<string, unknown>, callId: string, signal?: AbortSignal, blockedPath?: string) => Promise<boolean>;
+};
+type Runner = (path: string, options: RunnerOptions) => AsyncIterable<unknown>;
+const resultError = () => new ApiError(50001, 'Claude Code 未成功完成请求，请检查登录态或会话配置');
+
+const readTools = ['Read', 'Glob', 'Grep', 'LS'];
+const writeTools = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
+const shellTools = ['Bash', 'PowerShell'];
+
+function permissionSettings(options: RunnerOptions, cli = false) {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-claude-'));
+  const path = join(directory, 'settings.json');
+  try {
+    writeFileSync(path, JSON.stringify({
+      permissions: { ask: options.tools ?? [...shellTools, ...writeTools, 'Agent', 'Task'] },
+    }), { mode: 0o600 });
+    if (cli && options.mcpServers && Object.keys(options.mcpServers).length) {
+      writeFileSync(join(directory, 'mcp.json'), JSON.stringify({ mcpServers: options.mcpServers }), { mode: 0o600 });
+    }
+  } catch (error) {
+    rmSync(directory, { recursive: true, force: true });
+    throw error;
+  }
+  return { path, mcp: join(directory, 'mcp.json'), close: () => rmSync(directory, { recursive: true, force: true }) };
+}
+
+export function buildClaudeSdkOptions(
+  executable: string,
+  controller: AbortController,
+  children: Set<ChildProcessWithoutNullStreams>,
+): Options {
+  return {
+    pathToClaudeCodeExecutable: executable, abortController: controller, permissionMode: 'default',
+    settingSources: ['user'], strictMcpConfig: true, includePartialMessages: true,
+    spawnClaudeCodeProcess({ command, args, cwd, env }) {
+      const child = spawnCliProcess(command, args, { cwd, env });
+      children.add(child);
+      child.stderr.resume();
+      child.stdin.on('error', () => {});
+      return child;
+    },
+  };
+}
+
+const userMessage = (prompt: string): SDKUserMessage => ({
+  type: 'user', message: { role: 'user', content: prompt }, parent_tool_use_id: null, session_id: '',
+});
+
+async function* runSdk(executable: string, options: RunnerOptions) {
+  const { query } = await import('@anthropic-ai/claude-agent-sdk/core');
+  const controller = new AbortController();
+  const abort = () => controller.abort(options.signal.reason);
+  options.signal.throwIfAborted();
+  options.signal.addEventListener('abort', abort, { once: true });
+  const settings = permissionSettings(options);
+  const children = new Set<ChildProcessWithoutNullStreams>();
+  let session: ReturnType<typeof query> | undefined;
+  try {
+    async function* input() { yield userMessage(options.prompt); }
+    session = query({ prompt: input(), options: {
+      ...buildClaudeSdkOptions(executable, controller, children), settings: settings.path, cwd: options.cwd,
+      model: options.model, resume: options.resume,
+      mcpServers: options.mcpServers, tools: options.tools,
+      ...(options.tools && { persistSession: false }),
+      canUseTool: async (name, input, context) => await options.approve(name, input, context.toolUseID, context.signal, context.blockedPath)
+        ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: '用户拒绝了该工具调用' },
+    } });
+    yield* session;
+  } finally {
+    options.signal.removeEventListener('abort', abort);
+    session?.close();
+    await Promise.allSettled([...children].map(stopCli));
+    settings.close();
+  }
+}
+
+async function* runCli(executable: string, options: RunnerOptions) {
+  options.signal.throwIfAborted();
+  const settings = permissionSettings(options, true);
+  let child: ChildProcessWithoutNullStreams | undefined;
+  let abort = () => {};
+  let stopped: Promise<void> | undefined;
+  try {
+    const args = ['-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose',
+      '--include-partial-messages', '--permission-mode', 'default', '--permission-prompt-tool', 'stdio',
+      '--setting-sources', 'user', '--strict-mcp-config', '--settings', settings.path];
+    if (options.resume) args.push('--resume', options.resume);
+    if (options.model) args.push('--model', options.model);
+    if (options.mcpServers && Object.keys(options.mcpServers).length) args.push('--mcp-config', settings.mcp);
+    if (options.tools) args.push('--tools', options.tools.join(','), '--no-session-persistence');
+    const running = child = spawnCliProcess(executable, args, { cwd: options.cwd });
+    running.stderr.resume();
+    const exited = new Promise<number | null>((resolve, reject) => {
+      running.once('error', reject);
+      running.once('close', resolve);
+    });
+    void exited.catch(() => {});
+    running.stdin.on('error', () => {});
+    abort = () => { stopped ??= stopCli(running); };
+    options.signal.addEventListener('abort', abort, { once: true });
+    const lines = createInterface({ input: running.stdout, crlfDelay: Infinity });
+    const send = (value: object) => {
+      if (!running.stdin.destroyed) running.stdin.write(JSON.stringify(value) + '\n');
+    };
+    send({ type: 'control_request', request_id: 'creaone-init', request: { subtype: 'initialize' } });
+    let sent = false;
+    for await (const line of lines) {
+      options.signal.throwIfAborted();
+      const event = object(JSON.parse(line));
+      if (event.type === 'control_response' && object(event.response).request_id === 'creaone-init') {
+        if (object(event.response).subtype !== 'success') throw resultError();
+        if (!sent) send(userMessage(options.prompt));
+        sent = true;
+      } else if (event.type === 'control_request') {
+        const request = object(event.request);
+        const input = object(request.input);
+        void Promise.resolve().then(async () => {
+          const allowed = request.subtype === 'can_use_tool' && await options.approve(
+            string(request.tool_name), input, string(request.tool_use_id) || string(event.request_id), undefined, string(request.blocked_path),
+          );
+          return allowed ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: '用户拒绝了该工具调用' };
+        }).catch(() => ({ behavior: 'deny', message: '工具审批已结束' })).then(response => {
+          send({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response } });
+        });
+      } else {
+        yield event;
+        if (event.type === 'result') return;
+      }
+    }
+    await exited;
+    options.signal.throwIfAborted();
+    throw resultError();
+  } finally {
+    options.signal.removeEventListener('abort', abort);
+    if (child) await (stopped ?? stopCli(child));
+    settings.close();
+  }
+}
+
+async function* defaultRunner(executable: string, options: RunnerOptions) {
+  let started = false;
+  try {
+    for await (const event of runSdk(executable, options)) {
+      started = true;
+      yield event;
+    }
+  } catch (error) {
+    if (started || options.signal.aborted) throw error;
+    yield* runCli(executable, options);
+  }
+}
+
+export class ClaudeCodeAdapter implements HarnessAdapter {
+  readonly id = 'claude-code';
+  readonly name = 'Claude Code';
+  readonly capabilities = { ...externalCapabilities, canInjectMcp: true };
+  private readonly runner: Runner;
+
+  constructor(runner: Runner = defaultRunner) {
+    this.runner = runner;
+  }
+
+  async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {
+    let authenticated = Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN ||
+      process.env.CLAUDE_CODE_OAUTH_TOKEN ||
+      hasCredentials(engineConfigFile('CLAUDE_CONFIG_DIR', '.claude', '.credentials.json'),
+        auth => Boolean(object(auth.claudeAiOauth).accessToken || auth.apiKey)) ||
+      hasCredentials(engineConfigFile('CLAUDE_CONFIG_DIR', '.claude', 'settings.json'), settings => {
+        const env = object(settings.env);
+        return Boolean(string(settings.apiKeyHelper).trim() || string(env.ANTHROPIC_API_KEY).trim() ||
+          string(env.ANTHROPIC_AUTH_TOKEN).trim() || string(env.CLAUDE_CODE_OAUTH_TOKEN).trim());
+      }));
+    let info = await probeCli(this, 'claude', config, authenticated, signal);
+    if (!info.executablePath || !info.available) return info;
+    const executable = info.executablePath;
+    if (!authenticated) {
+      try {
+        const result = await runProcess(executable, ['auth', 'status', '--json'], homedir(), signal, 2500);
+        authenticated = object(JSON.parse(result.stdout)).loggedIn === true;
+        if (authenticated) info = { ...info, authenticated, reason: null };
+      } catch {
+        signal.throwIfAborted();
+      }
+    }
+    const controller = new AbortController();
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+    const abort = () => controller.abort(deadline.reason);
+    deadline.addEventListener('abort', abort, { once: true });
+    const children = new Set<ChildProcessWithoutNullStreams>();
+    let session: ReturnType<typeof import('@anthropic-ai/claude-agent-sdk/core')['query']> | undefined;
+    const hold = Promise.withResolvers<void>();
+    try {
+      const { query } = await import('@anthropic-ai/claude-agent-sdk/core');
+      deadline.throwIfAborted();
+      const empty: AsyncIterable<SDKUserMessage> = { async *[Symbol.asyncIterator]() { await hold.promise; } };
+      session = query({ prompt: empty, options: { ...buildClaudeSdkOptions(executable, controller, children), cwd: homedir(), persistSession: false } });
+      const models = await session.supportedModels();
+      const defaultModel = config.defaultModel || models.find(model => model.value === 'default')?.value || '';
+      return { ...info, defaultModel, models: modelOptions(models.map(model => ({ id: model.value, label: model.displayName })), defaultModel) };
+    } catch {
+      return info;
+    } finally {
+      deadline.removeEventListener('abort', abort);
+      hold.resolve();
+      session?.close();
+      await Promise.allSettled([...children].map(stopCli));
+    }
+  }
+
+  async run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
+    if (!request.executablePath) throw new ApiError(40001, '未找到 Claude Code 可执行文件，请检查引擎设置');
+    let sessionId = '';
+    let succeeded = false;
+    let activeMessageId = '';
+    let streamedText = '';
+    let streamedReasoning = '';
+    const resetMessageState = (id = '') => {
+      activeMessageId = id;
+      streamedText = '';
+      streamedReasoning = '';
+    };
+    const calls = new Map<string, { name: string; started: number }>();
+    const worker = (request.depth ?? 0) > 0;
+    const mcpServers = worker ? undefined : request.mcpServers;
+    const tools = worker ? (request.worker?.mode === 'workspace_write' ? [...readTools, ...writeTools, ...shellTools] : readTools) : undefined;
+    const run = this.runner(request.executablePath, {
+      cwd: request.cwd, prompt: turnPrompt(request), model: request.modelId && request.modelId !== 'default' ? request.modelId : undefined,
+      signal: request.signal, resume: request.externalSessionId, includePartialMessages: true, mcpServers, tools,
+      approve: async (name, input, callId, signal, blockedPath) => {
+        if (mcpServers?.[ORCHESTRATOR_MCP_NAME] && name.startsWith('mcp__' + ORCHESTRATOR_MCP_NAME + '__')) return true;
+        if (tools && !tools.includes(name)) return false;
+        const shell = shellTools.includes(name);
+        const read = readTools.includes(name);
+        const writePath = writeTools.includes(name)
+          ? string(input.file_path) || string(input.notebook_path) : '';
+        if (worker && writeTools.includes(name) && !writePath) return false;
+        // 只读工具在工作区内默认标为 L1，终端命令交由路由/编排器的风险评估统一分级。
+        const allowed = await callbacks.approve({
+          callId, toolName: shell ? 'run_shell' : name, riskLevel: shell ? 'L3' : read ? 'L1' : 'L2',
+          commandOrPath: shell ? string(input.command) : blockedPath || writePath || string(input.file_path) || string(input.path) || name,
+          allowSession: !blockedPath, outsideWorkspace: Boolean(blockedPath), blockedPath,
+          writePaths: writePath ? [writePath] : undefined,
+        }, signal);
+        return allowed;
+      },
+    });
+    for await (const value of run) {
+      request.signal.throwIfAborted();
+      const event = object(value);
+      const externalId = string(event.session_id);
+      if (externalId && sessionId !== externalId) {
+        callbacks.bind(externalId);
+        sessionId = externalId;
+      }
+      if (event.type === 'stream_event') {
+        const stream = object(event.event);
+        if (stream.type === 'message_start') {
+          resetMessageState(string(object(stream.message).id));
+        }
+        const delta = object(stream.delta);
+        if (delta.type === 'text_delta' && string(delta.text)) {
+          const text = string(delta.text);
+          streamedText += text;
+          callbacks.emit('text_delta', { delta: text });
+        } else if (delta.type === 'thinking_delta' && string(delta.thinking)) {
+          const thinking = string(delta.thinking);
+          streamedReasoning += thinking;
+          callbacks.emit('reasoning_delta', { delta: thinking });
+        }
+      }
+      const message = object(event.message);
+      const content = message.content;
+      if ((event.type === 'assistant' || event.type === 'user') && Array.isArray(content)) {
+        if (event.type === 'assistant') {
+          const messageId = string(message.id);
+          if (messageId && activeMessageId && messageId !== activeMessageId) resetMessageState(messageId);
+          else if (messageId && !activeMessageId) activeMessageId = messageId;
+        }
+        for (const value of content) {
+          const block = object(value);
+          // 仅在流式帧未输出过该段正文或思考内容时兜底补发，避免块下标不一致导致重复输出。
+          if (event.type === 'assistant') {
+            const blockText = block.type === 'text' ? string(block.text) : '';
+            if (blockText && !streamedText.includes(blockText)) {
+              streamedText += blockText;
+              callbacks.emit('text_delta', { delta: blockText });
+            }
+            const blockThinking = block.type === 'thinking' ? string(block.thinking) : '';
+            if (blockThinking && !streamedReasoning.includes(blockThinking)) {
+              streamedReasoning += blockThinking;
+              callbacks.emit('reasoning_delta', { delta: blockThinking });
+            }
+          }
+          if (block.type === 'tool_use' && string(block.id) && !calls.has(string(block.id))) {
+            const callId = string(block.id);
+            const toolName = string(block.name);
+            calls.set(callId, { name: toolName, started: Date.now() });
+            callbacks.emit('tool_call', { callId, toolName, args: object(block.input), riskLevel: 'L2' });
+          }
+          if (block.type === 'tool_result') {
+            const callId = string(block.tool_use_id);
+            const call = calls.get(callId);
+            const ok = block.is_error !== true;
+            callbacks.emit('tool_result', { callId, toolName: call?.name ?? 'Claude Code', ok,
+              summary: ok ? '工具执行完成' : '工具执行未完成', output: block.content, durationMs: call ? Date.now() - call.started : 0 });
+          }
+        }
+        // 工具结果回传后即开启下一轮助手回复，重置已流式文本缓冲。
+        if (event.type === 'user') resetMessageState();
+      }
+      if (event.type === 'result') {
+        if (event.is_error || event.subtype !== 'success') throw resultError();
+        succeeded = true;
+      }
+    }
+    request.signal.throwIfAborted();
+    if (!succeeded) throw resultError();
+  }
+}

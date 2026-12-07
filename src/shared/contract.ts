@@ -175,6 +175,280 @@ export type WorkspaceProjectActionsResponse = z.infer<typeof workspaceProjectAct
 export type ProjectActionTestStats = z.infer<typeof projectActionTestStatsSchema>;
 export type ProjectActionResult = z.infer<typeof projectActionResultSchema>;
 
+export const NATIVE_HARNESS = 'creaone-native';
+export type HarnessId = 'creaone-native' | 'claude-code' | 'codex' | 'deepseek-harness' | 'opencode' | 'antigravity' | (string & {});
+export type HandoffMode = 'resume' | 'full_handoff' | 'delta_handoff' | 'none';
+
+export interface HarnessCapabilities {
+  canBeMaster: boolean;
+  canInjectMcp: boolean;
+  supportsResume: boolean;
+  supportsApprovals: boolean;
+  supportsStreaming: boolean;
+  supportsOfficeAndBrowser: boolean;
+}
+
+export interface HarnessModelOption {
+  id: string;
+  label: string;
+  contextWindow?: number;
+  isDefault?: boolean;
+}
+
+export interface HarnessInfo {
+  id: HarnessId;
+  name: string;
+  available: boolean;
+  authenticated: boolean;
+  version: string | null;
+  executablePath: string | null;
+  configuredPath: string;
+  defaultModel: string;
+  reason: string | null;
+  models: HarnessModelOption[];
+  capabilities: HarnessCapabilities;
+  checkedAt: string;
+  kind?: 'builtin' | 'acp';
+  command?: string;
+  args?: string[];
+  presetId?: string;
+  envKeys?: string[];
+}
+
+const acpName = z.string().trim().min(1).max(200);
+const acpCommand = z.string().trim().min(1).max(4096).regex(/^[^\0\r\n]+$/u);
+const acpArgs = z.array(z.string().max(4096).regex(/^[^\0]*$/u)).max(128);
+const acpEnv = z.record(z.string().regex(/^[a-z_][a-z0-9_]*$/iu), z.string().max(32_768).regex(/^[^\0]*$/u));
+const harnessDefaultModel = z.string().trim().max(256);
+export const acpHarnessIdSchema = z.string().regex(/^acp-[a-z0-9][a-z0-9-]{1,40}$/u);
+
+export const updateHarnessConfigSchema = z.strictObject({
+  executablePath: z.string().trim().max(4096).optional(),
+  defaultModel: harnessDefaultModel.optional(),
+  name: acpName.optional(),
+  command: acpCommand.optional(),
+  args: acpArgs.optional(),
+  env: acpEnv.optional(),
+});
+export const createAcpHarnessSchema = z.strictObject({
+  id: acpHarnessIdSchema.optional(),
+  name: acpName,
+  command: acpCommand,
+  args: acpArgs.optional(),
+  env: acpEnv.optional(),
+  defaultModel: harnessDefaultModel.optional(),
+  presetId: z.enum(['deepseek-harness', 'opencode', 'antigravity', 'gemini-cli', 'custom']).optional(),
+});
+export interface AcpHarnessPreset {
+  id: string;
+  name: string;
+  description: string;
+  command: string;
+  args: string[];
+  defaultModel: string;
+}
+export type CreateAcpHarnessInput = z.infer<typeof createAcpHarnessSchema>;
+export type DeleteAcpHarnessResult = { deleted: true; id: string };
+export const switchSessionHarnessSchema = z.strictObject({
+  harnessId: id, modelId: label.optional(), providerId: id.optional(),
+});
+export const revertCheckpointSchema = z.strictObject({
+  filePath: z.string().min(1).max(4096).optional(), force: z.boolean().optional(),
+});
+export type UpdateHarnessConfigInput = z.infer<typeof updateHarnessConfigSchema>;
+export type SwitchSessionHarnessInput = z.infer<typeof switchSessionHarnessSchema>;
+export type RevertCheckpointInput = z.infer<typeof revertCheckpointSchema>;
+export type SwitchSessionHarnessResult = { session: Session; switched: boolean; fromHarness: HarnessId; toHarness: HarnessId };
+export type RevertCheckpointResult = { reverted: true; checkpointId: string; filePath?: string; revertedFiles: string[] };
+
+export interface GitCheckpointFile {
+  filePath: string;
+  isNew: boolean;
+  isDeleted: boolean;
+  additions: number;
+  deletions: number;
+  diffText: string;
+  reverted: boolean;
+}
+
+export interface GitCheckpoint {
+  id: string;
+  sessionId: string;
+  turnId: string;
+  harnessId: HarnessId;
+  beforeTree: string;
+  afterTree: string;
+  reverted: boolean;
+  createdAt: string;
+  files: GitCheckpointFile[];
+}
+
+export type HarnessSwitchedPayload = {
+  sessionId: string; fromHarness: HarnessId; toHarness: HarnessId; modelId: string; handoffMode: HandoffMode;
+};
+export type CheckpointCreatedPayload = Turn & { checkpoint: GitCheckpoint };
+
+export const agentTaskModeSchema = z.enum(['read_only', 'workspace_write']);
+export type AgentTaskMode = z.infer<typeof agentTaskModeSchema>;
+export type AgentTaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'merged' | 'discarded';
+
+export interface AgentTaskRecord {
+  id: string;
+  sessionId: string;
+  parentTurnId: string;
+  masterHarness: HarnessId;
+  workerHarness: HarnessId;
+  role: string;
+  taskPrompt: string;
+  mode: AgentTaskMode;
+  modelId: string;
+  status: AgentTaskStatus;
+  worktreePath: string | null;
+  worktreeBranch: string | null;
+  summary: string | null;
+  errorMessage: string | null;
+  files: GitCheckpointFile[];
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  mergedAt: string | null;
+}
+
+export const mergeTaskSchema = z.strictObject({ force: z.boolean().optional() });
+export type MergeTaskInput = z.infer<typeof mergeTaskSchema>;
+export type MergeTaskResult = { merged: true; task: AgentTaskRecord; mergedFiles: string[]; checkpointId?: string };
+export type DiscardTaskResult = { discarded: true; task: AgentTaskRecord };
+export type CancelTaskResult = { cancelled: boolean; task: AgentTaskRecord };
+
+export type TaskDispatchedPayload = Turn & { task: AgentTaskRecord };
+export type TaskProgressPayload = Turn & {
+  taskId: string; workerHarness: HarnessId; role: string; status: AgentTaskStatus; message: string; toolName?: string;
+};
+export type TaskCompletedPayload = TaskDispatchedPayload;
+export type WorktreeReadyPayload = Turn & {
+  taskId: string; workerHarness: HarnessId; role: string; worktreeBranch: string;
+  filesCount: number; additions: number; deletions: number;
+};
+export type TaskMergedPayload = Omit<MergeTaskResult, 'merged'> & { sessionId: string; taskId: string };
+export type TaskDiscardedPayload = { sessionId: string; taskId: string; task: AgentTaskRecord };
+
+export const orchestrationRoleIdSchema = z.enum(['planner', 'frontend', 'backend', 'reviewer']);
+export type OrchestrationRoleId = z.infer<typeof orchestrationRoleIdSchema>;
+export const workflowRunModeSchema = z.enum(['full', 'frontend_only', 'backend_only', 'review_only']);
+export type WorkflowRunMode = z.infer<typeof workflowRunModeSchema>;
+export const activeWorkflowStatuses = ['planning', 'awaiting_approval', 'implementing', 'reviewing', 'fixing'] as const;
+export type WorkflowRunStatus = typeof activeWorkflowStatuses[number] | 'completed' | 'halted' | 'failed' | 'cancelled';
+export type WorkflowHaltReason =
+  'contract_conflict' | 'repeated_error' | 'max_rounds_exceeded' | 'merge_conflict' | 'user_rejected';
+
+const orchestrationRoleConfigSchema = z.strictObject({
+  harnessId: z.string().trim().min(1).max(128), modelId: harnessDefaultModel, extraPrompt: z.string().max(4000),
+});
+export type OrchestrationRoleConfig = z.infer<typeof orchestrationRoleConfigSchema>;
+export const orchestrationProfileSchema = z.strictObject({
+  presetId: z.string().trim().min(1).max(128),
+  roles: z.record(orchestrationRoleIdSchema, orchestrationRoleConfigSchema),
+  requirePlanApproval: z.boolean(),
+  useWorktreeForParallel: z.boolean(),
+  maxReviewRounds: z.number().int().min(1).max(5),
+  haltOnContractConflict: z.boolean(),
+  haltOnRepeatedError: z.boolean(),
+  injectIntoMasterPrompt: z.boolean(),
+});
+export type OrchestrationProfile = z.infer<typeof orchestrationProfileSchema>;
+export const orchestrationProfilePatchSchema = orchestrationProfileSchema.partial().extend({
+  roles: z.partialRecord(orchestrationRoleIdSchema, orchestrationRoleConfigSchema.partial()).optional(),
+});
+export type OrchestrationProfilePatch = z.infer<typeof orchestrationProfilePatchSchema>;
+export interface OrchestrationPreset {
+  id: string;
+  name: string;
+  description: string;
+  roles: Record<OrchestrationRoleId, { harnessId: HarnessId; modelId?: string }>;
+}
+export interface OrchestrationPreflightRole {
+  role: OrchestrationRoleId;
+  harnessId: HarnessId;
+  modelId: string;
+  available: boolean;
+  authenticated: boolean;
+  name: string;
+  reason: string | null;
+}
+export interface OrchestrationPreflightResult {
+  ok: boolean;
+  resolvedRoles: Record<OrchestrationRoleId, OrchestrationPreflightRole>;
+  missing: Array<{ role: OrchestrationRoleId; harnessId: HarnessId; name: string; reason: string }>;
+}
+
+export const orchestrationPreflightSchema = z.strictObject({
+  mode: workflowRunModeSchema.optional(),
+  roleOverrides: z.partialRecord(orchestrationRoleIdSchema,
+    orchestrationRoleConfigSchema.pick({ harnessId: true, modelId: true }).partial()).optional(),
+});
+export type OrchestrationPreflightInput = z.infer<typeof orchestrationPreflightSchema>;
+export const workflowStartSchema = orchestrationPreflightSchema.extend({
+  prompt: z.string().trim().min(1).max(24_000), fallbackUnavailableToNative: z.boolean().optional(),
+});
+export type WorkflowStartInput = z.infer<typeof workflowStartSchema>;
+export const workflowApproveSchema = z.strictObject({
+  decision: z.enum(['approve', 'revise', 'reject']), feedback: z.string().trim().max(8000).optional(),
+});
+export type WorkflowApproveInput = z.infer<typeof workflowApproveSchema>;
+
+export interface WorkflowReviewIssue {
+  id: string;
+  severity: 'blocker' | 'major' | 'minor';
+  owner: 'frontend' | 'backend' | 'contract';
+  file?: string;
+  summary: string;
+  suggestion?: string;
+}
+export interface WorkflowReviewRound {
+  round: number;
+  passed: boolean;
+  summary: string;
+  issues: WorkflowReviewIssue[];
+  rawOutput?: string;
+  finishedAt: string;
+}
+export interface WorkflowStageRecord {
+  id: string;
+  phase: 'planning' | 'implementing' | 'reviewing' | 'fixing';
+  role: OrchestrationRoleId;
+  round: number;
+  harnessId: HarnessId;
+  modelId: string;
+  taskId?: string;
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+  summary: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+export interface WorkflowRun {
+  id: string;
+  sessionId: string;
+  workspaceId: string;
+  turnId: string;
+  mode: WorkflowRunMode;
+  prompt: string;
+  status: WorkflowRunStatus;
+  currentPhase: string;
+  round: number;
+  maxRounds: number;
+  profileSnapshot: OrchestrationProfile;
+  specMd: string;
+  tasksMd: string;
+  reviews: WorkflowReviewRound[];
+  stages: WorkflowStageRecord[];
+  finalReportMd: string;
+  haltReason: WorkflowHaltReason | null;
+  checkpointIds: string[];
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export const schemas = {
   workspace: z.object({ name: label, kind, rootPath: z.string().min(1).optional() }),
   session: z.object({ workspaceId: id, scene: scene.optional(), title: label.optional(), permissionMode: permissionModeSchema.optional() }),
@@ -182,7 +456,7 @@ export const schemas = {
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
   message: z.object({
     content: content.refine(value => Boolean(value.trim())), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
-    providerId: id.optional(), modelId: label.optional(),
+    providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
     skillIds: z.array(id).max(64).optional(), attachedFiles: z.array(z.string().min(1).max(4096)).max(32).optional(),
   }),
   approval: z.object({ decision, reason: z.string().max(4096).optional() }),
@@ -287,6 +561,8 @@ export interface Session {
   stats: SessionStats;
   summaryText?: string | null;
   compactedBeforeSeq?: number;
+  activeHarness?: HarnessId;
+  activeModel?: string;
 }
 
 export interface SessionStats {
@@ -503,7 +779,16 @@ export interface UpdateCheckResult {
 }
 
 export interface StreamEvents {
-  turn_started: Turn & { scene: Scene; modelId: string };
+  workflow_updated: Turn & { run: WorkflowRun };
+  task_dispatched: TaskDispatchedPayload;
+  task_progress: TaskProgressPayload;
+  task_completed: TaskCompletedPayload;
+  worktree_ready: WorktreeReadyPayload;
+  task_merged: TaskMergedPayload;
+  task_discarded: TaskDiscardedPayload;
+  turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
+  harness_switched: HarnessSwitchedPayload;
+  checkpoint_created: CheckpointCreatedPayload;
   text_delta: Turn & { delta: string };
   reasoning_delta: Turn & { delta: string };
   tool_call: Turn & { callId: string; toolName: string; args: object; riskLevel: Risk };

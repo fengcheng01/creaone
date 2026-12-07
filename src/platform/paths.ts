@@ -120,7 +120,7 @@ export function realHostPath(target: string): string {
   }
 }
 
-export function hostPathProtection(target: string, protectedHome: string): 'runtime' | 'credential' | undefined {
+export function hostPathProtection(target: string, protectedHome: string, worktreeRoot?: string): 'runtime' | 'credential' | undefined {
   const runtime = [protectedHome, join(homedir(), '.creaone')];
   const credentials = ['.ssh', '.aws', '.kube', '.gnupg'].map(name => join(homedir(), name));
   if (process.platform === 'win32') {
@@ -133,20 +133,26 @@ export function hostPathProtection(target: string, protectedHome: string): 'runt
   };
   const real = canonical(target);
   const matches = (paths: string[]) => paths.some(path => within(path, target) || within(path, real) || within(canonical(path), real));
-  if (matches(runtime)) return 'runtime';
   if (matches(credentials)) return 'credential';
+  if (matches(runtime)) {
+    const pool = join(protectedHome, 'worktrees');
+    const inWorktree = worktreeRoot && within(pool, worktreeRoot) && within(worktreeRoot, target) &&
+      within(worktreeRoot, real) && !relative(worktreeRoot, real).split(sep).some(part => /^\.git$/iu.test(part));
+    if (!inWorktree) return 'runtime';
+  }
 }
 
 export function resolveHostPath(root: string | null, input: string, {
-  allowMissing = false, allowOutside = false, protectedHome = dataHome(), rejectLinks = false,
-}: { allowMissing?: boolean; allowOutside?: boolean; protectedHome?: string; rejectLinks?: boolean } = {}) {
+  allowMissing = false, allowOutside = false, protectedHome = dataHome(), rejectLinks = false, worktreeRoot,
+}: { allowMissing?: boolean; allowOutside?: boolean; protectedHome?: string; rejectLinks?: boolean; worktreeRoot?: string } = {}) {
   const denied = () => new ApiError(40301, '目标路径未授权或受安全护栏保护');
   if ((root === null ? !allowOutside : !root) || !input || input.includes('\0')) throw denied();
   const expanded = expandHostPath(input);
   const target = resolve(root ?? homedir(), expanded);
-  if (hostPathProtection(target, protectedHome)) throw denied();
+  if (hostPathProtection(target, protectedHome, worktreeRoot)) throw denied();
+  const workspaceHome = root && worktreeRoot && within(worktreeRoot, root) ? undefined : protectedHome;
   if (root && (!allowOutside || within(root, target))) {
-    return { target: workspacePath(root, expanded, allowMissing, protectedHome), outsideWorkspace: false };
+    return { target: workspacePath(root, expanded, allowMissing, workspaceHome), outsideWorkspace: false };
   }
   // 验证原始路径段，并检查现存目标及上级目录的真实路径。
   if ((process.platform !== 'win32' && expanded.includes('\\')) ||
@@ -161,7 +167,7 @@ export function resolveHostPath(root: string | null, input: string, {
     const home = homedir();
     const absolute = root === null && within(home, target) ? resolve(hostHomeDirectory(), relative(home, target)) : target;
     canonical = realHostPath(absolute);
-    if (hostPathProtection(canonical, protectedHome) || (rejectLinks && relative(absolute, canonical) !== '')) throw denied();
+    if (hostPathProtection(canonical, protectedHome, worktreeRoot) || (rejectLinks && relative(absolute, canonical) !== '')) throw denied();
     if (rejectLinks && fileInfo(absolute)?.isSymbolicLink()) throw denied();
     info = fileInfo(canonical);
   } catch (error) {
@@ -170,6 +176,6 @@ export function resolveHostPath(root: string | null, input: string, {
   }
   if (!info && !allowMissing) throw new ApiError(40401, '目标文件或目录不存在');
   if (info && (!info.isDirectory() && (!info.isFile() || info.nlink > 1))) throw denied();
-  if (root && within(root, canonical)) return { target: workspacePath(root, canonical, allowMissing, protectedHome), outsideWorkspace: false };
+  if (root && within(root, canonical)) return { target: workspacePath(root, canonical, allowMissing, workspaceHome), outsideWorkspace: false };
   return { target: canonical, outsideWorkspace: true };
 }

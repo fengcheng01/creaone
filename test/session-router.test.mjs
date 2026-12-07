@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createKeychain } from '../electron/keychain.ts';
+import { stream } from '../scripts/verify-smoke.mjs';
+import { startRuntime } from '../src/runtime/server.ts';
+import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+
+test('外部引擎失败和未重新绑定的中止轮次均推进交接游标', { timeout: 30000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-resume-'));
+  const seen = [];
+  const started = Promise.withResolvers();
+  const fake = {
+    id: 'codex', name: 'Codex',
+    async probe() { return { id: 'codex' }; },
+    async run(request, callbacks) {
+      seen.push({ externalId: request.externalSessionId, prefix: request.handoffPrefix });
+      if (request.input.content === '失败') {
+        callbacks.bind('saved');
+        throw new Error('测试轮次失败');
+      }
+      if (request.input.content === '中止') {
+        const stopped = Promise.withResolvers();
+        request.signal.addEventListener('abort', stopped.resolve, { once: true });
+        started.resolve();
+        await stopped.promise;
+      }
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const request = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  await request('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
+  const { data: session } = await request('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const path = '/sessions/' + session.id;
+  for (const content of ['失败', '中止', '续接']) {
+    const { data } = await request(path + '/messages', 'POST', { content, harnessId: 'codex' });
+    if (content === '中止') {
+      await started.promise;
+      assert.equal((await request(path + '/abort', 'POST', {})).data.aborted, true);
+    }
+    for (;;) {
+      const { data: events } = await request(path + '/events');
+      if (events.some(event => event.payload.turnId === data.turnId && ['turn_completed', 'turn_error'].includes(event.type))) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+  assert.deepEqual(seen, [
+    { externalId: undefined, prefix: undefined }, { externalId: 'saved', prefix: undefined }, { externalId: 'saved', prefix: undefined },
+  ]);
+});
+
+test('HTTP 切换引擎持久化会话字段和时间线，校验请求和不存在资源', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-'));
+  let runtime;
+  try {
+    runtime = await startRuntime({ host: createKeychain(), home });
+    const { baseUrl, token } = runtime.config;
+    const request = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+      method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
+    })).json();
+    const { data: session } = await request('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+    assert.equal(session.activeHarness, 'creaone-native');
+    assert.equal(session.activeModel, '');
+    const path = '/sessions/' + session.id;
+    const switched = await request(path + '/harness', 'POST', { harnessId: 'codex', modelId: 'fake-codex' });
+    assert.equal(switched.data.switched, true);
+    assert.equal(switched.data.session.activeModel, 'fake-codex');
+    const { data: events } = await request(path + '/events');
+    assert.deepEqual(events.map(event => [event.role, event.type, event.payload.handoffMode]), [
+      ['system', 'harness_switched', 'none'],
+    ]);
+    assert.equal((await request(path + '/messages', 'POST', { content: '测试', harnessId: 'missing' })).code, 40401);
+    assert.equal((await request(path + '/harness', 'POST', { harnessId: 42 })).code, 40001);
+    assert.equal((await request('/harnesses/missing/probe', 'POST', {})).code, 40401);
+    assert.deepEqual((await request(path + '/checkpoints')).data, []);
+    assert.equal((await request(path + '/checkpoints/missing/revert', 'POST', {})).code, 40401);
+  } finally {
+    await runtime?.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 30000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-turn-'));
+  const root = join(home, 'workspace');
+  mkdirSync(root);
+  const file = join(root, 'note.txt');
+  writeFileSync(file, '原文');
+  const requests = [];
+  const fake = id => ({
+    id, name: id,
+    async probe(config) { return { id, defaultModel: config.defaultModel }; },
+    async run(request, callbacks) {
+      requests.push({ id, externalSessionId: request.externalSessionId, handoffPrefix: request.handoffPrefix });
+      callbacks.bind(id + '-thread');
+      if (id === 'claude-code') {
+        const approved = await callbacks.approve({ callId: 'tool-1', toolName: 'run_shell', riskLevel: 'L3', commandOrPath: 'echo ok' });
+        assert.equal(approved, true);
+      } else {
+        const approved = await callbacks.approve({
+          callId: 'edit-1', toolName: 'apply_patch', riskLevel: 'L3', commandOrPath: file, writePaths: [file],
+        });
+        assert.equal(approved, true);
+        writeFileSync(file, '编码引擎更新');
+      }
+      callbacks.emit('text_delta', { delta: id + ' 的答复' });
+    },
+  });
+  let runtime;
+  try {
+    runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data'), externalHarnesses: [fake('claude-code'), fake('codex')] });
+    const { baseUrl, token } = runtime.config;
+    const raw = (path, method = 'GET', body) => fetch(baseUrl + path, {
+      method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+    });
+    const api = async (...args) => (await raw(...args)).json();
+    for (const id of ['claude-code', 'codex']) {
+      assert.equal((await api('/harnesses/' + id + '/config', 'PATCH', { executablePath: process.execPath, defaultModel: 'fake' })).code, 0);
+    }
+    const { data: workspace } = await api('/workspaces', 'POST', { name: '非 Git 项目', kind: 'coding', rootPath: root });
+    const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id });
+    const path = '/sessions/' + session.id;
+    const turn = async (id, content, abort = false) => {
+      const response = await raw(path + '/stream');
+      const { data } = await api(path + '/messages', 'POST', { harnessId: id, content });
+      assert.equal(data.accepted, true);
+      for await (const frame of stream(response)) {
+        if (frame.data.turnId !== data.turnId) continue;
+        if (frame.type === 'turn_started') assert.equal(frame.data.harnessId, id);
+        if (frame.type === 'approval_required') {
+          assert.equal((await api(path + '/harness', 'POST', { harnessId: 'codex' })).code, 40301);
+          if (abort) assert.equal((await api(path + '/abort', 'POST', {})).data.aborted, true);
+          else assert.equal((await api('/approvals/' + frame.data.approvalId + '/resolve', 'POST', { decision: 'allow_once' })).code, 0);
+        }
+        if (frame.type === 'turn_error') assert.fail(frame.data.message);
+        if (frame.type === 'turn_completed') return frame.data.finishReason;
+      }
+      assert.fail('缺少轮次结束事件');
+    };
+    assert.equal(await turn('claude-code', '第一问'), 'stop');
+    assert.equal(await turn('codex', '第二问'), 'stop');
+    const { data: snapshots } = await api(path + '/snapshots');
+    assert.equal(snapshots.length, 1);
+    assert.equal(snapshots[0].filePath, 'note.txt');
+    assert.equal(readFileSync(file, 'utf8'), '编码引擎更新');
+    assert.equal((await api(path + '/turns/' + snapshots[0].turnId + '/revert', 'POST', {})).data.reverted, true);
+    assert.equal(readFileSync(file, 'utf8'), '原文');
+    assert.equal(await turn('claude-code', '第三问', true), 'aborted');
+    assert.equal(requests[0].handoffPrefix, undefined);
+    assert.match(requests[1].handoffPrefix, /第一问/u);
+    assert.equal(requests[2].externalSessionId, 'claude-code-thread');
+    assert.match(requests[2].handoffPrefix, /第二问/u);
+    assert.doesNotMatch(requests[2].handoffPrefix, /第一问/u);
+    const { data: events } = await api(path + '/events');
+    assert.deepEqual(events.filter(event => event.type === 'harness_switched').map(event => event.payload.handoffMode),
+      ['none', 'full_handoff', 'delta_handoff']);
+  } finally {
+    await runtime?.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('外部引擎命令按 L1/L2/L3 与护栏分级，工作区自动模式下免除 L1/L2 确认弹窗', { timeout: 30000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-risk-'));
+  const root = join(home, 'workspace');
+  mkdirSync(root);
+  const approvals = [];
+  const fake = {
+    id: 'claude-code', name: 'Claude Code',
+    async probe(config) { return { id: 'claude-code', defaultModel: config.defaultModel }; },
+    async run(request, callbacks) {
+      callbacks.bind('claude-risk-thread');
+      // 1. 只读管道命令应判为 L1，在 standard 与 workspace 下均自动放行
+      assert.equal(await callbacks.approve({
+        callId: 'c-read', toolName: 'run_shell', riskLevel: 'L3',
+        commandOrPath: 'grep -rn "foo\\|bar" src --include=*.ts | head -30', allowSession: true,
+      }), true);
+      // 2. 常规开发命令应判为 L2，在 workspace 下自动放行，在 standard 下弹窗并支持本会话放行
+      assert.equal(await callbacks.approve({
+        callId: 'c-dev', toolName: 'run_shell', riskLevel: 'L3',
+        commandOrPath: 'npm test', allowSession: true,
+      }), true);
+      // 3. 护栏高危命令在 full 模式下仍须逐次确认且禁止本会话放行
+      if (request.input.content === '护栏校验') {
+        assert.equal(await callbacks.approve({
+          callId: 'c-guard', toolName: 'run_shell', riskLevel: 'L3',
+          commandOrPath: 'git reset --hard HEAD~1', allowSession: true,
+        }), true);
+      }
+      callbacks.emit('text_delta', { delta: 'ok' });
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data'), externalHarnesses: [fake] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const raw = (path, method = 'GET', body) => fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+  });
+  const api = async (...args) => (await raw(...args)).json();
+  await api('/harnesses/claude-code/config', 'PATCH', { executablePath: process.execPath });
+  const { data: workspace } = await api('/workspaces', 'POST', { name: '分级测试工程', kind: 'coding', rootPath: root });
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id });
+  const path = '/sessions/' + session.id;
+  const runTurn = async (permissionMode, content) => {
+    const response = await raw(path + '/stream');
+    const { data } = await api(path + '/messages', 'POST', { harnessId: 'claude-code', permissionMode, content });
+    assert.equal(data.accepted, true);
+    for await (const frame of stream(response)) {
+      if (frame.data.turnId !== data.turnId) continue;
+      if (frame.type === 'approval_required') {
+        approvals.push({ mode: permissionMode, callId: frame.data.callId, riskLevel: frame.data.riskLevel, allowSession: frame.data.allowSession });
+        await api('/approvals/' + frame.data.approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+      }
+      if (frame.type === 'turn_error') assert.fail(frame.data.message);
+      if (frame.type === 'turn_completed') return;
+    }
+  };
+  await runTurn('workspace', '工作区自动测试');
+  await runTurn('standard', '标准审批测试');
+  await runTurn('full', '护栏校验');
+  assert.deepEqual(approvals, [
+    { mode: 'standard', callId: 'c-dev', riskLevel: 'L2', allowSession: true },
+    { mode: 'full', callId: 'c-guard', riskLevel: 'L3', allowSession: false },
+  ]);
+});

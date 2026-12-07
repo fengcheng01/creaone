@@ -10,7 +10,16 @@ export type SceneType = string;
 export type RightTabType = "diff" | "table" | "review" | "browser";
 
 /** 设置中心 Tab */
-export type SettingsTabType = "plugins" | "models" | "mcp" | "memory" | "scenes" | "project-actions" | "about";
+export type SettingsTabType =
+  | "plugins"
+  | "models"
+  | "mcp"
+  | "memory"
+  | "scenes"
+  | "project-actions"
+  | "harnesses"
+  | "orchestration"
+  | "about";
 
 /** 工作场景配置对象（含内置与自定义场景） */
 export interface SceneConfig {
@@ -168,6 +177,8 @@ export interface Session {
   stats?: SessionStats;
   summaryText?: string | null;
   compactedBeforeSeq?: number;
+  activeHarness?: HarnessId;
+  activeModel?: string;
 }
 
 /** 压缩当前会话历史请求体（接口组 15） */
@@ -218,6 +229,7 @@ export interface SendMessageInput {
   permissionMode?: PermissionMode;
   providerId?: string;
   modelId?: string;
+  harnessId?: HarnessId;
   skillIds?: string[];
   attachedFiles?: string[];
 }
@@ -260,12 +272,14 @@ export interface FileSnapshot {
   createdAt: string;
 }
 
-/** 撤销快照响应（接口 9） */
+/** 撤销快照响应（接口 9 / 接口 8 兼容回滚） */
 export interface RevertSnapshotResult {
   reverted: boolean;
   snapshotId?: string;
   turnId?: string;
   revertedIds?: string[];
+  checkpointId?: string;
+  revertedFiles?: string[];
 }
 
 /** 模型供应商配置（接口 10，绝不含明文 API Key） */
@@ -600,6 +614,7 @@ export interface SseTurnStartedPayload {
   turnId: string;
   scene: SceneType;
   modelId: string;
+  harnessId?: HarnessId;
 }
 
 export interface SseTextDeltaPayload {
@@ -746,6 +761,297 @@ export interface SseSubagentCompletedPayload {
 
 /** Subagent SSE 事件联合类型 */
 export type SubagentEventPayload = SseSubagentStartedPayload | SseSubagentCompletedPayload;
+
+/* ============================================================================
+   M1 多 Harness 控制面与 Git Checkpoint 契约
+   ============================================================================ */
+
+/** Master 执行引擎 ID（支持内建及外部 CLI 扩展） */
+export type HarnessId =
+  | "creaone-native"
+  | "claude-code"
+  | "codex"
+  | "deepseek-harness"
+  | "opencode"
+  | "antigravity"
+  | (string & {});
+
+/** 引擎切换上下文交接模式 */
+export type HandoffMode = "resume" | "full_handoff" | "delta_handoff" | "none";
+
+/** 引擎能力声明矩阵 */
+export interface HarnessCapabilities {
+  canBeMaster: boolean;
+  canInjectMcp: boolean;
+  supportsResume: boolean;
+  supportsApprovals: boolean;
+  supportsStreaming: boolean;
+  supportsOfficeAndBrowser: boolean;
+}
+
+/** 引擎可用模型选项 */
+export interface HarnessModelOption {
+  id: string;
+  label: string;
+  contextWindow?: number;
+  isDefault?: boolean;
+}
+
+/** 引擎探测与配置信息 */
+export interface HarnessInfo {
+  id: HarnessId;
+  name: string;
+  /** 引擎分类（builtin：内置 / acp：自定义本地 ACP 协议引擎） */
+  kind?: "builtin" | "acp";
+  available: boolean;
+  authenticated: boolean;
+  version: string | null;
+  executablePath: string | null;
+  configuredPath: string;
+  /** ACP 启动命令（仅 kind === "acp" 时返回） */
+  command?: string;
+  /** ACP 启动参数数组（仅 kind === "acp" 时返回） */
+  args?: string[];
+  /** ACP 预设模板 ID（可选） */
+  presetId?: string;
+  /** 已配置的环境变量键名列表（仅脱敏键名，严禁回传明文值） */
+  envKeys?: string[];
+  defaultModel: string;
+  reason: string | null;
+  models: HarnessModelOption[];
+  capabilities: HarnessCapabilities;
+  checkedAt: string;
+}
+
+/** 更新引擎配置请求体（PATCH /api/v1/harnesses/:id/config） */
+export interface UpdateHarnessConfigInput {
+  executablePath?: string;
+  defaultModel?: string;
+  /** ACP 引擎显示名称（可选，仅 ACP） */
+  name?: string;
+  /** ACP 引擎启动命令（可选，仅 ACP） */
+  command?: string;
+  /** ACP 引擎启动参数（可选，仅 ACP） */
+  args?: string[];
+  /** ACP 引擎环境变量增量更新（可选，仅 ACP；空字符串表示删除该环境变量） */
+  env?: Record<string, string>;
+}
+
+/** 内置 ACP 预设模板定义（GET /api/v1/harnesses/acp/presets） */
+export interface AcpHarnessPreset {
+  id: string;
+  name: string;
+  description: string;
+  command: string;
+  args: string[];
+  defaultModel: string;
+}
+
+/** 新增自定义 ACP 引擎请求体（POST /api/v1/harnesses/acp） */
+export interface CreateAcpHarnessInput {
+  id?: string;
+  name: string;
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+  defaultModel?: string;
+  presetId?: "deepseek-harness" | "opencode" | "antigravity" | "gemini-cli" | "custom" | (string & {});
+}
+
+/** 删除自定义 ACP 引擎响应（DELETE /api/v1/harnesses/acp/:id） */
+export interface DeleteAcpHarnessResult {
+  deleted: boolean;
+  id: string;
+}
+
+/** 切换会话 Master 引擎请求体（POST /api/v1/sessions/:id/harness） */
+export interface SwitchSessionHarnessInput {
+  harnessId: HarnessId;
+  modelId?: string;
+  providerId?: string;
+}
+
+/** 切换会话 Master 引擎响应 */
+export interface SwitchSessionHarnessResult {
+  session: Session;
+  switched: boolean;
+  fromHarness: HarnessId;
+  toHarness: HarnessId;
+}
+
+/** 单文件 Git Checkpoint Diff 明细 */
+export interface GitCheckpointFile {
+  filePath: string;
+  isNew: boolean;
+  isDeleted: boolean;
+  additions: number;
+  deletions: number;
+  diffText: string;
+  reverted: boolean;
+}
+
+/** 轮次级隐藏 Git Checkpoint 记录 */
+export interface GitCheckpoint {
+  id: string;
+  sessionId: string;
+  turnId: string;
+  harnessId: HarnessId;
+  beforeTree: string;
+  afterTree: string;
+  reverted: boolean;
+  createdAt: string;
+  files: GitCheckpointFile[];
+}
+
+/** 回滚 Git Checkpoint 请求体 */
+export interface RevertCheckpointInput {
+  filePath?: string;
+  force?: boolean;
+}
+
+/** 回滚 Git Checkpoint 响应 */
+export interface RevertCheckpointResult {
+  reverted: boolean;
+  checkpointId: string;
+  filePath?: string;
+  revertedFiles: string[];
+}
+
+/** SSE：会话引擎切换事件载荷 */
+export interface HarnessSwitchedPayload {
+  sessionId: string;
+  fromHarness: HarnessId;
+  toHarness: HarnessId;
+  modelId?: string;
+  handoffMode: HandoffMode;
+}
+
+/** SSE：Git Checkpoint 创建事件载荷 */
+export interface CheckpointCreatedPayload {
+  sessionId: string;
+  turnId: string;
+  checkpoint: GitCheckpoint;
+}
+
+/* ============================================================================
+   M2 & M3：多 Agent 并发编排、任务流与 Git Worktree 隔离合并契约
+   ============================================================================ */
+
+/** 子任务执行模式 */
+export type AgentTaskMode = "read_only" | "workspace_write";
+
+/** 子任务生命周期状态 */
+export type AgentTaskStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "merged"
+  | "discarded";
+
+/** 多 Agent 派单任务记录 */
+export interface AgentTaskRecord {
+  id: string;
+  sessionId: string;
+  parentTurnId: string;
+  masterHarness: HarnessId;
+  workerHarness: HarnessId;
+  role: string;
+  taskPrompt: string;
+  mode: AgentTaskMode;
+  modelId: string;
+  status: AgentTaskStatus;
+  worktreePath: string | null;
+  worktreeBranch: string | null;
+  summary: string | null;
+  errorMessage: string | null;
+  files: GitCheckpointFile[];
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  mergedAt: string | null;
+}
+
+/** 中止运行中派单任务响应 */
+export interface CancelTaskResult {
+  cancelled: boolean;
+  task: AgentTaskRecord;
+}
+
+/** 采纳合并 Worktree 任务请求体 */
+export interface MergeTaskInput {
+  force?: boolean;
+}
+
+/** 采纳合并 Worktree 任务响应 */
+export interface MergeTaskResult {
+  merged: boolean;
+  task: AgentTaskRecord;
+  mergedFiles: string[];
+  checkpointId?: string;
+}
+
+/** 丢弃 Worktree 任务改动响应 */
+export interface DiscardTaskResult {
+  discarded: boolean;
+  task: AgentTaskRecord;
+}
+
+/** SSE：子任务已派发事件载荷 */
+export interface TaskDispatchedPayload {
+  sessionId: string;
+  turnId: string;
+  task: AgentTaskRecord;
+}
+
+/** SSE：子任务实时进度事件载荷 */
+export interface TaskProgressPayload {
+  sessionId: string;
+  turnId: string;
+  taskId: string;
+  workerHarness: HarnessId;
+  role: string;
+  status: AgentTaskStatus;
+  message: string;
+  toolName?: string;
+}
+
+/** SSE：子任务执行结束事件载荷 */
+export interface TaskCompletedPayload {
+  sessionId: string;
+  turnId: string;
+  task: AgentTaskRecord;
+}
+
+/** SSE：独立 Worktree 变更就绪事件载荷 */
+export interface WorktreeReadyPayload {
+  sessionId: string;
+  turnId: string;
+  taskId: string;
+  workerHarness: HarnessId;
+  role: string;
+  worktreeBranch: string;
+  filesCount: number;
+  additions: number;
+  deletions: number;
+}
+
+/** SSE：Worktree 改动已合并到主工作区事件载荷 */
+export interface TaskMergedPayload {
+  sessionId: string;
+  taskId: string;
+  mergedFiles: string[];
+  checkpointId?: string;
+  task: AgentTaskRecord;
+}
+
+/** SSE：Worktree 改动已丢弃并清理事件载荷 */
+export interface TaskDiscardedPayload {
+  sessionId: string;
+  taskId: string;
+  task: AgentTaskRecord;
+}
 
 /* ============================================================================
    Wave 2：双会话工作浏览器、人工接管与轻量检查更新契约
@@ -946,7 +1252,14 @@ export interface ChatEntry {
   skillNames?: string[];
   reasoning?: string;
   modelId?: string;
+  harnessId?: HarnessId;
   scene?: SceneType;
+  harnessSwitch?: {
+    fromHarness: HarnessId;
+    toHarness: HarnessId;
+    modelId?: string;
+    handoffMode: HandoffMode;
+  };
   toolCalls: ToolTraceItem[];
   subagents?: SubagentTraceItem[];
   approvals: ApprovalCardItem[];
@@ -1142,4 +1455,195 @@ export function resolveSceneMeta(
     isBuiltin: false,
     updatedAt: ""
   };
+}
+
+/* ============================================================================
+   内置多 Agent 闭环编排流水线契约
+   ============================================================================ */
+
+/** 编排流水线四大研发角色标识 */
+export type OrchestrationRoleId = "planner" | "frontend" | "backend" | "reviewer";
+
+/** 闭环流水线执行模式 */
+export type WorkflowRunMode = "full" | "frontend_only" | "backend_only" | "review_only";
+
+/** 闭环流水线运行状态 */
+export type WorkflowRunStatus =
+  | "planning"
+  | "awaiting_approval"
+  | "implementing"
+  | "reviewing"
+  | "fixing"
+  | "completed"
+  | "halted"
+  | "failed"
+  | "cancelled";
+
+/** 闭环流水线熔断或中止原因 */
+export type WorkflowHaltReason =
+  | "contract_conflict"
+  | "repeated_error"
+  | "max_rounds_exceeded"
+  | "merge_conflict"
+  | "user_rejected";
+
+/** 单个编排角色的引擎、模型与补充提示词配置 */
+export interface OrchestrationRoleConfig {
+  harnessId: HarnessId;
+  modelId: string;
+  extraPrompt: string;
+}
+
+/** 全局多 Agent 编排配置规则 */
+export interface OrchestrationProfile {
+  presetId: string;
+  roles: Record<OrchestrationRoleId, OrchestrationRoleConfig>;
+  requirePlanApproval: boolean;
+  useWorktreeForParallel: boolean;
+  maxReviewRounds: number;
+  haltOnContractConflict: boolean;
+  haltOnRepeatedError: boolean;
+  injectIntoMasterPrompt: boolean;
+}
+
+/** 局部更新全局多 Agent 编排配置请求体 */
+export interface OrchestrationProfilePatch {
+  presetId?: string;
+  roles?: Partial<Record<OrchestrationRoleId, Partial<OrchestrationRoleConfig>>>;
+  requirePlanApproval?: boolean;
+  useWorktreeForParallel?: boolean;
+  maxReviewRounds?: number;
+  haltOnContractConflict?: boolean;
+  haltOnRepeatedError?: boolean;
+  injectIntoMasterPrompt?: boolean;
+}
+
+/** 内置编排预设模板定义 */
+export interface OrchestrationPreset {
+  id: string;
+  name: string;
+  description: string;
+  roles: Record<OrchestrationRoleId, { harnessId: HarnessId; modelId?: string }>;
+}
+
+/** 单角色预检探针结果 */
+export interface OrchestrationPreflightRole {
+  role: OrchestrationRoleId;
+  harnessId: HarnessId;
+  modelId: string;
+  available: boolean;
+  authenticated: boolean;
+  name: string;
+  reason: string | null;
+}
+
+/** 启动前预检接口请求体 */
+export interface OrchestrationPreflightInput {
+  mode?: WorkflowRunMode;
+  roleOverrides?: Partial<Record<OrchestrationRoleId, { harnessId?: HarnessId; modelId?: string }>>;
+}
+
+/** 启动前预检响应结果 */
+export interface OrchestrationPreflightResult {
+  ok: boolean;
+  resolvedRoles: Record<OrchestrationRoleId, OrchestrationPreflightRole>;
+  missing: Array<{
+    role: OrchestrationRoleId;
+    harnessId: HarnessId;
+    name: string;
+    reason: string;
+  }>;
+}
+
+/** 启动闭环流水线请求体 */
+export interface StartWorkflowInput {
+  prompt: string;
+  mode?: WorkflowRunMode;
+  fallbackUnavailableToNative?: boolean;
+  roleOverrides?: Partial<Record<OrchestrationRoleId, { harnessId?: HarnessId; modelId?: string }>>;
+}
+
+/** 规划门禁审批请求体 */
+export interface ApproveWorkflowInput {
+  decision: "approve" | "revise" | "reject";
+  feedback?: string;
+}
+
+/** 中止流水线响应结果 */
+export interface AbortWorkflowResult {
+  aborted: boolean;
+  run: WorkflowRun;
+}
+
+/** 导出流水线 Markdown 响应结果 */
+export interface ExportWorkflowResult {
+  filename: string;
+  markdown: string;
+}
+
+/** 审测问题单条目 */
+export interface WorkflowReviewIssue {
+  id: string;
+  severity: "blocker" | "major" | "minor";
+  owner: "frontend" | "backend" | "contract";
+  file?: string;
+  summary: string;
+  suggestion?: string;
+}
+
+/** 单轮审测记录 */
+export interface WorkflowReviewRound {
+  round: number;
+  passed: boolean;
+  summary: string;
+  issues: WorkflowReviewIssue[];
+  rawOutput?: string;
+  finishedAt: string;
+}
+
+/** 流水线各阶段子任务执行记录 */
+export interface WorkflowStageRecord {
+  id: string;
+  phase: "planning" | "implementing" | "reviewing" | "fixing";
+  role: OrchestrationRoleId;
+  round: number;
+  harnessId: HarnessId;
+  modelId: string;
+  taskId?: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  summary: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
+/** 闭环编排流水线完整运行实例 */
+export interface WorkflowRun {
+  id: string;
+  sessionId: string;
+  workspaceId: string;
+  turnId: string;
+  mode: WorkflowRunMode;
+  prompt: string;
+  status: WorkflowRunStatus;
+  currentPhase: string;
+  round: number;
+  maxRounds: number;
+  profileSnapshot: OrchestrationProfile;
+  specMd: string;
+  tasksMd: string;
+  reviews: WorkflowReviewRound[];
+  stages: WorkflowStageRecord[];
+  finalReportMd: string;
+  haltReason: WorkflowHaltReason | null;
+  checkpointIds: string[];
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** SSE：闭环流水线状态实时更新事件载荷 */
+export interface SseWorkflowUpdatedPayload {
+  sessionId: string;
+  turnId: string;
+  run: WorkflowRun;
 }

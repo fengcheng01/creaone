@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { generateText, jsonSchema, streamText, tool } from 'ai';
+import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
 import { relative } from 'node:path';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within } from '../platform/paths.ts';
-import { emptyBodySchema, mcpUpsertSchema, projectActionInputSchema } from '../shared/contract.ts';
+import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import type {
   ArtifactPreviewPayload, CompactSessionResult, HistoryEvent, Input, ProjectActionId, ProjectActionResult,
   Publish, Risk, Session, SessionStats, Snapshot,
@@ -20,11 +20,16 @@ import { executeProjectAction, projectActionResult } from '../tools/project-acti
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { assessShellCommand, runShell, shellInput } from '../tools/shell-tool.ts';
 import type { BrowserManager } from './browser-manager.ts';
+import type { HarnessTurnCallbacks, HarnessTurnRequest } from './harnesses/types.ts';
 import { resolveDefaultMaxOutputTokens } from './models.ts';
 import type { Models } from './models.ts';
-import { PermissionGate } from './permission-gate.ts';
+import { orchestratorTools } from './orchestrator-mcp.ts';
+import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
+import { persistentPermissionGate } from './permission-gate.ts';
+import type { PermissionGate } from './permission-gate.ts';
 import { runSubagent, subagentInput } from './subagent-runner.ts';
 import { collectStepStats, estimateOutputTokens, tokenRate } from './telemetry.ts';
+import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
 
 const metricsIntervalMs = 300;
 const summaryPrefix = '[历史对话压缩摘要]：\n';
@@ -97,12 +102,24 @@ interface Turn {
   subagents: Set<Promise<unknown>>;
   subagentController: AbortController;
   projectActions: Set<Promise<unknown>>;
+  orchestration?: NativeTurnOptions['orchestration'];
+  worker?: NonNullable<HarnessTurnRequest['worker']> & { callbacks: HarnessTurnCallbacks };
 }
 
 interface ActiveTurn {
   turnId: string;
   controller: AbortController;
   task: Promise<void>;
+}
+
+export interface NativeTurnOptions {
+  turnId?: string;
+  controller?: AbortController;
+  onAccept?: () => void;
+  handoffPrefix?: string;
+  beforeTurn?: () => Promise<string | undefined>;
+  afterTurn?: () => Promise<void>;
+  orchestration?: { engine: OrchestratorEngine; context: OrchestratorContext };
 }
 
 type ToolAssessment = {
@@ -141,7 +158,7 @@ export class AgentLoop {
   readonly gate: PermissionGate;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
-    projectActionExecutor?: ProjectActionExecutor) {
+    projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate) {
     this.store = store;
     this.snapshots = snapshots;
     this.models = models;
@@ -149,13 +166,7 @@ export class AgentLoop {
     this.mcp = mcp;
     this.browser = browser;
     this.projectActionExecutor = projectActionExecutor;
-    this.gate = new PermissionGate((type, data) => {
-      if (type === 'approval_required' || type === 'approval_resolved') {
-        const turn = data as { sessionId: string };
-        this.store.append(turn.sessionId, 'system', type, data);
-      }
-      publish(type, data);
-    });
+    this.gate = gate ?? persistentPermissionGate(store, publish);
   }
 
   isActive(sessionId: string) {
@@ -166,15 +177,15 @@ export class AgentLoop {
     return this.active.get(sessionId)?.turnId;
   }
 
-  start(sessionId: string, input: Input<'message'>) {
+  start(sessionId: string, input: Input<'message'>, options: NativeTurnOptions = {}) {
     this.shutdown.signal.throwIfAborted();
     if (this.compactions.has(sessionId)) throw new ApiError(40301, '请等待当前会话压缩完成');
     if (this.active.has(sessionId)) throw new ApiError(40301, '请先结束当前轮次');
     let session = this.store.session(sessionId);
     const model = this.models.select(input.providerId, input.modelId);
     const past = this.store.events(sessionId);
-    const turnId = randomUUID();
-    const controller = new AbortController();
+    const turnId = options.turnId ?? randomUUID();
+    const controller = options.controller ?? new AbortController();
     const root = this.store.workspace(session.workspaceId).rootPath;
     const workspaceFiles = new FileTools(root, this.snapshots, sessionId, turnId,
       snapshot => this.recordSnapshot(sessionId, turnId, snapshot), true);
@@ -191,6 +202,7 @@ export class AgentLoop {
     });
     const message = { turnId, content: input.content, attachedFiles: attachmentBlocks.map(file => file.path) };
     this.store.transaction(() => {
+      options.onAccept?.();
       if ((input.scene && input.scene !== session.scene) || (input.permissionMode && input.permissionMode !== session.permissionMode)) {
         session = this.store.updateSession(sessionId, { scene: input.scene, permissionMode: input.permissionMode });
       }
@@ -201,12 +213,59 @@ export class AgentLoop {
       session, turnId, controller, executionController,
       executionSignal: AbortSignal.any([controller.signal, executionController.signal]),
       inFlightTools: new Set(), subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
+      orchestration: options.orchestration,
     };
-    const task = Promise.resolve().then(() => this.run(turn, input, model, past, root, workspaceFiles, attachmentBlocks))
+    const task = Promise.resolve().then(() => this.run(turn, input, model, past, root, workspaceFiles, attachmentBlocks, options))
       .catch(() => this.publish('turn_error', { sessionId, turnId, code: 50001, message: '无法保存轮次事件' }))
       .finally(() => this.active.delete(sessionId));
     this.active.set(sessionId, { turnId, controller, task });
     return { turnId, accepted: true as const };
+  }
+
+  waitForTurn(sessionId: string) {
+    return this.active.get(sessionId)?.task ?? Promise.resolve();
+  }
+
+  async runWorker(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
+    if (request.depth !== 1 || !request.worker) throw new ApiError(40301, '独立 Worker 的执行边界无效');
+    const { sessionId, turnId, worker, modelId } = request;
+    const session = this.store.session(sessionId);
+    const root = worker.hasWorkspace ? request.cwd : null;
+    const controller = new AbortController();
+    const executionController = new AbortController();
+    const executionSignal = AbortSignal.any([this.shutdown.signal, request.signal, executionController.signal, AbortSignal.timeout(20 * 60_000)]);
+    const turn: Turn = {
+      session, turnId, controller, executionController, executionSignal, worker: { ...worker, callbacks },
+      inFlightTools: new Set(), subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
+    };
+    executionSignal.throwIfAborted();
+    try {
+      const selection = this.models.select(undefined, modelId || undefined);
+      const model = this.models.connect(selection);
+      const { plugins, skills } = this.store.extensions();
+      const enabled = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
+      const files = enabled.has('coding-essentials') && (root || worker.mode === 'workspace_write')
+        ? new FileTools(root, this.snapshots, sessionId, turnId, snapshot => this.recordSnapshot(sessionId, turnId, snapshot),
+          worker.mode === 'workspace_write', worker.worktreeRoot) : undefined;
+      const tools = await this.tools(turn, root, model, enabled, new Set(), files);
+      const result = streamText({
+        model, tools, abortSignal: executionSignal, stopWhen: stepCountIs(this.store.agentConfig().maxModelSteps),
+        maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
+        providerOptions: selection.provider.apiType === 'openai' && tools.office_export_spreadsheet
+          ? { openai: { strictJsonSchema: false } } : undefined,
+        system: [this.systemPrompt(session, this.store.workspace(session.workspaceId).rootPath, skills, enabled, [], request.depth), request.systemAppend]
+          .filter(Boolean).join('\n\n'),
+        prompt: request.input.content,
+      });
+      for await (const part of result.fullStream) {
+        if (part.type === 'error') throw part.error;
+        if (part.type === 'text-delta') callbacks.emit('text_delta', { delta: part.text });
+      }
+      executionSignal.throwIfAborted();
+    } finally {
+      executionController.abort();
+      await Promise.allSettled(turn.inFlightTools);
+    }
   }
 
   async compactSession(sessionId: string, input: Input<'compact'> = {}): Promise<CompactSessionResult> {
@@ -282,6 +341,7 @@ export class AgentLoop {
     turn: Turn, input: Input<'message'>, selection: ReturnType<Models['select']>,
     past: ReturnType<Store['events']>, root: string | null, files: FileTools,
     attachments: { path: string; content: string }[],
+    options: NativeTurnOptions,
   ) {
     const { session, turnId, controller, executionSignal: signal } = turn;
     const sessionId = session.id;
@@ -289,10 +349,18 @@ export class AgentLoop {
     let text = '';
     let reasoning = '';
     let stats = { ...session.stats, contextWindow: this.models.contextWindow(selection) };
+    let finalized = false;
+    const afterTurn = async () => {
+      if (finalized) return;
+      finalized = true;
+      await options.afterTurn?.();
+    };
     try {
-      const started = { ...scope, scene: session.scene, modelId: selection.id };
+      const started = { ...scope, scene: session.scene, modelId: selection.id, harnessId: NATIVE_HARNESS };
       this.store.append(sessionId, 'system', 'turn_started', started);
       this.publish('turn_started', started);
+      const handoffPrefix = options.beforeTurn ? await options.beforeTurn() : options.handoffPrefix;
+      signal.throwIfAborted();
       let cursor = session.compactedBeforeSeq ?? 0;
       let summary = cursor > 0 ? session.summaryText : null;
       const history = uncompressedMessages(past, cursor);
@@ -316,12 +384,14 @@ export class AgentLoop {
       const tools = await this.tools(turn, root, model, enabledPlugins, executedCallIds,
         enabledPlugins.has('coding-essentials') ? files : undefined);
       const needsLooseSchema = selection.provider.apiType === 'openai' && Object.keys(tools).some(name =>
-        name.startsWith('mcp__') || name === 'mcp_upsert' || name === 'emit_table_preview' || name === 'office_export_spreadsheet');
+        name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
+        name === 'emit_table_preview' || name === 'office_export_spreadsheet');
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? []) +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
       if (summary) messages.push({ role: 'user', content: summaryPrefix + summary });
       for (const { role, content } of uncompressedMessages(past, summary ? cursor : 0)) messages.push({ role, content });
+      if (handoffPrefix) messages.push({ role: 'user', content: handoffPrefix });
       const prompt = input.content + (attachments.length ? '\n\n附加文件内容：\n' + JSON.stringify(attachments) : '');
       messages.push({ role: 'user', content: prompt });
       let retries = 0;
@@ -494,6 +564,8 @@ export class AgentLoop {
         if (!stepText.trim()) emitText('已达到本轮步数上限，模型未返回阶段汇总。可继续执行剩余步骤。', !stepText);
       }
       stats = { ...stats, rounds: stats.rounds + 1 };
+      await afterTurn();
+      signal.throwIfAborted();
       this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached);
       if (!past.some(event => event.type === 'turn_completed' && event.payload.finishReason === 'stop')) {
         this.launchTitle(sessionId, input.content, text, selection);
@@ -502,7 +574,14 @@ export class AgentLoop {
       turn.executionController.abort();
       turn.subagentController.abort();
       await Promise.allSettled([...turn.inFlightTools, ...turn.subagents, ...turn.projectActions]);
-      if (controller.signal.aborted) {
+      let checkpointFailed = false;
+      try {
+        await afterTurn();
+      } catch (checkpointError) {
+        error = checkpointError;
+        checkpointFailed = true;
+      }
+      if (controller.signal.aborted && !checkpointFailed) {
         this.finish(turn, text, reasoning, 'aborted', stats);
       } else {
         const { code, message } = apiError(error);
@@ -538,7 +617,7 @@ export class AgentLoop {
   }
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
-    enabledPlugins: Set<string>, skillIds: string[]) {
+    enabledPlugins: Set<string>, skillIds: string[], depth = 0) {
     let memories = this.contextMemories.get(session.id);
     if (memories === undefined) {
       memories = this.store.memories(session.workspaceId).map(memory => memory.title + '\n' + memory.content).join('\n\n').slice(0, 48_000);
@@ -558,18 +637,20 @@ export class AgentLoop {
       '你是 CreaOne 工作台助手。遵守工作空间权限和用户的审批决定。',
       codingNote,
       !root ? '严禁调用 browser_open 探测 localhost 或本机端口来尝试读取本地文件。' : '',
-      this.mcp ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
+      this.mcp && depth === 0 ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
       memories ? '会话记忆：\n' + memories : '',
       skillText ? '已启用的技能：\n' + skillText : '',
+      depth === 0 && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n');
   }
 
   private async tools(turn: Turn, root: string | null, model: ReturnType<Models['connect']>, enabledPlugins: Set<string>,
     executedCallIds: Set<string>, files?: FileTools) {
-    const { session, turnId, executionSignal: signal } = turn;
+    const { session, turnId, executionSignal: signal, worker } = turn;
     const shellRoot = root ?? hostHomeDirectory();
+    const worktreeRoot = worker?.worktreeRoot;
     const trackTool = <T>(callId: string, execute: () => Promise<T>, projectAction = false) => {
       signal.throwIfAborted();
       executedCallIds.add(callId);
@@ -612,8 +693,11 @@ export class AgentLoop {
             assessment = assess(input);
           } finally {
             const call = { ...common, args: redact ? redact(input) : input, riskLevel: assessment?.riskLevel ?? 'L3' as const };
-            this.store.append(session.id, 'tool', 'tool_call', call);
-            this.publish('tool_call', call);
+            if (worker) worker.callbacks.emit('tool_call', call);
+            else {
+              this.store.append(session.id, 'tool', 'tool_call', call);
+              this.publish('tool_call', call);
+            }
           }
           const { guardrail, ...request } = assessment;
           if (guardrail === 'hard_deny') throw new ApiError(40301, request.guardrailReason ?? '操作触及绝对红线');
@@ -623,8 +707,12 @@ export class AgentLoop {
               throw new ApiError(40301, '个人空间未启用「编码基础」插件，禁止通过浏览器探测本机端口');
             }
           }
-          if (!await this.gate.wait({ ...common, ...request, guardrail, workspaceId: session.workspaceId, permissionMode,
-            kind: remoteMcp ? 'mcp' : undefined, mcpServerId: remoteMcp ? mcpServerId : undefined }, signal)) {
+          const worktreeTool = worktreeRoot && (Object.hasOwn(fsInputs, name) || name === 'run_shell' || name.startsWith('office_'));
+          const requireApproval = worktreeTool && (guardrail === 'force_confirm' || request.outsideWorkspace || request.riskLevel === 'L3');
+          if ((!worktreeTool || requireApproval) && !await this.gate.wait({ ...common, ...request,
+            guardrail: requireApproval ? 'force_confirm' : guardrail, allowSession: requireApproval ? false : request.allowSession,
+            workspaceId: session.workspaceId, permissionMode, kind: remoteMcp ? 'mcp' : undefined,
+            mcpServerId: remoteMcp ? mcpServerId : undefined }, signal)) {
             throw new ApiError(40301, '用户拒绝了该操作，或审批已超时');
           }
           signal.throwIfAborted();
@@ -652,8 +740,11 @@ export class AgentLoop {
         }
         const failure = code === undefined ? {} : { code };
         const result = { ...common, ok, summary, output, ...failure, durationMs: Date.now() - started };
-        this.store.append(session.id, 'tool', 'tool_result', result);
-        this.publish('tool_result', result);
+        if (worker) worker.callbacks.emit('tool_result', result);
+        else {
+          this.store.append(session.id, 'tool', 'tool_result', result);
+          this.publish('tool_result', result);
+        }
         return { ok, summary, output, ...failure };
       }),
     });
@@ -681,14 +772,14 @@ export class AgentLoop {
       patch_file: define('patch_file', '将单文件 Unified Diff 应用到目标文件并保存快照', fsInputs.patch_file, input => files.patch(input), fileRisk('L2')),
       write_file: define('write_file', '写入完整 UTF-8 文件并保存快照，上级目录须存在', fsInputs.write_file, input => files.write(input), fileRisk('L2', true)),
       run_shell: define('run_shell', '在项目目录或个人空间的用户主目录执行 PowerShell 或 Unix Shell 命令，按 L1／L2／L3 分级', shellInput,
-        input => runShell(input, shellRoot, this.snapshots.home, files, signal),
+        input => runShell(input, shellRoot, this.snapshots.home, files, signal, worktreeRoot, worker?.repoRoot),
         input => {
-          const assessment = assessShellCommand(input.command, shellRoot, this.snapshots.home);
+          const assessment = assessShellCommand(input.command, shellRoot, this.snapshots.home, worktreeRoot);
           const outsideWorkspace = assessment.outsideWorkspace || (!root && assessment.guardrail !== 'hard_deny');
           return { ...assessment, outsideWorkspace, commandOrPath: input.command };
         }),
     } : {};
-    if (root && files && session.workspaceKind === 'coding' && enabledPlugins.has('coding-essentials') &&
+    if (!worker && root && files && session.workspaceKind === 'coding' && enabledPlugins.has('coding-essentials') &&
         this.store.getWorkspaceProjectActions(session.workspaceId).updatedAt) {
       tools.run_project_action = tool({
         description: '运行本机配置中的 Maven 编译或指定测试类验证预设。已信任项目的每次执行均须获得用户批准。',
@@ -699,7 +790,8 @@ export class AgentLoop {
     }
     const scope = { sessionId: session.id, turnId };
     if (this.browser && enabledPlugins.has('work-browser')) Object.assign(tools, browserTools(define, this.browser, { ...scope, signal }));
-    const exportContext = { ...scope, signal, snapshots: this.snapshots, onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(session.id, turnId, snapshot) };
+    const exportContext = { ...scope, signal, worktreeRoot, snapshots: this.snapshots,
+      onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(session.id, turnId, snapshot) };
     const officeEnabled = enabledPlugins.has('office-suite');
     const emit = (event: ArtifactPreviewPayload) => {
       this.store.append(session.id, 'tool', 'artifact_preview', event);
@@ -711,9 +803,9 @@ export class AgentLoop {
         input => emit({ ...scope, kind: 'table', payload: { ...input, kind: 'table' } }), readOnlyRisk);
       if (root) {
         tools.office_read_spreadsheet = define('office_read_spreadsheet', '读取 Excel 或 CSV，返回工作表、行样本和数值汇总',
-          officeInputs.office_read_spreadsheet, input => readSpreadsheet(root, this.snapshots.home, input), pathRisk('L1'));
+          officeInputs.office_read_spreadsheet, input => readSpreadsheet(root, this.snapshots.home, input, worktreeRoot), pathRisk('L1'));
         tools.office_read_document = define('office_read_document', '读取 Word 或 PDF 文本，PDF 按页返回',
-          officeInputs.office_read_document, input => readDocument(root, this.snapshots.home, input, signal), pathRisk('L1'));
+          officeInputs.office_read_document, input => readDocument(root, this.snapshots.home, input, signal, worktreeRoot), pathRisk('L1'));
         tools.office_export_spreadsheet = define('office_export_spreadsheet', '导出带格式的 Excel 工作簿，并对文件创建快照',
           officeInputs.office_export_spreadsheet, input => exportSpreadsheet(root, input, exportContext), pathRisk('L2'));
         tools.office_export_word = define('office_export_word', '导出带标题、正文和表格的 Word 文档，并对文件创建快照',
@@ -724,7 +816,7 @@ export class AgentLoop {
       tools.emit_review_checklist = define('emit_review_checklist', '将按高危、中危、边界与测试分组的清单发送到右侧预览',
         officeInputs.emit_review_checklist, input => emit({ ...scope, kind: 'review', payload: { ...input, kind: 'review' } }), readOnlyRisk);
     }
-    tools.spawn_subagent = define('spawn_subagent', '并行委派独立的只读调研或复核任务', subagentInput, async input => {
+    if (!worker) tools.spawn_subagent = define('spawn_subagent', '并行委派独立的只读调研或复核任务', subagentInput, async input => {
       const task = runSubagent(model, input, {
         ...scope, root, protectedHome: this.snapshots.home, files: root ? files?.forWorkspace() : undefined, officeEnabled,
         signal: AbortSignal.any([signal, turn.subagentController.signal]),
@@ -744,7 +836,20 @@ export class AgentLoop {
         turn.subagents.delete(task);
       }
     }, readOnlyRisk);
-    const mcp = this.mcp;
+    if (!worker && turn.orchestration?.context.depth === 0) {
+      const { engine, context } = turn.orchestration;
+      const actions = orchestratorTools(engine, { ...context, signal });
+      const { list_agents, dispatch_task, wait_tasks, get_task_output, cancel_task } = actions;
+      tools.orchestrator_list_agents = define('orchestrator_list_agents', list_agents.description, list_agents.schema, list_agents.run, readOnlyRisk);
+      tools.orchestrator_dispatch_task = define('orchestrator_dispatch_task', dispatch_task.description, dispatch_task.schema, dispatch_task.run, readOnlyRisk);
+      tools.orchestrator_wait_tasks = define('orchestrator_wait_tasks', wait_tasks.description, wait_tasks.schema, wait_tasks.run, readOnlyRisk);
+      tools.orchestrator_get_task_output = define('orchestrator_get_task_output', get_task_output.description, get_task_output.schema, get_task_output.run, readOnlyRisk);
+      tools.orchestrator_cancel_task = define('orchestrator_cancel_task', cancel_task.description, cancel_task.schema, cancel_task.run, readOnlyRisk);
+    }
+    if (worker?.mode === 'read_only') {
+      for (const name of ['patch_file', 'write_file', 'run_shell', 'office_export_spreadsheet', 'office_export_word', 'browser_act']) delete tools[name];
+    }
+    const mcp = worker ? undefined : this.mcp;
     if (mcp) {
       tools.mcp_list = define('mcp_list', '查看 CreaOne 当前已配置的 MCP 服务列表与脱敏元信息', emptyBodySchema,
         () => ({ servers: mcp.listPublicServers() }), () => ({ riskLevel: 'L1', commandOrPath: 'MCP 服务列表' }));

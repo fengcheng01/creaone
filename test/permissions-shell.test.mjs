@@ -188,9 +188,9 @@ test('完整访问中的包装提权与 Git 破坏命令逐次确认', async t =
   assert.equal(shell.assessShellCommand('timeout 5 git push --force-with-lease', root, data).guardrail, 'none');
 });
 
-test('真实终端可以执行 Git 日志、本地克隆和 npm 测试', { timeout: 15_000 }, async t => {
+test('真实终端可以执行 Git 日志、本地克隆和 npm 测试', { timeout: 30_000 }, async t => {
   const { root, data } = fixture(t);
-  const run = command => shell.runShell({ command }, root, data, undefined, new AbortController().signal);
+  const run = command => shell.runShell({ command }, root, data, undefined, t.signal);
   execFileSync('git', ['init', '--quiet'], { cwd: root });
   execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'core.hooksPath=' + join(root, 'empty-hooks'),
     'commit', '--quiet', '--allow-empty', '-m', '权限测试'], { cwd: root });

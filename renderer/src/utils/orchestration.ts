@@ -1,0 +1,691 @@
+/**
+ * 内置多 Agent 闭环编排流水线纯逻辑工具
+ * 包含内置 4 套预设兜底、角色与状态文案映射、配置校验、进度条投影及斜杠命令解析
+ * 无 React / DOM 强依赖，供前端组件、Store 与 Node 单元测试共用
+ */
+
+import type {
+  HarnessId,
+  OrchestrationPreset,
+  OrchestrationProfile,
+  OrchestrationRoleConfig,
+  OrchestrationRoleId,
+  WorkflowHaltReason,
+  WorkflowReviewIssue,
+  WorkflowRun,
+  WorkflowRunMode,
+  WorkflowRunStatus,
+  WorkflowStageRecord
+} from "../types/contract.ts";
+
+/** 四大编排角色固定顺序 */
+export const ORCHESTRATION_ROLE_ORDER: OrchestrationRoleId[] = [
+  "planner",
+  "frontend",
+  "backend",
+  "reviewer"
+];
+
+/** 四大编排角色中文元数据 */
+export const ORCHESTRATION_ROLE_META: Record<
+  OrchestrationRoleId,
+  {
+    id: OrchestrationRoleId;
+    label: string;
+    shortLabel: string;
+    icon: string;
+    description: string;
+    constraintTag: string;
+  }
+> = {
+  planner: {
+    id: "planner",
+    label: "规划与架构",
+    shortLabel: "规划",
+    icon: "🧭",
+    description: "只读分析需求并输出架构规格书（Spec）与任务拆解（Tasks）",
+    constraintTag: "强制只读"
+  },
+  frontend: {
+    id: "frontend",
+    label: "前端实现",
+    shortLabel: "前端",
+    icon: "🎨",
+    description: "负责 UI 组件、交互状态、样式适配与前端构建/类型验证",
+    constraintTag: "独立 Worktree / 读写"
+  },
+  backend: {
+    id: "backend",
+    label: "后端实现",
+    shortLabel: "后端",
+    icon: "⚙️",
+    description: "负责数据模型、业务逻辑、接口路由与服务端测试验证",
+    constraintTag: "独立 Worktree / 读写"
+  },
+  reviewer: {
+    id: "reviewer",
+    label: "只读审测",
+    shortLabel: "审测",
+    icon: "🔍",
+    description: "只读核验规格落实、代码缺陷与测试结果，输出结构化问题单",
+    constraintTag: "强制只读"
+  }
+};
+
+/** 流水线执行模式元数据 */
+export const WORKFLOW_MODE_OPTIONS: Array<{
+  id: WorkflowRunMode;
+  label: string;
+  shortLabel: string;
+  description: string;
+  involvedRoles: OrchestrationRoleId[];
+}> = [
+  {
+    id: "full",
+    label: "全栈闭环",
+    shortLabel: "全栈",
+    description: "规划 -> 人工门禁 -> 前后端并行 Worktree 实现与合并 -> 只读审测与返工",
+    involvedRoles: ["planner", "frontend", "backend", "reviewer"]
+  },
+  {
+    id: "frontend_only",
+    label: "仅前端",
+    shortLabel: "仅前端",
+    description: "规划 -> 人工门禁 -> 前端实现 -> 只读审测与返工",
+    involvedRoles: ["planner", "frontend", "reviewer"]
+  },
+  {
+    id: "backend_only",
+    label: "仅后端",
+    shortLabel: "仅后端",
+    description: "规划 -> 人工门禁 -> 后端实现 -> 只读审测与返工",
+    involvedRoles: ["planner", "backend", "reviewer"]
+  },
+  {
+    id: "review_only",
+    label: "仅审测修复",
+    shortLabel: "仅审测",
+    description: "跳过规划，直接由审测引擎检查并按责任端定向返工修复",
+    involvedRoles: ["reviewer", "frontend", "backend"]
+  }
+];
+
+/** 内置 4 套多 Agent 编排预设模板（与后端契约严格一致） */
+export const DEFAULT_ORCHESTRATION_PRESETS: OrchestrationPreset[] = [
+  {
+    id: "all-star",
+    name: "全明星多引擎",
+    description: "Antigravity 规划与前端 + Codex 后端 + Claude Code 只读审测（默认推荐）",
+    roles: {
+      planner: { harnessId: "antigravity" },
+      frontend: { harnessId: "antigravity" },
+      backend: { harnessId: "codex" },
+      reviewer: { harnessId: "claude-code" }
+    }
+  },
+  {
+    id: "claude-codex",
+    name: "Claude + Codex 双核",
+    description: "Claude Code 承担规划、前端与只读审测，Codex 专注后端实现",
+    roles: {
+      planner: { harnessId: "claude-code" },
+      frontend: { harnessId: "claude-code" },
+      backend: { harnessId: "codex" },
+      reviewer: { harnessId: "claude-code" }
+    }
+  },
+  {
+    id: "deepseek-opencode",
+    name: "DeepSeek + OpenCode 轻快",
+    description: "DeepSeek Harness 负责规划、后端与审测，OpenCode 负责前端实现",
+    roles: {
+      planner: { harnessId: "deepseek-harness" },
+      frontend: { harnessId: "opencode" },
+      backend: { harnessId: "deepseek-harness" },
+      reviewer: { harnessId: "deepseek-harness" }
+    }
+  },
+  {
+    id: "creaone-native-only",
+    name: "CreaOne 全内置零依赖",
+    description: "四角色全部使用 CreaOne 内置引擎，无需安装外部 CLI 即可跑通闭环",
+    roles: {
+      planner: { harnessId: "creaone-native" },
+      frontend: { harnessId: "creaone-native" },
+      backend: { harnessId: "creaone-native" },
+      reviewer: { harnessId: "creaone-native" }
+    }
+  }
+];
+
+/** 默认全局编排配置（对应 all-star 预设） */
+export const DEFAULT_ORCHESTRATION_PROFILE: OrchestrationProfile = {
+  presetId: "all-star",
+  roles: {
+    planner: { harnessId: "antigravity", modelId: "", extraPrompt: "" },
+    frontend: { harnessId: "antigravity", modelId: "", extraPrompt: "" },
+    backend: { harnessId: "codex", modelId: "", extraPrompt: "" },
+    reviewer: { harnessId: "claude-code", modelId: "", extraPrompt: "" }
+  },
+  requirePlanApproval: true,
+  useWorktreeForParallel: true,
+  maxReviewRounds: 3,
+  haltOnContractConflict: true,
+  haltOnRepeatedError: true,
+  injectIntoMasterPrompt: true
+};
+
+/** 活跃态状态集合 */
+const ACTIVE_WORKFLOW_STATUSES = new Set<WorkflowRunStatus>([
+  "planning",
+  "awaiting_approval",
+  "implementing",
+  "reviewing",
+  "fixing"
+]);
+
+/** 解析 ISO 时间戳毫秒值 */
+function parseTimeMs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const ts = Date.parse(iso);
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
+/** 限制最大审测轮次在 1..5 范围内 */
+export function clampMaxReviewRounds(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return DEFAULT_ORCHESTRATION_PROFILE.maxReviewRounds;
+  }
+  return Math.max(1, Math.min(5, Math.round(value)));
+}
+
+/** 深拷贝编排配置对象 */
+export function cloneOrchestrationProfile(profile: OrchestrationProfile): OrchestrationProfile {
+  return {
+    presetId: profile.presetId,
+    roles: {
+      planner: { ...profile.roles.planner },
+      frontend: { ...profile.roles.frontend },
+      backend: { ...profile.roles.backend },
+      reviewer: { ...profile.roles.reviewer }
+    },
+    requirePlanApproval: Boolean(profile.requirePlanApproval),
+    useWorktreeForParallel: Boolean(profile.useWorktreeForParallel),
+    maxReviewRounds: clampMaxReviewRounds(profile.maxReviewRounds),
+    haltOnContractConflict: Boolean(profile.haltOnContractConflict),
+    haltOnRepeatedError: Boolean(profile.haltOnRepeatedError),
+    injectIntoMasterPrompt: Boolean(profile.injectIntoMasterPrompt)
+  };
+}
+
+/** 规范化补全编排配置（缺失字段按默认值兜底） */
+export function normalizeOrchestrationProfile(
+  raw?: Partial<OrchestrationProfile> | null
+): OrchestrationProfile {
+  const base = cloneOrchestrationProfile(DEFAULT_ORCHESTRATION_PROFILE);
+  if (!raw) return base;
+
+  const roles = { ...base.roles };
+  for (const role of ORCHESTRATION_ROLE_ORDER) {
+    const incoming = raw.roles?.[role];
+    if (incoming) {
+      roles[role] = {
+        harnessId:
+          typeof incoming.harnessId === "string" && incoming.harnessId.trim()
+            ? (incoming.harnessId.trim() as HarnessId)
+            : base.roles[role].harnessId,
+        modelId: typeof incoming.modelId === "string" ? incoming.modelId : base.roles[role].modelId,
+        extraPrompt:
+          typeof incoming.extraPrompt === "string"
+            ? incoming.extraPrompt
+            : base.roles[role].extraPrompt
+      };
+    }
+  }
+
+  return {
+    presetId:
+      typeof raw.presetId === "string" && raw.presetId.trim()
+        ? raw.presetId.trim()
+        : base.presetId,
+    roles,
+    requirePlanApproval:
+      typeof raw.requirePlanApproval === "boolean"
+        ? raw.requirePlanApproval
+        : base.requirePlanApproval,
+    useWorktreeForParallel:
+      typeof raw.useWorktreeForParallel === "boolean"
+        ? raw.useWorktreeForParallel
+        : base.useWorktreeForParallel,
+    maxReviewRounds: clampMaxReviewRounds(raw.maxReviewRounds),
+    haltOnContractConflict:
+      typeof raw.haltOnContractConflict === "boolean"
+        ? raw.haltOnContractConflict
+        : base.haltOnContractConflict,
+    haltOnRepeatedError:
+      typeof raw.haltOnRepeatedError === "boolean"
+        ? raw.haltOnRepeatedError
+        : base.haltOnRepeatedError,
+    injectIntoMasterPrompt:
+      typeof raw.injectIntoMasterPrompt === "boolean"
+        ? raw.injectIntoMasterPrompt
+        : base.injectIntoMasterPrompt
+  };
+}
+
+/** 校验编排配置是否合法 */
+export function validateOrchestrationProfile(profile: OrchestrationProfile): {
+  valid: boolean;
+  errors: string[];
+} {
+  const errors: string[] = [];
+
+  if (
+    !Number.isInteger(profile.maxReviewRounds) ||
+    profile.maxReviewRounds < 1 ||
+    profile.maxReviewRounds > 5
+  ) {
+    errors.push("最大审测返工轮次必须为 1 到 5 之间的整数");
+  }
+
+  for (const role of ORCHESTRATION_ROLE_ORDER) {
+    const cfg: OrchestrationRoleConfig | undefined = profile.roles[role];
+    if (!cfg || typeof cfg.harnessId !== "string" || !cfg.harnessId.trim()) {
+      errors.push(`角色「${ORCHESTRATION_ROLE_META[role].label}」必须指定执行引擎`);
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors
+  };
+}
+
+/** 判定当前编排配置匹配哪一套预设模板，未完整匹配任何预设时返回 "custom" */
+export function resolveMatchingPresetId(
+  profile: OrchestrationProfile,
+  presets: readonly OrchestrationPreset[] = DEFAULT_ORCHESTRATION_PRESETS
+): string {
+  for (const preset of presets) {
+    const matched = ORCHESTRATION_ROLE_ORDER.every((role) => {
+      const current = profile.roles[role];
+      const expected = preset.roles[role];
+      if (!current || !expected) return false;
+      if (current.harnessId !== expected.harnessId) return false;
+      if (expected.modelId && current.modelId.trim() !== expected.modelId.trim()) {
+        return false;
+      }
+      return true;
+    });
+    if (matched) return preset.id;
+  }
+  return "custom";
+}
+
+/** 将指定预设的四角色配置一键填充到编排配置中 */
+export function applyOrchestrationPreset(
+  profile: OrchestrationProfile,
+  preset: OrchestrationPreset
+): OrchestrationProfile {
+  const next = cloneOrchestrationProfile(profile);
+  next.presetId = preset.id;
+  for (const role of ORCHESTRATION_ROLE_ORDER) {
+    const presetRole = preset.roles[role];
+    if (presetRole) {
+      next.roles[role] = {
+        ...next.roles[role],
+        harnessId: presetRole.harnessId,
+        modelId: presetRole.modelId ?? ""
+      };
+    }
+  }
+  return next;
+}
+
+/** 获取指定流水线执行模式涉及的角色列表 */
+export function resolveModeRequiredRoles(mode: WorkflowRunMode): OrchestrationRoleId[] {
+  const found = WORKFLOW_MODE_OPTIONS.find((item) => item.id === mode);
+  return found ? [...found.involvedRoles] : [...ORCHESTRATION_ROLE_ORDER];
+}
+
+/** 判断流水线状态是否处于活跃运行/挂起门禁中 */
+export function isWorkflowRunActive(status: WorkflowRunStatus): boolean {
+  return ACTIVE_WORKFLOW_STATUSES.has(status);
+}
+
+/** 按当前激活会话 ID 过滤流水线列表，避免跨会话串用卡片或活跃状态 */
+export function filterWorkflowRunsBySession(
+  runs: readonly WorkflowRun[],
+  activeSessionId: string | null | undefined
+): WorkflowRun[] {
+  const sid = typeof activeSessionId === "string" ? activeSessionId.trim() : "";
+  if (!sid) return [];
+  return runs.filter((run) => run.sessionId === sid);
+}
+
+/** 判断指定会话（或当前列表）中是否存在正在运行或等待审批的流水线 */
+export function hasActiveWorkflowRun(
+  runs: readonly WorkflowRun[],
+  activeSessionId?: string | null
+): boolean {
+  const targetRuns =
+    activeSessionId !== undefined ? filterWorkflowRunsBySession(runs, activeSessionId) : runs;
+  return targetRuns.some((run) => isWorkflowRunActive(run.status));
+}
+
+/** 将单个流水线更新增量归并至列表，并按创建时间倒序排列 */
+export function upsertWorkflowRun(
+  runs: readonly WorkflowRun[],
+  nextRun: WorkflowRun
+): WorkflowRun[] {
+  const exists = runs.some((item) => item.id === nextRun.id);
+  const merged = exists
+    ? runs.map((item) => (item.id === nextRun.id ? nextRun : item))
+    : [nextRun, ...runs];
+  return [...merged].sort((a, b) => parseTimeMs(b.createdAt) - parseTimeMs(a.createdAt));
+}
+
+/** 按创建时间正序排列流水线列表，用于对话时间线按顺序展示 */
+export function sortWorkflowRunsForTimeline(runs: readonly WorkflowRun[]): WorkflowRun[] {
+  return [...runs].sort((a, b) => parseTimeMs(a.createdAt) - parseTimeMs(b.createdAt));
+}
+
+/** 解析流水线状态中文标签与语义色调 */
+export function resolveWorkflowStatusMeta(status: WorkflowRunStatus): {
+  label: string;
+  tone: "running" | "approval" | "completed" | "halted" | "failed" | "cancelled";
+  isActive: boolean;
+} {
+  switch (status) {
+    case "planning":
+      return { label: "规划架构中", tone: "running", isActive: true };
+    case "awaiting_approval":
+      return { label: "等待人工确认", tone: "approval", isActive: true };
+    case "implementing":
+      return { label: "编码实现中", tone: "running", isActive: true };
+    case "reviewing":
+      return { label: "只读审测中", tone: "running", isActive: true };
+    case "fixing":
+      return { label: "按责返工中", tone: "running", isActive: true };
+    case "completed":
+      return { label: "已完成交付", tone: "completed", isActive: false };
+    case "halted":
+      return { label: "已触发熔断", tone: "halted", isActive: false };
+    case "failed":
+      return { label: "执行失败", tone: "failed", isActive: false };
+    case "cancelled":
+      return { label: "已中止取消", tone: "cancelled", isActive: false };
+  }
+}
+
+/** 解析熔断原因中文说明 */
+export function resolveWorkflowHaltReasonLabel(reason: WorkflowHaltReason | null): string {
+  switch (reason) {
+    case "contract_conflict":
+      return "审测发现跨端接口契约冲突，已自动熔断并交由人工裁决";
+    case "repeated_error":
+      return "连续两轮出现相同主要缺陷，为避免无效循环已自动熔断";
+    case "max_rounds_exceeded":
+      return "已达到最大审测返工轮次上限，请人工确认后续处置";
+    case "merge_conflict":
+      return "Worktree 自动合并至主工作区时发生文件冲突，已停止流水线并清理残留分支";
+    case "user_rejected":
+      return "用户已拒绝本次规划方案，流水线终止";
+    default:
+      return "";
+  }
+}
+
+/** 解析执行模式中文名称 */
+export function resolveWorkflowModeLabel(mode: WorkflowRunMode): string {
+  return WORKFLOW_MODE_OPTIONS.find((item) => item.id === mode)?.label ?? mode;
+}
+
+/** 解析阶段记录中的阶段中文标签 */
+export function resolveWorkflowPhaseLabel(phase: WorkflowStageRecord["phase"]): string {
+  switch (phase) {
+    case "planning":
+      return "规划架构";
+    case "implementing":
+      return "编码实现";
+    case "reviewing":
+      return "只读审测";
+    case "fixing":
+      return "返工修复";
+  }
+}
+
+/** 将后端 currentPhase 枚举或自定义文案映射为中文展示文本 */
+export function resolveWorkflowCurrentPhaseLabel(
+  currentPhase: string | null | undefined,
+  fallbackStatus?: WorkflowRunStatus
+): string {
+  const raw = (currentPhase ?? "").trim();
+  const key = raw || fallbackStatus || "";
+  switch (key) {
+    case "planning":
+      return "规划架构中";
+    case "awaiting_approval":
+      return "等待人工确认规划方案";
+    case "implementing":
+      return "编码实现与隔离合并中";
+    case "reviewing":
+      return "只读审查与测试中";
+    case "fixing":
+      return "按责定向返工修复中";
+    case "completed":
+      return "已完成闭环交付";
+    case "halted":
+      return "已触发熔断暂停";
+    case "failed":
+      return "流水线执行异常";
+    case "cancelled":
+      return "流水线已中止取消";
+    default:
+      return raw;
+  }
+}
+
+/** 解析阶段记录状态中文标签与色调 */
+export function resolveStageStatusMeta(status: WorkflowStageRecord["status"]): {
+  label: string;
+  tone: "queued" | "running" | "completed" | "failed" | "cancelled";
+} {
+  switch (status) {
+    case "queued":
+      return { label: "排队中", tone: "queued" };
+    case "running":
+      return { label: "执行中", tone: "running" };
+    case "completed":
+      return { label: "已完成", tone: "completed" };
+    case "failed":
+      return { label: "失败", tone: "failed" };
+    case "cancelled":
+      return { label: "已取消", tone: "cancelled" };
+  }
+}
+
+/** 解析审测问题严重度标签与色调 */
+export function resolveWorkflowIssueSeverityMeta(severity: WorkflowReviewIssue["severity"]): {
+  label: string;
+  tone: "blocker" | "major" | "minor";
+} {
+  switch (severity) {
+    case "blocker":
+      return { label: "阻塞", tone: "blocker" };
+    case "major":
+      return { label: "严重", tone: "major" };
+    case "minor":
+      return { label: "轻微", tone: "minor" };
+  }
+}
+
+/** 解析审测问题责任方中文标签 */
+export function resolveWorkflowIssueOwnerMeta(owner: WorkflowReviewIssue["owner"]): {
+  label: string;
+  tone: "frontend" | "backend" | "contract";
+} {
+  switch (owner) {
+    case "frontend":
+      return { label: "前端负责", tone: "frontend" };
+    case "backend":
+      return { label: "后端负责", tone: "backend" };
+    case "contract":
+      return { label: "契约冲突", tone: "contract" };
+  }
+}
+
+export type WorkflowPhaseStepState = "done" | "active" | "pending" | "warning" | "error" | "skipped";
+
+export interface WorkflowPhaseStepItem {
+  id: "planning" | "approval" | "implementing" | "reviewing" | "delivery";
+  label: string;
+  state: WorkflowPhaseStepState;
+}
+
+/** 根据流水线状态与历史阶段记录，投影顶部步骤条状态 */
+export function resolveWorkflowPhaseSteps(run: WorkflowRun): WorkflowPhaseStepItem[] {
+  const skipPlanning = run.mode === "review_only";
+  const requireApproval = run.profileSnapshot.requirePlanApproval && !skipPlanning;
+
+  const hasImplemented =
+    run.stages.some((s) => s.phase === "implementing" && s.status === "completed") ||
+    run.status === "reviewing" ||
+    run.status === "fixing" ||
+    run.reviews.length > 0 ||
+    run.status === "completed";
+
+  const hasReviewed =
+    run.reviews.length > 0 ||
+    run.stages.some((s) => s.phase === "reviewing" && s.status === "completed") ||
+    run.status === "completed";
+
+  const hasPlanned =
+    !skipPlanning &&
+    (Boolean(run.specMd.trim()) ||
+      run.stages.some((s) => s.phase === "planning" && s.status === "completed") ||
+      run.status === "awaiting_approval" ||
+      hasImplemented);
+
+  const terminalFailState: WorkflowPhaseStepState =
+    run.status === "failed"
+      ? "error"
+      : run.status === "halted" || run.status === "cancelled"
+        ? "warning"
+        : "pending";
+
+  // 1. 规划架构节点
+  let planningState: WorkflowPhaseStepState = "pending";
+  if (skipPlanning) {
+    planningState = "skipped";
+  } else if (run.status === "planning") {
+    planningState = "active";
+  } else if (hasPlanned) {
+    planningState = "done";
+  } else if (!isWorkflowRunActive(run.status)) {
+    planningState = terminalFailState;
+  }
+
+  // 2. 人工门禁节点
+  let approvalState: WorkflowPhaseStepState = "pending";
+  if (skipPlanning || !requireApproval) {
+    approvalState = "skipped";
+  } else if (run.status === "awaiting_approval") {
+    approvalState = "active";
+  } else if (run.haltReason === "user_rejected") {
+    approvalState = "warning";
+  } else if (hasImplemented || (hasPlanned && (run.status === "implementing" || run.status === "reviewing" || run.status === "fixing" || run.status === "completed"))) {
+    approvalState = "done";
+  } else if (!isWorkflowRunActive(run.status) && hasPlanned) {
+    approvalState = terminalFailState;
+  }
+
+  // 3. 编码实现节点
+  let implementingState: WorkflowPhaseStepState = "pending";
+  if (run.mode === "review_only" && !run.stages.some((s) => s.phase === "fixing" || s.phase === "implementing")) {
+    implementingState = "skipped";
+  } else if (run.status === "implementing" || run.status === "fixing") {
+    implementingState = "active";
+  } else if (hasImplemented && (run.status === "reviewing" || run.status === "completed" || run.reviews.length > 0)) {
+    implementingState = "done";
+  } else if (run.haltReason === "merge_conflict") {
+    implementingState = "error";
+  } else if (!isWorkflowRunActive(run.status) && !hasReviewed && (hasPlanned || skipPlanning) && run.haltReason !== "user_rejected") {
+    implementingState = terminalFailState;
+  }
+
+  // 4. 只读审测节点
+  let reviewingState: WorkflowPhaseStepState = "pending";
+  if (run.status === "reviewing") {
+    reviewingState = "active";
+  } else if (run.status === "fixing") {
+    reviewingState = "warning";
+  } else if (run.status === "completed") {
+    reviewingState = "done";
+  } else if (
+    run.status === "halted" &&
+    (run.haltReason === "contract_conflict" ||
+      run.haltReason === "repeated_error" ||
+      run.haltReason === "max_rounds_exceeded")
+  ) {
+    reviewingState = "warning";
+  } else if (hasReviewed && run.status === "failed") {
+    reviewingState = "error";
+  }
+
+  // 5. 终审交付节点
+  let deliveryState: WorkflowPhaseStepState = "pending";
+  if (run.status === "completed") {
+    deliveryState = "done";
+  } else if (run.status === "halted" || run.status === "cancelled") {
+    deliveryState = "warning";
+  } else if (run.status === "failed") {
+    deliveryState = "error";
+  }
+
+  return [
+    { id: "planning", label: skipPlanning ? "跳过规划" : "规划架构", state: planningState },
+    { id: "approval", label: requireApproval ? "人工门禁" : "自动放行", state: approvalState },
+    { id: "implementing", label: run.status === "fixing" ? "按责返工" : "编码实现", state: implementingState },
+    { id: "reviewing", label: "只读审测", state: reviewingState },
+    { id: "delivery", label: "终审交付", state: deliveryState }
+  ];
+}
+
+/** 解析 /orchestrate 斜杠命令 */
+export function parseOrchestrateCommand(rawInput: string): {
+  matched: boolean;
+  prompt: string;
+} {
+  const trimmed = rawInput.trim();
+  const match = trimmed.match(/^\/orchestrate(?:\s+([\s\S]*))?$/i);
+  if (!match) {
+    return { matched: false, prompt: "" };
+  }
+  return {
+    matched: true,
+    prompt: (match[1] ?? "").trim()
+  };
+}
+
+/** 在浏览器中通过 Blob + a[download] 导出 Markdown 文件，绝不写入目标项目目录 */
+export function triggerMarkdownDownload(filename: string, markdown: string): boolean {
+  if (typeof document === "undefined" || typeof URL === "undefined") {
+    return false;
+  }
+  const safeName = filename.trim() || `creaone-workflow-${Date.now()}.md`;
+  const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = safeName.endsWith(".md") ? safeName : `${safeName}.md`;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  try {
+    link.click();
+    return true;
+  } finally {
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+}

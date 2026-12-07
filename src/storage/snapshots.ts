@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { formatPatch, structuredPatch } from 'diff';
-import { fileInfo, resolveHostPath } from '../platform/paths.ts';
+import { fileInfo, resolveHostPath, within } from '../platform/paths.ts';
 import type { Snapshot } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
@@ -50,7 +50,7 @@ export function readFileState(file: string, limit = maxFileBytes): FileState {
   }
 }
 
-function replaceFile(path: string, next: FileState): void {
+export function replaceFile(path: string, next: FileState): void {
   if (!next) {
     rmSync(path, { force: true });
     return;
@@ -67,6 +67,7 @@ function replaceFile(path: string, next: FileState): void {
 export class Snapshots {
   readonly home: string;
   private readonly store: Store;
+  private readonly checkpointPaths = new Map<string, (path: string) => boolean>();
 
   constructor(store: Store, home: string) {
     this.store = store;
@@ -79,10 +80,69 @@ export class Snapshots {
       .map(publicSnapshot);
   }
 
-  write(sessionId: string, turnId: string, root: string | null, input: string, content: string | Buffer, expected?: string, allowOutside = false): Snapshot {
+  trackCheckpoint(turnId: string, covers: (path: string) => boolean) {
+    this.checkpointPaths.set(turnId, covers);
+    return () => { this.checkpointPaths.delete(turnId); };
+  }
+
+  private insert(row: SnapshotRow) {
+    this.store.run('INSERT INTO file_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      row.id, row.sessionId, row.turnId, row.filePath, row.isNew, row.beforeHash, row.afterHash, row.snapshotPath, row.mode,
+      row.additions, row.deletions, row.diffText, row.reverted, row.createdAt);
+  }
+
+  watchExternal(sessionId: string, turnId: string, root: string | null, input: string) {
+    if (this.store.workspace(this.store.session(sessionId).workspaceId).rootPath !== root) {
+      throw new ApiError(40301, '无权修改该工作空间');
+    }
+    const options = { allowMissing: true, allowOutside: true, protectedHome: this.home, rejectLinks: true };
+    const { target: path, outsideWorkspace } = resolveHostPath(root, input, options);
+    const filePath = root && !outsideWorkspace ? relative(root, path) : path;
+    const limit = 20 * 1024 * 1024;
+    const before = readFileState(path, limit);
+    return () => {
+      if (resolveHostPath(root, input, options).target !== path) throw conflict();
+      const after = readFileState(path, limit);
+      const beforeHash = hash(before);
+      const afterHash = hash(after);
+      if (beforeHash === afterHash && before?.mode === after?.mode) return;
+      const id = randomUUID();
+      const backup = before ? join(this.home, 'snapshots', sessionId, turnId, id + '.bak') : null;
+      const label = filePath.replaceAll('\\', '/').replace(/[\r\n\t]/gu, ' ');
+      const binary = before?.bytes.includes(0) || after?.bytes.includes(0) ||
+        (before?.bytes.length ?? 0) > maxFileBytes || (after?.bytes.length ?? 0) > maxFileBytes;
+      const patch = binary ? undefined : structuredPatch(before ? 'a/' + label : '/dev/null', after ? 'b/' + label : '/dev/null',
+        before?.bytes.toString('utf8') ?? '', after?.bytes.toString('utf8') ?? '', undefined, undefined, { timeout: 500 });
+      const changes = patch?.hunks.flatMap(hunk => hunk.lines) ?? [];
+      const preview = patch && formatPatch(patch);
+      const row: SnapshotRow = {
+        id, sessionId, turnId, filePath, isNew: Number(!before), beforeHash, afterHash, snapshotPath: backup, mode: before?.mode ?? null,
+        additions: changes.filter(line => line.startsWith('+')).length, deletions: changes.filter(line => line.startsWith('-')).length,
+        diffText: preview ? preview.length > 16_000 ? preview.slice(0, 16_000) + '\n… 差异已截断' : preview : '已保存可回滚的文件快照',
+        reverted: 0, createdAt: new Date().toISOString(),
+      };
+      try {
+        if (before && backup) {
+          mkdirSync(dirname(backup), { recursive: true, mode: 0o700 });
+          writeFileSync(backup, before.bytes, { flag: 'wx', mode: 0o600, flush: true });
+        }
+        this.insert(row);
+      } catch (error) {
+        if (backup) rmSync(backup, { force: true });
+        throw error;
+      }
+      return publicSnapshot(row);
+    };
+  }
+
+  write(sessionId: string, turnId: string, root: string | null, input: string, content: string | Buffer,
+    expected?: string, allowOutside = false, worktreeRoot?: string):
+    Snapshot | { id: null; filePath: string; additions: number; deletions: number } {
     const session = this.store.session(sessionId);
-    if (this.store.workspace(session.workspaceId).rootPath !== root) throw new ApiError(40301, '无权修改该工作空间');
-    const options = { allowMissing: true, allowOutside: root === null || allowOutside, protectedHome: this.home, rejectLinks: true };
+    const sessionRoot = this.store.workspace(session.workspaceId).rootPath;
+    const isolated = worktreeRoot && root && within(join(this.home, 'worktrees', sessionId), worktreeRoot) && within(worktreeRoot, root);
+    if (!isolated && sessionRoot !== root) throw new ApiError(40301, '无权修改该工作空间');
+    const options = { allowMissing: true, allowOutside: root === null || allowOutside, protectedHome: this.home, rejectLinks: true, worktreeRoot };
     const { target: path, outsideWorkspace } = resolveHostPath(root, input, options);
     if (!fileInfo(dirname(path))?.isDirectory()) throw new ApiError(40401, '文件的上级目录不存在');
     const limit = typeof content === 'string' ? maxFileBytes : 20 * 1024 * 1024;
@@ -96,13 +156,23 @@ export class Snapshots {
       before?.bytes.toString('utf8') ?? '', content, undefined, undefined, { timeout: 1000 }) : undefined;
     if (typeof content === 'string' && !patch) throw new ApiError(40001, '文件改动过大，无法生成差异');
     const changes = patch?.hunks.flatMap(hunk => hunk.lines) ?? [];
+    const additions = changes.filter(line => line.startsWith('+')).length;
+    const deletions = changes.filter(line => line.startsWith('-')).length;
+    const check = () => {
+      const checked = resolveHostPath(root, input, options);
+      if (checked.target !== path || hash(readFileState(path, limit)) !== hash(before)) throw conflict();
+    };
+    if ((isolated && !outsideWorkspace) || this.checkpointPaths.get(turnId)?.(path)) {
+      check();
+      replaceFile(path, after);
+      return { id: null, filePath, additions, deletions };
+    }
     const id = randomUUID();
     const backupDirectory = join(this.home, 'snapshots', sessionId, turnId);
     const row = {
       id, sessionId, turnId, filePath, isNew: Number(!before), beforeHash: hash(before), afterHash: hash(after),
       snapshotPath: before ? join(backupDirectory, id + '.bak') : null, mode: before?.mode ?? null,
-      additions: changes.filter(line => line.startsWith('+')).length,
-      deletions: changes.filter(line => line.startsWith('-')).length,
+      additions, deletions,
       diffText: patch ? formatPatch(patch) : '二进制文件，已保存可回滚快照', reverted: 0, createdAt: new Date().toISOString(),
     };
     let changed = false;
@@ -112,11 +182,8 @@ export class Snapshots {
         writeFileSync(row.snapshotPath, before.bytes, { flag: 'wx', mode: 0o600, flush: true });
       }
       this.store.transaction(() => {
-        const checked = resolveHostPath(root, input, options);
-        if (checked.target !== path || hash(readFileState(path, limit)) !== row.beforeHash) throw conflict();
-        this.store.run('INSERT INTO file_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-          id, sessionId, turnId, filePath, row.isNew, row.beforeHash, row.afterHash, row.snapshotPath, row.mode,
-          row.additions, row.deletions, row.diffText, row.reverted, row.createdAt);
+        check();
+        this.insert(row);
         replaceFile(path, after);
         changed = true;
       });

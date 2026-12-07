@@ -2,6 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { within } from '../platform/paths.ts';
 import type { Decision, PermissionMode, Publish, Risk } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import type { Store } from '../storage/db.ts';
+
+export function persistentPermissionGate(store: Store, publish: Publish) {
+  return new PermissionGate((type, data) => {
+    if ((type === 'approval_required' || type === 'approval_resolved') && 'sessionId' in data) {
+      store.append(data.sessionId, 'system', type, data);
+    }
+    publish(type, data);
+  });
+}
 
 interface Request {
   sessionId: string;

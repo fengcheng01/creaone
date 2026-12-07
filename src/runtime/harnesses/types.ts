@@ -1,0 +1,62 @@
+import type {
+  AgentTaskMode, HarnessCapabilities, HarnessId, HarnessInfo, Input, StreamEvents, UpdateHarnessConfigInput,
+} from '../../shared/contract.ts';
+import type { PermissionGate } from '../permission-gate.ts';
+
+export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0], 'sessionId' | 'workspaceId' | 'turnId' | 'permissionMode'> & {
+  writePaths?: string[];
+  cwd?: string;
+  blockedPath?: string;
+};
+export type TurnSignal = 'text_delta' | 'reasoning_delta' | 'tool_call' | 'tool_result';
+
+export interface HarnessTurnRequest {
+  sessionId: string;
+  turnId: string;
+  cwd: string;
+  input: Input<'message'>;
+  signal: AbortSignal;
+  executablePath?: string;
+  modelId?: string;
+  externalSessionId?: string;
+  handoffPrefix?: string;
+  resumeFallbackPrefix?: string;
+  systemAppend?: string;
+  depth?: number;
+  mcpServers?: Record<string, { type: 'http'; url: string; headers?: Record<string, string> }>;
+  enableMcp?: () => HarnessTurnRequest['mcpServers'];
+  worker?: { mode: AgentTaskMode; worktreeRoot?: string; repoRoot?: string; hasWorkspace: boolean };
+}
+
+export interface HarnessTurnCallbacks {
+  emit<K extends TurnSignal>(type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>): void;
+  bind(externalSessionId: string): void;
+  approve(input: HarnessToolApproval, signal?: AbortSignal): Promise<boolean> | boolean;
+}
+
+export interface HarnessAdapter {
+  id: HarnessId;
+  name: string;
+  kind?: HarnessInfo['kind'];
+  capabilities: HarnessCapabilities;
+  probe(config: UpdateHarnessConfigInput, signal: AbortSignal): Promise<HarnessInfo>;
+  run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks): Promise<void>;
+  close?(): Promise<void>;
+}
+
+export const externalCapabilities: HarnessCapabilities = {
+  canBeMaster: true, canInjectMcp: false, supportsResume: true, supportsApprovals: true,
+  supportsStreaming: true, supportsOfficeAndBrowser: false,
+};
+
+export function turnPrompt(request: HarnessTurnRequest) {
+  return [request.systemAppend, request.handoffPrefix, request.input.content].filter(Boolean).join('\n\n');
+}
+
+export function object(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+export function string(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}

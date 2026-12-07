@@ -65,9 +65,10 @@ export class FileTools {
   private readonly turnId: string;
   private readonly snapshotCreated: (snapshot: Snapshot) => void;
   private readonly allowOutside: boolean;
+  private readonly worktreeRoot?: string;
 
   constructor(root: string | null, snapshots: Snapshots, sessionId: string, turnId: string,
-    snapshotCreated: (snapshot: Snapshot) => void, allowOutside = false,
+    snapshotCreated: (snapshot: Snapshot) => void, allowOutside = false, worktreeRoot?: string,
   ) {
     this.root = root;
     this.snapshots = snapshots;
@@ -75,11 +76,12 @@ export class FileTools {
     this.turnId = turnId;
     this.snapshotCreated = snapshotCreated;
     this.allowOutside = allowOutside;
+    this.worktreeRoot = worktreeRoot;
   }
 
   forWorkspace() {
     if (this.root === null) return undefined;
-    return this.allowOutside ? new FileTools(this.root, this.snapshots, this.sessionId, this.turnId, this.snapshotCreated) : this;
+    return this.allowOutside ? new FileTools(this.root, this.snapshots, this.sessionId, this.turnId, this.snapshotCreated, false, this.worktreeRoot) : this;
   }
 
   isOutsideWorkspace(path: string, allowMissing = false, rejectLinks = false) {
@@ -94,7 +96,8 @@ export class FileTools {
   }
 
   private resolvePath(path: string, allowMissing = false, rejectLinks = false) {
-    return resolveHostPath(this.root, path, { allowMissing, rejectLinks, allowOutside: this.allowOutside, protectedHome: this.snapshots.home });
+    return resolveHostPath(this.root, path, { allowMissing, rejectLinks, allowOutside: this.allowOutside,
+      protectedHome: this.snapshots.home, worktreeRoot: this.worktreeRoot });
   }
 
   private resolve(path: string) {
@@ -281,9 +284,9 @@ export class FileTools {
 
   private save(path: string, content: string, expected?: string) {
     if (this.root === null && !this.allowOutside) throw new ApiError(40301, '个人空间路径未授权');
-    const snapshot = this.snapshots.write(this.sessionId, this.turnId, this.root, path, content, expected, this.allowOutside);
-    this.snapshotCreated(snapshot);
-    return { path: snapshot.filePath, snapshotId: snapshot.id, additions: snapshot.additions, deletions: snapshot.deletions };
+    const snapshot = this.snapshots.write(this.sessionId, this.turnId, this.root, path, content, expected, this.allowOutside, this.worktreeRoot);
+    if (snapshot.id) this.snapshotCreated(snapshot);
+    return { path: snapshot.filePath, snapshotId: snapshot.id ?? undefined, additions: snapshot.additions, deletions: snapshot.deletions };
   }
 
   private text(file: string) {

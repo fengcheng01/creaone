@@ -1,0 +1,397 @@
+/**
+ * 多 Harness 状态辅助逻辑与时间线事件投影单元测试
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  DEFAULT_ACP_PRESETS,
+  DEFAULT_HARNESS_LIST,
+  extractTurnHarnessMap,
+  projectEventsToChatEntries,
+  resolveHandoffModeLabel,
+  resolveHarnessDisplayMeta,
+  resolveHarnessEffectiveModel,
+  shouldShowPersonalHarnessHint,
+  syncHarnessDrafts
+} from "../src/utils/harness.ts";
+
+test("projectEventsToChatEntries 能准确投影 turn_started.harnessId 与 harness_switched 分隔卡", () => {
+  const events = [
+    {
+      id: "ev-1",
+      sessionId: "s1",
+      seq: 1,
+      role: "user",
+      type: "user_message",
+      payload: { turnId: "t1", content: "先用内置分析一下需求" },
+      createdAt: "2026-12-04T10:00:00.000Z"
+    },
+    {
+      id: "ev-2",
+      sessionId: "s1",
+      seq: 2,
+      role: "assistant",
+      type: "turn_started",
+      payload: { turnId: "t1", scene: "coding", modelId: "gpt-4o", harnessId: "creaone-native" },
+      createdAt: "2026-12-04T10:00:01.000Z"
+    },
+    {
+      id: "ev-3",
+      sessionId: "s1",
+      seq: 3,
+      role: "assistant",
+      type: "text_delta",
+      payload: { turnId: "t1", delta: "已完成初步分析。" },
+      createdAt: "2026-12-04T10:00:02.000Z"
+    },
+    {
+      id: "ev-4",
+      sessionId: "s1",
+      seq: 4,
+      role: "assistant",
+      type: "turn_completed",
+      payload: { turnId: "t1", finishReason: "stop" },
+      createdAt: "2026-12-04T10:00:03.000Z"
+    },
+    {
+      id: "ev-5",
+      sessionId: "s1",
+      seq: 5,
+      role: "system",
+      type: "harness_switched",
+      payload: {
+        sessionId: "s1",
+        fromHarness: "creaone-native",
+        toHarness: "claude-code",
+        modelId: "claude-sonnet-4-5",
+        handoffMode: "full_handoff"
+      },
+      createdAt: "2026-12-04T10:01:00.000Z"
+    },
+    {
+      id: "ev-6",
+      sessionId: "s1",
+      seq: 6,
+      role: "user",
+      type: "user_message",
+      payload: { turnId: "t2", content: "请修改登录组件" },
+      createdAt: "2026-12-04T10:01:05.000Z"
+    },
+    {
+      id: "ev-7",
+      sessionId: "s1",
+      seq: 7,
+      role: "assistant",
+      type: "turn_started",
+      payload: { turnId: "t2", scene: "coding", modelId: "claude-sonnet-4-5", harnessId: "claude-code" },
+      createdAt: "2026-12-04T10:01:06.000Z"
+    },
+    {
+      id: "ev-8",
+      sessionId: "s1",
+      seq: 8,
+      role: "tool",
+      type: "checkpoint_created",
+      payload: { sessionId: "s1", turnId: "t2", checkpoint: { id: "cp-1" } },
+      createdAt: "2026-12-04T10:01:10.000Z"
+    },
+    {
+      id: "ev-9",
+      sessionId: "s1",
+      seq: 9,
+      role: "assistant",
+      type: "text_delta",
+      payload: { turnId: "t2", delta: "已更新登录组件。" },
+      createdAt: "2026-12-04T10:01:11.000Z"
+    },
+    {
+      id: "ev-10",
+      sessionId: "s1",
+      seq: 10,
+      role: "assistant",
+      type: "turn_completed",
+      payload: { turnId: "t2", finishReason: "stop" },
+      createdAt: "2026-12-04T10:01:12.000Z"
+    }
+  ];
+
+  // 乱序传入依然按 seq 正确投影
+  const entries = projectEventsToChatEntries([events[4], events[9], ...events.slice(0, 4), ...events.slice(5, 9)]);
+  assert.equal(entries.length, 5);
+
+  assert.equal(entries[0].role, "user");
+  assert.equal(entries[1].role, "assistant");
+  assert.equal(entries[1].harnessId, "creaone-native");
+  assert.equal(entries[1].modelId, "gpt-4o");
+  assert.equal(entries[1].content, "已完成初步分析。");
+
+  assert.equal(entries[2].role, "system");
+  assert.equal(entries[2].type, "harness_switched");
+  assert.deepEqual(entries[2].harnessSwitch, {
+    fromHarness: "creaone-native",
+    toHarness: "claude-code",
+    modelId: "claude-sonnet-4-5",
+    handoffMode: "full_handoff"
+  });
+
+  assert.equal(entries[3].role, "user");
+  assert.equal(entries[4].role, "assistant");
+  assert.equal(entries[4].harnessId, "claude-code");
+  assert.equal(entries[4].modelId, "claude-sonnet-4-5");
+  assert.equal(entries[4].content, "已更新登录组件。");
+
+  const map = extractTurnHarnessMap(events);
+  assert.deepEqual(map, {
+    t1: "creaone-native",
+    t2: "claude-code"
+  });
+});
+
+test("projectEventsToChatEntries 向后兼容不含 harnessId 的历史事件", () => {
+  const legacyEvents = [
+    {
+      id: "e1",
+      sessionId: "s1",
+      seq: 1,
+      role: "assistant",
+      type: "turn_started",
+      payload: { turnId: "legacy-t1", scene: "office", modelId: "deepseek-chat" },
+      createdAt: "2026-12-01T08:00:00.000Z"
+    },
+    {
+      id: "e2",
+      sessionId: "s1",
+      seq: 2,
+      role: "assistant",
+      type: "text_delta",
+      payload: { turnId: "legacy-t1", delta: "旧版回复" },
+      createdAt: "2026-12-01T08:00:01.000Z"
+    }
+  ];
+
+  const entries = projectEventsToChatEntries(legacyEvents);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].harnessId, undefined);
+  assert.equal(resolveHarnessDisplayMeta(entries[0].harnessId).id, "creaone-native");
+});
+
+test("引擎元数据解析、模型兜底、Handoff 文案与个人空间提示判定", () => {
+  const claudeMeta = resolveHarnessDisplayMeta("claude-code", DEFAULT_HARNESS_LIST);
+  assert.equal(claudeMeta.shortLabel, "Claude Code");
+  assert.equal(claudeMeta.badgeTone, "claude");
+
+  const codexMeta = resolveHarnessDisplayMeta("codex", DEFAULT_HARNESS_LIST);
+  assert.equal(codexMeta.shortLabel, "Codex");
+  assert.equal(codexMeta.badgeTone, "codex");
+
+  assert.equal(resolveHandoffModeLabel("resume").label, "断点续接");
+  assert.equal(resolveHandoffModeLabel("delta_handoff").label, "增量交接");
+  assert.equal(resolveHandoffModeLabel("full_handoff").label, "全量交接");
+  assert.equal(resolveHandoffModeLabel("none").label, "全新起步");
+
+  const mockClaude = {
+    ...DEFAULT_HARNESS_LIST[1],
+    available: true,
+    authenticated: true,
+    defaultModel: "claude-sonnet-4-5",
+    models: [
+      { id: "claude-haiku-4-5", label: "Haiku 4.5" },
+      { id: "claude-sonnet-4-5", label: "Sonnet 4.5", isDefault: true }
+    ]
+  };
+  assert.equal(resolveHarnessEffectiveModel(mockClaude), "claude-sonnet-4-5");
+  assert.equal(resolveHarnessEffectiveModel(mockClaude, "claude-haiku-4-5"), "claude-haiku-4-5");
+  assert.equal(resolveHarnessEffectiveModel(mockClaude, "missing-model"), "claude-sonnet-4-5");
+
+  // 个人办公空间选外部引擎触发提示，选内置或编码空间不触发
+  assert.equal(shouldShowPersonalHarnessHint("personal", "claude-code", DEFAULT_HARNESS_LIST), true);
+  assert.equal(shouldShowPersonalHarnessHint("personal", "codex", DEFAULT_HARNESS_LIST), true);
+  assert.equal(shouldShowPersonalHarnessHint("personal", "creaone-native", DEFAULT_HARNESS_LIST), false);
+  assert.equal(shouldShowPersonalHarnessHint("coding", "claude-code", DEFAULT_HARNESS_LIST), false);
+});
+
+test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () => {
+  const acpGemini = {
+    id: "acp-gemini-cli",
+    name: "Gemini CLI (ACP)",
+    kind: "acp",
+    available: true,
+    authenticated: true,
+    version: "0.9.1",
+    executablePath: "/usr/local/bin/gemini",
+    configuredPath: "",
+    command: "gemini",
+    args: ["--experimental-acp"],
+    presetId: "gemini-cli",
+    envKeys: ["GEMINI_API_KEY"],
+    defaultModel: "gemini-2.5-pro",
+    reason: null,
+    models: [{ id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", isDefault: true }],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: true,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: false
+    },
+    checkedAt: "2026-12-04T12:00:00.000Z"
+  };
+
+  const harnesses = [...DEFAULT_HARNESS_LIST, acpGemini];
+
+  // 已在 harnesses 中的 ACP 引擎优先读取 name 与 kind，并赋予 acp 色调
+  const resolved = resolveHarnessDisplayMeta("acp-gemini-cli", harnesses);
+  assert.equal(resolved.name, "Gemini CLI (ACP)");
+  assert.equal(resolved.shortLabel, "Gemini CLI (ACP)");
+  assert.equal(resolved.badgeTone, "acp");
+  assert.equal(resolved.available, true);
+  assert.equal(resolved.authenticated, true);
+
+  // 未在列表中的历史 acp-* ID 生成可读回退名并保持 acp 色调
+  const fallbackAcp = resolveHarnessDisplayMeta("acp-opencode-local", DEFAULT_HARNESS_LIST);
+  assert.equal(fallbackAcp.badgeTone, "acp");
+  assert.equal(fallbackAcp.name, "Opencode Local");
+  assert.equal(fallbackAcp.shortLabel, "Opencode Local");
+
+  // 透传 harnesses 列表投影切换事件与轮次徽标
+  const events = [
+    {
+      id: "ev-sw-1",
+      sessionId: "s2",
+      seq: 1,
+      role: "system",
+      type: "harness_switched",
+      payload: {
+        sessionId: "s2",
+        fromHarness: "creaone-native",
+        toHarness: "acp-gemini-cli",
+        modelId: "gemini-2.5-pro",
+        handoffMode: "full_handoff"
+      },
+      createdAt: "2026-12-04T12:01:00.000Z"
+    },
+    {
+      id: "ev-turn-1",
+      sessionId: "s2",
+      seq: 2,
+      role: "assistant",
+      type: "turn_started",
+      payload: {
+        turnId: "t-acp-1",
+        scene: "coding",
+        modelId: "gemini-2.5-pro",
+        harnessId: "acp-gemini-cli"
+      },
+      createdAt: "2026-12-04T12:01:02.000Z"
+    },
+    {
+      id: "ev-txt-1",
+      sessionId: "s2",
+      seq: 3,
+      role: "assistant",
+      type: "text_delta",
+      payload: {
+        turnId: "t-acp-1",
+        delta: "ACP 引擎响应完成"
+      },
+      createdAt: "2026-12-04T12:01:03.000Z"
+    }
+  ];
+
+  const entries = projectEventsToChatEntries(events, harnesses);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].type, "harness_switched");
+  assert.equal(entries[0].content, "引擎已从「CreaOne 内置」切换至「Gemini CLI (ACP)」");
+  assert.equal(entries[1].harnessId, "acp-gemini-cli");
+  assert.equal(entries[1].content, "ACP 引擎响应完成");
+  assert.deepEqual(extractTurnHarnessMap(events), { "t-acp-1": "acp-gemini-cli" });
+
+  // 个人办公空间选择不支持办公浏览器的 ACP 引擎会触发提示，默认模型可正确回退
+  assert.equal(shouldShowPersonalHarnessHint("personal", "acp-gemini-cli", harnesses), true);
+  assert.equal(resolveHarnessEffectiveModel(acpGemini), "gemini-2.5-pro");
+
+  // 本地兜底 ACP 预设完整包含内置与自定义模板
+  assert.deepEqual(
+    DEFAULT_ACP_PRESETS.map((p) => p.id),
+    ["deepseek-harness", "opencode", "antigravity", "gemini-cli", "custom"]
+  );
+
+  // 内置 ACP 引擎（DeepSeek Harness / OpenCode / Antigravity）在兜底列表和元信息解析中保持完整展示
+  assert.equal(resolveHarnessDisplayMeta("deepseek-harness", DEFAULT_HARNESS_LIST).badgeTone, "acp");
+  assert.equal(resolveHarnessDisplayMeta("deepseek-harness", DEFAULT_HARNESS_LIST).shortLabel, "DeepSeek");
+  assert.equal(resolveHarnessDisplayMeta("opencode", DEFAULT_HARNESS_LIST).badgeTone, "acp");
+  assert.equal(resolveHarnessDisplayMeta("opencode", DEFAULT_HARNESS_LIST).shortLabel, "OpenCode");
+  assert.equal(resolveHarnessDisplayMeta("antigravity", DEFAULT_HARNESS_LIST).badgeTone, "acp");
+  assert.equal(resolveHarnessDisplayMeta("antigravity", DEFAULT_HARNESS_LIST).shortLabel, "Antigravity");
+});
+
+test("syncHarnessDrafts 在引擎刷新或重新检测时保留用户未保存草稿，仅同步未修改字段", () => {
+  const initialHarnesses = [
+    ...DEFAULT_HARNESS_LIST,
+    {
+      id: "acp-gemini-cli",
+      name: "Gemini CLI (ACP)",
+      kind: "acp",
+      available: true,
+      authenticated: true,
+      version: "0.9.0",
+      executablePath: "/usr/local/bin/gemini",
+      configuredPath: "",
+      command: "gemini",
+      args: ["--experimental-acp"],
+      presetId: "gemini-cli",
+      envKeys: ["GEMINI_API_KEY"],
+      defaultModel: "gemini-2.5-pro",
+      reason: null,
+      models: [],
+      capabilities: {
+        canBeMaster: true,
+        canInjectMcp: true,
+        supportsResume: false,
+        supportsApprovals: true,
+        supportsStreaming: true,
+        supportsOfficeAndBrowser: false
+      },
+      checkedAt: "2026-12-04T12:00:00.000Z"
+    }
+  ];
+
+  // 初次同步初始化草稿与基线
+  const init = syncHarnessDrafts(initialHarnesses, {}, {});
+  assert.equal(init.drafts["acp-gemini-cli"].argsText, "--experimental-acp");
+
+  // 模拟用户手动修改了 name、argsText 和 envText（尚未点击保存）
+  const dirtyDrafts = {
+    ...init.drafts,
+    "acp-gemini-cli": {
+      ...init.drafts["acp-gemini-cli"],
+      name: "我的自定义 Gemini",
+      argsText: "--experimental-acp --sandbox",
+      envText: "GEMINI_API_KEY=secret-test",
+      removedEnvKeys: ["OLD_KEY"]
+    }
+  };
+
+  // 模拟点击“重新检测”，harnesses 列表引用刷新且服务端返回新版本及新的默认模型
+  const probedHarnesses = initialHarnesses.map((h) =>
+    h.id === "acp-gemini-cli"
+      ? {
+          ...h,
+          version: "0.9.2",
+          defaultModel: "gemini-2.5-flash",
+          checkedAt: "2026-12-04T12:05:00.000Z"
+        }
+      : h
+  );
+
+  const afterProbe = syncHarnessDrafts(probedHarnesses, dirtyDrafts, init.baselines);
+  // 用户已编辑字段必须完整保留，不被探测刷新覆盖
+  assert.equal(afterProbe.drafts["acp-gemini-cli"].name, "我的自定义 Gemini");
+  assert.equal(afterProbe.drafts["acp-gemini-cli"].argsText, "--experimental-acp --sandbox");
+  assert.equal(afterProbe.drafts["acp-gemini-cli"].envText, "GEMINI_API_KEY=secret-test");
+  assert.deepEqual(afterProbe.drafts["acp-gemini-cli"].removedEnvKeys, ["OLD_KEY"]);
+  // 用户未编辑字段跟随最新服务端基线更新
+  assert.equal(afterProbe.drafts["acp-gemini-cli"].defaultModel, "gemini-2.5-flash");
+});
