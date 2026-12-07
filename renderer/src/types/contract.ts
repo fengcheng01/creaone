@@ -7,7 +7,7 @@
 export type SceneType = string;
 
 /** 右侧上下文面板 Tab */
-export type RightTabType = "diff" | "table" | "review" | "browser";
+export type RightTabType = "diff" | "table" | "review" | "browser" | "orchestration";
 
 /** 设置中心 Tab */
 export type SettingsTabType =
@@ -140,8 +140,10 @@ export interface SessionStats {
   totalTokens: number;
   /** 当前上下文窗口实际占用估算 Token */
   lastContextTokens: number;
-  /** 当前模型上下文上限（默认 128000） */
+  /** 当前模型上下文上限（0 表示未知） */
   contextWindow: number;
+  /** 当前上下文窗口来源（可选，便于遥测与排查） */
+  contextWindowSource?: ContextWindowSource;
   /** 最近输出速率（tok/s，保留 1 位小数或整数） */
   tokensPerSec: number;
   /** 缓存命中百分比（0-100） */
@@ -149,7 +151,7 @@ export interface SessionStats {
 }
 
 /** 创建默认零值会话遥测统计对象 */
-export function createEmptySessionStats(contextWindow = 128000): SessionStats {
+export function createEmptySessionStats(contextWindow = 0): SessionStats {
   return {
     rounds: 0,
     steps: 0,
@@ -222,6 +224,56 @@ export interface SessionEventRecord {
   createdAt: string;
 }
 
+/** 附件类型（预留扩展位） */
+export type AttachmentKind = "image" | "file";
+
+/** 落事件、走网线的稳定元数据（不含字节、不含本地路径以外的隐私字段） */
+export interface AttachmentMeta {
+  id: string;
+  kind: AttachmentKind;
+  name: string;
+  mime: string;
+  size: number;
+  width?: number;
+  height?: number;
+  path?: string;
+}
+
+/** 渲染进程草稿态附件（不落库、不上网） */
+export interface DraftAttachment extends AttachmentMeta {
+  previewUrl?: string;
+  status: "ready" | "uploading" | "failed";
+  error?: string;
+}
+
+/** 消息入参里的附件引用 */
+export type AttachmentInput =
+  | { kind: "image"; id: string }
+  | { kind: "file"; id: string }
+  | { kind: "file"; path: string };
+
+/** 上传附件请求体（POST /api/v1/sessions/:sessionId/attachments） */
+export interface UploadAttachmentInput {
+  fileName: string;
+  mime: string;
+  size: number;
+  base64Data: string;
+}
+
+/** 前端消息气泡附件展示项（乐观发送期间可暂带本地 previewUrl） */
+export interface ChatAttachment extends AttachmentMeta {
+  previewUrl?: string;
+}
+
+/** SSE：用户消息落盘事件载荷 */
+export interface SseUserMessagePayload {
+  sessionId?: string;
+  turnId: string;
+  content: string;
+  attachedFiles?: string[];
+  attachments?: AttachmentMeta[];
+}
+
 /** 发送用户消息请求体（接口 5） */
 export interface SendMessageInput {
   content: string;
@@ -231,6 +283,8 @@ export interface SendMessageInput {
   modelId?: string;
   harnessId?: HarnessId;
   skillIds?: string[];
+  attachments?: AttachmentInput[];
+  /** @deprecated 兼容旧客户端，请优先使用 attachments */
   attachedFiles?: string[];
 }
 
@@ -255,6 +309,22 @@ export interface ResolveApprovalInput {
 export interface ResolveApprovalResult {
   approvalId: string;
   decision: string;
+}
+
+/** 会话级活跃待审批记录（GET /api/v1/sessions/:id/approvals） */
+export interface PendingApprovalRecord {
+  approvalId: string;
+  sessionId: string;
+  turnId: string;
+  callId: string;
+  toolName: string;
+  riskLevel: "L2" | "L3";
+  commandOrPath: string;
+  title: string;
+  detail: string;
+  guardrailReason?: string;
+  allowSession?: boolean;
+  sessionGrantLabel?: string;
 }
 
 /** 文件变更快照（接口 9） */
@@ -334,6 +404,40 @@ export interface DiscoveredModelItem {
 /** 实时拉取可用模型列表响应 */
 export interface DiscoverModelsResult {
   models: DiscoveredModelItem[];
+}
+
+/** 上下文窗口解析来源（优先级：user > builtin > provider > discovered > fallback） */
+export type ContextWindowSource = "user" | "builtin" | "provider" | "discovered" | "fallback";
+
+/** 上下文窗口解析结果（含可读来源与内置/发现冲突信息） */
+export interface ContextWindowResolution {
+  tokens: number;
+  source: ContextWindowSource;
+  /** 中文可读来源，直接用于 tooltip，如「内置规则：Magpie 路由组默认 1M」 */
+  detail: string;
+  /** 仅当内置规则与发现值不一致时出现 */
+  conflict?: {
+    tokens: number;
+    source: Exclude<ContextWindowSource, "user" | "builtin">;
+  };
+}
+
+/** 单个模型上下文窗口解析条目（GET / PUT /api/v1/models/context-windows） */
+export interface ModelContextWindowItem extends ContextWindowResolution {
+  providerId: string;
+  modelId: string;
+}
+
+/** 获取模型上下文窗口列表响应 */
+export interface ListModelContextWindowsResult {
+  items: ModelContextWindowItem[];
+}
+
+/** 设置或清除模型上下文窗口覆盖请求体（tokens = 0 表示清除覆盖恢复自动） */
+export interface SetModelContextWindowInput {
+  providerId: string;
+  modelId: string;
+  tokens: number;
 }
 
 /** Magpie 路由模型条目（接口组 14） */
@@ -1189,6 +1293,7 @@ export interface CreaOneHostBridge {
   windowControl(action: "minimize" | "maximize" | "close-to-tray"): Promise<void>;
   getPlatformInfo(): Promise<{ platform: "win32" | "darwin" | "linux"; version: string }>;
   openExternal(url: string): Promise<{ opened: boolean }>;
+  pathForFile(file: File): Promise<string>;
 }
 
 declare global {
@@ -1239,6 +1344,8 @@ export interface ApprovalCardItem {
   sessionGrantLabel?: string;
   status: "pending" | ApprovalDecision;
   submitting?: boolean;
+  /** true 表示该审批因超时、重启或已结束（如 40401）被前端收敛为失效态 */
+  expired?: boolean;
 }
 
 /** 前端展示用消息/轮次项 */
@@ -1248,6 +1355,7 @@ export interface ChatEntry {
   type?: string;
   turnId?: string;
   content: string;
+  attachments?: ChatAttachment[];
   attachedFiles?: string[];
   skillNames?: string[];
   reasoning?: string;
@@ -1614,6 +1722,14 @@ export interface WorkflowStageRecord {
   summary: string;
   startedAt?: string;
   finishedAt?: string;
+  /** 可选扩展：绑定的编排图节点 ID */
+  nodeId?: string;
+  /** 可选扩展：该阶段流式输出文本 */
+  output?: string;
+  /** 可选扩展：三泳道实时轨迹列表 */
+  traces?: WorkflowTraceEntry[];
+  /** 可选扩展：该阶段产生的变更文件 Unified Diff 列表 */
+  files?: WorkflowStageFileDiff[];
 }
 
 /** 闭环编排流水线完整运行实例 */
@@ -1639,6 +1755,12 @@ export interface WorkflowRun {
   errorMessage: string | null;
   createdAt: string;
   updatedAt: string;
+  /** 可选扩展：启动时冻结的编排拓扑图快照 */
+  graphSnapshot?: WorkflowGraphRecord;
+  /** 可选扩展：当前活跃流转连线 ID 列表 */
+  activeEdgeIds?: string[];
+  /** 可选扩展：是否处于审测失败回跳状态 */
+  loopTriggered?: boolean;
 }
 
 /** SSE：闭环流水线状态实时更新事件载荷 */
@@ -1646,4 +1768,120 @@ export interface SseWorkflowUpdatedPayload {
   sessionId: string;
   turnId: string;
   run: WorkflowRun;
+}
+
+/* ============================================================================
+   可视化编排图文档与运行态三泳道轨迹契约
+   ============================================================================ */
+
+/** 编排图节点类型 */
+export type WorkflowGraphNodeType = "role" | "gate" | "merge";
+
+/** 编排图节点权限与隔离模式 */
+export type WorkflowGraphPermission = "read_only" | "worktree_write" | "approval" | "checkpoint";
+
+/** 编排图连线语义类型 */
+export type WorkflowGraphEdgeKind = "normal" | "loop";
+
+/** 编排图节点定义 */
+export interface WorkflowGraphNode {
+  id: string;
+  type: WorkflowGraphNodeType;
+  role: OrchestrationRoleId | "custom" | "gate" | "merge" | "delivery";
+  title: string;
+  icon: string;
+  x: number;
+  y: number;
+  harnessId: HarnessId;
+  modelId: string;
+  permission: WorkflowGraphPermission;
+  worktreeGroup?: boolean;
+  prompt?: string;
+  requireApproval?: boolean;
+  invariant?: string;
+  onFail?: "block" | `loop-to:${string}`;
+  maxRounds?: number;
+}
+
+/** 编排图有向边定义 */
+export interface WorkflowGraphEdge {
+  id: string;
+  from: string;
+  to: string;
+  kind: WorkflowGraphEdgeKind;
+  label: string;
+}
+
+/** 持久化编排图文档记录 */
+export interface WorkflowGraphRecord {
+  id: string;
+  name: string;
+  description: string;
+  builtin: boolean;
+  presetId?: string;
+  nodes: WorkflowGraphNode[];
+  edges: WorkflowGraphEdge[];
+  updatedAt: string;
+}
+
+/** 全局编排图集合状态 */
+export interface WorkflowGraphsState {
+  activeGraphId: string;
+  graphs: WorkflowGraphRecord[];
+}
+
+/** 新建/克隆自定义编排图请求体 */
+export interface CreateWorkflowGraphInput {
+  name: string;
+  description?: string;
+  sourceGraphId?: string;
+  nodes?: WorkflowGraphNode[];
+  edges?: WorkflowGraphEdge[];
+  activate?: boolean;
+}
+
+/** 更新编排图请求体 */
+export interface UpdateWorkflowGraphInput {
+  name?: string;
+  description?: string;
+  nodes?: WorkflowGraphNode[];
+  edges?: WorkflowGraphEdge[];
+  activate?: boolean;
+}
+
+/** 激活指定编排图响应体 */
+export interface ActivateWorkflowGraphResult {
+  activeGraphId: string;
+  graph: WorkflowGraphRecord;
+  profile: OrchestrationProfile;
+}
+
+/** 删除自定义编排图响应体 */
+export interface DeleteWorkflowGraphResult {
+  deleted: boolean;
+  id: string;
+  activeGraphId: string;
+}
+
+/** 运行态三泳道标识 */
+export type WorkflowTraceLane = "input" | "model" | "tool";
+
+/** 单条三泳道执行轨迹记录 */
+export interface WorkflowTraceEntry {
+  id: string;
+  lane: WorkflowTraceLane;
+  title: string;
+  status: "running" | "ok" | "error";
+  startedAt: string;
+  finishedAt?: string;
+  durationMs: number;
+  payload?: string;
+}
+
+/** 阶段关联文件 Diff 记录 */
+export interface WorkflowStageFileDiff {
+  filePath: string;
+  additions: number;
+  deletions: number;
+  diffText?: string;
 }

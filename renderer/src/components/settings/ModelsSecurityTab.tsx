@@ -16,8 +16,16 @@ import {
   HARD_DENY_GUARDRAILS,
   normalizeDefaultPermissionMode
 } from "../../utils/permissions";
-import { formatContextWindowTag } from "../../utils/telemetry";
-import { useWorkbench } from "../../stores/workbench";
+import {
+  formatContextWindowTag
+} from "../../utils/telemetry";
+import {
+  formatContextWindowSourceLabel,
+  formatContextWindowTooltip,
+  parseContextWindowOverrideInput,
+  resolveContextWindow
+} from "../../utils/modelContext";
+import { buildModelKey, useWorkbench } from "../../stores/workbench";
 
 /** 判断 API Base URL 是否为本机回环地址（Magpie / Ollama 等可免真实 Key） */
 function isLoopbackBaseUrl(rawUrl: string): boolean {
@@ -140,7 +148,9 @@ const DiscoveredModelPicker: React.FC<{
                 <span className="chip-id">{hasFriendly ? item.displayName : item.id}</span>
                 {hasFriendly && <span className="chip-sub">{item.id}</span>}
                 {typeof item.contextWindow === "number" && item.contextWindow > 0 && (
-                  <span className="chip-sub">{formatContextWindowTag(item.contextWindow)}</span>
+                  <span className="chip-sub" title="由模型发现接口上报的上下文窗口">
+                    发现值 {formatContextWindowTag(item.contextWindow)}
+                  </span>
                 )}
               </button>
             );
@@ -163,6 +173,12 @@ const DiscoveredModelPicker: React.FC<{
 export const ModelsSecurityTab: React.FC = () => {
   const {
     models,
+    discoveredContextWindows,
+    modelContextWindows,
+    modelContextWindowsLoaded,
+    refreshModelContextWindows,
+    setModelContextWindowOverride,
+    clearAllDrafts,
     upsertModel,
     deleteModel,
     testModel,
@@ -174,6 +190,10 @@ export const ModelsSecurityTab: React.FC = () => {
     saveAgentConfig,
     pushToast
   } = useWorkbench();
+
+  // 模型上下文窗口覆盖输入草稿与保存态（key = providerId::modelId）
+  const [ctxOverrideDrafts, setCtxOverrideDrafts] = useState<Record<string, string>>({});
+  const [savingCtxKey, setSavingCtxKey] = useState<string | null>(null);
 
   const [savingDefaultPerm, setSavingDefaultPerm] = useState(false);
   const currentDefaultPermission = normalizeDefaultPermissionMode(agentConfig.defaultPermissionMode);
@@ -226,17 +246,88 @@ export const ModelsSecurityTab: React.FC = () => {
   >({});
   const [savingCardId, setSavingCardId] = useState<string | null>(null);
 
-  /** 打开模型设置 Tab 时自动探测本机 Magpie 状态 */
+  /** 打开模型设置 Tab 时自动探测本机 Magpie 状态并拉取最新上下文窗口解析清单 */
   useEffect(() => {
     let mounted = true;
     setProbingMagpie(true);
+    void refreshModelContextWindows();
     void refreshMagpieStatus(true).finally(() => {
       if (mounted) setProbingMagpie(false);
     });
     return () => {
       mounted = false;
     };
-  }, [refreshMagpieStatus]);
+  }, [refreshMagpieStatus, refreshModelContextWindows]);
+
+  /** 解析指定供应商下某模型的当前上下文窗口与来源 */
+  const resolveProviderModelContext = (providerId: string, modelId: string) => {
+    const key = buildModelKey(providerId, modelId);
+    const serverItem = modelContextWindows[key];
+    if (serverItem) {
+      return {
+        resolution: serverItem,
+        offlineEstimated: false
+      };
+    }
+    const providerDefaultItem = modelContextWindows[buildModelKey(providerId, "*")];
+    const providerDefault =
+      providerDefaultItem && providerDefaultItem.source === "user"
+        ? providerDefaultItem.tokens
+        : undefined;
+    const magpieInfo = magpieStatus?.models.find((item) => item.id === modelId);
+    const discovered =
+      magpieInfo?.contextWindow ??
+      discoveredContextWindows[key] ??
+      discoveredContextWindows[modelId];
+    return {
+      resolution: resolveContextWindow({
+        modelId,
+        providerDefault,
+        discovered
+      }),
+      offlineEstimated: !modelContextWindowsLoaded
+    };
+  };
+
+  const handleSaveContextOverride = async (providerId: string, modelId: string) => {
+    const key = buildModelKey(providerId, modelId);
+    const raw = ctxOverrideDrafts[key] ?? "";
+    const parsed = parseContextWindowOverrideInput(raw);
+    if (!parsed.ok) {
+      pushToast(parsed.error, "error");
+      return;
+    }
+    setSavingCtxKey(key);
+    try {
+      const updated = await setModelContextWindowOverride(providerId, modelId, parsed.tokens);
+      if (updated) {
+        setCtxOverrideDrafts((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    } finally {
+      setSavingCtxKey(null);
+    }
+  };
+
+  const handleResetContextOverride = async (providerId: string, modelId: string) => {
+    const key = buildModelKey(providerId, modelId);
+    setSavingCtxKey(key);
+    try {
+      const updated = await setModelContextWindowOverride(providerId, modelId, 0);
+      if (updated) {
+        setCtxOverrideDrafts((prev) => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    } finally {
+      setSavingCtxKey(null);
+    }
+  };
 
   const currentMagpieProvider = useMemo(
     () =>
@@ -779,6 +870,13 @@ export const ModelsSecurityTab: React.FC = () => {
         </button>
       </div>
 
+      {/* 上下文窗口解析优先级说明 */}
+      <div className="ctx-priority-banner">
+        <strong>上下文窗口解析优先级：</strong>
+        手动覆盖 &gt; 内置规则（如 <code>group/*</code> 1M、<code>mimo-</code>/<code>glm-5</code>/<code>auto/*</code> 256K、<code>claude-*</code> 200K）
+        &gt; 供应商默认 &gt; 接口发现（<code>/v1/models</code>） &gt; 保守估算（128K）。留空或点击「恢复自动」可撤销手动覆盖。
+      </div>
+
       {modelFormOpen && (
         <form className="ext-card" onSubmit={handleSaveModel} style={{ borderColor: "var(--accent)" }}>
           <div className="ext-top">
@@ -953,8 +1051,97 @@ export const ModelsSecurityTab: React.FC = () => {
               <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                 接口地址：<code>{m.baseUrl}</code>
               </div>
-              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                模型列表：<code>{m.models.join(", ")}</code>
+              <div className="model-ctx-list">
+                {m.models.map((modelId) => {
+                  const key = buildModelKey(m.id, modelId);
+                  const { resolution, offlineEstimated } = resolveProviderModelContext(m.id, modelId);
+                  const currentInputValue =
+                    key in ctxOverrideDrafts
+                      ? ctxOverrideDrafts[key]
+                      : resolution.source === "user"
+                        ? String(resolution.tokens)
+                        : "";
+                  const isDirty =
+                    key in ctxOverrideDrafts &&
+                    ctxOverrideDrafts[key].trim() !==
+                      (resolution.source === "user" ? String(resolution.tokens) : "");
+                  const isSaving = savingCtxKey === key;
+                  return (
+                    <div key={modelId} className="model-ctx-row">
+                      <div
+                        className="model-ctx-info"
+                        title={formatContextWindowTooltip(resolution, { offlineEstimated })}
+                      >
+                        <code style={{ fontSize: 12 }}>{modelId}</code>
+                        <span className="model-ctx-tag">
+                          {formatContextWindowTag(resolution.tokens)}
+                        </span>
+                        <span
+                          className={`source-tag ${
+                            resolution.source === "user"
+                              ? "builtin"
+                              : resolution.source === "builtin"
+                                ? "team"
+                                : ""
+                          }`}
+                        >
+                          {formatContextWindowSourceLabel(resolution.source)}
+                          {offlineEstimated ? " · 离线估算" : ""}
+                        </span>
+                        {resolution.conflict && (
+                          <span className="model-ctx-conflict">
+                            ⚠ 发现值 {formatContextWindowTag(resolution.conflict.tokens)} 与内置{" "}
+                            {formatContextWindowTag(resolution.tokens)} 不一致
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="model-ctx-editor">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          className="form-input model-ctx-input"
+                          value={currentInputValue}
+                          disabled={isSaving}
+                          aria-label={`${modelId} 上下文窗口覆盖 tokens`}
+                          placeholder="覆盖 tokens（留空=自动）"
+                          onChange={(e) =>
+                            setCtxOverrideDrafts((prev) => ({
+                              ...prev,
+                              [key]: e.target.value
+                            }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void handleSaveContextOverride(m.id, modelId);
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-subtle"
+                          style={{ padding: "3px 8px", fontSize: 11 }}
+                          disabled={isSaving || !isDirty}
+                          onClick={() => void handleSaveContextOverride(m.id, modelId)}
+                        >
+                          {isSaving ? "保存中…" : "保存"}
+                        </button>
+                        {resolution.source === "user" && (
+                          <button
+                            type="button"
+                            className="btn btn-subtle"
+                            style={{ padding: "3px 8px", fontSize: 11 }}
+                            disabled={isSaving}
+                            onClick={() => void handleResetContextOverride(m.id, modelId)}
+                          >
+                            恢复自动
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
 
               {testRes && (
@@ -1054,6 +1241,27 @@ export const ModelsSecurityTab: React.FC = () => {
           );
         })
       )}
+
+      {/* 本机输入框草稿隐私与一键清理 */}
+      <div className="ext-card">
+        <div className="ext-top">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong>📝 输入框草稿本机记忆</strong>
+            <span className="source-tag">仅本机存储</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-danger"
+            style={{ padding: "4px 10px", fontSize: 11.5 }}
+            onClick={clearAllDrafts}
+          >
+            清空全部草稿
+          </button>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+          未发送的输入框文本与就绪附件元数据仅保存在本机 <code>localStorage</code> 中（最多保留 30 个会话），绝不上传服务端；切换会话、切换编排视图或重启后自动恢复。
+        </div>
+      </div>
     </>
   );
 };

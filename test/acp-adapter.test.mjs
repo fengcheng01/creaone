@@ -10,7 +10,8 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { resolveCliExecutable, spawnCliProcess } from '../src/platform/process.ts';
-import { AcpAdapter, createBuiltinAcpHarnesses, extractAcpModels } from '../src/runtime/harnesses/acp-adapter.ts';
+import { AcpAdapter, acpRuntimeArgs, createBuiltinAcpHarnesses, extractAcpModels } from '../src/runtime/harnesses/acp-adapter.ts';
+import { JsonRpcStdio } from '../src/runtime/harnesses/jsonrpc-stdio.ts';
 import { resolveHarnessExecutable } from '../src/runtime/harnesses/registry.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 
@@ -21,14 +22,16 @@ const mcpServers = { 'creaone-orchestrator': {
 
 function adapter(t, flags = []) {
   const exits = [];
+  const children = [];
   const engine = new AcpAdapter({ id: 'acp-fixture', name: '测试引擎', command: process.execPath, args: [fixture, ...flags] },
     (exe, args, opts) => {
       const process = spawnCliProcess(exe, args, opts);
+      children.push(process);
       exits.push(once(process, 'close'));
       return process;
     });
   t.after(async () => { await engine.close(); await Promise.all(exits); });
-  return { engine, exits };
+  return { engine, exits, children };
 }
 
 const request = (input, overrides = {}) => ({
@@ -36,6 +39,23 @@ const request = (input, overrides = {}) => ({
   input: { content: input }, ...overrides,
 });
 const emptyCallbacks = { emit: () => {}, bind: () => {}, approve: () => false };
+
+test('Antigravity Worker 启动连接失败时清理临时配置目录', async () => {
+  let isolated;
+  const engine = new AcpAdapter({ id: 'antigravity', name: '测试引擎', command: process.execPath, args: [], presetId: 'antigravity' },
+    (_exe, args) => {
+      isolated = args[args.indexOf('--gemini-dir') + 1];
+      assert.ok(existsSync(isolated));
+      throw new Error('模拟连接失败');
+    });
+  try {
+    await assert.rejects(engine.run(request('测试', { depth: 1, executablePath: process.execPath }), emptyCallbacks),
+      { code: 50001 });
+    assert.equal(existsSync(isolated), false);
+  } finally {
+    if (isolated) rmSync(isolated, { recursive: true, force: true });
+  }
+});
 
 test('ACP 探测协议与能力，握手失败也回收探测进程', { timeout: 30000 }, async t => {
   const { engine, exits } = adapter(t);
@@ -113,6 +133,45 @@ test('ACP 取消审批和轮次，子进程忽略取消时强制回收', { timeo
     await Promise.all(exits);
   }
   assert.equal(readFileSync(join(cwd, 'cancelled.txt'), 'utf8'), '收到中止通知');
+});
+
+test('JSON-RPC 忽略 stderr 管道错误并立即拒绝已关闭 stdin 上的请求', { timeout: 15000 }, async t => {
+  const child = spawnCliProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  const rpc = new JsonRpcStdio(child, { notify: () => {}, request: async () => {}, closed: () => {} });
+  t.after(() => rpc.close());
+  const stderrClosed = new Promise(resolve => child.stderr.once('close', resolve));
+  child.stderr.destroy(new Error('stderr pipe closed'));
+  await stderrClosed;
+  assert.equal(rpc.alive, true);
+  child.stdin.destroy();
+  assert.throws(() => rpc.notify('session/cancel'), { code: 50001 });
+  await assert.rejects(rpc.request('session/prompt'), /引擎进程连接已中断/u);
+});
+
+test('JSON-RPC 在 readline 转发 stdout 错误时结束待响应请求', { timeout: 15000 }, async t => {
+  const child = spawnCliProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+  const rpc = new JsonRpcStdio(child, { notify: () => {}, request: async () => {}, closed: () => {} });
+  t.after(() => rpc.close());
+  const rejected = assert.rejects(rpc.request('session/prompt'), { code: 50001 });
+  child.stdout.destroy(new Error('stdout pipe closed'));
+  await rejected;
+  assert.equal(rpc.alive, false);
+});
+
+test('ACP 在 stdin 关闭与轮次取消同时发生时安全结束', { timeout: 15000 }, async t => {
+  const { engine, children, exits } = adapter(t);
+  const controller = new AbortController();
+  const result = engine.run(request('中止', { signal: controller.signal }), {
+    ...emptyCallbacks,
+    approve: async (_, signal) => {
+      children.at(-1).stdin.destroy();
+      controller.abort();
+      await delay(15000, undefined, { signal });
+      return true;
+    },
+  });
+  await assert.rejects(result, { name: 'AbortError' });
+  await Promise.all(exits);
 });
 
 test('Windows ACP 父进程先退出时回收子进程', { skip: process.platform !== 'win32', timeout: 20000 }, async t => {
@@ -369,3 +428,82 @@ async function waitTurn(api, path, id, expected = 'turn_completed') {
   }
   assert.fail('没有收到轮次结束事件');
 }
+
+test('acpRuntimeArgs 为 Antigravity Worker 自动关闭全局自定义插件，且只读 Worker 放行 L1 命令并保留 rawOutput 错误', { timeout: 20000 }, async t => {
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp'] }, 1), ['--include-default-customizations=false']);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp'] }, 1, '/tmp/empty'),
+    ['--include-default-customizations=false', '--gemini-dir', '/tmp/empty']);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp', '--gemini-dir', '/custom'] }, 1, '/tmp/empty'),
+    ['--include-default-customizations=false']);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp', '--gemini_dir=/custom'] }, 1, '/tmp/empty'),
+    ['--include-default-customizations=false']);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp'] }, 0, '/tmp/empty'), []);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp', '--include-default-customizations=true'] }, 1), []);
+  assert.deepEqual(acpRuntimeArgs({ presetId: 'opencode', args: ['acp'] }, 1, '/tmp/empty'), []);
+
+  const cwd = mkdtempSync(join(tmpdir(), 'creaone-acp-readonly-shell-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const script = String.raw`
+    const rl = require('node:readline').createInterface({ input: process.stdin });
+    const send = m => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+    const opts = [{ kind: 'allow_once', optionId: 'yes', name: '允许' }, { kind: 'reject_once', optionId: 'no', name: '拒绝' }];
+    const approvals = new Map();
+    const ask = (callId, toolCall) => {
+      const id = 'perm-' + callId;
+      const p = new Promise(r => approvals.set(id, r));
+      send({ id, method: 'session/request_permission', params: { sessionId: 's1', toolCall: { toolCallId: callId, ...toolCall }, options: opts } });
+      return p;
+    };
+    rl.on('line', async line => {
+      const { id, method, params, result } = JSON.parse(line);
+      if (approvals.has(id)) {
+        approvals.get(id)(result.outcome);
+        approvals.delete(id);
+      } else if (method === 'initialize') {
+        send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+      } else if (method === 'session/new') {
+        send({ id, result: { sessionId: 's1' } });
+      } else if (method === 'session/prompt') {
+        const text = params.prompt[0].text;
+        if (text.endsWith('提前取消')) {
+          send({ id, result: { stopReason: 'cancelled' } });
+          return;
+        }
+        const a = await ask('ro', { kind: 'execute', rawInput: { command: 'git status' } });
+        const b = await ask('pascal', { kind: 'execute', rawInput: { CommandLine: 'Get-ChildItem -Force . | Select-Object Name, Mode, Length' } });
+        const c = await ask('out', { kind: 'execute', rawInput: { command: 'cat ../outside.txt' } });
+        const d = await ask('wr', { kind: 'execute', rawInput: { command: 'echo hi > x.txt' } });
+        send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', toolCallId: 'f1', name: 'mcp_test', kind: 'other', status: 'in_progress' } } });
+        send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'f1', status: 'failed', rawOutput: '权限检查失败：工具被拒绝' } } });
+        send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', toolCallId: 'r1', kind: 'read', title: 'Read example.ts', status: 'pending' } } });
+        send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'r1', locations: [{ path: 'src/example.ts' }], status: 'in_progress' } } });
+        send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'r1', status: 'completed' } } });
+        send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: [a.optionId, b.optionId, c.optionId, d.optionId].join(',') } } } });
+        send({ id, result: { stopReason: 'end_turn' } });
+      }
+    });
+  `;
+  const engine = new AcpAdapter({ id: 'acp-ro', name: 'ReadOnlyTest', command: process.execPath, args: ['-e', script] });
+  t.after(async () => { await engine.close(); });
+  const approvedTools = [];
+  const events = [];
+  await engine.run(request('测试只读', { cwd, depth: 1, worker: { mode: 'read_only', hasWorkspace: true } }), {
+    bind: () => {},
+    emit: (type, data) => events.push({ type, ...data }),
+    approve: tool => { approvedTools.push(tool); return true; },
+  });
+  assert.deepEqual(approvedTools.map(item => [item.toolName, item.riskLevel, item.commandOrPath]), [
+    ['run_shell', 'L1', 'git status'],
+    ['run_shell', 'L1', 'Get-ChildItem -Force . | Select-Object Name, Mode, Length'],
+  ]);
+  assert.equal(events.find(e => e.type === 'text_delta')?.delta, 'yes,yes,no,no');
+  assert.match(events.find(e => e.type === 'tool_result')?.summary ?? '', /权限检查失败：工具被拒绝/u);
+  assert.deepEqual(events.filter(e => e.type === 'tool_call' && e.callId === 'r1').map(e => [e.toolName, e.args.path]), [
+    ['read_file', undefined], ['read_file', 'src/example.ts'],
+  ]);
+
+  await assert.rejects(
+    engine.run(request('提前取消', { cwd, depth: 1, worker: { mode: 'read_only', hasWorkspace: true } }), emptyCallbacks),
+    { code: 50001, message: /提前中止/u },
+  );
+});

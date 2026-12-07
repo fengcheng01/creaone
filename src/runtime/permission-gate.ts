@@ -1,21 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import { within } from '../platform/paths.ts';
-import type { Decision, PermissionMode, Publish, Risk } from '../shared/contract.ts';
+import type { Decision, PendingApprovalRecord, PermissionMode, Publish, Risk } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
+import type { IslandPendingApproval } from './island-bridge.ts';
 
-export function persistentPermissionGate(store: Store, publish: Publish) {
+type PendingObserver = (approvals: IslandPendingApproval[]) => void;
+export const workerToolCallId = (taskId: string, callId: string) => taskId + ':' + callId;
+
+export function persistentPermissionGate(store: Store, publish: Publish, onPendingChanged?: PendingObserver) {
   return new PermissionGate((type, data) => {
     if ((type === 'approval_required' || type === 'approval_resolved') && 'sessionId' in data) {
       store.append(data.sessionId, 'system', type, data);
     }
     publish(type, data);
-  });
+  }, undefined, onPendingChanged);
 }
 
 interface Request {
   sessionId: string;
   turnId: string;
+  taskId?: string;
   workspaceId: string;
   callId: string;
   toolName: string;
@@ -84,13 +89,19 @@ function approvalCopy(request: Request, allowSession: boolean) {
 export class PermissionGate {
   private readonly publish: Publish;
   private readonly timeoutMs: number;
-  private readonly pending = new Map<string, { request: Request; complete: (decision: Decision, error?: unknown, recordGrant?: boolean) => void }>();
+  private readonly onPendingChanged?: PendingObserver;
+  private readonly pending = new Map<string, {
+    request: Request;
+    record: PendingApprovalRecord;
+    complete: (decision: Decision, error?: unknown, recordGrant?: boolean) => void;
+  }>();
   private readonly grants = new Map<string, Map<string, string>>();
   private readonly fsReadGrants = new Map<string, Set<string>>();
 
-  constructor(publish: Publish, timeoutMs = 120_000) {
+  constructor(publish: Publish, timeoutMs = 120_000, onPendingChanged?: PendingObserver) {
     this.publish = publish;
     this.timeoutMs = timeoutMs;
+    this.onPendingChanged = onPendingChanged;
   }
 
   wait(request: Request, signal: AbortSignal): Promise<boolean> {
@@ -133,10 +144,16 @@ export class PermissionGate {
 
     return new Promise((resolve, reject) => {
       const approvalId = randomUUID();
+      const record: PendingApprovalRecord = {
+        sessionId, turnId, approvalId, callId: request.taskId ? workerToolCallId(request.taskId, callId) : callId,
+        toolName, riskLevel, commandOrPath, guardrailReason, allowSession,
+        title, detail, sessionGrantLabel: allowSession ? sessionGrantLabel : undefined,
+      };
       const complete = (decision: Decision, error?: unknown, recordGrant = true) => {
         if (!this.pending.delete(approvalId)) return;
         clearTimeout(timer);
         signal.removeEventListener('abort', abort);
+        this.notifyPendingChanged();
         try {
           this.publish('approval_resolved', { sessionId, turnId, approvalId, decision });
         } catch (publishError) {
@@ -150,12 +167,10 @@ export class PermissionGate {
       const abort = () => complete('reject', signal.reason);
       const timer = setTimeout(() => complete('reject'), this.timeoutMs);
       signal.addEventListener('abort', abort, { once: true });
-      this.pending.set(approvalId, { request: { ...request, riskLevel, allowSession }, complete });
+      this.pending.set(approvalId, { request: { ...request }, record, complete });
       try {
-        this.publish('approval_required', {
-          sessionId, turnId, approvalId, callId, toolName, riskLevel, commandOrPath, guardrailReason, allowSession,
-          title, detail, sessionGrantLabel: allowSession ? sessionGrantLabel : undefined,
-        });
+        this.publish('approval_required', record);
+        this.notifyPendingChanged();
       } catch (error) {
         clearTimeout(timer);
         signal.removeEventListener('abort', abort);
@@ -163,6 +178,10 @@ export class PermissionGate {
         reject(error);
       }
     });
+  }
+
+  private notifyPendingChanged() {
+    this.onPendingChanged?.([...this.pending.values()].map(({ request: { turnId, taskId } }) => ({ turnId, taskId })));
   }
 
   private grant(request: Request) {
@@ -178,8 +197,8 @@ export class PermissionGate {
       this.grants.set(sessionId, scopes);
     }
     // 同目录树或同作用域内的并行审批共享此次授权。
-    for (const { request: other, complete } of [...this.pending.values()]) {
-      if (other.sessionId !== sessionId || other.workspaceId !== workspaceId || !other.allowSession) continue;
+    for (const { request: other, record, complete } of [...this.pending.values()]) {
+      if (other.sessionId !== sessionId || other.workspaceId !== workspaceId || !record.allowSession) continue;
       const matches = grantDirectory
         ? other.grantDirectory && within(grantDirectory, other.grantDirectory)
         : !other.grantDirectory && grantScopeOf(other) === scope;
@@ -190,7 +209,7 @@ export class PermissionGate {
   resolve(id: string, decision: Decision, reason?: string) {
     const entry = this.pending.get(id);
     if (!entry) throw new ApiError(40401, '审批不存在或已结束');
-    if ((entry.request.riskLevel === 'L3' || entry.request.allowSession === false) && decision === 'allow_session') {
+    if ((entry.record.riskLevel === 'L3' || !entry.record.allowSession) && decision === 'allow_session') {
       throw new ApiError(40001, '该高风险或越界操作只允许本次放行或拒绝');
     }
     entry.complete(decision, decision === 'reject' && reason?.trim()
@@ -199,7 +218,11 @@ export class PermissionGate {
   }
 
   hasPending(sessionId: string) {
-    return [...this.pending.values()].some(({ request }) => request.sessionId === sessionId);
+    return [...this.pending.values()].some(({ record }) => record.sessionId === sessionId);
+  }
+
+  listPending(sessionId: string): PendingApprovalRecord[] {
+    return [...this.pending.values()].flatMap(({ record }) => record.sessionId === sessionId ? [{ ...record }] : []);
   }
 
   forget(sessionId: string) {

@@ -6,16 +6,19 @@ import type { SQLInputValue } from 'node:sqlite';
 import {
   agentConfigPatchSchema, agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_SCENES, DEFAULT_TITLE, DEFAULT_UPDATE_CONFIG,
   activeWorkflowStatuses, NATIVE_HARNESS, orchestrationProfileSchema, PERSONAL_WORKSPACE_ID, schemas, updateConfigSchema,
+  workflowGraphsStateSchema,
 } from '../shared/contract.ts';
 import type {
   AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DiscoveredSkill, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent,
   HostBridge, Input, McpConnection, McpServer, Memory, ModelProvider,
   Plugin, Role, SaveWorkspaceProjectActionsInput, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
-  OrchestrationProfilePatch, WorkflowRun,
+  CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
+  WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
+import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
 import { migrate } from './schema.ts';
 
@@ -77,25 +80,29 @@ const mutableTaskColumns = {
 } as const;
 
 type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'stages' | 'checkpointIds';
-type WorkflowRow = Omit<WorkflowRun, WorkflowJsonKey> & Record<WorkflowJsonKey, string>;
+type WorkflowVisual = Pick<WorkflowRun, 'activeEdgeIds' | 'loopTriggered'>;
+type WorkflowRow = Omit<WorkflowRun, WorkflowJsonKey | keyof WorkflowVisual | 'graphSnapshot'> & Record<WorkflowJsonKey, string> & {
+  graphSnapshot: string | null; runtimeVisual: string | null;
+};
 type CreateWorkflowRun = Pick<WorkflowRun, 'sessionId' | 'workspaceId' | 'turnId' | 'mode' | 'prompt' | 'status' |
-  'currentPhase' | 'maxRounds' | 'profileSnapshot'>;
+  'currentPhase' | 'maxRounds' | 'profileSnapshot' | 'graphSnapshot'> & WorkflowVisual;
 const mutableWorkflowColumns = {
   status: 'status', currentPhase: 'current_phase', round: 'round', specMd: 'spec_md', tasksMd: 'tasks_md',
   reviews: 'reviews_json', stages: 'stages_json', finalReportMd: 'final_report_md', haltReason: 'halt_reason',
   checkpointIds: 'checkpoint_ids_json', errorMessage: 'error_message',
 } as const;
-export type WorkflowRunPatch = Partial<Pick<WorkflowRun, keyof typeof mutableWorkflowColumns>>;
+export type WorkflowRunPatch = Partial<Pick<WorkflowRun, keyof typeof mutableWorkflowColumns>> & WorkflowVisual;
 const workflowColumns = 'id, session_id AS sessionId, workspace_id AS workspaceId, turn_id AS turnId, mode, prompt, ' +
   'status, current_phase AS currentPhase, round, max_rounds AS maxRounds, profile_snapshot_json AS profileSnapshot, ' +
   'spec_md AS specMd, tasks_md AS tasksMd, reviews_json AS reviews, stages_json AS stages, final_report_md AS finalReportMd, ' +
   'halt_reason AS haltReason, checkpoint_ids_json AS checkpointIds, error_message AS errorMessage, ' +
-  'created_at AS createdAt, updated_at AS updatedAt';
+  'graph_snapshot_json AS graphSnapshot, runtime_visual_json AS runtimeVisual, created_at AS createdAt, updated_at AS updatedAt';
 const workflowStatuses = activeWorkflowStatuses.map(() => '?').join(',');
 
-function workflowValue({ profileSnapshot, reviews, stages, checkpointIds, ...row }: WorkflowRow): WorkflowRun {
+function workflowValue({ profileSnapshot, reviews, stages, checkpointIds, graphSnapshot, runtimeVisual, ...row }: WorkflowRow): WorkflowRun {
   return { ...row, profileSnapshot: JSON.parse(profileSnapshot), reviews: JSON.parse(reviews),
-    stages: JSON.parse(stages), checkpointIds: JSON.parse(checkpointIds) };
+    stages: JSON.parse(stages), checkpointIds: JSON.parse(checkpointIds),
+    ...(graphSnapshot && { graphSnapshot: JSON.parse(graphSnapshot) }), ...(runtimeVisual && JSON.parse(runtimeVisual)) };
 }
 
 function taskValue({ filesJson, ...task }: AgentTaskRow): StoredAgentTask {
@@ -469,28 +476,159 @@ export class Store {
   }
 
   patchOrchestrationProfile({ roles, ...patch }: OrchestrationProfilePatch) {
-    const current = this.orchestrationProfile();
-    const preset = patch.presetId !== current.presetId && ORCHESTRATION_PRESETS.find(item => item.id === patch.presetId);
-    const baseRoles = preset ? presetRoleConfigs(preset) : current.roles;
-    const next = orchestrationProfileSchema.parse({
-      ...current, ...patch, roles: mapOrchestrationRoles(role => ({
-        ...baseRoles[role],
-        ...(roles?.[role]?.harnessId && roles[role].harnessId !== baseRoles[role].harnessId ? { modelId: '' } : {}),
-        ...roles?.[role],
-      })),
+    return this.transaction(() => {
+      const current = this.orchestrationProfile();
+      const state = this.workflowGraphs();
+      const preset = patch.presetId !== current.presetId && ORCHESTRATION_PRESETS.find(item => item.id === patch.presetId);
+      const baseRoles = preset ? presetRoleConfigs(preset) : current.roles;
+      const next = orchestrationProfileSchema.parse({
+        ...current, ...patch, roles: mapOrchestrationRoles(role => ({
+          ...baseRoles[role],
+          ...(roles?.[role]?.harnessId && roles[role].harnessId !== baseRoles[role].harnessId ? { modelId: '' } : {}),
+          ...roles?.[role],
+        })),
+      });
+      const graph = this.findWorkflowGraph(state, state.activeGraphId);
+      this.saveOrchestrationProfile(next);
+      this.saveWorkflowGraph(state, syncGraphWithProfile({ ...graph, updatedAt: now() }, next), false, false);
+      return next;
     });
+  }
+
+  private saveOrchestrationProfile(profile: OrchestrationProfile) {
     this.run("INSERT INTO app_settings VALUES ('orchestration_profile',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-      JSON.stringify(next));
-    return next;
+      JSON.stringify(profile));
+  }
+
+  workflowGraphs(): WorkflowGraphsState {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='orchestration_graphs'");
+    const builtins = ORCHESTRATION_PRESETS.map(preset => createBuiltinWorkflowGraph(preset));
+    if (row) {
+      const saved = workflowGraphsStateSchema.parse(JSON.parse(row.value));
+      return { activeGraphId: saved.activeGraphId, graphs: [
+        ...builtins.map(graph => {
+          const copy = saved.graphs.find(item => item.id === graph.id);
+          if (!copy?.builtin) return copy ?? graph;
+          const missingLoops = graph.edges.filter(edge => edge.kind === 'loop'
+            && !copy.edges.some(item => item.id === edge.id
+              || (item.kind === edge.kind && item.from === edge.from && item.to === edge.to))
+            && copy.nodes.some(node => node.id === edge.to)
+            && copy.nodes.some(node => node.id === edge.from && node.onFail?.startsWith('loop-to:')
+              && (node.onFail === 'loop-to:' + edge.to
+                // A default review declaration also permits the backend loop dispatched under R2/R3.
+                || node.onFail === graph.nodes.find(item => item.id === node.id)?.onFail)));
+          return { ...copy, edges: [...copy.edges, ...missingLoops] };
+        }),
+        ...saved.graphs.filter(graph => !graph.builtin),
+      ] };
+    }
+    const profile = this.orchestrationProfile();
+    const activeGraphId = builtins.find(graph => graph.id === profile.presetId)?.id ?? 'all-star';
+    return { activeGraphId, graphs: builtins.map(graph => graph.id === activeGraphId ? syncGraphWithProfile(graph, profile) : graph) };
+  }
+
+  private findWorkflowGraph(state: WorkflowGraphsState, id: string) {
+    const graph = state.graphs.find(item => item.id === id);
+    if (!graph) throw new ApiError(40401, '编排图不存在');
+    return graph;
+  }
+
+  private saveWorkflowGraphs(state: WorkflowGraphsState) {
+    const defaults = new Map(ORCHESTRATION_PRESETS.map(preset => [preset.id, JSON.stringify(createBuiltinWorkflowGraph(preset))]));
+    const graphs = state.graphs.filter(graph => JSON.stringify(graph) !== defaults.get(graph.id));
+    this.run("INSERT INTO app_settings VALUES ('orchestration_graphs',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify({ ...state, graphs }));
+  }
+
+  private syncProfileFromGraph(graph: WorkflowGraphRecord) {
+    const current = this.orchestrationProfile();
+    const profile = orchestrationProfileSchema.parse({ ...current, ...extractProfilePatchFromGraph(graph, current) });
+    this.saveOrchestrationProfile(profile);
+    return profile;
+  }
+
+  private saveWorkflowGraph(state: WorkflowGraphsState, graph: WorkflowGraphRecord, activate: boolean, syncProfile = true) {
+    const index = state.graphs.findIndex(item => item.id === graph.id);
+    if (index === -1) state.graphs.push(graph);
+    else state.graphs[index] = graph;
+    if (activate) state.activeGraphId = graph.id;
+    if (syncProfile && state.activeGraphId === graph.id) this.syncProfileFromGraph(graph);
+    this.saveWorkflowGraphs(state);
+    return graph;
+  }
+
+  createWorkflowGraph({ name, description, sourceGraphId, nodes, edges, activate }: CreateWorkflowGraphInput) {
+    return this.transaction(() => {
+      const state = this.workflowGraphs();
+      const source = this.findWorkflowGraph(state, sourceGraphId ?? state.activeGraphId);
+      const slug = name.toLowerCase().replace(/[^a-z0-9]+/gu, '-').slice(0, 80).replace(/^-|-$/gu, '') || 'graph';
+      let id: string;
+      do { id = 'custom-' + slug + '-' + randomUUID().slice(0, 8); } while (state.graphs.some(graph => graph.id === id));
+      const graph = { id, name, description: description ?? source.description, builtin: false,
+        nodes: nodes ?? source.nodes, edges: edges ?? source.edges, updatedAt: now() };
+      validateWorkflowGraph(graph.nodes, graph.edges);
+      return this.saveWorkflowGraph(state, graph, activate === true);
+    });
+  }
+
+  updateWorkflowGraph(id: string, { activate, ...patch }: UpdateWorkflowGraphInput) {
+    return this.transaction(() => {
+      const state = this.workflowGraphs();
+      const current = this.findWorkflowGraph(state, id);
+      if (current.builtin && patch.name !== undefined && patch.name !== current.name) {
+        throw new ApiError(40001, '内置编排图不可改名');
+      }
+      const graph = { ...current, ...patch, updatedAt: now() };
+      validateWorkflowGraph(graph.nodes, graph.edges);
+      return this.saveWorkflowGraph(state, graph, activate === true);
+    });
+  }
+
+  activateWorkflowGraph(id: string) {
+    return this.transaction(() => {
+      const state = this.workflowGraphs();
+      const graph = this.findWorkflowGraph(state, id);
+      state.activeGraphId = id;
+      const profile = this.syncProfileFromGraph(graph);
+      this.saveWorkflowGraphs(state);
+      return { activeGraphId: id, graph, profile };
+    });
+  }
+
+  resetWorkflowGraph(id: string) {
+    return this.transaction(() => {
+      const state = this.workflowGraphs();
+      const graph = this.findWorkflowGraph(state, id);
+      const preset = graph.builtin && ORCHESTRATION_PRESETS.find(item => item.id === id);
+      if (!preset) throw new ApiError(40001, '仅内置编排图可恢复默认拓扑');
+      return this.saveWorkflowGraph(state, createBuiltinWorkflowGraph(preset, now()), false);
+    });
+  }
+
+  deleteWorkflowGraph(id: string) {
+    return this.transaction(() => {
+      const state = this.workflowGraphs();
+      const graph = this.findWorkflowGraph(state, id);
+      if (graph.builtin) throw new ApiError(40301, '内置编排图不可删除');
+      state.graphs = state.graphs.filter(item => item.id !== id);
+      if (state.activeGraphId === id) {
+        state.activeGraphId = 'all-star';
+        this.syncProfileFromGraph(this.findWorkflowGraph(state, state.activeGraphId));
+      }
+      this.saveWorkflowGraphs(state);
+      return { deleted: true as const, id, activeGraphId: state.activeGraphId };
+    });
   }
 
   createWorkflowRun(input: CreateWorkflowRun) {
     const id = randomUUID();
     const timestamp = now();
+    const { graphSnapshot, activeEdgeIds, loopTriggered } = input;
     this.run('INSERT INTO workflow_runs (id,session_id,workspace_id,turn_id,mode,prompt,status,current_phase,max_rounds,' +
-      'profile_snapshot_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+      'profile_snapshot_json,graph_snapshot_json,runtime_visual_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     id, input.sessionId, input.workspaceId, input.turnId, input.mode, input.prompt, input.status, input.currentPhase,
-    input.maxRounds, JSON.stringify(input.profileSnapshot), timestamp, timestamp);
+    input.maxRounds, JSON.stringify(input.profileSnapshot), graphSnapshot ? JSON.stringify(graphSnapshot) : null,
+    activeEdgeIds !== undefined || loopTriggered !== undefined ? JSON.stringify({ activeEdgeIds, loopTriggered }) : null, timestamp, timestamp);
     return this.workflowRun(id);
   }
 
@@ -506,14 +644,19 @@ export class Store {
       sessionId).map(workflowValue);
   }
 
-  updateWorkflowRun(id: string, patch: WorkflowRunPatch) {
-    const keys = (Object.keys(mutableWorkflowColumns) as (keyof WorkflowRunPatch)[]).filter(key => patch[key] !== undefined);
-    if (keys.length) {
-      this.run('UPDATE workflow_runs SET ' + keys.map(key => mutableWorkflowColumns[key] + '=?').join(',') +
-        ',updated_at=? WHERE id=?', ...keys.map(key => {
-        const value = patch[key]!;
-        return Array.isArray(value) ? JSON.stringify(value) : value;
-      }), now(), id);
+  updateWorkflowRun(id: string, { activeEdgeIds, loopTriggered, ...patch }: WorkflowRunPatch) {
+    const keys = (Object.keys(mutableWorkflowColumns) as (keyof typeof patch)[]).filter(key => patch[key] !== undefined);
+    const setters = keys.map(key => mutableWorkflowColumns[key] + '=?');
+    const values: SQLInputValue[] = keys.map(key => {
+      const value = patch[key]!;
+      return Array.isArray(value) ? JSON.stringify(value) : value;
+    });
+    if (activeEdgeIds !== undefined || loopTriggered !== undefined) {
+      setters.push("runtime_visual_json=json_patch(COALESCE(runtime_visual_json,'{}'), ?)");
+      values.push(JSON.stringify({ activeEdgeIds, loopTriggered }));
+    }
+    if (setters.length) {
+      this.run('UPDATE workflow_runs SET ' + setters.join(',') + ',updated_at=? WHERE id=?', ...values, now(), id);
     }
     return this.workflowRun(id);
   }
@@ -527,9 +670,34 @@ export class Store {
         const finishedAt = now();
         this.updateWorkflowRun(run.id, {
           status: 'cancelled', currentPhase: 'cancelled', errorMessage: '运行时退出，流水线已中止',
+          ...(run.activeEdgeIds !== undefined && { activeEdgeIds: [] }),
+          ...(run.loopTriggered !== undefined && { loopTriggered: false }),
           stages: run.stages.map(stage => stage.status === 'queued' || stage.status === 'running'
-            ? { ...stage, status: 'cancelled', finishedAt } : stage),
+            ? { ...stage, status: 'cancelled', finishedAt, traces: stage.traces?.map(trace => trace.status === 'running'
+              ? { ...trace, status: 'error', finishedAt, durationMs: Math.max(trace.durationMs, Date.parse(finishedAt) - Date.parse(trace.startedAt)) }
+              : trace) } : stage),
         });
+      }
+    });
+  }
+
+  recoverInterruptedApprovals() {
+    this.transaction(() => {
+      const pending = this.all<{ sessionId: string; approvalId: string; turnId: string }>(`
+        WITH approvals AS (
+          SELECT session_id, seq, type, json_extract(payload_json, '$.approvalId') AS approvalId,
+            json_extract(payload_json, '$.turnId') AS turnId
+          FROM events WHERE type IN ('approval_required', 'approval_resolved') AND json_valid(payload_json)
+        )
+        SELECT session_id AS sessionId, approvalId, turnId FROM approvals
+        WHERE typeof(approvalId) = 'text' AND approvalId <> ''
+        GROUP BY session_id, approvalId
+        HAVING count(*) FILTER (WHERE type = 'approval_resolved') = 0
+          AND typeof(turnId) = 'text' AND turnId <> ''
+        ORDER BY min(seq)
+      `);
+      for (const { sessionId, approvalId, turnId } of pending) {
+        this.append(sessionId, 'system', 'approval_resolved', { sessionId, turnId, approvalId, decision: 'reject' });
       }
     });
   }
@@ -552,6 +720,15 @@ export class Store {
     this.session(id);
     return this.all<EventRow>('SELECT id,session_id AS sessionId,seq,role,type,payload_json AS payloadJson,created_at AS createdAt FROM events WHERE session_id=? ORDER BY seq', id)
       .map(({ payloadJson, ...row }) => ({ ...row, payload: JSON.parse(payloadJson) as HistoryEvent['payload'] }));
+  }
+
+  sentAttachmentIds(sessionId: string): Set<string> {
+    const rows = this.all<{ id: string }>(
+      `SELECT DISTINCT attachment.value ->> 'id' AS id
+       FROM events, json_each(payload_json, '$.attachments') AS attachment
+       WHERE events.session_id=? AND events.type='user_message'
+         AND json_type(attachment.value, '$.id')='text' AND attachment.value ->> 'path' IS NULL`, sessionId);
+    return new Set(rows.map(row => row.id));
   }
 
   append(id: string, role: Role, type: string, payload: object) {

@@ -51,6 +51,8 @@ export const OrchestrationTab: React.FC = () => {
     refreshOrchestrationConfig,
     updateOrchestrationProfile,
     setSettingsTab,
+    closeSettings,
+    openOrchestratorStudio,
     pushToast
   } = useWorkbench();
 
@@ -201,11 +203,24 @@ export const OrchestrationTab: React.FC = () => {
               点击预设一键填充「规划 / 前端 / 后端 / 只读审测」四角色执行引擎；也可在下方自由微调形成自定义组合。
             </div>
           </div>
-          <span className={`source-tag ${matchingPresetId === "custom" ? "team" : "builtin"}`}>
-            {matchingPresetId === "custom"
-              ? "当前：自定义组合"
-              : `当前匹配：${orchestrationPresets.find((p) => p.id === matchingPresetId)?.name ?? matchingPresetId}`}
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span className={`source-tag ${matchingPresetId === "custom" ? "team" : "builtin"}`}>
+              {matchingPresetId === "custom"
+                ? "当前：自定义组合"
+                : `当前匹配：${orchestrationPresets.find((p) => p.id === matchingPresetId)?.name ?? matchingPresetId}`}
+            </span>
+            <button
+              type="button"
+              className="btn btn-subtle"
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              onClick={() => {
+                closeSettings();
+                openOrchestratorStudio("design");
+              }}
+            >
+              🎨 打开可视化编排画布
+            </button>
+          </div>
         </div>
 
         <div className="orch-preset-grid">

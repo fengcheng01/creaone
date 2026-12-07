@@ -1,0 +1,301 @@
+/**
+ * 全局待审批队列、历史僵尸审批自动收敛与 40401 失效处理单元测试
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import { projectEventsToChatEntries } from "../src/utils/harness.ts";
+import {
+  collectOrphanPendingApprovals,
+  isApprovalExpiredOrNotFoundError,
+  reconcileChatEntriesWithActiveApprovals,
+  reconcileChatEntryApprovalStatus,
+  removePendingApproval,
+  selectStudioPendingApprovals,
+  upsertPendingApproval
+} from "../src/utils/approvals.ts";
+import { resolveApprovalStatusLabel } from "../src/utils/chatUi.ts";
+
+function makePendingRecord(overrides = {}) {
+  return {
+    approvalId: "appr-1",
+    sessionId: "sess-1",
+    turnId: "turn-1",
+    callId: "call-1",
+    toolName: "run_shell",
+    riskLevel: "L3",
+    commandOrPath: "npm test",
+    title: "允许执行终端命令？",
+    detail: "在工作区执行单元测试",
+    allowSession: false,
+    ...overrides
+  };
+}
+
+test("projectEventsToChatEntries 自动收敛已结束轮次（turn_completed / turn_error）遗留的僵尸 pending 审批", () => {
+  const events = [
+    // 轮次 1：正常完成，但缺失 approval_resolved（遗留僵尸审批）+ 一条正常已决议审批
+    {
+      id: "e1",
+      sessionId: "s1",
+      seq: 1,
+      role: "assistant",
+      type: "turn_started",
+      payload: { turnId: "t1", scene: "coding", modelId: "gpt-4o" },
+      createdAt: "2026-12-07T10:00:00.000Z"
+    },
+    {
+      id: "e2",
+      sessionId: "s1",
+      seq: 2,
+      role: "tool",
+      type: "approval_required",
+      payload: {
+        turnId: "t1",
+        approvalId: "appr-zombie-1",
+        callId: "c1",
+        toolName: "run_shell",
+        riskLevel: "L3",
+        title: "允许执行命令？",
+        detail: "",
+        commandOrPath: "npm test"
+      },
+      createdAt: "2026-12-07T10:00:01.000Z"
+    },
+    {
+      id: "e3",
+      sessionId: "s1",
+      seq: 3,
+      role: "tool",
+      type: "approval_required",
+      payload: {
+        turnId: "t1",
+        approvalId: "appr-ok-1",
+        callId: "c2",
+        toolName: "write_file",
+        riskLevel: "L2",
+        title: "允许写入文件？",
+        detail: "",
+        commandOrPath: "src/app.ts"
+      },
+      createdAt: "2026-12-07T10:00:02.000Z"
+    },
+    {
+      id: "e4",
+      sessionId: "s1",
+      seq: 4,
+      role: "tool",
+      type: "approval_resolved",
+      payload: { turnId: "t1", approvalId: "appr-ok-1", decision: "allow_once" },
+      createdAt: "2026-12-07T10:00:03.000Z"
+    },
+    {
+      id: "e5",
+      sessionId: "s1",
+      seq: 5,
+      role: "assistant",
+      type: "turn_completed",
+      payload: { turnId: "t1", finishReason: "stop" },
+      createdAt: "2026-12-07T10:00:04.000Z"
+    },
+    // 轮次 2：报错结束（turn_error），存在遗留审批
+    {
+      id: "e6",
+      sessionId: "s1",
+      seq: 6,
+      role: "assistant",
+      type: "turn_started",
+      payload: { turnId: "t2", scene: "coding" },
+      createdAt: "2026-12-07T10:01:00.000Z"
+    },
+    {
+      id: "e7",
+      sessionId: "s1",
+      seq: 7,
+      role: "tool",
+      type: "approval_required",
+      payload: {
+        turnId: "t2",
+        approvalId: "appr-zombie-2",
+        callId: "c3",
+        toolName: "run_shell",
+        riskLevel: "L3",
+        title: "允许运行脚本？",
+        detail: "",
+        commandOrPath: "pwsh -Command test"
+      },
+      createdAt: "2026-12-07T10:01:01.000Z"
+    },
+    {
+      id: "e8",
+      sessionId: "s1",
+      seq: 8,
+      role: "assistant",
+      type: "turn_error",
+      payload: { turnId: "t2", message: "执行超时" },
+      createdAt: "2026-12-07T10:01:02.000Z"
+    },
+    // 轮次 3：仍在进行中，尚未结束，应保留 pending
+    {
+      id: "e9",
+      sessionId: "s1",
+      seq: 9,
+      role: "assistant",
+      type: "turn_started",
+      payload: { turnId: "t3", scene: "coding" },
+      createdAt: "2026-12-07T10:02:00.000Z"
+    },
+    {
+      id: "e10",
+      sessionId: "s1",
+      seq: 10,
+      role: "tool",
+      type: "approval_required",
+      payload: {
+        turnId: "t3",
+        approvalId: "appr-active-3",
+        callId: "c4",
+        toolName: "run_shell",
+        riskLevel: "L3",
+        title: "等待确认",
+        detail: "",
+        commandOrPath: "git status"
+      },
+      createdAt: "2026-12-07T10:02:01.000Z"
+    }
+  ];
+
+  const entries = projectEventsToChatEntries(events);
+  assert.equal(entries.length, 3);
+
+  const t1Zombie = entries[0].approvals.find((a) => a.approvalId === "appr-zombie-1");
+  const t1Allowed = entries[0].approvals.find((a) => a.approvalId === "appr-ok-1");
+  assert.equal(t1Zombie?.status, "reject");
+  assert.equal(t1Zombie?.expired, true);
+  assert.equal(t1Allowed?.status, "allow_once");
+  assert.equal(t1Allowed?.expired, undefined);
+
+  const t2Zombie = entries[1].approvals.find((a) => a.approvalId === "appr-zombie-2");
+  assert.equal(t2Zombie?.status, "reject");
+  assert.equal(t2Zombie?.expired, true);
+
+  const t3Active = entries[2].approvals.find((a) => a.approvalId === "appr-active-3");
+  assert.equal(t3Active?.status, "pending");
+});
+
+test("pendingApprovals 增删去重、40401 失效识别与状态收敛", () => {
+  const r1 = makePendingRecord({ approvalId: "a1", turnId: "wf-turn" });
+  const r2 = makePendingRecord({ approvalId: "a2", turnId: "chat-turn", riskLevel: "L2", allowSession: true });
+
+  let queue = upsertPendingApproval([], r1);
+  queue = upsertPendingApproval(queue, r2);
+  // 重复写入相同 approvalId 应去重替换而非追加
+  queue = upsertPendingApproval(queue, { ...r1, title: "更新后标题" });
+  assert.equal(queue.length, 2);
+  assert.equal(queue[0].title, "更新后标题");
+
+  queue = removePendingApproval(queue, "a1");
+  assert.deepEqual(
+    queue.map((item) => item.approvalId),
+    ["a2"]
+  );
+
+  // 40401 与 HTTP 404 审批失效错误识别
+  assert.equal(isApprovalExpiredOrNotFoundError({ code: 40401, message: "审批不存在或已结束", status: 404 }), true);
+  assert.equal(isApprovalExpiredOrNotFoundError({ code: 50001, message: "审批已结束", status: 404 }), true);
+  assert.equal(isApprovalExpiredOrNotFoundError({ code: 50001, message: "网络超时", status: 500 }), false);
+  assert.equal(isApprovalExpiredOrNotFoundError(null), false);
+
+  // 40401 发生时立即将卡片收敛为 reject + expired，移除可点击按钮
+  const initialEntries = [
+    {
+      id: "turn-1",
+      role: "assistant",
+      turnId: "turn-1",
+      content: "",
+      toolCalls: [],
+      approvals: [
+        {
+          approvalId: "a-expired",
+          callId: "c1",
+          toolName: "run_shell",
+          riskLevel: "L3",
+          title: "允许执行？",
+          detail: "",
+          commandOrPath: "npm test",
+          status: "pending",
+          submitting: true
+        }
+      ]
+    }
+  ];
+
+  const settled = reconcileChatEntryApprovalStatus(initialEntries, "a-expired", {
+    status: "reject",
+    submitting: false,
+    expired: true
+  });
+  assert.equal(settled[0].approvals[0].status, "reject");
+  assert.equal(settled[0].approvals[0].submitting, false);
+  assert.equal(settled[0].approvals[0].expired, true);
+  assert.equal(resolveApprovalStatusLabel("reject", true), "⏱ 已失效/已结束");
+  assert.equal(resolveApprovalStatusLabel("reject", false), "✕ 已拒绝执行");
+});
+
+test("权威活跃列表收敛僵尸卡片、Studio 审批排序与孤立审批提取", () => {
+  const entries = [
+    {
+      id: "turn-chat",
+      role: "assistant",
+      turnId: "turn-chat",
+      content: "",
+      toolCalls: [],
+      approvals: [
+        {
+          approvalId: "appr-still-active",
+          callId: "c1",
+          toolName: "run_shell",
+          riskLevel: "L3",
+          title: "活跃审批",
+          detail: "",
+          commandOrPath: "git status",
+          status: "pending"
+        },
+        {
+          approvalId: "appr-lost-after-restart",
+          callId: "c2",
+          toolName: "run_shell",
+          riskLevel: "L3",
+          title: "重启后已失效的审批",
+          detail: "",
+          commandOrPath: "npm build",
+          status: "pending"
+        }
+      ]
+    }
+  ];
+
+  const activeList = [
+    makePendingRecord({ approvalId: "appr-still-active", turnId: "turn-chat" }),
+    makePendingRecord({ approvalId: "appr-wf-worker", turnId: "turn-wf-1" })
+  ];
+
+  const reconciled = reconcileChatEntriesWithActiveApprovals(entries, activeList);
+  assert.equal(reconciled[0].approvals[0].status, "pending");
+  assert.equal(reconciled[0].approvals[1].status, "reject");
+  assert.equal(reconciled[0].approvals[1].expired, true);
+
+  // Studio 中与当前观测流水线 turnId 匹配的审批排在最前
+  const studioSorted = selectStudioPendingApprovals(activeList, { turnId: "turn-wf-1" });
+  assert.deepEqual(
+    studioSorted.map((item) => item.approvalId),
+    ["appr-wf-worker", "appr-still-active"]
+  );
+
+  // 对话流中仅提取未挂载到任何 chatEntries 的孤立审批（流水线 Worker 审批）
+  const orphans = collectOrphanPendingApprovals(activeList, reconciled);
+  assert.deepEqual(
+    orphans.map((item) => item.approvalId),
+    ["appr-wf-worker"]
+  );
+});

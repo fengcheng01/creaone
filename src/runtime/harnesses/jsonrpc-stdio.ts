@@ -46,12 +46,14 @@ export class JsonRpcStdio {
       handlers.closed(error);
       void this.close();
     };
+    child.stderr.on('error', () => {});
     child.stderr.resume();
     child.on('error', closed);
     child.on('exit', closed);
     child.on('close', closed);
     child.stdin.on('error', closed);
     child.stdout.on('error', closed);
+    lines.on('error', closed);
     lines.on('line', line => {
       if (this.stopped || !line.trim()) return;
       let message: Params;
@@ -80,8 +82,9 @@ export class JsonRpcStdio {
   get alive() { return !this.stopped; }
 
   private write(message: object) {
-    if (this.stopped) throw disconnected();
-    this.child.stdin.write(JSON.stringify({ ...this.versionField, ...message }) + '\n');
+    const stdin = this.child.stdin;
+    if (this.stopped || !stdin.writable) throw disconnected();
+    stdin.write(JSON.stringify({ ...this.versionField, ...message }) + '\n');
   }
 
   notify(method: string, params?: object) {

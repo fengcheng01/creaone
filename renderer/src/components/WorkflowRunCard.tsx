@@ -33,6 +33,7 @@ interface WorkflowRunCardProps {
   onAbort: (runId: string) => Promise<boolean>;
   onExport: (runId: string) => Promise<ExportWorkflowResult | null>;
   onOpenDiffPanel: () => void;
+  onOpenStudio?: () => void;
   onLinkError?: (message: string) => void;
 }
 
@@ -43,6 +44,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
   onAbort,
   onExport,
   onOpenDiffPanel,
+  onOpenStudio,
   onLinkError
 }) => {
   const statusMeta = resolveWorkflowStatusMeta(run.status);
@@ -135,6 +137,17 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
           </div>
 
           <div className="workflow-head-actions">
+            {onOpenStudio && (
+              <button
+                type="button"
+                className="btn btn-subtle"
+                style={{ padding: "4px 9px", fontSize: 11.5 }}
+                onClick={onOpenStudio}
+                title="切换到全屏编排指挥台观测实时拓扑、三泳道轨迹与文件 Diff"
+              >
+                🧭 在指挥台实时观测
+              </button>
+            )}
             {canExport && (
               <button
                 type="button"

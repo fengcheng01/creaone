@@ -4,21 +4,37 @@
  * L2/L3 风险审批卡、会话压缩摘要卡、/ 斜杠命令面板、右下角模型选择器与底部 Harness 遥测栏
  */
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { apiClient } from "../api/client";
 import {
   resolveSceneMeta,
   type AgentTaskRecord,
   type ApprovalCardItem,
   type ChatEntry,
+  type DraftAttachment,
   type ExtensionSkill,
   type HarnessInfo,
   type OrchestrationPreflightResult,
+  type PendingApprovalRecord,
   type SceneConfig,
   type WorkflowRun,
   type WorkflowRunMode
 } from "../types/contract";
+import {
+  AttachmentLightbox,
+  AttachmentThumb,
+  MessageAttachments,
+  type LightboxImageItem
+} from "./AttachmentPreview";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
+import {
+  FILE_INPUT_ACCEPT,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  classifyClipboard,
+  createLocalAttachmentId,
+  isServerAttachmentId
+} from "../utils/attachments";
 import {
   resolveHandoffModeLabel,
   resolveHarnessDisplayMeta,
@@ -41,6 +57,15 @@ import {
   type ModelOptionMeta
 } from "../utils/telemetry";
 import {
+  formatContextWindowBadge,
+  formatContextWindowTooltip
+} from "../utils/modelContext";
+import {
+  composerTextStore,
+  draftKeyForSession,
+  useComposerText
+} from "../stores/composerDrafts";
+import {
   copyTextToClipboard,
   formatCharCount,
   formatResolvedApprovalsSummary,
@@ -50,6 +75,7 @@ import {
   summarizeEditTargetPreview,
   summarizeToolArgs
 } from "../utils/chatUi";
+import { collectOrphanPendingApprovals } from "../utils/approvals";
 import {
   hasAgentTaskDiffFiles,
   isAgentTaskActive,
@@ -375,6 +401,101 @@ const AgentTaskCardsBlock: React.FC<{
   );
 };
 
+/** 单个待确认 L2 / L3 风险审批卡片（同时供助手消息卡片与流水线孤立审批区复用） */
+const PendingApprovalCard: React.FC<{
+  approval: Pick<
+    ApprovalCardItem,
+    | "approvalId"
+    | "toolName"
+    | "riskLevel"
+    | "title"
+    | "detail"
+    | "commandOrPath"
+    | "guardrailReason"
+    | "allowSession"
+    | "sessionGrantLabel"
+  >;
+  badgeText: string;
+  submitting: boolean;
+  onResolveApproval: (
+    approvalId: string,
+    decision: "allow_once" | "allow_session" | "reject",
+    reason?: string
+  ) => Promise<void>;
+}> = ({ approval, badgeText, submitting, onResolveApproval }) => {
+  const [rejectReason, setRejectReason] = useState("");
+  return (
+    <div className="approval-card">
+      <div className="approval-top">
+        <span>
+          {approval.title || "操作风险审批"} ·{" "}
+          <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>{approval.toolName}</code>
+        </span>
+        <span className="risk-pill">{badgeText}</span>
+      </div>
+
+      {approval.detail && (
+        <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{approval.detail}</div>
+      )}
+
+      {approval.guardrailReason && (
+        <div className="approval-guardrail-note">
+          <span>🛡 安全护栏触发：</span>
+          <span>{approval.guardrailReason}</span>
+        </div>
+      )}
+
+      {approval.commandOrPath && <div className="cmd-box">{approval.commandOrPath}</div>}
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <input
+          type="text"
+          className="form-input"
+          style={{ fontSize: 12, padding: "5px 8px" }}
+          placeholder="可选：拒绝时填写给 Agent 的调整说明..."
+          value={rejectReason}
+          onChange={(e) => setRejectReason(e.target.value)}
+          disabled={submitting}
+        />
+        <div className="approval-actions">
+          <button
+            type="button"
+            className="btn btn-accent"
+            disabled={submitting}
+            onClick={() => void onResolveApproval(approval.approvalId, "allow_once")}
+          >
+            允许本次
+          </button>
+          {canAllowSessionForApproval(approval) && (
+            <button
+              type="button"
+              className="btn btn-subtle"
+              disabled={submitting}
+              onClick={() => void onResolveApproval(approval.approvalId, "allow_session")}
+            >
+              {resolveSessionGrantLabel(approval)}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-danger"
+            disabled={submitting}
+            onClick={() =>
+              void onResolveApproval(
+                approval.approvalId,
+                "reject",
+                rejectReason.trim() || undefined
+              )
+            }
+          >
+            拒绝
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 /** 单个助手轮次卡片组件 */
 const AssistantMessageCard: React.FC<{
   entry: ChatEntry;
@@ -405,7 +526,6 @@ const AssistantMessageCard: React.FC<{
   const [reasoningOpen, setReasoningOpen] = useState(false);
   const [historyApprovalsOpen, setHistoryApprovalsOpen] = useState(false);
   const [expandedArgIds, setExpandedArgIds] = useState<Record<string, boolean>>({});
-  const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
 
   const harnessMeta = useMemo(
     () => resolveHarnessDisplayMeta(entry.harnessId, harnesses),
@@ -604,7 +724,7 @@ const AssistantMessageCard: React.FC<{
               <div className="approval-history-list">
                 {resolvedApprovals.map((appr) => {
                   const isAllowed = appr.status === "allow_once" || appr.status === "allow_session";
-                  const statusLabel = resolveApprovalStatusLabel(appr.status);
+                  const statusLabel = resolveApprovalStatusLabel(appr.status, appr.expired);
                   return (
                     <div
                       key={appr.approvalId}
@@ -675,80 +795,17 @@ const AssistantMessageCard: React.FC<{
 
         {/* 待确认的 L2 / L3 风险审批交互卡片（置于正文与提示下方，避免被历史审批遮挡） */}
         {pendingApprovals.map((appr: ApprovalCardItem, idx) => (
-          <div key={appr.approvalId} className="approval-card">
-            <div className="approval-top">
-              <span>
-                {appr.title || "操作风险审批"} ·{" "}
-                <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>{appr.toolName}</code>
-              </span>
-              <span className="risk-pill">
-                {pendingApprovals.length > 1
-                  ? `${appr.riskLevel} 待确认 ${idx + 1}/${pendingApprovals.length}`
-                  : `${appr.riskLevel} 等待确认`}
-              </span>
-            </div>
-
-            {appr.detail && (
-              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{appr.detail}</div>
-            )}
-
-            {appr.guardrailReason && (
-              <div className="approval-guardrail-note">
-                <span>🛡 安全护栏触发：</span>
-                <span>{appr.guardrailReason}</span>
-              </div>
-            )}
-
-            {appr.commandOrPath && <div className="cmd-box">{appr.commandOrPath}</div>}
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <input
-                type="text"
-                className="form-input"
-                style={{ fontSize: 12, padding: "5px 8px" }}
-                placeholder="可选：拒绝时填写给 Agent 的调整说明..."
-                value={rejectReasons[appr.approvalId] ?? ""}
-                onChange={(e) =>
-                  setRejectReasons((prev) => ({ ...prev, [appr.approvalId]: e.target.value }))
-                }
-                disabled={appr.submitting}
-              />
-              <div className="approval-actions">
-                <button
-                  type="button"
-                  className="btn btn-accent"
-                  disabled={appr.submitting}
-                  onClick={() => void onResolveApproval(appr.approvalId, "allow_once")}
-                >
-                  允许本次
-                </button>
-                {canAllowSessionForApproval(appr) && (
-                  <button
-                    type="button"
-                    className="btn btn-subtle"
-                    disabled={appr.submitting}
-                    onClick={() => void onResolveApproval(appr.approvalId, "allow_session")}
-                  >
-                    {resolveSessionGrantLabel(appr)}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  disabled={appr.submitting}
-                  onClick={() =>
-                    void onResolveApproval(
-                      appr.approvalId,
-                      "reject",
-                      rejectReasons[appr.approvalId]?.trim() || undefined
-                    )
-                  }
-                >
-                  拒绝
-                </button>
-              </div>
-            </div>
-          </div>
+          <PendingApprovalCard
+            key={appr.approvalId}
+            approval={appr}
+            badgeText={
+              pendingApprovals.length > 1
+                ? `${appr.riskLevel} 待确认 ${idx + 1}/${pendingApprovals.length}`
+                : `${appr.riskLevel} 等待确认`
+            }
+            submitting={Boolean(appr.submitting)}
+            onResolveApproval={onResolveApproval}
+          />
         ))}
       </div>
     </div>
@@ -769,12 +826,15 @@ export const ChatStage: React.FC = () => {
     sessionStats,
     compactingSession,
     compactCurrentSession,
-    attachedFiles,
+    attachments,
     selectedSkillId,
     plugins,
     skills,
     models,
     discoveredContextWindows,
+    modelContextWindows,
+    modelContextWindowsLoaded,
+    currentModelContextResolution,
     magpieStatus,
     selectedModelKey,
     setSelectedModelKey,
@@ -791,6 +851,8 @@ export const ChatStage: React.FC = () => {
     switchPermissionMode,
     sendMessage,
     abortGeneration,
+    pendingApprovals,
+    resolvingApprovalIds,
     resolveApproval,
     sessionTasks,
     taskProgressMap,
@@ -806,15 +868,19 @@ export const ChatStage: React.FC = () => {
     rightCollapsed,
     toggleRightPanel,
     setRightTab,
-    addAttachedFiles,
-    removeAttachedFile,
+    addAttachments,
+    removeAttachment,
+    retryAttachment,
+    enqueueAttachmentFiles,
     setSelectedSkillId,
     refreshContextCache,
     openSettings,
+    openOrchestratorStudio,
     pushToast
   } = useWorkbench();
 
-  const [inputText, setInputText] = useState("");
+  const activeDraftSessionId = activeSession?.id ?? null;
+  const [inputText, setInputText] = useComposerText(activeDraftSessionId);
   const [scenePopoverOpen, setScenePopoverOpen] = useState(false);
   const [harnessPopoverOpen, setHarnessPopoverOpen] = useState(false);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
@@ -825,6 +891,11 @@ export const ChatStage: React.FC = () => {
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [sending, setSending] = useState(false);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [lightboxState, setLightboxState] = useState<{
+    images: LightboxImageItem[];
+    initialIndex: number;
+  } | null>(null);
   const [copiedUserEntryId, setCopiedUserEntryId] = useState<string | null>(null);
   const [editingMessageMeta, setEditingMessageMeta] = useState<{ entryId: string; preview: string } | null>(null);
   const [draftBeforeEdit, setDraftBeforeEdit] = useState<string | null>(null);
@@ -837,6 +908,58 @@ export const ChatStage: React.FC = () => {
     result: OrchestrationPreflightResult;
   } | null>(null);
   const copyResetTimerRef = useRef<number | null>(null);
+  const dragDepthRef = useRef(0);
+
+  const hasAttachments = attachments.length > 0;
+  const hasUploadingAttachments = useMemo(
+    () => attachments.some((item) => item.status === "uploading"),
+    [attachments]
+  );
+  const hasFailedAttachments = useMemo(
+    () => attachments.some((item) => item.status === "failed"),
+    [attachments]
+  );
+
+  const resolveAttachmentImageUrl = useCallback(
+    (sessionId: string, attachmentId: string) => apiClient.attachmentUrl(sessionId, attachmentId),
+    []
+  );
+
+  const handleOpenLightbox = useCallback((images: LightboxImageItem[], initialIndex: number) => {
+    if (images.length === 0) return;
+    setLightboxState({ images, initialIndex });
+  }, []);
+
+  const handlePreviewDraftImage = useCallback(
+    (target: DraftAttachment) => {
+      const readyImages: LightboxImageItem[] = [];
+      let targetIdx = 0;
+      for (const item of attachments) {
+        if (item.kind !== "image" || item.status !== "ready") continue;
+        const src =
+          item.previewUrl ||
+          (activeSession?.id && isServerAttachmentId(item.id)
+            ? apiClient.attachmentUrl(activeSession.id, item.id)
+            : "");
+        if (!src) continue;
+        if (item.id === target.id) {
+          targetIdx = readyImages.length;
+        }
+        readyImages.push({
+          id: item.id,
+          src,
+          name: item.name,
+          size: item.size,
+          width: item.width,
+          height: item.height
+        });
+      }
+      if (readyImages.length > 0) {
+        setLightboxState({ images: readyImages, initialIndex: targetIdx });
+      }
+    },
+    [activeSession?.id, attachments]
+  );
 
   /** 将会话多 Agent 任务按 parentTurnId 归类（无匹配 turnId 的归入汇总区） */
   const { tasksByTurnId, orphanTasks } = useMemo(() => {
@@ -863,6 +986,12 @@ export const ChatStage: React.FC = () => {
     }
     return { tasksByTurnId: grouped, orphanTasks: orphans };
   }, [chatEntries, sessionTasks]);
+
+  /** 未挂到任何对话轮次上的会话级孤立审批（例如编排流水线 Worker 触发的审批） */
+  const orphanApprovals = useMemo<PendingApprovalRecord[]>(
+    () => collectOrphanPendingApprovals(pendingApprovals, chatEntries),
+    [chatEntries, pendingApprovals]
+  );
 
   /** 将普通对话条目与多 Agent 闭环流水线卡片按时间顺序穿插归并展示 */
   const timelineItems = useMemo(() => {
@@ -1020,7 +1149,7 @@ export const ChatStage: React.FC = () => {
     [enabledSkills, selectedSkillId]
   );
 
-  /** 聚合所有可用模型元数据（含 Magpie 路由组与发现结果上下文窗口） */
+  /** 聚合所有可用模型元数据（含 Magpie 路由组与带来源的上下文窗口解析结果） */
   const modelOptions = useMemo<ModelOptionMeta[]>(() => {
     const magpieMap = new Map(
       (magpieStatus?.models ?? []).map((item) => [item.id, item])
@@ -1028,11 +1157,20 @@ export const ChatStage: React.FC = () => {
     const items: ModelOptionMeta[] = [];
     for (const provider of models) {
       for (const m of provider.models) {
-        items.push(resolveModelOptionMeta(provider, m, magpieMap, discoveredContextWindows));
+        items.push(
+          resolveModelOptionMeta(
+            provider,
+            m,
+            magpieMap,
+            discoveredContextWindows,
+            modelContextWindows,
+            !modelContextWindowsLoaded
+          )
+        );
       }
     }
     return items;
-  }, [models, magpieStatus, discoveredContextWindows]);
+  }, [models, magpieStatus, discoveredContextWindows, modelContextWindows, modelContextWindowsLoaded]);
 
   const selectedModelMeta = useMemo(
     () => modelOptions.find((m) => m.key === selectedModelKey) ?? modelOptions[0] ?? null,
@@ -1139,6 +1277,7 @@ export const ChatStage: React.FC = () => {
       return false;
     }
 
+    const draftKey = draftKeyForSession(activeDraftSessionId);
     setOrchestrating(true);
     try {
       if (!fallbackUnavailableToNative) {
@@ -1162,7 +1301,7 @@ export const ChatStage: React.FC = () => {
 
       setPreflightBlocker(null);
       setOrchestrateBarOpen(false);
-      setInputText("");
+      composerTextStore.clear(draftKey);
       setEditingMessageMeta(null);
       setDraftBeforeEdit(null);
       setSlashSubView(null);
@@ -1255,20 +1394,28 @@ export const ChatStage: React.FC = () => {
       return;
     }
 
-    if (!inputText.trim()) return;
+    if (hasUploadingAttachments) {
+      pushToast("附件正在上传，请稍候再发送", "info");
+      return;
+    }
+    if (hasFailedAttachments) {
+      pushToast("存在上传失败的附件，请先重试或移除", "error");
+      return;
+    }
+    if (!inputText.trim() && !hasAttachments) return;
     setSending(true);
+    const draftKey = draftKeyForSession(activeDraftSessionId);
     const content = inputText;
     const prevEditingMeta = editingMessageMeta;
     const prevDraft = draftBeforeEdit;
-    setInputText("");
+    composerTextStore.clear(draftKey);
     setEditingMessageMeta(null);
     setDraftBeforeEdit(null);
     setSlashSubView(null);
     setSlashDismissed(false);
-    const ok = await sendMessage(content);
+    const ok = await sendMessage(content, { restoreTextOnFailure: true });
     if (!ok) {
-      // 发送失败时恢复用户输入及编辑上下文防止丢失
-      setInputText(content);
+      // 发送失败时恢复编辑上下文（文本草稿已由 sendMessage 按捕获/迁移后的会话键精准回滚）
       setEditingMessageMeta(prevEditingMeta);
       setDraftBeforeEdit(prevDraft);
     }
@@ -1298,8 +1445,30 @@ export const ChatStage: React.FC = () => {
       setDraftBeforeEdit(inputText.trim() ? inputText : null);
     }
     setInputText(entry.content);
-    if (entry.attachedFiles && entry.attachedFiles.length > 0) {
-      addAttachedFiles(entry.attachedFiles);
+    if (entry.attachments && entry.attachments.length > 0) {
+      const restoredDrafts: DraftAttachment[] = entry.attachments.map((att) => ({
+        ...att,
+        previewUrl:
+          att.kind === "image"
+            ? att.previewUrl ||
+              (activeSession?.id && isServerAttachmentId(att.id)
+                ? apiClient.attachmentUrl(activeSession.id, att.id)
+                : undefined)
+            : undefined,
+        status: "ready"
+      }));
+      addAttachments(restoredDrafts);
+    } else if (entry.attachedFiles && entry.attachedFiles.length > 0) {
+      const legacyDrafts: DraftAttachment[] = entry.attachedFiles.map((filePath) => ({
+        id: createLocalAttachmentId("wsfile"),
+        kind: "file",
+        name: filePath,
+        path: filePath,
+        mime: "",
+        size: 0,
+        status: "ready"
+      }));
+      addAttachments(legacyDrafts);
     }
     setEditingMessageMeta({
       entryId: entry.id,
@@ -1370,39 +1539,88 @@ export const ChatStage: React.FC = () => {
     }
   };
 
-  /** 处理原生文件选择与拖放路径提取 */
+  /** 处理原生文件选择、粘贴与输入框拖放采集 */
   const handleFilesSelected = (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
-    const paths: string[] = [];
+    const files: File[] = [];
     for (let i = 0; i < fileList.length; i += 1) {
       const f = fileList.item(i);
-      if (!f) continue;
-      // Electron 环境下 File 对象可能携带 path 属性
-      const electronPath = (f as File & { path?: string }).path;
-      paths.push(electronPath || f.name);
+      if (f) files.push(f);
     }
-    addAttachedFiles(paths);
+    if (files.length > 0) {
+      void enqueueAttachmentFiles(files);
+    }
   };
 
-  const handleDropFiles = (e: React.DragEvent<HTMLDivElement>) => {
+  /** 输入框焦点态粘贴：含图片/文件时拦截并作为附件采集，纯文本完全放行 */
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const { files } = classifyClipboard(e.clipboardData);
+    if (files.length > 0) {
+      e.preventDefault();
+      void enqueueAttachmentFiles(files);
+    }
+  };
+
+  const hasDraggedFiles = (dt: DataTransfer | null): boolean => {
+    if (!dt) return false;
+    return Array.from(dt.types ?? []).includes("Files");
+  };
+
+  const handleComposerDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleComposerDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleComposerDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleComposerDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDraggingFiles(false);
     handleFilesSelected(e.dataTransfer.files);
   };
 
-  /** 计算底部遥测状态栏展示指标 */
-  const safeContextWindow = sessionStats.contextWindow > 0 ? sessionStats.contextWindow : 128000;
+  /** 计算底部遥测状态栏展示指标（不再使用硬编码 128000，未知窗口显示 —） */
+  const safeContextWindow = sessionStats.contextWindow > 0 ? sessionStats.contextWindow : 0;
+  const hasValidContextWindow = safeContextWindow > 0;
   const contextTokens = Math.max(0, sessionStats.lastContextTokens);
-  const contextPercent = Math.min(100, Math.round((contextTokens / safeContextWindow) * 100));
-  const isContextHigh = contextPercent >= 75;
-  const isContextCritical = contextPercent >= 90;
+  const contextPercent = hasValidContextWindow
+    ? Math.min(100, Math.round((contextTokens / safeContextWindow) * 100))
+    : 0;
+  const isContextHigh = hasValidContextWindow && contextPercent >= 75;
+  const isContextCritical = hasValidContextWindow && contextPercent >= 90;
   const cacheHitPercent = Math.max(0, Math.min(100, Math.round(sessionStats.cacheHitRate)));
   const ringRadius = 6;
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference * (1 - contextPercent / 100);
+  const telemetrySourceLine = currentModelContextResolution
+    ? formatContextWindowTooltip(currentModelContextResolution, {
+        offlineEstimated: activeHarness === "creaone-native" && !modelContextWindowsLoaded
+      })
+    : "上下文窗口：未知（尚未配置模型）";
   const telemetryDetailTooltip = [
-    `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextWindow.toLocaleString()} tokens (${contextPercent}%)`,
+    hasValidContextWindow
+      ? `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextWindow.toLocaleString()} tokens (${contextPercent}%)`
+      : `当前上下文占用：${contextTokens.toLocaleString()} tokens（窗口上限未知）`,
     `累计输入：${sessionStats.inputTokens.toLocaleString()} · 缓存命中：${sessionStats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%) · 累计输出：${sessionStats.outputTokens.toLocaleString()}`,
-    `窗口上限：${formatContextWindowTag(safeContextWindow)} · 点击执行 /compact 压缩历史`
+    telemetrySourceLine,
+    "点击执行 /compact 压缩历史"
   ].join("\n");
 
   const handleContinueRemainingSteps = () => {
@@ -1411,7 +1629,7 @@ export const ChatStage: React.FC = () => {
   };
 
   return (
-    <main className="main-stage" onDragOver={(e) => e.preventDefault()} onDrop={handleDropFiles}>
+    <main className="main-stage">
       {/* Prompt Cache 延迟生效提示条 */}
       {cacheDirty && (
         <div className="cache-notice">
@@ -1433,7 +1651,7 @@ export const ChatStage: React.FC = () => {
           <div className="empty-stage">
             <div style={{ fontSize: 13, color: "var(--text-muted)" }}>正在加载会话历史与快照…</div>
           </div>
-        ) : timelineItems.length === 0 && orphanTasks.length === 0 ? (
+        ) : timelineItems.length === 0 && orphanTasks.length === 0 && orphanApprovals.length === 0 ? (
           <div className="empty-stage anim-in">
             <div className="empty-stage-title">
               {activeWorkspace ? `${activeWorkspace.name} · 工作台已就绪` : "CreaOne Workbench"}
@@ -1469,6 +1687,7 @@ export const ChatStage: React.FC = () => {
                   onAbort={abortWorkflow}
                   onExport={exportWorkflowMarkdown}
                   onOpenDiffPanel={handleOpenTaskDiffPanel}
+                  onOpenStudio={() => openOrchestratorStudio("runtime", null, item.run.id)}
                   onLinkError={(msg) => pushToast(msg, "error")}
                 />
               );
@@ -1489,16 +1708,18 @@ export const ChatStage: React.FC = () => {
                 <div className="msg-user-wrap">
                   <div className="msg-user">
                     <div>{renderInlineCodeText(entry.content)}</div>
-                    {(entry.attachedFiles?.length || entry.skillNames?.length) && (
+                    <MessageAttachments
+                      attachments={entry.attachments}
+                      attachedFiles={entry.attachedFiles}
+                      sessionId={activeSession?.id}
+                      resolveImageUrl={resolveAttachmentImageUrl}
+                      onOpenLightbox={handleOpenLightbox}
+                    />
+                    {entry.skillNames && entry.skillNames.length > 0 && (
                       <div className="msg-user-attachments">
-                        {entry.skillNames?.map((sk) => (
+                        {entry.skillNames.map((sk) => (
                           <span key={sk} className="tag-chip skill">
                             ⚡ {sk}
-                          </span>
-                        ))}
-                        {entry.attachedFiles?.map((f) => (
-                          <span key={f} className="tag-chip">
-                            📎 {f}
                           </span>
                         ))}
                       </div>
@@ -1556,11 +1777,44 @@ export const ChatStage: React.FC = () => {
             </div>
           </div>
         )}
+        {orphanApprovals.length > 0 && (
+          <div className="msg-row anim-in">
+            <div className="msg-assistant" style={{ gap: 10 }}>
+              <div style={{ fontSize: 12, fontWeight: 700, color: "var(--amber)" }}>
+                🛡️ 编排/子任务待确认审批（{orphanApprovals.length} 项）
+              </div>
+              {orphanApprovals.map((appr, idx) => (
+                <PendingApprovalCard
+                  key={appr.approvalId}
+                  approval={appr}
+                  badgeText={
+                    orphanApprovals.length > 1
+                      ? `${appr.riskLevel} 待确认 ${idx + 1}/${orphanApprovals.length}`
+                      : `${appr.riskLevel} 等待确认`
+                  }
+                  submitting={Boolean(resolvingApprovalIds[appr.approvalId])}
+                  onResolveApproval={resolveApproval}
+                />
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* 底部复合输入区 */}
-      <div className="composer-wrap">
-        <div className="composer-box">
+      {/* 底部复合输入区（拖拽作用域收敛到 composer） */}
+      <div
+        className="composer-wrap"
+        onDragEnter={handleComposerDragEnter}
+        onDragOver={handleComposerDragOver}
+        onDragLeave={handleComposerDragLeave}
+        onDrop={handleComposerDrop}
+      >
+        <div className={`composer-box ${isDraggingFiles ? "dragging" : ""}`}>
+          {isDraggingFiles && (
+            <div className="drop-overlay" aria-hidden="true">
+              <span>松开以添加附件（图片 / 文档）</span>
+            </div>
+          )}
           {/* `/` 斜杠命令弹出面板 */}
           {slashPopoverVisible && (
             <div className="slash-popover" role="listbox" aria-label="斜杠命令菜单">
@@ -1815,7 +2069,7 @@ export const ChatStage: React.FC = () => {
             </div>
           )}
 
-          {/* 标签徽章栏：场景挂载工具 + 选中 Skill + 附加文件 */}
+          {/* 标签徽章栏：场景挂载工具 + 选中 Skill */}
           <div className="composer-tags">
             <span className="tag-chip">{activeSceneMeta.toolsBadge}</span>
             {selectedSkill && (
@@ -1826,28 +2080,73 @@ export const ChatStage: React.FC = () => {
                 </button>
               </span>
             )}
-            {attachedFiles.map((filePath) => (
-              <span key={filePath} className="tag-chip">
-                📎 {filePath}
-                <button type="button" onClick={() => removeAttachedFile(filePath)} title="移除附件">
-                  ✕
-                </button>
-              </span>
-            ))}
           </div>
 
-          <textarea
-            ref={textareaRef}
-            className="composer-input"
-            value={inputText}
-            onChange={(e) => handleInputChange(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={
-              orchestrateBarOpen
-                ? "输入闭环编排研发需求（Enter 或点击「发起闭环编排」启动：规划 -> 门禁 -> 实现 -> 审测）"
-                : "输入任务指令，/ 调用命令（含 /orchestrate），可拖入文件（Enter 发送，Shift+Enter 换行）"
-            }
-          />
+          {/* 附件草稿预览条：图片缩略图 + 文档 chip */}
+          {attachments.length > 0 && (
+            <div className="composer-attachments" aria-label="待发送附件列表">
+              {attachments.map((att) => {
+                const previewSrc =
+                  att.kind === "image"
+                    ? att.previewUrl ||
+                      (activeSession?.id && isServerAttachmentId(att.id)
+                        ? apiClient.attachmentUrl(activeSession.id, att.id)
+                        : undefined)
+                    : undefined;
+                return (
+                  <AttachmentThumb
+                    key={att.id}
+                    attachment={att}
+                    previewSrc={previewSrc}
+                    onPreview={handlePreviewDraftImage}
+                    onRemove={removeAttachment}
+                    onRetry={(id) => void retryAttachment(id)}
+                  />
+                );
+              })}
+            </div>
+          )}
+
+          <div className="composer-input-row">
+            <button
+              type="button"
+              className="composer-attach-btn"
+              aria-label="添加附件"
+              title={
+                attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE
+                  ? `最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`
+                  : "添加附件（图片 / 文档，支持拖拽与粘贴）"
+              }
+              disabled={attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <span aria-hidden="true">+</span>
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept={FILE_INPUT_ACCEPT}
+              style={{ display: "none" }}
+              onChange={(e) => {
+                handleFilesSelected(e.target.files);
+                e.target.value = "";
+              }}
+            />
+            <textarea
+              ref={textareaRef}
+              className="composer-input"
+              value={inputText}
+              onChange={(e) => handleInputChange(e.target.value)}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+              placeholder={
+                orchestrateBarOpen
+                  ? "输入闭环编排研发需求（Enter 或点击「发起闭环编排」启动：规划 -> 门禁 -> 实现 -> 审测）"
+                  : "输入任务指令，/ 调用命令（含 /orchestrate），支持粘贴或拖入图片/文件（Enter 发送，Shift+Enter 换行）"
+              }
+            />
+          </div>
 
           <div className="composer-bar">
             <div className="composer-tools">
@@ -2192,24 +2491,6 @@ export const ChatStage: React.FC = () => {
                 )}
               </div>
 
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  handleFilesSelected(e.target.files);
-                  e.target.value = "";
-                }}
-              />
-              <button
-                type="button"
-                className="btn btn-subtle"
-                style={{ padding: "4px 9px", fontSize: 12 }}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                📎 附加文件
-              </button>
               <button
                 type="button"
                 className={`btn btn-subtle orch-composer-trigger ${orchestrateBarOpen ? "active" : ""}`}
@@ -2240,9 +2521,23 @@ export const ChatStage: React.FC = () => {
                   }}
                   title={
                     activeHarness !== "creaone-native"
-                      ? `当前引擎：${activeHarnessMeta.name}\n模型：${selectedHarnessModelId || "默认模型"}`
+                      ? [
+                          `当前引擎：${activeHarnessMeta.name}`,
+                          `模型：${selectedHarnessModelId || "默认模型"}`,
+                          currentModelContextResolution
+                            ? formatContextWindowTooltip(currentModelContextResolution)
+                            : ""
+                        ]
+                          .filter(Boolean)
+                          .join("\n")
                       : selectedModelMeta
-                        ? `当前模型：${selectedModelMeta.triggerLabel} (${selectedModelMeta.modelId})\n供应商：${selectedModelMeta.providerName}\n上下文窗口：${selectedModelMeta.contextWindowTag}`
+                        ? [
+                            `当前模型：${selectedModelMeta.triggerLabel} (${selectedModelMeta.modelId})`,
+                            `供应商：${selectedModelMeta.providerName}`,
+                            formatContextWindowTooltip(selectedModelMeta.contextResolution, {
+                              offlineEstimated: selectedModelMeta.offlineEstimated
+                            })
+                          ].join("\n")
                         : "尚未配置模型，点击查看或前往设置"
                   }
                 >
@@ -2262,7 +2557,10 @@ export const ChatStage: React.FC = () => {
                     <>
                       <span className={`model-dot ${selectedModelMeta.isRoutingGroup ? "routing" : ""}`} />
                       <span className="model-trigger-name">{selectedModelMeta.triggerLabel}</span>
-                      <span className="model-trigger-ctx">{selectedModelMeta.contextWindowTag}</span>
+                      <span className="model-trigger-ctx">
+                        {selectedModelMeta.contextWindowTag}
+                        {selectedModelMeta.contextResolution.conflict ? " ⚠" : ""}
+                      </span>
                     </>
                   ) : (
                     <span className="model-trigger-name">配置模型</span>
@@ -2409,11 +2707,17 @@ export const ChatStage: React.FC = () => {
                                 <div className="model-group-label">{grp.providerName}</div>
                                 {grp.items.map((opt) => {
                                   const active = selectedModelMeta?.key === opt.key;
+                                  const sourceBadge = formatContextWindowBadge(
+                                    opt.contextResolution.source
+                                  );
                                   return (
                                     <button
                                       key={opt.key}
                                       type="button"
                                       className={`composer-model-opt ${active ? "active" : ""}`}
+                                      title={formatContextWindowTooltip(opt.contextResolution, {
+                                        offlineEstimated: opt.offlineEstimated
+                                      })}
                                       onClick={() => {
                                         setSelectedModelKey(opt.key);
                                         setModelPopoverOpen(false);
@@ -2432,6 +2736,19 @@ export const ChatStage: React.FC = () => {
                                         )}
                                       </div>
                                       <div className="model-opt-right">
+                                        {opt.contextResolution.conflict && (
+                                          <span
+                                            className="model-conflict-badge"
+                                            title={`发现值 ${formatContextWindowTag(opt.contextResolution.conflict.tokens)} 与规格不一致`}
+                                          >
+                                            ⚠
+                                          </span>
+                                        )}
+                                        {sourceBadge && (
+                                          <span className={`model-source-badge ${sourceBadge.tone}`}>
+                                            {sourceBadge.text}
+                                          </span>
+                                        )}
                                         <span className="model-ctx-tag">{opt.contextWindowTag}</span>
                                         {active && <span className="model-check">✓</span>}
                                       </div>
@@ -2473,19 +2790,22 @@ export const ChatStage: React.FC = () => {
                     runtimeStatus !== "online" ||
                     sending ||
                     orchestrating ||
+                    hasUploadingAttachments ||
                     (orchestrateBarOpen
                       ? orchestrateMode !== "review_only" && !inputText.trim()
-                      : !inputText.trim())
+                      : !inputText.trim() && !hasAttachments)
                   }
                   onClick={() => void handleSend()}
                 >
                   {orchestrating
                     ? "启动中…"
-                    : sending
-                      ? "发送中…"
-                      : orchestrateBarOpen
-                        ? "⚡ 发起编排"
-                        : "发送 ↵"}
+                    : hasUploadingAttachments
+                      ? "上传中…"
+                      : sending
+                        ? "发送中…"
+                        : orchestrateBarOpen
+                          ? "⚡ 发起编排"
+                          : "发送 ↵"}
                 </button>
               )}
             </div>
@@ -2542,7 +2862,9 @@ export const ChatStage: React.FC = () => {
             <span>
               {compactingSession
                 ? "压缩中…"
-                : `${contextPercent}%`}
+                : hasValidContextWindow
+                  ? `${contextPercent}%`
+                  : "—"}
             </span>
             {!compactingSession && isContextHigh && (
               <span className="telemetry-compact-hint">压缩</span>
@@ -2550,6 +2872,14 @@ export const ChatStage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {lightboxState && (
+        <AttachmentLightbox
+          images={lightboxState.images}
+          initialIndex={lightboxState.initialIndex}
+          onClose={() => setLightboxState(null)}
+        />
+      )}
     </main>
   );
 };

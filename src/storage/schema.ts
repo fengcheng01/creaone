@@ -118,6 +118,7 @@ const schema = /* sql */ `
     profile_snapshot_json TEXT NOT NULL, spec_md TEXT NOT NULL DEFAULT '', tasks_md TEXT NOT NULL DEFAULT '',
     reviews_json TEXT NOT NULL DEFAULT '[]', stages_json TEXT NOT NULL DEFAULT '[]', final_report_md TEXT NOT NULL DEFAULT '',
     halt_reason TEXT, checkpoint_ids_json TEXT NOT NULL DEFAULT '[]', error_message TEXT,
+    graph_snapshot_json TEXT, runtime_visual_json TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_workflow_runs_session ON workflow_runs(session_id, created_at DESC);
@@ -157,6 +158,7 @@ export function migrate(db: DatabaseSync): void {
       active_provider: "TEXT NOT NULL DEFAULT ''",
     });
     addMissingColumns(db, 'skills', { description: "TEXT NOT NULL DEFAULT ''", install_path: 'TEXT', scanned_at: 'TEXT' });
+    addMissingColumns(db, 'workflow_runs', { graph_snapshot_json: 'TEXT', runtime_visual_json: 'TEXT' });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     db.prepare("UPDATE mcp_servers SET updated_at=? WHERE updated_at=''").run(now);
     db.prepare("INSERT OR IGNORE INTO workspaces VALUES (?, '个人助手空间', 'personal', NULL, ?)").run(PERSONAL_WORKSPACE_ID, now);

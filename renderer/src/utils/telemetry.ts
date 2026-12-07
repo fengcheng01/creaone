@@ -2,7 +2,16 @@
  * 会话遥测统计格式化、模型上下文窗口推断与 Magpie 模型展示名称工具函数
  */
 
-import type { MagpieModelItem, ModelProvider } from "../types/contract";
+import type {
+  ContextWindowResolution,
+  MagpieModelItem,
+  ModelContextWindowItem,
+  ModelProvider
+} from "../types/contract.ts";
+import {
+  formatContextWindowTokens,
+  resolveContextWindow
+} from "./modelContext.ts";
 
 /** 模型选项展示元数据 */
 export interface ModelOptionMeta {
@@ -16,6 +25,8 @@ export interface ModelOptionMeta {
   isMagpieProvider: boolean;
   contextWindow: number;
   contextWindowTag: string;
+  contextResolution: ContextWindowResolution;
+  offlineEstimated?: boolean;
 }
 
 /** 构造模型选项唯一键 */
@@ -23,31 +34,17 @@ export function buildModelOptionKey(providerId: string, modelId: string): string
   return `${providerId}::${modelId}`;
 }
 
-/** 根据模型 ID 或显式值推断上下文窗口上限（与后端 src/runtime/models.ts 规则逐项对齐） */
+/** 根据模型 ID 或发现值推断上下文窗口上限（委托统一解析器，内置规则优先于发现值） */
 export function resolveModelContextWindow(modelId: string, explicitWindow?: number): number {
-  if (typeof explicitWindow === "number" && Number.isSafeInteger(explicitWindow) && explicitWindow > 0) {
-    return explicitWindow;
-  }
-  const normalized = modelId.trim().toLowerCase();
-  if (!normalized) return 128_000;
-  if (/^group\//u.test(normalized)) return 1_000_000;
-  if (/^(mimo-|glm-5|auto\/)/u.test(normalized)) return 256_000;
-  if (/^claude-/u.test(normalized)) return 200_000;
-  return 128_000;
+  return resolveContextWindow({
+    modelId,
+    discovered: explicitWindow
+  }).tokens;
 }
 
-/** 将上下文窗口数值格式化为简短标签（例如 128K、200K、1M） */
+/** 将上下文窗口数值格式化为简短标签（例如 128K、200K、1M；0 返回 —） */
 export function formatContextWindowTag(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return "128K";
-  if (tokens >= 1000000) {
-    const m = tokens / 1000000;
-    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
-  }
-  if (tokens >= 1000) {
-    const k = Math.round(tokens / 1000);
-    return `${k}K`;
-  }
-  return String(tokens);
+  return formatContextWindowTokens(tokens);
 }
 
 /** 将累计 Token 数量格式化为紧凑遥测字符串（例如 842、34.8K、1.2M） */
@@ -80,12 +77,14 @@ export function isMagpieModelProvider(provider: Pick<ModelProvider, "id" | "base
   );
 }
 
-/** 生成单个模型的展示元数据（友好显示 Magpie 路由组名称与上下文窗口） */
+/** 生成单个模型的展示元数据（友好显示 Magpie 路由组名称与带来源的上下文窗口） */
 export function resolveModelOptionMeta(
   provider: ModelProvider,
   modelId: string,
   magpieMap: Map<string, MagpieModelItem>,
-  discoveredWindowMap?: Record<string, number>
+  discoveredWindowMap?: Record<string, number>,
+  serverContextWindowMap?: Record<string, ModelContextWindowItem>,
+  offlineEstimated = false
 ): ModelOptionMeta {
   const key = buildModelOptionKey(provider.id, modelId);
   const isMagpie = isMagpieModelProvider(provider);
@@ -114,11 +113,31 @@ export function resolveModelOptionMeta(
     triggerLabel = `${displayName} · routing group`;
   }
 
-  const explicitWindow =
+  const serverItem = serverContextWindowMap?.[key];
+  const discovered =
     magpieInfo?.contextWindow ??
     discoveredWindowMap?.[key] ??
     discoveredWindowMap?.[modelId];
-  const contextWindow = resolveModelContextWindow(modelId, explicitWindow);
+  const providerDefaultItem = serverContextWindowMap?.[buildModelOptionKey(provider.id, "*")];
+  const providerDefault =
+    providerDefaultItem && providerDefaultItem.source === "user"
+      ? providerDefaultItem.tokens
+      : undefined;
+
+  const contextResolution: ContextWindowResolution = serverItem
+    ? {
+        tokens: serverItem.tokens,
+        source: serverItem.source,
+        detail: serverItem.detail,
+        ...(serverItem.conflict ? { conflict: serverItem.conflict } : {})
+      }
+    : resolveContextWindow({
+        modelId,
+        providerDefault,
+        discovered
+      });
+
+  const contextWindow = contextResolution.tokens;
 
   return {
     key,
@@ -130,6 +149,8 @@ export function resolveModelOptionMeta(
     isRoutingGroup,
     isMagpieProvider: isMagpie,
     contextWindow,
-    contextWindowTag: formatContextWindowTag(contextWindow)
+    contextWindowTag: formatContextWindowTag(contextWindow),
+    contextResolution,
+    offlineEstimated: !serverItem && offlineEstimated
   };
 }

@@ -1,0 +1,1375 @@
+/**
+ * CreaOne 沉浸式可视化编排指挥台（Studio）主视图组件
+ * 集「设计态 · 编排画布」与「运行态 · 实时指挥台」于一体：
+ * - 左栏：内置/自定义编排拓扑模板切换、副本克隆、节点库面板、运行态遥测与异构引擎图例
+ * - 中央：工程级双层 SVG+React 画布、运行态状态横幅、底部活跃 Agent 排序监控条
+ * - 右栏：属性检查器（双向同步编排配置）与三泳道轨迹 / 实时输出 / Diff & Checkpoint 回滚抽屉
+ */
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  WorkflowGraphEdge,
+  WorkflowGraphNode,
+  WorkflowGraphRecord,
+  WorkflowRunMode
+} from "../../types/contract";
+import { useWorkbench } from "../../stores/workbench";
+import {
+  WORKFLOW_MODE_OPTIONS,
+  isWorkflowRunActive,
+  resolveWorkflowCurrentPhaseLabel,
+  resolveWorkflowHaltReasonLabel,
+  resolveWorkflowStatusMeta
+} from "../../utils/orchestration";
+import {
+  autoLayoutStandardGraph,
+  createDraftGraphEdge,
+  createDraftGraphNode,
+  createFallbackWorkflowGraphsState,
+  projectWorkflowRunVisuals,
+  resolveStudioEngineColor,
+  validateWorkflowGraphDraft
+} from "../../utils/workflowGraph";
+import { selectStudioPendingApprovals } from "../../utils/approvals";
+import { canAllowSessionForApproval, resolveSessionGrantLabel } from "../../utils/permissions";
+import { GraphCanvas, type StudioSelection } from "./GraphCanvas";
+import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
+
+/** 深拷贝编排图记录，确保草稿编辑不污染原始状态 */
+function cloneGraphRecord(graph: WorkflowGraphRecord): WorkflowGraphRecord {
+  return {
+    ...graph,
+    nodes: graph.nodes.map((n) => ({ ...n })),
+    edges: graph.edges.map((e) => ({ ...e }))
+  };
+}
+
+export const OrchestratorStudio: React.FC = () => {
+  const {
+    studioMode,
+    setStudioMode,
+    studioSelectedNodeId,
+    setStudioSelectedNodeId,
+    studioSelectedRunId,
+    closeOrchestratorStudio,
+    workflowGraphsState,
+    orchestrationPresets,
+    orchestrationProfile,
+    harnesses,
+    models,
+    sessionWorkflows,
+    hasActiveWorkflow,
+    checkpoints,
+    pendingApprovals,
+    resolvingApprovalIds,
+    resolveApproval,
+    refreshWorkflowGraphs,
+    createWorkflowGraph,
+    updateWorkflowGraph,
+    activateWorkflowGraph,
+    resetWorkflowGraph,
+    deleteWorkflowGraph,
+    startWorkflow,
+    approveWorkflow,
+    abortWorkflow,
+    exportWorkflowMarkdown,
+    revertCheckpoint,
+    setRightTab,
+    pushToast
+  } = useWorkbench();
+
+  const activeServerGraph = useMemo(() => {
+    const fallback = createFallbackWorkflowGraphsState(
+      orchestrationPresets,
+      orchestrationProfile
+    );
+    const list = workflowGraphsState.graphs.length > 0 ? workflowGraphsState.graphs : fallback.graphs;
+    return (
+      list.find((g) => g.id === workflowGraphsState.activeGraphId) ??
+      list[0] ??
+      fallback.graphs[0]
+    );
+  }, [orchestrationPresets, orchestrationProfile, workflowGraphsState]);
+
+  const allGraphs = useMemo(() => {
+    if (workflowGraphsState.graphs.length > 0) return workflowGraphsState.graphs;
+    return createFallbackWorkflowGraphsState(orchestrationPresets, orchestrationProfile).graphs;
+  }, [orchestrationPresets, orchestrationProfile, workflowGraphsState.graphs]);
+
+  // 本地草稿图状态
+  const [draftGraph, setDraftGraph] = useState<WorkflowGraphRecord>(() =>
+    cloneGraphRecord(activeServerGraph)
+  );
+  const [isDirty, setIsDirty] = useState(false);
+  const [savingGraph, setSavingGraph] = useState(false);
+
+  // 画布选中与聚焦信号
+  const [selected, setSelected] = useState<StudioSelection>(() =>
+    studioSelectedNodeId
+      ? { kind: "node", id: studioSelectedNodeId }
+      : { kind: "node", id: activeServerGraph.nodes[2]?.id ?? activeServerGraph.nodes[0]?.id ?? "n-fe" }
+  );
+  const [focusNodeSignal, setFocusNodeSignal] = useState<{ nodeId: string; seq: number } | null>(null);
+  const focusSeqRef = useRef(0);
+  // 记录画布内部点击同步到 store 的节点 ID，避免内部选区变化反推画布平移居中
+  const internalSelectedNodeIdRef = useRef<string | null>(null);
+
+  // 运行态观测状态与草稿同步引用（避免在状态更新函数内发起网络持久化副作用）
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(() => studioSelectedRunId);
+  const draftGraphRef = useRef(draftGraph);
+  useEffect(() => {
+    draftGraphRef.current = draftGraph;
+  }, [draftGraph]);
+
+  /** 外部点击具体流水线卡片打开指挥台时，切换观察对应运行实例 */
+  useEffect(() => {
+    if (studioSelectedRunId) {
+      setSelectedRunId(studioSelectedRunId);
+    }
+  }, [studioSelectedRunId]);
+  const [monitorOpen, setMonitorOpen] = useState(true);
+  const [submittingApproval, setSubmittingApproval] = useState(false);
+  const [abortingRun, setAbortingRun] = useState(false);
+  const [exportingRun, setExportingRun] = useState(false);
+  const [revertingCheckpointId, setRevertingCheckpointId] = useState<string | null>(null);
+  const [conflictPrompt, setConflictPrompt] = useState<{
+    checkpointId: string;
+    message: string;
+  } | null>(null);
+
+  // 新建副本与快捷启动弹窗状态
+  const [cloneModalOpen, setCloneModalOpen] = useState(false);
+  const [cloneNameInput, setCloneNameInput] = useState("");
+  const [cloneDescInput, setCloneDescInput] = useState("");
+  const [cloning, setCloning] = useState(false);
+
+  const [quickStartOpen, setQuickStartOpen] = useState(false);
+  const [quickPrompt, setQuickPrompt] = useState("");
+  const [quickMode, setQuickMode] = useState<WorkflowRunMode>("full");
+  const [startingRun, setStartingRun] = useState(false);
+
+  /** 打开指挥台时同步拉取一次最新服务端图集合 */
+  useEffect(() => {
+    void refreshWorkflowGraphs();
+  }, [refreshWorkflowGraphs]);
+
+  /** 当服务端激活图切换或当前无未保存脏编辑时同步草稿 */
+  useEffect(() => {
+    if (!isDirty || draftGraph.id !== activeServerGraph.id) {
+      setDraftGraph(cloneGraphRecord(activeServerGraph));
+      setIsDirty(false);
+    }
+  }, [activeServerGraph, draftGraph.id, isDirty]);
+
+  /** 外部通过 openOrchestratorStudio 指定聚焦节点时，同步选中并平移居中（画布内部点击不触发） */
+  useEffect(() => {
+    if (!studioSelectedNodeId) {
+      internalSelectedNodeIdRef.current = null;
+      return;
+    }
+    if (internalSelectedNodeIdRef.current === studioSelectedNodeId) {
+      internalSelectedNodeIdRef.current = null;
+      return;
+    }
+    internalSelectedNodeIdRef.current = null;
+    setSelected({ kind: "node", id: studioSelectedNodeId });
+    focusSeqRef.current += 1;
+    setFocusNodeSignal({ nodeId: studioSelectedNodeId, seq: focusSeqRef.current });
+  }, [studioSelectedNodeId]);
+
+  /** 选中的运行态流水线（默认当前会话最新一条） */
+  const observedRun = useMemo(() => {
+    if (sessionWorkflows.length === 0) return null;
+    if (selectedRunId) {
+      const matched = sessionWorkflows.find((r) => r.id === selectedRunId);
+      if (matched) return matched;
+    }
+    return sessionWorkflows[0] ?? null;
+  }, [selectedRunId, sessionWorkflows]);
+
+  /** 过滤当前会话在指挥台运行态需要处理的工具风险审批队列 */
+  const studioPendingApprovals = useMemo(
+    () => selectStudioPendingApprovals(pendingApprovals, observedRun),
+    [observedRun, pendingApprovals]
+  );
+
+  /** 运行态优先渲染流水线冻结的 graphSnapshot，确保历史运行与当时拓扑严格一致 */
+  const displayGraph = useMemo(() => {
+    if (studioMode === "runtime" && observedRun?.graphSnapshot) {
+      return observedRun.graphSnapshot;
+    }
+    return draftGraph;
+  }, [draftGraph, observedRun, studioMode]);
+
+  /** 判断当前观测流水线是否存在运行中阶段，仅在运行期间启动 1s 实时跑表定时器 */
+  const hasRunningNode = useMemo(() => {
+    if (studioMode !== "runtime" || !observedRun) return false;
+    if (observedRun.stages.some((s) => s.status === "running")) return true;
+    return (
+      observedRun.status === "planning" ||
+      observedRun.status === "implementing" ||
+      observedRun.status === "reviewing" ||
+      observedRun.status === "fixing"
+    );
+  }, [observedRun, studioMode]);
+
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!hasRunningNode) return;
+    setLiveNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setLiveNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningNode]);
+
+  /** 计算运行态各节点、边与监控条投影 */
+  const runtimeProjection = useMemo(
+    () =>
+      projectWorkflowRunVisuals(observedRun, displayGraph, {
+        nowMs: liveNowMs,
+        pendingApprovals: studioPendingApprovals
+      }),
+    [displayGraph, liveNowMs, observedRun, studioPendingApprovals]
+  );
+
+  /** 封装选区变化：仅同步选中状态至 WorkbenchContext，不触发画布自动跳回聚焦 */
+  const handleSelect = useCallback(
+    (next: StudioSelection) => {
+      const nextNodeId = next?.kind === "node" ? next.id : null;
+      internalSelectedNodeIdRef.current = nextNodeId;
+      setSelected(next);
+      setStudioSelectedNodeId(nextNodeId);
+    },
+    [setStudioSelectedNodeId]
+  );
+
+  /** 聚焦并居中定位画布上指定节点（用于监控条跳转、新建节点与横幅定位） */
+  const focusCanvasNode = useCallback(
+    (nodeId: string) => {
+      internalSelectedNodeIdRef.current = nodeId;
+      setSelected({ kind: "node", id: nodeId });
+      setStudioSelectedNodeId(nodeId);
+      focusSeqRef.current += 1;
+      setFocusNodeSignal({ nodeId, seq: focusSeqRef.current });
+    },
+    [setStudioSelectedNodeId]
+  );
+
+  /** 持久化保存当前草稿图至服务端 */
+  const persistDraftGraph = useCallback(
+    async (graphToSave: WorkflowGraphRecord, silentInvalid = false): Promise<boolean> => {
+      const validation = validateWorkflowGraphDraft(graphToSave.nodes, graphToSave.edges);
+      if (!validation.valid) {
+        if (!silentInvalid) {
+          pushToast(validation.errors[0] || "编排拓扑校验未通过", "error");
+        }
+        return false;
+      }
+      setSavingGraph(true);
+      try {
+        const updated = await updateWorkflowGraph(graphToSave.id, {
+          ...(graphToSave.builtin ? {} : { name: graphToSave.name }),
+          description: graphToSave.description,
+          nodes: graphToSave.nodes,
+          edges: graphToSave.edges,
+          activate: true
+        });
+        if (updated) {
+          setDraftGraph(cloneGraphRecord(updated));
+          setIsDirty(false);
+          return true;
+        }
+        return false;
+      } finally {
+        setSavingGraph(false);
+      }
+    },
+    [pushToast, updateWorkflowGraph]
+  );
+
+  /** 节点拖拽移动回调（松手 commit 时仅在副作用层触发一次持久化，避免 StrictMode 双次 PATCH） */
+  const handleMoveNode = useCallback(
+    (nodeId: string, x: number, y: number, commit: boolean) => {
+      if (commit) {
+        const current = draftGraphRef.current;
+        const next: WorkflowGraphRecord = {
+          ...current,
+          nodes: current.nodes.map((n) => (n.id === nodeId ? { ...n, x, y } : n))
+        };
+        draftGraphRef.current = next;
+        setDraftGraph(next);
+        void persistDraftGraph(next, true);
+        return;
+      }
+      setDraftGraph((prev) => ({
+        ...prev,
+        nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, x, y } : n))
+      }));
+      setIsDirty(true);
+    },
+    [persistDraftGraph]
+  );
+
+  /** 端口连线新增回调 */
+  const handleConnectNodes = useCallback(
+    (fromNodeId: string, toNodeId: string) => {
+      if (draftGraph.edges.some((e) => e.from === fromNodeId && e.to === toNodeId)) {
+        pushToast("这两个节点之间已存在连线", "info");
+        return;
+      }
+      const nextEdge = createDraftGraphEdge(fromNodeId, toNodeId, draftGraph.edges);
+      setDraftGraph((prev) => ({
+        ...prev,
+        edges: [...prev.edges, nextEdge]
+      }));
+      setIsDirty(true);
+      setSelected({ kind: "edge", id: nextEdge.id });
+      pushToast("已创建新连线，记得点击「保存拓扑」同步配置");
+    },
+    [draftGraph.edges, pushToast]
+  );
+
+  /** 恢复标准工程排布 */
+  const handleAutoLayout = useCallback(() => {
+    setDraftGraph((prev) => ({
+      ...prev,
+      nodes: autoLayoutStandardGraph(prev.nodes)
+    }));
+    setIsDirty(true);
+    pushToast("已恢复标准工程级自动排布");
+  }, [pushToast]);
+
+  /** 添加新画布节点 */
+  const handleAddNode = useCallback(
+    (kind: "role" | "gate" | "merge") => {
+      if (draftGraph.nodes.length >= 32) {
+        pushToast("单张拓扑图最多支持 32 个节点", "error");
+        return;
+      }
+      const nextNode = createDraftGraphNode(kind, draftGraph.nodes);
+      setDraftGraph((prev) => ({
+        ...prev,
+        nodes: [...prev.nodes, nextNode]
+      }));
+      setIsDirty(true);
+      focusCanvasNode(nextNode.id);
+      pushToast(`已添加节点「${nextNode.title}」`);
+    },
+    [draftGraph.nodes, focusCanvasNode, pushToast]
+  );
+
+  /** 更新单节点属性 */
+  const handleUpdateNode = useCallback((nodeId: string, patch: Partial<WorkflowGraphNode>) => {
+    setDraftGraph((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n))
+    }));
+    setIsDirty(true);
+  }, []);
+
+  /** 删除单节点及其关联连线 */
+  const handleDeleteNode = useCallback(
+    (nodeId: string) => {
+      if (draftGraph.nodes.length <= 1) {
+        pushToast("拓扑图至少需保留 1 个节点", "error");
+        return;
+      }
+      setDraftGraph((prev) => ({
+        ...prev,
+        nodes: prev.nodes.filter((n) => n.id !== nodeId),
+        edges: prev.edges.filter((e) => e.from !== nodeId && e.to !== nodeId)
+      }));
+      setIsDirty(true);
+      handleSelect(null);
+      pushToast("已移除节点及其关联连线");
+    },
+    [draftGraph.nodes.length, handleSelect, pushToast]
+  );
+
+  /** 更新连线属性 */
+  const handleUpdateEdge = useCallback((edgeId: string, patch: Partial<WorkflowGraphEdge>) => {
+    setDraftGraph((prev) => ({
+      ...prev,
+      edges: prev.edges.map((e) => (e.id === edgeId ? { ...e, ...patch } : e))
+    }));
+    setIsDirty(true);
+  }, []);
+
+  /** 删除连线 */
+  const handleDeleteEdge = useCallback(
+    (edgeId: string) => {
+      setDraftGraph((prev) => ({
+        ...prev,
+        edges: prev.edges.filter((e) => e.id !== edgeId)
+      }));
+      setIsDirty(true);
+      handleSelect(null);
+      pushToast("已删除连线");
+    },
+    [handleSelect, pushToast]
+  );
+
+  /** 切换激活图模板 */
+  const handleActivateGraph = useCallback(
+    async (graphId: string) => {
+      if (graphId === draftGraph.id && !isDirty) return;
+      const res = await activateWorkflowGraph(graphId);
+      if (res) {
+        setDraftGraph(cloneGraphRecord(res.graph));
+        setIsDirty(false);
+        const defaultNode = res.graph.nodes[2] ?? res.graph.nodes[0];
+        if (defaultNode) {
+          handleSelect({ kind: "node", id: defaultNode.id });
+        }
+      }
+    },
+    [activateWorkflowGraph, draftGraph.id, handleSelect, isDirty]
+  );
+
+  /** 重置内置图为默认 7 节点 10 边结构 */
+  const handleResetBuiltinGraph = useCallback(async () => {
+    if (!draftGraph.builtin) return;
+    const reset = await resetWorkflowGraph(draftGraph.id);
+    if (reset) {
+      setDraftGraph(cloneGraphRecord(reset));
+      setIsDirty(false);
+    }
+  }, [draftGraph.builtin, draftGraph.id, resetWorkflowGraph]);
+
+  /** 删除自定义图副本 */
+  const handleDeleteCustomGraph = useCallback(async () => {
+    if (draftGraph.builtin) return;
+    const ok = await deleteWorkflowGraph(draftGraph.id);
+    if (ok) {
+      setIsDirty(false);
+    }
+  }, [deleteWorkflowGraph, draftGraph.builtin, draftGraph.id]);
+
+  /** 提交新建自定义副本 */
+  const handleCreateCloneSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = cloneNameInput.trim();
+    if (!name || cloning) return;
+    setCloning(true);
+    try {
+      const created = await createWorkflowGraph({
+        name,
+        description: cloneDescInput.trim() || `基于「${draftGraph.name}」派生的自定义编排拓扑`,
+        sourceGraphId: draftGraph.id,
+        nodes: draftGraph.nodes,
+        edges: draftGraph.edges,
+        activate: true
+      });
+      if (created) {
+        setDraftGraph(cloneGraphRecord(created));
+        setIsDirty(false);
+        setCloneModalOpen(false);
+        setCloneNameInput("");
+        setCloneDescInput("");
+      }
+    } finally {
+      setCloning(false);
+    }
+  };
+
+  /** 门禁审批决策（批准 / 重规划 / 拒绝） */
+  const handleGateDecision = useCallback(
+    async (decision: "approve" | "revise" | "reject", feedback?: string) => {
+      if (!observedRun || submittingApproval) return;
+      setSubmittingApproval(true);
+      try {
+        await approveWorkflow(observedRun.id, {
+          decision,
+          ...(feedback ? { feedback } : {})
+        });
+      } finally {
+        setSubmittingApproval(false);
+      }
+    },
+    [approveWorkflow, observedRun, submittingApproval]
+  );
+
+  /** 在指挥台内直接发起新的闭环流水线 */
+  const handleQuickStartWorkflow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const prompt = quickPrompt.trim();
+    if (!prompt || startingRun) return;
+    setStartingRun(true);
+    try {
+      const run = await startWorkflow({ prompt, mode: quickMode });
+      if (run) {
+        setSelectedRunId(run.id);
+        setStudioMode("runtime");
+        setQuickStartOpen(false);
+        setQuickPrompt("");
+      }
+    } finally {
+      setStartingRun(false);
+    }
+  };
+
+  /** 处理 Git Checkpoint 回滚（含 40901 外部冲突确认） */
+  const handleRevertCheckpoint = useCallback(
+    async (checkpointId: string, filePath?: string) => {
+      if (revertingCheckpointId) return;
+      setRevertingCheckpointId(checkpointId);
+      try {
+        const res = await revertCheckpoint(checkpointId, filePath, false);
+        if (res.conflict) {
+          setConflictPrompt({
+            checkpointId,
+            message: res.message || "目标文件已被外部修改，是否强制覆盖回滚该 Checkpoint？"
+          });
+        }
+      } finally {
+        setRevertingCheckpointId(null);
+      }
+    },
+    [revertCheckpoint, revertingCheckpointId]
+  );
+
+  const handleConfirmForceCheckpoint = async () => {
+    if (!conflictPrompt) return;
+    const cpId = conflictPrompt.checkpointId;
+    setConflictPrompt(null);
+    setRevertingCheckpointId(cpId);
+    try {
+      await revertCheckpoint(cpId, undefined, true);
+    } finally {
+      setRevertingCheckpointId(null);
+    }
+  };
+
+  /** 跳转到对话工作台右侧 Diff 面板 */
+  const handleJumpToRightDiff = useCallback(() => {
+    setRightTab("diff");
+    closeOrchestratorStudio();
+  }, [closeOrchestratorStudio, setRightTab]);
+
+  // 引擎图例列表
+  const legendEngines = useMemo(
+    () => harnesses.map((h) => resolveStudioEngineColor(h.id, harnesses)),
+    [harnesses]
+  );
+
+  // 运行态横幅元数据
+  const runStatusMeta = observedRun ? resolveWorkflowStatusMeta(observedRun.status) : null;
+  const haltText = observedRun ? resolveWorkflowHaltReasonLabel(observedRun.haltReason) : "";
+  const isRunActive = observedRun ? isWorkflowRunActive(observedRun.status) : false;
+
+  return (
+    <div className="studio-root">
+      {/* 指挥台次级工具栏 */}
+      <div className="studio-topbar">
+        <div className="studio-brand-group">
+          <span className="studio-title-badge">🧭 编排指挥台</span>
+          {studioMode === "design" && !draftGraph.builtin ? (
+            <input
+              className="studio-inline-title-input"
+              value={draftGraph.name}
+              onChange={(e) => {
+                setDraftGraph((prev) => ({ ...prev, name: e.target.value }));
+                setIsDirty(true);
+              }}
+              aria-label="自定义编排图名称"
+            />
+          ) : (
+            <strong className="studio-graph-name">{displayGraph.name}</strong>
+          )}
+          <span className="studio-mini-chip">
+            {displayGraph.builtin ? "内置派生拓扑" : "自定义副本"}
+          </span>
+          {studioMode === "design" && isDirty && (
+            <span className="studio-dirty-pill">● 未保存修改</span>
+          )}
+        </div>
+
+        {/* 中央模式切换胶囊：设计态 vs 运行态 */}
+        <nav className="studio-mode-switcher" role="tablist" aria-label="编排指挥台模式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={studioMode === "design"}
+            className={`studio-mode-tab ${studioMode === "design" ? "active" : ""}`}
+            onClick={() => setStudioMode("design")}
+          >
+            ✦ 设计态 · 编排画布
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={studioMode === "runtime"}
+            className={`studio-mode-tab ${studioMode === "runtime" ? "active" : ""}`}
+            onClick={() => setStudioMode("runtime")}
+          >
+            {hasActiveWorkflow && (
+              <span
+                className={`studio-live-dot ${
+                  observedRun?.status === "awaiting_approval" ? "waiting" : "running"
+                }`}
+              />
+            )}
+            ⚡ 运行态 · 实时指挥台
+          </button>
+        </nav>
+
+        {/* 右侧上下文操作按钮组 */}
+        <div className="studio-topbar-actions">
+          {studioMode === "design" ? (
+            <>
+              <button
+                type="button"
+                className={`btn ${isDirty ? "btn-accent" : "btn-subtle"} studio-btn-sm`}
+                disabled={savingGraph}
+                onClick={() => void persistDraftGraph(draftGraph, false)}
+              >
+                {savingGraph ? "保存中…" : isDirty ? "💾 保存并同步" : "✓ 已同步配置"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-subtle studio-btn-sm"
+                onClick={() => {
+                  setCloneNameInput(`${draftGraph.name} 副本`);
+                  setCloneDescInput(draftGraph.description);
+                  setCloneModalOpen(true);
+                }}
+              >
+                + 克隆副本
+              </button>
+              {draftGraph.builtin ? (
+                <button
+                  type="button"
+                  className="btn btn-subtle studio-btn-sm"
+                  onClick={() => void handleResetBuiltinGraph()}
+                  title="恢复为标准 7 节点 10 边默认拓扑"
+                >
+                  ↺ 恢复默认
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-danger studio-btn-sm"
+                  onClick={() => void handleDeleteCustomGraph()}
+                >
+                  🗑 删除副本
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              {sessionWorkflows.length > 1 && (
+                <select
+                  aria-label="选择观测的流水线实例"
+                  className="studio-run-select"
+                  value={observedRun?.id ?? ""}
+                  onChange={(e) => setSelectedRunId(e.target.value)}
+                >
+                  {sessionWorkflows.map((run) => (
+                    <option key={run.id} value={run.id}>
+                      [{resolveWorkflowStatusMeta(run.status).label}] {run.prompt.slice(0, 22)}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {!hasActiveWorkflow && (
+                <button
+                  type="button"
+                  className="btn btn-accent studio-btn-sm"
+                  onClick={() => setQuickStartOpen(true)}
+                >
+                  ▶ 启动新闭环任务
+                </button>
+              )}
+              {observedRun && (
+                <button
+                  type="button"
+                  className="btn btn-subtle studio-btn-sm"
+                  disabled={exportingRun}
+                  onClick={async () => {
+                    setExportingRun(true);
+                    try {
+                      await exportWorkflowMarkdown(observedRun.id);
+                    } finally {
+                      setExportingRun(false);
+                    }
+                  }}
+                >
+                  {exportingRun ? "导出中…" : "📥 导出 .md"}
+                </button>
+              )}
+              {observedRun && isRunActive && (
+                <button
+                  type="button"
+                  className="btn btn-danger studio-btn-sm"
+                  disabled={abortingRun}
+                  onClick={async () => {
+                    setAbortingRun(true);
+                    try {
+                      await abortWorkflow(observedRun.id);
+                    } finally {
+                      setAbortingRun(false);
+                    }
+                  }}
+                >
+                  {abortingRun ? "中止中…" : "■ 中止流水线"}
+                </button>
+              )}
+            </>
+          )}
+          <button
+            type="button"
+            className="btn btn-subtle studio-btn-sm"
+            onClick={closeOrchestratorStudio}
+            title="返回对话工作台"
+          >
+            ← 返回对话
+          </button>
+        </div>
+      </div>
+
+      {/* 主工作区：左栏 + 中间画布舞台 + 右侧检查/观测抽屉 */}
+      <div className="studio-workspace-body">
+        {/* 左栏 */}
+        <aside className="studio-left-rail">
+          {studioMode === "design" ? (
+            <>
+              <div className="studio-rail-section-title">
+                <span>编排拓扑模板</span>
+                <button
+                  type="button"
+                  className="btn btn-subtle studio-btn-xs"
+                  onClick={() => {
+                    setCloneNameInput(`${draftGraph.name} 副本`);
+                    setCloneDescInput("");
+                    setCloneModalOpen(true);
+                  }}
+                >
+                  + 新建
+                </button>
+              </div>
+              <div className="studio-preset-list">
+                {allGraphs.map((g) => {
+                  const isActive = g.id === workflowGraphsState.activeGraphId;
+                  const roleSummary = (["planner", "frontend", "backend", "reviewer"] as const).map(
+                    (roleId) => {
+                      const n = g.nodes.find((item) => item.role === roleId);
+                      const label =
+                        roleId === "planner"
+                          ? "规"
+                          : roleId === "frontend"
+                            ? "前"
+                            : roleId === "backend"
+                              ? "后"
+                              : "审";
+                      const eng = resolveStudioEngineColor(n?.harnessId, harnesses);
+                      return `${label}:${eng.shortLabel}`;
+                    }
+                  );
+                  return (
+                    <button
+                      key={g.id}
+                      type="button"
+                      className={`studio-preset-card ${isActive ? "active" : ""}`}
+                      onClick={() => void handleActivateGraph(g.id)}
+                    >
+                      <div className="studio-preset-card-top">
+                        <span className="studio-preset-name">{g.name}</span>
+                        <span className={`studio-preset-tag ${g.builtin ? "" : "custom"}`}>
+                          {g.builtin ? (isActive ? "当前激活" : "内置") : "自定义"}
+                        </span>
+                      </div>
+                      <div className="studio-preset-desc">{g.description}</div>
+                      <div className="studio-preset-engines-row">
+                        {roleSummary.map((chip, idx) => (
+                          <span key={idx} className="studio-mini-chip">
+                            {chip}
+                          </span>
+                        ))}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="studio-rail-section-title" style={{ marginTop: 6 }}>
+                <span>添加画布节点</span>
+              </div>
+              <div className="studio-palette-grid">
+                <button
+                  type="button"
+                  className="studio-palette-btn"
+                  onClick={() => handleAddNode("role")}
+                >
+                  <span style={{ fontSize: 16 }}>🤖</span>
+                  <div>
+                    <strong>+ Agent 角色节点</strong>
+                    <span>绑定异构引擎与独立工具权限</span>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className="studio-palette-btn"
+                  onClick={() => handleAddNode("gate")}
+                >
+                  <span style={{ fontSize: 16 }}>🛡️</span>
+                  <div>
+                    <strong>+ 门禁 / 审测节点</strong>
+                    <span>配置人工确认与失败回跳</span>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className="studio-palette-btn"
+                  onClick={() => handleAddNode("merge")}
+                >
+                  <span style={{ fontSize: 16 }}>🌿</span>
+                  <div>
+                    <strong>+ Worktree 合并点</strong>
+                    <span>自动合并并留存 Checkpoint</span>
+                  </div>
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="studio-rail-section-title">
+                <span>闭环运行遥测</span>
+                <span className="studio-mini-chip">
+                  Round {observedRun?.round ?? 0}/{observedRun?.maxRounds ?? 3}
+                </span>
+              </div>
+
+              <div className="studio-run-summary-box">
+                <div style={{ fontSize: 12.5, fontWeight: 700 }}>
+                  {observedRun
+                    ? `${runStatusMeta?.label ?? ""} · ${resolveWorkflowCurrentPhaseLabel(
+                        observedRun.currentPhase,
+                        observedRun.status
+                      )}`
+                    : "当前会话暂无流水线"}
+                </div>
+                <div style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                  {observedRun
+                    ? observedRun.prompt
+                    : "在对话输入 /orchestrate 或点击上方「▶ 启动新闭环任务」后，将在此实时呈现每一步执行轨迹。"}
+                </div>
+                <div className="studio-metric-grid">
+                  <div className="studio-metric-cell">
+                    <label>阶段记录</label>
+                    <strong>{observedRun?.stages.length ?? 0}</strong>
+                  </div>
+                  <div className="studio-metric-cell">
+                    <label>审测轮次</label>
+                    <strong>
+                      {observedRun ? `${observedRun.round} / ${observedRun.maxRounds}` : "0 / 3"}
+                    </strong>
+                  </div>
+                  <div className="studio-metric-cell">
+                    <label>检查点</label>
+                    <strong>{observedRun?.checkpointIds.length ?? 0}</strong>
+                  </div>
+                  <div className="studio-metric-cell">
+                    <label>活跃节点</label>
+                    <strong>{runtimeProjection.activeNodeCount}</strong>
+                  </div>
+                </div>
+              </div>
+
+              {sessionWorkflows.length > 0 && (
+                <>
+                  <div className="studio-rail-section-title" style={{ marginTop: 4 }}>
+                    <span>本会话运行历史 ({sessionWorkflows.length})</span>
+                  </div>
+                  <div className="studio-run-history-list">
+                    {sessionWorkflows.slice(0, 8).map((run) => {
+                      const meta = resolveWorkflowStatusMeta(run.status);
+                      const isSel = run.id === observedRun?.id;
+                      return (
+                        <button
+                          key={run.id}
+                          type="button"
+                          className={`studio-run-history-item ${isSel ? "active" : ""}`}
+                          onClick={() => setSelectedRunId(run.id)}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", gap: 6 }}>
+                            <strong className="studio-run-history-prompt">{run.prompt}</strong>
+                            <span className={`workflow-status-pill tone-${meta.tone}`}>
+                              {meta.label}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </>
+          )}
+
+          {/* 异构引擎图例 */}
+          <div style={{ marginTop: "auto", paddingTop: 8 }}>
+            <div className="studio-rail-section-title">
+              <span>异构引擎图例</span>
+            </div>
+            <div className="studio-preset-engines-row">
+              {legendEngines.map((eng) => (
+                <span
+                  key={eng.id}
+                  className="studio-engine-badge"
+                  style={{ background: eng.softBg, color: eng.color, fontSize: 10.5 }}
+                >
+                  <i style={{ background: eng.color }} />
+                  {eng.shortLabel}
+                </span>
+              ))}
+            </div>
+          </div>
+        </aside>
+
+        {/* 中央画布舞台 + 运行态横幅 + 底部监控条 */}
+        <section className="studio-canvas-stage-wrap">
+          {studioMode === "runtime" && observedRun && (
+            <div
+              className={`studio-runtime-banner ${
+                observedRun.status === "awaiting_approval"
+                  ? "gate-waiting"
+                  : observedRun.loopTriggered ||
+                      observedRun.status === "fixing" ||
+                      observedRun.status === "halted" ||
+                      observedRun.status === "failed"
+                    ? "looping"
+                    : observedRun.status === "completed"
+                      ? "completed"
+                      : ""
+              }`}
+            >
+              {observedRun.status === "awaiting_approval" ? (
+                <>
+                  <span>
+                    <strong>🛡️ 人工确认门禁：</strong>
+                    规划规格与接口契约已产出，是否批准前后端在独立 Worktree 启动并行实现？
+                  </span>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="btn btn-green studio-btn-sm"
+                      disabled={submittingApproval}
+                      onClick={() => void handleGateDecision("approve")}
+                    >
+                      ✓ 批准并开始并行开发
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-subtle studio-btn-sm"
+                      disabled={submittingApproval}
+                      onClick={() => focusCanvasNode("n-gate")}
+                    >
+                      ✎ 填写修改意见
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger studio-btn-sm"
+                      disabled={submittingApproval}
+                      onClick={() => void handleGateDecision("reject")}
+                    >
+                      ✕ 拒绝熔断
+                    </button>
+                  </div>
+                </>
+              ) : observedRun.loopTriggered || observedRun.status === "fixing" ? (
+                <>
+                  <span>
+                    <strong>🔁 失败回跳闭环：</strong>
+                    只读审测检出阻塞/严重问题，已触发朱红回跳弧线并派发定向返工修复中…
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-subtle studio-btn-sm"
+                    onClick={() => focusCanvasNode("n-review")}
+                  >
+                    查看审测问题单
+                  </button>
+                </>
+              ) : observedRun.status === "completed" ? (
+                <>
+                  <span>
+                    <strong>✅ 闭环交付完成：</strong>
+                    全流程审测通过
+                    {observedRun.checkpointIds.length > 0
+                      ? ` · 已留存检查点 ${observedRun.checkpointIds
+                          .slice(0, 3)
+                          .map((id) => id.slice(0, 8))
+                          .join(" / ")}`
+                      : ""}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-subtle studio-btn-sm"
+                    onClick={() => focusCanvasNode("n-done")}
+                  >
+                    查看终审交付
+                  </button>
+                </>
+              ) : observedRun.status === "halted" || observedRun.status === "failed" ? (
+                <span>
+                  <strong>⚠ 流水线已停止：</strong>
+                  {haltText || observedRun.errorMessage || "流水线已触发熔断或异常中断"}
+                </span>
+              ) : (
+                <>
+                  <span>
+                    <strong>⚡ 实时流转中：</strong>
+                    {resolveWorkflowCurrentPhaseLabel(
+                      observedRun.currentPhase,
+                      observedRun.status
+                    )}
+                    （Round {observedRun.round}/{observedRun.maxRounds}）
+                  </span>
+                  <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+                    阶段数 {observedRun.stages.length}
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* 运行态工具权限待审批处理条（承接流水线 Worker L2/L3 审批，防止后端死等超时） */}
+          {studioMode === "runtime" && studioPendingApprovals.length > 0 && (
+            <div className="studio-runtime-approvals-bar" role="region" aria-label="流水线待处理风险审批">
+              <div className="studio-runtime-approvals-head">
+                <span>
+                  🛡️ 待处理工具风险审批（{studioPendingApprovals.length} 项）· 批准后受阻节点将继续执行
+                </span>
+              </div>
+              <div className="studio-runtime-approvals-list">
+                {studioPendingApprovals.map((appr) => {
+                  const busy = Boolean(resolvingApprovalIds[appr.approvalId]);
+                  return (
+                    <div key={appr.approvalId} className="studio-runtime-approval-item">
+                      <div className="studio-runtime-approval-main">
+                        <div className="studio-runtime-approval-title">
+                          <span className="risk-pill">{appr.riskLevel}</span>
+                          <strong>{appr.title || "操作风险审批"}</strong>
+                          <code>{appr.toolName}</code>
+                        </div>
+                        {appr.detail && (
+                          <div className="studio-runtime-approval-detail">{appr.detail}</div>
+                        )}
+                        {appr.guardrailReason && (
+                          <div className="studio-runtime-approval-guardrail">
+                            🛡 安全护栏：{appr.guardrailReason}
+                          </div>
+                        )}
+                        {appr.commandOrPath && (
+                          <div className="studio-runtime-approval-cmd" title={appr.commandOrPath}>
+                            {appr.commandOrPath}
+                          </div>
+                        )}
+                      </div>
+                      <div className="studio-runtime-approval-actions">
+                        <button
+                          type="button"
+                          className="btn btn-accent studio-btn-sm"
+                          disabled={busy}
+                          onClick={() => void resolveApproval(appr.approvalId, "allow_once")}
+                        >
+                          允许本次
+                        </button>
+                        {canAllowSessionForApproval(appr) && (
+                          <button
+                            type="button"
+                            className="btn btn-subtle studio-btn-sm"
+                            disabled={busy}
+                            onClick={() => void resolveApproval(appr.approvalId, "allow_session")}
+                          >
+                            {resolveSessionGrantLabel(appr)}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-danger studio-btn-sm"
+                          disabled={busy}
+                          onClick={() => void resolveApproval(appr.approvalId, "reject")}
+                        >
+                          拒绝
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <GraphCanvas
+            mode={studioMode}
+            nodes={displayGraph.nodes}
+            edges={displayGraph.edges}
+            harnesses={harnesses}
+            selected={selected}
+            onSelect={handleSelect}
+            runtimeProjection={runtimeProjection}
+            activeRun={observedRun}
+            submittingApproval={submittingApproval}
+            onGateDecision={(decision, feedback) => void handleGateDecision(decision, feedback)}
+            onMoveNode={handleMoveNode}
+            onConnectNodes={handleConnectNodes}
+            onAutoLayout={handleAutoLayout}
+            onToast={pushToast}
+            focusNodeSignal={focusNodeSignal}
+          />
+
+          {/* 底部活跃 Agent 监控停靠条（运行态下按 需人工 > 运行中 > 问题 > 完成 排序） */}
+          {studioMode === "runtime" && (
+            <div className="studio-monitor-dock">
+              <button
+                type="button"
+                className="studio-monitor-dock-head"
+                onClick={() => setMonitorOpen((v) => !v)}
+              >
+                <span>
+                  📡 活跃 Agent 监控条（按 需人工干预 &gt; 运行中 &gt; 检出问题 &gt; 已完成 排序，点击定位节点）
+                </span>
+                <span>{monitorOpen ? "▾ 收起" : "▸ 展开"}</span>
+              </button>
+              {monitorOpen && (
+                <div className="studio-monitor-strip">
+                  {runtimeProjection.sortedMonitorNodes.map(({ node, visual }) => {
+                    const isWaitingApproval = Boolean(visual.waitingApproval);
+                    const dotColor =
+                      visual.status === "waiting" || isWaitingApproval
+                        ? "var(--amber)"
+                        : visual.status === "running"
+                          ? "var(--accent)"
+                          : visual.status === "failed"
+                            ? "var(--red)"
+                            : visual.status === "done"
+                              ? "var(--green)"
+                              : "var(--text-muted)";
+                    const isSel = selected?.kind === "node" && selected.id === node.id;
+                    const metaLabel =
+                      visual.status === "running" &&
+                      typeof visual.liveStepCount === "number" &&
+                      visual.liveStepCount > 0
+                        ? `${visual.liveStepCount}步 · ${visual.durationText || "运行中"}`
+                        : visual.durationText || (visual.status === "idle" ? "待命" : visual.status);
+                    const showActivity =
+                      Boolean(visual.subtitle) &&
+                      (visual.status === "running" ||
+                        visual.status === "waiting" ||
+                        visual.status === "failed" ||
+                        isWaitingApproval);
+                    return (
+                      <button
+                        key={node.id}
+                        type="button"
+                        className={`studio-monitor-chip ${isSel ? "selected" : ""} ${isWaitingApproval ? "waiting-approval" : ""}`}
+                        title={visual.liveDetailTitle || visual.subtitle || node.title}
+                        onClick={() => focusCanvasNode(node.id)}
+                      >
+                        <span className="dot" style={{ background: dotColor }} />
+                        <strong>
+                          {node.icon} {node.title}
+                        </strong>
+                        {showActivity && (
+                          <span className="studio-monitor-chip-activity">{visual.subtitle}</span>
+                        )}
+                        <span className="studio-monitor-chip-meta">{metaLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* 右侧属性检查器 & 运行观测抽屉 */}
+        <NodeInspectorDrawer
+          mode={studioMode}
+          nodes={displayGraph.nodes}
+          edges={displayGraph.edges}
+          harnesses={harnesses}
+          models={models}
+          selected={selected}
+          runtimeProjection={runtimeProjection}
+          activeRun={observedRun}
+          checkpoints={checkpoints}
+          submittingApproval={submittingApproval}
+          revertingCheckpointId={revertingCheckpointId}
+          onGateDecision={(decision, feedback) => void handleGateDecision(decision, feedback)}
+          onRevertCheckpoint={(cpId, filePath) => void handleRevertCheckpoint(cpId, filePath)}
+          onJumpToRightDiff={handleJumpToRightDiff}
+          onUpdateNode={handleUpdateNode}
+          onDeleteNode={handleDeleteNode}
+          onUpdateEdge={handleUpdateEdge}
+          onDeleteEdge={handleDeleteEdge}
+        />
+      </div>
+
+      {/* 新建自定义编排副本弹窗 */}
+      {cloneModalOpen && (
+        <div className="modal-backdrop" onClick={() => setCloneModalOpen(false)}>
+          <form
+            className="dialog-card"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleCreateCloneSubmit}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <strong>新建自定义编排拓扑副本</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setCloneModalOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="form-grid">
+              <label className="form-field">
+                <span className="form-label">副本名称</span>
+                <input
+                  className="form-input"
+                  value={cloneNameInput}
+                  onChange={(e) => setCloneNameInput(e.target.value)}
+                  placeholder="例如：全栈严格双审版"
+                  required
+                  maxLength={120}
+                />
+              </label>
+              <label className="form-field">
+                <span className="form-label">说明描述（可选）</span>
+                <input
+                  className="form-input"
+                  value={cloneDescInput}
+                  onChange={(e) => setCloneDescInput(e.target.value)}
+                  placeholder="说明适用场景或角色搭配"
+                  maxLength={500}
+                />
+              </label>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-subtle"
+                onClick={() => setCloneModalOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="btn btn-accent"
+                disabled={cloning || !cloneNameInput.trim()}
+              >
+                {cloning ? "创建中…" : "创建并激活副本"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 运行态快捷启动闭环任务弹窗 */}
+      {quickStartOpen && (
+        <div className="modal-backdrop" onClick={() => setQuickStartOpen(false)}>
+          <form
+            className="dialog-card"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={handleQuickStartWorkflow}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <strong>⚡ 启动多 Agent 闭环编排流水线</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setQuickStartOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="form-grid">
+              <label className="form-field">
+                <span className="form-label">执行模式</span>
+                <select
+                  className="form-select"
+                  value={quickMode}
+                  onChange={(e) => setQuickMode(e.target.value as WorkflowRunMode)}
+                >
+                  {WORKFLOW_MODE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label} — {opt.description}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="form-field">
+                <span className="form-label">任务需求描述</span>
+                <textarea
+                  className="form-textarea"
+                  rows={4}
+                  value={quickPrompt}
+                  onChange={(e) => setQuickPrompt(e.target.value)}
+                  placeholder="输入要协同完成的需求目标，将按当前激活编排图推进执行…"
+                  required
+                />
+              </label>
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-subtle"
+                onClick={() => setQuickStartOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="btn btn-accent"
+                disabled={startingRun || !quickPrompt.trim()}
+              >
+                {startingRun ? "启动中…" : "▶ 立即启动"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* 40901 Checkpoint 强制覆盖回滚确认弹窗 */}
+      {conflictPrompt && (
+        <div className="modal-backdrop" onClick={() => setConflictPrompt(null)}>
+          <div className="dialog-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <strong style={{ color: "var(--amber)" }}>⚠ 检测到文件外部修改冲突 (40901)</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setConflictPrompt(null)}
+              >
+                ✕
+              </button>
+            </div>
+            <p style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+              {conflictPrompt.message}
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-subtle"
+                onClick={() => setConflictPrompt(null)}
+              >
+                取消回滚
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => void handleConfirmForceCheckpoint()}
+              >
+                确认强制覆盖回滚
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

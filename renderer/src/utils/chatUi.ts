@@ -52,7 +52,13 @@ export function partitionApprovals(approvals: readonly ApprovalCardItem[]): Part
 /**
  * 解析单条审批状态对应的简明中文标签
  */
-export function resolveApprovalStatusLabel(status: ApprovalCardItem["status"]): string {
+export function resolveApprovalStatusLabel(
+  status: ApprovalCardItem["status"],
+  expired = false
+): string {
+  if (expired && status !== "pending") {
+    return "⏱ 已失效/已结束";
+  }
   switch (status) {
     case "allow_once":
       return "✓ 已允许本次";

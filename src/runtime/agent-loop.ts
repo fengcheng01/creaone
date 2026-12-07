@@ -5,7 +5,7 @@ import { relative } from 'node:path';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within } from '../platform/paths.ts';
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import type {
-  ArtifactPreviewPayload, CompactSessionResult, HistoryEvent, Input, ProjectActionId, ProjectActionResult,
+  ArtifactPreviewPayload, AttachmentMeta, CompactSessionResult, HistoryEvent, Input, ProjectActionId, ProjectActionResult,
   Publish, Risk, Session, SessionStats, Snapshot,
 } from '../shared/contract.ts';
 import { ApiError, apiError, toolFailureSummary } from '../shared/errors.ts';
@@ -20,6 +20,11 @@ import { executeProjectAction, projectActionResult } from '../tools/project-acti
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { assessShellCommand, runShell, shellInput } from '../tools/shell-tool.ts';
 import type { BrowserManager } from './browser-manager.ts';
+import type { AttachmentStore } from './attachments.ts';
+import {
+  buildImageParts, buildPromptText, defaultAttachmentPrompt, normalizeAttachments, pathAttachment, unsupportedImagePrompt,
+} from './attachment-prompt.ts';
+import type { ImageAttachment, TextAttachment } from './attachment-prompt.ts';
 import type { HarnessTurnCallbacks, HarnessTurnRequest } from './harnesses/types.ts';
 import { resolveDefaultMaxOutputTokens } from './models.ts';
 import type { Models } from './models.ts';
@@ -92,6 +97,41 @@ function isRetryableStreamError(error: unknown) {
   return false;
 }
 
+function isUnsupportedImageError(error: unknown) {
+  const seen = new Set<unknown>();
+  const queue: unknown[] = [error];
+  const texts: string[] = [];
+  for (let depth = 0; queue.length > 0 && depth < 16; depth++) {
+    const current = queue.shift();
+    if (!current || seen.has(current)) continue;
+    seen.add(current);
+    if (typeof current === 'string') {
+      texts.push(current);
+      continue;
+    }
+    if (typeof current !== 'object') continue;
+    const obj = current as Record<string, unknown>;
+    const status = typeof obj.statusCode === 'number' ? obj.statusCode : typeof obj.status === 'number' ? obj.status : undefined;
+    const skipText = status !== undefined && status !== 400 && status !== 415 && status !== 422;
+    if (!skipText) {
+      for (const field of ['message', 'responseBody']) {
+        if (typeof obj[field] === 'string' && obj[field]) texts.push(obj[field] as string);
+      }
+      if (obj.data && typeof obj.data === 'object') {
+        try {
+          texts.push(JSON.stringify(obj.data));
+        } catch { /* 忽略不可序列化的错误载荷。 */ }
+      }
+    }
+    for (const next of [obj.lastError, obj.cause, obj.error, obj.data, ...(Array.isArray(obj.errors) ? obj.errors : [])]) {
+      if (next !== undefined) queue.push(next);
+    }
+  }
+  const combined = texts.join('\n');
+  return /(?:image|vision|multimodal|image_url|media_type|content[_ ]?type|input_image)/iu.test(combined) &&
+    /(?:not\s+support|unsupported|does\s+not\s+support|cannot\s+(?:read|process|accept)|invalid|only\s+text|text\s+only|not\s+allowed|unknown\s+part)/iu.test(combined);
+}
+
 interface Turn {
   session: Session;
   turnId: string;
@@ -138,7 +178,17 @@ function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq: number
     const { seq, type, payload } = event;
     if (seq <= compactedBeforeSeq || typeof payload.content !== 'string') return [];
     const role = type === 'user_message' ? 'user' : type === 'assistant_message' ? 'assistant' : undefined;
-    return role ? [{ role, content: payload.content, turnId: typeof payload.turnId === 'string' ? payload.turnId : event.id }] : [];
+    if (!role) return [];
+    let content = payload.content;
+    if (role === 'user' && Array.isArray(payload.attachments)) {
+      const images = (payload.attachments as AttachmentMeta[]).filter(item => item?.kind === 'image');
+      if (images.length) {
+        const manifest = images.map((meta, index) =>
+          `[历史图片附件] #${index + 1} ${meta.name} (${meta.mime}${meta.width && meta.height ? `, ${meta.width}×${meta.height}` : ''})`);
+        content += '\n\n' + manifest.join('\n');
+      }
+    }
+    return [{ role, content, turnId: typeof payload.turnId === 'string' ? payload.turnId : event.id }];
   });
 }
 
@@ -150,6 +200,7 @@ export class AgentLoop {
   private readonly mcp?: McpManager;
   private readonly browser?: BrowserManager;
   private readonly projectActionExecutor?: ProjectActionExecutor;
+  private readonly attachments?: AttachmentStore;
   private readonly active = new Map<string, ActiveTurn>();
   private readonly compactions = new Map<string, Promise<CompactSessionResult>>();
   private readonly titles = new Set<Promise<void>>();
@@ -158,7 +209,7 @@ export class AgentLoop {
   readonly gate: PermissionGate;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
-    projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate) {
+    projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore) {
     this.store = store;
     this.snapshots = snapshots;
     this.models = models;
@@ -166,6 +217,7 @@ export class AgentLoop {
     this.mcp = mcp;
     this.browser = browser;
     this.projectActionExecutor = projectActionExecutor;
+    this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish);
   }
 
@@ -190,17 +242,51 @@ export class AgentLoop {
     const workspaceFiles = new FileTools(root, this.snapshots, sessionId, turnId,
       snapshot => this.recordSnapshot(sessionId, turnId, snapshot), true);
     const attachmentFiles = workspaceFiles.forWorkspace();
-    const attachmentBlocks = (input.attachedFiles ?? []).map(path => {
-      if (!attachmentFiles || !root) throw new ApiError(40301, '附加文件需要已授权的工作空间');
-      if (isOfficeFile(path) && !path.toLowerCase().endsWith('.csv')) {
-        const { target: file } = resolveHostPath(root, path, { protectedHome: this.snapshots.home });
-        if (!fileInfo(file)?.isFile()) throw new ApiError(40001, '附件必须是普通文件');
-        return { path: relative(root, file), content: '办公文档，请使用对应的办公读取工具。' };
+    const refs = normalizeAttachments(input);
+    const content = input.content.trim() ? input.content : (refs.length ? defaultAttachmentPrompt : input.content);
+    const textBlocks: TextAttachment[] = [];
+    const imageAttachments: ImageAttachment[] = [];
+    const attachmentMetas: AttachmentMeta[] = [];
+    const attachedFiles: string[] = [];
+    for (const ref of refs) {
+      if ('path' in ref) {
+        if (!attachmentFiles || !root) throw new ApiError(40301, '附加文件需要已授权的工作空间');
+        if (isOfficeFile(ref.path) && !ref.path.toLowerCase().endsWith('.csv')) {
+          const { target: file } = resolveHostPath(root, ref.path, { protectedHome: this.snapshots.home });
+          const info = fileInfo(file);
+          if (!info?.isFile()) throw new ApiError(40001, '附件必须是普通文件');
+          const rel = relative(root, file);
+          textBlocks.push({ path: rel, content: '办公文档，请使用对应的办公读取工具。' });
+          attachedFiles.push(rel);
+          attachmentMetas.push(pathAttachment(rel, info.size));
+        } else {
+          const read = attachmentFiles.read({ path: ref.path });
+          const { target: file } = resolveHostPath(root, read.path, { protectedHome: this.snapshots.home });
+          textBlocks.push({ path: read.path, content: read.content });
+          attachedFiles.push(read.path);
+          attachmentMetas.push(pathAttachment(read.path, fileInfo(file)?.size ?? Buffer.byteLength(read.content, 'utf8')));
+        }
+        continue;
       }
-      const read = attachmentFiles.read({ path });
-      return { path: read.path, content: read.content };
-    });
-    const message = { turnId, content: input.content, attachedFiles: attachmentBlocks.map(file => file.path) };
+      if (!this.attachments) throw new ApiError(50001, '附件存储未初始化');
+      const meta = this.attachments.readMeta(sessionId, ref.id);
+      if (meta.kind !== ref.kind) throw new ApiError(40001, '附件类型不匹配');
+      attachmentMetas.push(meta);
+      if (meta.kind === 'image') {
+        const bytes = this.attachments.readBytes(sessionId, ref.id, meta);
+        imageAttachments.push({ meta, bytes: new Uint8Array(bytes) });
+      } else if (meta.mime.startsWith('text/')) {
+        const text = this.attachments.text(sessionId, ref.id, meta);
+        textBlocks.push({ path: meta.name, content: text.content });
+      } else {
+        const tempPath = this.attachments.materializeTemp(sessionId, ref.id);
+        textBlocks.push({
+          path: meta.name,
+          content: '已上传的文档附件（' + meta.mime + '），临时文件路径：' + tempPath + '。',
+        });
+      }
+    }
+    const message = { turnId, content, attachedFiles, attachments: attachmentMetas };
     this.store.transaction(() => {
       options.onAccept?.();
       if ((input.scene && input.scene !== session.scene) || (input.permissionMode && input.permissionMode !== session.permissionMode)) {
@@ -215,7 +301,8 @@ export class AgentLoop {
       inFlightTools: new Set(), subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
       orchestration: options.orchestration,
     };
-    const task = Promise.resolve().then(() => this.run(turn, input, model, past, root, workspaceFiles, attachmentBlocks, options))
+    const task = Promise.resolve().then(() =>
+      this.run(turn, input, model, past, root, workspaceFiles, { content, textBlocks, imageAttachments }, options))
       .catch(() => this.publish('turn_error', { sessionId, turnId, code: 50001, message: '无法保存轮次事件' }))
       .finally(() => this.active.delete(sessionId));
     this.active.set(sessionId, { turnId, controller, task });
@@ -340,9 +427,10 @@ export class AgentLoop {
   private async run(
     turn: Turn, input: Input<'message'>, selection: ReturnType<Models['select']>,
     past: ReturnType<Store['events']>, root: string | null, files: FileTools,
-    attachments: { path: string; content: string }[],
+    resolvedAttachments: { content: string; textBlocks: TextAttachment[]; imageAttachments: ImageAttachment[] },
     options: NativeTurnOptions,
   ) {
+    const { content, textBlocks, imageAttachments } = resolvedAttachments;
     const { session, turnId, controller, executionSignal: signal } = turn;
     const sessionId = session.id;
     const scope = { sessionId, turnId };
@@ -392,8 +480,15 @@ export class AgentLoop {
       if (summary) messages.push({ role: 'user', content: summaryPrefix + summary });
       for (const { role, content } of uncompressedMessages(past, summary ? cursor : 0)) messages.push({ role, content });
       if (handoffPrefix) messages.push({ role: 'user', content: handoffPrefix });
-      const prompt = input.content + (attachments.length ? '\n\n附加文件内容：\n' + JSON.stringify(attachments) : '');
-      messages.push({ role: 'user', content: prompt });
+      let imageFallbackApplied = false;
+      const promptText = buildPromptText(content, textBlocks, imageAttachments);
+      const imageParts = buildImageParts(imageAttachments);
+      const currentUserMessageIndex = messages.length;
+      messages.push(
+        imageParts.length > 0
+          ? { role: 'user', content: [{ type: 'text', text: promptText }, ...imageParts] }
+          : { role: 'user', content: promptText },
+      );
       let retries = 0;
       let lengthContinuations = 0;
       let nextSeparate = false;
@@ -410,7 +505,7 @@ export class AgentLoop {
       };
       const streamStep = async (_step: number, stepTools: ToolSet | undefined, separateOnStart: boolean) => {
         stats = { ...stats, steps: stats.steps + 1 };
-        for (let attempt = 0; ; attempt++) {
+        for (let streamRetries = 0; ;) {
           signal.throwIfAborted();
           executedCallIds.clear();
           const stepStartMs = performance.now();
@@ -514,8 +609,24 @@ export class AgentLoop {
             if (stepTimedOut && !signal.aborted) {
               throw new ApiError(50001, '模型响应超时，请稍后重试');
             }
-            const canRetry = attempt < 1 && !signal.aborted && !toolCount && !stepText && !stepReasoning && isRetryableStreamError(error);
-            if (canRetry) continue;
+            if (!imageFallbackApplied && imageParts.length > 0 && _step === 0 && !signal.aborted &&
+              !toolCount && !stepText && !stepReasoning && isUnsupportedImageError(error)) {
+              imageFallbackApplied = true;
+              messages[currentUserMessageIndex] = {
+                role: 'user',
+                content: buildPromptText(content, textBlocks, imageAttachments.map(({ meta }) => ({ meta }))) +
+                  '\n\n（注：' + unsupportedImagePrompt + '）',
+              };
+              emitText('> ' + unsupportedImagePrompt + '\n\n', false);
+              separateOnStart = true;
+              nextSeparate = true;
+              continue;
+            }
+            const canRetry = streamRetries < 1 && !signal.aborted && !toolCount && !stepText && !stepReasoning && isRetryableStreamError(error);
+            if (canRetry) {
+              streamRetries++;
+              continue;
+            }
             throw error;
           } finally {
             clearIdleTimeout();
@@ -568,7 +679,7 @@ export class AgentLoop {
       signal.throwIfAborted();
       this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached);
       if (!past.some(event => event.type === 'turn_completed' && event.payload.finishReason === 'stop')) {
-        this.launchTitle(sessionId, input.content, text, selection);
+        this.launchTitle(sessionId, content, text, selection);
       }
     } catch (error) {
       turn.executionController.abort();
@@ -708,8 +819,9 @@ export class AgentLoop {
             }
           }
           const worktreeTool = worktreeRoot && (Object.hasOwn(fsInputs, name) || name === 'run_shell' || name.startsWith('office_'));
-          const requireApproval = worktreeTool && (guardrail === 'force_confirm' || request.outsideWorkspace || request.riskLevel === 'L3');
-          if ((!worktreeTool || requireApproval) && !await this.gate.wait({ ...common, ...request,
+          const requireApproval = worktreeTool && (guardrail === 'force_confirm' || request.outsideWorkspace);
+          const autoApprove = worktreeTool && !requireApproval && (request.riskLevel !== 'L3' || permissionMode === 'full');
+          if (!autoApprove && !await this.gate.wait({ ...common, ...request, taskId: worker?.taskId,
             guardrail: requireApproval ? 'force_confirm' : guardrail, allowSession: requireApproval ? false : request.allowSession,
             workspaceId: session.workspaceId, permissionMode, kind: remoteMcp ? 'mcp' : undefined,
             mcpServerId: remoteMcp ? mcpServerId : undefined }, signal)) {

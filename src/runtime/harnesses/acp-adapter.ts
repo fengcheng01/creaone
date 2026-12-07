@@ -1,9 +1,13 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { homedir } from 'node:os';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { dataHome } from '../../platform/paths.ts';
 import { resolveCliExecutable, spawnCliProcess } from '../../platform/process.ts';
 import { VERSION } from '../../shared/contract.ts';
 import type { AcpHarnessPreset, HarnessInfo, HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
+import { assessShellCommand } from '../../tools/shell-tool.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { modelOptions } from './registry.ts';
@@ -38,6 +42,9 @@ const closeTimeout = 2_000;
 const cancellationGrace = 1000;
 const promptTimeout = 30 * 60_000;
 const cancelled = { outcome: { outcome: 'cancelled' } } as const;
+const toolKindNames = new Map([
+  ['read', 'read_file'], ['search', 'search_text'], ['edit', 'edit_file'], ['delete', 'delete_file'], ['move', 'move_file'],
+]);
 const records = (value: unknown) => Array.isArray(value) ? value.map(object) : [];
 
 /** 从 ACP session/new 或 session/load 响应中提取模型列表（兼容分组/扁平 configOptions 与 models.availableModels）。 */
@@ -84,19 +91,44 @@ export function createBuiltinAcpHarnesses(): AcpAdapter[] {
   ];
 }
 
-function toolDetails(tool: Record<string, unknown>): { name: string; args: object; approval: Omit<HarnessToolApproval, 'callId'> } {
+function hasFlag(args: string[], ...names: string[]) {
+  return args.some(arg => names.some(name => arg === name || arg.startsWith(`${name}=`)));
+}
+
+/** 为深度大于 0 的 Antigravity Worker 禁用默认及用户自定义插件，避免全局规则或 MCP 干扰流水线。 */
+export function acpRuntimeArgs(config: Pick<AcpConfig, 'presetId' | 'args'>, depth: number, isolatedGeminiDir?: string): string[] {
+  if (config.presetId !== 'antigravity' || depth <= 0) return [];
+  const extra: string[] = [];
+  if (!hasFlag(config.args, '--include-default-customizations')) {
+    extra.push('--include-default-customizations=false');
+  }
+  if (isolatedGeminiDir && !hasFlag(config.args, '--gemini-dir', '--gemini_dir')) {
+    extra.push('--gemini-dir', isolatedGeminiDir);
+  }
+  return extra;
+}
+
+function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktreeRoot?: string): {
+  name: string;
+  args: object;
+  hardDeny?: boolean;
+  approval: Omit<HarnessToolApproval, 'callId'>;
+} {
   const raw = object(tool.rawInput);
   const meta = object(tool._meta);
   const kind = string(tool.kind);
   const named = string(tool.name) || string(raw.toolName);
   const name = named || string(tool.title) || 'ACP 工具';
-  const command = string(raw.command) || (kind === 'execute' ? string(tool.rawInput) : '');
+  const command = string(raw.command) || string(raw.CommandLine) || string(raw.commandLine) || string(raw.cmd) ||
+    (kind === 'execute' ? string(tool.rawInput) : '');
+  const rawCwd = string(raw.cwd) || string(raw.Cwd);
   const shell = kind === 'execute' || Boolean(command) || /^(?:bash|shell|run_shell|run_command)$/iu.test(named);
   const write = ['edit', 'delete', 'move'].includes(kind);
   const paths = [...new Set([
     ...records(tool.locations).map(location => string(location.path)),
     ...records(tool.content).filter(item => item.type === 'diff').map(item => string(item.path)),
-    ...['path', 'filePath', 'filepath', 'file_path', 'oldPath', 'newPath', 'source', 'destination'].map(key => string(raw[key])),
+    ...['path', 'filePath', 'filepath', 'file_path', 'oldPath', 'newPath', 'source', 'destination',
+      'Path', 'FilePath', 'TargetFile', 'AbsolutePath'].map(key => string(raw[key])),
     ...(Array.isArray(raw.paths) ? raw.paths.map(string) : []),
   ].filter(Boolean))];
   const unknownWrite = write && !shell && paths.length === 0;
@@ -104,20 +136,50 @@ function toolDetails(tool: Record<string, unknown>): { name: string; args: objec
     /^mcp__(.+?)__/u.exec(named)?.[1] ||
     (named.startsWith(ORCHESTRATOR_MCP_NAME + '_') ? ORCHESTRATOR_MCP_NAME : '');
   const read = !server && !shell && !write && ['read', 'search'].includes(kind);
+  let riskLevel: HarnessToolApproval['riskLevel'] = read ? 'L1' : write && !shell && !server && !unknownWrite ? 'L2' : 'L3';
+  let outsideWorkspace = false;
+  let hardDeny = false;
+  let guardrail: HarnessToolApproval['guardrail'];
+  let guardrailReason: string | undefined;
+  let allowSession: boolean | undefined;
+  if (unknownWrite) {
+    allowSession = false;
+    guardrail = 'force_confirm';
+    guardrailReason = 'ACP 引擎未提供明确的写入文件路径，属于高风险操作，须逐次确认';
+  } else if (shell && !server && command) {
+    const shellCwd = rawCwd || defaultCwd;
+    if (shellCwd) {
+      const assessment = assessShellCommand(command, shellCwd, dataHome(), worktreeRoot);
+      outsideWorkspace = assessment.outsideWorkspace;
+      if (assessment.guardrail === 'hard_deny') {
+        hardDeny = true;
+        riskLevel = 'L3';
+        allowSession = false;
+        guardrail = 'force_confirm';
+        guardrailReason = assessment.guardrailReason;
+      } else if (assessment.guardrail === 'force_confirm') {
+        riskLevel = 'L3';
+        allowSession = false;
+        guardrail = 'force_confirm';
+        guardrailReason = assessment.guardrailReason;
+      } else {
+        riskLevel = assessment.riskLevel;
+      }
+    }
+  }
   return {
-    name,
-    args: command ? { ...raw, command } : raw,
+    name: named || (shell ? 'run_shell' : toolKindNames.get(kind) ?? name),
+    args: { ...raw, ...(paths[0] && { path: paths[0] }), ...(command && { command }) },
+    hardDeny,
     approval: {
       toolName: shell ? 'run_shell' : named || (write ? 'apply_patch' : name),
-      riskLevel: read ? 'L1' : write && !shell && !server && !unknownWrite ? 'L2' : 'L3',
+      riskLevel,
       commandOrPath: shell ? command : unknownWrite ? `${name}（目标路径未知）` : paths.join('\n') || name,
-      cwd: string(raw.cwd) || undefined,
+      cwd: rawCwd || undefined,
+      ...(outsideWorkspace && { outsideWorkspace: true }),
       ...(write && !shell && { writePaths: paths }),
-      ...(unknownWrite && {
-        allowSession: false,
-        guardrail: 'force_confirm' as const,
-        guardrailReason: 'ACP 引擎未提供明确的写入文件路径，属于高风险操作，须逐次确认',
-      }),
+      ...(guardrail && { guardrail, guardrailReason }),
+      ...(allowSession !== undefined && { allowSession }),
       ...(server && { kind: 'mcp', mcpServerId: server }),
     },
   };
@@ -146,11 +208,11 @@ export class AcpAdapter implements HarnessAdapter {
     this.processFactory = processFactory;
   }
 
-  private connect(executable: string, cwd: string, handlers: RpcHandlers) {
+  private connect(executable: string, cwd: string, handlers: RpcHandlers, extraArgs: string[] = []) {
     if (this.stopped) throw new ApiError(40301, 'ACP 引擎已关闭');
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = this.processFactory(executable, this.config.args, {
+      child = this.processFactory(executable, [...this.config.args, ...extraArgs], {
         cwd, env: environment(this.config.readEnv?.() ?? {}),
       });
     } catch {
@@ -232,7 +294,8 @@ export class AcpAdapter implements HarnessAdapter {
     };
   }
 
-  private update(calls: Map<string, ToolCall>, callbacks: HarnessTurnCallbacks, data: Record<string, unknown>) {
+  private update(calls: Map<string, ToolCall>, callbacks: HarnessTurnCallbacks, data: Record<string, unknown>,
+    defaultCwd?: string, worktreeRoot?: string, worker = false) {
     const type = data.sessionUpdate;
     const content = object(data.content);
     if (type === 'agent_message_chunk' || type === 'agent_thought_chunk') {
@@ -244,17 +307,28 @@ export class AcpAdapter implements HarnessAdapter {
     if (!callId || (type !== 'tool_call' && type !== 'tool_call_update')) return;
     const current = calls.get(callId);
     const call = current ?? { data: {}, started: Date.now() };
+    if (call.finished) return;
     call.data = { ...call.data, ...data };
     calls.set(callId, call);
-    const { name, args, approval } = toolDetails(call.data);
-    if (!current) callbacks.emit('tool_call', { callId, toolName: name, args, riskLevel: approval.riskLevel });
-    if (call.finished || (call.data.status !== 'completed' && call.data.status !== 'failed')) return;
+    const { name, args, approval } = toolDetails(call.data, defaultCwd, worktreeRoot);
+    if (!current || (worker && ['name', 'kind', 'rawInput', 'locations', 'content'].some(key => Object.hasOwn(data, key)))) {
+      callbacks.emit('tool_call', { callId, toolName: name, args, riskLevel: approval.riskLevel });
+    }
+    if (call.data.status !== 'completed' && call.data.status !== 'failed') return;
     call.finished = true;
     const ok = call.data.status === 'completed';
     const output = call.data.rawOutput ?? call.data.content ?? null;
     const text = records(call.data.content).map(entry => string(object(entry.content).text)).filter(Boolean).join('\n');
+    const rawOut = call.data.rawOutput;
+    const rawOutputText = typeof rawOut === 'string'
+      ? rawOut.trim()
+      : (() => {
+        const obj = object(rawOut);
+        return string(obj.message) || string(obj.error) || string(obj.text);
+      })();
+    const detailText = text.trim() || rawOutputText;
     callbacks.emit('tool_result', { callId, toolName: name, ok, output,
-      summary: text.slice(0, 500) || (ok ? '工具执行完成' : '工具执行失败'), durationMs: Date.now() - call.started });
+      summary: detailText.slice(0, 500) || (ok ? '工具执行完成' : '工具执行失败'), durationMs: Date.now() - call.started });
   }
 
   private async approve(params: Record<string, unknown>, calls: Map<string, ToolCall>, callbacks: HarnessTurnCallbacks,
@@ -271,18 +345,21 @@ export class AcpAdapter implements HarnessAdapter {
         tool.rawInput = { ...object(previous.rawInput), ...object(incoming.rawInput) };
       }
     }
-    const { approval } = toolDetails(tool);
+    const { approval, hardDeny } = toolDetails(tool, request.cwd, request.worker?.worktreeRoot);
     const options = records(params.options);
     const once = (kind: 'allow_once' | 'reject_once') => options.find(option => option.kind === kind && string(option.optionId));
     const allow = once('allow_once');
     const reject = once('reject_once');
     if (!allow && !reject) return cancelled;
     let approved = false;
-    if (localMcp && approval.mcpServerId === ORCHESTRATOR_MCP_NAME &&
+    if (hardDeny) {
+      approved = false;
+    } else if (localMcp && approval.mcpServerId === ORCHESTRATOR_MCP_NAME &&
       approval.toolName !== 'run_shell' && !approval.writePaths) {
       approved = true;
     } else if (allow && !((request.depth ?? 0) > 0 && (request.worker?.mode ?? 'read_only') === 'read_only' &&
-      approval.riskLevel !== 'L1')) {
+      (approval.riskLevel !== 'L1' || Boolean(approval.writePaths?.length) ||
+        approval.guardrail === 'force_confirm' || Boolean(approval.outsideWorkspace)))) {
       try { approved = await callbacks.approve({ callId, ...approval }, signal); } catch { /* 审批异常按拒绝处理。 */ }
     }
     if (signal.aborted) return cancelled;
@@ -299,23 +376,33 @@ export class AcpAdapter implements HarnessAdapter {
     const approvals = new AbortController();
     const approvalSignal = AbortSignal.any([signal, approvals.signal]);
     const calls = new Map<string, ToolCall>();
+    const depth = request.depth ?? 0;
+    let isolatedGeminiDir: string | undefined;
     let sessionId = '';
     let prompting = false;
     let localMcp = false;
+    let hasText = false;
+    const trackedCallbacks: HarnessTurnCallbacks = {
+      ...callbacks,
+      emit(type, data) {
+        if (type === 'text_delta' && 'delta' in data && data.delta) hasText = true;
+        callbacks.emit(type, data);
+      },
+    };
     const handlers: RpcHandlers = {
       notify: (method, params) => {
         if (prompting && method === 'session/update' && params.sessionId === sessionId && !approvalSignal.aborted) {
-          this.update(calls, callbacks, object(params.update));
+          this.update(calls, trackedCallbacks, object(params.update), cwd, request.worker?.worktreeRoot, depth > 0);
         }
       },
       request: async (method, params) => {
         if (method !== 'session/request_permission') throw new ApiError(40001, 'ACP 客户端不支持此请求');
         if (!prompting || params.sessionId !== sessionId) return cancelled;
-        return this.approve(params, calls, callbacks, request, localMcp, approvalSignal);
+        return this.approve(params, calls, trackedCallbacks, request, localMcp, approvalSignal);
       },
       closed: () => { if (prompting) approvals.abort(); },
     };
-    let rpc = this.connect(executable, cwd, handlers);
+    let rpc: JsonRpcStdio | undefined;
     let offeredServers: HarnessTurnRequest['mcpServers'];
     const setupSession = (canInjectMcp: boolean) => {
       const servers = request.depth === 0 && canInjectMcp
@@ -328,6 +415,11 @@ export class AcpAdapter implements HarnessAdapter {
       return { cwd, mcpServers };
     };
     try {
+      if (this.config.presetId === 'antigravity' && depth > 0 && !hasFlag(this.config.args, '--gemini-dir', '--gemini_dir')) {
+        isolatedGeminiDir = mkdtempSync(join(tmpdir(), 'creaone-agy-worker-'));
+      }
+      const extraArgs = acpRuntimeArgs(this.config, depth, isolatedGeminiDir);
+      rpc = this.connect(executable, cwd, handlers, extraArgs);
       let init = await this.initialize(rpc, signal);
       signal.throwIfAborted();
       let setup = setupSession(init.capabilities.canInjectMcp);
@@ -344,7 +436,7 @@ export class AcpAdapter implements HarnessAdapter {
           if (!rpc.alive) {
             await this.disconnect(rpc);
             signal.throwIfAborted();
-            rpc = this.connect(executable, cwd, handlers);
+            rpc = this.connect(executable, cwd, handlers, extraArgs);
             init = await this.initialize(rpc, signal);
             setup = setupSession(init.capabilities.canInjectMcp);
           }
@@ -355,7 +447,7 @@ export class AcpAdapter implements HarnessAdapter {
         sessionId = string(session.sessionId);
         if (!sessionId) throw new ApiError(50001, 'ACP 引擎未返回有效的会话标识');
       }
-      callbacks.bind(sessionId);
+      trackedCallbacks.bind(sessionId);
       if (request.modelId && request.modelId !== 'default') {
         const selection = records(session.configOptions).find(option => option.category === 'model' && option.type === 'select');
         if (selection && selection.id && selection.currentValue !== request.modelId) {
@@ -368,16 +460,32 @@ export class AcpAdapter implements HarnessAdapter {
       const promptSignal = new AbortController();
       let cancelDeadline: NodeJS.Timeout | undefined;
       const abort = () => {
-        if (rpc.alive) rpc.notify('session/cancel', { sessionId });
-        cancelDeadline = setTimeout(() => promptSignal.abort(signal.reason), cancellationGrace);
+        try {
+          if (rpc?.alive) {
+            rpc.notify('session/cancel', { sessionId });
+            cancelDeadline = setTimeout(() => promptSignal.abort(signal.reason), cancellationGrace);
+            return;
+          }
+        } catch {
+          // 取消与管道断开可能同时发生，直接结束本地等待。
+        }
+        promptSignal.abort(signal.reason);
       };
       signal.addEventListener('abort', abort, { once: true });
       prompting = true;
       try {
         const handoffPrefix = !resumed && externalSessionId ? request.resumeFallbackPrefix ?? request.handoffPrefix : request.handoffPrefix;
-        await rpc.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: turnPrompt({ ...request, handoffPrefix }) }] },
-          promptSignal.signal, promptTimeout);
+        const promptResult = object(await rpc.request('session/prompt',
+          { sessionId, prompt: [{ type: 'text', text: turnPrompt({ ...request, handoffPrefix }) }] },
+          promptSignal.signal, promptTimeout));
         signal.throwIfAborted();
+        const stopReason = string(promptResult.stopReason);
+        if (!hasText && stopReason && stopReason !== 'end_turn') {
+          throw new ApiError(50001, 'ACP 引擎提前中止（' + stopReason + '），未产出回复内容');
+        }
+      } catch (error) {
+        signal.throwIfAborted();
+        throw error;
       } finally {
         clearTimeout(cancelDeadline);
         signal.removeEventListener('abort', abort);
@@ -385,7 +493,13 @@ export class AcpAdapter implements HarnessAdapter {
     } finally {
       prompting = false;
       approvals.abort();
-      await this.disconnect(rpc);
+      try {
+        if (rpc) await this.disconnect(rpc);
+      } finally {
+        if (isolatedGeminiDir) {
+          try { rmSync(isolatedGeminiDir, { recursive: true, force: true }); } catch { /* 临时配置目录清理失败不影响轮次结果。 */ }
+        }
+      }
     }
   }
 

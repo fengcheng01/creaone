@@ -345,7 +345,9 @@ export async function verifySmoke() {
       },
     });
     const browser = memoryBrowser();
-    runtime = await startRuntime({ host: { ...createKeychain(), browser } });
+    runtime = await startRuntime({
+      host: { ...createKeychain(), browser }, islandBridgePath: join(temp, 'island', 'external-agents.json'),
+    });
     const { baseUrl, token } = runtime.config;
     const endpoint = baseUrl.endsWith('/api/v1') ? baseUrl : baseUrl + '/api/v1';
     const raw = (path, method = 'GET', body) => fetch(endpoint + path, {

@@ -689,3 +689,53 @@ export function triggerMarkdownDownload(filename: string, markdown: string): boo
     setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
   }
 }
+
+/** 单个流水线用于节流刷新 Checkpoints 的状态快照 */
+export interface WorkflowCheckpointSyncState {
+  checkpointSig: string;
+  settledTerminal: boolean;
+}
+
+/** 构造流水线当前的 Checkpoint 同步签名与终态标记 */
+export function buildWorkflowCheckpointSyncState(
+  run: Pick<WorkflowRun, "checkpointIds" | "status">
+): WorkflowCheckpointSyncState {
+  const ids = Array.isArray(run.checkpointIds) ? run.checkpointIds : [];
+  return {
+    checkpointSig: `${ids.length}:${ids.join(",")}`,
+    settledTerminal: !isWorkflowRunActive(run.status)
+  };
+}
+
+/**
+ * 判定收到 workflow_updated 推送时是否应拉取 GET /checkpoints：
+ * 仅当 checkpointIds 数量/内容变化，或该运行实例首次进入终态（completed/halted/failed/cancelled）时触发，
+ * 避免流式输出期间 250ms/500ms 高频重复请求
+ */
+export function shouldRefreshCheckpointsOnWorkflowUpdate(
+  prev: WorkflowCheckpointSyncState | undefined,
+  run: Pick<WorkflowRun, "checkpointIds" | "status">
+): {
+  shouldFetch: boolean;
+  nextState: WorkflowCheckpointSyncState;
+} {
+  const current = buildWorkflowCheckpointSyncState(run);
+  const ids = Array.isArray(run.checkpointIds) ? run.checkpointIds : [];
+
+  if (!prev) {
+    return {
+      shouldFetch: ids.length > 0 || current.settledTerminal,
+      nextState: current
+    };
+  }
+
+  const changedCheckpoints = current.checkpointSig !== prev.checkpointSig;
+  const enteredTerminal = current.settledTerminal && !prev.settledTerminal;
+  return {
+    shouldFetch: changedCheckpoints || enteredTerminal,
+    nextState: {
+      checkpointSig: current.checkpointSig,
+      settledTerminal: prev.settledTerminal || current.settledTerminal
+    }
+  };
+}

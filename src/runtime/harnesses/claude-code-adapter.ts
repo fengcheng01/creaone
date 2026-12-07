@@ -26,12 +26,16 @@ const readTools = ['Read', 'Glob', 'Grep', 'LS'];
 const writeTools = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
 const shellTools = ['Bash', 'PowerShell'];
 
+export function buildClaudePermissionRules(tools?: string[]) {
+  return { ask: (tools ?? [...shellTools, ...writeTools, 'Agent', 'Task']).filter(tool => !readTools.includes(tool)) };
+}
+
 function permissionSettings(options: RunnerOptions, cli = false) {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-claude-'));
   const path = join(directory, 'settings.json');
   try {
     writeFileSync(path, JSON.stringify({
-      permissions: { ask: options.tools ?? [...shellTools, ...writeTools, 'Agent', 'Task'] },
+      permissions: buildClaudePermissionRules(options.tools),
     }), { mode: 0o600 });
     if (cli && options.mcpServers && Object.keys(options.mcpServers).length) {
       writeFileSync(join(directory, 'mcp.json'), JSON.stringify({ mcpServers: options.mcpServers }), { mode: 0o600 });

@@ -1,0 +1,446 @@
+/**
+ * 输入框文本与附件草稿纯序列化/反序列化、限额裁剪与键空间工具
+ * 纯函数实现，无 React/DOM 依赖，供外部 store、workbench 与单元测试复用
+ */
+
+import type { DraftAttachment } from "../types/contract.ts";
+import { MAX_ATTACHMENTS_PER_MESSAGE, isServerAttachmentId } from "./attachments.ts";
+
+/** 尚未创建会话的草稿键 */
+export const NEW_SESSION_DRAFT_KEY = "__new__";
+
+/** 文本草稿 localStorage 存储键 */
+export const COMPOSER_TEXT_STORAGE_KEY = "creaone.composerTextDrafts.v1";
+
+/** 附件草稿元数据 localStorage 存储键 */
+export const COMPOSER_ATTACHMENTS_STORAGE_KEY = "creaone.composerAttachmentDrafts.v1";
+
+/** 最大持久化会话草稿数 */
+export const MAX_DRAFT_SESSIONS = 30;
+
+/** 单条文本草稿字符上限 */
+export const MAX_DRAFT_TEXT_LENGTH = 20_000;
+
+/** 文本草稿记录 */
+export interface ComposerTextDraft {
+  text: string;
+  updatedAt: number;
+}
+
+/** 仅存储可重建的就绪附件元数据（绝不含 previewUrl / File 字节 / 密钥） */
+export interface StoredDraftAttachment {
+  id: string;
+  kind: "image" | "file";
+  name: string;
+  mime: string;
+  size: number;
+  width?: number;
+  height?: number;
+  path?: string;
+}
+
+/** 按会话键组织的附件草稿映射 */
+export type AttachmentDraftMap = Record<string, DraftAttachment[]>;
+
+/** 将 sessionId 映射为统一草稿键 */
+export function draftKeyForSession(sessionId: string | null | undefined): string {
+  const trimmed = typeof sessionId === "string" ? sessionId.trim() : "";
+  return trimmed ? trimmed : NEW_SESSION_DRAFT_KEY;
+}
+
+/** 规范化并限额裁剪文本草稿映射 */
+export function normalizeTextDraftMap(
+  input: Record<string, ComposerTextDraft>
+): Record<string, ComposerTextDraft> {
+  const entries: Array<[string, ComposerTextDraft]> = [];
+  for (const [rawKey, draft] of Object.entries(input)) {
+    const key = rawKey.trim();
+    if (!key || !draft || typeof draft.text !== "string" || draft.text.length === 0) {
+      continue;
+    }
+    const text =
+      draft.text.length > MAX_DRAFT_TEXT_LENGTH
+        ? draft.text.slice(0, MAX_DRAFT_TEXT_LENGTH)
+        : draft.text;
+    const updatedAt =
+      typeof draft.updatedAt === "number" && Number.isFinite(draft.updatedAt) && draft.updatedAt >= 0
+        ? Math.floor(draft.updatedAt)
+        : 0;
+    entries.push([key, { text, updatedAt }]);
+  }
+
+  // 按最近更新时间降序保留最多 MAX_DRAFT_SESSIONS 条
+  entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt);
+  const limited = entries.slice(0, MAX_DRAFT_SESSIONS);
+  const result: Record<string, ComposerTextDraft> = {};
+  for (const [key, draft] of limited) {
+    result[key] = draft;
+  }
+  return result;
+}
+
+/** 序列化文本草稿映射 */
+export function serializeTextDrafts(map: Record<string, ComposerTextDraft>): string {
+  return JSON.stringify(normalizeTextDraftMap(map));
+}
+
+/** 反序列化文本草稿映射（非法 JSON、类型错误与超限自动容错） */
+export function parseTextDrafts(raw: string | null): Record<string, ComposerTextDraft> {
+  if (!raw || typeof raw !== "string") return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const candidate: Record<string, ComposerTextDraft> = {};
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+      const obj = val as Record<string, unknown>;
+      if (typeof obj.text !== "string" || obj.text.length === 0) continue;
+      const updatedAt =
+        typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
+          ? Math.floor(obj.updatedAt)
+          : 0;
+      candidate[key] = { text: obj.text, updatedAt };
+    }
+    return normalizeTextDraftMap(candidate);
+  } catch {
+    return {};
+  }
+}
+
+/** 判定单个草稿附件是否满足可持久化条件（仅 ready 且含服务端 ID 或工作区路径） */
+export function isPersistableDraftAttachment(att: DraftAttachment): boolean {
+  if (att.status !== "ready") return false;
+  if (isServerAttachmentId(att.id)) return true;
+  return att.kind === "file" && typeof att.path === "string" && att.path.trim().length > 0;
+}
+
+/** 将草稿附件裁剪为可持久化元数据（去除 previewUrl / status / error） */
+function toStoredAttachment(att: DraftAttachment): StoredDraftAttachment {
+  const stored: StoredDraftAttachment = {
+    id: att.id,
+    kind: att.kind,
+    name: att.name,
+    mime: att.mime,
+    size: Number.isFinite(att.size) && att.size >= 0 ? Math.round(att.size) : 0
+  };
+  if (typeof att.width === "number" && Number.isFinite(att.width) && att.width > 0) {
+    stored.width = Math.round(att.width);
+  }
+  if (typeof att.height === "number" && Number.isFinite(att.height) && att.height > 0) {
+    stored.height = Math.round(att.height);
+  }
+  if (typeof att.path === "string" && att.path.trim().length > 0) {
+    stored.path = att.path.trim();
+  }
+  return stored;
+}
+
+/** 校验并还原单条持久化附件元数据 */
+function parseStoredAttachment(raw: unknown): DraftAttachment | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === "string" ? obj.id.trim() : "";
+  const kind = obj.kind === "image" || obj.kind === "file" ? obj.kind : null;
+  const name = typeof obj.name === "string" ? obj.name.trim() : "";
+  const mime = typeof obj.mime === "string" ? obj.mime : "";
+  const size =
+    typeof obj.size === "number" && Number.isFinite(obj.size) && obj.size >= 0
+      ? Math.round(obj.size)
+      : 0;
+  const path = typeof obj.path === "string" && obj.path.trim().length > 0 ? obj.path.trim() : undefined;
+
+  if (!id || !kind || !name) return null;
+  // 仅恢复可通过服务端 URL 或工作区相对路径重建的附件；禁止恢复 blob: 预览或临时上传项
+  if (!isServerAttachmentId(id) && !(kind === "file" && Boolean(path))) {
+    return null;
+  }
+
+  const draft: DraftAttachment = {
+    id,
+    kind,
+    name,
+    mime,
+    size,
+    status: "ready"
+  };
+  if (typeof obj.width === "number" && Number.isFinite(obj.width) && obj.width > 0) {
+    draft.width = Math.round(obj.width);
+  }
+  if (typeof obj.height === "number" && Number.isFinite(obj.height) && obj.height > 0) {
+    draft.height = Math.round(obj.height);
+  }
+  if (path) {
+    draft.path = path;
+  }
+  return draft;
+}
+
+/** 序列化附件草稿映射（仅保留 ready 元数据，限额 30 会话 × 12 附件） */
+export function serializeAttachmentDrafts(map: AttachmentDraftMap): string {
+  const result: Record<string, StoredDraftAttachment[]> = {};
+  const entries = Object.entries(map);
+  const kept: Array<[string, StoredDraftAttachment[]]> = [];
+
+  for (const [rawKey, list] of entries) {
+    const key = rawKey.trim();
+    if (!key || !Array.isArray(list) || list.length === 0) continue;
+    const stored: StoredDraftAttachment[] = [];
+    const seenIds = new Set<string>();
+    for (const att of list) {
+      if (!att || !isPersistableDraftAttachment(att)) continue;
+      if (seenIds.has(att.id)) continue;
+      seenIds.add(att.id);
+      stored.push(toStoredAttachment(att));
+      if (stored.length >= MAX_ATTACHMENTS_PER_MESSAGE) break;
+    }
+    if (stored.length > 0) {
+      kept.push([key, stored]);
+    }
+  }
+
+  // 超过 MAX_DRAFT_SESSIONS 时优先保留最新加入的键（同时保留 __new__ 若存在）
+  const trimmed =
+    kept.length > MAX_DRAFT_SESSIONS ? kept.slice(kept.length - MAX_DRAFT_SESSIONS) : kept;
+  for (const [key, list] of trimmed) {
+    result[key] = list;
+  }
+  return JSON.stringify(result);
+}
+
+/** 反序列化附件草稿映射（绝不恢复 previewUrl，不恢复 uploading/failed） */
+export function parseAttachmentDrafts(raw: string | null): AttachmentDraftMap {
+  if (!raw || typeof raw !== "string") return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: AttachmentDraftMap = {};
+    let sessionCount = 0;
+    for (const [rawKey, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (sessionCount >= MAX_DRAFT_SESSIONS) break;
+      const key = rawKey.trim();
+      if (!key || !Array.isArray(val)) continue;
+      const items: DraftAttachment[] = [];
+      const seenIds = new Set<string>();
+      for (const entry of val) {
+        const draft = parseStoredAttachment(entry);
+        if (!draft || seenIds.has(draft.id)) continue;
+        seenIds.add(draft.id);
+        items.push(draft);
+        if (items.length >= MAX_ATTACHMENTS_PER_MESSAGE) break;
+      }
+      if (items.length > 0) {
+        result[key] = items;
+        sessionCount += 1;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+export interface DraftStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export interface ComposerTextStoreInstance {
+  getText(key: string): string;
+  setText(key: string, text: string): void;
+  move(from: string, to: string): string;
+  clear(key: string): void;
+  drop(key: string): void;
+  clearAll(): void;
+  prune(validSessionIds: ReadonlySet<string>): void;
+  flush(): void;
+  subscribe(key: string, listener: () => void): () => void;
+}
+
+const DEFAULT_PERSIST_DEBOUNCE_MS = 200;
+
+function getDefaultBrowserStorage(): DraftStorageLike | null {
+  try {
+    if (typeof globalThis !== "undefined" && "localStorage" in globalThis && globalThis.localStorage) {
+      return globalThis.localStorage;
+    }
+  } catch {
+    // 隐私模式或受限环境下静默降级为纯内存模式
+  }
+  return null;
+}
+
+/** 创建可注入存储介质的文本草稿外部 Store 实例（无 React 依赖，便于单元测试与运行时共用） */
+export function createComposerTextStore(options?: {
+  storage?: DraftStorageLike | null;
+  debounceMs?: number;
+}): ComposerTextStoreInstance {
+  const storage = options && "storage" in options ? options.storage ?? null : getDefaultBrowserStorage();
+  const debounceMs = options?.debounceMs ?? DEFAULT_PERSIST_DEBOUNCE_MS;
+
+  let drafts: Record<string, ComposerTextDraft> = {};
+  try {
+    const raw = storage ? storage.getItem(COMPOSER_TEXT_STORAGE_KEY) : null;
+    drafts = parseTextDrafts(raw);
+  } catch {
+    drafts = {};
+  }
+
+  const listeners = new Map<string, Set<() => void>>();
+  let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const notifyKey = (key: string) => {
+    const subs = listeners.get(key);
+    if (!subs) return;
+    for (const listener of subs) {
+      listener();
+    }
+  };
+
+  const writeNow = () => {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (!storage) return;
+    try {
+      const serialized = serializeTextDrafts(drafts);
+      if (serialized === "{}") {
+        storage.removeItem(COMPOSER_TEXT_STORAGE_KEY);
+      } else {
+        storage.setItem(COMPOSER_TEXT_STORAGE_KEY, serialized);
+      }
+    } catch {
+      // 存储配额或隐私模式写入失败时静默降级，不影响用户输入与发送
+    }
+  };
+
+  const schedulePersist = () => {
+    if (!storage) return;
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+    }
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      writeNow();
+    }, debounceMs);
+  };
+
+  const getText = (key: string): string => {
+    return drafts[key]?.text ?? "";
+  };
+
+  const setText = (key: string, text: string): void => {
+    const prev = drafts[key]?.text ?? "";
+    const normalized =
+      text.length > MAX_DRAFT_TEXT_LENGTH ? text.slice(0, MAX_DRAFT_TEXT_LENGTH) : text;
+    if (prev === normalized) return;
+    if (normalized.length === 0) {
+      delete drafts[key];
+    } else {
+      drafts[key] = {
+        text: normalized,
+        updatedAt: Date.now()
+      };
+    }
+    notifyKey(key);
+    schedulePersist();
+  };
+
+  const move = (from: string, to: string): string => {
+    if (!from || !to || from === to) return to;
+    const source = drafts[from];
+    if (!source || !source.text) return to;
+    drafts[to] = {
+      text: source.text,
+      updatedAt: Date.now()
+    };
+    delete drafts[from];
+    notifyKey(from);
+    notifyKey(to);
+    schedulePersist();
+    return to;
+  };
+
+  const clear = (key: string): void => {
+    if (!(key in drafts)) return;
+    delete drafts[key];
+    notifyKey(key);
+    schedulePersist();
+  };
+
+  const drop = (key: string): void => {
+    clear(key);
+  };
+
+  const clearAll = (): void => {
+    const existingKeys = new Set<string>([...Object.keys(drafts), ...listeners.keys()]);
+    drafts = {};
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    if (storage) {
+      try {
+        storage.removeItem(COMPOSER_TEXT_STORAGE_KEY);
+      } catch {
+        // 忽略清理异常
+      }
+    }
+    for (const key of existingKeys) {
+      notifyKey(key);
+    }
+  };
+
+  const prune = (validSessionIds: ReadonlySet<string>): void => {
+    const removedKeys: string[] = [];
+    for (const key of Object.keys(drafts)) {
+      if (key !== NEW_SESSION_DRAFT_KEY && !validSessionIds.has(key)) {
+        delete drafts[key];
+        removedKeys.push(key);
+      }
+    }
+    if (removedKeys.length === 0) return;
+    for (const key of removedKeys) {
+      notifyKey(key);
+    }
+    schedulePersist();
+  };
+
+  const flush = (): void => {
+    writeNow();
+  };
+
+  const subscribe = (key: string, listener: () => void): (() => void) => {
+    let subs = listeners.get(key);
+    if (!subs) {
+      subs = new Set();
+      listeners.set(key, subs);
+    }
+    subs.add(listener);
+    return () => {
+      const current = listeners.get(key);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) {
+        listeners.delete(key);
+      }
+    };
+  };
+
+  return {
+    getText,
+    setText,
+    move,
+    clear,
+    drop,
+    clearAll,
+    prune,
+    flush,
+    subscribe
+  };
+}

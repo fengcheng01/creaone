@@ -9,7 +9,7 @@ const label = z.string().trim().min(1).max(256);
 const content = z.string().min(1).max(1_000_000);
 const id = z.string().min(1).max(256);
 const scene = z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,47}$/u);
-export const RightTab = z.enum(['diff', 'table', 'review', 'browser']);
+export const RightTab = z.enum(['diff', 'table', 'review', 'browser', 'orchestration']);
 const kind = z.enum(['coding', 'personal']);
 const apiType = z.enum(['openai', 'anthropic', 'openai-compatible']);
 const decision = z.enum(['allow_once', 'allow_session', 'reject']);
@@ -366,6 +366,52 @@ export interface OrchestrationPreset {
   description: string;
   roles: Record<OrchestrationRoleId, { harnessId: HarnessId; modelId?: string }>;
 }
+
+export const workflowGraphNodeTypeSchema = z.enum(['role', 'gate', 'merge']);
+export const workflowGraphPermissionSchema = z.enum(['read_only', 'worktree_write', 'approval', 'checkpoint']);
+export const workflowGraphEdgeKindSchema = z.enum(['normal', 'loop']);
+export type WorkflowGraphNodeType = z.infer<typeof workflowGraphNodeTypeSchema>;
+export type WorkflowGraphPermission = z.infer<typeof workflowGraphPermissionSchema>;
+export type WorkflowGraphEdgeKind = z.infer<typeof workflowGraphEdgeKindSchema>;
+
+export const workflowGraphNodeSchema = z.strictObject({
+  id: z.string().min(1), type: workflowGraphNodeTypeSchema,
+  role: orchestrationRoleIdSchema.or(z.enum(['custom', 'gate', 'merge', 'delivery'])),
+  title: z.string(), icon: z.string(), x: z.number(), y: z.number(),
+  harnessId: orchestrationRoleConfigSchema.shape.harnessId, modelId: harnessDefaultModel,
+  permission: workflowGraphPermissionSchema, worktreeGroup: z.boolean().optional(),
+  prompt: orchestrationRoleConfigSchema.shape.extraPrompt.optional(), requireApproval: z.boolean().optional(),
+  invariant: z.string().optional(),
+  onFail: z.literal('block').or(z.templateLiteral(['loop-to:', z.string().min(1)])).optional(),
+  maxRounds: orchestrationProfileSchema.shape.maxReviewRounds.optional(),
+});
+export type WorkflowGraphNode = z.infer<typeof workflowGraphNodeSchema>;
+
+export const workflowGraphEdgeSchema = z.strictObject({
+  id: z.string().min(1), from: z.string().min(1), to: z.string().min(1), kind: workflowGraphEdgeKindSchema, label: z.string(),
+});
+export type WorkflowGraphEdge = z.infer<typeof workflowGraphEdgeSchema>;
+
+export const workflowGraphRecordSchema = z.strictObject({
+  id: z.string().min(1), name: z.string().trim().min(1).max(120), description: z.string().max(500),
+  builtin: z.boolean(), presetId: z.string().optional(), updatedAt: z.string(),
+  nodes: z.array(workflowGraphNodeSchema).min(1).max(32), edges: z.array(workflowGraphEdgeSchema),
+});
+export type WorkflowGraphRecord = z.infer<typeof workflowGraphRecordSchema>;
+
+export const workflowGraphsStateSchema = z.strictObject({
+  activeGraphId: z.string().min(1), graphs: z.array(workflowGraphRecordSchema),
+});
+export type WorkflowGraphsState = z.infer<typeof workflowGraphsStateSchema>;
+
+export const createWorkflowGraphSchema = workflowGraphRecordSchema.pick({ name: true, description: true, nodes: true, edges: true })
+  .partial({ description: true, nodes: true, edges: true }).extend({
+    sourceGraphId: workflowGraphRecordSchema.shape.id.optional(), activate: z.boolean().optional(),
+  });
+export const updateWorkflowGraphSchema = createWorkflowGraphSchema.omit({ sourceGraphId: true }).partial();
+export type CreateWorkflowGraphInput = z.infer<typeof createWorkflowGraphSchema>;
+export type UpdateWorkflowGraphInput = z.infer<typeof updateWorkflowGraphSchema>;
+
 export interface OrchestrationPreflightRole {
   role: OrchestrationRoleId;
   harnessId: HarnessId;
@@ -412,6 +458,23 @@ export interface WorkflowReviewRound {
   rawOutput?: string;
   finishedAt: string;
 }
+export type WorkflowTraceLane = 'input' | 'model' | 'tool';
+export interface WorkflowTraceEntry {
+  id: string;
+  lane: WorkflowTraceLane;
+  title: string;
+  status: 'running' | 'ok' | 'error';
+  startedAt: string;
+  finishedAt?: string;
+  durationMs: number;
+  payload?: string;
+}
+export interface WorkflowStageFileDiff {
+  filePath: string;
+  additions: number;
+  deletions: number;
+  diffText?: string;
+}
 export interface WorkflowStageRecord {
   id: string;
   phase: 'planning' | 'implementing' | 'reviewing' | 'fixing';
@@ -424,6 +487,10 @@ export interface WorkflowStageRecord {
   summary: string;
   startedAt?: string;
   finishedAt?: string;
+  nodeId?: string;
+  output?: string;
+  traces?: WorkflowTraceEntry[];
+  files?: WorkflowStageFileDiff[];
 }
 export interface WorkflowRun {
   id: string;
@@ -447,6 +514,39 @@ export interface WorkflowRun {
   errorMessage: string | null;
   createdAt: string;
   updatedAt: string;
+  graphSnapshot?: WorkflowGraphRecord;
+  activeEdgeIds?: string[];
+  loopTriggered?: boolean;
+}
+
+export const attachmentIdPattern = /^[a-f0-9]{24}$/u;
+export const maxAttachmentFileBytes = 20 * 1024 * 1024;
+export const maxMessageAttachments = 12;
+const attachmentId = z.string().regex(attachmentIdPattern);
+const attachmentPath = z.string().min(1).max(4096).refine(path => Boolean(path.trim()) && !path.includes('\0'));
+export const attachmentInputSchema = z.union([
+  z.strictObject({ kind: z.literal('image'), id: attachmentId }),
+  z.strictObject({ kind: z.literal('file'), id: attachmentId }),
+  z.strictObject({ kind: z.literal('file'), path: attachmentPath }),
+]);
+export type AttachmentKind = 'image' | 'file';
+export type AttachmentInput = z.infer<typeof attachmentInputSchema>;
+
+export interface AttachmentMeta {
+  id: string;
+  kind: AttachmentKind;
+  name: string;
+  mime: string;
+  size: number;
+  width?: number;
+  height?: number;
+  path?: string;
+}
+
+export interface DraftAttachment extends AttachmentMeta {
+  previewUrl?: string;
+  status: 'ready' | 'uploading' | 'failed';
+  error?: string;
 }
 
 export const schemas = {
@@ -455,9 +555,19 @@ export const schemas = {
   sessionUpdate: z.object({ scene: scene.optional(), title: label.optional(), permissionMode: permissionModeSchema.optional() }),
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
   message: z.object({
-    content: content.refine(value => Boolean(value.trim())), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
+    content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
     providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
-    skillIds: z.array(id).max(64).optional(), attachedFiles: z.array(z.string().min(1).max(4096)).max(32).optional(),
+    skillIds: z.array(id).max(64).optional(),
+    attachments: z.array(attachmentInputSchema).max(maxMessageAttachments).optional(),
+    /** @deprecated Use attachments. */
+    attachedFiles: z.array(attachmentPath).max(32).optional(),
+  }).refine(input => Boolean(input.content.trim() || input.attachments?.length || input.attachedFiles?.length),
+    '消息内容与附件不能同时为空'),
+  attachmentUpload: z.object({
+    fileName: z.string().min(1).max(255),
+    mime: z.string().max(256),
+    size: z.number().int().min(0).max(maxAttachmentFileBytes),
+    base64Data: z.string().max(Math.ceil(maxAttachmentFileBytes / 3) * 4),
   }),
   approval: z.object({ decision, reason: z.string().max(4096).optional() }),
   revert: z.object({ force: z.boolean().optional() }),
@@ -778,6 +888,12 @@ export interface UpdateCheckResult {
   downloads?: Record<string, UpdateDownloadAsset>;
 }
 
+export interface PendingApprovalRecord extends Turn {
+  approvalId: string; callId: string; toolName: string; riskLevel: 'L2' | 'L3';
+  title: string; detail: string; commandOrPath: string;
+  guardrailReason?: string; allowSession: boolean; sessionGrantLabel?: string;
+}
+
 export interface StreamEvents {
   workflow_updated: Turn & { run: WorkflowRun };
   task_dispatched: TaskDispatchedPayload;
@@ -786,6 +902,7 @@ export interface StreamEvents {
   worktree_ready: WorktreeReadyPayload;
   task_merged: TaskMergedPayload;
   task_discarded: TaskDiscardedPayload;
+  user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[] };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
   harness_switched: HarnessSwitchedPayload;
   checkpoint_created: CheckpointCreatedPayload;
@@ -793,11 +910,7 @@ export interface StreamEvents {
   reasoning_delta: Turn & { delta: string };
   tool_call: Turn & { callId: string; toolName: string; args: object; riskLevel: Risk };
   tool_result: Turn & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; durationMs: number; code?: number };
-  approval_required: Turn & {
-    approvalId: string; callId: string; toolName: string; riskLevel: 'L2' | 'L3';
-    title: string; detail: string; commandOrPath: string;
-    guardrailReason?: string; allowSession?: boolean; sessionGrantLabel?: string;
-  };
+  approval_required: Omit<PendingApprovalRecord, 'allowSession'> & { allowSession?: boolean };
   approval_resolved: Turn & { approvalId: string; decision: Decision };
   snapshot_created: Turn & { snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
   session_title_updated: { sessionId: string; title: string };
@@ -810,7 +923,7 @@ export interface StreamEvents {
   browser_handoff_required: Turn & { mode: BrowserMode; reason: string; url: string };
   browser_handoff_resolved: { sessionId: string; action: BrowserHandoffAction; url: string };
   turn_completed: SseTurnMetricsPayload & { finishReason: 'stop' | 'aborted'; stepLimitReached?: boolean };
-  turn_error: Turn & { code: number; message: string };
+  turn_error: Turn & { code: number; message: string; recoverable?: boolean };
   heartbeat: { ts: number };
 }
 

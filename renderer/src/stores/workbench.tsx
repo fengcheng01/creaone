@@ -25,19 +25,24 @@ import {
   resolveSceneMeta,
   type AcpHarnessPreset,
   type ActBrowserInput,
+  type ActivateWorkflowGraphResult,
   type AgentRuntimeConfig,
   type AgentTaskRecord,
   type ApprovalDecision,
   type ApproveWorkflowInput,
   type BrowserMode,
   type BrowserSessionState,
+  type ChatAttachment,
   type ChatEntry,
+  type ContextWindowResolution,
   type CreateAcpHarnessInput,
   type CreateMemoryInput,
   type CreateSceneInput,
+  type CreateWorkflowGraphInput,
   type CreateWorkspaceInput,
   type DiscoverModelsInput,
   type DiscoverModelsResult,
+  type DraftAttachment,
   type ExportArtifactResult,
   type ExportExcelInput,
   type ExportWordInput,
@@ -52,12 +57,14 @@ import {
   type MagpieStatusData,
   type McpServer,
   type MemoryItem,
+  type ModelContextWindowItem,
   type ModelProvider,
   type OrchestrationPreflightInput,
   type OrchestrationPreflightResult,
   type OrchestrationPreset,
   type OrchestrationProfile,
   type OrchestrationProfilePatch,
+  type PendingApprovalRecord,
   type PermissionMode,
   type ReviewChecklistItem,
   type ReviewChecklistPayload,
@@ -85,9 +92,12 @@ import {
   type UpdateConfigPatch,
   type UpdateHarnessConfigInput,
   type UpdateSceneInput,
+  type UpdateWorkflowGraphInput,
   type UpsertMcpServerInput,
   type UpsertModelProviderInput,
   type UpsertSkillInput,
+  type WorkflowGraphRecord,
+  type WorkflowGraphsState,
   type WorkflowRun,
   type Workspace
 } from "../types/contract";
@@ -105,11 +115,43 @@ import {
   resolvePermissionModeMeta
 } from "../utils/permissions";
 import { refreshSkillsAfterScan } from "../utils/skills";
-import { resolveModelContextWindow } from "../utils/telemetry";
+import {
+  DISCOVERED_CTX_V2_STORAGE_KEY,
+  extractDiscoveredContextMap,
+  parseDiscoveredContextCacheV2,
+  resolveContextWindow,
+  serializeDiscoveredContextCacheV2,
+  type DiscoveredContextCacheEntryV2
+} from "../utils/modelContext";
+import {
+  COMPOSER_ATTACHMENTS_STORAGE_KEY,
+  NEW_SESSION_DRAFT_KEY,
+  draftKeyForSession,
+  parseAttachmentDrafts,
+  serializeAttachmentDrafts,
+  type AttachmentDraftMap
+} from "../utils/composerDraft";
+import { composerTextStore } from "./composerDrafts";
+import {
+  DEFAULT_ATTACHMENT_PROMPT,
+  MAX_ATTACHMENTS_PER_MESSAGE,
+  createLocalAttachmentId,
+  draftsToAttachmentInputs,
+  fileToBase64,
+  inferAttachmentName,
+  isServerAttachmentId,
+  isSupportedImage,
+  normalizeImageFile,
+  resolveWorkspaceRelative,
+  revokeAttachmentPreviewUrl,
+  revokeAttachmentPreviewUrls,
+  validateAttachmentSize
+} from "../utils/attachments";
 import {
   DEFAULT_ACP_PRESETS,
   DEFAULT_HARNESS_LIST,
   extractTurnHarnessMap,
+  normalizeEventAttachments,
   normalizeHarnessId,
   projectEventsToChatEntries,
   resolveHarnessDisplayMeta,
@@ -128,32 +170,74 @@ import {
 import {
   DEFAULT_ORCHESTRATION_PRESETS,
   DEFAULT_ORCHESTRATION_PROFILE,
+  buildWorkflowCheckpointSyncState,
   filterWorkflowRunsBySession,
   hasActiveWorkflowRun,
   normalizeOrchestrationProfile,
+  shouldRefreshCheckpointsOnWorkflowUpdate,
   triggerMarkdownDownload,
-  upsertWorkflowRun
+  upsertWorkflowRun,
+  type WorkflowCheckpointSyncState
 } from "../utils/orchestration";
+import {
+  isApprovalExpiredOrNotFoundError,
+  reconcileChatEntriesWithActiveApprovals,
+  reconcileChatEntryApprovalStatus,
+  removePendingApproval,
+  settleChatEntryApprovalSubmitting,
+  settleEndedTurnApprovals,
+  upsertPendingApproval
+} from "../utils/approvals";
+import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
 
 export { projectEventsToChatEntries };
 
-const DISCOVERED_CTX_STORAGE_KEY = "creaone.discoveredContextWindows";
+const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
 
-/** 读取已缓存的模型发现上下文窗口映射 */
-function loadSavedDiscoveredContextWindows(): Record<string, number> {
+/** 读取已缓存的模型发现上下文窗口（v2，含 30 天 TTL，不读取旧 creaone.discoveredContextWindows） */
+function loadSavedDiscoveredContextCacheV2(): Record<string, DiscoveredContextCacheEntryV2> {
   try {
-    const raw = localStorage.getItem(DISCOVERED_CTX_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const clean: Record<string, number> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === "number" && Number.isFinite(v) && v > 0) {
-        clean[k] = Math.round(v);
-      }
-    }
-    return clean;
+    const raw = localStorage.getItem(DISCOVERED_CTX_V2_STORAGE_KEY);
+    return parseDiscoveredContextCacheV2(raw);
   } catch {
     return {};
+  }
+}
+
+/** 持久化 v2 模型发现上下文窗口缓存 */
+function saveDiscoveredContextCacheV2(cache: Record<string, DiscoveredContextCacheEntryV2>): void {
+  try {
+    const serialized = serializeDiscoveredContextCacheV2(cache);
+    if (serialized === "{}") {
+      localStorage.removeItem(DISCOVERED_CTX_V2_STORAGE_KEY);
+    } else {
+      localStorage.setItem(DISCOVERED_CTX_V2_STORAGE_KEY, serialized);
+    }
+  } catch {
+    // 忽略存储配额或隐私模式异常
+  }
+}
+
+/** 读取已持久化的就绪附件草稿元数据 */
+function loadSavedAttachmentDrafts(): AttachmentDraftMap {
+  try {
+    return parseAttachmentDrafts(localStorage.getItem(COMPOSER_ATTACHMENTS_STORAGE_KEY));
+  } catch {
+    return {};
+  }
+}
+
+/** 持久化就绪附件草稿元数据（仅 ready 且含服务端 ID / 工作区路径） */
+function saveAttachmentDrafts(map: AttachmentDraftMap): void {
+  try {
+    const serialized = serializeAttachmentDrafts(map);
+    if (serialized === "{}") {
+      localStorage.removeItem(COMPOSER_ATTACHMENTS_STORAGE_KEY);
+    } else {
+      localStorage.setItem(COMPOSER_ATTACHMENTS_STORAGE_KEY, serialized);
+    }
+  } catch {
+    // 忽略存储配额或隐私模式异常
   }
 }
 
@@ -259,12 +343,22 @@ export interface WorkbenchContextValue {
   // 界面与主题状态
   theme: "light" | "dark";
   osStyle: "mac" | "win";
+  mainView: "chat" | "studio";
+  studioMode: "design" | "runtime";
+  studioSelectedNodeId: string | null;
+  studioSelectedRunId: string | null;
   rightCollapsed: boolean;
   rightTab: RightTabType;
   settingsOpen: boolean;
   settingsTab: SettingsTabType;
   toggleTheme: () => void;
   toggleOsStyle: () => void;
+  setMainView: (view: "chat" | "studio") => void;
+  setStudioMode: (mode: "design" | "runtime") => void;
+  setStudioSelectedNodeId: (nodeId: string | null) => void;
+  setStudioSelectedRunId: (runId: string | null) => void;
+  openOrchestratorStudio: (mode?: "design" | "runtime", nodeId?: string | null, runId?: string | null) => void;
+  closeOrchestratorStudio: () => void;
   toggleRightPanel: () => void;
   setRightTab: (tab: RightTabType) => void;
   openSettings: (tab?: SettingsTabType) => void;
@@ -313,13 +407,19 @@ export interface WorkbenchContextValue {
   sessionStats: SessionStats;
   compactingSession: boolean;
   compactCurrentSession: () => Promise<boolean>;
-  attachedFiles: string[];
-  addAttachedFiles: (files: string[]) => void;
-  removeAttachedFile: (file: string) => void;
+  attachments: DraftAttachment[];
+  addAttachments: (list: DraftAttachment[]) => void;
+  updateAttachment: (id: string, patch: Partial<DraftAttachment>) => void;
+  removeAttachment: (id: string) => void;
+  retryAttachment: (id: string) => Promise<void>;
+  enqueueAttachmentFiles: (files: File[]) => Promise<void>;
+  clearAllDrafts: () => void;
   selectedSkillId: string | null;
   setSelectedSkillId: (skillId: string | null) => void;
-  sendMessage: (content: string) => Promise<boolean>;
+  sendMessage: (content: string, options?: { restoreTextOnFailure?: boolean }) => Promise<boolean>;
   abortGeneration: () => Promise<void>;
+  pendingApprovals: PendingApprovalRecord[];
+  resolvingApprovalIds: Record<string, boolean>;
   resolveApproval: (approvalId: string, decision: ApprovalDecision, reason?: string) => Promise<void>;
 
   // Prompt Cache 延迟生效提示
@@ -373,13 +473,20 @@ export interface WorkbenchContextValue {
   deleteAcpHarness: (id: HarnessId) => Promise<boolean>;
   switchSessionHarness: (harnessId: HarnessId, modelId?: string) => Promise<boolean>;
 
-  // 内置多 Agent 闭环编排流水线
+  // 内置多 Agent 闭环编排流水线与可视化图文档
   orchestrationPresets: OrchestrationPreset[];
   orchestrationProfile: OrchestrationProfile;
+  workflowGraphsState: WorkflowGraphsState;
   sessionWorkflows: WorkflowRun[];
   hasActiveWorkflow: boolean;
   refreshOrchestrationConfig: () => Promise<void>;
   updateOrchestrationProfile: (patch: OrchestrationProfilePatch) => Promise<OrchestrationProfile | null>;
+  refreshWorkflowGraphs: () => Promise<WorkflowGraphsState | null>;
+  createWorkflowGraph: (input: CreateWorkflowGraphInput) => Promise<WorkflowGraphRecord | null>;
+  updateWorkflowGraph: (graphId: string, input: UpdateWorkflowGraphInput) => Promise<WorkflowGraphRecord | null>;
+  activateWorkflowGraph: (graphId: string) => Promise<ActivateWorkflowGraphResult | null>;
+  resetWorkflowGraph: (graphId: string) => Promise<WorkflowGraphRecord | null>;
+  deleteWorkflowGraph: (graphId: string) => Promise<boolean>;
   preflightOrchestration: (
     input?: OrchestrationPreflightInput
   ) => Promise<OrchestrationPreflightResult | null>;
@@ -391,6 +498,15 @@ export interface WorkbenchContextValue {
   // 模型、Magpie 路由、MCP、插件/Skill、团队配置包、两级记忆
   models: ModelProvider[];
   discoveredContextWindows: Record<string, number>;
+  modelContextWindows: Record<string, ModelContextWindowItem>;
+  modelContextWindowsLoaded: boolean;
+  currentModelContextResolution: ContextWindowResolution | null;
+  refreshModelContextWindows: () => Promise<void>;
+  setModelContextWindowOverride: (
+    providerId: string,
+    modelId: string,
+    tokens: number
+  ) => Promise<ModelContextWindowItem | null>;
   selectedModelKey: string;
   setSelectedModelKey: (key: string) => void;
   upsertModel: (input: UpsertModelProviderInput) => Promise<boolean>;
@@ -472,6 +588,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return saved === "dark" ? "dark" : "light";
   });
   const [osStyle, setOsStyle] = useState<"mac" | "win">("win");
+  const [mainView, setMainView] = useState<"chat" | "studio">("chat");
+  const [studioMode, setStudioMode] = useState<"design" | "runtime">("design");
+  const [studioSelectedNodeId, setStudioSelectedNodeId] = useState<string | null>(null);
+  const [studioSelectedRunId, setStudioSelectedRunId] = useState<string | null>(null);
   const [rightCollapsed, setRightCollapsed] = useState(false);
   const [rightTab, setRightTab] = useState<RightTabType>("diff");
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -497,11 +617,17 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [searchQuery, setSearchQuery] = useState("");
 
   const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApprovalRecord[]>([]);
+  const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Record<string, boolean>>({});
   const [loadingSessionData, setLoadingSessionData] = useState(false);
   const [streamingTurnId, setStreamingTurnId] = useState<string | null>(null);
   const [sessionStatsMap, setSessionStatsMap] = useState<Record<string, SessionStats>>({});
   const [compactingSession, setCompactingSession] = useState(false);
-  const [attachedFiles, setAttachedFiles] = useState<string[]>([]);
+  const [attachmentDrafts, setAttachmentDrafts] = useState<AttachmentDraftMap>(() =>
+    loadSavedAttachmentDrafts()
+  );
+  const activeDraftKey = draftKeyForSession(activeSessionId);
+  const attachments = attachmentDrafts[activeDraftKey] ?? EMPTY_ATTACHMENTS;
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [cacheDirty, setCacheDirty] = useState(false);
 
@@ -521,15 +647,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [orchestrationProfile, setOrchestrationProfile] = useState<OrchestrationProfile>(
     DEFAULT_ORCHESTRATION_PROFILE
   );
+  const [workflowGraphsState, setWorkflowGraphsState] = useState<WorkflowGraphsState>(() =>
+    createFallbackWorkflowGraphsState(DEFAULT_ORCHESTRATION_PRESETS, DEFAULT_ORCHESTRATION_PROFILE)
+  );
   const [sessionWorkflows, setSessionWorkflows] = useState<WorkflowRun[]>([]);
   const [sessionEvents, setSessionEvents] = useState<SessionEventRecord[]>([]);
   const [tablePreviews, setTablePreviews] = useState<TablePreviewPayload[]>([]);
   const [reviewChecklists, setReviewChecklists] = useState<ReviewChecklistPayload[]>([]);
   const [models, setModels] = useState<ModelProvider[]>([]);
-  const [discoveredContextWindows, setDiscoveredContextWindows] = useState<Record<string, number>>(
-    () => loadSavedDiscoveredContextWindows()
+  const [discoveredContextCacheV2, setDiscoveredContextCacheV2] = useState<
+    Record<string, DiscoveredContextCacheEntryV2>
+  >(() => loadSavedDiscoveredContextCacheV2());
+  const discoveredContextWindows = useMemo(
+    () => extractDiscoveredContextMap(discoveredContextCacheV2),
+    [discoveredContextCacheV2]
   );
-  const [selectedModelKey, setSelectedModelKey] = useState<string>("");
+  const [modelContextWindows, setModelContextWindows] = useState<
+    Record<string, ModelContextWindowItem>
+  >({});
+  const [modelContextWindowsLoaded, setModelContextWindowsLoaded] = useState(false);
+  const [selectedModelKeyState, setSelectedModelKeyState] = useState<string>("");
+  const selectedModelKey = selectedModelKeyState;
   const [magpieStatus, setMagpieStatus] = useState<MagpieStatusData | null>(null);
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [plugins, setPlugins] = useState<ExtensionPlugin[]>([]);
@@ -565,12 +703,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   sessionsRef.current = sessions;
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
+  const attachmentDraftsRef = useRef<AttachmentDraftMap>(attachmentDrafts);
+  attachmentDraftsRef.current = attachmentDrafts;
+  const pendingAttachmentFilesRef = useRef<Map<string, File>>(new Map());
+  const ensuringSessionPromiseRef = useRef<Promise<string | null> | null>(null);
+  const runtimeStatusRef = useRef(runtimeStatus);
+  runtimeStatusRef.current = runtimeStatus;
   const harnessesRef = useRef<HarnessInfo[]>(harnesses);
   harnessesRef.current = harnesses;
   const streamFirstDeltaAtRef = useRef<number | null>(null);
   const streamDeltaCharsRef = useRef<number>(0);
   const streamLastEstimateAtRef = useRef<number>(0);
   const streamHasServerMetricsRef = useRef<boolean>(false);
+  const workflowCheckpointSyncRef = useRef<Record<string, WorkflowCheckpointSyncState>>({});
 
   /** 发送全局 Toast */
   const pushToast = useCallback((text: string, kind: "info" | "error" = "info") => {
@@ -580,6 +725,113 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setToasts((prev) => prev.filter((item) => item.id !== id));
     }, 3200);
   }, []);
+
+  /** 原子更新按会话键隔离的附件草稿并持久化就绪元数据 */
+  const commitAttachmentDrafts = useCallback(
+    (updater: (prev: AttachmentDraftMap) => AttachmentDraftMap) => {
+      setAttachmentDrafts((prev) => {
+        const next = updater(prev);
+        attachmentDraftsRef.current = next;
+        saveAttachmentDrafts(next);
+        return next;
+      });
+    },
+    []
+  );
+
+  /** 将新建前草稿（文本 + 附件）迁移至新创建的会话 ID */
+  const moveDraftsForNewSession = useCallback(
+    (fromKey: string, toSessionId: string) => {
+      if (!fromKey || !toSessionId || fromKey === toSessionId) return;
+      composerTextStore.move(fromKey, toSessionId);
+      commitAttachmentDrafts((prev) => {
+        const source = prev[fromKey];
+        if (!source || source.length === 0) return prev;
+        const existingTarget = prev[toSessionId] ?? EMPTY_ATTACHMENTS;
+        const merged = [...source];
+        for (const item of existingTarget) {
+          if (!merged.some((m) => m.id === item.id)) {
+            merged.push(item);
+          }
+        }
+        const next: AttachmentDraftMap = { ...prev, [toSessionId]: merged.slice(0, MAX_ATTACHMENTS_PER_MESSAGE) };
+        delete next[fromKey];
+        return next;
+      });
+    },
+    [commitAttachmentDrafts]
+  );
+
+  /** 清理单个已删除会话的草稿（文本 + 附件 + objectURL） */
+  const dropSessionDrafts = useCallback(
+    (sessionId: string) => {
+      if (!sessionId) return;
+      composerTextStore.drop(sessionId);
+      const removed = attachmentDraftsRef.current[sessionId];
+      if (removed && removed.length > 0) {
+        for (const item of removed) {
+          pendingAttachmentFilesRef.current.delete(item.id);
+        }
+        revokeAttachmentPreviewUrls(removed);
+      }
+      commitAttachmentDrafts((prev) => {
+        if (!(sessionId in prev)) return prev;
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+    },
+    [commitAttachmentDrafts]
+  );
+
+  /** 按当前全量有效会话 ID 裁剪已失效的持久化草稿 */
+  const pruneAllDrafts = useCallback(
+    (validSessionIds: ReadonlySet<string>) => {
+      composerTextStore.prune(validSessionIds);
+      const staleKeys = Object.keys(attachmentDraftsRef.current).filter(
+        (key) => key !== NEW_SESSION_DRAFT_KEY && !validSessionIds.has(key)
+      );
+      if (staleKeys.length === 0) return;
+      for (const key of staleKeys) {
+        const list = attachmentDraftsRef.current[key];
+        if (list && list.length > 0) {
+          for (const item of list) {
+            pendingAttachmentFilesRef.current.delete(item.id);
+          }
+          revokeAttachmentPreviewUrls(list);
+        }
+      }
+      commitAttachmentDrafts((prev) => {
+        let changed = false;
+        const next: AttachmentDraftMap = { ...prev };
+        for (const key of staleKeys) {
+          if (key in next) {
+            delete next[key];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    },
+    [commitAttachmentDrafts]
+  );
+
+  /** 清空全部本机草稿（文本 + 附件 + localStorage） */
+  const clearAllDrafts = useCallback(() => {
+    composerTextStore.clearAll();
+    for (const list of Object.values(attachmentDraftsRef.current)) {
+      revokeAttachmentPreviewUrls(list);
+    }
+    pendingAttachmentFilesRef.current.clear();
+    attachmentDraftsRef.current = {};
+    setAttachmentDrafts({});
+    try {
+      localStorage.removeItem(COMPOSER_ATTACHMENTS_STORAGE_KEY);
+    } catch {
+      // 忽略清理异常
+    }
+    pushToast("已清空全部本机输入框草稿");
+  }, [pushToast]);
 
   /** 同步主题与 OS 属性到 <html> 根节点 */
   useEffect(() => {
@@ -628,10 +880,44 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setSettingsOpen(false);
   }, []);
 
+  /** 拉取服务端权威模型上下文窗口解析清单（失败时降级本地离线估算） */
+  const refreshModelContextWindows = useCallback(async () => {
+    try {
+      const res = await apiClient.listModelContextWindows();
+      const rawItems = Array.isArray(res)
+        ? (res as unknown as ModelContextWindowItem[])
+        : Array.isArray(res?.items)
+          ? res.items
+          : [];
+      const nextMap: Record<string, ModelContextWindowItem> = {};
+      for (const item of rawItems) {
+        if (item && typeof item.providerId === "string" && typeof item.modelId === "string") {
+          nextMap[buildModelKey(item.providerId, item.modelId)] = item;
+        }
+      }
+      setModelContextWindows(nextMap);
+      setModelContextWindowsLoaded(true);
+    } catch {
+      setModelContextWindowsLoaded(false);
+    }
+  }, []);
+
+  /** 切换当前模型并在在线时同步最新上下文窗口配置 */
+  const setSelectedModelKey = useCallback(
+    (key: string) => {
+      setSelectedModelKeyState(key);
+      if (runtimeStatusRef.current === "online") {
+        void refreshModelContextWindows();
+      }
+    },
+    [refreshModelContextWindows]
+  );
+
   /** 拉取模型、引擎列表、扩展、MCP、Magpie、团队配置包、记忆、场景、Agent 配置与更新配置 */
   const loadGlobalConfigs = useCallback(async (workspaceId?: string | null) => {
     const [
       modelList,
+      contextWinRes,
       harnessList,
       presetList,
       extData,
@@ -643,9 +929,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       sceneList,
       agentCfg,
       orchPresets,
-      orchProfile
+      orchProfile,
+      graphsState
     ] = await Promise.all([
       apiClient.listModels().catch(() => [] as ModelProvider[]),
+      apiClient.listModelContextWindows().catch(() => null),
       apiClient.listHarnesses().catch(() => [] as HarnessInfo[]),
       apiClient.listAcpPresets().catch(() => [] as AcpHarnessPreset[]),
       apiClient.listExtensions().catch(() => ({ plugins: [], skills: [] })),
@@ -657,10 +945,28 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       apiClient.listScenes().catch(() => null),
       apiClient.getAgentConfig().catch(() => null),
       apiClient.listOrchestrationPresets().catch(() => null),
-      apiClient.getOrchestrationProfile().catch(() => null)
+      apiClient.getOrchestrationProfile().catch(() => null),
+      apiClient.listWorkflowGraphs().catch(() => null)
     ]);
 
     setModels(modelList);
+    if (contextWinRes !== null) {
+      const rawItems = Array.isArray(contextWinRes)
+        ? (contextWinRes as unknown as ModelContextWindowItem[])
+        : Array.isArray(contextWinRes?.items)
+          ? contextWinRes.items
+          : [];
+      const nextMap: Record<string, ModelContextWindowItem> = {};
+      for (const item of rawItems) {
+        if (item && typeof item.providerId === "string" && typeof item.modelId === "string") {
+          nextMap[buildModelKey(item.providerId, item.modelId)] = item;
+        }
+      }
+      setModelContextWindows(nextMap);
+      setModelContextWindowsLoaded(true);
+    } else {
+      setModelContextWindowsLoaded(false);
+    }
     if (harnessList.length > 0) {
       setHarnesses(harnessList);
     }
@@ -701,8 +1007,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (orchProfile) {
       setOrchestrationProfile(normalizeOrchestrationProfile(orchProfile));
     }
+    if (graphsState && graphsState.graphs.length > 0) {
+      setWorkflowGraphsState(graphsState);
+    } else if (orchPresets || orchProfile) {
+      setWorkflowGraphsState(
+        createFallbackWorkflowGraphsState(
+          orchPresets && orchPresets.length > 0 ? orchPresets : DEFAULT_ORCHESTRATION_PRESETS,
+          orchProfile ? normalizeOrchestrationProfile(orchProfile) : DEFAULT_ORCHESTRATION_PROFILE
+        )
+      );
+    }
 
-    setSelectedModelKey((prev) => {
+    setSelectedModelKeyState((prev) => {
       if (prev) {
         const parsed = parseModelKey(prev);
         if (parsed && modelList.some((m) => m.id === parsed.providerId && m.models.includes(parsed.modelId))) {
@@ -732,6 +1048,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /** 统一重置当前激活会话关联的视图与运行态内存数据，防止新建会话或空工作空间残留旧会话流水线 */
   const resetActiveSessionData = useCallback(() => {
     setChatEntries([]);
+    setPendingApprovals([]);
+    setResolvingApprovalIds({});
     setSessionEvents([]);
     setSnapshots([]);
     setCheckpoints([]);
@@ -743,19 +1061,23 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setBrowserState(null);
     setStreamingTurnId(null);
     setCacheDirty(false);
+    setStudioSelectedNodeId(null);
+    setStudioSelectedRunId(null);
+    workflowCheckpointSyncRef.current = {};
   }, []);
 
-  /** 加载指定会话的历史事件、代码快照、Git Checkpoints 与工作浏览器状态 */
+  /** 加载指定会话的历史事件、代码快照、Git Checkpoints、待审批与工作浏览器状态 */
   const loadSessionDetail = useCallback(async (sessionId: string) => {
     setLoadingSessionData(true);
     try {
-      const [events, snaps, cps, tasks, workflows, bState] = await Promise.all([
+      const [events, snaps, cps, tasks, workflows, bState, activeApprovals] = await Promise.all([
         apiClient.listSessionEvents(sessionId),
         apiClient.listSnapshots(sessionId),
         apiClient.listCheckpoints(sessionId).catch(() => [] as GitCheckpoint[]),
         apiClient.listSessionTasks(sessionId).catch(() => [] as AgentTaskRecord[]),
         apiClient.listSessionWorkflows(sessionId).catch(() => [] as WorkflowRun[]),
-        apiClient.getBrowserState(sessionId).catch(() => null)
+        apiClient.getBrowserState(sessionId).catch(() => null),
+        apiClient.listPendingApprovals(sessionId).catch(() => null as PendingApprovalRecord[] | null)
       ]);
       if (activeSessionIdRef.current !== sessionId) return;
       const entries = projectEventsToChatEntries(events, harnessesRef.current);
@@ -789,7 +1111,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const mId = targetSession.activeModel;
         setHarnessModelsMap((prev) => ({ ...prev, [hId]: mId }));
       }
-      setChatEntries(entries);
+      const reconciledEntries =
+        activeApprovals !== null
+          ? reconcileChatEntriesWithActiveApprovals(entries, activeApprovals)
+          : entries;
+      const syncMap: Record<string, WorkflowCheckpointSyncState> = {};
+      for (const wf of workflows) {
+        syncMap[wf.id] = buildWorkflowCheckpointSyncState(wf);
+      }
+      workflowCheckpointSyncRef.current = syncMap;
+      setChatEntries(reconciledEntries);
+      setPendingApprovals(activeApprovals ?? []);
+      setResolvingApprovalIds({});
       setSessionEvents(events);
       setSnapshots(snaps);
       setCheckpoints(cps);
@@ -834,6 +1167,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setWorkspaces(wsList);
         setSessions(sessList);
         mergeSessionsStats(sessList);
+        pruneAllDrafts(new Set(sessList.map((s) => s.id)));
         setRuntimeStatus("online");
 
         // 确定初始激活会话与工作空间
@@ -864,7 +1198,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setRuntimeError(msg);
       }
     },
-    [loadGlobalConfigs, loadSessionDetail, mergeSessionsStats, resetActiveSessionData]
+    [loadGlobalConfigs, loadSessionDetail, mergeSessionsStats, pruneAllDrafts, resetActiveSessionData]
   );
 
   /** 启动时自动连接本地 Runtime */
@@ -931,6 +1265,64 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       onReconnect: () => {
         // 断线重连时自动补拉历史事件与快照，避免漏事件
         void loadSessionDetail(sid);
+      },
+      onUserMessage: (p) => {
+        const normalizedAttachments = normalizeEventAttachments(p.attachments, p.attachedFiles);
+        setChatEntries((prev) => {
+          // 按 turnId 去重，避免乐观消息与 SSE user_message 重复出现
+          const byTurnIdx = prev.findIndex(
+            (e) => e.role === "user" && e.turnId && e.turnId === p.turnId
+          );
+          if (byTurnIdx >= 0) {
+            return prev.map((e, idx) =>
+              idx === byTurnIdx
+                ? {
+                    ...e,
+                    content: p.content || e.content,
+                    ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
+                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {})
+                  }
+                : e
+            );
+          }
+          // 若存在尚未写入 turnId 的乐观用户消息，则就地升级绑定 turnId
+          const optimisticIdx = [...prev]
+            .reverse()
+            .findIndex(
+              (e) =>
+                e.role === "user" &&
+                !e.turnId &&
+                e.id.startsWith("user-opt-") &&
+                e.content === p.content
+            );
+          if (optimisticIdx >= 0) {
+            const realIdx = prev.length - 1 - optimisticIdx;
+            return prev.map((e, idx) =>
+              idx === realIdx
+                ? {
+                    ...e,
+                    turnId: p.turnId,
+                    ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
+                    ...(p.attachedFiles ? { attachedFiles: p.attachedFiles } : {})
+                  }
+                : e
+            );
+          }
+          return [
+            ...prev,
+            {
+              id: `user-${p.turnId}`,
+              role: "user",
+              turnId: p.turnId,
+              content: p.content,
+              ...(normalizedAttachments ? { attachments: normalizedAttachments } : {}),
+              attachedFiles: p.attachedFiles,
+              toolCalls: [],
+              approvals: [],
+              createdAt: new Date().toISOString()
+            }
+          ];
+        });
       },
       onTurnStarted: (p) => {
         streamFirstDeltaAtRef.current = null;
@@ -1170,6 +1562,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       },
       onApprovalRequired: (p) => {
+        if (p.sessionId && activeSessionIdRef.current !== p.sessionId) return;
+        // 无条件写入全局会话级待审批队列（不依赖 chatEntries 是否存在同 turnId 条目，确保编排流水线 Worker 审批可见）
+        setPendingApprovals((prev) => upsertPendingApproval(prev, p));
         setChatEntries((prev) =>
           prev.map((e) => {
             if (e.turnId !== p.turnId || e.role !== "assistant") return e;
@@ -1197,17 +1592,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       },
       onApprovalResolved: (p) => {
+        if (p.sessionId && activeSessionIdRef.current !== p.sessionId) return;
+        setPendingApprovals((prev) => removePendingApproval(prev, p.approvalId));
+        setResolvingApprovalIds((prev) => {
+          if (!prev[p.approvalId]) return prev;
+          const next = { ...prev };
+          delete next[p.approvalId];
+          return next;
+        });
         setChatEntries((prev) =>
-          prev.map((e) => {
-            if (e.turnId !== p.turnId || e.role !== "assistant") return e;
-            return {
-              ...e,
-              approvals: e.approvals.map((a) =>
-                a.approvalId === p.approvalId
-                  ? { ...a, status: p.decision, submitting: false }
-                  : a
-              )
-            };
+          reconcileChatEntryApprovalStatus(prev, p.approvalId, {
+            status: p.decision,
+            submitting: false,
+            expired: false
           })
         );
       },
@@ -1409,15 +1806,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             [p.sessionId]: p.stats!
           }));
         }
+        setPendingApprovals((prev) => prev.filter((item) => item.turnId !== p.turnId));
         setChatEntries((prev) =>
           prev.map((e) =>
             e.turnId === p.turnId && e.role === "assistant"
-              ? {
+              ? settleEndedTurnApprovals({
                   ...e,
                   isStreaming: false,
                   finishReason: p.finishReason,
                   ...(p.stepLimitReached ? { stepLimitReached: true } : {})
-                }
+                })
               : e
           )
         );
@@ -1450,10 +1848,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTurnError: (p) => {
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
+        setPendingApprovals((prev) => prev.filter((item) => item.turnId !== p.turnId));
         setChatEntries((prev) =>
           prev.map((e) =>
             e.turnId === p.turnId && e.role === "assistant"
-              ? { ...e, isStreaming: false, errorMessage: p.message }
+              ? settleEndedTurnApprovals({ ...e, isStreaming: false, errorMessage: p.message })
               : e
           )
         );
@@ -1532,11 +1931,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       onWorkflowUpdated: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
         setSessionWorkflows((prev) => upsertWorkflowRun(prev, p.run));
-        if (
-          (p.run.checkpointIds && p.run.checkpointIds.length > 0) ||
-          p.run.status === "completed" ||
-          p.run.status === "halted"
-        ) {
+        const { shouldFetch, nextState } = shouldRefreshCheckpointsOnWorkflowUpdate(
+          workflowCheckpointSyncRef.current[p.run.id],
+          p.run
+        );
+        workflowCheckpointSyncRef.current[p.run.id] = nextState;
+        if (shouldFetch) {
           void apiClient
             .listCheckpoints(sid)
             .then((list) => {
@@ -1624,41 +2024,77 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: modelId }));
   }, []);
 
-  /** 当前选中模型的上下文窗口上限（兼顾内置供应商与外部引擎探测模型） */
-  const currentModelContextWindow = useMemo(() => {
+  /** 当前选中模型的上下文窗口解析结果（优先后端权威解析，缺省时本地离线估算） */
+  const currentModelContextResolution = useMemo<ContextWindowResolution | null>(() => {
     if (activeHarness !== "creaone-native") {
       const matched = activeHarnessInfo.models.find((m) => m.id === selectedHarnessModelId);
-      return resolveModelContextWindow(selectedHarnessModelId || activeHarness, matched?.contextWindow);
+      return resolveContextWindow({
+        modelId: selectedHarnessModelId || activeHarness,
+        discovered: matched?.contextWindow
+      });
     }
     const parsed = parseModelKey(selectedModelKey);
-    if (!parsed) return 128000;
+    if (!parsed) return null;
+
+    const serverItem = modelContextWindows[selectedModelKey];
+    if (serverItem) {
+      return {
+        tokens: serverItem.tokens,
+        source: serverItem.source,
+        detail: serverItem.detail,
+        ...(serverItem.conflict ? { conflict: serverItem.conflict } : {})
+      };
+    }
+
+    const providerDefaultItem = modelContextWindows[buildModelKey(parsed.providerId, "*")];
+    const providerDefault =
+      providerDefaultItem && providerDefaultItem.source === "user"
+        ? providerDefaultItem.tokens
+        : undefined;
     const magpieInfo = magpieStatus?.models.find((m) => m.id === parsed.modelId);
-    const explicitWindow =
+    const discovered =
       magpieInfo?.contextWindow ??
       discoveredContextWindows[selectedModelKey] ??
       discoveredContextWindows[parsed.modelId];
-    return resolveModelContextWindow(parsed.modelId, explicitWindow);
-  }, [activeHarness, activeHarnessInfo, selectedHarnessModelId, selectedModelKey, magpieStatus, discoveredContextWindows]);
 
-  /** 当前活跃会话的实时遥测统计 */
+    return resolveContextWindow({
+      modelId: parsed.modelId,
+      providerDefault,
+      discovered
+    });
+  }, [
+    activeHarness,
+    activeHarnessInfo,
+    selectedHarnessModelId,
+    selectedModelKey,
+    modelContextWindows,
+    magpieStatus,
+    discoveredContextWindows
+  ]);
+
+  const currentModelContextWindow = currentModelContextResolution?.tokens ?? 0;
+
+  /** 当前活跃会话的实时遥测统计（上下文窗口一律以当前模型实时解析值为准，仅解析失败时回退历史值） */
   const sessionStats = useMemo<SessionStats>(() => {
     const raw =
       (activeSessionId ? sessionStatsMap[activeSessionId] : undefined) ??
       activeSession?.stats;
+    const resolvedTokens = currentModelContextResolution?.tokens ?? 0;
+    const resolvedSource = currentModelContextResolution?.source;
     if (!raw) {
-      return createEmptySessionStats(currentModelContextWindow);
+      return {
+        ...createEmptySessionStats(resolvedTokens),
+        ...(resolvedSource ? { contextWindowSource: resolvedSource } : {})
+      };
     }
     const effectiveWindow =
-      raw.rounds === 0 && raw.steps === 0 && raw.lastContextTokens === 0
-        ? currentModelContextWindow
-        : raw.contextWindow > 0
-          ? raw.contextWindow
-          : currentModelContextWindow;
+      resolvedTokens > 0 ? resolvedTokens : raw.contextWindow > 0 ? raw.contextWindow : 0;
     return {
       ...raw,
-      contextWindow: effectiveWindow
+      contextWindow: effectiveWindow,
+      ...(resolvedTokens > 0 && resolvedSource ? { contextWindowSource: resolvedSource } : {})
     };
-  }, [activeSessionId, sessionStatsMap, activeSession, currentModelContextWindow]);
+  }, [activeSessionId, sessionStatsMap, activeSession, currentModelContextResolution]);
 
   /** 选择会话 */
   const selectSession = useCallback(
@@ -1672,6 +2108,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setRightTab(resolveSceneMeta(target.scene, scenesRef.current).defaultRightTab);
       setCollapsedSpaces((prev) => ({ ...prev, [target.workspaceId]: false }));
       setCacheDirty(false);
+      setStudioSelectedNodeId(null);
+    setStudioSelectedRunId(null);
       await loadSessionDetail(target.id);
     },
     [sessions, loadSessionDetail]
@@ -1727,7 +2165,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const deleteWorkspace = useCallback(
     async (id: string) => {
       try {
+        const affectedSessionIds = sessionsRef.current
+          .filter((s) => s.workspaceId === id)
+          .map((s) => s.id);
         await apiClient.deleteWorkspace(id);
+        for (const sid of affectedSessionIds) {
+          dropSessionDrafts(sid);
+        }
         setWorkspaces((prev) => {
           const rest = prev.filter((w) => w.id !== id);
           if (activeWorkspaceId === id) {
@@ -1757,7 +2201,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pushToast(msg, "error");
       }
     },
-    [activeWorkspaceId, activeSessionId, loadSessionDetail, pushToast, resetActiveSessionData]
+    [activeWorkspaceId, activeSessionId, dropSessionDrafts, loadSessionDetail, pushToast, resetActiveSessionData]
   );
 
   /** 创建新会话 */
@@ -1775,12 +2219,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         activePermissionMode,
         explicitPermissionMode: permissionMode
       });
+      const wasEmptySession = activeSessionIdRef.current === null;
       try {
         const created = await apiClient.createSession({
           workspaceId: targetWsId,
           scene: targetScene,
           ...(targetPermissionMode ? { permissionMode: targetPermissionMode } : {})
         });
+        if (wasEmptySession) {
+          moveDraftsForNewSession(NEW_SESSION_DRAFT_KEY, created.id);
+        }
         setSessions((prev) => [created, ...prev]);
         setActiveWorkspaceId(created.workspaceId);
         setActiveSessionId(created.id);
@@ -1807,6 +2255,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       activeScene,
       activePermissionMode,
       currentModelContextWindow,
+      moveDraftsForNewSession,
       pushToast,
       resetActiveSessionData
     ]
@@ -1817,6 +2266,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (sessionId: string) => {
       try {
         await apiClient.deleteSession(sessionId);
+        dropSessionDrafts(sessionId);
         setSessions((prev) => {
           const rest = prev.filter((s) => s.id !== sessionId);
           if (activeSessionId === sessionId) {
@@ -1839,7 +2289,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pushToast(msg, "error");
       }
     },
-    [activeSessionId, loadSessionDetail, pushToast, resetActiveSessionData]
+    [activeSessionId, dropSessionDrafts, loadSessionDetail, pushToast, resetActiveSessionData]
   );
 
   /** 切换工作场景并持久化到当前会话 */
@@ -2020,38 +2470,383 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setCollapsedSpaces((prev) => ({ ...prev, [workspaceId]: !prev[workspaceId] }));
   }, []);
 
-  const addAttachedFiles = useCallback((files: string[]) => {
-    setAttachedFiles((prev) => {
-      const merged = new Set(prev);
-      for (const f of files) {
-        const trimmed = f.trim();
-        if (trimmed) merged.add(trimmed);
+  /** 组件卸载时释放全部会话残留的本地 objectURL（会话切换不再清空草稿） */
+  useEffect(() => {
+    return () => {
+      for (const list of Object.values(attachmentDraftsRef.current)) {
+        revokeAttachmentPreviewUrls(list);
       }
-      return Array.from(merged);
-    });
+      pendingAttachmentFilesRef.current.clear();
+    };
   }, []);
 
-  const removeAttachedFile = useCallback((file: string) => {
-    setAttachedFiles((prev) => prev.filter((f) => f !== file));
-  }, []);
+  const addAttachmentsForKey = useCallback(
+    (draftKey: string, list: DraftAttachment[]) => {
+      if (list.length === 0) return;
+      let exceeded = false;
+      commitAttachmentDrafts((prev) => {
+        const current = prev[draftKey] ?? EMPTY_ATTACHMENTS;
+        const next = [...current];
+        for (const item of list) {
+          const duplicate = next.some(
+            (existing) =>
+              existing.id === item.id ||
+              (item.kind === "file" && item.path && existing.kind === "file" && existing.path === item.path)
+          );
+          if (duplicate) continue;
+          if (next.length >= MAX_ATTACHMENTS_PER_MESSAGE) {
+            exceeded = true;
+            revokeAttachmentPreviewUrl(item.previewUrl);
+            break;
+          }
+          next.push(item);
+        }
+        return { ...prev, [draftKey]: next };
+      });
+      if (exceeded) {
+        pushToast(`最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`, "error");
+      }
+    },
+    [commitAttachmentDrafts, pushToast]
+  );
 
-  /** 发送消息并触发 Agent Loop */
+  const addAttachments = useCallback(
+    (list: DraftAttachment[]) => {
+      addAttachmentsForKey(draftKeyForSession(activeSessionIdRef.current), list);
+    },
+    [addAttachmentsForKey]
+  );
+
+  const updateAttachmentForKey = useCallback(
+    (draftKey: string, id: string, patch: Partial<DraftAttachment>) => {
+      commitAttachmentDrafts((prev) => {
+        const current = prev[draftKey];
+        if (!current || current.length === 0) return prev;
+        let touched = false;
+        const next = current.map((item) => {
+          if (item.id !== id) return item;
+          touched = true;
+          return { ...item, ...patch };
+        });
+        return touched ? { ...prev, [draftKey]: next } : prev;
+      });
+    },
+    [commitAttachmentDrafts]
+  );
+
+  const updateAttachment = useCallback(
+    (id: string, patch: Partial<DraftAttachment>) => {
+      updateAttachmentForKey(draftKeyForSession(activeSessionIdRef.current), id, patch);
+    },
+    [updateAttachmentForKey]
+  );
+
+  const removeAttachmentForKey = useCallback(
+    (draftKey: string, id: string) => {
+      pendingAttachmentFilesRef.current.delete(id);
+      commitAttachmentDrafts((prev) => {
+        const current = prev[draftKey];
+        if (!current || current.length === 0) return prev;
+        const target = current.find((item) => item.id === id);
+        if (target) {
+          revokeAttachmentPreviewUrl(target.previewUrl);
+        }
+        const remaining = current.filter((item) => item.id !== id);
+        if (remaining.length === 0) {
+          const next = { ...prev };
+          delete next[draftKey];
+          return next;
+        }
+        return { ...prev, [draftKey]: remaining };
+      });
+    },
+    [commitAttachmentDrafts]
+  );
+
+  const removeAttachment = useCallback(
+    (id: string) => {
+      removeAttachmentForKey(draftKeyForSession(activeSessionIdRef.current), id);
+    },
+    [removeAttachmentForKey]
+  );
+
+  /** 确保附件上传时已有活跃会话（并发调用共享同一创建 Promise，并在新建后同步迁移草稿） */
+  const ensureSessionForAttachment = useCallback(async (): Promise<string | null> => {
+    if (activeSessionIdRef.current) return activeSessionIdRef.current;
+    if (ensuringSessionPromiseRef.current) {
+      return ensuringSessionPromiseRef.current;
+    }
+    const promise = (async () => {
+      try {
+        const created = await createSession(
+          activeWorkspaceId ?? undefined,
+          activeScene,
+          activePermissionMode
+        );
+        return created?.id ?? null;
+      } finally {
+        ensuringSessionPromiseRef.current = null;
+      }
+    })();
+    ensuringSessionPromiseRef.current = promise;
+    return promise;
+  }, [activePermissionMode, activeScene, activeWorkspaceId, createSession]);
+
+  /** 执行单个草稿附件的压缩、校验与 HTTP 上传（全程绑定捕获的 draftKey，切会话不串扰） */
+  const uploadDraftFile = useCallback(
+    async (localId: string, rawFile: File, isImage: boolean, initialDraftKey: string) => {
+      let draftKey = initialDraftKey;
+      const hasDraftInKey = (key: string) =>
+        (attachmentDraftsRef.current[key] ?? EMPTY_ATTACHMENTS).some((item) => item.id === localId);
+
+      try {
+        const prepared = isImage ? await normalizeImageFile(rawFile) : rawFile;
+        const sizeCheck = validateAttachmentSize(prepared, isImage);
+        if (!sizeCheck.ok) {
+          const errMsg = sizeCheck.error ?? "附件体积超出上限";
+          updateAttachmentForKey(draftKey, localId, {
+            size: prepared.size,
+            status: "failed",
+            error: errMsg
+          });
+          pushToast(errMsg, "error");
+          return;
+        }
+
+        let targetSessionId: string | null =
+          draftKey !== NEW_SESSION_DRAFT_KEY ? draftKey : null;
+        if (!targetSessionId) {
+          targetSessionId = await ensureSessionForAttachment();
+          if (targetSessionId) {
+            draftKey = targetSessionId;
+          }
+        }
+        if (!targetSessionId) {
+          const errMsg = "无法创建会话以暂存附件，请检查 Runtime 连接";
+          updateAttachmentForKey(draftKey, localId, { status: "failed", error: errMsg });
+          pushToast(errMsg, "error");
+          return;
+        }
+
+        const fileName = inferAttachmentName(prepared);
+        const base64Data = await fileToBase64(prepared);
+
+        // 上传前确认草稿未被用户移除
+        if (!hasDraftInKey(draftKey)) {
+          return;
+        }
+
+        const meta = await apiClient.uploadAttachment(targetSessionId, {
+          fileName,
+          mime: prepared.type || (isImage ? "image/png" : "application/octet-stream"),
+          size: prepared.size,
+          base64Data
+        });
+
+        // 上传返回后再次确认草稿未被移除
+        if (!hasDraftInKey(draftKey)) {
+          return;
+        }
+
+        pendingAttachmentFilesRef.current.delete(localId);
+        updateAttachmentForKey(draftKey, localId, {
+          id: meta.id,
+          kind: meta.kind,
+          name: meta.name,
+          mime: meta.mime,
+          size: meta.size,
+          width: meta.width,
+          height: meta.height,
+          path: meta.path,
+          status: "ready",
+          error: undefined
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : "附件上传失败";
+        if (hasDraftInKey(draftKey)) {
+          updateAttachmentForKey(draftKey, localId, { status: "failed", error: errMsg });
+        }
+        pushToast(errMsg, "error");
+      }
+    },
+    [ensureSessionForAttachment, pushToast, updateAttachmentForKey]
+  );
+
+  /** 重试上传失败的附件 */
+  const retryAttachment = useCallback(
+    async (id: string) => {
+      const draftKey = draftKeyForSession(activeSessionIdRef.current);
+      const draft = (attachmentDraftsRef.current[draftKey] ?? EMPTY_ATTACHMENTS).find(
+        (item) => item.id === id
+      );
+      const rawFile = pendingAttachmentFilesRef.current.get(id);
+      if (!draft || !rawFile) {
+        pushToast("原始文件已不可用，请重新添加该附件", "error");
+        return;
+      }
+      updateAttachmentForKey(draftKey, id, { status: "uploading", error: undefined });
+      await uploadDraftFile(id, rawFile, draft.kind === "image", draftKey);
+    },
+    [pushToast, updateAttachmentForKey, uploadDraftFile]
+  );
+
+  /** 采集文件列表（粘贴 / 拖拽 / 选择）：工作区内文档走相对路径零拷贝，图片与外部文件并发上传（最多 3 并发） */
+  const enqueueAttachmentFiles = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+
+      const capturedDraftKey = draftKeyForSession(activeSessionIdRef.current);
+      const existingDrafts = attachmentDraftsRef.current[capturedDraftKey] ?? EMPTY_ATTACHMENTS;
+      const currentCount = existingDrafts.length;
+      const remaining = MAX_ATTACHMENTS_PER_MESSAGE - currentCount;
+      if (remaining <= 0) {
+        pushToast(`最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`, "error");
+        return;
+      }
+
+      let accepted = files;
+      if (files.length > remaining) {
+        accepted = files.slice(0, remaining);
+        pushToast(`最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`, "error");
+      }
+
+      const workspaceRoot = activeWorkspace?.rootPath ?? null;
+      const draftsToAdd: DraftAttachment[] = [];
+      const uploadTasks: Array<{ localId: string; file: File; isImage: boolean }> = [];
+
+      for (const file of accepted) {
+        const isImg =
+          isSupportedImage(file) ||
+          (file.type ?? "").trim().toLowerCase().startsWith("image/");
+
+        if (!isImg && workspaceRoot) {
+          let absPath = "";
+          if (typeof window.creaoneHost?.pathForFile === "function") {
+            try {
+              absPath = (await window.creaoneHost.pathForFile(file)) ?? "";
+            } catch {
+              absPath = "";
+            }
+          }
+          if (!absPath) {
+            const legacyPath = (file as File & { path?: string }).path;
+            if (typeof legacyPath === "string") absPath = legacyPath;
+          }
+          const relative = resolveWorkspaceRelative(absPath, workspaceRoot);
+          if (relative) {
+            const latestExisting = attachmentDraftsRef.current[capturedDraftKey] ?? EMPTY_ATTACHMENTS;
+            const existsInDrafts =
+              latestExisting.some((a) => a.kind === "file" && a.path === relative) ||
+              draftsToAdd.some((a) => a.kind === "file" && a.path === relative);
+            if (!existsInDrafts) {
+              draftsToAdd.push({
+                id: createLocalAttachmentId("wsfile"),
+                kind: "file",
+                name: relative,
+                path: relative,
+                mime: file.type || "",
+                size: file.size || 0,
+                status: "ready"
+              });
+            }
+            continue;
+          }
+        }
+
+        const localId = createLocalAttachmentId(isImg ? "img" : "file");
+        const displayName = inferAttachmentName(file);
+        const previewUrl =
+          isImg && typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
+            ? URL.createObjectURL(file)
+            : undefined;
+
+        pendingAttachmentFilesRef.current.set(localId, file);
+        draftsToAdd.push({
+          id: localId,
+          kind: isImg ? "image" : "file",
+          name: displayName,
+          mime: file.type || (isImg ? "image/png" : "application/octet-stream"),
+          size: file.size || 0,
+          previewUrl,
+          status: "uploading"
+        });
+        uploadTasks.push({ localId, file, isImage: isImg });
+      }
+
+      if (draftsToAdd.length > 0) {
+        addAttachmentsForKey(capturedDraftKey, draftsToAdd);
+      }
+
+      if (uploadTasks.length > 0) {
+        const maxConcurrency = 3;
+        let cursor = 0;
+        const workers = Array.from(
+          { length: Math.min(maxConcurrency, uploadTasks.length) },
+          async () => {
+            while (cursor < uploadTasks.length) {
+              const task = uploadTasks[cursor];
+              cursor += 1;
+              await uploadDraftFile(task.localId, task.file, task.isImage, capturedDraftKey);
+            }
+          }
+        );
+        await Promise.all(workers);
+      }
+    },
+    [activeWorkspace?.rootPath, addAttachmentsForKey, pushToast, uploadDraftFile]
+  );
+
+  /** 发送消息并触发 Agent Loop（按捕获会话键清空与回滚草稿，切会话互不串扰） */
   const sendMessage = useCallback(
-    async (rawContent: string): Promise<boolean> => {
-      const content = rawContent.trim();
-      if (!content) return false;
+    async (
+      rawContent: string,
+      options?: { restoreTextOnFailure?: boolean }
+    ): Promise<boolean> => {
+      const initialDraftKey = draftKeyForSession(activeSessionIdRef.current);
+      const restoreTextIfNeeded = (targetKey: string) => {
+        if (options?.restoreTextOnFailure) {
+          composerTextStore.setText(targetKey, rawContent);
+        }
+      };
+
+      const currentDrafts = [...(attachmentDraftsRef.current[initialDraftKey] ?? EMPTY_ATTACHMENTS)];
+      const trimmedContent = rawContent.trim();
+
+      if (currentDrafts.some((a) => a.status === "uploading")) {
+        pushToast("附件正在上传，请稍候再发送", "info");
+        restoreTextIfNeeded(initialDraftKey);
+        return false;
+      }
+      if (currentDrafts.some((a) => a.status === "failed")) {
+        pushToast("存在上传失败的附件，请先重试或移除", "error");
+        restoreTextIfNeeded(initialDraftKey);
+        return false;
+      }
+      if (!trimmedContent && currentDrafts.length === 0) {
+        restoreTextIfNeeded(initialDraftKey);
+        return false;
+      }
+
       if (hasActiveWorkflowRun(sessionWorkflows, activeSessionId)) {
         pushToast("当前会话存在活跃的多 Agent 闭环流水线，请先完成确认或中止后再发送普通对话", "error");
+        restoreTextIfNeeded(initialDraftKey);
         return false;
       }
 
       let targetSessionId = activeSessionId;
+      let effectiveDraftKey = initialDraftKey;
       if (!targetSessionId) {
         const created = await createSession(activeWorkspaceId ?? undefined, activeScene, activePermissionMode);
-        if (!created) return false;
+        if (!created) {
+          restoreTextIfNeeded(initialDraftKey);
+          return false;
+        }
         targetSessionId = created.id;
+        effectiveDraftKey = created.id;
+        moveDraftsForNewSession(initialDraftKey, created.id);
       }
 
+      const content = trimmedContent || DEFAULT_ATTACHMENT_PROMPT;
       const modelParsed = parseModelKey(selectedModelKey);
       const currentHarness = activeHarness;
       const effectiveModelId =
@@ -2060,11 +2855,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           : selectedHarnessModelId || undefined;
       const effectiveProviderId =
         currentHarness === "creaone-native" ? modelParsed?.providerId : undefined;
-      const currentFiles = [...attachedFiles];
+      const attachmentInputs = draftsToAttachmentInputs(currentDrafts);
+      if (currentDrafts.length > 0 && attachmentInputs.length === 0) {
+        pushToast("附件尚未上传完成，请重试或重新添加", "error");
+        restoreTextIfNeeded(effectiveDraftKey);
+        return false;
+      }
+      const legacyFilePaths = currentDrafts
+        .filter((a) => a.kind === "file" && Boolean(a.path))
+        .map((a) => a.path as string);
+      const optimisticAttachments: ChatAttachment[] = currentDrafts.map(
+        ({ status: _status, error: _error, ...meta }) => meta
+      );
       const skillObj = skills.find((s) => s.id === selectedSkillId && s.enabled);
       const skillIds = skillObj ? [skillObj.id] : undefined;
 
-      // 乐观展示用户消息
+      // 乐观展示用户消息（发送成功前保留 previewUrl，失败时完整回滚草稿与预览）
       const optimisticId = `user-opt-${Date.now()}`;
       setChatEntries((prev) => [
         ...prev,
@@ -2072,14 +2878,20 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           id: optimisticId,
           role: "user",
           content,
-          attachedFiles: currentFiles.length > 0 ? currentFiles : undefined,
+          attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
+          attachedFiles: legacyFilePaths.length > 0 ? legacyFilePaths : undefined,
           skillNames: skillObj ? [skillObj.name] : undefined,
           toolCalls: [],
           approvals: [],
           createdAt: new Date().toISOString()
         }
       ]);
-      setAttachedFiles([]);
+      commitAttachmentDrafts((prev) => {
+        if (!(effectiveDraftKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[effectiveDraftKey];
+        return next;
+      });
 
       try {
         const res = await apiClient.sendMessage(targetSessionId, {
@@ -2090,33 +2902,67 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           modelId: effectiveModelId,
           harnessId: currentHarness,
           skillIds,
-          attachedFiles: currentFiles.length > 0 ? currentFiles : undefined
+          attachments: attachmentInputs.length > 0 ? attachmentInputs : undefined
         });
-        setStreamingTurnId(res.turnId);
-        // 预先确保存在对应的助手响应卡片（避免首包到达前出现空白等待）
-        setChatEntries((prev) => {
-          if (prev.some((e) => e.turnId === res.turnId && e.role === "assistant")) return prev;
-          return [
-            ...prev,
-            {
-              id: `turn-${res.turnId}`,
-              role: "assistant",
-              turnId: res.turnId,
-              content: "",
-              modelId: effectiveModelId,
-              harnessId: currentHarness,
-              scene: activeScene,
-              toolCalls: [],
-              approvals: [],
-              isStreaming: true
+        composerTextStore.clear(effectiveDraftKey);
+        if (activeSessionIdRef.current === targetSessionId) {
+          setStreamingTurnId(res.turnId);
+          // 绑定 turnId 并切换为服务端附件 URL，随后释放草稿期本地 objectURL
+          setChatEntries((prev) => {
+            const updated = prev.map((e) => {
+              if (e.id !== optimisticId) return e;
+              const settledAttachments = e.attachments?.map((att) =>
+                att.kind === "image" && isServerAttachmentId(att.id)
+                  ? { ...att, previewUrl: undefined }
+                  : att
+              );
+              return {
+                ...e,
+                turnId: res.turnId,
+                ...(settledAttachments ? { attachments: settledAttachments } : {})
+              };
+            });
+            if (updated.some((e) => e.turnId === res.turnId && e.role === "assistant")) {
+              return updated;
             }
-          ];
-        });
+            return [
+              ...updated,
+              {
+                id: `turn-${res.turnId}`,
+                role: "assistant",
+                turnId: res.turnId,
+                content: "",
+                modelId: effectiveModelId,
+                harnessId: currentHarness,
+                scene: activeScene,
+                toolCalls: [],
+                approvals: [],
+                isStreaming: true
+              }
+            ];
+          });
+        }
+        for (const item of currentDrafts) {
+          pendingAttachmentFilesRef.current.delete(item.id);
+        }
+        revokeAttachmentPreviewUrls(currentDrafts);
         return true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "发送消息失败";
         pushToast(msg, "error");
         setChatEntries((prev) => prev.filter((e) => e.id !== optimisticId));
+        // 回滚该捕获会话键的文本与附件草稿（未提前 revoke）
+        restoreTextIfNeeded(effectiveDraftKey);
+        if (currentDrafts.length > 0) {
+          commitAttachmentDrafts((prev) => {
+            const existing = prev[effectiveDraftKey] ?? EMPTY_ATTACHMENTS;
+            const restored = [...currentDrafts, ...existing.filter((e) => !currentDrafts.some((d) => d.id === e.id))];
+            return {
+              ...prev,
+              [effectiveDraftKey]: restored.slice(0, MAX_ATTACHMENTS_PER_MESSAGE)
+            };
+          });
+        }
         return false;
       }
     },
@@ -2126,8 +2972,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       activeWorkspaceId,
       activeScene,
       activePermissionMode,
-      attachedFiles,
+      commitAttachmentDrafts,
       createSession,
+      moveDraftsForNewSession,
       pushToast,
       selectedHarnessModelId,
       selectedModelKey,
@@ -2155,38 +3002,44 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [activeSessionId, pushToast]);
 
-  /** 处理 L2/L3 风险审批 */
+  /** 处理 L2/L3 风险审批（含 40401 失效自动收敛） */
   const resolveApproval = useCallback(
     async (approvalId: string, decision: ApprovalDecision, reason?: string) => {
-      setChatEntries((prev) =>
-        prev.map((e) => ({
-          ...e,
-          approvals: e.approvals.map((a) =>
-            a.approvalId === approvalId ? { ...a, submitting: true } : a
-          )
-        }))
-      );
+      setResolvingApprovalIds((prev) => ({ ...prev, [approvalId]: true }));
+      setChatEntries((prev) => settleChatEntryApprovalSubmitting(prev, approvalId, true));
       try {
         await apiClient.resolveApproval(approvalId, { decision, reason });
+        setPendingApprovals((prev) => removePendingApproval(prev, approvalId));
         setChatEntries((prev) =>
-          prev.map((e) => ({
-            ...e,
-            approvals: e.approvals.map((a) =>
-              a.approvalId === approvalId ? { ...a, status: decision, submitting: false } : a
-            )
-          }))
+          reconcileChatEntryApprovalStatus(prev, approvalId, {
+            status: decision,
+            submitting: false,
+            expired: false
+          })
         );
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "提交审批结果失败";
-        pushToast(msg, "error");
-        setChatEntries((prev) =>
-          prev.map((e) => ({
-            ...e,
-            approvals: e.approvals.map((a) =>
-              a.approvalId === approvalId ? { ...a, submitting: false } : a
-            )
-          }))
-        );
+        if (isApprovalExpiredOrNotFoundError(err)) {
+          setPendingApprovals((prev) => removePendingApproval(prev, approvalId));
+          setChatEntries((prev) =>
+            reconcileChatEntryApprovalStatus(prev, approvalId, {
+              status: "reject",
+              submitting: false,
+              expired: true
+            })
+          );
+          pushToast("该审批已超时或已结束，已自动更新状态", "info");
+        } else {
+          const msg = err instanceof Error ? err.message : "提交审批结果失败";
+          pushToast(msg, "error");
+          setChatEntries((prev) => settleChatEntryApprovalSubmitting(prev, approvalId, false));
+        }
+      } finally {
+        setResolvingApprovalIds((prev) => {
+          if (!prev[approvalId]) return prev;
+          const next = { ...prev };
+          delete next[approvalId];
+          return next;
+        });
       }
     },
     [pushToast]
@@ -2680,13 +3533,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeSessionId, harnessModelsMap, harnesses, pushToast, selectedModelKey, streamingTurnId]
   );
 
-  /** 刷新编排预设、全局配置与引擎最新探测状态 */
+  /** 刷新编排预设、全局配置、可视化图集合与引擎最新探测状态 */
   const refreshOrchestrationConfig = useCallback(async () => {
     try {
-      const [presets, profile, harnessList] = await Promise.all([
+      const [presets, profile, harnessList, graphsState] = await Promise.all([
         apiClient.listOrchestrationPresets().catch(() => null),
         apiClient.getOrchestrationProfile().catch(() => null),
-        apiClient.listHarnesses().catch(() => null)
+        apiClient.listHarnesses().catch(() => null),
+        apiClient.listWorkflowGraphs().catch(() => null)
       ]);
       if (presets && presets.length > 0) {
         setOrchestrationPresets(presets);
@@ -2697,24 +3551,195 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (harnessList && harnessList.length > 0) {
         setHarnesses(harnessList);
       }
+      if (graphsState && graphsState.graphs.length > 0) {
+        setWorkflowGraphsState(graphsState);
+      }
     } catch {
       // 刷新失败时保留现有缓存配置
     }
   }, []);
 
-  /** 更新并持久化全局多 Agent 编排配置 */
+  /** 更新并持久化全局多 Agent 编排配置（同步刷新激活图文档） */
   const updateOrchestrationProfile = useCallback(
     async (patch: OrchestrationProfilePatch): Promise<OrchestrationProfile | null> => {
       try {
         const updated = await apiClient.patchOrchestrationProfile(patch);
         const normalized = normalizeOrchestrationProfile(updated);
         setOrchestrationProfile(normalized);
+        const syncedGraphs = await apiClient.listWorkflowGraphs().catch(() => null);
+        if (syncedGraphs && syncedGraphs.graphs.length > 0) {
+          setWorkflowGraphsState(syncedGraphs);
+        }
         pushToast("多 Agent 编排规则已保存");
         return normalized;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "保存多 Agent 编排规则失败";
         pushToast(msg, "error");
         return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 打开沉浸式编排指挥台并按需定位设计态/运行态、选中节点与流水线运行记录 */
+  const openOrchestratorStudio = useCallback(
+    (mode?: "design" | "runtime", nodeId?: string | null, runId?: string | null) => {
+      setMainView("studio");
+      if (mode) {
+        setStudioMode(mode);
+      } else if (hasActiveWorkflowRun(sessionWorkflows, activeSessionId)) {
+        setStudioMode("runtime");
+      }
+      if (nodeId !== undefined) {
+        setStudioSelectedNodeId(nodeId);
+      }
+      if (runId !== undefined) {
+        setStudioSelectedRunId(runId);
+      }
+    },
+    [activeSessionId, sessionWorkflows]
+  );
+
+  /** 关闭编排指挥台并返回对话工作台 */
+  const closeOrchestratorStudio = useCallback(() => {
+    setMainView("chat");
+  }, []);
+
+  /** 拉取最新可视化编排图列表与激活图 ID */
+  const refreshWorkflowGraphs = useCallback(async (): Promise<WorkflowGraphsState | null> => {
+    try {
+      const next = await apiClient.listWorkflowGraphs();
+      setWorkflowGraphsState(next);
+      return next;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "获取编排拓扑图列表失败";
+      pushToast(msg, "error");
+      return null;
+    }
+  }, [pushToast]);
+
+  /** 基于现有图或草稿创建新自定义编排图副本 */
+  const createWorkflowGraph = useCallback(
+    async (input: CreateWorkflowGraphInput): Promise<WorkflowGraphRecord | null> => {
+      try {
+        const created = await apiClient.createWorkflowGraph(input);
+        const nextList = await apiClient.listWorkflowGraphs().catch(() => null);
+        if (nextList && nextList.graphs.length > 0) {
+          setWorkflowGraphsState(nextList);
+        } else {
+          setWorkflowGraphsState((prev) => ({
+            activeGraphId: input.activate === false ? prev.activeGraphId : created.id,
+            graphs: [...prev.graphs.filter((g) => g.id !== created.id), created]
+          }));
+        }
+        pushToast(`已创建自定义编排图「${created.name}」`);
+        return created;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "创建自定义编排图失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 更新编排图拓扑或节点属性（激活图自动双向同步编排配置） */
+  const updateWorkflowGraph = useCallback(
+    async (
+      graphId: string,
+      input: UpdateWorkflowGraphInput
+    ): Promise<WorkflowGraphRecord | null> => {
+      try {
+        const updated = await apiClient.updateWorkflowGraph(graphId, input);
+        setWorkflowGraphsState((prev) => ({
+          activeGraphId: input.activate ? updated.id : prev.activeGraphId,
+          graphs: prev.graphs.map((g) => (g.id === updated.id ? updated : g))
+        }));
+        const latestProfile = await apiClient.getOrchestrationProfile().catch(() => null);
+        if (latestProfile) {
+          setOrchestrationProfile(normalizeOrchestrationProfile(latestProfile));
+        }
+        pushToast(`已保存编排图「${updated.name}」并同步全局规则`);
+        return updated;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "保存编排图失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 激活指定编排图并同步全局 4 角色与门禁配置 */
+  const activateWorkflowGraph = useCallback(
+    async (graphId: string): Promise<ActivateWorkflowGraphResult | null> => {
+      try {
+        const res = await apiClient.activateWorkflowGraph(graphId);
+        setWorkflowGraphsState((prev) => ({
+          activeGraphId: res.activeGraphId,
+          graphs: prev.graphs.map((g) => (g.id === res.graph.id ? res.graph : g))
+        }));
+        setOrchestrationProfile(normalizeOrchestrationProfile(res.profile));
+        pushToast(`已激活编排拓扑「${res.graph.name}」`);
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "激活编排图失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 将内置编排图重置为标准 7 节点 10 边默认拓扑 */
+  const resetWorkflowGraph = useCallback(
+    async (graphId: string): Promise<WorkflowGraphRecord | null> => {
+      try {
+        const resetGraph = await apiClient.resetWorkflowGraph(graphId);
+        setWorkflowGraphsState((prev) => ({
+          ...prev,
+          graphs: prev.graphs.map((g) => (g.id === resetGraph.id ? resetGraph : g))
+        }));
+        const latestProfile = await apiClient.getOrchestrationProfile().catch(() => null);
+        if (latestProfile) {
+          setOrchestrationProfile(normalizeOrchestrationProfile(latestProfile));
+        }
+        pushToast(`已将「${resetGraph.name}」恢复为默认标准拓扑`);
+        return resetGraph;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "恢复默认拓扑失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 删除自定义编排图副本 */
+  const deleteWorkflowGraph = useCallback(
+    async (graphId: string): Promise<boolean> => {
+      try {
+        const res = await apiClient.deleteWorkflowGraph(graphId);
+        setWorkflowGraphsState((prev) => ({
+          activeGraphId: res.activeGraphId,
+          graphs: prev.graphs.filter((g) => g.id !== res.id)
+        }));
+        const [graphsList, latestProfile] = await Promise.all([
+          apiClient.listWorkflowGraphs().catch(() => null),
+          apiClient.getOrchestrationProfile().catch(() => null)
+        ]);
+        if (graphsList && graphsList.graphs.length > 0) {
+          setWorkflowGraphsState(graphsList);
+        }
+        if (latestProfile) {
+          setOrchestrationProfile(normalizeOrchestrationProfile(latestProfile));
+        }
+        pushToast("已删除自定义编排图");
+        return res.deleted;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "删除编排图失败";
+        pushToast(msg, "error");
+        return false;
       }
     },
     [pushToast]
@@ -2978,32 +4003,68 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
-  /** 实时拉取可用模型 ID 列表（同时透传并缓存发现返回的 contextWindow） */
+  /** 设置或清除单模型/供应商默认上下文窗口覆盖（tokens = 0 恢复自动） */
+  const setModelContextWindowOverride = useCallback(
+    async (
+      providerId: string,
+      modelId: string,
+      tokens: number
+    ): Promise<ModelContextWindowItem | null> => {
+      try {
+        const raw = await apiClient.setModelContextWindow({ providerId, modelId, tokens });
+        const item =
+          raw && typeof raw === "object" && "item" in raw
+            ? ((raw as unknown as { item: ModelContextWindowItem }).item)
+            : raw;
+        if (item && typeof item.providerId === "string" && typeof item.modelId === "string") {
+          setModelContextWindows((prev) => ({
+            ...prev,
+            [buildModelKey(item.providerId, item.modelId)]: item
+          }));
+          setModelContextWindowsLoaded(true);
+        }
+        if (tokens === 0 || modelId === "*") {
+          await refreshModelContextWindows();
+        }
+        pushToast(tokens > 0 ? "已保存上下文窗口覆盖配置" : "已恢复自动解析上下文窗口");
+        return item ?? null;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "更新上下文窗口配置失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast, refreshModelContextWindows]
+  );
+
+  /** 实时拉取可用模型 ID 列表（写入 v2 带 TTL 发现缓存并同步服务端权威窗口清单） */
   const discoverModels = useCallback(
     async (input: DiscoverModelsInput): Promise<DiscoverModelsResult | null> => {
       try {
         const res = await apiClient.discoverModels(input);
-        const updates: Record<string, number> = {};
+        const now = Date.now();
+        const updates: Record<string, DiscoveredContextCacheEntryV2> = {};
         for (const item of res.models) {
           if (typeof item.contextWindow === "number" && Number.isFinite(item.contextWindow) && item.contextWindow > 0) {
-            const rounded = Math.round(item.contextWindow);
-            updates[item.id] = rounded;
+            const entry: DiscoveredContextCacheEntryV2 = {
+              tokens: Math.round(item.contextWindow),
+              at: now,
+              baseUrl: input.baseUrl
+            };
+            updates[item.id] = entry;
             if (input.providerId) {
-              updates[buildModelKey(input.providerId, item.id)] = rounded;
+              updates[buildModelKey(input.providerId, item.id)] = entry;
             }
           }
         }
         if (Object.keys(updates).length > 0) {
-          setDiscoveredContextWindows((prev) => {
+          setDiscoveredContextCacheV2((prev) => {
             const next = { ...prev, ...updates };
-            try {
-              localStorage.setItem(DISCOVERED_CTX_STORAGE_KEY, JSON.stringify(next));
-            } catch {
-              // 忽略存储配额错误
-            }
+            saveDiscoveredContextCacheV2(next);
             return next;
           });
         }
+        void refreshModelContextWindows();
         if (res.models.length === 0) {
           pushToast("未从该接口获取到可用模型 ID", "info");
         } else {
@@ -3016,7 +4077,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return null;
       }
     },
-    [pushToast]
+    [pushToast, refreshModelContextWindows]
   );
 
   /** 探测本机 Magpie 网关状态与可用路由清单 */
@@ -3025,6 +4086,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const status = await apiClient.getMagpieStatus();
         setMagpieStatus(status);
+        void refreshModelContextWindows();
         if (!silent) {
           if (status.online) {
             pushToast(`Magpie 在线：发现 ${status.models.length} 个模型/路由组`);
@@ -3039,7 +4101,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return null;
       }
     },
-    [pushToast]
+    [pushToast, refreshModelContextWindows]
   );
 
   /** 一键同步 Magpie 选中的模型或路由组到 CreaOne */
@@ -3059,7 +4121,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
     },
-    [activeWorkspaceId, loadGlobalConfigs, pushToast, selectedModelKey]
+    [activeWorkspaceId, loadGlobalConfigs, pushToast, selectedModelKey, setSelectedModelKey]
   );
 
   /** 新增或更新 MCP 服务 */
@@ -3677,12 +4739,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const value: WorkbenchContextValue = {
     theme,
     osStyle,
+    mainView,
+    studioMode,
+    studioSelectedNodeId,
+    studioSelectedRunId,
     rightCollapsed,
     rightTab,
     settingsOpen,
     settingsTab,
     toggleTheme,
     toggleOsStyle,
+    setMainView,
+    setStudioMode,
+    setStudioSelectedNodeId,
+    setStudioSelectedRunId,
+    openOrchestratorStudio,
+    closeOrchestratorStudio,
     toggleRightPanel,
     setRightTab,
     openSettings,
@@ -3728,13 +4800,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     sessionStats,
     compactingSession,
     compactCurrentSession,
-    attachedFiles,
-    addAttachedFiles,
-    removeAttachedFile,
+    attachments,
+    addAttachments,
+    updateAttachment,
+    removeAttachment,
+    retryAttachment,
+    enqueueAttachmentFiles,
+    clearAllDrafts,
     selectedSkillId,
     setSelectedSkillId,
     sendMessage,
     abortGeneration,
+    pendingApprovals,
+    resolvingApprovalIds,
     resolveApproval,
 
     cacheDirty,
@@ -3780,10 +4858,17 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     orchestrationPresets,
     orchestrationProfile,
+    workflowGraphsState,
     sessionWorkflows: scopedSessionWorkflows,
     hasActiveWorkflow: hasActiveWorkflowRun(scopedSessionWorkflows),
     refreshOrchestrationConfig,
     updateOrchestrationProfile,
+    refreshWorkflowGraphs,
+    createWorkflowGraph,
+    updateWorkflowGraph,
+    activateWorkflowGraph,
+    resetWorkflowGraph,
+    deleteWorkflowGraph,
     preflightOrchestration,
     startWorkflow,
     approveWorkflow,
@@ -3792,6 +4877,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     models,
     discoveredContextWindows,
+    modelContextWindows,
+    modelContextWindowsLoaded,
+    currentModelContextResolution,
+    refreshModelContextWindows,
+    setModelContextWindowOverride,
     selectedModelKey,
     setSelectedModelKey,
     upsertModel,

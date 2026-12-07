@@ -4,17 +4,23 @@ import { relative } from 'node:path';
 import { z } from 'zod';
 import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { agentTaskModeSchema, NATIVE_HARNESS } from '../shared/contract.ts';
-import type { AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeTaskResult, Publish, Session } from '../shared/contract.ts';
+import type {
+  AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeTaskResult, Publish, Session, WorkflowTraceEntry,
+} from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
+import { redactSensitiveText } from '../shared/redaction.ts';
 import { publicAgentTask } from '../storage/db.ts';
 import type { Store, StoredAgentTask } from '../storage/db.ts';
-import { detectGitRepo } from '../storage/git-checkpoints.ts';
+import { captureTree, changedFiles, detectGitRepo } from '../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { GitWorktrees } from '../storage/git-worktrees.ts';
 import { assessShellCommand } from '../tools/shell-tool.ts';
 import { resolveHarnessExecutable } from './harnesses/registry.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
+import { object, string } from './harnesses/types.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks } from './harnesses/types.ts';
+import type { IslandBridge } from './island-bridge.ts';
+import { workerToolCallId } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
 
 export interface OrchestratorContext {
@@ -23,6 +29,7 @@ export interface OrchestratorContext {
   masterHarness: HarnessId;
   depth: number;
   signal?: AbortSignal;
+  captureWorkspaceDiff?: boolean;
 }
 
 const idSchema = z.string().min(1).max(128);
@@ -52,6 +59,7 @@ type Work = {
   session: Session;
   cwd: string;
   repo: string | null;
+  captureWorkspaceDiff?: boolean;
   executablePath?: string;
   controller: AbortController;
   done: PromiseWithResolvers<void>;
@@ -62,11 +70,122 @@ interface Options {
   registry: HarnessRegistry;
   checkpoints: GitCheckpoints;
   gate: PermissionGate;
+  island?: IslandBridge;
   publish: Publish;
   home: string;
   isMasterActive(context: OrchestratorContext): boolean;
   onTaskRunning?(task: AgentTaskRecord): void;
+  onTaskTrace?(task: AgentTaskRecord, trace: WorkflowTraceEntry, output?: string): void;
   withRepoLock<T>(sessionId: string, repo: string, callback: () => Promise<T>): Promise<T>;
+}
+
+type RunningTrace = { entry: WorkflowTraceEntry; tick: number };
+type TraceStatus = Exclude<WorkflowTraceEntry['status'], 'running'>;
+type EmitTaskTrace = (trace: WorkflowTraceEntry, output?: string) => void;
+
+export function summarizeToolAction(toolName: string, args: unknown, includeArguments = true): string {
+  const name = toolName.replace(/([a-z])([A-Z])/gu, '$1_$2').toLowerCase();
+  const input = object(args);
+  const raw = object(input.rawInput ?? input.input ?? input.arguments);
+  const field = (...keys: string[]) => keys.map(key => string(input[key]) || string(raw[key])).find(Boolean) ?? '';
+  const summarize = (label: string, value = '') =>
+    (label + (value ? ' ' + redactSensitiveText(value).replace(/[\s\p{Cc}]+/gu, ' ').trim() : '')).slice(0, 100);
+  const file = () => {
+    const path = field('file_path', 'filePath', 'filepath', 'path', 'notebook_path', 'relativePath', 'Path', 'TargetFile', 'AbsolutePath') ||
+      (Array.isArray(input.changes) ? string(object(input.changes[0]).path) : '') ||
+      /^\*\*\* (?:Add|Update|Delete) File: ([^\r\n]+)/mu.exec(field('patch', 'patchText', 'input'))?.[1] || '';
+    if (/[\r\n\0]/u.test(path)) return '';
+    if (/(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.creaone|\.ssh|\.aws|\.kube|\.gnupg)(?:[\\/]|$)/iu.test(path)) return '[已隐藏]';
+    return path.split(/[\\/]/u).filter(Boolean).at(-1) ?? '';
+  };
+  if (/^(?:read|read_file|view_file)$/u.test(name)) return summarize('读取', file() || '文件');
+  if (/^(?:write|write_file|edit|edit_file|multi_edit|notebook_edit|patch_file|apply_patch|delete_file|move_file)$/u.test(name)) {
+    return summarize('修改', file() || '文件');
+  }
+  if (/^(?:bash|power_shell|powershell|shell|run_shell|run_command|command_execution)$/u.test(name)) {
+    const command = field('command', 'cmd', 'CommandLine', 'commandLine');
+    const executable = /^(?:node|npm|pnpm|yarn|git|python3?|pytest|rg|tsc|ruff|mypy|pwsh|powershell|cmd|tsx|ts-node)(?=\s|$)/iu.exec(command.trim())?.[0];
+    const hasInlineContent = /[\r\n]|\s(?:-[eprc]\b|--(?:eval|print|require|import|password|token)\b)|^(?:echo|printf|write-output)\b/iu.test(command);
+    return summarize('运行', (includeArguments && !hasInlineContent ? command : executable) || '终端命令');
+  }
+  if (/^(?:search_files|search_text|grep|glob|ripgrep|web_search)$/u.test(name)) {
+    return summarize('搜索', (includeArguments ? field('query', 'pattern', 'searchTerm', 'searchQuery', 'Query', 'Pattern') : '') || '内容');
+  }
+  if (/^(?:list_dir|list_directory|ls)$/u.test(name)) return summarize('列出', file() || '目录');
+  return '调用工具';
+}
+
+function toolResultSummary(detail: string | undefined, ok: boolean, summary?: string) {
+  const text = summary?.trim();
+  if (text && !/^(?:(?:工具(?:执行|调用)|操作)?(?:完成|成功|失败|未完成|执行失败|已中止)|命令执行失败或超时)[。！!]?$/u.test(text)) {
+    return redactSensitiveText(text).slice(0, 300);
+  }
+  return detail ? detail + (ok ? ' · 完成' : ' · 失败') : (ok ? '工具执行完成' : '工具执行失败');
+}
+
+function recordTaskTrace(emit: EmitTaskTrace) {
+  const begin = (lane: WorkflowTraceEntry['lane'], title: string, elapsed = 0, id: string = randomUUID()): RunningTrace => ({
+    entry: { id, lane, title, status: 'running', startedAt: new Date(Date.now() - elapsed).toISOString(), durationMs: 0 },
+    tick: performance.now() - elapsed,
+  });
+  const publish = ({ entry, tick }: RunningTrace, status: WorkflowTraceEntry['status'], payload?: string, output?: string,
+    durationMs = Math.round(performance.now() - tick)) => {
+    emit({ ...entry, status, payload, durationMs,
+      ...(status !== 'running' && { finishedAt: now() }) }, output);
+  };
+  const input = begin('input', '准备任务输入与工作目录');
+  publish(input, 'running');
+  let inputFinished = false;
+  let model: RunningTrace | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let lastModelUpdate = -Infinity;
+  let output = '';
+  const tools = new Map<string, RunningTrace>();
+  const toolTitle = (name: string) => /^[\p{L}\p{N}_.:-]{1,100}$/u.test(name) ? name : '工具调用';
+  const finishInput = (status: TraceStatus, payload: string) => {
+    if (inputFinished) return;
+    inputFinished = true;
+    publish(input, status, payload);
+  };
+  const flushModel = () => {
+    timer = undefined;
+    lastModelUpdate = performance.now();
+    if (model) publish(model, 'running', output.slice(-1000), output);
+  };
+  return {
+    finishInput,
+    text(text: string) {
+      if (!text) return;
+      output = text.slice(-16_000);
+      model ??= begin('model', '模型流式输出');
+      if (timer) return;
+      const wait = 500 - (performance.now() - lastModelUpdate);
+      if (wait <= 0) flushModel();
+      else timer = setTimeout(flushModel, wait);
+    },
+    toolCall(callId: string, toolName: string, detail?: string) {
+      const title = toolTitle(toolName);
+      const trace = tools.get(callId) ?? begin('tool', title, 0, callId);
+      trace.entry.title = title;
+      trace.entry.payload = detail;
+      tools.set(callId, trace);
+      publish(trace, 'running', detail);
+    },
+    toolResult(callId: string, toolName: string, ok: boolean, durationMs: number, summary?: string) {
+      const elapsed = Number.isFinite(durationMs) && durationMs > 0 ? Math.round(Math.min(durationMs, Date.now())) : undefined;
+      const trace = tools.get(callId) ?? begin('tool', toolTitle(toolName), elapsed, callId);
+      tools.delete(callId);
+      publish(trace, ok ? 'ok' : 'error', toolResultSummary(trace.entry.payload, ok, summary), undefined, elapsed);
+    },
+    finish(status: TraceStatus) {
+      clearTimeout(timer);
+      finishInput('error', '工作目录准备中断');
+      if (model) publish(model, status, output.slice(-1000), output);
+      for (const trace of tools.values()) {
+        publish(trace, 'error', trace.entry.payload ? trace.entry.payload + ' · 未返回结果' : '工具未返回结果');
+      }
+    },
+  };
 }
 
 export class OrchestratorEngine {
@@ -127,6 +246,7 @@ export class OrchestratorEngine {
       return record;
     });
     this.active.set(task.id, { task, session, cwd, repo, adapter, executablePath: executablePath ?? undefined,
+      captureWorkspaceDiff: ctx.captureWorkspaceDiff,
       releaseAdapter: adapter.kind === 'acp' ? this.options.registry.retain(adapter) : undefined,
       controller: new AbortController(), done: Promise.withResolvers<void>() });
     this.options.publish('task_dispatched', this.turnEvent(task));
@@ -163,6 +283,8 @@ export class OrchestratorEngine {
       return record;
     });
     const { sessionId, parentTurnId: turnId, id: taskId, workerHarness, role, worktreeBranch, files } = work.task;
+    this.options.island?.finishTask(taskId, work.task.status === 'completed' ? 'completed'
+      : work.task.status === 'cancelled' ? 'cancelled' : 'failed');
     if (worktreeBranch && files.length && work.task.status === 'completed') {
       this.options.publish('worktree_ready', { sessionId, turnId, taskId, workerHarness, role, worktreeBranch, filesCount: files.length,
         additions: files.reduce((sum, file) => sum + file.additions, 0),
@@ -174,52 +296,108 @@ export class OrchestratorEngine {
   private async run(work: Work) {
     const { signal } = work.controller;
     const { id, sessionId, parentTurnId: turnId, workerHarness, role, mode, modelId } = work.task;
+    const island = this.options.island;
+    const tools = new Map<string, { toolName: string; detail: string; islandSummary: string }>();
     let text = '', progress = '', lastProgress = 0;
-    const report = (message: string, toolName?: string, immediate = false) => {
-      if (signal.aborted || (!immediate && Date.now() - lastProgress < 300)) return;
+    const report = (message: string, islandSummary: string, toolName?: string) => {
+      if (signal.aborted) return;
+      island?.updateTaskSummary(id, islandSummary);
+      if (!toolName && Date.now() - lastProgress < 300) return;
       lastProgress = Date.now();
       this.options.publish('task_progress', { sessionId, turnId, taskId: id, workerHarness, role,
         status: 'running', message: message.slice(-500), ...(toolName && { toolName }) });
     };
-    report('Worker 开始执行', undefined, true);
+    const onTrace = this.options.onTaskTrace;
+    let trace: ReturnType<typeof recordTaskTrace> | undefined;
+    const recordToolAction = (callId: string, toolName: string, args: unknown) => {
+      const detail = summarizeToolAction(toolName, args);
+      const islandSummary = summarizeToolAction(toolName, args, false);
+      const previous = tools.get(callId);
+      if (previous?.toolName === toolName && previous.detail === detail && previous.islandSummary === islandSummary) return;
+      tools.set(callId, { toolName, detail, islandSummary });
+      report(detail, islandSummary, toolName);
+      trace?.toolCall(workerToolCallId(id, callId), toolName, detail);
+    };
+    let traceFinished = false;
+    const finishTrace = (status: TraceStatus) => {
+      if (traceFinished) return;
+      traceFinished = true;
+      trace?.finish(status);
+    };
     try {
+      const preset = workerHarness.startsWith('acp-') ? this.store.customAcpHarnesses()[workerHarness]?.presetId : undefined;
+      island?.upsertTask(id, workerHarness, role, work.cwd, preset);
+      report('Worker 开始执行', '正在准备任务');
+      if (onTrace) trace = recordTaskTrace((entry, output) => onTrace(publicAgentTask(work.task), entry, output));
       const isolated = work.repo && await this.worktrees.createWorktree(work.repo, sessionId, id);
-      if (isolated) work.task = this.store.updateAgentTask(id, isolated);
+      if (isolated) {
+        work.task = this.store.updateAgentTask(id, isolated);
+        island?.upsertTask(id, workerHarness, role, isolated.worktreePath, preset);
+      }
       signal.throwIfAborted();
       const cwd = isolated && work.repo
         ? workspacePath(isolated.worktreePath, relative(work.repo, work.cwd) || '.', true) : work.cwd;
       if (isolated) mkdirSync(cwd, { recursive: true });
+      const repo = !isolated && work.captureWorkspaceDiff && mode === 'workspace_write' && work.session.workspaceKind === 'coding'
+        ? detectGitRepo(cwd) : null;
+      const before = repo && await captureTree(repo, cwd, { fromCurrentIndex: true }).catch(() => null);
+      signal.throwIfAborted();
       this.options.onTaskRunning?.(publicAgentTask(work.task));
+      trace?.finishInput('ok', isolated ? '已挂载隔离工作树' : '已准备工作目录');
       const callbacks: HarnessTurnCallbacks = {
         bind: () => {},
-        approve: (tool, toolSignal) => this.approve(work, cwd, tool,
-          toolSignal ? AbortSignal.any([signal, toolSignal]) : signal),
+        approve: (tool, toolSignal) => {
+          if (!signal.aborted && !toolSignal?.aborted && !tools.has(tool.callId)) {
+            recordToolAction(tool.callId, tool.toolName, tool.toolName === 'run_shell' ? { command: tool.commandOrPath }
+              : { path: tool.blockedPath || tool.writePaths?.[0] || tool.commandOrPath });
+          }
+          return this.approve(work, cwd, tool, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal);
+        },
         emit: (type, data) => {
+          if (signal.aborted) return;
           if (type === 'text_delta' && 'delta' in data) {
             text = (text + data.delta).slice(-24_000);
             progress = (progress + data.delta).slice(-500);
-            report(progress);
-          } else if (type === 'tool_call' && 'toolName' in data && typeof data.toolName === 'string') {
-            report('正在调用工具：' + data.toolName, data.toolName);
+            report(progress, '正在生成任务回复');
+            trace?.text(text);
+          } else if ('toolName' in data && typeof data.toolName === 'string' && 'callId' in data && typeof data.callId === 'string') {
+            if (type === 'tool_call') {
+              recordToolAction(data.callId, data.toolName, 'args' in data ? data.args : undefined);
+            } else if (type === 'tool_result' && 'ok' in data && typeof data.ok === 'boolean') {
+              const elapsed = 'durationMs' in data && typeof data.durationMs === 'number' ? data.durationMs : 0;
+              const summary = 'summary' in data && typeof data.summary === 'string' ? data.summary : undefined;
+              const action = tools.get(data.callId);
+              tools.delete(data.callId);
+              report(toolResultSummary(action?.detail, data.ok, summary),
+                toolResultSummary(action?.islandSummary, data.ok), data.toolName);
+              trace?.toolResult(workerToolCallId(id, data.callId), data.toolName, data.ok, elapsed, summary);
+            }
           }
         },
       };
       await work.adapter.run({
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
-        worker: { mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
+        worker: { taskId: id, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath) },
         modelId: modelId || undefined, executablePath: work.executablePath,
         systemAppend: '你是独立 Worker，角色为「' + role + '」。仅执行本任务，完成后汇报结果。' +
-          (mode === 'read_only' ? '全程只读。' : '在分配的工作目录内工作。'),
+          (mode === 'read_only'
+            ? '全程只读。严格遵守工具安全规则：1) 优先直接使用 read_file 阅读文件；2) 如需运行终端检索命令，每次只能执行单条简单工作区内只读命令（如 rg、git ls-files、git status、Get-ChildItem，最多配合单层 | Select-Object/head），严禁在同一条命令中使用 ;、&&、||、>、<、$() 或反引号拼接多条命令，否则会被安全策略拦截并中止本轮；3) 如个别工具被拒，请改用允许的只读工具继续完成分析并务必输出完整回复。'
+            : '严格使用相对路径操作分配工作目录内的文件，禁止直接按主仓库绝对路径读取或修改。' +
+              '执行终端命令时仅运行单条简单命令（如 npm test 或 git status），禁止在同一条命令中使用 ;、&&、|| 拼接多条命令。'),
       }, callbacks);
       signal.throwIfAborted();
-      const files = isolated ? await this.worktrees.diffWorktree(isolated.worktreePath, isolated.baseTree) : [];
+      finishTrace('ok');
+      const files = isolated ? await this.worktrees.diffWorktree(isolated.worktreePath, isolated.baseTree) : repo && before
+        ? await captureTree(repo, cwd, { fromCurrentIndex: true }).then(after =>
+          changedFiles(repo, before, after, '二进制文件内容未预览')).catch(() => []) : [];
       signal.throwIfAborted();
       if (isolated && !files.length) await this.remove(work.task, work.repo);
       signal.throwIfAborted();
       this.complete(work, { status: 'completed', summary: text.trim() || null, errorMessage: null, files,
         ...(!files.length && clearedWorktree) });
     } catch (error) {
+      finishTrace('error');
       let cleanupError: unknown;
       try { await this.remove(work.task, work.repo); } catch (failure) { cleanupError = failure; }
       this.complete(work, { status: signal.aborted ? 'cancelled' : 'failed', summary: text.trim() || null,
@@ -254,10 +432,11 @@ export class OrchestratorEngine {
     const riskLevel = assessment?.riskLevel ?? tool.riskLevel;
     const confirm = tool.guardrail === 'force_confirm' || assessment?.guardrail === 'force_confirm';
     if (mode === 'read_only' && (riskLevel !== 'L1' || tool.writePaths?.length || confirm)) return false;
-    if (worktreeRoot && !outside && !confirm && riskLevel !== 'L3') return true;
-    return this.options.gate.wait({ ...tool, sessionId, turnId, workspaceId: work.session.workspaceId,
-      permissionMode: this.store.session(sessionId).permissionMode, riskLevel, outsideWorkspace: outside,
-      ...(confirm || (worktreeRoot && (outside || riskLevel === 'L3')) ? {
+    const permissionMode = this.store.session(sessionId).permissionMode;
+    if (worktreeRoot && !outside && !confirm && (riskLevel !== 'L3' || permissionMode === 'full')) return true;
+    return this.options.gate.wait({ ...tool, sessionId, turnId, taskId: work.task.id, workspaceId: work.session.workspaceId,
+      permissionMode, riskLevel, outsideWorkspace: outside,
+      ...(confirm || (worktreeRoot && outside) ? {
         guardrail: 'force_confirm', guardrailReason: assessment?.guardrailReason ?? tool.guardrailReason, allowSession: false,
       } : {}) }, signal);
   }

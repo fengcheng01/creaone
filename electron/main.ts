@@ -1,10 +1,13 @@
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, shell, Tray } from 'electron';
 import type { IpcMainInvokeEvent } from 'electron';
 import { startRuntime } from '../src/runtime/server.ts';
 import type { Runtime } from '../src/runtime/server.ts';
 import { isHttpUrl } from '../src/shared/contract.ts';
+import { redactSensitiveText } from '../src/shared/redaction.ts';
 import { createBrowserHost } from './browser-host.ts';
 import { createKeychain } from './keychain.ts';
 
@@ -15,6 +18,61 @@ let browser: ReturnType<typeof createBrowserHost> | undefined;
 let quitting = false;
 let stopped = false;
 let rendererUrl: URL;
+const crashCodes = new Set(['EPIPE', 'ECONNRESET', 'ETIMEDOUT', 'ERR_STREAM_DESTROYED',
+  'ERR_STREAM_PREMATURE_CLOSE', 'ERR_STREAM_WRITE_AFTER_END', 'ERR_IPC_CHANNEL_CLOSED']);
+
+function writeCrashLog(event: string, detail: object) {
+  try {
+    const directory = join(app.getPath('userData'), 'logs');
+    mkdirSync(directory, { recursive: true });
+    appendFileSync(join(directory, 'main-crash.log'),
+      JSON.stringify({ timestamp: new Date().toISOString(), event, ...detail }) + '\n');
+  } catch {
+    // 日志路径不可写时，仍让主进程继续处理事件。
+  }
+}
+
+function logMainError(event: 'uncaughtException' | 'unhandledRejection' | 'bootstrap', error: unknown) {
+  const nativeError = types.isNativeError(error);
+  const code: unknown = nativeError ? Object.getOwnPropertyDescriptor(error, 'code')?.value : undefined;
+  const message: unknown = nativeError ? Object.getOwnPropertyDescriptor(error, 'message')?.value : undefined;
+  const summary = typeof message === 'string'
+    ? redactSensitiveText(message).split(/[\r\n\u2028\u2029]/u, 1)[0].trim().slice(0, 240) : '';
+  writeCrashLog(event, { kind: nativeError ? 'Error' : typeof error,
+    ...(typeof code === 'string' && crashCodes.has(code) && { code }), ...(summary && { summary }) });
+}
+
+function loadWorkbench(target: BrowserWindow) {
+  return rendererUrl.protocol === 'file:' ? target.loadFile(fileURLToPath(rendererUrl)) : target.loadURL(rendererUrl.href);
+}
+
+function monitorWorkbench(target: BrowserWindow) {
+  let reloadAttempted = false;
+  let notified = false;
+  const showLoadError = () => {
+    if (notified || quitting || target.isDestroyed()) return;
+    notified = true;
+    dialog.showErrorBox('CreaOne 工作台进程已退出', '工作台无法重新加载。请重新启动 CreaOne。');
+  };
+  target.on('unresponsive', () => {
+    if (!quitting) writeCrashLog('unresponsive', { windowId: target.id });
+  });
+  target.webContents.on('render-process-gone', (_event, { reason, exitCode }) => {
+    writeCrashLog('render-process-gone', { reason, exitCode });
+    if (quitting || target.isDestroyed()) return;
+    if (reloadAttempted) {
+      showLoadError();
+      return;
+    }
+    reloadAttempted = true;
+    void Promise.resolve().then(() => {
+      if (!quitting && !target.isDestroyed()) return loadWorkbench(target);
+    }).catch(() => {
+      writeCrashLog('renderer-reload-failed', { windowId: target.id });
+      showLoadError();
+    });
+  });
+}
 
 function showWindow() {
   if (!window || window.isDestroyed()) return;
@@ -111,6 +169,7 @@ async function bootstrap() {
       contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
     },
   });
+  monitorWorkbench(window);
 
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
@@ -132,13 +191,14 @@ async function bootstrap() {
   ]));
   tray.on('click', showWindow);
   globalShortcut.register('Alt+Space', showWindow);
-  if (dev) await window.loadURL(rendererUrl.href);
-  else await window.loadFile(fileURLToPath(rendererUrl));
+  await loadWorkbench(window);
 }
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
+  process.on('uncaughtException', error => logMainError('uncaughtException', error));
+  process.on('unhandledRejection', error => logMainError('unhandledRejection', error));
   app.on('second-instance', showWindow);
   app.on('activate', showWindow);
   app.on('window-all-closed', () => { /* 托盘保留运行时。 */ });
@@ -158,7 +218,8 @@ if (!app.requestSingleInstanceLock()) {
       }
     })().catch(() => {});
   });
-  void app.whenReady().then(bootstrap).catch(() => {
+  void app.whenReady().then(bootstrap).catch(error => {
+    logMainError('bootstrap', error);
     dialog.showErrorBox('CreaOne 启动失败', '无法启动本机运行时或加载工作台，请检查桌面环境和应用构建。');
     app.quit();
   });

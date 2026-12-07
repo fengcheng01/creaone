@@ -8,11 +8,13 @@ import { z } from 'zod';
 import { dataHome } from '../platform/paths.ts';
 import {
   agentConfigPatchSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
-  checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, emptyBodySchema, mergeTaskSchema, revertCheckpointSchema, saveWorkspaceProjectActionsSchema,
-  NATIVE_HARNESS, orchestrationPreflightSchema, orchestrationProfilePatchSchema, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
-  updateCheckSchema, updateHarnessConfigSchema, updatePatchSchema, VERSION, workflowApproveSchema, workflowStartSchema, zipBytesLimit,
+  checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, emptyBodySchema, mergeTaskSchema,
+  revertCheckpointSchema, saveWorkspaceProjectActionsSchema,
+  maxAttachmentFileBytes, NATIVE_HARNESS, orchestrationPreflightSchema, orchestrationProfilePatchSchema, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
+  updateCheckSchema, updateHarnessConfigSchema, updatePatchSchema, updateWorkflowGraphSchema, VERSION,
+  workflowApproveSchema, workflowStartSchema, zipBytesLimit,
 } from '../shared/contract.ts';
-import type { CreateAcpHarnessInput, DeleteAcpHarnessResult, HostBridge, RuntimeConfig } from '../shared/contract.ts';
+import type { CreateAcpHarnessInput, DeleteAcpHarnessResult, HostBridge, Publish, RuntimeConfig } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { publicAgentTask, Store } from '../storage/db.ts';
 import type { StoredAcpHarness } from '../storage/db.ts';
@@ -27,6 +29,7 @@ import {
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { scanSkills } from '../tools/skill-scanner.ts';
 import { AgentLoop } from './agent-loop.ts';
+import { AttachmentStore } from './attachments.ts';
 import { BrowserManager } from './browser-manager.ts';
 import { EventStreams } from './event-stream.ts';
 import { AcpAdapter, ACP_HARNESS_PRESETS, createBuiltinAcpHarnesses } from './harnesses/acp-adapter.ts';
@@ -36,9 +39,10 @@ import { NativeAdapter } from './harnesses/native-adapter.ts';
 import { HarnessRegistry } from './harnesses/registry.ts';
 import { SessionRouter } from './harnesses/session-router.ts';
 import type { HarnessAdapter } from './harnesses/types.ts';
+import { IslandBridge } from './island-bridge.ts';
 import { magpieStatus, syncToStore } from './magpie.ts';
 import { Models, publicProvider } from './models.ts';
-import { OrchestratorEngine } from './orchestrator.ts';
+import { OrchestratorEngine, summarizeToolAction } from './orchestrator.ts';
 import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { checkUpdate } from './updater.ts';
@@ -47,9 +51,10 @@ import { ORCHESTRATION_PRESETS, WorkflowPipelineEngine } from './workflow-pipeli
 const prefix = '/api/v1';
 const maxBodyBytes = 4 * 1024 * 1024;
 const maxPluginBodyBytes = Math.ceil(zipBytesLimit / 3) * 4 + 8192;
+const maxAttachmentBodyBytes = Math.ceil(maxAttachmentFileBytes / 3) * 4 + 8192;
 const badRequest = () => new ApiError(40001, '请求参数不符合接口要求');
 
-interface RuntimeOptions {
+export interface RuntimeOptions {
   host: HostBridge;
   home?: string;
   port?: number;
@@ -57,6 +62,7 @@ interface RuntimeOptions {
   version?: string;
   projectActionExecutor?: ProjectActionExecutor;
   externalHarnesses?: HarnessAdapter[];
+  islandBridgePath?: string | null;
 }
 
 export interface Runtime {
@@ -64,9 +70,9 @@ export interface Runtime {
   close(): Promise<void>;
 }
 
-function send(res: ServerResponse, data: unknown, error?: ApiError) {
+function send(res: ServerResponse, data: unknown, error?: ApiError, status = error?.status ?? 200) {
   if (res.destroyed) return;
-  res.writeHead(error?.status ?? 200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify({ code: error?.code ?? 0, message: error?.message ?? 'ok', data: data ?? null }));
 }
 
@@ -126,12 +132,13 @@ function acpHarnessId(input: CreateAcpHarnessInput, registry: HarnessRegistry) {
 
 /** 启动仅绑定回环地址的运行时，并在关闭前中止模型、工具和 SSE。 */
 export async function startRuntime({
-  host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor,
+  host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor, islandBridgePath,
   externalHarnesses = [new ClaudeCodeAdapter(), new CodexAdapter(), ...createBuiltinAcpHarnesses()],
 }: RuntimeOptions): Promise<Runtime> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   home = realpathSync.native(home);
   const store = new Store(home);
+  const attachments = new AttachmentStore(home);
   const streams = new EventStreams();
   const snapshots = new Snapshots(store, home);
   const checkpoints = new GitCheckpoints(store, home);
@@ -145,9 +152,39 @@ export async function startRuntime({
     store.close();
     throw error;
   }
+  try {
+    const sessions = new Set(store.sessions().map(session => session.id));
+    attachments.sweep(30, id => sessions.has(id));
+  } catch {
+    // 会话删除后的附件残留可在下次启动时继续清理。
+  }
   const browser = new BrowserManager(store, streams.publish, host.browser);
-  const gate = persistentPermissionGate(store, streams.publish);
-  const loop = new AgentLoop(store, snapshots, models, streams.publish, mcp, browser, projectActionExecutor, gate);
+  const island = new IslandBridge(islandBridgePath);
+  const gate = persistentPermissionGate(store, streams.publish, pending => island.syncPendingApprovals(pending));
+  const publishTurn: Publish = (type, data, replayTurnId) => {
+    // 内置轮次和外部引擎共用这里的运行事件。状态桥只接收结构化动作摘要。
+    if ('turnId' in data && typeof data.turnId === 'string') {
+      const { turnId } = data;
+      if (type === 'turn_started' && 'harnessId' in data && 'sessionId' in data) {
+        const { harnessId, sessionId } = data;
+        const cwd = store.workspace(store.session(sessionId).workspaceId).rootPath ?? undefined;
+        const preset = harnessId.startsWith('acp-') ? store.customAcpHarnesses()[harnessId]?.presetId : undefined;
+        island.upsertTurn(turnId, harnessId, '普通对话', cwd, preset);
+      } else if (type === 'tool_call' && 'toolName' in data && 'args' in data) {
+        island.updateTurnSummary(turnId, summarizeToolAction(data.toolName, data.args, false));
+      } else if (type === 'tool_result' && 'ok' in data) {
+        island.updateTurnSummary(turnId, data.ok ? '工具调用已完成' : '工具调用失败');
+      } else if (type === 'text_delta') {
+        island.updateTurnSummary(turnId, '正在生成回复');
+      } else if (type === 'turn_completed' && 'finishReason' in data) {
+        island.finishTurn(turnId, data.finishReason === 'aborted' ? 'cancelled' : 'completed');
+      } else if (type === 'turn_error' && !('recoverable' in data && data.recoverable)) {
+        island.finishTurn(turnId, 'failed');
+      }
+    }
+    streams.publish(type, data, replayTurnId);
+  };
+  const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments);
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
     ...config, envKeys: Object.keys(envCipher).sort(),
@@ -160,18 +197,19 @@ export async function startRuntime({
   const deletingWorkspaces = new Set<string>();
   const deletingSessions = new Set<string>();
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
-    store, registry, checkpoints, gate, publish: streams.publish, home,
+    store, registry, checkpoints, gate, publish: streams.publish, home, island,
     isMasterActive: context => agent.isMasterActive(context) ||
       (context.masterHarness === NATIVE_HARNESS && pipeline.isTurnActive(context.sessionId, context.turnId)),
     onTaskRunning: task => pipeline.taskRunning(task),
+    onTaskTrace: (task, trace, output) => pipeline.taskTrace(task, trace, output),
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
   });
   const orchestratorMcp = new OrchestratorMcpServer(orchestrator, context => agent.isMasterActive(context));
   const agent: SessionRouter = new SessionRouter({
-    store, native, registry, checkpoints, snapshots, gate, publish: streams.publish, orchestrator, orchestratorMcp,
+    store, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments,
   });
   const pipeline = new WorkflowPipelineEngine({
-    store, registry, orchestrator, publish: streams.publish,
+    store, registry, orchestrator, publish: streams.publish, island,
     assertSessionIdle(id) {
       assertSessionAvailable(id);
       if (agent.isActive(id) || orchestrator.hasActiveTasks(id)) throw new ApiError(40301, '该会话已有进行中的轮次或协同任务');
@@ -190,6 +228,11 @@ export async function startRuntime({
 
   async function forgetSession(id: string) {
     streams.forget(id);
+    try {
+      attachments.removeSession(id);
+    } catch {
+      // 附件清理失败时仍完成会话删除。
+    }
     await browser.closeSession(id);
   }
 
@@ -202,10 +245,13 @@ export async function startRuntime({
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
     }
-    if (!url.pathname.startsWith(prefix + '/')) throw new ApiError(40401, '接口不存在');
+    // 附件路径保留原始编码，避免 URL 解析器提前消去点段。
+    const rawPath = req.url?.split('?', 1)[0] ?? '';
+    const pathname = /^\/api\/v1\/sessions\/[^/]+\/attachments(?:\/|$)/u.test(rawPath) ? rawPath : url.pathname;
+    if (!pathname.startsWith(prefix + '/')) throw new ApiError(40401, '接口不存在');
     let parts: string[];
     try {
-      parts = url.pathname.slice(prefix.length + 1).split('/').map(part => decodeURIComponent(part));
+      parts = pathname.slice(prefix.length + 1).split('/').map(part => decodeURIComponent(part));
     } catch {
       throw badRequest();
     }
@@ -213,6 +259,7 @@ export async function startRuntime({
     const count = parts.length;
     const healthy = method === 'GET' && resource === 'health' && count === 1;
     const streaming = method === 'GET' && resource === 'sessions' && count === 3 && action === 'stream';
+    const attachmentPreview = method === 'GET' && resource === 'sessions' && count === 4 && action === 'attachments';
     if (method === 'OPTIONS' && origin && req.headers['access-control-request-method']) {
       if (req.headers['access-control-request-private-network'] === 'true') {
         res.setHeader('Access-Control-Allow-Private-Network', 'true');
@@ -223,7 +270,7 @@ export async function startRuntime({
       return;
     }
     const auth = /^Bearer (\S+)$/iu.exec(req.headers.authorization ?? '')?.[1];
-    if (!healthy && !validToken(token, auth) && !(streaming && validToken(token, url.searchParams.get('token')))) {
+    if (!healthy && !validToken(token, auth) && !((streaming || attachmentPreview) && validToken(token, url.searchParams.get('token')))) {
       throw new ApiError(40100, '运行时令牌无效');
     }
     if (healthy) return send(res, { status: 'ok', version, uptimeSec: Math.floor((Date.now() - started) / 1000) });
@@ -279,6 +326,18 @@ export async function startRuntime({
       }
       if (id === 'preflight' && method === 'POST') {
         return send(res, await pipeline.preflight(await readBody(req, orchestrationPreflightSchema)));
+      }
+    }
+    if (resource === 'orchestration' && id === 'graphs') {
+      if (count === 2 && method === 'GET') return send(res, store.workflowGraphs());
+      if (count === 2 && method === 'POST') return send(res, store.createWorkflowGraph(await readBody(req, createWorkflowGraphSchema)));
+      if (count === 3 && action && method === 'PATCH') {
+        return send(res, store.updateWorkflowGraph(action, await readBody(req, updateWorkflowGraphSchema)));
+      }
+      if (count === 3 && action && method === 'DELETE') return send(res, store.deleteWorkflowGraph(action));
+      if (count === 4 && action && method === 'POST' && (nested === 'activate' || nested === 'reset')) {
+        await readBody(req, emptyBodySchema);
+        return send(res, nested === 'activate' ? store.activateWorkflowGraph(action) : store.resetWorkflowGraph(action));
       }
     }
     if (resource === 'workflows' && id && count === 3) {
@@ -353,11 +412,36 @@ export async function startRuntime({
           deletingSessions.delete(id);
         }
       }
+      if (attachmentPreview && id) {
+        store.session(id);
+        const meta = attachments.readMeta(id, nested);
+        if (meta.kind !== 'image') return send(res, null, new ApiError(40001, '仅支持预览图片附件'), 415);
+        const bytes = attachments.readBytes(id, nested, meta);
+        res.writeHead(200, {
+          'Content-Type': meta.mime, 'Content-Length': bytes.length,
+          'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(bytes);
+        return;
+      }
       if (count === 3 && id) {
+        if (method === 'POST' && action === 'attachments') {
+          store.session(id);
+          const input = await readBody(req, schemas.attachmentUpload, maxAttachmentBodyBytes);
+          const { workspaceId } = store.session(id);
+          if (deletingSessions.has(id) || deletingWorkspaces.has(workspaceId) || shutdown.signal.aborted) {
+            throw new ApiError(40301, '会话、工作空间或运行时正在关闭');
+          }
+          return send(res, attachments.save(id, input, store.sentAttachmentIds(id)));
+        }
         if (method === 'GET' && action === 'browser') return send(res, browser.get(id));
         if (method === 'GET' && action === 'events') return send(res, store.events(id));
         if (method === 'GET' && action === 'snapshots') return send(res, snapshots.list(id));
         if (method === 'GET' && action === 'checkpoints') return send(res, store.gitCheckpoints(id));
+        if (method === 'GET' && action === 'approvals') {
+          store.session(id);
+          return send(res, gate.listPending(id));
+        }
         if (method === 'GET' && action === 'tasks') return send(res, store.agentTasks(id).map(publicAgentTask));
         if (method === 'GET' && action === 'workflows') return send(res, store.workflowRuns(id));
         if (method === 'POST' && action === 'workflows') return send(res, await pipeline.start(id, await readBody(req, workflowStartSchema)));
@@ -600,10 +684,12 @@ export async function startRuntime({
   try {
     await orchestrator.recoverInterruptedTasks();
     store.recoverInterruptedWorkflowRuns();
+    store.recoverInterruptedApprovals();
     await orchestratorMcp.start();
     server.listen(port, '127.0.0.1');
     await once(server, 'listening');
   } catch (error) {
+    island.close();
     await pipeline.close();
     await Promise.allSettled([orchestratorMcp.close(), agent.close(), mcp.close(), browser.close()]);
     store.close();
@@ -615,6 +701,7 @@ export async function startRuntime({
     config: { baseUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + prefix, token },
     close() {
       closing ??= (async () => {
+        island.close();
         shutdown.abort();
         streams.close();
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

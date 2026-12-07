@@ -4,7 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { resolveCliExecutable, runProcess } from '../src/platform/process.ts';
-import { buildClaudeSdkOptions, ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
+import { buildClaudePermissionRules, buildClaudeSdkOptions, ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
+
+test('Claude Worker 的只读工具不进入主动审批规则', () => {
+  const reads = ['Read', 'Glob', 'Grep', 'LS'];
+  const writes = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
+  const shells = ['Bash', 'PowerShell'];
+  assert.deepEqual(buildClaudePermissionRules(reads).ask, []);
+  assert.deepEqual(buildClaudePermissionRules([...reads, ...writes, ...shells]).ask, [...writes, ...shells]);
+  assert.deepEqual(buildClaudePermissionRules().ask, [...shells, ...writes, 'Agent', 'Task']);
+});
 
 test('Claude 仅给 Master 注入编排 MCP 并放行已配置服务的工具', async () => {
   const mcpServers = { 'creaone-orchestrator': { type: 'http', url: 'http://127.0.0.1:1/mcp', headers: { Authorization: 'Bearer fixture' } } };

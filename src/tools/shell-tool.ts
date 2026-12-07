@@ -9,8 +9,8 @@ import type { Risk } from '../shared/contract.ts';
 import { readFileState } from '../storage/snapshots.ts';
 import type { FileTools } from './fs-tools.ts';
 
-const readCommands = new Set('ls dir pwd cat type head tail wc stat file tree rg grep get-childitem get-content select-string find fd'.split(' '));
-const developmentCommands = new Set('npm pnpm yarn npx bun tsc vite vitest jest eslint prettier pytest pip pip3 uv mvn gradle cargo go make cmake dotnet mkdir md touch cp copy mv move'.split(' '));
+const readCommands = new Set('ls dir pwd cat type head tail wc stat file tree rg grep get-childitem get-content select-string find fd findstr select-object sort-object measure-object sort uniq cut'.split(' '));
+const developmentCommands = new Set('npm pnpm yarn npx bun tsc vite vitest jest eslint prettier pytest pip pip3 uv mvn gradle cargo go make cmake dotnet mkdir md touch cp copy mv move tsx ts-node biome oxlint ruff mypy'.split(' '));
 const gitReads = new Set('status log diff show rev-parse ls-files describe remote branch tag'.split(' '));
 const gitWrites = new Set('clone checkout switch pull fetch add commit stash merge rebase init'.split(' '));
 const versionCommands = new Set('node npm pnpm yarn git python python3 tsc'.split(' '));
@@ -32,7 +32,7 @@ const systemCommands = /^(?:format|diskpart|mkfs(?:\..+)?|wipefs|fdisk|parted|sh
 const removalCommands = /^(?:rm|del|erase|rd|rmdir|remove-item|ri)$/u;
 const elevationCommands = /^(?:sudo|su|doas|runas|pkexec|runuser|set-executionpolicy)$/u;
 const interpreterCommands = /^(?:sh|bash|zsh|dash|ksh|fish|pwsh|powershell|cmd|iex|invoke-expression|source|\.)$/u;
-const plainTextQueryCommands = new Set(['echo', 'printf', 'write-output', 'write-host', 'which', 'where', 'rg', 'grep', 'select-string']);
+const plainTextQueryCommands = new Set(['echo', 'printf', 'write-output', 'write-host', 'which', 'where', 'rg', 'grep', 'select-string', 'findstr']);
 // 常规研发工具与非子命令式只读工具：其后参数为脚本名、目标名或路径（如 npm run format / dotnet format），不作为独立 OS 系统命令头扫描。
 const nonWrapperCommands = new Set([
   ...developmentCommands,
@@ -57,6 +57,37 @@ export const shellInput = z.object({
 
 function commandName(path: string) {
   return path.split(/[\\/]/u).at(-1)!.toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/u, '');
+}
+
+function systemInterpreterPath(executable: string) {
+  const normalize = (value: string) => value.replace(/\\+/gu, '/').replace(/\/+/gu, '/');
+  const normalized = normalize(executable);
+  const path = normalized.toLowerCase();
+  const programFiles = normalize(process.env.ProgramFiles ?? 'C:\\Program Files').toLowerCase();
+  const systemRoot = normalize(process.env.SystemRoot ?? 'C:\\Windows').toLowerCase();
+  const installed = (path.startsWith(programFiles + '/') && /^powershell\/\d+\/pwsh\.exe$/u.test(path.slice(programFiles.length + 1))) ||
+    path === systemRoot + '/system32/windowspowershell/v1.0/powershell.exe' || path === systemRoot + '/system32/cmd.exe';
+  if (!installed || process.platform !== 'win32') return installed;
+  try {
+    return normalize(realHostPath(resolve(normalized))).toLowerCase() === path;
+  } catch {
+    return false;
+  }
+}
+
+function staticInterpreterScript(command: string, words: string[]) {
+  if (words.length !== 3) return;
+  const [executable, flag, script] = words;
+  if (!/^(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s'"]+)[ \t]+(?:-command|-c|\/c)[ \t]+(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s'"]+)$/iu.test(command.trim()) ||
+      /[$\x60%^!‘’“”]/u.test(script)) return;
+  const executableName = executable.split(/[\\/]/u).at(-1)!;
+  if (!/^(?:(?:pwsh|powershell|cmd|bash|sh|zsh|dash|ksh|fish)(?:\.exe)?)$/iu.test(executableName) ||
+      (executableName !== executable && !systemInterpreterPath(executable))) return;
+  const name = commandName(executable);
+  if (name === 'cmd' ? !/^\/c$/iu.test(flag)
+    : name === 'pwsh' || name === 'powershell' ? !/^-(?:command|c)$/iu.test(flag)
+      : flag !== '-c') return;
+  return script;
 }
 
 function splitSubstitutions(command: string) {
@@ -178,7 +209,42 @@ function invocation(words: string[]) {
 function collectTextArgumentIndices(words: string[], executable: ReturnType<typeof invocation>): Set<number> {
   const skipped = new Set<number>();
   const { name, commandIndex, queryOnly } = executable;
+  if (name === 'dir' || name === 'tree' || name === 'copy' || name === 'move') {
+    const switchPattern = name === 'dir'
+      ? /^\/(?:[4blnpqrswx]|-c|-n|-p|-w|a(?::?(?:-?[dhsral])+)?|o(?::?(?:-?[negds])+)?|t(?::?[caw])?)$/iu
+      : name === 'tree'
+        ? /^\/[fa]$/iu
+        : name === 'copy'
+          ? /^\/(?:[ablnvy]|-y)$/iu
+          : /^\/(?:-?y)$/iu;
+    for (let i = commandIndex + 1; i < words.length; i++) {
+      if (switchPattern.test(words[i])) skipped.add(i);
+    }
+    return skipped;
+  }
   if (queryOnly || plainTextQueryCommands.has(name)) {
+    if (name === 'findstr') {
+      let consumedPattern = false;
+      for (let i = commandIndex + 1; i < words.length; i++) {
+        const arg = words[i];
+        if (/^\/(?:[bilmnoprsvx]+|offline)$/iu.test(arg)) {
+          skipped.add(i);
+          continue;
+        }
+        if (/^\/c(?::|$)/iu.test(arg)) {
+          skipped.add(i);
+          if (arg.length === 2) { skipped.add(i + 1); i++; }
+          consumedPattern = true;
+          continue;
+        }
+        if (/^\/[fgd](?::|$)/iu.test(arg) || arg.startsWith('-')) continue;
+        if (!consumedPattern) {
+          skipped.add(i);
+          consumedPattern = true;
+        }
+      }
+      return skipped;
+    }
     if (name === 'rg' || name === 'grep' || name === 'select-string') {
       let consumedPattern = false;
       for (let i = commandIndex + 1; i < words.length; i++) {
@@ -309,6 +375,8 @@ function readOnlyCommand(words: string[]) {
   if (name === 'fd') return args.every(arg => !/^(?:-[^-]*[xX]|--(?:exec|exec-batch|follow)(?:=|$)|-[^-]*L)/u.test(arg));
   if (name === 'rg') return args.every(arg => !/^(?:--pre(?:=|$)|--follow$|-[^-]*L)/u.test(arg));
   if (name === 'grep') return args.every(arg => !/^(?:--dereference-recursive$|-[^-]*R)/u.test(arg));
+  if (name === 'sort') return args.every(arg => !/^-(?:o$|--(?:output|compress-program)(?:=|$)|[a-z]*o[a-z]*$)/u.test(arg));
+  if (name === 'select-object' || name === 'sort-object') return args.every(arg => !/[{}$]|@\{/u.test(arg));
   return !args.some(arg => /^(?:-followSymlink|-[^-]*l)$/iu.test(arg) && name === 'tree');
 }
 
@@ -360,10 +428,46 @@ function extractPackageExecScripts(name: string, args: string[]) {
   return { isExecForm: true, hasInlineCall, execScripts };
 }
 
+const nodeExecutionOption = /^(?:-[eprc].*|--(?:eval|print|require|import|loader|experimental-loader|inspect(?:-[\w-]+)?|check)(?:=|$))/u;
+const nodeTestOptions = new Map<string, RegExp>([
+  ['--test-concurrency', /^\d+$/u],
+  ['--test-timeout', /^\d+$/u],
+  ['--test-shard', /^\d+\/\d+$/u],
+  ['--test-reporter', /^(?:dot|junit|lcov|spec|tap)$/u],
+  ['--test-name-pattern', /^[^\r\n\0]+$/u],
+  ['--test-skip-pattern', /^[^\r\n\0]+$/u],
+]);
+
+function nodeTestCommand(args: string[]) {
+  if (args[0] !== '--test' || args.some(arg => nodeExecutionOption.test(arg))) return false;
+  let filesOnly = false;
+  for (let index = 1; index < args.length; index++) {
+    const arg = args[index];
+    if (!filesOnly && arg === '--') {
+      filesOnly = true;
+    } else if (!filesOnly && ['--test-only', '--test-force-exit', '--experimental-test-coverage'].includes(arg)) {
+      continue;
+    } else if (!filesOnly && arg.startsWith('-')) {
+      const separator = arg.indexOf('=');
+      const option = separator < 0 ? arg : arg.slice(0, separator);
+      const value = separator < 0 ? args[++index] : arg.slice(separator + 1);
+      if (!nodeTestOptions.get(option)?.test(value ?? '')) return false;
+    } else if (arg.startsWith('-') || !/^[^\r\n\0:]+?\.(?:[cm]?[jt]s|[jt]sx)$/iu.test(arg.replace(/^[a-z]:[\\/]/iu, '/'))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function developmentCommand(words: string[]) {
   const [executable = '', ...rest] = words;
   if (/[\\/]/u.test(executable)) return false;
   const name = commandName(executable);
+  if (name === 'node') return nodeTestCommand(rest);
+  if (name === 'python' || name === 'python3') {
+    return rest[0] === '-m' && ['pytest', 'unittest'].includes(rest[1]) && !rest.slice(2).some(arg => /^-c/u.test(arg));
+  }
+  if ((name === 'tsx' || name === 'ts-node') && rest.some(arg => nodeExecutionOption.test(arg))) return false;
   const pkgExec = extractPackageExecScripts(name, rest);
   if (pkgExec.hasInlineCall) return false;
   return developmentCommands.has(name) || (name === 'git' && gitWrites.has(rest[0]?.toLowerCase()));
@@ -412,6 +516,8 @@ function commandGuardrail({ name, args, elevated }: { name: string; args: string
 
 export function assessShellCommand(command: string, root: string, protectedHome: string, worktreeRoot?: string): Assessment {
   const { stages, piped, stageProcSub, stageHereInput, stageCmdSubWords, compound, scripts } = inspectSyntax(command);
+  const staticScript = stages.length === 1 && !compound && !stageProcSub[0] && !stageHereInput[0] &&
+    stageCmdSubWords[0].size === 0 ? staticInterpreterScript(command, stages[0]) : undefined;
   const nestedOnlyScripts: string[] = [];
   let outsideWorkspace = false;
   let uncertainPath = false;
@@ -437,7 +543,7 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     }
   };
 
-  const inspectPath = (word: string) => {
+  const inspectPath = (word: string, systemExecutable = false) => {
     const input = pathArgument(word);
     if (!input) return;
     let effective = input;
@@ -466,10 +572,10 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     const prefix = glob ? expanded.slice(0, glob.index).replace(/[^\\/]*$/u, '') : expanded;
     const path = resolve(root, prefix || '.');
     // 相对路径的链接与 Windows 短路径同样按真实目标评估。
-    if (portable.split('/').includes('..') || !within(root, path) ||
-        (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/u.test(effective))) outsideWorkspace = true;
+    if (!systemExecutable && (portable.split('/').includes('..') || !within(root, path) ||
+        (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/u.test(effective)))) outsideWorkspace = true;
     try {
-      if (!within(root, realHostPath(path))) outsideWorkspace = true;
+      if (!systemExecutable && !within(root, realHostPath(path))) outsideWorkspace = true;
     } catch {
       uncertainPath = true;
     }
@@ -489,6 +595,12 @@ export function assessShellCommand(command: string, root: string, protectedHome:
       const guardrail = commandGuardrail({ name: candidateName, args: candidateArgs, elevated }, root);
       hard ??= guardrail.hard;
       force ??= guardrail.force;
+      if (/^(?:node|tsx|ts-node)$/u.test(candidateName) && candidateArgs.some(arg => nodeExecutionOption.test(arg))) {
+        force ??= '通过 Node.js 执行内联代码或加载自定义模块须逐次确认';
+      }
+      if (worktreeRoot && /^(?:python|python3)$/u.test(candidateName) && /^-c/u.test(candidateArgs[0] ?? '')) {
+        force ??= '通过 Python 执行内联代码须逐次确认';
+      }
       if (/^(?:eval|iex|invoke-expression)$/u.test(candidateName)) {
         force ??= '动态求值执行命令须逐次确认';
       }
@@ -523,6 +635,10 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     };
 
     applyGuardrail(name, args, executable.elevated, executable.commandIndex + 1);
+    if (worktreeRoot && /^(?:node|tsx|ts-node)$/u.test(name) &&
+        words.slice(0, executable.commandIndex).some(word => /^NODE_OPTIONS=/iu.test(word))) {
+      force ??= '通过 NODE_OPTIONS 修改 Node.js 启动选项须逐次确认';
+    }
     const stageInterpreter = interpreterCommands.test(name);
     const topPkgExec = extractPackageExecScripts(name, args);
     if (downloading && stageInterpreter) {
@@ -536,7 +652,9 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     for (const [wordIndex, word] of words.entries()) {
       if (!textIndices.has(wordIndex)) {
         inspectRuntimeWord(word);
-        inspectPath(word);
+        // cmd /c 的执行开关在 Windows 上形似绝对路径。
+        if (staticScript && wordIndex === 1) continue;
+        inspectPath(word, Boolean(staticScript && wordIndex === 0 && systemInterpreterPath(word)));
       }
     }
 
@@ -559,32 +677,49 @@ export function assessShellCommand(command: string, root: string, protectedHome:
       }
     }
   }
-  for (const script of scripts) {
+  const evaluatedScripts = new Map<string, Assessment>();
+  for (const script of new Set(scripts)) {
     if (script.length >= command.length) continue;
     const assessment = assessShellCommand(script, root, protectedHome, worktreeRoot);
+    evaluatedScripts.set(script, assessment);
     outsideWorkspace ||= assessment.outsideWorkspace;
     if (assessment.guardrail === 'hard_deny') hard ??= assessment.guardrailReason;
     if (assessment.guardrail === 'force_confirm') force ??= assessment.guardrailReason;
   }
-  for (const script of nestedOnlyScripts) {
-    if (script.length >= command.length) continue;
+  for (const script of new Set(nestedOnlyScripts)) {
+    if (script.length >= command.length || evaluatedScripts.has(script)) continue;
     const assessment = assessShellCommand(script, root, protectedHome, worktreeRoot);
     if (assessment.guardrail === 'hard_deny') hard ??= assessment.guardrailReason;
     if (assessment.guardrail === 'force_confirm') force ??= assessment.guardrailReason;
   }
 
+  if (worktreeRoot) {
+    if (compound) force ??= '工作树内的复合终端命令须逐次确认';
+    if (uncertainPath) force ??= '工作树内无法验证的终端路径须逐次确认';
+  }
   if (hard) return { riskLevel: 'L3', guardrail: 'hard_deny', guardrailReason: hard, outsideWorkspace };
   if (force) return { riskLevel: 'L3', guardrail: 'force_confirm', guardrailReason: force, outsideWorkspace };
   let riskLevel: Risk = 'L3';
   if (!compound && !outsideWorkspace && !uncertainPath) {
     if (stages.every(readOnlyCommand)) riskLevel = 'L1';
     else if (stages.length === 1 && developmentCommand(stages[0])) riskLevel = 'L2';
+    else if (staticScript && evaluatedScripts.size === 1) {
+      const inner = evaluatedScripts.get(staticScript);
+      if (inner?.guardrail === 'none' && !inner.outsideWorkspace && inner.riskLevel !== 'L3') riskLevel = inner.riskLevel;
+    }
   }
   return { riskLevel, guardrail: 'none', outsideWorkspace };
 }
 
 export function shellRisk(command: string, root = process.cwd(), protectedHome = dataHome()): Risk {
   return assessShellCommand(command, root, protectedHome).riskLevel;
+}
+
+function usesReadOnlyGit(command: string): boolean {
+  const { stages } = inspectSyntax(command);
+  if (stages.some(words => commandName(words[0] ?? '') === 'git' && words[1] !== '--version')) return true;
+  const script = stages.length === 1 ? staticInterpreterScript(command, stages[0]) : undefined;
+  return script !== undefined && usesReadOnlyGit(script);
 }
 
 export async function runShell(
@@ -596,7 +731,7 @@ export async function runShell(
   const assessment = assessShellCommand(command, root, protectedHome, worktreeRoot);
   if (assessment.guardrail === 'hard_deny') throw new ApiError(40301, assessment.guardrailReason ?? destructReason);
   const env = shellEnvironment(root, protectedHome);
-  if (assessment.riskLevel === 'L1' && inspectSyntax(command).stages.some(words => commandName(words[0]) === 'git' && words[1] !== '--version')) {
+  if (assessment.riskLevel === 'L1' && usesReadOnlyGit(command)) {
     if (worktreeRoot && repoRoot) {
       checkGitRepository(repoRoot, protectedHome);
       const marker = readFileState(workspacePath(worktreeRoot, '.git'), 4096)?.bytes.toString('utf8').trim();

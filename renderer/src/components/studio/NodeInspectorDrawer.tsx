@@ -1,0 +1,876 @@
+/**
+ * 编排指挥台右侧抽屉组件
+ * 设计态：节点与连线属性检查器（引擎与模型联动、权限与 Worktree 分组、门禁不变量与 onFail 回跳策略）
+ * 运行态：三泳道执行时间轴（Input / Model / Tool）、实时流式输出与变更 Diff / Git Checkpoint 回滚
+ */
+
+import React, { useEffect, useMemo, useState } from "react";
+import type {
+  GitCheckpoint,
+  HarnessId,
+  HarnessInfo,
+  ModelProvider,
+  WorkflowGraphEdge,
+  WorkflowGraphEdgeKind,
+  WorkflowGraphNode,
+  WorkflowGraphPermission,
+  WorkflowRun
+} from "../../types/contract";
+import type { StudioSelection } from "./GraphCanvas";
+import {
+  computeTraceTimelineMetrics,
+  resolveStudioEngineColor,
+  type WorkflowRunVisualProjection
+} from "../../utils/workflowGraph";
+
+interface NodeInspectorDrawerProps {
+  mode: "design" | "runtime";
+  nodes: WorkflowGraphNode[];
+  edges: WorkflowGraphEdge[];
+  harnesses: HarnessInfo[];
+  models: ModelProvider[];
+  selected: StudioSelection;
+  runtimeProjection?: WorkflowRunVisualProjection | null;
+  activeRun?: WorkflowRun | null;
+  checkpoints: GitCheckpoint[];
+  submittingApproval?: boolean;
+  revertingCheckpointId?: string | null;
+  onGateDecision?: (decision: "approve" | "revise" | "reject", feedback?: string) => void;
+  onRevertCheckpoint?: (checkpointId: string, filePath?: string) => void;
+  onJumpToRightDiff?: () => void;
+  onUpdateNode: (nodeId: string, patch: Partial<WorkflowGraphNode>) => void;
+  onDeleteNode: (nodeId: string) => void;
+  onUpdateEdge: (edgeId: string, patch: Partial<WorkflowGraphEdge>) => void;
+  onDeleteEdge: (edgeId: string) => void;
+}
+
+type RuntimeDrawerTab = "trace" | "output" | "diff";
+
+/** 格式化 Unified Diff 单行类别 */
+function classifyDiffLine(line: string): "hunk" | "add" | "del" | "ctx" {
+  if (
+    line.startsWith("@@") ||
+    line.startsWith("--- ") ||
+    line.startsWith("+++ ") ||
+    line.startsWith("Index:") ||
+    line.startsWith("===")
+  ) {
+    return "hunk";
+  }
+  if (line.startsWith("+")) return "add";
+  if (line.startsWith("-")) return "del";
+  return "ctx";
+}
+
+/** 格式化 ISO 时间点为本地时分秒 */
+function formatTraceTime(iso?: string): string {
+  if (!iso) return "—";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  return new Date(ts).toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  });
+}
+
+export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
+  mode,
+  nodes,
+  edges,
+  harnesses,
+  models,
+  selected,
+  runtimeProjection,
+  activeRun,
+  checkpoints,
+  submittingApproval = false,
+  revertingCheckpointId = null,
+  onGateDecision,
+  onRevertCheckpoint,
+  onJumpToRightDiff,
+  onUpdateNode,
+  onDeleteNode,
+  onUpdateEdge,
+  onDeleteEdge
+}) => {
+  const [runtimeTab, setRuntimeTab] = useState<RuntimeDrawerTab>("trace");
+  const [selectedTraceIdx, setSelectedTraceIdx] = useState(0);
+  const [gateFeedback, setGateFeedback] = useState("");
+
+  /** 切换选中节点时重置展开的轨迹索引，防止越界 */
+  useEffect(() => {
+    setSelectedTraceIdx(0);
+  }, [selected?.kind, selected?.id]);
+
+  /** 汇总 CreaOne 内置引擎可选模型清单 */
+  const nativeModels = useMemo(() => {
+    const seen = new Set<string>();
+    const list: Array<{ id: string; label: string }> = [];
+    for (const provider of models) {
+      for (const m of provider.models) {
+        if (m && !seen.has(m)) {
+          seen.add(m);
+          list.push({ id: m, label: m });
+        }
+      }
+    }
+    return list;
+  }, [models]);
+
+  const selectedNode = useMemo(
+    () => (selected?.kind === "node" ? nodes.find((n) => n.id === selected.id) ?? null : null),
+    [nodes, selected]
+  );
+
+  const selectedEdge = useMemo(
+    () => (selected?.kind === "edge" ? edges.find((e) => e.id === selected.id) ?? null : null),
+    [edges, selected]
+  );
+
+  const runtimeNode = useMemo(() => {
+    if (mode !== "runtime") return null;
+    if (selectedNode) return selectedNode;
+    return nodes[0] ?? null;
+  }, [mode, nodes, selectedNode]);
+
+  const runtimeVisual = runtimeNode ? runtimeProjection?.nodeVisuals[runtimeNode.id] ?? null : null;
+  const traceMetrics = useMemo(
+    () => computeTraceTimelineMetrics(runtimeVisual?.traces ?? []),
+    [runtimeVisual?.traces]
+  );
+
+  /** 与当前流水线关联的 Git Checkpoint 记录 */
+  const matchedCheckpoints = useMemo(() => {
+    const ids = new Set(activeRun?.checkpointIds ?? []);
+    if (ids.size === 0) return [];
+    return checkpoints.filter((cp) => ids.has(cp.id));
+  }, [activeRun?.checkpointIds, checkpoints]);
+
+  // 1. 运行态抽屉头部文案
+  let headerTitle = "节点检查器";
+  let headerSubtitle = "点击画布节点或连线查看详情";
+  if (mode === "runtime" && runtimeNode) {
+    const engMeta = resolveStudioEngineColor(runtimeNode.harnessId, harnesses);
+    headerTitle = `${runtimeNode.icon} ${runtimeNode.title}`;
+    headerSubtitle = `${engMeta.name} · ${runtimeNode.modelId || "默认模型"}`;
+  } else if (selectedEdge) {
+    const fromN = nodes.find((n) => n.id === selectedEdge.from);
+    const toN = nodes.find((n) => n.id === selectedEdge.to);
+    headerTitle = "连线属性配置";
+    headerSubtitle = `${fromN?.title || selectedEdge.from} → ${toN?.title || selectedEdge.to}`;
+  } else if (selectedNode) {
+    headerTitle = `${selectedNode.icon} ${selectedNode.title}`;
+    headerSubtitle = `节点 ID：${selectedNode.id}`;
+  }
+
+  return (
+    <aside className="studio-right-drawer">
+      <div className="studio-drawer-head">
+        <div style={{ minWidth: 0 }}>
+          <div className="studio-drawer-title" title={headerTitle}>
+            {headerTitle}
+          </div>
+          <div className="studio-drawer-subtitle" title={headerSubtitle}>
+            {headerSubtitle}
+          </div>
+        </div>
+        <span className="studio-mini-chip">{mode === "runtime" ? "运行观测" : "设计态"}</span>
+      </div>
+
+      {mode === "runtime" && (
+        <div className="studio-drawer-tabs" role="tablist" aria-label="节点观测子面板">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={runtimeTab === "trace"}
+            className={`studio-drawer-tab ${runtimeTab === "trace" ? "active" : ""}`}
+            onClick={() => setRuntimeTab("trace")}
+          >
+            📊 三泳道轨迹
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={runtimeTab === "output"}
+            className={`studio-drawer-tab ${runtimeTab === "output" ? "active" : ""}`}
+            onClick={() => setRuntimeTab("output")}
+          >
+            📝 实时输出
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={runtimeTab === "diff"}
+            className={`studio-drawer-tab ${runtimeTab === "diff" ? "active" : ""}`}
+            onClick={() => setRuntimeTab("diff")}
+          >
+            🌿 变更 & Diff
+          </button>
+        </div>
+      )}
+
+      <div className="studio-drawer-body">
+        {/* ===================== 运行态内容 ===================== */}
+        {mode === "runtime" && runtimeNode && (
+          <>
+            {/* 门禁节点处于等待确认时，提供完整审批操作与重规划意见输入 */}
+            {runtimeVisual?.status === "waiting" &&
+              activeRun?.status === "awaiting_approval" &&
+              onGateDecision && (
+                <div className="studio-gate-drawer-box">
+                  <div style={{ fontSize: 12, fontWeight: 700, color: "var(--amber)" }}>
+                    🛡️ 规划规格已就绪，等待人工确认放行
+                  </div>
+                  {runtimeNode.invariant && (
+                    <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                      门禁不变量：{runtimeNode.invariant}
+                    </div>
+                  )}
+                  <input
+                    type="text"
+                    className="studio-form-input"
+                    value={gateFeedback}
+                    onChange={(e) => setGateFeedback(e.target.value)}
+                    disabled={submittingApproval}
+                    placeholder="如需修订规划，可填写补充意见后点击「提交重规划」"
+                  />
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-green studio-btn-sm"
+                      style={{ flex: 1 }}
+                      disabled={submittingApproval}
+                      onClick={() => {
+                        onGateDecision("approve", gateFeedback.trim() || undefined);
+                        setGateFeedback("");
+                      }}
+                    >
+                      ✓ 批准并并行开发
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-subtle studio-btn-sm"
+                      disabled={submittingApproval}
+                      onClick={() => {
+                        onGateDecision("revise", gateFeedback.trim() || undefined);
+                        setGateFeedback("");
+                      }}
+                    >
+                      ✎ 提交重规划
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger studio-btn-sm"
+                      disabled={submittingApproval}
+                      onClick={() => {
+                        onGateDecision("reject", gateFeedback.trim() || undefined);
+                        setGateFeedback("");
+                      }}
+                    >
+                      ✕ 拒绝
+                    </button>
+                  </div>
+                </div>
+              )}
+
+            {/* Tab 1: 三泳道轨迹 */}
+            {runtimeTab === "trace" && (
+              <>
+                {!runtimeVisual || runtimeVisual.traces.length === 0 ? (
+                  <div className="studio-empty-tip">
+                    {activeRun
+                      ? "该节点暂未产生三泳道执行轨迹（等待调度或该节点为非执行类门禁/合并点）。"
+                      : "当前会话暂无运行中的流水线。可在对话中输入 /orchestrate 或点击顶栏快捷启动闭环任务。"}
+                  </div>
+                ) : (
+                  <>
+                    <div className="studio-swimlanes-card">
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          fontSize: 11,
+                          fontWeight: 700
+                        }}
+                      >
+                        <span>三泳道执行时间轴（Input / Model / Tool）</span>
+                        <span style={{ color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                          {runtimeVisual.traces.length} 步 · {traceMetrics.totalDurationMs}ms
+                        </span>
+                      </div>
+                      {(
+                        [
+                          { key: "input", label: "输入" },
+                          { key: "model", label: "模型" },
+                          { key: "tool", label: "工具" }
+                        ] as const
+                      ).map((lane) => (
+                        <div key={lane.key} className="studio-lane-row">
+                          <span className="studio-lane-label">{lane.label}</span>
+                          <div className="studio-lane-track">
+                            {traceMetrics.byLane[lane.key].map((seg) => (
+                              <button
+                                key={seg.entry.id}
+                                type="button"
+                                className={`studio-lane-seg ${lane.key} ${
+                                  seg.index === selectedTraceIdx ? "active" : ""
+                                }`}
+                                style={{ left: `${seg.leftPct}%`, width: `${seg.widthPct}%` }}
+                                title={`${seg.entry.title} (${seg.entry.durationMs}ms)`}
+                                onClick={() => setSelectedTraceIdx(seg.index)}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="studio-trace-list">
+                      {runtimeVisual.traces.map((tr, idx) => {
+                        const dotColor =
+                          tr.lane === "input"
+                            ? "var(--studio-blue)"
+                            : tr.lane === "model"
+                              ? "var(--accent)"
+                              : "var(--green)";
+                        const isOpen = idx === selectedTraceIdx;
+                        const statusColor =
+                          tr.status === "error"
+                            ? "var(--red)"
+                            : tr.status === "running"
+                              ? "var(--accent)"
+                              : "var(--green)";
+                        return (
+                          <div key={tr.id} className="studio-trace-item">
+                            <button
+                              type="button"
+                              className="studio-trace-item-head"
+                              onClick={() => setSelectedTraceIdx(isOpen ? -1 : idx)}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  minWidth: 0
+                                }}
+                              >
+                                <span
+                                  className="studio-trace-lane-dot"
+                                  style={{ background: dotColor }}
+                                />
+                                <strong className="studio-trace-title">{tr.title}</strong>
+                              </div>
+                              <span
+                                style={{
+                                  fontFamily: "var(--font-mono)",
+                                  fontSize: 10.5,
+                                  color: tr.status === "error" ? "var(--red)" : "var(--text-muted)",
+                                  flexShrink: 0
+                                }}
+                              >
+                                {tr.durationMs}ms
+                              </span>
+                            </button>
+
+                            {isOpen && (
+                              <div className="studio-trace-detail">
+                                <div className="studio-kv-table">
+                                  <span>泳道</span>
+                                  <span>{tr.lane.toUpperCase()}</span>
+                                  <span>状态</span>
+                                  <span style={{ color: statusColor, fontWeight: 700 }}>
+                                    {tr.status === "ok"
+                                      ? "完成 (OK)"
+                                      : tr.status === "error"
+                                        ? "异常 (ERROR)"
+                                        : "运行中"}
+                                  </span>
+                                  <span>开始</span>
+                                  <span>{formatTraceTime(tr.startedAt)}</span>
+                                  <span>耗时</span>
+                                  <span>{tr.durationMs} ms</span>
+                                </div>
+                                {tr.payload && (
+                                  <div className="studio-code-box">{tr.payload}</div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+
+            {/* Tab 2: 实时输出 */}
+            {runtimeTab === "output" && (
+              <>
+                <div style={{ fontSize: 11.5, color: "var(--text-secondary)", fontWeight: 600 }}>
+                  节点实时流式产物 / 结构化结论
+                </div>
+                <div className="studio-code-box" style={{ maxHeight: "none" }}>
+                  {runtimeVisual?.output?.trim() ||
+                    "该节点尚未产生运行输出（等待流水线流转至此阶段）。"}
+                </div>
+              </>
+            )}
+
+            {/* Tab 3: 变更 & Diff + Checkpoint 回滚 */}
+            {runtimeTab === "diff" && (
+              <>
+                {activeRun && activeRun.checkpointIds.length > 0 && (
+                  <div className="studio-checkpoint-panel">
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap"
+                      }}
+                    >
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--green)" }}>
+                        ✓ 已关联 {activeRun.checkpointIds.length} 个 Git Checkpoint 保护
+                      </span>
+                      {onJumpToRightDiff && (
+                        <button
+                          type="button"
+                          className="btn btn-subtle studio-btn-sm"
+                          onClick={onJumpToRightDiff}
+                        >
+                          ↗ 在工作台 Diff 面板查看
+                        </button>
+                      )}
+                    </div>
+
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                      {activeRun.checkpointIds.map((cpId) => {
+                        const cp = matchedCheckpoints.find((c) => c.id === cpId);
+                        const busy = revertingCheckpointId === cpId;
+                        return (
+                          <div key={cpId} className="studio-cp-row">
+                            <div style={{ minWidth: 0 }}>
+                              <code className="workflow-cp-chip">{cpId.slice(0, 10)}</code>
+                              {cp && (
+                                <span
+                                  style={{
+                                    marginLeft: 6,
+                                    fontSize: 11,
+                                    color: "var(--text-muted)"
+                                  }}
+                                >
+                                  {cp.files.length} 个文件
+                                  {cp.reverted ? "（已回滚）" : ""}
+                                </span>
+                              )}
+                            </div>
+                            {onRevertCheckpoint && (
+                              <button
+                                type="button"
+                                className="btn btn-subtle studio-btn-sm"
+                                disabled={busy || Boolean(cp?.reverted)}
+                                onClick={() => onRevertCheckpoint(cpId)}
+                              >
+                                {busy ? "回滚中…" : cp?.reverted ? "已回滚" : "↺ 回滚检查点"}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {!runtimeVisual || runtimeVisual.files.length === 0 ? (
+                  <div className="studio-empty-tip">
+                    该节点为只读角色或尚未产生代码文件变更。可点击「前端实现」「后端实现」或「Worktree 合并」节点查看阶段变更 Diff。
+                  </div>
+                ) : (
+                  runtimeVisual.files.map((file) => {
+                    const lines = file.diffText ? file.diffText.split(/\r?\n/) : [];
+                    return (
+                      <div key={file.filePath} className="studio-diff-file-card">
+                        <div className="studio-diff-file-head">
+                          <span title={file.filePath}>{file.filePath}</span>
+                          <span>
+                            <b style={{ color: "var(--green)" }}>+{file.additions}</b> /{" "}
+                            <b style={{ color: "var(--red)" }}>-{file.deletions}</b>
+                          </span>
+                        </div>
+                        {lines.length > 0 ? (
+                          <div className="studio-diff-lines">
+                            {lines.map((line, lineIdx) => {
+                              const kind = classifyDiffLine(line);
+                              return (
+                                <div key={lineIdx} className={`studio-diff-line ${kind}`}>
+                                  {line || " "}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div style={{ padding: 8, fontSize: 11, color: "var(--text-muted)" }}>
+                            共变更 +{file.additions} / -{file.deletions} 行（详见工作台 Diff 面板）。
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </>
+            )}
+          </>
+        )}
+
+        {/* ===================== 设计态内容 ===================== */}
+        {mode === "design" && !selectedNode && !selectedEdge && (
+          <>
+            <div className="studio-sync-notice">
+              ✓ 画布规则保存后自动双向同步至全局编排配置与日常 Master 提示词
+            </div>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.65 }}>
+              1. 点击左侧拓扑模板可一键切换四角色异构引擎组合，或新建自定义可编辑副本；
+              <br />
+              2. 拖动节点卡片标题可自由调整坐标，Git Worktree 并行隔离舱随节点位置自动伸缩；
+              <br />
+              3. 点击节点右侧圆点再点另一节点左侧圆点可快速新建连线，点击连线可配置为主序流转边或审测失败回跳边（loop-to）。
+            </div>
+          </>
+        )}
+
+        {mode === "design" && selectedEdge && (
+          <>
+            <div className="studio-form-group">
+              <label className="studio-form-label" htmlFor="studio-edge-kind">
+                连线语义类型
+              </label>
+              <select
+                id="studio-edge-kind"
+                className="studio-form-select"
+                value={selectedEdge.kind}
+                onChange={(e) =>
+                  onUpdateEdge(selectedEdge.id, {
+                    kind: e.target.value as WorkflowGraphEdgeKind
+                  })
+                }
+              >
+                <option value="normal">主序流转边（实线流光）</option>
+                <option value="loop">审测失败回跳边（朱红虚线 · loop-to）</option>
+              </select>
+            </div>
+            <div className="studio-form-group">
+              <label className="studio-form-label" htmlFor="studio-edge-label">
+                连线标签
+              </label>
+              <input
+                id="studio-edge-label"
+                className="studio-form-input"
+                value={selectedEdge.label}
+                onChange={(e) => onUpdateEdge(selectedEdge.id, { label: e.target.value })}
+                placeholder="例如：提交规划规格 / 审测失败回跳"
+              />
+            </div>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => onDeleteEdge(selectedEdge.id)}
+            >
+              删除此连线
+            </button>
+          </>
+        )}
+
+        {mode === "design" && selectedNode && selectedNode.type === "gate" && (
+          <>
+            <div className="studio-form-group">
+              <label className="studio-form-label" htmlFor="studio-gate-title">
+                门禁名称
+              </label>
+              <input
+                id="studio-gate-title"
+                className="studio-form-input"
+                value={selectedNode.title}
+                onChange={(e) => onUpdateNode(selectedNode.id, { title: e.target.value })}
+              />
+            </div>
+
+            <div className="studio-form-group">
+              <label className="studio-form-label" htmlFor="studio-gate-approve">
+                需人工点击确认才放行
+              </label>
+              <select
+                id="studio-gate-approve"
+                className="studio-form-select"
+                value={selectedNode.requireApproval ? "true" : "false"}
+                onChange={(e) =>
+                  onUpdateNode(selectedNode.id, {
+                    requireApproval: e.target.value === "true"
+                  })
+                }
+              >
+                <option value="true">是 · 暂停流水线等待人工确认</option>
+                <option value="false">否 · 一键跳过确认自动放行</option>
+              </select>
+            </div>
+
+            <div className="studio-form-group">
+              <label className="studio-form-label" htmlFor="studio-gate-onfail">
+                未通过 / 驳回时处置策略（onFail）
+              </label>
+              <select
+                id="studio-gate-onfail"
+                className="studio-form-select"
+                value={selectedNode.onFail ?? "block"}
+                onChange={(e) =>
+                  onUpdateNode(selectedNode.id, {
+                    onFail: e.target.value as "block" | `loop-to:${string}`
+                  })
+                }
+              >
+                <option value="block">直接阻断熔断（block）</option>
+                {nodes
+                  .filter((n) => n.id !== selectedNode.id)
+                  .map((other) => (
+                    <option key={other.id} value={`loop-to:${other.id}`}>
+                      回跳至「{other.title}」修订（loop-to）
+                    </option>
+                  ))}
+              </select>
+            </div>
+
+            <div className="studio-form-group">
+              <label className="studio-form-label" htmlFor="studio-gate-invariant">
+                门禁不变量说明（Invariant）
+              </label>
+              <textarea
+                id="studio-gate-invariant"
+                className="studio-form-textarea"
+                value={selectedNode.invariant ?? ""}
+                onChange={(e) => onUpdateNode(selectedNode.id, { invariant: e.target.value })}
+              />
+            </div>
+
+            <div className="studio-sync-notice">
+              ✓ 门禁开关支持「一键跳过确认」切换为全自动无人值守流水线
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => onDeleteNode(selectedNode.id)}
+            >
+              删除此节点
+            </button>
+          </>
+        )}
+
+        {mode === "design" && selectedNode && selectedNode.type !== "gate" && (
+          <>
+            <div className="studio-form-group">
+              <label className="studio-form-label" htmlFor="studio-node-title">
+                节点显示名称
+              </label>
+              <input
+                id="studio-node-title"
+                className="studio-form-input"
+                value={selectedNode.title}
+                onChange={(e) => onUpdateNode(selectedNode.id, { title: e.target.value })}
+              />
+            </div>
+
+            <div className="studio-form-group">
+              <label className="studio-form-label" htmlFor="studio-node-engine">
+                绑定执行引擎（支持跨厂商混搭）
+              </label>
+              <select
+                id="studio-node-engine"
+                className="studio-form-select"
+                value={selectedNode.harnessId}
+                onChange={(e) => {
+                  const nextHarnessId = e.target.value as HarnessId;
+                  const info = harnesses.find((h) => h.id === nextHarnessId);
+                  onUpdateNode(selectedNode.id, {
+                    harnessId: nextHarnessId,
+                    modelId:
+                      nextHarnessId === "creaone-native"
+                        ? nativeModels[0]?.id ?? ""
+                        : info?.defaultModel || info?.models[0]?.id || ""
+                  });
+                }}
+              >
+                {harnesses.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.name}（{h.available && h.authenticated ? "已就绪" : h.available ? "未认证" : "未检测"}）
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {(() => {
+              const selectedHarnessInfo = harnesses.find((h) => h.id === selectedNode.harnessId);
+              const modelOptions =
+                selectedNode.harnessId === "creaone-native"
+                  ? nativeModels
+                  : (selectedHarnessInfo?.models ?? []).map((m) => ({
+                      id: m.id,
+                      label: m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id
+                    }));
+              const datalistId = `studio-models-${selectedNode.id}`;
+              return (
+                <div className="studio-form-group">
+                  <label className="studio-form-label" htmlFor="studio-node-model">
+                    指定模型（跟随引擎自动联动）
+                  </label>
+                  <input
+                    id="studio-node-model"
+                    className="studio-form-input"
+                    list={modelOptions.length > 0 ? datalistId : undefined}
+                    value={selectedNode.modelId}
+                    onChange={(e) => onUpdateNode(selectedNode.id, { modelId: e.target.value })}
+                    placeholder={
+                      selectedHarnessInfo?.defaultModel
+                        ? `默认：${selectedHarnessInfo.defaultModel}`
+                        : "留空使用引擎默认模型，或直接输入模型 ID"
+                    }
+                  />
+                  {modelOptions.length > 0 && (
+                    <>
+                      <datalist id={datalistId}>
+                        {modelOptions.map((m) => (
+                          <option key={m.id} value={m.id} />
+                        ))}
+                      </datalist>
+                      <select
+                        aria-label="快速选择模型"
+                        className="studio-form-select"
+                        value={
+                          modelOptions.some((m) => m.id === selectedNode.modelId)
+                            ? selectedNode.modelId
+                            : ""
+                        }
+                        onChange={(e) => {
+                          if (e.target.value) {
+                            onUpdateNode(selectedNode.id, { modelId: e.target.value });
+                          }
+                        }}
+                      >
+                        <option value="">默认 / 从探测列表选择…</option>
+                        {modelOptions.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="studio-form-group">
+              <label className="studio-form-label" htmlFor="studio-node-perm">
+                工具权限与工作树隔离
+              </label>
+              <select
+                id="studio-node-perm"
+                className="studio-form-select"
+                value={selectedNode.permission}
+                onChange={(e) => {
+                  const nextPerm = e.target.value as WorkflowGraphPermission;
+                  onUpdateNode(selectedNode.id, {
+                    permission: nextPerm,
+                    worktreeGroup: nextPerm === "worktree_write"
+                  });
+                }}
+              >
+                <option value="read_only">🔒 强制只读（read_only · 禁用写入）</option>
+                <option value="worktree_write">🌿 独立 Git Worktree 隔离读写</option>
+                <option value="checkpoint">📌 合并生成 Git Checkpoint</option>
+              </select>
+            </div>
+
+            {selectedNode.role === "reviewer" && (
+              <>
+                <div className="studio-form-group">
+                  <label className="studio-form-label" htmlFor="studio-node-onfail">
+                    审测失败回跳策略（onFail）
+                  </label>
+                  <select
+                    id="studio-node-onfail"
+                    className="studio-form-select"
+                    value={selectedNode.onFail ?? "loop-to:n-fe"}
+                    onChange={(e) =>
+                      onUpdateNode(selectedNode.id, {
+                        onFail: e.target.value as "block" | `loop-to:${string}`
+                      })
+                    }
+                  >
+                    <option value="block">发现阻塞问题直接阻断熔断（block）</option>
+                    {nodes
+                      .filter((n) => n.id !== selectedNode.id)
+                      .map((other) => (
+                        <option key={other.id} value={`loop-to:${other.id}`}>
+                          回跳至「{other.title}」返工（loop-to）
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div className="studio-form-group">
+                  <label className="studio-form-label" htmlFor="studio-node-maxrounds">
+                    最大审测返工轮次（1 ~ 5）
+                  </label>
+                  <select
+                    id="studio-node-maxrounds"
+                    className="studio-form-select"
+                    value={selectedNode.maxRounds ?? 3}
+                    onChange={(e) =>
+                      onUpdateNode(selectedNode.id, {
+                        maxRounds: Number(e.target.value)
+                      })
+                    }
+                  >
+                    {[1, 2, 3, 4, 5].map((num) => (
+                      <option key={num} value={num}>
+                        {num} 轮
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </>
+            )}
+
+            <div className="studio-form-group">
+              <label className="studio-form-label" htmlFor="studio-node-prompt">
+                节点专属系统提示词 / 约束规范
+              </label>
+              <textarea
+                id="studio-node-prompt"
+                className="studio-form-textarea"
+                value={selectedNode.prompt ?? ""}
+                onChange={(e) => onUpdateNode(selectedNode.id, { prompt: e.target.value })}
+              />
+            </div>
+
+            <div className="studio-sync-notice">
+              ✓ 已开启双轨同步：保存后全局 4 角色配置与日常 Master 提示词同步更新
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => onDeleteNode(selectedNode.id)}
+            >
+              删除此节点
+            </button>
+          </>
+        )}
+      </div>
+    </aside>
+  );
+};

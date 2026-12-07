@@ -119,16 +119,20 @@ export async function readSpreadsheet(root: string | null, protectedHome: string
   if (extension !== '.xlsx' && extension !== '.csv') throw new ApiError(40001, '仅支持 .xlsx 和 .csv 表格');
   const state = readFileState(file, maxOfficeBytes);
   if (!state) throw new ApiError(40401, '表格文件不存在');
+  return readSpreadsheetBytes(state.bytes, extension, sheet, maxRows);
+}
+
+export async function readSpreadsheetBytes(bytes: Uint8Array, extension: '.xlsx' | '.csv', sheet?: string, maxRows = 50) {
   try {
     if (extension === '.csv') {
       if (sheet && sheet !== 'CSV') throw new ApiError(40401, '工作表不存在');
-      const parsed = Papa.parse<string[]>(new TextDecoder('utf-8', { fatal: true }).decode(state.bytes), { skipEmptyLines: 'greedy' });
+      const parsed = Papa.parse<string[]>(new TextDecoder('utf-8', { fatal: true }).decode(bytes), { skipEmptyLines: 'greedy' });
       if (parsed.errors.some(error => error.type !== 'Delimiter')) throw new ApiError(40001, 'CSV 表格格式无效');
       const [headers = [], ...rows] = parsed.data;
       return { sheets: ['CSV'], sheet: 'CSV', ...summarize(headers, rows.map(row => row.map(csvCell)), maxRows) };
     }
     const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(Uint8Array.from(state.bytes).buffer);
+    await workbook.xlsx.load(Uint8Array.from(bytes).buffer);
     const selected = sheet ? workbook.getWorksheet(sheet) : workbook.worksheets[0];
     if (!selected) throw new ApiError(40401, '工作表不存在');
     // 按实际单元格数取表头，保留缺失的列名。
@@ -158,13 +162,18 @@ export async function readDocument(root: string | null, protectedHome: string,
   if (extension !== '.docx' && extension !== '.pdf') throw new ApiError(40001, '仅支持 .docx 和 .pdf 文档');
   const state = readFileState(file, maxOfficeBytes);
   if (!state) throw new ApiError(40401, '文档文件不存在');
+  return readDocumentBytes(state.bytes, extension, maxChars, signal);
+}
+
+export async function readDocumentBytes(bytes: Buffer, extension: '.docx' | '.pdf', maxChars: number, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   try {
     if (extension === '.docx') {
-      const { value } = await mammoth.extractRawText({ buffer: state.bytes });
+      const { value } = await mammoth.extractRawText({ buffer: bytes });
       const text = value.trim();
       return { format: 'docx', text: text.slice(0, maxChars), truncated: text.length > maxChars };
     }
-    const pdf = await getDocumentProxy(Uint8Array.from(state.bytes));
+    const pdf = await getDocumentProxy(Uint8Array.from(bytes));
     try {
       const pages: { page: number; text: string }[] = [];
       let remaining = maxChars;

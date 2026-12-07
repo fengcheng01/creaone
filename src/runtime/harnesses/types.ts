@@ -3,7 +3,7 @@ import type {
 } from '../../shared/contract.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 
-export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0], 'sessionId' | 'workspaceId' | 'turnId' | 'permissionMode'> & {
+export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0], 'sessionId' | 'workspaceId' | 'turnId' | 'taskId' | 'permissionMode'> & {
   writePaths?: string[];
   cwd?: string;
   blockedPath?: string;
@@ -25,7 +25,7 @@ export interface HarnessTurnRequest {
   depth?: number;
   mcpServers?: Record<string, { type: 'http'; url: string; headers?: Record<string, string> }>;
   enableMcp?: () => HarnessTurnRequest['mcpServers'];
-  worker?: { mode: AgentTaskMode; worktreeRoot?: string; repoRoot?: string; hasWorkspace: boolean };
+  worker?: { taskId?: string; mode: AgentTaskMode; worktreeRoot?: string; repoRoot?: string; hasWorkspace: boolean };
 }
 
 export interface HarnessTurnCallbacks {

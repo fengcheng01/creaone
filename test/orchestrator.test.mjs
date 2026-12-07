@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -47,6 +47,60 @@ test('同一会话最多并行四个 Worker，级联中止覆盖运行中和排�
   assert.deepEqual(store.agentTasks(sessionId).map(task => task.status), Array(5).fill('cancelled'));
 });
 
+test('Worktree 完整访问仅放行普通 L3，Worker 轨迹保留当前工具操作', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-worker-permissions-'));
+  const store = new Store(home);
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id });
+  const context = { sessionId: session.id, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const approvals = [];
+  const traces = [];
+  const progress = [];
+  const results = [];
+  const engine = new OrchestratorEngine({
+    store, home, isMasterActive: () => true,
+    publish(type, event) { if (type === 'task_progress') progress.push(event.message); },
+    onTaskTrace(_task, trace) { if (trace.lane === 'tool') traces.push(trace); },
+    gate: { wait(request) { approvals.push(request); return false; } },
+    registry: { get: () => ({ async run({ worker }, callbacks) {
+      assert.ok(worker.worktreeRoot);
+      callbacks.emit('tool_call', { callId: 'read', toolName: 'Read', args: {}, riskLevel: 'L1' });
+      callbacks.emit('tool_call', { callId: 'read', toolName: 'Read', args: { file_path: 'src/example.ts' }, riskLevel: 'L1' });
+      callbacks.emit('tool_result', { callId: 'read', toolName: 'Read', ok: true, summary: '工具执行完成', durationMs: 1, output: null });
+      for (const command of ['dir /b', 'git config user.name', 'pwd && pwd', 'node -e "console.log(1)"', 'rm -rf /']) {
+        results.push(await callbacks.approve({ callId: command, toolName: 'run_shell', commandOrPath: command, riskLevel: 'L3' }));
+      }
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  for (const mode of ['full', 'standard']) {
+    store.updateSession(session.id, { permissionMode: mode });
+    const task = engine.dispatchTask(context, {
+      workerHarness: 'creaone-native', role: '实现', taskPrompt: '测试', mode: 'workspace_write',
+    });
+    const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 15_000 });
+    assert.equal(done.status, 'completed', done.errorMessage);
+  }
+  assert.deepEqual(results, [true, true, false, false, false, true, false, false, false, false]);
+  assert.equal(approvals.some(item => item.commandOrPath === 'dir /b'), false);
+  const ordinary = approvals.filter(item => item.commandOrPath === 'git config user.name');
+  assert.equal(ordinary.length, 1);
+  assert.equal(ordinary[0].permissionMode, 'standard');
+  assert.equal(ordinary[0].guardrail, undefined);
+  assert.equal(ordinary[0].allowSession, undefined);
+  assert.ok(approvals.filter(item => item !== ordinary[0]).every(item => item.guardrail === 'force_confirm'));
+  assert.deepEqual(traces.slice(0, 3).map(trace => [trace.status, trace.payload]),
+    [['running', '读取 文件'], ['running', '读取 example.ts'], ['ok', '读取 example.ts · 完成']]);
+  assert.match(traces[0].id, /^[\w-]+:read$/u);
+  assert.equal(traces[0].id, traces[1].id);
+  assert.equal(traces[1].id, traces[2].id);
+  assert.ok(progress.includes('读取 example.ts'));
+  assert.ok(progress.includes('读取 example.ts · 完成'));
+});
+
 test('原工作区丢失时丢弃与异常恢复清理工作树并重置任务记录', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-task-recovery-'));
   const store = new Store(home);
@@ -84,6 +138,7 @@ test('原工作区丢失时丢弃与异常恢复清理工作树并重置任务�
 test('内置 Master 和 Worker 用真实模型工具链完成隔离写入，Worker 无派单工具', { timeout: 60000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-native-worker-'));
   const root = join(home, 'repo');
+  const islandBridgePath = join(home, 'island.json');
   mkdirSync(root);
   execFileSync('git', ['-C', root, 'init', '-q']);
   writeFileSync(join(root, 'note.txt'), '基线');
@@ -104,7 +159,7 @@ test('内置 Master 和 Worker 用真实模型工具链完成隔离写入，Work
   } });
   let runtime;
   t.after(async () => { await runtime?.close(); await fake.close(); rmSync(home, { recursive: true, force: true }); });
-  runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data') });
+  runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data'), islandBridgePath });
   const { baseUrl, token } = runtime.config;
   const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
   const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, { method, headers, body: JSON.stringify(body) })).json();
@@ -116,7 +171,8 @@ test('内置 Master 和 Worker 用真实模型工具链完成隔离写入，Work
   const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id, title: '隔离测试' });
   const path = '/sessions/' + session.id;
   const events = stream(await fetch(baseUrl + path + '/stream', { headers, signal: AbortSignal.timeout(50000) }));
-  assert.equal((await api(path + '/messages', 'POST', { content: '发起委派' })).code, 0);
+  const accepted = await api(path + '/messages', 'POST', { content: '发起委派' });
+  assert.equal(accepted.code, 0);
   const observed = [];
   for await (const event of events) {
     observed.push(event.type);
@@ -127,6 +183,12 @@ test('内置 Master 和 Worker 用真实模型工具链完成隔离写入，Work
   assert.ok(!observed.includes('approval_required'));
   const { data: tasks } = await api(path + '/tasks');
   assert.equal(tasks[0].status, 'completed', tasks[0].errorMessage);
+  const islandState = readFileSync(islandBridgePath, 'utf8');
+  assert.deepEqual(JSON.parse(islandState).agents.map(({ id, provider, phase, cwd }) => [id, provider, phase, cwd]), [
+    ['turn-' + accepted.data.turnId, 'creaone', 'completed', realpathSync.native(root)],
+    [tasks[0].id, 'creaone', 'completed', tasks[0].worktreePath],
+  ]);
+  assert.doesNotMatch(islandState, /smoke-secret|内置 Worker 改动|发起委派|工作树修改已完成/u);
   assert.equal(tasks[0].files[0].filePath, 'note.txt');
   assert.equal(readFileSync(join(root, 'note.txt'), 'utf8'), '基线');
   assert.equal(readFileSync(join(tasks[0].worktreePath, 'note.txt'), 'utf8'), '内置 Worker 改动');

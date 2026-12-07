@@ -1,0 +1,822 @@
+/**
+ * CreaOne 可视化编排指挥台与运行态实时投影纯逻辑单元测试
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  GRAPH_NODE_HEIGHT,
+  GRAPH_NODE_WIDTH,
+  STANDARD_NODE_POSITIONS,
+  autoLayoutStandardGraph,
+  buildDefaultStandardGraphElements,
+  buildGraphEdgePath,
+  computeCenteredViewportPosition,
+  computeTraceTimelineMetrics,
+  computeWorktreePodBounds,
+  createDraftGraphEdge,
+  createDraftGraphNode,
+  createFallbackWorkflowGraphsState,
+  extractLiveNodeActivity,
+  formatLiveElapsed,
+  projectWorkflowRunVisuals,
+  resolveNodePermissionMeta,
+  resolveStudioEngineColor,
+  sanitizeNodeSubtitle,
+  shouldApplyCanvasFocusSignal,
+  validateWorkflowGraphDraft
+} from "../src/utils/workflowGraph.ts";
+import {
+  DEFAULT_ORCHESTRATION_PRESETS,
+  DEFAULT_ORCHESTRATION_PROFILE,
+  shouldRefreshCheckpointsOnWorkflowUpdate
+} from "../src/utils/orchestration.ts";
+
+function createSampleRun(overrides = {}) {
+  return {
+    id: "wf-graph-1",
+    sessionId: "sess-1",
+    workspaceId: "ws-1",
+    turnId: "turn-wf-1",
+    mode: "full",
+    prompt: "实现可视化编排指挥台",
+    status: "planning",
+    currentPhase: "planning",
+    round: 1,
+    maxRounds: 3,
+    profileSnapshot: DEFAULT_ORCHESTRATION_PROFILE,
+    specMd: "",
+    tasksMd: "",
+    reviews: [],
+    stages: [],
+    finalReportMd: "",
+    haltReason: null,
+    checkpointIds: [],
+    errorMessage: null,
+    createdAt: "2026-12-07T10:00:00.000Z",
+    updatedAt: "2026-12-07T10:00:00.000Z",
+    ...overrides
+  };
+}
+
+test("标准 7 节点 10 边生成与 4 套离线兜底图集符合规格坐标", () => {
+  const { nodes, edges } = buildDefaultStandardGraphElements(DEFAULT_ORCHESTRATION_PROFILE);
+  assert.equal(nodes.length, 7);
+  assert.equal(edges.length, 10);
+  assert.deepEqual(
+    edges.map((e) => e.id),
+    ["e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "e10"]
+  );
+
+  for (const [id, pos] of Object.entries(STANDARD_NODE_POSITIONS)) {
+    const found = nodes.find((n) => n.id === id);
+    assert.ok(found, `应包含标准节点 ${id}`);
+    assert.equal(found.x, pos.x);
+    assert.equal(found.y, pos.y);
+  }
+
+  const loopEdge = edges.find((e) => e.id === "e8");
+  assert.ok(loopEdge);
+  assert.equal(loopEdge.kind, "loop");
+  assert.equal(loopEdge.from, "n-review");
+  assert.equal(loopEdge.to, "n-fe");
+
+  const gateLoopEdge = edges.find((e) => e.id === "e9");
+  assert.ok(gateLoopEdge);
+  assert.equal(gateLoopEdge.kind, "loop");
+  assert.equal(gateLoopEdge.from, "n-gate");
+  assert.equal(gateLoopEdge.to, "n-plan");
+
+  const backendLoopEdge = edges.find((e) => e.id === "e10");
+  assert.ok(backendLoopEdge);
+  assert.equal(backendLoopEdge.kind, "loop");
+  assert.equal(backendLoopEdge.from, "n-review");
+  assert.equal(backendLoopEdge.to, "n-be");
+
+  const fallbackState = createFallbackWorkflowGraphsState(
+    DEFAULT_ORCHESTRATION_PRESETS,
+    DEFAULT_ORCHESTRATION_PROFILE
+  );
+  assert.equal(fallbackState.activeGraphId, "all-star");
+  assert.equal(fallbackState.graphs.length, 4);
+  assert.equal(
+    fallbackState.graphs.every((g) => g.builtin && g.nodes.length === 7 && g.edges.length === 10),
+    true
+  );
+});
+
+test("SVG 贝塞尔连线与底部 loop-to 回跳弧线几何计算准确", () => {
+  const { nodes, edges } = buildDefaultStandardGraphElements();
+  const plan = nodes.find((n) => n.id === "n-plan");
+  const gate = nodes.find((n) => n.id === "n-gate");
+  const review = nodes.find((n) => n.id === "n-review");
+  const fe = nodes.find((n) => n.id === "n-fe");
+  assert.ok(plan && gate && review && fe);
+
+  const normalEdge = edges.find((e) => e.id === "e1");
+  const loopEdge = edges.find((e) => e.id === "e8");
+  assert.ok(normalEdge && loopEdge);
+
+  const normalPath = buildGraphEdgePath(normalEdge, plan, gate);
+  const expectedX1 = plan.x + GRAPH_NODE_WIDTH;
+  const expectedY1 = plan.y + GRAPH_NODE_HEIGHT / 2;
+  assert.ok(normalPath.d.startsWith(`M ${expectedX1} ${expectedY1} C `));
+  assert.ok(normalPath.d.endsWith(`${gate.x} ${gate.y + GRAPH_NODE_HEIGHT / 2}`));
+
+  const loopPath = buildGraphEdgePath(loopEdge, review, fe);
+  const bottomY1 = review.y + GRAPH_NODE_HEIGHT;
+  const bottomY2 = fe.y + GRAPH_NODE_HEIGHT;
+  const expectedControlY = Math.max(bottomY1, bottomY2) + 135;
+  assert.ok(loopPath.d.includes(`C ${review.x + GRAPH_NODE_WIDTH * 0.5} ${expectedControlY}`));
+  assert.equal(loopPath.labelPos.y, expectedControlY - 22);
+});
+
+test("Git Worktree 并行隔离舱动态包围盒随节点坐标实时伸缩", () => {
+  const { nodes } = buildDefaultStandardGraphElements();
+  const pod = computeWorktreePodBounds(nodes);
+  assert.ok(pod);
+  assert.deepEqual(pod.nodeIds, ["n-fe", "n-be"]);
+  assert.equal(pod.left, 678 - 22);
+  assert.equal(pod.top, 84 - 28);
+  assert.equal(pod.width, GRAPH_NODE_WIDTH + 44);
+  assert.equal(pod.height, 290 + GRAPH_NODE_HEIGHT + 20 - (84 - 28));
+
+  // 向右下方拖动 n-be 后包围盒应自动扩大
+  const movedNodes = nodes.map((n) => (n.id === "n-be" ? { ...n, x: 800, y: 400 } : n));
+  const expandedPod = computeWorktreePodBounds(movedNodes);
+  assert.ok(expandedPod);
+  assert.equal(expandedPod.width, 800 + GRAPH_NODE_WIDTH + 22 - (678 - 22));
+  assert.equal(expandedPod.height, 400 + GRAPH_NODE_HEIGHT + 20 - (84 - 28));
+
+  // 移除所有 worktree_write 节点后返回 null
+  const noWtNodes = nodes.map((n) => ({
+    ...n,
+    worktreeGroup: false,
+    permission: "read_only"
+  }));
+  assert.equal(computeWorktreePodBounds(noWtNodes), null);
+});
+
+test("运行态状态投影：门禁挂起、Worktree 并行亮绿、回跳流光、三泳道与监控排序", () => {
+  const { nodes, edges } = buildDefaultStandardGraphElements();
+  const graph = { nodes, edges };
+
+  // 1. 规划门禁等待态
+  const awaitingRun = createSampleRun({
+    status: "awaiting_approval",
+    specMd: "# 架构规格书",
+    stages: [
+      {
+        id: "st-plan",
+        phase: "planning",
+        role: "planner",
+        round: 0,
+        harnessId: "antigravity",
+        modelId: "gemini-4-neon-high",
+        nodeId: "n-plan",
+        status: "completed",
+        summary: "已产出 01-spec.md",
+        startedAt: "2026-12-07T10:00:00.000Z",
+        finishedAt: "2026-12-07T10:00:02.000Z"
+      }
+    ]
+  });
+  const awaitingProj = projectWorkflowRunVisuals(awaitingRun, graph);
+  assert.equal(awaitingProj.nodeVisuals["n-plan"].status, "done");
+  assert.equal(awaitingProj.nodeVisuals["n-gate"].status, "waiting");
+  assert.equal(awaitingProj.edgeStates["e1"], "active");
+  assert.equal(awaitingProj.worktreePodActive, false);
+  assert.equal(awaitingProj.sortedMonitorNodes[0].node.id, "n-gate");
+
+  // 2. 并行实施 + 审测回跳与三泳道/Diff 聚合
+  const loopingRun = createSampleRun({
+    status: "fixing",
+    round: 2,
+    activeEdgeIds: ["e8"],
+    loopTriggered: true,
+    checkpointIds: ["chk-8a2f1234"],
+    stages: [
+      {
+        id: "st-fe-1",
+        phase: "implementing",
+        role: "frontend",
+        round: 1,
+        harnessId: "antigravity",
+        modelId: "gemini-4-neon-high",
+        nodeId: "n-fe",
+        status: "completed",
+        summary: "初次实现",
+        files: [
+          {
+            filePath: "renderer/src/components/studio/GraphCanvas.tsx",
+            additions: 120,
+            deletions: 0,
+            diffText: "+ export const GraphCanvas = () => null;"
+          }
+        ]
+      },
+      {
+        id: "st-fe-2",
+        phase: "fixing",
+        role: "frontend",
+        round: 2,
+        harnessId: "antigravity",
+        modelId: "gemini-4-neon-high",
+        nodeId: "n-fe",
+        status: "running",
+        summary: "定向修复 ISS-001",
+        output: "正在清理跨会话选中状态…",
+        traces: [
+          {
+            id: "tr-1",
+            lane: "input",
+            title: "挂载 Worktree",
+            status: "ok",
+            startedAt: "2026-12-07T10:01:00.000Z",
+            durationMs: 50
+          },
+          {
+            id: "tr-2",
+            lane: "model",
+            title: "定位缺陷代码",
+            status: "ok",
+            startedAt: "2026-12-07T10:01:00.100Z",
+            durationMs: 400
+          },
+          {
+            id: "tr-3",
+            lane: "tool",
+            title: "运行前端单测",
+            status: "running",
+            startedAt: "2026-12-07T10:01:00.500Z",
+            durationMs: 250
+          }
+        ]
+      },
+      {
+        id: "st-be-1",
+        phase: "implementing",
+        role: "backend",
+        round: 1,
+        harnessId: "codex",
+        modelId: "gpt-5.3-codex",
+        nodeId: "n-be",
+        status: "completed",
+        summary: "后端接口已完成",
+        files: [
+          {
+            filePath: "src/shared/workflow-graph.ts",
+            additions: 88,
+            deletions: 0
+          }
+        ]
+      }
+    ],
+    reviews: [
+      {
+        round: 1,
+        passed: false,
+        summary: "发现前端选中状态残影",
+        issues: [
+          {
+            id: "ISS-001",
+            severity: "major",
+            owner: "frontend",
+            summary: "切换会话未清理选区"
+          }
+        ],
+        finishedAt: "2026-12-07T10:00:50.000Z"
+      }
+    ]
+  });
+
+  const loopProj = projectWorkflowRunVisuals(loopingRun, graph);
+  assert.equal(loopProj.nodeVisuals["n-fe"].status, "running");
+  assert.equal(loopProj.nodeVisuals["n-fe"].traces.length, 3);
+  assert.equal(loopProj.nodeVisuals["n-fe"].output, "正在清理跨会话选中状态…");
+  assert.equal(loopProj.nodeVisuals["n-be"].status, "done");
+  assert.equal(loopProj.nodeVisuals["n-review"].status, "failed");
+  assert.equal(loopProj.nodeVisuals["n-merge"].status, "done");
+  assert.equal(loopProj.nodeVisuals["n-merge"].files.length, 2);
+  assert.equal(loopProj.edgeStates["e8"], "loop-active");
+  assert.equal(loopProj.edgeStates["e9"], "idle");
+  assert.equal(loopProj.edgeStates["e10"], "idle");
+  assert.equal(loopProj.worktreePodActive, true);
+  assert.equal(loopProj.sortedMonitorNodes[0].node.id, "n-fe");
+  assert.equal(loopProj.sortedMonitorNodes[1].node.id, "n-review");
+});
+
+test("运行态状态投影：门禁 revise 回跳仅点亮 e9，不误点亮 e8/e10", () => {
+  const { nodes, edges } = buildDefaultStandardGraphElements();
+  const graph = { nodes, edges };
+
+  const gateReviseRun = createSampleRun({
+    status: "planning",
+    currentPhase: "planning",
+    round: 1,
+    activeEdgeIds: ["e9"],
+    loopTriggered: true,
+    stages: [
+      {
+        id: "st-plan-revise",
+        phase: "planning",
+        role: "planner",
+        round: 1,
+        harnessId: "antigravity",
+        modelId: "gemini-4-neon-high",
+        nodeId: "n-plan",
+        status: "running",
+        summary: "按门禁反馈修订规格"
+      }
+    ]
+  });
+
+  const proj = projectWorkflowRunVisuals(gateReviseRun, graph);
+  assert.equal(proj.edgeStates["e9"], "loop-active");
+  assert.equal(proj.edgeStates["e8"], "idle");
+  assert.equal(proj.edgeStates["e10"], "idle");
+});
+
+test("运行态状态投影：自定义图 activeEdgeIds 为空且 fixingTargets 不可解析时不误点亮任何 loop 边", () => {
+  const customGraph = {
+    nodes: [
+      {
+        id: "n-custom-plan",
+        type: "role",
+        role: "planner",
+        title: "自定义规划",
+        icon: "🧭",
+        x: 56,
+        y: 184,
+        harnessId: "antigravity",
+        permission: "read_only"
+      },
+      {
+        id: "n-custom-gate",
+        type: "gate",
+        role: "gate",
+        title: "自定义门禁",
+        icon: "🛡️",
+        x: 356,
+        y: 184,
+        harnessId: "creaone-native",
+        permission: "approval"
+      },
+      {
+        id: "n-custom-worker",
+        type: "role",
+        role: "custom-worker",
+        title: "自定义执行节点",
+        icon: "🤖",
+        x: 678,
+        y: 184,
+        harnessId: "codex",
+        permission: "worktree_write"
+      },
+      {
+        id: "n-custom-review",
+        type: "role",
+        role: "reviewer",
+        title: "自定义审测",
+        icon: "🔍",
+        x: 992,
+        y: 184,
+        harnessId: "claude-code",
+        permission: "read_only"
+      }
+    ],
+    edges: [
+      { id: "ce1", from: "n-custom-plan", to: "n-custom-gate", kind: "normal", label: "提交规划" },
+      { id: "ce2", from: "n-custom-gate", to: "n-custom-worker", kind: "normal", label: "放行执行" },
+      { id: "ce3", from: "n-custom-worker", to: "n-custom-review", kind: "normal", label: "提请审测" },
+      { id: "cloop-gate", from: "n-custom-gate", to: "n-custom-plan", kind: "loop", label: "门禁回跳" },
+      { id: "cloop-review", from: "n-custom-review", to: "n-custom-worker", kind: "loop", label: "审测回跳" }
+    ]
+  };
+
+  // activeEdgeIds 为空，且 fixing 阶段目标无法解析（无 nodeId 且非 frontend/backend），fixingTargets 为空
+  const unresolvedFixingRun = createSampleRun({
+    status: "fixing",
+    currentPhase: "fixing",
+    round: 2,
+    activeEdgeIds: [],
+    loopTriggered: true,
+    stages: [
+      {
+        id: "st-custom-fix",
+        phase: "fixing",
+        role: "custom-worker",
+        round: 2,
+        harnessId: "codex",
+        status: "running",
+        summary: "未知目标返工中"
+      }
+    ]
+  });
+
+  const unresolvedProj = projectWorkflowRunVisuals(unresolvedFixingRun, customGraph);
+  assert.equal(unresolvedProj.edgeStates["cloop-gate"], "idle");
+  assert.equal(unresolvedProj.edgeStates["cloop-review"], "idle");
+
+  // 对照验证：当 fixing 目标可解析时，兜底分支仅点亮命中的 loop 边
+  const resolvedFixingRun = createSampleRun({
+    status: "fixing",
+    currentPhase: "fixing",
+    round: 2,
+    activeEdgeIds: [],
+    loopTriggered: true,
+    stages: [
+      {
+        id: "st-custom-fix-resolved",
+        phase: "fixing",
+        role: "custom-worker",
+        nodeId: "n-custom-worker",
+        round: 2,
+        harnessId: "codex",
+        status: "running",
+        summary: "定向返工中"
+      }
+    ]
+  });
+
+  const resolvedProj = projectWorkflowRunVisuals(resolvedFixingRun, customGraph);
+  assert.equal(resolvedProj.edgeStates["cloop-review"], "loop-active");
+  assert.equal(resolvedProj.edgeStates["cloop-gate"], "idle");
+});
+
+test("三泳道甘特轴时间比例计算稳定且不溢出 100%", () => {
+  const metrics = computeTraceTimelineMetrics([
+    {
+      id: "t1",
+      lane: "input",
+      title: "注入边界",
+      status: "ok",
+      startedAt: "2026-12-07T10:00:00.000Z",
+      durationMs: 100
+    },
+    {
+      id: "t2",
+      lane: "model",
+      title: "推理规划",
+      status: "ok",
+      startedAt: "2026-12-07T10:00:00.100Z",
+      durationMs: 500
+    },
+    {
+      id: "t3",
+      lane: "tool",
+      title: "执行校验",
+      status: "ok",
+      startedAt: "2026-12-07T10:00:00.600Z",
+      durationMs: 400
+    }
+  ]);
+
+  assert.equal(metrics.totalDurationMs, 1000);
+  assert.equal(metrics.byLane.input[0].leftPct, 0);
+  assert.equal(metrics.byLane.input[0].widthPct, 10);
+  assert.equal(metrics.byLane.model[0].leftPct, 10);
+  assert.equal(metrics.byLane.model[0].widthPct, 50);
+  assert.equal(metrics.byLane.tool[0].leftPct, 60);
+  assert.equal(metrics.byLane.tool[0].widthPct, 40);
+});
+
+test("图结构合法性校验、自动排布与异构引擎色谱解析", () => {
+  const { nodes, edges } = buildDefaultStandardGraphElements();
+  assert.equal(validateWorkflowGraphDraft(nodes, edges).valid, true);
+
+  // 无 role 节点应拦截
+  const gateOnly = nodes.map((n) => ({ ...n, type: "gate" }));
+  assert.equal(validateWorkflowGraphDraft(gateOnly, []).valid, false);
+
+  // 自环连线应拦截
+  const selfLoopEdge = { id: "e-self", from: "n-plan", to: "n-plan", kind: "normal", label: "自环" };
+  assert.equal(validateWorkflowGraphDraft(nodes, [...edges, selfLoopEdge]).valid, false);
+
+  // 无效 loop-to 目标节点应拦截
+  const badOnFailNodes = nodes.map((n) =>
+    n.id === "n-review" ? { ...n, onFail: "loop-to:not-exists" } : n
+  );
+  assert.equal(validateWorkflowGraphDraft(badOnFailNodes, edges).valid, false);
+
+  // 自动排布应将标准节点恢复标准坐标，并将自定义节点排到下方安全区
+  const customNode = createDraftGraphNode("role", nodes);
+  const scrambled = [
+    ...nodes.map((n) => ({ ...n, x: 999, y: 999 })),
+    { ...customNode, x: 10, y: 10 }
+  ];
+  const layouted = autoLayoutStandardGraph(scrambled);
+  assert.equal(layouted.find((n) => n.id === "n-plan")?.x, 56);
+  assert.equal(layouted.find((n) => n.id === customNode.id)?.y, 470);
+
+  // 连线草稿与引擎色谱/权限解析
+  const newEdge = createDraftGraphEdge("n-plan", "n-fe", edges, "normal");
+  assert.ok(newEdge.id.startsWith("e-"));
+  assert.equal(resolveStudioEngineColor("codex").color, "var(--green)");
+  assert.equal(resolveStudioEngineColor("acp-custom-agent").shortLabel, "Custom Agent");
+  assert.equal(resolveNodePermissionMeta("worktree_write").shortLabel, "Worktree");
+});
+
+test("GraphCanvas 聚焦信号去重与节点居中坐标计算：相同 seq 不触发二次回跳", () => {
+  assert.equal(shouldApplyCanvasFocusSignal(null, 0), false);
+  assert.equal(shouldApplyCanvasFocusSignal({ nodeId: "", seq: 1 }, 0), false);
+  assert.equal(shouldApplyCanvasFocusSignal({ nodeId: "n-fe", seq: 0 }, 0), false);
+  assert.equal(shouldApplyCanvasFocusSignal({ nodeId: "n-fe", seq: 1 }, 0), true);
+  // 相同 seq（例如 SSE 刷新 nodes 引用但未发出新聚焦指令）严禁再次平移
+  assert.equal(shouldApplyCanvasFocusSignal({ nodeId: "n-fe", seq: 1 }, 1), false);
+  // 递增的新 seq 允许再次定位
+  assert.equal(shouldApplyCanvasFocusSignal({ nodeId: "n-review", seq: 2 }, 1), true);
+
+  const pos = computeCenteredViewportPosition({ x: 678, y: 84 }, { width: 1200, height: 800 }, 1);
+  assert.equal(pos.x, 600 - (678 + GRAPH_NODE_WIDTH / 2));
+  assert.equal(pos.y, 400 - (84 + GRAPH_NODE_HEIGHT / 2));
+});
+
+test("onWorkflowUpdated Checkpoint 刷新节流：仅在列表变化或首次进入终态时触发请求", () => {
+  // 1. 首次收到 planning 且无 checkpoint -> 不发请求
+  const step1 = shouldRefreshCheckpointsOnWorkflowUpdate(undefined, {
+    checkpointIds: [],
+    status: "planning"
+  });
+  assert.equal(step1.shouldFetch, false);
+
+  // 2. 产生第 1 个 checkpoint -> 触发请求
+  const step2 = shouldRefreshCheckpointsOnWorkflowUpdate(step1.nextState, {
+    checkpointIds: ["cp-1"],
+    status: "implementing"
+  });
+  assert.equal(step2.shouldFetch, true);
+
+  // 3. 流式输出期间重复推送相同 checkpointIds -> 不再重复请求
+  const step3 = shouldRefreshCheckpointsOnWorkflowUpdate(step2.nextState, {
+    checkpointIds: ["cp-1"],
+    status: "reviewing"
+  });
+  assert.equal(step3.shouldFetch, false);
+
+  // 4. 首次进入终态（即使 checkpointIds 未增减）-> 触发 1 次终态校准请求
+  const step4 = shouldRefreshCheckpointsOnWorkflowUpdate(step3.nextState, {
+    checkpointIds: ["cp-1"],
+    status: "completed"
+  });
+  assert.equal(step4.shouldFetch, true);
+
+  // 5. 重复推送相同终态 -> 不再触发
+  const step5 = shouldRefreshCheckpointsOnWorkflowUpdate(step4.nextState, {
+    checkpointIds: ["cp-1"],
+    status: "completed"
+  });
+  assert.equal(step5.shouldFetch, false);
+
+  // 6. 另一个未产生 checkpoint 但直接 failed 的任务首次进入终态 -> 触发 1 次
+  const failedFirst = shouldRefreshCheckpointsOnWorkflowUpdate(step1.nextState, {
+    checkpointIds: [],
+    status: "failed"
+  });
+  assert.equal(failedFirst.shouldFetch, true);
+});
+
+test("formatLiveElapsed 实时耗时格式化覆盖秒/分/小时与边界值", () => {
+  const start = "2026-12-07T10:00:00.000Z";
+  const baseMs = Date.parse(start);
+  assert.equal(formatLiveElapsed(undefined, baseMs), "");
+  assert.equal(formatLiveElapsed("invalid-date", baseMs), "");
+  assert.equal(formatLiveElapsed(start, baseMs - 5000), "0s");
+  assert.equal(formatLiveElapsed(start, baseMs + 24_000), "24s");
+  assert.equal(formatLiveElapsed(start, baseMs + 72_000), "1m 12s");
+  assert.equal(formatLiveElapsed(start, baseMs + 3725_000), "1h 2m 5s");
+});
+
+test("运行态实时活动提取：running/completed 工具轨迹、流式输出、挂起审批匹配与实时跑表", () => {
+  const { nodes, edges } = buildDefaultStandardGraphElements();
+  const graph = { nodes, edges };
+  const startIso = "2026-12-07T10:00:00.000Z";
+  const nowMs = Date.parse("2026-12-07T10:01:12.000Z");
+
+  // 1. 纯 extractLiveNodeActivity 各优先级验证
+  const completedSteps = Array.from({ length: 7 }, (_, idx) => ({
+    id: `tr-done-${idx}`,
+    lane: "tool",
+    title: "read_file",
+    status: "ok",
+    payload: "读取旧文件",
+    startedAt: startIso,
+    durationMs: 20
+  }));
+  const step8Trace = {
+    id: "tr-done-7",
+    lane: "tool",
+    title: "read_file",
+    status: "ok",
+    payload: "读取 workbench.tsx · 完成",
+    startedAt: startIso,
+    durationMs: 35
+  };
+  const completedAct = extractLiveNodeActivity({
+    traces: [...completedSteps, step8Trace]
+  });
+  assert.equal(completedAct.liveStepCount, 8);
+  assert.equal(completedAct.waitingApproval, false);
+  assert.equal(completedAct.subtitle, "已完成第 8 步 · 读取 workbench.tsx");
+
+  const runningReadAct = extractLiveNodeActivity({
+    traces: [
+      ...completedSteps,
+      {
+        id: "tr-read-live",
+        lane: "tool",
+        title: "read_file",
+        status: "running",
+        payload: "ChatStage.tsx",
+        startedAt: startIso,
+        durationMs: 0
+      }
+    ]
+  });
+  assert.equal(runningReadAct.subtitle, "📄 read_file · ChatStage.tsx");
+  assert.equal(runningReadAct.liveToolName, "read_file");
+
+  const modelAct = extractLiveNodeActivity({
+    output: "分析上下文完成\n\n实现图片灯箱预览…"
+  });
+  assert.equal(modelAct.subtitle, "💬 正在输出：实现图片灯箱预览…");
+  assert.equal(modelAct.liveStepCount, 0);
+
+  const emptyAct = extractLiveNodeActivity({ stageSummary: "" });
+  assert.equal(emptyAct.subtitle, "正在初始化上下文…");
+
+  // 2. 并行执行时挂起审批精准归属到阻塞节点（不误标正常运行的 sibling 节点与无关 turnId 审批）
+  const parallelRun = createSampleRun({
+    turnId: "turn-wf-live",
+    status: "implementing",
+    round: 1,
+    stages: [
+      {
+        id: "st-fe-live",
+        phase: "implementing",
+        role: "frontend",
+        round: 1,
+        harnessId: "antigravity",
+        modelId: "gemini-4-neon-high",
+        nodeId: "n-fe",
+        status: "running",
+        summary: "",
+        startedAt: startIso,
+        traces: [
+          {
+            id: "call-fe-read",
+            lane: "tool",
+            title: "read_file",
+            status: "running",
+            payload: "ChatStage.tsx",
+            startedAt: startIso,
+            durationMs: 0
+          }
+        ]
+      },
+      {
+        id: "st-be-live",
+        phase: "implementing",
+        role: "backend",
+        round: 1,
+        harnessId: "codex",
+        modelId: "gpt-5.3-codex",
+        nodeId: "n-be",
+        status: "running",
+        summary: "",
+        startedAt: "2026-12-07T10:00:48.000Z",
+        traces: [
+          {
+            id: "call-be-1",
+            lane: "tool",
+            title: "read_file",
+            status: "ok",
+            payload: "读取 server.ts",
+            startedAt: "2026-12-07T10:00:49.000Z",
+            durationMs: 40
+          },
+          {
+            id: "call-be-shell",
+            lane: "tool",
+            title: "run_command",
+            status: "running",
+            payload: "npm test",
+            startedAt: "2026-12-07T10:00:52.000Z",
+            durationMs: 0
+          }
+        ]
+      }
+    ]
+  });
+
+  const proj = projectWorkflowRunVisuals(parallelRun, graph, {
+    nowMs,
+    pendingApprovals: [
+      {
+        approvalId: "appr-other-turn",
+        sessionId: "sess-1",
+        turnId: "turn-other-chat",
+        callId: "call-other",
+        toolName: "run_shell",
+        riskLevel: "L3",
+        commandOrPath: "rm -rf tmp",
+        title: "无关对话审批",
+        detail: "不应匹配到当前流水线"
+      },
+      {
+        approvalId: "appr-be-npm",
+        sessionId: "sess-1",
+        turnId: "turn-wf-live",
+        callId: "call-be-shell",
+        toolName: "run_shell",
+        riskLevel: "L3",
+        commandOrPath: "npm test",
+        title: "执行测试命令",
+        detail: "需要批准"
+      }
+    ]
+  });
+
+  // 前端节点保持自身实时进度与 1m 12s 计时
+  assert.equal(proj.nodeVisuals["n-fe"].status, "running");
+  assert.equal(proj.nodeVisuals["n-fe"].waitingApproval, undefined);
+  assert.equal(proj.nodeVisuals["n-fe"].subtitle, "📄 read_file · ChatStage.tsx");
+  assert.equal(proj.nodeVisuals["n-fe"].durationText, "1m 12s");
+  assert.equal(proj.nodeVisuals["n-fe"].liveStepCount, 1);
+
+  // 后端节点被匹配为审批阻塞态并排到监控条首位
+  assert.equal(proj.nodeVisuals["n-be"].status, "running");
+  assert.equal(proj.nodeVisuals["n-be"].waitingApproval, true);
+  assert.equal(proj.nodeVisuals["n-be"].subtitle, "⏳ 等待审批：npm test");
+  assert.equal(proj.nodeVisuals["n-be"].durationText, "24s");
+  assert.equal(proj.nodeVisuals["n-be"].liveStepCount, 2);
+  assert.equal(proj.sortedMonitorNodes[0].node.id, "n-be");
+});
+
+test("审测节点字幕清洗：优先取结构化 latestReview.summary 并过滤原始 Markdown/JSON 围栏", () => {
+  const { nodes, edges } = buildDefaultStandardGraphElements();
+  const graph = { nodes, edges };
+
+  // 1. 存在 latestReview.summary 时即使 stage.summary 含 ```json 也不暴露原始 JSON
+  const haltedWithReview = createSampleRun({
+    status: "halted",
+    haltReason: "contract_conflict",
+    stages: [
+      {
+        id: "st-rev-1",
+        phase: "reviewing",
+        role: "reviewer",
+        round: 1,
+        harnessId: "claude-code",
+        modelId: "claude-opus",
+        nodeId: "n-review",
+        status: "completed",
+        summary: '```json\n{\n  "passed": false,\n  "issues": [{ "owner": "contract" }]\n}\n```'
+      }
+    ],
+    reviews: [
+      {
+        round: 1,
+        passed: false,
+        summary: "检出跨端附件契约冲突，已触发熔断",
+        issues: [
+          {
+            id: "ISS-CONTRACT",
+            severity: "blocker",
+            owner: "contract",
+            summary: "前后端未对接附件字段"
+          }
+        ],
+        finishedAt: "2026-12-07T10:02:00.000Z"
+      }
+    ]
+  });
+  const proj1 = projectWorkflowRunVisuals(haltedWithReview, graph);
+  assert.equal(proj1.nodeVisuals["n-review"].status, "failed");
+  assert.equal(proj1.nodeVisuals["n-review"].subtitle, "检出跨端附件契约冲突，已触发熔断");
+  assert.equal(proj1.nodeVisuals["n-review"].subtitle.includes("```"), false);
+
+  // 2. 即使缺少 reviews，仅剩截断的 ```json 片段也能安全清洗或回退中文提示
+  assert.equal(sanitizeNodeSubtitle('```json\n{ "passed": false, "summary": "存在阻断缺陷" }\n```'), "存在阻断缺陷");
+  assert.equal(sanitizeNodeSubtitle('```json\n{ "passed": false, "issues": ['), "");
+  const haltedWithoutReview = createSampleRun({
+    status: "halted",
+    haltReason: "contract_conflict",
+    stages: [
+      {
+        id: "st-rev-2",
+        phase: "reviewing",
+        role: "reviewer",
+        round: 1,
+        harnessId: "claude-code",
+        modelId: "claude-opus",
+        nodeId: "n-review",
+        status: "failed",
+        summary: '```json\n{ "passed": false, "issues": ['
+      }
+    ],
+    reviews: []
+  });
+  const proj2 = projectWorkflowRunVisuals(haltedWithoutReview, graph);
+  assert.equal(proj2.nodeVisuals["n-review"].subtitle, "审测未通过并熔断");
+});

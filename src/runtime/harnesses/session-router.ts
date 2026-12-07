@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
-import { hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
+import { fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
-  HarnessId, HarnessSwitchedPayload, Input, Publish, RevertCheckpointInput, Session, Snapshot, StreamEvents,
+  AttachmentMeta, HarnessId, HarnessSwitchedPayload, Input, Publish, RevertCheckpointInput, Session, Snapshot, StreamEvents,
   SwitchSessionHarnessInput, SwitchSessionHarnessResult,
 } from '../../shared/contract.ts';
 import { ApiError, apiError } from '../../shared/errors.ts';
@@ -13,6 +13,8 @@ import type { GitCheckpoints } from '../../storage/git-checkpoints.ts';
 import type { Snapshots } from '../../storage/snapshots.ts';
 import { assessShellCommand } from '../../tools/shell-tool.ts';
 import type { PermissionGate } from '../permission-gate.ts';
+import type { AttachmentStore } from '../attachments.ts';
+import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '../attachment-prompt.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
@@ -43,12 +45,13 @@ export class SessionRouter {
   private readonly shutdown = new AbortController();
   private readonly orchestrator?: OrchestratorEngine;
   private readonly orchestratorMcp?: OrchestratorMcpServer;
+  private readonly attachments?: AttachmentStore;
   readonly gate: PermissionGate;
 
   constructor(options: {
     store: Store; native: NativeAdapter; registry: HarnessRegistry; checkpoints: GitCheckpoints;
     snapshots: Snapshots; gate: PermissionGate; publish: Publish;
-    orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer;
+    orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
   }) {
     this.store = options.store;
     this.native = options.native;
@@ -59,6 +62,7 @@ export class SessionRouter {
     this.gate = options.gate;
     this.orchestrator = options.orchestrator;
     this.orchestratorMcp = options.orchestratorMcp;
+    this.attachments = options.attachments;
   }
 
   isActive(id: string) {
@@ -154,7 +158,29 @@ export class SessionRouter {
     const external = target !== NATIVE_HARNESS;
     const executablePath = external ? resolveHarnessExecutable(target, config) : null;
     if (external && !executablePath) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
-    const attached = external ? (input.attachedFiles ?? []).map(path => workspacePath(rootPath, path, false, this.snapshots.home)) : [];
+    const attachedPaths: string[] = [];
+    const attachedFiles: string[] = [];
+    const attachmentMetas: AttachmentMeta[] = [];
+    let effectiveContent = input.content;
+    if (external) {
+      const refs = normalizeAttachments(input);
+      effectiveContent = input.content.trim() ? input.content : (refs.length ? defaultAttachmentPrompt : input.content);
+      for (const ref of refs) {
+        if ('path' in ref) {
+          const resolved = workspacePath(rootPath, ref.path, false, this.snapshots.home);
+          attachedPaths.push(resolved);
+          attachedFiles.push(ref.path);
+          attachmentMetas.push(pathAttachment(ref.path, fileInfo(resolved)?.size ?? 0));
+          continue;
+        }
+        if (!this.attachments) throw new ApiError(50001, '附件存储未初始化');
+        const meta = this.attachments.readMeta(id, ref.id);
+        if (meta.kind !== ref.kind) throw new ApiError(40001, '附件类型不匹配');
+        const tempPath = this.attachments.materializeTemp(id, ref.id);
+        attachedPaths.push(meta.kind === 'image' ? '[图片] ' + meta.name + ': ' + tempPath : meta.name + ': ' + tempPath);
+        attachmentMetas.push(meta);
+      }
+    }
     const mode = this.handoff.mode(session, binding, history);
     const needsFallbackHandoff = adapter.kind === 'acp' && Boolean(binding?.externalSessionId);
     let checkpoint: CheckpointRecord | undefined;
@@ -191,7 +217,7 @@ export class SessionRouter {
       this.saveSelection(session, target, modelId, providerId, event);
     };
     const request: HarnessTurnRequest = {
-      sessionId: id, turnId, cwd, input: { ...input, modelId: modelId || undefined, providerId },
+      sessionId: id, turnId, cwd, input: { ...input, content: effectiveContent, modelId: modelId || undefined, providerId },
       modelId, executablePath: executablePath ?? undefined, signal: controller.signal,
       externalSessionId: binding?.externalSessionId ?? undefined,
       depth: 0,
@@ -207,10 +233,12 @@ export class SessionRouter {
         onAccept();
         const updated = input.scene || input.permissionMode
           ? this.store.updateSession(id, { scene: input.scene, permissionMode: input.permissionMode }) : this.store.session(id);
-        this.store.append(id, 'user', 'user_message', { turnId, content: input.content, attachedFiles: input.attachedFiles ?? [] });
+        this.store.append(id, 'user', 'user_message', {
+          turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas,
+        });
         return updated;
       });
-      request.systemAppend = this.externalSystemPrompt(next, rootPath, attached,
+      request.systemAppend = this.externalSystemPrompt(next, rootPath, attachedPaths,
         adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), request.depth);
       if (adapter.kind === 'acp') release = this.registry.retain(adapter);
       task = Promise.resolve().then(() => this.runExternal(adapter, next, request, beforeTurn, afterTurn, synchronize,

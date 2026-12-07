@@ -21,6 +21,7 @@ async function fixture(t, respond = () => '已完成', options = {}) {
   const home = mkdtempSync(join(tmpdir(), 'creaone-workflow-'));
   const root = join(home, 'repo');
   const data = join(home, 'data');
+  const islandBridgePath = options.bridge ? join(home, 'island.json') : null;
   mkdirSync(root);
   execFileSync('git', ['-C', root, 'init', '-q']);
   const fake = await startFakeModel({ async respond(context) {
@@ -32,7 +33,7 @@ async function fixture(t, respond = () => '已完成', options = {}) {
   } });
   let runtime;
   const start = async () => {
-    runtime = await startRuntime({ host: createKeychain(), home: data, externalHarnesses: options.externalHarnesses ?? [] });
+    runtime = await startRuntime({ host: createKeychain(), home: data, externalHarnesses: options.externalHarnesses ?? [], islandBridgePath });
   };
   t.after(async () => { await runtime?.close(); await fake.close(); rmSync(home, { recursive: true, force: true }); });
   await start();
@@ -64,14 +65,14 @@ async function fixture(t, respond = () => '已完成', options = {}) {
   const subscribe = async () => stream(await fetch(runtime.config.baseUrl + path + '/stream', {
     headers: { Authorization: 'Bearer ' + runtime.config.token }, signal: AbortSignal.timeout(25_000),
   }));
-  return { root, data, workspace, api, path, workflow, configure, launch, latest, subscribe, fake,
+  return { root, data, workspace, api, path, workflow, configure, launch, latest, subscribe, fake, islandBridgePath,
     restart: async prepare => { await runtime.close(); await prepare?.(); await start(); } };
 }
 
 const terminal = run => ['completed', 'halted', 'failed', 'cancelled'].includes(run.status);
 
 test('编排预设、配置校验与持久化，预检按模式拦截并仅对本次运行回退', async t => {
-  const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review());
+  const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review(), { bridge: true });
   assert.deepEqual((await f.api('/orchestration/presets')).data?.map(p => p.id),
     ['all-star', 'claude-codex', 'deepseek-opencode', 'creaone-native-only']);
   assert.equal((await f.api('/orchestration/profile')).data.presetId, 'all-star');
@@ -88,7 +89,10 @@ test('编排预设、配置校验与持久化，预检按模式拦截并仅对�
   assert.equal(accepted.data.profileSnapshot.roles.planner.modelId, 'primary');
   assert.equal(accepted.data.profileSnapshot.roles.backend.harnessId, 'codex');
   const gate = await f.latest(run => run.status === 'awaiting_approval');
+  const readIsland = () => JSON.parse(readFileSync(f.islandBridgePath, 'utf8')).agents;
+  assert.ok(readIsland().some(agent => agent.id === 'gate-' + gate.id && agent.phase === 'waiting' && agent.needsApproval));
   await f.api(f.workflow + gate.id + '/abort', 'POST', {});
+  assert.ok(readIsland().every(agent => agent.id !== 'gate-' + gate.id));
   assert.equal((await f.api('/orchestration/profile')).data.roles.planner.harnessId, 'antigravity');
   assert.equal((await f.configure({ maxReviewRounds: 2, roles: { planner: { extraPrompt: '补充规则' } } })).code, 0);
   await f.restart();
@@ -298,3 +302,113 @@ test('禁用工作树时串行实现，本轮审测无有效 JSON 时定向返�
   assert.equal(done.reviews[0].issues[0].owner, 'backend');
   assert.deepEqual(done.checkpointIds, []);
 });
+
+test('规划代理无文本输出时标记规划阶段为失败并透出失败工具原因', { timeout: 20000 }, async t => {
+  const emptyPlanner = {
+    id: 'antigravity',
+    name: 'Antigravity 测试引擎',
+    capabilities: { canBeMaster: true, canInjectMcp: false, supportsResume: false, supportsApprovals: true, supportsStreaming: true, supportsOfficeAndBrowser: false },
+    async probe() { return { id: this.id, name: this.name, available: true, authenticated: true, defaultModel: 'test-model' }; },
+    async run(_request, callbacks) {
+      callbacks.bind('empty-planner');
+      callbacks.emit('tool_call', { callId: 'c1', toolName: 'mcp_fast_search', args: {}, riskLevel: 'L3' });
+      callbacks.emit('tool_result', { callId: 'c1', toolName: 'mcp_fast_search', ok: false, output: null, summary: '权限拒绝：mcp_fast', durationMs: 12 });
+    },
+  };
+  const f = await fixture(t, () => review(), { externalHarnesses: [emptyPlanner] });
+  await f.configure({ roles: { planner: { harnessId: 'antigravity', modelId: 'test-model' } } });
+  const { code } = await f.launch('触发空规划', { mode: 'frontend_only' });
+  assert.equal(code, 0);
+  const failed = await f.latest(terminal);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.errorMessage ?? '', /规划代理未输出规格书/u);
+  assert.match(failed.errorMessage ?? '', /权限拒绝：mcp_fast/u);
+  const planStage = failed.stages.find(stage => stage.phase === 'planning');
+  assert.equal(planStage?.status, 'failed');
+});
+
+test('规划代理首次空输出时自动带纠偏提示重试 1 次并成功推进', { timeout: 20000 }, async t => {
+  const prompts = [];
+  const retryPlanner = {
+    id: 'antigravity',
+    name: 'Antigravity 测试引擎',
+    capabilities: { canBeMaster: true, canInjectMcp: false, supportsResume: false, supportsApprovals: true, supportsStreaming: true, supportsOfficeAndBrowser: false },
+    async probe() { return { id: this.id, name: this.name, available: true, authenticated: true, defaultModel: 'test-model' }; },
+    async run(request, callbacks) {
+      prompts.push(request.input.content);
+      callbacks.bind('retry-planner-' + prompts.length);
+      if (prompts.length === 1) {
+        callbacks.emit('tool_call', { callId: 'c1', toolName: 'run_shell', args: {}, riskLevel: 'L3' });
+        callbacks.emit('tool_result', { callId: 'c1', toolName: 'run_shell', ok: false, output: null, summary: '复合命令被拒', durationMs: 8 });
+        return;
+      }
+      callbacks.emit('text_delta', { delta: plan });
+    },
+  };
+  const f = await fixture(t, () => review(), { externalHarnesses: [retryPlanner] });
+  await f.configure({ roles: { planner: { harnessId: 'antigravity', modelId: 'test-model' } } });
+  const { code, data: started } = await f.launch('触发空输出重试', { mode: 'frontend_only' });
+  assert.equal(code, 0);
+  const gate = await f.latest(run => run.id === started.id && run.status === 'awaiting_approval');
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /上次尝试未产出有效回复内容/u);
+  assert.match(prompts[1], /复合命令被拒/u);
+  const planStages = gate.stages.filter(stage => stage.phase === 'planning');
+  assert.deepEqual(planStages.map(stage => stage.status), ['failed', 'completed']);
+  assert.match(gate.specMd, /实现工作流/u);
+  await f.api(f.workflow + gate.id + '/abort', 'POST', {});
+});
+
+for (const phase of ['implementing', 'fixing']) {
+  for (const succeeds of [true, false]) {
+    test(`${phase} 空产出且工具失败时只重试一次，${succeeds ? '成功后继续' : '仍为空时失败'}`, { timeout: 30000 }, async t => {
+      const attempts = [];
+      let planningPrompt;
+      const worker = {
+        id: 'antigravity',
+        name: 'Antigravity 测试引擎',
+        capabilities: { canBeMaster: true, canInjectMcp: false, supportsResume: false, supportsApprovals: true,
+          supportsStreaming: true, supportsOfficeAndBrowser: false },
+        async probe() { return { id: this.id, name: this.name, available: true, authenticated: true, defaultModel: 'test-model' }; },
+        async run(request, callbacks) {
+          if (!request.input.content.startsWith('[' + phase + '/')) {
+            callbacks.emit('text_delta', { delta: '已实现' });
+            return;
+          }
+          attempts.push(request);
+          if (attempts.length === 2) {
+            if (succeeds) callbacks.emit('text_delta', { delta: '纠偏后完成' });
+            return;
+          }
+          callbacks.emit('tool_call', { callId: 'c1', toolName: 'run_shell', args: {}, riskLevel: 'L3' });
+          callbacks.emit('tool_result', { callId: 'c1', toolName: 'run_shell', ok: false, output: null,
+            summary: '复合命令被拒', durationMs: 8 });
+        },
+      };
+      const f = await fixture(t, ({ task }) => {
+        if (task.startsWith('[planning/')) {
+          planningPrompt = task;
+          return plan;
+        }
+        if (phase === 'fixing' && task.startsWith('[reviewing/reviewer/1]')) return review(issue('backend'));
+        return review();
+      }, { externalHarnesses: [worker] });
+      await f.configure({ requirePlanApproval: false, roles: { backend: { harnessId: 'antigravity', modelId: 'test-model' } } });
+      assert.equal((await f.launch('验证实现空产出', { mode: 'backend_only' })).code, 0);
+      const done = await f.latest(terminal);
+      assert.equal(done.status, succeeds ? 'completed' : 'failed', done.errorMessage);
+      assert.equal(attempts.length, 2);
+      assert.match(planningPrompt, /文件引用和修改目标.*相对路径/u);
+      assert.match(attempts[0].systemAppend, /相对路径.*单条简单命令/u);
+      assert.match(attempts[1].input.content, /run_shell.*复合命令被拒/u);
+      assert.match(attempts[1].input.content, /禁止.*复合命令.*绝对路径/u);
+      const stages = done.stages.filter(stage => stage.phase === phase);
+      assert.deepEqual(stages.map(stage => stage.status), ['failed', succeeds ? 'completed' : 'failed']);
+      assert.match(stages[0].summary, /run_shell.*复合命令被拒/u);
+      if (!succeeds) {
+        assert.match(stages[1].summary, /run_shell.*复合命令被拒/u);
+        assert.match(done.errorMessage, /run_shell.*复合命令被拒/u);
+      }
+    });
+  }
+}

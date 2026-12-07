@@ -9,6 +9,10 @@ import { useWorkbench } from "../stores/workbench";
 export const TitleBar: React.FC = () => {
   const {
     theme,
+    mainView,
+    setMainView,
+    hasActiveWorkflow,
+    sessionWorkflows,
     rightCollapsed,
     runtimeStatus,
     runtimeError,
@@ -21,6 +25,8 @@ export const TitleBar: React.FC = () => {
     openSettings,
     pushToast
   } = useWorkbench();
+
+  const latestWorkflow = sessionWorkflows[0] ?? null;
 
   // 开发态手动调试 Runtime 连接弹窗
   const [connDialogOpen, setConnDialogOpen] = useState(false);
@@ -124,6 +130,35 @@ export const TitleBar: React.FC = () => {
             />
             <span>{statusText}</span>
           </button>
+
+          {/* 主视图切换胶囊：对话工作台 ↔ 编排指挥台 */}
+          <nav className="titlebar-view-switcher" role="tablist" aria-label="主工作区视图">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mainView === "chat"}
+              className={`titlebar-view-tab ${mainView === "chat" ? "active" : ""}`}
+              onClick={() => setMainView("chat")}
+            >
+              💬 对话工作台
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mainView === "studio"}
+              className={`titlebar-view-tab ${mainView === "studio" ? "active" : ""}`}
+              onClick={() => setMainView("studio")}
+            >
+              {hasActiveWorkflow && (
+                <span
+                  className={`studio-live-dot ${
+                    latestWorkflow?.status === "awaiting_approval" ? "waiting" : "running"
+                  }`}
+                />
+              )}
+              🧭 编排指挥台
+            </button>
+          </nav>
         </div>
 
         {/* 中间：精简工作空间面包屑 */}
@@ -147,15 +182,17 @@ export const TitleBar: React.FC = () => {
             {theme === "light" ? "☀" : "☾"}
           </button>
 
-          <button
-            type="button"
-            className="icon-btn compact"
-            onClick={toggleRightPanel}
-            title={rightCollapsed ? "展开右侧上下文面板" : "收起右侧上下文面板"}
-            aria-label="切换右侧面板"
-          >
-            {rightCollapsed ? "◧" : "◨"}
-          </button>
+          {mainView === "chat" && (
+            <button
+              type="button"
+              className="icon-btn compact"
+              onClick={toggleRightPanel}
+              title={rightCollapsed ? "展开右侧上下文面板" : "收起右侧上下文面板"}
+              aria-label="切换右侧面板"
+            >
+              {rightCollapsed ? "◧" : "◨"}
+            </button>
+          )}
 
           <button type="button" className="icon-btn primary" onClick={() => openSettings("plugins")}>
             ⚙ 设置

@@ -1,0 +1,237 @@
+/**
+ * 输入框文本与附件草稿序列化、限额校验及外部 Store 生命周期单元测试
+ */
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  COMPOSER_TEXT_STORAGE_KEY,
+  MAX_DRAFT_SESSIONS,
+  MAX_DRAFT_TEXT_LENGTH,
+  NEW_SESSION_DRAFT_KEY,
+  createComposerTextStore,
+  draftKeyForSession,
+  parseAttachmentDrafts,
+  parseTextDrafts,
+  serializeAttachmentDrafts,
+  serializeTextDrafts
+} from "../src/utils/composerDraft.ts";
+import { MAX_ATTACHMENTS_PER_MESSAGE } from "../src/utils/attachments.ts";
+
+function makeMemoryStorage(initial = {}) {
+  const data = new Map(Object.entries(initial));
+  return {
+    getItem(key) {
+      return data.has(key) ? data.get(key) : null;
+    },
+    setItem(key, value) {
+      data.set(key, String(value));
+    },
+    removeItem(key) {
+      data.delete(key);
+    },
+    _data: data
+  };
+}
+
+test("draftKeyForSession 统一映射空会话与常规会话键", () => {
+  assert.equal(draftKeyForSession(null), NEW_SESSION_DRAFT_KEY);
+  assert.equal(draftKeyForSession(undefined), NEW_SESSION_DRAFT_KEY);
+  assert.equal(draftKeyForSession(""), NEW_SESSION_DRAFT_KEY);
+  assert.equal(draftKeyForSession("   "), NEW_SESSION_DRAFT_KEY);
+  assert.equal(draftKeyForSession("sess-alpha"), "sess-alpha");
+});
+
+test("serializeTextDrafts / parseTextDrafts 容错解析、截断超长文本并按时间保留最多 30 个会话", () => {
+  assert.deepEqual(parseTextDrafts(null), {});
+  assert.deepEqual(parseTextDrafts(""), {});
+  assert.deepEqual(parseTextDrafts("{broken json"), {});
+  assert.deepEqual(parseTextDrafts("[]"), {});
+  assert.deepEqual(parseTextDrafts("123"), {});
+
+  // 超长文本自动截断到 MAX_DRAFT_TEXT_LENGTH
+  const overLong = "A".repeat(MAX_DRAFT_TEXT_LENGTH + 500);
+  const serializedLong = serializeTextDrafts({
+    "sess-1": { text: overLong, updatedAt: 1000 },
+    "sess-empty": { text: "", updatedAt: 2000 }
+  });
+  const parsedLong = parseTextDrafts(serializedLong);
+  assert.equal(parsedLong["sess-1"].text.length, MAX_DRAFT_TEXT_LENGTH);
+  assert.equal("sess-empty" in parsedLong, false);
+
+  // 超过 MAX_DRAFT_SESSIONS 时保留最近更新的 30 条
+  const many = {};
+  for (let i = 0; i < MAX_DRAFT_SESSIONS + 10; i += 1) {
+    many[`sess-${i}`] = { text: `msg-${i}`, updatedAt: i + 1 };
+  }
+  const parsedMany = parseTextDrafts(serializeTextDrafts(many));
+  const keys = Object.keys(parsedMany);
+  assert.equal(keys.length, MAX_DRAFT_SESSIONS);
+  assert.equal(parsedMany[`sess-${MAX_DRAFT_SESSIONS + 9}`].text, `msg-${MAX_DRAFT_SESSIONS + 9}`);
+  assert.equal("sess-0" in parsedMany, false);
+});
+
+test("serializeAttachmentDrafts / parseAttachmentDrafts 仅持久化 ready 元数据并剔除 previewUrl 与非就绪项", () => {
+  assert.deepEqual(parseAttachmentDrafts(null), {});
+  assert.deepEqual(parseAttachmentDrafts("{invalid"), {});
+
+  const serverImgId = "0123456789abcdef01234567";
+  const serverFileId = "fedcba9876543210fedcba98";
+  const serialized = serializeAttachmentDrafts({
+    "sess-a": [
+      {
+        id: serverImgId,
+        kind: "image",
+        name: "shot.png",
+        mime: "image/png",
+        size: 4096,
+        width: 800,
+        height: 600,
+        previewUrl: "blob:http://localhost/dead-after-restart",
+        status: "ready"
+      },
+      {
+        id: "wsfile-1",
+        kind: "file",
+        name: "src/app.ts",
+        path: "src/app.ts",
+        mime: "text/typescript",
+        size: 512,
+        status: "ready"
+      },
+      {
+        id: serverFileId,
+        kind: "file",
+        name: "doc.pdf",
+        mime: "application/pdf",
+        size: 1024,
+        status: "ready"
+      },
+      {
+        id: "img-temp-uploading",
+        kind: "image",
+        name: "uploading.png",
+        mime: "image/png",
+        size: 123,
+        previewUrl: "blob:uploading",
+        status: "uploading"
+      },
+      {
+        id: "img-temp-failed",
+        kind: "image",
+        name: "failed.png",
+        mime: "image/png",
+        size: 123,
+        status: "failed",
+        error: "network error"
+      },
+      {
+        id: "local-image-without-server-id",
+        kind: "image",
+        name: "local.png",
+        mime: "image/png",
+        size: 123,
+        status: "ready"
+      }
+    ]
+  });
+
+  // 确认序列化结果中不含 blob: 或 previewUrl
+  assert.equal(serialized.includes("blob:"), false);
+  assert.equal(serialized.includes("previewUrl"), false);
+
+  const restored = parseAttachmentDrafts(serialized);
+  assert.equal(restored["sess-a"].length, 3);
+  assert.deepEqual(restored["sess-a"][0], {
+    id: serverImgId,
+    kind: "image",
+    name: "shot.png",
+    mime: "image/png",
+    size: 4096,
+    width: 800,
+    height: 600,
+    status: "ready"
+  });
+  assert.equal(restored["sess-a"][0].previewUrl, undefined);
+  assert.equal(restored["sess-a"][1].path, "src/app.ts");
+  assert.equal(restored["sess-a"][2].id, serverFileId);
+
+  // 单会话附件上限截断（MAX_ATTACHMENTS_PER_MESSAGE）
+  const overflowList = Array.from({ length: MAX_ATTACHMENTS_PER_MESSAGE + 5 }, (_, idx) => ({
+    id: `wsfile-${idx}`,
+    kind: "file",
+    name: `f${idx}.ts`,
+    path: `src/f${idx}.ts`,
+    mime: "text/plain",
+    size: 10,
+    status: "ready"
+  }));
+  const capped = parseAttachmentDrafts(serializeAttachmentDrafts({ "sess-b": overflowList }));
+  assert.equal(capped["sess-b"].length, MAX_ATTACHMENTS_PER_MESSAGE);
+});
+
+test("createComposerTextStore 支持按会话隔离订阅、迁移、清理、裁剪与存储异常静默降级", () => {
+  const storage = makeMemoryStorage();
+  const store = createComposerTextStore({ storage, debounceMs: 50 });
+
+  let notifyA = 0;
+  let notifyB = 0;
+  const unsubA = store.subscribe("sess-a", () => {
+    notifyA += 1;
+  });
+  const unsubB = store.subscribe("sess-b", () => {
+    notifyB += 1;
+  });
+
+  store.setText("sess-a", "草稿 AAA");
+  assert.equal(store.getText("sess-a"), "草稿 AAA");
+  assert.equal(store.getText("sess-b"), "");
+  assert.equal(notifyA, 1);
+  assert.equal(notifyB, 0);
+
+  // 新建会话迁移 __new__ -> sess-new
+  store.setText(NEW_SESSION_DRAFT_KEY, "新建会话前的输入");
+  assert.equal(store.move(NEW_SESSION_DRAFT_KEY, "sess-new"), "sess-new");
+  assert.equal(store.getText(NEW_SESSION_DRAFT_KEY), "");
+  assert.equal(store.getText("sess-new"), "新建会话前的输入");
+
+  // flush 立即落盘后，新建 store 实例可从存储恢复（模拟应用重启/组件卸载重建）
+  store.flush();
+  assert.ok(storage.getItem(COMPOSER_TEXT_STORAGE_KEY));
+
+  const rehydrated = createComposerTextStore({ storage, debounceMs: 50 });
+  assert.equal(rehydrated.getText("sess-a"), "草稿 AAA");
+  assert.equal(rehydrated.getText("sess-new"), "新建会话前的输入");
+
+  // prune 保留有效会话与 __new__，移除已删除会话
+  rehydrated.setText(NEW_SESSION_DRAFT_KEY, "保留新草稿");
+  rehydrated.prune(new Set(["sess-new"]));
+  assert.equal(rehydrated.getText("sess-a"), "");
+  assert.equal(rehydrated.getText("sess-new"), "新建会话前的输入");
+  assert.equal(rehydrated.getText(NEW_SESSION_DRAFT_KEY), "保留新草稿");
+
+  // clearAll 清空内存与存储
+  rehydrated.clearAll();
+  assert.equal(rehydrated.getText("sess-new"), "");
+  assert.equal(storage.getItem(COMPOSER_TEXT_STORAGE_KEY), null);
+
+  unsubA();
+  unsubB();
+
+  // 存储写入抛出配额异常时静默降级，不影响内存读写
+  const brokenStorage = {
+    getItem() {
+      throw new Error("SecurityError");
+    },
+    setItem() {
+      throw new Error("QuotaExceededError");
+    },
+    removeItem() {
+      throw new Error("QuotaExceededError");
+    }
+  };
+  const safeStore = createComposerTextStore({ storage: brokenStorage, debounceMs: 10 });
+  safeStore.setText("sess-x", "不受存储异常影响");
+  safeStore.flush();
+  assert.equal(safeStore.getText("sess-x"), "不受存储异常影响");
+});

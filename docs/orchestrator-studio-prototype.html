@@ -1,0 +1,2801 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CreaOne 编排指挥台原型</title>
+  <style>
+    /* ============================================================================
+       CreaOne 暖瓷精工 × 编排指挥台设计令牌（严格延续 tokens.css 明暗双主题）
+       ============================================================================ */
+    :root {
+      --bg-shell: #f3f1ec;
+      --bg-panel: #faf9f6;
+      --bg-elevated: #ffffff;
+      --bg-muted: #ebe8e0;
+      --bg-hover: rgba(24, 23, 21, 0.048);
+      --border-hairline: #e3dfd7;
+      --border-strong: #cfc9bd;
+      --text-primary: #181715;
+      --text-secondary: #66625b;
+      --text-muted: #938e85;
+      --accent: #d9532f;
+      --accent-soft: rgba(217, 83, 47, 0.11);
+      --accent-hover: #c24523;
+      --green: #1d7a56;
+      --green-soft: rgba(29, 122, 86, 0.11);
+      --amber: #c27812;
+      --amber-soft: rgba(194, 120, 18, 0.12);
+      --red: #c93b30;
+      --red-soft: rgba(201, 59, 48, 0.11);
+      --blue: #2563eb;
+      --blue-soft: rgba(37, 99, 235, 0.11);
+      --indigo: #4f46e5;
+      --indigo-soft: rgba(79, 70, 229, 0.11);
+      --copper: #b45309;
+      --copper-soft: rgba(180, 83, 9, 0.12);
+      --slate: #4c4a44;
+      --slate-soft: rgba(76, 74, 68, 0.11);
+
+      --grid-dot: rgba(128, 120, 106, 0.16);
+      --grid-major: rgba(128, 120, 106, 0.08);
+      --wt-bg: rgba(29, 122, 86, 0.045);
+      --wt-border: rgba(29, 122, 86, 0.36);
+
+      --shadow-sm: 0 1px 2px rgba(24, 23, 21, 0.05);
+      --shadow-md: 0 8px 24px rgba(24, 23, 21, 0.08);
+      --shadow-lg: 0 18px 46px rgba(24, 23, 21, 0.14);
+
+      --font-sans: "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --font-serif: "Instrument Serif", "Songti SC", "SimSun", Georgia, serif;
+      --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
+
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    html[data-theme="dark"] {
+      --bg-shell: #131312;
+      --bg-panel: #191816;
+      --bg-elevated: #21201d;
+      --bg-muted: #262521;
+      --bg-hover: rgba(236, 234, 228, 0.06);
+      --border-hairline: #2d2b27;
+      --border-strong: #413e38;
+      --text-primary: #eceae4;
+      --text-secondary: #a8a399;
+      --text-muted: #767168;
+      --accent: #e5633f;
+      --accent-soft: rgba(229, 99, 63, 0.15);
+      --accent-hover: #f0724f;
+      --green: #38a87c;
+      --green-soft: rgba(56, 168, 124, 0.15);
+      --amber: #e29d38;
+      --amber-soft: rgba(226, 157, 56, 0.16);
+      --red: #e2584d;
+      --red-soft: rgba(226, 88, 77, 0.16);
+      --blue: #60a5fa;
+      --blue-soft: rgba(96, 165, 250, 0.15);
+      --indigo: #818cf8;
+      --indigo-soft: rgba(129, 140, 248, 0.15);
+      --copper: #f59e0b;
+      --copper-soft: rgba(245, 158, 11, 0.15);
+      --slate: #a8a399;
+      --slate-soft: rgba(168, 163, 153, 0.14);
+
+      --grid-dot: rgba(236, 234, 228, 0.08);
+      --grid-major: rgba(236, 234, 228, 0.045);
+      --wt-bg: rgba(56, 168, 124, 0.06);
+      --wt-border: rgba(56, 168, 124, 0.35);
+
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.38);
+      --shadow-lg: 0 24px 56px rgba(0, 0, 0, 0.56);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; width: 100%; overflow: hidden; }
+    body {
+      font-family: var(--font-sans);
+      background: var(--bg-shell);
+      color: var(--text-primary);
+      font-size: 13px;
+      line-height: 1.5;
+      font-variant-numeric: tabular-nums;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    button, input, select, textarea { font-family: inherit; color: inherit; outline: none; }
+    button { cursor: pointer; background: none; border: none; }
+    button:disabled { cursor: not-allowed; opacity: 0.5; }
+    code, pre { font-family: var(--font-mono); }
+
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+
+    /* ============================================================================
+       动画关键帧
+       ============================================================================ */
+    @keyframes pulseRing {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(217, 83, 47, 0.34), var(--shadow-md); }
+      50% { box-shadow: 0 0 0 6px rgba(217, 83, 47, 0.0), var(--shadow-md); }
+    }
+    @keyframes pulseApproval {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(194, 120, 18, 0.38), var(--shadow-md); }
+      50% { box-shadow: 0 0 0 7px rgba(194, 120, 18, 0.0), var(--shadow-md); }
+    }
+    @keyframes flowDash {
+      to { stroke-dashoffset: -28; }
+    }
+    @keyframes flowDashReverse {
+      to { stroke-dashoffset: 28; }
+    }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.4; transform: scale(0.78); }
+    }
+    @keyframes fadeSlide {
+      from { opacity: 0; transform: translateY(5px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* ============================================================================
+       整体外壳与顶栏
+       ============================================================================ */
+    .studio-shell {
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-shell);
+    }
+
+    .topbar {
+      height: 52px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 16px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border-hairline);
+      z-index: 20;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, var(--accent), #e87a4a);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 700;
+      font-size: 13px;
+      box-shadow: var(--shadow-sm);
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      padding: 2px 7px;
+      background: var(--bg-muted);
+      border-radius: 99px;
+      white-space: nowrap;
+    }
+
+    .view-switcher {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      background: var(--bg-muted);
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-md);
+    }
+    .view-tab {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      transition: all 0.16s var(--ease);
+      white-space: nowrap;
+    }
+    .view-tab:hover { color: var(--text-primary); }
+    .view-tab.active {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      box-shadow: var(--shadow-sm);
+    }
+    .live-badge-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      display: none;
+    }
+    .live-badge-dot.running { display: inline-block; background: var(--accent); animation: pulseDot 1.1s infinite; }
+    .live-badge-dot.waiting { display: inline-block; background: var(--amber); animation: pulseDot 1.1s infinite; }
+    .live-badge-dot.done { display: inline-block; background: var(--green); }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 6px 11px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      transition: all 0.15s var(--ease);
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--bg-hover); }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-green {
+      background: var(--green);
+      border-color: var(--green);
+      color: #fff;
+    }
+    .btn-green:hover:not(:disabled) { filter: brightness(1.06); }
+    .btn-amber {
+      background: var(--amber);
+      border-color: var(--amber);
+      color: #fff;
+    }
+    .btn-danger {
+      color: var(--red);
+      border-color: rgba(201, 59, 48, 0.35);
+      background: var(--red-soft);
+    }
+    .btn-ghost { background: transparent; border-color: transparent; color: var(--text-secondary); }
+    .btn-ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
+    .btn-sm { padding: 4px 8px; font-size: 11px; }
+
+    .speed-pill {
+      display: inline-flex;
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+      background: var(--bg-muted);
+    }
+    .speed-pill button {
+      padding: 4px 7px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-secondary);
+    }
+    .speed-pill button.active { background: var(--bg-elevated); color: var(--text-primary); }
+
+    /* ============================================================================
+       主工作区布局（画布模式 vs 对话联动模式）
+       ============================================================================ */
+    .workspace-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      position: relative;
+      overflow: hidden;
+    }
+    .hidden { display: none !important; }
+
+    /* 左栏：方案模板、节点库与执行概况 */
+    .left-rail {
+      width: 256px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      padding: 12px;
+      gap: 14px;
+    }
+
+    .rail-section-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+
+    .preset-card {
+      padding: 9px 10px;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      cursor: pointer;
+      transition: all 0.15s var(--ease);
+      margin-bottom: 6px;
+    }
+    .preset-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+    .preset-card.active {
+      border-color: var(--accent);
+      background: linear-gradient(180deg, var(--accent-soft), var(--bg-elevated) 68%);
+      box-shadow: var(--shadow-sm);
+    }
+    .preset-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-weight: 700;
+      font-size: 12.5px;
+    }
+    .preset-tag {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--accent);
+      color: #fff;
+    }
+    .preset-desc {
+      font-size: 11px;
+      color: var(--text-secondary);
+      margin-top: 3px;
+    }
+    .preset-engines-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 6px;
+    }
+    .mini-chip {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--bg-muted);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-hairline);
+      font-family: var(--font-mono);
+    }
+
+    .palette-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 6px;
+    }
+    .palette-btn {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px dashed var(--border-strong);
+      background: var(--bg-elevated);
+      text-align: left;
+      transition: all 0.15s var(--ease);
+    }
+    .palette-btn:hover { border-style: solid; border-color: var(--accent); background: var(--accent-soft); }
+    .palette-btn strong { display: block; font-size: 12px; }
+    .palette-btn span { display: block; font-size: 10.5px; color: var(--text-muted); }
+
+    .run-summary-box {
+      padding: 10px;
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .metric-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .metric-cell {
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-panel);
+      border: 1px solid var(--border-hairline);
+    }
+    .metric-cell label { display: block; font-size: 10px; color: var(--text-muted); }
+    .metric-cell strong { font-size: 13px; font-family: var(--font-mono); }
+
+    /* ============================================================================
+       中间画布舞台（精密暖瓷图纸网格 + 世界坐标 + SVG 连线层）
+       ============================================================================ */
+    .canvas-stage-wrap {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      overflow: hidden;
+      background: var(--bg-shell);
+    }
+
+    /* 运行态顶部状态横幅（门禁确认 / 返工提示 / 闭环通过） */
+    .runtime-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 16px;
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border-hairline);
+      font-size: 12px;
+      z-index: 10;
+      animation: fadeSlide 0.2s var(--ease);
+    }
+    .runtime-banner.gate-waiting {
+      background: linear-gradient(90deg, var(--amber-soft), var(--bg-elevated) 55%);
+      border-bottom-color: rgba(194, 120, 18, 0.35);
+    }
+    .runtime-banner.looping {
+      background: linear-gradient(90deg, var(--red-soft), var(--bg-elevated) 55%);
+      border-bottom-color: rgba(201, 59, 48, 0.35);
+    }
+    .runtime-banner.completed {
+      background: linear-gradient(90deg, var(--green-soft), var(--bg-elevated) 55%);
+      border-bottom-color: rgba(29, 122, 86, 0.35);
+    }
+
+    .canvas-viewport {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+      cursor: grab;
+      background-image:
+        radial-gradient(var(--grid-dot) 1.2px, transparent 1.2px),
+        linear-gradient(to right, var(--grid-major) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-major) 1px, transparent 1px);
+      background-size: 24px 24px, 120px 120px, 120px 120px;
+    }
+    .canvas-viewport.panning { cursor: grabbing; }
+    .canvas-viewport.connecting { cursor: crosshair; }
+
+    /* 极细工程标尺装饰 */
+    .ruler-top {
+      position: absolute;
+      top: 0; left: 20px; right: 0; height: 18px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-panel);
+      opacity: 0.88;
+      pointer-events: none;
+      z-index: 6;
+      display: flex;
+      align-items: center;
+      padding: 0 12px;
+      gap: 72px;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--text-muted);
+    }
+    .ruler-left {
+      position: absolute;
+      top: 18px; left: 0; bottom: 0; width: 20px;
+      border-right: 1px solid var(--border-hairline);
+      background: var(--bg-panel);
+      opacity: 0.88;
+      pointer-events: none;
+      z-index: 6;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding-top: 24px;
+      gap: 80px;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      color: var(--text-muted);
+    }
+    .ruler-left span { writing-mode: vertical-rl; transform: rotate(180deg); }
+
+    .canvas-world {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 2800px;
+      height: 1800px;
+      transform-origin: 0 0;
+    }
+
+    /* Git Worktree 并行隔离舱（动态包围后端并行读写节点） */
+    .worktree-pod {
+      position: absolute;
+      border-radius: 16px;
+      background: var(--wt-bg);
+      border: 1.5px dashed var(--wt-border);
+      pointer-events: none;
+      transition: box-shadow 0.2s var(--ease), border-color 0.2s var(--ease);
+      z-index: 1;
+    }
+    .worktree-pod.active {
+      border-style: solid;
+      border-color: var(--green);
+      box-shadow: 0 0 0 4px var(--green-soft);
+    }
+    .worktree-pod-header {
+      position: absolute;
+      top: -12px;
+      left: 14px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 10px;
+      border-radius: 99px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--wt-border);
+      color: var(--green);
+      font-size: 11px;
+      font-weight: 700;
+      box-shadow: var(--shadow-sm);
+    }
+
+    svg.edge-layer {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+      pointer-events: none;
+      z-index: 2;
+    }
+    .edge-hit {
+      fill: none;
+      stroke: transparent;
+      stroke-width: 14px;
+      cursor: pointer;
+      pointer-events: stroke;
+    }
+    .edge-path {
+      fill: none;
+      stroke: var(--border-strong);
+      stroke-width: 2px;
+      transition: stroke 0.18s var(--ease), stroke-width 0.18s var(--ease);
+    }
+    .edge-path.selected { stroke: var(--accent); stroke-width: 2.8px; }
+    .edge-path.loop {
+      stroke: var(--red);
+      stroke-dasharray: 6 5;
+      opacity: 0.72;
+    }
+    .edge-path.active-flow {
+      stroke: var(--accent);
+      stroke-width: 2.8px;
+      stroke-dasharray: 8 6;
+      animation: flowDash 0.8s linear infinite;
+    }
+    .edge-path.loop-flow {
+      stroke: var(--red);
+      stroke-width: 3px;
+      stroke-dasharray: 8 6;
+      opacity: 1;
+      animation: flowDash 0.65s linear infinite;
+    }
+    .edge-path.done-flow {
+      stroke: var(--green);
+      stroke-width: 2.4px;
+    }
+    .edge-label-bg {
+      fill: var(--bg-elevated);
+      stroke: var(--border-hairline);
+      stroke-width: 1px;
+    }
+    .edge-label-bg.loop { stroke: rgba(201, 59, 48, 0.35); }
+    .edge-label-text {
+      font-size: 10.5px;
+      font-weight: 600;
+      fill: var(--text-secondary);
+      font-family: var(--font-sans);
+      pointer-events: none;
+    }
+    .edge-label-text.loop { fill: var(--red); }
+
+    /* ============================================================================
+       节点卡片（暖纸卡片 + 左侧引擎专属色条 + 端口圆点 + 运行态徽章）
+       ============================================================================ */
+    .node-card {
+      position: absolute;
+      width: 242px;
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      box-shadow: var(--shadow-sm);
+      z-index: 3;
+      transition: border-color 0.15s var(--ease), box-shadow 0.2s var(--ease);
+    }
+    .node-card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-md); }
+    .node-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-md); }
+
+    .node-card.state-running {
+      border-color: var(--accent);
+      animation: pulseRing 1.6s infinite;
+    }
+    .node-card.state-waiting {
+      border-color: var(--amber);
+      animation: pulseApproval 1.5s infinite;
+    }
+    .node-card.state-done {
+      border-color: rgba(29, 122, 86, 0.52);
+    }
+    .node-card.state-failed {
+      border-color: var(--red);
+      box-shadow: 0 0 0 3px var(--red-soft), var(--shadow-md);
+    }
+
+    .node-stripe {
+      position: absolute;
+      left: 0; top: 8px; bottom: 8px;
+      width: 3.5px;
+      border-radius: 0 4px 4px 0;
+    }
+
+    .node-header {
+      padding: 9px 11px 7px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      border-bottom: 1px solid var(--border-hairline);
+      cursor: grab;
+    }
+    .node-header:active { cursor: grabbing; }
+    .node-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .node-icon { font-size: 14px; flex-shrink: 0; }
+    .node-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .node-kind-pill {
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--bg-muted);
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+    .node-kind-pill.gate { background: var(--amber-soft); color: var(--amber); }
+    .node-kind-pill.merge { background: var(--green-soft); color: var(--green); }
+
+    .node-body {
+      padding: 8px 11px 9px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .node-engine-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .engine-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+    .engine-badge i {
+      width: 6px; height: 6px; border-radius: 50%; display: inline-block;
+    }
+    .model-tag {
+      font-size: 10px;
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+      max-width: 105px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .node-meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--text-secondary);
+    }
+    .perm-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border-hairline);
+      font-size: 10px;
+    }
+    .runtime-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 700;
+      font-family: var(--font-mono);
+    }
+    .runtime-chip.idle { color: var(--text-muted); }
+    .runtime-chip.running { color: var(--accent); }
+    .runtime-chip.waiting { color: var(--amber); }
+    .runtime-chip.done { color: var(--green); }
+    .runtime-chip.failed { color: var(--red); }
+
+    .node-gate-actions {
+      display: flex;
+      gap: 5px;
+      margin-top: 2px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--border-hairline);
+    }
+
+    /* 节点连接端口圆点 */
+    .port {
+      position: absolute;
+      top: 50%;
+      width: 11px;
+      height: 11px;
+      margin-top: -5.5px;
+      border-radius: 50%;
+      background: var(--bg-elevated);
+      border: 2px solid var(--border-strong);
+      cursor: crosshair;
+      transition: all 0.14s var(--ease);
+      z-index: 5;
+    }
+    .port.in { left: -6px; }
+    .port.out { right: -6px; }
+    .port:hover, .port.active {
+      border-color: var(--accent);
+      background: var(--accent);
+      transform: scale(1.25);
+    }
+
+    /* 画布左下角缩放/提示工具栏 */
+    .canvas-controls {
+      position: absolute;
+      left: 34px;
+      bottom: 14px;
+      z-index: 9;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 8px;
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      box-shadow: var(--shadow-md);
+      font-size: 11px;
+    }
+    .zoom-readout {
+      min-width: 40px;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-weight: 600;
+    }
+    .canvas-hint-pill {
+      position: absolute;
+      right: 14px;
+      bottom: 14px;
+      z-index: 9;
+      padding: 5px 10px;
+      border-radius: 99px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      font-size: 11px;
+      box-shadow: var(--shadow-sm);
+      pointer-events: none;
+    }
+
+    /* ============================================================================
+       底部「活跃 Agent 监控条」（运行态下按 需人工 > 运行中 > 已完成 排序）
+       ============================================================================ */
+    .monitor-dock {
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border-hairline);
+      z-index: 12;
+      transition: height 0.2s var(--ease);
+    }
+    .monitor-dock-head {
+      height: 34px;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text-secondary);
+    }
+    .monitor-dock-head:hover { background: var(--bg-hover); }
+    .monitor-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 14px 10px;
+      overflow-x: auto;
+    }
+    .monitor-chip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: all 0.14s var(--ease);
+    }
+    .monitor-chip:hover { border-color: var(--accent); }
+    .monitor-chip.selected { border-color: var(--accent); background: var(--accent-soft); }
+    .monitor-chip .dot { width: 7px; height: 7px; border-radius: 50%; }
+
+    /* ============================================================================
+       右栏：属性检查器（设计态） & 节点下钻观测抽屉（运行态）
+       ============================================================================ */
+    .right-drawer {
+      width: 368px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .drawer-head {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--bg-elevated);
+    }
+    .drawer-tabs {
+      display: flex;
+      gap: 4px;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-panel);
+    }
+    .drawer-tab {
+      flex: 1;
+      padding: 5px 8px;
+      border-radius: var(--radius-sm);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      text-align: center;
+    }
+    .drawer-tab.active {
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      box-shadow: var(--shadow-sm);
+      border: 1px solid var(--border-hairline);
+    }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      user-select: text;
+    }
+
+    .form-group { display: flex; flex-direction: column; gap: 5px; }
+    .form-label { font-size: 11px; font-weight: 700; color: var(--text-secondary); }
+    .form-input, .form-select, .form-textarea {
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      font-size: 12px;
+    }
+    .form-input:focus, .form-select:focus, .form-textarea:focus { border-color: var(--accent); }
+    .form-textarea { resize: vertical; min-height: 76px; font-family: var(--font-sans); line-height: 1.5; }
+
+    .sync-notice {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--green-soft);
+      border: 1px solid rgba(29, 122, 86, 0.25);
+      color: var(--green);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    /* ============================================================================
+       三泳道执行轨迹（输入 Input / 模型 Model / 工具 Tool）与 Diff 块
+       ============================================================================ */
+    .swimlanes-card {
+      padding: 10px;
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .lane-row {
+      display: grid;
+      grid-template-columns: 48px 1fr;
+      align-items: center;
+      gap: 8px;
+      font-size: 10.5px;
+    }
+    .lane-label { font-weight: 700; color: var(--text-secondary); font-family: var(--font-mono); }
+    .lane-track {
+      height: 12px;
+      border-radius: 4px;
+      background: var(--bg-muted);
+      position: relative;
+      overflow: hidden;
+    }
+    .lane-seg {
+      position: absolute;
+      top: 1px; bottom: 1px;
+      border-radius: 3px;
+      cursor: pointer;
+      transition: filter 0.12s;
+    }
+    .lane-seg:hover { filter: brightness(1.12); }
+    .lane-seg.input { background: var(--blue); }
+    .lane-seg.model { background: var(--accent); }
+    .lane-seg.tool { background: var(--green); }
+
+    .trace-list { display: flex; flex-direction: column; gap: 6px; }
+    .trace-item {
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      overflow: hidden;
+    }
+    .trace-item-head {
+      padding: 7px 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      cursor: pointer;
+      font-size: 11.5px;
+    }
+    .trace-item-head:hover { background: var(--bg-hover); }
+    .trace-lane-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+    .trace-detail {
+      padding: 8px 9px;
+      border-top: 1px solid var(--border-hairline);
+      background: var(--bg-panel);
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .kv-table {
+      display: grid;
+      grid-template-columns: 64px 1fr;
+      gap: 4px 8px;
+      font-size: 11px;
+    }
+    .kv-table span:nth-child(odd) { color: var(--text-muted); font-family: var(--font-mono); }
+    .code-box {
+      padding: 8px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-muted);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+
+    .diff-file-card {
+      border: 1px solid var(--border-hairline);
+      border-radius: var(--radius-sm);
+      background: var(--bg-elevated);
+      overflow: hidden;
+    }
+    .diff-file-head {
+      padding: 7px 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      border-bottom: 1px solid var(--border-hairline);
+    }
+    .diff-line { padding: 1px 8px; font-family: var(--font-mono); font-size: 10.5px; white-space: pre-wrap; }
+    .diff-line.add { background: var(--green-soft); color: var(--green); }
+    .diff-line.del { background: var(--red-soft); color: var(--red); }
+
+    /* ============================================================================
+       视图 3：对话工作台 + 右侧栏联动视角
+       ============================================================================ */
+    .chat-layout {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      width: 100%;
+    }
+    .chat-sidebar {
+      width: 220px;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border-hairline);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .session-item {
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      border: 1px solid transparent;
+    }
+    .session-item.active {
+      background: var(--bg-elevated);
+      border-color: var(--border-hairline);
+      font-weight: 600;
+      box-shadow: var(--shadow-sm);
+    }
+    .chat-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-shell);
+    }
+    .chat-stream {
+      flex: 1;
+      overflow-y: auto;
+      padding: 22px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      user-select: text;
+    }
+    .msg-user {
+      align-self: flex-end;
+      max-width: 72%;
+      padding: 10px 14px;
+      border-radius: 12px 12px 3px 12px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      box-shadow: var(--shadow-sm);
+    }
+    .inline-wf-card {
+      padding: 14px 16px;
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .chat-composer-fake {
+      margin: 0 24px 16px;
+      padding: 10px 12px;
+      border-radius: var(--radius-md);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .chat-right-panel {
+      width: 390px;
+      flex-shrink: 0;
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .mini-topo-box {
+      padding: 10px;
+      border-radius: var(--radius-md);
+      background: var(--bg-shell);
+      border: 1px solid var(--border-hairline);
+      background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+      background-size: 16px 16px;
+    }
+    .mini-node {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .mini-node.running { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+    .mini-node.waiting { border-color: var(--amber); box-shadow: 0 0 0 2px var(--amber-soft); }
+    .mini-node.done { border-color: rgba(29, 122, 86, 0.45); }
+    .mini-node.failed { border-color: var(--red); }
+    .mini-arrow {
+      text-align: center;
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.1;
+      padding: 2px 0;
+    }
+    .mini-parallel {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      padding: 7px;
+      border-radius: 10px;
+      border: 1px dashed var(--wt-border);
+      background: var(--wt-bg);
+    }
+
+    .toast {
+      position: fixed;
+      top: 64px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 8px 14px;
+      border-radius: 99px;
+      background: var(--text-primary);
+      color: var(--bg-elevated);
+      font-size: 12px;
+      font-weight: 600;
+      box-shadow: var(--shadow-lg);
+      z-index: 99;
+      animation: fadeSlide 0.18s var(--ease);
+    }
+  </style>
+</head>
+<body>
+<div class="studio-shell">
+  <!-- 顶部主控制栏 -->
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-mark">C</div>
+      <div class="brand-title">CreaOne 编排指挥台</div>
+      <span class="brand-sub" id="topPresetTag">全明星多引擎</span>
+    </div>
+
+    <nav class="view-switcher" role="tablist">
+      <button class="view-tab active" data-view="design">✦ 设计态 · 编排画布</button>
+      <button class="view-tab" data-view="runtime">
+        <span class="live-badge-dot" id="liveViewDot"></span>
+        ⚡ 运行态 · 实时指挥台
+      </button>
+      <button class="view-tab" data-view="chat">💬 对话侧栏联动</button>
+    </nav>
+
+    <div class="topbar-actions">
+      <div class="speed-pill" id="speedGroup" title="模拟推进倍速">
+        <button class="active" data-speed="1">1×</button>
+        <button data-speed="2">2×</button>
+      </div>
+      <button class="btn btn-primary" id="btnStartSim">▶ 启动闭环模拟</button>
+      <button class="btn hidden" id="btnPauseSim">⏸ 暂停</button>
+      <button class="btn" id="btnResetSim">↺ 重置</button>
+      <button class="btn btn-ghost" id="btnTheme" title="切换暖瓷浅色 / 深邃石墨暗色">◐ 主题</button>
+    </div>
+  </header>
+
+  <!-- 主工作区：视图 1 & 2 共用同构画布，视图 3 呈现对话联动 -->
+  <main class="workspace-body" id="studioWorkspace">
+    <!-- 左栏 -->
+    <aside class="left-rail">
+      <div id="designLeftBlock">
+        <div class="rail-section-title">
+          <span>编排拓扑模板</span>
+          <button class="btn btn-sm" id="btnClonePreset">+ 新建副本</button>
+        </div>
+        <div id="presetList"></div>
+
+        <div class="rail-section-title" style="margin-top:14px;">
+          <span>添加画布节点</span>
+        </div>
+        <div class="palette-grid">
+          <button class="palette-btn" data-add-node="role">
+            <span style="font-size:16px;">🤖</span>
+            <div><strong>+ Agent 角色节点</strong><span>绑定异构引擎与独立工具权限</span></div>
+          </button>
+          <button class="palette-btn" data-add-node="gate">
+            <span style="font-size:16px;">🛡️</span>
+            <div><strong>+ 门禁 / 审测节点</strong><span>配置人工确认与失败回跳</span></div>
+          </button>
+          <button class="palette-btn" data-add-node="merge">
+            <span style="font-size:16px;">🌿</span>
+            <div><strong>+ Worktree 合并点</strong><span>自动合并并留存 Checkpoint</span></div>
+          </button>
+        </div>
+      </div>
+
+      <div id="runtimeLeftBlock" class="hidden">
+        <div class="rail-section-title">
+          <span>闭环运行遥测</span>
+          <span class="mini-chip" id="simRoundChip">Round 0/3</span>
+        </div>
+        <div class="run-summary-box">
+          <div style="font-size:12px;font-weight:700;" id="simStatusTitle">待命（点击顶栏启动模拟）</div>
+          <div style="font-size:11px;color:var(--text-secondary);" id="simStatusDesc">
+            模拟真实流转：规划 → 人工门禁暂停 → Worktree 双端并行 → 合并留点 → 第 1 轮审测检出缺陷红色回跳 → 定向修复 → 第 2 轮通过。
+          </div>
+          <div class="metric-grid">
+            <div class="metric-cell"><label>总耗时</label><strong id="simElapsed">0.0s</strong></div>
+            <div class="metric-cell"><label>审测轮次</label><strong id="simRoundsMetric">0 / 3</strong></div>
+            <div class="metric-cell"><label>检查点</label><strong id="simCheckpoints">0</strong></div>
+            <div class="metric-cell"><label>活跃引擎</label><strong id="simActiveCount">0</strong></div>
+          </div>
+        </div>
+      </div>
+
+      <div style="margin-top:auto;">
+        <div class="rail-section-title"><span>异构引擎图例</span></div>
+        <div class="preset-engines-row" id="engineLegend"></div>
+      </div>
+    </aside>
+
+    <!-- 中间可拖拽、可缩放、带标尺与 Worktree 隔离舱的 SVG + HTML 画布 -->
+    <section class="canvas-stage-wrap">
+      <div class="runtime-banner hidden" id="runtimeBanner"></div>
+
+      <div class="canvas-viewport" id="canvasViewport">
+        <div class="ruler-top">
+          <span>0</span><span>240</span><span>480</span><span>720</span><span>960</span><span>1200</span><span>1440</span><span>1680</span>
+        </div>
+        <div class="ruler-left">
+          <span>0</span><span>240</span><span>480</span><span>720</span>
+        </div>
+
+        <div class="canvas-world" id="canvasWorld">
+          <!-- Worktree 并行隔离舱（运行时根据并行节点包围盒实时重算位置与宽高） -->
+          <div class="worktree-pod" id="worktreePod">
+            <div class="worktree-pod-header">
+              <span>🌿 Git Worktree 并行隔离舱</span>
+              <span style="opacity:.75;font-weight:500;">独立工作树 · 防写冲突</span>
+            </div>
+          </div>
+
+          <!-- SVG 贝塞尔连线与失败回跳弧线层 -->
+          <svg class="edge-layer" id="edgeLayer"></svg>
+
+          <!-- 节点 HTML 容器 -->
+          <div id="nodeLayer"></div>
+        </div>
+
+        <div class="canvas-controls">
+          <button class="btn btn-sm" id="btnZoomOut" title="缩小">－</button>
+          <span class="zoom-readout" id="zoomReadout">92%</span>
+          <button class="btn btn-sm" id="btnZoomIn" title="放大">＋</button>
+          <button class="btn btn-sm" id="btnFitView">适应视图</button>
+          <button class="btn btn-sm" id="btnAutoLayout">自动排布</button>
+        </div>
+
+        <div class="canvas-hint-pill" id="canvasHint">
+          💡 拖拽节点移动 · 拖动空白平移 · 滚轮缩放 · 点击右圆点→左圆点新建连线
+        </div>
+      </div>
+
+      <!-- 底部活跃 Agent 监控停靠条（运行态自动展开） -->
+      <div class="monitor-dock hidden" id="monitorDock">
+        <div class="monitor-dock-head" id="monitorDockToggle">
+          <span>📡 活跃 Agent 监控条（按 需人工干预 > 运行中 > 已完成 排序，点击定位画布节点）</span>
+          <span id="monitorDockArrow">▾ 收起</span>
+        </div>
+        <div class="monitor-strip" id="monitorStrip"></div>
+      </div>
+    </section>
+
+    <!-- 右侧抽屉：设计态展示属性检查器；运行态展示三泳道轨迹、流式输出与 Diff -->
+    <aside class="right-drawer" id="rightDrawer">
+      <div class="drawer-head">
+        <div>
+          <div style="font-size:13px;font-weight:700;" id="drawerTitle">节点检查器</div>
+          <div style="font-size:11px;color:var(--text-muted);" id="drawerSubtitle">点击画布节点或连线查看详情</div>
+        </div>
+        <span class="mini-chip" id="drawerBadge">设计态</span>
+      </div>
+
+      <div class="drawer-tabs hidden" id="runtimeDrawerTabs">
+        <button class="drawer-tab active" data-rtab="trace">📊 三泳道轨迹</button>
+        <button class="drawer-tab" data-rtab="output">📝 实时输出</button>
+        <button class="drawer-tab" data-rtab="diff">🌿 变更 &amp; Diff</button>
+      </div>
+
+      <div class="drawer-body" id="drawerBody"></div>
+    </aside>
+  </main>
+
+  <!-- 视图 3：对话工作台与右侧「⚡ 实时编排」侧栏联动视角 -->
+  <section class="chat-layout hidden" id="chatWorkspace">
+    <aside class="chat-sidebar">
+      <div class="rail-section-title"><span>工作区会话</span></div>
+      <div class="session-item active">⚡ 实现编排可视化工作台</div>
+      <div class="session-item" style="color:var(--text-secondary);">接入 DeepSeek &amp; OpenCode</div>
+      <div class="session-item" style="color:var(--text-secondary);">审批分级与会话交接调优</div>
+      <div style="margin-top:auto;font-size:11px;color:var(--text-muted);line-height:1.5;">
+        提示：右侧栏实时同步流水线拓扑，并支持与全屏指挥台无缝切换。
+      </div>
+    </aside>
+
+    <div class="chat-main">
+      <div class="chat-stream">
+        <div class="msg-user">/orchestrate 实现 Agent 编排可视化画布与任务执行态实时可视化</div>
+
+        <div class="inline-wf-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span class="mini-chip" style="background:var(--accent-soft);color:var(--accent);border-color:transparent;">⚡ 全栈闭环</span>
+              <strong style="font-size:13px;" id="chatCardStatus">等待启动或运行中…</strong>
+            </div>
+            <button class="btn btn-primary btn-sm" id="btnExpandFromChatCard">↗ 放大至全屏指挥台</button>
+          </div>
+          <div style="font-size:12px;color:var(--text-secondary);" id="chatCardDesc">
+            采用与设置页画布一致的 4 角色配置：Antigravity（规划/前端）+ Codex（后端）+ Claude Code（只读审测）。
+          </div>
+          <div id="chatCardActions"></div>
+        </div>
+      </div>
+
+      <div class="chat-composer-fake">
+        <span style="color:var(--text-muted);font-size:12px;">输入任务指令，或输入 /orchestrate 启动闭环编排…</span>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-sm" id="btnChatRunSim">⚡ 协同编排模拟</button>
+        </div>
+      </div>
+    </div>
+
+    <aside class="chat-right-panel">
+      <div class="drawer-head">
+        <div style="display:flex;align-items:center;gap:6px;">
+          <strong style="font-size:12.5px;">⚡ 实时编排</strong>
+          <span class="mini-chip" id="sidePanelRound">Round 0/3</span>
+        </div>
+        <button class="btn btn-sm btn-primary" id="btnExpandStudio">↗ 放大全屏</button>
+      </div>
+      <div class="drawer-body" id="chatRightBody"></div>
+    </aside>
+  </section>
+</div>
+
+<div class="toast hidden" id="toastEl"></div>
+
+<script>
+  // ============================================================================
+  // 核心数据模型：异构引擎目录、内置 4 套拓扑模板、运行时模拟步骤与三泳道轨迹样本
+  // ============================================================================
+  const ENGINES = {
+    "antigravity": { id: "antigravity", name: "Antigravity", color: "var(--blue)", bg: "var(--blue-soft)", models: ["gemini-4-neon-high", "claude-opus-5-5-high", "gemini-4-carbon-high"] },
+    "claude-code": { id: "claude-code", name: "Claude Code", color: "var(--accent)", bg: "var(--accent-soft)", models: ["claude-sonnet-4-5", "claude-opus-4-5", "default"] },
+    "codex": { id: "codex", name: "Codex", color: "var(--green)", bg: "var(--green-soft)", models: ["gpt-5.3-codex", "gpt-5.2-codex", "o4-mini"] },
+    "deepseek-harness": { id: "deepseek-harness", name: "DeepSeek Harness", color: "var(--indigo)", bg: "var(--indigo-soft)", models: ["deepseek-v4-pro", "deepseek-v4-flash"] },
+    "opencode": { id: "opencode", name: "OpenCode", color: "var(--copper)", bg: "var(--copper-soft)", models: ["glm-5.3", "gemini-3.5-flash"] },
+    "creaone-native": { id: "creaone-native", name: "CreaOne 内置", color: "var(--slate)", bg: "var(--slate-soft)", models: ["default-model", "deepseek-chat"] }
+  };
+
+  function createStandardGraph(cfg) {
+    return {
+      nodes: [
+        { id: "n-plan", type: "role", role: "planner", title: "规划与架构", icon: "🧭", x: 56, y: 184,
+          engine: cfg.planner, model: ENGINES[cfg.planner].models[0], perm: "read_only",
+          prompt: "分析用户需求，输出前后端接口契约（01-spec.md）与目录边界任务单（02-tasks.md）。" },
+        { id: "n-gate", type: "gate", role: "gate", title: "人工确认门禁", icon: "🛡️", x: 356, y: 184,
+          engine: "creaone-native", model: "人机协同门禁", perm: "approval",
+          requireApproval: true, onFail: "loop-to:n-plan", maxRounds: 3, invariant: "前后端接口契约字段与错误码必须双方对齐后方可进入并行开发" },
+        { id: "n-fe", type: "role", role: "frontend", title: "前端实现", icon: "🎨", x: 678, y: 84,
+          engine: cfg.frontend, model: ENGINES[cfg.frontend].models[0], perm: "worktree_write", worktreeGroup: true,
+          prompt: "在 renderer/ 下实现可交互画布、属性抽屉与执行态轨迹视图，严禁越界修改后端源码。" },
+        { id: "n-be", type: "role", role: "backend", title: "后端实现", icon: "⚙️", x: 678, y: 290,
+          engine: cfg.backend, model: ENGINES[cfg.backend].models[0], perm: "worktree_write", worktreeGroup: true,
+          prompt: "在 src/ 下实现图文档存储、状态机引擎、REST/SSE 推送与单元测试，严禁修改前端代码。" },
+        { id: "n-merge", type: "merge", role: "merge", title: "Worktree 合并", icon: "🌿", x: 992, y: 184,
+          engine: "creaone-native", model: "GitCheckpoint", perm: "checkpoint",
+          prompt: "自动合并前后端 Worktree 分支回主工作区并生成可一键回滚的 Git Checkpoint。" },
+        { id: "n-review", type: "role", role: "reviewer", title: "只读审测 & 返工判定", icon: "🔍", x: 1292, y: 184,
+          engine: cfg.reviewer, model: ENGINES[cfg.reviewer].models[0], perm: "read_only",
+          onFail: "loop-to:n-fe", maxRounds: 3,
+          prompt: "禁用写入工具，对照规格审查全部 Diff 与测试结果，输出结构化 JSON 问题单并按责任方分派返工。" },
+        { id: "n-done", type: "gate", role: "delivery", title: "终审汇总交付", icon: "✅", x: 1592, y: 184,
+          engine: "creaone-native", model: "Markdown 报告", perm: "read_only",
+          requireApproval: false, onFail: "block", maxRounds: 3, invariant: "0 blocker 且 0 major，全量构建与单测 100% 通过" }
+      ],
+      edges: [
+        { id: "e1", from: "n-plan", to: "n-gate", kind: "normal", label: "提交规划规格" },
+        { id: "e2", from: "n-gate", to: "n-fe", kind: "normal", label: "批准并行（前端）" },
+        { id: "e3", from: "n-gate", to: "n-be", kind: "normal", label: "批准并行（后端）" },
+        { id: "e4", from: "n-fe", to: "n-merge", kind: "normal", label: "wt/frontend" },
+        { id: "e5", from: "n-be", to: "n-merge", kind: "normal", label: "wt/backend" },
+        { id: "e6", from: "n-merge", to: "n-review", kind: "normal", label: "提请全量审测" },
+        { id: "e7", from: "n-review", to: "n-done", kind: "normal", label: "0 阻塞通过" },
+        { id: "e8", from: "n-review", to: "n-fe", kind: "loop", label: "审测失败回跳 · loop-to (≤3 轮)" }
+      ]
+    };
+  }
+
+  const PRESETS = [
+    { id: "all-star", name: "全明星多引擎", tag: "推荐默认", desc: "Antigravity 规划/前端 + Codex 后端 + Claude Code 只读审测",
+      roles: { planner: "antigravity", frontend: "antigravity", backend: "codex", reviewer: "claude-code" } },
+    { id: "claude-codex", name: "Claude + Codex 双核", tag: "稳定编码", desc: "Claude Code 主控规划/前端/审测，Codex 专注后端工程",
+      roles: { planner: "claude-code", frontend: "claude-code", backend: "codex", reviewer: "claude-code" } },
+    { id: "deepseek-opencode", name: "DeepSeek + OpenCode", tag: "高性价比", desc: "DeepSeek Harness 承担规划/后端/审测，OpenCode 专注前端",
+      roles: { planner: "deepseek-harness", frontend: "opencode", backend: "deepseek-harness", reviewer: "deepseek-harness" } },
+    { id: "creaone-native-only", name: "CreaOne 全内置", tag: "零外部依赖", desc: "全部角色由 CreaOne 内置引擎驱动，开箱即跑",
+      roles: { planner: "creaone-native", frontend: "creaone-native", backend: "creaone-native", reviewer: "creaone-native" } }
+  ];
+
+  // 为每个预设生成独立可编辑副本
+  const initialGraph = createStandardGraph(PRESETS[0].roles);
+
+  const state = {
+    theme: "light",
+    view: "design", // 'design' | 'runtime' | 'chat'
+    activePresetId: "all-star",
+    presets: PRESETS.map(p => ({ ...p, custom: false })),
+    nodes: JSON.parse(JSON.stringify(initialGraph.nodes)),
+    edges: JSON.parse(JSON.stringify(initialGraph.edges)),
+    selected: { kind: "node", id: "n-fe" },
+    connectFrom: null,
+    viewport: { x: 42, y: 74, zoom: 0.88 },
+    runtimeDrawerTab: "trace", // 'trace' | 'output' | 'diff'
+    selectedTraceStepIdx: 0,
+    monitorOpen: true,
+    sim: {
+      phase: "idle", // 'idle' | 'planning' | 'awaiting_approval' | 'implementing' | 'merging_1' | 'review_1' | 'loop_back' | 'fixing_fe' | 'merging_2' | 'review_2' | 'completed' | 'halted'
+      running: false,
+      paused: false,
+      speed: 1,
+      round: 0,
+      elapsedSec: 0,
+      checkpoints: [],
+      nodeState: {}, // nodeId -> { status, elapsed, note }
+      activeEdgeIds: new Set(),
+      doneEdgeIds: new Set(),
+      loopEdgeActive: false,
+      tracesByNode: {},
+      outputsByNode: {},
+      diffsByNode: {}
+    }
+  };
+
+  // ============================================================================
+  // DOM 快捷引用与提示工具
+  // ============================================================================
+  const $ = id => document.getElementById(id);
+  const canvasViewport = $("canvasViewport");
+  const canvasWorld = $("canvasWorld");
+  const edgeLayer = $("edgeLayer");
+  const nodeLayer = $("nodeLayer");
+  const worktreePod = $("worktreePod");
+  let toastTimer = null;
+
+  function showToast(msg) {
+    const el = $("toastEl");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
+  }
+
+  // ============================================================================
+  // 几何计算与 SVG 贝塞尔连线渲染（支持 Worktree 隔离舱动态包围 & 回跳底部弧线）
+  // ============================================================================
+  const NODE_W = 242;
+  const NODE_H = 112;
+
+  function nodeCenter(node) {
+    return { x: node.x + NODE_W / 2, y: node.y + NODE_H / 2 };
+  }
+
+  function buildEdgePath(edge, fromNode, toNode) {
+    if (edge.kind === "loop") {
+      // 回跳弧线从下侧优雅绕回目标节点底部，避免穿越主干节点卡片
+      const x1 = fromNode.x + NODE_W * 0.5;
+      const y1 = fromNode.y + NODE_H;
+      const x2 = toNode.x + NODE_W * 0.5;
+      const y2 = toNode.y + NODE_H;
+      const maxBottom = Math.max(y1, y2) + 135;
+      const d = `M ${x1} ${y1} C ${x1} ${maxBottom}, ${x2} ${maxBottom}, ${x2} ${y2}`;
+      const labelPos = { x: (x1 + x2) / 2, y: maxBottom - 22 };
+      return { d, labelPos };
+    }
+    const x1 = fromNode.x + NODE_W;
+    const y1 = fromNode.y + NODE_H / 2;
+    const x2 = toNode.x;
+    const y2 = toNode.y + NODE_H / 2;
+    const dx = Math.max(54, Math.abs(x2 - x1) * 0.45);
+    const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+    const labelPos = { x: (x1 + x2) / 2, y: (y1 + y2) / 2 - 10 };
+    return { d, labelPos };
+  }
+
+  function updateWorktreePod() {
+    const wtNodes = state.nodes.filter(n => n.worktreeGroup || n.perm === "worktree_write");
+    if (wtNodes.length === 0) {
+      worktreePod.classList.add("hidden");
+      return;
+    }
+    worktreePod.classList.remove("hidden");
+    const minX = Math.min(...wtNodes.map(n => n.x)) - 22;
+    const minY = Math.min(...wtNodes.map(n => n.y)) - 28;
+    const maxX = Math.max(...wtNodes.map(n => n.x + NODE_W)) + 22;
+    const maxY = Math.max(...wtNodes.map(n => n.y + NODE_H)) + 20;
+    worktreePod.style.left = `${minX}px`;
+    worktreePod.style.top = `${minY}px`;
+    worktreePod.style.width = `${maxX - minX}px`;
+    worktreePod.style.height = `${maxY - minY}px`;
+    const isRunningWt = wtNodes.some(n => (state.sim.nodeState[n.id]?.status) === "running");
+    worktreePod.classList.toggle("active", isRunningWt);
+  }
+
+  function renderEdges() {
+    const defs = `
+      <defs>
+        <marker id="arrow-normal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--border-strong)"></path>
+        </marker>
+        <marker id="arrow-active" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent)"></path>
+        </marker>
+        <marker id="arrow-done" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--green)"></path>
+        </marker>
+        <marker id="arrow-loop" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--red)"></path>
+        </marker>
+      </defs>
+    `;
+    const parts = [defs];
+    for (const edge of state.edges) {
+      const fromNode = state.nodes.find(n => n.id === edge.from);
+      const toNode = state.nodes.find(n => n.id === edge.to);
+      if (!fromNode || !toNode) continue;
+      const { d, labelPos } = buildEdgePath(edge, fromNode, toNode);
+      const isSelected = state.selected?.kind === "edge" && state.selected.id === edge.id;
+      const isActive = state.sim.activeEdgeIds.has(edge.id);
+      const isDone = state.sim.doneEdgeIds.has(edge.id);
+      const isLoopFlow = edge.kind === "loop" && state.sim.loopEdgeActive;
+
+      const cls = [
+        "edge-path",
+        edge.kind === "loop" ? "loop" : "",
+        isSelected ? "selected" : "",
+        isLoopFlow ? "loop-flow" : isActive ? "active-flow" : isDone ? "done-flow" : ""
+      ].filter(Boolean).join(" ");
+
+      const marker = edge.kind === "loop"
+        ? "url(#arrow-loop)"
+        : isActive || isSelected ? "url(#arrow-active)" : isDone ? "url(#arrow-done)" : "url(#arrow-normal)";
+
+      const labelW = Math.max(54, edge.label.length * 7.5 + 16);
+      parts.push(`
+        <g data-edge-id="${edge.id}">
+          <path class="edge-hit" d="${d}" data-edge-hit="${edge.id}"></path>
+          <path class="${cls}" d="${d}" marker-end="${marker}"></path>
+          ${edge.label ? `
+            <rect class="edge-label-bg ${edge.kind === "loop" ? "loop" : ""}" x="${labelPos.x - labelW / 2}" y="${labelPos.y - 10}" width="${labelW}" height="19" rx="9"></rect>
+            <text class="edge-label-text ${edge.kind === "loop" ? "loop" : ""}" x="${labelPos.x}" y="${labelPos.y + 3}" text-anchor="middle">${escapeHtml(edge.label)}</text>
+          ` : ""}
+        </g>
+      `);
+    }
+    edgeLayer.innerHTML = parts.join("");
+  }
+
+  function permText(perm) {
+    if (perm === "read_only") return "🔒 只读沙盒";
+    if (perm === "worktree_write") return "🌿 Worktree 读写";
+    if (perm === "approval") return "🛡️ 人工门禁";
+    return "📌 Checkpoint";
+  }
+
+  function statusBadge(nodeId) {
+    const info = state.sim.nodeState[nodeId];
+    if (!info || info.status === "idle") {
+      return state.view === "runtime" ? `<span class="runtime-chip idle">• 待执行</span>` : `<span class="runtime-chip idle">就绪</span>`;
+    }
+    if (info.status === "running") return `<span class="runtime-chip running">● 运行中 ${info.elapsed || ""}</span>`;
+    if (info.status === "waiting") return `<span class="runtime-chip waiting">⏳ 等待批准</span>`;
+    if (info.status === "done") return `<span class="runtime-chip done">✓ 完成 ${info.elapsed || ""}</span>`;
+    return `<span class="runtime-chip failed">✕ 检出问题</span>`;
+  }
+
+  function renderNodes() {
+    const isRuntime = state.view === "runtime";
+    const html = state.nodes.map(node => {
+      const eng = ENGINES[node.engine] || ENGINES["creaone-native"];
+      const isSelected = state.selected?.kind === "node" && state.selected.id === node.id;
+      const st = state.sim.nodeState[node.id]?.status || "idle";
+      const stateCls = isRuntime && st !== "idle" ? `state-${st}` : "";
+      const kindLabel = node.type === "gate" ? "门禁" : node.type === "merge" ? "检查点" : "角色";
+      const kindCls = node.type === "gate" ? "gate" : node.type === "merge" ? "merge" : "";
+      const note = state.sim.nodeState[node.id]?.note;
+
+      return `
+        <div class="node-card ${isSelected ? "selected" : ""} ${stateCls}" data-node-id="${node.id}" style="left:${node.x}px;top:${node.y}px;">
+          <div class="node-stripe" style="background:${eng.color};"></div>
+          <div class="port in ${state.connectFrom ? "active" : ""}" data-port="in" data-node="${node.id}" title="连线终点"></div>
+          <div class="port out ${state.connectFrom === node.id ? "active" : ""}" data-port="out" data-node="${node.id}" title="拖拽或点击以新建连线"></div>
+
+          <div class="node-header" data-drag-handle="${node.id}">
+            <div class="node-title-wrap">
+              <span class="node-icon">${node.icon}</span>
+              <span class="node-title">${escapeHtml(node.title)}</span>
+            </div>
+            <span class="node-kind-pill ${kindCls}">${kindLabel}</span>
+          </div>
+
+          <div class="node-body">
+            <div class="node-engine-row">
+              <span class="engine-badge" style="background:${eng.bg};color:${eng.color};">
+                <i style="background:${eng.color};"></i>${escapeHtml(eng.name)}
+              </span>
+              <span class="model-tag" title="${escapeHtml(node.model)}">${escapeHtml(node.model)}</span>
+            </div>
+
+            <div class="node-meta-row">
+              <span class="perm-tag">${permText(node.perm)}</span>
+              ${statusBadge(node.id)}
+            </div>
+
+            ${note && isRuntime ? `<div style="font-size:10.5px;color:var(--text-secondary);background:var(--bg-panel);padding:4px 6px;border-radius:4px;border:1px solid var(--border-hairline);">${escapeHtml(note)}</div>` : ""}
+
+            ${isRuntime && node.id === "n-gate" && st === "waiting" ? `
+              <div class="node-gate-actions">
+                <button class="btn btn-green btn-sm" style="flex:1;" data-gate-action="approve">✓ 批准并开发</button>
+                <button class="btn btn-sm" data-gate-action="revise">✎ 修订</button>
+                <button class="btn btn-danger btn-sm" data-gate-action="reject">✕</button>
+              </div>
+            ` : ""}
+          </div>
+        </div>
+      `;
+    }).join("");
+    nodeLayer.innerHTML = html;
+    updateWorktreePod();
+  }
+
+  function applyViewportTransform() {
+    const { x, y, zoom } = state.viewport;
+    canvasWorld.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
+    $("zoomReadout").textContent = `${Math.round(zoom * 100)}%`;
+  }
+
+  // ============================================================================
+  // 左侧模板列表 & 异构引擎图例渲染
+  // ============================================================================
+  function renderLeftRail() {
+    $("designLeftBlock").classList.toggle("hidden", state.view === "runtime");
+    $("runtimeLeftBlock").classList.toggle("hidden", state.view !== "runtime");
+
+    $("presetList").innerHTML = state.presets.map(p => {
+      const active = p.id === state.activePresetId;
+      return `
+        <div class="preset-card ${active ? "active" : ""}" data-preset-id="${p.id}">
+          <div class="preset-card-top">
+            <span>${escapeHtml(p.name)}</span>
+            <span class="preset-tag">${escapeHtml(p.tag)}</span>
+          </div>
+          <div class="preset-desc">${escapeHtml(p.desc)}</div>
+          <div class="preset-engines-row">
+            <span class="mini-chip">规:${ENGINES[p.roles.planner].name}</span>
+            <span class="mini-chip">前:${ENGINES[p.roles.frontend].name}</span>
+            <span class="mini-chip">后:${ENGINES[p.roles.backend].name}</span>
+            <span class="mini-chip">审:${ENGINES[p.roles.reviewer].name}</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    $("engineLegend").innerHTML = Object.values(ENGINES).map(e => `
+      <span class="engine-badge" style="background:${e.bg};color:${e.color};font-size:10.5px;">
+        <i style="background:${e.color};"></i>${escapeHtml(e.name)}
+      </span>
+    `).join("");
+
+    const activePreset = state.presets.find(p => p.id === state.activePresetId);
+    $("topPresetTag").textContent = activePreset ? activePreset.name : "自定义拓扑";
+  }
+
+  // ============================================================================
+  // 右侧抽屉：设计态（属性编辑） vs 运行态（三泳道轨迹 / 实时输出 / Diff）
+  // ============================================================================
+  function renderDrawer() {
+    const body = $("drawerBody");
+    const rTabs = $("runtimeDrawerTabs");
+    const isRuntime = state.view === "runtime";
+    rTabs.classList.toggle("hidden", !isRuntime);
+    $("drawerBadge").textContent = isRuntime ? "运行观测" : "设计态";
+
+    if (isRuntime) {
+      const node = state.nodes.find(n => n.id === state.selected?.id) || state.nodes[0];
+      $("drawerTitle").textContent = `${node.icon} ${node.title}`;
+      const eng = ENGINES[node.engine] || ENGINES["creaone-native"];
+      $("drawerSubtitle").textContent = `${eng.name} · ${node.model}`;
+      body.innerHTML = renderRuntimeNodeInspection(node);
+      return;
+    }
+
+    // 设计态检查器
+    if (!state.selected) {
+      $("drawerTitle").textContent = "画布全局说明";
+      $("drawerSubtitle").textContent = "选中任意节点或连线以编辑配置";
+      body.innerHTML = `
+        <div class="sync-notice">✓ 画布规则实时保存，并自动同步注入日常对话的 Master 引擎提示词</div>
+        <div style="font-size:12px;color:var(--text-secondary);line-height:1.6;">
+          1. 点击左侧角色模板可一键切换四角色异构引擎组合；<br/>
+          2. 拖动节点卡片可自由调整拓扑位置，Worktree 隔离舱自动随并行节点伸缩；<br/>
+          3. 点击节点右侧圆点再点另一节点左侧圆点可快速连线，选中连线可切换为主序边或失败回跳边（loop-to）。
+        </div>
+      `;
+      return;
+    }
+
+    if (state.selected.kind === "edge") {
+      const edge = state.edges.find(e => e.id === state.selected.id);
+      if (!edge) return;
+      const fromN = state.nodes.find(n => n.id === edge.from);
+      const toN = state.nodes.find(n => n.id === edge.to);
+      $("drawerTitle").textContent = "连线属性配置";
+      $("drawerSubtitle").textContent = `${fromN?.title || edge.from} → ${toN?.title || edge.to}`;
+      body.innerHTML = `
+        <div class="form-group">
+          <label class="form-label">连线语义类型</label>
+          <select class="form-select" id="inpEdgeKind">
+            <option value="normal" ${edge.kind === "normal" ? "selected" : ""}>主序流转边（实线流光）</option>
+            <option value="loop" ${edge.kind === "loop" ? "selected" : ""}>审测失败回跳边（朱红虚线 · loop-to）</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">连线标签</label>
+          <input class="form-input" id="inpEdgeLabel" value="${escapeAttr(edge.label)}" />
+        </div>
+        <button class="btn btn-danger" id="btnDeleteEdge">删除此连线</button>
+      `;
+      return;
+    }
+
+    const node = state.nodes.find(n => n.id === state.selected.id);
+    if (!node) return;
+    const eng = ENGINES[node.engine] || ENGINES["creaone-native"];
+    $("drawerTitle").textContent = `${node.icon} ${node.title}`;
+    $("drawerSubtitle").textContent = `节点 ID：${node.id}`;
+
+    if (node.type === "gate") {
+      const otherNodes = state.nodes.filter(n => n.id !== node.id);
+      body.innerHTML = `
+        <div class="form-group">
+          <label class="form-label">门禁名称</label>
+          <input class="form-input" id="inpNodeTitle" value="${escapeAttr(node.title)}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">需人工点击确认才放行</label>
+          <select class="form-select" id="inpGateApprove">
+            <option value="true" ${node.requireApproval ? "selected" : ""}>是 · 暂停流水线等待人工确认</option>
+            <option value="false" ${!node.requireApproval ? "selected" : ""}>否 · 自动校验不变量后放行</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">未通过 / 驳回时处置策略（onFail）</label>
+          <select class="form-select" id="inpNodeOnFail">
+            <option value="block" ${node.onFail === "block" ? "selected" : ""}>直接阻断熔断（block）</option>
+            ${otherNodes.map(o => `<option value="loop-to:${o.id}" ${node.onFail === "loop-to:" + o.id ? "selected" : ""}>回跳至「${escapeHtml(o.title)}」修订（loop-to）</option>`).join("")}
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">门禁不变量说明（Invariant）</label>
+          <textarea class="form-textarea" id="inpGateInvariant">${escapeHtml(node.invariant || "")}</textarea>
+        </div>
+        <div class="sync-notice">✓ 门禁策略支持「一键跳过确认」切换为全自动流水线</div>
+        <button class="btn btn-danger" id="btnDeleteNode">删除节点</button>
+      `;
+      return;
+    }
+
+    body.innerHTML = `
+      <div class="form-group">
+        <label class="form-label">节点显示名称</label>
+        <input class="form-input" id="inpNodeTitle" value="${escapeAttr(node.title)}" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">绑定执行引擎（支持跨厂商混搭）</label>
+        <select class="form-select" id="inpNodeEngine">
+          ${Object.values(ENGINES).map(e => `<option value="${e.id}" ${node.engine === e.id ? "selected" : ""}>${escapeHtml(e.name)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">指定模型（按引擎探测自动联动）</label>
+        <select class="form-select" id="inpNodeModel">
+          ${eng.models.map(m => `<option value="${escapeAttr(m)}" ${node.model === m ? "selected" : ""}>${escapeHtml(m)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">工具权限与工作树隔离</label>
+        <select class="form-select" id="inpNodePerm">
+          <option value="read_only" ${node.perm === "read_only" ? "selected" : ""}>🔒 强制只读（read_only · 禁用写入）</option>
+          <option value="worktree_write" ${node.perm === "worktree_write" ? "selected" : ""}>🌿 独立 Git Worktree 隔离读写</option>
+          <option value="checkpoint" ${node.perm === "checkpoint" ? "selected" : ""}>📌 合并生成 Git Checkpoint</option>
+        </select>
+      </div>
+      ${node.role === "reviewer" ? `
+        <div class="form-group">
+          <label class="form-label">审测失败回跳目标（loop-to）</label>
+          <select class="form-select" id="inpNodeOnFail">
+            <option value="block" ${node.onFail === "block" ? "selected" : ""}>阻断熔断（block）</option>
+            ${state.nodes.filter(n => n.id !== node.id).map(o => `<option value="loop-to:${o.id}" ${node.onFail === "loop-to:" + o.id ? "selected" : ""}>回跳至「${escapeHtml(o.title)}」返工</option>`).join("")}
+          </select>
+        </div>
+      ` : ""}
+      <div class="form-group">
+        <label class="form-label">节点专属系统提示词 / 约束规范</label>
+        <textarea class="form-textarea" id="inpNodePrompt">${escapeHtml(node.prompt || "")}</textarea>
+      </div>
+      <div class="sync-notice">✓ 已开启双轨同步：保存后日常 Master 自由对话也会遵循该分工</div>
+      <button class="btn btn-danger" id="btnDeleteNode">删除此节点</button>
+    `;
+  }
+
+  function renderRuntimeNodeInspection(node) {
+    const traces = state.sim.tracesByNode[node.id] || [];
+    const output = state.sim.outputsByNode[node.id] || "该节点尚未产生运行输出（请启动闭环模拟或等待流转到此阶段）。";
+    const diffs = state.sim.diffsByNode[node.id] || [];
+
+    if (state.runtimeDrawerTab === "trace") {
+      if (!traces.length) {
+        return `<div style="font-size:12px;color:var(--text-muted);padding:16px 0;">尚无执行轨迹记录，点击顶栏「▶ 启动闭环模拟」后将实时写入三泳道事件流。</div>`;
+      }
+      const maxEnd = Math.max(100, ...traces.map(t => t.start + t.dur));
+      const laneSegments = lane => traces.filter(t => t.lane === lane).map((t) => {
+        const left = (t.start / maxEnd) * 100;
+        const width = Math.max(5, (t.dur / maxEnd) * 100);
+        return `<div class="lane-seg ${lane}" style="left:${left}%;width:${width}%;" title="${escapeAttr(t.title)} (${t.ms}ms)" data-trace-id="${t.id}"></div>`;
+      }).join("");
+
+      const selectedTrace = traces[Math.min(state.selectedTraceStepIdx, traces.length - 1)];
+
+      return `
+        <div class="swimlanes-card">
+          <div style="display:flex;justify-content:space-between;font-size:11px;font-weight:700;">
+            <span>三泳道执行时间轴（Input / Model / Tool）</span>
+            <span style="color:var(--text-muted);font-family:var(--font-mono);">${traces.length} 步</span>
+          </div>
+          <div class="lane-row"><span class="lane-label">输入</span><div class="lane-track">${laneSegments("input")}</div></div>
+          <div class="lane-row"><span class="lane-label">模型</span><div class="lane-track">${laneSegments("model")}</div></div>
+          <div class="lane-row"><span class="lane-label">工具</span><div class="lane-track">${laneSegments("tool")}</div></div>
+        </div>
+
+        <div class="trace-list">
+          ${traces.map((t, idx) => {
+            const dotColor = t.lane === "input" ? "var(--blue)" : t.lane === "model" ? "var(--accent)" : "var(--green)";
+            const open = idx === state.selectedTraceStepIdx;
+            return `
+              <div class="trace-item">
+                <div class="trace-item-head" data-trace-idx="${idx}">
+                  <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                    <span class="trace-lane-dot" style="background:${dotColor};"></span>
+                    <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(t.title)}</strong>
+                  </div>
+                  <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--text-muted);">${t.ms}ms</span>
+                </div>
+                ${open ? `
+                  <div class="trace-detail">
+                    <div class="kv-table">
+                      <span>泳道</span><span>${t.lane.toUpperCase()}</span>
+                      <span>状态</span><span style="color:var(--green);font-weight:700;">${escapeHtml(t.status)}</span>
+                      <span>耗时</span><span>${t.ms} ms</span>
+                    </div>
+                    <div class="code-box">${escapeHtml(t.payload)}</div>
+                  </div>
+                ` : ""}
+              </div>
+            `;
+          }).join("")}
+        </div>
+      `;
+    }
+
+    if (state.runtimeDrawerTab === "output") {
+      return `
+        <div style="font-size:11.5px;color:var(--text-secondary);font-weight:600;">节点实时流式产物 / 结构化结论</div>
+        <div class="code-box" style="max-height:none;">${escapeHtml(output)}</div>
+      `;
+    }
+
+    // diff tab
+    if (!diffs.length) {
+      return `<div style="font-size:12px;color:var(--text-muted);padding:16px 0;">该节点为只读角色或尚未合并文件改动。可点击「前端实现」「后端实现」或「Worktree 合并」查看 Git Diff 与 Checkpoint。</div>`;
+    }
+    return `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <span style="font-size:11.5px;font-weight:700;color:var(--green);">✓ 已关联 Git Checkpoint 保护</span>
+        <button class="btn btn-sm" id="btnSimRollback">↺ 模拟回滚检查点</button>
+      </div>
+      ${diffs.map(d => `
+        <div class="diff-file-card">
+          <div class="diff-file-head">
+            <span>${escapeHtml(d.file)}</span>
+            <span><b style="color:var(--green);">+${d.add}</b> / <b style="color:var(--red);">-${d.del}</b></span>
+          </div>
+          <div>
+            ${d.lines.map(l => `<div class="diff-line ${l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : ""}">${escapeHtml(l)}</div>`).join("")}
+          </div>
+        </div>
+      `).join("")}
+    `;
+  }
+
+  // ============================================================================
+  // 底部监控条 & 视图 3（对话侧栏联动视角）
+  // ============================================================================
+  function renderMonitorDock() {
+    const dock = $("monitorDock");
+    dock.classList.toggle("hidden", state.view !== "runtime");
+    if (state.view !== "runtime") return;
+
+    const strip = $("monitorStrip");
+    strip.classList.toggle("hidden", !state.monitorOpen);
+    $("monitorDockArrow").textContent = state.monitorOpen ? "▾ 收起" : "▸ 展开";
+
+    const priority = { waiting: 0, running: 1, failed: 2, done: 3, idle: 4 };
+    const sorted = [...state.nodes].sort((a, b) => {
+      const sa = state.sim.nodeState[a.id]?.status || "idle";
+      const sb = state.sim.nodeState[b.id]?.status || "idle";
+      return priority[sa] - priority[sb];
+    });
+
+    strip.innerHTML = sorted.map(n => {
+      const info = state.sim.nodeState[n.id] || { status: "idle", elapsed: "" };
+      const dotColor = info.status === "waiting" ? "var(--amber)" : info.status === "running" ? "var(--accent)"
+        : info.status === "failed" ? "var(--red)" : info.status === "done" ? "var(--green)" : "var(--text-muted)";
+      const sel = state.selected?.kind === "node" && state.selected.id === n.id;
+      return `
+        <div class="monitor-chip ${sel ? "selected" : ""}" data-focus-node="${n.id}">
+          <span class="dot" style="background:${dotColor};"></span>
+          <strong>${n.icon} ${escapeHtml(n.title)}</strong>
+          <span style="font-size:10.5px;color:var(--text-muted);font-family:var(--font-mono);">${escapeHtml(info.elapsed || "待命")}</span>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderRuntimeBannerAndChat() {
+    const { phase, round, checkpoints } = state.sim;
+    const banner = $("runtimeBanner");
+    const liveDot = $("liveViewDot");
+    liveDot.className = "live-badge-dot";
+
+    const runningCount = Object.values(state.sim.nodeState).filter(s => s.status === "running" || s.status === "waiting").length;
+    $("simRoundChip").textContent = `Round ${round}/3`;
+    $("simElapsed").textContent = `${state.sim.elapsedSec.toFixed(1)}s`;
+    $("simRoundsMetric").textContent = `${round} / 3`;
+    $("simCheckpoints").textContent = String(checkpoints.length);
+    $("simActiveCount").textContent = String(runningCount);
+    $("sidePanelRound").textContent = `Round ${round}/3`;
+
+    let bannerHtml = "";
+    let bannerCls = "runtime-banner";
+    let statusTitle = "待命（点击顶栏启动模拟）";
+    let cardActions = "";
+
+    if (phase === "idle") {
+      banner.classList.add("hidden");
+    } else if (phase === "awaiting_approval") {
+      liveDot.classList.add("waiting");
+      bannerCls += " gate-waiting";
+      statusTitle = "⏳ 门禁挂起：规格与契约已就绪，等待人工批准进入并行开发";
+      bannerHtml = `<span><strong>🛡️ 人工确认门禁：</strong>Antigravity 已完成接口契约与任务拆解，是否批准前后端在独立 Worktree 并行启动？</span>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-green btn-sm" data-gate-action="approve">✓ 批准并开始并行开发</button>
+          <button class="btn btn-sm" data-gate-action="revise">✎ 附意见重规划</button>
+          <button class="btn btn-danger btn-sm" data-gate-action="reject">✕ 拒绝熔断</button>
+        </div>`;
+      cardActions = bannerHtml;
+    } else if (phase === "loop_back" || phase === "fixing_fe") {
+      liveDot.classList.add("running");
+      bannerCls += " looping";
+      statusTitle = "🔁 Round 1 审测检出 ISS-001 (major · frontend)，已触发回跳弧线并派发前端返工";
+      bannerHtml = `<span><strong>🔁 失败回跳闭环：</strong>Claude Code 检出前端跨会话隔离缺陷，朱红色虚线回跳至「前端实现」定向修复中…</span>
+        <button class="btn btn-sm" data-focus-node="n-review">查看审测问题单</button>`;
+    } else if (phase === "completed") {
+      liveDot.classList.add("done");
+      bannerCls += " completed";
+      statusTitle = "✅ Round 2 复审通过（0 blocker / 0 major），全闭环已生成终审报告与 Checkpoint";
+      bannerHtml = `<span><strong>✅ 闭环交付完成：</strong>前后端改动已无冲突合并并留存检查点 <code>${checkpoints.join(" · ")}</code>，可通过右侧查看三泳道与 Diff。</span>
+        <button class="btn btn-sm" data-focus-node="n-done">查看终审交付</button>`;
+    } else if (phase === "halted") {
+      bannerCls += " looping";
+      statusTitle = "⚠ 流水线已触发人工熔断停止";
+      bannerHtml = `<span><strong>⚠ 流水线已终止：</strong>用户在规划门禁选择拒绝，未对主工作区产生任何代码写入。</span>`;
+    } else {
+      liveDot.classList.add("running");
+      statusTitle = `● 闭环执行中：当前阶段 ${phaseLabel(phase)}（Round ${round}/3）`;
+      bannerHtml = `<span><strong>⚡ 实时流转中：</strong>正在驱动 ${escapeHtml(phaseLabel(phase))}，可随时点击画布上任意节点观测三泳道轨迹。</span>
+        <span style="font-family:var(--font-mono);color:var(--text-muted);">已耗时 ${state.sim.elapsedSec.toFixed(1)}s</span>`;
+    }
+
+    if (phase !== "idle") {
+      banner.className = bannerCls;
+      banner.innerHTML = bannerHtml;
+      banner.classList.remove("hidden");
+    }
+    $("simStatusTitle").textContent = statusTitle;
+    $("chatCardStatus").textContent = statusTitle;
+    $("chatCardActions").innerHTML = cardActions || `<span style="font-size:11.5px;color:var(--text-muted);">已留存检查点：${checkpoints.length ? checkpoints.join(", ") : "暂无"}</span>`;
+
+    renderChatRightPanel();
+  }
+
+  function phaseLabel(phase) {
+    const map = {
+      planning: "规划与架构", awaiting_approval: "等待门禁批准", implementing: "前后端 Worktree 并行实现",
+      merging_1: "Worktree 自动合并 #1", review_1: "第 1 轮只读审测", loop_back: "审测失败回跳",
+      fixing_fe: "前端定向返工修复", merging_2: "Worktree 自动合并 #2", review_2: "第 2 轮复审验证", completed: "终审通过"
+    };
+    return map[phase] || phase;
+  }
+
+  function renderChatRightPanel() {
+    const body = $("chatRightBody");
+    const stOf = id => state.sim.nodeState[id]?.status || "idle";
+    const rowHtml = id => {
+      const n = state.nodes.find(x => x.id === id);
+      if (!n) return "";
+      const st = stOf(id);
+      const eng = ENGINES[n.engine] || ENGINES["creaone-native"];
+      const badge = st === "running" ? "● 运行" : st === "waiting" ? "⏳ 审批" : st === "done" ? "✓" : st === "failed" ? "✕ 问题" : "待命";
+      return `
+        <div class="mini-node ${st}" data-open-runtime-node="${n.id}">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <span>${n.icon}</span>
+            <strong>${escapeHtml(n.title)}</strong>
+          </div>
+          <div style="display:flex;align-items:center;gap:5px;">
+            <span class="mini-chip" style="color:${eng.color};">${escapeHtml(eng.name)}</span>
+            <span style="font-size:10.5px;font-family:var(--font-mono);">${badge}</span>
+          </div>
+        </div>
+      `;
+    };
+
+    const waitingGate = state.sim.phase === "awaiting_approval";
+    body.innerHTML = `
+      <div style="font-size:11px;color:var(--text-secondary);">紧凑拓扑视图（点击任意节点直接放大到全屏画布下钻轨迹与 Diff）</div>
+      <div class="mini-topo-box">
+        ${rowHtml("n-plan")}
+        <div class="mini-arrow">↓</div>
+        ${rowHtml("n-gate")}
+        ${waitingGate ? `
+          <div style="display:flex;gap:6px;margin:6px 0;">
+            <button class="btn btn-green btn-sm" style="flex:1;" data-gate-action="approve">✓ 批准并开发</button>
+            <button class="btn btn-danger btn-sm" data-gate-action="reject">✕ 拒绝</button>
+          </div>
+        ` : `<div class="mini-arrow">↓</div>`}
+        <div class="mini-parallel">
+          ${rowHtml("n-fe")}
+          ${rowHtml("n-be")}
+        </div>
+        <div class="mini-arrow">↓</div>
+        ${rowHtml("n-merge")}
+        <div class="mini-arrow">↓</div>
+        ${rowHtml("n-review")}
+        ${state.sim.loopEdgeActive ? `<div class="mini-arrow" style="color:var(--red);font-weight:700;">↺ 检出 ISS-001，回跳前端实现返工</div>` : `<div class="mini-arrow">↓</div>`}
+        ${rowHtml("n-done")}
+      </div>
+
+      <div class="rail-section-title" style="margin-top:6px;"><span>快捷模拟控制</span></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button class="btn btn-primary btn-sm" id="btnSideStartSim">▶ 启动模拟</button>
+        <button class="btn btn-sm" id="btnSideResetSim">↺ 重置状态</button>
+      </div>
+    `;
+  }
+
+  // ============================================================================
+  // 真实状态机闭环模拟器（支持审批门禁真暂停 + 第1轮失败回跳 + 第2轮通过）
+  // ============================================================================
+  let simTimer = null;
+  let elapsedTimer = null;
+
+  function clearSimTimers() {
+    clearTimeout(simTimer);
+    clearInterval(elapsedTimer);
+  }
+
+  function resetSimulation(silent = false) {
+    clearSimTimers();
+    state.sim.phase = "idle";
+    state.sim.running = false;
+    state.sim.paused = false;
+    state.sim.round = 0;
+    state.sim.elapsedSec = 0;
+    state.sim.checkpoints = [];
+    state.sim.nodeState = {};
+    state.sim.activeEdgeIds.clear();
+    state.sim.doneEdgeIds.clear();
+    state.sim.loopEdgeActive = false;
+    state.sim.tracesByNode = {};
+    state.sim.outputsByNode = {};
+    state.sim.diffsByNode = {};
+    $("btnStartSim").classList.remove("hidden");
+    $("btnPauseSim").classList.add("hidden");
+    if (!silent) showToast("已重置闭环模拟状态");
+    renderAll();
+  }
+
+  function pushTrace(nodeId, entry) {
+    if (!state.sim.tracesByNode[nodeId]) state.sim.tracesByNode[nodeId] = [];
+    state.sim.tracesByNode[nodeId].push(entry);
+  }
+
+  function setNodeStatus(nodeId, status, elapsed = "", note = "") {
+    state.sim.nodeState[nodeId] = { status, elapsed, note };
+  }
+
+  function runSimStep(phase) {
+    if (state.sim.paused) return;
+    state.sim.phase = phase;
+    const delayMs = base => Math.round(base / state.sim.speed);
+
+    if (phase === "planning") {
+      state.sim.round = 1;
+      state.selected = { kind: "node", id: "n-plan" };
+      setNodeStatus("n-plan", "running", "1.4s", "正在生成前后端契约与任务清单…");
+      pushTrace("n-plan", { id: "t1", lane: "input", start: 0, dur: 15, ms: 42, title: "注入用户需求与工作区边界", status: "OK", payload: '{"prompt":"实现编排可视化工作台","mode":"full","readOnly":true}' });
+      pushTrace("n-plan", { id: "t2", lane: "tool", start: 18, dur: 35, ms: 310, title: "read_file / search_text 扫描现有契约", status: "OK", payload: '{"files":["src/shared/contract.ts","renderer/src/stores/workbench.tsx"]}' });
+      pushTrace("n-plan", { id: "t3", lane: "model", start: 56, dur: 44, ms: 1120, title: "Antigravity 输出 01-spec.md & 02-tasks.md", status: "OK", payload: '{"specSections":6,"frontendTasks":7,"backendTasks":6}' });
+      state.sim.outputsByNode["n-plan"] = "## 架构规格摘要\n- 设计态：原生 SVG+React 世界坐标画布，支持拖拽节点、端口连线与失败回跳边。\n- 运行态：复用 SSE workflow_updated，实时驱动节点脉冲与三泳道观测抽屉。\n- 边界：前端仅改 renderer/src，后端仅改 src/。";
+      renderAll();
+      simTimer = setTimeout(() => {
+        setNodeStatus("n-plan", "done", "1.5s", "已产出 01-spec.md");
+        state.sim.doneEdgeIds.add("e1");
+        runSimStep("awaiting_approval");
+      }, delayMs(1600));
+      return;
+    }
+
+    if (phase === "awaiting_approval") {
+      clearInterval(elapsedTimer);
+      state.selected = { kind: "node", id: "n-gate" };
+      setNodeStatus("n-gate", "waiting", "等待审批", "请在卡片或横幅点击「批准」以触发双端并行");
+      renderAll();
+      return;
+    }
+
+    if (phase === "implementing") {
+      startElapsedTicker();
+      state.sim.activeEdgeIds.clear();
+      state.sim.activeEdgeIds.add("e2");
+      state.sim.activeEdgeIds.add("e3");
+      state.selected = { kind: "node", id: "n-fe" };
+
+      setNodeStatus("n-gate", "done", "已批准", "门禁通过");
+      setNodeStatus("n-fe", "running", "并行中", "wt/frontend：构建 SVG 画布组件…");
+      setNodeStatus("n-be", "running", "并行中", "wt/backend：扩展图文档 Schema 与 SSE…");
+
+      pushTrace("n-fe", { id: "fe1", lane: "input", start: 0, dur: 12, ms: 35, title: "挂载 Worktree wt/frontend", status: "OK", payload: '{"worktree":".creaone/wt/fe-91a"}' });
+      pushTrace("n-fe", { id: "fe2", lane: "model", start: 15, dur: 45, ms: 1450, title: "生成 GraphCanvas.tsx & TrajectoryView.tsx", status: "OK", payload: '{"components":["GraphCanvas","TrajectoryView"]}' });
+      pushTrace("n-fe", { id: "fe3", lane: "tool", start: 64, dur: 36, ms: 820, title: "run_shell: npm --prefix renderer run build", status: "PASS", payload: '{"exitCode":0,"modules":318}' });
+
+      pushTrace("n-be", { id: "be1", lane: "input", start: 0, dur: 14, ms: 28, title: "挂载 Worktree wt/backend", status: "OK", payload: '{"worktree":".creaone/wt/be-42c"}' });
+      pushTrace("n-be", { id: "be2", lane: "model", start: 16, dur: 42, ms: 1290, title: "实现 WorkflowGraphSchema 与接口路由", status: "OK", payload: '{"endpoints":["GET/PATCH /orchestration/graph"]}' });
+      pushTrace("n-be", { id: "be3", lane: "tool", start: 62, dur: 38, ms: 740, title: "run_shell: npm test", status: "PASS", payload: '{"pass":132,"fail":0}' });
+
+      state.sim.outputsByNode["n-fe"] = "已完成画布编辑器、Worktree 隔离舱动态包围盒以及右侧三泳道轨迹抽屉，renderer 构建 0 错误。";
+      state.sim.outputsByNode["n-be"] = "已扩展 workflow_runs 图字段与编排配置校验，后端 132/132 单元测试通过。";
+      state.sim.diffsByNode["n-fe"] = [
+        { file: "renderer/src/components/GraphCanvas.tsx", add: 248, del: 0, lines: ["+ export const GraphCanvas: React.FC = () => {", "+   // 拖拽期间直写 DOM 坐标，松手后提交图文档", "+   return <svg className=\"edge-layer\" />;", "+ };"] }
+      ];
+      state.sim.diffsByNode["n-be"] = [
+        { file: "src/runtime/workflow-pipeline.ts", add: 64, del: 8, lines: ["- // 旧版固定 4 角色顺序校验", "+ // 按画布有向边拓扑推导执行序列与 loop-to 回跳"] }
+      ];
+      renderAll();
+
+      simTimer = setTimeout(() => {
+        state.sim.doneEdgeIds.add("e2");
+        state.sim.doneEdgeIds.add("e3");
+        state.sim.activeEdgeIds.clear();
+        state.sim.activeEdgeIds.add("e4");
+        state.sim.activeEdgeIds.add("e5");
+        setNodeStatus("n-fe", "done", "2.3s", "wt/frontend 待合并");
+        setNodeStatus("n-be", "done", "2.1s", "wt/backend 待合并");
+        runSimStep("merging_1");
+      }, delayMs(2100));
+      return;
+    }
+
+    if (phase === "merging_1") {
+      state.selected = { kind: "node", id: "n-merge" };
+      setNodeStatus("n-merge", "running", "合并中", "正在无冲突合并双端 Worktree…");
+      renderAll();
+      simTimer = setTimeout(() => {
+        state.sim.doneEdgeIds.add("e4");
+        state.sim.doneEdgeIds.add("e5");
+        state.sim.activeEdgeIds.clear();
+        state.sim.activeEdgeIds.add("e6");
+        state.sim.checkpoints.push("chk-8a2f");
+        setNodeStatus("n-merge", "done", "0.7s", "Checkpoint chk-8a2f 已留存");
+        state.sim.outputsByNode["n-merge"] = "已顺序合并 wt/frontend 与 wt/backend 到主工作区，无文件冲突。\n创建检查点：chk-8a2f";
+        state.sim.diffsByNode["n-merge"] = state.sim.diffsByNode["n-fe"].concat(state.sim.diffsByNode["n-be"]);
+        runSimStep("review_1");
+      }, delayMs(950));
+      return;
+    }
+
+    if (phase === "review_1") {
+      state.selected = { kind: "node", id: "n-review" };
+      setNodeStatus("n-review", "running", "Round 1", "Claude Code 正在全量只读审查…");
+      pushTrace("n-review", { id: "r1", lane: "tool", start: 0, dur: 45, ms: 620, title: "只读对比 git diff & 规格契约", status: "OK", payload: '{"toolsDisabled":["Edit","Write"],"checkedFiles":4}' });
+      pushTrace("n-review", { id: "r2", lane: "model", start: 48, dur: 52, ms: 980, title: "输出 Round 1 审测结果：检出 ISS-001", status: "FAIL", payload: '{"passed":false,"issues":[{"id":"ISS-001","owner":"frontend","severity":"major"}]}' });
+      renderAll();
+
+      simTimer = setTimeout(() => {
+        state.sim.doneEdgeIds.add("e6");
+        state.sim.activeEdgeIds.clear();
+        setNodeStatus("n-review", "failed", "Round 1 ❌", "检出 ISS-001 (major · frontend)");
+        state.sim.outputsByNode["n-review"] = JSON.stringify({
+          round: 1, passed: false,
+          issues: [{ id: "ISS-001", severity: "major", owner: "frontend", file: "renderer/src/components/GraphCanvas.tsx", summary: "新建会话时未重置画布节点选中状态，导致跨会话残影" }]
+        }, null, 2);
+        runSimStep("loop_back");
+      }, delayMs(1600));
+      return;
+    }
+
+    if (phase === "loop_back") {
+      state.sim.loopEdgeActive = true;
+      renderAll();
+      simTimer = setTimeout(() => runSimStep("fixing_fe"), delayMs(1150));
+      return;
+    }
+
+    if (phase === "fixing_fe") {
+      state.sim.round = 2;
+      state.selected = { kind: "node", id: "n-fe" };
+      setNodeStatus("n-fe", "running", "返工 R2", "正在定向修复 ISS-001…");
+      pushTrace("n-fe", { id: "fe4", lane: "model", start: 0, dur: 60, ms: 840, title: "定向修复 ISS-001 跨会话选中状态清理", status: "OK", payload: '{"fixedIssue":"ISS-001"}' });
+      pushTrace("n-fe", { id: "fe5", lane: "tool", start: 64, dur: 36, ms: 410, title: "node --test renderer/test/*.test.mjs", status: "PASS", payload: '{"pass":41,"fail":0}' });
+      state.sim.diffsByNode["n-fe"].push({
+        file: "renderer/src/stores/workbench.tsx", add: 3, del: 0,
+        lines: ["+ // 切换或新建会话时清空画布选中态与草稿缓存", "+ setSelectedGraphNodeId(null);"]
+      });
+      renderAll();
+
+      simTimer = setTimeout(() => {
+        state.sim.loopEdgeActive = false;
+        setNodeStatus("n-fe", "done", "1.3s", "ISS-001 修复完成");
+        runSimStep("merging_2");
+      }, delayMs(1400));
+      return;
+    }
+
+    if (phase === "merging_2") {
+      setNodeStatus("n-merge", "running", "合并 #2", "更新检查点…");
+      renderAll();
+      simTimer = setTimeout(() => {
+        state.sim.checkpoints.push("chk-9c4e");
+        setNodeStatus("n-merge", "done", "0.5s", "Checkpoint chk-9c4e 已留存");
+        runSimStep("review_2");
+      }, delayMs(800));
+      return;
+    }
+
+    if (phase === "review_2") {
+      state.selected = { kind: "node", id: "n-review" };
+      setNodeStatus("n-review", "running", "Round 2", "Claude Code 复审中…");
+      pushTrace("n-review", { id: "r3", lane: "model", start: 0, dur: 100, ms: 690, title: "Round 2 复审：ISS-001 已修复，全绿通过", status: "PASS", payload: '{"passed":true,"blocking":0,"minor":0}' });
+      renderAll();
+      simTimer = setTimeout(() => {
+        setNodeStatus("n-review", "done", "Round 2 ✓", "0 blocker / 0 major");
+        state.sim.doneEdgeIds.add("e7");
+        state.sim.outputsByNode["n-review"] = JSON.stringify({ round: 2, passed: true, summary: "ISS-001 已彻底修复，前后端构建与测试 100% 通过。" }, null, 2);
+        runSimStep("completed");
+      }, delayMs(1200));
+      return;
+    }
+
+    if (phase === "completed") {
+      clearInterval(elapsedTimer);
+      state.sim.running = false;
+      state.selected = { kind: "node", id: "n-done" };
+      setNodeStatus("n-done", "done", `${state.sim.elapsedSec.toFixed(1)}s`, "交付报告已生成");
+      state.sim.outputsByNode["n-done"] = `# 闭环交付报告\n- 审测结论：通过（Round 2 / 3）\n- 检查点：${state.sim.checkpoints.join(", ")}\n- 测试：后端 132/132、前端 41/41 全部通过`;
+      $("btnStartSim").classList.remove("hidden");
+      $("btnPauseSim").classList.add("hidden");
+      showToast("🎉 多 Agent 闭环模拟全部完成！");
+      renderAll();
+    }
+  }
+
+  function startElapsedTicker() {
+    clearInterval(elapsedTimer);
+    elapsedTimer = setInterval(() => {
+      if (!state.sim.paused && state.sim.running) {
+        state.sim.elapsedSec += 0.1 * state.sim.speed;
+        $("simElapsed").textContent = `${state.sim.elapsedSec.toFixed(1)}s`;
+      }
+    }, 100);
+  }
+
+  function startSimulation() {
+    resetSimulation(true);
+    state.view = "runtime";
+    state.sim.running = true;
+    state.sim.paused = false;
+    $("btnStartSim").classList.add("hidden");
+    $("btnPauseSim").classList.remove("hidden");
+    $("btnPauseSim").textContent = "⏸ 暂停";
+    startElapsedTicker();
+    runSimStep("planning");
+  }
+
+  function handleGateAction(action) {
+    if (state.sim.phase !== "awaiting_approval") return;
+    if (action === "approve") {
+      showToast("✓ 门禁已批准，启动前后端 Worktree 双线并行");
+      runSimStep("implementing");
+    } else if (action === "revise") {
+      showToast("✎ 已退回规划节点重新修订规格");
+      setNodeStatus("n-gate", "idle", "", "");
+      state.sim.doneEdgeIds.delete("e1");
+      startElapsedTicker();
+      runSimStep("planning");
+    } else if (action === "reject") {
+      clearSimTimers();
+      state.sim.running = false;
+      state.sim.phase = "halted";
+      setNodeStatus("n-gate", "failed", "已拒绝", "人工熔断终止");
+      $("btnStartSim").classList.remove("hidden");
+      $("btnPauseSim").classList.add("hidden");
+      showToast("已拒绝规划方案，流水线安全熔断");
+      renderAll();
+    }
+  }
+
+  // ============================================================================
+  // 全量渲染入口与事件绑定（含真实节点拖拽、画布平移缩放、端口连线）
+  // ============================================================================
+  function renderAll() {
+    document.documentElement.setAttribute("data-theme", state.theme);
+
+    document.querySelectorAll(".view-tab").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.view === state.view);
+    });
+
+    $("studioWorkspace").classList.toggle("hidden", state.view === "chat");
+    $("chatWorkspace").classList.toggle("hidden", state.view !== "chat");
+
+    renderLeftRail();
+    renderNodes();
+    renderEdges();
+    applyViewportTransform();
+    renderDrawer();
+    renderMonitorDock();
+    renderRuntimeBannerAndChat();
+  }
+
+  // 顶栏交互
+  document.querySelectorAll(".view-tab").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.view = btn.dataset.view;
+      renderAll();
+    });
+  });
+
+  $("btnTheme").addEventListener("click", () => {
+    state.theme = state.theme === "light" ? "dark" : "light";
+    renderAll();
+  });
+
+  $("btnStartSim").addEventListener("click", startSimulation);
+  $("btnResetSim").addEventListener("click", () => resetSimulation(false));
+  $("btnPauseSim").addEventListener("click", () => {
+    state.sim.paused = !state.sim.paused;
+    $("btnPauseSim").textContent = state.sim.paused ? "▶ 继续" : "⏸ 暂停";
+    if (!state.sim.paused) runSimStep(state.sim.phase);
+  });
+  document.querySelectorAll("#speedGroup button").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.sim.speed = Number(btn.dataset.speed);
+      document.querySelectorAll("#speedGroup button").forEach(b => b.classList.toggle("active", b === btn));
+    });
+  });
+
+  // 左栏模板切换、新建副本与新增节点
+  $("presetList").addEventListener("click", e => {
+    const card = e.target.closest("[data-preset-id]");
+    if (!card) return;
+    const preset = state.presets.find(p => p.id === card.dataset.presetId);
+    if (!preset) return;
+    state.activePresetId = preset.id;
+    const g = createStandardGraph(preset.roles);
+    state.nodes = JSON.parse(JSON.stringify(g.nodes));
+    state.edges = JSON.parse(JSON.stringify(g.edges));
+    state.selected = { kind: "node", id: "n-fe" };
+    resetSimulation(true);
+    showToast(`已切换模板「${preset.name}」`);
+    renderAll();
+  });
+
+  $("btnClonePreset").addEventListener("click", () => {
+    const cur = state.presets.find(p => p.id === state.activePresetId) || state.presets[0];
+    const idx = state.presets.length + 1;
+    const id = "custom-" + idx;
+    state.presets.push({
+      id, name: `${cur.name} 副本 ${idx}`, tag: "自定义", desc: "基于现有拓扑复制的可编辑编排副本",
+      roles: { ...cur.roles }, custom: true
+    });
+    state.activePresetId = id;
+    showToast("已创建自定义编排副本，可自由拖拽并增删节点");
+    renderAll();
+  });
+
+  document.querySelectorAll("[data-add-node]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const kind = btn.dataset.addNode;
+      const id = "n-" + Math.random().toString(36).slice(2, 6);
+      const count = state.nodes.length;
+      const node = kind === "gate"
+        ? { id, type: "gate", role: "gate", title: "新增质量门禁", icon: "🛡️", x: 520 + (count % 3) * 40, y: 450,
+            engine: "creaone-native", model: "质量不变量", perm: "approval", requireApproval: true, onFail: "block", maxRounds: 3, invariant: "请补充门禁校验规则" }
+        : kind === "merge"
+        ? { id, type: "merge", role: "merge", title: "Worktree 合并点", icon: "🌿", x: 860, y: 450,
+            engine: "creaone-native", model: "GitCheckpoint", perm: "checkpoint", prompt: "自动合并并行工作树" }
+        : { id, type: "role", role: "custom", title: "新增专项 Agent", icon: "🤖", x: 240 + (count % 4) * 36, y: 450,
+            engine: "deepseek-harness", model: ENGINES["deepseek-harness"].models[0], perm: "worktree_write", worktreeGroup: true, prompt: "执行专项研发任务" };
+      state.nodes.push(node);
+      state.selected = { kind: "node", id };
+      showToast(`已添加节点「${node.title}」`);
+      renderAll();
+    });
+  });
+
+  // 画布缩放、自适应、自动排布与拖拽/连线
+  function setZoom(next, cx, cy) {
+    const clamped = Math.min(1.5, Math.max(0.5, next));
+    if (cx !== undefined && cy !== undefined) {
+      const ratio = clamped / state.viewport.zoom;
+      state.viewport.x = cx - (cx - state.viewport.x) * ratio;
+      state.viewport.y = cy - (cy - state.viewport.y) * ratio;
+    }
+    state.viewport.zoom = clamped;
+    applyViewportTransform();
+  }
+
+  $("btnZoomIn").addEventListener("click", () => setZoom(state.viewport.zoom + 0.1));
+  $("btnZoomOut").addEventListener("click", () => setZoom(state.viewport.zoom - 0.1));
+  $("btnFitView").addEventListener("click", () => {
+    const rect = canvasViewport.getBoundingClientRect();
+    const minX = Math.min(...state.nodes.map(n => n.x));
+    const maxX = Math.max(...state.nodes.map(n => n.x + NODE_W));
+    const minY = Math.min(...state.nodes.map(n => n.y));
+    const maxY = Math.max(...state.nodes.map(n => n.y + NODE_H));
+    const zoom = Math.min(1.0, Math.max(0.55, Math.min((rect.width - 100) / Math.max(400, maxX - minX), (rect.height - 140) / Math.max(300, maxY - minY))));
+    state.viewport = {
+      zoom,
+      x: (rect.width - (maxX - minX) * zoom) / 2 - minX * zoom + 10,
+      y: (rect.height - (maxY - minY) * zoom) / 2 - minY * zoom
+    };
+    applyViewportTransform();
+  });
+
+  $("btnAutoLayout").addEventListener("click", () => {
+    const cur = state.presets.find(p => p.id === state.activePresetId) || state.presets[0];
+    const std = createStandardGraph(cur.roles);
+    for (const node of state.nodes) {
+      const match = std.nodes.find(s => s.id === node.id);
+      if (match) { node.x = match.x; node.y = match.y; }
+    }
+    renderNodes();
+    renderEdges();
+    showToast("已恢复工程级自动排布");
+  });
+
+  canvasViewport.addEventListener("wheel", e => {
+    e.preventDefault();
+    const rect = canvasViewport.getBoundingClientRect();
+    setZoom(state.viewport.zoom + (e.deltaY < 0 ? 0.08 : -0.08), e.clientX - rect.left, e.clientY - rect.top);
+  }, { passive: false });
+
+  let dragState = null;
+  canvasViewport.addEventListener("pointerdown", e => {
+    const gateBtn = e.target.closest("[data-gate-action]");
+    if (gateBtn) {
+      e.stopPropagation();
+      handleGateAction(gateBtn.dataset.gateAction);
+      return;
+    }
+
+    const portEl = e.target.closest("[data-port]");
+    if (portEl) {
+      e.stopPropagation();
+      const nodeId = portEl.dataset.node;
+      const side = portEl.dataset.port;
+      if (side === "out") {
+        state.connectFrom = state.connectFrom === nodeId ? null : nodeId;
+        canvasViewport.classList.toggle("connecting", Boolean(state.connectFrom));
+        renderNodes();
+        if (state.connectFrom) showToast("请点击目标节点左侧圆点完成连线");
+      } else if (side === "in" && state.connectFrom && state.connectFrom !== nodeId) {
+        const exists = state.edges.some(edge => edge.from === state.connectFrom && edge.to === nodeId);
+        if (!exists) {
+          const id = "e-" + Math.random().toString(36).slice(2, 6);
+          state.edges.push({ id, from: state.connectFrom, to: nodeId, kind: "normal", label: "流转" });
+          state.selected = { kind: "edge", id };
+          showToast("已创建新连线");
+        }
+        state.connectFrom = null;
+        canvasViewport.classList.remove("connecting");
+        renderAll();
+      }
+      return;
+    }
+
+    const edgeHit = e.target.closest("[data-edge-hit]");
+    if (edgeHit) {
+      e.stopPropagation();
+      state.selected = { kind: "edge", id: edgeHit.dataset.edgeHit };
+      renderAll();
+      return;
+    }
+
+    const nodeCard = e.target.closest("[data-node-id]");
+    if (nodeCard) {
+      const nodeId = nodeCard.dataset.nodeId;
+      state.selected = { kind: "node", id: nodeId };
+      const handle = e.target.closest("[data-drag-handle]");
+      if (handle) {
+        const node = state.nodes.find(n => n.id === nodeId);
+        dragState = {
+          kind: "node", node, el: nodeCard,
+          sx: e.clientX, sy: e.clientY, ox: node.x, oy: node.y, moved: false
+        };
+        canvasViewport.setPointerCapture(e.pointerId);
+      }
+      renderNodes();
+      renderEdges();
+      renderDrawer();
+      renderMonitorDock();
+      return;
+    }
+
+    // 空白区域平移
+    if (state.connectFrom) {
+      state.connectFrom = null;
+      canvasViewport.classList.remove("connecting");
+      renderNodes();
+    }
+    dragState = { kind: "pan", sx: e.clientX, sy: e.clientY, ox: state.viewport.x, oy: state.viewport.y, moved: false };
+    canvasViewport.classList.add("panning");
+    canvasViewport.setPointerCapture(e.pointerId);
+  });
+
+  canvasViewport.addEventListener("pointermove", e => {
+    if (!dragState) return;
+    const dx = e.clientX - dragState.sx;
+    const dy = e.clientY - dragState.sy;
+    if (Math.abs(dx) > 2 || Math.abs(dy) > 2) dragState.moved = true;
+    if (dragState.kind === "pan") {
+      state.viewport.x = dragState.ox + dx;
+      state.viewport.y = dragState.oy + dy;
+      applyViewportTransform();
+    } else if (dragState.kind === "node") {
+      dragState.node.x = Math.round(dragState.ox + dx / state.viewport.zoom);
+      dragState.node.y = Math.round(dragState.oy + dy / state.viewport.zoom);
+      dragState.el.style.left = `${dragState.node.x}px`;
+      dragState.el.style.top = `${dragState.node.y}px`;
+      updateWorktreePod();
+      renderEdges();
+    }
+  });
+
+  canvasViewport.addEventListener("pointerup", e => {
+    if (!dragState) return;
+    if (dragState.kind === "pan" && !dragState.moved) {
+      state.selected = null;
+      renderNodes();
+      renderEdges();
+      renderDrawer();
+    }
+    dragState = null;
+    canvasViewport.classList.remove("panning");
+    try { canvasViewport.releasePointerCapture(e.pointerId); } catch {}
+  });
+
+  // 右侧属性抽屉双向编辑 & 运行态下钻切换
+  $("runtimeDrawerTabs").addEventListener("click", e => {
+    const tab = e.target.closest("[data-rtab]");
+    if (!tab) return;
+    state.runtimeDrawerTab = tab.dataset.rtab;
+    document.querySelectorAll("#runtimeDrawerTabs .drawer-tab").forEach(b => b.classList.toggle("active", b === tab));
+    renderDrawer();
+  });
+
+  $("drawerBody").addEventListener("input", e => {
+    if (!state.selected) return;
+    if (state.selected.kind === "node") {
+      const node = state.nodes.find(n => n.id === state.selected.id);
+      if (!node) return;
+      if (e.target.id === "inpNodeTitle") { node.title = e.target.value; renderNodes(); $("drawerTitle").textContent = `${node.icon} ${node.title}`; }
+      if (e.target.id === "inpNodePrompt") node.prompt = e.target.value;
+      if (e.target.id === "inpGateInvariant") node.invariant = e.target.value;
+    } else if (state.selected.kind === "edge") {
+      const edge = state.edges.find(x => x.id === state.selected.id);
+      if (edge && e.target.id === "inpEdgeLabel") { edge.label = e.target.value; renderEdges(); }
+    }
+  });
+
+  $("drawerBody").addEventListener("change", e => {
+    if (!state.selected) return;
+    if (state.selected.kind === "node") {
+      const node = state.nodes.find(n => n.id === state.selected.id);
+      if (!node) return;
+      if (e.target.id === "inpNodeEngine") {
+        node.engine = e.target.value;
+        node.model = ENGINES[node.engine].models[0];
+        renderNodes();
+        renderDrawer();
+        showToast(`已切换为「${ENGINES[node.engine].name}」`);
+      }
+      if (e.target.id === "inpNodeModel") { node.model = e.target.value; renderNodes(); }
+      if (e.target.id === "inpNodePerm") {
+        node.perm = e.target.value;
+        node.worktreeGroup = node.perm === "worktree_write";
+        renderNodes();
+      }
+      if (e.target.id === "inpGateApprove") node.requireApproval = e.target.value === "true";
+      if (e.target.id === "inpNodeOnFail") {
+        node.onFail = e.target.value;
+        // 若存在回跳边则同步高亮说明
+        showToast("已更新失败处理策略");
+      }
+    } else if (state.selected.kind === "edge") {
+      const edge = state.edges.find(x => x.id === state.selected.id);
+      if (edge && e.target.id === "inpEdgeKind") { edge.kind = e.target.value; renderEdges(); }
+    }
+  });
+
+  $("drawerBody").addEventListener("click", e => {
+    if (e.target.id === "btnDeleteNode" && state.selected?.kind === "node") {
+      const id = state.selected.id;
+      state.nodes = state.nodes.filter(n => n.id !== id);
+      state.edges = state.edges.filter(edge => edge.from !== id && edge.to !== id);
+      state.selected = null;
+      showToast("已删除节点及关联连线");
+      renderAll();
+    }
+    if (e.target.id === "btnDeleteEdge" && state.selected?.kind === "edge") {
+      state.edges = state.edges.filter(edge => edge.id !== state.selected.id);
+      state.selected = null;
+      showToast("已删除连线");
+      renderAll();
+    }
+    if (e.target.id === "btnSimRollback") {
+      showToast("↺ 演示：已验证可一键回滚主工作区至对应 Git Checkpoint");
+    }
+    const trHead = e.target.closest("[data-trace-idx]");
+    if (trHead) {
+      state.selectedTraceStepIdx = Number(trHead.dataset.traceIdx);
+      renderDrawer();
+    }
+    const seg = e.target.closest("[data-trace-id]");
+    if (seg) {
+      const traces = state.sim.tracesByNode[state.selected?.id] || [];
+      const idx = traces.findIndex(t => t.id === seg.dataset.traceId);
+      if (idx >= 0) { state.selectedTraceStepIdx = idx; renderDrawer(); }
+    }
+  });
+
+  // 底部监控条 & 视图 3 交互事件委托
+  document.body.addEventListener("click", e => {
+    const focusBtn = e.target.closest("[data-focus-node]");
+    if (focusBtn) {
+      const id = focusBtn.dataset.focusNode;
+      state.selected = { kind: "node", id };
+      renderNodes();
+      renderDrawer();
+      renderMonitorDock();
+      return;
+    }
+    const openRuntime = e.target.closest("[data-open-runtime-node]");
+    if (openRuntime) {
+      state.selected = { kind: "node", id: openRuntime.dataset.openRuntimeNode };
+      state.view = "runtime";
+      renderAll();
+      return;
+    }
+    const gateBtn = e.target.closest("[data-gate-action]");
+    if (gateBtn) {
+      handleGateAction(gateBtn.dataset.gateAction);
+      return;
+    }
+    if (e.target.id === "btnExpandStudio" || e.target.id === "btnExpandFromChatCard") {
+      state.view = "runtime";
+      renderAll();
+    }
+    if (e.target.id === "btnChatRunSim") {
+      resetSimulation(true);
+      state.sim.running = true;
+      state.sim.paused = false;
+      startElapsedTicker();
+      runSimStep("planning");
+      state.view = "chat";
+      renderAll();
+      showToast("已在对话右侧栏同步启动闭环模拟");
+    }
+    if (e.target.id === "btnSideStartSim") {
+      resetSimulation(true);
+      state.sim.running = true;
+      state.sim.paused = false;
+      startElapsedTicker();
+      runSimStep("planning");
+      state.view = "chat";
+      renderAll();
+    }
+    if (e.target.id === "btnSideResetSim") {
+      resetSimulation(false);
+    }
+  });
+
+  $("monitorDockToggle").addEventListener("click", () => {
+    state.monitorOpen = !state.monitorOpen;
+    renderMonitorDock();
+  });
+
+  function escapeHtml(s) {
+    return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function escapeAttr(s) { return escapeHtml(s); }
+
+  // 初始化渲染
+  renderAll();
+</script>
+</body>
+</html>

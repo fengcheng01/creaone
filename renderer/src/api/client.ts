@@ -8,10 +8,12 @@ import type {
   AbortWorkflowResult,
   AcpHarnessPreset,
   ActBrowserInput,
+  ActivateWorkflowGraphResult,
   AgentRuntimeConfig,
   AgentTaskRecord,
   ApiResponse,
   ApproveWorkflowInput,
+  AttachmentMeta,
   BrowserSessionState,
   CancelTaskResult,
   CheckUpdateInput,
@@ -22,8 +24,10 @@ import type {
   CreateMemoryInput,
   CreateSceneInput,
   CreateSessionInput,
+  CreateWorkflowGraphInput,
   CreateWorkspaceInput,
   DeleteAcpHarnessResult,
+  DeleteWorkflowGraphResult,
   DiscardTaskResult,
   DiscoverModelsInput,
   DiscoverModelsResult,
@@ -41,11 +45,13 @@ import type {
   HarnessSwitchedPayload,
   HealthData,
   InstallPluginZipResult,
+  ListModelContextWindowsResult,
   MagpieStatusData,
   McpServer,
   MemoryItem,
   MergeTaskInput,
   MergeTaskResult,
+  ModelContextWindowItem,
   ModelProvider,
   ObserveBrowserInput,
   OpenBrowserInput,
@@ -54,6 +60,7 @@ import type {
   OrchestrationPreset,
   OrchestrationProfile,
   OrchestrationProfilePatch,
+  PendingApprovalRecord,
   ProjectActionEnvironmentCheck,
   ResolveApprovalInput,
   ResolveApprovalResult,
@@ -68,6 +75,7 @@ import type {
   SendMessageResult,
   Session,
   SessionEventRecord,
+  SetModelContextWindowInput,
   SseApprovalRequiredPayload,
   SseApprovalResolvedPayload,
   SseArtifactPreviewPayload,
@@ -88,6 +96,7 @@ import type {
   SseTurnErrorPayload,
   SseTurnMetricsPayload,
   SseTurnStartedPayload,
+  SseUserMessagePayload,
   SseWorkflowUpdatedPayload,
   StartWorkflowInput,
   SwitchSessionHarnessInput,
@@ -110,9 +119,13 @@ import type {
   UpdateSceneInput,
   UpdateSessionInput,
   UpdateSkillStateInput,
+  UpdateWorkflowGraphInput,
+  UploadAttachmentInput,
   UpsertMcpServerInput,
   UpsertModelProviderInput,
   UpsertSkillInput,
+  WorkflowGraphRecord,
+  WorkflowGraphsState,
   WorkflowRun,
   Workspace,
   WorktreeReadyPayload
@@ -221,6 +234,13 @@ class CreaOneApiClient {
   /** 获取当前标准化 Base URL */
   public getBaseUrl(): string {
     return this.config.baseUrl;
+  }
+
+  /** 构造会话附件预览 URL（自动对路径参数与 token 进行 URL 编码） */
+  public attachmentUrl(sessionId: string, attachmentId: string): string {
+    if (!this.config.baseUrl || !sessionId || !attachmentId) return "";
+    const tokenParam = this.config.token ? `?token=${encodeURIComponent(this.config.token)}` : "";
+    return `${this.config.baseUrl}/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}${tokenParam}`;
   }
 
   /** 发起 REST 请求并校验契约响应包装 */
@@ -353,7 +373,14 @@ class CreaOneApiClient {
     return this.request<SessionEventRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/events`);
   }
 
-  /* -------------------- 接口 5 & 6：发送消息与中断 -------------------- */
+  /* -------------------- 接口 5 & 6：发送消息、附件上传与中断 -------------------- */
+  public uploadAttachment(sessionId: string, input: UploadAttachmentInput): Promise<AttachmentMeta> {
+    return this.request<AttachmentMeta>(`/sessions/${encodeURIComponent(sessionId)}/attachments`, {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
   public sendMessage(sessionId: string, input: SendMessageInput): Promise<SendMessageResult> {
     return this.request<SendMessageResult>(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
@@ -368,6 +395,12 @@ class CreaOneApiClient {
   }
 
   /* -------------------- 接口 8：风险审批 -------------------- */
+  public listPendingApprovals(sessionId: string): Promise<PendingApprovalRecord[]> {
+    return this.request<PendingApprovalRecord[]>(
+      `/sessions/${encodeURIComponent(sessionId)}/approvals`
+    );
+  }
+
   public resolveApproval(approvalId: string, input: ResolveApprovalInput): Promise<ResolveApprovalResult> {
     return this.request<ResolveApprovalResult>(`/approvals/${encodeURIComponent(approvalId)}/resolve`, {
       method: "POST",
@@ -531,6 +564,17 @@ class CreaOneApiClient {
   public discoverModels(input: DiscoverModelsInput): Promise<DiscoverModelsResult> {
     return this.request<DiscoverModelsResult>("/models/discover", {
       method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public listModelContextWindows(): Promise<ListModelContextWindowsResult> {
+    return this.request<ListModelContextWindowsResult>("/models/context-windows");
+  }
+
+  public setModelContextWindow(input: SetModelContextWindowInput): Promise<ModelContextWindowItem> {
+    return this.request<ModelContextWindowItem>("/models/context-windows", {
+      method: "PUT",
       body: JSON.stringify(input)
     });
   }
@@ -850,12 +894,71 @@ class CreaOneApiClient {
     return this.request<ExportWorkflowResult>(`/workflows/${encodeURIComponent(runId)}/export`);
   }
 
+  /* -------------------- 可视化编排图文档管理 -------------------- */
+
+  /** 获取当前激活图 ID 与全部编排图列表 */
+  public listWorkflowGraphs(): Promise<WorkflowGraphsState> {
+    return this.request<WorkflowGraphsState>("/orchestration/graphs");
+  }
+
+  /** 基于现有图或自定义节点/边创建新编排图副本 */
+  public createWorkflowGraph(input: CreateWorkflowGraphInput): Promise<WorkflowGraphRecord> {
+    return this.request<WorkflowGraphRecord>("/orchestration/graphs", {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  /** 更新编排图坐标、节点配置、连线或元数据 */
+  public updateWorkflowGraph(
+    graphId: string,
+    input: UpdateWorkflowGraphInput
+  ): Promise<WorkflowGraphRecord> {
+    return this.request<WorkflowGraphRecord>(`/orchestration/graphs/${encodeURIComponent(graphId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(input)
+    });
+  }
+
+  /** 激活指定编排图并同步全局编排规则 */
+  public activateWorkflowGraph(graphId: string): Promise<ActivateWorkflowGraphResult> {
+    return this.request<ActivateWorkflowGraphResult>(
+      `/orchestration/graphs/${encodeURIComponent(graphId)}/activate`,
+      {
+        method: "POST",
+        body: JSON.stringify({})
+      }
+    );
+  }
+
+  /** 重置内置编排图为默认 7 节点 10 边拓扑 */
+  public resetWorkflowGraph(graphId: string): Promise<WorkflowGraphRecord> {
+    return this.request<WorkflowGraphRecord>(
+      `/orchestration/graphs/${encodeURIComponent(graphId)}/reset`,
+      {
+        method: "POST",
+        body: JSON.stringify({})
+      }
+    );
+  }
+
+  /** 删除自定义编排图副本 */
+  public deleteWorkflowGraph(graphId: string): Promise<DeleteWorkflowGraphResult> {
+    return this.request<DeleteWorkflowGraphResult>(
+      `/orchestration/graphs/${encodeURIComponent(graphId)}`,
+      {
+        method: "DELETE"
+      }
+    );
+  }
+
   /* -------------------- 接口 7：会话 SSE 实时事件流 -------------------- */
   public subscribeSessionStream(
     sessionId: string,
     handlers: {
       onOpen?: () => void;
       onReconnect?: (attempt: number) => void;
+      onUserMessage?: (p: SseUserMessagePayload) => void;
       onTurnStarted?: (p: SseTurnStartedPayload) => void;
       onHarnessSwitched?: (p: HarnessSwitchedPayload) => void;
       onCheckpointCreated?: (p: CheckpointCreatedPayload) => void;
@@ -920,6 +1023,7 @@ class CreaOneApiClient {
         });
       };
 
+      bind<SseUserMessagePayload>("user_message", handlers.onUserMessage);
       bind<SseTurnStartedPayload>("turn_started", handlers.onTurnStarted);
       bind<HarnessSwitchedPayload>("harness_switched", handlers.onHarnessSwitched);
       bind<CheckpointCreatedPayload>("checkpoint_created", handlers.onCheckpointCreated);

@@ -77,6 +77,15 @@ export function toolFailureSummary(error: unknown): string {
   return '工具调用失败，已反馈模型处理';
 }
 
+export function isUnsupportedImageInput(error: unknown): boolean {
+  for (const { name, code, statusCode, message } of errorDetails(error)) {
+    if (statusCode === 400 || statusCode === 415 || /unsupported|not supported|does not support/iu.test(name + ' ' + code + ' ' + message)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function apiError(error: unknown): ApiError {
   if (error instanceof ApiError) return error;
   const details = [...errorDetails(error)];

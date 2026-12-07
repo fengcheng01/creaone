@@ -1,0 +1,1446 @@
+/**
+ * 可视化编排图文档与任务执行态实时投影纯逻辑工具
+ * 包含异构引擎色谱、标准 7 节点 10 边生成、SVG 贝塞尔/回跳弧线计算、
+ * Git Worktree 隔离舱动态包围盒、运行态节点/边状态投影、三泳道时间轴计算及图结构校验
+ * 无 React / DOM 依赖，供 Studio 组件与 Node 单元测试共用
+ */
+
+import type {
+  HarnessId,
+  HarnessInfo,
+  OrchestrationPreset,
+  OrchestrationProfile,
+  OrchestrationRoleId,
+  PendingApprovalRecord,
+  WorkflowGraphEdge,
+  WorkflowGraphNode,
+  WorkflowGraphPermission,
+  WorkflowGraphRecord,
+  WorkflowGraphsState,
+  WorkflowRun,
+  WorkflowStageFileDiff,
+  WorkflowStageRecord,
+  WorkflowTraceEntry,
+  WorkflowTraceLane
+} from "../types/contract.ts";
+import { DEFAULT_HARNESS_LIST, resolveHarnessDisplayMeta } from "./harness.ts";
+import { DEFAULT_ORCHESTRATION_PRESETS, DEFAULT_ORCHESTRATION_PROFILE } from "./orchestration.ts";
+
+/** 画布节点标准尺寸（与 CSS .studio-node-card 严格对齐） */
+export const GRAPH_NODE_WIDTH = 242;
+export const GRAPH_NODE_HEIGHT = 112;
+
+/** 标准 7 节点默认坐标规范（严格对齐 01-spec.md 第 4.1 节） */
+export const STANDARD_NODE_POSITIONS: Record<string, { x: number; y: number }> = {
+  "n-plan": { x: 56, y: 184 },
+  "n-gate": { x: 356, y: 184 },
+  "n-fe": { x: 678, y: 84 },
+  "n-be": { x: 678, y: 290 },
+  "n-merge": { x: 992, y: 184 },
+  "n-review": { x: 1292, y: 184 },
+  "n-done": { x: 1592, y: 184 }
+};
+
+/** 异构引擎色谱配置 */
+export interface StudioEngineVisualMeta {
+  id: HarnessId;
+  name: string;
+  shortLabel: string;
+  color: string;
+  softBg: string;
+  available: boolean;
+  authenticated: boolean;
+}
+
+/** 固定内置引擎色谱映射 */
+const BUILTIN_ENGINE_COLORS: Record<string, { color: string; softBg: string }> = {
+  antigravity: { color: "var(--studio-blue)", softBg: "var(--studio-blue-soft)" },
+  "claude-code": { color: "var(--accent)", softBg: "var(--accent-soft)" },
+  codex: { color: "var(--green)", softBg: "var(--green-soft)" },
+  "deepseek-harness": { color: "var(--studio-indigo)", softBg: "var(--studio-indigo-soft)" },
+  opencode: { color: "var(--studio-copper)", softBg: "var(--studio-copper-soft)" },
+  "creaone-native": { color: "var(--studio-slate)", softBg: "var(--studio-slate-soft)" }
+};
+
+/** 自定义 ACP 引擎按 ID 稳定分配色板 */
+const CUSTOM_ENGINE_PALETTE: Array<{ color: string; softBg: string }> = [
+  { color: "var(--studio-indigo)", softBg: "var(--studio-indigo-soft)" },
+  { color: "var(--studio-copper)", softBg: "var(--studio-copper-soft)" },
+  { color: "var(--studio-blue)", softBg: "var(--studio-blue-soft)" },
+  { color: "var(--green)", softBg: "var(--green-soft)" }
+];
+
+/** 解析异构执行引擎的专属颜色、名称与可用状态 */
+export function resolveStudioEngineColor(
+  harnessId?: string | null,
+  harnesses: readonly HarnessInfo[] = DEFAULT_HARNESS_LIST
+): StudioEngineVisualMeta {
+  const display = resolveHarnessDisplayMeta(harnessId, harnesses);
+  const presetColor = BUILTIN_ENGINE_COLORS[display.id];
+  if (presetColor) {
+    return {
+      id: display.id,
+      name: display.name,
+      shortLabel: display.shortLabel,
+      color: presetColor.color,
+      softBg: presetColor.softBg,
+      available: display.available,
+      authenticated: display.authenticated
+    };
+  }
+  let hash = 0;
+  for (let i = 0; i < display.id.length; i += 1) {
+    hash = (hash * 31 + display.id.charCodeAt(i)) >>> 0;
+  }
+  const picked = CUSTOM_ENGINE_PALETTE[hash % CUSTOM_ENGINE_PALETTE.length];
+  return {
+    id: display.id,
+    name: display.name,
+    shortLabel: display.shortLabel,
+    color: picked.color,
+    softBg: picked.softBg,
+    available: display.available,
+    authenticated: display.authenticated
+  };
+}
+
+/** 解析节点权限与隔离模式中文显示标签 */
+export function resolveNodePermissionMeta(permission: WorkflowGraphPermission): {
+  label: string;
+  shortLabel: string;
+} {
+  switch (permission) {
+    case "read_only":
+      return { label: "🔒 只读沙盒", shortLabel: "只读" };
+    case "worktree_write":
+      return { label: "🌿 Worktree 读写", shortLabel: "Worktree" };
+    case "approval":
+      return { label: "🛡️ 人工门禁", shortLabel: "门禁" };
+    case "checkpoint":
+      return { label: "📌 Checkpoint", shortLabel: "检查点" };
+  }
+}
+
+/** 根据编排配置生成标准 7 节点 10 边结构 */
+export function buildDefaultStandardGraphElements(
+  profile: OrchestrationProfile = DEFAULT_ORCHESTRATION_PROFILE
+): { nodes: WorkflowGraphNode[]; edges: WorkflowGraphEdge[] } {
+  const nodes: WorkflowGraphNode[] = [
+    {
+      id: "n-plan",
+      type: "role",
+      role: "planner",
+      title: "规划与架构",
+      icon: "🧭",
+      x: STANDARD_NODE_POSITIONS["n-plan"].x,
+      y: STANDARD_NODE_POSITIONS["n-plan"].y,
+      harnessId: profile.roles.planner.harnessId,
+      modelId: profile.roles.planner.modelId,
+      permission: "read_only",
+      prompt:
+        profile.roles.planner.extraPrompt ||
+        "分析用户需求，输出前后端接口契约（01-spec.md）与目录边界任务单（02-tasks.md）。"
+    },
+    {
+      id: "n-gate",
+      type: "gate",
+      role: "gate",
+      title: "人工确认门禁",
+      icon: "🛡️",
+      x: STANDARD_NODE_POSITIONS["n-gate"].x,
+      y: STANDARD_NODE_POSITIONS["n-gate"].y,
+      harnessId: "creaone-native",
+      modelId: "人机协同门禁",
+      permission: "approval",
+      requireApproval: profile.requirePlanApproval,
+      onFail: "loop-to:n-plan",
+      maxRounds: profile.maxReviewRounds,
+      invariant: "前后端接口契约字段与错误码必须双方对齐后方可进入并行开发"
+    },
+    {
+      id: "n-fe",
+      type: "role",
+      role: "frontend",
+      title: "前端实现",
+      icon: "🎨",
+      x: STANDARD_NODE_POSITIONS["n-fe"].x,
+      y: STANDARD_NODE_POSITIONS["n-fe"].y,
+      harnessId: profile.roles.frontend.harnessId,
+      modelId: profile.roles.frontend.modelId,
+      permission: "worktree_write",
+      worktreeGroup: profile.useWorktreeForParallel,
+      prompt:
+        profile.roles.frontend.extraPrompt ||
+        "在 renderer/ 下实现可交互界面与状态管理，严禁越界修改后端源码。"
+    },
+    {
+      id: "n-be",
+      type: "role",
+      role: "backend",
+      title: "后端实现",
+      icon: "⚙️",
+      x: STANDARD_NODE_POSITIONS["n-be"].x,
+      y: STANDARD_NODE_POSITIONS["n-be"].y,
+      harnessId: profile.roles.backend.harnessId,
+      modelId: profile.roles.backend.modelId,
+      permission: "worktree_write",
+      worktreeGroup: profile.useWorktreeForParallel,
+      prompt:
+        profile.roles.backend.extraPrompt ||
+        "在 src/ 下实现存储模型、状态机、REST/SSE 接口与单元测试，严禁修改前端代码。"
+    },
+    {
+      id: "n-merge",
+      type: "merge",
+      role: "merge",
+      title: "Worktree 合并",
+      icon: "🌿",
+      x: STANDARD_NODE_POSITIONS["n-merge"].x,
+      y: STANDARD_NODE_POSITIONS["n-merge"].y,
+      harnessId: "creaone-native",
+      modelId: "GitCheckpoint",
+      permission: "checkpoint",
+      prompt: "自动合并前后端 Worktree 分支回主工作区并生成可一键回滚的 Git Checkpoint。"
+    },
+    {
+      id: "n-review",
+      type: "role",
+      role: "reviewer",
+      title: "只读审测 & 返工判定",
+      icon: "🔍",
+      x: STANDARD_NODE_POSITIONS["n-review"].x,
+      y: STANDARD_NODE_POSITIONS["n-review"].y,
+      harnessId: profile.roles.reviewer.harnessId,
+      modelId: profile.roles.reviewer.modelId,
+      permission: "read_only",
+      onFail: "loop-to:n-fe",
+      maxRounds: profile.maxReviewRounds,
+      prompt:
+        profile.roles.reviewer.extraPrompt ||
+        "禁用写入工具，对照规格审查全部 Diff 与测试结果，输出结构化 JSON 问题单并按责任方分派返工。"
+    },
+    {
+      id: "n-done",
+      type: "gate",
+      role: "delivery",
+      title: "终审汇总交付",
+      icon: "✅",
+      x: STANDARD_NODE_POSITIONS["n-done"].x,
+      y: STANDARD_NODE_POSITIONS["n-done"].y,
+      harnessId: "creaone-native",
+      modelId: "Markdown 报告",
+      permission: "read_only",
+      requireApproval: false,
+      onFail: "block",
+      maxRounds: profile.maxReviewRounds,
+      invariant: "0 blocker 且 0 major，全量构建与单测 100% 通过"
+    }
+  ];
+
+  const edges: WorkflowGraphEdge[] = [
+    { id: "e1", from: "n-plan", to: "n-gate", kind: "normal", label: "提交规划规格" },
+    { id: "e2", from: "n-gate", to: "n-fe", kind: "normal", label: "批准并行（前端）" },
+    { id: "e3", from: "n-gate", to: "n-be", kind: "normal", label: "批准并行（后端）" },
+    { id: "e4", from: "n-fe", to: "n-merge", kind: "normal", label: "wt/frontend" },
+    { id: "e5", from: "n-be", to: "n-merge", kind: "normal", label: "wt/backend" },
+    { id: "e6", from: "n-merge", to: "n-review", kind: "normal", label: "提请全量审测" },
+    { id: "e7", from: "n-review", to: "n-done", kind: "normal", label: "0 阻塞通过" },
+    {
+      id: "e8",
+      from: "n-review",
+      to: "n-fe",
+      kind: "loop",
+      label: `审测失败回跳 · loop-to (≤${profile.maxReviewRounds} 轮)`
+    },
+    { id: "e9", from: "n-gate", to: "n-plan", kind: "loop", label: "门禁驳回回跳" },
+    { id: "e10", from: "n-review", to: "n-be", kind: "loop", label: "审测失败回跳（后端）" }
+  ];
+
+  return { nodes, edges };
+}
+
+/** 构造前端离线/初始化兜底的编排图集合状态 */
+export function createFallbackWorkflowGraphsState(
+  presets: readonly OrchestrationPreset[] = DEFAULT_ORCHESTRATION_PRESETS,
+  profile: OrchestrationProfile = DEFAULT_ORCHESTRATION_PROFILE
+): WorkflowGraphsState {
+  const sourcePresets = presets.length > 0 ? presets : DEFAULT_ORCHESTRATION_PRESETS;
+  const graphs: WorkflowGraphRecord[] = sourcePresets.map((preset) => {
+    const mergedProfile: OrchestrationProfile = {
+      ...profile,
+      presetId: preset.id,
+      roles: {
+        planner: {
+          harnessId: preset.roles.planner.harnessId,
+          modelId: preset.roles.planner.modelId ?? "",
+          extraPrompt: preset.id === profile.presetId ? profile.roles.planner.extraPrompt : ""
+        },
+        frontend: {
+          harnessId: preset.roles.frontend.harnessId,
+          modelId: preset.roles.frontend.modelId ?? "",
+          extraPrompt: preset.id === profile.presetId ? profile.roles.frontend.extraPrompt : ""
+        },
+        backend: {
+          harnessId: preset.roles.backend.harnessId,
+          modelId: preset.roles.backend.modelId ?? "",
+          extraPrompt: preset.id === profile.presetId ? profile.roles.backend.extraPrompt : ""
+        },
+        reviewer: {
+          harnessId: preset.roles.reviewer.harnessId,
+          modelId: preset.roles.reviewer.modelId ?? "",
+          extraPrompt: preset.id === profile.presetId ? profile.roles.reviewer.extraPrompt : ""
+        }
+      }
+    };
+    const { nodes, edges } = buildDefaultStandardGraphElements(mergedProfile);
+    return {
+      id: preset.id,
+      name: preset.name,
+      description: preset.description,
+      builtin: true,
+      presetId: preset.id,
+      nodes,
+      edges,
+      updatedAt: ""
+    };
+  });
+
+  const activeGraphId = graphs.some((g) => g.id === profile.presetId)
+    ? profile.presetId
+    : (graphs[0]?.id ?? "all-star");
+
+  return { activeGraphId, graphs };
+}
+
+/** 计算 SVG 三次贝塞尔连线路径与标签锚点（区分主序边与底部 loop-to 回跳弧线） */
+export function buildGraphEdgePath(
+  edge: Pick<WorkflowGraphEdge, "kind">,
+  fromNode: Pick<WorkflowGraphNode, "x" | "y">,
+  toNode: Pick<WorkflowGraphNode, "x" | "y">,
+  nodeWidth = GRAPH_NODE_WIDTH,
+  nodeHeight = GRAPH_NODE_HEIGHT
+): { d: string; labelPos: { x: number; y: number } } {
+  if (edge.kind === "loop") {
+    // 回跳弧线从下侧优雅绕回目标节点底部，避免穿越主干节点卡片
+    const x1 = fromNode.x + nodeWidth * 0.5;
+    const y1 = fromNode.y + nodeHeight;
+    const x2 = toNode.x + nodeWidth * 0.5;
+    const y2 = toNode.y + nodeHeight;
+    const maxBottom = Math.max(y1, y2) + 135;
+    const d = `M ${x1} ${y1} C ${x1} ${maxBottom}, ${x2} ${maxBottom}, ${x2} ${y2}`;
+    return {
+      d,
+      labelPos: { x: (x1 + x2) / 2, y: maxBottom - 22 }
+    };
+  }
+
+  const x1 = fromNode.x + nodeWidth;
+  const y1 = fromNode.y + nodeHeight / 2;
+  const x2 = toNode.x;
+  const y2 = toNode.y + nodeHeight / 2;
+  const dx = Math.max(54, Math.abs(x2 - x1) * 0.45);
+  const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+  return {
+    d,
+    labelPos: { x: (x1 + x2) / 2, y: (y1 + y2) / 2 - 10 }
+  };
+}
+
+/** Worktree 并行隔离舱包围盒坐标 */
+export interface WorktreePodBounds {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  nodeIds: string[];
+}
+
+/** 动态计算所有处于 Worktree 隔离组节点的最小外接包围盒 */
+export function computeWorktreePodBounds(
+  nodes: readonly WorkflowGraphNode[],
+  nodeWidth = GRAPH_NODE_WIDTH,
+  nodeHeight = GRAPH_NODE_HEIGHT
+): WorktreePodBounds | null {
+  const wtNodes = nodes.filter(
+    (n) => Boolean(n.worktreeGroup) || n.permission === "worktree_write"
+  );
+  if (wtNodes.length === 0) return null;
+
+  const minX = Math.min(...wtNodes.map((n) => n.x)) - 22;
+  const minY = Math.min(...wtNodes.map((n) => n.y)) - 28;
+  const maxX = Math.max(...wtNodes.map((n) => n.x + nodeWidth)) + 22;
+  const maxY = Math.max(...wtNodes.map((n) => n.y + nodeHeight)) + 20;
+
+  return {
+    left: minX,
+    top: minY,
+    width: maxX - minX,
+    height: maxY - minY,
+    nodeIds: wtNodes.map((n) => n.id)
+  };
+}
+
+/** 运行态单节点投影状态 */
+export type NodeRuntimeStatus = "idle" | "running" | "waiting" | "done" | "failed";
+
+/** 运行态边视觉状态 */
+export type EdgeRuntimeState = "idle" | "active" | "done" | "loop-active";
+
+/** 单个节点运行态视觉投影数据 */
+export interface NodeRuntimeVisual {
+  nodeId: string;
+  status: NodeRuntimeStatus;
+  subtitle: string;
+  durationText: string;
+  stage: WorkflowStageRecord | null;
+  traces: WorkflowTraceEntry[];
+  output: string;
+  files: WorkflowStageFileDiff[];
+  /** 运行中工具调用累计步数 */
+  liveStepCount?: number;
+  /** 运行中是否命中当前会话挂起的风险审批 */
+  waitingApproval?: boolean;
+  /** 当前或最近执行中的工具名 */
+  liveToolName?: string;
+  /** 悬浮提示用的完整实时操作详情（未截断命令行或审批目标） */
+  liveDetailTitle?: string;
+}
+
+/** 实时活动提取结果 */
+export interface LiveNodeActivity {
+  subtitle: string;
+  liveStepCount: number;
+  waitingApproval: boolean;
+  liveToolName?: string;
+  liveDetailTitle?: string;
+}
+
+/** 实时活动提取输入参数 */
+export interface ExtractLiveNodeActivityInput {
+  traces?: readonly WorkflowTraceEntry[];
+  output?: string;
+  stageSummary?: string;
+  matchedApproval?: PendingApprovalRecord | null;
+  fallbackSubtitle?: string;
+}
+
+/** 运行态投影可选上下文参数 */
+export interface ProjectWorkflowVisualsOptions {
+  nowMs?: number;
+  pendingApprovals?: readonly PendingApprovalRecord[];
+}
+
+/** 运行态监控条节点摘要 */
+export interface MonitorNodeItem {
+  node: WorkflowGraphNode;
+  visual: NodeRuntimeVisual;
+}
+
+/** 整张编排图运行态投影结果 */
+export interface WorkflowRunVisualProjection {
+  nodeVisuals: Record<string, NodeRuntimeVisual>;
+  edgeStates: Record<string, EdgeRuntimeState>;
+  worktreePodActive: boolean;
+  sortedMonitorNodes: MonitorNodeItem[];
+  activeNodeCount: number;
+}
+
+/** 将阶段角色映射至标准图节点 ID */
+function resolveFallbackNodeIdForStage(stage: WorkflowStageRecord): string {
+  if (stage.nodeId && stage.nodeId.trim()) return stage.nodeId.trim();
+  switch (stage.role) {
+    case "planner":
+      return "n-plan";
+    case "frontend":
+      return "n-fe";
+    case "backend":
+      return "n-be";
+    case "reviewer":
+      return "n-review";
+  }
+}
+
+/**
+ * 格式化运行中阶段实时递增耗时（如 24s / 1m 12s / 1h 2m 5s）
+ * 若无有效 startedAt 则返回空字符串，交由调用方回退默认文案
+ */
+export function formatLiveElapsed(startedAt?: string, nowMs: number = Date.now()): string {
+  if (!startedAt) return "";
+  const startTs = Date.parse(startedAt);
+  if (!Number.isFinite(startTs) || !Number.isFinite(nowMs)) return "";
+  const totalSec = Math.max(0, Math.floor((nowMs - startTs) / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const minutes = Math.floor(totalSec / 60);
+  const seconds = totalSec % 60;
+  if (minutes < 60) return `${minutes}m ${seconds}s`;
+  const hours = Math.floor(minutes / 60);
+  const remMinutes = minutes % 60;
+  return `${hours}h ${remMinutes}m ${seconds}s`;
+}
+
+/** 格式化阶段耗时 */
+function formatStageDuration(stage: WorkflowStageRecord | null, nowMs?: number): string {
+  if (!stage) return "";
+  if (stage.status === "running") {
+    const liveElapsed = formatLiveElapsed(stage.startedAt, nowMs);
+    if (liveElapsed) return liveElapsed;
+    return stage.round > 0 ? `R${stage.round} 运行中` : "运行中";
+  }
+  if (stage.startedAt && stage.finishedAt) {
+    const ms = Date.parse(stage.finishedAt) - Date.parse(stage.startedAt);
+    if (Number.isFinite(ms) && ms >= 0) {
+      return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+    }
+  }
+  if (stage.round > 0) return `R${stage.round}`;
+  return "";
+}
+
+/**
+ * 清洗节点展示摘要：剥离 Markdown 围栏代码块标识、标题井号并压缩冗余空白
+ * 若输入为审测原始 JSON 块则尽量提取其中的 summary 字段，避免把截断 JSON 直接暴露到卡片上
+ */
+export function sanitizeNodeSubtitle(raw?: string | null, maxLen = 120): string {
+  if (!raw) return "";
+  let text = String(raw).trim();
+  if (!text) return "";
+
+  text = text
+    .replace(/```[a-zA-Z0-9_-]*\s*/gu, "")
+    .replace(/```/gu, "")
+    .replace(/^#+\s*/gmu, "")
+    .trim();
+
+  if (/^[\[{]/u.test(text)) {
+    const summaryMatch = text.match(/"summary"\s*:\s*"((?:[^"\\]|\\.)*)"/u);
+    if (summaryMatch?.[1]) {
+      text = summaryMatch[1]
+        .replace(/\\"/gu, '"')
+        .replace(/\\n/gu, " ")
+        .replace(/\\\\/gu, "\\")
+        .trim();
+    } else if (/^\{\s*"(?:passed|issues|round|ok|status)"/iu.test(text)) {
+      return "";
+    }
+  }
+
+  text = text.replace(/\s+/gu, " ").trim();
+  if (!text) return "";
+  if (text.length > maxLen) {
+    return `${text.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+  }
+  return text;
+}
+
+/** 按工具名称匹配展示图标 */
+function resolveToolDisplayIcon(toolName: string): string {
+  const lower = toolName.trim().toLowerCase();
+  if (/(read|view|cat|open_file)/u.test(lower)) return "📄";
+  if (/(write|edit|patch|replace|create)/u.test(lower)) return "✏️";
+  if (/(search|grep|glob|find|list|ls)/u.test(lower)) return "🔍";
+  return "🔧";
+}
+
+/** 从流式输出或 model 泳道轨迹中提取最新一条非空语义片段 */
+function extractLatestModelSnippet(
+  output?: string,
+  traces?: readonly WorkflowTraceEntry[]
+): string {
+  let source = output?.trim() || "";
+  if (!source && traces?.length) {
+    const latestModelTrace = [...traces]
+      .reverse()
+      .find((t) => t.lane === "model" && Boolean(t.payload?.trim()));
+    source = latestModelTrace?.payload?.trim() || "";
+  }
+  if (!source) return "";
+
+  const lines = source
+    .replace(/```[a-zA-Z0-9_-]*\s*/gu, "\n")
+    .replace(/```/gu, "\n")
+    .split(/\r?\n/u)
+    .map((line) => line.replace(/^[-*#>\s]+/u, "").trim())
+    .filter((line) => {
+      if (!line) return false;
+      if (/^[\[\]{}(),.:;`"']+$/u.test(line)) return false;
+      if (/^"(?:passed|issues|severity|owner|id)"\s*:/iu.test(line)) return false;
+      return true;
+    });
+
+  if (lines.length === 0) return "";
+  const latest = lines[lines.length - 1].replace(/\s+/gu, " ").trim();
+  if (!latest) return "";
+  return latest.length > 52 ? `${latest.slice(0, 51).trimEnd()}…` : latest;
+}
+
+/**
+ * 提取运行中节点的实时动态字幕、工具步数与审批阻塞标记
+ * 优先级：挂起审批 > 运行中工具轨迹 > 已完成工具轨迹 > 模型语义输出片段 > 默认初始化提示
+ */
+export function extractLiveNodeActivity(input: ExtractLiveNodeActivityInput): LiveNodeActivity {
+  const traces = input.traces ?? [];
+  const toolTraces = traces.filter((t) => t.lane === "tool");
+  const liveStepCount = toolTraces.length;
+
+  if (input.matchedApproval) {
+    const rawTarget =
+      input.matchedApproval.commandOrPath?.trim() ||
+      input.matchedApproval.toolName ||
+      input.matchedApproval.title ||
+      "工具权限";
+    const target = sanitizeNodeSubtitle(rawTarget, 64) || "工具权限";
+    const subtitle = `⏳ 等待审批：${target}`;
+    return {
+      subtitle,
+      liveStepCount,
+      waitingApproval: true,
+      liveToolName: input.matchedApproval.toolName || undefined,
+      liveDetailTitle: `⏳ 等待审批：${rawTarget}`
+    };
+  }
+
+  const runningTool = [...toolTraces].reverse().find((t) => t.status === "running");
+  if (runningTool) {
+    const toolTitle = sanitizeNodeSubtitle(runningTool.title, 40) || "工具调用";
+    const icon = resolveToolDisplayIcon(toolTitle);
+    const rawPayload = runningTool.payload?.replace(/\s+/gu, " ").trim() || "";
+    const detail = sanitizeNodeSubtitle(rawPayload, 64);
+    const subtitle = detail ? `${icon} ${toolTitle} · ${detail}` : `${icon} ${toolTitle}`;
+    return {
+      subtitle,
+      liveStepCount,
+      waitingApproval: false,
+      liveToolName: toolTitle,
+      liveDetailTitle: rawPayload ? `${icon} ${toolTitle} · ${rawPayload}` : subtitle
+    };
+  }
+
+  const completedTool = [...toolTraces].reverse().find((t) => t.status !== "running");
+  if (completedTool) {
+    const toolTitle = sanitizeNodeSubtitle(completedTool.title, 40) || "工具调用";
+    const rawPayload = completedTool.payload?.replace(/\s+/gu, " ").trim() || "";
+    const cleanedDetail = sanitizeNodeSubtitle(rawPayload, 64)
+      .replace(/\s*·\s*(完成|失败)$/u, "")
+      .trim();
+    const isGenericDetail =
+      !cleanedDetail || cleanedDetail === "工具执行完成" || cleanedDetail === "工具执行失败";
+    const actionText = isGenericDetail ? toolTitle : cleanedDetail;
+    const subtitle = `已完成第 ${liveStepCount} 步 · ${actionText}`;
+    return {
+      subtitle,
+      liveStepCount,
+      waitingApproval: false,
+      liveToolName: toolTitle,
+      liveDetailTitle:
+        !isGenericDetail && rawPayload
+          ? `已完成第 ${liveStepCount} 步 · ${rawPayload}`
+          : subtitle
+    };
+  }
+
+  const modelSnippet = extractLatestModelSnippet(input.output, traces);
+  if (modelSnippet) {
+    return {
+      subtitle: `💬 正在输出：${modelSnippet}`,
+      liveStepCount,
+      waitingApproval: false
+    };
+  }
+
+  const stageSummary = sanitizeNodeSubtitle(input.stageSummary, 80);
+  const fallback =
+    stageSummary && stageSummary !== "执行中…" && stageSummary !== "执行中..."
+      ? stageSummary
+      : input.fallbackSubtitle || "正在初始化上下文…";
+  return {
+    subtitle: fallback,
+    liveStepCount,
+    waitingApproval: false
+  };
+}
+
+/** 归一化工具名类别，用于关联审批记录与正在运行的工具轨迹 */
+function normalizeToolFamily(name: string): string {
+  const lower = name.trim().toLowerCase();
+  if (lower === "run_shell" || lower === "run_command" || lower === "bash" || lower === "shell") {
+    return "shell";
+  }
+  if (lower === "read_file" || lower === "view_file" || lower === "read") {
+    return "read";
+  }
+  if (
+    lower === "write_file" ||
+    lower === "edit_file" ||
+    lower === "patch_file" ||
+    lower === "apply_patch" ||
+    lower === "write" ||
+    lower === "edit"
+  ) {
+    return "write";
+  }
+  return lower;
+}
+
+/** 将会话级挂起风险审批匹配到当前运行中的编排节点 */
+function matchPendingApprovalsToNodes(
+  run: WorkflowRun,
+  runningNodes: ReadonlyArray<{
+    node: WorkflowGraphNode;
+    traces: readonly WorkflowTraceEntry[];
+    taskId?: string;
+  }>,
+  pendingApprovals: readonly PendingApprovalRecord[]
+): Map<string, PendingApprovalRecord> {
+  const result = new Map<string, PendingApprovalRecord>();
+  if (pendingApprovals.length === 0 || runningNodes.length === 0) return result;
+
+  const scoped = pendingApprovals.filter(
+    (appr) => !run.turnId || !appr.turnId || appr.turnId === run.turnId
+  );
+  if (scoped.length === 0) return result;
+
+  for (const appr of scoped) {
+    const apprFamily = normalizeToolFamily(appr.toolName || "");
+    const cmdText = (appr.commandOrPath || "").trim().toLowerCase();
+    const metaText = `${appr.title || ""} ${appr.detail || ""} ${cmdText}`.toLowerCase();
+
+    let bestNodeId: string | null = null;
+    let bestScore = 0;
+
+    for (const item of runningNodes) {
+      let score = 0;
+      const runningTools = item.traces.filter((t) => t.lane === "tool" && t.status === "running");
+
+      for (const rt of runningTools) {
+        if (appr.callId && rt.id === appr.callId) {
+          score = Math.max(score, 50);
+        }
+        if (apprFamily && normalizeToolFamily(rt.title) === apprFamily) {
+          score += 10;
+          const payloadLower = (rt.payload || "").toLowerCase();
+          if (cmdText && payloadLower) {
+            const firstToken = cmdText.split(/\s+/u)[0] || "";
+            if (payloadLower.includes(cmdText) || (firstToken.length >= 3 && payloadLower.includes(firstToken))) {
+              score += 20;
+            }
+          }
+        }
+      }
+
+      if (item.taskId && metaText.includes(item.taskId.toLowerCase())) {
+        score += 25;
+      }
+      if (item.node.role && metaText.includes(item.node.role.toLowerCase())) {
+        score += 15;
+      }
+      if (item.node.title && metaText.includes(item.node.title.toLowerCase())) {
+        score += 15;
+      }
+
+      if (score === 0 && runningNodes.length === 1) {
+        score = 1;
+      }
+
+      if (score > bestScore && !result.has(item.node.id)) {
+        bestScore = score;
+        bestNodeId = item.node.id;
+      }
+    }
+
+    if (bestNodeId && bestScore > 0) {
+      result.set(bestNodeId, appr);
+    }
+  }
+
+  return result;
+}
+
+/** 从节点历史阶段中合并所有文件 Diff（按 filePath 去重保留最新） */
+function mergeStageFiles(stages: readonly WorkflowStageRecord[]): WorkflowStageFileDiff[] {
+  const map = new Map<string, WorkflowStageFileDiff>();
+  for (const st of stages) {
+    for (const file of st.files ?? []) {
+      map.set(file.filePath, file);
+    }
+  }
+  return Array.from(map.values());
+}
+
+/** 判断 run.mode 是否包含指定研发角色 */
+function isRoleIncludedInMode(
+  mode: WorkflowRun["mode"],
+  role: OrchestrationRoleId | string
+): boolean {
+  if (mode === "frontend_only") return role !== "backend";
+  if (mode === "backend_only") return role !== "frontend";
+  if (mode === "review_only") return role !== "planner";
+  return true;
+}
+
+const MONITOR_PRIORITY: Record<NodeRuntimeStatus, number> = {
+  waiting: 0,
+  running: 1,
+  failed: 2,
+  done: 3,
+  idle: 4
+};
+
+/** 将 WorkflowRun 运行态精准投影至图节点、连线、Worktree 隔离舱与底部监控排序列表 */
+export function projectWorkflowRunVisuals(
+  run: WorkflowRun | null | undefined,
+  graph: Pick<WorkflowGraphRecord, "nodes" | "edges">,
+  options?: ProjectWorkflowVisualsOptions
+): WorkflowRunVisualProjection {
+  const nodeVisuals: Record<string, NodeRuntimeVisual> = {};
+  const edgeStates: Record<string, EdgeRuntimeState> = {};
+  const nowMs = options?.nowMs ?? Date.now();
+  const pendingApprovals = options?.pendingApprovals ?? [];
+
+  if (!run) {
+    for (const node of graph.nodes) {
+      nodeVisuals[node.id] = {
+        nodeId: node.id,
+        status: "idle",
+        subtitle: "",
+        durationText: "",
+        stage: null,
+        traces: [],
+        output: "",
+        files: []
+      };
+    }
+    for (const edge of graph.edges) {
+      edgeStates[edge.id] = "idle";
+    }
+    return {
+      nodeVisuals,
+      edgeStates,
+      worktreePodActive: false,
+      sortedMonitorNodes: graph.nodes.map((node) => ({
+        node,
+        visual: nodeVisuals[node.id]
+      })),
+      activeNodeCount: 0
+    };
+  }
+
+  // 按节点归集关联的全部阶段记录
+  const stagesByNode = new Map<string, WorkflowStageRecord[]>();
+  const nodeIdSet = new Set(graph.nodes.map((n) => n.id));
+  for (const stage of run.stages) {
+    let targetId = resolveFallbackNodeIdForStage(stage);
+    if (!nodeIdSet.has(targetId)) {
+      const matchedNode = graph.nodes.find((n) => n.role === stage.role);
+      if (matchedNode) targetId = matchedNode.id;
+    }
+    const bucket = stagesByNode.get(targetId) ?? [];
+    bucket.push(stage);
+    stagesByNode.set(targetId, bucket);
+  }
+
+  const latestReview = run.reviews.length > 0 ? run.reviews[run.reviews.length - 1] : null;
+  const hasPassedPlanning =
+    run.status === "awaiting_approval" ||
+    run.status === "implementing" ||
+    run.status === "reviewing" ||
+    run.status === "fixing" ||
+    run.status === "completed" ||
+    Boolean(run.specMd.trim()) ||
+    run.stages.some((s) => s.phase !== "planning");
+  const hasEnteredImplement =
+    run.status === "implementing" ||
+    run.status === "reviewing" ||
+    run.status === "fixing" ||
+    run.status === "completed" ||
+    run.stages.some((s) => s.phase === "implementing" || s.phase === "reviewing" || s.phase === "fixing");
+  const hasEnteredReview =
+    run.status === "reviewing" ||
+    run.status === "fixing" ||
+    run.status === "completed" ||
+    run.reviews.length > 0 ||
+    run.stages.some((s) => s.phase === "reviewing");
+
+  // 预先收集当前运行中的角色节点用于精准绑定会话挂起审批
+  const runningCandidates: Array<{
+    node: WorkflowGraphNode;
+    traces: readonly WorkflowTraceEntry[];
+    taskId?: string;
+  }> = [];
+  for (const node of graph.nodes) {
+    if (node.type === "gate" || node.type === "merge" || node.role === "gate" || node.role === "delivery" || node.role === "merge") {
+      continue;
+    }
+    const nodeStages = stagesByNode.get(node.id) ?? [];
+    const activeStage = [...nodeStages].reverse().find((s) => s.status === "running") ?? null;
+    const latestStage = activeStage ?? (nodeStages.length > 0 ? nodeStages[nodeStages.length - 1] : null);
+    let isNodeRunning = false;
+    if (node.role === "reviewer") {
+      isNodeRunning = latestStage?.status === "running" || run.status === "reviewing";
+    } else if (node.role === "planner") {
+      isNodeRunning =
+        run.mode !== "review_only" &&
+        (latestStage?.status === "running" || run.status === "planning");
+    } else if (isRoleIncludedInMode(run.mode, node.role)) {
+      isNodeRunning =
+        latestStage?.status === "running" ||
+        (!latestStage &&
+          run.status === "implementing" &&
+          (node.role === "frontend" || node.role === "backend"));
+    }
+    if (isNodeRunning) {
+      runningCandidates.push({
+        node,
+        traces: activeStage?.traces ?? [],
+        taskId: activeStage?.taskId
+      });
+    }
+  }
+  const approvalByNode = matchPendingApprovalsToNodes(run, runningCandidates, pendingApprovals);
+
+  for (const node of graph.nodes) {
+    const nodeStages = stagesByNode.get(node.id) ?? [];
+    const activeStage = [...nodeStages].reverse().find((s) => s.status === "running") ?? null;
+    const latestStage = activeStage ?? (nodeStages.length > 0 ? nodeStages[nodeStages.length - 1] : null);
+    const traces = nodeStages.flatMap((s) => s.traces ?? []);
+    const files = mergeStageFiles(nodeStages);
+
+    let status: NodeRuntimeStatus = "idle";
+    let subtitle = "";
+    let durationText = formatStageDuration(latestStage, nowMs);
+    let output = latestStage?.output ?? "";
+    let nodeFiles = files;
+    let liveStepCount: number | undefined;
+    let waitingApproval = false;
+    let liveToolName: string | undefined;
+    let liveDetailTitle: string | undefined;
+
+    if (node.type === "gate" && node.role === "gate") {
+      // 规划人工确认门禁节点
+      if (run.mode === "review_only") {
+        status = "done";
+        subtitle = "仅审测模式跳过";
+      } else if (run.status === "awaiting_approval") {
+        status = "waiting";
+        subtitle = "等待人工批准放行";
+        durationText = "待审批";
+      } else if (run.haltReason === "user_rejected") {
+        status = "failed";
+        subtitle = "用户已拒绝规划";
+      } else if (hasEnteredImplement) {
+        status = "done";
+        subtitle = node.requireApproval === false ? "自动放行" : "人工门禁已批准";
+      } else if (hasPassedPlanning && run.profileSnapshot.requirePlanApproval === false) {
+        status = "done";
+        subtitle = "自动放行";
+      }
+      if (!output && run.specMd.trim()) {
+        output = run.specMd;
+      }
+    } else if (node.type === "gate" && node.role === "delivery") {
+      // 终审汇总交付节点
+      if (run.status === "completed") {
+        status = "done";
+        subtitle = "已生成终审报告";
+      } else if (run.status === "failed" || run.status === "halted" || run.status === "cancelled") {
+        status = "failed";
+        subtitle = run.haltReason ? "已熔断终止" : "流程未通过";
+      }
+      if (!output && run.finalReportMd.trim()) {
+        output = run.finalReportMd;
+      }
+    } else if (node.type === "merge" || node.role === "merge") {
+      // Worktree 合并与 Checkpoint 节点
+      const allImplFiles = mergeStageFiles(
+        run.stages.filter((s) => s.phase === "implementing" || s.phase === "fixing")
+      );
+      if (nodeFiles.length === 0) nodeFiles = allImplFiles;
+      if (run.haltReason === "merge_conflict") {
+        status = "failed";
+        subtitle = "合并发生文件冲突";
+      } else if (run.checkpointIds.length > 0 || hasEnteredReview) {
+        status = "done";
+        subtitle =
+          run.checkpointIds.length > 0
+            ? `已留存 ${run.checkpointIds.length} 个 Checkpoint`
+            : "Worktree 已合并";
+        durationText = run.checkpointIds[run.checkpointIds.length - 1]?.slice(0, 8) ?? "";
+      } else if (
+        run.status === "implementing" &&
+        run.currentPhase.toLowerCase().includes("merge")
+      ) {
+        status = "running";
+        subtitle = "正在合并 Worktree…";
+      }
+      if (!output) {
+        output =
+          run.checkpointIds.length > 0
+            ? `已关联 Git Checkpoint：\n${run.checkpointIds.map((id) => `- ${id}`).join("\n")}`
+            : "";
+      }
+    } else if (node.role === "reviewer") {
+      // 只读审测节点
+      if (latestStage?.status === "running" || run.status === "reviewing") {
+        status = "running";
+        const activity = extractLiveNodeActivity({
+          traces: activeStage?.traces ?? [],
+          output: activeStage?.output ?? "",
+          stageSummary: activeStage?.summary ?? latestStage?.summary,
+          matchedApproval: approvalByNode.get(node.id) ?? null,
+          fallbackSubtitle: `第 ${Math.max(1, run.round)} 轮只读审测中…`
+        });
+        subtitle = activity.subtitle;
+        liveStepCount = activity.liveStepCount;
+        waitingApproval = activity.waitingApproval;
+        liveToolName = activity.liveToolName;
+        liveDetailTitle = activity.liveDetailTitle;
+      } else if (run.status === "fixing" || run.loopTriggered) {
+        status = "failed";
+        subtitle = latestReview
+          ? `Round ${latestReview.round} 检出 ${latestReview.issues.length} 个问题，触发回跳`
+          : "检出问题触发回跳";
+      } else if (
+        latestStage?.status === "failed" ||
+        (run.status === "halted" &&
+          (run.haltReason === "contract_conflict" ||
+            run.haltReason === "repeated_error" ||
+            run.haltReason === "max_rounds_exceeded"))
+      ) {
+        status = "failed";
+        subtitle =
+          sanitizeNodeSubtitle(latestReview?.summary) ||
+          sanitizeNodeSubtitle(latestStage?.summary) ||
+          "审测未通过并熔断";
+      } else if (latestReview && !latestReview.passed && run.status !== "completed") {
+        status = "failed";
+        subtitle =
+          sanitizeNodeSubtitle(latestReview.summary) ||
+          `Round ${latestReview.round} 检出 ${latestReview.issues.length} 项待修复`;
+      } else if (
+        latestStage?.status === "completed" ||
+        latestReview?.passed ||
+        run.status === "completed"
+      ) {
+        status = "done";
+        subtitle =
+          sanitizeNodeSubtitle(latestReview?.summary) ||
+          sanitizeNodeSubtitle(latestStage?.summary) ||
+          "审测通过";
+      }
+      if (!output && latestReview) {
+        output = latestReview.rawOutput || JSON.stringify(latestReview, null, 2);
+      }
+    } else if (node.role === "planner") {
+      // 规划节点
+      if (run.mode === "review_only") {
+        status = "idle";
+        subtitle = "仅审测模式跳过";
+      } else if (latestStage?.status === "running" || run.status === "planning") {
+        status = "running";
+        const activity = extractLiveNodeActivity({
+          traces: activeStage?.traces ?? [],
+          output: activeStage?.output ?? "",
+          stageSummary: activeStage?.summary ?? latestStage?.summary,
+          matchedApproval: approvalByNode.get(node.id) ?? null,
+          fallbackSubtitle: "正在初始化上下文…"
+        });
+        subtitle = activity.subtitle;
+        liveStepCount = activity.liveStepCount;
+        waitingApproval = activity.waitingApproval;
+        liveToolName = activity.liveToolName;
+        liveDetailTitle = activity.liveDetailTitle;
+      } else if (latestStage?.status === "failed") {
+        status = "failed";
+        subtitle = sanitizeNodeSubtitle(latestStage.summary) || "规划失败";
+      } else if (latestStage?.status === "completed" || hasPassedPlanning) {
+        status = "done";
+        subtitle = sanitizeNodeSubtitle(latestStage?.summary) || "已产出架构规格";
+      }
+      if (!output && (run.specMd.trim() || run.tasksMd.trim())) {
+        output = [run.specMd.trim(), run.tasksMd.trim()].filter(Boolean).join("\n\n---\n\n");
+      }
+    } else {
+      // 前端 / 后端 / 自定义角色节点
+      const roleIncluded = isRoleIncludedInMode(run.mode, node.role);
+      if (!roleIncluded) {
+        status = "idle";
+        subtitle = "当前模式跳过";
+      } else if (latestStage?.status === "running") {
+        status = "running";
+        const activity = extractLiveNodeActivity({
+          traces: activeStage?.traces ?? [],
+          output: activeStage?.output ?? "",
+          stageSummary: activeStage?.summary,
+          matchedApproval: approvalByNode.get(node.id) ?? null,
+          fallbackSubtitle: "正在初始化上下文…"
+        });
+        subtitle = activity.subtitle;
+        liveStepCount = activity.liveStepCount;
+        waitingApproval = activity.waitingApproval;
+        liveToolName = activity.liveToolName;
+        liveDetailTitle = activity.liveDetailTitle;
+      } else if (latestStage?.status === "failed" || latestStage?.status === "cancelled") {
+        status = "failed";
+        subtitle = sanitizeNodeSubtitle(latestStage.summary) || "执行异常";
+      } else if (latestStage?.status === "completed") {
+        status = "done";
+        subtitle = sanitizeNodeSubtitle(latestStage.summary) || "阶段已完成";
+      } else if (
+        run.status === "implementing" &&
+        (node.role === "frontend" || node.role === "backend")
+      ) {
+        status = "running";
+        const activity = extractLiveNodeActivity({
+          matchedApproval: approvalByNode.get(node.id) ?? null,
+          fallbackSubtitle: "正在初始化上下文…"
+        });
+        subtitle = activity.subtitle;
+        liveStepCount = activity.liveStepCount;
+        waitingApproval = activity.waitingApproval;
+        liveToolName = activity.liveToolName;
+        liveDetailTitle = activity.liveDetailTitle;
+      }
+    }
+
+    nodeVisuals[node.id] = {
+      nodeId: node.id,
+      status,
+      subtitle,
+      durationText,
+      stage: latestStage,
+      traces,
+      output,
+      files: nodeFiles,
+      ...(liveStepCount !== undefined ? { liveStepCount } : {}),
+      ...(waitingApproval ? { waitingApproval } : {}),
+      ...(liveToolName ? { liveToolName } : {}),
+      ...(liveDetailTitle ? { liveDetailTitle } : {})
+    };
+  }
+
+  // 投影边状态（优先尊重后端 activeEdgeIds；若触发回跳但无显式 loop 边 ID，优先匹配当前返工目标节点）
+  const activeEdgeSet = new Set(run.activeEdgeIds ?? []);
+  const hasExplicitLoopEdge = graph.edges.some(
+    (e) => e.kind === "loop" && activeEdgeSet.has(e.id)
+  );
+  const fixingTargets = new Set(
+    run.stages
+      .filter((s) => s.phase === "fixing" && (s.status === "running" || s.status === "queued"))
+      .map((s) => s.nodeId ?? (s.role === "frontend" ? "n-fe" : s.role === "backend" ? "n-be" : ""))
+      .filter(Boolean)
+  );
+  for (const edge of graph.edges) {
+    if (edge.kind === "loop") {
+      if (activeEdgeSet.has(edge.id)) {
+        edgeStates[edge.id] = "loop-active";
+      } else if (
+        run.loopTriggered &&
+        !hasExplicitLoopEdge &&
+        fixingTargets.size > 0 &&
+        fixingTargets.has(edge.to)
+      ) {
+        edgeStates[edge.id] = "loop-active";
+      } else {
+        edgeStates[edge.id] = "idle";
+      }
+      continue;
+    }
+    if (activeEdgeSet.has(edge.id)) {
+      edgeStates[edge.id] = "active";
+      continue;
+    }
+    const fromVis = nodeVisuals[edge.from];
+    const toVis = nodeVisuals[edge.to];
+    if (fromVis?.status === "done" && toVis && toVis.status !== "idle") {
+      edgeStates[edge.id] = toVis.status === "running" || toVis.status === "waiting" ? "active" : "done";
+    } else {
+      edgeStates[edge.id] = "idle";
+    }
+  }
+
+  const worktreePodActive = graph.nodes.some(
+    (n) =>
+      (Boolean(n.worktreeGroup) || n.permission === "worktree_write") &&
+      nodeVisuals[n.id]?.status === "running"
+  );
+
+  const rankMonitorNode = (visual?: NodeRuntimeVisual): number => {
+    if (!visual) return MONITOR_PRIORITY.idle;
+    if (visual.waitingApproval) return MONITOR_PRIORITY.waiting;
+    return MONITOR_PRIORITY[visual.status];
+  };
+
+  const sortedMonitorNodes: MonitorNodeItem[] = [...graph.nodes]
+    .sort((a, b) => rankMonitorNode(nodeVisuals[a.id]) - rankMonitorNode(nodeVisuals[b.id]))
+    .map((node) => ({
+      node,
+      visual: nodeVisuals[node.id]
+    }));
+
+  const activeNodeCount = Object.values(nodeVisuals).filter(
+    (v) => v.status === "running" || v.status === "waiting"
+  ).length;
+
+  return {
+    nodeVisuals,
+    edgeStates,
+    worktreePodActive,
+    sortedMonitorNodes,
+    activeNodeCount
+  };
+}
+
+/** 三泳道甘特分段条数据 */
+export interface TraceTimelineSegment {
+  entry: WorkflowTraceEntry;
+  index: number;
+  leftPct: number;
+  widthPct: number;
+}
+
+/** 三泳道时间轴计算结果 */
+export interface TraceTimelineMetrics {
+  totalDurationMs: number;
+  byLane: Record<WorkflowTraceLane, TraceTimelineSegment[]>;
+}
+
+/** 计算三泳道（input / model / tool）甘特时间轴比例位置 */
+export function computeTraceTimelineMetrics(
+  traces: readonly WorkflowTraceEntry[]
+): TraceTimelineMetrics {
+  const byLane: Record<WorkflowTraceLane, TraceTimelineSegment[]> = {
+    input: [],
+    model: [],
+    tool: []
+  };
+
+  if (traces.length === 0) {
+    return { totalDurationMs: 0, byLane };
+  }
+
+  // 解析时间戳；若时间戳缺失或相同，退化为顺序累加 offset，确保甘特条永不堆叠消失
+  const parsedStarts = traces.map((t) => Date.parse(t.startedAt));
+  const allValidTs = parsedStarts.every((v) => Number.isFinite(v));
+  const minTs = allValidTs ? Math.min(...parsedStarts) : 0;
+
+  let fallbackCursor = 0;
+  const spans = traces.map((entry, index) => {
+    const dur = Math.max(10, Number.isFinite(entry.durationMs) ? entry.durationMs : 40);
+    let offsetMs: number;
+    if (allValidTs) {
+      offsetMs = Math.max(0, parsedStarts[index] - minTs);
+    } else {
+      offsetMs = fallbackCursor;
+      fallbackCursor += dur;
+    }
+    return { entry, index, offsetMs, dur };
+  });
+
+  const maxEnd = Math.max(100, ...spans.map((s) => s.offsetMs + s.dur));
+
+  for (const span of spans) {
+    const rawLeft = (span.offsetMs / maxEnd) * 100;
+    const rawWidth = Math.max(5, (span.dur / maxEnd) * 100);
+    const clampedLeft = Math.min(95, Math.max(0, rawLeft));
+    const clampedWidth = Math.min(100 - clampedLeft, rawWidth);
+    byLane[span.entry.lane].push({
+      entry: span.entry,
+      index: span.index,
+      leftPct: Number(clampedLeft.toFixed(2)),
+      widthPct: Number(clampedWidth.toFixed(2))
+    });
+  }
+
+  return {
+    totalDurationMs: Math.round(maxEnd),
+    byLane
+  };
+}
+
+/** 校验前端编排图草稿合法性（与后端 01-spec.md 第 4.1 节完全对齐） */
+export function validateWorkflowGraphDraft(
+  nodes: readonly WorkflowGraphNode[],
+  edges: readonly WorkflowGraphEdge[]
+): { valid: boolean; errors: string[] } {
+  const errors: string[] = [];
+
+  if (nodes.length < 1 || nodes.length > 32) {
+    errors.push("画布节点数量必须在 1 到 32 个之间");
+  }
+
+  const nodeIds = new Set<string>();
+  let hasRoleNode = false;
+
+  for (const node of nodes) {
+    if (!node.id || !node.id.trim()) {
+      errors.push("存在缺少 ID 的节点");
+      continue;
+    }
+    if (nodeIds.has(node.id)) {
+      errors.push(`存在重复的节点 ID：${node.id}`);
+    }
+    nodeIds.add(node.id);
+    if (node.type === "role") {
+      hasRoleNode = true;
+    }
+  }
+
+  if (nodes.length > 0 && !hasRoleNode) {
+    errors.push("拓扑图中至少需要包含 1 个「Agent 角色」节点");
+  }
+
+  for (const node of nodes) {
+    if (node.onFail && node.onFail.startsWith("loop-to:")) {
+      const targetId = node.onFail.slice("loop-to:".length);
+      if (!nodeIds.has(targetId)) {
+        errors.push(`节点「${node.title || node.id}」的失败回跳目标节点「${targetId}」不存在`);
+      }
+    }
+  }
+
+  const edgeIds = new Set<string>();
+  for (const edge of edges) {
+    if (!edge.id || !edge.id.trim()) {
+      errors.push("存在缺少 ID 的连线");
+      continue;
+    }
+    if (edgeIds.has(edge.id)) {
+      errors.push(`存在重复的连线 ID：${edge.id}`);
+    }
+    edgeIds.add(edge.id);
+    if (!nodeIds.has(edge.from) || !nodeIds.has(edge.to)) {
+      errors.push(`连线「${edge.label || edge.id}」引用了不存在的起点或终点节点`);
+    } else if (edge.from === edge.to) {
+      errors.push(`连线「${edge.label || edge.id}」不允许自环连接`);
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors
+  };
+}
+
+/** 恢复标准工程级自动排布（标准节点归位，自定义扩展节点排在下方安全区） */
+export function autoLayoutStandardGraph(nodes: readonly WorkflowGraphNode[]): WorkflowGraphNode[] {
+  let customIdx = 0;
+  return nodes.map((node) => {
+    const stdPos = STANDARD_NODE_POSITIONS[node.id];
+    if (stdPos) {
+      return { ...node, x: stdPos.x, y: stdPos.y };
+    }
+    const col = customIdx % 4;
+    const row = Math.floor(customIdx / 4);
+    customIdx += 1;
+    return {
+      ...node,
+      x: 120 + col * 320,
+      y: 470 + row * 168
+    };
+  });
+}
+
+/** 创建画布新增节点草稿 */
+export function createDraftGraphNode(
+  kind: "role" | "gate" | "merge",
+  existingNodes: readonly WorkflowGraphNode[]
+): WorkflowGraphNode {
+  const suffix = Math.random().toString(36).slice(2, 6);
+  const id = `n-${kind}-${suffix}`;
+  const count = existingNodes.length;
+
+  if (kind === "gate") {
+    return {
+      id,
+      type: "gate",
+      role: "gate",
+      title: "新增质量门禁",
+      icon: "🛡️",
+      x: 520 + (count % 3) * 44,
+      y: 450,
+      harnessId: "creaone-native",
+      modelId: "质量不变量",
+      permission: "approval",
+      requireApproval: true,
+      onFail: "block",
+      maxRounds: 3,
+      invariant: "请补充门禁校验规则"
+    };
+  }
+
+  if (kind === "merge") {
+    return {
+      id,
+      type: "merge",
+      role: "merge",
+      title: "Worktree 合并点",
+      icon: "🌿",
+      x: 860 + (count % 3) * 32,
+      y: 450,
+      harnessId: "creaone-native",
+      modelId: "GitCheckpoint",
+      permission: "checkpoint",
+      prompt: "自动合并并行工作树并生成 Git Checkpoint"
+    };
+  }
+
+  return {
+    id,
+    type: "role",
+    role: "custom",
+    title: "新增专项 Agent",
+    icon: "🤖",
+    x: 240 + (count % 4) * 44,
+    y: 450,
+    harnessId: "deepseek-harness",
+    modelId: "",
+    permission: "worktree_write",
+    worktreeGroup: true,
+    prompt: "执行专项研发或验证任务"
+  };
+}
+
+/** 创建画布新增连线草稿 */
+export function createDraftGraphEdge(
+  fromId: string,
+  toId: string,
+  existingEdges: readonly WorkflowGraphEdge[],
+  kind: "normal" | "loop" = "normal"
+): WorkflowGraphEdge {
+  let idx = existingEdges.length + 1;
+  while (existingEdges.some((e) => e.id === `e-${idx}`)) {
+    idx += 1;
+  }
+  return {
+    id: `e-${idx}`,
+    from: fromId,
+    to: toId,
+    kind,
+    label: kind === "loop" ? "失败回跳 · loop-to" : "流转"
+  };
+}
+
+/** 画布聚焦信号 */
+export interface CanvasFocusSignal {
+  nodeId: string;
+  seq: number;
+}
+
+/** 判定当前聚焦信号是否应当触发画布平移（仅在收到全新 seq 时生效，防止 nodes 刷新触发回跳） */
+export function shouldApplyCanvasFocusSignal(
+  signal: CanvasFocusSignal | null | undefined,
+  lastFocusedSeq: number
+): signal is CanvasFocusSignal {
+  return Boolean(signal && signal.nodeId && signal.seq > 0 && signal.seq !== lastFocusedSeq);
+}
+
+/** 计算将目标节点居中到视口时的平移坐标 */
+export function computeCenteredViewportPosition(
+  target: { x: number; y: number },
+  viewportSize: { width: number; height: number },
+  zoom: number
+): { x: number; y: number } {
+  return {
+    x: viewportSize.width / 2 - (target.x + GRAPH_NODE_WIDTH / 2) * zoom,
+    y: viewportSize.height / 2 - (target.y + GRAPH_NODE_HEIGHT / 2) * zoom
+  };
+}

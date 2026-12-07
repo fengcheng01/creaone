@@ -5,6 +5,7 @@
 
 import type {
   AcpHarnessPreset,
+  AttachmentMeta,
   ChatEntry,
   HandoffMode,
   HarnessId,
@@ -14,6 +15,9 @@ import type {
   SceneType,
   WorkspaceKind
 } from "../types/contract.ts";
+import { settleEndedTurnApprovals } from "./approvals.ts";
+
+export { settleEndedTurnApprovals };
 
 /** 内置兜底引擎清单（尚未拉取服务端探测或离线时使用） */
 export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
@@ -469,6 +473,77 @@ export function syncHarnessDrafts(
   return { drafts, baselines };
 }
 
+/** 规范化用户消息事件中的附件元数据：优先使用 payload.attachments 并过滤非法项，否则回退 attachedFiles */
+export function normalizeEventAttachments(
+  rawAttachments: unknown,
+  attachedFiles?: string[]
+): AttachmentMeta[] | undefined {
+  if (Array.isArray(rawAttachments)) {
+    const valid: AttachmentMeta[] = [];
+    for (const item of rawAttachments) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const kind = rec.kind;
+      if (kind !== "image" && kind !== "file") continue;
+
+      const rawId = typeof rec.id === "string" ? rec.id.trim() : "";
+      const rawPath = typeof rec.path === "string" ? rec.path.trim() : "";
+      const rawName = typeof rec.name === "string" ? rec.name.trim() : "";
+
+      if (kind === "image" && !rawId) continue;
+      if (kind === "file" && !rawId && !rawPath) continue;
+
+      const name = rawName || rawPath || rawId;
+      if (!name) continue;
+
+      const mime = typeof rec.mime === "string" ? rec.mime.trim() : "";
+      const size =
+        typeof rec.size === "number" && Number.isFinite(rec.size) && rec.size >= 0
+          ? rec.size
+          : 0;
+      const width =
+        typeof rec.width === "number" && Number.isFinite(rec.width) && rec.width > 0
+          ? Math.round(rec.width)
+          : undefined;
+      const height =
+        typeof rec.height === "number" && Number.isFinite(rec.height) && rec.height > 0
+          ? Math.round(rec.height)
+          : undefined;
+
+      const normalized: AttachmentMeta = {
+        id: rawId || `file-path-${valid.length}-${rawPath}`,
+        kind,
+        name,
+        mime,
+        size,
+        ...(width !== undefined ? { width } : {}),
+        ...(height !== undefined ? { height } : {}),
+        ...(kind === "file" && rawPath ? { path: rawPath } : {})
+      };
+      valid.push(normalized);
+    }
+    if (valid.length > 0) return valid;
+    // 若 payload.attachments 明确为空数组且存在旧版 attachedFiles，则向下回退兼容
+    if (rawAttachments.length > 0) return undefined;
+  }
+
+  if (attachedFiles && attachedFiles.length > 0) {
+    return attachedFiles
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .map((path, idx) => ({
+        id: `legacy-file-${idx}-${path}`,
+        kind: "file" as const,
+        name: path,
+        mime: "",
+        size: 0,
+        path
+      }));
+  }
+
+  return undefined;
+}
+
 /** 规范化 HandoffMode 字符串 */
 function normalizeHandoffMode(raw: unknown): HandoffMode {
   if (raw === "resume" || raw === "full_handoff" || raw === "delta_handoff" || raw === "none") {
@@ -485,6 +560,7 @@ export function projectEventsToChatEntries(
   const sorted = [...events].sort((a, b) => a.seq - b.seq);
   const entries: ChatEntry[] = [];
   const turnEntryMap = new Map<string, ChatEntry>();
+  const endedEntries = new Set<ChatEntry>();
 
   /** 获取或创建与 turnId 关联的助手条目 */
   const ensureAssistantEntry = (turnId: string | undefined, createdAt: string): ChatEntry => {
@@ -524,11 +600,13 @@ export function projectEventsToChatEntries(
       const attachedFiles = Array.isArray(p.attachedFiles)
         ? p.attachedFiles.filter((x): x is string => typeof x === "string")
         : undefined;
+      const attachments = normalizeEventAttachments(p.attachments, attachedFiles);
       entries.push({
         id: ev.id,
         role: "user",
         turnId,
         content,
+        ...(attachments ? { attachments } : {}),
         attachedFiles,
         toolCalls: [],
         approvals: [],
@@ -723,6 +801,7 @@ export function projectEventsToChatEntries(
       const entry = ensureAssistantEntry(turnId, ev.createdAt);
       entry.errorMessage = typeof p.message === "string" ? p.message : "执行过程中出现异常";
       entry.isStreaming = false;
+      endedEntries.add(entry);
       continue;
     }
 
@@ -731,6 +810,7 @@ export function projectEventsToChatEntries(
       entry.finishReason = p.finishReason === "aborted" ? "aborted" : "stop";
       if (p.stepLimitReached === true) entry.stepLimitReached = true;
       entry.isStreaming = false;
+      endedEntries.add(entry);
       continue;
     }
 
@@ -777,6 +857,11 @@ export function projectEventsToChatEntries(
       const text = typeof p.content === "string" ? p.content : typeof p.text === "string" ? p.text : "";
       if (text) entry.content += text;
     }
+  }
+
+  // 对已结束轮次内仍无 approval_resolved 的遗留待审批事件自动收敛，避免重放产生永久 pending 僵尸卡
+  if (endedEntries.size > 0) {
+    return entries.map((entry) => (endedEntries.has(entry) ? settleEndedTurnApprovals(entry) : entry));
   }
 
   return entries;

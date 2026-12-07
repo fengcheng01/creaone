@@ -18,13 +18,23 @@ import type {
 } from "../types/contract";
 import { mergeDiffTimeline, type UnifiedDiffFileItem } from "../utils/diffTimeline";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
+import {
+  resolveWorkflowCurrentPhaseLabel,
+  resolveWorkflowStatusMeta
+} from "../utils/orchestration";
+import {
+  createFallbackWorkflowGraphsState,
+  projectWorkflowRunVisuals,
+  resolveStudioEngineColor
+} from "../utils/workflowGraph";
 import { useWorkbench } from "../stores/workbench";
 
 const RIGHT_TABS: Array<{ id: RightTabType; label: string }> = [
   { id: "diff", label: "代码与 Diff" },
   { id: "table", label: "表格与图表" },
   { id: "review", label: "评审清单" },
-  { id: "browser", label: "工作浏览器" }
+  { id: "browser", label: "工作浏览器" },
+  { id: "orchestration", label: "⚡ 实时编排" }
 ];
 
 const REVIEW_LEVELS: ReviewItemLevel[] = ["高危", "中危", "边界", "测试"];
@@ -324,8 +334,18 @@ export const RightPanel: React.FC = () => {
     actBrowser,
     toggleBrowserVisibility,
     resolveBrowserHandoff,
-    clearWorkBrowserStorage
+    clearWorkBrowserStorage,
+    sessionWorkflows,
+    hasActiveWorkflow,
+    workflowGraphsState,
+    orchestrationPresets,
+    orchestrationProfile,
+    approveWorkflow,
+    openOrchestratorStudio
   } = useWorkbench();
+
+  const [miniGateFeedback, setMiniGateFeedback] = useState("");
+  const [submittingMiniGate, setSubmittingMiniGate] = useState(false);
 
   const [selectedDiffKey, setSelectedDiffKey] = useState<string | null>(null);
   const [busyRevertId, setBusyRevertId] = useState<string | null>(null);
@@ -718,6 +738,42 @@ export const RightPanel: React.FC = () => {
     });
   };
 
+  /** 右侧「⚡ 实时编排」Tab 所需状态与投影 */
+  const latestWorkflowRun = sessionWorkflows[0] ?? null;
+  const activeOrFallbackGraph = useMemo(() => {
+    const fallback = createFallbackWorkflowGraphsState(
+      orchestrationPresets,
+      orchestrationProfile
+    );
+    const list = workflowGraphsState.graphs.length > 0 ? workflowGraphsState.graphs : fallback.graphs;
+    return (
+      list.find((g) => g.id === workflowGraphsState.activeGraphId) ??
+      list[0] ??
+      fallback.graphs[0]
+    );
+  }, [orchestrationPresets, orchestrationProfile, workflowGraphsState]);
+
+  const miniDisplayGraph = latestWorkflowRun?.graphSnapshot ?? activeOrFallbackGraph;
+  const miniVisualProjection = useMemo(
+    () => projectWorkflowRunVisuals(latestWorkflowRun, miniDisplayGraph),
+    [latestWorkflowRun, miniDisplayGraph]
+  );
+
+  const handleMiniGateDecision = async (decision: "approve" | "revise" | "reject") => {
+    if (!latestWorkflowRun || submittingMiniGate) return;
+    setSubmittingMiniGate(true);
+    try {
+      const trimmed = miniGateFeedback.trim();
+      const updated = await approveWorkflow(latestWorkflowRun.id, {
+        decision,
+        ...(trimmed ? { feedback: trimmed } : {})
+      });
+      if (updated) setMiniGateFeedback("");
+    } finally {
+      setSubmittingMiniGate(false);
+    }
+  };
+
   return (
     <>
       <aside className="right-panel">
@@ -737,6 +793,12 @@ export const RightPanel: React.FC = () => {
               } else if (browserState?.isOpen) {
                 badge = " · 运行中";
               }
+            } else if (tab.id === "orchestration" && latestWorkflowRun) {
+              if (latestWorkflowRun.status === "awaiting_approval") {
+                badge = " · 待审批";
+              } else if (hasActiveWorkflow) {
+                badge = ` · R${latestWorkflowRun.round}/${latestWorkflowRun.maxRounds}`;
+              }
             }
             return (
               <button
@@ -744,6 +806,8 @@ export const RightPanel: React.FC = () => {
                 type="button"
                 className={`right-tab ${rightTab === tab.id ? "active" : ""} ${
                   tab.id === "browser" && browserState?.handoffRequired ? "handoff-alert" : ""
+                } ${
+                  tab.id === "orchestration" && hasActiveWorkflow ? "orch-live-tab" : ""
                 }`}
                 onClick={() => setRightTab(tab.id)}
               >
@@ -1733,6 +1797,268 @@ export const RightPanel: React.FC = () => {
                     )}
                   </div>
                 )}
+              </div>
+            </div>
+          )}
+
+          {/* Tab 5: 实时编排拓扑与全屏指挥台联动 */}
+          {rightTab === "orchestration" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div className="panel-card">
+                <div className="panel-title">
+                  <span>⚡ 实时编排拓扑</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    {latestWorkflowRun && (
+                      <span
+                        className={`workflow-status-pill tone-${resolveWorkflowStatusMeta(latestWorkflowRun.status).tone}`}
+                      >
+                        {resolveWorkflowStatusMeta(latestWorkflowRun.status).label}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-accent"
+                      style={{ padding: "3px 8px", fontSize: 11.5 }}
+                      onClick={() =>
+                        openOrchestratorStudio(latestWorkflowRun ? "runtime" : "design")
+                      }
+                    >
+                      ↗ 放大至全屏指挥台
+                    </button>
+                  </div>
+                </div>
+
+                {latestWorkflowRun ? (
+                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    <div>
+                      <strong style={{ color: "var(--text-primary)" }}>
+                        {resolveWorkflowCurrentPhaseLabel(
+                          latestWorkflowRun.currentPhase,
+                          latestWorkflowRun.status
+                        )}
+                      </strong>
+                      {latestWorkflowRun.maxRounds > 0 && (
+                        <span style={{ marginLeft: 6, fontFamily: "var(--font-mono)" }}>
+                          (Round {latestWorkflowRun.round}/{latestWorkflowRun.maxRounds})
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      style={{
+                        marginTop: 3,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap"
+                      }}
+                      title={latestWorkflowRun.prompt}
+                    >
+                      目标：{latestWorkflowRun.prompt}
+                    </div>
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    当前会话尚未启动闭环流水线，以下为当前激活编排图「
+                    <strong style={{ color: "var(--text-primary)" }}>{miniDisplayGraph.name}</strong>
+                    」结构预览。在对话输入 <code>/orchestrate</code> 即可启动。
+                  </div>
+                )}
+              </div>
+
+              <div className="mini-topo-box">
+                {(() => {
+                  const renderMiniNode = (nodeId: string) => {
+                    const node = miniDisplayGraph.nodes.find((n) => n.id === nodeId);
+                    if (!node) return null;
+                    const vis = miniVisualProjection.nodeVisuals[node.id];
+                    const st = vis?.status ?? "idle";
+                    const eng = resolveStudioEngineColor(node.harnessId, harnesses);
+                    const badge =
+                      st === "running"
+                        ? "● 运行"
+                        : st === "waiting"
+                          ? "⏳ 审批"
+                          : st === "done"
+                            ? "✓"
+                            : st === "failed"
+                              ? "✕ 问题"
+                              : "待命";
+                    return (
+                      <button
+                        key={node.id}
+                        type="button"
+                        className={`mini-node ${st}`}
+                        onClick={() =>
+                          openOrchestratorStudio(latestWorkflowRun ? "runtime" : "design", node.id)
+                        }
+                        title="点击放大至全屏指挥台查看该节点详情与三泳道轨迹"
+                      >
+                        <div className="mini-node-left">
+                          <span>{node.icon}</span>
+                          <strong>{node.title}</strong>
+                        </div>
+                        <div className="mini-node-right">
+                          <span
+                            className="studio-mini-chip"
+                            style={{ color: eng.color, background: eng.softBg, borderColor: "transparent" }}
+                          >
+                            {eng.shortLabel}
+                          </span>
+                          <span className={`studio-runtime-chip ${st}`}>{badge}</span>
+                        </div>
+                      </button>
+                    );
+                  };
+
+                  const stdIds = [
+                    "n-plan",
+                    "n-gate",
+                    "n-fe",
+                    "n-be",
+                    "n-merge",
+                    "n-review",
+                    "n-done"
+                  ] as const;
+                  const nodeById = new Map(miniDisplayGraph.nodes.map((n) => [n.id, n]));
+                  const hasStandardCore = stdIds.every((id) => nodeById.has(id));
+                  const stdSet = new Set<string>(stdIds);
+                  const extraNodes = miniDisplayGraph.nodes.filter((n) => !stdSet.has(n.id));
+                  const waitingGate = latestWorkflowRun?.status === "awaiting_approval";
+
+                  const gateBox = waitingGate ? (
+                    <div className="mini-gate-box">
+                      <input
+                        type="text"
+                        className="form-input"
+                        style={{ fontSize: 11.5, padding: "4px 8px" }}
+                        value={miniGateFeedback}
+                        onChange={(e) => setMiniGateFeedback(e.target.value)}
+                        disabled={submittingMiniGate}
+                        placeholder="如需修改方案可填意见…"
+                      />
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-green studio-btn-sm"
+                          style={{ flex: 1 }}
+                          disabled={submittingMiniGate}
+                          onClick={() => void handleMiniGateDecision("approve")}
+                        >
+                          ✓ 批准并开发
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-subtle studio-btn-sm"
+                          disabled={submittingMiniGate}
+                          onClick={() => void handleMiniGateDecision("revise")}
+                        >
+                          ✎ 修订
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger studio-btn-sm"
+                          disabled={submittingMiniGate}
+                          onClick={() => void handleMiniGateDecision("reject")}
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+                  ) : null;
+
+                  // 非标准自定义拓扑：按实际节点顺序及 Worktree 并行归组动态渲染，避免空槽位与悬空箭头
+                  if (!hasStandardCore) {
+                    const orderedNodes = [...miniDisplayGraph.nodes].sort((a, b) => a.x - b.x || a.y - b.y);
+                    const wtNodes = orderedNodes.filter(
+                      (n) => Boolean(n.worktreeGroup) || n.permission === "worktree_write"
+                    );
+                    const wtRendered = { done: false };
+                    const items: React.ReactNode[] = [];
+                    orderedNodes.forEach((node) => {
+                      const inWt = Boolean(node.worktreeGroup) || node.permission === "worktree_write";
+                      if (inWt && wtNodes.length >= 2) {
+                        if (wtRendered.done) return;
+                        wtRendered.done = true;
+                        if (items.length > 0) {
+                          items.push(<div key={`arrow-wt-${node.id}`} className="mini-arrow">↓</div>);
+                        }
+                        items.push(
+                          <div key="mini-wt-group" className="mini-parallel">
+                            {wtNodes.map((wn) => renderMiniNode(wn.id))}
+                          </div>
+                        );
+                        return;
+                      }
+                      if (items.length > 0) {
+                        items.push(<div key={`arrow-${node.id}`} className="mini-arrow">↓</div>);
+                      }
+                      items.push(renderMiniNode(node.id));
+                      if (node.type === "gate" && node.requireApproval && gateBox) {
+                        items.push(<React.Fragment key={`gate-${node.id}`}>{gateBox}</React.Fragment>);
+                      }
+                    });
+                    return items;
+                  }
+
+                  return (
+                    <>
+                      {renderMiniNode("n-plan")}
+                      <div className="mini-arrow">↓</div>
+                      {renderMiniNode("n-gate")}
+                      {gateBox ?? <div className="mini-arrow">↓</div>}
+
+                      <div className="mini-parallel">
+                        {renderMiniNode("n-fe")}
+                        {renderMiniNode("n-be")}
+                      </div>
+
+                      <div className="mini-arrow">↓</div>
+                      {renderMiniNode("n-merge")}
+                      <div className="mini-arrow">↓</div>
+                      {renderMiniNode("n-review")}
+
+                      {latestWorkflowRun?.loopTriggered || latestWorkflowRun?.status === "fixing" ? (
+                        <div className="mini-arrow loop">↺ 检出问题，回跳定向返工修复中</div>
+                      ) : (
+                        <div className="mini-arrow">↓</div>
+                      )}
+
+                      {renderMiniNode("n-done")}
+
+                      {extraNodes.length > 0 && (
+                        <div className="mini-extra-nodes">
+                          <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginBottom: 4 }}>
+                            自定义扩展节点 ({extraNodes.length})
+                          </div>
+                          {extraNodes.map((n) => renderMiniNode(n.id))}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-accent"
+                  style={{ flex: 1, justifyContent: "center" }}
+                  onClick={() =>
+                    openOrchestratorStudio(
+                      latestWorkflowRun ? "runtime" : "design",
+                      null,
+                      latestWorkflowRun?.id ?? null
+                    )
+                  }
+                >
+                  ↗ 放大至全屏指挥台
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  onClick={() => openOrchestratorStudio("design")}
+                >
+                  🎨 编辑画布
+                </button>
               </div>
             </div>
           )}

@@ -9,20 +9,25 @@ import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
 import { ChatStage } from "./components/ChatStage";
 import { RightPanel } from "./components/RightPanel";
+import { OrchestratorStudio } from "./components/studio/OrchestratorStudio";
 import { SettingsModal } from "./components/SettingsModal";
 import { ToastContainer } from "./components/ToastContainer";
 
 const WorkbenchShell: React.FC = () => {
-  const { rightCollapsed } = useWorkbench();
+  const { rightCollapsed, mainView } = useWorkbench();
 
   return (
     <div className="app-shell">
       <TitleBar />
-      <div className={`workspace-layout ${rightCollapsed ? "right-collapsed" : ""}`}>
-        <Sidebar />
-        <ChatStage />
-        <RightPanel />
-      </div>
+      {mainView === "studio" ? (
+        <OrchestratorStudio />
+      ) : (
+        <div className={`workspace-layout ${rightCollapsed ? "right-collapsed" : ""}`}>
+          <Sidebar />
+          <ChatStage />
+          <RightPanel />
+        </div>
+      )}
       <SettingsModal />
       <ToastContainer />
     </div>
