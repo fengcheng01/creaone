@@ -442,7 +442,7 @@ export async function verifySmoke() {
     assert.ok(stats.tokensPerSec > 0);
     assert.deepEqual({ ...stats, tokensPerSec: undefined }, {
       rounds: 1, steps: 3, inputTokens: 3840, outputTokens: 72, cachedInputTokens: 2880, totalTokens: 3912,
-      lastContextTokens: 1304, contextWindow: 96000, tokensPerSec: undefined, cacheHitRate: 75,
+      lastContextTokens: 1304, contextWindow: 96000, contextWindowSource: 'discovered', tokensPerSec: undefined, cacheHitRate: 75,
     });
     assert.deepEqual((await api('/sessions?workspaceId=' + workspace.id))[0].stats, stats);
     stage = '校验落盘、检索与快照回滚';

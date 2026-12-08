@@ -9,7 +9,7 @@ import type { Risk } from '../shared/contract.ts';
 import { readFileState } from '../storage/snapshots.ts';
 import type { FileTools } from './fs-tools.ts';
 
-const readCommands = new Set('ls dir pwd cat type head tail wc stat file tree rg grep get-childitem get-content select-string find fd findstr select-object sort-object measure-object sort uniq cut'.split(' '));
+const readCommands = new Set('ls dir pwd cat type head tail wc stat file tree rg grep get-childitem get-content select-string find fd findstr select-object sort-object measure-object sort uniq cut test-path resolve-path split-path join-path get-item get-location get-filehash which'.split(' '));
 const developmentCommands = new Set('npm pnpm yarn npx bun tsc vite vitest jest eslint prettier pytest pip pip3 uv mvn gradle cargo go make cmake dotnet mkdir md touch cp copy mv move tsx ts-node biome oxlint ruff mypy'.split(' '));
 const gitReads = new Set('status log diff show rev-parse ls-files describe remote branch tag'.split(' '));
 const gitWrites = new Set('clone checkout switch pull fetch add commit stash merge rebase init'.split(' '));
@@ -28,6 +28,10 @@ const launcherOptions = new Map([
     '--max-lines', '--max-args', '--max-procs', '--max-chars', '--process-slot-var']],
 ]);
 const assignment = /^[A-Za-z_][\w]*=/u;
+// PowerShell 多字母 Provider 驱动器前缀（env: / hklm: / cert: 等）：Node 路径解析会误判为工作区内相对路径，必须显式拦截。
+const providerDrivePrefix = /^(?:env|hklm|hkcu|hkcr|hku|hkcc|cert|variable|function|alias|wsman|registry|filesystem):/iu;
+// 新增 PowerShell 只读路径/信息命令：参数含脚本块、变量展开、Provider 前缀或危险开关时不得评为 L1。
+const strictReadCmdlets = /^(?:test-path|resolve-path|split-path|join-path|get-item|get-location|get-filehash)$/u;
 const systemCommands = /^(?:format|diskpart|mkfs(?:\..+)?|wipefs|fdisk|parted|shutdown|reboot|halt|poweroff|stop-computer|restart-computer)$/u;
 const removalCommands = /^(?:rm|del|erase|rd|rmdir|remove-item|ri)$/u;
 const elevationCommands = /^(?:sudo|su|doas|runas|pkexec|runuser|set-executionpolicy)$/u;
@@ -75,18 +79,39 @@ function systemInterpreterPath(executable: string) {
   }
 }
 
+// 静态解释器包装允许的无害启动开关；-EncodedCommand / -File 等执行性开关一律不解包。
+const interpreterStartupFlags: Record<string, RegExp> = {
+  cmd: /^\/[dsq]$/iu,
+  pwsh: /^-(?:noprofile|noninteractive|nologo|sta|mta)$/iu,
+  powershell: /^-(?:noprofile|noninteractive|nologo|sta|mta)$/iu,
+};
+
 function staticInterpreterScript(command: string, words: string[]) {
-  if (words.length !== 3) return;
-  const [executable, flag, script] = words;
-  if (!/^(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s'"]+)[ \t]+(?:-command|-c|\/c)[ \t]+(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s'"]+)$/iu.test(command.trim()) ||
-      /[$\x60%^!‘’“”]/u.test(script)) return;
+  if (words.length < 3) return;
+  const [executable] = words;
   const executableName = executable.split(/[\\/]/u).at(-1)!;
+  const name = commandName(executable);
   if (!/^(?:(?:pwsh|powershell|cmd|bash|sh|zsh|dash|ksh|fish)(?:\.exe)?)$/iu.test(executableName) ||
       (executableName !== executable && !systemInterpreterPath(executable))) return;
-  const name = commandName(executable);
+  // 解包 <解释器> [无害启动开关]* <脚本开关> <单条静态脚本>，多出的参数或开关拒绝解包。
+  const startup = interpreterStartupFlags[name];
+  let index = 1;
+  while (words.length - index > 2 && startup?.test(words[index])) index++;
+  const flag = words[index];
+  const script = words[index + 1];
+  if (index + 2 !== words.length) return;
   if (name === 'cmd' ? !/^\/c$/iu.test(flag)
-    : name === 'pwsh' || name === 'powershell' ? !/^-(?:command|c)$/iu.test(flag)
+    : name === 'pwsh' || name === 'powershell' ? !/^(?:-command|-c)$/iu.test(flag)
       : flag !== '-c') return;
+  // 结构复核：外层必须是 exe [启动开关]* 脚本开关 静态脚本 的单条包装命令，防止引号或替换混入。
+  const startupPattern = name === 'cmd' ? '[ \\t]+/[dsq]'
+    : name === 'pwsh' || name === 'powershell' ? '[ \\t]+-(?:noprofile|noninteractive|nologo|sta|mta)' : '';
+  const flagPattern = name === 'cmd' ? '[ \\t]+/c'
+    : name === 'pwsh' || name === 'powershell' ? '[ \\t]+(?:-command|-c)' : '[ \\t]+-c';
+  const wordPattern = '(?:"[^"\\r\\n]+"|\'[^\'\\r\\n]+\'|[^\\s\'"]+)';
+  const structure = new RegExp('^' + wordPattern + `(?:${startupPattern}){${index - 1}}` + flagPattern +
+    '[ \\t]+' + wordPattern + '$', 'iu');
+  if (!structure.test(command.trim()) || /[$\x60%^!‘’“”]/u.test(script)) return;
   return script;
 }
 
@@ -377,6 +402,10 @@ function readOnlyCommand(words: string[]) {
   if (name === 'grep') return args.every(arg => !/^(?:--dereference-recursive$|-[^-]*R)/u.test(arg));
   if (name === 'sort') return args.every(arg => !/^-(?:o$|--(?:output|compress-program)(?:=|$)|[a-z]*o[a-z]*$)/u.test(arg));
   if (name === 'select-object' || name === 'sort-object') return args.every(arg => !/[{}$]|@\{/u.test(arg));
+  // PowerShell 只读路径/信息命令：拒绝脚本块、变量展开、Provider 驱动器前缀/模块限定 Provider（::）与危险开关；越界路径由 inspectPath 拦截。
+  if (strictReadCmdlets.test(name)) {
+    return args.every(arg => !/[{}$`]|@\{/u.test(arg) && !providerDrivePrefix.test(arg) && !arg.includes('::') && !/^-cred/iu.test(arg));
+  }
   return !args.some(arg => /^(?:-followSymlink|-[^-]*l)$/iu.test(arg) && name === 'tree');
 }
 
@@ -544,8 +573,27 @@ export function assessShellCommand(command: string, root: string, protectedHome:
   };
 
   const inspectPath = (word: string, systemExecutable = false) => {
-    const input = pathArgument(word);
+    let input = pathArgument(word);
     if (!input) return;
+    // PowerShell 模块限定 Provider 路径（Microsoft.PowerShell.Core\FileSystem::C:\... / Microsoft.PowerShell.Core\Registry::... /
+    // Registry::HKLM\... / Env::VAR / Variable::x 等）：真实目标位于 :: 之后，整串会被 Node 路径解析误判为工作区内相对路径。
+    // 必须拒绝 L1（标记越界/不确定），并对 :: 之后的真实路径继续执行 within/realHostPath/hostPathProtection 校验以命中凭据与运行时护栏。
+    const providerQualifier = input.lastIndexOf('::');
+    if (providerQualifier >= 0) {
+      outsideWorkspace = true;
+      uncertainPath = true;
+      input = input.slice(providerQualifier + 2);
+      if (!input) return;
+    }
+    // PowerShell Provider 驱动器前缀不是工作区文件路径，禁止被 Node 路径解析误判为工作区内相对路径。
+    if (providerDrivePrefix.test(input)) {
+      outsideWorkspace = true;
+      uncertainPath = true;
+      const remainder = input.slice(input.indexOf(':') + 1);
+      if (/(?:^|[/\\])\.creaone(?:[/\\]|$)|^CREAONE_HOME(?:$|[/\\])/iu.test(remainder)) hard = runtimeReason;
+      else if (/(?:^|[/\\])\.(?:ssh|aws|kube|gnupg)(?:[/\\]|$)/iu.test(remainder)) hard = credentialReason;
+      return;
+    }
     let effective = input;
     // POSIX `~+` 表示当前工作目录（工作区根），去掉前缀后按工作区相对路径检查。
     if (/^~\+(?=$|[\\/])/u.test(effective)) {
@@ -652,8 +700,8 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     for (const [wordIndex, word] of words.entries()) {
       if (!textIndices.has(wordIndex)) {
         inspectRuntimeWord(word);
-        // cmd /c 的执行开关在 Windows 上形似绝对路径。
-        if (staticScript && wordIndex === 1) continue;
+        // 静态包装命令的启动开关与执行开关（如 /c、-Command）在 Windows 上形似绝对路径，仅检查解释器与脚本正文。
+        if (staticScript && wordIndex > 0 && wordIndex < words.length - 1) continue;
         inspectPath(word, Boolean(staticScript && wordIndex === 0 && systemInterpreterPath(word)));
       }
     }

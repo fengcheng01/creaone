@@ -17,6 +17,7 @@ import { detectGitRepo } from '../storage/git-checkpoints.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
 import type { IslandBridge } from './island-bridge.ts';
+import { SessionTitleService } from './session-title.ts';
 
 export { DEFAULT_ORCHESTRATION_PROFILE, ORCHESTRATION_PRESETS } from '../shared/orchestration-profile.ts';
 
@@ -198,6 +199,9 @@ type Execution = {
   controller: AbortController;
   approval?: PromiseWithResolvers<WorkflowApproveInput | undefined>;
   done: PromiseWithResolvers<void>;
+  traceFlushTimer?: ReturnType<typeof setTimeout>;
+  lastTraceFlushAt?: number;
+  dirtyTraces?: boolean;
 };
 
 interface Options {
@@ -206,15 +210,22 @@ interface Options {
   orchestrator: OrchestratorEngine;
   island?: IslandBridge;
   publish: Publish;
+  traceFlushIntervalMs?: number;
+  /** 跨引擎统一的会话标题自动总结服务（缺省时自建降级实例） */
+  titles?: SessionTitleService;
   assertSessionIdle(sessionId: string): void;
 }
 
 export class WorkflowPipelineEngine {
   private readonly options: Options;
   private readonly active = new Map<string, Execution>();
+  private readonly titles: SessionTitleService;
   private closed = false;
 
-  constructor(options: Options) { this.options = options; }
+  constructor(options: Options) {
+    this.options = options;
+    this.titles = options.titles ?? new SessionTitleService({ store: options.store, publish: options.publish });
+  }
 
   private get store() { return this.options.store; }
   private get orchestrator() { return this.options.orchestrator; }
@@ -321,6 +332,11 @@ export class WorkflowPipelineEngine {
     const execution = { run, context, controller, done: Promise.withResolvers<void>() };
     this.active.set(sessionId, execution);
     this.publish(run);
+    // 默认「新会话」且用户未改名时，基于本次编排需求异步总结会话标题（失败降级提炼）。
+    this.titles.schedule(sessionId, {
+      prompt: run.prompt,
+      fallbackLabel: run.mode === 'review_only' ? '工作区代码审测' : '协同编排任务',
+    });
     queueMicrotask(() => {
       void this.execute(execution).then(execution.done.resolve, execution.done.reject);
       void execution.done.promise.catch(() => {});
@@ -332,7 +348,28 @@ export class WorkflowPipelineEngine {
     this.options.publish('workflow_updated', { sessionId: run.sessionId, turnId: run.turnId, run });
   }
 
+  private flushPendingTraces(execution: Execution) {
+    if (execution.traceFlushTimer) {
+      clearTimeout(execution.traceFlushTimer);
+      execution.traceFlushTimer = undefined;
+    }
+    if (!execution.dirtyTraces) return;
+    execution.dirtyTraces = false;
+    execution.lastTraceFlushAt = performance.now();
+    execution.run = this.store.updateWorkflowRun(execution.run.id, { stages: execution.run.stages });
+    this.publish(execution.run);
+  }
+
   private update(execution: Execution, patch: WorkflowRunPatch) {
+    if (execution.traceFlushTimer) {
+      clearTimeout(execution.traceFlushTimer);
+      execution.traceFlushTimer = undefined;
+    }
+    if (execution.dirtyTraces) {
+      if (patch.stages === undefined) patch = { stages: execution.run.stages, ...patch };
+      execution.dirtyTraces = false;
+      execution.lastTraceFlushAt = performance.now();
+    }
     const previous = execution.run.status;
     execution.run = this.store.updateWorkflowRun(execution.run.id, patch);
     const { id, status, workspaceId } = execution.run;
@@ -383,6 +420,7 @@ export class WorkflowPipelineEngine {
   async close() {
     this.closed = true;
     await Promise.allSettled([...this.active.values()].map(execution => this.stop(execution)));
+    await this.titles.waitIdle();
   }
 
   private stop(execution: Execution) {
@@ -412,7 +450,27 @@ export class WorkflowPipelineEngine {
     const index = traces.findIndex(entry => entry.id === trace.id);
     if (index === -1) traces.push(trace);
     else traces[index] = trace;
-    this.updateStage(execution, stage.id, { traces: traces.slice(-40), ...(output !== undefined && { output: output.slice(-16_000) }) });
+    const nextStage: WorkflowStageRecord = {
+      ...stage,
+      traces: traces.slice(-40),
+      ...(output !== undefined && { output: output.slice(-16_000) }),
+    };
+    execution.run = {
+      ...execution.run,
+      stages: execution.run.stages.map(item => item.id === stage.id ? nextStage : item),
+    };
+    execution.dirtyTraces = true;
+    const interval = this.options.traceFlushIntervalMs ?? 600;
+    const elapsed = performance.now() - (execution.lastTraceFlushAt ?? -Infinity);
+    // 新工具开始执行或阶段首次产生输出属于关键状态跃迁，立即推送避免在节流窗口内被后续完成态覆盖。
+    const urgent = (index === -1 && trace.lane === 'tool' && trace.status === 'running')
+      || (!stage.output && Boolean(output));
+    if (interval <= 0 || urgent || elapsed >= interval) {
+      this.flushPendingTraces(execution);
+    } else if (!execution.traceFlushTimer) {
+      execution.traceFlushTimer = setTimeout(() => this.flushPendingTraces(execution), Math.max(1, interval - elapsed));
+      execution.traceFlushTimer.unref();
+    }
   }
 
   private async stage(execution: Execution, phase: WorkflowStageRecord['phase'], role: OrchestrationRoleId,
@@ -664,6 +722,9 @@ export class WorkflowPipelineEngine {
       this.update(execution, { status, currentPhase: status, haltReason, errorMessage, finalReportMd: report, loopTriggered: false,
         activeEdgeIds: status === 'completed' ? edgeIds(run, 'normal', [roleNodeId(run, 'reviewer')], [controlNodeId(run, 'delivery')]) : [] });
     } finally {
+      clearTimeout(execution.traceFlushTimer);
+      execution.traceFlushTimer = undefined;
+      execution.dirtyTraces = false;
       this.options.island?.clearWorkflowGate(execution.run.id);
       this.active.delete(sessionId);
     }

@@ -406,14 +406,14 @@ export interface DiscoverModelsResult {
   models: DiscoveredModelItem[];
 }
 
-/** 上下文窗口解析来源（优先级：user > builtin > provider > discovered > fallback） */
-export type ContextWindowSource = "user" | "builtin" | "provider" | "discovered" | "fallback";
+/** 上下文窗口解析来源（优先级：user > discovered > provider > builtin > fallback） */
+export type ContextWindowSource = "user" | "discovered" | "provider" | "builtin" | "fallback";
 
 /** 上下文窗口解析结果（含可读来源与内置/发现冲突信息） */
 export interface ContextWindowResolution {
   tokens: number;
   source: ContextWindowSource;
-  /** 中文可读来源，直接用于 tooltip，如「内置规则：Magpie 路由组默认 1M」 */
+  /** 中文可读来源，直接用于 tooltip，如「接口发现（/v1/models）」或「内置规则」 */
   detail: string;
   /** 仅当内置规则与发现值不一致时出现 */
   conflict?: {

@@ -9,6 +9,7 @@ import { externalCapabilities, object, string, turnPrompt } from './types.ts';
 import type { HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
 
 type CodexProcessFactory = (executable: string) => ChildProcessWithoutNullStreams;
+const turnTimeoutMs = 25 * 60_000;
 type Item = Record<string, unknown>;
 type ActiveTurn = {
   callbacks: HarnessTurnCallbacks;
@@ -122,6 +123,11 @@ class CodexConnection {
     this.turns.set(threadId, turn);
     let interrupt: Promise<unknown> | undefined;
     let interruptDeadline: NodeJS.Timeout | undefined;
+    const turnDeadline = setTimeout(() => {
+      void this.close();
+      completed.reject(new ApiError(50001, 'Codex 轮次等待响应超时，已自动中止'));
+    }, turnTimeoutMs);
+    turnDeadline.unref();
     const abort = () => {
       turn.approvalSignal.abort();
       if (!interrupt && turn.remoteId) {
@@ -131,7 +137,8 @@ class CodexConnection {
       interruptDeadline ??= setTimeout(() => {
         void this.close();
         completed.reject(signal.reason);
-      }, 3500);
+      }, turn.remoteId ? 3500 : 1500);
+      interruptDeadline.unref();
     };
     signal.addEventListener('abort', abort, { once: true });
     try {
@@ -151,6 +158,7 @@ class CodexConnection {
       if (!turn.remoteId || signal.aborted && !interrupt) await this.close();
       throw error;
     } finally {
+      clearTimeout(turnDeadline);
       clearTimeout(interruptDeadline);
       signal.removeEventListener('abort', abort);
       turn.approvalSignal.abort();

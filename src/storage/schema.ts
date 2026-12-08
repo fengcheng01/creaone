@@ -147,7 +147,7 @@ function addMissingColumns(db: DatabaseSync, table: string, definitions: Record<
 }
 
 export function migrate(db: DatabaseSync): void {
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
   try {
     db.exec(schema);
     const now = new Date().toISOString();

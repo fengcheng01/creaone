@@ -3,8 +3,8 @@
  * 支持工作空间切换/创建/删除、FTS5 全文检索、按空间分组折叠 + 组内新建 + 一键切换按时间、底部插件状态卡
  */
 
-import React, { useMemo, useState } from "react";
-import { isPluginError, resolveSceneMeta, type WorkspaceKind } from "../types/contract";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { isPluginError, resolveSceneMeta, type Session, type WorkspaceKind } from "../types/contract";
 import { useWorkbench } from "../stores/workbench";
 import { formatVersionTag, shouldShowUpdateBanner } from "../utils/browserUpdate";
 
@@ -20,6 +20,169 @@ function formatRelativeTime(isoString: string): string {
   if (days < 7) return `${days} 天前`;
   return new Date(ts).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
 }
+
+interface SessionRowProps {
+  session: Session;
+  isActive: boolean;
+  sceneShortLabel: string;
+  showWorkspaceName?: boolean;
+  onSelect: (sessionId: string) => void;
+  onRename: (sessionId: string, title: string) => Promise<Session | null>;
+  onDelete: (sessionId: string) => void;
+}
+
+/** 复用会话列表行组件：支持悬停重命名按钮与双击标题内联编辑 */
+const SessionRow: React.FC<SessionRowProps> = ({
+  session,
+  isActive,
+  sceneShortLabel,
+  showWorkspaceName = false,
+  onSelect,
+  onRename,
+  onDelete
+}) => {
+  const [editing, setEditing] = useState(false);
+  const [draftTitle, setDraftTitle] = useState(session.title);
+  const [saving, setSaving] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+  // 防止 Enter/Esc 处理后紧接触发 onBlur 二次提交
+  const finishGuardRef = useRef(false);
+
+  useEffect(() => {
+    if (editing) {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  }, [editing]);
+
+  const startEditing = () => {
+    finishGuardRef.current = false;
+    setDraftTitle(session.title);
+    setEditing(true);
+  };
+
+  const cancelEditing = () => {
+    finishGuardRef.current = true;
+    setEditing(false);
+    setDraftTitle(session.title);
+  };
+
+  const commitEditing = async () => {
+    if (finishGuardRef.current || saving) return;
+    const trimmed = draftTitle.trim();
+    if (!trimmed || trimmed === session.title) {
+      finishGuardRef.current = true;
+      setEditing(false);
+      setDraftTitle(session.title);
+      return;
+    }
+    finishGuardRef.current = true;
+    setSaving(true);
+    try {
+      await onRename(session.id, trimmed);
+    } finally {
+      setSaving(false);
+      setEditing(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <div className="session-item-wrap editing">
+        <div className={`session-item editing ${isActive ? "active" : ""}`}>
+          <input
+            ref={inputRef}
+            type="text"
+            className="session-title-input"
+            value={draftTitle}
+            maxLength={80}
+            disabled={saving}
+            aria-label="编辑会话标题"
+            placeholder="输入会话标题（Enter 保存，Esc 取消）"
+            onChange={(e) => setDraftTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void commitEditing();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                cancelEditing();
+              }
+            }}
+            onBlur={() => {
+              void commitEditing();
+            }}
+          />
+          <div className="session-meta">
+            <span className="scene-chip">{sceneShortLabel}</span>
+            <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+              Enter 保存 · Esc 取消
+            </span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="session-item-wrap">
+      <button
+        type="button"
+        className={`session-item ${isActive ? "active" : ""}`}
+        onClick={() => onSelect(session.id)}
+      >
+        <div
+          className="session-title"
+          title={`${session.title}（双击可重命名）`}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            startEditing();
+          }}
+        >
+          {session.title}
+        </div>
+        <div className="session-meta">
+          <span className="scene-chip">{sceneShortLabel}</span>
+          {showWorkspaceName && (
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {session.workspaceName}
+            </span>
+          )}
+          <span style={{ marginLeft: "auto", flexShrink: 0 }}>
+            {formatRelativeTime(session.updatedAt)}
+          </span>
+        </div>
+      </button>
+      <div className="session-item-actions">
+        <button
+          type="button"
+          className="tiny-edit-btn"
+          title="重命名会话"
+          aria-label="重命名会话"
+          onClick={(e) => {
+            e.stopPropagation();
+            startEditing();
+          }}
+        >
+          ✎
+        </button>
+        <button
+          type="button"
+          className="tiny-del-btn"
+          title="删除会话"
+          aria-label="删除会话"
+          onClick={(e) => {
+            e.stopPropagation();
+            onDelete(session.id);
+          }}
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+  );
+};
 
 export const Sidebar: React.FC = () => {
   const {
@@ -40,6 +203,7 @@ export const Sidebar: React.FC = () => {
     deleteWorkspace,
     selectSession,
     createSession,
+    renameSession,
     deleteSession,
     openSettings,
     pushToast,
@@ -269,32 +433,16 @@ export const Sidebar: React.FC = () => {
             ) : sessionGroupMode === "time" ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 {sessions.map((s) => (
-                  <div key={s.id} className="session-item-wrap">
-                    <button
-                      type="button"
-                      className={`session-item ${activeSession?.id === s.id ? "active" : ""}`}
-                      onClick={() => void selectSession(s.id)}
-                    >
-                      <div className="session-title">{s.title}</div>
-                      <div className="session-meta">
-                        <span className="scene-chip">{resolveSceneMeta(s.scene, scenes).shortLabel}</span>
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {s.workspaceName}
-                        </span>
-                        <span style={{ marginLeft: "auto", flexShrink: 0 }}>
-                          {formatRelativeTime(s.updatedAt)}
-                        </span>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      className="tiny-del-btn"
-                      title="删除会话"
-                      onClick={() => void deleteSession(s.id)}
-                    >
-                      ✕
-                    </button>
-                  </div>
+                  <SessionRow
+                    key={s.id}
+                    session={s}
+                    isActive={activeSession?.id === s.id}
+                    sceneShortLabel={resolveSceneMeta(s.scene, scenes).shortLabel}
+                    showWorkspaceName
+                    onSelect={(id) => void selectSession(id)}
+                    onRename={renameSession}
+                    onDelete={(id) => void deleteSession(id)}
+                  />
                 ))}
               </div>
             ) : (
@@ -329,31 +477,15 @@ export const Sidebar: React.FC = () => {
 
                       <div className="session-group-list">
                         {grp.items.map((s) => (
-                          <div key={s.id} className="session-item-wrap">
-                            <button
-                              type="button"
-                              className={`session-item ${activeSession?.id === s.id ? "active" : ""}`}
-                              onClick={() => void selectSession(s.id)}
-                            >
-                              <div className="session-title">{s.title}</div>
-                              <div className="session-meta">
-                                <span className="scene-chip">
-                                  {resolveSceneMeta(s.scene, scenes).shortLabel}
-                                </span>
-                                <span style={{ marginLeft: "auto" }}>
-                                  {formatRelativeTime(s.updatedAt)}
-                                </span>
-                              </div>
-                            </button>
-                            <button
-                              type="button"
-                              className="tiny-del-btn"
-                              title="删除会话"
-                              onClick={() => void deleteSession(s.id)}
-                            >
-                              ✕
-                            </button>
-                          </div>
+                          <SessionRow
+                            key={s.id}
+                            session={s}
+                            isActive={activeSession?.id === s.id}
+                            sceneShortLabel={resolveSceneMeta(s.scene, scenes).shortLabel}
+                            onSelect={(id) => void selectSession(id)}
+                            onRename={renameSession}
+                            onDelete={(id) => void deleteSession(id)}
+                          />
                         ))}
                       </div>
                     </div>

@@ -9,12 +9,14 @@ import { dataHome } from '../platform/paths.ts';
 import {
   agentConfigPatchSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
   checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, emptyBodySchema, mergeTaskSchema,
-  revertCheckpointSchema, saveWorkspaceProjectActionsSchema,
+  revertCheckpointSchema, saveWorkspaceProjectActionsSchema, setModelContextWindowSchema,
   maxAttachmentFileBytes, NATIVE_HARNESS, orchestrationPreflightSchema, orchestrationProfilePatchSchema, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
   updateCheckSchema, updateHarnessConfigSchema, updatePatchSchema, updateWorkflowGraphSchema, VERSION,
   workflowApproveSchema, workflowStartSchema, zipBytesLimit,
 } from '../shared/contract.ts';
-import type { CreateAcpHarnessInput, DeleteAcpHarnessResult, HostBridge, Publish, RuntimeConfig } from '../shared/contract.ts';
+import type {
+  CreateAcpHarnessInput, DeleteAcpHarnessResult, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig, SessionStats,
+} from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { publicAgentTask, Store } from '../storage/db.ts';
 import type { StoredAcpHarness } from '../storage/db.ts';
@@ -45,6 +47,7 @@ import { Models, publicProvider } from './models.ts';
 import { OrchestratorEngine, summarizeToolAction } from './orchestrator.ts';
 import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
+import { SessionTitleService } from './session-title.ts';
 import { checkUpdate } from './updater.ts';
 import { ORCHESTRATION_PRESETS, WorkflowPipelineEngine } from './workflow-pipeline.ts';
 
@@ -196,6 +199,8 @@ export async function startRuntime({
   const shutdown = new AbortController();
   const deletingWorkspaces = new Set<string>();
   const deletingSessions = new Set<string>();
+  // 跨引擎统一的会话标题自动总结服务（内置引擎 / 外部引擎 / 编排流水线共用，关闭前统一等待）。
+  const titles = new SessionTitleService({ store, models, publish: publishTurn, signal: shutdown.signal });
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
     store, registry, checkpoints, gate, publish: streams.publish, home, island,
     isMasterActive: context => agent.isMasterActive(context) ||
@@ -206,10 +211,10 @@ export async function startRuntime({
   });
   const orchestratorMcp = new OrchestratorMcpServer(orchestrator, context => agent.isMasterActive(context));
   const agent: SessionRouter = new SessionRouter({
-    store, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments,
+    store, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
   });
   const pipeline = new WorkflowPipelineEngine({
-    store, registry, orchestrator, publish: streams.publish, island,
+    store, registry, orchestrator, publish: streams.publish, island, titles,
     assertSessionIdle(id) {
       assertSessionAvailable(id);
       if (agent.isActive(id) || orchestrator.hasActiveTasks(id)) throw new ApiError(40301, '该会话已有进行中的轮次或协同任务');
@@ -234,6 +239,32 @@ export async function startRuntime({
       // 附件清理失败时仍完成会话删除。
     }
     await browser.closeSession(id);
+  }
+
+  /** 上下文窗口手动覆盖更新后，重算匹配会话的遥测统计并实时推送 turn_metrics */
+  function syncContextWindowSessions(item: ModelContextWindowItem) {
+    let provider;
+    try {
+      provider = store.provider(item.providerId);
+    } catch {
+      return;
+    }
+    for (const session of store.sessions()) {
+      if ((session.activeHarness ?? NATIVE_HARNESS) !== NATIVE_HARNESS) continue;
+      if (agent.isActive(session.id) || pipeline.hasActiveRun(session.id)) continue;
+      const providerId = store.sessionProvider(session.id);
+      if (providerId ? providerId !== provider.id : !provider.isDefault) continue;
+      const modelId = session.activeModel || provider.models[0] || '';
+      if (!modelId || (item.modelId !== '*' && modelId !== item.modelId)) continue;
+      const resolution = models.resolveContextWindow({ id: modelId, provider });
+      const stats: SessionStats = { ...session.stats, contextWindow: resolution.tokens, contextWindowSource: resolution.source };
+      store.updateSessionStats(session.id, stats);
+      const turnId = agent.activeTurnId(session.id) ?? pipeline.activeTurnId(session.id) ??
+        store.get<{ turnId: string }>("SELECT json_extract(payload_json,'$.turnId') AS turnId FROM events WHERE session_id=? " +
+          "AND json_valid(payload_json) AND typeof(json_extract(payload_json,'$.turnId'))='text' ORDER BY seq DESC LIMIT 1",
+        session.id)?.turnId ?? '';
+      streams.publish('turn_metrics', { sessionId: session.id, turnId, stats });
+    }
   }
 
   async function route(req: IncomingMessage, res: ServerResponse) {
@@ -396,7 +427,17 @@ export async function startRuntime({
         if (deletingWorkspaces.has(input.workspaceId)) throw new ApiError(40301, '该工作空间正在删除');
         return send(res, store.createSession(input));
       }
-      if (count === 2 && method === 'PATCH' && id) return send(res, store.updateSession(id, await readBody(req, schemas.sessionUpdate)));
+      if (count === 2 && method === 'PATCH' && id) {
+        const input = await readBody(req, schemas.sessionUpdate);
+        const updated = store.updateSession(id, input);
+        if (input.title !== undefined) {
+          // 手动改名（title_auto 已置 0）写入时间线并广播，异步自动总结此后不得覆盖。
+          const event = { sessionId: id, title: updated.title };
+          store.append(id, 'system', 'session_title_updated', event);
+          streams.publish('session_title_updated', event);
+        }
+        return send(res, updated);
+      }
       if (count === 2 && method === 'DELETE' && id) {
         const { workspaceId } = store.session(id);
         if (deletingWorkspaces.has(workspaceId) || deletingSessions.has(id) || (agent.isActive(id) && !pipeline.hasActiveRun(id))) {
@@ -577,6 +618,15 @@ export async function startRuntime({
       if (count === 1 && method === 'POST') return send(res, publicProvider(store.saveProvider(await readBody(req, schemas.provider), host)));
       if (count === 2 && id === 'discover' && method === 'POST') {
         return send(res, await models.discover(await readBody(req, schemas.modelDiscover), shutdown.signal));
+      }
+      if (count === 2 && id === 'context-windows' && method === 'GET') {
+        return send(res, models.listContextWindows());
+      }
+      if (count === 2 && id === 'context-windows' && method === 'PUT') {
+        const { providerId, modelId, tokens } = await readBody(req, setModelContextWindowSchema);
+        const item = models.setContextWindowOverride(providerId, modelId, tokens);
+        syncContextWindowSessions(item);
+        return send(res, item);
       }
       if (count === 2 && id && method === 'DELETE') {
         store.deleteProvider(id);

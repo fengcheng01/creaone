@@ -18,7 +18,7 @@ test('模型窗口优先使用发现值，缺失时按模型系列估算', () =>
     resolveContextWindow('claude-test', 180000), resolveContextWindow('claude-test', NaN),
     resolveContextWindow('mimo-test'), resolveContextWindow('glm-5-test'), resolveContextWindow('auto/test'),
     resolveContextWindow('group/test'), resolveContextWindow('deepseek-test'), resolveContextWindow('gpt-4o-test'),
-  ], [180000, 200000, 256000, 256000, 256000, 1000000, 128000, 128000]);
+  ], [180000, 200000, 256000, 256000, 256000, 128000, 128000, 128000]);
 });
 
 test('厂商缓存字段兼容且输出用量缺失时按字符估算', async () => {

@@ -211,7 +211,10 @@ if (!app.requestSingleInstanceLock()) {
       try {
         globalShortcut.unregisterAll();
         tray?.destroy();
-        try { await runtime?.close(); } finally { await browser?.close(); }
+        const waitWithTimeout = (work?: Promise<void>) => work
+          ? Promise.race([work, new Promise<void>(resolve => setTimeout(resolve, 8_000).unref())])
+          : Promise.resolve();
+        try { await waitWithTimeout(runtime?.close()); } finally { await waitWithTimeout(browser?.close()); }
       } finally {
         stopped = true;
         app.quit();

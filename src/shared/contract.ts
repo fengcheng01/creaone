@@ -4,6 +4,8 @@ export const VERSION = '1.0.0';
 export const DEFAULT_TITLE = '新会话';
 export const PERSONAL_WORKSPACE_ID = 'personal';
 export const DEFAULT_CONTEXT_WINDOW = 128000;
+/** 允许设置的模型上下文窗口上限（正安全整数约束） */
+export const MAX_CONTEXT_WINDOW_TOKENS = 10_000_000;
 
 const label = z.string().trim().min(1).max(256);
 const content = z.string().min(1).max(1_000_000);
@@ -549,10 +551,16 @@ export interface DraftAttachment extends AttachmentMeta {
   error?: string;
 }
 
+/** 设置或清除单模型上下文窗口覆盖（tokens=0 清空恢复自动解析） */
+export const setModelContextWindowSchema = z.strictObject({
+  providerId: id, modelId: label, tokens: z.number().int().min(0).max(MAX_CONTEXT_WINDOW_TOKENS),
+});
+
 export const schemas = {
   workspace: z.object({ name: label, kind, rootPath: z.string().min(1).optional() }),
   session: z.object({ workspaceId: id, scene: scene.optional(), title: label.optional(), permissionMode: permissionModeSchema.optional() }),
-  sessionUpdate: z.object({ scene: scene.optional(), title: label.optional(), permissionMode: permissionModeSchema.optional() }),
+  sessionUpdate: z.object({ scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(), permissionMode: permissionModeSchema.optional() })
+    .refine(input => input.scene !== undefined || input.title !== undefined || input.permissionMode !== undefined, '至少提供一个待更新字段'),
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
   message: z.object({
     content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
@@ -684,6 +692,8 @@ export interface SessionStats {
   totalTokens: number;
   lastContextTokens: number;
   contextWindow: number;
+  /** 当前上下文窗口数据来源（用户手动覆盖 / 接口发现 / 供应商默认 / 内置规则 / 默认估算） */
+  contextWindowSource?: ContextWindowSource;
   // 用量缺失或仍在生成时，按每四个输出字符估算。
   tokensPerSec: number;
   cacheHitRate: number;
@@ -730,6 +740,48 @@ export interface ModelDiscoverItem {
   ownedBy?: string;
   isRoutingGroup?: boolean;
   contextWindow?: number;
+}
+
+/** 模型上下文窗口解析来源（优先级：user > discovered > provider > builtin > fallback） */
+export type ContextWindowSource = 'user' | 'discovered' | 'provider' | 'builtin' | 'fallback';
+
+/** 上下文窗口解析结果（含中文可读来源说明；conflict 仅保留契约位） */
+export interface ContextWindowResolution {
+  tokens: number;
+  source: ContextWindowSource;
+  /** 中文可读来源，直接用于 tooltip：用户手动覆盖 / 接口发现（/v1/models）/ 供应商默认配置 / 内置规则：… / 默认估算（未知模型 128K） */
+  detail: string;
+  /** 仅当内置规则与发现值不一致时出现（新优先级下发现值已优先，通常不出现） */
+  conflict?: { tokens: number; source: Exclude<ContextWindowSource, 'user' | 'builtin'> };
+}
+
+/** 上下文窗口解析输入（用户覆盖 > 接口发现 > 供应商默认 > 内置规则 > 默认估算） */
+export interface ResolveContextWindowInput {
+  modelId: string;
+  /** 单模型用户手动覆盖（最高优先级） */
+  userOverride?: number;
+  /** 供应商默认覆盖（providerId::*） */
+  providerDefault?: number;
+  /** /v1/models 接口发现上报值 */
+  discovered?: number;
+}
+
+/** 单个模型上下文窗口解析条目（GET / PUT /api/v1/models/context-windows） */
+export interface ModelContextWindowItem extends ContextWindowResolution {
+  providerId: string;
+  modelId: string;
+}
+
+/** 获取模型上下文窗口列表响应 */
+export interface ListModelContextWindowsResult {
+  items: ModelContextWindowItem[];
+}
+
+/** 设置或清除模型上下文窗口覆盖请求体（tokens = 0 表示清除覆盖恢复自动） */
+export interface SetModelContextWindowInput {
+  providerId: string;
+  modelId: string;
+  tokens: number;
 }
 
 export interface Plugin {

@@ -73,6 +73,9 @@ interface Options {
   island?: IslandBridge;
   publish: Publish;
   home: string;
+  workerTimeoutMs?: number;
+  workerIdleTimeoutMs?: number;
+  workerAbortGraceMs?: number;
   isMasterActive(context: OrchestratorContext): boolean;
   onTaskRunning?(task: AgentTaskRecord): void;
   onTaskTrace?(task: AgentTaskRecord, trace: WorkflowTraceEntry, output?: string): void;
@@ -324,6 +327,31 @@ export class OrchestratorEngine {
       traceFinished = true;
       trace?.finish(status);
     };
+    const workerTimeoutMs = this.options.workerTimeoutMs ?? 20 * 60_000;
+    const workerIdleTimeoutMs = this.options.workerIdleTimeoutMs ?? 6 * 60_000;
+    const workerAbortGraceMs = this.options.workerAbortGraceMs ?? 8_000;
+    let timeoutReason: string | undefined;
+    let pendingApprovals = 0;
+    let idleTimer: NodeJS.Timeout | undefined;
+    let hardTimer: NodeJS.Timeout | undefined;
+    const clearWatchdogs = () => {
+      clearTimeout(idleTimer);
+      clearTimeout(hardTimer);
+      idleTimer = undefined;
+      hardTimer = undefined;
+    };
+    const triggerTimeout = (reason: string) => {
+      if (timeoutReason || signal.aborted) return;
+      timeoutReason = reason;
+      work.controller.abort(new ApiError(50001, reason));
+    };
+    const touchActivity = () => {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+      if (pendingApprovals > 0 || signal.aborted || workerIdleTimeoutMs <= 0) return;
+      idleTimer = setTimeout(() => triggerTimeout('Worker 长时间无输出或工具进展，已自动中止以防卡死'), workerIdleTimeoutMs);
+      idleTimer.unref();
+    };
     try {
       const preset = workerHarness.startsWith('acp-') ? this.store.customAcpHarnesses()[workerHarness]?.presetId : undefined;
       island?.upsertTask(id, workerHarness, role, work.cwd, preset);
@@ -346,15 +374,24 @@ export class OrchestratorEngine {
       trace?.finishInput('ok', isolated ? '已挂载隔离工作树' : '已准备工作目录');
       const callbacks: HarnessTurnCallbacks = {
         bind: () => {},
-        approve: (tool, toolSignal) => {
+        approve: async (tool, toolSignal) => {
           if (!signal.aborted && !toolSignal?.aborted && !tools.has(tool.callId)) {
             recordToolAction(tool.callId, tool.toolName, tool.toolName === 'run_shell' ? { command: tool.commandOrPath }
               : { path: tool.blockedPath || tool.writePaths?.[0] || tool.commandOrPath });
           }
-          return this.approve(work, cwd, tool, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal);
+          pendingApprovals++;
+          clearTimeout(idleTimer);
+          idleTimer = undefined;
+          try {
+            return await this.approve(work, cwd, tool, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal);
+          } finally {
+            pendingApprovals = Math.max(0, pendingApprovals - 1);
+            touchActivity();
+          }
         },
         emit: (type, data) => {
           if (signal.aborted) return;
+          touchActivity();
           if (type === 'text_delta' && 'delta' in data) {
             text = (text + data.delta).slice(-24_000);
             progress = (progress + data.delta).slice(-500);
@@ -375,7 +412,12 @@ export class OrchestratorEngine {
           }
         },
       };
-      await work.adapter.run({
+      if (workerTimeoutMs > 0) {
+        hardTimer = setTimeout(() => triggerTimeout('Worker 执行超时，已自动中止'), workerTimeoutMs);
+        hardTimer.unref();
+      }
+      touchActivity();
+      const adapterRun = Promise.resolve().then(() => work.adapter.run({
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
         worker: { taskId: id, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath) },
@@ -385,7 +427,33 @@ export class OrchestratorEngine {
             ? '全程只读。严格遵守工具安全规则：1) 优先直接使用 read_file 阅读文件；2) 如需运行终端检索命令，每次只能执行单条简单工作区内只读命令（如 rg、git ls-files、git status、Get-ChildItem，最多配合单层 | Select-Object/head），严禁在同一条命令中使用 ;、&&、||、>、<、$() 或反引号拼接多条命令，否则会被安全策略拦截并中止本轮；3) 如个别工具被拒，请改用允许的只读工具继续完成分析并务必输出完整回复。'
             : '严格使用相对路径操作分配工作目录内的文件，禁止直接按主仓库绝对路径读取或修改。' +
               '执行终端命令时仅运行单条简单命令（如 npm test 或 git status），禁止在同一条命令中使用 ;、&&、|| 拼接多条命令。'),
-      }, callbacks);
+      }, callbacks));
+      adapterRun.catch(() => {});
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let graceTimer: NodeJS.Timeout | undefined;
+          const finish = (error?: unknown) => {
+            clearTimeout(graceTimer);
+            signal.removeEventListener('abort', onAbort);
+            if (error !== undefined) reject(error);
+            else resolve();
+          };
+          const onAbort = () => {
+            const abortError = timeoutReason ? new ApiError(50001, timeoutReason) : signal.reason;
+            if (workerAbortGraceMs <= 0) {
+              finish(abortError);
+              return;
+            }
+            graceTimer = setTimeout(() => finish(abortError), workerAbortGraceMs);
+            graceTimer.unref();
+          };
+          if (signal.aborted) onAbort();
+          else signal.addEventListener('abort', onAbort, { once: true });
+          adapterRun.then(() => finish(), error => finish(error));
+        });
+      } finally {
+        clearWatchdogs();
+      }
       signal.throwIfAborted();
       finishTrace('ok');
       const files = isolated ? await this.worktrees.diffWorktree(isolated.worktreePath, isolated.baseTree) : repo && before
@@ -397,12 +465,14 @@ export class OrchestratorEngine {
       this.complete(work, { status: 'completed', summary: text.trim() || null, errorMessage: null, files,
         ...(!files.length && clearedWorktree) });
     } catch (error) {
+      clearWatchdogs();
       finishTrace('error');
       let cleanupError: unknown;
       try { await this.remove(work.task, work.repo); } catch (failure) { cleanupError = failure; }
-      this.complete(work, { status: signal.aborted ? 'cancelled' : 'failed', summary: text.trim() || null,
-        errorMessage: cleanupError ? apiError(cleanupError).message : signal.aborted ? null : apiError(error).message, files: [],
-        ...(!cleanupError && clearedWorktree) });
+      const timedOut = Boolean(timeoutReason);
+      this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed', summary: text.trim() || null,
+        errorMessage: cleanupError ? apiError(cleanupError).message : timedOut ? timeoutReason! : signal.aborted ? null : apiError(error).message,
+        files: [], ...(!cleanupError && clearedWorktree) });
     }
   }
 

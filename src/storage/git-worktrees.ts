@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileInfo, hostPathProtection, within, workspacePath } from '../platform/paths.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -221,10 +222,10 @@ export class GitWorktrees {
       await git(cwd, [...gitDir, 'worktree', 'remove', '--force', '--force', '--', path], { allowFailure: true });
     }
     const prune = common && existsSync(path);
-    rmSync(this.pathInPool(path), { recursive: true, force: true, maxRetries: 3 });
+    await rm(this.pathInPool(path), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     if (cwd) {
       if (prune) await git(cwd, [...gitDir, 'worktree', 'prune', '--expire', 'now'], { allowFailure: true });
-      await git(cwd, [...gitDir, 'update-ref', '-d', this.readyRef(path)]);
+      await git(cwd, [...gitDir, 'update-ref', '-d', this.readyRef(path)], { allowFailure: true });
       await git(cwd, [...gitDir, 'branch', '-D', '--', branch], { allowFailure: true });
     }
     try { rmdirSync(dirname(path)); } catch { /* 同会话可能还有其他工作树。 */ }

@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -44,7 +45,10 @@ function permissionSettings(options: RunnerOptions, cli = false) {
     rmSync(directory, { recursive: true, force: true });
     throw error;
   }
-  return { path, mcp: join(directory, 'mcp.json'), close: () => rmSync(directory, { recursive: true, force: true }) };
+  return {
+    path, mcp: join(directory, 'mcp.json'),
+    close: () => rm(directory, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 }).catch(() => {}),
+  };
 }
 
 export function buildClaudeSdkOptions(
@@ -93,7 +97,7 @@ async function* runSdk(executable: string, options: RunnerOptions) {
     options.signal.removeEventListener('abort', abort);
     session?.close();
     await Promise.allSettled([...children].map(stopCli));
-    settings.close();
+    await settings.close();
   }
 }
 
@@ -156,7 +160,7 @@ async function* runCli(executable: string, options: RunnerOptions) {
   } finally {
     options.signal.removeEventListener('abort', abort);
     if (child) await (stopped ?? stopCli(child));
-    settings.close();
+    await settings.close();
   }
 }
 

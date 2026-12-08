@@ -19,13 +19,12 @@ export const DISCOVERED_CTX_V2_STORAGE_KEY = "creaone.discoveredContextWindows.v
 /** v2 发现缓存有效期（30 天） */
 export const DISCOVERED_CTX_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-/** 内置模型上下文窗口规格表（仅收录明确验证规则） */
+/** 内置模型上下文窗口规格表（仅收录明确固定规格型号，不强行覆盖 group/* 路由组） */
 export const BUILTIN_CONTEXT_RULES: ReadonlyArray<{
   pattern: RegExp;
   tokens: number;
   label: string;
 }> = [
-  { pattern: /^group\//u, tokens: 1_000_000, label: "Magpie 路由组默认 1M" },
   { pattern: /^(mimo-|glm-5|auto\/)/u, tokens: 256_000, label: "MiMo / GLM-5 / auto 路由 256K" },
   { pattern: /^claude-/u, tokens: 200_000, label: "Claude 系列 200K" }
 ];
@@ -34,9 +33,9 @@ export interface ResolveContextWindowInput {
   modelId: string;
   /** 单模型用户手动覆盖（最高优先级） */
   userOverride?: number;
-  /** 供应商默认（仅对未命中内置规则的模型生效） */
+  /** 供应商默认（对未命中用户覆盖与接口发现的模型生效） */
   providerDefault?: number;
-  /** /v1/models 接口发现上报值 */
+  /** /v1/models 接口发现上报值（优先于内置规则） */
   discovered?: number;
 }
 
@@ -58,8 +57,8 @@ function normalizePositiveTokens(value: unknown): number | undefined {
 }
 
 /**
- * 统一解析模型上下文窗口（优先级：user > builtin > provider > discovered > fallback）
- * 内置规则不被 discovered 覆盖；若两者不一致则回填 conflict 供 UI 提示
+ * 统一解析模型上下文窗口（优先级：user > discovered > provider > builtin > fallback）
+ * 优先采信用户手动覆盖与接口真实上报（/v1/models），不再对 group/* 强制 1M
  */
 export function resolveContextWindow(input: ResolveContextWindowInput): ContextWindowResolution {
   const userOverride = normalizePositiveTokens(input.userOverride);
@@ -71,24 +70,13 @@ export function resolveContextWindow(input: ResolveContextWindowInput): ContextW
     };
   }
 
-  const normalized = (input.modelId ?? "").trim().toLowerCase();
   const discovered = normalizePositiveTokens(input.discovered);
-
-  if (normalized) {
-    for (const rule of BUILTIN_CONTEXT_RULES) {
-      if (rule.pattern.test(normalized)) {
-        const conflict =
-          discovered !== undefined && discovered !== rule.tokens
-            ? { tokens: discovered, source: "discovered" as const }
-            : undefined;
-        return {
-          tokens: rule.tokens,
-          source: "builtin",
-          detail: `内置规则：${rule.label}`,
-          ...(conflict ? { conflict } : {})
-        };
-      }
-    }
+  if (discovered !== undefined) {
+    return {
+      tokens: discovered,
+      source: "discovered",
+      detail: "接口发现（/v1/models）"
+    };
   }
 
   const providerDefault = normalizePositiveTokens(input.providerDefault);
@@ -100,18 +88,23 @@ export function resolveContextWindow(input: ResolveContextWindowInput): ContextW
     };
   }
 
-  if (discovered !== undefined) {
-    return {
-      tokens: discovered,
-      source: "discovered",
-      detail: "接口发现（/v1/models）"
-    };
+  const normalized = (input.modelId ?? "").trim().toLowerCase();
+  if (normalized) {
+    for (const rule of BUILTIN_CONTEXT_RULES) {
+      if (rule.pattern.test(normalized)) {
+        return {
+          tokens: rule.tokens,
+          source: "builtin",
+          detail: `内置规则：${rule.label}`
+        };
+      }
+    }
   }
 
   return {
     tokens: FALLBACK_CONTEXT_WINDOW,
     source: "fallback",
-    detail: "未知模型保守估算"
+    detail: "默认估算（未知模型 128K）"
   };
 }
 
@@ -145,13 +138,22 @@ export function formatContextWindowSourceLabel(source: ContextWindowSource): str
   }
 }
 
-/** 返回模型下拉列表徽标（user → "手动"，fallback → "默认"） */
+/** 返回模型下拉列表徽标（明确展示数据来源：手动 / 发现 / 供应商 / 内置 / 估算） */
 export function formatContextWindowBadge(
   source: ContextWindowSource
-): { text: string; tone: "user" | "fallback" } | null {
-  if (source === "user") return { text: "手动", tone: "user" };
-  if (source === "fallback") return { text: "默认", tone: "fallback" };
-  return null;
+): { text: string; tone: ContextWindowSource } {
+  switch (source) {
+    case "user":
+      return { text: "手动", tone: "user" };
+    case "discovered":
+      return { text: "发现", tone: "discovered" };
+    case "provider":
+      return { text: "默认", tone: "provider" };
+    case "builtin":
+      return { text: "内置", tone: "builtin" };
+    case "fallback":
+      return { text: "估算", tone: "fallback" };
+  }
 }
 
 /** 构造统一可读上下文窗口 tooltip 文案 */

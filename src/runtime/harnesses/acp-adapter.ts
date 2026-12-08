@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dataHome } from '../../platform/paths.ts';
@@ -497,7 +498,9 @@ export class AcpAdapter implements HarnessAdapter {
         if (rpc) await this.disconnect(rpc);
       } finally {
         if (isolatedGeminiDir) {
-          try { rmSync(isolatedGeminiDir, { recursive: true, force: true }); } catch { /* 临时配置目录清理失败不影响轮次结果。 */ }
+          await rm(isolatedGeminiDir, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 }).catch(() => {
+            /* 临时配置目录清理失败不影响轮次结果。 */
+          });
         }
       }
     }

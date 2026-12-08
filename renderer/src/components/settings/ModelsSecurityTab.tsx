@@ -873,8 +873,8 @@ export const ModelsSecurityTab: React.FC = () => {
       {/* 上下文窗口解析优先级说明 */}
       <div className="ctx-priority-banner">
         <strong>上下文窗口解析优先级：</strong>
-        手动覆盖 &gt; 内置规则（如 <code>group/*</code> 1M、<code>mimo-</code>/<code>glm-5</code>/<code>auto/*</code> 256K、<code>claude-*</code> 200K）
-        &gt; 供应商默认 &gt; 接口发现（<code>/v1/models</code>） &gt; 保守估算（128K）。留空或点击「恢复自动」可撤销手动覆盖。
+        手动覆盖 &gt; 接口发现（<code>/v1/models</code>） &gt; 供应商默认 &gt; 内置规则（<code>mimo-</code>/<code>glm-5</code>/<code>auto/*</code> 256K、<code>claude-*</code> 200K）
+        &gt; 默认估算（128K）。留空保存或点击「恢复自动」可撤销手动覆盖。
       </div>
 
       {modelFormOpen && (
@@ -1080,9 +1080,11 @@ export const ModelsSecurityTab: React.FC = () => {
                           className={`source-tag ${
                             resolution.source === "user"
                               ? "builtin"
-                              : resolution.source === "builtin"
-                                ? "team"
-                                : ""
+                              : resolution.source === "discovered"
+                                ? "local"
+                                : resolution.source === "builtin"
+                                  ? "team"
+                                  : ""
                           }`}
                         >
                           {formatContextWindowSourceLabel(resolution.source)}

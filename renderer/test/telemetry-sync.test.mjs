@@ -9,10 +9,13 @@ import { resolveContextWindow } from "../../src/runtime/models.ts";
 
 test("ISS-001: 前端 resolveModelContextWindow 与后端 resolveContextWindow 逐项严格一致", () => {
   const cases = [
-    ["group/workbudy", undefined, 1_000_000],
-    ["GROUP/trae", undefined, 1_000_000],
+    ["group/workbudy", undefined, 128_000],
+    ["GROUP/trae", undefined, 128_000],
+    ["group/workbudy", 256_000, 256_000],
+    ["group/workbudy", 1_000_000, 1_000_000],
     ["auto/glm-5.3", undefined, 256_000],
     ["mimo-v2.6-pro", undefined, 256_000],
+    ["mimo-v2.6-pro", 131_072, 131_072],
     ["glm-5.4", undefined, 256_000],
     ["claude-sonnet-4-5", undefined, 200_000],
     ["gemini-2.0-flash", undefined, 128_000],
@@ -21,7 +24,7 @@ test("ISS-001: 前端 resolveModelContextWindow 与后端 resolveContextWindow �
     ["moonshot-v1-32k", undefined, 128_000],
     ["deepseek-chat", undefined, 128_000],
     ["gemini-2.0-flash", 1_048_576, 1_048_576],
-    ["moonshot-v1-32k", 32_768, 32_768],
+    ["moonshot-v1-32k", 32_768, 32_768]
   ];
 
   for (const [modelId, explicitWindow, expected] of cases) {

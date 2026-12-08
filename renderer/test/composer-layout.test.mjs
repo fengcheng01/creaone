@@ -1,0 +1,65 @@
+/**
+ * 需求 2 回归防护：对话框底部 .composer-bar 非全屏/窄窗口防遮挡布局静态断言。
+ * 项目无 Playwright/Puppeteer，以 CSS 结构断言 + ChatStage 类名一致性保护该修复不被回退：
+ * - .composer-actions 禁止压缩（flex: 0 0 auto），任何窗口尺寸下不与左侧「协同编排」按钮重叠；
+ * - @container composer 880px 两行切换断点，临界宽度下工具区/操作区各占整行；
+ * - .composer-model-trigger 可控宽度 + 省略截断；workspace-layout 窄屏最小轨道适配 840px 最小窗口。
+ */
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const css = readFileSync(join(root, "src/styles/app.css"), "utf8");
+const chatStage = readFileSync(join(root, "src/components/ChatStage.tsx"), "utf8");
+
+/** 提取首个匹配选择器的声明体 */
+function ruleBody(selector) {
+  const index = css.indexOf(selector + " {");
+  assert.notEqual(index, -1, "缺少样式块：" + selector);
+  return css.slice(css.indexOf("{", index) + 1, css.indexOf("}", css.indexOf("{", index)));
+}
+
+/** 提取两个标记之间的片段（用于 @media / @container 块） */
+function between(startMarker, endMarker) {
+  const start = css.indexOf(startMarker);
+  assert.notEqual(start, -1, "缺少块：" + startMarker);
+  const end = css.indexOf(endMarker, start + startMarker.length);
+  assert.notEqual(end, -1, "缺少块：" + endMarker);
+  return css.slice(start, end);
+}
+
+test("composer-actions 不可压缩、工具区可换行，模型选择器可控宽度省略截断", () => {
+  const actions = ruleBody(".composer-actions");
+  assert.match(actions, /flex:\s*0 0 auto/u, "右侧操作区禁止被压缩到与左侧按钮重叠");
+  assert.match(actions, /margin-left:\s*auto/u);
+  const tools = ruleBody(".composer-tools");
+  assert.match(tools, /flex-wrap:\s*wrap/u);
+  assert.match(ruleBody(".composer-bar"), /flex-wrap:\s*wrap/u);
+  const trigger = ruleBody(".composer-model-trigger");
+  assert.match(trigger, /max-width:\s*clamp\(/u, "长模型名（mimo-v2.6... 256K）需可控宽度");
+  assert.match(trigger, /overflow:\s*hidden/u);
+  assert.match(trigger, /min-width:\s*0/u);
+});
+
+test("@container composer 880px 临界断点切换规范两行布局，820px 旧断点不再复现", () => {
+  const container = between("@container composer (max-width: 880px)", "@container composer (max-width: 420px)");
+  assert.match(container, /\.composer-tools\s*\{[^}]*flex:\s*1 0 100%/su, "两行态工具区占满第一行");
+  assert.match(container, /\.composer-actions\s*\{[^}]*flex:\s*1 0 100%/su, "两行态操作区占满第二行");
+  assert.ok(!/@container composer \(max-width: 820px\)/u.test(css), "两行切换断点不得回退到 820px");
+});
+
+test("workspace-layout 窄屏最小轨道适配 840px 最小窗口，中栏不被右栏压盖", () => {
+  assert.match(between("@media (max-width: 1360px)", "@media (max-width: 1120px)"), /224px minmax\(360px, 1fr\)/u);
+  assert.match(between("@media (max-width: 1120px)", ".composer-harness-hint-btn"),
+    /200px minmax\(300px, 1fr\) 290px/u);
+});
+
+test("ChatStage 渲染的 composer 类名与样式表保持一致", () => {
+  for (const className of ["composer-bar", "composer-tools", "composer-actions", "composer-model-trigger"]) {
+    assert.ok(chatStage.includes(className), "ChatStage 缺少类名：" + className);
+  }
+});

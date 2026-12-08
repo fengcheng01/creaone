@@ -85,11 +85,23 @@ public static class CreaOneProcessTree {
 '@
 `;
 
-function runTreeCleanup(executable: string, args: string[]): Promise<boolean> {
+function runTreeCleanup(executable: string, args: string[], timeoutMs = 5_000): Promise<boolean> {
   return new Promise(resolve => {
+    let settled = false;
     const helper = spawn(executable, args, { stdio: 'ignore', windowsHide: true });
-    helper.once('error', () => resolve(false));
-    helper.once('close', code => resolve(code === 0));
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => {
+      try { helper.kill('SIGKILL'); } catch { /* 清理超时强杀辅助进程。 */ }
+      finish(false);
+    }, timeoutMs);
+    timer.unref();
+    helper.once('error', () => finish(false));
+    helper.once('close', code => finish(code === 0));
   });
 }
 
@@ -103,12 +115,12 @@ export async function terminateTree(pid: number): Promise<void> {
     return;
   }
   const system = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32');
-  if (await runTreeCleanup(join(system, 'taskkill.exe'), ['/pid', String(pid), '/T', '/F'])) return;
+  if (await runTreeCleanup(join(system, 'taskkill.exe'), ['/pid', String(pid), '/T', '/F'], 5_000)) return;
   // 受限运行环境可能拒绝 taskkill 的进程查询，改用本机 Toolhelp 快照。
   const script = `${windowsTreeFallback}\n[CreaOneProcessTree]::Stop(${pid})`;
   const powershell = join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
-  if (!await runTreeCleanup(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded])) {
+  if (!await runTreeCleanup(powershell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], 8_000)) {
     throw new Error('无法清理子进程树');
   }
 }

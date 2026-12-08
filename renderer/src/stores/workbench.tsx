@@ -396,6 +396,7 @@ export interface WorkbenchContextValue {
   deleteWorkspace: (id: string) => Promise<void>;
   selectSession: (sessionId: string) => Promise<void>;
   createSession: (workspaceId?: string, scene?: SceneType, permissionMode?: PermissionMode) => Promise<Session | null>;
+  renameSession: (sessionId: string, title: string) => Promise<Session | null>;
   deleteSession: (sessionId: string) => Promise<void>;
   switchScene: (scene: SceneType) => Promise<void>;
   switchPermissionMode: (mode: PermissionMode) => Promise<void>;
@@ -716,6 +717,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const streamLastEstimateAtRef = useRef<number>(0);
   const streamHasServerMetricsRef = useRef<boolean>(false);
   const workflowCheckpointSyncRef = useRef<Record<string, WorkflowCheckpointSyncState>>({});
+  const reconnectReloadRef = useRef<{ inFlight: boolean; lastAt: number }>({
+    inFlight: false,
+    lastAt: 0
+  });
 
   /** 发送全局 Toast */
   const pushToast = useCallback((text: string, kind: "info" | "error" = "info") => {
@@ -1263,8 +1268,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
       onReconnect: () => {
-        // 断线重连时自动补拉历史事件与快照，避免漏事件
-        void loadSessionDetail(sid);
+        // 断线重连时节流并防重入补拉历史事件与快照，避免重连风暴拖卡渲染进程
+        const now = Date.now();
+        if (reconnectReloadRef.current.inFlight || now - reconnectReloadRef.current.lastAt < 3000) {
+          return;
+        }
+        reconnectReloadRef.current.inFlight = true;
+        reconnectReloadRef.current.lastAt = now;
+        void loadSessionDetail(sid).finally(() => {
+          reconnectReloadRef.current.inFlight = false;
+        });
       },
       onUserMessage: (p) => {
         const normalizedAttachments = normalizeEventAttachments(p.attachments, p.attachedFiles);
@@ -1892,8 +1905,33 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTaskProgress: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
-        setSessionTasks((prev) => applyTaskProgress(prev, {}, p).tasks);
-        setTaskProgressMap((prev) => applyTaskProgress([], prev, p).progressMap);
+        setSessionTasks((prev) => {
+          const target = prev.find((t) => t.id === p.taskId);
+          if (
+            !target ||
+            target.status === p.status ||
+            target.status === "completed" ||
+            target.status === "failed" ||
+            target.status === "cancelled" ||
+            target.status === "merged" ||
+            target.status === "discarded"
+          ) {
+            return prev;
+          }
+          return applyTaskProgress(prev, {}, p).tasks;
+        });
+        setTaskProgressMap((prev) => {
+          const cur = prev[p.taskId];
+          if (
+            cur &&
+            cur.message === p.message &&
+            cur.status === p.status &&
+            cur.toolName === p.toolName
+          ) {
+            return prev;
+          }
+          return applyTaskProgress([], prev, p).progressMap;
+        });
       },
       onTaskCompleted: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
@@ -2259,6 +2297,32 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       pushToast,
       resetActiveSessionData
     ]
+  );
+
+  /** 手动重命名会话标题（同步将后端 title_auto 置为 0，防止后续自动总结覆盖） */
+  const renameSession = useCallback(
+    async (sessionId: string, title: string): Promise<Session | null> => {
+      const trimmed = title.trim();
+      if (!trimmed) {
+        pushToast("会话标题不能为空", "error");
+        return null;
+      }
+      if (trimmed.length > 80) {
+        pushToast("会话标题不能超过 80 个字符", "error");
+        return null;
+      }
+      try {
+        const updated = await apiClient.updateSession(sessionId, { title: trimmed });
+        setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+        pushToast("已更新会话标题");
+        return updated;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "重命名会话失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
   );
 
   /** 删除会话 */
@@ -4790,6 +4854,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     deleteWorkspace,
     selectSession,
     createSession,
+    renameSession,
     deleteSession,
     switchScene,
     switchPermissionMode,

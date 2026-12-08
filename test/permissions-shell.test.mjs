@@ -611,3 +611,63 @@ test('Windows 目录与文件命令的 / 开关不误判为越界路径，越界
   assert.equal(shell.assessShellCommand('dir /b ../outside', root, data).outsideWorkspace, true);
   assert.equal(shell.assessShellCommand('dir /etc/shadow', root, data).guardrail, 'hard_deny');
 });
+
+test('PowerShell 只读路径与信息查询白名单判为 L1，拦截 Provider 前缀、脚本块与越界路径', t => {
+  const { root, data } = fixture(t);
+  for (const command of [
+    'Test-Path node_modules',
+    'Resolve-Path .',
+    'Split-Path src/index.ts',
+    'Join-Path src runtime',
+    'Get-Item package.json',
+    'Get-Location',
+    'Get-FileHash package.json',
+    'powershell -NoProfile -Command "Test-Path node_modules"',
+  ]) {
+    assert.deepEqual(shell.assessShellCommand(command, root, data), {
+      riskLevel: 'L1', guardrail: 'none', outsideWorkspace: false,
+    }, command);
+  }
+  for (const unsafe of ['Test-Path env:API_KEY', 'Get-Item hklm:\\software', 'Test-Path ../outside']) {
+    const assessed = shell.assessShellCommand(unsafe, root, data);
+    assert.equal(assessed.outsideWorkspace, true, unsafe);
+    assert.notEqual(assessed.riskLevel, 'L1', unsafe);
+  }
+  assert.notEqual(shell.assessShellCommand('Get-Item . -Credential x', root, data).riskLevel, 'L1');
+  assert.notEqual(shell.assessShellCommand('Get-Item . -Cred x', root, data).riskLevel, 'L1');
+  assert.notEqual(shell.assessShellCommand('Get-Item . -Crede x', root, data).riskLevel, 'L1');
+  assert.notEqual(shell.assessShellCommand('Test-Path node_modules && pwd', root, data).riskLevel, 'L1');
+});
+
+test('模块限定 Provider 路径（::）拒绝 L1，越界与凭据真实路径仍被拦截', t => {
+  const { root, data, outside } = fixture(t);
+  // 越界真实路径：Microsoft.PowerShell.Core\FileSystem::... 等模块限定语法会绕过 Node 相对路径误判，须判越界且非 L1。
+  for (const command of [
+    `Get-Item "Microsoft.PowerShell.Core\\FileSystem::${outside}"`,
+    `Get-FileHash "Microsoft.PowerShell.Core\\FileSystem::${outside}"`,
+    `Test-Path "Microsoft.PowerShell.Core\\FileSystem::${outside}"`,
+    `Resolve-Path "Microsoft.PowerShell.Core\\FileSystem::${outside}"`,
+    `Get-Content "Microsoft.PowerShell.Core\\FileSystem::${outside}"`,
+    `Get-ChildItem "Microsoft.PowerShell.Core\\FileSystem::${outside}"`,
+    `Get-Item "FileSystem::${outside}"`,
+    `Get-Item "Microsoft.PowerShell.Core\\Registry::HKEY_LOCAL_MACHINE\\SOFTWARE"`,
+    `Get-Item "Registry::HKEY_LOCAL_MACHINE\\SOFTWARE"`,
+  ]) {
+    const assessed = shell.assessShellCommand(command, root, data);
+    assert.equal(assessed.outsideWorkspace, true, command);
+    assert.notEqual(assessed.riskLevel, 'L1', command);
+  }
+  // 凭据/系统敏感/运行时真实路径（system32/config、~/.ssh、runtime.db）即便经 :: 或多重 :: 限定也须硬拒绝。
+  for (const command of [
+    'Get-Content "Microsoft.PowerShell.Core\\FileSystem::C:\\Windows\\System32\\config\\SAM"',
+    `Get-ChildItem "Microsoft.PowerShell.Core\\FileSystem::${join(homedir(), '.ssh')}"`,
+    `Get-Item "Microsoft.PowerShell.Core\\FileSystem::${join(homedir(), '.ssh', 'id_rsa')}"`,
+    `Get-FileHash "Microsoft.PowerShell.Core\\FileSystem::${join(data, 'runtime.db')}"`,
+    `Get-Item "A::Microsoft.PowerShell.Core\\FileSystem::${join(homedir(), '.ssh', 'id_rsa')}"`,
+  ]) {
+    assert.equal(shell.assessShellCommand(command, root, data).guardrail, 'hard_deny', command);
+  }
+  // 工作区内普通只读命令仍判 L1（回归保护，不受本次改动影响）。
+  assert.deepEqual(shell.assessShellCommand('Get-Item package.json', root, data),
+    { riskLevel: 'L1', guardrail: 'none', outsideWorkspace: false });
+});

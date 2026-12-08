@@ -18,8 +18,8 @@ import {
 } from "../src/utils/modelContext.ts";
 import { resolveModelOptionMeta } from "../src/utils/telemetry.ts";
 
-test("resolveContextWindow 严格遵循 user > builtin > provider > discovered > fallback 优先级", () => {
-  // 1. user 最高优先级，覆盖 builtin 与 discovered
+test("resolveContextWindow 严格遵循 user > discovered > provider > builtin > fallback 优先级且不再强制 group/* 为 1M", () => {
+  // 1. user 最高优先级，覆盖 discovered、provider 与 builtin
   const userWin = resolveContextWindow({
     modelId: "group/workbudy",
     userOverride: 2_000_000,
@@ -28,73 +28,68 @@ test("resolveContextWindow 严格遵循 user > builtin > provider > discovered >
   });
   assert.equal(userWin.tokens, 2_000_000);
   assert.equal(userWin.source, "user");
+  assert.equal(userWin.detail, "用户手动覆盖");
   assert.equal(userWin.conflict, undefined);
 
-  // 2. builtin 不被 discovered=128000 覆盖，且记录 conflict
-  const builtinConflict = resolveContextWindow({
+  // 2. discovered 优先于 provider 与 builtin（包括 group/* 与固定规格型号）
+  const discoveredGroupWin = resolveContextWindow({
     modelId: "group/workbudy",
     providerDefault: 512_000,
     discovered: 128_000
   });
-  assert.equal(builtinConflict.tokens, 1_000_000);
-  assert.equal(builtinConflict.source, "builtin");
-  assert.deepEqual(builtinConflict.conflict, {
-    tokens: 128_000,
-    source: "discovered"
+  assert.equal(discoveredGroupWin.tokens, 128_000);
+  assert.equal(discoveredGroupWin.source, "discovered");
+  assert.match(discoveredGroupWin.detail, /接口发现/);
+
+  const discoveredBuiltinWin = resolveContextWindow({
+    modelId: "mimo-v2.6-pro",
+    providerDefault: 512_000,
+    discovered: 131_072
   });
+  assert.equal(discoveredBuiltinWin.tokens, 131_072);
+  assert.equal(discoveredBuiltinWin.source, "discovered");
 
-  // builtin 与 discovered 一致时无 conflict
-  const builtinAligned = resolveContextWindow({
-    modelId: "GROUP/trae",
-    discovered: 1_000_000
-  });
-  assert.equal(builtinAligned.tokens, 1_000_000);
-  assert.equal(builtinAligned.source, "builtin");
-  assert.equal(builtinAligned.conflict, undefined);
-
-  // 其他内置规则
-  assert.equal(resolveContextWindow({ modelId: "mimo-v2.6-pro" }).tokens, 256_000);
-  assert.equal(resolveContextWindow({ modelId: "glm-5.4" }).tokens, 256_000);
-  assert.equal(resolveContextWindow({ modelId: "auto/coding" }).tokens, 256_000);
-  assert.equal(resolveContextWindow({ modelId: "claude-sonnet-4-5" }).tokens, 200_000);
-
-  // 3. provider 默认仅对未命中内置规则的未知模型生效
+  // 3. provider 默认优先于 builtin 与 fallback
   const providerWin = resolveContextWindow({
     modelId: "custom-model-x",
-    providerDefault: 300_000,
-    discovered: 64_000
+    providerDefault: 300_000
   });
   assert.equal(providerWin.tokens, 300_000);
   assert.equal(providerWin.source, "provider");
 
-  // 4. discovered 对未知模型生效
-  const discoveredWin = resolveContextWindow({
-    modelId: "custom-model-x",
-    discovered: 64_000
-  });
-  assert.equal(discoveredWin.tokens, 64_000);
-  assert.equal(discoveredWin.source, "discovered");
+  // 4. 无 user/discovered/provider 时才命中固定型号内置规则（group/* 不再强制 1M）
+  assert.equal(resolveContextWindow({ modelId: "mimo-v2.6-pro" }).tokens, 256_000);
+  assert.equal(resolveContextWindow({ modelId: "mimo-v2.6-pro" }).source, "builtin");
+  assert.equal(resolveContextWindow({ modelId: "glm-5.4" }).tokens, 256_000);
+  assert.equal(resolveContextWindow({ modelId: "auto/coding" }).tokens, 256_000);
+  assert.equal(resolveContextWindow({ modelId: "claude-sonnet-4-5" }).tokens, 200_000);
+  assert.equal(resolveContextWindow({ modelId: "claude-sonnet-4-5" }).source, "builtin");
 
-  // 5. fallback 保守估算（必须说明“未知模型保守估算”）
+  // group/* 未上报上下文时落入默认估算 128K，而不是误显 1M
+  const groupFallback = resolveContextWindow({ modelId: "group/workbudy" });
+  assert.equal(groupFallback.tokens, FALLBACK_CONTEXT_WINDOW);
+  assert.equal(groupFallback.source, "fallback");
+
+  // 5. fallback 默认估算（必须说明“默认估算”）
   const fallbackWin = resolveContextWindow({ modelId: "unknown-model" });
   assert.equal(fallbackWin.tokens, FALLBACK_CONTEXT_WINDOW);
   assert.equal(fallbackWin.source, "fallback");
-  assert.match(fallbackWin.detail, /未知模型保守估算/);
+  assert.match(fallbackWin.detail, /默认估算/);
 });
 
 test("resolveContextWindow 防御 0、负数、小数、NaN 与超限值", () => {
   const res = resolveContextWindow({
-    modelId: "group/workbudy",
+    modelId: "mimo-v2.6-pro",
     userOverride: 0,
     providerDefault: -100,
     discovered: 128000.5
   });
-  assert.equal(res.tokens, 1_000_000);
+  assert.equal(res.tokens, 256_000);
   assert.equal(res.source, "builtin");
   assert.equal(res.conflict, undefined);
 
   const resUnknown = resolveContextWindow({
-    modelId: "unknown-x",
+    modelId: "group/trae",
     userOverride: Number.NaN,
     providerDefault: Number.POSITIVE_INFINITY,
     discovered: 99_999_999
@@ -111,16 +106,17 @@ test("formatContextWindowTokens / Badge / Tooltip 与覆盖输入校验行为正
   assert.equal(formatContextWindowTokens(128_000), "128K");
 
   assert.deepEqual(formatContextWindowBadge("user"), { text: "手动", tone: "user" });
-  assert.deepEqual(formatContextWindowBadge("fallback"), { text: "默认", tone: "fallback" });
-  assert.equal(formatContextWindowBadge("builtin"), null);
+  assert.deepEqual(formatContextWindowBadge("discovered"), { text: "发现", tone: "discovered" });
+  assert.deepEqual(formatContextWindowBadge("provider"), { text: "默认", tone: "provider" });
+  assert.deepEqual(formatContextWindowBadge("builtin"), { text: "内置", tone: "builtin" });
+  assert.deepEqual(formatContextWindowBadge("fallback"), { text: "估算", tone: "fallback" });
 
   const tooltip = formatContextWindowTooltip(
-    resolveContextWindow({ modelId: "group/workbudy", discovered: 128_000 }),
+    resolveContextWindow({ modelId: "group/workbudy", discovered: 200_000 }),
     { offlineEstimated: true }
   );
-  assert.match(tooltip, /上下文窗口：1M（离线估算）/);
-  assert.match(tooltip, /来源：内置规则/);
-  assert.match(tooltip, /发现值 128K 与规格不一致，已采用 1M/);
+  assert.match(tooltip, /上下文窗口：200K（离线估算）/);
+  assert.match(tooltip, /来源：接口发现（\/v1\/models）/);
 
   assert.deepEqual(parseContextWindowOverrideInput(""), { ok: true, tokens: 0 });
   assert.deepEqual(parseContextWindowOverrideInput("  "), { ok: true, tokens: 0 });
@@ -151,7 +147,7 @@ test("v2 发现缓存支持 30 天 TTL 淘汰并忽略损坏数据", () => {
   assert.deepEqual(parseDiscoveredContextCacheV2("{bad", now), {});
 });
 
-test("resolveModelOptionMeta 优先使用服务端解析结果并在无服务端结果时保持内置优先于发现值", () => {
+test("resolveModelOptionMeta 优先使用服务端解析结果并在无服务端结果时采信接口发现值（group/* 不强制 1M）", () => {
   const provider = {
     id: "magpie-router",
     name: "Magpie 本地路由",
@@ -178,14 +174,29 @@ test("resolveModelOptionMeta 优先使用服务端解析结果并在无服务端
   ]);
 
   const offlineMeta = resolveModelOptionMeta(provider, "group/workbudy", magpieMap, undefined, undefined, true);
-  assert.equal(offlineMeta.contextWindow, 1_000_000);
-  assert.equal(offlineMeta.contextWindowTag, "1M");
-  assert.equal(offlineMeta.contextResolution.source, "builtin");
-  assert.deepEqual(offlineMeta.contextResolution.conflict, {
-    tokens: 128_000,
-    source: "discovered"
-  });
+  assert.equal(offlineMeta.contextWindow, 128_000);
+  assert.equal(offlineMeta.contextWindowTag, "128K");
+  assert.equal(offlineMeta.contextResolution.source, "discovered");
+  assert.equal(offlineMeta.contextResolution.conflict, undefined);
   assert.equal(offlineMeta.offlineEstimated, true);
+
+  // 未携带接口发现值时，group/* 回退到 128K fallback，不再误显 1M
+  const emptyMagpieMap = new Map([
+    [
+      "group/workbudy",
+      {
+        id: "group/workbudy",
+        displayName: "workbudy",
+        label: "workbudy",
+        ownedBy: "magpie",
+        isRoutingGroup: true
+      }
+    ]
+  ]);
+  const fallbackMeta = resolveModelOptionMeta(provider, "group/workbudy", emptyMagpieMap, undefined, undefined, true);
+  assert.equal(fallbackMeta.contextWindow, 128_000);
+  assert.equal(fallbackMeta.contextWindowTag, "128K");
+  assert.equal(fallbackMeta.contextResolution.source, "fallback");
 
   const serverOverrideMeta = resolveModelOptionMeta(
     provider,

@@ -233,3 +233,59 @@ test('外部引擎命令按 L1/L2/L3 与护栏分级，工作区自动模式下�
     { mode: 'full', callId: 'c-guard', riskLevel: 'L3', allowSession: false },
   ]);
 });
+
+test('手动修改会话标题锁定 title_auto=0 防止覆盖，外部引擎无内置模型时自动降级总结标题', { timeout: 20_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-titles-'));
+  const fake = {
+    id: 'codex', name: 'Codex',
+    async probe() { return { id: 'codex' }; },
+    async run(_req, callbacks) {
+      callbacks.bind('t-title');
+      callbacks.emit('text_delta', { delta: '已完成实现' });
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const raw = (path, method = 'GET', body) => fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  });
+  const api = async (...args) => (await raw(...args)).json();
+  await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
+
+  // 1. 无内置模型时，外部引擎首轮结束后降级提炼标题并推送 session_title_updated
+  const { data: s1 } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const s1Events = stream(await raw('/sessions/' + s1.id + '/stream'));
+  await api('/sessions/' + s1.id + '/messages', 'POST', { harnessId: 'codex', content: '# 修复底部遮挡与模型上下文窗口' });
+  let autoTitle = '';
+  for await (const frame of s1Events) {
+    if (frame.type === 'session_title_updated') {
+      autoTitle = frame.data.title;
+      break;
+    }
+  }
+  assert.equal(autoTitle, '修复底部遮挡与模型上下文窗口');
+  assert.equal((await api('/sessions')).data.find(s => s.id === s1.id).title, autoTitle);
+
+  // 2. 手动改名将 title_auto 置 0，且广播 session_title_updated；后续外部引擎轮次不得覆盖
+  const { data: s2 } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const s2Events = stream(await raw('/sessions/' + s2.id + '/stream'));
+  const renamed = await api('/sessions/' + s2.id, 'PATCH', { title: '手动命名会话' });
+  assert.equal(renamed.code, 0);
+  assert.equal(renamed.data.title, '手动命名会话');
+  for await (const frame of s2Events) {
+    if (frame.type === 'session_title_updated') {
+      assert.equal(frame.data.title, '手动命名会话');
+      break;
+    }
+  }
+  await api('/sessions/' + s2.id + '/messages', 'POST', { harnessId: 'codex', content: '不应覆盖手动标题' });
+  for (let i = 0; i < 60; i++) {
+    const { data: evs } = await api('/sessions/' + s2.id + '/events');
+    if (evs.some(e => e.type === 'turn_completed')) break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  await new Promise(r => setTimeout(r, 120));
+  assert.equal((await api('/sessions')).data.find(s => s.id === s2.id).title, '手动命名会话');
+});

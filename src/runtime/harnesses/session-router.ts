@@ -18,6 +18,7 @@ import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '.
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
+import { SessionTitleService } from '../session-title.ts';
 import { formatOrchestrationPrompt } from '../workflow-pipeline.ts';
 import { HandoffBuilder } from './handoff.ts';
 import type { NativeAdapter } from './native-adapter.ts';
@@ -46,12 +47,14 @@ export class SessionRouter {
   private readonly orchestrator?: OrchestratorEngine;
   private readonly orchestratorMcp?: OrchestratorMcpServer;
   private readonly attachments?: AttachmentStore;
+  private readonly titles: SessionTitleService;
   readonly gate: PermissionGate;
 
   constructor(options: {
     store: Store; native: NativeAdapter; registry: HarnessRegistry; checkpoints: GitCheckpoints;
     snapshots: Snapshots; gate: PermissionGate; publish: Publish;
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
+    titles?: SessionTitleService;
   }) {
     this.store = options.store;
     this.native = options.native;
@@ -63,6 +66,7 @@ export class SessionRouter {
     this.orchestrator = options.orchestrator;
     this.orchestratorMcp = options.orchestratorMcp;
     this.attachments = options.attachments;
+    this.titles = options.titles ?? new SessionTitleService({ store: options.store, publish: options.publish, signal: this.shutdown.signal });
   }
 
   isActive(id: string) {
@@ -390,6 +394,13 @@ export class SessionRouter {
     this.publish('turn_metrics', { ...scope, stats });
     if (failure) this.publish('turn_error', { ...scope, ...failure });
     else this.publish('turn_completed', terminal);
+    if (!failure && !signal.aborted) {
+      // 外部引擎轮次成功完成后异步总结会话标题（默认「新会话」且用户未改名时），失败降级从首条需求提炼。
+      const prompt = request.input.content ?? '';
+      this.titles.schedule(sessionId, {
+        prompt, answer: text, fallbackLabel: prompt.trim() ? undefined : '附件分析',
+      });
+    }
   }
 
   private approve(session: Session, turnId: string, cwd: string, tool: HarnessToolApproval, signal: AbortSignal) {
@@ -495,5 +506,6 @@ export class SessionRouter {
     for (const { controller } of this.active.values()) controller.abort();
     await Promise.allSettled([this.native.loop.close(), this.orchestrator?.close(), ...[...this.active.values()].map(turn => turn.task)]);
     await this.registry.close();
+    await this.titles.waitIdle();
   }
 }

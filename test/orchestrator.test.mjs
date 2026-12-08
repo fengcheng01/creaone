@@ -7,6 +7,7 @@ import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
+import { PermissionGate } from '../src/runtime/permission-gate.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
@@ -284,4 +285,102 @@ test('外部 Master 派单、等待、采纳及回滚使用真实 HTTP 契约', 
   assert.equal(readFileSync(join(root, 'note.txt'), 'utf8'), '已修改');
   assert.equal((await api(path + '/checkpoints/' + result.checkpointId + '/revert', 'POST', {})).code, 0);
   assert.equal(readFileSync(join(root, 'note.txt'), 'utf8'), '主区冲突');
+});
+
+test('Worker 无进展空闲看门狗超时自动中止并标记 failed', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-idle-watchdog-'));
+  const store = new Store(home);
+  let aborted = false;
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    workerIdleTimeoutMs: 120, workerTimeoutMs: 5000, workerAbortGraceMs: 100,
+    registry: { get: () => ({ async run({ signal }) {
+      const done = Promise.withResolvers();
+      signal.addEventListener('abort', () => { aborted = true; done.resolve(); }, { once: true });
+      await done.promise;
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '后端', taskPrompt: '模拟挂起', mode: 'read_only' });
+  const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
+  assert.equal(aborted, true);
+  assert.equal(done.status, 'failed');
+  assert.match(done.errorMessage ?? '', /长时间无输出或工具进展/);
+});
+
+test('等待人工审批期间暂停空闲看门狗，审批放行后任务正常完成', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-approval-watchdog-'));
+  const store = new Store(home);
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    workerIdleTimeoutMs: 120, workerTimeoutMs: 5000,
+    gate: { async wait() {
+      await new Promise(resolve => setTimeout(resolve, 220));
+      return true;
+    } },
+    registry: { get: () => ({ async run(_req, callbacks) {
+      const ok = await callbacks.approve({ callId: 'c1', toolName: 'apply_patch', commandOrPath: 'a.txt', writePaths: ['a.txt'], riskLevel: 'L2' });
+      assert.equal(ok, true);
+      callbacks.emit('text_delta', { delta: '审批后完成' });
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '编辑', taskPrompt: '审批测试', mode: 'workspace_write' });
+  const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(done.summary, '审批后完成');
+});
+
+test('Worker 中止后若底层 Adapter 死锁不退出，超过 workerAbortGraceMs 后自动强退并释放任务', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-abort-grace-'));
+  const store = new Store(home);
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    workerIdleTimeoutMs: 80, workerAbortGraceMs: 80,
+    registry: { get: () => ({ async run() {
+      // 故意忽略 signal 且永不返回，模拟底层进程死锁
+      await new Promise(() => {});
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const started = Date.now();
+  const task = engine.dispatchTask(context, { workerHarness: 'antigravity', role: '前端', taskPrompt: '死锁测试', mode: 'read_only' });
+  const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
+  assert.equal(done.status, 'failed');
+  assert.ok(Date.now() - started < 3_000, '应在宽限期结束后迅速释放任务');
+});
+
+test('工作区自动与只读模式下编排子任务执行 Test-Path node_modules 直接放行不弹窗', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-test-path-orchestrator-'));
+  const data = join(home, 'data');
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  const store = new Store(data);
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id, permissionMode: 'workspace' });
+  const context = { sessionId: session.id, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const approvals = [];
+  const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); });
+  const engine = new OrchestratorEngine({
+    store, home: data, publish: () => {}, isMasterActive: () => true,
+    gate,
+    registry: { get: () => ({ async run(_req, callbacks) {
+      const ok = await callbacks.approve({ callId: 'tp', toolName: 'run_shell', commandOrPath: 'Test-Path node_modules', riskLevel: 'L3' });
+      assert.equal(ok, true);
+      callbacks.emit('text_delta', { delta: 'ok' });
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  for (const mode of ['read_only', 'workspace_write']) {
+    const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '核查', taskPrompt: '检查依赖', mode, useWorktree: false });
+    const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
+    assert.equal(done.status, 'completed', done.errorMessage);
+  }
+  assert.equal(approvals.length, 0);
 });

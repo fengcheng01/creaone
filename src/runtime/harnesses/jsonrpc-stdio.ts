@@ -14,8 +14,11 @@ export async function stopCli(child: ChildProcessWithoutNullStreams) {
     // 父进程可能先退出，仍需回收它启动的后代进程。
     if (child.pid) await terminateTree(child.pid);
   } catch {
-    child.kill('SIGKILL');
+    try { child.kill('SIGKILL'); } catch { /* 忽略已退出进程。 */ }
   } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGKILL'); } catch { /* 兜底确保直属子进程退出。 */ }
+    }
     child.stdout.destroy();
     child.stderr.destroy();
   }

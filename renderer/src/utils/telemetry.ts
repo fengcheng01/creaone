@@ -34,7 +34,7 @@ export function buildModelOptionKey(providerId: string, modelId: string): string
   return `${providerId}::${modelId}`;
 }
 
-/** 根据模型 ID 或发现值推断上下文窗口上限（委托统一解析器，内置规则优先于发现值） */
+/** 根据模型 ID 或发现值推断上下文窗口上限（委托统一解析器，接口发现优先于内置规则） */
 export function resolveModelContextWindow(modelId: string, explicitWindow?: number): number {
   return resolveContextWindow({
     modelId,

@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { startRuntime } from '../src/runtime/server.ts';
+import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
+import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 import { GitWorktrees } from '../src/storage/git-worktrees.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
@@ -412,3 +414,119 @@ for (const phase of ['implementing', 'fixing']) {
     });
   }
 }
+
+test('高频 taskTrace 合并节流减少写盘与 SSE 次数，且阶段结束时完整保留最终轨迹与输出', { timeout: 15_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-trace-throttle-'));
+  const store = new Store(home);
+  t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  let publishedRuns = 0;
+  let capturedTask;
+  let releaseWorker = Promise.withResolvers();
+  let pipeline;
+  const fakeOrchestrator = {
+    dispatchTask(ctx, raw) {
+      capturedTask = {
+        id: 'task-throttle-1', sessionId: ctx.sessionId, parentTurnId: ctx.turnId,
+        masterHarness: ctx.masterHarness, workerHarness: raw.workerHarness, role: raw.role,
+        taskPrompt: raw.taskPrompt, mode: raw.mode, modelId: raw.modelId ?? '', status: 'running',
+        summary: null, errorMessage: null, worktreePath: null, worktreeBranch: null,
+        files: [], createdAt: new Date().toISOString(), startedAt: new Date().toISOString(), finishedAt: null, mergedAt: null,
+      };
+      return capturedTask;
+    },
+    async waitTasks() {
+      await releaseWorker.promise;
+      return [{ ...capturedTask, status: 'completed', summary: '# 规格书\n节流验证\n\n# 任务拆解\n完成', finishedAt: new Date().toISOString() }];
+    },
+    async abortSessionTasks() {},
+    async discardTask() { return { discarded: true, task: capturedTask }; },
+  };
+  pipeline = new WorkflowPipelineEngine({
+    store,
+    orchestrator: fakeOrchestrator,
+    traceFlushIntervalMs: 120,
+    assertSessionIdle: () => {},
+    publish: type => { if (type === 'workflow_updated') publishedRuns++; },
+    registry: {
+      has: () => true,
+      get: () => ({ name: '内置' }),
+      probe: async () => ({ id: 'creaone-native', name: '内置', available: true, authenticated: true, defaultModel: 'm1', models: [{ id: 'm1', isDefault: true }] }),
+    },
+  });
+  store.patchOrchestrationProfile({
+    presetId: 'creaone-native-only',
+    requirePlanApproval: false,
+    roles: {
+      planner: { harnessId: 'creaone-native', modelId: 'm1', extraPrompt: '' },
+      frontend: { harnessId: 'creaone-native', modelId: 'm1', extraPrompt: '' },
+      backend: { harnessId: 'creaone-native', modelId: 'm1', extraPrompt: '' },
+      reviewer: { harnessId: 'creaone-native', modelId: 'm1', extraPrompt: '' },
+    },
+  });
+  const run = await pipeline.start(sessionId, { prompt: '验证节流', mode: 'frontend_only' });
+  while (!capturedTask) await delay(10);
+  const beforeTraces = publishedRuns;
+  for (let i = 1; i <= 20; i++) {
+    pipeline.taskTrace(capturedTask, {
+      id: 'tr-' + i, lane: 'tool', title: 'run_shell', status: 'ok',
+      startedAt: new Date().toISOString(), durationMs: i, payload: 'step-' + i,
+    }, 'output-' + i);
+  }
+  const duringBurst = publishedRuns - beforeTraces;
+  assert.ok(duringBurst <= 2, '高频轨迹应被节流合并，实际推送次数=' + duringBurst);
+  releaseWorker.resolve();
+  // 让后续实施与审测阶段快速走完
+  for (let tick = 0; tick < 50; tick++) {
+    const current = store.workflowRun(run.id);
+    if (['completed', 'halted', 'failed', 'cancelled'].includes(current.status)) break;
+    if (capturedTask && current.status !== 'planning') {
+      const nextReady = Promise.withResolvers();
+      nextReady.resolve();
+      releaseWorker = nextReady;
+    }
+    await delay(20);
+  }
+  const latest = store.workflowRun(run.id);
+  const planStage = latest.stages.find(s => s.phase === 'planning');
+  assert.ok(planStage);
+  assert.equal(planStage.traces?.length, 20);
+  assert.equal(planStage.traces?.at(-1)?.payload, 'step-20');
+  assert.equal(planStage.output, 'output-20');
+  await pipeline.close();
+});
+
+test('编排流水线启动后自动总结会话标题，review_only 空提示词回退语义标题', { timeout: 20_000 }, async t => {
+  const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review());
+  assert.equal((await f.configure({ requirePlanApproval: false })).code, 0);
+  const { data: sessionsBefore } = await f.api('/sessions');
+  const sessionId = sessionsBefore[0].id;
+  assert.equal(sessionsBefore[0].title, '新会话');
+
+  assert.equal((await f.launch('优化编排面板并修复只读审批', { mode: 'frontend_only' })).code, 0);
+  const done1 = await f.latest(terminal);
+  assert.ok(done1);
+  let title1 = '';
+  for (let i = 0; i < 40; i++) {
+    title1 = (await f.api('/sessions')).data.find(s => s.id === sessionId).title;
+    if (title1 !== '新会话') break;
+    await delay(50);
+  }
+  assert.notEqual(title1, '新会话');
+
+  const { data: s2 } = await f.api('/sessions', 'POST', { workspaceId: f.workspace.id });
+  assert.equal((await f.api('/sessions/' + s2.id + '/workflows', 'POST', { prompt: '请对当前工作区执行只读审测', mode: 'review_only' })).code, 0);
+  let title2 = '';
+  for (let i = 0; i < 40; i++) {
+    title2 = (await f.api('/sessions')).data.find(s => s.id === s2.id).title;
+    if (title2 !== '新会话') break;
+    await delay(50);
+  }
+  assert.notEqual(title2, '新会话');
+  assert.ok(title2.length > 0);
+  for (let i = 0; i < 60; i++) {
+    const runs = (await f.api('/sessions/' + s2.id + '/workflows')).data;
+    if (runs[0] && terminal(runs[0])) break;
+    await delay(50);
+  }
+});

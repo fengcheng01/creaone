@@ -374,11 +374,25 @@ html[data-os="win"] .win-controls {
 
 @media (max-width: 1360px) {
   .workspace-layout {
-    grid-template-columns: 224px minmax(420px, 1fr) 340px;
+    grid-template-columns: 224px minmax(360px, 1fr) 340px;
   }
 
   .workspace-layout.right-collapsed {
-    grid-template-columns: 224px minmax(420px, 1fr) 0px;
+    grid-template-columns: 224px minmax(360px, 1fr) 0px;
+  }
+}
+
+@media (max-width: 1120px) {
+  .workspace-layout {
+    grid-template-columns: 200px minmax(300px, 1fr) 290px;
+  }
+
+  .workspace-layout.right-collapsed {
+    grid-template-columns: 200px minmax(300px, 1fr) 0px;
+  }
+
+  .composer-wrap {
+    padding: 8px 14px 10px;
   }
 }
 
@@ -544,7 +558,8 @@ html[data-os="win"] .win-controls {
   flex-shrink: 0;
 }
 
-.tiny-del-btn {
+.tiny-del-btn,
+.tiny-edit-btn {
   width: 20px;
   height: 20px;
   border-radius: 4px;
@@ -558,8 +573,17 @@ html[data-os="win"] .win-controls {
 }
 
 .nav-item-wrap:hover .tiny-del-btn,
-.session-item-wrap:hover .tiny-del-btn {
+.nav-item-wrap:focus-within .tiny-del-btn,
+.session-item-wrap:hover .tiny-del-btn,
+.session-item-wrap:focus-within .tiny-del-btn,
+.session-item-wrap:hover .tiny-edit-btn,
+.session-item-wrap:focus-within .tiny-edit-btn {
   opacity: 1;
+}
+
+.tiny-edit-btn:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
 }
 
 .tiny-del-btn:hover {
@@ -571,6 +595,13 @@ html[data-os="win"] .win-controls {
   display: flex;
   align-items: center;
   gap: 2px;
+}
+
+.session-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
 }
 
 .session-item {
@@ -596,6 +627,12 @@ html[data-os="win"] .win-controls {
   box-shadow: var(--shadow-sm);
 }
 
+.session-item.editing {
+  background: var(--bg-panel);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
 .session-title {
   font-size: 12.5px;
   font-weight: 500;
@@ -603,6 +640,19 @@ html[data-os="win"] .win-controls {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.session-title-input {
+  width: 100%;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  padding: 0;
+  outline: none;
 }
 
 .session-meta {
@@ -2113,9 +2163,9 @@ html[data-os="win"] .win-controls {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
-  row-gap: 6px;
+  row-gap: 7px;
   min-width: 0;
 }
 
@@ -2137,8 +2187,11 @@ html[data-os="win"] .win-controls {
 .composer-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
+  margin-left: auto;
+  max-width: 100%;
   min-width: 0;
 }
 
@@ -2345,6 +2398,7 @@ html[data-os="win"] .win-controls {
   position: relative;
   min-width: 0;
   flex: 0 1 auto;
+  max-width: 100%;
 }
 
 .composer-model-trigger {
@@ -2358,9 +2412,9 @@ html[data-os="win"] .win-controls {
   background: var(--bg-panel);
   color: var(--text-primary);
   font-size: 12px;
-  width: 100%;
-  max-width: 175px;
+  max-width: clamp(118px, 22cqi, 185px);
   min-width: 0;
+  overflow: hidden;
   transition: border-color 0.15s, background 0.15s;
 }
 
@@ -2383,6 +2437,8 @@ html[data-os="win"] .win-controls {
 }
 
 .model-trigger-name {
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2543,6 +2599,23 @@ html[data-os="win"] .win-controls {
 .model-source-badge.user {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.model-source-badge.discovered {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.model-source-badge.provider,
+.model-source-badge.builtin {
+  background: rgba(37, 99, 235, 0.1);
+  color: #2563eb;
+}
+
+html[data-theme="dark"] .model-source-badge.provider,
+html[data-theme="dark"] .model-source-badge.builtin {
+  background: rgba(96, 165, 250, 0.16);
+  color: #93c5fd;
 }
 
 .model-source-badge.fallback {
@@ -5119,8 +5192,8 @@ html[data-os="win"] .win-controls {
   line-height: 1.45;
 }
 
-/* 窄窗口下输入栏规范两行对齐，防止左组按钮溢出遮挡右组 */
-@container composer (max-width: 820px) {
+/* 非全屏及窄窗口下输入栏规范两行对齐，防止右侧模型选择器与发送按钮挤压/遮挡左侧协同编排按钮 */
+@container composer (max-width: 880px) {
   .composer-bar {
     flex-wrap: wrap;
     row-gap: 7px;
@@ -5138,8 +5211,32 @@ html[data-os="win"] .win-controls {
     border-top: 1px dashed var(--border-hairline);
   }
 
+  .composer-model-wrap {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
   .composer-model-trigger {
-    max-width: none;
+    max-width: min(260px, 100%);
+  }
+
+  .composer-model-popover {
+    left: 0;
+    right: auto;
+    width: min(348px, calc(100cqi - 8px));
+  }
+}
+
+@container composer (max-width: 420px) {
+  .composer-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  /* 极窄宽度下右侧对齐时弹窗改回右对齐，防止向右溢出 */
+  .composer-model-popover {
+    left: auto;
+    right: 0;
   }
 }
 

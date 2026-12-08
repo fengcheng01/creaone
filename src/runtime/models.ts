@@ -3,8 +3,12 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText } from 'ai';
 import type { LanguageModel } from 'ai';
-import { DEFAULT_CONTEXT_WINDOW, isLoopbackUrl } from '../shared/contract.ts';
-import type { ApiType, HostBridge, Input, ModelDiscoverItem, ModelProvider } from '../shared/contract.ts';
+import { isLoopbackUrl } from '../shared/contract.ts';
+import type {
+  ApiType, ContextWindowResolution, HostBridge, Input, ListModelContextWindowsResult, ModelContextWindowItem,
+  ModelDiscoverItem, ModelProvider,
+} from '../shared/contract.ts';
+import { resolveContextWindow as resolveContextWindowResolution } from '../shared/context-window.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 
@@ -27,13 +31,9 @@ function positiveInteger(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
+/** 单模型上下文窗口数值解析（显式发现值优先，缺失时按型号规则与默认估算） */
 export function resolveContextWindow(modelId: string, explicitWindow?: number) {
-  const id = modelId.toLowerCase();
-  return positiveInteger(explicitWindow)
-    ?? (/^group\//u.test(id) ? 1_000_000
-      : /^(mimo-|glm-5|auto\/)/u.test(id) ? 256_000
-      : /^claude-/u.test(id) ? 200_000
-      : DEFAULT_CONTEXT_WINDOW);
+  return resolveContextWindowResolution({ modelId, discovered: explicitWindow }).tokens;
 }
 
 /** 解析 Anthropic 协议下显式传给 AI SDK 的最大输出 token 上限，避免未知模型回退 4096 截断 */
@@ -147,11 +147,52 @@ export class Models {
   rememberContextWindows(baseUrl: string, apiType: ApiType, models: ModelDiscoverItem[]) {
     const windows = new Map(models.flatMap(({ id, contextWindow }) => contextWindow === undefined ? [] : [[id, contextWindow]]));
     this.contextWindows.set(apiType + ':' + baseUrl.replace(/\/+$/u, ''), windows);
+    // 发现值落库持久化，重启后仍保留上次 /v1/models 真实上报值。
+    this.store.saveDiscoveredContextWindows(apiType, baseUrl, Object.fromEntries(windows));
   }
 
-  contextWindow({ id, provider }: ModelSelection) {
+  private discoveredWindow(provider: ModelProvider, modelId: string) {
     const key = provider.apiType + ':' + provider.baseUrl.replace(/\/+$/u, '');
-    return resolveContextWindow(id, this.contextWindows.get(key)?.get(id));
+    return this.contextWindows.get(key)?.get(modelId) ?? this.store.discoveredContextWindows()[key]?.windows[modelId];
+  }
+
+  /** 统一解析单模型上下文窗口（用户覆盖 > 发现缓存 > 供应商默认 > 内置规则 > 默认估算），携带来源说明 */
+  resolveContextWindow({ id, provider }: ModelSelection): ContextWindowResolution {
+    const overrides = this.store.modelContextOverrides()[provider.id] ?? {};
+    return resolveContextWindowResolution({
+      modelId: id, userOverride: overrides[id], providerDefault: overrides['*'], discovered: this.discoveredWindow(provider, id),
+    });
+  }
+
+  contextWindow(selection: ModelSelection) {
+    return this.resolveContextWindow(selection).tokens;
+  }
+
+  /** 设置页模型上下文窗口完整解析列表（含 providerId::* 星号覆盖项） */
+  listContextWindows(): ListModelContextWindowsResult {
+    const overrides = this.store.modelContextOverrides();
+    const items: ModelContextWindowItem[] = [];
+    for (const provider of this.store.providers()) {
+      const providerOverrides = overrides[provider.id] ?? {};
+      for (const modelId of provider.models) {
+        items.push({ providerId: provider.id, modelId, ...this.resolveContextWindow({ id: modelId, provider }) });
+      }
+      if (providerOverrides['*'] !== undefined) {
+        items.push({ providerId: provider.id, modelId: '*', ...resolveContextWindowResolution({ modelId: '*', providerDefault: providerOverrides['*'] }) });
+      }
+    }
+    return { items };
+  }
+
+  /** 写入或清除（tokens=0 恢复自动解析）单模型上下文窗口手动覆盖，并返回最新解析结果 */
+  setContextWindowOverride(providerId: string, modelId: string, tokens: number): ModelContextWindowItem {
+    const provider = this.store.provider(providerId);
+    if (modelId !== '*' && !provider.models.includes(modelId)) throw new ApiError(40001, '所选供应商未配置该模型');
+    this.store.setModelContextOverride(providerId, modelId, tokens);
+    const overrides = this.store.modelContextOverrides()[providerId] ?? {};
+    return modelId === '*'
+      ? { providerId, modelId, ...resolveContextWindowResolution({ modelId: '*', providerDefault: overrides['*'] }) }
+      : { providerId, modelId, ...this.resolveContextWindow({ id: modelId, provider }) };
   }
 
   maxOutputTokens(selection: ModelSelection) {

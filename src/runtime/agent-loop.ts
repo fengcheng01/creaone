@@ -33,6 +33,7 @@ import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts'
 import { persistentPermissionGate } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
 import { runSubagent, subagentInput } from './subagent-runner.ts';
+import { SessionTitleService } from './session-title.ts';
 import { collectStepStats, estimateOutputTokens, tokenRate } from './telemetry.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
 
@@ -203,7 +204,7 @@ export class AgentLoop {
   private readonly attachments?: AttachmentStore;
   private readonly active = new Map<string, ActiveTurn>();
   private readonly compactions = new Map<string, Promise<CompactSessionResult>>();
-  private readonly titles = new Set<Promise<void>>();
+  private readonly titles: SessionTitleService;
   private readonly shutdown = new AbortController();
   private readonly contextMemories = new Map<string, string>();
   readonly gate: PermissionGate;
@@ -219,6 +220,7 @@ export class AgentLoop {
     this.projectActionExecutor = projectActionExecutor;
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish);
+    this.titles = new SessionTitleService({ store, models, publish, signal: this.shutdown.signal });
   }
 
   isActive(sessionId: string) {
@@ -421,7 +423,7 @@ export class AgentLoop {
     for (const { controller } of this.active.values()) controller.abort();
     await Promise.allSettled([...this.active.values()].map(({ task }) => task));
     await Promise.allSettled(this.compactions.values());
-    await Promise.allSettled([...this.titles]);
+    await this.titles.waitIdle();
   }
 
   private async run(
@@ -436,7 +438,12 @@ export class AgentLoop {
     const scope = { sessionId, turnId };
     let text = '';
     let reasoning = '';
-    let stats = { ...session.stats, contextWindow: this.models.contextWindow(selection) };
+    const windowResolution = this.models.resolveContextWindow?.(selection);
+    let stats = {
+      ...session.stats,
+      contextWindow: windowResolution?.tokens ?? this.models.contextWindow(selection),
+      ...(windowResolution ? { contextWindowSource: windowResolution.source } : {}),
+    };
     let finalized = false;
     const afterTurn = async () => {
       if (finalized) return;
@@ -679,7 +686,11 @@ export class AgentLoop {
       signal.throwIfAborted();
       this.finish(turn, text, reasoning, 'stop', stats, stepLimitReached);
       if (!past.some(event => event.type === 'turn_completed' && event.payload.finishReason === 'stop')) {
-        this.launchTitle(sessionId, content, text, selection);
+        // 首个成功轮次自动总结会话标题（模型优先，失败降级提炼），用户手动改名后不再覆盖。
+        this.titles.schedule(sessionId, {
+          prompt: content, answer: text, selection,
+          fallbackLabel: content.trim() ? undefined : (textBlocks.length || imageAttachments.length ? '附件分析' : undefined),
+        });
       }
     } catch (error) {
       turn.executionController.abort();
@@ -1040,33 +1051,5 @@ export class AgentLoop {
     this.store.append(sessionId, 'tool', 'tool_result', event);
     this.publish('tool_result', event);
     return response;
-  }
-
-  private launchTitle(sessionId: string, question: string, answer: string, fallback: ReturnType<Models['select']>) {
-    const task = this.generateTitle(sessionId, question, answer, fallback).finally(() => this.titles.delete(task));
-    this.titles.add(task);
-  }
-
-  private async generateTitle(sessionId: string, question: string, answer: string, fallback: ReturnType<Models['select']>) {
-    try {
-      if (!this.store.get<{ id: string }>('SELECT id FROM sessions WHERE id=? AND title_auto=1', sessionId)) return;
-      const { text } = await generateText({
-        model: this.models.connect(this.models.utility(fallback)), maxOutputTokens: 80, maxRetries: 0,
-        abortSignal: AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(12_000)]),
-        system: '用简短中文描述会话主题。只输出标题，不加引号。',
-        prompt: '用户：' + question.slice(0, 2000) + '\n助手：' + answer.slice(0, 2000),
-      });
-      const title = text.trim().replace(/\s+/gu, ' ').replace(/^["“]+|["”]+$/gu, '').slice(0, 80);
-      if (!title) return;
-      const event = { sessionId, title };
-      const saved = this.store.transaction(() => {
-        if (!this.store.assignTitle(sessionId, title)) return false;
-        this.store.append(sessionId, 'system', 'session_title_updated', event);
-        return true;
-      });
-      if (saved) this.publish('session_title_updated', event);
-    } catch {
-      // 标题生成失败时保留原名，主轮次已经完成。
-    }
   }
 }

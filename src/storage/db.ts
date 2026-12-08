@@ -17,6 +17,7 @@ import type {
   WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens } from '../shared/context-window.ts';
 import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
@@ -46,6 +47,8 @@ type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: strin
 type EventRow = Omit<HistoryEvent, 'payload'> & { payloadJson: string };
 type SessionRow = Omit<Session, 'stats'> & { statsJson: string };
 export type SessionHarnessBinding = { externalSessionId: string | null; lastSyncedSeq: number };
+/** /v1/models 发现的上下文窗口持久化记录 */
+export type DiscoveredContextWindowRecord = { at: number; baseUrl: string; windows: Record<string, number> };
 export type StoredAcpHarness = {
   id: string;
   name: string;
@@ -126,16 +129,21 @@ export type LoadedPlugin = Pick<Plugin, 'id' | 'name' | 'version' | 'source' | '
 };
 export type LoadedSkill = Omit<Skill, 'enabled'>;
 
+const sessionNumericStatKeys = ['rounds', 'steps', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'totalTokens',
+  'lastContextTokens', 'contextWindow', 'tokensPerSec', 'cacheHitRate'] as const;
+
 function sessionValue({ statsJson, ...row }: SessionRow): Session {
   const stats: SessionStats = {
     rounds: 0, steps: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0,
     lastContextTokens: 0, contextWindow: DEFAULT_CONTEXT_WINDOW, tokensPerSec: 0, cacheHitRate: 0,
   };
   const saved = JSON.parse(statsJson) as Partial<SessionStats> | null;
-  for (const key of Object.keys(stats) as (keyof SessionStats)[]) {
+  for (const key of sessionNumericStatKeys) {
     const value = saved?.[key];
     if (typeof value === 'number' && Number.isFinite(value)) stats[key] = value;
   }
+  // 保留合法的上下文窗口来源，实时同步到会话遥测。
+  if (isContextWindowSource(saved?.contextWindowSource)) stats.contextWindowSource = saved.contextWindowSource;
   return { ...row, stats };
 }
 
@@ -303,6 +311,11 @@ export class Store {
 
   assignTitle(id: string, title: string): boolean {
     return Boolean(this.run('UPDATE sessions SET title=?, title_auto=0 WHERE id=? AND title_auto=1', title, id).changes);
+  }
+
+  /** 会话标题是否仍处于「自动总结」状态（用户手动重命名后置 0，自动总结不得覆盖） */
+  isSessionTitleAuto(id: string): boolean {
+    return this.get<{ titleAuto: number }>('SELECT title_auto AS titleAuto FROM sessions WHERE id=?', id)?.titleAuto === 1;
   }
 
   updateSessionStats(id: string, stats: SessionStats) {
@@ -771,7 +784,101 @@ export class Store {
   }
 
   deleteProvider(id: string) {
-    if (!this.run('DELETE FROM model_providers WHERE id=?', id).changes) throw new ApiError(40401, '模型供应商不存在');
+    this.transaction(() => {
+      if (!this.run('DELETE FROM model_providers WHERE id=?', id).changes) throw new ApiError(40401, '模型供应商不存在');
+      // 联动清理该供应商的上下文窗口手动覆盖。
+      const overrides = this.modelContextOverrides();
+      if (id in overrides) {
+        delete overrides[id];
+        this.saveModelContextOverrides(overrides);
+      }
+    });
+  }
+
+  /** 模型上下文窗口手动覆盖：providerId -> (modelId -> tokens)，modelId '*' 表示供应商默认 */
+  modelContextOverrides(): Record<string, Record<string, number>> {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='model_context_overrides'");
+    const clean: Record<string, Record<string, number>> = {};
+    if (!row) return clean;
+    try {
+      const parsed = JSON.parse(row.value) as Record<string, unknown>;
+      for (const [providerId, entry] of Object.entries(parsed)) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const models: Record<string, number> = {};
+        for (const [modelId, tokens] of Object.entries(entry as Record<string, unknown>)) {
+          const value = normalizeContextWindowTokens(tokens);
+          if (modelId && value !== undefined) models[modelId] = value;
+        }
+        if (Object.keys(models).length) clean[providerId] = models;
+      }
+    } catch {
+      // 损坏的覆盖配置按空处理，回落到自动解析。
+    }
+    return clean;
+  }
+
+  private saveModelContextOverrides(overrides: Record<string, Record<string, number>>) {
+    this.run("INSERT INTO app_settings VALUES ('model_context_overrides',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify(overrides));
+  }
+
+  /** 写入或清除（tokens=0）单个模型的上下文窗口手动覆盖 */
+  setModelContextOverride(providerId: string, modelId: string, tokens: number) {
+    return this.transaction(() => {
+      const overrides = this.modelContextOverrides();
+      const models = { ...overrides[providerId] };
+      const value = normalizeContextWindowTokens(tokens);
+      if (value === undefined) delete models[modelId];
+      else models[modelId] = value;
+      if (Object.keys(models).length) overrides[providerId] = models;
+      else delete overrides[providerId];
+      this.saveModelContextOverrides(overrides);
+      return overrides;
+    });
+  }
+
+  /** 发现缓存（/v1/models 真实上报值）：endpointKey -> { at, baseUrl, windows }，30 天 TTL */
+  discoveredContextWindows(): Record<string, DiscoveredContextWindowRecord> {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='discovered_context_windows'");
+    const clean: Record<string, DiscoveredContextWindowRecord> = {};
+    if (!row) return clean;
+    try {
+      const parsed = JSON.parse(row.value) as Record<string, unknown>;
+      const now = Date.now();
+      for (const [key, entry] of Object.entries(parsed)) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const record = entry as { at?: unknown; baseUrl?: unknown; windows?: unknown };
+        const at = typeof record.at === 'number' && Number.isFinite(record.at) ? record.at : 0;
+        if (at <= 0 || now - at > DISCOVERED_CTX_TTL_MS) continue;
+        const windows: Record<string, number> = {};
+        for (const [modelId, tokens] of Object.entries((record.windows ?? {}) as Record<string, unknown>)) {
+          const value = normalizeContextWindowTokens(tokens);
+          if (modelId && value !== undefined) windows[modelId] = value;
+        }
+        clean[key] = { at, baseUrl: typeof record.baseUrl === 'string' ? record.baseUrl : '', windows };
+      }
+    } catch {
+      // 损坏的发现缓存按空处理。
+    }
+    return clean;
+  }
+
+  /** 落库持久化 /v1/models 发现的上下文窗口（带时间戳与 baseUrl，重启后仍可采信真实上报值） */
+  saveDiscoveredContextWindows(apiType: string, baseUrl: string, windows: Record<string, number>) {
+    return this.transaction(() => {
+      const cache = this.discoveredContextWindows();
+      const key = apiType + ':' + baseUrl.replace(/\/+$/u, '');
+      const clean: Record<string, number> = {};
+      for (const [modelId, tokens] of Object.entries(windows)) {
+        const value = normalizeContextWindowTokens(tokens);
+        if (modelId && value !== undefined) clean[modelId] = value;
+      }
+      if (Object.keys(clean).length) cache[key] = { at: Date.now(), baseUrl, windows: clean };
+      else delete cache[key];
+      this.run("INSERT INTO app_settings VALUES ('discovered_context_windows',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        JSON.stringify(cache));
+      return cache;
+    });
   }
 
   extensions() {
