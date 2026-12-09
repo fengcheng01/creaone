@@ -41,6 +41,8 @@ interface NodeInspectorDrawerProps {
   onRevertCheckpoint?: (checkpointId: string, filePath?: string) => void;
   onJumpToRightDiff?: () => void;
   onUpdateNode: (nodeId: string, patch: Partial<WorkflowGraphNode>) => void;
+  /** 保存单个节点配置并立即持久化（运行时也可用） */
+  onSaveNodeConfig?: (nodeId: string, patch: Partial<WorkflowGraphNode>) => void;
   onDeleteNode: (nodeId: string) => void;
   onUpdateEdge: (edgeId: string, patch: Partial<WorkflowGraphEdge>) => void;
   onDeleteEdge: (edgeId: string) => void;
@@ -133,6 +135,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   onUpdateEdge,
   onDeleteEdge,
   onRetryStage,
+  onSaveNodeConfig,
   retryingStage = false
 }) => {
   const [runtimeTab, setRuntimeTab] = useState<RuntimeDrawerTab>("trace");
@@ -731,7 +734,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                   type="button"
                   className="btn btn-subtle"
                   onClick={() =>
-                    onUpdateNode(selectedNode.id, {
+                    (onSaveNodeConfig ?? onUpdateNode)(selectedNode.id, {
                       harnessId: retryEngine,
                       modelId: retryModel,
                       reasoning: retryReasoning === "auto" ? undefined : retryReasoning

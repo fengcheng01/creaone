@@ -397,6 +397,23 @@ export const OrchestratorStudio: React.FC = () => {
     setIsDirty(true);
   }, []);
 
+  /** 保存单个节点配置并立即持久化（运行时/设计态均可用，并同步到编排 profile） */
+  const handleSaveNodeConfig = useCallback(
+    async (nodeId: string, patch: Partial<WorkflowGraphNode>) => {
+      const current = draftGraphRef.current;
+      const next: WorkflowGraphRecord = {
+        ...current,
+        nodes: current.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n))
+      };
+      draftGraphRef.current = next;
+      setDraftGraph(next);
+      const ok = await persistDraftGraph(next);
+      if (ok) pushToast("已保存该节点配置（引擎 / 模型 / 思考等级）");
+      else pushToast("节点配置保存失败", "error");
+    },
+    [persistDraftGraph, pushToast]
+  );
+
   /** 删除单节点及其关联连线 */
   const handleDeleteNode = useCallback(
     (nodeId: string) => {
@@ -1262,6 +1279,7 @@ export const OrchestratorStudio: React.FC = () => {
           onRevertCheckpoint={(cpId, filePath) => void handleRevertCheckpoint(cpId, filePath)}
           onJumpToRightDiff={handleJumpToRightDiff}
           onUpdateNode={handleUpdateNode}
+          onSaveNodeConfig={(nodeId, patch) => void handleSaveNodeConfig(nodeId, patch)}
           onDeleteNode={handleDeleteNode}
           onUpdateEdge={handleUpdateEdge}
           onDeleteEdge={handleDeleteEdge}
