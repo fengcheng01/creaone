@@ -505,19 +505,19 @@ export class OrchestratorEngine {
     const riskLevel = assessment?.riskLevel ?? tool.riskLevel;
     const confirm = tool.guardrail === 'force_confirm' || assessment?.guardrail === 'force_confirm';
     if (mode === 'read_only' && (riskLevel !== 'L1' || tool.writePaths?.length || confirm)) return false;
+    const permissionMode = this.store.session(sessionId).permissionMode;
     // 窄规则：隔离工作树内的“纯文件写入”PowerShell 命令（Set-Content/Out-File 等）属低风险（只改副本），自动放行，避免逐次审批；
     // 含删除/进程/系统配置/git 等危险动词仍走审批；硬性护栏（hard_deny）已在上面直接拒绝。
     const safeFileWriteCmdlet = shell
       && /(?:Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Tee-Object)\b/iu.test(tool.commandOrPath)
       && !/(?:Remove-Item|Rename-Item|Move-Item|Invoke-Expression|Invoke-WebRequest|Start-Process|Stop-Process|Set-ItemProperty|New-ItemProperty|reg(?:\.exe)?\s|sc(?:\.exe)?\s|net(?:\.exe)?\s|git\s|schtasks|bcdedit|takeown|icacls)/iu.test(tool.commandOrPath);
-    // 工作树内的“纯只读复合命令”（如 git status && git log、ls && echo）也自动放行；含写/删/改或未知命令仍逐次审批。
+    // 工作树内的“纯只读复合命令”（如 git status && git log、ls && echo）在“完整访问”模式下自动放行；含写/删/改或未知命令仍逐次审批。
     const readOnlySegment = /^(?:git\s+(?:status|log|diff|show|branch|rev-parse|ls-files|blame|config\s+--get)|ls|dir|cat|head|tail|grep|rg|find|echo|pwd|wc|stat|file|type|where|cd)\b/iu;
     const segments = tool.commandOrPath.split(/&&|\|\||[;|]/u).map(part => part.trim()).filter(Boolean);
-    const readOnlyCompound = shell && segments.length > 1
+    const readOnlyCompound = shell && permissionMode === 'full' && segments.length > 1
       && segments.every(segment => readOnlySegment.test(segment))
       && !/(?:>>?|\brm\b|\bdel\b|\bmv\b|\bcp\b|mkdir|touch|Set-Content|Out-File|Add-Content|Remove-Item|New-Item)/iu.test(tool.commandOrPath);
     if (worktreeRoot && !outside && mode !== 'read_only' && confirm && (safeFileWriteCmdlet || readOnlyCompound)) return true;
-    const permissionMode = this.store.session(sessionId).permissionMode;
     if (worktreeRoot && !outside && !confirm && (riskLevel !== 'L3' || permissionMode === 'full')) return true;
     return this.options.gate.wait({ ...tool, sessionId, turnId, taskId: work.task.id, workspaceId: work.session.workspaceId,
       permissionMode, riskLevel, outsideWorkspace: outside,

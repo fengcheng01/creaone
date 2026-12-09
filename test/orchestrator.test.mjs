@@ -85,7 +85,7 @@ test('Worktree 完整访问仅放行普通 L3，Worker 轨迹保留当前工具�
     const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 15_000 });
     assert.equal(done.status, 'completed', done.errorMessage);
   }
-  assert.deepEqual(results, [true, true, false, false, false, true, false, false, false, false]);
+  assert.deepEqual(results, [true, true, true, false, false, true, false, false, false, false]);
   assert.equal(approvals.some(item => item.commandOrPath === 'dir /b'), false);
   const ordinary = approvals.filter(item => item.commandOrPath === 'git config user.name');
   assert.equal(ordinary.length, 1);
