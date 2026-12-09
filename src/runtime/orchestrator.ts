@@ -506,6 +506,9 @@ export class OrchestratorEngine {
     const confirm = tool.guardrail === 'force_confirm' || assessment?.guardrail === 'force_confirm';
     if (mode === 'read_only' && (riskLevel !== 'L1' || tool.writePaths?.length || confirm)) return false;
     const permissionMode = this.store.session(sessionId).permissionMode;
+    // 完整访问(full)模式下，Worker 在当前工作区/工作树内的写/删/改命令一律放行（这是用户显式授权的模式）；
+    // 仅对工作区外、硬性危险项(hard_deny，如提权/系统/凭据/删根) 及只读 worker 继续拦截/审批。
+    if (permissionMode === 'full' && !outside && mode !== 'read_only') return true;
     // 窄规则：隔离工作树内的“纯文件写入”PowerShell 命令（Set-Content/Out-File 等）属低风险（只改副本），自动放行，避免逐次审批；
     // 含删除/进程/系统配置/git 等危险动词仍走审批；硬性护栏（hard_deny）已在上面直接拒绝。
     const safeFileWriteCmdlet = shell
