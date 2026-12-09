@@ -111,8 +111,12 @@ export class FileTools {
   private entries(path: string) {
     const directory = this.resolve(path);
     if (!fileInfo(directory)?.isDirectory()) throw new ApiError(40001, '需要目录路径');
-    return readdirSync(directory, { withFileTypes: true })
-      .filter(entry => entry.isDirectory() || entry.isFile());
+    try {
+      return readdirSync(directory, { withFileTypes: true })
+        .filter(entry => entry.isDirectory() || entry.isFile());
+    } catch {
+      return [];
+    }
   }
 
   private visible(path: string, rejectLinks = false) {
@@ -145,14 +149,17 @@ export class FileTools {
     const results: string[] = [];
     const queue = [start];
     const maxScanned = 10_000;
+    // 硬时间预算：避免在超大目录（如 Rust target、node_modules）上长时间同步阻塞主线程，导致工具不返回、停止也卡死。
+    const deadline = Date.now() + 1500;
     let scanned = 0;
     while (queue.length) {
+      if (Date.now() > deadline) return { paths: results, truncated: true };
       const directory = queue.pop()!;
       for (const entry of this.entries(directory)) {
         if (++scanned > maxScanned || results.length === limit) return { paths: results, truncated: true };
         const target = join(directory, entry.name);
         if (!this.visible(target)) continue;
-        if (entry.isDirectory() && entry.name !== '.git' && entry.name !== 'node_modules') queue.push(target);
+        if (entry.isDirectory() && !ignoredTextDirectories.has(entry.name)) queue.push(target);
         if (entry.isFile() && (pattern ? pattern.test(entry.name) : entry.name.toLowerCase().includes(query.toLowerCase()))) {
           results.push(this.displayPath(target));
         }

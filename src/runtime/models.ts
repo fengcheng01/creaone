@@ -6,7 +6,7 @@ import type { LanguageModel } from 'ai';
 import { isLoopbackUrl } from '../shared/contract.ts';
 import type {
   ApiType, ContextWindowResolution, HostBridge, Input, ListModelContextWindowsResult, ModelContextWindowItem,
-  ModelDiscoverItem, ModelProvider,
+  ModelDiscoverItem, ModelProvider, ReasoningLevel,
 } from '../shared/contract.ts';
 import { resolveContextWindow as resolveContextWindowResolution } from '../shared/context-window.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -19,6 +19,24 @@ export function publicProvider({ keyCipher, ...provider }: ModelProvider) {
 interface ModelSelection {
   id: string;
   provider: ModelProvider;
+}
+
+/**
+ * 将「思考等级」映射为 AI SDK 的 providerOptions。
+ * - OpenAI 系列：reasoningEffort（low/medium/high）
+ * - Anthropic：thinking.budgetTokens（仅对明确的思考型模型启用，避免不支持的模型报错）
+ * - openai-compatible 及其它：无法确定能力，返回 undefined（自动忽略）
+ */
+export function reasoningProviderOptions(selection: ModelSelection, level?: ReasoningLevel): Record<string, Record<string, unknown>> | undefined {
+  if (!level || level === 'auto') return undefined;
+  const effort = level === 'high' ? 'high' : level === 'medium' ? 'medium' : 'low';
+  if (selection.provider.apiType === 'openai') return { openai: { reasoningEffort: effort } };
+  if (selection.provider.apiType === 'anthropic') {
+    if (!/think|reason|claude-(?:3[.-]7|4)/iu.test(selection.id)) return undefined;
+    const budgetTokens = level === 'high' ? 8000 : level === 'medium' ? 3000 : 1024;
+    return { anthropic: { thinking: { type: 'enabled', budgetTokens } } };
+  }
+  return undefined;
 }
 
 type DiscoveredModel = ModelDiscoverItem & { label: string; ownedBy: string; isRoutingGroup: boolean };

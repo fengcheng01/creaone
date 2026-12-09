@@ -92,7 +92,8 @@ type CreateWorkflowRun = Pick<WorkflowRun, 'sessionId' | 'workspaceId' | 'turnId
 const mutableWorkflowColumns = {
   status: 'status', currentPhase: 'current_phase', round: 'round', specMd: 'spec_md', tasksMd: 'tasks_md',
   reviews: 'reviews_json', stages: 'stages_json', finalReportMd: 'final_report_md', haltReason: 'halt_reason',
-  checkpointIds: 'checkpoint_ids_json', errorMessage: 'error_message',
+  checkpointIds: 'checkpoint_ids_json', errorMessage: 'error_message', profileSnapshot: 'profile_snapshot_json',
+  maxRounds: 'max_rounds',
 } as const;
 export type WorkflowRunPatch = Partial<Pick<WorkflowRun, keyof typeof mutableWorkflowColumns>> & WorkflowVisual;
 const workflowColumns = 'id, session_id AS sessionId, workspace_id AS workspaceId, turn_id AS turnId, mode, prompt, ' +
@@ -662,7 +663,7 @@ export class Store {
     const setters = keys.map(key => mutableWorkflowColumns[key] + '=?');
     const values: SQLInputValue[] = keys.map(key => {
       const value = patch[key]!;
-      return Array.isArray(value) ? JSON.stringify(value) : value;
+      return (Array.isArray(value) || key === 'profileSnapshot' ? JSON.stringify(value) : value) as SQLInputValue;
     });
     if (activeEdgeIds !== undefined || loopTriggered !== undefined) {
       setters.push("runtime_visual_json=json_patch(COALESCE(runtime_visual_json,'{}'), ?)");

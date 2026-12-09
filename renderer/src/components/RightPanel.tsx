@@ -380,14 +380,10 @@ export const RightPanel: React.FC = () => {
     [snapshots, checkpoints, turnHarnessMap, sessionTasks]
   );
 
-  /** 当变更文件列表更新时默认选中第一条 */
+  /** 变更文件列表更新时，若当前展开的文件已不存在则清除选择（默认不展开，点击文件时才就地展开） */
   useEffect(() => {
-    if (diffTimeline.items.length === 0) {
+    if (selectedDiffKey && !diffTimeline.items.some((s) => s.key === selectedDiffKey)) {
       setSelectedDiffKey(null);
-      return;
-    }
-    if (!selectedDiffKey || !diffTimeline.items.some((s) => s.key === selectedDiffKey)) {
-      setSelectedDiffKey(diffTimeline.items[0].key);
     }
   }, [diffTimeline.items, selectedDiffKey]);
 
@@ -450,7 +446,7 @@ export const RightPanel: React.FC = () => {
   const browserModeMismatch = Boolean(browserState && selectedBrowserMode !== browserState.mode);
 
   const activeDiffItem: UnifiedDiffFileItem | null = useMemo(
-    () => diffTimeline.items.find((s) => s.key === selectedDiffKey) ?? diffTimeline.items[0] ?? null,
+    () => diffTimeline.items.find((s) => s.key === selectedDiffKey) ?? null,
     [diffTimeline.items, selectedDiffKey]
   );
 
@@ -1040,10 +1036,10 @@ export const RightPanel: React.FC = () => {
                                   ? "var(--green)"
                                   : "var(--accent)";
                             return (
+                              <React.Fragment key={item.key}>
                               <div
-                                key={item.key}
                                 className={`diff-file-row ${activeDiffItem?.key === item.key ? "active" : ""}`}
-                                onClick={() => setSelectedDiffKey(item.key)}
+                                onClick={() => setSelectedDiffKey((prev) => (prev === item.key ? null : item.key))}
                               >
                                 <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                                   <span style={{ color: statusColor, fontWeight: 700 }}>
@@ -1092,6 +1088,32 @@ export const RightPanel: React.FC = () => {
                                   )}
                                 </div>
                               </div>
+                              {activeDiffItem?.key === item.key && (
+                                <div className="diff-inline-panel">
+                                  <div className="diff-code diff-code-inline">
+                                    {diffLines.length === 0 ? (
+                                      <div style={{ padding: 10, color: "var(--text-muted)" }}>无文本 Diff 差异内容</div>
+                                    ) : (
+                                      diffLines.map((line, idx) => {
+                                        const cls =
+                                          line.kind === "hunk"
+                                            ? "diff-line diff-hunk"
+                                            : line.kind === "add"
+                                              ? "diff-line diff-add"
+                                              : line.kind === "del"
+                                                ? "diff-line diff-del"
+                                                : "diff-line";
+                                        return (
+                                          <div key={idx} className={cls}>
+                                            <span>{line.text || " "}</span>
+                                          </div>
+                                        );
+                                      })
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                              </React.Fragment>
                             );
                           })}
                         </div>
@@ -1100,66 +1122,6 @@ export const RightPanel: React.FC = () => {
                   </div>
                 )}
               </div>
-
-              {activeDiffItem && (
-                <div className="panel-card anim-in">
-                  <div className="panel-title">
-                    <span
-                      style={{
-                        fontFamily: "var(--font-mono)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap"
-                      }}
-                      title={activeDiffItem.filePath}
-                    >
-                      {activeDiffItem.filePath}
-                    </span>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                      <span
-                        className={`harness-badge tone-${
-                          resolveHarnessDisplayMeta(activeDiffItem.harnessId, harnesses).badgeTone
-                        }`}
-                      >
-                        {resolveHarnessDisplayMeta(activeDiffItem.harnessId, harnesses).shortLabel}
-                      </span>
-                      <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
-                        {activeDiffItem.source === "worktree_task"
-                          ? activeDiffItem.taskStatus === "merged"
-                            ? "Worktree 已合并"
-                            : activeDiffItem.taskStatus === "discarded"
-                              ? "Worktree 已丢弃"
-                              : "Worktree Diff"
-                          : activeDiffItem.reverted
-                            ? "已恢复回滚"
-                            : "Unified Diff"}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="diff-code">
-                    {diffLines.length === 0 ? (
-                      <div style={{ padding: 10, color: "var(--text-muted)" }}>无文本 Diff 差异内容</div>
-                    ) : (
-                      diffLines.map((line, idx) => {
-                        const cls =
-                          line.kind === "hunk"
-                            ? "diff-line diff-hunk"
-                            : line.kind === "add"
-                              ? "diff-line diff-add"
-                              : line.kind === "del"
-                                ? "diff-line diff-del"
-                                : "diff-line";
-                        return (
-                          <div key={idx} className={cls}>
-                            <span>{line.text || " "}</span>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                </div>
-              )}
             </>
           )}
 

@@ -18,7 +18,8 @@ import {
   type PendingApprovalRecord,
   type SceneConfig,
   type WorkflowRun,
-  type WorkflowRunMode
+  type WorkflowRunMode,
+  type ReasoningLevel
 } from "../types/contract";
 import {
   AttachmentLightbox,
@@ -33,6 +34,7 @@ import {
   MAX_ATTACHMENTS_PER_MESSAGE,
   classifyClipboard,
   createLocalAttachmentId,
+  draftsToAttachmentInputs,
   isServerAttachmentId
 } from "../utils/attachments";
 import {
@@ -838,6 +840,8 @@ export const ChatStage: React.FC = () => {
     magpieStatus,
     selectedModelKey,
     setSelectedModelKey,
+    reasoningLevel,
+    setReasoningLevel,
     harnesses,
     activeHarness,
     activeHarnessInfo,
@@ -896,6 +900,35 @@ export const ChatStage: React.FC = () => {
     images: LightboxImageItem[];
     initialIndex: number;
   } | null>(null);
+  const [docViewer, setDocViewer] = useState<{ title: string; content: string } | null>(null);
+  // 文档侧边栏可拖拽调宽并记忆
+  const [docViewerWidth, setDocViewerWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("creaone.docViewer.width"));
+      if (Number.isFinite(saved) && saved >= 420 && saved <= 1200) return saved;
+    } catch { /* 忽略存储读取失败 */ }
+    return 760;
+  });
+  const handleDocViewerResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = docViewerWidth;
+    const onMove = (ev: PointerEvent) => {
+      // 抽屉在右侧：左缘向左拖（clientX 变小）应加宽
+      const next = Math.min(1200, Math.max(420, startWidth + (startX - ev.clientX)));
+      setDocViewerWidth(next);
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      setDocViewerWidth((w) => {
+        try { localStorage.setItem("creaone.docViewer.width", String(w)); } catch { /* 忽略存储写入失败 */ }
+        return w;
+      });
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
   const [copiedUserEntryId, setCopiedUserEntryId] = useState<string | null>(null);
   const [editingMessageMeta, setEditingMessageMeta] = useState<{ entryId: string; preview: string } | null>(null);
   const [draftBeforeEdit, setDraftBeforeEdit] = useState<string | null>(null);
@@ -919,6 +952,19 @@ export const ChatStage: React.FC = () => {
     () => attachments.some((item) => item.status === "failed"),
     [attachments]
   );
+
+  /** 当前正在进行的动作摘要（用于常驻「运行中」提示条，避免用户不知道在干嘛） */
+  const liveActivity = useMemo(() => {
+    const asst = [...chatEntries].reverse().find((e) => e.role === "assistant" && e.isStreaming);
+    if (!asst) return "";
+    const runningTool = asst.toolCalls.find((t) => t.status === "running");
+    if (runningTool) return `正在执行 · ${runningTool.toolName}`;
+    const runningSub = (asst.subagents ?? []).find((s) => s.status === "running");
+    if (runningSub) return "子代理调研中";
+    if (asst.content) return "正在生成回复";
+    if (asst.reasoning) return "思考中";
+    return "思考中";
+  }, [chatEntries]);
 
   const resolveAttachmentImageUrl = useCallback(
     (sessionId: string, attachmentId: string) => apiClient.attachmentUrl(sessionId, attachmentId),
@@ -1061,10 +1107,20 @@ export const ChatStage: React.FC = () => {
     };
   }, []);
 
-  /** 消息或流水线状态更新时自动滚动到底部 */
+  /** 仅当用户停留在底部附近时才自动跟随新消息；用户上滚查看历史时不被强制拉回底部 */
+  const chatStickToBottomRef = useRef(true);
+  const chatPrevSessionRef = useRef<string | undefined>(undefined);
+  const handleChatScroll = () => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    chatStickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  };
   useEffect(() => {
     const el = chatScrollRef.current;
-    if (el) {
+    if (!el) return;
+    const sessionChanged = chatPrevSessionRef.current !== activeSession?.id;
+    chatPrevSessionRef.current = activeSession?.id;
+    if (sessionChanged || chatStickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
   }, [chatEntries, sessionWorkflows, activeSession?.id]);
@@ -1276,6 +1332,16 @@ export const ChatStage: React.FC = () => {
       textareaRef.current?.focus();
       return false;
     }
+    if (hasUploadingAttachments) {
+      pushToast("附件正在上传，请稍候再发起编排", "info");
+      return false;
+    }
+    if (hasFailedAttachments) {
+      pushToast("存在上传失败的附件，请先重试或移除", "error");
+      return false;
+    }
+    // 随编排一并提交当前就绪附件（图片/文档），后端会落地为可读文件并注入各角色任务提示
+    const attachmentInputs = draftsToAttachmentInputs(attachments);
 
     const draftKey = draftKeyForSession(activeDraftSessionId);
     setOrchestrating(true);
@@ -1295,6 +1361,7 @@ export const ChatStage: React.FC = () => {
       const run = await startWorkflow({
         prompt,
         mode,
+        ...(attachmentInputs.length > 0 ? { attachments: attachmentInputs } : {}),
         ...(fallbackUnavailableToNative ? { fallbackUnavailableToNative: true } : {})
       });
       if (!run) return false;
@@ -1302,6 +1369,8 @@ export const ChatStage: React.FC = () => {
       setPreflightBlocker(null);
       setOrchestrateBarOpen(false);
       composerTextStore.clear(draftKey);
+      // 清空已随编排提交的附件草稿
+      for (const att of attachments) removeAttachment(att.id);
       setEditingMessageMeta(null);
       setDraftBeforeEdit(null);
       setSlashSubView(null);
@@ -1646,7 +1715,13 @@ export const ChatStage: React.FC = () => {
       )}
 
       {/* 消息流区域 */}
-      <div className="chat-scroll" ref={chatScrollRef}>
+      <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}>
+        {isStreaming && (
+          <div className="chat-running-bar" role="status" aria-live="polite">
+            <span className="chat-running-dot" aria-hidden="true" />
+            <span>CreaOne 正在执行{liveActivity ? ` · ${liveActivity}` : "…"}</span>
+          </div>
+        )}
         {loadingSessionData ? (
           <div className="empty-stage">
             <div style={{ fontSize: 13, color: "var(--text-muted)" }}>正在加载会话历史与快照…</div>
@@ -1688,6 +1763,7 @@ export const ChatStage: React.FC = () => {
                   onExport={exportWorkflowMarkdown}
                   onOpenDiffPanel={handleOpenTaskDiffPanel}
                   onOpenStudio={() => openOrchestratorStudio("runtime", null, item.run.id)}
+                  onOpenDoc={(title, content) => setDocViewer({ title, content })}
                   onLinkError={(msg) => pushToast(msg, "error")}
                 />
               );
@@ -2108,20 +2184,6 @@ export const ChatStage: React.FC = () => {
           )}
 
           <div className="composer-input-row">
-            <button
-              type="button"
-              className="composer-attach-btn"
-              aria-label="添加附件"
-              title={
-                attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE
-                  ? `最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`
-                  : "添加附件（图片 / 文档，支持拖拽与粘贴）"
-              }
-              disabled={attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <span aria-hidden="true">+</span>
-            </button>
             <input
               ref={fileInputRef}
               type="file"
@@ -2150,6 +2212,21 @@ export const ChatStage: React.FC = () => {
 
           <div className="composer-bar">
             <div className="composer-tools">
+              {/* 输入框左下角：添加附件按钮（与下方工具行同行） */}
+              <button
+                type="button"
+                className="composer-attach-btn"
+                aria-label="添加附件"
+                title={
+                  attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE
+                    ? `最多 ${MAX_ATTACHMENTS_PER_MESSAGE} 个附件`
+                    : "添加附件（图片 / 文档，支持拖拽与粘贴）"
+                }
+                disabled={attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <span aria-hidden="true">+</span>
+              </button>
               {/* 输入框左下角：Agent 引擎切换选择器 */}
               <div className="composer-harness-wrap" ref={harnessPopoverWrapRef}>
                 <button
@@ -2595,6 +2672,22 @@ export const ChatStage: React.FC = () => {
                       />
                     </div>
 
+                    {activeHarness === "creaone-native" && (
+                      <div className="model-popover-reasoning">
+                        <span className="model-popover-reasoning-label">思考等级</span>
+                        <select
+                          className="form-select model-popover-reasoning-select"
+                          value={reasoningLevel}
+                          onChange={(e) => setReasoningLevel(e.target.value as ReasoningLevel)}
+                        >
+                          <option value="auto">自动（跟随模型）</option>
+                          <option value="low">低</option>
+                          <option value="medium">中</option>
+                          <option value="high">高</option>
+                        </select>
+                      </div>
+                    )}
+
                     {activeHarness !== "creaone-native" ? (
                       <>
                         {(activeHarnessInfo.models ?? []).length === 0 ? (
@@ -2879,6 +2972,40 @@ export const ChatStage: React.FC = () => {
           initialIndex={lightboxState.initialIndex}
           onClose={() => setLightboxState(null)}
         />
+      )}
+
+      {docViewer && (
+        <div className="doc-viewer-overlay" onClick={() => setDocViewer(null)}>
+          <aside
+            className="doc-viewer-panel"
+            role="dialog"
+            aria-label={docViewer.title}
+            style={{ width: docViewerWidth }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="doc-viewer-resizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖动调整文档侧边栏宽度"
+              title="拖动调整宽度（双击恢复默认）"
+              onPointerDown={handleDocViewerResizeStart}
+              onDoubleClick={() => {
+                setDocViewerWidth(760);
+                try { localStorage.setItem("creaone.docViewer.width", "760"); } catch { /* 忽略存储写入失败 */ }
+              }}
+            />
+            <div className="doc-viewer-head">
+              <span className="doc-viewer-title" title={docViewer.title}>📄 {docViewer.title}</span>
+              <button type="button" className="doc-viewer-close" onClick={() => setDocViewer(null)}>
+                ✕ 关闭
+              </button>
+            </div>
+            <div className="doc-viewer-body">
+              <MarkdownRenderer content={docViewer.content} onLinkError={(msg) => pushToast(msg, "error")} />
+            </div>
+          </aside>
+        </div>
       )}
     </main>
   );

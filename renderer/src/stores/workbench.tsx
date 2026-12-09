@@ -53,6 +53,8 @@ import {
   type GitCheckpoint,
   type HarnessId,
   type HarnessInfo,
+  type HarnessUpgradeInfo,
+  type HarnessInstallResponse,
   type HealthData,
   type MagpieStatusData,
   type McpServer,
@@ -66,6 +68,7 @@ import {
   type OrchestrationProfilePatch,
   type PendingApprovalRecord,
   type PermissionMode,
+  type ReasoningLevel,
   type ReviewChecklistItem,
   type ReviewChecklistPayload,
   type ReviewItemLevel,
@@ -99,6 +102,7 @@ import {
   type WorkflowGraphRecord,
   type WorkflowGraphsState,
   type WorkflowRun,
+  type WorkflowRetryStageInput,
   type Workspace
 } from "../types/contract";
 import {
@@ -469,6 +473,8 @@ export interface WorkbenchContextValue {
   refreshHarnesses: () => Promise<HarnessInfo[]>;
   refreshAcpPresets: () => Promise<AcpHarnessPreset[]>;
   probeHarness: (id: HarnessId) => Promise<HarnessInfo | null>;
+  checkHarnessUpdates: () => Promise<HarnessUpgradeInfo[] | null>;
+  installHarness: (id: HarnessId) => Promise<boolean>;
   updateHarnessConfig: (id: HarnessId, input: UpdateHarnessConfigInput) => Promise<HarnessInfo | null>;
   createAcpHarness: (input: CreateAcpHarnessInput) => Promise<HarnessInfo | null>;
   deleteAcpHarness: (id: HarnessId) => Promise<boolean>;
@@ -492,6 +498,8 @@ export interface WorkbenchContextValue {
     input?: OrchestrationPreflightInput
   ) => Promise<OrchestrationPreflightResult | null>;
   startWorkflow: (input: StartWorkflowInput) => Promise<WorkflowRun | null>;
+  retryWorkflowStage: (runId: string, role: string, input: WorkflowRetryStageInput) => Promise<WorkflowRun | null>;
+  continueWorkflow: (runId: string, extraRounds?: number) => Promise<WorkflowRun | null>;
   approveWorkflow: (runId: string, input: ApproveWorkflowInput) => Promise<WorkflowRun | null>;
   abortWorkflow: (runId: string) => Promise<boolean>;
   exportWorkflowMarkdown: (runId: string) => Promise<ExportWorkflowResult | null>;
@@ -510,6 +518,8 @@ export interface WorkbenchContextValue {
   ) => Promise<ModelContextWindowItem | null>;
   selectedModelKey: string;
   setSelectedModelKey: (key: string) => void;
+  reasoningLevel: ReasoningLevel;
+  setReasoningLevel: (level: ReasoningLevel) => void;
   upsertModel: (input: UpsertModelProviderInput) => Promise<boolean>;
   deleteModel: (id: string) => Promise<void>;
   testModel: (id: string, modelId?: string) => Promise<{ ok: boolean; latencyMs: number; replyPreview: string } | null>;
@@ -669,6 +679,30 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [modelContextWindowsLoaded, setModelContextWindowsLoaded] = useState(false);
   const [selectedModelKeyState, setSelectedModelKeyState] = useState<string>("");
   const selectedModelKey = selectedModelKeyState;
+
+  // 每个会话单独记忆「思考等级」，默认 auto（跟随模型）
+  const [reasoningBySession, setReasoningBySession] = useState<Record<string, ReasoningLevel>>(() => {
+    try {
+      const raw = localStorage.getItem("creaone.reasoning.bySession");
+      return raw ? (JSON.parse(raw) as Record<string, ReasoningLevel>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const reasoningLevel: ReasoningLevel = (activeSessionId && reasoningBySession[activeSessionId]) || "auto";
+  const setReasoningLevel = useCallback((level: ReasoningLevel) => {
+    const key = activeSessionIdRef.current;
+    if (!key) return;
+    setReasoningBySession((prev) => {
+      const next = { ...prev, [key]: level };
+      try {
+        localStorage.setItem("creaone.reasoning.bySession", JSON.stringify(next));
+      } catch {
+        // 本机存储不可用时忽略持久化失败
+      }
+      return next;
+    });
+  }, []);
   const [magpieStatus, setMagpieStatus] = useState<MagpieStatusData | null>(null);
   const [mcpServers, setMcpServers] = useState<McpServer[]>([]);
   const [plugins, setPlugins] = useState<ExtensionPlugin[]>([]);
@@ -1497,12 +1531,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       },
       onToolCall: (p) => {
-        setChatEntries((prev) =>
-          prev.map((e) => {
+        setChatEntries((prev) => {
+          const base = prev.some((e) => e.turnId === p.turnId && e.role === "assistant")
+            ? prev
+            : [...prev, {
+                id: `turn-${p.turnId}`, role: "assistant" as const, turnId: p.turnId, content: "",
+                toolCalls: [], subagents: [], approvals: [], isStreaming: true
+              }];
+          return base.map((e) => {
             if (e.turnId !== p.turnId || e.role !== "assistant") return e;
             if (e.toolCalls.some((t) => t.callId === p.callId)) return e;
             return {
               ...e,
+              isStreaming: true,
               toolCalls: [
                 ...e.toolCalls,
                 {
@@ -1510,12 +1551,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   toolName: p.toolName,
                   args: p.args ?? {},
                   riskLevel: p.riskLevel,
-                  status: "running"
+                  status: "running" as const
                 }
               ]
             };
-          })
-        );
+          });
+        });
       },
       onToolResult: (p) => {
         setSessionEvents((prev) => {
@@ -1539,8 +1580,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             .then((list) => setMcpServers(list))
             .catch(() => {});
         }
-        setChatEntries((prev) =>
-          prev.map((e) => {
+        setChatEntries((prev) => {
+          const base = prev.some((e) => e.turnId === p.turnId && e.role === "assistant")
+            ? prev
+            : [...prev, {
+                id: `turn-${p.turnId}`, role: "assistant" as const, turnId: p.turnId, content: "",
+                toolCalls: [], subagents: [], approvals: [], isStreaming: true
+              }];
+          return base.map((e) => {
             if (e.turnId !== p.turnId || e.role !== "assistant") return e;
             const found = e.toolCalls.some((t) => t.callId === p.callId);
             const nextCalls = found
@@ -1571,8 +1618,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   }
                 ];
             return { ...e, toolCalls: nextCalls };
-          })
-        );
+          });
+        });
       },
       onApprovalRequired: (p) => {
         if (p.sessionId && activeSessionIdRef.current !== p.sessionId) return;
@@ -2966,6 +3013,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           modelId: effectiveModelId,
           harnessId: currentHarness,
           skillIds,
+          reasoning: reasoningLevel,
           attachments: attachmentInputs.length > 0 ? attachmentInputs : undefined
         });
         composerTextStore.clear(effectiveDraftKey);
@@ -3040,6 +3088,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       createSession,
       moveDraftsForNewSession,
       pushToast,
+      reasoningLevel,
       selectedHarnessModelId,
       selectedModelKey,
       selectedSkillId,
@@ -3522,6 +3571,47 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
+  /** 检测外部 Agent 引擎版本更新（联网核对最新版本，仅提示不安装） */
+  const checkHarnessUpdates = useCallback(
+    async (): Promise<HarnessUpgradeInfo[] | null> => {
+      try {
+        return await apiClient.checkHarnessUpdates();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "检查 Agent 版本更新失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 一键安装外部 Agent 引擎（后端执行固定的 npm 全局安装命令），完成后刷新该引擎状态 */
+  const installHarness = useCallback(
+    async (id: HarnessId): Promise<boolean> => {
+      try {
+        const res: HarnessInstallResponse = await apiClient.installHarness(id);
+        const harness = res.harness;
+        if (harness) {
+          setHarnesses((prev) => {
+            const exists = prev.some((h) => h.id === harness.id);
+            return exists ? prev.map((h) => (h.id === harness.id ? harness : h)) : [...prev, harness];
+          });
+        }
+        if (harness?.available) {
+          pushToast(`${harness.name} 安装并检测就绪${harness.version ? `（v${harness.version}）` : ""}`);
+        } else {
+          pushToast(`${res.result.command} 已执行，但暂未检测到可执行文件；可稍后重新检测或手动指定路径`, "info");
+        }
+        return Boolean(res.result.installed);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "一键安装失败";
+        pushToast(msg, "error");
+        return false;
+      }
+    },
+    [pushToast]
+  );
+
   /** 保存引擎配置（自定义路径与默认模型） */
   const updateHarnessConfig = useCallback(
     async (id: HarnessId, input: UpdateHarnessConfigInput): Promise<HarnessInfo | null> => {
@@ -3867,6 +3957,40 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       sessionWorkflows,
       streamingTurnId
     ]
+  );
+
+  /** 单独重跑某阶段的编排流水线，可就地覆盖该阶段的引擎/模型/思考等级 */
+  const retryWorkflowStage = useCallback(
+    async (runId: string, role: string, input: WorkflowRetryStageInput): Promise<WorkflowRun | null> => {
+      try {
+        const run = await apiClient.retryWorkflowStage(runId, role, input);
+        setSessionWorkflows((prev) => upsertWorkflowRun(prev, run));
+        pushToast("已重跑该阶段");
+        return run;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "重跑阶段失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  /** 从当前进度继续流水线（重跑审测→返工→交付）；extraRounds>0 时先提高审测轮次上限 */
+  const continueWorkflow = useCallback(
+    async (runId: string, extraRounds = 0): Promise<WorkflowRun | null> => {
+      try {
+        const run = await apiClient.continueWorkflow(runId, extraRounds);
+        setSessionWorkflows((prev) => upsertWorkflowRun(prev, run));
+        pushToast(extraRounds > 0 ? `已提高审测轮次上限（+${extraRounds}）并继续流水线` : "已继续流水线（审测→返工→交付）");
+        return run;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "继续流水线失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
   );
 
   /** 审批规划结果（确认继续、补充意见重规划或取消） */
@@ -4916,6 +5040,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     refreshHarnesses,
     refreshAcpPresets,
     probeHarness,
+    checkHarnessUpdates,
+    installHarness,
     updateHarnessConfig,
     createAcpHarness,
     deleteAcpHarness,
@@ -4936,6 +5062,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     deleteWorkflowGraph,
     preflightOrchestration,
     startWorkflow,
+    retryWorkflowStage,
+    continueWorkflow,
     approveWorkflow,
     abortWorkflow,
     exportWorkflowMarkdown,
@@ -4949,6 +5077,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setModelContextWindowOverride,
     selectedModelKey,
     setSelectedModelKey,
+    reasoningLevel,
+    setReasoningLevel,
     upsertModel,
     deleteModel,
     testModel,

@@ -5,7 +5,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { AcpHarnessPreset, HarnessId, HarnessInfo } from "../../types/contract";
+import type { AcpHarnessPreset, HarnessId, HarnessInfo, HarnessUpgradeInfo } from "../../types/contract";
 import {
   DEFAULT_ACP_PRESETS,
   formatHarnessArgsInput,
@@ -30,6 +30,8 @@ interface NewAcpFormState {
 
 const ACP_ID_PATTERN = /^acp-[a-z0-9][a-z0-9-]{1,40}$/;
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** 支持一键安装的外部引擎（与后端 install.ts 白名单保持一致） */
+const INSTALLABLE_HARNESS_IDS = new Set(["claude-code", "codex", "opencode", "zcode"]);
 
 /** 将参数输入文本解析为字符串数组（含换行按行拆分，单行按空白拆分） */
 function parseArgsInput(raw: string): string[] {
@@ -103,6 +105,8 @@ export const HarnessesTab: React.FC = () => {
     refreshHarnesses,
     refreshAcpPresets,
     probeHarness,
+    checkHarnessUpdates,
+    installHarness,
     updateHarnessConfig,
     createAcpHarness,
     deleteAcpHarness,
@@ -114,6 +118,12 @@ export const HarnessesTab: React.FC = () => {
   const draftBaselinesRef = useRef<Record<string, HarnessDraftFields>>({});
   const [savingId, setSavingId] = useState<HarnessId | null>(null);
   const [probingAll, setProbingAll] = useState(false);
+
+  // Agent 引擎版本更新探测结果（id -> 更新信息）与进行中状态
+  const [harnessUpdates, setHarnessUpdates] = useState<Record<string, HarnessUpgradeInfo>>({});
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  // 正在一键安装的引擎 id
+  const [installingId, setInstallingId] = useState<HarnessId | null>(null);
 
   // 新增自定义 ACP 引擎折叠表单状态
   const [addFormOpen, setAddFormOpen] = useState(false);
@@ -352,6 +362,43 @@ export const HarnessesTab: React.FC = () => {
     }
   };
 
+  /** 复制引擎升级命令到剪贴板（失败时以提示形式展示命令） */
+  const handleCopyUpgrade = async (command: string) => {
+    try {
+      await navigator.clipboard.writeText(command);
+      pushToast("已复制升级命令");
+    } catch {
+      pushToast(`升级命令：${command}`, "info");
+    }
+  };
+
+  /** 检查所有外部引擎的版本更新（联网核对最新版本，仅提示不自动安装） */
+  const handleCheckUpdates = async () => {
+    if (checkingUpdates) return;
+    setCheckingUpdates(true);
+    try {
+      const list = await checkHarnessUpdates();
+      if (list) {
+        setHarnessUpdates(Object.fromEntries(list.map((item) => [item.id, item])));
+        const upgradable = list.filter((item) => item.hasUpdate).length;
+        pushToast(upgradable > 0 ? `发现 ${upgradable} 个引擎有新版本` : "已完成版本检查（已是最新或需手动升级）");
+      }
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  /** 一键安装未检测到的外部引擎，安装后自动重新探测 */
+  const handleInstall = async (id: HarnessId) => {
+    if (installingId) return;
+    setInstallingId(id);
+    try {
+      await installHarness(id);
+    } finally {
+      setInstallingId(null);
+    }
+  };
+
   return (
     <>
       <div className="ext-card">
@@ -370,6 +417,14 @@ export const HarnessesTab: React.FC = () => {
               onClick={handleToggleAddForm}
             >
               {addFormOpen ? "收起添加表单" : "➕ 添加 ACP 引擎"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-subtle"
+              disabled={checkingUpdates}
+              onClick={() => void handleCheckUpdates()}
+            >
+              {checkingUpdates ? "检查更新中…" : "🧭 检查 Agent 更新"}
             </button>
             <button
               type="button"
@@ -604,6 +659,17 @@ export const HarnessesTab: React.FC = () => {
                     设为当前引擎
                   </button>
                 )}
+                {!h.available && INSTALLABLE_HARNESS_IDS.has(h.id) && (
+                  <button
+                    type="button"
+                    className="btn btn-accent"
+                    style={{ fontSize: 11.5, padding: "4px 9px" }}
+                    disabled={installingId !== null || isProbing || isDeleting}
+                    onClick={() => void handleInstall(h.id)}
+                  >
+                    {installingId === h.id ? "安装中…" : "⚡ 一键安装"}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-subtle"
@@ -684,6 +750,44 @@ export const HarnessesTab: React.FC = () => {
                 {h.capabilities.supportsOfficeAndBrowser ? "✓ 办公与工作浏览器" : "仅编码与终端工具"}
               </span>
             </div>
+
+            {/* Agent 版本更新提示（点击顶部「检查 Agent 更新」后展示，仅提示不自动安装） */}
+            {(() => {
+              const u = harnessUpdates[h.id];
+              if (!u) return null;
+              const toneClass =
+                u.status === "update-available"
+                  ? "tone-update"
+                  : u.status === "latest"
+                    ? "tone-latest"
+                    : u.status === "manual"
+                      ? "tone-manual"
+                      : "tone-unknown";
+              const text =
+                u.status === "update-available"
+                  ? `可升级：当前 ${u.currentVersion ?? "未知"} → 最新 ${u.latestVersion}`
+                  : u.status === "latest"
+                    ? `已是最新版本${u.latestVersion ? ` ${u.latestVersion}` : ""}`
+                    : u.status === "manual"
+                      ? u.note || "该引擎需按官方渠道手动升级"
+                      : "未能获取最新版本（可手动升级）";
+              return (
+                <div className="harness-update-row">
+                  <span className={`harness-update-badge ${toneClass}`}>{text}</span>
+                  {u.upgradeCommand && (
+                    <button
+                      type="button"
+                      className="harness-update-cmd"
+                      title={`复制升级命令：${u.upgradeCommand}`}
+                      onClick={() => void handleCopyUpgrade(u.upgradeCommand as string)}
+                    >
+                      <code>{u.upgradeCommand}</code>
+                      <span>复制</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* 外部引擎配置表单 */}
             {!isNative && (

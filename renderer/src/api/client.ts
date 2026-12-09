@@ -42,6 +42,8 @@ import type {
   GitCheckpoint,
   HarnessId,
   HarnessInfo,
+  HarnessUpgradeInfo,
+  HarnessInstallResponse,
   HarnessSwitchedPayload,
   HealthData,
   InstallPluginZipResult,
@@ -99,8 +101,7 @@ import type {
   SseUserMessagePayload,
   SseWorkflowUpdatedPayload,
   StartWorkflowInput,
-  SwitchSessionHarnessInput,
-  SwitchSessionHarnessResult,
+  SwitchSessionHarnessInput,  SwitchSessionHarnessResult,
   SyncMagpieInput,
   SyncTeamBundleInput,
   TaskCompletedPayload,
@@ -127,6 +128,7 @@ import type {
   WorkflowGraphRecord,
   WorkflowGraphsState,
   WorkflowRun,
+  WorkflowRetryStageInput,
   Workspace,
   WorktreeReadyPayload
 } from "../types/contract";
@@ -433,6 +435,19 @@ class CreaOneApiClient {
   /* -------------------- M1：多 Harness 控制面与 Git Checkpoint -------------------- */
   public listHarnesses(): Promise<HarnessInfo[]> {
     return this.request<HarnessInfo[]>("/harnesses");
+  }
+
+  /** 检测外部 Agent 引擎版本更新（联网核对 npm 最新版本，仅提示不安装） */
+  public checkHarnessUpdates(): Promise<HarnessUpgradeInfo[]> {
+    return this.request<HarnessUpgradeInfo[]>("/harnesses/updates");
+  }
+
+  /** 一键安装外部 Agent 引擎（后端执行固定的 npm 全局安装命令） */
+  public installHarness(id: HarnessId): Promise<HarnessInstallResponse> {
+    return this.request<HarnessInstallResponse>(`/harnesses/${encodeURIComponent(id)}/install`, {
+      method: "POST",
+      body: JSON.stringify({})
+    });
   }
 
   public probeHarness(id: HarnessId): Promise<HarnessInfo> {
@@ -865,6 +880,22 @@ class CreaOneApiClient {
     return this.request<WorkflowRun>(`/sessions/${encodeURIComponent(sessionId)}/workflows`, {
       method: "POST",
       body: JSON.stringify(input)
+    });
+  }
+
+  /** 单独重跑某次运行的某个阶段（可就地覆盖引擎/模型/思考等级） */
+  public retryWorkflowStage(runId: string, role: string, input: WorkflowRetryStageInput): Promise<WorkflowRun> {
+    return this.request<WorkflowRun>(`/workflows/${encodeURIComponent(runId)}/stages/${encodeURIComponent(role)}/retry`, {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  /** 从当前进度继续流水线（重跑审测→返工→交付）；extraRounds>0 时先提高审测轮次上限 */
+  public continueWorkflow(runId: string, extraRounds = 0): Promise<WorkflowRun> {
+    return this.request<WorkflowRun>(`/workflows/${encodeURIComponent(runId)}/continue`, {
+      method: "POST",
+      body: JSON.stringify(extraRounds > 0 ? { extraRounds } : {})
     });
   }
 

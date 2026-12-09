@@ -12,7 +12,7 @@ import {
   revertCheckpointSchema, saveWorkspaceProjectActionsSchema, setModelContextWindowSchema,
   maxAttachmentFileBytes, NATIVE_HARNESS, orchestrationPreflightSchema, orchestrationProfilePatchSchema, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
   updateCheckSchema, updateHarnessConfigSchema, updatePatchSchema, updateWorkflowGraphSchema, VERSION,
-  workflowApproveSchema, workflowStartSchema, zipBytesLimit,
+  workflowApproveSchema, workflowContinueSchema, workflowRetryStageSchema, workflowStartSchema, zipBytesLimit,
 } from '../shared/contract.ts';
 import type {
   CreateAcpHarnessInput, DeleteAcpHarnessResult, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig, SessionStats,
@@ -39,6 +39,8 @@ import { ClaudeCodeAdapter } from './harnesses/claude-code-adapter.ts';
 import { CodexAdapter } from './harnesses/codex-adapter.ts';
 import { NativeAdapter } from './harnesses/native-adapter.ts';
 import { HarnessRegistry } from './harnesses/registry.ts';
+import { checkHarnessUpdates } from './harnesses/updates.ts';
+import { installHarness } from './harnesses/install.ts';
 import { SessionRouter } from './harnesses/session-router.ts';
 import type { HarnessAdapter } from './harnesses/types.ts';
 import { IslandBridge } from './island-bridge.ts';
@@ -214,7 +216,7 @@ export async function startRuntime({
     store, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
   });
   const pipeline = new WorkflowPipelineEngine({
-    store, registry, orchestrator, publish: streams.publish, island, titles,
+    store, registry, orchestrator, publish: streams.publish, island, titles, attachments,
     assertSessionIdle(id) {
       assertSessionAvailable(id);
       if (agent.isActive(id) || orchestrator.hasActiveTasks(id)) throw new ApiError(40301, '该会话已有进行中的轮次或协同任务');
@@ -378,10 +380,20 @@ export async function startRuntime({
         return send(res, await pipeline.abort(id));
       }
       if (action === 'export' && method === 'GET') return send(res, pipeline.exportMarkdown(id));
+      if (action === 'continue' && method === 'POST') {
+        const input = await readBody(req, workflowContinueSchema);
+        return send(res, await pipeline.continueRun(id, input.extraRounds ?? 0));
+      }
+    }
+    if (resource === 'workflows' && id && count === 5 && action === 'stages' && nested && operation === 'retry' && method === 'POST') {
+      return send(res, await pipeline.retryStage(id, nested as Parameters<typeof pipeline.retryStage>[1], await readBody(req, workflowRetryStageSchema)));
     }
 
     if (resource === 'harnesses') {
       if (count === 1 && method === 'GET') return send(res, await registry.list());
+      if (id === 'updates' && count === 2 && method === 'GET') {
+        return send(res, await checkHarnessUpdates(await registry.list(), shutdown.signal));
+      }
       if (id === 'acp' && count === 3 && action === 'presets' && method === 'GET') return send(res, ACP_HARNESS_PRESETS);
       if (id === 'acp' && count === 2 && method === 'POST') {
         const input = await readBody(req, createAcpHarnessSchema);
@@ -402,6 +414,13 @@ export async function startRuntime({
       if (count === 3 && id && action === 'probe' && method === 'POST') {
         await readBody(req, emptyBodySchema);
         return send(res, await registry.probe(id, true));
+      }
+      if (count === 3 && id && action === 'install' && method === 'POST') {
+        await readBody(req, emptyBodySchema);
+        if (!registry.has(id)) throw new ApiError(40401, '引擎不存在');
+        const result = await installHarness(id, shutdown.signal);
+        const harness = await registry.probe(id, true);
+        return send(res, { result, harness });
       }
       if (count === 3 && id && action === 'config' && method === 'PATCH') {
         const config = await readBody(req, updateHarnessConfigSchema);

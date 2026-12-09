@@ -70,6 +70,8 @@ export const OrchestratorStudio: React.FC = () => {
     resetWorkflowGraph,
     deleteWorkflowGraph,
     startWorkflow,
+    retryWorkflowStage,
+    continueWorkflow,
     approveWorkflow,
     abortWorkflow,
     exportWorkflowMarkdown,
@@ -186,6 +188,33 @@ export const OrchestratorStudio: React.FC = () => {
     }
     return sessionWorkflows[0] ?? null;
   }, [selectedRunId, sessionWorkflows]);
+
+  const [retryingStage, setRetryingStage] = useState(false);
+  /** 单独重跑某个阶段（可就地覆盖引擎/模型/思考等级） */
+  const handleRetryStage = async (
+    role: "planner" | "frontend" | "backend" | "reviewer",
+    override: { harnessId?: string; modelId?: string; reasoning?: "auto" | "low" | "medium" | "high" }
+  ) => {
+    if (!observedRun || retryingStage) return;
+    setRetryingStage(true);
+    try {
+      await retryWorkflowStage(observedRun.id, role, override);
+    } finally {
+      setRetryingStage(false);
+    }
+  };
+
+  const [continuingRun, setContinuingRun] = useState(false);
+  /** 从当前进度继续流水线（审测→返工→交付）；extraRounds>0 时先提高审测轮次上限 */
+  const handleContinueRun = async (extraRounds = 0) => {
+    if (!observedRun || continuingRun) return;
+    setContinuingRun(true);
+    try {
+      await continueWorkflow(observedRun.id, extraRounds);
+    } finally {
+      setContinuingRun(false);
+    }
+  };
 
   /** 过滤当前会话在指挥台运行态需要处理的工具风险审批队列 */
   const studioPendingApprovals = useMemo(
@@ -557,6 +586,11 @@ export const OrchestratorStudio: React.FC = () => {
   const runStatusMeta = observedRun ? resolveWorkflowStatusMeta(observedRun.status) : null;
   const haltText = observedRun ? resolveWorkflowHaltReasonLabel(observedRun.haltReason) : "";
   const isRunActive = observedRun ? isWorkflowRunActive(observedRun.status) : false;
+  // 若运行已停止但最后阶段是「已完成」，说明是熔断后重跑成功，旧的 errorMessage 已过期，不应再展示
+  const lastStageStatus = observedRun && observedRun.stages.length > 0
+    ? observedRun.stages[observedRun.stages.length - 1].status
+    : undefined;
+  const retriedAfterHalt = Boolean(observedRun && !isRunActive && lastStageStatus === "completed");
 
   return (
     <div className="studio-root">
@@ -1012,10 +1046,36 @@ export const OrchestratorStudio: React.FC = () => {
                   </button>
                 </>
               ) : observedRun.status === "halted" || observedRun.status === "failed" ? (
-                <span>
-                  <strong>⚠ 流水线已停止：</strong>
-                  {haltText || observedRun.errorMessage || "流水线已触发熔断或异常中断"}
-                </span>
+                <>
+                  <span>
+                    <strong>{retriedAfterHalt ? "⏸ 流水线已暂停：" : "⚠ 流水线已停止："}</strong>
+                    {retriedAfterHalt
+                      ? "最近阶段已重跑完成，可继续重跑其他阶段，或从失败处继续流水线"
+                      : haltText || observedRun.errorMessage || "已暂停（可重跑单个阶段后继续）"}
+                  </span>
+                  {observedRun.specMd && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-accent studio-btn-sm"
+                        disabled={continuingRun}
+                        onClick={() => void handleContinueRun(0)}
+                      >
+                        {continuingRun ? "继续运行中…" : "▶ 继续流水线（审测→返工→交付）"}
+                      </button>
+                      {observedRun.haltReason === "max_rounds_exceeded" && (
+                        <button
+                          type="button"
+                          className="btn btn-subtle studio-btn-sm"
+                          disabled={continuingRun}
+                          onClick={() => void handleContinueRun(2)}
+                        >
+                          ＋提高轮次并继续（+2）
+                        </button>
+                      )}
+                    </>
+                  )}
+                </>
               ) : (
                 <>
                   <span>
@@ -1205,6 +1265,8 @@ export const OrchestratorStudio: React.FC = () => {
           onDeleteNode={handleDeleteNode}
           onUpdateEdge={handleUpdateEdge}
           onDeleteEdge={handleDeleteEdge}
+          onRetryStage={(role, override) => void handleRetryStage(role, override)}
+          retryingStage={retryingStage}
         />
       </div>
 

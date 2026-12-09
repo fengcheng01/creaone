@@ -1,5 +1,5 @@
 import type {
-  AgentTaskMode, HarnessCapabilities, HarnessId, HarnessInfo, Input, StreamEvents, UpdateHarnessConfigInput,
+  AgentTaskMode, HarnessCapabilities, HarnessId, HarnessInfo, Input, ReasoningLevel, StreamEvents, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 
@@ -18,6 +18,7 @@ export interface HarnessTurnRequest {
   signal: AbortSignal;
   executablePath?: string;
   modelId?: string;
+  reasoning?: ReasoningLevel;
   externalSessionId?: string;
   handoffPrefix?: string;
   resumeFallbackPrefix?: string;

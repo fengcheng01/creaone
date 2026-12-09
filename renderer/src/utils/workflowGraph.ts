@@ -1148,12 +1148,25 @@ export function projectWorkflowRunVisuals(
       edgeStates[edge.id] = "active";
       continue;
     }
+    // 返工(fixing)阶段只应高亮「审测失败回跳」loop 边；否则「批准实施」这类正常入边会因下游节点在跑被误点亮。
+    if (run.status === "fixing" || run.loopTriggered) {
+      edgeStates[edge.id] = "idle";
+      continue;
+    }
     const fromVis = nodeVisuals[edge.from];
     const toVis = nodeVisuals[edge.to];
     if (fromVis?.status === "done" && toVis && toVis.status !== "idle") {
       edgeStates[edge.id] = toVis.status === "running" || toVis.status === "waiting" ? "active" : "done";
     } else {
       edgeStates[edge.id] = "idle";
+    }
+  }
+
+  // 运行已进入终态（完成/熔断/失败/中止）后，任何活动边一律降级，避免完成后线条仍在流动
+  if (run.status === "completed" || run.status === "halted" || run.status === "failed" || run.status === "cancelled") {
+    for (const edgeId of Object.keys(edgeStates)) {
+      if (edgeStates[edgeId] === "active") edgeStates[edgeId] = "done";
+      else if (edgeStates[edgeId] === "loop-active") edgeStates[edgeId] = "idle";
     }
   }
 

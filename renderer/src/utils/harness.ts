@@ -158,6 +158,30 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsOfficeAndBrowser: false
     },
     checkedAt: ""
+  },
+  {
+    id: "zcode",
+    name: "ZCode",
+    kind: "acp",
+    command: "acp-extension-zcode",
+    args: [],
+    available: false,
+    authenticated: false,
+    version: null,
+    executablePath: null,
+    configuredPath: "",
+    defaultModel: "",
+    reason: "正在检测本机 ZCode CLI 状态…",
+    models: [],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: false,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: false
+    },
+    checkedAt: ""
   }
 ];
 
@@ -195,6 +219,14 @@ export const DEFAULT_ACP_PRESETS: AcpHarnessPreset[] = [
     description: "Google Antigravity CLI（agy acp）",
     command: "agy",
     args: ["acp"],
+    defaultModel: ""
+  },
+  {
+    id: "zcode",
+    name: "ZCode (ACP)",
+    description: "智谱 Z.AI ZCode CLI（GLM 模型，经 acp-extension-zcode 桥接为 ACP）",
+    command: "acp-extension-zcode",
+    args: [],
     defaultModel: ""
   },
   {

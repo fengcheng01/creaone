@@ -22,6 +22,8 @@ export const ACP_HARNESS_PRESETS: AcpHarnessPreset[] = [
     command: 'opencode', args: ['acp'], defaultModel: '' },
   { id: 'antigravity', name: 'Antigravity (ACP)', description: 'Google Antigravity CLI（agy acp）',
     command: 'agy', args: ['acp'], defaultModel: '' },
+  { id: 'zcode', name: 'ZCode (ACP)', description: '智谱 Z.AI ZCode CLI（GLM 模型，经 acp-extension-zcode 桥接为 ACP）',
+    command: 'acp-extension-zcode', args: [], defaultModel: '' },
   { id: 'gemini-cli', name: 'Gemini CLI (ACP)', description: 'Google Gemini CLI（通过 ACP 协议接入）',
     command: 'gemini', args: ['--experimental-acp'], defaultModel: '' },
   { id: 'custom', name: '自定义本地 ACP Agent', description: '使用本机命令启动支持 ACP 的 Agent',
@@ -38,7 +40,9 @@ type ToolCall = { data: Record<string, unknown>; started: number; finished?: boo
 
 const protocolVersion = 1;
 const initializeTimeout = 12_000;
-const probeSessionTimeout = 12_000;
+const probeSessionTimeout = 45_000;
+// 部分 ACP 引擎（如 ZCode 桥接）首次 session/new 需拉取模型列表，可能耗时 20s 以上。
+const sessionCreateTimeout = 60_000;
 const closeTimeout = 2_000;
 const cancellationGrace = 1000;
 const promptTimeout = 30 * 60_000;
@@ -83,12 +87,13 @@ export function extractAcpModels(session: Record<string, unknown>): { models: Ha
   return { models: [...seen.values()], currentModel };
 }
 
-/** 创建随 CreaOne 随附启用的内置 ACP 引擎实例（DeepSeek Harness、OpenCode、Antigravity CLI）。 */
+/** 创建随 CreaOne 随附启用的内置 ACP 引擎实例（DeepSeek Harness、OpenCode、Antigravity CLI、ZCode）。 */
 export function createBuiltinAcpHarnesses(): AcpAdapter[] {
   return [
     new AcpAdapter({ id: 'deepseek-harness', name: 'DeepSeek Harness', command: 'dsh', args: ['--profile', 'acp'], presetId: 'deepseek-harness' }),
     new AcpAdapter({ id: 'opencode', name: 'OpenCode', command: 'opencode', args: ['acp'], presetId: 'opencode' }),
     new AcpAdapter({ id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], presetId: 'antigravity' }),
+    new AcpAdapter({ id: 'zcode', name: 'ZCode', command: 'acp-extension-zcode', args: [], presetId: 'zcode' }),
   ];
 }
 
@@ -279,7 +284,10 @@ export class AcpAdapter implements HarnessAdapter {
         if (!authenticated) reason = 'ACP 引擎无法创建会话，请检查登录状态与引擎设置';
       } catch {
         signal.throwIfAborted();
-        reason = 'ACP 引擎握手失败，请检查命令、参数和协议版本';
+        reason = 'ACP 引擎握手失败，请检查命令、参数和协议版本' +
+          (this.config.presetId === 'zcode'
+            ? '；ZCode 需先安装官方 ZCode CLI 并登录（凭证位于 ~/.zcode/v2/config.json），或设置环境变量 ZCODE_BIN 指向其入口'
+            : '');
       } finally {
         if (rpc) await this.disconnect(rpc);
       }
@@ -429,7 +437,7 @@ export class AcpAdapter implements HarnessAdapter {
       if (externalSessionId && init.capabilities.supportsResume && !(request.depth && request.depth > 0)) {
         try {
           const resumeMethod = init.canLoad ? 'session/load' : 'session/resume';
-          session = object(await rpc.request(resumeMethod, { ...setup, sessionId: externalSessionId }, signal));
+          session = object(await rpc.request(resumeMethod, { ...setup, sessionId: externalSessionId }, signal, sessionCreateTimeout));
           sessionId = externalSessionId;
           resumed = true;
         } catch (error) {
@@ -444,17 +452,28 @@ export class AcpAdapter implements HarnessAdapter {
         }
       }
       if (!resumed) {
-        session = object(await rpc.request('session/new', setup, signal));
+        session = object(await rpc.request('session/new', setup, signal, sessionCreateTimeout));
         sessionId = string(session.sessionId);
         if (!sessionId) throw new ApiError(50001, 'ACP 引擎未返回有效的会话标识');
       }
       trackedCallbacks.bind(sessionId);
       if (request.modelId && request.modelId !== 'default') {
+        const requestedModelId = request.modelId;
         const selection = records(session.configOptions).find(option => option.category === 'model' && option.type === 'select');
-        if (selection && selection.id && selection.currentValue !== request.modelId) {
-          await rpc.request('session/set_config_option', { sessionId, configId: selection.id, value: request.modelId }, signal);
-        } else if (!selection && session.models && object(session.models).currentModelId !== request.modelId) {
-          await rpc.request('session/set_model', { sessionId, modelId: request.modelId }, signal);
+        if (selection && selection.id && selection.currentValue !== requestedModelId) {
+          const optionValues = records(selection.options).flatMap(option =>
+            Array.isArray(option.options) ? records(option.options).map(sub => string(sub.value)) : [string(option.value)]).filter(Boolean);
+          let valueToSet = requestedModelId;
+          if (optionValues.length > 0) {
+            // 引擎给出了可选项列表时，归一化分隔符后匹配真实模型值（兼容 magpie\group 与 magpie/group）；匹配不到则快速报错，避免无效模型长时间等待。
+            const normalize = (value: string) => value.replaceAll('\\', '/');
+            const matched = optionValues.find(value => normalize(value) === normalize(requestedModelId));
+            if (!matched) throw new ApiError(40001, '所选模型不在该引擎的可用模型列表中：' + requestedModelId);
+            valueToSet = matched;
+          }
+          await rpc.request('session/set_config_option', { sessionId, configId: selection.id, value: valueToSet }, signal, sessionCreateTimeout);
+        } else if (!selection && session.models && object(session.models).currentModelId !== requestedModelId) {
+          await rpc.request('session/set_model', { sessionId, modelId: requestedModelId }, signal, sessionCreateTimeout);
         }
       }
       signal.throwIfAborted();

@@ -1,0 +1,52 @@
+/**
+ * 外部 Agent 引擎「一键安装」：对已知引擎执行固定的 npm 全局安装命令。
+ * 仅运行内置白名单命令，不接受任何用户拼接参数；安装完成后由调用方重新探测。
+ */
+import { homedir } from 'node:os';
+import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
+import { ApiError } from '../../shared/errors.ts';
+
+export interface HarnessInstallResult {
+  installed: boolean;
+  command: string;
+  output: string;
+  executablePath?: string | null;
+}
+
+type InstallSpec = { packages: string[]; bin: string; label: string };
+
+/** 各引擎对应的 npm 包与可执行名（与前端可安装清单保持一致） */
+const installSpecs: Record<string, InstallSpec> = {
+  'claude-code': { packages: ['@anthropic-ai/claude-code'], bin: 'claude', label: 'Claude Code' },
+  codex: { packages: ['@openai/codex'], bin: 'codex', label: 'Codex' },
+  opencode: { packages: ['opencode-ai'], bin: 'opencode', label: 'OpenCode' },
+  // ZCode 通过 ACP 桥接接入：acp-extension-zcode 提供 acp-extension-zcode / zcode-acp 等 bin。
+  // 该桥接会调用本机已安装并登录的 ZCode CLI（或经 ZCODE_BIN 指定）。
+  zcode: { packages: ['acp-extension-zcode'], bin: 'acp-extension-zcode', label: 'ZCode ACP 桥接' },
+};
+
+export function isInstallableHarness(id: string): boolean {
+  return Object.hasOwn(installSpecs, id);
+}
+
+export async function installHarness(id: string, signal: AbortSignal): Promise<HarnessInstallResult> {
+  const spec = installSpecs[id];
+  if (!spec) throw new ApiError(40001, '该引擎暂不支持一键安装，请参考官方文档手动安装');
+  const npm = resolveCliExecutable('npm');
+  if (!npm) throw new ApiError(40001, '未找到 npm，请先安装 Node.js / npm 后再试');
+  // --force 覆盖历史残留的同名 bin shim（如旧 @brokkai/zcode-acp 遗留导致的 EEXIST）；--ignore-scripts 规避部分包在 Windows 上不兼容的 postinstall；--no-audit/--no-fund 提速并减少噪音。
+  const args = ['install', '-g', '--force', '--ignore-scripts', '--no-audit', '--no-fund', ...spec.packages.map(pkg => pkg + '@latest')];
+  const command = 'npm ' + args.join(' ');
+  const result = await runProcess(npm, args, homedir(), signal, 5 * 60_000, process.env, { outputPolicy: 'head_tail' });
+  const output = (result.combinedOutput || [result.stdout, result.stderr].filter(Boolean).join('\n')).trim();
+  // 关键：即便 npm 因清理告警等非致命错误返回非零，只要目标可执行文件已就位即视为安装成功。
+  const executablePath = resolveCliExecutable(spec.bin);
+  if (executablePath) {
+    return { installed: true, command, output: output.slice(-2000), executablePath };
+  }
+  if (result.exitCode !== 0) {
+    const detail = output.slice(-800) || ('npm 退出码 ' + result.exitCode);
+    throw new ApiError(50001, (result.timedOut ? '安装超时：' : '安装失败：') + detail);
+  }
+  return { installed: false, command, output: output.slice(-2000), executablePath: null };
+}

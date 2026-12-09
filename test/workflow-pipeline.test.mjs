@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -373,13 +373,17 @@ for (const phase of ['implementing', 'fixing']) {
           supportsStreaming: true, supportsOfficeAndBrowser: false },
         async probe() { return { id: this.id, name: this.name, available: true, authenticated: true, defaultModel: 'test-model' }; },
         async run(request, callbacks) {
+          const writeImpl = () => {
+            try { mkdirSync(request.cwd, { recursive: true }); writeFileSync(join(request.cwd, 'impl-change.txt'), 'changed'); } catch { /* 忽略写入失败 */ }
+          };
           if (!request.input.content.startsWith('[' + phase + '/')) {
+            writeImpl();
             callbacks.emit('text_delta', { delta: '已实现' });
             return;
           }
           attempts.push(request);
           if (attempts.length === 2) {
-            if (succeeds) callbacks.emit('text_delta', { delta: '纠偏后完成' });
+            if (succeeds) { if (phase === 'implementing') writeImpl(); callbacks.emit('text_delta', { delta: '纠偏后完成' }); }
             return;
           }
           callbacks.emit('tool_call', { callId: 'c1', toolName: 'run_shell', args: {}, riskLevel: 'L3' });

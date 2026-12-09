@@ -6,6 +6,8 @@
 /** 工作场景 ID（包含内置 4 场景及用户自定义场景） */
 export type SceneType = string;
 
+/** 思考等级：auto 跟随模型默认；low/medium/high 映射推理强度 */
+export type ReasoningLevel = "auto" | "low" | "medium" | "high";
 /** 右侧上下文面板 Tab */
 export type RightTabType = "diff" | "table" | "review" | "browser" | "orchestration";
 
@@ -283,6 +285,8 @@ export interface SendMessageInput {
   modelId?: string;
   harnessId?: HarnessId;
   skillIds?: string[];
+  /** 思考等级：auto 跟随模型默认；low/medium/high 映射推理强度 */
+  reasoning?: ReasoningLevel;
   attachments?: AttachmentInput[];
   /** @deprecated 兼容旧客户端，请优先使用 attachments */
   attachedFiles?: string[];
@@ -927,6 +931,32 @@ export interface HarnessInfo {
   checkedAt: string;
 }
 
+/** 外部 Agent 引擎的版本更新提示（检测当前版本 + 联网核对最新版本，仅提示不自动安装） */
+export interface HarnessUpgradeInfo {
+  id: HarnessId;
+  name: string;
+  currentVersion: string | null;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  packageName: string | null;
+  upgradeCommand: string | null;
+  status: "latest" | "update-available" | "unknown" | "manual";
+  note?: string;
+}
+
+/** 一键安装外部 Agent 引擎的执行结果 */
+export interface HarnessInstallResult {
+  installed: boolean;
+  command: string;
+  output: string;
+}
+
+/** 一键安装响应（安装结果 + 安装后重新探测的引擎信息） */
+export interface HarnessInstallResponse {
+  result: HarnessInstallResult;
+  harness: HarnessInfo;
+}
+
 /** 更新引擎配置请求体（PATCH /api/v1/harnesses/:id/config） */
 export interface UpdateHarnessConfigInput {
   executablePath?: string;
@@ -959,7 +989,7 @@ export interface CreateAcpHarnessInput {
   args?: string[];
   env?: Record<string, string>;
   defaultModel?: string;
-  presetId?: "deepseek-harness" | "opencode" | "antigravity" | "gemini-cli" | "custom" | (string & {});
+  presetId?: "deepseek-harness" | "opencode" | "antigravity" | "gemini-cli" | "zcode" | "custom" | (string & {});
 }
 
 /** 删除自定义 ACP 引擎响应（DELETE /api/v1/harnesses/acp/:id） */
@@ -1600,6 +1630,7 @@ export interface OrchestrationRoleConfig {
   harnessId: HarnessId;
   modelId: string;
   extraPrompt: string;
+  reasoning?: ReasoningLevel;
 }
 
 /** 全局多 Agent 编排配置规则 */
@@ -1669,6 +1700,15 @@ export interface StartWorkflowInput {
   mode?: WorkflowRunMode;
   fallbackUnavailableToNative?: boolean;
   roleOverrides?: Partial<Record<OrchestrationRoleId, { harnessId?: HarnessId; modelId?: string }>>;
+  /** 随编排一并提交的附件（图片/文档），会落地为可读文件并注入各角色任务提示 */
+  attachments?: AttachmentInput[];
+}
+
+/** 单独重跑某阶段的覆盖设置（可就地切换引擎/模型/思考等级） */
+export interface WorkflowRetryStageInput {
+  harnessId?: HarnessId;
+  modelId?: string;
+  reasoning?: ReasoningLevel;
 }
 
 /** 规划门禁审批请求体 */
@@ -1801,6 +1841,7 @@ export interface WorkflowGraphNode {
   invariant?: string;
   onFail?: "block" | `loop-to:${string}`;
   maxRounds?: number;
+  reasoning?: ReasoningLevel;
 }
 
 /** 编排图有向边定义 */

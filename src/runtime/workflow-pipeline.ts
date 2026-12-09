@@ -4,16 +4,18 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
 import type {
-  AgentTaskRecord, HarnessId, OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole,
+  AgentTaskRecord, AttachmentInput, HarnessId, OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole,
   OrchestrationProfile, OrchestrationRoleId, Publish, WorkflowApproveInput, WorkflowHaltReason, WorkflowReviewIssue,
-  WorkflowGraphEdgeKind, WorkflowReviewRound, WorkflowRun, WorkflowRunMode, WorkflowStageRecord, WorkflowStartInput,
-  WorkflowTraceEntry,
+  WorkflowGraphEdgeKind, WorkflowRetryStageInput, WorkflowReviewRound, WorkflowRun, WorkflowRunMode, WorkflowRunStatus,
+  WorkflowStageRecord, WorkflowStartInput, WorkflowTraceEntry,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles } from '../shared/orchestration-profile.ts';
 import { workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
 import { detectGitRepo } from '../storage/git-checkpoints.ts';
+import { normalizeAttachments } from './attachment-prompt.ts';
+import type { AttachmentStore } from './attachments.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
 import type { IslandBridge } from './island-bridge.ts';
@@ -199,6 +201,10 @@ type Execution = {
   controller: AbortController;
   approval?: PromiseWithResolvers<WorkflowApproveInput | undefined>;
   done: PromiseWithResolvers<void>;
+  /** 用户随编排提交的附件清单文本（注入各阶段任务提示） */
+  attachmentsContext?: string;
+  /** 是否为真实 coding 工作区：为真时实现/返工阶段必须产生文件改动，否则视为空产出（避免零改动进入审测） */
+  requireImplementationFiles?: boolean;
   traceFlushTimer?: ReturnType<typeof setTimeout>;
   lastTraceFlushAt?: number;
   dirtyTraces?: boolean;
@@ -210,6 +216,7 @@ interface Options {
   orchestrator: OrchestratorEngine;
   island?: IslandBridge;
   publish: Publish;
+  attachments?: AttachmentStore;
   traceFlushIntervalMs?: number;
   /** 跨引擎统一的会话标题自动总结服务（缺省时自建降级实例） */
   titles?: SessionTitleService;
@@ -245,7 +252,8 @@ export class WorkflowPipelineEngine {
   private async probe(id: HarnessId) {
     const { registry } = this.options;
     try {
-      const info = await registry.probe(id, true);
+      // 优先使用缓存的探测结果（force=false），避免每次预检/启动都对 ACP 引擎强制重连（ZCode 建会话可达 20s+）导致严重卡顿。
+      const info = await registry.probe(id);
       if (registry.has(id)) return { ...info, defaultModel: info.defaultModel || info.models?.find(model => model.isDefault)?.id || '' };
     } catch {
       if (registry.has(id)) return { name: registry.get(id).name, defaultModel: '', available: false,
@@ -324,12 +332,14 @@ export class WorkflowPipelineEngine {
     const status = mode === 'review_only' ? 'reviewing' : 'planning';
     const turnId = randomUUID();
     const { workspaceId } = this.store.session(sessionId);
+    const attachmentsContext = this.buildAttachmentsContext(sessionId, input.attachments);
     const run = this.store.createWorkflowRun({
       sessionId, workspaceId, turnId, mode, prompt: input.prompt, status, currentPhase: status,
       maxRounds: profileSnapshot.maxReviewRounds, profileSnapshot, graphSnapshot, activeEdgeIds: [], loopTriggered: false,
     });
     const context = { sessionId, turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true };
-    const execution = { run, context, controller, done: Promise.withResolvers<void>() };
+    const execution = { run, context, controller, done: Promise.withResolvers<void>(), attachmentsContext,
+      requireImplementationFiles: this.store.workspace(workspaceId).kind === 'coding' };
     this.active.set(sessionId, execution);
     this.publish(run);
     // 默认「新会话」且用户未改名时，基于本次编排需求异步总结会话标题（失败降级提炼）。
@@ -342,6 +352,157 @@ export class WorkflowPipelineEngine {
       void execution.done.promise.catch(() => {});
     });
     return run;
+  }
+
+  /**
+   * 对已停止的某次运行单独重跑某个阶段（可就地覆盖该阶段的引擎/模型/思考等级）。
+   * 仅重跑目标阶段，成功则记录新阶段结果（实现阶段在隔离工作树下会合并改动），并把运行状态恢复到重跑前的终态，避免误把整条运行标记完成。
+   */
+  async retryStage(runId: string, role: OrchestrationRoleId, override?: WorkflowRetryStageInput): Promise<WorkflowRun> {
+    const run = this.store.workflowRun(runId);
+    const sessionId = run.sessionId;
+    if (this.active.has(sessionId)) throw new ApiError(40301, '该会话流水线正在运行，请等待结束后再重跑阶段');
+    if (!participatingRoles(run.mode).includes(role)) throw new ApiError(40001, '该阶段不属于本次运行，无法重跑');
+    const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
+    if (override) {
+      profile.roles[role] = {
+        ...profile.roles[role],
+        ...(override.harnessId ? { harnessId: override.harnessId } : {}),
+        ...(override.modelId !== undefined ? { modelId: override.modelId } : {}),
+        ...(override.reasoning ? { reasoning: override.reasoning } : {}),
+      };
+    }
+    const workspace = this.store.workspace(run.workspaceId);
+    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
+    const phase: WorkflowStageRecord['phase'] = role === 'planner' ? 'planning' : role === 'reviewer' ? 'reviewing' : 'implementing';
+    const controller = new AbortController();
+    const context: OrchestratorContext = {
+      sessionId, turnId: run.turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true,
+    };
+    const runForExec: WorkflowRun = { ...run, profileSnapshot: profile };
+    const execution: Execution = { run: runForExec, context, controller, done: Promise.withResolvers<void>(),
+      requireImplementationFiles: workspace.kind === 'coding' };
+    const priorStatus = run.status;
+    const priorPhase = run.currentPhase;
+    this.active.set(sessionId, execution);
+    const runningStatus: WorkflowRunStatus = phase === 'planning' ? 'planning' : phase === 'reviewing' ? 'reviewing' : 'implementing';
+    this.update(execution, { profileSnapshot: profile, status: runningStatus, currentPhase: runningStatus, loopTriggered: false });
+    try {
+      if (role === 'frontend' || role === 'backend') {
+        const outcome = await this.implement(execution, 'fixing', [role], isolated);
+        if (outcome) {
+          this.update(execution, { status: outcome.status as WorkflowRunStatus, currentPhase: outcome.status,
+            haltReason: outcome.haltReason ?? null, errorMessage: outcome.errorMessage ?? null });
+          return execution.run;
+        }
+      } else {
+        const instructions = role === 'planner'
+          ? '重新执行规划阶段：此前该阶段未通过或需要重跑。请重新只读检查工作区，输出完整 Markdown（以「# 规格书」和「# 任务拆解」为一级标题）。\n\n' + this.planContext(execution.run)
+          : '重新执行审测阶段：请重新审查当前工作区并按格式输出 JSON（passed/summary/issues）。\n\n' + this.planContext(execution.run);
+        const task = await this.runReadOnlyStageWithRetry(execution, phase as 'planning' | 'reviewing', role as 'planner' | 'reviewer',
+          instructions, role === 'planner' ? '规划代理未输出规格书' : '审测代理未输出审测结果');
+        if (role === 'planner') this.update(execution, parsePlan(task.summary!));
+        else this.update(execution, { reviews: [...execution.run.reviews, parseReview(task.summary!, execution.run)] });
+      }
+      // 重跑成功：清除过期错误/熔断原因，避免顶部横幅继续显示旧的失败原因（如“等待引擎响应超时”）。
+      const restoredStatus: WorkflowRunStatus = priorStatus === 'failed' ? 'halted' : priorStatus;
+      this.update(execution, { status: restoredStatus, currentPhase: priorPhase, errorMessage: null, haltReason: null });
+      return execution.run;
+    } catch (error) {
+      this.update(execution, {
+        status: controller.signal.aborted ? 'cancelled' : priorStatus === 'failed' ? 'failed' : 'halted',
+        currentPhase: priorPhase, errorMessage: apiError(error).message,
+      });
+      return execution.run;
+    } finally {
+      this.active.delete(sessionId);
+      this.options.island?.clearWorkflowGate(run.id);
+    }
+  }
+
+  /** 从当前进度继续流水线：基于已有规格直接进入「审测→返工→交付」循环（不重新规划/实现）。extraRounds>0 时先提高审测轮次上限。 */
+  async continueRun(runId: string, extraRounds = 0): Promise<WorkflowRun> {
+    let run = this.store.workflowRun(runId);
+    const sessionId = run.sessionId;
+    if (this.active.has(sessionId)) throw new ApiError(40301, '该会话流水线正在运行，请等待结束后再继续');
+    if (!run.specMd && !run.tasksMd) throw new ApiError(40001, '该运行尚无规划产物（规格书/任务拆解），无法继续');
+    const extra = Math.max(0, Math.min(10, Math.floor(extraRounds) || 0));
+    if (extra > 0) run = this.store.updateWorkflowRun(run.id, { maxRounds: Math.min(12, run.maxRounds + extra) });
+    const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
+    const workspace = this.store.workspace(run.workspaceId);
+    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
+    const controller = new AbortController();
+    const context: OrchestratorContext = {
+      sessionId, turnId: run.turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true,
+    };
+    const execution: Execution = { run: { ...run, profileSnapshot: profile }, context, controller, done: Promise.withResolvers<void>(),
+      requireImplementationFiles: workspace.kind === 'coding' };
+    this.active.set(sessionId, execution);
+    const mode = run.mode;
+    const maxRounds = run.maxRounds;
+    let outcome: RunEnd = { status: 'halted', haltReason: 'max_rounds_exceeded' };
+    try {
+      const graph = execution.run.graphSnapshot;
+      const onFail = graph && workflowRoleNode(graph, 'reviewer')?.onFail;
+      const startRound = execution.run.reviews.length + 1;
+      for (let round = startRound; round <= maxRounds; round++) {
+        const r = execution.run;
+        const implemented = r.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
+        this.update(execution, { status: 'reviewing', currentPhase: 'reviewing', round, loopTriggered: false,
+          activeEdgeIds: implemented ? edgeIds(r, 'normal', [controlNodeId(r, 'merge')], [roleNodeId(r, 'reviewer')]) : [] });
+        const task = await this.runReadOnlyStageWithRetry(execution, 'reviewing', 'reviewer',
+          '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
+          '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。' +
+          '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。\n\n' +
+          this.planContext(execution.run),
+          '审测代理未输出审测结果');
+        const previous = execution.run.reviews.at(-1);
+        const review = parseReview(task.summary!, execution.run);
+        this.update(execution, { reviews: [...execution.run.reviews, review] });
+        if (review.passed && !review.issues.some(unresolved)) { outcome = { status: 'completed' }; break; }
+        if (onFail === 'block' && review.issues.some(unresolved)) {
+          outcome = { status: 'halted', haltReason: 'max_rounds_exceeded', errorMessage: '图审测策略配置为失败即阻断' }; break;
+        }
+        if (profile.haltOnContractConflict && review.issues.some(issue => issue.owner === 'contract' && unresolved(issue))) {
+          outcome = { status: 'halted', haltReason: 'contract_conflict' }; break;
+        }
+        const issuesKey = fingerprint(review);
+        if (profile.haltOnRepeatedError && previous && issuesKey && issuesKey === fingerprint(previous)) {
+          outcome = { status: 'halted', haltReason: 'repeated_error' }; break;
+        }
+        if (round === maxRounds) { outcome = { status: 'halted', haltReason: 'max_rounds_exceeded' }; break; }
+        const roles = implementationRoles[mode].filter(role => review.issues.some(issue => issue.owner === role || issue.owner === 'contract'));
+        if (roles.length) {
+          const targets = roles.map(role => roleNodeId(r, role));
+          this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
+            activeEdgeIds: edgeIds(r, 'loop', [roleNodeId(r, 'reviewer')], targets) });
+          const oc = await this.implement(execution, 'fixing', roles, isolated, review.issues);
+          if (oc) { outcome = oc; break; }
+        }
+      }
+    } catch (error) {
+      outcome = controller.signal.aborted ? { status: 'cancelled' } : { status: 'failed', errorMessage: apiError(error).message };
+    }
+    try {
+      const { status, haltReason = null, errorMessage = null } = outcome;
+      const haltMessage = haltReason === 'max_rounds_exceeded' && errorMessage ? errorMessage : haltReason && haltMessages[haltReason];
+      const report = [
+        '## 终审报告',
+        status === 'completed' ? '流水线完成，审测通过。' : haltMessage ? haltMessage
+          : status === 'cancelled' ? '流水线已中止。' : '流水线执行失败。',
+        errorMessage === haltMessage ? null : errorMessage,
+        execution.run.reviews.at(-1)?.summary,
+        ...(execution.run.checkpointIds.length ? ['检查点：' + execution.run.checkpointIds.join('、')] : []),
+      ].filter(Boolean).join('\n\n');
+      const finalRun = execution.run;
+      this.update(execution, { status, currentPhase: status, haltReason, errorMessage, finalReportMd: report, loopTriggered: false,
+        activeEdgeIds: status === 'completed' ? edgeIds(finalRun, 'normal', [roleNodeId(finalRun, 'reviewer')], [controlNodeId(finalRun, 'delivery')]) : [] });
+      this.emitWorkflowChatResult(finalRun);
+      return execution.run;
+    } finally {
+      this.active.delete(sessionId);
+      this.options.island?.clearWorkflowGate(run.id);
+    }
   }
 
   private publish(run: WorkflowRun) {
@@ -473,11 +634,46 @@ export class WorkflowPipelineEngine {
     }
   }
 
+  /** 将用户随编排提交的附件解析为「可读路径 + 文本摘要」清单，注入各阶段任务提示（图片/文档落地为临时文件）。 */
+  private buildAttachmentsContext(sessionId: string, refs?: AttachmentInput[]): string {
+    if (!refs || refs.length === 0) return '';
+    const store = this.options.attachments;
+    const normalized = normalizeAttachments({ attachments: refs });
+    const lines: string[] = [];
+    let index = 0;
+    for (const ref of normalized) {
+      index += 1;
+      try {
+        if ('path' in ref) {
+          lines.push('[附件 #' + index + '] 工作区内文件（相对路径）: ' + ref.path);
+          continue;
+        }
+        if (!store) continue;
+        const meta = store.readMeta(sessionId, ref.id);
+        if (meta.kind !== ref.kind) continue;
+        const abs = store.materializeTemp(sessionId, ref.id);
+        const dims = meta.width && meta.height ? '，' + meta.width + '×' + meta.height : '';
+        let line = '[附件 #' + index + '] ' + (meta.kind === 'image' ? '图片' : '文件') +
+          '「' + meta.name + '」（' + meta.mime + dims + '），可读取路径: ' + abs;
+        if (meta.kind === 'file' && meta.mime.startsWith('text/')) {
+          try {
+            const text = store.text(sessionId, ref.id, meta).content;
+            if (text.trim()) line += '\n文本内容（截断）：\n' + text.slice(0, 2000);
+          } catch { /* 文本读取失败忽略，仍保留路径 */ }
+        }
+        lines.push(line);
+      } catch { /* 单个附件解析失败不影响其余附件 */ }
+    }
+    if (!lines.length) return '';
+    return '## 用户提供的附件（请结合参考）\n' + lines.join('\n') +
+      '\n\n说明：图片可直接查看或按需读取；文档/文本请用文件工具按上面的路径读取后再作答。';
+  }
+
   private async stage(execution: Execution, phase: WorkflowStageRecord['phase'], role: OrchestrationRoleId,
     instructions: string, useWorktree = false, previousToolFailure = '') {
     execution.controller.signal.throwIfAborted();
     const run = execution.run;
-    const { harnessId, modelId, extraPrompt } = run.profileSnapshot.roles[role];
+    const { harnessId, modelId, extraPrompt, reasoning } = run.profileSnapshot.roles[role];
     const stage: WorkflowStageRecord = {
       id: randomUUID(), phase, role, round: run.round, harnessId, modelId, status: 'queued', summary: '', nodeId: roleNodeId(run, role),
     };
@@ -487,8 +683,10 @@ export class WorkflowPipelineEngine {
       task = this.orchestrator.dispatchTask(execution.context, {
         workerHarness: harnessId, role,
         modelId, useWorktree, mode: phase === 'planning' || phase === 'reviewing' ? 'read_only' : 'workspace_write',
+        ...(reasoning ? { reasoning } : {}),
         taskPrompt: '[' + phase + '/' + role + '/' + run.round + ']\n' +
           '用户需求：\n' + run.prompt + '\n\n' + instructions + (extraPrompt ? '\n\n角色补充要求：\n' + extraPrompt : '') +
+          (execution.attachmentsContext ? '\n\n' + execution.attachmentsContext : '') +
           '\n\n编排文档与审测报告通过回复提交，禁止在工作区创建 .orchestrator/ 或保存流水线产物。',
       });
       this.updateStage(execution, stage.id, { taskId: task.id });
@@ -496,10 +694,15 @@ export class WorkflowPipelineEngine {
         [task] = await this.orchestrator.waitTasks(execution.context, { taskIds: [task.id], timeoutMs: 120_000 });
       } while (task.status === 'queued' || task.status === 'running');
       execution.controller.signal.throwIfAborted();
-      if ((role === 'frontend' || role === 'backend') && (phase === 'implementing' || phase === 'fixing') &&
-          task.status !== 'cancelled' && !task.summary?.trim() && task.files.length === 0) {
+      const implementationPhase = (role === 'frontend' || role === 'backend') && (phase === 'implementing' || phase === 'fixing');
+      // 隔离工作树下的初次实现必须产生真实文件改动，只回文字/计划视为空产出（重试1次后仍空则失败、不进审测）；
+      // 非隔离(串行)或返工阶段沿用原判定（无文字且无改动才算空产出），避免误伤“经核对无需改动”等场景。
+      const strictImplement = phase === 'implementing' && useWorktree;
+      const missingWork = implementationPhase && task.status !== 'cancelled' && task.files.length === 0 &&
+        (strictImplement || !task.summary?.trim());
+      if (missingWork) {
         const detail = formatStageFailureDetail(execution.run, stage.id) || previousToolFailure;
-        if (detail) throw new EmptyImplementationOutput(role, detail);
+        throw new EmptyImplementationOutput(role, detail || '未产生任何文件改动（请实际修改工作区文件，不要只汇报）');
       }
       if (task.status !== 'completed') throw new ApiError(50001,
         orchestrationRoleNames[role] + '任务未完成：' + (task.errorMessage || task.status));
@@ -525,51 +728,74 @@ export class WorkflowPipelineEngine {
   private async implement(execution: Execution, phase: 'implementing' | 'fixing', roles: ImplementationRole[],
     isolated: boolean, issues: WorkflowReviewIssue[] = []) {
     const run = execution.run;
+    // 单角色失败不再立即中止整条流水线：每个角色最多自动重试 1 次，仍失败则仅标记该阶段失败并继续推进审测/返工。
+    const retryHint = (error: unknown) => {
+      const detail = error instanceof EmptyImplementationOutput ? error.detail : apiError(error).message;
+      return error instanceof EmptyImplementationOutput
+        ? '\n\n上次尝试未产出任何文件改动（' + detail + '）。本次【必须真正修改工作区文件】（直接写入/替换文件，不要只做分析或口头汇报）；禁止使用复合命令或绝对路径，请用工作区相对路径完成实现与验证后再汇报结果。'
+        : '\n\n上次执行未成功（' + detail + '）。如遇超时或工具受限，请精简步骤、优先完成核心改动并汇报结果，避免长耗时操作。';
+    };
     const dispatch = async (role: ImplementationRole) => {
       const scope = role === 'frontend' ? '仅修改前端负责的文件' : '仅修改后端负责的文件';
       const findings = phase === 'fixing'
         ? '\n\n本轮分配给你的问题：\n' + JSON.stringify(issues.filter(issue => issue.owner === role || issue.owner === 'contract')).slice(0, 10_000)
         : '';
-      const instructions = scope + '，遵守规格和接口契约。完成必要的验证并汇报结果。\n\n' +
+      const base = scope + '，遵守规格和接口契约。**必须使用文件写入/编辑工具真正修改工作区文件并落盘**，不要只回复计划或分析；若确实无需改动，请说明可核对的依据。完成必要的验证并汇报结果。\n\n' +
         this.planContext(run) + findings;
-      try {
-        return await this.stage(execution, phase, role, instructions, isolated);
-      } catch (error) {
-        if (!(error instanceof EmptyImplementationOutput)) throw error;
-        return this.stage(execution, phase, role, instructions +
-          '\n\n上次尝试未产出有效回复或文件改动（' + error.detail + '）。' +
-          '本次禁止使用复合命令或绝对路径。请用工作区相对路径和单条简单命令完成实现与验证，并汇报结果。',
-        isolated, error.detail);
+      let lastError: unknown;
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        const hint = attempt === 1 ? '' : retryHint(lastError);
+        try {
+          return await this.stage(execution, phase, role, base + hint, isolated,
+            lastError instanceof EmptyImplementationOutput ? lastError.detail : '');
+        } catch (error) {
+          execution.controller.signal.throwIfAborted();
+          lastError = error;
+          if (attempt >= 2) throw error;
+        }
       }
+      throw lastError;
     };
+    const failures: unknown[] = [];
+    let succeeded = 0;
+    const tasks: AgentTaskRecord[] = [];
     if (!isolated) {
-      for (const role of roles) await dispatch(role);
-      return;
-    }
-    const pending = roles.map(dispatch);
-    let tasks: AgentTaskRecord[];
-    try {
-      tasks = await Promise.all(pending);
-    } catch (error) {
-      await this.orchestrator.abortSessionTasks(run.sessionId, run.turnId);
-      await Promise.allSettled(pending);
-      throw error;
-    }
-    const mergeTasks = tasks.filter(task => task.worktreePath && task.files.length);
-    if (mergeTasks.length) {
-      const from = roles.filter(role => mergeTasks.some(task => task.role === role)).map(role => roleNodeId(run, role));
-      this.update(execution, { activeEdgeIds: edgeIds(run, 'normal', from, [controlNodeId(run, 'merge')]) });
-    }
-    for (const task of mergeTasks) {
-      execution.controller.signal.throwIfAborted();
-      let merged;
-      try {
-        merged = await this.orchestrator.mergeTask(run.sessionId, task.id);
-      } catch (error) {
-        return { status: 'halted', haltReason: 'merge_conflict', errorMessage: apiError(error).message } satisfies RunEnd;
+      // 顺序实现：某角色失败不阻断其余角色，交由审测/返工继续处理。
+      for (const role of roles) {
+        try {
+          const task = await dispatch(role);
+          if (task) { tasks.push(task); succeeded++; }
+        } catch (error) {
+          execution.controller.signal.throwIfAborted();
+          failures.push(error);
+        }
       }
-      if (merged.checkpointId) this.update(execution, { checkpointIds: [...execution.run.checkpointIds, merged.checkpointId] });
+    } else {
+      // 并行实现：等待全部角色各自完成（含自动重试），不做「一个失败全部中止」，保留成功角色的工作树用于合并。
+      const settled = await Promise.allSettled(roles.map(role => dispatch(role)));
+      execution.controller.signal.throwIfAborted();
+      for (const result of settled) {
+        if (result.status === 'fulfilled' && result.value) { tasks.push(result.value); succeeded++; }
+        else if (result.status === 'rejected') failures.push(result.reason);
+      }
+      const mergeTasks = tasks.filter(task => task.worktreePath && task.files.length);
+      if (mergeTasks.length) {
+        const from = roles.filter(role => mergeTasks.some(task => task.role === role)).map(role => roleNodeId(run, role));
+        this.update(execution, { activeEdgeIds: edgeIds(run, 'normal', from, [controlNodeId(run, 'merge')]) });
+      }
+      for (const task of mergeTasks) {
+        execution.controller.signal.throwIfAborted();
+        let merged;
+        try {
+          merged = await this.orchestrator.mergeTask(run.sessionId, task.id);
+        } catch (error) {
+          return { status: 'halted', haltReason: 'merge_conflict', errorMessage: apiError(error).message } satisfies RunEnd;
+        }
+        if (merged.checkpointId) this.update(execution, { checkpointIds: [...execution.run.checkpointIds, merged.checkpointId] });
+      }
     }
+    // 所有参与角色均未成功产出时，直接以首个错误判定失败，避免「实现全失败却被审测放行」而误报完成。
+    if (succeeded === 0 && failures.length > 0) throw failures[0];
   }
 
   private planContext(run: WorkflowRun) {
@@ -721,6 +947,7 @@ export class WorkflowPipelineEngine {
       const run = execution.run;
       this.update(execution, { status, currentPhase: status, haltReason, errorMessage, finalReportMd: report, loopTriggered: false,
         activeEdgeIds: status === 'completed' ? edgeIds(run, 'normal', [roleNodeId(run, 'reviewer')], [controlNodeId(run, 'delivery')]) : [] });
+      this.emitWorkflowChatResult(run);
     } finally {
       clearTimeout(execution.traceFlushTimer);
       execution.traceFlushTimer = undefined;
@@ -728,6 +955,23 @@ export class WorkflowPipelineEngine {
       this.options.island?.clearWorkflowGate(execution.run.id);
       this.active.delete(sessionId);
     }
+  }
+
+  /** 把整条编排任务的总结（用户需求 / 规格书 / 任务拆解 / 审测记录 / 终审报告）写入会话时间线，主对话可见。 */
+  private emitWorkflowChatResult(run: WorkflowRun) {
+    let summary: string;
+    try {
+      summary = this.exportMarkdown(run.id).markdown;
+    } catch {
+      summary = run.finalReportMd || '## 编排任务总结\n\n编排已结束。';
+    }
+    const content = summary.trim() || '编排已结束。';
+    try {
+      this.store.transaction(() => {
+        this.store.append(run.sessionId, 'assistant', 'assistant_message', { turnId: run.turnId, content });
+        this.store.append(run.sessionId, 'system', 'turn_completed', { sessionId: run.sessionId, turnId: run.turnId, finishReason: 'stop' });
+      });
+    } catch { /* 写入时间线失败不影响运行结果 */ }
   }
 
   exportMarkdown(id: string) {

@@ -73,8 +73,9 @@ export function syncGraphWithProfile(graph: WorkflowGraphRecord, profile: Orches
   for (const role of orchestrationRoles) {
     const node = workflowRoleNode(graph, role);
     if (!node) continue;
-    const { harnessId, modelId, extraPrompt } = profile.roles[role];
-    settings.set(node, { harnessId, modelId, prompt: extraPrompt, ...(role === 'reviewer' && { maxRounds: profile.maxReviewRounds }) });
+    const { harnessId, modelId, extraPrompt, reasoning } = profile.roles[role];
+    settings.set(node, { harnessId, modelId, prompt: extraPrompt, ...(reasoning ? { reasoning } : {}),
+      ...(role === 'reviewer' && { maxRounds: profile.maxReviewRounds }) });
   }
   return { ...graph, nodes: graph.nodes.map(node => {
     if (node === gate) return { ...node, requireApproval: profile.requirePlanApproval };
@@ -88,7 +89,8 @@ export function extractProfilePatchFromGraph(graph: WorkflowGraphRecord, current
     presetId: graph.presetId ?? graph.id,
     roles: mapOrchestrationRoles(role => {
       const node = workflowRoleNode(graph, role);
-      return node ? { harnessId: node.harnessId, modelId: node.modelId, extraPrompt: node.prompt ?? '' } : currentProfile.roles[role];
+      return node ? { harnessId: node.harnessId, modelId: node.modelId, extraPrompt: node.prompt ?? '',
+        ...(node.reasoning ? { reasoning: node.reasoning } : {}) } : currentProfile.roles[role];
     }),
     requirePlanApproval: workflowControlNode(graph, 'gate')?.requireApproval ?? currentProfile.requirePlanApproval,
     maxReviewRounds: workflowRoleNode(graph, 'reviewer')?.maxRounds ?? currentProfile.maxReviewRounds,

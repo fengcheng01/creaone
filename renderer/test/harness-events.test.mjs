@@ -315,8 +315,12 @@ test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () =
   // 本地兜底 ACP 预设完整包含内置与自定义模板
   assert.deepEqual(
     DEFAULT_ACP_PRESETS.map((p) => p.id),
-    ["deepseek-harness", "opencode", "antigravity", "gemini-cli", "custom"]
+    ["deepseek-harness", "opencode", "antigravity", "zcode", "gemini-cli", "custom"]
   );
+
+  // zcode 作为内置 ACP 预设接入，兜底元信息解析为 acp 色调且命名正确
+  assert.equal(resolveHarnessDisplayMeta("zcode", DEFAULT_HARNESS_LIST).badgeTone, "acp");
+  assert.equal(resolveHarnessDisplayMeta("zcode", DEFAULT_HARNESS_LIST).shortLabel, "ZCode");
 
   // 内置 ACP 引擎（DeepSeek Harness / OpenCode / Antigravity）在兜底列表和元信息解析中保持完整展示
   assert.equal(resolveHarnessDisplayMeta("deepseek-harness", DEFAULT_HARNESS_LIST).badgeTone, "acp");

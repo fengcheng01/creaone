@@ -3,9 +3,9 @@ import { mkdirSync } from 'node:fs';
 import { relative } from 'node:path';
 import { z } from 'zod';
 import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
-import { agentTaskModeSchema, NATIVE_HARNESS } from '../shared/contract.ts';
+import { agentTaskModeSchema, NATIVE_HARNESS, reasoningLevelSchema } from '../shared/contract.ts';
 import type {
-  AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeTaskResult, Publish, Session, WorkflowTraceEntry,
+  AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeTaskResult, Publish, ReasoningLevel, Session, WorkflowTraceEntry,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
@@ -37,6 +37,7 @@ export const dispatchTaskSchema = z.strictObject({
   workerHarness: idSchema, role: z.string().trim().min(1).max(200),
   taskPrompt: z.string().trim().min(1).max(64_000), mode: agentTaskModeSchema.default('read_only'),
   modelId: z.string().max(256).optional(), useWorktree: z.boolean().optional(),
+  reasoning: reasoningLevelSchema.optional(),
 });
 export const waitTasksSchema = z.strictObject({
   taskIds: z.array(idSchema).min(1).max(100).optional(),
@@ -62,6 +63,7 @@ type Work = {
   captureWorkspaceDiff?: boolean;
   executablePath?: string;
   controller: AbortController;
+  reasoning?: ReasoningLevel;
   done: PromiseWithResolvers<void>;
 };
 
@@ -229,7 +231,7 @@ export class OrchestratorEngine {
 
   dispatchTask(ctx: OrchestratorContext, raw: DispatchInput) {
     this.assertMaster(ctx);
-    const { workerHarness, role, taskPrompt, mode, modelId, useWorktree } = dispatchTaskSchema.parse(raw);
+    const { workerHarness, role, taskPrompt, mode, modelId, useWorktree, reasoning } = dispatchTaskSchema.parse(raw);
     const adapter = this.options.registry.get(workerHarness);
     const session = this.store.session(ctx.sessionId);
     const { rootPath } = this.store.workspace(session.workspaceId);
@@ -249,7 +251,7 @@ export class OrchestratorEngine {
       return record;
     });
     this.active.set(task.id, { task, session, cwd, repo, adapter, executablePath: executablePath ?? undefined,
-      captureWorkspaceDiff: ctx.captureWorkspaceDiff,
+      captureWorkspaceDiff: ctx.captureWorkspaceDiff, reasoning,
       releaseAdapter: adapter.kind === 'acp' ? this.options.registry.retain(adapter) : undefined,
       controller: new AbortController(), done: Promise.withResolvers<void>() });
     this.options.publish('task_dispatched', this.turnEvent(task));
@@ -422,6 +424,7 @@ export class OrchestratorEngine {
         worker: { taskId: id, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath) },
         modelId: modelId || undefined, executablePath: work.executablePath,
+        reasoning: work.reasoning,
         systemAppend: '你是独立 Worker，角色为「' + role + '」。仅执行本任务，完成后汇报结果。' +
           (mode === 'read_only'
             ? '全程只读。严格遵守工具安全规则：1) 优先直接使用 read_file 阅读文件；2) 如需运行终端检索命令，每次只能执行单条简单工作区内只读命令（如 rg、git ls-files、git status、Get-ChildItem，最多配合单层 | Select-Object/head），严禁在同一条命令中使用 ;、&&、||、>、<、$() 或反引号拼接多条命令，否则会被安全策略拦截并中止本轮；3) 如个别工具被拒，请改用允许的只读工具继续完成分析并务必输出完整回复。'
@@ -502,6 +505,12 @@ export class OrchestratorEngine {
     const riskLevel = assessment?.riskLevel ?? tool.riskLevel;
     const confirm = tool.guardrail === 'force_confirm' || assessment?.guardrail === 'force_confirm';
     if (mode === 'read_only' && (riskLevel !== 'L1' || tool.writePaths?.length || confirm)) return false;
+    // 窄规则：隔离工作树内的“纯文件写入”PowerShell 命令（Set-Content/Out-File 等）属低风险（只改副本），自动放行，避免逐次审批；
+    // 含删除/进程/系统配置/git 等危险动词仍走审批；硬性护栏（hard_deny）已在上面直接拒绝。
+    const safeFileWriteCmdlet = shell
+      && /(?:Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Tee-Object)\b/iu.test(tool.commandOrPath)
+      && !/(?:Remove-Item|Rename-Item|Move-Item|Invoke-Expression|Invoke-WebRequest|Start-Process|Stop-Process|Set-ItemProperty|New-ItemProperty|reg(?:\.exe)?\s|sc(?:\.exe)?\s|net(?:\.exe)?\s|git\s|schtasks|bcdedit|takeown|icacls)/iu.test(tool.commandOrPath);
+    if (worktreeRoot && !outside && mode !== 'read_only' && confirm && safeFileWriteCmdlet) return true;
     const permissionMode = this.store.session(sessionId).permissionMode;
     if (worktreeRoot && !outside && !confirm && (riskLevel !== 'L3' || permissionMode === 'full')) return true;
     return this.options.gate.wait({ ...tool, sessionId, turnId, taskId: work.task.id, workspaceId: work.session.workspaceId,

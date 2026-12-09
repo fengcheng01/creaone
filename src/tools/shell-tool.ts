@@ -580,10 +580,20 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     // 必须拒绝 L1（标记越界/不确定），并对 :: 之后的真实路径继续执行 within/realHostPath/hostPathProtection 校验以命中凭据与运行时护栏。
     const providerQualifier = input.lastIndexOf('::');
     if (providerQualifier >= 0) {
-      outsideWorkspace = true;
-      uncertainPath = true;
-      input = input.slice(providerQualifier + 2);
-      if (!input) return;
+      const qualifier = input.slice(0, providerQualifier);
+      const remainder = input.slice(providerQualifier + 2);
+      // 仅当左侧像 PowerShell Provider/驱动器限定、或右侧像注册表配置单元/绝对路径时，才按 Provider 路径处理；
+      // 否则（如 Rust/C++ 的 `module::tests`、`Type::method` 等代码符号）按普通词元处理，避免误判为越界路径而强制逐次审批。
+      const providerLeft = /[\\/]/u.test(qualifier) ||
+        /^(?:registry|env|variable|certificate|cert|alias|function|drive|microsoft\.powershell\.core|hklm|hkcu|hkey_local_machine|hkey_current_user)$/iu.test(qualifier);
+      const providerRight = /^(?:hkey_(?:local_machine|current_user|classes_root|users|current_config)|hk(?:lm|cu|cr|u|cc))(?:$|[\\/:])/iu.test(remainder) ||
+        /^[a-z]:[\\/]/iu.test(remainder) || /^\\\\/u.test(remainder);
+      if (providerLeft || providerRight) {
+        outsideWorkspace = true;
+        uncertainPath = true;
+        input = remainder;
+        if (!input) return;
+      }
     }
     // PowerShell Provider 驱动器前缀不是工作区文件路径，禁止被 Node 路径解析误判为工作区内相对路径。
     if (providerDrivePrefix.test(input)) {

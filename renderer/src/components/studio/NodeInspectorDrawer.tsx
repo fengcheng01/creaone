@@ -4,12 +4,14 @@
  * 运行态：三泳道执行时间轴（Input / Model / Tool）、实时流式输出与变更 Diff / Git Checkpoint 回滚
  */
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { MarkdownRenderer } from "../MarkdownRenderer";
 import type {
   GitCheckpoint,
   HarnessId,
   HarnessInfo,
   ModelProvider,
+  ReasoningLevel,
   WorkflowGraphEdge,
   WorkflowGraphEdgeKind,
   WorkflowGraphNode,
@@ -42,6 +44,12 @@ interface NodeInspectorDrawerProps {
   onDeleteNode: (nodeId: string) => void;
   onUpdateEdge: (edgeId: string, patch: Partial<WorkflowGraphEdge>) => void;
   onDeleteEdge: (edgeId: string) => void;
+  /** 单独重跑某阶段（可就地覆盖引擎/模型/思考等级） */
+  onRetryStage?: (
+    role: "planner" | "frontend" | "backend" | "reviewer",
+    override: { harnessId?: HarnessId; modelId?: string; reasoning?: ReasoningLevel }
+  ) => void;
+  retryingStage?: boolean;
 }
 
 type RuntimeDrawerTab = "trace" | "output" | "diff";
@@ -74,6 +82,37 @@ function formatTraceTime(iso?: string): string {
   });
 }
 
+interface ParsedReviewOutput {
+  passed?: boolean;
+  summary?: string;
+  issues?: Array<{ id?: string; severity?: string; owner?: string; file?: string; summary?: string; suggestion?: string }>;
+}
+
+/** 把阶段输出解析为「审测结论 JSON」（含 summary/issues），便于结构化展示；解析失败返回 null。 */
+function asReviewOutput(raw: string): ParsedReviewOutput | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const fenced = /```(?:json)?\s*\n([\s\S]*?)```/iu.exec(text);
+  const candidates: string[] = [];
+  if (fenced?.[1]) candidates.push(fenced[1]);
+  candidates.push(text);
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start >= 0 && end > start) candidates.push(text.slice(start, end + 1));
+  for (const candidate of candidates) {
+    try {
+      const value = JSON.parse(candidate.trim()) as ParsedReviewOutput;
+      if (value && typeof value === "object" && typeof value.summary === "string" && Array.isArray(value.issues)) return value;
+    } catch { /* 继续尝试下一个候选片段 */ }
+  }
+  return null;
+}
+
+const severityLabel = (value?: string) =>
+  value === "blocker" ? "阻断" : value === "major" ? "严重" : value === "minor" ? "次要" : value || "问题";
+const ownerLabel = (value?: string) =>
+  value === "frontend" ? "前端" : value === "backend" ? "后端" : value === "contract" ? "契约" : value || "";
+
 export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   mode,
   nodes,
@@ -92,7 +131,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   onUpdateNode,
   onDeleteNode,
   onUpdateEdge,
-  onDeleteEdge
+  onDeleteEdge,
+  onRetryStage,
+  retryingStage = false
 }) => {
   const [runtimeTab, setRuntimeTab] = useState<RuntimeDrawerTab>("trace");
   const [selectedTraceIdx, setSelectedTraceIdx] = useState(0);
@@ -122,6 +163,49 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     () => (selected?.kind === "node" ? nodes.find((n) => n.id === selected.id) ?? null : null),
     [nodes, selected]
   );
+
+  // 单阶段重跑的就地覆盖状态（引擎/模型/思考等级），随选中节点重置为节点当前配置
+  const [retryEngine, setRetryEngine] = useState("");
+  const [retryModel, setRetryModel] = useState("");
+  const [retryReasoning, setRetryReasoning] = useState<ReasoningLevel>("auto");
+  useEffect(() => {
+    if (!selectedNode) return;
+    setRetryEngine(selectedNode.harnessId ?? "");
+    setRetryModel(selectedNode.modelId ?? "");
+    setRetryReasoning(selectedNode.reasoning ?? "auto");
+  }, [selectedNode?.id]);
+
+  // 右侧抽屉宽度可拖拽调整并记忆（内容多时便于查看）
+  const [drawerWidth, setDrawerWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("creaone.studio.drawerWidth"));
+      if (Number.isFinite(saved) && saved >= 320 && saved <= 760) return saved;
+    } catch { /* 忽略存储读取失败 */ }
+    return 368;
+  });
+  const resizeStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const handleResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    resizeStateRef.current = { startX: e.clientX, startWidth: drawerWidth };
+    const onMove = (ev: PointerEvent) => {
+      const state = resizeStateRef.current;
+      if (!state) return;
+      // 抽屉在右侧：左缘向左拖（clientX 变小）应加宽
+      const next = Math.min(760, Math.max(320, state.startWidth + (state.startX - ev.clientX)));
+      setDrawerWidth(next);
+    };
+    const onUp = () => {
+      resizeStateRef.current = null;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      setDrawerWidth((w) => {
+        try { localStorage.setItem("creaone.studio.drawerWidth", String(w)); } catch { /* 忽略存储写入失败 */ }
+        return w;
+      });
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
 
   const selectedEdge = useMemo(
     () => (selected?.kind === "edge" ? edges.find((e) => e.id === selected.id) ?? null : null),
@@ -165,7 +249,19 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   }
 
   return (
-    <aside className="studio-right-drawer">
+    <aside className="studio-right-drawer" style={{ width: drawerWidth }}>
+      <div
+        className="studio-drawer-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整右侧面板宽度"
+        title="拖动调整宽度（双击恢复默认）"
+        onPointerDown={handleResizeStart}
+        onDoubleClick={() => {
+          setDrawerWidth(368);
+          try { localStorage.setItem("creaone.studio.drawerWidth", "368"); } catch { /* 忽略存储写入失败 */ }
+        }}
+      />
       <div className="studio-drawer-head">
         <div style={{ minWidth: 0 }}>
           <div className="studio-drawer-title" title={headerTitle}>
@@ -408,17 +504,50 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             )}
 
             {/* Tab 2: 实时输出 */}
-            {runtimeTab === "output" && (
-              <>
-                <div style={{ fontSize: 11.5, color: "var(--text-secondary)", fontWeight: 600 }}>
-                  节点实时流式产物 / 结构化结论
-                </div>
-                <div className="studio-code-box" style={{ maxHeight: "none" }}>
-                  {runtimeVisual?.output?.trim() ||
-                    "该节点尚未产生运行输出（等待流水线流转至此阶段）。"}
-                </div>
-              </>
-            )}
+            {runtimeTab === "output" && (() => {
+              const raw = runtimeVisual?.output?.trim() || "";
+              const review = raw ? asReviewOutput(raw) : null;
+              const unresolvedCount = review?.issues?.filter((issue) => issue.severity !== "minor").length ?? 0;
+              return (
+                <>
+                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", fontWeight: 600 }}>
+                    节点实时流式产物 / 结构化结论
+                  </div>
+                  {!raw ? (
+                    <div className="studio-code-box" style={{ maxHeight: "none" }}>
+                      该节点尚未产生运行输出（等待流水线流转至此阶段）。
+                    </div>
+                  ) : review ? (
+                    <div className="studio-review-view">
+                      <div className="studio-review-head">
+                        <span className={`studio-review-verdict ${review.passed && unresolvedCount === 0 ? "pass" : "fail"}`}>
+                          {review.passed && unresolvedCount === 0 ? "✓ 审测通过" : "✕ 审测未通过"}
+                        </span>
+                        <span className="studio-review-count">
+                          {review.issues?.length ?? 0} 个问题{unresolvedCount ? `（其中 ${unresolvedCount} 个需处理）` : ""}
+                        </span>
+                      </div>
+                      {review.summary && <p className="studio-review-summary">{review.summary}</p>}
+                      {(review.issues ?? []).map((issue, idx) => (
+                        <div key={issue.id ?? idx} className={`studio-review-issue sev-${issue.severity ?? "minor"}`}>
+                          <div className="studio-review-issue-head">
+                            <span className={`studio-sev ${issue.severity ?? "minor"}`}>{severityLabel(issue.severity)}</span>
+                            {issue.owner && <span className="studio-owner">{ownerLabel(issue.owner)}</span>}
+                            {issue.file && <code className="studio-review-file" title={issue.file}>{issue.file}</code>}
+                          </div>
+                          {issue.summary && <div className="studio-review-issue-summary">{issue.summary}</div>}
+                          {issue.suggestion && <div className="studio-review-issue-sug">建议：{issue.suggestion}</div>}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="studio-output-prose">
+                      <MarkdownRenderer content={raw} />
+                    </div>
+                  )}
+                </>
+              );
+            })()}
 
             {/* Tab 3: 变更 & Diff + Checkpoint 回滚 */}
             {runtimeTab === "diff" && (
@@ -528,6 +657,113 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
         )}
 
         {/* ===================== 设计态内容 ===================== */}
+        {activeRun &&
+          selectedNode &&
+          selectedNode.type === "role" &&
+          (selectedNode.role === "planner" || selectedNode.role === "frontend" ||
+            selectedNode.role === "backend" || selectedNode.role === "reviewer") && (
+            <div className="studio-form-group studio-retry-stage">
+              <label className="studio-form-label">重跑本阶段（可就地切换引擎 / 模型 / 思考等级）</label>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <select
+                  className="studio-form-select"
+                  style={{ flex: "1 1 140px" }}
+                  value={retryEngine}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setRetryEngine(id);
+                    const target = harnesses.find((h) => h.id === id);
+                    const models = target?.models ?? [];
+                    setRetryModel(target?.defaultModel || models[0]?.id || "");
+                  }}
+                >
+                  {harnesses.map((h) => (
+                    <option key={h.id} value={h.id}>
+                      {h.name}
+                      {h.available && h.authenticated ? "" : "（未就绪）"}
+                    </option>
+                  ))}
+                </select>
+                {(() => {
+                  const target = harnesses.find((h) => h.id === retryEngine);
+                  const models = target?.models ?? [];
+                  if (models.length > 0) {
+                    return (
+                      <select
+                        className="studio-form-select"
+                        style={{ flex: "1 1 160px" }}
+                        value={retryModel}
+                        onChange={(e) => setRetryModel(e.target.value)}
+                      >
+                        <option value="">默认（{target?.defaultModel || "跟随引擎"}）</option>
+                        {models.map((model) => (
+                          <option key={model.id} value={model.id}>
+                            {model.label || model.id}
+                          </option>
+                        ))}
+                      </select>
+                    );
+                  }
+                  return (
+                    <input
+                      className="studio-form-input"
+                      style={{ flex: "1 1 160px" }}
+                      value={retryModel}
+                      onChange={(e) => setRetryModel(e.target.value)}
+                      placeholder="该引擎未返回模型列表，可手填模型 ID"
+                    />
+                  );
+                })()}
+              </div>
+              <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "center", flexWrap: "wrap" }}>
+                <select
+                  className="studio-form-select"
+                  style={{ flex: "1 1 120px" }}
+                  value={retryReasoning}
+                  onChange={(e) => setRetryReasoning(e.target.value as ReasoningLevel)}
+                >
+                  <option value="auto">思考：自动</option>
+                  <option value="low">思考：低</option>
+                  <option value="medium">思考：中</option>
+                  <option value="high">思考：高</option>
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  onClick={() =>
+                    onUpdateNode(selectedNode.id, {
+                      harnessId: retryEngine,
+                      modelId: retryModel,
+                      reasoning: retryReasoning === "auto" ? undefined : retryReasoning
+                    })
+                  }
+                >
+                  💾 保存配置
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-accent"
+                  disabled={retryingStage}
+                  onClick={() =>
+                    onRetryStage?.(
+                      selectedNode.role as "planner" | "frontend" | "backend" | "reviewer",
+                      {
+                        ...(retryEngine ? { harnessId: retryEngine } : {}),
+                        ...(retryModel.trim() ? { modelId: retryModel.trim() } : {}),
+                        ...(retryReasoning !== "auto" ? { reasoning: retryReasoning } : {})
+                      }
+                    )
+                  }
+                >
+                  {retryingStage ? "重跑中…" : "↻ 重跑本阶段"}
+                </button>
+              </div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                切换引擎后「模型」会列出该引擎可用模型；「保存配置」写入该节点，「重跑本阶段」按当前选择重跑。实现阶段在隔离工作树下会自动合并改动，其余阶段保持不变。
+              </div>
+            </div>
+          )}
+
         {mode === "design" && !selectedNode && !selectedEdge && (
           <>
             <div className="studio-sync-notice">
@@ -771,6 +1007,25 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 </div>
               );
             })()}
+
+            {selectedNode.type === "role" && (
+              <div className="studio-form-group">
+                <label className="studio-form-label" htmlFor="studio-node-reasoning">
+                  思考等级（内置模型生效；外部 CLI 引擎忽略）
+                </label>
+                <select
+                  id="studio-node-reasoning"
+                  className="studio-form-select"
+                  value={selectedNode.reasoning ?? "auto"}
+                  onChange={(e) => onUpdateNode(selectedNode.id, { reasoning: e.target.value as ReasoningLevel })}
+                >
+                  <option value="auto">自动（跟随模型）</option>
+                  <option value="low">低</option>
+                  <option value="medium">中</option>
+                  <option value="high">高</option>
+                </select>
+              </div>
+            )}
 
             <div className="studio-form-group">
               <label className="studio-form-label" htmlFor="studio-node-perm">

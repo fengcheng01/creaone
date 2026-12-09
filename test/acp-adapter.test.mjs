@@ -200,7 +200,7 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
     return res.json();
   };
   const presets = await api('/harnesses/acp/presets');
-  assert.deepEqual(presets.data.map(item => item.id), ['deepseek-harness', 'opencode', 'antigravity', 'gemini-cli', 'custom']);
+  assert.deepEqual(presets.data.map(item => item.id), ['deepseek-harness', 'opencode', 'antigravity', 'zcode', 'gemini-cli', 'custom']);
   assert.equal((await api('/harnesses')).data[0].kind, 'builtin');
   const plain = '仅供测试的值';
   const input = { name: '测试引擎', command: process.execPath, args: [fixture, '--env-added'],
@@ -384,7 +384,7 @@ test('ACP 模型解析兼容分组、扁平与 models.availableModels，且支�
 test('内置 ACP 引擎受删除保护、支持配置默认模型，且命令映射解析正确', { timeout: 20000 }, async t => {
   // 校验命令映射（指向一个明确存在的系统可执行路径测试配置覆盖与默认映射一致性）
   const builtins = createBuiltinAcpHarnesses();
-  assert.deepEqual(builtins.map(item => item.id), ['deepseek-harness', 'opencode', 'antigravity']);
+  assert.deepEqual(builtins.map(item => item.id), ['deepseek-harness', 'opencode', 'antigravity', 'zcode']);
   const realExec = realpathSync.native(process.execPath);
   assert.equal(resolveHarnessExecutable('deepseek-harness', { executablePath: process.execPath }), realExec);
   assert.equal(resolveHarnessExecutable('opencode', { executablePath: process.execPath }), realExec);
@@ -392,6 +392,7 @@ test('内置 ACP 引擎受删除保护、支持配置默认模型，且命令映
   assert.equal(resolveHarnessExecutable('deepseek-harness'), resolveCliExecutable('dsh'));
   assert.equal(resolveHarnessExecutable('opencode'), resolveCliExecutable('opencode'));
   assert.equal(resolveHarnessExecutable('antigravity'), resolveCliExecutable('agy'));
+  assert.equal(resolveHarnessExecutable('zcode'), resolveCliExecutable('acp-extension-zcode'));
 
   const home = mkdtempSync(join(tmpdir(), 'creaone-builtin-acp-'));
   const fakeBuiltin = new AcpAdapter({ id: 'opencode', name: 'OpenCode', command: process.execPath, args: [fixture], presetId: 'opencode' });

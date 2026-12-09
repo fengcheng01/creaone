@@ -14,7 +14,9 @@ const scene = z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,47}$/u);
 export const RightTab = z.enum(['diff', 'table', 'review', 'browser', 'orchestration']);
 const kind = z.enum(['coding', 'personal']);
 const apiType = z.enum(['openai', 'anthropic', 'openai-compatible']);
-const decision = z.enum(['allow_once', 'allow_session', 'reject']);
+/** 思考等级：auto 跟随模型默认；low/medium/high 映射到 provider 的推理强度 */
+export const reasoningLevelSchema = z.enum(['auto', 'low', 'medium', 'high']);
+export type ReasoningLevel = z.infer<typeof reasoningLevelSchema>;const decision = z.enum(['allow_once', 'allow_session', 'reject']);
 const risk = z.enum(['L1', 'L2', 'L3']);
 const transport = z.enum(['stdio', 'streamable-http', 'sse']);
 const apiKey = z.string().trim().max(16384).regex(/^[\x20-\x7e\xa0-\xff]*$/u).optional();
@@ -217,6 +219,19 @@ export interface HarnessInfo {
   envKeys?: string[];
 }
 
+/** 外部 Agent 引擎的版本更新提示（检测当前版本 + 联网核对最新版本，仅提示不自动安装） */
+export interface HarnessUpgradeInfo {
+  id: HarnessId;
+  name: string;
+  currentVersion: string | null;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  packageName: string | null;
+  upgradeCommand: string | null;
+  status: 'latest' | 'update-available' | 'unknown' | 'manual';
+  note?: string;
+}
+
 const acpName = z.string().trim().min(1).max(200);
 const acpCommand = z.string().trim().min(1).max(4096).regex(/^[^\0\r\n]+$/u);
 const acpArgs = z.array(z.string().max(4096).regex(/^[^\0]*$/u)).max(128);
@@ -239,7 +254,7 @@ export const createAcpHarnessSchema = z.strictObject({
   args: acpArgs.optional(),
   env: acpEnv.optional(),
   defaultModel: harnessDefaultModel.optional(),
-  presetId: z.enum(['deepseek-harness', 'opencode', 'antigravity', 'gemini-cli', 'custom']).optional(),
+  presetId: z.enum(['deepseek-harness', 'opencode', 'antigravity', 'gemini-cli', 'zcode', 'custom']).optional(),
 });
 export interface AcpHarnessPreset {
   id: string;
@@ -345,6 +360,7 @@ export type WorkflowHaltReason =
 
 const orchestrationRoleConfigSchema = z.strictObject({
   harnessId: z.string().trim().min(1).max(128), modelId: harnessDefaultModel, extraPrompt: z.string().max(4000),
+  reasoning: reasoningLevelSchema.optional(),
 });
 export type OrchestrationRoleConfig = z.infer<typeof orchestrationRoleConfigSchema>;
 export const orchestrationProfileSchema = z.strictObject({
@@ -383,6 +399,7 @@ export const workflowGraphNodeSchema = z.strictObject({
   harnessId: orchestrationRoleConfigSchema.shape.harnessId, modelId: harnessDefaultModel,
   permission: workflowGraphPermissionSchema, worktreeGroup: z.boolean().optional(),
   prompt: orchestrationRoleConfigSchema.shape.extraPrompt.optional(), requireApproval: z.boolean().optional(),
+  reasoning: reasoningLevelSchema.optional(),
   invariant: z.string().optional(),
   onFail: z.literal('block').or(z.templateLiteral(['loop-to:', z.string().min(1)])).optional(),
   maxRounds: orchestrationProfileSchema.shape.maxReviewRounds.optional(),
@@ -435,14 +452,55 @@ export const orchestrationPreflightSchema = z.strictObject({
     orchestrationRoleConfigSchema.pick({ harnessId: true, modelId: true }).partial()).optional(),
 });
 export type OrchestrationPreflightInput = z.infer<typeof orchestrationPreflightSchema>;
+export const attachmentIdPattern = /^[a-f0-9]{24}$/u;
+export const maxAttachmentFileBytes = 20 * 1024 * 1024;
+export const maxMessageAttachments = 12;
+const attachmentId = z.string().regex(attachmentIdPattern);
+const attachmentPath = z.string().min(1).max(4096).refine(path => Boolean(path.trim()) && !path.includes('\0'));
+export const attachmentInputSchema = z.union([
+  z.strictObject({ kind: z.literal('image'), id: attachmentId }),
+  z.strictObject({ kind: z.literal('file'), id: attachmentId }),
+  z.strictObject({ kind: z.literal('file'), path: attachmentPath }),
+]);
+export type AttachmentKind = 'image' | 'file';
+export type AttachmentInput = z.infer<typeof attachmentInputSchema>;
+
+export interface AttachmentMeta {
+  id: string;
+  kind: AttachmentKind;
+  name: string;
+  mime: string;
+  size: number;
+  width?: number;
+  height?: number;
+  path?: string;
+}
+
+export interface DraftAttachment extends AttachmentMeta {
+  previewUrl?: string;
+  status: 'ready' | 'uploading' | 'failed';
+  error?: string;
+}
+
 export const workflowStartSchema = orchestrationPreflightSchema.extend({
   prompt: z.string().trim().min(1).max(24_000), fallbackUnavailableToNative: z.boolean().optional(),
+  attachments: z.array(attachmentInputSchema).max(maxMessageAttachments).optional(),
 });
 export type WorkflowStartInput = z.infer<typeof workflowStartSchema>;
 export const workflowApproveSchema = z.strictObject({
   decision: z.enum(['approve', 'revise', 'reject']), feedback: z.string().trim().max(8000).optional(),
 });
 export type WorkflowApproveInput = z.infer<typeof workflowApproveSchema>;
+/** 单独重跑某阶段的覆盖设置（可就地切换引擎/模型/思考等级） */
+export const workflowRetryStageSchema = z.strictObject({
+  harnessId: id.optional(), modelId: label.optional(), reasoning: reasoningLevelSchema.optional(),
+});
+export type WorkflowRetryStageInput = z.infer<typeof workflowRetryStageSchema>;
+/** 继续流水线时的可选参数：提高审测轮次上限（在现有 maxRounds 基础上增加） */
+export const workflowContinueSchema = z.strictObject({
+  extraRounds: z.number().int().min(0).max(10).optional(),
+});
+export type WorkflowContinueInput = z.infer<typeof workflowContinueSchema>;
 
 export interface WorkflowReviewIssue {
   id: string;
@@ -521,36 +579,6 @@ export interface WorkflowRun {
   loopTriggered?: boolean;
 }
 
-export const attachmentIdPattern = /^[a-f0-9]{24}$/u;
-export const maxAttachmentFileBytes = 20 * 1024 * 1024;
-export const maxMessageAttachments = 12;
-const attachmentId = z.string().regex(attachmentIdPattern);
-const attachmentPath = z.string().min(1).max(4096).refine(path => Boolean(path.trim()) && !path.includes('\0'));
-export const attachmentInputSchema = z.union([
-  z.strictObject({ kind: z.literal('image'), id: attachmentId }),
-  z.strictObject({ kind: z.literal('file'), id: attachmentId }),
-  z.strictObject({ kind: z.literal('file'), path: attachmentPath }),
-]);
-export type AttachmentKind = 'image' | 'file';
-export type AttachmentInput = z.infer<typeof attachmentInputSchema>;
-
-export interface AttachmentMeta {
-  id: string;
-  kind: AttachmentKind;
-  name: string;
-  mime: string;
-  size: number;
-  width?: number;
-  height?: number;
-  path?: string;
-}
-
-export interface DraftAttachment extends AttachmentMeta {
-  previewUrl?: string;
-  status: 'ready' | 'uploading' | 'failed';
-  error?: string;
-}
-
 /** 设置或清除单模型上下文窗口覆盖（tokens=0 清空恢复自动解析） */
 export const setModelContextWindowSchema = z.strictObject({
   providerId: id, modelId: label, tokens: z.number().int().min(0).max(MAX_CONTEXT_WINDOW_TOKENS),
@@ -566,6 +594,7 @@ export const schemas = {
     content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
     providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
     skillIds: z.array(id).max(64).optional(),
+    reasoning: reasoningLevelSchema.optional(),
     attachments: z.array(attachmentInputSchema).max(maxMessageAttachments).optional(),
     /** @deprecated Use attachments. */
     attachedFiles: z.array(attachmentPath).max(32).optional(),

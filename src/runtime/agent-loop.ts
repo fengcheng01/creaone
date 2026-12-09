@@ -26,7 +26,7 @@ import {
 } from './attachment-prompt.ts';
 import type { ImageAttachment, TextAttachment } from './attachment-prompt.ts';
 import type { HarnessTurnCallbacks, HarnessTurnRequest } from './harnesses/types.ts';
-import { resolveDefaultMaxOutputTokens } from './models.ts';
+import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './models.ts';
 import type { Models } from './models.ts';
 import { orchestratorTools } from './orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
@@ -337,11 +337,17 @@ export class AgentLoop {
         ? new FileTools(root, this.snapshots, sessionId, turnId, snapshot => this.recordSnapshot(sessionId, turnId, snapshot),
           worker.mode === 'workspace_write', worker.worktreeRoot) : undefined;
       const tools = await this.tools(turn, root, model, enabled, new Set(), files);
+      const workerOffice = selection.provider.apiType === 'openai' && tools.office_export_spreadsheet
+        ? { openai: { strictJsonSchema: false } } : undefined;
+      const workerReasoning = reasoningProviderOptions(selection, request.reasoning);
+      const workerMergedOpenai = { ...(workerOffice?.openai ?? {}), ...((workerReasoning?.openai as Record<string, unknown> | undefined) ?? {}) };
+      const workerProviderOptions = (workerOffice || workerReasoning)
+        ? { ...(workerOffice ?? {}), ...(workerReasoning ?? {}), ...(Object.keys(workerMergedOpenai).length ? { openai: workerMergedOpenai } : {}) }
+        : undefined;
       const result = streamText({
         model, tools, abortSignal: executionSignal, stopWhen: stepCountIs(this.store.agentConfig().maxModelSteps),
         maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
-        providerOptions: selection.provider.apiType === 'openai' && tools.office_export_spreadsheet
-          ? { openai: { strictJsonSchema: false } } : undefined,
+        providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
         system: [this.systemPrompt(session, this.store.workspace(session.workspaceId).rootPath, skills, enabled, [], request.depth), request.systemAppend]
           .filter(Boolean).join('\n\n'),
         prompt: request.input.content,
@@ -541,9 +547,16 @@ export class AgentLoop {
           };
           try {
             armIdleTimeout();
+            const looseSchemaOptions = stepTools && needsLooseSchema ? { openai: { strictJsonSchema: false } } : {};
+            const reasoningOptions = reasoningProviderOptions(selection, input.reasoning) ?? {};
+            const mergedOpenai = { ...(looseSchemaOptions.openai ?? {}), ...(reasoningOptions.openai ?? {}) };
+            const mergedProviderOptions = (Object.keys(mergedOpenai).length > 0 || reasoningOptions.anthropic)
+              ? { ...looseSchemaOptions, ...reasoningOptions, ...(Object.keys(mergedOpenai).length > 0 ? { openai: mergedOpenai } : {}) }
+              : undefined;
+            const providerOptions = mergedProviderOptions as Parameters<typeof streamText>[0]['providerOptions'];
             const result = streamText({
               model, tools: stepTools, system, messages, abortSignal: stepSignal, maxRetries: 0, maxOutputTokens,
-              providerOptions: stepTools && needsLooseSchema ? { openai: { strictJsonSchema: false } } : undefined,
+              providerOptions,
               onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
             });
             let generatedCharacters = 0;

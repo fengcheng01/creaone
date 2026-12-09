@@ -34,6 +34,8 @@ interface WorkflowRunCardProps {
   onExport: (runId: string) => Promise<ExportWorkflowResult | null>;
   onOpenDiffPanel: () => void;
   onOpenStudio?: () => void;
+  /** 在侧边栏打开完整 md 文档（规格书/任务拆解等） */
+  onOpenDoc?: (title: string, content: string) => void;
   onLinkError?: (message: string) => void;
 }
 
@@ -45,6 +47,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
   onExport,
   onOpenDiffPanel,
   onOpenStudio,
+  onOpenDoc,
   onLinkError
 }) => {
   const statusMeta = resolveWorkflowStatusMeta(run.status);
@@ -53,7 +56,6 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
   const haltReasonText = resolveWorkflowHaltReasonLabel(run.haltReason);
 
   const [specOpen, setSpecOpen] = useState(run.status === "awaiting_approval");
-  const [specTab, setSpecTab] = useState<"spec" | "tasks">("spec");
   const [stagesOpen, setStagesOpen] = useState(true);
   const [reviewsOpen, setReviewsOpen] = useState(true);
   const [reportOpen, setReportOpen] = useState(Boolean(run.finalReportMd.trim()));
@@ -324,52 +326,43 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
           </div>
         )}
 
-        {/* 7. 架构规格书与任务拆解折叠面板 */}
+        {/* 7. 架构规格书与任务拆解：只显示文件名，点击在侧边栏阅读完整 md */}
         {hasSpecOrTasks && (
           <div className="workflow-section">
-            <div className="workflow-section-head-row">
-              <button
-                type="button"
-                className="workflow-section-head"
-                onClick={() => setSpecOpen((v) => !v)}
-              >
-                <span>{specOpen ? "▾" : "▸"} 架构规格书与任务拆解</span>
-                <span className="workflow-section-hint">{specOpen ? "收起" : "展开查看"}</span>
-              </button>
-              {specOpen && (
-                <div className="workflow-doc-tabs">
-                  {run.specMd.trim() && (
-                    <button
-                      type="button"
-                      className={`workflow-doc-tab ${specTab === "spec" ? "active" : ""}`}
-                      onClick={() => setSpecTab("spec")}
-                    >
-                      架构规格 (Spec)
-                    </button>
-                  )}
-                  {run.tasksMd.trim() && (
-                    <button
-                      type="button"
-                      className={`workflow-doc-tab ${specTab === "tasks" ? "active" : ""}`}
-                      onClick={() => setSpecTab("tasks")}
-                    >
-                      任务拆解 (Tasks)
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
+            <button
+              type="button"
+              className="workflow-section-head"
+              onClick={() => setSpecOpen((v) => !v)}
+            >
+              <span>{specOpen ? "▾" : "▸"} 架构规格书与任务拆解</span>
+              <span className="workflow-section-hint">{specOpen ? "收起" : "展开查看"}</span>
+            </button>
             {specOpen && (
-              <div className="workflow-markdown-body">
-                <MarkdownRenderer
-                  content={
-                    specTab === "tasks" && run.tasksMd.trim()
-                      ? run.tasksMd
-                      : run.specMd.trim() || run.tasksMd
-                  }
-                  onLinkError={onLinkError}
-                />
+              <div className="workflow-doc-links">
+                {run.specMd.trim() && (
+                  <button
+                    type="button"
+                    className="workflow-doc-link"
+                    onClick={() => onOpenDoc?.("架构规格书 (Spec).md", run.specMd)}
+                  >
+                    <span className="workflow-doc-icon">📄</span>
+                    <span className="workflow-doc-name">架构规格书 (Spec).md</span>
+                    <span className="workflow-doc-size">{run.specMd.length.toLocaleString()} 字符</span>
+                    <span className="workflow-doc-open">在侧边栏打开 ›</span>
+                  </button>
+                )}
+                {run.tasksMd.trim() && (
+                  <button
+                    type="button"
+                    className="workflow-doc-link"
+                    onClick={() => onOpenDoc?.("任务拆解 (Tasks).md", run.tasksMd)}
+                  >
+                    <span className="workflow-doc-icon">📄</span>
+                    <span className="workflow-doc-name">任务拆解 (Tasks).md</span>
+                    <span className="workflow-doc-size">{run.tasksMd.length.toLocaleString()} 字符</span>
+                    <span className="workflow-doc-open">在侧边栏打开 ›</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
