@@ -9,14 +9,15 @@ import { listenLoopback } from '../platform/loopback.ts';
 import { dataHome, fileInfo, isPortablePathSegment, workspacePath } from '../platform/paths.ts';
 import {
   agentConfigPatchSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
-  checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, emptyBodySchema, mergeTaskSchema,
+  checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, desktopConfigPatchSchema, emptyBodySchema, mergeTaskSchema,
   revertCheckpointSchema, saveWorkspaceProjectActionsSchema, setModelContextWindowSchema,
   maxAttachmentFileBytes, NATIVE_HARNESS, orchestrationPreflightSchema, orchestrationProfilePatchSchema, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
   updateCheckSchema, updateHarnessConfigSchema, updatePatchSchema, updateWorkflowGraphSchema, VERSION,
   workflowApproveSchema, workflowContinueSchema, workflowRetryStageSchema, workflowStartSchema, zipBytesLimit,
 } from '../shared/contract.ts';
 import type {
-  ApiResponse, CreateAcpHarnessInput, DeleteAcpHarnessResult, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig, SessionStats,
+  ApiResponse, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig,
+  SessionStats,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { publicAgentTask, Store } from '../storage/db.ts';
@@ -73,6 +74,8 @@ export interface RuntimeOptions {
 
 export interface Runtime {
   config: RuntimeConfig;
+  /** 桌面宿主启动时据此注册全局唤起快捷键。 */
+  desktopConfig(): DesktopConfig;
   close(): Promise<void>;
 }
 
@@ -640,6 +643,10 @@ export async function startRuntime({
         return send(res, await checkUpdate(url, version, shutdown.signal));
       }
     }
+    if (resource === 'app' && count === 3 && id === 'desktop' && action === 'config') {
+      if (method === 'GET') return send(res, store.desktopConfig());
+      if (method === 'PATCH') return send(res, store.patchDesktopConfig(await readBody(req, desktopConfigPatchSchema)));
+    }
 
     if (resource === 'approvals' && count === 3 && id && action === 'resolve' && method === 'POST') {
       const { decision, reason } = await readBody(req, schemas.approval);
@@ -786,6 +793,7 @@ export async function startRuntime({
   let closing: Promise<void> | undefined;
   return {
     config: { baseUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + prefix, token },
+    desktopConfig: () => store.desktopConfig(),
     close() {
       closing ??= (async () => {
         island.close();

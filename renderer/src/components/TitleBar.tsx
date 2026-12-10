@@ -20,6 +20,7 @@ export const TitleBar: React.FC = () => {
     health,
     reconnectRuntime,
     activeWorkspace,
+    desktopConfig,
     toggleTheme,
     toggleRightPanel,
     openSettings,
@@ -163,7 +164,10 @@ export const TitleBar: React.FC = () => {
 
         {/* 中间：精简工作空间面包屑 */}
         <div className="tb-center">
-          <div className="breadcrumb" title="全局快捷呼出: Alt+Space / ⌥Space">
+          <div
+            className="breadcrumb"
+            title={desktopConfig?.globalShortcut ? `全局快捷呼出: ${desktopConfig.globalShortcut}` : "全局快捷呼出已关闭，可在设置中开启"}
+          >
             <span className="crumb-kind">{activeWorkspace?.kind === "personal" ? "个人" : "项目"}</span>
             <span>/</span>
             <strong>{activeWorkspace?.name ?? "未选择空间"}</strong>

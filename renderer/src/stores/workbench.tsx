@@ -40,6 +40,7 @@ import {
   type CreateSceneInput,
   type CreateWorkflowGraphInput,
   type CreateWorkspaceInput,
+  type DesktopConfig,
   type DiscoverModelsInput,
   type DiscoverModelsResult,
   type DraftAttachment,
@@ -574,6 +575,11 @@ export interface WorkbenchContextValue {
   saveUpdateConfig: (patch: UpdateConfigPatch) => Promise<UpdateConfig | null>;
   checkAppUpdate: (options?: { feedUrl?: string; silent?: boolean }) => Promise<UpdateCheckResult | null>;
 
+  // 桌面宿主配置（全局唤起快捷键，空字符串表示关闭）
+  desktopConfig: DesktopConfig | null;
+  savingGlobalShortcut: boolean;
+  saveGlobalShortcut: (accelerator: string) => Promise<DesktopConfig | null>;
+
   // Toast 通知
   toasts: ToastMessage[];
   pushToast: (text: string, kind?: "info" | "error") => void;
@@ -726,6 +732,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [savingUpdateConfig, setSavingUpdateConfig] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [desktopConfig, setDesktopConfig] = useState<DesktopConfig | null>(null);
+  const [savingGlobalShortcut, setSavingGlobalShortcut] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const startupUpdateCheckedRef = useRef(false);
@@ -954,7 +962,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [refreshModelContextWindows]
   );
 
-  /** 拉取模型、引擎列表、扩展、MCP、Magpie、团队配置包、记忆、场景、Agent 配置与更新配置 */
+  /** 拉取模型、引擎列表、扩展、MCP、Magpie、团队配置包、记忆、场景、Agent 配置、更新配置与桌面配置 */
   const loadGlobalConfigs = useCallback(async (workspaceId?: string | null) => {
     const [
       modelList,
@@ -971,7 +979,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       agentCfg,
       orchPresets,
       orchProfile,
-      graphsState
+      graphsState,
+      desktopCfg
     ] = await Promise.all([
       apiClient.listModels().catch(() => [] as ModelProvider[]),
       apiClient.listModelContextWindows().catch(() => null),
@@ -987,7 +996,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       apiClient.getAgentConfig().catch(() => null),
       apiClient.listOrchestrationPresets().catch(() => null),
       apiClient.getOrchestrationProfile().catch(() => null),
-      apiClient.listWorkflowGraphs().catch(() => null)
+      apiClient.listWorkflowGraphs().catch(() => null),
+      apiClient.getDesktopConfig().catch(() => null)
     ]);
 
     setModels(modelList);
@@ -1026,6 +1036,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
     if (updateCfg) {
       setUpdateConfig(updateCfg);
+    }
+    if (desktopCfg) {
+      setDesktopConfig(desktopCfg);
     }
     if (sceneList && sceneList.length > 0) {
       setScenes(sceneList);
@@ -4920,6 +4933,35 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
+  /** 先让桌面宿主试注册快捷键，成功后才持久化；失败时保留原设置。 */
+  const saveGlobalShortcut = useCallback(
+    async (accelerator: string): Promise<DesktopConfig | null> => {
+      setSavingGlobalShortcut(true);
+      try {
+        if (!window.creaoneHost) {
+          pushToast("全局唤起快捷键仅在桌面端可用", "error");
+          return null;
+        }
+        const result = await window.creaoneHost.setGlobalShortcut(accelerator);
+        if (!result.ok) {
+          pushToast(accelerator ? `快捷键 ${accelerator} 无效或已被其它应用占用，已保留原设置` : "无法关闭全局快捷键", "error");
+          return null;
+        }
+        const saved = await apiClient.saveDesktopConfig({ globalShortcut: accelerator });
+        setDesktopConfig(saved);
+        pushToast(accelerator ? `全局唤起快捷键已设为 ${accelerator}` : "已关闭全局唤起快捷键");
+        return saved;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "保存全局快捷键失败";
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        setSavingGlobalShortcut(false);
+      }
+    },
+    [pushToast]
+  );
+
   /** 检查应用版本更新（支持传入临时 feedUrl 与静默模式） */
   const checkAppUpdate = useCallback(
     async (options?: { feedUrl?: string; silent?: boolean }): Promise<UpdateCheckResult | null> => {
@@ -5188,6 +5230,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     dismissUpdateBanner,
     saveUpdateConfig,
     checkAppUpdate,
+
+    desktopConfig,
+    savingGlobalShortcut,
+    saveGlobalShortcut,
 
     toasts,
     pushToast

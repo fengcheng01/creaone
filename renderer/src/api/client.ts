@@ -29,6 +29,8 @@ import type {
   CreateWorkspaceInput,
   DeleteAcpHarnessResult,
   DeleteWorkflowGraphResult,
+  DesktopConfig,
+  DesktopConfigPatch,
   DiscardTaskResult,
   DiscoverModelsInput,
   DiscoverModelsResult,
@@ -799,6 +801,18 @@ class CreaOneApiClient {
 
   public saveUpdateConfig(input: UpdateConfigPatch): Promise<UpdateConfig> {
     return this.request<UpdateConfig>("/app/update/config", {
+      method: "PATCH",
+      body: JSON.stringify(input)
+    });
+  }
+
+  /* -------------------- 桌面配置（全局唤起快捷键） -------------------- */
+  public getDesktopConfig(): Promise<DesktopConfig> {
+    return this.request<DesktopConfig>("/app/desktop/config");
+  }
+
+  public saveDesktopConfig(input: DesktopConfigPatch): Promise<DesktopConfig> {
+    return this.request<DesktopConfig>("/app/desktop/config", {
       method: "PATCH",
       body: JSON.stringify(input)
     });

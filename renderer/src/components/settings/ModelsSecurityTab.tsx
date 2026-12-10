@@ -16,6 +16,7 @@ import {
   HARD_DENY_GUARDRAILS,
   normalizeDefaultPermissionMode
 } from "../../utils/permissions";
+import { DEFAULT_GLOBAL_SHORTCUT } from "../../types/contract";
 import {
   formatContextWindowTag
 } from "../../utils/telemetry";
@@ -188,6 +189,9 @@ export const ModelsSecurityTab: React.FC = () => {
     syncMagpieModels,
     agentConfig,
     saveAgentConfig,
+    desktopConfig,
+    savingGlobalShortcut,
+    saveGlobalShortcut,
     pushToast
   } = useWorkbench();
 
@@ -206,6 +210,24 @@ export const ModelsSecurityTab: React.FC = () => {
     } finally {
       setSavingDefaultPerm(false);
     }
+  };
+
+  // ---------------- 全局唤起快捷键 ----------------
+  const shortcutHostAvailable = Boolean(window.creaoneHost);
+  const [shortcutDraft, setShortcutDraft] = useState("");
+  const savedShortcut = desktopConfig?.globalShortcut ?? "";
+
+  useEffect(() => {
+    setShortcutDraft(savedShortcut);
+  }, [savedShortcut]);
+
+  const handleSaveShortcut = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveGlobalShortcut(shortcutDraft.trim());
+  };
+
+  const handleToggleShortcut = async (enabled: boolean) => {
+    await saveGlobalShortcut(enabled ? DEFAULT_GLOBAL_SHORTCUT : "");
   };
 
   // ---------------- Magpie 路由管理状态 ----------------
@@ -680,6 +702,71 @@ export const ModelsSecurityTab: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* 全局唤起快捷键 */}
+      <form className="ext-card" onSubmit={(e) => void handleSaveShortcut(e)}>
+        <div className="ext-top">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong>⌨ 全局唤起快捷键</strong>
+            <span className="source-tag builtin">
+              {desktopConfig?.globalShortcut ? `当前：${desktopConfig.globalShortcut}` : "已关闭"}
+            </span>
+          </div>
+        </div>
+
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+          在任意应用中按下快捷键即可呼出 CreaOne 工作台。支持 Electron Accelerator 写法（修饰键 + 主键，如{" "}
+          <code>Alt+Space</code>、<code>CommandOrControl+Shift+K</code>）。快捷键无效或已被其它应用占用时会保留原设置。
+        </div>
+
+        {shortcutHostAvailable ? (
+          <>
+            <div className="form-grid">
+              <label className="form-field">
+                <span className="form-label">快捷键（留空表示关闭）</span>
+                <input
+                  type="text"
+                  className="form-input"
+                  style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
+                  value={shortcutDraft}
+                  onChange={(e) => setShortcutDraft(e.target.value)}
+                  placeholder="Alt+Space"
+                  maxLength={64}
+                />
+              </label>
+
+              <label className="about-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={Boolean(desktopConfig?.globalShortcut)}
+                  onChange={(e) => void handleToggleShortcut(e.target.checked)}
+                  style={{ accentColor: "var(--accent)" }}
+                />
+                <span>启用全局唤起快捷键（关闭后仍可从托盘或任务栏打开）</span>
+              </label>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+              {["Alt+Space", "Ctrl+Shift+Space", "Ctrl+Alt+C", "F9"].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className="btn btn-subtle"
+                  disabled={savingGlobalShortcut}
+                  onClick={() => void saveGlobalShortcut(preset)}
+                >
+                  {preset}
+                </button>
+              ))}
+              <button type="submit" className="btn btn-accent" disabled={savingGlobalShortcut}>
+                {savingGlobalShortcut ? "保存中…" : "保存快捷键"}
+              </button>
+            </div>
+          </>
+        ) : (
+          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>全局唤起快捷键仅在桌面端可用。</div>
+        )}
+      </form>
 
       {/* Magpie 本地模型路由管理专属卡片 */}
       <div className="ext-card magpie-card">

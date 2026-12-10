@@ -10,10 +10,12 @@ import { redactSensitiveText } from '../src/shared/redaction.ts';
 import { createBrowserHost } from './browser-host.ts';
 import { appendCrashLog } from './crash-log.ts';
 import { createKeychain } from './keychain.ts';
+import { createGlobalShortcutBinding } from './global-shortcut.ts';
 
 let window: BrowserWindow | undefined;
 let tray: Tray | undefined;
 let runtime: Runtime | undefined;
+let shortcutBinding: ReturnType<typeof createGlobalShortcutBinding> | undefined;
 let browser: ReturnType<typeof createBrowserHost> | undefined;
 let quitting = false;
 let stopped = false;
@@ -120,6 +122,10 @@ function setupIpc() {
       return { opened: false };
     }
   });
+  ipcMain.handle('creaone:shortcut', (event, accelerator: unknown) => {
+    trusted(event);
+    return { ok: shortcutBinding!.apply(accelerator) };
+  });
 }
 
 function trayIcon() {
@@ -184,9 +190,10 @@ async function bootstrap() {
   ]));
   tray.on('click', showWindow);
   // 注册失败（通常是被其它应用占用）时不会抛出异常，只能通过返回值发现；记入诊断日志以便排查「快捷键无效」。
-  if (!globalShortcut.register('Alt+Space', showWindow)) {
-    writeCrashLog('global-shortcut-register-failed', { accelerator: 'Alt+Space' });
-  }
+  shortcutBinding = createGlobalShortcutBinding(globalShortcut, showWindow, accelerator => {
+    writeCrashLog('global-shortcut-register-failed', { accelerator });
+  });
+  shortcutBinding.apply(runtime.desktopConfig().globalShortcut);
   await loadWorkbench(window);
 }
 

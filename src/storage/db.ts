@@ -4,12 +4,12 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import {
-  agentConfigPatchSchema, agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_SCENES, DEFAULT_TITLE, DEFAULT_UPDATE_CONFIG,
-  activeWorkflowStatuses, NATIVE_HARNESS, orchestrationProfileSchema, PERSONAL_WORKSPACE_ID, schemas, updateConfigSchema,
-  workflowGraphsStateSchema,
+  agentConfigPatchSchema, agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DESKTOP_CONFIG, DEFAULT_SCENES, DEFAULT_TITLE,
+  DEFAULT_UPDATE_CONFIG, activeWorkflowStatuses, desktopConfigPatchSchema, desktopConfigSchema, NATIVE_HARNESS, orchestrationProfileSchema,
+  PERSONAL_WORKSPACE_ID, schemas, updateConfigSchema, workflowGraphsStateSchema,
 } from '../shared/contract.ts';
 import type {
-  AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent,
+  AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent,
   HostBridge, Input, McpConnection, McpServer, Memory, ModelProvider,
   Plugin, Role, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
@@ -959,6 +959,19 @@ export class Store {
   patchUpdateConfig(patch: Partial<UpdateConfig>): UpdateConfig {
     const config = { ...this.updateConfig(), ...patch };
     this.run("INSERT INTO app_settings VALUES ('update_config',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", JSON.stringify(config));
+    return config;
+  }
+
+  desktopConfig(): DesktopConfig {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='desktop_config'");
+    return row ? desktopConfigSchema.parse(JSON.parse(row.value)) : { ...DEFAULT_DESKTOP_CONFIG };
+  }
+
+  patchDesktopConfig(patch: Partial<DesktopConfig>): DesktopConfig {
+    const parsed = desktopConfigPatchSchema.safeParse(patch);
+    if (!parsed.success) throw new ApiError(40001, '桌面配置无效');
+    const config = desktopConfigSchema.parse({ ...this.desktopConfig(), ...parsed.data });
+    this.run("INSERT INTO app_settings VALUES ('desktop_config',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", JSON.stringify(config));
     return config;
   }
 

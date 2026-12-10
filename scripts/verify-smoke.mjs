@@ -110,6 +110,13 @@ async function verifyBrowserAndUpdate({ api, raw, id, browser }) {
   } finally {
     await new Promise(resolve => feed.close(resolve));
   }
+  const desktop = '/app/desktop/config';
+  assert.deepEqual(await api(desktop), { globalShortcut: 'Alt+Space' });
+  assert.deepEqual(await api(desktop, 'PATCH', { globalShortcut: 'Ctrl+Shift+Space' }), { globalShortcut: 'Ctrl+Shift+Space' });
+  const invalidShortcut = await raw(desktop, 'PATCH', { globalShortcut: 'alt+space&&&' });
+  assert.equal(invalidShortcut.status, 400);
+  assert.equal((await invalidShortcut.json()).code, 40001);
+  assert.deepEqual(await api(desktop), { globalShortcut: 'Ctrl+Shift+Space' });
 }
 
 async function verifyOfficePlugins({ api, endpoint, token, timeout }) {

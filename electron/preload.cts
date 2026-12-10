@@ -7,6 +7,7 @@ const bridge: Host = {
   windowControl: action => ipcRenderer.invoke('creaone:window', action),
   getPlatformInfo: () => ipcRenderer.invoke('creaone:platform'),
   openExternal: url => ipcRenderer.invoke('creaone:open-external', url),
+  setGlobalShortcut: accelerator => ipcRenderer.invoke('creaone:shortcut', accelerator),
 };
 
 contextBridge.exposeInMainWorld('creaoneHost', bridge);

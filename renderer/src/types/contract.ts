@@ -9,7 +9,7 @@ export type {
   AttachmentInput, AttachmentKind, AttachmentMeta, BrowserActionType, BrowserElementInfo, BrowserMode,
   BrowserSessionState, CancelTaskResult, CheckUpdateInput, CheckpointCreatedPayload, CompactSessionResult,
   ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
-  CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DiscardTaskResult, DraftAttachment,
+  CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
   GitCheckpoint, GitCheckpointFile, HandoffMode, HarnessCapabilities, HarnessId, HarnessInfo,
   HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, McpStatus,
   MergeTaskInput, MergeTaskResult, ModelContextWindowItem, ObserveBrowserInput, OpenBrowserInput,
@@ -111,6 +111,9 @@ export const DEFAULT_AGENT_CONFIG: AgentRuntimeConfig = {
   maxModelSteps: 40,
   defaultPermissionMode: "standard"
 };
+
+/** 默认全局唤起快捷键，与运行时契约保持一致 */
+export const DEFAULT_GLOBAL_SHORTCUT = "Alt+Space";
 
 /** 会话列表分组视图模式 */
 export type SessionGroupMode = "space" | "time";

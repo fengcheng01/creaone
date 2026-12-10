@@ -116,6 +116,11 @@ export const browserResolveSchema = z.object({ action: handoffAction }).strict()
 export const updateConfigSchema = z.object({ feedUrl: httpUrl, autoCheckOnStartup: z.boolean() });
 export const updatePatchSchema = updateConfigSchema.partial().strict();
 export const updateCheckSchema = updateConfigSchema.pick({ feedUrl: true }).partial().strict();
+/** 全局唤起快捷键（Electron Accelerator），空字符串表示关闭；能否注册成功由桌面宿主最终判定。 */
+export const globalShortcutSchema = z.string().trim().max(64)
+  .regex(/^(?:[A-Za-z0-9]+(?:\+[A-Za-z0-9]+)*)?$/u, '快捷键格式无效');
+export const desktopConfigSchema = z.object({ globalShortcut: globalShortcutSchema }).strict();
+export const desktopConfigPatchSchema = desktopConfigSchema.partial().strict();
 const sceneFields = z.object({
   label, shortLabel: label.optional(), description: z.string().trim().max(4096).optional(),
   toolsBadge: z.string().trim().max(4096).optional(), instruction: content.trim().min(1),
@@ -980,6 +985,10 @@ export interface BrowserHostBridge {
 export type UpdateConfig = z.infer<typeof updateConfigSchema>;
 export type UpdateConfigPatch = z.input<typeof updatePatchSchema>;
 export type CheckUpdateInput = z.input<typeof updateCheckSchema>;
+export type DesktopConfig = z.infer<typeof desktopConfigSchema>;
+export type DesktopConfigPatch = z.input<typeof desktopConfigPatchSchema>;
+export const DEFAULT_GLOBAL_SHORTCUT = 'Alt+Space';
+export const DEFAULT_DESKTOP_CONFIG: Readonly<DesktopConfig> = { globalShortcut: DEFAULT_GLOBAL_SHORTCUT };
 export const DEFAULT_UPDATE_CONFIG: Readonly<UpdateConfig> = {
   feedUrl: 'https://github.com/fengcheng01/creaone/releases/latest/download/latest.json',
   autoCheckOnStartup: true,
@@ -1062,5 +1071,7 @@ export interface CreaOneHostBridge {
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;
   getPlatformInfo(): Promise<{ platform: 'win32' | 'darwin' | 'linux'; version: string }>;
   openExternal(url: string): Promise<{ opened: boolean }>;
+  /** 试注册全局唤起快捷键，空字符串表示关闭；无效或被占用时保留原快捷键并返回 false。 */
+  setGlobalShortcut(accelerator: string): Promise<{ ok: boolean }>;
   pathForFile?(file: File): Promise<string>;
 }
