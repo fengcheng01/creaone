@@ -812,7 +812,16 @@ export class WorkflowPipelineEngine {
   ) {
     let instructions = baseInstructions;
     for (let attempt = 1; attempt <= 2; attempt++) {
-      const task = await this.stage(execution, phase, role, instructions);
+      let task;
+      try {
+        task = await this.stage(execution, phase, role, instructions);
+      } catch (error) {
+        // 审测/规划阶段遇超时等异常自动重试 1 次（而不是一次超时即判失败）。
+        if (attempt === 2 || execution.controller.signal.aborted) throw error;
+        instructions = baseInstructions +
+          '\n\n注意：上次执行未成功（' + apiError(error).message + '，如超时/被中止）。请精简步骤，优先基于已有信息尽快给出结论并输出完整结果。';
+        continue;
+      }
       if (task.summary?.trim()) return task;
       const stageId = execution.run.stages.findLast(item => item.taskId === task.id)?.id;
       const detail = stageId ? formatStageFailureDetail(execution.run, stageId) : '';

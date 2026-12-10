@@ -329,8 +329,8 @@ export class OrchestratorEngine {
       traceFinished = true;
       trace?.finish(status);
     };
-    const workerTimeoutMs = this.options.workerTimeoutMs ?? 20 * 60_000;
-    const workerIdleTimeoutMs = this.options.workerIdleTimeoutMs ?? 6 * 60_000;
+    const workerTimeoutMs = this.options.workerTimeoutMs ?? 45 * 60_000;
+    const workerIdleTimeoutMs = this.options.workerIdleTimeoutMs ?? 10 * 60_000;
     const workerAbortGraceMs = this.options.workerAbortGraceMs ?? 8_000;
     let timeoutReason: string | undefined;
     let pendingApprovals = 0;
