@@ -304,9 +304,10 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
       ipcRenderer: { invoke: (...args) => args },
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['getPlatformInfo', 'getRuntimeConfig', 'openExternal', 'pickDirectory', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['getPlatformInfo', 'getRuntimeConfig', 'openExternal', 'pickDirectory', 'setGlobalShortcut', 'windowControl']);
   assert.deepEqual(bridge.windowControl('minimize'), ['creaone:window', 'minimize']);
   assert.deepEqual(bridge.openExternal('https://example.test/'), ['creaone:open-external', 'https://example.test/']);
+  assert.deepEqual(bridge.setGlobalShortcut('Control+Shift+K'), ['creaone:shortcut', 'Control+Shift+K']);
 });
 
 test('Shell 保留 UTF-8，复合命令和越界读取均判定为 L3', async t => {
