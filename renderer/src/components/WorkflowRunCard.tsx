@@ -58,7 +58,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
   const [specOpen, setSpecOpen] = useState(run.status === "awaiting_approval");
   const [stagesOpen, setStagesOpen] = useState(true);
   const [reviewsOpen, setReviewsOpen] = useState(true);
-  const [reportOpen, setReportOpen] = useState(Boolean(run.finalReportMd.trim()));
+  const [reportOpen, setReportOpen] = useState(false);
 
   const [feedback, setFeedback] = useState("");
   const [submittingApprove, setSubmittingApprove] = useState(false);
@@ -71,12 +71,6 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
       setSpecOpen(true);
     }
   }, [run.status]);
-
-  useEffect(() => {
-    if (run.finalReportMd.trim()) {
-      setReportOpen(true);
-    }
-  }, [run.finalReportMd]);
 
   const handleDecision = async (decision: ApproveWorkflowInput["decision"]) => {
     if (submittingApprove) return;
@@ -467,7 +461,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
           </div>
         )}
 
-        {/* 10. 终审报告展示 */}
+        {/* 10. 终审报告：默认收起，提供「文件名」侧边栏查看，避免长报告内联挤占、看不到 */}
         {run.finalReportMd.trim() && (
           <div className="workflow-section">
             <button
@@ -478,6 +472,18 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
               <span>{reportOpen ? "▾" : "▸"} 终审交付报告</span>
               <span className="workflow-section-hint">{reportOpen ? "收起" : "展开查看"}</span>
             </button>
+            <div className="workflow-doc-links" style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className="workflow-doc-link"
+                onClick={() => (onOpenDoc ? onOpenDoc("终审报告.md", run.finalReportMd) : setReportOpen(true))}
+              >
+                <span className="workflow-doc-icon">📄</span>
+                <span className="workflow-doc-name">终审报告.md</span>
+                <span className="workflow-doc-size">{run.finalReportMd.length.toLocaleString()} 字符</span>
+                <span className="workflow-doc-open">在侧边栏打开 ›</span>
+              </button>
+            </div>
             {reportOpen && (
               <div className="workflow-markdown-body">
                 <MarkdownRenderer content={run.finalReportMd} onLinkError={onLinkError} />
