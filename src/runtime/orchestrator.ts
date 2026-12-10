@@ -522,10 +522,14 @@ export class OrchestratorEngine {
       && !/(?:Remove-Item|Rename-Item|Move-Item|Invoke-Expression|Invoke-WebRequest|Start-Process|Stop-Process|Set-ItemProperty|New-ItemProperty|reg(?:\.exe)?\s|sc(?:\.exe)?\s|net(?:\.exe)?\s|git\s|schtasks|bcdedit|takeown|icacls)/iu.test(tool.commandOrPath);
     // 工作树内的“纯只读复合命令”（如 git status && git log、ls && echo）在“完整访问”模式下自动放行；含写/删/改或未知命令仍逐次审批。
     const readOnlySegment = /^(?:git\s+(?:status|log|diff|show|branch|rev-parse|ls-files|blame|config\s+--get)|ls|dir|cat|head|tail|grep|rg|find|echo|pwd|wc|stat|file|type|where|cd)\b/iu;
-    const segments = tool.commandOrPath.split(/&&|\|\||[;|]/u).map(part => part.trim()).filter(Boolean);
+    // 剔除无害重定向（stderr 丢弃 / 合并），它们不算写文件。
+    const stripBenignRedirect = (value: string) => value
+      .replace(/[12]?>\s*(?:\/dev\/null|\$null|nul)\b/giu, '')
+      .replace(/2>&1/gu, '');
+    const segments = tool.commandOrPath.split(/&&|\|\||[;|]/u).map(part => stripBenignRedirect(part).trim()).filter(Boolean);
     const readOnlyCompound = shell && permissionMode === 'full' && segments.length > 1
       && segments.every(segment => readOnlySegment.test(segment))
-      && !/(?:>>?|\brm\b|\bdel\b|\bmv\b|\bcp\b|mkdir|touch|Set-Content|Out-File|Add-Content|Remove-Item|New-Item)/iu.test(tool.commandOrPath);
+      && !/(?:>>?|\brm\b|\bdel\b|\bmv\b|\bcp\b|mkdir|touch|Set-Content|Out-File|Add-Content|Remove-Item|New-Item)/iu.test(stripBenignRedirect(tool.commandOrPath));
     if (worktreeRoot && !outside && mode !== 'read_only' && confirm && (safeFileWriteCmdlet || readOnlyCompound)) return true;
     if (worktreeRoot && !outside && !confirm && (riskLevel !== 'L3' || permissionMode === 'full')) return true;
     return this.options.gate.wait({ ...tool, sessionId, turnId, taskId: work.task.id, workspaceId: work.session.workspaceId,
