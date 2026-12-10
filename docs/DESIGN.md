@@ -13,7 +13,7 @@ CreaOne 的设计原则是**“底层稳定可控、开箱零环境依赖、团�
 | **D1** | **核心应用场景** | 编码工作、问题排查、需求评审、日常办公处理文档与数据 | 四大场景均统一在同一工作台内，通过场景模式切换与按需挂载工具组实现，避免多套割裂应用 |
 | **D2** | **模型与数据合规** | 支持公网 / 公司统一中转 API（OpenAI / Anthropic 兼容），同时允许同事自填个人 API Key；Key 走 Electron `safeStorage` 加密 | 兼顾团队统一分发额度（如内网 One API / New API 子 Key）与个人灵活接入；绝不在安装包硬编码主 Key |
 | **D3** | **产品界面形态** | 统一“工作空间 + 场景技能”三栏工作台：左侧切空间与会话，中间对话与场景切换，右侧按需展开上下文面板 | 既能承载代码的目录树与 Diff，也能承载办公表格/图表与浏览器状态，保持界面清爽不臃肿 |
-| **D4** | **编码与修改安全** | 直接在选定项目目录读/搜/改文件；写文件前自动生成轻量快照（支持按轮次或单文件一键撤销）；风险分级审批 + 右侧 Diff 对比 | 相比重型 `git worktree`，直改 + 快照更贴合日常高频开发与非 Git 办公目录，同时守住“可撤回、可审查”底线 |
+| **D4** | **编码与修改安全** | 直接在选定项目目录读/搜/改文件；写文件前自动生成轻量快照（支持按轮次或单文件一键撤销）；风险分级审批 + 右侧 Diff 对比；多引擎并行编排的后台 Worker 在 Git 仓库中改用隔离 Worktree，由用户在 Diff 面板采纳合入（见 4.6） | 相比重型 `git worktree`，直改 + 快照更贴合日常高频开发与非 Git 办公目录，同时守住“可撤回、可审查”底线；并行写入彼此隔离，合入前不影响主工作区 |
 | **D5** | **外部系统接入** | 本地文件/代码/日志/截图为主，内置标准 MCP 客户端管理（`stdio` / `Streamable HTTP` / `SSE`） | 随时插拔 GitLab、Jira、飞书、只读数据库等团队内部能力，避免为每个外部平台硬编码适配层 |
 | **D6** | **办公文档与数据** | 纯 Node.js 零外部依赖内置解析与生成（不要求同事装 Python），支持 Markdown、CSV、`.xlsx`、`.docx`、PDF 文本提取及前端图表预览 | 同事双击安装即可处理办公文件，彻底消除 Python 环境与跨平台打包依赖地狱 |
 | **D7** | **多 Agent、插件与记忆** | 主 Agent + 同进程隔离上下文的轻量按需子代理 + 内置与可自行扩展的插件（Plugin）与 Skill 体系 + 两级记忆（个人记忆 + 项目记忆） | 既开箱自带常用能力插件与技能，又允许个人/团队按标准清单随时热插拔扩展，同时用同进程多上下文替代重型 OS 子进程 |
@@ -92,6 +92,9 @@ flowchart TB
     subgraph Runtime["本地常驻运行时 (Local Runtime: HTTP + SSE)"]
         API["本地 HTTP/SSE 服务 (127.0.0.1 随机端口 + 会话 Token)"]
         Loop["Agent Loop 状态机 (Vercel AI SDK)"]
+        Router["会话路由与多引擎适配 (Claude Code / Codex / ACP)"]
+        Orchestrator["编排器 (后台 Worker / Worktree / Checkpoint)"]
+        Studio["编排流水线 (规划 / 实现 / 审测)"]
         Subagent["同进程轻量 Subagent 调度器"]
         PluginMgr["插件与 Skill 管理器 (内置/团队/本地热加载)"]
         Gate["风险分级权限闸门 & 审批等待器"]
@@ -113,11 +116,19 @@ flowchart TB
     UI <-->|"IPC (仅窗口/文件选择/密钥/浏览器)"| Tray
     Client <-->|"HTTP POST + SSE EventStream"| API
     API --> Loop
+    API --> Router
+    API --> Orchestrator
+    Orchestrator --> Studio
+    Router --> Loop
+    Router --> Gate
+    Orchestrator --> Gate
     Loop --> Subagent
     Loop --> PluginMgr
     Loop --> Gate
     Loop --> Cache
     Loop --> Capabilities
+    Router --> Capabilities
+    Orchestrator --> Capabilities
     PluginMgr --> Capabilities
     WebBridge <--> BrowserMgr
     Runtime <--> Storage
@@ -202,6 +213,16 @@ flowchart TB
   * **权限降级**：Subagent 默认仅拥有只读与分析工具（文件读/搜、文档解析），不继承修改文件、Shell 执行及操作内置工作浏览器的权限，避免多 Agent 并发写冲突。
   * **统一取消**：共享主会话的父级 `AbortController`，用户一旦在界面点“停止”，所有运行中的 Subagent 立即联动中止。
 
+### 4.6 多引擎控制面与跨引擎交接
+
+主会话不绑定单一引擎。「设置 → Agent 引擎」统一管理引擎：内置引擎 `creaone-native` 开箱可用；Claude Code 与 Codex 经各自的进程协议接入；DeepSeek Harness、OpenCode、Antigravity、ZCode、Gemini CLI 及自定义本地 Agent 经 ACP 协议接入。设置页展示各引擎的探测结果（版本、认证状态、上下文窗口与能力标签），Claude Code、Codex、OpenCode 与 ZCode 桥接支持一键 npm 安装，自定义 ACP 引擎可填写命令、参数与脱敏的环境变量。
+
+* **逐会话切换**：会话输入框可直接选择引擎与模型，切换只影响当前会话。会话与引擎的绑定、该引擎自己的外部会话标识和已同步的事件序号记录在 `session_harness_bindings`。
+* **交接摘要**：切回曾使用过的引擎且其后没有新对话时直接续接（`resume`）；有新增对话时只交接新增部分（`delta_handoff`）；首次切到某引擎或该引擎没有可续接的外部会话时交接完整历史（`full_handoff`）；全新会话不交接（`none`）。交接文本在约 40 KB 预算内保留首轮需求、历史摘要、近期对话、执行摘要（修改过的文件、最近验证、编排合入、当前 Git 变更）。共享记忆另行注入系统提示，见 8.3。
+* **按需回查**：`read_session_history` 供模型按事件序号回查被摘要省略的历史。内置引擎直接注册该工具，外部引擎经 `creaone-orchestrator` MCP 调用，后台 Worker 不提供。
+* **统一权限与记忆**：外部引擎的工具调用同样经过 7.1 的权限闸门；记忆由内置引擎、外部引擎和编排流水线共用同一份注入文本。
+* **Git 检查点**：在 Git 仓库中，每轮开始前记录工作树快照，轮次结束后对比出本轮变更，可在右侧 Diff 面板按文件或整轮回滚；文件被外部修改时提示冲突，确认后才覆盖。非 Git 目录使用逐文件快照。
+
 ---
 
 ## 5. 工具体系与办公数据处理设计
@@ -279,7 +300,70 @@ flowchart TB
 | :--- | :--- | :--- | :--- |
 | **L1 只读安全** | 读工作区内文件、搜代码、读办公文档、只读命令、网页观察截图 | **自动放行** | 不可越过用户授权的工作目录边界 |
 | **L2 可逆变更** | 修改/新建工作区内文件（强制先建快照）、导出新报告文件 | **首次或每次弹窗确认** | 支持勾选“本会话对当前项目自动放行写入” |
-| **L3 高危不可逆** | 终端命令执行（非只读白名单）、删除文件、访问授权目录外路径、浏览器的表单提交/写入动作、MCP 写工具 | **强制弹窗审批** | 展示完整命令/目标路径/参数 Diff，支持单次允许或拒绝并附带反馈给模型 |
+| **L3 高危不可逆** | 终端命令执行（非只读白名单）、删除文件、访问授权目录外路径、浏览器的表单提交/写入动作、MCP 写工具 | **强制弹窗审批**，仅完整访问模式放行未触发护栏的高危操作 | 展示完整命令/目标路径/参数 Diff，支持单次允许或拒绝并附带反馈给模型 |
+
+#### 三档权限模式
+
+每个会话有一档权限模式，决定操作到达闸门后是自动放行还是弹窗；风险级别决定弹窗后能否选择「本会话放行」。
+
+| 模式 | 标识 | 开启方式 | 定位 |
+| :--- | :--- | :--- | :--- |
+| 标准审批 | `standard` | 默认值，可设为新会话默认 | 只读自动放行；写入与常规研发命令按级审批；高危逐次确认 |
+| 工作区自动 | `workspace` | 可设为新会话默认 | 工作区内非高危操作自动放行；越界与高危仍弹窗 |
+| 完整访问 | `full` | 仅能在会话输入框左下角逐个会话确认开启，不能设为默认值 | 自动放行未触发强制确认的操作；安全护栏照常生效 |
+
+#### 决策矩阵
+
+下表是权限判定的权威口径。实现为 `src/runtime/permission-gate.ts` 的 `PermissionGate.wait()`，以及它的三个调用方：`agent-loop.ts`（内置引擎）、`orchestrator.ts`（后台 Worker）与 `harnesses/session-router.ts`（外部引擎）。表中「弹窗」指审批卡片，可选允许本次、拒绝并附带反馈给模型；只有标注「可本会话放行」的操作才出现第三个选项。
+
+| 操作 | 标准审批 `standard` | 工作区自动 `workspace` | 完整访问 `full` |
+| :--- | :--- | :--- | :--- |
+| 工作区内只读：读文件、列目录、搜索、解析办公文档、只读命令、工作浏览器观察 | 自动放行 | 自动放行 | 自动放行 |
+| 工作区内写入：写或改文件、导出 Excel / Word | 首次弹窗，可「本会话放行」 | 自动放行 | 自动放行 |
+| 工作区内单条常规研发命令，如 `npm test`、`mvn verify`、`git commit` | 首次弹窗，可「本会话放行」，与文件写入共用同一次放行 | 自动放行 | 自动放行 |
+| 只读复合命令（如 `ls && cat a.txt`）、含引号或变量展开的命令及其它未识别命令 | 每次弹窗，仅允许本次 | 每次弹窗，仅允许本次 | 自动放行 |
+| 读取工作区外的文件或目录 | 弹窗，可「本会话放行该目录」；系统根目录与用户主目录只允许本次 | 同标准审批 | 自动放行 |
+| 工作区外的终端命令，含个人空间中执行的命令 | 非高危时可「本会话放行终端」，高危仅允许本次 | 同标准审批 | 自动放行 |
+| 写入工作区外的文件 | 每次弹窗，仅允许本次 | 每次弹窗，仅允许本次 | 自动放行 |
+| 工作浏览器打开网页与页面交互（`browser_open` / `browser_act`） | 首次弹窗，可「本会话放行」 | 按标准审批 | 自动放行 |
+| 已启用 MCP 服务的工具调用 | 按该服务配置的风险等级：L1 自动，L2 可「本会话放行该 MCP」，L3 每次弹窗 | 按标准审批 | 自动放行 |
+| 新增或修改 MCP 服务（`mcp_upsert`） | 每次弹窗 | 每次弹窗 | 每次弹窗 |
+| `run_project_action`（Maven 编译或指定测试类验证） | 每次弹窗 | 每次弹窗 | 每次弹窗 |
+
+补充规则：
+
+* **安全护栏优先于权限模式**。评估结果为 `hard_deny`（绝对红线，如毁灭性系统命令、访问 CreaOne 运行时目录或本机凭据目录）时三档模式都直接拒绝，不弹窗；评估结果为 `force_confirm`（如远程脚本管道、动态求值、提权、`git push --force`、ACP 引擎未给出明确写入路径）时三档模式都弹窗，且不提供「本会话放行」。审批卡片用 `guardrailReason` 展示触发规则来源。
+* **MCP 调用同样过命令护栏**。MCP 工具的命令类参数若命中终端命令护栏，按护栏结果处理，不受 MCP 服务自身风险等级影响。
+* **`run_project_action` 只在已开启项目信任且预设齐全时进入审批**。未开启项目信任时直接返回 `env_error`，不执行、不弹窗。该工具只在主会话提供，后台 Worker 没有。
+* **审批后执行前复核**。内置引擎的工具在审批通过后会重新读取会话权限模式，并对终端命令、文件路径与 MCP 调用重新做风险评估；权限模式、风险级别、目标路径任一变化都要求重新发起操作。
+* **「本会话放行」只存在内存中**，按作用域生效（工作区、终端、单个 MCP 服务、工作浏览器、单个目录），同作用域内并行的审批共享这一次放行，随会话删除或进程退出失效。L3 与越界操作不允许本会话放行。
+
+#### 后台 Worker 的审批
+
+编排器派发的后台 Worker 使用同一个闸门，入口规则不同：
+
+| Worker 类型 | 规则 |
+| :--- | :--- |
+| 只读模式 `read_only` | 只读操作自动放行；写入、终端命令与触发强制确认的操作直接拒绝，不弹窗 |
+| 可写模式 `workspace_write`，在隔离 Git Worktree 内 | 文件写入、办公导出与非高危命令自动放行；高危命令在 `standard` 与 `workspace` 下弹窗，`full` 下自动放行；越界路径、无法验证的路径与复合命令一律强制确认 |
+| 可写模式，无 Worktree（非 Git 仓库或未启用并行隔离） | `full` 且未越界、未触发强制确认时自动放行，其余按所属会话的权限模式走上表 |
+
+外部引擎的 Worker 对 Worktree 内的复合命令有两处例外：`full` 模式下放行；其余两档模式下，仅由多条纯文件写入命令（`Set-Content`、`Out-File`、`New-Item` 等）组成且不含特殊字符的命令序列也放行。内置引擎的 Worker 没有这两处例外。
+
+Worker 的审批默认不限时。审批挂起期间不计入 `CREAONE_WORKER_TIMEOUT_MS` 总时限与 `CREAONE_WORKER_IDLE_TIMEOUT_MS` 空闲时限，用户处理后再重新计时。
+
+#### 审批终态
+
+审批结束时发布 `approval_resolved` 事件，`reason` 字段区分非放行的结局，前端与工具结果据此给出明确原因：
+
+| 终态 | `reason` | 后续行为 |
+| :--- | :--- | :--- |
+| 用户允许本次或本会话 | 无 | 继续执行 |
+| 用户拒绝，可附反馈 | `user_rejected` | 操作按失败处理，提示「用户拒绝了该操作：<反馈>」，反馈原样交给模型 |
+| 等待超时 | `timeout` | 操作按失败处理，提示「审批等待超时」；`run_project_action` 记为 `approval_timeout`，不启动进程 |
+| 用户停止本轮或任务被中止 | `cancelled` | 本轮或该任务中止 |
+
+普通对话与外部引擎的审批等待上限默认 120 秒，可用启动前的环境变量 `CREAONE_APPROVAL_TIMEOUT_MS` 覆盖（毫秒，`0` 表示一直等到用户处理）。后台 Worker 的审批不设上限，见上一节。
 
 ### 7.2 凭证安全与团队 API 分发最佳实践
 
@@ -385,8 +469,15 @@ flowchart TB
 
 | 记忆层级 | 作用域 | 典型内容 | 注入与管理方式 |
 | :--- | :--- | :--- | :--- |
-| **个人全局记忆** | 跨所有工作空间与会话 | 用户的岗位角色、回复语言偏好、周报格式习惯、常用目录约定 | 会话启动时注入前缀（改后延迟生效保缓存）；用户可在“设置 → 记忆”随时查看、编辑、删除 |
-| **项目级记忆** | 仅绑定到特定项目工作空间 | 技术栈、构建/单测命令、代码规范、常见坑点、数据库表结构说明 | 仅切换到该项目空间时注入；支持放在项目内 `.creaone/memory.md`（可随 Git 团队共享）或本地私有存储 |
+| **个人全局记忆** | 跨所有工作空间与会话 | 用户的岗位角色、回复语言偏好、周报格式习惯、常用目录约定 | 每轮开始时注入系统提示；用户可在“设置 → 记忆”随时查看、新增、原地编辑、设为或取消常驻、停用或启用、删除 |
+| **项目级记忆** | 仅绑定到特定项目工作空间 | 技术栈、构建/单测命令、代码规范、常见坑点、数据库表结构说明 | 仅在该项目空间的新轮次注入；保存在本地数据库，不随项目仓库或团队配置包分发 |
+
+每条记忆有两个开关：
+
+* **常驻 `pinned`**：核心约定，注入时排在最前，不受更新时间影响。
+* **启用 `enabled`**：停用后记忆保留在库里，但不再注入，可随时重新启用。
+
+注入规则对内置引擎、外部引擎和编排流水线一致：每轮按「项目记忆优先于个人记忆、常驻优先于非常驻、其余按最近更新」的顺序拼接，总预算 12,000 字节，超出部分截断。记忆变更从下一轮起生效。
 
 ### 8.4 Win + Mac 双端打包与轻量更新
 
@@ -416,20 +507,30 @@ creaone/
 │   ├── runtime/                # 纯 TS 运行时核心（不依赖 Electron/React）
 │   │   ├── server.ts           # 本地 HTTP + SSE 服务
 │   │   ├── agent-loop.ts       # Vercel AI SDK 外层状态机与完成判定
-│   │   ├── context-builder.ts  # 记忆/Skill/缓存保护组装与换窗摘要
-│   │   ├── plugin-loader.ts    # 内置/团队/本地插件与 Skill 扫描、校验与故障隔离
+│   │   ├── memory-context.ts   # 共享记忆注入（内置引擎、外部引擎与编排流水线共用）
 │   │   ├── subagent-runner.ts  # 同进程轻量 Subagent 调度
-│   │   └── permission-gate.ts  # 三级风险分级与挂起审批
+│   │   ├── permission-gate.ts  # 三档权限模式、三级风险分级与挂起审批
+│   │   ├── harnesses/            # 多引擎适配（Claude Code / Codex / ACP）、会话路由、跨引擎交接与 Git 检查点
+│   │   ├── orchestrator.ts     # 后台 Worker 派发、Worktree 隔离、审批挂起与合入
+│   │   ├── orchestrator-mcp.ts # 提供给外部引擎的编排 MCP（派单、等待、回查历史）
+│   │   └── workflow-pipeline.ts # 规划 / 实现 / 审测流水线与编排图
 │   ├── tools/                  # 工具集实现
 │   │   ├── fs-tools.ts         # 文件读写搜与修改前快照
 │   │   ├── shell-tool.ts       # Win/Mac 跨平台 Shell 与进程树清理
 │   │   ├── office-tools.ts     # 纯 Node Excel/Word/PDF/CSV 读写与分析
 │   │   ├── browser-tools.ts    # 通过 HostBridge 调用 CDP 观察/操作
-│   │   └── mcp-manager.ts      # 标准 MCP 客户端生命周期管理
+│   │   ├── mcp-manager.ts      # 标准 MCP 客户端生命周期管理
+│   │   ├── plugin-loader.ts    # 内置/团队/本地插件与 Skill 扫描、校验与故障隔离
+│   │   ├── skill-scanner.ts    # 本机与项目 Skill 扫描
+│   │   └── project-actions.ts  # Maven 验证预设与本机项目信任
 │   ├── storage/                # SQLite 数据库、FTS5 检索、快照文件存储
+│   │   ├── git-checkpoints.ts  # 每轮 Git 检查点、变更对比与回滚
+│   │   └── git-worktrees.ts    # 后台 Worker 的隔离 Worktree 创建与合入
 │   └── platform/               # Win/Mac 系统路径、编码与终端差异隔离
 ├── renderer/                   # React + Vite + Tailwind 前端工作台
 │   ├── components/             # 三栏布局、Diff 对比、表格/图表预览、审批卡片
+│   │   ├── studio/             # Orchestrator Studio 编排画布与运行态指挥台
+│   │   └── settings/           # 设置中心各页（引擎、编排、记忆、验证动作等）
 │   ├── stores/                 # SSE 事件状态同步
 │   └── pages/                  # 工作台主视图、设置中心（模型/插件与技能/MCP/记忆/团队包）
 ├── assets/                     # 应用图标与随包出厂内置资产
@@ -447,16 +548,21 @@ creaone/
 | 表名 | 核心字段 | 用途 |
 | :--- | :--- | :--- |
 | `workspaces` | `id`, `name`, `kind` (`coding` \| `personal`), `root_path`, `last_opened_at` | 管理项目空间与个人助手空间 |
-| `sessions` | `id`, `workspace_id`, `scene` (`coding` \| `triage` \| `review` \| `office`), `title`, `summary_text`, `updated_at` | 会话元数据、场景归属及换窗压缩摘要 |
+| `workspace_project_actions` | `workspace_id`, `trusted`, `jdk_home`, `maven_home`, `module_path`, `test_class`, `timeout_sec` | Maven 验证预设与本机项目信任（仅存本机，不进团队配置包） |
+| `sessions` | `id`, `workspace_id`, `scene` (`coding` \| `triage` \| `review` \| `office`), `permission_mode`, `title`, `summary_text`, `compacted_before_seq`, `updated_at` | 会话元数据、场景归属、权限模式及换窗压缩摘要 |
 | `events` | `id`, `session_id`, `seq`, `role`, `type`, `payload_json`, `created_at` | 追加式完整会话与工具事件流（用于还原 UI 与断点恢复） |
 | `events_fts` | `session_id`, `content`（FTS5 虚拟表） | 历史对话与工具结果毫秒级全文检索 |
+| `session_harness_bindings` | `session_id`, `harness_id`, `external_session_id`, `last_synced_seq` | 会话与外部引擎的绑定、外部会话标识及跨引擎交接的同步位点 |
+| `git_checkpoints` | `id`, `session_id`, `turn_id`, `harness_id`, `repo_root`, `before_tree`, `after_tree`, `files_json`, `reverted` | 每轮 Git 检查点、变更文件清单与回滚状态 |
+| `agent_tasks` | `id`, `session_id`, `parent_turn_id`, `master_harness`, `worker_harness`, `role`, `mode`, `status`, `worktree_path`, `worktree_branch`, `base_tree`, `files_json` | 后台 Worker 任务、隔离 Worktree 与合入状态 |
+| `workflow_runs` | `id`, `session_id`, `workspace_id`, `mode`, `status`, `round`, `profile_snapshot_json`, `reviews_json`, `stages_json`, `halt_reason`, `checkpoint_ids_json` | 编排流水线运行记录、审测轮次与中断原因 |
 | `file_snapshots` | `id`, `session_id`, `turn_id`, `file_path`, `is_new`, `before_hash`, `after_hash`, `snapshot_path`, `reverted` | 写文件前自动快照及一键撤销状态追踪 |
-| `memories` | `id`, `scope` (`user` \| `project`), `workspace_id`, `title`, `content`, `updated_at` | 个人全局记忆与项目级记忆 |
+| `memories` | `id`, `scope` (`user` \| `project`), `workspace_id`, `title`, `content`, `enabled`, `pinned`, `updated_at` | 个人全局记忆与项目级记忆，支持启停与常驻 |
 | `plugins` | `id`, `name`, `version`, `source` (`builtin` \| `team` \| `local`), `install_path`, `manifest_json`, `enabled`, `status`, `last_error`, `updated_at` | 插件注册表、启用开关与单插件故障隔离状态 |
 | `skills` | `id`, `plugin_id`, `source` (`builtin` \| `team` \| `local` \| `project`), `scene`, `name`, `content_md`, `enabled` | 场景化 Skill 模板（可独立存在或归属某个插件） |
 | `mcp_servers` | `id`, `plugin_id`, `name`, `transport`, `config_json`, `auth_ref`, `enabled` | MCP 服务注册表（密钥密文引用，支持随插件联动启停） |
 | `model_providers` | `id`, `name`, `api_type`, `base_url`, `key_cipher`, `models_json`, `is_utility` | 多模型配置、辅助模型标记与加密 Key |
-| `app_settings` | `key`, `value_json` | 托盘行为、快捷键、团队配置订阅 URL、权限偏好 |
+| `app_settings` | `key`, `value_json` | 运行时配置键值：`agent_config`（含新会话默认权限模式）、`desktop_config`（全局唤起快捷键）、`harness_configs`、`orchestration_profile`、`orchestration_graphs`、`team_bundle`、`update_config` 等 |
 
 ---
 

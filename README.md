@@ -11,8 +11,8 @@
   - 左侧支持按空间分组折叠历史会话、按时间视图切换、组内快捷新建以及基于 SQLite FTS5 的全文检索。
   - 主对话区支持 `/` 斜杠命令（选择 Skill、触发 `/compact` 手动压缩等）、输入框快捷切换模型，底部遥测栏实时展示生成速度（tok/s）、缓存命中率与上下文占用水位。
 - **编码安全闭环**
-  - 工作区路径边界严格校验（禁止路径穿越与链接逃逸），高风险写入与命令执行接入 L1 / L2 / L3 三级权限审批闸门。
-  - 写前自动生成基于 SHA-256 的轻量化文件快照与 Unified Diff，支持单文件或整轮一键撤销与 `40901` 外部修改冲突提醒；内置跨平台 UTF-8 Shell（超时清理完整进程树）。
+  - 工作区路径边界严格校验（禁止路径穿越与链接逃逸），高风险写入与命令执行接入 L1 / L2 / L3 三级权限审批闸门，并按会话提供「标准审批 / 工作区自动 / 完整访问」三档权限模式；触发安全护栏时审批卡片标出规则来源，并区分用户拒绝、等待超时与取消。
+  - 写前自动生成基于 SHA-256 的轻量化文件快照与 Unified Diff，支持单文件或整轮一键撤销与 `40901` 外部修改冲突提醒；Git 仓库中每轮另建检查点，可按文件或整轮回滚。内置跨平台 UTF-8 Shell（超时清理完整进程树）。
 - **纯 Node.js 办公与需求评审引擎**
   - 内置 `exceljs`、`papaparse`、`mammoth`、`docx`、`unpdf`，零 Python 依赖即可读取 Excel / CSV / Word 与分页 PDF。
   - 右侧上下文面板支持交互式表格筛选/排序与 SVG 图表预览、分组需求评审清单勾选与追加，并可一键导出 `.xlsx` / `.docx` 报告（项目目录下同步保存二进制快照）。
@@ -23,9 +23,24 @@
   - 基于 Vercel AI SDK（`ai`）接入 OpenAI / Anthropic / 兼容中转接口，支持模型发现、连通性测试与本地 Magpie 路由同步；凭据通过 Electron `safeStorage` 钥匙串加密落盘。
 - **同进程只读 Subagent 与自动换窗摘要**
   - 支持主 Agent 通过 `spawn_subagent` 并行委派独立只读调研/复核任务，联动父会话中止；当上下文达到 `75%` 阈值且满足历史轮次条件时由辅助模型自动压缩换窗。
+- **多引擎控制面与跨引擎交接**
+  - 内置引擎开箱可用，另可接入 Claude Code、Codex，以及经 ACP 协议接入的 DeepSeek Harness、OpenCode、Antigravity、ZCode、Gemini CLI 与自定义本地 Agent。
+  - 「设置 → Agent 引擎」集中探测各引擎的版本、认证状态与能力，Claude Code、Codex、OpenCode 与 ZCode 桥接支持一键 npm 安装；会话内可逐轮切换引擎与模型。
+  - 切换引擎时自动生成交接摘要，按情况直接续接、只交接新增对话或交接完整历史，保留首轮需求、近期对话、执行摘要与当前 Git 变更；模型可用 `read_session_history` 按序号回查被省略的历史。
+- **Orchestrator Studio 编排指挥台**
+  - 标题栏可在「对话工作台」与「编排指挥台」之间切换。设计态提供编排画布，可为规划、前端、后端、审测四个角色分别指定引擎与模型，并基于内置模板派生自定义编排图。
+  - 运行态按规划、并行实现、只读审测推进，支持计划审批、多轮审测与重大问题自动中止，并提供泳道轨迹、实时输出、Diff 与检查点回滚抽屉。
+  - 主会话的模型也可通过编排工具直接派发后台任务、等待结果、读取输出或中止任务。
+- **Git Worktree 隔离**
+  - Git 项目中的并行写入任务各自在独立 Worktree 中执行，合入前不影响主工作区；完成后由用户在 Diff 面板采纳，合入时建立检查点。只读任务与非 Git 目录不创建 Worktree。
+- **多模态附件**
+  - 输入框可拖入或粘贴截图与文件，单条消息最多 12 个附件，单个不超过 20 MB。PNG / JPEG / WebP / GIF 作为图片输入；UTF-8 文本文件内联进提示词；Word、Excel、PDF 作为文档附件交给办公读取工具解析。
+  - 当前模型不支持图片输入时自动降级为附件清单，并提示切换模型。
 - **Electron 内置双会话工作浏览器与人工接管**
   - 基于 `session.fromPartition()` 实现「持久化工作区（`persist:creaone-work`，开启 `enableCookieEncryption` 保留登录态并支持一键清除）」与「隔离临时区（关闭即销毁，不读工作区 Cookie）」。
   - 通过 CDP 暴露受控语义动作（禁止任意脚本注入），校验一次性 `observationId`（过期返回 `stale_observation`）；遇到登录、2FA 或验证码时触发人工接管置顶窗口，完成操作后一键交还给 Agent。
+- **桌面常驻**
+  - 关闭窗口即隐藏到托盘，本地 Runtime 继续运行；单实例锁避免多个进程抢占数据库。全局唤起快捷键默认 `Alt+Space`，可在「设置 → 模型与安全」修改或关闭，新快捷键无效或被占用时保留原设置。
 - **Win / Mac 双端打包与轻量更新检查**
   - 基于 `electron-builder` 输出 Windows `.exe`（NSIS）及 Apple 芯片和 Intel 芯片各自的 macOS `.dmg`。支持启动时自动检查或手动检查 GitHub Releases / 团队内网静态 `latest.json` 清单，并在左下角提示更新。
 
@@ -38,14 +53,15 @@
 
 ```text
 creaone/
-├── electron/               # Electron 主进程、preload 桥接、钥匙串、双会话工作浏览器宿主与 CDP 封装
+├── electron/               # Electron 主进程、preload 桥接、钥匙串、全局快捷键、双会话工作浏览器宿主与 CDP 封装
 ├── src/
 │   ├── platform/           # 数据目录定位、路径边界校验、跨平台子进程清理
-│   ├── runtime/            # 本地 HTTP/SSE Runtime、AgentLoop、权限闸门、Subagent、浏览器管理与更新检查
+│   ├── runtime/            # 本地 HTTP/SSE Runtime、AgentLoop、权限闸门、编排器与流水线、Subagent、浏览器管理与更新检查
+│   │   └── harnesses/      # 多引擎适配（Claude Code / Codex / ACP）、会话路由与跨引擎交接
 │   ├── shared/             # 前后端共享契约类型、Zod Schema 与结构化错误定义
-│   ├── storage/            # SQLite 建表迁移（WAL/FTS5）与写入快照存储
-│   └── tools/              # 文件工具、Shell 工具、纯 Node 办公读写导出、MCP 管理、插件加载与浏览器工具
-├── renderer/               # 独立 Vite + React 桌面前端工程与前端单元测试（renderer/test/）
+│   ├── storage/            # SQLite 建表迁移（WAL/FTS5）、写入快照、Git 检查点与 Worktree 管理
+│   └── tools/              # 文件工具、Shell 工具、纯 Node 办公读写导出、MCP 管理、插件加载、项目验证动作与浏览器工具
+├── renderer/               # 独立 Vite + React 桌面前端工程、编排指挥台与前端单元测试（renderer/test/）
 ├── assets/builtin/plugins/ # 内置插件打包目录占位与出厂扩展资源
 ├── build/                  # 应用双端打包图标资源（icon.png / icon.ico）
 ├── scripts/                # 图标生成、发布清单（latest.json）、冒烟验证、实窗浏览器与打包资源校验脚本
@@ -76,7 +92,25 @@ npm run build
 npm start
 ```
 
-内置和外部 Worker 共用编排器的超时配置。启动应用前可设置 `CREAONE_WORKER_TIMEOUT_MS`（总时限，默认 45 分钟）和 `CREAONE_WORKER_IDLE_TIMEOUT_MS`（空闲时限，默认 10 分钟）。两个变量均接受以毫秒为单位的正整数。
+内置和外部引擎的后台 Worker 共用编排器的超时配置。启动应用前可设置 `CREAONE_WORKER_TIMEOUT_MS`（总时限，默认 45 分钟）和 `CREAONE_WORKER_IDLE_TIMEOUT_MS`（空闲时限，默认 10 分钟）。两个变量均接受以毫秒为单位的正整数。Worker 等待人工审批期间不计时，且审批不设等待上限。
+
+`CREAONE_APPROVAL_TIMEOUT_MS` 控制普通对话的审批等待上限，默认 120 秒，设为 `0` 表示一直等到用户处理。
+
+---
+
+## 权限模式与审批
+
+每个会话有一档权限模式，在输入框左下角切换；「设置 → 模型与安全」可设定新会话的默认值。
+
+| 模式 | 行为 |
+| :--- | :--- |
+| 标准审批（默认） | 只读操作自动放行；工作区内写入与单条常规研发命令首次弹窗，可选「本会话放行」；其余命令每次确认 |
+| 工作区自动 | 工作区内的写入与常规研发命令自动放行；越界与高危操作仍弹窗 |
+| 完整访问 | 仅限单个会话确认开启，不能设为默认值；自动放行未触发安全护栏的操作 |
+
+无论哪一档模式，绝对红线都直接拒绝，强制确认项都逐次弹窗且不能「本会话放行」，例如远程脚本管道、动态求值、提权、`git push --force`、新增或修改 MCP 服务，以及受信任项目的 Maven 验证动作。触发安全护栏时，审批卡片会标出规则来源。
+
+各操作在三档模式下的完整判定见 [架构设计 7.1 节](./docs/DESIGN.md#71-三级权限审批模型)。
 
 ---
 
