@@ -1,7 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { spawnCliProcess } from '../../platform/process.ts';
 import type { HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
-import { ApiError } from '../../shared/errors.ts';
+import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
@@ -152,7 +152,7 @@ class CodexConnection {
       });
       const [outcome] = await Promise.all([completed.promise, start]);
       signal.throwIfAborted();
-      if (outcome.status !== 'completed') throw new ApiError(50001, 'Codex 轮次未成功完成');
+      if (outcome.status !== 'completed') throw providerFailure(outcome, 'Codex 轮次未成功完成');
     } catch (error) {
       // 无法确认启动结果时终止连接，避免未被追踪的轮次继续写入。
       if (!turn.remoteId || signal.aborted && !interrupt) await this.close();

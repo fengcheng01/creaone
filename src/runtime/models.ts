@@ -9,7 +9,7 @@ import type {
   ModelDiscoverItem, ModelProvider, PublicModelProvider, ReasoningLevel,
 } from '../shared/contract.ts';
 import { resolveContextWindow as resolveContextWindowResolution } from '../shared/context-window.ts';
-import { ApiError } from '../shared/errors.ts';
+import { ApiError, providerFailure } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 
 export function publicProvider({ keyCipher, ...provider }: ModelProvider): PublicModelProvider {
@@ -263,8 +263,9 @@ export class Models {
       const secret = selection.provider.keyCipher ? this.host.decrypt(selection.provider.keyCipher) : undefined;
       return { ok: Boolean(text.trim()), latencyMs: Date.now() - start,
         replyPreview: (secret ? text.replaceAll(secret, '••••••••') : text).trim().slice(0, 160) };
-    } catch {
-      throw new ApiError(50001, '模型连通测试失败，请检查地址、模型名称和密钥');
+    } catch (error) {
+      // 鉴权失败、限流、上下文超限等按统一分类给出原因，原始供应商错误不进入返回值。
+      throw new ApiError(50001, '模型连通测试失败：' + providerFailure(error, '请检查地址、模型名称和密钥').message);
     }
   }
 }

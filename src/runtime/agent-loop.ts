@@ -8,7 +8,7 @@ import type {
   ArtifactPreviewPayload, AttachmentMeta, CompactSessionResult, HistoryEvent, Input, ProjectActionId, ProjectActionResult,
   Publish, Risk, Session, SessionStats, Snapshot,
 } from '../shared/contract.ts';
-import { ApiError, apiError, toolFailureSummary } from '../shared/errors.ts';
+import { ApiError, apiError, classifyProviderError, toolFailureSummary } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { browserTools } from '../tools/browser-tools.ts';
@@ -72,67 +72,6 @@ function assessRemoteMcp(rawName: string, riskLevel: Risk, commandOrPath: string
     }
   }
   return { riskLevel, commandOrPath };
-}
-
-function isRetryableStreamError(error: unknown) {
-  const seen = new Set<unknown>();
-  const queue: unknown[] = [error];
-  for (let depth = 0; queue.length > 0 && depth < 12; depth++) {
-    const current = queue.shift();
-    if (!current || seen.has(current)) continue;
-    seen.add(current);
-    if (typeof current === 'string') {
-      if (/ended without a finish reason|other side closed|socket hang up|premature close|terminated/iu.test(current)) return true;
-      continue;
-    }
-    if (typeof current !== 'object') continue;
-    const obj = current as Record<string, unknown>;
-    const name = typeof obj.name === 'string' ? obj.name : '';
-    const code = typeof obj.code === 'string' ? obj.code : '';
-    const message = typeof obj.message === 'string' ? obj.message : '';
-    if (name === 'AI_InvalidResponseDataError' && /ended without a finish reason/iu.test(message)) return true;
-    if (code === 'UND_ERR_SOCKET' || code === 'ERR_STREAM_PREMATURE_CLOSE') return true;
-    if (/other side closed|socket hang up|premature close/iu.test(message)) return true;
-    for (const next of [obj.lastError, obj.cause, obj.error, ...(Array.isArray(obj.errors) ? obj.errors : [])]) {
-      if (next !== undefined) queue.push(next);
-    }
-  }
-  return false;
-}
-
-function isUnsupportedImageError(error: unknown) {
-  const seen = new Set<unknown>();
-  const queue: unknown[] = [error];
-  const texts: string[] = [];
-  for (let depth = 0; queue.length > 0 && depth < 16; depth++) {
-    const current = queue.shift();
-    if (!current || seen.has(current)) continue;
-    seen.add(current);
-    if (typeof current === 'string') {
-      texts.push(current);
-      continue;
-    }
-    if (typeof current !== 'object') continue;
-    const obj = current as Record<string, unknown>;
-    const status = typeof obj.statusCode === 'number' ? obj.statusCode : typeof obj.status === 'number' ? obj.status : undefined;
-    const skipText = status !== undefined && status !== 400 && status !== 415 && status !== 422;
-    if (!skipText) {
-      for (const field of ['message', 'responseBody']) {
-        if (typeof obj[field] === 'string' && obj[field]) texts.push(obj[field] as string);
-      }
-      if (obj.data && typeof obj.data === 'object') {
-        try {
-          texts.push(JSON.stringify(obj.data));
-        } catch { /* 忽略不可序列化的错误载荷。 */ }
-      }
-    }
-    for (const next of [obj.lastError, obj.cause, obj.error, obj.data, ...(Array.isArray(obj.errors) ? obj.errors : [])]) {
-      if (next !== undefined) queue.push(next);
-    }
-  }
-  const combined = texts.join('\n');
-  return /(?:image|vision|multimodal|image_url|media_type|content[_ ]?type|input_image)/iu.test(combined) &&
-    /(?:not\s+support|unsupported|does\s+not\s+support|cannot\s+(?:read|process|accept)|invalid|only\s+text|text\s+only|not\s+allowed|unknown\s+part)/iu.test(combined);
 }
 
 interface Turn {
@@ -631,8 +570,9 @@ export class AgentLoop {
             if (stepTimedOut && !signal.aborted) {
               throw new ApiError(50001, '模型响应超时，请稍后重试');
             }
+            const failureKind = classifyProviderError(error);
             if (!imageFallbackApplied && imageParts.length > 0 && _step === 0 && !signal.aborted &&
-              !toolCount && !stepText && !stepReasoning && isUnsupportedImageError(error)) {
+              !toolCount && !stepText && !stepReasoning && failureKind === 'unsupported_vision') {
               imageFallbackApplied = true;
               messages[currentUserMessageIndex] = {
                 role: 'user',
@@ -644,7 +584,7 @@ export class AgentLoop {
               nextSeparate = true;
               continue;
             }
-            const canRetry = streamRetries < 1 && !signal.aborted && !toolCount && !stepText && !stepReasoning && isRetryableStreamError(error);
+            const canRetry = streamRetries < 1 && !signal.aborted && !toolCount && !stepText && !stepReasoning && failureKind === 'retryable_stream';
             if (canRetry) {
               streamRetries++;
               continue;

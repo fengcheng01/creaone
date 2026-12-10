@@ -1,7 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { terminateTree } from '../../platform/process.ts';
-import { ApiError } from '../../shared/errors.ts';
+import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { object } from './types.ts';
 
 type Params = Record<string, unknown>;
@@ -77,7 +77,8 @@ export class JsonRpcStdio {
           ).catch(closed);
         }
       } else if (requestId !== undefined) {
-        this.pending.get(requestId)?.(error ? new ApiError(50001, '引擎拒绝请求，请检查模型、会话和引擎配置') : null, result);
+        this.pending.get(requestId)?.(error
+          ? providerFailure(error, '引擎拒绝请求，请检查模型、会话和引擎配置') : null, result);
       }
     });
   }

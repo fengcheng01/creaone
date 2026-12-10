@@ -60,6 +60,21 @@ test('Claude 续接流归一化并把工具审批交给调用者', async () => {
   assert.equal(events.at(-1)[1].ok, false);
 });
 
+test('Claude Code 失败结果按统一分类给出原因，未知失败沿用兜底文案', async () => {
+  for (const [event, expected] of [
+    [{ type: 'result', subtype: 'error_during_execution', is_error: true,
+      errors: ['API Error: 429 {"error":{"type":"rate_limit_error","message":"Number of requests has exceeded your rate limit"}}'] },
+    '模型或引擎触发限流或额度不足，请稍后重试并检查用量'],
+    [{ type: 'result', subtype: 'error_max_turns', is_error: true, result: 'Reached max turns' },
+      'Claude Code 未成功完成请求，请检查登录态或会话配置'],
+  ]) {
+    const adapter = new ClaudeCodeAdapter(async function* () { yield event; });
+    await assert.rejects(adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal, input: { content: '失败' }, cwd: process.cwd(),
+    }, { bind: () => {}, emit: () => {}, approve: () => false }), { code: 50001, message: expected });
+  }
+});
+
 test('Claude 终端审批同时保留原始命令和越界提示', async () => {
   const cwd = process.cwd();
   const blockedPath = join(cwd, '..', 'outside.txt');

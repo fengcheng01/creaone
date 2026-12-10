@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import type { Options, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { runProcess, spawnCliProcess } from '../../platform/process.ts';
 import type { UpdateHarnessConfigInput } from '../../shared/contract.ts';
-import { ApiError } from '../../shared/errors.ts';
+import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { stopCli } from './jsonrpc-stdio.ts';
 import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
@@ -21,7 +21,9 @@ type RunnerOptions = {
   approve: (name: string, input: Record<string, unknown>, callId: string, signal?: AbortSignal, blockedPath?: string) => Promise<boolean>;
 };
 type Runner = (path: string, options: RunnerOptions) => AsyncIterable<unknown>;
-const resultError = () => new ApiError(50001, 'Claude Code 未成功完成请求，请检查登录态或会话配置');
+// 引擎返回的失败按统一分类给出原因（限流、鉴权、上下文超限等），无法归类时沿用兜底文案。
+const resultError = (detail?: unknown) => providerFailure(detail,
+  'Claude Code 未成功完成请求，请检查登录态或会话配置');
 
 async function approvalResponse(approve: () => boolean | Promise<boolean>, input: Record<string, unknown>) {
   try {
@@ -144,7 +146,7 @@ async function* runCli(executable: string, options: RunnerOptions) {
       options.signal.throwIfAborted();
       const event = object(JSON.parse(line));
       if (event.type === 'control_response' && object(event.response).request_id === 'creaone-init') {
-        if (object(event.response).subtype !== 'success') throw resultError();
+        if (object(event.response).subtype !== 'success') throw resultError(event.response);
         if (!sent) send(userMessage(options.prompt));
         sent = true;
       } else if (event.type === 'control_request') {
@@ -342,7 +344,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         if (event.type === 'user') resetMessageState();
       }
       if (event.type === 'result') {
-        if (event.is_error || event.subtype !== 'success') throw resultError();
+        if (event.is_error || event.subtype !== 'success') throw resultError(event);
         succeeded = true;
       }
     }

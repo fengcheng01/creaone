@@ -45,6 +45,34 @@ test('厂商缓存字段兼容且输出用量缺失时按字符估算', async ()
   assert.equal(reportedZero.outputTokens, initial.outputTokens);
 });
 
+test('模型连通测试按统一分类给出鉴权失败原因，无法归类时沿用通用提示', { timeout: 20_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-model-test-')));
+  const fake = await startFakeModel();
+  let runtime;
+  t.after(async () => { await runtime?.close(); await fake.close(); rmSync(home, { recursive: true, force: true }); });
+  runtime = await startRuntime({ host: createKeychain(), home });
+  const api = async (path, method = 'GET', body) => {
+    const res = await fetch(runtime.config.baseUrl + path, {
+      method, body: JSON.stringify(body ?? {}),
+      headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(10_000),
+    });
+    return res.json();
+  };
+  const denied = (await api('/models', 'POST', {
+    name: '密钥错误', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'wrong-key', models: ['group/test'],
+  })).data;
+  const failure = await api('/models/' + denied.id + '/test', 'POST', {});
+  assert.equal(failure.code, 50001);
+  assert.equal(failure.message, '模型连通测试失败：模型或引擎鉴权失败，请检查 API Key、登录态或权限配置');
+  const unreachable = (await api('/models', 'POST', {
+    name: '无法连接', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1', apiKey: 'key', models: ['m'],
+  })).data;
+  const fallback = await api('/models/' + unreachable.id + '/test', 'POST', {});
+  assert.equal(fallback.code, 50001);
+  assert.equal(fallback.message, '模型连通测试失败：请检查地址、模型名称和密钥');
+});
+
 test('压缩期间阻止新轮次，模型失败可重试且无辅助模型时使用主模型', { timeout: 10_000 }, async () => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-compact-test-')));
   const pending = Promise.withResolvers();

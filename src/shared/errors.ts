@@ -77,13 +77,110 @@ export function toolFailureSummary(error: unknown): string {
   return '工具调用失败，已反馈模型处理';
 }
 
-export function isUnsupportedImageInput(error: unknown): boolean {
-  for (const { name, code, statusCode, message } of errorDetails(error)) {
-    if (statusCode === 400 || statusCode === 415 || /unsupported|not supported|does not support/iu.test(name + ' ' + code + ' ' + message)) {
-      return true;
+/** 模型供应商与外部引擎失败的统一分类，主循环、模型层与 Harness 适配层共用。 */
+export type ProviderErrorKind = 'retryable_stream' | 'unsupported_vision' | 'rate_limited' | 'context_overflow' | 'auth_failed';
+
+const maxProviderErrorNodes = 16;
+// 仅这些状态码的响应正文可能是输入类错误（图片不兼容等），鉴权、限流等响应不读取正文以免误判。
+const inputErrorStatuses = new Set([400, 415, 422]);
+const authPattern = /invalid[_ ]api[_ ]key|incorrect api key|authentication_error|authentication failed|unauthori[sz]ed|invalid x-api-key|(?:no|missing) api key|api key not valid|account (?:deactivated|disabled|suspended)/iu;
+const rateLimitPattern = /rate[_ ]?limit|too many requests|quota|credit balance|billing|usage limit|overloaded|resource(?: has been|_)exhausted/iu;
+const contextOverflowPattern = /context[_ ]?(?:length|window|size|limit)|maximum context|prompt is too long|(?:input|prompt|request) (?:is )?too long|too many tokens|exceeds? (?:the )?(?:model'?s? )?(?:maximum|context)|input length/iu;
+const imagePattern = /image|vision|multimodal|image_url|media_type|content[_ ]?type|input_image/iu;
+const imageUnsupportedPattern = /not\s+support|unsupported|does\s+not\s+support|cannot\s+(?:read|process|accept)|invalid|only\s+text|text\s+only|not\s+allowed|unknown\s+part/iu;
+const interruptedTextPattern = /ended without a finish reason|other side closed|socket hang up|premature close|terminated/iu;
+
+type ProviderErrorNode = {
+  plain: boolean;
+  /** 纯文本或输入类状态码的节点才读取 message，与响应正文读取规则保持一致。 */
+  readable: boolean;
+  name: string;
+  code: string;
+  statusCode?: number;
+  message: string;
+  text: string[];
+};
+
+/** 广度遍历错误链（cause / lastError / error / data / errors），逐个取出状态码、错误码与可读文本。 */
+function* providerErrorNodes(error: unknown): Generator<ProviderErrorNode> {
+  const seen = new Set<unknown>();
+  const queue: unknown[] = [error];
+  for (let visited = 0; queue.length > 0 && visited < maxProviderErrorNodes; visited++) {
+    const current = queue.shift();
+    if (!current || seen.has(current)) continue;
+    seen.add(current);
+    if (typeof current === 'string') {
+      yield { plain: true, readable: true, name: '', code: '', message: current, text: [] };
+      continue;
+    }
+    if (typeof current !== 'object') continue;
+    const obj = current as Record<string, unknown>;
+    const statusCode = typeof obj.statusCode === 'number' ? obj.statusCode : typeof obj.status === 'number' ? obj.status : undefined;
+    const text: string[] = [];
+    const readable = statusCode === undefined || inputErrorStatuses.has(statusCode);
+    if (readable) {
+      for (const field of ['responseBody', 'result']) {
+        const value = obj[field];
+        if (typeof value === 'string' && value) text.push(value);
+      }
+      if (obj.data && typeof obj.data === 'object') {
+        try {
+          text.push(JSON.stringify(obj.data));
+        } catch { /* 忽略不可序列化的错误载荷。 */ }
+      }
+    }
+    yield {
+      plain: false,
+      readable,
+      name: typeof obj.name === 'string' ? obj.name : '',
+      code: typeof obj.code === 'string' ? obj.code : '',
+      statusCode,
+      message: typeof obj.message === 'string' ? obj.message : '',
+      text,
+    };
+    for (const next of [obj.lastError, obj.cause, obj.error, obj.data, ...(Array.isArray(obj.errors) ? obj.errors : [])]) {
+      if (next !== undefined) queue.push(next);
     }
   }
-  return false;
+}
+
+/** 错误对象自身的断流特征：SDK 类型、网络错误码或固定的连接中断描述。 */
+function isInterruptedNode({ name, code, message }: ProviderErrorNode) {
+  if (name === 'AI_InvalidResponseDataError' && /ended without a finish reason/iu.test(message)) return true;
+  if (code === 'UND_ERR_SOCKET' || code === 'ERR_STREAM_PREMATURE_CLOSE') return true;
+  return /other side closed|socket hang up|premature close/iu.test(message);
+}
+
+/**
+ * 把供应商或外部引擎的原始失败归入统一分类。分类只依据状态码、错误码与固定特征，
+ * 原始文本不会进入返回值；循环引用与过深的错误链会被截断。
+ */
+export function classifyProviderError(error: unknown): ProviderErrorKind | undefined {
+  const nodes = [...providerErrorNodes(error)];
+  const hasStatus = (...statuses: number[]) => nodes.some(node => node.statusCode !== undefined && statuses.includes(node.statusCode));
+  const text = nodes.map(node => [node.message, ...node.text].join('\n')).join('\n');
+  if (hasStatus(401, 403) || authPattern.test(text)) return 'auth_failed';
+  if (hasStatus(429, 529) || rateLimitPattern.test(text)) return 'rate_limited';
+  if (hasStatus(413) || contextOverflowPattern.test(text)) return 'context_overflow';
+  const inputText = nodes.filter(node => node.readable).map(node => [node.message, ...node.text].join('\n')).join('\n');
+  if (imagePattern.test(inputText) && imageUnsupportedPattern.test(inputText)) return 'unsupported_vision';
+  // 响应正文不作为断流特征：只看错误自身的 message 与错误链中的纯文本。
+  if (nodes.some(node => node.plain ? interruptedTextPattern.test(node.message) : isInterruptedNode(node))) return 'retryable_stream';
+  return undefined;
+}
+
+const providerFailureMessages: Record<ProviderErrorKind, string> = {
+  auth_failed: '模型或引擎鉴权失败，请检查 API Key、登录态或权限配置',
+  rate_limited: '模型或引擎触发限流或额度不足，请稍后重试并检查用量',
+  context_overflow: '请求内容超出模型上下文上限，请压缩会话、减少附件或切换模型',
+  unsupported_vision: '当前模型或引擎不支持图片输入',
+  retryable_stream: '模型或引擎连接意外中断，请重试',
+};
+
+/** 供应商或引擎的原始失败按统一分类给出可读原因，无法归类时沿用调用方的兜底文案。 */
+export function providerFailure(error: unknown, fallback: string): ApiError {
+  const kind = classifyProviderError(error);
+  return new ApiError(50001, kind ? providerFailureMessages[kind] : fallback);
 }
 
 export function apiError(error: unknown): ApiError {
@@ -99,6 +196,9 @@ export function apiError(error: unknown): ApiError {
     }
     if (statusCode === 429) {
       return new ApiError(50001, '模型接口触发限流或配额不足（HTTP 429），请稍后重试');
+    }
+    if (statusCode === 413 || ((statusCode === 400 || statusCode === 422) && classifyProviderError(error) === 'context_overflow')) {
+      return new ApiError(50001, `模型上下文超出上限（HTTP ${statusCode}），请压缩会话或切换模型`);
     }
     if (statusCode === 400 || statusCode === 422) {
       return new ApiError(50001, `模型接口拒绝了本次请求（HTTP ${statusCode}），可能是参数不兼容或上下文超限`);

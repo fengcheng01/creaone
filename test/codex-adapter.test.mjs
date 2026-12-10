@@ -176,6 +176,42 @@ rl.on('line', line => {
 });
 `;
 
+const failingTurnProcess = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const failure = process.argv[1];
+rl.on('line', line => {
+  const { id, method } = JSON.parse(line);
+  const reply = result => send({ id, result });
+  if (method === 'initialize') reply({});
+  if (method === 'config/read') reply({ config: { mcp_servers: {} } });
+  if (method === 'thread/start') reply({ thread: { id: 'failing' } });
+  if (method === 'turn/start') {
+    reply({ turn: { id: 'turn-f' } });
+    send({ method: 'turn/completed', params: { threadId: 'failing', turn: { id: 'turn-f', status: 'failed', error: failure } } });
+  }
+});
+`;
+
+test('Codex 轮次失败按统一分类给出原因，未知失败沿用兜底文案', { timeout: 30000 }, async () => {
+  for (const [failure, expected] of [
+    ['429 Too Many Requests: rate limit exceeded', '模型或引擎触发限流或额度不足，请稍后重试并检查用量'],
+    ['unexpected disconnection', 'Codex 轮次未成功完成'],
+  ]) {
+    const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', failingTurnProcess, failure], {
+      detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+    }));
+    try {
+      await assert.rejects(adapter.run({
+        executablePath: process.execPath, signal: new AbortController().signal,
+        input: { content: '失败轮次' }, cwd: process.cwd(),
+      }, { bind: () => {}, emit: () => {}, approve: () => false }), { code: 50001, message: expected });
+    } finally {
+      await adapter.close();
+    }
+  }
+});
+
 test('Codex 常规文件修改与命令允许按策略自动放行，提权请求仍强制逐次确认', { timeout: 30000 }, async () => {
   const received = [];
   const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', approvalMatrixProcess], {

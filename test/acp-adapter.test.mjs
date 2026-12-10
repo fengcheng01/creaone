@@ -161,6 +161,23 @@ test('JSON-RPC 在 readline 转发 stdout 错误时结束待响应请求', { tim
   assert.equal(rpc.alive, false);
 });
 
+test('JSON-RPC 引擎错误按统一分类给出限流、鉴权等原因，未知错误沿用兜底文案', { timeout: 15000 }, async t => {
+  for (const [message, expected] of [
+    ['upstream returned 429: too many requests', '模型或引擎触发限流或额度不足，请稍后重试并检查用量'],
+    ['authentication_error: invalid x-api-key', '模型或引擎鉴权失败，请检查 API Key、登录态或权限配置'],
+    ['engine exploded', '引擎拒绝请求，请检查模型、会话和引擎配置'],
+  ]) {
+    const source = "require('node:readline').createInterface({ input: process.stdin }).once('line', line => {\n" +
+      "  const { id } = JSON.parse(line);\n" +
+      "  process.stdout.write(JSON.stringify({ id, error: { code: -32000, message: " + JSON.stringify(message) + " } }) + '\\n');\n" +
+      "});";
+    const child = spawnCliProcess(process.execPath, ['-e', source]);
+    const rpc = new JsonRpcStdio(child, { notify: () => {}, request: async () => {}, closed: () => {} });
+    t.after(() => rpc.close());
+    await assert.rejects(rpc.request('session/prompt'), { code: 50001, message: expected });
+  }
+});
+
 test('ACP 在 stdin 关闭与轮次取消同时发生时安全结束', { timeout: 15000 }, async t => {
   const { engine, children, exits } = adapter(t);
   const controller = new AbortController();
