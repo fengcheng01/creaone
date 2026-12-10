@@ -8392,6 +8392,38 @@ svg.studio-edge-layer {
   margin-top: 4px;
 }
 
+/* 运行态抽屉：最后活动时间/心跳 */
+.studio-drawer-heartbeat {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.studio-drawer-heartbeat .studio-hb-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.studio-drawer-heartbeat.live .studio-hb-dot {
+  background: var(--green);
+  animation: pulseDot 1.2s ease-in-out infinite;
+}
+
+.studio-drawer-heartbeat.stale {
+  color: var(--amber, #d97706);
+}
+
+.studio-drawer-heartbeat.stale .studio-hb-dot {
+  background: var(--amber, #d97706);
+}
+
 /* 对话区常驻「运行中」提示条 */
 .chat-running-bar {
   position: sticky;

@@ -740,7 +740,8 @@ export class WorkflowPipelineEngine {
       const findings = phase === 'fixing'
         ? '\n\n本轮分配给你的问题：\n' + JSON.stringify(issues.filter(issue => issue.owner === role || issue.owner === 'contract')).slice(0, 10_000)
         : '';
-      const base = scope + '，遵守规格和接口契约。**必须使用文件写入/编辑工具真正修改工作区文件并落盘**，不要只回复计划或分析；若确实无需改动，请说明可核对的依据。完成必要的验证并汇报结果。\n\n' +
+      const base = scope + '，遵守规格和接口契约。**必须使用文件写入/编辑工具真正修改工作区文件并落盘**，不要只回复计划或分析；若确实无需改动，请说明可核对的依据。' +
+        '本轮若含多个子任务：**按复杂度分批**——简单、耗时小的小改动一次性做完，不必再拆；较大/耗时任务先完成并落盘一个“最小可用且可合并”的子集，剩余子任务在回复中逐条列明（下一轮继续），避免单个会话过长超时。完成必要的验证并汇报结果。\n\n' +
         this.planContext(run) + findings;
       let lastError: unknown;
       for (let attempt = 1; attempt <= 2; attempt++) {
@@ -857,6 +858,7 @@ export class WorkflowPipelineEngine {
           '在文档中引用文件时，文件引用和修改目标优先使用相对于工作区根目录的相对路径。' +
           '仅聚焦与需求直接相关的模块，先用 rg 定位关键文件与行号，按需分段读取核心片段，避免通读全仓无关文件；' +
           '拿到足够上下文后（通常 8~15 次读取内）立即收敛并输出完整的 Markdown（以「# 规格书」和「# 任务拆解」为一级标题）。' +
+          '任务拆解请**按复杂度决定粒度**：简单/小改动（预计很快即可完成）合并为同一任务，**不要过度拆分**；仅对耗时大、跨多个模块或需独立验证的任务再细分，并为每个任务标注负责端(frontend/backend)、涉及文件与验收点。' +
           (feedback === undefined ? '' : '\n\n请修订上次方案。用户反馈：\n' + feedback + '\n\n' + this.planContext(execution.run));
         const task = await this.runReadOnlyStageWithRetry(execution, 'planning', 'planner', baseInstructions, '规划代理未输出规格书');
         this.update(execution, parsePlan(task.summary!));
