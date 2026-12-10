@@ -445,34 +445,34 @@ export class WorkflowPipelineEngine {
       const graph = execution.run.graphSnapshot;
       const onFail = graph && workflowRoleNode(graph, 'reviewer')?.onFail;
       const startRound = execution.run.reviews.length + 1;
-      // 先修上一轮审测遗留的问题，再进入下一轮审测（避免对同样的问题重复审测、浪费 token）。
-      let fixAborted = false;
+      // 每轮采用「先返工、再审测」：这样“继续/提高 N 轮”= 实打实 N 次修复机会（每轮先修上一轮遗留问题，再验证），
+      // 不会把最后一轮浪费在“只测不修”上。
       const lastReview = execution.run.reviews.at(-1);
-      const pendingIssues = lastReview && !lastReview.passed ? lastReview.issues.filter(unresolved) : [];
-      if (pendingIssues.length && profile.haltOnContractConflict && pendingIssues.some(issue => issue.owner === 'contract')) {
-        outcome = { status: 'halted', haltReason: 'contract_conflict' };
-        fixAborted = true;
-      } else if (pendingIssues.length) {
-        const fixRoles = implementationRoles[mode].filter(role => pendingIssues.some(issue => issue.owner === role || issue.owner === 'contract'));
-        if (fixRoles.length) {
-          const rr = execution.run;
-          this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
-            activeEdgeIds: edgeIds(rr, 'loop', [roleNodeId(rr, 'reviewer')], fixRoles.map(role => roleNodeId(rr, role))) });
-          const fixOutcome = await this.implement(execution, 'fixing', fixRoles, isolated, pendingIssues);
-          if (fixOutcome) { outcome = fixOutcome; fixAborted = true; }
-        }
-      }
-      if (!fixAborted) for (let round = startRound; round <= maxRounds; round++) {
+      let pendingIssues = lastReview && !lastReview.passed ? lastReview.issues.filter(unresolved) : [];
+      const reviewInstructions =
+        '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
+        '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。' +
+        '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。\n\n' +
+        this.planContext(execution.run);
+      const haltedByContractUpfront = pendingIssues.length > 0 && profile.haltOnContractConflict && pendingIssues.some(issue => issue.owner === 'contract');
+      if (haltedByContractUpfront) outcome = { status: 'halted', haltReason: 'contract_conflict' };
+      if (!haltedByContractUpfront) for (let round = startRound; round <= maxRounds; round++) {
         const r = execution.run;
-        const implemented = r.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
+        // 1) 先把上一轮遗留问题返工（每轮都有一次修复机会）
+        if (pendingIssues.length) {
+          const fixRoles = implementationRoles[mode].filter(role => pendingIssues.some(issue => issue.owner === role || issue.owner === 'contract'));
+          if (fixRoles.length) {
+            this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
+              activeEdgeIds: edgeIds(r, 'loop', [roleNodeId(r, 'reviewer')], fixRoles.map(role => roleNodeId(r, role))) });
+            const oc = await this.implement(execution, 'fixing', fixRoles, isolated, pendingIssues);
+            if (oc) { outcome = oc; break; }
+          }
+        }
+        // 2) 再审测本轮修复结果
+        const implemented = execution.run.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
         this.update(execution, { status: 'reviewing', currentPhase: 'reviewing', round, loopTriggered: false,
-          activeEdgeIds: implemented ? edgeIds(r, 'normal', [controlNodeId(r, 'merge')], [roleNodeId(r, 'reviewer')]) : [] });
-        const task = await this.runReadOnlyStageWithRetry(execution, 'reviewing', 'reviewer',
-          '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
-          '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。' +
-          '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。\n\n' +
-          this.planContext(execution.run),
-          '审测代理未输出审测结果');
+          activeEdgeIds: implemented ? edgeIds(execution.run, 'normal', [controlNodeId(execution.run, 'merge')], [roleNodeId(execution.run, 'reviewer')]) : [] });
+        const task = await this.runReadOnlyStageWithRetry(execution, 'reviewing', 'reviewer', reviewInstructions, '审测代理未输出审测结果');
         const previous = execution.run.reviews.at(-1);
         const review = parseReview(task.summary!, execution.run);
         this.update(execution, { reviews: [...execution.run.reviews, review] });
@@ -487,15 +487,7 @@ export class WorkflowPipelineEngine {
         if (profile.haltOnRepeatedError && previous && issuesKey && issuesKey === fingerprint(previous)) {
           outcome = { status: 'halted', haltReason: 'repeated_error' }; break;
         }
-        if (round === maxRounds) { outcome = { status: 'halted', haltReason: 'max_rounds_exceeded' }; break; }
-        const roles = implementationRoles[mode].filter(role => review.issues.some(issue => issue.owner === role || issue.owner === 'contract'));
-        if (roles.length) {
-          const targets = roles.map(role => roleNodeId(r, role));
-          this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
-            activeEdgeIds: edgeIds(r, 'loop', [roleNodeId(r, 'reviewer')], targets) });
-          const oc = await this.implement(execution, 'fixing', roles, isolated, review.issues);
-          if (oc) { outcome = oc; break; }
-        }
+        pendingIssues = review.issues.filter(unresolved);
       }
     } catch (error) {
       outcome = controller.signal.aborted ? { status: 'cancelled' } : { status: 'failed', errorMessage: apiError(error).message };
