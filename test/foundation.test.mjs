@@ -46,6 +46,18 @@ test('初始化 WAL、种子数据并同步索引标题和事件', async t => {
   assert.equal(store.sessions(undefined, '登录').length, 0);
 });
 
+test('会话最近轮次取自最新一条带 turnId 的事件', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  let store;
+  store = new Store(fixture(t, () => store?.close()));
+  const session = store.createSession({ workspaceId: store.workspaces()[0].id });
+  assert.equal(store.latestEventTurnId(session.id), undefined);
+  store.append(session.id, 'user', 'user_message', { turnId: 'turn-1', content: '第一轮' });
+  store.append(session.id, 'tool', 'snapshot_created', { turnId: 'turn-2', snapshot: {} });
+  store.append(session.id, 'system', 'session_title_updated', { title: '不含轮次的事件' });
+  assert.equal(store.latestEventTurnId(session.id), 'turn-2');
+});
+
 test('旧技能与 MCP 表迁移后保留已有记录并支持重复初始化', async t => {
   const { Store } = await import('../src/storage/db.ts');
   const { createKeychain } = await import('../electron/keychain.ts');

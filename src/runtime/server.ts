@@ -227,11 +227,16 @@ export async function startRuntime({
   const token = randomBytes(32).toString('base64url');
   const started = Date.now();
 
-  function assertSessionAvailable(id: string) {
-    const { workspaceId } = store.session(id);
+  /** 会话或其所属工作空间正在删除、或运行时正在关闭时拒绝继续使用该会话（不含活跃轮次/流水线限制）。 */
+  function assertSessionNotDeleting(id: string, workspaceId: string) {
     if (shutdown.signal.aborted || deletingSessions.has(id) || deletingWorkspaces.has(workspaceId)) {
       throw new ApiError(40301, '会话、工作空间或运行时正在关闭');
     }
+  }
+
+  function assertSessionAvailable(id: string) {
+    const { workspaceId } = store.session(id);
+    assertSessionNotDeleting(id, workspaceId);
     if (pipeline.hasActiveRun(id)) throw new ApiError(40301, '该会话已有活跃流水线');
   }
 
@@ -263,10 +268,7 @@ export async function startRuntime({
       const resolution = models.resolveContextWindow({ id: modelId, provider });
       const stats: SessionStats = { ...session.stats, contextWindow: resolution.tokens, contextWindowSource: resolution.source };
       store.updateSessionStats(session.id, stats);
-      const turnId = agent.activeTurnId(session.id) ?? pipeline.activeTurnId(session.id) ??
-        store.get<{ turnId: string }>("SELECT json_extract(payload_json,'$.turnId') AS turnId FROM events WHERE session_id=? " +
-          "AND json_valid(payload_json) AND typeof(json_extract(payload_json,'$.turnId'))='text' ORDER BY seq DESC LIMIT 1",
-        session.id)?.turnId ?? '';
+      const turnId = agent.activeTurnId(session.id) ?? pipeline.activeTurnId(session.id) ?? store.latestEventTurnId(session.id) ?? '';
       streams.publish('turn_metrics', { sessionId: session.id, turnId, stats });
     }
   }
@@ -491,9 +493,7 @@ export async function startRuntime({
           store.session(id);
           const input = await readBody(req, schemas.attachmentUpload, maxAttachmentBodyBytes);
           const { workspaceId } = store.session(id);
-          if (deletingSessions.has(id) || deletingWorkspaces.has(workspaceId) || shutdown.signal.aborted) {
-            throw new ApiError(40301, '会话、工作空间或运行时正在关闭');
-          }
+          assertSessionNotDeleting(id, workspaceId);
           return send(res, attachments.save(id, input, store.sentAttachmentIds(id)));
         }
         if (method === 'GET' && action === 'browser') return send(res, browser.get(id));
@@ -574,10 +574,13 @@ export async function startRuntime({
       }
       if (count === 4 && id && action === 'export' && method === 'POST' && (nested === 'excel' || nested === 'word')) {
         const session = store.session(id);
+        assertSessionNotDeleting(id, session.workspaceId);
         const root = store.workspace(session.workspaceId).rootPath;
         const turnId = randomUUID();
         const context = {
-          sessionId: id, turnId, snapshots, signal: shutdown.signal, beforeSave: () => { store.session(id); },
+          sessionId: id, turnId, snapshots, signal: shutdown.signal,
+          // 生成文档期间会话可能被并发删除：落盘前再次确认会话仍在且未处于删除中，避免留下孤儿快照。
+          beforeSave: () => assertSessionNotDeleting(id, store.session(id).workspaceId),
           onSnapshot: (snapshot: Parameters<AgentLoop['recordSnapshot']>[2]) => agent.recordSnapshot(id, turnId, snapshot),
         };
         const result = nested === 'excel'

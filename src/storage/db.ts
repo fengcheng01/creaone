@@ -725,6 +725,12 @@ export class Store {
     return this.get<{ seq: number }>('SELECT coalesce(max(seq),0) AS seq FROM events WHERE session_id=?', id)!.seq;
   }
 
+  /** 最近一条带 turnId 的事件所属轮次；会话没有活跃轮次时用于确定遥测归属。 */
+  latestEventTurnId(id: string) {
+    return this.get<{ turnId: string }>('SELECT json_extract(payload_json,\'$.turnId\') AS turnId FROM events WHERE session_id=? ' +
+      'AND json_valid(payload_json) AND typeof(json_extract(payload_json,\'$.turnId\'))=\'text\' ORDER BY seq DESC LIMIT 1', id)?.turnId;
+  }
+
   deleteSession(id: string) {
     this.session(id);
     this.run('DELETE FROM sessions WHERE id=?', id);
