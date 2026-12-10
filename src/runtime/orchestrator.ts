@@ -303,7 +303,7 @@ export class OrchestratorEngine {
     const { id, sessionId, parentTurnId: turnId, workerHarness, role, mode, modelId } = work.task;
     const island = this.options.island;
     const tools = new Map<string, { toolName: string; detail: string; islandSummary: string }>();
-    let text = '', progress = '', lastProgress = 0;
+    let text = '', progress = '', lastProgress = 0, liveOutput = '';
     const report = (message: string, islandSummary: string, toolName?: string) => {
       if (signal.aborted) return;
       island?.updateTaskSummary(id, islandSummary);
@@ -396,9 +396,15 @@ export class OrchestratorEngine {
           touchActivity();
           if (type === 'text_delta' && 'delta' in data) {
             text = (text + data.delta).slice(-24_000);
+            liveOutput = (liveOutput + data.delta).slice(-24_000);
             progress = (progress + data.delta).slice(-500);
             report(progress, '正在生成任务回复');
-            trace?.text(text);
+            trace?.text(liveOutput);
+          } else if (type === 'reasoning_delta' && 'delta' in data) {
+            // 思考增量也累积进“实时输出”，否则审测/实现只显示开头一句、看不到在干嘛。
+            liveOutput = (liveOutput + data.delta).slice(-24_000);
+            report(liveOutput.slice(-500), '正在思考');
+            trace?.text(liveOutput);
           } else if ('toolName' in data && typeof data.toolName === 'string' && 'callId' in data && typeof data.callId === 'string') {
             if (type === 'tool_call') {
               recordToolAction(data.callId, data.toolName, 'args' in data ? data.args : undefined);
