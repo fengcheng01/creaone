@@ -446,7 +446,7 @@ test('acpRuntimeArgs 为 Antigravity Worker 自动关闭全局自定义插件，
   assert.deepEqual(acpRuntimeArgs({ presetId: 'antigravity', args: ['acp', '--include-default-customizations=true'] }, 1), []);
   assert.deepEqual(acpRuntimeArgs({ presetId: 'opencode', args: ['acp'] }, 1, '/tmp/empty'), []);
 
-  const cwd = mkdtempSync(join(tmpdir(), 'creaone-acp-readonly-shell-'));
+  const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-acp-readonly-shell-')));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const script = String.raw`
     const rl = require('node:readline').createInterface({ input: process.stdin });

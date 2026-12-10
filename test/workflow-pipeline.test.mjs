@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -21,7 +21,7 @@ const review = (...issues) => '审测结果\n```json\n' + JSON.stringify({ passe
 const plan = '# 规格书\n实现工作流。\n\n# 任务拆解\n各端实现独立文件。';
 
 async function fixture(t, respond = () => '已完成', options = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-workflow-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-workflow-')));
   const root = join(home, 'repo');
   const data = join(home, 'data');
   const islandBridgePath = options.bridge ? join(home, 'island.json') : null;
@@ -44,6 +44,10 @@ async function fixture(t, respond = () => '已完成', options = {}) {
     method, headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })).json();
+  // CI 未安装外部引擎，显式指向 Node，避免派单依赖本机 PATH 上的引擎程序。
+  for (const { id } of options.externalHarnesses ?? []) {
+    assert.equal((await api('/harnesses/' + id + '/config', 'PATCH', { executablePath: process.execPath })).code, 0);
+  }
   assert.equal((await api('/models', 'POST', {
     name: '离线模型', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret', models: ['primary'], isDefault: true,
   })).code, 0);

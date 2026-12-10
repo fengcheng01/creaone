@@ -51,6 +51,7 @@ test('同一会话最多并行四个 Worker，级联中止覆盖运行中和排�
 test('外部编排 Worker 每次派单读取最新项目记忆，并优先于个人记忆', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-worker-memory-'));
   const store = new Store(home);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const prompts = [];
   const engine = new OrchestratorEngine({
     store, home, publish: () => {}, isMasterActive: () => true,
@@ -98,7 +99,7 @@ test('历史回查限定当前会话、按序分页，只返回对话与脱敏�
 });
 
 test('Worktree 完整访问放行普通命令与纯只读复合命令，强制确认项仍逐次审批，Worker 轨迹保留当前工具操作', async t => {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-worker-permissions-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worker-permissions-')));
   const store = new Store(home);
   const root = join(home, 'repo');
   mkdirSync(root);
@@ -156,9 +157,10 @@ test('Worktree 完整访问放行普通命令与纯只读复合命令，强制�
 });
 
 test('工作树内借 iex 写文件不再自动放行；完整访问下强制确认项在工作树内外均逐次审批', async t => {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-worker-guardrail-'));
-  const external = mkdtempSync(join(tmpdir(), 'creaone-worker-guardrail-outside-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worker-guardrail-')));
+  const external = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worker-guardrail-outside-')));
   const store = new Store(home);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const root = join(home, 'repo');
   const plain = join(external, 'repo');
   mkdirSync(root);
@@ -229,7 +231,7 @@ test('工作树内借 iex 写文件不再自动放行；完整访问下强制确
 });
 
 test('原工作区丢失时丢弃与异常恢复清理工作树并重置任务记录', async t => {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-task-recovery-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-task-recovery-')));
   const store = new Store(home);
   const engine = new OrchestratorEngine({ store, home, publish: () => {} });
   t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
@@ -416,6 +418,7 @@ test('外部 Master 派单、等待、采纳及回滚使用真实 HTTP 契约', 
 test('Worker 无进展空闲看门狗超时自动中止并标记 failed', { timeout: 10_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-idle-watchdog-'));
   const store = new Store(home);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
   let aborted = false;
   const engine = new OrchestratorEngine({
     store, home, publish: () => {}, isMasterActive: () => true,
@@ -439,6 +442,7 @@ test('Worker 无进展空闲看门狗超时自动中止并标记 failed', { time
 test('等待人工审批期间暂停空闲看门狗，审批放行后任务正常完成', { timeout: 10_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-approval-watchdog-'));
   const store = new Store(home);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const engine = new OrchestratorEngine({
     store, home, publish: () => {}, isMasterActive: () => true,
     workerIdleTimeoutMs: 120, workerTimeoutMs: 5000,
@@ -464,6 +468,7 @@ test('等待人工审批期间暂停空闲看门狗，审批放行后任务正�
 test('Worker 中止后若底层 Adapter 死锁不退出，超过 workerAbortGraceMs 后自动强退并释放任务', { timeout: 10_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-abort-grace-'));
   const store = new Store(home);
+  store.saveHarnessConfig('antigravity', { executablePath: process.execPath });
   const engine = new OrchestratorEngine({
     store, home, publish: () => {}, isMasterActive: () => true,
     workerIdleTimeoutMs: 80, workerAbortGraceMs: 80,
@@ -488,6 +493,7 @@ test('工作区自动与只读模式下编排子任务执行 Test-Path node_modu
   const root = join(home, 'repo');
   mkdirSync(root);
   const store = new Store(data);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
   const session = store.createSession({ workspaceId: workspace.id, permissionMode: 'workspace' });
   const context = { sessionId: session.id, turnId: 'turn', masterHarness: 'codex', depth: 0 };

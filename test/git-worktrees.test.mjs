@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
 test('独立工作树取当前文件而不更改 index，合并冲突需确认', async t => {
   const { GitWorktrees } = await import('../src/storage/git-worktrees.ts');
-  const home = mkdtempSync(join(tmpdir(), 'creaone-worktrees-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worktrees-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const root = join(home, 'repo');
   mkdirSync(root);
@@ -46,7 +46,7 @@ test('独立工作树取当前文件而不更改 index，合并冲突需确认',
 test('主工作区丢失时从工作树指针清理独立 Git 目录中的登记和引用', async t => {
   const { GitWorktrees } = await import('../src/storage/git-worktrees.ts');
   const { detectGitRepo } = await import('../src/storage/git-checkpoints.ts');
-  const home = mkdtempSync(join(tmpdir(), 'creaone-worktree-pointer-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worktree-pointer-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const root = join(home, 'repo');
   const common = join(home, 'git-data');
@@ -71,7 +71,7 @@ test('主工作区丢失时从工作树指针清理独立 Git 目录中的登记
 test('主工作区被另一个 Git 仓库替换时仅清理工作树所属仓库', async t => {
   const { GitWorktrees } = await import('../src/storage/git-worktrees.ts');
   const { detectGitRepo } = await import('../src/storage/git-checkpoints.ts');
-  const home = mkdtempSync(join(tmpdir(), 'creaone-worktree-owner-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worktree-owner-')));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const root = join(home, 'repo');
   const common = join(home, 'git-data');

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -89,7 +89,7 @@ test('HTTP 切换引擎持久化会话字段和时间线，校验请求和不存
 });
 
 test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 30000 }, async () => {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-router-turn-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-router-turn-')));
   const root = join(home, 'workspace');
   mkdirSync(root);
   const file = join(root, 'note.txt');
