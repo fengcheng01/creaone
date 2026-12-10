@@ -1,4 +1,3 @@
-import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -9,6 +8,7 @@ import type { Runtime } from '../src/runtime/server.ts';
 import { isHttpUrl } from '../src/shared/contract.ts';
 import { redactSensitiveText } from '../src/shared/redaction.ts';
 import { createBrowserHost } from './browser-host.ts';
+import { appendCrashLog } from './crash-log.ts';
 import { createKeychain } from './keychain.ts';
 
 let window: BrowserWindow | undefined;
@@ -22,14 +22,7 @@ const crashCodes = new Set(['EPIPE', 'ECONNRESET', 'ETIMEDOUT', 'ERR_STREAM_DEST
   'ERR_STREAM_PREMATURE_CLOSE', 'ERR_STREAM_WRITE_AFTER_END', 'ERR_IPC_CHANNEL_CLOSED']);
 
 function writeCrashLog(event: string, detail: object) {
-  try {
-    const directory = join(app.getPath('userData'), 'logs');
-    mkdirSync(directory, { recursive: true });
-    appendFileSync(join(directory, 'main-crash.log'),
-      JSON.stringify({ timestamp: new Date().toISOString(), event, ...detail }) + '\n');
-  } catch {
-    // 日志路径不可写时，仍让主进程继续处理事件。
-  }
+  appendCrashLog(join(app.getPath('userData'), 'logs'), { timestamp: new Date().toISOString(), event, ...detail });
 }
 
 function logMainError(event: 'uncaughtException' | 'unhandledRejection' | 'bootstrap', error: unknown) {
@@ -190,7 +183,10 @@ async function bootstrap() {
     { label: '退出 CreaOne', click: () => app.quit() },
   ]));
   tray.on('click', showWindow);
-  globalShortcut.register('Alt+Space', showWindow);
+  // 注册失败（通常是被其它应用占用）时不会抛出异常，只能通过返回值发现；记入诊断日志以便排查「快捷键无效」。
+  if (!globalShortcut.register('Alt+Space', showWindow)) {
+    writeCrashLog('global-shortcut-register-failed', { accelerator: 'Alt+Space' });
+  }
   await loadWorkbench(window);
 }
 
