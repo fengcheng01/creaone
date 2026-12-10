@@ -628,6 +628,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [searchQuery, setSearchQuery] = useState("");
 
   const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
+  // chatEntries 的同步引用，供 SSE 回调在 setState 之外判断“某回合是否有内容”
+  const chatEntriesRef = useRef<ChatEntry[]>(chatEntries);
+  useEffect(() => { chatEntriesRef.current = chatEntries; }, [chatEntries]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApprovalRecord[]>([]);
   const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Record<string, boolean>>({});
   const [loadingSessionData, setLoadingSessionData] = useState(false);
@@ -1522,13 +1525,30 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onReasoningDelta: (p) => {
         bumpLocalStreamRate(sid, p.delta.length);
-        setChatEntries((prev) =>
-          prev.map((e) =>
+        setChatEntries((prev) => {
+          const exists = prev.some((e) => e.turnId === p.turnId && e.role === "assistant");
+          if (!exists) {
+            return [
+              ...prev,
+              {
+                id: `turn-${p.turnId}`,
+                role: "assistant",
+                turnId: p.turnId,
+                content: "",
+                reasoning: p.delta,
+                toolCalls: [],
+                subagents: [],
+                approvals: [],
+                isStreaming: true
+              }
+            ];
+          }
+          return prev.map((e) =>
             e.turnId === p.turnId && e.role === "assistant"
               ? { ...e, reasoning: (e.reasoning ?? "") + p.delta, isStreaming: true }
               : e
-          )
-        );
+          );
+        });
       },
       onToolCall: (p) => {
         setChatEntries((prev) => {
@@ -1905,6 +1925,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             if (activeSessionIdRef.current === sid) setSessionTasks(list);
           })
           .catch(() => {});
+        // 兜底：若该回合的助手气泡始终为空（流式事件丢失/竞态），完成后重载一次事件把已持久化的输出补显出来。
+        const endedEntry = chatEntriesRef.current.find((e) => e.turnId === p.turnId && e.role === "assistant");
+        if (!endedEntry || ((endedEntry.content?.trim() ?? "") === "" && (endedEntry.toolCalls?.length ?? 0) === 0)) {
+          void loadSessionDetail(p.sessionId);
+        }
       },
       onTurnError: (p) => {
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
@@ -1917,6 +1942,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           )
         );
         pushToast(p.message, "error");
+        const erroredEntry = chatEntriesRef.current.find((e) => e.turnId === p.turnId && e.role === "assistant");
+        if (!erroredEntry || ((erroredEntry.content?.trim() ?? "") === "" && (erroredEntry.toolCalls?.length ?? 0) === 0)) {
+          void loadSessionDetail(p.sessionId);
+        }
       },
       onBrowserStateUpdated: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
