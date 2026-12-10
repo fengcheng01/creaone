@@ -3062,19 +3062,38 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       } catch (err) {
         const msg = err instanceof Error ? err.message : "发送消息失败";
         pushToast(msg, "error");
-        setChatEntries((prev) => prev.filter((e) => e.id !== optimisticId));
-        // 回滚该捕获会话键的文本与附件草稿（未提前 revoke）
-        restoreTextIfNeeded(effectiveDraftKey);
-        if (currentDrafts.length > 0) {
-          commitAttachmentDrafts((prev) => {
-            const existing = prev[effectiveDraftKey] ?? EMPTY_ATTACHMENTS;
-            const restored = [...currentDrafts, ...existing.filter((e) => !currentDrafts.some((d) => d.id === e.id))];
-            return {
-              ...prev,
-              [effectiveDraftKey]: restored.slice(0, MAX_ATTACHMENTS_PER_MESSAGE)
-            };
-          });
-        }
+        // 保留用户消息在对话区，并追加一条内联错误气泡；避免“看不到消息、要重启后重载事件才出现”。
+        setChatEntries((prev) => {
+          const kept = prev.some((e) => e.id === optimisticId)
+            ? prev
+            : [
+                ...prev,
+                {
+                  id: optimisticId,
+                  role: "user" as const,
+                  content,
+                  attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
+                  attachedFiles: legacyFilePaths.length > 0 ? legacyFilePaths : undefined,
+                  skillNames: skillObj ? [skillObj.name] : undefined,
+                  toolCalls: [],
+                  approvals: [],
+                  createdAt: new Date().toISOString()
+                }
+              ];
+          return [
+            ...kept,
+            {
+              id: `err-${optimisticId}`,
+              role: "assistant" as const,
+              content: `⚠ 执行异常：${msg}`,
+              toolCalls: [],
+              approvals: [],
+              isStreaming: false,
+              createdAt: new Date().toISOString()
+            }
+          ];
+        });
+        // 不恢复文本/附件草稿：消息已保留在对话区，避免重复发送。
         return false;
       }
     },
