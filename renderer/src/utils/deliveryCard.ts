@@ -21,6 +21,7 @@ export type DeliveryStatus =
   | "no_tests"
   | "env_error"
   | "rejected"
+  | "approval_timeout"
   | "timed_out"
   | "aborted";
 
@@ -55,6 +56,7 @@ export function parseProjectActionResult(raw: unknown): ProjectActionResult | nu
     "no_tests",
     "env_error",
     "rejected",
+    "approval_timeout",
     "timed_out",
     "aborted"
   ];
@@ -297,6 +299,7 @@ export function deriveDeliveryCardState(
     no_tests: { badgeText: "未命中测试", headline: "未命中任何测试，不能视为通过", tone: "error" },
     env_error: { badgeText: "环境异常", headline: "验证环境或项目配置异常", tone: "error" },
     rejected: { badgeText: "审批已拒绝", headline: "用户拒绝了本次验证审批", tone: "warn" },
+    approval_timeout: { badgeText: "审批超时", headline: "本次验证等待审批超时", tone: "warn" },
     timed_out: { badgeText: "验证超时", headline: "项目验证超时", tone: "warn" },
     aborted: { badgeText: "验证已取消", headline: "项目验证已被手动中止", tone: "warn" }
   };

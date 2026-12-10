@@ -19,6 +19,18 @@ import { settleEndedTurnApprovals } from "./approvals.ts";
 
 export { settleEndedTurnApprovals };
 
+export function harnessResumeFallbackEntry(turnId: string, createdAt: string): ChatEntry {
+  return {
+    id: `harness-resume-fallback-${turnId}`,
+    role: "system",
+    type: "harness_resume_fallback",
+    content: "引擎未能续接原会话，已新建引擎会话并使用本地交接上下文。",
+    toolCalls: [],
+    approvals: [],
+    createdAt
+  };
+}
+
 /** 内置兜底引擎清单（尚未拉取服务端探测或离线时使用） */
 export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
   {
@@ -676,6 +688,14 @@ export function projectEventsToChatEntries(
       continue;
     }
 
+    if (ev.type === "harness_resume_fallback" && turnId) {
+      const entry = harnessResumeFallbackEntry(turnId, ev.createdAt);
+      const turnIndex = entries.findIndex((item) => item.role === "assistant" && item.turnId === turnId);
+      if (turnIndex < 0) entries.push(entry);
+      else entries.splice(turnIndex, 0, entry);
+      continue;
+    }
+
     if (ev.type === "turn_started") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt);
       if (typeof p.modelId === "string") entry.modelId = p.modelId;
@@ -825,6 +845,9 @@ export function projectEventsToChatEntries(
       const card = entry.approvals.find((a) => a.approvalId === approvalId);
       if (card && (p.decision === "allow_once" || p.decision === "allow_session" || p.decision === "reject")) {
         card.status = p.decision;
+        if (p.decision === "reject" && (p.reason === "timeout" || p.reason === "user_rejected" || p.reason === "cancelled")) {
+          card.resolutionReason = p.reason;
+        }
       }
       continue;
     }

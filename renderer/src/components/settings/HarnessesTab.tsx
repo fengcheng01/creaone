@@ -19,7 +19,7 @@ import { formatContextWindowTag } from "../../utils/telemetry";
 import { useWorkbench } from "../../stores/workbench";
 
 interface NewAcpFormState {
-  presetId: string;
+  presetId: AcpHarnessPreset["id"] | "";
   id: string;
   name: string;
   command: string;

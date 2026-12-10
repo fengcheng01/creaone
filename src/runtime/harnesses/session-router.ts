@@ -15,6 +15,7 @@ import { assessShellCommand } from '../../tools/shell-tool.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 import type { AttachmentStore } from '../attachments.ts';
 import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '../attachment-prompt.ts';
+import { buildMemoryContext } from '../memory-context.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
@@ -27,7 +28,7 @@ import type { HarnessRegistry } from './registry.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, TurnSignal } from './types.ts';
 
 const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
-const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务。' +
+const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务，并调用 read_session_history 回查当前会话。' +
   '需要处理 Word/Excel/PDF 或工作浏览器时，可派单给 creaone-native。' +
   '编码写入任务默认在独立 Git 工作树完成，由用户在 Diff 面板采纳。';
 type Active = { turnId: string; harnessId: HarnessId; controller: AbortController; task: Promise<void> };
@@ -274,16 +275,13 @@ export class SessionRouter {
   private externalSystemPrompt(session: Session, root: string | null, attached: string[], orchestrated: boolean, depth = 0) {
     const { plugins, skills } = this.store.extensions();
     const ready = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
-    const memories = this.store.memories(session.workspaceId)
-      .map(memory => (memory.scope === 'user' ? '个人' : '工作空间') + ' · ' + memory.title + '\n' + memory.content)
-      .join('\n\n').slice(0, 2500);
     const selectedSkills = skills.filter(skill => skill.enabled && skill.scene === session.scene &&
       (!skill.pluginId || ready.has(skill.pluginId)) &&
       (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
       .map(skill => skill.name + '\n' + (skill.description || skill.contentMd)).join('\n\n').slice(0, 2000);
     return [
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
-      memories && '会话记忆：\n' + memories,
+      buildMemoryContext(this.store, session.workspaceId),
       selectedSkills && '当前场景已启用的技能：\n' + selectedSkills,
       attached.length && '用户附加文件：\n' + attached.join('\n'),
       orchestrated && orchestrationInstructions,
@@ -314,6 +312,11 @@ export class SessionRouter {
     };
     const callbacks: HarnessTurnCallbacks = {
       emit,
+      resumeFallback: () => {
+        const payload = { ...scope, harnessId: adapter.id };
+        this.store.append(sessionId, 'system', 'harness_resume_fallback', payload);
+        this.publish('harness_resume_fallback', payload);
+      },
       bind: externalSessionId => {
         externalId = externalSessionId;
         const current = this.store.harnessBinding(sessionId, adapter.id);
@@ -432,7 +435,8 @@ export class SessionRouter {
       if (paths.some(path => hostPathProtection(path, this.snapshots.home))) return false;
       if (outside || paths.some(path => !within(cwd, path))) tool = { ...tool, outsideWorkspace: true, allowSession: false };
     }
-    return this.gate.wait({ ...tool, sessionId: session.id, turnId, workspaceId: session.workspaceId, permissionMode: session.permissionMode }, signal);
+    return this.gate.wait({ ...tool, sessionId: session.id, turnId, workspaceId: session.workspaceId, permissionMode: session.permissionMode },
+      signal, { rejectOnTimeout: true });
   }
 
   compactSession(id: string, input: Input<'compact'>) {

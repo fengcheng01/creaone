@@ -1,3 +1,4 @@
+import type { StreamEvents } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -45,6 +46,7 @@ import type {
   HarnessUpgradeInfo,
   HarnessInstallResponse,
   HarnessSwitchedPayload,
+  HarnessResumeFallbackPayload,
   HealthData,
   InstallPluginZipResult,
   ListModelContextWindowsResult,
@@ -992,6 +994,7 @@ class CreaOneApiClient {
       onUserMessage?: (p: SseUserMessagePayload) => void;
       onTurnStarted?: (p: SseTurnStartedPayload) => void;
       onHarnessSwitched?: (p: HarnessSwitchedPayload) => void;
+      onHarnessResumeFallback?: (p: HarnessResumeFallbackPayload) => void;
       onCheckpointCreated?: (p: CheckpointCreatedPayload) => void;
       onTextDelta?: (p: SseTextDeltaPayload) => void;
       onReasoningDelta?: (p: SseReasoningDeltaPayload) => void;
@@ -1051,11 +1054,11 @@ class CreaOneApiClient {
         handlers.onOpen?.();
       };
 
-      const bind = <P,>(eventName: string, cb?: (payload: P) => void) => {
+      const bind = <K extends keyof StreamEvents,>(eventName: K, cb?: (payload: StreamEvents[K]) => void) => {
         es.addEventListener(eventName, (ev) => {
           if (closed || source !== es) return;
           const { data: raw, lastEventId: id } = ev as MessageEvent<string>;
-          const data = parseJson<P>(raw);
+          const data = parseJson<StreamEvents[K]>(raw);
           if (!data) return;
           if (id) {
             if (lastEventId && Number(id) <= Number(lastEventId)) return;
@@ -1065,20 +1068,21 @@ class CreaOneApiClient {
         });
       };
 
-      bind<SseUserMessagePayload>("user_message", handlers.onUserMessage);
-      bind<SseTurnStartedPayload>("turn_started", handlers.onTurnStarted);
-      bind<HarnessSwitchedPayload>("harness_switched", handlers.onHarnessSwitched);
-      bind<CheckpointCreatedPayload>("checkpoint_created", handlers.onCheckpointCreated);
-      bind<SseTextDeltaPayload>("text_delta", handlers.onTextDelta);
-      bind<SseReasoningDeltaPayload>("reasoning_delta", handlers.onReasoningDelta);
-      bind<SseToolCallPayload>("tool_call", handlers.onToolCall);
-      bind<SseToolResultPayload>("tool_result", handlers.onToolResult);
-      bind<SseApprovalRequiredPayload>("approval_required", handlers.onApprovalRequired);
-      bind<SseApprovalResolvedPayload>("approval_resolved", handlers.onApprovalResolved);
-      bind<SseSnapshotCreatedPayload>("snapshot_created", handlers.onSnapshotCreated);
-      bind<SseSessionTitleUpdatedPayload>("session_title_updated", handlers.onSessionTitleUpdated);
-      bind<SseTurnCompletedPayload>("turn_completed", handlers.onTurnCompleted);
-      bind<SseTurnErrorPayload>("turn_error", handlers.onTurnError);
+      bind("user_message", handlers.onUserMessage);
+      bind("turn_started", handlers.onTurnStarted);
+      bind("harness_switched", handlers.onHarnessSwitched);
+      bind("harness_resume_fallback", handlers.onHarnessResumeFallback);
+      bind("checkpoint_created", handlers.onCheckpointCreated);
+      bind("text_delta", handlers.onTextDelta);
+      bind("reasoning_delta", handlers.onReasoningDelta);
+      bind("tool_call", handlers.onToolCall);
+      bind("tool_result", handlers.onToolResult);
+      bind("approval_required", handlers.onApprovalRequired);
+      bind("approval_resolved", handlers.onApprovalResolved);
+      bind("snapshot_created", handlers.onSnapshotCreated);
+      bind("session_title_updated", handlers.onSessionTitleUpdated);
+      bind("turn_completed", handlers.onTurnCompleted);
+      bind("turn_error", handlers.onTurnError);
       es.addEventListener("heartbeat", (ev) => {
         if (closed || source !== es) return;
         const { data: raw, lastEventId: id } = ev as MessageEvent<string>;
@@ -1087,21 +1091,21 @@ class CreaOneApiClient {
         if (id || payload.replayGap) lastEventId = id;
         handlers.onHeartbeat?.(payload);
       });
-      bind<SseTurnMetricsPayload>("turn_metrics", handlers.onTurnMetrics);
-      bind<SseSessionCompactedPayload>("session_compacted", handlers.onSessionCompacted);
-      bind<SseArtifactPreviewPayload>("artifact_preview", handlers.onArtifactPreview);
-      bind<SseSubagentStartedPayload>("subagent_started", handlers.onSubagentStarted);
-      bind<SseSubagentCompletedPayload>("subagent_completed", handlers.onSubagentCompleted);
-      bind<SseBrowserStateUpdatedPayload>("browser_state_updated", handlers.onBrowserStateUpdated);
-      bind<SseBrowserHandoffRequiredPayload>("browser_handoff_required", handlers.onBrowserHandoffRequired);
-      bind<SseBrowserHandoffResolvedPayload>("browser_handoff_resolved", handlers.onBrowserHandoffResolved);
-      bind<TaskDispatchedPayload>("task_dispatched", handlers.onTaskDispatched);
-      bind<TaskProgressPayload>("task_progress", handlers.onTaskProgress);
-      bind<TaskCompletedPayload>("task_completed", handlers.onTaskCompleted);
-      bind<WorktreeReadyPayload>("worktree_ready", handlers.onWorktreeReady);
-      bind<TaskMergedPayload>("task_merged", handlers.onTaskMerged);
-      bind<TaskDiscardedPayload>("task_discarded", handlers.onTaskDiscarded);
-      bind<SseWorkflowUpdatedPayload>("workflow_updated", handlers.onWorkflowUpdated);
+      bind("turn_metrics", handlers.onTurnMetrics);
+      bind("session_compacted", handlers.onSessionCompacted);
+      bind("artifact_preview", handlers.onArtifactPreview);
+      bind("subagent_started", handlers.onSubagentStarted);
+      bind("subagent_completed", handlers.onSubagentCompleted);
+      bind("browser_state_updated", handlers.onBrowserStateUpdated);
+      bind("browser_handoff_required", handlers.onBrowserHandoffRequired);
+      bind("browser_handoff_resolved", handlers.onBrowserHandoffResolved);
+      bind("task_dispatched", handlers.onTaskDispatched);
+      bind("task_progress", handlers.onTaskProgress);
+      bind("task_completed", handlers.onTaskCompleted);
+      bind("worktree_ready", handlers.onWorktreeReady);
+      bind("task_merged", handlers.onTaskMerged);
+      bind("task_discarded", handlers.onTaskDiscarded);
+      bind("workflow_updated", handlers.onWorkflowUpdated);
 
       es.onerror = () => {
         if (closed || source !== es) return;

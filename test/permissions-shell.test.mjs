@@ -96,6 +96,32 @@ test('权限模式按风险和越界状态审批，强制确认优先于完整�
   }
 });
 
+test('审批超时、主动拒绝和中止分别发布终态，每项仅结算一次', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const events = [];
+  const gate = new PermissionGate((type, data) => events.push({ type, ...data }), 100);
+  const request = { sessionId: 's', turnId: 't', workspaceId: 'w', callId: 'c', toolName: 'run_shell', commandOrPath: '测试', riskLevel: 'L3' };
+  const signal = new AbortController().signal;
+  const timeout = gate.wait(request, signal, { timeoutMs: 20, rejectOnTimeout: true });
+  const timedOut = assert.rejects(timeout, { code: 40301, message: /审批等待超时/u });
+  t.mock.timers.tick(20);
+  const clearedOnTime = !gate.hasPending('s');
+  t.mock.timers.tick(80);
+  await timedOut;
+  assert.equal(clearedOnTime, true);
+  const denial = gate.wait(request, signal);
+  gate.resolve(events.at(-1).approvalId, 'reject');
+  assert.equal(await denial, false);
+  const controller = new AbortController();
+  const aborted = assert.rejects(gate.wait(request, controller.signal), { name: 'AbortError' });
+  controller.abort();
+  await aborted;
+  t.mock.timers.tick(100);
+  assert.deepEqual(events.filter(event => event.type === 'approval_resolved').map(event => [event.decision, event.reason]),
+    [['reject', 'timeout'], ['reject', 'user_rejected'], ['reject', 'cancelled']]);
+  assert.deepEqual(gate.listPending('s'), []);
+});
+
 test('终端识别只读管道、常规研发命令、护栏与真实路径越界', t => {
   const { root, data, outside } = fixture(t);
   const assess = command => shell.assessShellCommand(command, root, data);
@@ -437,7 +463,7 @@ test('运行时启动按会话补写拒绝事件，重复启动不会重复闭�
         return (await response.json()).data;
       };
       assert.deepEqual((await get(session.id, 'events')).filter(event => event.type === 'approval_resolved').map(event => event.payload),
-        [{ ...closed, sessionId: session.id, decision: 'reject' }]);
+        [{ ...closed, sessionId: session.id, decision: 'reject', reason: 'cancelled' }]);
       assert.deepEqual((await get(other.id, 'events')).filter(event => event.type === 'approval_resolved').map(event => event.payload), [closed]);
       assert.deepEqual(await get(session.id, 'approvals'), []);
     } finally {
@@ -456,8 +482,8 @@ test('Store 恢复审批时跳过缺失标识的旧记录，并按原顺序补�
   store.recoverInterruptedApprovals();
   store.recoverInterruptedApprovals();
   assert.deepEqual(store.events(sessionId).filter(event => event.type === 'approval_resolved').map(event => event.payload), [
-    { sessionId, approvalId: 'first', turnId: 't1', decision: 'reject' },
-    { sessionId, approvalId: 'second', turnId: 't2', decision: 'reject' },
+    { sessionId, approvalId: 'first', turnId: 't1', decision: 'reject', reason: 'cancelled' },
+    { sessionId, approvalId: 'second', turnId: 't2', decision: 'reject', reason: 'cancelled' },
   ]);
 });
 

@@ -99,7 +99,8 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
     id, name: id,
     async probe(config) { return { id, defaultModel: config.defaultModel }; },
     async run(request, callbacks) {
-      requests.push({ id, externalSessionId: request.externalSessionId, handoffPrefix: request.handoffPrefix });
+      requests.push({ id, externalSessionId: request.externalSessionId, handoffPrefix: request.handoffPrefix,
+        systemAppend: request.systemAppend, content: request.input.content });
       callbacks.bind(id + '-thread');
       if (id === 'claude-code') {
         const approved = await callbacks.approve({ callId: 'tool-1', toolName: 'run_shell', riskLevel: 'L3', commandOrPath: 'echo ok' });
@@ -127,6 +128,8 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
       assert.equal((await api('/harnesses/' + id + '/config', 'PATCH', { executablePath: process.execPath, defaultModel: 'fake' })).code, 0);
     }
     const { data: workspace } = await api('/workspaces', 'POST', { name: '非 Git 项目', kind: 'coding', rootPath: root });
+    const { data: memory } = await api('/memories', 'POST', { scope: 'project', workspaceId: workspace.id,
+      title: '项目规则', content: '文'.repeat(2500) + '保留旧数据' });
     const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id });
     const path = '/sessions/' + session.id;
     const turn = async (id, content, abort = false) => {
@@ -147,7 +150,12 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
       assert.fail('缺少轮次结束事件');
     };
     assert.equal(await turn('claude-code', '第一问'), 'stop');
-    assert.equal(await turn('codex', '第二问'), 'stop');
+    const longPrompt = '第二问' + '验'.repeat(15_000) + '本轮要求的结尾';
+    assert.equal(await turn('codex', longPrompt), 'stop');
+    assert.match(requests[0].systemAppend, /保留旧数据/u);
+    assert.match(requests[1].systemAppend, /保留旧数据/u);
+    assert.equal(requests[1].content, longPrompt);
+    assert.equal((await api('/memories/' + memory.id, 'DELETE')).code, 0);
     const { data: snapshots } = await api(path + '/snapshots');
     assert.equal(snapshots.length, 1);
     assert.equal(snapshots[0].filePath, 'note.txt');
@@ -158,6 +166,7 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
     assert.equal(requests[0].handoffPrefix, undefined);
     assert.match(requests[1].handoffPrefix, /第一问/u);
     assert.equal(requests[2].externalSessionId, 'claude-code-thread');
+    assert.doesNotMatch(requests[2].systemAppend, /保留旧数据/u);
     assert.match(requests[2].handoffPrefix, /第二问/u);
     assert.doesNotMatch(requests[2].handoffPrefix, /第一问/u);
     const { data: events } = await api(path + '/events');

@@ -132,7 +132,7 @@ export const agentConfigPatchSchema = z.strictObject(agentConfigFields).partial(
 export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = { maxModelSteps: 40, defaultPermissionMode: 'standard' };
 export const emptyBodySchema = z.object({}).strict();
 export const projectActionIdSchema = z.enum(['compile', 'test_class']);
-export const projectActionStatusSchema = z.enum(['passed', 'failed', 'no_tests', 'env_error', 'rejected', 'timed_out', 'aborted']);
+export const projectActionStatusSchema = z.enum(['passed', 'failed', 'no_tests', 'env_error', 'rejected', 'approval_timeout', 'timed_out', 'aborted']);
 export const projectActionInputSchema = z.object({ actionId: projectActionIdSchema }).strict();
 const installPath = z.string().regex(/^[^\p{Cc}]*$/u, '安装路径不能包含控制字符');
 const modulePath = installPath.refine(path => path === '' || (
@@ -232,6 +232,18 @@ export interface HarnessUpgradeInfo {
   note?: string;
 }
 
+export interface HarnessInstallResult {
+  installed: boolean;
+  command: string;
+  output: string;
+  executablePath?: string | null;
+}
+
+export interface HarnessInstallResponse {
+  result: HarnessInstallResult;
+  harness: HarnessInfo;
+}
+
 const acpName = z.string().trim().min(1).max(200);
 const acpCommand = z.string().trim().min(1).max(4096).regex(/^[^\0\r\n]+$/u);
 const acpArgs = z.array(z.string().max(4096).regex(/^[^\0]*$/u)).max(128);
@@ -257,7 +269,7 @@ export const createAcpHarnessSchema = z.strictObject({
   presetId: z.enum(['deepseek-harness', 'opencode', 'antigravity', 'gemini-cli', 'zcode', 'custom']).optional(),
 });
 export interface AcpHarnessPreset {
-  id: string;
+  id: NonNullable<CreateAcpHarnessInput['presetId']>;
   name: string;
   description: string;
   command: string;
@@ -684,9 +696,17 @@ export const DEFAULT_SCENES: readonly Readonly<SceneConfig>[] = [
 export type WorkspaceKind = z.infer<typeof kind>;
 export type ApiType = z.infer<typeof apiType>;
 export type Decision = z.infer<typeof decision>;
+export type ApprovalResolutionReason = 'user_rejected' | 'timeout' | 'cancelled';
+export type ResolveApprovalResult = { approvalId: string; decision: Decision; reason?: ApprovalResolutionReason };
 export type Input<K extends keyof typeof schemas> = z.infer<(typeof schemas)[K]>;
 export type Risk = z.infer<typeof risk>;
 export type Role = 'user' | 'assistant' | 'tool' | 'system';
+
+export interface ApiResponse<T> {
+  code: number;
+  message: string;
+  data: T;
+}
 
 export interface Workspace {
   id: string;
@@ -763,6 +783,8 @@ export interface ModelProvider {
   keyCipher: string | null;
 }
 
+export type PublicModelProvider = Omit<ModelProvider, 'keyCipher'> & { hasApiKey: boolean; maskedKey: string };
+
 export interface ModelDiscoverItem {
   id: string;
   displayName: string;
@@ -836,6 +858,10 @@ export interface Skill {
   enabled: boolean;
 }
 
+export type ExtensionsData = { plugins: Plugin[]; skills: Skill[] };
+export type ScanSkillsResult = { added: number; updated: number; skills: Skill[] };
+export type InstallPluginZipResult = { plugin: Plugin; skillsAdded: number };
+
 export type DiscoveredSkill = Pick<Skill, 'id' | 'scene' | 'name' | 'description' | 'contentMd'> & {
   source: 'discovered' | 'project'; installPath: string;
 };
@@ -855,6 +881,8 @@ export interface McpServer {
   tools: McpToolSummary[];
   updatedAt: string;
 }
+
+export type PublicMcpServer = Omit<McpServer, 'connectionCipher'> & Pick<McpConnection, 'command' | 'args' | 'url'>;
 
 export interface Memory {
   id: string;
@@ -893,6 +921,10 @@ export type BrowserMode = z.infer<typeof browserMode>;
 export type BrowserActionType = z.infer<typeof browserAction>;
 export type BrowserAction = z.infer<typeof browserActSchema>;
 export type BrowserHandoffAction = z.infer<typeof handoffAction>;
+export type OpenBrowserInput = z.input<typeof browserOpenSchema>;
+export type ObserveBrowserInput = z.input<typeof browserObserveSchema>;
+export type SetBrowserVisibilityInput = z.input<typeof browserVisibilitySchema>;
+export type ResolveBrowserHandoffInput = z.input<typeof browserResolveSchema>;
 
 export interface BrowserElementInfo {
   targetId: string;
@@ -946,6 +978,8 @@ export interface BrowserHostBridge {
 }
 
 export type UpdateConfig = z.infer<typeof updateConfigSchema>;
+export type UpdateConfigPatch = z.input<typeof updatePatchSchema>;
+export type CheckUpdateInput = z.input<typeof updateCheckSchema>;
 export const DEFAULT_UPDATE_CONFIG: Readonly<UpdateConfig> = {
   feedUrl: 'https://github.com/fengcheng01/creaone/releases/latest/download/latest.json',
   autoCheckOnStartup: true,
@@ -986,13 +1020,14 @@ export interface StreamEvents {
   user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[] };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
   harness_switched: HarnessSwitchedPayload;
+  harness_resume_fallback: Turn & { harnessId: HarnessId };
   checkpoint_created: CheckpointCreatedPayload;
   text_delta: Turn & { delta: string };
   reasoning_delta: Turn & { delta: string };
   tool_call: Turn & { callId: string; toolName: string; args: object; riskLevel: Risk };
   tool_result: Turn & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; durationMs: number; code?: number };
   approval_required: Omit<PendingApprovalRecord, 'allowSession'> & { allowSession?: boolean };
-  approval_resolved: Turn & { approvalId: string; decision: Decision };
+  approval_resolved: Turn & ResolveApprovalResult;
   snapshot_created: Turn & { snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
   session_title_updated: { sessionId: string; title: string };
   turn_metrics: SseTurnMetricsPayload;
@@ -1027,4 +1062,5 @@ export interface CreaOneHostBridge {
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;
   getPlatformInfo(): Promise<{ platform: 'win32' | 'darwin' | 'linux'; version: string }>;
   openExternal(url: string): Promise<{ opened: boolean }>;
+  pathForFile?(file: File): Promise<string>;
 }

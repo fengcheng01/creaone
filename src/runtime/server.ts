@@ -16,7 +16,7 @@ import {
   workflowApproveSchema, workflowContinueSchema, workflowRetryStageSchema, workflowStartSchema, zipBytesLimit,
 } from '../shared/contract.ts';
 import type {
-  CreateAcpHarnessInput, DeleteAcpHarnessResult, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig, SessionStats,
+  ApiResponse, CreateAcpHarnessInput, DeleteAcpHarnessResult, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig, SessionStats,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { publicAgentTask, Store } from '../storage/db.ts';
@@ -79,7 +79,8 @@ export interface Runtime {
 function send(res: ServerResponse, data: unknown, error?: ApiError, status = error?.status ?? 200) {
   if (res.destroyed) return;
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(JSON.stringify({ code: error?.code ?? 0, message: error?.message ?? 'ok', data: data ?? null }));
+  const response: ApiResponse<unknown> = { code: error?.code ?? 0, message: error?.message ?? 'ok', data: data ?? null };
+  res.end(JSON.stringify(response));
 }
 
 async function readBody<T extends z.ZodType>(req: IncomingMessage, schema: T, limit = maxBodyBytes): Promise<z.output<T>> {
@@ -436,7 +437,7 @@ export async function startRuntime({
         if (!registry.has(id)) throw new ApiError(40401, '引擎不存在');
         const result = await installHarness(id, shutdown.signal);
         const harness = await registry.probe(id, true);
-        return send(res, { result, harness });
+        return send(res, { result, harness } satisfies HarnessInstallResponse);
       }
       if (count === 3 && id && action === 'config' && method === 'PATCH') {
         const config = await readBody(req, updateHarnessConfigSchema);

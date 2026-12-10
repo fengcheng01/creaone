@@ -20,8 +20,10 @@ import type { HarnessRegistry } from './harnesses/registry.ts';
 import { object, string } from './harnesses/types.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks } from './harnesses/types.ts';
 import type { IslandBridge } from './island-bridge.ts';
+import { buildMemoryContext } from './memory-context.ts';
 import { workerToolCallId } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
+import { readSessionHistory } from './session-history.ts';
 
 export interface OrchestratorContext {
   sessionId: string;
@@ -431,11 +433,13 @@ export class OrchestratorEngine {
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath) },
         modelId: modelId || undefined, executablePath: work.executablePath,
         reasoning: work.reasoning,
-        systemAppend: '你是独立 Worker，角色为「' + role + '」。仅执行本任务，完成后汇报结果。' +
+        systemAppend: ['你是独立 Worker，角色为「' + role + '」。仅执行本任务，完成后汇报结果。' +
           (mode === 'read_only'
             ? '全程只读。严格遵守工具安全规则：1) 优先直接使用 read_file 阅读文件；2) 如需运行终端检索命令，每次只能执行单条简单工作区内只读命令（如 rg、git ls-files、git status、Get-ChildItem，最多配合单层 | Select-Object/head），严禁在同一条命令中使用 ;、&&、||、>、<、$() 或反引号拼接多条命令，否则会被安全策略拦截并中止本轮；3) 如个别工具被拒，请改用允许的只读工具继续完成分析并务必输出完整回复。'
             : '严格使用相对路径操作分配工作目录内的文件，禁止直接按主仓库绝对路径读取或修改。' +
               '执行终端命令时仅运行单条简单命令（如 npm test 或 git status），禁止在同一条命令中使用 ;、&&、|| 拼接多条命令。'),
+          work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId),
+        ].filter(Boolean).join('\n\n'),
       }, callbacks));
       adapterRun.catch(() => {});
       try {
@@ -529,7 +533,7 @@ export class OrchestratorEngine {
       permissionMode, riskLevel, outsideWorkspace: outside,
       ...(confirm || (worktreeRoot && outside) ? {
         guardrail: 'force_confirm', guardrailReason: assessment?.guardrailReason ?? tool.guardrailReason, allowSession: false,
-      } : {}) }, signal);
+      } : {}) }, signal, { rejectOnTimeout: true });
   }
 
   async waitTasks(ctx: OrchestratorContext, raw: WaitInput) {
@@ -559,6 +563,11 @@ export class OrchestratorEngine {
   getTaskOutput(ctx: OrchestratorContext, taskId: string) {
     this.assertMaster(ctx);
     return publicAgentTask(this.ownedTask(ctx.sessionId, taskId));
+  }
+
+  readSessionHistory(ctx: OrchestratorContext, input: unknown) {
+    this.assertMaster(ctx);
+    return readSessionHistory(this.store, ctx.sessionId, input, ctx.signal);
   }
 
   async cancelTask(ctx: OrchestratorContext, taskId: string) {

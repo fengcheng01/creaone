@@ -10,6 +10,8 @@ export interface ApprovalResolvedCounts {
   allowOnce: number;
   allowSession: number;
   rejected: number;
+  timedOut: number;
+  cancelled: number;
 }
 
 /** 审批队列按处理状态拆分结果 */
@@ -28,7 +30,9 @@ export function partitionApprovals(approvals: readonly ApprovalCardItem[]): Part
   const counts: ApprovalResolvedCounts = {
     allowOnce: 0,
     allowSession: 0,
-    rejected: 0
+    rejected: 0,
+    timedOut: 0,
+    cancelled: 0
   };
 
   for (const item of approvals) {
@@ -42,7 +46,9 @@ export function partitionApprovals(approvals: readonly ApprovalCardItem[]): Part
     } else if (item.status === "allow_session") {
       counts.allowSession += 1;
     } else if (item.status === "reject") {
-      counts.rejected += 1;
+      if (item.resolutionReason === "timeout") counts.timedOut += 1;
+      else if (item.resolutionReason === "cancelled") counts.cancelled += 1;
+      else counts.rejected += 1;
     }
   }
 
@@ -54,9 +60,12 @@ export function partitionApprovals(approvals: readonly ApprovalCardItem[]): Part
  */
 export function resolveApprovalStatusLabel(
   status: ApprovalCardItem["status"],
-  expired = false
+  expired = false,
+  resolutionReason?: ApprovalCardItem["resolutionReason"]
 ): string {
-  if (expired && status !== "pending") {
+  if (status === "reject" && resolutionReason === "timeout") return "⏱ 审批等待超时";
+  if (status === "reject" && resolutionReason === "cancelled") return "审批已取消";
+  if (expired && status !== "pending" && !resolutionReason) {
     return "⏱ 已失效/已结束";
   }
   switch (status) {
@@ -91,6 +100,8 @@ export function formatResolvedApprovalsSummary(
   if (effectiveCounts.rejected > 0) {
     parts.push(`已拒绝 ${effectiveCounts.rejected}`);
   }
+  if (effectiveCounts.timedOut > 0) parts.push(`超时 ${effectiveCounts.timedOut}`);
+  if (effectiveCounts.cancelled > 0) parts.push(`取消 ${effectiveCounts.cancelled}`);
   const detail = parts.length > 0 ? `（${parts.join(" · ")}）` : "";
   return `✓ 已处理 ${resolved.length} 项审批${detail}`;
 }

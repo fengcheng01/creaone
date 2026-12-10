@@ -100,7 +100,9 @@ test('ACP Worker 禁止 MCP 注入和只读写入，无续接能力或会话失�
   assert.equal(info.capabilities.canInjectMcp, false);
   assert.equal(info.capabilities.supportsResume, false);
   const chunks = [];
-  const callbacks = { ...emptyCallbacks, emit: (type, data) => { if (type === 'text_delta') chunks.push(data.delta); } };
+  const fallbacks = [];
+  const callbacks = { ...emptyCallbacks, resumeFallback: () => fallbacks.push(true),
+    emit: (type, data) => { if (type === 'text_delta') chunks.push(data.delta); } };
   const worker = adapter(t, ['--expect-no-mcp']).engine;
   let approvalCount = 0;
   await worker.run(request('审批', { depth: 1, worker: { mode: 'read_only', hasWorkspace: true }, mcpServers }), {
@@ -113,6 +115,7 @@ test('ACP Worker 禁止 MCP 注入和只读写入，无续接能力或会话失�
     await engine.run(request('继续', { externalSessionId, mcpServers, handoffPrefix: '增量', resumeFallbackPrefix: '完整历史' }), callbacks);
     assert.match(chunks.at(-1), /^新会话 .*完整历史\n\n继续$/u);
   }
+  assert.equal(fallbacks.length, 3);
 });
 
 test('ACP 取消审批和轮次，子进程忽略取消时强制回收', { timeout: 20000 }, async t => {
@@ -252,6 +255,7 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
     const resumed = await api(path + '/messages', 'POST', { content: '检查交接' });
     const events = await waitTurn(api, path, resumed.data.turnId);
     assert.match(events.find(event => event.type === 'assistant_message').payload.content, /会话历史.*保存对话/su);
+    assert.deepEqual(events.filter(event => event.type === 'harness_resume_fallback').map(event => event.payload.harnessId), [harness.id]);
     assert.equal((await api('/harnesses/acp/creaone-native', 'DELETE')).code, 40301);
     const idPath = '/harnesses/acp/' + harness.id;
     assert.deepEqual((await api(idPath, 'DELETE')).data, { deleted: true, id: harness.id });

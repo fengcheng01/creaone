@@ -29,7 +29,8 @@ test('交接区分首轮、首次切换、增量同步和直接续接', () => {
   assert.equal(full.mode, 'full_handoff');
   assert.match(full.prefix, /历史摘要/u);
   assert.match(full.prefix, /问题24/u);
-  assert.doesNotMatch(full.prefix, /问题[0-4](?!\d)/u);
+  assert.match(full.prefix, /问题0/u);
+  assert.doesNotMatch(full.prefix, /问题[1-4](?!\d)/u);
   assert.ok(full.prefix.length <= 48_000);
   const delta = handoff.build(session, binding, events);
   assert.equal(delta.mode, 'delta_handoff');
@@ -53,6 +54,29 @@ test('交接优先完整保留最新长回复并优先取压缩点之后的未�
   assert.equal(full.mode, 'full_handoff');
   assert.match(full.prefix, /核心分析/u);
   assert.match(full.prefix, /结尾标记/u);
-  assert.doesNotMatch(full.prefix, /已压缩旧问题/u);
+  assert.match(full.prefix, /已压缩旧问题/u);
+  assert.doesNotMatch(full.prefix, /已压缩旧回答/u);
   assert.match(full.prefix, /近轮次0/u);
+});
+
+test('交接保留超长回复首尾和回查位置，合入事件可单独触发增量交接', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const events = [
+    { seq: 1, type: 'user_message', payload: { content: '原始目标' } },
+    { seq: 2, type: 'assistant_message', payload: { content: '分析开头' + '文'.repeat(24_000) + '分析结尾' } },
+    { seq: 3, type: 'snapshot_created', payload: { snapshot: { filePath: 'src/changed.ts', diffText: '大型差异' } } },
+    { seq: 4, type: 'tool_result', payload: { toolName: 'run_project_action', ok: true, summary: '验证通过', output: { testStats: { run: 3 } } } },
+    { seq: 5, type: 'task_merged', payload: { mergedFiles: ['src/worker.ts'], task: { summary: 'Worker 已补齐检查' } } },
+  ];
+  const full = handoff.build(session, undefined, events);
+  assert.match(full.prefix, /原始目标[\s\S]*分析开头[\s\S]*分析结尾/u);
+  assert.match(full.prefix, /src\/changed\.ts/u);
+  assert.match(full.prefix, /验证通过/u);
+  assert.match(full.prefix, /read_session_history[\s\S]*#2/u);
+  assert.doesNotMatch(full.prefix, /大型差异/u);
+  const delta = handoff.build(session, { externalSessionId: 'remote', lastSyncedSeq: 4 }, events);
+  assert.equal(delta.mode, 'delta_handoff');
+  assert.match(delta.prefix, /src\/worker\.ts[\s\S]*Worker 已补齐检查/u);
+  assert.doesNotMatch(delta.prefix, /验证通过|分析开头/u);
 });

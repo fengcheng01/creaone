@@ -6,13 +6,13 @@ import type { LanguageModel } from 'ai';
 import { isLoopbackUrl } from '../shared/contract.ts';
 import type {
   ApiType, ContextWindowResolution, HostBridge, Input, ListModelContextWindowsResult, ModelContextWindowItem,
-  ModelDiscoverItem, ModelProvider, ReasoningLevel,
+  ModelDiscoverItem, ModelProvider, PublicModelProvider, ReasoningLevel,
 } from '../shared/contract.ts';
 import { resolveContextWindow as resolveContextWindowResolution } from '../shared/context-window.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 
-export function publicProvider({ keyCipher, ...provider }: ModelProvider) {
+export function publicProvider({ keyCipher, ...provider }: ModelProvider): PublicModelProvider {
   return { ...provider, hasApiKey: Boolean(keyCipher), maskedKey: keyCipher ? '••••••••' : '' };
 }
 

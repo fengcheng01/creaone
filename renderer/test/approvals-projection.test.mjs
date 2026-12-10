@@ -14,7 +14,7 @@ import {
   selectStudioPendingApprovals,
   upsertPendingApproval
 } from "../src/utils/approvals.ts";
-import { resolveApprovalStatusLabel } from "../src/utils/chatUi.ts";
+import { formatResolvedApprovalsSummary, resolveApprovalStatusLabel } from "../src/utils/chatUi.ts";
 
 function makePendingRecord(overrides = {}) {
   return {
@@ -31,6 +31,24 @@ function makePendingRecord(overrides = {}) {
     ...overrides
   };
 }
+
+test("历史回放区分审批超时、主动拒绝和中止", () => {
+  const reasons = ["timeout", "user_rejected", "cancelled"];
+  const events = reasons.flatMap((reason, index) => {
+    const pending = makePendingRecord({ approvalId: `approval-${index}` });
+    const shared = { role: "system", sessionId: pending.sessionId, createdAt: "2026-12-07T10:00:00.000Z" };
+    return [
+      { ...shared, id: `req-${index}`, seq: index * 2 + 1, type: "approval_required", payload: pending },
+      { ...shared, id: `res-${index}`, seq: index * 2 + 2, type: "approval_resolved",
+        payload: { ...pending, decision: "reject", reason } }
+    ];
+  });
+  const approvals = projectEventsToChatEntries(events).flatMap((entry) => entry.approvals);
+  assert.deepEqual(approvals.map((card) => card.resolutionReason), reasons);
+  assert.deepEqual(approvals.map((card) => resolveApprovalStatusLabel(card.status, card.expired, card.resolutionReason)),
+    ["⏱ 审批等待超时", "✕ 已拒绝执行", "审批已取消"]);
+  assert.match(formatResolvedApprovalsSummary(approvals), /已拒绝 1.*超时 1.*取消 1/u);
+});
 
 test("projectEventsToChatEntries 自动收敛已结束轮次（turn_completed / turn_error）遗留的僵尸 pending 审批", () => {
   const events = [

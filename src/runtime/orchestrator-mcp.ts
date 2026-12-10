@@ -9,9 +9,10 @@ import { emptyBodySchema } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { dispatchTaskSchema, taskIdSchema, waitTasksSchema } from './orchestrator.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
+import { sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 
 export const ORCHESTRATOR_MCP_NAME = 'creaone-orchestrator';
-type Services = Pick<OrchestratorEngine, 'listAgents' | 'dispatchTask' | 'waitTasks' | 'getTaskOutput' | 'cancelTask'>;
+type Services = Pick<OrchestratorEngine, 'listAgents' | 'dispatchTask' | 'waitTasks' | 'getTaskOutput' | 'cancelTask' | 'readSessionHistory'>;
 const ttlMs = 30 * 60_000;
 const maxBodyBytes = 256 * 1024;
 
@@ -36,6 +37,10 @@ export function orchestratorTools(engine: Services, context: OrchestratorContext
     cancel_task: {
       description: '中止一个派单任务并等待 Worker 释放资源。', schema: taskIdSchema,
       run: ({ taskId }: { taskId: string }) => engine.cancelTask(context, taskId),
+    },
+    read_session_history: {
+      description: sessionHistoryDescription, schema: sessionHistorySchema,
+      run: (input: unknown) => engine.readSessionHistory(context, input),
     },
   };
 }
@@ -157,6 +162,8 @@ export class OrchestratorMcpServer {
       input => reply(() => tools.get_task_output.run(input)));
     server.registerTool('cancel_task', { description: tools.cancel_task.description, inputSchema: tools.cancel_task.schema },
       input => reply(() => tools.cancel_task.run(input)));
+    server.registerTool('read_session_history', { description: tools.read_session_history.description, inputSchema: tools.read_session_history.schema },
+      input => reply(() => tools.read_session_history.run(input)));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     try {
       await server.connect(transport);

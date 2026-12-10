@@ -32,7 +32,7 @@ test("partitionApprovals 能准确拆分 pending 与 resolved 并保持原始顺
   const empty = partitionApprovals([]);
   assert.deepEqual(empty.pending, []);
   assert.deepEqual(empty.resolved, []);
-  assert.deepEqual(empty.counts, { allowOnce: 0, allowSession: 0, rejected: 0 });
+  assert.deepEqual(empty.counts, { allowOnce: 0, allowSession: 0, rejected: 0, timedOut: 0, cancelled: 0 });
 
   const mixed = [
     makeApproval({ approvalId: "a1", status: "allow_once" }),
@@ -55,7 +55,9 @@ test("partitionApprovals 能准确拆分 pending 与 resolved 并保持原始顺
   assert.deepEqual(partitioned.counts, {
     allowOnce: 2,
     allowSession: 1,
-    rejected: 1
+    rejected: 1,
+    timedOut: 0,
+    cancelled: 0
   });
 });
 

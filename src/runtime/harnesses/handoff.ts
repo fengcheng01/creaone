@@ -1,56 +1,113 @@
 import type { HandoffMode, HistoryEvent, Session } from '../../shared/contract.ts';
+import { redactSensitiveText } from '../../shared/redaction.ts';
 import type { SessionHarnessBinding } from '../../storage/db.ts';
+import { clipContextText } from '../context-text.ts';
+import { object, string } from './types.ts';
 
-const budget = 48_000;
-const summaryBudget = 8_000;
 const maxFullTurns = 20;
-const maxSingleMessage = 12_000;
-const dialogue = (event: HistoryEvent) => event.type === 'user_message' || event.type === 'assistant_message';
+const maxSingleMessage = 16_000;
+const dialogue = (event: HistoryEvent) =>
+  (event.type === 'user_message' || event.type === 'assistant_message') && typeof event.payload.content === 'string';
+const changesContext = (event: HistoryEvent) => event.type !== 'harness_switched' &&
+  event.type !== 'harness_resume_fallback' && (!event.type.startsWith('task_') || event.type === 'task_merged');
+
+function executionSummary(events: HistoryEvent[], gitStatus?: string) {
+  const files = new Set<string>();
+  const merges: string[] = [];
+  let verification = '';
+  for (let index = events.length - 1; index >= 0; index--) {
+    const { type, payload } = events[index];
+    if (type === 'snapshot_created' && files.size < 10) {
+      const path = string(object(payload.snapshot).filePath);
+      if (path) files.add(path);
+    }
+    if (type === 'checkpoint_created' && files.size < 10) {
+      const changes = object(payload.checkpoint).files;
+      if (Array.isArray(changes)) {
+        for (const change of changes) {
+          const path = string(object(change).filePath);
+          if (path && files.size < 10) files.add(path);
+        }
+      }
+    }
+    if (type === 'tool_result' && payload.toolName === 'run_project_action' && !verification) {
+      const output = object(payload.output);
+      verification = string(output.summary) || string(payload.summary) || (payload.ok ? '通过' : '未通过');
+    }
+    if (type === 'task_merged' && merges.length < 3) {
+      const paths = Array.isArray(payload.mergedFiles) ? payload.mergedFiles.filter(path => typeof path === 'string').slice(0, 5) : [];
+      const task = object(payload.task);
+      merges.push([paths.join('、'), string(task.summary) || string(task.role)].filter(Boolean).join(' · ') || '已合入');
+    }
+  }
+  const parts = [
+    files.size ? '修改文件：' + [...files].join('、') : '',
+    verification && '最近验证：' + verification,
+    ...merges.map(merge => '编排合入：' + merge),
+    gitStatus === undefined ? '' : '当前 Git 变更：\n' + (gitStatus || '无'),
+  ].filter(Boolean);
+  return parts.length ? '\n\n执行摘要：\n' + clipContextText(redactSensitiveText(parts.join('\n')), 3_500, true) : '';
+}
 
 export class HandoffBuilder {
+  // UTF-8 字节作为跨引擎预算代理。40 KB 按约 2.5 字节/token 估算约为 16K tokens。
+  private readonly maxBytes: number;
+
+  constructor(maxBytes = 40_000) {
+    this.maxBytes = maxBytes;
+  }
+
   mode(session: Pick<Session, 'summaryText'>, binding: SessionHarnessBinding | undefined, events: HistoryEvent[]): HandoffMode {
-    // 切换卡是控制事件，反复切换但未发送消息时无需向模型补发上下文。
-    const previous = events.findLast(event => event.type !== 'harness_switched' && !event.type.startsWith('task_'))?.seq ?? 0;
+    const previous = events.findLast(changesContext)?.seq ?? 0;
     if (binding?.externalSessionId) return binding.lastSyncedSeq >= previous ? 'resume' : 'delta_handoff';
-    return events.some(dialogue) || session.summaryText ? 'full_handoff' : 'none';
+    return events.some(event => dialogue(event) || event.type === 'task_merged') || session.summaryText ? 'full_handoff' : 'none';
   }
 
   build(session: Pick<Session, 'summaryText' | 'compactedBeforeSeq'>, binding: SessionHarnessBinding | undefined,
-    events: HistoryEvent[], gitStatus?: string): { mode: HandoffMode; prefix?: string } {
+    events: HistoryEvent[], gitStatus?: string, maxBytes = this.maxBytes): { mode: HandoffMode; prefix?: string } {
     const mode = this.mode(session, binding, events);
     if (mode === 'none' || mode === 'resume') return { mode };
     const delta = mode === 'delta_handoff';
-    let messages = events.filter(event => dialogue(event) && typeof event.payload.content === 'string' &&
-      (!delta || event.seq > binding!.lastSyncedSeq));
+    const relevant = delta ? events.filter(event => event.seq > binding!.lastSyncedSeq) : events;
+    const allMessages = relevant.filter(dialogue);
+    const original = delta ? undefined : allMessages.find(event => event.type === 'user_message');
+    const candidates = allMessages.filter(event => event !== original);
+    let messages = candidates;
     if (!delta) {
-      // 若存在已压缩边界，优先保留压缩点之后未摘要的原始对话；无新消息时再回退历史消息。
-      const compactedBeforeSeq = session.compactedBeforeSeq ?? 0;
-      if (compactedBeforeSeq > 0) {
-        const uncompacted = messages.filter(event => event.seq > compactedBeforeSeq);
-        if (uncompacted.length) messages = uncompacted;
-      }
-      const lastTurns = new Set(messages.map(event => event.payload.turnId ?? event.id ?? event.seq).slice().reverse());
-      const recent = new Set([...lastTurns].slice(0, maxFullTurns));
-      messages = messages.filter(event => recent.has(event.payload.turnId ?? event.id ?? event.seq));
+      const uncompacted = candidates.filter(event => event.seq > (session.compactedBeforeSeq ?? 0));
+      if (uncompacted.length) messages = uncompacted;
+      const turn = (event: HistoryEvent) => event.payload.turnId ?? event.seq;
+      const recent = new Set([...new Set(messages.map(turn).reverse())].slice(0, maxFullTurns));
+      messages = messages.filter(event => recent.has(turn(event)));
     }
+
     const heading = delta ? '[引擎交接：上次运行后新增的对话]' : '[引擎交接：会话历史]';
-    const summary = !delta && session.summaryText ? '\n历史摘要：\n' + session.summaryText.slice(0, summaryBudget) : '';
-    const status = gitStatus === undefined ? '' : '\n\n当前 Git 变更：\n' + (gitStatus.slice(0, 2000) || '无');
-    let remaining = budget - heading.length - summary.length - status.length;
+    const budget = Math.min(this.maxBytes, maxBytes);
+    const anchor = original ? '\n首轮需求 #' + original.seq + '：' +
+      clipContextText(string(original.payload.content), Math.min(3_200, Math.floor(budget / 5)), true) : '';
+    const summary = !delta && session.summaryText ? '\n历史摘要：\n' +
+      clipContextText(session.summaryText, Math.min(4_000, Math.floor(budget / 8)), true) : '';
+    const evidence = clipContextText(executionSummary(relevant, gitStatus), Math.floor(budget / 6), true);
+    let remaining = budget - Buffer.byteLength(heading + anchor + summary + evidence) - 500;
+    const included = new Set<number>();
+    if (original && anchor.endsWith(string(original.payload.content))) included.add(original.seq);
     const lines: string[] = [];
-    // 从最新一条消息往前优先完整保留原文，避免较早对话均分掉近期核心上下文。
-    for (let index = messages.length - 1; index >= 0 && remaining > 20; index--) {
+    for (let index = messages.length - 1; index >= 0 && remaining > 80; index--) {
       const event = messages[index];
-      const label = event.type === 'user_message' ? '\n用户：' : '\n助手：';
-      const content = (event.payload.content as string).trim();
+      const label = '\n' + (event.type === 'user_message' ? '用户' : '助手') + ' #' + event.seq + '：';
+      const content = string(event.payload.content).trim();
       if (!content) continue;
-      const available = remaining - label.length - 1;
-      if (available < 1) break;
-      const limit = Math.min(available, maxSingleMessage);
-      const line = label + (content.length > limit ? content.slice(0, limit) + '…' : content);
+      const visible = clipContextText(content, Math.min(remaining - Buffer.byteLength(label), maxSingleMessage), true);
+      if (visible === content) included.add(event.seq);
+      const line = label + visible;
       lines.push(line);
-      remaining -= line.length;
+      remaining -= Buffer.byteLength(line);
     }
-    return { mode, prefix: heading + summary + lines.reverse().join('') + status };
+    const omitted = allMessages.filter(event => !included.has(event.seq) && string(event.payload.content).trim());
+    const first = omitted[0]?.seq;
+    const last = omitted.at(-1)?.seq;
+    const lookup = first !== undefined ? '\n\n历史有省略，可用 read_session_history 按序号回查 #' + first +
+      (last === first ? '。' : ' 至 #' + last + '。') : '';
+    return { mode, prefix: heading + anchor + summary + lines.reverse().join('') + evidence + lookup };
   }
 }

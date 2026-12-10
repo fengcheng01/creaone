@@ -23,6 +23,15 @@ type RunnerOptions = {
 type Runner = (path: string, options: RunnerOptions) => AsyncIterable<unknown>;
 const resultError = () => new ApiError(50001, 'Claude Code 未成功完成请求，请检查登录态或会话配置');
 
+async function approvalResponse(approve: () => boolean | Promise<boolean>, input: Record<string, unknown>) {
+  try {
+    return await approve() ? { behavior: 'allow' as const, updatedInput: input }
+      : { behavior: 'deny' as const, message: '操作未获批准' };
+  } catch (error) {
+    return { behavior: 'deny' as const, message: error instanceof ApiError && error.code === 40301 ? error.message : '工具审批已结束' };
+  }
+}
+
 const readTools = ['Read', 'Glob', 'Grep', 'LS'];
 const writeTools = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
 const shellTools = ['Bash', 'PowerShell'];
@@ -89,8 +98,8 @@ async function* runSdk(executable: string, options: RunnerOptions) {
       model: options.model, resume: options.resume,
       mcpServers: options.mcpServers, tools: options.tools,
       ...(options.tools && { persistSession: false }),
-      canUseTool: async (name, input, context) => await options.approve(name, input, context.toolUseID, context.signal, context.blockedPath)
-        ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: '用户拒绝了该工具调用' },
+      canUseTool: (name, input, context) => approvalResponse(
+        () => options.approve(name, input, context.toolUseID, context.signal, context.blockedPath), input),
     } });
     yield* session;
   } finally {
@@ -141,12 +150,9 @@ async function* runCli(executable: string, options: RunnerOptions) {
       } else if (event.type === 'control_request') {
         const request = object(event.request);
         const input = object(request.input);
-        void Promise.resolve().then(async () => {
-          const allowed = request.subtype === 'can_use_tool' && await options.approve(
+        void approvalResponse(() => request.subtype === 'can_use_tool' && options.approve(
             string(request.tool_name), input, string(request.tool_use_id) || string(event.request_id), undefined, string(request.blocked_path),
-          );
-          return allowed ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: '用户拒绝了该工具调用' };
-        }).catch(() => ({ behavior: 'deny', message: '工具审批已结束' })).then(response => {
+          ), input).then(response => {
           send({ type: 'control_response', response: { subtype: 'success', request_id: event.request_id, response } });
         });
       } else {

@@ -26,14 +26,16 @@ import {
 } from './attachment-prompt.ts';
 import type { ImageAttachment, TextAttachment } from './attachment-prompt.ts';
 import type { HarnessTurnCallbacks, HarnessTurnRequest } from './harnesses/types.ts';
+import { buildMemoryContext } from './memory-context.ts';
 import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './models.ts';
 import type { Models } from './models.ts';
 import { orchestratorTools } from './orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
-import { persistentPermissionGate } from './permission-gate.ts';
+import { ApprovalTimeoutError, persistentPermissionGate } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
 import { runSubagent, subagentInput } from './subagent-runner.ts';
 import { SessionTitleService } from './session-title.ts';
+import { readSessionHistory, sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 import { collectStepStats, estimateOutputTokens, tokenRate } from './telemetry.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
 
@@ -753,8 +755,6 @@ export class AgentLoop {
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
     enabledPlugins: Set<string>, skillIds: string[], depth = 0) {
-    const memories = this.store.memories(session.workspaceId)
-      .map(memory => memory.title + '\n' + memory.content).join('\n\n').slice(0, 48_000);
     const selected = new Set(skillIds);
     const skillText = skills.filter(skill => skill.enabled && (!skill.pluginId || enabledPlugins.has(skill.pluginId)) &&
       (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
@@ -772,7 +772,7 @@ export class AgentLoop {
       this.mcp && depth === 0 ? '已挂载 MCP 管理工具 mcp_list 和 mcp_upsert。' : '',
       '执行原则：思考简明聚焦，优先合并并行只读查询，避免重复读取已获取的信息；工具调用间隙无需输出冗长过程播报，直接收敛并给出清晰结构化的最终结果。',
       this.store.scenes().find(scene => scene.id === session.scene)?.instruction,
-      memories ? '会话记忆：\n' + memories : '',
+      buildMemoryContext(this.store, session.workspaceId),
       skillText ? '已启用的技能：\n' + skillText : '',
       depth === 0 && formatOrchestrationPrompt(this.store.orchestrationProfile()),
     ].filter(Boolean).join('\n\n');
@@ -845,8 +845,8 @@ export class AgentLoop {
           if (!autoApprove && !await this.gate.wait({ ...common, ...request, taskId: worker?.taskId,
             guardrail: requireApproval ? 'force_confirm' : guardrail, allowSession: requireApproval ? false : request.allowSession,
             workspaceId: session.workspaceId, permissionMode, kind: remoteMcp ? 'mcp' : undefined,
-            mcpServerId: remoteMcp ? mcpServerId : undefined }, signal)) {
-            throw new ApiError(40301, '用户拒绝了该操作，或审批已超时');
+            mcpServerId: remoteMcp ? mcpServerId : undefined }, signal, { rejectOnTimeout: true })) {
+            throw new ApiError(40301, '用户拒绝了该操作');
           }
           signal.throwIfAborted();
           if (currentMode() !== permissionMode) throw new ApiError(40301, '会话权限已切换，请重新发起操作');
@@ -914,6 +914,11 @@ export class AgentLoop {
           return { ...assessment, outsideWorkspace, commandOrPath: input.command };
         }),
     } : {};
+    if (!worker) tools.read_session_history = tool({
+      description: sessionHistoryDescription,
+      inputSchema: sessionHistorySchema,
+      execute: input => readSessionHistory(this.store, session.id, input, signal),
+    });
     if (!worker && root && files && session.workspaceKind === 'coding' && enabledPlugins.has('coding-essentials') &&
         this.store.getWorkspaceProjectActions(session.workspaceId).updatedAt) {
       tools.run_project_action = tool({
@@ -1024,7 +1029,7 @@ export class AgentLoop {
       if (!config.trusted || (actionId === 'test_class' && !config.testClass)) {
         output = await executeProjectAction(actionId, config, root, signal, this.projectActionExecutor);
       } else {
-        const result = projectActionResult(actionId, config, root, 'rejected', '用户拒绝了项目验证或审批已超时', started);
+        const result = projectActionResult(actionId, config, root, 'rejected', '用户拒绝了项目验证', started);
         const { commandPreview, workingDir, jdkHome } = result;
         const commandOrPath = [commandPreview, '工作目录 ' + workingDir, 'JDK ' + (jdkHome || '未配置')].join('\n');
         const permissionMode = this.store.session(sessionId).permissionMode;
@@ -1032,10 +1037,11 @@ export class AgentLoop {
         try {
           approved = await this.gate.wait({
             ...common, workspaceId, permissionMode, riskLevel: 'L3', commandOrPath, guardrail: 'force_confirm', allowSession: false,
-          }, signal);
+          }, signal, { rejectOnTimeout: true });
         } catch (error) {
           if (!(error instanceof ApiError) || error.code !== 40301) throw error;
           approved = false;
+          if (error instanceof ApprovalTimeoutError) result.status = 'approval_timeout';
           result.summary = error.message;
         }
         signal.throwIfAborted();

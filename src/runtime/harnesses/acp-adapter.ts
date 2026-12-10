@@ -455,6 +455,7 @@ export class AcpAdapter implements HarnessAdapter {
         session = object(await rpc.request('session/new', setup, signal, sessionCreateTimeout));
         sessionId = string(session.sessionId);
         if (!sessionId) throw new ApiError(50001, 'ACP 引擎未返回有效的会话标识');
+        if (externalSessionId) trackedCallbacks.resumeFallback?.();
       }
       trackedCallbacks.bind(sessionId);
       if (request.modelId && request.modelId !== 'default') {

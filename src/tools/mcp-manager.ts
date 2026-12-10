@@ -6,7 +6,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { VERSION } from '../shared/contract.ts';
-import type { HostBridge, Input, McpConnection, McpServer, McpToolSummary } from '../shared/contract.ts';
+import type { HostBridge, Input, McpConnection, McpServer, McpToolSummary, PublicMcpServer } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 
@@ -146,7 +146,7 @@ export class McpManager {
     this.store.initializeMcp(host);
   }
 
-  publicServer({ connectionCipher, ...server }: McpServer) {
+  publicServer({ connectionCipher, ...server }: McpServer): PublicMcpServer {
     try {
       const connection = this.store.mcpConnection({ ...server, connectionCipher }, this.host);
       const { command, args, url } = connection;

@@ -9,9 +9,9 @@ import {
   workflowGraphsStateSchema,
 } from '../shared/contract.ts';
 import type {
-  AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DiscoveredSkill, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent,
+  AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent,
   HostBridge, Input, McpConnection, McpServer, Memory, ModelProvider,
-  Plugin, Role, SaveWorkspaceProjectActionsInput, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats,
+  Plugin, Role, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
   WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun,
@@ -711,7 +711,7 @@ export class Store {
         ORDER BY min(seq)
       `);
       for (const { sessionId, approvalId, turnId } of pending) {
-        this.append(sessionId, 'system', 'approval_resolved', { sessionId, turnId, approvalId, decision: 'reject' });
+        this.append(sessionId, 'system', 'approval_resolved', { sessionId, turnId, approvalId, decision: 'reject', reason: 'cancelled' });
       }
     });
   }
@@ -740,6 +740,21 @@ export class Store {
     this.session(id);
     return this.all<EventRow>('SELECT id,session_id AS sessionId,seq,role,type,payload_json AS payloadJson,created_at AS createdAt FROM events WHERE session_id=? ORDER BY seq', id)
       .map(({ payloadJson, ...row }) => ({ ...row, payload: JSON.parse(payloadJson) as HistoryEvent['payload'] }));
+  }
+
+  *sessionHistoryRows(id: string, fromSeq: number, toSeq: number, includeToolSummaries: boolean) {
+    this.session(id);
+    const rows = this.db.prepare(`SELECT seq, type,
+      CASE type WHEN 'tool_result' THEN json_extract(payload_json, '$.summary')
+        ELSE json_extract(payload_json, '$.content') END AS text,
+      CASE WHEN type = 'tool_result' THEN json_extract(payload_json, '$.toolName') END AS toolName
+      FROM events WHERE session_id = ? AND seq BETWEEN ? AND ? AND json_valid(payload_json)
+        AND (type IN ('user_message', 'assistant_message') OR (? = 1 AND type = 'tool_result'))
+      ORDER BY seq LIMIT 101`);
+    for (const row of rows.iterate(id, fromSeq, toSeq, Number(includeToolSummaries))) {
+      yield { seq: Number(row.seq), type: String(row.type), text: typeof row.text === 'string' ? row.text : '',
+        toolName: typeof row.toolName === 'string' ? row.toolName : undefined };
+    }
   }
 
   sentAttachmentIds(sessionId: string): Set<string> {
@@ -888,7 +903,7 @@ export class Store {
     });
   }
 
-  extensions() {
+  extensions(): ExtensionsData {
     return {
       plugins: this.all<PluginRow>('SELECT ' + pluginColumns + ' FROM plugins ORDER BY rowid')
         .map(row => ({ ...row, enabled: Boolean(row.enabled) })),
@@ -1047,7 +1062,7 @@ export class Store {
     return this.skill(id);
   }
 
-  upsertDiscoveredSkills(discovered: DiscoveredSkill[]) {
+  upsertDiscoveredSkills(discovered: DiscoveredSkill[]): ScanSkillsResult {
     return this.transaction(() => {
       let added = 0;
       let updated = 0;

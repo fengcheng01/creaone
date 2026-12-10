@@ -4,14 +4,8 @@
  */
 import { homedir } from 'node:os';
 import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
+import type { HarnessInstallResult } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
-
-export interface HarnessInstallResult {
-  installed: boolean;
-  command: string;
-  output: string;
-  executablePath?: string | null;
-}
 
 type InstallSpec = { packages: string[]; bin: string; label: string };
 

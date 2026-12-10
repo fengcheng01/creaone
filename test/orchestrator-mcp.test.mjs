@@ -8,6 +8,7 @@ test('编排 MCP 支持标准握手、工具调用、会话鉴权和吊销', asy
   let active = true;
   const server = await new OrchestratorMcpServer({
     listAgents: scope => { calls.push(scope); return [{ id: 'creaone-native' }]; },
+    readSessionHistory: (scope, query) => ({ sessionId: scope.sessionId, query }),
   }, scope => active && scope.turnId === 'turn').start();
   t.after(() => server.close());
   const token = server.issueSessionToken(context);
@@ -22,12 +23,15 @@ test('编排 MCP 支持标准握手、工具调用、会话鉴权和吊销', asy
   assert.equal((await initialize.json()).result.serverInfo.name, 'creaone-orchestrator');
   assert.equal((await post('notifications/initialized', {}, token, undefined)).status, 202);
   const listed = await (await post('tools/list', {})).json();
-  assert.deepEqual(listed.result.tools.map(tool => tool.name), ['list_agents', 'dispatch_task', 'wait_tasks', 'get_task_output', 'cancel_task']);
+  assert.deepEqual(listed.result.tools.map(tool => tool.name), ['list_agents', 'dispatch_task', 'wait_tasks', 'get_task_output', 'cancel_task', 'read_session_history']);
   const invalid = await (await post('tools/call', { name: 'list_agents', arguments: { extra: true } })).json();
   assert.equal(invalid.result.isError, true);
   const called = await (await post('tools/call', { name: 'list_agents', arguments: {} })).json();
   assert.deepEqual(called.result.structuredContent, { result: [{ id: 'creaone-native' }] });
   assert.equal(calls[0].sessionId, 'session');
+  const history = await (await post('tools/call', { name: 'read_session_history', arguments: { fromSeq: 2 } })).json();
+  assert.equal(history.result.structuredContent.result.sessionId, 'session');
+  assert.equal(history.result.structuredContent.result.query.fromSeq, 2);
   active = false;
   assert.equal((await post('tools/list', {})).status, 401);
   active = true;

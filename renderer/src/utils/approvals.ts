@@ -6,6 +6,7 @@
 import type {
   ApprovalCardItem,
   ApprovalDecision,
+  ApprovalResolutionReason,
   ChatEntry,
   PendingApprovalRecord,
   WorkflowRun
@@ -16,6 +17,7 @@ export interface ReconcileApprovalStatusOptions {
   status: ApprovalDecision;
   submitting?: boolean;
   expired?: boolean;
+  resolutionReason?: ApprovalResolutionReason;
 }
 
 /** 去重写入或更新会话级活跃待审批记录 */
@@ -95,7 +97,7 @@ export function reconcileChatEntryApprovalStatus(
   approvalId: string,
   options: ReconcileApprovalStatusOptions
 ): ChatEntry[] {
-  const { status, submitting = false, expired } = options;
+  const { status, submitting = false, expired, resolutionReason } = options;
   return entries.map((entry) => {
     if (entry.role !== "assistant" || entry.approvals.length === 0) return entry;
     if (!entry.approvals.some((a) => a.approvalId === approvalId)) return entry;
@@ -107,6 +109,7 @@ export function reconcileChatEntryApprovalStatus(
               ...a,
               status,
               submitting,
+              ...(resolutionReason && { resolutionReason }),
               ...(expired !== undefined ? { expired } : {})
             }
           : a

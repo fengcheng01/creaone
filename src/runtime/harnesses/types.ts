@@ -32,6 +32,7 @@ export interface HarnessTurnRequest {
 export interface HarnessTurnCallbacks {
   emit<K extends TurnSignal>(type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>): void;
   bind(externalSessionId: string): void;
+  resumeFallback?(): void;
   approve(input: HarnessToolApproval, signal?: AbortSignal): Promise<boolean> | boolean;
 }
 

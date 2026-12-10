@@ -1,12 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { within } from '../platform/paths.ts';
-import type { Decision, PendingApprovalRecord, PermissionMode, Publish, Risk } from '../shared/contract.ts';
+import type { ApprovalResolutionReason, Decision, PendingApprovalRecord, PermissionMode, Publish, ResolveApprovalResult, Risk } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { IslandPendingApproval } from './island-bridge.ts';
 
 type PendingObserver = (approvals: IslandPendingApproval[]) => void;
+type ApprovalCompletion = { reason?: ApprovalResolutionReason; error?: unknown; recordGrant?: boolean };
 export const workerToolCallId = (taskId: string, callId: string) => taskId + ':' + callId;
+
+export class ApprovalTimeoutError extends ApiError {
+  constructor() { super(40301, '审批等待超时'); }
+}
 
 export function persistentPermissionGate(store: Store, publish: Publish, onPendingChanged?: PendingObserver) {
   return new PermissionGate((type, data) => {
@@ -93,7 +98,7 @@ export class PermissionGate {
   private readonly pending = new Map<string, {
     request: Request;
     record: PendingApprovalRecord;
-    complete: (decision: Decision, error?: unknown, recordGrant?: boolean) => void;
+    complete: (decision: Decision, completion?: ApprovalCompletion) => void;
   }>();
   private readonly grants = new Map<string, Map<string, string>>();
   private readonly fsReadGrants = new Map<string, Set<string>>();
@@ -104,7 +109,7 @@ export class PermissionGate {
     this.onPendingChanged = onPendingChanged;
   }
 
-  wait(request: Request, signal: AbortSignal): Promise<boolean> {
+  wait(request: Request, signal: AbortSignal, { timeoutMs = this.timeoutMs, rejectOnTimeout = false } = {}): Promise<boolean> {
     signal.throwIfAborted();
     const { sessionId, turnId, workspaceId, callId, toolName, commandOrPath, guardrailReason, grantDirectory,
       permissionMode = 'standard', outsideWorkspace = false } = request;
@@ -149,13 +154,13 @@ export class PermissionGate {
         toolName, riskLevel, commandOrPath, guardrailReason, allowSession,
         title, detail, sessionGrantLabel: allowSession ? sessionGrantLabel : undefined,
       };
-      const complete = (decision: Decision, error?: unknown, recordGrant = true) => {
+      const complete = (decision: Decision, { reason, error, recordGrant = true }: ApprovalCompletion = {}) => {
         if (!this.pending.delete(approvalId)) return;
         clearTimeout(timer);
         signal.removeEventListener('abort', abort);
         this.notifyPendingChanged();
         try {
-          this.publish('approval_resolved', { sessionId, turnId, approvalId, decision });
+          this.publish('approval_resolved', { sessionId, turnId, approvalId, decision, ...(reason && { reason }) });
         } catch (publishError) {
           reject(publishError);
           return;
@@ -164,8 +169,9 @@ export class PermissionGate {
         if (error !== undefined) reject(error);
         else resolve(decision !== 'reject');
       };
-      const abort = () => complete('reject', signal.reason);
-      const timer = setTimeout(() => complete('reject'), this.timeoutMs);
+      const abort = () => complete('reject', { reason: 'cancelled', error: signal.reason });
+      const timer = setTimeout(() => complete('reject', { reason: 'timeout',
+        error: rejectOnTimeout ? new ApprovalTimeoutError() : undefined }), timeoutMs);
       signal.addEventListener('abort', abort, { once: true });
       this.pending.set(approvalId, { request: { ...request }, record, complete });
       try {
@@ -202,18 +208,22 @@ export class PermissionGate {
       const matches = grantDirectory
         ? other.grantDirectory && within(grantDirectory, other.grantDirectory)
         : !other.grantDirectory && grantScopeOf(other) === scope;
-      if (matches) complete('allow_session', undefined, false);
+      if (matches) complete('allow_session', { recordGrant: false });
     }
   }
 
-  resolve(id: string, decision: Decision, reason?: string) {
+  resolve(id: string, decision: Decision, reason?: string): ResolveApprovalResult {
     const entry = this.pending.get(id);
     if (!entry) throw new ApiError(40401, '审批不存在或已结束');
     if ((entry.record.riskLevel === 'L3' || !entry.record.allowSession) && decision === 'allow_session') {
       throw new ApiError(40001, '该高风险或越界操作只允许本次放行或拒绝');
     }
-    entry.complete(decision, decision === 'reject' && reason?.trim()
-      ? new ApiError(40301, '用户拒绝了该操作：' + reason.trim()) : undefined);
+    if (decision === 'reject') {
+      const note = reason?.trim();
+      entry.complete(decision, { reason: 'user_rejected', error: note ? new ApiError(40301, '用户拒绝了该操作：' + note) : undefined });
+      return { approvalId: id, decision, reason: 'user_rejected' };
+    }
+    entry.complete(decision);
     return { approvalId: id, decision };
   }
 

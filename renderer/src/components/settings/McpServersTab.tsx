@@ -52,14 +52,6 @@ function parseKeyValueLines(raw: string, separator: "=" | ":"): Record<string, s
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
-/** 格式化键值对对象为多行文本 */
-function formatKeyValueLines(record: Record<string, string> | undefined, separator: "=" | ": "): string {
-  if (!record) return "";
-  return Object.entries(record)
-    .map(([k, v]) => `${k}${separator}${v}`)
-    .join("\n");
-}
-
 export const McpServersTab: React.FC = () => {
   const {
     mcpServers,
@@ -129,9 +121,9 @@ export const McpServersTab: React.FC = () => {
     setTransport(srv.transport);
     setCommand(srv.command ?? "");
     setArgsText((srv.args ?? []).join("\n"));
-    setEnvText(formatKeyValueLines(srv.env, "="));
+    setEnvText("");
     setUrl(srv.url ?? "");
-    setHeadersText(formatKeyValueLines(srv.headers, ": "));
+    setHeadersText("");
     setRiskLevel(srv.riskLevel);
     setEnabled(srv.enabled);
     setFormOpen(true);

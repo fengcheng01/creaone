@@ -155,6 +155,7 @@ import {
   DEFAULT_ACP_PRESETS,
   DEFAULT_HARNESS_LIST,
   extractTurnHarnessMap,
+  harnessResumeFallbackEntry,
   normalizeEventAttachments,
   normalizeHarnessId,
   preserveStreamingTurns,
@@ -1410,6 +1411,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ];
         });
       },
+      onHarnessResumeFallback: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        const entry = harnessResumeFallbackEntry(p.turnId, new Date().toISOString());
+        setChatEntries((prev) => {
+          if (prev.some((item) => item.id === entry.id)) return prev;
+          const turnIndex = prev.findIndex((item) => item.role === "assistant" && item.turnId === p.turnId);
+          if (turnIndex < 0) return [...prev, entry];
+          return [...prev.slice(0, turnIndex), entry, ...prev.slice(turnIndex)];
+        });
+      },
       onHarnessSwitched: (p) => {
         setSessions((prev) =>
           prev.map((s) =>
@@ -1566,7 +1577,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 {
                   callId: p.callId,
                   toolName: p.toolName,
-                  args: p.args ?? {},
+                  args: { ...p.args },
                   riskLevel: p.riskLevel,
                   status: "running" as const
                 }
@@ -1641,7 +1652,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       onApprovalRequired: (p) => {
         if (p.sessionId && activeSessionIdRef.current !== p.sessionId) return;
         // 无条件写入全局会话级待审批队列（不依赖 chatEntries 是否存在同 turnId 条目，确保编排流水线 Worker 审批可见）
-        setPendingApprovals((prev) => upsertPendingApproval(prev, p));
+        setPendingApprovals((prev) => upsertPendingApproval(prev, { ...p, allowSession: p.allowSession ?? false }));
         setChatEntries((prev) =>
           prev.map((e) => {
             if (e.turnId !== p.turnId || e.role !== "assistant") return e;
@@ -1680,6 +1691,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setChatEntries((prev) =>
           reconcileChatEntryApprovalStatus(prev, p.approvalId, {
             status: p.decision,
+            resolutionReason: p.reason,
             submitting: false,
             expired: false
           })
@@ -3168,11 +3180,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setResolvingApprovalIds((prev) => ({ ...prev, [approvalId]: true }));
       setChatEntries((prev) => settleChatEntryApprovalSubmitting(prev, approvalId, true));
       try {
-        await apiClient.resolveApproval(approvalId, { decision, reason });
+        const resolved = await apiClient.resolveApproval(approvalId, { decision, reason });
         setPendingApprovals((prev) => removePendingApproval(prev, approvalId));
         setChatEntries((prev) =>
           reconcileChatEntryApprovalStatus(prev, approvalId, {
-            status: decision,
+            status: resolved.decision,
+            resolutionReason: resolved.reason,
             submitting: false,
             expired: false
           })
@@ -4280,7 +4293,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const now = Date.now();
         const updates: Record<string, DiscoveredContextCacheEntryV2> = {};
         for (const item of res.models) {
-          if (typeof item.contextWindow === "number" && Number.isFinite(item.contextWindow) && item.contextWindow > 0) {
+          if (input.baseUrl && typeof item.contextWindow === "number" && Number.isFinite(item.contextWindow) && item.contextWindow > 0) {
             const entry: DiscoveredContextCacheEntryV2 = {
               tokens: Math.round(item.contextWindow),
               at: now,

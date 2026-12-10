@@ -48,6 +48,55 @@ test('同一会话最多并行四个 Worker，级联中止覆盖运行中和排�
   assert.deepEqual(store.agentTasks(sessionId).map(task => task.status), Array(5).fill('cancelled'));
 });
 
+test('外部编排 Worker 每次派单读取最新项目记忆，并优先于个人记忆', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-worker-memory-'));
+  const store = new Store(home);
+  const prompts = [];
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    registry: { get: () => ({ id: 'codex', async run(request) { prompts.push(request.systemAppend); } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const workspace = store.createWorkspace({ name: '测试项目', kind: 'coding', rootPath: home });
+  const session = store.createSession({ workspaceId: workspace.id });
+  const memory = store.createMemory({ workspaceId: workspace.id, scope: 'project', title: '项目规则', content: '保留迁移兼容性' });
+  store.createMemory({ scope: 'user', title: '个人偏好', content: '输出简洁' });
+  const context = { sessionId: session.id, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const run = async () => {
+    const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '审测', taskPrompt: '核对改动' });
+    await engine.waitTasks(context, { taskIds: [task.id] });
+  };
+  await run();
+  store.deleteMemory(memory.id);
+  await run();
+  assert.match(prompts[0], /项目规则[\s\S]*保留迁移兼容性[\s\S]*个人偏好/u);
+  assert.doesNotMatch(prompts[1], /项目规则/u);
+  assert.match(prompts[1], /个人偏好/u);
+});
+
+test('历史回查限定当前会话、按序分页，只返回对话与脱敏后的工具摘要', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-history-'));
+  const store = new Store(home);
+  t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  const engine = new OrchestratorEngine({ store, home, isMasterActive: () => true });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const other = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  store.append(other, 'user', 'user_message', { content: '其他会话' });
+  store.append(sessionId, 'user', 'user_message', { content: '开始验证' });
+  store.append(sessionId, 'tool', 'tool_call', { args: { secret: 'argument' } });
+  store.append(sessionId, 'tool', 'tool_result', { toolName: 'run_project_action', ok: true, summary: '验证通过 token=example-value', output: '原始输出' });
+  store.append(sessionId, 'assistant', 'assistant_message', { content: '验证完成' });
+  assert.throws(() => engine.readSessionHistory(context, { sessionId: other }), { code: 40301 });
+  const first = engine.readSessionHistory(context, { query: '验证', includeToolSummaries: true, limit: 1 });
+  assert.deepEqual(first.entries.map(entry => entry.seq), [1]);
+  assert.equal(first.nextFromSeq, 2);
+  const next = engine.readSessionHistory(context, { fromSeq: first.nextFromSeq, includeToolSummaries: true });
+  assert.deepEqual(next.entries.map(entry => entry.seq), [3, 4]);
+  assert.match(next.entries[0].text, /验证通过/u);
+  assert.doesNotMatch(JSON.stringify(next), /example-value|原始输出|argument|其他会话/u);
+});
+
 test('Worktree 完整访问放行普通命令与纯只读复合命令，强制确认项仍逐次审批，Worker 轨迹保留当前工具操作', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-worker-permissions-'));
   const store = new Store(home);

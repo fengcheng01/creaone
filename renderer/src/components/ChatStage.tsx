@@ -726,7 +726,7 @@ const AssistantMessageCard: React.FC<{
               <div className="approval-history-list">
                 {resolvedApprovals.map((appr) => {
                   const isAllowed = appr.status === "allow_once" || appr.status === "allow_session";
-                  const statusLabel = resolveApprovalStatusLabel(appr.status, appr.expired);
+                  const statusLabel = resolveApprovalStatusLabel(appr.status, appr.expired, appr.resolutionReason);
                   return (
                     <div
                       key={appr.approvalId}
