@@ -119,9 +119,34 @@ export function formatOrchestrationPrompt(profile: OrchestrationProfile) {
   ].join('\n');
 }
 
+/** 规划提示词要求的两部分边界：显式标签优先，标题正则作为模型未按标签输出时的回退。 */
+const planFormat = '输出完整的 Markdown：规格书放在 <spec></spec> 标签内、任务拆解放在 <tasks></tasks> 标签内，两部分分别以「# 规格书」和「# 任务拆解」为一级标题';
+const planHeading = {
+  spec: /^#{1,6}\s+(?:\d+[.、]\s*)?(?:架构规格(?:书)?|规格说明|规格书|(?:spec(?:ification)?))(?:[：:].*)?\s*$/imu,
+  tasks: /^#{1,6}\s+(?:\d+[.、]\s*)?(?:实施任务|任务拆解|任务清单|任务分解|(?:tasks?))(?:[：:].*)?\s*$/imu,
+};
+const planTag = (name: 'spec' | 'tasks') => new RegExp('<' + name + '>\\s*([\\s\\S]*?)\\s*</' + name + '>', 'iu');
+const planTags = { spec: planTag('spec'), tasks: planTag('tasks') };
+const planSplitWarning = '⚠️ 规划输出中未识别到「任务拆解」分区，实现阶段将仅依据规格书开展工作';
+
+/** 去掉分区正文开头与自身同名的标题行，使标签解析与标题回退两条路径的切分结果一致。 */
+function planSection(name: keyof typeof planHeading, body: string) {
+  const [heading, ...rest] = body.trim().split(/\r?\n/u);
+  return planHeading[name].test(heading) ? rest.join('\n').trim() : body.trim();
+}
+
 function parsePlan(output: string) {
-  const spec = /^#{1,6}\s+(?:\d+[.、]\s*)?(?:架构规格(?:书)?|规格说明|规格书|(?:spec(?:ification)?))(?:[：:].*)?\s*$/imu.exec(output);
-  const tasks = /^#{1,6}\s+(?:\d+[.、]\s*)?(?:实施任务|任务拆解|任务清单|任务分解|(?:tasks?))(?:[：:].*)?\s*$/imu.exec(output);
+  const specTag = planTags.spec.exec(output);
+  const tasksTag = planTags.tasks.exec(output);
+  if (tasksTag) {
+    return {
+      specMd: planSection('spec', specTag ? specTag[1] : output.slice(0, tasksTag.index)),
+      tasksMd: planSection('tasks', tasksTag[1]),
+    };
+  }
+  if (specTag) return { specMd: planSection('spec', specTag[1]), tasksMd: '' };
+  const spec = planHeading.spec.exec(output);
+  const tasks = planHeading.tasks.exec(output);
   if (!tasks || (spec && spec.index >= tasks.index)) return { specMd: output.trim(), tasksMd: '' };
   return {
     specMd: output.slice(spec ? spec.index + spec[0].length : 0, tasks.index).trim(),
@@ -167,14 +192,17 @@ function reviewJson(output: string) {
   }
 }
 
+const invalidReviewMessage = '审测代理未输出有效的审测 JSON 结果（需包含 passed、summary、issues，且字段取值符合约定）';
+
+/** 审测输出中找不到符合约定结构的 JSON 时返回诊断信息，供只读阶段原地重试，不占用实现返工轮次。 */
+function invalidReviewHint(output: string) {
+  return reviewJson(output) ? undefined : invalidReviewMessage;
+}
+
 function parseReview(output: string, run: WorkflowRun): WorkflowReviewRound {
-  const parsed = reviewJson(output) ?? {
-    passed: false, summary: '审测输出格式无效',
-    issues: [{
-      id: 'invalid-review-output', severity: 'blocker', owner: run.mode === 'frontend_only' ? 'frontend' : 'backend',
-      summary: '未找到有效的审测 JSON 结果', suggestion: '核对实现与测试，下一轮审测时按指定格式输出 JSON。',
-    } satisfies WorkflowReviewIssue],
-  };
+  const parsed = reviewJson(output);
+  // 无效输出已由 invalidReviewHint 在原地重试中拦截；此处兜底直接报错，不伪装成某一端的实现缺陷派发返工。
+  if (!parsed) throw new ApiError(50001, invalidReviewMessage);
   return { ...parsed, round: run.round, rawOutput: output, finishedAt: now() };
 }
 
@@ -397,11 +425,12 @@ export class WorkflowPipelineEngine {
         }
       } else {
         const instructions = role === 'planner'
-          ? '重新执行规划阶段：此前该阶段未通过或需要重跑。请重新只读检查工作区，输出完整 Markdown（以「# 规格书」和「# 任务拆解」为一级标题）。\n\n' + this.planContext(execution.run)
+          ? '重新执行规划阶段：此前该阶段未通过或需要重跑。请重新只读检查工作区，' + planFormat + '。\n\n' + this.planContext(execution.run)
           : '重新执行审测阶段：请重新审查当前工作区并按格式输出 JSON（passed/summary/issues）。\n\n' + this.planContext(execution.run);
         const task = await this.runReadOnlyStageWithRetry(execution, phase as 'planning' | 'reviewing', role as 'planner' | 'reviewer',
-          instructions, role === 'planner' ? '规划代理未输出规格书' : '审测代理未输出审测结果');
-        if (role === 'planner') this.update(execution, parsePlan(task.summary!));
+          instructions, role === 'planner' ? '规划代理未输出规格书' : '审测代理未输出审测结果',
+          role === 'reviewer' ? invalidReviewHint : undefined);
+        if (role === 'planner') this.applyPlan(execution, task);
         else this.update(execution, { reviews: [...execution.run.reviews, parseReview(task.summary!, execution.run)] });
       }
       // 重跑成功：清除过期错误/熔断原因，避免顶部横幅继续显示旧的失败原因（如“等待引擎响应超时”）。
@@ -472,7 +501,8 @@ export class WorkflowPipelineEngine {
         const implemented = execution.run.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
         this.update(execution, { status: 'reviewing', currentPhase: 'reviewing', round, loopTriggered: false,
           activeEdgeIds: implemented ? edgeIds(execution.run, 'normal', [controlNodeId(execution.run, 'merge')], [roleNodeId(execution.run, 'reviewer')]) : [] });
-        const task = await this.runReadOnlyStageWithRetry(execution, 'reviewing', 'reviewer', reviewInstructions, '审测代理未输出审测结果');
+        const task = await this.runReadOnlyStageWithRetry(execution, 'reviewing', 'reviewer', reviewInstructions, '审测代理未输出审测结果',
+          invalidReviewHint);
         const previous = execution.run.reviews.at(-1);
         const review = parseReview(task.summary!, execution.run);
         this.update(execution, { reviews: [...execution.run.reviews, review] });
@@ -812,13 +842,25 @@ export class WorkflowPipelineEngine {
     return run.specMd || run.tasksMd ? '规格书：\n' + run.specMd + '\n\n任务拆解：\n' + run.tasksMd : '';
   }
 
-  /** 执行只读阶段并在空输出时带纠偏提示自动重试 1 次，仍空则标记阶段失败并抛出诊断信息。 */
+  /** 切分规划产物并写回运行；未识别出「任务拆解」时在规划阶段摘要上显式告警，避免把空任务清单静默传给实现阶段。 */
+  private applyPlan(execution: Execution, task: AgentTaskRecord) {
+    const plan = parsePlan(task.summary!);
+    const index = plan.tasksMd ? -1 : execution.run.stages.findIndex(item => item.taskId === task.id);
+    this.update(execution, { ...plan, ...(index >= 0 && { stages: execution.run.stages.map((stage, at) => at !== index ? stage
+      : { ...stage, summary: planSplitWarning + (stage.summary ? '\n' + stage.summary : '') }) }) });
+  }
+
+  /**
+   * 执行只读阶段并在空输出或输出不可用时带纠偏提示自动重试 1 次，仍失败则标记阶段失败并抛出诊断信息。
+   * invalidOutput：输出非空但不可用（如审测 JSON 无效）时返回诊断信息；这类失败只原地重试，不计入实现返工轮次。
+   */
   private async runReadOnlyStageWithRetry(
     execution: Execution,
     phase: 'planning' | 'reviewing',
     role: 'planner' | 'reviewer',
     baseInstructions: string,
     emptyLabel: string,
+    invalidOutput?: (summary: string) => string | undefined,
   ) {
     let instructions = baseInstructions;
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -832,17 +874,21 @@ export class WorkflowPipelineEngine {
           '\n\n注意：上次执行未成功（' + apiError(error).message + '，如超时/被中止）。请精简步骤，优先基于已有信息尽快给出结论并输出完整结果。';
         continue;
       }
-      if (task.summary?.trim()) return task;
+      const summary = task.summary?.trim() ?? '';
+      const invalid = summary ? invalidOutput?.(summary) : undefined;
+      if (summary && !invalid) return task;
       const stageId = execution.run.stages.findLast(item => item.taskId === task.id)?.id;
       const detail = stageId ? formatStageFailureDetail(execution.run, stageId) : '';
-      const message = detail ? emptyLabel + '（' + detail + '）' : emptyLabel;
+      const message = invalid ?? (detail ? emptyLabel + '（' + detail + '）' : emptyLabel);
       if (stageId) this.updateStage(execution, stageId, { status: 'failed', summary: message });
       if (attempt === 2 || execution.controller.signal.aborted) {
         throw new ApiError(50001, message);
       }
-      instructions = baseInstructions +
-        '\n\n注意：上次尝试未产出有效回复内容' + (detail ? '（' + detail + '）' : '') +
-        '。本次严禁再次调用被拒命令或包含 ;、&&、||、重定向的复合命令；请仅使用 read_file 或单条简单工作区内只读命令（或基于已有信息）完成分析并务必输出完整结果。';
+      instructions = baseInstructions + (invalid
+        ? '\n\n注意：上次输出不可用（' + invalid + '）。以下是上次输出的开头，请据此严格按要求的格式重新输出，不要输出格式以外的内容：\n' +
+          summary.slice(0, 12_000)
+        : '\n\n注意：上次尝试未产出有效回复内容' + (detail ? '（' + detail + '）' : '') +
+          '。本次严禁再次调用被拒命令或包含 ;、&&、||、重定向的复合命令；请仅使用 read_file 或单条简单工作区内只读命令（或基于已有信息）完成分析并务必输出完整结果。');
     }
     throw new ApiError(50001, emptyLabel);
   }
@@ -866,11 +912,11 @@ export class WorkflowPipelineEngine {
           '只读检查工作区，制定可实施的架构、接口契约、职责边界与验收方案。' +
           '在文档中引用文件时，文件引用和修改目标优先使用相对于工作区根目录的相对路径。' +
           '仅聚焦与需求直接相关的模块，先用 rg 定位关键文件与行号，按需分段读取核心片段，避免通读全仓无关文件；' +
-          '拿到足够上下文后（通常 8~15 次读取内）立即收敛并输出完整的 Markdown（以「# 规格书」和「# 任务拆解」为一级标题）。' +
+          '拿到足够上下文后（通常 8~15 次读取内）立即收敛并' + planFormat + '。' +
           '任务拆解请**按复杂度决定粒度**：简单/小改动（预计很快即可完成）合并为同一任务，**不要过度拆分**；仅对耗时大、跨多个模块或需独立验证的任务再细分，并为每个任务标注负责端(frontend/backend)、涉及文件与验收点。' +
           (feedback === undefined ? '' : '\n\n请修订上次方案。用户反馈：\n' + feedback + '\n\n' + this.planContext(execution.run));
         const task = await this.runReadOnlyStageWithRetry(execution, 'planning', 'planner', baseInstructions, '规划代理未输出规格书');
-        this.update(execution, parsePlan(task.summary!));
+        this.applyPlan(execution, task);
         if (!profile.requirePlanApproval) break;
         const gate = Promise.withResolvers<WorkflowApproveInput | undefined>();
         execution.approval = gate;
@@ -904,7 +950,8 @@ export class WorkflowPipelineEngine {
         '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、' +
         'severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。\n\n' +
         this.planContext(execution.run),
-        '审测代理未输出审测结果');
+        '审测代理未输出审测结果',
+        invalidReviewHint);
       const previous = execution.run.reviews.at(-1);
       const review = parseReview(task.summary!, execution.run);
       this.update(execution, { reviews: [...execution.run.reviews, review] });

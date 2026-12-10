@@ -283,14 +283,19 @@ test('并行改动冲突时保留已合并的检查点并清理其余工作树',
   assert.ok(tasks.every(task => !task.worktreePath || !existsSync(task.worktreePath)));
 });
 
-test('禁用工作树时串行实现，本轮审测无有效 JSON 时定向返工', async t => {
+test('禁用工作树时串行实现，本轮审测无有效 JSON 时带纠偏提示原地重试且不派发返工', async t => {
   const sequence = [];
+  const reviewPrompts = [];
   const f = await fixture(t, ({ task, body }) => {
     const key = task.split('\n', 1)[0];
     sequence.push(key);
     if (key.startsWith('[planning/')) return plan;
-    if (key === '[reviewing/reviewer/1]') return '没有结构化结果';
-    if (key === '[reviewing/reviewer/2]') return '正文末尾 ' + JSON.stringify({ passed: true, summary: '已修复', issues: [] });
+    if (key.startsWith('[reviewing/')) {
+      // 第 1 次只输出纯文字；第 2 次带上次输出纠偏后给出合法结果。
+      const retry = task.includes('以下是上次输出的开头');
+      reviewPrompts.push(task);
+      return retry ? '正文末尾 ' + JSON.stringify({ passed: true, summary: '已修复', issues: [] }) : '没有结构化结果';
+    }
     assert.doesNotMatch(body.messages[0].content, /用户设置的多 Agent 编排规则/u);
     return '完成';
   });
@@ -298,11 +303,147 @@ test('禁用工作树时串行实现，本轮审测无有效 JSON 时定向返�
   assert.equal((await f.launch('验证串行')).code, 0);
   const done = await f.latest(terminal);
   assert.equal(done.status, 'completed', done.errorMessage);
+  // 审测格式问题只在同一轮内原地重试，不产生 [fixing/...] 返工，也不占用下一轮审测。
   assert.deepEqual(sequence, ['[planning/planner/0]', '[implementing/frontend/0]', '[implementing/backend/0]',
-    '[reviewing/reviewer/1]', '[fixing/backend/1]', '[reviewing/reviewer/2]']);
-  assert.equal(done.reviews[0].issues[0].severity, 'blocker');
-  assert.equal(done.reviews[0].issues[0].owner, 'backend');
+    '[reviewing/reviewer/1]', '[reviewing/reviewer/1]']);
+  assert.equal(reviewPrompts.length, 2);
+  assert.match(reviewPrompts[0], /最后输出 JSON 对象/u);
+  assert.match(reviewPrompts[1], /上次输出不可用（审测代理未输出有效的审测 JSON 结果/u);
+  assert.match(reviewPrompts[1], /以下是上次输出的开头[\s\S]*没有结构化结果/u);
+  assert.deepEqual(done.reviews.map(review => [review.round, review.passed, review.issues.length]), [[1, true, 0]]);
+  const reviewStages = done.stages.filter(stage => stage.phase === 'reviewing');
+  assert.deepEqual(reviewStages.map(stage => stage.status), ['failed', 'completed']);
+  assert.match(reviewStages[0].summary, /审测代理未输出有效的审测 JSON 结果/u);
   assert.deepEqual(done.checkpointIds, []);
+});
+
+test('审测原地重试后仍无有效 JSON 时明确失败，不把格式问题派发给实现端返工', async t => {
+  const sequence = [];
+  const f = await fixture(t, ({ task }) => {
+    const key = task.split('\n', 1)[0];
+    sequence.push(key);
+    if (key.startsWith('[planning/')) return plan;
+    if (key.startsWith('[reviewing/')) {
+      // 第 2 次虽是 JSON，但 passed 不是布尔值，同样属于无效输出。
+      return task.includes('以下是上次输出的开头')
+        ? '```json\n{"passed": "yes", "summary": "通过", "issues": []}\n```' : '审测意见：后端缺少参数校验';
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false });
+  assert.equal((await f.launch('验证审测格式失败')).code, 0);
+  const failed = await f.latest(terminal);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.errorMessage ?? '', /审测代理未输出有效的审测 JSON 结果/u);
+  assert.match(failed.finalReportMd ?? '', /审测代理未输出有效的审测 JSON 结果/u);
+  assert.deepEqual(sequence, ['[planning/planner/0]', '[implementing/frontend/0]', '[implementing/backend/0]',
+    '[reviewing/reviewer/1]', '[reviewing/reviewer/1]']);
+  assert.deepEqual(failed.reviews, []);
+  assert.deepEqual(failed.stages.filter(stage => stage.phase === 'reviewing').map(stage => stage.status), ['failed', 'failed']);
+});
+
+test('继续运行与重跑审测阶段遇到无效审测 JSON 时同样原地重试，不派发返工', { timeout: 30000 }, async t => {
+  const sequence = [];
+  let reviewAttempts = 0;
+  let alwaysInvalid = false;
+  const f = await fixture(t, ({ task }) => {
+    const key = task.split('\n', 1)[0];
+    sequence.push(key);
+    if (key.startsWith('[planning/')) return plan;
+    if (key.startsWith('[reviewing/')) {
+      reviewAttempts++;
+      // 首次审测给出真实问题（触发轮次上限）；之后每次的首个输出都无效，带纠偏提示的重试才给出合法结果。
+      if (reviewAttempts === 1) return review(issue('backend'));
+      return alwaysInvalid || !task.includes('以下是上次输出的开头') ? '没有结构化结果' : review();
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  const { data: started } = await f.launch('验证继续与重跑');
+  const halted = await f.latest(item => item.id === started.id && terminal(item));
+  assert.equal(halted.haltReason, 'max_rounds_exceeded');
+  // 继续：先返工上一轮的真实问题再审测；审测格式重试发生在同一轮内，不占用提高的轮次。
+  // 返工步骤在轮次号推进前执行，任务名沿用上一轮的编号。
+  const continued = await f.api(f.workflow + started.id + '/continue', 'POST', { extraRounds: 1 });
+  assert.equal(continued.code, 0, continued.message);
+  const done = await f.latest(item => item.id === started.id && item.status === 'completed');
+  assert.deepEqual(sequence.slice(4), ['[fixing/backend/1]', '[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
+  assert.deepEqual(done.reviews.map(item => item.passed), [false, true]);
+  // 重跑审测阶段：无效输出先原地重试，成功后追加审测记录并恢复运行状态。
+  sequence.length = 0;
+  const retried = await f.api(f.workflow + started.id + '/stages/reviewer/retry', 'POST', {});
+  assert.equal(retried.code, 0, retried.message);
+  assert.equal(retried.data.status, 'completed');
+  assert.deepEqual(sequence, ['[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
+  assert.deepEqual(retried.data.reviews.map(item => item.passed), [false, true, true]);
+  // 连续两次无效：以明确错误结束，不追加假日志轮次，也不派发返工。
+  sequence.length = 0;
+  alwaysInvalid = true;
+  const failed = await f.api(f.workflow + started.id + '/stages/reviewer/retry', 'POST', {});
+  assert.equal(failed.code, 0, failed.message);
+  assert.equal(failed.data.status, 'halted');
+  assert.match(failed.data.errorMessage, /审测代理未输出有效的审测 JSON 结果/u);
+  assert.deepEqual(failed.data.reviews.map(item => item.passed), [false, true, true]);
+  assert.deepEqual(sequence, ['[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
+});
+
+test('会话删除进行中拒绝办公导出，避免与删除竞态', { timeout: 30000 }, async t => {
+  // Worker 何时结束由用例掌控：删除会话需先等它退出，因此「删除中」窗口何时关闭完全可控，断言不依赖时序。
+  const worker = Promise.withResolvers();
+  const held = {
+    id: 'antigravity',
+    name: 'Antigravity 测试引擎',
+    capabilities: { canBeMaster: true, canInjectMcp: false, supportsResume: false, supportsApprovals: true,
+      supportsStreaming: true, supportsOfficeAndBrowser: false },
+    async probe() { return { id: this.id, name: this.name, available: true, authenticated: true, defaultModel: 'test-model' }; },
+    run() { return worker.promise; },
+  };
+  const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review(), { externalHarnesses: [held] });
+  await f.configure({ requirePlanApproval: false, roles: { backend: { harnessId: 'antigravity', modelId: 'test-model' } } });
+  assert.equal((await f.launch('验证删除竞态', { mode: 'backend_only' })).code, 0);
+  await f.latest(run => run.stages.some(stage => stage.phase === 'implementing' && stage.status === 'running'));
+  const route = f.path + '/export/word';
+  const payload = { title: '删除竞态报告', summary: '已复核', items: [{ level: '测试', text: '删除竞态', done: true }] };
+  // 流水线运行中仍可导出：删除态校验不应连带拦截活跃流水线的会话。
+  assert.equal((await f.api(route, 'POST', payload)).code, 0);
+  const deleting = f.api(f.path, 'DELETE');
+  try {
+    // 删除请求被处理前导出仍会成功，因此轮询到被拒绝为止；进入删除中后必须返回 40301，而不是等到会话删除后的 40401。
+    let code = 0;
+    for (let i = 0; i < 20 && code === 0; i++) code = (await f.api(route, 'POST', payload)).code;
+    assert.equal(code, 40301);
+  } finally {
+    worker.resolve();
+  }
+  assert.equal((await deleting).code, 0);
+  assert.equal((await f.api(route, 'POST', payload)).code, 40401);
+});
+
+test('规划产物优先按显式标签切分，未命中时回退标题，缺失任务拆解时在规划阶段告警', { timeout: 30000 }, async t => {
+  const plans = [
+    ['<spec>\n# 规格书\n标签规格正文\n</spec>\n<tasks>\n# 任务拆解\n- 标签任务一\n</tasks>', '标签规格正文', '- 标签任务一'],
+    ['## 2. 规格说明\n回退规格\n\n## 任务清单\n回退任务', '回退规格', '回退任务'],
+    ['<spec>仅标签规格</spec>', '仅标签规格', ''],
+    ['只有一段规划说明，没有任何分区标记', '只有一段规划说明，没有任何分区标记', ''],
+  ];
+  const planningPrompts = [];
+  const f = await fixture(t, ({ task }) => {
+    if (!task.startsWith('[planning/')) return review();
+    planningPrompts.push(task);
+    return plans[planningPrompts.length - 1][0];
+  });
+  await f.configure({});
+  for (const [output, specMd, tasksMd] of plans) {
+    const { data: run } = await f.launch('切分规划产物');
+    const gate = await f.latest(item => item.id === run.id && item.status === 'awaiting_approval');
+    assert.equal(gate.specMd, specMd, output);
+    assert.equal(gate.tasksMd, tasksMd, output);
+    const summary = gate.stages.find(stage => stage.phase === 'planning').summary;
+    if (tasksMd) assert.doesNotMatch(summary, /未识别到「任务拆解」/u);
+    else assert.ok(summary.startsWith('⚠️ 规划输出中未识别到「任务拆解」分区'), summary);
+    await f.api(f.workflow + run.id + '/abort', 'POST', {});
+  }
+  assert.match(planningPrompts[0], /<spec><\/spec>.*<tasks><\/tasks>/u);
 });
 
 test('规划代理无文本输出时标记规划阶段为失败并透出失败工具原因', { timeout: 20000 }, async t => {
