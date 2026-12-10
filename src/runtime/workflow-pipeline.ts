@@ -36,7 +36,7 @@ const haltMessages: Record<WorkflowHaltReason, string> = {
   contract_conflict: '审测发现重大接口契约冲突',
   repeated_error: '连续两轮出现相同的主要问题',
   max_rounds_exceeded: '已达到审测轮次上限',
-  merge_conflict: '合并工作树时发生冲突或错误',
+  merge_conflict: '合并工作树时发生冲突',
   user_rejected: '用户拒绝了实施计划',
 };
 
@@ -389,7 +389,8 @@ export class WorkflowPipelineEngine {
   async retryStage(runId: string, role: OrchestrationRoleId, override?: WorkflowRetryStageInput): Promise<WorkflowRun> {
     const run = this.store.workflowRun(runId);
     const sessionId = run.sessionId;
-    if (this.active.has(sessionId)) throw new ApiError(40301, '该会话流水线正在运行，请等待结束后再重跑阶段');
+    // 与「启动流水线」一致：会话流水线未结束，或存在进行中的聊天轮次/协同任务时不得重跑，避免并发写同一工作区。
+    this.assertIdle(sessionId);
     if (!participatingRoles(run.mode).includes(role)) throw new ApiError(40001, '该阶段不属于本次运行，无法重跑');
     const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
     if (override) {
@@ -453,11 +454,22 @@ export class WorkflowPipelineEngine {
   async continueRun(runId: string, extraRounds = 0): Promise<WorkflowRun> {
     let run = this.store.workflowRun(runId);
     const sessionId = run.sessionId;
-    if (this.active.has(sessionId)) throw new ApiError(40301, '该会话流水线正在运行，请等待结束后再继续');
+    // 与「启动流水线」一致：会话流水线未结束，或存在进行中的聊天轮次/协同任务时不得并发继续。
+    this.assertIdle(sessionId);
     if (!run.specMd && !run.tasksMd) throw new ApiError(40001, '该运行尚无规划产物（规格书/任务拆解），无法继续');
     const extra = Math.max(0, Math.min(10, Math.floor(extraRounds) || 0));
-    if (extra > 0) run = this.store.updateWorkflowRun(run.id, { maxRounds: Math.min(12, run.maxRounds + extra) });
+    const raisedRounds = extra > 0 ? Math.min(12, run.maxRounds + extra) : run.maxRounds;
+    // 继续不会执行任何阶段时明确报错，避免既不返工也不审测、却再落一份相同的终审报告。
+    if (run.reviews.length >= raisedRounds) {
+      throw new ApiError(40001, raisedRounds >= 12 ? '审测轮次已达上限（12 轮），无法继续' : '审测轮次已用尽，请提高轮次后继续');
+    }
     const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
+    const lastReview = run.reviews.at(-1);
+    let pendingIssues = lastReview && !lastReview.passed ? lastReview.issues.filter(unresolved) : [];
+    if (pendingIssues.some(issue => issue.owner === 'contract') && profile.haltOnContractConflict) {
+      throw new ApiError(40001, '上一轮审测存在前后端契约冲突，请先人工裁决并重跑审测阶段');
+    }
+    if (extra > 0) run = this.store.updateWorkflowRun(run.id, { maxRounds: raisedRounds });
     const workspace = this.store.workspace(run.workspaceId);
     const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
     const controller = new AbortController();
@@ -476,16 +488,12 @@ export class WorkflowPipelineEngine {
       const startRound = execution.run.reviews.length + 1;
       // 每轮采用「先返工、再审测」：这样“继续/提高 N 轮”= 实打实 N 次修复机会（每轮先修上一轮遗留问题，再验证），
       // 不会把最后一轮浪费在“只测不修”上。
-      const lastReview = execution.run.reviews.at(-1);
-      let pendingIssues = lastReview && !lastReview.passed ? lastReview.issues.filter(unresolved) : [];
       const reviewInstructions =
         '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
         '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。' +
         '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。\n\n' +
         this.planContext(execution.run);
-      const haltedByContractUpfront = pendingIssues.length > 0 && profile.haltOnContractConflict && pendingIssues.some(issue => issue.owner === 'contract');
-      if (haltedByContractUpfront) outcome = { status: 'halted', haltReason: 'contract_conflict' };
-      if (!haltedByContractUpfront) for (let round = startRound; round <= maxRounds; round++) {
+      for (let round = startRound; round <= maxRounds; round++) {
         const r = execution.run;
         // 1) 先把上一轮遗留问题返工（每轮都有一次修复机会）
         if (pendingIssues.length) {
@@ -737,14 +745,15 @@ export class WorkflowPipelineEngine {
       // 隔离工作树下的初次实现必须产生真实文件改动，只回文字/计划视为空产出（重试1次后仍空则失败、不进审测）；
       // 非隔离(串行)或返工阶段沿用原判定（无文字且无改动才算空产出），避免误伤“经核对无需改动”等场景。
       const strictImplement = phase === 'implementing' && useWorktree;
-      const missingWork = implementationPhase && task.status !== 'cancelled' && task.files.length === 0 &&
+      // 任务本身失败（如超时、引擎报错）时先透出真实原因，不被下方的空产出提示盖住；重试提示也因此带上真实原因。
+      if (task.status !== 'completed') throw new ApiError(50001,
+        orchestrationRoleNames[role] + '任务未完成：' + (task.errorMessage || task.status));
+      const missingWork = implementationPhase && task.files.length === 0 &&
         (strictImplement || !task.summary?.trim());
       if (missingWork) {
         const detail = formatStageFailureDetail(execution.run, stage.id) || previousToolFailure;
         throw new EmptyImplementationOutput(role, detail || '未产生任何文件改动（请实际修改工作区文件，不要只汇报）');
       }
-      if (task.status !== 'completed') throw new ApiError(50001,
-        orchestrationRoleNames[role] + '任务未完成：' + (task.errorMessage || task.status));
       this.updateStage(execution, stage.id, {
         status: 'completed', summary: task.summary?.slice(0, 2000) ?? '',
         startedAt: task.startedAt ?? undefined, finishedAt: task.finishedAt ?? now(),
@@ -829,7 +838,10 @@ export class WorkflowPipelineEngine {
         try {
           merged = await this.orchestrator.mergeTask(run.sessionId, task.id);
         } catch (error) {
-          return { status: 'halted', haltReason: 'merge_conflict', errorMessage: apiError(error).message } satisfies RunEnd;
+          execution.controller.signal.throwIfAborted();
+          const problem = apiError(error);
+          if (problem.code !== 40901) throw problem;
+          return { status: 'halted', haltReason: 'merge_conflict', errorMessage: problem.message } satisfies RunEnd;
         }
         if (merged.checkpointId) this.update(execution, { checkpointIds: [...execution.run.checkpointIds, merged.checkpointId] });
       }

@@ -898,3 +898,21 @@ export function projectEventsToChatEntries(
 
   return entries;
 }
+
+/**
+ * 用重新拉取的事件投影替换本地会话条目，但保留仍在流式输出的回合已收到的文本与思考内容：
+ * 文本增量在回合结束前不落库，断线重连触发的重载若直接覆盖，已显示的内容会被清空。
+ */
+export function preserveStreamingTurns(current: ChatEntry[], reloaded: ChatEntry[]): ChatEntry[] {
+  const streaming = new Map(
+    current.flatMap((entry) => entry.role === "assistant" && entry.isStreaming && entry.turnId ? [[entry.turnId, entry] as const] : [])
+  );
+  if (streaming.size === 0) return reloaded;
+  return reloaded.map((entry) => {
+    const live = entry.turnId ? streaming.get(entry.turnId) : undefined;
+    // 重载后仍是流式状态才沿用；回合已在断线期间结束时，以落库的完整内容为准。
+    return live && entry.role === "assistant" && entry.isStreaming
+      ? { ...entry, content: live.content, reasoning: live.reasoning }
+      : entry;
+  });
+}

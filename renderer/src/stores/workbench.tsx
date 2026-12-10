@@ -157,6 +157,7 @@ import {
   extractTurnHarnessMap,
   normalizeEventAttachments,
   normalizeHarnessId,
+  preserveStreamingTurns,
   projectEventsToChatEntries,
   resolveHarnessDisplayMeta,
   resolveHarnessEffectiveModel
@@ -754,10 +755,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const streamLastEstimateAtRef = useRef<number>(0);
   const streamHasServerMetricsRef = useRef<boolean>(false);
   const workflowCheckpointSyncRef = useRef<Record<string, WorkflowCheckpointSyncState>>({});
-  const reconnectReloadRef = useRef<{ inFlight: boolean; lastAt: number }>({
-    inFlight: false,
-    lastAt: 0
-  });
+  const sessionDetailRequestRef = useRef(0);
 
   /** 发送全局 Toast */
   const pushToast = useCallback((text: string, kind: "info" | "error" = "info") => {
@@ -1110,6 +1108,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 加载指定会话的历史事件、代码快照、Git Checkpoints、待审批与工作浏览器状态 */
   const loadSessionDetail = useCallback(async (sessionId: string) => {
+    const request = ++sessionDetailRequestRef.current;
     setLoadingSessionData(true);
     try {
       const [events, snaps, cps, tasks, workflows, bState, activeApprovals] = await Promise.all([
@@ -1121,7 +1120,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         apiClient.getBrowserState(sessionId).catch(() => null),
         apiClient.listPendingApprovals(sessionId).catch(() => null as PendingApprovalRecord[] | null)
       ]);
-      if (activeSessionIdRef.current !== sessionId) return;
+      if (activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
       const entries = projectEventsToChatEntries(events, harnessesRef.current);
       const previews = extractArtifactPreviewsFromEvents(events);
       const targetSession = sessionsRef.current.find((s) => s.id === sessionId);
@@ -1162,7 +1161,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         syncMap[wf.id] = buildWorkflowCheckpointSyncState(wf);
       }
       workflowCheckpointSyncRef.current = syncMap;
-      setChatEntries(reconciledEntries);
+      // 断线重连触发的重载不得清空仍在流式输出回合已收到的内容（事件表此时还没有这段文本）。
+      setChatEntries((prev) => preserveStreamingTurns(prev, reconciledEntries));
       setPendingApprovals(activeApprovals ?? []);
       setResolvingApprovalIds({});
       setSessionEvents(events);
@@ -1177,10 +1177,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const runningEntry = entries.find((e) => e.isStreaming && e.turnId);
       setStreamingTurnId(runningEntry?.turnId ?? null);
     } catch (err) {
+      if (activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
       const msg = err instanceof Error ? err.message : "加载会话详情失败";
       pushToast(msg, "error");
     } finally {
-      if (activeSessionIdRef.current === sessionId) {
+      if (activeSessionIdRef.current === sessionId && sessionDetailRequestRef.current === request) {
         setLoadingSessionData(false);
       }
     }
@@ -1210,6 +1211,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setSessions(sessList);
         mergeSessionsStats(sessList);
         pruneAllDrafts(new Set(sessList.map((s) => s.id)));
+        // 主动切换 Runtime 会建立全新订阅，当前流式文本由新订阅重放。
+        resetActiveSessionData();
         setRuntimeStatus("online");
 
         // 确定初始激活会话与工作空间
@@ -1230,7 +1233,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           setActiveScene(defaultScene);
           setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
           setRightTab(resolveSceneMeta(defaultScene, scenesRef.current).defaultRightTab);
-          resetActiveSessionData();
         }
 
         await loadGlobalConfigs(targetWorkspaceId);
@@ -1302,19 +1304,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   useEffect(() => {
     if (runtimeStatus !== "online" || !activeSessionId) return;
     const sid = activeSessionId;
+    let replayGap = false;
 
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
-      onReconnect: () => {
-        // 断线重连时节流并防重入补拉历史事件与快照，避免重连风暴拖卡渲染进程
-        const now = Date.now();
-        if (reconnectReloadRef.current.inFlight || now - reconnectReloadRef.current.lastAt < 3000) {
-          return;
-        }
-        reconnectReloadRef.current.inFlight = true;
-        reconnectReloadRef.current.lastAt = now;
-        void loadSessionDetail(sid).finally(() => {
-          reconnectReloadRef.current.inFlight = false;
-        });
+      onHeartbeat: (p) => {
+        if (!p.replayGap) return;
+        // 缓冲区无法补齐时重新读取落库事件，回合结束后再补齐未落库的增量。
+        replayGap = true;
+        void loadSessionDetail(sid);
       },
       onUserMessage: (p) => {
         const normalizedAttachments = normalizeEventAttachments(p.attachments, p.attachedFiles);
@@ -1927,7 +1924,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           .catch(() => {});
         // 兜底：若该回合的助手气泡始终为空（流式事件丢失/竞态），完成后重载一次事件把已持久化的输出补显出来。
         const endedEntry = chatEntriesRef.current.find((e) => e.turnId === p.turnId && e.role === "assistant");
-        if (!endedEntry || ((endedEntry.content?.trim() ?? "") === "" && (endedEntry.toolCalls?.length ?? 0) === 0)) {
+        if (replayGap || !endedEntry || ((endedEntry.content?.trim() ?? "") === "" && (endedEntry.toolCalls?.length ?? 0) === 0)) {
+          replayGap = false;
           void loadSessionDetail(p.sessionId);
         }
       },
@@ -1943,7 +1941,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
         pushToast(p.message, "error");
         const erroredEntry = chatEntriesRef.current.find((e) => e.turnId === p.turnId && e.role === "assistant");
-        if (!erroredEntry || ((erroredEntry.content?.trim() ?? "") === "" && (erroredEntry.toolCalls?.length ?? 0) === 0)) {
+        if (replayGap || !erroredEntry || ((erroredEntry.content?.trim() ?? "") === "" && (erroredEntry.toolCalls?.length ?? 0) === 0)) {
+          replayGap = false;
           void loadSessionDetail(p.sessionId);
         }
       },

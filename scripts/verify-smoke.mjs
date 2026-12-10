@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import JSZip from 'jszip';
 import { createKeychain } from '../electron/keychain.ts';
+import { listenLoopback } from '../src/platform/loopback.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { memoryBrowser, screenshot } from '../test/fixtures/browser-bridge.mjs';
 import { fakeMagpieModels, fakeSummary, startFakeModel, writeToolCalls } from '../test/fixtures/fake-model.mjs';
@@ -99,8 +99,7 @@ async function verifyBrowserAndUpdate({ api, raw, id, browser }) {
   assert.ok(!JSON.stringify(history).includes(screenshot));
 
   const feed = createServer((_req, res) => res.end(JSON.stringify({ version: '9.0.0', notes: '冒烟更新' })));
-  feed.listen(0, '127.0.0.1');
-  await once(feed, 'listening');
+  await listenLoopback(feed);
   try {
     const feedUrl = 'http://127.0.0.1:' + feed.address().port + '/latest.json';
     await api('/app/update/config', 'PATCH', { feedUrl, autoCheckOnStartup: false });

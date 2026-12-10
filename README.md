@@ -65,8 +65,8 @@ creaone/
 1. 安装根目录与前端依赖：
 
 ```bash
-npm install
-npm --prefix renderer install
+npm ci
+npm ci --prefix renderer
 ```
 
 2. 构建主进程与前端静态产物并启动桌面工作台：
@@ -76,18 +76,23 @@ npm run build
 npm start
 ```
 
+内置和外部 Worker 共用编排器的超时配置。启动应用前可设置 `CREAONE_WORKER_TIMEOUT_MS`（总时限，默认 45 分钟）和 `CREAONE_WORKER_IDLE_TIMEOUT_MS`（空闲时限，默认 10 分钟）。两个变量均接受以毫秒为单位的正整数。
+
 ---
 
 ## 校验与测试命令
 
 ```bash
+# ESLint 静态检查
+npm run lint
+
 # 后端与前端 TypeScript 类型检查
 npm run typecheck
 npm --prefix renderer run typecheck
 
 # 后端单测与前端纯函数单测
 npm test
-node --test renderer/test/*.test.mjs
+node --test "renderer/test/*.test.mjs"
 
 # 隔离数据目录下的全链路冒烟测试
 npm run verify:smoke
@@ -95,6 +100,8 @@ npm run verify:smoke
 # Electron 实窗双会话工作浏览器、CDP 截图与人工接管验证
 npm run verify:browser-host
 ```
+
+推送到 `main` 或提交以 `main` 为目标的 PR 后，[CI 工作流](./.github/workflows/ci.yml)会在 Windows 和 macOS 上运行 ESLint、类型检查、前后端单测、构建和冒烟测试。Windows CI 还会运行 Electron 实窗验证。
 
 ---
 

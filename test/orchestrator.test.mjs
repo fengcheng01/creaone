@@ -48,7 +48,7 @@ test('同一会话最多并行四个 Worker，级联中止覆盖运行中和排�
   assert.deepEqual(store.agentTasks(sessionId).map(task => task.status), Array(5).fill('cancelled'));
 });
 
-test('Worktree 完整访问仅放行普通 L3，Worker 轨迹保留当前工具操作', async t => {
+test('Worktree 完整访问放行普通命令与纯只读复合命令，强制确认项仍逐次审批，Worker 轨迹保留当前工具操作', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-worker-permissions-'));
   const store = new Store(home);
   const root = join(home, 'repo');
@@ -85,7 +85,9 @@ test('Worktree 完整访问仅放行普通 L3，Worker 轨迹保留当前工具�
     const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 15_000 });
     assert.equal(done.status, 'completed', done.errorMessage);
   }
-  assert.deepEqual(results, [true, true, true, true, false, true, false, false, false, false]);
+  // 两轮依次为 full、standard：dir /b（L1）与 pwd && pwd（仅因复合被标记）两轮均放行；git config 仅完整访问放行；
+  // node -e 属强制确认项，完整访问下同样逐次审批；rm -rf / 触及硬性红线，直接拒绝且不进入审批。
+  assert.deepEqual(results, [true, true, true, false, false, true, false, false, false, false]);
   assert.equal(approvals.some(item => item.commandOrPath === 'dir /b'), false);
   const ordinary = approvals.filter(item => item.commandOrPath === 'git config user.name');
   assert.equal(ordinary.length, 1);
@@ -93,6 +95,8 @@ test('Worktree 完整访问仅放行普通 L3，Worker 轨迹保留当前工具�
   assert.equal(ordinary[0].guardrail, undefined);
   assert.equal(ordinary[0].allowSession, undefined);
   assert.ok(approvals.filter(item => item !== ordinary[0]).every(item => item.guardrail === 'force_confirm'));
+  const inline = approvals.filter(item => item.commandOrPath === 'node -e "console.log(1)"');
+  assert.deepEqual(inline.map(item => item.permissionMode), ['full', 'standard']);
   assert.deepEqual(traces.slice(0, 3).map(trace => [trace.status, trace.payload]),
     [['running', '读取 文件'], ['running', '读取 example.ts'], ['ok', '读取 example.ts · 完成']]);
   assert.match(traces[0].id, /^[\w-]+:read$/u);
@@ -100,6 +104,79 @@ test('Worktree 完整访问仅放行普通 L3，Worker 轨迹保留当前工具�
   assert.equal(traces[1].id, traces[2].id);
   assert.ok(progress.includes('读取 example.ts'));
   assert.ok(progress.includes('读取 example.ts · 完成'));
+});
+
+test('工作树内借 iex 写文件不再自动放行；完整访问下强制确认项在工作树内外均逐次审批', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-worker-guardrail-'));
+  const external = mkdtempSync(join(tmpdir(), 'creaone-worker-guardrail-outside-'));
+  const store = new Store(home);
+  const root = join(home, 'repo');
+  const plain = join(external, 'repo');
+  mkdirSync(root);
+  mkdirSync(plain);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  const victim = join(external, 'victim.txt');
+  writeFileSync(victim, '原始');
+  t.after(async () => { store.close(); rmSync(home, { recursive: true, force: true }); rmSync(external, { recursive: true, force: true }); });
+  // 仅调用审批判定、不执行任何命令，返回各命令的放行结果与进入审批时的护栏。
+  const scenario = async (name, workspaceRoot, permissionMode, useWorktree, commands) => {
+    const workspace = store.createWorkspace({ name, kind: 'coding', rootPath: workspaceRoot });
+    const session = store.createSession({ workspaceId: workspace.id });
+    store.updateSession(session.id, { permissionMode });
+    const approvals = [];
+    const results = new Map();
+    const engine = new OrchestratorEngine({
+      store, home, isMasterActive: () => true, publish: () => {},
+      gate: { wait(request) { approvals.push(request); return false; } },
+      registry: { get: () => ({ async run(_options, callbacks) {
+        for (const command of commands) {
+          results.set(command, await callbacks.approve({ callId: command, toolName: 'run_shell', commandOrPath: command, riskLevel: 'L3' }));
+        }
+      } }) },
+    });
+    try {
+      const context = { sessionId: session.id, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+      const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '实现', taskPrompt: '审批测试', mode: 'workspace_write', useWorktree });
+      const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 15_000 });
+      assert.equal(done.status, 'completed', done.errorMessage);
+      return { results, approvals };
+    } finally {
+      await engine.close();
+    }
+  };
+  const prompted = (run, commands, guardrail) => {
+    for (const command of commands) {
+      assert.equal(run.results.get(command), false, command);
+      const asked = run.approvals.find(item => item.commandOrPath === command);
+      if (guardrail) assert.equal(asked?.guardrail, 'force_confirm', command);
+      else assert.ok(asked, command);
+    }
+  };
+  const pureWrite = 'New-Item -ItemType Directory -Force lib; Set-Content lib/a.txt x';
+  const link = `New-Item -ItemType SymbolicLink -Path link -Target ${victim}`;
+  const viaIex = [`iex "Set-Content -Path ${victim} -Value x"`, 'iex "Set-Content s2.txt x"', 'iex "Out-File x; Get-ChildItem C:\\Windows"'];
+
+  // 标准审批（默认）：iex 借道写文件 cmdlet、子表达式、夹带删除动词都须强制确认，创建链接项须审批；纯写文件的复合命令仍自动放行。
+  const standard = await scenario('工作树', root, 'standard', undefined, [...viaIex, link,
+    `Set-Content -Path s.txt -Value (Get-Content ${victim})`, 'Set-Content -Path note.txt -Value x; Remove-Item note.txt', pureWrite]);
+  prompted(standard, viaIex, true);
+  prompted(standard, ['Set-Content -Path s.txt -Value (Get-Content ' + victim + ')', 'Set-Content -Path note.txt -Value x; Remove-Item note.txt'], true);
+  assert.equal(standard.results.get(pureWrite), true);
+  prompted(standard, [link]);
+
+  // 完整访问：强制确认项（强制推送、内联代码、动态求值、管道喂给解释器）不再因工作树而被跳过；普通复合命令仍放行。
+  const protectedCommands = ['git push -f origin main', 'git reset --hard',
+    'node -e "console.log(1)"', 'iex "Get-Date"', 'echo "a;b" | sh', 'Set-Content -Path "' + victim + '" -Value x'];
+  const worktreeFull = await scenario('工作树完整访问', root, 'full', undefined,
+    [...protectedCommands, 'git status && git log', 'git config user.name']);
+  prompted(worktreeFull, protectedCommands, true);
+  assert.equal(worktreeFull.results.get('git status && git log'), true);
+  assert.equal(worktreeFull.results.get('git config user.name'), true);
+  // 不使用工作树时同样不得跳过强制确认。
+  const plainCommands = ['git push -f origin main', 'node -e "console.log(1)"', 'iex "Get-Date"', 'python -c pass'];
+  const plainFull = await scenario('主工作区完整访问', plain, 'full', false, [...plainCommands, 'git status']);
+  prompted(plainFull, plainCommands, true);
+  assert.equal(plainFull.results.get('git status'), true);
 });
 
 test('原工作区丢失时丢弃与异常恢复清理工作树并重置任务记录', async t => {

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
 import { mkdtempSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { app, BrowserWindow, session } from 'electron';
 import { createBrowserHost } from '../electron/dist/electron/browser-host.js';
+import { listenLoopback } from '../electron/dist/src/platform/loopback.js';
 
 const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-browser-host-')));
 app.setPath('userData', home);
@@ -24,8 +24,7 @@ const server = createServer((req, res) => {
 });
 
 async function verifyBrowserHost() {
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenLoopback(server);
   const base = 'http://127.0.0.1:' + server.address().port;
   host = createBrowserHost();
   stage = '打开网页';

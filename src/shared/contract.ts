@@ -1005,7 +1005,7 @@ export interface StreamEvents {
   browser_handoff_resolved: { sessionId: string; action: BrowserHandoffAction; url: string };
   turn_completed: SseTurnMetricsPayload & { finishReason: 'stop' | 'aborted'; stepLimitReached?: boolean };
   turn_error: Turn & { code: number; message: string; recoverable?: boolean };
-  heartbeat: { ts: number };
+  heartbeat: { ts: number; replayGap?: boolean };
 }
 
 export type Publish = <K extends keyof StreamEvents>(type: K, data: StreamEvents[K], replayTurnId?: string) => void;

@@ -11,6 +11,7 @@
   },
   "scripts": {
     "start": "electron .",
+    "lint": "eslint --no-inline-config --quiet eslint.config.mjs src electron scripts test renderer/src renderer/test renderer/vite.config.ts",
     "typecheck": "tsc --noEmit",
     "build:main": "tsc",
     "test": "node --test --test-concurrency=4 test/*.test.mjs",
@@ -42,10 +43,12 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@typescript-eslint/parser": "^8.75.0",
     "@types/node": "^24.0.0",
     "@types/papaparse": "^5.5.2",
     "electron": "^42.0.0",
     "electron-builder": "26.18.1",
+    "eslint": "^10.16.0",
     "typescript": "~5.9.0"
   }
 }

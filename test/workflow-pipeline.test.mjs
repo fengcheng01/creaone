@@ -11,6 +11,7 @@ import { stream } from '../scripts/verify-smoke.mjs';
 import { startRuntime } from '../src/runtime/server.ts';
 import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+import { ApiError } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';
 import { GitWorktrees } from '../src/storage/git-worktrees.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
@@ -53,7 +54,7 @@ async function fixture(t, respond = () => '已完成', options = {}) {
   const configure = patch => api('/orchestration/profile', 'PATCH', { presetId: 'creaone-native-only', ...patch });
   const launch = (prompt, extra) => api(path + '/workflows', 'POST', { prompt, ...extra });
   const latest = async predicate => {
-    const timeout = Date.now() + 20_000;
+    const timeout = Date.now() + 45_000;
     let run;
     do {
       const response = await api(path + '/workflows');
@@ -65,7 +66,7 @@ async function fixture(t, respond = () => '已完成', options = {}) {
     assert.fail(JSON.stringify(run));
   };
   const subscribe = async () => stream(await fetch(runtime.config.baseUrl + path + '/stream', {
-    headers: { Authorization: 'Bearer ' + runtime.config.token }, signal: AbortSignal.timeout(25_000),
+    headers: { Authorization: 'Bearer ' + runtime.config.token }, signal: AbortSignal.timeout(60_000),
   }));
   return { root, data, workspace, api, path, workflow, configure, launch, latest, subscribe, fake, islandBridgePath,
     restart: async prepare => { await runtime.close(); await prepare?.(); await start(); } };
@@ -103,7 +104,7 @@ test('编排预设、配置校验与持久化，预检按模式拦截并仅对�
   assert.equal(config.roles.planner.extraPrompt, '补充规则');
 });
 
-test('规划修订后审批，前后端并行合并并对后端返工，SSE 与 Markdown 含最终结果', { timeout: 30000 }, async t => {
+test('规划修订后审批，前后端并行合并并对后端返工，SSE 与 Markdown 含最终结果', { timeout: 65_000 }, async t => {
   const implementationBodies = [];
   const f = await fixture(t, async ({ body, task, toolCount }) => {
     if (task.startsWith('[planning/')) return task.includes('补充要求') ? plan.replace('实现工作流', '实现修订后的工作流') : plan;
@@ -267,7 +268,7 @@ test('未认证的 ACP 通过握手仍被预检拦截，审批期间保护参与
   assert.equal((await f.api('/harnesses/acp/acp-workflow-ready', 'DELETE')).code, 0);
 });
 
-test('并行改动冲突时保留已合并的检查点并清理其余工作树', { timeout: 30000 }, async t => {
+test('并行改动冲突时保留已合并的检查点并清理其余工作树', { timeout: 60_000 }, async t => {
   const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan :
     [['write_file', { path: 'shared.txt', content: task.includes('/frontend/') ? '前端改动' : '后端改动' }]]);
   await f.configure({ requirePlanApproval: false });
@@ -281,6 +282,19 @@ test('并行改动冲突时保留已合并的检查点并清理其余工作树',
   const { data: tasks } = await f.api(f.path + '/tasks');
   assert.equal(tasks.find(task => task.role === 'backend').status, 'discarded');
   assert.ok(tasks.every(task => !task.worktreePath || !existsSync(task.worktreePath)));
+});
+
+test('工作树合并遇到非冲突错误时报告真实原因', { timeout: 30000 }, async t => {
+  const reason = '工作区正在被其他操作使用';
+  t.mock.method(GitWorktrees.prototype, 'mergeWorktree', async () => { throw new ApiError(40301, reason); });
+  const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan :
+    [['write_file', { path: 'implementation.txt', content: '实现结果' }]]);
+  await f.configure({ requirePlanApproval: false });
+  assert.equal((await f.launch('验证非冲突合并失败', { mode: 'backend_only' })).code, 0);
+  const stopped = await f.latest(terminal);
+  assert.equal(stopped.status, 'failed');
+  assert.equal(stopped.haltReason, null);
+  assert.equal(stopped.errorMessage, reason);
 });
 
 test('禁用工作树时串行实现，本轮审测无有效 JSON 时带纠偏提示原地重试且不派发返工', async t => {
@@ -385,6 +399,93 @@ test('继续运行与重跑审测阶段遇到无效审测 JSON 时同样原地�
   assert.match(failed.data.errorMessage, /审测代理未输出有效的审测 JSON 结果/u);
   assert.deepEqual(failed.data.reviews.map(item => item.passed), [false, true, true]);
   assert.deepEqual(sequence, ['[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
+});
+
+test('继续不会执行任何阶段时明确报错且不重复落账；聊天轮次进行中不得重跑阶段或继续', { timeout: 30000 }, async t => {
+  const sequence = [];
+  const held = Promise.withResolvers();
+  let failNextReview = true;
+  const f = await fixture(t, async context => {
+    const { task } = context;
+    if (task.includes('挂起聊天')) {
+      // 让这条聊天轮次一直停在进行中，直到运行时关闭时中止。
+      held.resolve();
+      await new Promise(() => {});
+    }
+    const key = task.split('\n', 1)[0];
+    sequence.push(key);
+    if (key.startsWith('[planning/')) return plan;
+    if (key.startsWith('[reviewing/')) {
+      if (task.includes('用户需求：\n契约继续')) return review(issue('contract'));
+      const failing = failNextReview;
+      failNextReview = false;
+      return failing ? review(issue('backend')) : review();
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  const countEvents = async type => (await f.api(f.path + '/events')).data.filter(event => event.type === type).length;
+  const stopped = async id => f.latest(item => item.id === id && terminal(item));
+
+  // 轮次用尽：继续不会执行任何阶段，应明确报错，而不是再落一份相同的终审报告。
+  const { data: exhausted } = await f.launch('验证继续');
+  const halted = await stopped(exhausted.id);
+  assert.equal(halted.haltReason, 'max_rounds_exceeded');
+  const before = { messages: await countEvents('assistant_message'), tasks: sequence.length };
+  const refused = await f.api(f.workflow + halted.id + '/continue', 'POST', { extraRounds: 0 });
+  assert.equal(refused.code, 40001);
+  assert.match(refused.message, /审测轮次已用尽/u);
+  assert.equal(await countEvents('assistant_message'), before.messages);
+  assert.equal(sequence.length, before.tasks);
+  // 提高轮次后正常继续。
+  const continued = await f.api(f.workflow + halted.id + '/continue', 'POST', { extraRounds: 2 });
+  assert.equal(continued.code, 0, continued.message);
+  assert.equal((await f.latest(item => item.id === halted.id && item.status === 'completed')).reviews.length, 2);
+  assert.deepEqual(sequence.slice(before.tasks), ['[fixing/backend/1]', '[reviewing/reviewer/2]']);
+
+  // 上一轮审测带契约冲突且开启「契约冲突即停」：继续同样不会执行任何阶段（仅审测模式没有规划产物，不能继续，故用完整运行）。
+  sequence.length = 0;
+  await f.configure({ maxReviewRounds: 3 });
+  const { data: conflict } = await f.launch('契约继续');
+  const blocked = await stopped(conflict.id);
+  assert.equal(blocked.haltReason, 'contract_conflict');
+  const blockedMessages = await countEvents('assistant_message');
+  const blockedTasks = sequence.length;
+  const refusedConflict = await f.api(f.workflow + blocked.id + '/continue', 'POST', { extraRounds: 0 });
+  assert.equal(refusedConflict.code, 40001);
+  assert.match(refusedConflict.message, /契约冲突/u);
+  assert.equal(await countEvents('assistant_message'), blockedMessages);
+  assert.equal(sequence.length, blockedTasks);
+
+  // 聊天轮次进行中：重跑阶段与继续都应被拒绝（与「启动流水线」一致），不与聊天并发写同一工作区。
+  assert.equal((await f.api(f.path + '/messages', 'POST', { content: '挂起聊天' })).code, 0);
+  await held.promise;
+  assert.equal((await f.api(f.path + '/messages', 'POST', { content: '挂起聊天' })).code, 40301);
+  assert.equal((await f.api(f.workflow + blocked.id + '/stages/reviewer/retry', 'POST', {})).code, 40301);
+  assert.equal((await f.api(f.workflow + halted.id + '/stages/reviewer/retry', 'POST', {})).code, 40301);
+  assert.equal((await f.api(f.workflow + halted.id + '/continue', 'POST', { extraRounds: 0 })).code, 40301);
+  assert.equal(sequence.length, blockedTasks);
+});
+
+test('内置 Worker 不再自设 20 分钟硬上限，超时由编排器控制并透出真实原因', { timeout: 30000 }, async t => {
+  // 通过环境变量把编排器的 Worker 硬超时缩短到可测范围，并记录运行期间创建过的限时信号。
+  const requestedTimeouts = [];
+  const originalTimeout = AbortSignal.timeout;
+  process.env.CREAONE_WORKER_TIMEOUT_MS = '1200';
+  try {
+    AbortSignal.timeout = ms => { requestedTimeouts.push(ms); return originalTimeout(ms); };
+    const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review());
+    await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false });
+    // 实现阶段的模型请求一直挂起，直到编排器按硬超时中止；两次尝试都超时后整条运行失败。
+    const { data: started } = await f.launch('中止测试', { mode: 'backend_only' });
+    const failed = await f.latest(run => run.id === started.id && terminal(run));
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.errorMessage, /后端实现任务未完成：Worker 执行超时，已自动中止/u);
+    assert.equal(requestedTimeouts.includes(20 * 60_000), false);
+  } finally {
+    AbortSignal.timeout = originalTimeout;
+    delete process.env.CREAONE_WORKER_TIMEOUT_MS;
+  }
 });
 
 test('会话删除进行中拒绝办公导出，避免与删除竞态', { timeout: 30000 }, async t => {

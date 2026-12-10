@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     strategy:
@@ -29,7 +33,11 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24.14.0
-      - run: npm install --no-package-lock
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            renderer/package-lock.json
+      - run: npm ci
       - run: npm ci --prefix renderer
       - run: npm run typecheck
       - run: npm run build:main

@@ -22,3 +22,7 @@ logs/
 .DS_Store
 Thumbs.db
 *.log
+
+# 宣传片制作产物（本地制作，不入库）
+creaone-showreel/
+qa-tmp/

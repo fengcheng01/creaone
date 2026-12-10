@@ -1,11 +1,12 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { once } from 'node:events';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
 import { z } from 'zod';
-import { dataHome } from '../platform/paths.ts';
+import { listenLoopback } from '../platform/loopback.ts';
+import { dataHome, fileInfo, isPortablePathSegment, workspacePath } from '../platform/paths.ts';
 import {
   agentConfigPatchSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
   checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, emptyBodySchema, mergeTaskSchema,
@@ -242,6 +243,17 @@ export async function startRuntime({
 
   async function forgetSession(id: string) {
     streams.forget(id);
+    // 数据库删除成功后，仅清理运行时目录下属于该会话的文件。
+    if (isPortablePathSegment(id)) {
+      for (const kind of ['snapshots', 'exports']) {
+        try {
+          const directory = workspacePath(home, join(kind, id), true);
+          if (fileInfo(directory)?.isDirectory()) rmSync(directory, { recursive: true, force: true });
+        } catch {
+          // 跳过不安全或无法访问的目录，继续清理其他会话数据。
+        }
+      }
+    }
     try {
       attachments.removeSession(id);
     } catch {
@@ -509,7 +521,8 @@ export async function startRuntime({
         if (method === 'POST' && action === 'workflows') return send(res, await pipeline.start(id, await readBody(req, workflowStartSchema)));
         if (streaming) {
           store.session(id);
-          const last = req.headers['last-event-id'];
+          // 浏览器 EventSource 不能自定义请求头，重连时通过 after 查询参数带上最后收到的事件 ID，只补发其后的帧。
+          const last = req.headers['last-event-id'] ?? url.searchParams.get('after');
           return streams.connect(id, res, typeof last === 'string' ? last : undefined, agent.activeTurnId(id) ?? pipeline.activeTurnId(id));
         }
         if (method === 'POST' && action === 'messages') {
@@ -760,8 +773,7 @@ export async function startRuntime({
     store.recoverInterruptedWorkflowRuns();
     store.recoverInterruptedApprovals();
     await orchestratorMcp.start();
-    server.listen(port, '127.0.0.1');
-    await once(server, 'listening');
+    await listenLoopback(server, port);
   } catch (error) {
     island.close();
     await pipeline.close();

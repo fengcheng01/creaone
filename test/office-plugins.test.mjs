@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -8,6 +7,7 @@ import { test } from 'node:test';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import { stream } from '../scripts/verify-smoke.mjs';
+import { listenLoopback } from '../src/platform/loopback.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
@@ -339,8 +339,7 @@ test('团队包通过 JSON 与本机 HTTP 增量同步，保留已有供应商�
     res.end(JSON.stringify({ ...bundle, modelPresets: [{ ...preset, models: ['remote'] },
       { ...preset, baseUrl: 'http://localhost:46000/v1', apiKey: 'remote-key', models: ['isolated'] }] }));
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenLoopback(server);
   t.after(() => new Promise(resolve => server.close(resolve)));
   const url = 'http://127.0.0.1:' + server.address().port + '/redirect';
   const pulled = await api(sync, 'POST', { url });

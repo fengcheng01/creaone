@@ -206,7 +206,6 @@ export class AgentLoop {
   private readonly compactions = new Map<string, Promise<CompactSessionResult>>();
   private readonly titles: SessionTitleService;
   private readonly shutdown = new AbortController();
-  private readonly contextMemories = new Map<string, string>();
   readonly gate: PermissionGate;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
@@ -322,7 +321,8 @@ export class AgentLoop {
     const root = worker.hasWorkspace ? request.cwd : null;
     const controller = new AbortController();
     const executionController = new AbortController();
-    const executionSignal = AbortSignal.any([this.shutdown.signal, request.signal, executionController.signal, AbortSignal.timeout(20 * 60_000)]);
+    // Worker 的超时统一由编排器的硬超时与空闲看门狗（经 request.signal）控制，这里不再另设固定上限。
+    const executionSignal = AbortSignal.any([this.shutdown.signal, request.signal, executionController.signal]);
     const turn: Turn = {
       session, turnId, controller, executionController, executionSignal, worker: { ...worker, callbacks },
       inFlightTools: new Set(), subagents: new Set(), subagentController: new AbortController(), projectActions: new Set(),
@@ -351,6 +351,7 @@ export class AgentLoop {
         system: [this.systemPrompt(session, this.store.workspace(session.workspaceId).rootPath, skills, enabled, [], request.depth), request.systemAppend]
           .filter(Boolean).join('\n\n'),
         prompt: request.input.content,
+        onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
       });
       for await (const part of result.fullStream) {
         if (part.type === 'error') throw part.error;
@@ -421,7 +422,6 @@ export class AgentLoop {
 
   forget(sessionId: string) {
     this.gate.forget(sessionId);
-    this.contextMemories.delete(sessionId);
   }
 
   async close() {
@@ -753,11 +753,8 @@ export class AgentLoop {
 
   private systemPrompt(session: Session, root: string | null, skills: ReturnType<Store['extensions']>['skills'],
     enabledPlugins: Set<string>, skillIds: string[], depth = 0) {
-    let memories = this.contextMemories.get(session.id);
-    if (memories === undefined) {
-      memories = this.store.memories(session.workspaceId).map(memory => memory.title + '\n' + memory.content).join('\n\n').slice(0, 48_000);
-      this.contextMemories.set(session.id, memories);
-    }
+    const memories = this.store.memories(session.workspaceId)
+      .map(memory => memory.title + '\n' + memory.content).join('\n\n').slice(0, 48_000);
     const selected = new Set(skillIds);
     const skillText = skills.filter(skill => skill.enabled && (!skill.pluginId || enabledPlugins.has(skill.pluginId)) &&
       (skill.source !== 'project' || (root && skill.installPath && within(root, skill.installPath))))
@@ -804,7 +801,7 @@ export class AgentLoop {
       name: string, description: string, inputSchema: FlexibleSchema<I>,
       run: (input: I) => O | Promise<O>,
       assess: (input: I) => ToolAssessment,
-      redact?: (input: I) => I,
+      redact?: (input: I) => object,
       mcpServerId?: string,
     ) => tool({
       description, inputSchema,
@@ -905,8 +902,10 @@ export class AgentLoop {
       search_text: define('search_text', '按字面量在代码正文中搜索文本（自动跳过二进制与 target/node_modules 等生成目录）',
         fsInputs.search_text, input => files.searchText(input, signal), fileRisk('L1')),
       read_file: define('read_file', '读取 UTF-8 文本，可指定起止行（从 1 开始）', fsInputs.read_file, input => files.read(input), fileRisk('L1')),
-      patch_file: define('patch_file', '将单文件 Unified Diff 应用到目标文件并保存快照', fsInputs.patch_file, input => files.patch(input), fileRisk('L2')),
-      write_file: define('write_file', '写入完整 UTF-8 文件并保存快照，上级目录须存在', fsInputs.write_file, input => files.write(input), fileRisk('L2', true)),
+      patch_file: define('patch_file', '将单文件 Unified Diff 应用到目标文件并保存快照', fsInputs.patch_file,
+        input => files.patch(input), fileRisk('L2'), ({ path }) => ({ path })),
+      write_file: define('write_file', '写入完整 UTF-8 文件并保存快照，上级目录须存在', fsInputs.write_file,
+        input => files.write(input), fileRisk('L2', true), ({ path }) => ({ path })),
       run_shell: define('run_shell', '在项目目录或个人空间的用户主目录执行 PowerShell 或 Unix Shell 命令，按 L1／L2／L3 分级', shellInput,
         input => runShell(input, shellRoot, this.snapshots.home, files, signal, worktreeRoot, worker?.repoRoot),
         input => {

@@ -1,23 +1,31 @@
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
 import { AgentLoop } from '../src/runtime/agent-loop.ts';
 import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
+import { summarizeToolAction } from '../src/runtime/orchestrator.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 
-function setup(t, model, mcp, apiType = 'openai-compatible') {
+function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = false) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-tool-errors-')));
-  const store = new Store(home);
-  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '工具错误测试', permissionMode: 'standard' });
+  const data = codingWorkspace ? join(home, 'data') : home;
+  const store = new Store(data);
+  const root = join(home, 'workspace');
+  let workspaceId = PERSONAL_WORKSPACE_ID;
+  if (codingWorkspace) {
+    mkdirSync(root);
+    workspaceId = store.createWorkspace({ name: '回归测试', kind: 'coding', rootPath: root }).id;
+  }
+  const session = store.createSession({ workspaceId, title: '工具错误测试', permissionMode: codingWorkspace ? 'workspace' : 'standard' });
   const events = [];
   const emitter = new EventEmitter();
-  const agent = new AgentLoop(store, new Snapshots(store, home), {
+  const agent = new AgentLoop(store, new Snapshots(store, data), {
     select: () => ({ id: model.modelId, provider: { apiType } }),
     contextWindow: () => 128_000,
     maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
@@ -38,7 +46,7 @@ function setup(t, model, mcp, apiType = 'openai-compatible') {
     store.close();
     rmSync(home, { recursive: true, force: true });
   });
-  return { agent, store, session, events, emitter };
+  return { agent, store, session, events, emitter, root };
 }
 
 function toolCall(toolCallId, toolName, input = {}) {
@@ -50,6 +58,79 @@ function finish(unified) {
     type: 'finish', finishReason: { unified },
     usage: { inputTokens: { total: 10 }, outputTokens: { total: 5 } },
   };
+}
+
+function textResponse() {
+  return { stream: simulateReadableStream({ chunks: [
+    { type: 'text-start', id: 'answer' }, { type: 'text-delta', id: 'answer', delta: '已完成' },
+    { type: 'text-end', id: 'answer' }, finish('stop'),
+  ] }) };
+}
+
+async function runWorkspaceTurn({ agent, store, session, root, events }, worker, turnId) {
+  const input = { content: '执行回归测试' };
+  if (worker) {
+    await agent.runWorker({ sessionId: session.id, turnId, cwd: root, input, signal: AbortSignal.timeout(5000),
+      depth: 1, worker: { mode: 'workspace_write', hasWorkspace: true } }, {
+      emit: (type, data) => events.push({ type, data }),
+      bind: () => {},
+      approve: () => assert.fail('工作区内的操作无需审批'),
+    });
+  } else {
+    agent.start(session.id, input, { turnId });
+    await agent.waitForTurn(session.id);
+    assert.equal(store.events(session.id).filter(event => event.payload.turnId === turnId).at(-1)?.type, 'turn_completed');
+  }
+}
+
+for (const [mode, worker] of [['内置主轮次', false], ['内置 Worker', true]]) {
+  test(`${mode}读取同一会话中新增和删除的项目记忆`, { timeout: 10_000 }, async t => {
+    const model = new MockLanguageModelV3({ doStream: [textResponse(), textResponse()] });
+    const fixture = setup(t, model, undefined, undefined, true);
+    const { store, session } = fixture;
+    const { workspaceId } = session;
+    const previous = store.createMemory({ scope: 'project', workspaceId, title: '旧约定', content: 'obsolete-memory-marker' });
+    store.createMemory({ scope: 'user', title: '个人约定', content: 'user-memory-marker' });
+
+    await runWorkspaceTurn(fixture, worker, 'before-memory-change');
+    store.deleteMemory(previous.id);
+    store.createMemory({ scope: 'project', workspaceId, title: '新约定', content: 'current-memory-marker' });
+    await runWorkspaceTurn(fixture, worker, 'after-memory-change');
+
+    const [before, after] = model.doStreamCalls.map(({ prompt }) => prompt.find(({ role }) => role === 'system').content);
+    assert.match(before, /旧约定\nobsolete-memory-marker/u);
+    assert.match(after, /新约定\ncurrent-memory-marker/u);
+    assert.doesNotMatch(after, /obsolete-memory-marker/u);
+    assert.match(after, /个人约定\nuser-memory-marker/u);
+  });
+
+  test(`${mode}写入和补丁完整执行，工具事件仅保留文件路径`, { timeout: 10_000 }, async t => {
+    const path = 'notes.txt';
+    const content = 'full-write-body\nsecond line\n';
+    const patch = '--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,2 @@\n-full-write-body\n+full-patch-body\n second line\n';
+    const model = new MockLanguageModelV3({ doStream: [
+      { stream: simulateReadableStream({ chunks: [toolCall('write', 'write_file', { path, content }), finish('tool-calls')] }) },
+      { stream: simulateReadableStream({ chunks: [toolCall('patch', 'patch_file', { path, patch }), finish('tool-calls')] }) },
+      textResponse(),
+    ] });
+    const fixture = setup(t, model, undefined, undefined, true);
+    const { events, root, session, store } = fixture;
+    await runWorkspaceTurn(fixture, worker, 'file-edit-turn');
+
+    assert.equal(readFileSync(join(root, path), 'utf8'), 'full-patch-body\nsecond line\n');
+    assert.deepEqual(events.filter(({ type }) => type === 'tool_result').map(({ data }) => [data.callId, data.ok]),
+      [['write', true], ['patch', true]]);
+    const calls = events.filter(({ type }) => type === 'tool_call').map(({ data }) => data);
+    const storedCalls = store.events(session.id).filter(({ type }) => type === 'tool_call').map(({ payload }) => payload);
+    assert.deepEqual(storedCalls, worker ? [] : calls);
+    assert.deepEqual(calls.map(({ toolName, args }) => [toolName, args]), [['write_file', { path }], ['patch_file', { path }]]);
+    assert.deepEqual(calls.map(({ toolName, args }) => summarizeToolAction(toolName, args)), ['修改 notes.txt', '修改 notes.txt']);
+
+    const modelCalls = model.doStreamCalls.at(-1).prompt.filter(({ role }) => role === 'assistant')
+      .flatMap(({ content }) => content.filter(({ type }) => type === 'tool-call'));
+    assert.deepEqual(modelCalls.map(({ toolName, input }) => [toolName, input]),
+      [['write_file', { path, content }], ['patch_file', { path, patch }]]);
+  });
 }
 
 test('无效 MCP 参数和未知工具得到脱敏轨迹，模型收到错误并在下一步自纠', { timeout: 10_000 }, async t => {

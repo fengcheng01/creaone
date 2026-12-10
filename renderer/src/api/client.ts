@@ -1025,6 +1025,7 @@ class CreaOneApiClient {
     let source: EventSource | null = null;
     let reconnectTimer: number | null = null;
     let attempt = 0;
+    let lastEventId = "";
 
     const parseJson = <P,>(raw: string): P | null => {
       try {
@@ -1035,22 +1036,32 @@ class CreaOneApiClient {
     };
 
     const connect = () => {
+      reconnectTimer = null;
       if (closed || !this.config.baseUrl) return;
-      const tokenParam = this.config.token ? `?token=${encodeURIComponent(this.config.token)}` : "";
-      const streamUrl = `${this.config.baseUrl}/sessions/${encodeURIComponent(sessionId)}/stream${tokenParam}`;
-      const es = new EventSource(streamUrl);
+      const query = new URLSearchParams();
+      if (this.config.token) query.set("token", this.config.token);
+      if (lastEventId) query.set("after", lastEventId);
+      const streamUrl = `${this.config.baseUrl}/sessions/${encodeURIComponent(sessionId)}/stream`;
+      const es = new EventSource(query.size ? `${streamUrl}?${query}` : streamUrl);
       source = es;
 
       es.onopen = () => {
+        if (closed || source !== es) return;
         attempt = 0;
         handlers.onOpen?.();
       };
 
       const bind = <P,>(eventName: string, cb?: (payload: P) => void) => {
-        if (!cb) return;
         es.addEventListener(eventName, (ev) => {
-          const data = parseJson<P>((ev as MessageEvent).data);
-          if (data) cb(data);
+          if (closed || source !== es) return;
+          const { data: raw, lastEventId: id } = ev as MessageEvent<string>;
+          const data = parseJson<P>(raw);
+          if (!data) return;
+          if (id) {
+            if (lastEventId && Number(id) <= Number(lastEventId)) return;
+            lastEventId = id;
+          }
+          cb?.(data);
         });
       };
 
@@ -1068,7 +1079,14 @@ class CreaOneApiClient {
       bind<SseSessionTitleUpdatedPayload>("session_title_updated", handlers.onSessionTitleUpdated);
       bind<SseTurnCompletedPayload>("turn_completed", handlers.onTurnCompleted);
       bind<SseTurnErrorPayload>("turn_error", handlers.onTurnError);
-      bind<SseHeartbeatPayload>("heartbeat", handlers.onHeartbeat);
+      es.addEventListener("heartbeat", (ev) => {
+        if (closed || source !== es) return;
+        const { data: raw, lastEventId: id } = ev as MessageEvent<string>;
+        const payload = parseJson<SseHeartbeatPayload>(raw);
+        if (!payload) return;
+        if (id || payload.replayGap) lastEventId = id;
+        handlers.onHeartbeat?.(payload);
+      });
       bind<SseTurnMetricsPayload>("turn_metrics", handlers.onTurnMetrics);
       bind<SseSessionCompactedPayload>("session_compacted", handlers.onSessionCompacted);
       bind<SseArtifactPreviewPayload>("artifact_preview", handlers.onArtifactPreview);
@@ -1086,8 +1104,9 @@ class CreaOneApiClient {
       bind<SseWorkflowUpdatedPayload>("workflow_updated", handlers.onWorkflowUpdated);
 
       es.onerror = () => {
+        if (closed || source !== es) return;
         es.close();
-        if (closed) return;
+        source = null;
         attempt += 1;
         handlers.onReconnect?.(attempt);
         const delayMs = Math.min(1000 * Math.pow(1.6, attempt - 1), 10000);

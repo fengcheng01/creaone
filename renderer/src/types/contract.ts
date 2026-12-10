@@ -815,6 +815,7 @@ export interface SseTurnErrorPayload {
 
 export interface SseHeartbeatPayload {
   ts: number;
+  replayGap?: boolean;
 }
 
 export interface SseTurnMetricsPayload {

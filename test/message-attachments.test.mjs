@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -7,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
+import { listenLoopback } from '../src/platform/loopback.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { schemas } from '../src/shared/contract.ts';
 import { startFakeModel } from './fixtures/fake-model.mjs';
@@ -109,8 +109,7 @@ test('内置引擎支持纯图片多模态发送、文本附件与不支持图�
     res.write('data: ' + JSON.stringify({ id: '1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: '纯文本降级完成' }, finish_reason: 'stop' }] }) + '\n\n');
     res.end('data: [DONE]\n\n');
   });
-  textOnlyServer.listen(0, '127.0.0.1');
-  await once(textOnlyServer, 'listening');
+  await listenLoopback(textOnlyServer);
   t.after(async () => { textOnlyServer.close(); textOnlyServer.closeAllConnections(); });
   const textModelProvider = await api('/models', 'POST', {
     name: '纯文本测试', apiType: 'openai-compatible',

@@ -512,25 +512,18 @@ export class OrchestratorEngine {
     const confirm = tool.guardrail === 'force_confirm' || assessment?.guardrail === 'force_confirm';
     if (mode === 'read_only' && (riskLevel !== 'L1' || tool.writePaths?.length || confirm)) return false;
     const permissionMode = this.store.session(sessionId).permissionMode;
-    // 完整访问(full)模式下，Worker 在当前工作区/工作树内的写/删/改命令一律放行（这是用户显式授权的模式）；
-    // 隔离工作树内即便是“看似工作区外”的路径也只影响副本，故直接放行；仅硬性危险项(hard_deny，如提权/系统/凭据/删根)与只读 worker 继续拦截。
-    if (permissionMode === 'full' && mode !== 'read_only' && (worktreeRoot ? true : !outside)) return true;
-    // 窄规则：隔离工作树内的“纯文件写入”PowerShell 命令（Set-Content/Out-File 等）属低风险（只改副本），自动放行，避免逐次审批；
-    // 含删除/进程/系统配置/git 等危险动词仍走审批；硬性护栏（hard_deny）已在上面直接拒绝。
-    const safeFileWriteCmdlet = shell
-      && /(?:Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Tee-Object)\b/iu.test(tool.commandOrPath)
-      && !/(?:Remove-Item|Rename-Item|Move-Item|Invoke-Expression|Invoke-WebRequest|Start-Process|Stop-Process|Set-ItemProperty|New-ItemProperty|reg(?:\.exe)?\s|sc(?:\.exe)?\s|net(?:\.exe)?\s|git\s|schtasks|bcdedit|takeown|icacls)/iu.test(tool.commandOrPath);
-    // 工作树内的“纯只读复合命令”（如 git status && git log、ls && echo）在“完整访问”模式下自动放行；含写/删/改或未知命令仍逐次审批。
-    const readOnlySegment = /^(?:git\s+(?:status|log|diff|show|branch|rev-parse|ls-files|blame|config\s+--get)|ls|dir|cat|head|tail|grep|rg|find|echo|pwd|wc|stat|file|type|where|cd)\b/iu;
-    // 剔除无害重定向（stderr 丢弃 / 合并），它们不算写文件。
-    const stripBenignRedirect = (value: string) => value
-      .replace(/[12]?>\s*(?:\/dev\/null|\$null|nul)\b/giu, '')
-      .replace(/2>&1/gu, '');
-    const segments = tool.commandOrPath.split(/&&|\|\||[;|]/u).map(part => stripBenignRedirect(part).trim()).filter(Boolean);
-    const readOnlyCompound = shell && permissionMode === 'full' && segments.length > 1
-      && segments.every(segment => readOnlySegment.test(segment))
-      && !/(?:>>?|\brm\b|\bdel\b|\bmv\b|\bcp\b|mkdir|touch|Set-Content|Out-File|Add-Content|Remove-Item|New-Item)/iu.test(stripBenignRedirect(tool.commandOrPath));
-    if (worktreeRoot && !outside && mode !== 'read_only' && confirm && (safeFileWriteCmdlet || readOnlyCompound)) return true;
+    if (permissionMode === 'full' && mode !== 'read_only' && !confirm && !outside) return true;
+    // 只有评估器因复合语句本身要求确认、且适配器未要求确认时，才检查工作树内的放行例外。
+    const fileWriteCmdlet = /^(?:Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Tee-Object)(?:\s|$)/iu;
+    if (worktreeRoot && !outside && mode !== 'read_only' && assessment?.compoundOnly && tool.guardrail !== 'force_confirm') {
+      if (permissionMode === 'full') return true;
+      const command = tool.commandOrPath;
+      // 标准模式仅豁免简单的文件写入序列，复杂参数交由正常审批。
+      const statements = command.split(/\r?\n|;/u).map(part => part.trim()).filter(Boolean);
+      if (statements.length > 1 && statements.every(part => fileWriteCmdlet.test(part)) &&
+        !/[(){}&<>`$|*?\[\]]/u.test(command) &&
+        !/\b(?:SymbolicLink|Junction|HardLink)\b/iu.test(command)) return true;
+    }
     if (worktreeRoot && !outside && !confirm && (riskLevel !== 'L3' || permissionMode === 'full')) return true;
     return this.options.gate.wait({ ...tool, sessionId, turnId, taskId: work.task.id, workspaceId: work.session.workspaceId,
       permissionMode, riskLevel, outsideWorkspace: outside,

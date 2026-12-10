@@ -1,10 +1,10 @@
 import { randomBytes } from 'node:crypto';
-import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { listenLoopback } from '../platform/loopback.ts';
 import { emptyBodySchema } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { dispatchTaskSchema, taskIdSchema, waitTasksSchema } from './orchestrator.ts';
@@ -67,8 +67,7 @@ export class OrchestratorMcpServer {
   }
 
   async start() {
-    this.http.listen(0, '127.0.0.1');
-    await once(this.http, 'listening');
+    await listenLoopback(this.http);
     return this;
   }
 

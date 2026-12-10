@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { setTimeout } from 'node:timers/promises';
+import { listenLoopback } from '../../src/platform/loopback.ts';
 
 export const fakeMagpieModels = [
   { id: 'group/test', magpie_label: '测试路由 Routing Group', owned_by: 'magpie', context_window: 524288 },
@@ -123,8 +124,7 @@ export async function startFakeModel({ summarize = () => fakeSummary, respond } 
     write(null, null, usage);
     res.end('data: [DONE]\n\n');
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenLoopback(server);
   return {
     baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
     contexts,

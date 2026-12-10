@@ -52,6 +52,8 @@ type Assessment = {
   guardrail: 'none' | 'hard_deny' | 'force_confirm';
   guardrailReason?: string;
   outsideWorkspace: boolean;
+  /** 工作树内仅因“复合命令”被标记须确认，各段自身均无强制确认项；审批方可在完整访问模式下据此放行。 */
+  compoundOnly?: boolean;
 };
 
 export const shellInput = z.object({
@@ -656,7 +658,7 @@ export function assessShellCommand(command: string, root: string, protectedHome:
       if (/^(?:node|tsx|ts-node)$/u.test(candidateName) && candidateArgs.some(arg => nodeExecutionOption.test(arg))) {
         force ??= '通过 Node.js 执行内联代码或加载自定义模块须逐次确认';
       }
-      if (worktreeRoot && /^(?:python|python3)$/u.test(candidateName) && /^-c/u.test(candidateArgs[0] ?? '')) {
+      if (/^(?:python|python3)$/u.test(candidateName) && /^-c/u.test(candidateArgs[0] ?? '')) {
         force ??= '通过 Python 执行内联代码须逐次确认';
       }
       if (/^(?:eval|iex|invoke-expression)$/u.test(candidateName)) {
@@ -751,12 +753,14 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     if (assessment.guardrail === 'force_confirm') force ??= assessment.guardrailReason;
   }
 
+  const compoundOnly = worktreeRoot && compound && !hard && !force && !uncertainPath;
   if (worktreeRoot) {
     if (compound) force ??= '工作树内的复合终端命令须逐次确认';
     if (uncertainPath) force ??= '工作树内无法验证的终端路径须逐次确认';
   }
   if (hard) return { riskLevel: 'L3', guardrail: 'hard_deny', guardrailReason: hard, outsideWorkspace };
-  if (force) return { riskLevel: 'L3', guardrail: 'force_confirm', guardrailReason: force, outsideWorkspace };
+  if (force) return { riskLevel: 'L3', guardrail: 'force_confirm', guardrailReason: force, outsideWorkspace,
+    ...(compoundOnly ? { compoundOnly: true } : {}) };
   let riskLevel: Risk = 'L3';
   if (!compound && !outsideWorkspace && !uncertainPath) {
     if (stages.every(readOnlyCommand)) riskLevel = 'L1';

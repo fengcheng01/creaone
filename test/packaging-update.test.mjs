@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -9,6 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { createKeychain } from '../electron/keychain.ts';
+import { listenLoopback } from '../src/platform/loopback.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 
 const read = path => readFileSync(new URL('../' + path, import.meta.url));
@@ -33,8 +33,7 @@ test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更�
     res.end(JSON.stringify({ version, publishedAt: '2026-12-02T12:00:00Z', notes: '修复记录',
       downloads: req.url === '/arch' ? { ...downloads, [arch]: archAsset } : downloads }));
   });
-  manifest.listen(0, '127.0.0.1');
-  await once(manifest, 'listening');
+  await listenLoopback(manifest);
   const base = 'http://127.0.0.1:' + manifest.address().port;
   const previous = process.env.CREAONE_UPDATE_FEED_URL;
   delete process.env.CREAONE_UPDATE_FEED_URL;

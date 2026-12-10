@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createKeychain } from '../electron/keychain.ts';
+import { listenLoopback } from '../src/platform/loopback.ts';
 import { Store } from '../src/storage/db.ts';
 import { McpManager, redactMcpInput } from '../src/tools/mcp-manager.ts';
 import { fakeMcp } from './fixtures/fake-mcp.mjs';
@@ -86,8 +87,7 @@ test('MCP 配置工具被取消时终止在途连接测试', { timeout: 7000 }, 
     store.close();
     rmSync(home, { recursive: true, force: true });
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenLoopback(server);
   const controller = new AbortController();
   const pending = manager.upsertAndMaybeTest({
     name: '取消连接测试', transport: 'streamable-http', url: `http://127.0.0.1:${server.address().port}/mcp`,
@@ -157,8 +157,7 @@ for (const type of ['streamable-http', 'sse']) {
       store.close();
       rmSync(home, { recursive: true, force: true });
     });
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
+    await listenLoopback(server);
     const saved = store.saveMcpServer({ name: '本机连接', transport: type, url: `http://127.0.0.1:${server.address().port}${endpoint}`,
       riskLevel: 'L2', headers: { Authorization: secret } }, host);
     const tested = await manager.connectAndListTools(saved);
