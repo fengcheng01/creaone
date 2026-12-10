@@ -26,13 +26,23 @@ export interface HarnessTurnRequest {
   depth?: number;
   mcpServers?: Record<string, { type: 'http'; url: string; headers?: Record<string, string> }>;
   enableMcp?: () => HarnessTurnRequest['mcpServers'];
-  worker?: { taskId?: string; mode: AgentTaskMode; worktreeRoot?: string; repoRoot?: string; hasWorkspace: boolean };
+  worker?: {
+    taskId?: string;
+    mode: AgentTaskMode;
+    worktreeRoot?: string;
+    repoRoot?: string;
+    hasWorkspace: boolean;
+    /** 后台 Worker 的审批等待上限，0 表示一直等到用户处理。 */
+    approvalTimeoutMs?: number;
+  };
 }
 
 export interface HarnessTurnCallbacks {
   emit<K extends TurnSignal>(type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>): void;
   bind(externalSessionId: string): void;
   resumeFallback?(): void;
+  /** Worker 的审批等待结束时通知编排器，看门狗据此从零重新计时。 */
+  approvalSettled?(): void;
   approve(input: HarnessToolApproval, signal?: AbortSignal): Promise<boolean> | boolean;
 }
 

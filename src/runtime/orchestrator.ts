@@ -80,6 +80,8 @@ interface Options {
   workerTimeoutMs?: number;
   workerIdleTimeoutMs?: number;
   workerAbortGraceMs?: number;
+  /** 后台 Worker 的审批等待上限，0 表示挂起到用户处理或运行被中止。 */
+  workerApprovalTimeoutMs?: number;
   isMasterActive(context: OrchestratorContext): boolean;
   onTaskRunning?(task: AgentTaskRecord): void;
   onTaskTrace?(task: AgentTaskRecord, trace: WorkflowTraceEntry, output?: string): void;
@@ -334,6 +336,7 @@ export class OrchestratorEngine {
     const workerTimeoutMs = this.options.workerTimeoutMs ?? 45 * 60_000;
     const workerIdleTimeoutMs = this.options.workerIdleTimeoutMs ?? 10 * 60_000;
     const workerAbortGraceMs = this.options.workerAbortGraceMs ?? 8_000;
+    const workerApprovalTimeoutMs = this.options.workerApprovalTimeoutMs ?? 0;
     let timeoutReason: string | undefined;
     let pendingApprovals = 0;
     let idleTimer: NodeJS.Timeout | undefined;
@@ -349,12 +352,29 @@ export class OrchestratorEngine {
       timeoutReason = reason;
       work.controller.abort(new ApiError(50001, reason));
     };
+    // 等待人工审批期间挂起：空闲看门狗与总时限都不计时，审批结束后从零重新计时。
+    const awaitingApproval = () => pendingApprovals > 0 || Boolean(this.options.gate?.hasPendingTask?.(id));
     const touchActivity = () => {
       clearTimeout(idleTimer);
       idleTimer = undefined;
-      if (pendingApprovals > 0 || signal.aborted || workerIdleTimeoutMs <= 0) return;
-      idleTimer = setTimeout(() => triggerTimeout('Worker 长时间无输出或工具进展，已自动中止以防卡死'), workerIdleTimeoutMs);
+      if (timeoutReason || signal.aborted || workerIdleTimeoutMs <= 0) return;
+      idleTimer = setTimeout(() => {
+        idleTimer = undefined;
+        if (!awaitingApproval()) triggerTimeout('Worker 长时间无输出或工具进展，已自动中止以防卡死');
+      }, workerIdleTimeoutMs);
       idleTimer.unref();
+    };
+    const restartWatchdogs = () => {
+      clearTimeout(hardTimer);
+      hardTimer = undefined;
+      if (!timeoutReason && !signal.aborted && workerTimeoutMs > 0) {
+        hardTimer = setTimeout(() => {
+          hardTimer = undefined;
+          if (!awaitingApproval()) triggerTimeout('Worker 执行超时，已自动中止');
+        }, workerTimeoutMs);
+        hardTimer.unref();
+      }
+      touchActivity();
     };
     try {
       const preset = workerHarness.startsWith('acp-') ? this.store.customAcpHarnesses()[workerHarness]?.presetId : undefined;
@@ -385,14 +405,22 @@ export class OrchestratorEngine {
           }
           pendingApprovals++;
           clearTimeout(idleTimer);
-          idleTimer = undefined;
+          clearTimeout(hardTimer);
+          idleTimer = hardTimer = undefined;
+          let queued = false;
           try {
-            return await this.approve(work, cwd, tool, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal);
+            const decision = this.approve(work, cwd, tool, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal);
+            // 只有真正挂起的审批才重置看门狗并提示用户，自动放行不延长 Worker 的总时限。
+            queued = Boolean(this.options.gate?.hasPendingTask?.(id));
+            if (queued) report('等待人工审批，处理后继续', '等待人工审批');
+            return await decision;
           } finally {
             pendingApprovals = Math.max(0, pendingApprovals - 1);
-            touchActivity();
+            if (queued) restartWatchdogs();
+            else touchActivity();
           }
         },
+        approvalSettled: restartWatchdogs,
         emit: (type, data) => {
           if (signal.aborted) return;
           touchActivity();
@@ -422,15 +450,11 @@ export class OrchestratorEngine {
           }
         },
       };
-      if (workerTimeoutMs > 0) {
-        hardTimer = setTimeout(() => triggerTimeout('Worker 执行超时，已自动中止'), workerTimeoutMs);
-        hardTimer.unref();
-      }
-      touchActivity();
+      restartWatchdogs();
       const adapterRun = Promise.resolve().then(() => work.adapter.run({
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
         worker: { taskId: id, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
-          hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath) },
+          hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath), approvalTimeoutMs: workerApprovalTimeoutMs },
         modelId: modelId || undefined, executablePath: work.executablePath,
         reasoning: work.reasoning,
         systemAppend: ['你是独立 Worker，角色为「' + role + '」。仅执行本任务，完成后汇报结果。' +
@@ -533,7 +557,7 @@ export class OrchestratorEngine {
       permissionMode, riskLevel, outsideWorkspace: outside,
       ...(confirm || (worktreeRoot && outside) ? {
         guardrail: 'force_confirm', guardrailReason: assessment?.guardrailReason ?? tool.guardrailReason, allowSession: false,
-      } : {}) }, signal, { rejectOnTimeout: true });
+      } : {}) }, signal, { rejectOnTimeout: true, timeoutMs: this.options.workerApprovalTimeoutMs ?? 0 });
   }
 
   async waitTasks(ctx: OrchestratorContext, raw: WaitInput) {

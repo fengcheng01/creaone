@@ -4,8 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameS
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
+import { AgentLoop } from '../src/runtime/agent-loop.ts';
+import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { PermissionGate } from '../src/runtime/permission-gate.ts';
 import { startRuntime } from '../src/runtime/server.ts';
@@ -13,7 +16,18 @@ import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 import { detectGitRepo } from '../src/storage/git-checkpoints.ts';
 import { GitWorktrees } from '../src/storage/git-worktrees.ts';
+import { Snapshots } from '../src/storage/snapshots.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
+
+const usage = { inputTokens: { total: 10 }, outputTokens: { total: 5 } };
+const toolCallResponse = (toolCallId, content) => ({ stream: simulateReadableStream({ chunks: [
+  { type: 'tool-call', toolCallId, toolName: 'write_file', input: JSON.stringify({ path: 'note.txt', content }) },
+  { type: 'finish', finishReason: { unified: 'tool-calls' }, usage },
+] }) });
+const textResponse = id => ({ stream: simulateReadableStream({ chunks: [
+  { type: 'text-start', id }, { type: 'text-delta', id, delta: '已完成' }, { type: 'text-end', id },
+  { type: 'finish', finishReason: { unified: 'stop' }, usage },
+] }) });
 
 test('同一会话最多并行四个 Worker，级联中止覆盖运行中和排队任务', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-task-queue-'));
@@ -463,6 +477,107 @@ test('等待人工审批期间暂停空闲看门狗，审批放行后任务正�
   const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
   assert.equal(done.status, 'completed', done.errorMessage);
   assert.equal(done.summary, '审批后完成');
+});
+
+test('后台 Worker 的审批挂起到用户处理，等待期间不计入空闲与总时限', { timeout: 10_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-approval-suspend-')));
+  const store = new Store(home);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const approvals = [];
+  // 闸门默认超时远短于等待时长：Worker 审批须按任务改为不限时，否则会被判为审批超时。
+  const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); }, 50);
+  const workerRequests = [];
+  const engine = new OrchestratorEngine({
+    store, home, gate, publish: () => {}, isMasterActive: () => true,
+    workerIdleTimeoutMs: 150, workerTimeoutMs: 300,
+    registry: { get: () => ({ async run(request, callbacks) {
+      workerRequests.push(request.worker);
+      const ok = await callbacks.approve({ callId: 'c1', toolName: 'apply_patch', commandOrPath: 'a.txt', writePaths: ['a.txt'], riskLevel: 'L2' });
+      assert.equal(ok, true);
+      callbacks.emit('text_delta', { delta: '审批后完成' });
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '编辑', taskPrompt: '挂起测试', mode: 'workspace_write' });
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(approvals.length, 1);
+  assert.equal(gate.hasPendingTask(task.id), true);
+  assert.equal(store.agentTask(task.id).status, 'running');
+  assert.equal(workerRequests[0].approvalTimeoutMs, 0);
+  gate.resolve(approvals[0].approvalId, 'allow_once');
+  const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(done.summary, '审批后完成');
+});
+
+test('内置 Worker 的审批直接经过闸门时同样挂起，审批结束后看门狗从零重新计时', { timeout: 10_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-native-approval-suspend-')));
+  const store = new Store(home);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const approvals = [];
+  const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); });
+  const engine = new OrchestratorEngine({
+    store, home, gate, publish: () => {}, isMasterActive: () => true,
+    workerIdleTimeoutMs: 120, workerTimeoutMs: 240,
+    registry: { get: () => ({ async run(request, callbacks) {
+      // 模拟内置 Worker：工具审批直接走闸门并通知编排器，不经过 approve 回调。
+      assert.equal(await gate.wait({ sessionId: request.sessionId, turnId: request.turnId, taskId: request.worker.taskId,
+        workspaceId: PERSONAL_WORKSPACE_ID, callId: 'c1', toolName: 'run_shell', commandOrPath: 'npm test', riskLevel: 'L3' },
+      request.signal, { rejectOnTimeout: true, timeoutMs: request.worker.approvalTimeoutMs }), true);
+      callbacks.approvalSettled();
+      // 放行后再无任何输出：重新武装的空闲看门狗应中止该 Worker。
+      await new Promise(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }));
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '实现', taskPrompt: '内置挂起', mode: 'workspace_write' });
+  for (let round = 0; round < 100 && !approvals.length; round++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(approvals.length, 1);
+  // 等待时长超过空闲与总时限，审批挂起期间不应被中止。
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.equal(store.agentTask(task.id).status, 'running');
+  gate.resolve(approvals[0].approvalId, 'allow_once');
+  const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
+  assert.equal(done.status, 'failed');
+  assert.match(done.errorMessage, /长时间无输出/);
+});
+
+test('内置 Worker 的工具审批沿用任务下发的挂起策略，普通轮次保持默认审批超时', { timeout: 10_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worker-gate-policy-')));
+  const data = join(home, 'data');
+  const store = new Store(data);
+  t.after(async () => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id });
+  const waits = [];
+  let settled = 0;
+  const agent = new AgentLoop(store, new Snapshots(store, data), {
+    select: () => ({ id: 'policy-model', provider: { apiType: 'openai-compatible' } }),
+    contextWindow: () => 128_000,
+    maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
+    connect: () => new MockLanguageModelV3({ doStream: [toolCallResponse('w1', '一'), textResponse('a'), toolCallResponse('w2', '二'), textResponse('b')] }),
+  }, () => {}, undefined, undefined, undefined, {
+    async wait(_request, _signal, options) { waits.push(options); return true; },
+    hasPendingTask(taskId) { return taskId === 'task-1'; },
+    forget() {},
+  });
+  t.after(() => agent.close());
+  await agent.runWorker({ sessionId: session.id, turnId: 'worker-turn', cwd: root, input: { content: '写入文件' },
+    signal: AbortSignal.timeout(5000), depth: 1,
+    worker: { taskId: 'task-1', mode: 'workspace_write', hasWorkspace: true, approvalTimeoutMs: 0 } },
+  { emit: () => {}, bind: () => {}, approvalSettled: () => { settled++; },
+    approve: () => assert.fail('内置 Worker 的工具审批直接走闸门') });
+  agent.start(session.id, { content: '再次写入' }, { turnId: 'main-turn' });
+  await agent.waitForTurn(session.id);
+  assert.deepEqual(waits, [{ rejectOnTimeout: true, timeoutMs: 0 }, { rejectOnTimeout: true }]);
+  // 挂起过的 Worker 审批结束后通知编排器；未挂起的普通轮次不通知。
+  assert.equal(settled, 1);
 });
 
 test('Worker 中止后若底层 Adapter 死锁不退出，超过 workerAbortGraceMs 后自动强退并释放任务', { timeout: 10_000 }, async t => {

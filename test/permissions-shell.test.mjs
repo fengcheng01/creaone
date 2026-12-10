@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
-import { PermissionGate } from '../src/runtime/permission-gate.ts';
+import { PermissionGate, interactiveApprovalTimeoutMs } from '../src/runtime/permission-gate.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
@@ -120,6 +120,38 @@ test('审批超时、主动拒绝和中止分别发布终态，每项仅结算�
   assert.deepEqual(events.filter(event => event.type === 'approval_resolved').map(event => [event.decision, event.reason]),
     [['reject', 'timeout'], ['reject', 'user_rejected'], ['reject', 'cancelled']]);
   assert.deepEqual(gate.listPending('s'), []);
+});
+
+test('审批超时为 0 时一直等到用户处理，并按任务暴露等待状态', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const gate = new PermissionGate(() => {}, 0);
+  const request = { sessionId: 's', turnId: 't', taskId: 'task-1', workspaceId: 'w', callId: 'c',
+    toolName: 'run_shell', commandOrPath: '测试', riskLevel: 'L3' };
+  let settled = false;
+  const waiting = gate.wait(request, new AbortController().signal, { rejectOnTimeout: true });
+  waiting.then(() => { settled = true; });
+  t.mock.timers.tick(24 * 60 * 60_000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  assert.equal(gate.hasPendingTask('task-1'), true);
+  assert.equal(gate.hasPendingTask('task-2'), false);
+  gate.resolve(gate.listPending('s')[0].approvalId, 'allow_once');
+  assert.equal(await waiting, true);
+  assert.equal(gate.hasPendingTask('task-1'), false);
+});
+
+test('普通对话的审批超时默认 120 秒，可由 CREAONE_APPROVAL_TIMEOUT_MS 覆盖', t => {
+  const previous = process.env.CREAONE_APPROVAL_TIMEOUT_MS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CREAONE_APPROVAL_TIMEOUT_MS;
+    else process.env.CREAONE_APPROVAL_TIMEOUT_MS = previous;
+  });
+  delete process.env.CREAONE_APPROVAL_TIMEOUT_MS;
+  assert.equal(interactiveApprovalTimeoutMs(), 120_000);
+  for (const [value, expected] of [['0', 0], ['45000', 45_000], ['-1', 120_000], ['abc', 120_000]]) {
+    process.env.CREAONE_APPROVAL_TIMEOUT_MS = value;
+    assert.equal(interactiveApprovalTimeoutMs(), expected);
+  }
 });
 
 test('终端识别只读管道、常规研发命令、护栏与真实路径越界', t => {

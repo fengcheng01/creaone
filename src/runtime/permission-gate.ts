@@ -13,13 +13,19 @@ export class ApprovalTimeoutError extends ApiError {
   constructor() { super(40301, '审批等待超时'); }
 }
 
+/** 普通对话的审批等待上限，可用 CREAONE_APPROVAL_TIMEOUT_MS 覆盖，0 表示一直等到用户处理。 */
+export function interactiveApprovalTimeoutMs() {
+  const configured = process.env.CREAONE_APPROVAL_TIMEOUT_MS;
+  return configured && /^\d+$/u.test(configured) ? Number(configured) : 120_000;
+}
+
 export function persistentPermissionGate(store: Store, publish: Publish, onPendingChanged?: PendingObserver) {
   return new PermissionGate((type, data) => {
     if ((type === 'approval_required' || type === 'approval_resolved') && 'sessionId' in data) {
       store.append(data.sessionId, 'system', type, data);
     }
     publish(type, data);
-  }, undefined, onPendingChanged);
+  }, interactiveApprovalTimeoutMs(), onPendingChanged);
 }
 
 interface Request {
@@ -103,7 +109,7 @@ export class PermissionGate {
   private readonly grants = new Map<string, Map<string, string>>();
   private readonly fsReadGrants = new Map<string, Set<string>>();
 
-  constructor(publish: Publish, timeoutMs = 120_000, onPendingChanged?: PendingObserver) {
+  constructor(publish: Publish, timeoutMs = interactiveApprovalTimeoutMs(), onPendingChanged?: PendingObserver) {
     this.publish = publish;
     this.timeoutMs = timeoutMs;
     this.onPendingChanged = onPendingChanged;
@@ -170,8 +176,8 @@ export class PermissionGate {
         else resolve(decision !== 'reject');
       };
       const abort = () => complete('reject', { reason: 'cancelled', error: signal.reason });
-      const timer = setTimeout(() => complete('reject', { reason: 'timeout',
-        error: rejectOnTimeout ? new ApprovalTimeoutError() : undefined }), timeoutMs);
+      const timer = timeoutMs > 0 ? setTimeout(() => complete('reject', { reason: 'timeout',
+        error: rejectOnTimeout ? new ApprovalTimeoutError() : undefined }), timeoutMs) : undefined;
       signal.addEventListener('abort', abort, { once: true });
       this.pending.set(approvalId, { request: { ...request }, record, complete });
       try {
@@ -229,6 +235,11 @@ export class PermissionGate {
 
   hasPending(sessionId: string) {
     return [...this.pending.values()].some(({ record }) => record.sessionId === sessionId);
+  }
+
+  /** 供编排器判断后台任务是否正在等待人工审批。 */
+  hasPendingTask(taskId: string) {
+    return [...this.pending.values()].some(({ request }) => request.taskId === taskId);
   }
 
   listPending(sessionId: string): PendingApprovalRecord[] {

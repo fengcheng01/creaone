@@ -842,11 +842,21 @@ export class AgentLoop {
           const worktreeTool = worktreeRoot && (Object.hasOwn(fsInputs, name) || name === 'run_shell' || name.startsWith('office_'));
           const requireApproval = worktreeTool && (guardrail === 'force_confirm' || request.outsideWorkspace);
           const autoApprove = worktreeTool && !requireApproval && (request.riskLevel !== 'L3' || permissionMode === 'full');
-          if (!autoApprove && !await this.gate.wait({ ...common, ...request, taskId: worker?.taskId,
-            guardrail: requireApproval ? 'force_confirm' : guardrail, allowSession: requireApproval ? false : request.allowSession,
-            workspaceId: session.workspaceId, permissionMode, kind: remoteMcp ? 'mcp' : undefined,
-            mcpServerId: remoteMcp ? mcpServerId : undefined }, signal, { rejectOnTimeout: true })) {
-            throw new ApiError(40301, '用户拒绝了该操作');
+          if (!autoApprove) {
+            const approval = this.gate.wait({ ...common, ...request, taskId: worker?.taskId,
+              guardrail: requireApproval ? 'force_confirm' : guardrail, allowSession: requireApproval ? false : request.allowSession,
+              workspaceId: session.workspaceId, permissionMode, kind: remoteMcp ? 'mcp' : undefined,
+              mcpServerId: remoteMcp ? mcpServerId : undefined }, signal,
+            { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
+            // 审批真正挂起时才通知编排器重新计时，自动放行不重置 Worker 的总时限。
+            const queued = Boolean(worker?.taskId && this.gate.hasPendingTask(worker.taskId));
+            let approved: boolean;
+            try {
+              approved = await approval;
+            } finally {
+              if (queued) worker?.callbacks.approvalSettled?.();
+            }
+            if (!approved) throw new ApiError(40301, '用户拒绝了该操作');
           }
           signal.throwIfAborted();
           if (currentMode() !== permissionMode) throw new ApiError(40301, '会话权限已切换，请重新发起操作');
