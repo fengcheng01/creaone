@@ -60,6 +60,7 @@ import {
   type MagpieStatusData,
   type McpServer,
   type MemoryItem,
+  type MemoryPatch,
   type ModelContextWindowItem,
   type ModelProvider,
   type OrchestrationPreflightInput,
@@ -551,6 +552,7 @@ export interface WorkbenchContextValue {
   memories: MemoryItem[];
   createMemory: (input: CreateMemoryInput) => Promise<boolean>;
   deleteMemory: (id: string) => Promise<void>;
+  updateMemory: (id: string, patch: MemoryPatch) => Promise<boolean>;
 
   // 宿主平台信息与工作浏览器状态（Wave 2）
   platformInfo: { platform: "win32" | "darwin" | "linux"; version: string } | null;
@@ -4710,6 +4712,24 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [chatEntries.length, pushToast]
   );
 
+  /** 编辑、常驻或停用记忆；停用后不再注入上下文 */
+  const updateMemory = useCallback(
+    async (id: string, patch: MemoryPatch): Promise<boolean> => {
+      try {
+        const updated = await apiClient.updateMemory(id, patch);
+        // 与运行时列表顺序保持一致：常驻优先，其余按最近更新排序。
+        setMemories((prev) => [updated, ...prev.filter((item) => item.id !== id)]
+          .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt)));
+        if (chatEntries.length > 0) setCacheDirty(true);
+        return true;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : "更新记忆失败", "error");
+        return false;
+      }
+    },
+    [chatEntries.length, pushToast]
+  );
+
   /* -------------------- Wave 2：工作浏览器控制动作 -------------------- */
 
   /** 刷新当前会话工作浏览器状态 */
@@ -5209,6 +5229,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     memories,
     createMemory,
     deleteMemory,
+    updateMemory,
 
     platformInfo,
     browserState,

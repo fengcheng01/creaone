@@ -52,6 +52,7 @@ export type McpServer = Wire.PublicMcpServer;
 export type McpToolInfo = Wire.McpToolSummary;
 export type McpTransport = Wire.McpServer["transport"];
 export type MemoryItem = Wire.Memory;
+export type MemoryPatch = Wire.MemoryPatch;
 export type ModelProvider = Wire.PublicModelProvider;
 export type ResolveApprovalInput = Wire.Input<"approval">;
 export type ReviewChecklistItem = Wire.ReviewChecklistPayload["items"][number];

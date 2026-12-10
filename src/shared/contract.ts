@@ -644,8 +644,11 @@ export const schemas = {
     .refine(input => input.enabled !== undefined || input.scene !== undefined),
   mcp,
   mcpToggle: z.object({ enabled: z.boolean() }),
-  memory: z.object({ scope: z.enum(['user', 'project']), workspaceId: id.optional(), title: label, content }),
+  memory: z.object({ scope: z.enum(['user', 'project']), workspaceId: id.optional(), title: label, content, pinned: z.boolean().optional() }),
+  memoryPatch: z.object({ title: label.optional(), content: content.optional(), enabled: z.boolean().optional(),
+    pinned: z.boolean().optional() }).strict().refine(patch => Object.keys(patch).length > 0, '至少提供一项修改'),
 };
+export type MemoryPatch = z.input<typeof schemas.memoryPatch>;
 
 export type SceneType = z.infer<typeof scene>;
 export type Scene = SceneType;
@@ -895,6 +898,10 @@ export interface Memory {
   workspaceId: string | null;
   title: string;
   content: string;
+  /** 停用后不再注入上下文，保留条目以便随时恢复。 */
+  enabled: boolean;
+  /** 常驻记忆：在各自作用域内优先注入，不受更新时间排序影响。 */
+  pinned: boolean;
   updatedAt: string;
 }
 

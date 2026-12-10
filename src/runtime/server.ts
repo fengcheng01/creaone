@@ -760,6 +760,7 @@ export async function startRuntime({
     if (resource === 'memories') {
       if (count === 1 && method === 'GET') return send(res, store.memories(url.searchParams.get('workspaceId') || undefined));
       if (count === 1 && method === 'POST') return send(res, store.createMemory(await readBody(req, schemas.memory)));
+      if (count === 2 && id && method === 'PATCH') return send(res, store.updateMemory(id, await readBody(req, schemas.memoryPatch)));
       if (count === 2 && id && method === 'DELETE') {
         store.deleteMemory(id);
         return send(res, { deleted: true });

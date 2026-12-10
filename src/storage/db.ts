@@ -10,7 +10,7 @@ import {
 } from '../shared/contract.ts';
 import type {
   AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent,
-  HostBridge, Input, McpConnection, McpServer, Memory, ModelProvider,
+  HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
   Plugin, Role, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
@@ -30,7 +30,9 @@ const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspace
   's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson, ' +
   's.active_harness AS activeHarness, s.active_model AS activeModel';
 const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id';
-const memoryColumns = 'id, scope, workspace_id AS workspaceId, title, content, updated_at AS updatedAt';
+const memoryColumns = 'id, scope, workspace_id AS workspaceId, title, content, enabled, pinned, updated_at AS updatedAt';
+type MemoryRow = Omit<Memory, 'enabled' | 'pinned'> & { enabled: number; pinned: number };
+const memoryValue = ({ enabled, pinned, ...row }: MemoryRow): Memory => ({ ...row, enabled: Boolean(enabled), pinned: Boolean(pinned) });
 const skillColumns = 'id, plugin_id AS pluginId, source, scene, name, description, install_path AS installPath, content_md AS contentMd, enabled';
 const pluginColumns = 'id, name, version, source, description, enabled, status, last_error AS lastError';
 const providerColumns = 'id, name, api_type AS apiType, base_url AS baseUrl, models_json AS modelsJson, key_cipher AS keyCipher, is_default AS isDefault, is_utility AS isUtility';
@@ -1194,8 +1196,10 @@ export class Store {
   }
 
   memories(workspaceId?: string) {
-    return this.all<Memory>('SELECT ' + memoryColumns +
-      ' FROM memories WHERE scope=\'user\' OR workspace_id=? ORDER BY updated_at DESC,rowid DESC', workspaceId ?? null);
+    // 常驻记忆排在最前，其余按最近更新排序。
+    return this.all<MemoryRow>('SELECT ' + memoryColumns +
+      ' FROM memories WHERE scope=\'user\' OR workspace_id=? ORDER BY pinned DESC,updated_at DESC,rowid DESC', workspaceId ?? null)
+      .map(memoryValue);
   }
 
   createMemory(input: Input<'memory'>) {
@@ -1203,8 +1207,23 @@ export class Store {
     if (input.scope === 'project' && !workspaceId) throw new ApiError(40001, '项目记忆需要工作空间');
     if (workspaceId) this.workspace(workspaceId);
     const id = randomUUID();
-    this.run('INSERT INTO memories VALUES (?,?,?,?,?,?)', id, input.scope, workspaceId ?? null, input.title, input.content, now());
-    return this.get<Memory>('SELECT ' + memoryColumns + ' FROM memories WHERE id=?', id);
+    this.run('INSERT INTO memories(id,scope,workspace_id,title,content,enabled,pinned,updated_at) VALUES (?,?,?,?,?,1,?,?)',
+      id, input.scope, workspaceId ?? null, input.title, input.content, Number(input.pinned ?? false), now());
+    return this.memory(id);
+  }
+
+  updateMemory(id: string, patch: MemoryPatch): Memory {
+    const current = this.memory(id);
+    const next = { ...current, ...patch };
+    this.run('UPDATE memories SET title=?,content=?,enabled=?,pinned=?,updated_at=? WHERE id=?',
+      next.title, next.content, Number(next.enabled), Number(next.pinned), now(), id);
+    return this.memory(id);
+  }
+
+  private memory(id: string): Memory {
+    const row = this.get<MemoryRow>('SELECT ' + memoryColumns + ' FROM memories WHERE id=?', id);
+    if (!row) throw new ApiError(40401, '记忆不存在');
+    return memoryValue(row);
   }
 
   deleteMemory(id: string) {

@@ -55,6 +55,7 @@ import type {
   MagpieStatusData,
   McpServer,
   MemoryItem,
+  MemoryPatch,
   MergeTaskInput,
   MergeTaskResult,
   ModelContextWindowItem,
@@ -678,6 +679,13 @@ class CreaOneApiClient {
   public deleteMemory(id: string): Promise<{ deleted: boolean }> {
     return this.request<{ deleted: boolean }>(`/memories/${encodeURIComponent(id)}`, {
       method: "DELETE"
+    });
+  }
+
+  public updateMemory(id: string, patch: MemoryPatch): Promise<MemoryItem> {
+    return this.request<MemoryItem>(`/memories/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
     });
   }
 

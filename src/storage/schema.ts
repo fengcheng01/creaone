@@ -86,7 +86,8 @@ const schema = /* sql */ `
   CREATE INDEX IF NOT EXISTS snapshots_session ON file_snapshots(session_id, turn_id);
   CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY, scope TEXT NOT NULL, workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
-    title TEXT NOT NULL, content TEXT NOT NULL, updated_at TEXT NOT NULL
+    title TEXT NOT NULL, content TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+    pinned INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS plugins (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, version TEXT NOT NULL, source TEXT NOT NULL,
@@ -160,6 +161,7 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'skills', { description: "TEXT NOT NULL DEFAULT ''", install_path: 'TEXT', scanned_at: 'TEXT' });
     addMissingColumns(db, 'workflow_runs', { graph_snapshot_json: 'TEXT', runtime_visual_json: 'TEXT' });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
+    addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });
     db.prepare("UPDATE mcp_servers SET updated_at=? WHERE updated_at=''").run(now);
     db.prepare("INSERT OR IGNORE INTO workspaces VALUES (?, '个人助手空间', 'personal', NULL, ?)").run(PERSONAL_WORKSPACE_ID, now);
     const plugin = db.prepare(

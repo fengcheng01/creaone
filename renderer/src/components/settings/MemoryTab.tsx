@@ -1,19 +1,28 @@
 /**
- * 设置中心 Tab 4：两级记忆管理面板
- * 支持个人全局记忆与当前工作空间项目记忆的查看、新增与删除
+ * 设置中心 Tab 5：两级记忆管理面板
+ * 支持个人全局记忆与当前工作空间项目记忆的查看、新增、编辑、常驻、停用与删除
  */
 
 import React, { useState } from "react";
+import type { MemoryItem } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
 
+const smallButtonStyle: React.CSSProperties = { padding: "2px 8px", fontSize: 11 };
+
 export const MemoryTab: React.FC = () => {
-  const { activeWorkspace, memories, createMemory, deleteMemory, pushToast } = useWorkbench();
+  const { activeWorkspace, memories, createMemory, updateMemory, deleteMemory, pushToast } = useWorkbench();
 
   const [memoryFormOpen, setMemoryFormOpen] = useState(false);
   const [memScope, setMemScope] = useState<"user" | "project">("user");
   const [memTitle, setMemTitle] = useState("");
   const [memContent, setMemContent] = useState("");
+  const [memPinned, setMemPinned] = useState(false);
   const [savingMem, setSavingMem] = useState(false);
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editContent, setEditContent] = useState("");
+  const [busyMemoryId, setBusyMemoryId] = useState<string | null>(null);
 
   const handleCreateMemory = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -31,15 +40,52 @@ export const MemoryTab: React.FC = () => {
         scope: memScope,
         workspaceId: memScope === "project" ? activeWorkspace?.id : undefined,
         title: memTitle.trim(),
-        content: memContent.trim()
+        content: memContent.trim(),
+        pinned: memPinned
       });
       if (ok) {
         setMemoryFormOpen(false);
         setMemTitle("");
         setMemContent("");
+        setMemPinned(false);
       }
     } finally {
       setSavingMem(false);
+    }
+  };
+
+  const startEdit = (memory: MemoryItem) => {
+    setEditingId(memory.id);
+    setEditTitle(memory.title);
+    setEditContent(memory.content);
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingId) return;
+    if (!editTitle.trim() || !editContent.trim()) {
+      pushToast("请填写记忆标题与具体内容", "error");
+      return;
+    }
+    if (await updateMemory(editingId, { title: editTitle.trim(), content: editContent.trim() })) {
+      setEditingId(null);
+      pushToast("记忆内容已更新");
+    }
+  };
+
+  /** 切换常驻或启停；停用后保留条目但不再注入上下文 */
+  const handleToggle = async (memory: MemoryItem, field: "enabled" | "pinned") => {
+    if (busyMemoryId) return;
+    setBusyMemoryId(memory.id);
+    try {
+      if (!(await updateMemory(memory.id, { [field]: !memory[field] }))) return;
+      if (field === "enabled") {
+        pushToast(memory.enabled ? "已停用该记忆，新轮次不再注入" : "已重新启用该记忆");
+      } else {
+        pushToast(memory.pinned ? "已取消常驻，按最近更新排序注入" : "已设为常驻记忆，将优先注入");
+      }
+    } finally {
+      setBusyMemoryId(null);
     }
   };
 
@@ -48,7 +94,7 @@ export const MemoryTab: React.FC = () => {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
           个人记忆跨空间自动注入；项目记忆仅在当前工作空间（
-          <code>{activeWorkspace?.name ?? "未选"}</code>）生效
+          <code>{activeWorkspace?.name ?? "未选"}</code>）生效。常驻记忆优先注入，停用的记忆保留但不再注入。
         </span>
         <button type="button" className="btn btn-accent" onClick={() => setMemoryFormOpen(true)}>
           + 新增记忆
@@ -100,6 +146,15 @@ export const MemoryTab: React.FC = () => {
                 required
               />
             </label>
+            <label className="about-checkbox-row">
+              <input
+                type="checkbox"
+                checked={memPinned}
+                onChange={(e) => setMemPinned(e.target.checked)}
+                style={{ accentColor: "var(--accent)" }}
+              />
+              <span>常驻记忆：作为核心约定优先注入，不受更新时间排序影响</span>
+            </label>
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end" }}>
             <button type="submit" className="btn btn-accent" disabled={savingMem}>
@@ -114,29 +169,108 @@ export const MemoryTab: React.FC = () => {
           暂无已保存记忆。添加个人工作偏好或项目构建约定后，Agent 将在后续新会话中自动注入。
         </div>
       ) : (
-        memories.map((mem) => (
-          <div key={mem.id} className="ext-card">
-            <div className="ext-top">
-              <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                <span className={`source-tag ${mem.scope === "user" ? "builtin" : "team"}`}>
-                  {mem.scope === "user" ? "个人记忆" : "项目记忆"}
-                </span>
-                <strong>{mem.title}</strong>
+        memories.map((mem) => {
+          const editing = editingId === mem.id;
+          const busy = busyMemoryId === mem.id;
+          return (
+            <div key={mem.id} className="ext-card" style={mem.enabled ? undefined : { opacity: 0.62 }}>
+              <div className="ext-top">
+                <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                  <span className={`source-tag ${mem.scope === "user" ? "builtin" : "team"}`}>
+                    {mem.scope === "user" ? "个人记忆" : "项目记忆"}
+                  </span>
+                  {mem.pinned && <span className="source-tag">常驻</span>}
+                  {!mem.enabled && <span className="source-tag">已停用</span>}
+                  {editing ? (
+                    <input
+                      className="form-input"
+                      style={{ maxWidth: 360 }}
+                      form="memory-edit-form"
+                      value={editTitle}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      aria-label="记忆标题"
+                      required
+                    />
+                  ) : (
+                    <strong>{mem.title}</strong>
+                  )}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {editing ? (
+                    <>
+                      <button type="submit" form="memory-edit-form" className="btn btn-accent" style={smallButtonStyle}>
+                        保存
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-subtle"
+                        style={smallButtonStyle}
+                        onClick={() => setEditingId(null)}
+                      >
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-subtle"
+                        style={smallButtonStyle}
+                        onClick={() => startEdit(mem)}
+                      >
+                        编辑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-subtle"
+                        style={smallButtonStyle}
+                        disabled={busy}
+                        onClick={() => void handleToggle(mem, "pinned")}
+                      >
+                        {mem.pinned ? "取消常驻" : "设为常驻"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-subtle"
+                        style={smallButtonStyle}
+                        disabled={busy}
+                        onClick={() => void handleToggle(mem, "enabled")}
+                      >
+                        {mem.enabled ? "停用" : "启用"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-subtle"
+                        style={smallButtonStyle}
+                        onClick={() => void deleteMemory(mem.id)}
+                      >
+                        删除
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-subtle"
-                style={{ padding: "2px 8px", fontSize: 11 }}
-                onClick={() => void deleteMemory(mem.id)}
-              >
-                删除
-              </button>
+              {editing ? (
+                <form id="memory-edit-form" className="form-grid" onSubmit={handleSaveEdit}>
+                  <label className="form-field">
+                    <span className="form-label">记忆内容</span>
+                    <textarea
+                      className="form-textarea"
+                      style={{ fontFamily: "var(--font-sans)", minHeight: 96 }}
+                      value={editContent}
+                      onChange={(e) => setEditContent(e.target.value)}
+                      required
+                    />
+                  </label>
+                </form>
+              ) : (
+                <div style={{ fontSize: 12.5, color: "var(--text-secondary)", whiteSpace: "pre-wrap" }}>
+                  {mem.content}
+                </div>
+              )}
             </div>
-            <div style={{ fontSize: 12.5, color: "var(--text-secondary)", whiteSpace: "pre-wrap" }}>
-              {mem.content}
-            </div>
-          </div>
-        ))
+          );
+        })
       )}
     </>
   );

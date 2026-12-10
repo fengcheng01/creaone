@@ -403,6 +403,9 @@ export async function verifySmoke() {
     const skill = await api('/extensions/skills', 'POST', { name: '验证', scene: 'coding', contentMd: '工作区技能标记' });
     const memory = await api('/memories', 'POST', { scope: 'project', workspaceId: workspace.id, title: '约定', content: '工作区记忆标记' });
     assert.equal((await api('/memories?workspaceId=' + workspace.id))[0].id, memory.id);
+    const pinnedMemory = await api('/memories/' + memory.id, 'PATCH', { title: '常驻约定', pinned: true });
+    assert.deepEqual(pinnedMemory, { ...memory, title: '常驻约定', pinned: true, updatedAt: pinnedMemory.updatedAt });
+    assert.equal((await api('/memories?workspaceId=' + workspace.id))[0].title, '常驻约定');
     const { turnId, accepted } = await api('/sessions/' + id + '/messages', 'POST', { content: '请验证写入', skillIds: [skill.id] });
     assert.equal(accepted, true);
     const response = await fetch(endpoint + '/sessions/' + id + '/stream?token=' + token, {
@@ -464,6 +467,9 @@ export async function verifySmoke() {
     assert.ok(events.some(event => event.type === 'assistant_message' && event.payload.content.includes('项目写入')));
     assert.ok(fake.contexts.some(body => JSON.stringify(body.messages).includes('工作区技能标记') &&
       JSON.stringify(body.messages).includes('工作区记忆标记')));
+    const stoppedMemory = await api('/memories/' + memory.id, 'PATCH', { enabled: false });
+    assert.equal(stoppedMemory.enabled, false);
+    assert.equal(stoppedMemory.pinned, true);
     writeFileSync(join(project, 'demo.txt'), '外部写入\n');
     const conflict = await raw('/snapshots/' + snapshot.id + '/revert', 'POST', {});
     assert.equal(conflict.status, 409);
