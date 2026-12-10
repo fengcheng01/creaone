@@ -445,7 +445,24 @@ export class WorkflowPipelineEngine {
       const graph = execution.run.graphSnapshot;
       const onFail = graph && workflowRoleNode(graph, 'reviewer')?.onFail;
       const startRound = execution.run.reviews.length + 1;
-      for (let round = startRound; round <= maxRounds; round++) {
+      // 先修上一轮审测遗留的问题，再进入下一轮审测（避免对同样的问题重复审测、浪费 token）。
+      let fixAborted = false;
+      const lastReview = execution.run.reviews.at(-1);
+      const pendingIssues = lastReview && !lastReview.passed ? lastReview.issues.filter(unresolved) : [];
+      if (pendingIssues.length && profile.haltOnContractConflict && pendingIssues.some(issue => issue.owner === 'contract')) {
+        outcome = { status: 'halted', haltReason: 'contract_conflict' };
+        fixAborted = true;
+      } else if (pendingIssues.length) {
+        const fixRoles = implementationRoles[mode].filter(role => pendingIssues.some(issue => issue.owner === role || issue.owner === 'contract'));
+        if (fixRoles.length) {
+          const rr = execution.run;
+          this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
+            activeEdgeIds: edgeIds(rr, 'loop', [roleNodeId(rr, 'reviewer')], fixRoles.map(role => roleNodeId(rr, role))) });
+          const fixOutcome = await this.implement(execution, 'fixing', fixRoles, isolated, pendingIssues);
+          if (fixOutcome) { outcome = fixOutcome; fixAborted = true; }
+        }
+      }
+      if (!fixAborted) for (let round = startRound; round <= maxRounds; round++) {
         const r = execution.run;
         const implemented = r.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
         this.update(execution, { status: 'reviewing', currentPhase: 'reviewing', round, loopTriggered: false,
