@@ -1716,12 +1716,6 @@ export const ChatStage: React.FC = () => {
 
       {/* 消息流区域 */}
       <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}>
-        {isStreaming && (
-          <div className="chat-running-bar" role="status" aria-live="polite">
-            <span className="chat-running-dot" aria-hidden="true" />
-            <span>CreaOne 正在执行{liveActivity ? ` · ${liveActivity}` : "…"}</span>
-          </div>
-        )}
         {loadingSessionData ? (
           <div className="empty-stage">
             <div style={{ fontSize: 13, color: "var(--text-muted)" }}>正在加载会话历史与快照…</div>
@@ -1873,6 +1867,13 @@ export const ChatStage: React.FC = () => {
                 />
               ))}
             </div>
+          </div>
+        )}
+
+        {isStreaming && (
+          <div className="chat-running-row" role="status" aria-live="polite">
+            <span className="chat-running-dot" aria-hidden="true" />
+            <span>CreaOne 正在执行{liveActivity ? ` · ${liveActivity}` : "…"}</span>
           </div>
         )}
       </div>

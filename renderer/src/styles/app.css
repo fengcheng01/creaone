@@ -8424,22 +8424,18 @@ svg.studio-edge-layer {
   background: var(--amber, #d97706);
 }
 
-/* 对话区常驻「运行中」提示条 */
-.chat-running-bar {
-  position: sticky;
-  top: 0;
-  z-index: 6;
+/* 对话流末尾的「运行中」状态行（不悬浮，随消息滚动） */
+.chat-running-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 0 0 8px;
+  margin: 8px 2px 4px;
   padding: 6px 10px;
   border-radius: var(--radius-sm);
   background: var(--accent-soft);
   color: var(--accent);
   font-size: 12px;
   font-weight: 600;
-  backdrop-filter: blur(2px);
 }
 
 .chat-running-dot {
