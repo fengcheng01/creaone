@@ -1,5 +1,36 @@
 import tsParser from '@typescript-eslint/parser';
 
+// 模块依赖边界（docs/DESIGN.md 3.3）：后端依赖只能自下而上（shared ← platform ← storage ← tools ← runtime），
+// 且不感知桌面宿主与前端；前端只能以类型引用共享契约，不直接使用 Node 内置模块。
+// group 匹配静态 import / export，dynamic 匹配动态 import()；两者描述同一条边界。
+const noHost = {
+  group: ['electron', 'electron/*', '**/../electron/**', '**/../renderer/**'],
+  dynamic: String.raw`^(?:electron(?:\/|$))|(?:^|\/)\.\.\/(?:electron|renderer)\/`,
+  message: 'src/ 下的后端代码不得依赖 electron/ 或 renderer/，桌面能力经 HostBridge 注入。',
+};
+const noRuntime = allowTypes => ({
+  group: ['**/../runtime/**'],
+  dynamic: String.raw`(?:^|\/)\.\.\/runtime\/`,
+  allowTypeImports: allowTypes,
+  message: '后端依赖只能自下而上，下层不得依赖 src/runtime。',
+});
+const contractOnly = {
+  group: ['node:*', '**/../platform/**', '**/../storage/**', '**/../tools/**'],
+  dynamic: String.raw`^node:|(?:^|\/)\.\.\/(?:platform|storage|tools)\/`,
+  message: 'src/shared 只放共享契约，不得导入 Node 内置模块或其他后端层。',
+};
+const frontendOnly = {
+  group: ['node:*', 'electron', 'electron/*', '**/../electron/**'],
+  dynamic: String.raw`^(?:node:|electron(?:\/|$))`,
+  message: '前端不得直接使用 Node 内置模块或 Electron，数据读写经 HTTP/SSE 与 preload 桥完成。',
+};
+const restrict = boundaries => ({
+  'no-restricted-imports': ['error', { patterns: boundaries.map(({ dynamic, ...pattern }) => pattern) }],
+  'no-restricted-syntax': ['error', ...boundaries.map(({ dynamic, message }) => ({
+    selector: String.raw`ImportExpression[source.value=/${dynamic}/]`, message,
+  }))],
+});
+
 export default [
   { ignores: ['electron/dist/', 'renderer/dist/'] },
   {
@@ -18,5 +49,21 @@ export default [
       'no-unreachable': 'error',
       'no-unsafe-finally': 'error',
     },
+  },
+  { files: ['src/**/*.{ts,tsx,cts}'], rules: restrict([noHost]) },
+  // 下层对 runtime 只允许类型引用，避免把编排层拖进存储与工具层形成循环依赖。
+  {
+    files: ['src/{shared,platform,storage,tools}/**/*.{ts,tsx,cts}'],
+    rules: restrict([noHost, noRuntime(true)]),
+  },
+  { files: ['src/shared/**/*.{ts,tsx,cts}'], rules: restrict([noHost, noRuntime(false), contractOnly]) },
+  {
+    files: ['renderer/src/**/*.{ts,tsx,cts}'],
+    rules: restrict([{
+      group: ['**/../src/**'],
+      dynamic: String.raw`(?:^|\/)\.\.\/src\/`,
+      allowTypeImports: true,
+      message: '前端只能以 `import type` 引用共享契约，不得在运行时依赖后端代码。',
+    }, frontendOnly]),
   },
 ];
