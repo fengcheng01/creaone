@@ -43,6 +43,8 @@ test('记忆支持原地编辑、启停与常驻，常驻优先且停用后不�
   assert.match(context, /详细背景\na{100}/u);
   assert.equal(buildMemoryContext(store, PERSONAL_WORKSPACE_ID).includes('常驻约定'), false);
 
+  // 排序依据的 updated_at 只有毫秒精度：同一毫秒内的两次更新会并列并退回创建顺序，等过了上一次更新的毫秒再编辑。
+  while (Date.now() <= Date.parse(stopped.updatedAt)) await new Promise(resolve => setTimeout(resolve, 1));
   const edited = store.updateMemory(pinned.id, { title: '常驻约定（更新）', content: '合并前必须自测', pinned: false });
   assert.deepEqual(edited, { ...pinned, title: '常驻约定（更新）', content: '合并前必须自测', pinned: false, updatedAt: edited.updatedAt });
   assert.deepEqual(store.memories(workspace.id).map(memory => memory.id), [edited.id, disabled.id, bulky.id, personal.id]);
