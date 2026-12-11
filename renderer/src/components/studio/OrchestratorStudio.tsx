@@ -22,6 +22,7 @@ import {
   resolveWorkflowStatusMeta
 } from "../../utils/orchestration";
 import {
+  DISPLAY_ONLY_GRAPH_EDITABLE,
   autoLayoutStandardGraph,
   createDraftGraphEdge,
   createDraftGraphNode,
@@ -843,44 +844,49 @@ export const OrchestratorStudio: React.FC = () => {
                 })}
               </div>
 
-              <div className="studio-rail-section-title" style={{ marginTop: 6 }}>
-                <span>添加画布节点</span>
-              </div>
-              <div className="studio-palette-grid">
-                <button
-                  type="button"
-                  className="studio-palette-btn"
-                  onClick={() => handleAddNode("role")}
-                >
-                  <span style={{ fontSize: 16 }}>🤖</span>
-                  <div>
-                    <strong>+ Agent 角色节点</strong>
-                    <span>绑定异构引擎与独立工具权限</span>
+              {/* 画布结构暂不开放编辑：执行顺序由流水线固定，新增节点不会参与执行。 */}
+              {DISPLAY_ONLY_GRAPH_EDITABLE && (
+                <>
+                  <div className="studio-rail-section-title" style={{ marginTop: 6 }}>
+                    <span>添加画布节点</span>
                   </div>
-                </button>
-                <button
-                  type="button"
-                  className="studio-palette-btn"
-                  onClick={() => handleAddNode("gate")}
-                >
-                  <span style={{ fontSize: 16 }}>🛡️</span>
-                  <div>
-                    <strong>+ 门禁 / 审测节点</strong>
-                    <span>配置人工确认与失败回跳</span>
+                  <div className="studio-palette-grid">
+                    <button
+                      type="button"
+                      className="studio-palette-btn"
+                      onClick={() => handleAddNode("role")}
+                    >
+                      <span style={{ fontSize: 16 }}>🤖</span>
+                      <div>
+                        <strong>+ Agent 角色节点</strong>
+                        <span>绑定异构引擎与独立工具权限</span>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-palette-btn"
+                      onClick={() => handleAddNode("gate")}
+                    >
+                      <span style={{ fontSize: 16 }}>🛡️</span>
+                      <div>
+                        <strong>+ 门禁 / 审测节点</strong>
+                        <span>配置人工确认与失败回跳</span>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      className="studio-palette-btn"
+                      onClick={() => handleAddNode("merge")}
+                    >
+                      <span style={{ fontSize: 16 }}>🌿</span>
+                      <div>
+                        <strong>+ Worktree 合并点</strong>
+                        <span>自动合并并留存 Checkpoint</span>
+                      </div>
+                    </button>
                   </div>
-                </button>
-                <button
-                  type="button"
-                  className="studio-palette-btn"
-                  onClick={() => handleAddNode("merge")}
-                >
-                  <span style={{ fontSize: 16 }}>🌿</span>
-                  <div>
-                    <strong>+ Worktree 合并点</strong>
-                    <span>自动合并并留存 Checkpoint</span>
-                  </div>
-                </button>
-              </div>
+                </>
+              )}
             </>
           ) : (
             <>
@@ -1191,7 +1197,7 @@ export const OrchestratorStudio: React.FC = () => {
             submittingApproval={submittingApproval}
             onGateDecision={(decision, feedback) => void handleGateDecision(decision, feedback)}
             onMoveNode={handleMoveNode}
-            onConnectNodes={handleConnectNodes}
+            onConnectNodes={DISPLAY_ONLY_GRAPH_EDITABLE ? handleConnectNodes : undefined}
             onAutoLayout={handleAutoLayout}
             onToast={pushToast}
             focusNodeSignal={focusNodeSignal}

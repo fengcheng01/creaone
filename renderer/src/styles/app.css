@@ -8636,6 +8636,24 @@ svg.studio-edge-layer {
   font-weight: 600;
 }
 
+/* 只用于展示、不改变执行的编辑项：表单置灰，并在下方说明原因 */
+.studio-form-input:disabled,
+.studio-form-select:disabled,
+.studio-form-textarea:disabled {
+  color: var(--text-muted);
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+
+.studio-readonly-note {
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-hairline);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
 .studio-empty-tip {
   font-size: 12px;
   color: var(--text-muted);

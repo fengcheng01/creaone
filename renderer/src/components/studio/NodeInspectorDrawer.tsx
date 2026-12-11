@@ -1,6 +1,6 @@
 /**
  * 编排指挥台右侧抽屉组件
- * 设计态：节点与连线属性检查器（引擎与模型联动、权限与 Worktree 分组、门禁不变量与 onFail 回跳策略）
+ * 设计态：节点与连线属性检查器（引擎与模型联动、审测回跳策略；工具权限、门禁处置策略与连线仅作展示，不改变执行）
  * 运行态：三泳道执行时间轴（Input / Model / Tool）、实时流式输出与变更 Diff / Git Checkpoint 回滚
  */
 
@@ -20,7 +20,9 @@ import type {
 } from "../../types/contract";
 import type { StudioSelection } from "./GraphCanvas";
 import {
+  DISPLAY_ONLY_GRAPH_EDITABLE,
   computeTraceTimelineMetrics,
+  isExecutionNode,
   resolveStudioEngineColor,
   type WorkflowRunVisualProjection
 } from "../../utils/workflowGraph";
@@ -55,6 +57,11 @@ interface NodeInspectorDrawerProps {
 }
 
 type RuntimeDrawerTab = "trace" | "output" | "diff";
+
+/** 标注只用于展示、不改变执行的编辑项 */
+function ReadonlyNote({ children }: { children: React.ReactNode }) {
+  return <div className="studio-readonly-note">{children}</div>;
+}
 
 /** 格式化 Unified Diff 单行类别 */
 function classifyDiffLine(line: string): "hunk" | "add" | "del" | "ctx" {
@@ -818,7 +825,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               <br />
               2. 拖动节点卡片标题可自由调整坐标，Git Worktree 并行隔离舱随节点位置自动伸缩；
               <br />
-              3. 点击节点右侧圆点再点另一节点左侧圆点可快速新建连线，点击连线可配置为主序流转边或审测失败回跳边（loop-to）。
+              3. 连线用于展示阶段之间的流转关系，不改变执行顺序；可调整的是各节点的引擎、模型、思考等级与提示词。
             </div>
           </>
         )}
@@ -833,6 +840,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 id="studio-edge-kind"
                 className="studio-form-select"
                 value={selectedEdge.kind}
+                disabled={!DISPLAY_ONLY_GRAPH_EDITABLE}
                 onChange={(e) =>
                   onUpdateEdge(selectedEdge.id, {
                     kind: e.target.value as WorkflowGraphEdgeKind
@@ -851,17 +859,25 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 id="studio-edge-label"
                 className="studio-form-input"
                 value={selectedEdge.label}
+                disabled={!DISPLAY_ONLY_GRAPH_EDITABLE}
                 onChange={(e) => onUpdateEdge(selectedEdge.id, { label: e.target.value })}
                 placeholder="例如：提交规划规格 / 审测失败回跳"
               />
             </div>
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={() => onDeleteEdge(selectedEdge.id)}
-            >
-              删除此连线
-            </button>
+            {!DISPLAY_ONLY_GRAPH_EDITABLE && (
+              <ReadonlyNote>
+                不改变执行：连线用于展示阶段之间的流转关系，执行顺序由流水线固定，不随连线改变。
+              </ReadonlyNote>
+            )}
+            {DISPLAY_ONLY_GRAPH_EDITABLE && (
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => onDeleteEdge(selectedEdge.id)}
+              >
+                删除此连线
+              </button>
+            )}
           </>
         )}
 
@@ -906,6 +922,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 id="studio-gate-onfail"
                 className="studio-form-select"
                 value={selectedNode.onFail ?? "block"}
+                disabled={!DISPLAY_ONLY_GRAPH_EDITABLE}
                 onChange={(e) =>
                   onUpdateNode(selectedNode.id, {
                     onFail: e.target.value as "block" | `loop-to:${string}`
@@ -931,21 +948,34 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 id="studio-gate-invariant"
                 className="studio-form-textarea"
                 value={selectedNode.invariant ?? ""}
+                disabled={!DISPLAY_ONLY_GRAPH_EDITABLE}
                 onChange={(e) => onUpdateNode(selectedNode.id, { invariant: e.target.value })}
               />
             </div>
+
+            {!DISPLAY_ONLY_GRAPH_EDITABLE && (
+              <ReadonlyNote>
+                不改变执行：处置策略与不变量说明仅作展示。规划被驳回时由用户选择重新规划或终止本次运行，审测判定不读取这里的文字。
+              </ReadonlyNote>
+            )}
 
             <div className="studio-sync-notice">
               ✓ 门禁开关支持「一键跳过确认」切换为全自动无人值守流水线
             </div>
 
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={() => onDeleteNode(selectedNode.id)}
-            >
-              删除此节点
-            </button>
+            {isExecutionNode(nodes, selectedNode) ? (
+              !DISPLAY_ONLY_GRAPH_EDITABLE && (
+                <ReadonlyNote>该节点对应流水线的固定环节，不能从画布移除。</ReadonlyNote>
+              )
+            ) : (
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => onDeleteNode(selectedNode.id)}
+              >
+                删除此节点
+              </button>
+            )}
           </>
         )}
 
@@ -1079,6 +1109,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 id="studio-node-perm"
                 className="studio-form-select"
                 value={selectedNode.permission}
+                disabled={!DISPLAY_ONLY_GRAPH_EDITABLE}
                 onChange={(e) => {
                   const nextPerm = e.target.value as WorkflowGraphPermission;
                   onUpdateNode(selectedNode.id, {
@@ -1092,6 +1123,11 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 <option value="checkpoint">📌 合并生成 Git Checkpoint</option>
               </select>
             </div>
+            {!DISPLAY_ONLY_GRAPH_EDITABLE && (
+              <ReadonlyNote>
+                不改变执行：各阶段的工具权限由阶段类型决定，规划与审测只读，实现与返工可写；是否使用独立工作树由编排设置中的并行隔离决定。
+              </ReadonlyNote>
+            )}
 
             {selectedNode.role === "reviewer" && (
               <>
@@ -1119,6 +1155,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                       ))}
                   </select>
                 </div>
+                <ReadonlyNote>
+                  只有「直接阻断」与「回跳返工」之分生效：回跳给前端还是后端由问题的归属决定，与这里选的目标节点无关。
+                </ReadonlyNote>
 
                 <div className="studio-form-group">
                   <label className="studio-form-label" htmlFor="studio-node-maxrounds">
@@ -1160,13 +1199,19 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               ✓ 已开启双轨同步：保存后全局 4 角色配置与日常 Master 提示词同步更新
             </div>
 
-            <button
-              type="button"
-              className="btn btn-danger"
-              onClick={() => onDeleteNode(selectedNode.id)}
-            >
-              删除此节点
-            </button>
+            {isExecutionNode(nodes, selectedNode) ? (
+              !DISPLAY_ONLY_GRAPH_EDITABLE && (
+                <ReadonlyNote>该节点对应流水线的固定阶段，不能从画布移除。</ReadonlyNote>
+              )
+            ) : (
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => onDeleteNode(selectedNode.id)}
+              >
+                删除此节点
+              </button>
+            )}
           </>
         )}
       </div>

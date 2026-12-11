@@ -19,6 +19,9 @@ import {
   createFallbackWorkflowGraphsState,
   extractLiveNodeActivity,
   formatLiveElapsed,
+  findExecutionNodeId,
+  DISPLAY_ONLY_GRAPH_EDITABLE,
+  isExecutionNode,
   projectWorkflowRunVisuals,
   resolveNodePermissionMeta,
   resolveStudioEngineColor,
@@ -819,4 +822,25 @@ test("审测节点字幕清洗：优先取结构化 latestReview.summary 并过�
   });
   const proj2 = projectWorkflowRunVisuals(haltedWithoutReview, graph);
   assert.equal(proj2.nodeVisuals["n-review"].subtitle, "审测未通过并熔断");
+});
+
+test("画布结构默认只读；流水线只读取各职责的标准节点，手工新增与多余节点不参与执行", () => {
+  assert.equal(DISPLAY_ONLY_GRAPH_EDITABLE, false);
+  const { nodes } = buildDefaultStandardGraphElements();
+  for (const node of nodes) {
+    assert.equal(isExecutionNode(nodes, node), true, node.id);
+  }
+
+  // 手工新增的「专项 Agent」与多余的同类门禁不参与执行，排在前面也不会顶替标准节点。
+  const custom = createDraftGraphNode("role", nodes);
+  const extraGate = createDraftGraphNode("gate", nodes);
+  const withExtras = [extraGate, custom, ...nodes];
+  assert.equal(isExecutionNode(withExtras, custom), false);
+  assert.equal(isExecutionNode(withExtras, extraGate), false);
+  assert.equal(findExecutionNodeId(withExtras, "gate"), "n-gate");
+  assert.equal(findExecutionNodeId(withExtras, "custom"), undefined);
+
+  // 没有标准编号的节点时取同职责的第一个，与运行时选取规则一致。
+  const renamed = nodes.map((node) => (node.id === "n-review" ? { ...node, id: "n-review-copy" } : node));
+  assert.equal(findExecutionNodeId(renamed, "reviewer"), "n-review-copy");
 });

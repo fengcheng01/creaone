@@ -231,9 +231,9 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       return;
     }
 
-    // 2. 连线端口圆点点击（仅设计态）
+    // 2. 连线端口圆点点击（仅设计态；连线暂不开放编辑时没有 onConnectNodes，端口也不显示）
     const portEl = target.closest<HTMLElement>("[data-port]");
-    if (portEl && isDesign) {
+    if (portEl && isDesign && onConnectNodes) {
       e.stopPropagation();
       const nodeId = portEl.dataset.nodeId ?? "";
       const portSide = portEl.dataset.port;
@@ -551,7 +551,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             >
               <div className="studio-node-stripe" style={{ background: engMeta.color }} />
 
-              {isDesign && (
+              {isDesign && onConnectNodes && (
                 <>
                   <div
                     className={`studio-port in ${connectFrom ? "active" : ""}`}

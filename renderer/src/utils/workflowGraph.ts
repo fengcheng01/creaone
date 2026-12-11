@@ -1352,6 +1352,40 @@ export function autoLayoutStandardGraph(nodes: readonly WorkflowGraphNode[]): Wo
   });
 }
 
+/**
+ * 画布上只影响展示的内容（节点增删、连线、工具权限、门禁处置策略与不变量说明）是否开放编辑。
+ * 执行顺序由流水线固定，各阶段权限由阶段类型决定，这些内容目前不参与执行；
+ * 图驱动执行落地前一律只读，避免让人以为改了就改了流程。
+ */
+export const DISPLAY_ONLY_GRAPH_EDITABLE = false;
+
+/** 与运行时一致：每个职责取图中同职责节点里标准编号的那个，没有则取第一个。 */
+const executionNodeIds: Record<string, string> = {
+  planner: "n-plan",
+  frontend: "n-fe",
+  backend: "n-be",
+  reviewer: "n-review",
+  gate: "n-gate",
+  merge: "n-merge",
+  delivery: "n-done"
+};
+
+/** 流水线实际读取的节点；不参与的职责（如手工新增的 custom 节点）返回 undefined。 */
+export function findExecutionNodeId(
+  nodes: readonly WorkflowGraphNode[],
+  role: string
+): string | undefined {
+  if (!Object.hasOwn(executionNodeIds, role)) return undefined;
+  const expectedType = role === "merge" ? "merge" : role === "gate" || role === "delivery" ? "gate" : "role";
+  const candidates = nodes.filter((node) => node.role === role && node.type === expectedType);
+  return (candidates.find((node) => node.id === executionNodeIds[role]) ?? candidates[0])?.id;
+}
+
+/** 节点是否被流水线读取：手工新增的节点与多余的同类节点不参与执行。 */
+export function isExecutionNode(nodes: readonly WorkflowGraphNode[], node: WorkflowGraphNode): boolean {
+  return findExecutionNodeId(nodes, node.role) === node.id;
+}
+
 /** 创建画布新增节点草稿 */
 export function createDraftGraphNode(
   kind: "role" | "gate" | "merge",
