@@ -17,6 +17,9 @@ files:
   - renderer/dist/**/*
   - assets/builtin/**/*
   - assets/builtin/plugins/.keep
+  # 不打包 Claude Code SDK 附带的平台运行时（各平台约 360 MB）：内置适配器始终使用本机安装的
+  # claude 命令（未安装时可在设置里一键安装），SDK 通过 pathToClaudeCodeExecutable 指向它。
+  - "!node_modules/@anthropic-ai/claude-agent-sdk-*/**"
 asarUnpack:
   - assets/builtin/**/*
   - node_modules/unpdf/**/*

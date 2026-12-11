@@ -107,6 +107,8 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.deepEqual(config.mac.target, ['dmg']);
   assert.equal(config.mac.artifactName, '${productName}-${version}-mac-${arch}.${ext}');
   for (const path of ['electron/dist/**/*', 'renderer/dist/**/*', 'assets/builtin/**/*']) assert.ok(config.files.includes(path));
+  // Claude Code SDK 的平台运行时约 360 MB，适配器只用本机安装的 claude 命令，安装包必须排除它。
+  assert.ok(config.files.includes('!node_modules/@anthropic-ai/claude-agent-sdk-*/**'));
   assert.deepEqual(config.asarUnpack, ['assets/builtin/**/*', 'node_modules/unpdf/**/*']);
   assert.ok(pkg.devDependencies['electron-builder']);
   for (const key of ['build', 'dist:dir', 'dist:win', 'dist:mac', 'generate:icons']) assert.ok(pkg.scripts[key]);
