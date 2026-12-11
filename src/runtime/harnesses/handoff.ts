@@ -64,7 +64,8 @@ export class HandoffBuilder {
   }
 
   build(session: Pick<Session, 'summaryText' | 'compactedBeforeSeq'>, binding: SessionHarnessBinding | undefined,
-    events: HistoryEvent[], gitStatus?: string, maxBytes = this.maxBytes): { mode: HandoffMode; prefix?: string } {
+    events: HistoryEvent[], gitStatus?: string, maxBytes = this.maxBytes,
+    historyLookup = true): { mode: HandoffMode; prefix?: string } {
     const mode = this.mode(session, binding, events);
     if (mode === 'none' || mode === 'resume') return { mode };
     const delta = mode === 'delta_handoff';
@@ -106,8 +107,10 @@ export class HandoffBuilder {
     const omitted = allMessages.filter(event => !included.has(event.seq) && string(event.payload.content).trim());
     const first = omitted[0]?.seq;
     const last = omitted.at(-1)?.seq;
-    const lookup = first !== undefined ? '\n\n历史有省略，可用 read_session_history 按序号回查 #' + first +
-      (last === first ? '。' : ' 至 #' + last + '。') : '';
+    // 只有目标引擎确实能拿到 read_session_history 工具时才提示按序号回查。
+    const lookup = first === undefined ? '' : '\n\n' + (historyLookup
+      ? '历史有省略，可用 read_session_history 按序号回查 #' + first + (last === first ? '。' : ' 至 #' + last + '。')
+      : '历史有省略：更早的对话未包含在本次交接中。');
     return { mode, prefix: heading + anchor + summary + lines.reverse().join('') + evidence + lookup };
   }
 }

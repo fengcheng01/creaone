@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { MockLanguageModelV3, simulateReadableStream } from 'ai/test';
@@ -507,6 +507,68 @@ test('自动放行的工具调用不暂停也不重置 Worker 的总时限', { t
   assert.equal(done.status, 'failed');
   assert.match(done.errorMessage, /Worker 执行超时/u);
 });
+
+test('只读 Worker 读取工作空间外的文件：标准与工作空间模式交由用户逐次审批，完整访问自动放行，凭据路径一律拒绝',
+  { timeout: 15_000 }, async t => {
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-readonly-outside-')));
+    const external = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-readonly-outside-ext-')));
+    const store = new Store(home);
+    store.saveHarnessConfig('codex', { executablePath: process.execPath });
+    // 工作空间必须放在运行时数据目录之外：数据目录本身受保护，放在里面会让所有读取都被拒绝。
+    const root = join(external, 'repo');
+    mkdirSync(root);
+    const outside = join(external, 'notes.txt');
+    writeFileSync(outside, '外部文件');
+    t.after(async () => { store.close(); rmSync(home, { recursive: true, force: true }); rmSync(external, { recursive: true, force: true }); });
+    const requests = {
+      '空间内读取': { callId: 'c1', toolName: 'Read', commandOrPath: 'a.txt', riskLevel: 'L1' },
+      '空间外读取': { callId: 'c2', toolName: 'Read', commandOrPath: outside, riskLevel: 'L1' },
+      '凭据路径': { callId: 'c3', toolName: 'Read', commandOrPath: join(homedir(), '.ssh', 'id_rsa'), riskLevel: 'L1' },
+      '写入文件': { callId: 'c4', toolName: 'write_file', commandOrPath: 'a.txt', writePaths: ['a.txt'], riskLevel: 'L2' },
+      '空间内只读命令': { callId: 'c5', toolName: 'run_shell', commandOrPath: 'git status', riskLevel: 'L1' },
+      '空间外只读命令': { callId: 'c6', toolName: 'run_shell',
+        commandOrPath: (process.platform === 'win32' ? 'type "' : 'cat "') + outside + '"', riskLevel: 'L1' },
+    };
+    // 只调用审批判定、不执行任何操作：结果为 auto（自动放行）、prompt（进入人工审批，此处一律放行）或 deny（直接拒绝）。
+    const scenario = async permissionMode => {
+      const workspace = store.createWorkspace({ name: '只读' + permissionMode, kind: 'coding', rootPath: root });
+      const session = store.createSession({ workspaceId: workspace.id });
+      store.updateSession(session.id, { permissionMode });
+      const approvals = [];
+      const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); });
+      const outcomes = new Map();
+      let task;
+      const engine = new OrchestratorEngine({
+        store, home, gate, isMasterActive: () => true, publish: () => {},
+        registry: { get: () => ({ async run(_options, callbacks) {
+          for (const [label, tool] of Object.entries(requests)) {
+            const decision = callbacks.approve(tool);
+            const prompted = gate.hasPendingTask(task.id);
+            if (prompted) gate.resolve(approvals.at(-1).approvalId, 'allow_once');
+            outcomes.set(label, await decision ? (prompted ? 'prompt' : 'auto') : 'deny');
+          }
+        } }) },
+      });
+      try {
+        const context = { sessionId: session.id, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+        task = engine.dispatchTask(context, { workerHarness: 'codex', role: '审测', taskPrompt: '只读越界', mode: 'read_only' });
+        const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 10_000 });
+        assert.equal(done.status, 'completed', done.errorMessage);
+        return outcomes;
+      } finally {
+        await engine.close();
+      }
+    };
+    // 文件工具读取工作空间外的文件交由用户审批；终端命令一旦越界则直接拒绝，不给审批机会。
+    const matrix = {
+      standard: { '空间内读取': 'auto', '空间外读取': 'prompt', '凭据路径': 'deny', '写入文件': 'deny', '空间内只读命令': 'auto', '空间外只读命令': 'deny' },
+      workspace: { '空间内读取': 'auto', '空间外读取': 'prompt', '凭据路径': 'deny', '写入文件': 'deny', '空间内只读命令': 'auto', '空间外只读命令': 'deny' },
+      full: { '空间内读取': 'auto', '空间外读取': 'auto', '凭据路径': 'deny', '写入文件': 'deny', '空间内只读命令': 'auto', '空间外只读命令': 'deny' },
+    };
+    for (const [mode, expected] of Object.entries(matrix)) {
+      assert.deepEqual(await scenario(mode), new Map(Object.entries(expected)), mode);
+    }
+  });
 
 test('后台 Worker 的审批挂起到用户处理，等待期间不计入空闲与总时限', { timeout: 10_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-approval-suspend-')));

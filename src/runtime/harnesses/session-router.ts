@@ -188,6 +188,9 @@ export class SessionRouter {
     }
     const mode = this.handoff.mode(session, binding, history);
     const needsFallbackHandoff = adapter.kind === 'acp' && Boolean(binding?.externalSessionId);
+    // 内置引擎恒有 read_session_history；外部引擎须支持注入 MCP 才提示按序号回查，ACP 要到建会话后才知道，不提示。
+    const historyLookup = !external ||
+      (adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp));
     let checkpoint: CheckpointRecord | undefined;
     let stopTracking: (() => void) | undefined;
     const beforeTurn = async () => {
@@ -202,8 +205,10 @@ export class SessionRouter {
       controller.signal.throwIfAborted();
       const status = repo && (mode === 'delta_handoff' || mode === 'full_handoff' || needsFallbackHandoff)
         ? await gitStatus(cwd).catch(() => undefined) : undefined;
-      if (needsFallbackHandoff) request.resumeFallbackPrefix = this.handoff.build(session, undefined, history, status).prefix;
-      return this.handoff.build(session, binding, history, status).prefix;
+      if (needsFallbackHandoff) {
+        request.resumeFallbackPrefix = this.handoff.build(session, undefined, history, status, undefined, historyLookup).prefix;
+      }
+      return this.handoff.build(session, binding, history, status, undefined, historyLookup).prefix;
     };
     const afterTurn = async () => {
       if (controller.signal.aborted) await this.orchestrator?.abortSessionTasks(id);

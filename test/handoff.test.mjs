@@ -80,3 +80,16 @@ test('交接保留超长回复首尾和回查位置，合入事件可单独触�
   assert.match(delta.prefix, /src\/worker\.ts[\s\S]*Worker 已补齐检查/u);
   assert.doesNotMatch(delta.prefix, /验证通过|分析开头/u);
 });
+
+test('目标引擎拿不到历史回查工具时，交接只说明历史有省略，不提示用工具回查', () => {
+  const handoff = new HandoffBuilder(1_200);
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const events = Array.from({ length: 6 }, (_, index) => ({
+    seq: index + 1, type: 'user_message', payload: { turnId: String(index), content: '问题' + index + '长'.repeat(300) },
+  }));
+  const withTool = handoff.build(session, undefined, events);
+  assert.match(withTool.prefix, /历史有省略，可用 read_session_history 按序号回查 #1 至 #\d+。/u);
+  const withoutTool = handoff.build(session, undefined, events, undefined, undefined, false);
+  assert.match(withoutTool.prefix, /历史有省略：更早的对话未包含在本次交接中。$/u);
+  assert.doesNotMatch(withoutTool.prefix, /read_session_history/u);
+});

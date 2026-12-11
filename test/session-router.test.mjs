@@ -169,9 +169,63 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
     assert.doesNotMatch(requests[2].systemAppend, /保留旧数据/u);
     assert.match(requests[2].handoffPrefix, /第二问/u);
     assert.doesNotMatch(requests[2].handoffPrefix, /第一问/u);
+    // 这两个引擎都不支持注入 MCP、拿不到历史回查工具：提示只说明历史有省略，不出现工具名。
+    assert.match(requests[2].handoffPrefix, /历史有省略：更早的对话未包含在本次交接中。/u);
+    assert.doesNotMatch(requests[2].handoffPrefix, /read_session_history/u);
     const { data: events } = await api(path + '/events');
     assert.deepEqual(events.filter(event => event.type === 'harness_switched').map(event => event.payload.handoffMode),
       ['none', 'full_handoff', 'delta_handoff']);
+  } finally {
+    await runtime?.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('支持注入 MCP 的外部引擎能拿到历史回查工具，交接提示里保留按序号回查的指引', { timeout: 30000 }, async () => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-router-history-tool-')));
+  const root = join(home, 'workspace');
+  mkdirSync(root);
+  const prefixes = [];
+  const harness = id => ({
+    id, name: id,
+    capabilities: { canBeMaster: true, canInjectMcp: true, supportsResume: true, supportsApprovals: true,
+      supportsStreaming: true, supportsOfficeAndBrowser: false },
+    async probe(config) { return { id, defaultModel: config.defaultModel }; },
+    async run(request, callbacks) {
+      prefixes.push(request.handoffPrefix);
+      callbacks.bind('thread');
+      callbacks.emit('text_delta', { delta: '答复' });
+    },
+  });
+  let runtime;
+  try {
+    runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data'), externalHarnesses: [harness('codex'), harness('claude-code')] });
+    const token = runtime.config.token;
+    const api = async (path, method = 'GET', body) => (await fetch(runtime.config.baseUrl + path, {
+      method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    })).json();
+    const { data: workspace } = await api('/workspaces', 'POST', { name: '项目', kind: 'coding', rootPath: root });
+    const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id });
+    const path = '/sessions/' + session.id;
+    const turn = async (harnessId, content) => {
+      const response = await fetch(runtime.config.baseUrl + path + '/stream', {
+        headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(15000),
+      });
+      const { data, message } = await api(path + '/messages', 'POST', { harnessId, content });
+      assert.equal(data?.accepted, true, message);
+      for await (const frame of stream(response)) {
+        if (frame.data?.turnId !== data.turnId) continue;
+        if (frame.type === 'turn_error') assert.fail(frame.data.message);
+        if (frame.type === 'turn_completed') return;
+      }
+      assert.fail('缺少轮次结束事件');
+    };
+    await turn('codex', '第一问');
+    // 另一个引擎的超长一轮在切回时的增量交接里放不下，交接提示会说明有省略并给出回查指引。
+    await turn('claude-code', '第二问' + '验'.repeat(15_000));
+    await turn('codex', '第三问');
+    assert.match(prefixes[2], /历史有省略，可用 read_session_history 按序号回查/u);
   } finally {
     await runtime?.close();
     rmSync(home, { recursive: true, force: true });
