@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -140,6 +140,15 @@ function acpHarnessId(input: CreateAcpHarnessInput, registry: HarnessRegistry) {
   return id;
 }
 
+/** 列出目录下的子目录名（不含链接）；目录不存在或无法读取时视为没有。 */
+function subdirectories(path: string): string[] {
+  try {
+    return readdirSync(path, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name);
+  } catch {
+    return [];
+  }
+}
+
 /** 启动仅绑定回环地址的运行时，并在关闭前中止模型、工具和 SSE。 */
 export async function startRuntime({
   host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor, islandBridgePath,
@@ -165,6 +174,12 @@ export async function startRuntime({
   try {
     const sessions = new Set(store.sessions().map(session => session.id));
     attachments.sweep(30, id => sessions.has(id));
+    // 删除会话时清理快照与导出目录是后来才补的：启动时清扫历史残留，只动会话已不存在的目录。
+    for (const kind of ['snapshots', 'exports']) {
+      for (const name of subdirectories(join(home, kind))) {
+        if (isPortablePathSegment(name) && !sessions.has(name)) removeSessionFiles(name);
+      }
+    }
   } catch {
     // 会话删除后的附件残留可在下次启动时继续清理。
   }
@@ -245,19 +260,23 @@ export async function startRuntime({
     if (pipeline.hasActiveRun(id)) throw new ApiError(40301, '该会话已有活跃流水线');
   }
 
+  /** 仅清理运行时目录下属于该会话的快照备份与导出文件。 */
+  function removeSessionFiles(id: string) {
+    if (!isPortablePathSegment(id)) return;
+    for (const kind of ['snapshots', 'exports']) {
+      try {
+        const directory = workspacePath(home, join(kind, id), true);
+        if (fileInfo(directory)?.isDirectory()) rmSync(directory, { recursive: true, force: true });
+      } catch {
+        // 跳过不安全或无法访问的目录，继续清理其他会话数据。
+      }
+    }
+  }
+
   async function forgetSession(id: string) {
     streams.forget(id);
     // 数据库删除成功后，仅清理运行时目录下属于该会话的文件。
-    if (isPortablePathSegment(id)) {
-      for (const kind of ['snapshots', 'exports']) {
-        try {
-          const directory = workspacePath(home, join(kind, id), true);
-          if (fileInfo(directory)?.isDirectory()) rmSync(directory, { recursive: true, force: true });
-        } catch {
-          // 跳过不安全或无法访问的目录，继续清理其他会话数据。
-        }
-      }
-    }
+    removeSessionFiles(id);
     try {
       attachments.removeSession(id);
     } catch {

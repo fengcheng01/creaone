@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { startRuntime } from '../src/runtime/server.ts';
 
@@ -132,4 +132,54 @@ test('an in-flight export cannot recreate Runtime files after workspace deletion
   } finally {
     pending.destroy();
   }
+});
+
+const missingSession = '00000000-0000-4000-8000-000000000000';
+
+test('startup removes snapshot and export directories whose session no longer exists', async t => {
+  const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-sweep-')));
+  const home = join(temp, 'runtime');
+  const options = { home, appPath: temp, externalHarnesses: [], host: { encrypt: value => value, decrypt: value => value } };
+  let runtime = await startRuntime(options);
+  t.after(async () => {
+    await runtime?.close();
+    rmSync(temp, { recursive: true, force: true });
+  });
+  const { baseUrl, token } = runtime.config;
+  const { data } = await (await fetch(baseUrl + '/sessions', { method: 'POST', body: JSON.stringify({ workspaceId: 'personal' }),
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(5000) })).json();
+  await runtime.close();
+  const stale = [join(home, 'snapshots', missingSession, 'turn', 'note.bak'), join(home, 'exports', missingSession, 'Report.xlsx')];
+  const retained = [join(home, 'snapshots', data.id, 'turn', 'note.bak'), join(home, 'exports', data.id, 'Report.xlsx'),
+    join(home, 'snapshots', 'loose.bak')];
+  for (const file of [...stale, ...retained]) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'content');
+  }
+
+  runtime = await startRuntime(options);
+  for (const file of stale) assert.equal(existsSync(file), false, file);
+  for (const file of retained) assert.equal(existsSync(file), true, file);
+});
+
+test('startup sweep leaves entries behind linked snapshot and export folders intact', async t => {
+  const temp = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-sweep-links-')));
+  const home = join(temp, 'runtime');
+  const outside = join(temp, 'outside');
+  mkdirSync(home, { recursive: true });
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const sentinel = join(outside, missingSession, 'keep.bak');
+  mkdirSync(dirname(sentinel), { recursive: true });
+  writeFileSync(sentinel, 'external file');
+  // 根目录是指向外部的联接：其下内容不属于运行时，名字像已删除的会话也不得清扫。
+  symlinkSync(outside, join(home, 'snapshots'), 'junction');
+  // 会话目录本身是联接时只认真实目录：链接与其目标都保留。
+  const linked = join(home, 'exports', missingSession);
+  mkdirSync(join(home, 'exports'), { recursive: true });
+  symlinkSync(dirname(sentinel), linked, 'junction');
+
+  const runtime = await startRuntime({ home, appPath: temp, externalHarnesses: [], host: { encrypt: value => value, decrypt: value => value } });
+  await runtime.close();
+  assert.equal(existsSync(linked), true);
+  assert.equal(readFileSync(sentinel, 'utf8'), 'external file');
 });
