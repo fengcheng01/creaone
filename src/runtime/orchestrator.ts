@@ -404,15 +404,19 @@ export class OrchestratorEngine {
               : { path: tool.blockedPath || tool.writePaths?.[0] || tool.commandOrPath });
           }
           pendingApprovals++;
+          // 等待审批期间空闲看门狗先停下；总时限只对真正挂起的审批暂停，自动放行时保持计时。
           clearTimeout(idleTimer);
-          clearTimeout(hardTimer);
-          idleTimer = hardTimer = undefined;
+          idleTimer = undefined;
           let queued = false;
           try {
             const decision = this.approve(work, cwd, tool, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal);
-            // 只有真正挂起的审批才重置看门狗并提示用户，自动放行不延长 Worker 的总时限。
+            // 只有真正挂起的审批才暂停总时限、结束后重置看门狗并提示用户，自动放行不延长 Worker 的总时限。
             queued = Boolean(this.options.gate?.hasPendingTask?.(id));
-            if (queued) report('等待人工审批，处理后继续', '等待人工审批');
+            if (queued) {
+              clearTimeout(hardTimer);
+              hardTimer = undefined;
+              report('等待人工审批，处理后继续', '等待人工审批');
+            }
             return await decision;
           } finally {
             pendingApprovals = Math.max(0, pendingApprovals - 1);

@@ -479,6 +479,35 @@ test('等待人工审批期间暂停空闲看门狗，审批放行后任务正�
   assert.equal(done.summary, '审批后完成');
 });
 
+test('自动放行的工具调用不暂停也不重置 Worker 的总时限', { timeout: 10_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-auto-approve-timeout-')));
+  const store = new Store(home);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const approvals = [];
+  const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); });
+  let waiting = false;
+  const engine = new OrchestratorEngine({
+    store, home, gate, publish: () => {}, isMasterActive: () => true,
+    // 空闲时限远长于总时限：总时限若被取消，Worker 只会被空闲看门狗以另一个原因中止。
+    workerIdleTimeoutMs: 3000, workerTimeoutMs: 300,
+    registry: { get: () => ({ async run(request, callbacks) {
+      // 标准模式下的低风险只读操作直接放行，不产生待审批记录。
+      assert.equal(await callbacks.approve({ callId: 'c1', toolName: 'Read', commandOrPath: 'a.txt', riskLevel: 'L1' }), true);
+      waiting = true;
+      await new Promise(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }));
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '审测', taskPrompt: '自动放行', mode: 'workspace_write' });
+  const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 8_000 });
+  assert.equal(approvals.length, 0);
+  assert.equal(waiting, true);
+  assert.equal(done.status, 'failed');
+  assert.match(done.errorMessage, /Worker 执行超时/u);
+});
+
 test('后台 Worker 的审批挂起到用户处理，等待期间不计入空闲与总时限', { timeout: 10_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-approval-suspend-')));
   const store = new Store(home);
