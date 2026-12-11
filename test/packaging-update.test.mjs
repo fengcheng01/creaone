@@ -13,6 +13,13 @@ import { startRuntime } from '../src/runtime/server.ts';
 
 const read = path => readFileSync(new URL('../' + path, import.meta.url));
 
+// 更新检查与当前版本比较：用例版本从 package.json 推导，发版改版本号时不必同步修改本测试。
+const currentVersion = JSON.parse(read('package.json')).version;
+const [major, minor] = currentVersion.split('.');
+const sameLinePrerelease = currentVersion + '-rc.2';
+const sameLineMetadata = currentVersion + '+build.20261202';
+const nextTrainPrerelease = major + '.' + (Number(minor) + 1) + '.0-rc.1';
+
 test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更新', async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-update-')));
   const downloads = {
@@ -27,8 +34,8 @@ test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更�
     if (req.url === '/redirect') return res.writeHead(302, { Location: 'file:///latest.json' }).end();
     if (req.url === '/bad-download') return res.end(JSON.stringify({ version: '9.0.0',
       downloads: { [process.platform]: { fileName: 'invalid', url: 'javascript:alert(1)' } } }));
-    const versions = { '/older': '0.0.1', '/bad-semver': '009.0.0', '/rc': '1.0.0-rc.2',
-      '/metadata': '1.0.0+build.20261202', '/next-rc': '1.0.1-rc.1' };
+    const versions = { '/older': '0.0.1', '/bad-semver': '009.0.0', '/rc': sameLinePrerelease,
+      '/metadata': sameLineMetadata, '/next-rc': nextTrainPrerelease };
     const version = versions[req.url] ?? '9.0.0';
     res.end(JSON.stringify({ version, publishedAt: '2026-12-02T12:00:00Z', notes: '修复记录',
       downloads: req.url === '/arch' ? { ...downloads, [arch]: archAsset } : downloads }));
