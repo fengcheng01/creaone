@@ -56,6 +56,10 @@ const schema = /* sql */ `
     merged_at TEXT
   );
   CREATE INDEX IF NOT EXISTS agent_tasks_session ON agent_tasks(session_id, created_at DESC);
+  -- 审批事件占比极低：只为两类审批事件建部分索引，启动恢复挂起审批时按类型定位而不必全表扫描，
+  -- 其余类型的事件写入不经过该索引。
+  CREATE INDEX IF NOT EXISTS events_approval ON events(type)
+    WHERE type IN ('approval_required', 'approval_resolved');
   CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     session_id UNINDEXED, entry_id UNINDEXED, content, tokenize='trigram'
   );

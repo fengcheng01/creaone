@@ -519,6 +519,17 @@ test('Store 恢复审批时跳过缺失标识的旧记录，并按原顺序补�
   ]);
 });
 
+test('恢复挂起审批的查询按审批类型索引定位，不随事件总量全表扫描', t => {
+  const { store } = fixture(t);
+  // 取方法真实执行的语句来看执行计划，避免测试里复制一份 SQL 后与实现脱节。
+  const queries = [];
+  const all = store.all.bind(store);
+  store.all = (sql, ...parameters) => { queries.push(sql); return all(sql, ...parameters); };
+  store.recoverInterruptedApprovals();
+  const plan = all('EXPLAIN QUERY PLAN ' + queries[0]).map(row => row.detail).join('\n');
+  assert.match(plan, /SEARCH events USING INDEX events_approval/u, plan);
+});
+
 test('工作浏览器审批文案、作用域隔离、并发同域放行、脱敏错误分类与 chmod 变体识别', async t => {
   const { root, data } = fixture(t);
   const events = [];
