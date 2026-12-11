@@ -106,6 +106,7 @@ npm start
 | `CREAONE_UPDATE_FEED_URL` | 设置页中的更新清单地址 | 检查更新时默认请求的 `latest.json` 地址；请求中显式指定的地址优先。 |
 | `CREAONE_MAGPIE_URL` | `http://127.0.0.1:3425` | Magpie 模型网关地址，用于探测网关状态与发现模型。须为不含凭证的 HTTP 或 HTTPS 地址，末尾的 `/v1` 可省略。 |
 | `CREAONE_ISLAND_BRIDGE_PATH` | Windows 为 `%APPDATA%\com.epoint.SplitMergeTool\island\external-agents.json`，其余平台不启用 | Island 状态桥接文件，运行时把会话、任务与待审批状态写入该文件，供外部悬浮面板读取。 |
+| `CREAONE_DEVTOOLS` | 未设置 | 设为 `1` 时，打包版保留 Electron 开发者工具：工作台加载完成后自动打开，之后可用 `Ctrl+Shift+I`（macOS 为 `Cmd+Option+I`）开关。仅用于排查界面问题，日常使用不要设置；`npm start` 的开发模式下始终可用。 |
 
 ---
 

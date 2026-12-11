@@ -9,6 +9,7 @@ import { isHttpUrl } from '../src/shared/contract.ts';
 import { redactSensitiveText } from '../src/shared/redaction.ts';
 import { createBrowserHost } from './browser-host.ts';
 import { appendCrashLog } from './crash-log.ts';
+import { attachDevTools, devToolsEnabled } from './devtools.ts';
 import { createKeychain } from './keychain.ts';
 import { createGlobalShortcutBinding } from './global-shortcut.ts';
 
@@ -148,6 +149,8 @@ function trayIcon() {
 
 async function bootstrap() {
   const dev = process.env.VITE_DEV_SERVER_URL;
+  // 开发服务器下始终保留开发者工具；打包版默认关闭，排查问题时在启动前设置 CREAONE_DEVTOOLS=1。
+  const devTools = devToolsEnabled(dev, process.env.CREAONE_DEVTOOLS);
   rendererUrl = dev ? new URL(dev) : pathToFileURL(join(app.getAppPath(), 'renderer', 'dist', 'index.html'));
   if (dev && (!['http:', 'https:'].includes(rendererUrl.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(rendererUrl.hostname) ||
     rendererUrl.username || rendererUrl.password)) {
@@ -166,9 +169,12 @@ async function bootstrap() {
     webPreferences: {
       preload: fileURLToPath(new URL('./preload.cjs', import.meta.url)),
       contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
+      devTools,
     },
   });
   monitorWorkbench(window);
+  // 打包版的工作台窗口没有可见菜单栏，开发者工具开启时自动弹出，之后可用快捷键开关。
+  if (devTools && !dev) attachDevTools(window.webContents, process.platform);
 
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());

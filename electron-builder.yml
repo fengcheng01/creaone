@@ -9,6 +9,9 @@ electronFuses:
   runAsNode: false
   enableNodeOptionsEnvironmentVariable: false
   enableNodeCliInspectArguments: false
+  # 启动时校验 app.asar 的头部哈希，且只从 app.asar 加载应用：安装目录里的应用代码被改动后无法运行。
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
 files:
   - electron/dist/**/*
   - renderer/dist/**/*
