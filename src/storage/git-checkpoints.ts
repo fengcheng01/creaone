@@ -12,6 +12,8 @@ import { readFileState, replaceFile } from './snapshots.ts';
 
 const maxBlob = 128 * 1024 * 1024;
 const previewLimit = 16_000;
+const defaultPreviewBudgetMs = 10_000;
+const previewOmitted = '变更文件较多，已省略差异预览';
 const conflict = () => new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？');
 const gitFailure = () => new ApiError(50001, 'Git 检查点操作失败，请检查仓库状态和 Git 配置');
 const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key)));
@@ -112,19 +114,25 @@ export async function entries(repo: string, tree: string) {
 }
 
 export async function changedFiles(repo: string, beforeTree: string, afterTree: string,
-  binaryMessage = '二进制文件，已保存可回滚检查点'): Promise<GitCheckpointFile[]> {
+  binaryMessage = '二进制文件，已保存可回滚检查点',
+  { previewBudgetMs = defaultPreviewBudgetMs }: { previewBudgetMs?: number } = {}): Promise<GitCheckpointFile[]> {
   const diff = ['diff', '--no-renames', '--no-ext-diff', '--no-textconv'];
   const results = await Promise.all([
     git(repo, [...diff, '--numstat', '-z', beforeTree, afterTree]), entries(repo, beforeTree), entries(repo, afterTree),
   ]);
   const [stats, before, after] = results;
   const files: GitCheckpointFile[] = [];
+  const started = Date.now();
+  let overBudget = false;
   for (const row of stats.toString('utf8').split('\0').filter(Boolean)) {
     const [added, removed] = row.split('\t', 2);
     const filePath = row.slice(added.length + removed.length + 2);
     const binary = added === '-';
-    const patch = binary ? binaryMessage
+    // 每个文件的差异预览单独起一个 git 进程：改动文件很多时按总耗时封顶，超出部分只保留增删统计。
+    // 回滚依据的是树哈希，不依赖预览文本。
+    const patch = binary ? binaryMessage : overBudget ? previewOmitted
       : (await git(repo, [...diff, '-U3', beforeTree, afterTree, '--', filePath], { preview: true })).toString('utf8');
+    overBudget ||= Date.now() - started > previewBudgetMs;
     files.push({
       filePath, isNew: !before.has(filePath), isDeleted: !after.has(filePath), additions: binary ? 0 : Number(added),
       deletions: binary ? 0 : Number(removed), diffText: patch.length >= 12_000 ? patch.slice(0, 12_000) + '\n… 差异已截断' : patch,

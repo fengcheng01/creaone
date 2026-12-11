@@ -47,20 +47,29 @@ async function readSkill(file: string, source: DiscoveredSkill['source']): Promi
   }
 }
 
-export async function scanSkills(workspaceRoots: string[], signal: AbortSignal): Promise<DiscoveredSkill[]> {
+export async function scanSkills(workspaceRoots: string[], signal: AbortSignal,
+  { maxSkills = 500, maxDirectories = 2_000 }: { maxSkills?: number; maxDirectories?: number } = {}): Promise<DiscoveredSkill[]> {
   const override = process.env.CREAONE_SKILL_DIRS;
   const directories = override !== undefined
     ? (delimiter === ';' ? override.split(';') : override.split(/[;:]/u)).map(path => path.trim()).filter(Boolean)
     : userDirectories.map(path => join(homedir(), path));
   const found = new Map<string, DiscoveredSkill>();
+  // 扫描规模封顶：技能数量与遍历的目录数都有上限，超大目录不会拖慢启动或切换工作空间。
+  // 目录与条目均按名称排序后扫描，触顶时保留的是稳定的前一部分。目录预算只拦继续下探，
+  // 已计入的目录仍读完自身条目。
+  let scanned = 0;
+  const exhausted = () => found.size >= maxSkills || scanned >= maxDirectories;
 
   async function walk(dir: string, depth: number, project?: string) {
     signal.throwIfAborted();
+    if (exhausted()) return;
+    scanned++;
     const path = await realpath(dir).catch(() => null);
     if (!path || (project && !within(project, path))) return;
     const entries = await readdir(path, { withFileTypes: true }).catch(() => []);
     for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
       signal.throwIfAborted();
+      if (found.size >= maxSkills) break;
       const child = join(path, entry.name);
       if (entry.name === 'SKILL.md') {
         const file = await realpath(child).catch(() => null);

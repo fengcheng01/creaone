@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Store } from '../src/storage/db.ts';
-import { detectGitRepo, GitCheckpoints } from '../src/storage/git-checkpoints.ts';
+import { captureTree, changedFiles, detectGitRepo, GitCheckpoints } from '../src/storage/git-checkpoints.ts';
 
 test('检查点保护 Git index，整轮回滚先检测所有文件，再恢复并清理 ref', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-git-'));
@@ -48,4 +48,28 @@ test('检查点保护 Git index，整轮回滚先检测所有文件，再恢复�
   } finally {
     store.close();
   }
+});
+
+test('改动文件的差异预览按总耗时封顶，超出预算的文件保留增删统计并注明预览已省略', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-git-preview-'));
+  t.after(() => rmSync(home, { force: true, recursive: true }));
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  for (const name of ['a.txt', 'b.txt', 'c.txt']) writeFileSync(join(root, name), name + ' 1\n');
+  const before = await captureTree(root, root, { fromCurrentIndex: true });
+  for (const name of ['a.txt', 'b.txt', 'c.txt']) writeFileSync(join(root, name), name + ' 2\n');
+  const after = await captureTree(root, root, { fromCurrentIndex: true });
+
+  const full = await changedFiles(root, before, after);
+  assert.deepEqual(full.map(file => [file.filePath, file.additions, file.deletions, file.diffText.includes('@@')]),
+    [['a.txt', 1, 1, true], ['b.txt', 1, 1, true], ['c.txt', 1, 1, true]]);
+  // 预算为 0：第一个文件的预览照常获取，其后的文件不再逐个执行 git diff。
+  const capped = await changedFiles(root, before, after, undefined, { previewBudgetMs: 0 });
+  assert.deepEqual(capped.map(file => [file.filePath, file.additions, file.deletions, file.diffText]), [
+    ['a.txt', 1, 1, full[0].diffText],
+    ['b.txt', 1, 1, '变更文件较多，已省略差异预览'],
+    ['c.txt', 1, 1, '变更文件较多，已省略差异预览'],
+  ]);
 });

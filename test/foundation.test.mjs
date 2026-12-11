@@ -157,6 +157,28 @@ test('默认技能目录区分用户与项目来源，并跳过指向项目外�
   ]);
 });
 
+test('技能扫描的技能数量与遍历目录数都有上限，触顶后保留按名称排序的前一部分', async t => {
+  const home = fixture(t);
+  const root = join(home, 'skills');
+  for (const name of ['a-1', 'a-2', 'a-3', 'a-4']) {
+    mkdirSync(join(root, name), { recursive: true });
+    writeFileSync(join(root, name, 'SKILL.md'), `---\nname: ${name}\n---\n${name}`);
+  }
+  const original = process.env.CREAONE_SKILL_DIRS;
+  process.env.CREAONE_SKILL_DIRS = root;
+  try {
+    const { scanSkills } = await import('../src/tools/skill-scanner.ts');
+    const names = async options => (await scanSkills([], new AbortController().signal, options)).map(skill => skill.name);
+    assert.deepEqual(await names(), ['a-1', 'a-2', 'a-3', 'a-4']);
+    assert.deepEqual(await names({ maxSkills: 3 }), ['a-1', 'a-2', 'a-3']);
+    // 根目录与每个技能目录各计一次：上限 3 时只走到前两个技能。
+    assert.deepEqual(await names({ maxDirectories: 3 }), ['a-1', 'a-2']);
+  } finally {
+    if (original === undefined) delete process.env.CREAONE_SKILL_DIRS;
+    else process.env.CREAONE_SKILL_DIRS = original;
+  }
+});
+
 test('整轮撤销先检测所有冲突，并逆序恢复重复修改和新文件', async t => {
   const { Store } = await import('../src/storage/db.ts');
   const { Snapshots } = await import('../src/storage/snapshots.ts');
