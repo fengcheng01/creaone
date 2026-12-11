@@ -60,3 +60,7 @@ Apple 芯片 Mac 下载 `CreaOne-<版本>-mac-arm64.dmg`，Intel 芯片 Mac 下�
 ## 检查更新
 
 在「设置 → 版本与更新」查看当前版本并点「立即检查更新」。默认使用 GitHub Releases 的 `latest.json`，团队有内网镜像时可修改更新清单地址，也可关闭启动时自动检查。新版本提示会打开相应平台的下载链接，请下载安装后手动更新。
+
+## 进阶配置
+
+需要把数据放到其它位置（`CREAONE_HOME`）、指定内网更新清单（`CREAONE_UPDATE_FEED_URL`）、连接内网 Magpie 模型网关（`CREAONE_MAGPIE_URL`）或调整 Worker 超时与审批等待时，在启动应用前设置相应环境变量即可。完整列表见 [README「本地运行与构建」](../README.md#本地运行与构建)。

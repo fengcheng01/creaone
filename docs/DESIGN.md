@@ -150,9 +150,11 @@ flowchart TB
 为了防止随着功能增长出现循环依赖与代码腐化，借鉴 Formicand 的架构护栏理念，在代码层强制约定依赖方向：
 
 1. **`src/shared/`（共享契约）**：只放 TypeScript 类型、Zod Schema、错误码与常量，不导入任何 Node/Electron/React 代码。
-2. **`src/runtime/`（Agent 运行时）**：只依赖 `src/shared/`、`src/storage/`、`src/tools/`；**严禁导入 Electron 主进程 API、HTTP 路由层或前端代码**（所有需要桌面端介入的能力如系统弹窗、浏览器操作、钥匙串读写均通过依赖注入接口 `HostBridge` 调用）。
+2. **`src/runtime/`（Agent 运行时）**：只依赖 `src/shared/`、`src/platform/`、`src/storage/`、`src/tools/`；**严禁导入 Electron 主进程 API、HTTP 路由层或前端代码**（所有需要桌面端介入的能力如系统弹窗、浏览器操作、钥匙串读写均通过依赖注入接口 `HostBridge` 调用）。
 3. **`src/tools/`（工具实现层）**：封装文件、Shell、办公文档、浏览器动作，不感知具体模型厂商与 UI 展示。
 4. **`src/renderer/`（React 前端）**：禁止直接导入 Node `fs`/`child_process` 或直连数据库，所有数据读写仅通过 HTTP/SSE 与有限的 `preload` 安全 IPC 桥完成。
+
+以上依赖方向由 `eslint.config.mjs` 的 `no-restricted-imports` 与 `no-restricted-syntax` 规则在 `npm run lint` 中强制，静态与动态 `import()` 均覆盖：`src/` 不得引用 `electron/` 与 `renderer/`；`src/shared/` 不得引用 Node 内置模块与其他后端层；`platform`、`storage`、`tools` 对 `src/runtime` 只允许类型引用；`renderer/src/` 对后端代码只允许 `import type`。规则本身由 `test/lint-boundaries.test.mjs` 守护。
 
 ---
 
@@ -403,6 +405,7 @@ Worker 的审批默认不限时。审批挂起期间不计入 `CREAONE_WORKER_TI
    * **全局个人扩展**：`~/.creaone/plugins/<plugin-id>/` 与 `~/.creaone/skills/<skill-id>/SKILL.md`；
    * **项目级扩展**：`<repo>/.creaone/skills/`（可随 Git 仓库提交，切入项目空间时自动识别）；
    * **零命令行管理**：支持在桌面设置页直接“可视化新建/编辑 Skill”、拖入插件文件夹或 `.zip` 安装本地插件、点击“热重载 / 禁用 / 卸载”，无需重启软件或手动编译。
+   * **目录覆盖**：启动前可用环境变量 `CREAONE_SKILL_DIRS` 与 `CREAONE_PLUGIN_DIRS` 指定技能与本地插件的扫描目录，完整说明见 README「本地运行与构建」。
 
 #### 3) 标准 `plugin.json` 清单示例
 
@@ -486,7 +489,7 @@ Worker 的审批默认不限时。审批挂起期间不计入 `CREAONE_WORKER_TI
   * macOS：`DMG 安装包 (.dmg)`（同时支持 Apple Silicon `arm64` 与 Intel `x64` 或 Universal 构建）。
 * **自动化构建**：配置 GitHub Actions 双端流水线（`windows-latest` + `macos-latest`），打 Tag 即自动生成双端安装包到 Release（或内网下载页）。
 * **无签名放行指引**：早期内部内测不购买商业代码签名证书，安装包分发时随附两步图文指引（Windows SmartScreen 点“更多信息 → 仍要运行”；macOS 在“系统设置 → 隐私与安全性”点击“仍要打开”）。
-* **轻量更新检查**：启动或点击“检查更新”时请求一次静态 `latest.json`（GitHub Release 或内网地址），发现新版本仅在左下角温和提示并提供下载跳转，不强行中断当前工作。
+* **轻量更新检查**：启动或点击“检查更新”时请求一次静态 `latest.json`（GitHub Release 或内网地址），发现新版本仅在左下角温和提示并提供下载跳转，不强行中断当前工作。清单地址默认取设置页的配置，可被启动前的环境变量 `CREAONE_UPDATE_FEED_URL` 覆盖。
 
 ---
 
@@ -541,7 +544,7 @@ creaone/
 └── package.json
 ```
 
-> **运行期用户数据与扩展目录**（位于 `~/.creaone/`）：包含 `creaone.db`（SQLite）、`snapshots/`（代码修改快照）、`team-extensions/`（团队配置包同步的插件与技能）、`plugins/`（用户自行安装的本地插件）与 `skills/`（用户自定义 Skills）。
+> **运行期用户数据与扩展目录**（默认位于 `~/.creaone/`，可用环境变量 `CREAONE_HOME` 重定向）：包含 `creaone.sqlite`（SQLite）、`snapshots/`（代码修改快照）、`attachments/`（对话附件）、`exports/`（导出到运行时目录的办公文档）、`worktrees/`（后台任务的隔离工作树）、`team-extensions/`（团队配置包同步的插件与技能）、`plugins/`（用户自行安装的本地插件）与 `skills/`（用户自定义 Skills）。
 
 ### 9.2 SQLite 核心数据模型概览（开启 WAL 模式）
 

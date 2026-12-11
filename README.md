@@ -96,6 +96,17 @@ npm start
 
 `CREAONE_APPROVAL_TIMEOUT_MS` 控制普通对话的审批等待上限，默认 120 秒，设为 `0` 表示一直等到用户处理。
 
+其余环境变量同样在启动应用前设置，多个目录用路径分隔符分隔（Windows 为 `;`，macOS 为 `:`，技能目录也接受 `;`）：
+
+| 变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `CREAONE_HOME` | `~/.creaone` | 运行期数据目录，存放 SQLite 数据库、插件、技能、附件、文件快照、导出文件与隔离工作树。 |
+| `CREAONE_SKILL_DIRS` | 用户目录下的 `.creaone/skills`、`.agents/skills`、`.gemini/antigravity/builtin/skills`、`.gemini/config/skills`、`.claude/skills`、`.codex/skills`，以及各工作空间下的 `.creaone/skills`、`.agents/skills` | 技能扫描目录。设置后只扫描这些目录，不再扫描工作空间内的项目级技能；设为空字符串即关闭扫描。 |
+| `CREAONE_PLUGIN_DIRS` | `<数据目录>/plugins` | 追加的本地插件目录。内置插件与 `<数据目录>/team-extensions` 始终加载，经安装接口装入默认目录的插件也会继续读取。 |
+| `CREAONE_UPDATE_FEED_URL` | 设置页中的更新清单地址 | 检查更新时默认请求的 `latest.json` 地址；请求中显式指定的地址优先。 |
+| `CREAONE_MAGPIE_URL` | `http://127.0.0.1:3425` | Magpie 模型网关地址，用于探测网关状态与发现模型。须为不含凭证的 HTTP 或 HTTPS 地址，末尾的 `/v1` 可省略。 |
+| `CREAONE_ISLAND_BRIDGE_PATH` | Windows 为 `%APPDATA%\com.epoint.SplitMergeTool\island\external-agents.json`，其余平台不启用 | Island 状态桥接文件，运行时把会话、任务与待审批状态写入该文件，供外部悬浮面板读取。 |
+
 ---
 
 ## 权限模式与审批
