@@ -496,7 +496,7 @@ Worker 的审批默认不限时。审批挂起期间不计入 `CREAONE_WORKER_TI
   * **开发者工具**：打包版默认关闭。排查问题时在启动前设置 `CREAONE_DEVTOOLS=1`，工作台加载完成后自动打开，之后可用 `Ctrl+Shift+I`（macOS 为 `Cmd+Option+I`）开关。
   * **保险丝**（`electron-builder.yml`）：禁止 `ELECTRON_RUN_AS_NODE`、`NODE_OPTIONS` 与调试端口，加密 Cookie 存储，并开启 ASAR 完整性校验、只从 `app.asar` 加载应用。安装目录里的应用代码不论改动头部还是单个文件的内容，应用都无法启动。
   * **file:// 协议的额外权限保持默认开启**：渲染层由 `file://` 从 `app.asar` 加载，关闭后页面无法加载（已实测）。页面脚本读取本地文件的风险由内容安全策略拦截。
-* **轻量更新检查**：启动或点击“检查更新”时请求一次静态 `latest.json`（GitHub Release 或内网地址），发现新版本仅在左下角温和提示并提供下载跳转，不强行中断当前工作。清单地址默认取设置页的配置，可被启动前的环境变量 `CREAONE_UPDATE_FEED_URL` 覆盖。
+* **轻量更新检查**：启动或点击“检查更新”时请求一次静态 `latest.json`（GitHub Release 或内网地址），发现新版本仅在左下角温和提示并提供下载跳转，不强行中断当前工作。清单地址不在界面展示：默认用内置地址，部署方可在启动前用环境变量 `CREAONE_UPDATE_FEED_URL` 指向内网镜像；界面只保留「启动时自动检查」开关。
 
 ---
 

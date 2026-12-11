@@ -39,15 +39,11 @@ export const AboutUpdateTab: React.FC = () => {
     pushToast
   } = useWorkbench();
 
-  const [feedUrlInput, setFeedUrlInput] = useState(
-    "https://github.com/fengcheng01/creaone/releases/latest/download/latest.json"
-  );
   const [autoCheckInput, setAutoCheckInput] = useState(true);
   const [openingExternal, setOpeningExternal] = useState(false);
 
   useEffect(() => {
     if (updateConfig) {
-      setFeedUrlInput(updateConfig.feedUrl);
       setAutoCheckInput(updateConfig.autoCheckOnStartup);
     }
   }, [updateConfig]);
@@ -71,13 +67,10 @@ export const AboutUpdateTab: React.FC = () => {
     }
   };
 
-  /** 保存更新清单源与启动自检配置 */
+  /** 保存启动自检配置（更新源由部署方配置，界面不展示） */
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
-    await saveUpdateConfig({
-      feedUrl: feedUrlInput.trim(),
-      autoCheckOnStartup: autoCheckInput
-    });
+    await saveUpdateConfig({ autoCheckOnStartup: autoCheckInput });
   };
 
   const downloadEntries = updateCheckResult?.downloads
@@ -103,14 +96,14 @@ export const AboutUpdateTab: React.FC = () => {
             type="button"
             className="btn btn-accent"
             disabled={checkingUpdate}
-            onClick={() => void checkAppUpdate({ feedUrl: feedUrlInput.trim() || undefined })}
+            onClick={() => void checkAppUpdate()}
           >
             {checkingUpdate ? "检查中…" : "立即检查更新"}
           </button>
         </div>
 
         <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          支持通过 GitHub Releases 或团队内网静态 <code>latest.json</code> 清单进行轻量版本对比。检测到新版本后将温和提醒并引导下载，不进行后台静默强制替换。
+          检测到新版本后将温和提醒并引导下载，不进行后台静默强制替换。
         </div>
       </div>
 
@@ -193,18 +186,9 @@ export const AboutUpdateTab: React.FC = () => {
         </div>
 
         <div className="form-grid">
-          <label className="form-field">
-            <span className="form-label">版本清单 URL（latest.json）</span>
-            <input
-              type="text"
-              className="form-input"
-              style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
-              value={feedUrlInput}
-              onChange={(e) => setFeedUrlInput(e.target.value)}
-              placeholder="https://github.com/fengcheng01/creaone/releases/latest/download/latest.json"
-              required
-            />
-          </label>
+          <p style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6, margin: 0 }}>
+            更新源由部署方统一配置，界面不展示也无需填写；团队使用内网镜像时，由管理员在启动应用前配置好即可。
+          </p>
 
           <label className="about-checkbox-row">
             <input
@@ -218,14 +202,6 @@ export const AboutUpdateTab: React.FC = () => {
         </div>
 
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button
-            type="button"
-            className="btn btn-subtle"
-            disabled={checkingUpdate || !feedUrlInput.trim()}
-            onClick={() => void checkAppUpdate({ feedUrl: feedUrlInput.trim() })}
-          >
-            用当前地址检测
-          </button>
           <button type="submit" className="btn btn-accent" disabled={savingUpdateConfig}>
             {savingUpdateConfig ? "保存中…" : "保存配置"}
           </button>

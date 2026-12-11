@@ -103,7 +103,7 @@ npm start
 | `CREAONE_HOME` | `~/.creaone` | 运行期数据目录，存放 SQLite 数据库、插件、技能、附件、文件快照、导出文件与隔离工作树。 |
 | `CREAONE_SKILL_DIRS` | 用户目录下的 `.creaone/skills`、`.agents/skills`、`.gemini/antigravity/builtin/skills`、`.gemini/config/skills`、`.claude/skills`、`.codex/skills`，以及各工作空间下的 `.creaone/skills`、`.agents/skills` | 技能扫描目录。设置后只扫描这些目录，不再扫描工作空间内的项目级技能；设为空字符串即关闭扫描。 |
 | `CREAONE_PLUGIN_DIRS` | `<数据目录>/plugins` | 追加的本地插件目录。内置插件与 `<数据目录>/team-extensions` 始终加载，经安装接口装入默认目录的插件也会继续读取。 |
-| `CREAONE_UPDATE_FEED_URL` | 设置页中的更新清单地址 | 检查更新时默认请求的 `latest.json` 地址；请求中显式指定的地址优先。 |
+| `CREAONE_UPDATE_FEED_URL` | 内置的发布清单地址 | 检查更新时请求的 `latest.json` 地址。界面不展示更新源，团队使用内网镜像时由管理员在启动应用前设置此变量。 |
 | `CREAONE_MAGPIE_URL` | `http://127.0.0.1:3425` | Magpie 模型网关地址，用于探测网关状态与发现模型。须为不含凭证的 HTTP 或 HTTPS 地址，末尾的 `/v1` 可省略。 |
 | `CREAONE_ISLAND_BRIDGE_PATH` | Windows 为 `%APPDATA%\com.epoint.SplitMergeTool\island\external-agents.json`，其余平台不启用 | Island 状态桥接文件，运行时把会话、任务与待审批状态写入该文件，供外部悬浮面板读取。 |
 | `CREAONE_DEVTOOLS` | 未设置 | 设为 `1` 时，打包版保留 Electron 开发者工具：工作台加载完成后自动打开，之后可用 `Ctrl+Shift+I`（macOS 为 `Cmd+Option+I`）开关。仅用于排查界面问题，日常使用不要设置；`npm start` 的开发模式下始终可用。 |
