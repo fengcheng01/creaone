@@ -206,6 +206,11 @@ test('支持注入 MCP 的外部引擎能拿到历史回查工具，交接提示
       signal: AbortSignal.timeout(15000),
     })).json();
     const { data: workspace } = await api('/workspaces', 'POST', { name: '项目', kind: 'coding', rootPath: root });
+    // 外部引擎必须显式指定可执行文件：本机是否装了同名命令行程序不应影响用例结果。
+    for (const id of ['codex', 'claude-code']) {
+      const result = await api('/harnesses/' + id + '/config', 'PATCH', { executablePath: process.execPath });
+      assert.equal(result.code, 0, result.message);
+    }
     const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id });
     const path = '/sessions/' + session.id;
     const turn = async (harnessId, content) => {
