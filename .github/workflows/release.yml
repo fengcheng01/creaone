@@ -85,6 +85,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          # 同一标签重发时先移除旧 Release，避免 installers 与标签指向的代码不一致或发布撞名。
+          gh release delete "$GITHUB_REF_NAME" --yes 2>/dev/null || true
           gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body > release-notes.md
           node scripts/release-manifest.mjs installers release-notes.md
           release_flags=()
