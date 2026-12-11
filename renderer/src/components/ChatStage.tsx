@@ -4,7 +4,7 @@
  * L2/L3 风险审批卡、会话压缩摘要卡、/ 斜杠命令面板、右下角模型选择器与底部 Harness 遥测栏
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiClient } from "../api/client";
 import {
   resolveSceneMeta,
@@ -158,6 +158,9 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
   }
 ];
 
+/** 没有协同任务的回合共用同一个空数组，保证传给消息卡片的引用稳定 */
+const EMPTY_TASKS: AgentTaskRecord[] = [];
+
 /** 将普通文本中的行内反引号片段转为 <code> 元素渲染 */
 function renderInlineCodeText(text: string): React.ReactNode {
   const parts = text.split(/(`[^`\n]+`)/g);
@@ -170,7 +173,7 @@ function renderInlineCodeText(text: string): React.ReactNode {
 }
 
 /** 会话压缩摘要分割卡片组件（区分自动换窗摘要与手动 /compact 压缩） */
-const CompactedSummaryCard: React.FC<{ entry: ChatEntry }> = ({ entry }) => {
+const CompactedSummaryCard: React.FC<{ entry: ChatEntry }> = memo(function CompactedSummaryCard({ entry }) {
   const [expanded, setExpanded] = useState(false);
   const isAuto = Boolean(entry.compactAuto);
 
@@ -212,13 +215,13 @@ const CompactedSummaryCard: React.FC<{ entry: ChatEntry }> = ({ entry }) => {
       </div>
     </div>
   );
-};
+});
 
 /** 引擎切换时间线分隔卡组件 */
 const HarnessSwitchedCard: React.FC<{
   entry: ChatEntry;
   harnesses: HarnessInfo[];
-}> = ({ entry, harnesses }) => {
+}> = memo(function HarnessSwitchedCard({ entry, harnesses }) {
   const sw = entry.harnessSwitch;
   if (!sw) {
     return (
@@ -251,7 +254,7 @@ const HarnessSwitchedCard: React.FC<{
       </div>
     </div>
   );
-};
+});
 
 /** 多 Agent 协同任务卡片列表组件 */
 const AgentTaskCardsBlock: React.FC<{
@@ -498,7 +501,10 @@ const PendingApprovalCard: React.FC<{
   );
 };
 
-/** 单个助手轮次卡片组件 */
+/**
+ * 单个助手轮次卡片组件。记忆化：流式输出时只有内容变化的那一张重渲染，历史消息整段跳过；
+ * 传给它的回调与数组因此都必须保持引用稳定。
+ */
 const AssistantMessageCard: React.FC<{
   entry: ChatEntry;
   scenes: SceneConfig[];
@@ -511,7 +517,7 @@ const AssistantMessageCard: React.FC<{
   onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
-}> = ({
+}> = memo(function AssistantMessageCard({
   entry,
   scenes,
   harnesses,
@@ -523,7 +529,7 @@ const AssistantMessageCard: React.FC<{
   onResolveApproval,
   onCancelTask,
   onViewDiff
-}) => {
+}) {
   const [traceOpen, setTraceOpen] = useState(false);
   const [reasoningOpen, setReasoningOpen] = useState(false);
   const [historyApprovalsOpen, setHistoryApprovalsOpen] = useState(false);
@@ -812,7 +818,7 @@ const AssistantMessageCard: React.FC<{
       </div>
     </div>
   );
-};
+});
 
 export const ChatStage: React.FC = () => {
   const {
@@ -1075,12 +1081,15 @@ export const ChatStage: React.FC = () => {
     return items;
   }, [chatEntries, sessionWorkflows, activeSession?.id]);
 
-  const handleOpenTaskDiffPanel = () => {
+  const handleOpenTaskDiffPanel = useCallback(() => {
     if (rightCollapsed) {
       toggleRightPanel();
     }
     setRightTab("diff");
-  };
+  }, [rightCollapsed, toggleRightPanel, setRightTab]);
+
+  /** 链接打开失败的统一提示；引用保持稳定，历史消息卡片才能跳过重渲染 */
+  const handleLinkError = useCallback((message: string) => pushToast(message, "error"), [pushToast]);
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1692,10 +1701,10 @@ export const ChatStage: React.FC = () => {
     "点击执行 /compact 压缩历史"
   ].join("\n");
 
-  const handleContinueRemainingSteps = () => {
+  const handleContinueRemainingSteps = useCallback(() => {
     if (isStreaming || sending) return;
     void sendMessage("请继续执行上面尚未完成的剩余步骤，并在完成后汇总最终结果。");
-  };
+  }, [isStreaming, sending, sendMessage]);
 
   return (
     <main className="main-stage">
@@ -1758,7 +1767,7 @@ export const ChatStage: React.FC = () => {
                   onOpenDiffPanel={handleOpenTaskDiffPanel}
                   onOpenStudio={() => openOrchestratorStudio("runtime", null, item.run.id)}
                   onOpenDoc={(title, content) => setDocViewer({ title, content })}
-                  onLinkError={(msg) => pushToast(msg, "error")}
+                  onLinkError={handleLinkError}
                 />
               );
             }
@@ -1821,11 +1830,11 @@ export const ChatStage: React.FC = () => {
                 entry={entry}
                 scenes={scenes}
                 harnesses={harnesses}
-                tasks={entry.turnId ? (tasksByTurnId.get(entry.turnId) ?? []) : []}
+                tasks={entry.turnId ? (tasksByTurnId.get(entry.turnId) ?? EMPTY_TASKS) : EMPTY_TASKS}
                 taskProgressMap={taskProgressMap}
                 streamingBusy={isStreaming || sending}
                 onContinueSteps={handleContinueRemainingSteps}
-                onLinkError={(msg) => pushToast(msg, "error")}
+                onLinkError={handleLinkError}
                 onResolveApproval={resolveApproval}
                 onCancelTask={cancelAgentTask}
                 onViewDiff={handleOpenTaskDiffPanel}
@@ -3003,7 +3012,7 @@ export const ChatStage: React.FC = () => {
               </button>
             </div>
             <div className="doc-viewer-body">
-              <MarkdownRenderer content={docViewer.content} onLinkError={(msg) => pushToast(msg, "error")} />
+              <MarkdownRenderer content={docViewer.content} onLinkError={handleLinkError} />
             </div>
           </aside>
         </div>

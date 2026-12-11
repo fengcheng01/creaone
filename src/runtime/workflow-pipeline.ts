@@ -6,7 +6,7 @@ import { NATIVE_HARNESS } from '../shared/contract.ts';
 import type {
   AgentTaskRecord, AttachmentInput, HarnessId, OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole,
   OrchestrationProfile, OrchestrationRoleId, Publish, WorkflowApproveInput, WorkflowHaltReason, WorkflowReviewIssue,
-  WorkflowGraphEdgeKind, WorkflowRetryStageInput, WorkflowReviewRound, WorkflowRun, WorkflowRunMode, WorkflowRunStatus,
+  WorkflowGraphEdgeKind, WorkflowRetryStageInput, WorkflowRetryStageResult, WorkflowReviewRound, WorkflowRun, WorkflowRunMode, WorkflowRunStatus,
   WorkflowStageRecord, WorkflowStartInput, WorkflowTraceEntry,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
@@ -369,12 +369,20 @@ export class WorkflowPipelineEngine {
     const execution = { run, context, controller, done: Promise.withResolvers<void>(), attachmentsContext,
       requireImplementationFiles: this.store.workspace(workspaceId).kind === 'coding' };
     this.active.set(sessionId, execution);
-    this.publish(run);
-    // 默认「新会话」且用户未改名时，基于本次编排需求异步总结会话标题（失败降级提炼）。
-    this.titles.schedule(sessionId, {
-      prompt: run.prompt,
-      fallbackLabel: run.mode === 'review_only' ? '工作区代码审测' : '协同编排任务',
-    });
+    try {
+      this.publish(run);
+      // 默认「新会话」且用户未改名时，基于本次编排需求异步总结会话标题（失败降级提炼）。
+      this.titles.schedule(sessionId, {
+        prompt: run.prompt,
+        fallbackLabel: run.mode === 'review_only' ? '工作区代码审测' : '协同编排任务',
+      });
+    } catch (error) {
+      // 登记之后的收尾步骤失败时，不能把会话留在「有活跃流水线」：撤销登记并把这次运行标记为失败。
+      this.active.delete(sessionId);
+      execution.controller.abort();
+      this.store.updateWorkflowRun(run.id, { status: 'failed', errorMessage: apiError(error).message });
+      throw error;
+    }
     queueMicrotask(() => {
       void this.execute(execution).then(execution.done.resolve, execution.done.reject);
       void execution.done.promise.catch(() => {});
@@ -385,8 +393,9 @@ export class WorkflowPipelineEngine {
   /**
    * 对已停止的某次运行单独重跑某个阶段（可就地覆盖该阶段的引擎/模型/思考等级）。
    * 仅重跑目标阶段，成功则记录新阶段结果（实现阶段在隔离工作树下会合并改动），并把运行状态恢复到重跑前的终态，避免误把整条运行标记完成。
+   * 重跑失败同样恢复到重跑前的终态，不改写原有的失败原因：这次重跑的失败原因随结果单独返回，供界面提示；阶段列表里保留失败的阶段记录。
    */
-  async retryStage(runId: string, role: OrchestrationRoleId, override?: WorkflowRetryStageInput): Promise<WorkflowRun> {
+  async retryStage(runId: string, role: OrchestrationRoleId, override?: WorkflowRetryStageInput): Promise<WorkflowRetryStageResult> {
     const run = this.store.workflowRun(runId);
     const sessionId = run.sessionId;
     // 与「启动流水线」一致：会话流水线未结束，或存在进行中的聊天轮次/协同任务时不得重跑，避免并发写同一工作区。
@@ -415,14 +424,16 @@ export class WorkflowPipelineEngine {
     const priorPhase = run.currentPhase;
     this.active.set(sessionId, execution);
     const runningStatus: WorkflowRunStatus = phase === 'planning' ? 'planning' : phase === 'reviewing' ? 'reviewing' : 'implementing';
-    this.update(execution, { profileSnapshot: profile, status: runningStatus, currentPhase: runningStatus, loopTriggered: false });
     try {
+      // 标记运行中与后续阶段执行同在清理块内：这里的写库一旦失败，也不能把会话留在「有活跃流水线」的状态。
+      this.update(execution, { profileSnapshot: profile, status: runningStatus, currentPhase: runningStatus, loopTriggered: false });
       if (role === 'frontend' || role === 'backend') {
         const outcome = await this.implement(execution, 'fixing', [role], isolated);
         if (outcome) {
+          // 重跑留下的合并冲突需要用户处理新的工作树，属于新的终态，按实际结果记录。
           this.update(execution, { status: outcome.status as WorkflowRunStatus, currentPhase: outcome.status,
             haltReason: outcome.haltReason ?? null, errorMessage: outcome.errorMessage ?? null });
-          return execution.run;
+          return { run: execution.run, retryError: null };
         }
       } else {
         const instructions = role === 'planner'
@@ -437,16 +448,17 @@ export class WorkflowPipelineEngine {
       // 重跑成功：清除过期错误/熔断原因，避免顶部横幅继续显示旧的失败原因（如“等待引擎响应超时”）。
       const restoredStatus: WorkflowRunStatus = priorStatus === 'failed' ? 'halted' : priorStatus;
       this.update(execution, { status: restoredStatus, currentPhase: priorPhase, errorMessage: null, haltReason: null });
-      return execution.run;
+      return { run: execution.run, retryError: null };
     } catch (error) {
-      this.update(execution, {
-        status: controller.signal.aborted ? 'cancelled' : priorStatus === 'failed' ? 'failed' : 'halted',
-        currentPhase: priorPhase, errorMessage: apiError(error).message,
-      });
-      return execution.run;
+      // 重跑失败或被中止：运行回到重跑前的终态，原有的失败原因保持不变。
+      const retryError = controller.signal.aborted ? '重跑已中止' : apiError(error).message;
+      this.update(execution, { status: priorStatus, currentPhase: priorPhase });
+      return { run: execution.run, retryError };
     } finally {
       this.active.delete(sessionId);
       this.options.island?.clearWorkflowGate(run.id);
+      // 中止与关闭流程会等待这次执行退出，重跑结束后必须给出信号。
+      execution.done.resolve();
     }
   }
 
@@ -549,6 +561,8 @@ export class WorkflowPipelineEngine {
     } finally {
       this.active.delete(sessionId);
       this.options.island?.clearWorkflowGate(run.id);
+      // 中止与关闭流程会等待这次执行退出，继续结束后必须给出信号。
+      execution.done.resolve();
     }
   }
 

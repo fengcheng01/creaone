@@ -513,6 +513,11 @@ export const workflowRetryStageSchema = z.strictObject({
   harnessId: id.optional(), modelId: label.optional(), reasoning: reasoningLevelSchema.optional(),
 });
 export type WorkflowRetryStageInput = z.infer<typeof workflowRetryStageSchema>;
+/** 单独重跑某阶段的结果：运行保持重跑前的终态与失败原因；retryError 是这次重跑自身的失败原因，成功时为 null。 */
+export interface WorkflowRetryStageResult {
+  run: WorkflowRun;
+  retryError: string | null;
+}
 /** 继续流水线时的可选参数：提高审测轮次上限（在现有 maxRounds 基础上增加） */
 export const workflowContinueSchema = z.strictObject({
   extraRounds: z.number().int().min(0).max(10).optional(),

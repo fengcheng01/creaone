@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { apiClient } from "../src/api/client.ts";
 import { preserveStreamingTurns } from "../src/utils/harness.ts";
+import { applyStreamBatches, createStreamBatcher } from "../src/utils/streamBatch.ts";
 
 test("会话流用最后收到的 ID 重连，忽略重复帧并在缓冲缺口重置游标", (t) => {
   const sources = [];
@@ -58,4 +59,62 @@ test("历史补拉保留进行中的增量，结束后以已保存的输出为�
   const finished = { role: "assistant", turnId: "t", isStreaming: false, content: "完整回复" };
   assert.deepEqual(preserveStreamingTurns([live], [placeholder]), [live]);
   assert.deepEqual(preserveStreamingTurns([live], [finished]), [finished]);
+});
+
+test("非增量事件派发前先通知订阅方应用攒下的增量，增量事件之间不打断攒批", (t) => {
+  const sources = [];
+  class Source extends EventTarget {
+    constructor() {
+      super();
+      sources.push(this);
+    }
+    close() {}
+    send(type, payload) {
+      this.seq = (this.seq ?? 0) + 1;
+      this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(payload), lastEventId: String(this.seq) }));
+    }
+  }
+  const originalEventSource = globalThis.EventSource;
+  globalThis.EventSource = Source;
+  globalThis.window = globalThis;
+  t.after(() => {
+    globalThis.EventSource = originalEventSource;
+    delete globalThis.window;
+    apiClient.setConfig({ baseUrl: "", token: "" });
+  });
+  t.mock.method(globalThis, "setTimeout", () => 1);
+  t.mock.method(globalThis, "clearTimeout", () => {});
+
+  apiClient.setConfig({ baseUrl: "http://localhost:47123", token: "" });
+  const before = [];
+  let content = "";
+  let seenAtCompletion = "";
+  const batcher = createStreamBatcher({
+    intervalMs: 50,
+    schedule: () => 1,
+    cancel: () => {},
+    apply: (batches) => { content = applyStreamBatches([{ id: "turn-t", role: "assistant", turnId: "t", content, toolCalls: [], approvals: [] }], batches)[0].content; },
+  });
+  const unsubscribe = apiClient.subscribeSessionStream("session", {
+    beforeEvent: (name) => { before.push(name); batcher.flush(); },
+    onTextDelta: (p) => batcher.push(p.turnId, "text", p.delta),
+    onReasoningDelta: (p) => batcher.push(p.turnId, "reasoning", p.delta),
+    onToolCall: () => {},
+    onTurnCompleted: () => { seenAtCompletion = content; },
+  });
+  t.after(unsubscribe);
+
+  const [source] = sources;
+  source.send("text_delta", { turnId: "t", delta: "甲" });
+  source.send("reasoning_delta", { turnId: "t", delta: "思" });
+  assert.deepEqual(before, [], "增量事件不触发提前应用");
+  assert.equal(content, "");
+
+  source.send("tool_call", { callId: "c1" });
+  assert.deepEqual(before, ["tool_call"]);
+  assert.equal(content, "甲");
+  source.send("turn_completed", {});
+  source.send("heartbeat", { ts: 1 });
+  assert.deepEqual(before, ["tool_call", "turn_completed", "heartbeat"]);
+  assert.equal(seenAtCompletion, "甲");
 });

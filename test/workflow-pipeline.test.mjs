@@ -391,18 +391,129 @@ test('继续运行与重跑审测阶段遇到无效审测 JSON 时同样原地�
   sequence.length = 0;
   const retried = await f.api(f.workflow + started.id + '/stages/reviewer/retry', 'POST', {});
   assert.equal(retried.code, 0, retried.message);
-  assert.equal(retried.data.status, 'completed');
+  assert.equal(retried.data.run.status, 'completed');
+  assert.equal(retried.data.retryError, null);
   assert.deepEqual(sequence, ['[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
-  assert.deepEqual(retried.data.reviews.map(item => item.passed), [false, true, true]);
+  assert.deepEqual(retried.data.run.reviews.map(item => item.passed), [false, true, true]);
   // 连续两次无效：以明确错误结束，不追加假日志轮次，也不派发返工。
   sequence.length = 0;
   alwaysInvalid = true;
   const failed = await f.api(f.workflow + started.id + '/stages/reviewer/retry', 'POST', {});
   assert.equal(failed.code, 0, failed.message);
-  assert.equal(failed.data.status, 'halted');
-  assert.match(failed.data.errorMessage, /审测代理未输出有效的审测 JSON 结果/u);
-  assert.deepEqual(failed.data.reviews.map(item => item.passed), [false, true, true]);
+  // 重跑失败不改写运行原有的终态：失败原因随结果单独返回，阶段列表里保留这次失败的记录。
+  assert.equal(failed.data.run.status, 'completed');
+  assert.equal(failed.data.run.errorMessage, null);
+  assert.match(failed.data.retryError, /审测代理未输出有效的审测 JSON 结果/u);
+  assert.deepEqual(failed.data.run.reviews.map(item => item.passed), [false, true, true]);
+  assert.equal(failed.data.run.stages.filter(stage => stage.phase === 'reviewing').at(-1).status, 'failed');
   assert.deepEqual(sequence, ['[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
+});
+
+test('重跑失败保留运行原有的终态与失败原因，重跑自身的错误单独返回', { timeout: 30000 }, async t => {
+  let planOk = true;
+  const f = await fixture(t, ({ task }) => {
+    const key = task.split('\n', 1)[0];
+    if (key.startsWith('[planning/')) return planOk ? plan : '';
+    if (key.startsWith('[reviewing/')) return '没有结构化结果';
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  const { data: started } = await f.launch('验证重跑失败保留终态');
+  const failed = await f.latest(item => item.id === started.id && terminal(item));
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.errorMessage, /审测代理未输出有效的审测 JSON 结果/u);
+
+  // 规划阶段重跑失败（规划代理没有输出）：运行仍是失败，原因还是原来那一条。
+  planOk = false;
+  const retried = await f.api(f.workflow + started.id + '/stages/planner/retry', 'POST', {});
+  assert.equal(retried.code, 0, retried.message);
+  assert.equal(retried.data.run.status, 'failed');
+  assert.equal(retried.data.run.errorMessage, failed.errorMessage);
+  assert.match(retried.data.retryError, /规划代理未输出规格书/u);
+  assert.equal(retried.data.run.stages.filter(stage => stage.phase === 'planning').at(-1).status, 'failed');
+  // 规划恢复后重跑成功：失败的运行转为暂停等待继续，过期的错误一并清除。
+  planOk = true;
+  const recovered = await f.api(f.workflow + started.id + '/stages/planner/retry', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  assert.equal(recovered.data.retryError, null);
+  assert.equal(recovered.data.run.status, 'halted');
+  assert.equal(recovered.data.run.errorMessage, null);
+});
+
+test('继续或重跑进行中可以中止且请求会返回，关闭运行时不会挂起', { timeout: 60000 }, async t => {
+  let hold;
+  let reviews = 0;
+  const f = await fixture(t, async context => {
+    const key = context.task.split('\n', 1)[0];
+    const text = key.startsWith('[planning/') ? plan
+      : key.startsWith('[reviewing/') ? hold ? await hold.promise : ++reviews === 1 ? review(issue('backend')) : review()
+        : '完成';
+    // 被中止或关闭后连接可能已断开，此时不再写响应。
+    return context.res.destroyed ? false : text;
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  const { data: started } = await f.launch('验证进行中中止');
+  const halted = await f.latest(item => item.id === started.id && terminal(item));
+  assert.equal(halted.haltReason, 'max_rounds_exceeded');
+  const stalled = () => f.latest(item => item.id === started.id && item.status === 'reviewing');
+  const abort = () => Promise.race([f.api(f.workflow + started.id + '/abort', 'POST', {}), delay(8000, undefined, { ref: false })]);
+
+  // 继续运行卡在审测：中止请求要能返回。
+  hold = Promise.withResolvers();
+  const continuing = f.api(f.workflow + started.id + '/continue', 'POST', { extraRounds: 1 });
+  await stalled();
+  const aborted = await abort();
+  assert.notEqual(aborted, null, '继续运行期间的中止请求没有返回');
+  assert.equal(aborted.data.aborted, true);
+  hold.resolve(review());
+  assert.equal((await continuing).data.status, 'cancelled');
+
+  // 重跑卡在审测：中止后运行回到重跑前的终态，结果里标明重跑已中止。
+  hold = Promise.withResolvers();
+  const retrying = f.api(f.workflow + started.id + '/stages/reviewer/retry', 'POST', {});
+  await stalled();
+  const retriedAbort = await abort();
+  assert.notEqual(retriedAbort, null, '重跑期间的中止请求没有返回');
+  assert.equal(retriedAbort.data.aborted, true);
+  hold.resolve(review());
+  const retried = await retrying;
+  assert.equal(retried.code, 0, retried.message);
+  assert.equal(retried.data.run.status, 'cancelled');
+  assert.equal(retried.data.retryError, '重跑已中止');
+
+  // 重跑进行中关闭运行时：关闭流程会等待这次重跑退出，不能挂起。
+  hold = Promise.withResolvers();
+  void f.api(f.workflow + started.id + '/stages/reviewer/retry', 'POST', {}).catch(() => null);
+  await stalled();
+  await Promise.race([f.restart(), delay(15_000, undefined, { ref: false }).then(() => { throw new Error('重跑进行中关闭运行时挂起'); })]);
+  hold.resolve(review());
+});
+
+test('重跑在标记运行中时写库失败，不会把会话留在有活跃流水线的状态', { timeout: 15000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-retry-write-failure-'));
+  const store = new Store(home);
+  t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const run = store.createWorkflowRun({ sessionId, workspaceId: PERSONAL_WORKSPACE_ID, turnId: 'turn-retry', mode: 'full', prompt: '重跑',
+    status: 'completed', currentPhase: 'completed', maxRounds: 1, profileSnapshot: store.orchestrationProfile(),
+    graphSnapshot: undefined, activeEdgeIds: [], loopTriggered: false });
+  const pipeline = new WorkflowPipelineEngine({ store, orchestrator: {}, assertSessionIdle: () => {}, publish: () => {}, registry: { has: () => true } });
+  const updateWorkflowRun = store.updateWorkflowRun.bind(store);
+  let failures = 1;
+  store.updateWorkflowRun = (id, patch) => {
+    if (failures-- > 0) throw new Error('disk full');
+    return updateWorkflowRun(id, patch);
+  };
+
+  // 写库只失败一次：重跑以失败结束，运行保持原终态，会话不再被判定为有活跃流水线。
+  const result = await pipeline.retryStage(run.id, 'reviewer');
+  assert.equal(result.run.status, 'completed');
+  assert.equal(typeof result.retryError, 'string');
+  assert.equal(pipeline.hasActiveRun(sessionId), false);
+  // 持续失败时错误向上抛出，但活跃标记同样被清理。
+  failures = Infinity;
+  await assert.rejects(pipeline.retryStage(run.id, 'reviewer'), /disk full/u);
+  assert.equal(pipeline.hasActiveRun(sessionId), false);
 });
 
 test('继续不会执行任何阶段时明确报错且不重复落账；聊天轮次进行中不得重跑阶段或继续', { timeout: 30000 }, async t => {

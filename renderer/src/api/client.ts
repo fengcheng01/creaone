@@ -134,9 +134,11 @@ import type {
   WorkflowGraphsState,
   WorkflowRun,
   WorkflowRetryStageInput,
+  WorkflowRetryStageResult,
   Workspace,
   WorktreeReadyPayload
 } from "../types/contract";
+import { INCREMENTAL_STREAM_EVENTS } from "../utils/streamBatch.ts";
 
 const DEV_STORAGE_KEY = "creaone.devRuntimeConfig";
 
@@ -907,9 +909,9 @@ class CreaOneApiClient {
     });
   }
 
-  /** 单独重跑某次运行的某个阶段（可就地覆盖引擎/模型/思考等级） */
-  public retryWorkflowStage(runId: string, role: string, input: WorkflowRetryStageInput): Promise<WorkflowRun> {
-    return this.request<WorkflowRun>(`/workflows/${encodeURIComponent(runId)}/stages/${encodeURIComponent(role)}/retry`, {
+  /** 单独重跑某次运行的某个阶段（可就地覆盖引擎/模型/思考等级）；运行保持原有终态，重跑自身的失败原因在 retryError */
+  public retryWorkflowStage(runId: string, role: string, input: WorkflowRetryStageInput): Promise<WorkflowRetryStageResult> {
+    return this.request<WorkflowRetryStageResult>(`/workflows/${encodeURIComponent(runId)}/stages/${encodeURIComponent(role)}/retry`, {
       method: "POST",
       body: JSON.stringify(input)
     });
@@ -1013,6 +1015,11 @@ class CreaOneApiClient {
     handlers: {
       onOpen?: () => void;
       onReconnect?: (attempt: number) => void;
+      /**
+       * 非增量事件（text_delta、reasoning_delta 以外）派发前调用，含 heartbeat。
+       * 订阅方若把增量攒起来延后应用，可在这里先应用掉，保证回合结束等事件看到完整内容。
+       */
+      beforeEvent?: (eventName: keyof StreamEvents) => void;
       onUserMessage?: (p: SseUserMessagePayload) => void;
       onTurnStarted?: (p: SseTurnStartedPayload) => void;
       onHarnessSwitched?: (p: HarnessSwitchedPayload) => void;
@@ -1086,6 +1093,7 @@ class CreaOneApiClient {
             if (lastEventId && Number(id) <= Number(lastEventId)) return;
             lastEventId = id;
           }
+          if (!INCREMENTAL_STREAM_EVENTS.has(eventName)) handlers.beforeEvent?.(eventName);
           cb?.(data);
         });
       };
@@ -1111,6 +1119,7 @@ class CreaOneApiClient {
         const payload = parseJson<SseHeartbeatPayload>(raw);
         if (!payload) return;
         if (id || payload.replayGap) lastEventId = id;
+        handlers.beforeEvent?.("heartbeat");
         handlers.onHeartbeat?.(payload);
       });
       bind("turn_metrics", handlers.onTurnMetrics);

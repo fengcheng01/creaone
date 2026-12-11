@@ -197,10 +197,14 @@ import {
   upsertPendingApproval
 } from "../utils/approvals";
 import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
+import { changeGlobalShortcut } from "../utils/globalShortcut";
+import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
 
 export { projectEventsToChatEntries };
 
 const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
+/** 流式增量的合并窗口：窗口内的增量合并成一次状态更新，模型输出再快也不逐个增量重渲染 */
+const STREAM_FLUSH_INTERVAL_MS = 50;
 
 /** 读取已缓存的模型发现上下文窗口（v2，含 30 天 TTL，不读取旧 creaone.discoveredContextWindows） */
 function loadSavedDiscoveredContextCacheV2(): Record<string, DiscoveredContextCacheEntryV2> {
@@ -765,6 +769,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const streamDeltaCharsRef = useRef<number>(0);
   const streamLastEstimateAtRef = useRef<number>(0);
   const streamHasServerMetricsRef = useRef<boolean>(false);
+  /** 当前会话的流式增量攒批器；会话之外的动作（如中断）要先把它攒下的增量应用掉 */
+  const streamBatchRef = useRef<StreamBatcher | null>(null);
   const workflowCheckpointSyncRef = useRef<Record<string, WorkflowCheckpointSyncState>>({});
   const sessionDetailRequestRef = useRef(0);
 
@@ -1321,8 +1327,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (runtimeStatus !== "online" || !activeSessionId) return;
     const sid = activeSessionId;
     let replayGap = false;
+    // 流式增量攒到窗口结束再一次性写入；非增量事件派发前先应用攒下的增量（见 beforeEvent），
+    // 回合结束等处理看到的仍是完整内容，顺序与逐个应用增量时一致。
+    const streamBatch = createStreamBatcher({
+      intervalMs: STREAM_FLUSH_INTERVAL_MS,
+      schedule: (callback) => window.setTimeout(callback, STREAM_FLUSH_INTERVAL_MS),
+      cancel: (handle) => window.clearTimeout(handle as number),
+      apply: (batches) => setChatEntries((prev) => applyStreamBatches(prev, batches)),
+    });
+    streamBatchRef.current = streamBatch;
 
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
+      beforeEvent: () => streamBatch.flush(),
       onHeartbeat: (p) => {
         if (!p.replayGap) return;
         // 缓冲区无法补齐时重新读取落库事件，回合结束后再补齐未落库的增量。
@@ -1522,56 +1538,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTextDelta: (p) => {
         bumpLocalStreamRate(sid, p.delta.length);
-        setChatEntries((prev) => {
-          const exists = prev.some((e) => e.turnId === p.turnId && e.role === "assistant");
-          if (!exists) {
-            return [
-              ...prev,
-              {
-                id: `turn-${p.turnId}`,
-                role: "assistant",
-                turnId: p.turnId,
-                content: p.delta,
-                toolCalls: [],
-                subagents: [],
-                approvals: [],
-                isStreaming: true
-              }
-            ];
-          }
-          return prev.map((e) =>
-            e.turnId === p.turnId && e.role === "assistant"
-              ? { ...e, content: e.content + p.delta, isStreaming: true }
-              : e
-          );
-        });
+        streamBatch.push(p.turnId, "text", p.delta);
       },
       onReasoningDelta: (p) => {
         bumpLocalStreamRate(sid, p.delta.length);
-        setChatEntries((prev) => {
-          const exists = prev.some((e) => e.turnId === p.turnId && e.role === "assistant");
-          if (!exists) {
-            return [
-              ...prev,
-              {
-                id: `turn-${p.turnId}`,
-                role: "assistant",
-                turnId: p.turnId,
-                content: "",
-                reasoning: p.delta,
-                toolCalls: [],
-                subagents: [],
-                approvals: [],
-                isStreaming: true
-              }
-            ];
-          }
-          return prev.map((e) =>
-            e.turnId === p.turnId && e.role === "assistant"
-              ? { ...e, reasoning: (e.reasoning ?? "") + p.delta, isStreaming: true }
-              : e
-          );
-        });
+        streamBatch.push(p.turnId, "reasoning", p.delta);
       },
       onToolCall: (p) => {
         setChatEntries((prev) => {
@@ -1950,7 +1921,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           })
           .catch(() => {});
         // 兜底：若该回合的助手气泡始终为空（流式事件丢失/竞态），完成后重载一次事件把已持久化的输出补显出来。
-        const endedEntry = chatEntriesRef.current.find((e) => e.turnId === p.turnId && e.role === "assistant");
+        const endedEntry = streamBatch.peek(chatEntriesRef.current).find((e) => e.turnId === p.turnId && e.role === "assistant");
         if (replayGap || !endedEntry || ((endedEntry.content?.trim() ?? "") === "" && (endedEntry.toolCalls?.length ?? 0) === 0)) {
           replayGap = false;
           void loadSessionDetail(p.sessionId);
@@ -1967,7 +1938,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           )
         );
         pushToast(p.message, "error");
-        const erroredEntry = chatEntriesRef.current.find((e) => e.turnId === p.turnId && e.role === "assistant");
+        const erroredEntry = streamBatch.peek(chatEntriesRef.current).find((e) => e.turnId === p.turnId && e.role === "assistant");
         if (replayGap || !erroredEntry || ((erroredEntry.content?.trim() ?? "") === "" && (erroredEntry.toolCalls?.length ?? 0) === 0)) {
           replayGap = false;
           void loadSessionDetail(p.sessionId);
@@ -2089,6 +2060,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     return () => {
       unsubscribe();
+      if (activeSessionIdRef.current === sid) {
+        // 同一会话内重连（如运行时恢复）：先应用攒下的增量，不丢文本。
+        streamBatch.flush();
+      } else {
+        // 切换会话：丢弃，避免把上一个会话的增量带进新会话（历史在回到该会话时从落库事件重新加载）。
+        streamBatch.clear();
+      }
+      if (streamBatchRef.current === streamBatch) streamBatchRef.current = null;
     };
   }, [activeSessionId, runtimeStatus, loadSessionDetail, pushToast, bumpLocalStreamRate, mergeSessionsStats]);
 
@@ -3177,6 +3156,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     try {
       await apiClient.abortSession(activeSessionId);
       setStreamingTurnId(null);
+      // 先写入已收到但还没应用到的增量，中断时不丢最后一段文本。
+      streamBatchRef.current?.flush();
       setChatEntries((prev) =>
         prev.map((e) =>
           e.isStreaming ? { ...e, isStreaming: false, finishReason: "aborted" } : e
@@ -4038,9 +4019,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const retryWorkflowStage = useCallback(
     async (runId: string, role: string, input: WorkflowRetryStageInput): Promise<WorkflowRun | null> => {
       try {
-        const run = await apiClient.retryWorkflowStage(runId, role, input);
+        const { run, retryError } = await apiClient.retryWorkflowStage(runId, role, input);
         setSessionWorkflows((prev) => upsertWorkflowRun(prev, run));
-        pushToast("已重跑该阶段");
+        // 重跑失败不会改写运行原有的终态与失败原因，结果只能靠这里提示。
+        if (retryError) pushToast(`重跑未完成，已保留原来的运行状态：${retryError}`, "error");
+        else pushToast("已重跑该阶段");
         return run;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "重跑阶段失败";
@@ -4962,15 +4945,28 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           pushToast("全局唤起快捷键仅在桌面端可用", "error");
           return null;
         }
-        const result = await window.creaoneHost.setGlobalShortcut(accelerator);
-        if (!result.ok) {
+        const host = window.creaoneHost;
+        // 系统注册成功而配置保存失败时回滚系统注册，避免本次运行与重启后的快捷键不一致。
+        const change = await changeGlobalShortcut(accelerator, desktopConfig?.globalShortcut ?? "", {
+          apply: async (value) => (await host.setGlobalShortcut(value)).ok,
+          save: (value) => apiClient.saveDesktopConfig({ globalShortcut: value })
+        });
+        if (change.outcome === "rejected") {
           pushToast(accelerator ? `快捷键 ${accelerator} 无效或已被其它应用占用，已保留原设置` : "无法关闭全局快捷键", "error");
           return null;
         }
-        const saved = await apiClient.saveDesktopConfig({ globalShortcut: accelerator });
-        setDesktopConfig(saved);
+        if (change.outcome === "save_failed") {
+          pushToast(
+            change.rolledBack
+              ? "快捷键设置未能保存，已恢复原来的快捷键"
+              : "快捷键设置未能保存，且原快捷键恢复失败，重启应用后以设置中的为准",
+            "error"
+          );
+          return null;
+        }
+        setDesktopConfig(change.config);
         pushToast(accelerator ? `全局唤起快捷键已设为 ${accelerator}` : "已关闭全局唤起快捷键");
-        return saved;
+        return change.config;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "保存全局快捷键失败";
         pushToast(msg, "error");
@@ -4979,7 +4975,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setSavingGlobalShortcut(false);
       }
     },
-    [pushToast]
+    [pushToast, desktopConfig]
   );
 
   /** 检查应用版本更新（支持传入临时 feedUrl 与静默模式） */

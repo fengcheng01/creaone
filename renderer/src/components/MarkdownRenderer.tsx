@@ -3,8 +3,8 @@
  * 支持标题、粗斜体/删除线、列表、横向滚动表格、引用块、分割线、安全外链与带一键复制按钮的代码块
  */
 
-import React, { useEffect, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import React, { memo, useEffect, useMemo, useState } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { openExternalSafe } from "../utils/browserUpdate";
 
@@ -73,58 +73,66 @@ const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language,
   );
 };
 
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({ content, onLinkError }) => {
-  return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
-      components={{
-        pre({ children }) {
-          const child = Array.isArray(children) ? children[0] : children;
-          if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(child)) {
-            const langMatch = /language-([^\s]+)/i.exec(child.props.className ?? "");
-            const language = langMatch?.[1] ?? "text";
-            const rawCode = extractPlainText(child.props.children).replace(/\n$/, "");
-            return <CodeBlockCard language={language} code={rawCode} />;
-          }
-          const fallbackCode = extractPlainText(children).replace(/\n$/, "");
-          return <CodeBlockCard language="text" code={fallbackCode} />;
-        },
-        code({ className, children, node: _node, ...props }) {
-          return (
-            <code className={`md-inline-code ${className ?? ""}`.trim()} {...props}>
-              {children}
-            </code>
-          );
-        },
-        table({ children }) {
-          return (
-            <div className="md-table-wrap">
-              <table className="md-table">{children}</table>
-            </div>
-          );
-        },
-        a({ href, children }) {
-          return (
-            <a
-              href={href ?? "#"}
-              className="md-link"
-              onClick={(e) => {
-                e.preventDefault();
-                if (!href) return;
-                void openExternalSafe(href, window.creaoneHost).then((res) => {
-                  if (!res.ok && res.error) {
-                    onLinkError?.(res.error);
-                  }
-                });
-              }}
-            >
-              {children}
-            </a>
-          );
+const remarkPlugins = [remarkGfm];
+
+/**
+ * 记忆化：内容与链接错误回调都不变时整段跳过，流式输出刷新其它消息时历史消息不重新解析 Markdown。
+ * 组件映射同样保持稳定：否则每次渲染都是新的组件类型，代码块等会被整体重新挂载。
+ */
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function MarkdownRenderer({ content, onLinkError }) {
+  const components = useMemo<Components>(
+    () => ({
+      pre({ children }) {
+        const child = Array.isArray(children) ? children[0] : children;
+        if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(child)) {
+          const langMatch = /language-([^\s]+)/i.exec(child.props.className ?? "");
+          const language = langMatch?.[1] ?? "text";
+          const rawCode = extractPlainText(child.props.children).replace(/\n$/, "");
+          return <CodeBlockCard language={language} code={rawCode} />;
         }
-      }}
-    >
+        const fallbackCode = extractPlainText(children).replace(/\n$/, "");
+        return <CodeBlockCard language="text" code={fallbackCode} />;
+      },
+      code({ className, children, node: _node, ...props }) {
+        return (
+          <code className={`md-inline-code ${className ?? ""}`.trim()} {...props}>
+            {children}
+          </code>
+        );
+      },
+      table({ children }) {
+        return (
+          <div className="md-table-wrap">
+            <table className="md-table">{children}</table>
+          </div>
+        );
+      },
+      a({ href, children }) {
+        return (
+          <a
+            href={href ?? "#"}
+            className="md-link"
+            onClick={(e) => {
+              e.preventDefault();
+              if (!href) return;
+              void openExternalSafe(href, window.creaoneHost).then((res) => {
+                if (!res.ok && res.error) {
+                  onLinkError?.(res.error);
+                }
+              });
+            }}
+          >
+            {children}
+          </a>
+        );
+      }
+    }),
+    [onLinkError]
+  );
+
+  return (
+    <ReactMarkdown remarkPlugins={remarkPlugins} components={components}>
       {content}
     </ReactMarkdown>
   );
-};
+});
