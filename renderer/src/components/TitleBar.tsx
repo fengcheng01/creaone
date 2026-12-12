@@ -5,6 +5,7 @@
 
 import React, { useState } from "react";
 import { ChevronRight, MessageSquare, Moon, PanelLeft, PanelRight, Settings2, Sun, Workflow } from "lucide-react";
+import { TaskButton, confirmLeaveStudio } from "./TaskCenter";
 import brandIcon from "../../../build/icon.png";
 import { useWorkbench } from "../stores/workbench";
 
@@ -159,6 +160,7 @@ export const TitleBar: React.FC<{
               <PanelLeft size={17} />
             </button>
           )}
+          {(mainView === "studio" || leftCollapsed) && <TaskButton compact />}
         </div>
 
         <div className="tb-center">
@@ -176,7 +178,7 @@ export const TitleBar: React.FC<{
               role="tab"
               aria-selected={mainView === "chat"}
               className={`titlebar-view-tab ${mainView === "chat" ? "active" : ""}`}
-              onClick={() => setMainView("chat")}
+              onClick={() => { if (confirmLeaveStudio()) setMainView("chat"); }}
             >
               <MessageSquare size={14} /> 对话
             </button>

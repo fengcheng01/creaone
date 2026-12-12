@@ -6,6 +6,7 @@
 import React, { lazy, Suspense, useEffect, useState } from "react";
 import { WorkbenchProvider, useWorkbench } from "./stores/workbench";
 import { TitleBar } from "./components/TitleBar";
+import { TaskCenter } from "./components/TaskCenter";
 import { Sidebar } from "./components/Sidebar";
 import { ChatStage } from "./components/ChatStage";
 import { ToastContainer } from "./components/ToastContainer";
@@ -41,7 +42,7 @@ const WorkbenchShell: React.FC = () => {
     if (mainView !== "chat") return;
     const shortcut = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.isComposing ||
-          event.repeat || document.querySelector(".modal-backdrop, .doc-viewer-overlay, .attachment-lightbox")) return;
+          event.repeat || document.querySelector("dialog[open], .modal-backdrop, .doc-viewer-overlay, .attachment-lightbox")) return;
       const key = event.key.toLowerCase();
       if (key === "k") {
         event.preventDefault();
@@ -83,7 +84,7 @@ const WorkbenchShell: React.FC = () => {
 export const App: React.FC = () => {
   return (
     <WorkbenchProvider>
-      <WorkbenchShell />
+      <TaskCenter><WorkbenchShell /></TaskCenter>
     </WorkbenchProvider>
   );
 };

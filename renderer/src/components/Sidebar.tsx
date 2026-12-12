@@ -9,6 +9,7 @@ import {
   ArrowDownWideNarrow, ChevronRight, Folder, FolderPlus, Folders, Pencil, Plus,
   Puzzle, Search, SquarePen, Trash2, UserRound, X
 } from "lucide-react";
+import { TaskButton, SessionStatus } from "./TaskCenter";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import { formatVersionTag, shouldShowUpdateBanner } from "../utils/browserUpdate";
@@ -155,7 +156,7 @@ const SessionRow: React.FC<SessionRowProps> = ({
         >
           {session.title}
         </div>
-        <span className="session-time">{formatRelativeTime(session.updatedAt, true)}</span>
+        <SessionStatus id={session.id} time={formatRelativeTime(session.updatedAt, true)} />
         {showWorkspaceName && <span className="session-meta">{session.workspaceName} · {sceneShortLabel}</span>}
       </button>
       <div className="session-item-actions">
@@ -360,6 +361,7 @@ export const Sidebar: React.FC = () => {
             <button onClick={() => setSearchQuery("")} aria-label="清空搜索"><X size={14} /></button>
           ) : <kbd>{modifier}K</kbd>}
         </div>
+        <TaskButton />
         <div className="nav-group-title">
           <span>{query ? "搜索结果" : bySpace ? "工作空间" : "最近会话"}</span>
           <button title={bySpace ? "按时间排序" : "按空间分组"} aria-label={bySpace ? "按时间排序" : "按空间分组"}

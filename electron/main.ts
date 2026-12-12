@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, safeStorage, shell, Tray } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, safeStorage, shell, Tray } from 'electron';
 import type { IpcMainInvokeEvent } from 'electron';
 import { startRuntime } from '../src/runtime/server.ts';
 import type { Runtime } from '../src/runtime/server.ts';
@@ -109,6 +109,15 @@ function setupIpc() {
       else window!.maximize();
     } else if (action === 'close-to-tray') window!.hide();
     else throw new Error('不支持此窗口操作');
+  });
+  ipcMain.handle('creaone:notify-approval', event => {
+    trusted(event);
+    if (!Notification.isSupported()) return false;
+    // 锁屏与系统通知中不展示项目名称、路径或命令。
+    const notification = new Notification({ title: 'CreaOne', body: '有任务等待确认，请打开任务中心查看。' });
+    notification.once('click', showWindow);
+    notification.show();
+    return true;
   });
   ipcMain.handle('creaone:platform', event => {
     trusted(event);

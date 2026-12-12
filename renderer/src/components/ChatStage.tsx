@@ -435,7 +435,7 @@ const PendingApprovalCard: React.FC<{
 }> = ({ approval, badgeText, submitting, onResolveApproval }) => {
   const [rejectReason, setRejectReason] = useState("");
   return (
-    <div className="approval-card">
+    <div className="approval-card" id={`approval-${approval.approvalId}`} tabIndex={-1}>
       <div className="approval-top">
         <span>
           {approval.title || "操作风险审批"} ·{" "}

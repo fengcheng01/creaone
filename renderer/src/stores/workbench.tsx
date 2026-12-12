@@ -1713,7 +1713,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             ...prev
           ];
         });
-        setRightTab("diff");
+        // 生成 Office 文件时保留清单或表格，用户可直接查看导出路径。
+        setRightTab((tab) => tab === "review" || tab === "table" ? tab : "diff");
         void apiClient
           .listSnapshots(sid)
           .then((list) => {

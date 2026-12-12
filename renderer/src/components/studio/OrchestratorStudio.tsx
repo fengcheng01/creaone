@@ -620,7 +620,7 @@ export const OrchestratorStudio: React.FC = () => {
   const retriedAfterHalt = Boolean(observedRun && !isRunActive && lastStageStatus === "completed");
 
   return (
-    <div className="studio-root">
+    <div className="studio-root" data-unsaved={isDirty || savingGraph}>
       {/* 指挥台次级工具栏 */}
       <div className="studio-topbar">
         <div className="studio-brand-group">
@@ -1069,6 +1069,26 @@ export const OrchestratorStudio: React.FC = () => {
                     onClick={() => focusCanvasNode("n-done")}
                   >
                     查看终审交付
+                  </button>
+                </>
+              ) : observedRun.status === "cancelled" ? (
+                <>
+                  <span>
+                    <strong>{observedRun.errorMessage || "流水线已取消"}</strong>
+                    {" · 已完成 "}{observedRun.stages.filter((stage) => stage.status === "completed").length} 个阶段
+                    {observedRun.currentPhase !== "cancelled" &&
+                      ` · 中断前：${resolveWorkflowCurrentPhaseLabel(observedRun.currentPhase)}`}
+                    {observedRun.stages.filter((stage) => stage.status === "cancelled").map((stage) =>
+                      <span key={stage.id}> · {{ planner: "规划", frontend: "前端", backend: "后端", reviewer: "审测" }[stage.role]}未完成</span>)}
+                    {observedRun.specMd && " · 已保存规格书"}
+                    {observedRun.tasksMd && " · 已保存任务拆解"}
+                    {observedRun.checkpointIds.length > 0 && ` · 最新检查点 ${observedRun.checkpointIds.at(-1)?.slice(0, 8)}`}
+                    <br />{observedRun.currentPhase === "awaiting_approval"
+                      ? "原审批已失效。请重新启动任务，核对规划后再批准实现。"
+                      : "请先核对实际文件和检查点，再选择节点重跑。已执行的操作不会自动重放。"}
+                  </span>
+                  <button type="button" className="btn btn-subtle studio-btn-sm" onClick={handleJumpToRightDiff}>
+                    核对变更
                   </button>
                 </>
               ) : observedRun.status === "halted" || observedRun.status === "failed" ? (

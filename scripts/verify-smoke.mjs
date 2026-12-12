@@ -139,6 +139,13 @@ async function verifyOfficePlugins({ api, endpoint, token, timeout }) {
   assert.equal(previews.get('review').payload.items[0].level, '测试');
   const history = await api(route + '/events');
   assert.deepEqual(history.filter(event => event.type === 'artifact_preview').map(event => event.payload), [...previews.values()]);
+  const checklistId = previews.get('review').eventId;
+  assert.equal(history.find(event => event.id === checklistId)?.payload.kind, 'review');
+  const edit = { op: 'set', checklistId, itemId: 'test', done: true };
+  await api(route + '/reviews', 'PATCH', edit);
+  const updated = await api(route + '/reviews', 'PATCH', { op: 'add', checklistId, level: '边界', text: '核对发票日期' });
+  assert.equal(updated.items[0].done, true);
+  assert.deepEqual((await api(route + '/events')).find(event => event.id === checklistId).payload.payload, updated);
   for (const [kind, format] of [['table', 'excel'], ['review', 'word']]) {
     const { filePath, bytes } = await api(route + '/export/' + format, 'POST', previews.get(kind).payload);
     const output = readFileSync(filePath);
@@ -425,6 +432,9 @@ export async function verifySmoke() {
       if (type === 'turn_started') started = data.turnId === turnId;
       if (type === 'approval_required') {
         assert.equal(data.turnId, turnId);
+        const activity = (await api('/activity')).find(row => row.sessionId === id);
+        assert.equal(activity.status, 'pending');
+        assert.ok(activity.approvalIds.includes(data.approvalId));
         if (risks.length === 0) {
           const conflict = await raw('/sessions/' + id + '/compact', 'POST', {});
           assert.equal(conflict.status, 403);

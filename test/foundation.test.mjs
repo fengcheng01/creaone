@@ -326,8 +326,9 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
       ipcRenderer: { invoke: (...args) => args },
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['getPlatformInfo', 'getRuntimeConfig', 'openExternal', 'pickDirectory', 'setGlobalShortcut', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['getPlatformInfo', 'getRuntimeConfig', 'notifyApproval', 'openExternal', 'pickDirectory', 'setGlobalShortcut', 'windowControl']);
   assert.deepEqual(bridge.windowControl('minimize'), ['creaone:window', 'minimize']);
+  assert.deepEqual(bridge.notifyApproval(), ['creaone:notify-approval']);
   assert.deepEqual(bridge.openExternal('https://example.test/'), ['creaone:open-external', 'https://example.test/']);
   assert.deepEqual(bridge.setGlobalShortcut('Control+Shift+K'), ['creaone:shortcut', 'Control+Shift+K']);
 });
@@ -377,4 +378,54 @@ test('同名清单按会话与事件隔离，人工修改重启后保留且不�
   assert.equal(store.workbenchEvents(other.id)[0].id, manual.checklistId);
   store.deleteSession(id);
   assert.equal(store.get('SELECT count(*) AS count FROM review_changes').count, 0);
+});
+
+test('全局任务状态只显示每个会话的最新轮次，优先待审批，启动恢复不会重复写入', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  const store = new Store(fixture(t, () => store.close()));
+  const create = () => store.createSession({ workspaceId: 'personal' }).id;
+  const sessionId = create();
+  const other = create();
+  create();
+  const turn = { sessionId, turnId: 'one' };
+  const state = () => Object.fromEntries(store.sessionActivity().map(item => [item.sessionId, item.status]));
+  store.append(sessionId, 'system', 'turn_started', turn);
+  store.append(other, 'system', 'turn_completed', { turnId: 'two', finishReason: 'stop' });
+  assert.deepEqual(state(), { [sessionId]: 'running', [other]: 'completed' });
+  const entry = store.sessionActivity([{ ...turn, approvalId: 'pending', detail: 'private' }]).find(row => row.sessionId === sessionId);
+  assert.equal(entry.status, 'pending');
+  assert.deepEqual(entry.approvalIds, ['pending']);
+  assert.equal(JSON.stringify(entry).includes('private'), false);
+  store.recoverInterruptedTurns();
+  store.recoverInterruptedTurns();
+  assert.equal(store.events(sessionId).length, 2);
+  assert.deepEqual(state(), { [sessionId]: 'interrupted', [other]: 'completed' });
+  store.append(sessionId, 'system', 'turn_error', { turnId: 'three', message: 'error' });
+  store.append(other, 'system', 'turn_completed', { turnId: 'four', finishReason: 'aborted' });
+  assert.deepEqual(state(), { [sessionId]: 'failed', [other]: 'cancelled' });
+});
+
+test('任务中心识别待确认规划以及各阶段中断，保留恢复所需的产物和检查点', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  const store = new Store(fixture(t, () => store.close()));
+  const phases = ['planning', 'awaiting_approval', 'implementing', 'reviewing'];
+  for (const phase of phases) {
+    const { id } = store.createSession({ workspaceId: 'personal' });
+    const run = store.createWorkflowRun({ sessionId: id, workspaceId: 'personal', turnId: phase, prompt: phase,
+      mode: 'full', status: phase, currentPhase: phase, maxRounds: 2, profileSnapshot: {} });
+    store.updateWorkflowRun(run.id, { specMd: '需求', tasksMd: '任务', checkpointIds: ['cp'],
+      stages: [{ phase, status: 'running', id: 'stage' }] });
+    const item = store.sessionActivity().find(r => r.workflowId === run.id);
+    assert.equal(item.status, phase === 'awaiting_approval' ? 'pending' : 'running');
+  }
+  store.recoverInterruptedWorkflowRuns();
+  assert.equal(store.sessionActivity().length, phases.length);
+  for (const item of store.sessionActivity()) {
+    assert.equal(item.status, 'interrupted');
+    const run = store.workflowRun(item.workflowId);
+    assert.equal(run.currentPhase, run.turnId);
+    assert.equal(run.stages[0].status, 'cancelled');
+    assert.equal(run.specMd, '需求');
+    assert.deepEqual(run.checkpointIds, ['cp']);
+  }
 });

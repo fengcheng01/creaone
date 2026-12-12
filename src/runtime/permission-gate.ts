@@ -242,8 +242,8 @@ export class PermissionGate {
     return [...this.pending.values()].some(({ request }) => request.taskId === taskId);
   }
 
-  listPending(sessionId: string): PendingApprovalRecord[] {
-    return [...this.pending.values()].flatMap(({ record }) => record.sessionId === sessionId ? [{ ...record }] : []);
+  listPending(sessionId?: string): PendingApprovalRecord[] {
+    return [...this.pending.values()].flatMap(({ record }) => !sessionId || record.sessionId === sessionId ? [{ ...record }] : []);
   }
 
   forget(sessionId: string) {

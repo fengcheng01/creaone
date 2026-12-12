@@ -1030,6 +1030,15 @@ export interface UpdateCheckResult {
   downloads?: Record<string, UpdateDownloadAsset>;
 }
 
+export interface SessionActivity {
+  sessionId: string;
+  status: 'pending' | 'running' | 'failed' | 'interrupted' | 'completed' | 'cancelled';
+  updatedAt: string;
+  workflowId?: string;
+  approvalIds: string[];
+  activeWorkers: number;
+}
+
 export interface PendingApprovalRecord extends Turn {
   approvalId: string; callId: string; toolName: string; riskLevel: 'L2' | 'L3';
   title: string; detail: string; commandOrPath: string;
@@ -1087,6 +1096,7 @@ export interface CreaOneHostBridge {
   getRuntimeConfig(): Promise<RuntimeConfig>;
   pickDirectory(): Promise<string | null>;
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;
+  notifyApproval?(): Promise<boolean>;
   getPlatformInfo(): Promise<{ platform: 'win32' | 'darwin' | 'linux'; version: string }>;
   openExternal(url: string): Promise<{ opened: boolean }>;
   /** 试注册全局唤起快捷键，空字符串表示关闭；无效或被占用时保留原快捷键并返回 false。 */

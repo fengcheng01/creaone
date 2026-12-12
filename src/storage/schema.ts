@@ -22,6 +22,8 @@ const schema = /* sql */ `
     seq INTEGER NOT NULL, role TEXT NOT NULL, type TEXT NOT NULL, payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL, UNIQUE(session_id, seq)
   );
+  CREATE INDEX IF NOT EXISTS events_turn_state ON events(session_id, seq DESC)
+    WHERE type IN ('turn_started','turn_completed','turn_error');
   CREATE TABLE IF NOT EXISTS review_changes (
     event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
     item_id TEXT NOT NULL, done INTEGER NOT NULL, level TEXT, text TEXT,
@@ -60,6 +62,7 @@ const schema = /* sql */ `
     finished_at TEXT,
     merged_at TEXT
   );
+  CREATE INDEX IF NOT EXISTS agent_tasks_active ON agent_tasks(session_id) WHERE status IN ('queued','running');
   CREATE INDEX IF NOT EXISTS agent_tasks_session ON agent_tasks(session_id, created_at DESC);
   -- 审批事件占比极低：只为两类审批事件建部分索引，启动恢复挂起审批时按类型定位而不必全表扫描，
   -- 其余类型的事件写入不经过该索引。
@@ -131,6 +134,7 @@ const schema = /* sql */ `
     graph_snapshot_json TEXT, runtime_visual_json TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS idx_workflow_activity ON workflow_runs(session_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_workflow_runs_session ON workflow_runs(session_id, created_at DESC);
 `;
 

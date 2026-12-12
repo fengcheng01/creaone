@@ -11,7 +11,7 @@ import {
 import type {
   AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent,
   HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
-  Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats,
+  Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
   WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun,
@@ -23,6 +23,7 @@ import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWith
 import { canonicalDirectory } from '../platform/paths.ts';
 import { migrate } from './schema.ts';
 
+const interruptedWorkflow = '运行时退出，流水线已中止';
 const now = () => new Date().toISOString();
 const workspaceColumns = 'id, name, kind, root_path AS rootPath, last_opened_at AS lastOpenedAt';
 const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspaceName, w.kind AS workspaceKind, s.scene, s.title, ' +
@@ -685,7 +686,7 @@ export class Store {
         const run = workflowValue(row);
         const finishedAt = now();
         this.updateWorkflowRun(run.id, {
-          status: 'cancelled', currentPhase: 'cancelled', errorMessage: '运行时退出，流水线已中止',
+          status: 'cancelled', currentPhase: run.currentPhase, errorMessage: interruptedWorkflow,
           ...(run.activeEdgeIds !== undefined && { activeEdgeIds: [] }),
           ...(run.loopTriggered !== undefined && { loopTriggered: false }),
           stages: run.stages.map(stage => stage.status === 'queued' || stage.status === 'running'
@@ -693,6 +694,71 @@ export class Store {
               ? { ...trace, status: 'error', finishedAt, durationMs: Math.max(trace.durationMs, Date.parse(finishedAt) - Date.parse(trace.startedAt)) }
               : trace) } : stage),
         });
+      }
+    });
+  }
+
+  // 每个会话只投影最新轮次，避免为全局状态读取消息正文、工具输出或流水线轨迹。
+  sessionActivity(pending: PendingApprovalRecord[] = []): SessionActivity[] {
+    const approvals = new Map<string, string[]>();
+    for (const { sessionId, approvalId } of pending) {
+      const ids = approvals.get(sessionId) ?? [];
+      ids.push(approvalId);
+      approvals.set(sessionId, ids);
+    }
+    type Row = {
+      sessionId: string; eventType: string | null; eventAt: string | null; turnId: string | null;
+      aborted: number; interrupted: number; limited: number; workflowId: string | null;
+      workflowAt: string | null; workflowStatus: WorkflowRunStatus | null; workflowTurn: string | null;
+      workflowInterrupted: number; activeWorkers: number; updatedAt: string;
+    };
+    const rows = this.all<Row>(`
+      SELECT s.id AS sessionId, s.updated_at AS updatedAt, e.type AS eventType, e.created_at AS eventAt,
+        e.payload_json ->> 'turnId' AS turnId, e.payload_json ->> 'finishReason' = 'aborted' AS aborted,
+        e.payload_json ->> 'interrupted' AS interrupted, e.payload_json ->> 'stepLimitReached' AS limited,
+        w.id AS workflowId, w.updated_at AS workflowAt, w.status AS workflowStatus, w.turn_id AS workflowTurn,
+        w.error_message = ? AS workflowInterrupted,
+        (SELECT count(*) FROM agent_tasks WHERE session_id=s.id AND status IN ('queued','running')) AS activeWorkers
+      FROM sessions s
+      LEFT JOIN events e ON e.id=(SELECT id FROM events WHERE session_id=s.id
+        AND type IN ('turn_started','turn_completed','turn_error') ORDER BY seq DESC LIMIT 1)
+      LEFT JOIN workflow_runs w ON w.id=(SELECT id FROM workflow_runs WHERE session_id=s.id
+        ORDER BY updated_at DESC,rowid DESC LIMIT 1)
+      ORDER BY s.updated_at DESC`, interruptedWorkflow);
+    const result: SessionActivity[] = [];
+    for (const row of rows) {
+      const { sessionId, activeWorkers, eventType, workflowStatus } = row;
+      const approvalIds = approvals.get(sessionId) ?? [];
+      const workflowActive = activeWorkflowStatuses.some(status => status === workflowStatus);
+      const workflow = row.workflowId && (workflowActive || row.workflowTurn === row.turnId || !row.eventAt ||
+        (row.workflowAt && row.workflowAt > row.eventAt && eventType !== 'turn_started'));
+      let status: SessionActivity['status'];
+      if (approvalIds.length || workflowStatus === 'awaiting_approval') status = 'pending';
+      else if (activeWorkers || workflowActive) status = 'running';
+      else if (workflow) {
+        status = workflowStatus === 'cancelled' ? (row.workflowInterrupted ? 'interrupted' : 'cancelled')
+          : workflowStatus === 'completed' ? 'completed' : 'failed';
+      } else if (eventType === 'turn_started') status = 'running';
+      else if (eventType === 'turn_error') status = row.interrupted ? 'interrupted' : 'failed';
+      else if (eventType === 'turn_completed') status = row.aborted ? 'cancelled' : row.limited ? 'failed' : 'completed';
+      else continue;
+      result.push({ sessionId, status, approvalIds, activeWorkers,
+        ...(workflow && row.workflowId ? { workflowId: row.workflowId } : {}),
+        updatedAt: (workflow ? row.workflowAt : row.eventAt) ?? row.updatedAt });
+    }
+    return result;
+  }
+
+  recoverInterruptedTurns() {
+    this.transaction(() => {
+      const unfinished = this.all<{ sessionId: string; turnId: string }>(`
+        SELECT s.id AS sessionId, e.payload_json ->> 'turnId' AS turnId
+        FROM sessions s JOIN events e ON e.id=(SELECT id FROM events WHERE session_id=s.id
+          AND type IN ('turn_started','turn_completed','turn_error') ORDER BY seq DESC LIMIT 1)
+        WHERE e.type='turn_started' AND typeof(e.payload_json ->> 'turnId')='text'`);
+      for (const { sessionId, turnId } of unfinished) {
+        this.append(sessionId, 'system', 'turn_error', { sessionId, turnId, code: 50001, interrupted: true,
+          message: '上次运行意外中断。请先核对工作面板中的文件变更和检查点，再决定是否重新发送。' });
       }
     });
   }
@@ -764,7 +830,9 @@ export class Store {
   workbenchEvents(id: string) {
     const events = this.events(id);
     for (const event of events) {
-      if (event.type !== 'artifact_preview' || event.payload.kind !== 'review') continue;
+      if (event.type !== 'artifact_preview') continue;
+      event.payload.eventId = event.id;
+      if (event.payload.kind !== 'review') continue;
       if (!this.get('SELECT 1 FROM review_changes WHERE event_id=? LIMIT 1', event.id)) continue;
       const review = this.readReview(event.id, event.payload);
       if (event.payload.payload) event.payload.payload = review;

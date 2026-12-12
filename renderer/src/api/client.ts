@@ -1,4 +1,4 @@
-import type { StreamEvents, Input, SavedReview } from "../../../src/shared/contract.ts";
+import type { StreamEvents, Input, SavedReview, SessionActivity } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -380,6 +380,10 @@ class CreaOneApiClient {
   /* -------------------- 接口 4：会话历史事件 -------------------- */
   public listSessionEvents(sessionId: string): Promise<SessionEventRecord[]> {
     return this.request<SessionEventRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/events`);
+  }
+
+  public listActivity(): Promise<SessionActivity[]> {
+    return this.request<SessionActivity[]>("/activity", { signal: AbortSignal.timeout(5000) });
   }
 
   public editReview(sessionId: string, input: Input<"reviewEdit">): Promise<SavedReview> {

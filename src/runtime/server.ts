@@ -352,6 +352,10 @@ export async function startRuntime({
     if (healthy) return send(res, { status: 'ok', version, uptimeSec: Math.floor((Date.now() - started) / 1000) });
     if (shutdown.signal.aborted) throw new ApiError(50001, '运行时正在关闭');
 
+    if (method === 'GET' && resource === 'activity' && count === 1) {
+      return send(res, store.sessionActivity(gate.listPending()));
+    }
+
     if (resource === 'workspaces') {
       if (count === 1 && method === 'GET') return send(res, store.workspaces());
       if (count === 1 && method === 'POST') return send(res, store.createWorkspace(await readBody(req, schemas.workspace)));
@@ -809,6 +813,7 @@ export async function startRuntime({
     await orchestrator.recoverInterruptedTasks();
     store.recoverInterruptedWorkflowRuns();
     store.recoverInterruptedApprovals();
+    store.recoverInterruptedTurns();
     await orchestratorMcp.start();
     await listenLoopback(server, port);
   } catch (error) {
