@@ -1,6 +1,6 @@
 import { execFile, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
@@ -79,7 +79,10 @@ export async function captureTree(repo: string, scope: string, {
       // 保留已暂存文件的跟踪状态，随后用磁盘上的最新内容更新临时索引。
       const currentIndex = await gitText(repo, ['rev-parse', '--path-format=absolute', '--git-path', 'index']);
       try {
+        const source = fileInfo(currentIndex);
         copyFileSync(currentIndex, options.index);
+        // Git 用索引时间识别同一时间粒度内的等长改写。复制会刷新时间，导致 Git 误信旧 stat 缓存。
+        if (source) utimesSync(options.index, source.atime, Math.floor(source.mtimeMs / 1000));
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }

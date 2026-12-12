@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -72,4 +72,27 @@ test('改动文件的差异预览按总耗时封顶，超出预算的文件保�
     ['b.txt', 1, 1, '变更文件较多，已省略差异预览'],
     ['c.txt', 1, 1, '变更文件较多，已省略差异预览'],
   ]);
+});
+
+test('临时索引仍会复核时间相同的等长文件改写', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'creaone-index-time-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('config', 'core.trustctime', 'false');
+  git('config', 'core.checkStat', 'minimal');
+  const path = join(root, 'a.txt');
+  const time = Math.floor(Date.now() / 1000) - 60;
+  writeFileSync(path, 'old');
+  utimesSync(path, time, time);
+  git('add', 'a.txt');
+  const before = git('write-tree');
+  const index = join(root, '.git', 'index');
+  utimesSync(index, time, time);
+  writeFileSync(path, 'new');
+  utimesSync(path, time, time);
+  const after = await captureTree(root, root, { fromCurrentIndex: true });
+  assert.notEqual(after, before);
+  assert.equal(git('show', after + ':a.txt'), 'new');
+  assert.equal(git('show', ':a.txt'), 'old');
 });
