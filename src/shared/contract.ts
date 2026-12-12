@@ -53,9 +53,10 @@ export const tablePreviewSchema = z.object({
   title: label, columns, rows: z.array(z.record(z.string(), tableCell)).max(1_000),
   chart: z.object({ type: z.enum(['bar', 'line']), labelKey: label, valueKey: label, unit: label.optional() }).optional(),
 }).refine(({ columns, chart }) => !chart || (columns.includes(chart.labelKey) && columns.includes(chart.valueKey)));
+const checklistItem = reviewItem.extend({ id, level: z.enum(['高危', '中危', '边界', '测试']) });
 export const reviewChecklistSchema = z.object({
   ...reviewFields,
-  items: z.array(reviewItem.extend({ id, level: z.enum(['高危', '中危', '边界', '测试']) })).max(500)
+  items: z.array(checklistItem).max(500)
     .refine(items => new Set(items.map(item => item.id)).size === items.length),
 });
 export const zipBytesLimit = 20 * 1024 * 1024;
@@ -607,6 +608,10 @@ export const setModelContextWindowSchema = z.strictObject({
 });
 
 export const schemas = {
+  reviewEdit: z.discriminatedUnion('op', [
+    z.object({ op: z.literal('set'), checklistId: id, itemId: id, done: z.boolean() }),
+    z.object({ op: z.literal('add'), checklistId: id.nullable(), ...checklistItem.pick({ text: true, level: true }).shape }),
+  ]),
   workspace: z.object({ name: label, kind, rootPath: z.string().min(1).optional() }),
   session: z.object({ workspaceId: id, scene: scene.optional(), title: label.optional(), permissionMode: permissionModeSchema.optional() }),
   sessionUpdate: z.object({ scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(), permissionMode: permissionModeSchema.optional() })
@@ -916,7 +921,8 @@ type SessionCompactedPayload = { sessionId: string; summaryText: string; compact
 export type CompactSessionResult = SessionCompactedPayload & { compactedCount: number };
 export type TablePreviewPayload = { kind: 'table' } & z.infer<typeof tablePreviewSchema>;
 export type ReviewChecklistPayload = { kind: 'review' } & z.infer<typeof reviewChecklistSchema>;
-export type ArtifactPreviewPayload = Turn & (
+export type SavedReview = ReviewChecklistPayload & { checklistId: string };
+export type ArtifactPreviewPayload = Turn & { eventId?: string } & (
   { kind: 'table'; payload: TablePreviewPayload } | { kind: 'review'; payload: ReviewChecklistPayload }
 );
 export type SubagentEventPayload = Turn & { subagentId: string; role: string };

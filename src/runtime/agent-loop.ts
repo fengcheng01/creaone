@@ -884,8 +884,8 @@ export class AgentLoop {
       onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(session.id, turnId, snapshot) };
     const officeEnabled = enabledPlugins.has('office-suite');
     const emit = (event: ArtifactPreviewPayload) => {
-      this.store.append(session.id, 'tool', 'artifact_preview', event);
-      this.publish('artifact_preview', event);
+      const eventId = this.store.append(session.id, 'tool', 'artifact_preview', event);
+      this.publish('artifact_preview', { ...event, eventId });
       return { title: event.payload.title, kind: event.kind };
     };
     if (officeEnabled) {

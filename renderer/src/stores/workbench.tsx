@@ -1,3 +1,4 @@
+import type { Input, SavedReview } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
  * 负责协调本地 Runtime 连接、工作空间/会话切换、SSE 实时流归并、审批交互、快照回滚与设置同步
@@ -312,11 +313,11 @@ function normalizeTablePreviewPayload(raw: Record<string, unknown>): TablePrevie
 /** 从持久化会话历史事件中还原右侧表格预览与需求评审清单 */
 function extractArtifactPreviewsFromEvents(events: SessionEventRecord[]): {
   tables: TablePreviewPayload[];
-  reviews: ReviewChecklistPayload[];
+  reviews: SavedReview[];
 } {
   const sorted = [...events].sort((a, b) => a.seq - b.seq);
   const tables: TablePreviewPayload[] = [];
-  const reviews: ReviewChecklistPayload[] = [];
+  const reviews: SavedReview[] = [];
 
   for (const ev of sorted) {
     if (ev.type !== "artifact_preview") continue;
@@ -329,7 +330,7 @@ function extractArtifactPreviewsFromEvents(events: SessionEventRecord[]): {
     if (kind === "table") {
       tables.push(normalizeTablePreviewPayload(inner));
     } else if (kind === "review") {
-      reviews.push(normalizeReviewChecklistPayload(inner, `rev-${ev.id}`));
+      reviews.push({ ...normalizeReviewChecklistPayload(inner, `rev-${ev.id}`), checklistId: ev.id });
     }
   }
 
@@ -463,9 +464,10 @@ export interface WorkbenchContextValue {
     force?: boolean
   ) => Promise<{ conflict?: boolean; message?: string }>;
   tablePreviews: TablePreviewPayload[];
-  reviewChecklists: ReviewChecklistPayload[];
+  reviewChecklists: SavedReview[];
+  savingReview: boolean;
   toggleReviewItem: (checklistIndex: number, itemId: string) => void;
-  addReviewItem: (checklistIndex: number, level: ReviewItemLevel, text: string) => void;
+  addReviewItem: (checklistIndex: number, level: ReviewItemLevel, text: string) => Promise<boolean>;
   exportExcelArtifact: (payload: ExportExcelInput) => Promise<ExportArtifactResult | null>;
   exportWordArtifact: (payload: ExportWordInput) => Promise<ExportArtifactResult | null>;
 
@@ -683,7 +685,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [sessionWorkflows, setSessionWorkflows] = useState<WorkflowRun[]>([]);
   const [sessionEvents, setSessionEvents] = useState<SessionEventRecord[]>([]);
   const [tablePreviews, setTablePreviews] = useState<TablePreviewPayload[]>([]);
-  const [reviewChecklists, setReviewChecklists] = useState<ReviewChecklistPayload[]>([]);
+  const pendingReview = useRef<Promise<SavedReview> | null>(null);
+  const [savingReview, setSavingReview] = useState(false);
+  const [reviewChecklists, setReviewChecklists] = useState<SavedReview[]>([]);
   const [models, setModels] = useState<ModelProvider[]>([]);
   const [discoveredContextCacheV2, setDiscoveredContextCacheV2] = useState<
     Record<string, DiscoveredContextCacheEntryV2>
@@ -1144,6 +1148,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const request = ++sessionDetailRequestRef.current;
     setLoadingSessionData(true);
     try {
+      if (pendingReview.current) await pendingReview.current.catch(() => null);
       const [events, snaps, cps, tasks, workflows, bState, activeApprovals] = await Promise.all([
         apiClient.listSessionEvents(sessionId),
         apiClient.listSnapshots(sessionId),
@@ -1786,9 +1791,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         } else if (p.kind === "review") {
           const normalized = normalizeReviewChecklistPayload(
             p.payload as unknown as Record<string, unknown>,
-            `rev-sse-${Date.now()}`
+            `rev-${p.eventId}`
           );
-          setReviewChecklists((prev) => [...prev, normalized]);
+          const checklistId = p.eventId;
+          if (!checklistId) {
+            void loadSessionDetail(p.sessionId);
+            return;
+          }
+          setReviewChecklists((prev) => prev.some((list) => list.checklistId === checklistId)
+            ? prev : [...prev, { ...normalized, checklistId }]);
           setRightTab("review");
           pushToast(`已生成评审清单「${normalized.title}」`);
         }
@@ -4074,51 +4085,37 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
-  /** 切换评审清单条目勾选状态 */
-  const toggleReviewItem = useCallback((checklistIndex: number, itemId: string) => {
-    setReviewChecklists((prev) =>
-      prev.map((list, idx) =>
-        idx !== checklistIndex
-          ? list
-          : {
-              ...list,
-              items: list.items.map((item) =>
-                item.id === itemId ? { ...item, done: !item.done } : item
-              )
-            }
-      )
-    );
-  }, []);
+  const saveReview = useCallback(async (input: Input<"reviewEdit">) => {
+    const sessionId = activeSession?.id;
+    if (!sessionId || pendingReview.current || loadingSessionData) return false;
+    setSavingReview(true);
+    try {
+      pendingReview.current = apiClient.editReview(sessionId, input);
+      const saved = await pendingReview.current;
+      if (activeSessionIdRef.current !== sessionId) return false;
+      setReviewChecklists((prev) => prev.some((list) => list.checklistId === saved.checklistId)
+        ? prev.map((list) => list.checklistId === saved.checklistId ? saved : list)
+        : [...prev, saved]);
+      return true;
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : "评审清单保存失败", "error");
+      return false;
+    } finally {
+      pendingReview.current = null;
+      setSavingReview(false);
+    }
+  }, [activeSession?.id, loadingSessionData, pushToast]);
 
-  /** 手动向评审清单追加复核条目（无现有清单时自动初始化一份） */
+  const toggleReviewItem = useCallback((index: number, itemId: string) => {
+    const list = reviewChecklists[index];
+    const item = list?.items.find((entry) => entry.id === itemId);
+    if (list && item) void saveReview({ op: "set", checklistId: list.checklistId, itemId, done: !item.done });
+  }, [reviewChecklists, saveReview]);
+
   const addReviewItem = useCallback(
-    (checklistIndex: number, level: ReviewItemLevel, text: string) => {
-      const trimmed = text.trim();
-      if (!trimmed) return;
-      const newItem: ReviewChecklistItem = {
-        id: `chk-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        level,
-        text: trimmed,
-        done: false
-      };
-      setReviewChecklists((prev) => {
-        if (prev.length === 0) {
-          return [
-            {
-              kind: "review",
-              title: activeSession?.title ? `${activeSession.title} · 评审复核清单` : "需求评审复核清单",
-              summary: "人工与 Agent 协同复核清单",
-              items: [newItem]
-            }
-          ];
-        }
-        return prev.map((list, idx) =>
-          idx === checklistIndex ? { ...list, items: [...list.items, newItem] } : list
-        );
-      });
-      pushToast("已追加复核检查项");
-    },
-    [activeSession?.title, pushToast]
+    (index: number, level: ReviewItemLevel, text: string) =>
+      saveReview({ op: "add", checklistId: reviewChecklists[index]?.checklistId ?? null, level, text }),
+    [reviewChecklists, saveReview]
   );
 
   /** 导出当前表格为格式化 Excel (.xlsx) */
@@ -5106,6 +5103,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     revertCheckpoint,
     tablePreviews,
     reviewChecklists,
+    savingReview,
     toggleReviewItem,
     addReviewItem,
     exportExcelArtifact,

@@ -322,6 +322,7 @@ export const RightPanel: React.FC = () => {
     discardAgentTask,
     tablePreviews,
     reviewChecklists,
+    savingReview,
     toggleReviewItem,
     addReviewItem,
     exportExcelArtifact,
@@ -490,6 +491,10 @@ export const RightPanel: React.FC = () => {
 
   const safeReviewIdx = Math.min(selectedReviewIndex, Math.max(0, reviewChecklists.length - 1));
   const activeReview = reviewChecklists[safeReviewIdx] ?? null;
+  useEffect(() => {
+    setNewItemText("");
+    setLastWordPath(null);
+  }, [activeSession?.id, activeReview?.checklistId]);
 
   const reviewStats = useMemo(() => {
     const items = activeReview?.items ?? [];
@@ -691,12 +696,11 @@ export const RightPanel: React.FC = () => {
     }
   };
 
-  const handleAddCheck = (e: React.FormEvent) => {
+  const handleAddCheck = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newItemText.trim();
     if (!trimmed) return;
-    addReviewItem(safeReviewIdx, newItemLevel, trimmed);
-    setNewItemText("");
+    if (await addReviewItem(safeReviewIdx, newItemLevel, trimmed)) setNewItemText("");
   };
 
   const workBrowserPlugin = useMemo(
@@ -1269,7 +1273,7 @@ export const RightPanel: React.FC = () => {
                   type="button"
                   className="btn btn-accent"
                   style={{ padding: "3px 9px", fontSize: 11 }}
-                  disabled={!activeReview || exportingWord || !activeSession}
+                  disabled={!activeReview || exportingWord || savingReview || !activeSession}
                   onClick={() => void handleExportWord()}
                 >
                   {exportingWord ? "导出中…" : "导出 Word (.docx)"}
@@ -1278,7 +1282,7 @@ export const RightPanel: React.FC = () => {
 
               {activeReview && (
                 <p style={{ color: "var(--text-secondary)", fontSize: 12, marginBottom: 8 }}>
-                  勾选和补充项仅临时保留，切换会话前请导出 Word。
+                  {savingReview ? "正在保存…" : "勾选和补充项自动保存到当前会话"}
                 </p>
               )}
               {reviewChecklists.length > 1 && (
@@ -1353,10 +1357,12 @@ export const RightPanel: React.FC = () => {
                   className="form-input"
                   style={{ flex: 1, padding: "5px 8px", fontSize: 12 }}
                   value={newItemText}
+                  maxLength={16000}
+                  disabled={!activeSession || savingReview}
                   onChange={(e) => setNewItemText(e.target.value)}
-                  placeholder="补充人工复核条目或边界条件..."
+                  placeholder={activeSession ? "补充人工复核条目或边界条件..." : "请先创建或选择会话"}
                 />
-                <button type="submit" className="btn btn-subtle" style={{ padding: "5px 10px" }}>
+                <button type="submit" disabled={!activeSession || savingReview || !newItemText.trim()} className="btn btn-subtle" style={{ padding: "5px 10px" }}>
                   添加
                 </button>
               </form>
@@ -1381,6 +1387,7 @@ export const RightPanel: React.FC = () => {
                               <input
                                 type="checkbox"
                                 checked={item.done}
+                                disabled={savingReview}
                                 onChange={() => toggleReviewItem(safeReviewIdx, item.id)}
                                 style={{ marginTop: 3, accentColor: "var(--accent)" }}
                               />

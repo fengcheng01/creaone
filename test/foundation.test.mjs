@@ -347,3 +347,34 @@ test('Shell 保留 UTF-8，复合命令和越界读取均判定为 L3', async t 
   assert.deepEqual((await runShell({ command: compound }, root, protectedHome, undefined, signal)).stdout.trim().split(/\r?\n/u), ['甲', '乙']);
   await assert.rejects(runShell({ command: `cat "${join(protectedHome, 'private.txt')}"` }, root, protectedHome, undefined, signal), { code: 40301 });
 });
+
+test('同名清单按会话与事件隔离，人工修改重启后保留且不改原始产物', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  const home = fixture(t, () => store?.close());
+  let store = new Store(home);
+  const { id } = store.createSession({ workspaceId: 'personal' });
+  const other = store.createSession({ workspaceId: 'personal' });
+  const payload = { kind: 'review', title: '登录评审', summary: '', items: [{ id: 'a', level: '边界', text: '超时', done: false }] };
+  const create = () => store.append(id, 'tool', 'artifact_preview', { kind: 'review', payload });
+  const checklistId = create();
+  create();
+  const set = { op: 'set', checklistId, itemId: 'a', done: true };
+  assert.throws(() => store.editReview(other.id, set), { code: 40401 });
+  assert.throws(() => store.editReview(id, { ...set, itemId: 'missing' }), { code: 40401 });
+  store.editReview(id, set);
+  store.editReview(id, set);
+  const add = { op: 'add', checklistId, level: '测试', text: '重试' };
+  const saved = store.editReview(id, add);
+  const updated = store.editReview(id, { ...set, itemId: saved.items[1].id });
+  const manual = store.editReview(other.id, { ...add, checklistId: null });
+  store.close();
+  store = new Store(home);
+  const [first, second] = store.workbenchEvents(id);
+  assert.deepEqual(first.payload.payload, updated);
+  assert.deepEqual(updated.items.map(item => [item.text, item.done]), [['超时', true], ['重试', true]]);
+  assert.deepEqual(second.payload.payload, payload);
+  assert.deepEqual(store.events(id)[0].payload.payload, payload);
+  assert.equal(store.workbenchEvents(other.id)[0].id, manual.checklistId);
+  store.deleteSession(id);
+  assert.equal(store.get('SELECT count(*) AS count FROM review_changes').count, 0);
+});

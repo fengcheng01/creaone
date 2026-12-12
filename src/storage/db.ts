@@ -6,12 +6,12 @@ import type { SQLInputValue } from 'node:sqlite';
 import {
   agentConfigPatchSchema, agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DESKTOP_CONFIG, DEFAULT_SCENES, DEFAULT_TITLE,
   DEFAULT_UPDATE_CONFIG, activeWorkflowStatuses, desktopConfigPatchSchema, desktopConfigSchema, NATIVE_HARNESS, orchestrationProfileSchema,
-  PERSONAL_WORKSPACE_ID, schemas, updateConfigSchema, workflowGraphsStateSchema,
+  PERSONAL_WORKSPACE_ID, reviewChecklistSchema, schemas, updateConfigSchema, workflowGraphsStateSchema,
 } from '../shared/contract.ts';
 import type {
   AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent,
   HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
-  Plugin, Role, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats,
+  Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionStats,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
   WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun,
@@ -744,6 +744,65 @@ export class Store {
       .map(({ payloadJson, ...row }) => ({ ...row, payload: JSON.parse(payloadJson) as HistoryEvent['payload'] }));
   }
 
+  // 编辑只影响工作台视图，模型历史与原始产物保持不变。
+  private readReview(eventId: string, payload: HistoryEvent['payload']): SavedReview {
+    const raw = payload.payload ?? payload;
+    const result = reviewChecklistSchema.safeParse(raw);
+    if (payload.kind !== 'review' || !result.success) throw new ApiError(40001, '评审清单格式无效');
+    const review = result.data;
+    type Change = { itemId: string; done: number; level: SavedReview['items'][number]['level'] | null; text: string | null };
+    const changes = this.all<Change>('SELECT item_id AS itemId, done, level, text FROM review_changes WHERE event_id=? ORDER BY rowid', eventId);
+    const originals = new Map(review.items.map(item => [item.id, item]));
+    for (const { itemId, done, level, text } of changes) {
+      const item = originals.get(itemId);
+      if (item) item.done = Boolean(done);
+      else if (level && text) review.items.push({ id: itemId, level, text, done: Boolean(done) });
+    }
+    return { ...review, kind: 'review', checklistId: eventId };
+  }
+
+  workbenchEvents(id: string) {
+    const events = this.events(id);
+    for (const event of events) {
+      if (event.type !== 'artifact_preview' || event.payload.kind !== 'review') continue;
+      if (!this.get('SELECT 1 FROM review_changes WHERE event_id=? LIMIT 1', event.id)) continue;
+      const review = this.readReview(event.id, event.payload);
+      if (event.payload.payload) event.payload.payload = review;
+      else event.payload = review;
+    }
+    return events;
+  }
+
+  editReview(sessionId: string, input: Input<'reviewEdit'>): SavedReview {
+    return this.transaction(() => {
+      const session = this.session(sessionId);
+      if (input.checklistId === null) {
+        if (input.op !== 'add') throw new ApiError(40001, '缺少清单标识');
+        const review = { kind: 'review' as const, title: session.title.slice(0, 230) + ' · 评审复核清单',
+          summary: '人工与 Agent 协同复核清单', items: [{ id: randomUUID(), level: input.level, text: input.text, done: false }] };
+        const checklistId = this.append(sessionId, 'user', 'artifact_preview', { kind: 'review', payload: review });
+        return { ...review, checklistId };
+      }
+      const row = this.get<{ json: string }>("SELECT payload_json AS json FROM events WHERE session_id=? AND id=? AND type='artifact_preview'", sessionId, input.checklistId);
+      if (!row) throw new ApiError(40401, '当前会话中没有此清单');
+      const review = this.readReview(input.checklistId, JSON.parse(row.json) as HistoryEvent['payload']);
+      if (input.op === 'set') {
+        const item = review.items.find(entry => entry.id === input.itemId);
+        if (!item) throw new ApiError(40401, '评审条目不存在');
+        item.done = input.done;
+        this.run('INSERT INTO review_changes(event_id,item_id,done) VALUES (?,?,?) ON CONFLICT(event_id,item_id) DO UPDATE SET done=excluded.done',
+          input.checklistId, item.id, Number(item.done));
+      } else {
+        if (review.items.length >= 500) throw new ApiError(40001, '每份清单最多 500 项');
+        const item = { id: randomUUID(), level: input.level, text: input.text, done: false };
+        this.run('INSERT INTO review_changes(event_id,item_id,done,level,text) VALUES (?,?,0,?,?)',
+          input.checklistId, item.id, item.level, item.text);
+        review.items.push(item);
+      }
+      return review;
+    });
+  }
+
   *sessionHistoryRows(id: string, fromSeq: number, toSeq: number, includeToolSummaries: boolean) {
     this.session(id);
     const rows = this.db.prepare(`SELECT seq, type,
@@ -770,9 +829,11 @@ export class Store {
 
   append(id: string, role: Role, type: string, payload: object) {
     const timestamp = now();
+    const eventId = randomUUID();
     this.run('INSERT INTO events SELECT ?,?,coalesce(max(seq),0)+1,?,?,?,? FROM events WHERE session_id=?',
-      randomUUID(), id, role, type, JSON.stringify(payload), timestamp, id);
+      eventId, id, role, type, JSON.stringify(payload), timestamp, id);
     this.run('UPDATE sessions SET updated_at=? WHERE id=?', timestamp, id);
+    return eventId;
   }
 
   providers() {

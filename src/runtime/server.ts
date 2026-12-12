@@ -536,7 +536,12 @@ export async function startRuntime({
           return send(res, attachments.save(id, input, store.sentAttachmentIds(id)));
         }
         if (method === 'GET' && action === 'browser') return send(res, browser.get(id));
-        if (method === 'GET' && action === 'events') return send(res, store.events(id));
+        if (method === 'GET' && action === 'events') return send(res, store.workbenchEvents(id));
+        if (method === 'PATCH' && action === 'reviews') {
+          const input = await readBody(req, schemas.reviewEdit);
+          assertSessionNotDeleting(id, store.session(id).workspaceId);
+          return send(res, store.editReview(id, input));
+        }
         if (method === 'GET' && action === 'snapshots') return send(res, snapshots.list(id));
         if (method === 'GET' && action === 'checkpoints') return send(res, store.gitCheckpoints(id));
         if (method === 'GET' && action === 'approvals') {

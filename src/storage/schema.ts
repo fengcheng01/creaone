@@ -22,6 +22,11 @@ const schema = /* sql */ `
     seq INTEGER NOT NULL, role TEXT NOT NULL, type TEXT NOT NULL, payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL, UNIQUE(session_id, seq)
   );
+  CREATE TABLE IF NOT EXISTS review_changes (
+    event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    item_id TEXT NOT NULL, done INTEGER NOT NULL, level TEXT, text TEXT,
+    PRIMARY KEY(event_id, item_id)
+  );
   CREATE TABLE IF NOT EXISTS session_harness_bindings (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     harness_id TEXT NOT NULL, external_session_id TEXT, last_synced_seq INTEGER NOT NULL DEFAULT 0,
