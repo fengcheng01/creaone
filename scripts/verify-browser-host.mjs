@@ -20,7 +20,7 @@ const server = createServer((req, res) => {
   if (req.url === '/login') return res.end('<input type="password">');
   if (req.url.startsWith('/next')) return res.end('<title>Next</title><button>Back</button>');
   return res.end('<title>Work</title><form action="/next"><input name="name" aria-label="Name">' +
-    '<select name="pick" aria-label="Pick"><option>Uno</option><option>Dos</option></select><button>Go</button></form>');
+    '<select name="pick" aria-label="Pick"><option>Uno</option><optgroup disabled><option value="Dos">Disabled</option></optgroup><option value="Dos">Second</option></select><button>Go</button></form>');
 });
 
 async function verifyBrowserHost() {
@@ -44,7 +44,12 @@ async function verifyBrowserHost() {
   observed = await host.observe('one', 'work');
   stage = '选择下拉选项';
   const combo = observed.elements.find(element => element.tag === 'select');
-  await host.act('one', 'work', { action: 'select', targetId: combo.targetId, observationId: observed.lastObservationId, text: 'Dos' });
+  await assert.rejects(host.act('one', 'work', {
+    action: 'select', targetId: combo.targetId, observationId: observed.lastObservationId, text: 'Disabled',
+  }), { code: 40001 });
+  observed = await host.observe('one', 'work');
+  await host.act('one', 'work', { action: 'select', targetId: observed.elements.find(element => element.tag === 'select').targetId,
+    observationId: observed.lastObservationId, text: 'Second' });
   observed = await host.observe('one', 'work');
   stage = '点击提交并等待跳转';
   const next = Promise.withResolvers();

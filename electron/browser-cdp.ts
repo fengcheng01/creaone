@@ -10,7 +10,7 @@ type AxNode = {
   name?: { value?: string };
   properties?: { name: string; value: { value?: unknown } }[];
 };
-type DomNode = { localName: string; nodeValue: string; attributes?: string[]; children?: DomNode[] };
+type DomNode = { localName: string; attributes?: string[] };
 export type BrowserTarget = { nodeId: number; element: BrowserElementInfo };
 export type SendCommand = <T>(method: string, params?: object) => Promise<T>;
 
@@ -104,13 +104,32 @@ async function press(send: SendCommand, key: string) {
   await send('Input.dispatchKeyEvent', { ...options, type: 'keyUp' });
 }
 
-function optionsOf(node: DomNode): { value: string; label: string }[] {
-  if (attribute(node, 'disabled') !== undefined) return [];
-  if (node.localName === 'option') {
-    const label = node.children?.map(child => child.nodeValue).join('').trim() ?? '';
-    return [{ value: attribute(node, 'value') ?? label, label: attribute(node, 'label') ?? label }];
+// macOS 的原生菜单不会可靠响应后台窗口的方向键。只在已观察到的 select 上
+// 执行固定动作，选项文本始终作为 CDP 数据传递，不拼接到函数中。
+async function selectOption(send: SendCommand, backendNodeId: number, text: string) {
+  const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
+  const objectId = object.objectId;
+  if (!objectId) throw new ApiError(40001, '下拉元素已失效');
+  try {
+    const { result } = await send<{ result: { value?: boolean } }>('Runtime.callFunctionOn', {
+      objectId, arguments: [{ value: text }], returnByValue: true,
+      functionDeclaration: `function (text) {
+        if (!this.isConnected || this.matches(':disabled')) return false;
+        const option = Array.from(this.options).find(item =>
+          !item.matches(':disabled') && (item.value === text || item.label === text));
+        if (!option) return false;
+        this.focus();
+        if (!this.isConnected || !this.contains(option) || option.matches(':disabled')) return false;
+        this.selectedIndex = option.index;
+        this.dispatchEvent(new Event('input', { bubbles: true }));
+        this.dispatchEvent(new Event('change', { bubbles: true }));
+        return option.selected;
+      }`,
+    });
+    if (result.value !== true) throw new ApiError(40001, '下拉元素中未找到可用选项或选择未生效');
+  } finally {
+    await send('Runtime.releaseObject', { objectId }).catch(() => {});
   }
-  return node.children?.flatMap(optionsOf) ?? [];
 }
 
 export async function dispatchBrowserAction(contents: WebContents, send: SendCommand, action: BrowserAction, target?: BrowserTarget) {
@@ -145,7 +164,7 @@ export async function dispatchBrowserAction(contents: WebContents, send: SendCom
     await send('Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased', buttons: 0 });
     return;
   }
-  const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId, depth: action.action === 'select' ? 4 : 0 });
+  const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId });
   if (action.action === 'type') {
     if (!['textbox', 'searchbox', 'combobox', 'spinbutton'].includes(element!.role) ||
       attribute(node, 'type')?.toLowerCase() === 'password' || attribute(node, 'autocomplete')?.toLowerCase() === 'one-time-code') {
@@ -156,10 +175,5 @@ export async function dispatchBrowserAction(contents: WebContents, send: SendCom
     return;
   }
   if (node.localName !== 'select') throw new ApiError(40001, 'select 动作需要原生下拉选择元素');
-  const options = optionsOf(node);
-  const selected = options.findIndex(option => option.value === action.text || option.label === action.text);
-  if (selected < 0) throw new ApiError(40001, '下拉元素中未找到对应选项');
-  await send('DOM.focus', { backendNodeId });
-  await press(send, 'Home');
-  for (let index = 0; index < selected; index++) await press(send, 'ArrowDown');
+  await selectOption(send, backendNodeId, action.text!);
 }
