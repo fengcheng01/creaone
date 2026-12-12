@@ -710,17 +710,18 @@ export class Store {
       sessionId: string; eventType: string | null; eventAt: string | null; turnId: string | null;
       aborted: number; interrupted: number; limited: number; workflowId: string | null;
       workflowAt: string | null; workflowStatus: WorkflowRunStatus | null; workflowTurn: string | null;
-      workflowInterrupted: number; activeWorkers: number; recoveryCount: number; updatedAt: string;
+      queueCount: number | null; queuePaused: number; workflowInterrupted: number; activeWorkers: number; recoveryCount: number; updatedAt: string;
     };
     const rows = this.all<Row>(`
       SELECT s.id AS sessionId, s.updated_at AS updatedAt, e.type AS eventType, e.created_at AS eventAt,
         e.payload_json ->> 'turnId' AS turnId, e.payload_json ->> 'finishReason' = 'aborted' AS aborted,
         e.payload_json ->> 'interrupted' AS interrupted, e.payload_json ->> 'stepLimitReached' AS limited,
         w.id AS workflowId, w.updated_at AS workflowAt, w.status AS workflowStatus, w.turn_id AS workflowTurn,
-        w.error_message = ? AS workflowInterrupted,
+        w.error_message = ? AS workflowInterrupted, q.item_count AS queueCount, q.paused IS NOT NULL AS queuePaused,
         (SELECT count(*) FROM file_writes WHERE session_id=s.id AND needs_review=1) AS recoveryCount,
         (SELECT count(*) FROM agent_tasks WHERE session_id=s.id AND status IN ('queued','running')) AS activeWorkers
       FROM sessions s
+      LEFT JOIN session_queues q ON q.session_id=s.id
       LEFT JOIN events e ON e.id=(SELECT id FROM events WHERE session_id=s.id
         AND type IN ('turn_started','turn_completed','turn_error') ORDER BY seq DESC LIMIT 1)
       LEFT JOIN workflow_runs w ON w.id=(SELECT id FROM workflow_runs WHERE session_id=s.id
@@ -743,8 +744,11 @@ export class Store {
       } else if (eventType === 'turn_started') status = 'running';
       else if (eventType === 'turn_error') status = row.interrupted ? 'interrupted' : 'failed';
       else if (eventType === 'turn_completed') status = row.aborted ? 'cancelled' : row.limited ? 'failed' : 'completed';
+      else if (row.queueCount) status = 'paused';
       else continue;
+      if (row.queuePaused && status === 'completed') status = 'paused';
       result.push({ sessionId, status, approvalIds, activeWorkers, recoveryCount: row.recoveryCount,
+        ...(row.queueCount ? { queueCount: row.queueCount, queuePaused: Boolean(row.queuePaused) } : {}),
         ...(workflow && row.workflowId ? { workflowId: row.workflowId } : {}),
         updatedAt: (workflow ? row.workflowAt : row.eventAt) ?? row.updatedAt });
     }

@@ -49,14 +49,16 @@ export class SessionRouter {
   private readonly orchestratorMcp?: OrchestratorMcpServer;
   private readonly attachments?: AttachmentStore;
   private readonly titles: SessionTitleService;
+  private readonly onSettled?: (id: string) => void;
   readonly gate: PermissionGate;
 
   constructor(options: {
     store: Store; native: NativeAdapter; registry: HarnessRegistry; checkpoints: GitCheckpoints;
     snapshots: Snapshots; gate: PermissionGate; publish: Publish;
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
-    titles?: SessionTitleService;
+    titles?: SessionTitleService; onSettled?: (id: string) => void;
   }) {
+    this.onSettled = options.onSettled;
     this.store = options.store;
     this.native = options.native;
     this.registry = options.registry;
@@ -137,7 +139,7 @@ export class SessionRouter {
     return { session: next, switched: Boolean(event), fromHarness: session.activeHarness ?? NATIVE_HARNESS, toHarness: input.harnessId };
   }
 
-  start(id: string, input: Input<'message'>) {
+  start(id: string, input: Input<'message'>, acceptQueued?: () => void) {
     this.ensureIdle(id);
     const session = this.store.session(id);
     const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
@@ -225,7 +227,12 @@ export class SessionRouter {
       this.publish('checkpoint_created', data);
     };
 
-    const onAccept = () => {
+    let queuedMessage: StreamEvents['user_message'] | undefined;
+    const onAccept = (message: Omit<StreamEvents['user_message'], 'sessionId'>) => {
+      if (acceptQueued) {
+        acceptQueued();
+        queuedMessage = { sessionId: id, ...message };
+      }
       // 旧消息接口只为本轮选择供应商。显式切换和带引擎的模型选择才更新会话选项。
       if (!external && same && (!input.harnessId || (!input.modelId && !input.providerId))) return;
       this.saveSelection(session, target, modelId, providerId, event);
@@ -244,12 +251,11 @@ export class SessionRouter {
     let release: (() => void) | undefined;
     if (external) {
       const next = this.store.transaction(() => {
-        onAccept();
+        const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas };
+        onAccept(message);
         const updated = input.scene || input.permissionMode
           ? this.store.updateSession(id, { scene: input.scene, permissionMode: input.permissionMode }) : this.store.session(id);
-        this.store.append(id, 'user', 'user_message', {
-          turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas,
-        });
+        this.store.append(id, 'user', 'user_message', message);
         return updated;
       });
       request.systemAppend = this.externalSystemPrompt(next, rootPath, attachedPaths,
@@ -270,8 +276,10 @@ export class SessionRouter {
       release?.();
       if (repo) this.repos.delete(repo);
       this.active.delete(id);
+      this.onSettled?.(id);
     });
     this.active.set(id, { turnId, harnessId: target, controller, task: completion });
+    if (queuedMessage) this.publish('user_message', queuedMessage);
     if (event) this.publish('harness_switched', event, turnId);
     return { turnId, accepted: true as const };
   }

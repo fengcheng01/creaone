@@ -1,4 +1,4 @@
-import type { Input, SavedReview } from "../../../src/shared/contract.ts";
+import type { Input, MessageQueue, SavedReview } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
  * 负责协调本地 Runtime 连接、工作空间/会话切换、SSE 实时流归并、审批交互、快照回滚与设置同步
@@ -430,7 +430,9 @@ export interface WorkbenchContextValue {
   clearAllDrafts: () => void;
   selectedSkillId: string | null;
   setSelectedSkillId: (skillId: string | null) => void;
-  sendMessage: (content: string, options?: { restoreTextOnFailure?: boolean }) => Promise<boolean>;
+  messageQueue: MessageQueue | null;
+  editQueue: (sessionId: string, input: Input<"queueEdit">) => Promise<boolean>;
+  sendMessage: (content: string, options?: { restoreTextOnFailure?: boolean; queue?: boolean }) => Promise<boolean>;
   abortGeneration: () => Promise<void>;
   pendingApprovals: PendingApprovalRecord[];
   resolvingApprovalIds: Record<string, boolean>;
@@ -785,6 +787,29 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setToasts((prev) => prev.filter((item) => item.id !== id));
     }, 3200);
   }, []);
+
+  const [queue, setQueue] = useState<MessageQueue | null>(null);
+  const applyQueue = useCallback((next: MessageQueue) => {
+    if (next.sessionId !== activeSessionIdRef.current) return;
+    setQueue((prev) => prev?.sessionId === next.sessionId && prev.revision >= next.revision ? prev : next);
+  }, []);
+  const refreshQueue = useCallback(async (sid: string) => {
+    try {
+      applyQueue(await apiClient.getQueue(sid));
+    } catch {
+      if (sid === activeSessionIdRef.current) pushToast("无法同步指令队列", "error");
+    }
+  }, [applyQueue, pushToast]);
+  const editQueue = useCallback(async (sid: string, change: Input<"queueEdit">) => {
+    try {
+      applyQueue(await apiClient.editQueue(sid, change));
+      return true;
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "队列更新失败", "error");
+      void refreshQueue(sid);
+      return false;
+    }
+  }, [applyQueue, pushToast, refreshQueue]);
 
   /** 原子更新按会话键隔离的附件草稿并持久化就绪元数据 */
   const commitAttachmentDrafts = useCallback(
@@ -1332,6 +1357,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     streamBatchRef.current = streamBatch;
 
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
+      onOpen: () => void refreshQueue(sid),
+      onQueueChanged: () => void refreshQueue(sid),
       beforeEvent: () => streamBatch.flush(),
       onHeartbeat: (p) => {
         if (!p.replayGap) return;
@@ -2070,7 +2097,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       if (streamBatchRef.current === streamBatch) streamBatchRef.current = null;
     };
-  }, [activeSessionId, runtimeStatus, loadSessionDetail, pushToast, bumpLocalStreamRate, mergeSessionsStats]);
+  }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, pushToast, bumpLocalStreamRate, mergeSessionsStats]);
 
   /** 应用启动并连接 Runtime 后按配置异步静默检查一次更新（失败静默不弹窗） */
   useEffect(() => {
@@ -2939,7 +2966,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const sendMessage = useCallback(
     async (
       rawContent: string,
-      options?: { restoreTextOnFailure?: boolean }
+      options?: { restoreTextOnFailure?: boolean; queue?: boolean }
     ): Promise<boolean> => {
       const initialDraftKey = draftKeyForSession(activeSessionIdRef.current);
       const restoreTextIfNeeded = (targetKey: string) => {
@@ -3012,7 +3039,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       // 乐观展示用户消息（发送成功前保留 previewUrl，失败时完整回滚草稿与预览）
       const optimisticId = `user-opt-${Date.now()}`;
-      setChatEntries((prev) => [
+      if (!options?.queue) setChatEntries((prev) => [
         ...prev,
         {
           id: optimisticId,
@@ -3034,7 +3061,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       });
 
       try {
-        const res = await apiClient.sendMessage(targetSessionId, {
+        const input = {
           content,
           scene: activeScene,
           permissionMode: activePermissionMode,
@@ -3044,9 +3071,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           skillIds,
           reasoning: reasoningLevel,
           attachments: attachmentInputs.length > 0 ? attachmentInputs : undefined
-        });
+        };
+        const res = options?.queue ? null : await apiClient.sendMessage(targetSessionId, input);
+        if (options?.queue) applyQueue(await apiClient.enqueue(targetSessionId, input));
         // 输入框在提交时已清空，保留等待响应期间新写的内容。
-        if (activeSessionIdRef.current === targetSessionId) {
+        if (res && activeSessionIdRef.current === targetSessionId) {
           setStreamingTurnId(res.turnId);
           // 绑定 turnId 并切换为服务端附件 URL，随后释放草稿期本地 objectURL
           setChatEntries((prev) => {
@@ -3119,6 +3148,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       selectedHarnessModelId,
       selectedModelKey,
       selectedSkillId,
+      applyQueue,
       sessionWorkflows,
       skills
     ]
@@ -5078,6 +5108,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     clearAllDrafts,
     selectedSkillId,
     setSelectedSkillId,
+    messageQueue: queue?.sessionId === activeSessionId ? queue : null,
+    editQueue,
     sendMessage,
     abortGeneration,
     pendingApprovals,

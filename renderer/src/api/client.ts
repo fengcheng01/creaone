@@ -1,4 +1,4 @@
-import type { StreamEvents, Input, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
+import type { StreamEvents, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -397,6 +397,22 @@ class CreaOneApiClient {
     return this.request<AttachmentMeta>(`/sessions/${encodeURIComponent(sessionId)}/attachments`, {
       method: "POST",
       body: JSON.stringify(input)
+    });
+  }
+
+  public getQueue(sessionId: string) {
+    return this.request<MessageQueue>(`/sessions/${encodeURIComponent(sessionId)}/queue`);
+  }
+
+  public enqueue(sessionId: string, input: SendMessageInput) {
+    return this.request<MessageQueue>(`/sessions/${encodeURIComponent(sessionId)}/queue`, {
+      method: "POST", body: JSON.stringify(input)
+    });
+  }
+
+  public editQueue(sessionId: string, input: Input<"queueEdit">) {
+    return this.request<MessageQueue>(`/sessions/${encodeURIComponent(sessionId)}/queue`, {
+      method: "PATCH", body: JSON.stringify(input)
     });
   }
 
@@ -1040,6 +1056,7 @@ class CreaOneApiClient {
        * 订阅方若把增量攒起来延后应用，可在这里先应用掉，保证回合结束等事件看到完整内容。
        */
       beforeEvent?: (eventName: keyof StreamEvents) => void;
+      onQueueChanged?: (p: StreamEvents["queue_changed"]) => void;
       onUserMessage?: (p: SseUserMessagePayload) => void;
       onTurnStarted?: (p: SseTurnStartedPayload) => void;
       onHarnessSwitched?: (p: HarnessSwitchedPayload) => void;
@@ -1118,6 +1135,7 @@ class CreaOneApiClient {
         });
       };
 
+      bind("queue_changed", handlers.onQueueChanged);
       bind("user_message", handlers.onUserMessage);
       bind("turn_started", handlers.onTurnStarted);
       bind("harness_switched", handlers.onHarnessSwitched);

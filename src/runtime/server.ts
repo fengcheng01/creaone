@@ -32,6 +32,7 @@ import {
 } from '../tools/project-actions.ts';
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { scanSkills } from '../tools/skill-scanner.ts';
+import { MessageQueues } from './message-queue.ts';
 import { AgentLoop } from './agent-loop.ts';
 import { AttachmentStore } from './attachments.ts';
 import { BrowserManager } from './browser-manager.ts';
@@ -189,8 +190,21 @@ export async function startRuntime({
   }
   const browser = new BrowserManager(store, streams.publish, host.browser);
   const island = new IslandBridge(islandBridgePath);
-  const gate = persistentPermissionGate(store, streams.publish, pending => island.syncPendingApprovals(pending));
+  const gate = persistentPermissionGate(store, (type, data) => {
+    if (type === 'approval_required' && 'sessionId' in data) queues.pause(data.sessionId, '需要审批，处理后请手动继续');
+    streams.publish(type, data);
+  }, pending => island.syncPendingApprovals(pending));
   const publishTurn: Publish = (type, data, replayTurnId) => {
+    if ('sessionId' in data) {
+      if (type === 'turn_completed' && 'finishReason' in data) {
+        if (data.finishReason === 'aborted') queues.pause(data.sessionId, '上一轮已停止');
+        else if (data.stepLimitReached) queues.pause(data.sessionId, '上一轮达到步数上限');
+      } else if (type === 'turn_error' && !('recoverable' in data && data.recoverable)) {
+        queues.pause(data.sessionId, '上一轮执行失败');
+      } else if (type === 'tool_result' && 'ok' in data && !data.ok) {
+        queues.pause(data.sessionId, '工具调用失败，请核对结果');
+      }
+    }
     // 内置轮次和外部引擎共用这里的运行事件。状态桥只接收结构化动作摘要。
     if ('turnId' in data && typeof data.turnId === 'string') {
       const { turnId } = data;
@@ -240,12 +254,23 @@ export async function startRuntime({
   const orchestratorMcp = new OrchestratorMcpServer(orchestrator, context => agent.isMasterActive(context));
   const agent: SessionRouter = new SessionRouter({
     store, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
+    onSettled(id) {
+      if (!shutdown.signal.aborted) queues.advance(id);
+    },
   });
   const pipeline = new WorkflowPipelineEngine({
     store, registry, orchestrator, publish: streams.publish, island, titles, attachments,
     assertSessionIdle(id) {
       assertSessionAvailable(id);
+      if (queues.get(id).items.length) throw new ApiError(40301, '请先处理待发送指令再启动流水线');
       if (agent.isActive(id) || orchestrator.hasActiveTasks(id)) throw new ApiError(40301, '该会话已有进行中的轮次或协同任务');
+    },
+  });
+  const queues: MessageQueues = new MessageQueues({
+    store, agent, publish: streams.publish, hasPending: id => gate.hasPending(id),
+    checkAvailable(id) {
+      assertSessionAvailable(id);
+      if (orchestrator.hasActiveTasks(id)) throw new ApiError(40301, '请等待协同任务结束');
     },
   });
   const token = randomBytes(32).toString('base64url');
@@ -562,9 +587,28 @@ export async function startRuntime({
           const last = req.headers['last-event-id'] ?? url.searchParams.get('after');
           return streams.connect(id, res, typeof last === 'string' ? last : undefined, agent.activeTurnId(id) ?? pipeline.activeTurnId(id));
         }
+        if (action === 'queue') {
+          if (method === 'GET') {
+            store.session(id);
+            return send(res, queues.get(id));
+          }
+          if (method === 'POST') {
+            const input = await readBody(req, schemas.message);
+            assertSessionAvailable(id);
+            return send(res, queues.add(id, input));
+          }
+          if (method === 'PATCH') {
+            const input = await readBody(req, schemas.queueEdit);
+            assertSessionAvailable(id);
+            return send(res, queues.edit(id, input));
+          }
+        }
         if (method === 'POST' && action === 'messages') {
           const input = await readBody(req, schemas.message);
           assertSessionAvailable(id);
+          // 队列暂停时仍可单独处理当前轮未完成的步骤，不会连带恢复后续指令。
+          const queue = queues.get(id);
+          if (queue.items.length && !queue.paused) throw new ApiError(40301, '请加入队列，或先处理待发送指令');
           return send(res, agent.start(id, input));
         }
         if (method === 'POST' && action === 'harness') {

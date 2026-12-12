@@ -12,7 +12,7 @@
 .task-open > span, .task-compact > span { margin-left: auto; font-size: 11px; }
 .task-compact.icon-btn { width: auto; gap: 5px; white-space: nowrap; }
 .task-state { font-weight: 550; white-space: nowrap; color: var(--text-secondary); }
-.task-state.pending { color: var(--amber); }
+.task-state.pending, .task-state.paused { color: var(--amber); }
 .task-state.running { color: var(--accent); }
 .task-state.failed, .task-state.interrupted { color: var(--red); }
 .task-state.completed { color: var(--green); }

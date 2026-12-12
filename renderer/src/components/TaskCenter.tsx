@@ -7,7 +7,7 @@ import "../styles/tasks.css";
 
 type Status = SessionActivity["status"];
 const labels = {
-  pending: "待确认", running: "运行中", interrupted: "已中断",
+  pending: "待确认", running: "运行中", paused: "已暂停", interrupted: "已中断",
   failed: "失败", completed: "已完成", cancelled: "已取消"
 };
 const order = Object.keys(labels) as Status[];
@@ -41,6 +41,7 @@ export function TaskButton({ compact = false }: { compact?: boolean }) {
   const rows = Array.from(bySession.values());
   const pending = rows.filter((row) => row.status === "pending").length;
   const recovery = rows.reduce((sum, row) => sum + (row.recoveryCount || 0), 0);
+  const paused = rows.filter((row) => row.queuePaused).length;
   const running = rows.filter((row) => row.status === "running").length;
   return (
     <button className={compact ? "icon-btn task-compact" : "task-open"} onClick={open}
@@ -49,7 +50,8 @@ export function TaskButton({ compact = false }: { compact?: boolean }) {
       <span aria-live="polite">
         {stale ? "未同步" : pending ? <b className="task-state pending">{pending} 待确认</b>
           : recovery ? <b className="task-state pending">{recovery} 待核对</b>
-          : running ? <b className="task-state running">{running} 运行中</b> : null}
+          : running ? <b className="task-state running">{running} 运行中</b>
+          : paused ? <b className="task-state paused">{paused} 已暂停</b> : null}
       </span>
     </button>
   );
@@ -136,7 +138,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     } else if (target.status === "interrupted" && (target.recoveryCount || !target.workflowId)) {
       setRightTab("diff");
       if (rightCollapsed) toggleRightPanel();
-    } else if (target.workflowId) {
+    } else if (target.workflowId && !target.queueCount) {
       openOrchestratorStudio("runtime", null, target.workflowId);
     }
   }, [target, loadingSessionData, activeSession?.id, openOrchestratorStudio, pushToast, rightCollapsed, setRightTab, toggleRightPanel]);
@@ -180,7 +182,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                     <small>{r.session.workspaceName} · {r.approvalIds.length ? `${r.approvalIds.length} 项操作待确认`
                       : r.recoveryCount ? `${r.recoveryCount} 项写入待核对`
                       : r.workflowId ? r.status === "pending" ? "确认流水线规划" : "流水线"
-                      : r.activeWorkers ? `${r.activeWorkers} 个协同任务` : "对话"}</small>
+                      : r.activeWorkers ? `${r.activeWorkers} 个协同任务` : "对话"}
+                      {r.queueCount ? ` · ${r.queueCount} 条${r.queuePaused ? "已暂停" : "待发送"}` : null}</small>
                   </span>
                   <time dateTime={r.updatedAt}>{new Date(r.updatedAt).toLocaleString("zh-CN", {
                     month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"

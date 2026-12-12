@@ -1,0 +1,114 @@
+import { randomUUID } from 'node:crypto';
+import type { Input, MessageQueue, Publish } from '../shared/contract.ts';
+import { ApiError, apiError } from '../shared/errors.ts';
+import type { Store } from '../storage/db.ts';
+import type { SessionRouter } from './harnesses/session-router.ts';
+
+interface Options {
+  store: Store;
+  publish: Publish;
+  agent: SessionRouter;
+  hasPending: (id: string) => boolean;
+  checkAvailable: (id: string) => void;
+}
+
+const approval = '需要审批，处理后请手动继续';
+
+export class MessageQueues {
+  private readonly options: Options;
+
+  constructor(options: Options) {
+    this.options = options;
+    options.store.run('UPDATE session_queues SET paused=?, revision=revision+1 WHERE item_count>0 AND paused IS NULL',
+      '应用已重启，请确认后继续');
+  }
+
+  get(sessionId: string): MessageQueue {
+    const row = this.options.store.get<{ revision: number; paused: string | null; items_json: string }>(
+      'SELECT revision, paused, items_json FROM session_queues WHERE session_id=?', sessionId);
+    return { sessionId, revision: row?.revision ?? 0, paused: row?.paused ?? null,
+      items: row ? JSON.parse(row.items_json) : [] };
+  }
+
+  private save(q: MessageQueue, notify = true) {
+    if (!q.items.length) q.paused = null;
+    const json = JSON.stringify(q.items);
+    if (q.items.length > 20 || Buffer.byteLength(json) > 4 * 1024 * 1024) {
+      throw new ApiError(40001, '每个会话最多排队 20 条，总大小不超过 4 MB');
+    }
+    this.options.store.run(`INSERT INTO session_queues(session_id,revision,paused,item_count,items_json) VALUES(?,?,?,?,?)
+      ON CONFLICT(session_id) DO UPDATE SET revision=excluded.revision,paused=excluded.paused,
+      item_count=excluded.item_count,items_json=excluded.items_json`, q.sessionId, ++q.revision, q.paused, q.items.length, json);
+    if (notify) this.notify(q);
+    return q;
+  }
+
+  private notify({ sessionId, revision }: MessageQueue) {
+    this.options.publish('queue_changed', { sessionId, revision });
+  }
+
+  add(id: string, input: Input<'message'>) {
+    const q = this.get(id);
+    const { store, agent, hasPending } = this.options;
+    if (hasPending(id)) q.paused = approval;
+    else if (!agent.activeTurnId(id)) q.paused ??= '当前轮已结束，请确认后继续';
+    q.items.push({ id: randomUUID(), input: { ...input, permissionMode: store.session(id).permissionMode } });
+    return this.save(q);
+  }
+
+  pause(id: string, reason: string) {
+    const q = this.get(id);
+    if (!q.items.length || q.paused) return;
+    q.paused = reason;
+    this.save(q);
+  }
+
+  edit(id: string, change: Input<'queueEdit'>) {
+    const q = this.get(id);
+    if (q.revision !== change.revision || !q.items.length) throw new ApiError(40301, '队列已变化，请核对后重试');
+    if (change.op === 'resume') {
+      if (!q.paused) throw new ApiError(40301, '队列正在运行');
+      if (this.options.hasPending(id)) throw new ApiError(40301, '请先处理待审批操作');
+      q.paused = null;
+      this.save(q);
+      if (!this.options.agent.activeTurnId(id)) this.advance(id, true);
+      return this.get(id);
+    }
+    if (change.op === 'pause') q.paused = '已手动暂停';
+    else {
+      const i = q.items.findIndex(item => item.id === change.id);
+      if (i < 0) throw new ApiError(40001, '未找到待发送指令');
+      if (change.op === 'edit') q.items[i].input.content = change.content;
+      if (change.op === 'remove') q.items.splice(i, 1);
+      if (change.op === 'move') {
+        const j = i + (change.direction === 'up' ? -1 : 1);
+        if (!q.items[j]) throw new ApiError(40001, '无法继续移动');
+        [q.items[i], q.items[j]] = [q.items[j], q.items[i]];
+      }
+    }
+    return this.save(q);
+  }
+
+  // 仅在上一轮释放会话与仓库锁后，或用户主动继续时尝试一次。
+  advance(id: string, manual = false) {
+    const q = this.get(id);
+    if (q.paused || !q.items.length) return;
+    const { checkAvailable, hasPending, agent, store } = this.options;
+    try {
+      checkAvailable(id);
+      if (hasPending(id)) throw new ApiError(40301, approval);
+      const { input } = q.items[0];
+      if (!manual && input.permissionMode !== store.session(id).permissionMode) {
+        throw new ApiError(40301, '会话权限已变更，请确认后按当前权限继续');
+      }
+      agent.start(id, { ...input, permissionMode: undefined }, () => {
+        // 与 user_message 在同一事务提交。校验失败或写入回滚时保留队首。
+        q.items.shift();
+        this.save(q, false);
+      });
+      this.notify(q);
+    } catch (error) {
+      this.pause(id, apiError(error).message);
+    }
+  }
+}

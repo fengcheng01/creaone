@@ -621,6 +621,13 @@ export const schemas = {
   sessionUpdate: z.object({ scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(), permissionMode: permissionModeSchema.optional() })
     .refine(input => input.scene !== undefined || input.title !== undefined || input.permissionMode !== undefined, '至少提供一个待更新字段'),
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
+  queueEdit: z.discriminatedUnion('op', [
+    z.object({ op: z.literal('edit'), id, content: z.string().trim().min(1).max(1_000_000) }),
+    z.object({ op: z.literal('remove'), id }),
+    z.object({ op: z.literal('move'), id, direction: z.enum(['up', 'down']) }),
+    z.object({ op: z.literal('pause') }),
+    z.object({ op: z.literal('resume') }),
+  ]).and(z.object({ revision: z.number().int().nonnegative() })),
   message: z.object({
     content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
     providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
@@ -1048,10 +1055,19 @@ export interface WriteRecovery {
   preview?: string;
 }
 
+export interface MessageQueue {
+  sessionId: string;
+  revision: number;
+  paused: string | null;
+  items: { id: string; input: Input<'message'> }[];
+}
+
 export interface SessionActivity {
+  queueCount?: number;
+  queuePaused?: boolean;
   recoveryCount: number;
   sessionId: string;
-  status: 'pending' | 'running' | 'failed' | 'interrupted' | 'completed' | 'cancelled';
+  status: 'pending' | 'running' | 'paused' | 'failed' | 'interrupted' | 'completed' | 'cancelled';
   updatedAt: string;
   workflowId?: string;
   approvalIds: string[];
@@ -1065,6 +1081,7 @@ export interface PendingApprovalRecord extends Turn {
 }
 
 export interface StreamEvents {
+  queue_changed: Pick<MessageQueue, 'sessionId' | 'revision'>;
   workflow_updated: Turn & { run: WorkflowRun };
   task_dispatched: TaskDispatchedPayload;
   task_progress: TaskProgressPayload;

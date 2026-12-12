@@ -5,7 +5,7 @@ import { relative } from 'node:path';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within } from '../platform/paths.ts';
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import type {
-  ArtifactPreviewPayload, AttachmentMeta, CompactSessionResult, HistoryEvent, Input, ProjectActionId, ProjectActionResult,
+  ArtifactPreviewPayload, AttachmentMeta, StreamEvents, CompactSessionResult, HistoryEvent, Input, ProjectActionId, ProjectActionResult,
   Publish, Risk, Session, SessionStats, Snapshot,
 } from '../shared/contract.ts';
 import { ApiError, apiError, classifyProviderError, toolFailureSummary } from '../shared/errors.ts';
@@ -97,7 +97,7 @@ interface ActiveTurn {
 export interface NativeTurnOptions {
   turnId?: string;
   controller?: AbortController;
-  onAccept?: () => void;
+  onAccept?: (message: Omit<StreamEvents['user_message'], 'sessionId'>) => void;
   handoffPrefix?: string;
   beforeTurn?: () => Promise<string | undefined>;
   afterTurn?: () => Promise<void>;
@@ -230,7 +230,7 @@ export class AgentLoop {
     }
     const message = { turnId, content, attachedFiles, attachments: attachmentMetas };
     this.store.transaction(() => {
-      options.onAccept?.();
+      options.onAccept?.(message);
       if ((input.scene && input.scene !== session.scene) || (input.permissionMode && input.permissionMode !== session.permissionMode)) {
         session = this.store.updateSession(sessionId, { scene: input.scene, permissionMode: input.permissionMode });
       }

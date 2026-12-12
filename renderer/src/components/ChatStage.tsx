@@ -6,7 +6,7 @@
 
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowUp, Bug, ChevronDown, ClipboardCheck, CodeXml, FileText, Paperclip,
+  ArrowUp, Bug, ChevronDown, ClipboardCheck, CodeXml, FileText, ListPlus, Paperclip,
   ShieldCheck, ShieldAlert, Square, Workflow
 } from "lucide-react";
 import { apiClient } from "../api/client";
@@ -31,6 +31,7 @@ import {
   MessageAttachments,
   type LightboxImageItem
 } from "./AttachmentPreview";
+import { MessageQueueBar } from "./MessageQueueBar";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
 import {
@@ -872,6 +873,8 @@ export const ChatStage: React.FC = () => {
     switchScene,
     switchPermissionMode,
     sendMessage,
+    messageQueue,
+    editQueue,
     abortGeneration,
     pendingApprovals,
     resolvingApprovalIds,
@@ -1466,9 +1469,14 @@ export const ChatStage: React.FC = () => {
     }
   };
 
+  const shouldQueue = !hasActiveWorkflow && (isStreaming || !!messageQueue?.items.length);
   const handleSend = async () => {
-    if (sending || isStreaming || orchestrating) return;
+    if (sending || orchestrating) return;
     const cmdMatch = parseOrchestrateCommand(inputText);
+    if (shouldQueue && (orchestrateBarOpen || cmdMatch.matched)) {
+      pushToast("请先完成当前对话和队列，再发起编排", "info");
+      return;
+    }
     if (cmdMatch.matched) {
       if (!cmdMatch.prompt && orchestrateMode !== "review_only") {
         setInputText("");
@@ -1507,7 +1515,7 @@ export const ChatStage: React.FC = () => {
     setDraftBeforeEdit(null);
     setSlashSubView(null);
     setSlashDismissed(false);
-    const ok = await sendMessage(content, { restoreTextOnFailure: true });
+    const ok = await sendMessage(content, { restoreTextOnFailure: true, queue: shouldQueue });
     if (!ok && visibleSession.current === activeDraftSessionId) {
       // 发送失败时恢复编辑上下文（文本草稿已由 sendMessage 按捕获/迁移后的会话键精准回滚）
       setEditingMessageMeta(prevEditingMeta);
@@ -1911,6 +1919,10 @@ export const ChatStage: React.FC = () => {
         onDragLeave={handleComposerDragLeave}
         onDrop={handleComposerDrop}
       >
+        {messageQueue && messageQueue.items.length > 0 && (
+          <MessageQueueBar key={messageQueue.sessionId} queue={messageQueue}
+            pending={!!pendingApprovals.length} edit={editQueue} />
+        )}
         {pendingApprovals.length > 0 && !loadingSessionData && (
           <button className="pending-jump" onClick={() => {
             chatScrollRef.current?.querySelector(".approval-card")?.scrollIntoView({ block: "center" });
@@ -2230,7 +2242,7 @@ export const ChatStage: React.FC = () => {
               ref={textareaRef}
               className="composer-input"
               aria-label="任务指令"
-              title="Enter 发送，Shift + Enter 换行，支持拖入或粘贴文件"
+              title={shouldQueue ? "Enter 加入队列，Shift + Enter 换行" : "Enter 发送，Shift + Enter 换行，支持拖入或粘贴文件"}
               value={inputText}
               onChange={(e) => handleInputChange(e.target.value)}
               onKeyDown={handleKeyDown}
@@ -2238,6 +2250,7 @@ export const ChatStage: React.FC = () => {
               placeholder={
                 orchestrateBarOpen
                   ? "描述要交给多个 Agent 协作的任务…"
+                  : shouldQueue ? "输入下一轮指令，按 Enter 加入队列…"
                   : "描述任务，拖入文件，或输入 / 使用命令"
               }
             />
@@ -2906,16 +2919,17 @@ export const ChatStage: React.FC = () => {
                 )}
               </div>
 
-              {isStreaming ? (
+              {isStreaming && (
                 <button type="button" className="stop-btn" onClick={() => void abortGeneration()}>
                   <Square size={12} fill="currentColor" /> 停止
                 </button>
-              ) : (
+              )}
+              {(!isStreaming || (shouldQueue && (inputText.trim() || hasAttachments))) && (
                 <button
                   type="button"
                   className="send-btn"
-                  aria-label={orchestrateBarOpen ? "发起编排" : "发送"}
-                  title={orchestrateBarOpen ? "发起编排" : "发送 (Enter)"}
+                  aria-label={shouldQueue ? "加入队列" : orchestrateBarOpen ? "发起编排" : "发送"}
+                  title={shouldQueue ? "加入队列 (Enter)" : orchestrateBarOpen ? "发起编排" : "发送 (Enter)"}
                   disabled={
                     runtimeStatus !== "online" ||
                     loadingSessionData ||
@@ -2934,6 +2948,7 @@ export const ChatStage: React.FC = () => {
                       ? "上传中…"
                       : sending
                         ? "发送中…"
+                        : shouldQueue ? <ListPlus size={18} />
                         : orchestrateBarOpen
                           ? "发起编排"
                           : <ArrowUp size={19} strokeWidth={2.4} />}
