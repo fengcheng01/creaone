@@ -1,29 +1,26 @@
-/* ============================================================================
-   精密瑞士工业编辑风 × 温润纸墨桌面工作台 —— CSS 设计令牌
-   严格对齐 docs/ui-prototype.html 暖瓷浅色与深邃石墨暗色双主题规范
-   ============================================================================ */
+/* 对话工作台与编排共用的界面令牌 */
 
 :root {
-  /* 背景层级令牌（暖瓷浅色主题） */
-  --bg-shell: #f3f1ec;
-  --bg-panel: #faf9f6;
+  /* 背景层级令牌（浅色主题） */
+  --bg-shell: #f6f7f9;
+  --bg-panel: #ffffff;
   --bg-elevated: #ffffff;
-  --bg-muted: #ebe8e0;
+  --bg-muted: #eceff3;
   --bg-hover: rgba(24, 23, 21, 0.045);
 
   /* 边框令牌 */
-  --border-hairline: #e3dfd7;
-  --border-strong: #cfc9bd;
+  --border-hairline: #e5e7ec;
+  --border-strong: #d3d7de;
 
   /* 文本层级令牌 */
-  --text-primary: #181715;
-  --text-secondary: #66625b;
-  --text-muted: #938e85;
+  --text-primary: #20232b;
+  --text-secondary: #565e6d;
+  --text-muted: #757d8a;
 
   /* 品牌与语义功能色 */
-  --accent: #d9532f;
-  --accent-soft: rgba(217, 83, 47, 0.1);
-  --accent-hover: #c24523;
+  --accent: #3454c5;
+  --accent-soft: rgba(52, 84, 197, 0.09);
+  --accent-hover: #2744af;
   --green: #1d7a56;
   --green-soft: rgba(29, 122, 86, 0.11);
   --amber: #c27812;
@@ -37,7 +34,7 @@
   --shadow-lg: 0 20px 56px rgba(24, 23, 21, 0.16);
 
   /* 字体栈（离线优雅回退系统字体） */
-  --font-sans: "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --font-serif: "Instrument Serif", "Songti SC", "SimSun", Georgia, serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, monospace;
 
@@ -48,21 +45,21 @@
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* 深邃石墨暗色主题令牌 */
+/* 石墨暗色主题令牌 */
 html[data-theme="dark"] {
-  --bg-shell: #131312;
-  --bg-panel: #191816;
-  --bg-elevated: #21201d;
-  --bg-muted: #262521;
+  --bg-shell: #17191e;
+  --bg-panel: #1c1e24;
+  --bg-elevated: #242730;
+  --bg-muted: #2d3039;
   --bg-hover: rgba(236, 234, 228, 0.06);
-  --border-hairline: #2d2b27;
-  --border-strong: #413e38;
-  --text-primary: #eceae4;
-  --text-secondary: #a8a399;
-  --text-muted: #767168;
-  --accent: #e5633f;
-  --accent-soft: rgba(229, 99, 63, 0.14);
-  --accent-hover: #f0724f;
+  --border-hairline: #30343d;
+  --border-strong: #474d5a;
+  --text-primary: #e9ecf4;
+  --text-secondary: #b5bbca;
+  --text-muted: #959cb0;
+  --accent: #91abff;
+  --accent-soft: rgba(126, 154, 255, 0.14);
+  --accent-hover: #708ef1;
   --green: #38a87c;
   --green-soft: rgba(56, 168, 124, 0.14);
   --amber: #e29d38;

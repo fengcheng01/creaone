@@ -3,32 +3,78 @@
  * 组装自定义标题栏、三栏工作台、设置弹窗与全局 Toast 容器
  */
 
-import React from "react";
+import React, { lazy, Suspense, useEffect, useState } from "react";
 import { WorkbenchProvider, useWorkbench } from "./stores/workbench";
 import { TitleBar } from "./components/TitleBar";
 import { Sidebar } from "./components/Sidebar";
 import { ChatStage } from "./components/ChatStage";
-import { RightPanel } from "./components/RightPanel";
-import { OrchestratorStudio } from "./components/studio/OrchestratorStudio";
-import { SettingsModal } from "./components/SettingsModal";
 import { ToastContainer } from "./components/ToastContainer";
 
+const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
+const OrchestratorStudio = lazy(() => import("./components/studio/OrchestratorStudio").then((m) => ({ default: m.OrchestratorStudio })));
+const RightPanel = lazy(() => import("./components/RightPanel").then((m) => ({ default: m.RightPanel })));
+
 const WorkbenchShell: React.FC = () => {
-  const { rightCollapsed, mainView } = useWorkbench();
+  const { settingsOpen, rightCollapsed, mainView, toggleRightPanel, createSession, runtimeStatus } = useWorkbench();
+  // 首次展开后保留面板，避免折叠时丢失表格筛选和未提交的编辑。
+  const [panelOpened, setPanelOpened] = useState(!rightCollapsed);
+  useEffect(() => {
+    if (!rightCollapsed) setPanelOpened(true);
+  }, [rightCollapsed]);
+  const [hidden, setHidden] = useState(false);
+  const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width: 1120px)").matches);
+  const leftCollapsed = hidden || (narrow && !rightCollapsed);
+
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 1120px)");
+    const resize = () => setNarrow(media.matches);
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
+
+  const showSidebar = () => {
+    if (narrow && !rightCollapsed) toggleRightPanel();
+    setHidden(false);
+  };
+
+  useEffect(() => {
+    if (mainView !== "chat") return;
+    const shortcut = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.isComposing ||
+          event.repeat || document.querySelector(".modal-backdrop, .doc-viewer-overlay, .attachment-lightbox")) return;
+      const key = event.key.toLowerCase();
+      if (key === "k") {
+        event.preventDefault();
+        showSidebar();
+        requestAnimationFrame(() => {
+          const search = document.querySelector<HTMLInputElement>("#session-search");
+          search?.focus();
+          search?.select();
+        });
+      } else if (key === "n" && runtimeStatus === "online") {
+        event.preventDefault();
+        void createSession().then((session) => {
+          if (session) document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
+        });
+      }
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [mainView, createSession, runtimeStatus, narrow, rightCollapsed, toggleRightPanel]);
 
   return (
     <div className="app-shell">
-      <TitleBar />
+      <TitleBar leftCollapsed={leftCollapsed} onToggleLeft={() => leftCollapsed ? showSidebar() : setHidden(true)} />
       {mainView === "studio" ? (
-        <OrchestratorStudio />
+        <Suspense fallback={<div className="empty-stage">正在加载编排画布…</div>}><OrchestratorStudio /></Suspense>
       ) : (
-        <div className={`workspace-layout ${rightCollapsed ? "right-collapsed" : ""}`}>
+        <div className={`workspace-layout ${rightCollapsed ? "right-collapsed" : ""} ${leftCollapsed ? "left-collapsed" : ""}`}>
           <Sidebar />
           <ChatStage />
-          <RightPanel />
+          {(panelOpened || !rightCollapsed) && <Suspense fallback={null}><RightPanel /></Suspense>}
         </div>
       )}
-      <SettingsModal />
+      {settingsOpen && <Suspense fallback={null}><SettingsModal /></Suspense>}
       <ToastContainer />
     </div>
   );

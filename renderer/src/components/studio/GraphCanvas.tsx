@@ -128,10 +128,14 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   /** 动态计算 Worktree 并行隔离舱包围盒 */
   const worktreePod = useMemo(() => computeWorktreePodBounds(nodes), [nodes]);
 
+  const autoFit = useRef(true);
+
   /** 计算视口适应全部节点的居中变换 */
   const handleFitView = useCallback(() => {
     const rect = viewportRef.current?.getBoundingClientRect();
+    const nodes = nodesRef.current;
     if (!rect || nodes.length === 0) return;
+    autoFit.current = true;
 
     const minX = Math.min(...nodes.map((n) => n.x));
     const maxX = Math.max(...nodes.map((n) => n.x + GRAPH_NODE_WIDTH));
@@ -142,7 +146,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     const contentH = Math.max(300, maxY - minY);
     const zoom = Math.min(
       1.05,
-      Math.max(0.5, Math.min((rect.width - 96) / contentW, (rect.height - 140) / contentH))
+      Math.max(0.12, Math.min((rect.width - 68) / contentW, (rect.height - 124) / contentH))
     );
 
     setViewport({
@@ -150,19 +154,18 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       x: (rect.width - (maxX - minX) * zoom) / 2 - minX * zoom + 10,
       y: (rect.height - (maxY - minY) * zoom) / 2 - minY * zoom
     });
-  }, [nodes]);
-
-  /** 首次挂载时根据视口宽度自动居中适应（若已收到外部聚焦定位则不覆盖） */
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      if (lastFocusedSeqRef.current === 0) {
-        handleFitView();
-      }
-    }, 30);
-    return () => window.clearTimeout(timer);
-    // 仅在首次挂载时自动适配，避免编辑节点位置时画面跳动
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 展开模板或属性后重新适配画布，保留用户手动平移、缩放与节点聚焦。
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => {
+      if (autoFit.current && !dragRef.current) handleFitView();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [handleFitView]);
 
   /** 切换至运行态或退出设计态时清理连线起手状态 */
   useEffect(() => {
@@ -177,6 +180,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     const target = nodesRef.current.find((n) => n.id === focusNodeSignal.nodeId);
     const rect = viewportRef.current?.getBoundingClientRect();
     if (!target || !rect) return;
+    autoFit.current = false;
     lastFocusedSeqRef.current = focusNodeSignal.seq;
     setViewport((prev) => ({
       ...prev,
@@ -186,7 +190,13 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
   /** 围绕指定视口坐标缩放画布 */
   const applyZoom = useCallback((nextZoom: number, centerX?: number, centerY?: number) => {
-    const clamped = Math.min(1.5, Math.max(0.45, Number(nextZoom.toFixed(2))));
+    autoFit.current = false;
+    const clamped = Math.min(1.5, Math.max(0.12, Number(nextZoom.toFixed(2))));
+    const rect = viewportRef.current?.getBoundingClientRect();
+    if (rect) {
+      centerX ??= rect.width / 2;
+      centerY ??= rect.height / 2;
+    }
     setViewport((prev) => {
       if (centerX !== undefined && centerY !== undefined) {
         const ratio = clamped / prev.zoom;
@@ -317,6 +327,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     const dy = e.clientY - drag.startY;
     if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
       drag.moved = true;
+      autoFit.current = false;
     }
     if (drag.kind === "pan") {
       setViewport((prev) => ({
@@ -713,8 +724,8 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       {/* 右下角交互引导胶囊 */}
       <div className="studio-canvas-hint-pill">
         {isDesign
-          ? "💡 拖拽节点标题移动 · 拖动空白平移 · 滚轮缩放 · 点击右圆点→左圆点新建连线"
-          : "⚡ 运行态实时视图 · 拖动空白平移 · 滚轮缩放 · 点击节点下钻三泳道轨迹与 Diff"}
+          ? "点击节点配置角色 · 拖动标题调整位置 · 执行顺序固定"
+          : "点击节点查看执行轨迹、输出和变更"}
       </div>
     </div>
   );

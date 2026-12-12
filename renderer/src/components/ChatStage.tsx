@@ -5,6 +5,10 @@
  */
 
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowUp, Bug, ChevronDown, ClipboardCheck, CodeXml, FileText, Paperclip,
+  ShieldCheck, ShieldAlert, Square, Workflow
+} from "lucide-react";
 import { apiClient } from "../api/client";
 import {
   resolveSceneMeta,
@@ -68,6 +72,7 @@ import {
   useComposerText
 } from "../stores/composerDrafts";
 import {
+  timelineTimestamps,
   copyTextToClipboard,
   formatCharCount,
   formatResolvedApprovalsSummary,
@@ -563,13 +568,9 @@ const AssistantMessageCard: React.FC<{
       <div className="msg-assistant">
         <div className="msg-head">
           <span className="agent-avatar">C</span>
-          <strong>{harnessMeta.id === "creaone-native" ? "CreaOne Main" : harnessMeta.shortLabel}</strong>
-          <span className={`harness-badge tone-${harnessMeta.badgeTone}`}>
-            {harnessMeta.shortLabel}
-          </span>
+          <strong>{harnessMeta.id === "creaone-native" ? "CreaOne" : harnessMeta.shortLabel}</strong>
           {entry.scene && <span>· {resolveSceneMeta(entry.scene, scenes).label}</span>}
           {entry.modelId && <span style={{ fontFamily: "var(--font-mono)" }}>· {entry.modelId}</span>}
-          {entry.isStreaming && <span style={{ color: "var(--accent)" }}>· 正在执行</span>}
         </div>
 
         {/* 推理思考过程折叠区 */}
@@ -600,7 +601,7 @@ const AssistantMessageCard: React.FC<{
               onClick={() => setTraceOpen((v) => !v)}
             >
               <span>
-                {runningCount > 0
+                {pendingApprovals.length ? "等待操作确认" : runningCount > 0
                   ? activeTool
                     ? `⏳ 执行中 · ${formatToolDisplayName(activeTool.toolName)}${
                         runningCount > 1 ? ` 等 ${runningCount} 项` : ""
@@ -766,13 +767,9 @@ const AssistantMessageCard: React.FC<{
         )}
 
         {/* 正文文本渲染（全功能 GFM Markdown） */}
-        {(entry.content || entry.isStreaming) && (
+        {entry.content && (
           <div className="msg-prose">
-            {entry.content ? (
-              <MarkdownRenderer content={entry.content} onLinkError={onLinkError} />
-            ) : (
-              <span style={{ color: "var(--text-muted)" }}>正在分析上下文并思考中…</span>
-            )}
+            <MarkdownRenderer content={entry.content} onLinkError={onLinkError} />
             {entry.isStreaming && <span className="stream-caret" />}
           </div>
         )}
@@ -820,9 +817,22 @@ const AssistantMessageCard: React.FC<{
   );
 });
 
+const projectStarters = [
+  { scene: "coding", icon: CodeXml, title: "梳理项目", text: "请梳理当前项目的目录结构、核心模块和启动方式，标出关键文件。" },
+  { scene: "triage", icon: Bug, title: "排查问题", text: "请根据下面的现象和日志定位原因，给出复现步骤与修复建议。\n" },
+  { scene: "review", icon: ClipboardCheck, title: "评审需求", text: "请评审以下需求，列出待澄清的问题、边界条件和验收标准。\n" },
+  { scene: "office", icon: FileText, title: "整理文档", text: "请整理所附材料，提炼关键结论，并按负责人和截止时间列出待办事项。" }
+];
+
+const personalStarters = [
+  { scene: "office", icon: FileText, title: "撰写周报", text: "请根据以下工作记录撰写周报，分别列出本周成果、风险与下周计划。\n" },
+  ...projectStarters.slice(1)
+];
+
 export const ChatStage: React.FC = () => {
   const {
     runtimeStatus,
+    reconnectRuntime,
     activeWorkspace,
     activeSession,
     activeScene,
@@ -890,6 +900,8 @@ export const ChatStage: React.FC = () => {
   } = useWorkbench();
 
   const activeDraftSessionId = activeSession?.id ?? null;
+  const visibleSession = useRef(activeDraftSessionId);
+  visibleSession.current = activeDraftSessionId;
   const [inputText, setInputText] = useComposerText(activeDraftSessionId);
   const [scenePopoverOpen, setScenePopoverOpen] = useState(false);
   const [harnessPopoverOpen, setHarnessPopoverOpen] = useState(false);
@@ -1052,12 +1064,12 @@ export const ChatStage: React.FC = () => {
       | { kind: "workflow"; key: string; ts: number; order: number; run: WorkflowRun }
     > = [];
 
+    const timestamps = timelineTimestamps(chatEntries);
     chatEntries.forEach((entry, idx) => {
-      const parsed = entry.createdAt ? Date.parse(entry.createdAt) : Number.NaN;
       items.push({
         kind: "entry",
         key: `entry-${entry.id}`,
-        ts: Number.isNaN(parsed) ? idx : parsed,
+        ts: timestamps[idx],
         order: idx,
         entry
       });
@@ -1106,6 +1118,8 @@ export const ChatStage: React.FC = () => {
     setDraftBeforeEdit(null);
     setCopiedUserEntryId(null);
     setPreflightBlocker(null);
+    setPendingFullConfirm(false);
+    setPermPopoverOpen(false);
   }, [activeSession?.id]);
 
   useEffect(() => {
@@ -1424,7 +1438,7 @@ export const ChatStage: React.FC = () => {
     } else if (cmdId === "/mcp") {
       openSettings("mcp");
     } else if (cmdId === "/settings") {
-      openSettings("plugins");
+      openSettings("models");
     }
   };
 
@@ -1492,7 +1506,7 @@ export const ChatStage: React.FC = () => {
     setSlashSubView(null);
     setSlashDismissed(false);
     const ok = await sendMessage(content, { restoreTextOnFailure: true });
-    if (!ok) {
+    if (!ok && visibleSession.current === activeDraftSessionId) {
       // 发送失败时恢复编辑上下文（文本草稿已由 sendMessage 按捕获/迁移后的会话键精准回滚）
       setEditingMessageMeta(prevEditingMeta);
       setDraftBeforeEdit(prevDraft);
@@ -1613,7 +1627,7 @@ export const ChatStage: React.FC = () => {
 
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      void handleSend();
+      handleSubmit();
     }
   };
 
@@ -1706,8 +1720,21 @@ export const ChatStage: React.FC = () => {
     void sendMessage("请继续执行上面尚未完成的剩余步骤，并在完成后汇总最终结果。");
   }, [isStreaming, sending, sendMessage]);
 
+  const starters = activeWorkspace?.kind === "personal" ? personalStarters : projectStarters;
+  const empty = !loadingSessionData && !timelineItems.length && !orphanTasks.length && !orphanApprovals.length && !isStreaming;
+  const welcome = empty && !orchestrateBarOpen && !preflightBlocker && !hasAttachments;
+  const needsModel = runtimeStatus === "online" && activeHarness === "creaone-native" && !selectedModelMeta;
+  const handleSubmit = () => {
+    if (runtimeStatus !== "online" || loadingSessionData) return;
+    if (needsModel && !orchestrateBarOpen && !parseOrchestrateCommand(inputText).matched) {
+      openSettings("models");
+      return;
+    }
+    void handleSend();
+  };
+
   return (
-    <main className="main-stage">
+    <main className={`main-stage ${welcome ? "welcome" : ""}`}>
       {/* Prompt Cache 延迟生效提示条 */}
       {cacheDirty && (
         <div className="cache-notice">
@@ -1729,30 +1756,17 @@ export const ChatStage: React.FC = () => {
           <div className="empty-stage">
             <div style={{ fontSize: 13, color: "var(--text-muted)" }}>正在加载会话历史与快照…</div>
           </div>
-        ) : timelineItems.length === 0 && orphanTasks.length === 0 && orphanApprovals.length === 0 ? (
-          <div className="empty-stage anim-in">
-            <div className="empty-stage-title">
-              {activeWorkspace ? `${activeWorkspace.name} · 工作台已就绪` : "CreaOne Workbench"}
+        ) : empty ? (
+          welcome && (
+            <div className="empty-stage anim-in">
+              <h1>今天想完成什么？</h1>
+              {runtimeStatus === "offline" && (
+                <button className="connection-retry" onClick={() => void reconnectRuntime()}>
+                  本地服务离线，点击重新连接
+                </button>
+              )}
             </div>
-            <p style={{ fontSize: 13 }}>
-              当前处于「<strong>{activeSceneMeta.label}</strong>」场景
-              {activeWorkspace?.rootPath ? (
-                <>
-                  ，授权根目录为 <code>{activeWorkspace.rootPath}</code>
-                </>
-              ) : null}
-              。输入指令或拖入文件开始协作，也可点击下方「⚡ 协同编排」或输入 <code>/orchestrate</code> 启动多 Agent 闭环流水线。
-            </p>
-            {runtimeStatus === "online" && models.length === 0 && (
-              <button
-                type="button"
-                className="btn btn-accent"
-                onClick={() => openSettings("models")}
-              >
-                先前往设置中心配置模型 API
-              </button>
-            )}
-          </div>
+          )
         ) : (
           timelineItems.map((item) => {
             if (item.kind === "workflow") {
@@ -1879,10 +1893,10 @@ export const ChatStage: React.FC = () => {
           </div>
         )}
 
-        {isStreaming && (
+        {isStreaming && !pendingApprovals.length && (
           <div className="chat-running-row" role="status" aria-live="polite">
             <span className="chat-running-dot" aria-hidden="true" />
-            <span>CreaOne 正在执行{liveActivity ? ` · ${liveActivity}` : "…"}</span>
+            <span>{liveActivity || "正在执行…"}</span>
           </div>
         )}
       </div>
@@ -1895,6 +1909,13 @@ export const ChatStage: React.FC = () => {
         onDragLeave={handleComposerDragLeave}
         onDrop={handleComposerDrop}
       >
+        {pendingApprovals.length > 0 && !loadingSessionData && (
+          <button className="pending-jump" onClick={() => {
+            chatScrollRef.current?.querySelector(".approval-card")?.scrollIntoView({ block: "center" });
+          }}>
+            <ShieldAlert size={15} /> {pendingApprovals.length} 项操作等待确认 · 查看
+          </button>
+        )}
         <div className={`composer-box ${isDraggingFiles ? "dragging" : ""}`}>
           {isDraggingFiles && (
             <div className="drop-overlay" aria-hidden="true">
@@ -2155,18 +2176,16 @@ export const ChatStage: React.FC = () => {
             </div>
           )}
 
-          {/* 标签徽章栏：场景挂载工具 + 选中 Skill */}
-          <div className="composer-tags">
-            <span className="tag-chip">{activeSceneMeta.toolsBadge}</span>
-            {selectedSkill && (
+          {selectedSkill && (
+            <div className="composer-tags">
               <span className="tag-chip skill">
                 ⚡ {selectedSkill.name}
                 <button type="button" onClick={() => setSelectedSkillId(null)} title="取消该 Skill">
                   ✕
                 </button>
               </span>
-            )}
-          </div>
+            </div>
+          )}
 
           {/* 附件草稿预览条：图片缩略图 + 文档 chip */}
           {attachments.length > 0 && (
@@ -2208,14 +2227,16 @@ export const ChatStage: React.FC = () => {
             <textarea
               ref={textareaRef}
               className="composer-input"
+              aria-label="任务指令"
+              title="Enter 发送，Shift + Enter 换行，支持拖入或粘贴文件"
               value={inputText}
               onChange={(e) => handleInputChange(e.target.value)}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
               placeholder={
                 orchestrateBarOpen
-                  ? "输入闭环编排研发需求（Enter 或点击「发起闭环编排」启动：规划 -> 门禁 -> 实现 -> 审测）"
-                  : "输入任务指令，/ 调用命令（含 /orchestrate），支持粘贴或拖入图片/文件（Enter 发送，Shift+Enter 换行）"
+                  ? "描述要交给多个 Agent 协作的任务…"
+                  : "描述任务，拖入文件，或输入 / 使用命令"
               }
             />
           </div>
@@ -2235,7 +2256,7 @@ export const ChatStage: React.FC = () => {
                 disabled={attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE}
                 onClick={() => fileInputRef.current?.click()}
               >
-                <span aria-hidden="true">+</span>
+                <Paperclip size={17} />
               </button>
               {/* 输入框左下角：Agent 引擎切换选择器 */}
               <div className="composer-harness-wrap" ref={harnessPopoverWrapRef}>
@@ -2266,8 +2287,8 @@ export const ChatStage: React.FC = () => {
                         : "offline"
                     }`}
                   />
-                  <span className="harness-trigger-name">{activeHarnessMeta.shortLabel}</span>
-                  <span className="model-trigger-caret">▾</span>
+                  <span className="harness-trigger-name">{activeHarness === "creaone-native" ? "内置" : activeHarnessMeta.shortLabel}</span>
+                  <ChevronDown className="model-trigger-caret" size={12} />
                 </button>
 
                 {harnessPopoverOpen && (
@@ -2373,11 +2394,10 @@ export const ChatStage: React.FC = () => {
                     setModelPopoverOpen(false);
                     setScenePopoverOpen((v) => !v);
                   }}
-                  title={`当前工作场景：${activeSceneMeta.label}\n${activeSceneMeta.description || ""}`}
+                  title={`当前工作场景：${activeSceneMeta.label}\n${activeSceneMeta.description || ""}\n${activeSceneMeta.toolsBadge}`}
                 >
-                  <span className="scene-trigger-dot" />
                   <span className="scene-trigger-name">{activeSceneMeta.shortLabel}</span>
-                  <span className="model-trigger-caret">▾</span>
+                  <ChevronDown className="model-trigger-caret" size={12} />
                 </button>
 
                 {scenePopoverOpen && (
@@ -2452,12 +2472,12 @@ export const ChatStage: React.FC = () => {
                   }}
                   title={`当前会话权限策略：${activePermMeta.label}\n${activePermMeta.guardrailSummary}`}
                 >
-                  <span>{activePermMeta.icon}</span>
+                  {activePermissionMode === "full" ? <ShieldAlert size={15} /> : <ShieldCheck size={15} />}
                   <span className="perm-trigger-name">{activePermMeta.shortLabel}</span>
                   {activePermissionMode === "full" && (
                     <span className="perm-trigger-warn">护栏</span>
                   )}
-                  <span className="model-trigger-caret">▾</span>
+                  <ChevronDown className="model-trigger-caret" size={12} />
                 </button>
 
                 {permPopoverOpen && (
@@ -2568,10 +2588,10 @@ export const ChatStage: React.FC = () => {
                         onClick={() => {
                           setPermPopoverOpen(false);
                           setPendingFullConfirm(false);
-                          openSettings("models");
+                          openSettings("preferences");
                         }}
                       >
-                        ⚙ 设置新会话默认权限模式与查看护栏
+                        设置默认权限与查看护栏
                       </button>
                     </div>
                   </div>
@@ -2586,9 +2606,11 @@ export const ChatStage: React.FC = () => {
                   setOrchestrateBarOpen((v) => !v);
                   textareaRef.current?.focus();
                 }}
-                title="展开多 Agent 闭环编排启动条（/orchestrate）"
+                aria-label="协同编排"
+                aria-expanded={orchestrateBarOpen}
+                title="协同编排（/orchestrate）"
               >
-                ⚡ 协同编排
+                <Workflow size={16} />
               </button>
             </div>
 
@@ -2604,7 +2626,8 @@ export const ChatStage: React.FC = () => {
                     setScenePopoverOpen(false);
                     setPermPopoverOpen(false);
                     setPendingFullConfirm(false);
-                    setModelPopoverOpen((v) => !v);
+                    if (needsModel) openSettings("models");
+                    else setModelPopoverOpen((v) => !v);
                   }}
                   title={
                     activeHarness !== "creaone-native"
@@ -2652,7 +2675,7 @@ export const ChatStage: React.FC = () => {
                   ) : (
                     <span className="model-trigger-name">配置模型</span>
                   )}
-                  <span className="model-trigger-caret">▾</span>
+                  <ChevronDown className="model-trigger-caret" size={12} />
                 </button>
 
                 {modelPopoverOpen && (
@@ -2794,7 +2817,7 @@ export const ChatStage: React.FC = () => {
                                 openSettings("models");
                               }}
                             >
-                              前往设置 → 模型配置
+                              前往设置 → 模型服务
                             </button>
                           </div>
                         ) : groupedModelOptions.length === 0 ? (
@@ -2883,14 +2906,17 @@ export const ChatStage: React.FC = () => {
 
               {isStreaming ? (
                 <button type="button" className="stop-btn" onClick={() => void abortGeneration()}>
-                  ■ 停止生成
+                  <Square size={12} fill="currentColor" /> 停止
                 </button>
               ) : (
                 <button
                   type="button"
                   className="send-btn"
+                  aria-label={orchestrateBarOpen ? "发起编排" : "发送"}
+                  title={orchestrateBarOpen ? "发起编排" : "发送 (Enter)"}
                   disabled={
                     runtimeStatus !== "online" ||
+                    loadingSessionData ||
                     sending ||
                     orchestrating ||
                     hasUploadingAttachments ||
@@ -2898,7 +2924,7 @@ export const ChatStage: React.FC = () => {
                       ? orchestrateMode !== "review_only" && !inputText.trim()
                       : !inputText.trim() && !hasAttachments)
                   }
-                  onClick={() => void handleSend()}
+                  onClick={handleSubmit}
                 >
                   {orchestrating
                     ? "启动中…"
@@ -2907,73 +2933,86 @@ export const ChatStage: React.FC = () => {
                       : sending
                         ? "发送中…"
                         : orchestrateBarOpen
-                          ? "⚡ 发起编排"
-                          : "发送 ↵"}
+                          ? "发起编排"
+                          : <ArrowUp size={19} strokeWidth={2.4} />}
                 </button>
               )}
             </div>
           </div>
         </div>
 
-        {/* 底部 DeepSeek Harness 风格单行遥测状态栏 */}
-        <div className="telemetry-bar">
-          <div className="telemetry-group">
-            <span className="telemetry-item" title="当前会话已完成轮次、工具/推理步数及输出速度">
-              <span className={`telemetry-dot ${isStreaming ? "live" : ""}`} aria-hidden="true" />
-              <span>
-                {sessionStats.rounds} 轮 {sessionStats.steps} 步
-              </span>
-              <span className="telemetry-sep">·</span>
-              <span className={isStreaming ? "telemetry-rate-live" : ""}>
-                {formatTokensPerSec(sessionStats.tokensPerSec)} tok/s
-              </span>
-            </span>
-
-            <span className="telemetry-divider" aria-hidden="true" />
-
-            <span
-              className="telemetry-item"
-              title={`累计输入 ${sessionStats.inputTokens.toLocaleString()} · 累计输出 ${sessionStats.outputTokens.toLocaleString()} · 缓存命中 ${sessionStats.cachedInputTokens.toLocaleString()}`}
-            >
-              <span aria-hidden="true">🛢</span>
-              <span>{formatCompactTokens(sessionStats.totalTokens)} tok</span>
-              <span className="telemetry-sep">·</span>
-              <span>缓存命中 {cacheHitPercent}%</span>
-            </span>
+        {welcome && (
+          <div className="task-starters" aria-label="任务示例">
+            {runtimeStatus === "online" && !inputText.trim() && !selectedSkill && starters.map(({ scene, icon: Icon, title, text }) => (
+              <button key={scene} title={text} onClick={() => {
+                if (scene !== activeScene) void switchScene(scene);
+                handleInputChange(text);
+                textareaRef.current?.focus();
+              }}>
+                <Icon size={15} />{title}
+              </button>
+            ))}
           </div>
+        )}
+        {!empty && !loadingSessionData && (
+          <div className="telemetry-bar">
+            <div className="telemetry-group">
+              <span className="telemetry-item" title="当前会话已完成轮次、工具/推理步数及输出速度">
+                <span className={`telemetry-dot ${isStreaming ? "live" : ""}`} aria-hidden="true" />
+                <span>
+                  {sessionStats.rounds} 轮 {sessionStats.steps} 步
+                </span>
+                <span className="telemetry-sep">·</span>
+                <span className={isStreaming ? "telemetry-rate-live" : ""}>
+                  {formatTokensPerSec(sessionStats.tokensPerSec)} tok/s
+                </span>
+              </span>
 
-          <button
-            type="button"
-            className={`telemetry-context-btn ${
-              isContextCritical ? "danger" : isContextHigh ? "warn" : ""
-            }`}
-            disabled={compactingSession || runtimeStatus !== "online"}
-            onClick={() => void compactCurrentSession()}
-            title={telemetryDetailTooltip}
-          >
-            <svg className="context-ring" viewBox="0 0 18 18" aria-hidden="true">
-              <circle className="context-ring-track" cx="9" cy="9" r={ringRadius} />
-              <circle
-                className="context-ring-fill"
-                cx="9"
-                cy="9"
-                r={ringRadius}
-                strokeDasharray={ringCircumference}
-                strokeDashoffset={ringOffset}
-              />
-            </svg>
-            <span>
-              {compactingSession
-                ? "压缩中…"
-                : hasValidContextWindow
-                  ? `${contextPercent}%`
-                  : "—"}
-            </span>
-            {!compactingSession && isContextHigh && (
-              <span className="telemetry-compact-hint">压缩</span>
-            )}
-          </button>
-        </div>
+              <span className="telemetry-divider" aria-hidden="true" />
+
+              <span
+                className="telemetry-item"
+                title={`累计输入 ${sessionStats.inputTokens.toLocaleString()} · 累计输出 ${sessionStats.outputTokens.toLocaleString()} · 缓存命中 ${sessionStats.cachedInputTokens.toLocaleString()}`}
+              >
+                <span>{formatCompactTokens(sessionStats.totalTokens)} tok</span>
+                <span className="telemetry-sep">·</span>
+                <span>缓存命中 {cacheHitPercent}%</span>
+              </span>
+            </div>
+
+            <button
+              type="button"
+              className={`telemetry-context-btn ${
+                isContextCritical ? "danger" : isContextHigh ? "warn" : ""
+              }`}
+              disabled={compactingSession || runtimeStatus !== "online"}
+              onClick={() => void compactCurrentSession()}
+              title={telemetryDetailTooltip}
+            >
+              <svg className="context-ring" viewBox="0 0 18 18" aria-hidden="true">
+                <circle className="context-ring-track" cx="9" cy="9" r={ringRadius} />
+                <circle
+                  className="context-ring-fill"
+                  cx="9"
+                  cy="9"
+                  r={ringRadius}
+                  strokeDasharray={ringCircumference}
+                  strokeDashoffset={ringOffset}
+                />
+              </svg>
+              <span>
+                {compactingSession
+                  ? "压缩中…"
+                  : hasValidContextWindow
+                    ? `${contextPercent}%`
+                    : "—"}
+              </span>
+              {!compactingSession && isContextHigh && (
+                <span className="telemetry-compact-hint">压缩</span>
+              )}
+            </button>
+          </div>
+        )}
       </div>
 
       {lightboxState && (

@@ -4,30 +4,61 @@
  */
 
 import React, { useState } from "react";
+import { ChevronRight, MessageSquare, Moon, PanelLeft, PanelRight, Settings2, Sun, Workflow } from "lucide-react";
+import brandIcon from "../../../build/icon.png";
 import { useWorkbench } from "../stores/workbench";
 
-export const TitleBar: React.FC = () => {
+export const TitleBar: React.FC<{
+  leftCollapsed: boolean;
+  onToggleLeft: () => void;
+}> = ({ leftCollapsed, onToggleLeft }) => {
   const {
     theme,
     mainView,
     setMainView,
+    openOrchestratorStudio,
     hasActiveWorkflow,
     sessionWorkflows,
     rightCollapsed,
+    rightTab,
     runtimeStatus,
     runtimeError,
     runtimeBaseUrl,
     health,
     reconnectRuntime,
     activeWorkspace,
-    desktopConfig,
+    activeSession,
+    deliveryCard,
+    tablePreviews,
+    reviewChecklists,
+    browserState,
     toggleTheme,
     toggleRightPanel,
+    setRightTab,
     openSettings,
     pushToast
   } = useWorkbench();
 
   const latestWorkflow = sessionWorkflows[0] ?? null;
+  const attention = browserState?.handoffRequired ? "browser"
+    : latestWorkflow?.status === "awaiting_approval" ? "orchestration" : null;
+  const panelLabel = attention === "browser" ? "待接管"
+    : attention === "orchestration" ? "待审批"
+    : deliveryCard.changedFiles.length ? `${deliveryCard.changedFiles.length} 个文件`
+    : tablePreviews.length || reviewChecklists.length ? "查看产物" : "工作面板";
+
+  const handlePanelClick = () => {
+    if (rightCollapsed) {
+      if (attention) setRightTab(attention);
+      else if (deliveryCard.changedFiles.length) setRightTab("diff");
+      else if (reviewChecklists.length || tablePreviews.length) {
+        if (!(rightTab === "table" && tablePreviews.length) && !(rightTab === "review" && reviewChecklists.length)) {
+          setRightTab(reviewChecklists.length ? "review" : "table");
+        }
+      }
+    }
+    toggleRightPanel();
+  };
 
   // 开发态手动调试 Runtime 连接弹窗
   const [connDialogOpen, setConnDialogOpen] = useState(false);
@@ -99,24 +130,14 @@ export const TitleBar: React.FC = () => {
           </div>
 
           <div className="brand-mark">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <rect x="2.5" y="2.5" width="19" height="19" rx="5.5" stroke="currentColor" strokeWidth="1.8" />
-              <circle cx="8.5" cy="9" r="2" fill="var(--accent)" />
-              <circle cx="15.5" cy="9" r="2" fill="currentColor" />
-              <circle cx="12" cy="15.5" r="2" fill="currentColor" />
-              <path
-                d="M10.2 9h3.6M9.5 10.6l1.7 3.2M14.5 10.6l-1.7 3.2"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-              />
-            </svg>
-            <span>CreaOne</span>
+            <img width="21" height="21" src={brandIcon} alt="" />
+            CreaOne
           </div>
 
           <button
             type="button"
             className="pill-badge runtime-pill"
+            aria-label={`本地服务 ${statusText}，配置连接`}
             title={runtimeError ? `Runtime 异常：${runtimeError}（点击配置）` : `本地 Runtime 运行中 · ${statusText}（点击查看连接）`}
             onClick={handleOpenConnModal}
           >
@@ -129,10 +150,26 @@ export const TitleBar: React.FC = () => {
                     : ""
               }`}
             />
-            <span>{statusText}</span>
+            {runtimeStatus !== "online" && <span>{statusText}</span>}
           </button>
 
-          {/* 主视图切换胶囊：对话工作台 ↔ 编排指挥台 */}
+          {mainView === "chat" && (
+            <button className="icon-btn sidebar-toggle" onClick={onToggleLeft}
+              title={leftCollapsed ? "展开侧栏" : "收起侧栏"} aria-label="切换侧栏" aria-expanded={!leftCollapsed}>
+              <PanelLeft size={17} />
+            </button>
+          )}
+        </div>
+
+        <div className="tb-center">
+          <div className="breadcrumb" title={activeWorkspace?.rootPath ?? activeWorkspace?.name}>
+            <span>{activeWorkspace?.name ?? "未选择空间"}</span>
+            <ChevronRight size={13} />
+            <strong>{activeSession?.title ?? "新对话"}</strong>
+          </div>
+        </div>
+
+        <div className="tb-right">
           <nav className="titlebar-view-switcher" role="tablist" aria-label="主工作区视图">
             <button
               type="button"
@@ -141,14 +178,14 @@ export const TitleBar: React.FC = () => {
               className={`titlebar-view-tab ${mainView === "chat" ? "active" : ""}`}
               onClick={() => setMainView("chat")}
             >
-              💬 对话工作台
+              <MessageSquare size={14} /> 对话
             </button>
             <button
               type="button"
               role="tab"
               aria-selected={mainView === "studio"}
               className={`titlebar-view-tab ${mainView === "studio" ? "active" : ""}`}
-              onClick={() => setMainView("studio")}
+              onClick={() => openOrchestratorStudio()}
             >
               {hasActiveWorkflow && (
                 <span
@@ -157,49 +194,21 @@ export const TitleBar: React.FC = () => {
                   }`}
                 />
               )}
-              🧭 编排指挥台
+              <Workflow size={15} /> 编排
             </button>
           </nav>
-        </div>
-
-        {/* 中间：精简工作空间面包屑 */}
-        <div className="tb-center">
-          <div
-            className="breadcrumb"
-            title={desktopConfig?.globalShortcut ? `全局快捷呼出: ${desktopConfig.globalShortcut}` : "全局快捷呼出已关闭，可在设置中开启"}
-          >
-            <span className="crumb-kind">{activeWorkspace?.kind === "personal" ? "个人" : "项目"}</span>
-            <span>/</span>
-            <strong>{activeWorkspace?.name ?? "未选择空间"}</strong>
-          </div>
-        </div>
-
-        {/* 右侧：紧凑功能按钮 + Win 窗口控件 */}
-        <div className="tb-right">
-          <button
-            type="button"
-            className="icon-btn compact"
-            onClick={toggleTheme}
-            title={theme === "light" ? "切换为深邃石墨暗色主题" : "切换为暖瓷浅色主题"}
-            aria-label="切换主题"
-          >
-            {theme === "light" ? "☀" : "☾"}
-          </button>
-
           {mainView === "chat" && (
-            <button
-              type="button"
-              className="icon-btn compact"
-              onClick={toggleRightPanel}
-              title={rightCollapsed ? "展开右侧上下文面板" : "收起右侧上下文面板"}
-              aria-label="切换右侧面板"
-            >
-              {rightCollapsed ? "◧" : "◨"}
+            <button className="icon-btn panel-switch" onClick={handlePanelClick}
+              title="变更、表格、评审、浏览器与编排" aria-label="切换工作面板" aria-expanded={!rightCollapsed}>
+              <PanelRight size={16} />
+              {rightCollapsed ? panelLabel : "收起面板"}
             </button>
           )}
-
-          <button type="button" className="icon-btn primary" onClick={() => openSettings("plugins")}>
-            ⚙ 设置
+          <button className="icon-btn" onClick={toggleTheme} title="切换主题" aria-label="切换主题">
+            {theme === "light" ? <Moon size={16} /> : <Sun size={16} />}
+          </button>
+          <button className="icon-btn" title="设置" aria-label="设置" onClick={() => openSettings("models")}>
+            <Settings2 size={17} />
           </button>
 
           <div className="win-controls" title="Windows 窗口控件（关闭将最小化至系统托盘）">

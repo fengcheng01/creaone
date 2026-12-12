@@ -45,7 +45,10 @@ export default defineConfig({
   base: "./",
   build: {
     outDir: "dist",
-    emptyOutDir: true
+    emptyOutDir: true,
+    rollupOptions: {
+      output: { manualChunks: { react: ["react", "react-dom/client"], markdown: ["react-markdown", "remark-gfm"] } }
+    }
   },
   server: {
     port: 5173,

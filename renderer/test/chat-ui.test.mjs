@@ -5,6 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  timelineTimestamps,
   formatCharCount,
   formatResolvedApprovalsSummary,
   formatToolDisplayName,
@@ -119,4 +120,13 @@ test("formatToolDisplayName、formatCharCount 与 summarizeToolArgs 规范精简
   }, 24);
   assert.equal(longSummary.endsWith("…"), true);
   assert.equal(longSummary.length, 25);
+});
+
+test("临时回复和审批保持在当前用户消息之后，不能用数组序号和毫秒时间戳混排", () => {
+  const first = "2026-01-01T00:01:00Z";
+  const second = "2026-01-01T00:02:00Z";
+  const stamps = timelineTimestamps([
+    { createdAt: first }, {}, { createdAt: "invalid" }, { createdAt: second }, {}, { createdAt: first }
+  ]);
+  assert.deepEqual(stamps, [first, first, first, second, second, second].map(Date.parse));
 });

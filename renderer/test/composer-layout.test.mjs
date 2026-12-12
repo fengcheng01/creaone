@@ -2,7 +2,7 @@
  * 需求 2 回归防护：对话框底部 .composer-bar 非全屏/窄窗口防遮挡布局静态断言。
  * 项目无 Playwright/Puppeteer，以 CSS 结构断言 + ChatStage 类名一致性保护该修复不被回退：
  * - .composer-actions 禁止压缩（flex: 0 0 auto），任何窗口尺寸下不与左侧「协同编排」按钮重叠；
- * - @container composer 880px 两行切换断点，临界宽度下工具区/操作区各占整行；
+ * - @container composer 680px 两行切换断点，临界宽度下工具区/操作区各占整行；
  * - .composer-model-trigger 可控宽度 + 省略截断；workspace-layout 窄屏最小轨道适配 840px 最小窗口。
  */
 
@@ -14,6 +14,8 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const css = readFileSync(join(root, "src/styles/app.css"), "utf8");
+const navigation = readFileSync(join(root, "src/styles/navigation.css"), "utf8");
+const app = readFileSync(join(root, "src/App.tsx"), "utf8");
 const chatStage = readFileSync(join(root, "src/components/ChatStage.tsx"), "utf8");
 
 /** 提取首个匹配选择器的声明体 */
@@ -45,17 +47,20 @@ test("composer-actions 不可压缩、工具区可换行，模型选择器可控
   assert.match(trigger, /min-width:\s*0/u);
 });
 
-test("@container composer 880px 临界断点切换规范两行布局，820px 旧断点不再复现", () => {
-  const container = between("@container composer (max-width: 880px)", "@container composer (max-width: 420px)");
+test("@container composer 680px 以下工具区和发送区分别占满一行", () => {
+  const container = between("@container composer (max-width: 680px)", "@container composer (max-width: 420px)");
   assert.match(container, /\.composer-tools\s*\{[^}]*flex:\s*1 0 100%/su, "两行态工具区占满第一行");
   assert.match(container, /\.composer-actions\s*\{[^}]*flex:\s*1 0 100%/su, "两行态操作区占满第二行");
   assert.ok(!/@container composer \(max-width: 820px\)/u.test(css), "两行切换断点不得回退到 820px");
 });
 
 test("workspace-layout 窄屏最小轨道适配 840px 最小窗口，中栏不被右栏压盖", () => {
-  assert.match(between("@media (max-width: 1360px)", "@media (max-width: 1120px)"), /224px minmax\(360px, 1fr\)/u);
-  assert.match(between("@media (max-width: 1120px)", ".composer-harness-hint-btn"),
-    /200px minmax\(300px, 1fr\) 290px/u);
+  assert.match(navigation, /grid-template-columns: var\(--sidebar-width\) minmax\(0, 1fr\) var\(--panel-width\)/u);
+  assert.match(navigation, /\.left-collapsed \{ --sidebar-width: 0px/u);
+  assert.match(navigation, /\.right-collapsed \{ --panel-width: 0px/u);
+  assert.match(app, /narrow && !rightCollapsed/u);
+  const width = Number(navigation.match(/@media \(max-width: 1120px\)[^}]*--panel-width: (\d+)px/u)?.[1]);
+  assert.ok(840 - width >= 480, "最窄窗口打开面板仍须保留至少 480px 对话区");
 });
 
 test("ChatStage 渲染的 composer 类名与样式表保持一致", () => {

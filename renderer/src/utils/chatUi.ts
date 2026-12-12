@@ -3,7 +3,7 @@
  * 负责审批记录拆分统计、已处理审批汇总文案格式化及文本安全复制
  */
 
-import type { ApprovalCardItem } from "../types/contract.ts";
+import type { ApprovalCardItem, ChatEntry } from "../types/contract.ts";
 
 /** 已处理审批的分项计数 */
 export interface ApprovalResolvedCounts {
@@ -212,4 +212,14 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   } finally {
     document.body.removeChild(textarea);
   }
+}
+
+/** SSE 临时消息未必有时间戳。保持会话事件顺序，只用时间决定编排卡片插入的位置。 */
+export function timelineTimestamps(entries: readonly Pick<ChatEntry, "createdAt">[]): number[] {
+  let previous = 0;
+  return entries.map(({ createdAt }) => {
+    const timestamp = createdAt ? Date.parse(createdAt) : NaN;
+    if (Number.isFinite(timestamp)) previous = Math.max(previous, timestamp);
+    return previous;
+  });
 }

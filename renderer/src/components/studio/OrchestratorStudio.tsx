@@ -1,12 +1,13 @@
 /**
  * CreaOne 沉浸式可视化编排指挥台（Studio）主视图组件
  * 集「设计态 · 编排画布」与「运行态 · 实时指挥台」于一体：
- * - 左栏：内置/自定义编排拓扑模板切换、副本克隆、节点库面板、运行态遥测与异构引擎图例
+ * - 左栏：内置/自定义编排模板切换、副本克隆、节点库面板、运行态遥测与异构引擎图例
  * - 中央：工程级双层 SVG+React 画布、运行态状态横幅、底部活跃 Agent 排序监控条
  * - 右栏：属性检查器（双向同步编排配置）与三泳道轨迹 / 实时输出 / Diff & Checkpoint 回滚抽屉
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PanelLeft, PanelRight } from "lucide-react";
 import type {
   WorkflowGraphEdge,
   WorkflowGraphNode,
@@ -78,6 +79,8 @@ export const OrchestratorStudio: React.FC = () => {
     exportWorkflowMarkdown,
     revertCheckpoint,
     setRightTab,
+    rightCollapsed,
+    toggleRightPanel,
     pushToast
   } = useWorkbench();
 
@@ -105,6 +108,9 @@ export const OrchestratorStudio: React.FC = () => {
   );
   const [isDirty, setIsDirty] = useState(false);
   const [savingGraph, setSavingGraph] = useState(false);
+
+  const [railOpen, setRailOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(Boolean(studioSelectedNodeId) || studioMode === "runtime");
 
   // 画布选中与聚焦信号
   const [selected, setSelected] = useState<StudioSelection>(() =>
@@ -269,6 +275,7 @@ export const OrchestratorStudio: React.FC = () => {
       const nextNodeId = next?.kind === "node" ? next.id : null;
       internalSelectedNodeIdRef.current = nextNodeId;
       setSelected(next);
+      if (next) setInspectorOpen(true);
       setStudioSelectedNodeId(nextNodeId);
     },
     [setStudioSelectedNodeId]
@@ -279,6 +286,7 @@ export const OrchestratorStudio: React.FC = () => {
     (nodeId: string) => {
       internalSelectedNodeIdRef.current = nodeId;
       setSelected({ kind: "node", id: nodeId });
+      setInspectorOpen(true);
       setStudioSelectedNodeId(nodeId);
       focusSeqRef.current += 1;
       setFocusNodeSignal({ nodeId, seq: focusSeqRef.current });
@@ -591,8 +599,9 @@ export const OrchestratorStudio: React.FC = () => {
   /** 跳转到对话工作台右侧 Diff 面板 */
   const handleJumpToRightDiff = useCallback(() => {
     setRightTab("diff");
+    if (rightCollapsed) toggleRightPanel();
     closeOrchestratorStudio();
-  }, [closeOrchestratorStudio, setRightTab]);
+  }, [closeOrchestratorStudio, setRightTab, rightCollapsed, toggleRightPanel]);
 
   // 引擎图例列表
   const legendEngines = useMemo(
@@ -615,7 +624,9 @@ export const OrchestratorStudio: React.FC = () => {
       {/* 指挥台次级工具栏 */}
       <div className="studio-topbar">
         <div className="studio-brand-group">
-          <span className="studio-title-badge">🧭 编排指挥台</span>
+          <button className="icon-btn" aria-expanded={railOpen} onClick={() => setRailOpen(!railOpen)}>
+            <PanelLeft size={15} /> {studioMode === "design" ? "模板" : "进度"}
+          </button>
           {studioMode === "design" && !draftGraph.builtin ? (
             <input
               className="studio-inline-title-input"
@@ -629,9 +640,6 @@ export const OrchestratorStudio: React.FC = () => {
           ) : (
             <strong className="studio-graph-name">{displayGraph.name}</strong>
           )}
-          <span className="studio-mini-chip">
-            {displayGraph.builtin ? "内置派生拓扑" : "自定义副本"}
-          </span>
           {studioMode === "design" && isDirty && (
             <span className="studio-dirty-pill">● 未保存修改</span>
           )}
@@ -646,7 +654,7 @@ export const OrchestratorStudio: React.FC = () => {
             className={`studio-mode-tab ${studioMode === "design" ? "active" : ""}`}
             onClick={() => setStudioMode("design")}
           >
-            ✦ 设计态 · 编排画布
+            设计
           </button>
           <button
             type="button"
@@ -662,7 +670,7 @@ export const OrchestratorStudio: React.FC = () => {
                 }`}
               />
             )}
-            ⚡ 运行态 · 实时指挥台
+            运行
           </button>
         </nav>
 
@@ -673,10 +681,10 @@ export const OrchestratorStudio: React.FC = () => {
               <button
                 type="button"
                 className={`btn ${isDirty ? "btn-accent" : "btn-subtle"} studio-btn-sm`}
-                disabled={savingGraph}
+                disabled={savingGraph || !isDirty}
                 onClick={() => void persistDraftGraph(draftGraph, false)}
               >
-                {savingGraph ? "保存中…" : isDirty ? "💾 保存并同步" : "✓ 已同步配置"}
+                {savingGraph ? "保存中…" : isDirty ? "保存并同步" : "已同步"}
               </button>
               <button
                 type="button"
@@ -687,7 +695,7 @@ export const OrchestratorStudio: React.FC = () => {
                   setCloneModalOpen(true);
                 }}
               >
-                + 克隆副本
+                创建副本
               </button>
               {draftGraph.builtin ? (
                 <button
@@ -696,7 +704,7 @@ export const OrchestratorStudio: React.FC = () => {
                   onClick={() => void handleResetBuiltinGraph()}
                   title="恢复为标准 7 节点 10 边默认拓扑"
                 >
-                  ↺ 恢复默认
+                  恢复默认
                 </button>
               ) : (
                 <button
@@ -704,7 +712,7 @@ export const OrchestratorStudio: React.FC = () => {
                   className="btn btn-danger studio-btn-sm"
                   onClick={() => void handleDeleteCustomGraph()}
                 >
-                  🗑 删除副本
+                  删除副本
                 </button>
               )}
             </>
@@ -730,7 +738,7 @@ export const OrchestratorStudio: React.FC = () => {
                   className="btn btn-accent studio-btn-sm"
                   onClick={() => setQuickStartOpen(true)}
                 >
-                  ▶ 启动新闭环任务
+                  启动任务
                 </button>
               )}
               {observedRun && (
@@ -769,25 +777,20 @@ export const OrchestratorStudio: React.FC = () => {
               )}
             </>
           )}
-          <button
-            type="button"
-            className="btn btn-subtle studio-btn-sm"
-            onClick={closeOrchestratorStudio}
-            title="返回对话工作台"
-          >
-            ← 返回对话
+          <button className="icon-btn" aria-expanded={inspectorOpen} onClick={() => setInspectorOpen(!inspectorOpen)}>
+            <PanelRight size={15} /> {studioMode === "design" ? "属性" : "详情"}
           </button>
         </div>
       </div>
 
       {/* 主工作区：左栏 + 中间画布舞台 + 右侧检查/观测抽屉 */}
-      <div className="studio-workspace-body">
+      <div className={`studio-workspace-body ${railOpen ? "" : "hide-rail"} ${inspectorOpen ? "" : "hide-inspector"}`}>
         {/* 左栏 */}
         <aside className="studio-left-rail">
           {studioMode === "design" ? (
             <>
               <div className="studio-rail-section-title">
-                <span>编排拓扑模板</span>
+                <span>编排模板</span>
                 <button
                   type="button"
                   className="btn btn-subtle studio-btn-xs"
@@ -909,7 +912,7 @@ export const OrchestratorStudio: React.FC = () => {
                 <div style={{ fontSize: 11, color: "var(--text-secondary)", lineHeight: 1.5 }}>
                   {observedRun
                     ? observedRun.prompt
-                    : "在对话输入 /orchestrate 或点击上方「▶ 启动新闭环任务」后，将在此实时呈现每一步执行轨迹。"}
+                    : "在对话输入 /orchestrate 或点击上方「启动任务」后，将在此实时呈现每一步执行轨迹。"}
                 </div>
                 <div className="studio-metric-grid">
                   <div className="studio-metric-cell">

@@ -5,19 +5,24 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { isPluginError, resolveSceneMeta, type Session, type WorkspaceKind } from "../types/contract";
+import {
+  ArrowDownWideNarrow, ChevronRight, Folder, FolderPlus, Folders, Pencil, Plus,
+  Puzzle, Search, SquarePen, Trash2, UserRound, X
+} from "lucide-react";
+import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import { formatVersionTag, shouldShowUpdateBanner } from "../utils/browserUpdate";
 
 /** 格式化相对时间展示 */
-function formatRelativeTime(isoString: string): string {
+function formatRelativeTime(isoString: string, compact = false): string {
   const ts = Date.parse(isoString);
   if (Number.isNaN(ts)) return "";
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (diffSec < 60) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}${compact ? "分" : " 分钟前"}`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}${compact ? "时" : " 小时前"}`;
   const days = Math.floor(diffSec / 86400);
-  if (days < 7) return `${days} 天前`;
+  if (days < 7) return `${days}${compact ? "天" : " 天前"}`;
   return new Date(ts).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
 }
 
@@ -41,6 +46,7 @@ const SessionRow: React.FC<SessionRowProps> = ({
   onRename,
   onDelete
 }) => {
+  const rowRef = useRef<HTMLButtonElement>(null);
   const [editing, setEditing] = useState(false);
   const [draftTitle, setDraftTitle] = useState(session.title);
   const [saving, setSaving] = useState(false);
@@ -54,6 +60,10 @@ const SessionRow: React.FC<SessionRowProps> = ({
       inputRef.current?.select();
     }
   }, [editing]);
+
+  useEffect(() => {
+    if (isActive) rowRef.current?.scrollIntoView({ block: "nearest" });
+  }, [isActive]);
 
   const startEditing = () => {
     finishGuardRef.current = false;
@@ -130,6 +140,9 @@ const SessionRow: React.FC<SessionRowProps> = ({
       <button
         type="button"
         className={`session-item ${isActive ? "active" : ""}`}
+        ref={rowRef}
+        aria-current={isActive ? "page" : undefined}
+        title={`${session.title} · ${sceneShortLabel} · ${formatRelativeTime(session.updatedAt)}`}
         onClick={() => onSelect(session.id)}
       >
         <div
@@ -142,17 +155,8 @@ const SessionRow: React.FC<SessionRowProps> = ({
         >
           {session.title}
         </div>
-        <div className="session-meta">
-          <span className="scene-chip">{sceneShortLabel}</span>
-          {showWorkspaceName && (
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {session.workspaceName}
-            </span>
-          )}
-          <span style={{ marginLeft: "auto", flexShrink: 0 }}>
-            {formatRelativeTime(session.updatedAt)}
-          </span>
-        </div>
+        <span className="session-time">{formatRelativeTime(session.updatedAt, true)}</span>
+        {showWorkspaceName && <span className="session-meta">{session.workspaceName} · {sceneShortLabel}</span>}
       </button>
       <div className="session-item-actions">
         <button
@@ -165,7 +169,7 @@ const SessionRow: React.FC<SessionRowProps> = ({
             startEditing();
           }}
         >
-          ✎
+          <Pencil size={13} />
         </button>
         <button
           type="button"
@@ -177,7 +181,7 @@ const SessionRow: React.FC<SessionRowProps> = ({
             onDelete(session.id);
           }}
         >
-          ✕
+          <Trash2 size={13} />
         </button>
       </div>
     </div>
@@ -187,8 +191,10 @@ const SessionRow: React.FC<SessionRowProps> = ({
 export const Sidebar: React.FC = () => {
   const {
     workspaces,
+    osStyle,
+    runtimeStatus,
     activeWorkspace,
-    sessions,
+    sessions: allSessions,
     activeSession,
     scenes,
     sessionGroupMode,
@@ -280,220 +286,132 @@ export const Sidebar: React.FC = () => {
     return { total: healthy.length, enabled, errored };
   }, [plugins]);
 
-  /** 按空间分组统计会话 */
-  const groupedSessions = useMemo(() => {
-    const map = new Map<string, typeof sessions>();
-    for (const s of sessions) {
-      const list = map.get(s.workspaceId) ?? [];
-      list.push(s);
-      map.set(s.workspaceId, list);
+  // 全文检索只过滤侧栏。会话上下文、草稿键与设置始终使用完整列表。
+  const query = searchQuery.trim();
+  const [matches, setMatches] = useState<{ query: string; ids: Set<string> } | null>(null);
+  useEffect(() => {
+    if (!query || runtimeStatus !== "online") {
+      setMatches(null);
+      return;
     }
-    // 先按 workspaces 顺序展示已有空间，再兜底未在列表中的空间
-    const groups: Array<{
-      workspaceId: string;
-      workspaceName: string;
-      kind: WorkspaceKind;
-      items: typeof sessions;
-    }> = [];
-
-    for (const ws of workspaces) {
-      const items = map.get(ws.id) ?? [];
-      if (items.length > 0) {
-        groups.push({
-          workspaceId: ws.id,
-          workspaceName: ws.name,
-          kind: ws.kind,
-          items
-        });
-        map.delete(ws.id);
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const list = await apiClient.listSessions({ q: query });
+        if (!cancelled) setMatches({ query, ids: new Set(list.map((s) => s.id)) });
+      } catch (err) {
+        if (cancelled) return;
+        setMatches({ query, ids: new Set() });
+        pushToast(err instanceof Error ? err.message : "搜索会话失败", "error");
       }
-    }
+    }, 240);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, runtimeStatus, allSessions, pushToast]);
 
-    for (const [workspaceId, items] of map.entries()) {
-      groups.push({
-        workspaceId,
-        workspaceName: items[0]?.workspaceName ?? "未命名空间",
-        kind: items[0]?.workspaceKind ?? "personal",
-        items
-      });
+  const sessions = useMemo(() => query
+    ? allSessions.filter((s) => matches?.query === query && matches.ids.has(s.id))
+    : allSessions, [allSessions, query, matches]);
+  const groups = useMemo(() => {
+    const map = new Map<string, Session[]>();
+    for (const s of sessions) {
+      const group = map.get(s.workspaceId) ?? [];
+      group.push(s);
+      map.set(s.workspaceId, group);
     }
-    return groups;
-  }, [sessions, workspaces]);
+    return map;
+  }, [sessions]);
+  const bySpace = sessionGroupMode === "space";
+  const startChat = async (workspaceId?: string) => {
+    if (await createSession(workspaceId)) document.querySelector<HTMLTextAreaElement>(".composer-input")?.focus();
+  };
+  const modifier = osStyle === "mac" ? "⌘" : "Ctrl+";
+  const renderSession = (session: Session) => (
+    <SessionRow key={session.id} session={session}
+      isActive={activeSession?.id === session.id}
+      sceneShortLabel={resolveSceneMeta(session.scene, scenes).shortLabel}
+      showWorkspaceName={!bySpace}
+      onSelect={(id) => void selectSession(id)}
+      onRename={renameSession}
+      onDelete={(id) => {
+        if (window.confirm(`确定删除「${session.title}」及其历史记录？此操作无法撤销。`)) void deleteSession(id);
+      }}
+    />
+  );
 
   return (
     <>
       <aside className="sidebar">
-        {/* 顶部操作按钮：新建对话 + 新建空间 */}
-        <div className="sidebar-actions">
-          <button
-            type="button"
-            className="new-chat-btn"
-            onClick={() => void createSession()}
-            title="在当前工作空间新建会话"
-          >
-            <span>+ 新建对话</span>
-          </button>
-          <button
-            type="button"
-            className="new-space-btn"
-            onClick={() => setSpaceModalOpen(true)}
-            title="创建新的项目或个人工作空间"
-          >
-            <span>+ 空间</span>
-          </button>
-        </div>
-
-        {/* FTS5 实时关键词搜索框 */}
+        <button className="new-chat-btn" disabled={runtimeStatus !== "online"}
+          onClick={() => void startChat()} title="在当前空间新建对话">
+          <SquarePen size={16} /> 新建对话 <kbd>{modifier}N</kbd>
+        </button>
         <div className="search-box">
-          <span style={{ color: "var(--text-muted)" }}>⌕</span>
-          <input
-            type="text"
-            value={searchQuery}
+          <Search size={16} />
+          <input id="session-search" type="text" value={searchQuery} maxLength={512}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="检索历史会话内容或标题..."
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              style={{ fontSize: 11, color: "var(--text-muted)", padding: "0 4px" }}
-              onClick={() => setSearchQuery("")}
-              title="清空搜索"
-            >
-              ✕
-            </button>
-          )}
-          <span className="fts-tag">FTS5</span>
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && !e.nativeEvent.isComposing) setSearchQuery("");
+            }}
+            placeholder="搜索会话" aria-label="搜索会话标题或内容" />
+          {searchQuery ? (
+            <button onClick={() => setSearchQuery("")} aria-label="清空搜索"><X size={14} /></button>
+          ) : <kbd>{modifier}K</kbd>}
         </div>
-
+        <div className="nav-group-title">
+          <span>{query ? "搜索结果" : bySpace ? "工作空间" : "最近会话"}</span>
+          <button title={bySpace ? "按时间排序" : "按空间分组"} aria-label={bySpace ? "按时间排序" : "按空间分组"}
+            onClick={() => setSessionGroupMode(bySpace ? "time" : "space")}>
+            {bySpace ? <ArrowDownWideNarrow size={15} /> : <Folders size={15} />}
+          </button>
+          <button title="新建工作空间" aria-label="新建工作空间" onClick={() => setSpaceModalOpen(true)}>
+            <FolderPlus size={16} />
+          </button>
+        </div>
         <div className="sidebar-scroll">
-          {/* 工作空间列表 */}
-          <div>
-            <div className="nav-group-title">
-              <span>工作空间</span>
-              <span>项目 / 个人</span>
-            </div>
-            {workspaces.length === 0 ? (
-              <div style={{ padding: "8px", fontSize: 12, color: "var(--text-muted)" }}>
-                暂无工作空间
-              </div>
-            ) : (
-              workspaces.map((ws) => (
-                <div key={ws.id} className="nav-item-wrap">
-                  <button
-                    type="button"
-                    className={`nav-item ${activeWorkspace?.id === ws.id ? "active" : ""}`}
-                    onClick={() => void selectWorkspace(ws.id)}
-                    title={ws.rootPath ?? ws.name}
-                  >
-                    <span>{ws.kind === "coding" ? "⌘" : "◈"}</span>
-                    <span className="nav-name">{ws.name}</span>
-                    <span className="sub">{ws.kind === "coding" ? "项目" : "个人"}</span>
+          {query && !sessions.length ? (
+            <p className="nav-empty">{matches?.query === query ? "没有匹配的会话" : "正在搜索…"}</p>
+          ) : !bySpace ? (
+            sessions.length ? sessions.map(renderSession) : <p className="nav-empty">暂无会话</p>
+          ) : workspaces.map((ws) => {
+            const items = groups.get(ws.id) ?? [];
+            if (query && !items.length) return null;
+            const collapsed = !query && !!collapsedSpaces[ws.id];
+            const active = activeWorkspace?.id === ws.id;
+            return (
+              <div className="session-group" key={ws.id}>
+                <div className={`session-group-head ${active ? "active" : ""}`}>
+                  <button className="group-collapse" disabled={!!query || !items.length}
+                    aria-label={`${collapsed ? "展开" : "收起"}${ws.name}`} aria-expanded={!collapsed}
+                    onClick={() => toggleSpaceCollapsed(ws.id)}>
+                    <ChevronRight size={13} />
                   </button>
-                  <button
-                    type="button"
-                    className="tiny-del-btn"
-                    title="删除该工作空间"
-                    onClick={() => void deleteWorkspace(ws.id)}
-                  >
-                    ✕
+                  <button className="group-name" title={ws.rootPath ?? ws.name}
+                    onClick={() => void selectWorkspace(ws.id)}>
+                    {ws.kind === "coding" ? <Folder size={15} /> : <UserRound size={15} />}
+                    <span>{ws.name}</span>
+                  </button>
+                  {ws.id !== "personal" && (
+                    <button className="tiny-del-btn" title="删除工作空间" aria-label={`删除工作空间 ${ws.name}`}
+                      onClick={() => {
+                        if (window.confirm(`确定删除空间「${ws.name}」及其中所有会话？此操作无法撤销。`)) {
+                          void deleteWorkspace(ws.id);
+                        }
+                      }}>
+                      <Trash2 size={13} />
+                    </button>
+                  )}
+                  <button className="group-add-btn" title={`在 ${ws.name} 中新建对话`}
+                    aria-label={`在 ${ws.name} 中新建对话`} onClick={() => void startChat(ws.id)}>
+                    <Plus size={15} />
                   </button>
                 </div>
-              ))
-            )}
-          </div>
-
-          {/* 最近会话（按空间分组折叠 / 按时间平铺） */}
-          <div>
-            <div className="nav-group-title">
-              <span>
-                最近会话 <span style={{ fontWeight: 400 }}>({sessions.length})</span>
-              </span>
-              <div className="view-mode-switch" title="切换会话分组方式">
-                <button
-                  type="button"
-                  className={`view-mode-btn ${sessionGroupMode === "space" ? "active" : ""}`}
-                  onClick={() => setSessionGroupMode("space")}
-                >
-                  按空间
-                </button>
-                <button
-                  type="button"
-                  className={`view-mode-btn ${sessionGroupMode === "time" ? "active" : ""}`}
-                  onClick={() => setSessionGroupMode("time")}
-                >
-                  按时间
-                </button>
+                {!collapsed && items.length > 0 && <div className="session-group-list">{items.map(renderSession)}</div>}
               </div>
-            </div>
-
-            {sessions.length === 0 ? (
-              <div style={{ padding: "10px 8px", fontSize: 12, color: "var(--text-muted)" }}>
-                {searchQuery.trim() ? "无匹配的历史会话" : "暂无历史会话，点击上方「+ 新建对话」开始"}
-              </div>
-            ) : sessionGroupMode === "time" ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                {sessions.map((s) => (
-                  <SessionRow
-                    key={s.id}
-                    session={s}
-                    isActive={activeSession?.id === s.id}
-                    sceneShortLabel={resolveSceneMeta(s.scene, scenes).shortLabel}
-                    showWorkspaceName
-                    onSelect={(id) => void selectSession(id)}
-                    onRename={renameSession}
-                    onDelete={(id) => void deleteSession(id)}
-                  />
-                ))}
-              </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                {groupedSessions.map((grp) => {
-                  const isCollapsed = !searchQuery.trim() && !!collapsedSpaces[grp.workspaceId];
-                  return (
-                    <div
-                      key={grp.workspaceId}
-                      className={`session-group ${isCollapsed ? "collapsed" : ""}`}
-                    >
-                      <div className="session-group-head">
-                        <button
-                          type="button"
-                          className="session-group-toggle"
-                          onClick={() => toggleSpaceCollapsed(grp.workspaceId)}
-                        >
-                          <span>{isCollapsed ? "▸" : "▾"}</span>
-                          <span>{grp.kind === "coding" ? "⌘" : "◈"}</span>
-                          <span className="name">{grp.workspaceName}</span>
-                          <span className="session-group-cnt">{grp.items.length}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="group-add-btn"
-                          title={`在 ${grp.workspaceName} 中新建会话`}
-                          onClick={() => void createSession(grp.workspaceId)}
-                        >
-                          +
-                        </button>
-                      </div>
-
-                      <div className="session-group-list">
-                        {grp.items.map((s) => (
-                          <SessionRow
-                            key={s.id}
-                            session={s}
-                            isActive={activeSession?.id === s.id}
-                            sceneShortLabel={resolveSceneMeta(s.scene, scenes).shortLabel}
-                            onSelect={(id) => void selectSession(id)}
-                            onRename={renameSession}
-                            onDelete={(id) => void deleteSession(id)}
-                          />
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+            );
+          })}
         </div>
 
         {/* 底部温和更新提示条与插件状态卡 */}
@@ -527,23 +445,10 @@ export const Sidebar: React.FC = () => {
             </div>
           )}
 
-          <button
-            type="button"
-            className="plugin-status-card"
-            onClick={() => openSettings("plugins")}
-          >
-            <div className="top">
-              <span>
-                已启用插件{" "}
-                <span style={{ color: "var(--accent)" }}>
-                  {pluginStats.enabled}/{pluginStats.total}
-                </span>
-              </span>
-              <span style={{ fontSize: 11, color: pluginStats.errored > 0 ? "var(--amber)" : "var(--green)" }}>
-                ● {pluginStats.errored > 0 ? `${pluginStats.errored} 异常隔离` : "正常"}
-              </span>
-            </div>
-            <div className="bot">点击管理内置插件、自定义 Skill 与两级记忆</div>
+          <button className="plugin-link" onClick={() => openSettings("plugins")}
+            title={`已启用 ${pluginStats.enabled} / ${pluginStats.total} 个插件`}>
+            <Puzzle size={16} />插件与技能
+            {pluginStats.errored > 0 && <span>{pluginStats.errored} 异常</span>}
           </button>
         </div>
       </aside>
@@ -573,7 +478,7 @@ export const Sidebar: React.FC = () => {
                     style={{ flex: 1, justifyContent: "center" }}
                     onClick={() => setSpaceKind("coding")}
                   >
-                    ⌘ 项目工作空间
+                    项目工作空间
                   </button>
                   <button
                     type="button"
@@ -581,7 +486,7 @@ export const Sidebar: React.FC = () => {
                     style={{ flex: 1, justifyContent: "center" }}
                     onClick={() => setSpaceKind("personal")}
                   >
-                    ◈ 个人助手空间
+                    个人助手空间
                   </button>
                 </div>
               </div>

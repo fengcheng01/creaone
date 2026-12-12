@@ -617,7 +617,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [studioMode, setStudioMode] = useState<"design" | "runtime">("design");
   const [studioSelectedNodeId, setStudioSelectedNodeId] = useState<string | null>(null);
   const [studioSelectedRunId, setStudioSelectedRunId] = useState<string | null>(null);
-  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(
+    () => localStorage.getItem("creaone.panelOpen") !== "true"
+  );
   const [rightTab, setRightTab] = useState<RightTabType>("diff");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabType>("plugins");
@@ -744,9 +746,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const startupUpdateCheckedRef = useRef(false);
 
-  const searchMountedRef = useRef(false);
-  const searchQueryRef = useRef(searchQuery);
-  searchQueryRef.current = searchQuery;
   const skillsRef = useRef<ExtensionSkill[]>(skills);
   skillsRef.current = skills;
   const scenesRef = useRef<SceneConfig[]>(scenes);
@@ -925,8 +924,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, []);
 
   const toggleRightPanel = useCallback(() => {
-    setRightCollapsed((prev) => !prev);
-  }, []);
+    setRightCollapsed(!rightCollapsed);
+    try {
+      localStorage.setItem("creaone.panelOpen", String(rightCollapsed));
+    } catch { /* 存储空间不足时仍允许切换面板 */ }
+  }, [rightCollapsed]);
 
   const openSettings = useCallback((tab: SettingsTabType = "plugins") => {
     setSettingsTab(tab);
@@ -970,10 +972,29 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [refreshModelContextWindows]
   );
 
+  // 模型列表单独就绪，避免等待外部引擎探测时误显示“尚未配置”。
+  const modelRequest = useRef(0);
+  const loadModels = useCallback(async () => {
+    const request = ++modelRequest.current;
+    const modelList = await apiClient.listModels().catch(() => null);
+    if (modelRequest.current !== request || !modelList) return;
+    setModels(modelList);
+    setSelectedModelKeyState((prev) => {
+      if (prev) {
+        const parsed = parseModelKey(prev);
+        if (parsed && modelList.some((m) => m.id === parsed.providerId && m.models.includes(parsed.modelId))) {
+          return prev;
+        }
+      }
+      const def = modelList.find((m) => m.isDefault && m.models.length > 0) ?? modelList.find((m) => m.models.length > 0);
+      return def ? buildModelKey(def.id, def.models[0]) : "";
+    });
+  }, []);
+
   /** 拉取模型、引擎列表、扩展、MCP、Magpie、团队配置包、记忆、场景、Agent 配置、更新配置与桌面配置 */
   const loadGlobalConfigs = useCallback(async (workspaceId?: string | null) => {
+    const modelLoad = loadModels();
     const [
-      modelList,
       contextWinRes,
       harnessList,
       presetList,
@@ -990,7 +1011,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       graphsState,
       desktopCfg
     ] = await Promise.all([
-      apiClient.listModels().catch(() => [] as ModelProvider[]),
       apiClient.listModelContextWindows().catch(() => null),
       apiClient.listHarnesses().catch(() => [] as HarnessInfo[]),
       apiClient.listAcpPresets().catch(() => [] as AcpHarnessPreset[]),
@@ -1005,10 +1025,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       apiClient.listOrchestrationPresets().catch(() => null),
       apiClient.getOrchestrationProfile().catch(() => null),
       apiClient.listWorkflowGraphs().catch(() => null),
-      apiClient.getDesktopConfig().catch(() => null)
+      apiClient.getDesktopConfig().catch(() => null),
+      modelLoad
     ]);
 
-    setModels(modelList);
     if (contextWinRes !== null) {
       const rawItems = Array.isArray(contextWinRes)
         ? (contextWinRes as unknown as ModelContextWindowItem[])
@@ -1079,18 +1099,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         )
       );
     }
-
-    setSelectedModelKeyState((prev) => {
-      if (prev) {
-        const parsed = parseModelKey(prev);
-        if (parsed && modelList.some((m) => m.id === parsed.providerId && m.models.includes(parsed.modelId))) {
-          return prev;
-        }
-      }
-      const def = modelList.find((m) => m.isDefault && m.models.length > 0) ?? modelList.find((m) => m.models.length > 0);
-      return def ? buildModelKey(def.id, def.models[0]) : "";
-    });
-  }, []);
+  }, [loadModels]);
 
   /** 将会话列表中携带的 stats 合并进本地遥测缓存 */
   const mergeSessionsStats = useCallback((list: Session[]) => {
@@ -1109,6 +1118,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 统一重置当前激活会话关联的视图与运行态内存数据，防止新建会话或空工作空间残留旧会话流水线 */
   const resetActiveSessionData = useCallback(() => {
+    sessionDetailRequestRef.current++;
+    setLoadingSessionData(false);
     setChatEntries([]);
     setPendingApprovals([]);
     setResolvingApprovalIds({});
@@ -1271,28 +1282,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   useEffect(() => {
     void reconnectRuntime();
   }, [reconnectRuntime]);
-
-  /** 搜索词防抖联动 FTS5 接口 3 */
-  useEffect(() => {
-    if (!searchMountedRef.current) {
-      searchMountedRef.current = true;
-      return;
-    }
-    if (runtimeStatus !== "online") return;
-    const timer = window.setTimeout(async () => {
-      try {
-        const list = await apiClient.listSessions({
-          q: searchQuery.trim() || undefined
-        });
-        setSessions(list);
-        mergeSessionsStats(list);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "搜索会话失败";
-        pushToast(msg, "error");
-      }
-    }, 240);
-    return () => window.clearTimeout(timer);
-  }, [searchQuery, runtimeStatus, pushToast, mergeSessionsStats]);
 
   /** 在流式增量到达时本地平滑刷新 Token 生成速度（服务端推送 turn_metrics 后即以服务端为准） */
   const bumpLocalStreamRate = useCallback((sessionId: string, deltaLength: number) => {
@@ -1894,9 +1883,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               : e
           )
         );
-        // 刷新会话列表更新时间与右侧快照（使用 ref 读取搜索词，避免 SSE 依赖 searchQuery 触发重连）
+        // 刷新会话列表更新时间与右侧快照，搜索只影响侧栏显示
         void apiClient
-          .listSessions({ q: searchQueryRef.current.trim() || undefined })
+          .listSessions()
           .then((list) => {
             setSessions(list);
             mergeSessionsStats(list);
@@ -2220,6 +2209,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (sessionId: string) => {
       const target = sessions.find((s) => s.id === sessionId);
       if (!target) return;
+      if (activeSessionIdRef.current !== target.id) resetActiveSessionData();
       setActiveSessionId(target.id);
       setActiveWorkspaceId(target.workspaceId);
       setActiveScene(target.scene);
@@ -2228,10 +2218,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setCollapsedSpaces((prev) => ({ ...prev, [target.workspaceId]: false }));
       setCacheDirty(false);
       setStudioSelectedNodeId(null);
-    setStudioSelectedRunId(null);
+      setStudioSelectedRunId(null);
       await loadSessionDetail(target.id);
     },
-    [sessions, loadSessionDetail]
+    [sessions, loadSessionDetail, resetActiveSessionData]
   );
 
   /** 选择工作空间 */
@@ -2261,6 +2251,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (input: CreateWorkspaceInput): Promise<Workspace | null> => {
       try {
         const created = await apiClient.createWorkspace(input);
+        setSearchQuery("");
         setWorkspaces((prev) => [created, ...prev]);
         setActiveWorkspaceId(created.id);
         setActiveSessionId(null);
@@ -2291,36 +2282,26 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         for (const sid of affectedSessionIds) {
           dropSessionDrafts(sid);
         }
-        setWorkspaces((prev) => {
-          const rest = prev.filter((w) => w.id !== id);
-          if (activeWorkspaceId === id) {
-            const nextWs = rest[0] ?? null;
-            setActiveWorkspaceId(nextWs?.id ?? null);
+        const remaining = workspaces.filter((w) => w.id !== id);
+        setWorkspaces(remaining);
+        setSessions((prev) => prev.filter((s) => s.workspaceId !== id));
+        if (activeWorkspaceId === id) {
+          if (remaining.length) {
+            await selectWorkspace(remaining[0].id);
+          } else {
+            setActiveWorkspaceId(null);
+            setActiveSessionId(null);
+            setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
+            resetActiveSessionData();
           }
-          return rest;
-        });
-        setSessions((prev) => {
-          const rest = prev.filter((s) => s.workspaceId !== id);
-          if (activeSessionId && !rest.some((s) => s.id === activeSessionId)) {
-            setActiveSessionId(rest[0]?.id ?? null);
-            if (rest[0]) {
-              setActiveScene(rest[0].scene);
-              setActivePermissionMode(normalizePermissionMode(rest[0].permissionMode));
-              void loadSessionDetail(rest[0].id);
-            } else {
-              setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
-              resetActiveSessionData();
-            }
-          }
-          return rest;
-        });
+        }
         pushToast("已删除工作空间");
       } catch (err) {
         const msg = err instanceof Error ? err.message : "删除工作空间失败";
         pushToast(msg, "error");
       }
     },
-    [activeWorkspaceId, activeSessionId, dropSessionDrafts, loadSessionDetail, pushToast, resetActiveSessionData]
+    [activeWorkspaceId, dropSessionDrafts, pushToast, resetActiveSessionData, selectWorkspace, workspaces]
   );
 
   /** 创建新会话 */
@@ -2332,13 +2313,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return null;
       }
       const ws = workspaces.find((w) => w.id === targetWsId);
-      const targetScene = scene ?? (ws?.kind === "personal" ? "office" : activeScene);
-      const targetPermissionMode = resolveNewSessionPermissionMode({
+      const targetScene = scene ?? (targetWsId === activeWorkspaceId
+        ? activeScene
+        : ws?.kind === "personal" ? "office" : "coding");
+      const targetPermissionMode = targetWsId !== activeWorkspaceId ? permissionMode : resolveNewSessionPermissionMode({
         activeSessionId,
         activePermissionMode,
         explicitPermissionMode: permissionMode
       });
-      const wasEmptySession = activeSessionIdRef.current === null;
+      const wasEmptySession = activeSessionIdRef.current === null && targetWsId === activeWorkspaceId;
       try {
         const created = await apiClient.createSession({
           workspaceId: targetWsId,
@@ -2348,6 +2331,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (wasEmptySession) {
           moveDraftsForNewSession(NEW_SESSION_DRAFT_KEY, created.id);
         }
+        setSearchQuery("");
         setSessions((prev) => [created, ...prev]);
         setActiveWorkspaceId(created.workspaceId);
         setActiveSessionId(created.id);
@@ -2412,29 +2396,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         await apiClient.deleteSession(sessionId);
         dropSessionDrafts(sessionId);
-        setSessions((prev) => {
-          const rest = prev.filter((s) => s.id !== sessionId);
-          if (activeSessionId === sessionId) {
-            const next = rest[0] ?? null;
-            setActiveSessionId(next?.id ?? null);
-            if (next) {
-              setActiveScene(next.scene);
-              setActivePermissionMode(normalizePermissionMode(next.permissionMode));
-              void loadSessionDetail(next.id);
-            } else {
-              setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
-              resetActiveSessionData();
-            }
+        setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+        if (activeSessionIdRef.current === sessionId) {
+          const next = sessionsRef.current.find((s) => s.workspaceId === activeWorkspaceId && s.id !== sessionId);
+          if (next) {
+            await selectSession(next.id);
+          } else {
+            setActiveSessionId(null);
+            const scene = activeWorkspace?.kind === "personal" ? "office" : "coding";
+            setActiveScene(scene);
+            setRightTab(resolveSceneMeta(scene, scenesRef.current).defaultRightTab);
+            setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
+            resetActiveSessionData();
           }
-          return rest;
-        });
+        }
         pushToast("已删除会话");
       } catch (err) {
         const msg = err instanceof Error ? err.message : "删除会话失败";
         pushToast(msg, "error");
       }
     },
-    [activeSessionId, dropSessionDrafts, loadSessionDetail, pushToast, resetActiveSessionData]
+    [activeWorkspace, activeWorkspaceId, dropSessionDrafts, selectSession, pushToast, resetActiveSessionData]
   );
 
   /** 切换工作场景并持久化到当前会话 */
@@ -2950,7 +2932,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const initialDraftKey = draftKeyForSession(activeSessionIdRef.current);
       const restoreTextIfNeeded = (targetKey: string) => {
         if (options?.restoreTextOnFailure) {
-          composerTextStore.setText(targetKey, rawContent);
+          const newer = composerTextStore.getText(targetKey);
+          composerTextStore.setText(targetKey, [rawContent, newer].filter(Boolean).join("\n"));
         }
       };
 
@@ -3050,7 +3033,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           reasoning: reasoningLevel,
           attachments: attachmentInputs.length > 0 ? attachmentInputs : undefined
         });
-        composerTextStore.clear(effectiveDraftKey);
+        // 输入框在提交时已清空，保留等待响应期间新写的内容。
         if (activeSessionIdRef.current === targetSessionId) {
           setStreamingTurnId(res.turnId);
           // 绑定 turnId 并切换为服务端附件 URL，随后释放草稿期本地 objectURL
@@ -3096,38 +3079,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       } catch (err) {
         const msg = err instanceof Error ? err.message : "发送消息失败";
         pushToast(msg, "error");
-        // 保留用户消息在对话区，并追加一条内联错误气泡；避免“看不到消息、要重启后重载事件才出现”。
-        setChatEntries((prev) => {
-          const kept = prev.some((e) => e.id === optimisticId)
-            ? prev
-            : [
-                ...prev,
-                {
-                  id: optimisticId,
-                  role: "user" as const,
-                  content,
-                  attachments: optimisticAttachments.length > 0 ? optimisticAttachments : undefined,
-                  attachedFiles: legacyFilePaths.length > 0 ? legacyFilePaths : undefined,
-                  skillNames: skillObj ? [skillObj.name] : undefined,
-                  toolCalls: [],
-                  approvals: [],
-                  createdAt: new Date().toISOString()
-                }
-              ];
-          return [
-            ...kept,
-            {
-              id: `err-${optimisticId}`,
-              role: "assistant" as const,
-              content: `⚠ 执行异常：${msg}`,
-              toolCalls: [],
-              approvals: [],
-              isStreaming: false,
-              createdAt: new Date().toISOString()
-            }
-          ];
-        });
-        // 不恢复文本/附件草稿：消息已保留在对话区，避免重复发送。
+        // SSE 可能先于 HTTP 响应确认消息。只撤回尚未绑定轮次的本地消息。
+        const current = activeSessionIdRef.current === targetSessionId;
+        const accepted = current && chatEntriesRef.current.some((e) => e.id === optimisticId && e.turnId);
+        if (!accepted) {
+          if (current) setChatEntries((prev) => prev.filter((e) => e.id !== optimisticId || e.turnId));
+          restoreTextIfNeeded(effectiveDraftKey);
+          addAttachmentsForKey(effectiveDraftKey, currentDrafts);
+        } else {
+          revokeAttachmentPreviewUrls(currentDrafts);
+        }
         return false;
       }
     },
@@ -3137,6 +3098,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       activeWorkspaceId,
       activeScene,
       activePermissionMode,
+      addAttachmentsForKey,
       commitAttachmentDrafts,
       createSession,
       moveDraftsForNewSession,
@@ -3562,7 +3524,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
         const [latestHarnesses, latestSessions] = await Promise.all([
           apiClient.listHarnesses().catch(() => null),
-          apiClient.listSessions({ q: searchQueryRef.current.trim() || undefined }).catch(() => null)
+          apiClient.listSessions().catch(() => null)
         ]);
         if (latestHarnesses && latestHarnesses.length > 0) {
           setHarnesses(latestHarnesses);

@@ -173,6 +173,7 @@ const DiscoveredModelPicker: React.FC<{
 
 export const ModelsSecurityTab: React.FC = () => {
   const {
+    settingsTab,
     models,
     discoveredContextWindows,
     modelContextWindows,
@@ -270,6 +271,7 @@ export const ModelsSecurityTab: React.FC = () => {
 
   /** 打开模型设置 Tab 时自动探测本机 Magpie 状态并拉取最新上下文窗口解析清单 */
   useEffect(() => {
+    if (settingsTab !== "models") return;
     let mounted = true;
     setProbingMagpie(true);
     void refreshModelContextWindows();
@@ -279,7 +281,7 @@ export const ModelsSecurityTab: React.FC = () => {
     return () => {
       mounted = false;
     };
-  }, [refreshMagpieStatus, refreshModelContextWindows]);
+  }, [refreshMagpieStatus, refreshModelContextWindows, settingsTab]);
 
   /** 解析指定供应商下某模型的当前上下文窗口与来源 */
   const resolveProviderModelContext = (providerId: string, modelId: string) => {
@@ -640,13 +642,13 @@ export const ModelsSecurityTab: React.FC = () => {
     }
   };
 
-  return (
+  if (settingsTab === "preferences") return (
     <>
       {/* 顶部：默认会话权限模式与分级安全护栏 */}
       <div className="ext-card security-guardrail-card">
         <div className="ext-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>🛡 新会话默认权限模式与分级安全护栏</strong>
+            <strong>新会话默认权限</strong>
             <span className="source-tag builtin">
               当前默认：{currentDefaultPermission === "workspace" ? "工作区自动" : "标准审批"}
             </span>
@@ -655,7 +657,7 @@ export const ModelsSecurityTab: React.FC = () => {
         </div>
 
         <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          此处配置<strong>新建会话</strong>时的默认权限策略；「完整访问（full）」禁止设为全局默认，仅支持在单个会话输入框左下角按需手动确认后开启。
+          完整访问只能在单个会话内手动确认开启。
         </div>
 
         <div className="default-perm-options">
@@ -707,7 +709,7 @@ export const ModelsSecurityTab: React.FC = () => {
       <form className="ext-card" onSubmit={(e) => void handleSaveShortcut(e)}>
         <div className="ext-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>⌨ 全局唤起快捷键</strong>
+            <strong>全局唤起快捷键</strong>
             <span className="source-tag builtin">
               {desktopConfig?.globalShortcut ? `当前：${desktopConfig.globalShortcut}` : "已关闭"}
             </span>
@@ -768,189 +770,35 @@ export const ModelsSecurityTab: React.FC = () => {
         )}
       </form>
 
-      {/* Magpie 本地模型路由管理专属卡片 */}
-      <div className="ext-card magpie-card">
+      {/* 本机输入框草稿隐私与一键清理 */}
+      <div className="ext-card">
         <div className="ext-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>🪶 Magpie 本地模型路由管理</strong>
-            <span
-              className={`risk-pill ${
-                probingMagpie ? "" : magpieStatus?.online ? "ok" : "no"
-              }`}
-            >
-              {probingMagpie
-                ? "探测中…"
-                : magpieStatus?.online
-                  ? `● 在线 · ${magpieRoutingGroupsCount} 路由组 / ${magpieStatus.models.length} 模型`
-                  : "○ 未在线"}
-            </span>
-            {currentMagpieProvider && (
-              <span className="source-tag builtin">
-                已同步 {currentMagpieProvider.models.length} 个模型
-              </span>
-            )}
+            <strong>输入框草稿</strong>
+            <span className="source-tag">仅本机存储</span>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            <button
-              type="button"
-              className="btn btn-subtle"
-              style={{ padding: "4px 9px", fontSize: 11.5 }}
-              disabled={probingMagpie}
-              onClick={() => void handleProbeMagpie()}
-            >
-              {probingMagpie ? "探测中…" : "↻ 探测"}
-            </button>
-            <button
-              type="button"
-              className="btn btn-accent"
-              style={{ padding: "4px 10px", fontSize: 11.5 }}
-              onClick={() => void handleToggleMagpieManager()}
-            >
-              {magpieManageOpen ? "收起同步面板" : "管理 / 同步 Magpie 模型"}
-            </button>
-          </div>
-        </div>
-
-        <div className="magpie-meta-row">
-          <span>
-            路由地址：<code>{magpieStatus?.baseUrl || "http://127.0.0.1:3425/v1"}</code>
-          </span>
-          <span>
-            本地控制台：<code>{magpieStatus?.dashboardUrl || "http://127.0.0.1:3425"}</code>
-          </span>
           <button
             type="button"
-            className="btn btn-subtle"
-            style={{ padding: "1px 7px", fontSize: 11 }}
-            onClick={() => void handleCopyMagpieDashboard()}
+            className="btn btn-danger"
+            style={{ padding: "4px 10px", fontSize: 11.5 }}
+            onClick={clearAllDrafts}
           >
-            复制控制台地址
+            清空全部草稿
           </button>
         </div>
-
-        {!probingMagpie && magpieStatus && !magpieStatus.online && (
-          <div className="magpie-offline-note">
-            未检测到本机 Magpie 网关运行：{magpieStatus.error || "连接被拒绝"}。请在本地启动 Magpie 后点击「↻ 探测」，或打开控制台地址配置上游渠道。
-          </div>
-        )}
-
-        {magpieManageOpen && (
-          <div className="discover-panel" style={{ marginTop: 4 }}>
-            <div className="discover-head">
-              <input
-                type="text"
-                className="form-input discover-search"
-                value={magpieSearch}
-                onChange={(e) => setMagpieSearch(e.target.value)}
-                placeholder="筛选 Magpie 路由组 (group/*, auto/*) 或渠道模型…"
-              />
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="btn btn-subtle"
-                  style={{ padding: "3px 8px", fontSize: 11 }}
-                  onClick={() => {
-                    const groups = (magpieStatus?.models ?? [])
-                      .filter((m) => m.isRoutingGroup)
-                      .map((m) => m.id);
-                    setSelectedMagpieIds(groups);
-                  }}
-                >
-                  仅选路由组 ({magpieRoutingGroupsCount})
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-subtle"
-                  style={{ padding: "3px 8px", fontSize: 11 }}
-                  onClick={() =>
-                    setSelectedMagpieIds(filteredMagpieModels.map((m) => m.id))
-                  }
-                >
-                  全选当前
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-subtle"
-                  style={{ padding: "3px 8px", fontSize: 11 }}
-                  onClick={() => setSelectedMagpieIds([])}
-                >
-                  清空
-                </button>
-              </div>
-            </div>
-
-            {(magpieStatus?.models ?? []).length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "6px 2px" }}>
-                当前未从 Magpie 获取到可用模型，请确认 Magpie 网关已在线并至少启用了 1 个模型或路由组。
-              </div>
-            ) : (
-              <div className="magpie-model-list">
-                {filteredMagpieModels.map((item) => {
-                  const checked = selectedMagpieIds.includes(item.id);
-                  return (
-                    <label
-                      key={item.id}
-                      className={`magpie-model-row ${checked ? "selected" : ""}`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => handleToggleMagpieModel(item.id)}
-                      />
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-                        {item.isRoutingGroup && <span className="routing-badge">路由组</span>}
-                        <strong style={{ fontSize: 12 }}>{item.displayName || item.id}</strong>
-                        {item.displayName !== item.id && (
-                          <code style={{ fontSize: 11, color: "var(--text-muted)" }}>{item.id}</code>
-                        )}
-                      </div>
-                      <span className="magpie-model-owner">
-                        {item.label || item.ownedBy}
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-
-            <div className="magpie-sync-footer">
-              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 12 }}>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={magpieIsDefault}
-                    onChange={(e) => setMagpieIsDefault(e.target.checked)}
-                  />
-                  <span>设为默认主模型</span>
-                </label>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={magpieIsUtility}
-                    onChange={(e) => setMagpieIsUtility(e.target.checked)}
-                  />
-                  <span>设为辅助小模型</span>
-                </label>
-              </div>
-              <button
-                type="button"
-                className="btn btn-accent"
-                disabled={syncingMagpie || selectedMagpieIds.length === 0}
-                onClick={() => void handleSyncMagpie()}
-              >
-                {syncingMagpie
-                  ? "同步中…"
-                  : `一键同步到 CreaOne (${selectedMagpieIds.length})`}
-              </button>
-            </div>
-          </div>
-        )}
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+          本机最多保存 30 个会话的草稿文本和已就绪的附件信息。添加的文件会先交给本机运行时保存，清空草稿不会删除已上传的文件。
+        </div>
       </div>
+    </>
+  );
 
+  return (
+    <>
       {/* 普通供应商标题与添加按钮 */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-          API Key 由 Electron <code>safeStorage</code> 加密保存，接口绝不回传明文；本机回环网关可留空 Key
+          API Key 在本机加密保存。本地网关可留空。
         </span>
         <button type="button" className="btn btn-accent" onClick={openNewModelForm}>
           + 添加模型供应商
@@ -958,11 +806,11 @@ export const ModelsSecurityTab: React.FC = () => {
       </div>
 
       {/* 上下文窗口解析优先级说明 */}
-      <div className="ctx-priority-banner">
-        <strong>上下文窗口解析优先级：</strong>
+      <details className="ctx-priority-banner">
+        <summary>如何确定上下文窗口大小？</summary>
         手动覆盖 &gt; 接口发现（<code>/v1/models</code>） &gt; 供应商默认 &gt; 内置规则（<code>mimo-</code>/<code>glm-5</code>/<code>auto/*</code> 256K、<code>claude-*</code> 200K）
         &gt; 默认估算（128K）。留空保存或点击「恢复自动」可撤销手动覆盖。
-      </div>
+      </details>
 
       {modelFormOpen && (
         <form className="ext-card" onSubmit={handleSaveModel} style={{ borderColor: "var(--accent)" }}>
@@ -1111,7 +959,7 @@ export const ModelsSecurityTab: React.FC = () => {
 
       {models.length === 0 ? (
         <div className="phase-placeholder">
-          尚未配置任何模型供应商。可使用上方「Magpie 本地模型路由管理」一键同步，或点击「+ 添加模型供应商」接入 OpenAI、Anthropic 及国内大模型。
+          添加模型供应商，或从下方的 Magpie 本地路由同步模型。
         </div>
       ) : (
         models.map((m) => {
@@ -1331,26 +1179,185 @@ export const ModelsSecurityTab: React.FC = () => {
         })
       )}
 
-      {/* 本机输入框草稿隐私与一键清理 */}
-      <div className="ext-card">
+      {/* Magpie 本地模型路由管理专属卡片 */}
+      <div className="ext-card magpie-card">
         <div className="ext-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong>📝 输入框草稿本机记忆</strong>
-            <span className="source-tag">仅本机存储</span>
+            <strong>Magpie 本地路由</strong>
+            <span
+              className={`risk-pill ${
+                probingMagpie ? "" : magpieStatus?.online ? "ok" : "no"
+              }`}
+            >
+              {probingMagpie
+                ? "探测中…"
+                : magpieStatus?.online
+                  ? `● 在线 · ${magpieRoutingGroupsCount} 路由组 / ${magpieStatus.models.length} 模型`
+                  : "○ 未在线"}
+            </span>
+            {currentMagpieProvider && (
+              <span className="source-tag builtin">
+                已同步 {currentMagpieProvider.models.length} 个模型
+              </span>
+            )}
           </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-subtle"
+              style={{ padding: "4px 9px", fontSize: 11.5 }}
+              disabled={probingMagpie}
+              onClick={() => void handleProbeMagpie()}
+            >
+              {probingMagpie ? "探测中…" : "↻ 探测"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-accent"
+              style={{ padding: "4px 10px", fontSize: 11.5 }}
+              onClick={() => void handleToggleMagpieManager()}
+            >
+              {magpieManageOpen ? "收起同步面板" : "管理 / 同步 Magpie 模型"}
+            </button>
+          </div>
+        </div>
+
+        <div className="magpie-meta-row">
+          <span>
+            路由地址：<code>{magpieStatus?.baseUrl || "http://127.0.0.1:3425/v1"}</code>
+          </span>
+          <span>
+            本地控制台：<code>{magpieStatus?.dashboardUrl || "http://127.0.0.1:3425"}</code>
+          </span>
           <button
             type="button"
-            className="btn btn-danger"
-            style={{ padding: "4px 10px", fontSize: 11.5 }}
-            onClick={clearAllDrafts}
+            className="btn btn-subtle"
+            style={{ padding: "1px 7px", fontSize: 11 }}
+            onClick={() => void handleCopyMagpieDashboard()}
           >
-            清空全部草稿
+            复制控制台地址
           </button>
         </div>
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-          未发送的输入框文本与就绪附件元数据仅保存在本机 <code>localStorage</code> 中（最多保留 30 个会话），绝不上传服务端；切换会话、切换编排视图或重启后自动恢复。
-        </div>
+
+        {!probingMagpie && magpieStatus && !magpieStatus.online && (
+          <div className="magpie-offline-note">
+            未检测到本机 Magpie 网关运行：{magpieStatus.error || "连接被拒绝"}。请在本地启动 Magpie 后点击「↻ 探测」，或打开控制台地址配置上游渠道。
+          </div>
+        )}
+
+        {magpieManageOpen && (
+          <div className="discover-panel" style={{ marginTop: 4 }}>
+            <div className="discover-head">
+              <input
+                type="text"
+                className="form-input discover-search"
+                value={magpieSearch}
+                onChange={(e) => setMagpieSearch(e.target.value)}
+                placeholder="筛选 Magpie 路由组 (group/*, auto/*) 或渠道模型…"
+              />
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  onClick={() => {
+                    const groups = (magpieStatus?.models ?? [])
+                      .filter((m) => m.isRoutingGroup)
+                      .map((m) => m.id);
+                    setSelectedMagpieIds(groups);
+                  }}
+                >
+                  仅选路由组 ({magpieRoutingGroupsCount})
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  onClick={() =>
+                    setSelectedMagpieIds(filteredMagpieModels.map((m) => m.id))
+                  }
+                >
+                  全选当前
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-subtle"
+                  style={{ padding: "3px 8px", fontSize: 11 }}
+                  onClick={() => setSelectedMagpieIds([])}
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+
+            {(magpieStatus?.models ?? []).length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--text-muted)", padding: "6px 2px" }}>
+                当前未从 Magpie 获取到可用模型，请确认 Magpie 网关已在线并至少启用了 1 个模型或路由组。
+              </div>
+            ) : (
+              <div className="magpie-model-list">
+                {filteredMagpieModels.map((item) => {
+                  const checked = selectedMagpieIds.includes(item.id);
+                  return (
+                    <label
+                      key={item.id}
+                      className={`magpie-model-row ${checked ? "selected" : ""}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => handleToggleMagpieModel(item.id)}
+                      />
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+                        {item.isRoutingGroup && <span className="routing-badge">路由组</span>}
+                        <strong style={{ fontSize: 12 }}>{item.displayName || item.id}</strong>
+                        {item.displayName !== item.id && (
+                          <code style={{ fontSize: 11, color: "var(--text-muted)" }}>{item.id}</code>
+                        )}
+                      </div>
+                      <span className="magpie-model-owner">
+                        {item.label || item.ownedBy}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="magpie-sync-footer">
+              <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 12 }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={magpieIsDefault}
+                    onChange={(e) => setMagpieIsDefault(e.target.checked)}
+                  />
+                  <span>设为默认主模型</span>
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={magpieIsUtility}
+                    onChange={(e) => setMagpieIsUtility(e.target.checked)}
+                  />
+                  <span>设为辅助小模型</span>
+                </label>
+              </div>
+              <button
+                type="button"
+                className="btn btn-accent"
+                disabled={syncingMagpie || selectedMagpieIds.length === 0}
+                onClick={() => void handleSyncMagpie()}
+              >
+                {syncingMagpie
+                  ? "同步中…"
+                  : `一键同步到 CreaOne (${selectedMagpieIds.length})`}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
+
     </>
   );
 };

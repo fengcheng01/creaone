@@ -30,11 +30,11 @@ import {
 import { useWorkbench } from "../stores/workbench";
 
 const RIGHT_TABS: Array<{ id: RightTabType; label: string }> = [
-  { id: "diff", label: "代码与 Diff" },
-  { id: "table", label: "表格与图表" },
-  { id: "review", label: "评审清单" },
-  { id: "browser", label: "工作浏览器" },
-  { id: "orchestration", label: "⚡ 实时编排" }
+  { id: "diff", label: "变更" },
+  { id: "table", label: "表格" },
+  { id: "review", label: "评审" },
+  { id: "browser", label: "浏览器" },
+  { id: "orchestration", label: "编排" }
 ];
 
 const REVIEW_LEVELS: ReviewItemLevel[] = ["高危", "中危", "边界", "测试"];
@@ -773,7 +773,7 @@ export const RightPanel: React.FC = () => {
   return (
     <>
       <aside className="right-panel">
-        {/* 顶部 4 Tab 切换栏 */}
+        {/* 工作面板导航 */}
         <div className="right-tabs">
           {RIGHT_TABS.map((tab) => {
             let badge = "";
@@ -805,10 +805,12 @@ export const RightPanel: React.FC = () => {
                 } ${
                   tab.id === "orchestration" && hasActiveWorkflow ? "orch-live-tab" : ""
                 }`}
+                aria-pressed={rightTab === tab.id}
+                title={tab.label + badge}
                 onClick={() => setRightTab(tab.id)}
               >
                 {tab.label}
-                {badge}
+                {badge && <span className="tab-indicator" aria-label={badge} />}
               </button>
             );
           })}
@@ -914,7 +916,7 @@ export const RightPanel: React.FC = () => {
 
                 {diffTimeline.groups.length === 0 ? (
                   <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.6 }}>
-                    当前会话尚无代码变更记录。内置引擎执行写操作前会保存文件快照；编码工作区 Git 仓库每轮结束后会自动生成无污染 Git Checkpoint；多 Agent 并发写入将在独立 Worktree 中完成并汇总至此。
+                    暂无变更。Agent 修改文件后，可在这里对比、采纳或回滚。
                   </div>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -1149,9 +1151,7 @@ export const RightPanel: React.FC = () => {
                 <div className="phase-placeholder">
                   <strong style={{ color: "var(--text-primary)" }}>尚未生成结构化表格</strong>
                   <p>
-                    拖入或附加 <code>.xlsx</code> / <code>.csv</code> 文件并在对话中让 Agent 汇总分析，
-                    Agent 调用 <code>emit_table_preview</code> 后，将在此实时渲染可搜索排序的数据表与 SVG 统计图表，
-                    并支持一键导出格式化 <code>.xlsx</code>。
+                    在对话中添加 Excel 或 CSV 文件，请 Agent 汇总分析。结果可在这里筛选、排序和导出。
                   </p>
                 </div>
               ) : (
@@ -1276,6 +1276,11 @@ export const RightPanel: React.FC = () => {
                 </button>
               </div>
 
+              {activeReview && (
+                <p style={{ color: "var(--text-secondary)", fontSize: 12, marginBottom: 8 }}>
+                  勾选和补充项仅临时保留，切换会话前请导出 Word。
+                </p>
+              )}
               {reviewChecklists.length > 1 && (
                 <div className="preview-switcher" style={{ marginBottom: 10 }}>
                   <span style={{ fontSize: 11, color: "var(--text-muted)" }}>切换清单：</span>
@@ -1325,8 +1330,7 @@ export const RightPanel: React.FC = () => {
                 <div className="phase-placeholder" style={{ marginBottom: 10 }}>
                   <strong style={{ color: "var(--text-primary)" }}>尚未生成结构化评审清单</strong>
                   <p>
-                    在「需求评审」场景中附加 <code>.docx</code> / <code>.pdf</code> 需求文档或指令要求评审后，
-                    Agent 将推送按高危/中危/边界/测试分组的评审清单；您也可以直接在下方手动追加条目并导出 Word。
+                    在对话中提交需求文档，或在下方手动添加条目。评审清单可导出为 Word。
                   </p>
                 </div>
               )}
