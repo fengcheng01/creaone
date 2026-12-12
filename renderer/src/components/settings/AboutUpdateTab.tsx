@@ -2,10 +2,11 @@
  * 设置中心 Tab 5：版本信息、轻量检查更新与双端无签名放行指引
  */
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useWorkbench } from "../../stores/workbench";
 import {
   formatAssetPlatformLabel,
+  formatReleaseNotes,
   formatPlatformLabel,
   formatVersionTag,
   openExternalSafe
@@ -72,6 +73,8 @@ export const AboutUpdateTab: React.FC = () => {
     e.preventDefault();
     await saveUpdateConfig({ autoCheckOnStartup: autoCheckInput });
   };
+
+  const releaseNotes = useMemo(() => formatReleaseNotes(updateCheckResult?.notes), [updateCheckResult?.notes]);
 
   const downloadEntries = updateCheckResult?.downloads
     ? Object.entries(updateCheckResult.downloads)
@@ -144,8 +147,26 @@ export const AboutUpdateTab: React.FC = () => {
             </div>
           )}
 
-          {updateCheckResult.notes && (
-            <div className="about-release-notes">{updateCheckResult.notes}</div>
+          {updateCheckResult.hasUpdate && (releaseNotes.items.length > 0 || releaseNotes.link) && (
+            <div className="about-release-block">
+              {releaseNotes.items.length > 0 && (
+                <ul className="about-release-notes">
+                  {releaseNotes.items.map((item, index) => (
+                    <li key={`${index}-${item}`}>{item}</li>
+                  ))}
+                </ul>
+              )}
+              {releaseNotes.link && (
+                <button
+                  type="button"
+                  className="about-release-link"
+                  disabled={openingExternal}
+                  onClick={() => void handleOpenExternalUrl(releaseNotes.link!.url)}
+                >
+                  {releaseNotes.link.label} →
+                </button>
+              )}
+            </div>
           )}
 
           {updateCheckResult.hasUpdate && (

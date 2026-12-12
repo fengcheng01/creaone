@@ -7,6 +7,24 @@ const number = '(0|[1-9][0-9]*)';
 const semver = new RegExp(`^${number}\\.${number}\\.${number}(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?(?:\\+([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?$`, 'u');
 const digits = /^[0-9]+$/u;
 
+/** 更新源清单允许的最大字节数，避免异常响应撑爆内存。 */
+const maxManifestBytes = 1024 * 1024;
+
+/** 更新源超时：走系统代理时首个响应常需 5 秒以上，过短的阈值会把可用网络误判为失败。 */
+export const UPDATE_FEED_TIMEOUT_MS = 15_000;
+
+/** 更新源取数结果：屏蔽宿主实现差异，只暴露运行时需要的最小信息。 */
+export interface UpdateManifestResponse {
+  ok: boolean;
+  status: number;
+  /** 最终响应地址；宿主实现无法提供时留空。 */
+  url: string;
+  text(): Promise<string>;
+}
+
+/** 更新源取数实现：桌面宿主可注入遵循系统代理的实现，纯 Node 场景使用内置 fetch。 */
+export type UpdateFetcher = (url: string, init: { signal: AbortSignal }) => Promise<UpdateManifestResponse>;
+
 function parseVersion(version: string) {
   const normalized = version.startsWith('v') ? version.slice(1) : version;
   const match = semver.exec(normalized);
@@ -51,36 +69,73 @@ const manifestSchema = z.object({
   downloads: z.record(z.string(), asset).optional(),
 });
 
-async function readManifest(response: Response) {
-  if (!response.ok || !response.body) throw new Error('更新源未返回清单');
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for await (const chunk of response.body) {
-    size += chunk.byteLength;
-    if (size > 1024 * 1024) throw new Error('更新清单过大');
-    chunks.push(chunk);
+/** 内置取数实现：直接使用 Node 内置 fetch，不读取系统代理设置。 */
+const defaultFetcher: UpdateFetcher = async (url, init) => {
+  const response = await fetch(url, { signal: init.signal, headers: { Accept: 'application/json' } });
+  return { ok: response.ok, status: response.status, url: response.url, text: () => response.text() };
+};
+
+/** 把取数失败翻译成用户可读的原因，便于区分超时、网络不通与代理拦截。 */
+function describeFeedFailure(error: unknown): string {
+  const name = error instanceof Error ? error.name : '';
+  const message = error instanceof Error ? error.message : '';
+  const cause = (error as { cause?: { code?: string } } | undefined)?.cause;
+  const code = cause?.code ?? '';
+  if (name === 'TimeoutError' || name === 'AbortError' || /timeout|timed out|超时/iu.test(message)) {
+    return '更新源请求超时，请检查网络或系统代理后重试';
   }
-  return manifestSchema.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+  if (/fetch failed|net::ERR_|ECONN|ENOTFOUND|EHOSTUNREACH|EAI_AGAIN|UND_ERR/iu.test(`${message} ${code}`)) {
+    return '无法连接更新源，请检查网络或系统代理后重试';
+  }
+  return '无法拉取或解析更新清单';
 }
 
-export async function checkUpdate(inputUrl: string, currentVersion: string, shutdown: AbortSignal): Promise<UpdateCheckResult> {
+async function readManifest(response: UpdateManifestResponse) {
+  if (!response.ok) throw new ApiError(50201, `更新源返回 HTTP ${response.status}`);
+  const text = await response.text();
+  if (Buffer.byteLength(text, 'utf8') > maxManifestBytes) throw new ApiError(50201, '更新清单过大');
+  let payload: unknown;
+  try {
+    payload = JSON.parse(text);
+  } catch {
+    throw new ApiError(50201, '更新源清单不是合法 JSON');
+  }
+  const parsed = manifestSchema.safeParse(payload);
+  if (!parsed.success) throw new ApiError(50201, '更新源清单字段不符合约定');
+  return parsed.data;
+}
+
+export async function checkUpdate(
+  inputUrl: string,
+  currentVersion: string,
+  shutdown: AbortSignal,
+  fetcher: UpdateFetcher = defaultFetcher,
+): Promise<UpdateCheckResult> {
   const allowed = httpUrl.safeParse(inputUrl);
   if (!allowed.success) throw new ApiError(40001, '更新清单地址必须使用 HTTP 或 HTTPS');
   const feedUrl = allowed.data;
-  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(5000)]);
+  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(UPDATE_FEED_TIMEOUT_MS)]);
+  let response: UpdateManifestResponse;
   try {
-    const response = await fetch(feedUrl, { signal, headers: { Accept: 'application/json' } });
-    // fetch 仅跟随 HTTP(S) 重定向。再次校验最终地址，拒绝带凭证的地址。
-    if (!httpUrl.safeParse(response.url).success) throw new Error('更新清单重定向地址无效');
-    const { version, notes, publishedAt, downloads } = await readManifest(response);
-    const latest = parseVersion(version);
-    return {
-      currentVersion, latestVersion: latest.normalized, hasUpdate: compareVersion(latest, parseVersion(currentVersion)) > 0,
-      notes, publishedAt: publishedAt ?? null,
-      downloadUrl: downloads?.[`${process.platform}-${process.arch}`]?.url ?? downloads?.[process.platform]?.url ?? null,
-      feedUrl, checkedAt: new Date().toISOString(), ...(downloads && { downloads }),
-    };
-  } catch {
-    throw new ApiError(50201, '无法拉取或解析更新清单');
+    response = await fetcher(feedUrl, { signal });
+  } catch (error) {
+    throw new ApiError(50201, describeFeedFailure(error));
   }
+  // fetch 仅跟随 HTTP(S) 重定向。再次校验最终地址，拒绝带凭证的地址。
+  if (response.url && !httpUrl.safeParse(response.url).success) throw new ApiError(50201, '更新清单重定向地址无效');
+  const { version, notes, publishedAt, downloads } = await readManifest(response);
+  let latest: ReturnType<typeof parseVersion>;
+  let current: ReturnType<typeof parseVersion>;
+  try {
+    latest = parseVersion(version);
+    current = parseVersion(currentVersion);
+  } catch {
+    throw new ApiError(50201, '更新源清单版本号无效');
+  }
+  return {
+    currentVersion, latestVersion: latest.normalized, hasUpdate: compareVersion(latest, current) > 0,
+    notes, publishedAt: publishedAt ?? null,
+    downloadUrl: downloads?.[`${process.platform}-${process.arch}`]?.url ?? downloads?.[process.platform]?.url ?? null,
+    feedUrl, checkedAt: new Date().toISOString(), ...(downloads && { downloads }),
+  };
 }

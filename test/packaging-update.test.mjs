@@ -98,6 +98,47 @@ test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更�
   }
 });
 
+test('更新源取数实现可注入，取数失败时给出可读原因', async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-update-fetch-')));
+  const failureHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-update-fail-')));
+  const injected = await startRuntime({
+    host: createKeychain(),
+    home,
+    updateFetch: async () => ({ ok: true, status: 200, url: 'https://example.test/latest.json',
+      text: async () => JSON.stringify({ version: '9.9.9', notes: '注入实现' }) }),
+  });
+  const failing = await startRuntime({
+    host: createKeychain(),
+    home: failureHome,
+    updateFetch: async () => {
+      const error = new Error('connect timeout');
+      error.name = 'TimeoutError';
+      throw error;
+    },
+  });
+  t.after(async () => {
+    await injected.close();
+    await failing.close();
+    rmSync(home, { recursive: true, force: true });
+    rmSync(failureHome, { recursive: true, force: true });
+  });
+  async function check(runtime) {
+    const { baseUrl, token } = runtime.config;
+    const response = await fetch(baseUrl + '/app/update/check', { method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}), signal: AbortSignal.timeout(7000) });
+    return { status: response.status, ...await response.json() };
+  }
+  const success = await check(injected);
+  assert.equal(success.code, 0, success.message);
+  assert.equal(success.data.latestVersion, '9.9.9');
+  assert.equal(success.data.notes, '注入实现');
+  const failure = await check(failing);
+  assert.equal(failure.status, 502);
+  assert.equal(failure.code, 50201);
+  assert.match(failure.message, /超时/);
+});
+
 test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完整', () => {
   const pkg = JSON.parse(read('package.json'));
   const config = parse(read('electron-builder.yml').toString());

@@ -53,6 +53,7 @@ import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
 import { checkUpdate } from './updater.ts';
+import type { UpdateFetcher } from './updater.ts';
 import { ORCHESTRATION_PRESETS, WorkflowPipelineEngine } from './workflow-pipeline.ts';
 
 const prefix = '/api/v1';
@@ -70,6 +71,8 @@ export interface RuntimeOptions {
   projectActionExecutor?: ProjectActionExecutor;
   externalHarnesses?: HarnessAdapter[];
   islandBridgePath?: string | null;
+  /** 更新源取数实现：桌面宿主可注入遵循系统代理的实现，缺省时使用内置 fetch。 */
+  updateFetch?: UpdateFetcher;
 }
 
 export interface Runtime {
@@ -152,6 +155,7 @@ function subdirectories(path: string): string[] {
 /** 启动仅绑定回环地址的运行时，并在关闭前中止模型、工具和 SSE。 */
 export async function startRuntime({
   host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor, islandBridgePath,
+  updateFetch,
   externalHarnesses = [new ClaudeCodeAdapter(), new CodexAdapter(), ...createBuiltinAcpHarnesses()],
 }: RuntimeOptions): Promise<Runtime> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -659,7 +663,7 @@ export async function startRuntime({
       if (action === 'check' && method === 'POST') {
         const { feedUrl } = await readBody(req, updateCheckSchema);
         const url = feedUrl ?? process.env.CREAONE_UPDATE_FEED_URL ?? store.updateConfig().feedUrl;
-        return send(res, await checkUpdate(url, version, shutdown.signal));
+        return send(res, await checkUpdate(url, version, shutdown.signal, updateFetch));
       }
     }
     if (resource === 'app' && count === 3 && id === 'desktop' && action === 'config') {

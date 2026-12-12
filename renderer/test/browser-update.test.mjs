@@ -6,6 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   formatAssetPlatformLabel,
+  formatReleaseNotes,
   formatPlatformLabel,
   formatVersionTag,
   mergeBrowserStateOnHandoffRequired,
@@ -151,6 +152,29 @@ test("ISS-001: normalizeUpdateFeedPatch 自动补全协议并回传规范化 URL
   );
   assert.equal(normalizeUpdateFeedPatch({ feedUrl: "file:///C:/latest.json" }).ok, false);
   assert.equal(normalizeUpdateFeedPatch({ feedUrl: "javascript:alert(1)" }).ok, false);
+});
+
+test("formatReleaseNotes 拆出发布说明条目与完整变更链接，不再露出 Markdown 源码", () => {
+  const auto = formatReleaseNotes("**Full Changelog**: https://github.com/fengcheng01/creaone/compare/v1.1.0...v1.1.1");
+  assert.deepEqual(auto, {
+    items: [],
+    link: { label: "查看完整变更记录", url: "https://github.com/fengcheng01/creaone/compare/v1.1.0...v1.1.1" }
+  });
+
+  const listed = formatReleaseNotes([
+    "## 本次更新",
+    "- **修复** 检查更新失败的问题",
+    "- 新增 `formatReleaseNotes` 工具",
+    "**Full Changelog**: https://github.com/fengcheng01/creaone/compare/v1.1.0...v1.1.1"
+  ].join("\n"));
+  assert.deepEqual(listed.items, ["本次更新", "修复 检查更新失败的问题", "新增 formatReleaseNotes 工具"]);
+  assert.equal(listed.link?.url, "https://github.com/fengcheng01/creaone/compare/v1.1.0...v1.1.1");
+
+  const markdownLink = formatReleaseNotes("[查看完整变更](https://example.test/changelog)");
+  assert.deepEqual(markdownLink, { items: [], link: { label: "查看完整变更", url: "https://example.test/changelog" } });
+
+  assert.deepEqual(formatReleaseNotes(""), { items: [], link: null });
+  assert.deepEqual(formatReleaseNotes(null), { items: [], link: null });
 });
 
 test("formatAssetPlatformLabel 准确区分 darwin-arm64、darwin-x64 与 win32 下载项", () => {

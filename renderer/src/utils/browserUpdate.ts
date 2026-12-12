@@ -203,6 +203,56 @@ export function formatAssetPlatformLabel(key: string): string {
   return key;
 }
 
+/** 发布说明解析结果：可读条目与完整变更链接。 */
+export interface ReleaseNotesView {
+  items: string[];
+  link: { label: string; url: string } | null;
+}
+
+/** 去掉 Markdown 强调、代码标记与列表符号，得到可直接展示的纯文本。 */
+function stripMarkdownMarks(text: string): string {
+  return text
+    .replace(/`+/g, "")
+    .replace(/\*\*|__/g, "")
+    .replace(/^\s*[-*+]\s+/, "")
+    .replace(/^\s*\d+[.)]\s+/, "")
+    .replace(/^#+\s*/, "")
+    .replace(/\s+[*_]{1,2}$/, "")
+    .trim();
+}
+
+/**
+ * 解析发布说明：GitHub 自动生成的说明常常只有一行「**Full Changelog**: 链接」，
+ * 直接展示会露出 Markdown 源码，这里拆成条目列表与可点击的完整变更链接。
+ */
+export function formatReleaseNotes(notes: string | null | undefined): ReleaseNotesView {
+  const items: string[] = [];
+  let link: { label: string; url: string } | null = null;
+  for (const raw of String(notes ?? "").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const changelog = /^[*_\s]*full changelog[*_\s]*[:：]\s*(\S+)/iu.exec(line);
+    if (changelog) {
+      link = { label: "查看完整变更记录", url: changelog[1] };
+      continue;
+    }
+    const markdownLink = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/u.exec(line);
+    if (markdownLink) {
+      link = { label: markdownLink[1], url: markdownLink[2] };
+      continue;
+    }
+    const bareUrl = /^(https?:\/\/\S+)$/u.exec(line);
+    if (bareUrl) {
+      link = { label: "查看完整变更记录", url: bareUrl[1] };
+      continue;
+    }
+    const text = stripMarkdownMarks(line);
+    if (!text) continue;
+    items.push(text);
+  }
+  return { items, link };
+}
+
 /**
  * 安全外部打开链接：
  * - 严格限定仅允许 http: / https: 协议

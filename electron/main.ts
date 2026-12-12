@@ -12,6 +12,7 @@ import { appendCrashLog } from './crash-log.ts';
 import { attachDevTools, devToolsEnabled } from './devtools.ts';
 import { createKeychain } from './keychain.ts';
 import { createGlobalShortcutBinding } from './global-shortcut.ts';
+import { createUpdateFetcher } from './update-fetcher.ts';
 
 let window: BrowserWindow | undefined;
 let tray: Tray | undefined;
@@ -159,6 +160,7 @@ async function bootstrap() {
   browser = createBrowserHost();
   runtime = await startRuntime({
     host: { ...createKeychain(safeStorage), browser }, appPath: app.getAppPath(), version: app.getVersion(),
+    updateFetch: createUpdateFetcher(),
   });
   const health = await fetch(runtime.config.baseUrl + '/health', { signal: AbortSignal.timeout(5000) });
   if (!health.ok || (await health.json() as { code?: number }).code !== 0) throw new Error('本机运行时未就绪');

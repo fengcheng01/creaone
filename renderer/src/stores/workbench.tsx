@@ -5017,6 +5017,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       } catch (err) {
         const msg = err instanceof Error ? err.message : "检查更新失败";
         if (!silent) {
+          // 失败时清掉上一次的结果，避免同时出现「已是最新版本」与错误提示两种矛盾信息。
+          setUpdateCheckResult(null);
           setUpdateError(msg);
           pushToast(msg, "error");
         }
