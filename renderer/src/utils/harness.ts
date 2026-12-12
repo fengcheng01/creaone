@@ -855,6 +855,11 @@ export function projectEventsToChatEntries(
     if (ev.type === "turn_error") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt);
       entry.errorMessage = typeof p.message === "string" ? p.message : "执行过程中出现异常";
+      if (p.interrupted === true) {
+        for (const trace of [...entry.toolCalls, ...(entry.subagents ?? [])]) {
+          if (trace.status === "running") trace.status = "interrupted";
+        }
+      }
       entry.isStreaming = false;
       endedEntries.add(entry);
       continue;

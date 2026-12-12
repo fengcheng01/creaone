@@ -1,77 +1,37 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { formatPatch, structuredPatch } from 'diff';
 import { fileInfo, resolveHostPath, within } from '../platform/paths.ts';
-import type { Snapshot } from '../shared/contract.ts';
+import type { Input, Snapshot } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
+import { hash, maxFileBytes, readFileState, replaceFile } from './file-state.ts';
+import type { FileState } from './file-state.ts';
+import { WriteJournal } from './write-journal.ts';
+export { readFileState, replaceFile } from './file-state.ts';
 
-type FileState = { bytes: Buffer; mode: number } | null;
 type SnapshotRow = Omit<Snapshot, 'isNew' | 'reverted'> & {
   isNew: number; reverted: number; sessionId: string; snapshotPath: string | null; mode: number | null;
 };
 const columns = 'id,session_id AS sessionId,turn_id AS turnId,file_path AS filePath,is_new AS isNew,before_hash AS beforeHash,after_hash AS afterHash,snapshot_path AS snapshotPath,mode,additions,deletions,diff_text AS diffText,reverted,created_at AS createdAt';
-const hash = (file: FileState) => file ? createHash('sha256').update(file.bytes).digest('hex') : '';
 const conflict = () => new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？');
-const maxFileBytes = 2 * 1024 * 1024;
 
 function publicSnapshot(row: SnapshotRow): Snapshot {
   const { id, turnId, filePath, isNew, beforeHash, afterHash, additions, deletions, diffText, reverted, createdAt } = row;
   return { id, turnId, filePath, isNew: Boolean(isNew), beforeHash, afterHash, additions, deletions, diffText, reverted: Boolean(reverted), createdAt };
 }
 
-export function readFileState(file: string, limit = maxFileBytes): FileState {
-  const info = fileInfo(file);
-  if (!info) return null;
-  if (!info.isFile() || info.nlink > 1) throw new ApiError(40301, '仅允许操作没有硬链接的普通文件');
-  if (info.size > limit) throw new ApiError(40001, '文件超过大小限制');
-  const flags = constants.O_RDONLY | (process.platform === 'win32' ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  const fd = openSync(file, flags);
-  try {
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.nlink > 1 || opened.ino !== info.ino || opened.dev !== info.dev) {
-      throw new ApiError(40301, '文件在读取前发生变化');
-    }
-    if (opened.size > limit) throw new ApiError(40001, '文件超过大小限制');
-    const buffer = Buffer.allocUnsafe(opened.size + 1);
-    let length = 0;
-    while (length < buffer.length) {
-      const read = readSync(fd, buffer, length, buffer.length - length, null);
-      if (!read) break;
-      length += read;
-    }
-    if (length !== opened.size || fstatSync(fd).mtimeMs !== opened.mtimeMs) {
-      throw new ApiError(40901, '文件在读取期间发生变化');
-    }
-    return { bytes: buffer.subarray(0, length), mode: opened.mode & 0o777 };
-  } finally {
-    closeSync(fd);
-  }
-}
-
-export function replaceFile(path: string, next: FileState): void {
-  if (!next) {
-    rmSync(path, { force: true });
-    return;
-  }
-  const staging = join(dirname(path), '.creaone-' + randomUUID() + '.tmp');
-  try {
-    writeFileSync(staging, next.bytes, { flag: 'wx', mode: next.mode });
-    renameSync(staging, path);
-  } finally {
-    rmSync(staging, { force: true });
-  }
-}
-
 export class Snapshots {
   readonly home: string;
+  readonly journal: WriteJournal;
   private readonly store: Store;
   private readonly checkpointPaths = new Map<string, (path: string) => boolean>();
 
   constructor(store: Store, home: string) {
     this.store = store;
     this.home = home;
+    this.journal = new WriteJournal(store, home);
   }
 
   list(sessionId: string): Snapshot[] {
@@ -83,6 +43,37 @@ export class Snapshots {
   trackCheckpoint(turnId: string, covers: (path: string) => boolean) {
     this.checkpointPaths.set(turnId, covers);
     return () => { this.checkpointPaths.delete(turnId); };
+  }
+
+  // Git 检查点生成前先保留逐文件备份。若进程在这一窗口中退出，改用普通快照撤销。
+  settleCheckpoint(sessionId: string, turnId: string, completed: boolean) {
+    const backups = this.store.transaction(() => {
+      const rows = this.store.all<{ json: string }>(`SELECT snapshot_json AS json FROM file_writes
+        WHERE session_id=? AND turn_id=? AND status='applied' AND source='checkpoint'
+        AND snapshot_json IS NOT NULL ORDER BY rowid`, sessionId, turnId);
+      const files: string[] = [];
+      for (const entry of rows) {
+        const row = JSON.parse(entry.json) as SnapshotRow;
+        if (!completed) this.insert(row);
+        else if (row.snapshotPath && row.snapshotPath === join(this.home, 'snapshots', sessionId, turnId, row.id + '.bak')) {
+          files.push(row.snapshotPath);
+        }
+        this.journal.finish(row.id, 'applied');
+      }
+      return files;
+    });
+    for (const path of backups) {
+      try { rmSync(path, { force: true }); } catch { /* 会话删除时再次清理 */ }
+    }
+  }
+
+  recover() {
+    const pending = this.store.all<{ sessionId: string; turnId: string }>(`SELECT DISTINCT session_id AS sessionId,
+      turn_id AS turnId FROM file_writes WHERE source='checkpoint' AND status='applied' AND snapshot_json IS NOT NULL`);
+    for (const { sessionId, turnId } of pending) {
+      this.settleCheckpoint(sessionId, turnId, Boolean(this.store.turnCheckpoint(sessionId, turnId)));
+    }
+    this.journal.recover();
   }
 
   private insert(row: SnapshotRow) {
@@ -160,11 +151,12 @@ export class Snapshots {
     const deletions = changes.filter(line => line.startsWith('-')).length;
     const check = () => {
       const checked = resolveHostPath(root, input, options);
-      if (checked.target !== path || hash(readFileState(path, limit)) !== hash(before)) throw conflict();
+      const current = readFileState(checked.target, limit);
+      if (checked.target !== path || hash(current) !== hash(before) || current?.mode !== before?.mode) throw conflict();
     };
-    if ((isolated && !outsideWorkspace) || this.checkpointPaths.get(turnId)?.(path)) {
-      check();
-      replaceFile(path, after);
+    // 隔离工作树的内容仅在采纳时进入主项目，按合并计划统一登记。
+    if (isolated && !outsideWorkspace) {
+      replaceFile(path, after, check);
       return { id: null, filePath, additions, deletions };
     }
     const id = randomUUID();
@@ -175,24 +167,78 @@ export class Snapshots {
       additions, deletions,
       diffText: patch ? formatPatch(patch) : '二进制文件，已保存可回滚快照', reverted: 0, createdAt: new Date().toISOString(),
     };
+    const checkpoint = Boolean(this.checkpointPaths.get(turnId)?.(path));
     let changed = false;
     try {
       if (before && row.snapshotPath) {
         mkdirSync(backupDirectory, { recursive: true, mode: 0o700 });
         writeFileSync(row.snapshotPath, before.bytes, { flag: 'wx', mode: 0o600, flush: true });
       }
+      this.journal.prepare(sessionId, turnId, filePath, before, after, { id, json: JSON.stringify(row), checkpoint });
       this.store.transaction(() => {
-        check();
-        this.insert(row);
-        replaceFile(path, after);
+        if (!checkpoint) this.insert(row);
+        replaceFile(path, after, check);
         changed = true;
+        this.journal.finish(id, 'applied', checkpoint);
       });
     } catch (error) {
-      if (changed) replaceFile(path, before);
-      if (row.snapshotPath) rmSync(row.snapshotPath, { force: true });
+      if (changed) {
+        // 磁盘已改而数据库未提交时保留写入意图，避免覆盖随后发生的外部改动。
+        this.store.run('UPDATE file_writes SET needs_review=1 WHERE id=?', id);
+      } else {
+        this.journal.finish(id, 'failed');
+        if (row.snapshotPath) rmSync(row.snapshotPath, { force: true });
+      }
       throw error;
     }
+    if (checkpoint) return { id: null, filePath, additions, deletions };
     return publicSnapshot(row);
+  }
+
+  resolveWrite(sessionId: string, id: string, input: Input<'recoverWrite'>) {
+    let discardedBackup: string | undefined;
+    const result = this.store.transaction(() => {
+      const { row, review, root } = this.journal.lookup(sessionId, id);
+      const stale = () => new ApiError(40901, '文件状态已变化，请重新核对');
+      if (review.observedHash !== input.observedHash) throw stale();
+      const apply = input.decision === 'apply';
+      if (apply && !review.canApply) throw stale();
+      const applied = apply || review.state === 'applied';
+      let snapshot: Snapshot | undefined;
+      if (applied && row.snapshot) {
+        const saved = JSON.parse(row.snapshot) as SnapshotRow;
+        if (saved.id !== row.id || saved.sessionId !== sessionId || saved.filePath !== row.filePath ||
+            saved.afterHash !== row.afterHash || saved.beforeHash !== row.beforeHash) throw stale();
+        this.insert(saved);
+        snapshot = publicSnapshot(saved);
+        if (apply) {
+          if (!root || !row.proposed || row.afterMode === null) throw stale();
+          const next = { bytes: Buffer.from(row.proposed), mode: row.afterMode };
+          if (hash(next) !== row.afterHash) throw stale();
+          const resolvePath = () => resolveHostPath(root, row.filePath, {
+            protectedHome: this.home, allowMissing: true, rejectLinks: true,
+          }).target;
+          const path = resolvePath();
+          replaceFile(path, next, () => {
+            if (resolvePath() !== path) throw stale();
+            const current = readFileState(path, 20 * 1024 * 1024);
+            if (hash(current) !== row.beforeHash || (current?.mode ?? null) !== row.beforeMode) throw stale();
+          });
+        }
+      } else if (apply) throw stale();
+      else if (!applied && row.snapshot && row.beforeHash) {
+        discardedBackup = join(this.home, 'snapshots', sessionId, row.turnId, id + '.bak');
+      }
+      this.journal.finish(id, applied ? 'applied' : 'kept');
+      this.store.append(sessionId, 'system', 'write_recovered', {
+        turnId: row.turnId, writeId: id, filePath: row.filePath, decision: input.decision, state: review.state,
+      });
+      return { applied, snapshot };
+    });
+    if (discardedBackup) {
+      try { rmSync(discardedBackup, { force: true }); } catch { /* 会话删除时再次清理 */ }
+    }
+    return result;
   }
 
   revert(id: string, force: boolean) {

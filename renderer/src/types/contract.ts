@@ -249,7 +249,7 @@ export interface ToolTraceItem {
   toolName: string;
   args: Record<string, unknown>;
   riskLevel: RiskLevel;
-  status: "running" | "done" | "error";
+  status: "running" | "done" | "error" | "interrupted";
   ok?: boolean;
   summary?: string;
   output?: unknown;
@@ -261,7 +261,7 @@ export interface SubagentTraceItem {
   subagentId: string;
   role: string;
   task: string;
-  status: "running" | "done" | "error";
+  status: "running" | "done" | "error" | "interrupted";
   ok?: boolean;
   summary?: string;
   durationMs?: number;

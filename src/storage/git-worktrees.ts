@@ -125,6 +125,7 @@ export class GitWorktrees {
   }
 
   async mergeWorktree(repoRoot: string, worktreePath: string, baseTree: string, force: boolean, options: {
+    prepare?: (plan: ReadonlyArray<{ path: string; old: FileState; next: FileState }>) => void;
     scope?: string; expectedFiles?: string[]; finalize?: (files: string[]) => Promise<void>;
   } = {}) {
     if (detectGitRepo(repoRoot) !== repoRoot) throw denied();
@@ -179,6 +180,7 @@ export class GitWorktrees {
       }
     };
     plan.sort((a, b) => Number(Boolean(a.next)) - Number(Boolean(b.next)) || b.path.length - a.path.length);
+    options.prepare?.(plan);
     const applied: typeof plan = [];
     try {
       for (const item of plan) {

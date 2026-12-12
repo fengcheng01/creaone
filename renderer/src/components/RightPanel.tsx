@@ -28,6 +28,7 @@ import {
   resolveStudioEngineColor
 } from "../utils/workflowGraph";
 import { useWorkbench } from "../stores/workbench";
+import { RecoveryPanel } from "./RecoveryPanel";
 
 const RIGHT_TABS: Array<{ id: RightTabType; label: string }> = [
   { id: "diff", label: "变更" },
@@ -824,6 +825,7 @@ export const RightPanel: React.FC = () => {
           {/* Tab 1: 代码与 Diff（完整对接 /snapshots 与撤销接口） */}
           {rightTab === "diff" && (
             <>
+              {activeSession && <RecoveryPanel key={activeSession.id} sessionId={activeSession.id} />}
               {deliveryCard.status !== "empty" && (
                 <div className={`panel-card delivery-card delivery-tone-${deliveryCard.tone} anim-in`}>
                   <div className="delivery-card-head">

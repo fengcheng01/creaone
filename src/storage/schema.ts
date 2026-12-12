@@ -88,6 +88,19 @@ const schema = /* sql */ `
   CREATE TRIGGER IF NOT EXISTS sessions_index_delete AFTER DELETE ON sessions
   BEGIN DELETE FROM events_fts WHERE entry_id = 'title:' || old.id; END;
 
+  CREATE TABLE IF NOT EXISTS file_writes (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL, file_path TEXT NOT NULL, source TEXT NOT NULL,
+    before_hash TEXT NOT NULL, after_hash TEXT NOT NULL, before_mode INTEGER, after_mode INTEGER,
+    status TEXT NOT NULL, needs_review INTEGER NOT NULL DEFAULT 0,
+    proposed BLOB, snapshot_json TEXT, created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS file_writes_path ON file_writes(file_path);
+  CREATE INDEX IF NOT EXISTS file_writes_turn ON file_writes(session_id, turn_id, file_path);
+  CREATE INDEX IF NOT EXISTS file_writes_review ON file_writes(session_id) WHERE needs_review=1;
+  CREATE INDEX IF NOT EXISTS file_writes_checkpoint ON file_writes(session_id, turn_id)
+    WHERE source='checkpoint' AND status='applied' AND snapshot_json IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS file_writes_pending ON file_writes(status) WHERE status='prepared';
   CREATE TABLE IF NOT EXISTS file_snapshots (
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     turn_id TEXT NOT NULL, file_path TEXT NOT NULL, is_new INTEGER NOT NULL,

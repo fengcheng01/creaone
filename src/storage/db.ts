@@ -710,7 +710,7 @@ export class Store {
       sessionId: string; eventType: string | null; eventAt: string | null; turnId: string | null;
       aborted: number; interrupted: number; limited: number; workflowId: string | null;
       workflowAt: string | null; workflowStatus: WorkflowRunStatus | null; workflowTurn: string | null;
-      workflowInterrupted: number; activeWorkers: number; updatedAt: string;
+      workflowInterrupted: number; activeWorkers: number; recoveryCount: number; updatedAt: string;
     };
     const rows = this.all<Row>(`
       SELECT s.id AS sessionId, s.updated_at AS updatedAt, e.type AS eventType, e.created_at AS eventAt,
@@ -718,6 +718,7 @@ export class Store {
         e.payload_json ->> 'interrupted' AS interrupted, e.payload_json ->> 'stepLimitReached' AS limited,
         w.id AS workflowId, w.updated_at AS workflowAt, w.status AS workflowStatus, w.turn_id AS workflowTurn,
         w.error_message = ? AS workflowInterrupted,
+        (SELECT count(*) FROM file_writes WHERE session_id=s.id AND needs_review=1) AS recoveryCount,
         (SELECT count(*) FROM agent_tasks WHERE session_id=s.id AND status IN ('queued','running')) AS activeWorkers
       FROM sessions s
       LEFT JOIN events e ON e.id=(SELECT id FROM events WHERE session_id=s.id
@@ -735,6 +736,7 @@ export class Store {
       let status: SessionActivity['status'];
       if (approvalIds.length || workflowStatus === 'awaiting_approval') status = 'pending';
       else if (activeWorkers || workflowActive) status = 'running';
+      else if (row.recoveryCount && eventType !== 'turn_started') status = 'interrupted';
       else if (workflow) {
         status = workflowStatus === 'cancelled' ? (row.workflowInterrupted ? 'interrupted' : 'cancelled')
           : workflowStatus === 'completed' ? 'completed' : 'failed';
@@ -742,23 +744,26 @@ export class Store {
       else if (eventType === 'turn_error') status = row.interrupted ? 'interrupted' : 'failed';
       else if (eventType === 'turn_completed') status = row.aborted ? 'cancelled' : row.limited ? 'failed' : 'completed';
       else continue;
-      result.push({ sessionId, status, approvalIds, activeWorkers,
+      result.push({ sessionId, status, approvalIds, activeWorkers, recoveryCount: row.recoveryCount,
         ...(workflow && row.workflowId ? { workflowId: row.workflowId } : {}),
         updatedAt: (workflow ? row.workflowAt : row.eventAt) ?? row.updatedAt });
     }
     return result;
   }
 
-  recoverInterruptedTurns() {
-    this.transaction(() => {
-      const unfinished = this.all<{ sessionId: string; turnId: string }>(`
+  unfinishedTurns() {
+    return this.all<{ sessionId: string; turnId: string }>(`
         SELECT s.id AS sessionId, e.payload_json ->> 'turnId' AS turnId
         FROM sessions s JOIN events e ON e.id=(SELECT id FROM events WHERE session_id=s.id
           AND type IN ('turn_started','turn_completed','turn_error') ORDER BY seq DESC LIMIT 1)
         WHERE e.type='turn_started' AND typeof(e.payload_json ->> 'turnId')='text'`);
-      for (const { sessionId, turnId } of unfinished) {
+  }
+
+  recoverInterruptedTurns() {
+    this.transaction(() => {
+      for (const { sessionId, turnId } of this.unfinishedTurns()) {
         this.append(sessionId, 'system', 'turn_error', { sessionId, turnId, code: 50001, interrupted: true,
-          message: '上次运行意外中断。请先核对工作面板中的文件变更和检查点，再决定是否重新发送。' });
+          message: '上次运行意外中断。请先核对工作面板中的文件变更和检查点，再继续任务。' });
       }
     });
   }

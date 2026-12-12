@@ -399,3 +399,21 @@ test("syncHarnessDrafts 在引擎刷新或重新检测时保留用户未保存�
   // 用户未编辑字段跟随最新服务端基线更新
   assert.equal(afterProbe.drafts["acp-gemini-cli"].defaultModel, "gemini-2.5-flash");
 });
+
+test("中断重启后仅收起没有结果的工具和子代理，不改写已成功的步骤", () => {
+  const history = [
+    ["turn_started", {}],
+    ["tool_call", { callId: "one", toolName: "read_file" }],
+    ["tool_result", { callId: "one", ok: true }],
+    ["tool_call", { callId: "two", toolName: "write_file" }],
+    ["subagent_started", { subagentId: "sub" }],
+    ["turn_error", { interrupted: true, message: "上次运行中断" }]
+  ].map(([type, payload], seq) => ({
+    type, id: String(seq), sessionId: "session", seq, role: "system",
+    payload: { turnId: "turn", ...payload }, createdAt: "2026-12-12T12:00:00Z"
+  }));
+  const [entry] = projectEventsToChatEntries(history, []);
+  assert.equal(entry.isStreaming, false);
+  assert.deepEqual(entry.toolCalls.map((tool) => tool.status), ["done", "interrupted"]);
+  assert.equal(entry.subagents[0].status, "interrupted");
+});

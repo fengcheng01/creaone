@@ -214,7 +214,11 @@ export class SessionRouter {
       if (controller.signal.aborted) await this.orchestrator?.abortSessionTasks(id);
       stopTracking?.();
       if (!checkpoint || !rootPath) return;
-      const result = await this.checkpoints.captureAfter(checkpoint, rootPath);
+      const result = await this.checkpoints.captureAfter(checkpoint, rootPath).catch(error => {
+        if (stopTracking) this.snapshots.settleCheckpoint(id, turnId, false);
+        throw error;
+      });
+      if (stopTracking) this.snapshots.settleCheckpoint(id, turnId, true);
       if (!result) return;
       const data = { sessionId: id, turnId, checkpoint: result };
       this.store.append(id, 'tool', 'checkpoint_created', data);

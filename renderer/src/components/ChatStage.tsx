@@ -551,6 +551,7 @@ const AssistantMessageCard: React.FC<{
   const failedToolCount = entry.toolCalls.filter((t) => t.status === "error").length;
   const runningSubCount = subagents.filter((s) => s.status === "running").length;
   const runningCount = runningToolCount + runningSubCount;
+  const interruptedCount = [...entry.toolCalls, ...subagents].filter((trace) => trace.status === "interrupted").length;
   const activeTool = runningTools[runningTools.length - 1];
   const doneCount =
     entry.toolCalls.length - runningToolCount + (subagents.length - runningSubCount);
@@ -607,6 +608,7 @@ const AssistantMessageCard: React.FC<{
                         runningCount > 1 ? ` 等 ${runningCount} 项` : ""
                       }（已完成 ${doneCount} 步）`
                     : `⏳ 正在执行子代理调研（已完成 ${doneCount} 步，进行中 ${runningCount} 项）`
+                  : interruptedCount ? `运行已中断 · ${interruptedCount} 项未返回结果`
                   : `✓ 已执行 ${doneCount} 步工具调用${failedToolCount > 0 ? ` · ${failedToolCount} 项失败` : ""}`}
                 {subagents.length > 0 ? ` · ${subagents.length} 个 Subagent` : ""}
               </span>
@@ -622,7 +624,7 @@ const AssistantMessageCard: React.FC<{
                         ? "badge fail"
                         : "badge";
                   const statusLabel =
-                    sub.status === "running" ? "并发调研中" : sub.status === "error" ? "异常" : "已完成";
+                    sub.status === "interrupted" ? "已中断" : sub.status === "running" ? "并发调研中" : sub.status === "error" ? "异常" : "已完成";
                   return (
                     <div key={sub.subagentId} className={`subagent-trace-item ${sub.status}`}>
                       <div className="trace-step">
@@ -652,7 +654,7 @@ const AssistantMessageCard: React.FC<{
                         ? "badge fail"
                         : "badge";
                   const statusLabel =
-                    tool.status === "running" ? "执行中" : tool.status === "error" ? "失败" : tool.riskLevel;
+                    tool.status === "interrupted" ? "已中断" : tool.status === "running" ? "执行中" : tool.status === "error" ? "失败" : tool.riskLevel;
                   const argPreview = summarizeToolArgs(tool.args);
                   const hasArgs = Object.keys(tool.args).length > 0;
                   const argsExpanded = Boolean(expandedArgIds[tool.callId]);

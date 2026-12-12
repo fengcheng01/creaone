@@ -546,6 +546,7 @@ export async function startRuntime({
           assertSessionNotDeleting(id, store.session(id).workspaceId);
           return send(res, store.editReview(id, input));
         }
+        if (method === 'GET' && action === 'write-recovery') return send(res, snapshots.journal.list(id));
         if (method === 'GET' && action === 'snapshots') return send(res, snapshots.list(id));
         if (method === 'GET' && action === 'checkpoints') return send(res, store.gitCheckpoints(id));
         if (method === 'GET' && action === 'approvals') {
@@ -636,6 +637,17 @@ export async function startRuntime({
           ? await exportExcelToWorkspace(root, await readBody(req, schemas.exportExcel), context)
           : await exportWordToWorkspace(root, await readBody(req, schemas.exportWord), context);
         return send(res, result);
+      }
+      if (count === 4 && id && action === 'write-recovery' && nested && method === 'POST') {
+        const input = await readBody(req, schemas.recoverWrite);
+        assertSessionAvailable(id);
+        const { workspaceId } = store.session(id);
+        const busy = store.sessions(workspaceId).some(s =>
+          agent.isActive(s.id) || orchestrator.hasActiveTasks(s.id) || pipeline.hasActiveRun(s.id));
+        if (busy) throw new ApiError(40301, '工作空间有运行中的任务，请结束后再核对写入');
+        const result = snapshots.resolveWrite(id, nested, input);
+        if (result.snapshot) agent.recordSnapshot(id, result.snapshot.turnId, result.snapshot);
+        return send(res, { applied: result.applied });
       }
       if (count === 5 && id && action === 'turns' && nested && operation === 'revert' && method === 'POST') {
         const { force } = await readBody(req, schemas.revert);
@@ -810,6 +822,7 @@ export async function startRuntime({
     requests.add(task);
   });
   try {
+    snapshots.recover();
     await orchestrator.recoverInterruptedTasks();
     store.recoverInterruptedWorkflowRuns();
     store.recoverInterruptedApprovals();

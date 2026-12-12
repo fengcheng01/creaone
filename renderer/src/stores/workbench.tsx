@@ -3276,7 +3276,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (!activeSessionId) return;
     try {
       const list = await apiClient.listSnapshots(activeSessionId);
-      setSnapshots(list);
+      if (activeSessionIdRef.current === activeSessionId) setSnapshots(list);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "读取快照列表失败";
       pushToast(msg, "error");

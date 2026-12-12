@@ -13,6 +13,7 @@ import { publicAgentTask } from '../storage/db.ts';
 import type { Store, StoredAgentTask } from '../storage/db.ts';
 import { captureTree, changedFiles, detectGitRepo } from '../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../storage/git-checkpoints.ts';
+import { WriteJournal } from '../storage/write-journal.ts';
 import { GitWorktrees } from '../storage/git-worktrees.ts';
 import { assessShellCommand } from '../tools/shell-tool.ts';
 import { resolveHarnessExecutable } from './harnesses/registry.ts';
@@ -666,13 +667,20 @@ export class OrchestratorEngine {
       const checkpoint = await this.options.checkpoints.captureBefore(sessionId, task.id, task.workerHarness, repo, scope, expectedFiles);
       let checkpointId: string | undefined;
       let updated: AgentTaskRecord | undefined;
+      const journal = new WriteJournal(this.store, this.options.home);
+      let writeIds: string[] = [];
       try {
         const mergedFiles = await this.worktrees.mergeWorktree(repo, worktreePath, baseTree, force, {
           scope, expectedFiles,
+          prepare: plan => {
+            writeIds = this.store.transaction(() => plan.map(item =>
+              journal.prepare(sessionId, task.parentTurnId, relative(scope, item.path), item.old, item.next)));
+          },
           finalize: async files => {
             const result = await this.options.checkpoints.captureAfter(checkpoint, scope, files);
             checkpointId = result?.id;
             updated = this.store.transaction(() => {
+              for (const writeId of writeIds) journal.finish(writeId, 'applied');
               const row = publicAgentTask(this.store.updateAgentTask(taskId, { status: 'merged', mergedAt: now() }));
               if (result) this.store.append(sessionId, 'tool', 'checkpoint_created', { sessionId, turnId: task.id, checkpoint: result });
               this.store.append(sessionId, 'system', 'task_merged', { sessionId, taskId, mergedFiles: files, checkpointId, task: row });
@@ -685,6 +693,10 @@ export class OrchestratorEngine {
         this.options.publish('task_merged', payload);
         return { merged: true, task: payload.task, mergedFiles, ...(checkpointId && { checkpointId }) };
       } catch (error) {
+        // 合并异常可能发生在回退过程中，保留实际磁盘状态供核对，不单独重放合并步骤。
+        this.store.transaction(() => {
+          for (const writeId of writeIds) this.store.run("UPDATE file_writes SET needs_review=1 WHERE id=? AND status='prepared'", writeId);
+        });
         await this.options.checkpoints.drop(checkpoint);
         throw error;
       }

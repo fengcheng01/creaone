@@ -1,4 +1,4 @@
-import type { StreamEvents, Input, SavedReview, SessionActivity } from "../../../src/shared/contract.ts";
+import type { StreamEvents, Input, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -428,6 +428,16 @@ class CreaOneApiClient {
   }
 
   /* -------------------- 接口 9：代码快照与撤销 -------------------- */
+  public listWriteRecovery(sessionId: string): Promise<WriteRecovery[]> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/write-recovery`);
+  }
+
+  public resolveWrite(sessionId: string, id: string, input: Input<"recoverWrite">): Promise<{ applied: boolean }> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/write-recovery/${encodeURIComponent(id)}`, {
+      method: "POST", body: JSON.stringify(input)
+    });
+  }
+
   public listSnapshots(sessionId: string): Promise<FileSnapshot[]> {
     return this.request<FileSnapshot[]>(`/sessions/${encodeURIComponent(sessionId)}/snapshots`);
   }

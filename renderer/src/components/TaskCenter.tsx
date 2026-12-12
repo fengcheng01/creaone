@@ -24,6 +24,10 @@ export function confirmLeaveStudio() {
     window.confirm("编排有尚未保存的修改。确定放弃修改并离开吗？");
 }
 
+export function useSessionActivity(sessionId: string) {
+  return useContext(ActivityContext).bySession.get(sessionId);
+}
+
 export function SessionStatus({ id, time }: { id: string; time: string }) {
   const { bySession, stale } = useContext(ActivityContext);
   const state = bySession.get(id)?.status;
@@ -36,6 +40,7 @@ export function TaskButton({ compact = false }: { compact?: boolean }) {
   const { bySession, stale, open } = useContext(ActivityContext);
   const rows = Array.from(bySession.values());
   const pending = rows.filter((row) => row.status === "pending").length;
+  const recovery = rows.reduce((sum, row) => sum + (row.recoveryCount || 0), 0);
   const running = rows.filter((row) => row.status === "running").length;
   return (
     <button className={compact ? "icon-btn task-compact" : "task-open"} onClick={open}
@@ -43,6 +48,7 @@ export function TaskButton({ compact = false }: { compact?: boolean }) {
       <ListTodo size={16} />{!compact && "任务中心"}
       <span aria-live="polite">
         {stale ? "未同步" : pending ? <b className="task-state pending">{pending} 待确认</b>
+          : recovery ? <b className="task-state pending">{recovery} 待核对</b>
           : running ? <b className="task-state running">{running} 运行中</b> : null}
       </span>
     </button>
@@ -51,7 +57,7 @@ export function TaskButton({ compact = false }: { compact?: boolean }) {
 
 export function TaskCenter({ children }: { children: React.ReactNode }) {
   const { runtimeStatus, runtimeBaseUrl, sessions, activeSession, pendingApprovals, loadingSessionData,
-    selectSession, openOrchestratorStudio, setMainView, pushToast } = useWorkbench();
+    selectSession, openOrchestratorStudio, setMainView, pushToast, rightCollapsed, setRightTab, toggleRightPanel } = useWorkbench();
   const [rows, setRows] = useState<SessionActivity[]>([]);
   const [stale, setStale] = useState(false);
   const [visible, setVisible] = useState(false);
@@ -127,10 +133,13 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         card.focus({ preventScroll: true });
         card.scrollIntoView({ block: "center" });
       } else pushToast("该操作已结束或过期，请查看会话最新状态", "info");
+    } else if (target.status === "interrupted" && (target.recoveryCount || !target.workflowId)) {
+      setRightTab("diff");
+      if (rightCollapsed) toggleRightPanel();
     } else if (target.workflowId) {
       openOrchestratorStudio("runtime", null, target.workflowId);
     }
-  }, [target, loadingSessionData, activeSession?.id, openOrchestratorStudio, pushToast]);
+  }, [target, loadingSessionData, activeSession?.id, openOrchestratorStudio, pushToast, rightCollapsed, setRightTab, toggleRightPanel]);
 
   const jump = async (row: SessionActivity) => {
     if (!confirmLeaveStudio()) return;
@@ -169,6 +178,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                   <span>
                     <strong>{r.session.title}</strong>
                     <small>{r.session.workspaceName} · {r.approvalIds.length ? `${r.approvalIds.length} 项操作待确认`
+                      : r.recoveryCount ? `${r.recoveryCount} 项写入待核对`
                       : r.workflowId ? r.status === "pending" ? "确认流水线规划" : "流水线"
                       : r.activeWorkers ? `${r.activeWorkers} 个协同任务` : "对话"}</small>
                   </span>

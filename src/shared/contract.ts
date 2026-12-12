@@ -608,6 +608,10 @@ export const setModelContextWindowSchema = z.strictObject({
 });
 
 export const schemas = {
+  recoverWrite: z.strictObject({
+    decision: z.enum(['apply', 'keep']),
+    observedHash: z.string().regex(/^(?:[0-9a-f]{64})?$/u).nullable(),
+  }),
   reviewEdit: z.discriminatedUnion('op', [
     z.object({ op: z.literal('set'), checklistId: id, itemId: id, done: z.boolean() }),
     z.object({ op: z.literal('add'), checklistId: id.nullable(), ...checklistItem.pick({ text: true, level: true }).shape }),
@@ -1030,7 +1034,22 @@ export interface UpdateCheckResult {
   downloads?: Record<string, UpdateDownloadAsset>;
 }
 
+export interface WriteRecovery {
+  id: string;
+  turnId: string;
+  filePath: string;
+  createdAt: string;
+  source: 'file' | 'checkpoint' | 'merge';
+  state: 'applied' | 'unchanged' | 'conflict' | 'unavailable';
+  beforeHash: string;
+  afterHash: string;
+  observedHash: string | null;
+  canApply: boolean;
+  preview?: string;
+}
+
 export interface SessionActivity {
+  recoveryCount: number;
   sessionId: string;
   status: 'pending' | 'running' | 'failed' | 'interrupted' | 'completed' | 'cancelled';
   updatedAt: string;
