@@ -17,6 +17,10 @@ const schema = /* sql */ `
     summary_text TEXT, updated_at TEXT NOT NULL,
     compacted_before_seq INTEGER NOT NULL DEFAULT 0, stats_json TEXT NOT NULL DEFAULT '{}'
   );
+  CREATE TABLE IF NOT EXISTS task_usage (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL, usage_json TEXT NOT NULL, PRIMARY KEY(session_id, turn_id)
+  );
   CREATE TABLE IF NOT EXISTS session_queues (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     revision INTEGER NOT NULL, paused TEXT, item_count INTEGER NOT NULL, items_json TEXT NOT NULL

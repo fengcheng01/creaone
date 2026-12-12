@@ -31,6 +31,7 @@ import {
   MessageAttachments,
   type LightboxImageItem
 } from "./AttachmentPreview";
+import { UsageBadge } from "./UsageBadge";
 import { MessageQueueBar } from "./MessageQueueBar";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
@@ -422,6 +423,7 @@ const PendingApprovalCard: React.FC<{
     | "title"
     | "detail"
     | "commandOrPath"
+    | "budget"
     | "guardrailReason"
     | "allowSession"
     | "sessionGrantLabel"
@@ -434,15 +436,16 @@ const PendingApprovalCard: React.FC<{
     reason?: string
   ) => Promise<void>;
 }> = ({ approval, badgeText, submitting, onResolveApproval }) => {
+  const budget = approval.budget;
   const [rejectReason, setRejectReason] = useState("");
   return (
     <div className="approval-card" id={`approval-${approval.approvalId}`} tabIndex={-1}>
       <div className="approval-top">
         <span>
-          {approval.title || "操作风险审批"} ·{" "}
-          <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>{approval.toolName}</code>
+          {approval.title || "操作风险审批"}
+          {!budget && <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}> · {approval.toolName}</code>}
         </span>
-        <span className="risk-pill">{badgeText}</span>
+        <span className="risk-pill">{budget ? "预算确认" : badgeText}</span>
       </div>
 
       {approval.detail && (
@@ -459,7 +462,7 @@ const PendingApprovalCard: React.FC<{
       {approval.commandOrPath && <div className="cmd-box">{approval.commandOrPath}</div>}
 
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <input
+        {!budget && <input
           type="text"
           className="form-input"
           style={{ fontSize: 12, padding: "5px 8px" }}
@@ -467,7 +470,7 @@ const PendingApprovalCard: React.FC<{
           value={rejectReason}
           onChange={(e) => setRejectReason(e.target.value)}
           disabled={submitting}
-        />
+        />}
         <div className="approval-actions">
           <button
             type="button"
@@ -475,7 +478,7 @@ const PendingApprovalCard: React.FC<{
             disabled={submitting}
             onClick={() => void onResolveApproval(approval.approvalId, "allow_once")}
           >
-            允许本次
+            {budget ? "追加并继续" : "允许本次"}
           </button>
           {canAllowSessionForApproval(approval) && (
             <button
@@ -499,7 +502,7 @@ const PendingApprovalCard: React.FC<{
               )
             }
           >
-            拒绝
+            {budget ? "停止任务" : "拒绝"}
           </button>
         </div>
       </div>
@@ -573,6 +576,7 @@ const AssistantMessageCard: React.FC<{
           <strong>{harnessMeta.id === "creaone-native" ? "CreaOne" : harnessMeta.shortLabel}</strong>
           {entry.scene && <span>· {resolveSceneMeta(entry.scene, scenes).label}</span>}
           {entry.modelId && <span style={{ fontFamily: "var(--font-mono)" }}>· {entry.modelId}</span>}
+          {entry.turnId && <UsageBadge turnId={entry.turnId} />}
         </div>
 
         {/* 推理思考过程折叠区 */}

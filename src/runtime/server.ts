@@ -32,6 +32,7 @@ import {
 } from '../tools/project-actions.ts';
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { scanSkills } from '../tools/skill-scanner.ts';
+import { TaskBudgets } from './task-budgets.ts';
 import { MessageQueues } from './message-queue.ts';
 import { AgentLoop } from './agent-loop.ts';
 import { AttachmentStore } from './attachments.ts';
@@ -227,7 +228,15 @@ export async function startRuntime({
     }
     streams.publish(type, data, replayTurnId);
   };
-  const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments);
+  const budgets: TaskBudgets = new TaskBudgets({
+    store, gate, publish: streams.publish,
+    stop({ sessionId, turnId }) {
+      if (pipeline.isTurnActive(sessionId, turnId)) void pipeline.abortSessionRuns(sessionId);
+      else if (agent.activeTurnId(sessionId) === turnId) void agent.abort(sessionId);
+      else void orchestrator.abortSessionTasks(sessionId, turnId);
+    },
+  });
+  const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, budgets);
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
     ...config, envKeys: Object.keys(envCipher).sort(),
@@ -242,7 +251,7 @@ export async function startRuntime({
   // 跨引擎统一的会话标题自动总结服务（内置引擎 / 外部引擎 / 编排流水线共用，关闭前统一等待）。
   const titles = new SessionTitleService({ store, models, publish: publishTurn, signal: shutdown.signal });
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
-    store, registry, checkpoints, gate, publish: streams.publish, home, island,
+    store, registry, checkpoints, gate, budgets, publish: streams.publish, home, island,
     ...(Number(process.env.CREAONE_WORKER_TIMEOUT_MS) > 0 ? { workerTimeoutMs: Number(process.env.CREAONE_WORKER_TIMEOUT_MS) } : {}),
     ...(Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) > 0 ? { workerIdleTimeoutMs: Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) } : {}),
     isMasterActive: context => agent.isMasterActive(context) ||
@@ -586,6 +595,10 @@ export async function startRuntime({
           // 浏览器 EventSource 不能自定义请求头，重连时通过 after 查询参数带上最后收到的事件 ID，只补发其后的帧。
           const last = req.headers['last-event-id'] ?? url.searchParams.get('after');
           return streams.connect(id, res, typeof last === 'string' ? last : undefined, agent.activeTurnId(id) ?? pipeline.activeTurnId(id));
+        }
+        if (method === 'GET' && action === 'usage') {
+          store.session(id);
+          return send(res, budgets.list(id));
         }
         if (action === 'queue') {
           if (method === 'GET') {

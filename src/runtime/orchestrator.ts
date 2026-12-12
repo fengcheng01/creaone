@@ -71,6 +71,7 @@ type Work = {
 };
 
 interface Options {
+  budgets?: import('./task-budgets.ts').TaskBudgets;
   store: Store;
   registry: HarnessRegistry;
   checkpoints: GitCheckpoints;
@@ -354,7 +355,7 @@ export class OrchestratorEngine {
       work.controller.abort(new ApiError(50001, reason));
     };
     // 等待人工审批期间挂起：空闲看门狗与总时限都不计时，审批结束后从零重新计时。
-    const awaitingApproval = () => pendingApprovals > 0 || Boolean(this.options.gate?.hasPendingTask?.(id));
+    const awaitingApproval = () => pendingApprovals > 0 || this.options.budgets?.waiting({ sessionId, turnId }) || Boolean(this.options.gate?.hasPendingTask?.(id));
     const touchActivity = () => {
       clearTimeout(idleTimer);
       idleTimer = undefined;
@@ -456,7 +457,7 @@ export class OrchestratorEngine {
         },
       };
       restartWatchdogs();
-      const adapterRun = Promise.resolve().then(() => work.adapter.run({
+      const run = () => work.adapter.run({
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
         worker: { taskId: id, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath), approvalTimeoutMs: workerApprovalTimeoutMs },
@@ -469,7 +470,10 @@ export class OrchestratorEngine {
               '执行终端命令时仅运行单条简单命令（如 npm test 或 git status），禁止在同一条命令中使用 ;、&&、|| 拼接多条命令。'),
           work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId),
         ].filter(Boolean).join('\n\n'),
-      }, callbacks));
+      }, callbacks);
+      const adapterRun = Promise.resolve().then(() => this.options.budgets
+        ? this.options.budgets.track({ sessionId, turnId }, signal, workerHarness !== NATIVE_HARNESS, run, id)
+        : run());
       adapterRun.catch(() => {});
       try {
         await new Promise<void>((resolve, reject) => {

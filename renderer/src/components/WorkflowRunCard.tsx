@@ -11,6 +11,7 @@ import type {
   HarnessInfo,
   WorkflowRun
 } from "../types/contract";
+import { UsageBadge } from "./UsageBadge";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
 import {
@@ -121,6 +122,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
           <div className="workflow-head-left">
             <span className="workflow-title">⚡ 多 Agent 闭环编排</span>
             <span className="source-tag">{modeLabel}</span>
+            <UsageBadge turnId={run.turnId} />
             {run.maxRounds > 0 && (
               <span className="source-tag">
                 审测 {run.round}/{run.maxRounds} 轮

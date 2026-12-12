@@ -131,10 +131,14 @@ export const sceneCreateSchema = sceneFields.extend({ id: scene.optional() });
 export const sceneUpdateSchema = sceneFields.partial();
 export const permissionModeSchema = z.enum(['standard', 'workspace', 'full']);
 export const defaultPermissionModeSchema = z.enum(['standard', 'workspace']);
-const agentConfigFields = { maxModelSteps: z.number().int().min(8).max(100), defaultPermissionMode: defaultPermissionModeSchema };
+const agentConfigFields = {
+  taskTokenLimit: z.number().int().min(0).max(1_000_000_000).optional(),
+  taskTimeLimitMinutes: z.number().int().min(0).max(10_080).optional(),
+  maxModelSteps: z.number().int().min(8).max(100), defaultPermissionMode: defaultPermissionModeSchema,
+};
 export const agentConfigSchema = z.strictObject({ ...agentConfigFields, defaultPermissionMode: defaultPermissionModeSchema.default('standard') });
 export const agentConfigPatchSchema = z.strictObject(agentConfigFields).partial()
-  .refine(config => config.maxModelSteps !== undefined || config.defaultPermissionMode !== undefined, '至少提供一项配置');
+  .refine(config => Object.values(config).some(value => value !== undefined), '至少提供一项配置');
 export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = { maxModelSteps: 40, defaultPermissionMode: 'standard' };
 export const emptyBodySchema = z.object({}).strict();
 export const projectActionIdSchema = z.enum(['compile', 'test_class']);
@@ -927,6 +931,24 @@ export interface Memory {
 }
 
 type Turn = { sessionId: string; turnId: string };
+export type UsageSource = 'main' | 'subagent' | 'worker' | 'compaction' | 'external';
+export interface UsageTotals {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  partialCalls: number;
+}
+export interface TaskUsage extends Turn, UsageTotals {
+  sources: Partial<Record<UsageSource, UsageTotals>>;
+  elapsedMs: number;
+  running: boolean;
+  waiting: boolean;
+  tokenLimit: number;
+  timeLimitMs: number;
+  tokenIncrement: number;
+  timeIncrementMs: number;
+  revision: number;
+}
 export type SseTurnMetricsPayload = Turn & { stats: SessionStats };
 type SessionCompactedPayload = { sessionId: string; summaryText: string; compactedBeforeSeq: number; stats: SessionStats; auto?: boolean };
 export type CompactSessionResult = SessionCompactedPayload & { compactedCount: number };
@@ -1075,6 +1097,7 @@ export interface SessionActivity {
 }
 
 export interface PendingApprovalRecord extends Turn {
+  budget?: true;
   approvalId: string; callId: string; toolName: string; riskLevel: 'L2' | 'L3';
   title: string; detail: string; commandOrPath: string;
   guardrailReason?: string; allowSession: boolean; sessionGrantLabel?: string;
@@ -1102,6 +1125,7 @@ export interface StreamEvents {
   approval_resolved: Turn & ResolveApprovalResult;
   snapshot_created: Turn & { snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
   session_title_updated: { sessionId: string; title: string };
+  task_usage: TaskUsage;
   turn_metrics: SseTurnMetricsPayload;
   session_compacted: SessionCompactedPayload;
   artifact_preview: ArtifactPreviewPayload;

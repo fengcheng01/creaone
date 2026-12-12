@@ -1,0 +1,40 @@
+.usage-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 450;
+  padding: 3px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+.usage-badge.over, .usage-dialog .usage-note { color: var(--amber); }
+.usage-badge:hover, .usage-badge:focus-visible { background: var(--accent-soft); color: var(--accent); }
+.usage-dialog {
+  margin: auto;
+  width: min(428px, 92vw);
+  color: var(--text-primary);
+  font: 13px/1.55 var(--font-sans);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  border-radius: 16px;
+  box-shadow: var(--shadow-lg);
+  white-space: normal;
+  text-align: left;
+}
+.usage-dialog::backdrop { background: rgb(15 20 35 / 30%); }
+.usage-dialog > div { padding: 20px; }
+.usage-dialog header { display: flex; align-items: center; justify-content: space-between; }
+.usage-dialog h2 { font-size: 16px; }
+.usage-metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0; }
+.usage-metrics > div { padding: 10px 14px; background: var(--bg-muted); border-radius: 10px; }
+.usage-metrics, .usage-dialog p, .usage-dialog th { font-size: 12px; color: var(--text-secondary); }
+.usage-metrics strong { display: block; font-size: 20px; color: var(--text-primary); }
+.usage-dialog table { width: 100%; border-collapse: collapse; }
+.usage-dialog :is(td, th) { text-align: right; padding: 7px 2px; border-bottom: 1px solid var(--border-hairline); }
+.usage-dialog :is(td, th):first-child { text-align: left; }
+.usage-dialog p { margin-top: 12px; }
+.budget-inputs { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; }
+.budget-inputs label { flex: 1 1 125px; font-size: 12px; color: var(--text-secondary); }
+.budget-inputs input { display: block; margin-top: 5px; width: 100%; }

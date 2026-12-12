@@ -31,6 +31,7 @@ export const ScenesConfigTab: React.FC = () => {
 
   // 1. Agent 步数配置状态
   const [maxStepsInput, setMaxStepsInput] = useState<number>(agentConfig.maxModelSteps);
+  const [savingBudget, setSavingBudget] = useState(false);
   const [savingSteps, setSavingSteps] = useState(false);
 
   // 2. 新增自定义场景表单状态
@@ -140,6 +141,36 @@ export const ScenesConfigTab: React.FC = () => {
 
   return (
     <>
+      <form className="ext-card" key={`${agentConfig.taskTokenLimit}-${agentConfig.taskTimeLimitMinutes}`}
+        onSubmit={async e => {
+          e.preventDefault();
+          const data = new FormData(e.currentTarget);
+          setSavingBudget(true);
+          try {
+            await saveAgentConfig({
+              taskTokenLimit: Number(data.get("tokens")),
+              taskTimeLimitMinutes: Number(data.get("minutes"))
+            });
+          } finally {
+            setSavingBudget(false);
+          }
+        }}>
+        <div>
+          <strong>单个任务的执行预算</strong>
+          <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
+            每轮对话或每条流水线独立计算，包含子任务和返工。0 表示不限，新任务生效。
+            达到额度后在下次调用前询问，已发出的请求可能超额。外部引擎仅统计耗时，无法限制其内部调用。
+          </p>
+        </div>
+        <div className="budget-inputs">
+          <label>Token 上限<input name="tokens" className="form-input" type="number" required min={0} max={1000000000}
+            defaultValue={agentConfig.taskTokenLimit ?? 0} /></label>
+          <label>耗时上限（分钟）<input name="minutes" className="form-input" type="number" required min={0} max={10080}
+            defaultValue={agentConfig.taskTimeLimitMinutes ?? 0} /></label>
+          <button type="submit" className="btn btn-accent" disabled={savingBudget}>{savingBudget ? "保存中…" : "保存预算"}</button>
+        </div>
+      </form>
+
       {/* 1. Agent 单轮工具步数上限设置 */}
       <form className="ext-card" onSubmit={handleSaveSteps}>
         <div className="ext-top">

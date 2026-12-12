@@ -830,6 +830,7 @@ export function projectEventsToChatEntries(
           title: typeof p.title === "string" ? p.title : "操作风险确认",
           detail: typeof p.detail === "string" ? p.detail : "",
           commandOrPath: typeof p.commandOrPath === "string" ? p.commandOrPath : "",
+          ...(p.budget === true ? { budget: true as const } : {}),
           guardrailReason: typeof p.guardrailReason === "string" ? p.guardrailReason : undefined,
           allowSession: typeof p.allowSession === "boolean" ? p.allowSession : undefined,
           sessionGrantLabel: typeof p.sessionGrantLabel === "string" ? p.sessionGrantLabel : undefined,

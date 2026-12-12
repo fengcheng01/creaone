@@ -378,7 +378,9 @@ export class SessionRouter {
           request.mcpServers = enableMcp();
         }
       }
-      await adapter.run(request, callbacks);
+      const run = () => adapter.run(request, callbacks);
+      const budgets = this.native.loop.budgets;
+      await (budgets ? budgets.track(scope, signal, true, run) : run());
       promptCompleted = true;
     } catch (error) {
       if (!signal.aborted) failure = this.errorPayload(error);

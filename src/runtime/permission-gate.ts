@@ -37,7 +37,7 @@ interface Request {
   toolName: string;
   riskLevel: Risk;
   commandOrPath: string;
-  kind?: 'mcp';
+  kind?: 'mcp' | 'budget';
   mcpServerId?: string;
   permissionMode?: PermissionMode;
   outsideWorkspace?: boolean;
@@ -56,6 +56,9 @@ function grantScopeOf(request: Request) {
 }
 
 function approvalCopy(request: Request, allowSession: boolean) {
+  if (request.kind === 'budget') {
+    return { title: '任务已达到预算，是否继续？', detail: '追加额度仅对本任务生效，其他任务的预算保持不变。' };
+  }
   if (request.grantDirectory) {
     return {
       title: '允许读取工作区外路径？',
@@ -158,6 +161,7 @@ export class PermissionGate {
       const record: PendingApprovalRecord = {
         sessionId, turnId, approvalId, callId: request.taskId ? workerToolCallId(request.taskId, callId) : callId,
         toolName, riskLevel, commandOrPath, guardrailReason, allowSession,
+        ...(request.kind === 'budget' ? { budget: true as const } : {}),
         title, detail, sessionGrantLabel: allowSession ? sessionGrantLabel : undefined,
       };
       const complete = (decision: Decision, { reason, error, recordGrant = true }: ApprovalCompletion = {}) => {

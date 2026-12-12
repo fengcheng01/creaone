@@ -269,6 +269,7 @@ export interface SubagentTraceItem {
 
 /** 单个风险审批交互卡片状态 */
 export interface ApprovalCardItem {
+  budget?: true;
   approvalId: string;
   callId: string;
   toolName: string;

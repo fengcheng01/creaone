@@ -1,3 +1,4 @@
+import { UsageContext, useUsageFeed } from "./usage";
 import type { Input, MessageQueue, SavedReview } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
@@ -788,6 +789,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }, 3200);
   }, []);
 
+  const { usage, updateUsage, loadUsage } = useUsageFeed(activeSessionIdRef, pushToast);
   const [queue, setQueue] = useState<MessageQueue | null>(null);
   const applyQueue = useCallback((next: MessageQueue) => {
     if (next.sessionId !== activeSessionIdRef.current) return;
@@ -1103,7 +1105,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
     if (agentCfg) {
       const normalizedConfig: AgentRuntimeConfig = {
-        maxModelSteps: agentCfg.maxModelSteps,
+        ...agentCfg,
         defaultPermissionMode: normalizeDefaultPermissionMode(agentCfg.defaultPermissionMode)
       };
       agentConfigRef.current = normalizedConfig;
@@ -1357,7 +1359,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     streamBatchRef.current = streamBatch;
 
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
-      onOpen: () => void refreshQueue(sid),
+      onOpen: () => {
+        void refreshQueue(sid);
+        void loadUsage(sid);
+      },
+      onTaskUsage: (row) => updateUsage(sid, [row]),
       onQueueChanged: () => void refreshQueue(sid),
       beforeEvent: () => streamBatch.flush(),
       onHeartbeat: (p) => {
@@ -1676,6 +1682,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   title: p.title,
                   detail: p.detail,
                   commandOrPath: p.commandOrPath,
+                  budget: p.budget,
                   guardrailReason: p.guardrailReason,
                   allowSession: p.allowSession,
                   sessionGrantLabel: p.sessionGrantLabel,
@@ -2097,7 +2104,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       if (streamBatchRef.current === streamBatch) streamBatchRef.current = null;
     };
-  }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, pushToast, bumpLocalStreamRate, mergeSessionsStats]);
+  }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, loadUsage, updateUsage, pushToast, bumpLocalStreamRate, mergeSessionsStats]);
 
   /** 应用启动并连接 Runtime 后按配置异步静默检查一次更新（失败静默不弹窗） */
   useEffect(() => {
@@ -2608,7 +2615,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const saved = await apiClient.saveAgentConfig(input);
         const normalized: AgentRuntimeConfig = {
-          maxModelSteps: saved.maxModelSteps,
+          ...saved,
           defaultPermissionMode: normalizeDefaultPermissionMode(saved.defaultPermissionMode)
         };
         agentConfigRef.current = normalized;
@@ -2616,7 +2623,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (!activeSessionIdRef.current && input.defaultPermissionMode !== undefined) {
           setActivePermissionMode(normalized.defaultPermissionMode);
         }
-        if (input.defaultPermissionMode !== undefined && input.maxModelSteps === undefined) {
+        if (input.taskTokenLimit !== undefined || input.taskTimeLimitMinutes !== undefined) {
+          pushToast("已保存预算，新任务开始时生效");
+        } else if (input.defaultPermissionMode !== undefined && input.maxModelSteps === undefined) {
           const meta = resolvePermissionModeMeta(normalized.defaultPermissionMode);
           pushToast(`已将新会话默认权限模式设为「${meta.shortLabel}」`);
         } else {
@@ -5251,7 +5260,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     pushToast
   };
 
-  return <WorkbenchContext.Provider value={value}>{children}</WorkbenchContext.Provider>;
+  return (
+    <WorkbenchContext.Provider value={value}>
+      <UsageContext.Provider value={usage}>{children}</UsageContext.Provider>
+    </WorkbenchContext.Provider>
+  );
 };
 
 /** 获取工作台状态 Hook */

@@ -7,6 +7,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { UsageBadge } from "../UsageBadge";
 import { PanelLeft, PanelRight } from "lucide-react";
 import type {
   WorkflowGraphEdge,
@@ -676,6 +677,7 @@ export const OrchestratorStudio: React.FC = () => {
 
         {/* 右侧上下文操作按钮组 */}
         <div className="studio-topbar-actions">
+          {studioMode === "runtime" && observedRun && <UsageBadge turnId={observedRun.turnId} />}
           {studioMode === "design" ? (
             <>
               <button
@@ -1145,19 +1147,20 @@ export const OrchestratorStudio: React.FC = () => {
             <div className="studio-runtime-approvals-bar" role="region" aria-label="流水线待处理风险审批">
               <div className="studio-runtime-approvals-head">
                 <span>
-                  🛡️ 待处理工具风险审批（{studioPendingApprovals.length} 项）· 批准后受阻节点将继续执行
+                  🛡️ 等待确认（{studioPendingApprovals.length} 项）· 批准后受阻节点将继续执行
                 </span>
               </div>
               <div className="studio-runtime-approvals-list">
                 {studioPendingApprovals.map((appr) => {
+                  const budget = appr.budget;
                   const busy = Boolean(resolvingApprovalIds[appr.approvalId]);
                   return (
                     <div key={appr.approvalId} className="studio-runtime-approval-item">
                       <div className="studio-runtime-approval-main">
                         <div className="studio-runtime-approval-title">
-                          <span className="risk-pill">{appr.riskLevel}</span>
+                          <span className="risk-pill">{budget ? "预算" : appr.riskLevel}</span>
                           <strong>{appr.title || "操作风险审批"}</strong>
-                          <code>{appr.toolName}</code>
+                          {!budget && <code>{appr.toolName}</code>}
                         </div>
                         {appr.detail && (
                           <div className="studio-runtime-approval-detail">{appr.detail}</div>
@@ -1180,7 +1183,7 @@ export const OrchestratorStudio: React.FC = () => {
                           disabled={busy}
                           onClick={() => void resolveApproval(appr.approvalId, "allow_once")}
                         >
-                          允许本次
+                          {budget ? "追加并继续" : "允许本次"}
                         </button>
                         {canAllowSessionForApproval(appr) && (
                           <button
@@ -1198,7 +1201,7 @@ export const OrchestratorStudio: React.FC = () => {
                           disabled={busy}
                           onClick={() => void resolveApproval(appr.approvalId, "reject")}
                         >
-                          拒绝
+                          {budget ? "停止任务" : "拒绝"}
                         </button>
                       </div>
                     </div>

@@ -1,4 +1,4 @@
-import type { StreamEvents, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
+import type { StreamEvents, TaskUsage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -398,6 +398,10 @@ class CreaOneApiClient {
       method: "POST",
       body: JSON.stringify(input)
     });
+  }
+
+  public taskUsage(sessionId: string) {
+    return this.request<TaskUsage[]>(`/sessions/${encodeURIComponent(sessionId)}/usage`);
   }
 
   public getQueue(sessionId: string) {
@@ -1073,6 +1077,7 @@ class CreaOneApiClient {
       onTurnCompleted?: (p: SseTurnCompletedPayload) => void;
       onTurnError?: (p: SseTurnErrorPayload) => void;
       onHeartbeat?: (p: SseHeartbeatPayload) => void;
+      onTaskUsage?: (p: TaskUsage) => void;
       onTurnMetrics?: (p: SseTurnMetricsPayload) => void;
       onSessionCompacted?: (p: SseSessionCompactedPayload) => void;
       onArtifactPreview?: (p: SseArtifactPreviewPayload) => void;
@@ -1160,6 +1165,7 @@ class CreaOneApiClient {
         handlers.beforeEvent?.("heartbeat");
         handlers.onHeartbeat?.(payload);
       });
+      bind("task_usage", handlers.onTaskUsage);
       bind("turn_metrics", handlers.onTurnMetrics);
       bind("session_compacted", handlers.onSessionCompacted);
       bind("artifact_preview", handlers.onArtifactPreview);
