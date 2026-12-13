@@ -13,8 +13,7 @@ function mark(bits: Uint8Array, bit: number) {
   bits[bit >>> 3] |= 1 << (bit & 7);
 }
 
-function signature(content: string) {
-  const bits = new Uint8Array(bytes);
+function markText(bits: Uint8Array, content: string) {
   let a = 0, b = 0;
   for (let i = 0; i < content.length; i++) {
     const c = content.charCodeAt(i);
@@ -24,7 +23,6 @@ function signature(content: string) {
     a = b;
     b = c;
   }
-  return bits;
 }
 
 function probe(term: string) {
@@ -80,31 +78,61 @@ function verifiedIds(store: Store, needle: string) {
 // 只保留最近 8 段。超出索引范围的长日志单独复制切片，最后一批完成即释放。
 const segmentSize = 64 * 1024;
 const segmentLimit = 4;
-const recent = new WeakMap<Store, { text: string; id?: string }[]>();
+type Segment = { text: string; id?: string; bits?: Uint8Array };
+const recent = new WeakMap<Store, Segment[]>();
 
-function segmentIds(store: Store, content: string) {
+function indexContent(store: Store, content: string, existing: Uint8Array | null, check?: () => void) {
   const segments = recent.get(store) ?? [];
   recent.set(store, segments);
-  const ids: string[] = [];
-  for (let i = 0; i < content.length && ids.length < segmentLimit; i += segmentSize) {
+  const parts: Segment[] = [];
+  for (let i = 0; i < content.length && parts.length < segmentLimit; i += segmentSize) {
     const text = content.slice(i, i + segmentSize);
     const pos = segments.findIndex(item => item.text === text);
-    const item = pos >= 0 ? segments.splice(pos, 1)[0] : {
+    const item: Segment = pos >= 0 ? segments.splice(pos, 1)[0] : {
       text: content.length <= segmentLimit * segmentSize ? text : Buffer.from(text, 'utf16le').toString('utf16le'),
     };
     segments.unshift(item);
     if (segments.length > 8) segments.pop();
     // 没有对照片段时不存占位标识，独有日志继续在 SQLite 内直接确认。
     if (pos >= 0) item.id ??= randomBytes(12).toString('base64url');
-    ids.push(item.id ?? '');
+    parts.push(item);
   }
-  return ids.some(Boolean) ? ids.join(',') : '';
+  const shared = parts.some(part => part.id);
+  const ids = shared ? parts.map(part => part.id ?? '').join(',') : '';
+  if (existing?.length === bytes) return { bits: existing, segments: ids };
+
+  const bits = new Uint8Array(bytes);
+  let offset = 0;
+  if (shared) {
+    // 仅重复片段需要单独保存位图。重新计算跨边界的二元和三元窗口。
+    const words = new Uint32Array(bits.buffer);
+    for (const part of parts) {
+      if (!part.id) markText(bits, part.text);
+      else {
+        if (!part.bits) {
+          part.bits = new Uint8Array(bytes);
+          markText(part.bits, part.text);
+        }
+        const cached = new Uint32Array(part.bits.buffer);
+        for (let j = 0; j < words.length; j++) words[j] |= cached[j];
+      }
+      if (offset) markText(bits, content.slice(offset - 2, offset + 2));
+      offset += part.text.length;
+    }
+  }
+  // 独有日志直接扫描原字符串。超长正文每批保留两个码元的重叠区。
+  for (; offset < content.length; offset += segmentSize * segmentLimit) {
+    check?.();
+    markText(bits, content.slice(Math.max(0, offset - 2), offset + segmentSize * segmentLimit));
+  }
+  return { bits, segments: ids };
 }
 
 // 只在后台小批量构建。读取、计算期间不持有写锁，若事件已被删除，UPDATE 不会重建它。
-export function indexLogs(store: Store) {
+export function indexLogs(store: Store, check?: () => void, yieldIndex?: () => boolean) {
+  const limit = yieldIndex ? 32 : 16;
   const pending = store.all<{ event_id: string; signature: Uint8Array | null }>(
-    'SELECT event_id,signature FROM log_search WHERE raw_start IS NULL OR segments IS NULL OR sample IS NULL LIMIT 17');
+    'SELECT event_id,signature FROM log_search WHERE raw_start IS NULL OR segments IS NULL OR sample IS NULL LIMIT ?', limit + 1);
   if (!pending.length) { recent.delete(store); return false; }
   // 仅在原始事件中能逐字节找到检索正文时记录范围。转义或格式不同的旧记录仍走原查询。
   const read = store.db.prepare(`SELECT body, instr(CAST(payload_json AS BLOB), CAST(body AS BLOB)) AS pos
@@ -112,14 +140,16 @@ export function indexLogs(store: Store) {
   const start = performance.now();
   const batch: { id: string; bits: Uint8Array; sample: string; segments: string; pos: number; size: number }[] = [];
   for (const { event_id, signature: existing } of pending) {
+    check?.();
     const row = read.get(event_id);
     const raw = String(row?.body ?? '');
     const content = raw.toLowerCase();
-    batch.push({ id: event_id, bits: existing?.length === bytes ? existing : signature(content), sample: logSample(content),
-      segments: segmentIds(store, content), pos: Number(row?.pos ?? 0), size: Buffer.byteLength(raw) });
-    if (batch.length === 16 || performance.now() - start >= 12) break;
+    batch.push({ id: event_id, ...indexContent(store, content, existing, check), sample: logSample(content),
+      pos: Number(row?.pos ?? 0), size: Buffer.byteLength(raw) });
+    if (yieldIndex?.() || batch.length === limit || performance.now() - start >= 12) break;
   }
   if (batch.length === pending.length) recent.delete(store);
+  check?.();
   const update = store.db.prepare('UPDATE log_search SET signature=?,sample=?,segments=?,raw_start=?,raw_bytes=? WHERE event_id=? AND (raw_start IS NULL OR segments IS NULL OR sample IS NULL)');
   store.transaction(() => {
     for (const item of batch) update.run(item.bits, item.sample, item.segments, item.pos, item.size, item.id);

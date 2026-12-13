@@ -32,17 +32,21 @@ function seed() {
 void app.whenReady().then(async () => {
   const { id, bytes } = seed();
   const jobs = new DatabaseJobs(home);
-  const page = (n, query = '') => jobs.run({ type: 'page', sessionId: id, id: 'artifact',
-    kind: table ? 'table' : 'output', query: 'page=' + n + query });
+  const page = (n, query = '', preview) => jobs.run({ type: 'page', sessionId: id, id: 'artifact',
+    kind: table ? 'table' : 'output', query: 'page=' + n + query }, undefined, preview);
   const before = process.memoryUsage.rss();
   let peak = before;
   const sample = () => { peak = Math.max(peak, process.memoryUsage.rss()); };
   const timer = setInterval(sample, 5);
   const start = performance.now();
   try {
-    const first = await page(0);
+    const frames = [];
+    const first = await page(0, '', value => frames.push({ value, ms: Math.round(performance.now() - start) }));
     sample();
-    const firstMs = Math.round(performance.now() - start);
+    const completeMs = Math.round(performance.now() - start);
+    assert.equal(frames.length, 1);
+    const firstMs = frames[0].ms;
+    assert.deepEqual(frames[0].value, table ? { rows: first.rows } : { text: first.text });
     const last = await page(first.pages - 1);
     assert.ok(first.pages > 1);
     if (table) {
@@ -53,7 +57,7 @@ void app.whenReady().then(async () => {
       assert.ok(first.text.includes('构建通过') && last.text.endsWith('"done": "END"\n}'));
     }
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
-      table, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), firstMs, pages: first.pages,
+      table, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), firstMs, completeMs, pages: first.pages,
     }));
     if (table) {
       const filtered = await page(0, '&q=row-99&column=score&dir=desc');

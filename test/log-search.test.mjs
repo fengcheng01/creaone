@@ -226,3 +226,65 @@ test('旧片段索引后台补正文范围，转义文本回退，并排除元�
     assert.equal(upgraded.sessions('personal', '内容')[0].id, id);
   } finally { upgraded.close(); }
 });
+
+test('复用片段位图时重新计算跨段窗口，超出复用范围的正文仍可搜索', t => {
+  const { db, id } = fixture(t);
+  const size = 65536;
+  const tail = ('cde' + 'x'.repeat(size - 5) + '盛放').repeat(3);
+  const add = (owner, marker) => db.append(owner, 'tool', 'tool_result', {
+    content: marker.padEnd(size - 2, 'a') + marker + tail + '结束🧭' + 'y'.repeat(4000),
+  });
+  add(id, 'AB');
+  const other = db.createSession({ workspaceId: 'personal' }).id;
+  add(other, 'XY');
+  while (indexLogs(db)) { /* 完成 */ }
+  assert.deepEqual(db.sessions(undefined, 'ABcde').map(s => s.id), [id]);
+  assert.deepEqual(db.sessions(undefined, 'XYcde').map(s => s.id), [other]);
+  for (const q of ['盛放cde', '盛放结束', '结束🧭']) assert.equal(db.sessions(undefined, q).length, 2);
+});
+
+test('索引独立于前台线程，收到交互请求后提前结束批次，整理等待所有在途任务', async t => {
+  const { db, id, append, home } = fixture(t);
+  for (let i = 0; i < 45; i++) append('回填' + i);
+  const jobs = new DatabaseJobs(home);
+  const post = t.mock.method(Worker.prototype, 'postMessage');
+  try {
+    const background = jobs.run({ type: 'index' });
+    const search = jobs.run({ type: 'search', query: '回填44' });
+    const compact = jobs.run({ type: 'compact' });
+    const calls = post.mock.calls.filter(call => call.arguments[0]?.job);
+    assert.deepEqual(calls.map(call => call.arguments[0].job.type), ['index', 'search']);
+    assert.notEqual(calls[0].this, calls[1].this);
+    assert.equal(Atomics.load(calls[0].arguments[0].flag, 1), 1);
+    assert.equal(await background, true);
+    assert.equal((await search)[0].id, id);
+    await compact;
+    const total = () => db.get('SELECT count(*) n FROM log_search WHERE signature IS NOT NULL').n;
+    assert.equal(total(), 1);
+    while (await jobs.run({ type: 'index' })) { /* 完成 */ }
+    assert.equal(total(), 45);
+  } finally { await jobs.close(); }
+});
+
+test('首屏不释放预览线程，可取消剩余分块，重试生成完整缓存', async t => {
+  const { db, id, home } = fixture(t);
+  const owner = db.append(id, 'tool', 'tool_result', { output: '输出🌱\n'.repeat(900000) });
+  const jobs = new DatabaseJobs(home);
+  const request = { type: 'page', sessionId: id, kind: 'output', id: owner, query: 'page=0' };
+  const abort = new AbortController();
+  let first;
+  try {
+    const pending = jobs.run(request, abort.signal, preview => {
+      first = preview;
+      assert.ok(jobs.foregroundBusy);
+      abort.abort();
+    });
+    await assert.rejects(pending, { code: 40901 });
+    assert.ok(first.text.startsWith('输出🌱'));
+    assert.equal(db.get('SELECT count(*) n FROM artifact_blocks').n, 0);
+    const complete = await jobs.run(request);
+    assert.equal(complete.text, first.text);
+    assert.ok(complete.pages > 1);
+    assert.deepEqual(await jobs.run(request, undefined, () => assert.fail('缓存命中不重复发送首屏')), complete);
+  } finally { await jobs.close(); }
+});

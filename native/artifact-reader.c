@@ -1,5 +1,7 @@
 // Read only the two immutable artifact columns. SQLite owns the connection,
 // snapshot and page cache. No second SQLite library or filesystem handle.
+// Access the host API directly, without the sqlite3_* macro aliases.
+#define SQLITE_CORE
 #include <sqlite3ext.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -67,10 +69,29 @@ static void find_text(sqlite3_context *ctx, int argc, sqlite3_value **args) {
     return;
   }
   const unsigned char *base = body + (start - 1);
-  const unsigned char *hit = memmem(base, length, term, api->value_bytes(args[3]));
+  int width = api->value_bytes(args[3]);
+  const unsigned char *hit = NULL;
+#ifdef _WIN32
+  // The Windows CRT has no memmem. Work with byte lengths, including embedded NULs.
+  if (width > 0 && width <= length) {
+    const unsigned char *last = base + (length - width);
+    const unsigned char *p = base;
+    while (p <= last) {
+      p = memchr(p, *(const unsigned char *)term, (size_t)(last - p) + 1);
+      if (!p) break;
+      if (memcmp(p, term, width) == 0) { hit = p; break; }
+      p++;
+    }
+  }
+#else
+  hit = memmem(base, length, term, width);
+#endif
   api->result_int64(ctx, hit ? (hit - base) + 1 : 0);
 }
 
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
 int sqlite3_extension_init(sqlite3 *db, char **error, const sqlite3_api_routines *host) {
   const sqlite3_api_routines *api = host;
   atomic_store(&host_api, host);

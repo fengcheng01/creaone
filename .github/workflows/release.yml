@@ -42,6 +42,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run build:main
       - run: npm test
+      - run: npm run verify:reader
       - run: npm run verify:smoke
       - run: npm --prefix renderer run typecheck
       - run: node --test renderer/test/*.test.mjs

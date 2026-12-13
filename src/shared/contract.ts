@@ -738,6 +738,9 @@ export type Input<K extends keyof typeof schemas> = z.infer<(typeof schemas)[K]>
 export type Risk = z.infer<typeof risk>;
 export type Role = 'user' | 'assistant' | 'tool' | 'system';
 
+/** 可选的首屏，仅供展示。页数、索引和图表以最终响应为准。 */
+export type ArtifactPreview = { text: string; rows?: never } | { rows: TablePreviewPayload['rows']; text?: never };
+
 export interface ApiResponse<T> {
   code: number;
   message: string;

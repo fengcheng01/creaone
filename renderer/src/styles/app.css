@@ -8619,6 +8619,7 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 }
 
 .artifact-pages {
+  min-height: 30px;
   display: flex;
   justify-content: center;
   align-items: center;

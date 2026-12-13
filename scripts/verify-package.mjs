@@ -19,6 +19,7 @@ const pdfEntry = paths.find(path => /^\/node_modules\/unpdf\/dist\/.*\.(?:mjs|cj
 assert.ok(pdfEntry, '打包缺少 unpdf 运行文件');
 const unpacked = ['assets/builtin/plugins/.keep', pdfEntry.slice(1)];
 if (process.platform === 'darwin') unpacked.push('electron/dist/src/storage/artifact-reader.dylib');
+if (process.platform === 'win32') unpacked.push('electron/dist/src/storage/artifact-reader.dll');
 for (const file of unpacked) {
   const native = join(...file.split('/'));
   assert.equal(statFile(archive, native).unpacked, true, '文件应在 ASAR 外解包：' + file);

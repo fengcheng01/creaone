@@ -16,7 +16,7 @@ import {
   workflowApproveSchema, workflowContinueSchema, workflowRetryStageSchema, workflowStartSchema, zipBytesLimit,
 } from '../shared/contract.ts';
 import type {
-  ApiResponse, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig,
+  ApiResponse, ArtifactPreview, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig,
   SessionStats,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
@@ -255,28 +255,32 @@ export async function startRuntime({
   );
   const shutdown = new AbortController();
   let indexTimer: NodeJS.Timeout | undefined;
-  // 每批之间让出检索线程。没有待处理日志时不启动线程，也不轮询。
+  // 单次调度只保留一个计时器或在途批次。前台工作结束后再领取下一批。
   function scheduleIndex(delay = 800) {
     if (indexTimer || shutdown.signal.aborted) return;
     indexTimer = setTimeout(async () => {
-      indexTimer = undefined;
-      if (compacting) return scheduleIndex();
+      let next: number | undefined;
       try {
-        if (store.get('SELECT 1 FROM log_search WHERE raw_start IS NULL OR segments IS NULL OR sample IS NULL LIMIT 1') && await jobs.run({ type: 'index' })) {
-          scheduleIndex(12);
+        if (compacting || jobs.foregroundBusy) next = 50;
+        else if (store.get('SELECT 1 FROM log_search WHERE raw_start IS NULL OR segments IS NULL OR sample IS NULL LIMIT 1')) {
+          await jobs.run({ type: 'index' }, shutdown.signal);
+          next = jobs.foregroundBusy ? 50 : 2;
         }
       } catch {
-        // 索引仅加速查询。失败时继续检索原文，下一次写入或启动时再试。
+        // 下一次写入或启动时重试，期间仍能检索原文。
+      } finally {
+        indexTimer = undefined;
+        if (next !== undefined) scheduleIndex(next);
       }
     }, delay).unref();
   }
 
-  async function queryDatabase(res: ServerResponse, job: DatabaseJob) {
+  async function queryDatabase(res: ServerResponse, job: DatabaseJob, preview?: (value: ArtifactPreview) => void) {
     const controller = new AbortController();
     const cancel = () => controller.abort();
     res.once('close', cancel);
     if (res.destroyed) cancel();
-    try { return await jobs.run(job, controller.signal); }
+    try { return await jobs.run(job, controller.signal, preview); }
     finally { res.off('close', cancel); }
   }
   const deletingWorkspaces = new Set<string>();
@@ -620,9 +624,23 @@ export async function startRuntime({
       }
       if (count === 4 && id && nested && method === 'GET') {
         if (url.searchParams.has('page') && (action === 'args' || action === 'output' || action === 'table' || action === 'diff')) {
-          const result = await queryDatabase(res, { type: 'page', sessionId: id, kind: action, id: nested, query: url.searchParams.toString() });
-          store.session(id);
-          return send(res, result);
+          const preview = req.headers.accept === 'application/x-ndjson' ? (value: ArtifactPreview) => {
+            if (res.destroyed) return;
+            store.session(id);
+            res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.write(JSON.stringify({ preview: value }) + '\n');
+          } : undefined;
+          try {
+            const result = await queryDatabase(res, { type: 'page', sessionId: id, kind: action, id: nested, query: url.searchParams.toString() }, preview);
+            store.session(id);
+            if (!res.headersSent) return send(res, result);
+            res.end(JSON.stringify({ code: 0, message: 'ok', data: result }) + '\n');
+          } catch (cause) {
+            if (!res.headersSent) throw cause;
+            const { code, message } = apiError(cause);
+            if (!res.destroyed) res.end(JSON.stringify({ code, message, data: null }) + '\n');
+          }
+          return;
         }
         if (action === 'args' || action === 'output') return send(res, toolDetail(store, id, nested, action));
         if (action === 'table') return send(res, tableDetail(store, id, nested));

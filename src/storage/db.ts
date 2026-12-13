@@ -170,13 +170,15 @@ export class Store {
 
   constructor(home: string, secondary = false) {
     mkdirSync(home, { recursive: true, mode: 0o700 });
-    this.incrementalReader = secondary && process.platform === 'darwin' && import.meta.url.endsWith('.js');
+    this.incrementalReader = secondary && (process.platform === 'darwin' || process.platform === 'win32') && import.meta.url.endsWith('.js');
     this.db = new DatabaseSync(join(home, 'creaone.sqlite'), { allowExtension: this.incrementalReader });
     try {
       if (this.incrementalReader) {
         // 只在工作线程启动时加载随应用打包的只读函数，执行其他 SQL 之前立即禁用扩展加载。
-        const reader = fileURLToPath(new URL('./artifact-reader.dylib', import.meta.url));
-        this.db.loadExtension(reader.replace('/app.asar/', '/app.asar.unpacked/'));
+        const extension = process.platform === 'win32' ? 'dll' : 'dylib';
+        const reader = new URL('./artifact-reader.' + extension, import.meta.url);
+        reader.pathname = reader.pathname.replace('/app.asar/', '/app.asar.unpacked/');
+        this.db.loadExtension(fileURLToPath(reader));
         this.db.enableLoadExtension(false);
       }
       if (secondary) this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8388608');

@@ -417,7 +417,7 @@ export const RightPanel: React.FC = () => {
     Math.ceil(localRows.length / size), params.toString()
   );
   const { value: remote } = tablePage;
-  const visibleRows = remote?.rows ?? localRows.slice(tablePage.page * size, (tablePage.page + 1) * size);
+  const visibleRows = remote?.rows ?? tablePage.preview?.rows ?? localRows.slice(tablePage.page * size, (tablePage.page + 1) * size);
   const chartSource = tablePage.previous;
   const chartTable = useMemo(() => activeTable && chartSource
     ? { ...activeTable, rows: chartSource.chartRows, chart: chartSource.chart } : activeTable, [activeTable, chartSource]);
@@ -592,7 +592,7 @@ export const RightPanel: React.FC = () => {
 
   /** 导出当前表格为 .xlsx */
   const handleExportExcel = async () => {
-    if (!activeTable || exportingExcel || tablePage.status) return;
+    if (!activeTable || exportingExcel || tablePage.status || tablePage.preview) return;
     setExportingExcel(true);
     try {
       const res = await exportExcelArtifact(activeTable.eventId && remote ? {
@@ -1059,7 +1059,7 @@ export const RightPanel: React.FC = () => {
                     type="button"
                     className="btn btn-accent"
                     style={{ padding: "3px 9px", fontSize: 11 }}
-                    disabled={exportingExcel || !activeSession || !!tablePage.status}
+                    disabled={exportingExcel || !activeSession || !!tablePage.status || !!tablePage.preview}
                     onClick={() => void handleExportExcel()}
                   >
                     {exportingExcel ? "导出中…" : "导出 .xlsx"}
@@ -1105,7 +1105,7 @@ export const RightPanel: React.FC = () => {
                     </div>
                   )}
 
-                  {resolvedChart && <InlineSvgChart table={chartTable} chart={resolvedChart} />}
+                  {!tablePage.preview && resolvedChart && <InlineSvgChart table={chartTable} chart={resolvedChart} />}
 
                   <div className="table-toolbar">
                     <input
@@ -1117,7 +1117,7 @@ export const RightPanel: React.FC = () => {
                       placeholder="搜索表格单元格内容…"
                     />
                     <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
-                      {tablePage.status ? "…" : remote?.indices.length ?? localRows.length}/{activeTable.rowCount ?? activeTable.rows.length} 行
+                      {tablePage.status || tablePage.preview ? "…" : remote?.indices.length ?? localRows.length}/{activeTable.rowCount ?? activeTable.rows.length} 行
                     </span>
                   </div>
 

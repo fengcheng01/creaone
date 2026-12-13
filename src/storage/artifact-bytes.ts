@@ -4,7 +4,7 @@ import type { Store } from './db.ts';
 const windowBytes = 512 * 1024;
 const unavailable = () => new ApiError(40401, '当前会话中没有这份详情');
 
-// 一个游标对应一次顺序扫描。macOS 工作线程通过 SQLite 增量读取原始列。
+// 一个游标对应一次顺序扫描。macOS 和 Windows 工作线程通过 SQLite 增量读取原始列。
 // 通用路径使用只求值一次的标量子查询，避免每读一块都重新读取整条记录。
 function openBytes(store: Store, column: string, from: string, params: string[], threshold: number, check?: () => void) {
   const row = store.get<{ id: number; size: number }>(`SELECT rowid AS id, octet_length(${column}) size FROM ${from}`, ...params);

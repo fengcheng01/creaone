@@ -21,6 +21,7 @@ files:
   # claude 命令（未安装时可在设置里一键安装），SDK 通过 pathToClaudeCodeExecutable 指向它。
   - "!node_modules/@anthropic-ai/claude-agent-sdk-*/**"
 asarUnpack:
+  - electron/dist/src/storage/artifact-reader.dll
   - electron/dist/src/storage/artifact-reader.dylib
   - assets/builtin/**/*
   - node_modules/unpdf/**/*

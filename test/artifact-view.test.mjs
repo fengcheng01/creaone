@@ -94,3 +94,38 @@ test('紧凑历史保留早期产物与交付信息，详情仅对当前会话�
     await runtime.close();
   }
 });
+
+test('首屏流仅用于未排序和未过滤的首页，末行校验失败时发送错误并丢弃缓存', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-progressive-'));
+  const db = new Store(home);
+  t.after(() => { db.close(); rmSync(home, { recursive: true, force: true }); });
+  const { id } = db.createSession({ workspaceId: 'personal' });
+  const rows = Array.from({ length: 200 }, (_, n) => ({ n, text: '构建🌱'.repeat(500) }));
+  const append = rows => db.append(id, 'tool', 'artifact_preview', { kind: 'table', title: '结果', columns: ['n', 'text'], rows });
+  const ok = append(rows);
+  const bad = append([...rows, { n: {} }]);
+  const sorted = append(rows);
+  const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  try {
+    const get = (event, q = '') => fetch(runtime.config.baseUrl + '/sessions/' + id + '/table/' + event + '?page=0' + q, {
+      headers: { Authorization: 'Bearer ' + runtime.config.token, Accept: 'application/x-ndjson' },
+    });
+    const stream = async owner => {
+      const res = await get(owner);
+      assert.match(res.headers.get('content-type'), /ndjson/);
+      const messages = (await res.text()).trim().split('\n').map(line => JSON.parse(line));
+      assert.equal(messages.length, 2);
+      assert.deepEqual(Object.keys(messages[0].preview), ['rows']);
+      return messages;
+    };
+    const [first, last] = await stream(ok);
+    assert.deepEqual(first.preview.rows, last.data.rows);
+    assert.equal(last.data.indices.length, rows.length);
+    assert.equal(last.data.chartRows.length, 12);
+    assert.deepEqual((await (await get(ok)).json()).data, last.data);
+    assert.equal((await stream(bad))[1].code, 40001);
+    assert.equal(db.get('SELECT count(*) n FROM artifact_blocks WHERE owner_id=?', bad).n, 0);
+    const filtered = await (await get(sorted, '&column=n&dir=desc&q=199')).json();
+    assert.deepEqual(filtered.data.indices, [199]);
+  } finally { await runtime.close(); }
+});

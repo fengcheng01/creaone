@@ -13,7 +13,7 @@ const primary = new Store(home);
 let db;
 try {
   db = new Store(home, true);
-  assert.equal(db.incrementalReader, process.platform === 'darwin');
+  assert.equal(db.incrementalReader, process.platform === 'darwin' || process.platform === 'win32');
   assert.throws(() => db.db.loadExtension(join(home, 'no-extension')), /disabled|allow|authorized/i);
   const create = () => primary.createSession({ workspaceId: 'personal' }).id;
   const session = create();
@@ -41,6 +41,14 @@ try {
   const parts = Array.from({ length: first.pages }, (_, i) => page(i).text);
   assert.ok(parts.join('') === formatToolText(output));
   if (db.incrementalReader) {
+    const read = db.db.prepare('SELECT creaone_chunk(0,rowid,?,?) AS part FROM events WHERE id=?');
+    const prefix = Buffer.from(raw);
+    for (const offset of [0, n - 2, n, prefix.length - 7]) {
+      const part = read.get(offset, 64, event).part;
+      assert.deepEqual(Buffer.from(part), prefix.subarray(offset, offset + 64));
+    }
+    assert.equal(db.get("SELECT creaone_find('xyzabc',4,3,'abc') AS pos").pos, 1);
+    assert.equal(db.get("SELECT creaone_find('xyzabc',4,3,'xyz') AS pos").pos, 0);
     assert.throws(() => db.get('SELECT creaone_chunk(0,1,0,?)', n + 1), /Invalid artifact range/);
   }
 

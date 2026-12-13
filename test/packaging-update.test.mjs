@@ -150,7 +150,7 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   for (const path of ['electron/dist/**/*', 'renderer/dist/**/*', 'assets/builtin/**/*']) assert.ok(config.files.includes(path));
   // Claude Code SDK 的平台运行时约 360 MB，适配器只用本机安装的 claude 命令，安装包必须排除它。
   assert.ok(config.files.includes('!node_modules/@anthropic-ai/claude-agent-sdk-*/**'));
-  assert.deepEqual(config.asarUnpack, ['electron/dist/src/storage/artifact-reader.dylib', 'assets/builtin/**/*', 'node_modules/unpdf/**/*']);
+  assert.deepEqual(config.asarUnpack, ['electron/dist/src/storage/artifact-reader.dll', 'electron/dist/src/storage/artifact-reader.dylib', 'assets/builtin/**/*', 'node_modules/unpdf/**/*']);
   assert.match(pkg.scripts['build:main'], /build-reader\.mjs/u);
   assert.ok(pkg.devDependencies['electron-builder']);
   for (const key of ['build', 'dist:dir', 'dist:win', 'dist:mac', 'generate:icons']) assert.ok(pkg.scripts[key]);

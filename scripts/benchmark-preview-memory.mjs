@@ -38,7 +38,7 @@ function seed() {
 void app.whenReady().then(async () => {
   const { id, requests, bytes } = seed();
   const jobs = new DatabaseJobs(home);
-  const page = (item, n) => jobs.run({ type: 'page', sessionId: id, id: item.id, kind: item.kind, query: 'page=' + n + item.query });
+  const page = (item, n, preview) => jobs.run({ type: 'page', sessionId: id, id: item.id, kind: item.kind, query: 'page=' + n + item.query }, undefined, preview);
   // RSS 包括主线程和所有工作线程。只在请求期间采样，不计入构造数据的峰值。
   const before = process.memoryUsage.rss();
   let peak = before;
@@ -47,10 +47,13 @@ void app.whenReady().then(async () => {
   const start = performance.now();
   try {
     const first = await Promise.all(requests.map(async item => {
-      const result = await page(item, 0);
+      const frames = [];
+      const result = await page(item, 0, value => frames.push({ value, ms: Math.round(performance.now() - start) }));
+      assert.equal(frames.length, 1);
+      assert.equal(frames[0].value.text, result.text);
       sample();
       assert.ok(result.text.includes('构建通过') && result.pages > 1000);
-      return { pages: result.pages, ms: Math.round(performance.now() - start) };
+      return { pages: result.pages, ms: frames[0].ms, completeMs: Math.round(performance.now() - start) };
     }));
     for (const [i, item] of requests.entries()) {
       const last = await page(item, first[i].pages - 1);

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import type { ArtifactPreview } from "../../../src/shared/contract";
 import { apiClient } from "../api/client";
 import { formatToolText, toolPageOffsets } from "../../../common/tool-text";
 import { copyTextToClipboard } from "../utils/chatUi";
@@ -16,7 +17,7 @@ export function useArtifactPage<T extends { pages: number }>(
   const query = "?page=" + page + (params ? "&" + params : "");
   const [attempt, setAttempt] = useState(0);
   const key = sessionId && id ? JSON.stringify([sessionId, kind, id, query, attempt]) : null;
-  const [result, setResult] = useState<{ key: string; id: string; value?: T; error?: string } | null>(null);
+  const [result, setResult] = useState<{ key: string; id: string; value?: T; preview?: ArtifactPreview; error?: string } | null>(null);
   useEffect(() => {
     if (!key || !sessionId || !id) {
       setResult(null);
@@ -24,7 +25,10 @@ export function useArtifactPage<T extends { pages: number }>(
     }
     const controller = new AbortController();
     const { signal } = controller;
-    const load = () => apiClient.artifactDetail<T>(sessionId, kind, id, signal, query).then(
+    const showFirst = (preview: ArtifactPreview) => {
+      if (!signal.aborted) setResult({ key, id, preview });
+    };
+    const load = () => apiClient.artifactDetail<T>(sessionId, kind, id, signal, query, page === 0 ? showFirst : undefined).then(
       value => { if (!signal.aborted) setResult({ key, id, value }); },
       error => { if (!signal.aborted) setResult({ key, id, error: error instanceof Error ? error.message : "加载失败" }); }
     );
@@ -36,7 +40,7 @@ export function useArtifactPage<T extends { pages: number }>(
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [key, sessionId, kind, id, query]);
+  }, [key, sessionId, kind, id, query, page]);
   const current = result?.key === key ? result : null;
   const status = key && (!current || current.error) ? (
     <div className="detail-status" role="status">
@@ -45,7 +49,9 @@ export function useArtifactPage<T extends { pages: number }>(
     </div>
   ) : null;
   const last = Math.max(0, (id ? current?.value?.pages ?? 1 : localPages) - 1);
-  const controls = last > 0 && (
+  const controls = current?.preview ? (
+    <div className="artifact-pages" role="status">正在计算页数…</div>
+  ) : last > 0 && (
     <nav className="artifact-pages" aria-label="预览分页">
       <button type="button" disabled={!page} onClick={() => go(0)} aria-label="首页">«</button>
       <button type="button" disabled={!page} onClick={() => go(page - 1)} aria-label="上一页">‹</button>
@@ -54,7 +60,7 @@ export function useArtifactPage<T extends { pages: number }>(
       <button type="button" disabled={page === last} onClick={() => go(last)} aria-label="末页">»</button>
     </nav>
   );
-  return { page, controls, status, value: current?.value, previous: result?.id === id ? result?.value : undefined };
+  return { page, controls, status, preview: current?.preview, value: current?.value, previous: result?.id === id ? result?.value : undefined };
 }
 
 export function ToolDetail({ sessionId, field, eventId, inline }: {
@@ -62,7 +68,7 @@ export function ToolDetail({ sessionId, field, eventId, inline }: {
 }) {
   const text = useMemo(() => eventId ? "" : formatToolText(inline), [eventId, inline]);
   const offsets = useMemo(() => toolPageOffsets(text), [text]);
-  const { value, status, page, controls } = useArtifactPage<{ pages: number; text: string }>(
+  const { value, preview, status, page, controls } = useArtifactPage<{ pages: number; text: string }>(
     sessionId, field, eventId, offsets.length
   );
   const [copyLabel, setCopyLabel] = useState("复制全部");
@@ -91,7 +97,7 @@ export function ToolDetail({ sessionId, field, eventId, inline }: {
           {copyRequest ? "复制中…" : copyLabel}
         </button>
       </div>
-      <div key={page} className="trace-args">{(value?.text ?? text.slice(offsets[page], offsets[page + 1])) || "（空）"}</div>
+      <div key={page} className="trace-args">{(value?.text ?? preview?.text ?? text.slice(offsets[page], offsets[page + 1])) || "（空）"}</div>
     </div>
   );
 }
@@ -100,10 +106,11 @@ export function DiffDetail({ sessionId, item }: { sessionId?: string; item: Unif
   const id = item.snapshotId ?? item.checkpointId ?? item.taskId;
   const query = new URLSearchParams({ source: item.source, path: item.filePath }).toString();
   const inline = useMemo(() => item.diffText ? item.diffText.split(/\r?\n/) : [], [item.diffText]);
-  const { value, status, page, controls } = useArtifactPage<{ pages: number; text: string }>(
+  const { value, preview, status, page, controls } = useArtifactPage<{ pages: number; text: string }>(
     sessionId, "diff", item.diffText ? undefined : id, Math.ceil(inline.length / 160), query
   );
-  const lines = value?.text ? value.text.replace(/\r?\n$/, "").split(/\r?\n/) : inline.slice(page * 160, (page + 1) * 160);
+  const text = value?.text ?? preview?.text;
+  const lines = text ? text.replace(/\r?\n$/, "").split(/\r?\n/) : inline.slice(page * 160, (page + 1) * 160);
   return status ?? (
     <div className="diff-inline-panel">
       {controls}

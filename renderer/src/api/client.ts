@@ -1,4 +1,5 @@
-import type { DatabaseStats, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
+import { readArtifactStream } from "./artifact-stream.ts";
+import type { ArtifactPreview, DatabaseStats, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -253,12 +254,13 @@ class CreaOneApiClient {
   }
 
   /** 发起 REST 请求并校验契约响应包装 */
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async request<T>(path: string, init: RequestInit = {}, preview?: (value: ArtifactPreview) => void): Promise<T> {
     if (!this.config.baseUrl) {
       throw new ApiError(50001, "本地 Runtime 地址尚未配置", 0);
     }
 
     const headers = new Headers(init.headers);
+    if (preview) headers.set("Accept", "application/x-ndjson");
     if (this.config.token) {
       headers.set("Authorization", `Bearer ${this.config.token}`);
     }
@@ -278,10 +280,14 @@ class CreaOneApiClient {
     }
 
     let payload: ApiResponse<T> | null = null;
-    try {
-      payload = (await response.json()) as ApiResponse<T>;
-    } catch {
-      throw new ApiError(50001, `服务端返回了非 JSON 响应（HTTP ${response.status}）`, response.status);
+    if (preview && response.body && response.headers.get("Content-Type")?.startsWith("application/x-ndjson")) {
+      payload = await readArtifactStream<T>(response.body, preview);
+    } else {
+      try {
+        payload = (await response.json()) as ApiResponse<T>;
+      } catch {
+        throw new ApiError(50001, `服务端返回了非 JSON 响应（HTTP ${response.status}）`, response.status);
+      }
     }
 
     if (!response.ok || !payload || payload.code !== 0) {
@@ -383,8 +389,8 @@ class CreaOneApiClient {
     return this.request<HistoryPage & { usage: TaskUsage[] }>(`/sessions/${encodeURIComponent(sessionId)}/history${query}`);
   }
 
-  public artifactDetail<T>(sessionId: string, kind: "args" | "output" | "table" | "diff", id: string, signal: AbortSignal, query = "") {
-    return this.request<T>(`/sessions/${encodeURIComponent(sessionId)}/${kind}/${encodeURIComponent(id)}${query}`, { signal });
+  public artifactDetail<T>(sessionId: string, kind: "args" | "output" | "table" | "diff", id: string, signal: AbortSignal, query = "", preview?: (value: ArtifactPreview) => void) {
+    return this.request<T>(`/sessions/${encodeURIComponent(sessionId)}/${kind}/${encodeURIComponent(id)}${query}`, { signal }, preview);
   }
 
   public listSessionEvents(sessionId: string): Promise<SessionEventRecord[]> {

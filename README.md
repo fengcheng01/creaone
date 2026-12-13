@@ -84,7 +84,10 @@ creaone/
 
 ## 本地运行与构建
 
-开发环境需要 **Node.js `^24.14.0`**。macOS 从源码构建时还需安装 Xcode Command Line Tools，构建脚本使用 `xcrun clang` 编译 arm64 和 x86_64 通用的 SQLite 读取扩展。已打包应用自带该扩展。
+开发环境需要 **Node.js `^24.14.0`**。已打包应用自带 SQLite 读取扩展。从源码构建时还需要以下工具。
+
+- macOS 安装 Xcode Command Line Tools，构建脚本使用 `xcrun clang` 编译 arm64 和 x86_64 通用扩展。
+- Windows x64 安装 LLVM Clang、Visual Studio C++ 构建工具及 Windows SDK，确保 `clang.exe` 在 PATH 中。首次构建从 sqlite.org 获取 SQLite 3.51.2 归档，校验 SHA-256 后仅提取两个头文件。离线构建可预先将相同归档放在 `node_modules/.cache/creaone/sqlite-amalgamation-3510200.zip`。
 
 1. 安装根目录与前端依赖：
 
@@ -169,6 +172,9 @@ npm run benchmark:large
 # Electron 主进程连续写入大型工具输出和表格，记录耗时、定时器间隔及数据库大小
 npm run benchmark:writes
 
+# Electron 运行时后台回填 600 条历史日志，分别测量空闲、交互和路径各异的日志场景
+npm run benchmark:index
+
 # Electron 历史日志全文检索与两份超大产物并发首屏，核对索引持久化和预览末页
 npm run benchmark:search
 
@@ -178,7 +184,7 @@ npm run benchmark:search -- --distinct
 # 同时改变路径与命中位置
 npm run benchmark:search -- --shifted
 
-# 分别测量嵌套 JSON 与千行大表的首页耗时、内存峰值，核对末页、排序和筛选
+# 分别测量嵌套 JSON 与千行大表的首屏、完整分页耗时和内存峰值，核对末页、排序和筛选
 npm run benchmark:structured
 
 # 从表格预览接口按倒序导出千行宽表，采样内存并读回 Excel 校验

@@ -20,6 +20,7 @@
     "benchmark:preview-memory": "npm run build:main && electron scripts/benchmark-preview-memory.mjs",
     "benchmark:export": "npm run build:main && electron scripts/benchmark-export.mjs",
     "benchmark:structured": "npm run build:main && electron scripts/benchmark-structured.mjs && electron scripts/benchmark-structured.mjs --table",
+    "benchmark:index": "npm run build:main && electron scripts/benchmark-index.mjs && electron scripts/benchmark-index.mjs --active && electron scripts/benchmark-index.mjs --distinct",
     "benchmark:search": "npm run build:main && electron scripts/benchmark-search.mjs",
     "benchmark:writes": "npm run build:main && electron scripts/benchmark-writes.mjs",
     "benchmark:large": "npm run build && electron scripts/benchmark-large.mjs",

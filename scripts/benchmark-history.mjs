@@ -174,6 +174,12 @@ void app.whenReady().then(async () => {
 }).then(async code => {
   win?.destroy();
   await runtime?.close();
-  rmSync(home, { recursive: true, force: true });
+  // 窗口销毁后 Chromium 仍可能短暂写入 Session Storage。
+  try {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch (error) {
+    console.error(error);
+    code = 1;
+  }
   app.exit(code);
 });
