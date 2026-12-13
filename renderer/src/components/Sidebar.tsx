@@ -295,19 +295,20 @@ export const Sidebar: React.FC = () => {
       setMatches(null);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     const timer = window.setTimeout(async () => {
       try {
-        const list = await apiClient.listSessions({ q: query });
-        if (!cancelled) setMatches({ query, ids: new Set(list.map((s) => s.id)) });
+        const list = await apiClient.listSessions({ q: query }, signal);
+        if (!signal.aborted) setMatches({ query, ids: new Set(list.map((s) => s.id)) });
       } catch (err) {
-        if (cancelled) return;
+        if (signal.aborted) return;
         setMatches({ query, ids: new Set() });
         pushToast(err instanceof Error ? err.message : "搜索会话失败", "error");
       }
-    }, 240);
+    }, 150);
     return () => {
-      cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
   }, [query, runtimeStatus, allSessions, pushToast]);

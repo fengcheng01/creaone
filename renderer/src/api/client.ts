@@ -349,12 +349,12 @@ class CreaOneApiClient {
   }
 
   /* -------------------- 接口 3：会话管理与 FTS5 搜索 -------------------- */
-  public listSessions(params?: { workspaceId?: string; q?: string }): Promise<Session[]> {
+  public listSessions(params?: { workspaceId?: string; q?: string }, signal?: AbortSignal): Promise<Session[]> {
     const query = new URLSearchParams();
     if (params?.workspaceId) query.set("workspaceId", params.workspaceId);
     if (params?.q) query.set("q", params.q);
     const qs = query.toString();
-    return this.request<Session[]>(`/sessions${qs ? `?${qs}` : ""}`);
+    return this.request<Session[]>(`/sessions${qs ? `?${qs}` : ""}`, { signal });
   }
 
   public createSession(input: CreateSessionInput): Promise<Session> {

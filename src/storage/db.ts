@@ -22,7 +22,8 @@ import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRE
 import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
 import { compactPayload } from './artifact-view.ts';
-import { largeToolFilter, migrate } from './schema.ts';
+import { matchLogs } from './log-search.ts';
+import { migrate } from './schema.ts';
 
 const interruptedWorkflow = '运行时退出，流水线已中止';
 const now = () => new Date().toISOString();
@@ -265,7 +266,7 @@ export class Store {
     return this.getWorkspaceProjectActions(workspaceId);
   }
 
-  sessions(workspaceId?: string, query?: string) {
+  sessions(workspaceId?: string, query?: string, check?: () => void) {
     const filters: string[] = [];
     const parameters: string[] = [];
     if (workspaceId) {
@@ -274,19 +275,8 @@ export class Store {
     }
     const terms = query?.trim().split(/\s+/u).filter(Boolean) ?? [];
     if (terms.length) {
-      // 每条大日志只读一次。不同关键词可分别命中标题、消息和日志。
-      const matches = terms.map(() => new Set<string>());
-      const needles = terms.map(term => term.toLowerCase());
-      const sql = `SELECT session_id, coalesce(payload_json ->> 'content', payload_json ->> 'text',
-        payload_json -> 'output', payload_json ->> 'summary', '') AS content FROM events
-        INDEXED BY large_tool_results WHERE ${largeToolFilter}` +
-        (workspaceId ? ' AND session_id IN (SELECT id FROM sessions WHERE workspace_id=?)' : '');
-      for (const row of this.db.prepare(sql).iterate(...(workspaceId ? [workspaceId] : []))) {
-        const content = String(row.content).toLowerCase();
-        needles.forEach((needle, i) => {
-          if (content.includes(needle)) matches[i].add(String(row.session_id));
-        });
-      }
+      const matches = matchLogs(this, terms, workspaceId, check);
+      check?.();
       terms.forEach((term, i) => {
         const long = [...term].length >= 3;
         const predicate = long ? 'events_fts MATCH ?' : 'instr(lower(content), lower(?)) > 0';

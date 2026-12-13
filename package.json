@@ -16,6 +16,7 @@
     "build:main": "tsc",
     "test": "node --test --test-concurrency=4 test/*.test.mjs",
     "verify:smoke": "node scripts/verify-smoke.mjs",
+    "benchmark:search": "npm run build:main && electron scripts/benchmark-search.mjs",
     "benchmark:writes": "npm run build:main && electron scripts/benchmark-writes.mjs",
     "benchmark:large": "npm run build && electron scripts/benchmark-large.mjs",
     "benchmark:artifacts": "npm run build && electron scripts/benchmark-history.mjs --artifacts",

@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
+import test from 'node:test';
+import { Store } from '../src/storage/db.ts';
+import { DatabaseJobs } from '../src/storage/database-jobs.ts';
+import { indexLogs } from '../src/storage/log-search.ts';
+import { artifactPage } from '../src/storage/artifact-blocks.ts';
+
+const prefix = '日志'.repeat(12000);
+function fixture(t) {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-log-search-'));
+  const db = new Store(home);
+  t.after(() => {
+    if (db.db.isOpen) db.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { id } = db.createSession({ workspaceId: 'personal', title: '项目构建' });
+  const append = text => db.append(id, 'tool', 'tool_result', { output: { stdout: prefix + text } });
+  return { db, home, id, append };
+}
+
+test('日志签名兼容单字、组合查询、代理对和大小写，碰撞时核对原文，追加和删除立即可见', t => {
+  const { db, id, append } = fixture(t);
+  append('🙂跨行\n某段MiXeD-42！');
+  append('尾部🌱');
+  db.append(id, 'user', 'user_message', { content: '关键词' });
+  const find = query => db.sessions('personal', query).map(s => s.id);
+  const queries = ['某', '尾部', '🌱', '🙂跨', '志🙂跨行', 'MiXed-42！', '构建 关键词 段mixed 尾部', '关键词 关键词'];
+  for (const q of queries) assert.deepEqual(find(q), [id], q);
+  assert.equal(db.get('SELECT count(*) n FROM log_search WHERE signature IS NULL').n, 2);
+  while (indexLogs(db)) { /* 构建完所有批次 */ }
+  for (const q of queries) assert.deepEqual(find(q), [id], q);
+  assert.deepEqual(db.sessions('unrelated', '尾部'), []);
+  assert.deepEqual(find('查询不到'), []);
+  const { n } = db.get('SELECT length(signature) n FROM log_search LIMIT 1');
+  assert.ok(n > 0 && n <= 4096);
+  db.run('UPDATE log_search SET signature=?', Buffer.alloc(n, 255));
+  assert.deepEqual(find('查询不到'), []);
+  append('刚追加');
+  assert.deepEqual(find('刚追加 尾部'), [id]);
+  db.deleteSession(id);
+  assert.equal(db.get('SELECT count(*) n FROM log_search').n, 0);
+});
+
+test('旧库升级可立即检索，在部分建索引、重启和整理后保持结果', async t => {
+  const { db, home, id, append } = fixture(t);
+  for (let i = 0; i < 20; i++) append('第' + i + '条');
+  db.db.exec(`DROP TRIGGER queue_large_log; DROP TABLE log_search;
+    CREATE INDEX large_tool_results ON events(session_id) WHERE type='tool_result' AND octet_length(payload_json)>=65536`);
+  db.close();
+  const migrated = new Store(home);
+  try {
+    assert.equal(migrated.sessions(undefined, '第19条')[0].id, id);
+    assert.equal(indexLogs(migrated), true);
+    const pending = migrated.get('SELECT count(*) n FROM log_search WHERE signature IS NULL').n;
+    assert.ok(pending > 0 && pending < 20);
+    assert.equal(migrated.sessions(undefined, '第1条 第19条')[0].id, id);
+  } finally { migrated.close(); }
+  const jobs = new DatabaseJobs(home);
+  try {
+    while (await jobs.run({ type: 'index' })) { /* 完成剩余批次 */ }
+    await jobs.run({ type: 'compact' });
+    assert.equal((await jobs.run({ type: 'search', query: '第19条' }))[0].id, id);
+  } finally { await jobs.close(); }
+  const reopened = new Store(home);
+  try {
+    assert.equal(indexLogs(reopened), false);
+    assert.equal(reopened.sessions('personal', '第1条 第19条')[0].id, id);
+  } finally { reopened.close(); }
+});
+
+test('独立调度搜索和两份首屏，同一产物顺序处理，整理等待在途缓存并阻止后续写入', async t => {
+  const { db, home, id, append } = fixture(t);
+  const a = append('A');
+  const b = append('B');
+  const jobs = new DatabaseJobs(home);
+  const post = t.mock.method(Worker.prototype, 'postMessage');
+  const page = (owner, signal) => jobs.run({ type: 'page', sessionId: id, kind: 'output', id: owner, query: 'page=0' }, signal);
+  try {
+    const search = jobs.run({ type: 'search', query: '项目构建' });
+    const first = page(a);
+    const duplicate = page(a);
+    const second = page(b);
+    const abort = new AbortController();
+    const cancelled = page(b, abort.signal);
+    const compact = jobs.run({ type: 'compact' });
+    const after = page(a);
+    const calls = post.mock.calls.filter(c => c.arguments[0]?.job);
+    assert.deepEqual(calls.map(c => c.arguments[0].job.type), ['search', 'page', 'page']);
+    assert.equal(new Set(calls.map(c => c.this)).size, 3);
+    abort.abort();
+    await assert.rejects(cancelled, { name: 'AbortError' });
+    assert.equal((await search)[0].id, id);
+    assert.deepEqual(await first, await duplicate);
+    assert.ok((await second).pages > 1);
+    const stats = await compact;
+    assert.ok(stats.before.cacheBytes > 0);
+    assert.equal(stats.after.cacheBytes, 0);
+    assert.deepEqual(await after, await first);
+    assert.equal(db.get('SELECT count(*) n FROM artifact_cache').n, 1);
+    assert.equal(post.mock.calls.filter(c => c.arguments[0]?.job?.type === 'page').length, 4);
+  } finally { await jobs.close(); }
+});
+
+test('取消已派发的检索和预览，停止压缩且不残留半份缓存', async t => {
+  const { db, home, id, append } = fixture(t);
+  const owner = append('末尾');
+  const jobs = new DatabaseJobs(home);
+  try {
+    const controller = new AbortController();
+    const search = jobs.run({ type: 'search', query: '末尾' }, controller.signal);
+    const page = jobs.run({ type: 'page', sessionId: id, kind: 'output', id: owner, query: 'page=0' }, controller.signal);
+    controller.abort();
+    await Promise.all([search, page].map(p => assert.rejects(p, { code: 40901 })));
+    assert.equal((await jobs.run({ type: 'search', query: '末尾' }))[0].id, id);
+  } finally { await jobs.close(); }
+  let checks = 0;
+  assert.throws(() => artifactPage(db, id, 'output', owner, new URLSearchParams('page=0'), () => {
+    if (++checks === 3) throw new Error('cancel');
+  }), /cancel/);
+  assert.equal(db.get('SELECT count(*) n FROM artifact_blocks').n, 0);
+});

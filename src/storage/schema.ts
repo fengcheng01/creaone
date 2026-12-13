@@ -1,8 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { PERSONAL_WORKSPACE_ID } from '../shared/contract.ts';
 
-// 大型日志保留在 events，查询时只扫描这些记录，避免为每个字符同步写入三元索引。
-export const largeToolFilter = "type='tool_result' AND octet_length(payload_json)>=65536";
+const logThreshold = 64 * 1024;
 
 const schema = /* sql */ `
   CREATE TABLE IF NOT EXISTS workspaces (
@@ -83,11 +82,18 @@ const schema = /* sql */ `
   CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     session_id UNINDEXED, entry_id UNINDEXED, content, tokenize='trigram'
   );
-  CREATE INDEX IF NOT EXISTS large_tool_results ON events(session_id) WHERE ${largeToolFilter};
+  CREATE TABLE IF NOT EXISTS log_search (
+    event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL, signature BLOB
+  );
+  CREATE INDEX IF NOT EXISTS log_pending ON log_search(event_id) WHERE signature IS NULL;
+  CREATE TRIGGER IF NOT EXISTS queue_large_log AFTER INSERT ON events
+  WHEN new.type='tool_result' AND octet_length(new.payload_json)>=${logThreshold}
+  BEGIN INSERT INTO log_search(event_id,session_id) VALUES(new.id,new.session_id); END;
   DROP TRIGGER IF EXISTS events_index_insert;
   CREATE TRIGGER IF NOT EXISTS events_index_small AFTER INSERT ON events
   WHEN new.type IN ('user_message', 'assistant_message')
-    OR (new.type='tool_result' AND octet_length(new.payload_json)<65536)
+    OR (new.type='tool_result' AND octet_length(new.payload_json)<${logThreshold})
   BEGIN
     INSERT INTO events_fts VALUES (new.session_id, new.id,
       coalesce(new.payload_json ->> 'content', new.payload_json ->> 'text',
@@ -218,7 +224,13 @@ export function migrate(db: DatabaseSync): void {
   db.exec('PRAGMA journal_size_limit=8388608; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
   try {
     const upgradeCache = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_cache'").get();
+    const upgradeSearch = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_search'").get();
     db.exec(schema);
+    if (upgradeSearch) {
+      db.exec(`INSERT INTO log_search(event_id,session_id) SELECT id,session_id FROM events
+        WHERE type='tool_result' AND octet_length(payload_json)>=${logThreshold};
+        DROP INDEX IF EXISTS large_tool_results`);
+    }
     if (upgradeCache) {
       db.exec(`INSERT INTO artifact_cache SELECT session_id,source,owner_id,path,sum(length(body)) FROM artifact_blocks
         GROUP BY session_id,source,owner_id,path`);

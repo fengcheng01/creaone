@@ -15,16 +15,18 @@ const invalid = () => new ApiError(40001, '无效的产物分页参数');
 // 压缩和 JSON 解析都在取得写锁之前完成。仅缓存看过的产物，按生成顺序整份淘汰。
 export const cacheBudget = 64 * 1024 * 1024;
 
-function blockWriter(store: Store, key: Key) {
+function blockWriter(store: Store, key: Key, check?: () => void) {
   const blocks: Buffer[] = [];
   let bytes = 0;
   return {
     add(value: string) {
+      check?.();
       const block = deflateRawSync(value, { level: 1 });
       blocks.push(block);
       bytes += block.byteLength;
     },
     save(header: string, validate: () => void) {
+      check?.();
       const metadata = deflateRawSync(header);
       bytes += metadata.byteLength;
       store.transaction(() => {
@@ -63,11 +65,12 @@ function blockReader(store: Store, key: Key) {
 }
 
 // 逐段扫描。普通差异保留 160 行的边界，超长单行也有上限。
-function diffOffsets(text: string) {
+function diffOffsets(text: string, check?: () => void) {
   const offsets = [0];
   let start = 0;
   let lines = 0;
   for (let i = 0; i < text.length; i++) {
+    if ((i & 65535) === 0) check?.();
     if (text[i] === '\n') lines++;
     if (lines < 160 && i + 1 - start < 16384) continue;
     if (text[i] === '\r' && text[i + 1] === '\n' || /[\uD800-\uDBFF]/u.test(text.charAt(i))) i++;
@@ -78,16 +81,16 @@ function diffOffsets(text: string) {
   return offsets;
 }
 
-function indexText(store: Store, key: Key, text: string, validate: () => void) {
-  const offsets = key[1] === 'args' || key[1] === 'output' ? toolPageOffsets(text) : diffOffsets(text);
-  const write = blockWriter(store, key);
+function indexText(store: Store, key: Key, text: string, validate: () => void, check?: () => void) {
+  const offsets = key[1] === 'args' || key[1] === 'output' ? toolPageOffsets(text) : diffOffsets(text, check);
+  const write = blockWriter(store, key, check);
   offsets.forEach((start, part) => write.add(text.slice(start, offsets[part + 1])));
   write.save(String(offsets.length), validate);
   return offsets.length;
 }
 
-function indexTable(store: Store, key: Key, table: TablePreviewPayload) {
-  const write = blockWriter(store, key);
+function indexTable(store: Store, key: Key, table: TablePreviewPayload, check?: () => void) {
+  const write = blockWriter(store, key, check);
   const chart = resolveChartSpec(table) ?? undefined;
   const chartRows: Row[] = [];
   const sizes = table.rows.map(row => {
@@ -105,11 +108,11 @@ function indexTable(store: Store, key: Key, table: TablePreviewPayload) {
   return index;
 }
 
-function tablePage(store: Store, key: Key, page: number, params: URLSearchParams): TablePage {
+function tablePage(store: Store, key: Key, page: number, params: URLSearchParams, check?: () => void): TablePage {
   const readBlock = blockReader(store, key);
   const cached = readBlock(-1);
   const index: TableIndex = cached ? JSON.parse(cached) :
-    indexTable(store, key, tableDetail(store, key[0], key[2]));
+    indexTable(store, key, tableDetail(store, key[0], key[2]), check);
   const { columns, sizes, chart, chartRows } = index;
   const query = (params.get('q') ?? '').trim().toLowerCase();
   const column = params.get('column');
@@ -121,6 +124,7 @@ function tablePage(store: Store, key: Key, page: number, params: URLSearchParams
   const values: Row[string][] = [];
   for (let i = 0; i < sizes.length; i++) {
     if (query || column) {
+      check?.();
       const row = read(i);
       if (!matchesRow(columns, row, query)) continue;
       if (column) values[i] = row[column];
@@ -143,11 +147,11 @@ function tablePage(store: Store, key: Key, page: number, params: URLSearchParams
   return { pages: pages.length, rows: pages[page].map(read), indices, chart, chartRows };
 }
 
-export function artifactPage(store: Store, sessionId: string, kind: 'output' | 'args' | 'diff' | 'table', id: string, params: URLSearchParams) {
+export function artifactPage(store: Store, sessionId: string, kind: 'output' | 'args' | 'diff' | 'table', id: string, params: URLSearchParams, check?: () => void) {
   const raw = params.get('page') ?? '';
   if (!/^(0|[1-9]\d{0,8})$/u.test(raw)) throw invalid();
   const page = Number(raw);
-  if (kind === 'table') return tablePage(store, [sessionId, kind, id, ''], page, params);
+  if (kind === 'table') return tablePage(store, [sessionId, kind, id, ''], page, params, check);
   const source = kind === 'diff' ? params.get('source') : kind;
   const path = kind === 'diff' ? params.get('path') : '';
   if (!source || path === null || (kind === 'diff' && !['file_snapshot', 'worktree_task', 'git_checkpoint'].includes(source))) throw invalid();
@@ -162,7 +166,7 @@ export function artifactPage(store: Store, sessionId: string, kind: 'output' | '
       if (source === 'file_snapshot') {
         if (!store.get('SELECT 1 FROM file_snapshots WHERE session_id=? AND id=?', sessionId, id)) throw new ApiError(40401, '快照已删除');
       } else if (diffDetail(store, sessionId, id, params) !== text) throw new ApiError(40901, '差异已更新，请重新加载');
-    });
+    }, check);
   }
   if (page >= pages) throw invalid();
   return { pages, text: readBlock(page) };

@@ -2,7 +2,6 @@ import { statSync } from 'node:fs';
 import type { DatabaseStats } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
-import { largeToolFilter } from './schema.ts';
 
 export function databaseStats(store: Store): DatabaseStats {
   const path = store.db.location()!;
@@ -27,7 +26,7 @@ export function compactDatabase(store: Store) {
       store.run('DELETE FROM artifact_blocks');
       store.run('DELETE FROM artifact_cache');
       // 兼容升级前已进入三元索引的大日志，搜索仍会检查 events 中的完整内容。
-      store.run(`DELETE FROM events_fts WHERE entry_id IN (SELECT id FROM events WHERE ${largeToolFilter})`);
+      store.run('DELETE FROM events_fts WHERE entry_id IN (SELECT event_id FROM log_search)');
       store.run("INSERT INTO events_fts(events_fts) VALUES('optimize')");
     });
     store.db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE)');

@@ -20,6 +20,7 @@ import type {
   SessionStats,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
+import type { DatabaseJob } from '../storage/database-jobs.ts';
 import { DatabaseJobs } from '../storage/database-jobs.ts';
 import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../storage/artifact-view.ts';
 import { publicAgentTask, Store } from '../storage/db.ts';
@@ -231,6 +232,7 @@ export async function startRuntime({
         island.finishTurn(turnId, 'failed');
       }
     }
+    if (type === 'tool_result') scheduleIndex();
     streams.publish(type, data, replayTurnId, eventId);
   };
   const budgets: TaskBudgets = new TaskBudgets({
@@ -251,6 +253,31 @@ export async function startRuntime({
     [native, ...externalHarnesses, ...Object.values(store.customAcpHarnesses()).map(acpAdapter)], id => store.harnessConfig(id) ?? {},
   );
   const shutdown = new AbortController();
+  let indexTimer: NodeJS.Timeout | undefined;
+  // 每批之间让出检索线程。没有待处理日志时不启动线程，也不轮询。
+  function scheduleIndex(delay = 800) {
+    if (indexTimer || shutdown.signal.aborted) return;
+    indexTimer = setTimeout(async () => {
+      indexTimer = undefined;
+      if (compacting) return scheduleIndex();
+      try {
+        if (store.get('SELECT 1 FROM log_search WHERE signature IS NULL LIMIT 1') && await jobs.run({ type: 'index' })) {
+          scheduleIndex(12);
+        }
+      } catch {
+        // 索引仅加速查询。失败时继续检索原文，下一次写入或启动时再试。
+      }
+    }, delay).unref();
+  }
+
+  async function queryDatabase(res: ServerResponse, job: DatabaseJob) {
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    res.once('close', cancel);
+    if (res.destroyed) cancel();
+    try { return await jobs.run(job, controller.signal); }
+    finally { res.off('close', cancel); }
+  }
   const deletingWorkspaces = new Set<string>();
   const deletingSessions = new Set<string>();
   // 跨引擎统一的会话标题自动总结服务（内置引擎 / 外部引擎 / 编排流水线共用，关闭前统一等待）。
@@ -545,7 +572,7 @@ export async function startRuntime({
         const query = url.searchParams.get('q') ?? '';
         if (query.length > 512) throw badRequest();
         const workspaceId = url.searchParams.get('workspaceId') || undefined;
-        return send(res, query.trim() ? await jobs.run({ type: 'search', workspaceId, query }) : store.sessions(workspaceId));
+        return send(res, query.trim() ? await queryDatabase(res, { type: 'search', workspaceId, query }) : store.sessions(workspaceId));
       }
       if (count === 1 && method === 'POST') {
         const input = await readBody(req, schemas.session);
@@ -592,7 +619,7 @@ export async function startRuntime({
       }
       if (count === 4 && id && nested && method === 'GET') {
         if (url.searchParams.has('page') && (action === 'args' || action === 'output' || action === 'table' || action === 'diff')) {
-          const result = await jobs.run({ type: 'page', sessionId: id, kind: action, id: nested, query: url.searchParams.toString() });
+          const result = await queryDatabase(res, { type: 'page', sessionId: id, kind: action, id: nested, query: url.searchParams.toString() });
           store.session(id);
           return send(res, result);
         }
@@ -948,6 +975,7 @@ export async function startRuntime({
     store.recoverInterruptedTurns();
     await orchestratorMcp.start();
     await listenLoopback(server, port);
+    scheduleIndex();
   } catch (error) {
     island.close();
     await pipeline.close();
@@ -964,6 +992,7 @@ export async function startRuntime({
       closing ??= (async () => {
         island.close();
         shutdown.abort();
+        clearTimeout(indexTimer);
         streams.close();
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
         server.closeAllConnections();
