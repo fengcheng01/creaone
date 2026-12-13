@@ -12,12 +12,14 @@ const archive = join(resources, 'app.asar');
 const paths = listPackage(archive).map(path => path.replaceAll('\\', '/'));
 for (const file of ['electron/dist/electron/main.js', 'electron/dist/electron/preload.cjs',
   'electron/dist/src/storage/database-worker.js', 'electron/dist/src/storage/log-search.js',
-  'electron/dist/src/storage/artifact-text.js', 'electron/dist/src/storage/json-segments.js', 'renderer/dist/index.html']) {
+  'electron/dist/src/storage/artifact-bytes.js', 'electron/dist/src/storage/artifact-text.js', 'electron/dist/src/storage/json-segments.js', 'renderer/dist/index.html']) {
   assert.ok(paths.includes('/' + file), '打包缺少 ' + file);
 }
 const pdfEntry = paths.find(path => /^\/node_modules\/unpdf\/dist\/.*\.(?:mjs|cjs)$/u.test(path));
 assert.ok(pdfEntry, '打包缺少 unpdf 运行文件');
-for (const file of ['assets/builtin/plugins/.keep', pdfEntry.slice(1)]) {
+const unpacked = ['assets/builtin/plugins/.keep', pdfEntry.slice(1)];
+if (process.platform === 'darwin') unpacked.push('electron/dist/src/storage/artifact-reader.dylib');
+for (const file of unpacked) {
   const native = join(...file.split('/'));
   assert.equal(statFile(archive, native).unpacked, true, '文件应在 ASAR 外解包：' + file);
   assert.ok(statSync(join(resources, 'app.asar.unpacked', native)).isFile());

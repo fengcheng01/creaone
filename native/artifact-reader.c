@@ -1,0 +1,83 @@
+// Read only the two immutable artifact columns. SQLite owns the connection,
+// snapshot and page cache. No second SQLite library or filesystem handle.
+#include <sqlite3ext.h>
+#include <string.h>
+#include <stdatomic.h>
+static _Atomic(const sqlite3_api_routines *) host_api;
+
+static void close_blob(void *ptr) {
+  const sqlite3_api_routines *api = atomic_load(&host_api);
+  api->blob_close((sqlite3_blob *)ptr);
+}
+
+// The first two arguments are constant for one cursor. SQLite may discard
+// auxdata at any time, so a cache miss must always be able to reopen the blob.
+static void chunk(sqlite3_context *ctx, int argc, sqlite3_value **args) {
+  (void)argc;
+  const sqlite3_api_routines *api = atomic_load(&host_api);
+  int snapshot = api->value_int(args[0]);
+  sqlite3_int64 offset = api->value_int64(args[2]);
+  int length = api->value_int(args[3]);
+  if (offset < 0 || length < 1 || length > 524288) {
+    api->result_error(ctx, "Invalid artifact range", -1);
+    return;
+  }
+  sqlite3_blob *blob = api->get_auxdata(ctx, 1);
+  int opened = !blob;
+  if (opened) {
+    int rc = api->blob_open(api->context_db_handle(ctx), "main",
+        snapshot ? "file_snapshots" : "events", snapshot ? "diff_text" : "payload_json",
+        api->value_int64(args[1]), 0, &blob);
+    if (rc != SQLITE_OK) {
+      api->result_error_code(ctx, rc);
+      return;
+    }
+  }
+  int size = api->blob_bytes(blob);
+  if (offset >= size) {
+    api->result_null(ctx);
+  } else {
+    if (length > size - offset) length = size - offset;
+    void *buf = api->malloc(length);
+    if (!buf) {
+      api->result_error_nomem(ctx);
+    } else {
+      int rc = api->blob_read(blob, buf, length, (int)offset);
+      if (rc == SQLITE_OK) api->result_blob(ctx, buf, length, api->free);
+      else {
+        api->free(buf);
+        api->result_error_code(ctx, rc);
+      }
+    }
+  }
+  if (opened) api->set_auxdata(ctx, 1, blob, close_blob);
+}
+
+// Return a one-based byte position inside the verified body, or zero.
+static void find_text(sqlite3_context *ctx, int argc, sqlite3_value **args) {
+  (void)argc;
+  const sqlite3_api_routines *api = atomic_load(&host_api);
+  const unsigned char *body = api->value_text(args[0]);
+  int size = api->value_bytes(args[0]);
+  sqlite3_int64 start = api->value_int64(args[1]);
+  sqlite3_int64 length = api->value_int64(args[2]);
+  const void *term = api->value_text(args[3]);
+  if (!body || !term || start < 1 || start > size || length < 1 || length > size - (start - 1)) {
+    api->result_int(ctx, 0);
+    return;
+  }
+  const unsigned char *base = body + (start - 1);
+  const unsigned char *hit = memmem(base, length, term, api->value_bytes(args[3]));
+  api->result_int64(ctx, hit ? (hit - base) + 1 : 0);
+}
+
+int sqlite3_extension_init(sqlite3 *db, char **error, const sqlite3_api_routines *host) {
+  const sqlite3_api_routines *api = host;
+  atomic_store(&host_api, host);
+  (void)error;
+  int rc = api->create_function(db, "creaone_find", 4, SQLITE_UTF8 | SQLITE_DIRECTONLY | SQLITE_DETERMINISTIC,
+      0, find_text, 0, 0);
+  if (rc != SQLITE_OK) return rc;
+  return api->create_function(db, "creaone_chunk", 4, SQLITE_UTF8 | SQLITE_DIRECTONLY,
+      0, chunk, 0, 0);
+}

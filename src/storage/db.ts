@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import {
@@ -165,11 +166,19 @@ function mcpValue({ configJson, enabled, ...row }: McpRow): McpServer {
 
 export class Store {
   readonly db: DatabaseSync;
+  readonly incrementalReader: boolean;
 
   constructor(home: string, secondary = false) {
     mkdirSync(home, { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(join(home, 'creaone.sqlite'));
+    this.incrementalReader = secondary && process.platform === 'darwin' && import.meta.url.endsWith('.js');
+    this.db = new DatabaseSync(join(home, 'creaone.sqlite'), { allowExtension: this.incrementalReader });
     try {
+      if (this.incrementalReader) {
+        // 只在工作线程启动时加载随应用打包的只读函数，执行其他 SQL 之前立即禁用扩展加载。
+        const reader = fileURLToPath(new URL('./artifact-reader.dylib', import.meta.url));
+        this.db.loadExtension(reader.replace('/app.asar/', '/app.asar.unpacked/'));
+        this.db.enableLoadExtension(false);
+      }
       if (secondary) this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8388608');
       else migrate(this.db);
     } catch (error) {

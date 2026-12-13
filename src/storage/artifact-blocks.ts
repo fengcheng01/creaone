@@ -10,7 +10,7 @@ import type { Store } from './db.ts';
 
 type Key = [session: string, source: string, id: string, path: string];
 type Row = TablePreviewPayload['rows'][number];
-type TableIndex = Pick<TablePage, 'chart' | 'chartRows'> & { sizes: number[]; columns: string[] };
+type TableIndex = Pick<TablePage, 'chart' | 'chartRows'> & { title?: string; sizes: number[]; columns: string[] };
 const invalid = () => new ApiError(40001, '无效的产物分页参数');
 
 // 压缩和 JSON 解析都在取得写锁之前完成。仅缓存看过的产物，按生成顺序整份淘汰。
@@ -127,9 +127,27 @@ function indexTable(store: Store, key: Key, check?: () => void) {
     write.add(json);
     sizes.push(Buffer.byteLength(json));
   }
-  const index = { sizes, columns: table.columns, chart, chartRows };
+  const index = { sizes, title: table.title, columns: table.columns, chart, chartRows };
   write.save(JSON.stringify(index), () => checkEvent(store, key));
   return index;
+}
+
+// 按工作台的筛选和排序顺序逐行解压。缓存被整理或淘汰时终止导出，避免交付半张表。
+export function cachedTableExport(store: Store, session: string, id: string, indices: number[]) {
+  const read = blockReader(store, [session, 'table', id, '']);
+  const header = read(-1);
+  if (!header) return;
+  const index: TableIndex = JSON.parse(header);
+  if (indices.some(i => i < 0 || i >= index.sizes.length)) throw invalid();
+  // 兼容旧缓存，当时表头尚未记录标题。
+  const title = index.title ?? store.get<{ title: string }>(
+    `SELECT coalesce(payload_json ->> '$.payload.title',payload_json ->> 'title') AS title
+     FROM events WHERE session_id=? AND id=? AND type='artifact_preview'`, session, id)?.title.trim();
+  if (!title) throw new ApiError(40401, '当前会话中没有这份详情');
+  function* rows() {
+    for (const i of indices) yield JSON.parse(read(i)!) as Row;
+  }
+  return { title, columns: index.columns, rows: rows() };
 }
 
 function tablePage(store: Store, key: Key, page: number, params: URLSearchParams, check?: () => void): TablePage {

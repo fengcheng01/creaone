@@ -152,7 +152,7 @@ test('旧位图升级期间仍可查询，后台补样本后重启可用', t => 
   const { db, home, id, append } = fixture(t);
   append('服务就绪');
   indexLogs(db);
-  db.db.exec(`DROP INDEX log_segments_pending; ALTER TABLE log_search DROP COLUMN segments; ALTER TABLE log_search DROP COLUMN sample;
+  db.db.exec(`DROP INDEX log_ranges_pending; ALTER TABLE log_search DROP COLUMN segments; ALTER TABLE log_search DROP COLUMN sample;
     CREATE INDEX log_pending ON log_search(event_id) WHERE signature IS NULL`);
   db.close();
   const migrated = new Store(home);
@@ -204,4 +204,25 @@ test('样本外关键词只在相同片段中复用，跨段查询逐条核对�
     assert.deepEqual(find('abcXXX'), []);
     assert.deepEqual(reopened.sessions('unrelated', 'shared-🌱'), []);
   } finally { reopened.close(); }
+});
+
+test('旧片段索引后台补正文范围，转义文本回退，并排除元数据中的同名词', t => {
+  const { db, home, id } = fixture(t);
+  const a = db.append(id, 'tool', 'tool_result', { title: 'only-metadata', output: '甲'.repeat(23000) + '正文🌱' });
+  const b = db.append(id, 'tool', 'tool_result', { content: '甲'.repeat(12000) + '\n内容A' + '乙'.repeat(14000) });
+  while (indexLogs(db)) { /* 完成 */ }
+  db.db.exec('DROP INDEX log_ranges_pending; ALTER TABLE log_search DROP COLUMN raw_start; ALTER TABLE log_search DROP COLUMN raw_bytes;' +
+    ' CREATE INDEX log_segments_pending ON log_search(event_id) WHERE segments IS NULL OR sample IS NULL');
+  db.close();
+  const upgraded = new Store(home);
+  try {
+    assert.equal(upgraded.sessions('personal', '内容A')[0].id, id);
+    while (indexLogs(upgraded)) { /* 补齐旧记录 */ }
+    assert.ok(upgraded.get('SELECT raw_start FROM log_search WHERE event_id=?', a).raw_start > 1);
+    assert.equal(upgraded.get('SELECT raw_start FROM log_search WHERE event_id=?', b).raw_start, 0);
+    const { size } = upgraded.get('SELECT length(signature) size FROM log_search LIMIT 1');
+    upgraded.run('UPDATE log_search SET signature=?', Buffer.alloc(size, 255));
+    assert.deepEqual(upgraded.sessions('personal', 'only-metadata'), []);
+    assert.equal(upgraded.sessions('personal', '内容')[0].id, id);
+  } finally { upgraded.close(); }
 });

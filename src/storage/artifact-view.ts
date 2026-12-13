@@ -1,6 +1,8 @@
 import { tablePreviewSchema, tableRowLimit, tableRowSchema } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
-import { JsonSegments, largeEvent } from './json-segments.ts';
+import { largeEvent } from './artifact-bytes.ts';
+import type { ByteRange } from './artifact-bytes.ts';
+import { JsonSegments } from './json-segments.ts';
 import type { Store } from './db.ts';
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -69,17 +71,26 @@ export function tableDetail(store: Store, sessionId: string, eventId: string) {
   return { ...table.data, kind: 'table' as const, eventId };
 }
 
-// 首次预览仅保留表头和当前行。导出与非分页接口沿用完整校验。
+// 首次预览仅保留表头和当前行。非分页接口沿用完整校验，导出复用已校验的行块。
 export function tableStream(store: Store, sessionId: string, eventId: string, check?: () => void) {
-  const data = largeEvent(store, sessionId, eventId, 'artifact_preview', 512 * 1024);
-  if (!data) {
+  const reader = largeEvent(store, sessionId, eventId, 'artifact_preview', 512 * 1024, check);
+  if (!reader) {
     const table = tableDetail(store, sessionId, eventId);
     return { table, rows: table.rows };
   }
+  try {
+    return streamedTable(reader.data, reader.close, check);
+  } catch (error) {
+    reader.close();
+    throw error;
+  }
+}
+
+function streamedTable(data: ByteRange, close: () => void, check?: () => void) {
   const invalid = () => new ApiError(40001, '表格内容无效');
   const scan = new JsonSegments(check);
-  const fieldsOf = (body: Buffer) => {
-    const fields = new Map<string, Buffer>();
+  const fieldsOf = (body: ByteRange) => {
+    const fields = new Map<string, ByteRange>();
     for (const { name, value } of scan.members(body)) {
       if (name && ['kind', 'payload', 'rows', 'title', 'columns', 'chart'].includes(name)) fields.set(name, value);
     }
@@ -90,7 +101,7 @@ export function tableStream(store: Store, sessionId: string, eventId: string, ch
   const payload = root.get('payload');
   const fields = payload && !(payload.length === 4 && payload.toString() === 'null') ? fieldsOf(payload) : root;
   const rows = fields.get('rows');
-  if (!rows || rows[0] !== 0x5b) throw invalid();
+  if (!rows || rows.at(0) !== 0x5b) throw invalid();
   const header = tablePreviewSchema.safeParse({
     title: JSON.parse(fields.get('title')?.toString() ?? 'null'),
     columns: JSON.parse(fields.get('columns')?.toString() ?? 'null'),
@@ -98,15 +109,17 @@ export function tableStream(store: Store, sessionId: string, eventId: string, ch
     rows: [],
   });
   if (!header.success) throw invalid();
-  function* validatedRows(data: Buffer) {
-    let count = 0;
-    for (const { value } of scan.members(data)) {
-      check?.();
-      if (++count > tableRowLimit) throw invalid();
-      const row = tableRowSchema.safeParse(JSON.parse(value.toString()));
-      if (!row.success) throw invalid();
-      yield row.data;
-    }
+  function* validatedRows(data: ByteRange) {
+    try {
+      let count = 0;
+      for (const { value } of scan.members(data)) {
+        check?.();
+        if (++count > tableRowLimit) throw invalid();
+        const row = tableRowSchema.safeParse(JSON.parse(value.toString()));
+        if (!row.success) throw invalid();
+        yield row.data;
+      }
+    } finally { close(); }
   }
   return { table: { ...header.data, kind: 'table' as const }, rows: validatedRows(rows) };
 }

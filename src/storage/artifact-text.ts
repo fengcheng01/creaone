@@ -1,20 +1,23 @@
+import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
-import { chunkBytes, escaped, JsonSegments, largeEvent } from './json-segments.ts';
+import { largeEvent, largeDiff } from './artifact-bytes.ts';
+import type { ByteRange } from './artifact-bytes.ts';
+import { chunkBytes, escaped, JsonSegments } from './json-segments.ts';
 
 const threshold = 2 * 1024 * 1024;
 const backslash = 0x5c;
 
-function* decode(data: Buffer, json: boolean) {
+function* decode(data: ByteRange, json: boolean) {
   for (let start = 0; start < data.length;) {
     let end = Math.min(start + chunkBytes, data.length);
     if (end < data.length) {
-      while ((data[end] & 0xc0) === 0x80) end--;
+      while ((data.at(end) & 0xc0) === 0x80) end--;
       if (json) {
         // 边界不能落在转义序列（包括 \uXXXX）内部。由 JSON.parse 负责实际解码。
         if (escaped(data, end)) end--;
         else {
           for (let i = end - 2; i >= end - 5; i--) {
-            if (data[i] === backslash && data[i + 1] === 0x75 && !escaped(data, i)) {
+            if (data.at(i) === backslash && data.at(i + 1) === 0x75 && !escaped(data, i)) {
               end = i;
               break;
             }
@@ -28,25 +31,25 @@ function* decode(data: Buffer, json: boolean) {
   }
 }
 
-function stringParts(data: Buffer) {
-  return decode(data.subarray(1, -1), true);
+function stringParts(data: ByteRange) {
+  return decode(data.subarray(1, data.length - 1), true);
 }
 
-function multiline(data: Buffer, scan: JsonSegments) {
-  if (data[0] !== 0x22) return false;
+function multiline(data: ByteRange, scan: JsonSegments) {
+  if (data.at(0) !== 0x22) return false;
   // 只检查未被转义的换行编码，避免为了判断排版重复解码整条字符串。
   let next = chunkBytes;
   for (let i = data.indexOf(backslash); i >= 0; i = data.indexOf(backslash, i + 1)) {
     if (i >= next) { scan.check?.(); next = i + chunkBytes; }
-    if (data[i + 1] === backslash) i++;
-    else if (data[i + 1] === 0x6e || (data[i + 1] === 0x75 &&
+    if (data.at(i + 1) === backslash) i++;
+    else if (data.at(i + 1) === 0x6e || (data.at(i + 1) === 0x75 &&
       data.toString('ascii', i + 2, i + 6).toLowerCase() === '000a')) return true;
   }
   return false;
 }
 
 // 一批连续的小元素交给原生 JSON 排版，避免大数组逐个解析标量。
-function* arrayGroups(data: Buffer, scan: JsonSegments) {
+function* arrayGroups(data: ByteRange, scan: JsonSegments) {
   let start = 0;
   let end = 0;
   for (const { value } of scan.members(data)) {
@@ -67,13 +70,13 @@ function* arrayGroups(data: Buffer, scan: JsonSegments) {
 }
 
 // 小子树仍使用原生排版。大容器只展开当前一层，超长字符串分段转义。
-function* pretty(data: Buffer, indent: string, scan: JsonSegments): Generator<string> {
+function* pretty(data: ByteRange, indent: string, scan: JsonSegments): Generator<string> {
   if (data.length <= chunkBytes) {
     const formatted = JSON.stringify(JSON.parse(data.toString()), null, 2);
     yield indent ? formatted.replaceAll('\n', '\n' + indent) : formatted;
     return;
   }
-  if (data[0] === 0x22) {
+  if (data.at(0) === 0x22) {
     yield '"';
     let tail = '';
     for (const part of stringParts(data)) {
@@ -87,7 +90,7 @@ function* pretty(data: Buffer, indent: string, scan: JsonSegments): Generator<st
     yield '"';
     return;
   }
-  const object = data[0] === 0x7b;
+  const object = data.at(0) === 0x7b;
   yield object ? '{' : '[';
   const next = indent + '  ';
   let first = true;
@@ -114,16 +117,16 @@ function* pretty(data: Buffer, indent: string, scan: JsonSegments): Generator<st
 }
 
 // 与 formatToolText 一致：只有直接字段中存在多行字符串才使用命令日志布局。
-function* toolParts(data: Buffer, scan: JsonSegments): Generator<string> {
-  if (data[0] === 0x22) return yield* stringParts(data);
-  if (data[0] === 0x7b) {
+function* toolParts(data: ByteRange, scan: JsonSegments): Generator<string> {
+  if (data.at(0) === 0x22) return yield* stringParts(data);
+  if (data.at(0) === 0x7b) {
     for (const entry of scan.members(data)) {
       if (!multiline(entry.value, scan)) continue;
       let first = true;
       for (const { name, value } of scan.members(data)) {
         yield (first ? '' : '\n\n') + name + (multiline(value, scan) ? ':\n' : ': ');
         first = false;
-        if (value[0] === 0x22) yield* stringParts(value);
+        if (value.at(0) === 0x22) yield* stringParts(value);
         else yield* pretty(value, '', scan);
       }
       return;
@@ -145,18 +148,19 @@ function* coalesce(parts: Iterable<string>) {
 }
 
 export function largeText(store: Store, session: string, source: string, id: string, path: string, check?: () => void) {
-  if (source === 'file_snapshot') {
-    const row = store.get<{ body: Uint8Array }>(
-      'SELECT CAST(diff_text AS BLOB) body FROM file_snapshots WHERE session_id=? AND id=? AND file_path=? AND octet_length(diff_text)>=?',
-      session, id, path, threshold);
-    if (!row) return;
-    const { body } = row;
-    return decode(Buffer.from(body.buffer, body.byteOffset, body.byteLength), false);
-  }
-  if (source !== 'args' && source !== 'output') return;
-  const data = largeEvent(store, session, id, source === 'args' ? 'tool_call' : 'tool_result', threshold);
-  if (!data) return;
-  const scan = new JsonSegments(check);
-  const value = scan.field(data, source);
-  return value && coalesce(toolParts(value, scan));
+  if (source !== 'file_snapshot' && source !== 'args' && source !== 'output') return;
+  const reader = source === 'file_snapshot'
+    ? largeDiff(store, session, id, path, threshold, check)
+    : largeEvent(store, session, id, source === 'args' ? 'tool_call' : 'tool_result', threshold, check);
+  if (!reader) return;
+  const { data, close } = reader;
+  return (function* () {
+    try {
+      if (source === 'file_snapshot') return yield* decode(data, false);
+      const scan = new JsonSegments(check);
+      const value = scan.field(data, source);
+      if (!value) throw new ApiError(40401, '当前会话中没有这份详情');
+      yield* coalesce(toolParts(value, scan));
+    } finally { close(); }
+  })();
 }

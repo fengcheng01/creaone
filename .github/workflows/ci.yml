@@ -38,6 +38,7 @@ jobs:
       - run: npm test
       - run: node --test "renderer/test/*.test.mjs"
       - run: npm run build
+      - run: npm run verify:reader
       - run: npm run verify:smoke
       - name: Verify Electron browser host
         if: runner.os == 'Windows'

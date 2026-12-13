@@ -84,7 +84,7 @@ creaone/
 
 ## 本地运行与构建
 
-运行环境要求：**Node.js `^24.14.0`**。
+开发环境需要 **Node.js `^24.14.0`**。macOS 从源码构建时还需安装 Xcode Command Line Tools，构建脚本使用 `xcrun clang` 编译 arm64 和 x86_64 通用的 SQLite 读取扩展。已打包应用自带该扩展。
 
 1. 安装根目录与前端依赖：
 
@@ -151,6 +151,9 @@ node --test "renderer/test/*.test.mjs"
 # 隔离数据目录下的全链路冒烟测试
 npm run verify:smoke
 
+# 构建后验证实际的 SQLite 读取路径、跨块字符和日志匹配
+npm run verify:reader
+
 # Electron 实窗双会话工作浏览器、CDP 截图与人工接管验证
 npm run verify:browser-host
 
@@ -172,8 +175,14 @@ npm run benchmark:search
 # 让每个会话使用不同的构建路径，单独测量无法复用相同日志片段时的检索耗时
 npm run benchmark:search -- --distinct
 
+# 同时改变路径与命中位置
+npm run benchmark:search -- --shifted
+
 # 分别测量嵌套 JSON 与千行大表的首页耗时、内存峰值，核对末页、排序和筛选
 npm run benchmark:structured
+
+# 从表格预览接口按倒序导出千行宽表，采样内存并读回 Excel 校验
+npm run benchmark:export
 
 # Electron 四份百万行产物同时预览，采样主进程常驻内存并核对末页
 npm run benchmark:preview-memory

@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Store } from '../src/storage/db.ts';
-import { artifactPage } from '../src/storage/artifact-blocks.ts';
+import { inflateRawSync, deflateRawSync } from 'node:zlib';
+import { artifactPage, cachedTableExport } from '../src/storage/artifact-blocks.ts';
 import { largeText } from '../src/storage/artifact-text.ts';
 import { formatToolText, toolPageOffsets } from '../common/tool-text.ts';
 
@@ -189,4 +190,26 @@ test('大表逐行校验，首列后出现数字时重选图表，错误或中�
   assert.deepEqual(page.chartRows, rows.slice(85).map(({ name, score }) => ({ name, score })));
   assert.deepEqual(read('table', flat, 0).chart, chart);
   assert.ok(probe.mock.calls.every(call => !call.arguments[0].includes('SELECT payload_json AS json')));
+});
+
+test('导出按指定顺序惰性读取缓存行，兼容旧表头，缓存失效时中断', t => {
+  const { store, id, read, other } = fixture(t);
+  const rows = Array.from({ length: 100 }, (_, i) => ({ i, text: '表格🌱'.repeat(1000) + i }));
+  const owner = store.append(id, 'tool', 'artifact_preview', { kind: 'table', title: '导出', columns: ['i', 'text'], rows });
+  const get = (session, indices) => cachedTableExport(store, session, owner, indices);
+  assert.equal(get(id, [1]), undefined);
+  read('table', owner, 0);
+  assert.equal(get(other, [1]), undefined);
+  assert.throws(() => get(id, [100]), { code: 40001 });
+  const probe = t.mock.method(store.db, 'prepare');
+  assert.deepEqual(Array.from(get(id, [99, 15, 3]).rows), [rows[99], rows[15], rows[3]]);
+  assert.ok(probe.mock.calls.every(c => !c.arguments[0].includes('payload_json')));
+  const header = JSON.parse(inflateRawSync(store.get('SELECT body FROM artifact_blocks WHERE part=-1').body));
+  delete header.title;
+  store.run('UPDATE artifact_blocks SET body=? WHERE part=-1', deflateRawSync(JSON.stringify(header)));
+  const result = get(id, [2, 1]);
+  assert.equal(result.title, '导出');
+  assert.deepEqual(result.rows.next().value, rows[2]);
+  store.run('DELETE FROM artifact_blocks');
+  assert.throws(() => result.rows.next(), { code: 40901 });
 });

@@ -104,23 +104,51 @@ function segmentIds(store: Store, content: string) {
 // 只在后台小批量构建。读取、计算期间不持有写锁，若事件已被删除，UPDATE 不会重建它。
 export function indexLogs(store: Store) {
   const pending = store.all<{ event_id: string; signature: Uint8Array | null }>(
-    'SELECT event_id,signature FROM log_search WHERE segments IS NULL OR sample IS NULL LIMIT 17');
+    'SELECT event_id,signature FROM log_search WHERE raw_start IS NULL OR segments IS NULL OR sample IS NULL LIMIT 17');
   if (!pending.length) { recent.delete(store); return false; }
-  const read = logReader(store);
+  // 仅在原始事件中能逐字节找到检索正文时记录范围。转义或格式不同的旧记录仍走原查询。
+  const read = store.db.prepare(`SELECT body, instr(CAST(payload_json AS BLOB), CAST(body AS BLOB)) AS pos
+    FROM (SELECT payload_json, ${logContent} AS body FROM events WHERE id=?)`);
   const start = performance.now();
-  const batch: { id: string; bits: Uint8Array; sample: string; segments: string }[] = [];
+  const batch: { id: string; bits: Uint8Array; sample: string; segments: string; pos: number; size: number }[] = [];
   for (const { event_id, signature: existing } of pending) {
-    const content = read(event_id);
+    const row = read.get(event_id);
+    const raw = String(row?.body ?? '');
+    const content = raw.toLowerCase();
     batch.push({ id: event_id, bits: existing?.length === bytes ? existing : signature(content), sample: logSample(content),
-      segments: segmentIds(store, content) });
+      segments: segmentIds(store, content), pos: Number(row?.pos ?? 0), size: Buffer.byteLength(raw) });
     if (batch.length === 16 || performance.now() - start >= 12) break;
   }
   if (batch.length === pending.length) recent.delete(store);
-  const update = store.db.prepare('UPDATE log_search SET signature=?,sample=?,segments=? WHERE event_id=? AND (segments IS NULL OR sample IS NULL)');
+  const update = store.db.prepare('UPDATE log_search SET signature=?,sample=?,segments=?,raw_start=?,raw_bytes=? WHERE event_id=? AND (raw_start IS NULL OR segments IS NULL OR sample IS NULL)');
   store.transaction(() => {
-    for (const item of batch) update.run(item.bits, item.sample, item.segments, item.id);
+    for (const item of batch) update.run(item.bits, item.sample, item.segments, item.pos, item.size, item.id);
   });
   return true;
+}
+
+// 上一次命中的位置仅用于选择读取窗口，必须在每条记录各自的正文范围内重新验证。
+// 日志布局不一致时停止猜测，回到全范围字节匹配。大小写等差异仍由原检索规则处理。
+function rangeMatcher(store: Store, needle: string) {
+  const scan = store.db.prepare('SELECT creaone_find(payload_json,?,?,?) AS pos FROM events WHERE id=?');
+  const nearby = store.db.prepare('SELECT instr(creaone_chunk(0,rowid,?,?),CAST(? AS BLOB)) AS pos FROM events WHERE id=?');
+  const width = Buffer.byteLength(needle);
+  let offset = -1;
+  let misses = 0;
+  return (event: string, start: number, size: number) => {
+    if (offset >= 0 && misses < 3 && offset < size && width <= 4096) {
+      const left = Math.max(0, offset - 2048);
+      const length = Math.min(size - left, 4096 + width);
+      const pos = Number(nearby.get(start - 1 + left, length, needle, event)?.pos);
+      if (pos > 0) {
+        offset = left + pos - 1;
+        return true;
+      }
+      misses++;
+    }
+    offset = Number(scan.get(start, size, needle, event)?.pos) - 1;
+    return offset >= 0;
+  };
 }
 
 export function matchLogs(store: Store, terms: string[], workspaceId?: string, check?: () => void) {
@@ -130,8 +158,9 @@ export function matchLogs(store: Store, terms: string[], workspaceId?: string, c
   const confirmed = terms.map(() => new Set<string>());
   const matches = terms.map(() => new Set<string>());
   let read: ReturnType<typeof logReader> | undefined;
-  let confirm: ReturnType<typeof store.db.prepare> | undefined;
-  const sql = 'SELECT event_id,session_id,signature,sample,segments FROM log_search' +
+  let ranged: ReturnType<typeof rangeMatcher> | undefined;
+  let literal: ReturnType<typeof store.db.prepare> | undefined;
+  const sql = 'SELECT event_id,session_id,signature,sample,segments,raw_start,raw_bytes FROM log_search' +
     (workspaceId ? ' WHERE session_id IN (SELECT id FROM sessions WHERE workspace_id=?)' : '');
   for (const row of store.db.prepare(sql).iterate(...(workspaceId ? [workspaceId] : []))) {
     check?.();
@@ -156,10 +185,17 @@ export function matchLogs(store: Store, terms: string[], workspaceId?: string, c
       let found: boolean;
       if (segments.some(key => confirmed[i].has(key))) {
         found = true;
+      } else if (!segments.length && bits && needles.length === 1 && store.incrementalReader && row.raw_start && row.raw_bytes) {
+        ranged ??= rangeMatcher(store, needles[i]);
+        found = ranged(event, Number(row.raw_start), Number(row.raw_bytes));
+        if (!found) {
+          read ??= logReader(store);
+          found = read(event).includes(needles[i]);
+        }
       } else if (!segments.length && bits && needles.length === 1) {
-        confirm ??= store.db.prepare(`SELECT CASE WHEN instr(body,?) THEN NULL ELSE body END AS content
-          FROM (SELECT ${logContent} AS body FROM events WHERE id=?)`);
-        const raw = confirm.get(needles[i], event)?.content;
+        literal ??= store.db.prepare(`SELECT CASE WHEN instr(substr(CAST(payload_json AS BLOB),?,?),CAST(? AS BLOB))
+          THEN NULL ELSE ${logContent} END AS content FROM events WHERE id=?`);
+        const raw = literal.get(row.raw_start, row.raw_start ? row.raw_bytes : 0, needles[i], event)?.content;
         found = raw === null || String(raw ?? '').toLowerCase().includes(needles[i]);
       } else {
         read ??= logReader(store);

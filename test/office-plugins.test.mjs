@@ -359,3 +359,28 @@ test('团队包通过 JSON 与本机 HTTP 增量同步，保留已有供应商�
   assert.equal(extensions.skills.find(skill => skill.pluginId === 'team-meta').source, 'team');
   assert.equal((await api('/mcp'))[0].enabled, false);
 });
+
+test('流式 Excel 保留样式、类型和特殊文本，取消时不写入文件', async t => {
+  const { home, project } = sandbox(t);
+  const store = new Store(home);
+  try {
+    const workspace = store.createWorkspace({ name: '导出项目', kind: 'coding', rootPath: project });
+    const { id } = store.createSession({ workspaceId: workspace.id });
+    const context = { sessionId: id, turnId: 'export', snapshots: new Snapshots(store, home) };
+    const sheet = { name: '汇总', columns: ['标题', '标记', '金额'], rows: [{ 标题: '=A1 & <🌱>', 标记: false, 金额: 12.5 }] };
+    const result = await exportSpreadsheet(project, { path: 'stream.xlsx', sheets: [sheet, sheet] }, context);
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.readFile(result.filePath);
+    const page = book.getWorksheet('汇总 2');
+    assert.equal(page.views[0].ySplit, 1);
+    assert.equal(page.autoFilter, 'A1:C1');
+    assert.equal(page.getRow(1).font.bold, true);
+    assert.deepEqual(page.getRow(2).values.slice(1), ['=A1 & <🌱>', false, 12.5]);
+    const controller = new AbortController();
+    const rows = Array(500).fill({ 标题: '长文本'.repeat(3000) });
+    setImmediate(() => controller.abort());
+    await assert.rejects(exportSpreadsheet(project, { path: 'cancel.xlsx', sheets: [{ ...sheet, rows }] },
+      { ...context, signal: controller.signal }), { name: 'AbortError' });
+    assert.ok(!existsSync(join(project, 'cancel.xlsx')));
+  } finally { store.close(); }
+});

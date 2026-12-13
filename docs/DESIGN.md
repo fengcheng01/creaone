@@ -263,7 +263,7 @@ flowchart TB
 
 | 格式 / 能力 | 推荐纯 Node 选型 | 能力边界与注意事项 |
 | :--- | :--- | :--- |
-| **Excel (`.xlsx` / `.csv`)** | `exceljs`（读写样式与公式支持好）+ `papaparse`（高速 CSV 解析） | 大文件读取默认限制前 N 行预览 + 按 Sheet/列名提取摘要，避免单次将上万行全塞入模型上下文 |
+| **Excel (`.xlsx` / `.csv`)** | `exceljs`（读写样式与公式支持好）+ `papaparse`（高速 CSV 解析） | 预览限行，按工作表和列名提取摘要。Excel 使用流式写入，压缩文件保留在内存中供快照和原子写入使用 |
 | **Word (`.docx`)** | `mammoth`（高保真提取文本与结构为 Markdown/HTML）+ `docx`（按模板结构生成专业 `.docx` 报告） | 可直接将需求评审结论或周报一键导出为排版规范的 Word 文件 |
 | **PDF (`.pdf`)** | `pdfjs-dist` 或 `pdf-parse`（纯 JS 提取分页文本与页码索引） | 对纯文本型 PDF 支持极佳；若遇到纯图片扫描件 PDF，引导触发截图转图片多模态识别 |
 | **数据分析与可视化** | 内置 JS 数据聚合辅助函数 + 前端渲染表格与图表（如 Recharts / ECharts） | 对复杂聚合，Agent 生成只读统计逻辑并在安全受限环境执行汇总后，输出图表配置渲染在右侧面板 |
@@ -565,8 +565,8 @@ creaone/
 | `sessions` | `id`, `workspace_id`, `scene` (`coding` \| `triage` \| `review` \| `office`), `permission_mode`, `title`, `summary_text`, `compacted_before_seq`, `updated_at` | 会话元数据、场景归属、权限模式及换窗压缩摘要 |
 | `events` | `id`, `session_id`, `seq`, `role`, `type`, `payload_json`, `created_at` | 追加式完整会话与工具事件流（用于还原 UI 与断点恢复） |
 | `events_fts` | `session_id`, `content`（FTS5 虚拟表） | 标题、对话与小型工具结果全文检索 |
-| `log_search` | `event_id`、`session_id`、`signature`、`sample`、`segments` | 工具结果 JSON 达到 64 KiB 时异步生成字符位图、首中尾样本及完全相同片段的共享标识。位图只用于排除，样本和已核实的片段内命中可直接确认，其余核对原文 |
-| `artifact_blocks`、`artifact_cache` | 会话、来源、产物 ID、路径、分块内容或大小 | 首次预览时生成压缩分块并记录用量，按生成顺序淘汰。达到 2 MiB 的文件快照差异和工具事件分段解码，达到 512 KiB 的表格事件逐行校验和压缩。首次预览仍读取整条原始字节数据 |
+| `log_search` | `event_id`、`session_id`、`signature`、`sample`、`segments`、`raw_start`、`raw_bytes` | 工具结果 JSON 达到 64 KiB 时异步生成字符位图、首中尾样本及完全相同片段的共享标识。若正文与原始字节一致，记录起点和长度，在该范围内核对关键词。位图只用于排除，样本和已核实的片段内命中可直接确认，其余核对原文 |
+| `artifact_blocks`、`artifact_cache` | 会话、来源、产物 ID、路径、分块内容或大小 | 首次预览时生成压缩分块并记录用量，按生成顺序淘汰。达到 2 MiB 的文件快照差异和工具事件分段解码，达到 512 KiB 的表格事件逐行校验和压缩。macOS 工作线程使用 SQLite 增量 BLOB 接口，每次最多读取 512 KiB。其他平台使用 SQL 分块返回。导出按选中顺序逐行解压并写入 Excel |
 | `session_harness_bindings` | `session_id`, `harness_id`, `external_session_id`, `last_synced_seq` | 会话与外部引擎的绑定、外部会话标识及跨引擎交接的同步位点 |
 | `git_checkpoints` | `id`, `session_id`, `turn_id`, `harness_id`, `repo_root`, `before_tree`, `after_tree`, `files_json`, `reverted` | 每轮 Git 检查点、变更文件清单与回滚状态 |
 | `agent_tasks` | `id`, `session_id`, `parent_turn_id`, `master_harness`, `worker_harness`, `role`, `mode`, `status`, `worktree_path`, `worktree_branch`, `base_tree`, `files_json` | 后台 Worker 任务、隔离 Worktree 与合入状态 |

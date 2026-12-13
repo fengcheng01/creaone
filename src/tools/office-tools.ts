@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
+import { Writable } from 'node:stream';
+import { setImmediate } from 'node:timers/promises';
 import { AlignmentType, Document, HeadingLevel, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType } from 'docx';
 import ExcelJS from 'exceljs';
 import type { CellValue } from 'exceljs';
@@ -40,7 +42,7 @@ export const officeInputs = {
   emit_review_checklist: reviewChecklistSchema.refine(withinPreviewLimit, '评审清单数据过大'),
 };
 
-type Sheet = { name: string; columns: string[]; rows: Record<string, unknown>[] };
+type Sheet = { name: string; columns: string[]; rows: Iterable<Record<string, unknown>> };
 type Section = z.infer<typeof officeInputs.office_export_word>['sections'][number];
 type PreviewCell = z.infer<typeof cell>;
 type ExportContext = {
@@ -211,8 +213,23 @@ function cellText(value: unknown) {
   return (typeof value === 'string' ? value : JSON.stringify(value) ?? '').slice(0, 32_767);
 }
 
-async function makeExcel(sheets: Sheet[]) {
-  const workbook = new ExcelJS.Workbook();
+async function makeExcel(sheets: Sheet[], signal?: AbortSignal) {
+  // 保留最终压缩文件供快照和原子写入使用，不保留工作表对象或全局字符串表。
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  const stream = new Writable({
+    write(chunk: Buffer, _, done) {
+      bytes += chunk.length;
+      if (bytes <= maxOfficeBytes) chunks.push(chunk);
+      done();
+    },
+  });
+  const check = () => {
+    signal?.throwIfAborted();
+    if (bytes > maxOfficeBytes) throw new ApiError(40001, '导出文件超过大小限制');
+  };
+  check();
+  const workbook = new ExcelJS.stream.xlsx.WorkbookWriter({ stream, useStyles: true, useSharedStrings: false });
   const used = new Set<string>();
   for (const { name, columns, rows } of sheets) {
     const base = name.replace(/[\\/*?:[\]]/gu, ' ').trim().replace(/^'+|'+$/gu, '').slice(0, 31).replace(/'+$/u, '') || '表格';
@@ -227,14 +244,29 @@ async function makeExcel(sheets: Sheet[]) {
     sheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
     sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF28445E' } };
     sheet.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: columns.length } };
+    sheet.getRow(1).commit();
+    let pending = 0;
     for (const row of rows) {
       sheet.addRow(columns.map(column => {
         const value = Object.hasOwn(row, column) ? row[column] : null;
-        return value == null || typeof value === 'boolean' || typeof value === 'number' ? value : cellText(value);
-      }));
+        pending += 40;
+        if (value == null || typeof value === 'boolean' || typeof value === 'number') return value;
+        const text = cellText(value);
+        pending += text.length;
+        return text;
+      })).commit();
+      if (pending >= 128 * 1024) {
+        // 让 ZIP 压缩及取消请求有机会执行。
+        await setImmediate();
+        check();
+        pending = 0;
+      }
     }
+    sheet.commit();
   }
-  return Buffer.from(await workbook.xlsx.writeBuffer());
+  await workbook.commit();
+  check();
+  return Buffer.concat(chunks, bytes);
 }
 
 function wordTable({ columns, rows }: NonNullable<Section['table']>) {
@@ -298,9 +330,9 @@ function saveExport(rootPath: string | null, path: string, bytes: Buffer, contex
   return { filePath, bytes: bytes.length };
 }
 
-export async function exportExcelToWorkspace(rootPath: string | null, payload: Input<'exportExcel'>, context: ExportContext) {
+export async function exportExcelToWorkspace(rootPath: string | null, payload: Omit<Input<'exportExcel'>, 'rows'> & Pick<Sheet, 'rows'>, context: ExportContext) {
   const name = exportName(payload.title, '.xlsx', payload.fileName);
-  const bytes = await makeExcel([{ ...payload, name: payload.title }]);
+  const bytes = await makeExcel([{ ...payload, name: payload.title }], context.signal);
   return saveExport(rootPath, name, bytes, context);
 }
 
@@ -320,7 +352,7 @@ function officePath(root: string, input: string, extension: string, context: Exp
 
 export async function exportSpreadsheet(root: string, input: z.infer<typeof officeInputs.office_export_spreadsheet>, context: ExportContext) {
   const file = officePath(root, input.path, '.xlsx', context);
-  return saveExport(root, relative(root, file), await makeExcel(input.sheets), context);
+  return saveExport(root, relative(root, file), await makeExcel(input.sheets, context.signal), context);
 }
 
 export async function exportWord(root: string, input: z.infer<typeof officeInputs.office_export_word>, context: ExportContext) {

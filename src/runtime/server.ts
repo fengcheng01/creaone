@@ -22,6 +22,7 @@ import type {
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
 import { DatabaseJobs } from '../storage/database-jobs.ts';
+import { cachedTableExport } from '../storage/artifact-blocks.ts';
 import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../storage/artifact-view.ts';
 import { publicAgentTask, Store } from '../storage/db.ts';
 import type { StoredAcpHarness } from '../storage/db.ts';
@@ -261,7 +262,7 @@ export async function startRuntime({
       indexTimer = undefined;
       if (compacting) return scheduleIndex();
       try {
-        if (store.get('SELECT 1 FROM log_search WHERE segments IS NULL OR sample IS NULL LIMIT 1') && await jobs.run({ type: 'index' })) {
+        if (store.get('SELECT 1 FROM log_search WHERE raw_start IS NULL OR segments IS NULL OR sample IS NULL LIMIT 1') && await jobs.run({ type: 'index' })) {
           scheduleIndex(12);
         }
       } catch {
@@ -770,9 +771,13 @@ export async function startRuntime({
         };
         if (nested === 'table') {
           const { eventId, indices } = await readBody(req, schemas.exportTableRows);
-          const { title, columns, rows } = tableDetail(store, id, eventId);
-          if (indices.some(index => index >= rows.length)) throw badRequest();
-          return send(res, await exportExcelToWorkspace(root, { title, columns, rows: indices.map(index => rows[index]) }, context));
+          let table = cachedTableExport(store, id, eventId, indices);
+          if (!table) {
+            await queryDatabase(res, { type: 'page', kind: 'table', sessionId: id, id: eventId, query: 'page=0' });
+            table = cachedTableExport(store, id, eventId, indices);
+            if (!table) throw new ApiError(40901, '表格缓存已更新，请重试');
+          }
+          return send(res, await exportExcelToWorkspace(root, table, context));
         }
         const result = nested === 'excel'
           ? await exportExcelToWorkspace(root, await readBody(req, schemas.exportExcel), context)
