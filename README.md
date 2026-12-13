@@ -168,6 +168,9 @@ npm run benchmark:writes
 
 # Electron 历史日志全文检索与两份超大产物并发首屏，核对索引持久化和预览末页
 npm run benchmark:search
+
+# Electron 四份百万行产物同时预览，采样主进程常驻内存并核对末页
+npm run benchmark:preview-memory
 ```
 
 推送到 `main` 或提交以 `main` 为目标的 PR 后，[CI 工作流](./.github/workflows/ci.yml)会在 Windows 和 macOS 上运行 ESLint、类型检查、前后端单测、构建和冒烟测试。Windows CI 还会运行 Electron 实窗验证。

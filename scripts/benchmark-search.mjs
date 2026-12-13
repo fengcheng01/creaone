@@ -61,12 +61,16 @@ void app.whenReady().then(async () => {
     const shortMs = await timed('末尾');
     const multiMs = await timed('构建记录 失败 Needle');
     const missMs = await timed('absent-word-392', list => assert.equal(list.length, 0));
-    const commonMs = await timed('warnings', list => assert.equal(list.length, 100));
+    const all = list => assert.equal(list.length, 100);
+    const commonMs = await timed('warnings', all);
+    const middleMs = await timed('component-2345.ts', all);
+    const repeatMs = await timed('COMPONENT-2345.ts', all);
+    const commonPairMs = await timed('checked warnings', all);
     await jobs.close();
     jobs = new DatabaseJobs(home);
     const restartMs = await timed('生成失败');
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
-      before, coldMs, logMs: log.ms, diffMs: patch.ms, indexMs, shortMs, multiMs, missMs, commonMs, restartMs, after: dbSize(),
+      before, coldMs, logMs: log.ms, diffMs: patch.ms, indexMs, shortMs, multiMs, missMs, commonMs, middleMs, repeatMs, commonPairMs, restartMs, after: dbSize(),
     }));
   } finally { await jobs.close(); }
 }).then(() => 0, error => {

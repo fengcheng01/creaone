@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Store } from '../src/storage/db.ts';
 import { artifactPage } from '../src/storage/artifact-blocks.ts';
-import { formatToolText } from '../common/tool-text.ts';
+import { largeText } from '../src/storage/artifact-text.ts';
+import { formatToolText, toolPageOffsets } from '../common/tool-text.ts';
 
 function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), 'creaone-blocks-'));
@@ -94,4 +95,51 @@ test('表格按字节和行数分块，搜索排序跨页且图表维持原始�
   assert.deepEqual(read('table', event, 0, { q: '不存在' }).rows, []);
   assert.throws(() => read('table', event, 0, {}, other), { code: 40401 });
   assert.throws(() => read('table', event, 0, { column: 'missing', dir: 'asc' }), { code: 40001 });
+});
+
+test('大工具流式解码保留跨 128 KiB 边界的 UTF-8、反斜杠、引号和 Unicode 转义，逐页与全文一致', t => {
+  const { store, id, read } = fixture(t);
+  const chunk = 128 * 1024;
+  const escaped = ['🌱', '汉', '\n', '"', '\\', '\u0001', '\u001a', '\u0000', '\t', '\r\n', '\\u0001', '连续\\\\\\"'];
+  const body = '起始\n' + 'x'.repeat(chunk - 9) + '🌱' +
+    escaped.map((value, i) => 'y'.repeat(chunk - (i % 5) - 4) + value).join('') +
+    '日志🌱\r\n'.repeat(90000) + 'END';
+  for (const [kind, data] of [['args', { path: '输入', text: body, count: 2 }], ['output', body]]) {
+    const owner = store.append(id, 'tool', kind === 'args' ? 'tool_call' : 'tool_result', { [kind]: data });
+    const chunks = largeText(store, id, kind, owner, '');
+    assert.ok(chunks);
+    const expected = formatToolText(data);
+    const offsets = toolPageOffsets(expected);
+    assert.equal(read(kind, owner, 0).pages, offsets.length);
+    for (const [n, start] of offsets.entries()) {
+      assert.equal(read(kind, owner, n).text, expected.slice(start, offsets[n + 1]));
+    }
+  }
+});
+
+test('大文件差异可拼回原文，复杂 JSON 及多长字段保留标准格式，取消时不留下分块', t => {
+  const { store, id, other, read, count } = fixture(t);
+  const text = '+a\r\n'.repeat(32767) + '+b🌱' + 'x'.repeat(20000) + '\r\n+新行🌱\n'.repeat(180000) + '+结束';
+  store.run("INSERT INTO file_snapshots VALUES('big',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?)",
+    id, text, new Date().toISOString());
+  const params = { source: 'file_snapshot', path: 'file.ts' };
+  assert.ok(largeText(store, id, params.source, 'big', params.path));
+  assert.equal(largeText(store, other, params.source, 'big', params.path), undefined);
+  assert.equal(largeText(store, id, params.source, 'big', 'other.ts'), undefined);
+  let calls = 0;
+  assert.throws(() => artifactPage(store, id, 'diff', 'big', new URLSearchParams({ page: '0', ...params }), () => {
+    if (++calls === 100) throw new Error('abort');
+  }), /abort/);
+  assert.equal(count(), 0);
+  const { pages } = read('diff', 'big', 0, params);
+  const parts = Array.from({ length: pages }, (_, n) => read('diff', 'big', n, params).text);
+  assert.ok(parts.every(s => s.isWellFormed() && s.length <= 16385 && !s.endsWith('\r')));
+  assert.ok(parts.join('') === text);
+  for (const output of [{ nested: { text } }, { a: text, b: 'b'.repeat(80000) }, { a: 'x'.repeat(2100000) }]) {
+    const owner = store.append(id, 'tool', 'tool_result', { output });
+    assert.equal(largeText(store, id, 'output', owner, ''), undefined);
+    const expected = formatToolText(output);
+    const offsets = toolPageOffsets(expected);
+    assert.equal(read('output', owner, offsets.length - 1).text, expected.slice(offsets.at(-1)));
+  }
 });

@@ -261,7 +261,7 @@ export async function startRuntime({
       indexTimer = undefined;
       if (compacting) return scheduleIndex();
       try {
-        if (store.get('SELECT 1 FROM log_search WHERE signature IS NULL LIMIT 1') && await jobs.run({ type: 'index' })) {
+        if (store.get('SELECT 1 FROM log_search WHERE sample IS NULL LIMIT 1') && await jobs.run({ type: 'index' })) {
           scheduleIndex(12);
         }
       } catch {

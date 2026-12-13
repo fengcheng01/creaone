@@ -11,7 +11,8 @@ const { listPackage, statFile } = builderRequire('@electron/asar');
 const archive = join(resources, 'app.asar');
 const paths = listPackage(archive).map(path => path.replaceAll('\\', '/'));
 for (const file of ['electron/dist/electron/main.js', 'electron/dist/electron/preload.cjs',
-  'electron/dist/src/storage/database-worker.js', 'electron/dist/src/storage/log-search.js', 'renderer/dist/index.html']) {
+  'electron/dist/src/storage/database-worker.js', 'electron/dist/src/storage/log-search.js',
+  'electron/dist/src/storage/artifact-text.js', 'renderer/dist/index.html']) {
   assert.ok(paths.includes('/' + file), '打包缺少 ' + file);
 }
 const pdfEntry = paths.find(path => /^\/node_modules\/unpdf\/dist\/.*\.(?:mjs|cjs)$/u.test(path));

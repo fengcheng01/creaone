@@ -84,9 +84,8 @@ const schema = /* sql */ `
   );
   CREATE TABLE IF NOT EXISTS log_search (
     event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
-    session_id TEXT NOT NULL, signature BLOB
+    session_id TEXT NOT NULL, signature BLOB, sample TEXT
   );
-  CREATE INDEX IF NOT EXISTS log_pending ON log_search(event_id) WHERE signature IS NULL;
   CREATE TRIGGER IF NOT EXISTS queue_large_log AFTER INSERT ON events
   WHEN new.type='tool_result' AND octet_length(new.payload_json)>=${logThreshold}
   BEGIN INSERT INTO log_search(event_id,session_id) VALUES(new.id,new.session_id); END;
@@ -226,6 +225,9 @@ export function migrate(db: DatabaseSync): void {
     const upgradeCache = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_cache'").get();
     const upgradeSearch = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_search'").get();
     db.exec(schema);
+    addMissingColumns(db, 'log_search', { sample: 'TEXT' });
+    db.exec(`DROP INDEX IF EXISTS log_pending;
+      CREATE INDEX IF NOT EXISTS log_samples_pending ON log_search(event_id) WHERE sample IS NULL`);
     if (upgradeSearch) {
       db.exec(`INSERT INTO log_search(event_id,session_id) SELECT id,session_id FROM events
         WHERE type='tool_result' AND octet_length(payload_json)>=${logThreshold};

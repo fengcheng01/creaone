@@ -4,6 +4,7 @@ import type { TablePreviewPayload } from '../shared/contract.ts';
 import { compareCells, matchesRow, resolveChartSpec, tablePageSize, toFiniteNumber } from '../../common/table-view.ts';
 import type { TablePage, TableSort } from '../../common/table-view.ts';
 import { formatToolText, toolPageOffsets } from '../../common/tool-text.ts';
+import { largeText } from './artifact-text.ts';
 import { diffDetail, tableDetail, toolDetail } from './artifact-view.ts';
 import type { Store } from './db.ts';
 
@@ -21,7 +22,8 @@ function blockWriter(store: Store, key: Key, check?: () => void) {
   return {
     add(value: string) {
       check?.();
-      const block = deflateRawSync(value, { level: 1 });
+      // zlib 默认的 16 KiB 输出缓冲会被每个短块的视图持有，直到整份产物写完。
+      const block = Buffer.from(deflateRawSync(value, { level: 1, chunkSize: 1024 }));
       blocks.push(block);
       bytes += block.byteLength;
     },
@@ -81,12 +83,21 @@ function diffOffsets(text: string, check?: () => void) {
   return offsets;
 }
 
-function indexText(store: Store, key: Key, text: string, validate: () => void, check?: () => void) {
-  const offsets = key[1] === 'args' || key[1] === 'output' ? toolPageOffsets(text) : diffOffsets(text, check);
+function indexText(store: Store, key: Key, chunks: Iterable<string>, validate: () => void, check?: () => void) {
   const write = blockWriter(store, key, check);
-  offsets.forEach((start, part) => write.add(text.slice(start, offsets[part + 1])));
-  write.save(String(offsets.length), validate);
-  return offsets.length;
+  let pages = 0;
+  let tail = '';
+  for (const chunk of chunks) {
+    const text = tail + chunk;
+    const offsets = key[1] === 'args' || key[1] === 'output' ? toolPageOffsets(text) : diffOffsets(text, check);
+    // 保留最后一个尚未定界的页面，跨块换行与代理对仍按原有规则分页。
+    for (let i = 1; i < offsets.length; i++) write.add(text.slice(offsets[i - 1], offsets[i]));
+    pages += offsets.length - 1;
+    tail = text.slice(offsets.at(-1)!);
+  }
+  write.add(tail);
+  write.save(String(pages + 1), validate);
+  return pages + 1;
 }
 
 function indexTable(store: Store, key: Key, table: TablePreviewPayload, check?: () => void) {
@@ -159,9 +170,13 @@ export function artifactPage(store: Store, sessionId: string, kind: 'output' | '
   const readBlock = blockReader(store, key);
   let pages = Number(readBlock(-1));
   if (!pages) {
-    const text = kind === 'diff' ? diffDetail(store, sessionId, id, params)
-      : formatToolText(toolDetail(store, sessionId, id, kind));
-    pages = indexText(store, key, text, () => {
+    const chunks = largeText(store, ...key, check);
+    let text = '';
+    if (!chunks) {
+      text = kind === 'diff' ? diffDetail(store, sessionId, id, params)
+        : formatToolText(toolDetail(store, sessionId, id, kind));
+    }
+    pages = indexText(store, key, chunks ?? [text], () => {
       if (kind !== 'diff') return checkEvent(store, key);
       if (source === 'file_snapshot') {
         if (!store.get('SELECT 1 FROM file_snapshots WHERE session_id=? AND id=?', sessionId, id)) throw new ApiError(40401, '快照已删除');

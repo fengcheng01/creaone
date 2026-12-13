@@ -565,8 +565,8 @@ creaone/
 | `sessions` | `id`, `workspace_id`, `scene` (`coding` \| `triage` \| `review` \| `office`), `permission_mode`, `title`, `summary_text`, `compacted_before_seq`, `updated_at` | 会话元数据、场景归属、权限模式及换窗压缩摘要 |
 | `events` | `id`, `session_id`, `seq`, `role`, `type`, `payload_json`, `created_at` | 追加式完整会话与工具事件流（用于还原 UI 与断点恢复） |
 | `events_fts` | `session_id`, `content`（FTS5 虚拟表） | 标题、对话与小型工具结果全文检索 |
-| `log_search` | `event_id`、`session_id`、`signature` | 工具结果 JSON 达到 64 KiB 时异步生成字符位图。跳过不可能命中的日志，核对候选原文，未建索引时直接检查原文 |
-| `artifact_blocks`、`artifact_cache` | 会话、来源、产物 ID、路径、分块内容或大小 | 首次预览时生成压缩分块并记录用量，按生成顺序淘汰 |
+| `log_search` | `event_id`、`session_id`、`signature`、`sample` | 工具结果 JSON 达到 64 KiB 时异步生成字符位图与首、中、尾文本样本。片段可确认命中，位图可排除，其他情况核对原文 |
+| `artifact_blocks`、`artifact_cache` | 会话、来源、产物 ID、路径、分块内容或大小 | 首次预览时生成压缩分块并记录用量，按生成顺序淘汰。大型文件快照差异和部分工具文本分段解码 |
 | `session_harness_bindings` | `session_id`, `harness_id`, `external_session_id`, `last_synced_seq` | 会话与外部引擎的绑定、外部会话标识及跨引擎交接的同步位点 |
 | `git_checkpoints` | `id`, `session_id`, `turn_id`, `harness_id`, `repo_root`, `before_tree`, `after_tree`, `files_json`, `reverted` | 每轮 Git 检查点、变更文件清单与回滚状态 |
 | `agent_tasks` | `id`, `session_id`, `parent_turn_id`, `master_harness`, `worker_harness`, `role`, `mode`, `status`, `worktree_path`, `worktree_branch`, `base_tree`, `files_json` | 后台 Worker 任务、隔离 Worktree 与合入状态 |

@@ -123,3 +123,47 @@ test('取消已派发的检索和预览，停止压缩且不残留半份缓存',
   }), /cancel/);
   assert.equal(db.get('SELECT count(*) n FROM artifact_blocks').n, 0);
 });
+
+test('短样本和最近的精确命中跳过原文查询，跨样本不误报，不缓存整个会话结果', t => {
+  const { db, id } = fixture(t);
+  const text = 'Warnings🌱' + '首'.repeat(8000) + '工具ÄÖ-1' + '内'.repeat(24000) + '末尾校验';
+  db.append(id, 'tool', 'tool_result', { output: text });
+  indexLogs(db);
+  const sample = db.get('SELECT sample FROM log_search').sample;
+  assert.ok(Buffer.byteLength(sample) <= 290 && !sample.includes('\uFFFD'));
+  const probe = t.mock.method(db.db, 'prepare');
+  const reads = () => probe.mock.calls.filter(c => c.arguments[0].includes('payload_json')).length;
+  const find = q => db.sessions('personal', q).map(s => s.id);
+  assert.deepEqual(find('WARNINGS🌱 校验'), [id]);
+  assert.equal(reads(), 0);
+  assert.deepEqual(find('工具äö-1'), [id]);
+  assert.equal(reads(), 1);
+  assert.deepEqual(find('工具ÄÖ-1'), [id]);
+  assert.equal(reads(), 1);
+  assert.deepEqual(find('首内'), []);
+  const extra = db.createSession({ workspaceId: 'personal' }).id;
+  db.append(extra, 'tool', 'tool_result', { output: text });
+  assert.deepEqual(find('工具äö-1').sort(), [id, extra].sort());
+  db.deleteSession(id);
+  assert.deepEqual(find('工具äö-1'), [extra]);
+});
+
+test('旧位图升级期间仍可查询，后台补样本后重启可用', t => {
+  const { db, home, id, append } = fixture(t);
+  append('服务就绪');
+  indexLogs(db);
+  db.db.exec(`DROP INDEX log_samples_pending; ALTER TABLE log_search DROP COLUMN sample;
+    CREATE INDEX log_pending ON log_search(event_id) WHERE signature IS NULL`);
+  db.close();
+  const migrated = new Store(home);
+  try {
+    assert.equal(migrated.sessions(undefined, '服务就绪')[0].id, id);
+    assert.equal(indexLogs(migrated), true);
+    assert.equal(indexLogs(migrated), false);
+  } finally { migrated.close(); }
+  const reopened = new Store(home);
+  try {
+    assert.ok(reopened.get('SELECT sample FROM log_search').sample.includes('服务就绪'));
+    assert.equal(reopened.sessions(undefined, '服务就绪')[0].id, id);
+  } finally { reopened.close(); }
+});
