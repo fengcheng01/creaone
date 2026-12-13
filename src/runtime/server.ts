@@ -574,6 +574,16 @@ export async function startRuntime({
           return send(res, attachments.save(id, input, store.sentAttachmentIds(id)));
         }
         if (method === 'GET' && action === 'browser') return send(res, browser.get(id));
+        if (method === 'GET' && action === 'history') {
+          const cursor = url.searchParams.get('before');
+          if (cursor !== null && (!/^[1-9]\d*$/u.test(cursor) || !Number.isSafeInteger(Number(cursor)))) throw badRequest();
+          const page = store.historyPage(id, cursor === null ? undefined : Number(cursor));
+          const turnIds = new Set<string>();
+          for (const { payload } of page.events) {
+            if (typeof payload.turnId === 'string') turnIds.add(payload.turnId);
+          }
+          return send(res, { ...page, usage: budgets.list(id, [...turnIds]) });
+        }
         if (method === 'GET' && action === 'events') return send(res, store.workbenchEvents(id));
         if (method === 'PATCH' && action === 'reviews') {
           const input = await readBody(req, schemas.reviewEdit);

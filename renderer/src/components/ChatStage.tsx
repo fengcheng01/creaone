@@ -4,7 +4,7 @@
  * L2/L3 风险审批卡、会话压缩摘要卡、/ 斜杠命令面板、右下角模型选择器与底部 Harness 遥测栏
  */
 
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp, Bug, ChevronDown, ClipboardCheck, CodeXml, FileText, ListPlus, Paperclip,
   ShieldCheck, ShieldAlert, Square, Workflow
@@ -31,6 +31,7 @@ import {
   MessageAttachments,
   type LightboxImageItem
 } from "./AttachmentPreview";
+import { HistoryBlock } from "./HistoryBlock";
 import { UsageBadge } from "./UsageBadge";
 import { MessageQueueBar } from "./MessageQueueBar";
 import { MarkdownRenderer } from "./MarkdownRenderer";
@@ -97,6 +98,7 @@ import {
   ORCHESTRATION_ROLE_META,
   WORKFLOW_MODE_OPTIONS,
   filterWorkflowRunsBySession,
+  isWorkflowRunActive,
   parseOrchestrateCommand,
   resolveModeRequiredRoles,
   sortWorkflowRunsForTimeline
@@ -845,7 +847,9 @@ export const ChatStage: React.FC = () => {
     activeScene,
     activePermissionMode,
     scenes,
-    chatEntries,
+    chatEntries: liveEntries,
+    history,
+    loadEarlier,
     loadingSessionData,
     isStreaming,
     sessionStats,
@@ -908,6 +912,9 @@ export const ChatStage: React.FC = () => {
     pushToast
   } = useWorkbench();
 
+  const chatEntries = useMemo(() => history.pages.length
+    ? history.pages.flat().concat(liveEntries) : liveEntries, [history.pages, liveEntries]);
+  const historyStart = history.before !== null && chatEntries[0]?.createdAt ? Date.parse(chatEntries[0].createdAt) : 0;
   const activeDraftSessionId = activeSession?.id ?? null;
   const visibleSession = useRef(activeDraftSessionId);
   visibleSession.current = activeDraftSessionId;
@@ -1053,12 +1060,12 @@ export const ChatStage: React.FC = () => {
         const list = grouped.get(task.parentTurnId) ?? [];
         list.push(task);
         grouped.set(task.parentTurnId, list);
-      } else {
+      } else if (isAgentTaskActive(task.status) || !(Date.parse(task.createdAt) < historyStart)) {
         orphans.push(task);
       }
     }
     return { tasksByTurnId: grouped, orphanTasks: orphans };
-  }, [chatEntries, sessionTasks]);
+  }, [chatEntries, sessionTasks, historyStart]);
 
   /** 未挂到任何对话轮次上的会话级孤立审批（例如编排流水线 Worker 触发的审批） */
   const orphanApprovals = useMemo<PendingApprovalRecord[]>(
@@ -1089,6 +1096,7 @@ export const ChatStage: React.FC = () => {
     );
     sortedRuns.forEach((run, idx) => {
       const parsed = run.createdAt ? Date.parse(run.createdAt) : Number.NaN;
+      if (parsed < historyStart && !isWorkflowRunActive(run.status)) return;
       items.push({
         kind: "workflow",
         key: `wf-${run.id}`,
@@ -1100,7 +1108,22 @@ export const ChatStage: React.FC = () => {
 
     items.sort((a, b) => (a.ts !== b.ts ? a.ts - b.ts : a.order - b.order));
     return items;
-  }, [chatEntries, sessionWorkflows, activeSession?.id]);
+  }, [chatEntries, sessionWorkflows, activeSession?.id, historyStart]);
+
+  const timelineBlocks = useMemo(() => {
+    const starts = new Set([...history.pages, liveEntries].map(page => page[0]?.id));
+    const blocks: { key: string; items: typeof timelineItems; pinned: boolean }[] = [];
+    for (const item of timelineItems) {
+      if (!blocks.length || (item.kind === "entry" && starts.has(item.entry.id))) {
+        blocks.push({ key: item.key, items: [], pinned: false });
+      }
+      const block = blocks[blocks.length - 1];
+      block.items.push(item);
+      if (item.kind === "workflow" ? isWorkflowRunActive(item.run.status)
+        : item.entry.isStreaming || item.entry.approvals.some(a => a.status === "pending")) block.pinned = true;
+    }
+    return blocks;
+  }, [timelineItems, history.pages, liveEntries]);
 
   const handleOpenTaskDiffPanel = useCallback(() => {
     if (rightCollapsed) {
@@ -1142,20 +1165,43 @@ export const ChatStage: React.FC = () => {
   /** 仅当用户停留在底部附近时才自动跟随新消息；用户上滚查看历史时不被强制拉回底部 */
   const chatStickToBottomRef = useRef(true);
   const chatPrevSessionRef = useRef<string | undefined>(undefined);
+  const [showLatest, setShowLatest] = useState(false);
+  const anchor = useRef<{ node: HTMLElement; top: number } | null>(null);
+  const requestEarlier = () => {
+    const node = chatScrollRef.current?.querySelector<HTMLElement>(".history-block");
+    if (!node || history.loading || anchor.current) return;
+    anchor.current = { node, top: node.getBoundingClientRect().top };
+    chatStickToBottomRef.current = false;
+    void loadEarlier();
+  };
+  useLayoutEffect(() => {
+    if (history.loading) return;
+    const previous = anchor.current;
+    anchor.current = null;
+    const el = chatScrollRef.current;
+    if (previous && el?.contains(previous.node)) {
+      el.scrollTop += previous.node.getBoundingClientRect().top - previous.top;
+    }
+  }, [history]);
+
   const handleChatScroll = () => {
     const el = chatScrollRef.current;
     if (!el) return;
-    chatStickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+    chatStickToBottomRef.current = gap < 120;
+    setShowLatest(gap > el.clientHeight);
   };
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = chatScrollRef.current;
     if (!el) return;
     const sessionChanged = chatPrevSessionRef.current !== activeSession?.id;
     chatPrevSessionRef.current = activeSession?.id;
-    if (sessionChanged || chatStickToBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
+    if (sessionChanged || loadingSessionData) {
+      chatStickToBottomRef.current = true;
+      setShowLatest(false);
     }
-  }, [chatEntries, sessionWorkflows, activeSession?.id]);
+    if (chatStickToBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [liveEntries, sessionWorkflows, activeSession?.id, loadingSessionData]);
 
   /** 点击外部关闭场景、引擎、权限与模型选择气泡 */
   useEffect(() => {
@@ -1747,6 +1793,94 @@ export const ChatStage: React.FC = () => {
     void handleSend();
   };
 
+  const renderTimelineItem = (item: (typeof timelineItems)[number]) => {
+    if (item.kind === "workflow") {
+      return (
+        <WorkflowRunCard
+          key={item.key}
+          run={item.run}
+          harnesses={harnesses}
+          onApprove={approveWorkflow}
+          onAbort={abortWorkflow}
+          onExport={exportWorkflowMarkdown}
+          onOpenDiffPanel={handleOpenTaskDiffPanel}
+          onOpenStudio={() => openOrchestratorStudio("runtime", null, item.run.id)}
+          onOpenDoc={(title, content) => setDocViewer({ title, content })}
+          onLinkError={handleLinkError}
+        />
+      );
+    }
+    const entry = item.entry;
+    return entry.role === "system" && entry.type === "session_compacted" ? (
+      <CompactedSummaryCard key={entry.id} entry={entry} />
+    ) : entry.role === "system" && entry.type === "harness_switched" ? (
+      <HarnessSwitchedCard key={entry.id} entry={entry} harnesses={harnesses} />
+    ) : entry.role === "system" ? (
+      <div key={entry.id} className="msg-row anim-in">
+        <div className="compact-divider">
+          <div className="compact-summary-body expanded">{entry.content}</div>
+        </div>
+      </div>
+    ) : entry.role === "user" ? (
+      <div key={entry.id} className="msg-row anim-in">
+        <div className="msg-user-wrap">
+          <div className="msg-user">
+            <div>{renderInlineCodeText(entry.content)}</div>
+            <MessageAttachments
+              attachments={entry.attachments}
+              attachedFiles={entry.attachedFiles}
+              sessionId={activeSession?.id}
+              resolveImageUrl={resolveAttachmentImageUrl}
+              onOpenLightbox={handleOpenLightbox}
+            />
+            {entry.skillNames && entry.skillNames.length > 0 && (
+              <div className="msg-user-attachments">
+                {entry.skillNames.map((sk) => (
+                  <span key={sk} className="tag-chip skill">
+                    ⚡ {sk}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="msg-user-actions" role="group" aria-label="用户消息操作">
+            <button
+              type="button"
+              className={`msg-action-btn ${copiedUserEntryId === entry.id ? "copied" : ""}`}
+              onClick={() => void handleCopyUserMessage(entry)}
+              title="复制该条消息文本"
+            >
+              {copiedUserEntryId === entry.id ? "✓ 已复制" : "复制"}
+            </button>
+            <button
+              type="button"
+              className={`msg-action-btn ${editingMessageMeta?.entryId === entry.id ? "active" : ""}`}
+              onClick={() => handleEditUserMessage(entry)}
+              title="回填到输入框修改后重新发送"
+            >
+              编辑
+            </button>
+          </div>
+        </div>
+      </div>
+    ) : (
+      <AssistantMessageCard
+        key={entry.id}
+        entry={entry}
+        scenes={scenes}
+        harnesses={harnesses}
+        tasks={entry.turnId ? (tasksByTurnId.get(entry.turnId) ?? EMPTY_TASKS) : EMPTY_TASKS}
+        taskProgressMap={taskProgressMap}
+        streamingBusy={isStreaming || sending}
+        onContinueSteps={handleContinueRemainingSteps}
+        onLinkError={handleLinkError}
+        onResolveApproval={resolveApproval}
+        onCancelTask={cancelAgentTask}
+        onViewDiff={handleOpenTaskDiffPanel}
+      />
+    );
+  };
+
   return (
     <main className={`main-stage ${welcome ? "welcome" : ""}`}>
       {/* Prompt Cache 延迟生效提示条 */}
@@ -1782,93 +1916,18 @@ export const ChatStage: React.FC = () => {
             </div>
           )
         ) : (
-          timelineItems.map((item) => {
-            if (item.kind === "workflow") {
-              return (
-                <WorkflowRunCard
-                  key={item.key}
-                  run={item.run}
-                  harnesses={harnesses}
-                  onApprove={approveWorkflow}
-                  onAbort={abortWorkflow}
-                  onExport={exportWorkflowMarkdown}
-                  onOpenDiffPanel={handleOpenTaskDiffPanel}
-                  onOpenStudio={() => openOrchestratorStudio("runtime", null, item.run.id)}
-                  onOpenDoc={(title, content) => setDocViewer({ title, content })}
-                  onLinkError={handleLinkError}
-                />
-              );
-            }
-            const entry = item.entry;
-            return entry.role === "system" && entry.type === "session_compacted" ? (
-              <CompactedSummaryCard key={entry.id} entry={entry} />
-            ) : entry.role === "system" && entry.type === "harness_switched" ? (
-              <HarnessSwitchedCard key={entry.id} entry={entry} harnesses={harnesses} />
-            ) : entry.role === "system" ? (
-              <div key={entry.id} className="msg-row anim-in">
-                <div className="compact-divider">
-                  <div className="compact-summary-body expanded">{entry.content}</div>
-                </div>
-              </div>
-            ) : entry.role === "user" ? (
-              <div key={entry.id} className="msg-row anim-in">
-                <div className="msg-user-wrap">
-                  <div className="msg-user">
-                    <div>{renderInlineCodeText(entry.content)}</div>
-                    <MessageAttachments
-                      attachments={entry.attachments}
-                      attachedFiles={entry.attachedFiles}
-                      sessionId={activeSession?.id}
-                      resolveImageUrl={resolveAttachmentImageUrl}
-                      onOpenLightbox={handleOpenLightbox}
-                    />
-                    {entry.skillNames && entry.skillNames.length > 0 && (
-                      <div className="msg-user-attachments">
-                        {entry.skillNames.map((sk) => (
-                          <span key={sk} className="tag-chip skill">
-                            ⚡ {sk}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  <div className="msg-user-actions" role="group" aria-label="用户消息操作">
-                    <button
-                      type="button"
-                      className={`msg-action-btn ${copiedUserEntryId === entry.id ? "copied" : ""}`}
-                      onClick={() => void handleCopyUserMessage(entry)}
-                      title="复制该条消息文本"
-                    >
-                      {copiedUserEntryId === entry.id ? "✓ 已复制" : "复制"}
-                    </button>
-                    <button
-                      type="button"
-                      className={`msg-action-btn ${editingMessageMeta?.entryId === entry.id ? "active" : ""}`}
-                      onClick={() => handleEditUserMessage(entry)}
-                      title="回填到输入框修改后重新发送"
-                    >
-                      编辑
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <AssistantMessageCard
-                key={entry.id}
-                entry={entry}
-                scenes={scenes}
-                harnesses={harnesses}
-                tasks={entry.turnId ? (tasksByTurnId.get(entry.turnId) ?? EMPTY_TASKS) : EMPTY_TASKS}
-                taskProgressMap={taskProgressMap}
-                streamingBusy={isStreaming || sending}
-                onContinueSteps={handleContinueRemainingSteps}
-                onLinkError={handleLinkError}
-                onResolveApproval={resolveApproval}
-                onCancelTask={cancelAgentTask}
-                onViewDiff={handleOpenTaskDiffPanel}
-              />
-            );
-          })
+          <>
+            {history.before !== null && (
+              <button className="history-earlier" disabled={history.loading} onClick={requestEarlier}>
+                {history.loading ? "正在加载…" : "查看更早的消息"}
+              </button>
+            )}
+            {timelineBlocks.map((block, idx) => (
+              <HistoryBlock key={block.key} pinned={block.pinned || idx === timelineBlocks.length - 1}>
+                {() => block.items.map(renderTimelineItem)}
+              </HistoryBlock>
+            ))}
+          </>
         )}
         {orphanTasks.length > 0 && (
           <div className="msg-row anim-in">
@@ -1923,6 +1982,14 @@ export const ChatStage: React.FC = () => {
         onDragLeave={handleComposerDragLeave}
         onDrop={handleComposerDrop}
       >
+        {showLatest && !loadingSessionData && !pendingApprovals.length && (
+          <button className="history-latest" onClick={() => {
+            const el = chatScrollRef.current;
+            if (el) el.scrollTop = el.scrollHeight;
+          }}>
+            <ChevronDown size={14} />回到最新
+          </button>
+        )}
         {messageQueue && messageQueue.items.length > 0 && (
           <MessageQueueBar key={messageQueue.sessionId} queue={messageQueue}
             pending={!!pendingApprovals.length} edit={editQueue} />

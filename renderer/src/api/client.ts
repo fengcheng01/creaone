@@ -1,4 +1,4 @@
-import type { StreamEvents, TaskUsage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
+import type { StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -378,6 +378,11 @@ class CreaOneApiClient {
   }
 
   /* -------------------- 接口 4：会话历史事件 -------------------- */
+  public historyPage(sessionId: string, before?: number) {
+    const query = before === undefined ? "" : "?before=" + before;
+    return this.request<HistoryPage & { usage: TaskUsage[] }>(`/sessions/${encodeURIComponent(sessionId)}/history${query}`);
+  }
+
   public listSessionEvents(sessionId: string): Promise<SessionEventRecord[]> {
     return this.request<SessionEventRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/events`);
   }

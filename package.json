@@ -16,6 +16,7 @@
     "build:main": "tsc",
     "test": "node --test --test-concurrency=4 test/*.test.mjs",
     "verify:smoke": "node scripts/verify-smoke.mjs",
+    "benchmark:history": "npm run build && electron scripts/benchmark-history.mjs",
     "verify:browser-host": "npm run build:main && electron scripts/verify-browser-host.mjs",
     "build": "npm run build:main && npm --prefix renderer run build",
     "generate:icons": "node scripts/generate-icons.mjs",

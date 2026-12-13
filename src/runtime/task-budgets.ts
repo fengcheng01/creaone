@@ -60,8 +60,13 @@ export class TaskBudgets {
     return state.usage.elapsedMs + (state.usage.waiting ? 0 : Math.max(0, Math.floor(performance.now() - state.tick)));
   }
 
-  list(sessionId: string): TaskUsage[] {
-    return this.options.store.all<{ json: string }>('SELECT usage_json AS json FROM task_usage WHERE session_id=?', sessionId)
+  list(sessionId: string, turnIds?: string[]): TaskUsage[] {
+    // 工作流独立于对话分页，运行页始终可以查看它的用量。
+    const filter = turnIds ? ` AND turn_id IN (SELECT value FROM json_each(?)
+      UNION SELECT turn_id FROM workflow_runs WHERE session_id=?)` : '';
+    const params = turnIds ? [JSON.stringify(turnIds), sessionId] : [];
+    return this.options.store.all<{ json: string }>('SELECT usage_json AS json FROM task_usage WHERE session_id=?' + filter,
+      sessionId, ...params)
       .map(({ json }) => {
         const usage: TaskUsage = JSON.parse(json);
         const state = this.active.get(this.key(usage));

@@ -417,6 +417,8 @@ export interface WorkbenchContextValue {
 
   // 对话消息、输入与流式控制
   chatEntries: ChatEntry[];
+  history: HistoryState;
+  loadEarlier: () => Promise<void>;
   loadingSessionData: boolean;
   isStreaming: boolean;
   sessionStats: SessionStats;
@@ -596,6 +598,9 @@ export interface WorkbenchContextValue {
   pushToast: (text: string, kind?: "info" | "error") => void;
 }
 
+type HistoryState = { before: number | null; pages: ChatEntry[][]; loading: boolean };
+const initialHistory: HistoryState = { before: null, pages: [], loading: false };
+
 const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
 
 /** 读取宿主平台并推导窗口控件默认样式 */
@@ -648,6 +653,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [collapsedSpaces, setCollapsedSpaces] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState("");
 
+  const [history, setHistory] = useState(initialHistory);
+  const pageRequest = useRef(0);
   const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
   // chatEntries 的同步引用，供 SSE 回调在 setState 之外判断“某回合是否有内容”
   const chatEntriesRef = useRef<ChatEntry[]>(chatEntries);
@@ -1152,6 +1159,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     sessionDetailRequestRef.current++;
     setLoadingSessionData(false);
     setChatEntries([]);
+    pageRequest.current++;
+    setHistory(initialHistory);
     setPendingApprovals([]);
     setResolvingApprovalIds({});
     setSessionEvents([]);
@@ -1170,14 +1179,38 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     workflowCheckpointSyncRef.current = {};
   }, []);
 
+  // 翻页只追加已结束的旧记录，不替换正在流式更新的消息、审批和工作面板。
+  const loadEarlier = useCallback(async () => {
+    const sid = activeSessionIdRef.current;
+    if (!sid || history.before === null || history.loading || loadingSessionData) return;
+    const request = ++pageRequest.current;
+    const current = () => sid === activeSessionIdRef.current && request === pageRequest.current;
+    setHistory(old => ({ ...old, loading: true }));
+    try {
+      const page = await apiClient.historyPage(sid, history.before);
+      if (!current()) return;
+      updateUsage(sid, page.usage);
+      const entries = reconcileChatEntriesWithActiveApprovals(
+        projectEventsToChatEntries(page.events, harnessesRef.current), pendingApprovals
+      );
+      setHistory(old => ({ before: page.before, loading: false, pages: [entries, ...old.pages] }));
+    } catch (err) {
+      if (!current()) return;
+      setHistory(old => ({ ...old, loading: false }));
+      pushToast(err instanceof Error ? err.message : "加载更早的消息失败", "error");
+    }
+  }, [history.before, history.loading, loadingSessionData, pendingApprovals, pushToast, updateUsage]);
+
   /** 加载指定会话的历史事件、代码快照、Git Checkpoints、待审批与工作浏览器状态 */
   const loadSessionDetail = useCallback(async (sessionId: string) => {
     const request = ++sessionDetailRequestRef.current;
+    pageRequest.current++;
+    setHistory(initialHistory);
     setLoadingSessionData(true);
     try {
       if (pendingReview.current) await pendingReview.current.catch(() => null);
-      const [events, snaps, cps, tasks, workflows, bState, activeApprovals] = await Promise.all([
-        apiClient.listSessionEvents(sessionId),
+      const [page, snaps, cps, tasks, workflows, bState, activeApprovals] = await Promise.all([
+        apiClient.historyPage(sessionId),
         apiClient.listSnapshots(sessionId),
         apiClient.listCheckpoints(sessionId).catch(() => [] as GitCheckpoint[]),
         apiClient.listSessionTasks(sessionId).catch(() => [] as AgentTaskRecord[]),
@@ -1186,7 +1219,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         apiClient.listPendingApprovals(sessionId).catch(() => null as PendingApprovalRecord[] | null)
       ]);
       if (activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
-      const entries = projectEventsToChatEntries(events, harnessesRef.current);
+      updateUsage(sessionId, page.usage);
+      const events = page.context.concat(page.events);
+      const entries = projectEventsToChatEntries(page.events, harnessesRef.current);
+      setHistory({ before: page.before, loading: false, pages: [] });
       const previews = extractArtifactPreviewsFromEvents(events);
       const targetSession = sessionsRef.current.find((s) => s.id === sessionId);
       // 若会话已压缩但历史事件流未记录 session_compacted 事件，兜底补一条摘要条幅
@@ -1194,7 +1230,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         targetSession?.summaryText &&
         typeof targetSession.compactedBeforeSeq === "number" &&
         targetSession.compactedBeforeSeq > 0 &&
-        !entries.some((e) => e.type === "session_compacted")
+        !events.some((e) => e.type === "session_compacted")
       ) {
         entries.push({
           id: `compact-session-${targetSession.compactedBeforeSeq}`,
@@ -1250,7 +1286,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setLoadingSessionData(false);
       }
     }
-  }, [pushToast]);
+  }, [pushToast, updateUsage]);
 
   /** 初始化 / 重连本地 Runtime */
   const reconnectRuntime = useCallback(
@@ -1358,10 +1394,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
     streamBatchRef.current = streamBatch;
 
+    let connected = false;
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
       onOpen: () => {
         void refreshQueue(sid);
-        void loadUsage(sid);
+        if (connected) void loadUsage(sid);
+        connected = true;
       },
       onTaskUsage: (row) => updateUsage(sid, [row]),
       onQueueChanged: () => void refreshQueue(sid),
@@ -5103,6 +5141,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     switchPermissionMode,
 
     chatEntries,
+    history,
+    loadEarlier,
     loadingSessionData,
     isStreaming: streamingTurnId !== null,
     sessionStats,

@@ -1,0 +1,29 @@
+.history-block {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  flex: none;
+  min-width: 0;
+}
+.history-block:not(:last-of-type) .anim-in { animation: none; }
+.history-earlier, .history-latest {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 6px 12px;
+  border-radius: 16px;
+}
+.history-earlier { flex: none; align-self: center; }
+.history-latest {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-sm);
+}
+.history-earlier:hover, .history-latest:hover { color: var(--accent); background: var(--bg-hover); }

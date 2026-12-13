@@ -30,6 +30,7 @@ const schema = /* sql */ `
     seq INTEGER NOT NULL, role TEXT NOT NULL, type TEXT NOT NULL, payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL, UNIQUE(session_id, seq)
   );
+  CREATE INDEX IF NOT EXISTS events_user_message ON events(session_id, seq DESC) WHERE type='user_message';
   CREATE INDEX IF NOT EXISTS events_turn_state ON events(session_id, seq DESC)
     WHERE type IN ('turn_started','turn_completed','turn_error');
   CREATE TABLE IF NOT EXISTS review_changes (

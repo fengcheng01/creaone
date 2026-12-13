@@ -781,6 +781,13 @@ export interface SessionStats {
   cacheHitRate: number;
 }
 
+export interface HistoryPage {
+  events: HistoryEvent[];
+  before: number | null;
+  // 只在最新页提供工作面板依赖的早期事件，不作为对话消息渲染。
+  context: HistoryEvent[];
+}
+
 export interface HistoryEvent {
   id: string;
   sessionId: string;
