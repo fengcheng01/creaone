@@ -1,6 +1,5 @@
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { ApiError } from '../shared/errors.ts';
-import { tablePreviewSchema } from '../shared/contract.ts';
 import type { TablePreviewPayload } from '../shared/contract.ts';
 import { compareCells, matchesRow, resolveChartSpec, tablePageSize, toFiniteNumber } from '../../common/table-view.ts';
 import type { TablePage, TableSort } from '../../common/table-view.ts';
@@ -13,11 +12,44 @@ type Row = TablePreviewPayload['rows'][number];
 type TableIndex = Pick<TablePage, 'chart' | 'chartRows'> & { sizes: number[]; columns: string[] };
 const invalid = () => new ApiError(40001, '无效的产物分页参数');
 
+// 压缩和 JSON 解析都在取得写锁之前完成。仅缓存看过的产物，按生成顺序整份淘汰。
+export const cacheBudget = 64 * 1024 * 1024;
+
 function blockWriter(store: Store, key: Key) {
-  const statement = store.db.prepare('INSERT INTO artifact_blocks VALUES(?,?,?,?,?,?)');
-  return (part: number, value: string) => {
-    statement.run(...key, part, deflateRawSync(value, { level: 1 }));
+  const blocks: Buffer[] = [];
+  let bytes = 0;
+  return {
+    add(value: string) {
+      const block = deflateRawSync(value, { level: 1 });
+      blocks.push(block);
+      bytes += block.byteLength;
+    },
+    save(header: string, validate: () => void) {
+      const metadata = deflateRawSync(header);
+      bytes += metadata.byteLength;
+      store.transaction(() => {
+        validate();
+        if (store.get('SELECT 1 FROM artifact_blocks WHERE session_id=? AND source=? AND owner_id=? AND path=? AND part=-1', ...key)) return;
+        let total = store.get<{ n: number }>('SELECT coalesce(sum(bytes),0) AS n FROM artifact_cache')!.n;
+        while (total + bytes > cacheBudget) {
+          const oldest = store.get<{ session_id: string; source: string; owner_id: string; path: string; bytes: number }>(
+            'SELECT * FROM artifact_cache ORDER BY rowid LIMIT 1');
+          if (!oldest) break; // 单份超过预算时，仍允许查看与翻页。
+          store.run('DELETE FROM artifact_blocks WHERE session_id=? AND source=? AND owner_id=? AND path=?',
+            oldest.session_id, oldest.source, oldest.owner_id, oldest.path);
+          total -= oldest.bytes;
+        }
+        const insert = store.db.prepare('INSERT INTO artifact_blocks VALUES(?,?,?,?,?,?)');
+        blocks.forEach((block, part) => insert.run(...key, part, block));
+        insert.run(...key, -1, metadata);
+        store.run('INSERT INTO artifact_cache VALUES(?,?,?,?,?)', ...key, bytes);
+      });
+    },
   };
+}
+
+function checkEvent(store: Store, key: Key) {
+  if (!store.get('SELECT 1 FROM events WHERE session_id=? AND id=?', key[0], key[2])) throw new ApiError(40401, '产物已删除');
 }
 
 function blockReader(store: Store, key: Key) {
@@ -25,6 +57,7 @@ function blockReader(store: Store, key: Key) {
     'SELECT body FROM artifact_blocks WHERE session_id=? AND source=? AND owner_id=? AND path=? AND part=?');
   return (part: number) => {
     const row = statement.get(...key, part) as { body: Uint8Array } | undefined;
+    if (!row && part >= 0) throw new ApiError(40901, '产物已更新，请重新加载');
     return row && inflateRawSync(row.body).toString('utf8');
   };
 }
@@ -45,11 +78,11 @@ function diffOffsets(text: string) {
   return offsets;
 }
 
-export function indexText(store: Store, key: Key, text: string) {
+function indexText(store: Store, key: Key, text: string, validate: () => void) {
   const offsets = key[1] === 'args' || key[1] === 'output' ? toolPageOffsets(text) : diffOffsets(text);
   const write = blockWriter(store, key);
-  offsets.forEach((start, part) => write(part, text.slice(start, offsets[part + 1])));
-  write(-1, String(offsets.length));
+  offsets.forEach((start, part) => write.add(text.slice(start, offsets[part + 1])));
+  write.save(String(offsets.length), validate);
   return offsets.length;
 }
 
@@ -57,37 +90,26 @@ function indexTable(store: Store, key: Key, table: TablePreviewPayload) {
   const write = blockWriter(store, key);
   const chart = resolveChartSpec(table) ?? undefined;
   const chartRows: Row[] = [];
-  const sizes = table.rows.map((row, part) => {
+  const sizes = table.rows.map(row => {
     if (chart && chartRows.length < 12 && toFiniteNumber(row[chart.valueKey]) !== null) {
       const label = row[chart.labelKey];
       chartRows.push({ [chart.labelKey]: typeof label === 'string' ? label.slice(0, 128) : label,
         [chart.valueKey]: row[chart.valueKey] });
     }
     const json = JSON.stringify(row);
-    write(part, json);
+    write.add(json);
     return Buffer.byteLength(json);
   });
   const index = { sizes, columns: table.columns, chart, chartRows };
-  write(-1, JSON.stringify(index));
+  write.save(JSON.stringify(index), () => checkEvent(store, key));
   return index;
-}
-
-// 新增的大对象在原始事件写入事务中生成分块，旧记录仅在首次展开时生成。
-export function indexEvent(store: Store, sessionId: string, type: string, id: string, payload: Record<string, unknown>) {
-  if (type === 'artifact_preview' && payload.kind === 'table') {
-    const parsed = tablePreviewSchema.safeParse(payload.payload ?? payload);
-    if (parsed.success) indexTable(store, [sessionId, 'table', id, ''], { ...parsed.data, kind: 'table' });
-  } else if (type === 'tool_call' || type === 'tool_result') {
-    const field = type === 'tool_call' ? 'args' : 'output';
-    if (payload[field] != null) indexText(store, [sessionId, field, id, ''], formatToolText(payload[field]));
-  }
 }
 
 function tablePage(store: Store, key: Key, page: number, params: URLSearchParams): TablePage {
   const readBlock = blockReader(store, key);
   const cached = readBlock(-1);
   const index: TableIndex = cached ? JSON.parse(cached) :
-    store.transaction(() => indexTable(store, key, tableDetail(store, key[0], key[2])));
+    indexTable(store, key, tableDetail(store, key[0], key[2]));
   const { columns, sizes, chart, chartRows } = index;
   const query = (params.get('q') ?? '').trim().toLowerCase();
   const column = params.get('column');
@@ -131,11 +153,17 @@ export function artifactPage(store: Store, sessionId: string, kind: 'output' | '
   if (!source || path === null || (kind === 'diff' && !['file_snapshot', 'worktree_task', 'git_checkpoint'].includes(source))) throw invalid();
   const key: Key = [sessionId, source, id, path];
   const readBlock = blockReader(store, key);
-  const pages = Number(readBlock(-1)) || store.transaction(() => {
+  let pages = Number(readBlock(-1));
+  if (!pages) {
     const text = kind === 'diff' ? diffDetail(store, sessionId, id, params)
       : formatToolText(toolDetail(store, sessionId, id, kind));
-    return indexText(store, key, text);
-  });
+    pages = indexText(store, key, text, () => {
+      if (kind !== 'diff') return checkEvent(store, key);
+      if (source === 'file_snapshot') {
+        if (!store.get('SELECT 1 FROM file_snapshots WHERE session_id=? AND id=?', sessionId, id)) throw new ApiError(40401, '快照已删除');
+      } else if (diffDetail(store, sessionId, id, params) !== text) throw new ApiError(40901, '差异已更新，请重新加载');
+    });
+  }
   if (page >= pages) throw invalid();
   return { pages, text: readBlock(page) };
 }

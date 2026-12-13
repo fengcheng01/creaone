@@ -9,6 +9,7 @@ import type {
   DiscoveredModelItem,
   ModelProvider
 } from "../../types/contract";
+import { DatabaseStorage } from "./DatabaseStorage";
 import { MODEL_PROVIDER_PRESETS, type ModelProviderPreset } from "../../data/modelPresets";
 import {
   DEFAULT_PERMISSION_MODE_OPTIONS,
@@ -769,6 +770,8 @@ export const ModelsSecurityTab: React.FC = () => {
           <div style={{ fontSize: 12, color: "var(--text-muted)" }}>全局唤起快捷键仅在桌面端可用。</div>
         )}
       </form>
+
+      <DatabaseStorage />
 
       {/* 本机输入框草稿隐私与一键清理 */}
       <div className="ext-card">

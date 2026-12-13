@@ -20,7 +20,7 @@ import type {
   SessionStats,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
-import { artifactPage } from '../storage/artifact-blocks.ts';
+import { DatabaseJobs } from '../storage/database-jobs.ts';
 import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../storage/artifact-view.ts';
 import { publicAgentTask, Store } from '../storage/db.ts';
 import type { StoredAcpHarness } from '../storage/db.ts';
@@ -165,6 +165,9 @@ export async function startRuntime({
   mkdirSync(home, { recursive: true, mode: 0o700 });
   home = realpathSync.native(home);
   const store = new Store(home);
+  const jobs = new DatabaseJobs(home);
+  let compacting = false;
+  let mutations = 0;
   const attachments = new AttachmentStore(home);
   const streams = new EventStreams();
   const snapshots = new Snapshots(store, home);
@@ -389,6 +392,24 @@ export async function startRuntime({
     if (healthy) return send(res, { status: 'ok', version, uptimeSec: Math.floor((Date.now() - started) / 1000) });
     if (shutdown.signal.aborted) throw new ApiError(50001, '运行时正在关闭');
 
+    if (compacting && method !== 'GET') throw new ApiError(40901, '数据库正在整理，请稍后重试');
+    if (resource === 'app' && id === 'storage' && count === 2 && method === 'GET') {
+      return send(res, await jobs.run({ type: 'stats' }));
+    }
+    if (resource === 'app' && id === 'storage' && count === 3 && action === 'compact' && method === 'POST') {
+      await readBody(req, emptyBodySchema);
+      if (compacting || mutations > 1 || store.sessions().some(s =>
+        agent.isActive(s.id) || pipeline.hasActiveRun(s.id) || orchestrator.hasActiveTasks(s.id))) {
+        throw new ApiError(40901, '请等待当前任务或写入完成后再整理数据库');
+      }
+      compacting = true;
+      try {
+        return send(res, await jobs.run({ type: 'compact' }));
+      } finally {
+        compacting = false;
+      }
+    }
+
     if (method === 'GET' && resource === 'activity' && count === 1) {
       return send(res, store.sessionActivity(gate.listPending()));
     }
@@ -523,7 +544,8 @@ export async function startRuntime({
       if (count === 1 && method === 'GET') {
         const query = url.searchParams.get('q') ?? '';
         if (query.length > 512) throw badRequest();
-        return send(res, store.sessions(url.searchParams.get('workspaceId') || undefined, query));
+        const workspaceId = url.searchParams.get('workspaceId') || undefined;
+        return send(res, query.trim() ? await jobs.run({ type: 'search', workspaceId, query }) : store.sessions(workspaceId));
       }
       if (count === 1 && method === 'POST') {
         const input = await readBody(req, schemas.session);
@@ -570,7 +592,9 @@ export async function startRuntime({
       }
       if (count === 4 && id && nested && method === 'GET') {
         if (url.searchParams.has('page') && (action === 'args' || action === 'output' || action === 'table' || action === 'diff')) {
-          return send(res, artifactPage(store, id, action, nested, url.searchParams));
+          const result = await jobs.run({ type: 'page', sessionId: id, kind: action, id: nested, query: url.searchParams.toString() });
+          store.session(id);
+          return send(res, result);
         }
         if (action === 'args' || action === 'output') return send(res, toolDetail(store, id, nested, action));
         if (action === 'table') return send(res, tableDetail(store, id, nested));
@@ -905,10 +929,15 @@ export async function startRuntime({
 
   const requests = new Set<Promise<void>>();
   const server = createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (req, res) => {
+    const mutating = req.method !== 'GET' && req.method !== 'OPTIONS';
+    if (mutating) mutations++;
     const task = route(req, res).catch(error => {
       if (res.headersSent) res.destroy();
       else send(res, null, apiError(error));
-    }).finally(() => requests.delete(task));
+    }).finally(() => {
+      if (mutating) mutations--;
+      requests.delete(task);
+    });
     requests.add(task);
   });
   try {
@@ -942,6 +971,7 @@ export async function startRuntime({
           await Promise.allSettled([pipeline.close().then(() => agent.close()), orchestratorMcp.close(), mcp.close(), browser.close(), ...requests]);
           await closed;
         } finally {
+          await jobs.close();
           store.close();
         }
       })();

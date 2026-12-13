@@ -60,6 +60,16 @@ async function photosTest(lightbox) {
   };
   const all = () => [...document.querySelectorAll('.msg-attachment-img')];
   if (lightbox) {
+    // 左上至右下的绿、蓝通道是渐变，检查缩放是否完整保留原图边缘。
+    if (all()[0].naturalWidth <= 192) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 192;
+      canvas.height = 108;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(all()[0], 0, 0);
+      const [, green, blue] = ctx.getImageData(185, 100, 1, 1).data;
+      if (green < 160 || blue < 185) throw new Error('缩略图边缘缺失');
+    }
     all()[0].click();
     const current = () => document.querySelector('.attachment-lightbox-img');
     await wait(() => current()?.naturalWidth === 3840);

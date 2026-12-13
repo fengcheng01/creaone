@@ -1,6 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { PERSONAL_WORKSPACE_ID } from '../shared/contract.ts';
 
+// 大型日志保留在 events，查询时只扫描这些记录，避免为每个字符同步写入三元索引。
+export const largeToolFilter = "type='tool_result' AND octet_length(payload_json)>=65536";
+
 const schema = /* sql */ `
   CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL
@@ -80,8 +83,11 @@ const schema = /* sql */ `
   CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     session_id UNINDEXED, entry_id UNINDEXED, content, tokenize='trigram'
   );
-  CREATE TRIGGER IF NOT EXISTS events_index_insert AFTER INSERT ON events
-  WHEN new.type IN ('user_message', 'assistant_message', 'tool_result')
+  CREATE INDEX IF NOT EXISTS large_tool_results ON events(session_id) WHERE ${largeToolFilter};
+  DROP TRIGGER IF EXISTS events_index_insert;
+  CREATE TRIGGER IF NOT EXISTS events_index_small AFTER INSERT ON events
+  WHEN new.type IN ('user_message', 'assistant_message')
+    OR (new.type='tool_result' AND octet_length(new.payload_json)<65536)
   BEGIN
     INSERT INTO events_fts VALUES (new.session_id, new.id,
       coalesce(new.payload_json ->> 'content', new.payload_json ->> 'text',
@@ -164,6 +170,14 @@ const schema = /* sql */ `
     owner_id TEXT NOT NULL, path TEXT NOT NULL, part INTEGER NOT NULL, body BLOB NOT NULL,
     PRIMARY KEY(session_id,source,owner_id,path,part)
   ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS artifact_cache (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, source TEXT NOT NULL,
+    owner_id TEXT NOT NULL, path TEXT NOT NULL, bytes INTEGER NOT NULL,
+    UNIQUE(session_id,source,owner_id,path)
+  );
+  CREATE TRIGGER IF NOT EXISTS clear_cache_size AFTER DELETE ON artifact_blocks WHEN old.part=-1 BEGIN
+    DELETE FROM artifact_cache WHERE session_id=old.session_id AND source=old.source AND owner_id=old.owner_id AND path=old.path;
+  END;
   CREATE TRIGGER IF NOT EXISTS clear_event_blocks AFTER DELETE ON events BEGIN
     DELETE FROM artifact_blocks WHERE session_id=old.session_id AND source IN ('args','output','table') AND owner_id=old.id;
   END;
@@ -201,9 +215,14 @@ function addMissingColumns(db: DatabaseSync, table: string, definitions: Record<
 }
 
 export function migrate(db: DatabaseSync): void {
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+  db.exec('PRAGMA journal_size_limit=8388608; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
   try {
+    const upgradeCache = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_cache'").get();
     db.exec(schema);
+    if (upgradeCache) {
+      db.exec(`INSERT INTO artifact_cache SELECT session_id,source,owner_id,path,sum(length(body)) FROM artifact_blocks
+        GROUP BY session_id,source,owner_id,path`);
+    }
     const now = new Date().toISOString();
     addMissingColumns(db, 'sessions', {
       permission_mode: "TEXT NOT NULL DEFAULT 'standard'",

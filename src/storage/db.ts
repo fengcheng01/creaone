@@ -21,9 +21,8 @@ import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTok
 import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
-import { indexEvent } from './artifact-blocks.ts';
 import { compactPayload } from './artifact-view.ts';
-import { migrate } from './schema.ts';
+import { largeToolFilter, migrate } from './schema.ts';
 
 const interruptedWorkflow = '运行时退出，流水线已中止';
 const now = () => new Date().toISOString();
@@ -166,11 +165,12 @@ function mcpValue({ configJson, enabled, ...row }: McpRow): McpServer {
 export class Store {
   readonly db: DatabaseSync;
 
-  constructor(home: string) {
+  constructor(home: string, secondary = false) {
     mkdirSync(home, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(home, 'creaone.sqlite'));
     try {
-      migrate(this.db);
+      if (secondary) this.db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=8388608');
+      else migrate(this.db);
     } catch (error) {
       this.db.close();
       throw error;
@@ -274,14 +274,27 @@ export class Store {
     }
     const terms = query?.trim().split(/\s+/u).filter(Boolean) ?? [];
     if (terms.length) {
-      // 三元索引支持无空格中文检索。短词在同一索引上按字面匹配。
-      const words = terms.map(term => {
-        parameters.push([...term].length >= 3 ? '"' + term.replaceAll('"', '""') + '"' : term);
-        return [...term].length >= 3
-          ? 's.id IN (SELECT session_id FROM events_fts WHERE events_fts MATCH ?)'
-          : 's.id IN (SELECT session_id FROM events_fts WHERE instr(lower(content), lower(?)) > 0)';
+      // 每条大日志只读一次。不同关键词可分别命中标题、消息和日志。
+      const matches = terms.map(() => new Set<string>());
+      const needles = terms.map(term => term.toLowerCase());
+      const sql = `SELECT session_id, coalesce(payload_json ->> 'content', payload_json ->> 'text',
+        payload_json -> 'output', payload_json ->> 'summary', '') AS content FROM events
+        INDEXED BY large_tool_results WHERE ${largeToolFilter}` +
+        (workspaceId ? ' AND session_id IN (SELECT id FROM sessions WHERE workspace_id=?)' : '');
+      for (const row of this.db.prepare(sql).iterate(...(workspaceId ? [workspaceId] : []))) {
+        const content = String(row.content).toLowerCase();
+        needles.forEach((needle, i) => {
+          if (content.includes(needle)) matches[i].add(String(row.session_id));
+        });
+      }
+      terms.forEach((term, i) => {
+        const long = [...term].length >= 3;
+        const predicate = long ? 'events_fts MATCH ?' : 'instr(lower(content), lower(?)) > 0';
+        parameters.push(long ? '"' + term.replaceAll('"', '""') + '"' : term);
+        const extra = matches[i].size ? ' UNION ALL SELECT value FROM json_each(?)' : '';
+        if (extra) parameters.push(JSON.stringify([...matches[i]]));
+        filters.push('s.id IN (SELECT session_id FROM events_fts WHERE ' + predicate + extra + ')');
       });
-      filters.push(...words);
     }
     const where = filters.length ? ' WHERE ' + filters.join(' AND ') : '';
     return this.all<SessionRow>('SELECT ' + sessionColumns + sessionJoin + where + ' ORDER BY s.updated_at DESC, s.rowid DESC', ...parameters)
@@ -947,22 +960,18 @@ export class Store {
     const timestamp = now();
     const eventId = randomUUID();
     const json = JSON.stringify(payload);
-    const insert = () => {
+    this.transaction(() => {
       this.run('INSERT INTO events SELECT ?,?,coalesce(max(seq),0)+1,?,?,?,? FROM events WHERE session_id=?',
         eventId, id, role, type, json, timestamp, id);
       this.run('UPDATE sessions SET updated_at=? WHERE id=?', timestamp, id);
-    };
-    if (json.length >= 64 * 1024 && ['tool_call', 'tool_result', 'artifact_preview', 'snapshot_created', 'checkpoint_created'].includes(type)) {
-      this.transaction(() => {
-        insert();
+      if (json.length >= 64 * 1024) {
         const data = payload as Record<string, unknown>;
         const summary = compactPayload(type, data, eventId, json.length);
         if (summary !== data) {
           this.run('INSERT INTO event_summaries VALUES(?,?)', eventId, JSON.stringify(summary));
-          indexEvent(this, id, type, eventId, data);
         }
-      });
-    } else insert();
+      }
+    });
     return eventId;
   }
 

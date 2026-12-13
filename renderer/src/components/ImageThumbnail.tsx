@@ -1,18 +1,25 @@
 import { useEffect, useRef, useState } from "react";
 
-// 最多同时处理两张图片，滚出视口的排队项不再读取文件。
-const lanes = [Promise.resolve(), Promise.resolve()];
+// 降采样和小图编码可并行。回退路径可能解码整图，另限两路。
+const lanes = Array.from({ length: 4 }, () => Promise.resolve());
 let nextLane = 0;
+const fallback = [Promise.resolve(), Promise.resolve()];
+let nextFallback = 0;
 // 跟随消息或草稿元数据释放，不在全局缓存 URL、会话标识或原图。
 const previews = new WeakMap<object, Blob>();
 const edge = 192;
 
 // JPEG 允许解码器直接按目标尺寸降采样，其余格式沿用浏览器的位图路径。
-async function decode(blob: Blob, width: number, height: number) {
+async function decode(blob: Blob, width: number, height: number, w: number, h: number, signal: AbortSignal) {
   if (blob.type === "image/jpeg" && typeof ImageDecoder !== "undefined") {
     try {
+      // JPEG 原生缩放按 2、4、8 倍降采样。直接请求任意尺寸可能使解码器拒绝并回退到全图。
+      const divisor = [8, 4, 2].find(d => Math.max(width, height) >= edge * d) ?? 1;
       const bytes = await blob.arrayBuffer();
-      const decoder = new ImageDecoder({ data: bytes, type: blob.type, desiredWidth: width, desiredHeight: height, transfer: [bytes] });
+      const decoder = new ImageDecoder({
+        data: bytes, type: blob.type, transfer: [bytes],
+        desiredWidth: Math.ceil(width / divisor), desiredHeight: Math.ceil(height / divisor)
+      });
       try {
         return (await decoder.decode()).image;
       } finally {
@@ -22,7 +29,13 @@ async function decode(blob: Blob, width: number, height: number) {
       // 个别图片解码器不支持指定输出尺寸。
     }
   }
-  return createImageBitmap(blob, { resizeWidth: width, resizeHeight: height, resizeQuality: "low" });
+  const index = nextFallback++ % fallback.length;
+  const result = fallback[index].then(() => {
+    signal.throwIfAborted();
+    return createImageBitmap(blob, { resizeWidth: w, resizeHeight: h, resizeQuality: "low" });
+  });
+  fallback[index] = result.then(() => {}, () => {});
+  return result;
 }
 
 async function downsample(src: string, width: number, height: number, signal: AbortSignal) {
@@ -33,13 +46,13 @@ async function downsample(src: string, width: number, height: number, signal: Ab
   const scale = Math.min(1, edge / Math.max(width, height));
   const w = Math.max(1, Math.round(width * scale));
   const h = Math.max(1, Math.round(height * scale));
-  const bitmap = await decode(blob, w, h);
+  const bitmap = await decode(blob, width, height, w, h, signal);
   try {
     signal.throwIfAborted();
     const canvas = new OffscreenCanvas(w, h);
     const context = canvas.getContext("2d");
     if (!context) throw new Error("无法绘制缩略图");
-    context.drawImage(bitmap, 0, 0);
+    context.drawImage(bitmap, 0, 0, w, h);
     return canvas.convertToBlob({ type: "image/webp", quality: 0.85 });
   } finally {
     bitmap.close();

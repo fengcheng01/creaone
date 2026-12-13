@@ -1,4 +1,4 @@
-import type { StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
+import type { DatabaseStats, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -865,7 +865,15 @@ class CreaOneApiClient {
     });
   }
 
-  /* -------------------- 桌面配置（全局唤起快捷键） -------------------- */
+  /* -------------------- 本地存储与桌面配置 -------------------- */
+  public databaseStats() {
+    return this.request<DatabaseStats>("/app/storage");
+  }
+
+  public compactDatabase() {
+    return this.request<{ before: DatabaseStats; after: DatabaseStats }>("/app/storage/compact", { method: "POST" });
+  }
+
   public getDesktopConfig(): Promise<DesktopConfig> {
     return this.request<DesktopConfig>("/app/desktop/config");
   }

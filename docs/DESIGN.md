@@ -145,7 +145,7 @@ flowchart TB
 | **前端界面** | `React + TypeScript + Vite + Tailwind CSS` | 生态最成熟，复杂三栏布局、代码 Diff、表格与图表组件开发效率高，AI 辅助生成代码准确率最高 |
 | **Agent 核心引擎** | `Vercel AI SDK (ai)` + `@ai-sdk/openai` / `@ai-sdk/anthropic` / `@ai-sdk/openai-compatible` | 原生提供统一流式协议、多步 `ToolLoopAgent` / `streamText`、工具审批暂停以及结构化输出（`Output.object`），文档完备 |
 | **外部工具协议** | `@modelcontextprotocol/sdk` | 官方 TypeScript SDK，开箱兼容各类社区与团队内部 MCP 服务 |
-| **本地持久化** | `SQLite`（如 `better-sqlite3` 或 Node 内置 `node:sqlite`）开启 WAL + FTS5 | 零外部数据库运维，单文件支持高并发读写、事务保证及毫秒级历史会话全文检索 |
+| **本地持久化** | Node 内置 `node:sqlite` 开启 WAL + FTS5 | 事件与摘要通过事务写入。分页缓存、关键词检索和手动空间整理使用独立工作线程 |
 
 ### 3.3 严格的模块依赖边界
 
@@ -564,7 +564,8 @@ creaone/
 | `workspace_project_actions` | `workspace_id`, `trusted`, `jdk_home`, `maven_home`, `module_path`, `test_class`, `timeout_sec` | Maven 验证预设与本机项目信任（仅存本机，不进团队配置包） |
 | `sessions` | `id`, `workspace_id`, `scene` (`coding` \| `triage` \| `review` \| `office`), `permission_mode`, `title`, `summary_text`, `compacted_before_seq`, `updated_at` | 会话元数据、场景归属、权限模式及换窗压缩摘要 |
 | `events` | `id`, `session_id`, `seq`, `role`, `type`, `payload_json`, `created_at` | 追加式完整会话与工具事件流（用于还原 UI 与断点恢复） |
-| `events_fts` | `session_id`, `content`（FTS5 虚拟表） | 历史对话与工具结果毫秒级全文检索 |
+| `events_fts` | `session_id`, `content`（FTS5 虚拟表） | 标题、对话与小型工具结果全文检索。工具结果 JSON 达到 64 KiB 时，检索改为扫描对应原始记录 |
+| `artifact_blocks`、`artifact_cache` | 会话、来源、产物 ID、路径、分块内容或大小 | 首次预览时生成压缩分块并记录用量，按生成顺序淘汰 |
 | `session_harness_bindings` | `session_id`, `harness_id`, `external_session_id`, `last_synced_seq` | 会话与外部引擎的绑定、外部会话标识及跨引擎交接的同步位点 |
 | `git_checkpoints` | `id`, `session_id`, `turn_id`, `harness_id`, `repo_root`, `before_tree`, `after_tree`, `files_json`, `reverted` | 每轮 Git 检查点、变更文件清单与回滚状态 |
 | `agent_tasks` | `id`, `session_id`, `parent_turn_id`, `master_harness`, `worker_harness`, `role`, `mode`, `status`, `worktree_path`, `worktree_branch`, `base_tree`, `files_json` | 后台 Worker 任务、隔离 Worktree 与合入状态 |

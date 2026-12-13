@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createKeychain } from '../electron/keychain.ts';
+import { startRuntime } from '../src/runtime/server.ts';
+import { artifactPage, cacheBudget } from '../src/storage/artifact-blocks.ts';
+import { DatabaseJobs } from '../src/storage/database-jobs.ts';
+import { Store } from '../src/storage/db.ts';
+import { databaseStats } from '../src/storage/maintenance.ts';
+
+const output = '大日志🌱'.repeat(16000) + 'Last-Tag 尾部';
+function fixture(t) {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-maintenance-'));
+  const store = new Store(home);
+  const id = store.createSession({ workspaceId: 'personal', title: '计划复测' }).id;
+  t.after(() => {
+    if (store.db.isOpen) store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  return { home, id, store };
+}
+
+test('大日志不重复建立全文索引，保留跨事件检索和事务回滚', t => {
+  const { id, store } = fixture(t);
+  assert.throws(() => store.transaction(() => {
+    store.append(id, 'tool', 'tool_result', { output });
+    throw new Error('abort');
+  }), /abort/);
+  assert.equal(store.get('SELECT count(*) n FROM event_summaries').n, 0);
+  assert.equal(store.sessions(undefined, 'last-tag').length, 0);
+  store.append(id, 'user', 'user_message', { content: '小消息' });
+  const event = store.append(id, 'tool', 'tool_result', { output });
+  assert.equal(store.get('SELECT count(*) n FROM events_fts WHERE entry_id=?', event).n, 0);
+  assert.deepEqual(store.sessions('personal', '复测 小消息 last-tag 尾部').map(s => s.id), [id]);
+  assert.equal(store.sessions('another', '尾部').length, 0);
+  assert.equal(store.sessions(undefined, '尾部 不匹配').length, 0);
+});
+
+test('升级恢复旧分块用量，超预算整份淘汰，会话删除后不残留缓存', t => {
+  const { id, home, store } = fixture(t);
+  const first = store.append(id, 'tool', 'tool_result', { output });
+  const second = store.append(id, 'tool', 'tool_result', { output: output + '2' });
+  const page = (db, owner) => artifactPage(db, id, 'output', owner, new URLSearchParams('page=0'));
+  const before = page(store, first);
+  const bytes = store.get('SELECT sum(length(body)) n FROM artifact_blocks').n;
+  assert.ok(bytes > 0);
+  store.db.exec('DROP TRIGGER clear_cache_size; DROP TABLE artifact_cache');
+  store.close();
+  const db = new Store(home);
+  try {
+    assert.equal(databaseStats(db).cacheBytes, bytes);
+    db.run('UPDATE artifact_cache SET bytes=?', cacheBudget);
+    page(db, second);
+    assert.equal(db.get('SELECT count(*) n FROM artifact_blocks WHERE owner_id=?', first).n, 0);
+    assert.ok(databaseStats(db).cacheBytes > 0);
+    assert.deepEqual(page(db, first), before);
+    db.deleteSession(id);
+    assert.equal(databaseStats(db).cacheBytes, 0);
+  } finally { db.close(); }
+});
+
+test('运行时整理回收空闲页和旧索引，保留原文、全文搜索和分页', async t => {
+  const { home, id, store } = fixture(t);
+  const event = store.append(id, 'tool', 'tool_result', { output });
+  store.run('INSERT INTO events_fts VALUES (?,?,?)', id, event, 'Last-Tag');
+  store.db.exec('CREATE TABLE unused AS SELECT zeroblob(2097152); DROP TABLE unused');
+  store.close();
+  const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  const { baseUrl, token } = runtime.config;
+  const request = (path, body) => fetch(baseUrl + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = async (...args) => {
+    const response = await request(...args);
+    const result = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result).slice(0, 160));
+    return result.data;
+  };
+  try {
+    const page = '/sessions/' + id + '/output/' + event + '?page=';
+    assert.equal((await fetch(baseUrl + '/app/storage')).status, 401);
+    assert.equal((await request('/app/storage/compact', { unknown: true })).status, 400);
+    assert.equal((await request(page + '-1')).status, 400);
+    const { pages } = await data(page + '0');
+    const stats = await data('/app/storage');
+    assert.ok(stats.freeBytes > 0 && stats.cacheBytes > 0);
+    // 在工作线程真正开始整理前暂停，确定性地检查同一时刻的读写权限。
+    const started = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    const run = DatabaseJobs.prototype.run;
+    t.mock.method(DatabaseJobs.prototype, 'run', async function (job) {
+      if (job.type === 'compact') {
+        started.resolve();
+        await resume.promise;
+      }
+      return run.call(this, job);
+    });
+    const compact = data('/app/storage/compact', {});
+    try {
+      await Promise.race([started.promise, compact]);
+      assert.equal((await request('/sessions', { workspaceId: 'personal' })).status, 409);
+      assert.equal((await request('/app/storage/compact', {})).status, 409);
+      assert.equal((await request('/sessions')).status, 200);
+    } finally { resume.resolve(); }
+    const { before, after } = await compact;
+    assert.ok(before.diskBytes > after.diskBytes);
+    assert.ok(before.databaseBytes > after.databaseBytes);
+    assert.equal(after.cacheBytes, 0);
+    assert.equal(after.walBytes, 0);
+    assert.equal((await data('/sessions?q=last-tag'))[0].id, id);
+    assert.ok((await data(page + (pages - 1))).text.includes('尾部'));
+  } finally { await runtime.close(); }
+  const db = new Store(home);
+  try {
+    assert.equal(db.get('PRAGMA integrity_check').integrity_check, 'ok');
+    assert.equal(db.get('SELECT count(*) n FROM events_fts WHERE entry_id=?', event).n, 0);
+    assert.equal(JSON.parse(db.get('SELECT payload_json FROM events WHERE id=?', event).payload_json).output, output);
+  } finally { db.close(); }
+});

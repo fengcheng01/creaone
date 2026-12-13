@@ -27,6 +27,9 @@ test('工具分块支持跳至末页，跨页保留换行和代理对，已建�
   const output = { stdout: content + '最后一行', exitCode: 0 };
   const call = store.append(id, 'tool', 'tool_call', { args });
   const result = store.append(id, 'tool', 'tool_result', { output });
+  assert.equal(count(), 0, '写入时不压缩未打开的正文');
+  read('args', call, 0);
+  read('output', result, 0);
   assert.ok(count() > 10);
   const payloads = store.historyPage(id, undefined, true).events.map(event => event.payload);
   assert.equal(payloads[0].argsRef, call);

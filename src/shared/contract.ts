@@ -1155,6 +1155,14 @@ export interface HostBridge {
   browser?: BrowserHostBridge;
 }
 
+export interface DatabaseStats {
+  diskBytes: number;
+  databaseBytes: number;
+  freeBytes: number;
+  cacheBytes: number;
+  walBytes: number;
+}
+
 export interface RuntimeConfig {
   baseUrl: string;
   token: string;
