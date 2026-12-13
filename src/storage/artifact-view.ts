@@ -1,5 +1,6 @@
-import { tablePreviewSchema } from '../shared/contract.ts';
+import { tablePreviewSchema, tableRowLimit, tableRowSchema } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import { JsonSegments, largeEvent } from './json-segments.ts';
 import type { Store } from './db.ts';
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -66,6 +67,48 @@ export function tableDetail(store: Store, sessionId: string, eventId: string) {
   const table = tablePreviewSchema.safeParse(data.payload ?? data);
   if (!table.success) throw new ApiError(40001, '表格内容无效');
   return { ...table.data, kind: 'table' as const, eventId };
+}
+
+// 首次预览仅保留表头和当前行。导出与非分页接口沿用完整校验。
+export function tableStream(store: Store, sessionId: string, eventId: string, check?: () => void) {
+  const data = largeEvent(store, sessionId, eventId, 'artifact_preview', 512 * 1024);
+  if (!data) {
+    const table = tableDetail(store, sessionId, eventId);
+    return { table, rows: table.rows };
+  }
+  const invalid = () => new ApiError(40001, '表格内容无效');
+  const scan = new JsonSegments(check);
+  const fieldsOf = (body: Buffer) => {
+    const fields = new Map<string, Buffer>();
+    for (const { name, value } of scan.members(body)) {
+      if (name && ['kind', 'payload', 'rows', 'title', 'columns', 'chart'].includes(name)) fields.set(name, value);
+    }
+    return fields;
+  };
+  const root = fieldsOf(data);
+  if (JSON.parse(root.get('kind')?.toString() ?? 'null') !== 'table') throw unavailable();
+  const payload = root.get('payload');
+  const fields = payload && !(payload.length === 4 && payload.toString() === 'null') ? fieldsOf(payload) : root;
+  const rows = fields.get('rows');
+  if (!rows || rows[0] !== 0x5b) throw invalid();
+  const header = tablePreviewSchema.safeParse({
+    title: JSON.parse(fields.get('title')?.toString() ?? 'null'),
+    columns: JSON.parse(fields.get('columns')?.toString() ?? 'null'),
+    chart: fields.has('chart') ? JSON.parse(fields.get('chart')!.toString()) : undefined,
+    rows: [],
+  });
+  if (!header.success) throw invalid();
+  function* validatedRows(data: Buffer) {
+    let count = 0;
+    for (const { value } of scan.members(data)) {
+      check?.();
+      if (++count > tableRowLimit) throw invalid();
+      const row = tableRowSchema.safeParse(JSON.parse(value.toString()));
+      if (!row.success) throw invalid();
+      yield row.data;
+    }
+  }
+  return { table: { ...header.data, kind: 'table' as const }, rows: validatedRows(rows) };
 }
 
 export function diffDetail(store: Store, sessionId: string, id: string, params: URLSearchParams) {

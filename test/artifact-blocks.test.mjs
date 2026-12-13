@@ -137,9 +137,56 @@ test('大文件差异可拼回原文，复杂 JSON 及多长字段保留标准�
   assert.ok(parts.join('') === text);
   for (const output of [{ nested: { text } }, { a: text, b: 'b'.repeat(80000) }, { a: 'x'.repeat(2100000) }]) {
     const owner = store.append(id, 'tool', 'tool_result', { output });
-    assert.equal(largeText(store, id, 'output', owner, ''), undefined);
+    assert.ok(largeText(store, id, 'output', owner, ''));
     const expected = formatToolText(output);
     const offsets = toolPageOffsets(expected);
     assert.equal(read('output', owner, offsets.length - 1).text, expected.slice(offsets.at(-1)));
   }
+});
+
+test('嵌套数组与多行日志混合时分段排版与标准格式一致，支持跨组的大元素', t => {
+  const { store, id, read } = fixture(t);
+  const items = Array.from({ length: 2500 }, (_, i) => ({
+    i, '键"\\': [null, false, {}, [], { detail: '}],\\"🌱\n'.repeat(85) }],
+  }));
+  items[750].extra = '开始' + 'x'.repeat(131069) + '🌱\u0000\n' + '后'.repeat(50000);
+  const args = { text: '前缀\\n'.repeat(40000) + '\n末尾', result: { nested: [items] }, err: 'a\nb' };
+  for (const [kind, input] of [['args', args], ['output', items]]) {
+    const owner = store.append(id, 'tool', kind === 'args' ? 'tool_call' : 'tool_result', { [kind]: input });
+    const expected = formatToolText(input);
+    const parts = Array.from(largeText(store, id, kind, owner, ''));
+    assert.ok(parts.length > 10 && parts.join('') === expected);
+    const offsets = toolPageOffsets(expected);
+    for (const n of [0, Math.floor(offsets.length / 2), offsets.length - 1]) {
+      const page = read(kind, owner, n);
+      assert.equal(page.pages, offsets.length);
+      assert.ok(page.text === expected.slice(offsets[n], offsets[n + 1]));
+    }
+  }
+});
+
+test('大表逐行校验，首列后出现数字时重选图表，错误或中断不留下缓存', t => {
+  const { store, id, read, count } = fixture(t);
+  const rows = Array.from({ length: 90 }, (_, i) => ({
+    name: i < 85 ? 'row-' + i : String(i), score: i, text: '表格🌱\\"]},'.repeat(700),
+  }));
+  const data = { title: '记录', columns: ['name', 'score', 'text'], rows };
+  const append = payload => store.append(id, 'tool', 'artifact_preview', { kind: 'table', payload });
+  const bad = append({ ...data, rows: [...rows, { score: {} }] });
+  const overflow = append({ ...data, rows: [...rows, ...Array(911).fill({})] });
+  const owner = append(data);
+  const chart = { type: 'line', labelKey: 'name', valueKey: 'score' };
+  const flat = store.append(id, 'tool', 'artifact_preview', { kind: 'table', ...data, chart });
+  const probe = t.mock.method(store.db, 'prepare');
+  for (const invalid of [bad, overflow]) assert.throws(() => read('table', invalid, 0), { code: 40001 });
+  let calls = 0;
+  assert.throws(() => artifactPage(store, id, 'table', owner, new URLSearchParams('page=0'), () => {
+    if (++calls === 50) throw new Error('cancel');
+  }), /cancel/);
+  assert.equal(count(), 0);
+  const page = read('table', owner, 0);
+  assert.equal(page.chart.valueKey, 'name');
+  assert.deepEqual(page.chartRows, rows.slice(85).map(({ name, score }) => ({ name, score })));
+  assert.deepEqual(read('table', flat, 0).chart, chart);
+  assert.ok(probe.mock.calls.every(call => !call.arguments[0].includes('SELECT payload_json AS json')));
 });

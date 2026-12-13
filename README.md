@@ -169,6 +169,12 @@ npm run benchmark:writes
 # Electron 历史日志全文检索与两份超大产物并发首屏，核对索引持久化和预览末页
 npm run benchmark:search
 
+# 让每个会话使用不同的构建路径，单独测量无法复用相同日志片段时的检索耗时
+npm run benchmark:search -- --distinct
+
+# 分别测量嵌套 JSON 与千行大表的首页耗时、内存峰值，核对末页、排序和筛选
+npm run benchmark:structured
+
 # Electron 四份百万行产物同时预览，采样主进程常驻内存并核对末页
 npm run benchmark:preview-memory
 ```

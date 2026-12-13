@@ -1,0 +1,74 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { app } from 'electron';
+import { Store } from '../electron/dist/src/storage/db.js';
+import { DatabaseJobs } from '../electron/dist/src/storage/database-jobs.js';
+
+const home = mkdtempSync(join(tmpdir(), 'creaone-structured-'));
+app.setPath('userData', home);
+app.setPath('sessionData', home);
+const table = process.argv.includes('--table');
+const mib = n => +(n / 1048576).toFixed(1);
+
+function seed() {
+  const db = new Store(home);
+  try {
+    const { id } = db.createSession({ workspaceId: 'personal' });
+    const payload = table
+      ? `json_object('kind','table','payload',json_object('title','构建结果','columns',json_array('name','score','detail','more'),
+        'rows',json_group_array(json_object('name','row-' || n,'score',n,'detail',?,'more',?))))`
+      : `json_object('output',json_object('items',json_group_array(json_object('index',n,'message',
+        json_object('path',json_array('a','b',n),'text',?,'more',?))), 'done','END'))`;
+    const piece = '构建通过🌱\\\n'.repeat(table ? 700 : 70);
+    db.run(`WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<?)
+      INSERT INTO events SELECT 'artifact',?,1,'tool',?,${payload},? FROM seq`,
+      table ? 999 : 9999, id, table ? 'artifact_preview' : 'tool_result', piece, piece, new Date().toISOString());
+    return { id, bytes: db.get('SELECT octet_length(payload_json) n FROM events WHERE id=?', 'artifact').n };
+  } finally { db.close(); }
+}
+
+void app.whenReady().then(async () => {
+  const { id, bytes } = seed();
+  const jobs = new DatabaseJobs(home);
+  const page = (n, query = '') => jobs.run({ type: 'page', sessionId: id, id: 'artifact',
+    kind: table ? 'table' : 'output', query: 'page=' + n + query });
+  const before = process.memoryUsage.rss();
+  let peak = before;
+  const sample = () => { peak = Math.max(peak, process.memoryUsage.rss()); };
+  const timer = setInterval(sample, 5);
+  const start = performance.now();
+  try {
+    const first = await page(0);
+    sample();
+    const firstMs = Math.round(performance.now() - start);
+    const last = await page(first.pages - 1);
+    assert.ok(first.pages > 1);
+    if (table) {
+      assert.equal(first.rows[0].name, 'row-0');
+      assert.equal(last.rows.at(-1).score, 999);
+      assert.equal(first.chartRows.length, 12);
+    } else {
+      assert.ok(first.text.includes('构建通过') && last.text.endsWith('"done": "END"\n}'));
+    }
+    console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
+      table, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), firstMs, pages: first.pages,
+    }));
+    if (table) {
+      const filtered = await page(0, '&q=row-99&column=score&dir=desc');
+      assert.equal(filtered.indices.length, 11);
+      assert.equal(filtered.rows[0].score, 999);
+      assert.equal(filtered.chartRows[0].score, 0);
+    }
+  } finally {
+    clearInterval(timer);
+    await jobs.close();
+  }
+}).then(() => 0, error => {
+  console.error(error);
+  return 1;
+}).then(code => {
+  rmSync(home, { recursive: true, force: true });
+  app.exit(code);
+});

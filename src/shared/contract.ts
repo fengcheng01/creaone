@@ -49,8 +49,10 @@ const columns = z.array(label).min(1).max(256).refine(values => new Set(values).
 const tableCell = z.union([z.string().max(32_767), z.number(), z.boolean(), z.null()]);
 const reviewFields = { title: label, summary: z.string().max(100_000) };
 const reviewItem = z.object({ level: label, text: z.string().trim().min(1).max(16_000), done: z.boolean() });
+export const tableRowSchema = z.record(z.string(), tableCell);
+export const tableRowLimit = 1_000;
 export const tablePreviewSchema = z.object({
-  title: label, columns, rows: z.array(z.record(z.string(), tableCell)).max(1_000),
+  title: label, columns, rows: z.array(tableRowSchema).max(tableRowLimit),
   chart: z.object({ type: z.enum(['bar', 'line']), labelKey: label, valueKey: label, unit: label.optional() }).optional(),
 }).refine(({ columns, chart }) => !chart || (columns.includes(chart.labelKey) && columns.includes(chart.valueKey)));
 const checklistItem = reviewItem.extend({ id, level: z.enum(['高危', '中危', '边界', '测试']) });

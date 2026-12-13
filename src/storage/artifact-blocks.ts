@@ -5,7 +5,7 @@ import { compareCells, matchesRow, resolveChartSpec, tablePageSize, toFiniteNumb
 import type { TablePage, TableSort } from '../../common/table-view.ts';
 import { formatToolText, toolPageOffsets } from '../../common/tool-text.ts';
 import { largeText } from './artifact-text.ts';
-import { diffDetail, tableDetail, toolDetail } from './artifact-view.ts';
+import { diffDetail, tableStream, toolDetail } from './artifact-view.ts';
 import type { Store } from './db.ts';
 
 type Key = [session: string, source: string, id: string, path: string];
@@ -100,11 +100,24 @@ function indexText(store: Store, key: Key, chunks: Iterable<string>, validate: (
   return pages + 1;
 }
 
-function indexTable(store: Store, key: Key, table: TablePreviewPayload, check?: () => void) {
+function indexTable(store: Store, key: Key, check?: () => void) {
+  const { table, rows } = tableStream(store, key[0], key[2], check);
   const write = blockWriter(store, key, check);
-  const chart = resolveChartSpec(table) ?? undefined;
   const chartRows: Row[] = [];
-  const sizes = table.rows.map(row => {
+  const sizes: number[] = [];
+  let chart = table.chart;
+  let best = table.columns.length;
+  for (const row of rows) {
+    // 自动图表以整表中最靠前的数值列为准。更靠前的列首次出现数值时，旧样本全部失效。
+    if (!table.chart && best > 0) {
+      const candidate = resolveChartSpec({ ...table, rows: [row] });
+      const column = candidate ? table.columns.indexOf(candidate.valueKey) : best;
+      if (candidate && column < best) {
+        chart = candidate;
+        best = column;
+        chartRows.length = 0;
+      }
+    }
     if (chart && chartRows.length < 12 && toFiniteNumber(row[chart.valueKey]) !== null) {
       const label = row[chart.labelKey];
       chartRows.push({ [chart.labelKey]: typeof label === 'string' ? label.slice(0, 128) : label,
@@ -112,8 +125,8 @@ function indexTable(store: Store, key: Key, table: TablePreviewPayload, check?: 
     }
     const json = JSON.stringify(row);
     write.add(json);
-    return Buffer.byteLength(json);
-  });
+    sizes.push(Buffer.byteLength(json));
+  }
   const index = { sizes, columns: table.columns, chart, chartRows };
   write.save(JSON.stringify(index), () => checkEvent(store, key));
   return index;
@@ -123,7 +136,7 @@ function tablePage(store: Store, key: Key, page: number, params: URLSearchParams
   const readBlock = blockReader(store, key);
   const cached = readBlock(-1);
   const index: TableIndex = cached ? JSON.parse(cached) :
-    indexTable(store, key, tableDetail(store, key[0], key[2]), check);
+    indexTable(store, key, check);
   const { columns, sizes, chart, chartRows } = index;
   const query = (params.get('q') ?? '').trim().toLowerCase();
   const column = params.get('column');

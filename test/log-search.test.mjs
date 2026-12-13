@@ -152,7 +152,7 @@ test('旧位图升级期间仍可查询，后台补样本后重启可用', t => 
   const { db, home, id, append } = fixture(t);
   append('服务就绪');
   indexLogs(db);
-  db.db.exec(`DROP INDEX log_samples_pending; ALTER TABLE log_search DROP COLUMN sample;
+  db.db.exec(`DROP INDEX log_segments_pending; ALTER TABLE log_search DROP COLUMN segments; ALTER TABLE log_search DROP COLUMN sample;
     CREATE INDEX log_pending ON log_search(event_id) WHERE signature IS NULL`);
   db.close();
   const migrated = new Store(home);
@@ -165,5 +165,43 @@ test('旧位图升级期间仍可查询，后台补样本后重启可用', t => 
   try {
     assert.ok(reopened.get('SELECT sample FROM log_search').sample.includes('服务就绪'));
     assert.equal(reopened.sessions(undefined, '服务就绪')[0].id, id);
+  } finally { reopened.close(); }
+});
+
+test('样本外关键词只在相同片段中复用，跨段查询逐条核对，重启可用', t => {
+  const { db, home } = fixture(t);
+  const head = ('x'.repeat(3210) + 'Shared-🌱').padEnd(65533, 'x') + 'ABC';
+  const ids = [];
+  for (let i = 0; i < 6; i++) {
+    const { id } = db.createSession({ workspaceId: 'personal' });
+    ids.push(id);
+    const tail = (i % 2 ? 'DEF' : 'ghi').padEnd(90000, 'y') + i;
+    db.append(id, 'tool', 'tool_result', { content: head + tail });
+  }
+  while (indexLogs(db)) { /* 完成 */ }
+  const rows = db.all('SELECT sample,segments FROM log_search');
+  assert.ok(rows.every(r => !r.sample.includes('shared') && !r.sample.includes('abcdef')));
+  const keys = rows.map(r => r.segments.split(',')[0]).filter(Boolean);
+  assert.equal(keys.length, 5);
+  assert.equal(new Set(keys).size, 1);
+  const { n } = db.get('SELECT length(signature) n FROM log_search LIMIT 1');
+  db.run('UPDATE log_search SET signature=?', Buffer.alloc(n, 255));
+  db.close();
+  const reopened = new Store(home);
+  try {
+    const find = q => reopened.sessions('personal', q).map(s => s.id).sort();
+    const prepare = reopened.db.prepare.bind(reopened.db);
+    const reads = [];
+    t.mock.method(reopened.db, 'prepare', sql => {
+      const stmt = prepare(sql);
+      if (sql.includes('payload_json')) reads.push(t.mock.method(stmt, 'get'));
+      return stmt;
+    });
+    assert.deepEqual(find('SHARED-🌱'), [...ids].sort());
+    assert.equal(reads.reduce((n, get) => n + get.mock.callCount(), 0), 2);
+    assert.deepEqual(find('abcdef'), [ids[1], ids[3], ids[5]].sort());
+    assert.deepEqual(find('shared-🌱 abcGHI'), [ids[0], ids[2], ids[4]].sort());
+    assert.deepEqual(find('abcXXX'), []);
+    assert.deepEqual(reopened.sessions('unrelated', 'shared-🌱'), []);
   } finally { reopened.close(); }
 });

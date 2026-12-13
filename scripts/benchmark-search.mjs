@@ -6,6 +6,7 @@ import { app } from 'electron';
 import { Store } from '../electron/dist/src/storage/db.js';
 import { DatabaseJobs } from '../electron/dist/src/storage/database-jobs.js';
 
+const distinct = process.argv.includes('--distinct');
 const home = mkdtempSync(join(tmpdir(), 'creaone-search-'));
 app.setPath('userData', home);
 app.setPath('sessionData', home);
@@ -21,9 +22,10 @@ function seed() {
     let target;
     for (let i = 0; i < 100; i++) {
       const { id } = store.createSession({ workspaceId, title: '构建记录-' + i });
+      const body = distinct ? lines.replaceAll('src/view/', 'src/view-' + String(i).padStart(2, '0') + '/') : lines;
       for (let j = 0; j < 6; j++) {
         const tail = i === 87 && j === 4 ? '末尾 生成失败 Unique-Needle-87' : 'task-' + i + '-' + j;
-        store.append(id, 'tool', 'tool_result', { output: { stdout: lines + tail } });
+        store.append(id, 'tool', 'tool_result', { output: { stdout: body + tail } });
       }
       if (i === 87) target = id;
     }
@@ -70,7 +72,7 @@ void app.whenReady().then(async () => {
     jobs = new DatabaseJobs(home);
     const restartMs = await timed('生成失败');
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
-      before, coldMs, logMs: log.ms, diffMs: patch.ms, indexMs, shortMs, multiMs, missMs, commonMs, middleMs, repeatMs, commonPairMs, restartMs, after: dbSize(),
+      distinct, before, coldMs, logMs: log.ms, diffMs: patch.ms, indexMs, shortMs, multiMs, missMs, commonMs, middleMs, repeatMs, commonPairMs, restartMs, after: dbSize(),
     }));
   } finally { await jobs.close(); }
 }).then(() => 0, error => {

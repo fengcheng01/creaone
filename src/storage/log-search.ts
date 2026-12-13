@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type { Store } from './db.ts';
 
 // 只用于排除不可能命中的记录。单字、双字、三字窗口分别占 4096、8192、16384 位。
@@ -75,22 +76,49 @@ function verifiedIds(store: Store, needle: string) {
   return ids;
 }
 
+// 同一批构建日志常有整段完全相同的输出。逐字比较通过后共享标识，不能用位图相等判断。
+// 只保留最近 8 段。超出索引范围的长日志单独复制切片，最后一批完成即释放。
+const segmentSize = 64 * 1024;
+const segmentLimit = 4;
+const recent = new WeakMap<Store, { text: string; id?: string }[]>();
+
+function segmentIds(store: Store, content: string) {
+  const segments = recent.get(store) ?? [];
+  recent.set(store, segments);
+  const ids: string[] = [];
+  for (let i = 0; i < content.length && ids.length < segmentLimit; i += segmentSize) {
+    const text = content.slice(i, i + segmentSize);
+    const pos = segments.findIndex(item => item.text === text);
+    const item = pos >= 0 ? segments.splice(pos, 1)[0] : {
+      text: content.length <= segmentLimit * segmentSize ? text : Buffer.from(text, 'utf16le').toString('utf16le'),
+    };
+    segments.unshift(item);
+    if (segments.length > 8) segments.pop();
+    // 没有对照片段时不存占位标识，独有日志继续在 SQLite 内直接确认。
+    if (pos >= 0) item.id ??= randomBytes(12).toString('base64url');
+    ids.push(item.id ?? '');
+  }
+  return ids.some(Boolean) ? ids.join(',') : '';
+}
+
 // 只在后台小批量构建。读取、计算期间不持有写锁，若事件已被删除，UPDATE 不会重建它。
 export function indexLogs(store: Store) {
   const pending = store.all<{ event_id: string; signature: Uint8Array | null }>(
-    'SELECT event_id,signature FROM log_search WHERE sample IS NULL LIMIT 16');
-  if (!pending.length) return false;
+    'SELECT event_id,signature FROM log_search WHERE segments IS NULL OR sample IS NULL LIMIT 17');
+  if (!pending.length) { recent.delete(store); return false; }
   const read = logReader(store);
   const start = performance.now();
-  const batch: { id: string; bits: Uint8Array; sample: string }[] = [];
+  const batch: { id: string; bits: Uint8Array; sample: string; segments: string }[] = [];
   for (const { event_id, signature: existing } of pending) {
     const content = read(event_id);
-    batch.push({ id: event_id, bits: existing?.length === bytes ? existing : signature(content), sample: logSample(content) });
-    if (performance.now() - start >= 12) break;
+    batch.push({ id: event_id, bits: existing?.length === bytes ? existing : signature(content), sample: logSample(content),
+      segments: segmentIds(store, content) });
+    if (batch.length === 16 || performance.now() - start >= 12) break;
   }
-  const update = store.db.prepare('UPDATE log_search SET signature=?,sample=? WHERE event_id=? AND sample IS NULL');
+  if (batch.length === pending.length) recent.delete(store);
+  const update = store.db.prepare('UPDATE log_search SET signature=?,sample=?,segments=? WHERE event_id=? AND (segments IS NULL OR sample IS NULL)');
   store.transaction(() => {
-    for (const item of batch) update.run(item.bits, item.sample, item.id);
+    for (const item of batch) update.run(item.bits, item.sample, item.segments, item.id);
   });
   return true;
 }
@@ -99,10 +127,11 @@ export function matchLogs(store: Store, terms: string[], workspaceId?: string, c
   const needles = terms.map(t => t.toLowerCase());
   const probes = needles.map(probe);
   const hits = needles.map(term => verifiedIds(store, term));
+  const confirmed = terms.map(() => new Set<string>());
   const matches = terms.map(() => new Set<string>());
   let read: ReturnType<typeof logReader> | undefined;
   let confirm: ReturnType<typeof store.db.prepare> | undefined;
-  const sql = 'SELECT event_id,session_id,signature,sample FROM log_search' +
+  const sql = 'SELECT event_id,session_id,signature,sample,segments FROM log_search' +
     (workspaceId ? ' WHERE session_id IN (SELECT id FROM sessions WHERE workspace_id=?)' : '');
   for (const row of store.db.prepare(sql).iterate(...(workspaceId ? [workspaceId] : []))) {
     check?.();
@@ -111,7 +140,8 @@ export function matchLogs(store: Store, terms: string[], workspaceId?: string, c
     const sample = row.sample as string | null;
     const bits = row.signature as Uint8Array | null;
     let content: string | undefined;
-    // 同一会话可分散命中。位图只用于排除，样本或已核对的事件 ID 才能直接确认。
+    let segments: string[] | undefined;
+    // 同一会话可分散命中。位图只用于排除，样本、已核实的事件或相同片段可以确认命中。
     for (let i = 0; i < needles.length; i++) {
       if (matches[i].has(id)) continue;
       if (hits[i].has(event) || sample?.includes(needles[i])) {
@@ -119,10 +149,14 @@ export function matchLogs(store: Store, terms: string[], workspaceId?: string, c
         continue;
       }
       if (bits?.length === bytes && probes[i].some(bit => !(bits[bit >>> 3] & (1 << (bit & 7))))) continue;
-      // 单词候选先在 SQLite 核实字面命中，避免将大量整份日志搬入 JS 堆。
+      segments ??= row.segments ? String(row.segments).split(',') : [];
+
+      // 没有共享片段的单词候选先在 SQLite 核实字面命中，避免将大量整份日志搬入 JS 堆。
       // 若大小写不同，仍使用与位图相同的 Unicode 小写规则复核。
       let found: boolean;
-      if (bits && needles.length === 1) {
+      if (segments.some(key => confirmed[i].has(key))) {
+        found = true;
+      } else if (!segments.length && bits && needles.length === 1) {
         confirm ??= store.db.prepare(`SELECT CASE WHEN instr(body,?) THEN NULL ELSE body END AS content
           FROM (SELECT ${logContent} AS body FROM events WHERE id=?)`);
         const raw = confirm.get(needles[i], event)?.content;
@@ -130,7 +164,13 @@ export function matchLogs(store: Store, terms: string[], workspaceId?: string, c
       } else {
         read ??= logReader(store);
         content ??= read(event);
-        found = content.includes(needles[i]);
+        const offset = content.indexOf(needles[i]);
+        found = offset !== -1;
+        const part = Math.floor(offset / segmentSize);
+        // 跨段关键词必须逐条复核，不能将相邻两个片段的交界当成单段命中。
+        if (found && confirmed[i].size < 2048 && segments[part] && offset + needles[i].length <= (part + 1) * segmentSize) {
+          confirmed[i].add(segments[part]);
+        }
       }
       if (found) {
         matches[i].add(id);
