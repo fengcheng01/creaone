@@ -50,6 +50,15 @@ export default [
       'no-unsafe-finally': 'error',
     },
   },
+  {
+    files: ['common/**/*.ts'],
+    rules: restrict([noHost, frontendOnly, {
+      group: ['**/../src/**', 'react', 'react/*'],
+      dynamic: String.raw`(?:^|\/)\.\.\/src\/|^react(?:\/|$)`,
+      allowTypeImports: true,
+      message: 'common 仅放跨端纯函数，对后端只能引用类型。',
+    }]),
+  },
   { files: ['src/**/*.{ts,tsx,cts}'], rules: restrict([noHost]) },
   // 下层对 runtime 只允许类型引用，避免把编排层拖进存储与工具层形成循环依赖。
   {

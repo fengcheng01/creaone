@@ -156,6 +156,8 @@ flowchart TB
 3. **`src/tools/`（工具实现层）**：封装文件、Shell、办公文档、浏览器动作，不感知具体模型厂商与 UI 展示。
 4. **`src/renderer/`（React 前端）**：禁止直接导入 Node `fs`/`child_process` 或直连数据库，所有数据读写仅通过 HTTP/SSE 与有限的 `preload` 安全 IPC 桥完成。
 
+`common/` 存放两端共用的纯函数，确保工具文本格式和表格排序规则一致。它对后端只引用类型，不依赖 Node、Electron 或 React。
+
 以上依赖方向由 `eslint.config.mjs` 的 `no-restricted-imports` 与 `no-restricted-syntax` 规则在 `npm run lint` 中强制，静态与动态 `import()` 均覆盖：`src/` 不得引用 `electron/` 与 `renderer/`；`src/shared/` 不得引用 Node 内置模块与其他后端层；`platform`、`storage`、`tools` 对 `src/runtime` 只允许类型引用；`renderer/src/` 对后端代码只允许 `import type`。规则本身由 `test/lint-boundaries.test.mjs` 守护。
 
 ---

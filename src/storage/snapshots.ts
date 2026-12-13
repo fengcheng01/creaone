@@ -5,6 +5,7 @@ import { formatPatch, structuredPatch } from 'diff';
 import { fileInfo, resolveHostPath, within } from '../platform/paths.ts';
 import type { Input, Snapshot } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import { indexText } from './artifact-blocks.ts';
 import type { Store } from './db.ts';
 import { hash, maxFileBytes, readFileState, replaceFile } from './file-state.ts';
 import type { FileState } from './file-state.ts';
@@ -81,6 +82,7 @@ export class Snapshots {
     this.store.run('INSERT INTO file_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       row.id, row.sessionId, row.turnId, row.filePath, row.isNew, row.beforeHash, row.afterHash, row.snapshotPath, row.mode,
       row.additions, row.deletions, row.diffText, row.reverted, row.createdAt);
+    if (row.diffText.length >= 64 * 1024) indexText(this.store, [row.sessionId, 'file_snapshot', row.id, row.filePath], row.diffText);
   }
 
   watchExternal(sessionId: string, turnId: string, root: string | null, input: string) {
@@ -118,7 +120,7 @@ export class Snapshots {
           mkdirSync(dirname(backup), { recursive: true, mode: 0o700 });
           writeFileSync(backup, before.bytes, { flag: 'wx', mode: 0o600, flush: true });
         }
-        this.insert(row);
+        this.store.transaction(() => this.insert(row));
       } catch (error) {
         if (backup) rmSync(backup, { force: true });
         throw error;

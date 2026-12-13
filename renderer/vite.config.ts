@@ -51,6 +51,7 @@ export default defineConfig({
     }
   },
   server: {
+    fs: { allow: [".", "../common"] },
     port: 5173,
     strictPort: true
   }

@@ -11,11 +11,12 @@
   },
   "scripts": {
     "start": "electron .",
-    "lint": "eslint --no-inline-config --quiet eslint.config.mjs src electron scripts test renderer/src renderer/test renderer/vite.config.ts",
+    "lint": "eslint --no-inline-config --quiet eslint.config.mjs common src electron scripts test renderer/src renderer/test renderer/vite.config.ts",
     "typecheck": "tsc --noEmit",
     "build:main": "tsc",
     "test": "node --test --test-concurrency=4 test/*.test.mjs",
     "verify:smoke": "node scripts/verify-smoke.mjs",
+    "benchmark:large": "npm run build && electron scripts/benchmark-large.mjs",
     "benchmark:artifacts": "npm run build && electron scripts/benchmark-history.mjs --artifacts",
     "benchmark:history": "npm run build && electron scripts/benchmark-history.mjs",
     "verify:browser-host": "npm run build:main && electron scripts/verify-browser-host.mjs",

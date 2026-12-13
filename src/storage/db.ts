@@ -21,6 +21,7 @@ import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTok
 import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
+import { indexEvent } from './artifact-blocks.ts';
 import { compactPayload } from './artifact-view.ts';
 import { migrate } from './schema.ts';
 
@@ -821,12 +822,14 @@ export class Store {
 
   private readEvents(id: string, compact: boolean, condition: string, ...values: SQLInputValue[]) {
     // 逐行投影，避免同时持有整页未裁剪的工具日志和差异文本。
-    const rows = this.db.prepare(`SELECT id,session_id AS sessionId,seq,role,type,payload_json AS payloadJson,created_at AS createdAt
-      FROM events WHERE session_id=? AND (${condition}) ORDER BY seq`).iterate(id, ...values);
+    const data = compact ? 'coalesce(summary,payload_json)' : 'payload_json';
+    const rows = this.db.prepare(`SELECT id,session_id AS sessionId,seq,role,type,${data} AS payloadJson,created_at AS createdAt,
+      ${compact ? 'summary IS NOT NULL' : '0'} AS projected
+      FROM events ${compact ? "LEFT JOIN event_summaries ON event_id=events.id" : ""} WHERE session_id=? AND (${condition}) ORDER BY seq`).iterate(id, ...values);
     return Array.from(rows, raw => {
-      const { payloadJson, ...row } = raw as EventRow;
+      const { payloadJson, projected, ...row } = raw as EventRow & { projected: number };
       const payload = JSON.parse(payloadJson) as HistoryEvent['payload'];
-      return { ...row, payload: compact ? compactPayload(row.type, payload, row.id, payloadJson.length) : payload };
+      return { ...row, payload: compact && !projected ? compactPayload(row.type, payload, row.id, payloadJson.length) : payload };
     });
   }
 
@@ -943,9 +946,23 @@ export class Store {
   append(id: string, role: Role, type: string, payload: object) {
     const timestamp = now();
     const eventId = randomUUID();
-    this.run('INSERT INTO events SELECT ?,?,coalesce(max(seq),0)+1,?,?,?,? FROM events WHERE session_id=?',
-      eventId, id, role, type, JSON.stringify(payload), timestamp, id);
-    this.run('UPDATE sessions SET updated_at=? WHERE id=?', timestamp, id);
+    const json = JSON.stringify(payload);
+    const insert = () => {
+      this.run('INSERT INTO events SELECT ?,?,coalesce(max(seq),0)+1,?,?,?,? FROM events WHERE session_id=?',
+        eventId, id, role, type, json, timestamp, id);
+      this.run('UPDATE sessions SET updated_at=? WHERE id=?', timestamp, id);
+    };
+    if (json.length >= 64 * 1024 && ['tool_call', 'tool_result', 'artifact_preview', 'snapshot_created', 'checkpoint_created'].includes(type)) {
+      this.transaction(() => {
+        insert();
+        const data = payload as Record<string, unknown>;
+        const summary = compactPayload(type, data, eventId, json.length);
+        if (summary !== data) {
+          this.run('INSERT INTO event_summaries VALUES(?,?)', eventId, JSON.stringify(summary));
+          indexEvent(this, id, type, eventId, data);
+        }
+      });
+    } else insert();
     return eventId;
   }
 

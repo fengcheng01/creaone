@@ -3,6 +3,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ImageThumbnail } from "./ImageThumbnail";
 import { createPortal } from "react-dom";
 import type { ChatAttachment, DraftAttachment } from "../types/contract";
 import { formatAttachmentSize, isServerAttachmentId } from "../utils/attachments";
@@ -88,7 +89,7 @@ export const AttachmentThumb: React.FC<AttachmentThumbProps> = ({
           }
         >
           {resolvedSrc ? (
-            <img loading="lazy" decoding="async" src={resolvedSrc} alt={attachment.name} className="attachment-thumb-img" />
+            <ImageThumbnail owner={attachment} src={resolvedSrc} width={attachment.width} height={attachment.height} name={attachment.name} className="attachment-thumb-img" />
           ) : (
             <span className="attachment-thumb-placeholder" aria-hidden="true">
               IMG
@@ -183,18 +184,18 @@ export const MessageAttachments: React.FC<MessageAttachmentsProps> = ({
   resolveImageUrl,
   onOpenLightbox
 }) => {
-  const [brokenIds, setBrokenIds] = useState<Record<string, boolean>>({});
 
   const imageItems = useMemo(() => {
     if (!attachments || attachments.length === 0) return [];
     return attachments
       .filter((att) => att.kind === "image")
-      .map((att): LightboxImageItem => {
+      .map((att) => {
         const serverUrl =
           sessionId && isServerAttachmentId(att.id)
             ? resolveImageUrl(sessionId, att.id)
             : "";
         return {
+          owner: att,
           id: att.id,
           src: att.previewUrl || serverUrl,
           name: att.name,
@@ -226,7 +227,7 @@ export const MessageAttachments: React.FC<MessageAttachmentsProps> = ({
       {imageItems.length > 0 && (
         <div className="msg-user-attachment-grid">
           {imageItems.map((img, idx) => {
-            const broken = Boolean(brokenIds[img.id]) || !img.src;
+            const broken = !img.src;
             return (
               <button
                 key={`${img.id}-${idx}`}
@@ -244,18 +245,7 @@ export const MessageAttachments: React.FC<MessageAttachmentsProps> = ({
                     <span>{img.name}</span>
                   </span>
                 ) : (
-                  <img
-                    src={img.src}
-                    alt={img.name}
-                    loading="lazy"
-                    className="msg-attachment-img"
-                    onError={() =>
-                      setBrokenIds((prev) => ({
-                        ...prev,
-                        [img.id]: true
-                      }))
-                    }
-                  />
+                  <ImageThumbnail {...img} className="msg-attachment-img" />
                 )}
               </button>
             );
@@ -502,6 +492,8 @@ export const AttachmentLightbox: React.FC<AttachmentLightboxProps> = ({
           onClick={(e) => e.stopPropagation()}
         >
           <img
+            key={current.id}
+            decoding="async"
             src={current.src}
             alt={current.name}
             className="attachment-lightbox-img"

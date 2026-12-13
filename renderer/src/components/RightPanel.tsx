@@ -12,10 +12,10 @@ import type {
   ReviewChecklistItem,
   ReviewItemLevel,
   RightTabType,
-  TableCellValue,
   TablePreviewChart,
   TablePreviewPayload
 } from "../types/contract";
+import { compareCells, formatCellText, matchesRow, resolveChartSpec, tablePageSize, toFiniteNumber, type TablePage } from "../../../common/table-view";
 import { mergeDiffTimeline, type UnifiedDiffFileItem } from "../utils/diffTimeline";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
 import {
@@ -28,7 +28,7 @@ import {
   resolveStudioEngineColor
 } from "../utils/workflowGraph";
 import { useWorkbench } from "../stores/workbench";
-import { DiffDetail, useArtifactDetail, usePages } from "./ArtifactDetail";
+import { DiffDetail, useArtifactPage } from "./ArtifactDetail";
 import { RecoveryPanel } from "./RecoveryPanel";
 
 const RIGHT_TABS: Array<{ id: RightTabType; label: string }> = [
@@ -48,28 +48,6 @@ const REVIEW_LEVEL_CLASS: Record<ReviewItemLevel, string> = {
   测试: "test"
 };
 
-/** 格式化单元格展示文本 */
-function formatCellText(val: TableCellValue | undefined): string {
-  if (val === null || val === undefined) return "—";
-  if (typeof val === "boolean") return val ? "是" : "否";
-  if (typeof val === "number") {
-    return Number.isInteger(val) ? val.toLocaleString() : Number(val.toFixed(2)).toLocaleString();
-  }
-  return String(val);
-}
-
-/** 尝试将单元格解析为有限数值 */
-function toFiniteNumber(val: TableCellValue | undefined): number | null {
-  if (typeof val === "number") return Number.isFinite(val) ? val : null;
-  if (typeof val === "string") {
-    const cleaned = val.replace(/[,，%\s]/g, "");
-    if (!cleaned) return null;
-    const n = Number(cleaned);
-    return Number.isFinite(n) ? n : null;
-  }
-  return null;
-}
-
 /** 紧凑格式化坐标轴数值刻度 */
 function formatAxisTick(value: number): string {
   if (!Number.isFinite(value)) return "0";
@@ -77,20 +55,6 @@ function formatAxisTick(value: number): string {
   if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
   if (abs >= 1_000) return `${(value / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
-}
-
-/** 自动推导或验证表格可用于渲染 SVG 的图表配置 */
-function resolveChartSpec(table: TablePreviewPayload): TablePreviewChart | null {
-  if (table.chart && table.chart.labelKey && table.chart.valueKey) {
-    return table.chart;
-  }
-  if (table.columns.length < 2 || table.rows.length === 0) return null;
-  const valueKey = table.columns.find((col) =>
-    table.rows.some((r) => toFiniteNumber(r[col]) !== null)
-  );
-  if (!valueKey) return null;
-  const labelKey = table.columns.find((col) => col !== valueKey) ?? table.columns[0];
-  return { type: "bar", labelKey, valueKey };
 }
 
 /** 冲突二次确认待执行动作 */
@@ -147,7 +111,7 @@ const InlineSvgChart: React.FC<{
         </span>
         <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)" }}>
           {chart.type === "line" ? "趋势折线" : "分布柱状"} · {points.length} 项
-          {table.rows.length > 12 ? `（前 12 / ${table.rows.length}）` : ""}
+          {(table.rowCount ?? table.rows.length) > 12 ? `（前 12 / ${table.rowCount ?? table.rows.length}）` : ""}
         </span>
       </div>
 
@@ -437,46 +401,27 @@ export const RightPanel: React.FC = () => {
   );
 
   const safeTableIdx = Math.min(selectedTableIndex, Math.max(0, tablePreviews.length - 1));
-  const selectedTable = tablePreviews[safeTableIdx];
-  const table = useArtifactDetail<TablePreviewPayload>(
-    activeSession?.id, "table", rightTab === "table" ? selectedTable?.eventId : undefined
-  );
-  const activeTable = selectedTable?.eventId ? table.value : selectedTable;
-
-  /** 过滤并排序后的表格数据行 */
-  const displayedRows = useMemo(() => {
-    if (!activeTable) return [];
-    const q = tableSearch.trim().toLowerCase();
-    const filtered = q
-      ? activeTable.rows.filter((row) =>
-          activeTable.columns.some((col) => formatCellText(row[col]).toLowerCase().includes(q))
-        )
-      : activeTable.rows;
-
-    if (!sortState) return filtered;
+  const activeTable = tablePreviews[safeTableIdx];
+  const localRows = useMemo(() => {
+    if (!activeTable || activeTable.eventId) return [];
+    const query = tableSearch.trim().toLowerCase();
+    const rows = activeTable.rows.filter(row => matchesRow(activeTable.columns, row, query));
+    if (!sortState) return rows;
     const { column, dir } = sortState;
-    const factor = dir === "asc" ? 1 : -1;
-    return [...filtered].sort((a, b) => {
-      const va = a[column];
-      const vb = b[column];
-      const na = toFiniteNumber(va);
-      const nb = toFiniteNumber(vb);
-      if (na !== null && nb !== null) {
-        return (na - nb) * factor;
-      }
-      return formatCellText(va).localeCompare(formatCellText(vb), "zh-CN") * factor;
-    });
+    return rows.sort((a, b) => compareCells(a[column], b[column], dir));
   }, [activeTable, tableSearch, sortState]);
-
-  // 搜索、排序、导出都面向完整结果，仅限制可见行的 DOM 数量。
-  const pageSize = Math.max(1, Math.min(80, Math.floor(1440 / (activeTable?.columns.length || 1))));
-  const tablePage = usePages(displayedRows.length, pageSize,
-    JSON.stringify([activeSession?.id, safeTableIdx, selectedTable?.eventId, tableSearch, sortState]));
-
-  const resolvedChart = useMemo(
-    () => (activeTable ? resolveChartSpec(activeTable) : null),
-    [activeTable]
+  const size = tablePageSize(activeTable?.columns.length ?? 1);
+  const params = new URLSearchParams({ q: tableSearch, ...(sortState ?? {}) });
+  const tablePage = useArtifactPage<TablePage>(
+    activeSession?.id, "table", rightTab === "table" ? activeTable?.eventId : undefined,
+    Math.ceil(localRows.length / size), params.toString()
   );
+  const { value: remote } = tablePage;
+  const visibleRows = remote?.rows ?? localRows.slice(tablePage.page * size, (tablePage.page + 1) * size);
+  const chartSource = tablePage.previous;
+  const chartTable = useMemo(() => activeTable && chartSource
+    ? { ...activeTable, rows: chartSource.chartRows, chart: chartSource.chart } : activeTable, [activeTable, chartSource]);
+  const resolvedChart = useMemo(() => chartTable ? resolveChartSpec(chartTable) : null, [chartTable]);
 
   const safeReviewIdx = Math.min(selectedReviewIndex, Math.max(0, reviewChecklists.length - 1));
   const activeReview = reviewChecklists[safeReviewIdx] ?? null;
@@ -647,17 +592,16 @@ export const RightPanel: React.FC = () => {
 
   /** 导出当前表格为 .xlsx */
   const handleExportExcel = async () => {
-    if (!activeTable || exportingExcel) return;
+    if (!activeTable || exportingExcel || tablePage.status) return;
     setExportingExcel(true);
     try {
-      const rowIndex = new Map(activeTable.rows.map((row, index) => [row, index]));
-      const res = await exportExcelArtifact(activeTable.eventId ? {
+      const res = await exportExcelArtifact(activeTable.eventId && remote ? {
         eventId: activeTable.eventId,
-        indices: displayedRows.map(row => rowIndex.get(row)!)
+        indices: remote.indices
       } : {
         title: activeTable.title,
         columns: activeTable.columns,
-        rows: displayedRows
+        rows: localRows
       });
       if (res) {
         setLastExcelPath(res.filePath);
@@ -1108,14 +1052,14 @@ export const RightPanel: React.FC = () => {
             <div className="panel-card anim-in">
               <div className="panel-title">
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {selectedTable?.title ?? "表格与图表预览"}
+                  {activeTable?.title ?? "表格与图表预览"}
                 </span>
                 {activeTable && (
                   <button
                     type="button"
                     className="btn btn-accent"
                     style={{ padding: "3px 9px", fontSize: 11 }}
-                    disabled={exportingExcel || !activeSession}
+                    disabled={exportingExcel || !activeSession || !!tablePage.status}
                     onClick={() => void handleExportExcel()}
                   >
                     {exportingExcel ? "导出中…" : "导出 .xlsx"}
@@ -1123,7 +1067,7 @@ export const RightPanel: React.FC = () => {
                 )}
               </div>
 
-              {!selectedTable ? (
+              {!activeTable ? (
                 <div className="phase-placeholder">
                   <strong style={{ color: "var(--text-primary)" }}>尚未生成结构化表格</strong>
                   <p>
@@ -1155,85 +1099,83 @@ export const RightPanel: React.FC = () => {
                     </div>
                   )}
 
-                  {table.status}
-                  {activeTable && <>
-                    {lastExcelPath && (
-                      <div className="export-path-banner" title={lastExcelPath}>
-                        ✓ 已导出 Excel：<code>{lastExcelPath}</code>
-                      </div>
-                    )}
-
-                    {resolvedChart && <InlineSvgChart table={activeTable} chart={resolvedChart} />}
-
-                    <div className="table-toolbar">
-                      <input
-                        type="text"
-                        className="form-input"
-                        style={{ flex: 1, padding: "4px 8px", fontSize: 11.5 }}
-                        value={tableSearch}
-                        onChange={(e) => setTableSearch(e.target.value)}
-                        placeholder="搜索表格单元格内容…"
-                      />
-                      <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
-                        {displayedRows.length}/{activeTable.rows.length} 行
-                      </span>
+                  {lastExcelPath && (
+                    <div className="export-path-banner" title={lastExcelPath}>
+                      ✓ 已导出 Excel：<code>{lastExcelPath}</code>
                     </div>
+                  )}
 
-                    {tablePage.controls}
-                    <div className="data-table-wrap" key={tablePage.start}>
-                      <table className="data-table">
-                        <thead>
+                  {resolvedChart && <InlineSvgChart table={chartTable} chart={resolvedChart} />}
+
+                  <div className="table-toolbar">
+                    <input
+                      type="text"
+                      className="form-input"
+                      style={{ flex: 1, padding: "4px 8px", fontSize: 11.5 }}
+                      value={tableSearch}
+                      onChange={(e) => setTableSearch(e.target.value)}
+                      placeholder="搜索表格单元格内容…"
+                    />
+                    <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+                      {tablePage.status ? "…" : remote?.indices.length ?? localRows.length}/{activeTable.rowCount ?? activeTable.rows.length} 行
+                    </span>
+                  </div>
+
+                  {tablePage.status}
+                  {tablePage.controls}
+                  <div className="data-table-wrap" key={tablePage.page}>
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          {activeTable.columns.map((col) => {
+                            const isSorted = sortState?.column === col;
+                            return (
+                              <th key={col}>
+                                <button
+                                  type="button"
+                                  className="table-sort-btn"
+                                  onClick={() => handleToggleSort(col)}
+                                  title="点击切换升序 / 降序"
+                                >
+                                  <span>{col}</span>
+                                  <span className="sort-ind">
+                                    {isSorted ? (sortState.dir === "asc" ? "↑" : "↓") : "⇅"}
+                                  </span>
+                                </button>
+                              </th>
+                            );
+                          })}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {tablePage.status ? null : visibleRows.length === 0 ? (
                           <tr>
-                            {activeTable.columns.map((col) => {
-                              const isSorted = sortState?.column === col;
-                              return (
-                                <th key={col}>
-                                  <button
-                                    type="button"
-                                    className="table-sort-btn"
-                                    onClick={() => handleToggleSort(col)}
-                                    title="点击切换升序 / 降序"
-                                  >
-                                    <span>{col}</span>
-                                    <span className="sort-ind">
-                                      {isSorted ? (sortState.dir === "asc" ? "↑" : "↓") : "⇅"}
-                                    </span>
-                                  </button>
-                                </th>
-                              );
-                            })}
+                            <td colSpan={Math.max(1, activeTable.columns.length)} className="table-empty-cell">
+                              当前搜索条件下无匹配数据行
+                            </td>
                           </tr>
-                        </thead>
-                        <tbody>
-                          {displayedRows.length === 0 ? (
-                            <tr>
-                              <td colSpan={Math.max(1, activeTable.columns.length)} className="table-empty-cell">
-                                当前搜索条件下无匹配数据行
-                              </td>
+                        ) : (
+                          visibleRows.map((row, rIdx) => (
+                            <tr key={rIdx}>
+                              {activeTable.columns.map((col) => {
+                                const val = row[col];
+                                const isNum = typeof val === "number";
+                                return (
+                                  <td
+                                    key={col}
+                                    className={isNum ? "num" : undefined}
+                                    title={formatCellText(val)}
+                                  >
+                                    {formatCellText(val)}
+                                  </td>
+                                );
+                              })}
                             </tr>
-                          ) : (
-                            displayedRows.slice(tablePage.start, tablePage.end).map((row, rIdx) => (
-                              <tr key={rIdx}>
-                                {activeTable.columns.map((col) => {
-                                  const val = row[col];
-                                  const isNum = typeof val === "number";
-                                  return (
-                                    <td
-                                      key={col}
-                                      className={isNum ? "num" : undefined}
-                                      title={formatCellText(val)}
-                                    >
-                                      {formatCellText(val)}
-                                    </td>
-                                  );
-                                })}
-                              </tr>
-                            ))
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </>}
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
             </div>

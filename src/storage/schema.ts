@@ -156,6 +156,24 @@ const schema = /* sql */ `
     graph_snapshot_json TEXT, runtime_visual_json TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS event_summaries (
+    event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE, summary TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS artifact_blocks (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, source TEXT NOT NULL,
+    owner_id TEXT NOT NULL, path TEXT NOT NULL, part INTEGER NOT NULL, body BLOB NOT NULL,
+    PRIMARY KEY(session_id,source,owner_id,path,part)
+  ) WITHOUT ROWID;
+  CREATE TRIGGER IF NOT EXISTS clear_event_blocks AFTER DELETE ON events BEGIN
+    DELETE FROM artifact_blocks WHERE session_id=old.session_id AND source IN ('args','output','table') AND owner_id=old.id;
+  END;
+  CREATE TRIGGER IF NOT EXISTS clear_snapshot_blocks AFTER DELETE ON file_snapshots BEGIN
+    DELETE FROM artifact_blocks WHERE session_id=old.session_id AND source='file_snapshot' AND owner_id=old.id;
+  END;
+  ${(['git_checkpoints', 'agent_tasks'] as const).flatMap(table => ['DELETE','UPDATE OF files_json'].map((op, i) => `
+  CREATE TRIGGER IF NOT EXISTS clear_${table}_blocks_${i} AFTER ${op} ON ${table} BEGIN
+    DELETE FROM artifact_blocks WHERE session_id=old.session_id AND source='${table === 'git_checkpoints' ? 'git_checkpoint' : 'worktree_task'}' AND owner_id=old.id;
+  END;`)).join('\n')}
   CREATE INDEX IF NOT EXISTS idx_workflow_activity ON workflow_runs(session_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_workflow_runs_session ON workflow_runs(session_id, created_at DESC);
 `;

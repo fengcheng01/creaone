@@ -1,15 +1,22 @@
 import { useEffect, useMemo, useState } from "react";
 import { apiClient } from "../api/client";
-import { formatToolText, toolPageOffsets } from "../utils/toolText";
+import { formatToolText, toolPageOffsets } from "../../../common/tool-text";
 import { copyTextToClipboard } from "../utils/chatUi";
 import type { UnifiedDiffFileItem } from "../utils/diffTimeline";
 
-export function useArtifactDetail<T>(
-  sessionId: string | undefined, kind: "args" | "output" | "table" | "diff", id?: string, query = ""
+export function useArtifactPage<T extends { pages: number }>(
+  sessionId: string | undefined, kind: "args" | "output" | "table" | "diff", id: string | undefined,
+  localPages: number, params = ""
 ) {
+  const resetKey = JSON.stringify([sessionId, kind, id, params]);
+  const [position, setPosition] = useState({ resetKey, page: 0 });
+  const page = position.resetKey === resetKey ? position.page : 0;
+  const go = (next: number) => setPosition({ resetKey, page: next });
+  if (position.resetKey !== resetKey) go(0);
+  const query = "?page=" + page + (params ? "&" + params : "");
   const [attempt, setAttempt] = useState(0);
   const key = sessionId && id ? JSON.stringify([sessionId, kind, id, query, attempt]) : null;
-  const [result, setResult] = useState<{ key: string; value?: T; error?: string } | null>(null);
+  const [result, setResult] = useState<{ key: string; id: string; value?: T; error?: string } | null>(null);
   useEffect(() => {
     if (!key || !sessionId || !id) {
       setResult(null);
@@ -17,11 +24,18 @@ export function useArtifactDetail<T>(
     }
     const controller = new AbortController();
     const { signal } = controller;
-    apiClient.artifactDetail<T>(sessionId, kind, id, signal, query).then(
-      value => { if (!signal.aborted) setResult({ key, value }); },
-      error => { if (!signal.aborted) setResult({ key, error: error instanceof Error ? error.message : "加载失败" }); }
+    const load = () => apiClient.artifactDetail<T>(sessionId, kind, id, signal, query).then(
+      value => { if (!signal.aborted) setResult({ key, id, value }); },
+      error => { if (!signal.aborted) setResult({ key, id, error: error instanceof Error ? error.message : "加载失败" }); }
     );
-    return () => controller.abort();
+    // 连续输入时合并全表搜索，直接翻页不延迟。
+    const search = kind === "table" && new URLSearchParams(query).get("q");
+    const timer = search && query.startsWith("?page=0&") ? window.setTimeout(load, 160) : undefined;
+    if (timer === undefined) void load();
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [key, sessionId, kind, id, query]);
   const current = result?.key === key ? result : null;
   const status = key && (!current || current.error) ? (
@@ -30,17 +44,7 @@ export function useArtifactDetail<T>(
       {current?.error && <button type="button" className="btn btn-subtle" onClick={() => setAttempt(n => n + 1)}>重试</button>}
     </div>
   ) : null;
-  return { value: current?.value, status };
-}
-
-export function usePages(count: number, size: number, resetKey = "") {
-  const [position, setPosition] = useState({ resetKey, page: 0 });
-  const last = Math.max(0, Math.ceil(count / size) - 1);
-  const page = position.resetKey === resetKey ? Math.min(position.page, last) : 0;
-  const go = (next: number) => setPosition({ resetKey, page: next });
-  if (position.resetKey !== resetKey) go(0);
-  const start = page * size;
-  const end = Math.min(count, start + size);
+  const last = Math.max(0, (id ? current?.value?.pages ?? 1 : localPages) - 1);
   const controls = last > 0 && (
     <nav className="artifact-pages" aria-label="预览分页">
       <button type="button" disabled={!page} onClick={() => go(0)} aria-label="首页">«</button>
@@ -50,45 +54,62 @@ export function usePages(count: number, size: number, resetKey = "") {
       <button type="button" disabled={page === last} onClick={() => go(last)} aria-label="末页">»</button>
     </nav>
   );
-  return { start, end, controls };
+  return { page, controls, status, value: current?.value, previous: result?.id === id ? result?.value : undefined };
 }
 
 export function ToolDetail({ sessionId, field, eventId, inline }: {
   sessionId?: string; field: "args" | "output"; eventId?: string; inline: unknown;
 }) {
-  const { value, status } = useArtifactDetail<unknown>(sessionId, field, eventId);
-  const data = eventId ? value : inline;
-  const text = useMemo(() => formatToolText(data), [data]);
+  const text = useMemo(() => eventId ? "" : formatToolText(inline), [eventId, inline]);
   const offsets = useMemo(() => toolPageOffsets(text), [text]);
-  const { start, controls } = usePages(offsets.length, 1);
+  const { value, status, page, controls } = useArtifactPage<{ pages: number; text: string }>(
+    sessionId, field, eventId, offsets.length
+  );
   const [copyLabel, setCopyLabel] = useState("复制全部");
+  const [copyRequest, setCopyRequest] = useState<AbortController | null>(null);
+  useEffect(() => () => copyRequest?.abort(), [copyRequest]);
+  const copyAll = async () => {
+    const controller = new AbortController();
+    setCopyRequest(controller);
+    try {
+      // 仅在主动复制时取回完整正文，分页查看不保留其他页。
+      const content = eventId && sessionId
+        ? formatToolText(await apiClient.artifactDetail(sessionId, field, eventId, controller.signal)) : text;
+      if (!controller.signal.aborted) setCopyLabel(await copyTextToClipboard(content) ? "已复制" : "复制失败");
+    } catch {
+      setCopyLabel("复制失败");
+    } finally {
+      setCopyRequest(null);
+    }
+  };
   return status ?? (
     <div className="tool-detail">
       <div className="tool-detail-actions">
         {controls}
         <button type="button" className="trace-args-toggle"
-          onClick={async () => setCopyLabel(await copyTextToClipboard(text) ? "已复制" : "复制失败")}>
-          {copyLabel}
+          disabled={!!copyRequest} onClick={() => void copyAll()}>
+          {copyRequest ? "复制中…" : copyLabel}
         </button>
       </div>
-      <div key={start} className="trace-args">{text.slice(offsets[start], offsets[start + 1]) || "（空）"}</div>
+      <div key={page} className="trace-args">{(value?.text ?? text.slice(offsets[page], offsets[page + 1])) || "（空）"}</div>
     </div>
   );
 }
 
 export function DiffDetail({ sessionId, item }: { sessionId?: string; item: UnifiedDiffFileItem }) {
   const id = item.snapshotId ?? item.checkpointId ?? item.taskId;
-  const query = "?" + new URLSearchParams({ source: item.source, path: item.filePath });
-  const { value, status } = useArtifactDetail<string>(sessionId, "diff", item.diffText ? undefined : id, query);
-  const text = item.diffText || value;
-  const lines = useMemo(() => text ? text.split(/\r?\n/) : [], [text]);
-  const { start, end, controls } = usePages(lines.length, 160);
+  const query = new URLSearchParams({ source: item.source, path: item.filePath }).toString();
+  const inline = useMemo(() => item.diffText ? item.diffText.split(/\r?\n/) : [], [item.diffText]);
+  const { value, status, page, controls } = useArtifactPage<{ pages: number; text: string }>(
+    sessionId, "diff", item.diffText ? undefined : id, Math.ceil(inline.length / 160), query
+  );
+  const lines = value?.text ? value.text.replace(/\r?\n$/, "").split(/\r?\n/) : inline.slice(page * 160, (page + 1) * 160);
   return status ?? (
     <div className="diff-inline-panel">
       {controls}
-      <div key={start} className="diff-code diff-code-inline">
+      <div key={page} className="diff-code diff-code-inline">
         {!lines.length && <div className="detail-status">无文本 Diff 差异内容</div>}
-        {lines.slice(start, end).map((line, index) => {
+        {lines.map((line, index) => {
           const kind = /^(?:@@|--- |\+\+\+ |Index:|===)/.test(line) ? "diff-hunk"
             : line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-del" : "";
           return <div key={index} className={`diff-line ${kind}`}><span>{line || " "}</span></div>;

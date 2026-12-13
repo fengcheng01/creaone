@@ -2818,7 +2818,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         (attachmentDraftsRef.current[key] ?? EMPTY_ATTACHMENTS).some((item) => item.id === localId);
 
       try {
+        if (!pendingAttachmentFilesRef.current.has(localId)) return;
         const prepared = isImage ? await normalizeImageFile(rawFile) : rawFile;
+        if (!pendingAttachmentFilesRef.current.has(localId)) return;
         const sizeCheck = validateAttachmentSize(prepared, isImage);
         if (!sizeCheck.ok) {
           const errMsg = sizeCheck.error ?? "附件体积超出上限";
@@ -2973,11 +2975,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
         const localId = createLocalAttachmentId(isImg ? "img" : "file");
         const displayName = inferAttachmentName(file);
-        const previewUrl =
-          isImg && typeof URL !== "undefined" && typeof URL.createObjectURL === "function"
-            ? URL.createObjectURL(file)
-            : undefined;
-
         pendingAttachmentFilesRef.current.set(localId, file);
         draftsToAdd.push({
           id: localId,
@@ -2985,7 +2982,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           name: displayName,
           mime: file.type || (isImg ? "image/png" : "application/octet-stream"),
           size: file.size || 0,
-          previewUrl,
           status: "uploading"
         });
         uploadTasks.push({ localId, file, isImage: isImg });

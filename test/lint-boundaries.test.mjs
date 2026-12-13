@@ -11,6 +11,9 @@ const boundaryRules = new Set(['no-restricted-imports', 'no-restricted-syntax'])
 test('ESLint 模块导入边界规则拦截越界依赖且不误伤合法引用', { timeout: 60_000 }, async () => {
   const eslint = new ESLint({ cwd: root });
   const cases = [
+    ['common/probe.ts', "import { Store } from '../src/storage/db.ts';"],
+    ['common/probe.ts', "import fs from 'node:fs';"],
+    ['common/probe.ts', "import type { TablePreviewPayload } from '../src/shared/contract.ts';", false],
     ['src/runtime/probe.ts', "import { createKeychain } from '../electron/keychain.ts';"],
     ['src/runtime/harnesses/probe.ts', "import type { Foo } from '../../renderer/src/types/contract.ts';"],
     ['src/runtime/probe.ts', "const { app } = await import('electron');"],

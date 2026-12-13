@@ -366,7 +366,16 @@ async function decodeImageSource(
  * - PNG 无透明通道时转为 JPEG（q=0.88）以显著降低体积
  * - 非浏览器环境（如 Node 单测）或无需压缩的合规图片原样返回
  */
-export async function normalizeImageFile(
+export function normalizeImageFile(file: File, caps?: { maxEdge?: number; maxBytes?: number }): Promise<File> {
+  // 多次拖入或重试共用一个队列，避免同时持有多个原始位图和画布。
+  const result = imageQueue.then(() => normalizeOneImage(file, caps));
+  imageQueue = result.then(() => {}, () => {});
+  return result;
+}
+
+let imageQueue = Promise.resolve();
+
+async function normalizeOneImage(
   file: File,
   caps?: { maxEdge?: number; maxBytes?: number }
 ): Promise<File> {
@@ -386,6 +395,7 @@ export async function normalizeImageFile(
   const decoded = await decodeImageSource(file);
   if (!decoded) return file;
 
+  let canvas: HTMLCanvasElement | undefined;
   try {
     const { source, width, height } = decoded;
     if (width <= 0 || height <= 0) return file;
@@ -401,7 +411,7 @@ export async function normalizeImageFile(
     const targetW = Math.max(1, Math.round(width * scale));
     const targetH = Math.max(1, Math.round(height * scale));
 
-    const canvas = document.createElement("canvas");
+    canvas = document.createElement("canvas");
     canvas.width = targetW;
     canvas.height = targetH;
     const ctx = canvas.getContext("2d");
@@ -464,6 +474,7 @@ export async function normalizeImageFile(
     });
   } finally {
     decoded.cleanup();
+    if (canvas) canvas.width = canvas.height = 0;
   }
 }
 

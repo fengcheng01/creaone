@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatToolText, toolPageOffsets } from '../src/utils/toolText.ts';
+import { formatToolText, toolPageOffsets } from '../../common/tool-text.ts';
 
 test('命令输出保留换行，参数保留嵌套值和空值', () => {
   assert.equal(formatToolText({ stdout: '第一行\n第二行', exitCode: 0 }), 'stdout:\n第一行\n第二行\n\nexitCode: 0');

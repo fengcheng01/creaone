@@ -20,6 +20,7 @@ import type {
   SessionStats,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
+import { artifactPage } from '../storage/artifact-blocks.ts';
 import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../storage/artifact-view.ts';
 import { publicAgentTask, Store } from '../storage/db.ts';
 import type { StoredAcpHarness } from '../storage/db.ts';
@@ -568,6 +569,9 @@ export async function startRuntime({
         return;
       }
       if (count === 4 && id && nested && method === 'GET') {
+        if (url.searchParams.has('page') && (action === 'args' || action === 'output' || action === 'table' || action === 'diff')) {
+          return send(res, artifactPage(store, id, action, nested, url.searchParams));
+        }
         if (action === 'args' || action === 'output') return send(res, toolDetail(store, id, nested, action));
         if (action === 'table') return send(res, tableDetail(store, id, nested));
         if (action === 'diff') return send(res, diffDetail(store, id, nested, url.searchParams));
