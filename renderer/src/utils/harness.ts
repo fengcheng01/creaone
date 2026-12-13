@@ -743,6 +743,7 @@ export function projectEventsToChatEntries(
         entry.toolCalls.push({
           callId,
           toolName: typeof p.toolName === "string" ? p.toolName : "tool",
+          argsRef: typeof p.argsRef === "string" ? p.argsRef : undefined,
           args: (typeof p.args === "object" && p.args !== null ? p.args : {}) as Record<string, unknown>,
           riskLevel: (p.riskLevel === "L2" || p.riskLevel === "L3" ? p.riskLevel : "L1"),
           status: "running"
@@ -761,6 +762,7 @@ export function projectEventsToChatEntries(
         target.ok = ok;
         target.summary = typeof p.summary === "string" ? p.summary : "";
         target.output = p.output;
+        target.outputRef = typeof p.outputRef === "string" ? p.outputRef : undefined;
         target.durationMs = typeof p.durationMs === "number" ? p.durationMs : undefined;
       } else {
         entry.toolCalls.push({
@@ -772,6 +774,7 @@ export function projectEventsToChatEntries(
           ok,
           summary: typeof p.summary === "string" ? p.summary : "",
           output: p.output,
+          outputRef: typeof p.outputRef === "string" ? p.outputRef : undefined,
           durationMs: typeof p.durationMs === "number" ? p.durationMs : undefined
         });
       }

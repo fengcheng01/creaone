@@ -304,6 +304,8 @@ function normalizeTablePreviewPayload(raw: Record<string, unknown>): TablePrevie
 
   return {
     kind: "table",
+    eventId: typeof raw.eventId === "string" ? raw.eventId : undefined,
+    rowCount: typeof raw.rowCount === "number" ? raw.rowCount : undefined,
     title: typeof raw.title === "string" && raw.title.trim() ? raw.title : "数据表格预览",
     columns,
     rows,
@@ -1629,6 +1631,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   callId: p.callId,
                   toolName: p.toolName,
                   args: { ...p.args },
+                  argsRef: p.argsRef,
                   riskLevel: p.riskLevel,
                   status: "running" as const
                 }
@@ -1678,6 +1681,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                         ok: p.ok,
                         summary: p.summary,
                         output: p.output,
+                        outputRef: p.outputRef,
                         durationMs: p.durationMs
                       }
                     : t
@@ -1693,6 +1697,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                     ok: p.ok,
                     summary: p.summary,
                     output: p.output,
+                    outputRef: p.outputRef,
                     durationMs: p.durationMs
                   }
                 ];

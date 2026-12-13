@@ -43,7 +43,7 @@ export type CreateSessionInput = Wire.Input<"session">;
 export type CreateWorkspaceInput = Wire.Input<"workspace">;
 export type DiscoveredModelItem = Wire.ModelDiscoverItem;
 export type DiscoverModelsInput = Wire.Input<"modelDiscover">;
-export type ExportExcelInput = Wire.Input<"exportExcel">;
+export type ExportExcelInput = Wire.Input<"exportExcel"> | Wire.Input<"exportTableRows">;
 export type ExportWordInput = Wire.Input<"exportWord">;
 export type FileSnapshot = Wire.Snapshot;
 export type HarnessResumeFallbackPayload = Wire.StreamEvents["harness_resume_fallback"];
@@ -245,6 +245,8 @@ declare global {
 
 /** 单个工具调用状态条目 */
 export interface ToolTraceItem {
+  argsRef?: string;
+  outputRef?: string;
   callId: string;
   toolName: string;
   args: Record<string, unknown>;

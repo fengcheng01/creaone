@@ -8617,3 +8617,30 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 @media (prefers-reduced-motion: reduce) {
   .anim-in, .status-dot, .studio-live-dot, .chat-running-dot { animation: none; }
 }
+
+.artifact-pages {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+.artifact-pages span { min-width: 60px; text-align: center; }
+.artifact-pages button {
+  width: 26px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-size: 16px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.artifact-pages button:hover:enabled { background: var(--bg-shell); }
+.artifact-pages button:disabled { opacity: .35; cursor: default; }
+.detail-status { padding: 10px; font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+.tool-detail-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-bottom: 3px; }
+.tool-detail .trace-args { max-height: 220px; }

@@ -20,6 +20,7 @@ import type {
   SessionStats,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
+import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../storage/artifact-view.ts';
 import { publicAgentTask, Store } from '../storage/db.ts';
 import type { StoredAcpHarness } from '../storage/db.ts';
 import { GitCheckpoints } from '../storage/git-checkpoints.ts';
@@ -195,7 +196,7 @@ export async function startRuntime({
     if (type === 'approval_required' && 'sessionId' in data) queues.pause(data.sessionId, '需要审批，处理后请手动继续');
     streams.publish(type, data);
   }, pending => island.syncPendingApprovals(pending));
-  const publishTurn: Publish = (type, data, replayTurnId) => {
+  const publishTurn: Publish = (type, data, replayTurnId, eventId) => {
     if ('sessionId' in data) {
       if (type === 'turn_completed' && 'finishReason' in data) {
         if (data.finishReason === 'aborted') queues.pause(data.sessionId, '上一轮已停止');
@@ -226,7 +227,7 @@ export async function startRuntime({
         island.finishTurn(turnId, 'failed');
       }
     }
-    streams.publish(type, data, replayTurnId);
+    streams.publish(type, data, replayTurnId, eventId);
   };
   const budgets: TaskBudgets = new TaskBudgets({
     store, gate, publish: streams.publish,
@@ -368,6 +369,7 @@ export async function startRuntime({
     const [resource, id, action, nested, operation] = parts;
     const count = parts.length;
     const healthy = method === 'GET' && resource === 'health' && count === 1;
+    const compact = url.searchParams.get('view') === 'compact';
     const streaming = method === 'GET' && resource === 'sessions' && count === 3 && action === 'stream';
     const attachmentPreview = method === 'GET' && resource === 'sessions' && count === 4 && action === 'attachments';
     if (method === 'OPTIONS' && origin && req.headers['access-control-request-method']) {
@@ -565,6 +567,11 @@ export async function startRuntime({
         res.end(bytes);
         return;
       }
+      if (count === 4 && id && nested && method === 'GET') {
+        if (action === 'args' || action === 'output') return send(res, toolDetail(store, id, nested, action));
+        if (action === 'table') return send(res, tableDetail(store, id, nested));
+        if (action === 'diff') return send(res, diffDetail(store, id, nested, url.searchParams));
+      }
       if (count === 3 && id) {
         if (method === 'POST' && action === 'attachments') {
           store.session(id);
@@ -577,7 +584,7 @@ export async function startRuntime({
         if (method === 'GET' && action === 'history') {
           const cursor = url.searchParams.get('before');
           if (cursor !== null && (!/^[1-9]\d*$/u.test(cursor) || !Number.isSafeInteger(Number(cursor)))) throw badRequest();
-          const page = store.historyPage(id, cursor === null ? undefined : Number(cursor));
+          const page = store.historyPage(id, cursor === null ? undefined : Number(cursor), compact);
           const turnIds = new Set<string>();
           for (const { payload } of page.events) {
             if (typeof payload.turnId === 'string') turnIds.add(payload.turnId);
@@ -591,20 +598,26 @@ export async function startRuntime({
           return send(res, store.editReview(id, input));
         }
         if (method === 'GET' && action === 'write-recovery') return send(res, snapshots.journal.list(id));
-        if (method === 'GET' && action === 'snapshots') return send(res, snapshots.list(id));
-        if (method === 'GET' && action === 'checkpoints') return send(res, store.gitCheckpoints(id));
+        if (method === 'GET' && action === 'snapshots') return send(res, snapshots.list(id, compact));
+        if (method === 'GET' && action === 'checkpoints') {
+          const list = store.gitCheckpoints(id);
+          return send(res, compact ? list.map(fileSummaries) : list);
+        }
         if (method === 'GET' && action === 'approvals') {
           store.session(id);
           return send(res, gate.listPending(id));
         }
-        if (method === 'GET' && action === 'tasks') return send(res, store.agentTasks(id).map(publicAgentTask));
+        if (method === 'GET' && action === 'tasks') {
+          const list = store.agentTasks(id).map(publicAgentTask);
+          return send(res, compact ? list.map(fileSummaries) : list);
+        }
         if (method === 'GET' && action === 'workflows') return send(res, store.workflowRuns(id));
         if (method === 'POST' && action === 'workflows') return send(res, await pipeline.start(id, await readBody(req, workflowStartSchema)));
         if (streaming) {
           store.session(id);
           // 浏览器 EventSource 不能自定义请求头，重连时通过 after 查询参数带上最后收到的事件 ID，只补发其后的帧。
           const last = req.headers['last-event-id'] ?? url.searchParams.get('after');
-          return streams.connect(id, res, typeof last === 'string' ? last : undefined, agent.activeTurnId(id) ?? pipeline.activeTurnId(id));
+          return streams.connect(id, res, typeof last === 'string' ? last : undefined, agent.activeTurnId(id) ?? pipeline.activeTurnId(id), compact);
         }
         if (method === 'GET' && action === 'usage') {
           store.session(id);
@@ -689,7 +702,7 @@ export async function startRuntime({
           return send(res, await browser.resolve(id, action));
         }
       }
-      if (count === 4 && id && action === 'export' && method === 'POST' && (nested === 'excel' || nested === 'word')) {
+      if (count === 4 && id && action === 'export' && method === 'POST' && (nested === 'excel' || nested === 'word' || nested === 'table')) {
         const session = store.session(id);
         assertSessionNotDeleting(id, session.workspaceId);
         const root = store.workspace(session.workspaceId).rootPath;
@@ -700,6 +713,12 @@ export async function startRuntime({
           beforeSave: () => assertSessionNotDeleting(id, store.session(id).workspaceId),
           onSnapshot: (snapshot: Parameters<AgentLoop['recordSnapshot']>[2]) => agent.recordSnapshot(id, turnId, snapshot),
         };
+        if (nested === 'table') {
+          const { eventId, indices } = await readBody(req, schemas.exportTableRows);
+          const { title, columns, rows } = tableDetail(store, id, eventId);
+          if (indices.some(index => index >= rows.length)) throw badRequest();
+          return send(res, await exportExcelToWorkspace(root, { title, columns, rows: indices.map(index => rows[index]) }, context));
+        }
         const result = nested === 'excel'
           ? await exportExcelToWorkspace(root, await readBody(req, schemas.exportExcel), context)
           : await exportWordToWorkspace(root, await readBody(req, schemas.exportWord), context);

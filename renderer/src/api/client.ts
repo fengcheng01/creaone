@@ -379,8 +379,12 @@ class CreaOneApiClient {
 
   /* -------------------- 接口 4：会话历史事件 -------------------- */
   public historyPage(sessionId: string, before?: number) {
-    const query = before === undefined ? "" : "?before=" + before;
+    const query = "?view=compact" + (before === undefined ? "" : "&before=" + before);
     return this.request<HistoryPage & { usage: TaskUsage[] }>(`/sessions/${encodeURIComponent(sessionId)}/history${query}`);
+  }
+
+  public artifactDetail<T>(sessionId: string, kind: "args" | "output" | "table" | "diff", id: string, signal: AbortSignal, query = "") {
+    return this.request<T>(`/sessions/${encodeURIComponent(sessionId)}/${kind}/${encodeURIComponent(id)}${query}`, { signal });
   }
 
   public listSessionEvents(sessionId: string): Promise<SessionEventRecord[]> {
@@ -464,7 +468,7 @@ class CreaOneApiClient {
   }
 
   public listSnapshots(sessionId: string): Promise<FileSnapshot[]> {
-    return this.request<FileSnapshot[]>(`/sessions/${encodeURIComponent(sessionId)}/snapshots`);
+    return this.request<FileSnapshot[]>(`/sessions/${encodeURIComponent(sessionId)}/snapshots?view=compact`);
   }
 
   public revertSnapshot(snapshotId: string, force = false): Promise<RevertSnapshotResult> {
@@ -547,7 +551,7 @@ class CreaOneApiClient {
   }
 
   public listCheckpoints(sessionId: string): Promise<GitCheckpoint[]> {
-    return this.request<GitCheckpoint[]>(`/sessions/${encodeURIComponent(sessionId)}/checkpoints`);
+    return this.request<GitCheckpoint[]>(`/sessions/${encodeURIComponent(sessionId)}/checkpoints?view=compact`);
   }
 
   public revertCheckpoint(
@@ -566,7 +570,7 @@ class CreaOneApiClient {
 
   /* -------------------- M2 & M3：多 Agent 派单任务与 Worktree 合并 -------------------- */
   public listSessionTasks(sessionId: string): Promise<AgentTaskRecord[]> {
-    return this.request<AgentTaskRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/tasks`);
+    return this.request<AgentTaskRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/tasks?view=compact`);
   }
 
   public cancelSessionTask(sessionId: string, taskId: string): Promise<CancelTaskResult> {
@@ -789,7 +793,7 @@ class CreaOneApiClient {
 
   /* -------------------- 接口组 16：结构化办公预览与导出 -------------------- */
   public exportExcelArtifact(sessionId: string, payload: ExportExcelInput): Promise<ExportArtifactResult> {
-    return this.request<ExportArtifactResult>(`/sessions/${encodeURIComponent(sessionId)}/export/excel`, {
+    return this.request<ExportArtifactResult>(`/sessions/${encodeURIComponent(sessionId)}/export/${"eventId" in payload ? "table" : "excel"}`, {
       method: "POST",
       body: JSON.stringify(payload)
     });
@@ -1119,6 +1123,7 @@ class CreaOneApiClient {
       if (closed || !this.config.baseUrl) return;
       const query = new URLSearchParams();
       if (this.config.token) query.set("token", this.config.token);
+      query.set("view", "compact");
       if (lastEventId) query.set("after", lastEventId);
       const streamUrl = `${this.config.baseUrl}/sessions/${encodeURIComponent(sessionId)}/stream`;
       const es = new EventSource(query.size ? `${streamUrl}?${query}` : streamUrl);

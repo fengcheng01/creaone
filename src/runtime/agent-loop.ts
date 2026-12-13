@@ -783,8 +783,8 @@ export class AgentLoop {
             const call = { ...common, args: redact ? redact(input) : input, riskLevel: assessment?.riskLevel ?? 'L3' as const };
             if (worker) worker.callbacks.emit('tool_call', call);
             else {
-              this.store.append(session.id, 'tool', 'tool_call', call);
-              this.publish('tool_call', call);
+              const callEventId = this.store.append(session.id, 'tool', 'tool_call', call);
+              this.publish('tool_call', call, undefined, callEventId);
             }
           }
           const { guardrail, ...request } = assessment;
@@ -841,8 +841,8 @@ export class AgentLoop {
         const result = { ...common, ok, summary, output, ...failure, durationMs: Date.now() - started };
         if (worker) worker.callbacks.emit('tool_result', result);
         else {
-          this.store.append(session.id, 'tool', 'tool_result', result);
-          this.publish('tool_result', result);
+          const resultEventId = this.store.append(session.id, 'tool', 'tool_result', result);
+          this.publish('tool_result', result, undefined, resultEventId);
         }
         return { ok, summary, output, ...failure };
       }),
@@ -988,8 +988,8 @@ export class AgentLoop {
     const common = { sessionId, turnId, callId, toolName: 'run_project_action' };
     const call = { ...common, args: { actionId }, riskLevel: 'L3' as const };
     const config = this.store.getWorkspaceProjectActions(workspaceId);
-    this.store.append(sessionId, 'tool', 'tool_call', call);
-    this.publish('tool_call', call);
+    const callEventId = this.store.append(sessionId, 'tool', 'tool_call', call);
+    this.publish('tool_call', call, undefined, callEventId);
     let output: ProjectActionResult;
     try {
       if (!config.trusted || (actionId === 'test_class' && !config.testClass)) {
@@ -1032,8 +1032,8 @@ export class AgentLoop {
     const { summary } = output;
     const response = { ok: output.status === 'passed', summary, output };
     const event = { ...common, ...response, durationMs: Date.now() - started };
-    this.store.append(sessionId, 'tool', 'tool_result', event);
-    this.publish('tool_result', event);
+    const resultEventId = this.store.append(sessionId, 'tool', 'tool_result', event);
+    this.publish('tool_result', event, undefined, resultEventId);
     return response;
   }
 }

@@ -9,6 +9,7 @@ import {
   ArrowUp, Bug, ChevronDown, ClipboardCheck, CodeXml, FileText, ListPlus, Paperclip,
   ShieldCheck, ShieldAlert, Square, Workflow
 } from "lucide-react";
+import { ToolDetail } from "./ArtifactDetail";
 import { apiClient } from "../api/client";
 import {
   resolveSceneMeta,
@@ -517,6 +518,7 @@ const PendingApprovalCard: React.FC<{
  * 传给它的回调与数组因此都必须保持引用稳定。
  */
 const AssistantMessageCard: React.FC<{
+  sessionId?: string;
   entry: ChatEntry;
   scenes: SceneConfig[];
   harnesses: HarnessInfo[];
@@ -529,6 +531,7 @@ const AssistantMessageCard: React.FC<{
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
 }> = memo(function AssistantMessageCard({
+  sessionId,
   entry,
   scenes,
   harnesses,
@@ -544,7 +547,7 @@ const AssistantMessageCard: React.FC<{
   const [traceOpen, setTraceOpen] = useState(false);
   const [reasoningOpen, setReasoningOpen] = useState(false);
   const [historyApprovalsOpen, setHistoryApprovalsOpen] = useState(false);
-  const [expandedArgIds, setExpandedArgIds] = useState<Record<string, boolean>>({});
+  const [detail, setDetail] = useState<{ callId: string; field: "args" | "output" } | null>(null);
 
   const harnessMeta = useMemo(
     () => resolveHarnessDisplayMeta(entry.harnessId, harnesses),
@@ -663,8 +666,9 @@ const AssistantMessageCard: React.FC<{
                   const statusLabel =
                     tool.status === "interrupted" ? "已中断" : tool.status === "running" ? "执行中" : tool.status === "error" ? "失败" : tool.riskLevel;
                   const argPreview = summarizeToolArgs(tool.args);
-                  const hasArgs = Object.keys(tool.args).length > 0;
-                  const argsExpanded = Boolean(expandedArgIds[tool.callId]);
+                  const hasArgs = tool.argsRef || Object.keys(tool.args).length > 0;
+                  const argsExpanded = detail?.callId === tool.callId && detail.field === "args";
+                  const outputExpanded = detail?.callId === tool.callId && detail.field === "output";
                   return (
                     <div
                       key={tool.callId}
@@ -685,26 +689,24 @@ const AssistantMessageCard: React.FC<{
                             {argPreview}
                           </span>
                         )}
-                        {hasArgs && (
-                          <button
-                            type="button"
-                            className="trace-args-toggle"
-                            onClick={() =>
-                              setExpandedArgIds((prev) => ({
-                                ...prev,
-                                [tool.callId]: !prev[tool.callId]
-                              }))
-                            }
-                          >
-                            {argsExpanded ? "收起参数" : "参数 ▸"}
-                          </button>
-                        )}
+                        {(["args", "output"] as const).map(field => {
+                          if (field === "args" ? !hasArgs : !tool.outputRef && tool.output == null) return null;
+                          const open = field === "args" ? argsExpanded : outputExpanded;
+                          const label = field === "args" ? "参数" : "输出";
+                          return (
+                            <button key={field} type="button" className="trace-args-toggle" aria-expanded={open}
+                              onClick={() => setDetail(open ? null : { callId: tool.callId, field })}>
+                              {open ? "收起" + label : label + " ▸"}
+                            </button>
+                          );
+                        })}
                         {typeof tool.durationMs === "number" && (
                           <span className="time">{tool.durationMs}ms</span>
                         )}
                       </div>
-                      {hasArgs && argsExpanded && (
-                        <div className="trace-args">{JSON.stringify(tool.args)}</div>
+                      {detail?.callId === tool.callId && (
+                        <ToolDetail key={detail.field} sessionId={sessionId} field={detail.field}
+                          eventId={argsExpanded ? tool.argsRef : tool.outputRef} inline={argsExpanded ? tool.args : tool.output} />
                       )}
                     </div>
                   );
@@ -1865,6 +1867,7 @@ export const ChatStage: React.FC = () => {
       </div>
     ) : (
       <AssistantMessageCard
+        sessionId={activeSession?.id}
         key={entry.id}
         entry={entry}
         scenes={scenes}

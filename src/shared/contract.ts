@@ -661,6 +661,7 @@ export const schemas = {
     base64Data: z.string().min(1).max(Math.ceil(zipBytesLimit / 3) * 4),
   }),
   teamBundleSync: z.object({ url: mcpUrl.optional(), bundleJson: z.string().min(1).max(teamBundleBytesLimit).optional() }),
+  exportTableRows: z.strictObject({ eventId: id, indices: z.array(z.number().int().nonnegative()).max(1_000).refine(v => new Set(v).size === v.length) }),
   exportExcel: z.object({ title: label, columns, rows: z.array(z.record(z.string(), z.unknown())).max(50_000), fileName }),
   exportWord: z.object({ ...reviewFields, items: z.array(reviewItem).max(500), fileName }),
   skill: z.object({ id: id.optional(), name: label, scene, contentMd: content }),
@@ -959,7 +960,7 @@ export interface TaskUsage extends Turn, UsageTotals {
 export type SseTurnMetricsPayload = Turn & { stats: SessionStats };
 type SessionCompactedPayload = { sessionId: string; summaryText: string; compactedBeforeSeq: number; stats: SessionStats; auto?: boolean };
 export type CompactSessionResult = SessionCompactedPayload & { compactedCount: number };
-export type TablePreviewPayload = { kind: 'table' } & z.infer<typeof tablePreviewSchema>;
+export type TablePreviewPayload = { kind: 'table'; eventId?: string; rowCount?: number } & z.infer<typeof tablePreviewSchema>;
 export type ReviewChecklistPayload = { kind: 'review' } & z.infer<typeof reviewChecklistSchema>;
 export type SavedReview = ReviewChecklistPayload & { checklistId: string };
 export type ArtifactPreviewPayload = Turn & { eventId?: string } & (
@@ -1126,8 +1127,8 @@ export interface StreamEvents {
   checkpoint_created: CheckpointCreatedPayload;
   text_delta: Turn & { delta: string };
   reasoning_delta: Turn & { delta: string };
-  tool_call: Turn & { callId: string; toolName: string; args: object; riskLevel: Risk };
-  tool_result: Turn & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; durationMs: number; code?: number };
+  tool_call: Turn & { callId: string; toolName: string; args: object; argsRef?: string; riskLevel: Risk };
+  tool_result: Turn & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; outputRef?: string; durationMs: number; code?: number };
   approval_required: Omit<PendingApprovalRecord, 'allowSession'> & { allowSession?: boolean };
   approval_resolved: Turn & ResolveApprovalResult;
   snapshot_created: Turn & { snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
@@ -1146,7 +1147,7 @@ export interface StreamEvents {
   heartbeat: { ts: number; replayGap?: boolean };
 }
 
-export type Publish = <K extends keyof StreamEvents>(type: K, data: StreamEvents[K], replayTurnId?: string) => void;
+export type Publish = <K extends keyof StreamEvents>(type: K, data: StreamEvents[K], replayTurnId?: string, eventId?: string) => void;
 
 export interface HostBridge {
   encrypt(value: string): string;

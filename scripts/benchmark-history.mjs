@@ -1,3 +1,4 @@
+import { measureArtifacts, seedArtifacts, verifyArtifacts } from './artifact-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,13 +12,15 @@ const home = mkdtempSync(join(tmpdir(), 'creaone-history-'));
 app.setPath('userData', home);
 app.setPath('sessionData', home);
 app.on('window-all-closed', () => {});
+const artifacts = process.argv.includes('--artifacts');
 const sizes = [500, 2000, 10000];
 
 function seed() {
   const db = new Store(home);
   const workspaceId = db.workspaces()[0].id;
   try {
-    db.transaction(() => {
+    const sessionId = db.transaction(() => {
+      if (artifacts) return seedArtifacts(db, workspaceId);
       for (const size of [...sizes, 5]) {
         const { id } = db.createSession({ workspaceId, title: '历史测试-' + size });
         for (let i = 1; i <= size / 5; i++) {
@@ -32,6 +35,7 @@ function seed() {
       }
     });
     db.patchUpdateConfig({ autoCheckOnStartup: false });
+    return sessionId;
   } finally {
     db.close();
   }
@@ -123,7 +127,7 @@ async function verifyPaging() {
 
 let runtime, win;
 void app.whenReady().then(async () => {
-  seed();
+  const sessionId = seed();
   runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [], islandBridgePath: null });
   ipcMain.handle('creaone:runtime', () => runtime.config);
   ipcMain.handle('creaone:platform', () => ({ platform: process.platform, version: app.getVersion() }));
@@ -133,6 +137,25 @@ void app.whenReady().then(async () => {
   const web = win.webContents;
   web.debugger.attach();
   console.log(process.platform, process.arch, process.versions.electron);
+  if (artifacts) {
+    await win.loadFile(resolve('renderer/dist/index.html'));
+    const result = await web.executeJavaScript('(' + measureArtifacts.toString() + ')()');
+    await web.debugger.sendCommand('HeapProfiler.collectGarbage');
+    const { usedSize } = await web.debugger.sendCommand('Runtime.getHeapUsage');
+    let initialBytes = 0;
+    for (const endpoint of ['history', 'snapshots', 'tasks', 'checkpoints']) {
+      const response = await fetch(runtime.config.baseUrl + '/sessions/' + sessionId + '/' + endpoint + '?view=compact',
+        { headers: { Authorization: 'Bearer ' + runtime.config.token } });
+      assert.ok(response.ok);
+      initialBytes += (await response.arrayBuffer()).byteLength;
+    }
+    console.log(JSON.stringify({ ...result, initialBytes, heapMiB: +(usedSize / 1048576).toFixed(1) }));
+    assert.ok(initialBytes < 64 * 1024, '大块正文不应随会话首页传输');
+    assert.equal(result.lines, 160);
+    assert.equal(result.cells, 1440);
+    await web.executeJavaScript('(' + verifyArtifacts.toString() + ')()');
+    return;
+  }
   for (const size of sizes) {
     await win.loadFile(resolve('renderer/dist/index.html'));
     const result = await web.executeJavaScript('(' + measure.toString() + ')(' + size + ')');

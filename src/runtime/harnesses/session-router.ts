@@ -324,8 +324,8 @@ export class SessionRouter {
       const payload = { ...scope, ...data };
       if (type === 'text_delta' && 'delta' in data) text += data.delta;
       if (type === 'reasoning_delta' && 'delta' in data) reasoning += data.delta;
-      if (type === 'tool_call' || type === 'tool_result') this.store.append(sessionId, 'tool', type, payload);
-      this.publish(type, payload as StreamEvents[K]);
+      const eventId = type === 'tool_call' || type === 'tool_result' ? this.store.append(sessionId, 'tool', type, payload) : undefined;
+      this.publish(type, payload as StreamEvents[K], undefined, eventId);
     };
     const callbacks: HarnessTurnCallbacks = {
       emit,

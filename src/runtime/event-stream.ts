@@ -1,34 +1,41 @@
 import type { ServerResponse } from 'node:http';
 import type { Publish, StreamEvents } from '../shared/contract.ts';
+import { compactPayload } from '../storage/artifact-view.ts';
 
-type Frame = { id: number; turnId?: string; text: string; bytes: number };
+type Frame = { id: number; turnId?: string; text: string; compactText?: string; bytes: number };
 const maxBufferedBytes = 2 * 1024 * 1024;
 const maxReplayBytes = 8 * 1024 * 1024;
 const maxReplayFrames = 512;
 
 export class EventStreams {
+  private readonly compactListeners = new WeakSet<ServerResponse>();
   private nextId = 0;
   private recentBytes = 0;
   private readonly listeners = new Map<string, Set<ServerResponse>>();
   private readonly droppedThrough = new Map<string, number>();
   private readonly recent: { sessionId: string; frame: Frame }[] = [];
 
-  readonly publish: Publish = (type, data, replayTurnId) => {
+  readonly publish: Publish = (type, data, replayTurnId, eventId) => {
     if (!('sessionId' in data)) return;
     const id = ++this.nextId;
-    const text = 'id: ' + id + '\nevent: ' + type + '\ndata: ' + JSON.stringify(data) + '\n\n';
-    const bytes = Buffer.byteLength(text);
-    this.recent.push({ sessionId: data.sessionId, frame: { id, text, bytes, turnId: 'turnId' in data ? data.turnId : replayTurnId } });
+    const prefix = 'id: ' + id + '\nevent: ' + type + '\ndata: ';
+    const json = JSON.stringify(data);
+    const text = prefix + json + '\n\n';
+    const summary = compactPayload(type, data as Record<string, unknown>, eventId ?? ('eventId' in data ? data.eventId : undefined), json.length);
+    const compactText = summary === data ? undefined : prefix + JSON.stringify(summary) + '\n\n';
+    const bytes = Buffer.byteLength(text) + (compactText ? Buffer.byteLength(compactText) : 0);
+    this.recent.push({ sessionId: data.sessionId, frame: { id, text, compactText, bytes, turnId: 'turnId' in data ? data.turnId : replayTurnId } });
     this.recentBytes += bytes;
     while (this.recentBytes > maxReplayBytes || this.recent.length > maxReplayFrames) {
       const { sessionId, frame } = this.recent.shift()!;
       this.recentBytes -= frame.bytes;
       this.droppedThrough.set(sessionId, frame.id);
     }
-    for (const res of this.listeners.get(data.sessionId) ?? []) this.write(res, text);
+    for (const res of this.listeners.get(data.sessionId) ?? []) this.write(res, this.compactListeners.has(res) ? compactText ?? text : text);
   };
 
-  connect(sessionId: string, res: ServerResponse, after?: string, activeTurnId?: string) {
+  connect(sessionId: string, res: ServerResponse, after?: string, activeTurnId?: string, compact = false) {
+    if (compact) this.compactListeners.add(res);
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform',
       'Connection': 'keep-alive', 'X-Accel-Buffering': 'no',
@@ -58,7 +65,7 @@ export class EventStreams {
     }
     for (const { sessionId: owner, frame } of this.recent) {
       if (owner !== sessionId) continue;
-      if (last !== undefined ? frame.id > last : activeTurnId && frame.turnId === activeTurnId) this.write(res, frame.text);
+      if (last !== undefined ? frame.id > last : activeTurnId && frame.turnId === activeTurnId) this.write(res, compact ? frame.compactText ?? frame.text : frame.text);
     }
     // 即使还没有会话事件，也建立续传游标以涵盖首次断线期间开始又结束的回合。
     sendHeartbeat(this.nextId);

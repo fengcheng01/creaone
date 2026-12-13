@@ -28,6 +28,7 @@ import {
   resolveStudioEngineColor
 } from "../utils/workflowGraph";
 import { useWorkbench } from "../stores/workbench";
+import { DiffDetail, useArtifactDetail, usePages } from "./ArtifactDetail";
 import { RecoveryPanel } from "./RecoveryPanel";
 
 const RIGHT_TABS: Array<{ id: RightTabType; label: string }> = [
@@ -46,23 +47,6 @@ const REVIEW_LEVEL_CLASS: Record<ReviewItemLevel, string> = {
   边界: "edge",
   测试: "test"
 };
-
-/** 解析 Unified Diff 文本并返回带样式分类的行数组 */
-function parseDiffLines(diffText: string): Array<{ kind: "hunk" | "add" | "del" | "ctx"; text: string }> {
-  if (!diffText) return [];
-  return diffText.split(/\r?\n/).map((line) => {
-    if (line.startsWith("@@") || line.startsWith("--- ") || line.startsWith("+++ ") || line.startsWith("Index:") || line.startsWith("===")) {
-      return { kind: "hunk", text: line };
-    }
-    if (line.startsWith("+")) {
-      return { kind: "add", text: line };
-    }
-    if (line.startsWith("-")) {
-      return { kind: "del", text: line };
-    }
-    return { kind: "ctx", text: line };
-  });
-}
 
 /** 格式化单元格展示文本 */
 function formatCellText(val: TableCellValue | undefined): string {
@@ -452,13 +436,12 @@ export const RightPanel: React.FC = () => {
     [diffTimeline.items, selectedDiffKey]
   );
 
-  const diffLines = useMemo(
-    () => (activeDiffItem ? parseDiffLines(activeDiffItem.diffText) : []),
-    [activeDiffItem]
-  );
-
   const safeTableIdx = Math.min(selectedTableIndex, Math.max(0, tablePreviews.length - 1));
-  const activeTable = tablePreviews[safeTableIdx] ?? null;
+  const selectedTable = tablePreviews[safeTableIdx];
+  const table = useArtifactDetail<TablePreviewPayload>(
+    activeSession?.id, "table", rightTab === "table" ? selectedTable?.eventId : undefined
+  );
+  const activeTable = selectedTable?.eventId ? table.value : selectedTable;
 
   /** 过滤并排序后的表格数据行 */
   const displayedRows = useMemo(() => {
@@ -484,6 +467,11 @@ export const RightPanel: React.FC = () => {
       return formatCellText(va).localeCompare(formatCellText(vb), "zh-CN") * factor;
     });
   }, [activeTable, tableSearch, sortState]);
+
+  // 搜索、排序、导出都面向完整结果，仅限制可见行的 DOM 数量。
+  const pageSize = Math.max(1, Math.min(80, Math.floor(1440 / (activeTable?.columns.length || 1))));
+  const tablePage = usePages(displayedRows.length, pageSize,
+    JSON.stringify([activeSession?.id, safeTableIdx, selectedTable?.eventId, tableSearch, sortState]));
 
   const resolvedChart = useMemo(
     () => (activeTable ? resolveChartSpec(activeTable) : null),
@@ -662,7 +650,11 @@ export const RightPanel: React.FC = () => {
     if (!activeTable || exportingExcel) return;
     setExportingExcel(true);
     try {
-      const res = await exportExcelArtifact({
+      const rowIndex = new Map(activeTable.rows.map((row, index) => [row, index]));
+      const res = await exportExcelArtifact(activeTable.eventId ? {
+        eventId: activeTable.eventId,
+        indices: displayedRows.map(row => rowIndex.get(row)!)
+      } : {
         title: activeTable.title,
         columns: activeTable.columns,
         rows: displayedRows
@@ -1097,29 +1089,7 @@ export const RightPanel: React.FC = () => {
                                 </div>
                               </div>
                               {activeDiffItem?.key === item.key && (
-                                <div className="diff-inline-panel">
-                                  <div className="diff-code diff-code-inline">
-                                    {diffLines.length === 0 ? (
-                                      <div style={{ padding: 10, color: "var(--text-muted)" }}>无文本 Diff 差异内容</div>
-                                    ) : (
-                                      diffLines.map((line, idx) => {
-                                        const cls =
-                                          line.kind === "hunk"
-                                            ? "diff-line diff-hunk"
-                                            : line.kind === "add"
-                                              ? "diff-line diff-add"
-                                              : line.kind === "del"
-                                                ? "diff-line diff-del"
-                                                : "diff-line";
-                                        return (
-                                          <div key={idx} className={cls}>
-                                            <span>{line.text || " "}</span>
-                                          </div>
-                                        );
-                                      })
-                                    )}
-                                  </div>
-                                </div>
+                                <DiffDetail sessionId={activeSession?.id} item={item} />
                               )}
                               </React.Fragment>
                             );
@@ -1138,7 +1108,7 @@ export const RightPanel: React.FC = () => {
             <div className="panel-card anim-in">
               <div className="panel-title">
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {activeTable ? activeTable.title : "表格与图表预览"}
+                  {selectedTable?.title ?? "表格与图表预览"}
                 </span>
                 {activeTable && (
                   <button
@@ -1153,7 +1123,7 @@ export const RightPanel: React.FC = () => {
                 )}
               </div>
 
-              {!activeTable ? (
+              {!selectedTable ? (
                 <div className="phase-placeholder">
                   <strong style={{ color: "var(--text-primary)" }}>尚未生成结构化表格</strong>
                   <p>
@@ -1171,94 +1141,99 @@ export const RightPanel: React.FC = () => {
                         value={safeTableIdx}
                         onChange={(e) => {
                           setSelectedTableIndex(Number(e.target.value));
+                          setLastExcelPath(null);
                           setSortState(null);
                           setTableSearch("");
                         }}
                       >
                         {tablePreviews.map((tbl, idx) => (
                           <option key={idx} value={idx}>
-                            #{idx + 1} {tbl.title} ({tbl.rows.length} 行)
+                            #{idx + 1} {tbl.title} ({tbl.rowCount ?? tbl.rows.length} 行)
                           </option>
                         ))}
                       </select>
                     </div>
                   )}
 
-                  {lastExcelPath && (
-                    <div className="export-path-banner" title={lastExcelPath}>
-                      ✓ 已导出 Excel：<code>{lastExcelPath}</code>
+                  {table.status}
+                  {activeTable && <>
+                    {lastExcelPath && (
+                      <div className="export-path-banner" title={lastExcelPath}>
+                        ✓ 已导出 Excel：<code>{lastExcelPath}</code>
+                      </div>
+                    )}
+
+                    {resolvedChart && <InlineSvgChart table={activeTable} chart={resolvedChart} />}
+
+                    <div className="table-toolbar">
+                      <input
+                        type="text"
+                        className="form-input"
+                        style={{ flex: 1, padding: "4px 8px", fontSize: 11.5 }}
+                        value={tableSearch}
+                        onChange={(e) => setTableSearch(e.target.value)}
+                        placeholder="搜索表格单元格内容…"
+                      />
+                      <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
+                        {displayedRows.length}/{activeTable.rows.length} 行
+                      </span>
                     </div>
-                  )}
 
-                  {resolvedChart && <InlineSvgChart table={activeTable} chart={resolvedChart} />}
-
-                  <div className="table-toolbar">
-                    <input
-                      type="text"
-                      className="form-input"
-                      style={{ flex: 1, padding: "4px 8px", fontSize: 11.5 }}
-                      value={tableSearch}
-                      onChange={(e) => setTableSearch(e.target.value)}
-                      placeholder="搜索表格单元格内容…"
-                    />
-                    <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
-                      {displayedRows.length}/{activeTable.rows.length} 行
-                    </span>
-                  </div>
-
-                  <div className="data-table-wrap">
-                    <table className="data-table">
-                      <thead>
-                        <tr>
-                          {activeTable.columns.map((col) => {
-                            const isSorted = sortState?.column === col;
-                            return (
-                              <th key={col}>
-                                <button
-                                  type="button"
-                                  className="table-sort-btn"
-                                  onClick={() => handleToggleSort(col)}
-                                  title="点击切换升序 / 降序"
-                                >
-                                  <span>{col}</span>
-                                  <span className="sort-ind">
-                                    {isSorted ? (sortState.dir === "asc" ? "↑" : "↓") : "⇅"}
-                                  </span>
-                                </button>
-                              </th>
-                            );
-                          })}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {displayedRows.length === 0 ? (
+                    {tablePage.controls}
+                    <div className="data-table-wrap" key={tablePage.start}>
+                      <table className="data-table">
+                        <thead>
                           <tr>
-                            <td colSpan={Math.max(1, activeTable.columns.length)} className="table-empty-cell">
-                              当前搜索条件下无匹配数据行
-                            </td>
-                          </tr>
-                        ) : (
-                          displayedRows.map((row, rIdx) => (
-                            <tr key={rIdx}>
-                              {activeTable.columns.map((col) => {
-                                const val = row[col];
-                                const isNum = typeof val === "number";
-                                return (
-                                  <td
-                                    key={col}
-                                    className={isNum ? "num" : undefined}
-                                    title={formatCellText(val)}
+                            {activeTable.columns.map((col) => {
+                              const isSorted = sortState?.column === col;
+                              return (
+                                <th key={col}>
+                                  <button
+                                    type="button"
+                                    className="table-sort-btn"
+                                    onClick={() => handleToggleSort(col)}
+                                    title="点击切换升序 / 降序"
                                   >
-                                    {formatCellText(val)}
-                                  </td>
-                                );
-                              })}
+                                    <span>{col}</span>
+                                    <span className="sort-ind">
+                                      {isSorted ? (sortState.dir === "asc" ? "↑" : "↓") : "⇅"}
+                                    </span>
+                                  </button>
+                                </th>
+                              );
+                            })}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {displayedRows.length === 0 ? (
+                            <tr>
+                              <td colSpan={Math.max(1, activeTable.columns.length)} className="table-empty-cell">
+                                当前搜索条件下无匹配数据行
+                              </td>
                             </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
+                          ) : (
+                            displayedRows.slice(tablePage.start, tablePage.end).map((row, rIdx) => (
+                              <tr key={rIdx}>
+                                {activeTable.columns.map((col) => {
+                                  const val = row[col];
+                                  const isNum = typeof val === "number";
+                                  return (
+                                    <td
+                                      key={col}
+                                      className={isNum ? "num" : undefined}
+                                      title={formatCellText(val)}
+                                    >
+                                      {formatCellText(val)}
+                                    </td>
+                                  );
+                                })}
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>}
                 </div>
               )}
             </div>

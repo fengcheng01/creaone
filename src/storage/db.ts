@@ -21,6 +21,7 @@ import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTok
 import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
 import { canonicalDirectory } from '../platform/paths.ts';
+import { compactPayload } from './artifact-view.ts';
 import { migrate } from './schema.ts';
 
 const interruptedWorkflow = '运行时退出，流水线已中止';
@@ -815,13 +816,18 @@ export class Store {
 
   events(id: string) {
     this.session(id);
-    return this.readEvents(id, '1');
+    return this.readEvents(id, false, '1');
   }
 
-  private readEvents(id: string, condition: string, ...values: SQLInputValue[]) {
-    return this.all<EventRow>(`SELECT id,session_id AS sessionId,seq,role,type,payload_json AS payloadJson,created_at AS createdAt
-      FROM events WHERE session_id=? AND (${condition}) ORDER BY seq`, id, ...values)
-      .map(({ payloadJson, ...row }) => ({ ...row, payload: JSON.parse(payloadJson) as HistoryEvent['payload'] }));
+  private readEvents(id: string, compact: boolean, condition: string, ...values: SQLInputValue[]) {
+    // 逐行投影，避免同时持有整页未裁剪的工具日志和差异文本。
+    const rows = this.db.prepare(`SELECT id,session_id AS sessionId,seq,role,type,payload_json AS payloadJson,created_at AS createdAt
+      FROM events WHERE session_id=? AND (${condition}) ORDER BY seq`).iterate(id, ...values);
+    return Array.from(rows, raw => {
+      const { payloadJson, ...row } = raw as EventRow;
+      const payload = JSON.parse(payloadJson) as HistoryEvent['payload'];
+      return { ...row, payload: compact ? compactPayload(row.type, payload, row.id, payloadJson.length) : payload };
+    });
   }
 
   // 编辑只影响工作台视图，模型历史与原始产物保持不变。
@@ -846,7 +852,7 @@ export class Store {
   }
 
   // 使用用户消息的 seq 作为排他游标。长轮次中的工具、审批和回复必须一起投影。
-  historyPage(id: string, before?: number): HistoryPage {
+  historyPage(id: string, before?: number, compact = false): HistoryPage {
     this.session(id);
     const end = before ?? Number.MAX_SAFE_INTEGER;
     if (before !== undefined && !this.get("SELECT 1 FROM events WHERE session_id=? AND seq=? AND type='user_message'", id, end)) {
@@ -855,9 +861,9 @@ export class Store {
     const starts = this.all<{ seq: number }>(`SELECT seq FROM events WHERE session_id=? AND type='user_message'
       AND seq<? ORDER BY seq DESC LIMIT 25`, id, end);
     const start = starts.length === 25 ? starts[23].seq : 0;
-    const events = this.applyReviewChanges(this.readEvents(id, 'seq>=? AND seq<?', start, end));
+    const events = this.applyReviewChanges(this.readEvents(id, compact, 'seq>=? AND seq<?', start, end));
     // 面板仍需所有历史产物、验证结果、快照来源。跳过旧正文和无关工具的输出。
-    const context = before === undefined && start ? this.applyReviewChanges(this.readEvents(id, `seq<? AND (
+    const context = before === undefined && start ? this.applyReviewChanges(this.readEvents(id, compact, `seq<? AND (
       type IN ('artifact_preview','snapshot_created','checkpoint_created','session_compacted')
       OR (type='tool_result' AND payload_json ->> 'toolName' IN
         ('write_file','patch_file','office_export_spreadsheet','office_export_word','run_project_action'))

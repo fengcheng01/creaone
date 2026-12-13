@@ -34,9 +34,10 @@ export class Snapshots {
     this.journal = new WriteJournal(store, home);
   }
 
-  list(sessionId: string): Snapshot[] {
+  list(sessionId: string, compact = false): Snapshot[] {
     this.store.session(sessionId);
-    return this.store.all<SnapshotRow>('SELECT ' + columns + ' FROM file_snapshots WHERE session_id=? ORDER BY rowid DESC', sessionId)
+    const fields = compact ? columns.replace('diff_text AS diffText', "'' AS diffText") : columns;
+    return this.store.all<SnapshotRow>('SELECT ' + fields + ' FROM file_snapshots WHERE session_id=? ORDER BY rowid DESC', sessionId)
       .map(publicSnapshot);
   }
 

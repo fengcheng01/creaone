@@ -29,15 +29,40 @@ test('自动分配到 Fetch 禁用端口时释放监听并重新选端口', asyn
   assert.deepEqual(assigned, []);
 });
 
-function replay(streams, after, activeTurnId) {
+function replay(streams, after, activeTurnId, compact = false) {
   const frames = [];
   const response = Object.assign(new EventEmitter(), {
     writeHead() {}, flushHeaders() {}, write(frame) { frames.push(frame); },
   });
-  streams.connect('session', response, after, activeTurnId);
+  streams.connect('session', response, after, activeTurnId, compact);
   response.emit('close');
   return frames;
 }
+
+test('紧凑流实时和重放使用相同的落库引用，普通流保留原始正文', () => {
+  const streams = new EventStreams();
+  const live = [];
+  const response = Object.assign(new EventEmitter(), {
+    writeHead() {}, flushHeaders() {}, write(frame) { live.push(frame); },
+  });
+  streams.connect('session', response, undefined, undefined, true);
+  try {
+    const scope = { sessionId: 'session', turnId: 'turn', callId: 'c', toolName: 'test' };
+    const text = '重复'.repeat(5000);
+    streams.publish('tool_call', { ...scope, args: { content: text } }, undefined, 'call-id');
+    streams.publish('tool_result', { ...scope, output: text }, undefined, 'result-id');
+    streams.publish('artifact_preview', { ...scope, eventId: 'table-id', kind: 'table', payload: { rows: [{ a: text }] } });
+    const compact = replay(streams, '0', undefined, true);
+    assert.deepEqual(live.slice(1), compact.slice(0, -1));
+    assert.match(compact[0], /"argsRef":"call-id"/u);
+    assert.match(compact[1], /"outputRef":"result-id"/u);
+    assert.match(compact[2], /"rowCount":1/u);
+    assert.ok(!compact.join('').includes(text));
+    assert.ok(replay(streams, '0').slice(0, 3).every(frame => frame.includes(text)));
+  } finally {
+    response.emit('close');
+  }
+});
 
 test('从游标补发当前会话中尚未收到的帧，并用心跳提供最新游标', () => {
   const streams = new EventStreams();

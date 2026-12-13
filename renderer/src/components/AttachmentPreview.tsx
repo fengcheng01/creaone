@@ -88,7 +88,7 @@ export const AttachmentThumb: React.FC<AttachmentThumbProps> = ({
           }
         >
           {resolvedSrc ? (
-            <img src={resolvedSrc} alt={attachment.name} className="attachment-thumb-img" />
+            <img loading="lazy" decoding="async" src={resolvedSrc} alt={attachment.name} className="attachment-thumb-img" />
           ) : (
             <span className="attachment-thumb-placeholder" aria-hidden="true">
               IMG
