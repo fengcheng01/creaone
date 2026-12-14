@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
+import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -938,6 +938,16 @@ class CreaOneApiClient {
 
   public deleteStorageFiles(input: Input<"storageDeleteBatch">) {
     return this.request<StorageBatchDeletion>("/app/storage/delete-batch", {
+      method: "POST", body: JSON.stringify(input)
+    });
+  }
+
+  public storageRetention(signal?: AbortSignal) {
+    return this.request<StorageRetentionState>("/app/storage/retention", { signal });
+  }
+
+  public manageStorageRetention(input: Input<"storageRetention">) {
+    return this.request<StorageRetentionState | StorageRetentionRunResult>("/app/storage/retention", {
       method: "POST", body: JSON.stringify(input)
     });
   }

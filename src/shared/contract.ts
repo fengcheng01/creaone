@@ -655,6 +655,25 @@ export const schemas = {
       expectedModifiedAt: z.string().max(64),
     })).min(1).max(100),
   }),
+  storageRetention: z.strictObject({
+    action: z.enum(['preview', 'save', 'run']).default('preview'),
+    policy: z.strictObject({
+      attachments: z.strictObject({
+        enabled: z.boolean(),
+        maxAgeDays: z.number().int().min(0).max(3650),
+        maxBytes: z.number().int().min(0).max(1024 ** 4),
+      }),
+      exports: z.strictObject({
+        enabled: z.boolean(),
+        maxAgeDays: z.number().int().min(0).max(3650),
+        maxBytes: z.number().int().min(0).max(1024 ** 4),
+      }),
+      autoEnabled: z.boolean(),
+      intervalHours: z.number().int().min(1).max(720),
+    }).optional(),
+    plan: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+    trigger: z.enum(['manual', 'schedule']).optional(),
+  }),
   versionMove: z.strictObject({
     path: z.string().min(1).max(4096),
     destination: z.string().min(1).max(4096).optional(),
@@ -1426,6 +1445,77 @@ export interface StorageDeletion {
 
 export interface StorageBatchDeletion extends StorageDeletion {
   removedEntries: number;
+}
+
+export interface StorageRetentionRule {
+  enabled: boolean;
+  maxAgeDays: number;
+  maxBytes: number;
+}
+
+export interface StorageRetentionPolicyInput {
+  attachments: StorageRetentionRule;
+  exports: StorageRetentionRule;
+  autoEnabled: boolean;
+  intervalHours: number;
+}
+
+export type StorageRetentionTrigger = 'manual' | 'schedule';
+export type StorageRetentionStatus = 'cleaned' | 'empty' | 'blocked' | 'failed';
+
+export interface StorageRetentionRun {
+  at: string;
+  trigger: StorageRetentionTrigger;
+  status: StorageRetentionStatus;
+  removedEntries: number;
+  removedFiles: number;
+  removedBytes: number;
+  message: string;
+}
+
+export interface StorageRetentionPolicy extends StorageRetentionPolicyInput {
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastResult: StorageRetentionRun | null;
+  history: StorageRetentionRun[];
+}
+
+export type StorageRetentionArea = 'attachments' | 'exports';
+export type StorageRetentionReason = 'age' | 'size';
+
+export interface StorageRetentionFile extends StorageFileEntry {
+  reclaimableBytes: number;
+  reasons: StorageRetentionReason[];
+}
+
+export interface StorageRetentionAreaState {
+  area: StorageRetentionArea;
+  scanned: boolean;
+  bytes: number;
+  files: number;
+  protectedBytes: number;
+  protectedFiles: number;
+  incomplete: boolean;
+  eligibleFiles: number;
+  eligibleBytes: number;
+  remainingBytes: number;
+  overLimitBytes: number;
+  preview: StorageRetentionFile[];
+  previewLimited: boolean;
+}
+
+export interface StorageRetentionState {
+  policy: StorageRetentionPolicy;
+  areas: Record<StorageRetentionArea, StorageRetentionAreaState>;
+  plan: string;
+  incomplete: boolean;
+  truncated: boolean;
+}
+
+export interface StorageRetentionRunResult {
+  state: StorageRetentionState;
+  overview: StorageOverview;
+  run: StorageRetentionRun;
 }
 
 export interface VersionStorageSelection {

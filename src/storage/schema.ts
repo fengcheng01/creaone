@@ -225,6 +225,12 @@ const schema = /* sql */ `
     attachment_bytes INTEGER NOT NULL, export_bytes INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS storage_usage_history_time ON storage_usage_history(recorded_at DESC);
+  CREATE TABLE IF NOT EXISTS storage_retention_history (
+    id TEXT PRIMARY KEY, started_at TEXT NOT NULL, trigger TEXT NOT NULL, status TEXT NOT NULL,
+    removed_entries INTEGER NOT NULL, removed_files INTEGER NOT NULL, removed_bytes INTEGER NOT NULL,
+    message TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS storage_retention_history_time ON storage_retention_history(started_at DESC);
   CREATE TABLE IF NOT EXISTS version_excel_diff (
     cache_key TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     sheets_json TEXT NOT NULL, bytes INTEGER NOT NULL,

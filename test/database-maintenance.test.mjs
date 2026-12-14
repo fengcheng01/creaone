@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -10,7 +10,8 @@ import { artifactPage, cacheBudget } from '../src/storage/artifact-blocks.ts';
 import { DatabaseJobs } from '../src/storage/database-jobs.ts';
 import { Store } from '../src/storage/db.ts';
 import {
-  databaseStats, deleteStorageEntries, deleteStorageEntry, storageOverview,
+  databaseStats, deleteStorageEntries, deleteStorageEntry, manageStorageRetention, storageOverview,
+  storageRetentionPolicy,
 } from '../src/storage/maintenance.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { versionStorage } from '../src/storage/version-storage.ts';
@@ -25,6 +26,11 @@ function fixture(t) {
     rmSync(home, { recursive: true, force: true });
   });
   return { home, id, store };
+}
+
+function ageFile(path, days) {
+  const time = new Date(Date.now() - days * 86400000);
+  utimesSync(path, time, time);
 }
 
 test('大日志不重复建立全文索引，保留跨事件检索和事务回滚', t => {
@@ -344,6 +350,247 @@ test('存储文件定位仅允许附件和导出目录内的普通文件', async
   }
 });
 
+test('文件保留策略按年龄清理未引用文件并保护历史附件、版本和移动记录', t => {
+  const { home, store, id } = fixture(t);
+  const attachmentFolder = join(home, 'attachments', id);
+  const exportFolder = join(home, 'exports', id);
+  mkdirSync(attachmentFolder, { recursive: true });
+  mkdirSync(exportFolder, { recursive: true });
+
+  const oldUnusedId = '1'.repeat(24);
+  const oldUnused = join(attachmentFolder, oldUnusedId);
+  const oldUnusedMeta = oldUnused + '.json';
+  const oldUnusedMetaText = JSON.stringify({ id: oldUnusedId, name: '旧素材.bin', size: 30 });
+  writeFileSync(oldUnused, Buffer.alloc(30, 1));
+  writeFileSync(oldUnusedMeta, oldUnusedMetaText);
+  ageFile(oldUnused, 45);
+
+  const oldReferencedId = '2'.repeat(24);
+  const oldReferenced = join(attachmentFolder, oldReferencedId);
+  const oldReferencedMeta = oldReferenced + '.json';
+  const oldReferencedMetaText = JSON.stringify({ id: oldReferencedId, name: '历史约定.txt', size: 24 });
+  writeFileSync(oldReferenced, Buffer.alloc(24, 2));
+  writeFileSync(oldReferencedMeta, oldReferencedMetaText);
+  ageFile(oldReferenced, 50);
+  store.append(id, 'user', 'user_message', {
+    content: '请查看历史约定',
+    attachments: [{ kind: 'file', id: oldReferencedId, name: '历史约定.txt' }],
+  });
+
+  const currentId = '3'.repeat(24);
+  const current = join(attachmentFolder, currentId);
+  const currentMetaText = JSON.stringify({ id: currentId, name: '最新素材.bin', size: 18 });
+  writeFileSync(current, Buffer.alloc(18, 3));
+  writeFileSync(current + '.json', currentMetaText);
+
+  const oldExport = join(exportFolder, '过期报告.xlsx');
+  writeFileSync(oldExport, Buffer.alloc(17, 4));
+  ageFile(oldExport, 45);
+  const currentExport = join(exportFolder, '当前报告.xlsx');
+  writeFileSync(currentExport, Buffer.alloc(19, 5));
+
+  const snapshots = new Snapshots(store, home);
+  const referencedSnapshot = snapshots.write(
+    id, 'turn-export', null, '版本报告.xlsx', Buffer.alloc(21, 6),
+    undefined, false, undefined, { personalExport: true },
+  );
+  ageFile(referencedSnapshot.filePath, 55);
+  const movedExport = join(exportFolder, '移动后报告.xlsx');
+  writeFileSync(movedExport, Buffer.alloc(23, 7));
+  ageFile(movedExport, 60);
+  store.run('INSERT INTO file_moves(id,session_id,origin,destination,created_at) VALUES(?,?,?,?,?)',
+    'move-ranking', id, join(exportFolder, '移动前报告.xlsx'), movedExport, new Date().toISOString());
+
+  const policy = {
+    attachments: { enabled: true, maxAgeDays: 30, maxBytes: 0 },
+    exports: { enabled: true, maxAgeDays: 30, maxBytes: 0 },
+    autoEnabled: false,
+    intervalHours: 24,
+  };
+  const saved = manageStorageRetention(store, home, { action: 'save', policy });
+  assert.equal(existsSync(oldUnused), true);
+  assert.equal(existsSync(oldExport), true);
+  assert.equal(saved.areas.attachments.files, 3);
+  assert.equal(saved.areas.attachments.protectedFiles, 1);
+  assert.equal(saved.areas.attachments.protectedBytes, 24 + Buffer.byteLength(oldReferencedMetaText));
+  assert.equal(saved.areas.attachments.eligibleFiles, 1);
+  assert.equal(saved.areas.attachments.eligibleBytes, 30 + Buffer.byteLength(oldUnusedMetaText));
+  assert.equal(saved.areas.attachments.bytes,
+    30 + 24 + 18 + Buffer.byteLength(oldUnusedMetaText) +
+    Buffer.byteLength(oldReferencedMetaText) + Buffer.byteLength(currentMetaText));
+  assert.equal(saved.areas.attachments.preview[0].path, id + '/' + oldUnusedId);
+  assert.equal(saved.areas.attachments.preview[0].name, '旧素材.bin');
+  assert.deepEqual(saved.areas.attachments.preview[0].reasons, ['age']);
+  assert.equal(saved.areas.exports.files, 4);
+  assert.equal(saved.areas.exports.protectedFiles, 2);
+  assert.equal(saved.areas.exports.eligibleFiles, 1);
+  assert.equal(saved.areas.exports.preview[0].path, id + '/过期报告.xlsx');
+  assert.deepEqual(saved.areas.exports.preview[0].reasons, ['age']);
+  assert.equal(saved.incomplete, false);
+  assert.equal(saved.truncated, false);
+
+  const result = manageStorageRetention(store, home, {
+    action: 'run', trigger: 'manual', plan: saved.plan,
+  });
+  assert.equal(result.run.status, 'cleaned');
+  assert.equal(result.run.removedEntries, 2);
+  assert.equal(result.run.removedFiles, 3);
+  assert.equal(result.run.removedBytes, 30 + Buffer.byteLength(oldUnusedMetaText) + 17);
+  assert.equal(existsSync(oldUnused), false);
+  assert.equal(existsSync(oldUnusedMeta), false);
+  assert.equal(existsSync(oldExport), false);
+  assert.equal(existsSync(oldReferenced), true);
+  assert.equal(existsSync(oldReferencedMeta), true);
+  assert.equal(existsSync(current), true);
+  assert.equal(existsSync(currentExport), true);
+  assert.equal(existsSync(referencedSnapshot.filePath), true);
+  assert.equal(existsSync(movedExport), true);
+  assert.equal(result.overview.attachments.files, 2);
+  assert.equal(result.overview.exports.files, 3);
+  const policyAfter = storageRetentionPolicy(store);
+  assert.equal(policyAfter.lastResult?.status, 'cleaned');
+  assert.equal(policyAfter.history[0].removedEntries, 2);
+});
+
+test('文件保留策略按目录上限从最旧文件清理并把附件元数据计入释放量', t => {
+  const { home, store, id } = fixture(t);
+  const attachmentFolder = join(home, 'attachments', id);
+  mkdirSync(attachmentFolder, { recursive: true });
+  const definitions = [
+    { id: 'a'.repeat(24), name: '最旧.bin', age: 20 },
+    { id: 'b'.repeat(24), name: '中间.bin', age: 10 },
+    { id: 'c'.repeat(24), name: '最新.bin', age: 0 },
+  ];
+  const files = definitions.map(item => {
+    const path = join(attachmentFolder, item.id);
+    const meta = path + '.json';
+    const text = JSON.stringify({ id: item.id, name: item.name, size: 40 });
+    writeFileSync(path, Buffer.alloc(40, 1));
+    writeFileSync(meta, text);
+    if (item.age) ageFile(path, item.age);
+    return { ...item, path, meta, reclaimable: 40 + Buffer.byteLength(text) };
+  });
+  const total = files.reduce((sum, item) => sum + item.reclaimable, 0);
+  const maxBytes = total - files[0].reclaimable - 1;
+  const saved = manageStorageRetention(store, home, {
+    action: 'save',
+    policy: {
+      attachments: { enabled: true, maxAgeDays: 0, maxBytes },
+      exports: { enabled: false, maxAgeDays: 0, maxBytes: 0 },
+      autoEnabled: false,
+      intervalHours: 24,
+    },
+  });
+  assert.equal(saved.areas.attachments.bytes, total);
+  assert.equal(saved.areas.attachments.overLimitBytes, total - maxBytes);
+  assert.equal(saved.areas.attachments.eligibleFiles, 2);
+  assert.equal(saved.areas.attachments.eligibleBytes,
+    files[0].reclaimable + files[1].reclaimable);
+  assert.deepEqual(saved.areas.attachments.preview.map(item => item.name), ['最旧.bin', '中间.bin']);
+  assert.deepEqual(saved.areas.attachments.preview.map(item => item.reasons), [['size'], ['size']]);
+  assert.equal(saved.areas.attachments.remainingBytes, files[2].reclaimable);
+
+  const result = manageStorageRetention(store, home, {
+    action: 'run', trigger: 'manual', plan: saved.plan,
+  });
+  assert.equal(result.run.status, 'cleaned');
+  assert.equal(result.run.removedEntries, 2);
+  assert.equal(result.run.removedFiles, 4);
+  assert.equal(result.run.removedBytes, files[0].reclaimable + files[1].reclaimable);
+  assert.equal(existsSync(files[0].path), false);
+  assert.equal(existsSync(files[0].meta), false);
+  assert.equal(existsSync(files[1].path), false);
+  assert.equal(existsSync(files[1].meta), false);
+  assert.equal(existsSync(files[2].path), true);
+  assert.equal(existsSync(files[2].meta), true);
+  assert.equal(result.overview.attachments.bytes, files[2].reclaimable);
+});
+
+test('文件保留策略拒绝过期计划并保持全部文件不变', t => {
+  const { home, store, id } = fixture(t);
+  const exportFolder = join(home, 'exports', id);
+  mkdirSync(exportFolder, { recursive: true });
+  const target = join(exportFolder, '仍待确认.xlsx');
+  writeFileSync(target, Buffer.alloc(12, 3));
+  ageFile(target, 45);
+  const saved = manageStorageRetention(store, home, {
+    action: 'save',
+    policy: {
+      attachments: { enabled: false, maxAgeDays: 30, maxBytes: 0 },
+      exports: { enabled: true, maxAgeDays: 30, maxBytes: 0 },
+      autoEnabled: false,
+      intervalHours: 24,
+    },
+  });
+  assert.equal(existsSync(target), true);
+  assert.equal(saved.areas.exports.eligibleFiles, 1);
+  writeFileSync(target, Buffer.alloc(13, 4));
+  ageFile(target, 46);
+  assert.throws(() => manageStorageRetention(store, home, {
+    action: 'run', trigger: 'manual', plan: saved.plan,
+  }), error => error?.code === 40901 && /重新确认/u.test(error.message));
+  assert.equal(existsSync(target), true);
+  assert.equal(storageRetentionPolicy(store).history.length, 0);
+});
+
+test('文件保留策略遇到符号链接时不删除任何文件', t => {
+  if (process.platform === 'win32') return t.skip('Windows 无管理员权限时不能创建符号链接');
+  const { home, store, id } = fixture(t);
+  const exportFolder = join(home, 'exports', id);
+  mkdirSync(exportFolder, { recursive: true });
+  const target = join(exportFolder, '不能误删.xlsx');
+  writeFileSync(target, Buffer.alloc(10, 5));
+  ageFile(target, 45);
+  const outside = join(home, 'outside.bin');
+  writeFileSync(outside, 'outside');
+  symlinkSync(outside, join(exportFolder, 'link.bin'));
+  const saved = manageStorageRetention(store, home, {
+    action: 'save',
+    policy: {
+      attachments: { enabled: false, maxAgeDays: 30, maxBytes: 0 },
+      exports: { enabled: true, maxAgeDays: 30, maxBytes: 0 },
+      autoEnabled: false,
+      intervalHours: 24,
+    },
+  });
+  assert.equal(saved.areas.exports.incomplete, true);
+  const blocked = manageStorageRetention(store, home, {
+    action: 'run', trigger: 'manual', plan: saved.plan,
+  });
+  assert.equal(blocked.run.status, 'blocked');
+  assert.match(blocked.run.message, /未删除任何文件/u);
+  assert.equal(existsSync(target), true);
+  assert.equal(storageRetentionPolicy(store).history[0].status, 'blocked');
+});
+
+test('文件保留策略超过候选上限时整批阻止而不部分删除', t => {
+  const { home, store, id } = fixture(t);
+  const exportFolder = join(home, 'exports', id);
+  mkdirSync(exportFolder, { recursive: true });
+  for (let index = 0; index < 5001; index++) {
+    const path = join(exportFolder, 'item-' + String(index).padStart(5, '0') + '.txt');
+    writeFileSync(path, 'x');
+    ageFile(path, 10);
+  }
+  const saved = manageStorageRetention(store, home, {
+    action: 'save',
+    policy: {
+      attachments: { enabled: false, maxAgeDays: 0, maxBytes: 0 },
+      exports: { enabled: true, maxAgeDays: 1, maxBytes: 0 },
+      autoEnabled: false,
+      intervalHours: 24,
+    },
+  });
+  assert.equal(saved.truncated, true);
+  assert.equal(saved.areas.exports.eligibleFiles, 5000);
+  const blocked = manageStorageRetention(store, home, {
+    action: 'run', trigger: 'manual', plan: saved.plan,
+  });
+  assert.equal(blocked.run.status, 'blocked');
+  assert.match(blocked.run.message, /超过 5000 项/u);
+  assert.equal(readdirSync(exportFolder).length, 5001);
+});
+
 test('存储管理识别附件名称与引用、同步删除元数据并记录空间趋势采样', t => {
   const { home, store, id } = fixture(t);
   const attachmentId = 'a'.repeat(24);
@@ -587,5 +834,133 @@ test('运行时提醒接口核对签名并持久化渠道历史', async t => {
     assert.equal(after.data.reminderHistory[0].channel, 'system');
   } finally {
     await runtime.close();
+  }
+});
+
+test('运行时保留策略接口支持预览、保存和手动确认清理', async t => {
+  const { home, store, id } = fixture(t);
+  const exportFolder = join(home, 'exports', id);
+  mkdirSync(exportFolder, { recursive: true });
+  const oldUnused = join(exportFolder, '待清理.xlsx');
+  writeFileSync(oldUnused, Buffer.alloc(31, 1));
+  ageFile(oldUnused, 45);
+  const oldReferenced = join(exportFolder, '受保护.xlsx');
+  writeFileSync(oldReferenced, Buffer.alloc(29, 2));
+  ageFile(oldReferenced, 50);
+  store.run('INSERT INTO file_moves(id,session_id,origin,destination,created_at) VALUES(?,?,?,?,?)',
+    'runtime-move', id, join(exportFolder, '原文件.xlsx'), oldReferenced, new Date().toISOString());
+  store.close();
+
+  const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  const headers = { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' };
+  const request = async (body) => {
+    const response = await fetch(runtime.config.baseUrl + '/app/storage/retention', {
+      method: body === undefined ? 'GET' : 'POST',
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { response, body: await response.json() };
+  };
+  try {
+    assert.equal((await fetch(runtime.config.baseUrl + '/app/storage/retention')).status, 401);
+    const initial = await request();
+    assert.equal(initial.response.status, 200);
+    assert.equal(initial.body.data.policy.exports.enabled, false);
+    assert.equal(initial.body.data.areas.exports.files, 2);
+    const policy = {
+      attachments: { enabled: false, maxAgeDays: 30, maxBytes: 0 },
+      exports: { enabled: true, maxAgeDays: 30, maxBytes: 0 },
+      autoEnabled: false,
+      intervalHours: 24,
+    };
+    const preview = await request({ action: 'preview', policy });
+    assert.equal(preview.response.status, 200);
+    assert.equal(preview.body.data.areas.exports.eligibleFiles, 1);
+    assert.equal(preview.body.data.areas.exports.protectedFiles, 1);
+    assert.equal(existsSync(oldUnused), true);
+    const saved = await request({ action: 'save', policy });
+    assert.equal(saved.response.status, 200);
+    assert.equal(saved.body.data.areas.exports.preview[0].name, '待清理.xlsx');
+    assert.equal(existsSync(oldUnused), true);
+    const cleaned = await request({
+      action: 'run', trigger: 'manual', plan: saved.body.data.plan,
+    });
+    assert.equal(cleaned.response.status, 200);
+    assert.equal(cleaned.body.data.run.status, 'cleaned');
+    assert.equal(cleaned.body.data.run.removedEntries, 1);
+    assert.equal(existsSync(oldUnused), false);
+    assert.equal(existsSync(oldReferenced), true);
+    const after = await request();
+    assert.equal(after.body.data.policy.history[0].status, 'cleaned');
+    assert.equal(after.body.data.areas.exports.eligibleFiles, 0);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('运行时重启后在空闲时按计划自动清理并记录系统执行历史', async t => {
+  const { home, id, store } = fixture(t);
+  const exportFolder = join(home, 'exports', id);
+  mkdirSync(exportFolder, { recursive: true });
+  const oldUnused = join(exportFolder, '自动清理.xlsx');
+  writeFileSync(oldUnused, Buffer.alloc(24, 2));
+  ageFile(oldUnused, 45);
+  const oldReferenced = join(exportFolder, '自动保留.xlsx');
+  writeFileSync(oldReferenced, Buffer.alloc(28, 3));
+  ageFile(oldReferenced, 50);
+  store.run('INSERT INTO file_moves(id,session_id,origin,destination,created_at) VALUES(?,?,?,?,?)',
+    'schedule-move', id, join(exportFolder, '自动保留-原始.xlsx'), oldReferenced, new Date().toISOString());
+  manageStorageRetention(store, home, {
+    action: 'save',
+    policy: {
+      attachments: { enabled: false, maxAgeDays: 30, maxBytes: 0 },
+      exports: { enabled: true, maxAgeDays: 30, maxBytes: 0 },
+      autoEnabled: true,
+      intervalHours: 24,
+    },
+  });
+  const row = store.get("SELECT value_json AS value FROM app_settings WHERE key='storage_retention'");
+  const stored = JSON.parse(row.value);
+  stored.nextRunAt = new Date(Date.now() - 5_000).toISOString();
+  store.run("UPDATE app_settings SET value_json=? WHERE key='storage_retention'", JSON.stringify(stored));
+  store.close();
+
+  const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  const headers = { Authorization: 'Bearer ' + runtime.config.token };
+  try {
+    let result;
+    for (let attempt = 0; attempt < 240; attempt++) {
+      const response = await fetch(runtime.config.baseUrl + '/app/storage/retention', { headers });
+      if (response.status === 200) {
+        const body = await response.json();
+        if (body.data.policy.lastResult?.trigger === 'schedule') {
+          result = body.data;
+          break;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(result, '自动清理未在预期时间内完成');
+    assert.equal(result.policy.lastResult.status, 'cleaned');
+    assert.equal(result.policy.lastResult.removedEntries, 1);
+    assert.equal(result.areas.exports.eligibleFiles, 0);
+    assert.equal(existsSync(oldUnused), false);
+    assert.equal(existsSync(oldReferenced), true);
+    assert.ok(Date.parse(result.policy.nextRunAt) > Date.now());
+  } finally {
+    await runtime.close();
+  }
+  const verified = new Store(home);
+  try {
+    const record = verified.get(`SELECT trigger,status,removed_entries AS removedEntries
+      FROM storage_retention_history ORDER BY rowid DESC LIMIT 1`);
+    assert.equal(record.trigger, 'schedule');
+    assert.equal(record.status, 'cleaned');
+    assert.equal(record.removedEntries, 1);
+    const policy = storageRetentionPolicy(verified);
+    assert.equal(policy.lastResult.trigger, 'schedule');
+    assert.ok(Date.parse(policy.nextRunAt) > Date.now());
+  } finally {
+    verified.close();
   }
 });

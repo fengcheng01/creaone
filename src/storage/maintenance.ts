@@ -1,9 +1,12 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, sep } from 'node:path';
 import { fileInfo, workspacePath } from '../platform/paths.ts';
 import type {
   DatabaseStats, Input, StorageBatchDeletion, StorageDeletion, StorageFileEntry, StorageOverview,
-  StorageUsagePoint,
+  StorageRetentionArea, StorageRetentionAreaState, StorageRetentionFile, StorageRetentionPolicy,
+  StorageRetentionPolicyInput, StorageRetentionReason, StorageRetentionRule, StorageRetentionRun,
+  StorageRetentionRunResult, StorageRetentionState, StorageUsagePoint,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
@@ -63,7 +66,7 @@ function addLargest(items: ScanItem[], incoming: ScanItem[]) {
 }
 
 function scanDirectory(root: string, budget: ScanBudget, depth = 0, prefix = '',
-  attachmentSidecars = false): ScanResult {
+  attachmentSidecars = false, collected?: ScanItem[]): ScanResult {
   if (depth > 8) return { bytes: 0, files: 0, incomplete: true, items: [], itemsLimited: false };
   if (!budget.remaining) {
     budget.limited = true;
@@ -105,7 +108,7 @@ function scanDirectory(root: string, budget: ScanBudget, depth = 0, prefix = '',
     }
     if (info.isDirectory()) {
       const child = scanDirectory(path, budget, depth + 1, prefix ? prefix + '/' + entry.name : entry.name,
-        attachmentSidecars);
+        attachmentSidecars, collected);
       result.bytes += child.bytes;
       result.files += child.files;
       result.incomplete ||= child.incomplete;
@@ -120,16 +123,18 @@ function scanDirectory(root: string, budget: ScanBudget, depth = 0, prefix = '',
       }
       result.bytes += info.size;
       result.files++;
-      addLargest(result.items, [{
+      const item = {
         path: prefix ? prefix + '/' + entry.name : entry.name,
         bytes: info.size,
         modifiedAt: new Date(info.mtimeMs).toISOString(),
-      }]);
+      };
+      if (collected) collected.push(item);
+      else addLargest(result.items, [item]);
     } else {
       result.incomplete = true;
     }
   }
-  result.itemsLimited = result.files > result.items.length;
+  result.itemsLimited = !collected && result.files > result.items.length;
   return result;
 }
 
@@ -292,11 +297,13 @@ function assertStorageIdentity(target: PlannedDeletion) {
       storageIdentity(stat) !== target.identity) throw staleStorage();
 }
 
-function planStorageDeletions(home: string, items: StorageDeleteItem[]): {
+function planStorageDeletions(home: string, items: StorageDeleteItem[], maxItems = 100): {
   entries: number;
   files: Map<string, PlannedDeletion>;
 } {
-  if (!items.length || items.length > 100) throw new ApiError(40001, '每次可删除 1 至 100 个存储文件');
+  if (!items.length || items.length > maxItems) {
+    throw new ApiError(40001, '每次可删除 1 至 ' + maxItems + ' 个存储文件');
+  }
   const selected = new Set<string>();
   const files = new Map<string, PlannedDeletion>();
   for (const item of items) {
@@ -325,9 +332,9 @@ function planStorageDeletions(home: string, items: StorageDeleteItem[]): {
 }
 
 function deleteStorageItems(store: Store, home: string, items: StorageDeleteItem[],
-  check?: () => void): StorageBatchDeletion {
+  check?: () => void, maxItems = 100): StorageBatchDeletion {
   check?.();
-  const plan = planStorageDeletions(home, items);
+  const plan = planStorageDeletions(home, items, maxItems);
   for (const target of plan.files.values()) assertStorageIdentity(target);
   check?.();
   let removedFiles = 0;
@@ -355,4 +362,410 @@ export function deleteStorageEntry(store: Store, home: string, input: Input<'sto
 export function deleteStorageEntries(store: Store, home: string, input: Input<'storageDeleteBatch'>,
   check?: () => void): StorageBatchDeletion {
   return deleteStorageItems(store, home, input.items, check);
+}
+
+const retentionSettingKey = 'storage_retention';
+const retentionHistoryLimit = 40;
+const retentionPreviewLimit = 10;
+const retentionDeleteLimit = 5000;
+const retentionScanBudget = 200_000;
+const retentionHour = 60 * 60 * 1000;
+type StoredStorageRetentionPolicy = Omit<StorageRetentionPolicy, 'history'>;
+type RetentionCandidate = {
+  file: StorageRetentionFile;
+  reclaimableBytes: number;
+  modifiedMs: number;
+  reasons: Set<StorageRetentionReason>;
+};
+
+const defaultStoredRetentionPolicy = (): StoredStorageRetentionPolicy => ({
+  attachments: { enabled: false, maxAgeDays: 30, maxBytes: 1024 ** 3 },
+  exports: { enabled: false, maxAgeDays: 90, maxBytes: 2 * 1024 ** 3 },
+  autoEnabled: false,
+  intervalHours: 24,
+  nextRunAt: null,
+  lastRunAt: null,
+  lastResult: null,
+});
+
+function clampInteger(value: unknown, fallback: number, min: number, max: number) {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(max, Math.max(min, Math.trunc(value))) : fallback;
+}
+
+function readRetentionRule(value: unknown, fallback: StorageRetentionRule): StorageRetentionRule {
+  const input = value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown> : {};
+  return {
+    enabled: typeof input.enabled === 'boolean' ? input.enabled : fallback.enabled,
+    maxAgeDays: clampInteger(input.maxAgeDays, fallback.maxAgeDays, 0, 3650),
+    maxBytes: clampInteger(input.maxBytes, fallback.maxBytes, 0, 1024 ** 4),
+  };
+}
+
+function readRetentionRun(value: unknown): StorageRetentionRun | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const input = value as Record<string, unknown>;
+  if (typeof input.at !== 'string' || !Number.isFinite(Date.parse(input.at)) ||
+      !['manual', 'schedule'].includes(String(input.trigger ?? '')) ||
+      !['cleaned', 'empty', 'blocked', 'failed'].includes(String(input.status ?? '')) ||
+      typeof input.message !== 'string') return null;
+  return {
+    at: input.at,
+    trigger: input.trigger as StorageRetentionRun['trigger'],
+    status: input.status as StorageRetentionRun['status'],
+    removedEntries: Math.max(0, Number(input.removedEntries) || 0),
+    removedFiles: Math.max(0, Number(input.removedFiles) || 0),
+    removedBytes: Math.max(0, Number(input.removedBytes) || 0),
+    message: input.message,
+  };
+}
+
+function readStoredRetentionPolicy(store: Store): StoredStorageRetentionPolicy {
+  const defaults = defaultStoredRetentionPolicy();
+  const row = store.get<{ value: string }>('SELECT value_json AS value FROM app_settings WHERE key=?', retentionSettingKey);
+  if (!row) return defaults;
+  try {
+    const parsed = JSON.parse(row.value) as Record<string, unknown>;
+    const attachments = readRetentionRule(parsed.attachments, defaults.attachments);
+    const exports = readRetentionRule(parsed.exports, defaults.exports);
+    const autoEnabled = parsed.autoEnabled === true;
+    const intervalHours = clampInteger(parsed.intervalHours, defaults.intervalHours, 1, 720);
+    const nextRunAt = typeof parsed.nextRunAt === 'string' && Number.isFinite(Date.parse(parsed.nextRunAt))
+      ? new Date(Date.parse(parsed.nextRunAt)).toISOString() : null;
+    const lastRunAt = typeof parsed.lastRunAt === 'string' && Number.isFinite(Date.parse(parsed.lastRunAt))
+      ? new Date(Date.parse(parsed.lastRunAt)).toISOString() : null;
+    return {
+      attachments, exports, autoEnabled, intervalHours,
+      nextRunAt: autoEnabled && (attachments.enabled || exports.enabled) ? nextRunAt : null,
+      lastRunAt,
+      lastResult: readRetentionRun(parsed.lastResult),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function readStorageRetentionHistory(store: Store): StorageRetentionRun[] {
+  return store.all<Record<string, unknown>>(`SELECT started_at AS at,trigger,status,
+    removed_entries AS removedEntries,removed_files AS removedFiles,removed_bytes AS removedBytes,message
+    FROM storage_retention_history ORDER BY started_at DESC,rowid DESC LIMIT ?`, retentionHistoryLimit)
+    .flatMap(row => {
+      const run = readRetentionRun(row);
+      return run ? [run] : [];
+    });
+}
+
+export function storageRetentionPolicy(store: Store): StorageRetentionPolicy {
+  return { ...readStoredRetentionPolicy(store), history: readStorageRetentionHistory(store) };
+}
+
+function retentionPolicyActive(policy: Pick<StorageRetentionPolicyInput, 'attachments' | 'exports'>) {
+  return policy.attachments.enabled || policy.exports.enabled;
+}
+
+function validateRetentionPolicyInput(input: StorageRetentionPolicyInput): StorageRetentionPolicyInput {
+  const normalizeRule = (rule: StorageRetentionRule, label: string): StorageRetentionRule => {
+    if (!Number.isInteger(rule.maxAgeDays) || rule.maxAgeDays < 0 || rule.maxAgeDays > 3650 ||
+        !Number.isInteger(rule.maxBytes) || rule.maxBytes < 0 || rule.maxBytes > 1024 ** 4) {
+      throw new ApiError(40001, label + '保留策略超出允许范围');
+    }
+    if (rule.enabled && !rule.maxAgeDays && !rule.maxBytes) {
+      throw new ApiError(40001, label + '已启用，请至少设置保留天数或目录上限');
+    }
+    return { enabled: rule.enabled, maxAgeDays: rule.maxAgeDays, maxBytes: rule.maxBytes };
+  };
+  if (!Number.isInteger(input.intervalHours) || input.intervalHours < 1 || input.intervalHours > 720) {
+    throw new ApiError(40001, '自动清理间隔超出允许范围');
+  }
+  const policy: StorageRetentionPolicyInput = {
+    attachments: normalizeRule(input.attachments, '会话附件'),
+    exports: normalizeRule(input.exports, '个人空间导出'),
+    autoEnabled: input.autoEnabled,
+    intervalHours: input.intervalHours,
+  };
+  if (policy.autoEnabled && !retentionPolicyActive(policy)) {
+    throw new ApiError(40001, '开启自动清理前至少启用一个清理范围');
+  }
+  return policy;
+}
+
+function resolveRetentionPolicy(current: StoredStorageRetentionPolicy,
+  input: StorageRetentionPolicyInput | undefined, now: number): StoredStorageRetentionPolicy {
+  if (!input) return current;
+  const next = validateRetentionPolicyInput(input);
+  const active = retentionPolicyActive(next);
+  const scheduleChanged = current.autoEnabled !== next.autoEnabled ||
+    current.intervalHours !== next.intervalHours ||
+    current.attachments.enabled !== next.attachments.enabled ||
+    current.exports.enabled !== next.exports.enabled;
+  const keepCurrent = current.autoEnabled && next.autoEnabled && !scheduleChanged && current.nextRunAt;
+  return {
+    ...next,
+    nextRunAt: next.autoEnabled && active
+      ? (keepCurrent ? current.nextRunAt : new Date(now + next.intervalHours * retentionHour).toISOString())
+      : null,
+    lastRunAt: current.lastRunAt,
+    lastResult: current.lastResult,
+  };
+}
+
+function writeStoredRetentionPolicy(store: Store, policy: StoredStorageRetentionPolicy) {
+  store.run(`INSERT INTO app_settings(key,value_json) VALUES(?,?)
+    ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`,
+  retentionSettingKey, JSON.stringify(policy));
+}
+
+function attachmentCompanionBytes(home: string, path: string) {
+  if (!attachmentIdPattern.test(basename(path))) return 0;
+  const meta = fileInfo(join(home, 'attachments', path) + '.json');
+  return meta?.isFile() && !meta.isSymbolicLink() && meta.nlink === 1 ? meta.size : 0;
+}
+
+function exportReferences(store: Store, home: string): Set<string> {
+  const prefix = join(home, 'exports') + sep;
+  const upper = prefix + '\uffff';
+  return new Set(store.all<{ path: string }>(`
+    SELECT file_path AS path FROM file_snapshots WHERE file_path>=? AND file_path<?
+    UNION
+    SELECT destination AS path FROM file_moves WHERE destination>=? AND destination<?`, prefix, upper, prefix, upper)
+    .map(row => row.path));
+}
+
+function scanRetentionArea(store: Store, home: string, area: StorageRetentionArea,
+  rule: StorageRetentionRule, now: number, check?: () => void): {
+    state: StorageRetentionAreaState;
+    selections: RetentionCandidate[];
+    truncated: boolean;
+  } {
+  check?.();
+  const budget: ScanBudget = { remaining: retentionScanBudget, limited: false };
+  const collected: ScanItem[] = [];
+  const scan = scanDirectory(join(home, area), budget, 0, '', area === 'attachments', collected);
+  const sessions = store.sessions();
+  const titles = new Map(sessions.map(session => [session.id, session.title || '未命名会话']));
+  const sent = new Map<string, Set<string>>();
+  const references = area === 'exports' ? exportReferences(store, home) : new Set<string>();
+  const entries = collected.map(item => {
+    check?.();
+    const cut = item.path.indexOf('/');
+    const sessionId = cut > 0 ? item.path.slice(0, cut) : '';
+    let referenced: boolean;
+    if (area === 'attachments' && sessionId) {
+      let ids = sent.get(sessionId);
+      if (!ids) {
+        ids = store.sentAttachmentIds(sessionId);
+        sent.set(sessionId, ids);
+      }
+      const parts = item.path.split('/');
+      referenced = parts.length === 2 && attachmentIdPattern.test(parts[1]) && ids.has(parts[1]);
+    } else if (area === 'exports') {
+      referenced = references.has(join(home, 'exports', item.path));
+    } else {
+      referenced = false;
+    }
+    const file: StorageFileEntry = {
+      ...item, area, sessionId,
+      name: area === 'attachments' ? attachmentName(home, item.path) : basename(item.path),
+      sessionTitle: titles.get(sessionId) ?? (sessionId ? '未找到会话' : '未关联会话'),
+      referenced,
+    };
+    return {
+      file,
+      reclaimableBytes: item.bytes + (area === 'attachments' ? attachmentCompanionBytes(home, item.path) : 0),
+      modifiedMs: Date.parse(item.modifiedAt),
+    };
+  });
+  const protectedEntries = entries.filter(entry => entry.file.referenced);
+  const unprotected = entries.filter(entry => !entry.file.referenced);
+  const selections: RetentionCandidate[] = [];
+  const selectedKeys = new Set<string>();
+  const select = (entry: typeof entries[number], reason: StorageRetentionReason) => {
+    if (selections.length >= retentionDeleteLimit || selectedKeys.has(entry.file.path)) return false;
+    selectedKeys.add(entry.file.path);
+    selections.push({
+      file: { ...entry.file, reclaimableBytes: entry.reclaimableBytes, reasons: [reason] },
+      reclaimableBytes: entry.reclaimableBytes,
+      modifiedMs: entry.modifiedMs,
+      reasons: new Set([reason]),
+    });
+    return true;
+  };
+  let truncated = false;
+  if (rule.enabled) {
+    const ageCutoff = rule.maxAgeDays ? now - rule.maxAgeDays * 86400000 : Number.NEGATIVE_INFINITY;
+    const ageCandidates = unprotected
+      .filter(entry => rule.maxAgeDays > 0 && entry.modifiedMs < ageCutoff)
+      .sort((a, b) => a.modifiedMs - b.modifiedMs || a.file.path.localeCompare(b.file.path));
+    for (const entry of ageCandidates) {
+      if (!select(entry, 'age')) {
+        truncated = true;
+        break;
+      }
+    }
+  }
+  let remainingBytes = scan.bytes - selections.reduce((sum, entry) => sum + entry.reclaimableBytes, 0);
+  if (rule.enabled && !truncated && rule.maxBytes > 0 && remainingBytes > rule.maxBytes) {
+    for (const entry of unprotected
+      .filter(entry => !selectedKeys.has(entry.file.path))
+      .sort((a, b) => a.modifiedMs - b.modifiedMs || a.file.path.localeCompare(b.file.path))) {
+      if (remainingBytes <= rule.maxBytes) break;
+      if (!select(entry, 'size')) {
+        truncated = true;
+        break;
+      }
+      remainingBytes -= entry.reclaimableBytes;
+    }
+  }
+  selections.sort((a, b) => a.modifiedMs - b.modifiedMs || a.file.path.localeCompare(b.file.path));
+  const preview = selections.slice(0, retentionPreviewLimit).map(selection => ({
+    ...selection.file,
+    reclaimableBytes: selection.reclaimableBytes,
+    reasons: [...selection.reasons],
+  }));
+  return {
+    state: {
+      area, scanned: true,
+      bytes: scan.bytes, files: scan.files,
+      protectedBytes: protectedEntries.reduce((sum, entry) => sum + entry.reclaimableBytes, 0),
+      protectedFiles: protectedEntries.length,
+      incomplete: scan.incomplete || budget.limited,
+      eligibleFiles: selections.length,
+      eligibleBytes: selections.reduce((sum, entry) => sum + entry.reclaimableBytes, 0),
+      remainingBytes,
+      overLimitBytes: rule.enabled && rule.maxBytes ? Math.max(0, scan.bytes - rule.maxBytes) : 0,
+      preview, previewLimited: selections.length > preview.length,
+    },
+    selections,
+    truncated,
+  };
+}
+
+function analyzeStorageRetention(store: Store, home: string, policy: StorageRetentionPolicy,
+  check?: () => void, now = Date.now()) {
+  const attachments = scanRetentionArea(store, home, 'attachments', policy.attachments, now, check);
+  const exports = scanRetentionArea(store, home, 'exports', policy.exports, now, check);
+  const selections = [...attachments.selections, ...exports.selections]
+    .sort((a, b) => a.file.area.localeCompare(b.file.area) || a.file.path.localeCompare(b.file.path));
+  const plan = createHash('sha256').update(JSON.stringify({
+    attachments: policy.attachments,
+    exports: policy.exports,
+    items: selections.map(entry => [
+      entry.file.area, entry.file.path, entry.file.bytes, entry.file.modifiedAt,
+    ]),
+  })).digest('hex');
+  const state: StorageRetentionState = {
+    policy,
+    areas: { attachments: attachments.state, exports: exports.state },
+    plan,
+    incomplete: attachments.state.incomplete || exports.state.incomplete,
+    truncated: attachments.truncated || exports.truncated,
+  };
+  return { state, selections };
+}
+
+export function recordStorageRetentionRun(store: Store, trigger: StorageRetentionRun['trigger'],
+  status: StorageRetentionRun['status'], details: {
+    removedEntries?: number; removedFiles?: number; removedBytes?: number; message: string;
+  }, now = Date.now()): StorageRetentionRun {
+  const current = readStoredRetentionPolicy(store);
+  const run: StorageRetentionRun = {
+    at: new Date(now).toISOString(),
+    trigger,
+    status,
+    removedEntries: Math.max(0, details.removedEntries ?? 0),
+    removedFiles: Math.max(0, details.removedFiles ?? 0),
+    removedBytes: Math.max(0, details.removedBytes ?? 0),
+    message: details.message,
+  };
+  writeStoredRetentionPolicy(store, {
+    ...current,
+    nextRunAt: current.autoEnabled && retentionPolicyActive(current)
+      ? new Date(now + current.intervalHours * retentionHour).toISOString() : null,
+    lastRunAt: run.at,
+    lastResult: run,
+  });
+  store.run(`INSERT INTO storage_retention_history(id,started_at,trigger,status,
+    removed_entries,removed_files,removed_bytes,message) VALUES(?,?,?,?,?,?,?,?)`,
+  randomUUID(), run.at, run.trigger, run.status, run.removedEntries, run.removedFiles,
+  run.removedBytes, run.message);
+  store.run(`DELETE FROM storage_retention_history WHERE id NOT IN (
+    SELECT id FROM storage_retention_history ORDER BY started_at DESC,rowid DESC LIMIT ?)`, retentionHistoryLimit);
+  return run;
+}
+
+export function storageRetentionPreview(store: Store, home: string, input: Input<'storageRetention'>,
+  check?: () => void, now = Date.now()): StorageRetentionState {
+  const current = readStoredRetentionPolicy(store);
+  const policy = { ...resolveRetentionPolicy(current, input.policy, now), history: readStorageRetentionHistory(store) };
+  return analyzeStorageRetention(store, home, policy, check, now).state;
+}
+
+export function saveStorageRetentionPolicy(store: Store, home: string, input: Input<'storageRetention'>,
+  check?: () => void, now = Date.now()): StorageRetentionState {
+  if (!input.policy) throw new ApiError(40001, '缺少文件保留策略');
+  const current = readStoredRetentionPolicy(store);
+  const policy = resolveRetentionPolicy(current, input.policy, now);
+  writeStoredRetentionPolicy(store, policy);
+  return analyzeStorageRetention(store, home, { ...policy, history: readStorageRetentionHistory(store) }, check, now).state;
+}
+
+export function runStorageRetentionPolicy(store: Store, home: string, input: Input<'storageRetention'>,
+  check?: () => void, now = Date.now()): StorageRetentionRunResult {
+  const trigger = input.trigger ?? 'manual';
+  const stored = readStoredRetentionPolicy(store);
+  const policy: StorageRetentionPolicy = { ...stored, history: readStorageRetentionHistory(store) };
+  if (trigger === 'schedule' && (!policy.autoEnabled || !retentionPolicyActive(policy))) {
+    throw staleStorage();
+  }
+  const analysis = analyzeStorageRetention(store, home, policy, check, now);
+  if (trigger === 'manual' && input.plan !== analysis.state.plan) throw staleStorage();
+  const finish = (run: StorageRetentionRun): StorageRetentionRunResult => ({
+    state: {
+      ...analysis.state,
+      policy: storageRetentionPolicy(store),
+    },
+    overview: storageOverview(store, home, check),
+    run,
+  });
+  if (analysis.state.incomplete || analysis.state.truncated) {
+    return finish(recordStorageRetentionRun(store, trigger, 'blocked', {
+      message: analysis.state.incomplete
+        ? '部分目录无法安全核对或超过扫描上限，本次未删除任何文件'
+        : '符合策略的文件超过 ' + retentionDeleteLimit + ' 项，本次未删除任何文件',
+    }, now));
+  }
+  if (!analysis.selections.length) {
+    return finish(recordStorageRetentionRun(store, trigger, 'empty', {
+      message: '没有符合文件保留策略的可清理项',
+    }, now));
+  }
+  try {
+    const removed = deleteStorageItems(store, home, analysis.selections.map(entry => ({
+      area: entry.file.area,
+      path: entry.file.path,
+      expectedBytes: entry.file.bytes,
+      expectedModifiedAt: entry.file.modifiedAt,
+    })), check, retentionDeleteLimit);
+    const run = recordStorageRetentionRun(store, trigger, 'cleaned', {
+      removedEntries: removed.removedEntries,
+      removedFiles: removed.removedFiles,
+      removedBytes: removed.removedBytes,
+      message: '已清理 ' + removed.removedEntries + ' 项未被历史引用的文件',
+    }, now);
+    const next = analyzeStorageRetention(store, home, storageRetentionPolicy(store), check, now).state;
+    return { state: next, overview: removed.overview, run };
+  } catch (error) {
+    recordStorageRetentionRun(store, trigger, 'failed', {
+      message: error instanceof ApiError ? error.message : '文件保留策略执行失败',
+    }, now);
+    throw error;
+  }
+}
+
+export function manageStorageRetention(store: Store, home: string, input: Input<'storageRetention'>,
+  check?: () => void): StorageRetentionState | StorageRetentionRunResult {
+  if (input.action === 'save') return saveStorageRetentionPolicy(store, home, input, check);
+  if (input.action === 'run') return runStorageRetentionPolicy(store, home, input, check);
+  return storageRetentionPreview(store, home, input, check);
 }

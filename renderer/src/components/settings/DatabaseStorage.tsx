@@ -1,15 +1,73 @@
 import { useEffect, useState } from "react";
-import { ChevronRight, FolderOpen, RefreshCw, Trash2, X } from "lucide-react";
+import { ChevronRight, Clock3, FolderOpen, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
 import { apiClient } from "../../api/client";
 import { useWorkbench } from "../../stores/workbench";
-import type { StorageFileEntry, StorageOverview } from "../../../../src/shared/contract";
+import type {
+  StorageFileEntry, StorageOverview, StorageRetentionArea, StorageRetentionPolicy,
+  StorageRetentionPolicyInput, StorageRetentionState,
+} from "../../../../src/shared/contract";
 
 function size(bytes: number) {
   if (bytes < 1024) return bytes + " B";
-  return bytes < 1048576 ? (bytes / 1024).toFixed(1) + " KiB" : (bytes / 1048576).toFixed(1) + " MiB";
+  if (bytes < 1048576) return (bytes / 1024).toFixed(1) + " KiB";
+  if (bytes < 1073741824) return (bytes / 1048576).toFixed(1) + " MiB";
+  return (bytes / 1073741824).toFixed(2) + " GiB";
 }
 
 const storageEntryKey = (item: Pick<StorageFileEntry, "area" | "path">) => item.area + "\u0000" + item.path;
+const retentionIntervals = [
+  { hours: 6, label: "每 6 小时" },
+  { hours: 12, label: "每 12 小时" },
+  { hours: 24, label: "每天" },
+  { hours: 168, label: "每 7 天" },
+];
+const retentionAreaLabels: Record<StorageRetentionArea, string> = {
+  attachments: "会话附件",
+  exports: "个人空间导出",
+};
+
+function retentionDraft(policy: StorageRetentionPolicy): StorageRetentionPolicyInput {
+  return {
+    attachments: { ...policy.attachments },
+    exports: { ...policy.exports },
+    autoEnabled: policy.autoEnabled,
+    intervalHours: policy.intervalHours,
+  };
+}
+
+function sameRetentionPolicy(left?: StorageRetentionPolicyInput, right?: StorageRetentionPolicyInput) {
+  return !!left && !!right &&
+    left.autoEnabled === right.autoEnabled &&
+    left.intervalHours === right.intervalHours &&
+    left.attachments.enabled === right.attachments.enabled &&
+    left.attachments.maxAgeDays === right.attachments.maxAgeDays &&
+    left.attachments.maxBytes === right.attachments.maxBytes &&
+    left.exports.enabled === right.exports.enabled &&
+    left.exports.maxAgeDays === right.exports.maxAgeDays &&
+    left.exports.maxBytes === right.exports.maxBytes;
+}
+
+function retentionMiB(bytes: number) {
+  return bytes ? Number((bytes / 1048576).toFixed(6)) : 0;
+}
+
+function retentionBytes(value: string) {
+  const mib = Number(value);
+  return Number.isFinite(mib) && mib > 0 ? Math.round(Math.min(1048576, mib) * 1048576) : 0;
+}
+
+function retentionInteger(value: string, max: number) {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) && numeric > 0 ? Math.min(max, Math.trunc(numeric)) : 0;
+}
+
+function retentionReason(reason: "age" | "size") {
+  return reason === "age" ? "超过保留天数" : "超出目录上限";
+}
+
+function retentionRunStatus(status: "cleaned" | "empty" | "blocked" | "failed") {
+  return { cleaned: "已清理", empty: "无需清理", blocked: "已阻止", failed: "失败" }[status];
+}
 
 export function DatabaseStorage() {
   const { openStoragePanel } = useWorkbench();
@@ -21,13 +79,26 @@ export function DatabaseStorage() {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [pendingDelete, setPendingDelete] = useState<StorageFileEntry[] | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [retention, setRetention] = useState<StorageRetentionState>();
+  const [draft, setDraft] = useState<StorageRetentionPolicyInput>();
+  const [savedDraft, setSavedDraft] = useState<StorageRetentionPolicyInput>();
+  const [retentionBusy, setRetentionBusy] = useState(false);
+  const [retentionConfirm, setRetentionConfirm] = useState(false);
 
   const refresh = async (signal?: AbortSignal, quiet = false) => {
     if (!quiet) setLoading(true);
     try {
-      const value = await apiClient.storageOverview(signal);
+      const [value, retentionValue] = await Promise.all([
+        apiClient.storageOverview(signal),
+        apiClient.storageRetention(signal),
+      ]);
       if (!signal?.aborted) {
         setStats(value);
+        setRetention(retentionValue);
+        const nextDraft = retentionDraft(retentionValue.policy);
+        setDraft(nextDraft);
+        setSavedDraft(nextDraft);
+        setRetentionConfirm(false);
         const available = new Set([
           ...value.attachments.items.map(storageEntryKey),
           ...value.exports.items.map(storageEntryKey),
@@ -37,7 +108,7 @@ export function DatabaseStorage() {
         setMessage("");
       }
     } catch {
-      if (!signal?.aborted) setMessage("暂时无法读取本地存储用量");
+      if (!signal?.aborted) setMessage("暂时无法读取本地存储用量或保留策略");
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
@@ -50,6 +121,7 @@ export function DatabaseStorage() {
   }, []);
 
   const compact = async () => {
+    if (busy || deleting || retentionBusy) return;
     setBusy(true);
     setMessage("正在整理，请稍候。");
     try {
@@ -76,7 +148,7 @@ export function DatabaseStorage() {
   };
 
   const deleteFiles = async () => {
-    if (!pendingDelete?.length || busy || deleting) return;
+    if (!pendingDelete?.length || busy || deleting || retentionBusy) return;
     setDeleting(true);
     setMessage("正在删除 " + pendingDelete.length + " 个文件…");
     try {
@@ -89,6 +161,13 @@ export function DatabaseStorage() {
         })),
       });
       setStats(result.overview);
+      const retentionValue = await apiClient.storageRetention().catch(() => null);
+      if (retentionValue) {
+        setRetention(retentionValue);
+        const nextDraft = retentionDraft(retentionValue.policy);
+        setDraft(nextDraft);
+        setSavedDraft(nextDraft);
+      }
       const removed = new Set(pendingDelete.map(storageEntryKey));
       setSelected(current => new Set([...current].filter(key => !removed.has(key))));
       const metadataCount = result.removedFiles - result.removedEntries;
@@ -105,6 +184,90 @@ export function DatabaseStorage() {
     }
   };
 
+  const previewRetention = async () => {
+    if (!draft || retentionBusy || busy || deleting) return;
+    setRetentionBusy(true);
+    setRetentionConfirm(false);
+    setMessage("正在估算文件保留策略的影响，尚未删除文件。");
+    try {
+      const result = await apiClient.manageStorageRetention({ action: "preview", policy: draft });
+      if ("run" in result) throw new Error("估算结果无效");
+      setRetention(result);
+      const eligible = result.areas.attachments.eligibleFiles + result.areas.exports.eligibleFiles;
+      const eligibleBytes = result.areas.attachments.eligibleBytes + result.areas.exports.eligibleBytes;
+      setMessage(eligible
+        ? "估算完成，预计清理 " + eligible + " 项并释放 " + size(eligibleBytes) + "。尚未删除文件。"
+        : "估算完成，当前没有符合规则且未被引用的文件。");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "无法估算文件保留策略");
+    } finally {
+      setRetentionBusy(false);
+    }
+  };
+
+  const saveRetention = async () => {
+    if (!draft || retentionBusy || busy || deleting) return;
+    setRetentionBusy(true);
+    setRetentionConfirm(false);
+    setMessage("正在保存文件保留策略，尚未删除文件。");
+    try {
+      const result = await apiClient.manageStorageRetention({ action: "save", policy: draft });
+      if ("run" in result) throw new Error("保存结果无效");
+      setRetention(result);
+      const nextDraft = retentionDraft(result.policy);
+      setDraft(nextDraft);
+      setSavedDraft(nextDraft);
+      setMessage("保留策略已保存。本次只更新规则，未删除任何文件。");
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "无法保存文件保留策略");
+    } finally {
+      setRetentionBusy(false);
+    }
+  };
+
+  const runRetention = async () => {
+    if (!retention || !retentionConfirm || retentionBusy || busy || deleting) return;
+    setRetentionBusy(true);
+    setRetentionConfirm(false);
+    setMessage("正在按保留策略清理未被引用的文件…");
+    try {
+      const result = await apiClient.manageStorageRetention({
+        action: "run",
+        trigger: "manual",
+        plan: retention.plan,
+      });
+      if (!("run" in result)) throw new Error("清理结果无效");
+      setRetention(result.state);
+      setStats(result.overview);
+      const nextDraft = retentionDraft(result.state.policy);
+      setDraft(nextDraft);
+      setSavedDraft(nextDraft);
+      setMessage(result.run.status === "cleaned"
+        ? "已清理 " + result.run.removedEntries + " 项，释放 " + size(result.run.removedBytes) + "。"
+        : result.run.message);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "无法执行文件保留策略");
+      const latest = await apiClient.storageRetention().catch(() => null);
+      if (latest) {
+        setRetention(latest);
+        const nextDraft = retentionDraft(latest.policy);
+        setDraft(nextDraft);
+        setSavedDraft(nextDraft);
+      }
+    } finally {
+      setRetentionBusy(false);
+    }
+  };
+
+  const updateRetentionRule = (area: StorageRetentionArea,
+    patch: Partial<StorageRetentionPolicyInput[StorageRetentionArea]>) => {
+    setDraft(current => current ? {
+      ...current,
+      [area]: { ...current[area], ...patch },
+    } : current);
+    setRetentionConfirm(false);
+  };
+
   const toggleSelected = (item: StorageFileEntry) => {
     const key = storageEntryKey(item);
     setSelected(current => {
@@ -117,6 +280,25 @@ export function DatabaseStorage() {
 
   const pendingBytes = pendingDelete?.reduce((sum, item) => sum + item.bytes, 0) ?? 0;
   const pendingReferenced = pendingDelete?.filter(item => item.referenced).length ?? 0;
+  const retentionDirty = !!draft && !sameRetentionPolicy(draft, savedDraft);
+  const retentionAreas = retention
+    ? [
+      retention.areas.attachments,
+      retention.areas.exports,
+    ] : [];
+  const retentionEligibleFiles = retentionAreas.reduce((sum, area) => sum + area.eligibleFiles, 0);
+  const retentionEligibleBytes = retentionAreas.reduce((sum, area) => sum + area.eligibleBytes, 0);
+  const retentionProtectedBytes = retentionAreas.reduce((sum, area) => sum + area.protectedBytes, 0);
+  const retentionProtectedFiles = retentionAreas.reduce((sum, area) => sum + area.protectedFiles, 0);
+  const retentionCurrentBytes = retentionAreas.reduce((sum, area) => sum + area.bytes, 0);
+  const retentionRemainingBytes = retentionAreas.reduce((sum, area) => sum + area.remainingBytes, 0);
+  const retentionCandidates = retentionAreas.flatMap(area => area.preview).slice(0, 10);
+  const retentionPreviewLimited = retentionAreas.some(area => area.previewLimited) ||
+    retentionAreas.reduce((sum, area) => sum + area.preview.length, 0) > 10;
+  const retentionBlocked = !!retention && (retention.incomplete || retention.truncated);
+  const canRunRetention = !!retention && !retentionDirty && !retentionBlocked &&
+    retentionEligibleFiles > 0 && !retentionBusy && !busy && !deleting;
+  const storageActionBusy = busy || deleting || retentionBusy;
 
   const rows = stats ? [
     { key: "database", label: "本地数据库", bytes: stats.database.diskBytes,
@@ -146,9 +328,9 @@ export function DatabaseStorage() {
       <div className="ext-top">
         <strong>本地存储{stats && " · " + size(stats.totalBytes)}</strong>
         <div className="storage-overview-actions">
-          <button type="button" className="btn btn-subtle" disabled={loading || busy} aria-label="刷新存储统计"
+          <button type="button" className="btn btn-subtle" disabled={loading || storageActionBusy} aria-label="刷新存储统计"
             onClick={() => void refresh()}><RefreshCw size={13} /></button>
-          <button type="button" className="btn btn-subtle" disabled={!stats || busy} onClick={() => void compact()}>
+          <button type="button" className="btn btn-subtle" disabled={!stats || storageActionBusy} onClick={() => void compact()}>
             {busy ? "整理中…" : "整理数据库"}
           </button>
         </div>
@@ -173,7 +355,7 @@ export function DatabaseStorage() {
             </>;
             return <div key={row.key} className="storage-overview-row-wrap">
               {area ? <button type="button" className="storage-overview-row storage-overview-row-button"
-                aria-expanded={expanded} aria-controls={"storage-area-" + area} disabled={busy}
+                aria-expanded={expanded} aria-controls={"storage-area-" + area} disabled={storageActionBusy}
                 onClick={() => {
                   setPendingDelete(null);
                   setSelected(new Set());
@@ -186,7 +368,7 @@ export function DatabaseStorage() {
                 {items.length ? <>
                   <div className="storage-overview-batchbar">
                     <label>
-                      <input type="checkbox" checked={allAreaSelected} disabled={busy || deleting}
+                      <input type="checkbox" checked={allAreaSelected} disabled={storageActionBusy}
                         onChange={() => setSelected(current => {
                           const next = new Set(current);
                           for (const item of items) {
@@ -200,13 +382,13 @@ export function DatabaseStorage() {
                     </label>
                     <span>已选 {areaSelected.length} 项{areaSelected.length ? " · " + size(areaSelected.reduce(
                       (sum, item) => sum + item.bytes, 0)) : ""}</span>
-                    <button type="button" className="danger" disabled={!areaSelected.length || busy || deleting}
+                    <button type="button" className="danger" disabled={!areaSelected.length || storageActionBusy}
                       onClick={() => setPendingDelete(areaSelected)}><Trash2 size={12} />删除所选</button>
                   </div>
                   <ul>{items.map(item => <li key={item.path}>
                   <div className="storage-overview-file-row">
                     <input type="checkbox" aria-label={"选择 " + item.name}
-                      checked={selected.has(storageEntryKey(item))} disabled={busy || deleting}
+                      checked={selected.has(storageEntryKey(item))} disabled={storageActionBusy}
                       onChange={() => toggleSelected(item)} />
                     <span className="storage-overview-file-copy">
                       <strong title={item.name}>{item.name}</strong>
@@ -219,7 +401,7 @@ export function DatabaseStorage() {
                       <button type="button" aria-label={"定位 " + item.path} title="打开文件所在位置"
                         onClick={() => void reveal(area, item.path)}><FolderOpen size={13} /></button>
                       <button type="button" className="storage-delete-trigger" aria-label={"删除 " + item.path}
-                        title="删除文件" disabled={busy || deleting || loading}
+                        title="删除文件" disabled={storageActionBusy || loading}
                         onClick={() => setPendingDelete([item])}><Trash2 size={13} /></button>
                     </span>
                   </div>
@@ -266,6 +448,199 @@ export function DatabaseStorage() {
             </div>;
           })}
         </div>
+        <section className="storage-retention" aria-labelledby="storage-retention-title">
+          <div className="storage-retention-head">
+            <div>
+              <strong id="storage-retention-title">文件保留策略</strong>
+              <small>按文件年龄或目录总大小清理未被引用的会话附件与个人空间导出。</small>
+            </div>
+            {retention && <div className="storage-retention-schedule-meta">
+              {retentionDirty
+                ? <span>策略有未保存修改</span>
+                : <>
+                  <span><Clock3 size={12} />{retention.policy.lastRunAt
+                    ? "上次执行 " + pointTime.format(new Date(retention.policy.lastRunAt)) : "尚未执行"}</span>
+                  <span>{retention.policy.autoEnabled && retention.policy.nextRunAt
+                    ? "下次计划 " + pointTime.format(new Date(retention.policy.nextRunAt)) : "自动清理未开启"}</span>
+                </>}
+            </div>}
+          </div>
+          {draft && retention && <>
+            <div className="storage-retention-rules">
+              {(["attachments", "exports"] as const).map(area => {
+                const rule = draft[area];
+                const label = retentionAreaLabels[area];
+                return <div key={area} className="storage-retention-rule" data-retention-area={area}>
+                  <label className="storage-retention-toggle">
+                    <input type="checkbox" checked={rule.enabled} disabled={storageActionBusy}
+                      onChange={event => updateRetentionRule(area, { enabled: event.target.checked })} />
+                    <span><i data-area={area} />{label}</span>
+                  </label>
+                  <label className="storage-retention-field">
+                    <span>保留天数</span>
+                    <span className="storage-retention-input">
+                      <input type="number" min={0} max={3650} step={1} aria-label={label + "最长保留天数"}
+                        disabled={!rule.enabled || storageActionBusy}
+                        value={rule.maxAgeDays}
+                        onChange={event => updateRetentionRule(area, {
+                          maxAgeDays: retentionInteger(event.target.value, 3650),
+                        })} />
+                      <b>天</b>
+                    </span>
+                  </label>
+                  <label className="storage-retention-field">
+                    <span>目录上限</span>
+                    <span className="storage-retention-input">
+                      <input type="number" min={0} max={1048576} step="any" aria-label={label + "目录上限 MiB"}
+                        disabled={!rule.enabled || storageActionBusy}
+                        value={retentionMiB(rule.maxBytes)}
+                        onChange={event => updateRetentionRule(area, {
+                          maxBytes: retentionBytes(event.target.value),
+                        })} />
+                      <b>MiB</b>
+                    </span>
+                  </label>
+                </div>;
+              })}
+            </div>
+            <div className="storage-retention-auto">
+              <label>
+                <input type="checkbox" checked={draft.autoEnabled} disabled={storageActionBusy}
+                  onChange={event => {
+                    setDraft(current => current
+                      ? { ...current, autoEnabled: event.target.checked } : current);
+                    setRetentionConfirm(false);
+                  }} />
+                <span>空闲时自动执行</span>
+              </label>
+              <label>
+                <span>执行间隔</span>
+                <select value={draft.intervalHours} disabled={!draft.autoEnabled || storageActionBusy}
+                  onChange={event => {
+                    setDraft(current => current
+                      ? { ...current, intervalHours: Number(event.target.value) } : current);
+                    setRetentionConfirm(false);
+                  }}>
+                  {!retentionIntervals.some(option => option.hours === draft.intervalHours) &&
+                    <option value={draft.intervalHours}>每 {draft.intervalHours} 小时</option>}
+                  {retentionIntervals.map(option => <option key={option.hours} value={option.hours}>
+                    {option.label}
+                  </option>)}
+                </select>
+              </label>
+              <small>任务执行、文件写入、数据库整理或其他清理进行时会自动延后。保留天数或目录上限为 0 时忽略对应条件。</small>
+            </div>
+            <div className="storage-retention-actions">
+              <button type="button" disabled={retentionBusy || busy || deleting}
+                onClick={() => void previewRetention()}>
+                {retentionBusy ? "处理中…" : "估算影响"}
+              </button>
+              <button type="button" className="primary" disabled={retentionBusy || busy || deleting}
+                onClick={() => void saveRetention()}>保存策略</button>
+              <button type="button" className="danger" disabled={!canRunRetention}
+                title={retentionDirty ? "请先保存当前策略" : retentionBlocked
+                  ? "扫描不完整或候选文件过多，本次已阻止清理" : undefined}
+                onClick={() => setRetentionConfirm(true)}>
+                <Trash2 size={12} />按策略清理
+              </button>
+              {retentionDirty && <small>当前修改尚未保存，保存后可执行清理。</small>}
+            </div>
+            {!!retentionConfirm && <div className="storage-retention-confirm" role="alertdialog"
+              aria-label="确认按文件保留策略清理">
+              <p>确认清理 {retentionEligibleFiles} 项未被引用的文件并释放约 {size(retentionEligibleBytes)}？</p>
+              <small>仅删除当前方案列出的候选文件，被历史消息、版本记录或移动记录引用的文件不会被清理。附件关联元数据会一并移除，删除后无法恢复。</small>
+              <div>
+                <button type="button" disabled={retentionBusy}
+                  onClick={() => setRetentionConfirm(false)}><X size={12} />取消</button>
+                <button type="button" className="danger" disabled={retentionBusy}
+                  onClick={() => void runRetention()}><Trash2 size={12} />确认按策略清理</button>
+              </div>
+            </div>}
+            <div className="storage-retention-preview">
+              <div className="storage-retention-preview-head">
+                <strong>影响估算</strong>
+                <small>估算过程不会删除文件</small>
+              </div>
+              <div className="storage-retention-metrics">
+                <div>
+                  <span>当前空间</span>
+                  <strong>{size(retentionCurrentBytes)}</strong>
+                  <small>{retentionAreas.reduce((sum, area) => sum + area.files, 0)} 个文件</small>
+                </div>
+                <div>
+                  <span>历史引用保护</span>
+                  <strong>{size(retentionProtectedBytes)}</strong>
+                  <small>{retentionProtectedFiles} 个文件不会被清理</small>
+                </div>
+                <div className="accent">
+                  <span>预计释放</span>
+                  <strong>{size(retentionEligibleBytes)}</strong>
+                  <small>{retentionEligibleFiles} 个候选文件</small>
+                </div>
+                <div>
+                  <span>清理后剩余</span>
+                  <strong>{size(retentionRemainingBytes)}</strong>
+                  <small>{retentionAreas.some(area => area.overLimitBytes > 0)
+                    ? "受保护文件仍可能使目录超过上限" : "按当前规则估算"}</small>
+                </div>
+              </div>
+              <div className="storage-retention-area-states">
+                {retentionAreas.map(area => <div key={area.area} className="storage-retention-area-state">
+                  <div>
+                    <span><i data-area={area.area} />{retentionAreaLabels[area.area]}</span>
+                    <strong>{area.eligibleFiles
+                      ? "清理 " + area.eligibleFiles + " 项 · " + size(area.eligibleBytes)
+                      : (area.scanned ? "无需清理" : "尚未扫描")}</strong>
+                  </div>
+                  <small>当前 {size(area.bytes)} · 受保护 {size(area.protectedBytes)}
+                    {area.overLimitBytes > 0 ? " · 超出上限 " + size(area.overLimitBytes) : ""}</small>
+                </div>)}
+              </div>
+              {(retention.incomplete || retention.truncated) && <p className="storage-retention-blocked" role="alert">
+                {retention.incomplete
+                  ? "目录中存在链接、无法读取的项目或超过扫描预算，为避免误删，本次不会执行清理。"
+                  : "符合策略的候选文件超过 5000 项，为避免部分删除，本次不会执行清理。"}
+              </p>}
+              {retentionCandidates.length ? <div className="storage-retention-candidates">
+                <div className="storage-retention-preview-head">
+                  <strong>候选文件</strong>
+                  <small>按最旧文件优先，最多展示 10 项</small>
+                </div>
+                <ul>{retentionCandidates.map(file => <li key={storageEntryKey(file)}>
+                  <span className="storage-retention-area-tag" data-retention-area={file.area}>
+                    {file.area === "attachments" ? "附件" : "导出"}
+                  </span>
+                  <span className="storage-retention-candidate-copy">
+                    <strong title={file.name}>{file.name}</strong>
+                    <small title={file.path}>{file.sessionTitle} · {file.path}</small>
+                  </span>
+                  <span className="storage-retention-candidate-meta">
+                    <strong>{size(file.reclaimableBytes)}</strong>
+                    <small>{file.reasons.map(retentionReason).join(" · ")}</small>
+                  </span>
+                </li>)}</ul>
+                {retentionPreviewLimited && <small className="storage-retention-note">
+                  还有更多候选文件，执行时会按当前方案完整处理。
+                </small>}
+              </div> : <div className="storage-retention-empty">
+                <ShieldCheck size={15} />
+                <span>没有符合当前规则且未被历史记录引用的文件。</span>
+              </div>}
+            </div>
+            {!!retention.policy.history.length && <details className="storage-retention-history">
+              <summary>最近执行记录 <small>{retention.policy.history.length} 条</small></summary>
+              <ul>{retention.policy.history.slice(0, 12).map((run, index) => <li key={run.at + "-" + index}>
+                <span className={"storage-retention-status " + run.status}>{retentionRunStatus(run.status)}</span>
+                <span className="storage-retention-history-copy">
+                  <strong>{run.trigger === "schedule" ? "自动执行" : "手动执行"} · {run.message}</strong>
+                  <small>{pointTime.format(new Date(run.at))}
+                    {run.removedEntries > 0 ? " · 清理 " + run.removedEntries + " 项，释放 " + size(run.removedBytes) : ""}</small>
+                </span>
+              </li>)}</ul>
+            </details>}
+          </>}
+          {!retention && loading && <div role="status" className="storage-retention-loading">正在读取保留策略…</div>}
+        </section>
         {!!trend.length && <div className="storage-overview-trend">
           <div className="storage-overview-sessions-head">
             <strong>空间趋势</strong>

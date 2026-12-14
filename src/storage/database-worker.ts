@@ -6,7 +6,8 @@ import { indexLogs } from './log-search.ts';
 import { DatabaseConnection } from './database-connection.ts';
 import type { Store } from './db.ts';
 import {
-  databaseStats, compactDatabase, deleteStorageEntries, deleteStorageEntry, storageOverview,
+  databaseStats, compactDatabase, deleteStorageEntries, deleteStorageEntry, manageStorageRetention,
+  storageOverview,
 } from './maintenance.ts';
 import type { DatabaseJob } from './database-jobs.ts';
 
@@ -95,6 +96,7 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
     case 'storageOverview': return storageOverview(store, workerData, check);
     case 'storageDelete': return deleteStorageEntry(store, workerData, job, check);
     case 'storageDeleteBatch': return deleteStorageEntries(store, workerData, job, check);
+    case 'storageRetention': return manageStorageRetention(store, workerData, job.input, check);
     case 'storageReminder': {
       const { versionStorageReminder } = await import('./version-storage.ts');
       return versionStorageReminder(store, workerData, check);

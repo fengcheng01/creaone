@@ -34,6 +34,7 @@ import { Snapshots } from '../storage/snapshots.ts';
 import {
   recordVersionScheduleOutcome, versionSchedule, versionScheduleAttemptTiming,
 } from '../storage/version-storage.ts';
+import { recordStorageRetentionRun, storageRetentionPolicy } from '../storage/maintenance.ts';
 import { McpManager } from '../tools/mcp-manager.ts';
 import { exportExcelToWorkspace, exportWordToWorkspace } from '../tools/office-tools.ts';
 import { PluginLoader, syncTeamBundle } from '../tools/plugin-loader.ts';
@@ -186,7 +187,7 @@ export async function startRuntime({
   const jobs = new DatabaseJobs(home);
   let compacting = false;
   let mutations = 0;
-  let storageDeletePending = false;
+  let storageCleanupPending = false;
   const attachments = new AttachmentStore(home);
   const streams = new EventStreams();
   const snapshots = new Snapshots(store, home);
@@ -273,6 +274,7 @@ export async function startRuntime({
   const shutdown = new AbortController();
   let indexTimer: NodeJS.Timeout | undefined;
   let storageTimer: NodeJS.Timeout | undefined;
+  let retentionTimer: NodeJS.Timeout | undefined;
   // 单次调度只保留一个计时器或在途批次。前台工作结束后再领取下一批。
   function scheduleIndex(delay = 800) {
     if (indexTimer || shutdown.signal.aborted) return;
@@ -364,10 +366,18 @@ export async function startRuntime({
     },
   });
 
-  function storageCleanupBusy() {
-    return compacting || mutations > 0 || store.sessions().some(session =>
+  function storageCleanupExclusive() {
+    return compacting || storageCleanupPending || cleaningVersions.size > 0;
+  }
+
+  function storageWorkBusy() {
+    return store.sessions().some(session =>
       agent.isActive(session.id) || orchestrator.hasActiveTasks(session.id) ||
       pipeline.hasActiveRun(session.id) || queues.get(session.id).items.length > 0);
+  }
+
+  function storageCleanupBusy() {
+    return storageCleanupExclusive() || mutations > 0 || storageWorkBusy();
   }
 
   function scheduleVersionCleanup(delay?: number) {
@@ -424,6 +434,48 @@ export async function startRuntime({
         for (const session of sessions) cleaningVersions.delete(session.id);
       }
       scheduleVersionCleanup();
+    }, wait).unref();
+  }
+
+  function scheduleStorageRetention(delay?: number) {
+    clearTimeout(retentionTimer);
+    retentionTimer = undefined;
+    if (shutdown.signal.aborted) return;
+    const policy = storageRetentionPolicy(store);
+    if (!policy.autoEnabled || !(policy.attachments.enabled || policy.exports.enabled) || !policy.nextRunAt) return;
+    const due = Date.parse(policy.nextRunAt);
+    if (!Number.isFinite(due)) {
+      recordStorageRetentionRun(store, 'schedule', 'failed', { message: '自动清理计划时间无效' });
+      return scheduleStorageRetention();
+    }
+    const wait = delay ?? Math.max(1000, Math.min(2_147_000_000, due - Date.now()));
+    retentionTimer = setTimeout(async () => {
+      retentionTimer = undefined;
+      const current = storageRetentionPolicy(store);
+      if (shutdown.signal.aborted || !current.autoEnabled ||
+          !(current.attachments.enabled || current.exports.enabled)) return scheduleStorageRetention();
+      if (!current.nextRunAt || Date.now() < Date.parse(current.nextRunAt)) return scheduleStorageRetention();
+      if (storageCleanupBusy()) return scheduleStorageRetention(60_000);
+      storageCleanupPending = true;
+      const startedAfter = Date.now();
+      try {
+        await jobs.run({
+          type: 'storageRetention',
+          input: { action: 'run', trigger: 'schedule' },
+        }, shutdown.signal);
+      } catch {
+        if (!shutdown.signal.aborted) {
+          const currentPolicy = storageRetentionPolicy(store);
+          const recorded = currentPolicy.lastResult?.trigger === 'schedule' &&
+            currentPolicy.lastRunAt && Date.parse(currentPolicy.lastRunAt) >= startedAfter;
+          if (!recorded) {
+            recordStorageRetentionRun(store, 'schedule', 'failed', { message: '文件保留策略执行未完成' });
+          }
+        }
+      } finally {
+        storageCleanupPending = false;
+      }
+      scheduleStorageRetention();
     }, wait).unref();
   }
   const token = randomBytes(32).toString('base64url');
@@ -537,35 +589,52 @@ export async function startRuntime({
       return send(res, await jobs.run({ type: 'stats' }));
     }
     if (resource === 'app' && id === 'storage' && count === 3 && action === 'overview' && method === 'GET') {
-      if (storageDeletePending) throw new ApiError(40901, '正在删除存储文件，请稍后刷新');
+      if (storageCleanupPending || cleaningVersions.size) throw new ApiError(40901, '正在清理存储文件，请稍后刷新');
       return send(res, await jobs.run({ type: 'storageOverview' }));
+    }
+    if (resource === 'app' && id === 'storage' && count === 3 && action === 'retention' && method === 'GET') {
+      if (storageCleanupExclusive()) throw new ApiError(40901, '正在整理存储空间，请稍后刷新');
+      return send(res, await jobs.run({ type: 'storageRetention', input: { action: 'preview' } }));
+    }
+    if (resource === 'app' && id === 'storage' && count === 3 && action === 'retention' && method === 'POST') {
+      const input = await readBody(req, schemas.storageRetention);
+      if (input.action === 'preview') {
+        if (storageCleanupExclusive()) throw new ApiError(40901, '正在整理存储空间，请稍后重试');
+        return send(res, await jobs.run({ type: 'storageRetention', input }));
+      }
+      if (mutations > 1 || storageCleanupExclusive() || storageWorkBusy()) {
+        throw new ApiError(40901, '请等待当前任务或写入结束后再调整文件保留策略');
+      }
+      storageCleanupPending = true;
+      try {
+        return send(res, await jobs.run({ type: 'storageRetention', input }));
+      } finally {
+        storageCleanupPending = false;
+        scheduleStorageRetention();
+      }
     }
     if (resource === 'app' && id === 'storage' && count === 3 && action === 'delete' && method === 'POST') {
       const input = await readBody(req, schemas.storageDelete);
-      if (compacting || storageDeletePending || mutations > 1 || store.sessions().some(session =>
-        agent.isActive(session.id) || orchestrator.hasActiveTasks(session.id) ||
-        pipeline.hasActiveRun(session.id) || queues.get(session.id).items.length > 0)) {
+      if (mutations > 1 || storageCleanupExclusive() || storageWorkBusy()) {
         throw new ApiError(40901, '请等待当前任务或写入结束后再删除存储文件');
       }
-      storageDeletePending = true;
+      storageCleanupPending = true;
       try {
         return send(res, await jobs.run({ type: 'storageDelete', ...input }));
       } finally {
-        storageDeletePending = false;
+        storageCleanupPending = false;
       }
     }
     if (resource === 'app' && id === 'storage' && count === 3 && action === 'delete-batch' && method === 'POST') {
       const input = await readBody(req, schemas.storageDeleteBatch);
-      if (compacting || storageDeletePending || mutations > 1 || store.sessions().some(session =>
-        agent.isActive(session.id) || orchestrator.hasActiveTasks(session.id) ||
-        pipeline.hasActiveRun(session.id) || queues.get(session.id).items.length > 0)) {
+      if (mutations > 1 || storageCleanupExclusive() || storageWorkBusy()) {
         throw new ApiError(40901, '请等待当前任务或写入结束后再删除存储文件');
       }
-      storageDeletePending = true;
+      storageCleanupPending = true;
       try {
         return send(res, await jobs.run({ type: 'storageDeleteBatch', ...input }));
       } finally {
-        storageDeletePending = false;
+        storageCleanupPending = false;
       }
     }
     if (resource === 'app' && id === 'storage' && count === 3 && action === 'reminder' && method === 'GET') {
@@ -1260,6 +1329,7 @@ export async function startRuntime({
     await listenLoopback(server, port);
     scheduleIndex();
     scheduleVersionCleanup();
+    scheduleStorageRetention();
   } catch (error) {
     island.close();
     await pipeline.close();
@@ -1380,6 +1450,7 @@ export async function startRuntime({
         shutdown.abort();
         clearTimeout(indexTimer);
         clearTimeout(storageTimer);
+        clearTimeout(retentionTimer);
         sourceWarmup?.abort();
         streams.close();
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

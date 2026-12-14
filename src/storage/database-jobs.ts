@@ -23,6 +23,7 @@ export type DatabaseJob =
       area: 'attachments' | 'exports'; path: string;
       expectedBytes: number; expectedModifiedAt: string;
     }> }
+  | { type: 'storageRetention'; input: Input<'storageRetention'> }
   | { type: 'storageReminderRecord'; signature: string; channel: 'in-app' | 'system' };
 
 type Reply = { deferred?: boolean; preview?: ArtifactPreview; result?: unknown; error?: Pick<ApiError, 'code' | 'message'> };
