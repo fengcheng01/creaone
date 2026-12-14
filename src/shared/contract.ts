@@ -632,7 +632,7 @@ export const schemas = {
       quotaOnly: z.boolean(),
       notify: z.boolean(),
     }).optional(),
-    runTrigger: z.enum(['manual', 'schedule']).optional(),
+    runTrigger: z.enum(['manual', 'schedule', 'retry']).optional(),
     scheduledFor: z.string().max(64).optional(),
     action: z.enum(['preview', 'save', 'clean', 'schedule', 'run']).default('preview'),
     plan: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
@@ -646,6 +646,14 @@ export const schemas = {
     path: z.string().min(1).max(4096),
     expectedBytes: z.number().int().min(0).max(1024 ** 4),
     expectedModifiedAt: z.string().max(64),
+  }),
+  storageDeleteBatch: z.strictObject({
+    items: z.array(z.strictObject({
+      area: z.enum(['attachments', 'exports']),
+      path: z.string().min(1).max(4096),
+      expectedBytes: z.number().int().min(0).max(1024 ** 4),
+      expectedModifiedAt: z.string().max(64),
+    })).min(1).max(100),
   }),
   versionMove: z.strictObject({
     path: z.string().min(1).max(4096),
@@ -1301,7 +1309,7 @@ export interface VersionStorageSchedule {
 
 export interface VersionScheduleRun {
   at: string;
-  trigger: 'manual' | 'schedule';
+  trigger: 'manual' | 'schedule' | 'retry';
   status: 'cleaned' | 'empty' | 'within-quota' | 'failed';
   removed: number;
   released: number;
@@ -1317,7 +1325,7 @@ export interface VersionScheduleHistoryEntry {
   id: string;
   scheduledFor: string | null;
   startedAt: string;
-  trigger: 'manual' | 'schedule';
+  trigger: 'manual' | 'schedule' | 'retry';
   status: VersionScheduleRun['status'];
   removed: number;
   released: number;
@@ -1341,7 +1349,7 @@ export interface VersionReminderHistoryEntry {
 
 export interface VersionStorageReminder {
   needed: boolean;
-  kind: 'quota' | 'eligible' | null;
+  kind: 'quota' | 'eligible' | 'schedule-failed' | null;
   message: string;
   signature: string;
 }
@@ -1414,6 +1422,10 @@ export interface StorageDeletion {
   overview: StorageOverview;
   removedBytes: number;
   removedFiles: number;
+}
+
+export interface StorageBatchDeletion extends StorageDeletion {
+  removedEntries: number;
 }
 
 export interface VersionStorageSelection {

@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   ALL_DIFF_KINDS, applyImportedWorkbookFilters, cellChangeKind, decodeWorkbookFilterBundle, encodeWorkbookFilterBundle,
-  formatWorkbookFilterName, mergeImportedWorkbookFilters, normalizeWorkbookKinds,
-  parseWorkbookFilterPresets, readWorkbookFilterPresets, saveWorkbookFilterPreset,
+  formatWorkbookFilterName, mergeImportedWorkbookFilters, moveWorkbookFilterPreset, normalizeWorkbookKinds,
+  parseWorkbookFilterPresets, previewWorkbookFilterImport, readWorkbookFilterPresets,
+  renameWorkbookFilterPreset, saveWorkbookFilterPreset,
   workbookFiltersActive, writeWorkbookFilterPresets,
 } from "../src/utils/workbookFilters.ts";
 
@@ -166,4 +167,75 @@ test("导入筛选预设可明确覆盖当前工作簿并清理包内重复条�
   assert.deepEqual(cleared.presets, []);
   assert.equal(cleared.imported.length, 0);
   assert.equal(cleared.replacedCount, 1);
+});
+
+test("筛选预设可重命名、自动处理重名并按原顺序持久化", () => {
+  const first = {
+    id: "first", name: "原名称", range: "current", field: "all", query: "甲", kinds: ["changed"],
+  };
+  const second = {
+    id: "second", name: "已有名称", range: "all", field: "after", query: "乙", kinds: ["added"],
+  };
+  const presets = [first, second];
+  const renamed = renameWorkbookFilterPreset(presets, "first", "  新名称  ");
+  assert.equal(renamed.preset.name, "新名称");
+  assert.deepEqual(renamed.presets.map(item => item.id), ["first", "second"]);
+  assert.equal(presets[0].name, "原名称");
+  const deduplicated = renameWorkbookFilterPreset(presets, "first", "已有名称");
+  assert.equal(deduplicated.preset.name, "已有名称（2）");
+  assert.equal(renameWorkbookFilterPreset(presets, "first", "x".repeat(80)).preset.name.length, 80);
+  assert.throws(() => renameWorkbookFilterPreset(presets, "first", "   "), /不能为空/);
+  assert.throws(() => renameWorkbookFilterPreset(presets, "first", "x".repeat(81)), /80/);
+  assert.throws(() => renameWorkbookFilterPreset(presets, "missing", "名称"), /未找到/);
+  const storage = memoryStorage();
+  writeWorkbookFilterPresets(storage, "排序.xlsx", deduplicated.presets);
+  assert.deepEqual(readWorkbookFilterPresets(storage, "排序.xlsx").map(item => item.id), ["first", "second"]);
+  assert.equal(readWorkbookFilterPresets(storage, "排序.xlsx")[0].name, "已有名称（2）");
+});
+
+test("筛选预设上移下移保持边界、不修改输入并持久化顺序", () => {
+  const presets = ["a", "b", "c"].map(id => ({
+    id, name: id, range: "current", field: "all", query: id, kinds: ["changed"],
+  }));
+  const movedUp = moveWorkbookFilterPreset(presets, "b", "up");
+  assert.deepEqual(movedUp.map(item => item.id), ["b", "a", "c"]);
+  assert.deepEqual(presets.map(item => item.id), ["a", "b", "c"]);
+  const movedDown = moveWorkbookFilterPreset(presets, "b", "down");
+  assert.deepEqual(movedDown.map(item => item.id), ["a", "c", "b"]);
+  assert.equal(moveWorkbookFilterPreset(presets, "a", "up"), presets);
+  assert.equal(moveWorkbookFilterPreset(presets, "c", "down"), presets);
+  assert.equal(moveWorkbookFilterPreset(presets, "missing", "up"), presets);
+  const storage = memoryStorage();
+  writeWorkbookFilterPresets(storage, "移动.xlsx", movedDown);
+  assert.deepEqual(readWorkbookFilterPresets(storage, "移动.xlsx").map(item => item.id), ["a", "c", "b"]);
+});
+
+test("筛选预设导入预览准确区分新增、重复、容量略过与覆盖移除", () => {
+  const existing = Array.from({ length: 7 }, (_, index) => ({
+    id: "old-" + index, name: "已有" + index, range: "current", field: "all",
+    query: "旧" + index, kinds: ["changed"],
+  }));
+  const incoming = [
+    { name: "重复", range: "current", field: "all", query: "旧0", kinds: ["changed"] },
+    { name: "新增", range: "all", field: "after", query: " 金额 ", kinds: ["added", "added"] },
+    { name: "超出", range: "current", field: "all", query: "多余", kinds: ["removed"] },
+  ];
+  const mergedPreview = previewWorkbookFilterImport(existing, incoming, "merge");
+  assert.deepEqual(mergedPreview.additions.map(item => [item.name, item.query, item.kinds]), [["新增", "金额", ["added"]]]);
+  assert.deepEqual(mergedPreview.duplicates.map(item => item.name), ["重复"]);
+  assert.deepEqual(mergedPreview.skipped.map(item => item.name), ["超出"]);
+  assert.deepEqual(mergedPreview.removed, []);
+  const merged = applyImportedWorkbookFilters(existing, incoming, "merge", 5000);
+  assert.equal(merged.imported.length, mergedPreview.additions.length);
+  assert.equal(merged.duplicateCount, mergedPreview.duplicates.length);
+  assert.equal(merged.skippedCount, mergedPreview.skipped.length);
+
+  const replaceExisting = existing.slice(0, 2);
+  const replacePreview = previewWorkbookFilterImport(replaceExisting, incoming, "replace");
+  assert.deepEqual(replacePreview.additions.map(item => item.name), ["重复", "新增", "超出"]);
+  assert.deepEqual(replacePreview.removed.map(item => item.id), ["old-0", "old-1"]);
+  assert.equal(replacePreview.duplicates.length, 0);
+  const replaced = applyImportedWorkbookFilters(replaceExisting, incoming, "replace", 6000);
+  assert.equal(replaced.replacedCount, 2);
+  assert.equal(replaced.presets.length, 3);
 });

@@ -9,7 +9,9 @@ import { startRuntime } from '../src/runtime/server.ts';
 import { artifactPage, cacheBudget } from '../src/storage/artifact-blocks.ts';
 import { DatabaseJobs } from '../src/storage/database-jobs.ts';
 import { Store } from '../src/storage/db.ts';
-import { databaseStats, deleteStorageEntry, storageOverview } from '../src/storage/maintenance.ts';
+import {
+  databaseStats, deleteStorageEntries, deleteStorageEntry, storageOverview,
+} from '../src/storage/maintenance.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { versionStorage } from '../src/storage/version-storage.ts';
 
@@ -410,6 +412,72 @@ test('存储管理识别附件名称与引用、同步删除元数据并记录�
   }), { code: 40301 });
 });
 
+test('批量删除先完整预校验，阻止部分删除并去重统计附件元数据', t => {
+  const { home, store, id } = fixture(t);
+  const attachmentFolder = join(home, 'attachments', id);
+  const exportFolder = join(home, 'exports', id);
+  mkdirSync(attachmentFolder, { recursive: true });
+  mkdirSync(exportFolder, { recursive: true });
+  const attachmentId = 'b'.repeat(24);
+  const attachment = join(attachmentFolder, attachmentId);
+  const metaText = JSON.stringify({ id: attachmentId, name: '批量附件.txt', size: 20 });
+  const meta = attachment + '.json';
+  const sibling = join(attachmentFolder, 'c'.repeat(24));
+  const report = join(exportFolder, '批量导出.csv');
+  writeFileSync(attachment, Buffer.alloc(20, 1));
+  writeFileSync(meta, metaText);
+  writeFileSync(sibling, Buffer.alloc(30, 2));
+  writeFileSync(report, Buffer.alloc(40, 3));
+  const overview = storageOverview(store, home);
+  const attachmentItem = overview.attachments.items.find(item => item.path.endsWith(attachmentId));
+  const exportItem = overview.exports.items[0];
+  assert.ok(attachmentItem);
+  assert.ok(exportItem);
+  assert.throws(() => deleteStorageEntries(store, home, {
+    items: [
+      { area: 'attachments', path: attachmentItem.path,
+        expectedBytes: attachmentItem.bytes, expectedModifiedAt: attachmentItem.modifiedAt },
+      { area: 'exports', path: '../creaone.sqlite',
+        expectedBytes: 0, expectedModifiedAt: new Date().toISOString() },
+    ],
+  }), { code: 40301 });
+  assert.equal(existsSync(attachment), true);
+  assert.equal(existsSync(meta), true);
+  writeFileSync(report, Buffer.alloc(41, 4));
+  assert.throws(() => deleteStorageEntries(store, home, {
+    items: [
+      { area: 'attachments', path: attachmentItem.path,
+        expectedBytes: attachmentItem.bytes, expectedModifiedAt: attachmentItem.modifiedAt },
+      { area: 'exports', path: exportItem.path,
+        expectedBytes: exportItem.bytes, expectedModifiedAt: exportItem.modifiedAt },
+    ],
+  }), { code: 40901 });
+  assert.equal(existsSync(attachment), true);
+  assert.equal(existsSync(meta), true);
+  assert.equal(existsSync(report), true);
+  const refreshed = storageOverview(store, home);
+  const latestAttachment = refreshed.attachments.items.find(item => item.path.endsWith(attachmentId));
+  const latestExport = refreshed.exports.items[0];
+  const removed = deleteStorageEntries(store, home, {
+    items: [
+      { area: 'attachments', path: latestAttachment.path,
+        expectedBytes: latestAttachment.bytes, expectedModifiedAt: latestAttachment.modifiedAt },
+      { area: 'exports', path: latestExport.path,
+        expectedBytes: latestExport.bytes, expectedModifiedAt: latestExport.modifiedAt },
+    ],
+  });
+  assert.equal(removed.removedEntries, 2);
+  assert.equal(removed.removedFiles, 3);
+  assert.equal(removed.removedBytes, latestAttachment.bytes + Buffer.byteLength(metaText) + latestExport.bytes);
+  assert.equal(existsSync(attachment), false);
+  assert.equal(existsSync(meta), false);
+  assert.equal(existsSync(report), false);
+  assert.equal(existsSync(sibling), true);
+  assert.equal(removed.overview.exports.files, 0);
+  assert.equal(removed.overview.attachments.files, 1);
+  assert.equal(removed.overview.attachments.bytes, 30);
+});
+
 test('运行时存储删除接口校验文件快照并返回更新后的用量', async t => {
   const { home, store, id } = fixture(t);
   const exports = join(home, 'exports', id);
@@ -438,6 +506,45 @@ test('运行时存储删除接口校验文件快照并返回更新后的用量',
     assert.equal(result.data.removedBytes, item.bytes);
     assert.equal(result.data.overview.exports.bytes, 0);
     assert.equal(existsSync(report), false);
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('运行时批量存储删除接口在任一快照过期时保持全部文件不变', async t => {
+  const { home, store, id } = fixture(t);
+  const exports = join(home, 'exports', id);
+  mkdirSync(exports, { recursive: true });
+  const first = join(exports, '甲.txt');
+  const second = join(exports, '乙.txt');
+  writeFileSync(first, 'first');
+  writeFileSync(second, 'second');
+  store.close();
+  const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  const headers = { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' };
+  try {
+    const overview = await (await fetch(runtime.config.baseUrl + '/app/storage/overview', { headers })).json();
+    const items = overview.data.exports.items.map(item => ({
+      area: 'exports', path: item.path, expectedBytes: item.bytes, expectedModifiedAt: item.modifiedAt,
+    }));
+    assert.equal(items.length, 2);
+    const stale = await fetch(runtime.config.baseUrl + '/app/storage/delete-batch', {
+      method: 'POST', headers,
+      body: JSON.stringify({ items: [{ ...items[0], expectedBytes: items[0].expectedBytes + 1 }, items[1]] }),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(existsSync(first), true);
+    assert.equal(existsSync(second), true);
+    const removed = await fetch(runtime.config.baseUrl + '/app/storage/delete-batch', {
+      method: 'POST', headers, body: JSON.stringify({ items }),
+    });
+    const result = await removed.json();
+    assert.equal(removed.status, 200, JSON.stringify(result));
+    assert.equal(result.data.removedEntries, 2);
+    assert.equal(result.data.removedFiles, 2);
+    assert.equal(result.data.overview.exports.bytes, 0);
+    assert.equal(existsSync(first), false);
+    assert.equal(existsSync(second), false);
   } finally {
     await runtime.close();
   }

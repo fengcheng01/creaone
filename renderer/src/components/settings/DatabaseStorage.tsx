@@ -9,6 +9,8 @@ function size(bytes: number) {
   return bytes < 1048576 ? (bytes / 1024).toFixed(1) + " KiB" : (bytes / 1048576).toFixed(1) + " MiB";
 }
 
+const storageEntryKey = (item: Pick<StorageFileEntry, "area" | "path">) => item.area + "\u0000" + item.path;
+
 export function DatabaseStorage() {
   const { openStoragePanel } = useWorkbench();
   const [stats, setStats] = useState<StorageOverview>();
@@ -16,7 +18,8 @@ export function DatabaseStorage() {
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [openArea, setOpenArea] = useState<"attachments" | "exports" | null>(null);
-  const [pendingDelete, setPendingDelete] = useState<StorageFileEntry | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [pendingDelete, setPendingDelete] = useState<StorageFileEntry[] | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   const refresh = async (signal?: AbortSignal, quiet = false) => {
@@ -25,6 +28,11 @@ export function DatabaseStorage() {
       const value = await apiClient.storageOverview(signal);
       if (!signal?.aborted) {
         setStats(value);
+        const available = new Set([
+          ...value.attachments.items.map(storageEntryKey),
+          ...value.exports.items.map(storageEntryKey),
+        ]);
+        setSelected(current => new Set([...current].filter(key => available.has(key))));
         setPendingDelete(null);
         setMessage("");
       }
@@ -67,27 +75,48 @@ export function DatabaseStorage() {
     if (!result.ok) setMessage(result.message ?? "无法打开文件所在位置");
   };
 
-  const deleteFile = async () => {
-    if (!pendingDelete || busy || deleting) return;
+  const deleteFiles = async () => {
+    if (!pendingDelete?.length || busy || deleting) return;
     setDeleting(true);
-    setMessage("正在删除文件…");
+    setMessage("正在删除 " + pendingDelete.length + " 个文件…");
     try {
-      const result = await apiClient.deleteStorageFile({
-        area: pendingDelete.area,
-        path: pendingDelete.path,
-        expectedBytes: pendingDelete.bytes,
-        expectedModifiedAt: pendingDelete.modifiedAt,
+      const result = await apiClient.deleteStorageFiles({
+        items: pendingDelete.map(item => ({
+          area: item.area,
+          path: item.path,
+          expectedBytes: item.bytes,
+          expectedModifiedAt: item.modifiedAt,
+        })),
       });
       setStats(result.overview);
+      const removed = new Set(pendingDelete.map(storageEntryKey));
+      setSelected(current => new Set([...current].filter(key => !removed.has(key))));
+      const metadataCount = result.removedFiles - result.removedEntries;
       setPendingDelete(null);
-      setMessage("已删除「" + pendingDelete.name + "」，释放 " + size(result.removedBytes) +
-        (result.removedFiles > 1 ? "（含关联元数据）" : ""));
+      setMessage(pendingDelete.length === 1
+        ? "已删除「" + pendingDelete[0].name + "」，释放 " + size(result.removedBytes) +
+          (metadataCount > 0 ? "（含 " + metadataCount + " 个关联元数据）" : "")
+        : "已删除 " + result.removedEntries + " 项，释放 " + size(result.removedBytes) +
+          (metadataCount > 0 ? "（含 " + metadataCount + " 个关联元数据）" : ""));
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "无法删除存储文件");
+      setMessage(error instanceof Error ? error.message : "无法删除所选存储文件");
     } finally {
       setDeleting(false);
     }
   };
+
+  const toggleSelected = (item: StorageFileEntry) => {
+    const key = storageEntryKey(item);
+    setSelected(current => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const pendingBytes = pendingDelete?.reduce((sum, item) => sum + item.bytes, 0) ?? 0;
+  const pendingReferenced = pendingDelete?.filter(item => item.referenced).length ?? 0;
 
   const rows = stats ? [
     { key: "database", label: "本地数据库", bytes: stats.database.diskBytes,
@@ -135,6 +164,8 @@ export function DatabaseStorage() {
             const items = area === "attachments" ? stats.attachments.items : area === "exports" ? stats.exports.items : [];
             const limited = area === "attachments" ? stats.attachments.itemsLimited : area === "exports" ? stats.exports.itemsLimited : false;
             const expanded = area === openArea;
+            const areaSelected = items.filter(item => selected.has(storageEntryKey(item)));
+            const allAreaSelected = !!items.length && areaSelected.length === items.length;
             const content = <>
               <span><i data-area={row.key} />{row.label}</span>
               <strong>{size(row.bytes)}</strong>
@@ -143,13 +174,40 @@ export function DatabaseStorage() {
             return <div key={row.key} className="storage-overview-row-wrap">
               {area ? <button type="button" className="storage-overview-row storage-overview-row-button"
                 aria-expanded={expanded} aria-controls={"storage-area-" + area} disabled={busy}
-                onClick={() => { setPendingDelete(null); setOpenArea(expanded ? null : area); }}>
+                onClick={() => {
+                  setPendingDelete(null);
+                  setSelected(new Set());
+                  setOpenArea(expanded ? null : area);
+                }}>
                 {content}
               </button> : <div className="storage-overview-row">{content}</div>}
               {area && expanded && <div id={"storage-area-" + area} className="storage-overview-files"
                 role="region" aria-label={area === "attachments" ? "会话附件文件" : "个人空间导出文件"}>
-                {items.length ? <ul>{items.map(item => <li key={item.path}>
+                {items.length ? <>
+                  <div className="storage-overview-batchbar">
+                    <label>
+                      <input type="checkbox" checked={allAreaSelected} disabled={busy || deleting}
+                        onChange={() => setSelected(current => {
+                          const next = new Set(current);
+                          for (const item of items) {
+                            const key = storageEntryKey(item);
+                            if (allAreaSelected) next.delete(key);
+                            else next.add(key);
+                          }
+                          return next;
+                        })} />
+                      全选当前 {items.length} 项
+                    </label>
+                    <span>已选 {areaSelected.length} 项{areaSelected.length ? " · " + size(areaSelected.reduce(
+                      (sum, item) => sum + item.bytes, 0)) : ""}</span>
+                    <button type="button" className="danger" disabled={!areaSelected.length || busy || deleting}
+                      onClick={() => setPendingDelete(areaSelected)}><Trash2 size={12} />删除所选</button>
+                  </div>
+                  <ul>{items.map(item => <li key={item.path}>
                   <div className="storage-overview-file-row">
+                    <input type="checkbox" aria-label={"选择 " + item.name}
+                      checked={selected.has(storageEntryKey(item))} disabled={busy || deleting}
+                      onChange={() => toggleSelected(item)} />
                     <span className="storage-overview-file-copy">
                       <strong title={item.name}>{item.name}</strong>
                       <small>{item.sessionTitle} · {item.path}</small>
@@ -162,28 +220,47 @@ export function DatabaseStorage() {
                         onClick={() => void reveal(area, item.path)}><FolderOpen size={13} /></button>
                       <button type="button" className="storage-delete-trigger" aria-label={"删除 " + item.path}
                         title="删除文件" disabled={busy || deleting || loading}
-                        onClick={() => setPendingDelete(item)}><Trash2 size={13} /></button>
+                        onClick={() => setPendingDelete([item])}><Trash2 size={13} /></button>
                     </span>
                   </div>
-                  {pendingDelete?.area === item.area && pendingDelete.path === item.path &&
-                    <div className="storage-overview-delete-confirm" role="alertdialog"
-                      aria-label={"确认删除 " + item.name}>
-                      <p>永久删除「{item.name}」并释放 {size(item.bytes)}？</p>
-                      <small>{area === "attachments"
-                        ? (item.referenced
+                </li>)}</ul>
+                </> : <p>目录中暂无文件。</p>}
+                {!!pendingDelete?.length && <>
+                  {pendingDelete.length === 1
+                    ? <div className="storage-overview-delete-confirm" role="alertdialog"
+                      aria-label={"确认删除 " + pendingDelete[0].name}>
+                      <p>永久删除「{pendingDelete[0].name}」并释放 {size(pendingBytes)}？</p>
+                      <small>{pendingDelete[0].area === "attachments"
+                        ? (pendingDelete[0].referenced
                           ? "该附件仍被历史消息引用。删除后，原消息可能无法再预览或再次发送给模型；关联的元数据会一并移除。"
                           : "这是未被历史消息引用的附件。删除后无法恢复，关联的元数据会一并移除。")
-                        : (item.referenced
+                        : (pendingDelete[0].referenced
                           ? "该导出文件存在历史版本记录。删除后当前文件及历史版本入口可能提示文件不存在，已有回滚快照仍会保留。"
                           : "删除后无法从磁盘恢复；已有回滚快照不会随之删除。")}</small>
                       <div>
                         <button type="button" disabled={deleting}
                           onClick={() => setPendingDelete(null)}><X size={12} />取消</button>
                         <button type="button" className="danger" disabled={deleting}
-                          onClick={() => void deleteFile()}><Trash2 size={12} />{deleting ? "正在删除…" : "确认删除"}</button>
+                          onClick={() => void deleteFiles()}><Trash2 size={12} />{deleting ? "正在删除…" : "确认删除"}</button>
+                      </div>
+                    </div>
+                    : <div className="storage-overview-delete-confirm" role="alertdialog"
+                      aria-label="确认批量删除存储文件">
+                      <p>永久删除选中的 {pendingDelete.length} 个文件并预计释放 {size(pendingBytes)}？</p>
+                      <small>
+                        {pendingReferenced > 0
+                          ? "其中 " + pendingReferenced + " 个仍被历史消息或版本记录引用，删除后相关预览或历史入口可能无法使用。"
+                          : "所选文件未被历史消息或版本记录引用。"}
+                        附件元数据会一并移除，已有回滚快照会保留；删除后无法恢复。
+                      </small>
+                      <div>
+                        <button type="button" disabled={deleting}
+                          onClick={() => setPendingDelete(null)}><X size={12} />取消</button>
+                        <button type="button" className="danger" disabled={deleting}
+                          onClick={() => void deleteFiles()}><Trash2 size={12} />{deleting ? "正在删除…" : "确认删除所选"}</button>
                       </div>
                     </div>}
-                </li>)}</ul> : <p>目录中暂无文件。</p>}
+                </>}
                 {limited && <small>仅显示占用最大的 {items.length} 个文件。</small>}
               </div>}
             </div>;

@@ -2,7 +2,8 @@ import { lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node
 import { basename, join } from 'node:path';
 import { fileInfo, workspacePath } from '../platform/paths.ts';
 import type {
-  DatabaseStats, Input, StorageDeletion, StorageFileEntry, StorageOverview, StorageUsagePoint,
+  DatabaseStats, Input, StorageBatchDeletion, StorageDeletion, StorageFileEntry, StorageOverview,
+  StorageUsagePoint,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
@@ -278,45 +279,80 @@ export function storageOverview(store: Store, home: string, check?: () => void):
 
 const staleStorage = () => new ApiError(40901, '存储文件已变化，请刷新后重新确认');
 
-export function deleteStorageEntry(store: Store, home: string, input: Input<'storageDelete'>,
-  check?: () => void): StorageDeletion {
-  check?.();
-  const root = join(home, input.area);
-  const target = workspacePath(root, input.path, false);
-  const stat = fileInfo(target);
+type StorageDeleteItem = Input<'storageDelete'>;
+type PlannedDeletion = { path: string; identity: string; bytes: number };
+
+function storageIdentity(stat: NonNullable<ReturnType<typeof fileInfo>>) {
+  return [stat.dev, stat.ino, stat.size, stat.ctimeMs, stat.mtimeMs].join(':');
+}
+
+function assertStorageIdentity(target: PlannedDeletion) {
+  const stat = fileInfo(target.path);
   if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 ||
-      stat.size !== input.expectedBytes ||
-      new Date(stat.mtimeMs).toISOString() !== input.expectedModifiedAt) throw staleStorage();
-  let sidecar: string | undefined;
-  let sidecarBytes = 0;
-  if (input.area === 'attachments' && attachmentIdPattern.test(basename(target))) {
-    const candidate = target + '.json';
-    const meta = fileInfo(candidate);
-    if (meta) {
+      storageIdentity(stat) !== target.identity) throw staleStorage();
+}
+
+function planStorageDeletions(home: string, items: StorageDeleteItem[]): {
+  entries: number;
+  files: Map<string, PlannedDeletion>;
+} {
+  if (!items.length || items.length > 100) throw new ApiError(40001, '每次可删除 1 至 100 个存储文件');
+  const selected = new Set<string>();
+  const files = new Map<string, PlannedDeletion>();
+  for (const item of items) {
+    const root = join(home, item.area);
+    const target = workspacePath(root, item.path, false);
+    const stat = fileInfo(target);
+    if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 ||
+        stat.size !== item.expectedBytes ||
+        new Date(stat.mtimeMs).toISOString() !== item.expectedModifiedAt) throw staleStorage();
+    selected.add(target);
+    files.set(target, { path: target, identity: storageIdentity(stat), bytes: stat.size });
+    if (item.area === 'attachments' && attachmentIdPattern.test(basename(target))) {
+      const candidate = target + '.json';
+      const meta = fileInfo(candidate);
+      if (!meta) continue;
       if (!meta.isFile() || meta.isSymbolicLink() || meta.nlink !== 1) throw staleStorage();
-      sidecar = candidate;
-      sidecarBytes = meta.size;
+      const sidecar: PlannedDeletion = {
+        path: candidate, identity: storageIdentity(meta), bytes: meta.size,
+      };
+      const existing = files.get(candidate);
+      if (existing && existing.identity !== sidecar.identity) throw staleStorage();
+      files.set(candidate, sidecar);
     }
   }
+  return { entries: selected.size, files };
+}
+
+function deleteStorageItems(store: Store, home: string, items: StorageDeleteItem[],
+  check?: () => void): StorageBatchDeletion {
   check?.();
-  unlinkSync(target);
-  let removedFiles = 1;
-  let removedBytes = stat.size;
-  if (sidecar) {
-    try {
-      const meta = fileInfo(sidecar);
-      if (meta?.isFile() && meta.nlink === 1) {
-        unlinkSync(sidecar);
-        removedFiles++;
-        removedBytes += sidecarBytes;
-      }
-    } catch {
-      // 主附件已删除；残留的元数据会作为孤立条目留在下次统计中供继续处理。
-    }
+  const plan = planStorageDeletions(home, items);
+  for (const target of plan.files.values()) assertStorageIdentity(target);
+  check?.();
+  let removedFiles = 0;
+  let removedBytes = 0;
+  for (const target of plan.files.values()) {
+    assertStorageIdentity(target);
+    unlinkSync(target.path);
+    removedFiles++;
+    removedBytes += target.bytes;
   }
   return {
     overview: storageOverview(store, home, check),
     removedBytes,
     removedFiles,
+    removedEntries: plan.entries,
   };
+}
+
+export function deleteStorageEntry(store: Store, home: string, input: Input<'storageDelete'>,
+  check?: () => void): StorageDeletion {
+  const { removedEntries: _removedEntries, ...deletion } = deleteStorageItems(store, home, [input], check);
+  return deletion;
+}
+
+export function deleteStorageEntries(store: Store, home: string, input: Input<'storageDeleteBatch'>,
+  check?: () => void): StorageBatchDeletion {
+  return deleteStorageItems(store, home, input.items, check);
 }

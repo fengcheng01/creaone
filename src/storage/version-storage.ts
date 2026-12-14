@@ -217,7 +217,7 @@ function readScheduleResult(value: string | null): VersionScheduleRun | null {
   if (!value) return null;
   try {
     const parsed = JSON.parse(value) as Partial<VersionScheduleRun>;
-    if (typeof parsed.at !== 'string' || !['manual', 'schedule'].includes(parsed.trigger ?? '') ||
+    if (typeof parsed.at !== 'string' || !['manual', 'schedule', 'retry'].includes(parsed.trigger ?? '') ||
         !['cleaned', 'empty', 'within-quota', 'failed'].includes(parsed.status ?? '') ||
         !Number.isFinite(parsed.removed) || !Number.isFinite(parsed.released) || typeof parsed.message !== 'string') return null;
     const scheduledFor = typeof parsed.scheduledFor === 'string' && Number.isFinite(Date.parse(parsed.scheduledFor))
@@ -246,7 +246,7 @@ function readScheduleHistory(store: Store): VersionScheduleHistoryEntry[] {
     FROM version_schedule_history ORDER BY started_at DESC,rowid DESC LIMIT 40`).map(row => ({
     id: String(row.id), scheduledFor: row.scheduledFor === null ? null : String(row.scheduledFor),
     startedAt: String(row.startedAt),
-    trigger: row.trigger === 'manual' ? 'manual' : 'schedule',
+    trigger: row.trigger === 'manual' ? 'manual' : row.trigger === 'retry' ? 'retry' : 'schedule',
     status: ['cleaned', 'empty', 'within-quota', 'failed'].includes(String(row.status))
       ? row.status as VersionScheduleRun['status'] : 'failed',
     removed: Number(row.removed) || 0, released: Number(row.released) || 0,
@@ -261,7 +261,8 @@ function readReminderHistory(store: Store): VersionReminderHistoryEntry[] {
   return store.all<Record<string, unknown>>(`SELECT id,created_at AS createdAt,signature,kind,message,channel
     FROM version_reminder_history ORDER BY created_at DESC,rowid DESC LIMIT 40`).map(row => ({
     id: String(row.id), createdAt: String(row.createdAt), signature: String(row.signature),
-    kind: row.kind === 'quota' ? 'quota' : row.kind === 'eligible' ? 'eligible' : null,
+    kind: row.kind === 'quota' ? 'quota' : row.kind === 'eligible' ? 'eligible'
+      : row.kind === 'schedule-failed' ? 'schedule-failed' : null,
     message: String(row.message ?? ''),
     channel: row.channel === 'system' ? 'system' : 'in-app',
   }));
@@ -296,7 +297,7 @@ export function versionSchedule(store: Store): VersionStorageSchedule {
 function recordScheduleRun(store: Store, schedule: VersionStorageSchedule,
   run: VersionScheduleRun, now = Date.now()) {
   const normalNext = nextVersionScheduleRun(schedule, now);
-  const failedSchedule = run.trigger === 'schedule' && run.status === 'failed';
+  const failedSchedule = (run.trigger === 'schedule' || run.trigger === 'retry') && run.status === 'failed';
   const currentAttempt = Math.max(0, Math.min(versionScheduleMaxRetries, Math.trunc(run.retryAttempt ?? 0)));
   let nextRunAt = normalNext;
   let retryCount = 0;
@@ -356,6 +357,25 @@ function buildReminder(scope: 'session' | 'all', totalBytes: number, reclaimable
     needed: true, kind, message,
     signature: createHash('sha256').update(JSON.stringify([
       scope, kind, excess, candidates, reclaimable, incomplete,
+    ])).digest('hex'),
+  };
+}
+
+function scheduleFailedReminder(schedule: VersionStorageSchedule): VersionStorageReminder | null {
+  const last = schedule.lastResult;
+  if (!schedule.enabled || !last || last.status !== 'failed' ||
+      (last.trigger !== 'schedule' && last.trigger !== 'retry')) return null;
+  const pendingRetry = schedule.retryCount > 0 && schedule.retryScheduledFor;
+  const message = pendingRetry
+    ? `定时清理失败：${last.message}；已安排第 ${schedule.retryCount}/${schedule.maxRetries} 次自动重试`
+    : `定时清理失败：${last.message}；自动重试已结束，请立即重试`;
+  return {
+    needed: true,
+    kind: 'schedule-failed',
+    message,
+    signature: createHash('sha256').update(JSON.stringify([
+      'schedule-failed', last.at, last.trigger, last.scheduledFor, last.message, last.retryAttempt,
+      schedule.retryCount, schedule.retryScheduledFor, schedule.nextRunAt,
     ])).digest('hex'),
   };
 }
@@ -556,8 +576,8 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
   stats.eligible = candidates.length;
   stats.reclaimable = candidates.reduce((sum, item) => sum + item.bytes, 0);
   const allReclaimable = allCandidates.reduce((sum, item) => sum + item.bytes, 0);
-  stats.reminder = buildReminder(scope, stats.backups + stats.contents, allReclaimable, allCandidates.length,
-    quotaBytes, schedule, stats.incomplete);
+  stats.reminder = scheduleFailedReminder(schedule) ?? buildReminder(scope, stats.backups + stats.contents,
+    allReclaimable, allCandidates.length, quotaBytes, schedule, stats.incomplete);
   const affectedLabels = [...affected].map(key => {
     const cut = key.indexOf('\u0000');
     const path = key.slice(cut + 1);
@@ -579,19 +599,28 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
   if (input.action === 'run') {
     if (scope !== 'all') throw new ApiError(40001, '定时清理仅支持全部会话');
     const trigger = input.runTrigger ?? 'manual';
-    if (trigger === 'schedule' && !schedule.enabled) throw stale();
+    if ((trigger === 'schedule' || trigger === 'retry') && !schedule.enabled) throw stale();
+    if (trigger === 'retry' && (!schedule.lastResult || schedule.lastResult.status !== 'failed' ||
+        schedule.lastResult.trigger === 'manual')) throw stale();
     // 补跑判断取任务开始时刻，避免大目录扫描耗时较长时被误记为错过计划。
     const now = runStartedAt;
+    const requestedSchedule = input.scheduledFor && Number.isFinite(Date.parse(input.scheduledFor))
+      ? new Date(Date.parse(input.scheduledFor)).toISOString() : null;
+    const retryFallback = schedule.retryScheduledFor ?? schedule.lastResult?.scheduledFor ?? schedule.lastResult?.at;
     const scheduledFor = trigger === 'schedule'
-      ? (input.scheduledFor && Number.isFinite(Date.parse(input.scheduledFor))
-        ? new Date(Date.parse(input.scheduledFor)).toISOString() : schedule.nextRunAt)
-      : null;
+      ? requestedSchedule ?? schedule.nextRunAt
+      : trigger === 'retry'
+        ? requestedSchedule ?? (retryFallback && Number.isFinite(Date.parse(retryFallback))
+          ? new Date(Date.parse(retryFallback)).toISOString() : null)
+        : null;
     const retryAttempt = trigger === 'schedule' && schedule.retryScheduledFor && schedule.retryCount > 0 &&
         schedule.retryScheduledFor === scheduledFor
-      ? schedule.retryCount : 0;
+      ? schedule.retryCount : trigger === 'retry' ? schedule.retryCount : 0;
     const timing = trigger === 'schedule'
       ? versionScheduleAttemptTiming(schedule, scheduledFor, retryAttempt, now)
-      : { scheduledFor: null, catchUp: false, missedCount: 0, retryAttempt: 0 };
+      : trigger === 'retry'
+        ? { scheduledFor, catchUp: false, missedCount: 0, retryAttempt }
+        : { scheduledFor: null, catchUp: false, missedCount: 0, retryAttempt: 0 };
     const startedAt = new Date(now).toISOString();
     const record = (status: VersionScheduleRun['status'], message: string, removed = 0, released = 0) => {
       recordScheduleRun(store, schedule, {
@@ -628,9 +657,9 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
       })))].sort();
     store.run(`INSERT INTO version_cleanup(id,session_id,session_title,scope,files_json,copies,released,
       keep_count,days,quota_bytes,created_at,trigger) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-    randomUUID(), trigger === 'schedule' ? '' : sid, '全部会话', 'all',
+    randomUUID(), trigger === 'manual' ? sid : '', '全部会话', 'all',
     JSON.stringify(fileLabels.slice(0, 200)), stats.removed, stats.released, 0, 0, quotaBytes,
-    new Date(now).toISOString(), trigger === 'schedule' ? 'system' : 'manual');
+    new Date(now).toISOString(), trigger === 'manual' ? 'manual' : 'system');
     return record('cleaned', `已清理 ${stats.removed} 份历史副本`, stats.removed, stats.released);
   }
   if (input.action === 'clean') {
@@ -664,14 +693,17 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
 }
 
 export function versionStorageReminder(store: Store, home: string, check?: () => void) {
+  const schedule = versionSchedule(store);
+  const scheduleFailure = scheduleFailedReminder(schedule);
   const sessions = store.sessions();
   if (!sessions.length) {
+    if (scheduleFailure) return { ...scheduleFailure, notify: schedule.notify };
     return {
       needed: false, kind: null, message: '', signature: '', notify: true,
     } satisfies VersionStorageReminder & { notify: boolean };
   }
   const stats = versionStorage(store, home, sessions[0].id, { action: 'preview', scope: 'all' }, check);
-  return { ...stats.reminder, notify: stats.schedule.notify };
+  return { ...(scheduleFailure ?? stats.reminder), notify: stats.schedule.notify };
 }
 
 export function recordVersionReminder(

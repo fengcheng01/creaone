@@ -17,6 +17,13 @@ export type WorkbookFilterImportResult = {
   skippedCount: number;
   replacedCount: number;
 };
+export type WorkbookFilterImportPreview = {
+  additions: WorkbookFilterPortable[];
+  duplicates: WorkbookFilterPortable[];
+  skipped: WorkbookFilterPortable[];
+  removed: WorkbookFilterPreset[];
+};
+export type WorkbookFilterMoveDirection = "up" | "down";
 
 export const ALL_DIFF_KINDS: VersionDiffCellChange[] = ["changed", "added", "removed"];
 export const maxWorkbookFilterPresets = 8;
@@ -69,6 +76,44 @@ export function saveWorkbookFilterPreset(presets: WorkbookFilterPreset[], draft:
     name: formatWorkbookFilterName(normalized, currentSheet),
   };
   return { presets: [preset, ...presets].slice(0, maxWorkbookFilterPresets), preset };
+}
+
+function uniquePresetName(presets: WorkbookFilterPreset[], id: string, requested: string): string {
+  const base = requested.trim();
+  if (!base) throw new Error("筛选预设名称不能为空");
+  if (base.length > 80) throw new Error("筛选预设名称最多 80 个字符");
+  const taken = new Set(presets.filter(preset => preset.id !== id).map(preset => preset.name));
+  if (!taken.has(base)) return base;
+  for (let index = 2; index < 10_000; index++) {
+    const suffix = "（" + index + "）";
+    const candidate = base.slice(0, 80 - suffix.length) + suffix;
+    if (!taken.has(candidate)) return candidate;
+  }
+  throw new Error("筛选预设名称重复");
+}
+
+export function renameWorkbookFilterPreset(presets: WorkbookFilterPreset[], id: string,
+  name: string): { presets: WorkbookFilterPreset[]; preset: WorkbookFilterPreset } {
+  const index = presets.findIndex(preset => preset.id === id);
+  if (index < 0) throw new Error("未找到要重命名的筛选预设");
+  const preset: WorkbookFilterPreset = {
+    ...presets[index],
+    name: uniquePresetName(presets, id, name),
+  };
+  return {
+    presets: presets.map((item, position) => position === index ? preset : item),
+    preset,
+  };
+}
+
+export function moveWorkbookFilterPreset(presets: WorkbookFilterPreset[], id: string,
+  direction: WorkbookFilterMoveDirection): WorkbookFilterPreset[] {
+  const index = presets.findIndex(preset => preset.id === id);
+  const target = direction === "up" ? index - 1 : index + 1;
+  if (index < 0 || target < 0 || target >= presets.length) return presets;
+  const next = presets.slice();
+  [next[index], next[target]] = [next[target], next[index]];
+  return next;
 }
 
 function normalizedPortable(value: unknown, options: { requireName: boolean;
@@ -158,38 +203,51 @@ export function mergeImportedWorkbookFilters(existing: WorkbookFilterPreset[],
   return applyImportedWorkbookFilters(existing, incoming, "merge", now);
 }
 
+export function previewWorkbookFilterImport(existing: WorkbookFilterPreset[],
+  incoming: WorkbookFilterPortable[], mode: WorkbookFilterImportMode): WorkbookFilterImportPreview {
+  const presets = existing.slice(0, maxWorkbookFilterPresets);
+  const additions: WorkbookFilterPortable[] = [];
+  const duplicates: WorkbookFilterPortable[] = [];
+  const skipped: WorkbookFilterPortable[] = [];
+  for (const raw of incoming) {
+    const item: WorkbookFilterPortable = {
+      ...raw,
+      query: raw.query.trim(),
+      kinds: normalizeWorkbookKinds(raw.kinds),
+    };
+    if ((mode === "merge" && presets.some(preset => sameWorkbookFilter(preset, item))) ||
+        additions.some(preset => sameWorkbookFilter(preset, item))) {
+      duplicates.push(item);
+      continue;
+    }
+    if ((mode === "merge" && presets.length + additions.length >= maxWorkbookFilterPresets) ||
+        additions.length >= maxWorkbookFilterPresets) {
+      skipped.push(item);
+      continue;
+    }
+    additions.push(item);
+  }
+  return {
+    additions,
+    duplicates,
+    skipped,
+    removed: mode === "replace" ? presets : [],
+  };
+}
+
 export function applyImportedWorkbookFilters(existing: WorkbookFilterPreset[],
   incoming: WorkbookFilterPortable[], mode: WorkbookFilterImportMode, now = Date.now()): WorkbookFilterImportResult {
   const presets = existing.slice(0, maxWorkbookFilterPresets);
-  const imported: WorkbookFilterPreset[] = [];
-  let duplicateCount = 0;
-  let skippedCount = 0;
-  for (const item of incoming) {
-    if ((mode === "merge" && presets.some(preset => sameWorkbookFilter(preset, item))) ||
-        imported.some(preset => sameWorkbookFilter(preset, item))) {
-      duplicateCount++;
-      continue;
-    }
-    if (mode === "merge" && presets.length + imported.length >= maxWorkbookFilterPresets) {
-      skippedCount++;
-      continue;
-    }
-    if (imported.length >= maxWorkbookFilterPresets) {
-      skippedCount++;
-      continue;
-    }
-    imported.push({
+  const preview = previewWorkbookFilterImport(presets, incoming, mode);
+  const imported: WorkbookFilterPreset[] = preview.additions.map((item, index) => ({
       ...item,
-      query: item.query.trim(),
-      kinds: normalizeWorkbookKinds(item.kinds),
-      id: "import-" + now.toString(36) + "-" + imported.length + "-" + Math.random().toString(36).slice(2, 6),
-    });
-  }
+      id: "import-" + now.toString(36) + "-" + index + "-" + Math.random().toString(36).slice(2, 6),
+    }));
   return {
     presets: mode === "replace"
       ? imported.slice(0, maxWorkbookFilterPresets)
       : [...imported, ...presets].slice(0, maxWorkbookFilterPresets),
-    imported, duplicateCount, skippedCount,
+    imported, duplicateCount: preview.duplicates.length, skippedCount: preview.skipped.length,
     replacedCount: mode === "replace" ? presets.length : 0,
   };
 }

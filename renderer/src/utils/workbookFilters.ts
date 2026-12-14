@@ -5,13 +5,16 @@ import {
 export {
   ALL_DIFF_KINDS, applyImportedWorkbookFilters, cellChangeKind, decodeWorkbookFilterBundle, encodeWorkbookFilterBundle,
   formatWorkbookFilterName, maxWorkbookFilterPresets, mergeImportedWorkbookFilters,
-  normalizeWorkbookKinds, parseWorkbookFilterPresets, saveWorkbookFilterPreset,
+  moveWorkbookFilterPreset, normalizeWorkbookKinds, parseWorkbookFilterPresets,
+  previewWorkbookFilterImport, renameWorkbookFilterPreset, saveWorkbookFilterPreset,
   sameWorkbookFilter, WORKBOOK_FILTER_BUNDLE_FORMAT, WORKBOOK_FILTER_BUNDLE_VERSION,
   workbookFiltersActive,
 } from "../../../common/workbook-filters.ts";
 export type {
-  WorkbookFilterDraft, WorkbookFilterImportMode, WorkbookFilterImportResult, WorkbookFilterPreset,
+  WorkbookFilterDraft, WorkbookFilterImportMode, WorkbookFilterImportPreview,
+  WorkbookFilterImportResult, WorkbookFilterMoveDirection, WorkbookFilterPreset,
 } from "../../../common/workbook-filters.ts";
+export type { WorkbookFilterPortable } from "../../../src/shared/contract.ts";
 
 export type FilterStorage = Pick<Storage, "getItem" | "setItem">;
 

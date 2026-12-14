@@ -19,6 +19,10 @@ export type DatabaseJob =
   | { type: 'stats' | 'compact' | 'storageOverview' | 'storageReminder' | 'index' | 'prepare' }
   | { type: 'storageDelete'; area: 'attachments' | 'exports'; path: string;
       expectedBytes: number; expectedModifiedAt: string }
+  | { type: 'storageDeleteBatch'; items: Array<{
+      area: 'attachments' | 'exports'; path: string;
+      expectedBytes: number; expectedModifiedAt: string;
+    }> }
   | { type: 'storageReminderRecord'; signature: string; channel: 'in-app' | 'system' };
 
 type Reply = { deferred?: boolean; preview?: ArtifactPreview; result?: unknown; error?: Pick<ApiError, 'code' | 'message'> };

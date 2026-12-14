@@ -521,6 +521,55 @@ test('定时失败连续退避三次后停止重试并回到正常计划', t => 
   }
 });
 
+test('定时失败提醒带稳定签名，支持记录并可立即重试恢复', t => {
+  if (process.platform === 'win32') return t.skip('Windows 无管理员权限时不能创建符号链接');
+  const { home, store, id } = fixture(t);
+  const link = join(home, 'version-content', id, 'broken-link.bin');
+  mkdirSync(join(home, 'version-content', id), { recursive: true });
+  symlinkSync(join(home, 'outside.bin'), link);
+  const originalNow = Date.now;
+  const base = Date.parse('2026-12-14T12:00:00.000Z');
+  let fakeNow = base;
+  Date.now = () => fakeNow;
+  try {
+    versionStorage(store, home, id, {
+      action: 'schedule', scope: 'all',
+      schedule: { enabled: true, intervalHours: 24, quotaOnly: false, notify: true },
+    });
+    const scheduledFor = new Date(base - 5_000).toISOString();
+    assert.throws(() => versionStorage(store, home, id, {
+      action: 'run', scope: 'all', runTrigger: 'schedule', scheduledFor,
+    }), { code: 40901 });
+    const reminder = versionStorageReminder(store, home);
+    assert.equal(reminder.needed, true);
+    assert.equal(reminder.kind, 'schedule-failed');
+    assert.equal(reminder.notify, true);
+    assert.match(reminder.signature, /^[a-f0-9]{64}$/u);
+    assert.match(reminder.message, /定时清理失败/u);
+    assert.match(reminder.message, /第 1\/3 次自动重试/u);
+    assert.equal(versionStorageReminder(store, home).signature, reminder.signature);
+    const recorded = recordVersionReminder(store, home, {
+      signature: reminder.signature, channel: 'in-app',
+    });
+    assert.equal(recorded.kind, 'schedule-failed');
+    rmSync(link);
+    fakeNow = base + 5_000;
+    const retried = versionStorage(store, home, id, {
+      action: 'run', scope: 'all', runTrigger: 'retry',
+    });
+    assert.equal(retried.schedule.lastResult.trigger, 'retry');
+    assert.equal(retried.schedule.lastResult.retryAttempt, 1);
+    assert.equal(retried.schedule.lastResult.catchUp, false);
+    assert.equal(retried.schedule.lastResult.status, 'empty');
+    assert.equal(retried.schedule.retryCount, 0);
+    assert.equal(retried.schedule.retryScheduledFor, null);
+    assert.equal(retried.schedule.history[0].trigger, 'retry');
+    assert.equal(versionStorageReminder(store, home).needed, false);
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
 test('提醒记录核对当前提醒签名并保存通知渠道历史', t => {
   const { root, home, store, id, write } = fixture(t);
   const first = write('提醒.bin', Buffer.from('old'));

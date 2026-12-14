@@ -554,6 +554,20 @@ export async function startRuntime({
         storageDeletePending = false;
       }
     }
+    if (resource === 'app' && id === 'storage' && count === 3 && action === 'delete-batch' && method === 'POST') {
+      const input = await readBody(req, schemas.storageDeleteBatch);
+      if (compacting || storageDeletePending || mutations > 1 || store.sessions().some(session =>
+        agent.isActive(session.id) || orchestrator.hasActiveTasks(session.id) ||
+        pipeline.hasActiveRun(session.id) || queues.get(session.id).items.length > 0)) {
+        throw new ApiError(40901, '请等待当前任务或写入结束后再删除存储文件');
+      }
+      storageDeletePending = true;
+      try {
+        return send(res, await jobs.run({ type: 'storageDeleteBatch', ...input }));
+      } finally {
+        storageDeletePending = false;
+      }
+    }
     if (resource === 'app' && id === 'storage' && count === 3 && action === 'reminder' && method === 'GET') {
       return send(res, await jobs.run({ type: 'storageReminder' }));
     }
@@ -979,12 +993,12 @@ export async function startRuntime({
         try {
           const result = await queryDatabase(res, job);
           store.session(id);
-          if (job.type === 'versionStorage' && (job.input.action === 'schedule' || job.input.action === 'run')) {
-            scheduleVersionCleanup();
-          }
           return send(res, result);
         } finally {
           if (clean) for (const sessionId of cleanSessions) cleaningVersions.delete(sessionId);
+          if (job.type === 'versionStorage' && (job.input.action === 'schedule' || job.input.action === 'run')) {
+            scheduleVersionCleanup();
+          }
         }
       }
       if (count === 4 && id && action === 'versions' && method === 'POST' && nested === 'compare') {
