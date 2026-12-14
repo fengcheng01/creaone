@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,8 +33,15 @@ async function windowsHeaders(dir) {
 }
 
 if (process.platform === 'darwin') {
-  execFileSync('xcrun', ['clang', '-O2', '-Wall', '-Wextra', '-dynamiclib', '-arch', 'arm64', '-arch', 'x86_64',
-    source, '-o', output + '.dylib'], { stdio: 'inherit' });
+  // 避免覆盖内容相同的动态库。macOS 重新加载刚写入的库会拖慢首个预览线程。
+  const target = output + '.dylib';
+  const dir = mkdtempSync(output + '-');
+  const candidate = join(dir, 'artifact-reader.dylib');
+  try {
+    execFileSync('xcrun', ['clang', '-O2', '-Wall', '-Wextra', '-dynamiclib', '-arch', 'arm64', '-arch', 'x86_64',
+      source, '-install_name', target, '-o', candidate], { stdio: 'inherit' });
+    if (!existsSync(target) || !readFileSync(candidate).equals(readFileSync(target))) renameSync(candidate, target);
+  } finally { rmSync(dir, { force: true, recursive: true }); }
 } else if (process.platform === 'win32') {
   const dir = mkdtempSync(join(tmpdir(), 'creaone-reader-'));
   try {

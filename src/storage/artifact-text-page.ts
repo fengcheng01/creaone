@@ -15,6 +15,9 @@ export const cacheBudget = 64 * 1024 * 1024;
 
 export function blockWriter(store: DatabaseConnection, key: Key, check?: () => void) {
   // 命令输出和差异常有连续重复页。只比较最近几页，表格行和超长字符串不保留。
+  // 文本页按 8–16K 字符切分，缩小压缩字典和哈希表。表格行长度不定，保留默认值。
+  const compression = key[1] === 'table' ? { level: 1, chunkSize: 1024 }
+    : { level: 1, chunkSize: 1024, windowBits: 13, memLevel: 5 };
   const recent: { value: string; block: Buffer }[] = [];
   const blocks: Buffer[] = [];
   let bytes = 0;
@@ -24,7 +27,7 @@ export function blockWriter(store: DatabaseConnection, key: Key, check?: () => v
       // zlib 默认的 16 KiB 输出缓冲会被每个短块的视图持有，直到整份产物写完。
       let block = recent.find(item => item.value === value)?.block;
       if (!block) {
-        block = Buffer.from(deflateRawSync(value, { level: 1, chunkSize: 1024 }));
+        block = Buffer.from(deflateRawSync(value, compression));
         if (key[1] !== 'table' && value.length <= 16385) {
           recent.unshift({ value, block });
           if (recent.length > 4) recent.pop();
@@ -107,29 +110,61 @@ function diffOffsets(text: string, check?: () => void) {
   return offsets;
 }
 
-// 只保留最近四份产物各自末尾 32 页。复制最终窗口，避免字符串切片引用整个解码块。
-const windowPages = 32;
-type TailWindow = { version: number; pages: number; parts: Buffer[] };
+// 复用固定大小的环形缓冲区。按 UTF-16 码元记录位置，避免字符串切片长期引用解码块。
+const windowPages = 256;
+const windowChars = 2 * 1024 * 1024;
+
+class TailWindow {
+  readonly version: number;
+  private readonly buffer = Buffer.allocUnsafeSlow(windowChars * 2);
+  private readonly starts = new Float64Array(windowPages);
+  private end = 0;
+  pages = 0;
+
+  constructor(version: number) {
+    this.version = version;
+  }
+
+  add(text: string) {
+    const offset = this.end % windowChars;
+    const count = Math.min(text.length, windowChars - offset);
+    this.starts[this.pages++ % windowPages] = this.end;
+    this.buffer.write(text, offset * 2, count * 2, 'utf16le');
+    if (count < text.length) this.buffer.write(text.slice(count), 0, 'utf16le');
+    this.end += text.length;
+  }
+
+  read(page: number) {
+    if (page < this.pages - windowPages || page >= this.pages) return;
+    const start = this.starts[page % windowPages];
+    if (start < this.end - windowChars) return;
+    const end = page + 1 === this.pages ? this.end : this.starts[(page + 1) % windowPages];
+    const offset = (start % windowChars) * 2;
+    const stop = offset + (end - start) * 2;
+    const text = this.buffer.toString('utf16le', offset, stop);
+    return (stop > this.buffer.length ? text + this.buffer.toString('utf16le', 0, stop - this.buffer.length) : text).toWellFormed();
+  }
+}
+
 const windows = new WeakMap<DatabaseConnection, Map<string, TailWindow>>();
 
 function revision(store: DatabaseConnection) {
   return store.get<{ version: number }>('SELECT version FROM artifact_revision WHERE id=1')!.version;
 }
 
-function remember(store: DatabaseConnection, key: Key, version: number, pages: number, parts: string[]) {
+function remember(store: DatabaseConnection, key: Key, window: TailWindow) {
   const entries = windows.get(store) ?? new Map<string, TailWindow>();
   const id = JSON.stringify(key);
   entries.delete(id);
   if (entries.size >= 4) entries.delete(entries.keys().next().value!);
-  entries.set(id, { version, pages, parts: parts.map(part => Buffer.from(part)) });
+  entries.set(id, window);
   windows.set(store, entries);
 }
 
 function indexText(store: DatabaseConnection, key: Key, page: number | 'last', chunks: Iterable<string>, validate: () => void, check?: () => void, preview?: Preview) {
   // 直达末页只需逐块计数并保留最近的页面，无需压缩和写入所有前置页。
   const write = page === 'last' ? undefined : blockWriter(store, key, check);
-  const version = !write && !Array.isArray(chunks) && !store.db.isTransaction ? revision(store) : undefined;
-  const recent: { text: string; offsets: number[]; start: number }[] = [];
+  const window = !write && !Array.isArray(chunks) && !store.db.isTransaction ? new TailWindow(revision(store)) : undefined;
   let pages = 0;
   let tail = '';
   for (const chunk of chunks) {
@@ -140,13 +175,9 @@ function indexText(store: DatabaseConnection, key: Key, page: number | 'last', c
       preview({ text: text.slice(offsets[local], offsets[local + 1]) });
     }
     // 保留最后一个尚未定界的页面，跨块换行与代理对仍按原有规则分页。
-    if (write) {
-      for (let i = 1; i < offsets.length; i++) write.add(text.slice(offsets[i - 1], offsets[i]));
-    } else if (version) {
-      // 只保存覆盖窗口的几个解码块，不为已越过的页面分配字符串。
-      if (offsets.length > 1) recent.push({ text, offsets, start: pages });
-      const earliest = pages + offsets.length - windowPages;
-      while (recent.length && recent[0].start + recent[0].offsets.length - 1 <= earliest) recent.shift();
+    const sink = write ?? window;
+    if (sink) {
+      for (let i = 1; i < offsets.length; i++) sink.add(text.slice(offsets[i - 1], offsets[i]));
     }
     pages += offsets.length - 1;
     tail = text.slice(offsets.at(-1)!);
@@ -154,14 +185,9 @@ function indexText(store: DatabaseConnection, key: Key, page: number | 'last', c
   if (!write) {
     check?.();
     validate();
-    if (version && version === revision(store)) {
-      const parts: string[] = [];
-      for (const { text, offsets, start } of recent) {
-        const first = Math.max(0, pages + 1 - windowPages - start);
-        for (let i = first; i + 1 < offsets.length; i++) parts.push(text.slice(offsets[i], offsets[i + 1]));
-      }
-      parts.push(tail);
-      remember(store, key, version, pages + 1, parts);
+    if (window && window.version === revision(store)) {
+      window.add(tail);
+      remember(store, key, window);
     }
     return { pages: pages + 1, text: tail.toWellFormed() };
   }
@@ -187,9 +213,8 @@ export function textPage(store: DatabaseConnection, sessionId: string, kind: 'ou
       check?.();
       if (window.version !== revision(store)) entries.delete(id);
       else {
-        const index = (last ? window.pages - 1 : page) - (window.pages - window.parts.length);
-        const part = window.parts[index];
-        if (part) return { pages: window.pages, text: part.toString('utf8') };
+        const text = window.read(last ? window.pages - 1 : page);
+        if (text !== undefined) return { pages: window.pages, text };
       }
     }
   }

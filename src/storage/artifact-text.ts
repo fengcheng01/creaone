@@ -6,6 +6,8 @@ import { chunkBytes, escaped, JsonSegments } from './json-segments.ts';
 
 const threshold = 2 * 1024 * 1024;
 const backslash = 0x5c;
+// 缩短解码字符串及跨段拼接时的临时副本。
+const decodeBytes = 32 * 1024;
 
 // 无论顺序解码还是从末尾截取，边界都不能落在 UTF-8 字符或 JSON 转义内部。
 function boundary(data: ByteRange, pos: number, json: boolean) {
@@ -21,7 +23,7 @@ function boundary(data: ByteRange, pos: number, json: boolean) {
 
 function* decode(data: ByteRange, json: boolean) {
   for (let start = 0; start < data.length;) {
-    const end = boundary(data, start + (json ? chunkBytes : tailBytes), json);
+    const end = boundary(data, start + decodeBytes, json);
     const text = data.toString('utf8', start, end);
     yield json ? JSON.parse('"' + text + '"') as string : text;
     start = end;
@@ -35,7 +37,7 @@ function excerpt(text: string) {
   return text.slice(start);
 }
 
-const tailBytes = 32 * 1024;
+const tailBytes = decodeBytes;
 
 function stringTail(value: ByteRange): string {
   const body = value.subarray(1, value.length - 1);
@@ -211,7 +213,7 @@ function* coalesce(parts: Iterable<string>) {
   let pending = '';
   for (const part of parts) {
     pending += part;
-    if (pending.length >= chunkBytes / 2) {
+    if (pending.length >= decodeBytes) {
       yield pending;
       pending = '';
     }

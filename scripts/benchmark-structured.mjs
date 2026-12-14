@@ -57,8 +57,9 @@ void app.whenReady().then(async () => {
     } else assert.deepEqual(frames[0].value, table ? { rows: first.rows } : { text: first.text });
     const back = performance.now();
     const previous = [];
+    const backPages = tail ? 128 : 0;
     if (tail) {
-      for (let n = 2; n <= 21; n++) previous.push(await page(first.pages - n));
+      for (let n = 1; n <= backPages; n++) previous.push(await page(first.pages - 1 - n));
     }
     const backMs = tail ? +(performance.now() - back).toFixed(2) : undefined;
     if (tail) {
@@ -95,7 +96,7 @@ void app.whenReady().then(async () => {
       else assert.ok(last.text.endsWith('"done": "END"\n}'));
     }
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
-      table, deep, middle, tail, backMs, jumpsMs, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), firstMs, completeMs, pages: first.pages,
+      table, deep, middle, tail, backPages, backMs, jumpsMs, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), firstMs, completeMs, pages: first.pages,
     }));
     if (table) {
       const filtered = await page(0, '&q=row-99&column=score&dir=desc');

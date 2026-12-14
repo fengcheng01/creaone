@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseConnection } from './database-connection.ts';
-import type { SQLInputValue } from 'node:sqlite';
+import type { SQLInputValue, StatementSync } from 'node:sqlite';
 import {
   agentConfigPatchSchema, agentConfigSchema, DEFAULT_AGENT_CONFIG, DEFAULT_CONTEXT_WINDOW, DEFAULT_DESKTOP_CONFIG, DEFAULT_SCENES, DEFAULT_TITLE,
   DEFAULT_UPDATE_CONFIG, activeWorkflowStatuses, desktopConfigPatchSchema, desktopConfigSchema, NATIVE_HARNESS, orchestrationProfileSchema,
@@ -893,14 +893,21 @@ export class Store extends DatabaseConnection {
     return new Set(rows.map(row => row.id));
   }
 
+  private eventInsert?: StatementSync;
+  private touchSession?: StatementSync;
+
   append(id: string, role: Role, type: string, payload: object) {
     const timestamp = now();
     const eventId = randomUUID();
     const json = JSON.stringify(payload);
     this.transaction(() => {
-      this.run('INSERT INTO events SELECT ?,?,coalesce(max(seq),0)+1,?,?,?,? FROM events WHERE session_id=?',
-        eventId, id, role, type, json, timestamp, id);
-      this.run('UPDATE sessions SET updated_at=? WHERE id=?', timestamp, id);
+      // 仅在子查询里读取序号，避免同表 INSERT ... SELECT 将大段正文写入临时表。
+      const sql = 'INSERT INTO events VALUES(?,?,(SELECT coalesce(max(seq),0)+1 FROM events WHERE session_id=?),?,?,?,?)';
+      // 高频追加复用带触发器的语句。大正文单独准备，避免常驻语句保留上次绑定的超大参数。
+      const insert = json.length > 512 * 1024 ? this.db.prepare(sql) : (this.eventInsert ??= this.db.prepare(sql));
+      insert.run(eventId, id, id, role, type, json, timestamp);
+      this.touchSession ??= this.db.prepare('UPDATE sessions SET updated_at=? WHERE id=?');
+      this.touchSession.run(timestamp, id);
       if (json.length >= 64 * 1024) {
         const data = payload as Record<string, unknown>;
         const summary = compactPayload(type, data, eventId, json.length);

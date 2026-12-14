@@ -243,7 +243,7 @@ test('深层 JSON 冷跳中间页提前返回指定内容，边界与完整排�
 
 test('无缓存直达末页保留转义、代理对和命令尾注，精确结果与常规分页一致', t => {
   const { store, id, other, count, read } = fixture(t);
-  const text = '开头\n' + '构建🌱\r\n'.repeat(210000) +
+  const text = '开头\n' + '构建🌱\r\n'.repeat(360000) +
     'x'.repeat(32) + '\u0001\\\n🧭'.repeat(5000) + '"END"';
   for (const [kind, data] of [
     ['output', text],
@@ -290,7 +290,7 @@ test('大差异末尾片段按行截取，取消后释放游标，末页定位�
   assert.throws(() => read('diff', 'tail', 'last', { ...params, path: 'other' }), { code: 40401 });
 });
 
-test('深层 JSON 的末尾片段逐字匹配完整排版，回翻 31 页后才需要建立分块', t => {
+test('深层 JSON 的末尾片段逐字匹配完整排版，回翻 255 页后才需要建立分块', t => {
   const { store, id, other, count, read } = fixture(t);
   const items = Array.from({ length: 3000 }, (_, i) => ({
     i, '键,\\"': [null, false, {}, { value: '},]"\\🌱\n'.repeat(100) + i }],
@@ -306,12 +306,12 @@ test('深层 JSON 的末尾片段逐字匹配完整排版，回翻 31 页后才�
   assert.equal(last.pages, offsets.length);
   assert.throws(() => read('args', owner, 'last', {}, other), { code: 40401 });
   const probe = t.mock.method(store.db, 'prepare');
-  for (let i = offsets.length - 1; i >= offsets.length - 32; i--) {
+  for (let i = offsets.length - 1; i >= offsets.length - 256; i--) {
     assert.equal(read('args', owner, i).text, expected.slice(offsets[i], offsets[i + 1]));
   }
   assert.equal(count(), 0);
   assert.ok(probe.mock.calls.every(c => !c.arguments[0].includes('payload_json')));
-  const page = offsets.length - 33;
+  const page = offsets.length - 257;
   assert.equal(read('args', owner, page).text, expected.slice(offsets[page], offsets[page + 1]));
   assert.ok(count() > 0);
 });
@@ -347,4 +347,28 @@ test('后台索引提交和新消息不影响末页回翻，替换同名快照�
     assert.match(read('diff', 'big', 'last', params).text, /after$/);
     assert.equal(count(), 0);
   } finally { writer.close(); }
+});
+
+test('长行差异回翻跨过环形缓冲区边界，字符完整且已覆盖的页重新分块', t => {
+  const { store, id, read, count } = fixture(t);
+  // 第 129 页跨越 4 MiB 边界，代理对的两半恰好落在缓冲区末尾和开头。
+  const capacity = 2 * 1024 * 1024;
+  const short = '+\n'.repeat(160);
+  const text = short + 'x'.repeat(capacity - short.length - 1) + '🌱' + 'z'.repeat(50 * 16384);
+  store.run("INSERT INTO file_snapshots VALUES('wrap',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?)", id, text, new Date().toISOString());
+  const params = { source: 'file_snapshot', path: 'file.ts' };
+  const last = read('diff', 'wrap', 'last', params);
+  assert.ok(last.pages < 256);
+  for (let i = last.pages - 1; i > 0; i--) {
+    const start = short.length + (i - 1) * 16384;
+    const expected = text.slice(start, start + 16384);
+    const part = read('diff', 'wrap', i, params);
+    assert.ok(part.text === expected && part.text.isWellFormed(), '回翻页 ' + i);
+    if (start < text.length - capacity) {
+      assert.ok(count() > 0);
+      return;
+    }
+    assert.equal(count(), 0);
+  }
+  assert.fail('已覆盖的页面应当转为常规分块');
 });
