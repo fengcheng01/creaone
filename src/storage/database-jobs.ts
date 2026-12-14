@@ -23,6 +23,7 @@ class Lane {
   private worker?: Worker;
   private idle?: NodeJS.Timeout;
   current?: Request;
+  readonly tailKeys = new Set<string>();
 
   get warm() {
     return !!this.worker;
@@ -35,6 +36,7 @@ class Lane {
       if (!this.worker) {
         const url = new URL(import.meta.url.endsWith('.ts') ? './database-worker.ts' : './database-worker.js', import.meta.url);
         // 分段解析会产生大量短命字符串。限制预览线程的新生代，及时回收临时窗口。
+        this.tailKeys.clear();
         const worker = this.worker = new Worker(url, {
           workerData: home,
           resourceLimits: request.job.type === 'page' || request.job.type === 'index'
@@ -135,8 +137,11 @@ export class DatabaseJobs {
       } else if (request.job.type === 'page') {
         const busy = this.pool.filter(p => p.current?.job.type === 'page');
         if (!busy.some(p => p.current?.key === request.key)) {
-          if (busy.length < 2) lane = this.available();
-          else if (request.first) {
+          if (busy.length < 2) {
+            // 同线程正在索引时，等待当前记录结束并让出线程，避免换线程重读整份正文。
+            const owner = this.pool.find(p => p.warm && p.tailKeys.has(request.key!));
+            if (owner?.current?.job.type !== 'index') lane = owner && !owner.current ? owner : this.available();
+          } else if (request.first) {
             // 同批打开多份产物时，请一个尚未发出首屏的任务先让出线程。
             const donor = busy.filter(p => p.current?.first)[waiting++]?.current;
             if (donor?.flag) Atomics.store(donor.flag, 1, 1);
@@ -152,6 +157,11 @@ export class DatabaseJobs {
 
   private finish(lane: Lane, deferred?: boolean) {
     const request = lane.current!;
+    if (!deferred && request.key && request.job.type === 'page' && new URLSearchParams(request.job.query).get('page') === 'last') {
+      lane.tailKeys.delete(request.key);
+      if (lane.tailKeys.size >= 4) lane.tailKeys.delete(lane.tailKeys.values().next().value!);
+      lane.tailKeys.add(request.key);
+    }
     lane.release(request.job.type === 'index' ? 3000 : undefined);
     if (deferred) {
       // 首屏已送达。只允许已有的其他首屏插队，不能越过同一产物或整理。

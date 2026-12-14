@@ -1,5 +1,5 @@
 import { ApiError } from '../shared/errors.ts';
-import type { Store } from './db.ts';
+import type { DatabaseConnection } from './database-connection.ts';
 import { largeEvent, largeDiff } from './artifact-bytes.ts';
 import type { ByteRange } from './artifact-bytes.ts';
 import { chunkBytes, escaped, JsonSegments } from './json-segments.ts';
@@ -21,7 +21,7 @@ function boundary(data: ByteRange, pos: number, json: boolean) {
 
 function* decode(data: ByteRange, json: boolean) {
   for (let start = 0; start < data.length;) {
-    const end = boundary(data, start + chunkBytes, json);
+    const end = boundary(data, start + (json ? chunkBytes : tailBytes), json);
     const text = data.toString('utf8', start, end);
     yield json ? JSON.parse('"' + text + '"') as string : text;
     start = end;
@@ -41,6 +41,45 @@ function stringTail(value: ByteRange): string {
   const body = value.subarray(1, value.length - 1);
   const start = boundary(body, Math.max(0, body.length - tailBytes), true);
   return JSON.parse('"' + body.toString('utf8', start) + '"');
+}
+
+// 从结尾反向匹配括号，在完整成员之间截断。补齐缺失的外层容器后交给原生
+// JSON 排版，去掉补出的行，只展示真实后缀。无法确认边界时等常规分页。
+function prettyTail(data: ByteRange) {
+  if (data.length <= chunkBytes) return;
+  const start = boundary(data, data.length - tailBytes, true);
+  const source = data.toString('utf8', start);
+  const containers: string[] = [];
+  let quoted = false;
+  let cut = 0;
+  for (let i = source.length - 1; i >= 0; i--) {
+    const c = source[i];
+    if (c === '"') {
+      let j = i;
+      while (j && source[j - 1] === '\\') j--;
+      if ((i - j) % 2 === 0) quoted = !quoted;
+    } else if (!quoted) {
+      if (c === '}' || c === ']') containers.push(c);
+      else if (c === '{' || c === '[') containers.pop();
+      else if (c === ',' && source.length - i >= 8192) {
+        cut = i + 1;
+        break;
+      }
+      if (containers.length > 128) return;
+    }
+  }
+  if (!containers.length || (!cut && !quoted)) return;
+  // 截在超长字符串内部时，最内层也需要占位键；保留足够余量再丢弃占位部分。
+  const prefix = containers.map((c, i) => c === ']' ? '[' :
+    i === containers.length - 1 && !quoted ? '{' : '{"":').join('');
+  try {
+    const pretty = JSON.stringify(JSON.parse(prefix + (quoted ? '"' : '') + source.slice(cut)), null, 2);
+    const suffix = pretty.split('\n').slice(containers.length).join('\n');
+    if (quoted && suffix.length < 4096 + containers.length * 2 + 8) return;
+    return excerpt(suffix);
+  } catch (error) {
+    if (!(error instanceof SyntaxError || error instanceof RangeError)) throw error;
+  }
 }
 
 function stringParts(data: ByteRange) {
@@ -161,6 +200,10 @@ function* toolParts(data: ByteRange, scan: JsonSegments, tail?: (text: string) =
       return;
     }
   }
+  if (tail) {
+    const suffix = prettyTail(data);
+    if (suffix) tail(suffix);
+  }
   yield* pretty(data, '', scan);
 }
 
@@ -176,7 +219,7 @@ function* coalesce(parts: Iterable<string>) {
   if (pending) yield pending;
 }
 
-export function largeText(store: Store, session: string, source: string, id: string, path: string, check?: () => void, tail?: (text: string) => void) {
+export function largeText(store: DatabaseConnection, session: string, source: string, id: string, path: string, check?: () => void, tail?: (text: string) => void) {
   if (source !== 'file_snapshot' && source !== 'args' && source !== 'output') return;
   const reader = source === 'file_snapshot'
     ? largeDiff(store, session, id, path, threshold, check)

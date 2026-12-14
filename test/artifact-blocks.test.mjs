@@ -6,6 +6,7 @@ import test from 'node:test';
 import { Store } from '../src/storage/db.ts';
 import { inflateRawSync, deflateRawSync } from 'node:zlib';
 import { artifactPage, cachedTableExport } from '../src/storage/artifact-blocks.ts';
+import { indexLogs } from '../src/storage/log-search.ts';
 import { largeText } from '../src/storage/artifact-text.ts';
 import { formatToolText, toolPageOffsets } from '../common/tool-text.ts';
 
@@ -19,7 +20,7 @@ function fixture(t) {
   const read = (kind, owner, page, params = {}, session = id) =>
     artifactPage(store, session, kind, owner, new URLSearchParams({ ...params, page: String(page) }));
   const count = () => store.get('SELECT count(*) AS n FROM artifact_blocks').n;
-  return { store, id, other, read, count };
+  return { store, home, id, other, read, count };
 }
 
 test('工具分块支持跳至末页，跨页保留换行和代理对，已建索引的正文不再整份读取', t => {
@@ -257,14 +258,14 @@ test('无缓存直达末页保留转义、代理对和命令尾注，精确结�
     const last = artifactPage(store, id, kind, event, new URLSearchParams('page=last'),
       undefined, value => frames.push(value.text));
     assert.deepEqual(last, { pages: offsets.length, text: expected.slice(offsets.at(-1)) });
-    assert.equal(frames.length, data.nested ? 0 : 1);
-    if (frames.length) {
-      assert.ok(frames[0].isWellFormed() && frames[0].length <= 4096);
-      assert.ok(expected.endsWith(frames[0]));
-    }
+    assert.equal(frames.length, 1);
+    assert.ok(frames[0].isWellFormed() && frames[0].length <= 4096);
+    assert.ok(expected.endsWith(frames[0]));
     assert.equal(count(), 0);
     assert.throws(() => read(kind, event, 'last', {}, other), { code: 40401 });
     assert.deepEqual(read(kind, event, offsets.length - 1), last);
+    read(kind, event, 0);
+    assert.ok(count() > 0);
     assert.deepEqual(artifactPage(store, id, kind, event, new URLSearchParams('page=last'),
       undefined, () => assert.fail('已缓存的末页无需发送临时片段')), last);
     store.run('DELETE FROM artifact_blocks');
@@ -287,4 +288,63 @@ test('大差异末尾片段按行截取，取消后释放游标，末页定位�
   assert.equal(last.text, '-END\r\n');
   assert.deepEqual(read('diff', 'tail', last.pages - 1, params), last);
   assert.throws(() => read('diff', 'tail', 'last', { ...params, path: 'other' }), { code: 40401 });
+});
+
+test('深层 JSON 的末尾片段逐字匹配完整排版，回翻 31 页后才需要建立分块', t => {
+  const { store, id, other, count, read } = fixture(t);
+  const items = Array.from({ length: 3000 }, (_, i) => ({
+    i, '键,\\"': [null, false, {}, { value: '},]"\\🌱\n'.repeat(100) + i }],
+  }));
+  const args = Array.from({ length: 24 }).reduce(child => ({ child }), { items, end: '最后一项' });
+  const owner = store.append(id, 'tool', 'tool_call', { args });
+  const expected = formatToolText(args);
+  const offsets = toolPageOffsets(expected);
+  const frames = [];
+  const last = artifactPage(store, id, 'args', owner, new URLSearchParams('page=last'), undefined, p => frames.push(p.text));
+  assert.equal(frames.length, 1);
+  assert.ok(frames[0].length > 3000 && frames[0].isWellFormed() && expected.endsWith(frames[0]));
+  assert.equal(last.pages, offsets.length);
+  assert.throws(() => read('args', owner, 'last', {}, other), { code: 40401 });
+  const probe = t.mock.method(store.db, 'prepare');
+  for (let i = offsets.length - 1; i >= offsets.length - 32; i--) {
+    assert.equal(read('args', owner, i).text, expected.slice(offsets[i], offsets[i + 1]));
+  }
+  assert.equal(count(), 0);
+  assert.ok(probe.mock.calls.every(c => !c.arguments[0].includes('payload_json')));
+  const page = offsets.length - 33;
+  assert.equal(read('args', owner, page).text, expected.slice(offsets[page], offsets[page + 1]));
+  assert.ok(count() > 0);
+});
+
+test('其他连接删除产物或本连接改写内容后，回翻不返回失效的末页窗口', t => {
+  const { store, home, id, read } = fixture(t);
+  const owner = store.append(id, 'tool', 'tool_call', { args: { content: 'x'.repeat(2200000) + 'original' } });
+  assert.match(read('args', owner, 'last').text, /original/);
+  store.run("UPDATE events SET payload_json=replace(payload_json,'original','modified') WHERE id=?", owner);
+  assert.match(read('args', owner, 'last').text, /modified/);
+  const writer = new Store(home, true);
+  try { writer.run('DELETE FROM events WHERE id=?', owner); }
+  finally { writer.close(); }
+  assert.throws(() => read('args', owner, 'last'), { code: 40401 });
+});
+
+test('后台索引提交和新消息不影响末页回翻，替换同名快照后丢弃旧页', t => {
+  const { store, home, id, read, count } = fixture(t);
+  const owner = store.append(id, 'tool', 'tool_result', { output: '构建通过🌱\n'.repeat(150000) });
+  const { pages } = read('output', owner, 'last');
+  const writer = new Store(home, true);
+  try {
+    assert.ok(indexLogs(writer));
+    writer.append(id, 'assistant', 'assistant_message', { content: '消息' });
+    assert.ok(read('output', owner, pages - 2).text.includes('构建通过'));
+    assert.equal(count(), 0);
+    const replace = end => writer.run("INSERT OR REPLACE INTO file_snapshots VALUES('big',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?)",
+      id, '+line\n'.repeat(400000) + end, new Date().toISOString());
+    const params = { source: 'file_snapshot', path: 'file.ts' };
+    replace('before');
+    assert.match(read('diff', 'big', 'last', params).text, /before$/);
+    replace('after');
+    assert.match(read('diff', 'big', 'last', params).text, /after$/);
+    assert.equal(count(), 0);
+  } finally { writer.close(); }
 });

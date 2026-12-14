@@ -19,7 +19,7 @@
     "verify:smoke": "node scripts/verify-smoke.mjs",
     "benchmark:preview-memory": "npm run build:main && electron scripts/benchmark-preview-memory.mjs",
     "benchmark:export": "npm run build:main && electron scripts/benchmark-export.mjs",
-    "benchmark:structured": "npm run build:main && electron scripts/benchmark-structured.mjs && electron scripts/benchmark-structured.mjs --table && electron scripts/benchmark-structured.mjs --deep && electron scripts/benchmark-structured.mjs --middle",
+    "benchmark:structured": "npm run build:main && electron scripts/benchmark-structured.mjs && electron scripts/benchmark-structured.mjs --table && electron scripts/benchmark-structured.mjs --deep && electron scripts/benchmark-structured.mjs --middle && electron scripts/benchmark-structured.mjs --last",
     "benchmark:index": "npm run build:main && electron scripts/benchmark-index.mjs && electron scripts/benchmark-index.mjs --active && electron scripts/benchmark-index.mjs --distinct",
     "benchmark:search": "npm run build:main && electron scripts/benchmark-search.mjs",
     "benchmark:writes": "npm run build:main && electron scripts/benchmark-writes.mjs",

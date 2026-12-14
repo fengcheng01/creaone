@@ -11,7 +11,8 @@ app.setPath('userData', home);
 app.setPath('sessionData', home);
 const table = process.argv.includes('--table');
 const middle = process.argv.includes('--middle');
-const deep = middle || process.argv.includes('--deep');
+const tail = process.argv.includes('--last');
+const deep = tail || middle || process.argv.includes('--deep');
 const mib = n => +(n / 1048576).toFixed(1);
 
 function seed() {
@@ -44,14 +45,35 @@ void app.whenReady().then(async () => {
   const start = performance.now();
   try {
     const frames = [];
-    const target = middle ? 1300 : 0;
+    const target = tail ? 'last' : middle ? 1300 : 0;
     const first = await page(target, '', value => frames.push({ value, ms: Math.round(performance.now() - start) }));
     sample();
     const completeMs = Math.round(performance.now() - start);
     assert.equal(frames.length, 1);
     const firstMs = frames[0].ms;
-    assert.deepEqual(frames[0].value, table ? { rows: first.rows } : { text: first.text });
+    if (tail) {
+      assert.ok(frames[0].value.text.includes('"done": "END"'));
+      assert.ok(frames[0].value.text.length <= 4096);
+    } else assert.deepEqual(frames[0].value, table ? { rows: first.rows } : { text: first.text });
+    const back = performance.now();
+    const previous = [];
+    if (tail) {
+      for (let n = 2; n <= 21; n++) previous.push(await page(first.pages - n));
+    }
+    const backMs = tail ? +(performance.now() - back).toFixed(2) : undefined;
+    if (tail) {
+      clearInterval(timer);
+      const db = new Store(home, true);
+      try { assert.equal(db.get('SELECT count(*) AS n FROM artifact_blocks').n, 0); }
+      finally { db.close(); }
+      await page(0);
+      for (const [i, item] of previous.entries()) assert.deepEqual(await page(first.pages - i - 2), item);
+    }
     const last = await page(first.pages - 1);
+    if (tail) {
+      assert.deepEqual(first, last);
+      assert.ok((previous[0].text + last.text).endsWith(frames[0].value.text));
+    }
     const jump = performance.now();
     if (deep) {
       for (let i = 1; i <= 20; i++) {
@@ -67,13 +89,13 @@ void app.whenReady().then(async () => {
       assert.equal(last.rows.at(-1).score, 999);
       assert.equal(first.chartRows.length, 12);
     } else {
-      assert.ok(first.text.includes('构建通过'));
+      if (!tail) assert.ok(first.text.includes('构建通过'));
       if (middle) assert.equal((await page(target)).text, first.text);
       if (deep) assert.ok(last.text.includes('"done": "END"') && last.text.endsWith('\n}'));
       else assert.ok(last.text.endsWith('"done": "END"\n}'));
     }
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
-      table, deep, middle, jumpsMs, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), firstMs, completeMs, pages: first.pages,
+      table, deep, middle, tail, backMs, jumpsMs, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), firstMs, completeMs, pages: first.pages,
     }));
     if (table) {
       const filtered = await page(0, '&q=row-99&column=score&dir=desc');
@@ -89,6 +111,7 @@ void app.whenReady().then(async () => {
   console.error(error);
   return 1;
 }).then(code => {
-  rmSync(home, { recursive: true, force: true });
+  try { rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+  catch (error) { console.error(error); code = 1; }
   app.exit(code);
 });
