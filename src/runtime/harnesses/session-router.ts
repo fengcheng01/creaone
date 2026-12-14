@@ -316,13 +316,26 @@ export class SessionRouter {
     let text = '';
     let reasoning = '';
     let externalId = '';
+    let textGap = false;
     const approvals = new AbortController();
     const watched = new Map<string, ReturnType<Snapshots['watchExternal']>>();
     const emit = <K extends TurnSignal>(
       type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>,
     ) => {
       const payload = { ...scope, ...data };
-      if (type === 'text_delta' && 'delta' in data) text += data.delta;
+      if (type === 'text_delta' && 'delta' in data) {
+        const delta = String(data.delta ?? '');
+        // 工具调用后模型重新开口时补一个空行：外部引擎的文本块不带前导换行，
+        // 直接拼接会把多段说明粘成一句（内置引擎的 emitText 也是同样处理）。
+        if (textGap && text && !text.endsWith('\n\n') && !/^\s*\n/u.test(delta) && delta.trim()) {
+          const separator = text.endsWith('\n') ? '\n' : '\n\n';
+          text += separator;
+          this.publish('text_delta', { ...scope, delta: separator });
+        }
+        textGap = false;
+        text += delta;
+      }
+      if (type === 'tool_call' || type === 'tool_result') textGap = true;
       if (type === 'reasoning_delta' && 'delta' in data) reasoning += data.delta;
       const eventId = type === 'tool_call' || type === 'tool_result' ? this.store.append(sessionId, 'tool', type, payload) : undefined;
       this.publish(type, payload as StreamEvents[K], undefined, eventId);
