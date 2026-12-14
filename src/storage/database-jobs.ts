@@ -1,8 +1,10 @@
 import { Worker } from 'node:worker_threads';
-import type { ArtifactPreview } from '../shared/contract.ts';
+import type { ArtifactPreview, Input } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 
 export type DatabaseJob =
+  | { type: 'versionStorage'; sessionId: string; input: Input<'versionStorage'> }
+  | { type: 'versionMove'; sessionId: string; input: Input<'versionMove'> }
   | { type: 'page'; sessionId: string; kind: 'args' | 'output' | 'diff' | 'table'; id: string; query: string }
   | { type: 'versions'; sessionId: string; path: string }
   | { type: 'compare' | 'versionBytes'; base?: string; sessionId: string; path: string; version: string }

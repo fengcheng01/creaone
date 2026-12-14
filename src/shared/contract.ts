@@ -614,6 +614,18 @@ export const setModelContextWindowSchema = z.strictObject({
 });
 
 export const schemas = {
+  versionStorage: z.strictObject({
+    keep: z.number().int().min(0).max(1000).optional(),
+    days: z.number().int().min(0).max(3650).optional(),
+    action: z.enum(['preview', 'save', 'clean']).default('preview'),
+    plan: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  }),
+  versionMove: z.strictObject({
+    path: z.string().min(1).max(4096),
+    destination: z.string().min(1).max(4096).optional(),
+    action: z.enum(['search', 'check', 'link', 'unlink']),
+    digest: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  }),
   versionFile: z.strictObject({ path: z.string().min(1).max(4096), version: id, base: id.optional() }),
   createVersion: z.strictObject({
     path: z.string().min(1).max(4096), version: id, destination: z.string().trim().min(1).max(4096).optional(),
@@ -1210,7 +1222,32 @@ export interface RuntimeConfig {
   token: string;
 }
 
+export interface VersionStorage {
+  keep: number; days: number; plan: string;
+  backups: number; contents: number; protectedBytes: number;
+  affected: string[];
+  affectedCount: number;
+  count: number; eligible: number; reclaimable: number; removed: number; released: number;
+  incomplete: boolean;
+}
+
+export interface MoveResult {
+  candidates: string[];
+  limited?: boolean;
+  digest?: string;
+  matched?: boolean;
+  path?: string;
+}
+
+export interface SheetChanges {
+  name: string;
+  status: 'added' | 'removed' | 'changed' | 'same';
+  count: number;
+  cells: { address: string; before: string | null; after: string | null }[];
+}
+
 export interface FileVersion {
+  origin?: string;
   id: string;
   source: 'write' | 'export' | 'restore' | 'copy' | 'git' | 'before' | 'mention';
   createdAt: string;
@@ -1222,6 +1259,8 @@ export interface FileVersion {
 }
 
 export interface FileVersions {
+  origins?: string[];
+  movedTo?: string;
   path: string;
   missing: boolean;
   items: FileVersion[];
@@ -1229,6 +1268,8 @@ export interface FileVersions {
 }
 
 export interface VersionDiff {
+  sheets?: SheetChanges[];
+  excelNotice?: string;
   missing?: boolean;
   currentHash: string;
   versionHash: string;

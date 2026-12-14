@@ -314,6 +314,7 @@ export async function startRuntime({
   }
   const deletingWorkspaces = new Set<string>();
   const deletingSessions = new Set<string>();
+  const cleaningVersions = new Set<string>();
   // 跨引擎统一的会话标题自动总结服务（内置引擎 / 外部引擎 / 编排流水线共用，关闭前统一等待）。
   const titles = new SessionTitleService({ store, models, publish: publishTurn, signal: shutdown.signal });
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
@@ -353,6 +354,7 @@ export async function startRuntime({
 
   /** 会话或其所属工作空间正在删除、或运行时正在关闭时拒绝继续使用该会话（不含活跃轮次/流水线限制）。 */
   function assertSessionNotDeleting(id: string, workspaceId: string) {
+    if (cleaningVersions.has(id)) throw new ApiError(40901, '正在清理历史副本，请稍后重试');
     if (shutdown.signal.aborted || deletingSessions.has(id) || deletingWorkspaces.has(workspaceId)) {
       throw new ApiError(40301, '会话、工作空间或运行时正在关闭');
     }
@@ -502,7 +504,7 @@ export async function startRuntime({
         if (deletingWorkspaces.has(id)) throw new ApiError(40301, '该工作空间正在删除');
         store.workspace(id);
         const sessions = store.sessions(id);
-        if (sessions.some(({ id }) => deletingSessions.has(id) || (agent.isActive(id) && !pipeline.hasActiveRun(id)))) {
+        if (sessions.some(({ id }) => deletingSessions.has(id) || cleaningVersions.has(id) || (agent.isActive(id) && !pipeline.hasActiveRun(id)))) {
           throw new ApiError(40301, '请先停止该工作空间中的任务');
         }
         deletingWorkspaces.add(id);
@@ -602,6 +604,7 @@ export async function startRuntime({
     }
 
     if (resource === 'sessions') {
+      if (id && method !== 'GET' && cleaningVersions.has(id)) throw new ApiError(40901, '正在清理历史副本，请稍后重试');
       if (count === 1 && method === 'GET') {
         const query = url.searchParams.get('q') ?? '';
         if (query.length > 512) throw badRequest();
@@ -626,7 +629,7 @@ export async function startRuntime({
       }
       if (count === 2 && method === 'DELETE' && id) {
         const { workspaceId } = store.session(id);
-        if (deletingWorkspaces.has(workspaceId) || deletingSessions.has(id) || (agent.isActive(id) && !pipeline.hasActiveRun(id))) {
+        if (deletingWorkspaces.has(workspaceId) || deletingSessions.has(id) || cleaningVersions.has(id) || (agent.isActive(id) && !pipeline.hasActiveRun(id))) {
           throw new ApiError(40301, '请先停止该会话中的任务');
         }
         deletingSessions.add(id);
@@ -852,6 +855,28 @@ export async function startRuntime({
           ? await exportExcelToWorkspace(root, await readBody(req, schemas.exportExcel), context)
           : await exportWordToWorkspace(root, await readBody(req, schemas.exportWord), context);
         return send(res, result);
+      }
+      if (count === 4 && id && action === 'versions' && method === 'POST' && (nested === 'storage' || nested === 'move')) {
+        const job: DatabaseJob = nested === 'storage'
+          ? { type: 'versionStorage', sessionId: id, input: await readBody(req, schemas.versionStorage) }
+          : { type: 'versionMove', sessionId: id, input: await readBody(req, schemas.versionMove) };
+        const { workspaceId } = store.session(id);
+        assertSessionNotDeleting(id, workspaceId);
+        const clean = job.input.action === 'clean';
+        if (clean || job.input.action === 'link' || job.input.action === 'unlink') {
+          if (agent.isActive(id) || orchestrator.hasActiveTasks(id) || pipeline.hasActiveRun(id) ||
+              (clean && (mutations > 1 || queues.get(id).items.length))) {
+            throw new ApiError(40901, '请在任务及文件操作结束后重试');
+          }
+        }
+        if (clean) cleaningVersions.add(id);
+        try {
+          const result = await queryDatabase(res, job);
+          store.session(id);
+          return send(res, result);
+        } finally {
+          if (clean) cleaningVersions.delete(id);
+        }
       }
       if (count === 4 && id && action === 'versions' && method === 'POST' && nested === 'compare') {
         const input = await readBody(req, schemas.versionFile);

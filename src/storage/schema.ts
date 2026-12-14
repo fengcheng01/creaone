@@ -184,6 +184,16 @@ const schema = /* sql */ `
   CREATE TRIGGER IF NOT EXISTS refresh_file_checkpoint AFTER UPDATE OF files_json,after_tree,session_id ON git_checkpoints BEGIN
     INSERT OR REPLACE INTO file_checkpoint_pending VALUES(new.id,new.session_id,hex(randomblob(12)));
   END;
+  CREATE TABLE IF NOT EXISTS version_retention (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    keep_count INTEGER NOT NULL, days INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS file_moves (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    origin TEXT NOT NULL, destination TEXT NOT NULL, created_at TEXT NOT NULL,
+    UNIQUE(session_id,origin)
+  );
+  CREATE INDEX IF NOT EXISTS file_moves_target ON file_moves(session_id,destination);
   CREATE TABLE IF NOT EXISTS file_source_progress (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, seq INTEGER NOT NULL
   );

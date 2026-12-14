@@ -3,6 +3,7 @@ import { Copy, GitCompareArrows, History, MessagesSquare, RotateCcw } from "luci
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type { FileVersion, FileVersions, VersionDiff } from "../types/contract";
+import { MovePanel, WorkbookChanges } from "./VersionTools";
 import { fileSize } from "../utils/fileCatalog";
 
 const labels = { write: "文件写入", export: "导出文件", restore: "恢复版本", copy: "另存副本", before: "修改前", git: "Git 检查点", mention: "回复提及" };
@@ -31,13 +32,14 @@ export function FileVersionPanel(props: Props) {
 
   if (error) return <div role="alert">{error}<button type="button" onClick={() => setRetry(n => n + 1)}>重试</button></div>;
   if (!list) return <small role="status">正在查找版本…</small>;
-  if (!list.items.length) return <small>未找到此文件的历史记录。只有能还原完整内容的版本可以比较和恢复。</small>;
+  if (!list.items.length && !list.movedTo && !list.origins?.length) return <small>未找到此文件的历史记录。只有能还原完整内容的版本可以比较和恢复。</small>;
   const choices = list.items.filter(item => item.version);
   const number = (item: FileVersion) => "V" + (choices.length - choices.indexOf(item));
   const base = choices.find(item => item.id === baseId);
   const toggle = (id: string, mode: Mode) => setSelected(old => old?.id === id && old.mode === mode ? undefined : { id, mode });
   return <div className="file-versions">
-    {list.missing && <p>{choices.length ? "可找回到原路径，也可另存副本。" : "没有可找回的完整版本。"}</p>}
+    <MovePanel sessionId={sessionId} path={path} list={list} refresh={() => { setSelected(undefined); setBaseId(""); setRetry(n => n + 1); }} />
+    {list.missing && !list.movedTo && <p>{choices.length ? "可找回到原路径，也可另存副本。" : "没有可找回的完整版本。"}</p>}
     {choices.length >= 2 && <label className="version-base">比较基准
       <select aria-label="比较基准" value={base?.id ?? ""} onChange={event => { setBaseId(event.target.value); setSelected(undefined); }}>
         <option value="">{list.missing ? "选择一个历史版本" : "当前文件"}</option>
@@ -51,6 +53,7 @@ export function FileVersionPanel(props: Props) {
         {item.reverted && <span>已撤销</span>}
         <time>{date.format(new Date(item.createdAt))}</time>
       </div>
+      {item.origin && <small>来自 {item.origin}</small>}
       {item.task && <p>{item.task}</p>}
       <div className="version-actions">
         {item.turnId && <button type="button" onClick={() => setSourceTask({ sessionId, path, turnId: item.turnId!, callId: item.callId })}>
@@ -175,7 +178,7 @@ function Comparison({ sessionId, path, item, onRestored, mode, base, name, from,
   if (result.currentHash === result.versionHash) return <small>{from} 与 {to} 内容相同</small>;
   return <div className="version-comparison" ref={region}>
     <div>{from} {fileSize(result.currentBytes)} → {to} {fileSize(result.versionBytes)}</div>
-    {result.diff ? <pre>{result.diff.split("\n").map((line, i) =>
+    {result.sheets ? <WorkbookChanges sheets={result.sheets} /> : result.excelNotice ? <p>{result.excelNotice}</p> : result.diff ? <pre>{result.diff.split("\n").map((line, i) =>
       <span key={i} data-sign={line[0]}>{line + "\n"}</span>)}</pre>
       : <p>文件内容不同。二进制、较大或复杂的文件不显示逐行差异。</p>}
     {result.truncated && <p>仅显示部分差异。</p>}

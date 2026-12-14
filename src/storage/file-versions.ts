@@ -1,12 +1,14 @@
+import { Worker } from 'node:worker_threads';
 import { join, relative, sep } from 'node:path';
 import { applyPatch, formatPatch, structuredPatch } from 'diff';
 import { fileInfo, isPortablePathSegment, sessionFileTarget, within, workspacePath } from '../platform/paths.ts';
-import type { FileVersion, FileVersions, VersionDiff } from '../shared/contract.ts';
+import type { FileVersion, FileVersions, SheetChanges, VersionDiff } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
 import { readFileState, hash } from './file-state.ts';
 import { detectGitRepo, git } from './git-checkpoints.ts';
 import { indexCheckpointPaths, indexFileSources, sourcePath } from './file-sources.ts';
+import { movedFrom, movesTo } from './file-moves.ts';
 import { hasContent, readContent } from './version-content.ts';
 
 const limit = 20 * 1024 * 1024;
@@ -26,6 +28,40 @@ function locate(store: Store, home: string, sid: string, path: string) {
 }
 
 export function fileVersions(store: Store, home: string, sid: string, path: string, check?: () => void): FileVersions {
+  const { root, name } = locate(store, home, sid, path);
+  const history = versionsAt(store, home, sid, path, check);
+  const move = movedFrom(store, sid, name);
+  const label = (value: string) => root ? value : relative(join(home, 'exports', sid), value);
+  if (move) {
+    history.movedTo = label(move.destination);
+    history.items = history.items.filter(item => item.createdAt > move.created);
+  }
+  const aliases = movesTo(store, sid, name);
+  if (!aliases.length) return history;
+  history.origins = aliases.map(alias => label(alias.origin));
+  for (const alias of aliases) {
+    check?.();
+    let previous: FileVersions;
+    try { previous = versionsAt(store, home, sid, alias.origin, check); }
+    catch (error) {
+      if (!(error instanceof ApiError) || error.code !== 40301) throw error;
+      history.limited = true;
+      continue;
+    }
+    for (const entry of previous.items) {
+      if (entry.createdAt > alias.created) continue;
+      history.items.push({ ...entry, origin: label(alias.origin), id: alias.id + '/' + entry.id,
+        version: entry.version && alias.id + '/' + entry.version });
+    }
+    history.limited ||= previous.limited;
+  }
+  history.items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  history.limited ||= history.items.length > 200;
+  history.items = history.items.slice(0, 200);
+  return history;
+}
+
+function versionsAt(store: Store, home: string, sid: string, path: string, check?: () => void): FileVersions {
   const { root, target, name } = locate(store, home, sid, path);
   const items: FileVersion[] = [];
   const max = 200;
@@ -48,14 +84,21 @@ export function fileVersions(store: Store, home: string, sid: string, path: stri
   // 写前副本必须与该次写入的结果哈希吻合。外部编辑打断连续性时保留独立的写前版本。
   const copies = new Map<string, string>();
   const writes = new Set(rows.map(row => row.after));
-  for (const row of rows) if (row.backup && row.before) copies.set(row.before, 'backup:' + row.id);
+  for (const row of rows) {
+    if (!row.before || !row.backup) continue;
+    try {
+      const expected = join(home, 'snapshots', sid, row.turn, row.id + '.bak');
+      if (expected !== row.backup || !fileInfo(workspacePath(home, expected, true))?.isFile()) row.backup = null;
+    } catch { row.backup = null; }
+    if (row.backup) copies.set(row.before, 'backup:' + row.id);
+  }
   for (const row of rows) {
     check?.();
     const source = value('snapshot', row.id);
     const content = row.after && hasContent(home, sid, row.after) ? 'content:' + row.id : undefined;
     const common = { createdAt: row.created, reverted: Boolean(row.reverted) };
     items.push({
-      ...common, id: row.id, turnId: row.turn, source: source === 'export' || source === 'restore' || source === 'copy' ? source : 'write', version: content ?? copies.get(row.after) ?? (row.patch && row.after ? 'patch:' + row.id : undefined),
+      ...common, id: row.id, turnId: row.turn, source: source === 'export' || source === 'restore' || source === 'copy' ? source : 'write', version: content ?? copies.get(row.after) ?? (row.patch && row.after && (!row.before || row.backup) ? 'patch:' + row.id : undefined),
       callId: value('call', row.id) ?? (call.get(sid, row.turn, target)?.value as string | undefined),
     });
     if (row.backup && !writes.has(row.before)) {
@@ -90,8 +133,18 @@ export function fileVersions(store: Store, home: string, sid: string, path: stri
   return { path: relative(root ?? join(home, 'exports', sid), target), missing: !fileInfo(target), items: items.slice(0, max), limited: limited || items.length > max };
 }
 
-export async function readVersion(store: Store, home: string, sid: string, path: string, version: string) {
+export async function readVersion(store: Store, home: string, sid: string, path: string, version: string): Promise<{ target: string; bytes: Buffer }> {
   const { root, target, name } = locate(store, home, sid, path);
+  if (version.includes('/')) {
+    const [link, key, invalidKey] = version.split('/');
+    const alias = movesTo(store, sid, name).find(item => item.id === link);
+    if (!alias || !key || invalidKey !== undefined) throw unavailable();
+    const entry = versionsAt(store, home, sid, alias.origin).items.find(item => item.version === key && item.createdAt <= alias.created);
+    if (!entry) throw unavailable();
+    const saved = await readVersion(store, home, sid, alias.origin, key);
+    if (movedFrom(store, sid, alias.origin)?.destination !== name) throw invalid();
+    return { target, bytes: saved.bytes };
+  }
   const [type, id, extra] = version.split(':');
   if (extra !== undefined || !id || !isPortablePathSegment(id)) throw unavailable();
   if (type === 'backup' || type === 'patch' || type === 'content') {
@@ -138,7 +191,23 @@ export async function readVersion(store: Store, home: string, sid: string, path:
   return { target, bytes };
 }
 
-export async function compareVersion(store: Store, home: string, sid: string, path: string, version: string, base?: string): Promise<VersionDiff> {
+// 解析不可信的压缩工作簿时隔离堆和执行时间，失败仍可按摘要比较、恢复。
+function compareExcel(before: Buffer, after: Buffer, check?: () => void) {
+  return new Promise<SheetChanges[] | undefined>((resolve, reject) => {
+    const url = new URL(import.meta.url.endsWith('.ts') ? './excel-diff-worker.ts' : './excel-diff-worker.js', import.meta.url);
+    const worker = new Worker(url, { workerData: { before, after }, resourceLimits: { maxOldGenerationSizeMb: 224 } });
+    const deadline = Date.now() + 12000;
+    const timer = setInterval(() => {
+      try { check?.(); } catch (error) { reject(error); void worker.terminate(); }
+      if (Date.now() >= deadline) void worker.terminate();
+    }, 100);
+    worker.once('message', result => { resolve(result); void worker.terminate(); });
+    worker.once('error', () => resolve(undefined));
+    worker.once('exit', () => { clearInterval(timer); resolve(undefined); });
+  });
+}
+
+export async function compareVersion(store: Store, home: string, sid: string, path: string, version: string, base?: string, check?: () => void): Promise<VersionDiff> {
   const { target, bytes } = await readVersion(store, home, sid, path, version);
   if (locate(store, home, sid, path).target !== target) throw invalid();
   if (base === version) {
@@ -151,7 +220,15 @@ export async function compareVersion(store: Store, home: string, sid: string, pa
     currentHash: hash(current), versionHash: hash({ bytes, mode: 0 }),
     currentBytes: current.bytes.length, versionBytes: bytes.length,
   };
-  if (result.currentHash === result.versionHash || Math.max(current.bytes.length, bytes.length) > 512 * 1024 ||
+  if (result.currentHash === result.versionHash) return result;
+  if (/\.xlsx$/iu.test(target)) {
+    if (Math.max(current.bytes.length, bytes.length) <= 8 * 1024 * 1024) {
+      result.sheets = await compareExcel(current.bytes, bytes, check);
+    }
+    if (!result.sheets) result.excelNotice = '工作簿过大、过于复杂或无法解析，仅比较大小和内容摘要。';
+    return result;
+  }
+  if (Math.max(current.bytes.length, bytes.length) > 512 * 1024 ||
       current.bytes.includes(0) || bytes.includes(0)) return result;
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   let from: string, to: string;

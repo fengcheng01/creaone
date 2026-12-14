@@ -8,7 +8,7 @@ export type {
   AcpHarnessPreset, AgentRuntimeConfig, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, ApiType,
   AttachmentInput, AttachmentKind, AttachmentMeta, BrowserActionType, BrowserElementInfo, BrowserMode,
   BrowserSessionState, CancelTaskResult, CheckUpdateInput, CheckpointCreatedPayload, CompactSessionResult,
-  DeliverableAction, DeliverableInfo, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff, ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
+  VersionStorage, MoveResult, SheetChanges, DeliverableAction, DeliverableInfo, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff, ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
   GitCheckpoint, GitCheckpointFile, HandoffMode, HarnessCapabilities, HarnessId, HarnessInfo,
   HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, McpStatus,

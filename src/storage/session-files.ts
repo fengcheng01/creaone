@@ -32,7 +32,7 @@ export function sessionFiles(store: Store, home: string, sessionId: string, chec
       const target = sessionFileTarget(rootPath, home, sessionId, input);
       const key = keyOf(target);
       const stat = fileInfo(target);
-      if (!stat && historyDate && !deleted.has(key)) {
+      if (!stat && historyDate && !moved.has(key) && !deleted.has(key)) {
         deleted.set(key, { path: relative(base, target), source, modified: Date.parse(historyDate), bytes: 0 });
       }
       if (missingOnly || !stat?.isFile()) return;
@@ -45,6 +45,12 @@ export function sessionFiles(store: Store, home: string, sessionId: string, chec
       files.set(key, item);
     } catch { /* 已移走、已撤销或未授权的文件不提供操作入口。 */ }
   };
+  const moved = new Set<string>();
+  for (const row of store.db.prepare('SELECT origin,destination,created_at FROM file_moves WHERE session_id=?').iterate(sessionId)) {
+    check?.();
+    moved.add(keyOf(resolve(base, String(row.origin))));
+    add(row.destination, rootPath ? 'modified' : 'export', undefined, String(row.created_at));
+  }
   if (!rootPath) {
     if (!isPortablePathSegment(sessionId)) return { files: [], deleted: [], limited };
     const folder = workspacePath(home, join('exports', sessionId), true);

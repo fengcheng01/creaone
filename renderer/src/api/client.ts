@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
+import type { VersionStorage, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -470,6 +470,18 @@ class CreaOneApiClient {
   public resolveWrite(sessionId: string, id: string, input: Input<"recoverWrite">): Promise<{ applied: boolean }> {
     return this.request(`/sessions/${encodeURIComponent(sessionId)}/write-recovery/${encodeURIComponent(id)}`, {
       method: "POST", body: JSON.stringify(input)
+    });
+  }
+
+  public versionStorage(sessionId: string, input: Input<"versionStorage">, signal?: AbortSignal) {
+    return this.request<VersionStorage>(`/sessions/${encodeURIComponent(sessionId)}/versions/storage`, {
+      method: "POST", signal, body: JSON.stringify(input)
+    });
+  }
+
+  public versionMove(sessionId: string, input: Input<"versionMove">, signal?: AbortSignal) {
+    return this.request<MoveResult>(`/sessions/${encodeURIComponent(sessionId)}/versions/move`, {
+      method: "POST", signal, body: JSON.stringify(input)
     });
   }
 

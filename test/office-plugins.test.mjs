@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -67,6 +67,40 @@ test('个人会话通过接口导出报告，拒绝越界文件名', async t => 
   assert.ok(files.every(f => f.source === 'export'));
   const rejected = await request('/sessions/' + session.id + '/export/excel', 'POST', { ...sheet, fileName: '../outside.xlsx' });
   assert.equal(rejected.code, 40301);
+});
+
+test('个人导出改名后关联版本，清理需要有效的预览计划，保留历史比较与恢复', async t => {
+  const { start, home } = sandbox(t);
+  const { api, request } = await start();
+  const session = await api('/sessions', 'POST', { workspaceId: 'personal', scene: 'office' });
+  const route = '/sessions/' + session.id;
+  const sheet = { title: '汇总', columns: ['数量'], rows: [{ 数量: 3 }] };
+  const { filePath } = await api(route + '/export/excel', 'POST', sheet);
+  const original = readFileSync(filePath);
+  await api(route + '/export/excel', 'POST', { ...sheet, rows: [{ 数量: 5 }] });
+  const destination = '改名.xlsx';
+  const target = join(home, 'exports', session.id, destination);
+  renameSync(filePath, target);
+  const versions = route + '/versions';
+  const input = { path: '汇总.xlsx', destination };
+  const { digest } = await api(versions + '/move', 'POST', { ...input, action: 'check' });
+  await api(versions + '/move', 'POST', { ...input, action: 'link', digest });
+  const storage = versions + '/storage';
+  const draft = await api(storage, 'POST', { action: 'save', keep: 1 });
+  assert.equal(draft.eligible, 1);
+  assert.deepEqual(draft.affected, [destination]);
+  assert.equal((await request(storage, 'POST', { action: 'clean' })).code, 40901);
+  assert.equal((await request(storage, 'POST', { action: 'clean', plan: draft.plan, keep: -1 })).code, 40001);
+  const cleaned = await api(storage, 'POST', { action: 'clean', plan: draft.plan });
+  assert.equal(cleaned.released, original.length);
+  const { items } = await api(versions + '?path=' + encodeURIComponent(destination));
+  assert.equal(items[1].origin, input.path);
+  const pick = { path: destination, version: items[1].version };
+  const { currentHash, versionHash, sheets } = await api(versions + '/compare', 'POST', pick);
+  assert.deepEqual(sheets[0].cells, [{ address: 'A2', before: '5', after: '3' }]);
+  await api(versions + '/restore', 'POST', { ...pick, currentHash, versionHash });
+  assert.deepEqual(readFileSync(target), original);
+  assert.equal(existsSync(filePath), false);
 });
 
 test('项目导出接口保存二进制快照并可还原覆盖前的字节', async t => {

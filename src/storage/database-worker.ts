@@ -45,6 +45,14 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
       });
       return { pending };
     }
+    case 'versionStorage': {
+      const { versionStorage } = await import('./version-storage.ts');
+      return versionStorage(store, workerData, job.sessionId, job.input, check);
+    }
+    case 'versionMove': {
+      const { versionMove } = await import('./file-moves.ts');
+      return versionMove(store, workerData, job.sessionId, job.input, check);
+    }
     case 'versions': {
       const { fileVersions } = await import('./file-versions.ts');
       return fileVersions(store, workerData, job.sessionId, job.path, check);
@@ -54,7 +62,7 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
       const { compareVersion, readVersion } = await import('./file-versions.ts');
       check();
       return job.type === 'compare'
-        ? compareVersion(store, workerData, job.sessionId, job.path, job.version, job.base)
+        ? compareVersion(store, workerData, job.sessionId, job.path, job.version, job.base, check)
         : readVersion(store, workerData, job.sessionId, job.path, job.version);
     }
     case 'files': {
