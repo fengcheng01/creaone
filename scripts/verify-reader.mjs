@@ -37,7 +37,14 @@ try {
   }), /cancel/);
   assert.equal(db.get('SELECT count(*) n FROM artifact_blocks').n, 0);
   primary.db.exec('VACUUM');
+  const snippets = [];
+  const last = artifactPage(db, session, 'output', event, new URLSearchParams('page=last'), undefined,
+    part => snippets.push(part.text));
+  assert.equal(snippets.length, 1);
+  assert.ok(formatToolText(output).endsWith(snippets[0]));
+  assert.equal(db.get('SELECT count(*) n FROM artifact_blocks').n, 0);
   const first = page(0);
+  assert.deepEqual(last, page(first.pages - 1));
   const parts = Array.from({ length: first.pages }, (_, i) => page(i).text);
   assert.ok(parts.join('') === formatToolText(output));
   if (db.incrementalReader) {

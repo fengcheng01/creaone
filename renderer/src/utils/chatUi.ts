@@ -223,3 +223,43 @@ export function timelineTimestamps(entries: readonly Pick<ChatEntry, "createdAt"
     return previous;
   });
 }
+
+const toolActions = new Map(Object.entries({
+  list_dir: "查看目录", search_files: "查找文件", search_text: "搜索内容",
+  read_file: "读取文件", write_file: "写入文件", patch_file: "修改文件", edit_file: "编辑文件",
+  run_shell: "执行命令", spawn_subagent: "调度子代理", emit_table_preview: "生成表格",
+  emit_review_checklist: "生成评审清单"
+}));
+
+export function toolAction(name: string) {
+  return toolActions.get(name) ?? formatToolDisplayName(name);
+}
+
+/** 只统计已收到的步骤。模型尚未规划的工具调用没有可靠的总数。 */
+export function summarizeTrace(tools: ChatEntry["toolCalls"], agents: ChatEntry["subagents"], waiting: boolean) {
+  const steps = agents?.length ? [...agents, ...tools] : tools;
+  if (!steps.length) return null;
+  const counts = { running: 0, done: 0, error: 0, interrupted: 0 };
+  let action = "";
+  for (const step of steps) {
+    counts[step.status]++;
+    if (step.status === "running") {
+      if ("toolName" in step) {
+        const verb = toolActions.get(step.toolName);
+        action = verb ? `正在${verb}` : `正在执行 · ${formatToolDisplayName(step.toolName)}`;
+      } else action = "子代理调研中";
+    }
+  }
+  const state = waiting ? "waiting" : counts.running ? "running" : counts.error ? "error"
+    : counts.interrupted ? "interrupted" : "done";
+  const label = waiting ? "等待确认" : counts.running ? action
+    : state === "done" ? `已完成 ${steps.length} 步` : `共 ${steps.length} 步`;
+  const details = [
+    !waiting && counts.running > 1 && `${counts.running} 项进行中`,
+    (waiting || counts.running) && counts.done && `已完成 ${counts.done} 步`,
+    counts.error && `${counts.error} 项失败`,
+    counts.interrupted && `${counts.interrupted} 项中断`,
+    agents?.length && `${agents.length} 个子代理`
+  ].filter(Boolean).join(" · ");
+  return { state, label, details, marks: steps.slice(-10).map(step => step.status) };
+}

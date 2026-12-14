@@ -180,6 +180,28 @@ const schema = /* sql */ `
     owner_id TEXT NOT NULL, path TEXT NOT NULL, bytes INTEGER NOT NULL,
     UNIQUE(session_id,source,owner_id,path)
   );
+  -- 后台日志索引和新增消息不改变既有正文。仅在旧事件或快照被改写、替换或删除时废弃回翻页。
+  CREATE TABLE IF NOT EXISTS artifact_revision (
+    id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL
+  );
+  INSERT OR IGNORE INTO artifact_revision VALUES(1,1);
+  ${(['events', 'file_snapshots'] as const).map(table => {
+    const fields = table === 'events' ? 'type,payload_json' : 'file_path,diff_text';
+    const sources = table === 'events' ? "'args','output','table'" : "'file_snapshot'";
+    return `
+  CREATE TRIGGER IF NOT EXISTS invalidate_${table}_delete AFTER DELETE ON ${table} BEGIN
+    UPDATE artifact_revision SET version=version+1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS invalidate_${table}_update AFTER UPDATE OF id,session_id,${fields} ON ${table} BEGIN
+    UPDATE artifact_revision SET version=version+1;
+    DELETE FROM artifact_blocks WHERE session_id=old.session_id AND owner_id=old.id AND source IN (${sources});
+  END;
+  CREATE TRIGGER IF NOT EXISTS invalidate_${table}_replace BEFORE INSERT ON ${table}
+  WHEN EXISTS(SELECT 1 FROM ${table} WHERE id=new.id) BEGIN
+    UPDATE artifact_revision SET version=version+1;
+    DELETE FROM artifact_blocks WHERE session_id=new.session_id AND owner_id=new.id AND source IN (${sources});
+  END;`;
+  }).join('\n')}
   CREATE TRIGGER IF NOT EXISTS clear_cache_size AFTER DELETE ON artifact_blocks WHEN old.part=-1 BEGIN
     DELETE FROM artifact_cache WHERE session_id=old.session_id AND source=old.source AND owner_id=old.owner_id AND path=old.path;
   END;

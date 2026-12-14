@@ -9,7 +9,8 @@ import { DatabaseJobs } from '../electron/dist/src/storage/database-jobs.js';
 const home = mkdtempSync(join(tmpdir(), 'creaone-preview-'));
 app.setPath('userData', home);
 app.setPath('sessionData', home);
-const distinct = process.argv.includes('--distinct');
+const lastPage = process.argv.includes('--last');
+const distinct = lastPage || process.argv.includes('--distinct');
 const mib = bytes => +(bytes / 1048576).toFixed(1);
 
 function seed() {
@@ -55,19 +56,54 @@ void app.whenReady().then(async () => {
   try {
     const first = await Promise.all(requests.map(async item => {
       const frames = [];
-      const result = await page(item, 0, value => frames.push({ value, ms: Math.round(performance.now() - start) }));
+      const result = await page(item, lastPage ? 'last' : 0, value => frames.push({ value, ms: Math.round(performance.now() - start) }));
       assert.equal(frames.length, 1);
-      assert.equal(frames[0].value.text, result.text);
+      if (lastPage) {
+        assert.ok(frames[0].value.text.endsWith(item.end));
+        assert.ok(result.text.endsWith(item.end));
+      } else assert.equal(frames[0].value.text, result.text);
       sample();
-      assert.ok(result.text.includes('构建通过') && result.pages > 1000);
-      return { pages: result.pages, ms: frames[0].ms, completeMs: Math.round(performance.now() - start) };
+      assert.ok((lastPage || result.text.includes('构建通过')) && result.pages > 1000);
+      return { end: lastPage ? result.text : undefined, pages: result.pages, ms: frames[0].ms, completeMs: Math.round(performance.now() - start) };
     }));
+    clearInterval(timer);
+    let backMs, distantMs;
+    if (lastPage) {
+      const back = performance.now();
+      for (const [i, item] of requests.entries()) {
+        const part = await page(item, first[i].pages - 2);
+        assert.ok(part.text.includes('构建通过'));
+        assert.equal(part.pages, first[i].pages);
+      }
+      backMs = +(performance.now() - back).toFixed(2);
+      const db = new Store(home, true);
+      try { assert.equal(db.get('SELECT count(*) AS n FROM artifact_blocks').n, 0); }
+      finally { db.close(); }
+    }
+    if (lastPage) {
+      const distant = performance.now();
+      for (const [i, item] of requests.entries()) {
+        const part = await page(item, Math.floor(first[i].pages / 2));
+        assert.ok(part.text.includes('构建通过'));
+      }
+      distantMs = +(performance.now() - distant).toFixed(2);
+      const db = new Store(home, true);
+      try { assert.equal(db.get('SELECT count(*) AS n FROM artifact_blocks').n, 0); }
+      finally { db.close(); }
+    }
     for (const [i, item] of requests.entries()) {
+      if (lastPage) await page(item, 0);
       const last = await page(item, first[i].pages - 1);
       assert.ok(last.text.endsWith(item.end));
+      assert.equal(last.pages, first[i].pages);
+      if (lastPage) {
+        assert.equal(last.text, first[i].end);
+        assert.deepEqual(await page(item, 'last'), last);
+        delete first[i].end;
+      }
     }
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
-      distinct, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), first,
+      distinct, lastPage, backMs, distantMs, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), first,
     }));
   } finally {
     clearInterval(timer);
@@ -77,6 +113,11 @@ void app.whenReady().then(async () => {
   console.error(error);
   return 1;
 }).then(code => {
-  rmSync(home, { recursive: true, force: true });
+  try {
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch (error) {
+    console.error(error);
+    code = 1;
+  }
   app.exit(code);
 });

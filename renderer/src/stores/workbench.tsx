@@ -365,6 +365,9 @@ export interface WorkbenchContextValue {
   studioSelectedRunId: string | null;
   rightCollapsed: boolean;
   rightTab: RightTabType;
+  deliverable: { sessionId: string; path: string } | null;
+  openDeliverable: (sessionId: string, path: string) => void;
+  closeDeliverable: () => void;
   settingsOpen: boolean;
   settingsTab: SettingsTabType;
   toggleTheme: () => void;
@@ -646,6 +649,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [rightCollapsed, setRightCollapsed] = useState(
     () => localStorage.getItem("creaone.panelOpen") !== "true"
   );
+  const [deliverable, setDeliverable] = useState<{ sessionId: string; path: string } | null>(null);
+  const closeDeliverable = useCallback(() => setDeliverable(null), []);
   const [rightTab, setRightTab] = useState<RightTabType>("diff");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabType>("plugins");
@@ -787,6 +792,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   sessionsRef.current = sessions;
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
+  const openDeliverable = useCallback((sessionId: string, path: string) => {
+    if (activeSessionIdRef.current !== sessionId) return;
+    setDeliverable({ sessionId, path });
+    setRightCollapsed(false);
+  }, []);
   const attachmentDraftsRef = useRef<AttachmentDraftMap>(attachmentDrafts);
   attachmentDraftsRef.current = attachmentDrafts;
   const pendingAttachmentFilesRef = useRef<Map<string, File>>(new Map());
@@ -1173,6 +1183,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 统一重置当前激活会话关联的视图与运行态内存数据，防止新建会话或空工作空间残留旧会话流水线 */
   const resetActiveSessionData = useCallback(() => {
+    setDeliverable(null);
     sessionDetailRequestRef.current++;
     setLoadingSessionData(false);
     setChatEntries([]);
@@ -1610,7 +1621,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }
           return [p.checkpoint, ...prev];
         });
-        setRightTab("diff");
+        setRightTab(tab => tab === "files" ? tab : "diff");
         void apiClient
           .listCheckpoints(sid)
           .then((list) => {
@@ -1806,7 +1817,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ];
         });
         // 生成 Office 文件时保留清单或表格，用户可直接查看导出路径。
-        setRightTab((tab) => tab === "review" || tab === "table" ? tab : "diff");
+        setRightTab((tab) => tab === "review" || tab === "table" || tab === "files" ? tab : "diff");
         void apiClient
           .listSnapshots(sid)
           .then((list) => {
@@ -1879,7 +1890,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (p.kind === "table") {
           const normalized = normalizeTablePreviewPayload(p.payload as unknown as Record<string, unknown>);
           setTablePreviews((prev) => [...prev, normalized]);
-          setRightTab("table");
+          setRightTab(tab => tab === "files" ? tab : "table");
           pushToast(`已生成表格预览「${normalized.title}」`);
         } else if (p.kind === "review") {
           const normalized = normalizeReviewChecklistPayload(
@@ -1893,7 +1904,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }
           setReviewChecklists((prev) => prev.some((list) => list.checklistId === checklistId)
             ? prev : [...prev, { ...normalized, checklistId }]);
-          setRightTab("review");
+          setRightTab(tab => tab === "files" ? tab : "review");
           pushToast(`已生成评审清单「${normalized.title}」`);
         }
       },
@@ -2107,7 +2118,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (activeSessionIdRef.current !== p.sessionId) return;
         setSessionTasks((prev) => applyWorktreeReady(prev, p));
         if (p.filesCount > 0) {
-          setRightTab("diff");
+          setRightTab(tab => tab === "files" ? tab : "diff");
         }
         void apiClient
           .listSessionTasks(sid)
@@ -4221,7 +4232,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       try {
         const res = await apiClient.exportExcelArtifact(activeSessionId, payload);
-        pushToast(`已导出 Excel：${res.filePath}`);
+        if (activeSessionIdRef.current !== activeSessionId) return null;
         return res;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "导出 Excel 失败";
@@ -4241,7 +4252,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       try {
         const res = await apiClient.exportWordArtifact(activeSessionId, payload);
-        pushToast(`已导出 Word 报告：${res.filePath}`);
+        if (activeSessionIdRef.current !== activeSessionId) return null;
         return res;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "导出 Word 报告失败";
@@ -5185,6 +5196,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     openOrchestratorStudio,
     closeOrchestratorStudio,
     toggleRightPanel,
+    deliverable: deliverable?.sessionId === activeSessionId ? deliverable : null,
+    openDeliverable,
+    closeDeliverable,
     setRightTab,
     openSettings,
     closeSettings,

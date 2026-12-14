@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { Store } from './db.ts';
+import type { DatabaseConnection } from './database-connection.ts';
 
 // 只用于排除不可能命中的记录。单字、双字、三字窗口分别占 4096、8192、16384 位。
 // 索引与检索使用同一份小写文本和 UTF-16 窗口，包括跨代理对和标点的情况。
@@ -38,7 +38,7 @@ function probe(term: string) {
 const logContent = `coalesce(payload_json ->> 'content', payload_json ->> 'text',
   payload_json -> 'output', payload_json ->> 'summary', '')`;
 
-function logReader(store: Store) {
+function logReader(store: DatabaseConnection) {
   const read = store.db.prepare(`SELECT ${logContent} AS content FROM events WHERE id=?`);
   return (id: string) => String(read.get(id)?.content ?? '').toLowerCase();
 }
@@ -60,8 +60,8 @@ function logSample(content: string) {
 }
 
 // 只记住已核对的词和不可变事件 ID，不保留原文。按连接隔离，在工作线程退出时释放。
-const verified = new WeakMap<Store, Map<string, Set<string>>>();
-function verifiedIds(store: Store, needle: string) {
+const verified = new WeakMap<DatabaseConnection, Map<string, Set<string>>>();
+function verifiedIds(store: DatabaseConnection, needle: string) {
   let entries = verified.get(store);
   if (!entries) {
     entries = new Map();
@@ -79,9 +79,9 @@ function verifiedIds(store: Store, needle: string) {
 const segmentSize = 64 * 1024;
 const segmentLimit = 4;
 type Segment = { text: string; id?: string; bits?: Uint8Array };
-const recent = new WeakMap<Store, Segment[]>();
+const recent = new WeakMap<DatabaseConnection, Segment[]>();
 
-function indexContent(store: Store, content: string, existing: Uint8Array | null, check?: () => void) {
+function indexContent(store: DatabaseConnection, content: string, existing: Uint8Array | null, check?: () => void) {
   const segments = recent.get(store) ?? [];
   recent.set(store, segments);
   const parts: Segment[] = [];
@@ -129,7 +129,7 @@ function indexContent(store: Store, content: string, existing: Uint8Array | null
 }
 
 // 只在后台小批量构建。读取、计算期间不持有写锁，若事件已被删除，UPDATE 不会重建它。
-export function indexLogs(store: Store, check?: () => void, yieldIndex?: () => boolean) {
+export function indexLogs(store: DatabaseConnection, check?: () => void, yieldIndex?: () => boolean) {
   const limit = yieldIndex ? 32 : 16;
   const pending = store.all<{ event_id: string; signature: Uint8Array | null }>(
     'SELECT event_id,signature FROM log_search WHERE raw_start IS NULL OR segments IS NULL OR sample IS NULL LIMIT ?', limit + 1);
@@ -159,7 +159,7 @@ export function indexLogs(store: Store, check?: () => void, yieldIndex?: () => b
 
 // 上一次命中的位置仅用于选择读取窗口，必须在每条记录各自的正文范围内重新验证。
 // 日志布局不一致时停止猜测，回到全范围字节匹配。大小写等差异仍由原检索规则处理。
-function rangeMatcher(store: Store, needle: string) {
+function rangeMatcher(store: DatabaseConnection, needle: string) {
   const scan = store.db.prepare('SELECT creaone_find(payload_json,?,?,?) AS pos FROM events WHERE id=?');
   const nearby = store.db.prepare('SELECT instr(creaone_chunk(0,rowid,?,?),CAST(? AS BLOB)) AS pos FROM events WHERE id=?');
   const width = Buffer.byteLength(needle);
@@ -181,7 +181,7 @@ function rangeMatcher(store: Store, needle: string) {
   };
 }
 
-export function matchLogs(store: Store, terms: string[], workspaceId?: string, check?: () => void) {
+export function matchLogs(store: DatabaseConnection, terms: string[], workspaceId?: string, check?: () => void) {
   const needles = terms.map(t => t.toLowerCase());
   const probes = needles.map(probe);
   const hits = needles.map(term => verifiedIds(store, term));

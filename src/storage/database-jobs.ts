@@ -4,8 +4,9 @@ import { ApiError } from '../shared/errors.ts';
 
 export type DatabaseJob =
   | { type: 'page'; sessionId: string; kind: 'args' | 'output' | 'diff' | 'table'; id: string; query: string }
+  | { type: 'files'; sessionId: string }
   | { type: 'search'; workspaceId?: string; query: string }
-  | { type: 'stats' | 'compact' | 'index' };
+  | { type: 'stats' | 'compact' | 'index' | 'prepare' };
 
 type Reply = { deferred?: boolean; preview?: ArtifactPreview; result?: unknown; error?: Pick<ApiError, 'code' | 'message'> };
 type Request = {
@@ -23,6 +24,7 @@ class Lane {
   private worker?: Worker;
   private idle?: NodeJS.Timeout;
   current?: Request;
+  readonly tailKeys = new Set<string>();
 
   get warm() {
     return !!this.worker;
@@ -35,9 +37,10 @@ class Lane {
       if (!this.worker) {
         const url = new URL(import.meta.url.endsWith('.ts') ? './database-worker.ts' : './database-worker.js', import.meta.url);
         // 分段解析会产生大量短命字符串。限制预览线程的新生代，及时回收临时窗口。
+        this.tailKeys.clear();
         const worker = this.worker = new Worker(url, {
           workerData: home,
-          resourceLimits: request.job.type === 'page' || request.job.type === 'index'
+          resourceLimits: request.job.type === 'page' || request.job.type === 'index' || request.job.type === 'prepare'
             ? { maxYoungGenerationSizeMb: 4 } : undefined,
         });
         const stopped = (error: Error) => {
@@ -112,6 +115,12 @@ export class DatabaseJobs {
     return !!this.search.current || this.pool.some(p => p.current?.job.type === 'page');
   }
 
+  // 只在历史页含折叠的长正文且线程池为空时提前加载读取库，不读取任何正文。
+  async preparePreview() {
+    if (this.closed || this.pending.length || this.search.current || this.pool.some(p => p.warm)) return;
+    await this.run({ type: 'prepare' });
+  }
+
   private available() {
     return this.pool.find(p => !p.current && p.warm) ?? this.pool.find(p => !p.current);
   }
@@ -125,8 +134,10 @@ export class DatabaseJobs {
       let lane: Lane | undefined;
       if (request.job.type === 'compact') {
         // 整理之前等旧任务结束，整理之后才能开始新的查询和缓存写入。
-        if (i || this.foregroundBusy || this.index?.current?.job.type === 'index') return;
+        if (i || this.pool.some(p => p.current) || this.search.current) return;
         lane = this.search;
+      } else if (request.job.type === 'prepare') {
+        lane = this.available();
       } else if (request.job.type === 'index') {
         if (!this.foregroundBusy && this.index?.current?.job.type !== 'index') {
           lane = this.index?.warm ? this.index : this.available();
@@ -135,8 +146,11 @@ export class DatabaseJobs {
       } else if (request.job.type === 'page') {
         const busy = this.pool.filter(p => p.current?.job.type === 'page');
         if (!busy.some(p => p.current?.key === request.key)) {
-          if (busy.length < 2) lane = this.available();
-          else if (request.first) {
+          if (busy.length < 2) {
+            // 同线程正在索引时，等待当前记录结束并让出线程，避免换线程重读整份正文。
+            const owner = this.pool.find(p => p.warm && p.tailKeys.has(request.key!));
+            if (owner?.current?.job.type !== 'index') lane = owner && !owner.current ? owner : this.available();
+          } else if (request.first) {
             // 同批打开多份产物时，请一个尚未发出首屏的任务先让出线程。
             const donor = busy.filter(p => p.current?.first)[waiting++]?.current;
             if (donor?.flag) Atomics.store(donor.flag, 1, 1);
@@ -152,7 +166,12 @@ export class DatabaseJobs {
 
   private finish(lane: Lane, deferred?: boolean) {
     const request = lane.current!;
-    lane.release(request.job.type === 'index' ? 3000 : undefined);
+    if (!deferred && request.key && request.job.type === 'page' && new URLSearchParams(request.job.query).get('page') === 'last') {
+      lane.tailKeys.delete(request.key);
+      if (lane.tailKeys.size >= 4) lane.tailKeys.delete(lane.tailKeys.values().next().value!);
+      lane.tailKeys.add(request.key);
+    }
+    lane.release(request.job.type === 'index' ? 3000 : request.job.type === 'prepare' ? 15000 : undefined);
     if (deferred) {
       // 首屏已送达。只允许已有的其他首屏插队，不能越过同一产物或整理。
       if (request.flag && Atomics.load(request.flag, 0)) request.reject(new ApiError(40901, '请求已取消'));
@@ -172,7 +191,10 @@ export class DatabaseJobs {
     let first = false;
     if (job.type === 'page') {
       const params = new URLSearchParams(job.query);
-      first = !!preview && params.get('page') === '0' && (job.kind !== 'table' || (!params.get('q')?.trim() && !params.has('column')));
+      const page = params.get('page');
+      first = !!preview && (job.kind === 'table'
+        ? page === '0' && !params.get('q')?.trim() && !params.has('column')
+        : page === '0' || page === 'last');
       key = JSON.stringify([job.sessionId, job.kind, job.id,
         job.kind === 'diff' ? [params.get('source'), params.get('path')] : null]);
     }

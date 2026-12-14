@@ -1,0 +1,87 @@
+import { Worker } from 'node:worker_threads';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { basename, extname } from 'node:path';
+import { resolveSessionFile } from '../platform/paths.ts';
+import type { DeliverableInfo } from '../shared/contract.ts';
+import { ApiError } from '../shared/errors.ts';
+import type { Store } from '../storage/db.ts';
+import { imageInfo } from './attachments.ts';
+
+// 路径来自模型回复，只有会话和桌面宿主能决定可访问的目录。
+export function resolveDeliverable(store: Store, home: string, sessionId: string, input: string) {
+  return resolveSessionFile(store.workspace(store.session(sessionId).workspaceId).rootPath, home, sessionId, input);
+}
+
+const textLimit = 64 * 1024;
+const imageLimit = 4 * 1024 * 1024;
+const textType = /^\.(txt|log|md|csv|tsv|jsonl?|xml|ya?ml|toml|ini|html?|css|[cm]?[jt]sx?|vue|py|java|go|rs|c|cpp|h|sql|sh|diff|patch|svg)$/iu;
+
+// 只向隔离线程传递已校验的文件内容。限制并发、堆大小和执行时间。
+const parsing = new Set<Worker>();
+function officePreview(buffer: Buffer, ext: string, sheet?: string) {
+  return new Promise<Partial<DeliverableInfo>>((resolve) => {
+    if (parsing.size >= 2) {
+      resolve({ notice: '其他文件正在解析，请稍后重试。' });
+      return;
+    }
+    const url = new URL(import.meta.url.endsWith('.ts') ? './office-preview-worker.ts' : './office-preview-worker.js', import.meta.url);
+    const worker = new Worker(url, {
+      workerData: { buffer, ext, sheet }, transferList: [buffer.buffer as ArrayBuffer],
+      resourceLimits: { maxOldGenerationSizeMb: 192 },
+    });
+    parsing.add(worker);
+    const timer = setTimeout(() => { void worker.terminate(); }, 12000);
+    const failed = () => resolve({ notice: '无法预览此文件，可能已损坏、加密或过于复杂。' });
+    worker.once('message', result => { resolve(result); void worker.terminate(); });
+    worker.once('error', failed);
+    worker.once('exit', () => {
+      clearTimeout(timer);
+      parsing.delete(worker);
+      failed();
+    });
+  });
+}
+
+export async function inspectDeliverable({ target, stat }: ReturnType<typeof resolveDeliverable>, sheet?: string): Promise<DeliverableInfo> {
+  const info: DeliverableInfo = { name: basename(target), path: target, bytes: stat.size, modified: stat.mtimeMs };
+  const ext = extname(target).toLowerCase();
+  const image = /^\.(png|jpe?g|webp|gif)$/iu.test(ext);
+  const pdf = ext === '.pdf';
+  const office = ext === '.xlsx' || ext === '.docx' || ext === '.csv';
+  const maxSize = image ? imageLimit : (pdf ? 12 : ext === '.csv' ? 1 : 8) * 1024 * 1024;
+  if (!stat.size) return { ...info, notice: '这是一个空文件。' };
+  if (image || pdf || office) {
+    if (stat.size > maxSize) return { ...info, notice: '文件超过 ' + maxSize / 1048576 + ' MiB 的预览上限，可使用其他应用打开。' };
+  } else if (!textType.test(ext)) return info;
+  const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const current = await handle.stat();
+    if (!current.isFile() || current.nlink !== 1 || current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size) {
+      throw new ApiError(40901, '文件已变动，请重新打开');
+    }
+    const buffer = Buffer.allocUnsafeSlow(image || office || pdf ? stat.size : Math.min(stat.size, textLimit));
+    const { bytesRead } = await handle.read(buffer);
+    if (bytesRead !== buffer.length) return info;
+    if (pdf) {
+      if (buffer.toString('latin1', 0, 5) === '%PDF-') info.pdf = new Uint8Array(buffer.buffer);
+      else info.notice = '无法识别 PDF 格式。';
+    } else if (office) {
+      return officePreview(buffer, ext, sheet).then(preview => ({ ...info, ...preview }));
+    } else if (image) {
+      try {
+        const meta = imageInfo(buffer);
+        if (meta?.width && meta.height && meta.width * meta.height <= 8_000_000) {
+          info.image = `data:${meta.mime};base64,${buffer.toString('base64')}`;
+        }
+      } catch { /* 损坏或无法识别的图片只显示文件信息。 */ }
+    } else if (!buffer.includes(0)) {
+      const truncated = stat.size > bytesRead;
+      try {
+        info.text = new TextDecoder('utf-8', { fatal: true }).decode(buffer, { stream: truncated });
+        info.truncated = truncated;
+      } catch { /* 非 UTF-8 文件不展示乱码。 */ }
+    }
+    return info;
+  } finally { await handle.close(); }
+}

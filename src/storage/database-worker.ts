@@ -1,29 +1,58 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import type { ArtifactPreview } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
-import { artifactPage } from './artifact-blocks.ts';
+import { textPage } from './artifact-text-page.ts';
 import { indexLogs } from './log-search.ts';
-import { Store } from './db.ts';
+import { DatabaseConnection } from './database-connection.ts';
+import type { Store } from './db.ts';
 import { databaseStats, compactDatabase } from './maintenance.ts';
 import type { DatabaseJob } from './database-jobs.ts';
 
 const port = parentPort!;
-const store = new Store(workerData, true);
+let connection: DatabaseConnection | undefined;
+let store: Store | undefined;
 
-function execute(job: DatabaseJob, check: () => void, yieldIndex: () => boolean, preview?: (value: ArtifactPreview) => void) {
+// Windows 下加载工作台模型和校验依赖会推迟首次读盘。大文本、快照和索引
+// 直接使用轻量连接，首次处理其他任务时再切换到完整 Store。
+async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => boolean, preview?: (value: ArtifactPreview) => void) {
   check();
+  if (job.type === 'prepare' || job.type === 'index') {
+    connection ??= new DatabaseConnection(workerData);
+    if (job.type === 'prepare') return;
+    return indexLogs(connection, check, yieldIndex);
+  }
+  if (job.type === 'page' && job.kind !== 'table' && !store) {
+    connection ??= new DatabaseConnection(workerData);
+    const page = textPage(connection, job.sessionId, job.kind, job.id, new URLSearchParams(job.query), check, preview);
+    if (page) return page;
+  }
+  if (!store) {
+    const { Store } = await import('./db.ts');
+    check();
+    connection?.close();
+    connection = undefined;
+    store = new Store(workerData, true);
+    connection = store;
+  }
   switch (job.type) {
-    case 'index': return indexLogs(store, check, yieldIndex);
+    case 'files': {
+      const { sessionFiles } = await import('./session-files.ts');
+      return sessionFiles(store, workerData, job.sessionId, check);
+    }
     case 'search': return store.sessions(job.workspaceId, job.query, check);
-    case 'page': return artifactPage(store, job.sessionId, job.kind, job.id, new URLSearchParams(job.query), check, preview);
+    case 'page': {
+      const { artifactPage } = await import('./artifact-blocks.ts');
+      check();
+      return artifactPage(store, job.sessionId, job.kind, job.id, new URLSearchParams(job.query), check, preview);
+    }
     case 'stats': return databaseStats(store);
     case 'compact': return compactDatabase(store);
   }
 }
 
-port.on('message', (request: { job: DatabaseJob; flag?: Int32Array; progressive?: boolean } | null) => {
+port.on('message', async (request: { job: DatabaseJob; flag?: Int32Array; progressive?: boolean } | null) => {
   if (!request) {
-    store.close();
+    connection?.close();
     port.close();
     return;
   }
@@ -36,10 +65,10 @@ port.on('message', (request: { job: DatabaseJob; flag?: Int32Array; progressive?
     const preview = request.progressive ? (value: ArtifactPreview) => {
       const waiting = flag && Atomics.load(flag, 1);
       port.postMessage({ preview: value });
-      // 此时仅解码了第一页，尚未写缓存。退出迭代器释放读游标，再排队完成分页。
+      // 此时已返回第一页或末尾片段，尚未写缓存。退出迭代器释放读游标，再排队完成分页。
       if (waiting) throw defer;
     } : undefined;
-    port.postMessage({ result: execute(job, check, () => !!flag && Atomics.load(flag, 1) !== 0, preview) });
+    port.postMessage({ result: await execute(job, check, () => !!flag && Atomics.load(flag, 1) !== 0, preview) });
   } catch (cause) {
     if (cause === defer) return port.postMessage({ deferred: true });
     const { code, message } = apiError(cause);

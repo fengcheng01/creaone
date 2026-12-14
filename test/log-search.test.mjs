@@ -339,3 +339,21 @@ test('首屏让出时取消不会重新入队或残留缓存', async t => {
     assert.equal(db.get('SELECT count(*) n FROM artifact_cache').n, 2);
   } finally { await jobs.close(); }
 });
+
+test('长历史预热只创建一个轻量线程，首次预览复用该线程，关闭后不再启动', async t => {
+  const { db, id, home } = fixture(t);
+  const owner = db.append(id, 'tool', 'tool_result', { output: '长日志🌱'.repeat(320000) });
+  const jobs = new DatabaseJobs(home);
+  const post = t.mock.method(Worker.prototype, 'postMessage');
+  try {
+    await Promise.all([jobs.preparePreview(), jobs.preparePreview()]);
+    assert.equal(db.get('SELECT count(*) n FROM artifact_blocks').n, 0);
+    const page = await jobs.run({ type: 'page', sessionId: id, kind: 'output', id: owner, query: 'page=last' });
+    assert.ok(page.text.endsWith('长日志🌱'));
+    await jobs.preparePreview();
+  } finally { await jobs.close(); }
+  await jobs.preparePreview();
+  const requests = post.mock.calls.filter(c => c.arguments[0]?.job);
+  assert.deepEqual(requests.map(c => c.arguments[0].job.type), ['prepare', 'page']);
+  assert.equal(requests[0].this, requests[1].this);
+});

@@ -29,10 +29,13 @@ import {
 } from "../utils/workflowGraph";
 import { useWorkbench } from "../stores/workbench";
 import { DiffDetail, useArtifactPage } from "./ArtifactDetail";
+import { DeliverablePanel, FileLink } from "./Deliverable";
+import { FileCatalogPanel } from "./FileCatalog";
 import { RecoveryPanel } from "./RecoveryPanel";
 
 const RIGHT_TABS: Array<{ id: RightTabType; label: string }> = [
   { id: "diff", label: "变更" },
+  { id: "files", label: "产物" },
   { id: "table", label: "表格" },
   { id: "review", label: "评审" },
   { id: "browser", label: "浏览器" },
@@ -250,7 +253,9 @@ const InlineSvgChart: React.FC<{
 
 export const RightPanel: React.FC = () => {
   const {
-    rightTab,
+    rightTab: selectedTab,
+    deliverable,
+    closeDeliverable,
     setRightTab,
     activeSession,
     plugins,
@@ -293,6 +298,8 @@ export const RightPanel: React.FC = () => {
     approveWorkflow,
     openOrchestratorStudio
   } = useWorkbench();
+  const activeTab = deliverable ? "files" : selectedTab;
+  const rightTab = deliverable ? "file" : selectedTab;
 
   const [miniGateFeedback, setMiniGateFeedback] = useState("");
   const [submittingMiniGate, setSubmittingMiniGate] = useState(false);
@@ -339,15 +346,15 @@ export const RightPanel: React.FC = () => {
 
   /** 新增表格或评审清单时自动定位到最新一份 */
   useEffect(() => {
+    setLastExcelPath(null);
     if (tablePreviews.length > 0) {
       setSelectedTableIndex(tablePreviews.length - 1);
       setSortState(null);
       setTableSearch("");
-      setLastExcelPath(null);
     } else {
       setSelectedTableIndex(0);
     }
-  }, [tablePreviews.length]);
+  }, [activeSession?.id, tablePreviews.length]);
 
   useEffect(() => {
     if (reviewChecklists.length > 0) {
@@ -413,7 +420,7 @@ export const RightPanel: React.FC = () => {
   const size = tablePageSize(activeTable?.columns.length ?? 1);
   const params = new URLSearchParams({ q: tableSearch, ...(sortState ?? {}) });
   const tablePage = useArtifactPage<TablePage>(
-    activeSession?.id, "table", rightTab === "table" ? activeTable?.eventId : undefined,
+    activeSession?.id, "table", selectedTab === "table" ? activeTable?.eventId : undefined,
     Math.ceil(localRows.length / size), params.toString()
   );
   const { value: remote } = tablePage;
@@ -741,14 +748,14 @@ export const RightPanel: React.FC = () => {
               <button
                 key={tab.id}
                 type="button"
-                className={`right-tab ${rightTab === tab.id ? "active" : ""} ${
+                className={`right-tab ${activeTab === tab.id ? "active" : ""} ${
                   tab.id === "browser" && browserState?.handoffRequired ? "handoff-alert" : ""
                 } ${
                   tab.id === "orchestration" && hasActiveWorkflow ? "orch-live-tab" : ""
                 }`}
-                aria-pressed={rightTab === tab.id}
+                aria-pressed={activeTab === tab.id}
                 title={tab.label + badge}
-                onClick={() => setRightTab(tab.id)}
+                onClick={() => { closeDeliverable(); setRightTab(tab.id); }}
               >
                 {tab.label}
                 {badge && <span className="tab-indicator" aria-label={badge} />}
@@ -757,7 +764,11 @@ export const RightPanel: React.FC = () => {
           })}
         </div>
 
-        <div className="right-content">
+        {selectedTab === "files" && <div className="right-content" hidden={!!deliverable}>
+          {activeSession ? <FileCatalogPanel key={activeSession.id} sessionId={activeSession.id} /> : "选择会话后查看产物"}
+        </div>}
+        <div className="right-content" key={deliverable ? "file" : "tabs"} hidden={rightTab === "files"}>
+          {deliverable && <DeliverablePanel key={JSON.stringify(deliverable)} file={deliverable} close={closeDeliverable} />}
           {/* Tab 1: 代码与 Diff（完整对接 /snapshots 与撤销接口） */}
           {rightTab === "diff" && (
             <>
@@ -786,7 +797,7 @@ export const RightPanel: React.FC = () => {
                       <div className="delivery-file-chips">
                         {deliveryCard.changedFiles.slice(0, 4).map((filePath) => (
                           <span key={filePath} className="delivery-file-chip" title={filePath}>
-                            {filePath}
+                            <FileLink path={filePath} />
                           </span>
                         ))}
                         {deliveryCard.changedFiles.length > 4 && (
@@ -1101,7 +1112,7 @@ export const RightPanel: React.FC = () => {
 
                   {lastExcelPath && (
                     <div className="export-path-banner" title={lastExcelPath}>
-                      ✓ 已导出 Excel：<code>{lastExcelPath}</code>
+                      ✓ 已导出 Excel：<FileLink path={lastExcelPath}>{lastExcelPath.split(/[\\/]/u).pop()}</FileLink>
                     </div>
                   )}
 
@@ -1224,7 +1235,7 @@ export const RightPanel: React.FC = () => {
 
               {lastWordPath && (
                 <div className="export-path-banner" style={{ marginBottom: 10 }} title={lastWordPath}>
-                  ✓ 已导出 Word：<code>{lastWordPath}</code>
+                  ✓ 已导出 Word：<FileLink path={lastWordPath}>{lastWordPath.split(/[\\/]/u).pop()}</FileLink>
                 </div>
               )}
 

@@ -12,6 +12,7 @@ import {
   partitionApprovals,
   resolveApprovalStatusLabel,
   summarizeEditTargetPreview,
+  summarizeTrace,
   summarizeToolArgs
 } from "../src/utils/chatUi.ts";
 
@@ -129,4 +130,20 @@ test("临时回复和审批保持在当前用户消息之后，不能用数组�
     { createdAt: first }, {}, { createdAt: "invalid" }, { createdAt: second }, {}, { createdAt: first }
   ]);
   assert.deepEqual(stamps, [first, first, first, second, second, second].map(Date.parse));
+});
+
+test("执行摘要仅统计真实结果，同时标明并行、失败、中断与待确认", () => {
+  const done = { status: "done", toolName: "list_dir" };
+  const tools = [done, { status: "running", toolName: "read_file" }, { status: "error", toolName: "search_text" }];
+  const agents = [{ status: "running" }, { status: "interrupted" }];
+  assert.equal(summarizeTrace([], undefined, false), null);
+  assert.equal(summarizeTrace(tools, agents, true).state, "waiting");
+  const active = summarizeTrace(tools, agents, false);
+  assert.equal(active.label, "正在读取文件");
+  assert.equal(active.details, "2 项进行中 · 已完成 1 步 · 1 项失败 · 1 项中断 · 2 个子代理");
+  assert.equal(summarizeTrace([done], [{ status: "error" }], false).state, "error");
+  assert.equal(summarizeTrace([], [agents[1]], false).state, "interrupted");
+  const completed = summarizeTrace(Array(100).fill(done), [], false);
+  assert.equal(completed.label, "已完成 100 步");
+  assert.equal(completed.marks.length, 10);
 });

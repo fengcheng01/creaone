@@ -1,12 +1,13 @@
+import { isMarkedAsUntransferable } from 'node:worker_threads';
 import { ApiError } from '../shared/errors.ts';
-import type { Store } from './db.ts';
+import type { DatabaseConnection } from './database-connection.ts';
 
 const windowBytes = 512 * 1024;
 const unavailable = () => new ApiError(40401, '当前会话中没有这份详情');
 
 // 一个游标对应一次顺序扫描。macOS 和 Windows 工作线程通过 SQLite 增量读取原始列。
 // 通用路径使用只求值一次的标量子查询，避免每读一块都重新读取整条记录。
-function openBytes(store: Store, column: string, from: string, params: string[], threshold: number, check?: () => void) {
+function openBytes(store: DatabaseConnection, column: string, from: string, params: string[], threshold: number, check?: () => void) {
   const row = store.get<{ id: number; size: number }>(`SELECT rowid AS id, octet_length(${column}) size FROM ${from}`, ...params);
   if (!row || row.size < threshold) return;
   const { size } = row;
@@ -24,10 +25,25 @@ function openBytes(store: Store, column: string, from: string, params: string[],
   let first: Buffer | undefined;
   let current: Buffer | undefined;
   let previous: Buffer | undefined;
-  const close = () => {
+  // SQLite 为每次读取分配独立的字节数组。ByteRange 只对外提供位置和字符串，
+  // 换窗时可立即释放旧窗口，避免并发扫描积压到下一次 GC。
+  const release = (chunk?: Buffer) => {
+    if (chunk && chunk.buffer instanceof ArrayBuffer && chunk.byteLength === chunk.buffer.byteLength &&
+        !isMarkedAsUntransferable(chunk.buffer)) {
+      chunk.buffer.transfer(0);
+    }
+  };
+  const reset = () => {
     cursor?.return?.();
     cursor = undefined;
-    first = current = previous = undefined;
+    if (previous !== first) release(previous);
+    if (current !== first) release(current);
+    current = previous = undefined;
+  };
+  const close = () => {
+    reset();
+    release(first);
+    first = undefined;
   };
   const window = (offset: number) => {
     const start = offset - offset % windowBytes;
@@ -36,12 +52,12 @@ function openBytes(store: Store, column: string, from: string, params: string[],
     if (start === next - 2 * windowBytes && previous) return previous;
     check?.();
     if (!cursor || start !== next) {
-      cursor?.return?.();
+      reset();
       cursor = statement.iterate(start, windowBytes, windowBytes, size, ...args);
-      current = undefined;
     }
     const body = cursor.next().value?.body;
     if (!(body instanceof Uint8Array) || body.byteLength !== Math.min(windowBytes, size - start)) throw unavailable();
+    if (previous !== first) release(previous);
     previous = current;
     current = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
     if (start === 0) first = current;
@@ -51,11 +67,11 @@ function openBytes(store: Store, column: string, from: string, params: string[],
   return { data: new ByteRange(window, 0, size), close };
 }
 
-export function largeEvent(store: Store, session: string, id: string, type: string, threshold: number, check?: () => void) {
+export function largeEvent(store: DatabaseConnection, session: string, id: string, type: string, threshold: number, check?: () => void) {
   return openBytes(store, 'payload_json', 'events WHERE session_id=? AND id=? AND type=?', [session, id, type], threshold, check);
 }
 
-export function largeDiff(store: Store, session: string, id: string, path: string, threshold: number, check?: () => void) {
+export function largeDiff(store: DatabaseConnection, session: string, id: string, path: string, threshold: number, check?: () => void) {
   return openBytes(store, 'diff_text', 'file_snapshots WHERE session_id=? AND id=? AND file_path=?', [session, id, path], threshold, check);
 }
 

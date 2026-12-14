@@ -35,10 +35,18 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm --prefix renderer run typecheck
-      - run: npm test
-      - run: node --test "renderer/test/*.test.mjs"
       - run: npm run build
       - run: npm run verify:reader
+      - name: Verify uncached last pages in Electron
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        run: node node_modules/electron/cli.js scripts/benchmark-preview-memory.mjs --last
+      - name: Verify nested JSON tail and backward paging
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        run: node node_modules/electron/cli.js scripts/benchmark-structured.mjs --last
+      - run: npm test
+      - run: node --test "renderer/test/*.test.mjs"
       - run: npm run verify:smoke
       - name: Verify Electron browser host
         if: runner.os == 'Windows'

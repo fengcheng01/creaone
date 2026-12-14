@@ -80,7 +80,7 @@ function webpSize(bytes: Buffer): [number, number] | undefined {
   }
 }
 
-function imageInfo(bytes: Buffer): Pick<AttachmentMeta, 'kind' | 'mime' | 'width' | 'height'> | undefined {
+export function imageInfo(bytes: Buffer): Pick<AttachmentMeta, 'kind' | 'mime' | 'width' | 'height'> | undefined {
   let mime: string;
   let dimensions: [number, number] | undefined;
   if (bytes.subarray(0, 8).equals(pngSignature)) {
@@ -104,7 +104,7 @@ function imageInfo(bytes: Buffer): Pick<AttachmentMeta, 'kind' | 'mime' | 'width
   return { kind: 'image', mime, width: dimensions[0], height: dimensions[1] };
 }
 
-function officeZipMime(bytes: Buffer) {
+export function officeZipMime(bytes: Buffer, maxExpanded = 100 * MiB) {
   const minOffset = Math.max(0, bytes.length - 22 - 0xffff);
   for (let end = bytes.length - 22; end >= minOffset; end--) {
     if (bytes.readUInt32LE(end) !== 0x06054b50 || end + 22 + bytes.readUInt16LE(end + 20) !== bytes.length) continue;
@@ -117,7 +117,7 @@ function officeZipMime(bytes: Buffer) {
       if (offset + 46 > limit || bytes.readUInt32LE(offset) !== 0x02014b50) throw invalidFile();
       const nameEnd = offset + 46 + bytes.readUInt16LE(offset + 28);
       expandedBytes += bytes.readUInt32LE(offset + 24);
-      if (nameEnd > limit || expandedBytes > 100 * MiB) throw invalidFile();
+      if (nameEnd > limit || expandedBytes > maxExpanded) throw invalidFile();
       names.add(bytes.toString('utf8', offset + 46, nameEnd));
       offset = nameEnd + bytes.readUInt16LE(offset + 30) + bytes.readUInt16LE(offset + 32);
     }

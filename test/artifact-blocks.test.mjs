@@ -6,6 +6,7 @@ import test from 'node:test';
 import { Store } from '../src/storage/db.ts';
 import { inflateRawSync, deflateRawSync } from 'node:zlib';
 import { artifactPage, cachedTableExport } from '../src/storage/artifact-blocks.ts';
+import { indexLogs } from '../src/storage/log-search.ts';
 import { largeText } from '../src/storage/artifact-text.ts';
 import { formatToolText, toolPageOffsets } from '../common/tool-text.ts';
 
@@ -19,7 +20,7 @@ function fixture(t) {
   const read = (kind, owner, page, params = {}, session = id) =>
     artifactPage(store, session, kind, owner, new URLSearchParams({ ...params, page: String(page) }));
   const count = () => store.get('SELECT count(*) AS n FROM artifact_blocks').n;
-  return { store, id, other, read, count };
+  return { store, home, id, other, read, count };
 }
 
 test('工具分块支持跳至末页，跨页保留换行和代理对，已建索引的正文不再整份读取', t => {
@@ -238,4 +239,140 @@ test('深层 JSON 冷跳中间页提前返回指定内容，边界与完整排�
   store.run('DELETE FROM artifact_blocks');
   assert.throws(() => get(offsets.length), { code: 40001 });
   assert.equal(preview.length, 1);
+});
+
+test('无缓存直达末页保留转义、代理对和命令尾注，精确结果与常规分页一致', t => {
+  const { store, id, other, count, read } = fixture(t);
+  const text = '开头\n' + '构建🌱\r\n'.repeat(360000) +
+    'x'.repeat(32) + '\u0001\\\n🧭'.repeat(5000) + '"END"';
+  for (const [kind, data] of [
+    ['output', text],
+    ['output', { stdout: text, stderr: '提示\n已结束', exitCode: 0, meta: { ok: true } }],
+    ['args', { stdout: text, child: { value: '附录' } }],
+    ['output', { nested: [{ text }] }],
+  ]) {
+    const event = store.append(id, 'tool', kind === 'args' ? 'tool_call' : 'tool_result', { [kind]: data });
+    const expected = formatToolText(data);
+    const offsets = toolPageOffsets(expected);
+    const frames = [];
+    const last = artifactPage(store, id, kind, event, new URLSearchParams('page=last'),
+      undefined, value => frames.push(value.text));
+    assert.deepEqual(last, { pages: offsets.length, text: expected.slice(offsets.at(-1)) });
+    assert.equal(frames.length, 1);
+    assert.ok(frames[0].isWellFormed() && frames[0].length <= 4096);
+    assert.ok(expected.endsWith(frames[0]));
+    assert.equal(count(), 0);
+    assert.throws(() => read(kind, event, 'last', {}, other), { code: 40401 });
+    assert.deepEqual(read(kind, event, offsets.length - 1), last);
+    const middle = Math.floor(offsets.length / 2);
+    for (const n of [middle, 0, 1, 14, middle + 1]) {
+      assert.equal(read(kind, event, n).text, expected.slice(offsets[n], offsets[n + 1]));
+    }
+    // 超长字符串需要重新转义，超过字面量预算时回退到常规压缩缓存。
+    if (data.nested) assert.ok(count() > 0);
+    else assert.equal(count(), 0);
+    assert.deepEqual(artifactPage(store, id, kind, event, new URLSearchParams('page=last'),
+      undefined, () => assert.fail('已缓存的末页无需发送临时片段')), last);
+    store.run('DELETE FROM artifact_blocks');
+  }
+  assert.throws(() => read('table', 'missing', 'last'), { code: 40001 });
+});
+
+test('大差异末尾片段按行截取，取消后释放游标，末页定位不写缓存', t => {
+  const { store, id, read, count } = fixture(t);
+  const diff = '+日志🌱\r\n'.repeat(260000) + '-END\r\n';
+  store.run("INSERT INTO file_snapshots VALUES('tail',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?)", id, diff, new Date().toISOString());
+  const params = { source: 'file_snapshot', path: 'file.ts' };
+  const get = show => artifactPage(store, id, 'diff', 'tail', new URLSearchParams({ ...params, page: 'last' }), undefined, show);
+  assert.throws(() => get(() => { throw new Error('abort'); }), /abort/);
+  store.db.exec('VACUUM');
+  const seen = [];
+  const last = get(frame => seen.push(frame.text));
+  assert.deepEqual(seen, ['+日志🌱\r\n'.repeat(159) + '-END\r\n']);
+  assert.equal(count(), 0);
+  assert.equal(last.text, '-END\r\n');
+  assert.deepEqual(read('diff', 'tail', last.pages - 1, params), last);
+  assert.throws(() => read('diff', 'tail', 'last', { ...params, path: 'other' }), { code: 40401 });
+});
+
+test('深层 JSON 的末尾片段和跨窗口跳页逐字匹配完整排版，不写入分块', t => {
+  const { store, id, other, count, read } = fixture(t);
+  const items = Array.from({ length: 3000 }, (_, i) => ({
+    i, '键,\\"': [null, false, {}, { value: '},]"\\🌱\n'.repeat(100) + i }],
+  }));
+  const args = Array.from({ length: 24 }).reduce(child => ({ child }), { items, end: '最后一项' });
+  const owner = store.append(id, 'tool', 'tool_call', { args });
+  const expected = formatToolText(args);
+  const offsets = toolPageOffsets(expected);
+  const frames = [];
+  const last = artifactPage(store, id, 'args', owner, new URLSearchParams('page=last'), undefined, p => frames.push(p.text));
+  assert.equal(frames.length, 1);
+  assert.ok(frames[0].length > 3000 && frames[0].isWellFormed() && expected.endsWith(frames[0]));
+  assert.equal(last.pages, offsets.length);
+  assert.throws(() => read('args', owner, 'last', {}, other), { code: 40401 });
+  const probe = t.mock.method(store.db, 'prepare');
+  for (let i = offsets.length - 1; i >= offsets.length - 256; i--) {
+    assert.equal(read('args', owner, i).text, expected.slice(offsets[i], offsets[i + 1]));
+  }
+  assert.equal(count(), 0);
+  assert.ok(probe.mock.calls.every(c => !c.arguments[0].includes('payload_json')));
+  for (let page = offsets.length - 257; page >= 0; page -= 7) {
+    assert.equal(read('args', owner, page).text, expected.slice(offsets[page], offsets[page + 1]));
+  }
+  assert.throws(() => read('args', owner, offsets.length), { code: 40001 });
+  assert.equal(count(), 0);
+});
+
+test('其他连接删除产物或本连接改写内容后，回翻不返回失效的末页窗口', t => {
+  const { store, home, id, read } = fixture(t);
+  const owner = store.append(id, 'tool', 'tool_call', { args: { content: 'x'.repeat(2200000) + 'original' } });
+  assert.match(read('args', owner, 'last').text, /original/);
+  store.run("UPDATE events SET payload_json=replace(payload_json,'original','modified') WHERE id=?", owner);
+  assert.match(read('args', owner, 'last').text, /modified/);
+  const writer = new Store(home, true);
+  try { writer.run('DELETE FROM events WHERE id=?', owner); }
+  finally { writer.close(); }
+  assert.throws(() => read('args', owner, 'last'), { code: 40401 });
+});
+
+test('后台索引提交和新消息不影响末页回翻，替换同名快照后丢弃旧页', t => {
+  const { store, home, id, read, count } = fixture(t);
+  const owner = store.append(id, 'tool', 'tool_result', { output: '构建通过🌱\n'.repeat(150000) });
+  const { pages } = read('output', owner, 'last');
+  const writer = new Store(home, true);
+  try {
+    assert.ok(indexLogs(writer));
+    writer.append(id, 'assistant', 'assistant_message', { content: '消息' });
+    assert.ok(read('output', owner, pages - 2).text.includes('构建通过'));
+    assert.equal(count(), 0);
+    const replace = end => writer.run("INSERT OR REPLACE INTO file_snapshots VALUES('big',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?)",
+      id, '+line\n'.repeat(400000) + end, new Date().toISOString());
+    const params = { source: 'file_snapshot', path: 'file.ts' };
+    replace('before');
+    assert.match(read('diff', 'big', 'last', params).text, /before$/);
+    replace('after');
+    assert.match(read('diff', 'big', 'last', params).text, /after$/);
+    assert.equal(count(), 0);
+  } finally { writer.close(); }
+});
+
+test('长行差异回翻跨过环形缓冲区边界，已覆盖的页按字节定位', t => {
+  const { store, id, read, count } = fixture(t);
+  // 第 129 页跨越 4 MiB 边界，代理对的两半恰好落在缓冲区末尾和开头。
+  const capacity = 2 * 1024 * 1024;
+  const short = '+\n'.repeat(160);
+  const text = short + 'x'.repeat(capacity - short.length - 1) + '🌱' + 'z'.repeat(50 * 16384);
+  store.run("INSERT INTO file_snapshots VALUES('wrap',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?)", id, text, new Date().toISOString());
+  const params = { source: 'file_snapshot', path: 'file.ts' };
+  const last = read('diff', 'wrap', 'last', params);
+  assert.ok(last.pages < 256);
+  for (let i = last.pages - 1; i > 0; i--) {
+    const start = short.length + (i - 1) * 16384;
+    const expected = text.slice(start, start + 16384);
+    const part = read('diff', 'wrap', i, params);
+    assert.ok(part.text === expected && part.text.isWellFormed(), '回翻页 ' + i);
+    assert.equal(count(), 0);
+  }
+  assert.equal(read('diff', 'wrap', 0, params).text, short);
+  assert.equal(count(), 0);
 });

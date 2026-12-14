@@ -62,6 +62,9 @@ test('个人会话通过接口导出报告，拒绝越界文件名', async t => 
     title: '检查报告', summary: '已复核', items: [{ level: '测试', text: '检查导出', done: true }],
   });
   assert.equal(readFileSync(word.filePath).length, word.bytes);
+  const { files } = await api('/sessions/' + session.id + '/files');
+  assert.deepEqual(files.map(f => f.path).sort(), ['检查报告.docx', '采购汇总.xlsx']);
+  assert.ok(files.every(f => f.source === 'export'));
   const rejected = await request('/sessions/' + session.id + '/export/excel', 'POST', { ...sheet, fileName: '../outside.xlsx' });
   assert.equal(rejected.code, 40301);
 });
@@ -83,8 +86,10 @@ test('项目导出接口保存二进制快照并可还原覆盖前的字节', as
   assert.equal(overwrite.isNew, false);
   await api('/snapshots/' + overwrite.id + '/revert', 'POST', {});
   assert.deepEqual(readFileSync(filePath), original);
+  assert.deepEqual((await api(route + '/files')).files.map(f => [f.path, f.source]), [['核算.xlsx', 'export']]);
   await api('/snapshots/' + creation.id + '/revert', 'POST', {});
   assert.equal(existsSync(filePath), false);
+  assert.deepEqual((await api(route + '/files')).files, []);
 });
 
 function pdfSample() {

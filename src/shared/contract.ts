@@ -11,7 +11,7 @@ const label = z.string().trim().min(1).max(256);
 const content = z.string().min(1).max(1_000_000);
 const id = z.string().min(1).max(256);
 const scene = z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,47}$/u);
-export const RightTab = z.enum(['diff', 'table', 'review', 'browser', 'orchestration']);
+export const RightTab = z.enum(['diff', 'files', 'table', 'review', 'browser', 'orchestration']);
 const kind = z.enum(['coding', 'personal']);
 const apiType = z.enum(['openai', 'anthropic', 'openai-compatible']);
 /** 思考等级：auto 跟随模型默认；low/medium/high 映射到 provider 的推理强度 */
@@ -1164,7 +1164,7 @@ export interface StreamEvents {
   tool_result: Turn & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; outputRef?: string; durationMs: number; code?: number };
   approval_required: Omit<PendingApprovalRecord, 'allowSession'> & { allowSession?: boolean };
   approval_resolved: Turn & ResolveApprovalResult;
-  snapshot_created: Turn & { snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
+  snapshot_created: Turn & { source?: 'export'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
   session_title_updated: { sessionId: string; title: string };
   task_usage: TaskUsage;
   turn_metrics: SseTurnMetricsPayload;
@@ -1201,7 +1201,36 @@ export interface RuntimeConfig {
   token: string;
 }
 
+export interface SessionFile {
+  path: string;
+  source: 'created' | 'modified' | 'export' | 'mentioned';
+  bytes: number;
+  modified: number;
+}
+
+export interface FileCatalog {
+  files: SessionFile[];
+  limited: boolean;
+}
+
+export interface DeliverableInfo {
+  name: string;
+  path: string;
+  bytes: number;
+  modified: number;
+  text?: string;
+  truncated?: boolean;
+  image?: string;
+  pdf?: Uint8Array;
+  table?: { sheets: string[]; sheet: string; columns: string[]; rows: string[][]; totalRows: number };
+  notice?: string;
+}
+
+export type DeliverableAction = 'preview' | 'reveal' | 'openWith';
+export type DeliverableResult = { ok: true; info?: DeliverableInfo } | { ok: false; message: string };
+
 export interface CreaOneHostBridge {
+  deliverable(sessionId: string, path: string, action: DeliverableAction, sheet?: string): Promise<DeliverableResult>;
   getRuntimeConfig(): Promise<RuntimeConfig>;
   pickDirectory(): Promise<string | null>;
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;

@@ -9,6 +9,7 @@ import { useWorkbench } from "../../stores/workbench";
 
 const RIGHT_TAB_OPTIONS: Array<{ value: RightTabType; label: string }> = [
   { value: "diff", label: "代码与 Diff" },
+  { value: "files", label: "会话产物" },
   { value: "table", label: "表格与图表" },
   { value: "review", label: "评审清单" },
   { value: "browser", label: "工作浏览器" }
