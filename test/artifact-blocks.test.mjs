@@ -264,8 +264,13 @@ test('无缓存直达末页保留转义、代理对和命令尾注，精确结�
     assert.equal(count(), 0);
     assert.throws(() => read(kind, event, 'last', {}, other), { code: 40401 });
     assert.deepEqual(read(kind, event, offsets.length - 1), last);
-    read(kind, event, 0);
-    assert.ok(count() > 0);
+    const middle = Math.floor(offsets.length / 2);
+    for (const n of [middle, 0, 1, 14, middle + 1]) {
+      assert.equal(read(kind, event, n).text, expected.slice(offsets[n], offsets[n + 1]));
+    }
+    // 超长字符串需要重新转义，超过字面量预算时回退到常规压缩缓存。
+    if (data.nested) assert.ok(count() > 0);
+    else assert.equal(count(), 0);
     assert.deepEqual(artifactPage(store, id, kind, event, new URLSearchParams('page=last'),
       undefined, () => assert.fail('已缓存的末页无需发送临时片段')), last);
     store.run('DELETE FROM artifact_blocks');
@@ -290,7 +295,7 @@ test('大差异末尾片段按行截取，取消后释放游标，末页定位�
   assert.throws(() => read('diff', 'tail', 'last', { ...params, path: 'other' }), { code: 40401 });
 });
 
-test('深层 JSON 的末尾片段逐字匹配完整排版，回翻 255 页后才需要建立分块', t => {
+test('深层 JSON 的末尾片段和跨窗口跳页逐字匹配完整排版，不写入分块', t => {
   const { store, id, other, count, read } = fixture(t);
   const items = Array.from({ length: 3000 }, (_, i) => ({
     i, '键,\\"': [null, false, {}, { value: '},]"\\🌱\n'.repeat(100) + i }],
@@ -311,9 +316,11 @@ test('深层 JSON 的末尾片段逐字匹配完整排版，回翻 255 页后才
   }
   assert.equal(count(), 0);
   assert.ok(probe.mock.calls.every(c => !c.arguments[0].includes('payload_json')));
-  const page = offsets.length - 257;
-  assert.equal(read('args', owner, page).text, expected.slice(offsets[page], offsets[page + 1]));
-  assert.ok(count() > 0);
+  for (let page = offsets.length - 257; page >= 0; page -= 7) {
+    assert.equal(read('args', owner, page).text, expected.slice(offsets[page], offsets[page + 1]));
+  }
+  assert.throws(() => read('args', owner, offsets.length), { code: 40001 });
+  assert.equal(count(), 0);
 });
 
 test('其他连接删除产物或本连接改写内容后，回翻不返回失效的末页窗口', t => {
@@ -349,7 +356,7 @@ test('后台索引提交和新消息不影响末页回翻，替换同名快照�
   } finally { writer.close(); }
 });
 
-test('长行差异回翻跨过环形缓冲区边界，字符完整且已覆盖的页重新分块', t => {
+test('长行差异回翻跨过环形缓冲区边界，已覆盖的页按字节定位', t => {
   const { store, id, read, count } = fixture(t);
   // 第 129 页跨越 4 MiB 边界，代理对的两半恰好落在缓冲区末尾和开头。
   const capacity = 2 * 1024 * 1024;
@@ -364,11 +371,8 @@ test('长行差异回翻跨过环形缓冲区边界，字符完整且已覆盖�
     const expected = text.slice(start, start + 16384);
     const part = read('diff', 'wrap', i, params);
     assert.ok(part.text === expected && part.text.isWellFormed(), '回翻页 ' + i);
-    if (start < text.length - capacity) {
-      assert.ok(count() > 0);
-      return;
-    }
     assert.equal(count(), 0);
   }
-  assert.fail('已覆盖的页面应当转为常规分块');
+  assert.equal(read('diff', 'wrap', 0, params).text, short);
+  assert.equal(count(), 0);
 });

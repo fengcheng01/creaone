@@ -2,6 +2,8 @@ import { ApiError } from '../shared/errors.ts';
 import type { DatabaseConnection } from './database-connection.ts';
 import { largeEvent, largeDiff } from './artifact-bytes.ts';
 import type { ByteRange } from './artifact-bytes.ts';
+import { textPart } from './artifact-seek.ts';
+import type { SeekIndex, TextPart } from './artifact-seek.ts';
 import { chunkBytes, escaped, JsonSegments } from './json-segments.ts';
 
 const threshold = 2 * 1024 * 1024;
@@ -24,8 +26,7 @@ function boundary(data: ByteRange, pos: number, json: boolean) {
 function* decode(data: ByteRange, json: boolean) {
   for (let start = 0; start < data.length;) {
     const end = boundary(data, start + decodeBytes, json);
-    const text = data.toString('utf8', start, end);
-    yield json ? JSON.parse('"' + text + '"') as string : text;
+    yield textPart(data, json ? 'string' : 'diff', start, end);
     start = end;
   }
 }
@@ -123,7 +124,7 @@ function* arrayGroups(data: ByteRange, scan: JsonSegments) {
 }
 
 // 小子树仍使用原生排版。大容器只展开当前一层，超长字符串分段转义。
-function* pretty(data: ByteRange, indent: string, scan: JsonSegments): Generator<string> {
+function* pretty(data: ByteRange, indent: string, scan: JsonSegments): Generator<TextPart> {
   if (data.length <= chunkBytes) {
     const formatted = JSON.stringify(JSON.parse(data.toString()), null, 2);
     yield indent ? formatted.replaceAll('\n', '\n' + indent) : formatted;
@@ -134,7 +135,7 @@ function* pretty(data: ByteRange, indent: string, scan: JsonSegments): Generator
     let tail = '';
     for (const part of stringParts(data)) {
       scan.check?.();
-      let text = tail + part;
+      let text = tail + part.text;
       tail = /[\uD800-\uDBFF]$/u.test(text) ? text.slice(-1) : '';
       if (tail) text = text.slice(0, -1);
       yield JSON.stringify(text).slice(1, -1);
@@ -159,9 +160,7 @@ function* pretty(data: ByteRange, indent: string, scan: JsonSegments): Generator
       yield (first ? '\n' : ',\n') + next;
       first = false;
       if (group) {
-        const batch = JSON.parse('[' + group.toString() + ']');
-        // 略去外层数组括号、换行以及首行两个缩进空格。
-        yield JSON.stringify(batch, null, 2).slice(4, -2).replaceAll('\n', '\n' + indent);
+        yield textPart(group, 'array', 0, group.length, indent);
       } else yield* pretty(value, next, scan);
     }
   }
@@ -170,7 +169,7 @@ function* pretty(data: ByteRange, indent: string, scan: JsonSegments): Generator
 }
 
 // 与 formatToolText 一致：只有直接字段中存在多行字符串才使用命令日志布局。
-function* toolParts(data: ByteRange, scan: JsonSegments, tail?: (text: string) => void): Generator<string> {
+function* toolParts(data: ByteRange, scan: JsonSegments, tail?: (text: string) => void): Generator<TextPart> {
   if (data.at(0) === 0x22) {
     if (tail && data.length > tailBytes) tail(excerpt(stringTail(data)));
     return yield* stringParts(data);
@@ -209,10 +208,11 @@ function* toolParts(data: ByteRange, scan: JsonSegments, tail?: (text: string) =
   yield* pretty(data, '', scan);
 }
 
-function* coalesce(parts: Iterable<string>) {
+function* coalesce(parts: Iterable<TextPart>, index?: SeekIndex) {
   let pending = '';
   for (const part of parts) {
-    pending += part;
+    index?.add(part);
+    pending += typeof part === 'string' ? part : part.text;
     if (pending.length >= decodeBytes) {
       yield pending;
       pending = '';
@@ -221,7 +221,7 @@ function* coalesce(parts: Iterable<string>) {
   if (pending) yield pending;
 }
 
-export function largeText(store: DatabaseConnection, session: string, source: string, id: string, path: string, check?: () => void, tail?: (text: string) => void) {
+export function largeText(store: DatabaseConnection, session: string, source: string, id: string, path: string, check?: () => void, tail?: (text: string) => void, index?: SeekIndex) {
   if (source !== 'file_snapshot' && source !== 'args' && source !== 'output') return;
   const reader = source === 'file_snapshot'
     ? largeDiff(store, session, id, path, threshold, check)
@@ -235,12 +235,16 @@ export function largeText(store: DatabaseConnection, session: string, source: st
           const end = excerpt(data.toString('utf8', data.length - tailBytes));
           tail(end.replace(/\r?\n$/u, '').split('\n').slice(-160).join('\n') + (end.match(/\r?\n$/u)?.[0] ?? ''));
         }
-        return yield* decode(data, false);
+        for (const part of decode(data, false)) {
+          index?.add(part);
+          yield part.text;
+        }
+        return;
       }
       const scan = new JsonSegments(check);
       const value = scan.field(data, source);
       if (!value) throw new ApiError(40401, '当前会话中没有这份详情');
-      yield* coalesce(toolParts(value, scan, tail));
+      yield* coalesce(toolParts(value, scan, tail), index);
     } finally { close(); }
   })();
 }

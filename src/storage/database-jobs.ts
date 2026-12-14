@@ -5,7 +5,7 @@ import { ApiError } from '../shared/errors.ts';
 export type DatabaseJob =
   | { type: 'page'; sessionId: string; kind: 'args' | 'output' | 'diff' | 'table'; id: string; query: string }
   | { type: 'search'; workspaceId?: string; query: string }
-  | { type: 'stats' | 'compact' | 'index' };
+  | { type: 'stats' | 'compact' | 'index' | 'prepare' };
 
 type Reply = { deferred?: boolean; preview?: ArtifactPreview; result?: unknown; error?: Pick<ApiError, 'code' | 'message'> };
 type Request = {
@@ -39,7 +39,7 @@ class Lane {
         this.tailKeys.clear();
         const worker = this.worker = new Worker(url, {
           workerData: home,
-          resourceLimits: request.job.type === 'page' || request.job.type === 'index'
+          resourceLimits: request.job.type === 'page' || request.job.type === 'index' || request.job.type === 'prepare'
             ? { maxYoungGenerationSizeMb: 4 } : undefined,
         });
         const stopped = (error: Error) => {
@@ -114,6 +114,12 @@ export class DatabaseJobs {
     return !!this.search.current || this.pool.some(p => p.current?.job.type === 'page');
   }
 
+  // 只在历史页含折叠的长正文且线程池为空时提前加载读取库，不读取任何正文。
+  async preparePreview() {
+    if (this.closed || this.pending.length || this.search.current || this.pool.some(p => p.warm)) return;
+    await this.run({ type: 'prepare' });
+  }
+
   private available() {
     return this.pool.find(p => !p.current && p.warm) ?? this.pool.find(p => !p.current);
   }
@@ -127,8 +133,10 @@ export class DatabaseJobs {
       let lane: Lane | undefined;
       if (request.job.type === 'compact') {
         // 整理之前等旧任务结束，整理之后才能开始新的查询和缓存写入。
-        if (i || this.foregroundBusy || this.index?.current?.job.type === 'index') return;
+        if (i || this.pool.some(p => p.current) || this.search.current) return;
         lane = this.search;
+      } else if (request.job.type === 'prepare') {
+        lane = this.available();
       } else if (request.job.type === 'index') {
         if (!this.foregroundBusy && this.index?.current?.job.type !== 'index') {
           lane = this.index?.warm ? this.index : this.available();
@@ -162,7 +170,7 @@ export class DatabaseJobs {
       if (lane.tailKeys.size >= 4) lane.tailKeys.delete(lane.tailKeys.values().next().value!);
       lane.tailKeys.add(request.key);
     }
-    lane.release(request.job.type === 'index' ? 3000 : undefined);
+    lane.release(request.job.type === 'index' ? 3000 : request.job.type === 'prepare' ? 15000 : undefined);
     if (deferred) {
       // 首屏已送达。只允许已有的其他首屏插队，不能越过同一产物或整理。
       if (request.flag && Atomics.load(request.flag, 0)) request.reject(new ApiError(40901, '请求已取消'));

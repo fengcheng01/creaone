@@ -9,6 +9,30 @@ function scrollToEnd(node: HTMLDivElement | null) {
   if (node) node.scrollTop = node.scrollHeight;
 }
 
+function PageNumber({ page, last, go }: { page: number; last: number; go(page: number): void }) {
+  const [editing, setEditing] = useState(false);
+  if (!editing) return <button className="page-number" type="button" title="点击跳转到指定页" onClick={() => setEditing(true)}>
+    {page + 1} / {last + 1}
+  </button>;
+  return <input aria-label="跳转到页码" className="page-number-input" autoFocus inputMode="numeric" defaultValue={page + 1}
+    onFocus={event => event.target.select()} onBlur={() => setEditing(false)} maxLength={9}
+    onChange={event => event.target.setCustomValidity("")}
+    onKeyDown={event => {
+      if (event.key === "Escape") setEditing(false);
+      if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+      event.preventDefault();
+      const input = event.currentTarget;
+      const n = Number(input.value);
+      if (!/^\d+$/u.test(input.value) || n < 1 || n > last + 1) {
+        input.setCustomValidity(`请输入 1 至 ${last + 1} 的页码`);
+        input.reportValidity();
+        return;
+      }
+      setEditing(false);
+      go(n - 1);
+    }} />;
+}
+
 export function useArtifactPage<T extends { pages: number }>(
   sessionId: string | undefined, kind: "args" | "output" | "table" | "diff", id: string | undefined,
   localPages: number, params = ""
@@ -66,7 +90,7 @@ export function useArtifactPage<T extends { pages: number }>(
     <nav className="artifact-pages" aria-label="预览分页">
       <button type="button" disabled={!page} onClick={() => go(0)} aria-label="首页">«</button>
       <button type="button" disabled={!page} onClick={() => go(page - 1)} aria-label="上一页">‹</button>
-      <span aria-live="polite">{page + 1} / {last + 1}</span>
+      <span aria-live="polite"><PageNumber key={resetKey} page={page} last={last} go={go} /></span>
       <button type="button" disabled={page === last} onClick={() => go(page + 1)} aria-label="下一页">›</button>
       <button type="button" disabled={page === last} onClick={jumpLast} aria-label="末页">»</button>
     </nav>

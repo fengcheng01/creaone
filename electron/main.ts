@@ -1,3 +1,8 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { ApiError } from '../src/shared/errors.ts';
+import type { DeliverableResult } from '../src/shared/contract.ts';
+import { inspectDeliverable } from '../src/runtime/deliverables.ts';
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -131,6 +136,36 @@ function setupIpc() {
       return { opened: true };
     } catch {
       return { opened: false };
+    }
+  });
+  ipcMain.handle('creaone:deliverable', async (event, sessionId: unknown, path: unknown, action: unknown): Promise<DeliverableResult> => {
+    trusted(event);
+    if (typeof sessionId !== 'string' || typeof path !== 'string') return { ok: false, message: '无效的文件参数' };
+    try {
+      const file = runtime!.deliverable(sessionId, path);
+      if (action === 'preview') return { ok: true, info: await inspectDeliverable(file) };
+      if (action === 'reveal') shell.showItemInFolder(file.target);
+      else if (action === 'openWith') {
+        if (process.platform === 'win32') {
+          await promisify(execFile)(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'OpenWith.exe'), [file.target]);
+        } else {
+          const mac = process.platform === 'darwin';
+          const pick = await dialog.showOpenDialog(window!, {
+            title: '选择打开此文件的应用', buttonLabel: '打开', properties: ['openFile'],
+            defaultPath: mac ? '/Applications' : '/usr/bin',
+            filters: mac ? [{ name: '应用程序', extensions: ['app'] }] : undefined,
+          });
+          if (pick.canceled) return { ok: true };
+          // 选择应用期间文件和会话可能已变化，重新验证后才交给系统。
+          const { target } = runtime!.deliverable(sessionId, path);
+          const application = pick.filePaths[0];
+          if (mac) await promisify(execFile)('/usr/bin/open', ['-a', application, target]);
+          else await promisify(execFile)(application, [target]);
+        }
+      } else return { ok: false, message: '未知的文件操作' };
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, message: error instanceof ApiError ? error.message : '文件操作失败，请检查文件或应用是否可用' };
     }
   });
   ipcMain.handle('creaone:shortcut', (event, accelerator: unknown) => {

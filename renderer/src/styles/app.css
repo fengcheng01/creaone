@@ -3284,9 +3284,10 @@ html[data-theme="dark"] .model-source-badge.builtin {
   border: 1px solid rgba(29, 122, 86, 0.25);
   border-radius: var(--radius-sm);
   padding: 6px 8px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .svg-chart-card {
@@ -8668,8 +8669,70 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
   color: var(--text-primary);
   cursor: pointer;
 }
+.artifact-pages .page-number, .artifact-pages .page-number-input {
+  width: auto;
+  min-width: 60px;
+  padding: 0 4px;
+  font: inherit;
+  color: var(--text-secondary);
+}
+.artifact-pages .page-number-input {
+  width: 70px;
+  text-align: center;
+  background: var(--bg-panel);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  height: 24px;
+}
+.artifact-pages .page-number:focus-visible { outline: 1px solid var(--accent); }
 .artifact-pages button:hover:enabled { background: var(--bg-shell); }
 .artifact-pages button:disabled { opacity: .35; cursor: default; }
 .detail-status { padding: 10px; font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
 .tool-detail-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; margin-bottom: 3px; }
 .tool-detail .trace-args { max-height: 220px; }
+
+/* 消息里的文件路径与右侧只读预览 */
+.file-link {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 5px;
+  font: 12px/1.65 var(--font-mono);
+  padding: 1px 5px;
+  text-align: left;
+  user-select: text;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.file-link svg { vertical-align: -2px; margin-right: 4px; }
+.file-link:hover { color: var(--accent-hover); text-decoration: underline; text-underline-offset: 3px; }
+.file-link:focus-visible, .file-panel button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.file-menu {
+  position: fixed;
+  z-index: 1500;
+  padding: 5px;
+  min-width: 186px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+.file-menu button, .file-panel button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: var(--radius-sm);
+  padding: 7px 9px;
+  font-size: 12px;
+}
+.file-menu button { width: 100%; font-size: 13px; }
+.file-menu button:hover, .file-menu button:focus-visible, .file-panel button:hover { background: var(--bg-hover); color: var(--accent); }
+.file-panel { min-width: 0; overflow-wrap: anywhere; }
+.file-heading { display: flex; align-items: center; gap: 9px; line-height: 1.5; }
+.file-heading svg, .file-buttons svg { color: var(--accent); flex-shrink: 0; }
+.file-meta, .file-location, .file-panel small, .file-panel [role="status"] { margin-top: 8px; color: var(--text-secondary); font-size: 12px; }
+.file-location { font-family: var(--font-mono); user-select: text; }
+.file-buttons { border-top: 1px solid var(--border-hairline); padding-top: 6px; margin-top: 12px; }
+.file-buttons button { width: 100%; }
+.file-panel img, .file-panel small { display: block; max-width: 100%; margin: 12px auto; border-radius: var(--radius-sm); }
+.file-panel pre { white-space: pre-wrap; user-select: text; margin-top: 12px; font: 12px/1.65 var(--font-mono); }

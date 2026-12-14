@@ -6,10 +6,13 @@
 import React, { memo, useEffect, useMemo, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { FileLink } from "./Deliverable";
+import { deliverablePath } from "../utils/deliverable";
 import { openExternalSafe } from "../utils/browserUpdate";
 
 interface MarkdownRendererProps {
   content: string;
+  files?: boolean;
   onLinkError?: (message: string) => void;
 }
 
@@ -73,13 +76,14 @@ const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language,
   );
 };
 
+const InLink = React.createContext(false);
 const remarkPlugins = [remarkGfm];
 
 /**
  * 记忆化：内容与链接错误回调都不变时整段跳过，流式输出刷新其它消息时历史消息不重新解析 Markdown。
  * 组件映射同样保持稳定：否则每次渲染都是新的组件类型，代码块等会被整体重新挂载。
  */
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function MarkdownRenderer({ content, onLinkError }) {
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function MarkdownRenderer({ content, files, onLinkError }) {
   const components = useMemo<Components>(
     () => ({
       pre({ children }) {
@@ -93,12 +97,19 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
         const fallbackCode = extractPlainText(children).replace(/\n$/, "");
         return <CodeBlockCard language="text" code={fallbackCode} />;
       },
-      code({ className, children, node: _node, ...props }) {
+      code: function InlineCode({ className, children, node: _node, ...props }) {
+        const nested = React.useContext(InLink);
+        const path = files && !nested && deliverablePath(extractPlainText(children));
+        if (path) return <FileLink path={path} />;
         return (
           <code className={`md-inline-code ${className ?? ""}`.trim()} {...props}>
             {children}
           </code>
         );
+      },
+      td({ children, node: _node, ...props }) {
+        const path = files && typeof children === "string" && deliverablePath(children);
+        return <td {...props}>{path ? <FileLink path={path} /> : children}</td>;
       },
       table({ children }) {
         return (
@@ -108,6 +119,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
         );
       },
       a({ href, children }) {
+        const path = files && href && deliverablePath(href, true);
+        if (path) return <FileLink path={path}>{extractPlainText(children)}</FileLink>;
         return (
           <a
             href={href ?? "#"}
@@ -122,12 +135,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
               });
             }}
           >
-            {children}
+            <InLink.Provider value>{children}</InLink.Provider>
           </a>
         );
       }
     }),
-    [onLinkError]
+    [files, onLinkError]
   );
 
   return (

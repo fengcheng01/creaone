@@ -184,8 +184,11 @@ npm run benchmark:search -- --distinct
 # 同时改变路径与命中位置
 npm run benchmark:search -- --shifted
 
-# 测量嵌套 JSON、千行大表、额外 24 层 JSON 的首次分页和内存峰值，验证中间页、末尾片段和连续回翻 128 页
+# 测量嵌套 JSON、千行大表、额外 24 层 JSON 的首次分页和内存峰值，验证中间页、末尾片段、连续回翻 128 页和跨窗口跳页
 npm run benchmark:structured
+
+# 单独记录工作线程预热耗时和预热完成后首次请求的等待时间
+npx electron scripts/benchmark-structured.mjs --prepare
 
 # 从表格预览接口按倒序导出千行宽表，采样内存并读回 Excel 校验
 npm run benchmark:export

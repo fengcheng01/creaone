@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { resolveDeliverable } from './deliverables.ts';
 import { listenLoopback } from '../platform/loopback.ts';
 import { dataHome, fileInfo, isPortablePathSegment, workspacePath } from '../platform/paths.ts';
 import {
@@ -85,6 +86,7 @@ export interface Runtime {
   config: RuntimeConfig;
   /** 桌面宿主启动时据此注册全局唤起快捷键。 */
   desktopConfig(): DesktopConfig;
+  deliverable(sessionId: string, path: string): ReturnType<typeof resolveDeliverable>;
   close(): Promise<void>;
 }
 
@@ -663,7 +665,12 @@ export async function startRuntime({
           for (const { payload } of page.events) {
             if (typeof payload.turnId === 'string') turnIds.add(payload.turnId);
           }
-          return send(res, { ...page, usage: budgets.list(id, [...turnIds]) });
+          send(res, { ...page, usage: budgets.list(id, [...turnIds]) });
+          if (compact && page.events.some(({ payload }) => payload.argsRef || payload.outputRef)) {
+            // 预热失败不影响历史消息，真正打开产物时仍会正常重试。
+            void jobs.preparePreview().catch(() => {});
+          }
+          return;
         }
         if (method === 'GET' && action === 'events') return send(res, store.workbenchEvents(id));
         if (method === 'PATCH' && action === 'reviews') {
@@ -1011,6 +1018,7 @@ export async function startRuntime({
   return {
     config: { baseUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + prefix, token },
     desktopConfig: () => store.desktopConfig(),
+    deliverable: (sessionId, path) => resolveDeliverable(store, home, sessionId, path),
     close() {
       closing ??= (async () => {
         island.close();

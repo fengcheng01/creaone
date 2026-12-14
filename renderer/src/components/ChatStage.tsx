@@ -35,6 +35,7 @@ import {
 import { HistoryBlock } from "./HistoryBlock";
 import { UsageBadge } from "./UsageBadge";
 import { MessageQueueBar } from "./MessageQueueBar";
+import { FileLink } from "./Deliverable";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
 import {
@@ -701,6 +702,9 @@ const AssistantMessageCard: React.FC<{
                   const statusLabel =
                     tool.status === "interrupted" ? "已中断" : tool.status === "running" ? "执行中" : tool.status === "error" ? "失败" : tool.riskLevel;
                   const argPreview = summarizeToolArgs(tool.args);
+                  const filePath = tool.status === "done" && tool.ok !== false &&
+                    ["write_file", "patch_file", "office_export_spreadsheet", "office_export_word"].includes(tool.toolName) &&
+                    typeof tool.args.path === "string" && tool.args.path;
                   const hasArgs = tool.argsRef || Object.keys(tool.args).length > 0;
                   const argsExpanded = detail?.callId === tool.callId && detail.field === "args";
                   const outputExpanded = detail?.callId === tool.callId && detail.field === "output";
@@ -719,7 +723,7 @@ const AssistantMessageCard: React.FC<{
                           {toolAction(tool.toolName)}
                         </strong>
                         {tool.summary && tool.summary !== "操作完成" && <span>{tool.summary}</span>}
-                        {!argsExpanded && argPreview && (
+                        {!argsExpanded && filePath ? <FileLink path={filePath} /> : !argsExpanded && argPreview && (
                           <span className="trace-args-preview" title={argPreview}>
                             {argPreview}
                           </span>
@@ -765,7 +769,7 @@ const AssistantMessageCard: React.FC<{
         {/* 正文文本渲染（全功能 GFM Markdown） */}
         {entry.content && (
           <div className="msg-prose">
-            <MarkdownRenderer content={entry.content} onLinkError={onLinkError} />
+            <MarkdownRenderer files content={entry.content} onLinkError={onLinkError} />
           </div>
         )}
 
@@ -899,6 +903,7 @@ export const ChatStage: React.FC = () => {
     exportWorkflowMarkdown,
     rightCollapsed,
     toggleRightPanel,
+    closeDeliverable,
     setRightTab,
     addAttachments,
     removeAttachment,
@@ -1115,8 +1120,9 @@ export const ChatStage: React.FC = () => {
     if (rightCollapsed) {
       toggleRightPanel();
     }
+    closeDeliverable();
     setRightTab("diff");
-  }, [rightCollapsed, toggleRightPanel, setRightTab]);
+  }, [rightCollapsed, toggleRightPanel, closeDeliverable, setRightTab]);
 
   /** 链接打开失败的统一提示；引用保持稳定，历史消息卡片才能跳过重渲染 */
   const handleLinkError = useCallback((message: string) => pushToast(message, "error"), [pushToast]);

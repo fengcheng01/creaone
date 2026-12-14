@@ -3,6 +3,7 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { ApiError } from '../shared/errors.ts';
 import type { ArtifactPreview } from '../shared/contract.ts';
 import { toolPageOffsets } from '../../common/tool-text.ts';
+import { SeekIndex } from './artifact-seek.ts';
 import { largeText } from './artifact-text.ts';
 import type { DatabaseConnection } from './database-connection.ts';
 
@@ -116,12 +117,14 @@ const windowChars = 2 * 1024 * 1024;
 
 class TailWindow {
   readonly version: number;
+  readonly index: SeekIndex;
   private readonly buffer = Buffer.allocUnsafeSlow(windowChars * 2);
   private readonly starts = new Float64Array(windowPages);
   private end = 0;
   pages = 0;
 
-  constructor(version: number) {
+  constructor(version: number, index: SeekIndex) {
+    this.index = index;
     this.version = version;
   }
 
@@ -132,6 +135,7 @@ class TailWindow {
     this.buffer.write(text, offset * 2, count * 2, 'utf16le');
     if (count < text.length) this.buffer.write(text.slice(count), 0, 'utf16le');
     this.end += text.length;
+    this.index.page(this.end);
   }
 
   read(page: number) {
@@ -161,10 +165,10 @@ function remember(store: DatabaseConnection, key: Key, window: TailWindow) {
   windows.set(store, entries);
 }
 
-function indexText(store: DatabaseConnection, key: Key, page: number | 'last', chunks: Iterable<string>, validate: () => void, check?: () => void, preview?: Preview) {
+function indexText(store: DatabaseConnection, key: Key, page: number | 'last', chunks: Iterable<string>, validate: () => void, check?: () => void, preview?: Preview, index?: SeekIndex) {
   // 直达末页只需逐块计数并保留最近的页面，无需压缩和写入所有前置页。
   const write = page === 'last' ? undefined : blockWriter(store, key, check);
-  const window = !write && !Array.isArray(chunks) && !store.db.isTransaction ? new TailWindow(revision(store)) : undefined;
+  const window = index && !Array.isArray(chunks) ? new TailWindow(revision(store), index) : undefined;
   let pages = 0;
   let tail = '';
   for (const chunk of chunks) {
@@ -215,6 +219,9 @@ export function textPage(store: DatabaseConnection, sessionId: string, kind: 'ou
       else {
         const text = window.read(last ? window.pages - 1 : page);
         if (text !== undefined) return { pages: window.pages, text };
+        if (page >= window.pages) throw invalid();
+        const distant = window.index.read(store, key, page, check);
+        if (distant !== undefined && window.version === revision(store)) return { pages: window.pages, text: distant };
       }
     }
   }
@@ -222,7 +229,8 @@ export function textPage(store: DatabaseConnection, sessionId: string, kind: 'ou
   let pages = Number(readBlock(-1));
   if (!pages) {
     const tail = last && preview ? (text: string) => preview({ text }) : undefined;
-    const chunks = largeText(store, ...key, check, tail);
+    const index = last && !store.db.isTransaction ? new SeekIndex() : undefined;
+    const chunks = largeText(store, ...key, check, tail, index);
     if (!chunks && !detail) return;
     const text = chunks ? '' : detail!();
     const result = indexText(store, key, last ? 'last' : page, chunks ?? [text], () => {
@@ -230,7 +238,7 @@ export function textPage(store: DatabaseConnection, sessionId: string, kind: 'ou
       if (source === 'file_snapshot') {
         if (!store.get('SELECT 1 FROM file_snapshots WHERE session_id=? AND id=?', sessionId, id)) throw new ApiError(40401, '快照已删除');
       } else if (detail?.() !== text) throw new ApiError(40901, '差异已更新，请重新加载');
-    }, check, chunks ? preview : undefined);
+    }, check, chunks ? preview : undefined, index);
     if (result.text !== undefined) return result;
     entries?.delete(JSON.stringify(key));
     pages = result.pages;

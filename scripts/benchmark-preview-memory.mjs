@@ -67,7 +67,7 @@ void app.whenReady().then(async () => {
       return { end: lastPage ? result.text : undefined, pages: result.pages, ms: frames[0].ms, completeMs: Math.round(performance.now() - start) };
     }));
     clearInterval(timer);
-    let backMs;
+    let backMs, distantMs;
     if (lastPage) {
       const back = performance.now();
       for (const [i, item] of requests.entries()) {
@@ -80,8 +80,19 @@ void app.whenReady().then(async () => {
       try { assert.equal(db.get('SELECT count(*) AS n FROM artifact_blocks').n, 0); }
       finally { db.close(); }
     }
+    if (lastPage) {
+      const distant = performance.now();
+      for (const [i, item] of requests.entries()) {
+        const part = await page(item, Math.floor(first[i].pages / 2));
+        assert.ok(part.text.includes('构建通过'));
+      }
+      distantMs = +(performance.now() - distant).toFixed(2);
+      const db = new Store(home, true);
+      try { assert.equal(db.get('SELECT count(*) AS n FROM artifact_blocks').n, 0); }
+      finally { db.close(); }
+    }
     for (const [i, item] of requests.entries()) {
-      if (lastPage) await page(item, 0); // 另建常规分页，独立核对末页内容。
+      if (lastPage) await page(item, 0);
       const last = await page(item, first[i].pages - 1);
       assert.ok(last.text.endsWith(item.end));
       assert.equal(last.pages, first[i].pages);
@@ -92,7 +103,7 @@ void app.whenReady().then(async () => {
       }
     }
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
-      distinct, lastPage, backMs, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), first,
+      distinct, lastPage, backMs, distantMs, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), first,
     }));
   } finally {
     clearInterval(timer);

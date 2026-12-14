@@ -80,7 +80,7 @@ function webpSize(bytes: Buffer): [number, number] | undefined {
   }
 }
 
-function imageInfo(bytes: Buffer): Pick<AttachmentMeta, 'kind' | 'mime' | 'width' | 'height'> | undefined {
+export function imageInfo(bytes: Buffer): Pick<AttachmentMeta, 'kind' | 'mime' | 'width' | 'height'> | undefined {
   let mime: string;
   let dimensions: [number, number] | undefined;
   if (bytes.subarray(0, 8).equals(pngSignature)) {

@@ -16,8 +16,9 @@ let store: Store | undefined;
 // 直接使用轻量连接，首次处理其他任务时再切换到完整 Store。
 async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => boolean, preview?: (value: ArtifactPreview) => void) {
   check();
-  if (job.type === 'index') {
+  if (job.type === 'prepare' || job.type === 'index') {
     connection ??= new DatabaseConnection(workerData);
+    if (job.type === 'prepare') return;
     return indexLogs(connection, check, yieldIndex);
   }
   if (job.type === 'page' && job.kind !== 'table' && !store) {

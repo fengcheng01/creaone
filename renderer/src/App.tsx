@@ -8,6 +8,7 @@ import { WorkbenchProvider, useWorkbench } from "./stores/workbench";
 import { TitleBar } from "./components/TitleBar";
 import { TaskCenter } from "./components/TaskCenter";
 import { Sidebar } from "./components/Sidebar";
+import { DeliverableProvider } from "./components/Deliverable";
 import { ChatStage } from "./components/ChatStage";
 import { ToastContainer } from "./components/ToastContainer";
 
@@ -71,8 +72,10 @@ const WorkbenchShell: React.FC = () => {
       ) : (
         <div className={`workspace-layout ${rightCollapsed ? "right-collapsed" : ""} ${leftCollapsed ? "left-collapsed" : ""}`}>
           <Sidebar />
-          <ChatStage />
-          {(panelOpened || !rightCollapsed) && <Suspense fallback={null}><RightPanel /></Suspense>}
+          <DeliverableProvider>
+            <ChatStage />
+            {(panelOpened || !rightCollapsed) && <Suspense fallback={null}><RightPanel /></Suspense>}
+          </DeliverableProvider>
         </div>
       )}
       {settingsOpen && <Suspense fallback={null}><SettingsModal /></Suspense>}

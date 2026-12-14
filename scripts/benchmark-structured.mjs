@@ -39,6 +39,12 @@ void app.whenReady().then(async () => {
   const page = (n, query = '', preview) => jobs.run({ type: 'page', sessionId: id, id: 'artifact',
     kind: table ? 'table' : 'output', query: 'page=' + n + query }, undefined, preview);
   const before = process.memoryUsage.rss();
+  let prepareMs;
+  if (process.argv.includes('--prepare')) {
+    const prepareStart = performance.now();
+    await jobs.preparePreview();
+    prepareMs = +(performance.now() - prepareStart).toFixed(2);
+  }
   let peak = before;
   const sample = () => { peak = Math.max(peak, process.memoryUsage.rss()); };
   const timer = setInterval(sample, 5);
@@ -57,6 +63,7 @@ void app.whenReady().then(async () => {
     } else assert.deepEqual(frames[0].value, table ? { rows: first.rows } : { text: first.text });
     const back = performance.now();
     const previous = [];
+    let distantMs;
     const backPages = tail ? 128 : 0;
     if (tail) {
       for (let n = 1; n <= backPages; n++) previous.push(await page(first.pages - 1 - n));
@@ -67,7 +74,14 @@ void app.whenReady().then(async () => {
       const db = new Store(home, true);
       try { assert.equal(db.get('SELECT count(*) AS n FROM artifact_blocks').n, 0); }
       finally { db.close(); }
+      const distant = performance.now();
+      const center = await page(Math.floor(first.pages / 2));
+      distantMs = +(performance.now() - distant).toFixed(2);
+      assert.ok(center.text.includes('构建通过'));
       await page(0);
+      const inspector = new Store(home, true);
+      try { assert.equal(inspector.get('SELECT count(*) AS n FROM artifact_blocks').n, 0); }
+      finally { inspector.close(); }
       for (const [i, item] of previous.entries()) assert.deepEqual(await page(first.pages - i - 2), item);
     }
     const last = await page(first.pages - 1);
@@ -96,7 +110,7 @@ void app.whenReady().then(async () => {
       else assert.ok(last.text.endsWith('"done": "END"\n}'));
     }
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
-      table, deep, middle, tail, backPages, backMs, jumpsMs, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), firstMs, completeMs, pages: first.pages,
+      table, deep, middle, tail, backPages, backMs, distantMs, jumpsMs, prepareMs, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), firstMs, completeMs, pages: first.pages,
     }));
     if (table) {
       const filtered = await page(0, '&q=row-99&column=score&dir=desc');

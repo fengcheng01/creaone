@@ -365,6 +365,9 @@ export interface WorkbenchContextValue {
   studioSelectedRunId: string | null;
   rightCollapsed: boolean;
   rightTab: RightTabType;
+  deliverable: { sessionId: string; path: string } | null;
+  openDeliverable: (sessionId: string, path: string) => void;
+  closeDeliverable: () => void;
   settingsOpen: boolean;
   settingsTab: SettingsTabType;
   toggleTheme: () => void;
@@ -632,6 +635,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [rightCollapsed, setRightCollapsed] = useState(
     () => localStorage.getItem("creaone.panelOpen") !== "true"
   );
+  const [deliverable, setDeliverable] = useState<{ sessionId: string; path: string } | null>(null);
+  const closeDeliverable = useCallback(() => setDeliverable(null), []);
   const [rightTab, setRightTab] = useState<RightTabType>("diff");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabType>("plugins");
@@ -772,6 +777,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   sessionsRef.current = sessions;
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
+  const openDeliverable = useCallback((sessionId: string, path: string) => {
+    if (activeSessionIdRef.current !== sessionId) return;
+    setDeliverable({ sessionId, path });
+    setRightCollapsed(false);
+  }, []);
   const attachmentDraftsRef = useRef<AttachmentDraftMap>(attachmentDrafts);
   attachmentDraftsRef.current = attachmentDrafts;
   const pendingAttachmentFilesRef = useRef<Map<string, File>>(new Map());
@@ -1158,6 +1168,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 统一重置当前激活会话关联的视图与运行态内存数据，防止新建会话或空工作空间残留旧会话流水线 */
   const resetActiveSessionData = useCallback(() => {
+    setDeliverable(null);
     sessionDetailRequestRef.current++;
     setLoadingSessionData(false);
     setChatEntries([]);
@@ -4206,6 +4217,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       try {
         const res = await apiClient.exportExcelArtifact(activeSessionId, payload);
+        if (activeSessionIdRef.current !== activeSessionId) return null;
         pushToast(`已导出 Excel：${res.filePath}`);
         return res;
       } catch (err) {
@@ -4226,6 +4238,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       try {
         const res = await apiClient.exportWordArtifact(activeSessionId, payload);
+        if (activeSessionIdRef.current !== activeSessionId) return null;
         pushToast(`已导出 Word 报告：${res.filePath}`);
         return res;
       } catch (err) {
@@ -5102,6 +5115,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     openOrchestratorStudio,
     closeOrchestratorStudio,
     toggleRightPanel,
+    deliverable: deliverable?.sessionId === activeSessionId ? deliverable : null,
+    openDeliverable,
+    closeDeliverable,
     setRightTab,
     openSettings,
     closeSettings,

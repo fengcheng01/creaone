@@ -1173,7 +1173,21 @@ export interface RuntimeConfig {
   token: string;
 }
 
+export interface DeliverableInfo {
+  name: string;
+  path: string;
+  bytes: number;
+  modified: number;
+  text?: string;
+  truncated?: boolean;
+  image?: string;
+}
+
+export type DeliverableAction = 'preview' | 'reveal' | 'openWith';
+export type DeliverableResult = { ok: true; info?: DeliverableInfo } | { ok: false; message: string };
+
 export interface CreaOneHostBridge {
+  deliverable(sessionId: string, path: string, action: DeliverableAction): Promise<DeliverableResult>;
   getRuntimeConfig(): Promise<RuntimeConfig>;
   pickDirectory(): Promise<string | null>;
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;

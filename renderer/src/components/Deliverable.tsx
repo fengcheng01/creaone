@@ -1,0 +1,144 @@
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { AppWindow, File, FileArchive, FileText, FolderOpen, PanelRightOpen, RefreshCw, X } from "lucide-react";
+import type { DeliverableAction, DeliverableInfo } from "../types/contract";
+import { useWorkbench } from "../stores/workbench";
+
+interface Selection { sessionId: string; path: string }
+interface MenuTarget extends Selection { x: number; y: number; trigger: HTMLElement }
+const FileActions = createContext<{
+  preview(path: string): void;
+  menu(event: React.MouseEvent | React.KeyboardEvent, path: string): void;
+} | null>(null);
+
+async function requestFile({ sessionId, path }: Selection, action: DeliverableAction) {
+  const host = window.creaoneHost;
+  if (!host?.deliverable) throw new Error("请在桌面应用中查看文件");
+  const result = await host.deliverable(sessionId, path, action);
+  if (!result.ok) throw new Error(result.message);
+  return result.info;
+}
+
+function useExternalAction() {
+  const { pushToast } = useWorkbench();
+  return (file: Selection, action: "openWith" | "reveal") => {
+    void requestFile(file, action).catch(error => pushToast(error.message, "error"));
+  };
+}
+
+export function DeliverableProvider({ children }: { children: React.ReactNode }) {
+  const { activeSession, openDeliverable } = useWorkbench();
+  const sessionId = activeSession?.id;
+  const [target, setTarget] = useState<MenuTarget | null>(null);
+  const close = useCallback(() => setTarget(null), []);
+  const actions = useMemo(() => sessionId ? {
+    preview: (path: string) => openDeliverable(sessionId, path),
+    menu(event: React.MouseEvent | React.KeyboardEvent, path: string) {
+      event.preventDefault();
+      const trigger = event.currentTarget as HTMLElement;
+      const rect = trigger.getBoundingClientRect();
+      const mouse = "clientX" in event && (event.clientX || event.clientY) ? event : null;
+      setTarget({ sessionId, path, trigger, x: mouse?.clientX ?? rect.left, y: mouse?.clientY ?? rect.bottom });
+    }
+  } : null, [sessionId, openDeliverable]);
+  useEffect(() => setTarget(null), [sessionId]);
+  return <FileActions.Provider value={actions}>
+    {children}
+    {target && actions && target.sessionId === sessionId &&
+      <FileMenu target={target} preview={actions.preview} close={close} />}
+  </FileActions.Provider>;
+}
+
+function FileMenu({ target, preview, close }: { target: MenuTarget; preview(path: string): void; close(): void }) {
+  const menu = useRef<HTMLDivElement>(null);
+  const run = useExternalAction();
+  useLayoutEffect(() => {
+    const el = menu.current!;
+    el.style.left = Math.max(6, Math.min(target.x, innerWidth - el.offsetWidth - 6)) + "px";
+    el.style.top = Math.max(6, Math.min(target.y, innerHeight - el.offsetHeight - 6)) + "px";
+    el.querySelector("button")?.focus({ preventScroll: true });
+    const dismiss = () => close();
+    const outside = (e: Event) => { if (!el.contains(e.target as Node)) close(); };
+    document.addEventListener("pointerdown", outside, true);
+    window.addEventListener("scroll", outside, true);
+    window.addEventListener("resize", dismiss);
+    window.addEventListener("blur", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      window.removeEventListener("scroll", outside, true);
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("blur", dismiss);
+    };
+  }, [target, close]);
+  const items = [
+    { label: "在右侧打开", icon: PanelRightOpen, onClick: () => preview(target.path) },
+    { label: "使用其他应用打开…", icon: AppWindow, onClick: () => run(target, "openWith") },
+    { label: "打开文件所在位置", icon: FolderOpen, onClick: () => run(target, "reveal") }
+  ];
+  return createPortal(<div ref={menu} role="menu" aria-label="文件操作" className="file-menu" onKeyDown={event => {
+    if (["Escape", "Tab"].includes(event.key)) {
+      close();
+      target.trigger.focus({ preventScroll: true });
+    } else if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+      event.preventDefault();
+      const buttons = Array.from(event.currentTarget.querySelectorAll("button"));
+      const offset = event.key === "ArrowDown" ? 1 : -1;
+      buttons[(buttons.indexOf(document.activeElement as HTMLButtonElement) + offset + buttons.length) % buttons.length].focus();
+    }
+  }}>
+    {items.map(({ label, icon: Icon, onClick }) => <button key={label} type="button" role="menuitem" onClick={() => {
+      close();
+      target.trigger.focus({ preventScroll: true });
+      onClick();
+    }}><Icon size={15} />{label}</button>)}
+  </div>, document.body);
+}
+
+export function FileLink({ path, children }: { path: string; children?: React.ReactNode }) {
+  const actions = useContext(FileActions);
+  if (!actions) return <code className="md-inline-code">{children ?? path}</code>;
+  return <button type="button" className="file-link" title={`${path}\n单击在右侧打开，右键查看更多操作`} aria-haspopup="menu"
+    onClick={() => actions.preview(path)} onContextMenu={event => actions.menu(event, path)}
+    onKeyDown={event => { if (event.key === "F10" && event.shiftKey) actions.menu(event, path); }}>
+    <File size={13} aria-hidden />{children ?? path}
+  </button>;
+}
+
+function fileSize(bytes: number) {
+  const unit = Math.min(3, Math.floor(Math.log2(Math.max(1, bytes)) / 10));
+  return `${(bytes / 1024 ** unit).toFixed(unit ? 1 : 0)} ${["B", "KiB", "MiB", "GiB"][unit]}`;
+}
+
+export function DeliverablePanel({ file, close }: { file: Selection; close(): void }) {
+  const actions = useContext(FileActions);
+  const run = useExternalAction();
+  const [info, setInfo] = useState<DeliverableInfo>();
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    let current = true;
+    setInfo(undefined);
+    setError("");
+    void requestFile(file, "preview").then(value => { if (current) setInfo(value); })
+      .catch(err => { if (current) setError(err.message); });
+    return () => { current = false; };
+  }, [file, retry]);
+  const name = info?.name ?? file.path.split(/[\\/]/u).pop()!;
+  const Icon = /\.(exe|msi|dmg|pkg|zip|tar|gz|7z)$/iu.test(name) ? FileArchive : FileText;
+  return <section className="file-panel" aria-label="产出文件">
+    <div className="panel-title">产出文件<button type="button" aria-label="关闭文件预览" onClick={close}><X size={16} /></button></div>
+    <div className="panel-card" onContextMenu={event => actions?.menu(event, file.path)}>
+      <div className="file-heading"><Icon size={23} /><strong>{name}</strong></div>
+      {info && <div className="file-meta">{fileSize(info.bytes)} · {new Date(info.modified).toLocaleString()}</div>}
+      <div className="file-location">{info?.path ?? file.path}</div>
+      {info && <div className="file-buttons">
+        <button type="button" onClick={() => run(file, "reveal")}><FolderOpen size={15} />打开文件所在位置</button>
+        <button type="button" onClick={() => run(file, "openWith")}><AppWindow size={15} />使用其他应用打开…</button>
+      </div>}
+      {!info && <div role="status">{error || "正在读取文件信息…"}{error &&
+        <button type="button" onClick={() => setRetry(n => n + 1)}><RefreshCw size={13} />重试</button>}</div>}
+    </div>
+    {info?.image && <img src={info.image} alt={name} />}
+    {info?.text !== undefined && <>{info.truncated && <small>仅预览前 64 KiB</small>}<pre>{info.text}</pre></>}
+  </section>;
+}
