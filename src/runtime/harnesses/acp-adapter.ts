@@ -45,12 +45,19 @@ const probeSessionTimeout = 45_000;
 const sessionCreateTimeout = 60_000;
 const closeTimeout = 2_000;
 const cancellationGrace = 1000;
+// 整轮对话按「连续无任何引擎输出」计时：一轮里上百次工具调用本就会超过固定时长，只要引擎还在推送
+// 流式文本、工具轨迹或审批请求就继续等待，只有连续 30 分钟毫无输出才判定卡死。
 const promptTimeout = 30 * 60_000;
 const cancelled = { outcome: { outcome: 'cancelled' } } as const;
 const toolKindNames = new Map([
   ['read', 'read_file'], ['search', 'search_text'], ['edit', 'edit_file'], ['delete', 'delete_file'], ['move', 'move_file'],
 ]);
 const records = (value: unknown) => Array.isArray(value) ? value.map(object) : [];
+
+/** 是否为引擎握手超时（冷启动慢）：这类失败换个新进程重试一次通常就能成功。 */
+function isHandshakeTimeout(error: unknown): boolean {
+  return error instanceof ApiError && error.code === 50001 && error.message.startsWith('等待引擎响应超时');
+}
 
 /** 从 ACP session/new 或 session/load 响应中提取模型列表（兼容分组/扁平 configOptions 与 models.availableModels）。 */
 export function extractAcpModels(session: Record<string, unknown>): { models: HarnessModelOption[]; currentModel: string } {
@@ -234,9 +241,20 @@ export class AcpAdapter implements HarnessAdapter {
   }
 
   private async initialize(rpc: JsonRpcStdio, signal: AbortSignal) {
-    const result = object(await rpc.request('initialize', {
-      protocolVersion, clientCapabilities: {}, clientInfo: { name: 'creaone', title: 'CreaOne', version: VERSION },
-    }, signal, this.config.initializeTimeoutMs ?? initializeTimeout));
+    const timeout = this.config.initializeTimeoutMs ?? initializeTimeout;
+    let result: Record<string, unknown>;
+    try {
+      result = object(await rpc.request('initialize', {
+        protocolVersion, clientCapabilities: {}, clientInfo: { name: 'creaone', title: 'CreaOne', version: VERSION },
+      }, signal, timeout));
+    } catch (error) {
+      // 握手超时几乎都是引擎冷启动慢，别只丢一句「等待引擎响应超时」，给出可操作的原因。
+      if (error instanceof ApiError && error.code === 50001 && error.message.startsWith('等待引擎响应超时')) {
+        throw new ApiError(50001,
+          `等待引擎响应超时：引擎在 ${Math.round(timeout / 1000)} 秒内未完成握手，通常是冷启动较慢或机器正忙，请重试；仍失败可调大该引擎的握手超时`);
+      }
+      throw error;
+    }
     if (result.protocolVersion !== protocolVersion) throw new ApiError(50001, 'ACP 引擎使用了不支持的协议版本');
     const agent = object(result.agentCapabilities);
     const sessionCaps = object(agent.sessionCapabilities);
@@ -429,7 +447,18 @@ export class AcpAdapter implements HarnessAdapter {
       }
       const extraArgs = acpRuntimeArgs(this.config, depth, isolatedGeminiDir);
       rpc = this.connect(executable, cwd, handlers, extraArgs);
-      let init = await this.initialize(rpc, signal);
+      let init: Awaited<ReturnType<AcpAdapter['initialize']>>;
+      try {
+        init = await this.initialize(rpc, signal);
+      } catch (error) {
+        // 每轮都要重新拉起引擎进程，冷启动遇到机器繁忙时可能在握手上超时；换一个新进程重试一次，
+        // 避免整轮对话白跑（第二次通常能命中系统已缓存的引擎文件）。
+        if (signal.aborted || !isHandshakeTimeout(error)) throw error;
+        await this.disconnect(rpc);
+        signal.throwIfAborted();
+        rpc = this.connect(executable, cwd, handlers, extraArgs);
+        init = await this.initialize(rpc, signal);
+      }
       signal.throwIfAborted();
       let setup = setupSession(init.capabilities.canInjectMcp);
       let session: Record<string, unknown> = {};
@@ -498,7 +527,7 @@ export class AcpAdapter implements HarnessAdapter {
         const handoffPrefix = !resumed && externalSessionId ? request.resumeFallbackPrefix ?? request.handoffPrefix : request.handoffPrefix;
         const promptResult = object(await rpc.request('session/prompt',
           { sessionId, prompt: [{ type: 'text', text: turnPrompt({ ...request, handoffPrefix }) }] },
-          promptSignal.signal, promptTimeout));
+          promptSignal.signal, promptTimeout, true));
         signal.throwIfAborted();
         const stopReason = string(promptResult.stopReason);
         if (!hasText && stopReason && stopReason !== 'end_turn') {

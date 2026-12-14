@@ -529,3 +529,41 @@ test('acpRuntimeArgs 为 Antigravity Worker 自动关闭全局自定义插件，
     { code: 50001, message: /提前中止/u },
   );
 });
+
+test('引擎握手超时会换新进程重试一次并继续执行', { timeout: 20000 }, async t => {
+  let attempts = 0;
+  const exits = [];
+  const engine = new AcpAdapter(
+    { id: 'acp-fixture', name: '测试引擎', command: process.execPath, args: [fixture], initializeTimeoutMs: 400 },
+    (exe, args, opts) => {
+      attempts += 1;
+      // 第一次换成一个永不回应的进程，模拟冷启动慢；重试时用真实夹具。
+      const child = attempts === 1
+        ? spawnCliProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], opts)
+        : spawnCliProcess(exe, args, opts);
+      exits.push(once(child, 'close'));
+      return child;
+    });
+  t.after(async () => { await engine.close(); await Promise.all(exits); });
+  const chunks = [];
+  await engine.run(request('重试'), { ...emptyCallbacks, emit: (type, data) => { if (type === 'text_delta') chunks.push(data.delta); } });
+  assert.equal(attempts, 2);
+  assert.ok(chunks.length > 0);
+});
+
+test('连续握手超时给出可操作提示', { timeout: 20000 }, async t => {
+  const exits = [];
+  const engine = new AcpAdapter(
+    { id: 'acp-fixture', name: '测试引擎', command: process.execPath, args: [fixture], initializeTimeoutMs: 400 },
+    (_exe, _args, opts) => {
+      const child = spawnCliProcess(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], opts);
+      exits.push(once(child, 'close'));
+      return child;
+    });
+  t.after(async () => { await engine.close(); await Promise.all(exits); });
+  await assert.rejects(engine.run(request('重试'), emptyCallbacks), error => {
+    assert.match(error.message, /未完成握手/u);
+    assert.match(error.message, /请重试/u);
+    return true;
+  });
+});

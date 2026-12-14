@@ -28,6 +28,8 @@ export class JsonRpcStdio {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly versionField: object;
   private readonly pending = new Map<Id, (error: unknown, value?: unknown) => void>();
+  /** 按「连续无输出」计时的长请求：收到引擎任意消息就重新计时。 */
+  private readonly activity = new Set<() => void>();
   private nextId = 0;
   private closing?: Promise<void>;
   private stopped = false;
@@ -66,6 +68,8 @@ export class JsonRpcStdio {
         return;
       }
       const { id, method, result, error, params } = message;
+      // 引擎有输出即视为仍在工作，供按 idle 计时的长请求续期。
+      for (const listener of this.activity) listener();
       const requestId = typeof id === 'number' || typeof id === 'string' ? id : undefined;
       if (typeof method === 'string') {
         if (requestId === undefined) {
@@ -95,19 +99,31 @@ export class JsonRpcStdio {
     this.write({ method, params });
   }
 
-  request(method: string, params?: object, signal?: AbortSignal, timeoutMs = 15_000) {
+  request(method: string, params?: object, signal?: AbortSignal, timeoutMs = 15_000, idle = false) {
     signal?.throwIfAborted();
     return new Promise<unknown>((resolve, reject) => {
       const id = ++this.nextId;
+      let timer: NodeJS.Timeout | undefined;
+      const timeoutMessage = idle
+        ? `等待引擎响应超时：引擎已连续 ${Math.max(1, Math.round(timeoutMs / 60_000))} 分钟没有任何输出`
+        : '等待引擎响应超时';
+      // idle=true 的请求（如整轮 session/prompt）按「连续无输出」计时：一轮里几十次工具调用本就可能超过
+      // 固定时长，只要引擎还在推送消息就继续等，避免长时间正常执行被误判为超时。
+      const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => settle(new ApiError(50001, timeoutMessage)), timeoutMs);
+      };
       const settle = (error: unknown, value?: unknown) => {
         this.pending.delete(id);
         clearTimeout(timer);
+        this.activity.delete(arm);
         signal?.removeEventListener('abort', abort);
         if (error) reject(error);
         else resolve(value);
       };
       const abort = () => settle(signal?.reason ?? disconnected());
-      const timer = setTimeout(() => settle(new ApiError(50001, '等待引擎响应超时')), timeoutMs);
+      arm();
+      if (idle) this.activity.add(arm);
       signal?.addEventListener('abort', abort, { once: true });
       this.pending.set(id, settle);
       try {
