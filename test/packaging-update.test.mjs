@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { createKeychain } from '../electron/keychain.ts';
+import { createUpdateInstaller, safeUpdateFileName, sha256File } from '../electron/update-installer.ts';
 import { listenLoopback } from '../src/platform/loopback.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 
@@ -82,7 +84,10 @@ test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更�
   assert.equal(newer.notes, '修复记录');
   assert.equal(newer.downloadUrl, downloads[process.platform]?.url ?? null);
   assert.deepEqual(newer.downloads, downloads);
-  assert.equal((await api(check, 'POST', { feedUrl: base + '/arch' })).downloadUrl, archAsset.url);
+  assert.deepEqual(newer.download, downloads[process.platform] ?? null);
+  const archCheck = await api(check, 'POST', { feedUrl: base + '/arch' });
+  assert.equal(archCheck.downloadUrl, archAsset.url);
+  assert.deepEqual(archCheck.download, archAsset);
   process.env.CREAONE_UPDATE_FEED_URL = base + '/older';
   assert.equal((await api(check, 'POST')).hasUpdate, false);
   assert.equal((await api(check, 'POST', { feedUrl: settings.feedUrl })).hasUpdate, true);
@@ -204,4 +209,92 @@ test('发布清单包含 Windows 安装包、两个 macOS 架构和旧版 macOS 
     }])),
     darwin: manifest.downloads['darwin-arm64'],
   });
+});
+
+/** 用事件驱动的假请求模拟 Electron net.request 的响应，让下载流程可以在 Node 里跑通。 */
+function fakeRequest(payload, { status = 200 } = {}) {
+  const request = new EventEmitter();
+  request.abort = () => request.emit('error', new Error('aborted'));
+  request.setHeader = () => {};
+  request.followRedirect = () => {};
+  request.end = () => {
+    const response = new EventEmitter();
+    response.statusCode = status;
+    response.headers = { 'content-length': [String(payload.length)] };
+    queueMicrotask(() => {
+      request.emit('response', response);
+      // 分片推送：进度回调与哈希都必须能在流式路径上完成。
+      for (let offset = 0; offset < payload.length; offset += 64) {
+        response.emit('data', payload.subarray(offset, offset + 64));
+      }
+      response.emit('end');
+    });
+  };
+  return request;
+}
+
+test('安装包文件名不会跳出下载目录', () => {
+  assert.equal(safeUpdateFileName('CreaOne-1.2.2-win-x64.exe'), 'CreaOne-1.2.2-win-x64.exe');
+  assert.equal(safeUpdateFileName('../../evil.exe'), 'evil.exe');
+  assert.equal(safeUpdateFileName('..\\..\\evil.exe'), 'evil.exe');
+  assert.equal(safeUpdateFileName('/etc/passwd'), 'passwd');
+  assert.equal(safeUpdateFileName('CreaOne 1.2.2.exe'), 'CreaOne_1.2.2.exe');
+  assert.equal(safeUpdateFileName('..'), 'CreaOne-update');
+  assert.equal(safeUpdateFileName(''), 'CreaOne-update');
+  assert.equal(safeUpdateFileName(undefined), 'CreaOne-update');
+  assert.equal(safeUpdateFileName('x'.repeat(300)).length, 128);
+});
+
+test('应用内更新下载在流式写入后校验 SHA-256，并拒绝非法地址与失败响应', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-download-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const payload = Buffer.from('CreaOne installer payload');
+  const digest = createHash('sha256').update(payload).digest('hex');
+  const install = () => { throw new Error('测试不应触发安装'); };
+  const installer = createUpdateInstaller({ request: () => fakeRequest(payload), directory, quit: install });
+
+  const phases = [];
+  const downloaded = await installer.download(
+    { fileName: '../../CreaOne-9.9.9-win-x64.exe', url: 'https://example.test/CreaOne.exe', sha256: digest },
+    progress => phases.push(progress.phase),
+  );
+  assert.equal(downloaded.ok, true, downloaded.error);
+  assert.equal(downloaded.filePath, join(directory, 'CreaOne-9.9.9-win-x64.exe'));
+  assert.equal(readFileSync(downloaded.filePath, 'utf8'), payload.toString());
+  assert.equal(await sha256File(downloaded.filePath), digest);
+  assert.ok(phases.includes('downloading'));
+  assert.equal(phases.at(-1), 'ready');
+  assert.equal(existsSync(downloaded.filePath + '.part'), false);
+
+  const mismatch = await installer.download(
+    { fileName: 'CreaOne-9.9.9-win-x64.exe', url: 'https://example.test/CreaOne.exe', sha256: 'f'.repeat(64) },
+    () => {},
+  );
+  assert.equal(mismatch.ok, false);
+  assert.match(mismatch.error, /校验失败/u);
+
+  const badScheme = await installer.download({ fileName: 'x.exe', url: 'file:///etc/passwd' }, () => {});
+  assert.equal(badScheme.ok, false);
+  assert.match(badScheme.error, /地址无效/u);
+
+  const failing = createUpdateInstaller({ request: () => fakeRequest(payload, { status: 503 }), directory, quit: install });
+  const failed = await failing.download({ fileName: 'x.exe', url: 'https://example.test/x.exe' }, () => {});
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /503/u);
+});
+
+test('安装只接受下载目录内的安装包', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-install-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const installer = createUpdateInstaller({
+    request: () => { throw new Error('测试不应发起请求'); },
+    directory,
+    quit: () => { throw new Error('测试不应退出应用'); },
+  });
+  const outside = await installer.install(join(directory, '..', 'evil.exe'));
+  assert.equal(outside.ok, false);
+  assert.match(outside.error, /路径无效/u);
+  const missing = await installer.install(join(directory, 'CreaOne-9.9.9-win-x64.exe'));
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /不存在/u);
 });

@@ -14,6 +14,7 @@ import {
   normalizeBrowserUrl,
   normalizeUpdateFeedPatch,
   openExternalSafe,
+  formatUpdateProgress,
   shouldShowUpdateBanner
 } from "../src/utils/browserUpdate.ts";
 import { resolveSceneMeta } from "../src/types/contract.ts";
@@ -222,4 +223,13 @@ test("openExternalSafe 仅允许 http/https 协议并优先通过宿主桥打开
   const allowed = await openExternalSafe("https://github.com/fengcheng01/creaone/releases", mockHost);
   assert.equal(allowed.ok, true);
   assert.deepEqual(openedUrls, ["https://github.com/fengcheng01/creaone/releases"]);
+});
+
+test("formatUpdateProgress 在总长度未知时只报到已下载量", () => {
+  assert.deepEqual(formatUpdateProgress(0, null), { percent: null, text: "已下载 0 KB" });
+  assert.deepEqual(formatUpdateProgress(1024 * 1024, 0), { percent: null, text: "已下载 1.0 MB" });
+  assert.deepEqual(formatUpdateProgress(512, 2048), { percent: 25, text: "1 KB / 2 KB" });
+  // 服务端返回的 Content-Length 与实际字节数不一致时，百分比不越界。
+  assert.deepEqual(formatUpdateProgress(4096, 2048).percent, 100);
+  assert.deepEqual(formatUpdateProgress(-1, 2048).percent, 0);
 });

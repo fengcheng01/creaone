@@ -8,6 +8,7 @@ import {
   formatAssetPlatformLabel,
   formatReleaseNotes,
   formatPlatformLabel,
+  formatUpdateProgress,
   formatVersionTag,
   openExternalSafe
 } from "../../utils/browserUpdate";
@@ -35,8 +36,12 @@ export const AboutUpdateTab: React.FC = () => {
     checkingUpdate,
     savingUpdateConfig,
     updateError,
+    appUpdateDownload,
     saveUpdateConfig,
     checkAppUpdate,
+    downloadAppUpdate,
+    cancelAppUpdateDownload,
+    installAppUpdate,
     pushToast
   } = useWorkbench();
 
@@ -80,6 +85,18 @@ export const AboutUpdateTab: React.FC = () => {
     ? Object.entries(updateCheckResult.downloads)
     : [];
 
+  /** 桌面宿主支持在应用内完成下载与安装时，用进度条替代跳转浏览器下载 */
+  const inAppUpdateSupported = Boolean(
+    window.creaoneHost?.downloadUpdate && window.creaoneHost?.installUpdate
+  );
+  const downloadAsset = updateCheckResult?.download ?? null;
+  const downloadState =
+    appUpdateDownload && updateCheckResult && appUpdateDownload.version === updateCheckResult.latestVersion
+      ? appUpdateDownload
+      : null;
+  const progressView = formatUpdateProgress(downloadState?.received ?? 0, downloadState?.total ?? null);
+  const downloading = downloadState?.phase === "downloading" || downloadState?.phase === "verifying";
+
   return (
     <>
       {/* 1. 当前版本与运行环境总览 */}
@@ -106,7 +123,9 @@ export const AboutUpdateTab: React.FC = () => {
         </div>
 
         <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          检测到新版本后将温和提醒并引导下载，不进行后台静默强制替换。
+          {inAppUpdateSupported
+            ? "检测到新版本后可在应用内下载并校验安装包，下载完成后由你点击「重启并安装」，不做后台静默替换。"
+            : "当前运行方式不支持应用内下载，将引导到浏览器下载安装包；桌面端可在应用内完成下载与重启安装。"}
         </div>
       </div>
 
@@ -170,18 +189,79 @@ export const AboutUpdateTab: React.FC = () => {
           )}
 
           {updateCheckResult.hasUpdate && (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-              {updateCheckResult.downloadUrl && (
-                <button
-                  type="button"
-                  className="btn btn-accent"
-                  disabled={openingExternal}
-                  onClick={() => void handleOpenExternalUrl(updateCheckResult.downloadUrl!)}
-                >
-                  ⬇ 下载当前平台安装包
-                </button>
+            <div className="about-update-actions">
+              {inAppUpdateSupported && downloadAsset ? (
+                downloadState?.phase === "ready" ? (
+                  <>
+                    <button type="button" className="btn btn-accent" onClick={() => void installAppUpdate()}>
+                      ⟳ 重启并安装
+                    </button>
+                    <span className="about-update-hint">
+                      安装包已就绪，点击后 CreaOne 会退出并自动完成安装
+                    </span>
+                  </>
+                ) : downloadState?.phase === "installing" ? (
+                  <span className="about-update-hint">正在退出并安装新版本…</span>
+                ) : downloading ? (
+                  <>
+                    <div
+                      className="about-update-progress"
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={progressView.percent ?? undefined}
+                      aria-label="更新包下载进度"
+                    >
+                      <div
+                        className="about-update-progress-fill"
+                        style={{ width: `${progressView.percent ?? 5}%` }}
+                      />
+                    </div>
+                    <span className="about-update-hint">
+                      {downloadState?.phase === "verifying"
+                        ? "正在校验安装包完整性…"
+                        : `正在下载 ${progressView.percent ?? 0}%（${progressView.text}）`}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-subtle"
+                      onClick={() => void cancelAppUpdateDownload()}
+                    >
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button type="button" className="btn btn-accent" onClick={() => void downloadAppUpdate()}>
+                      ⬇ 在应用内下载
+                    </button>
+                    <span className="about-update-hint">下载并校验完成后，点击「重启并安装」即可完成升级</span>
+                  </>
+                )
+              ) : (
+                updateCheckResult.downloadUrl && (
+                  <button
+                    type="button"
+                    className="btn btn-accent"
+                    disabled={openingExternal}
+                    onClick={() => void handleOpenExternalUrl(updateCheckResult.downloadUrl!)}
+                  >
+                    ⬇ 下载当前平台安装包
+                  </button>
+                )
               )}
 
+              {downloadState?.error && (
+                <span className="about-update-hint" style={{ color: "var(--red)" }}>
+                  {downloadState.error}
+                </span>
+              )}
+            </div>
+          )}
+
+          {updateCheckResult.hasUpdate && downloadEntries.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+              <span className="about-update-hint">全部安装包：</span>
               {downloadEntries.map(([key, asset]) => (
                 <button
                   key={key}

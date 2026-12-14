@@ -1064,6 +1064,32 @@ export interface UpdateDownloadAsset {
   sha256?: string;
 }
 
+/** 应用内下载阶段：下载中、校验 SHA-256、已就绪待安装。 */
+export type UpdateDownloadPhase = 'downloading' | 'verifying' | 'ready';
+
+/** 应用内下载进度；总长度未知时 total 为 null。 */
+export interface UpdateDownloadProgress {
+  phase: UpdateDownloadPhase;
+  received: number;
+  total: number | null;
+}
+
+export interface UpdateDownloadResult {
+  ok: boolean;
+  /** 下载并校验通过的安装包绝对路径，供随后安装使用。 */
+  filePath?: string;
+  /** 宿主无法自动安装（如 macOS 无写入权限），需要用户手动打开安装包。 */
+  requiresManualInstall?: boolean;
+  error?: string;
+}
+
+export interface UpdateInstallResult {
+  ok: boolean;
+  /** 宿主无法自动完成安装（如 macOS 无写入权限），需要用户手动打开安装包。 */
+  requiresManualInstall?: boolean;
+  error?: string;
+}
+
 export interface UpdateCheckResult {
   currentVersion: string;
   latestVersion: string;
@@ -1071,6 +1097,8 @@ export interface UpdateCheckResult {
   notes: string;
   publishedAt: string | null;
   downloadUrl: string | null;
+  /** 当前平台（含芯片架构）对应的安装包记录，应用内下载据此校验 SHA-256。 */
+  download: UpdateDownloadAsset | null;
   feedUrl: string;
   checkedAt: string;
   downloads?: Record<string, UpdateDownloadAsset>;
@@ -1182,5 +1210,10 @@ export interface CreaOneHostBridge {
   openExternal(url: string): Promise<{ opened: boolean }>;
   /** 试注册全局唤起快捷键，空字符串表示关闭；无效或被占用时保留原快捷键并返回 false。 */
   setGlobalShortcut(accelerator: string): Promise<{ ok: boolean }>;
+  /** 在工作台内下载当前平台的更新安装包；未提供时界面回退为浏览器下载。 */
+  downloadUpdate?(asset: UpdateDownloadAsset, onProgress?: (progress: UpdateDownloadProgress) => void): Promise<UpdateDownloadResult>;
+  cancelUpdateDownload?(): Promise<void>;
+  /** 退出工作台并启动已下载的安装包完成升级。 */
+  installUpdate?(filePath: string): Promise<UpdateInstallResult>;
   pathForFile?(file: File): Promise<string>;
 }

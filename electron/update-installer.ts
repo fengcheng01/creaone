@@ -1,0 +1,233 @@
+/**
+ * 应用内更新的下载与安装。
+ *
+ * 下载沿用「更新清单取数」的思路走 Chromium 网络栈（自动遵循系统代理与证书），
+ * 落到用户数据目录的 updates 子目录，并按清单里的 SHA-256 校验；校验通过只是「就绪」，
+ * 真正替换由用户点击「重启并安装」触发，不做后台静默替换。
+ */
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { constants, createReadStream, createWriteStream } from 'node:fs';
+import { access, chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve, sep } from 'node:path';
+import type { ClientRequest } from 'electron';
+import { isHttpUrl } from '../src/shared/contract.ts';
+import type {
+  UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult, UpdateInstallResult,
+} from '../src/shared/contract.ts';
+import { safeRedirectTarget } from './update-url.ts';
+
+/** 允许跟随的最大重定向跳数。 */
+const maxRedirects = 5;
+
+/** 安装包体积上限，避免异常响应写满磁盘。 */
+const maxPackageBytes = 1024 * 1024 * 1024;
+
+/** 进度回调的最小间隔，避免大文件下载时刷爆 IPC。 */
+const progressIntervalMs = 200;
+
+/** macOS 替换应用包并重新启动的脚本：等旧进程退出后再换，失败时保留原安装。 */
+const macInstallScript = `#!/bin/sh
+# 由 CreaOne 应用内更新写入：等待旧进程退出，用 DMG 里的应用包替换安装目录后重新启动。
+pid="$1"; dmg="$2"; target="$3"; staged="$3.new"
+while kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
+rm -rf "$staged"
+mount="$(mktemp -d "\${TMPDIR:-/tmp}/creaone-update.XXXXXX")" || exit 1
+hdiutil attach -nobrowse -quiet -mountpoint "$mount" "$dmg" || exit 1
+ditto "$mount/CreaOne.app" "$staged" || { hdiutil detach -quiet "$mount"; rm -rf "$staged"; exit 1; }
+hdiutil detach -quiet "$mount"
+[ -x "$staged/Contents/MacOS/CreaOne" ] || { rm -rf "$staged"; exit 1; }
+rm -rf "$target" && mv "$staged" "$target" || { rm -rf "$staged"; exit 1; }
+open "$target"
+`;
+
+/** 只保留文件名本身：清单里的名字可能带路径分隔符或非法字符，绝不允许跳出下载目录。 */
+export function safeUpdateFileName(raw: unknown): string {
+  const base = String(raw ?? '').split(/[\\/]/u).pop() ?? '';
+  const cleaned = base.replace(/[^\w.@+-]/gu, '_').replace(/^[.]+/u, '').slice(0, 128);
+  return cleaned || 'CreaOne-update';
+}
+
+/** 计算文件 SHA-256（小写十六进制），用于核对清单里的校验值。 */
+export async function sha256File(path: string): Promise<string> {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  return hash.digest('hex');
+}
+
+/** 以脱离父进程的方式启动安装包，应用退出后安装器继续运行。 */
+function spawnDetached(file: string, args: string[]) {
+  const child = spawn(file, args, { detached: true, stdio: 'ignore' });
+  // 启动失败（如被杀软拦截）时不要让它变成未捕获异常；此时应用退出，用户可手动打开安装包。
+  child.on('error', () => {});
+  child.unref();
+}
+
+export interface UpdateInstallerDeps {
+  /** 创建一次 GET 请求；桌面宿主传入 net.request，保证走系统代理。 */
+  request(url: string): ClientRequest;
+  /** 安装包落盘目录（用户数据目录下的 updates）。 */
+  directory: string;
+  /** 触发应用退出，桌面宿主传入 app.quit。 */
+  quit(): void;
+}
+
+export interface UpdateInstaller {
+  download(asset: UpdateDownloadAsset, onProgress: (progress: UpdateDownloadProgress) => void): Promise<UpdateDownloadResult>;
+  cancel(): void;
+  install(filePath: string): Promise<UpdateInstallResult>;
+}
+
+export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstaller {
+  let active: { abort(): void } | null = null;
+
+  async function discard(path: string) {
+    await rm(path, { force: true }).catch(() => {});
+  }
+
+  function download(asset: UpdateDownloadAsset, onProgress: (progress: UpdateDownloadProgress) => void) {
+    if (active) return Promise.resolve<UpdateDownloadResult>({ ok: false, error: '已有更新正在下载' });
+    if (!isHttpUrl(asset?.url)) return Promise.resolve<UpdateDownloadResult>({ ok: false, error: '更新包下载地址无效' });
+    const filePath = join(deps.directory, safeUpdateFileName(asset.fileName));
+    const partPath = filePath + '.part';
+
+    return new Promise<UpdateDownloadResult>(resolveResult => {
+      let settled = false;
+      let request: ClientRequest | null = null;
+      let stream: ReturnType<typeof createWriteStream> | null = null;
+      let hops = 0;
+      let received = 0;
+      let total: number | null = null;
+      let lastEmit = 0;
+      let cancelled = false;
+
+      const finish = (result: UpdateDownloadResult) => {
+        if (settled) return;
+        settled = true;
+        active = null;
+        resolveResult(result);
+      };
+      const fail = (error: string) => {
+        // 先落定再中止请求：中止会同步触发 error 事件，不能让它盖住真正的失败原因。
+        if (settled) return;
+        settled = true;
+        active = null;
+        try { request?.abort(); } catch { /* 请求已结束时忽略。 */ }
+        stream?.destroy();
+        void discard(partPath);
+        resolveResult({ ok: false, error });
+      };
+      const emit = (phase: UpdateDownloadPhase, force = false) => {
+        const now = Date.now();
+        if (!force && now - lastEmit < progressIntervalMs) return;
+        lastEmit = now;
+        onProgress({ phase, received, total });
+      };
+
+      const complete = async () => {
+        emit('verifying', true);
+        try {
+          await new Promise<void>((done, reject) => {
+            stream!.once('error', reject);
+            stream!.end(() => done());
+          });
+        } catch {
+          return fail('无法写入更新包文件');
+        }
+        if (asset.sha256) {
+          const digest = await sha256File(partPath).catch(() => null);
+          if (!digest) return fail('无法校验更新包完整性');
+          if (digest.toLowerCase() !== asset.sha256.toLowerCase()) {
+            await discard(partPath);
+            return finish({ ok: false, error: '更新包校验失败，请重新下载' });
+          }
+        }
+        await rm(filePath, { force: true }).catch(() => {});
+        if (await rename(partPath, filePath).then(() => true, () => false) === false) return fail('无法保存更新包文件');
+        emit('ready', true);
+        finish({ ok: true, filePath });
+      };
+
+      const start = (url: string) => {
+        let req: ClientRequest;
+        try { req = deps.request(url); } catch { return fail('更新包下载请求失败'); }
+        request = req;
+        active = { abort: () => { cancelled = true; try { req.abort(); } catch { /* 请求已结束。 */ } } };
+        req.on('redirect', (_status, _method, redirectUrl) => {
+          hops += 1;
+          const target = safeRedirectTarget(redirectUrl);
+          if (!target || hops > maxRedirects) return fail('更新包下载重定向地址无效');
+          req.followRedirect();
+        });
+        req.on('response', response => {
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            return fail(`更新包下载失败（HTTP ${response.statusCode}）`);
+          }
+          const rawLength = response.headers['content-length'];
+          const length = Number(Array.isArray(rawLength) ? rawLength[0] : rawLength ?? 0);
+          total = Number.isFinite(length) && length > 0 ? length : null;
+          stream = createWriteStream(partPath);
+          stream.once('error', () => fail('无法写入更新包文件'));
+          emit('downloading', true);
+          response.on('data', (chunk: Buffer) => {
+            if (settled) return;
+            received += chunk.length;
+            if (received > maxPackageBytes) return fail('更新包体积超过上限');
+            stream!.write(chunk);
+            emit('downloading');
+          });
+          response.on('end', () => void complete());
+          response.on('error', () => fail('更新包下载中断'));
+        });
+        req.on('error', () => fail(cancelled ? '已取消下载' : '更新包下载失败，请检查网络或系统代理'));
+        req.setHeader('Accept', 'application/octet-stream');
+        req.end();
+      };
+
+      void mkdir(deps.directory, { recursive: true })
+        .then(() => start(asset.url), () => fail('无法创建更新下载目录'));
+    });
+  }
+
+  async function install(filePath: string): Promise<UpdateInstallResult> {
+    const resolved = resolve(String(filePath ?? ''));
+    if (!resolved.startsWith(resolve(deps.directory) + sep)) return { ok: false, error: '安装包路径无效' };
+    if (!(await access(resolved, constants.R_OK).then(() => true, () => false))) {
+      return { ok: false, error: '安装包不存在，请重新下载' };
+    }
+
+    if (process.platform === 'win32') {
+      // NSIS：/S 静默安装覆盖原目录，--updated 让安装器按「更新」处理（含等待旧进程退出），--force-run 装完自动拉起。
+      if (!/\.exe$/iu.test(resolved)) return { ok: false, error: '安装包格式与当前平台不符' };
+      spawnDetached(resolved, ['/S', '--updated', '--force-run']);
+      deps.quit();
+      return { ok: true };
+    }
+
+    if (process.platform === 'darwin') {
+      const bundle = resolve(process.execPath, '../../..');
+      if (!/\.dmg$/iu.test(resolved)) return { ok: false, error: '安装包格式与当前平台不符' };
+      if (!bundle.endsWith('.app')) {
+        return { ok: false, requiresManualInstall: true, error: '当前运行方式不支持自动安装，请手动打开已下载的 DMG' };
+      }
+      // 没有写入权限时提前失败，避免应用退出后安装包却装不上。
+      if (!(await access(dirname(bundle), constants.W_OK).then(() => true, () => false))) {
+        return { ok: false, requiresManualInstall: true, error: '没有安装目录的写入权限，请手动打开已下载的 DMG' };
+      }
+      const script = join(deps.directory, 'install-update.sh');
+      try {
+        await writeFile(script, macInstallScript, 'utf8');
+        await chmod(script, 0o755);
+      } catch {
+        return { ok: false, requiresManualInstall: true, error: '无法准备安装脚本，请手动打开已下载的 DMG' };
+      }
+      spawnDetached('/bin/sh', [script, String(process.pid), resolved, bundle]);
+      deps.quit();
+      return { ok: true };
+    }
+
+    return { ok: false, requiresManualInstall: true, error: '当前平台暂不支持应用内安装，请手动打开已下载的安装包' };
+  }
+
+  return { download, cancel: () => active?.abort(), install };
+}

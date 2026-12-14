@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, Notification, safeStorage, shell, Tray } from 'electron';
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, Notification, safeStorage, shell, Tray } from 'electron';
 import type { IpcMainInvokeEvent } from 'electron';
 import { startRuntime } from '../src/runtime/server.ts';
 import type { Runtime } from '../src/runtime/server.ts';
@@ -13,12 +13,15 @@ import { attachDevTools, devToolsEnabled } from './devtools.ts';
 import { createKeychain } from './keychain.ts';
 import { createGlobalShortcutBinding } from './global-shortcut.ts';
 import { createUpdateFetcher } from './update-fetcher.ts';
+import { createUpdateInstaller } from './update-installer.ts';
+import type { UpdateInstaller } from './update-installer.ts';
 
 let window: BrowserWindow | undefined;
 let tray: Tray | undefined;
 let runtime: Runtime | undefined;
 let shortcutBinding: ReturnType<typeof createGlobalShortcutBinding> | undefined;
 let browser: ReturnType<typeof createBrowserHost> | undefined;
+let installer: UpdateInstaller | undefined;
 let quitting = false;
 let stopped = false;
 let rendererUrl: URL;
@@ -137,6 +140,28 @@ function setupIpc() {
     trusted(event);
     return { ok: shortcutBinding!.apply(accelerator) };
   });
+  ipcMain.handle('creaone:update-download', async (event, asset: unknown) => {
+    trusted(event);
+    const { url, fileName, sha256 } = (asset ?? {}) as { url?: unknown; fileName?: unknown; sha256?: unknown };
+    if (!installer || !isHttpUrl(url) || typeof fileName !== 'string'
+      || (sha256 !== undefined && typeof sha256 !== 'string')) {
+      return { ok: false, error: '更新包参数无效' };
+    }
+    // 下载进度只能单向从主进程推出：渲染层通过 preload 订阅同名事件。
+    return installer.download({ url, fileName, ...(sha256 ? { sha256 } : {}) }, progress => {
+      if (!window || window.isDestroyed()) return;
+      window.webContents.send('creaone:update-progress', progress);
+    });
+  });
+  ipcMain.handle('creaone:update-cancel', event => {
+    trusted(event);
+    installer?.cancel();
+  });
+  ipcMain.handle('creaone:update-install', async (event, filePath: unknown) => {
+    trusted(event);
+    if (!installer || typeof filePath !== 'string') return { ok: false, error: '安装包路径无效' };
+    return installer.install(filePath);
+  });
 }
 
 function trayIcon() {
@@ -167,6 +192,11 @@ async function bootstrap() {
     throw new Error('开发服务器必须使用本机回环地址');
   }
   browser = createBrowserHost();
+  installer = createUpdateInstaller({
+    request: url => net.request({ url, method: 'GET', redirect: 'manual' }),
+    directory: join(app.getPath('userData'), 'updates'),
+    quit: () => app.quit(),
+  });
   runtime = await startRuntime({
     host: { ...createKeychain(safeStorage), browser }, appPath: app.getAppPath(), version: app.getVersion(),
     updateFetch: createUpdateFetcher(),

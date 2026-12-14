@@ -132,10 +132,13 @@ export async function checkUpdate(
   } catch {
     throw new ApiError(50201, '更新源清单版本号无效');
   }
+  // 应用内下载需要与当前平台、芯片架构完全对应的安装包，才谈得上校验 SHA-256。
+  const download = downloads?.[`${process.platform}-${process.arch}`] ?? downloads?.[process.platform] ?? null;
   return {
     currentVersion, latestVersion: latest.normalized, hasUpdate: compareVersion(latest, current) > 0,
     notes, publishedAt: publishedAt ?? null,
-    downloadUrl: downloads?.[`${process.platform}-${process.arch}`]?.url ?? downloads?.[process.platform]?.url ?? null,
+    downloadUrl: download?.url ?? null,
+    download,
     feedUrl, checkedAt: new Date().toISOString(), ...(downloads && { downloads }),
   };
 }

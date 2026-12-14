@@ -147,6 +147,26 @@ export function mergeBrowserStateOnHandoffResolved(
 }
 
 /**
+ * 应用内更新下载进度的展示数据：总长度未知时 percent 为 null，text 用于进度行说明。
+ */
+export function formatUpdateProgress(
+  received: number,
+  total: number | null
+): { percent: number | null; text: string } {
+  const size = (value: number): string => {
+    if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`;
+    if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MB`;
+    return `${Math.max(0, Math.round(value / 1024))} KB`;
+  };
+  const downloaded = Number.isFinite(received) && received > 0 ? received : 0;
+  if (!total || !Number.isFinite(total) || total <= 0) {
+    return { percent: null, text: `已下载 ${size(downloaded)}` };
+  }
+  const percent = Math.min(100, Math.max(0, Math.round((downloaded / total) * 100)));
+  return { percent, text: `${size(downloaded)} / ${size(total)}` };
+}
+
+/**
  * 判断左下角温和版本更新提示条是否应当显示
  */
 export function shouldShowUpdateBanner(

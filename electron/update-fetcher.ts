@@ -7,24 +7,13 @@
  */
 import { net } from 'electron';
 import type { UpdateFetcher, UpdateManifestResponse } from '../src/runtime/updater.ts';
+import { safeRedirectTarget } from './update-url.ts';
 
 /** 允许跟随的最大重定向跳数。 */
 const maxRedirects = 5;
 
 /** 更新清单允许的最大字节数，与运行时校验保持一致。 */
 const maxBodyBytes = 1024 * 1024;
-
-/** 校验重定向目标：仅允许 http/https 且不得携带凭证。 */
-function safeRedirectTarget(raw: unknown): URL | null {
-  try {
-    const target = new URL(String(raw));
-    if (target.protocol !== 'http:' && target.protocol !== 'https:') return null;
-    if (target.username || target.password) return null;
-    return target;
-  } catch {
-    return null;
-  }
-}
 
 /** 创建遵循系统代理的更新源取数实现，供运行时注入使用。 */
 export function createUpdateFetcher(): UpdateFetcher {

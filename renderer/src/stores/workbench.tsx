@@ -586,9 +586,13 @@ export interface WorkbenchContextValue {
   checkingUpdate: boolean;
   savingUpdateConfig: boolean;
   updateError: string | null;
+  appUpdateDownload: AppUpdateDownloadState | null;
   dismissUpdateBanner: () => void;
   saveUpdateConfig: (patch: UpdateConfigPatch) => Promise<UpdateConfig | null>;
   checkAppUpdate: (options?: { feedUrl?: string; silent?: boolean }) => Promise<UpdateCheckResult | null>;
+  downloadAppUpdate: () => Promise<void>;
+  cancelAppUpdateDownload: () => Promise<void>;
+  installAppUpdate: () => Promise<void>;
 
   // 桌面宿主配置（全局唤起快捷键，空字符串表示关闭）
   desktopConfig: DesktopConfig | null;
@@ -602,6 +606,16 @@ export interface WorkbenchContextValue {
 
 type HistoryState = { before: number | null; pages: ChatEntry[][]; loading: boolean };
 const initialHistory: HistoryState = { before: null, pages: [], loading: false };
+
+/** 应用内更新下载与安装的界面状态；version 用于丢弃过期安装包。 */
+export interface AppUpdateDownloadState {
+  phase: "idle" | "downloading" | "verifying" | "ready" | "installing";
+  version: string;
+  received: number;
+  total: number | null;
+  error: string | null;
+  filePath: string | null;
+}
 
 const WorkbenchContext = createContext<WorkbenchContextValue | null>(null);
 
@@ -756,6 +770,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [savingUpdateConfig, setSavingUpdateConfig] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [appUpdateDownload, setAppUpdateDownload] = useState<AppUpdateDownloadState | null>(null);
   const [desktopConfig, setDesktopConfig] = useState<DesktopConfig | null>(null);
   const [savingGlobalShortcut, setSavingGlobalShortcut] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -5070,6 +5085,74 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
+  /** 在应用内下载当前平台的更新安装包（校验通过后等待用户确认安装） */
+  const downloadAppUpdate = useCallback(async () => {
+    const download = window.creaoneHost?.downloadUpdate;
+    const result = updateCheckResult;
+    if (!download || !result?.download) {
+      pushToast("当前环境不支持应用内下载，请在浏览器中下载安装包", "error");
+      return;
+    }
+    const asset = result.download;
+    const version = result.latestVersion;
+    setAppUpdateDownload({ phase: "downloading", version, received: 0, total: null, error: null, filePath: null });
+    try {
+      const res = await download(asset, progress => {
+        // 「就绪」以返回值为准，进度回调只刷新下载与校验阶段。
+        if (progress.phase === "ready") return;
+        setAppUpdateDownload(prev => ({
+          phase: progress.phase,
+          version,
+          received: progress.received,
+          total: progress.total,
+          error: null,
+          filePath: prev?.filePath ?? null
+        }));
+      });
+      if (!res.ok) {
+        setAppUpdateDownload({ phase: "idle", version, received: 0, total: null, error: res.error ?? "下载更新失败", filePath: null });
+        // 用户主动取消不弹错误提示。
+        if (res.error !== "已取消下载") pushToast(res.error ?? "下载更新失败", "error");
+        return;
+      }
+      setAppUpdateDownload({ phase: "ready", version, received: 0, total: null, error: null, filePath: res.filePath ?? null });
+      pushToast("更新包已下载完成，点击「重启并安装」完成升级");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "下载更新失败";
+      setAppUpdateDownload({ phase: "idle", version, received: 0, total: null, error: msg, filePath: null });
+      pushToast(msg, "error");
+    }
+  }, [pushToast, updateCheckResult]);
+
+  /** 取消正在进行的应用内更新下载 */
+  const cancelAppUpdateDownload = useCallback(async () => {
+    await window.creaoneHost?.cancelUpdateDownload?.().catch(() => {});
+  }, []);
+
+  /** 退出工作台并安装已下载的更新包；安装成功时应用会自行退出重启 */
+  const installAppUpdate = useCallback(async () => {
+    const install = window.creaoneHost?.installUpdate;
+    const download = appUpdateDownload;
+    if (!install || !download?.filePath) return;
+    // 下载后又检测到别的版本时，旧安装包不能再装。
+    if (download.version !== updateCheckResult?.latestVersion) {
+      setAppUpdateDownload(null);
+      pushToast("更新包已过期，请重新下载", "error");
+      return;
+    }
+    setAppUpdateDownload(prev => (prev ? { ...prev, phase: "installing", error: null } : prev));
+    try {
+      const res = await install(download.filePath);
+      if (res.ok) return;
+      setAppUpdateDownload(prev => (prev ? { ...prev, phase: "ready", error: res.error ?? "无法自动安装" } : prev));
+      pushToast(res.error ?? "无法自动安装更新，请手动打开安装包", "error");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "无法自动安装更新";
+      setAppUpdateDownload(prev => (prev ? { ...prev, phase: "ready", error: msg } : prev));
+      pushToast(msg, "error");
+    }
+  }, [appUpdateDownload, pushToast, updateCheckResult]);
+
   const turnHarnessMap = useMemo(() => extractTurnHarnessMap(sessionEvents), [sessionEvents]);
 
   const deliveryCard = useMemo(
@@ -5289,9 +5372,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     checkingUpdate,
     savingUpdateConfig,
     updateError,
+    appUpdateDownload,
     dismissUpdateBanner,
     saveUpdateConfig,
     checkAppUpdate,
+    downloadAppUpdate,
+    cancelAppUpdateDownload,
+    installAppUpdate,
 
     desktopConfig,
     savingGlobalShortcut,
