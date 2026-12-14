@@ -88,6 +88,8 @@ export interface Runtime {
   /** 桌面宿主启动时据此注册全局唤起快捷键。 */
   desktopConfig(): DesktopConfig;
   saveVersionAs(sid: string, path: string, version: string, digest: string, destination: string): Promise<void>;
+  saveDiffAs(sid: string, path: string, version: string, versionHash: string, currentHash: string,
+    destination: string, base?: string, sheet?: string): Promise<{ truncated: boolean }>;
   deliverable(sessionId: string, path: string): ReturnType<typeof resolveDeliverable>;
   close(): Promise<void>;
 }
@@ -863,19 +865,22 @@ export async function startRuntime({
         const { workspaceId } = store.session(id);
         assertSessionNotDeleting(id, workspaceId);
         const clean = job.input.action === 'clean';
+        const cleanSessions = clean && job.type === 'versionStorage' && job.input.scope === 'all'
+          ? store.sessions().map(session => session.id) : [id];
         if (clean || job.input.action === 'link' || job.input.action === 'unlink') {
-          if (agent.isActive(id) || orchestrator.hasActiveTasks(id) || pipeline.hasActiveRun(id) ||
-              (clean && (mutations > 1 || queues.get(id).items.length))) {
+          if (cleanSessions.some(sessionId => agent.isActive(sessionId) || orchestrator.hasActiveTasks(sessionId) ||
+              pipeline.hasActiveRun(sessionId)) ||
+              (clean && (mutations > 1 || cleanSessions.some(sessionId => queues.get(sessionId).items.length)))) {
             throw new ApiError(40901, '请在任务及文件操作结束后重试');
           }
         }
-        if (clean) cleaningVersions.add(id);
+        if (clean) for (const sessionId of cleanSessions) cleaningVersions.add(sessionId);
         try {
           const result = await queryDatabase(res, job);
           store.session(id);
           return send(res, result);
         } finally {
-          if (clean) cleaningVersions.delete(id);
+          if (clean) for (const sessionId of cleanSessions) cleaningVersions.delete(sessionId);
         }
       }
       if (count === 4 && id && action === 'versions' && method === 'POST' && nested === 'compare') {
@@ -1162,6 +1167,28 @@ export async function startRuntime({
       replaceFile(target, { bytes, mode: 0o600 }, () => {
         if (checked() !== target) throw new ApiError(40901, '目标目录已变化');
       }, true);
+    },
+    async saveDiffAs(sid, path, version, versionHash, currentHash, destination, base, sheet) {
+      const { workspaceId } = store.session(sid);
+      assertSessionNotDeleting(sid, workspaceId);
+      const result = await jobs.run({
+        type: 'diffCsv', sessionId: sid, path, version, versionHash, currentHash,
+        ...(base ? { base } : {}), ...(sheet ? { sheet } : {}),
+      }) as { csv: string; truncated: boolean };
+      assertSessionNotDeleting(sid, workspaceId);
+      if (!isAbsolute(destination) || extname(destination).toLowerCase() !== '.csv' ||
+          destination.split(/[\\/]/u).some(part => /^\.git$/iu.test(part))) {
+        throw new ApiError(40301, '请选择普通 CSV 文件路径');
+      }
+      const checked = () => resolveHostPath(null, destination, {
+        protectedHome: home, allowMissing: true, allowOutside: true, rejectLinks: true,
+      }).target;
+      const target = checked();
+      if (fileInfo(target)) throw new ApiError(40901, '所选文件已存在，请更换文件名');
+      replaceFile(target, { bytes: Buffer.from(result.csv, 'utf8'), mode: 0o600 }, () => {
+        if (checked() !== target) throw new ApiError(40901, '目标目录已变化');
+      }, true);
+      return { truncated: result.truncated };
     },
     deliverable: (sessionId, path) => resolveDeliverable(store, home, sessionId, path),
     close() {

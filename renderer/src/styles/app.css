@@ -8892,6 +8892,12 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
   display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px;
 }
 .version-tool-title strong { margin-left: auto; }
+.storage-scope {
+  display: flex; gap: 3px; padding: 3px; margin: 8px 0;
+  background: var(--bg-shell); border-radius: var(--radius-sm);
+}
+.storage-scope button { flex: 1; justify-content: center; color: var(--text-secondary); }
+.storage-scope button[aria-pressed="true"] { background: var(--bg-panel); color: var(--accent); font-weight: 600; box-shadow: 0 0 0 1px var(--border-hairline); }
 .version-tools label { white-space: nowrap; }
 .version-tools input, .version-tools select, .workbook-diff select {
   min-width: 0; width: 100%; border: 1px solid var(--border-hairline); padding: 6px;
@@ -8911,10 +8917,42 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 }
 .version-meter { background: var(--bg-hover); height: 6px; border-radius: 5px; overflow: hidden; margin: 10px 0 6px; }
 .version-meter i { display: block; background: var(--accent); height: 100%; }
+.version-meter.over-quota i { background: var(--red); }
 .storage-summary { color: var(--text-secondary); font-size: 11px; }
+.storage-sessions, .storage-files, .storage-history ul {
+  list-style: none; padding: 0; margin: 6px 0; max-height: 150px; overflow: auto;
+}
+.storage-sessions li, .storage-history li {
+  display: flex; justify-content: space-between; gap: 10px; padding: 4px 0;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.storage-sessions li span, .storage-history li span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.storage-sessions li strong { flex-shrink: 0; font-weight: 500; color: var(--text-secondary); }
+.storage-history time { flex-shrink: 0; color: var(--text-muted); }
+.storage-file-picker, .storage-history { margin-top: 8px; }
+.storage-file-picker summary, .storage-history summary { cursor: pointer; color: var(--text-secondary); padding: 3px 0; }
+.storage-file-actions { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 6px; }
+.storage-file-actions button { flex: 1 1 auto; justify-content: center; background: var(--bg-shell); }
+.storage-files li { border-bottom: 1px solid var(--border-hairline); padding: 4px 0; }
+.storage-files label { margin: 0; white-space: normal; justify-content: flex-start; }
+.version-tools .storage-files input[type=checkbox] {
+  width: auto; flex: 0 0 auto; padding: 0; margin: 0 4px 0 0; accent-color: var(--accent);
+}
+.storage-files label span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.storage-files label small { flex-shrink: 0; color: var(--text-muted); }
 .storage-tools .version-confirm ul { padding-left: 18px; max-height: 108px; overflow: auto; }
 .storage-tools .version-actions { justify-content: space-between; }
 .linked-file button { flex-shrink: 0; }
+.workbook-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.workbook-summary button, .workbook-pages button {
+  display: inline-flex; align-items: center; gap: 4px; padding: 4px 6px;
+  color: var(--accent); border-radius: var(--radius-sm);
+}
+.workbook-summary button:hover, .workbook-pages button:hover { background: var(--bg-hover); }
+.workbook-summary button:disabled, .workbook-pages button:disabled { opacity: .45; }
+.workbook-pages { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
+.workbook-pages span { color: var(--text-secondary); font-size: 11px; text-align: center; }
+.workbook-diff [role=alert] { color: var(--red); }
 .workbook-diff ol { max-height: 230px; overflow: auto; margin: 6px 0; list-style: none; padding: 0; user-select: text; }
 .workbook-diff li { display: grid; grid-template-columns: 40px 1fr; padding: 6px 0; border-bottom: 1px solid var(--border-hairline); }
 .workbook-diff li > div { display: grid; grid-template-columns: 1fr 12px 1fr; align-items: center; gap: 4px; }

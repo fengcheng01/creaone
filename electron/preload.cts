@@ -4,6 +4,7 @@ const { contextBridge, ipcRenderer } = require('electron') as typeof import('ele
 
 const bridge: Host = {
   saveVersionAs: (...args) => ipcRenderer.invoke('creaone:save-version-as', ...args),
+  saveDiffAs: (...args) => ipcRenderer.invoke('creaone:save-diff-as', ...args),
   deliverable: (...args) => ipcRenderer.invoke('creaone:deliverable', ...args),
   getRuntimeConfig: () => ipcRenderer.invoke('creaone:runtime'),
   pickDirectory: () => ipcRenderer.invoke('creaone:directory'),

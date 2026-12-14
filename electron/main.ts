@@ -163,6 +163,31 @@ function setupIpc() {
       return { saved: false, message: error instanceof ApiError ? error.message : '无法另存文件，请检查目标目录' };
     }
   });
+  ipcMain.handle('creaone:save-diff-as', async (event, sid: unknown, path: unknown, version: unknown,
+    versionHash: unknown, currentHash: unknown, base?: unknown, sheet?: unknown) => {
+    trusted(event);
+    const hashValue = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+    if (typeof sid !== 'string' || typeof path !== 'string' || typeof version !== 'string' ||
+        !hashValue(versionHash) || !hashValue(currentHash) || (base !== undefined && typeof base !== 'string') ||
+        (sheet !== undefined && (typeof sheet !== 'string' || sheet.length > 128)) ||
+        path.length > 4096 || version.length > 256) {
+      return { saved: false, message: '无效的差异导出参数' };
+    }
+    try {
+      const name = basename(path.replaceAll('\\', '/')).replace(/\.xlsx$/iu, '');
+      const pick = await dialog.showSaveDialog(window!, {
+        title: '导出工作表差异', buttonLabel: '导出 CSV',
+        defaultPath: (name || '工作簿') + '-差异.csv',
+        filters: [{ name: 'CSV', extensions: ['csv'] }],
+      });
+      if (pick.canceled || !pick.filePath) return { saved: false };
+      const result = await runtime!.saveDiffAs(sid, path, version, versionHash as string, currentHash as string,
+        pick.filePath, base as string | undefined, sheet as string | undefined);
+      return { saved: true, ...(result.truncated ? { message: '差异内容较多，已导出前 32 MiB。' } : {}) };
+    } catch (error) {
+      return { saved: false, message: error instanceof ApiError ? error.message : '无法导出差异，请检查目标目录' };
+    }
+  });
   ipcMain.handle('creaone:deliverable', async (event, sessionId: unknown, path: unknown, action: unknown, sheet?: unknown): Promise<DeliverableResult> => {
     trusted(event);
     if (typeof sessionId !== 'string' || typeof path !== 'string' ||

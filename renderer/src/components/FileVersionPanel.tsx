@@ -178,7 +178,8 @@ function Comparison({ sessionId, path, item, onRestored, mode, base, name, from,
   if (result.currentHash === result.versionHash) return <small>{from} 与 {to} 内容相同</small>;
   return <div className="version-comparison" ref={region}>
     <div>{from} {fileSize(result.currentBytes)} → {to} {fileSize(result.versionBytes)}</div>
-    {result.sheets ? <WorkbookChanges sheets={result.sheets} /> : result.excelNotice ? <p>{result.excelNotice}</p> : result.diff ? <pre>{result.diff.split("\n").map((line, i) =>
+    {result.sheets ? <WorkbookChanges sessionId={sessionId} path={path} version={version} base={base?.version}
+      initial={result} /> : result.excelNotice ? <p>{result.excelNotice}</p> : result.diff ? <pre>{result.diff.split("\n").map((line, i) =>
       <span key={i} data-sign={line[0]}>{line + "\n"}</span>)}</pre>
       : <p>文件内容不同。二进制、较大或复杂的文件不显示逐行差异。</p>}
     {result.truncated && <p>仅显示部分差异。</p>}

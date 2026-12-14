@@ -489,9 +489,10 @@ class CreaOneApiClient {
     return this.request<FileVersions>(`/sessions/${encodeURIComponent(sessionId)}/versions?path=${encodeURIComponent(path)}`, { signal });
   }
 
-  public versionDiff(sessionId: string, path: string, version: string, signal: AbortSignal, base?: string) {
+  public versionDiff(sessionId: string, path: string, version: string, signal: AbortSignal, base?: string,
+    view?: { sheet?: string; page?: number; pageSize?: number }) {
     return this.request<VersionDiff>(`/sessions/${encodeURIComponent(sessionId)}/versions/compare`, {
-      method: "POST", signal, body: JSON.stringify({ path, version, base })
+      method: "POST", signal, body: JSON.stringify({ path, version, base, ...view })
     });
   }
 

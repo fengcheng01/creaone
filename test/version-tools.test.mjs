@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,7 @@ import test from 'node:test';
 import ExcelJS from 'exceljs';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
-import { fileVersions, compareVersion, readVersion } from '../src/storage/file-versions.ts';
+import { fileVersions, compareVersion, exportVersionDiffCsv, readVersion } from '../src/storage/file-versions.ts';
 import { versionStorage } from '../src/storage/version-storage.ts';
 import { versionMove } from '../src/storage/file-moves.ts';
 import { sessionFiles } from '../src/storage/session-files.ts';
@@ -187,4 +188,116 @@ test('Excel 差异限制返回条数，损坏工作簿仍可比较摘要', async
   assert.equal(result.sheets[0].cells.length, 100);
   write(name, Buffer.from('bad zip'));
   assert.ok((await compareVersion(store, home, id, name, first)).excelNotice);
+});
+
+test('Excel 流式比较保留外部超链接地址差异', async t => {
+  const { home, store, id, write, history } = fixture(t);
+  const name = '链接.xlsx';
+  const book = new ExcelJS.Workbook();
+  const sheet = book.addWorksheet('链接');
+  sheet.getCell('A1').value = { text: '文档', hyperlink: 'https://example.test/old?a=1&b=2' };
+  write(name, Buffer.from(await book.xlsx.writeBuffer()));
+  const version = history(name).items[0].version;
+  sheet.getCell('A1').value = { text: '文档', hyperlink: 'https://example.test/new' };
+  write(name, Buffer.from(await book.xlsx.writeBuffer()));
+  const result = await compareVersion(store, home, id, name, version);
+  assert.equal(result.sheets[0].count, 1);
+  assert.match(result.workbook.cells[0].before, /example\.test\/new/);
+  assert.match(result.workbook.cells[0].after, /example\.test\/old\?a=1&b=2/);
+});
+
+test('跨会话汇总历史副本，按文件清理并保留配额与清理记录', t => {
+  const { root, home, store, id, write, snapshots } = fixture(t);
+  const other = store.createSession({ workspaceId: store.session(id).workspaceId }).id;
+  const firstX = write('x.bin', Buffer.from('abc'));
+  write('x.bin', Buffer.from('xyz'));
+  const firstY = snapshots.write(other, 'other-1', root, 'y.bin', Buffer.from('def'));
+  snapshots.write(other, 'other-2', root, 'y.bin', Buffer.from('ghi'));
+  store.run('UPDATE file_snapshots SET created_at=? WHERE id IN (?,?)', '2020-01-01T00:00:00Z', firstX.id, firstY.id);
+  store.run('INSERT OR REPLACE INTO version_retention VALUES(?,1,0)', id);
+  store.run('INSERT OR REPLACE INTO version_retention VALUES(?,1,0)', other);
+  const overview = versionStorage(store, home, id, { action: 'preview', scope: 'all' });
+  assert.equal(overview.scope, 'all');
+  assert.equal(overview.sessions.length, 2);
+  assert.equal(overview.eligible, 2);
+  assert.deepEqual(overview.files.map(file => file.path).sort(), ['x.bin', 'y.bin']);
+  const selection = [{ sessionId: id, path: 'x.bin' }];
+  const selected = versionStorage(store, home, id, { action: 'preview', scope: 'all', selection });
+  assert.equal(selected.eligible, 1);
+  assert.deepEqual(selected.selection, selection);
+  const cleaned = versionStorage(store, home, id, {
+    action: 'clean', scope: 'all', selection, plan: selected.plan,
+  });
+  assert.equal(cleaned.removed, 1);
+  assert.equal(cleaned.released, 3);
+  assert.equal(cleaned.eligible, 1);
+  assert.equal(cleaned.cleanup[0].scope, 'all');
+  assert.equal(cleaned.cleanup[0].copies, 1);
+  assert.ok(cleaned.cleanup[0].files.some(file => file.endsWith('/ x.bin')));
+  assert.equal(existsSync(join(home, 'version-content', id, firstX.afterHash + '.bin')), false);
+  assert.equal(existsSync(join(home, 'version-content', other, firstY.afterHash + '.bin')), true);
+  const saved = versionStorage(store, home, id, { action: 'save', scope: 'all', quotaBytes: 1024 });
+  assert.equal(saved.quotaBytes, 1024);
+  assert.equal(versionStorage(store, home, other, { action: 'preview', scope: 'all' }).quotaBytes, 1024);
+  assert.equal(versionStorage(store, home, id, { action: 'preview' }).cleanup.length, 0);
+});
+
+test('Excel 按工作表分页读取并导出含公式保护与多行内容的差异 CSV', async t => {
+  const { root, home, store, id, write, history } = fixture(t);
+  const name = '分页.xlsx';
+  const book = new ExcelJS.Workbook();
+  const first = book.addWorksheet('甲');
+  const second = book.addWorksheet('乙');
+  first.getCell('A1').value = '基准';
+  second.getCell('A1').value = '基准';
+  write(name, Buffer.from(await book.xlsx.writeBuffer()));
+  const version = history(name).items[0].version;
+  for (let i = 0; i < 230; i++) first.getCell(i + 2, 1).value = i;
+  for (let i = 0; i < 130; i++) second.getCell(i + 2, 1).value = i;
+  second.getCell('C1').value = { formula: '1+2', result: 3 };
+  second.getCell('D1').value = '说明\n第二行';
+  write(name, Buffer.from(await book.xlsx.writeBuffer()));
+  const initial = await compareVersion(store, home, id, name, version);
+  assert.equal(initial.workbook.sheet, '甲');
+  assert.equal(initial.workbook.page, 0);
+  assert.equal(initial.workbook.pages, 3);
+  assert.equal(initial.workbook.cells.length, 100);
+  const page = await compareVersion(store, home, id, name, version, undefined, undefined,
+    { sheet: '乙', page: 1, pageSize: 50 });
+  assert.equal(page.workbook.sheet, '乙');
+  assert.equal(page.workbook.page, 1);
+  assert.equal(page.workbook.pages, 3);
+  assert.equal(page.workbook.cells.length, 50);
+  assert.equal(page.workbook.cells[0].address, 'A50');
+  assert.equal(store.get('SELECT count(*) AS n FROM version_excel_diff').n, 1);
+  const csv = await exportVersionDiffCsv(store, home, id, name, version, undefined,
+    { currentHash: page.currentHash, versionHash: page.versionHash }, undefined, '乙');
+  assert.equal((csv.csv.match(/\r\n/gu) ?? []).length, 133);
+  assert.match(csv.csv, /"'=1\+2/);
+  assert.match(csv.csv, /说明\\n第二行/);
+  assert.equal(csv.truncated, false);
+});
+
+test('超过旧 8 MiB 上限的 Excel 工作簿仍流式比较并读取末页', async t => {
+  const { home, store, id, write, history } = fixture(t);
+  const name = '超大.xlsx';
+  const book = new ExcelJS.Workbook();
+  const sheet = book.addWorksheet('大表');
+  sheet.addRow(['基准']);
+  write(name, Buffer.from(await book.xlsx.writeBuffer()));
+  const version = history(name).items[0].version;
+  for (let i = 0; i < 25_000; i++) sheet.addRow([randomBytes(375).toString('base64')]);
+  const bytes = Buffer.from(await book.xlsx.writeBuffer());
+  assert.ok(bytes.length > 8 * 1024 * 1024);
+  write(name, bytes);
+  const result = await compareVersion(store, home, id, name, version);
+  assert.equal(result.sheets[0].count, 25_000);
+  assert.equal(result.workbook.pages, 250);
+  assert.equal(result.workbook.cells.length, 100);
+  const last = await compareVersion(store, home, id, name, version, undefined, undefined, { page: 249 });
+  assert.equal(last.workbook.page, 249);
+  assert.equal(last.workbook.cells.length, 100);
+  assert.equal(last.workbook.cells[0].address, 'A24902');
+  store.deleteSession(id);
+  assert.equal(store.get('SELECT count(*) AS n FROM version_excel_diff').n, 0);
 });

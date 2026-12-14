@@ -58,12 +58,17 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
       return fileVersions(store, workerData, job.sessionId, job.path, check);
     }
     case 'compare':
+    case 'diffCsv':
     case 'versionBytes': {
-      const { compareVersion, readVersion } = await import('./file-versions.ts');
+      const { compareVersion, exportVersionDiffCsv, readVersion } = await import('./file-versions.ts');
       check();
-      return job.type === 'compare'
-        ? compareVersion(store, workerData, job.sessionId, job.path, job.version, job.base, check)
-        : readVersion(store, workerData, job.sessionId, job.path, job.version);
+      if (job.type === 'compare') {
+        return compareVersion(store, workerData, job.sessionId, job.path, job.version, job.base, check, job);
+      }
+      if (job.type === 'diffCsv') {
+        return exportVersionDiffCsv(store, workerData, job.sessionId, job.path, job.version, job.base, job, check, job.sheet);
+      }
+      return readVersion(store, workerData, job.sessionId, job.path, job.version);
     }
     case 'files': {
       const { sessionFiles } = await import('./session-files.ts');

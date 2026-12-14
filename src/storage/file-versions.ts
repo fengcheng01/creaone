@@ -1,5 +1,8 @@
 import { Worker } from 'node:worker_threads';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, relative, sep } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { applyPatch, formatPatch, structuredPatch } from 'diff';
 import { fileInfo, isPortablePathSegment, sessionFileTarget, within, workspacePath } from '../platform/paths.ts';
 import type { FileVersion, FileVersions, SheetChanges, VersionDiff } from '../shared/contract.ts';
@@ -191,23 +194,153 @@ export async function readVersion(store: Store, home: string, sid: string, path:
   return { target, bytes };
 }
 
-// 解析不可信的压缩工作簿时隔离堆和执行时间，失败仍可按摘要比较、恢复。
-function compareExcel(before: Buffer, after: Buffer, check?: () => void) {
-  return new Promise<SheetChanges[] | undefined>((resolve, reject) => {
+type ExcelSheetSummary = Omit<SheetChanges, 'cells'> & { pages: number };
+type ExcelManifest = { sheets: ExcelSheetSummary[]; total: number; pageSize: number };
+type ExcelPage = { address: string; before: string | null; after: string | null };
+
+const excelChunkSize = 100;
+const excelPageSize = 100;
+const excelCacheBytes = 32 * 1024 * 1024;
+
+function workerManifest(before: Buffer, after: Buffer, folder: string, check?: () => void) {
+  return new Promise<ExcelManifest | undefined>((resolve, reject) => {
     const url = new URL(import.meta.url.endsWith('.ts') ? './excel-diff-worker.ts' : './excel-diff-worker.js', import.meta.url);
-    const worker = new Worker(url, { workerData: { before, after }, resourceLimits: { maxOldGenerationSizeMb: 224 } });
-    const deadline = Date.now() + 12000;
+    const worker = new Worker(url, {
+      workerData: { before, after, folder }, resourceLimits: { maxOldGenerationSizeMb: 256 },
+    });
+    const deadline = Date.now() + 30000;
+    let settled = false;
+    const finish = (value: ExcelManifest | undefined, error?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(timer);
+      void worker.terminate();
+      if (error) reject(error);
+      else resolve(value);
+    };
     const timer = setInterval(() => {
-      try { check?.(); } catch (error) { reject(error); void worker.terminate(); }
-      if (Date.now() >= deadline) void worker.terminate();
+      try { check?.(); } catch (error) { finish(undefined, error); }
+      if (Date.now() >= deadline) finish(undefined);
     }, 100);
-    worker.once('message', result => { resolve(result); void worker.terminate(); });
-    worker.once('error', () => resolve(undefined));
-    worker.once('exit', () => { clearInterval(timer); resolve(undefined); });
+    worker.once('message', result => finish(result as ExcelManifest));
+    worker.once('error', () => finish(undefined));
+    worker.once('exit', () => finish(undefined));
   });
 }
 
-export async function compareVersion(store: Store, home: string, sid: string, path: string, version: string, base?: string, check?: () => void): Promise<VersionDiff> {
+function excelCacheKey(currentHash: string, versionHash: string) {
+  return currentHash + ':' + versionHash;
+}
+
+function pruneExcelCache(store: Store, keep?: string) {
+  let total = store.get<{ bytes: number }>('SELECT coalesce(sum(bytes),0) AS bytes FROM version_excel_diff')?.bytes ?? 0;
+  if (total <= excelCacheBytes) return;
+  for (const row of store.all<{ key: string; bytes: number }>(
+    'SELECT cache_key AS key,bytes FROM version_excel_diff ORDER BY accessed_at,cache_key')) {
+    if (row.key === keep) continue;
+    store.run('DELETE FROM version_excel_diff WHERE cache_key=?', row.key);
+    total -= row.bytes;
+    if (total <= excelCacheBytes) break;
+  }
+}
+
+function saveExcelCache(store: Store, key: string, sessionId: string, folder: string, manifest: ExcelManifest) {
+  const now = new Date().toISOString();
+  store.transaction(() => {
+    store.run('DELETE FROM version_excel_diff WHERE cache_key=?', key);
+    const files = manifest.sheets.flatMap((sheet, sheetIndex) =>
+      Array.from({ length: sheet.pages }, (_, page) => ({ sheetIndex, page,
+        file: join(folder, `sheet-${sheetIndex}-page-${page}.json.gz`) })));
+    const bytes = files.reduce((sum, item) => sum + statSync(item.file).size, 0);
+    store.run(`INSERT INTO version_excel_diff(cache_key,session_id,sheets_json,bytes,created_at,accessed_at)
+      VALUES(?,?,?,?,?,?)`, key, sessionId, JSON.stringify(manifest.sheets), bytes, now, now);
+    const insert = store.db.prepare('INSERT INTO version_excel_pages(cache_key,sheet,page,body) VALUES(?,?,?,?)');
+    for (const item of files) {
+      insert.run(key, item.sheetIndex, item.page, readFileSync(item.file));
+    }
+    pruneExcelCache(store, key);
+  });
+}
+
+function excelManifest(store: Store, key: string): ExcelManifest | undefined {
+  const cached = store.get<{ sheets: string }>('SELECT sheets_json AS sheets FROM version_excel_diff WHERE cache_key=?', key);
+  if (!cached) return undefined;
+  try {
+    const sheets = JSON.parse(cached.sheets) as ExcelSheetSummary[];
+    return { sheets, total: sheets.reduce((sum, sheet) => sum + sheet.count, 0), pageSize: excelPageSize };
+  } catch {
+    store.run('DELETE FROM version_excel_diff WHERE cache_key=?', key);
+    return undefined;
+  }
+}
+
+function excelChunk(store: Store, key: string, sheet: number, page: number): ExcelPage[] | undefined {
+  const row = store.get<{ body: Uint8Array }>(
+    'SELECT body FROM version_excel_pages WHERE cache_key=? AND sheet=? AND page=?', key, sheet, page);
+  if (!row) return undefined;
+  try { return JSON.parse(gunzipSync(row.body).toString('utf8')) as ExcelPage[]; }
+  catch { return undefined; }
+}
+
+function excelPage(store: Store, key: string, manifest: ExcelManifest, selectedName: string | undefined,
+  requestedPage = 0, requestedSize = excelPageSize) {
+  const sheet = manifest.sheets.find(item => item.name === selectedName)
+    ?? manifest.sheets.find(item => item.count > 0) ?? manifest.sheets[0];
+  if (!sheet) return undefined;
+  const size = Math.max(1, Math.min(100, Math.floor(requestedSize)));
+  const pages = Math.ceil(sheet.count / size);
+  const page = pages ? Math.max(0, Math.min(pages - 1, Math.floor(requestedPage))) : 0;
+  const cells: ExcelPage[] = [];
+  const first = page * size;
+  const last = Math.min(sheet.count, first + size);
+  for (let offset = first; offset < last;) {
+    const chunkIndex = Math.floor(offset / excelChunkSize);
+    const within = offset % excelChunkSize;
+    const chunk = excelChunk(store, key, manifest.sheets.indexOf(sheet), chunkIndex);
+    if (!chunk) throw new Error('工作簿差异缓存已失效');
+    const take = Math.min(chunk.length - within, last - offset);
+    if (take <= 0) throw new Error('工作簿差异缓存不完整');
+    cells.push(...chunk.slice(within, within + take));
+    offset += take;
+  }
+  store.run('UPDATE version_excel_diff SET accessed_at=? WHERE cache_key=?', new Date().toISOString(), key);
+  return { sheet, page, pages, size, cells };
+}
+
+async function loadExcelManifest(store: Store, sessionId: string, before: Buffer, after: Buffer,
+  currentHash: string, versionHash: string, check?: () => void): Promise<ExcelManifest | undefined> {
+  const key = excelCacheKey(currentHash, versionHash);
+  const cached = excelManifest(store, key);
+  if (cached) return cached;
+  check?.();
+  const folder = mkdtempSync(join(tmpdir(), 'creaone-xlsx-'));
+  try {
+    const manifest = await workerManifest(before, after, folder, check);
+    if (!manifest) return undefined;
+    check?.();
+    saveExcelCache(store, key, sessionId, folder, manifest);
+    return manifest;
+  } finally { rmSync(folder, { recursive: true, force: true }); }
+}
+
+function excelResult(store: Store, key: string, manifest: ExcelManifest, sheet?: string, page?: number,
+  pageSize?: number): Pick<VersionDiff, 'sheets' | 'workbook'> {
+  const selected = excelPage(store, key, manifest, sheet, page, pageSize);
+  if (!selected) throw new Error('工作簿差异为空');
+  return {
+    sheets: manifest.sheets.map(item => ({
+      name: item.name, status: item.status, count: item.count,
+      cells: item.name === selected.sheet.name ? selected.cells : [],
+    })),
+    workbook: {
+      sheet: selected.sheet.name, page: selected.page, pageSize: selected.size, pages: selected.pages, cells: selected.cells,
+    },
+  };
+}
+
+export async function compareVersion(store: Store, home: string, sid: string, path: string, version: string,
+  base?: string, check?: () => void, view: { sheet?: string; page?: number; pageSize?: number } = {}): Promise<VersionDiff> {
+  check?.();
   const { target, bytes } = await readVersion(store, home, sid, path, version);
   if (locate(store, home, sid, path).target !== target) throw invalid();
   if (base === version) {
@@ -222,8 +355,18 @@ export async function compareVersion(store: Store, home: string, sid: string, pa
   };
   if (result.currentHash === result.versionHash) return result;
   if (/\.xlsx$/iu.test(target)) {
-    if (Math.max(current.bytes.length, bytes.length) <= 8 * 1024 * 1024) {
-      result.sheets = await compareExcel(current.bytes, bytes, check);
+    if (Math.max(current.bytes.length, bytes.length) <= limit) {
+      const manifest = await loadExcelManifest(store, sid, current.bytes, bytes, result.currentHash, result.versionHash, check);
+      if (manifest) {
+        const key = excelCacheKey(result.currentHash, result.versionHash);
+        try {
+          return { ...result, ...excelResult(store, key, manifest, view.sheet, view.page, view.pageSize) };
+        } catch {
+          store.run('DELETE FROM version_excel_diff WHERE cache_key=?', key);
+          const rebuilt = await loadExcelManifest(store, sid, current.bytes, bytes, result.currentHash, result.versionHash, check);
+          if (rebuilt) return { ...result, ...excelResult(store, key, rebuilt, view.sheet, view.page, view.pageSize) };
+        }
+      }
     }
     if (!result.sheets) result.excelNotice = '工作簿过大、过于复杂或无法解析，仅比较大小和内容摘要。';
     return result;
@@ -239,4 +382,47 @@ export async function compareVersion(store: Store, home: string, sid: string, pa
   const diff = formatted.slice(formatted.indexOf('@@ '));
   const visible = diff.slice(0, 32000).split('\n').slice(0, 500).join('\n');
   return { ...result, diff: visible, truncated: visible.length < diff.length };
+}
+
+function csvCell(value: string | null) {
+  if (value === null) return '""';
+  const protectedValue = /^[=+@\t\r]/u.test(value) || /^-(?![0-9])/u.test(value) ? "'" + value : value;
+  return '"' + protectedValue.replaceAll('"', '""') + '"';
+}
+
+export async function exportVersionDiffCsv(store: Store, home: string, sid: string, path: string, version: string,
+  base: string | undefined, expected: { currentHash: string; versionHash: string }, check?: () => void,
+  onlySheet?: string): Promise<{ csv: string; truncated: boolean; fileName: string }> {
+  const { target, bytes } = await readVersion(store, home, sid, path, version);
+  const current = base ? { bytes: (await readVersion(store, home, sid, path, base)).bytes, mode: 0 } : readFileState(target, limit);
+  if (!current) throw new ApiError(40901, '当前文件已不存在，无法导出差异');
+  const currentHash = hash(current);
+  const versionHash = hash({ bytes, mode: 0 });
+  if (currentHash !== expected.currentHash || versionHash !== expected.versionHash) throw invalid();
+  if (!/\.xlsx$/iu.test(target)) throw new ApiError(40001, '仅 Excel 工作簿支持导出单元格差异');
+  const manifest = await loadExcelManifest(store, sid, current.bytes, bytes, currentHash, versionHash, check);
+  if (!manifest) throw new ApiError(40901, '无法解析工作簿，请仅比较文件摘要');
+  const key = excelCacheKey(currentHash, versionHash);
+  let totalBytes = 0;
+  let csv = '\uFEFF工作表,单元格,原值,新值\r\n';
+  let truncated = false;
+  const maxBytes = 32 * 1024 * 1024;
+  for (const [sheetIndex, sheet] of manifest.sheets.entries()) {
+    if (onlySheet && sheet.name !== onlySheet) continue;
+    for (let page = 0; page < sheet.pages && !truncated; page++) {
+      check?.();
+      const cells = excelChunk(store, key, sheetIndex, page);
+      if (!cells) throw new ApiError(40901, '工作簿差异缓存已失效，请重新比较');
+      for (const cell of cells) {
+        const row = [csvCell(sheet.name), csvCell(cell.address), csvCell(cell.before), csvCell(cell.after)].join(',') + '\r\n';
+        totalBytes += Buffer.byteLength(row);
+        if (totalBytes > maxBytes) { truncated = true; break; }
+        csv += row;
+      }
+    }
+    if (onlySheet) break;
+  }
+  store.run('UPDATE version_excel_diff SET accessed_at=? WHERE cache_key=?', new Date().toISOString(), key);
+  const stem = (target.split(/[\\/]/u).at(-1) ?? '工作簿').replace(/\.xlsx$/iu, '');
+  return { csv, truncated, fileName: stem + '-差异.csv' };
 }

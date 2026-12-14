@@ -13,7 +13,9 @@ export function databaseStats(store: Store): DatabaseStats {
     diskBytes: statSync(path).size + walBytes,
     databaseBytes: pages * pageSize,
     freeBytes: free * pageSize,
-    cacheBytes: store.get<{ n: number }>('SELECT coalesce(sum(bytes),0) AS n FROM artifact_cache')!.n,
+    cacheBytes: store.get<{ n: number }>(`SELECT
+      (SELECT coalesce(sum(bytes),0) FROM artifact_cache) +
+      (SELECT coalesce(sum(bytes),0) FROM version_excel_diff) AS n`)!.n,
     walBytes,
   };
 }
@@ -25,6 +27,7 @@ export function compactDatabase(store: Store) {
     store.transaction(() => {
       store.run('DELETE FROM artifact_blocks');
       store.run('DELETE FROM artifact_cache');
+      store.run('DELETE FROM version_excel_diff');
       // 兼容升级前已进入三元索引的大日志，搜索仍会检查 events 中的完整内容。
       store.run('DELETE FROM events_fts WHERE entry_id IN (SELECT event_id FROM log_search)');
       store.run("INSERT INTO events_fts(events_fts) VALUES('optimize')");

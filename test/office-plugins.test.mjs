@@ -460,6 +460,39 @@ test('个人文件比较与恢复使用双哈希校验，保留恢复前的版�
   assert.deepEqual(readFileSync(filePath), second);
 });
 
+test('HTTP 比较可分段读取工作簿差异并由宿主另存 CSV', async t => {
+  const { start, project } = sandbox(t);
+  const { api, runtime } = await start();
+  const session = await api('/sessions', 'POST', { workspaceId: 'personal', scene: 'office' });
+  const route = '/sessions/' + session.id;
+  const save = value => api(route + '/export/excel', 'POST', {
+    title: '分页核算',
+    columns: ['序号', '金额'],
+    rows: Array.from({ length: 130 }, (_, i) => ({ 序号: i + 1, 金额: value + i })),
+  });
+  await save(1);
+  await save(2);
+  const { items } = await api(route + '/versions?path=' + encodeURIComponent('分页核算.xlsx'));
+  const [after, before] = items;
+  const base = { path: '分页核算.xlsx', version: after.version, base: before.version };
+  const comparison = await api(route + '/versions/compare', 'POST', { ...base, page: 1, pageSize: 25 });
+  assert.equal(comparison.workbook.page, 1);
+  assert.equal(comparison.workbook.pages, 6);
+  assert.equal(comparison.workbook.cells.length, 25);
+  const destination = join(project, '分页核算-差异.csv');
+  const saved = await runtime.saveDiffAs(session.id, base.path, after.version, comparison.versionHash,
+    comparison.currentHash, destination, before.version);
+  assert.equal(saved.truncated, false);
+  const csv = readFileSync(destination, 'utf8');
+  assert.ok(csv.startsWith('\uFEFF工作表,单元格,原值,新值\r\n'));
+  assert.equal((csv.match(/\r\n/gu) ?? []).length, 131);
+  await assert.rejects(runtime.saveDiffAs(session.id, base.path, after.version, comparison.versionHash,
+    comparison.currentHash, destination, before.version), { code: 40901 });
+  await assert.rejects(runtime.saveDiffAs(session.id, base.path, after.version, '0'.repeat(64),
+    comparison.currentHash, join(project, 'stale.csv'), before.version), { code: 40901 });
+  assert.equal(existsSync(join(project, 'stale.csv')), false);
+});
+
 test('已删除的单次 Office 导出可找回、另存并去重，禁止覆盖和会话越界', async t => {
   const { start, project, home } = sandbox(t);
   const { api, request, runtime } = await start();

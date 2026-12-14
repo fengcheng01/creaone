@@ -188,6 +188,27 @@ const schema = /* sql */ `
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     keep_count INTEGER NOT NULL, days INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS version_space (
+    id INTEGER PRIMARY KEY CHECK(id=1), quota_bytes INTEGER NOT NULL, updated_at TEXT NOT NULL
+  );
+  INSERT OR IGNORE INTO version_space VALUES(1,0,datetime('now'));
+  CREATE TABLE IF NOT EXISTS version_cleanup (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, session_title TEXT NOT NULL,
+    scope TEXT NOT NULL, files_json TEXT NOT NULL, copies INTEGER NOT NULL, released INTEGER NOT NULL,
+    keep_count INTEGER NOT NULL, days INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS version_cleanup_time ON version_cleanup(created_at DESC);
+  CREATE TABLE IF NOT EXISTS version_excel_diff (
+    cache_key TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    sheets_json TEXT NOT NULL, bytes INTEGER NOT NULL,
+    created_at TEXT NOT NULL, accessed_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS version_excel_diff_session ON version_excel_diff(session_id);
+  CREATE TABLE IF NOT EXISTS version_excel_pages (
+    cache_key TEXT NOT NULL REFERENCES version_excel_diff(cache_key) ON DELETE CASCADE,
+    sheet INTEGER NOT NULL, page INTEGER NOT NULL, body BLOB NOT NULL,
+    PRIMARY KEY(cache_key,sheet,page)
+  );
   CREATE TABLE IF NOT EXISTS file_moves (
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     origin TEXT NOT NULL, destination TEXT NOT NULL, created_at TEXT NOT NULL,

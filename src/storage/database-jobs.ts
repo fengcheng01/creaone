@@ -7,7 +7,11 @@ export type DatabaseJob =
   | { type: 'versionMove'; sessionId: string; input: Input<'versionMove'> }
   | { type: 'page'; sessionId: string; kind: 'args' | 'output' | 'diff' | 'table'; id: string; query: string }
   | { type: 'versions'; sessionId: string; path: string }
-  | { type: 'compare' | 'versionBytes'; base?: string; sessionId: string; path: string; version: string }
+  | { type: 'compare'; base?: string; sessionId: string; path: string; version: string;
+      sheet?: string; page?: number; pageSize?: number }
+  | { type: 'diffCsv'; base?: string; sessionId: string; path: string; version: string;
+      currentHash: string; versionHash: string; sheet?: string }
+  | { type: 'versionBytes'; sessionId: string; path: string; version: string }
   | { type: 'sourceTurn'; sessionId: string; turnId: string }
   | { type: 'files' | 'sourceIndex'; sessionId: string }
   | { type: 'search'; workspaceId?: string; query: string }

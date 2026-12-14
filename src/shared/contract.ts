@@ -617,6 +617,12 @@ export const schemas = {
   versionStorage: z.strictObject({
     keep: z.number().int().min(0).max(1000).optional(),
     days: z.number().int().min(0).max(3650).optional(),
+    scope: z.enum(['session', 'all']).default('session'),
+    quotaBytes: z.number().int().min(0).max(1024 ** 4).optional(),
+    selection: z.array(z.strictObject({
+      sessionId: id,
+      path: z.string().min(1).max(4096),
+    })).max(1000).optional(),
     action: z.enum(['preview', 'save', 'clean']).default('preview'),
     plan: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   }),
@@ -626,7 +632,12 @@ export const schemas = {
     action: z.enum(['search', 'check', 'link', 'unlink']),
     digest: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   }),
-  versionFile: z.strictObject({ path: z.string().min(1).max(4096), version: id, base: id.optional() }),
+  versionFile: z.strictObject({
+    path: z.string().min(1).max(4096), version: id, base: id.optional(),
+    sheet: z.string().min(1).max(128).optional(),
+    page: z.number().int().min(0).max(10_000).optional(),
+    pageSize: z.number().int().min(1).max(100).optional(),
+  }),
   createVersion: z.strictObject({
     path: z.string().min(1).max(4096), version: id, destination: z.string().trim().min(1).max(4096).optional(),
     versionHash: z.string().regex(/^[0-9a-f]{64}$/u),
@@ -1229,6 +1240,51 @@ export interface VersionStorage {
   affectedCount: number;
   count: number; eligible: number; reclaimable: number; removed: number; released: number;
   incomplete: boolean;
+  scope: 'session' | 'all';
+  quotaBytes: number;
+  files: VersionStorageFile[];
+  sessions: VersionStorageSession[];
+  cleanup: VersionCleanupRecord[];
+  selection: VersionStorageSelection[];
+  filesLimited: boolean;
+}
+
+export interface VersionStorageSelection {
+  sessionId: string;
+  path: string;
+}
+
+export interface VersionStorageFile extends VersionStorageSelection {
+  sessionTitle: string;
+  copies: number;
+  bytes: number;
+  protectedBytes: number;
+  eligible: number;
+  reclaimable: number;
+}
+
+export interface VersionStorageSession {
+  id: string;
+  title: string;
+  copies: number;
+  bytes: number;
+  protectedBytes: number;
+  eligible: number;
+  reclaimable: number;
+}
+
+export interface VersionCleanupRecord {
+  id: string;
+  createdAt: string;
+  sessionId: string;
+  sessionTitle: string;
+  scope: 'session' | 'all';
+  files: string[];
+  copies: number;
+  released: number;
+  keep: number;
+  days: number;
+  quotaBytes: number;
 }
 
 export interface MoveResult {
@@ -1243,6 +1299,14 @@ export interface SheetChanges {
   name: string;
   status: 'added' | 'removed' | 'changed' | 'same';
   count: number;
+  cells: { address: string; before: string | null; after: string | null }[];
+}
+
+export interface WorkbookDiffPage {
+  sheet: string;
+  page: number;
+  pageSize: number;
+  pages: number;
   cells: { address: string; before: string | null; after: string | null }[];
 }
 
@@ -1269,6 +1333,7 @@ export interface FileVersions {
 
 export interface VersionDiff {
   sheets?: SheetChanges[];
+  workbook?: WorkbookDiffPage;
   excelNotice?: string;
   missing?: boolean;
   currentHash: string;
@@ -1312,6 +1377,8 @@ export interface CreaOneHostBridge {
   saveVersionAs(sessionId: string, path: string, version: string, versionHash: string): Promise<{
     saved: boolean; message?: string;
   }>;
+  saveDiffAs(sessionId: string, path: string, version: string, versionHash: string, currentHash: string,
+    base?: string, sheet?: string): Promise<{ saved: boolean; message?: string }>;
   deliverable(sessionId: string, path: string, action: DeliverableAction, sheet?: string): Promise<DeliverableResult>;
   getRuntimeConfig(): Promise<RuntimeConfig>;
   pickDirectory(): Promise<string | null>;
