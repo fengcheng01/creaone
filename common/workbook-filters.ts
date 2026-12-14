@@ -9,11 +9,13 @@ export type WorkbookFilterDraft = {
   kinds: VersionDiffCellChange[];
 };
 export type WorkbookFilterPreset = WorkbookFilterDraft & { id: string; name: string };
+export type WorkbookFilterImportMode = "merge" | "replace";
 export type WorkbookFilterImportResult = {
   presets: WorkbookFilterPreset[];
   imported: WorkbookFilterPreset[];
   duplicateCount: number;
   skippedCount: number;
+  replacedCount: number;
 };
 
 export const ALL_DIFF_KINDS: VersionDiffCellChange[] = ["changed", "added", "removed"];
@@ -153,17 +155,26 @@ export function decodeWorkbookFilterBundle(raw: string): WorkbookFilterPortable[
 
 export function mergeImportedWorkbookFilters(existing: WorkbookFilterPreset[],
   incoming: WorkbookFilterPortable[], now = Date.now()): WorkbookFilterImportResult {
+  return applyImportedWorkbookFilters(existing, incoming, "merge", now);
+}
+
+export function applyImportedWorkbookFilters(existing: WorkbookFilterPreset[],
+  incoming: WorkbookFilterPortable[], mode: WorkbookFilterImportMode, now = Date.now()): WorkbookFilterImportResult {
   const presets = existing.slice(0, maxWorkbookFilterPresets);
   const imported: WorkbookFilterPreset[] = [];
   let duplicateCount = 0;
   let skippedCount = 0;
   for (const item of incoming) {
-    if (presets.some(preset => sameWorkbookFilter(preset, item)) ||
+    if ((mode === "merge" && presets.some(preset => sameWorkbookFilter(preset, item))) ||
         imported.some(preset => sameWorkbookFilter(preset, item))) {
       duplicateCount++;
       continue;
     }
-    if (presets.length + imported.length >= maxWorkbookFilterPresets) {
+    if (mode === "merge" && presets.length + imported.length >= maxWorkbookFilterPresets) {
+      skippedCount++;
+      continue;
+    }
+    if (imported.length >= maxWorkbookFilterPresets) {
       skippedCount++;
       continue;
     }
@@ -175,7 +186,10 @@ export function mergeImportedWorkbookFilters(existing: WorkbookFilterPreset[],
     });
   }
   return {
-    presets: [...imported, ...presets].slice(0, maxWorkbookFilterPresets),
+    presets: mode === "replace"
+      ? imported.slice(0, maxWorkbookFilterPresets)
+      : [...imported, ...presets].slice(0, maxWorkbookFilterPresets),
     imported, duplicateCount, skippedCount,
+    replacedCount: mode === "replace" ? presets.length : 0,
   };
 }

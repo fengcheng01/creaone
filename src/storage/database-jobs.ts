@@ -17,6 +17,8 @@ export type DatabaseJob =
   | { type: 'files' | 'sourceIndex'; sessionId: string }
   | { type: 'search'; workspaceId?: string; query: string }
   | { type: 'stats' | 'compact' | 'storageOverview' | 'storageReminder' | 'index' | 'prepare' }
+  | { type: 'storageDelete'; area: 'attachments' | 'exports'; path: string;
+      expectedBytes: number; expectedModifiedAt: string }
   | { type: 'storageReminderRecord'; signature: string; channel: 'in-app' | 'system' };
 
 type Reply = { deferred?: boolean; preview?: ArtifactPreview; result?: unknown; error?: Pick<ApiError, 'code' | 'message'> };

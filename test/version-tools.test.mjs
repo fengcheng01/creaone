@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -10,7 +10,7 @@ import { Snapshots } from '../src/storage/snapshots.ts';
 import { fileVersions, compareVersion, exportVersionDiffCsv, readVersion } from '../src/storage/file-versions.ts';
 import {
   missedVersionScheduleCount, nextVersionScheduleRun, recordVersionReminder,
-  versionScheduleTiming, versionStorage, versionStorageReminder,
+  versionScheduleMaxRetries, versionScheduleRetryDelay, versionScheduleTiming, versionStorage, versionStorageReminder,
 } from '../src/storage/version-storage.ts';
 import { versionMove } from '../src/storage/file-moves.ts';
 import { sessionFiles } from '../src/storage/session-files.ts';
@@ -416,6 +416,106 @@ test('定时补跑按开始时刻判断，长扫描不会把准时任务误标�
     assert.equal(result.schedule.lastResult.scheduledFor, scheduledFor);
     assert.equal(result.schedule.lastResult.catchUp, false);
     assert.equal(result.schedule.lastResult.missedCount, 1);
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test('定时失败按退避时间重试，成功后重置重试状态并保留通知设置', t => {
+  if (process.platform === 'win32') return t.skip('Windows 无管理员权限时不能创建符号链接');
+  const { home, store, id } = fixture(t);
+  const link = join(home, 'version-content', id, 'broken-link.bin');
+  mkdirSync(join(home, 'version-content', id), { recursive: true });
+  symlinkSync(join(home, 'outside.bin'), link);
+  const originalNow = Date.now;
+  const base = Date.parse('2026-12-14T12:00:00.000Z');
+  let fakeNow = base;
+  Date.now = () => fakeNow;
+  try {
+    assert.equal(versionScheduleMaxRetries, 3);
+    assert.deepEqual([1, 2, 3, 4].map(versionScheduleRetryDelay), [60_000, 300_000, 900_000, 900_000]);
+    versionStorage(store, home, id, {
+      action: 'schedule', scope: 'all',
+      schedule: { enabled: true, intervalHours: 24, quotaOnly: false, notify: true },
+    });
+    const scheduledFor = new Date(base - 5_000).toISOString();
+    assert.throws(() => versionStorage(store, home, id, {
+      action: 'run', scope: 'all', runTrigger: 'schedule', scheduledFor,
+    }), { code: 40901 });
+    const failed = versionStorage(store, home, id, { action: 'preview', scope: 'all' }).schedule;
+    assert.equal(failed.retryCount, 1);
+    assert.equal(failed.retryScheduledFor, scheduledFor);
+    assert.equal(failed.nextRunAt, new Date(base + 60_000).toISOString());
+    assert.equal(failed.history[0].retryAttempt, 0);
+    assert.equal(failed.history[0].nextRetryAt, failed.nextRunAt);
+    const preserved = versionStorage(store, home, id, {
+      action: 'schedule', scope: 'all',
+      schedule: { enabled: true, intervalHours: 24, quotaOnly: false, notify: false },
+    });
+    assert.equal(preserved.schedule.retryCount, 1);
+    assert.equal(preserved.schedule.nextRunAt, failed.nextRunAt);
+    rmSync(link);
+    fakeNow = base + 60_000;
+    const recovered = versionStorage(store, home, id, {
+      action: 'run', scope: 'all', runTrigger: 'schedule', scheduledFor,
+    });
+    assert.equal(recovered.schedule.retryCount, 0);
+    assert.equal(recovered.schedule.retryScheduledFor, null);
+    assert.equal(recovered.schedule.lastResult.retryAttempt, 1);
+    assert.equal(recovered.schedule.lastResult.nextRetryAt, null);
+    assert.equal(recovered.schedule.history[0].retryAttempt, 1);
+    assert.equal(recovered.schedule.history[0].catchUp, false);
+    assert.equal(recovered.schedule.history[0].status, 'empty');
+    assert.equal(recovered.schedule.history[0].nextRetryAt, null);
+    assert.ok(Date.parse(recovered.schedule.nextRunAt) > fakeNow);
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test('定时失败连续退避三次后停止重试并回到正常计划', t => {
+  if (process.platform === 'win32') return t.skip('Windows 无管理员权限时不能创建符号链接');
+  const { home, store, id } = fixture(t);
+  const link = join(home, 'version-content', id, 'broken-link.bin');
+  mkdirSync(join(home, 'version-content', id), { recursive: true });
+  symlinkSync(join(home, 'outside.bin'), link);
+  const originalNow = Date.now;
+  const base = Date.parse('2026-12-14T12:00:00.000Z');
+  let fakeNow = base;
+  Date.now = () => fakeNow;
+  try {
+    versionStorage(store, home, id, {
+      action: 'schedule', scope: 'all',
+      schedule: { enabled: true, intervalHours: 24, quotaOnly: false, notify: false },
+    });
+    const scheduledFor = new Date(base - 5_000).toISOString();
+    const run = () => assert.throws(() => versionStorage(store, home, id, {
+      action: 'run', scope: 'all', runTrigger: 'schedule', scheduledFor,
+    }), { code: 40901 });
+    const preview = () => versionStorage(store, home, id, { action: 'preview', scope: 'all' }).schedule;
+    run();
+    assert.equal(preview().retryCount, 1);
+    assert.equal(preview().nextRunAt, new Date(base + 60_000).toISOString());
+    fakeNow = base + 60_000;
+    run();
+    assert.equal(preview().retryCount, 2);
+    assert.equal(preview().nextRunAt, new Date(base + 6 * 60_000).toISOString());
+    fakeNow = base + 6 * 60_000;
+    run();
+    assert.equal(preview().retryCount, 3);
+    assert.equal(preview().nextRunAt, new Date(base + 21 * 60_000).toISOString());
+    fakeNow = base + 21 * 60_000;
+    run();
+    const final = preview();
+    assert.equal(final.retryCount, 0);
+    assert.equal(final.retryScheduledFor, null);
+    assert.equal(final.lastResult.retryAttempt, 3);
+    assert.equal(final.lastResult.nextRetryAt, null);
+    assert.equal(final.nextRunAt, new Date(fakeNow + 24 * 60 * 60 * 1000).toISOString());
+    assert.deepEqual(final.history.slice(0, 4).map(item => item.retryAttempt), [3, 2, 1, 0]);
+    assert.deepEqual(final.history.slice(0, 3).map(item => item.catchUp), [false, false, false]);
+    assert.equal(final.history[3].catchUp, false);
+    assert.equal(final.history[0].nextRetryAt, null);
   } finally {
     Date.now = originalNow;
   }

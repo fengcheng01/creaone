@@ -12,8 +12,13 @@ import { useWorkbench } from "../stores/workbench";
 import { fileSize } from "../utils/fileCatalog";
 import { buildVersionScheduleInput, type VersionScheduleInput } from "../utils/versionStorage";
 import {
-  ALL_DIFF_KINDS, mergeImportedWorkbookFilters, normalizeWorkbookKinds, readWorkbookFilterPresets,
-  saveWorkbookFilterPreset, workbookFiltersActive, writeWorkbookFilterPresets, type WorkbookFilterPreset,
+  filterReminderHistory, filterScheduleHistory,
+  type ReminderHistoryFilter, type ScheduleHistoryFilter,
+} from "../utils/storageHistory";
+import {
+  ALL_DIFF_KINDS, applyImportedWorkbookFilters, normalizeWorkbookKinds, readWorkbookFilterPresets,
+  saveWorkbookFilterPreset, workbookFiltersActive, writeWorkbookFilterPresets,
+  type WorkbookFilterImportMode, type WorkbookFilterPreset,
 } from "../utils/workbookFilters";
 
 const message = (error: unknown) => error instanceof Error ? error.message : "操作未完成，请重试";
@@ -99,6 +104,8 @@ export function VersionStoragePanel({ sessionId, initialScope = "session", initi
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [filesOpen, setFilesOpen] = useState(initialOpenFiles);
+  const [scheduleFilter, setScheduleFilter] = useState<ScheduleHistoryFilter>("all");
+  const [reminderFilter, setReminderFilter] = useState<ReminderHistoryFilter>("all");
   const [notificationSupported, setNotificationSupported] = useState<boolean | null>(
     () => window.creaoneHost?.notificationStatus ? null : Boolean(window.creaoneHost?.notifyStorage),
   );
@@ -254,11 +261,14 @@ export function VersionStoragePanel({ sessionId, initialScope = "session", initi
     : "";
   const scheduleHistory = stats?.schedule.history ?? [];
   const reminderHistory = stats?.reminderHistory ?? [];
-  const historyCount = Math.min(8, scheduleHistory.length) + Math.min(8, reminderHistory.length);
+  const shownScheduleHistory = filterScheduleHistory(scheduleHistory, scheduleFilter);
+  const shownReminderHistory = filterReminderHistory(reminderHistory, reminderFilter);
+  const historyCount = scheduleHistory.length + reminderHistory.length;
   const scheduleTime = (value: string | null) => value ? new Intl.DateTimeFormat("zh-CN", {
     timeZone: stats?.schedule.timeZone, month: "numeric", day: "numeric",
     hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   }).format(new Date(value)) : "";
+  const retryPending = Boolean(stats?.schedule.retryCount && stats.schedule.retryScheduledFor);
 
   return <section className="version-tools storage-tools" aria-label="历史版本空间">
     <div className="version-tool-title">
@@ -363,16 +373,25 @@ export function VersionStoragePanel({ sessionId, initialScope = "session", initi
               ? "每天按所选时区在任务和文件操作空闲时检查并清理过期副本。"
               : "将在任务和文件操作空闲时，按各会话保留策略清理已过期的副本。")
           : "自动清理默认关闭；开启后仍不会处理受保护或待恢复的副本。"}
-          {stats.schedule.nextRunAt && <> 下次检查 {nextScheduleTime}（{stats.schedule.timeZone}）。</>}
+          {stats.schedule.nextRunAt && <> {retryPending ? "下次失败重试" : "下次检查"} {nextScheduleTime}
+            （{stats.schedule.timeZone}）。</>}
         </p>
-        {stats.schedule.lastResult && <p>最近结果：{stats.schedule.lastResult.catchUp ? "错过计划后已补跑 · " : ""}
+        {retryPending && <p className="storage-retry-status" role="status">
+          上次执行失败，将在 {scheduleTime(stats.schedule.nextRunAt)} 自动重试第 {stats.schedule.retryCount}
+          /{stats.schedule.maxRetries} 次；原定 {scheduleTime(stats.schedule.retryScheduledFor)}。
+        </p>}
+        {stats.schedule.lastResult && <p>最近结果：{stats.schedule.lastResult.retryAttempt
+          ? "自动重试 " + stats.schedule.lastResult.retryAttempt + "/" + stats.schedule.maxRetries + " · " : ""}
+          {stats.schedule.lastResult.catchUp ? "错过计划后已补跑 · " : ""}
           {scheduleStatus[stats.schedule.lastResult.status]} · {stats.schedule.lastResult.message}
           {" "}（{cleanupDate.format(new Date(stats.schedule.lastResult.at))}）
           {stats.schedule.lastResult.catchUp && <>
             {" "}原定 {scheduleTime(stats.schedule.lastResult.scheduledFor ?? null)}
             {stats.schedule.lastResult.missedCount && stats.schedule.lastResult.missedCount > 1
               ? "，错过 " + stats.schedule.lastResult.missedCount + " 次计划" : ""}。
-          </>}</p>}
+          </>}
+          {stats.schedule.lastResult.nextRetryAt && <> 下次重试 {scheduleTime(stats.schedule.lastResult.nextRetryAt)}。</>}
+        </p>}
         <div className="version-actions">
           <button type="button" disabled={busy || isStreaming || stats.incomplete}
             onClick={() => { setNotice(""); setConfirm("run"); }}>
@@ -437,25 +456,47 @@ export function VersionStoragePanel({ sessionId, initialScope = "session", initi
       <details className="storage-history storage-schedule-history">
         <summary>执行与提醒历史 · {historyCount}</summary>
         {!historyCount && <p>暂无执行或已发送的提醒记录。</p>}
+        {!!historyCount && <div className="storage-history-filters">
+          <label>执行结果<select aria-label="筛选执行历史" value={scheduleFilter}
+            onChange={event => setScheduleFilter(event.target.value as ScheduleHistoryFilter)}>
+            <option value="all">全部结果</option>
+            <option value="cleaned">已清理</option>
+            <option value="failed">执行失败</option>
+            <option value="retry">自动重试</option>
+            <option value="empty">没有可清理副本</option>
+            <option value="within-quota">未超出配额</option>
+          </select></label>
+          <label>提醒渠道<select aria-label="筛选提醒历史" value={reminderFilter}
+            onChange={event => setReminderFilter(event.target.value as ReminderHistoryFilter)}>
+            <option value="all">全部渠道</option>
+            <option value="system">系统通知</option>
+            <option value="in-app">应用内</option>
+          </select></label>
+        </div>}
         {!!scheduleHistory.length && <div className="storage-history-section">
-          <strong>定时执行</strong>
-          <ul>{scheduleHistory.slice(0, 8).map(item => <li key={item.id}>
+          <strong>定时执行 · {shownScheduleHistory.length}/{scheduleHistory.length}</strong>
+          {!shownScheduleHistory.length && <p>没有符合筛选条件的执行记录。</p>}
+          {!!shownScheduleHistory.length && <ul>{shownScheduleHistory.map(item => <li key={item.id}>
             <time>{cleanupDate.format(new Date(item.startedAt))}</time>
             <span>
               {item.catchUp && <em className="storage-history-badge">补跑</em>}
+              {!!item.retryAttempt && <em className="storage-history-badge retry">重试 {item.retryAttempt}
+                /{stats?.schedule.maxRetries ?? 3}</em>}
               {item.trigger === "manual" ? "手动执行" : "定时执行"} · {scheduleStatus[item.status]} · {item.message}
               {item.catchUp && <>（原定 {scheduleTime(item.scheduledFor)}
                 {item.missedCount > 1 ? "，错过 " + item.missedCount + " 次计划" : ""}）</>}
+              {item.nextRetryAt && <>（下次重试 {scheduleTime(item.nextRetryAt)}）</>}
             </span>
-          </li>)}</ul>
+          </li>)}</ul>}
         </div>}
         {!!reminderHistory.length && <div className="storage-history-section">
-          <strong>已发提醒</strong>
-          <ul>{reminderHistory.slice(0, 8).map(item => <li key={item.id}>
+          <strong>已发提醒 · {shownReminderHistory.length}/{reminderHistory.length}</strong>
+          {!shownReminderHistory.length && <p>没有符合筛选条件的提醒记录。</p>}
+          {!!shownReminderHistory.length && <ul>{shownReminderHistory.map(item => <li key={item.id}>
             <time>{cleanupDate.format(new Date(item.createdAt))}</time>
             <span><em className="storage-history-badge">{item.channel === "system" ? "系统通知" : "应用内"}</em>
               {item.message}</span>
-          </li>)}</ul>
+          </li>)}</ul>}
         </div>}
       </details>
     </>}
@@ -538,6 +579,7 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
   const [filterKinds, setFilterKinds] = useState<VersionDiffCellChange[]>([...ALL_DIFF_KINDS]);
   const [presets, setPresets] = useState<WorkbookFilterPreset[]>([]);
   const [presetId, setPresetId] = useState("");
+  const [importMode, setImportMode] = useState<WorkbookFilterImportMode>("merge");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const sheets = result.sheets ?? [];
@@ -689,11 +731,11 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
         if (value.message) setError(value.message);
         return;
       }
-      const merged = mergeImportedWorkbookFilters(presets, value.presets ?? []);
-      setPresets(merged.presets);
-      writeWorkbookFilterPresets(localStorage, path, merged.presets);
-      if (merged.imported.length) {
-        const first = merged.imported[0];
+      const applied = applyImportedWorkbookFilters(presets, value.presets ?? [], importMode);
+      setPresets(applied.presets);
+      writeWorkbookFilterPresets(localStorage, path, applied.presets);
+      if (applied.imported.length) {
+        const first = applied.imported[0];
         setPresetId(first.id);
         setExportSheet(first.range);
         setFilterField(first.field);
@@ -701,10 +743,14 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
         setFilterKinds(normalizeWorkbookKinds(first.kinds));
       } else setPresetId("");
       const parts: string[] = [];
-      if (merged.imported.length) parts.push("已导入 " + merged.imported.length + " 个筛选预设");
+      if (importMode === "replace") {
+        parts.push(applied.imported.length
+          ? "已覆盖当前工作簿的筛选预设，共 " + applied.imported.length + " 个"
+          : "已清空当前工作簿的筛选预设");
+      } else if (applied.imported.length) parts.push("已导入 " + applied.imported.length + " 个筛选预设");
       else parts.push("没有导入新的筛选预设");
-      if (merged.duplicateCount) parts.push("跳过 " + merged.duplicateCount + " 个重复条件");
-      if (merged.skippedCount) parts.push("另有 " + merged.skippedCount + " 个因常用筛选已满 8 个而略过");
+      if (applied.duplicateCount) parts.push("跳过 " + applied.duplicateCount + " 个重复条件");
+      if (applied.skippedCount) parts.push("另有 " + applied.skippedCount + " 个因容量不足而略过");
       const text = parts.join("，");
       setNotice(text);
       pushToast(text);
@@ -772,6 +818,16 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
           ? "从 JSON 文件导入筛选预设" : "桌面应用中可导入筛选预设"}
           disabled={presetTransfer !== null || !window.creaoneHost?.importWorkbookFilters}
           onClick={() => void importPresets()}><Upload size={12} />导入</button>
+      </div>
+      <div className="workbook-filter-import-mode">
+        <label>导入方式<select aria-label="筛选预设导入方式" value={importMode}
+          onChange={event => setImportMode(event.target.value as WorkbookFilterImportMode)}>
+          <option value="merge">合并到现有条件</option>
+          <option value="replace">覆盖当前工作簿</option>
+        </select></label>
+        <small>{importMode === "replace"
+          ? "导入后仅保留文件中的条件；空文件包会清空当前工作簿的常用筛选。"
+          : "保留现有条件，跳过重复项，并补足剩余容量。"}</small>
       </div>
     </div>
     <select aria-label="比较工作表" value={selected} onChange={event => void load(event.target.value, 0)}>

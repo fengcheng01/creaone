@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { ChevronRight, FolderOpen, RefreshCw } from "lucide-react";
+import { ChevronRight, FolderOpen, RefreshCw, Trash2, X } from "lucide-react";
 import { apiClient } from "../../api/client";
 import { useWorkbench } from "../../stores/workbench";
-import type { StorageOverview } from "../../../../src/shared/contract";
+import type { StorageFileEntry, StorageOverview } from "../../../../src/shared/contract";
 
 function size(bytes: number) {
   if (bytes < 1024) return bytes + " B";
@@ -16,6 +16,8 @@ export function DatabaseStorage() {
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [openArea, setOpenArea] = useState<"attachments" | "exports" | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<StorageFileEntry | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const refresh = async (signal?: AbortSignal, quiet = false) => {
     if (!quiet) setLoading(true);
@@ -23,6 +25,7 @@ export function DatabaseStorage() {
       const value = await apiClient.storageOverview(signal);
       if (!signal?.aborted) {
         setStats(value);
+        setPendingDelete(null);
         setMessage("");
       }
     } catch {
@@ -64,6 +67,28 @@ export function DatabaseStorage() {
     if (!result.ok) setMessage(result.message ?? "无法打开文件所在位置");
   };
 
+  const deleteFile = async () => {
+    if (!pendingDelete || busy || deleting) return;
+    setDeleting(true);
+    setMessage("正在删除文件…");
+    try {
+      const result = await apiClient.deleteStorageFile({
+        area: pendingDelete.area,
+        path: pendingDelete.path,
+        expectedBytes: pendingDelete.bytes,
+        expectedModifiedAt: pendingDelete.modifiedAt,
+      });
+      setStats(result.overview);
+      setPendingDelete(null);
+      setMessage("已删除「" + pendingDelete.name + "」，释放 " + size(result.removedBytes) +
+        (result.removedFiles > 1 ? "（含关联元数据）" : ""));
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "无法删除存储文件");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const rows = stats ? [
     { key: "database", label: "本地数据库", bytes: stats.database.diskBytes,
       detail: "主库与写入日志 · 预览缓存 " + size(stats.database.cacheBytes) + " · 空闲页 " + size(stats.database.freeBytes) },
@@ -75,6 +100,17 @@ export function DatabaseStorage() {
     { key: "exports", label: "个人空间导出", bytes: stats.exports.bytes,
       detail: stats.exports.files + " 个文件" },
   ] : [];
+  const trend = stats?.trend.slice(-24) ?? [];
+  const trendMax = Math.max(1, ...trend.map(point => point.totalBytes));
+  const trendDelta = trend.length > 1 ? trend[trend.length - 1].totalBytes - trend[0].totalBytes : 0;
+  const trendLabel = trend.length < 2
+    ? "首次采样，后续变化会显示在这里"
+    : trendDelta === 0
+      ? "较首次采样持平"
+      : (trendDelta > 0 ? "较首次采样增加 " : "较首次采样减少 ") + size(Math.abs(trendDelta));
+  const pointTime = new Intl.DateTimeFormat("zh-CN", {
+    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
 
   return (
     <div className="ext-card storage-overview" data-testid="database-storage">
@@ -107,26 +143,78 @@ export function DatabaseStorage() {
             return <div key={row.key} className="storage-overview-row-wrap">
               {area ? <button type="button" className="storage-overview-row storage-overview-row-button"
                 aria-expanded={expanded} aria-controls={"storage-area-" + area} disabled={busy}
-                onClick={() => setOpenArea(expanded ? null : area)}>
+                onClick={() => { setPendingDelete(null); setOpenArea(expanded ? null : area); }}>
                 {content}
               </button> : <div className="storage-overview-row">{content}</div>}
               {area && expanded && <div id={"storage-area-" + area} className="storage-overview-files"
                 role="region" aria-label={area === "attachments" ? "会话附件文件" : "个人空间导出文件"}>
                 {items.length ? <ul>{items.map(item => <li key={item.path}>
-                  <span className="storage-overview-file-copy">
-                    <strong>{item.path.split("/").pop()}</strong>
-                    <small>{item.sessionTitle} · {item.path}</small>
-                  </span>
-                  <span className="storage-overview-file-size">{size(item.bytes)}
-                    <button type="button" aria-label={"定位 " + item.path} title="打开文件所在位置"
-                      onClick={() => void reveal(area, item.path)}><FolderOpen size={13} /></button>
-                  </span>
+                  <div className="storage-overview-file-row">
+                    <span className="storage-overview-file-copy">
+                      <strong title={item.name}>{item.name}</strong>
+                      <small>{item.sessionTitle} · {item.path}</small>
+                      {item.referenced && <em>
+                        {area === "attachments" ? "已被历史消息引用" : "存在历史版本记录"}
+                      </em>}
+                    </span>
+                    <span className="storage-overview-file-size">{size(item.bytes)}
+                      <button type="button" aria-label={"定位 " + item.path} title="打开文件所在位置"
+                        onClick={() => void reveal(area, item.path)}><FolderOpen size={13} /></button>
+                      <button type="button" className="storage-delete-trigger" aria-label={"删除 " + item.path}
+                        title="删除文件" disabled={busy || deleting || loading}
+                        onClick={() => setPendingDelete(item)}><Trash2 size={13} /></button>
+                    </span>
+                  </div>
+                  {pendingDelete?.area === item.area && pendingDelete.path === item.path &&
+                    <div className="storage-overview-delete-confirm" role="alertdialog"
+                      aria-label={"确认删除 " + item.name}>
+                      <p>永久删除「{item.name}」并释放 {size(item.bytes)}？</p>
+                      <small>{area === "attachments"
+                        ? (item.referenced
+                          ? "该附件仍被历史消息引用。删除后，原消息可能无法再预览或再次发送给模型；关联的元数据会一并移除。"
+                          : "这是未被历史消息引用的附件。删除后无法恢复，关联的元数据会一并移除。")
+                        : (item.referenced
+                          ? "该导出文件存在历史版本记录。删除后当前文件及历史版本入口可能提示文件不存在，已有回滚快照仍会保留。"
+                          : "删除后无法从磁盘恢复；已有回滚快照不会随之删除。")}</small>
+                      <div>
+                        <button type="button" disabled={deleting}
+                          onClick={() => setPendingDelete(null)}><X size={12} />取消</button>
+                        <button type="button" className="danger" disabled={deleting}
+                          onClick={() => void deleteFile()}><Trash2 size={12} />{deleting ? "正在删除…" : "确认删除"}</button>
+                      </div>
+                    </div>}
                 </li>)}</ul> : <p>目录中暂无文件。</p>}
                 {limited && <small>仅显示占用最大的 {items.length} 个文件。</small>}
               </div>}
             </div>;
           })}
         </div>
+        {!!trend.length && <div className="storage-overview-trend">
+          <div className="storage-overview-sessions-head">
+            <strong>空间趋势</strong>
+            <small>{trendLabel}</small>
+          </div>
+          <div className="storage-trend-chart" role="img"
+            aria-label={"最近 " + trend.length + " 次空间采样，" + trendLabel}>
+            {trend.map((point, index) => {
+              const label = pointTime.format(new Date(point.at)) + " · " + size(point.totalBytes);
+              const height = Math.max(2, point.totalBytes / trendMax * 100);
+              const part = (bytes: number) => point.totalBytes ? bytes / point.totalBytes * 100 + "%" : "0%";
+              return <span key={point.at + "-" + index} className="storage-trend-column" title={label}>
+                <span className="storage-trend-stack" style={{ height: height + "%" }}>
+                  <i data-area="database" style={{ height: part(point.databaseBytes) }} />
+                  <i data-area="history" style={{ height: part(point.historyBytes) }} />
+                  <i data-area="attachments" style={{ height: part(point.attachmentBytes) }} />
+                  <i data-area="exports" style={{ height: part(point.exportBytes) }} />
+                </span>
+              </span>;
+            })}
+          </div>
+          <div className="storage-trend-legend" aria-hidden>
+            <span><i data-area="database" />数据库</span><span><i data-area="history" />历史副本</span>
+            <span><i data-area="attachments" />附件</span><span><i data-area="exports" />导出</span>
+          </div>
+        </div>}
         {!!stats.history.sessions.length && <div className="storage-overview-sessions">
           <div className="storage-overview-sessions-head">
             <strong>历史副本占用排行</strong>
@@ -180,7 +268,7 @@ export function DatabaseStorage() {
       </>}
       {!stats && loading && <div role="status" style={{ fontSize: 12 }}>正在统计本地存储…</div>}
       <div style={{ color: "var(--text-muted)", fontSize: 12, lineHeight: 1.5 }}>
-        本页统计数据库、历史副本、附件和导出目录，不包含项目工作空间与 Git 对象。整理数据库会清除可重建缓存并压缩空闲页，保留会话、附件和回滚记录，整理期间暂停写入。
+        本页统计数据库、历史副本、附件和导出目录，不包含项目工作空间与 Git 对象。删除附件会同步移除关联元数据；删除导出文件不会清除已有回滚快照。整理数据库会清除可重建缓存并压缩空闲页，保留会话、附件和回滚记录，整理期间暂停写入。
       </div>
       {message && <div role="status" style={{ fontSize: 12 }}>{message}</div>}
     </div>

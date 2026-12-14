@@ -197,7 +197,8 @@ const schema = /* sql */ `
     mode TEXT NOT NULL DEFAULT 'interval', interval_hours INTEGER NOT NULL DEFAULT 24,
     daily_time TEXT NOT NULL DEFAULT '03:00', time_zone TEXT NOT NULL DEFAULT '',
     quota_only INTEGER NOT NULL DEFAULT 0,
-    notify INTEGER NOT NULL DEFAULT 1, last_run_at TEXT, next_run_at TEXT, last_result_json TEXT
+    notify INTEGER NOT NULL DEFAULT 1, last_run_at TEXT, next_run_at TEXT, last_result_json TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0, retry_scheduled_for TEXT
   );
   CREATE TABLE IF NOT EXISTS version_cleanup (
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL, session_title TEXT NOT NULL,
@@ -209,7 +210,8 @@ const schema = /* sql */ `
   CREATE TABLE IF NOT EXISTS version_schedule_history (
     id TEXT PRIMARY KEY, scheduled_for TEXT, started_at TEXT NOT NULL, trigger TEXT NOT NULL,
     status TEXT NOT NULL, removed INTEGER NOT NULL, released INTEGER NOT NULL,
-    message TEXT NOT NULL, catch_up INTEGER NOT NULL DEFAULT 0, missed_count INTEGER NOT NULL DEFAULT 0
+    message TEXT NOT NULL, catch_up INTEGER NOT NULL DEFAULT 0, missed_count INTEGER NOT NULL DEFAULT 0,
+    retry_attempt INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT
   );
   CREATE INDEX IF NOT EXISTS version_schedule_history_time ON version_schedule_history(started_at DESC);
   CREATE TABLE IF NOT EXISTS version_reminder_history (
@@ -217,6 +219,12 @@ const schema = /* sql */ `
     channel TEXT NOT NULL, created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS version_reminder_history_time ON version_reminder_history(created_at DESC);
+  CREATE TABLE IF NOT EXISTS storage_usage_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, recorded_at TEXT NOT NULL,
+    total_bytes INTEGER NOT NULL, database_bytes INTEGER NOT NULL, history_bytes INTEGER NOT NULL,
+    attachment_bytes INTEGER NOT NULL, export_bytes INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS storage_usage_history_time ON storage_usage_history(recorded_at DESC);
   CREATE TABLE IF NOT EXISTS version_excel_diff (
     cache_key TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     sheets_json TEXT NOT NULL, bytes INTEGER NOT NULL,
@@ -367,7 +375,11 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'version_cleanup', { trigger: "TEXT NOT NULL DEFAULT 'manual'" });
     addMissingColumns(db, 'version_schedule', {
       mode: "TEXT NOT NULL DEFAULT 'interval'", daily_time: "TEXT NOT NULL DEFAULT '03:00'",
-      time_zone: "TEXT NOT NULL DEFAULT ''",
+      time_zone: "TEXT NOT NULL DEFAULT ''", retry_count: 'INTEGER NOT NULL DEFAULT 0',
+      retry_scheduled_for: 'TEXT',
+    });
+    addMissingColumns(db, 'version_schedule_history', {
+      retry_attempt: 'INTEGER NOT NULL DEFAULT 0', next_retry_at: 'TEXT',
     });
     db.prepare(`INSERT OR IGNORE INTO version_schedule(id,enabled,mode,interval_hours,daily_time,time_zone,quota_only,notify)
       VALUES(1,0,'interval',24,'03:00','',0,1)`).run();

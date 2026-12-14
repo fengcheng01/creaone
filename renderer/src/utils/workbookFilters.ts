@@ -3,14 +3,14 @@ import {
 } from "../../../common/workbook-filters.ts";
 
 export {
-  ALL_DIFF_KINDS, cellChangeKind, decodeWorkbookFilterBundle, encodeWorkbookFilterBundle,
+  ALL_DIFF_KINDS, applyImportedWorkbookFilters, cellChangeKind, decodeWorkbookFilterBundle, encodeWorkbookFilterBundle,
   formatWorkbookFilterName, maxWorkbookFilterPresets, mergeImportedWorkbookFilters,
   normalizeWorkbookKinds, parseWorkbookFilterPresets, saveWorkbookFilterPreset,
   sameWorkbookFilter, WORKBOOK_FILTER_BUNDLE_FORMAT, WORKBOOK_FILTER_BUNDLE_VERSION,
   workbookFiltersActive,
 } from "../../../common/workbook-filters.ts";
 export type {
-  WorkbookFilterDraft, WorkbookFilterImportResult, WorkbookFilterPreset,
+  WorkbookFilterDraft, WorkbookFilterImportMode, WorkbookFilterImportResult, WorkbookFilterPreset,
 } from "../../../common/workbook-filters.ts";
 
 export type FilterStorage = Pick<Storage, "getItem" | "setItem">;

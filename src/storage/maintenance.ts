@@ -1,6 +1,9 @@
-import { lstatSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import type { DatabaseStats, StorageOverview } from '../shared/contract.ts';
+import { lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { fileInfo, workspacePath } from '../platform/paths.ts';
+import type {
+  DatabaseStats, Input, StorageDeletion, StorageFileEntry, StorageOverview, StorageUsagePoint,
+} from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
 import { versionStorage } from './version-storage.ts';
@@ -46,6 +49,11 @@ type ScanItem = { path: string; bytes: number; modifiedAt: string };
 type ScanResult = { bytes: number; files: number; incomplete: boolean; items: ScanItem[]; itemsLimited: boolean };
 
 const maxStorageItems = 12;
+const attachmentIdPattern = /^[a-f0-9]{24}$/u;
+const attachmentMetaPattern = /^[a-f0-9]{24}\.json$/u;
+const trendWindow = 60;
+const trendRetention = 180;
+const trendInterval = 6 * 60 * 60 * 1000;
 
 function addLargest(items: ScanItem[], incoming: ScanItem[]) {
   items.push(...incoming);
@@ -53,7 +61,8 @@ function addLargest(items: ScanItem[], incoming: ScanItem[]) {
   if (items.length > maxStorageItems) items.length = maxStorageItems;
 }
 
-function scanDirectory(root: string, budget: ScanBudget, depth = 0, prefix = ''): ScanResult {
+function scanDirectory(root: string, budget: ScanBudget, depth = 0, prefix = '',
+  attachmentSidecars = false): ScanResult {
   if (depth > 8) return { bytes: 0, files: 0, incomplete: true, items: [], itemsLimited: false };
   if (!budget.remaining) {
     budget.limited = true;
@@ -94,12 +103,20 @@ function scanDirectory(root: string, budget: ScanBudget, depth = 0, prefix = '')
       continue;
     }
     if (info.isDirectory()) {
-      const child = scanDirectory(path, budget, depth + 1, prefix ? prefix + '/' + entry.name : entry.name);
+      const child = scanDirectory(path, budget, depth + 1, prefix ? prefix + '/' + entry.name : entry.name,
+        attachmentSidecars);
       result.bytes += child.bytes;
       result.files += child.files;
       result.incomplete ||= child.incomplete;
       addLargest(result.items, child.items);
     } else if (info.isFile() && info.nlink === 1) {
+      if (attachmentSidecars && attachmentMetaPattern.test(entry.name)) {
+        const companion = fileInfo(join(root, entry.name.slice(0, -5)));
+        if (companion?.isFile() && companion.nlink === 1) {
+          result.bytes += info.size;
+          continue;
+        }
+      }
       result.bytes += info.size;
       result.files++;
       addLargest(result.items, [{
@@ -115,29 +132,102 @@ function scanDirectory(root: string, budget: ScanBudget, depth = 0, prefix = '')
   return result;
 }
 
-function storageItems(scan: ScanResult, area: 'attachments' | 'exports',
-  titles: Map<string, string>): StorageOverview['attachments']['items'] {
+function attachmentName(home: string, path: string): string {
+  const id = basename(path);
+  if (!attachmentIdPattern.test(id)) return id;
+  const metaPath = join(home, 'attachments', path) + '.json';
+  const info = fileInfo(metaPath);
+  if (!info?.isFile() || info.nlink !== 1 || info.size > 4096) return id;
+  try {
+    const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as { name?: unknown };
+    return typeof meta.name === 'string' && meta.name.trim() && meta.name.length <= 255 ? meta.name : id;
+  } catch {
+    return id;
+  }
+}
+
+function storageItems(scan: ScanResult, area: 'attachments' | 'exports', home: string,
+  titles: Map<string, string>, store: Store, sent: Map<string, Set<string>>): StorageFileEntry[] {
   return scan.items.map(item => {
     const separator = item.path.indexOf('/');
     const sessionId = separator > 0 ? item.path.slice(0, separator) : '';
+    let referenced = false;
+    if (area === 'attachments' && sessionId) {
+      let ids = sent.get(sessionId);
+      if (!ids) {
+        ids = store.sentAttachmentIds(sessionId);
+        sent.set(sessionId, ids);
+      }
+      const parts = item.path.split('/');
+      referenced = parts.length === 2 && attachmentIdPattern.test(parts[1]) && ids.has(parts[1]);
+    } else if (area === 'exports' && item.path) {
+      const absolute = join(home, 'exports', item.path);
+      referenced = Boolean(store.get('SELECT 1 AS found FROM file_snapshots WHERE file_path=? LIMIT 1', absolute) ||
+        store.get('SELECT 1 AS found FROM file_moves WHERE destination=? LIMIT 1', absolute));
+    }
     return {
-      ...item, area, sessionId,
+      ...item, area, sessionId, name: area === 'attachments' ? attachmentName(home, item.path) : basename(item.path),
       sessionTitle: titles.get(sessionId) ?? (sessionId ? '未找到会话' : '未关联会话'),
+      referenced,
     };
   });
 }
 
+type StorageUsageRow = {
+  recordedAt: string; totalBytes: number; databaseBytes: number; historyBytes: number;
+  attachmentBytes: number; exportBytes: number;
+};
+
+function readStorageTrend(store: Store): StorageUsagePoint[] {
+  return store.all<StorageUsageRow>(`SELECT recorded_at AS recordedAt,total_bytes AS totalBytes,
+    database_bytes AS databaseBytes,history_bytes AS historyBytes,
+    attachment_bytes AS attachmentBytes,export_bytes AS exportBytes
+    FROM (SELECT * FROM storage_usage_history ORDER BY recorded_at DESC,id DESC LIMIT ?)
+    ORDER BY recorded_at ASC,id ASC`, trendWindow).map(row => ({
+    at: row.recordedAt, totalBytes: row.totalBytes, databaseBytes: row.databaseBytes,
+    historyBytes: row.historyBytes, attachmentBytes: row.attachmentBytes, exportBytes: row.exportBytes,
+  }));
+}
+
+function recordStorageUsage(store: Store, overview: StorageOverview, at: number) {
+  const current = {
+    totalBytes: overview.totalBytes,
+    databaseBytes: overview.database.diskBytes,
+    historyBytes: overview.history.bytes,
+    attachmentBytes: overview.attachments.bytes,
+    exportBytes: overview.exports.bytes,
+  };
+  const last = store.get<StorageUsageRow>(`SELECT recorded_at AS recordedAt,total_bytes AS totalBytes,
+    database_bytes AS databaseBytes,history_bytes AS historyBytes,
+    attachment_bytes AS attachmentBytes,export_bytes AS exportBytes
+    FROM storage_usage_history ORDER BY recorded_at DESC,id DESC LIMIT 1`);
+  // 趋势表自身写入会带来少量 WAL 波动，数据库差异达到 256 KiB 才作为一次独立变化。
+  const changed = !last || Math.abs(last.databaseBytes - current.databaseBytes) >= 256 * 1024 ||
+    last.historyBytes !== current.historyBytes || last.attachmentBytes !== current.attachmentBytes ||
+    last.exportBytes !== current.exportBytes;
+  const elapsed = last ? at - Date.parse(last.recordedAt) : Number.POSITIVE_INFINITY;
+  if (!changed && elapsed < trendInterval) return;
+  store.run(`INSERT INTO storage_usage_history(recorded_at,total_bytes,database_bytes,history_bytes,
+    attachment_bytes,export_bytes) VALUES(?,?,?,?,?,?)`,
+  new Date(at).toISOString(), current.totalBytes, current.databaseBytes, current.historyBytes,
+  current.attachmentBytes, current.exportBytes);
+  store.run(`DELETE FROM storage_usage_history WHERE id NOT IN (
+    SELECT id FROM storage_usage_history ORDER BY recorded_at DESC,id DESC LIMIT ?)`, trendRetention);
+}
+
 export function storageOverview(store: Store, home: string, check?: () => void): StorageOverview {
   check?.();
+  const startedAt = Date.now();
   const database = databaseStats(store);
   const sessions = store.sessions();
   const history = sessions.length
     ? versionStorage(store, home, sessions[0].id, { action: 'preview', scope: 'all' }, check)
     : undefined;
   const budget: ScanBudget = { remaining: 200_000, limited: false };
-  const attachments = scanDirectory(join(home, 'attachments'), budget);
+  const attachments = scanDirectory(join(home, 'attachments'), budget, 0, '', true);
   const exports = scanDirectory(join(home, 'exports'), budget);
   const sessionTitles = new Map(sessions.map(session => [session.id, session.title || '未命名会话']));
+  const sent = new Map<string, Set<string>>();
   check?.();
   const historyBytes = history ? history.backups + history.contents : 0;
   const rankedSessions = history
@@ -151,7 +241,7 @@ export function storageOverview(store: Store, home: string, check?: () => void):
         a.sessionTitle.localeCompare(b.sessionTitle) || a.path.localeCompare(b.path))
     : [];
   const cleanupFiles = actionableFiles.slice(0, 8);
-  return {
+  const overview: StorageOverview = {
     totalBytes: database.diskBytes + historyBytes + attachments.bytes + exports.bytes,
     database,
     history: {
@@ -169,15 +259,64 @@ export function storageOverview(store: Store, home: string, check?: () => void):
     },
     attachments: {
       bytes: attachments.bytes, files: attachments.files, incomplete: attachments.incomplete,
-      items: storageItems(attachments, 'attachments', sessionTitles),
+      items: storageItems(attachments, 'attachments', home, sessionTitles, store, sent),
       itemsLimited: attachments.itemsLimited,
     },
     exports: {
       bytes: exports.bytes, files: exports.files, incomplete: exports.incomplete,
-      items: storageItems(exports, 'exports', sessionTitles),
+      items: storageItems(exports, 'exports', home, sessionTitles, store, sent),
       itemsLimited: exports.itemsLimited,
     },
     limited: budget.limited,
-    scannedAt: new Date().toISOString(),
+    scannedAt: new Date(startedAt).toISOString(),
+    trend: [],
+  };
+  recordStorageUsage(store, overview, startedAt);
+  overview.trend = readStorageTrend(store);
+  return overview;
+}
+
+const staleStorage = () => new ApiError(40901, '存储文件已变化，请刷新后重新确认');
+
+export function deleteStorageEntry(store: Store, home: string, input: Input<'storageDelete'>,
+  check?: () => void): StorageDeletion {
+  check?.();
+  const root = join(home, input.area);
+  const target = workspacePath(root, input.path, false);
+  const stat = fileInfo(target);
+  if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 ||
+      stat.size !== input.expectedBytes ||
+      new Date(stat.mtimeMs).toISOString() !== input.expectedModifiedAt) throw staleStorage();
+  let sidecar: string | undefined;
+  let sidecarBytes = 0;
+  if (input.area === 'attachments' && attachmentIdPattern.test(basename(target))) {
+    const candidate = target + '.json';
+    const meta = fileInfo(candidate);
+    if (meta) {
+      if (!meta.isFile() || meta.isSymbolicLink() || meta.nlink !== 1) throw staleStorage();
+      sidecar = candidate;
+      sidecarBytes = meta.size;
+    }
+  }
+  check?.();
+  unlinkSync(target);
+  let removedFiles = 1;
+  let removedBytes = stat.size;
+  if (sidecar) {
+    try {
+      const meta = fileInfo(sidecar);
+      if (meta?.isFile() && meta.nlink === 1) {
+        unlinkSync(sidecar);
+        removedFiles++;
+        removedBytes += sidecarBytes;
+      }
+    } catch {
+      // 主附件已删除；残留的元数据会作为孤立条目留在下次统计中供继续处理。
+    }
+  }
+  return {
+    overview: storageOverview(store, home, check),
+    removedBytes,
+    removedFiles,
   };
 }

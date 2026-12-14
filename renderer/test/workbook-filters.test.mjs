@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  ALL_DIFF_KINDS, cellChangeKind, decodeWorkbookFilterBundle, encodeWorkbookFilterBundle,
+  ALL_DIFF_KINDS, applyImportedWorkbookFilters, cellChangeKind, decodeWorkbookFilterBundle, encodeWorkbookFilterBundle,
   formatWorkbookFilterName, mergeImportedWorkbookFilters, normalizeWorkbookKinds,
   parseWorkbookFilterPresets, readWorkbookFilterPresets, saveWorkbookFilterPreset,
   workbookFiltersActive, writeWorkbookFilterPresets,
@@ -144,4 +144,26 @@ test("导入筛选预设去重、补足容量并保留已有条件", () => {
   ], 2000);
   assert.equal(repeated.imported.length, 1);
   assert.equal(repeated.duplicateCount, 1);
+});
+
+test("导入筛选预设可明确覆盖当前工作簿并清理包内重复条件", () => {
+  const existing = [{
+    id: "old", name: "旧条件", range: "current", field: "all", query: "旧", kinds: ["changed"],
+  }];
+  const incoming = [
+    { name: "新一", range: "all", field: "after", query: " 金额 ", kinds: ["added"] },
+    { name: "重复一", range: "all", field: "after", query: "金额", kinds: ["added", "added"] },
+    { name: "新二", range: "current", field: "address", query: "A1", kinds: ["removed"] },
+  ];
+  const replaced = applyImportedWorkbookFilters(existing, incoming, "replace", 3000);
+  assert.equal(replaced.replacedCount, 1);
+  assert.equal(replaced.presets.length, 2);
+  assert.deepEqual(replaced.presets.map(item => item.query), ["金额", "A1"]);
+  assert.equal(replaced.imported.length, 2);
+  assert.equal(replaced.duplicateCount, 1);
+  assert.ok(replaced.presets.every(item => item.id.startsWith("import-")));
+  const cleared = applyImportedWorkbookFilters(existing, [], "replace", 4000);
+  assert.deepEqual(cleared.presets, []);
+  assert.equal(cleared.imported.length, 0);
+  assert.equal(cleared.replacedCount, 1);
 });

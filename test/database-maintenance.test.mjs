@@ -9,7 +9,7 @@ import { startRuntime } from '../src/runtime/server.ts';
 import { artifactPage, cacheBudget } from '../src/storage/artifact-blocks.ts';
 import { DatabaseJobs } from '../src/storage/database-jobs.ts';
 import { Store } from '../src/storage/db.ts';
-import { databaseStats, storageOverview } from '../src/storage/maintenance.ts';
+import { databaseStats, deleteStorageEntry, storageOverview } from '../src/storage/maintenance.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { versionStorage } from '../src/storage/version-storage.ts';
 
@@ -206,6 +206,11 @@ test('旧版定时策略表升级后补齐每日调度的默认列并保留已�
     assert.equal(store.get('SELECT count(*) n FROM version_schedule').n, 1);
     assert.equal(store.get("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='version_schedule_history'").n, 1);
     assert.equal(store.get("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='version_reminder_history'").n, 1);
+    assert.equal(store.get("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='storage_usage_history'").n, 1);
+    assert.equal(store.get(`SELECT retry_count AS retryCount,retry_scheduled_for AS retryScheduledFor
+      FROM version_schedule WHERE id=1`).retryCount, 0);
+    assert.equal(store.get(`SELECT retry_attempt AS retryAttempt,next_retry_at AS nextRetryAt
+      FROM version_schedule_history LIMIT 1`), undefined);
   } finally { store.close(); }
 });
 
@@ -332,6 +337,107 @@ test('存储文件定位仅允许附件和导出目录内的普通文件', async
       symlinkSync(outside, join(exports, 'link.txt'));
       assert.throws(() => runtime.resolveStorageEntry('exports', id + '/link.txt'), { code: 40301 });
     }
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('存储管理识别附件名称与引用、同步删除元数据并记录空间趋势采样', t => {
+  const { home, store, id } = fixture(t);
+  const attachmentId = 'a'.repeat(24);
+  const attachmentFolder = join(home, 'attachments', id);
+  const exportFolder = join(home, 'exports', id);
+  mkdirSync(attachmentFolder, { recursive: true });
+  mkdirSync(exportFolder, { recursive: true });
+  const attachment = join(attachmentFolder, attachmentId);
+  const metaText = JSON.stringify({
+    id: attachmentId, kind: 'file', mime: 'text/plain', name: '原始笔记.txt', size: 37,
+  });
+  writeFileSync(attachment, Buffer.alloc(37, 7));
+  writeFileSync(attachment + '.json', metaText);
+  store.append(id, 'user', 'user_message', {
+    content: '处理附件', attachments: [{ kind: 'file', id: attachmentId }],
+  });
+  const report = join(exportFolder, '报告.docx');
+  writeFileSync(report, Buffer.alloc(51, 3));
+  const first = storageOverview(store, home);
+  const metaBytes = Buffer.byteLength(metaText);
+  assert.equal(first.attachments.bytes, 37 + metaBytes);
+  assert.equal(first.attachments.files, 1);
+  assert.deepEqual(first.attachments.items.map(item => ({
+    name: item.name, sessionId: item.sessionId, bytes: item.bytes, referenced: item.referenced,
+  })), [{ name: '原始笔记.txt', sessionId: id, bytes: 37, referenced: true }]);
+  assert.equal(first.exports.files, 1);
+  assert.equal(first.exports.items[0].name, '报告.docx');
+  assert.equal(first.exports.items[0].referenced, false);
+  assert.equal(first.trend.length, 1);
+  assert.equal(first.trend[0].attachmentBytes, first.attachments.bytes);
+  assert.equal(storageOverview(store, home).trend.length, 1);
+  const attachmentItem = first.attachments.items[0];
+  const removedAttachment = deleteStorageEntry(store, home, {
+    area: 'attachments', path: attachmentItem.path,
+    expectedBytes: attachmentItem.bytes, expectedModifiedAt: attachmentItem.modifiedAt,
+  });
+  assert.equal(removedAttachment.removedFiles, 2);
+  assert.equal(removedAttachment.removedBytes, 37 + metaBytes);
+  assert.equal(existsSync(attachment), false);
+  assert.equal(existsSync(attachment + '.json'), false);
+  assert.equal(removedAttachment.overview.attachments.bytes, 0);
+  assert.equal(removedAttachment.overview.attachments.files, 0);
+  assert.ok(removedAttachment.overview.trend.length >= 2);
+  assert.equal(removedAttachment.overview.trend.at(-1).attachmentBytes, 0);
+  const stale = first.exports.items[0];
+  writeFileSync(report, Buffer.alloc(63, 4));
+  assert.throws(() => deleteStorageEntry(store, home, {
+    area: 'exports', path: stale.path,
+    expectedBytes: stale.bytes, expectedModifiedAt: stale.modifiedAt,
+  }), { code: 40901 });
+  assert.equal(existsSync(report), true);
+  const refreshed = storageOverview(store, home);
+  const latest = refreshed.exports.items[0];
+  assert.equal(latest.bytes, 63);
+  const removedExport = deleteStorageEntry(store, home, {
+    area: 'exports', path: latest.path,
+    expectedBytes: latest.bytes, expectedModifiedAt: latest.modifiedAt,
+  });
+  assert.equal(removedExport.removedFiles, 1);
+  assert.equal(removedExport.removedBytes, 63);
+  assert.equal(existsSync(report), false);
+  assert.equal(removedExport.overview.exports.bytes, 0);
+  assert.throws(() => deleteStorageEntry(store, home, {
+    area: 'exports', path: '../creaone.sqlite',
+    expectedBytes: 0, expectedModifiedAt: new Date().toISOString(),
+  }), { code: 40301 });
+});
+
+test('运行时存储删除接口校验文件快照并返回更新后的用量', async t => {
+  const { home, store, id } = fixture(t);
+  const exports = join(home, 'exports', id);
+  mkdirSync(exports, { recursive: true });
+  const report = join(exports, '待删除.txt');
+  writeFileSync(report, 'runtime delete');
+  store.close();
+  const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  const headers = { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' };
+  try {
+    const overview = await (await fetch(runtime.config.baseUrl + '/app/storage/overview', { headers })).json();
+    const item = overview.data.exports.items[0];
+    assert.equal(item.name, '待删除.txt');
+    const stale = await fetch(runtime.config.baseUrl + '/app/storage/delete', {
+      method: 'POST', headers,
+      body: JSON.stringify({ area: 'exports', path: item.path, expectedBytes: item.bytes + 1, expectedModifiedAt: item.modifiedAt }),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal(existsSync(report), true);
+    const removed = await fetch(runtime.config.baseUrl + '/app/storage/delete', {
+      method: 'POST', headers,
+      body: JSON.stringify({ area: 'exports', path: item.path, expectedBytes: item.bytes, expectedModifiedAt: item.modifiedAt }),
+    });
+    const result = await removed.json();
+    assert.equal(removed.status, 200, JSON.stringify(result));
+    assert.equal(result.data.removedBytes, item.bytes);
+    assert.equal(result.data.overview.exports.bytes, 0);
+    assert.equal(existsSync(report), false);
   } finally {
     await runtime.close();
   }

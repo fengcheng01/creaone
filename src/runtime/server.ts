@@ -32,7 +32,7 @@ import { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { hash, replaceFile } from '../storage/file-state.ts';
 import { Snapshots } from '../storage/snapshots.ts';
 import {
-  recordVersionScheduleOutcome, versionSchedule, versionScheduleTiming,
+  recordVersionScheduleOutcome, versionSchedule, versionScheduleAttemptTiming,
 } from '../storage/version-storage.ts';
 import { McpManager } from '../tools/mcp-manager.ts';
 import { exportExcelToWorkspace, exportWordToWorkspace } from '../tools/office-tools.ts';
@@ -186,6 +186,7 @@ export async function startRuntime({
   const jobs = new DatabaseJobs(home);
   let compacting = false;
   let mutations = 0;
+  let storageDeletePending = false;
   const attachments = new AttachmentStore(home);
   const streams = new EventStreams();
   const snapshots = new Snapshots(store, home);
@@ -387,8 +388,10 @@ export async function startRuntime({
       if (shutdown.signal.aborted || !currentSchedule.enabled) return scheduleVersionCleanup();
       if (Date.now() < due) return scheduleVersionCleanup();
       if (storageCleanupBusy()) return scheduleVersionCleanup(60_000);
-      const scheduledFor = currentSchedule.nextRunAt;
-      const timing = versionScheduleTiming(currentSchedule, scheduledFor);
+      const scheduledFor = currentSchedule.retryScheduledFor ?? currentSchedule.nextRunAt;
+      const retryAttempt = currentSchedule.retryScheduledFor && currentSchedule.retryCount > 0
+        ? currentSchedule.retryCount : 0;
+      const timing = versionScheduleAttemptTiming(currentSchedule, scheduledFor, retryAttempt);
       const sessions = store.sessions();
       if (!sessions.length) {
         recordVersionScheduleOutcome(store, 'schedule', 'empty', '暂无会话可清理', Date.now(), timing);
@@ -534,7 +537,22 @@ export async function startRuntime({
       return send(res, await jobs.run({ type: 'stats' }));
     }
     if (resource === 'app' && id === 'storage' && count === 3 && action === 'overview' && method === 'GET') {
+      if (storageDeletePending) throw new ApiError(40901, '正在删除存储文件，请稍后刷新');
       return send(res, await jobs.run({ type: 'storageOverview' }));
+    }
+    if (resource === 'app' && id === 'storage' && count === 3 && action === 'delete' && method === 'POST') {
+      const input = await readBody(req, schemas.storageDelete);
+      if (compacting || storageDeletePending || mutations > 1 || store.sessions().some(session =>
+        agent.isActive(session.id) || orchestrator.hasActiveTasks(session.id) ||
+        pipeline.hasActiveRun(session.id) || queues.get(session.id).items.length > 0)) {
+        throw new ApiError(40901, '请等待当前任务或写入结束后再删除存储文件');
+      }
+      storageDeletePending = true;
+      try {
+        return send(res, await jobs.run({ type: 'storageDelete', ...input }));
+      } finally {
+        storageDeletePending = false;
+      }
     }
     if (resource === 'app' && id === 'storage' && count === 3 && action === 'reminder' && method === 'GET') {
       return send(res, await jobs.run({ type: 'storageReminder' }));

@@ -641,6 +641,12 @@ export const schemas = {
     signature: z.string().regex(/^[a-f0-9]{64}$/u),
     channel: z.enum(['in-app', 'system']),
   }),
+  storageDelete: z.strictObject({
+    area: z.enum(['attachments', 'exports']),
+    path: z.string().min(1).max(4096),
+    expectedBytes: z.number().int().min(0).max(1024 ** 4),
+    expectedModifiedAt: z.string().max(64),
+  }),
   versionMove: z.strictObject({
     path: z.string().min(1).max(4096),
     destination: z.string().min(1).max(4096).optional(),
@@ -1284,6 +1290,9 @@ export interface VersionStorageSchedule {
   timeZone: string;
   quotaOnly: boolean;
   notify: boolean;
+  retryCount: number;
+  retryScheduledFor: string | null;
+  maxRetries: number;
   lastRunAt: string | null;
   nextRunAt: string | null;
   lastResult: VersionScheduleRun | null;
@@ -1300,6 +1309,8 @@ export interface VersionScheduleRun {
   scheduledFor?: string | null;
   catchUp?: boolean;
   missedCount?: number;
+  retryAttempt?: number;
+  nextRetryAt?: string | null;
 }
 
 export interface VersionScheduleHistoryEntry {
@@ -1313,6 +1324,8 @@ export interface VersionScheduleHistoryEntry {
   message: string;
   catchUp: boolean;
   missedCount: number;
+  retryAttempt: number;
+  nextRetryAt: string | null;
 }
 
 export type VersionReminderChannel = 'in-app' | 'system';
@@ -1374,15 +1387,33 @@ export interface StorageOverview {
   };
   limited: boolean;
   scannedAt: string;
+  trend: StorageUsagePoint[];
+}
+
+export interface StorageUsagePoint {
+  at: string;
+  totalBytes: number;
+  databaseBytes: number;
+  historyBytes: number;
+  attachmentBytes: number;
+  exportBytes: number;
 }
 
 export interface StorageFileEntry {
   area: 'attachments' | 'exports';
   sessionId: string;
   sessionTitle: string;
+  name: string;
   path: string;
   bytes: number;
   modifiedAt: string;
+  referenced: boolean;
+}
+
+export interface StorageDeletion {
+  overview: StorageOverview;
+  removedBytes: number;
+  removedFiles: number;
 }
 
 export interface VersionStorageSelection {

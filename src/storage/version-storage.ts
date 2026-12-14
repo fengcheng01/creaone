@@ -35,6 +35,9 @@ type SessionScan = {
 const stale = () => new ApiError(40901, '版本或清理范围已变化，请刷新后重新确认');
 const selectedKey = (sessionId: string, path: string) => sessionId + '\u0000' + path;
 const hour = 60 * 60 * 1000;
+const minute = 60 * 1000;
+export const versionScheduleMaxRetries = 3;
+const retryDelays = [minute, 5 * minute, 15 * minute] as const;
 const timeFormatCache = new Map<string, Intl.DateTimeFormat>();
 
 type ScheduleRow = {
@@ -48,7 +51,13 @@ type ScheduleRow = {
   lastRunAt: string | null;
   nextRunAt: string | null;
   lastResultJson: string | null;
+  retryCount: number;
+  retryScheduledFor: string | null;
 };
+
+export function versionScheduleRetryDelay(attempt: number): number {
+  return retryDelays[Math.min(retryDelays.length, Math.max(1, Math.trunc(attempt))) - 1];
+}
 
 function isValidTimeZone(value: string) {
   if (!value) return false;
@@ -191,6 +200,19 @@ export function versionScheduleTiming(
   };
 }
 
+export function versionScheduleAttemptTiming(
+  schedule: Pick<VersionStorageSchedule, 'enabled' | 'mode' | 'intervalHours' | 'dailyTime' | 'timeZone'>,
+  scheduledFor: string | null | undefined,
+  retryAttempt = 0,
+  now = Date.now(),
+): Pick<VersionScheduleRun, 'scheduledFor' | 'catchUp' | 'missedCount' | 'retryAttempt'> {
+  const timing = versionScheduleTiming(schedule, scheduledFor, now);
+  const attempt = Math.max(0, Math.min(versionScheduleMaxRetries, Math.trunc(retryAttempt)));
+  return attempt
+    ? { ...timing, catchUp: false, missedCount: 0, retryAttempt: attempt }
+    : { ...timing, retryAttempt: 0 };
+}
+
 function readScheduleResult(value: string | null): VersionScheduleRun | null {
   if (!value) return null;
   try {
@@ -202,11 +224,15 @@ function readScheduleResult(value: string | null): VersionScheduleRun | null {
       ? parsed.scheduledFor : null;
     const catchUp = parsed.catchUp === true;
     const missedCount = Number.isFinite(parsed.missedCount) ? Math.max(0, Math.trunc(Number(parsed.missedCount))) : 0;
+    const retryAttempt = Number.isFinite(parsed.retryAttempt)
+      ? Math.min(versionScheduleMaxRetries, Math.max(0, Math.trunc(Number(parsed.retryAttempt)))) : 0;
+    const nextRetryAt = typeof parsed.nextRetryAt === 'string' && Number.isFinite(Date.parse(parsed.nextRetryAt))
+      ? parsed.nextRetryAt : null;
     return {
       at: parsed.at, trigger: parsed.trigger as VersionScheduleRun['trigger'],
       status: parsed.status as VersionScheduleRun['status'],
       removed: Number(parsed.removed), released: Number(parsed.released), message: parsed.message,
-      scheduledFor, catchUp, missedCount,
+      scheduledFor, catchUp, missedCount, retryAttempt, nextRetryAt,
     };
   } catch {
     return null;
@@ -216,8 +242,8 @@ function readScheduleResult(value: string | null): VersionScheduleRun | null {
 function readScheduleHistory(store: Store): VersionScheduleHistoryEntry[] {
   return store.all<Record<string, unknown>>(`SELECT id,scheduled_for AS scheduledFor,
     started_at AS startedAt,trigger,status,removed,released,message,catch_up AS catchUp,
-    missed_count AS missedCount FROM version_schedule_history
-    ORDER BY started_at DESC,rowid DESC LIMIT 20`).map(row => ({
+    missed_count AS missedCount,retry_attempt AS retryAttempt,next_retry_at AS nextRetryAt
+    FROM version_schedule_history ORDER BY started_at DESC,rowid DESC LIMIT 40`).map(row => ({
     id: String(row.id), scheduledFor: row.scheduledFor === null ? null : String(row.scheduledFor),
     startedAt: String(row.startedAt),
     trigger: row.trigger === 'manual' ? 'manual' : 'schedule',
@@ -226,12 +252,14 @@ function readScheduleHistory(store: Store): VersionScheduleHistoryEntry[] {
     removed: Number(row.removed) || 0, released: Number(row.released) || 0,
     message: String(row.message ?? ''), catchUp: Boolean(row.catchUp),
     missedCount: Math.max(0, Number(row.missedCount) || 0),
+    retryAttempt: Math.max(0, Math.min(versionScheduleMaxRetries, Number(row.retryAttempt) || 0)),
+    nextRetryAt: row.nextRetryAt === null || row.nextRetryAt === undefined ? null : String(row.nextRetryAt),
   }));
 }
 
 function readReminderHistory(store: Store): VersionReminderHistoryEntry[] {
   return store.all<Record<string, unknown>>(`SELECT id,created_at AS createdAt,signature,kind,message,channel
-    FROM version_reminder_history ORDER BY created_at DESC,rowid DESC LIMIT 20`).map(row => ({
+    FROM version_reminder_history ORDER BY created_at DESC,rowid DESC LIMIT 40`).map(row => ({
     id: String(row.id), createdAt: String(row.createdAt), signature: String(row.signature),
     kind: row.kind === 'quota' ? 'quota' : row.kind === 'eligible' ? 'eligible' : null,
     message: String(row.message ?? ''),
@@ -243,7 +271,8 @@ export function versionSchedule(store: Store): VersionStorageSchedule {
   const row = store.get<ScheduleRow>(`SELECT enabled, interval_hours AS intervalHours,
     mode, daily_time AS dailyTime, time_zone AS timeZone,
     quota_only AS quotaOnly, notify, last_run_at AS lastRunAt, next_run_at AS nextRunAt,
-    last_result_json AS lastResultJson FROM version_schedule WHERE id=1`);
+    last_result_json AS lastResultJson,retry_count AS retryCount,
+    retry_scheduled_for AS retryScheduledFor FROM version_schedule WHERE id=1`);
   const mode = row?.mode === 'daily' ? 'daily' : 'interval';
   const dailyTime = row?.dailyTime && /^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(row.dailyTime) ? row.dailyTime : '03:00';
   return {
@@ -254,6 +283,9 @@ export function versionSchedule(store: Store): VersionStorageSchedule {
     timeZone: effectiveTimeZone(row?.timeZone),
     quotaOnly: Boolean(row?.quotaOnly),
     notify: row?.notify === undefined ? true : Boolean(row.notify),
+    retryCount: Math.max(0, Math.min(versionScheduleMaxRetries, Number(row?.retryCount) || 0)),
+    retryScheduledFor: row?.retryScheduledFor ?? null,
+    maxRetries: versionScheduleMaxRetries,
     lastRunAt: row?.lastRunAt ?? null,
     nextRunAt: row?.nextRunAt ?? null,
     lastResult: readScheduleResult(row?.lastResultJson ?? null),
@@ -263,13 +295,32 @@ export function versionSchedule(store: Store): VersionStorageSchedule {
 
 function recordScheduleRun(store: Store, schedule: VersionStorageSchedule,
   run: VersionScheduleRun, now = Date.now()) {
-  const nextRunAt = nextVersionScheduleRun(schedule, now);
-  store.run(`UPDATE version_schedule SET last_run_at=?,next_run_at=?,last_result_json=? WHERE id=1`,
-    run.at, nextRunAt, JSON.stringify(run));
+  const normalNext = nextVersionScheduleRun(schedule, now);
+  const failedSchedule = run.trigger === 'schedule' && run.status === 'failed';
+  const currentAttempt = Math.max(0, Math.min(versionScheduleMaxRetries, Math.trunc(run.retryAttempt ?? 0)));
+  let nextRunAt = normalNext;
+  let retryCount = 0;
+  let retryScheduledFor: string | null = null;
+  let nextRetryAt: string | null = null;
+  if (failedSchedule && currentAttempt < versionScheduleMaxRetries) {
+    const nextAttempt = currentAttempt + 1;
+    const retryTime = new Date(now + versionScheduleRetryDelay(nextAttempt));
+    if (!normalNext || retryTime.getTime() < Date.parse(normalNext)) {
+      nextRunAt = retryTime.toISOString();
+      nextRetryAt = nextRunAt;
+      retryCount = nextAttempt;
+      retryScheduledFor = run.scheduledFor ?? schedule.retryScheduledFor ?? schedule.nextRunAt;
+    }
+  }
+  const storedRun: VersionScheduleRun = { ...run, retryAttempt: currentAttempt, nextRetryAt };
+  store.run(`UPDATE version_schedule SET last_run_at=?,next_run_at=?,last_result_json=?,
+    retry_count=?,retry_scheduled_for=? WHERE id=1`,
+  storedRun.at, nextRunAt, JSON.stringify(storedRun), retryCount, retryScheduledFor);
   store.run(`INSERT INTO version_schedule_history(id,scheduled_for,started_at,trigger,status,removed,released,
-    message,catch_up,missed_count) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-  randomUUID(), run.scheduledFor ?? null, run.at, run.trigger, run.status, run.removed, run.released,
-  run.message, run.catchUp ? 1 : 0, run.missedCount ?? 0);
+    message,catch_up,missed_count,retry_attempt,next_retry_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+  randomUUID(), storedRun.scheduledFor ?? null, storedRun.at, storedRun.trigger, storedRun.status, storedRun.removed,
+  storedRun.released, storedRun.message, storedRun.catchUp ? 1 : 0, storedRun.missedCount ?? 0,
+  currentAttempt, nextRetryAt);
   store.run(`DELETE FROM version_schedule_history WHERE id NOT IN (
     SELECT id FROM version_schedule_history ORDER BY started_at DESC,rowid DESC LIMIT 40)`);
   return nextRunAt;
@@ -277,10 +328,13 @@ function recordScheduleRun(store: Store, schedule: VersionStorageSchedule,
 
 export function recordVersionScheduleOutcome(store: Store, trigger: VersionScheduleRun['trigger'],
   status: VersionScheduleRun['status'], message: string, now = Date.now(),
-  timing?: Pick<VersionScheduleRun, 'scheduledFor' | 'catchUp' | 'missedCount'>) {
+  timing?: Pick<VersionScheduleRun, 'scheduledFor' | 'catchUp' | 'missedCount' | 'retryAttempt'>) {
   const schedule = versionSchedule(store);
+  const retryAttempt = trigger === 'schedule' && schedule.retryScheduledFor && schedule.retryCount > 0
+    ? schedule.retryCount : 0;
   return recordScheduleRun(store, schedule, {
-    at: new Date(now).toISOString(), trigger, status, removed: 0, released: 0, message, ...timing,
+    at: new Date(now).toISOString(), trigger, status, removed: 0, released: 0, message,
+    retryAttempt, ...timing,
   }, now);
 }
 
@@ -429,14 +483,17 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
       current.intervalHours !== next.intervalHours || current.dailyTime !== next.dailyTime ||
       current.timeZone !== next.timeZone;
     const now = Date.now();
+    const resetRetry = !next.enabled || changed;
+    const retryCount = resetRetry ? 0 : current.retryCount;
+    const retryScheduledFor = resetRetry ? null : current.retryScheduledFor;
     const nextRunAt = next.enabled
-      ? (!current.enabled || changed || !current.nextRunAt
+      ? (resetRetry || !current.nextRunAt
         ? nextVersionScheduleRun(next, now) : current.nextRunAt)
       : null;
     store.run(`UPDATE version_schedule SET enabled=?,mode=?,interval_hours=?,daily_time=?,time_zone=?,
-      quota_only=?,notify=?,next_run_at=? WHERE id=1`,
+      quota_only=?,notify=?,next_run_at=?,retry_count=?,retry_scheduled_for=? WHERE id=1`,
     next.enabled ? 1 : 0, next.mode, next.intervalHours, next.dailyTime, next.timeZone,
-    next.quotaOnly ? 1 : 0, next.notify ? 1 : 0, nextRunAt);
+    next.quotaOnly ? 1 : 0, next.notify ? 1 : 0, nextRunAt, retryCount, retryScheduledFor);
     return versionStorage(store, home, sid, {
       action: 'preview', scope, ...(scope === 'session' ? {
         keep: input.keep ?? store.get<{ keep: number }>('SELECT keep_count AS keep FROM version_retention WHERE session_id=?', sid)?.keep ?? 0,
@@ -525,9 +582,16 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
     if (trigger === 'schedule' && !schedule.enabled) throw stale();
     // 补跑判断取任务开始时刻，避免大目录扫描耗时较长时被误记为错过计划。
     const now = runStartedAt;
+    const scheduledFor = trigger === 'schedule'
+      ? (input.scheduledFor && Number.isFinite(Date.parse(input.scheduledFor))
+        ? new Date(Date.parse(input.scheduledFor)).toISOString() : schedule.nextRunAt)
+      : null;
+    const retryAttempt = trigger === 'schedule' && schedule.retryScheduledFor && schedule.retryCount > 0 &&
+        schedule.retryScheduledFor === scheduledFor
+      ? schedule.retryCount : 0;
     const timing = trigger === 'schedule'
-      ? versionScheduleTiming(schedule, input.scheduledFor, now)
-      : { scheduledFor: null, catchUp: false, missedCount: 0 };
+      ? versionScheduleAttemptTiming(schedule, scheduledFor, retryAttempt, now)
+      : { scheduledFor: null, catchUp: false, missedCount: 0, retryAttempt: 0 };
     const startedAt = new Date(now).toISOString();
     const record = (status: VersionScheduleRun['status'], message: string, removed = 0, released = 0) => {
       recordScheduleRun(store, schedule, {

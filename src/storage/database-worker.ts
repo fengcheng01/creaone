@@ -5,7 +5,7 @@ import { textPage } from './artifact-text-page.ts';
 import { indexLogs } from './log-search.ts';
 import { DatabaseConnection } from './database-connection.ts';
 import type { Store } from './db.ts';
-import { databaseStats, compactDatabase, storageOverview } from './maintenance.ts';
+import { databaseStats, compactDatabase, deleteStorageEntry, storageOverview } from './maintenance.ts';
 import type { DatabaseJob } from './database-jobs.ts';
 
 const port = parentPort!;
@@ -91,6 +91,7 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
     case 'stats': return databaseStats(store);
     case 'compact': return compactDatabase(store);
     case 'storageOverview': return storageOverview(store, workerData, check);
+    case 'storageDelete': return deleteStorageEntry(store, workerData, job, check);
     case 'storageReminder': {
       const { versionStorageReminder } = await import('./version-storage.ts');
       return versionStorageReminder(store, workerData, check);
