@@ -184,7 +184,7 @@ npm run benchmark:search -- --distinct
 # 同时改变路径与命中位置
 npm run benchmark:search -- --shifted
 
-# 测量嵌套 JSON、千行大表、额外 24 层 JSON 的首次分页和内存峰值，验证中间页、末尾片段和连续回翻 20 页
+# 测量嵌套 JSON、千行大表、额外 24 层 JSON 的首次分页和内存峰值，验证中间页、末尾片段和连续回翻 128 页
 npm run benchmark:structured
 
 # 从表格预览接口按倒序导出千行宽表，采样内存并读回 Excel 校验

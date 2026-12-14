@@ -95,29 +95,8 @@ button:disabled {
   }
 }
 
-@keyframes blinkCaret {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0;
-  }
-}
-
 .anim-in {
   animation: fadeSlideUp 0.24s var(--ease) both;
-}
-
-.stream-caret {
-  display: inline-block;
-  width: 6px;
-  height: 14px;
-  vertical-align: -2px;
-  margin-left: 3px;
-  border-radius: 2px;
-  background: var(--accent);
-  animation: blinkCaret 0.9s infinite;
 }
 
 /* ============================================================
@@ -711,80 +690,152 @@ html[data-os="win"] .win-controls {
   flex-wrap: wrap;
 }
 
-.reasoning-box {
-  border-left: 2px solid var(--border-strong);
-  padding: 6px 12px;
-  background: var(--bg-shell);
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-  font-size: 12px;
-  color: var(--text-secondary);
+/* 独立收起思考与执行详情，控件仅占内容宽度。 */
+.activity-buttons {
+  container-type: inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
 }
 
-.reasoning-toggle {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--text-muted);
+.activity-buttons button {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
+  max-width: 100%;
+  min-height: 29px;
+  padding: 5px 9px;
+  border-radius: 9px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.activity-buttons .reasoning-toggle {
+  padding-inline: 2px 5px;
+}
+
+.activity-buttons .trace-summary {
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-shell);
+}
+
+.activity-buttons button:hover,
+.activity-buttons button[aria-expanded="true"] {
+  color: var(--text-primary);
+  background: var(--bg-muted);
+}
+
+.activity-buttons button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.activity-buttons svg { flex: none; }
+.activity-meta { font-weight: 400; color: var(--text-muted); }
+.activity-chevron { color: var(--text-muted); }
+[aria-expanded="true"] > .activity-chevron { transform: rotate(180deg); }
+
+.trace-summary { --state: var(--green); }
+.trace-summary.running { --state: var(--accent); }
+.trace-summary.error { --state: var(--red); }
+.trace-summary.waiting, .trace-summary.interrupted { --state: var(--amber); }
+.trace-summary .activity-icon { color: var(--state); }
+.trace-summary.running .activity-icon { animation: trace-spin 1.1s linear infinite; }
+.trace-summary.running .activity-title, .reasoning-toggle.thinking { color: var(--accent); }
+.trace-summary.error .activity-meta { color: var(--red); }
+.activity-title {
+  min-width: 4em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.trace-marks { display: flex; gap: 2px; margin-inline-start: 1px; }
+.trace-marks i {
+  width: 3px;
+  height: 11px;
+  border-radius: 3px;
+  background: var(--green);
+  opacity: .8;
+}
+
+@container (max-width: 360px) {
+  .activity-buttons .trace-marks { display: none; }
+  .activity-buttons .trace-summary { flex-wrap: wrap; }
+  .activity-buttons .activity-title { max-width: calc(100% - 48px); }
+  .activity-buttons .trace-summary .activity-meta { order: 1; flex-basis: 100%; text-align: left; }
+}
+
+.trace-marks .running { background: var(--accent); }
+.trace-marks .error { background: var(--red); }
+.trace-marks .interrupted { background: var(--amber); }
+
+.reasoning-text, .trace-body {
+  margin-top: 8px;
+  max-height: 290px;
+  padding: 6px 10px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
 }
 
 .reasoning-text {
-  margin-top: 6px;
+  border-left: 2px solid var(--border-strong);
   white-space: pre-wrap;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.5;
-  max-height: 240px;
-  overflow-y: auto;
-  padding-right: 4px;
-}
-
-/* 工具轨迹折叠卡 */
-.trace-card {
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-md);
-  background: var(--bg-elevated);
-  overflow: hidden;
-  box-shadow: var(--shadow-sm);
-}
-
-.trace-summary {
-  width: 100%;
-  padding: 8px 12px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   font-size: 12px;
-  color: var(--text-secondary);
-  background: var(--bg-shell);
-}
-
-.trace-summary:hover {
-  color: var(--text-primary);
+  line-height: 1.65;
 }
 
 .trace-body {
-  padding: 8px 12px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  max-height: 260px;
-  overflow-y: auto;
-  border-top: 1px solid var(--border-hairline);
+  gap: 10px;
+  padding-left: 4px;
 }
 
 .trace-step-wrap {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 4px;
+  padding-left: 19px;
 }
+
+.trace-step-wrap:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 15px;
+  bottom: -13px;
+  border-left: 1px solid var(--border-strong);
+}
+
+.trace-step-wrap::after {
+  content: "";
+  position: absolute;
+  left: 1px;
+  top: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+}
+
+.trace-step-wrap.running::after { background: var(--accent); }
+.trace-step-wrap.error::after { background: var(--red); }
+.trace-step-wrap.interrupted::after { background: var(--amber); }
 
 .trace-step {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 5px 8px;
   min-width: 0;
+  min-height: 20px;
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -825,7 +876,7 @@ html[data-os="win"] .win-controls {
   flex-shrink: 0;
 }
 
-.trace-step .badge.running {
+.trace-step .badge.running, .interrupted .trace-step .badge:not(.sub) {
   background: var(--amber-soft);
   color: var(--amber);
 }
@@ -863,31 +914,9 @@ html[data-os="win"] .win-controls {
 }
 
 /* 已处理审批记录紧凑折叠卡 */
-.approval-history-card {
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-md);
-  background: var(--bg-elevated);
-  overflow: hidden;
-}
-
-.approval-history-summary {
-  width: 100%;
-  padding: 7px 12px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  font-size: 12px;
-  color: var(--text-secondary);
-  background: var(--bg-shell);
-}
-
-.approval-history-summary:hover {
-  color: var(--text-primary);
-}
-
 .approval-history-list {
-  padding: 8px 12px;
+  margin-top: 8px;
+  padding-block: 8px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -3239,11 +3268,6 @@ html[data-theme="dark"] .model-source-badge.builtin {
   padding: 4px 7px;
   white-space: pre-wrap;
   word-break: break-word;
-}
-
-.trace-step-wrap.subagent-tool-row {
-  padding-left: 7px;
-  border-left: 2px solid var(--accent-soft);
 }
 
 /* 右侧表格与图表预览 */
@@ -7911,28 +7935,32 @@ svg.studio-edge-layer {
   background: var(--amber, #d97706);
 }
 
-/* 对话流末尾的「运行中」状态行（不悬浮，随消息滚动） */
-.chat-running-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin: 8px 2px 4px;
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 12px;
-  font-weight: 600;
+@keyframes trace-spin { to { transform: rotate(360deg); } }
+@keyframes activity-pulse {
+  0%, 65%, 100% { opacity: .42; transform: translateY(0); }
+  32% { opacity: 1; transform: translateY(-2px); }
 }
 
-.chat-running-dot {
-  width: 8px;
-  height: 8px;
+.chat-running-row {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 8px;
+  min-height: 20px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.activity-dots { display: flex; gap: 3px; padding: 2px; }
+.activity-dots i {
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: var(--accent);
-  animation: pulseDot 1.2s ease-in-out infinite;
-  flex-shrink: 0;
+  animation: activity-pulse 1.15s ease-in-out infinite;
 }
+.activity-dots i:nth-child(2) { animation-delay: .14s; }
+.activity-dots i:nth-child(3) { animation-delay: .28s; }
 
 /* 规格书 / 任务拆解：文件名链接 */
 .workflow-doc-links {
@@ -8615,7 +8643,7 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 }
 .msg-head { flex-wrap: wrap; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) {
-  .anim-in, .status-dot, .studio-live-dot, .chat-running-dot { animation: none; }
+  .anim-in, .status-dot, .studio-live-dot, .activity-dots i, .trace-summary.running .activity-icon { animation: none; }
 }
 
 .artifact-pages {
