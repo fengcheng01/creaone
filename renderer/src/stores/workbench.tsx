@@ -1606,7 +1606,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }
           return [p.checkpoint, ...prev];
         });
-        setRightTab("diff");
+        setRightTab(tab => tab === "files" ? tab : "diff");
         void apiClient
           .listCheckpoints(sid)
           .then((list) => {
@@ -1802,7 +1802,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ];
         });
         // 生成 Office 文件时保留清单或表格，用户可直接查看导出路径。
-        setRightTab((tab) => tab === "review" || tab === "table" ? tab : "diff");
+        setRightTab((tab) => tab === "review" || tab === "table" || tab === "files" ? tab : "diff");
         void apiClient
           .listSnapshots(sid)
           .then((list) => {
@@ -1875,7 +1875,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (p.kind === "table") {
           const normalized = normalizeTablePreviewPayload(p.payload as unknown as Record<string, unknown>);
           setTablePreviews((prev) => [...prev, normalized]);
-          setRightTab("table");
+          setRightTab(tab => tab === "files" ? tab : "table");
           pushToast(`已生成表格预览「${normalized.title}」`);
         } else if (p.kind === "review") {
           const normalized = normalizeReviewChecklistPayload(
@@ -1889,7 +1889,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }
           setReviewChecklists((prev) => prev.some((list) => list.checklistId === checklistId)
             ? prev : [...prev, { ...normalized, checklistId }]);
-          setRightTab("review");
+          setRightTab(tab => tab === "files" ? tab : "review");
           pushToast(`已生成评审清单「${normalized.title}」`);
         }
       },
@@ -2103,7 +2103,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (activeSessionIdRef.current !== p.sessionId) return;
         setSessionTasks((prev) => applyWorktreeReady(prev, p));
         if (p.filesCount > 0) {
-          setRightTab("diff");
+          setRightTab(tab => tab === "files" ? tab : "diff");
         }
         void apiClient
           .listSessionTasks(sid)

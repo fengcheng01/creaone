@@ -361,9 +361,9 @@ export class AgentLoop {
     return { ...event, compactedCount: history.length };
   }
 
-  recordSnapshot(sessionId: string, turnId: string, snapshot: Snapshot) {
+  recordSnapshot(sessionId: string, turnId: string, snapshot: Snapshot, source?: 'export') {
     const { id, filePath, isNew, additions, deletions, diffText } = snapshot;
-    const event = { sessionId, turnId, snapshot: { id, filePath, isNew, additions, deletions, diffText } };
+    const event = { sessionId, turnId, source, snapshot: { id, filePath, isNew, additions, deletions, diffText } };
     this.store.append(sessionId, 'tool', 'snapshot_created', event);
     this.publish('snapshot_created', event);
   }
@@ -897,7 +897,7 @@ export class AgentLoop {
     const scope = { sessionId: session.id, turnId };
     if (this.browser && enabledPlugins.has('work-browser')) Object.assign(tools, browserTools(define, this.browser, { ...scope, signal }));
     const exportContext = { ...scope, signal, worktreeRoot, snapshots: this.snapshots,
-      onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(session.id, turnId, snapshot) };
+      onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(session.id, turnId, snapshot, 'export') };
     const officeEnabled = enabledPlugins.has('office-suite');
     const emit = (event: ArtifactPreviewPayload) => {
       const eventId = this.store.append(session.id, 'tool', 'artifact_preview', event);

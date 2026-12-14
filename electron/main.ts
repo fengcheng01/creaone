@@ -138,12 +138,13 @@ function setupIpc() {
       return { opened: false };
     }
   });
-  ipcMain.handle('creaone:deliverable', async (event, sessionId: unknown, path: unknown, action: unknown): Promise<DeliverableResult> => {
+  ipcMain.handle('creaone:deliverable', async (event, sessionId: unknown, path: unknown, action: unknown, sheet?: unknown): Promise<DeliverableResult> => {
     trusted(event);
-    if (typeof sessionId !== 'string' || typeof path !== 'string') return { ok: false, message: '无效的文件参数' };
+    if (typeof sessionId !== 'string' || typeof path !== 'string' ||
+        (sheet !== undefined && (typeof sheet !== 'string' || sheet.length > 128))) return { ok: false, message: '无效的文件参数' };
     try {
       const file = runtime!.deliverable(sessionId, path);
-      if (action === 'preview') return { ok: true, info: await inspectDeliverable(file) };
+      if (action === 'preview') return { ok: true, info: await inspectDeliverable(file, sheet) };
       if (action === 'reveal') shell.showItemInFolder(file.target);
       else if (action === 'openWith') {
         if (process.platform === 'win32') {

@@ -473,8 +473,8 @@ export class SessionRouter {
     return aborted;
   }
 
-  recordSnapshot(sessionId: string, turnId: string, snapshot: Snapshot) {
-    this.native.loop.recordSnapshot(sessionId, turnId, snapshot);
+  recordSnapshot(sessionId: string, turnId: string, snapshot: Snapshot, source?: 'export') {
+    this.native.loop.recordSnapshot(sessionId, turnId, snapshot, source);
   }
 
   async revertCheckpoint(id: string, checkpointId: string, input: RevertCheckpointInput) {

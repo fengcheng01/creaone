@@ -657,6 +657,12 @@ export async function startRuntime({
           return send(res, attachments.save(id, input, store.sentAttachmentIds(id)));
         }
         if (method === 'GET' && action === 'browser') return send(res, browser.get(id));
+        if (method === 'GET' && action === 'files') {
+          store.session(id);
+          const catalog = await queryDatabase(res, { type: 'files', sessionId: id });
+          store.session(id);
+          return send(res, catalog);
+        }
         if (method === 'GET' && action === 'history') {
           const cursor = url.searchParams.get('before');
           if (cursor !== null && (!/^[1-9]\d*$/u.test(cursor) || !Number.isSafeInteger(Number(cursor)))) throw badRequest();
@@ -792,7 +798,7 @@ export async function startRuntime({
           sessionId: id, turnId, snapshots, signal: shutdown.signal,
           // 生成文档期间会话可能被并发删除：落盘前再次确认会话仍在且未处于删除中，避免留下孤儿快照。
           beforeSave: () => assertSessionNotDeleting(id, store.session(id).workspaceId),
-          onSnapshot: (snapshot: Parameters<AgentLoop['recordSnapshot']>[2]) => agent.recordSnapshot(id, turnId, snapshot),
+          onSnapshot: (snapshot: Parameters<AgentLoop['recordSnapshot']>[2]) => agent.recordSnapshot(id, turnId, snapshot, 'export'),
         };
         if (nested === 'table') {
           const { eventId, indices } = await readBody(req, schemas.exportTableRows);

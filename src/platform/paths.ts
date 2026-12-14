@@ -179,3 +179,17 @@ export function resolveHostPath(root: string | null, input: string, {
   if (root && within(root, canonical)) return { target: workspacePath(root, canonical, allowMissing, workspaceHome), outsideWorkspace: false };
   return { target: canonical, outsideWorkspace: true };
 }
+
+export function resolveSessionFile(rootPath: string | null, home: string, sessionId: string, input: string) {
+  const denied = () => new ApiError(40301, '只能访问当前工作空间或本会话导出目录中的文件');
+  if (!isPortablePathSegment(sessionId) || sessionId.length > 128 || !input || input.length > 4096) throw denied();
+  const path = input.replaceAll('\\', '/');
+  if (path.startsWith('//') || /[\x00-\x1f]/u.test(path) || path.split('/').includes('..') ||
+      (process.platform === 'win32' ? path.replace(/^[A-Za-z]:\//u, '') : path).includes(':')) throw denied();
+  const root = rootPath ?? workspacePath(home, join('exports', sessionId));
+  const target = workspacePath(root, path, false, rootPath ? home : undefined);
+  if (rootPath && hostPathProtection(target, home)) throw denied();
+  const stat = fileInfo(target);
+  if (!stat?.isFile()) throw new ApiError(40401, '文件不存在或已移动');
+  return { target, stat };
+}

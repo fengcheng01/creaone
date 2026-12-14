@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AppWindow, File, FileArchive, FileText, FolderOpen, PanelRightOpen, RefreshCw, X } from "lucide-react";
+import { AppWindow, ArrowLeft, File, FileArchive, FileText, FolderOpen, PanelRightOpen, RefreshCw, X } from "lucide-react";
 import type { DeliverableAction, DeliverableInfo } from "../types/contract";
 import { useWorkbench } from "../stores/workbench";
 
@@ -11,15 +11,15 @@ const FileActions = createContext<{
   menu(event: React.MouseEvent | React.KeyboardEvent, path: string): void;
 } | null>(null);
 
-async function requestFile({ sessionId, path }: Selection, action: DeliverableAction) {
+async function requestFile({ sessionId, path }: Selection, action: DeliverableAction, sheet?: string) {
   const host = window.creaoneHost;
   if (!host?.deliverable) throw new Error("请在桌面应用中查看文件");
-  const result = await host.deliverable(sessionId, path, action);
+  const result = await host.deliverable(sessionId, path, action, sheet);
   if (!result.ok) throw new Error(result.message);
   return result.info;
 }
 
-function useExternalAction() {
+export function useExternalAction() {
   const { pushToast } = useWorkbench();
   return (file: Selection, action: "openWith" | "reveal") => {
     void requestFile(file, action).catch(error => pushToast(error.message, "error"));
@@ -94,39 +94,54 @@ function FileMenu({ target, preview, close }: { target: MenuTarget; preview(path
   </div>, document.body);
 }
 
-export function FileLink({ path, children }: { path: string; children?: React.ReactNode }) {
+export function FileLink({ path, children, row }: { path: string; row?: boolean; children?: React.ReactNode }) {
   const actions = useContext(FileActions);
   if (!actions) return <code className="md-inline-code">{children ?? path}</code>;
-  return <button type="button" className="file-link" title={`${path}\n单击在右侧打开，右键查看更多操作`} aria-haspopup="menu"
+  return <button type="button" className={row ? "catalog-link" : "file-link"} title={`${path}\n单击在右侧打开，右键查看更多操作`} aria-haspopup="menu"
     onClick={() => actions.preview(path)} onContextMenu={event => actions.menu(event, path)}
     onKeyDown={event => { if (event.key === "F10" && event.shiftKey) actions.menu(event, path); }}>
-    <File size={13} aria-hidden />{children ?? path}
+    {!row && <File size={13} aria-hidden />}{children ?? path}
   </button>;
 }
 
-function fileSize(bytes: number) {
+export function fileSize(bytes: number) {
   const unit = Math.min(3, Math.floor(Math.log2(Math.max(1, bytes)) / 10));
   return `${(bytes / 1024 ** unit).toFixed(unit ? 1 : 0)} ${["B", "KiB", "MiB", "GiB"][unit]}`;
 }
 
+const FilePreview = React.lazy(() => import("./FilePreview"));
+
+class PreviewBoundary extends React.Component<{ children: React.ReactNode }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    return this.state.failed ? <small role="status">预览失败，可使用其他应用打开。</small> : this.props.children;
+  }
+}
+
 export function DeliverablePanel({ file, close }: { file: Selection; close(): void }) {
   const actions = useContext(FileActions);
+  const { rightTab } = useWorkbench();
   const run = useExternalAction();
   const [info, setInfo] = useState<DeliverableInfo>();
   const [error, setError] = useState("");
+  const [sheet, setSheet] = useState<string>();
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     let current = true;
     setInfo(undefined);
     setError("");
-    void requestFile(file, "preview").then(value => { if (current) setInfo(value); })
+    void requestFile(file, "preview", sheet).then(value => { if (current) setInfo(value); })
       .catch(err => { if (current) setError(err.message); });
     return () => { current = false; };
-  }, [file, retry]);
+  }, [file, retry, sheet]);
   const name = info?.name ?? file.path.split(/[\\/]/u).pop()!;
   const Icon = /\.(exe|msi|dmg|pkg|zip|tar|gz|7z)$/iu.test(name) ? FileArchive : FileText;
   return <section className="file-panel" aria-label="产出文件">
-    <div className="panel-title">产出文件<button type="button" aria-label="关闭文件预览" onClick={close}><X size={16} /></button></div>
+    <div className="panel-title">
+      {rightTab === "files" ? <button type="button" aria-label="关闭文件预览" onClick={close}><ArrowLeft size={15} />返回会话产物</button>
+        : <>产出文件<button type="button" aria-label="关闭文件预览" onClick={close}><X size={16} /></button></>}
+    </div>
     <div className="panel-card" onContextMenu={event => actions?.menu(event, file.path)}>
       <div className="file-heading"><Icon size={23} /><strong>{name}</strong></div>
       {info && <div className="file-meta">{fileSize(info.bytes)} · {new Date(info.modified).toLocaleString()}</div>}
@@ -136,9 +151,13 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
         <button type="button" onClick={() => run(file, "openWith")}><AppWindow size={15} />使用其他应用打开…</button>
       </div>}
       {!info && <div role="status">{error || "正在读取文件信息…"}{error &&
-        <button type="button" onClick={() => setRetry(n => n + 1)}><RefreshCw size={13} />重试</button>}</div>}
+        <button type="button" onClick={() => { setSheet(undefined); setRetry(n => n + 1); }}><RefreshCw size={13} />重试</button>}</div>}
     </div>
     {info?.image && <img src={info.image} alt={name} />}
-    {info?.text !== undefined && <>{info.truncated && <small>仅预览前 64 KiB</small>}<pre>{info.text}</pre></>}
+    {info?.notice && <div role="status">{info.notice}
+      <button type="button" onClick={() => { setSheet(undefined); setRetry(n => n + 1); }}><RefreshCw size={13} />重试</button>
+    </div>}
+    {info && (info.text !== undefined || info.table || info.pdf) &&
+      <PreviewBoundary><React.Suspense fallback={<small>正在准备预览…</small>}><FilePreview info={info} setSheet={setSheet} /></React.Suspense></PreviewBoundary>}
   </section>;
 }

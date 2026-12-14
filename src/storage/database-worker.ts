@@ -35,6 +35,10 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
     connection = store;
   }
   switch (job.type) {
+    case 'files': {
+      const { sessionFiles } = await import('./session-files.ts');
+      return sessionFiles(store, workerData, job.sessionId, check);
+    }
     case 'search': return store.sessions(job.workspaceId, job.query, check);
     case 'page': {
       const { artifactPage } = await import('./artifact-blocks.ts');

@@ -7,12 +7,13 @@ import React, { memo, useEffect, useMemo, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { FileLink } from "./Deliverable";
-import { deliverablePath } from "../utils/deliverable";
+import { deliverablePath } from "../../../common/deliverable";
 import { openExternalSafe } from "../utils/browserUpdate";
 
 interface MarkdownRendererProps {
   content: string;
   files?: boolean;
+  localPreview?: boolean;
   onLinkError?: (message: string) => void;
 }
 
@@ -83,9 +84,10 @@ const remarkPlugins = [remarkGfm];
  * 记忆化：内容与链接错误回调都不变时整段跳过，流式输出刷新其它消息时历史消息不重新解析 Markdown。
  * 组件映射同样保持稳定：否则每次渲染都是新的组件类型，代码块等会被整体重新挂载。
  */
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function MarkdownRenderer({ content, files, onLinkError }) {
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function MarkdownRenderer({ content, files, localPreview, onLinkError }) {
   const components = useMemo<Components>(
     () => ({
+      ...(localPreview ? { img: ({ alt }: { alt?: string }) => <span>[图片 · {alt || "已阻止外部加载"}]</span> } : {}),
       pre({ children }) {
         const child = Array.isArray(children) ? children[0] : children;
         if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(child)) {
@@ -140,7 +142,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
         );
       }
     }),
-    [files, onLinkError]
+    [files, localPreview, onLinkError]
   );
 
   return (

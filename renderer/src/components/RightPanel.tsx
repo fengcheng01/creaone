@@ -30,10 +30,12 @@ import {
 import { useWorkbench } from "../stores/workbench";
 import { DiffDetail, useArtifactPage } from "./ArtifactDetail";
 import { DeliverablePanel, FileLink } from "./Deliverable";
+import { FileCatalogPanel } from "./FileCatalog";
 import { RecoveryPanel } from "./RecoveryPanel";
 
 const RIGHT_TABS: Array<{ id: RightTabType; label: string }> = [
   { id: "diff", label: "变更" },
+  { id: "files", label: "产物" },
   { id: "table", label: "表格" },
   { id: "review", label: "评审" },
   { id: "browser", label: "浏览器" },
@@ -296,6 +298,7 @@ export const RightPanel: React.FC = () => {
     approveWorkflow,
     openOrchestratorStudio
   } = useWorkbench();
+  const activeTab = deliverable ? "files" : selectedTab;
   const rightTab = deliverable ? "file" : selectedTab;
 
   const [miniGateFeedback, setMiniGateFeedback] = useState("");
@@ -745,12 +748,12 @@ export const RightPanel: React.FC = () => {
               <button
                 key={tab.id}
                 type="button"
-                className={`right-tab ${rightTab === tab.id ? "active" : ""} ${
+                className={`right-tab ${activeTab === tab.id ? "active" : ""} ${
                   tab.id === "browser" && browserState?.handoffRequired ? "handoff-alert" : ""
                 } ${
                   tab.id === "orchestration" && hasActiveWorkflow ? "orch-live-tab" : ""
                 }`}
-                aria-pressed={rightTab === tab.id}
+                aria-pressed={activeTab === tab.id}
                 title={tab.label + badge}
                 onClick={() => { closeDeliverable(); setRightTab(tab.id); }}
               >
@@ -761,7 +764,10 @@ export const RightPanel: React.FC = () => {
           })}
         </div>
 
-        <div className="right-content" key={deliverable ? "file" : "tabs"}>
+        {selectedTab === "files" && <div className="right-content" hidden={!!deliverable}>
+          {activeSession ? <FileCatalogPanel key={activeSession.id} sessionId={activeSession.id} /> : "选择会话后查看产物"}
+        </div>}
+        <div className="right-content" key={deliverable ? "file" : "tabs"} hidden={rightTab === "files"}>
           {deliverable && <DeliverablePanel key={JSON.stringify(deliverable)} file={deliverable} close={closeDeliverable} />}
           {/* Tab 1: 代码与 Diff（完整对接 /snapshots 与撤销接口） */}
           {rightTab === "diff" && (

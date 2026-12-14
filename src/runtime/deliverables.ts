@@ -1,7 +1,8 @@
+import { Worker } from 'node:worker_threads';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { basename, extname, join } from 'node:path';
-import { fileInfo, hostPathProtection, isPortablePathSegment, workspacePath } from '../platform/paths.ts';
+import { basename, extname } from 'node:path';
+import { resolveSessionFile } from '../platform/paths.ts';
 import type { DeliverableInfo } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
@@ -9,39 +10,65 @@ import { imageInfo } from './attachments.ts';
 
 // 路径来自模型回复，只有会话和桌面宿主能决定可访问的目录。
 export function resolveDeliverable(store: Store, home: string, sessionId: string, input: string) {
-  const denied = () => new ApiError(40301, '只能访问当前工作空间或本会话导出目录中的文件');
-  if (!isPortablePathSegment(sessionId) || sessionId.length > 128 || !input || input.length > 4096) throw denied();
-  const path = input.replaceAll('\\', '/');
-  if (path.startsWith('//') || /[\x00-\x1f]/u.test(path) || path.split('/').includes('..') ||
-      (process.platform === 'win32' ? path.replace(/^[A-Za-z]:\//u, '') : path).includes(':')) throw denied();
-  const { rootPath } = store.workspace(store.session(sessionId).workspaceId);
-  const root = rootPath ?? workspacePath(home, join('exports', sessionId));
-  const target = workspacePath(root, path, false, rootPath ? home : undefined);
-  if (rootPath && hostPathProtection(target, home)) throw denied();
-  const stat = fileInfo(target);
-  if (!stat?.isFile()) throw new ApiError(40401, '文件不存在或已移动');
-  return { target, stat };
+  return resolveSessionFile(store.workspace(store.session(sessionId).workspaceId).rootPath, home, sessionId, input);
 }
 
 const textLimit = 64 * 1024;
 const imageLimit = 4 * 1024 * 1024;
 const textType = /^\.(txt|log|md|csv|tsv|jsonl?|xml|ya?ml|toml|ini|html?|css|[cm]?[jt]sx?|vue|py|java|go|rs|c|cpp|h|sql|sh|diff|patch|svg)$/iu;
 
-export async function inspectDeliverable({ target, stat }: ReturnType<typeof resolveDeliverable>): Promise<DeliverableInfo> {
+// 只向隔离线程传递已校验的文件内容。限制并发、堆大小和执行时间。
+const parsing = new Set<Worker>();
+function officePreview(buffer: Buffer, ext: string, sheet?: string) {
+  return new Promise<Partial<DeliverableInfo>>((resolve) => {
+    if (parsing.size >= 2) {
+      resolve({ notice: '其他文件正在解析，请稍后重试。' });
+      return;
+    }
+    const url = new URL(import.meta.url.endsWith('.ts') ? './office-preview-worker.ts' : './office-preview-worker.js', import.meta.url);
+    const worker = new Worker(url, {
+      workerData: { buffer, ext, sheet }, transferList: [buffer.buffer as ArrayBuffer],
+      resourceLimits: { maxOldGenerationSizeMb: 192 },
+    });
+    parsing.add(worker);
+    const timer = setTimeout(() => { void worker.terminate(); }, 12000);
+    const failed = () => resolve({ notice: '无法预览此文件，可能已损坏、加密或过于复杂。' });
+    worker.once('message', result => { resolve(result); void worker.terminate(); });
+    worker.once('error', failed);
+    worker.once('exit', () => {
+      clearTimeout(timer);
+      parsing.delete(worker);
+      failed();
+    });
+  });
+}
+
+export async function inspectDeliverable({ target, stat }: ReturnType<typeof resolveDeliverable>, sheet?: string): Promise<DeliverableInfo> {
   const info: DeliverableInfo = { name: basename(target), path: target, bytes: stat.size, modified: stat.mtimeMs };
-  const ext = extname(target);
+  const ext = extname(target).toLowerCase();
   const image = /^\.(png|jpe?g|webp|gif)$/iu.test(ext);
-  if (!stat.size || (image ? stat.size > imageLimit : !textType.test(ext))) return info;
+  const pdf = ext === '.pdf';
+  const office = ext === '.xlsx' || ext === '.docx' || ext === '.csv';
+  const maxSize = image ? imageLimit : (pdf ? 12 : ext === '.csv' ? 1 : 8) * 1024 * 1024;
+  if (!stat.size) return { ...info, notice: '这是一个空文件。' };
+  if (image || pdf || office) {
+    if (stat.size > maxSize) return { ...info, notice: '文件超过 ' + maxSize / 1048576 + ' MiB 的预览上限，可使用其他应用打开。' };
+  } else if (!textType.test(ext)) return info;
   const handle = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const current = await handle.stat();
     if (!current.isFile() || current.nlink !== 1 || current.dev !== stat.dev || current.ino !== stat.ino || current.size !== stat.size) {
       throw new ApiError(40901, '文件已变动，请重新打开');
     }
-    const buffer = Buffer.allocUnsafe(image ? stat.size : Math.min(stat.size, textLimit));
+    const buffer = Buffer.allocUnsafeSlow(image || office || pdf ? stat.size : Math.min(stat.size, textLimit));
     const { bytesRead } = await handle.read(buffer);
     if (bytesRead !== buffer.length) return info;
-    if (image) {
+    if (pdf) {
+      if (buffer.toString('latin1', 0, 5) === '%PDF-') info.pdf = new Uint8Array(buffer.buffer);
+      else info.notice = '无法识别 PDF 格式。';
+    } else if (office) {
+      return officePreview(buffer, ext, sheet).then(preview => ({ ...info, ...preview }));
+    } else if (image) {
       try {
         const meta = imageInfo(buffer);
         if (meta?.width && meta.height && meta.width * meta.height <= 8_000_000) {

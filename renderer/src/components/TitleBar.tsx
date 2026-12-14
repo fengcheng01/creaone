@@ -49,7 +49,7 @@ export const TitleBar: React.FC<{
     : tablePreviews.length || reviewChecklists.length ? "查看产物" : "工作面板";
 
   const handlePanelClick = () => {
-    if (rightCollapsed) {
+    if (rightCollapsed && (attention || rightTab !== "files")) {
       if (attention) setRightTab(attention);
       else if (deliveryCard.changedFiles.length) setRightTab("diff");
       else if (reviewChecklists.length || tablePreviews.length) {
