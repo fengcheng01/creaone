@@ -4218,7 +4218,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const res = await apiClient.exportExcelArtifact(activeSessionId, payload);
         if (activeSessionIdRef.current !== activeSessionId) return null;
-        pushToast(`已导出 Excel：${res.filePath}`);
         return res;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "导出 Excel 失败";
@@ -4239,7 +4238,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const res = await apiClient.exportWordArtifact(activeSessionId, payload);
         if (activeSessionIdRef.current !== activeSessionId) return null;
-        pushToast(`已导出 Word 报告：${res.filePath}`);
         return res;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "导出 Word 报告失败";
