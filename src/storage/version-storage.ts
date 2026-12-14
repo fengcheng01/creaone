@@ -262,7 +262,9 @@ function readReminderHistory(store: Store): VersionReminderHistoryEntry[] {
     FROM version_reminder_history ORDER BY created_at DESC,rowid DESC LIMIT 40`).map(row => ({
     id: String(row.id), createdAt: String(row.createdAt), signature: String(row.signature),
     kind: row.kind === 'quota' ? 'quota' : row.kind === 'eligible' ? 'eligible'
-      : row.kind === 'schedule-failed' ? 'schedule-failed' : null,
+      : row.kind === 'schedule-failed' ? 'schedule-failed'
+        : row.kind === 'retention-failed' ? 'retention-failed'
+          : row.kind === 'retention-blocked' ? 'retention-blocked' : null,
     message: String(row.message ?? ''),
     channel: row.channel === 'system' ? 'system' : 'in-app',
   }));

@@ -6,7 +6,8 @@ import type {
   DatabaseStats, Input, StorageBatchDeletion, StorageDeletion, StorageFileEntry, StorageOverview,
   StorageRetentionArea, StorageRetentionAreaState, StorageRetentionFile, StorageRetentionPolicy,
   StorageRetentionPolicyInput, StorageRetentionReason, StorageRetentionRule, StorageRetentionRun,
-  StorageRetentionRunResult, StorageRetentionState, StorageUsagePoint,
+  StorageRetentionRunResult, StorageRetentionState, StorageTimelineEntry, StorageUsagePoint,
+  VersionReminderHistoryEntry, VersionStorageReminder,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
@@ -370,6 +371,9 @@ const retentionPreviewLimit = 10;
 const retentionDeleteLimit = 5000;
 const retentionScanBudget = 200_000;
 const retentionHour = 60 * 60 * 1000;
+const retentionMinute = 60 * 1000;
+export const storageRetentionMaxRetries = 3;
+const retentionRetryDelays = [retentionMinute, 5 * retentionMinute, 15 * retentionMinute] as const;
 type StoredStorageRetentionPolicy = Omit<StorageRetentionPolicy, 'history'>;
 type RetentionCandidate = {
   file: StorageRetentionFile;
@@ -383,10 +387,21 @@ const defaultStoredRetentionPolicy = (): StoredStorageRetentionPolicy => ({
   exports: { enabled: false, maxAgeDays: 90, maxBytes: 2 * 1024 ** 3 },
   autoEnabled: false,
   intervalHours: 24,
+  totalMaxBytes: 0,
+  retryCount: 0,
+  retryScheduledFor: null,
+  nextRetryAt: null,
+  maxRetries: storageRetentionMaxRetries,
   nextRunAt: null,
   lastRunAt: null,
   lastResult: null,
 });
+
+export function storageRetentionRetryDelay(attempt: number): number {
+  return retentionRetryDelays[
+    Math.min(retentionRetryDelays.length, Math.max(1, Math.trunc(attempt))) - 1
+  ];
+}
 
 function clampInteger(value: unknown, fallback: number, min: number, max: number) {
   return typeof value === 'number' && Number.isFinite(value)
@@ -407,17 +422,30 @@ function readRetentionRun(value: unknown): StorageRetentionRun | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const input = value as Record<string, unknown>;
   if (typeof input.at !== 'string' || !Number.isFinite(Date.parse(input.at)) ||
-      !['manual', 'schedule'].includes(String(input.trigger ?? '')) ||
+      !['manual', 'schedule', 'retry'].includes(String(input.trigger ?? '')) ||
       !['cleaned', 'empty', 'blocked', 'failed'].includes(String(input.status ?? '')) ||
       typeof input.message !== 'string') return null;
+  const at = input.at;
+  const scheduledFor = typeof input.scheduledFor === 'string' && Number.isFinite(Date.parse(input.scheduledFor))
+    ? new Date(Date.parse(input.scheduledFor)).toISOString() : null;
+  const nextRetryAt = typeof input.nextRetryAt === 'string' && Number.isFinite(Date.parse(input.nextRetryAt))
+    ? new Date(Date.parse(input.nextRetryAt)).toISOString() : null;
   return {
-    at: input.at,
+    id: typeof input.id === 'string' && input.id ? input.id
+      : createHash('sha256').update(JSON.stringify([input.at, input.trigger, input.status])).digest('hex'),
+    at,
     trigger: input.trigger as StorageRetentionRun['trigger'],
     status: input.status as StorageRetentionRun['status'],
     removedEntries: Math.max(0, Number(input.removedEntries) || 0),
     removedFiles: Math.max(0, Number(input.removedFiles) || 0),
     removedBytes: Math.max(0, Number(input.removedBytes) || 0),
     message: input.message,
+    scheduledFor,
+    catchUp: input.catchUp === true,
+    missedCount: Math.max(0, Math.min(100, Math.trunc(Number(input.missedCount) || 0))),
+    retryAttempt: Math.max(0, Math.min(storageRetentionMaxRetries,
+      Math.trunc(Number(input.retryAttempt) || 0))),
+    nextRetryAt,
   };
 }
 
@@ -431,13 +459,23 @@ function readStoredRetentionPolicy(store: Store): StoredStorageRetentionPolicy {
     const exports = readRetentionRule(parsed.exports, defaults.exports);
     const autoEnabled = parsed.autoEnabled === true;
     const intervalHours = clampInteger(parsed.intervalHours, defaults.intervalHours, 1, 720);
+    const totalMaxBytes = clampInteger(parsed.totalMaxBytes, defaults.totalMaxBytes, 0, 1024 ** 4);
+    const retryCount = clampInteger(parsed.retryCount, 0, 0, storageRetentionMaxRetries);
+    const retryScheduledFor = typeof parsed.retryScheduledFor === 'string' &&
+      Number.isFinite(Date.parse(parsed.retryScheduledFor))
+      ? new Date(Date.parse(parsed.retryScheduledFor)).toISOString() : null;
+    const nextRetryAt = typeof parsed.nextRetryAt === 'string' && Number.isFinite(Date.parse(parsed.nextRetryAt))
+      ? new Date(Date.parse(parsed.nextRetryAt)).toISOString() : null;
     const nextRunAt = typeof parsed.nextRunAt === 'string' && Number.isFinite(Date.parse(parsed.nextRunAt))
       ? new Date(Date.parse(parsed.nextRunAt)).toISOString() : null;
     const lastRunAt = typeof parsed.lastRunAt === 'string' && Number.isFinite(Date.parse(parsed.lastRunAt))
       ? new Date(Date.parse(parsed.lastRunAt)).toISOString() : null;
     return {
-      attachments, exports, autoEnabled, intervalHours,
-      nextRunAt: autoEnabled && (attachments.enabled || exports.enabled) ? nextRunAt : null,
+      attachments, exports, autoEnabled, intervalHours, totalMaxBytes, retryCount,
+      retryScheduledFor: retryCount ? retryScheduledFor : null,
+      nextRetryAt: retryCount ? nextRetryAt : null,
+      maxRetries: storageRetentionMaxRetries,
+      nextRunAt: autoEnabled && (attachments.enabled || exports.enabled || totalMaxBytes > 0) ? nextRunAt : null,
       lastRunAt,
       lastResult: readRetentionRun(parsed.lastResult),
     };
@@ -447,8 +485,10 @@ function readStoredRetentionPolicy(store: Store): StoredStorageRetentionPolicy {
 }
 
 function readStorageRetentionHistory(store: Store): StorageRetentionRun[] {
-  return store.all<Record<string, unknown>>(`SELECT started_at AS at,trigger,status,
-    removed_entries AS removedEntries,removed_files AS removedFiles,removed_bytes AS removedBytes,message
+  return store.all<Record<string, unknown>>(`SELECT id,started_at AS at,trigger,status,
+    removed_entries AS removedEntries,removed_files AS removedFiles,removed_bytes AS removedBytes,message,
+    scheduled_for AS scheduledFor,catch_up AS catchUp,missed_count AS missedCount,
+    retry_attempt AS retryAttempt,next_retry_at AS nextRetryAt
     FROM storage_retention_history ORDER BY started_at DESC,rowid DESC LIMIT ?`, retentionHistoryLimit)
     .flatMap(row => {
       const run = readRetentionRun(row);
@@ -456,12 +496,26 @@ function readStorageRetentionHistory(store: Store): StorageRetentionRun[] {
     });
 }
 
+function readStorageTimeline(store: Store): StorageTimelineEntry[] {
+  const runs = readStorageRetentionHistory(store).map(run => ({
+    id: 'run:' + run.id, at: run.at, kind: 'run' as const, run, usage: null,
+  }));
+  const usage = readStorageTrend(store).map((point, index) => ({
+    id: 'usage:' + point.at + ':' + index, at: point.at, kind: 'usage' as const, run: null, usage: point,
+  }));
+  return [...runs, ...usage]
+    .sort((left, right) => Date.parse(right.at) - Date.parse(left.at) || right.id.localeCompare(left.id))
+    .slice(0, 60);
+}
+
 export function storageRetentionPolicy(store: Store): StorageRetentionPolicy {
   return { ...readStoredRetentionPolicy(store), history: readStorageRetentionHistory(store) };
 }
 
-function retentionPolicyActive(policy: Pick<StorageRetentionPolicyInput, 'attachments' | 'exports'>) {
-  return policy.attachments.enabled || policy.exports.enabled;
+function retentionPolicyActive(
+  policy: Pick<StorageRetentionPolicyInput, 'attachments' | 'exports' | 'totalMaxBytes'>,
+) {
+  return policy.attachments.enabled || policy.exports.enabled || policy.totalMaxBytes > 0;
 }
 
 function validateRetentionPolicyInput(input: StorageRetentionPolicyInput): StorageRetentionPolicyInput {
@@ -483,7 +537,11 @@ function validateRetentionPolicyInput(input: StorageRetentionPolicyInput): Stora
     exports: normalizeRule(input.exports, '个人空间导出'),
     autoEnabled: input.autoEnabled,
     intervalHours: input.intervalHours,
+    totalMaxBytes: input.totalMaxBytes === undefined ? 0
+      : Number.isInteger(input.totalMaxBytes) && input.totalMaxBytes >= 0 &&
+        input.totalMaxBytes <= 1024 ** 4 ? input.totalMaxBytes : -1,
   };
+  if (policy.totalMaxBytes < 0) throw new ApiError(40001, '受管文件总预算超出允许范围');
   if (policy.autoEnabled && !retentionPolicyActive(policy)) {
     throw new ApiError(40001, '开启自动清理前至少启用一个清理范围');
   }
@@ -498,13 +556,22 @@ function resolveRetentionPolicy(current: StoredStorageRetentionPolicy,
   const scheduleChanged = current.autoEnabled !== next.autoEnabled ||
     current.intervalHours !== next.intervalHours ||
     current.attachments.enabled !== next.attachments.enabled ||
-    current.exports.enabled !== next.exports.enabled;
+    current.attachments.maxAgeDays !== next.attachments.maxAgeDays ||
+    current.attachments.maxBytes !== next.attachments.maxBytes ||
+    current.exports.enabled !== next.exports.enabled ||
+    current.exports.maxAgeDays !== next.exports.maxAgeDays ||
+    current.exports.maxBytes !== next.exports.maxBytes ||
+    current.totalMaxBytes !== next.totalMaxBytes;
   const keepCurrent = current.autoEnabled && next.autoEnabled && !scheduleChanged && current.nextRunAt;
   return {
     ...next,
     nextRunAt: next.autoEnabled && active
       ? (keepCurrent ? current.nextRunAt : new Date(now + next.intervalHours * retentionHour).toISOString())
       : null,
+    retryCount: !scheduleChanged && next.autoEnabled ? current.retryCount : 0,
+    retryScheduledFor: !scheduleChanged && next.autoEnabled ? current.retryScheduledFor : null,
+    nextRetryAt: !scheduleChanged && next.autoEnabled ? current.nextRetryAt : null,
+    maxRetries: storageRetentionMaxRetries,
     lastRunAt: current.lastRunAt,
     lastResult: current.lastResult,
   };
@@ -536,6 +603,7 @@ function scanRetentionArea(store: Store, home: string, area: StorageRetentionAre
   rule: StorageRetentionRule, now: number, check?: () => void): {
     state: StorageRetentionAreaState;
     selections: RetentionCandidate[];
+    unprotected: RetentionCandidate[];
     truncated: boolean;
   } {
   check?.();
@@ -637,6 +705,18 @@ function scanRetentionArea(store: Store, home: string, area: StorageRetentionAre
       preview, previewLimited: selections.length > preview.length,
     },
     selections,
+    unprotected: unprotected.map(entry => ({
+      file: {
+        ...entry.file,
+        reclaimableBytes: entry.reclaimableBytes,
+        reasons: selectedKeys.has(entry.file.path)
+          ? selections.find(selection => selection.file.path === entry.file.path)?.file.reasons ?? []
+          : [],
+      },
+      reclaimableBytes: entry.reclaimableBytes,
+      modifiedMs: entry.modifiedMs,
+      reasons: new Set<StorageRetentionReason>(),
+    })),
     truncated,
   };
 }
@@ -645,11 +725,56 @@ function analyzeStorageRetention(store: Store, home: string, policy: StorageRete
   check?: () => void, now = Date.now()) {
   const attachments = scanRetentionArea(store, home, 'attachments', policy.attachments, now, check);
   const exports = scanRetentionArea(store, home, 'exports', policy.exports, now, check);
-  const selections = [...attachments.selections, ...exports.selections]
+  let selections = [...attachments.selections, ...exports.selections]
     .sort((a, b) => a.file.area.localeCompare(b.file.area) || a.file.path.localeCompare(b.file.path));
+  const totalBytes = attachments.state.bytes + exports.state.bytes;
+  const plannedBytes = selections.reduce((sum, entry) => sum + entry.reclaimableBytes, 0);
+  let truncated = attachments.truncated || exports.truncated || selections.length > retentionDeleteLimit;
+  if (policy.totalMaxBytes > 0 && totalBytes - plannedBytes > policy.totalMaxBytes) {
+    const selected = new Set(selections.map(entry => entry.file.area + '\u0000' + entry.file.path));
+    const scanned = new Map<StorageRetentionArea, ReturnType<typeof scanRetentionArea>>([
+      ['attachments', attachments],
+      ['exports', exports],
+    ]);
+    let projectedBytes = totalBytes - plannedBytes;
+    const candidates = [...attachments.unprotected, ...exports.unprotected]
+      .sort((left, right) => left.modifiedMs - right.modifiedMs ||
+        left.file.area.localeCompare(right.file.area) || left.file.path.localeCompare(right.file.path));
+    for (const candidate of candidates) {
+      if (projectedBytes <= policy.totalMaxBytes) break;
+      const key = candidate.file.area + '\u0000' + candidate.file.path;
+      if (selected.has(key)) continue;
+      if (selections.length >= retentionDeleteLimit) {
+        truncated = true;
+        break;
+      }
+      selected.add(key);
+      const area = scanned.get(candidate.file.area)!;
+      const file: StorageRetentionFile = {
+        ...candidate.file,
+        reclaimableBytes: candidate.reclaimableBytes,
+        reasons: ['budget'],
+      };
+      selections.push({
+        ...candidate,
+        file,
+        reasons: new Set<StorageRetentionReason>(['budget']),
+      });
+      const state = area.state;
+      state.eligibleFiles++;
+      state.eligibleBytes += candidate.reclaimableBytes;
+      state.remainingBytes -= candidate.reclaimableBytes;
+      if (state.preview.length < retentionPreviewLimit) state.preview.push(file);
+      if (state.preview.length >= retentionPreviewLimit) state.previewLimited = true;
+      projectedBytes -= candidate.reclaimableBytes;
+    }
+    selections.sort((a, b) => a.file.area.localeCompare(b.file.area) || a.file.path.localeCompare(b.file.path));
+    if (selections.length > retentionDeleteLimit) truncated = true;
+  }
   const plan = createHash('sha256').update(JSON.stringify({
     attachments: policy.attachments,
     exports: policy.exports,
+    totalMaxBytes: policy.totalMaxBytes,
     items: selections.map(entry => [
       entry.file.area, entry.file.path, entry.file.bytes, entry.file.modifiedAt,
     ]),
@@ -657,9 +782,13 @@ function analyzeStorageRetention(store: Store, home: string, policy: StorageRete
   const state: StorageRetentionState = {
     policy,
     areas: { attachments: attachments.state, exports: exports.state },
+    totalBytes,
+    totalMaxBytes: policy.totalMaxBytes,
+    totalOverLimitBytes: policy.totalMaxBytes ? Math.max(0, totalBytes - policy.totalMaxBytes) : 0,
     plan,
     incomplete: attachments.state.incomplete || exports.state.incomplete,
-    truncated: attachments.truncated || exports.truncated,
+    truncated,
+    timeline: readStorageTimeline(store),
   };
   return { state, selections };
 }
@@ -669,7 +798,30 @@ export function recordStorageRetentionRun(store: Store, trigger: StorageRetentio
     removedEntries?: number; removedFiles?: number; removedBytes?: number; message: string;
   }, now = Date.now()): StorageRetentionRun {
   const current = readStoredRetentionPolicy(store);
+  const active = current.autoEnabled && retentionPolicyActive(current);
+  const normalNextRunAt = active ? new Date(now + current.intervalHours * retentionHour).toISOString() : null;
+  const scheduledFor = trigger === 'manual' ? null
+    : current.retryScheduledFor ?? current.nextRunAt;
+  const due = scheduledFor && Number.isFinite(Date.parse(scheduledFor)) ? Date.parse(scheduledFor) : null;
+  const missedCount = trigger === 'schedule' && due !== null && due <= now
+    ? Math.min(100, Math.floor((now - due) / (current.intervalHours * retentionHour)) + 1) : 0;
+  const retryAttempt = trigger === 'retry'
+    ? current.retryCount
+    : trigger === 'schedule' && current.retryScheduledFor ? current.retryCount : 0;
+  const retryableFailure = status === 'failed' && (trigger === 'schedule' || trigger === 'retry');
+  let retryCount = 0;
+  let retryScheduledFor: string | null = null;
+  let nextRetryAt: string | null = null;
+  let nextRunAt = normalNextRunAt;
+  if (retryableFailure && retryAttempt < storageRetentionMaxRetries) {
+    const nextAttempt = retryAttempt + 1;
+    retryCount = nextAttempt;
+    retryScheduledFor = scheduledFor ?? new Date(now).toISOString();
+    nextRetryAt = new Date(now + storageRetentionRetryDelay(nextAttempt)).toISOString();
+    if (!normalNextRunAt || Date.parse(nextRetryAt) < Date.parse(normalNextRunAt)) nextRunAt = nextRetryAt;
+  }
   const run: StorageRetentionRun = {
+    id: randomUUID(),
     at: new Date(now).toISOString(),
     trigger,
     status,
@@ -677,18 +829,29 @@ export function recordStorageRetentionRun(store: Store, trigger: StorageRetentio
     removedFiles: Math.max(0, details.removedFiles ?? 0),
     removedBytes: Math.max(0, details.removedBytes ?? 0),
     message: details.message,
+    scheduledFor: scheduledFor && Number.isFinite(Date.parse(scheduledFor))
+      ? new Date(Date.parse(scheduledFor)).toISOString() : null,
+    catchUp: due !== null && trigger === 'schedule' && now - due > 60_000,
+    missedCount,
+    retryAttempt,
+    nextRetryAt,
   };
   writeStoredRetentionPolicy(store, {
     ...current,
-    nextRunAt: current.autoEnabled && retentionPolicyActive(current)
-      ? new Date(now + current.intervalHours * retentionHour).toISOString() : null,
+    retryCount,
+    retryScheduledFor,
+    nextRetryAt,
+    maxRetries: storageRetentionMaxRetries,
+    nextRunAt,
     lastRunAt: run.at,
     lastResult: run,
   });
   store.run(`INSERT INTO storage_retention_history(id,started_at,trigger,status,
-    removed_entries,removed_files,removed_bytes,message) VALUES(?,?,?,?,?,?,?,?)`,
-  randomUUID(), run.at, run.trigger, run.status, run.removedEntries, run.removedFiles,
-  run.removedBytes, run.message);
+    removed_entries,removed_files,removed_bytes,message,scheduled_for,catch_up,missed_count,
+    retry_attempt,next_retry_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  run.id, run.at, run.trigger, run.status, run.removedEntries, run.removedFiles,
+  run.removedBytes, run.message, run.scheduledFor, run.catchUp ? 1 : 0, run.missedCount,
+  run.retryAttempt, run.nextRetryAt);
   store.run(`DELETE FROM storage_retention_history WHERE id NOT IN (
     SELECT id FROM storage_retention_history ORDER BY started_at DESC,rowid DESC LIMIT ?)`, retentionHistoryLimit);
   return run;
@@ -707,7 +870,20 @@ export function saveStorageRetentionPolicy(store: Store, home: string, input: In
   const current = readStoredRetentionPolicy(store);
   const policy = resolveRetentionPolicy(current, input.policy, now);
   writeStoredRetentionPolicy(store, policy);
-  return analyzeStorageRetention(store, home, { ...policy, history: readStorageRetentionHistory(store) }, check, now).state;
+  const analyzed = analyzeStorageRetention(store, home,
+    { ...policy, history: readStorageRetentionHistory(store) }, check, now).state;
+  const eligible = analyzed.areas.attachments.eligibleFiles + analyzed.areas.exports.eligibleFiles;
+  if (policy.autoEnabled && analyzed.totalMaxBytes > 0 && analyzed.totalOverLimitBytes > 0 &&
+      eligible > 0 && !analyzed.incomplete && !analyzed.truncated) {
+    const budgetDue = new Date(now + 1_000).toISOString();
+    const currentNext = policy.nextRunAt ? Date.parse(policy.nextRunAt) : Number.POSITIVE_INFINITY;
+    if (Date.parse(budgetDue) < currentNext) {
+      const urgent = { ...policy, nextRunAt: budgetDue };
+      writeStoredRetentionPolicy(store, urgent);
+      return { ...analyzed, policy: { ...urgent, history: readStorageRetentionHistory(store) } };
+    }
+  }
+  return analyzed;
 }
 
 export function runStorageRetentionPolicy(store: Store, home: string, input: Input<'storageRetention'>,
@@ -715,15 +891,18 @@ export function runStorageRetentionPolicy(store: Store, home: string, input: Inp
   const trigger = input.trigger ?? 'manual';
   const stored = readStoredRetentionPolicy(store);
   const policy: StorageRetentionPolicy = { ...stored, history: readStorageRetentionHistory(store) };
-  if (trigger === 'schedule' && (!policy.autoEnabled || !retentionPolicyActive(policy))) {
+  if ((trigger === 'schedule' || trigger === 'retry') &&
+      (!policy.autoEnabled || !retentionPolicyActive(policy))) {
     throw staleStorage();
   }
+  if (trigger === 'retry' && (policy.retryCount < 1 || !policy.retryScheduledFor)) throw staleStorage();
   const analysis = analyzeStorageRetention(store, home, policy, check, now);
   if (trigger === 'manual' && input.plan !== analysis.state.plan) throw staleStorage();
   const finish = (run: StorageRetentionRun): StorageRetentionRunResult => ({
     state: {
       ...analysis.state,
       policy: storageRetentionPolicy(store),
+      timeline: readStorageTimeline(store),
     },
     overview: storageOverview(store, home, check),
     run,
@@ -754,7 +933,11 @@ export function runStorageRetentionPolicy(store: Store, home: string, input: Inp
       message: '已清理 ' + removed.removedEntries + ' 项未被历史引用的文件',
     }, now);
     const next = analyzeStorageRetention(store, home, storageRetentionPolicy(store), check, now).state;
-    return { state: next, overview: removed.overview, run };
+    return {
+      state: { ...next, timeline: readStorageTimeline(store) },
+      overview: removed.overview,
+      run,
+    };
   } catch (error) {
     recordStorageRetentionRun(store, trigger, 'failed', {
       message: error instanceof ApiError ? error.message : '文件保留策略执行失败',
@@ -768,4 +951,57 @@ export function manageStorageRetention(store: Store, home: string, input: Input<
   if (input.action === 'save') return saveStorageRetentionPolicy(store, home, input, check);
   if (input.action === 'run') return runStorageRetentionPolicy(store, home, input, check);
   return storageRetentionPreview(store, home, input, check);
+}
+
+export function storageRetentionReminder(
+  store: Store,
+  includeRecorded = false,
+): VersionStorageReminder {
+  const policy = readStoredRetentionPolicy(store);
+  const last = policy.lastResult;
+  if (!last || last.trigger === 'manual' || (last.status !== 'failed' && last.status !== 'blocked') ||
+      !policy.autoEnabled || !retentionPolicyActive(policy)) {
+    return { needed: false, kind: null, message: '', signature: '' };
+  }
+  const pendingRetry = policy.retryCount > 0 && !!policy.nextRetryAt;
+  const kind: VersionStorageReminder['kind'] = last.status === 'blocked'
+    ? 'retention-blocked' : 'retention-failed';
+  const message = pendingRetry
+    ? `文件保留策略${last.status === 'blocked' ? '已暂停' : '执行失败'}：${last.message}；` +
+      `已安排第 ${policy.retryCount}/${policy.maxRetries} 次自动重试`
+    : `文件保留策略${last.status === 'blocked' ? '已暂停' : '执行失败'}：${last.message}；` +
+      '自动重试已结束，请在存储设置中立即重试';
+  const signature = createHash('sha256').update(JSON.stringify([
+    kind, last.id, last.at, last.trigger, last.message, last.retryAttempt,
+    policy.retryCount, policy.retryScheduledFor, policy.nextRetryAt, policy.nextRunAt,
+  ])).digest('hex');
+  if (!includeRecorded && store.get('SELECT 1 AS found FROM version_reminder_history WHERE signature=? LIMIT 1',
+    signature)) {
+    return { needed: false, kind: null, message: '', signature };
+  }
+  return { needed: true, kind, message, signature };
+}
+
+export function recordStorageRetentionReminder(
+  store: Store,
+  input: Input<'versionReminderRecord'>,
+): VersionReminderHistoryEntry {
+  const current = storageRetentionReminder(store, true);
+  if (!current.needed || !current.kind || current.signature !== input.signature) throw staleStorage();
+  const existing = store.get<{
+    id: string; createdAt: string; kind: VersionReminderHistoryEntry['kind'];
+    message: string; channel: VersionReminderHistoryEntry['channel']; signature: string;
+  }>(`SELECT id,created_at AS createdAt,kind,message,channel,signature
+    FROM version_reminder_history WHERE signature=? LIMIT 1`, current.signature);
+  if (existing) return existing;
+  const id = randomUUID();
+  const createdAt = new Date().toISOString();
+  store.run(`INSERT INTO version_reminder_history(id,signature,kind,message,channel,created_at)
+    VALUES(?,?,?,?,?,?)`, id, current.signature, current.kind, current.message, input.channel, createdAt);
+  store.run(`DELETE FROM version_reminder_history WHERE id NOT IN (
+    SELECT id FROM version_reminder_history ORDER BY created_at DESC,rowid DESC LIMIT 40)`);
+  return {
+    id, createdAt, kind: current.kind, message: current.message, channel: input.channel,
+    signature: current.signature,
+  };
 }

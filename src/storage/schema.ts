@@ -228,7 +228,8 @@ const schema = /* sql */ `
   CREATE TABLE IF NOT EXISTS storage_retention_history (
     id TEXT PRIMARY KEY, started_at TEXT NOT NULL, trigger TEXT NOT NULL, status TEXT NOT NULL,
     removed_entries INTEGER NOT NULL, removed_files INTEGER NOT NULL, removed_bytes INTEGER NOT NULL,
-    message TEXT NOT NULL
+    message TEXT NOT NULL, scheduled_for TEXT, catch_up INTEGER NOT NULL DEFAULT 0,
+    missed_count INTEGER NOT NULL DEFAULT 0, retry_attempt INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT
   );
   CREATE INDEX IF NOT EXISTS storage_retention_history_time ON storage_retention_history(started_at DESC);
   CREATE TABLE IF NOT EXISTS version_excel_diff (
@@ -386,6 +387,11 @@ export function migrate(db: DatabaseSync): void {
     });
     addMissingColumns(db, 'version_schedule_history', {
       retry_attempt: 'INTEGER NOT NULL DEFAULT 0', next_retry_at: 'TEXT',
+    });
+    addMissingColumns(db, 'storage_retention_history', {
+      scheduled_for: 'TEXT', catch_up: 'INTEGER NOT NULL DEFAULT 0',
+      missed_count: 'INTEGER NOT NULL DEFAULT 0', retry_attempt: 'INTEGER NOT NULL DEFAULT 0',
+      next_retry_at: 'TEXT',
     });
     db.prepare(`INSERT OR IGNORE INTO version_schedule(id,enabled,mode,interval_hours,daily_time,time_zone,quota_only,notify)
       VALUES(1,0,'interval',24,'03:00','',0,1)`).run();

@@ -99,11 +99,19 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
     case 'storageRetention': return manageStorageRetention(store, workerData, job.input, check);
     case 'storageReminder': {
       const { versionStorageReminder } = await import('./version-storage.ts');
-      return versionStorageReminder(store, workerData, check);
+      const { storageRetentionReminder } = await import('./maintenance.ts');
+      const retention = storageRetentionReminder(store);
+      return retention.needed
+        ? { ...retention, notify: true }
+        : versionStorageReminder(store, workerData, check);
     }
     case 'storageReminderRecord': {
       const { recordVersionReminder } = await import('./version-storage.ts');
-      return recordVersionReminder(store, workerData, job, check);
+      const { recordStorageRetentionReminder, storageRetentionReminder } = await import('./maintenance.ts');
+      const retention = storageRetentionReminder(store, true);
+      return retention.needed && retention.signature === job.signature
+        ? recordStorageRetentionReminder(store, job)
+        : recordVersionReminder(store, workerData, job, check);
     }
   }
 }

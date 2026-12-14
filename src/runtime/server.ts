@@ -442,7 +442,9 @@ export async function startRuntime({
     retentionTimer = undefined;
     if (shutdown.signal.aborted) return;
     const policy = storageRetentionPolicy(store);
-    if (!policy.autoEnabled || !(policy.attachments.enabled || policy.exports.enabled) || !policy.nextRunAt) return;
+    if (!policy.autoEnabled ||
+        !(policy.attachments.enabled || policy.exports.enabled || policy.totalMaxBytes > 0) ||
+        !policy.nextRunAt) return;
     const due = Date.parse(policy.nextRunAt);
     if (!Number.isFinite(due)) {
       recordStorageRetentionRun(store, 'schedule', 'failed', { message: '自动清理计划时间无效' });
@@ -453,23 +455,27 @@ export async function startRuntime({
       retentionTimer = undefined;
       const current = storageRetentionPolicy(store);
       if (shutdown.signal.aborted || !current.autoEnabled ||
-          !(current.attachments.enabled || current.exports.enabled)) return scheduleStorageRetention();
+          !(current.attachments.enabled || current.exports.enabled || current.totalMaxBytes > 0)) {
+        return scheduleStorageRetention();
+      }
       if (!current.nextRunAt || Date.now() < Date.parse(current.nextRunAt)) return scheduleStorageRetention();
       if (storageCleanupBusy()) return scheduleStorageRetention(60_000);
       storageCleanupPending = true;
       const startedAfter = Date.now();
+      const trigger: 'schedule' | 'retry' =
+        current.retryCount > 0 && current.retryScheduledFor ? 'retry' : 'schedule';
       try {
         await jobs.run({
           type: 'storageRetention',
-          input: { action: 'run', trigger: 'schedule' },
+          input: { action: 'run', trigger },
         }, shutdown.signal);
       } catch {
         if (!shutdown.signal.aborted) {
           const currentPolicy = storageRetentionPolicy(store);
-          const recorded = currentPolicy.lastResult?.trigger === 'schedule' &&
+          const recorded = currentPolicy.lastResult?.trigger === trigger &&
             currentPolicy.lastRunAt && Date.parse(currentPolicy.lastRunAt) >= startedAfter;
           if (!recorded) {
-            recordStorageRetentionRun(store, 'schedule', 'failed', { message: '文件保留策略执行未完成' });
+            recordStorageRetentionRun(store, trigger, 'failed', { message: '文件保留策略执行未完成' });
           }
         }
       } finally {

@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
-import { ChevronRight, Clock3, FolderOpen, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
+import {
+  AlertTriangle, ChevronRight, Clock3, FolderOpen, RefreshCw, RotateCcw, ShieldCheck, Trash2, X,
+} from "lucide-react";
 import { apiClient } from "../../api/client";
 import { useWorkbench } from "../../stores/workbench";
 import type {
   StorageFileEntry, StorageOverview, StorageRetentionArea, StorageRetentionPolicy,
-  StorageRetentionPolicyInput, StorageRetentionState,
+  StorageRetentionPolicyInput, StorageRetentionReason, StorageRetentionState,
 } from "../../../../src/shared/contract";
 
 function size(bytes: number) {
@@ -32,6 +34,7 @@ function retentionDraft(policy: StorageRetentionPolicy): StorageRetentionPolicyI
     exports: { ...policy.exports },
     autoEnabled: policy.autoEnabled,
     intervalHours: policy.intervalHours,
+    totalMaxBytes: policy.totalMaxBytes,
   };
 }
 
@@ -39,6 +42,7 @@ function sameRetentionPolicy(left?: StorageRetentionPolicyInput, right?: Storage
   return !!left && !!right &&
     left.autoEnabled === right.autoEnabled &&
     left.intervalHours === right.intervalHours &&
+    left.totalMaxBytes === right.totalMaxBytes &&
     left.attachments.enabled === right.attachments.enabled &&
     left.attachments.maxAgeDays === right.attachments.maxAgeDays &&
     left.attachments.maxBytes === right.attachments.maxBytes &&
@@ -61,8 +65,8 @@ function retentionInteger(value: string, max: number) {
   return Number.isFinite(numeric) && numeric > 0 ? Math.min(max, Math.trunc(numeric)) : 0;
 }
 
-function retentionReason(reason: "age" | "size") {
-  return reason === "age" ? "超过保留天数" : "超出目录上限";
+function retentionReason(reason: StorageRetentionReason) {
+  return reason === "age" ? "超过保留天数" : reason === "size" ? "超出目录上限" : "超出文件总预算";
 }
 
 function retentionRunStatus(status: "cleaned" | "empty" | "blocked" | "failed") {
@@ -84,6 +88,7 @@ export function DatabaseStorage() {
   const [savedDraft, setSavedDraft] = useState<StorageRetentionPolicyInput>();
   const [retentionBusy, setRetentionBusy] = useState(false);
   const [retentionConfirm, setRetentionConfirm] = useState(false);
+  const [clock, setClock] = useState(Date.now());
 
   const refresh = async (signal?: AbortSignal, quiet = false) => {
     if (!quiet) setLoading(true);
@@ -119,6 +124,13 @@ export function DatabaseStorage() {
     void refresh(controller.signal, true);
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    if (!retention?.policy.nextRetryAt) return;
+    setClock(Date.now());
+    const timer = window.setInterval(() => setClock(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [retention?.policy.nextRetryAt]);
 
   const compact = async () => {
     if (busy || deleting || retentionBusy) return;
@@ -298,6 +310,18 @@ export function DatabaseStorage() {
   const retentionBlocked = !!retention && (retention.incomplete || retention.truncated);
   const canRunRetention = !!retention && !retentionDirty && !retentionBlocked &&
     retentionEligibleFiles > 0 && !retentionBusy && !busy && !deleting;
+  const retentionFailure = retention?.policy.lastResult &&
+    (retention.policy.lastResult.status === "failed" || retention.policy.lastResult.status === "blocked")
+    ? retention.policy.lastResult : null;
+  const retentionRetryPaused = retention?.policy.autoEnabled === false;
+  const retentionRetryAt = retention?.policy.nextRetryAt
+    ? Date.parse(retention.policy.nextRetryAt) : Number.NaN;
+  const retentionRetrySeconds = Number.isFinite(retentionRetryAt)
+    ? Math.max(0, Math.ceil((retentionRetryAt - clock) / 1000)) : 0;
+  const retentionRetryCountdown = !Number.isFinite(retentionRetryAt) ? ""
+    : retentionRetrySeconds <= 0 ? "即将执行"
+      : retentionRetrySeconds < 60 ? retentionRetrySeconds + " 秒后"
+        : Math.floor(retentionRetrySeconds / 60) + " 分 " + retentionRetrySeconds % 60 + " 秒后";
   const storageActionBusy = busy || deleting || retentionBusy;
 
   const rows = stats ? [
@@ -466,6 +490,33 @@ export function DatabaseStorage() {
             </div>}
           </div>
           {draft && retention && <>
+            {retentionFailure && <div className={"storage-retention-alert " + retentionFailure.status}
+              role="alert">
+              <AlertTriangle size={16} />
+              <div>
+                <strong>
+                  {retentionFailure.status === "blocked" ? "自动清理已安全暂停" : "自动清理执行失败"}
+                </strong>
+                <span>{retentionFailure.message}</span>
+                <small>
+                  {retention.policy.retryCount > 0
+                    ? "第 " + retention.policy.retryCount + "/" + retention.policy.maxRetries +
+                      " 次自动重试" + (retentionRetryCountdown ? " · " + retentionRetryCountdown : "")
+                    : retentionRetryPaused
+                      ? "自动清理已关闭，恢复后会按当前规则重新计划"
+                      : retentionFailure.status === "blocked"
+                        ? "为避免误删，本次不会自动重试，请检查目录后手动重试"
+                        : "自动重试已结束，请检查原因后手动重试"}
+                </small>
+              </div>
+              <button type="button" disabled={!canRunRetention}
+                title={retentionBlocked ? "请先处理目录扫描问题并刷新"
+                  : retentionDirty ? "请先保存当前策略"
+                    : !retentionEligibleFiles ? "当前没有可清理文件" : "立即重新执行"}
+                onClick={() => setRetentionConfirm(true)}>
+                <RotateCcw size={12} />立即重试
+              </button>
+            </div>}
             <div className="storage-retention-rules">
               {(["attachments", "exports"] as const).map(area => {
                 const rule = draft[area];
@@ -528,7 +579,22 @@ export function DatabaseStorage() {
                   </option>)}
                 </select>
               </label>
-              <small>任务执行、文件写入、数据库整理或其他清理进行时会自动延后。保留天数或目录上限为 0 时忽略对应条件。</small>
+              <label className="storage-retention-budget">
+                <span>受管文件总预算</span>
+                <span className="storage-retention-input">
+                  <input type="number" min={0} max={1048576} step="any"
+                    aria-label="会话附件与导出文件总预算 MiB"
+                    disabled={storageActionBusy}
+                    value={retentionMiB(draft.totalMaxBytes)}
+                    onChange={event => {
+                      setDraft(current => current
+                        ? { ...current, totalMaxBytes: retentionBytes(event.target.value) } : current);
+                      setRetentionConfirm(false);
+                    }} />
+                  <b>MiB</b>
+                </span>
+              </label>
+              <small>总预算统计所有会话的附件与个人空间导出，并按最旧文件优先追加清理。保留天数、目录上限或总预算为 0 时忽略对应条件。</small>
             </div>
             <div className="storage-retention-actions">
               <button type="button" disabled={retentionBusy || busy || deleting}
@@ -583,6 +649,13 @@ export function DatabaseStorage() {
                   <small>{retentionAreas.some(area => area.overLimitBytes > 0)
                     ? "受保护文件仍可能使目录超过上限" : "按当前规则估算"}</small>
                 </div>
+                <div className={retention.totalOverLimitBytes > 0 ? "" : "accent"}>
+                  <span>受管文件总预算</span>
+                  <strong>{retention.totalMaxBytes ? size(retention.totalMaxBytes) : "不限"}</strong>
+                  <small>{retention.totalOverLimitBytes > 0
+                    ? "当前超出 " + size(retention.totalOverLimitBytes) + "，跨目录追加清理"
+                    : retention.totalMaxBytes ? "当前总量未超出预算" : "设置后可跨会话控制文件总量"}</small>
+                </div>
               </div>
               <div className="storage-retention-area-states">
                 {retentionAreas.map(area => <div key={area.area} className="storage-retention-area-state">
@@ -627,15 +700,31 @@ export function DatabaseStorage() {
                 <span>没有符合当前规则且未被历史记录引用的文件。</span>
               </div>}
             </div>
-            {!!retention.policy.history.length && <details className="storage-retention-history">
-              <summary>最近执行记录 <small>{retention.policy.history.length} 条</small></summary>
-              <ul>{retention.policy.history.slice(0, 12).map((run, index) => <li key={run.at + "-" + index}>
-                <span className={"storage-retention-status " + run.status}>{retentionRunStatus(run.status)}</span>
-                <span className="storage-retention-history-copy">
-                  <strong>{run.trigger === "schedule" ? "自动执行" : "手动执行"} · {run.message}</strong>
-                  <small>{pointTime.format(new Date(run.at))}
-                    {run.removedEntries > 0 ? " · 清理 " + run.removedEntries + " 项，释放 " + size(run.removedBytes) : ""}</small>
-                </span>
+            {!!retention.timeline.length && <details className="storage-retention-history">
+              <summary>空间时间线 <small>{retention.timeline.length} 条</small></summary>
+              <ul>{retention.timeline.slice(0, 16).map(entry => <li key={entry.id}>
+                {entry.run ? <>
+                  <span className={"storage-retention-status " + entry.run.status}>
+                    {retentionRunStatus(entry.run.status)}
+                  </span>
+                  <span className="storage-retention-history-copy">
+                    <strong>{entry.run.trigger === "schedule"
+                      ? "自动执行" : entry.run.trigger === "retry" ? "自动重试" : "手动执行"}
+                      {" · "}{entry.run.message}</strong>
+                    <small>{pointTime.format(new Date(entry.run.at))}
+                      {entry.run.removedEntries > 0
+                        ? " · 清理 " + entry.run.removedEntries + " 项，释放 " + size(entry.run.removedBytes) : ""}
+                      {entry.run.nextRetryAt
+                        ? " · 下次重试 " + pointTime.format(new Date(entry.run.nextRetryAt)) : ""}</small>
+                  </span>
+                </> : entry.usage ? <>
+                  <span className="storage-retention-status sample">空间采样</span>
+                  <span className="storage-retention-history-copy">
+                    <strong>本地存储占用 {size(entry.usage.totalBytes)}</strong>
+                    <small>{pointTime.format(new Date(entry.usage.at))} · 附件 {size(entry.usage.attachmentBytes)}
+                      {" · "}导出 {size(entry.usage.exportBytes)}</small>
+                  </span>
+                </> : null}
               </li>)}</ul>
             </details>}
           </>}

@@ -10,8 +10,9 @@ import { artifactPage, cacheBudget } from '../src/storage/artifact-blocks.ts';
 import { DatabaseJobs } from '../src/storage/database-jobs.ts';
 import { Store } from '../src/storage/db.ts';
 import {
-  databaseStats, deleteStorageEntries, deleteStorageEntry, manageStorageRetention, storageOverview,
-  storageRetentionPolicy,
+  databaseStats, deleteStorageEntries, deleteStorageEntry, manageStorageRetention,
+  recordStorageRetentionReminder, recordStorageRetentionRun, storageOverview, storageRetentionPolicy,
+  storageRetentionReminder, storageRetentionRetryDelay, storageRetentionPreview,
 } from '../src/storage/maintenance.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { versionStorage } from '../src/storage/version-storage.ts';
@@ -591,6 +592,108 @@ test('文件保留策略超过候选上限时整批阻止而不部分删除', t 
   assert.equal(readdirSync(exportFolder).length, 5001);
 });
 
+test('文件保留策略失败按 1、5、15 分钟退避重试并避免重复提醒', t => {
+  const { home, store } = fixture(t);
+  manageStorageRetention(store, home, {
+    action: 'save',
+    policy: {
+      attachments: { enabled: true, maxAgeDays: 30, maxBytes: 0 },
+      exports: { enabled: false, maxAgeDays: 0, maxBytes: 0 },
+      autoEnabled: true,
+      intervalHours: 24,
+      totalMaxBytes: 0,
+    },
+  });
+  assert.deepEqual([1, 2, 3].map(storageRetentionRetryDelay), [60_000, 300_000, 900_000]);
+  const start = Date.now();
+  let run = recordStorageRetentionRun(store, 'schedule', 'failed', { message: '目录暂时无法访问' }, start);
+  assert.equal(run.retryAttempt, 0);
+  assert.equal(run.nextRetryAt, new Date(start + 60_000).toISOString());
+  assert.equal(storageRetentionPolicy(store).retryCount, 1);
+
+  run = recordStorageRetentionRun(store, 'retry', 'failed', { message: '目录暂时无法访问' },
+    start + 60_000);
+  assert.equal(run.retryAttempt, 1);
+  assert.equal(run.nextRetryAt, new Date(start + 60_000 + 5 * 60_000).toISOString());
+  assert.equal(storageRetentionPolicy(store).retryCount, 2);
+
+  run = recordStorageRetentionRun(store, 'retry', 'failed', { message: '目录暂时无法访问' },
+    start + 6 * 60_000);
+  assert.equal(run.retryAttempt, 2);
+  assert.equal(run.nextRetryAt, new Date(start + 6 * 60_000 + 15 * 60_000).toISOString());
+  assert.equal(storageRetentionPolicy(store).retryCount, 3);
+
+  const reminder = storageRetentionReminder(store);
+  assert.equal(reminder.needed, true);
+  assert.equal(reminder.kind, 'retention-failed');
+  assert.match(reminder.message, /第 3\/3 次自动重试/u);
+  recordStorageRetentionReminder(store, { signature: reminder.signature, channel: 'in-app' });
+  assert.equal(storageRetentionReminder(store).needed, false);
+
+  run = recordStorageRetentionRun(store, 'retry', 'failed', { message: '目录仍然无法访问' },
+    start + 21 * 60_000);
+  assert.equal(run.retryAttempt, 3);
+  assert.equal(run.nextRetryAt, null);
+  assert.equal(storageRetentionPolicy(store).retryCount, 0);
+
+  recordStorageRetentionRun(store, 'retry', 'cleaned', {
+    removedEntries: 1, removedFiles: 1, removedBytes: 10, message: '已恢复并完成清理',
+  }, start + 22 * 60_000);
+  const recovered = storageRetentionPolicy(store);
+  assert.equal(recovered.retryCount, 0);
+  assert.equal(recovered.nextRetryAt, null);
+  assert.equal(recovered.lastResult.status, 'cleaned');
+});
+
+test('跨会话文件总预算按最旧优先叠加清理并写入统一空间时间线', t => {
+  const { home, store, id } = fixture(t);
+  const second = store.createSession({ workspaceId: 'personal', title: '第二会话' }).id;
+  const firstFolder = join(home, 'attachments', id);
+  const secondFolder = join(home, 'attachments', second);
+  const exportFolder = join(home, 'exports', second);
+  mkdirSync(firstFolder, { recursive: true });
+  mkdirSync(secondFolder, { recursive: true });
+  mkdirSync(exportFolder, { recursive: true });
+  const first = join(firstFolder, 'a'.repeat(24));
+  const secondFile = join(secondFolder, 'b'.repeat(24));
+  const exported = join(exportFolder, '最早导出.txt');
+  writeFileSync(first, Buffer.alloc(20, 1));
+  writeFileSync(secondFile, Buffer.alloc(20, 2));
+  writeFileSync(exported, Buffer.alloc(20, 3));
+  ageFile(first, 10);
+  ageFile(secondFile, 20);
+  ageFile(exported, 30);
+  const overview = storageOverview(store, home);
+  const total = overview.attachments.bytes + overview.exports.bytes;
+  const saved = manageStorageRetention(store, home, {
+    action: 'save',
+    policy: {
+      attachments: { enabled: false, maxAgeDays: 0, maxBytes: 0 },
+      exports: { enabled: false, maxAgeDays: 0, maxBytes: 0 },
+      autoEnabled: true,
+      intervalHours: 24,
+      totalMaxBytes: total - 21,
+    },
+  });
+  assert.ok(saved.totalOverLimitBytes > 0);
+  assert.ok(Date.parse(saved.policy.nextRunAt) <= Date.now() + 2_000);
+  assert.equal(saved.areas.exports.preview[0].name, '最早导出.txt');
+  assert.deepEqual(saved.areas.exports.preview[0].reasons, ['budget']);
+  const selected = [...saved.areas.attachments.preview, ...saved.areas.exports.preview];
+  assert.ok(selected.some(file => file.sessionId !== id));
+  const result = manageStorageRetention(store, home, {
+    action: 'run', trigger: 'manual', plan: saved.plan,
+  });
+  assert.equal(result.run.status, 'cleaned');
+  assert.equal(existsSync(exported), false);
+  assert.ok(result.state.totalBytes <= result.state.totalMaxBytes);
+  assert.ok(result.state.timeline.some(entry => entry.kind === 'usage'));
+  assert.ok(result.state.timeline.some(entry => entry.kind === 'run' && entry.run?.id === result.run.id));
+  const reopened = storageRetentionPreview(store, home, { action: 'preview' });
+  assert.ok(reopened.timeline.some(entry => entry.kind === 'usage'));
+  assert.ok(reopened.timeline.some(entry => entry.kind === 'run' && entry.run?.id === result.run.id));
+});
+
 test('存储管理识别附件名称与引用、同步删除元数据并记录空间趋势采样', t => {
   const { home, store, id } = fixture(t);
   const attachmentId = 'a'.repeat(24);
@@ -962,5 +1065,56 @@ test('运行时重启后在空闲时按计划自动清理并记录系统执行�
     assert.ok(Date.parse(policy.nextRunAt) > Date.now());
   } finally {
     verified.close();
+  }
+});
+
+test('运行时重启后执行到期的自动重试并在成功后恢复正常周期', async t => {
+  const { home, id, store } = fixture(t);
+  const exportFolder = join(home, 'exports', id);
+  mkdirSync(exportFolder, { recursive: true });
+  const target = join(exportFolder, '重试后清理.txt');
+  writeFileSync(target, Buffer.alloc(18, 4));
+  ageFile(target, 45);
+  manageStorageRetention(store, home, {
+    action: 'save',
+    policy: {
+      attachments: { enabled: false, maxAgeDays: 0, maxBytes: 0 },
+      exports: { enabled: true, maxAgeDays: 30, maxBytes: 0 },
+      autoEnabled: true,
+      intervalHours: 24,
+      totalMaxBytes: 0,
+    },
+  });
+  const failedAt = Date.now() - 1_000;
+  recordStorageRetentionRun(store, 'schedule', 'failed', { message: '文件暂时被占用' }, failedAt);
+  const row = store.get("SELECT value_json AS value FROM app_settings WHERE key='storage_retention'");
+  const stored = JSON.parse(row.value);
+  stored.nextRunAt = new Date(Date.now() - 5_000).toISOString();
+  store.run("UPDATE app_settings SET value_json=? WHERE key='storage_retention'", JSON.stringify(stored));
+  store.close();
+
+  const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  const headers = { Authorization: 'Bearer ' + runtime.config.token };
+  try {
+    let result;
+    for (let attempt = 0; attempt < 240; attempt++) {
+      const response = await fetch(runtime.config.baseUrl + '/app/storage/retention', { headers });
+      if (response.status === 200) {
+        const body = await response.json();
+        if (body.data.policy.lastResult?.trigger === 'retry' &&
+            body.data.policy.lastResult.status === 'cleaned') {
+          result = body.data;
+          break;
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(result, '自动重试未在预期时间内完成');
+    assert.equal(result.policy.retryCount, 0);
+    assert.equal(result.policy.nextRetryAt, null);
+    assert.equal(existsSync(target), false);
+    assert.ok(Date.parse(result.policy.nextRunAt) > Date.now());
+  } finally {
+    await runtime.close();
   }
 });
