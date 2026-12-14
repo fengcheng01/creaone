@@ -5,7 +5,7 @@ import { textPage } from './artifact-text-page.ts';
 import { indexLogs } from './log-search.ts';
 import { DatabaseConnection } from './database-connection.ts';
 import type { Store } from './db.ts';
-import { databaseStats, compactDatabase } from './maintenance.ts';
+import { databaseStats, compactDatabase, storageOverview } from './maintenance.ts';
 import type { DatabaseJob } from './database-jobs.ts';
 
 const port = parentPort!;
@@ -66,7 +66,9 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
         return compareVersion(store, workerData, job.sessionId, job.path, job.version, job.base, check, job);
       }
       if (job.type === 'diffCsv') {
-        return exportVersionDiffCsv(store, workerData, job.sessionId, job.path, job.version, job.base, job, check, job.sheet);
+        return exportVersionDiffCsv(store, workerData, job.sessionId, job.path, job.version, job.base, job, check, {
+          sheet: job.sheet, query: job.query, fields: job.fields,
+        });
       }
       return readVersion(store, workerData, job.sessionId, job.path, job.version);
     }
@@ -82,6 +84,11 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
     }
     case 'stats': return databaseStats(store);
     case 'compact': return compactDatabase(store);
+    case 'storageOverview': return storageOverview(store, workerData, check);
+    case 'storageReminder': {
+      const { versionStorageReminder } = await import('./version-storage.ts');
+      return versionStorageReminder(store, workerData, check);
+    }
   }
 }
 

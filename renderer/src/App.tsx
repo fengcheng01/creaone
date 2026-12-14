@@ -7,6 +7,7 @@ import React, { lazy, Suspense, useEffect, useState } from "react";
 import { WorkbenchProvider, useWorkbench } from "./stores/workbench";
 import { TitleBar } from "./components/TitleBar";
 import { TaskCenter } from "./components/TaskCenter";
+import { StorageReminderWatcher } from "./components/VersionTools";
 import { Sidebar } from "./components/Sidebar";
 import { DeliverableProvider } from "./components/Deliverable";
 import { ChatStage } from "./components/ChatStage";
@@ -67,6 +68,7 @@ const WorkbenchShell: React.FC = () => {
   return (
     <div className="app-shell">
       <TitleBar leftCollapsed={leftCollapsed} onToggleLeft={() => leftCollapsed ? showSidebar() : setHidden(true)} />
+      <StorageReminderWatcher />
       {mainView === "studio" ? (
         <Suspense fallback={<div className="empty-stage">正在加载编排画布…</div>}><OrchestratorStudio /></Suspense>
       ) : (

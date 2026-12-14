@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,11 +8,13 @@ import { startRuntime } from '../src/runtime/server.ts';
 import { artifactPage, cacheBudget } from '../src/storage/artifact-blocks.ts';
 import { DatabaseJobs } from '../src/storage/database-jobs.ts';
 import { Store } from '../src/storage/db.ts';
-import { databaseStats } from '../src/storage/maintenance.ts';
+import { databaseStats, storageOverview } from '../src/storage/maintenance.ts';
+import { Snapshots } from '../src/storage/snapshots.ts';
+import { versionStorage } from '../src/storage/version-storage.ts';
 
 const output = '大日志🌱'.repeat(16000) + 'Last-Tag 尾部';
 function fixture(t) {
-  const home = mkdtempSync(join(tmpdir(), 'creaone-maintenance-'));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-maintenance-')));
   const store = new Store(home);
   const id = store.createSession({ workspaceId: 'personal', title: '计划复测' }).id;
   t.after(() => {
@@ -87,6 +89,12 @@ test('运行时整理回收空闲页和旧索引，保留原文、全文搜索�
     assert.equal((await request(page + '-1')).status, 400);
     const { pages } = await data(page + '0');
     const stats = await data('/app/storage');
+    const overview = await data('/app/storage/overview');
+    assert.equal(overview.database.diskBytes, stats.diskBytes);
+    assert.ok(overview.totalBytes >= overview.database.diskBytes);
+    assert.equal((await fetch(baseUrl + '/app/storage/overview')).status, 401);
+    const reminder = await data('/app/storage/reminder');
+    assert.equal(reminder.needed, false);
     assert.ok(stats.freeBytes > 0 && stats.cacheBytes > 0);
     // 在工作线程真正开始整理前暂停，确定性地检查同一时刻的读写权限。
     const started = Promise.withResolvers();
@@ -120,4 +128,70 @@ test('运行时整理回收空闲页和旧索引，保留原文、全文搜索�
     assert.equal(db.get('SELECT count(*) n FROM events_fts WHERE entry_id=?', event).n, 0);
     assert.equal(JSON.parse(db.get('SELECT payload_json FROM events WHERE id=?', event).payload_json).output, output);
   } finally { db.close(); }
+});
+
+test('统一存储总览汇总数据库、历史副本、附件和导出且不跟随链接', t => {
+  const { home, store } = fixture(t);
+  const project = mkdtempSync(join(tmpdir(), 'creaone-overview-project-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const workspace = store.createWorkspace({ name: '空间统计', kind: 'coding', rootPath: project });
+  const root = workspace.rootPath;
+  const session = store.createSession({ workspaceId: workspace.id, title: '统计会话' });
+  const snapshots = new Snapshots(store, home);
+  snapshots.write(session.id, 'turn1', root, 'a.bin', Buffer.from('abc'));
+  snapshots.write(session.id, 'turn2', root, 'a.bin', Buffer.from('wxyz'));
+  const attachments = join(home, 'attachments', session.id);
+  mkdirSync(attachments, { recursive: true });
+  writeFileSync(join(attachments, 'photo.bin'), Buffer.alloc(37, 1));
+  const exports = join(home, 'exports', session.id);
+  mkdirSync(exports, { recursive: true });
+  writeFileSync(join(exports, '报告.docx'), Buffer.alloc(51, 2));
+  if (process.platform !== 'win32') symlinkSync(join(root, 'a.bin'), join(attachments, 'linked.bin'));
+  const overview = storageOverview(store, home);
+  assert.equal(overview.history.count, 3);
+  assert.equal(overview.history.backups, 3);
+  assert.equal(overview.history.contents, 7);
+  assert.equal(overview.attachments.bytes, 37);
+  assert.equal(overview.attachments.files, 1);
+  assert.equal(overview.exports.bytes, 51);
+  assert.equal(overview.exports.files, 1);
+  assert.equal(overview.attachments.incomplete, process.platform !== 'win32');
+  assert.equal(overview.totalBytes,
+    overview.database.diskBytes + overview.history.bytes + overview.attachments.bytes + overview.exports.bytes);
+  assert.equal(overview.limited, false);
+});
+
+test('运行时重启后到期的定时策略会自动清理过期副本并写入审计', async t => {
+  const { home, store } = fixture(t);
+  const project = mkdtempSync(join(tmpdir(), 'creaone-scheduled-project-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const workspace = store.createWorkspace({ name: '定时空间', kind: 'coding', rootPath: project });
+  const root = workspace.rootPath;
+  const session = store.createSession({ workspaceId: workspace.id, title: '定时会话' });
+  const snapshots = new Snapshots(store, home);
+  const first = snapshots.write(session.id, 'turn1', root, 'old.bin', Buffer.from('old'));
+  snapshots.write(session.id, 'turn2', root, 'old.bin', Buffer.from('new'));
+  store.run('UPDATE file_snapshots SET created_at=? WHERE id=?', '2020-01-01T00:00:00Z', first.id);
+  store.run('INSERT OR REPLACE INTO version_retention VALUES(?,1,0)', session.id);
+  const content = join(home, 'version-content', session.id, first.afterHash + '.bin');
+  assert.equal(existsSync(content), true);
+  versionStorage(store, home, session.id, {
+    action: 'schedule', scope: 'all',
+    schedule: { enabled: true, intervalHours: 24, quotaOnly: false, notify: false },
+  });
+  store.run('UPDATE version_schedule SET next_run_at=? WHERE id=1', new Date(Date.now() - 1000).toISOString());
+  store.close();
+  const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  try {
+    for (let i = 0; i < 120 && existsSync(content); i++) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(existsSync(content), false);
+  } finally { await runtime.close(); }
+  const verified = new Store(home);
+  try {
+    const record = verified.get('SELECT trigger,copies,released FROM version_cleanup ORDER BY created_at DESC LIMIT 1');
+    assert.equal(record?.trigger, 'system');
+    assert.equal(record?.copies, 1);
+    assert.equal(record?.released, 3);
+    assert.ok(Date.parse(verified.get('SELECT next_run_at AS next FROM version_schedule WHERE id=1').next) > Date.now());
+  } finally { verified.close(); }
 });

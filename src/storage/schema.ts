@@ -192,10 +192,17 @@ const schema = /* sql */ `
     id INTEGER PRIMARY KEY CHECK(id=1), quota_bytes INTEGER NOT NULL, updated_at TEXT NOT NULL
   );
   INSERT OR IGNORE INTO version_space VALUES(1,0,datetime('now'));
+  CREATE TABLE IF NOT EXISTS version_schedule (
+    id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
+    interval_hours INTEGER NOT NULL DEFAULT 24, quota_only INTEGER NOT NULL DEFAULT 0,
+    notify INTEGER NOT NULL DEFAULT 1, last_run_at TEXT, next_run_at TEXT, last_result_json TEXT
+  );
+  INSERT OR IGNORE INTO version_schedule VALUES(1,0,24,0,1,NULL,NULL,NULL);
   CREATE TABLE IF NOT EXISTS version_cleanup (
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL, session_title TEXT NOT NULL,
     scope TEXT NOT NULL, files_json TEXT NOT NULL, copies INTEGER NOT NULL, released INTEGER NOT NULL,
-    keep_count INTEGER NOT NULL, days INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, created_at TEXT NOT NULL
+    keep_count INTEGER NOT NULL, days INTEGER NOT NULL, quota_bytes INTEGER NOT NULL, created_at TEXT NOT NULL,
+    trigger TEXT NOT NULL DEFAULT 'manual'
   );
   CREATE INDEX IF NOT EXISTS version_cleanup_time ON version_cleanup(created_at DESC);
   CREATE TABLE IF NOT EXISTS version_excel_diff (
@@ -345,6 +352,7 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'workflow_runs', { graph_snapshot_json: 'TEXT', runtime_visual_json: 'TEXT' });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });
+    addMissingColumns(db, 'version_cleanup', { trigger: "TEXT NOT NULL DEFAULT 'manual'" });
     db.prepare("UPDATE mcp_servers SET updated_at=? WHERE updated_at=''").run(now);
     db.prepare("INSERT OR IGNORE INTO workspaces VALUES (?, '个人助手空间', 'personal', NULL, ?)").run(PERSONAL_WORKSPACE_ID, now);
     const plugin = db.prepare(

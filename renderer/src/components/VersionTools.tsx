@@ -1,19 +1,64 @@
 import { useEffect, useState } from "react";
 import {
-  ArrowRight, ChevronLeft, ChevronRight, Download, HardDrive, Link2, Search, Trash2,
+  AlertTriangle, ArrowRight, Bell, ChevronLeft, ChevronRight, Clock, Download, HardDrive,
+  Link2, Play, Search, Trash2,
 } from "lucide-react";
 import { apiClient } from "../api/client";
 import type {
-  FileVersions, MoveResult, VersionDiff, VersionStorage, VersionStorageFile,
+  FileVersions, MoveResult, VersionDiff, VersionStorage, VersionDiffExportField,
+  VersionStorageFile, VersionStorageSchedule,
 } from "../types/contract";
 import { useWorkbench } from "../stores/workbench";
 import { fileSize } from "../utils/fileCatalog";
+import { buildVersionScheduleInput, type VersionScheduleInput } from "../utils/versionStorage";
 
 const message = (error: unknown) => error instanceof Error ? error.message : "操作未完成，请重试";
 const mib = 1024 * 1024;
 const quotaValue = (bytes: number) => bytes ? String(Math.round(bytes / mib * 10000) / 10000) : "";
 const storageKey = (file: Pick<VersionStorageFile, "sessionId" | "path">) => file.sessionId + "\u0000" + file.path;
 const cleanupDate = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const reminderMemoryKey = "creaone.storageReminder";
+const scheduleStatus = {
+  cleaned: "已清理", empty: "没有可清理副本", "within-quota": "未超出配额", failed: "执行失败",
+} as const;
+
+export function StorageReminderWatcher() {
+  const { runtimeStatus, runtimeBaseUrl, pushToast } = useWorkbench();
+  useEffect(() => {
+    if (runtimeStatus !== "online") return;
+    let disposed = false;
+    let running = false;
+    const check = async () => {
+      if (disposed || running) return;
+      running = true;
+      try {
+        const value = await apiClient.storageReminder();
+        if (disposed || !value.needed || !value.notify || localStorage.getItem(reminderMemoryKey) === value.signature) return;
+        if (!document.hasFocus() && window.creaoneHost?.notifyStorage) {
+          const sent = await window.creaoneHost.notifyStorage().catch(() => false);
+          if (sent) localStorage.setItem(reminderMemoryKey, value.signature);
+        } else {
+          localStorage.setItem(reminderMemoryKey, value.signature);
+          pushToast(value.message, "info");
+        }
+      } catch {
+        // 本地存储提醒失败不打断当前任务，下一次定时检查会重试。
+      } finally {
+        running = false;
+      }
+    };
+    const initial = window.setTimeout(() => void check(), 30_000);
+    const timer = window.setInterval(() => void check(), 10 * 60_000);
+    window.addEventListener("focus", check);
+    return () => {
+      disposed = true;
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+      window.removeEventListener("focus", check);
+    };
+  }, [runtimeStatus, runtimeBaseUrl, pushToast]);
+  return null;
+}
 
 export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
   const { isStreaming } = useWorkbench();
@@ -22,7 +67,7 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
   const [selected, setSelected] = useState<Set<string> | null>(null);
   const [quota, setQuota] = useState("");
   const [busy, setBusy] = useState(true);
-  const [confirm, setConfirm] = useState(false);
+  const [confirm, setConfirm] = useState<"clean" | "run" | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -31,7 +76,7 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
     const { signal } = controller;
     setStats(undefined);
     setSelected(null);
-    setConfirm(false);
+    setConfirm(null);
     setError("");
     setNotice("");
     setBusy(true);
@@ -50,12 +95,13 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
       return { sessionId: key.slice(0, cut), path: key.slice(cut + 1) };
     });
 
-  const apply = async (action: "preview" | "save" | "clean", options: {
+  const apply = async (action: "preview" | "save" | "clean" | "schedule" | "run", options: {
     keep?: number; days?: number; selection?: Set<string> | null; quotaBytes?: number;
+    schedule?: VersionScheduleInput;
   } = {}) => {
     if (!stats) return;
     setBusy(true);
-    setConfirm(false);
+    setConfirm(null);
     setError("");
     setNotice("");
     try {
@@ -68,14 +114,23 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
         action, scope,
         ...(scope === "session" ? { keep: nextKeep, days: nextDays } : {}),
         ...(scope === "all" && action === "save" ? { quotaBytes } : {}),
-        ...(selection ? { selection } : {}),
+        ...(action === "schedule" && options.schedule ? { schedule: options.schedule } : {}),
+        ...(action === "run" ? { runTrigger: "manual" as const } : {}),
+        ...(action !== "run" && selection ? { selection } : {}),
         ...(action === "clean" ? { plan: stats.plan } : {}),
       });
       setStats(value);
       setQuota(quotaValue(value.quotaBytes));
-      if (action === "clean") setSelected(null);
+      if (action === "clean" || action === "schedule" || action === "run") setSelected(null);
       if (action === "clean") setNotice("已清理 " + value.removed + " 份副本，释放 " + fileSize(value.released));
+      if (action === "run") {
+        const result = value.schedule.lastResult;
+        setNotice(result?.status === "cleaned"
+          ? result.message + "，释放 " + fileSize(value.released)
+          : result?.message ?? "已执行一次清理检查。");
+      }
       if (action === "save") setNotice(scope === "all" ? "已保存空间配额。" : "已保存策略，清理时仍需确认。");
+      if (action === "schedule") setNotice("已保存定时清理策略。");
     } catch (err) { setError(message(err)); }
     finally { setBusy(false); }
   };
@@ -128,6 +183,11 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
     } else void apply("save");
   };
 
+  const saveSchedule = (patch: Partial<VersionStorageSchedule>) => {
+    if (!stats) return;
+    void apply("schedule", { schedule: buildVersionScheduleInput(stats.schedule, patch) });
+  };
+
   return <section className="version-tools storage-tools" aria-label="历史版本空间">
     <div className="version-tool-title">
       <HardDrive size={15} />
@@ -148,6 +208,9 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
         <span>受保护 {fileSize(total - overallReclaimable)}</span>
         <span>可清理 {fileSize(overallReclaimable)}</span>
       </div>
+      {scope === "all" && stats.reminder.needed && <p className="storage-reminder" role="status">
+        <AlertTriangle size={14} /><span>{stats.reminder.message}。</span>
+      </p>}
       {scope === "all" && <>
         <p>{stats.sessions.length} 个会话 · {stats.filesLimited ? "仅列出主要文件" : stats.files.length + " 个相关文件"}</p>
         {!!stats.sessions.filter(session => session.bytes).length && <ul className="storage-sessions">
@@ -171,8 +234,51 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
         <label>空间配额（MiB）<input type="number" min="0" step="0.001" inputMode="decimal"
           aria-label="历史副本配额，单位 MiB" placeholder="0 表示不限制" value={quota}
           onChange={event => { setQuota(event.target.value); setError(""); }} /></label>
-        <p>{savedQuota ? excess ? "当前超出配额 " + fileSize(excess) : "当前在配额内" : "未设置配额。"} 配额只提示和辅助选择，不会自动删除。</p>
+        <p>{savedQuota ? excess ? "当前超出配额 " + fileSize(excess) : "当前在配额内" : "未设置配额。"} 配额用于提示和辅助选择；自动清理由下方定时策略控制。</p>
       </fieldset>}
+      {scope === "all" && <section className="storage-schedule" aria-label="定时保留与提醒">
+        <div className="storage-schedule-title">
+          <Clock size={14} /><strong>定时清理与提醒</strong>
+          <label className="storage-switch">
+            <input type="checkbox" checked={stats.schedule.enabled} disabled={busy}
+              onChange={event => saveSchedule({ enabled: event.target.checked })} />
+            自动清理
+          </label>
+        </div>
+        <fieldset disabled={busy}>
+          <label>执行频率<select aria-label="定时清理频率" value={stats.schedule.intervalHours}
+            onChange={event => saveSchedule({ intervalHours: Number(event.target.value) })}>
+            <option value={12}>每 12 小时</option>
+            <option value={24}>每 24 小时</option>
+            <option value={168}>每 7 天</option>
+          </select></label>
+          <label className="storage-check">
+            <input type="checkbox" checked={stats.schedule.quotaOnly}
+              onChange={event => saveSchedule({ quotaOnly: event.target.checked })} />
+            仅在超出空间配额时自动清理
+          </label>
+          <label className="storage-check">
+            <input type="checkbox" checked={stats.schedule.notify}
+              onChange={event => saveSchedule({ notify: event.target.checked })} />
+            <Bell size={13} />有可清理副本或超出配额时提醒
+          </label>
+        </fieldset>
+        <p>{stats.schedule.enabled
+          ? (stats.schedule.quotaOnly && !savedQuota
+            ? "尚未设置空间配额，定时任务不会删除副本。"
+            : "将在任务和文件操作空闲时，按各会话保留策略清理已过期的副本。")
+          : "自动清理默认关闭；开启后仍不会处理受保护或待恢复的副本。"}
+          {stats.schedule.nextRunAt && <> 下次检查 {cleanupDate.format(new Date(stats.schedule.nextRunAt))}。</>}
+        </p>
+        {stats.schedule.lastResult && <p>最近结果：{scheduleStatus[stats.schedule.lastResult.status]} · {stats.schedule.lastResult.message}
+          {" "}（{cleanupDate.format(new Date(stats.schedule.lastResult.at))}）</p>}
+        <div className="version-actions">
+          <button type="button" disabled={busy || isStreaming || stats.incomplete}
+            onClick={() => { setNotice(""); setConfirm("run"); }}>
+            <Play size={13} />立即按策略清理一次
+          </button>
+        </div>
+      </section>}
       {!!eligibleKeys.length && <details className="storage-file-picker">
         <summary>按文件选择 · 已选 {stats.affectedCount} 个</summary>
         <div className="storage-file-actions">
@@ -193,27 +299,37 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
         </ul>
         {stats.filesLimited && <p>仅列出前 200 个文件；按文件选择时未列出的文件不会纳入清理。</p>}
       </details>}
-      <p>仅手动清理。撤销和中断恢复所需的副本始终保留。统计不含项目文件、Git 对象和数据库。</p>
+      <p>默认只手动清理；开启定时策略后会按上方频率运行。撤销和中断恢复所需的副本始终保留。统计不含项目文件、Git 对象和数据库。</p>
       {stats.incomplete && <p role="alert">部分路径无法安全核对，已暂停清理。</p>}
       {confirm ? <div className="version-confirm">
-        <p>将处理 {stats.affectedCount} 个文件中的 {stats.eligible} 份副本</p>
-        <ul>{stats.affected.map(path => <li key={path}>{path}</li>)}
-          {stats.affectedCount > stats.affected.length && <li>另有 {stats.affectedCount - stats.affected.length} 个文件</li>}
-        </ul>
-        <p>永久删除后预计释放 {fileSize(stats.reclaimable)}，部分旧版本将无法再找回。继续吗？</p>
-        <div className="version-actions"><button type="button" onClick={() => setConfirm(false)}>取消</button>
-          <button type="button" disabled={busy || isStreaming} onClick={() => void apply("clean")}>确认清理</button></div>
+        {confirm === "clean" ? <>
+          <p>将处理 {stats.affectedCount} 个文件中的 {stats.eligible} 份副本</p>
+          <ul>{stats.affected.map(path => <li key={path}>{path}</li>)}
+            {stats.affectedCount > stats.affected.length && <li>另有 {stats.affectedCount - stats.affected.length} 个文件</li>}
+          </ul>
+          <p>永久删除后预计释放 {fileSize(stats.reclaimable)}，部分旧版本将无法再找回。继续吗？</p>
+        </> : <>
+          <p>将按各会话保留策略运行一次跨会话清理。</p>
+          <p>{stats.schedule.quotaOnly
+            ? (savedQuota ? "仅在历史副本超过 " + fileSize(savedQuota) + " 时删除可清理副本。"
+              : "尚未设置空间配额，本次不会删除副本。")
+            : "将永久删除当前可清理的 " + stats.eligible + " 份副本，预计释放 " + fileSize(stats.reclaimable) + "。"}</p>
+        </>}
+        <div className="version-actions"><button type="button" onClick={() => setConfirm(null)}>取消</button>
+          <button type="button" disabled={busy || isStreaming} onClick={() => void apply(confirm)}>
+            {confirm === "run" ? "确认运行" : "确认清理"}</button></div>
       </div> : <div className="version-actions">
         <button type="button" disabled={busy} onClick={save}>{scope === "all" ? "保存配额" : "保存策略"}</button>
         <button type="button" disabled={busy || isStreaming || stats.incomplete || !stats.eligible || !!error}
-          onClick={() => { setNotice(""); setConfirm(true); }}>
+          onClick={() => { setNotice(""); setConfirm("clean"); }}>
           <Trash2 size={13} />清理 {stats.eligible} 份</button>
       </div>}
       {!!stats.cleanup.length && <details className="storage-history">
         <summary>最近清理记录 · {stats.cleanup.length}</summary>
         <ul>{stats.cleanup.slice(0, 8).map(item => <li key={item.id}>
           <time>{cleanupDate.format(new Date(item.createdAt))}</time>
-          <span>{item.scope === "all" ? "全部会话" : item.sessionTitle} · {item.copies} 份 · {fileSize(item.released)}</span>
+          <span>{item.trigger === "system" ? "自动清理 · " : ""}{item.scope === "all" ? "全部会话" : item.sessionTitle}
+            {" · "}{item.copies} 份 · {fileSize(item.released)}</span>
         </li>)}</ul>
       </details>}
     </>}
@@ -288,6 +404,9 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
   const [result, setResult] = useState(initial);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportSheet, setExportSheet] = useState<"current" | "all">("current");
+  const [filterField, setFilterField] = useState<"all" | VersionDiffExportField>("all");
+  const [filterQuery, setFilterQuery] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const sheets = result.sheets ?? [];
@@ -314,10 +433,13 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
     setError("");
     setNotice("");
     try {
+      const query = filterQuery.trim();
+      const fields = filterField === "all" ? undefined : [filterField];
       const saved = await window.creaoneHost.saveDiffAs(sessionId, path, version, result.versionHash,
-        result.currentHash, base);
+        result.currentHash, base, exportSheet === "current" ? selected : undefined, query || undefined, fields);
       if (saved.saved) {
-        const text = saved.message ?? "已导出工作表差异 CSV";
+        const summary = saved.rows === undefined ? "已导出工作表差异 CSV" : "已导出 " + saved.rows + " 处差异";
+        const text = saved.message ? summary + "；" + saved.message : summary;
         setNotice(text);
         pushToast(text);
       } else if (saved.message) setError(saved.message);
@@ -329,8 +451,24 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
     <div className="workbook-summary">
       <p>{sheets.filter(row => row.status !== "same").length} 张表有变化 · {count} 处单元格差异</p>
       <button type="button" disabled={exporting || !result.workbook || !window.creaoneHost?.saveDiffAs}
-        title={window.creaoneHost?.saveDiffAs ? "导出所有工作表差异" : "桌面应用中可导出"} onClick={() => void exportCsv()}>
-        <Download size={13} />{exporting ? "正在导出…" : "导出 CSV"}</button>
+        title={window.creaoneHost?.saveDiffAs ? "按当前范围导出差异 CSV" : "桌面应用中可导出"} onClick={() => void exportCsv()}>
+        <Download size={13} />{exporting ? "正在导出…"
+          : filterQuery.trim() ? "导出筛选 CSV" : exportSheet === "current" ? "导出本表 CSV" : "导出全部 CSV"}</button>
+    </div>
+    <div className="workbook-export-options">
+      <label>导出范围<select aria-label="差异导出范围" value={exportSheet}
+        onChange={event => setExportSheet(event.target.value as "current" | "all")}>
+        <option value="current">当前工作表</option><option value="all">全部工作表</option>
+      </select></label>
+      <label>筛选字段<select aria-label="差异筛选字段" value={filterField}
+        onChange={event => setFilterField(event.target.value as "all" | VersionDiffExportField)}>
+        <option value="all">单元格地址或内容</option>
+        <option value="address">单元格地址</option>
+        <option value="before">原值</option>
+        <option value="after">新值</option>
+      </select></label>
+      <label className="workbook-export-keyword">关键词<input type="search" aria-label="筛选差异关键词" maxLength={200}
+        placeholder="留空导出全部" value={filterQuery} onChange={event => setFilterQuery(event.target.value)} /></label>
     </div>
     <select aria-label="比较工作表" value={selected} onChange={event => void load(event.target.value, 0)}>
       {sheets.map(item => <option key={item.name} value={item.name}>{item.name} · {sheetLabel[item.status]} ({item.count})</option>)}
@@ -352,6 +490,6 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
     {workbook && sheet?.count === 0 && <p>此工作表没有单元格差异。</p>}
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
-    <p>按表名和单元格地址比较，忽略样式。长值显示开头，CSV 保留每个值的前 4,096 个字符。</p>
+    <p>按表名和单元格地址比较，忽略样式。导出筛选会在整份工作簿中查找，不受当前分页限制；长值在 CSV 中按 4,096 个字符截断。</p>
   </section>;
 }

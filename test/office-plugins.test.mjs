@@ -486,6 +486,15 @@ test('HTTP 比较可分段读取工作簿差异并由宿主另存 CSV', async t 
   const csv = readFileSync(destination, 'utf8');
   assert.ok(csv.startsWith('\uFEFF工作表,单元格,原值,新值\r\n'));
   assert.equal((csv.match(/\r\n/gu) ?? []).length, 131);
+  const sheetName = comparison.sheets[0].name;
+  const filteredDestination = join(project, '分页核算-B131.csv');
+  const filtered = await runtime.saveDiffAs(session.id, base.path, after.version, comparison.versionHash,
+    comparison.currentHash, filteredDestination, before.version, sheetName, 'B131', ['address']);
+  assert.equal(filtered.truncated, false);
+  assert.equal(filtered.rows, 1);
+  const filteredCsv = readFileSync(filteredDestination, 'utf8');
+  assert.equal((filteredCsv.match(/\r\n/gu) ?? []).length, 2);
+  assert.match(filteredCsv, /"B131"/);
   await assert.rejects(runtime.saveDiffAs(session.id, base.path, after.version, comparison.versionHash,
     comparison.currentHash, destination, before.version), { code: 40901 });
   await assert.rejects(runtime.saveDiffAs(session.id, base.path, after.version, '0'.repeat(64),

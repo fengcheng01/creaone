@@ -623,7 +623,14 @@ export const schemas = {
       sessionId: id,
       path: z.string().min(1).max(4096),
     })).max(1000).optional(),
-    action: z.enum(['preview', 'save', 'clean']).default('preview'),
+    schedule: z.strictObject({
+      enabled: z.boolean(),
+      intervalHours: z.number().int().min(1).max(720),
+      quotaOnly: z.boolean(),
+      notify: z.boolean(),
+    }).optional(),
+    runTrigger: z.enum(['manual', 'schedule']).optional(),
+    action: z.enum(['preview', 'save', 'clean', 'schedule', 'run']).default('preview'),
     plan: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
   }),
   versionMove: z.strictObject({
@@ -1247,6 +1254,54 @@ export interface VersionStorage {
   cleanup: VersionCleanupRecord[];
   selection: VersionStorageSelection[];
   filesLimited: boolean;
+  schedule: VersionStorageSchedule;
+  reminder: VersionStorageReminder;
+}
+
+export interface VersionStorageSchedule {
+  enabled: boolean;
+  intervalHours: number;
+  quotaOnly: boolean;
+  notify: boolean;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  lastResult: VersionScheduleRun | null;
+}
+
+export interface VersionScheduleRun {
+  at: string;
+  trigger: 'manual' | 'schedule';
+  status: 'cleaned' | 'empty' | 'within-quota' | 'failed';
+  removed: number;
+  released: number;
+  message: string;
+}
+
+export interface VersionStorageReminder {
+  needed: boolean;
+  kind: 'quota' | 'eligible' | null;
+  message: string;
+  signature: string;
+}
+
+export type VersionDiffExportField = 'address' | 'before' | 'after';
+
+export interface StorageOverview {
+  totalBytes: number;
+  database: DatabaseStats;
+  history: {
+    bytes: number;
+    backups: number;
+    contents: number;
+    count: number;
+    protectedBytes: number;
+    reclaimable: number;
+    incomplete: boolean;
+  };
+  attachments: { bytes: number; files: number; incomplete: boolean };
+  exports: { bytes: number; files: number; incomplete: boolean };
+  limited: boolean;
+  scannedAt: string;
 }
 
 export interface VersionStorageSelection {
@@ -1285,6 +1340,7 @@ export interface VersionCleanupRecord {
   keep: number;
   days: number;
   quotaBytes: number;
+  trigger: 'manual' | 'system';
 }
 
 export interface MoveResult {
@@ -1378,12 +1434,15 @@ export interface CreaOneHostBridge {
     saved: boolean; message?: string;
   }>;
   saveDiffAs(sessionId: string, path: string, version: string, versionHash: string, currentHash: string,
-    base?: string, sheet?: string): Promise<{ saved: boolean; message?: string }>;
+    base?: string, sheet?: string, query?: string, fields?: string[]): Promise<{
+      saved: boolean; message?: string; rows?: number;
+    }>;
   deliverable(sessionId: string, path: string, action: DeliverableAction, sheet?: string): Promise<DeliverableResult>;
   getRuntimeConfig(): Promise<RuntimeConfig>;
   pickDirectory(): Promise<string | null>;
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;
   notifyApproval?(): Promise<boolean>;
+  notifyStorage?(): Promise<boolean>;
   getPlatformInfo(): Promise<{ platform: 'win32' | 'darwin' | 'linux'; version: string }>;
   openExternal(url: string): Promise<{ opened: boolean }>;
   /** 试注册全局唤起快捷键，空字符串表示关闭；无效或被占用时保留原快捷键并返回 false。 */

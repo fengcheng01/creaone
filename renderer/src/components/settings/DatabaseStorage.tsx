@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import { apiClient } from "../../api/client";
-import type { DatabaseStats } from "../../../../src/shared/contract";
+import type { StorageOverview } from "../../../../src/shared/contract";
 
 function size(bytes: number) {
   if (bytes < 1024) return bytes + " B";
@@ -8,16 +9,30 @@ function size(bytes: number) {
 }
 
 export function DatabaseStorage() {
-  const [stats, setStats] = useState<DatabaseStats>();
+  const [stats, setStats] = useState<StorageOverview>();
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
+
+  const refresh = async (signal?: AbortSignal, quiet = false) => {
+    if (!quiet) setLoading(true);
+    try {
+      const value = await apiClient.storageOverview(signal);
+      if (!signal?.aborted) {
+        setStats(value);
+        setMessage("");
+      }
+    } catch {
+      if (!signal?.aborted) setMessage("暂时无法读取本地存储用量");
+    } finally {
+      if (!signal?.aborted) setLoading(false);
+    }
+  };
+
   useEffect(() => {
-    let active = true;
-    apiClient.databaseStats().then(
-      value => { if (active) setStats(value); },
-      () => { if (active) setMessage("暂时无法读取数据库用量"); }
-    );
-    return () => { active = false; };
+    const controller = new AbortController();
+    void refresh(controller.signal, true);
+    return () => controller.abort();
   }, []);
 
   const compact = async () => {
@@ -25,8 +40,8 @@ export function DatabaseStorage() {
     setMessage("正在整理，请稍候。");
     try {
       const { before, after } = await apiClient.compactDatabase();
-      setStats(after);
       const saved = before.diskBytes - after.diskBytes;
+      await refresh(undefined, true);
       setMessage(saved > 0 ? "整理完成，释放 " + size(saved) : "整理完成，暂无可释放空间");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "数据库整理失败");
@@ -35,19 +50,48 @@ export function DatabaseStorage() {
     }
   };
 
+  const rows = stats ? [
+    { key: "database", label: "本地数据库", bytes: stats.database.diskBytes,
+      detail: "主库与写入日志 · 预览缓存 " + size(stats.database.cacheBytes) + " · 空闲页 " + size(stats.database.freeBytes) },
+    { key: "history", label: "历史副本", bytes: stats.history.bytes,
+      detail: "写入前备份 " + size(stats.history.backups) + " · 版本内容 " + size(stats.history.contents) +
+        " · 可清理 " + size(stats.history.reclaimable) },
+    { key: "attachments", label: "会话附件", bytes: stats.attachments.bytes,
+      detail: stats.attachments.files + " 个文件，包含元数据" },
+    { key: "exports", label: "个人空间导出", bytes: stats.exports.bytes,
+      detail: stats.exports.files + " 个文件" },
+  ] : [];
+
   return (
-    <div className="ext-card" data-testid="database-storage">
+    <div className="ext-card storage-overview" data-testid="database-storage">
       <div className="ext-top">
-        <strong>本地数据库{stats && " · " + size(stats.databaseBytes)}</strong>
-        <button type="button" className="btn btn-subtle" disabled={!stats || busy} onClick={() => void compact()}>
-          {busy ? "整理中…" : "整理空间"}
-        </button>
+        <strong>本地存储{stats && " · " + size(stats.totalBytes)}</strong>
+        <div className="storage-overview-actions">
+          <button type="button" className="btn btn-subtle" disabled={loading || busy} aria-label="刷新存储统计"
+            onClick={() => void refresh()}><RefreshCw size={13} /></button>
+          <button type="button" className="btn btn-subtle" disabled={!stats || busy} onClick={() => void compact()}>
+            {busy ? "整理中…" : "整理数据库"}
+          </button>
+        </div>
       </div>
-      {stats && <div style={{ color: "var(--text-secondary)", fontSize: 12 }}>
-        预览缓存 {size(stats.cacheBytes)}　空闲页 {size(stats.freeBytes)}　写入日志 {size(stats.walBytes)}
-      </div>}
+      {stats && <>
+        <div className="storage-overview-meter" aria-hidden>
+          {rows.map(row => <i key={row.key} data-area={row.key}
+            style={{ width: (stats.totalBytes ? row.bytes / stats.totalBytes * 100 : 0) + "%" }} />)}
+        </div>
+        <div className="storage-overview-grid">
+          {rows.map(row => <div key={row.key} className="storage-overview-row">
+            <span><i data-area={row.key} />{row.label}</span>
+            <strong>{size(row.bytes)}</strong>
+            <small>{row.detail}</small>
+          </div>)}
+        </div>
+        {(stats.limited || stats.attachments.incomplete || stats.exports.incomplete || stats.history.incomplete) &&
+          <p role="alert">部分目录超过扫描上限或无法安全核对，以上统计仅包含已扫描的内容。</p>}
+      </>}
+      {!stats && loading && <div role="status" style={{ fontSize: 12 }}>正在统计本地存储…</div>}
       <div style={{ color: "var(--text-muted)", fontSize: 12, lineHeight: 1.5 }}>
-        空闲时可清除预览缓存并压缩数据库。保留会话、附件和回滚记录。整理期间暂停写入。
+        本页统计数据库、历史副本、附件和导出目录，不包含项目工作空间与 Git 对象。整理数据库会清除可重建缓存并压缩空闲页，保留会话、附件和回滚记录，整理期间暂停写入。
       </div>
       {message && <div role="status" style={{ fontSize: 12 }}>{message}</div>}
     </div>

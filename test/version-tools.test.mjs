@@ -242,6 +242,64 @@ test('跨会话汇总历史副本，按文件清理并保留配额与清理记�
   assert.equal(versionStorage(store, home, id, { action: 'preview' }).cleanup.length, 0);
 });
 
+test('定时保留策略持久化并可由调度器清理跨会话过期副本', t => {
+  const { root, home, store, id, write, snapshots } = fixture(t);
+  const other = store.createSession({ workspaceId: store.session(id).workspaceId }).id;
+  const firstX = write('x.bin', Buffer.from('abc'));
+  write('x.bin', Buffer.from('xyz'));
+  const firstY = snapshots.write(other, 'other-1', root, 'y.bin', Buffer.from('def'));
+  snapshots.write(other, 'other-2', root, 'y.bin', Buffer.from('ghi'));
+  store.run('UPDATE file_snapshots SET created_at=? WHERE id IN (?,?)', '2020-01-01T00:00:00Z', firstX.id, firstY.id);
+  store.run('INSERT OR REPLACE INTO version_retention VALUES(?,1,0)', id);
+  store.run('INSERT OR REPLACE INTO version_retention VALUES(?,1,0)', other);
+  const before = versionStorage(store, home, id, { action: 'preview', scope: 'all' });
+  assert.equal(before.reminder.needed, true);
+  assert.equal(before.reminder.kind, 'eligible');
+  assert.equal(before.schedule.enabled, false);
+  const configured = versionStorage(store, home, id, {
+    action: 'schedule', scope: 'all',
+    schedule: { enabled: true, intervalHours: 24, quotaOnly: false, notify: true },
+  });
+  assert.equal(configured.schedule.enabled, true);
+  assert.equal(configured.schedule.intervalHours, 24);
+  assert.equal(configured.schedule.notify, true);
+  assert.ok(Date.parse(configured.schedule.nextRunAt) > Date.now());
+  const result = versionStorage(store, home, id, { action: 'run', scope: 'all', runTrigger: 'schedule' });
+  assert.equal(result.removed, 2);
+  assert.equal(result.released, 6);
+  assert.equal(result.schedule.lastResult.status, 'cleaned');
+  assert.equal(result.schedule.lastResult.trigger, 'schedule');
+  assert.equal(result.cleanup[0].trigger, 'system');
+  assert.equal(result.cleanup[0].copies, 2);
+  assert.equal(existsSync(join(home, 'version-content', id, firstX.afterHash + '.bin')), false);
+  assert.equal(existsSync(join(home, 'version-content', other, firstY.afterHash + '.bin')), false);
+  const empty = versionStorage(store, home, id, { action: 'run', scope: 'all', runTrigger: 'schedule' });
+  assert.equal(empty.removed, 0);
+  assert.equal(empty.schedule.lastResult.status, 'empty');
+});
+
+test('仅超额定时清理在配额内不删除，配额降低后按策略释放', t => {
+  const { root, home, store, id, write } = fixture(t);
+  const first = write('quota.bin', Buffer.from('abc'));
+  write('quota.bin', Buffer.from('new'));
+  store.run('UPDATE file_snapshots SET created_at=? WHERE id=?', '2020-01-01T00:00:00Z', first.id);
+  store.run('INSERT OR REPLACE INTO version_retention VALUES(?,1,0)', id);
+  versionStorage(store, home, id, { action: 'save', scope: 'all', quotaBytes: 1024 });
+  versionStorage(store, home, id, {
+    action: 'schedule', scope: 'all',
+    schedule: { enabled: true, intervalHours: 12, quotaOnly: true, notify: false },
+  });
+  const within = versionStorage(store, home, id, { action: 'run', scope: 'all', runTrigger: 'schedule' });
+  assert.equal(within.removed, 0);
+  assert.equal(within.schedule.lastResult.status, 'within-quota');
+  assert.ok(existsSync(join(home, 'version-content', id, first.afterHash + '.bin')));
+  versionStorage(store, home, id, { action: 'save', scope: 'all', quotaBytes: 1 });
+  const cleaned = versionStorage(store, home, id, { action: 'run', scope: 'all', runTrigger: 'schedule' });
+  assert.equal(cleaned.removed, 1);
+  assert.equal(cleaned.schedule.lastResult.status, 'cleaned');
+  assert.equal(cleaned.schedule.notify, false);
+});
+
 test('Excel 按工作表分页读取并导出含公式保护与多行内容的差异 CSV', async t => {
   const { root, home, store, id, write, history } = fixture(t);
   const name = '分页.xlsx';
@@ -276,6 +334,26 @@ test('Excel 按工作表分页读取并导出含公式保护与多行内容的�
   assert.match(csv.csv, /"'=1\+2/);
   assert.match(csv.csv, /说明\\n第二行/);
   assert.equal(csv.truncated, false);
+  assert.equal(csv.rows, 132);
+  const byAddress = await exportVersionDiffCsv(store, home, id, name, version, undefined,
+    { currentHash: page.currentHash, versionHash: page.versionHash }, undefined,
+    { sheet: '乙', query: 'a131', fields: ['address'] });
+  assert.equal(byAddress.rows, 1);
+  assert.equal((byAddress.csv.match(/\r\n/gu) ?? []).length, 2);
+  assert.match(byAddress.csv, /"乙","A131",/);
+  const byValue = await exportVersionDiffCsv(store, home, id, name, version, undefined,
+    { currentHash: page.currentHash, versionHash: page.versionHash }, undefined,
+    { sheet: '乙', query: '说明', fields: ['before'] });
+  assert.equal(byValue.rows, 1);
+  assert.match(byValue.csv, /"D1"/);
+  assert.match(byValue.csv, /说明\\n第二行/);
+  const none = await exportVersionDiffCsv(store, home, id, name, version, undefined,
+    { currentHash: page.currentHash, versionHash: page.versionHash }, undefined,
+    { sheet: '乙', query: '不会命中', fields: ['before'] });
+  assert.equal(none.rows, 0);
+  assert.equal(none.csv, '\uFEFF工作表,单元格,原值,新值\r\n');
+  await assert.rejects(exportVersionDiffCsv(store, home, id, name, version, undefined,
+    { currentHash: page.currentHash, versionHash: page.versionHash }, undefined, { sheet: '不存在' }), { code: 40901 });
 });
 
 test('超过旧 8 MiB 上限的 Excel 工作簿仍流式比较并读取末页', async t => {

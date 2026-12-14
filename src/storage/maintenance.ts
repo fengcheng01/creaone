@@ -1,7 +1,9 @@
-import { statSync } from 'node:fs';
-import type { DatabaseStats } from '../shared/contract.ts';
+import { lstatSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import type { DatabaseStats, StorageOverview } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
+import { versionStorage } from './version-storage.ts';
 
 export function databaseStats(store: Store): DatabaseStats {
   const path = store.db.location()!;
@@ -37,4 +39,90 @@ export function compactDatabase(store: Store) {
     throw new ApiError(50001, '数据库整理未完成，请检查磁盘剩余空间并在空闲时重试');
   }
   return { before, after: databaseStats(store) };
+}
+
+type ScanBudget = { remaining: number; limited: boolean };
+
+function scanDirectory(root: string, budget: ScanBudget, depth = 0): StorageOverview['attachments'] {
+  if (depth > 8) return { bytes: 0, files: 0, incomplete: true };
+  if (!budget.remaining) {
+    budget.limited = true;
+    return { bytes: 0, files: 0, incomplete: false };
+  }
+  const rootInfo = lstatSync(root, { throwIfNoEntry: false });
+  if (!rootInfo) return { bytes: 0, files: 0, incomplete: false };
+  if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return { bytes: 0, files: 0, incomplete: true };
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch {
+    return { bytes: 0, files: 0, incomplete: true };
+  }
+  const result = { bytes: 0, files: 0, incomplete: false };
+  for (const entry of entries) {
+    if (!budget.remaining) {
+      budget.limited = true;
+      break;
+    }
+    budget.remaining--;
+    if (entry.isSymbolicLink()) {
+      result.incomplete = true;
+      continue;
+    }
+    const path = join(root, entry.name);
+    let info;
+    try {
+      info = lstatSync(path, { throwIfNoEntry: false });
+    } catch {
+      result.incomplete = true;
+      continue;
+    }
+    if (!info || info.isSymbolicLink()) {
+      result.incomplete = true;
+      continue;
+    }
+    if (info.isDirectory()) {
+      const child = scanDirectory(path, budget, depth + 1);
+      result.bytes += child.bytes;
+      result.files += child.files;
+      result.incomplete ||= child.incomplete;
+    } else if (info.isFile() && info.nlink === 1) {
+      result.bytes += info.size;
+      result.files++;
+    } else {
+      result.incomplete = true;
+    }
+  }
+  return result;
+}
+
+export function storageOverview(store: Store, home: string, check?: () => void): StorageOverview {
+  check?.();
+  const database = databaseStats(store);
+  const sessions = store.sessions();
+  const history = sessions.length
+    ? versionStorage(store, home, sessions[0].id, { action: 'preview', scope: 'all' }, check)
+    : undefined;
+  const budget: ScanBudget = { remaining: 200_000, limited: false };
+  const attachments = scanDirectory(join(home, 'attachments'), budget);
+  const exports = scanDirectory(join(home, 'exports'), budget);
+  check?.();
+  const historyBytes = history ? history.backups + history.contents : 0;
+  return {
+    totalBytes: database.diskBytes + historyBytes + attachments.bytes + exports.bytes,
+    database,
+    history: {
+      bytes: historyBytes,
+      backups: history?.backups ?? 0,
+      contents: history?.contents ?? 0,
+      count: history?.count ?? 0,
+      protectedBytes: history?.protectedBytes ?? 0,
+      reclaimable: history?.reclaimable ?? 0,
+      incomplete: history?.incomplete ?? false,
+    },
+    attachments,
+    exports,
+    limited: budget.limited,
+    scannedAt: new Date().toISOString(),
+  };
 }

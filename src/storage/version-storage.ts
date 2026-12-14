@@ -3,7 +3,8 @@ import { opendirSync, unlinkSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { fileInfo, isPortablePathSegment, workspacePath } from '../platform/paths.ts';
 import type {
-  Input, VersionCleanupRecord, VersionStorage, VersionStorageFile, VersionStorageSession,
+  Input, VersionCleanupRecord, VersionScheduleRun, VersionStorage, VersionStorageFile,
+  VersionStorageReminder, VersionStorageSchedule, VersionStorageSession,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
@@ -32,6 +33,87 @@ type SessionScan = {
 
 const stale = () => new ApiError(40901, '版本或清理范围已变化，请刷新后重新确认');
 const selectedKey = (sessionId: string, path: string) => sessionId + '\u0000' + path;
+const hour = 60 * 60 * 1000;
+
+type ScheduleRow = {
+  enabled: number;
+  intervalHours: number;
+  quotaOnly: number;
+  notify: number;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  lastResultJson: string | null;
+};
+
+function readScheduleResult(value: string | null): VersionScheduleRun | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(value) as Partial<VersionScheduleRun>;
+    if (typeof parsed.at !== 'string' || !['manual', 'schedule'].includes(parsed.trigger ?? '') ||
+        !['cleaned', 'empty', 'within-quota', 'failed'].includes(parsed.status ?? '') ||
+        !Number.isFinite(parsed.removed) || !Number.isFinite(parsed.released) || typeof parsed.message !== 'string') return null;
+    return {
+      at: parsed.at, trigger: parsed.trigger as VersionScheduleRun['trigger'],
+      status: parsed.status as VersionScheduleRun['status'],
+      removed: Number(parsed.removed), released: Number(parsed.released), message: parsed.message,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function versionSchedule(store: Store): VersionStorageSchedule {
+  const row = store.get<ScheduleRow>(`SELECT enabled, interval_hours AS intervalHours,
+    quota_only AS quotaOnly, notify, last_run_at AS lastRunAt, next_run_at AS nextRunAt,
+    last_result_json AS lastResultJson FROM version_schedule WHERE id=1`);
+  return {
+    enabled: Boolean(row?.enabled),
+    intervalHours: Math.min(720, Math.max(1, Number(row?.intervalHours) || 24)),
+    quotaOnly: Boolean(row?.quotaOnly),
+    notify: row?.notify === undefined ? true : Boolean(row.notify),
+    lastRunAt: row?.lastRunAt ?? null,
+    nextRunAt: row?.nextRunAt ?? null,
+    lastResult: readScheduleResult(row?.lastResultJson ?? null),
+  };
+}
+
+function recordScheduleRun(store: Store, schedule: VersionStorageSchedule,
+  run: VersionScheduleRun, now = Date.now()) {
+  const nextRunAt = schedule.enabled ? new Date(now + schedule.intervalHours * hour).toISOString() : null;
+  store.run(`UPDATE version_schedule SET last_run_at=?,next_run_at=?,last_result_json=? WHERE id=1`,
+    run.at, nextRunAt, JSON.stringify(run));
+  return nextRunAt;
+}
+
+export function recordVersionScheduleOutcome(store: Store, trigger: VersionScheduleRun['trigger'],
+  status: VersionScheduleRun['status'], message: string, now = Date.now()) {
+  const schedule = versionSchedule(store);
+  return recordScheduleRun(store, schedule, {
+    at: new Date(now).toISOString(), trigger, status, removed: 0, released: 0, message,
+  }, now);
+}
+
+function buildReminder(scope: 'session' | 'all', totalBytes: number, reclaimable: number,
+  candidates: number, quotaBytes: number, schedule: VersionStorageSchedule, incomplete: boolean): VersionStorageReminder {
+  const excess = quotaBytes && totalBytes > quotaBytes ? totalBytes - quotaBytes : 0;
+  const kind: VersionStorageReminder['kind'] = excess ? 'quota'
+    : candidates > 0 && !schedule.enabled ? 'eligible' : null;
+  if (!kind) {
+    return {
+      needed: false, kind: null, message: '',
+      signature: createHash('sha256').update(JSON.stringify([scope, 0, 0, 0, incomplete])).digest('hex'),
+    };
+  }
+  const message = kind === 'quota'
+    ? (reclaimable ? `历史副本超出配额，可清理 ${candidates} 份副本` : '历史副本超出配额')
+    : `有 ${candidates} 份历史副本可按保留策略清理`;
+  return {
+    needed: true, kind, message,
+    signature: createHash('sha256').update(JSON.stringify([
+      scope, kind, excess, candidates, reclaimable, incomplete,
+    ])).digest('hex'),
+  };
+}
 
 function addBucket(files: Map<string, Bucket>, path: string, bytes: number, protectedBytes: number,
   eligible: number, reclaimable: number) {
@@ -123,7 +205,7 @@ function collectSession(store: Store, home: string, sid: string, title: string, 
 }
 
 function cleanupHistory(store: Store, scope: 'session' | 'all', sid: string): VersionCleanupRecord[] {
-  const fields = `id,session_id,session_title,scope,files_json,copies,released,keep_count,days,quota_bytes,created_at`;
+  const fields = `id,session_id,session_title,scope,files_json,copies,released,keep_count,days,quota_bytes,created_at,trigger`;
   const rows = scope === 'all'
     ? store.all<Record<string, unknown>>(`SELECT ${fields} FROM version_cleanup ORDER BY created_at DESC,id DESC LIMIT 20`)
     : store.all<Record<string, unknown>>(`SELECT ${fields} FROM version_cleanup
@@ -133,13 +215,34 @@ function cleanupHistory(store: Store, scope: 'session' | 'all', sid: string): Ve
     scope: row.scope === 'all' ? 'all' : 'session', files: JSON.parse(String(row.files_json)) as string[],
     copies: Number(row.copies), released: Number(row.released), keep: Number(row.keep_count), days: Number(row.days),
     quotaBytes: Number(row.quota_bytes), createdAt: String(row.created_at),
+    trigger: row.trigger === 'system' ? 'system' : 'manual',
   }));
 }
 
 export function versionStorage(store: Store, home: string, sid: string, input: Input<'versionStorage'>,
   check?: () => void): VersionStorage {
   const scope = input.scope ?? 'session';
+  if (input.action === 'schedule') {
+    if (!input.schedule) throw new ApiError(40001, '缺少定时清理策略');
+    const current = versionSchedule(store);
+    const next = input.schedule;
+    const changed = current.enabled !== next.enabled || current.intervalHours !== next.intervalHours;
+    const now = Date.now();
+    const nextRunAt = next.enabled
+      ? (!current.enabled || changed || !current.nextRunAt
+        ? new Date(now + next.intervalHours * hour).toISOString() : current.nextRunAt)
+      : null;
+    store.run(`UPDATE version_schedule SET enabled=?,interval_hours=?,quota_only=?,notify=?,next_run_at=?
+      WHERE id=1`, next.enabled ? 1 : 0, next.intervalHours, next.quotaOnly ? 1 : 0, next.notify ? 1 : 0, nextRunAt);
+    return versionStorage(store, home, sid, {
+      action: 'preview', scope, ...(scope === 'session' ? {
+        keep: input.keep ?? store.get<{ keep: number }>('SELECT keep_count AS keep FROM version_retention WHERE session_id=?', sid)?.keep ?? 0,
+        days: input.days ?? store.get<{ days: number }>('SELECT days FROM version_retention WHERE session_id=?', sid)?.days ?? 0,
+      } : {}),
+    }, check);
+  }
   const current = store.session(sid);
+  const schedule = versionSchedule(store);
   const saved = store.get<{ keep: number; days: number }>(
     'SELECT keep_count AS keep, days FROM version_retention WHERE session_id=?', sid);
   const savedQuota = store.get<{ quota: number }>('SELECT quota_bytes AS quota FROM version_space WHERE id=1')?.quota ?? 0;
@@ -155,10 +258,10 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
         'SELECT keep_count AS keep, days FROM version_retention WHERE session_id=?', target.id) ?? { keep: 0, days: 0 };
     return collectSession(store, home, target.id, target.title, policy.keep, policy.days, check);
   });
-  const selection = input.selection ?? [];
+  const selection = input.action === 'run' ? [] : input.selection ?? [];
   const selected = new Set(selection.map(item => selectedKey(item.sessionId, item.path)));
   const allCandidates = scans.flatMap(scan => scan.candidates);
-  const candidates = input.selection
+  const candidates = input.action !== 'run' && input.selection
     ? allCandidates.filter(candidate => candidate.files.every(file => selected.has(selectedKey(candidate.sessionId, file))))
     : allCandidates;
   const affected = new Set(candidates.flatMap(candidate => candidate.files.map(file => selectedKey(candidate.sessionId, file))));
@@ -167,6 +270,8 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
     affected: [], affectedCount: affected.size, count: 0, eligible: 0, reclaimable: 0, removed: 0, released: 0,
     incomplete: scans.some(scan => scan.incomplete), files: [], sessions: [], cleanup: cleanupHistory(store, scope, sid),
     selection, filesLimited: false,
+    schedule,
+    reminder: { needed: false, kind: null, message: '', signature: '' },
   };
   const allFiles: VersionStorageFile[] = [];
   for (const scan of scans) {
@@ -188,6 +293,9 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
   stats.filesLimited = allFiles.length > stats.files.length;
   stats.eligible = candidates.length;
   stats.reclaimable = candidates.reduce((sum, item) => sum + item.bytes, 0);
+  const allReclaimable = allCandidates.reduce((sum, item) => sum + item.bytes, 0);
+  stats.reminder = buildReminder(scope, stats.backups + stats.contents, allReclaimable, allCandidates.length,
+    quotaBytes, schedule, stats.incomplete);
   const affectedLabels = [...affected].map(key => {
     const cut = key.indexOf('\u0000');
     const path = key.slice(cut + 1);
@@ -206,6 +314,51 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
   };
   stats.plan = createHash('sha256').update(JSON.stringify(plan)).digest('hex');
   check?.();
+  if (input.action === 'run') {
+    if (scope !== 'all') throw new ApiError(40001, '定时清理仅支持全部会话');
+    const trigger = input.runTrigger ?? 'manual';
+    if (trigger === 'schedule' && !schedule.enabled) throw stale();
+    const now = Date.now();
+    const record = (status: VersionScheduleRun['status'], message: string, removed = 0, released = 0) => {
+      recordScheduleRun(store, schedule, {
+        at: new Date(now).toISOString(), trigger, status, removed, released, message,
+      }, now);
+      const next = versionStorage(store, home, sid, { action: 'preview', scope: 'all' }, check);
+      return { ...next, removed, released };
+    };
+    const totalBytes = stats.backups + stats.contents;
+    if (schedule.quotaOnly) {
+      if (!quotaBytes) return record('within-quota', '未设置空间配额，本次未自动清理');
+      if (totalBytes <= quotaBytes) return record('within-quota', '历史副本未超出配额，本次无需清理');
+    }
+    if (stats.incomplete) {
+      recordScheduleRun(store, schedule, {
+        at: new Date(now).toISOString(), trigger, status: 'failed', removed: 0, released: 0,
+        message: '部分路径无法安全核对，已暂停清理',
+      }, now);
+      throw stale();
+    }
+    if (!allCandidates.length) return record('empty', '没有符合当前保留策略的历史副本');
+    for (const candidate of allCandidates) {
+      if (inspectCandidate(home, candidate).identity !== candidate.identity) throw stale();
+    }
+    for (const candidate of allCandidates) {
+      unlinkSync(candidate.path);
+      stats.removed++;
+      stats.released += candidate.bytes;
+    }
+    const fileLabels = [...new Set(allCandidates.flatMap(candidate =>
+      candidate.files.map(path => {
+        const scan = scans.find(item => item.id === candidate.sessionId);
+        return (scan?.title ?? '会话') + ' / ' + path;
+      })))].sort();
+    store.run(`INSERT INTO version_cleanup(id,session_id,session_title,scope,files_json,copies,released,
+      keep_count,days,quota_bytes,created_at,trigger) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+    randomUUID(), trigger === 'schedule' ? '' : sid, '全部会话', 'all',
+    JSON.stringify(fileLabels.slice(0, 200)), stats.removed, stats.released, 0, 0, quotaBytes,
+    new Date(now).toISOString(), trigger === 'schedule' ? 'system' : 'manual');
+    return record('cleaned', `已清理 ${stats.removed} 份历史副本`, stats.removed, stats.released);
+  }
   if (input.action === 'clean') {
     if (stats.incomplete || (scope === 'session' && !keep) || stats.plan !== input.plan) throw stale();
     for (const candidate of candidates) {
@@ -222,18 +375,29 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
     else store.run('UPDATE version_space SET quota_bytes=?,updated_at=? WHERE id=1', quotaBytes, new Date().toISOString());
     if (input.action === 'clean' && stats.removed) {
       store.run(`INSERT INTO version_cleanup(id,session_id,session_title,scope,files_json,copies,released,
-        keep_count,days,quota_bytes,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+        keep_count,days,quota_bytes,created_at,trigger) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
       randomUUID(), sid, current.title, scope, JSON.stringify(affectedLabels.slice(0, 200)), stats.removed, stats.released,
-      keep, days, quotaBytes, new Date().toISOString());
+      keep, days, quotaBytes, new Date().toISOString(), 'manual');
     }
     const next = versionStorage(store, home, sid, {
       action: 'preview', scope, keep: scope === 'session' ? keep : undefined,
       days: scope === 'session' ? days : undefined, quotaBytes,
-      ...(input.action !== 'clean' && input.selection ? { selection: input.selection } : {}),
+      ...(input.action === 'save' && input.selection ? { selection: input.selection } : {}),
     }, check);
     return { ...next, removed: stats.removed, released: stats.released };
   }
   return stats;
+}
+
+export function versionStorageReminder(store: Store, home: string, check?: () => void) {
+  const sessions = store.sessions();
+  if (!sessions.length) {
+    return {
+      needed: false, kind: null, message: '', signature: '', notify: true,
+    } satisfies VersionStorageReminder & { notify: boolean };
+  }
+  const stats = versionStorage(store, home, sessions[0].id, { action: 'preview', scope: 'all' }, check);
+  return { ...stats.reminder, notify: stats.schedule.notify };
 }
 
 function inspectCandidate(home: string, candidate: Candidate) {

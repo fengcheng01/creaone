@@ -18,7 +18,7 @@ import {
 } from '../shared/contract.ts';
 import type {
   ApiResponse, ArtifactPreview, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig,
-  SessionStats,
+  SessionStats, VersionDiffExportField,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
@@ -30,6 +30,7 @@ import type { StoredAcpHarness } from '../storage/db.ts';
 import { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { hash, replaceFile } from '../storage/file-state.ts';
 import { Snapshots } from '../storage/snapshots.ts';
+import { recordVersionScheduleOutcome, versionSchedule } from '../storage/version-storage.ts';
 import { McpManager } from '../tools/mcp-manager.ts';
 import { exportExcelToWorkspace, exportWordToWorkspace } from '../tools/office-tools.ts';
 import { PluginLoader, syncTeamBundle } from '../tools/plugin-loader.ts';
@@ -89,7 +90,9 @@ export interface Runtime {
   desktopConfig(): DesktopConfig;
   saveVersionAs(sid: string, path: string, version: string, digest: string, destination: string): Promise<void>;
   saveDiffAs(sid: string, path: string, version: string, versionHash: string, currentHash: string,
-    destination: string, base?: string, sheet?: string): Promise<{ truncated: boolean }>;
+    destination: string, base?: string, sheet?: string, query?: string, fields?: VersionDiffExportField[]): Promise<{
+      truncated: boolean; rows: number;
+    }>;
   deliverable(sessionId: string, path: string): ReturnType<typeof resolveDeliverable>;
   close(): Promise<void>;
 }
@@ -261,6 +264,7 @@ export async function startRuntime({
   );
   const shutdown = new AbortController();
   let indexTimer: NodeJS.Timeout | undefined;
+  let storageTimer: NodeJS.Timeout | undefined;
   // 单次调度只保留一个计时器或在途批次。前台工作结束后再领取下一批。
   function scheduleIndex(delay = 800) {
     if (indexTimer || shutdown.signal.aborted) return;
@@ -351,6 +355,51 @@ export async function startRuntime({
       if (orchestrator.hasActiveTasks(id)) throw new ApiError(40301, '请等待协同任务结束');
     },
   });
+
+  function storageCleanupBusy() {
+    return compacting || mutations > 0 || store.sessions().some(session =>
+      agent.isActive(session.id) || orchestrator.hasActiveTasks(session.id) ||
+      pipeline.hasActiveRun(session.id) || queues.get(session.id).items.length > 0);
+  }
+
+  function scheduleVersionCleanup(delay?: number) {
+    clearTimeout(storageTimer);
+    storageTimer = undefined;
+    if (shutdown.signal.aborted) return;
+    const schedule = versionSchedule(store);
+    if (!schedule.enabled || !schedule.nextRunAt) return;
+    const due = Date.parse(schedule.nextRunAt);
+    if (!Number.isFinite(due)) {
+      recordVersionScheduleOutcome(store, 'schedule', 'failed', '定时计划时间无效');
+      return scheduleVersionCleanup();
+    }
+    const wait = delay ?? Math.max(1000, Math.min(2_147_000_000, due - Date.now()));
+    storageTimer = setTimeout(async () => {
+      storageTimer = undefined;
+      if (shutdown.signal.aborted || !versionSchedule(store).enabled) return scheduleVersionCleanup();
+      if (storageCleanupBusy()) return scheduleVersionCleanup(60_000);
+      const sessions = store.sessions();
+      if (!sessions.length) {
+        recordVersionScheduleOutcome(store, 'schedule', 'empty', '暂无会话可清理');
+        return scheduleVersionCleanup();
+      }
+      for (const session of sessions) cleaningVersions.add(session.id);
+      try {
+        await jobs.run({
+          type: 'versionStorage', sessionId: sessions[0].id,
+          input: { action: 'run', scope: 'all', runTrigger: 'schedule' },
+        }, shutdown.signal);
+      } catch (error) {
+        if (!shutdown.signal.aborted) {
+          recordVersionScheduleOutcome(store, 'schedule', 'failed',
+            error instanceof ApiError && error.code === 40901 ? '清理范围已变化，已推迟至下次' : '定时清理未完成');
+        }
+      } finally {
+        for (const session of sessions) cleaningVersions.delete(session.id);
+      }
+      scheduleVersionCleanup();
+    }, wait).unref();
+  }
   const token = randomBytes(32).toString('base64url');
   const started = Date.now();
 
@@ -460,6 +509,12 @@ export async function startRuntime({
     if (compacting && method !== 'GET') throw new ApiError(40901, '数据库正在整理，请稍后重试');
     if (resource === 'app' && id === 'storage' && count === 2 && method === 'GET') {
       return send(res, await jobs.run({ type: 'stats' }));
+    }
+    if (resource === 'app' && id === 'storage' && count === 3 && action === 'overview' && method === 'GET') {
+      return send(res, await jobs.run({ type: 'storageOverview' }));
+    }
+    if (resource === 'app' && id === 'storage' && count === 3 && action === 'reminder' && method === 'GET') {
+      return send(res, await jobs.run({ type: 'storageReminder' }));
     }
     if (resource === 'app' && id === 'storage' && count === 3 && action === 'compact' && method === 'POST') {
       await readBody(req, emptyBodySchema);
@@ -864,8 +919,9 @@ export async function startRuntime({
           : { type: 'versionMove', sessionId: id, input: await readBody(req, schemas.versionMove) };
         const { workspaceId } = store.session(id);
         assertSessionNotDeleting(id, workspaceId);
-        const clean = job.input.action === 'clean';
-        const cleanSessions = clean && job.type === 'versionStorage' && job.input.scope === 'all'
+        const clean = job.type === 'versionStorage' && (job.input.action === 'clean' || job.input.action === 'run');
+        const cleanSessions = clean && job.type === 'versionStorage' &&
+          (job.input.action === 'run' || job.input.scope === 'all')
           ? store.sessions().map(session => session.id) : [id];
         if (clean || job.input.action === 'link' || job.input.action === 'unlink') {
           if (cleanSessions.some(sessionId => agent.isActive(sessionId) || orchestrator.hasActiveTasks(sessionId) ||
@@ -878,6 +934,9 @@ export async function startRuntime({
         try {
           const result = await queryDatabase(res, job);
           store.session(id);
+          if (job.type === 'versionStorage' && (job.input.action === 'schedule' || job.input.action === 'run')) {
+            scheduleVersionCleanup();
+          }
           return send(res, result);
         } finally {
           if (clean) for (const sessionId of cleanSessions) cleaningVersions.delete(sessionId);
@@ -1134,6 +1193,7 @@ export async function startRuntime({
     await orchestratorMcp.start();
     await listenLoopback(server, port);
     scheduleIndex();
+    scheduleVersionCleanup();
   } catch (error) {
     island.close();
     await pipeline.close();
@@ -1168,13 +1228,14 @@ export async function startRuntime({
         if (checked() !== target) throw new ApiError(40901, '目标目录已变化');
       }, true);
     },
-    async saveDiffAs(sid, path, version, versionHash, currentHash, destination, base, sheet) {
+    async saveDiffAs(sid, path, version, versionHash, currentHash, destination, base, sheet, query, fields) {
       const { workspaceId } = store.session(sid);
       assertSessionNotDeleting(sid, workspaceId);
       const result = await jobs.run({
         type: 'diffCsv', sessionId: sid, path, version, versionHash, currentHash,
         ...(base ? { base } : {}), ...(sheet ? { sheet } : {}),
-      }) as { csv: string; truncated: boolean };
+        ...(query ? { query } : {}), ...(fields?.length ? { fields } : {}),
+      }) as { csv: string; truncated: boolean; rows: number };
       assertSessionNotDeleting(sid, workspaceId);
       if (!isAbsolute(destination) || extname(destination).toLowerCase() !== '.csv' ||
           destination.split(/[\\/]/u).some(part => /^\.git$/iu.test(part))) {
@@ -1188,7 +1249,7 @@ export async function startRuntime({
       replaceFile(target, { bytes: Buffer.from(result.csv, 'utf8'), mode: 0o600 }, () => {
         if (checked() !== target) throw new ApiError(40901, '目标目录已变化');
       }, true);
-      return { truncated: result.truncated };
+      return { truncated: result.truncated, rows: result.rows };
     },
     deliverable: (sessionId, path) => resolveDeliverable(store, home, sessionId, path),
     close() {
@@ -1196,6 +1257,7 @@ export async function startRuntime({
         island.close();
         shutdown.abort();
         clearTimeout(indexTimer);
+        clearTimeout(storageTimer);
         sourceWarmup?.abort();
         streams.close();
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

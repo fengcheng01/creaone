@@ -1,5 +1,5 @@
 import { Worker } from 'node:worker_threads';
-import type { ArtifactPreview, Input } from '../shared/contract.ts';
+import type { ArtifactPreview, Input, VersionDiffExportField } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 
 export type DatabaseJob =
@@ -10,12 +10,12 @@ export type DatabaseJob =
   | { type: 'compare'; base?: string; sessionId: string; path: string; version: string;
       sheet?: string; page?: number; pageSize?: number }
   | { type: 'diffCsv'; base?: string; sessionId: string; path: string; version: string;
-      currentHash: string; versionHash: string; sheet?: string }
+      currentHash: string; versionHash: string; sheet?: string; query?: string; fields?: VersionDiffExportField[] }
   | { type: 'versionBytes'; sessionId: string; path: string; version: string }
   | { type: 'sourceTurn'; sessionId: string; turnId: string }
   | { type: 'files' | 'sourceIndex'; sessionId: string }
   | { type: 'search'; workspaceId?: string; query: string }
-  | { type: 'stats' | 'compact' | 'index' | 'prepare' };
+  | { type: 'stats' | 'compact' | 'storageOverview' | 'storageReminder' | 'index' | 'prepare' };
 
 type Reply = { deferred?: boolean; preview?: ArtifactPreview; result?: unknown; error?: Pick<ApiError, 'code' | 'message'> };
 type Request = {

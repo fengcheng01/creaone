@@ -5,7 +5,9 @@ import { join, relative, sep } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { applyPatch, formatPatch, structuredPatch } from 'diff';
 import { fileInfo, isPortablePathSegment, sessionFileTarget, within, workspacePath } from '../platform/paths.ts';
-import type { FileVersion, FileVersions, SheetChanges, VersionDiff } from '../shared/contract.ts';
+import type {
+  FileVersion, FileVersions, SheetChanges, VersionDiff, VersionDiffExportField,
+} from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
 import { readFileState, hash } from './file-state.ts';
@@ -390,9 +392,17 @@ function csvCell(value: string | null) {
   return '"' + protectedValue.replaceAll('"', '""') + '"';
 }
 
+export type VersionDiffExportOptions = {
+  sheet?: string;
+  query?: string;
+  fields?: VersionDiffExportField[];
+};
+
 export async function exportVersionDiffCsv(store: Store, home: string, sid: string, path: string, version: string,
   base: string | undefined, expected: { currentHash: string; versionHash: string }, check?: () => void,
-  onlySheet?: string): Promise<{ csv: string; truncated: boolean; fileName: string }> {
+  options?: VersionDiffExportOptions | string): Promise<{
+    csv: string; truncated: boolean; fileName: string; rows: number;
+  }> {
   const { target, bytes } = await readVersion(store, home, sid, path, version);
   const current = base ? { bytes: (await readVersion(store, home, sid, path, base)).bytes, mode: 0 } : readFileState(target, limit);
   if (!current) throw new ApiError(40901, '当前文件已不存在，无法导出差异');
@@ -402,10 +412,19 @@ export async function exportVersionDiffCsv(store: Store, home: string, sid: stri
   if (!/\.xlsx$/iu.test(target)) throw new ApiError(40001, '仅 Excel 工作簿支持导出单元格差异');
   const manifest = await loadExcelManifest(store, sid, current.bytes, bytes, currentHash, versionHash, check);
   if (!manifest) throw new ApiError(40901, '无法解析工作簿，请仅比较文件摘要');
+  const resolved = typeof options === 'string' ? { sheet: options } : options ?? {};
+  const onlySheet = resolved.sheet?.trim() || undefined;
+  const query = resolved.query?.trim().toLowerCase() || '';
+  const activeFields = new Set<VersionDiffExportField>(
+    resolved.fields?.length ? resolved.fields : ['address', 'before', 'after']);
+  if (onlySheet && !manifest.sheets.some(sheet => sheet.name === onlySheet)) {
+    throw new ApiError(40901, '所选工作表已变化，请重新比较');
+  }
   const key = excelCacheKey(currentHash, versionHash);
   let totalBytes = 0;
   let csv = '\uFEFF工作表,单元格,原值,新值\r\n';
   let truncated = false;
+  let rows = 0;
   const maxBytes = 32 * 1024 * 1024;
   for (const [sheetIndex, sheet] of manifest.sheets.entries()) {
     if (onlySheet && sheet.name !== onlySheet) continue;
@@ -414,15 +433,25 @@ export async function exportVersionDiffCsv(store: Store, home: string, sid: stri
       const cells = excelChunk(store, key, sheetIndex, page);
       if (!cells) throw new ApiError(40901, '工作簿差异缓存已失效，请重新比较');
       for (const cell of cells) {
+        if (query) {
+          const matches =
+            (activeFields.has('address') && cell.address.toLowerCase().includes(query)) ||
+            (activeFields.has('before') && (cell.before ?? '').toLowerCase().includes(query)) ||
+            (activeFields.has('after') && (cell.after ?? '').toLowerCase().includes(query));
+          if (!matches) continue;
+        }
         const row = [csvCell(sheet.name), csvCell(cell.address), csvCell(cell.before), csvCell(cell.after)].join(',') + '\r\n';
         totalBytes += Buffer.byteLength(row);
         if (totalBytes > maxBytes) { truncated = true; break; }
         csv += row;
+        rows++;
       }
     }
     if (onlySheet) break;
   }
   store.run('UPDATE version_excel_diff SET accessed_at=? WHERE cache_key=?', new Date().toISOString(), key);
   const stem = (target.split(/[\\/]/u).at(-1) ?? '工作簿').replace(/\.xlsx$/iu, '');
-  return { csv, truncated, fileName: stem + '-差异.csv' };
+  const suffix = (onlySheet ? '-' + onlySheet.replace(/[\\/:*?"<>|]/gu, '_') : '') +
+    (query ? '-筛选' : '') + '-差异.csv';
+  return { csv, truncated, fileName: stem + suffix, rows };
 }

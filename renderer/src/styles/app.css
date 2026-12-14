@@ -8919,6 +8919,24 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .version-meter i { display: block; background: var(--accent); height: 100%; }
 .version-meter.over-quota i { background: var(--red); }
 .storage-summary { color: var(--text-secondary); font-size: 11px; }
+.storage-reminder {
+  display: flex; align-items: flex-start; gap: 6px; padding: 7px 8px; margin: 8px 0;
+  color: var(--amber) !important; background: var(--amber-soft); border-radius: var(--radius-sm);
+}
+.storage-reminder svg { flex: 0 0 auto; margin-top: 1px; }
+.storage-schedule {
+  margin: 10px 0; padding: 9px; background: var(--bg-shell);
+  border: 1px solid var(--border-hairline); border-radius: var(--radius-sm);
+}
+.storage-schedule-title { display: flex; align-items: center; gap: 6px; margin-bottom: 7px; }
+.storage-schedule-title strong { margin-right: auto; }
+.storage-schedule .storage-switch { margin: 0; justify-content: flex-start; white-space: nowrap; }
+.storage-schedule .storage-check { justify-content: flex-start; white-space: normal; color: var(--text-secondary); }
+.version-tools .storage-schedule input[type=checkbox] {
+  width: auto; flex: 0 0 auto; padding: 0; margin: 0; accent-color: var(--accent);
+}
+.storage-schedule .version-actions { margin-top: 6px; }
+.storage-schedule .version-actions button { background: var(--bg-panel); }
 .storage-sessions, .storage-files, .storage-history ul {
   list-style: none; padding: 0; margin: 6px 0; max-height: 150px; overflow: auto;
 }
@@ -8950,6 +8968,18 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 }
 .workbook-summary button:hover, .workbook-pages button:hover { background: var(--bg-hover); }
 .workbook-summary button:disabled, .workbook-pages button:disabled { opacity: .45; }
+.workbook-export-options {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 8px; margin: 8px 0;
+}
+.workbook-export-options label {
+  display: grid; gap: 3px; min-width: 0; color: var(--text-secondary); font-size: 11px;
+}
+.workbook-export-options .workbook-export-keyword { grid-column: 1 / -1; }
+.workbook-diff .workbook-export-options input {
+  min-width: 0; width: 100%; box-sizing: border-box; padding: 6px;
+  border: 1px solid var(--border-hairline); border-radius: var(--radius-sm);
+  background: var(--bg-shell); color: inherit; font: inherit;
+}
 .workbook-pages { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
 .workbook-pages span { color: var(--text-secondary); font-size: 11px; text-align: center; }
 .workbook-diff [role=alert] { color: var(--red); }
@@ -8959,3 +8989,22 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .workbook-diff del, .workbook-diff ins { padding: 4px; border-radius: 4px; text-decoration: none; white-space: pre-wrap; }
 .workbook-diff del { color: var(--red); background: var(--red-soft); }
 .workbook-diff ins { color: var(--green); background: var(--green-soft); }
+
+/* 设置中的本地存储总览 */
+.storage-overview-actions { display: flex; align-items: center; gap: 6px; }
+.storage-overview-meter { display: flex; height: 8px; overflow: hidden; border-radius: 6px; background: var(--bg-hover); margin: 10px 0; }
+.storage-overview-meter i { display: block; min-width: 0; height: 100%; }
+[data-area="database"] { background: var(--accent); }
+[data-area="history"] { background: var(--amber); }
+[data-area="attachments"] { background: var(--green); }
+[data-area="exports"] { background: var(--text-muted); }
+.storage-overview-grid { display: grid; gap: 2px; margin: 8px 0 10px; }
+.storage-overview-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 10px;
+  padding: 7px 0; border-bottom: 1px solid var(--border-hairline);
+}
+.storage-overview-row span { display: flex; align-items: center; gap: 7px; font-size: 12px; }
+.storage-overview-row span i { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; }
+.storage-overview-row strong { font-size: 12px; font-weight: 600; }
+.storage-overview-row small { grid-column: 1 / -1; color: var(--text-muted); font-size: 11px; }
+.storage-overview [role=alert] { color: var(--amber); font-size: 12px; margin: 6px 0; }

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ApiError } from '../src/shared/errors.ts';
-import type { DeliverableResult } from '../src/shared/contract.ts';
+import type { DeliverableResult, VersionDiffExportField } from '../src/shared/contract.ts';
 import { inspectDeliverable } from '../src/runtime/deliverables.ts';
 import { basename, extname, join } from 'node:path';
 import { types } from 'node:util';
@@ -127,6 +127,15 @@ function setupIpc() {
     notification.show();
     return true;
   });
+  ipcMain.handle('creaone:notify-storage', event => {
+    trusted(event);
+    if (!Notification.isSupported()) return false;
+    // 不在通知正文中展示路径或文件名。
+    const notification = new Notification({ title: 'CreaOne', body: '历史副本空间需要整理，请打开工作台查看。' });
+    notification.once('click', showWindow);
+    notification.show();
+    return true;
+  });
   ipcMain.handle('creaone:platform', event => {
     trusted(event);
     return { platform: process.platform, version: app.getVersion() };
@@ -164,26 +173,35 @@ function setupIpc() {
     }
   });
   ipcMain.handle('creaone:save-diff-as', async (event, sid: unknown, path: unknown, version: unknown,
-    versionHash: unknown, currentHash: unknown, base?: unknown, sheet?: unknown) => {
+    versionHash: unknown, currentHash: unknown, base?: unknown, sheet?: unknown, query?: unknown, fields?: unknown) => {
     trusted(event);
     const hashValue = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/u.test(value);
+    const validFields = fields === undefined || (Array.isArray(fields) && fields.length <= 3 &&
+      fields.every(value => value === 'address' || value === 'before' || value === 'after'));
     if (typeof sid !== 'string' || typeof path !== 'string' || typeof version !== 'string' ||
         !hashValue(versionHash) || !hashValue(currentHash) || (base !== undefined && typeof base !== 'string') ||
         (sheet !== undefined && (typeof sheet !== 'string' || sheet.length > 128)) ||
+        (query !== undefined && (typeof query !== 'string' || query.length > 200)) || !validFields ||
         path.length > 4096 || version.length > 256) {
       return { saved: false, message: '无效的差异导出参数' };
     }
     try {
       const name = basename(path.replaceAll('\\', '/')).replace(/\.xlsx$/iu, '');
+      const safeSheet = typeof sheet === 'string' ? sheet.replace(/[\x00-\x1f\\/:*?"<>|]/gu, '_').slice(0, 60) : '';
+      const suffix = (safeSheet ? '-' + safeSheet : '') + (typeof query === 'string' && query.trim() ? '-筛选' : '');
       const pick = await dialog.showSaveDialog(window!, {
         title: '导出工作表差异', buttonLabel: '导出 CSV',
-        defaultPath: (name || '工作簿') + '-差异.csv',
+        defaultPath: (name || '工作簿') + suffix + '-差异.csv',
         filters: [{ name: 'CSV', extensions: ['csv'] }],
       });
       if (pick.canceled || !pick.filePath) return { saved: false };
       const result = await runtime!.saveDiffAs(sid, path, version, versionHash as string, currentHash as string,
-        pick.filePath, base as string | undefined, sheet as string | undefined);
-      return { saved: true, ...(result.truncated ? { message: '差异内容较多，已导出前 32 MiB。' } : {}) };
+        pick.filePath, base as string | undefined, sheet as string | undefined, query as string | undefined,
+        fields as VersionDiffExportField[] | undefined);
+      return {
+        saved: true, rows: result.rows,
+        ...(result.truncated ? { message: '差异内容较多，已导出前 32 MiB。' } : {}),
+      };
     } catch (error) {
       return { saved: false, message: error instanceof ApiError ? error.message : '无法导出差异，请检查目标目录' };
     }
