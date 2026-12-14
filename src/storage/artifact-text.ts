@@ -7,28 +7,40 @@ import { chunkBytes, escaped, JsonSegments } from './json-segments.ts';
 const threshold = 2 * 1024 * 1024;
 const backslash = 0x5c;
 
+// 无论顺序解码还是从末尾截取，边界都不能落在 UTF-8 字符或 JSON 转义内部。
+function boundary(data: ByteRange, pos: number, json: boolean) {
+  if (pos >= data.length) return data.length;
+  while ((data.at(pos) & 0xc0) === 0x80) pos--;
+  if (!json) return pos;
+  if (escaped(data, pos)) return pos - 1;
+  for (let i = pos - 2; i >= pos - 5; i--) {
+    if (data.at(i) === backslash && data.at(i + 1) === 0x75 && !escaped(data, i)) return i;
+  }
+  return pos;
+}
+
 function* decode(data: ByteRange, json: boolean) {
   for (let start = 0; start < data.length;) {
-    let end = Math.min(start + chunkBytes, data.length);
-    if (end < data.length) {
-      while ((data.at(end) & 0xc0) === 0x80) end--;
-      if (json) {
-        // 边界不能落在转义序列（包括 \uXXXX）内部。由 JSON.parse 负责实际解码。
-        if (escaped(data, end)) end--;
-        else {
-          for (let i = end - 2; i >= end - 5; i--) {
-            if (data.at(i) === backslash && data.at(i + 1) === 0x75 && !escaped(data, i)) {
-              end = i;
-              break;
-            }
-          }
-        }
-      }
-    }
+    const end = boundary(data, start + chunkBytes, json);
     const text = data.toString('utf8', start, end);
     yield json ? JSON.parse('"' + text + '"') as string : text;
     start = end;
   }
+}
+
+// 末尾片段只供定位期间先读。按 UTF-16 截取时保留完整的代理对与 CRLF。
+function excerpt(text: string) {
+  let start = Math.max(0, text.length - 4096);
+  if (start && (/[\uDC00-\uDFFF]/u.test(text[start]) || (text[start] === '\n' && text[start - 1] === '\r'))) start++;
+  return text.slice(start);
+}
+
+const tailBytes = 32 * 1024;
+
+function stringTail(value: ByteRange): string {
+  const body = value.subarray(1, value.length - 1);
+  const start = boundary(body, Math.max(0, body.length - tailBytes), true);
+  return JSON.parse('"' + body.toString('utf8', start) + '"');
 }
 
 function stringParts(data: ByteRange) {
@@ -117,11 +129,28 @@ function* pretty(data: ByteRange, indent: string, scan: JsonSegments): Generator
 }
 
 // 与 formatToolText 一致：只有直接字段中存在多行字符串才使用命令日志布局。
-function* toolParts(data: ByteRange, scan: JsonSegments): Generator<string> {
-  if (data.at(0) === 0x22) return yield* stringParts(data);
+function* toolParts(data: ByteRange, scan: JsonSegments, tail?: (text: string) => void): Generator<string> {
+  if (data.at(0) === 0x22) {
+    if (tail && data.length > tailBytes) tail(excerpt(stringTail(data)));
+    return yield* stringParts(data);
+  }
   if (data.at(0) === 0x7b) {
     for (const entry of scan.members(data)) {
       if (!multiline(entry.value, scan)) continue;
+      // 常见命令输出在长 stdout 后还有 exitCode 等字段，按原布局保留这些字段。
+      if (tail) {
+        let suffix = '';
+        for (const { name, value } of scan.members(data)) {
+          const rest = data.byteOffset + data.length - value.byteOffset - value.length;
+          if (value.at(0) === 0x22 && value.length > tailBytes && rest <= 8192) suffix = stringTail(value);
+          else if (suffix) {
+            const item = JSON.parse(value.toString());
+            suffix += '\n\n' + name + (multiline(value, scan) ? ':\n' : ': ') +
+              (typeof item === 'string' ? item : JSON.stringify(item, null, 2));
+          }
+        }
+        if (suffix) tail(excerpt(suffix));
+      }
       let first = true;
       for (const { name, value } of scan.members(data)) {
         yield (first ? '' : '\n\n') + name + (multiline(value, scan) ? ':\n' : ': ');
@@ -147,7 +176,7 @@ function* coalesce(parts: Iterable<string>) {
   if (pending) yield pending;
 }
 
-export function largeText(store: Store, session: string, source: string, id: string, path: string, check?: () => void) {
+export function largeText(store: Store, session: string, source: string, id: string, path: string, check?: () => void, tail?: (text: string) => void) {
   if (source !== 'file_snapshot' && source !== 'args' && source !== 'output') return;
   const reader = source === 'file_snapshot'
     ? largeDiff(store, session, id, path, threshold, check)
@@ -156,11 +185,17 @@ export function largeText(store: Store, session: string, source: string, id: str
   const { data, close } = reader;
   return (function* () {
     try {
-      if (source === 'file_snapshot') return yield* decode(data, false);
+      if (source === 'file_snapshot') {
+        if (tail) {
+          const end = excerpt(data.toString('utf8', data.length - tailBytes));
+          tail(end.replace(/\r?\n$/u, '').split('\n').slice(-160).join('\n') + (end.match(/\r?\n$/u)?.[0] ?? ''));
+        }
+        return yield* decode(data, false);
+      }
       const scan = new JsonSegments(check);
       const value = scan.field(data, source);
       if (!value) throw new ApiError(40401, '当前会话中没有这份详情');
-      yield* coalesce(toolParts(value, scan));
+      yield* coalesce(toolParts(value, scan, tail));
     } finally { close(); }
   })();
 }

@@ -101,25 +101,33 @@ function diffOffsets(text: string, check?: () => void) {
   return offsets;
 }
 
-function indexText(store: Store, key: Key, page: number, chunks: Iterable<string>, validate: () => void, check?: () => void, preview?: Preview) {
-  const write = blockWriter(store, key, check);
+function indexText(store: Store, key: Key, page: number | 'last', chunks: Iterable<string>, validate: () => void, check?: () => void, preview?: Preview) {
+  // 直达末页只需逐块计数并保留最后一页，无需压缩和写入所有前置页。
+  const write = page === 'last' ? undefined : blockWriter(store, key, check);
   let pages = 0;
   let tail = '';
   for (const chunk of chunks) {
     const text = tail + chunk;
     const offsets = key[1] === 'args' || key[1] === 'output' ? toolPageOffsets(text) : diffOffsets(text, check);
-    const local = page - pages;
+    const local = page === 'last' ? -1 : page - pages;
     if (preview && local >= 0 && local + 1 < offsets.length) {
       preview({ text: text.slice(offsets[local], offsets[local + 1]) });
     }
     // 保留最后一个尚未定界的页面，跨块换行与代理对仍按原有规则分页。
-    for (let i = 1; i < offsets.length; i++) write.add(text.slice(offsets[i - 1], offsets[i]));
+    if (write) {
+      for (let i = 1; i < offsets.length; i++) write.add(text.slice(offsets[i - 1], offsets[i]));
+    }
     pages += offsets.length - 1;
     tail = text.slice(offsets.at(-1)!);
   }
+  if (!write) {
+    check?.();
+    validate();
+    return { pages: pages + 1, text: tail.toWellFormed() };
+  }
   write.add(tail);
   write.save(String(pages + 1), validate);
-  return pages + 1;
+  return { pages: pages + 1 };
 }
 
 function indexTable(store: Store, key: Key, check?: () => void, preview?: Preview) {
@@ -230,8 +238,9 @@ function tablePage(store: Store, key: Key, page: number, params: URLSearchParams
 
 export function artifactPage(store: Store, sessionId: string, kind: 'output' | 'args' | 'diff' | 'table', id: string, params: URLSearchParams, check?: () => void, preview?: Preview) {
   const raw = params.get('page') ?? '';
-  if (!/^(0|[1-9]\d{0,8})$/u.test(raw)) throw invalid();
-  const page = Number(raw);
+  const last = raw === 'last' && kind !== 'table';
+  if (!last && !/^(0|[1-9]\d{0,8})$/u.test(raw)) throw invalid();
+  const page = last ? 0 : Number(raw);
   if (kind === 'table') return tablePage(store, [sessionId, kind, id, ''], page, params, check, page === 0 ? preview : undefined);
   const source = kind === 'diff' ? params.get('source') : kind;
   const path = kind === 'diff' ? params.get('path') : '';
@@ -240,19 +249,22 @@ export function artifactPage(store: Store, sessionId: string, kind: 'output' | '
   const readBlock = blockReader(store, key);
   let pages = Number(readBlock(-1));
   if (!pages) {
-    const chunks = largeText(store, ...key, check);
+    const tail = last && preview ? (text: string) => preview({ text }) : undefined;
+    const chunks = largeText(store, ...key, check, tail);
     let text = '';
     if (!chunks) {
       text = kind === 'diff' ? diffDetail(store, sessionId, id, params)
         : formatToolText(toolDetail(store, sessionId, id, kind));
     }
-    pages = indexText(store, key, page, chunks ?? [text], () => {
+    const result = indexText(store, key, last ? 'last' : page, chunks ?? [text], () => {
       if (kind !== 'diff') return checkEvent(store, key);
       if (source === 'file_snapshot') {
         if (!store.get('SELECT 1 FROM file_snapshots WHERE session_id=? AND id=?', sessionId, id)) throw new ApiError(40401, '快照已删除');
       } else if (diffDetail(store, sessionId, id, params) !== text) throw new ApiError(40901, '差异已更新，请重新加载');
     }, check, chunks ? preview : undefined);
+    if (result.text !== undefined) return result;
+    pages = result.pages;
   }
   if (page >= pages) throw invalid();
-  return { pages, text: readBlock(page) };
+  return { pages, text: readBlock(last ? pages - 1 : page) };
 }

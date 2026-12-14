@@ -36,7 +36,7 @@ port.on('message', (request: { job: DatabaseJob; flag?: Int32Array; progressive?
     const preview = request.progressive ? (value: ArtifactPreview) => {
       const waiting = flag && Atomics.load(flag, 1);
       port.postMessage({ preview: value });
-      // 此时仅解码了第一页，尚未写缓存。退出迭代器释放读游标，再排队完成分页。
+      // 此时已返回第一页或末尾片段，尚未写缓存。退出迭代器释放读游标，再排队完成分页。
       if (waiting) throw defer;
     } : undefined;
     port.postMessage({ result: execute(job, check, () => !!flag && Atomics.load(flag, 1) !== 0, preview) });

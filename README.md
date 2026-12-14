@@ -195,9 +195,12 @@ npm run benchmark:preview-memory
 
 # 同样的四份产物，每行加入唯一序号，排除重复页对压缩耗时的影响
 npm run benchmark:preview-memory -- --distinct
+
+# 四份非重复产物在无缓存时直接读取末页，校验末尾片段、最终页数和缓存写入量
+npm run benchmark:preview-memory -- --last
 ```
 
-推送到 `main` 或提交以 `main` 为目标的 PR 后，[CI 工作流](./.github/workflows/ci.yml)会在 Windows 和 macOS 上运行 ESLint、类型检查、前后端单测、构建和冒烟测试。Windows CI 还会运行 Electron 实窗验证。
+推送到 `main` 或提交以 `main` 为目标的 PR 后，[CI 工作流](./.github/workflows/ci.yml)会在 Windows 和 macOS 上运行 ESLint、类型检查、前后端单测、构建和冒烟测试。Windows CI 还会验证 Electron 无缓存末页读取和浏览器实窗。
 
 ---
 

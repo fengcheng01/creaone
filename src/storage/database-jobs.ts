@@ -172,7 +172,10 @@ export class DatabaseJobs {
     let first = false;
     if (job.type === 'page') {
       const params = new URLSearchParams(job.query);
-      first = !!preview && params.get('page') === '0' && (job.kind !== 'table' || (!params.get('q')?.trim() && !params.has('column')));
+      const page = params.get('page');
+      first = !!preview && (job.kind === 'table'
+        ? page === '0' && !params.get('q')?.trim() && !params.has('column')
+        : page === '0' || page === 'last');
       key = JSON.stringify([job.sessionId, job.kind, job.id,
         job.kind === 'diff' ? [params.get('source'), params.get('path')] : null]);
     }

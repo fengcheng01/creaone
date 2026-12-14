@@ -239,3 +239,52 @@ test('深层 JSON 冷跳中间页提前返回指定内容，边界与完整排�
   assert.throws(() => get(offsets.length), { code: 40001 });
   assert.equal(preview.length, 1);
 });
+
+test('无缓存直达末页保留转义、代理对和命令尾注，精确结果与常规分页一致', t => {
+  const { store, id, other, count, read } = fixture(t);
+  const text = '开头\n' + '构建🌱\r\n'.repeat(210000) +
+    'x'.repeat(32) + '\u0001\\\n🧭'.repeat(5000) + '"END"';
+  for (const [kind, data] of [
+    ['output', text],
+    ['output', { stdout: text, stderr: '提示\n已结束', exitCode: 0, meta: { ok: true } }],
+    ['args', { stdout: text, child: { value: '附录' } }],
+    ['output', { nested: [{ text }] }],
+  ]) {
+    const event = store.append(id, 'tool', kind === 'args' ? 'tool_call' : 'tool_result', { [kind]: data });
+    const expected = formatToolText(data);
+    const offsets = toolPageOffsets(expected);
+    const frames = [];
+    const last = artifactPage(store, id, kind, event, new URLSearchParams('page=last'),
+      undefined, value => frames.push(value.text));
+    assert.deepEqual(last, { pages: offsets.length, text: expected.slice(offsets.at(-1)) });
+    assert.equal(frames.length, data.nested ? 0 : 1);
+    if (frames.length) {
+      assert.ok(frames[0].isWellFormed() && frames[0].length <= 4096);
+      assert.ok(expected.endsWith(frames[0]));
+    }
+    assert.equal(count(), 0);
+    assert.throws(() => read(kind, event, 'last', {}, other), { code: 40401 });
+    assert.deepEqual(read(kind, event, offsets.length - 1), last);
+    assert.deepEqual(artifactPage(store, id, kind, event, new URLSearchParams('page=last'),
+      undefined, () => assert.fail('已缓存的末页无需发送临时片段')), last);
+    store.run('DELETE FROM artifact_blocks');
+  }
+  assert.throws(() => read('table', 'missing', 'last'), { code: 40001 });
+});
+
+test('大差异末尾片段按行截取，取消后释放游标，末页定位不写缓存', t => {
+  const { store, id, read, count } = fixture(t);
+  const diff = '+日志🌱\r\n'.repeat(260000) + '-END\r\n';
+  store.run("INSERT INTO file_snapshots VALUES('tail',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?)", id, diff, new Date().toISOString());
+  const params = { source: 'file_snapshot', path: 'file.ts' };
+  const get = show => artifactPage(store, id, 'diff', 'tail', new URLSearchParams({ ...params, page: 'last' }), undefined, show);
+  assert.throws(() => get(() => { throw new Error('abort'); }), /abort/);
+  store.db.exec('VACUUM');
+  const seen = [];
+  const last = get(frame => seen.push(frame.text));
+  assert.deepEqual(seen, ['+日志🌱\r\n'.repeat(159) + '-END\r\n']);
+  assert.equal(count(), 0);
+  assert.equal(last.text, '-END\r\n');
+  assert.deepEqual(read('diff', 'tail', last.pages - 1, params), last);
+  assert.throws(() => read('diff', 'tail', 'last', { ...params, path: 'other' }), { code: 40401 });
+});
