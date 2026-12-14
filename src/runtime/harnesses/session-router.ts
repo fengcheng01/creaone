@@ -503,7 +503,7 @@ export class SessionRouter {
     return aborted;
   }
 
-  recordSnapshot(sessionId: string, turnId: string, snapshot: Snapshot, source?: 'export' | 'restore') {
+  recordSnapshot(sessionId: string, turnId: string, snapshot: Snapshot, source?: 'export' | 'restore' | 'copy') {
     this.native.loop.recordSnapshot(sessionId, turnId, snapshot, source);
   }
 

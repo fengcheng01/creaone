@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { ApiError } from '../src/shared/errors.ts';
 import type { DeliverableResult } from '../src/shared/contract.ts';
 import { inspectDeliverable } from '../src/runtime/deliverables.ts';
-import { join } from 'node:path';
+import { basename, extname, join } from 'node:path';
 import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, Notification, safeStorage, shell, Tray } from 'electron';
@@ -139,6 +139,28 @@ function setupIpc() {
       return { opened: true };
     } catch {
       return { opened: false };
+    }
+  });
+  ipcMain.handle('creaone:save-version-as', async (event, sid: unknown, path: unknown, version: unknown, digest: unknown) => {
+    trusted(event);
+    if (typeof sid !== 'string' || typeof path !== 'string' || typeof version !== 'string' || typeof digest !== 'string' ||
+        path.length > 4096 || version.length > 256 || !/^[a-f0-9]{64}$/u.test(digest)) {
+      return { saved: false, message: '无效的文件参数' };
+    }
+    try {
+      const name = basename(path.replaceAll('\\', '/'));
+      const ext = extname(name);
+      const pick = await dialog.showSaveDialog(window!, {
+        title: '另存历史版本', buttonLabel: '保存副本',
+        defaultPath: basename(name, ext) + '-副本' + ext,
+        filters: ext ? [{ name: ext.slice(1).toUpperCase(), extensions: [ext.slice(1)] }] : undefined,
+      });
+      if (pick.canceled || !pick.filePath) return { saved: false };
+      // 目标路径只能来自用户在系统对话框中的选择，不能由网页或模型指定。
+      await runtime!.saveVersionAs(sid, path, version, digest, pick.filePath);
+      return { saved: true };
+    } catch (error) {
+      return { saved: false, message: error instanceof ApiError ? error.message : '无法另存文件，请检查目标目录' };
     }
   });
   ipcMain.handle('creaone:deliverable', async (event, sessionId: unknown, path: unknown, action: unknown, sheet?: unknown): Promise<DeliverableResult> => {

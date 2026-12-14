@@ -8859,3 +8859,23 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .source-task header button { flex: none; }
 .source-task header span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .source-task .source-step { background: var(--accent-soft); border-radius: var(--radius-sm); outline: 1px solid var(--accent); }
+
+/* 历史版本选择与文件找回 */
+.catalog-switch { display: flex; align-items: center; gap: 4px; margin-bottom: 10px; }
+.catalog-switch button { padding: 5px 9px; border-radius: var(--radius-sm); color: var(--text-secondary); }
+.catalog-switch button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.catalog-row > svg { margin: 7px; color: var(--text-muted); }
+.version-base { display: flex; align-items: center; gap: 10px; color: var(--text-secondary); white-space: nowrap; margin: 6px 0; }
+.version-base select, .version-save input {
+  flex: 1; min-width: 0; width: 100%; padding: 7px 9px; font: inherit;
+  background: var(--bg-panel); border: 1px solid var(--border-hairline);
+  color: var(--text-primary); border-radius: var(--radius-sm);
+}
+.version-base select { text-overflow: ellipsis; }
+.version-tag { float: left; margin: 0 6px 0 0; color: var(--accent); font: 600 11px/18px var(--font-mono); }
+.version-save > div { scroll-margin-block: 24px; }
+.version-save input { box-sizing: border-box; background: var(--bg-shell); margin: 4px 0 6px; }
+.version-save .version-actions { justify-content: flex-end; margin-top: 8px; }
+.version-save button[type=submit] { background: var(--accent); color: white; padding: 5px 10px; }
+.version-save button:first-child:not(:nth-last-child(2)) { margin-right: auto; }
+.version-save [role=alert] { color: var(--red); }

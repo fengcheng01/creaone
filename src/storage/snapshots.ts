@@ -8,6 +8,7 @@ import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
 import { hash, maxFileBytes, readFileState, replaceFile } from './file-state.ts';
 import type { FileState } from './file-state.ts';
+import { retainContent } from './version-content.ts';
 import { WriteJournal } from './write-journal.ts';
 export { readFileState, replaceFile } from './file-state.ts';
 
@@ -118,6 +119,9 @@ export class Snapshots {
           mkdirSync(dirname(backup), { recursive: true, mode: 0o700 });
           writeFileSync(backup, before.bytes, { flag: 'wx', mode: 0o600, flush: true });
         }
+        if (after && !outsideWorkspace && (!patch || (preview?.length ?? 0) > 16000)) {
+          retainContent(this.home, sessionId, afterHash, after.bytes);
+        }
         this.store.transaction(() => this.insert(row));
       } catch (error) {
         if (backup) rmSync(backup, { force: true });
@@ -193,10 +197,13 @@ export class Snapshots {
         mkdirSync(backupDirectory, { recursive: true, mode: 0o700 });
         writeFileSync(row.snapshotPath, before.bytes, { flag: 'wx', mode: 0o600, flush: true });
       }
+      if (!patch && !checkpoint && (personal || !outsideWorkspace)) {
+        retainContent(this.home, sessionId, row.afterHash, after.bytes);
+      }
       this.journal.prepare(sessionId, turnId, filePath, before, after, { id, json: JSON.stringify(row), checkpoint });
       this.store.transaction(() => {
         if (!checkpoint) this.insert(row);
-        replaceFile(path, after, check);
+        replaceFile(path, after, check, version?.currentHash === '');
         changed = true;
         this.journal.finish(id, 'applied', checkpoint);
       });

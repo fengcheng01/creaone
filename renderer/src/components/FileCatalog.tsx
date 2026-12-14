@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { File, FileArchive, FileCode2, FileImage, Files, FileSpreadsheet, FileText, FolderOpen, RefreshCw, Search } from "lucide-react";
+import { History, File, FileArchive, FileCode2, FileImage, Files, FileSpreadsheet, FileText, FolderOpen, RefreshCw, Search } from "lucide-react";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type { FileCatalog } from "../types/contract";
@@ -20,6 +20,7 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
   const [refresh, setRefresh] = useState(0);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
+  const [showDeleted, setShowDeleted] = useState(false);
   const [limit, setLimit] = useState(pageSize);
 
   useEffect(() => {
@@ -38,16 +39,22 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
     return () => { clearTimeout(timer); controller.abort(); };
   }, [sessionId, refresh, isStreaming, rightCollapsed, snapshots]);
 
+  const deleted = !!catalog?.deleted.length && showDeleted;
+  const files = deleted ? catalog?.deleted : catalog?.files;
   const matches = useMemo(() => {
     const needle = query.trim().replaceAll("\\", "/").toLowerCase();
-    return catalog?.files.filter(({ path }) => (!category || fileCategory(path) === category) &&
+    return files?.filter(({ path }) => (!category || fileCategory(path) === category) &&
       path.replaceAll("\\", "/").toLowerCase().includes(needle)) ?? [];
-  }, [catalog, category, query]);
+  }, [files, category, query]);
   const filtered = !!(category || query);
   return <section className="catalog" aria-label="会话产物">
-    <div className="panel-title">会话产物 {catalog && <span>{filtered ? matches.length + " / " : ""}{catalog.files.length}</span>}
+    <div className="panel-title">会话产物 {catalog && <span>{filtered ? matches.length + " / " : ""}{files?.length}</span>}
       <button type="button" disabled={busy} aria-label="刷新产物" title="刷新产物" onClick={() => setRefresh(n => n + 1)}><RefreshCw size={14} /></button>
     </div>
+    {!!catalog?.deleted.length && <div className="catalog-switch" role="group" aria-label="文件状态">
+      <button type="button" aria-pressed={!deleted} onClick={() => { setShowDeleted(false); setLimit(pageSize); }}>现有文件 {catalog.files.length}</button>
+      <button type="button" aria-pressed={deleted} onClick={() => { setShowDeleted(true); setLimit(pageSize); }}>已删除 {catalog.deleted.length}</button>
+    </div>}
     <div className="catalog-filter">
       <label><Search size={14} /><input type="search" aria-label="搜索文件名或路径" placeholder="搜索文件名或路径" value={query}
         onChange={e => { setQuery(e.target.value); setLimit(pageSize); }} /></label>
@@ -55,6 +62,7 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
         <option value="">全部类型</option>{categories.map(name => <option key={name}>{name}</option>)}
       </select>
     </div>
+    {deleted && <p>原路径下已找不到这些文件。点开查看可找回的版本。</p>}
     {error && <p role="alert">{error}</p>}
     {busy && <p role="status">正在整理会话文件…</p>}
     {catalog?.limited && <p>文件或历史内容较多，当前仅展示部分产物。</p>}
@@ -73,11 +81,11 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
           <span className="catalog-detail">
             <strong>{name}</strong>
             {!!parts.length && <span>{parts.join("/")}</span>}
-            <span><em data-source={source}>{labels[source]}</em>{fileSize(bytes)} · {date.format(modified)}</span>
+            <span><em data-source={source}>{labels[source]}</em>{deleted ? "最后记录" : fileSize(bytes)} · {date.format(modified)}</span>
           </span>
         </FileLink>
-        <button type="button" className="catalog-reveal" title="打开文件所在位置" aria-label={"定位 " + path}
-          onClick={() => run({ sessionId, path }, "reveal")}><FolderOpen size={15} /></button>
+        {deleted ? <History size={15} aria-hidden /> : <button type="button" className="catalog-reveal" title="打开文件所在位置" aria-label={"定位 " + path}
+          onClick={() => run({ sessionId, path }, "reveal")}><FolderOpen size={15} /></button>}
       </div>;
     })}
     {matches.length > limit && <button type="button" className="btn btn-subtle" onClick={() => setLimit(n => n + pageSize)}>显示更多（剩余 {matches.length - limit}）</button>}

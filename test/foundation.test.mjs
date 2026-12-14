@@ -326,7 +326,8 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
       ipcRenderer: { invoke: (...args) => args },
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'deliverable', 'downloadUpdate', 'getPlatformInfo', 'getRuntimeConfig', 'installUpdate', 'notifyApproval', 'openExternal', 'pickDirectory', 'setGlobalShortcut', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'deliverable', 'downloadUpdate', 'getPlatformInfo', 'getRuntimeConfig', 'installUpdate', 'notifyApproval', 'openExternal', 'pickDirectory', 'saveVersionAs', 'setGlobalShortcut', 'windowControl']);
+  assert.deepEqual(bridge.saveVersionAs('s', 'a.txt', 'v', 'h'), ['creaone:save-version-as', 's', 'a.txt', 'v', 'h']);
   assert.deepEqual(bridge.deliverable('s', 'a.txt', 'preview'), ['creaone:deliverable', 's', 'a.txt', 'preview']);
   assert.deepEqual(bridge.windowControl('minimize'), ['creaone:window', 'minimize']);
   assert.deepEqual(bridge.notifyApproval(), ['creaone:notify-approval']);

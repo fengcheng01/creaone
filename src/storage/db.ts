@@ -21,6 +21,7 @@ import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWith
 import { canonicalDirectory } from '../platform/paths.ts';
 import { compactPayload } from './artifact-view.ts';
 import { matchLogs } from './log-search.ts';
+import { indexFileSources } from './file-sources.ts';
 import { migrate } from './schema.ts';
 
 const interruptedWorkflow = '运行时退出，流水线已中止';
@@ -805,10 +806,10 @@ export class Store extends DatabaseConnection {
   }
 
   // 使用用户消息的 seq 作为排他游标。长轮次中的工具、审批和回复必须一起投影。
-  sourceTurn(id: string, turnId: string) {
-    this.session(id);
-    const start = this.get<{ seq: number }>(`SELECT seq FROM events WHERE session_id=? AND type='user_message'
-      AND payload_json ->> 'turnId'=? ORDER BY seq DESC LIMIT 1`, id, turnId);
+  sourceTurn(id: string, turnId: string, check?: () => void) {
+    indexFileSources(this, id, check);
+    const start = this.get<{ seq: number }>(`SELECT seq FROM file_sources WHERE session_id=? AND kind='task'
+      AND ref=? ORDER BY seq DESC LIMIT 1`, id, turnId);
     if (!start) throw new ApiError(40401, '未找到对应的任务记录');
     const next = this.get<{ seq: number }>(`SELECT seq FROM events WHERE session_id=? AND type='user_message'
       AND seq>? ORDER BY seq LIMIT 1`, id, start.seq);

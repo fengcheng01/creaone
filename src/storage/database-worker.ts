@@ -35,7 +35,16 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
     connection = store;
   }
   switch (job.type) {
-    case 'sourceTurn': return store.sourceTurn(job.sessionId, job.turnId);
+    case 'sourceTurn': return store.sourceTurn(job.sessionId, job.turnId, check);
+    case 'sourceIndex': {
+      const { indexFileSources } = await import('./file-sources.ts');
+      let pending = false;
+      indexFileSources(store, job.sessionId, check, scanned => {
+        pending = scanned >= 512 || yieldIndex();
+        return pending;
+      });
+      return { pending };
+    }
     case 'versions': {
       const { fileVersions } = await import('./file-versions.ts');
       return fileVersions(store, workerData, job.sessionId, job.path, check);
@@ -44,7 +53,9 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
     case 'versionBytes': {
       const { compareVersion, readVersion } = await import('./file-versions.ts');
       check();
-      return (job.type === 'compare' ? compareVersion : readVersion)(store, workerData, job.sessionId, job.path, job.version);
+      return job.type === 'compare'
+        ? compareVersion(store, workerData, job.sessionId, job.path, job.version, job.base)
+        : readVersion(store, workerData, job.sessionId, job.path, job.version);
     }
     case 'files': {
       const { sessionFiles } = await import('./session-files.ts');

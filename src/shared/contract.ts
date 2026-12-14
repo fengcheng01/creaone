@@ -614,7 +614,11 @@ export const setModelContextWindowSchema = z.strictObject({
 });
 
 export const schemas = {
-  versionFile: z.strictObject({ path: z.string().min(1).max(4096), version: id }),
+  versionFile: z.strictObject({ path: z.string().min(1).max(4096), version: id, base: id.optional() }),
+  createVersion: z.strictObject({
+    path: z.string().min(1).max(4096), version: id, destination: z.string().trim().min(1).max(4096).optional(),
+    versionHash: z.string().regex(/^[0-9a-f]{64}$/u),
+  }),
   restoreVersion: z.strictObject({
     path: z.string().min(1).max(4096), version: id,
     currentHash: z.string().regex(/^[0-9a-f]{64}$/u), versionHash: z.string().regex(/^[0-9a-f]{64}$/u),
@@ -1169,7 +1173,7 @@ export interface StreamEvents {
   tool_result: Turn & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; outputRef?: string; durationMs: number; code?: number };
   approval_required: Omit<PendingApprovalRecord, 'allowSession'> & { allowSession?: boolean };
   approval_resolved: Turn & ResolveApprovalResult;
-  snapshot_created: Turn & { source?: 'export' | 'restore'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
+  snapshot_created: Turn & { source?: 'export' | 'restore' | 'copy'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
   session_title_updated: { sessionId: string; title: string };
   task_usage: TaskUsage;
   turn_metrics: SseTurnMetricsPayload;
@@ -1208,7 +1212,7 @@ export interface RuntimeConfig {
 
 export interface FileVersion {
   id: string;
-  source: 'write' | 'export' | 'restore' | 'git' | 'before' | 'mention';
+  source: 'write' | 'export' | 'restore' | 'copy' | 'git' | 'before' | 'mention';
   createdAt: string;
   reverted?: boolean;
   version?: string;
@@ -1218,11 +1222,14 @@ export interface FileVersion {
 }
 
 export interface FileVersions {
+  path: string;
+  missing: boolean;
   items: FileVersion[];
   limited: boolean;
 }
 
 export interface VersionDiff {
+  missing?: boolean;
   currentHash: string;
   versionHash: string;
   currentBytes: number;
@@ -1239,6 +1246,7 @@ export interface SessionFile {
 }
 
 export interface FileCatalog {
+  deleted: SessionFile[];
   files: SessionFile[];
   limited: boolean;
 }
@@ -1260,6 +1268,9 @@ export type DeliverableAction = 'preview' | 'reveal' | 'openWith';
 export type DeliverableResult = { ok: true; info?: DeliverableInfo } | { ok: false; message: string };
 
 export interface CreaOneHostBridge {
+  saveVersionAs(sessionId: string, path: string, version: string, versionHash: string): Promise<{
+    saved: boolean; message?: string;
+  }>;
   deliverable(sessionId: string, path: string, action: DeliverableAction, sheet?: string): Promise<DeliverableResult>;
   getRuntimeConfig(): Promise<RuntimeConfig>;
   pickDirectory(): Promise<string | null>;

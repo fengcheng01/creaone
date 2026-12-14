@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { inspectDeliverable, resolveDeliverable } from '../src/runtime/deliverables.ts';
 import { DatabaseJobs } from '../src/storage/database-jobs.ts';
+import { indexFileSources, indexCheckpointPaths } from '../src/storage/file-sources.ts';
+import { replaceFile } from '../src/storage/file-state.ts';
 import { sessionFiles } from '../src/storage/session-files.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { exportSpreadsheet, exportWord } from '../src/tools/office-tools.ts';
@@ -200,6 +202,7 @@ test('Git 检查点按仓库相对路径定位子目录项目，读取前后版�
   writeFileSync(path, 'after');
   const checkpoint = await checkpoints.captureAfter(before, folder);
   assert.deepEqual(sessionFiles(store, home, id).files.map(f => f.path), ['a.md']);
+  assert.equal(indexCheckpointPaths(store, id), 0);
   const { items } = fileVersions(store, home, id, 'a.md');
   assert.equal(items.length, 2);
   for (const key of ['before', 'after']) {
@@ -208,4 +211,87 @@ test('Git 检查点按仓库相对路径定位子目录项目，读取前后版�
     assert.equal(file.bytes.toString(), key);
     await assert.rejects(readVersion(store, home, id, 'secret.md', version), { code: 40401 });
   }
+  store.updateCheckpointReverts(checkpoint.id, checkpoint.files.map(f => ({ ...f, reverted: true })));
+  assert.equal(indexCheckpointPaths(store, id), 1);
+  assert.equal(indexCheckpointPaths(store, id), 0);
+  assert.deepEqual(sessionFiles(store, home, id).files, []);
+});
+
+test('删除后可以直接比较两份文本记录，不把提及的示例或链接当成可恢复文件', async t => {
+  const { root, home, store, id } = fixture(t);
+  const snapshots = new Snapshots(store, home);
+  const { fileVersions, compareVersion } = await import('../src/storage/file-versions.ts');
+  const path = '变更.md';
+  snapshots.write(id, 'a', root, path, '第一版\n');
+  snapshots.write(id, 'b', root, path, '第二版\n');
+  snapshots.write(id, 'c', root, path, '第三版\n');
+  store.append(id, 'assistant', 'assistant_message', { content: '`missing.md`', turnId: 'a' });
+  rmSync(join(root, path));
+  const catalog = sessionFiles(store, home, id);
+  assert.deepEqual(catalog.files, []);
+  assert.deepEqual(catalog.deleted.map(f => f.path), [path]);
+  const { items, missing } = fileVersions(store, home, id, path);
+  assert.ok(missing);
+  const diff = await compareVersion(store, home, id, path, items[1].version, items[2].version);
+  assert.match(diff.diff, /-第一版\n\+第二版/);
+  assert.equal((await compareVersion(store, home, id, path, items[0].version)).missing, true);
+  symlinkSync(home, join(root, path), 'junction');
+  assert.deepEqual(sessionFiles(store, home, id).deleted, []);
+  await assert.rejects(compareVersion(store, home, id, path, items[1].version, items[2].version), { code: 40301 });
+});
+
+test('来源预热分批让出线程，前台请求可抢先查询并从已提交的批次继续', async t => {
+  const { home, store, id } = fixture(t);
+  store.transaction(() => {
+    for (let i = 0; i < 1200; i++) store.append(id, 'user', 'user_message', { turnId: 't' + i, content: String(i) });
+  });
+  const jobs = new DatabaseJobs(home);
+  const warm = () => jobs.run({ type: 'sourceIndex', sessionId: id });
+  const count = () => store.get('SELECT count(*) AS n FROM file_sources WHERE session_id=?', id).n;
+  try {
+    const [paused] = await Promise.all([warm(), jobs.run({ type: 'stats' })]);
+    assert.equal(paused.pending, true);
+    assert.ok(count() <= 512);
+    assert.deepEqual(await warm(), { pending: true });
+    assert.ok(count() >= 512 && count() <= 1024);
+    const turn = await jobs.run({ type: 'sourceTurn', sessionId: id, turnId: 't1199' });
+    assert.equal(turn[0].payload.content, '1199');
+    assert.equal(count(), 1200);
+    assert.deepEqual(await warm(), { pending: false });
+  } finally { await jobs.close(); }
+});
+
+test('来源索引在取消后按批继续，重开数据库与追加事件不重复扫描，改写和删除会使旧记录失效', t => {
+  const { home, store, id } = fixture(t);
+  store.transaction(() => {
+    for (let i = 0; i < 600; i++) store.append(id, 'user', 'user_message', { turnId: 't' + i, content: String(i) });
+  });
+  let count = 0;
+  assert.throws(() => indexFileSources(store, id, () => { if (++count === 220) throw new Error('cancelled'); }), /cancelled/);
+  assert.equal(indexFileSources(store, id), 600 - 128);
+  assert.equal(indexFileSources(store, id), 0);
+  const again = new Store(home, true);
+  try {
+    assert.equal(indexFileSources(again, id), 0);
+    const last = store.append(id, 'assistant', 'assistant_message', { turnId: 't599', content: '`new.txt`' });
+    assert.equal(indexFileSources(again, id), 1);
+    store.run("UPDATE events SET payload_json=? WHERE id=?", JSON.stringify({ turnId: 't599', content: '`changed.txt`' }), last);
+    assert.equal(indexFileSources(again, id), 1);
+    const refs = () => again.all("SELECT path FROM file_sources WHERE session_id=? AND kind='mention'", id);
+    assert.equal(refs().length, 1);
+    assert.match(refs()[0].path, /changed\.txt$/u);
+    store.run('DELETE FROM events WHERE id=?', last);
+    assert.equal(refs().length, 0);
+    store.deleteSession(id);
+    assert.equal(again.get('SELECT count(*) AS n FROM file_sources WHERE session_id=?', id).n, 0);
+    assert.equal(again.get('SELECT count(*) AS n FROM file_source_progress WHERE session_id=?', id).n, 0);
+  } finally { again.close(); }
+});
+
+test('找回只新建文件，校验后出现的同名文件也不会被替换', t => {
+  const { root, file } = fixture(t);
+  const path = join(root, 'race.txt');
+  assert.throws(() => replaceFile(path, { bytes: Buffer.from('new'), mode: 0o600 },
+    () => writeFileSync(path, 'keep me'), true), { code: 40901 });
+  assert.equal(file('race.txt').stat.size, 7);
 });

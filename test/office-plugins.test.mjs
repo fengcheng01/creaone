@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -42,7 +42,7 @@ function sandbox(t) {
       assert.equal(result.code, 0, JSON.stringify(result));
       return result.data;
     };
-    return { api, request, async connect(id) {
+    return { api, request, runtime, async connect(id) {
       return stream(await fetch(baseUrl + '/sessions/' + id + '/stream', {
         headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(8000),
       }));
@@ -405,7 +405,7 @@ test('个人文件比较与恢复使用双哈希校验，保留恢复前的版�
   const second = readFileSync(filePath);
   const history = () => api(route + '/versions?path=' + path);
   const { items } = await history();
-  const version = items.find(item => item.version).version;
+  const version = items.at(-1).version;
   const comparison = await api(route + '/versions/compare', 'POST', { path, version });
   const { currentHash, versionHash } = comparison;
   assert.equal(comparison.diff, undefined);
@@ -424,4 +424,43 @@ test('个人文件比较与恢复使用双哈希校验，保留恢复前的版�
   assert.ok(restored);
   await api('/snapshots/' + restored.id + '/revert', 'POST', {});
   assert.deepEqual(readFileSync(filePath), second);
+});
+
+test('已删除的单次 Office 导出可找回、另存并去重，禁止覆盖和会话越界', async t => {
+  const { start, project, home } = sandbox(t);
+  const { api, request, runtime } = await start();
+  const { id } = await api('/sessions', 'POST', { workspaceId: 'personal', scene: 'office' });
+  const route = '/sessions/' + id;
+  const path = 'out.xlsx';
+  const { filePath } = await api(route + '/export/excel', 'POST', { title: 'out', columns: ['数量'], rows: [{ 数量: 1 }] });
+  const original = readFileSync(filePath);
+  rmSync(filePath);
+  const catalog = await api(route + '/files');
+  assert.deepEqual(catalog.deleted.map(f => f.path), [path]);
+  const { items } = await api(route + '/versions?path=' + path);
+  const version = items[0].version;
+  const { versionHash } = await api(route + '/versions/compare', 'POST', { path, version });
+  const make = (destination, digest = versionHash) => request(route + '/versions/create', 'POST', { path, version, versionHash: digest, destination });
+  assert.equal((await make('../escape.xlsx')).code, 40301);
+  assert.equal((await make('wrong.docx')).code, 40301);
+  assert.equal((await make('copy.xlsx', '0'.repeat(64))).code, 40901);
+  assert.equal((await make('copy.xlsx')).code, 0);
+  assert.deepEqual(readFileSync(join(home, 'exports', id, 'copy.xlsx')), original);
+  assert.equal((await make('copy.xlsx')).code, 40901);
+  assert.equal(existsSync(filePath), false);
+  rmSync(dirname(filePath), { recursive: true });
+  assert.ok((await api(route + '/files')).deleted.some(file => file.path === path));
+  assert.equal((await make()).code, 0);
+  assert.deepEqual(readFileSync(filePath), original);
+  assert.equal((await make()).code, 40901);
+  const outside = join(project, '另存.xlsx');
+  await runtime.saveVersionAs(id, path, version, versionHash, outside);
+  assert.deepEqual(readFileSync(outside), original);
+  await assert.rejects(runtime.saveVersionAs(id, path, version, versionHash, outside), { code: 40901 });
+  await assert.rejects(runtime.saveVersionAs(id, path, version, versionHash, join(home, 'x.xlsx')), { code: 40301 });
+  const copies = join(home, 'version-content', id);
+  assert.equal(readdirSync(copies).length, 1);
+  await api(route, 'DELETE');
+  assert.equal(existsSync(copies), false);
+  assert.deepEqual(readFileSync(outside), original);
 });

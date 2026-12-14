@@ -3,11 +3,11 @@ import { mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { join } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
 import { resolveDeliverable } from './deliverables.ts';
 import { listenLoopback } from '../platform/loopback.ts';
-import { dataHome, fileInfo, isPortablePathSegment, workspacePath } from '../platform/paths.ts';
+import { dataHome, fileInfo, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
 import {
   agentConfigPatchSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
   checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, desktopConfigPatchSchema, emptyBodySchema, mergeTaskSchema,
@@ -28,7 +28,7 @@ import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../storage/a
 import { publicAgentTask, Store } from '../storage/db.ts';
 import type { StoredAcpHarness } from '../storage/db.ts';
 import { GitCheckpoints } from '../storage/git-checkpoints.ts';
-import { hash } from '../storage/file-state.ts';
+import { hash, replaceFile } from '../storage/file-state.ts';
 import { Snapshots } from '../storage/snapshots.ts';
 import { McpManager } from '../tools/mcp-manager.ts';
 import { exportExcelToWorkspace, exportWordToWorkspace } from '../tools/office-tools.ts';
@@ -87,6 +87,7 @@ export interface Runtime {
   config: RuntimeConfig;
   /** 桌面宿主启动时据此注册全局唤起快捷键。 */
   desktopConfig(): DesktopConfig;
+  saveVersionAs(sid: string, path: string, version: string, digest: string, destination: string): Promise<void>;
   deliverable(sessionId: string, path: string): ReturnType<typeof resolveDeliverable>;
   close(): Promise<void>;
 }
@@ -191,7 +192,7 @@ export async function startRuntime({
     const sessions = new Set(store.sessions().map(session => session.id));
     attachments.sweep(30, id => sessions.has(id));
     // 删除会话时清理快照与导出目录是后来才补的：启动时清扫历史残留，只动会话已不存在的目录。
-    for (const kind of ['snapshots', 'exports']) {
+    for (const kind of ['snapshots', 'exports', 'version-content']) {
       for (const name of subdirectories(join(home, kind))) {
         if (isPortablePathSegment(name) && !sessions.has(name)) removeSessionFiles(name);
       }
@@ -278,6 +279,31 @@ export async function startRuntime({
     }, delay).unref();
   }
 
+  // 只预热当前长会话。切换会话时取消旧批次，前台查询到达时在批次边界让出线程。
+  let sourceWarmup: AbortController | undefined;
+  function warmFileSources(sessionId?: string) {
+    sourceWarmup?.abort();
+    sourceWarmup = undefined;
+    if (!sessionId || shutdown.signal.aborted) return;
+    const controller = sourceWarmup = new AbortController();
+    const { signal } = controller;
+    let timer: NodeJS.Timeout;
+    const schedule = (delay: number) => {
+      if (signal.aborted) return;
+      timer = setTimeout(async () => {
+        if (mutations || compacting || jobs.foregroundBusy || agent.isActive(sessionId)) return schedule(150);
+        try {
+          const result = await jobs.run({ type: 'sourceIndex', sessionId }, signal) as { pending: boolean };
+          if (result.pending) schedule(30);
+        } catch {
+          // 会话可能已删除。下次打开时从已提交的游标继续。
+        }
+      }, delay).unref();
+    };
+    signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    schedule(250);
+  }
+
   async function queryDatabase(res: ServerResponse, job: DatabaseJob, preview?: (value: ArtifactPreview) => void) {
     const controller = new AbortController();
     const cancel = () => controller.abort();
@@ -341,7 +367,7 @@ export async function startRuntime({
   /** 仅清理运行时目录下属于该会话的快照备份与导出文件。 */
   function removeSessionFiles(id: string) {
     if (!isPortablePathSegment(id)) return;
-    for (const kind of ['snapshots', 'exports']) {
+    for (const kind of ['snapshots', 'exports', 'version-content']) {
       try {
         const directory = workspacePath(home, join(kind, id), true);
         if (fileInfo(directory)?.isDirectory()) rmSync(directory, { recursive: true, force: true });
@@ -683,6 +709,7 @@ export async function startRuntime({
             if (typeof payload.turnId === 'string') turnIds.add(payload.turnId);
           }
           send(res, { ...page, usage: budgets.list(id, [...turnIds]) });
+          if (compact && cursor === null) warmFileSources(page.before ? id : undefined);
           if (compact && page.events.some(({ payload }) => payload.argsRef || payload.outputRef)) {
             // 预热失败不影响历史消息，真正打开产物时仍会正常重试。
             void jobs.preparePreview().catch(() => {});
@@ -833,8 +860,11 @@ export async function startRuntime({
         store.session(id);
         return send(res, comparison);
       }
-      if (count === 4 && id && action === 'versions' && method === 'POST' && nested === 'restore') {
-        const { path, version, currentHash, versionHash } = await readBody(req, schemas.restoreVersion);
+      if (count === 4 && id && action === 'versions' && method === 'POST' && (nested === 'restore' || nested === 'create')) {
+        const input = nested === 'restore' ? await readBody(req, schemas.restoreVersion) : await readBody(req, schemas.createVersion);
+        const { path, version, versionHash } = input;
+        const currentHash = 'currentHash' in input ? input.currentHash : '';
+        const destination = 'destination' in input ? input.destination : undefined;
         assertSessionAvailable(id);
         if (versionHash === currentHash) throw badRequest();
         const saved = await queryDatabase(res, { type: 'versionBytes', sessionId: id, path, version }) as {
@@ -848,16 +878,34 @@ export async function startRuntime({
           throw new ApiError(40301, '工作空间有运行中的任务，请结束后再恢复版本');
         }
         const root = store.workspace(workspaceId).rootPath;
-        const { target } = resolveDeliverable(store, home, id, path);
+        const source = sessionFileTarget(root, home, id, path);
         const bytes = Buffer.from(saved.bytes);
-        if (target !== saved.target || hash({ bytes, mode: 0 }) !== versionHash) {
+        if (source !== saved.target || hash({ bytes, mode: 0 }) !== versionHash) {
           throw new ApiError(40901, '文件或历史副本已变化，请重新比较');
+        }
+        const base = root ?? join(home, 'exports', id);
+        if (destination) {
+          const parts = destination.split(/[\\/]/u);
+          if ((!root && parts.length !== 1) || parts.some(part => !isPortablePathSegment(part) || /^\.git$/iu.test(part)) ||
+              extname(destination).toLowerCase() !== extname(source).toLowerCase()) {
+            throw new ApiError(40301, '请输入当前工作空间内的相对路径，保留原文件扩展名');
+          }
+        }
+        const target = destination ? sessionFileTarget(root, home, id, destination) : source;
+        if (nested === 'create') {
+          if (fileInfo(target)) throw new ApiError(40901, '目标已存在，请更换文件名或刷新列表');
+          if (relative(base, target).split(/[\\/]/u).some(part => /^\.git$/iu.test(part))) throw badRequest();
+          if (!fileInfo(dirname(target))) {
+            if (destination) throw new ApiError(40401, '另存目录不存在，请选择已有目录');
+            mkdirSync(dirname(target), { recursive: true });
+            if (sessionFileTarget(root, home, id, path) !== target) throw badRequest();
+          }
         }
         const turnId = randomUUID();
         const snapshot = snapshots.write(id, turnId, root, target,
           bytes, undefined, false, undefined, { personalExport: !root, currentHash });
-        if (snapshot.id) agent.recordSnapshot(id, turnId, snapshot, 'restore');
-        return send(res, { restored: true });
+        if (snapshot.id) agent.recordSnapshot(id, turnId, snapshot, destination ? 'copy' : 'restore');
+        return send(res, { restored: true, path: relative(base, target) });
       }
       if (count === 4 && id && action === 'write-recovery' && nested && method === 'POST') {
         const input = await readBody(req, schemas.recoverWrite);
@@ -1068,12 +1116,35 @@ export async function startRuntime({
   return {
     config: { baseUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + prefix, token },
     desktopConfig: () => store.desktopConfig(),
+    async saveVersionAs(sid, path, version, digest, destination) {
+      const saved = await jobs.run({ type: 'versionBytes', sessionId: sid, path, version }) as { target: string; bytes: Uint8Array };
+      const { workspaceId } = store.session(sid);
+      assertSessionNotDeleting(sid, workspaceId);
+      const root = store.workspace(workspaceId).rootPath;
+      const bytes = Buffer.from(saved.bytes);
+      if (sessionFileTarget(root, home, sid, path) !== saved.target || hash({ bytes, mode: 0 }) !== digest) {
+        throw new ApiError(40901, '历史副本已变化，请重新选择');
+      }
+      if (!isAbsolute(destination) || extname(saved.target).toLowerCase() !== extname(destination).toLowerCase() ||
+          destination.split(/[\\/]/u).some(part => /^\.git$/iu.test(part))) {
+        throw new ApiError(40301, '请选择普通文件路径并保留原扩展名');
+      }
+      const checked = () => resolveHostPath(null, destination, {
+        protectedHome: home, allowMissing: true, allowOutside: true, rejectLinks: true,
+      }).target;
+      const target = checked();
+      if (fileInfo(target)) throw new ApiError(40901, '所选文件已存在，请更换文件名');
+      replaceFile(target, { bytes, mode: 0o600 }, () => {
+        if (checked() !== target) throw new ApiError(40901, '目标目录已变化');
+      }, true);
+    },
     deliverable: (sessionId, path) => resolveDeliverable(store, home, sessionId, path),
     close() {
       closing ??= (async () => {
         island.close();
         shutdown.abort();
         clearTimeout(indexTimer);
+        sourceWarmup?.abort();
         streams.close();
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
         server.closeAllConnections();

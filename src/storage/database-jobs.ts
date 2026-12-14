@@ -5,9 +5,9 @@ import { ApiError } from '../shared/errors.ts';
 export type DatabaseJob =
   | { type: 'page'; sessionId: string; kind: 'args' | 'output' | 'diff' | 'table'; id: string; query: string }
   | { type: 'versions'; sessionId: string; path: string }
-  | { type: 'compare' | 'versionBytes'; sessionId: string; path: string; version: string }
+  | { type: 'compare' | 'versionBytes'; base?: string; sessionId: string; path: string; version: string }
   | { type: 'sourceTurn'; sessionId: string; turnId: string }
-  | { type: 'files'; sessionId: string }
+  | { type: 'files' | 'sourceIndex'; sessionId: string }
   | { type: 'search'; workspaceId?: string; query: string }
   | { type: 'stats' | 'compact' | 'index' | 'prepare' };
 
@@ -204,7 +204,9 @@ export class DatabaseJobs {
     // 第一个槽取消整个请求，第二个槽要求索引在记录结束后、预览在首屏后让出资源。
     const activeIndex = this.index?.current?.job.type === 'index' && this.index.current.flag;
     if (activeIndex && job.type !== 'index') Atomics.store(activeIndex, 1, 1);
-    const flag = signal || preview || job.type === 'index' ? new Int32Array(new SharedArrayBuffer(8)) : undefined;
+    const source = this.search.current;
+    if (source?.job.type === 'sourceIndex' && source.flag && job.type !== 'index') Atomics.store(source.flag, 1, 1);
+    const flag = signal || preview || job.type === 'index' || job.type === 'sourceIndex' ? new Int32Array(new SharedArrayBuffer(8)) : undefined;
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
     const request = { job, key, flag, resolve, reject, preview, first };
     const abort = () => {

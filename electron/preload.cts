@@ -3,6 +3,7 @@ type Progress = import('../src/shared/contract.ts').UpdateDownloadProgress;
 const { contextBridge, ipcRenderer } = require('electron') as typeof import('electron');
 
 const bridge: Host = {
+  saveVersionAs: (...args) => ipcRenderer.invoke('creaone:save-version-as', ...args),
   deliverable: (...args) => ipcRenderer.invoke('creaone:deliverable', ...args),
   getRuntimeConfig: () => ipcRenderer.invoke('creaone:runtime'),
   pickDirectory: () => ipcRenderer.invoke('creaone:directory'),

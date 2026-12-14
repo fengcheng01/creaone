@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, linkSync, openSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileInfo } from '../platform/paths.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -37,7 +37,7 @@ export function readFileState(file: string, limit = maxFileBytes): FileState {
   }
 }
 
-export function replaceFile(path: string, next: FileState, check?: () => void): void {
+export function replaceFile(path: string, next: FileState, check?: () => void, exclusive = false): void {
   if (!next) {
     check?.();
     rmSync(path, { force: true });
@@ -47,7 +47,13 @@ export function replaceFile(path: string, next: FileState, check?: () => void): 
   try {
     writeFileSync(staging, next.bytes, { flag: 'wx', mode: next.mode, flush: true });
     check?.();
-    renameSync(staging, path);
+    if (exclusive) {
+      // 发布完全写好的文件。即使在最后一次校验后出现同名目标，也不能替换。
+      try { linkSync(staging, path); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new ApiError(40901, '目标已存在，请更换文件名');
+        throw error;
+      }
+    } else renameSync(staging, path);
   } finally {
     rmSync(staging, { force: true });
   }

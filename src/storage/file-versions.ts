@@ -1,12 +1,13 @@
-import { join, relative, resolve, sep } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { applyPatch, formatPatch, structuredPatch } from 'diff';
-import { isPortablePathSegment, resolveSessionFile, within, workspacePath } from '../platform/paths.ts';
+import { fileInfo, isPortablePathSegment, sessionFileTarget, within, workspacePath } from '../platform/paths.ts';
 import type { FileVersion, FileVersions, VersionDiff } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
 import { readFileState, hash } from './file-state.ts';
 import { detectGitRepo, git } from './git-checkpoints.ts';
-import { mentionedFiles } from './session-files.ts';
+import { indexCheckpointPaths, indexFileSources, sourcePath } from './file-sources.ts';
+import { hasContent, readContent } from './version-content.ts';
 
 const limit = 20 * 1024 * 1024;
 const unavailable = () => new ApiError(40401, '此版本没有可用的文件副本');
@@ -20,51 +21,27 @@ const fields = `id,turn_id AS turn,substr(diff_text,1,4)='====' AS patch,before_
 
 function locate(store: Store, home: string, sid: string, path: string) {
   const root = store.workspace(store.session(sid).workspaceId).rootPath;
-  const { target } = resolveSessionFile(root, home, sid, path);
+  const target = sessionFileTarget(root, home, sid, path);
   return { root, target, name: root ? relative(root, target) : target };
 }
 
 export function fileVersions(store: Store, home: string, sid: string, path: string, check?: () => void): FileVersions {
   const { root, target, name } = locate(store, home, sid, path);
   const items: FileVersion[] = [];
-  const tasks = new Map<string, string>();
-  const calls = new Map<string, string>();
-  const sources = new Map<string, 'export' | 'restore'>();
-  const mentions = new Map<string, FileVersion>();
   const max = 200;
-  let limited = false;
-  // 只在切换到版本页时读取历史来源，跳过工具正文与大段差异。
-  for (const row of store.db.prepare(`SELECT e.type,e.created_at AS created,e.id,
-      CASE WHEN octet_length(s.summary)<=1048576 THEN s.summary
-        WHEN octet_length(e.payload_json)<=CASE WHEN e.type='tool_result' THEN 16384 ELSE 1048576 END THEN e.payload_json END AS body
-    FROM events e LEFT JOIN event_summaries s ON s.event_id=e.id
-    WHERE e.session_id=? AND e.type IN ('user_message','assistant_message','snapshot_created','tool_result') ORDER BY e.seq DESC`).iterate(sid)) {
-    check?.();
-    if (typeof row.body !== 'string') {
-      if (row.type === 'assistant_message') limited = true;
-      continue;
-    }
-    const data = JSON.parse(row.body);
-    if (row.type === 'tool_result' && data?.ok && typeof data.callId === 'string') {
-      if (typeof data.output?.snapshotId === 'string') calls.set(data.output.snapshotId, data.callId);
-      if (typeof data.output?.filePath === 'string' && relative(target, data.output.filePath) === '') {
-        calls.set('export:' + data.turnId, data.callId);
-      }
-    }
-    if (row.type === 'snapshot_created' && (data?.source === 'export' || data?.source === 'restore')) {
-      sources.set(data.snapshot?.id, data.source);
-    }
-    if (typeof data?.turnId !== 'string' || typeof data.content !== 'string') continue;
-    if (row.type === 'user_message') tasks.set(data.turnId, data.content.trim().slice(0, 100));
-    if (row.type !== 'assistant_message' || mentions.has(data.turnId)) continue;
-    for (const input of mentionedFiles(data.content)) {
-      if (relative(target, resolve(root ?? join(home, 'exports', sid), input.replaceAll('\\', '/'))) !== '') continue;
-      if (mentions.size < max) mentions.set(data.turnId, {
-        id: String(row.id), source: 'mention', createdAt: String(row.created), turnId: data.turnId,
-      });
-      else limited = true;
-      break;
-    }
+  indexFileSources(store, sid, check);
+  const limited = !!store.get("SELECT 1 FROM file_sources WHERE session_id=? AND kind='skipped' LIMIT 1", sid);
+  const lookup = store.db.prepare('SELECT value FROM file_sources WHERE session_id=? AND kind=? AND ref=? ORDER BY seq DESC LIMIT 1');
+  const value = (kind: string, ref: string) => lookup.get(sid, kind, ref)?.value as string | undefined;
+  const call = store.db.prepare("SELECT value FROM file_sources WHERE session_id=? AND kind='export' AND ref=? AND path=? LIMIT 1");
+  const mentions = new Map<string, FileVersion>();
+  const matches = store.db.prepare(`SELECT turn_id,ref,created_at FROM file_sources
+    WHERE session_id=? AND path IN (?,?) AND kind='mention' ORDER BY seq DESC LIMIT ?`);
+  for (const row of matches.iterate(sid, target, root ? target : sourcePath(null, relative(join(home, 'exports', sid), target)), max + 1)) {
+    const turn = String(row.turn_id);
+    if (turn && !mentions.has(turn)) mentions.set(turn, {
+      id: String(row.ref), source: 'mention', createdAt: String(row.created_at), turnId: turn,
+    });
   }
   const rows = store.all<Revision>(`SELECT ` + fields + ` FROM file_snapshots
     WHERE session_id=? AND file_path=? ORDER BY rowid DESC LIMIT ?`, sid, name, max + 1);
@@ -74,10 +51,12 @@ export function fileVersions(store: Store, home: string, sid: string, path: stri
   for (const row of rows) if (row.backup && row.before) copies.set(row.before, 'backup:' + row.id);
   for (const row of rows) {
     check?.();
+    const source = value('snapshot', row.id);
+    const content = row.after && hasContent(home, sid, row.after) ? 'content:' + row.id : undefined;
     const common = { createdAt: row.created, reverted: Boolean(row.reverted) };
     items.push({
-      ...common, id: row.id, turnId: row.turn, source: sources.get(row.id) ?? 'write', version: copies.get(row.after) ?? (row.patch && row.after ? 'patch:' + row.id : undefined),
-      callId: calls.get(row.id) ?? calls.get('export:' + row.turn),
+      ...common, id: row.id, turnId: row.turn, source: source === 'export' || source === 'restore' || source === 'copy' ? source : 'write', version: content ?? copies.get(row.after) ?? (row.patch && row.after ? 'patch:' + row.id : undefined),
+      callId: value('call', row.id) ?? (call.get(sid, row.turn, target)?.value as string | undefined),
     });
     if (row.backup && !writes.has(row.before)) {
       items.push({ ...common, id: 'before:' + row.id, source: 'before', version: 'backup:' + row.id });
@@ -85,13 +64,13 @@ export function fileVersions(store: Store, home: string, sid: string, path: stri
     }
   }
   if (root) {
+    indexCheckpointPaths(store, sid, check);
     const repo = store.get<{ repo: string }>('SELECT repo_root AS repo FROM git_checkpoints WHERE session_id=? ORDER BY rowid DESC LIMIT 1', sid)?.repo;
     if (repo && within(repo, root)) {
       const key = relative(repo, target).split(sep).join('/');
       const changes = store.db.prepare(`SELECT c.id,c.turn_id AS turn,c.created_at AS created,c.reverted,
-        f.value ->> 'isNew' AS is_new,f.value ->> 'isDeleted' AS deleted,f.value ->> 'reverted' AS undone
-        FROM git_checkpoints c,json_each(c.files_json) f WHERE c.session_id=? AND c.repo_root=?
-        AND c.after_tree IS NOT NULL AND f.value ->> 'filePath'=? ORDER BY c.rowid DESC LIMIT ?`);
+        f.is_new,f.deleted,f.undone FROM file_checkpoint_paths f JOIN git_checkpoints c ON c.id=f.checkpoint_id
+        WHERE f.session_id=? AND c.repo_root=? AND c.after_tree IS NOT NULL AND f.path=? ORDER BY c.rowid DESC LIMIT ?`);
       for (const row of changes.iterate(sid, repo, key, max + 1)) {
         check?.();
         const common = { createdAt: String(row.created), reverted: Boolean(row.reverted || row.undone) };
@@ -105,19 +84,20 @@ export function fileVersions(store: Store, home: string, sid: string, path: stri
   items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   for (const item of items) {
     if (!item.turnId) continue;
-    item.task = tasks.get(item.turnId);
+    item.task = value('task', item.turnId);
     if (item.task === undefined) delete item.turnId;
   }
-  return { items: items.slice(0, max), limited: limited || items.length > max };
+  return { path: relative(root ?? join(home, 'exports', sid), target), missing: !fileInfo(target), items: items.slice(0, max), limited: limited || items.length > max };
 }
 
 export async function readVersion(store: Store, home: string, sid: string, path: string, version: string) {
   const { root, target, name } = locate(store, home, sid, path);
   const [type, id, extra] = version.split(':');
   if (extra !== undefined || !id || !isPortablePathSegment(id)) throw unavailable();
-  if (type === 'backup' || type === 'patch') {
+  if (type === 'backup' || type === 'patch' || type === 'content') {
     const row = store.get<Revision>('SELECT ' + fields + ' FROM file_snapshots WHERE id=? AND session_id=? AND file_path=?', id, sid, name);
     if (!row || !isPortablePathSegment(row.turn)) throw unavailable();
+    if (type === 'content') return { target, bytes: readContent(home, sid, row.after) };
     let before: Buffer = Buffer.alloc(0);
     if (row.before) {
       if (!row.backup) throw unavailable();
@@ -158,11 +138,15 @@ export async function readVersion(store: Store, home: string, sid: string, path:
   return { target, bytes };
 }
 
-export async function compareVersion(store: Store, home: string, sid: string, path: string, version: string): Promise<VersionDiff> {
+export async function compareVersion(store: Store, home: string, sid: string, path: string, version: string, base?: string): Promise<VersionDiff> {
   const { target, bytes } = await readVersion(store, home, sid, path, version);
   if (locate(store, home, sid, path).target !== target) throw invalid();
-  const current = readFileState(target, limit);
-  if (!current) throw invalid();
+  if (base === version) {
+    const digest = hash({ bytes, mode: 0 });
+    return { currentHash: digest, versionHash: digest, currentBytes: bytes.length, versionBytes: bytes.length };
+  }
+  const current = base ? { bytes: (await readVersion(store, home, sid, path, base)).bytes, mode: 0 } : readFileState(target, limit);
+  if (!current) return { missing: true, currentHash: '', currentBytes: 0, versionHash: hash({ bytes, mode: 0 }), versionBytes: bytes.length };
   const result: VersionDiff = {
     currentHash: hash(current), versionHash: hash({ bytes, mode: 0 }),
     currentBytes: current.bytes.length, versionBytes: bytes.length,
@@ -172,7 +156,7 @@ export async function compareVersion(store: Store, home: string, sid: string, pa
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   let from: string, to: string;
   try { from = decoder.decode(current.bytes); to = decoder.decode(bytes); } catch { return result; }
-  const patch = structuredPatch('当前文件', '所选版本', from, to, undefined, undefined, { timeout: 350, context: 2 });
+  const patch = structuredPatch(base ? '基准版本' : '当前文件', '所选版本', from, to, undefined, undefined, { timeout: 350, context: 2 });
   if (!patch) return result;
   const formatted = formatPatch(patch);
   const diff = formatted.slice(formatted.indexOf('@@ '));

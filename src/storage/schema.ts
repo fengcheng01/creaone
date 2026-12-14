@@ -167,6 +167,45 @@ const schema = /* sql */ `
     graph_snapshot_json TEXT, runtime_visual_json TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS file_checkpoint_pending (
+    checkpoint_id TEXT PRIMARY KEY REFERENCES git_checkpoints(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL, token TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS file_checkpoint_queue ON file_checkpoint_pending(session_id);
+  CREATE TABLE IF NOT EXISTS file_checkpoint_paths (
+    checkpoint_id TEXT NOT NULL REFERENCES git_checkpoints(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL, path TEXT NOT NULL, is_new INTEGER NOT NULL, deleted INTEGER NOT NULL, undone INTEGER NOT NULL,
+    PRIMARY KEY(checkpoint_id,path)
+  );
+  CREATE INDEX IF NOT EXISTS file_checkpoint_lookup ON file_checkpoint_paths(session_id,path);
+  CREATE TRIGGER IF NOT EXISTS queue_file_checkpoint AFTER INSERT ON git_checkpoints WHEN new.after_tree IS NOT NULL BEGIN
+    INSERT OR REPLACE INTO file_checkpoint_pending VALUES(new.id,new.session_id,hex(randomblob(12)));
+  END;
+  CREATE TRIGGER IF NOT EXISTS refresh_file_checkpoint AFTER UPDATE OF files_json,after_tree,session_id ON git_checkpoints BEGIN
+    INSERT OR REPLACE INTO file_checkpoint_pending VALUES(new.id,new.session_id,hex(randomblob(12)));
+  END;
+  CREATE TABLE IF NOT EXISTS file_source_progress (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, seq INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS file_sources (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
+    kind TEXT NOT NULL, path TEXT NOT NULL, turn_id TEXT NOT NULL, ref TEXT NOT NULL, value TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS file_sources_seq ON file_sources(session_id,seq DESC);
+  CREATE INDEX IF NOT EXISTS file_sources_path ON file_sources(session_id,path,kind,seq DESC);
+  CREATE INDEX IF NOT EXISTS file_sources_ref ON file_sources(session_id,kind,ref,seq DESC);
+  CREATE INDEX IF NOT EXISTS snapshots_path ON file_snapshots(session_id,file_path);
+  CREATE TRIGGER IF NOT EXISTS file_sources_remove AFTER DELETE ON events BEGIN
+    DELETE FROM file_sources WHERE session_id=old.session_id AND seq=old.seq;
+  END;
+  CREATE TRIGGER IF NOT EXISTS file_sources_edit AFTER UPDATE OF payload_json,type,seq,session_id,id ON events BEGIN
+    DELETE FROM file_sources WHERE session_id=old.session_id AND seq=old.seq;
+    UPDATE file_source_progress SET seq=new.seq-1 WHERE session_id=new.session_id AND seq>=new.seq;
+  END;
+  CREATE TRIGGER IF NOT EXISTS file_sources_insert AFTER INSERT ON events
+    WHEN EXISTS(SELECT 1 FROM file_source_progress WHERE session_id=new.session_id AND seq>=new.seq)
+    BEGIN UPDATE file_source_progress SET seq=new.seq-1 WHERE session_id=new.session_id; END;
   CREATE TABLE IF NOT EXISTS event_summaries (
     event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE, summary TEXT NOT NULL
   );
@@ -246,7 +285,10 @@ export function migrate(db: DatabaseSync): void {
   try {
     const upgradeCache = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_cache'").get();
     const upgradeSearch = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_search'").get();
+    const upgradeFiles = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_checkpoint_pending'").get();
     db.exec(schema);
+    if (upgradeFiles) db.exec(`INSERT INTO file_checkpoint_pending SELECT id,session_id,hex(randomblob(12))
+      FROM git_checkpoints WHERE after_tree IS NOT NULL`);
     addMissingColumns(db, 'log_search', { sample: 'TEXT', segments: 'TEXT', raw_start: 'INTEGER', raw_bytes: 'INTEGER' });
     db.exec(`DROP INDEX IF EXISTS log_pending;
       DROP INDEX IF EXISTS log_samples_pending;

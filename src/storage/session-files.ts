@@ -1,43 +1,16 @@
 import { readdirSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import { deliverablePath } from '../../common/deliverable.ts';
-import { isPortablePathSegment, resolveSessionFile, workspacePath } from '../platform/paths.ts';
+import { indexCheckpointPaths, indexFileSources } from './file-sources.ts';
+import { fileInfo, isPortablePathSegment, sessionFileTarget, workspacePath } from '../platform/paths.ts';
 import type { FileCatalog, SessionFile } from '../shared/contract.ts';
 import type { Store } from './db.ts';
-
-// 只提取回复里独立的行内代码、链接目标和表格单元格。命令示例不代表实际文件。
-export function* mentionedFiles(content: string) {
-  let fence = '';
-  for (const line of content.split('\n')) {
-    const marker = /^ {0,3}(`{3,}|~{3,})/u.exec(line)?.[1];
-    if (marker) {
-      if (!fence) fence = marker;
-      else if (marker.startsWith(fence)) fence = '';
-      continue;
-    }
-    if (fence || line.length > 16384) continue;
-    const rest = line.replace(/\[[^\[\]\n]*\]\(([^)\n]*)\)/gu, '');
-    for (const match of line.matchAll(/\[[^\[\]\n]*\]\(([^)\n]*)\)/gu)) {
-      const path = deliverablePath(match[1].replace(/^<|>$/gu, ''), true);
-      if (path) yield path;
-    }
-    for (const match of rest.matchAll(/`([^`]+)`/gu)) {
-      const path = deliverablePath(match[1]);
-      if (path) yield path;
-    }
-    if (rest.includes('|')) {
-      for (const cell of rest.split('|')) {
-        const path = deliverablePath(cell);
-        if (path) yield path;
-      }
-    }
-  }
-}
 
 // 在数据库工作线程中按需查询，跨越对话的历史分页。只读取路径列、助手正文和小型工具摘要。
 export function sessionFiles(store: Store, home: string, sessionId: string, check?: () => void): FileCatalog {
   const { rootPath } = store.workspace(store.session(sessionId).workspaceId);
   const files = new Map<string, SessionFile>();
+  const deleted = new Map<string, SessionFile>();
+  const base = rootPath ?? join(home, 'exports', sessionId);
   const seen = new Map<string, SessionFile | undefined>();
   const rank = { mentioned: 0, modified: 1, created: 2, export: 3 };
   let skipped = false;
@@ -46,20 +19,25 @@ export function sessionFiles(store: Store, home: string, sessionId: string, chec
   const reverted = new Set<string>();
   const turnPath = (turnId: unknown, input: string) =>
     String(turnId) + '\0' + keyOf(resolve(rootPath!, input.replaceAll('\\', '/')));
-  const add = (input: unknown, source: SessionFile['source'], turnId?: unknown) => {
+  const add = (input: unknown, source: SessionFile['source'], turnId?: unknown, historyDate?: string, missingOnly = false) => {
     check?.();
     if (typeof input !== 'string' || !input || input.length > 4096) return;
     if (rootPath && source === 'export' && reverted.has(turnPath(turnId, input))) return;
     const previous = seen.get(input);
     if (previous && rank[source] > rank[previous.source]) previous.source = source;
     if (seen.has(input)) return;
-    if (seen.size >= 5000 || files.size >= 2000) { limited = true; return; }
-    seen.set(input, undefined);
+    if (seen.size >= 5000 || files.size + deleted.size >= 2000) { limited = true; return; }
+    if (!missingOnly) seen.set(input, undefined);
     try {
-      const { target, stat } = resolveSessionFile(rootPath, home, sessionId, input);
+      const target = sessionFileTarget(rootPath, home, sessionId, input);
       const key = keyOf(target);
+      const stat = fileInfo(target);
+      if (!stat && historyDate && !deleted.has(key)) {
+        deleted.set(key, { path: relative(base, target), source, modified: Date.parse(historyDate), bytes: 0 });
+      }
+      if (missingOnly || !stat?.isFile()) return;
       const item = files.get(key) ?? {
-        path: relative(rootPath ?? join(home, 'exports', sessionId), target),
+        path: relative(base, target),
         source, modified: stat.mtimeMs, bytes: stat.size,
       };
       if (rank[source] > rank[item.source]) item.source = source;
@@ -68,7 +46,7 @@ export function sessionFiles(store: Store, home: string, sessionId: string, chec
     } catch { /* 已移走、已撤销或未授权的文件不提供操作入口。 */ }
   };
   if (!rootPath) {
-    if (!isPortablePathSegment(sessionId)) return { files: [], limited };
+    if (!isPortablePathSegment(sessionId)) return { files: [], deleted: [], limited };
     const folder = workspacePath(home, join('exports', sessionId), true);
     try {
       for (const entry of readdirSync(folder, { withFileTypes: true })) {
@@ -78,51 +56,41 @@ export function sessionFiles(store: Store, home: string, sessionId: string, chec
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-  } else {
-    for (const row of store.db.prepare(`SELECT file_path AS path, is_new, reverted, turn_id FROM file_snapshots
+  }
+  if (!limited) {
+    for (const row of store.db.prepare(`SELECT file_path AS path, is_new, reverted, turn_id, created_at FROM file_snapshots
       WHERE session_id=? ORDER BY rowid DESC`).iterate(sessionId)) {
       if (row.reverted && typeof row.path === 'string') {
         check?.();
         if (reverted.size >= 5000) { limited = true; break; }
-        reverted.add(turnPath(row.turn_id, row.path));
-        continue;
+        if (rootPath) reverted.add(turnPath(row.turn_id, row.path));
       }
-      add(row.path, row.is_new ? 'created' : 'modified');
+      add(row.path, rootPath ? (row.is_new ? 'created' : 'modified') : 'export', row.turn_id,
+        String(row.created_at), Boolean(row.reverted));
       if (limited) break;
     }
-    // 避免将检查点的整份差异传给渲染进程。
-    if (!limited) for (const row of store.db.prepare(`SELECT c.repo_root AS repo, f.value ->> 'filePath' AS path, f.value ->> 'isNew' AS is_new
-      FROM git_checkpoints AS c, json_each(c.files_json) AS f
-      WHERE c.session_id=? AND c.after_tree IS NOT NULL AND c.reverted=0
-      AND NOT coalesce(f.value ->> 'isDeleted',0) AND NOT coalesce(f.value ->> 'reverted',0)
+    if (rootPath && !limited) indexCheckpointPaths(store, sessionId, check);
+    if (rootPath && !limited) for (const row of store.db.prepare(`SELECT c.repo_root AS repo, c.created_at,
+        c.reverted OR f.deleted OR f.undone AS removed, f.path, f.is_new
+      FROM file_checkpoint_paths f JOIN git_checkpoints c ON c.id=f.checkpoint_id
+      WHERE f.session_id=? AND c.after_tree IS NOT NULL
       ORDER BY c.rowid DESC`).iterate(sessionId)) {
       if (typeof row.path === 'string' && typeof row.repo === 'string') {
-        add(join(row.repo, row.path), row.is_new ? 'created' : 'modified');
-      }
-      if (limited) break;
-    }
-    if (!limited) for (const row of store.db.prepare(`SELECT e.type, CASE WHEN octet_length(s.summary) <= 1048576 THEN s.summary
-        WHEN octet_length(e.payload_json) <= 1048576 THEN e.payload_json END AS body
-      FROM events e LEFT JOIN event_summaries s ON s.event_id=e.id
-      WHERE e.session_id=? AND e.type IN ('assistant_message','tool_result','snapshot_created') ORDER BY e.seq DESC`).iterate(sessionId)) {
-      check?.();
-      if (typeof row.body !== 'string') {
-        if (row.type === 'assistant_message') skipped = true;
-        continue;
-      }
-      const payload = JSON.parse(row.body);
-      if (row.type === 'assistant_message' && typeof payload?.content === 'string') {
-        for (const path of mentionedFiles(payload.content)) {
-          add(path, 'mentioned');
-          if (limited) break;
-        }
-      } else if (row.type === 'snapshot_created' && payload?.source === 'export') {
-        add(payload.snapshot?.filePath, 'export', payload.turnId);
-      } else if (row.type === 'tool_result' && payload?.ok && ['office_export_word', 'office_export_spreadsheet'].includes(payload.toolName)) {
-        add(payload.output?.filePath ?? payload.output?.path, 'export', payload.turnId);
+        add(join(row.repo, row.path), row.is_new ? 'created' : 'modified', undefined, String(row.created_at), Boolean(row.removed));
       }
       if (limited) break;
     }
   }
-  return { files: [...files.values()].sort((a, b) => b.modified - a.modified || a.path.localeCompare(b.path)), limited: limited || skipped };
+  if (rootPath && !limited) {
+    indexFileSources(store, sessionId, check);
+    skipped = !!store.get("SELECT 1 FROM file_sources WHERE session_id=? AND kind='skipped' LIMIT 1", sessionId);
+    for (const row of store.db.prepare(`SELECT path,kind,turn_id FROM file_sources
+      WHERE session_id=? AND (kind IN ('mention','export') OR (kind='snapshot' AND value='export'))
+      ORDER BY seq DESC`).iterate(sessionId)) {
+      add(row.path, row.kind === 'mention' ? 'mentioned' : 'export', row.turn_id);
+      if (limited) break;
+    }
+  }
+  const recent = (a: SessionFile, b: SessionFile) => b.modified - a.modified || a.path.localeCompare(b.path);
+  return { files: [...files.values()].sort(recent), deleted: [...deleted.values()].sort(recent), limited: limited || skipped };
 }

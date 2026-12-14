@@ -180,15 +180,26 @@ export function resolveHostPath(root: string | null, input: string, {
   return { target: canonical, outsideWorkspace: true };
 }
 
-export function resolveSessionFile(rootPath: string | null, home: string, sessionId: string, input: string) {
+export function sessionFileTarget(rootPath: string | null, home: string, sessionId: string, input: string) {
   const denied = () => new ApiError(40301, '只能访问当前工作空间或本会话导出目录中的文件');
   if (!isPortablePathSegment(sessionId) || sessionId.length > 128 || !input || input.length > 4096) throw denied();
   const path = input.replaceAll('\\', '/');
   if (path.startsWith('//') || /[\x00-\x1f]/u.test(path) || path.split('/').includes('..') ||
       (process.platform === 'win32' ? path.replace(/^[A-Za-z]:\//u, '') : path).includes(':')) throw denied();
-  const root = rootPath ?? workspacePath(home, join('exports', sessionId));
-  const target = workspacePath(root, path, false, rootPath ? home : undefined);
-  if (rootPath && hostPathProtection(target, home)) throw denied();
+  if (!rootPath) {
+    // 个人会话的导出目录也可能被整个移走，从仍在的应用目录校验每一级。
+    const folder = join(home, 'exports', sessionId);
+    const target = workspacePath(home, isAbsolute(path) ? path : join(folder, path), true);
+    if (!within(folder, target)) throw denied();
+    return target;
+  }
+  const target = workspacePath(rootPath, path, true, home);
+  if (hostPathProtection(target, home)) throw denied();
+  return target;
+}
+
+export function resolveSessionFile(rootPath: string | null, home: string, sessionId: string, input: string) {
+  const target = sessionFileTarget(rootPath, home, sessionId, input);
   const stat = fileInfo(target);
   if (!stat?.isFile()) throw new ApiError(40401, '文件不存在或已移动');
   return { target, stat };

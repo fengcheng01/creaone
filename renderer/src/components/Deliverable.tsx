@@ -143,7 +143,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
     <div className="panel-card" onContextMenu={event => actions?.menu(event, file.path)}>
       <div className="file-heading"><Icon size={23} /><strong>{name}</strong></div>
       {info && <div className="file-meta">{fileSize(info.bytes)} · {new Date(info.modified).toLocaleString()}</div>}
-      <div className="file-location">{info?.path ?? file.path}</div>
+      {(info || file.path !== name) && <div className="file-location">{info?.path ?? file.path}</div>}
       {info && <div className="file-buttons">
         <button type="button" onClick={() => run(file, "reveal")}><FolderOpen size={15} />打开文件所在位置</button>
         <button type="button" onClick={() => run(file, "openWith")}><AppWindow size={15} />使用其他应用打开…</button>
@@ -155,7 +155,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
       <button type="button" aria-pressed={!history} onClick={() => setHistory(false)}>预览</button>
       <button type="button" aria-pressed={history} onClick={() => setHistory(true)}>版本与来源</button>
     </div>}
-    {history && info ? <FileVersionPanel {...file} onRestored={() => {
+    {(history && info) || error ? <FileVersionPanel {...file} onRestored={() => {
       setHistory(false);
       setSheet(undefined);
       setRetry(n => n + 1);
