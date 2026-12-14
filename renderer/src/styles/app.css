@@ -738,6 +738,33 @@ html[data-os="win"] .win-controls {
 .activity-chevron { color: var(--text-muted); }
 [aria-expanded="true"] > .activity-chevron { transform: rotate(180deg); }
 
+/* 执行中的思考实时预览：外部引擎把叙述写在思考通道时，仍能看到流式文字 */
+.thinking-live {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.thinking-live-icon {
+  flex: none;
+  margin-top: 2px;
+  opacity: 0.75;
+}
+
+.thinking-live-text {
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .trace-summary { --state: var(--green); }
 .trace-summary.running { --state: var(--accent); }
 .trace-summary.error { --state: var(--red); }

@@ -567,3 +567,50 @@ test('连续握手超时给出可操作提示', { timeout: 20000 }, async t => {
     return true;
   });
 });
+
+test('外部引擎轮次把工具步数与 token 估算写回会话遥测（重启后仍可读）', { timeout: 60000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-acp-stats-')));
+  let runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const apiOf = current => async (path, method = 'GET', body) => (await fetch(current.config.baseUrl + path, {
+    method, body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
+    headers: { Authorization: 'Bearer ' + current.config.token, 'Content-Type': 'application/json' },
+  })).json();
+  let api = apiOf(runtime);
+  const created = await api('/harnesses/acp', 'POST', { id: 'acp-stats', name: 'acp-stats', command: process.execPath, args: [fixture] });
+  assert.equal(created.data.available, true);
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: 'personal', title: '遥测统计' });
+  const path = '/sessions/' + session.id;
+  const { data: turn } = await api(path + '/messages', 'POST', { content: '统计一次审批 审批', harnessId: 'acp-stats' });
+  const resolved = new Set();
+  let terminal;
+  let events = [];
+  for (let i = 0; i < 500; i++) {
+    const { data } = await api(path + '/events');
+    events = data.filter(event => event.payload.turnId === turn.turnId);
+    for (const event of events.filter(item => item.type === 'approval_required')) {
+      const approvalId = event.payload.approvalId;
+      if (resolved.has(approvalId)) continue;
+      resolved.add(approvalId);
+      await api('/approvals/' + approvalId + '/resolve', 'POST', { decision: 'allow_once' });
+    }
+    terminal = events.find(item => item.type === 'turn_completed' || item.type === 'turn_error');
+    if (terminal) break;
+    await delay(30);
+  }
+  assert.equal(terminal?.type, 'turn_completed', JSON.stringify(terminal?.payload));
+  // turn_metrics 只走 SSE 不入库，这里直接读会话列表里持久化的 stats。
+  const afterTurn = (await api('/sessions')).data.find(item => item.id === session.id);
+  assert.equal(afterTurn.stats.rounds, 1);
+  assert.ok(afterTurn.stats.steps > 0, JSON.stringify(afterTurn.stats));
+  assert.ok(afterTurn.stats.totalTokens > 0);
+  assert.ok(afterTurn.stats.lastContextTokens > 0);
+  // 重启后从库里读回的仍然是同一份统计，不再归零。
+  await runtime.close();
+  runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [] });
+  api = apiOf(runtime);
+  const listed = (await api('/sessions')).data.find(item => item.id === session.id);
+  assert.ok(listed.stats.steps > 0, JSON.stringify(listed.stats));
+  assert.ok(listed.stats.totalTokens > 0);
+  assert.equal(listed.stats.rounds, 1);
+});

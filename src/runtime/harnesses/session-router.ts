@@ -17,6 +17,7 @@ import type { AttachmentStore } from '../attachments.ts';
 import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '../attachment-prompt.ts';
 import { buildMemoryContext } from '../memory-context.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
+import { estimateTokens, tokenRate } from '../telemetry.ts';
 import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
 import { SessionTitleService } from '../session-title.ts';
@@ -317,6 +318,8 @@ export class SessionRouter {
     let reasoning = '';
     let externalId = '';
     let textGap = false;
+    let steps = 0;
+    const turnStartedAt = Date.now();
     const approvals = new AbortController();
     const watched = new Map<string, ReturnType<Snapshots['watchExternal']>>();
     const emit = <K extends TurnSignal>(
@@ -336,6 +339,7 @@ export class SessionRouter {
         text += delta;
       }
       if (type === 'tool_call' || type === 'tool_result') textGap = true;
+      if (type === 'tool_call') steps += 1;
       if (type === 'reasoning_delta' && 'delta' in data) reasoning += data.delta;
       const eventId = type === 'tool_call' || type === 'tool_result' ? this.store.append(sessionId, 'tool', type, payload) : undefined;
       this.publish(type, payload as StreamEvents[K], undefined, eventId);
@@ -414,7 +418,20 @@ export class SessionRouter {
         }
       }
     }
-    const stats = { ...session.stats, rounds: session.stats.rounds + Number(!failure && !signal.aborted) };
+    // 外部引擎不返回 token 用量：步数按真实工具调用累计，token 按字符估算。
+    // 这样「步数 / tok/s / 上下文占用」在本轮结束后与重启后都还有可参考的值，不再一律显示 0。
+    const inputEstimate = estimateTokens([request.input.content ?? '', request.handoffPrefix ?? ''].join('\n'));
+    const outputEstimate = estimateTokens(text) + estimateTokens(reasoning);
+    const stats: Session['stats'] = {
+      ...session.stats,
+      rounds: session.stats.rounds + Number(!failure && !signal.aborted),
+      steps: session.stats.steps + steps,
+      inputTokens: session.stats.inputTokens + inputEstimate,
+      outputTokens: session.stats.outputTokens + outputEstimate,
+      totalTokens: session.stats.totalTokens + inputEstimate + outputEstimate,
+      lastContextTokens: inputEstimate + outputEstimate,
+      tokensPerSec: outputEstimate > 0 ? tokenRate(outputEstimate, Date.now() - turnStartedAt) : session.stats.tokensPerSec,
+    };
     const terminal = { ...scope, stats, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
     this.store.transaction(() => {
       if (reasoning) this.store.append(sessionId, 'assistant', 'reasoning_delta', { turnId: scope.turnId, delta: reasoning });

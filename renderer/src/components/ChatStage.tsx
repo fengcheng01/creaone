@@ -623,6 +623,14 @@ const AssistantMessageCard: React.FC<{
                 </button>
               )}
             </div>
+            {/* 执行中把最新一段思考实时露出来：DeepSeek 等外部引擎把叙述写在 reasoning 通道，
+                否则整轮只剩「正在执行命令」，看不到任何流式文字。 */}
+            {entry.isStreaming && !entry.content && entry.reasoning && panel !== "reasoning" && (
+              <div className="thinking-live" aria-live="polite">
+                <Brain size={14} className="thinking-live-icon" aria-hidden="true" />
+                <span className="thinking-live-text">{reasoningTail(entry.reasoning)}</span>
+              </div>
+            )}
             {panel === "approvals" && resolvedApprovals.length > 0 && (
               <div className="approval-history-list" id={panelId}>
                 {resolvedApprovals.map((appr) => {
@@ -819,6 +827,13 @@ const AssistantMessageCard: React.FC<{
     </div>
   );
 });
+
+/** 取思考内容最后一段作为实时预览，让外部引擎执行期间也能看到流式文字。 */
+function reasoningTail(text: string, limit = 180): string {
+  const lines = text.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
+  const tail = lines.at(-1) ?? text.trim();
+  return tail.length > limit ? "…" + tail.slice(-limit) : tail;
+}
 
 function LiveActivity({ label }: { label: string }) {
   return (
@@ -1750,6 +1765,9 @@ export const ChatStage: React.FC = () => {
   const isContextHigh = hasValidContextWindow && contextPercent >= 75;
   const isContextCritical = hasValidContextWindow && contextPercent >= 90;
   const cacheHitPercent = Math.max(0, Math.min(100, Math.round(sessionStats.cacheHitRate)));
+  // 外部引擎（ACP）不上报 token 与缓存用量：tok 按字符估算、缓存命中率无数据可算，界面不能假装是 0。
+  const cacheReported = sessionStats.cachedInputTokens > 0;
+  const usageEstimated = activeHarness !== "creaone-native";
   const ringRadius = 6;
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference * (1 - contextPercent / 100);
@@ -1762,7 +1780,10 @@ export const ChatStage: React.FC = () => {
     hasValidContextWindow
       ? `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextWindow.toLocaleString()} tokens (${contextPercent}%)`
       : `当前上下文占用：${contextTokens.toLocaleString()} tokens（窗口上限未知）`,
-    `累计输入：${sessionStats.inputTokens.toLocaleString()} · 缓存命中：${sessionStats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%) · 累计输出：${sessionStats.outputTokens.toLocaleString()}`,
+    `累计输入：${sessionStats.inputTokens.toLocaleString()} · ${
+      cacheReported ? `缓存命中：${sessionStats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%)` : "缓存命中：引擎未上报"
+    } · 累计输出：${sessionStats.outputTokens.toLocaleString()}`,
+    usageEstimated ? "外部引擎不返回 token 用量，tok 与上下文占用按字符估算" : "",
     telemetrySourceLine,
     "点击执行 /compact 压缩历史"
   ].join("\n");
@@ -3054,7 +3075,7 @@ export const ChatStage: React.FC = () => {
               >
                 <span>{formatCompactTokens(sessionStats.totalTokens)} tok</span>
                 <span className="telemetry-sep">·</span>
-                <span>缓存命中 {cacheHitPercent}%</span>
+                <span>{cacheReported ? `缓存命中 ${cacheHitPercent}%` : "缓存命中 —"}</span>
               </span>
             </div>
 
