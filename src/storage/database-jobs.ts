@@ -16,7 +16,8 @@ export type DatabaseJob =
   | { type: 'sourceTurn'; sessionId: string; turnId: string }
   | { type: 'files' | 'sourceIndex'; sessionId: string }
   | { type: 'search'; workspaceId?: string; query: string }
-  | { type: 'stats' | 'compact' | 'storageOverview' | 'storageReminder' | 'index' | 'prepare' };
+  | { type: 'stats' | 'compact' | 'storageOverview' | 'storageReminder' | 'index' | 'prepare' }
+  | { type: 'storageReminderRecord'; signature: string; channel: 'in-app' | 'system' };
 
 type Reply = { deferred?: boolean; preview?: ArtifactPreview; result?: unknown; error?: Pick<ApiError, 'code' | 'message'> };
 type Request = {

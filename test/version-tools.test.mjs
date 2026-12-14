@@ -8,7 +8,10 @@ import ExcelJS from 'exceljs';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { fileVersions, compareVersion, exportVersionDiffCsv, readVersion } from '../src/storage/file-versions.ts';
-import { nextVersionScheduleRun, versionStorage } from '../src/storage/version-storage.ts';
+import {
+  missedVersionScheduleCount, nextVersionScheduleRun, recordVersionReminder,
+  versionScheduleTiming, versionStorage, versionStorageReminder,
+} from '../src/storage/version-storage.ts';
 import { versionMove } from '../src/storage/file-moves.ts';
 import { sessionFiles } from '../src/storage/session-files.ts';
 
@@ -357,6 +360,88 @@ test('仅超额定时清理在配额内不删除，配额降低后按策略释�
   assert.equal(cleaned.removed, 1);
   assert.equal(cleaned.schedule.lastResult.status, 'cleaned');
   assert.equal(cleaned.schedule.notify, false);
+});
+
+test('到期计划只补跑一次并记录错过次数和手动执行历史', t => {
+  const { home, store, id } = fixture(t);
+  const policy = {
+    enabled: true, mode: 'interval', intervalHours: 12, dailyTime: '03:00',
+    timeZone: 'Asia/Shanghai', quotaOnly: false, notify: false,
+  };
+  const configured = versionStorage(store, home, id, { action: 'schedule', scope: 'all', schedule: policy });
+  assert.equal(configured.schedule.history.length, 0);
+  const now = Date.now();
+  const due = now - 25 * 60 * 60 * 1000;
+  assert.equal(missedVersionScheduleCount(configured.schedule, due, now), 3);
+  assert.deepEqual(versionScheduleTiming(configured.schedule, new Date(due).toISOString(), now), {
+    scheduledFor: new Date(due).toISOString(), catchUp: true, missedCount: 3,
+  });
+  const caughtUp = versionStorage(store, home, id, {
+    action: 'run', scope: 'all', runTrigger: 'schedule', scheduledFor: new Date(due).toISOString(),
+  });
+  assert.equal(caughtUp.schedule.lastResult.catchUp, true);
+  assert.equal(caughtUp.schedule.lastResult.missedCount, 3);
+  assert.equal(caughtUp.schedule.history.length, 1);
+  assert.equal(caughtUp.schedule.history[0].scheduledFor, new Date(due).toISOString());
+  assert.equal(caughtUp.schedule.history[0].trigger, 'schedule');
+  assert.equal(caughtUp.schedule.history[0].catchUp, true);
+  assert.equal(caughtUp.schedule.history[0].missedCount, 3);
+  assert.equal(caughtUp.schedule.history[0].status, 'empty');
+  assert.ok(Date.parse(caughtUp.schedule.nextRunAt) > Date.now());
+  const manual = versionStorage(store, home, id, { action: 'run', scope: 'all', runTrigger: 'manual' });
+  assert.equal(manual.schedule.lastResult.catchUp, false);
+  assert.equal(manual.schedule.history.length, 2);
+  assert.equal(manual.schedule.history[0].trigger, 'manual');
+  assert.equal(manual.schedule.history[0].catchUp, false);
+});
+
+test('定时补跑按开始时刻判断，长扫描不会把准时任务误标成补跑', t => {
+  const { home, store, id, write } = fixture(t);
+  write('timer.bin', Buffer.from('content'));
+  versionStorage(store, home, id, {
+    action: 'schedule', scope: 'all',
+    schedule: {
+      enabled: true, mode: 'interval', intervalHours: 24, quotaOnly: true,
+      notify: false,
+    },
+  });
+  const originalNow = Date.now;
+  let fakeNow = originalNow();
+  Date.now = () => fakeNow;
+  try {
+    const scheduledFor = new Date(fakeNow - 59_000).toISOString();
+    const result = versionStorage(store, home, id, {
+      action: 'run', scope: 'all', runTrigger: 'schedule', scheduledFor,
+    }, () => { fakeNow += 2_000; });
+    assert.equal(result.schedule.lastResult.scheduledFor, scheduledFor);
+    assert.equal(result.schedule.lastResult.catchUp, false);
+    assert.equal(result.schedule.lastResult.missedCount, 1);
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test('提醒记录核对当前提醒签名并保存通知渠道历史', t => {
+  const { root, home, store, id, write } = fixture(t);
+  const first = write('提醒.bin', Buffer.from('old'));
+  write('提醒.bin', Buffer.from('new'));
+  store.run("UPDATE file_snapshots SET created_at='2020-01-01T00:00:00Z' WHERE id=?", first.id);
+  store.run('INSERT OR REPLACE INTO version_retention VALUES(?,1,0)', id);
+  const reminder = versionStorageReminder(store, home);
+  assert.equal(reminder.needed, true);
+  assert.equal(reminder.kind, 'eligible');
+  assert.throws(() => recordVersionReminder(store, home, {
+    signature: '0'.repeat(64), channel: 'in-app',
+  }), { code: 40901 });
+  const recorded = recordVersionReminder(store, home, {
+    signature: reminder.signature, channel: 'system',
+  });
+  assert.equal(recorded.kind, 'eligible');
+  assert.equal(recorded.channel, 'system');
+  const preview = versionStorage(store, home, id, { action: 'preview', scope: 'all' });
+  assert.equal(preview.reminderHistory.length, 1);
+  assert.equal(preview.reminderHistory[0].signature, reminder.signature);
+  assert.equal(existsSync(join(root, '提醒.bin')), true);
 });
 
 test('Excel 按工作表分页读取并导出含公式保护与多行内容的差异 CSV', async t => {

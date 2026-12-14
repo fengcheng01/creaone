@@ -221,6 +221,53 @@ function setupIpc() {
       return { saved: false, message: error instanceof ApiError ? error.message : '无法导出差异，请检查目标目录' };
     }
   });
+  ipcMain.handle('creaone:export-workbook-filters', async (event, presets: unknown, suggestedName: unknown) => {
+    trusted(event);
+    if (!Array.isArray(presets) || presets.length > 8 || typeof suggestedName !== 'string' || suggestedName.length > 200) {
+      return { saved: false, message: '无效的筛选预设' };
+    }
+    try {
+      const base = basename(suggestedName.replaceAll('\\', '/')).replace(/\.xlsx$/iu, '')
+        .replace(/[\x00-\x1f\\/:*?"<>|]/gu, '_').slice(0, 60) || '工作簿';
+      const pick = await dialog.showSaveDialog(window!, {
+        title: '导出筛选预设', buttonLabel: '导出预设',
+        defaultPath: base + '-筛选预设.json',
+        filters: [{ name: '筛选预设', extensions: ['json'] }],
+      });
+      if (pick.canceled || !pick.filePath) return { saved: false };
+      const result = await runtime!.saveWorkbookFilters(pick.filePath, presets);
+      return { saved: true, count: result.count };
+    } catch (error) {
+      return { saved: false, message: error instanceof ApiError ? error.message : '无法导出筛选预设，请检查目标目录' };
+    }
+  });
+  ipcMain.handle('creaone:import-workbook-filters', async event => {
+    trusted(event);
+    try {
+      const pick = await dialog.showOpenDialog(window!, {
+        title: '导入筛选预设', buttonLabel: '导入预设', properties: ['openFile'],
+        filters: [{ name: '筛选预设', extensions: ['json'] }],
+      });
+      if (pick.canceled || !pick.filePaths[0]) return { opened: false };
+      const presets = await runtime!.readWorkbookFilters(pick.filePaths[0]);
+      return { opened: true, presets };
+    } catch (error) {
+      return { opened: false, message: error instanceof ApiError ? error.message : '无法读取筛选预设文件' };
+    }
+  });
+  ipcMain.handle('creaone:reveal-storage-entry', async (event, area: unknown, path: unknown) => {
+    trusted(event);
+    if ((area !== 'attachments' && area !== 'exports') || typeof path !== 'string' || path.length > 4096) {
+      return { ok: false, message: '无效的存储文件路径' };
+    }
+    try {
+      const target = runtime!.resolveStorageEntry(area, path);
+      shell.showItemInFolder(target);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, message: error instanceof ApiError ? error.message : '无法定位存储文件' };
+    }
+  });
   ipcMain.handle('creaone:deliverable', async (event, sessionId: unknown, path: unknown, action: unknown, sheet?: unknown): Promise<DeliverableResult> => {
     trusted(event);
     if (typeof sessionId !== 'string' || typeof path !== 'string' ||

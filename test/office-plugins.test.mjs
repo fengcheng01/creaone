@@ -530,6 +530,36 @@ test('HTTP 比较可分段读取工作簿差异并由宿主另存 CSV', async t 
   assert.equal(existsSync(join(project, 'stale.csv')), false);
 });
 
+test('筛选预设可安全导出导入、覆盖旧包并拒绝损坏或超限文件', async t => {
+  const { start, project } = sandbox(t);
+  const { runtime } = await start();
+  const presets = [{
+    name: '仅新增金额', range: 'all', field: 'after', query: ' 金额 ', kinds: ['added'],
+  }];
+  const destination = join(project, '销售-筛选预设.json');
+  const saved = await runtime.saveWorkbookFilters(destination, presets);
+  assert.equal(saved.count, 1);
+  const raw = readFileSync(destination, 'utf8');
+  assert.match(raw, /"format": "creaone-workbook-filter-presets"/);
+  assert.match(raw, /"version": 1/);
+  assert.deepEqual(await runtime.readWorkbookFilters(destination), [{
+    name: '仅新增金额', range: 'all', field: 'after', query: '金额', kinds: ['added'],
+  }]);
+  const replacement = [{ name: '仅移除', range: 'current', field: 'before', query: '旧值', kinds: ['removed'] }];
+  assert.equal((await runtime.saveWorkbookFilters(destination, replacement)).count, 1);
+  assert.deepEqual((await runtime.readWorkbookFilters(destination))[0].kinds, ['removed']);
+  await assert.rejects(runtime.saveWorkbookFilters(join(project, '预设.txt'), replacement), { code: 40301 });
+  await assert.rejects(runtime.saveWorkbookFilters(destination, [{ ...replacement[0], kinds: [] }]), { code: 40001 });
+  assert.equal((await runtime.readWorkbookFilters(destination))[0].name, '仅移除');
+  const damaged = join(project, '损坏.json');
+  writeFileSync(damaged, '{"format":"unknown"}');
+  await assert.rejects(runtime.readWorkbookFilters(damaged), { code: 40001 });
+  const oversized = join(project, '过大.json');
+  writeFileSync(oversized, Buffer.alloc(65 * 1024, 32));
+  await assert.rejects(runtime.readWorkbookFilters(oversized), { code: 40301 });
+  await assert.rejects(runtime.readWorkbookFilters(join(project, 'missing.json')), { code: 40401 });
+});
+
 test('已删除的单次 Office 导出可找回、另存并去重，禁止覆盖和会话越界', async t => {
   const { start, project, home } = sandbox(t);
   const { api, request, runtime } = await start();

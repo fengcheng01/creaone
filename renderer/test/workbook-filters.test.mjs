@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  ALL_DIFF_KINDS, cellChangeKind, formatWorkbookFilterName, normalizeWorkbookKinds,
+  ALL_DIFF_KINDS, cellChangeKind, decodeWorkbookFilterBundle, encodeWorkbookFilterBundle,
+  formatWorkbookFilterName, mergeImportedWorkbookFilters, normalizeWorkbookKinds,
   parseWorkbookFilterPresets, readWorkbookFilterPresets, saveWorkbookFilterPreset,
   workbookFiltersActive, writeWorkbookFilterPresets,
 } from "../src/utils/workbookFilters.ts";
@@ -96,4 +97,51 @@ test("预设按路径读写、支持特殊路径并只保留最近四十个路�
   assert.deepEqual(readWorkbookFilterPresets(storage, "路径-4"), []);
   assert.equal(readWorkbookFilterPresets(storage, "路径-5")[0].id, "p5");
   assert.equal(readWorkbookFilterPresets(storage, "路径-44")[0].id, "p44");
+});
+
+test("筛选预设包可导出并严格校验版本、字段和数量", () => {
+  const preset = saveWorkbookFilterPreset([], draft("新增", {
+    range: "all", field: "after", kinds: ["added"],
+  }), "销售").preset;
+  const raw = encodeWorkbookFilterBundle([preset], "2026-12-14T12:00:00.000Z");
+  assert.ok(raw.endsWith("\n"));
+  assert.deepEqual(decodeWorkbookFilterBundle(raw), [{
+    name: preset.name, range: "all", field: "after", query: "新增", kinds: ["added"],
+  }]);
+  assert.throws(() => decodeWorkbookFilterBundle(raw.replace("creaone-workbook-filter-presets", "other")), /版本/);
+  assert.throws(() => decodeWorkbookFilterBundle(raw.replace('"version": 1', '"version": 2')), /版本/);
+  assert.throws(() => decodeWorkbookFilterBundle("{bad"), /JSON/);
+  assert.throws(() => decodeWorkbookFilterBundle(raw.replace('"added"', '"renamed"')), /无效条件/);
+  const tooMany = Array.from({ length: 9 }, (_, index) => ({ ...preset, name: "条件" + index }));
+  assert.throws(() => encodeWorkbookFilterBundle(tooMany), /最多/);
+  const bundleTooMany = JSON.parse(raw);
+  bundleTooMany.presets = Array.from({ length: 9 }, () => bundleTooMany.presets[0]);
+  assert.throws(() => decodeWorkbookFilterBundle(JSON.stringify(bundleTooMany)), /最多/);
+});
+
+test("导入筛选预设去重、补足容量并保留已有条件", () => {
+  const existing = Array.from({ length: 7 }, (_, index) => ({
+    id: "old-" + index, name: "已有" + index, range: "current", field: "all", query: "旧" + index, kinds: ["changed"],
+  }));
+  const incoming = [
+    { name: "重复", range: "current", field: "all", query: "旧0", kinds: ["changed"] },
+    { name: "新条件", range: "all", field: "after", query: " 金额 ", kinds: ["added", "added"] },
+    { name: "超容量", range: "current", field: "all", query: "多余", kinds: ["removed"] },
+  ];
+  const merged = mergeImportedWorkbookFilters(existing, incoming, 1000);
+  assert.equal(merged.presets.length, 8);
+  assert.equal(merged.imported.length, 1);
+  assert.equal(merged.duplicateCount, 1);
+  assert.equal(merged.skippedCount, 1);
+  assert.equal(merged.presets[0].name, "新条件");
+  assert.equal(merged.presets[0].query, "金额");
+  assert.deepEqual(merged.presets[0].kinds, ["added"]);
+  assert.notEqual(merged.presets[0].id, "new");
+  assert.deepEqual(merged.presets.slice(1).map(item => item.id), existing.map(item => item.id));
+  const repeated = mergeImportedWorkbookFilters([], [
+    { name: "第一条", range: "all", field: "after", query: "金额", kinds: ["added"] },
+    { name: "重复条", range: "all", field: "after", query: " 金额 ", kinds: ["added"] },
+  ], 2000);
+  assert.equal(repeated.imported.length, 1);
+  assert.equal(repeated.duplicateCount, 1);
 });

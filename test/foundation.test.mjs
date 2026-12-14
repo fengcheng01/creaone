@@ -326,9 +326,12 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
       ipcRenderer: { invoke: (...args) => args },
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'downloadUpdate', 'getPlatformInfo', 'getRuntimeConfig', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'openExternal', 'pickDirectory', 'saveDiffAs', 'saveVersionAs', 'setGlobalShortcut', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'openExternal', 'pickDirectory', 'revealStorageEntry', 'saveDiffAs', 'saveVersionAs', 'setGlobalShortcut', 'windowControl']);
   assert.deepEqual(bridge.saveVersionAs('s', 'a.txt', 'v', 'h'), ['creaone:save-version-as', 's', 'a.txt', 'v', 'h']);
   assert.deepEqual(bridge.saveDiffAs('s', 'a.xlsx', 'v', 'h', 'c'), ['creaone:save-diff-as', 's', 'a.xlsx', 'v', 'h', 'c']);
+  assert.deepEqual(bridge.exportWorkbookFilters([], '销售.xlsx'), ['creaone:export-workbook-filters', [], '销售.xlsx']);
+  assert.deepEqual(bridge.importWorkbookFilters(), ['creaone:import-workbook-filters']);
+  assert.deepEqual(bridge.revealStorageEntry('exports', 's/report.docx'), ['creaone:reveal-storage-entry', 'exports', 's/report.docx']);
   assert.deepEqual(bridge.deliverable('s', 'a.txt', 'preview'), ['creaone:deliverable', 's', 'a.txt', 'preview']);
   assert.deepEqual(bridge.windowControl('minimize'), ['creaone:window', 'minimize']);
   assert.deepEqual(bridge.notificationStatus(), ['creaone:notification-status']);

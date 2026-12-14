@@ -383,8 +383,11 @@ export interface WorkbenchContextValue {
   openSettings: (tab?: SettingsTabType) => void;
   closeSettings: () => void;
   setSettingsTab: (tab: SettingsTabType) => void;
-  storageRequest: { sessionId: string; scope: "session" | "all"; nonce: number } | null;
-  openStoragePanel: (sessionId: string, scope?: "session" | "all") => Promise<void>;
+  storageRequest: {
+    sessionId: string; scope: "session" | "all"; selection?: string[]; expandFiles?: boolean; nonce: number;
+  } | null;
+  openStoragePanel: (sessionId: string, scope?: "session" | "all",
+    options?: { selection?: string[]; expandFiles?: boolean }) => Promise<void>;
   consumeStorageRequest: (sessionId: string) => void;
 
   // Runtime 连接状态
@@ -659,7 +662,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [rightTab, setRightTab] = useState<RightTabType>("diff");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabType>("plugins");
-  const [storageRequest, setStorageRequest] = useState<{ sessionId: string; scope: "session" | "all"; nonce: number } | null>(null);
+  const [storageRequest, setStorageRequest] = useState<{
+    sessionId: string; scope: "session" | "all"; selection?: string[]; expandFiles?: boolean; nonce: number;
+  } | null>(null);
 
   // 2. Runtime 连接状态
   const [runtimeStatus, setRuntimeStatus] = useState<"connecting" | "online" | "offline">("connecting");
@@ -2351,7 +2356,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setStorageRequest(previous => previous?.sessionId === sessionId ? null : previous);
   }, []);
 
-  const openStoragePanel = useCallback(async (sessionId: string, scope: "session" | "all" = "session") => {
+  const openStoragePanel = useCallback(async (sessionId: string, scope: "session" | "all" = "session",
+    options: { selection?: string[]; expandFiles?: boolean } = {}) => {
     if (!sessionsRef.current.some(session => session.id === sessionId)) return;
     setSettingsOpen(false);
     setDeliverable(null);
@@ -2359,7 +2365,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     await selectSession(sessionId);
     setRightTab("files");
     setRightCollapsed(false);
-    setStorageRequest({ sessionId, scope, nonce: Date.now() });
+    setStorageRequest({
+      sessionId, scope,
+      ...(options.selection?.length ? { selection: options.selection } : {}),
+      ...(options.expandFiles ? { expandFiles: true } : {}),
+      nonce: Date.now(),
+    });
   }, [selectSession]);
 
   /** 选择工作空间 */

@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { VersionStorage, VersionStorageReminder, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageOverview, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
+import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageOverview, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -932,6 +932,12 @@ class CreaOneApiClient {
 
   public storageReminder() {
     return this.request<VersionStorageReminder & { notify: boolean }>("/app/storage/reminder");
+  }
+
+  public recordStorageReminder(input: Input<"versionReminderRecord">) {
+    return this.request<VersionReminderHistoryEntry>("/app/storage/reminders", {
+      method: "POST", body: JSON.stringify(input)
+    });
   }
 
   public compactDatabase() {

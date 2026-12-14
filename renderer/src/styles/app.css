@@ -8918,6 +8918,12 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .storage-sessions li span, .storage-history li span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .storage-sessions li strong { flex-shrink: 0; font-weight: 500; color: var(--text-secondary); }
 .storage-history time { flex-shrink: 0; color: var(--text-muted); }
+.storage-history-section { margin-top: 8px; }
+.storage-history-section > strong { display: block; color: var(--text-secondary); font-size: 11px; margin-bottom: 2px; }
+.storage-history-badge {
+  display: inline-block; margin-right: 5px; padding: 1px 5px; border-radius: 999px;
+  background: var(--accent-soft); color: var(--accent); font-size: 10px; font-style: normal;
+}
 .storage-file-picker, .storage-history { margin-top: 8px; }
 .storage-file-picker summary, .storage-history summary { cursor: pointer; color: var(--text-secondary); padding: 3px 0; }
 .storage-file-actions { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0 6px; }
@@ -9006,11 +9012,47 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
   display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 10px;
   padding: 7px 0; border-bottom: 1px solid var(--border-hairline);
 }
+.storage-overview-row-wrap { min-width: 0; }
+.storage-overview-row-button {
+  width: 100%; border-top: 0; border-left: 0; border-right: 0; background: transparent;
+  color: inherit; font: inherit; text-align: left; cursor: pointer;
+}
+.storage-overview-row-button:hover { background: var(--bg-hover); }
 .storage-overview-row span { display: flex; align-items: center; gap: 7px; font-size: 12px; }
 .storage-overview-row span i { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; }
 .storage-overview-row strong { font-size: 12px; font-weight: 600; }
 .storage-overview-row small { grid-column: 1 / -1; color: var(--text-muted); font-size: 11px; }
+.storage-overview-files {
+  margin: 0 0 8px; padding: 2px 8px 6px; border: 1px solid var(--border-hairline);
+  border-top: 0; border-radius: 0 0 var(--radius-sm) var(--radius-sm); background: var(--bg-shell);
+}
+.storage-overview-files ul { list-style: none; padding: 0; margin: 0; }
+.storage-overview-files li {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--border-hairline);
+}
+.storage-overview-files li:last-child { border-bottom: 0; }
+.storage-overview-file-copy { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.storage-overview-file-copy strong, .storage-overview-file-copy small {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.storage-overview-file-copy strong { font-size: 11.5px; font-weight: 600; }
+.storage-overview-file-copy small { color: var(--text-muted); font-size: 10.5px; }
+.storage-overview-file-size { display: inline-flex; align-items: center; gap: 5px;
+  color: var(--text-secondary); font-size: 11px; flex-shrink: 0; }
+.storage-overview-file-size button {
+  display: grid; place-items: center; width: 22px; height: 22px; padding: 0;
+  border: 1px solid var(--border-hairline); border-radius: var(--radius-sm);
+  background: var(--bg-panel); color: var(--text-secondary);
+}
+.storage-overview-file-size button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.storage-overview-files > small { display: block; color: var(--text-muted); font-size: 10.5px; padding-top: 4px; }
+.storage-overview-files p { margin: 4px 0; color: var(--text-muted); font-size: 11px; }
 .storage-overview-sessions {
+  margin: 2px 0 10px; padding: 8px; border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm); background: var(--bg-shell);
+}
+.storage-overview-cleanup {
   margin: 2px 0 10px; padding: 8px; border: 1px solid var(--border-hairline);
   border-radius: var(--radius-sm); background: var(--bg-shell);
 }
@@ -9053,5 +9095,6 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
   color: var(--text-secondary); font-size: 11px; font-weight: 600;
 }
 .storage-overview-session-size svg { color: var(--text-muted); }
+.storage-overview-cleanup-file { grid-template-columns: minmax(0, 1fr) auto; }
 .storage-overview-sessions-note { display: block; margin-top: 4px; }
 .storage-overview [role=alert] { color: var(--amber); font-size: 12px; margin: 6px 0; }

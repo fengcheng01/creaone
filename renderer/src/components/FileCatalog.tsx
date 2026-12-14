@@ -24,12 +24,18 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
   const [showDeleted, setShowDeleted] = useState(false);
   const [storage, setStorage] = useState(false);
   const [storageScope, setStorageScope] = useState<"session" | "all">("session");
+  const [storageSelection, setStorageSelection] = useState<string[]>();
+  const [storageExpandFiles, setStorageExpandFiles] = useState(false);
+  const [storageNonce, setStorageNonce] = useState(0);
   const [limit, setLimit] = useState(pageSize);
 
   useEffect(() => {
     if (!storageRequest || storageRequest.sessionId !== sessionId) return;
     setStorage(true);
     setStorageScope(storageRequest.scope);
+    setStorageSelection(storageRequest.selection);
+    setStorageExpandFiles(Boolean(storageRequest.expandFiles));
+    setStorageNonce(value => value + 1);
     consumeStorageRequest(sessionId);
   }, [storageRequest, sessionId, consumeStorageRequest]);
 
@@ -60,10 +66,21 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
   return <section className="catalog" aria-label="会话产物">
     <div className="panel-title">会话产物 {catalog && <span>{filtered ? matches.length + " / " : ""}{files?.length}</span>}
       <button type="button" aria-label="管理历史版本空间" title="管理历史版本空间" aria-expanded={storage}
-        onClick={() => setStorage(!storage)}><HardDrive size={15} /></button>
+        onClick={() => {
+          if (storage) {
+            setStorage(false);
+            return;
+          }
+          setStorageSelection(undefined);
+          setStorageExpandFiles(false);
+          setStorageNonce(value => value + 1);
+          setStorage(true);
+        }}><HardDrive size={15} /></button>
       <button type="button" disabled={busy} aria-label="刷新产物" title="刷新产物" onClick={() => setRefresh(n => n + 1)}><RefreshCw size={14} /></button>
     </div>
-    {storage && <VersionStoragePanel key={refresh + "-" + storageScope} sessionId={sessionId} initialScope={storageScope} />}
+    {storage && <VersionStoragePanel key={refresh + "-" + storageScope + "-" + storageNonce}
+      sessionId={sessionId} initialScope={storageScope} initialSelection={storageSelection}
+      initialOpenFiles={storageExpandFiles} />}
     {!!catalog?.deleted.length && <div className="catalog-switch" role="group" aria-label="文件状态">
       <button type="button" aria-pressed={!deleted} onClick={() => { setShowDeleted(false); setLimit(pageSize); }}>现有文件 {catalog.files.length}</button>
       <button type="button" aria-pressed={deleted} onClick={() => { setShowDeleted(true); setLimit(pageSize); }}>已删除 {catalog.deleted.length}</button>

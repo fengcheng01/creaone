@@ -37,4 +37,13 @@ test("定时清理策略只提交可写字段并通过严格接口校验", () =>
   assert.equal(schemas.versionStorage.safeParse({
     action: "schedule", scope: "all", schedule: { ...current, ...schedule },
   }).success, false);
+  assert.equal(schemas.versionStorage.safeParse({
+    action: "run", scope: "all", runTrigger: "schedule", scheduledFor: "2026-12-14T01:30:00.000Z",
+  }).success, true);
+  assert.equal(schemas.versionReminderRecord.safeParse({
+    signature: "a".repeat(64), channel: "system",
+  }).success, true);
+  assert.equal(schemas.versionReminderRecord.safeParse({
+    signature: "short", channel: "email",
+  }).success, false);
 });

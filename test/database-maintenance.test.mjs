@@ -141,6 +141,8 @@ test('统一存储总览汇总数据库、历史副本、附件和导出且不�
   const snapshots = new Snapshots(store, home);
   snapshots.write(session.id, 'turn1', root, 'a.bin', Buffer.from('abc'));
   snapshots.write(session.id, 'turn2', root, 'a.bin', Buffer.from('wxyz'));
+  store.run('INSERT OR REPLACE INTO version_retention VALUES(?,1,0)', session.id);
+  store.run("UPDATE file_snapshots SET created_at='2020-01-01T00:00:00Z'");
   const attachments = join(home, 'attachments', session.id);
   mkdirSync(attachments, { recursive: true });
   writeFileSync(join(attachments, 'photo.bin'), Buffer.alloc(37, 1));
@@ -156,6 +158,26 @@ test('统一存储总览汇总数据库、历史副本、附件和导出且不�
   assert.equal(overview.attachments.files, 1);
   assert.equal(overview.exports.bytes, 51);
   assert.equal(overview.exports.files, 1);
+  assert.deepEqual(overview.attachments.items.map(item => ({
+    area: item.area, sessionId: item.sessionId, sessionTitle: item.sessionTitle,
+    path: item.path, bytes: item.bytes,
+  })), [{
+    area: 'attachments', sessionId: session.id, sessionTitle: '统计会话',
+    path: session.id + '/photo.bin', bytes: 37,
+  }]);
+  assert.deepEqual(overview.exports.items.map(item => ({
+    area: item.area, sessionId: item.sessionId, sessionTitle: item.sessionTitle,
+    path: item.path, bytes: item.bytes,
+  })), [{
+    area: 'exports', sessionId: session.id, sessionTitle: '统计会话',
+    path: session.id + '/报告.docx', bytes: 51,
+  }]);
+  assert.ok(Number.isFinite(Date.parse(overview.exports.items[0].modifiedAt)));
+  assert.equal(overview.history.files.length, 1);
+  assert.deepEqual({
+    sessionId: overview.history.files[0].sessionId, path: overview.history.files[0].path,
+    eligible: overview.history.files[0].eligible, reclaimable: overview.history.files[0].reclaimable,
+  }, { sessionId: session.id, path: 'a.bin', eligible: 1, reclaimable: 3 });
   assert.equal(overview.attachments.incomplete, process.platform !== 'win32');
   assert.equal(overview.totalBytes,
     overview.database.diskBytes + overview.history.bytes + overview.attachments.bytes + overview.exports.bytes);
@@ -182,6 +204,8 @@ test('旧版定时策略表升级后补齐每日调度的默认列并保留已�
     assert.deepEqual({ ...row }, { enabled: 1, mode: 'interval', intervalHours: 12, dailyTime: '03:00',
       timeZone: '', quotaOnly: 1, notify: 0 });
     assert.equal(store.get('SELECT count(*) n FROM version_schedule').n, 1);
+    assert.equal(store.get("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='version_schedule_history'").n, 1);
+    assert.equal(store.get("SELECT count(*) n FROM sqlite_master WHERE type='table' AND name='version_reminder_history'").n, 1);
   } finally { store.close(); }
 });
 
@@ -226,7 +250,8 @@ test('运行时重启后到期的定时策略会自动清理过期副本并写�
     action: 'schedule', scope: 'all',
     schedule: { enabled: true, intervalHours: 24, quotaOnly: false, notify: false },
   });
-  store.run('UPDATE version_schedule SET next_run_at=? WHERE id=1', new Date(Date.now() - 1000).toISOString());
+  const missedDue = new Date(Date.now() - 3 * 86400000 - 5000).toISOString();
+  store.run('UPDATE version_schedule SET next_run_at=? WHERE id=1', missedDue);
   store.close();
   const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
   try {
@@ -239,6 +264,115 @@ test('运行时重启后到期的定时策略会自动清理过期副本并写�
     assert.equal(record?.trigger, 'system');
     assert.equal(record?.copies, 1);
     assert.equal(record?.released, 3);
+    const history = verified.get(`SELECT scheduled_for AS scheduledFor,trigger,status,catch_up AS catchUp,
+      missed_count AS missedCount FROM version_schedule_history ORDER BY rowid DESC LIMIT 1`);
+    assert.equal(history.scheduledFor, missedDue);
+    assert.equal(history.trigger, 'schedule');
+    assert.equal(history.status, 'cleaned');
+    assert.equal(history.catchUp, 1);
+    assert.ok(history.missedCount >= 4);
     assert.ok(Date.parse(verified.get('SELECT next_run_at AS next FROM version_schedule WHERE id=1').next) > Date.now());
   } finally { verified.close(); }
+});
+
+test('定时补跑遇到无法核对的副本时只记录一条失败历史', async t => {
+  if (process.platform === 'win32') return t.skip('Windows 无管理员权限时不能创建符号链接');
+  const { home, id, store } = fixture(t);
+  const content = join(home, 'version-content', id);
+  mkdirSync(content, { recursive: true });
+  symlinkSync(join(home, 'unexpected.bin'), join(content, 'link.bin'));
+  versionStorage(store, home, id, {
+    action: 'schedule', scope: 'all',
+    schedule: { enabled: true, intervalHours: 24, quotaOnly: false, notify: false },
+  });
+  store.run('UPDATE version_schedule SET next_run_at=? WHERE id=1',
+    new Date(Date.now() - 2 * 86400000).toISOString());
+  store.close();
+  const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  try {
+    const finished = () => {
+      const current = new Store(home);
+      try {
+        const next = current.get('SELECT next_run_at AS next FROM version_schedule WHERE id=1')?.next;
+        return Date.parse(String(next)) > Date.now();
+      } finally { current.close(); }
+    };
+    for (let i = 0; i < 200 && !finished(); i++) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(finished(), true);
+  } finally {
+    await runtime.close();
+  }
+  const verified = new Store(home);
+  try {
+    const rows = verified.all(`SELECT trigger,status,catch_up AS catchUp,missed_count AS missedCount
+      FROM version_schedule_history ORDER BY rowid`);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].trigger, 'schedule');
+    assert.equal(rows[0].status, 'failed');
+    assert.equal(rows[0].catchUp, 1);
+    assert.ok(rows[0].missedCount >= 2);
+  } finally { verified.close(); }
+});
+
+test('存储文件定位仅允许附件和导出目录内的普通文件', async t => {
+  const { home, store, id } = fixture(t);
+  const exports = join(home, 'exports', id);
+  mkdirSync(exports, { recursive: true });
+  const report = join(exports, '报告.txt');
+  writeFileSync(report, 'local');
+  store.close();
+  const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  try {
+    assert.equal(runtime.resolveStorageEntry('exports', id + '/报告.txt'), report);
+    assert.throws(() => runtime.resolveStorageEntry('exports', '../creaone.sqlite'), { code: 40301 });
+    assert.throws(() => runtime.resolveStorageEntry('attachments', id + '/missing.bin'), { code: 40301 });
+    if (process.platform !== 'win32') {
+      const outside = join(home, 'outside.txt');
+      writeFileSync(outside, 'outside');
+      symlinkSync(outside, join(exports, 'link.txt'));
+      assert.throws(() => runtime.resolveStorageEntry('exports', id + '/link.txt'), { code: 40301 });
+    }
+  } finally {
+    await runtime.close();
+  }
+});
+
+test('运行时提醒接口核对签名并持久化渠道历史', async t => {
+  const { home, store } = fixture(t);
+  const project = mkdtempSync(join(tmpdir(), 'creaone-reminder-project-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const workspace = store.createWorkspace({ name: '提醒记录', kind: 'coding', rootPath: project });
+  const session = store.createSession({ workspaceId: workspace.id, title: '提醒会话' });
+  const snapshots = new Snapshots(store, home);
+  const first = snapshots.write(session.id, 'turn1', workspace.rootPath, 'warn.bin', Buffer.from('old'));
+  snapshots.write(session.id, 'turn2', workspace.rootPath, 'warn.bin', Buffer.from('new'));
+  store.run("UPDATE file_snapshots SET created_at='2020-01-01T00:00:00Z' WHERE id=?", first.id);
+  store.run('INSERT OR REPLACE INTO version_retention VALUES(?,1,0)', session.id);
+  store.close();
+  const runtime = await startRuntime({ home, host: createKeychain(), islandBridgePath: null, externalHarnesses: [] });
+  const headers = { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' };
+  try {
+    const preview = await (await fetch(runtime.config.baseUrl + '/sessions/' + session.id + '/versions/storage', {
+      method: 'POST', headers, body: JSON.stringify({ action: 'preview', scope: 'all' }),
+    })).json();
+    assert.equal(preview.data.reminder.kind, 'eligible');
+    const recorded = await (await fetch(runtime.config.baseUrl + '/app/storage/reminders', {
+      method: 'POST', headers,
+      body: JSON.stringify({ signature: preview.data.reminder.signature, channel: 'system' }),
+    })).json();
+    assert.equal(recorded.code, 0);
+    assert.equal(recorded.data.channel, 'system');
+    const stale = await (await fetch(runtime.config.baseUrl + '/app/storage/reminders', {
+      method: 'POST', headers,
+      body: JSON.stringify({ signature: '0'.repeat(64), channel: 'in-app' }),
+    })).json();
+    assert.equal(stale.code, 40901);
+    const after = await (await fetch(runtime.config.baseUrl + '/sessions/' + session.id + '/versions/storage', {
+      method: 'POST', headers, body: JSON.stringify({ action: 'preview', scope: 'all' }),
+    })).json();
+    assert.equal(after.data.reminderHistory.length, 1);
+    assert.equal(after.data.reminderHistory[0].channel, 'system');
+  } finally {
+    await runtime.close();
+  }
 });

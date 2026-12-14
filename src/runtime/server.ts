@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -18,8 +18,9 @@ import {
 } from '../shared/contract.ts';
 import type {
   ApiResponse, ArtifactPreview, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig,
-  SessionStats, VersionDiffCellChange, VersionDiffExportField,
+  SessionStats, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
 } from '../shared/contract.ts';
+import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
 import { DatabaseJobs } from '../storage/database-jobs.ts';
@@ -30,7 +31,9 @@ import type { StoredAcpHarness } from '../storage/db.ts';
 import { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { hash, replaceFile } from '../storage/file-state.ts';
 import { Snapshots } from '../storage/snapshots.ts';
-import { recordVersionScheduleOutcome, versionSchedule } from '../storage/version-storage.ts';
+import {
+  recordVersionScheduleOutcome, versionSchedule, versionScheduleTiming,
+} from '../storage/version-storage.ts';
 import { McpManager } from '../tools/mcp-manager.ts';
 import { exportExcelToWorkspace, exportWordToWorkspace } from '../tools/office-tools.ts';
 import { PluginLoader, syncTeamBundle } from '../tools/plugin-loader.ts';
@@ -94,6 +97,9 @@ export interface Runtime {
     kinds?: VersionDiffCellChange[]): Promise<{
       truncated: boolean; rows: number;
     }>;
+  saveWorkbookFilters(destination: string, presets: unknown): Promise<{ count: number }>;
+  readWorkbookFilters(source: string): Promise<WorkbookFilterPortable[]>;
+  resolveStorageEntry(area: 'attachments' | 'exports', path: string): string;
   deliverable(sessionId: string, path: string): ReturnType<typeof resolveDeliverable>;
   close(): Promise<void>;
 }
@@ -377,24 +383,39 @@ export async function startRuntime({
     const wait = delay ?? Math.max(1000, Math.min(2_147_000_000, due - Date.now()));
     storageTimer = setTimeout(async () => {
       storageTimer = undefined;
-      if (shutdown.signal.aborted || !versionSchedule(store).enabled) return scheduleVersionCleanup();
+      const currentSchedule = versionSchedule(store);
+      if (shutdown.signal.aborted || !currentSchedule.enabled) return scheduleVersionCleanup();
       if (Date.now() < due) return scheduleVersionCleanup();
       if (storageCleanupBusy()) return scheduleVersionCleanup(60_000);
+      const scheduledFor = currentSchedule.nextRunAt;
+      const timing = versionScheduleTiming(currentSchedule, scheduledFor);
       const sessions = store.sessions();
       if (!sessions.length) {
-        recordVersionScheduleOutcome(store, 'schedule', 'empty', '暂无会话可清理');
+        recordVersionScheduleOutcome(store, 'schedule', 'empty', '暂无会话可清理', Date.now(), timing);
         return scheduleVersionCleanup();
       }
       for (const session of sessions) cleaningVersions.add(session.id);
+      const startedAfter = Date.now();
       try {
         await jobs.run({
           type: 'versionStorage', sessionId: sessions[0].id,
-          input: { action: 'run', scope: 'all', runTrigger: 'schedule' },
+          input: {
+            action: 'run', scope: 'all', runTrigger: 'schedule',
+            ...(scheduledFor ? { scheduledFor } : {}),
+          },
         }, shutdown.signal);
       } catch (error) {
         if (!shutdown.signal.aborted) {
-          recordVersionScheduleOutcome(store, 'schedule', 'failed',
-            error instanceof ApiError && error.code === 40901 ? '清理范围已变化，已推迟至下次' : '定时清理未完成');
+          const now = Date.now();
+          const expectedFor = scheduledFor ? new Date(scheduledFor).toISOString() : null;
+          const recorded = versionSchedule(store).lastResult;
+          // 扫描不完整时工作线程会先写入失败记录再抛出，避免同一次补跑重复记账。
+          if (!(recorded?.trigger === 'schedule' && recorded.status === 'failed' &&
+              (recorded.scheduledFor ?? null) === expectedFor && Date.parse(recorded.at) >= startedAfter)) {
+            recordVersionScheduleOutcome(store, 'schedule', 'failed',
+              error instanceof ApiError && error.code === 40901 ? '清理范围已变化，已推迟至下次' : '定时清理未完成',
+              now, timing);
+          }
         }
       } finally {
         for (const session of sessions) cleaningVersions.delete(session.id);
@@ -517,6 +538,10 @@ export async function startRuntime({
     }
     if (resource === 'app' && id === 'storage' && count === 3 && action === 'reminder' && method === 'GET') {
       return send(res, await jobs.run({ type: 'storageReminder' }));
+    }
+    if (resource === 'app' && id === 'storage' && count === 3 && action === 'reminders' && method === 'POST') {
+      const input = await readBody(req, schemas.versionReminderRecord);
+      return send(res, await jobs.run({ type: 'storageReminderRecord', ...input }));
     }
     if (resource === 'app' && id === 'storage' && count === 3 && action === 'compact' && method === 'POST') {
       await readBody(req, emptyBodySchema);
@@ -1260,6 +1285,61 @@ export async function startRuntime({
         if (checked() !== target) throw new ApiError(40901, '目标目录已变化');
       }, true);
       return { truncated: result.truncated, rows: result.rows };
+    },
+    async saveWorkbookFilters(destination, presets) {
+      if (!isAbsolute(destination) || extname(destination).toLowerCase() !== '.json' ||
+          destination.split(/[\\/]/u).some(part => /^\.git$/iu.test(part))) {
+        throw new ApiError(40301, '请选择普通 JSON 文件路径');
+      }
+      let bundle: string;
+      try {
+        bundle = encodeWorkbookFilterBundle(presets as WorkbookFilterPortable[]);
+      } catch (error) {
+        throw new ApiError(40001, error instanceof Error ? error.message : '筛选预设内容无效');
+      }
+      const count = (presets as WorkbookFilterPortable[]).length;
+      const checked = () => resolveHostPath(null, destination, {
+        protectedHome: home, allowMissing: true, allowOutside: true, rejectLinks: true,
+      }).target;
+      const target = checked();
+      replaceFile(target, { bytes: Buffer.from(bundle, 'utf8'), mode: 0o600 }, () => {
+        if (checked() !== target) throw new ApiError(40901, '目标目录已变化');
+      });
+      return { count };
+    },
+    async readWorkbookFilters(source) {
+      if (!isAbsolute(source) || extname(source).toLowerCase() !== '.json') {
+        throw new ApiError(40301, '请选择筛选预设 JSON 文件');
+      }
+      const target = resolveHostPath(null, source, {
+        protectedHome: home, allowMissing: false, allowOutside: true, rejectLinks: true,
+      }).target;
+      const stat = fileInfo(target);
+      if (!stat?.isFile() || stat.nlink !== 1 || stat.size > 64 * 1024) {
+        throw new ApiError(40301, '筛选预设文件无效或超过 64 KiB');
+      }
+      let raw: string;
+      try {
+        raw = readFileSync(target, 'utf8');
+      } catch {
+        throw new ApiError(40301, '无法读取筛选预设文件');
+      }
+      try {
+        return decodeWorkbookFilterBundle(raw);
+      } catch (error) {
+        throw new ApiError(40001, error instanceof Error ? error.message : '筛选预设文件无效');
+      }
+    },
+    resolveStorageEntry(area, path) {
+      if ((area !== 'attachments' && area !== 'exports') || !path || path.length > 4096) {
+        throw new ApiError(40001, '无效的存储文件路径');
+      }
+      const target = workspacePath(join(home, area), path, false);
+      const stat = fileInfo(target);
+      if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+        throw new ApiError(40301, '存储文件已变化或无法安全定位');
+      }
+      return target;
     },
     deliverable: (sessionId, path) => resolveDeliverable(store, home, sessionId, path),
     close() {

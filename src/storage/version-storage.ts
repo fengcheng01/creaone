@@ -3,7 +3,8 @@ import { opendirSync, unlinkSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { fileInfo, isPortablePathSegment, workspacePath } from '../platform/paths.ts';
 import type {
-  Input, VersionCleanupRecord, VersionScheduleRun, VersionStorage, VersionStorageFile,
+  Input, VersionCleanupRecord, VersionReminderChannel, VersionReminderHistoryEntry,
+  VersionScheduleHistoryEntry, VersionScheduleRun, VersionStorage, VersionStorageFile,
   VersionStorageReminder, VersionStorageSchedule, VersionStorageSession,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -153,6 +154,43 @@ export function nextVersionScheduleRun(
   return null;
 }
 
+export function missedVersionScheduleCount(
+  schedule: Pick<VersionStorageSchedule, 'enabled' | 'mode' | 'intervalHours' | 'dailyTime' | 'timeZone'>,
+  due: number,
+  now = Date.now(),
+): number {
+  if (!schedule.enabled || !Number.isFinite(due) || due > now) return 0;
+  if (schedule.mode !== 'daily') {
+    const interval = Math.max(1, schedule.intervalHours) * hour;
+    return Math.min(100, Math.floor((now - due) / interval) + 1);
+  }
+  let count = 1;
+  let cursor = due;
+  while (count < 100) {
+    const next = nextVersionScheduleRun(schedule, cursor);
+    if (!next) break;
+    const timestamp = Date.parse(next);
+    if (!Number.isFinite(timestamp) || timestamp > now) break;
+    count++;
+    cursor = timestamp;
+  }
+  return count;
+}
+
+export function versionScheduleTiming(
+  schedule: Pick<VersionStorageSchedule, 'enabled' | 'mode' | 'intervalHours' | 'dailyTime' | 'timeZone'>,
+  scheduledFor: string | null | undefined,
+  now = Date.now(),
+): Pick<VersionScheduleRun, 'scheduledFor' | 'catchUp' | 'missedCount'> {
+  const due = scheduledFor ? Date.parse(scheduledFor) : Number.NaN;
+  if (!Number.isFinite(due)) return { scheduledFor: null, catchUp: false, missedCount: 0 };
+  return {
+    scheduledFor: new Date(due).toISOString(),
+    catchUp: now - due > 60_000,
+    missedCount: missedVersionScheduleCount(schedule, due, now),
+  };
+}
+
 function readScheduleResult(value: string | null): VersionScheduleRun | null {
   if (!value) return null;
   try {
@@ -160,14 +198,45 @@ function readScheduleResult(value: string | null): VersionScheduleRun | null {
     if (typeof parsed.at !== 'string' || !['manual', 'schedule'].includes(parsed.trigger ?? '') ||
         !['cleaned', 'empty', 'within-quota', 'failed'].includes(parsed.status ?? '') ||
         !Number.isFinite(parsed.removed) || !Number.isFinite(parsed.released) || typeof parsed.message !== 'string') return null;
+    const scheduledFor = typeof parsed.scheduledFor === 'string' && Number.isFinite(Date.parse(parsed.scheduledFor))
+      ? parsed.scheduledFor : null;
+    const catchUp = parsed.catchUp === true;
+    const missedCount = Number.isFinite(parsed.missedCount) ? Math.max(0, Math.trunc(Number(parsed.missedCount))) : 0;
     return {
       at: parsed.at, trigger: parsed.trigger as VersionScheduleRun['trigger'],
       status: parsed.status as VersionScheduleRun['status'],
       removed: Number(parsed.removed), released: Number(parsed.released), message: parsed.message,
+      scheduledFor, catchUp, missedCount,
     };
   } catch {
     return null;
   }
+}
+
+function readScheduleHistory(store: Store): VersionScheduleHistoryEntry[] {
+  return store.all<Record<string, unknown>>(`SELECT id,scheduled_for AS scheduledFor,
+    started_at AS startedAt,trigger,status,removed,released,message,catch_up AS catchUp,
+    missed_count AS missedCount FROM version_schedule_history
+    ORDER BY started_at DESC,rowid DESC LIMIT 20`).map(row => ({
+    id: String(row.id), scheduledFor: row.scheduledFor === null ? null : String(row.scheduledFor),
+    startedAt: String(row.startedAt),
+    trigger: row.trigger === 'manual' ? 'manual' : 'schedule',
+    status: ['cleaned', 'empty', 'within-quota', 'failed'].includes(String(row.status))
+      ? row.status as VersionScheduleRun['status'] : 'failed',
+    removed: Number(row.removed) || 0, released: Number(row.released) || 0,
+    message: String(row.message ?? ''), catchUp: Boolean(row.catchUp),
+    missedCount: Math.max(0, Number(row.missedCount) || 0),
+  }));
+}
+
+function readReminderHistory(store: Store): VersionReminderHistoryEntry[] {
+  return store.all<Record<string, unknown>>(`SELECT id,created_at AS createdAt,signature,kind,message,channel
+    FROM version_reminder_history ORDER BY created_at DESC,rowid DESC LIMIT 20`).map(row => ({
+    id: String(row.id), createdAt: String(row.createdAt), signature: String(row.signature),
+    kind: row.kind === 'quota' ? 'quota' : row.kind === 'eligible' ? 'eligible' : null,
+    message: String(row.message ?? ''),
+    channel: row.channel === 'system' ? 'system' : 'in-app',
+  }));
 }
 
 export function versionSchedule(store: Store): VersionStorageSchedule {
@@ -188,6 +257,7 @@ export function versionSchedule(store: Store): VersionStorageSchedule {
     lastRunAt: row?.lastRunAt ?? null,
     nextRunAt: row?.nextRunAt ?? null,
     lastResult: readScheduleResult(row?.lastResultJson ?? null),
+    history: readScheduleHistory(store),
   };
 }
 
@@ -196,14 +266,21 @@ function recordScheduleRun(store: Store, schedule: VersionStorageSchedule,
   const nextRunAt = nextVersionScheduleRun(schedule, now);
   store.run(`UPDATE version_schedule SET last_run_at=?,next_run_at=?,last_result_json=? WHERE id=1`,
     run.at, nextRunAt, JSON.stringify(run));
+  store.run(`INSERT INTO version_schedule_history(id,scheduled_for,started_at,trigger,status,removed,released,
+    message,catch_up,missed_count) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+  randomUUID(), run.scheduledFor ?? null, run.at, run.trigger, run.status, run.removed, run.released,
+  run.message, run.catchUp ? 1 : 0, run.missedCount ?? 0);
+  store.run(`DELETE FROM version_schedule_history WHERE id NOT IN (
+    SELECT id FROM version_schedule_history ORDER BY started_at DESC,rowid DESC LIMIT 40)`);
   return nextRunAt;
 }
 
 export function recordVersionScheduleOutcome(store: Store, trigger: VersionScheduleRun['trigger'],
-  status: VersionScheduleRun['status'], message: string, now = Date.now()) {
+  status: VersionScheduleRun['status'], message: string, now = Date.now(),
+  timing?: Pick<VersionScheduleRun, 'scheduledFor' | 'catchUp' | 'missedCount'>) {
   const schedule = versionSchedule(store);
   return recordScheduleRun(store, schedule, {
-    at: new Date(now).toISOString(), trigger, status, removed: 0, released: 0, message,
+    at: new Date(now).toISOString(), trigger, status, removed: 0, released: 0, message, ...timing,
   }, now);
 }
 
@@ -369,6 +446,7 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
   }
   const current = store.session(sid);
   const schedule = versionSchedule(store);
+  const runStartedAt = Date.now();
   const saved = store.get<{ keep: number; days: number }>(
     'SELECT keep_count AS keep, days FROM version_retention WHERE session_id=?', sid);
   const savedQuota = store.get<{ quota: number }>('SELECT quota_bytes AS quota FROM version_space WHERE id=1')?.quota ?? 0;
@@ -398,6 +476,7 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
     selection, filesLimited: false,
     schedule,
     reminder: { needed: false, kind: null, message: '', signature: '' },
+    reminderHistory: readReminderHistory(store),
   };
   const allFiles: VersionStorageFile[] = [];
   for (const scan of scans) {
@@ -444,10 +523,15 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
     if (scope !== 'all') throw new ApiError(40001, '定时清理仅支持全部会话');
     const trigger = input.runTrigger ?? 'manual';
     if (trigger === 'schedule' && !schedule.enabled) throw stale();
-    const now = Date.now();
+    // 补跑判断取任务开始时刻，避免大目录扫描耗时较长时被误记为错过计划。
+    const now = runStartedAt;
+    const timing = trigger === 'schedule'
+      ? versionScheduleTiming(schedule, input.scheduledFor, now)
+      : { scheduledFor: null, catchUp: false, missedCount: 0 };
+    const startedAt = new Date(now).toISOString();
     const record = (status: VersionScheduleRun['status'], message: string, removed = 0, released = 0) => {
       recordScheduleRun(store, schedule, {
-        at: new Date(now).toISOString(), trigger, status, removed, released, message,
+        at: startedAt, trigger, status, removed, released, message, ...timing,
       }, now);
       const next = versionStorage(store, home, sid, { action: 'preview', scope: 'all' }, check);
       return { ...next, removed, released };
@@ -460,7 +544,7 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
     if (stats.incomplete) {
       recordScheduleRun(store, schedule, {
         at: new Date(now).toISOString(), trigger, status: 'failed', removed: 0, released: 0,
-        message: '部分路径无法安全核对，已暂停清理',
+        message: '部分路径无法安全核对，已暂停清理', ...timing,
       }, now);
       throw stale();
     }
@@ -524,6 +608,22 @@ export function versionStorageReminder(store: Store, home: string, check?: () =>
   }
   const stats = versionStorage(store, home, sessions[0].id, { action: 'preview', scope: 'all' }, check);
   return { ...stats.reminder, notify: stats.schedule.notify };
+}
+
+export function recordVersionReminder(
+  store: Store,
+  home: string,
+  input: { signature: string; channel: VersionReminderChannel },
+  check?: () => void,
+) {
+  const current = versionStorageReminder(store, home, check);
+  if (!current.needed || !current.kind || current.signature !== input.signature) throw stale();
+  const now = new Date().toISOString();
+  store.run(`INSERT INTO version_reminder_history(id,signature,kind,message,channel,created_at)
+    VALUES(?,?,?,?,?,?)`, randomUUID(), current.signature, current.kind, current.message, input.channel, now);
+  store.run(`DELETE FROM version_reminder_history WHERE id NOT IN (
+    SELECT id FROM version_reminder_history ORDER BY created_at DESC,rowid DESC LIMIT 40)`);
+  return readReminderHistory(store)[0];
 }
 
 function inspectCandidate(home: string, candidate: Candidate) {

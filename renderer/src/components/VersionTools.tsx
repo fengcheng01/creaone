@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   AlertTriangle, ArrowRight, Bell, Bookmark, ChevronLeft, ChevronRight, Clock, Copy, Download, HardDrive,
-  Link2, Play, Search, Trash2,
+  Link2, Play, Search, Trash2, Upload,
 } from "lucide-react";
 import { apiClient } from "../api/client";
 import type {
@@ -12,8 +12,8 @@ import { useWorkbench } from "../stores/workbench";
 import { fileSize } from "../utils/fileCatalog";
 import { buildVersionScheduleInput, type VersionScheduleInput } from "../utils/versionStorage";
 import {
-  ALL_DIFF_KINDS, normalizeWorkbookKinds, readWorkbookFilterPresets, saveWorkbookFilterPreset,
-  workbookFiltersActive, writeWorkbookFilterPresets, type WorkbookFilterPreset,
+  ALL_DIFF_KINDS, mergeImportedWorkbookFilters, normalizeWorkbookKinds, readWorkbookFilterPresets,
+  saveWorkbookFilterPreset, workbookFiltersActive, writeWorkbookFilterPresets, type WorkbookFilterPreset,
 } from "../utils/workbookFilters";
 
 const message = (error: unknown) => error instanceof Error ? error.message : "操作未完成，请重试";
@@ -45,14 +45,23 @@ export function StorageReminderWatcher() {
       running = true;
       try {
         const value = await apiClient.storageReminder();
-        if (disposed || !value.needed || !value.notify || localStorage.getItem(reminderMemoryKey) === value.signature) return;
+        if (disposed) return;
+        if (!value.needed || !value.notify) {
+          localStorage.removeItem(reminderMemoryKey);
+          return;
+        }
+        if (localStorage.getItem(reminderMemoryKey) === value.signature) return;
         if (!document.hasFocus() && window.creaoneHost?.notifyStorage) {
           const sent = await window.creaoneHost.notifyStorage().catch(() => false);
-          if (sent) localStorage.setItem(reminderMemoryKey, value.signature);
-        } else {
-          localStorage.setItem(reminderMemoryKey, value.signature);
-          pushToast(value.message, "info");
+          if (sent) {
+            localStorage.setItem(reminderMemoryKey, value.signature);
+            void apiClient.recordStorageReminder({ signature: value.signature, channel: "system" }).catch(() => {});
+            return;
+          }
         }
+        localStorage.setItem(reminderMemoryKey, value.signature);
+        pushToast(value.message, "info");
+        void apiClient.recordStorageReminder({ signature: value.signature, channel: "in-app" }).catch(() => {});
       } catch {
         // 本地存储提醒失败不打断当前任务，下一次定时检查会重试。
       } finally {
@@ -72,18 +81,24 @@ export function StorageReminderWatcher() {
   return null;
 }
 
-export function VersionStoragePanel({ sessionId, initialScope = "session" }: {
+export function VersionStoragePanel({ sessionId, initialScope = "session", initialSelection, initialOpenFiles = false }: {
   sessionId: string; initialScope?: "session" | "all";
+  initialSelection?: string[]; initialOpenFiles?: boolean;
 }) {
   const { isStreaming } = useWorkbench();
   const [scope, setScope] = useState<"session" | "all">(initialScope);
   const [stats, setStats] = useState<VersionStorage>();
-  const [selected, setSelected] = useState<Set<string> | null>(null);
+  const initialSelectionKey = JSON.stringify(initialSelection ?? []);
+  const [selected, setSelected] = useState<Set<string> | null>(() =>
+    initialScope === "all" && initialSelection?.length
+      ? new Set(initialSelection.map(path => storageKey({ sessionId, path })))
+      : null);
   const [quota, setQuota] = useState("");
   const [busy, setBusy] = useState(true);
   const [confirm, setConfirm] = useState<"clean" | "run" | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [filesOpen, setFilesOpen] = useState(initialOpenFiles);
   const [notificationSupported, setNotificationSupported] = useState<boolean | null>(
     () => window.creaoneHost?.notificationStatus ? null : Boolean(window.creaoneHost?.notifyStorage),
   );
@@ -100,20 +115,29 @@ export function VersionStoragePanel({ sessionId, initialScope = "session" }: {
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    const requested = scope === initialScope && initialSelectionKey !== "[]"
+      ? JSON.parse(initialSelectionKey) as string[]
+      : [];
+    const initialKeys = requested.map(path => storageKey({ sessionId, path }));
     setStats(undefined);
-    setSelected(null);
+    setSelected(initialKeys.length ? new Set(initialKeys) : null);
     setConfirm(null);
     setError("");
     setNotice("");
     setBusy(true);
-    void apiClient.versionStorage(sessionId, { action: "preview", scope }, signal).then(value => {
+    void apiClient.versionStorage(sessionId, {
+      action: "preview", scope,
+      ...(initialKeys.length ? {
+        selection: requested.map(path => ({ sessionId, path })),
+      } : {}),
+    }, signal).then(value => {
       if (signal.aborted) return;
       setStats(value);
       setQuota(quotaValue(value.quotaBytes));
     }).catch(err => { if (!signal.aborted) setError(message(err)); })
       .finally(() => { if (!signal.aborted) setBusy(false); });
     return () => controller.abort();
-  }, [sessionId, scope]);
+  }, [sessionId, scope, initialScope, initialSelectionKey]);
 
   const selectionInput = (keys: Set<string> | null = selected) => keys === null ? undefined
     : [...keys].map(key => {
@@ -228,6 +252,13 @@ export function VersionStoragePanel({ sessionId, initialScope = "session" }: {
       hour: "2-digit", minute: "2-digit", hourCycle: "h23",
     }).format(new Date(stats.schedule.nextRunAt))
     : "";
+  const scheduleHistory = stats?.schedule.history ?? [];
+  const reminderHistory = stats?.reminderHistory ?? [];
+  const historyCount = Math.min(8, scheduleHistory.length) + Math.min(8, reminderHistory.length);
+  const scheduleTime = (value: string | null) => value ? new Intl.DateTimeFormat("zh-CN", {
+    timeZone: stats?.schedule.timeZone, month: "numeric", day: "numeric",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(new Date(value)) : "";
 
   return <section className="version-tools storage-tools" aria-label="历史版本空间">
     <div className="version-tool-title">
@@ -334,8 +365,14 @@ export function VersionStoragePanel({ sessionId, initialScope = "session" }: {
           : "自动清理默认关闭；开启后仍不会处理受保护或待恢复的副本。"}
           {stats.schedule.nextRunAt && <> 下次检查 {nextScheduleTime}（{stats.schedule.timeZone}）。</>}
         </p>
-        {stats.schedule.lastResult && <p>最近结果：{scheduleStatus[stats.schedule.lastResult.status]} · {stats.schedule.lastResult.message}
-          {" "}（{cleanupDate.format(new Date(stats.schedule.lastResult.at))}）</p>}
+        {stats.schedule.lastResult && <p>最近结果：{stats.schedule.lastResult.catchUp ? "错过计划后已补跑 · " : ""}
+          {scheduleStatus[stats.schedule.lastResult.status]} · {stats.schedule.lastResult.message}
+          {" "}（{cleanupDate.format(new Date(stats.schedule.lastResult.at))}）
+          {stats.schedule.lastResult.catchUp && <>
+            {" "}原定 {scheduleTime(stats.schedule.lastResult.scheduledFor ?? null)}
+            {stats.schedule.lastResult.missedCount && stats.schedule.lastResult.missedCount > 1
+              ? "，错过 " + stats.schedule.lastResult.missedCount + " 次计划" : ""}。
+          </>}</p>}
         <div className="version-actions">
           <button type="button" disabled={busy || isStreaming || stats.incomplete}
             onClick={() => { setNotice(""); setConfirm("run"); }}>
@@ -343,7 +380,8 @@ export function VersionStoragePanel({ sessionId, initialScope = "session" }: {
           </button>
         </div>
       </section>}
-      {!!eligibleKeys.length && <details className="storage-file-picker">
+      {!!eligibleKeys.length && <details className="storage-file-picker" open={filesOpen}
+        onToggle={event => setFilesOpen(event.currentTarget.open)}>
         <summary>按文件选择 · 已选 {stats.affectedCount} 个</summary>
         <div className="storage-file-actions">
           <button type="button" disabled={busy} onClick={() => choose(new Set(eligibleKeys))}>全选可清理文件</button>
@@ -396,6 +434,30 @@ export function VersionStoragePanel({ sessionId, initialScope = "session" }: {
             {" · "}{item.copies} 份 · {fileSize(item.released)}</span>
         </li>)}</ul>
       </details>}
+      <details className="storage-history storage-schedule-history">
+        <summary>执行与提醒历史 · {historyCount}</summary>
+        {!historyCount && <p>暂无执行或已发送的提醒记录。</p>}
+        {!!scheduleHistory.length && <div className="storage-history-section">
+          <strong>定时执行</strong>
+          <ul>{scheduleHistory.slice(0, 8).map(item => <li key={item.id}>
+            <time>{cleanupDate.format(new Date(item.startedAt))}</time>
+            <span>
+              {item.catchUp && <em className="storage-history-badge">补跑</em>}
+              {item.trigger === "manual" ? "手动执行" : "定时执行"} · {scheduleStatus[item.status]} · {item.message}
+              {item.catchUp && <>（原定 {scheduleTime(item.scheduledFor)}
+                {item.missedCount > 1 ? "，错过 " + item.missedCount + " 次计划" : ""}）</>}
+            </span>
+          </li>)}</ul>
+        </div>}
+        {!!reminderHistory.length && <div className="storage-history-section">
+          <strong>已发提醒</strong>
+          <ul>{reminderHistory.slice(0, 8).map(item => <li key={item.id}>
+            <time>{cleanupDate.format(new Date(item.createdAt))}</time>
+            <span><em className="storage-history-badge">{item.channel === "system" ? "系统通知" : "应用内"}</em>
+              {item.message}</span>
+          </li>)}</ul>
+        </div>}
+      </details>
     </>}
     {error && <p role="alert">{error} <button type="button" onClick={() => void apply("preview")}>刷新统计</button></p>}
     {(busy || notice) && <p role="status">{busy ? "正在核对副本…" : notice}</p>}
@@ -469,6 +531,7 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [copying, setCopying] = useState(false);
+  const [presetTransfer, setPresetTransfer] = useState<"export" | "import" | null>(null);
   const [exportSheet, setExportSheet] = useState<"current" | "all">("current");
   const [filterField, setFilterField] = useState<"all" | VersionDiffExportField>("all");
   const [filterQuery, setFilterQuery] = useState("");
@@ -592,6 +655,66 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
     pushToast("已删除常用筛选条件");
   };
 
+  const exportPresets = async () => {
+    if (presetTransfer || !window.creaoneHost?.exportWorkbookFilters) return;
+    if (!presets.length) {
+      setNotice("当前工作簿还没有可导出的筛选预设。");
+      return;
+    }
+    setPresetTransfer("export");
+    setError("");
+    setNotice("");
+    try {
+      const value = await window.creaoneHost.exportWorkbookFilters(presets, path);
+      if (value.saved) {
+        const text = "已导出 " + (value.count ?? presets.length) + " 个筛选预设";
+        setNotice(text);
+        pushToast(text);
+      } else if (value.message) setError(value.message);
+    } catch {
+      setError("无法导出筛选预设");
+    } finally {
+      setPresetTransfer(null);
+    }
+  };
+
+  const importPresets = async () => {
+    if (presetTransfer || !window.creaoneHost?.importWorkbookFilters) return;
+    setPresetTransfer("import");
+    setError("");
+    setNotice("");
+    try {
+      const value = await window.creaoneHost.importWorkbookFilters();
+      if (!value.opened) {
+        if (value.message) setError(value.message);
+        return;
+      }
+      const merged = mergeImportedWorkbookFilters(presets, value.presets ?? []);
+      setPresets(merged.presets);
+      writeWorkbookFilterPresets(localStorage, path, merged.presets);
+      if (merged.imported.length) {
+        const first = merged.imported[0];
+        setPresetId(first.id);
+        setExportSheet(first.range);
+        setFilterField(first.field);
+        setFilterQuery(first.query);
+        setFilterKinds(normalizeWorkbookKinds(first.kinds));
+      } else setPresetId("");
+      const parts: string[] = [];
+      if (merged.imported.length) parts.push("已导入 " + merged.imported.length + " 个筛选预设");
+      else parts.push("没有导入新的筛选预设");
+      if (merged.duplicateCount) parts.push("跳过 " + merged.duplicateCount + " 个重复条件");
+      if (merged.skippedCount) parts.push("另有 " + merged.skippedCount + " 个因常用筛选已满 8 个而略过");
+      const text = parts.join("，");
+      setNotice(text);
+      pushToast(text);
+    } catch {
+      setError("无法导入筛选预设");
+    } finally {
+      setPresetTransfer(null);
+    }
+  };
+
   return <section className="workbook-diff" aria-label="工作簿差异">
     <div className="workbook-summary">
       <p>{sheets.filter(row => row.status !== "same").length} 张表有变化 · {count} 处单元格差异</p>
@@ -641,6 +764,14 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
           onClick={savePreset}><Bookmark size={12} />保存</button>
         <button type="button" aria-label="删除常用筛选条件" title="删除所选筛选条件"
           disabled={!presetId} onClick={deletePreset}>删除</button>
+        <button type="button" aria-label="导出筛选预设" title={window.creaoneHost?.exportWorkbookFilters
+          ? "把常用筛选导出为 JSON 文件" : "桌面应用中可导出筛选预设"}
+          disabled={presetTransfer !== null || !presets.length || !window.creaoneHost?.exportWorkbookFilters}
+          onClick={() => void exportPresets()}><Download size={12} />导出</button>
+        <button type="button" aria-label="导入筛选预设" title={window.creaoneHost?.importWorkbookFilters
+          ? "从 JSON 文件导入筛选预设" : "桌面应用中可导入筛选预设"}
+          disabled={presetTransfer !== null || !window.creaoneHost?.importWorkbookFilters}
+          onClick={() => void importPresets()}><Upload size={12} />导入</button>
       </div>
     </div>
     <select aria-label="比较工作表" value={selected} onChange={event => void load(event.target.value, 0)}>

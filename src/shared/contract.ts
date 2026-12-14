@@ -633,8 +633,13 @@ export const schemas = {
       notify: z.boolean(),
     }).optional(),
     runTrigger: z.enum(['manual', 'schedule']).optional(),
+    scheduledFor: z.string().max(64).optional(),
     action: z.enum(['preview', 'save', 'clean', 'schedule', 'run']).default('preview'),
     plan: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  }),
+  versionReminderRecord: z.strictObject({
+    signature: z.string().regex(/^[a-f0-9]{64}$/u),
+    channel: z.enum(['in-app', 'system']),
   }),
   versionMove: z.strictObject({
     path: z.string().min(1).max(4096),
@@ -1268,6 +1273,7 @@ export interface VersionStorage {
   filesLimited: boolean;
   schedule: VersionStorageSchedule;
   reminder: VersionStorageReminder;
+  reminderHistory: VersionReminderHistoryEntry[];
 }
 
 export interface VersionStorageSchedule {
@@ -1281,6 +1287,7 @@ export interface VersionStorageSchedule {
   lastRunAt: string | null;
   nextRunAt: string | null;
   lastResult: VersionScheduleRun | null;
+  history: VersionScheduleHistoryEntry[];
 }
 
 export interface VersionScheduleRun {
@@ -1290,6 +1297,33 @@ export interface VersionScheduleRun {
   removed: number;
   released: number;
   message: string;
+  scheduledFor?: string | null;
+  catchUp?: boolean;
+  missedCount?: number;
+}
+
+export interface VersionScheduleHistoryEntry {
+  id: string;
+  scheduledFor: string | null;
+  startedAt: string;
+  trigger: 'manual' | 'schedule';
+  status: VersionScheduleRun['status'];
+  removed: number;
+  released: number;
+  message: string;
+  catchUp: boolean;
+  missedCount: number;
+}
+
+export type VersionReminderChannel = 'in-app' | 'system';
+
+export interface VersionReminderHistoryEntry {
+  id: string;
+  createdAt: string;
+  kind: VersionStorageReminder['kind'];
+  message: string;
+  channel: VersionReminderChannel;
+  signature: string;
 }
 
 export interface VersionStorageReminder {
@@ -1303,6 +1337,16 @@ export type VersionDiffExportField = 'address' | 'before' | 'after';
 export type VersionDiffCellChange = 'changed' | 'added' | 'removed';
 export type VersionScheduleMode = 'interval' | 'daily';
 export type NotificationStatus = { supported: boolean };
+export type WorkbookFilterRange = 'current' | 'all';
+export type WorkbookFilterField = 'all' | VersionDiffExportField;
+
+export interface WorkbookFilterPortable {
+  name: string;
+  range: WorkbookFilterRange;
+  field: WorkbookFilterField;
+  query: string;
+  kinds: VersionDiffCellChange[];
+}
 
 export interface StorageOverview {
   totalBytes: number;
@@ -1316,12 +1360,29 @@ export interface StorageOverview {
     reclaimable: number;
     sessions: VersionStorageSession[];
     sessionsLimited: boolean;
+    files: VersionStorageFile[];
+    filesLimited: boolean;
     incomplete: boolean;
   };
-  attachments: { bytes: number; files: number; incomplete: boolean };
-  exports: { bytes: number; files: number; incomplete: boolean };
+  attachments: {
+    bytes: number; files: number; incomplete: boolean;
+    items: StorageFileEntry[]; itemsLimited: boolean;
+  };
+  exports: {
+    bytes: number; files: number; incomplete: boolean;
+    items: StorageFileEntry[]; itemsLimited: boolean;
+  };
   limited: boolean;
   scannedAt: string;
+}
+
+export interface StorageFileEntry {
+  area: 'attachments' | 'exports';
+  sessionId: string;
+  sessionTitle: string;
+  path: string;
+  bytes: number;
+  modifiedAt: string;
 }
 
 export interface VersionStorageSelection {
@@ -1457,6 +1518,13 @@ export interface CreaOneHostBridge {
     base?: string, sheet?: string, query?: string, fields?: string[], kinds?: string[]): Promise<{
       saved: boolean; message?: string; rows?: number;
     }>;
+  exportWorkbookFilters?(presets: WorkbookFilterPortable[], suggestedName: string): Promise<{
+    saved: boolean; count?: number; message?: string;
+  }>;
+  importWorkbookFilters?(): Promise<{
+    opened: boolean; presets?: WorkbookFilterPortable[]; message?: string;
+  }>;
+  revealStorageEntry?(area: 'attachments' | 'exports', path: string): Promise<{ ok: boolean; message?: string }>;
   deliverable(sessionId: string, path: string, action: DeliverableAction, sheet?: string): Promise<DeliverableResult>;
   getRuntimeConfig(): Promise<RuntimeConfig>;
   pickDirectory(): Promise<string | null>;

@@ -206,6 +206,17 @@ const schema = /* sql */ `
     trigger TEXT NOT NULL DEFAULT 'manual'
   );
   CREATE INDEX IF NOT EXISTS version_cleanup_time ON version_cleanup(created_at DESC);
+  CREATE TABLE IF NOT EXISTS version_schedule_history (
+    id TEXT PRIMARY KEY, scheduled_for TEXT, started_at TEXT NOT NULL, trigger TEXT NOT NULL,
+    status TEXT NOT NULL, removed INTEGER NOT NULL, released INTEGER NOT NULL,
+    message TEXT NOT NULL, catch_up INTEGER NOT NULL DEFAULT 0, missed_count INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS version_schedule_history_time ON version_schedule_history(started_at DESC);
+  CREATE TABLE IF NOT EXISTS version_reminder_history (
+    id TEXT PRIMARY KEY, signature TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL,
+    channel TEXT NOT NULL, created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS version_reminder_history_time ON version_reminder_history(created_at DESC);
   CREATE TABLE IF NOT EXISTS version_excel_diff (
     cache_key TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     sheets_json TEXT NOT NULL, bytes INTEGER NOT NULL,

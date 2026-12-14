@@ -572,12 +572,15 @@ creaone/
 | `agent_tasks` | `id`, `session_id`, `parent_turn_id`, `master_harness`, `worker_harness`, `role`, `mode`, `status`, `worktree_path`, `worktree_branch`, `base_tree`, `files_json` | 后台 Worker 任务、隔离 Worktree 与合入状态 |
 | `workflow_runs` | `id`, `session_id`, `workspace_id`, `mode`, `status`, `round`, `profile_snapshot_json`, `reviews_json`, `stages_json`, `halt_reason`, `checkpoint_ids_json` | 编排流水线运行记录、审测轮次与中断原因 |
 | `file_snapshots` | `id`, `session_id`, `turn_id`, `file_path`, `is_new`, `before_hash`, `after_hash`, `snapshot_path`, `reverted` | 写文件前自动快照及一键撤销状态追踪 |
+| `version_schedule_history`、`version_reminder_history` | 原定时间、开始时间、触发方、结果、补跑标记、错过期数、提醒签名、渠道和文案 | 定时清理每次执行及实际发送的提醒审计；各保留最近 40 条，预览接口返回最近 20 条。提醒落库前重新核对当前提醒签名，过期请求不会写入历史 |
 | `memories` | `id`, `scope` (`user` \| `project`), `workspace_id`, `title`, `content`, `enabled`, `pinned`, `updated_at` | 个人全局记忆与项目级记忆，支持启停与常驻 |
 | `plugins` | `id`, `name`, `version`, `source` (`builtin` \| `team` \| `local`), `install_path`, `manifest_json`, `enabled`, `status`, `last_error`, `updated_at` | 插件注册表、启用开关与单插件故障隔离状态 |
 | `skills` | `id`, `plugin_id`, `source` (`builtin` \| `team` \| `local` \| `project`), `scene`, `name`, `content_md`, `enabled` | 场景化 Skill 模板（可独立存在或归属某个插件） |
 | `mcp_servers` | `id`, `plugin_id`, `name`, `transport`, `config_json`, `auth_ref`, `enabled` | MCP 服务注册表（密钥密文引用，支持随插件联动启停） |
 | `model_providers` | `id`, `name`, `api_type`, `base_url`, `key_cipher`, `models_json`, `is_utility` | 多模型配置、辅助模型标记与加密 Key |
 | `app_settings` | `key`, `value_json` | 运行时配置键值：`agent_config`（含新会话默认权限模式）、`desktop_config`（全局唤起快捷键）、`harness_configs`、`orchestration_profile`、`orchestration_graphs`、`team_bundle`、`update_config` 等 |
+
+> **本地存储整理与筛选共享边界**：存储总览只读扫描 `attachments/` 和 `exports/`，每次返回占用最大的 12 个普通单链接文件，并在历史副本统计中返回可释放空间最高的 8 个文件。定位操作和清理跳转都按会话与相对路径重新校验，拒绝链接、硬链接和越界路径。定时任务错过多期时以原始 `next_run_at` 计算错过次数并只补跑一次。筛选预设跨工作簿传递时只包含条件字段，不包含工作簿内容或本机存储键；运行时原子写入 JSON，导入时限制文件大小、格式版本、字段和 8 条容量，并再次去重。
 
 ---
 

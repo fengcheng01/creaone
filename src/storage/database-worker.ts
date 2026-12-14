@@ -95,6 +95,10 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
       const { versionStorageReminder } = await import('./version-storage.ts');
       return versionStorageReminder(store, workerData, check);
     }
+    case 'storageReminderRecord': {
+      const { recordVersionReminder } = await import('./version-storage.ts');
+      return recordVersionReminder(store, workerData, job, check);
+    }
   }
 }
 
