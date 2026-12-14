@@ -3,8 +3,8 @@ import { File, FileArchive, FileCode2, FileImage, Files, FileSpreadsheet, FileTe
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type { FileCatalog } from "../types/contract";
-import { categories, fileCategory } from "../utils/fileCatalog";
-import { FileLink, fileSize, useExternalAction } from "./Deliverable";
+import { categories, fileCategory, fileSize } from "../utils/fileCatalog";
+import { FileLink, useExternalAction } from "./Deliverable";
 
 const labels = { created: "新建", modified: "修改", export: "导出", mentioned: "提及" };
 const icons = { 文档: FileText, 代码: FileCode2, 表格: FileSpreadsheet, 图片: FileImage, 安装包与压缩包: FileArchive, 其他: File };
@@ -12,7 +12,7 @@ const date = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric"
 const pageSize = 40;
 
 export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
-  const { isStreaming, rightCollapsed } = useWorkbench();
+  const { isStreaming, rightCollapsed, snapshots } = useWorkbench();
   const run = useExternalAction();
   const [catalog, setCatalog] = useState<FileCatalog>();
   const [error, setError] = useState("");
@@ -28,13 +28,15 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
     const { signal } = controller;
     setBusy(true);
     setError("");
-    void apiClient.listSessionFiles(sessionId, signal).then(result => {
+    const start = () => apiClient.listSessionFiles(sessionId, signal).then(result => {
       if (!signal.aborted) setCatalog(result);
     }).catch(err => {
       if (!signal.aborted) setError(err.message || "读取文件列表失败");
     }).finally(() => { if (!signal.aborted) setBusy(false); });
-    return () => controller.abort();
-  }, [sessionId, refresh, isStreaming, rightCollapsed]);
+    // 合并流式任务内连续产生的快照，避免每次写入都重新扫描历史。
+    const timer = setTimeout(start, isStreaming ? 350 : 0);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [sessionId, refresh, isStreaming, rightCollapsed, snapshots]);
 
   const matches = useMemo(() => {
     const needle = query.trim().replaceAll("\\", "/").toLowerCase();

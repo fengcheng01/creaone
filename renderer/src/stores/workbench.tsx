@@ -422,6 +422,8 @@ export interface WorkbenchContextValue {
 
   // 对话消息、输入与流式控制
   chatEntries: ChatEntry[];
+  sourceTask: { sessionId: string; turnId: string; path: string; callId?: string } | null;
+  setSourceTask: (task: WorkbenchContextValue["sourceTask"]) => void;
   history: HistoryState;
   loadEarlier: () => Promise<void>;
   loadingSessionData: boolean;
@@ -674,6 +676,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [collapsedSpaces, setCollapsedSpaces] = useState<Record<string, boolean>>({});
   const [searchQuery, setSearchQuery] = useState("");
 
+  const [sourceTask, setSourceTask] = useState<WorkbenchContextValue["sourceTask"]>(null);
   const [history, setHistory] = useState(initialHistory);
   const pageRequest = useRef(0);
   const [chatEntries, setChatEntries] = useState<ChatEntry[]>([]);
@@ -1184,6 +1187,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /** 统一重置当前激活会话关联的视图与运行态内存数据，防止新建会话或空工作空间残留旧会话流水线 */
   const resetActiveSessionData = useCallback(() => {
     setDeliverable(null);
+    setSourceTask(null);
     sessionDetailRequestRef.current++;
     setLoadingSessionData(false);
     setChatEntries([]);
@@ -5239,6 +5243,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     switchPermissionMode,
 
     chatEntries,
+    sourceTask: sourceTask?.sessionId === activeSessionId ? sourceTask : null,
+    setSourceTask,
     history,
     loadEarlier,
     loadingSessionData,

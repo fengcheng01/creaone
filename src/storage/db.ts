@@ -805,6 +805,17 @@ export class Store extends DatabaseConnection {
   }
 
   // 使用用户消息的 seq 作为排他游标。长轮次中的工具、审批和回复必须一起投影。
+  sourceTurn(id: string, turnId: string) {
+    this.session(id);
+    const start = this.get<{ seq: number }>(`SELECT seq FROM events WHERE session_id=? AND type='user_message'
+      AND payload_json ->> 'turnId'=? ORDER BY seq DESC LIMIT 1`, id, turnId);
+    if (!start) throw new ApiError(40401, '未找到对应的任务记录');
+    const next = this.get<{ seq: number }>(`SELECT seq FROM events WHERE session_id=? AND type='user_message'
+      AND seq>? ORDER BY seq LIMIT 1`, id, start.seq);
+    return this.readEvents(id, true, 'seq>=? AND seq<?', start.seq, next?.seq ?? Number.MAX_SAFE_INTEGER)
+      .filter(event => event.payload.turnId === turnId);
+  }
+
   historyPage(id: string, before?: number, compact = false): HistoryPage {
     this.session(id);
     const end = before ?? Number.MAX_SAFE_INTEGER;

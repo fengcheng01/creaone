@@ -4,6 +4,9 @@ import { ApiError } from '../shared/errors.ts';
 
 export type DatabaseJob =
   | { type: 'page'; sessionId: string; kind: 'args' | 'output' | 'diff' | 'table'; id: string; query: string }
+  | { type: 'versions'; sessionId: string; path: string }
+  | { type: 'compare' | 'versionBytes'; sessionId: string; path: string; version: string }
+  | { type: 'sourceTurn'; sessionId: string; turnId: string }
   | { type: 'files'; sessionId: string }
   | { type: 'search'; workspaceId?: string; query: string }
   | { type: 'stats' | 'compact' | 'index' | 'prepare' };

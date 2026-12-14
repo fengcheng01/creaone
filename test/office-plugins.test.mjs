@@ -389,3 +389,39 @@ test('流式 Excel 保留样式、类型和特殊文本，取消时不写入文�
     assert.ok(!existsSync(join(project, 'cancel.xlsx')));
   } finally { store.close(); }
 });
+
+test('个人文件比较与恢复使用双哈希校验，保留恢复前的版本，拒绝跨会话恢复', async t => {
+  const { api, request } = await sandbox(t).start();
+  const create = () => api('/sessions', 'POST', { workspaceId: 'personal', scene: 'office' });
+  const { id } = await create();
+  const other = await create();
+  const route = '/sessions/' + id;
+  const path = 'report.xlsx';
+  const save = (sessionId, value) => api('/sessions/' + sessionId + '/export/excel', 'POST',
+    { title: 'report', columns: ['数量'], rows: [{ 数量: value }] });
+  const { filePath } = await save(id, 1);
+  const original = readFileSync(filePath);
+  await save(id, 2);
+  const second = readFileSync(filePath);
+  const history = () => api(route + '/versions?path=' + path);
+  const { items } = await history();
+  const version = items.find(item => item.version).version;
+  const comparison = await api(route + '/versions/compare', 'POST', { path, version });
+  const { currentHash, versionHash } = comparison;
+  assert.equal(comparison.diff, undefined);
+  const body = { path, version, currentHash, versionHash };
+  const restore = input => request(route + '/versions/restore', 'POST', input);
+  await save(other.id, 3);
+  assert.equal((await request('/sessions/' + other.id + '/versions/restore', 'POST', body)).code, 40401);
+  assert.equal((await restore({ ...body, versionHash: '0'.repeat(64) })).code, 40901);
+  writeFileSync(filePath, 'outside change');
+  assert.equal((await restore(body)).code, 40901);
+  assert.equal(readFileSync(filePath, 'utf8'), 'outside change');
+  writeFileSync(filePath, second);
+  assert.equal((await restore(body)).code, 0);
+  assert.deepEqual(readFileSync(filePath), original);
+  const restored = (await history()).items.find(item => item.source === 'restore');
+  assert.ok(restored);
+  await api('/snapshots/' + restored.id + '/revert', 'POST', {});
+  assert.deepEqual(readFileSync(filePath), second);
+});

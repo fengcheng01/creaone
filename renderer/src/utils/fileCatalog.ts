@@ -7,3 +7,8 @@ export function fileCategory(path: string): typeof categories[number] {
   if (/\.(exe|msi|dmg|pkg|deb|rpm|apk|ipa|zip|7z|tar|gz|tgz|bz2|xz|rar|jar|war)$/iu.test(path)) return "安装包与压缩包";
   return "其他";
 }
+
+export function fileSize(bytes: number) {
+  const unit = Math.min(3, Math.floor(Math.log2(Math.max(1, bytes)) / 10));
+  return `${(bytes / 1024 ** unit).toFixed(unit ? 1 : 0)} ${["B", "KiB", "MiB", "GiB"][unit]}`;
+}

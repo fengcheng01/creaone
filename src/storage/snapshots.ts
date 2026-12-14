@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { formatPatch, structuredPatch } from 'diff';
-import { fileInfo, resolveHostPath, within } from '../platform/paths.ts';
+import { fileInfo, isPortablePathSegment, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import type { Input, Snapshot } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
@@ -127,20 +127,38 @@ export class Snapshots {
     };
   }
 
+  private exportPath(sessionId: string, input: string) {
+    if (!isPortablePathSegment(sessionId) || !isPortablePathSegment(basename(input)) || !/\.(xlsx|docx)$/iu.test(input)) {
+      throw new ApiError(40301, '无效的导出文件');
+    }
+    const folder = workspacePath(this.home, join('exports', sessionId));
+    const target = workspacePath(folder, input, true);
+    if (dirname(target) !== folder) throw new ApiError(40301, '无权访问其他导出目录');
+    return target;
+  }
+
   write(sessionId: string, turnId: string, root: string | null, input: string, content: string | Buffer,
-    expected?: string, allowOutside = false, worktreeRoot?: string):
+    expected?: string, allowOutside = false, worktreeRoot?: string,
+    version?: { personalExport: boolean; currentHash?: string }):
     Snapshot | { id: null; filePath: string; additions: number; deletions: number } {
     const session = this.store.session(sessionId);
     const sessionRoot = this.store.workspace(session.workspaceId).rootPath;
     const isolated = worktreeRoot && root && within(join(this.home, 'worktrees', sessionId), worktreeRoot) && within(worktreeRoot, root);
     if (!isolated && sessionRoot !== root) throw new ApiError(40301, '无权修改该工作空间');
     const options = { allowMissing: true, allowOutside: root === null || allowOutside, protectedHome: this.home, rejectLinks: true, worktreeRoot };
-    const { target: path, outsideWorkspace } = resolveHostPath(root, input, options);
+    const personal = !root && version?.personalExport;
+    const resolveTarget = () => personal
+      ? { target: this.exportPath(sessionId, input), outsideWorkspace: true }
+      : resolveHostPath(root, input, options);
+    const { target: path, outsideWorkspace } = resolveTarget();
     if (!fileInfo(dirname(path))?.isDirectory()) throw new ApiError(40401, '文件的上级目录不存在');
     const limit = typeof content === 'string' ? maxFileBytes : 20 * 1024 * 1024;
     const before = readFileState(path, limit);
+    if (version?.currentHash !== undefined && hash(before) !== version.currentHash) {
+      throw new ApiError(40901, '文件已变化，请重新比较版本');
+    }
     if (expected !== undefined && !before?.bytes.equals(Buffer.from(expected))) throw conflict();
-    const after = { bytes: Buffer.from(content), mode: before?.mode ?? 0o644 };
+    const after = { bytes: Buffer.from(content), mode: before?.mode ?? (personal ? 0o600 : 0o644) };
     if (after.bytes.length > limit) throw new ApiError(40001, '文件超过大小限制');
     const filePath = !root || outsideWorkspace ? path : relative(root, path);
     const label = filePath.replaceAll('\\', '/').replace(/[\r\n\t]/gu, ' ');
@@ -151,7 +169,7 @@ export class Snapshots {
     const additions = changes.filter(line => line.startsWith('+')).length;
     const deletions = changes.filter(line => line.startsWith('-')).length;
     const check = () => {
-      const checked = resolveHostPath(root, input, options);
+      const checked = resolveTarget();
       const current = readFileState(checked.target, limit);
       if (checked.target !== path || hash(current) !== hash(before) || current?.mode !== before?.mode) throw conflict();
     };
@@ -261,9 +279,12 @@ export class Snapshots {
   private restore(sessionId: string, rows: SnapshotRow[], force: boolean): void {
     const root = this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
     const plans = new Map<string, { original: FileState; next: FileState }>();
-    const resolvePath = (path: string, allowOutside: boolean) => resolveHostPath(root, path, {
-      allowMissing: true, allowOutside, protectedHome: this.home, rejectLinks: true,
-    }).target;
+    const resolvePath = (path: string, allowOutside: boolean) => {
+      if (!root && within(join(this.home, 'exports', sessionId), path)) return this.exportPath(sessionId, path);
+      return resolveHostPath(root, path, {
+        allowMissing: true, allowOutside, protectedHome: this.home, rejectLinks: true,
+      }).target;
+    };
     // 先模拟每一步回滚，确保后续文件冲突时尚未改变磁盘。
     for (const row of rows) {
       const path = resolvePath(row.filePath, root === null || isAbsolute(row.filePath));

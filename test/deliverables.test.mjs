@@ -146,3 +146,66 @@ test('损坏与超限文件保留操作入口，不发送整份内容', async t 
   writeFileSync(join(root, 'test.pdf'), '%PDF-1.4\n');
   assert.equal((await inspectDeliverable(file('test.pdf'))).pdf.byteLength, 9);
 });
+
+test('文件版本跨页追溯到具体写入步骤，仅匹配哈希一致的副本', async t => {
+  const { root, home, store, id } = fixture(t);
+  const snapshots = new Snapshots(store, home);
+  const { fileVersions, compareVersion, readVersion } = await import('../src/storage/file-versions.ts');
+  const name = '报告.md';
+  store.append(id, 'user', 'user_message', { turnId: 'a', content: '生成首版' });
+  const first = snapshots.write(id, 'a', root, name, '第一版\n');
+  store.append(id, 'tool', 'tool_result', { turnId: 'a', callId: 'step', ok: true, output: { snapshotId: first.id } });
+  store.append(id, 'assistant', 'assistant_message', { turnId: 'a', content: '`报告.md`' });
+  for (let i = 0; i < 30; i++) store.append(id, 'user', 'user_message', { turnId: 'other-' + i, content: '其他任务' });
+  store.append(id, 'user', 'user_message', { turnId: 'b', content: '更新正文' });
+  const second = snapshots.write(id, 'b', root, name, '第二版\n');
+  store.append(id, 'assistant', 'assistant_message', { turnId: 'c', content: '[完成](报告.md)' });
+  const { items } = fileVersions(store, home, id, name);
+  assert.equal(items.length, 3);
+  const version = items.find(row => row.id === first.id);
+  assert.equal(version.callId, 'step');
+  assert.equal(version.task, '生成首版');
+  assert.equal(version.version, 'backup:' + second.id);
+  assert.deepEqual(store.sourceTurn(id, 'a').map(ev => ev.type), ['user_message', 'tool_result', 'assistant_message']);
+  const latest = items.find(row => row.id === second.id);
+  assert.equal(latest.version, 'patch:' + second.id);
+  assert.equal((await readVersion(store, home, id, name, latest.version)).bytes.toString(), '第二版\n');
+  const comparison = await compareVersion(store, home, id, name, version.version);
+  assert.match(comparison.diff, /-第二版\n\+第一版/);
+  const other = store.createSession({ workspaceId: store.session(id).workspaceId });
+  await assert.rejects(readVersion(store, home, other.id, name, version.version), { code: 40401 });
+  assert.throws(() => store.sourceTurn(other.id, 'a'), { code: 40401 });
+  writeFileSync(join(root, 'other.md'), 'other');
+  await assert.rejects(readVersion(store, home, id, 'other.md', version.version), { code: 40401 });
+  writeFileSync(join(home, 'snapshots', id, 'b', second.id + '.bak'), '已被修改');
+  await assert.rejects(readVersion(store, home, id, name, version.version), { code: 40901 });
+});
+
+test('Git 检查点按仓库相对路径定位子目录项目，读取前后版本且拒绝非变更文件', async t => {
+  const { root, home, store } = fixture(t);
+  const { execFileSync } = await import('node:child_process');
+  const { GitCheckpoints } = await import('../src/storage/git-checkpoints.ts');
+  const { fileVersions, readVersion } = await import('../src/storage/file-versions.ts');
+  const repo = join(root, 'repo');
+  const folder = join(repo, '项目');
+  mkdirSync(folder, { recursive: true });
+  execFileSync('git', ['-C', repo, 'init', '-q']);
+  const workspace = store.createWorkspace({ name: '子目录', kind: 'coding', rootPath: folder });
+  const { id } = store.createSession({ workspaceId: workspace.id });
+  const checkpoints = new GitCheckpoints(store, home);
+  const path = join(folder, 'a.md');
+  writeFileSync(path, 'before');
+  writeFileSync(join(folder, 'secret.md'), 'unchanged');
+  const before = await checkpoints.captureBefore(id, 'turn', 'codex', repo, folder);
+  writeFileSync(path, 'after');
+  const checkpoint = await checkpoints.captureAfter(before, folder);
+  assert.deepEqual(sessionFiles(store, home, id).files.map(f => f.path), ['a.md']);
+  const { items } = fileVersions(store, home, id, 'a.md');
+  assert.equal(items.length, 2);
+  for (const key of ['before', 'after']) {
+    const version = key + ':' + checkpoint.id;
+    const file = await readVersion(store, home, id, 'a.md', version);
+    assert.equal(file.bytes.toString(), key);
+    await assert.rejects(readVersion(store, home, id, 'secret.md', version), { code: 40401 });
+  }
+});

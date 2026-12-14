@@ -91,12 +91,14 @@ export function sessionFiles(store: Store, home: string, sessionId: string, chec
       if (limited) break;
     }
     // 避免将检查点的整份差异传给渲染进程。
-    if (!limited) for (const row of store.db.prepare(`SELECT f.value ->> 'filePath' AS path, f.value ->> 'isNew' AS is_new
+    if (!limited) for (const row of store.db.prepare(`SELECT c.repo_root AS repo, f.value ->> 'filePath' AS path, f.value ->> 'isNew' AS is_new
       FROM git_checkpoints AS c, json_each(c.files_json) AS f
       WHERE c.session_id=? AND c.after_tree IS NOT NULL AND c.reverted=0
       AND NOT coalesce(f.value ->> 'isDeleted',0) AND NOT coalesce(f.value ->> 'reverted',0)
       ORDER BY c.rowid DESC`).iterate(sessionId)) {
-      add(row.path, row.is_new ? 'created' : 'modified');
+      if (typeof row.path === 'string' && typeof row.repo === 'string') {
+        add(join(row.repo, row.path), row.is_new ? 'created' : 'modified');
+      }
       if (limited) break;
     }
     if (!limited) for (const row of store.db.prepare(`SELECT e.type, CASE WHEN octet_length(s.summary) <= 1048576 THEN s.summary

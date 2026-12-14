@@ -614,6 +614,11 @@ export const setModelContextWindowSchema = z.strictObject({
 });
 
 export const schemas = {
+  versionFile: z.strictObject({ path: z.string().min(1).max(4096), version: id }),
+  restoreVersion: z.strictObject({
+    path: z.string().min(1).max(4096), version: id,
+    currentHash: z.string().regex(/^[0-9a-f]{64}$/u), versionHash: z.string().regex(/^[0-9a-f]{64}$/u),
+  }),
   recoverWrite: z.strictObject({
     decision: z.enum(['apply', 'keep']),
     observedHash: z.string().regex(/^(?:[0-9a-f]{64})?$/u).nullable(),
@@ -1164,7 +1169,7 @@ export interface StreamEvents {
   tool_result: Turn & { callId: string; toolName: string; ok: boolean; summary: string; output: unknown; outputRef?: string; durationMs: number; code?: number };
   approval_required: Omit<PendingApprovalRecord, 'allowSession'> & { allowSession?: boolean };
   approval_resolved: Turn & ResolveApprovalResult;
-  snapshot_created: Turn & { source?: 'export'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
+  snapshot_created: Turn & { source?: 'export' | 'restore'; snapshot: Pick<Snapshot, 'id' | 'filePath' | 'isNew' | 'additions' | 'deletions' | 'diffText'> };
   session_title_updated: { sessionId: string; title: string };
   task_usage: TaskUsage;
   turn_metrics: SseTurnMetricsPayload;
@@ -1199,6 +1204,31 @@ export interface DatabaseStats {
 export interface RuntimeConfig {
   baseUrl: string;
   token: string;
+}
+
+export interface FileVersion {
+  id: string;
+  source: 'write' | 'export' | 'restore' | 'git' | 'before' | 'mention';
+  createdAt: string;
+  reverted?: boolean;
+  version?: string;
+  turnId?: string;
+  task?: string;
+  callId?: string;
+}
+
+export interface FileVersions {
+  items: FileVersion[];
+  limited: boolean;
+}
+
+export interface VersionDiff {
+  currentHash: string;
+  versionHash: string;
+  currentBytes: number;
+  versionBytes: number;
+  diff?: string;
+  truncated?: boolean;
 }
 
 export interface SessionFile {

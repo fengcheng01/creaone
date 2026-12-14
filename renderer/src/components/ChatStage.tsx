@@ -106,7 +106,8 @@ import {
   resolveModeRequiredRoles,
   sortWorkflowRunsForTimeline
 } from "../utils/orchestration";
-import { useWorkbench } from "../stores/workbench";
+import { projectEventsToChatEntries, useWorkbench } from "../stores/workbench";
+import { reconcileChatEntriesWithActiveApprovals } from "../utils/approvals";
 
 type SlashCommandId = "/orchestrate" | "/compact" | "/skill" | "/new" | "/model" | "/mcp" | "/settings";
 
@@ -520,6 +521,7 @@ const PendingApprovalCard: React.FC<{
  * 传给它的回调与数组因此都必须保持引用稳定。
  */
 const AssistantMessageCard: React.FC<{
+  sourceCall?: string;
   sessionId?: string;
   entry: ChatEntry;
   scenes: SceneConfig[];
@@ -533,6 +535,7 @@ const AssistantMessageCard: React.FC<{
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
 }> = memo(function AssistantMessageCard({
+  sourceCall,
   sessionId,
   entry,
   scenes,
@@ -546,7 +549,7 @@ const AssistantMessageCard: React.FC<{
   onCancelTask,
   onViewDiff
 }) {
-  const [panel, setPanel] = useState<"reasoning" | "trace" | "approvals" | null>(null);
+  const [panel, setPanel] = useState<"reasoning" | "trace" | "approvals" | null>(sourceCall ? "trace" : null);
   const panelId = React.useId();
   const [detail, setDetail] = useState<{ callId: string; field: "args" | "output" } | null>(null);
 
@@ -719,7 +722,7 @@ const AssistantMessageCard: React.FC<{
                   return (
                     <div
                       key={tool.callId}
-                      className={`trace-step-wrap ${tool.status}`}
+                      className={`trace-step-wrap ${tool.status}${sourceCall === tool.callId ? " source-step" : ""}`}
                     >
                       <div className="trace-step">
                         <span className={badgeClass}>{statusLabel}</span>
@@ -867,6 +870,8 @@ export const ChatStage: React.FC = () => {
     scenes,
     chatEntries: liveEntries,
     history,
+    sourceTask,
+    setSourceTask,
     loadEarlier,
     loadingSessionData,
     isStreaming,
@@ -933,6 +938,23 @@ export const ChatStage: React.FC = () => {
 
   const chatEntries = useMemo(() => history.pages.length
     ? history.pages.flat().concat(liveEntries) : liveEntries, [history.pages, liveEntries]);
+  const [record, setRecord] = useState<{ task: typeof sourceTask; entries: ChatEntry[]; error?: string }>();
+  useEffect(() => {
+    if (!sourceTask) { setRecord(undefined); return; }
+    const controller = new AbortController();
+    const { signal } = controller;
+    void apiClient.sourceTurn(sourceTask.sessionId, sourceTask.turnId, signal).then(events => {
+      if (!signal.aborted) setRecord({ task: sourceTask, entries: projectEventsToChatEntries(events, harnesses) });
+    }).catch(error => {
+      if (!signal.aborted) setRecord({ task: sourceTask, entries: [], error: error.message });
+    });
+    return () => controller.abort();
+  }, [sourceTask, harnesses]);
+  useLayoutEffect(() => {
+    if (record?.task && record.task === sourceTask) {
+      document.querySelector(".source-task .source-step")?.scrollIntoView({ block: "nearest" });
+    }
+  }, [record, sourceTask]);
   const historyStart = history.before !== null && chatEntries[0]?.createdAt ? Date.parse(chatEntries[0].createdAt) : 0;
   const activeDraftSessionId = activeSession?.id ?? null;
   const visibleSession = useRef(activeDraftSessionId);
@@ -1806,7 +1828,7 @@ export const ChatStage: React.FC = () => {
     void handleSend();
   };
 
-  const renderTimelineItem = (item: (typeof timelineItems)[number]) => {
+  const renderTimelineItem = (item: (typeof timelineItems)[number], sourceCall?: string) => {
     if (item.kind === "workflow") {
       return (
         <WorkflowRunCard
@@ -1878,6 +1900,7 @@ export const ChatStage: React.FC = () => {
       </div>
     ) : (
       <AssistantMessageCard
+        sourceCall={sourceCall}
         sessionId={activeSession?.id}
         key={entry.id}
         entry={entry}
@@ -1913,7 +1936,19 @@ export const ChatStage: React.FC = () => {
       )}
 
       {/* 消息流区域 */}
-      <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}>
+      {sourceTask && <section className="source-task" aria-label="来源任务">
+        <header>
+          <button type="button" className="btn btn-subtle" onClick={() => setSourceTask(null)}>← 返回对话</button>
+          <span title={sourceTask.path}>来源任务 · {sourceTask.path}</span>
+        </header>
+        <div className="chat-scroll" key={sourceTask.turnId + ":" + sourceTask.callId}>
+          {record?.task !== sourceTask ? <div role="status">正在读取任务…</div>
+            : record.error ? <div role="alert">{record.error}</div>
+            : reconcileChatEntriesWithActiveApprovals(record.entries, pendingApprovals).map((entry, order) =>
+              renderTimelineItem({ kind: "entry", key: entry.id, entry, ts: 0, order }, sourceTask.callId))}
+        </div>
+      </section>}
+      <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll} hidden={!!sourceTask}>
         {loadingSessionData ? (
           <div className="empty-stage">
             <div style={{ fontSize: 13, color: "var(--text-muted)" }}>正在加载会话历史与快照…</div>
@@ -1938,7 +1973,7 @@ export const ChatStage: React.FC = () => {
             )}
             {timelineBlocks.map((block, idx) => (
               <HistoryBlock key={block.key} pinned={block.pinned || idx === timelineBlocks.length - 1}>
-                {() => block.items.map(renderTimelineItem)}
+                {() => block.items.map(item => renderTimelineItem(item))}
               </HistoryBlock>
             ))}
           </>
@@ -1988,12 +2023,13 @@ export const ChatStage: React.FC = () => {
       {/* 底部复合输入区（拖拽作用域收敛到 composer） */}
       <div
         className="composer-wrap"
+        onFocusCapture={() => { if (sourceTask) setSourceTask(null); }}
         onDragEnter={handleComposerDragEnter}
         onDragOver={handleComposerDragOver}
         onDragLeave={handleComposerDragLeave}
         onDrop={handleComposerDrop}
       >
-        {showLatest && !loadingSessionData && !pendingApprovals.length && (
+        {!sourceTask && showLatest && !loadingSessionData && !pendingApprovals.length && (
           <button className="history-latest" onClick={() => {
             const el = chatScrollRef.current;
             if (el) el.scrollTop = el.scrollHeight;

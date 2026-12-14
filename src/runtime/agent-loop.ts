@@ -361,7 +361,7 @@ export class AgentLoop {
     return { ...event, compactedCount: history.length };
   }
 
-  recordSnapshot(sessionId: string, turnId: string, snapshot: Snapshot, source?: 'export') {
+  recordSnapshot(sessionId: string, turnId: string, snapshot: Snapshot, source?: 'export' | 'restore') {
     const { id, filePath, isNew, additions, deletions, diffText } = snapshot;
     const event = { sessionId, turnId, source, snapshot: { id, filePath, isNew, additions, deletions, diffText } };
     this.store.append(sessionId, 'tool', 'snapshot_created', event);

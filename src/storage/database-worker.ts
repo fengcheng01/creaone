@@ -35,6 +35,17 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
     connection = store;
   }
   switch (job.type) {
+    case 'sourceTurn': return store.sourceTurn(job.sessionId, job.turnId);
+    case 'versions': {
+      const { fileVersions } = await import('./file-versions.ts');
+      return fileVersions(store, workerData, job.sessionId, job.path, check);
+    }
+    case 'compare':
+    case 'versionBytes': {
+      const { compareVersion, readVersion } = await import('./file-versions.ts');
+      check();
+      return (job.type === 'compare' ? compareVersion : readVersion)(store, workerData, job.sessionId, job.path, job.version);
+    }
     case 'files': {
       const { sessionFiles } = await import('./session-files.ts');
       return sessionFiles(store, workerData, job.sessionId, check);

@@ -2,6 +2,8 @@ import React, { createContext, useCallback, useContext, useEffect, useLayoutEffe
 import { createPortal } from "react-dom";
 import { AppWindow, ArrowLeft, File, FileArchive, FileText, FolderOpen, PanelRightOpen, RefreshCw, X } from "lucide-react";
 import type { DeliverableAction, DeliverableInfo } from "../types/contract";
+import { fileSize } from "../utils/fileCatalog";
+import { FileVersionPanel } from "./FileVersionPanel";
 import { useWorkbench } from "../stores/workbench";
 
 interface Selection { sessionId: string; path: string }
@@ -104,11 +106,6 @@ export function FileLink({ path, children, row }: { path: string; row?: boolean;
   </button>;
 }
 
-export function fileSize(bytes: number) {
-  const unit = Math.min(3, Math.floor(Math.log2(Math.max(1, bytes)) / 10));
-  return `${(bytes / 1024 ** unit).toFixed(unit ? 1 : 0)} ${["B", "KiB", "MiB", "GiB"][unit]}`;
-}
-
 const FilePreview = React.lazy(() => import("./FilePreview"));
 
 class PreviewBoundary extends React.Component<{ children: React.ReactNode }> {
@@ -125,6 +122,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
   const run = useExternalAction();
   const [info, setInfo] = useState<DeliverableInfo>();
   const [error, setError] = useState("");
+  const [history, setHistory] = useState(false);
   const [sheet, setSheet] = useState<string>();
   const [retry, setRetry] = useState(0);
   useEffect(() => {
@@ -153,11 +151,21 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
       {!info && <div role="status">{error || "正在读取文件信息…"}{error &&
         <button type="button" onClick={() => { setSheet(undefined); setRetry(n => n + 1); }}><RefreshCw size={13} />重试</button>}</div>}
     </div>
+    {info && <div className="file-view-tabs" role="group" aria-label="文件视图">
+      <button type="button" aria-pressed={!history} onClick={() => setHistory(false)}>预览</button>
+      <button type="button" aria-pressed={history} onClick={() => setHistory(true)}>版本与来源</button>
+    </div>}
+    {history && info ? <FileVersionPanel {...file} onRestored={() => {
+      setHistory(false);
+      setSheet(undefined);
+      setRetry(n => n + 1);
+    }} /> : <>
     {info?.image && <img src={info.image} alt={name} />}
     {info?.notice && <div role="status">{info.notice}
       <button type="button" onClick={() => { setSheet(undefined); setRetry(n => n + 1); }}><RefreshCw size={13} />重试</button>
     </div>}
     {info && (info.text !== undefined || info.table || info.pdf) &&
       <PreviewBoundary><React.Suspense fallback={<small>正在准备预览…</small>}><FilePreview info={info} setSheet={setSheet} /></React.Suspense></PreviewBoundary>}
+    </>}
   </section>;
 }

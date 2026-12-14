@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
 import { Writable } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
@@ -320,13 +319,8 @@ function saveExport(rootPath: string | null, path: string, bytes: Buffer, contex
   const folder = workspacePath(snapshots.home, join('exports', sessionId), true);
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   const filePath = workspacePath(folder, path, true);
-  const staging = join(folder, '.creaone-' + randomUUID() + '.tmp');
-  try {
-    writeFileSync(staging, bytes, { flag: 'wx', mode: 0o600 });
-    renameSync(staging, filePath);
-  } finally {
-    rmSync(staging, { force: true });
-  }
+  const snapshot = snapshots.write(sessionId, turnId, null, filePath, bytes, undefined, false, undefined, { personalExport: true });
+  if (snapshot.id) onSnapshot?.(snapshot);
   return { filePath, bytes: bytes.length };
 }
 

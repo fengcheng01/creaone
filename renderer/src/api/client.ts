@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { FileCatalog, ArtifactPreview, DatabaseStats, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
+import type { FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -471,6 +471,26 @@ class CreaOneApiClient {
     return this.request(`/sessions/${encodeURIComponent(sessionId)}/write-recovery/${encodeURIComponent(id)}`, {
       method: "POST", body: JSON.stringify(input)
     });
+  }
+
+  public fileVersions(sessionId: string, path: string, signal: AbortSignal) {
+    return this.request<FileVersions>(`/sessions/${encodeURIComponent(sessionId)}/versions?path=${encodeURIComponent(path)}`, { signal });
+  }
+
+  public versionDiff(sessionId: string, path: string, version: string, signal: AbortSignal) {
+    return this.request<VersionDiff>(`/sessions/${encodeURIComponent(sessionId)}/versions/compare`, {
+      method: "POST", signal, body: JSON.stringify({ path, version })
+    });
+  }
+
+  public restoreVersion(sessionId: string, input: Input<"restoreVersion">) {
+    return this.request<{ restored: boolean }>(`/sessions/${encodeURIComponent(sessionId)}/versions/restore`, {
+      method: "POST", body: JSON.stringify(input)
+    });
+  }
+
+  public sourceTurn(sessionId: string, turnId: string, signal: AbortSignal) {
+    return this.request<HistoryEvent[]>(`/sessions/${encodeURIComponent(sessionId)}/source-turn?turnId=${encodeURIComponent(turnId)}`, { signal });
   }
 
   public listSessionFiles(sessionId: string, signal: AbortSignal): Promise<FileCatalog> {

@@ -28,6 +28,7 @@ import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../storage/a
 import { publicAgentTask, Store } from '../storage/db.ts';
 import type { StoredAcpHarness } from '../storage/db.ts';
 import { GitCheckpoints } from '../storage/git-checkpoints.ts';
+import { hash } from '../storage/file-state.ts';
 import { Snapshots } from '../storage/snapshots.ts';
 import { McpManager } from '../tools/mcp-manager.ts';
 import { exportExcelToWorkspace, exportWordToWorkspace } from '../tools/office-tools.ts';
@@ -657,6 +658,16 @@ export async function startRuntime({
           return send(res, attachments.save(id, input, store.sentAttachmentIds(id)));
         }
         if (method === 'GET' && action === 'browser') return send(res, browser.get(id));
+        if (method === 'GET' && (action === 'versions' || action === 'source-turn')) {
+          store.session(id);
+          const value = url.searchParams.get(action === 'versions' ? 'path' : 'turnId');
+          if (!value || value.length > 4096) throw badRequest();
+          const result = await queryDatabase(res, action === 'versions'
+            ? { type: 'versions', sessionId: id, path: value }
+            : { type: 'sourceTurn', sessionId: id, turnId: value });
+          store.session(id);
+          return send(res, result);
+        }
         if (method === 'GET' && action === 'files') {
           store.session(id);
           const catalog = await queryDatabase(res, { type: 'files', sessionId: id });
@@ -814,6 +825,39 @@ export async function startRuntime({
           ? await exportExcelToWorkspace(root, await readBody(req, schemas.exportExcel), context)
           : await exportWordToWorkspace(root, await readBody(req, schemas.exportWord), context);
         return send(res, result);
+      }
+      if (count === 4 && id && action === 'versions' && method === 'POST' && nested === 'compare') {
+        const input = await readBody(req, schemas.versionFile);
+        store.session(id);
+        const comparison = await queryDatabase(res, { type: 'compare', sessionId: id, ...input });
+        store.session(id);
+        return send(res, comparison);
+      }
+      if (count === 4 && id && action === 'versions' && method === 'POST' && nested === 'restore') {
+        const { path, version, currentHash, versionHash } = await readBody(req, schemas.restoreVersion);
+        assertSessionAvailable(id);
+        if (versionHash === currentHash) throw badRequest();
+        const saved = await queryDatabase(res, { type: 'versionBytes', sessionId: id, path, version }) as {
+          target: string; bytes: Uint8Array;
+        };
+        if (res.destroyed) return;
+        assertSessionAvailable(id);
+        const { workspaceId } = store.session(id);
+        if (store.sessions(workspaceId).some(s =>
+          agent.isActive(s.id) || orchestrator.hasActiveTasks(s.id) || pipeline.hasActiveRun(s.id))) {
+          throw new ApiError(40301, '工作空间有运行中的任务，请结束后再恢复版本');
+        }
+        const root = store.workspace(workspaceId).rootPath;
+        const { target } = resolveDeliverable(store, home, id, path);
+        const bytes = Buffer.from(saved.bytes);
+        if (target !== saved.target || hash({ bytes, mode: 0 }) !== versionHash) {
+          throw new ApiError(40901, '文件或历史副本已变化，请重新比较');
+        }
+        const turnId = randomUUID();
+        const snapshot = snapshots.write(id, turnId, root, target,
+          bytes, undefined, false, undefined, { personalExport: !root, currentHash });
+        if (snapshot.id) agent.recordSnapshot(id, turnId, snapshot, 'restore');
+        return send(res, { restored: true });
       }
       if (count === 4 && id && action === 'write-recovery' && nested && method === 'POST') {
         const input = await readBody(req, schemas.recoverWrite);
