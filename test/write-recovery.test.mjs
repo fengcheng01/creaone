@@ -11,7 +11,14 @@ import { Snapshots } from '../src/storage/snapshots.ts';
 
 function fixture(t) {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-recovery-')));
-  t.after(() => rmSync(base, { recursive: true, force: true }));
+  // Windows 下仍被 SQLite 占用的目录无法删除，因此先逆序关闭句柄，再清理临时目录。
+  const closers = [];
+  t.after(async () => {
+    for (const close of closers.reverse()) {
+      try { await close(); } catch { /* 关闭失败不掩盖用例本身的结论 */ }
+    }
+    rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
   const home = join(base, 'data');
   const root = join(base, 'workspace');
   mkdirSync(root);
@@ -20,7 +27,13 @@ function fixture(t) {
   const session = () => db.createSession({ workspaceId: ws.id }).id;
   const id = session(), other = session();
   db.close();
-  return { home, root, id, other, file: join(root, 'note.txt') };
+  return { home, root, id, other, file: join(root, 'note.txt'), track: close => closers.push(close) };
+}
+
+function openStore(data) {
+  const store = new Store(data.home);
+  data.track(() => store.close());
+  return store;
 }
 
 // 子进程直接退出，保留真实 SQLite WAL 与磁盘文件，避免异常捕获路径代替崩溃恢复。
@@ -46,9 +59,9 @@ function crash({ home, root, id }, when, checkpoint = false) {
   assert.equal(proc.status, 91, proc.stderr);
 }
 
-async function start(t, home) {
-  const runtime = await startRuntime({ host: createKeychain(), home, islandBridgePath: null, externalHarnesses: [] });
-  t.after(() => runtime.close());
+async function start(data) {
+  const runtime = await startRuntime({ host: createKeychain(), home: data.home, islandBridgePath: null, externalHarnesses: [] });
+  data.track(() => runtime.close());
   return async (route, body) => {
     const response = await fetch(runtime.config.baseUrl + route, {
       method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
@@ -62,7 +75,7 @@ test('替换前退出：跨会话拒绝、状态重查、仅补写一次、可�
   const data = fixture(t);
   writeFileSync(data.file, 'old');
   crash(data, 'before', true);
-  const api = await start(t, data.home);
+  const api = await start(data);
   const path = '/sessions/' + data.id;
   const list = path + '/write-recovery';
   const [review] = (await api(list)).data;
@@ -95,7 +108,7 @@ for (const phase of ['after', 'committed', 'checkpoint']) {
     const data = fixture(t);
     crash(data, phase === 'checkpoint' ? 'committed' : phase, phase === 'checkpoint');
     const inode = statSync(data.file).ino;
-    const api = await start(t, data.home);
+    const api = await start(data);
     const path = '/sessions/' + data.id + '/write-recovery';
     const [item] = (await api(path)).data;
     assert.equal(item.state, 'applied');
@@ -113,8 +126,7 @@ for (const phase of ['after', 'committed', 'checkpoint']) {
 test('替换前出现链接、暂存内容损坏均不能补写，放弃后清除待写正文', { skip: process.platform === 'win32' }, t => {
   const data = fixture(t);
   crash(data, 'before');
-  const store = new Store(data.home);
-  t.after(() => store.close());
+  const store = openStore(data);
   const snapshots = new Snapshots(store, data.home);
   snapshots.journal.recover();
   const [item] = snapshots.journal.list(data.id);
@@ -133,9 +145,9 @@ test('替换前出现链接、暂存内容损坏均不能补写，放弃后清�
 });
 
 test('只核对中断轮次的最终版本，已结束的写入不保留待写正文', t => {
-  const { home, root, id } = fixture(t);
-  const store = new Store(home);
-  t.after(() => store.close());
+  const data = fixture(t);
+  const { home, root, id } = data;
+  const store = openStore(data);
   const snapshots = new Snapshots(store, home);
   snapshots.write(id, 'done', root, 'finished', 'ok');
   store.append(id, 'system', 'turn_completed', { turnId: 'done' });
@@ -150,9 +162,9 @@ test('只核对中断轮次的最终版本，已结束的写入不保留待写�
 });
 
 test('中断合并区分已写入、待写入和冲突，不提供单文件重放', t => {
-  const { home, root, id } = fixture(t);
-  const store = new Store(home);
-  t.after(() => store.close());
+  const data = fixture(t);
+  const { home, root, id } = data;
+  const store = openStore(data);
   const snapshots = new Snapshots(store, home);
   const state = { bytes: Buffer.from('next'), mode: 0o644 };
   for (const name of ['a', 'b', 'c']) snapshots.journal.prepare(id, 'merge', name, null, state);
@@ -173,8 +185,7 @@ test('同一项目有后续写入时即使恢复为原样也不能重放旧提�
   const data = fixture(t);
   writeFileSync(data.file, 'old');
   crash(data, 'before');
-  const store = new Store(data.home);
-  t.after(() => store.close());
+  const store = openStore(data);
   const snapshots = new Snapshots(store, data.home);
   snapshots.recover();
   const [item] = snapshots.journal.list(data.id);
@@ -186,9 +197,9 @@ test('同一项目有后续写入时即使恢复为原样也不能重放旧提�
 });
 
 test('Git 检查点正常结束后移除临时备份，不生成重复快照', t => {
-  const { home, root, id, file } = fixture(t);
-  const store = new Store(home);
-  t.after(() => store.close());
+  const data = fixture(t);
+  const { home, root, id, file } = data;
+  const store = openStore(data);
   const snapshots = new Snapshots(store, home);
   writeFileSync(file, 'old');
   const stop = snapshots.trackCheckpoint('git', () => true);
@@ -208,8 +219,7 @@ test('缺少写前备份时拒绝补写，用户仍可保留现状并结束核�
   const data = fixture(t);
   writeFileSync(data.file, 'old');
   crash(data, 'before');
-  const store = new Store(data.home);
-  t.after(() => store.close());
+  const store = openStore(data);
   const snapshots = new Snapshots(store, data.home);
   snapshots.recover();
   const [initial] = snapshots.journal.list(data.id);
