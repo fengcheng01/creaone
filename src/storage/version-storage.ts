@@ -34,16 +34,124 @@ type SessionScan = {
 const stale = () => new ApiError(40901, '版本或清理范围已变化，请刷新后重新确认');
 const selectedKey = (sessionId: string, path: string) => sessionId + '\u0000' + path;
 const hour = 60 * 60 * 1000;
+const timeFormatCache = new Map<string, Intl.DateTimeFormat>();
 
 type ScheduleRow = {
   enabled: number;
+  mode: string;
   intervalHours: number;
+  dailyTime: string;
+  timeZone: string;
   quotaOnly: number;
   notify: number;
   lastRunAt: string | null;
   nextRunAt: string | null;
   lastResultJson: string | null;
 };
+
+function isValidTimeZone(value: string) {
+  if (!value) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value }).format();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function localTimeZone() {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return isValidTimeZone(zone) ? zone : 'UTC';
+}
+
+function effectiveTimeZone(value: string | undefined) {
+  const zone = value?.trim() ?? '';
+  return isValidTimeZone(zone) ? zone : localTimeZone();
+}
+
+function zonedParts(timestamp: number, timeZone: string) {
+  let format = timeFormatCache.get(timeZone);
+  if (!format) {
+    format = new Intl.DateTimeFormat('en-US', {
+      timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+    });
+    timeFormatCache.set(timeZone, format);
+  }
+  const values: Record<string, number> = {};
+  for (const part of format.formatToParts(new Date(timestamp))) {
+    if (part.type !== 'literal') values[part.type] = Number(part.value);
+  }
+  return {
+    year: values.year, month: values.month, day: values.day,
+    hour: values.hour === 24 ? 0 : values.hour, minute: values.minute, second: values.second,
+  };
+}
+
+function offsetAt(timestamp: number, timeZone: string) {
+  const value = zonedParts(timestamp, timeZone);
+  const localAsUtc = Date.UTC(value.year, value.month - 1, value.day, value.hour, value.minute, value.second);
+  return localAsUtc - Math.floor(timestamp / 1000) * 1000;
+}
+
+function wallTimeCandidates(year: number, month: number, day: number, targetHour: number,
+  targetMinute: number, timeZone: string) {
+  const nominal = Date.UTC(year, month - 1, day, targetHour, targetMinute);
+  const offsets = new Set([-86400000, 0, 86400000].map(delta => offsetAt(nominal + delta, timeZone)));
+  const matches = new Set<number>();
+  for (const offset of offsets) {
+    const timestamp = nominal - offset;
+    const actual = zonedParts(timestamp, timeZone);
+    if (actual.year === year && actual.month === month && actual.day === day &&
+        actual.hour === targetHour && actual.minute === targetMinute) matches.add(timestamp);
+  }
+  if (matches.size) return [...matches].sort((a, b) => a - b);
+  // 夏令时跳过目标时刻时，顺延至当天跳变后的首个有效时刻。
+  const midnight = Date.UTC(year, month - 1, day);
+  const dayStarts = [...offsets].map(offset => midnight - offset).filter(timestamp => {
+    const actual = zonedParts(timestamp, timeZone);
+    return actual.year === year && actual.month === month && actual.day === day;
+  });
+  if (!dayStarts.length) return [];
+  const start = Math.min(...dayStarts);
+  for (let minute = 0; minute <= 26 * 60; minute++) {
+    const timestamp = start + minute * 60000;
+    const actual = zonedParts(timestamp, timeZone);
+    if (actual.year === year && actual.month === month && actual.day === day &&
+        (actual.hour > targetHour || (actual.hour === targetHour && actual.minute >= targetMinute))) {
+      return [timestamp];
+    }
+  }
+  return [];
+}
+
+function shiftCalendarDay(year: number, month: number, day: number, delta: number) {
+  const value = new Date(Date.UTC(year, month - 1, day + delta));
+  return { year: value.getUTCFullYear(), month: value.getUTCMonth() + 1, day: value.getUTCDate() };
+}
+
+export function nextVersionScheduleRun(
+  schedule: Pick<VersionStorageSchedule, 'enabled' | 'mode' | 'intervalHours' | 'dailyTime' | 'timeZone'>,
+  now = Date.now(),
+): string | null {
+  if (!schedule.enabled) return null;
+  if (schedule.mode !== 'daily') {
+    return new Date(now + Math.max(1, schedule.intervalHours) * hour).toISOString();
+  }
+  const timeZone = effectiveTimeZone(schedule.timeZone);
+  const match = /^(?:([01]\d|2[0-3])):([0-5]\d)$/u.exec(schedule.dailyTime);
+  if (!match) return null;
+  const targetHour = Number(match[1]);
+  const targetMinute = Number(match[2]);
+  const today = zonedParts(now, timeZone);
+  for (let delta = 0; delta <= 3; delta++) {
+    const date = shiftCalendarDay(today.year, today.month, today.day, delta);
+    for (const timestamp of wallTimeCandidates(date.year, date.month, date.day, targetHour, targetMinute, timeZone)) {
+      if (timestamp > now) return new Date(timestamp).toISOString();
+    }
+  }
+  return null;
+}
 
 function readScheduleResult(value: string | null): VersionScheduleRun | null {
   if (!value) return null;
@@ -64,11 +172,17 @@ function readScheduleResult(value: string | null): VersionScheduleRun | null {
 
 export function versionSchedule(store: Store): VersionStorageSchedule {
   const row = store.get<ScheduleRow>(`SELECT enabled, interval_hours AS intervalHours,
+    mode, daily_time AS dailyTime, time_zone AS timeZone,
     quota_only AS quotaOnly, notify, last_run_at AS lastRunAt, next_run_at AS nextRunAt,
     last_result_json AS lastResultJson FROM version_schedule WHERE id=1`);
+  const mode = row?.mode === 'daily' ? 'daily' : 'interval';
+  const dailyTime = row?.dailyTime && /^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(row.dailyTime) ? row.dailyTime : '03:00';
   return {
     enabled: Boolean(row?.enabled),
+    mode,
     intervalHours: Math.min(720, Math.max(1, Number(row?.intervalHours) || 24)),
+    dailyTime,
+    timeZone: effectiveTimeZone(row?.timeZone),
     quotaOnly: Boolean(row?.quotaOnly),
     notify: row?.notify === undefined ? true : Boolean(row.notify),
     lastRunAt: row?.lastRunAt ?? null,
@@ -79,7 +193,7 @@ export function versionSchedule(store: Store): VersionStorageSchedule {
 
 function recordScheduleRun(store: Store, schedule: VersionStorageSchedule,
   run: VersionScheduleRun, now = Date.now()) {
-  const nextRunAt = schedule.enabled ? new Date(now + schedule.intervalHours * hour).toISOString() : null;
+  const nextRunAt = nextVersionScheduleRun(schedule, now);
   store.run(`UPDATE version_schedule SET last_run_at=?,next_run_at=?,last_result_json=? WHERE id=1`,
     run.at, nextRunAt, JSON.stringify(run));
   return nextRunAt;
@@ -225,15 +339,27 @@ export function versionStorage(store: Store, home: string, sid: string, input: I
   if (input.action === 'schedule') {
     if (!input.schedule) throw new ApiError(40001, '缺少定时清理策略');
     const current = versionSchedule(store);
-    const next = input.schedule;
-    const changed = current.enabled !== next.enabled || current.intervalHours !== next.intervalHours;
+    const next: VersionStorageSchedule = {
+      ...current,
+      ...input.schedule,
+      mode: input.schedule.mode ?? current.mode,
+      dailyTime: input.schedule.dailyTime ?? current.dailyTime,
+      timeZone: input.schedule.timeZone ?? current.timeZone,
+    };
+    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(next.dailyTime)) throw new ApiError(40001, '无效的每日清理时刻');
+    if (!isValidTimeZone(next.timeZone)) throw new ApiError(40001, '无效的定时清理时区');
+    const changed = current.enabled !== next.enabled || current.mode !== next.mode ||
+      current.intervalHours !== next.intervalHours || current.dailyTime !== next.dailyTime ||
+      current.timeZone !== next.timeZone;
     const now = Date.now();
     const nextRunAt = next.enabled
       ? (!current.enabled || changed || !current.nextRunAt
-        ? new Date(now + next.intervalHours * hour).toISOString() : current.nextRunAt)
+        ? nextVersionScheduleRun(next, now) : current.nextRunAt)
       : null;
-    store.run(`UPDATE version_schedule SET enabled=?,interval_hours=?,quota_only=?,notify=?,next_run_at=?
-      WHERE id=1`, next.enabled ? 1 : 0, next.intervalHours, next.quotaOnly ? 1 : 0, next.notify ? 1 : 0, nextRunAt);
+    store.run(`UPDATE version_schedule SET enabled=?,mode=?,interval_hours=?,daily_time=?,time_zone=?,
+      quota_only=?,notify=?,next_run_at=? WHERE id=1`,
+    next.enabled ? 1 : 0, next.mode, next.intervalHours, next.dailyTime, next.timeZone,
+    next.quotaOnly ? 1 : 0, next.notify ? 1 : 0, nextRunAt);
     return versionStorage(store, home, sid, {
       action: 'preview', scope, ...(scope === 'session' ? {
         keep: input.keep ?? store.get<{ keep: number }>('SELECT keep_count AS keep FROM version_retention WHERE session_id=?', sid)?.keep ?? 0,

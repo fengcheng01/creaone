@@ -8,7 +8,7 @@ import ExcelJS from 'exceljs';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { fileVersions, compareVersion, exportVersionDiffCsv, readVersion } from '../src/storage/file-versions.ts';
-import { versionStorage } from '../src/storage/version-storage.ts';
+import { nextVersionScheduleRun, versionStorage } from '../src/storage/version-storage.ts';
 import { versionMove } from '../src/storage/file-moves.ts';
 import { sessionFiles } from '../src/storage/session-files.ts';
 
@@ -278,6 +278,65 @@ test('定时保留策略持久化并可由调度器清理跨会话过期副本',
   assert.equal(empty.schedule.lastResult.status, 'empty');
 });
 
+test('每日定时按 IANA 时区计算下一次执行并处理夏令时跳变', () => {
+  const base = Date.parse('2026-12-14T00:00:00.000Z');
+  const interval = {
+    enabled: true, mode: 'interval', intervalHours: 24, dailyTime: '03:00', timeZone: 'UTC',
+  };
+  assert.equal(nextVersionScheduleRun({ ...interval, enabled: false }, base), null);
+  assert.equal(nextVersionScheduleRun(interval, base), '2026-12-15T00:00:00.000Z');
+  const daily = { ...interval, mode: 'daily', dailyTime: '09:30' };
+  assert.equal(nextVersionScheduleRun({ ...daily, timeZone: 'Asia/Shanghai' }, base),
+    '2026-12-14T01:30:00.000Z');
+  assert.equal(nextVersionScheduleRun({ ...daily, timeZone: 'Asia/Shanghai' }, Date.parse('2026-12-14T02:00:00.000Z')),
+    '2026-12-15T01:30:00.000Z');
+  assert.equal(nextVersionScheduleRun({ ...daily, timeZone: 'Asia/Tokyo' }, base),
+    '2026-12-14T00:30:00.000Z');
+  assert.equal(nextVersionScheduleRun({ ...daily, timeZone: 'America/New_York' }, base),
+    '2026-12-14T14:30:00.000Z');
+  // 2026-03-08 纽约 02:30 不存在，应顺延到跳变后的首个有效时刻 03:00。
+  assert.equal(nextVersionScheduleRun({
+    ...interval, mode: 'daily', dailyTime: '02:30', timeZone: 'America/New_York',
+  }, Date.parse('2026-03-08T05:00:00.000Z')), '2026-03-08T07:00:00.000Z');
+  // 2026-11-01 纽约 01:30 出现两次，依次覆盖第一次、第二次和次日。
+  const fallback = { ...interval, mode: 'daily', dailyTime: '01:30', timeZone: 'America/New_York' };
+  assert.equal(nextVersionScheduleRun(fallback, Date.parse('2026-11-01T04:00:00.000Z')),
+    '2026-11-01T05:30:00.000Z');
+  assert.equal(nextVersionScheduleRun(fallback, Date.parse('2026-11-01T05:45:00.000Z')),
+    '2026-11-01T06:30:00.000Z');
+  assert.equal(nextVersionScheduleRun(fallback, Date.parse('2026-11-01T06:45:00.000Z')),
+    '2026-11-02T06:30:00.000Z');
+  assert.equal(nextVersionScheduleRun({ ...daily, dailyTime: '25:00' }, base), null);
+});
+
+test('每日定时策略校验时区和时刻并在只改提醒时保留下次执行时间', t => {
+  const { home, store, id } = fixture(t);
+  const policy = {
+    enabled: true, mode: 'daily', intervalHours: 24, dailyTime: '09:30',
+    timeZone: 'Asia/Shanghai', quotaOnly: false, notify: true,
+  };
+  assert.throws(() => versionStorage(store, home, id, {
+    action: 'schedule', scope: 'all', schedule: { ...policy, timeZone: 'Mars/Olympus' },
+  }), { code: 40001 });
+  assert.throws(() => versionStorage(store, home, id, {
+    action: 'schedule', scope: 'all', schedule: { ...policy, dailyTime: '25:00' },
+  }), { code: 40001 });
+  const saved = versionStorage(store, home, id, { action: 'schedule', scope: 'all', schedule: policy });
+  assert.equal(saved.schedule.mode, 'daily');
+  assert.equal(saved.schedule.dailyTime, '09:30');
+  assert.equal(saved.schedule.timeZone, 'Asia/Shanghai');
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Shanghai', hourCycle: 'h23', hour: '2-digit', minute: '2-digit',
+  }).formatToParts(new Date(saved.schedule.nextRunAt)).map(part => [part.type, part.value]));
+  assert.equal(parts.hour, '09');
+  assert.equal(parts.minute, '30');
+  const unchanged = versionStorage(store, home, id, {
+    action: 'schedule', scope: 'all', schedule: { ...policy, notify: false },
+  });
+  assert.equal(unchanged.schedule.nextRunAt, saved.schedule.nextRunAt);
+  assert.equal(versionStorage(store, home, id, { action: 'preview', scope: 'all' }).schedule.dailyTime, '09:30');
+});
+
 test('仅超额定时清理在配额内不删除，配额降低后按策略释放', t => {
   const { root, home, store, id, write } = fixture(t);
   const first = write('quota.bin', Buffer.from('abc'));
@@ -354,6 +413,50 @@ test('Excel 按工作表分页读取并导出含公式保护与多行内容的�
   assert.equal(none.csv, '\uFEFF工作表,单元格,原值,新值\r\n');
   await assert.rejects(exportVersionDiffCsv(store, home, id, name, version, undefined,
     { currentHash: page.currentHash, versionHash: page.versionHash }, undefined, { sheet: '不存在' }), { code: 40901 });
+});
+
+test('Excel 导出可按新增移除改值组合筛选并严格遵守复制字节上限', async t => {
+  const { home, store, id, write, history } = fixture(t);
+  const name = '组合筛选.xlsx';
+  const book = new ExcelJS.Workbook();
+  const sheet = book.addWorksheet('明细');
+  sheet.getCell('A1').value = '旧-' + '甲'.repeat(500);
+  sheet.getCell('B1').value = '待移除';
+  write(name, Buffer.from(await book.xlsx.writeBuffer()));
+  const oldVersionId = history(name).items[0].version;
+  sheet.getCell('A1').value = '新-' + '乙'.repeat(500);
+  sheet.getCell('B1').value = null;
+  sheet.getCell('C1').value = '唯一新增';
+  write(name, Buffer.from(await book.xlsx.writeBuffer()));
+  const [newVersion, oldVersion] = history(name).items;
+  assert.equal(oldVersion.version, oldVersionId);
+  const comparison = await compareVersion(store, home, id, name, newVersion.version, oldVersion.version);
+  const expected = { currentHash: comparison.currentHash, versionHash: comparison.versionHash };
+  const exported = options => exportVersionDiffCsv(store, home, id, name, newVersion.version, oldVersion.version,
+    expected, undefined, { sheet: '明细', ...options });
+  const changed = await exported({ kinds: ['changed'] });
+  assert.equal(changed.rows, 1);
+  assert.match(changed.csv, /"A1"/);
+  assert.doesNotMatch(changed.csv, /"B1"|"C1"/);
+  const removed = await exported({ kinds: ['removed'] });
+  assert.equal(removed.rows, 1);
+  assert.match(removed.csv, /"B1"/);
+  const added = await exported({ kinds: ['added'] });
+  assert.equal(added.rows, 1);
+  assert.match(added.csv, /"C1"/);
+  const addedOrRemoved = await exported({ kinds: ['added', 'removed'] });
+  assert.equal(addedOrRemoved.rows, 2);
+  assert.match(addedOrRemoved.csv, /"B1"/);
+  assert.match(addedOrRemoved.csv, /"C1"/);
+  const matchedField = await exported({ kinds: ['added'], query: '唯一新增', fields: ['after'] });
+  assert.equal(matchedField.rows, 1);
+  assert.match(matchedField.csv, /"C1"/);
+  const excludedField = await exported({ kinds: ['added'], query: '唯一新增', fields: ['address'] });
+  assert.equal(excludedField.rows, 0);
+  const limited = await exported({ kinds: ['changed'], maxBytes: 1024 });
+  assert.equal(limited.truncated, true);
+  assert.equal(limited.rows, 0);
+  assert.ok(Buffer.byteLength(limited.csv) <= 1024);
 });
 
 test('超过旧 8 MiB 上限的 Excel 工作簿仍流式比较并读取末页', async t => {

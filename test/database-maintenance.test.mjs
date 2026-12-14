@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -159,6 +160,52 @@ test('统一存储总览汇总数据库、历史副本、附件和导出且不�
   assert.equal(overview.totalBytes,
     overview.database.diskBytes + overview.history.bytes + overview.attachments.bytes + overview.exports.bytes);
   assert.equal(overview.limited, false);
+});
+
+test('旧版定时策略表升级后补齐每日调度的默认列并保留已有策略', t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-schedule-upgrade-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const legacy = new DatabaseSync(join(home, 'creaone.sqlite'));
+  try {
+    legacy.exec(`CREATE TABLE version_schedule (
+      id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
+      interval_hours INTEGER NOT NULL DEFAULT 24, quota_only INTEGER NOT NULL DEFAULT 0,
+      notify INTEGER NOT NULL DEFAULT 1, last_run_at TEXT, next_run_at TEXT, last_result_json TEXT
+    );
+    INSERT INTO version_schedule VALUES(1,1,12,1,0,'2026-01-01T00:00:00.000Z','2026-01-01T12:00:00.000Z',NULL);`);
+  } finally { legacy.close(); }
+  const store = new Store(home);
+  try {
+    const row = store.get(`SELECT enabled, mode, interval_hours AS intervalHours,
+      daily_time AS dailyTime, time_zone AS timeZone, quota_only AS quotaOnly, notify
+      FROM version_schedule WHERE id=1`);
+    assert.deepEqual({ ...row }, { enabled: 1, mode: 'interval', intervalHours: 12, dailyTime: '03:00',
+      timeZone: '', quotaOnly: 1, notify: 0 });
+    assert.equal(store.get('SELECT count(*) n FROM version_schedule').n, 1);
+  } finally { store.close(); }
+});
+
+test('存储总览按会话占用降序排列并只返回前八个会话', t => {
+  const { home, store } = fixture(t);
+  const project = mkdtempSync(join(tmpdir(), 'creaone-overview-ranking-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const workspace = store.createWorkspace({ name: '会话排行', kind: 'coding', rootPath: project });
+  const snapshots = new Snapshots(store, home);
+  const created = [];
+  for (let index = 1; index <= 10; index++) {
+    const session = store.createSession({ workspaceId: workspace.id, title: '会话 ' + String(index).padStart(2, '0') });
+    snapshots.write(session.id, 'turn', workspace.rootPath, 'file-' + index + '.bin', Buffer.alloc(index, index));
+    created.push(session);
+  }
+  store.createSession({ workspaceId: workspace.id, title: '空会话' });
+  const overview = storageOverview(store, home);
+  assert.equal(overview.history.bytes, 55);
+  assert.equal(overview.history.sessionsLimited, true);
+  assert.deepEqual(overview.history.sessions.map(session => session.bytes), [10, 9, 8, 7, 6, 5, 4, 3]);
+  assert.deepEqual(overview.history.sessions.map(session => session.title),
+    ['会话 10', '会话 09', '会话 08', '会话 07', '会话 06', '会话 05', '会话 04', '会话 03']);
+  assert.ok(overview.history.sessions.every(session =>
+    created.some(item => item.id === session.id) && session.copies === 1 && session.reclaimable === 0));
 });
 
 test('运行时重启后到期的定时策略会自动清理过期副本并写入审计', async t => {

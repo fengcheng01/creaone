@@ -108,6 +108,11 @@ export function storageOverview(store: Store, home: string, check?: () => void):
   const exports = scanDirectory(join(home, 'exports'), budget);
   check?.();
   const historyBytes = history ? history.backups + history.contents : 0;
+  const rankedSessions = history
+    ? history.sessions.filter(session => session.bytes > 0)
+      .sort((a, b) => b.bytes - a.bytes || a.title.localeCompare(b.title))
+    : [];
+  const topSessions = rankedSessions.slice(0, 8);
   return {
     totalBytes: database.diskBytes + historyBytes + attachments.bytes + exports.bytes,
     database,
@@ -118,6 +123,8 @@ export function storageOverview(store: Store, home: string, check?: () => void):
       count: history?.count ?? 0,
       protectedBytes: history?.protectedBytes ?? 0,
       reclaimable: history?.reclaimable ?? 0,
+      sessions: topSessions,
+      sessionsLimited: rankedSessions.length > topSessions.length,
       incomplete: history?.incomplete ?? false,
     },
     attachments,

@@ -626,6 +626,9 @@ export const schemas = {
     schedule: z.strictObject({
       enabled: z.boolean(),
       intervalHours: z.number().int().min(1).max(720),
+      mode: z.enum(['interval', 'daily']).optional(),
+      dailyTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u).optional(),
+      timeZone: z.string().trim().min(1).max(100).optional(),
       quotaOnly: z.boolean(),
       notify: z.boolean(),
     }).optional(),
@@ -644,6 +647,15 @@ export const schemas = {
     sheet: z.string().min(1).max(128).optional(),
     page: z.number().int().min(0).max(10_000).optional(),
     pageSize: z.number().int().min(1).max(100).optional(),
+  }),
+  versionCopyDiff: z.strictObject({
+    path: z.string().min(1).max(4096), version: id, base: id.optional(),
+    currentHash: z.string().regex(/^[a-f0-9]{64}$/u),
+    versionHash: z.string().regex(/^[a-f0-9]{64}$/u),
+    sheet: z.string().min(1).max(128).optional(),
+    query: z.string().max(200).optional(),
+    fields: z.array(z.enum(['address', 'before', 'after'])).max(3).optional(),
+    kinds: z.array(z.enum(['changed', 'added', 'removed'])).max(3).optional(),
   }),
   createVersion: z.strictObject({
     path: z.string().min(1).max(4096), version: id, destination: z.string().trim().min(1).max(4096).optional(),
@@ -1260,7 +1272,10 @@ export interface VersionStorage {
 
 export interface VersionStorageSchedule {
   enabled: boolean;
+  mode: VersionScheduleMode;
   intervalHours: number;
+  dailyTime: string;
+  timeZone: string;
   quotaOnly: boolean;
   notify: boolean;
   lastRunAt: string | null;
@@ -1285,6 +1300,9 @@ export interface VersionStorageReminder {
 }
 
 export type VersionDiffExportField = 'address' | 'before' | 'after';
+export type VersionDiffCellChange = 'changed' | 'added' | 'removed';
+export type VersionScheduleMode = 'interval' | 'daily';
+export type NotificationStatus = { supported: boolean };
 
 export interface StorageOverview {
   totalBytes: number;
@@ -1296,6 +1314,8 @@ export interface StorageOverview {
     count: number;
     protectedBytes: number;
     reclaimable: number;
+    sessions: VersionStorageSession[];
+    sessionsLimited: boolean;
     incomplete: boolean;
   };
   attachments: { bytes: number; files: number; incomplete: boolean };
@@ -1434,7 +1454,7 @@ export interface CreaOneHostBridge {
     saved: boolean; message?: string;
   }>;
   saveDiffAs(sessionId: string, path: string, version: string, versionHash: string, currentHash: string,
-    base?: string, sheet?: string, query?: string, fields?: string[]): Promise<{
+    base?: string, sheet?: string, query?: string, fields?: string[], kinds?: string[]): Promise<{
       saved: boolean; message?: string; rows?: number;
     }>;
   deliverable(sessionId: string, path: string, action: DeliverableAction, sheet?: string): Promise<DeliverableResult>;
@@ -1443,6 +1463,8 @@ export interface CreaOneHostBridge {
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;
   notifyApproval?(): Promise<boolean>;
   notifyStorage?(): Promise<boolean>;
+  notificationStatus?(): Promise<NotificationStatus>;
+  copyText?(text: string): Promise<boolean>;
   getPlatformInfo(): Promise<{ platform: 'win32' | 'darwin' | 'linux'; version: string }>;
   openExternal(url: string): Promise<{ opened: boolean }>;
   /** 试注册全局唤起快捷键，空字符串表示关闭；无效或被占用时保留原快捷键并返回 false。 */

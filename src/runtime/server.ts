@@ -18,7 +18,7 @@ import {
 } from '../shared/contract.ts';
 import type {
   ApiResponse, ArtifactPreview, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig,
-  SessionStats, VersionDiffExportField,
+  SessionStats, VersionDiffCellChange, VersionDiffExportField,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
@@ -90,7 +90,8 @@ export interface Runtime {
   desktopConfig(): DesktopConfig;
   saveVersionAs(sid: string, path: string, version: string, digest: string, destination: string): Promise<void>;
   saveDiffAs(sid: string, path: string, version: string, versionHash: string, currentHash: string,
-    destination: string, base?: string, sheet?: string, query?: string, fields?: VersionDiffExportField[]): Promise<{
+    destination: string, base?: string, sheet?: string, query?: string, fields?: VersionDiffExportField[],
+    kinds?: VersionDiffCellChange[]): Promise<{
       truncated: boolean; rows: number;
     }>;
   deliverable(sessionId: string, path: string): ReturnType<typeof resolveDeliverable>;
@@ -377,6 +378,7 @@ export async function startRuntime({
     storageTimer = setTimeout(async () => {
       storageTimer = undefined;
       if (shutdown.signal.aborted || !versionSchedule(store).enabled) return scheduleVersionCleanup();
+      if (Date.now() < due) return scheduleVersionCleanup();
       if (storageCleanupBusy()) return scheduleVersionCleanup(60_000);
       const sessions = store.sessions();
       if (!sessions.length) {
@@ -949,6 +951,13 @@ export async function startRuntime({
         store.session(id);
         return send(res, comparison);
       }
+      if (count === 4 && id && action === 'versions' && method === 'POST' && nested === 'copy-diff') {
+        const input = await readBody(req, schemas.versionCopyDiff);
+        store.session(id);
+        const copied = await queryDatabase(res, { type: 'diffCopy', sessionId: id, ...input });
+        store.session(id);
+        return send(res, copied);
+      }
       if (count === 4 && id && action === 'versions' && method === 'POST' && (nested === 'restore' || nested === 'create')) {
         const input = nested === 'restore' ? await readBody(req, schemas.restoreVersion) : await readBody(req, schemas.createVersion);
         const { path, version, versionHash } = input;
@@ -1228,13 +1237,14 @@ export async function startRuntime({
         if (checked() !== target) throw new ApiError(40901, '目标目录已变化');
       }, true);
     },
-    async saveDiffAs(sid, path, version, versionHash, currentHash, destination, base, sheet, query, fields) {
+    async saveDiffAs(sid, path, version, versionHash, currentHash, destination, base, sheet, query, fields, kinds) {
       const { workspaceId } = store.session(sid);
       assertSessionNotDeleting(sid, workspaceId);
       const result = await jobs.run({
         type: 'diffCsv', sessionId: sid, path, version, versionHash, currentHash,
         ...(base ? { base } : {}), ...(sheet ? { sheet } : {}),
         ...(query ? { query } : {}), ...(fields?.length ? { fields } : {}),
+        ...(kinds?.length ? { kinds } : {}),
       }) as { csv: string; truncated: boolean; rows: number };
       assertSessionNotDeleting(sid, workspaceId);
       if (!isAbsolute(destination) || extname(destination).toLowerCase() !== '.csv' ||

@@ -13,7 +13,7 @@ const date = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric"
 const pageSize = 40;
 
 export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
-  const { isStreaming, rightCollapsed, snapshots } = useWorkbench();
+  const { isStreaming, rightCollapsed, snapshots, storageRequest, consumeStorageRequest } = useWorkbench();
   const run = useExternalAction();
   const [catalog, setCatalog] = useState<FileCatalog>();
   const [error, setError] = useState("");
@@ -23,7 +23,15 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
   const [category, setCategory] = useState("");
   const [showDeleted, setShowDeleted] = useState(false);
   const [storage, setStorage] = useState(false);
+  const [storageScope, setStorageScope] = useState<"session" | "all">("session");
   const [limit, setLimit] = useState(pageSize);
+
+  useEffect(() => {
+    if (!storageRequest || storageRequest.sessionId !== sessionId) return;
+    setStorage(true);
+    setStorageScope(storageRequest.scope);
+    consumeStorageRequest(sessionId);
+  }, [storageRequest, sessionId, consumeStorageRequest]);
 
   useEffect(() => {
     if (rightCollapsed) return;
@@ -55,7 +63,7 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
         onClick={() => setStorage(!storage)}><HardDrive size={15} /></button>
       <button type="button" disabled={busy} aria-label="刷新产物" title="刷新产物" onClick={() => setRefresh(n => n + 1)}><RefreshCw size={14} /></button>
     </div>
-    {storage && <VersionStoragePanel key={refresh} sessionId={sessionId} />}
+    {storage && <VersionStoragePanel key={refresh + "-" + storageScope} sessionId={sessionId} initialScope={storageScope} />}
     {!!catalog?.deleted.length && <div className="catalog-switch" role="group" aria-label="文件状态">
       <button type="button" aria-pressed={!deleted} onClick={() => { setShowDeleted(false); setLimit(pageSize); }}>现有文件 {catalog.files.length}</button>
       <button type="button" aria-pressed={deleted} onClick={() => { setShowDeleted(true); setLimit(pageSize); }}>已删除 {catalog.deleted.length}</button>

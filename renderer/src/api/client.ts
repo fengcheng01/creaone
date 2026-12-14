@@ -496,6 +496,13 @@ class CreaOneApiClient {
     });
   }
 
+  public copyVersionDiff(sessionId: string, input: Input<"versionCopyDiff">) {
+    return this.request<{ text: string; rows: number; truncated: boolean }>(
+      `/sessions/${encodeURIComponent(sessionId)}/versions/copy-diff`, {
+        method: "POST", body: JSON.stringify(input)
+      });
+  }
+
   public createVersion(sessionId: string, input: Input<"createVersion">) {
     return this.request<{ restored: boolean; path: string }>(`/sessions/${encodeURIComponent(sessionId)}/versions/create`, {
       method: "POST", body: JSON.stringify(input)

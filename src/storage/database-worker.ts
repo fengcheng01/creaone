@@ -59,16 +59,22 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
     }
     case 'compare':
     case 'diffCsv':
+    case 'diffCopy':
     case 'versionBytes': {
       const { compareVersion, exportVersionDiffCsv, readVersion } = await import('./file-versions.ts');
       check();
       if (job.type === 'compare') {
         return compareVersion(store, workerData, job.sessionId, job.path, job.version, job.base, check, job);
       }
-      if (job.type === 'diffCsv') {
-        return exportVersionDiffCsv(store, workerData, job.sessionId, job.path, job.version, job.base, job, check, {
-          sheet: job.sheet, query: job.query, fields: job.fields,
+      if (job.type === 'diffCsv' || job.type === 'diffCopy') {
+        const result = await exportVersionDiffCsv(store, workerData, job.sessionId, job.path, job.version,
+          job.base, job, check, {
+          sheet: job.sheet, query: job.query, fields: job.fields, kinds: job.kinds,
+          ...(job.type === 'diffCopy' ? { maxBytes: 1024 * 1024 } : {}),
         });
+        return job.type === 'diffCopy'
+          ? { text: result.csv.replace(/^\uFEFF/u, ''), rows: result.rows, truncated: result.truncated }
+          : result;
       }
       return readVersion(store, workerData, job.sessionId, job.path, job.version);
     }

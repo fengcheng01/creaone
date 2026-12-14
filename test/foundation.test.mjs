@@ -326,11 +326,13 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
       ipcRenderer: { invoke: (...args) => args },
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'deliverable', 'downloadUpdate', 'getPlatformInfo', 'getRuntimeConfig', 'installUpdate', 'notifyApproval', 'notifyStorage', 'openExternal', 'pickDirectory', 'saveDiffAs', 'saveVersionAs', 'setGlobalShortcut', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'downloadUpdate', 'getPlatformInfo', 'getRuntimeConfig', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'openExternal', 'pickDirectory', 'saveDiffAs', 'saveVersionAs', 'setGlobalShortcut', 'windowControl']);
   assert.deepEqual(bridge.saveVersionAs('s', 'a.txt', 'v', 'h'), ['creaone:save-version-as', 's', 'a.txt', 'v', 'h']);
   assert.deepEqual(bridge.saveDiffAs('s', 'a.xlsx', 'v', 'h', 'c'), ['creaone:save-diff-as', 's', 'a.xlsx', 'v', 'h', 'c']);
   assert.deepEqual(bridge.deliverable('s', 'a.txt', 'preview'), ['creaone:deliverable', 's', 'a.txt', 'preview']);
   assert.deepEqual(bridge.windowControl('minimize'), ['creaone:window', 'minimize']);
+  assert.deepEqual(bridge.notificationStatus(), ['creaone:notification-status']);
+  assert.deepEqual(bridge.copyText('筛选结果'), ['creaone:copy-text', '筛选结果']);
   assert.deepEqual(bridge.notifyApproval(), ['creaone:notify-approval']);
   assert.deepEqual(bridge.notifyStorage(), ['creaone:notify-storage']);
   assert.deepEqual(bridge.openExternal('https://example.test/'), ['creaone:open-external', 'https://example.test/']);

@@ -1,22 +1,34 @@
 import { useEffect, useState } from "react";
 import {
-  AlertTriangle, ArrowRight, Bell, ChevronLeft, ChevronRight, Clock, Download, HardDrive,
+  AlertTriangle, ArrowRight, Bell, Bookmark, ChevronLeft, ChevronRight, Clock, Copy, Download, HardDrive,
   Link2, Play, Search, Trash2,
 } from "lucide-react";
 import { apiClient } from "../api/client";
 import type {
-  FileVersions, MoveResult, VersionDiff, VersionStorage, VersionDiffExportField,
-  VersionStorageFile, VersionStorageSchedule,
+  FileVersions, MoveResult, VersionDiff, VersionDiffCellChange, VersionDiffExportField,
+  VersionStorage, VersionStorageFile, VersionStorageSchedule,
 } from "../types/contract";
 import { useWorkbench } from "../stores/workbench";
 import { fileSize } from "../utils/fileCatalog";
 import { buildVersionScheduleInput, type VersionScheduleInput } from "../utils/versionStorage";
+import {
+  ALL_DIFF_KINDS, normalizeWorkbookKinds, readWorkbookFilterPresets, saveWorkbookFilterPreset,
+  workbookFiltersActive, writeWorkbookFilterPresets, type WorkbookFilterPreset,
+} from "../utils/workbookFilters";
 
 const message = (error: unknown) => error instanceof Error ? error.message : "操作未完成，请重试";
 const mib = 1024 * 1024;
 const quotaValue = (bytes: number) => bytes ? String(Math.round(bytes / mib * 10000) / 10000) : "";
 const storageKey = (file: Pick<VersionStorageFile, "sessionId" | "path">) => file.sessionId + "\u0000" + file.path;
 const cleanupDate = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const localTimeZone = (() => {
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; }
+})();
+const commonTimeZones = [
+  localTimeZone, "Asia/Shanghai", "Asia/Tokyo", "Asia/Singapore", "Europe/London",
+  "Europe/Berlin", "America/New_York", "America/Los_Angeles", "Australia/Sydney", "UTC",
+].filter((zone, index, list) => list.indexOf(zone) === index);
+const kindLabels: Record<VersionDiffCellChange, string> = { changed: "改值", added: "新增", removed: "移除" };
 const reminderMemoryKey = "creaone.storageReminder";
 const scheduleStatus = {
   cleaned: "已清理", empty: "没有可清理副本", "within-quota": "未超出配额", failed: "执行失败",
@@ -60,9 +72,11 @@ export function StorageReminderWatcher() {
   return null;
 }
 
-export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
+export function VersionStoragePanel({ sessionId, initialScope = "session" }: {
+  sessionId: string; initialScope?: "session" | "all";
+}) {
   const { isStreaming } = useWorkbench();
-  const [scope, setScope] = useState<"session" | "all">("session");
+  const [scope, setScope] = useState<"session" | "all">(initialScope);
   const [stats, setStats] = useState<VersionStorage>();
   const [selected, setSelected] = useState<Set<string> | null>(null);
   const [quota, setQuota] = useState("");
@@ -70,6 +84,18 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
   const [confirm, setConfirm] = useState<"clean" | "run" | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [notificationSupported, setNotificationSupported] = useState<boolean | null>(
+    () => window.creaoneHost?.notificationStatus ? null : Boolean(window.creaoneHost?.notifyStorage),
+  );
+
+  useEffect(() => {
+    if (!window.creaoneHost?.notificationStatus) return;
+    let disposed = false;
+    void window.creaoneHost.notificationStatus().then(value => {
+      if (!disposed) setNotificationSupported(value.supported);
+    }).catch(() => { if (!disposed) setNotificationSupported(false); });
+    return () => { disposed = true; };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -187,6 +213,21 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
     if (!stats) return;
     void apply("schedule", { schedule: buildVersionScheduleInput(stats.schedule, patch) });
   };
+  const scheduleTimeZones = [stats?.schedule.timeZone, ...commonTimeZones]
+    .filter((zone, index, list): zone is string => !!zone && list.indexOf(zone) === index);
+  const notificationHint = notificationSupported === null
+    ? "正在检查系统通知能力…"
+    : !notificationSupported
+      ? "当前环境不支持系统通知，提醒只显示在应用内。"
+      : typeof Notification !== "undefined" && Notification.permission === "denied"
+        ? "系统通知权限已被拒绝，提醒只显示在应用内。"
+        : "系统通知可用；若未收到，请在系统设置中允许 CreaOne 通知。";
+  const nextScheduleTime = stats?.schedule.nextRunAt
+    ? new Intl.DateTimeFormat("zh-CN", {
+      timeZone: stats.schedule.timeZone, month: "numeric", day: "numeric",
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    }).format(new Date(stats.schedule.nextRunAt))
+    : "";
 
   return <section className="version-tools storage-tools" aria-label="历史版本空间">
     <div className="version-tool-title">
@@ -246,12 +287,32 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
           </label>
         </div>
         <fieldset disabled={busy}>
-          <label>执行频率<select aria-label="定时清理频率" value={stats.schedule.intervalHours}
-            onChange={event => saveSchedule({ intervalHours: Number(event.target.value) })}>
+          <label>执行频率<select aria-label="定时清理频率"
+            value={stats.schedule.mode === "daily" ? "daily" : String(stats.schedule.intervalHours)}
+            onChange={event => {
+              const value = event.target.value;
+              if (value === "daily") saveSchedule({ mode: "daily", timeZone: stats.schedule.timeZone || localTimeZone });
+              else saveSchedule({ mode: "interval", intervalHours: Number(value) });
+            }}>
             <option value={12}>每 12 小时</option>
             <option value={24}>每 24 小时</option>
             <option value={168}>每 7 天</option>
+            <option value="daily">每天固定时刻</option>
           </select></label>
+          {stats.schedule.mode === "daily" && <div className="storage-daily-schedule">
+            <label>每日时刻<input type="time" aria-label="每日清理时刻" required value={stats.schedule.dailyTime}
+              onChange={event => {
+                if (/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(event.target.value)) {
+                  saveSchedule({ dailyTime: event.target.value });
+                }
+              }} /></label>
+            <label>时区<select aria-label="定时清理时区" value={stats.schedule.timeZone}
+              onChange={event => saveSchedule({ timeZone: event.target.value })}>
+              {scheduleTimeZones.map(zone => <option key={zone} value={zone}>
+                {zone}{zone === localTimeZone ? "（本机）" : ""}
+              </option>)}
+            </select></label>
+          </div>}
           <label className="storage-check">
             <input type="checkbox" checked={stats.schedule.quotaOnly}
               onChange={event => saveSchedule({ quotaOnly: event.target.checked })} />
@@ -263,12 +324,15 @@ export function VersionStoragePanel({ sessionId }: { sessionId: string }) {
             <Bell size={13} />有可清理副本或超出配额时提醒
           </label>
         </fieldset>
+        <p className="storage-notify-status" role="note"><Bell size={12} />{notificationHint}</p>
         <p>{stats.schedule.enabled
           ? (stats.schedule.quotaOnly && !savedQuota
             ? "尚未设置空间配额，定时任务不会删除副本。"
-            : "将在任务和文件操作空闲时，按各会话保留策略清理已过期的副本。")
+            : stats.schedule.mode === "daily"
+              ? "每天按所选时区在任务和文件操作空闲时检查并清理过期副本。"
+              : "将在任务和文件操作空闲时，按各会话保留策略清理已过期的副本。")
           : "自动清理默认关闭；开启后仍不会处理受保护或待恢复的副本。"}
-          {stats.schedule.nextRunAt && <> 下次检查 {cleanupDate.format(new Date(stats.schedule.nextRunAt))}。</>}
+          {stats.schedule.nextRunAt && <> 下次检查 {nextScheduleTime}（{stats.schedule.timeZone}）。</>}
         </p>
         {stats.schedule.lastResult && <p>最近结果：{scheduleStatus[stats.schedule.lastResult.status]} · {stats.schedule.lastResult.message}
           {" "}（{cleanupDate.format(new Date(stats.schedule.lastResult.at))}）</p>}
@@ -404,9 +468,13 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
   const [result, setResult] = useState(initial);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [copying, setCopying] = useState(false);
   const [exportSheet, setExportSheet] = useState<"current" | "all">("current");
   const [filterField, setFilterField] = useState<"all" | VersionDiffExportField>("all");
   const [filterQuery, setFilterQuery] = useState("");
+  const [filterKinds, setFilterKinds] = useState<VersionDiffCellChange[]>([...ALL_DIFF_KINDS]);
+  const [presets, setPresets] = useState<WorkbookFilterPreset[]>([]);
+  const [presetId, setPresetId] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const sheets = result.sheets ?? [];
@@ -414,6 +482,15 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
   const selected = workbook?.sheet ?? sheets.find(sheet => sheet.count)?.name ?? sheets[0]?.name ?? "";
   const sheet = sheets.find(item => item.name === selected) ?? sheets[0];
   const count = sheets.reduce((sum, row) => sum + row.count, 0);
+  const currentDraft = { range: exportSheet, field: filterField, query: filterQuery, kinds: filterKinds };
+  const filtered = workbookFiltersActive(currentDraft);
+  const activeKinds = filterKinds.length < ALL_DIFF_KINDS.length ? filterKinds : undefined;
+  const activeFields = filterQuery.trim() && filterField !== "all" ? [filterField] : undefined;
+
+  useEffect(() => {
+    setPresets(readWorkbookFilterPresets(localStorage, path));
+    setPresetId("");
+  }, [path]);
 
   const load = async (name: string, page: number, signal?: AbortSignal) => {
     setLoading(true);
@@ -434,9 +511,9 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
     setNotice("");
     try {
       const query = filterQuery.trim();
-      const fields = filterField === "all" ? undefined : [filterField];
       const saved = await window.creaoneHost.saveDiffAs(sessionId, path, version, result.versionHash,
-        result.currentHash, base, exportSheet === "current" ? selected : undefined, query || undefined, fields);
+        result.currentHash, base, exportSheet === "current" ? selected : undefined, query || undefined,
+        activeFields, activeKinds);
       if (saved.saved) {
         const summary = saved.rows === undefined ? "已导出工作表差异 CSV" : "已导出 " + saved.rows + " 处差异";
         const text = saved.message ? summary + "；" + saved.message : summary;
@@ -447,28 +524,124 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
     finally { setExporting(false); }
   };
 
+  const copyDiff = async () => {
+    if (copying) return;
+    setCopying(true);
+    setError("");
+    setNotice("");
+    try {
+      const value = await apiClient.copyVersionDiff(sessionId, {
+        path, version, ...(base ? { base } : {}),
+        currentHash: result.currentHash, versionHash: result.versionHash,
+        ...(exportSheet === "current" ? { sheet: selected } : {}),
+        ...(filterQuery.trim() ? { query: filterQuery.trim() } : {}),
+        ...(activeFields ? { fields: activeFields } : {}),
+        ...(activeKinds ? { kinds: activeKinds } : {}),
+      });
+      const copied = window.creaoneHost?.copyText
+        ? await window.creaoneHost.copyText(value.text)
+        : await navigator.clipboard.writeText(value.text).then(() => true).catch(() => false);
+      if (!copied) {
+        setError("无法写入剪贴板，请检查系统权限");
+        return;
+      }
+      const summary = value.rows
+        ? "已复制 " + value.rows + " 处差异"
+        : "没有符合条件的差异，已复制表头";
+      const text = value.truncated ? summary + "（内容较多，已复制前 1 MiB）" : summary;
+      setNotice(text);
+      pushToast(text);
+    } catch (err) { setError(message(err)); }
+    finally { setCopying(false); }
+  };
+
+  const toggleKind = (kind: VersionDiffCellChange) => {
+    setPresetId("");
+    if (filterKinds.includes(kind)) {
+      if (filterKinds.length === 1) return;
+      setFilterKinds(normalizeWorkbookKinds(filterKinds.filter(item => item !== kind)));
+    } else {
+      setFilterKinds(normalizeWorkbookKinds([...filterKinds, kind]));
+    }
+  };
+
+  const applyPreset = (id: string) => {
+    setPresetId(id);
+    const preset = presets.find(item => item.id === id);
+    if (!preset) return;
+    setExportSheet(preset.range);
+    setFilterField(preset.field);
+    setFilterQuery(preset.query);
+    setFilterKinds(normalizeWorkbookKinds(preset.kinds));
+  };
+
+  const savePreset = () => {
+    const saved = saveWorkbookFilterPreset(presets, currentDraft, selected);
+    setPresets(saved.presets);
+    setPresetId(saved.preset.id);
+    writeWorkbookFilterPresets(localStorage, path, saved.presets);
+    pushToast("已保存当前筛选条件");
+  };
+
+  const deletePreset = () => {
+    if (!presetId) return;
+    const next = presets.filter(item => item.id !== presetId);
+    setPresets(next);
+    setPresetId("");
+    writeWorkbookFilterPresets(localStorage, path, next);
+    pushToast("已删除常用筛选条件");
+  };
+
   return <section className="workbook-diff" aria-label="工作簿差异">
     <div className="workbook-summary">
       <p>{sheets.filter(row => row.status !== "same").length} 张表有变化 · {count} 处单元格差异</p>
-      <button type="button" disabled={exporting || !result.workbook || !window.creaoneHost?.saveDiffAs}
-        title={window.creaoneHost?.saveDiffAs ? "按当前范围导出差异 CSV" : "桌面应用中可导出"} onClick={() => void exportCsv()}>
-        <Download size={13} />{exporting ? "正在导出…"
-          : filterQuery.trim() ? "导出筛选 CSV" : exportSheet === "current" ? "导出本表 CSV" : "导出全部 CSV"}</button>
+      <div className="workbook-summary-actions">
+        <button type="button" disabled={copying || !result.workbook} title="复制筛选结果到剪贴板"
+          onClick={() => void copyDiff()}>
+          <Copy size={13} />{copying ? "正在复制…" : filtered ? "复制筛选结果" : "复制差异"}
+        </button>
+        <button type="button" disabled={exporting || !result.workbook || !window.creaoneHost?.saveDiffAs}
+          title={window.creaoneHost?.saveDiffAs ? "按当前范围导出差异 CSV" : "桌面应用中可导出"} onClick={() => void exportCsv()}>
+          <Download size={13} />{exporting ? "正在导出…"
+            : filtered ? "导出筛选 CSV" : exportSheet === "current" ? "导出本表 CSV" : "导出全部 CSV"}</button>
+      </div>
     </div>
     <div className="workbook-export-options">
-      <label>导出范围<select aria-label="差异导出范围" value={exportSheet}
-        onChange={event => setExportSheet(event.target.value as "current" | "all")}>
+      <label>工作表范围<select aria-label="差异导出范围" value={exportSheet}
+        onChange={event => { setPresetId(""); setExportSheet(event.target.value as "current" | "all"); }}>
         <option value="current">当前工作表</option><option value="all">全部工作表</option>
       </select></label>
       <label>筛选字段<select aria-label="差异筛选字段" value={filterField}
-        onChange={event => setFilterField(event.target.value as "all" | VersionDiffExportField)}>
+        onChange={event => { setPresetId(""); setFilterField(event.target.value as "all" | VersionDiffExportField); }}>
         <option value="all">单元格地址或内容</option>
         <option value="address">单元格地址</option>
         <option value="before">原值</option>
         <option value="after">新值</option>
       </select></label>
       <label className="workbook-export-keyword">关键词<input type="search" aria-label="筛选差异关键词" maxLength={200}
-        placeholder="留空导出全部" value={filterQuery} onChange={event => setFilterQuery(event.target.value)} /></label>
+        placeholder="留空匹配全部" value={filterQuery}
+        onChange={event => { setPresetId(""); setFilterQuery(event.target.value); }} /></label>
+      <div className="workbook-filter-kinds">
+        <span>差异类型</span>
+        <div role="group" aria-label="差异类型筛选">
+          {ALL_DIFF_KINDS.map(kind => {
+            const active = filterKinds.includes(kind);
+            return <button key={kind} type="button" aria-pressed={active}
+              disabled={active && filterKinds.length === 1} title={active && filterKinds.length === 1 ? "至少保留一种差异类型" : undefined}
+              onClick={() => toggleKind(kind)}>{kindLabels[kind]}</button>;
+          })}
+        </div>
+      </div>
+      <div className="workbook-filter-presets">
+        <select aria-label="常用筛选条件" value={presetId} onChange={event => applyPreset(event.target.value)}>
+          <option value="">常用筛选条件…</option>
+          {presets.map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
+        </select>
+        <button type="button" aria-label="保存当前筛选条件" title="保存当前筛选条件"
+          onClick={savePreset}><Bookmark size={12} />保存</button>
+        <button type="button" aria-label="删除常用筛选条件" title="删除所选筛选条件"
+          disabled={!presetId} onClick={deletePreset}>删除</button>
+      </div>
     </div>
     <select aria-label="比较工作表" value={selected} onChange={event => void load(event.target.value, 0)}>
       {sheets.map(item => <option key={item.name} value={item.name}>{item.name} · {sheetLabel[item.status]} ({item.count})</option>)}
@@ -490,6 +663,6 @@ export function WorkbookChanges({ sessionId, path, version, base, initial }: {
     {workbook && sheet?.count === 0 && <p>此工作表没有单元格差异。</p>}
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
-    <p>按表名和单元格地址比较，忽略样式。导出筛选会在整份工作簿中查找，不受当前分页限制；长值在 CSV 中按 4,096 个字符截断。</p>
+    <p>按表名和单元格地址比较，忽略样式。筛选作用于导出和复制，会在整份工作簿中查找，不受当前分页限制；复制结果最多 1 MiB，CSV 长值按 4,096 个字符截断。</p>
   </section>;
 }

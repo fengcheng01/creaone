@@ -4,7 +4,7 @@
 
 import React, { useEffect } from "react";
 import {
-  Bot, Boxes, Brain, Cable, CircleHelp, FileCheck, KeyRound, Puzzle,
+  Bot, Boxes, Brain, Cable, CircleHelp, KeyRound, Puzzle,
   ShieldCheck, SlidersHorizontal, X, type LucideIcon
 } from "lucide-react";
 import type { SettingsTabType } from "../types/contract";
@@ -14,7 +14,6 @@ import { ModelsSecurityTab } from "./settings/ModelsSecurityTab";
 import { McpServersTab } from "./settings/McpServersTab";
 import { MemoryTab } from "./settings/MemoryTab";
 import { ScenesConfigTab } from "./settings/ScenesConfigTab";
-import { ProjectActionsTab } from "./settings/ProjectActionsTab";
 import { HarnessesTab } from "./settings/HarnessesTab";
 import { OrchestrationTab } from "./settings/OrchestrationTab";
 import { AboutUpdateTab } from "./settings/AboutUpdateTab";
@@ -28,7 +27,6 @@ const MODAL_TABS: Array<{ id: SettingsTabType; label: string; icon: LucideIcon }
   { id: "plugins", label: "插件与技能", icon: Puzzle },
   { id: "mcp", label: "MCP 服务", icon: Cable },
   { id: "orchestration", label: "多 Agent 编排", icon: Boxes },
-  { id: "project-actions", label: "验证动作", icon: FileCheck },
   { id: "about", label: "版本与更新", icon: CircleHelp }
 ];
 
@@ -87,7 +85,6 @@ export const SettingsModal: React.FC = () => {
             {settingsTab === "mcp" && <McpServersTab />}
             {settingsTab === "memory" && <MemoryTab />}
             {settingsTab === "scenes" && <ScenesConfigTab />}
-            {settingsTab === "project-actions" && <ProjectActionsTab />}
             {settingsTab === "about" && <AboutUpdateTab />}
           </div>
         </div>

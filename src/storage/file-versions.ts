@@ -6,7 +6,7 @@ import { gunzipSync } from 'node:zlib';
 import { applyPatch, formatPatch, structuredPatch } from 'diff';
 import { fileInfo, isPortablePathSegment, sessionFileTarget, within, workspacePath } from '../platform/paths.ts';
 import type {
-  FileVersion, FileVersions, SheetChanges, VersionDiff, VersionDiffExportField,
+  FileVersion, FileVersions, SheetChanges, VersionDiff, VersionDiffCellChange, VersionDiffExportField,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from './db.ts';
@@ -396,6 +396,8 @@ export type VersionDiffExportOptions = {
   sheet?: string;
   query?: string;
   fields?: VersionDiffExportField[];
+  kinds?: VersionDiffCellChange[];
+  maxBytes?: number;
 };
 
 export async function exportVersionDiffCsv(store: Store, home: string, sid: string, path: string, version: string,
@@ -417,15 +419,17 @@ export async function exportVersionDiffCsv(store: Store, home: string, sid: stri
   const query = resolved.query?.trim().toLowerCase() || '';
   const activeFields = new Set<VersionDiffExportField>(
     resolved.fields?.length ? resolved.fields : ['address', 'before', 'after']);
+  const activeKinds = new Set<VersionDiffCellChange>(
+    resolved.kinds?.length ? resolved.kinds : ['changed', 'added', 'removed']);
   if (onlySheet && !manifest.sheets.some(sheet => sheet.name === onlySheet)) {
     throw new ApiError(40901, '所选工作表已变化，请重新比较');
   }
   const key = excelCacheKey(currentHash, versionHash);
-  let totalBytes = 0;
   let csv = '\uFEFF工作表,单元格,原值,新值\r\n';
+  let totalBytes = Buffer.byteLength(csv);
   let truncated = false;
   let rows = 0;
-  const maxBytes = 32 * 1024 * 1024;
+  const maxBytes = Math.max(1024, Math.min(32 * 1024 * 1024, Math.floor(resolved.maxBytes ?? 32 * 1024 * 1024)));
   for (const [sheetIndex, sheet] of manifest.sheets.entries()) {
     if (onlySheet && sheet.name !== onlySheet) continue;
     for (let page = 0; page < sheet.pages && !truncated; page++) {
@@ -433,6 +437,9 @@ export async function exportVersionDiffCsv(store: Store, home: string, sid: stri
       const cells = excelChunk(store, key, sheetIndex, page);
       if (!cells) throw new ApiError(40901, '工作簿差异缓存已失效，请重新比较');
       for (const cell of cells) {
+        const kind: VersionDiffCellChange = cell.before === null ? 'added'
+          : cell.after === null ? 'removed' : 'changed';
+        if (!activeKinds.has(kind)) continue;
         if (query) {
           const matches =
             (activeFields.has('address') && cell.address.toLowerCase().includes(query)) ||

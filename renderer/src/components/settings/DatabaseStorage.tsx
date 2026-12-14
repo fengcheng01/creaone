@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { ChevronRight, RefreshCw } from "lucide-react";
 import { apiClient } from "../../api/client";
+import { useWorkbench } from "../../stores/workbench";
 import type { StorageOverview } from "../../../../src/shared/contract";
 
 function size(bytes: number) {
@@ -9,6 +10,7 @@ function size(bytes: number) {
 }
 
 export function DatabaseStorage() {
+  const { openStoragePanel } = useWorkbench();
   const [stats, setStats] = useState<StorageOverview>();
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -86,6 +88,30 @@ export function DatabaseStorage() {
             <small>{row.detail}</small>
           </div>)}
         </div>
+        {!!stats.history.sessions.length && <div className="storage-overview-sessions">
+          <div className="storage-overview-sessions-head">
+            <strong>历史副本占用排行</strong>
+            <small>点击打开对应会话的全部会话清理范围</small>
+          </div>
+          <div className="storage-overview-session-list">
+            {stats.history.sessions.map((session, index) => <button key={session.id} type="button"
+              className="storage-overview-session" disabled={busy}
+              aria-label={"打开会话「" + (session.title || "未命名会话") + "」的全部会话清理范围"}
+              onClick={() => void openStoragePanel(session.id, "all")}>
+              <span className="storage-overview-session-rank">{index + 1}</span>
+              <span className="storage-overview-session-copy">
+                <strong>{session.title || "未命名会话"}</strong>
+                <small>{session.copies} 份副本{session.reclaimable
+                  ? " · 可清理 " + size(session.reclaimable) : " · 当前均受保护"}</small>
+              </span>
+              <span className="storage-overview-session-size">{size(session.bytes)}
+                <ChevronRight size={13} /></span>
+            </button>)}
+          </div>
+          {stats.history.sessionsLimited && <small className="storage-overview-sessions-note">
+            仅显示占用最高的 {stats.history.sessions.length} 个会话。
+          </small>}
+        </div>}
         {(stats.limited || stats.attachments.incomplete || stats.exports.incomplete || stats.history.incomplete) &&
           <p role="alert">部分目录超过扫描上限或无法安全核对，以上统计仅包含已扫描的内容。</p>}
       </>}

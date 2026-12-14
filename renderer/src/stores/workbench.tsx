@@ -383,6 +383,9 @@ export interface WorkbenchContextValue {
   openSettings: (tab?: SettingsTabType) => void;
   closeSettings: () => void;
   setSettingsTab: (tab: SettingsTabType) => void;
+  storageRequest: { sessionId: string; scope: "session" | "all"; nonce: number } | null;
+  openStoragePanel: (sessionId: string, scope?: "session" | "all") => Promise<void>;
+  consumeStorageRequest: (sessionId: string) => void;
 
   // Runtime 连接状态
   runtimeStatus: "connecting" | "online" | "offline";
@@ -656,6 +659,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [rightTab, setRightTab] = useState<RightTabType>("diff");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabType>("plugins");
+  const [storageRequest, setStorageRequest] = useState<{ sessionId: string; scope: "session" | "all"; nonce: number } | null>(null);
 
   // 2. Runtime 连接状态
   const [runtimeStatus, setRuntimeStatus] = useState<"connecting" | "online" | "offline">("connecting");
@@ -2342,6 +2346,21 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     },
     [sessions, loadSessionDetail, resetActiveSessionData]
   );
+
+  const consumeStorageRequest = useCallback((sessionId: string) => {
+    setStorageRequest(previous => previous?.sessionId === sessionId ? null : previous);
+  }, []);
+
+  const openStoragePanel = useCallback(async (sessionId: string, scope: "session" | "all" = "session") => {
+    if (!sessionsRef.current.some(session => session.id === sessionId)) return;
+    setSettingsOpen(false);
+    setDeliverable(null);
+    setMainView("chat");
+    await selectSession(sessionId);
+    setRightTab("files");
+    setRightCollapsed(false);
+    setStorageRequest({ sessionId, scope, nonce: Date.now() });
+  }, [selectSession]);
 
   /** 选择工作空间 */
   const selectWorkspace = useCallback(
@@ -5207,6 +5226,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     openSettings,
     closeSettings,
     setSettingsTab,
+    storageRequest,
+    openStoragePanel,
+    consumeStorageRequest,
 
     runtimeStatus,
     runtimeError,

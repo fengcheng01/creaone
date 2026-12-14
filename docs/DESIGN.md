@@ -543,7 +543,7 @@ creaone/
 ├── renderer/                   # React + Vite + Tailwind 前端工作台
 │   ├── components/             # 三栏布局、Diff 对比、表格/图表预览、审批卡片
 │   │   ├── studio/             # Orchestrator Studio 编排画布与运行态指挥台
-│   │   └── settings/           # 设置中心各页（引擎、编排、记忆、验证动作等）
+│   │   └── settings/           # 设置中心各页（引擎、编排、记忆、偏好与存储等）
 │   ├── stores/                 # SSE 事件状态同步
 │   └── pages/                  # 工作台主视图、设置中心（模型/插件与技能/MCP/记忆/团队包）
 ├── assets/                     # 应用图标与随包出厂内置资产

@@ -9,7 +9,8 @@ export type {
   AttachmentInput, AttachmentKind, AttachmentMeta, BrowserActionType, BrowserElementInfo, BrowserMode,
   BrowserSessionState, CancelTaskResult, CheckUpdateInput, CheckpointCreatedPayload, CompactSessionResult,
   VersionStorage, VersionStorageFile, VersionStorageSession, VersionCleanupRecord, VersionStorageSelection,
-  VersionStorageSchedule, VersionScheduleRun, VersionStorageReminder, VersionDiffExportField, StorageOverview, MoveResult, SheetChanges,
+  VersionStorageSchedule, VersionScheduleRun, VersionScheduleMode, VersionStorageReminder, VersionDiffExportField,
+  VersionDiffCellChange, NotificationStatus, StorageOverview, MoveResult, SheetChanges,
   WorkbookDiffPage, DeliverableAction, DeliverableInfo, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
   ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
@@ -107,7 +108,6 @@ export type SettingsTabType =
   | "mcp"
   | "memory"
   | "scenes"
-  | "project-actions"
   | "harnesses"
   | "orchestration"
   | "about";

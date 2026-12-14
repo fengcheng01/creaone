@@ -462,7 +462,7 @@ test('个人文件比较与恢复使用双哈希校验，保留恢复前的版�
 
 test('HTTP 比较可分段读取工作簿差异并由宿主另存 CSV', async t => {
   const { start, project } = sandbox(t);
-  const { api, runtime } = await start();
+  const { api, request, runtime } = await start();
   const session = await api('/sessions', 'POST', { workspaceId: 'personal', scene: 'office' });
   const route = '/sessions/' + session.id;
   const save = value => api(route + '/export/excel', 'POST', {
@@ -495,6 +495,34 @@ test('HTTP 比较可分段读取工作簿差异并由宿主另存 CSV', async t 
   const filteredCsv = readFileSync(filteredDestination, 'utf8');
   assert.equal((filteredCsv.match(/\r\n/gu) ?? []).length, 2);
   assert.match(filteredCsv, /"B131"/);
+  const kindDestination = join(project, '分页核算-改值.csv');
+  const kindFiltered = await runtime.saveDiffAs(session.id, base.path, after.version, comparison.versionHash,
+    comparison.currentHash, kindDestination, before.version, sheetName, 'B131', ['address'], ['changed']);
+  assert.equal(kindFiltered.rows, 1);
+  assert.match(readFileSync(kindDestination, 'utf8'), /"B131"/);
+  const removedDestination = join(project, '分页核算-仅移除.csv');
+  const removed = await runtime.saveDiffAs(session.id, base.path, after.version, comparison.versionHash,
+    comparison.currentHash, removedDestination, before.version, sheetName, undefined, undefined, ['removed']);
+  assert.equal(removed.rows, 0);
+  const copyInput = {
+    path: base.path, version: after.version, base: before.version,
+    currentHash: comparison.currentHash, versionHash: comparison.versionHash,
+    sheet: sheetName, query: 'B131', fields: ['address'], kinds: ['changed'],
+  };
+  const copied = await api(route + '/versions/copy-diff', 'POST', copyInput);
+  assert.equal(copied.rows, 1);
+  assert.equal(copied.truncated, false);
+  assert.ok(!copied.text.startsWith('\uFEFF'));
+  assert.equal((copied.text.match(/\r\n/gu) ?? []).length, 2);
+  assert.match(copied.text, /"B131"/);
+  const noAdded = await api(route + '/versions/copy-diff', 'POST', {
+    ...copyInput, query: undefined, fields: undefined, kinds: ['added'],
+  });
+  assert.equal(noAdded.rows, 0);
+  assert.equal(noAdded.text, '工作表,单元格,原值,新值\r\n');
+  assert.equal((await request(route + '/versions/copy-diff', 'POST', {
+    ...copyInput, kinds: ['unknown'],
+  })).code, 40001);
   await assert.rejects(runtime.saveDiffAs(session.id, base.path, after.version, comparison.versionHash,
     comparison.currentHash, destination, before.version), { code: 40901 });
   await assert.rejects(runtime.saveDiffAs(session.id, base.path, after.version, '0'.repeat(64),
