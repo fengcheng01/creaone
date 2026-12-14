@@ -54,7 +54,12 @@ export class JsonSegments {
       else if (b === 0x7d || b === 0x5d) {
         if (!stack.length) return i;
         const open = stack.pop()!;
-        if (i + 1 - open > chunkBytes) this.ends.set(base + open, base + i + 1);
+        // 深层数组中一条记录常跨数千字节，保留有限数量的中型容器边界，
+        // 分组排版时可直接跳到下一条，超大子树仍按原规则记录。
+        const size = i + 1 - open;
+        if (size > chunkBytes || (size >= 2048 && this.ends.size < 16384)) {
+          this.ends.set(base + open, base + i + 1);
+        }
         if (!stack.length) return i + 1;
       } else if (!stack.length && (b === 0x2c || b <= 0x20)) return i;
     }

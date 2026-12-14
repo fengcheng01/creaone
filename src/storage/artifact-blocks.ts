@@ -1,3 +1,4 @@
+import type { StatementSync } from 'node:sqlite';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { ApiError } from '../shared/errors.ts';
 import type { ArtifactPreview, TablePreviewPayload } from '../shared/contract.ts';
@@ -18,13 +19,22 @@ const invalid = () => new ApiError(40001, '无效的产物分页参数');
 export const cacheBudget = 64 * 1024 * 1024;
 
 function blockWriter(store: Store, key: Key, check?: () => void) {
+  // 命令输出和差异常有连续重复页。只比较最近几页，表格行和超长字符串不保留。
+  const recent: { value: string; block: Buffer }[] = [];
   const blocks: Buffer[] = [];
   let bytes = 0;
   return {
     add(value: string) {
       check?.();
       // zlib 默认的 16 KiB 输出缓冲会被每个短块的视图持有，直到整份产物写完。
-      const block = Buffer.from(deflateRawSync(value, { level: 1, chunkSize: 1024 }));
+      let block = recent.find(item => item.value === value)?.block;
+      if (!block) {
+        block = Buffer.from(deflateRawSync(value, { level: 1, chunkSize: 1024 }));
+        if (key[1] !== 'table' && value.length <= 16385) {
+          recent.unshift({ value, block });
+          if (recent.length > 4) recent.pop();
+        }
+      }
       blocks.push(block);
       bytes += block.byteLength;
     },
@@ -57,9 +67,16 @@ function checkEvent(store: Store, key: Key) {
   if (!store.get('SELECT 1 FROM events WHERE session_id=? AND id=?', key[0], key[2])) throw new ApiError(40401, '产物已删除');
 }
 
+// 只复用定位语句。每次跳页仍向 SQLite 读取当前块，避免整理或删除后复用旧内容。
+const readers = new WeakMap<Store, StatementSync>();
+
 function blockReader(store: Store, key: Key) {
-  const statement = store.db.prepare(
-    'SELECT body FROM artifact_blocks WHERE session_id=? AND source=? AND owner_id=? AND path=? AND part=?');
+  let statement = readers.get(store);
+  if (!statement) {
+    statement = store.db.prepare(
+      'SELECT body FROM artifact_blocks WHERE session_id=? AND source=? AND owner_id=? AND path=? AND part=?');
+    readers.set(store, statement);
+  }
   return (part: number) => {
     const row = statement.get(...key, part) as { body: Uint8Array } | undefined;
     if (!row && part >= 0) throw new ApiError(40901, '产物已更新，请重新加载');
@@ -84,14 +101,17 @@ function diffOffsets(text: string, check?: () => void) {
   return offsets;
 }
 
-function indexText(store: Store, key: Key, chunks: Iterable<string>, validate: () => void, check?: () => void, preview?: Preview) {
+function indexText(store: Store, key: Key, page: number, chunks: Iterable<string>, validate: () => void, check?: () => void, preview?: Preview) {
   const write = blockWriter(store, key, check);
   let pages = 0;
   let tail = '';
   for (const chunk of chunks) {
     const text = tail + chunk;
     const offsets = key[1] === 'args' || key[1] === 'output' ? toolPageOffsets(text) : diffOffsets(text, check);
-    if (!pages && offsets.length > 1) preview?.({ text: text.slice(0, offsets[1]) });
+    const local = page - pages;
+    if (preview && local >= 0 && local + 1 < offsets.length) {
+      preview({ text: text.slice(offsets[local], offsets[local + 1]) });
+    }
     // 保留最后一个尚未定界的页面，跨块换行与代理对仍按原有规则分页。
     for (let i = 1; i < offsets.length; i++) write.add(text.slice(offsets[i - 1], offsets[i]));
     pages += offsets.length - 1;
@@ -212,8 +232,7 @@ export function artifactPage(store: Store, sessionId: string, kind: 'output' | '
   const raw = params.get('page') ?? '';
   if (!/^(0|[1-9]\d{0,8})$/u.test(raw)) throw invalid();
   const page = Number(raw);
-  if (page !== 0) preview = undefined;
-  if (kind === 'table') return tablePage(store, [sessionId, kind, id, ''], page, params, check, preview);
+  if (kind === 'table') return tablePage(store, [sessionId, kind, id, ''], page, params, check, page === 0 ? preview : undefined);
   const source = kind === 'diff' ? params.get('source') : kind;
   const path = kind === 'diff' ? params.get('path') : '';
   if (!source || path === null || (kind === 'diff' && !['file_snapshot', 'worktree_task', 'git_checkpoint'].includes(source))) throw invalid();
@@ -227,7 +246,7 @@ export function artifactPage(store: Store, sessionId: string, kind: 'output' | '
       text = kind === 'diff' ? diffDetail(store, sessionId, id, params)
         : formatToolText(toolDetail(store, sessionId, id, kind));
     }
-    pages = indexText(store, key, chunks ?? [text], () => {
+    pages = indexText(store, key, page, chunks ?? [text], () => {
       if (kind !== 'diff') return checkEvent(store, key);
       if (source === 'file_snapshot') {
         if (!store.get('SELECT 1 FROM file_snapshots WHERE session_id=? AND id=?', sessionId, id)) throw new ApiError(40401, '快照已删除');

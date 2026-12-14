@@ -54,7 +54,7 @@ function* arrayGroups(data: ByteRange, scan: JsonSegments) {
   let end = 0;
   for (const { value } of scan.members(data)) {
     const pos = value.byteOffset - data.byteOffset;
-    const single = value.length > 1024;
+    const single = value.length > chunkBytes;
     if (start && (single || pos + value.length - start > chunkBytes)) {
       yield { group: data.subarray(start, end) };
       start = 0;

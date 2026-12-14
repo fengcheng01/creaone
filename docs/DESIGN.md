@@ -565,8 +565,8 @@ creaone/
 | `sessions` | `id`, `workspace_id`, `scene` (`coding` \| `triage` \| `review` \| `office`), `permission_mode`, `title`, `summary_text`, `compacted_before_seq`, `updated_at` | 会话元数据、场景归属、权限模式及换窗压缩摘要 |
 | `events` | `id`, `session_id`, `seq`, `role`, `type`, `payload_json`, `created_at` | 追加式完整会话与工具事件流（用于还原 UI 与断点恢复） |
 | `events_fts` | `session_id`, `content`（FTS5 虚拟表） | 标题、对话与小型工具结果全文检索 |
-| `log_search` | `event_id`、`session_id`、`signature`、`sample`、`segments`、`raw_start`、`raw_bytes` | 工具结果 JSON 达到 64 KiB 时异步生成字符位图、首中尾样本及完全相同片段的共享标识。若正文与原始字节一致，记录起点和长度，在该范围内核对关键词。索引使用独立线程并在交互期间让出资源。仅对完全相同的片段复用位图，重新计算跨界窗口。位图只用于排除，其余按样本、已核实的片段或原文确认 |
-| `artifact_blocks`、`artifact_cache` | 会话、来源、产物 ID、路径、分块内容或大小 | 首次预览时生成压缩分块并记录用量，按生成顺序淘汰。达到 2 MiB 的文件快照差异和工具事件分段解码，达到 512 KiB 的表格事件逐行校验和压缩。macOS 和 Windows x64 工作线程使用 SQLite 增量 BLOB 接口，每次最多读取 512 KiB。其他平台使用 SQL 分块返回。工作台可用 `Accept: application/x-ndjson` 请求首屏，首行返回可展示内容，第二行返回完整分页结果或错误。缓存命中、排序或筛选仍返回普通 JSON。导出按选中顺序逐行解压并写入 Excel |
+| `log_search` | `event_id`、`session_id`、`signature`、`sample`、`segments`、`raw_start`、`raw_bytes` | 工具结果 JSON 达到 64 KiB 时异步生成字符位图、首中尾样本及完全相同片段的共享标识。若正文与原始字节一致，记录起点和长度，在该范围内核对关键词。索引优先复用闲置的预览线程，前台检索使用独立线程。交互请求到达后，索引处理完当前记录就让出资源。仅对完全相同的片段复用位图，重新计算跨界窗口。位图只用于排除，其余按样本、已核实的片段或原文确认 |
+| `artifact_blocks`、`artifact_cache` | 会话、来源、产物 ID、路径、分块内容或大小 | 首次预览时生成压缩分块并记录用量，按生成顺序淘汰。达到 2 MiB 的文件快照差异和工具事件分段解码，达到 512 KiB 的表格事件逐行校验和压缩。macOS 和 Windows x64 工作线程使用 SQLite 增量 BLOB 接口，每次最多读取 512 KiB。其他平台使用 SQL 分块返回。工作台可用 `Accept: application/x-ndjson` 请求文本指定页或表格首页，页边界确定后提前返回可展示内容，第二行返回完整分页结果或错误。同时最多两份预览进行分块。若其他产物的首页正在排队，当前任务可在首屏送达后关闭游标，将完整分页重新排队一次。缓存命中、排序或筛选仍返回普通 JSON。导出按选中顺序逐行解压并写入 Excel |
 | `session_harness_bindings` | `session_id`, `harness_id`, `external_session_id`, `last_synced_seq` | 会话与外部引擎的绑定、外部会话标识及跨引擎交接的同步位点 |
 | `git_checkpoints` | `id`, `session_id`, `turn_id`, `harness_id`, `repo_root`, `before_tree`, `after_tree`, `files_json`, `reverted` | 每轮 Git 检查点、变更文件清单与回滚状态 |
 | `agent_tasks` | `id`, `session_id`, `parent_turn_id`, `master_harness`, `worker_harness`, `role`, `mode`, `status`, `worktree_path`, `worktree_branch`, `base_tree`, `files_json` | 后台 Worker 任务、隔离 Worktree 与合入状态 |

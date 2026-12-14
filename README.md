@@ -184,7 +184,7 @@ npm run benchmark:search -- --distinct
 # 同时改变路径与命中位置
 npm run benchmark:search -- --shifted
 
-# 分别测量嵌套 JSON 与千行大表的首屏、完整分页耗时和内存峰值，核对末页、排序和筛选
+# 测量嵌套 JSON、千行大表、额外 24 层 JSON 的首次分页和内存峰值，验证直接打开中间页及连续跳页
 npm run benchmark:structured
 
 # 从表格预览接口按倒序导出千行宽表，采样内存并读回 Excel 校验
@@ -192,6 +192,9 @@ npm run benchmark:export
 
 # Electron 四份百万行产物同时预览，采样主进程常驻内存并核对末页
 npm run benchmark:preview-memory
+
+# 同样的四份产物，每行加入唯一序号，排除重复页对压缩耗时的影响
+npm run benchmark:preview-memory -- --distinct
 ```
 
 推送到 `main` 或提交以 `main` 为目标的 PR 后，[CI 工作流](./.github/workflows/ci.yml)会在 Windows 和 macOS 上运行 ESLint、类型检查、前后端单测、构建和冒烟测试。Windows CI 还会运行 Electron 实窗验证。

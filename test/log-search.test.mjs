@@ -288,3 +288,54 @@ test('首屏不释放预览线程，可取消剩余分块，重试生成完整�
     assert.deepEqual(await jobs.run(request, undefined, () => assert.fail('缓存命中不重复发送首屏')), complete);
   } finally { await jobs.close(); }
 });
+
+test('连续两批首屏只投递一次，复用预览线程回填索引，整理不打断剩余分页', { timeout: 20000 }, async t => {
+  const { db, home, id } = fixture(t);
+  const keys = Array.from({ length: 4 }, (_, i) =>
+    db.append(id, 'tool', 'tool_result', { output: '日志-' + i + '\n' + 'x'.repeat(2200000) + 'End' + i }));
+  const jobs = new DatabaseJobs(home);
+  const post = t.mock.method(Worker.prototype, 'postMessage');
+  const requests = () => post.mock.calls.filter(c => c.arguments[0]?.job);
+  const page = (owner, n, show) => jobs.run({ type: 'page', sessionId: id, kind: 'output', id: owner, query: 'page=' + n }, undefined, show);
+  try {
+    for (let round = 0; round < 2; round++) {
+      const seen = [];
+      const first = keys.map((owner, i) => page(owner, 0, value => {
+        assert.ok(value.text.startsWith('日志-' + i));
+        seen.push(i);
+      }));
+      const duplicate = page(keys[0], 0);
+      const compact = jobs.run({ type: 'compact' });
+      const results = await Promise.all(first);
+      assert.deepEqual(seen.sort(), [0, 1, 2, 3]);
+      assert.deepEqual(await duplicate, results[0]);
+      assert.equal((await compact).after.cacheBytes, 0);
+      assert.equal(db.get('SELECT count(*) n FROM artifact_blocks').n, 0);
+      assert.ok(requests().some(c => c.arguments[0].progressive && Atomics.load(c.arguments[0].flag, 1)));
+    }
+    const workers = new Set(requests().filter(c => c.arguments[0].job.type === 'page').map(c => c.this));
+    assert.equal(workers.size, 2);
+    while (await jobs.run({ type: 'index' })) { /* 等待回填 */ }
+    assert.ok(workers.has(requests().at(-1).this));
+    assert.equal(db.get('SELECT count(*) n FROM log_search WHERE signature IS NULL').n, 0);
+    const first = await page(keys[3], 0);
+    assert.ok((await page(keys[3], first.pages - 1)).text.endsWith('End3'));
+  } finally { await jobs.close(); }
+});
+
+test('首屏让出时取消不会重新入队或残留缓存', async t => {
+  const { db, home, id } = fixture(t);
+  const jobs = new DatabaseJobs(home);
+  const abort = new AbortController();
+  const owners = Array.from({ length: 3 }, (_, i) =>
+    db.append(id, 'tool', 'tool_result', { output: '第' + i + '份\n' + '大'.repeat(750000) }));
+  try {
+    const work = owners.map((owner, i) => jobs.run(
+      { type: 'page', sessionId: id, kind: 'output', id: owner, query: 'page=0' },
+      i === 0 ? abort.signal : undefined, () => { if (i === 0) abort.abort(); }));
+    await assert.rejects(work[0], { code: 40901 });
+    await Promise.all(work.slice(1));
+    assert.equal(db.get('SELECT count(*) n FROM artifact_blocks WHERE owner_id=?', owners[0]).n, 0);
+    assert.equal(db.get('SELECT count(*) n FROM artifact_cache').n, 2);
+  } finally { await jobs.close(); }
+});

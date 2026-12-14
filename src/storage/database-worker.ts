@@ -31,10 +31,17 @@ port.on('message', (request: { job: DatabaseJob; flag?: Int32Array; progressive?
   const check = () => {
     if (flag && Atomics.load(flag, 0)) throw new ApiError(40901, '请求已取消');
   };
+  const defer = Symbol();
   try {
-    const preview = request.progressive ? (value: ArtifactPreview) => port.postMessage({ preview: value }) : undefined;
+    const preview = request.progressive ? (value: ArtifactPreview) => {
+      const waiting = flag && Atomics.load(flag, 1);
+      port.postMessage({ preview: value });
+      // 此时仅解码了第一页，尚未写缓存。退出迭代器释放读游标，再排队完成分页。
+      if (waiting) throw defer;
+    } : undefined;
     port.postMessage({ result: execute(job, check, () => !!flag && Atomics.load(flag, 1) !== 0, preview) });
   } catch (cause) {
+    if (cause === defer) return port.postMessage({ deferred: true });
     const { code, message } = apiError(cause);
     port.postMessage({ error: { code, message } });
   }

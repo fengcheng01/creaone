@@ -10,17 +10,20 @@ const home = mkdtempSync(join(tmpdir(), 'creaone-structured-'));
 app.setPath('userData', home);
 app.setPath('sessionData', home);
 const table = process.argv.includes('--table');
+const middle = process.argv.includes('--middle');
+const deep = middle || process.argv.includes('--deep');
 const mib = n => +(n / 1048576).toFixed(1);
 
 function seed() {
   const db = new Store(home);
   try {
     const { id } = db.createSession({ workspaceId: 'personal' });
+    const depth = deep ? 24 : 0;
     const payload = table
       ? `json_object('kind','table','payload',json_object('title','构建结果','columns',json_array('name','score','detail','more'),
         'rows',json_group_array(json_object('name','row-' || n,'score',n,'detail',?,'more',?))))`
-      : `json_object('output',json_object('items',json_group_array(json_object('index',n,'message',
-        json_object('path',json_array('a','b',n),'text',?,'more',?))), 'done','END'))`;
+      : `json_object('output',${"json_object('child',".repeat(depth)}json_object('items',json_group_array(json_object('index',n,'message',
+        json_object('path',json_array('a','b',n),'text',?,'more',?))), 'done','END')${')'.repeat(depth)})`;
     const piece = '构建通过🌱\\\n'.repeat(table ? 700 : 70);
     db.run(`WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<?)
       INSERT INTO events SELECT 'artifact',?,1,'tool',?,${payload},? FROM seq`,
@@ -41,23 +44,36 @@ void app.whenReady().then(async () => {
   const start = performance.now();
   try {
     const frames = [];
-    const first = await page(0, '', value => frames.push({ value, ms: Math.round(performance.now() - start) }));
+    const target = middle ? 1300 : 0;
+    const first = await page(target, '', value => frames.push({ value, ms: Math.round(performance.now() - start) }));
     sample();
     const completeMs = Math.round(performance.now() - start);
     assert.equal(frames.length, 1);
     const firstMs = frames[0].ms;
     assert.deepEqual(frames[0].value, table ? { rows: first.rows } : { text: first.text });
     const last = await page(first.pages - 1);
+    const jump = performance.now();
+    if (deep) {
+      for (let i = 1; i <= 20; i++) {
+        const part = await page(Math.floor(first.pages * ((i * 7) % 23) / 23));
+        assert.equal(part.pages, first.pages);
+        assert.ok(part.text.includes('构建通过'));
+      }
+    }
+    const jumpsMs = deep ? +(performance.now() - jump).toFixed(2) : undefined;
     assert.ok(first.pages > 1);
     if (table) {
       assert.equal(first.rows[0].name, 'row-0');
       assert.equal(last.rows.at(-1).score, 999);
       assert.equal(first.chartRows.length, 12);
     } else {
-      assert.ok(first.text.includes('构建通过') && last.text.endsWith('"done": "END"\n}'));
+      assert.ok(first.text.includes('构建通过'));
+      if (middle) assert.equal((await page(target)).text, first.text);
+      if (deep) assert.ok(last.text.includes('"done": "END"') && last.text.endsWith('\n}'));
+      else assert.ok(last.text.endsWith('"done": "END"\n}'));
     }
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
-      table, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), firstMs, completeMs, pages: first.pages,
+      table, deep, middle, jumpsMs, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), firstMs, completeMs, pages: first.pages,
     }));
     if (table) {
       const filtered = await page(0, '&q=row-99&column=score&dir=desc');

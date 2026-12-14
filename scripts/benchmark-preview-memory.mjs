@@ -9,6 +9,7 @@ import { DatabaseJobs } from '../electron/dist/src/storage/database-jobs.js';
 const home = mkdtempSync(join(tmpdir(), 'creaone-preview-'));
 app.setPath('userData', home);
 app.setPath('sessionData', home);
+const distinct = process.argv.includes('--distinct');
 const mib = bytes => +(bytes / 1048576).toFixed(1);
 
 function seed() {
@@ -17,16 +18,22 @@ function seed() {
     const { id } = db.createSession({ workspaceId: 'personal' });
     const requests = [];
     // 在 SQLite 内生成测试文本，避免预热 JS 堆时持有完整产物。
+    // 带行号的场景保持每行字节数，确保不同页无法复用压缩结果。
+    const lines = distinct
+      ? `(WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<999999)
+          SELECT group_concat(? || printf('%06d',n) || char(10),'') FROM seq)`
+      : "replace(hex(zeroblob(500000)), '0', ?)";
+    const label = i => (distinct ? 'src' : 'src/view/') + '构建通过 ' + i + ' 🌱' + (distinct ? '' : '\n');
     for (let i = 0; i < 2; i++) {
       db.run(`INSERT INTO events SELECT ?,?,?, 'tool','tool_result',
-        json_object('output',json_object('stdout',replace(hex(zeroblob(500000)), '0', ?) || ?, 'exitCode',0)),?`,
-        'log' + i, id, i + 1, 'src/view/构建通过 ' + i + ' 🌱\n', 'END-' + i, new Date().toISOString());
+        json_object('output',json_object('stdout',${lines} || ?, 'exitCode',0)),?`,
+        'log' + i, id, i + 1, label(i), 'END-' + i, new Date().toISOString());
       requests.push({ kind: 'output', id: 'log' + i, query: '', end: 'END-' + i + '\n\nexitCode: 0' });
     }
     for (let i = 0; i < 2; i++) {
       db.run(`INSERT INTO file_snapshots SELECT ?,?,'t','file.ts',1,'','hash',NULL,NULL,1000001,0,
-        replace(hex(zeroblob(500000)), '0', ?) || ?,0,?`,
-        'snap' + i, id, '+src/view/构建通过 ' + i + ' 🌱\n', '+END-' + i, new Date().toISOString());
+        ${lines} || ?,0,?`,
+        'snap' + i, id, '+' + label(i), '+END-' + i, new Date().toISOString());
       requests.push({ kind: 'diff', id: 'snap' + i, query: '&source=file_snapshot&path=file.ts', end: '+END-' + i });
     }
     const bytes = db.get(`SELECT (SELECT sum(octet_length(payload_json)) FROM events) +
@@ -60,7 +67,7 @@ void app.whenReady().then(async () => {
       assert.ok(last.text.endsWith(item.end));
     }
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
-      dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), first,
+      distinct, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), first,
     }));
   } finally {
     clearInterval(timer);

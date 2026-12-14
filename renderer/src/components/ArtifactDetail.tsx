@@ -25,10 +25,10 @@ export function useArtifactPage<T extends { pages: number }>(
     }
     const controller = new AbortController();
     const { signal } = controller;
-    const showFirst = (preview: ArtifactPreview) => {
+    const showPage = (preview: ArtifactPreview) => {
       if (!signal.aborted) setResult({ key, id, preview });
     };
-    const load = () => apiClient.artifactDetail<T>(sessionId, kind, id, signal, query, page === 0 ? showFirst : undefined).then(
+    const load = () => apiClient.artifactDetail<T>(sessionId, kind, id, signal, query, kind !== "table" || page === 0 ? showPage : undefined).then(
       value => { if (!signal.aborted) setResult({ key, id, value }); },
       error => { if (!signal.aborted) setResult({ key, id, error: error instanceof Error ? error.message : "加载失败" }); }
     );

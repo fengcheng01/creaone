@@ -213,3 +213,29 @@ test('导出按指定顺序惰性读取缓存行，兼容旧表头，缓存失�
   store.run('DELETE FROM artifact_blocks');
   assert.throws(() => result.rows.next(), { code: 40901 });
 });
+
+test('深层 JSON 冷跳中间页提前返回指定内容，边界与完整排版一致，越界不发送预览', t => {
+  const { store, id, read } = fixture(t);
+  const items = Array.from({ length: 900 }, (_, i) => ({
+    i, body: '构建结果🌱\\\n'.repeat(200), meta: [null, { key: '值' + i }],
+  }));
+  const output = Array.from({ length: 24 }).reduce(value => ({ child: value }), { items, done: true });
+  const owner = store.append(id, 'tool', 'tool_result', { output });
+  const text = formatToolText(output);
+  const offsets = toolPageOffsets(text);
+  const n = Math.floor(offsets.length / 2);
+  const preview = [];
+  const get = page => artifactPage(store, id, 'output', owner, new URLSearchParams({ page: String(page) }),
+    undefined, value => {
+      assert.equal(store.get('SELECT count(*) n FROM artifact_cache').n, 0);
+      preview.push(value.text);
+    });
+  assert.equal(get(n).text, text.slice(offsets[n], offsets[n + 1]));
+  assert.deepEqual(preview, [text.slice(offsets[n], offsets[n + 1])]);
+  for (const page of [offsets.length - 1, 0, n - 1, n + 1, n]) {
+    assert.equal(read('output', owner, page).text, text.slice(offsets[page], offsets[page + 1]));
+  }
+  store.run('DELETE FROM artifact_blocks');
+  assert.throws(() => get(offsets.length), { code: 40001 });
+  assert.equal(preview.length, 1);
+});
