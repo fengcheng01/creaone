@@ -10,7 +10,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  # 重发同一标签时取消上一次运行：旧运行若卡住会独占并发组，导致新构建排队数小时。
+  cancel-in-progress: true
 
 jobs:
   build:
