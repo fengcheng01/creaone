@@ -868,8 +868,8 @@ class CreaOneApiClient {
   }
 
   /* -------------------- 接口 14：Magpie 本地模型路由 -------------------- */
-  public getMagpieStatus(): Promise<MagpieStatusData> {
-    return this.request<MagpieStatusData>("/magpie/status");
+  public getMagpieStatus(refresh = false): Promise<MagpieStatusData> {
+    return this.request<MagpieStatusData>(refresh ? "/magpie/status?refresh=1" : "/magpie/status");
   }
 
   public syncMagpieModels(input: SyncMagpieInput): Promise<ModelProvider> {

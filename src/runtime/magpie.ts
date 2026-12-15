@@ -1,11 +1,12 @@
 import { schemas } from '../shared/contract.ts';
-import type { HostBridge, Input } from '../shared/contract.ts';
+import type { HostBridge, Input, MagpieModelItem, MagpieStatusData } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { discoverModelList, publicProvider } from './models.ts';
 import type { Models } from './models.ts';
 
 const defaultUrl = 'http://127.0.0.1:3425';
+const defaultRefreshAfterMs = 30_000;
 
 function urls(value = process.env.CREAONE_MAGPIE_URL || defaultUrl) {
   const parsed = schemas.magpieSync.shape.baseUrl.safeParse(value);
@@ -14,15 +15,107 @@ function urls(value = process.env.CREAONE_MAGPIE_URL || defaultUrl) {
   return { dashboardUrl, baseUrl: dashboardUrl + '/v1' };
 }
 
-export async function magpieStatus(registry: Models, signal: AbortSignal) {
-  let addresses = urls(defaultUrl);
-  try {
-    addresses = urls();
-    const models = await discoverModelList(addresses.baseUrl, 'openai-compatible', undefined, signal, true);
-    registry.rememberContextWindows(addresses.baseUrl, 'openai-compatible', models);
-    return { ...addresses, online: true, error: null, models };
-  } catch (error) {
-    return { ...addresses, online: false, error: error instanceof ApiError ? error.message : 'Magpie 网关不可用', models: [] };
+interface CachedMagpieStatus extends Omit<MagpieStatusData, 'checkedAt' | 'stale' | 'refreshing'> {
+  checkedAtMs: number;
+}
+
+export interface MagpieStatusMonitorOptions {
+  /** 缓存在此间隔内直接复用，过期后先返回上次结果并在后台复检。 */
+  refreshAfterMs?: number;
+  now?: () => number;
+  /** 测试或宿主可替换模型读取，状态缓存与并发合并仍由监控器统一处理。 */
+  probe?: (baseUrl: string, signal: AbortSignal) => Promise<MagpieModelItem[]>;
+}
+
+/**
+ * 缓存本机 Magpie 探测结果并合并同一地址的并发请求。
+ * 过期缓存用于立即展示，手动探测通过 force 等待真实结果；后台复检仍只保留一路请求。
+ */
+export class MagpieStatusMonitor {
+  private readonly registry: Models;
+  private readonly refreshAfterMs: number;
+  private readonly now: () => number;
+  private readonly probeModels?: MagpieStatusMonitorOptions['probe'];
+  private readonly shutdown = new AbortController();
+  private readonly cache = new Map<string, CachedMagpieStatus>();
+  private readonly pending = new Map<string, Promise<MagpieStatusData>>();
+
+  constructor(registry: Models, options: MagpieStatusMonitorOptions = {}) {
+    this.registry = registry;
+    this.refreshAfterMs = options.refreshAfterMs ?? defaultRefreshAfterMs;
+    this.now = options.now ?? Date.now;
+    this.probeModels = options.probe;
+  }
+
+  private addressKey() {
+    try {
+      const addresses = urls();
+      return addresses.baseUrl + '\n' + addresses.dashboardUrl;
+    } catch {
+      return 'invalid:' + (process.env.CREAONE_MAGPIE_URL ?? '');
+    }
+  }
+
+  private present(cached: CachedMagpieStatus, stale: boolean, refreshing: boolean): MagpieStatusData {
+    return {
+      ...cached,
+      models: [...cached.models],
+      checkedAt: new Date(cached.checkedAtMs).toISOString(),
+      stale,
+      refreshing,
+    };
+  }
+
+  private async probe(): Promise<CachedMagpieStatus> {
+    let addresses = urls(defaultUrl);
+    try {
+      addresses = urls();
+      const models = this.probeModels
+        ? await this.probeModels(addresses.baseUrl, this.shutdown.signal)
+        : await discoverModelList(addresses.baseUrl, 'openai-compatible', undefined, this.shutdown.signal, true);
+      this.registry.rememberContextWindows(addresses.baseUrl, 'openai-compatible', models);
+      return { ...addresses, online: true, error: null, models, checkedAtMs: this.now() };
+    } catch (error) {
+      return {
+        ...addresses,
+        online: false,
+        error: error instanceof ApiError ? error.message : 'Magpie 网关不可用',
+        models: [],
+        checkedAtMs: this.now(),
+      };
+    }
+  }
+
+  private refresh(key: string): Promise<MagpieStatusData> {
+    const existing = this.pending.get(key);
+    if (existing) return existing;
+    let pending: Promise<MagpieStatusData>;
+    pending = this.probe()
+      .then(cached => {
+        this.cache.set(key, cached);
+        return this.present(cached, false, false);
+      });
+    this.pending.set(key, pending);
+    const clear = () => {
+      if (this.pending.get(key) === pending) this.pending.delete(key);
+    };
+    void pending.then(clear, clear);
+    return pending;
+  }
+
+  /** force=true 用于用户手动探测；普通读取优先复用缓存，过期时立即返回上次结果。 */
+  status(force = false): Promise<MagpieStatusData> {
+    const key = this.addressKey();
+    const cached = this.cache.get(key);
+    if (!cached || force) return this.refresh(key);
+    const stale = this.now() - cached.checkedAtMs >= this.refreshAfterMs;
+    if (stale && !this.pending.has(key)) void this.refresh(key);
+    return Promise.resolve(this.present(cached, stale, this.pending.has(key)));
+  }
+
+  async close() {
+    this.shutdown.abort();
+    await Promise.allSettled([...this.pending.values()]);
   }
 }
 

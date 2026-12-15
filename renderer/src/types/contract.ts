@@ -21,7 +21,8 @@ export type {
   ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
   GitCheckpoint, GitCheckpointFile, GuidanceResult, HandoffFallbackReason, HandoffMode, HarnessCapabilities, HarnessId, HarnessInfo,
-  HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, McpStatus,
+  HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, MagpieModelItem,
+  MagpieStatusData, McpStatus,
   MergeTaskInput, MergeTaskResult, ModelContextWindowItem, ObserveBrowserInput, OpenBrowserInput,
   OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole, OrchestrationPreset,
   OrchestrationProfile, OrchestrationProfilePatch, OrchestrationRoleConfig, OrchestrationRoleId,
@@ -202,25 +203,6 @@ export interface TestModelResult {
 /** 实时拉取可用模型列表响应 */
 export interface DiscoverModelsResult {
   models: DiscoveredModelItem[];
-}
-
-/** Magpie 路由模型条目（接口组 14） */
-export interface MagpieModelItem {
-  id: string;
-  displayName: string;
-  label: string;
-  ownedBy: string;
-  isRoutingGroup: boolean;
-  contextWindow?: number;
-}
-
-/** Magpie 本地网关探测响应（接口组 14） */
-export interface MagpieStatusData {
-  online: boolean;
-  baseUrl: string;
-  dashboardUrl: string;
-  error: string | null;
-  models: MagpieModelItem[];
 }
 
 export type ExtensionPlugin = Wire.Plugin;

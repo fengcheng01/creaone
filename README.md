@@ -32,7 +32,7 @@
   - 内置 `@modelcontextprotocol/sdk` 标准客户端，支持 `stdio`（凭据参数/输出自动脱敏）、`Streamable HTTP` 与 `SSE` 传输。
   - 支持扫描本机与项目 Skill、`.zip` 插件包热安装/重载/卸载（含 Zip Slip 路径校验与单插件故障隔离），以及团队配置包（JSON / 内网订阅 URL）按 ID 增量合并，绝不覆盖本地已保存的加密 API Key。
 - **多模型、Magpie 本地路由与钥匙串加密**
-  - 基于 Vercel AI SDK（`ai`）接入 OpenAI / Anthropic / 兼容中转接口，支持模型发现、连通性测试与本地 Magpie 路由同步；凭据通过 Electron `safeStorage` 钥匙串加密落盘。启动时在后台探测 Magpie 网关，未启动或响应较慢时不会阻塞模型、技能、工作空间等配置加载。
+  - 基于 Vercel AI SDK（`ai`）接入 OpenAI / Anthropic / 兼容中转接口，支持模型发现、连通性测试与本地 Magpie 路由同步；凭据通过 Electron `safeStorage` 钥匙串加密落盘。启动时在后台探测 Magpie 网关，未启动或响应较慢时不会阻塞模型、技能、工作空间等配置加载。探测结果缓存 30 秒并合并并发请求，过期时先显示上次结果再后台复检，手动「探测」会强制刷新。
 - **同进程只读 Subagent 与自动换窗摘要**
   - 支持主 Agent 通过 `spawn_subagent` 并行委派独立只读调研/复核任务，联动父会话中止；当上下文达到 `75%` 阈值且满足历史轮次条件时由辅助模型自动压缩换窗。
 - **多引擎控制面与跨引擎交接**

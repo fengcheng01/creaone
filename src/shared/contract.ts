@@ -259,6 +259,31 @@ export interface HarnessUpgradeInfo {
   note?: string;
 }
 
+/** Magpie 路由模型条目（接口组 14） */
+export interface MagpieModelItem {
+  id: string;
+  displayName: string;
+  label: string;
+  ownedBy: string;
+  isRoutingGroup: boolean;
+  contextWindow?: number;
+}
+
+/** Magpie 本地网关探测响应（接口组 14） */
+export interface MagpieStatusData {
+  online: boolean;
+  baseUrl: string;
+  dashboardUrl: string;
+  error: string | null;
+  models: MagpieModelItem[];
+  /** 最近一次已完成探测的时间；后台复检期间仍表示上次完成时间。 */
+  checkedAt: string;
+  /** 当前内容来自过期缓存，界面应标为“上次结果”。 */
+  stale: boolean;
+  /** 已有一个后台或手动复检请求正在执行。 */
+  refreshing: boolean;
+}
+
 export interface HarnessInstallResult {
   installed: boolean;
   command: string;

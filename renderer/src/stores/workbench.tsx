@@ -561,7 +561,7 @@ export interface WorkbenchContextValue {
   testModel: (id: string, modelId?: string) => Promise<{ ok: boolean; latencyMs: number; replyPreview: string } | null>;
   discoverModels: (input: DiscoverModelsInput) => Promise<DiscoverModelsResult | null>;
   magpieStatus: MagpieStatusData | null;
-  refreshMagpieStatus: (silent?: boolean) => Promise<MagpieStatusData | null>;
+  refreshMagpieStatus: (silent?: boolean, force?: boolean) => Promise<MagpieStatusData | null>;
   syncMagpieModels: (input: SyncMagpieInput) => Promise<boolean>;
   mcpServers: McpServer[];
   upsertMcpServer: (input: UpsertMcpServerInput) => Promise<boolean>;
@@ -4605,12 +4605,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 探测本机 Magpie 网关状态与可用路由清单 */
   const refreshMagpieStatus = useCallback(
-    async (silent = false): Promise<MagpieStatusData | null> => {
+    async (silent = false, force = false): Promise<MagpieStatusData | null> => {
       try {
-        const status = await apiClient.getMagpieStatus();
+        const status = await apiClient.getMagpieStatus(force);
         setMagpieStatus(status);
         void refreshModelContextWindows();
-        if (!silent) {
+        if (!silent && !status.refreshing) {
           if (status.online) {
             pushToast(`Magpie 在线：发现 ${status.models.length} 个模型/路由组`);
           } else {

@@ -299,6 +299,25 @@ export const ModelsSecurityTab: React.FC = () => {
     };
   }, [refreshMagpieStatus, refreshModelContextWindows, settingsTab]);
 
+  // 过期缓存会先返回上次结果并触发后台复检；设置页保持打开时等待结果自动回填。
+  useEffect(() => {
+    if (settingsTab !== "models" || !magpieStatus?.refreshing) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    const poll = () => {
+      timer = window.setTimeout(async () => {
+        if (cancelled) return;
+        const next = await refreshMagpieStatus(true);
+        if (!cancelled && next?.refreshing) poll();
+      }, 800);
+    };
+    poll();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [magpieStatus?.refreshing, refreshMagpieStatus, settingsTab]);
+
   /** 解析指定供应商下某模型的当前上下文窗口与来源 */
   const resolveProviderModelContext = (providerId: string, modelId: string) => {
     const key = buildModelKey(providerId, modelId);
@@ -384,6 +403,13 @@ export const ModelsSecurityTab: React.FC = () => {
     () => (magpieStatus?.models ?? []).filter((m) => m.isRoutingGroup).length,
     [magpieStatus]
   );
+  const magpieRefreshing = probingMagpie || Boolean(magpieStatus?.refreshing);
+  const magpieCheckedAtLabel = useMemo(() => {
+    const checkedAt = Date.parse(magpieStatus?.checkedAt ?? "");
+    return Number.isFinite(checkedAt)
+      ? new Date(checkedAt).toLocaleTimeString("zh-CN", { hour12: false })
+      : "";
+  }, [magpieStatus?.checkedAt]);
 
   const filteredMagpieModels = useMemo(() => {
     const list = magpieStatus?.models ?? [];
@@ -401,7 +427,7 @@ export const ModelsSecurityTab: React.FC = () => {
   const handleProbeMagpie = async () => {
     setProbingMagpie(true);
     try {
-      await refreshMagpieStatus(false);
+      await refreshMagpieStatus(false, true);
     } finally {
       setProbingMagpie(false);
     }
@@ -1258,14 +1284,18 @@ export const ModelsSecurityTab: React.FC = () => {
             <strong>Magpie 本地路由</strong>
             <span
               className={`risk-pill ${
-                probingMagpie ? "" : magpieStatus?.online ? "ok" : "no"
+                magpieRefreshing ? "" : magpieStatus?.online ? "ok" : "no"
               }`}
             >
               {probingMagpie
                 ? "探测中…"
-                : magpieStatus?.online
-                  ? `● 在线 · ${magpieRoutingGroupsCount} 路由组 / ${magpieStatus.models.length} 模型`
-                  : "○ 未在线"}
+                : magpieStatus?.refreshing
+                  ? magpieStatus.online
+                    ? "◐ 上次在线 · 正在复检"
+                    : "◐ 上次未在线 · 正在复检"
+                  : magpieStatus?.online
+                    ? `● 在线 · ${magpieRoutingGroupsCount} 路由组 / ${magpieStatus.models.length} 模型`
+                    : "○ 未在线"}
             </span>
             {currentMagpieProvider && (
               <span className="source-tag builtin">
@@ -1278,10 +1308,10 @@ export const ModelsSecurityTab: React.FC = () => {
               type="button"
               className="btn btn-subtle"
               style={{ padding: "4px 9px", fontSize: 11.5 }}
-              disabled={probingMagpie}
+              disabled={magpieRefreshing}
               onClick={() => void handleProbeMagpie()}
             >
-              {probingMagpie ? "探测中…" : "↻ 探测"}
+              {magpieRefreshing ? "复检中…" : "↻ 探测"}
             </button>
             <button
               type="button"
@@ -1301,6 +1331,11 @@ export const ModelsSecurityTab: React.FC = () => {
           <span>
             本地控制台：<code>{magpieStatus?.dashboardUrl || "http://127.0.0.1:3425"}</code>
           </span>
+          {magpieCheckedAtLabel && (
+            <span>
+              上次探测：<code>{magpieCheckedAtLabel}</code>
+            </span>
+          )}
           <button
             type="button"
             className="btn btn-subtle"
@@ -1311,7 +1346,13 @@ export const ModelsSecurityTab: React.FC = () => {
           </button>
         </div>
 
-        {!probingMagpie && magpieStatus && !magpieStatus.online && (
+        {magpieStatus?.stale && magpieStatus.refreshing && (
+          <div className="magpie-offline-note">
+            当前显示上次探测{magpieCheckedAtLabel ? `（${magpieCheckedAtLabel}）` : ""}的结果，正在后台复检，完成后会自动更新。
+          </div>
+        )}
+
+        {!magpieRefreshing && magpieStatus && !magpieStatus.online && (
           <div className="magpie-offline-note">
             未检测到本机 Magpie 网关运行：{magpieStatus.error || "连接被拒绝"}。请在本地启动 Magpie 后点击「↻ 探测」，或打开控制台地址配置上游渠道。
           </div>

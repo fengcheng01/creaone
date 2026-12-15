@@ -60,7 +60,7 @@ import { installHarness } from './harnesses/install.ts';
 import { SessionRouter } from './harnesses/session-router.ts';
 import type { HarnessAdapter } from './harnesses/types.ts';
 import { IslandBridge } from './island-bridge.ts';
-import { magpieStatus, syncToStore } from './magpie.ts';
+import { MagpieStatusMonitor, syncToStore } from './magpie.ts';
 import { Models, publicProvider } from './models.ts';
 import { OrchestratorEngine, summarizeToolAction } from './orchestrator.ts';
 import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
@@ -322,6 +322,7 @@ export async function startRuntime({
     },
   );
   const shutdown = new AbortController();
+  const magpie = new MagpieStatusMonitor(models);
   let indexTimer: NodeJS.Timeout | undefined;
   let storageTimer: NodeJS.Timeout | undefined;
   let retentionTimer: NodeJS.Timeout | undefined;
@@ -1328,7 +1329,9 @@ export async function startRuntime({
     }
 
     if (resource === 'magpie' && count === 2) {
-      if (id === 'status' && method === 'GET') return send(res, await magpieStatus(models, shutdown.signal));
+      if (id === 'status' && method === 'GET') {
+        return send(res, await magpie.status(url.searchParams.get('refresh') === '1'));
+      }
       if (id === 'sync' && method === 'POST') return send(res, syncToStore(store, host, await readBody(req, schemas.magpieSync)));
     }
 
@@ -1440,7 +1443,7 @@ export async function startRuntime({
   } catch (error) {
     island.close();
     await pipeline.close();
-    await Promise.allSettled([orchestratorMcp.close(), agent.close(), mcp.close(), browser.close()]);
+    await Promise.allSettled([magpie.close(), orchestratorMcp.close(), agent.close(), mcp.close(), browser.close()]);
     store.close();
     throw error;
   }
@@ -1569,7 +1572,14 @@ export async function startRuntime({
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
         server.closeAllConnections();
         try {
-          await Promise.allSettled([pipeline.close().then(() => agent.close()), orchestratorMcp.close(), mcp.close(), browser.close(), ...requests]);
+          await Promise.allSettled([
+            magpie.close(),
+            pipeline.close().then(() => agent.close()),
+            orchestratorMcp.close(),
+            mcp.close(),
+            browser.close(),
+            ...requests,
+          ]);
           await closed;
         } finally {
           await jobs.close();
