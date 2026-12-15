@@ -26,9 +26,10 @@ import type { UpdateInstaller } from './update-installer.ts';
 import { createTrayLowMemoryController } from './tray-low-memory.ts';
 import type { TrayLowMemoryController } from './tray-low-memory.ts';
 import { ApprovalReminderState } from './approval-reminders.ts';
-import { TaskReminderState } from './task-reminders.ts';
+import { normalizeTaskNotificationSettings, TaskReminderState } from './task-reminders.ts';
 import { normalizeTaskNavigationTarget, TaskNavigationState } from './task-navigation.ts';
 import type { TaskResultSignal } from '../src/runtime/activity-results.ts';
+import type { TaskNotificationSettings } from '../src/shared/contract.ts';
 
 let window: BrowserWindow | undefined;
 let windowCreating: Promise<BrowserWindow> | undefined;
@@ -43,7 +44,7 @@ let lastWindowMaximized = false;
 let approvalNotificationsEnabled = false;
 let approvalReminders: ApprovalReminderState | undefined;
 let approvalNotifyTimer: NodeJS.Timeout | undefined;
-let taskNotificationsEnabled = false;
+let taskNotificationSettings: TaskNotificationSettings = { completed: false, failed: false };
 let taskReminders: TaskReminderState | undefined;
 let taskNotifyTimer: NodeJS.Timeout | undefined;
 let pendingApprovalSessions = new Map<string, string>();
@@ -417,15 +418,16 @@ function markTaskWorkbenchActive() {
 function syncTaskReminders(result?: TaskResultSignal) {
   if (!taskReminders) return;
   const background = taskWorkbenchBackground();
-  if (result) taskReminders.record(result, background, taskNotificationsEnabled);
-  if (!taskReminders.shouldNotify(background, taskNotificationsEnabled) || taskNotifyTimer) return;
+  if (result) taskReminders.record(result, background, taskNotificationSettings);
+  if (!taskReminders.shouldNotify(background, taskNotificationSettings) || taskNotifyTimer) return;
   taskNotifyTimer = setTimeout(() => {
     taskNotifyTimer = undefined;
     const stillBackground = taskWorkbenchBackground();
-    if (!taskReminders?.shouldNotify(stillBackground, taskNotificationsEnabled)) {
-      if (!stillBackground || !taskNotificationsEnabled) taskReminders?.markActive();
+    if (!stillBackground) {
+      taskReminders?.markActive();
       return;
     }
+    if (!taskReminders?.shouldNotify(stillBackground, taskNotificationSettings)) return;
     const body = taskReminders.notificationBody();
     const target = taskReminders.notificationTarget();
     taskReminders.acknowledge();
@@ -481,11 +483,19 @@ function setupIpc() {
     return showSystemNotification('有任务等待确认，请打开任务中心查看。',
       target ? () => openTaskFromNotification(target) : undefined);
   });
-  ipcMain.handle('creaone:task-notifications', (event, enabled: unknown) => {
+  ipcMain.handle('creaone:task-notifications', (event, rawSettings: unknown) => {
     trusted(event);
-    taskNotificationsEnabled = enabled === true;
-    if (!taskNotificationsEnabled) markTaskWorkbenchActive();
+    const settings = normalizeTaskNotificationSettings(rawSettings);
+    if (!settings) return false;
+    taskNotificationSettings = settings;
+    taskReminders?.retainEnabled(settings);
+    clearTaskNotifyTimer();
+    syncTaskReminders();
     return true;
+  });
+  ipcMain.handle('creaone:notify-test', event => {
+    trusted(event);
+    return showSystemNotification('这是一条测试通知，CreaOne 桌面提醒工作正常。');
   });
   ipcMain.handle('creaone:notify-storage', event => {
     trusted(event);

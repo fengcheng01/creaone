@@ -43,6 +43,30 @@
   margin-left: auto;
 }
 .task-notification-options label { white-space: nowrap; }
+.task-notification-actions {
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.task-notification-actions button {
+  padding: 4px 8px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 7px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.task-notification-actions button:hover:enabled {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.task-notification-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+.task-notification-warning { color: var(--amber); }
 .task-dialog h2 { font-size: 17px; font-weight: 600; }
 .task-view-tabs { display: flex; gap: 4px; padding: 0 18px 10px; }
 .task-view-tabs button, .task-history-controls button {

@@ -4,7 +4,7 @@ import {
 } from "lucide-react";
 import type {
   Input, MessageQueue, MessageQueueItem, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord,
-  TaskNavigationTarget
+  TaskNavigationTarget, TaskNotificationSettings
 } from "../../../src/shared/contract.ts";
 import {
   summarizeTaskHistory,
@@ -31,6 +31,10 @@ import {
   taskActivityPollInterval,
   taskBudgets
 } from "../utils/taskActivity";
+import {
+  readTaskNotificationSettings,
+  writeTaskNotificationSettings
+} from "../utils/taskNotifications";
 import "../styles/tasks.css";
 
 type Status = SessionActivity["status"];
@@ -40,7 +44,6 @@ const labels = {
 };
 const order = Object.keys(labels) as Status[];
 const notificationKey = "creaone.notifyApprovals";
-const taskNotificationKey = "creaone.notifyTaskResults";
 type TaskCenterView = "current" | "history";
 type TaskFocusTarget = {
   sessionId: string;
@@ -170,7 +173,10 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [queueBusy, setQueueBusy] = useState<{ sessionId: string; action: string } | null>(null);
   const [queueEditing, setQueueEditing] = useState<{ sessionId: string; itemId: string; content: string } | null>(null);
   const [notify, setNotify] = useState(() => localStorage.getItem(notificationKey) === "1");
-  const [taskNotify, setTaskNotify] = useState(() => localStorage.getItem(taskNotificationKey) === "1");
+  const [taskNotify, setTaskNotify] = useState<TaskNotificationSettings>(() => readTaskNotificationSettings());
+  const [notificationSupported, setNotificationSupported] = useState<boolean | null>(() =>
+    window.creaoneHost?.notificationStatus ? null : window.creaoneHost?.notifyTest ? true : null);
+  const [testingNotification, setTestingNotification] = useState(false);
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
   const [target, setTarget] = useState<TaskFocusTarget | null>(null);
   const [navigationTarget, setNavigationTarget] = useState<TaskNavigationTarget | null>(null);
@@ -194,6 +200,17 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     void window.creaoneHost?.setTaskNotifications?.(taskNotify).catch(() => false);
   }, [taskNotify]);
+
+  useEffect(() => {
+    if (!window.creaoneHost?.notificationStatus) return;
+    let disposed = false;
+    void window.creaoneHost.notificationStatus().then(value => {
+      if (!disposed) setNotificationSupported(value.supported);
+    }).catch(() => {
+      if (!disposed) setNotificationSupported(false);
+    });
+    return () => { disposed = true; };
+  }, []);
 
   useEffect(() => {
     if (!online) {
@@ -539,6 +556,33 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     if (next) setQueueEditing(null);
   };
 
+  const updateTaskNotify = (patch: Partial<TaskNotificationSettings>) => {
+    setTaskNotify(current => {
+      const next = { ...current, ...patch };
+      writeTaskNotificationSettings(next);
+      return next;
+    });
+  };
+
+  const sendTestNotification = async () => {
+    if (testingNotification) return;
+    setTestingNotification(true);
+    try {
+      const sent = await window.creaoneHost?.notifyTest?.().catch(() => false);
+      if (sent) pushToast("已发送测试通知，请检查系统通知中心");
+      else pushToast("未能发送桌面通知，请检查系统通知设置", "error");
+    } finally {
+      setTestingNotification(false);
+    }
+  };
+
+  const notificationDenied = notificationSupported === true && typeof Notification !== "undefined" &&
+    Notification.permission === "denied";
+  const notificationHint = notificationSupported === null ? "正在检查系统通知…"
+    : notificationSupported === false ? "当前系统不支持系统通知"
+      : notificationDenied ? "系统通知权限已被拒绝"
+        : "系统通知可用";
+
   return (
     <ActivityContext.Provider value={{ bySession, stale: stale || !online, open: () => {
       setView("current");
@@ -814,12 +858,27 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                 }} />后台待确认时发送桌面通知
               </label>}
               {window.creaoneHost?.setTaskNotifications && <label>
-                <input type="checkbox" checked={taskNotify} onChange={(event) => {
-                  setTaskNotify(event.target.checked);
-                  localStorage.setItem(taskNotificationKey, event.target.checked ? "1" : "0");
-                }} />后台任务完成或失败时发送桌面通知
+                <input type="checkbox" checked={taskNotify.failed}
+                  onChange={(event) => updateTaskNotify({ failed: event.target.checked })} />
+                后台任务失败时发送桌面通知
+              </label>}
+              {window.creaoneHost?.setTaskNotifications && <label>
+                <input type="checkbox" checked={taskNotify.completed}
+                  onChange={(event) => updateTaskNotify({ completed: event.target.checked })} />
+                后台任务完成时发送桌面通知
               </label>}
             </div>
+            {(window.creaoneHost?.notifyTest || notificationSupported === false) && (
+              <div className="task-notification-actions">
+                <span role="status" className={notificationSupported === false || notificationDenied
+                  ? "task-notification-warning" : ""}>{notificationHint}</span>
+                {window.creaoneHost?.notifyTest && <button type="button"
+                  disabled={notificationSupported === false || testingNotification}
+                  onClick={() => void sendTestNotification()}>
+                  {testingNotification ? "发送中…" : "发送测试通知"}
+                </button>}
+              </div>
+            )}
           </footer>
         </div>}
       </dialog>

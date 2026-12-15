@@ -1,9 +1,21 @@
-import type { TaskNavigationTarget } from '../src/shared/contract.ts';
+import type { TaskNavigationTarget, TaskNotificationSettings } from '../src/shared/contract.ts';
 
 export type TaskReminderOutcome = 'completed' | 'failed';
 export interface TaskReminderRecord extends TaskNavigationTarget {
   key: string;
   outcome: TaskReminderOutcome;
+}
+
+/** 校验界面传入的成功与失败通知偏好，缺失字段或非布尔值都视为无效。 */
+export function normalizeTaskNotificationSettings(value: unknown): TaskNotificationSettings | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.completed !== 'boolean' || typeof record.failed !== 'boolean') return undefined;
+  return { completed: record.completed, failed: record.failed };
+}
+
+function outcomeEnabled(outcome: TaskReminderOutcome, settings: TaskNotificationSettings) {
+  return outcome === 'failed' ? settings.failed : settings.completed;
 }
 
 /** 后台结果只保留尚未展示的结束事件，避免重复事件、重复投递和回到工作台后的误提醒。 */
@@ -18,10 +30,10 @@ export class TaskReminderState {
     if (oldest !== undefined) this.seen.delete(oldest);
   }
 
-  record(record: TaskReminderRecord, background: boolean, enabled: boolean) {
+  record(record: TaskReminderRecord, background: boolean, settings: TaskNotificationSettings) {
     if (this.seen.has(record.key) || this.unseen.has(record.key)) return;
     this.remember(record.key);
-    if (!background || !enabled) return;
+    if (!background || !outcomeEnabled(record.outcome, settings)) return;
     this.unseen.set(record.key, {
       key: record.key,
       outcome: record.outcome,
@@ -36,8 +48,19 @@ export class TaskReminderState {
     this.unseen.clear();
   }
 
-  shouldNotify(background: boolean, enabled: boolean) {
-    return background && enabled && this.unseen.size > 0;
+  /** 关闭某一类提醒后，丢弃尚未发送的同类结果，不影响仍启用的另一类。 */
+  retainEnabled(settings: TaskNotificationSettings) {
+    for (const [key, entry] of this.unseen) {
+      if (!outcomeEnabled(entry.outcome, settings)) this.unseen.delete(key);
+    }
+  }
+
+  shouldNotify(background: boolean, settings: TaskNotificationSettings) {
+    if (!background || this.unseen.size === 0) return false;
+    for (const entry of this.unseen.values()) {
+      if (outcomeEnabled(entry.outcome, settings)) return true;
+    }
+    return false;
   }
 
   notificationBody() {

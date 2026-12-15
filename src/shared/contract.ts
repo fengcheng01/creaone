@@ -1450,6 +1450,12 @@ export interface TaskNavigationTarget {
   approvalId?: string;
 }
 
+/** 后台任务通知偏好，分别控制成功完成和失败结果。 */
+export interface TaskNotificationSettings {
+  completed: boolean;
+  failed: boolean;
+}
+
 export interface PendingApprovalRecord extends Turn {
   budget?: true;
   approvalId: string; callId: string; toolName: string; riskLevel: 'L2' | 'L3';
@@ -2016,8 +2022,10 @@ export interface CreaOneHostBridge {
   /** 同步界面里的审批通知偏好，供窗口隐藏期间主进程独立提醒。 */
   setApprovalNotifications?(enabled: boolean): Promise<boolean>;
   notifyApproval?(target?: TaskNavigationTarget): Promise<boolean>;
-  /** 同步后台任务完成或失败通知偏好，供窗口隐藏、最小化或失焦时由主进程独立提醒。 */
-  setTaskNotifications?(enabled: boolean): Promise<boolean>;
+  /** 同步后台任务成功与失败通知偏好，供窗口隐藏、最小化或失焦时由主进程独立提醒。 */
+  setTaskNotifications?(settings: TaskNotificationSettings): Promise<boolean>;
+  /** 发送一条测试桌面通知，用于核对系统通知权限和显示设置。 */
+  notifyTest?(): Promise<boolean>;
   notifyStorage?(): Promise<boolean>;
   notificationStatus?(): Promise<NotificationStatus>;
   copyText?(text: string): Promise<boolean>;
