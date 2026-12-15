@@ -1,6 +1,10 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, History, ListTodo, Pause, Play, X } from "lucide-react";
-import type { SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord } from "../../../src/shared/contract.ts";
+import {
+  ArrowDown, ArrowUp, ArrowUpRight, ChevronDown, ChevronUp, History, ListOrdered, ListTodo, Pause, Pencil, Play, X
+} from "lucide-react";
+import type {
+  Input, MessageQueue, MessageQueueItem, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord
+} from "../../../src/shared/contract.ts";
 import {
   summarizeTaskHistory,
   taskHistoryRanges,
@@ -10,10 +14,17 @@ import {
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import { formatStepTime } from "../utils/chatUi";
+import {
+  queueItemEditText,
+  queueItemKindLabel,
+  queueItemMeta,
+  queueItemTitle
+} from "../utils/messageQueue";
 import { resolveWorkflowCurrentPhaseLabel } from "../utils/orchestration";
 import {
   issueLabels,
   queueActionMeta,
+  queueActivityPatch,
   queueActivitySummary,
   summarizeActivity,
   taskActivityPollInterval,
@@ -142,11 +153,19 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [history, setHistory] = useState<TaskHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyStale, setHistoryStale] = useState(false);
-  const [queueBusy, setQueueBusy] = useState<string | null>(null);
+  const [expandedQueue, setExpandedQueue] = useState<string | null>(null);
+  const [queueDetail, setQueueDetail] = useState<MessageQueue | null>(null);
+  const [queueDetailLoading, setQueueDetailLoading] = useState(false);
+  const [queueDetailError, setQueueDetailError] = useState<string | null>(null);
+  const [queueBusy, setQueueBusy] = useState<{ sessionId: string; action: string } | null>(null);
+  const [queueEditing, setQueueEditing] = useState<{ sessionId: string; itemId: string; content: string } | null>(null);
   const [notify, setNotify] = useState(() => localStorage.getItem(notificationKey) === "1");
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
   const [target, setTarget] = useState<SessionActivity | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
+  const expandedQueueRef = useRef<string | null>(null);
+  const queueRequest = useRef(0);
+  const queueBusyRef = useRef(false);
   const lastPending = useRef(new Set<string>());
   const online = runtimeStatus === "online";
 
@@ -245,6 +264,83 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   }, [visible, view, online, pageVisible, runtimeBaseUrl, range]);
 
   const bySession = useMemo(() => new Map(rows.map((r) => [r.sessionId, r])), [rows]);
+  const expandedRevision = expandedQueue ? bySession.get(expandedQueue)?.queueRevision : undefined;
+  const applyQueueResult = (sessionId: string, queue: MessageQueue) => {
+    setRows(previous => previous.map(item => item.sessionId !== sessionId
+      ? item
+      : { ...item, ...queueActivityPatch(queue) }));
+    setQueueDetail(current => current?.sessionId === sessionId ? queue : current);
+    setQueueEditing(current => current?.sessionId === sessionId &&
+      !queue.items.some(item => item.id === current.itemId) ? null : current);
+    if (!queue.items.length) {
+      if (expandedQueueRef.current === sessionId) {
+        expandedQueueRef.current = null;
+        setExpandedQueue(null);
+        setQueueDetail(null);
+        setQueueDetailError(null);
+      }
+    }
+  };
+  const loadQueueDetail = async (sessionId: string) => {
+    const request = ++queueRequest.current;
+    setQueueDetailLoading(true);
+    setQueueDetailError(null);
+    try {
+      const next = await apiClient.getQueue(sessionId);
+      if (queueRequest.current !== request || expandedQueueRef.current !== sessionId) return;
+      setQueueDetail(next);
+      setQueueEditing(current => current?.sessionId === sessionId &&
+        !next.items.some(item => item.id === current.itemId) ? null : current);
+      setRows(previous => previous.map(item => item.sessionId !== sessionId
+        ? item
+        : { ...item, ...queueActivityPatch(next) }));
+      if (!next.items.length) {
+        expandedQueueRef.current = null;
+        setExpandedQueue(null);
+        setQueueDetail(null);
+        setQueueEditing(null);
+      }
+    } catch (error) {
+      if (queueRequest.current === request && expandedQueueRef.current === sessionId) {
+        setQueueDetailError(error instanceof Error ? error.message : "暂时无法读取队列");
+      }
+    } finally {
+      if (queueRequest.current === request) setQueueDetailLoading(false);
+    }
+  };
+  const closeQueueDetails = () => {
+    queueRequest.current++;
+    expandedQueueRef.current = null;
+    setExpandedQueue(null);
+    setQueueDetail(null);
+    setQueueDetailError(null);
+    setQueueDetailLoading(false);
+    setQueueEditing(null);
+  };
+  const toggleQueueDetails = (row: SessionActivity) => {
+    if (expandedQueueRef.current === row.sessionId) {
+      closeQueueDetails();
+      return;
+    }
+    queueRequest.current++;
+    expandedQueueRef.current = row.sessionId;
+    setExpandedQueue(row.sessionId);
+    setQueueDetail(null);
+    setQueueDetailError(null);
+    setQueueDetailLoading(false);
+    setQueueEditing(null);
+  };
+
+  useEffect(() => {
+    if (!visible || !expandedQueue) return;
+    if (expandedRevision === undefined) {
+      closeQueueDetails();
+      return;
+    }
+    if (queueDetail?.sessionId === expandedQueue && queueDetail.revision >= expandedRevision) return;
+    void loadQueueDetail(expandedQueue);
+  }, [visible, expandedQueue, expandedRevision, queueDetail?.sessionId, queueDetail?.revision]);
+
   const sorted = useMemo(() => {
     const index = new Map(sessions.map((s) => [s.id, s]));
     return rows.flatMap((r) => {
@@ -264,7 +360,10 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (visible) dialog.current?.showModal();
-    else dialog.current?.close();
+    else {
+      dialog.current?.close();
+      if (expandedQueueRef.current) closeQueueDetails();
+    }
   }, [visible]);
 
   useEffect(() => {
@@ -302,40 +401,83 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     if (row.workflowId) openOrchestratorStudio("runtime", null, row.workflowId);
   };
 
+  const refreshAfterQueueError = async (sessionId: string) => {
+    if (expandedQueueRef.current === sessionId) void loadQueueDetail(sessionId);
+    try {
+      setRows(await apiClient.listActivity(visible));
+      setStale(false);
+    } catch {
+      setStale(true);
+    }
+  };
+
+  const changeQueue = async (sessionId: string, change: Input<"queueEdit">, successMessage: string) => {
+    if (queueBusyRef.current) return null;
+    queueBusyRef.current = true;
+    setQueueBusy({ sessionId, action: change.op + ("direction" in change ? `:${change.direction}` : "") });
+    try {
+      const next = await apiClient.editQueue(sessionId, change);
+      applyQueueResult(sessionId, next);
+      pushToast(successMessage);
+      return next;
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "更新后台队列失败", "error");
+      await refreshAfterQueueError(sessionId);
+      return null;
+    } finally {
+      queueBusyRef.current = false;
+      setQueueBusy(null);
+    }
+  };
+
   const toggleQueue = async (row: SessionActivity) => {
     const action = queueActionMeta(row, Boolean(queueBusy));
-    if (!action || action.disabled || row.queueRevision === undefined) return;
-    setQueueBusy(row.sessionId);
+    if (!action || action.disabled || row.queueRevision === undefined || queueBusyRef.current) return;
+    queueBusyRef.current = true;
+    setQueueBusy({ sessionId: row.sessionId, action: "toggle" });
     try {
       const next = await apiClient.editQueue(row.sessionId, action.op === "pause"
         ? { op: "pause", revision: row.queueRevision }
         : { op: "resume", revision: row.queueRevision });
+      applyQueueResult(row.sessionId, next);
       const refreshed = await apiClient.listActivity(visible).catch(() => null);
       if (refreshed) {
         setRows(previous => JSON.stringify(previous) === JSON.stringify(refreshed) ? previous : refreshed);
         setStale(false);
-      } else {
-        setRows(previous => previous.map(item => item.sessionId !== row.sessionId ? item : {
-          ...item,
-          queueCount: next.items.length,
-          queueRevision: next.revision,
-          queuePaused: Boolean(next.paused),
-          queueWorkflowCount: next.items.filter(entry => entry.kind === "workflow").length,
-          ...(next.paused ? { queuePausedReason: next.paused } : { queuePausedReason: undefined })
-        }));
       }
       pushToast(action.op === "pause" ? "已暂停后台队列" : "已继续后台队列");
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "更新后台队列失败", "error");
-      try {
-        setRows(await apiClient.listActivity(visible));
-        setStale(false);
-      } catch {
-        setStale(true);
-      }
+      await refreshAfterQueueError(row.sessionId);
     } finally {
+      queueBusyRef.current = false;
       setQueueBusy(null);
     }
+  };
+
+  const beginQueueEdit = async (row: SessionActivity, queue: MessageQueue, item: MessageQueueItem) => {
+    if (queueBusyRef.current) return;
+    let current = queue;
+    if (!current.paused) {
+      const paused = await changeQueue(row.sessionId, { op: "pause", revision: current.revision }, "已暂停队列，可编辑待发项");
+      if (!paused) return;
+      current = paused;
+    }
+    if (!current.items.some(entry => entry.id === item.id)) {
+      pushToast("该队列项已开始或已变化，请重新查看队列", "info");
+      return;
+    }
+    setQueueEditing({ sessionId: row.sessionId, itemId: item.id, content: queueItemEditText(item) });
+  };
+
+  const saveQueueEdit = async (queue: MessageQueue) => {
+    if (!queueEditing || queueBusy) return;
+    const content = queueEditing.content.trim();
+    if (!content) return;
+    const next = await changeQueue(queueEditing.sessionId, {
+      op: "edit", id: queueEditing.itemId, content, revision: queue.revision
+    }, "已保存待发内容");
+    if (next) setQueueEditing(null);
   };
 
   return (
@@ -424,41 +566,149 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                 : shownCurrent.length === 0 ? <p>{filter === "all" ? "发送第一条消息后，可在这里跟踪进度。" : "没有符合条件的任务"}</p>
                 : shownCurrent.map((r) => {
                   const queue = queueActivitySummary(r);
-                  const action = queueActionMeta(r, Boolean(queueBusy));
+                  const expanded = expandedQueue === r.sessionId;
+                  const detail = expanded && queueDetail?.sessionId === r.sessionId ? queueDetail : null;
+                  const editingAny = Boolean(queueEditing);
+                  const action = queueActionMeta(r, Boolean(queueBusy) || editingAny);
                   return (
-                    <div key={r.sessionId} className="task-row-shell">
-                      <button className="task-row" onClick={() => void jump(r)}>
-                        <span className={`task-state ${r.status}`}>{labels[r.status]}</span>
-                        <span>
-                          <strong>{r.session.title}</strong>
-                          <small>{r.session.workspaceName} · {r.approvalIds.length ? `${r.approvalIds.length} 项操作待确认`
-                            : r.recoveryCount ? `${r.recoveryCount} 项写入待核对`
-                            : r.workflowId ? resolveWorkflowCurrentPhaseLabel(r.workflowStatus) + (r.round ? ` · 第 ${r.round} 轮` : "")
-                            : r.activeWorkers ? `${r.activeWorkers} 个协同任务` : "对话"}
-                            {queue ? ` · ${queue.label}${queue.composition ? `（${queue.composition}）` : ""}` : null}</small>
-                          {queue?.reason && <span className="task-queue-reason" title={queue.reason}>{queue.reason}</span>}
-                          {(r.issue || r.usage) && <span className="task-detail">
-                            {r.issue && <em>{issueLabels[r.issue]}</em>}
-                            {r.usage && <span>{formatStepTime(r.usage.elapsedMs)} · {r.usage.calls} 次调用 · {(r.usage.inputTokens + r.usage.outputTokens).toLocaleString()} Token{r.usage.partialCalls ? "（部分）" : ""}</span>}
-                          </span>}
-                          {taskBudgets(r).map(({ name, percent }) => (
-                            <span className="task-budget" key={name}>
-                              {name}<progress aria-label={name} value={Math.min(percent, 100)} max={100} />{percent}%
-                            </span>
-                          ))}
-                        </span>
-                        <time dateTime={r.updatedAt}>{new Date(r.updatedAt).toLocaleString("zh-CN", {
-                          month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"
-                        })}</time>
-                        <ArrowUpRight size={15} />
-                      </button>
-                      {action && <button type="button" className={`task-queue-action ${r.queuePaused ? "paused" : ""}`}
-                        disabled={action.disabled} title={action.title}
-                        aria-label={`${action.label}：${r.session.title}`}
-                        onClick={() => void toggleQueue(r)}>
-                        {action.op === "resume" ? <Play size={13} /> : <Pause size={13} />}
-                        <span>{queueBusy === r.sessionId ? "更新中…" : action.label}</span>
-                      </button>}
+                    <div key={r.sessionId} className="task-row-card">
+                      <div className="task-row-shell">
+                        <button className="task-row" onClick={() => void jump(r)}>
+                          <span className={`task-state ${r.status}`}>{labels[r.status]}</span>
+                          <span>
+                            <strong>{r.session.title}</strong>
+                            <small>{r.session.workspaceName} · {r.approvalIds.length ? `${r.approvalIds.length} 项操作待确认`
+                              : r.recoveryCount ? `${r.recoveryCount} 项写入待核对`
+                              : r.workflowId ? resolveWorkflowCurrentPhaseLabel(r.workflowStatus) + (r.round ? ` · 第 ${r.round} 轮` : "")
+                              : r.activeWorkers ? `${r.activeWorkers} 个协同任务` : "对话"}
+                              {queue ? ` · ${queue.label}${queue.composition ? `（${queue.composition}）` : ""}` : null}</small>
+                            {queue?.reason && <span className="task-queue-reason" title={queue.reason}>{queue.reason}</span>}
+                            {(r.issue || r.usage) && <span className="task-detail">
+                              {r.issue && <em>{issueLabels[r.issue]}</em>}
+                              {r.usage && <span>{formatStepTime(r.usage.elapsedMs)} · {r.usage.calls} 次调用 · {(r.usage.inputTokens + r.usage.outputTokens).toLocaleString()} Token{r.usage.partialCalls ? "（部分）" : ""}</span>}
+                            </span>}
+                            {taskBudgets(r).map(({ name, percent }) => (
+                              <span className="task-budget" key={name}>
+                                {name}<progress aria-label={name} value={Math.min(percent, 100)} max={100} />{percent}%
+                              </span>
+                            ))}
+                          </span>
+                          <time dateTime={r.updatedAt}>{new Date(r.updatedAt).toLocaleString("zh-CN", {
+                            month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"
+                          })}</time>
+                          <ArrowUpRight size={15} />
+                        </button>
+                        {queue && <button type="button" className="task-queue-toggle"
+                          aria-expanded={expanded}
+                          aria-controls={`task-queue-${r.sessionId}`}
+                          aria-label={`${expanded ? "收起" : "查看"}队列：${r.session.title}`}
+                          title={editingAny ? "请先保存或取消当前编辑" : expanded ? "收起待发队列" : "查看并管理待发队列"}
+                          disabled={editingAny}
+                          onClick={() => toggleQueueDetails(r)}>
+                          {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                          <span>队列</span>
+                        </button>}
+                        {action && <button type="button" className={`task-queue-action ${r.queuePaused ? "paused" : ""}`}
+                          disabled={action.disabled} title={editingAny ? "请先保存或取消当前编辑" : action.title}
+                          aria-label={`${action.label}：${r.session.title}`}
+                          onClick={() => void toggleQueue(r)}>
+                          {action.op === "resume" ? <Play size={13} /> : <Pause size={13} />}
+                          <span>{queueBusy?.sessionId === r.sessionId && queueBusy.action === "toggle" ? "更新中…" : action.label}</span>
+                        </button>}
+                      </div>
+                      {expanded && (
+                        <section className="task-queue-panel" id={`task-queue-${r.sessionId}`}
+                          aria-label={`${r.session.title} 的待发队列`}>
+                          <div className="task-queue-panel-head">
+                            <span><ListOrdered size={14} /><strong>待发队列</strong></span>
+                            <small>{queueDetailLoading ? "正在同步…"
+                              : detail?.paused ? (detail.paused === "已手动暂停" ? detail.paused : `已暂停：${detail.paused}`)
+                                : "按顺序自动执行"}</small>
+                          </div>
+                          {queueDetailError && (
+                            <div className="task-queue-error" role="status">
+                              <span>{queueDetailError}</span>
+                              <button type="button" onClick={() => void loadQueueDetail(r.sessionId)}>重试</button>
+                            </div>
+                          )}
+                          {queueDetailLoading && !detail ? <p className="task-queue-state">正在读取队列…</p>
+                            : !detail ? (queueDetailError ? null : <p className="task-queue-state">正在读取队列…</p>)
+                              : !detail.items.length ? <p className="task-queue-state">队列已清空</p>
+                                : (
+                                  <ol className="task-queue-list">
+                                    {detail.items.map((item, index) => {
+                                      const editing = queueEditing?.sessionId === r.sessionId && queueEditing.itemId === item.id;
+                                      const title = queueItemTitle(item);
+                                      const meta = queueItemMeta(item, detail.paused);
+                                      const itemLocked = Boolean(queueBusy) || Boolean(queueEditing);
+                                      return (
+                                        <li key={item.id} className="task-queue-item">
+                                          <span className="task-queue-index">{index + 1}</span>
+                                          {editing ? (
+                                            <div className="task-queue-editor">
+                                              <textarea autoFocus rows={3}
+                                                aria-label={`编辑第 ${index + 1} 项`}
+                                                maxLength={item.kind === "workflow" ? 24_000 : 1_000_000}
+                                                value={queueEditing.content}
+                                                disabled={Boolean(queueBusy)}
+                                                onChange={event => setQueueEditing({
+                                                  sessionId: r.sessionId, itemId: item.id, content: event.target.value
+                                                })}
+                                                onKeyDown={event => {
+                                                  if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+                                                    setQueueEditing(null);
+                                                  }
+                                                }} />
+                                              <div className="task-queue-editor-actions">
+                                                <small>{queueEditing.content.length.toLocaleString()} 字符</small>
+                                                <button type="button" disabled={Boolean(queueBusy)}
+                                                  onClick={() => setQueueEditing(null)}>取消</button>
+                                                <button type="button" className="task-queue-save"
+                                                  disabled={Boolean(queueBusy) || !queueEditing.content.trim()}
+                                                  onClick={() => void saveQueueEdit(detail)}>保存</button>
+                                              </div>
+                                            </div>
+                                          ) : (
+                                            <>
+                                              <div className="task-queue-item-main">
+                                                <div className="task-queue-item-title">
+                                                  <span className={`task-queue-kind ${item.kind}`}>{queueItemKindLabel(item)}</span>
+                                                  <strong title={title}>{title}</strong>
+                                                </div>
+                                                {meta && <small>{meta}</small>}
+                                              </div>
+                                              <div className="task-queue-item-actions">
+                                                <button type="button" title="上移" aria-label={`上移第 ${index + 1} 项`}
+                                                  disabled={itemLocked || index === 0}
+                                                  onClick={() => void changeQueue(r.sessionId, {
+                                                    op: "move", id: item.id, direction: "up", revision: detail.revision
+                                                  }, "已调整队列顺序")}><ArrowUp size={14} /></button>
+                                                <button type="button" title="下移" aria-label={`下移第 ${index + 1} 项`}
+                                                  disabled={itemLocked || index === detail.items.length - 1}
+                                                  onClick={() => void changeQueue(r.sessionId, {
+                                                    op: "move", id: item.id, direction: "down", revision: detail.revision
+                                                  }, "已调整队列顺序")}><ArrowDown size={14} /></button>
+                                                <button type="button"
+                                                  title={detail.paused ? "编辑待发内容" : "暂停队列并编辑待发内容"}
+                                                  aria-label={`编辑第 ${index + 1} 项`}
+                                                  disabled={itemLocked}
+                                                  onClick={() => void beginQueueEdit(r, detail, item)}><Pencil size={14} /></button>
+                                                <button type="button" title="撤回待发项"
+                                                  aria-label={`撤回第 ${index + 1} 项`}
+                                                  disabled={itemLocked}
+                                                  onClick={() => void changeQueue(r.sessionId, {
+                                                    op: "remove", id: item.id, revision: detail.revision
+                                                  }, "已撤回待发项")}><X size={15} /></button>
+                                              </div>
+                                            </>
+                                          )}
+                                        </li>
+                                      );
+                                    })}
+                                  </ol>
+                                )}
+                        </section>
+                      )}
                     </div>
                   );
                 })

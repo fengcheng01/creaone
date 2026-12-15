@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   queueItemEditText,
+  queueItemKindLabel,
   queueItemMeta,
   queueItemTitle,
   queueMessageInstruction,
@@ -23,12 +24,15 @@ test("队列同时识别普通消息与编排任务，并展示模式、附件�
     input: { content: "继续补充校验" },
   };
   assert.equal(queueItemTitle(workflow), "实现登录页");
+  assert.equal(queueItemKindLabel(workflow), "编排");
   assert.equal(queueItemEditText(workflow), "实现登录页");
   assert.match(queueItemMeta(workflow, null), /编排队列.*仅前端.*1 个附件.*等待空闲自动启动/u);
   assert.match(queueItemMeta(workflow, "编排执行失败"), /等待手动继续/u);
   assert.equal(queueItemTitle(message), "继续补充校验");
+  assert.equal(queueItemKindLabel(message), "消息");
   assert.equal(queueItemEditText(message), "继续补充校验");
   assert.equal(queueItemMeta(message, null), "");
+  assert.equal(queueItemKindLabel({ ...message, targetTurnId: "turn-1" }), "本轮补充");
 });
 
 test("本轮引导只匹配消息项，编排任务不会被误当成本轮补充", () => {

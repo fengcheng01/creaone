@@ -7,6 +7,7 @@ import {
   TASK_ACTIVITY_FALLBACK_POLL_MS,
   TASK_ACTIVITY_POLL_MS,
   queueActionMeta,
+  queueActivityPatch,
   queueActivitySummary,
   summarizeActivity,
   taskActivityPollInterval,
@@ -129,4 +130,27 @@ test("任务中心显示后台队列组成与暂停原因，并按审批状态�
     op: "pause", label: "暂停队列", disabled: false, title: "暂停该会话的后续待发项"
   });
   assert.equal(queueActionMeta({ ...base, queueCount: 0 }), null);
+});
+
+test("队列操作结果可直接同步任务中心的队列数量、修订号和暂停原因", () => {
+  const workflow = { id: "w1", kind: "workflow", workflow: { prompt: "实现登录页" } };
+  const message = { id: "m1", kind: "message", input: { content: "补充测试" } };
+  assert.deepEqual(queueActivityPatch({
+    sessionId: "s1", revision: 7, paused: "已手动暂停", items: [workflow, message]
+  }), {
+    queueCount: 2,
+    queueRevision: 7,
+    queuePaused: true,
+    queuePausedReason: "已手动暂停",
+    queueWorkflowCount: 1
+  });
+  assert.deepEqual(queueActivityPatch({
+    sessionId: "s1", revision: 8, paused: null, items: [message]
+  }), {
+    queueCount: 1,
+    queueRevision: 8,
+    queuePaused: false,
+    queuePausedReason: undefined,
+    queueWorkflowCount: 0
+  });
 });

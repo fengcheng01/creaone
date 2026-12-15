@@ -5,6 +5,11 @@ export function queueItemTitle(item: MessageQueueItem): string {
   return item.kind === "workflow" ? item.workflow.prompt : item.input.content || "附件";
 }
 
+export function queueItemKindLabel(item: MessageQueueItem): string {
+  if (item.kind === "workflow") return "编排";
+  return item.targetTurnId ? "本轮补充" : "消息";
+}
+
 export function queueItemEditText(item: MessageQueueItem): string {
   return item.kind === "workflow" ? item.workflow.prompt : item.input.content;
 }

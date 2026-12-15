@@ -76,6 +76,8 @@
   border-block: 1px solid var(--border-hairline);
 }
 .task-rows p { text-align: center; color: var(--text-secondary); padding: 48px 8px; }
+.task-row-card { border-radius: 10px; }
+.task-row-card + .task-row-card { margin-top: 2px; }
 .task-row-shell { display: flex; align-items: stretch; gap: 4px; border-radius: 9px; }
 .task-row-shell .task-row { flex: 1; min-width: 0; }
 .task-row { text-align: left; width: 100%; border-radius: 9px; padding: 12px; gap: 14px; color: var(--text-primary); }
@@ -97,6 +99,21 @@
 .task-queue-action.paused { color: var(--amber); }
 .task-queue-action:hover:enabled { background: var(--bg-hover); }
 .task-queue-action:disabled { opacity: 0.55; cursor: not-allowed; }
+.task-queue-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 62px;
+  padding: 0 9px;
+  border-radius: 9px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.task-queue-toggle:hover:enabled { background: var(--bg-hover); color: var(--text-primary); }
+.task-queue-toggle:disabled { opacity: 0.45; cursor: not-allowed; }
 .task-queue-reason {
   display: block;
   margin-top: 4px;
@@ -106,6 +123,133 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.task-queue-panel {
+  margin: 0 10px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background: var(--bg-muted);
+}
+.task-queue-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.task-queue-panel-head > span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.task-queue-panel-head strong { font-size: 12px; font-weight: 600; }
+.task-queue-panel-head small {
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.task-rows .task-queue-state {
+  margin: 8px 0 0;
+  padding: 12px 8px;
+  font-size: 11.5px;
+}
+.task-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.task-queue-item {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 8px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+.task-queue-index {
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.task-queue-item-main { min-width: 0; }
+.task-queue-item-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.task-queue-item-title strong {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-queue-kind {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 9.5px;
+  font-weight: 600;
+}
+.task-queue-kind.workflow { color: var(--green); background: color-mix(in srgb, var(--green) 13%, transparent); }
+.task-queue-item-main > small {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+.task-queue-item-actions { display: flex; align-items: center; gap: 2px; }
+.task-queue-item-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--text-secondary);
+}
+.task-queue-item-actions button:hover:enabled { background: var(--bg-hover); color: var(--text-primary); }
+.task-queue-item-actions button:disabled { opacity: 0.35; cursor: not-allowed; }
+.task-queue-editor { grid-column: 2 / -1; display: flex; flex-direction: column; gap: 6px; }
+.task-queue-editor textarea {
+  width: 100%;
+  min-height: 66px;
+  padding: 8px 9px;
+  resize: vertical;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.task-queue-editor textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.task-queue-editor-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.task-queue-editor-actions small { margin-right: auto; color: var(--text-secondary); font-size: 10.5px; }
+.task-queue-editor-actions button, .task-queue-error button {
+  padding: 5px 10px;
+  border-radius: 7px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.task-queue-editor-actions button:hover:enabled, .task-queue-error button:hover { background: var(--bg-hover); }
+.task-queue-editor-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+.task-queue-editor-actions .task-queue-save { background: var(--accent); color: white; }
+.task-queue-editor-actions .task-queue-save:hover:enabled {
+  background: color-mix(in srgb, var(--accent) 86%, black);
+}
+.task-queue-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+  color: var(--red);
+  font-size: 11px;
+}
+.task-queue-error span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .task-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -161,6 +305,12 @@
   .task-row-shell { gap: 2px; }
   .task-queue-action { min-width: 0; padding: 0 8px; }
   .task-queue-action span { display: none; }
+  .task-queue-toggle { min-width: 0; padding: 0 8px; }
+  .task-queue-toggle span { display: none; }
+  .task-queue-panel { margin: 0 4px 8px; padding: 9px; }
+  .task-queue-item { grid-template-columns: 20px minmax(0, 1fr); }
+  .task-queue-item-actions { grid-column: 2; justify-content: flex-start; }
+  .task-queue-editor { grid-column: 2; }
 }
 .task-row strong, .task-row small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .task-row strong { font-weight: 550; font-size: 14px; }

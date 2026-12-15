@@ -1,4 +1,4 @@
-import type { SessionActivity } from "../../../src/shared/contract.ts";
+import type { MessageQueue, SessionActivity } from "../../../src/shared/contract.ts";
 
 export const TASK_ACTIVITY_POLL_MS = 3000;
 export const TASK_ACTIVITY_FALLBACK_POLL_MS = 15000;
@@ -54,6 +54,17 @@ export function queueActivitySummary(row: SessionActivity) {
     label: `${row.queueCount} 条${row.queuePaused ? "已暂停" : "待发送"}`,
     composition,
     reason: row.queuePaused ? (row.queuePausedReason?.trim() || "") : ""
+  };
+}
+
+export function queueActivityPatch(queue: MessageQueue): Pick<SessionActivity,
+  "queueCount" | "queueRevision" | "queuePaused" | "queuePausedReason" | "queueWorkflowCount"> {
+  return {
+    queueCount: queue.items.length,
+    queueRevision: queue.revision,
+    queuePaused: Boolean(queue.paused),
+    queuePausedReason: queue.paused ?? undefined,
+    queueWorkflowCount: queue.items.filter(item => item.kind === "workflow").length
   };
 }
 
