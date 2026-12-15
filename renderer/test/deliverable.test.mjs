@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileCategory, uniqueMoves } from '../src/utils/fileCatalog.ts';
 import { deliverablePath } from '../../common/deliverable.ts';
+import { deliverableSelectionKey, nextDeliverableSelection } from '../src/utils/deliverableState.ts';
 
 test('将完整的文件名、路径和编码后的 Markdown 目标识别为产物', () => {
   for (const file of ['installer\\BS工具集_10.0.11-dev_x64-setup.exe', './报告.pdf', 'C:\\项目\\发布 1.zip', '/tmp/demo/example.bin', 'README.md']) {
@@ -31,4 +32,17 @@ test('批量选择跳过多候选、共享目标、已有历史和未匹配的�
     row('f', 'shared'), row('g', 'shared'),
   ]);
   assert.deepEqual([...choices], [['a', 'one']]);
+});
+
+test('再次点击同一条代码引用也会生成新的预览标识，重置版本页签并重新定位', () => {
+  const location = { startLine: 42, endLine: 67 };
+  const first = nextDeliverableSelection('session-1', 'src/OrderService.java', location, 1);
+  const second = nextDeliverableSelection('session-1', 'src/OrderService.java', location, 2);
+  assert.notEqual(deliverableSelectionKey(first), deliverableSelectionKey(second));
+  assert.deepEqual(second, {
+    sessionId: 'session-1',
+    path: 'src/OrderService.java',
+    location,
+    openId: 2,
+  });
 });

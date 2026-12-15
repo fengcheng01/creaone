@@ -310,6 +310,7 @@ export interface ProcessMemoryDiagnostic {
   sampledAt: string;
   platform: string;
   appVersion: string;
+  /** 各进程工作集直接相加，未扣除共享内存。 */
   total: ProcessMemorySummary;
   electron: ProcessMemorySummary;
   groups: Record<ProcessMemoryGroup, ProcessMemorySummary>;
@@ -1991,7 +1992,7 @@ export interface CreaOneHostBridge {
   notifyStorage?(): Promise<boolean>;
   notificationStatus?(): Promise<NotificationStatus>;
   copyText?(text: string): Promise<boolean>;
-  /** 按需采样主进程、界面、GPU 与外部 Agent 进程占用；不轮询也不终止进程。 */
+  /** 按需采样主进程、界面、GPU 与外部子进程占用；不轮询也不终止进程。 */
   diagnoseProcesses?(): Promise<ProcessMemoryDiagnostic>;
   getPlatformInfo(): Promise<{ platform: 'win32' | 'darwin' | 'linux'; version: string }>;
   openExternal(url: string): Promise<{ opened: boolean }>;

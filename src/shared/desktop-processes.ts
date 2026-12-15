@@ -29,7 +29,7 @@ function processName(value: string) {
   return leaf.replace(/[\x00-\x1f\x7f]/gu, '').trim().slice(0, 80) || '未知进程';
 }
 
-/** 只保留应用进程树中不属于 Electron 的子进程，Codex、Qoder 等外部 CLI 会单独列出。 */
+/** 只保留应用进程树中不属于 Electron 的子进程，Codex、Qoder 与工具子进程会单独列出。 */
 export function externalDescendants(processes: SystemProcess[], roots: number[], helperPrefix = 'CreaOne Helper'): SystemProcess[] {
   const rootSet = new Set(roots.filter(pid => Number.isInteger(pid) && pid > 0));
   const byParent = new Map<number, SystemProcess[]>();
@@ -101,7 +101,7 @@ const groupLabels: Record<ProcessMemoryGroup, string> = {
   gpu: 'GPU',
   utility: 'Utility',
   other: '其他 Electron 进程',
-  external: '外部 Agent',
+  external: '外部子进程',
 };
 
 function emptySummary(): ProcessMemorySummary {
@@ -153,7 +153,7 @@ export function buildProcessMemoryDiagnostic(input: {
 
   const roots = [...new Set([input.appPid, ...input.metrics.map(metric => metric.pid)])];
   const excluded = new Set(input.excludePids ?? []);
-  // 诊断命令自身和短生命周期 Git 辅助进程不属于外部 Agent，避免虚增占用。
+  // 诊断命令自身和短生命周期 Git 辅助进程不属于外部子进程，避免虚增占用。
   const ignoredProcessNames = new Set([
     'ps', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe',
     'git', 'git.exe', 'git-remote-http', 'git-remote-http.exe', 'git-remote-https', 'git-remote-https.exe',

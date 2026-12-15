@@ -961,9 +961,9 @@ macOS arm64 打包版、隔离数据、托盘低内存延迟 300 秒的一次采
 
 - [桌面进程统计](../src/shared/desktop-processes.ts)复用 Electron 指标分组和外部 CLI 进程树识别，统一解析 macOS/Linux `ps` 与 Windows PowerShell 进程表，只保留进程名、PID 与内存，不保存命令行。
 - [桌面主进程](../electron/main.ts)新增 `creaone:diagnose-processes` IPC，每次点击才读取一次 `app.getAppMetrics()` 和系统进程表；系统进程表读取失败时仍返回 Electron 自身数据并附提示。诊断文本由[共享格式化模块](../common/process-diagnostics.ts)生成，不包含本机路径、提示词或密钥。
-- 实窗检查发现统计命令自身的 `ps`、PowerShell 与 Git 辅助进程会短暂混入外部 Agent。采样现在排除诊断子进程 PID，并忽略 `ps`、PowerShell、`git` 与 `git-remote-*` 辅助进程；回归测试覆盖了这些噪声。
-- [模型与安全设置](../renderer/src/components/settings/ModelsSecurityTab.tsx)新增「进程内存诊断」卡片，展示主进程、界面、GPU、Utility、Electron 合计、外部 Agent 与全部合计，支持「查看当前占用」和「复制诊断」。不常驻轮询，也不会自动结束 Agent 进程。
-- [桌面指标测试](../test/desktop-metrics.test.mjs)覆盖分组汇总、外部 Agent 汇总、排除应用进程树外进程、POSIX 与 Windows 解析以及诊断文本脱敏；[桌面基准脚本](../scripts/benchmark-desktop.mjs)改为复用同一进程识别模块。
+- 实窗检查发现统计命令自身的 `ps`、PowerShell 与 Git 辅助进程会短暂混入外部子进程。采样现在排除诊断子进程 PID，并忽略 `ps`、PowerShell、`git` 与 `git-remote-*` 辅助进程；回归测试覆盖了这些噪声。
+- [模型与安全设置](../renderer/src/components/settings/ModelsSecurityTab.tsx)新增「进程内存诊断」卡片，展示主进程、界面、GPU、Utility、Electron 合计、外部子进程与全部合计，支持「查看当前占用」和「复制诊断」。不常驻轮询，也不会自动结束 Agent 进程。
+- [桌面指标测试](../test/desktop-metrics.test.mjs)覆盖分组汇总、外部子进程汇总、排除应用进程树外进程、POSIX 与 Windows 解析以及诊断文本脱敏；[桌面基准脚本](../scripts/benchmark-desktop.mjs)改为复用同一进程识别模块。
 
 ### 代码选区引用到对话
 
@@ -1023,6 +1023,13 @@ macOS arm64 打包版、隔离数据、托盘低内存延迟 300 秒的一次采
 - 后端完整测试 `477` 项中 `473` 项通过、`4` 项 Windows 专属用例在 macOS 跳过；前端 `182` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和 `git diff --check` 通过。
 - macOS arm64 打包目录实窗验证输出 `MAC_HANDOFF_CODE_REFERENCE_PASS`，覆盖「旧附件 / 历史摘录 / 代码引用」页签、代码摘录预览、确认待交接、下一条 Codex 模拟引擎消息收到引用、送达后清空、取消确认项，以及 `1440 × 920` 浅色和 `980 × 720` 深色窄窗无横向溢出。
 - 该验证使用本地模拟 Codex 协议桩和临时目录，不调用真实外部模型，也没有进行 Windows 桌面实测。
+
+## 2026-12-15 附件残片、引用回跳与进程诊断口径
+
+- [附件物化](../src/runtime/attachments.ts)改为先以 `wx` 独占打开临时文件并立即登记本次创建，再通过文件描述符写入和关闭。写入中途因文件大小限制等原因失败时，只回收这次确认独占创建的残片；已存在的共享副本和草稿原件都不会被删除。[附件回归](../test/message-attachments.test.mjs)在 macOS/Linux 子进程中限制单文件大小制造真实 `EFBIG`，验证残片被清理后同一附件可直接重试成功。
+- [代码引用回跳](../renderer/src/utils/deliverableState.ts)为每次打开产物分配递增标识，[右侧面板](../renderer/src/components/RightPanel.tsx)用它重建产出面板。即使重复点击同一 `路径:行号`，也会回到「预览」并重新滚动定位，不再停留在上次的「版本与来源」页签。
+- 进程诊断中的分组和文案统一改为「外部子进程」，覆盖 Agent CLI 以及内置工具启动的 Java、Shell 等进程。复制文本与设置页明确说明，Electron 合计和全部合计都是各进程工作集直接相加，未扣除共享内存，不能当作去重后的实际物理内存占用。
+- [桌面指标回归](../test/desktop-metrics.test.mjs)加入 `java.exe` 子进程，确认它归入外部子进程并出现在明细中；[前端回归](../renderer/test/deliverable.test.mjs)覆盖同一引用重复打开会生成新的面板标识。
 
 ## 初次评估与验收标准
 

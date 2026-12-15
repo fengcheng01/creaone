@@ -13,7 +13,7 @@ import {
   type CodeQuoteSelection,
 } from "../utils/codeQuote";
 
-interface Selection { sessionId: string; path: string; location?: CodeLocation }
+interface Selection { sessionId: string; path: string; location?: CodeLocation; openId?: number }
 interface MenuTarget extends Selection { x: number; y: number; trigger: HTMLElement }
 const FileActions = createContext<{
   preview(path: string, location?: CodeLocation): void;

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { listenLoopback } from '../src/platform/loopback.ts';
@@ -49,6 +51,54 @@ test('批量物化失败只回收本批新建副本，保留已有临时附件',
   assert.equal(existsSync(existingTemp), true, '之前已存在的临时副本不应被本次失败删除');
   assert.equal(existsSync(join(tempDir, fresh.id + '.txt')), false, '本批新建副本应被回收');
   assert.equal(readFileSync(join(home, 'attachments', sessionId, fresh.id), 'utf8'), '本批新建', '草稿原件保持不动');
+});
+
+test('附件物化写到一半失败时只清理本次残片，原附件可直接重试', {
+  skip: process.platform === 'win32',
+}, t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-partial-materialize-'));
+  const sessionId = 'partial-' + Date.now();
+  const tempDir = join(tmpdir(), 'creaone-attachments', sessionId);
+  const script = join(home, 'materialize-limit.mjs');
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'src/runtime/attachments.ts')).href;
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+  const store = new AttachmentStore(home);
+  const content = 'x'.repeat(8 * 1024);
+  const saved = store.save(sessionId, {
+    fileName: 'large.txt',
+    mime: 'text/plain',
+    size: Buffer.byteLength(content),
+    base64Data: Buffer.from(content).toString('base64'),
+  });
+  writeFileSync(script, [
+    "const [modulePath, home, sessionId, id] = process.argv.slice(2);",
+    'const { AttachmentStore } = await import(modulePath);',
+    'try {',
+    '  new AttachmentStore(home).materializeTemp(sessionId, id);',
+    "  console.error('unexpected success');",
+    '  process.exit(2);',
+    '} catch (error) {',
+    '  console.log(error?.code ?? error);',
+    "  if (error?.code !== 'EFBIG') process.exit(3);",
+    '}',
+  ].join('\n'));
+  // 在独立进程里限制单文件写入大小，确保 open 已成功而 write 中途抛 EFBIG。
+  const limited = spawnSync('/bin/sh', [
+    '-c', 'ulimit -f 4; exec "$1" "$2" "$3" "$4" "$5" "$6"',
+    'sh', process.execPath, script, moduleUrl, home, sessionId, saved.id,
+  ], { encoding: 'utf8' });
+  assert.equal(limited.status, 0, limited.stderr || String(limited.error));
+  assert.match(limited.stdout, /EFBIG/u);
+  const materialized = join(tempDir, saved.id + '.txt');
+  assert.equal(existsSync(materialized), false, '写入失败留下的残片应被回收');
+
+  const retried = store.materializeTemp(sessionId, saved.id);
+  assert.equal(retried, materialized);
+  assert.equal(readFileSync(retried, 'utf8'), content);
+  assert.equal(readFileSync(join(home, 'attachments', sessionId, saved.id), 'utf8'), content, '原附件保持完好');
 });
 
 test('归一化、旧文本格式和图片顺序', async () => {

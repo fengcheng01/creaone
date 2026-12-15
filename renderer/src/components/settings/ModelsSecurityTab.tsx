@@ -942,8 +942,9 @@ export const ModelsSecurityTab: React.FC = () => {
           </div>
         </div>
         <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          查看主进程、界面、GPU、Utility 与 Codex、Qoder 等外部 Agent 的当前占用。
+          查看主进程、界面、GPU、Utility 与 Codex、Qoder、Java 等外部子进程的当前占用。
           只在点击时读取一次，不会定时轮询，也不会自动结束 Agent 进程。
+          全部合计是各进程工作集直接相加，未扣除共享内存。
         </div>
         {processDiagnostic && (
           <>
@@ -954,7 +955,7 @@ export const ModelsSecurityTab: React.FC = () => {
                 ["GPU", processDiagnostic.groups.gpu.workingSetBytes],
                 ["Utility", processDiagnostic.groups.utility.workingSetBytes],
                 ["Electron 合计", processDiagnostic.electron.workingSetBytes],
-                ["外部 Agent", processDiagnostic.groups.external.workingSetBytes],
+                ["外部子进程", processDiagnostic.groups.external.workingSetBytes],
                 ["全部合计", processDiagnostic.total.workingSetBytes]
               ].map(([label, bytes]) => (
                 <div className="process-diagnostic-metric" key={String(label)}>

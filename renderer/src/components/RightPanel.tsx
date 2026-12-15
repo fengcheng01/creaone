@@ -32,6 +32,7 @@ import {
 import { useWorkbench } from "../stores/workbench";
 import { DiffDetail, useArtifactPage } from "./ArtifactDetail";
 import { DeliverablePanel, FileLink } from "./Deliverable";
+import { deliverableSelectionKey } from "../utils/deliverableState";
 import { FileCatalogPanel } from "./FileCatalog";
 import { RecoveryPanel } from "./RecoveryPanel";
 
@@ -770,7 +771,7 @@ export const RightPanel: React.FC = () => {
           {activeSession ? <FileCatalogPanel key={activeSession.id} sessionId={activeSession.id} /> : "选择会话后查看产物"}
         </div>}
         <div className="right-content" key={deliverable ? "file" : "tabs"} hidden={rightTab === "files"}>
-          {deliverable && <DeliverablePanel key={JSON.stringify(deliverable)} file={deliverable} close={closeDeliverable} />}
+          {deliverable && <DeliverablePanel key={deliverableSelectionKey(deliverable)} file={deliverable} close={closeDeliverable} />}
           {/* Tab 1: 代码与 Diff（完整对接 /snapshots 与撤销接口） */}
           {rightTab === "diff" && (
             <>

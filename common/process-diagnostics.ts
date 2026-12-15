@@ -17,16 +17,21 @@ export function formatProcessMemoryDiagnostic(diagnostic: ProcessMemoryDiagnosti
     `Utility：${mib(diagnostic.groups.utility.workingSetBytes)}（${diagnostic.groups.utility.count} 个）`,
     `其他 Electron 进程：${mib(diagnostic.groups.other.workingSetBytes)}（${diagnostic.groups.other.count} 个）`,
     `Electron 合计：${mib(diagnostic.electron.workingSetBytes)}（${diagnostic.electron.count} 个）`,
-    `外部 Agent：${mib(diagnostic.groups.external.workingSetBytes)}（${diagnostic.groups.external.count} 个）`,
+    `外部子进程：${mib(diagnostic.groups.external.workingSetBytes)}（${diagnostic.groups.external.count} 个）`,
     `全部合计：${mib(diagnostic.total.workingSetBytes)}（${diagnostic.total.count} 个）`,
   ];
   if (diagnostic.externalByName.length) {
-    lines.push('', '外部 Agent 明细：');
+    lines.push('', '外部子进程明细：');
     for (const item of diagnostic.externalByName) {
       lines.push(`- ${item.name}：${mib(item.workingSetBytes)}（${item.count} 个）`);
     }
   }
   if (diagnostic.warning) lines.push('', `提示：${diagnostic.warning}`);
-  lines.push('', '说明：仅在手动采样时读取一次；不会定时轮询，也不会自动终止 Agent 进程。');
+  lines.push(
+    '',
+    '说明：外部子进程包含应用进程树中的 Codex、Qoder 等 Agent CLI 以及内置工具启动的 Java、Shell 等子进程。',
+    '全部合计与各分组是各进程工作集直接相加，未扣除共享内存，不等同于去重后的实际物理内存占用。',
+    '仅在手动采样时读取一次；不会定时轮询，也不会自动终止 Agent 进程。',
+  );
   return lines.join('\n');
 }

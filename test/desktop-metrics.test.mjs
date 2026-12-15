@@ -145,7 +145,7 @@ test('指标文件忽略退出时可能留下的不完整末行', () => {
   ]);
 });
 
-test('按需进程诊断分开统计 Electron 与外部 Agent，并可生成不含路径的复制文本', () => {
+test('按需进程诊断分开统计 Electron 与外部子进程，并可生成不含路径的复制文本', () => {
   const diagnostic = buildProcessMemoryDiagnostic({
     appPid: 100,
     appVersion: '1.2.5',
@@ -163,6 +163,7 @@ test('按需进程诊断分开统计 Electron 与外部 Agent，并可生成不�
       { pid: 104, ppid: 101, rssKb: 20_000, name: '/Applications/Codex/bin/codex' },
       { pid: 105, ppid: 100, rssKb: 5_000, name: 'shell' },
       { pid: 106, ppid: 105, rssKb: 30_000, name: 'qodercli' },
+      { pid: 110, ppid: 105, rssKb: 7_000, name: 'java.exe' },
       { pid: 107, ppid: 100, rssKb: 1_500, name: 'ps' },
       { pid: 108, ppid: 100, rssKb: 2_500, name: 'git' },
       { pid: 109, ppid: 100, rssKb: 3_500, name: 'git-remote-https' },
@@ -175,19 +176,23 @@ test('按需进程诊断分开统计 Electron 与外部 Agent，并可生成不�
   assert.equal(diagnostic.groups.renderer.workingSetBytes, 40_000 * 1024);
   assert.equal(diagnostic.groups.gpu.workingSetBytes, 5_000 * 1024);
   assert.equal(diagnostic.groups.utility.workingSetBytes, 2_000 * 1024);
-  assert.equal(diagnostic.groups.external.workingSetBytes, 55_000 * 1024);
+  assert.equal(diagnostic.groups.external.workingSetBytes, 62_000 * 1024);
   assert.deepEqual(diagnostic.externalByName.map(item => [item.name, item.count]), [
     ['qodercli', 1],
     ['codex', 1],
+    ['java.exe', 1],
     ['shell', 1],
   ]);
   assert.ok(!diagnostic.processes.some(item => ['ps', 'git', 'git-remote-https'].includes(item.label)));
   assert.ok(!diagnostic.processes.some(item => item.pid === 200), '应用进程树之外的进程不计入');
   const text = formatProcessMemoryDiagnostic(diagnostic);
   assert.match(text, /主进程：9\.8 MiB/u);
-  assert.match(text, /外部 Agent：53\.7 MiB/u);
+  assert.match(text, /外部子进程：60\.5 MiB/u);
+  assert.match(text, /外部子进程明细/u);
   assert.match(text, /qodercli/u);
+  assert.match(text, /java\.exe/u);
   assert.doesNotMatch(text, /Applications|CreaOne Helper/u);
+  assert.match(text, /各进程工作集直接相加，未扣除共享内存/u);
   assert.match(text, /不会定时轮询，也不会自动终止 Agent 进程/u);
 });
 

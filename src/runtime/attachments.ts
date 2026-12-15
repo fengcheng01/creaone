@@ -1,6 +1,6 @@
 import { documentMime, invalidFile, officeZipMime } from '../shared/office-format.ts';
 import { randomBytes } from 'node:crypto';
-import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import { attachmentIdPattern, maxAttachmentFileBytes } from '../shared/contract.ts';
@@ -215,11 +215,23 @@ export class AttachmentStore {
     const extension = imageExtensions.get(meta.mime) ?? extnameForMime(meta.mime);
     const file = join(this.directory(sessionId, true, tempRoot)!, id + extension);
     const bytes = this.readBytes(sessionId, id, meta);
+    let fd: number | undefined;
     let created = false;
     try {
-      writeFileSync(file, bytes, { flag: 'wx', mode: 0o600 });
+      // open 成功即代表本次独占创建了文件；写入中途失败时也必须回收残片。
+      fd = openSync(file, 'wx', 0o600);
       created = true;
+      writeFileSync(fd, bytes);
+      closeSync(fd);
+      fd = undefined;
     } catch (error) {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* 清理残片优先，不覆盖原始写入错误 */ }
+      }
+      if (created) {
+        rmSync(file, { force: true });
+        throw error;
+      }
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       if (!readRegularFile(file, meta.size).equals(bytes)) throw new ApiError(40301, '附件临时文件不合法');
     }
