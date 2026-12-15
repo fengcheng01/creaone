@@ -1,5 +1,14 @@
 import type { SessionActivity } from "../../../src/shared/contract.ts";
 
+export const TASK_ACTIVITY_POLL_MS = 3000;
+export const TASK_ACTIVITY_FALLBACK_POLL_MS = 15000;
+
+/** 任务中心打开时保持实时刷新；桌面端关闭面板后由事件补全，网页端降频兜底。 */
+export function taskActivityPollInterval(panelOpen: boolean, hasEventChannel: boolean): number | null {
+  if (panelOpen) return TASK_ACTIVITY_POLL_MS;
+  return hasEventChannel ? null : TASK_ACTIVITY_FALLBACK_POLL_MS;
+}
+
 export const issueLabels: Record<NonNullable<SessionActivity["issue"]>, string> = {
   interrupted: "运行中断", writes: "写入待核对", steps: "达到步数上限", access: "权限或认证",
   timeout: "请求超时", network: "网络连接", quota: "额度或限流", context: "上下文限制",

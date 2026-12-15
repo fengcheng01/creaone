@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { ApiError } from '../src/shared/errors.ts';
 import type { DeliverableResult, VersionDiffCellChange, VersionDiffExportField } from '../src/shared/contract.ts';
@@ -6,8 +7,8 @@ import { inspectDeliverable } from '../src/runtime/deliverables.ts';
 import { basename, extname, join } from 'node:path';
 import { types } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, Notification, safeStorage, shell, Tray } from 'electron';
-import type { IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, net, Notification, safeStorage, screen, shell, Tray } from 'electron';
+import type { IpcMainInvokeEvent, WebContents } from 'electron';
 import { startRuntime } from '../src/runtime/server.ts';
 import type { Runtime } from '../src/runtime/server.ts';
 import { isHttpUrl } from '../src/shared/contract.ts';
@@ -20,13 +21,32 @@ import { createGlobalShortcutBinding } from './global-shortcut.ts';
 import { createUpdateFetcher } from './update-fetcher.ts';
 import { createUpdateInstaller } from './update-installer.ts';
 import type { UpdateInstaller } from './update-installer.ts';
+import { createTrayLowMemoryController } from './tray-low-memory.ts';
+import type { TrayLowMemoryController } from './tray-low-memory.ts';
+import { ApprovalReminderState } from './approval-reminders.ts';
 
 let window: BrowserWindow | undefined;
+let windowCreating: Promise<BrowserWindow> | undefined;
 let tray: Tray | undefined;
 let runtime: Runtime | undefined;
 let shortcutBinding: ReturnType<typeof createGlobalShortcutBinding> | undefined;
 let browser: ReturnType<typeof createBrowserHost> | undefined;
 let installer: UpdateInstaller | undefined;
+let trayLowMemory: TrayLowMemoryController | undefined;
+let lastWindowBounds: { x: number; y: number; width: number; height: number } | undefined;
+let lastWindowMaximized = false;
+let approvalNotificationsEnabled = false;
+let approvalReminders: ApprovalReminderState | undefined;
+let approvalNotifyTimer: NodeJS.Timeout | undefined;
+let activityChangeTimer: NodeJS.Timeout | undefined;
+let metricsTraceTimer: NodeJS.Timeout | undefined;
+let unsubscribeRuntimeActivity: (() => void) | undefined;
+let traySleepRequestId = 0;
+let pendingTraySleep: {
+  id: number;
+  sender: WebContents;
+  finish(ready: boolean): void;
+} | undefined;
 let quitting = false;
 let stopped = false;
 let rendererUrl: URL;
@@ -47,6 +67,30 @@ function logMainError(event: 'uncaughtException' | 'unhandledRejection' | 'boots
     ...(typeof code === 'string' && crashCodes.has(code) && { code }), ...(summary && { summary }) });
 }
 
+/** 性能基线专用的被动采样：仅设置 CREAONE_METRICS_FILE 时启用，不改变正常运行时行为。 */
+function startMetricsTrace() {
+  const file = process.env.CREAONE_METRICS_FILE;
+  if (!file || metricsTraceTimer) return;
+  metricsTraceTimer = setInterval(() => {
+    try {
+      const metrics = app.getAppMetrics().map(metric => ({
+        pid: metric.pid,
+        type: metric.type,
+        cpuPercent: metric.cpu.percentCPUUsage,
+        workingSetKb: metric.memory.workingSetSize,
+        ...(typeof metric.memory.privateBytes === 'number' ? { privateKb: metric.memory.privateBytes } : {}),
+      }));
+      appendFileSync(file, JSON.stringify({
+        timestamp: Date.now(), pid: process.pid, platform: process.platform, arch: process.arch,
+        version: app.getVersion(), metrics,
+      }) + '\n', 'utf8');
+    } catch {
+      // 诊断文件不可写时不影响应用。
+    }
+  }, 500);
+  metricsTraceTimer.unref();
+}
+
 function loadWorkbench(target: BrowserWindow) {
   return rendererUrl.protocol === 'file:' ? target.loadFile(fileURLToPath(rendererUrl)) : target.loadURL(rendererUrl.href);
 }
@@ -64,7 +108,7 @@ function monitorWorkbench(target: BrowserWindow) {
   });
   target.webContents.on('render-process-gone', (_event, { reason, exitCode }) => {
     writeCrashLog('render-process-gone', { reason, exitCode });
-    if (quitting || target.isDestroyed()) return;
+    if (quitting || target.isDestroyed() || window !== target) return;
     if (reloadAttempted) {
       showLoadError();
       return;
@@ -79,11 +123,177 @@ function monitorWorkbench(target: BrowserWindow) {
   });
 }
 
+function showSystemNotification(body: string) {
+  if (!Notification.isSupported()) return false;
+  // 锁屏与系统通知中不展示项目名称、路径或命令。
+  const notification = new Notification({ title: 'CreaOne', body });
+  notification.once('click', showWindow);
+  notification.show();
+  return true;
+}
+
+function workbenchBounds() {
+  if (!lastWindowBounds) return { width: 1440, height: 920 };
+  const display = screen.getDisplayMatching(lastWindowBounds);
+  const area = display.workArea;
+  const width = Math.min(Math.max(840, lastWindowBounds.width), area.width);
+  const height = Math.min(Math.max(600, lastWindowBounds.height), area.height);
+  return {
+    x: Math.max(area.x, Math.min(lastWindowBounds.x, area.x + area.width - width)),
+    y: Math.max(area.y, Math.min(lastWindowBounds.y, area.y + area.height - height)),
+    width,
+    height,
+  };
+}
+
+async function createWorkbenchWindow() {
+  if (window && !window.isDestroyed()) return window;
+  if (windowCreating) return windowCreating;
+  const creating = (async () => {
+    const dev = process.env.VITE_DEV_SERVER_URL;
+    const devTools = devToolsEnabled(dev, process.env.CREAONE_DEVTOOLS);
+    const target = new BrowserWindow({
+      ...workbenchBounds(), minWidth: 840, minHeight: 600, show: false, frame: false,
+      webPreferences: {
+        preload: fileURLToPath(new URL('./preload.cjs', import.meta.url)),
+        contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
+        devTools,
+      },
+    });
+    window = target;
+    monitorWorkbench(target);
+    // 打包版的工作台窗口没有可见菜单栏，开发者工具开启时自动弹出，之后可用快捷键开关。
+    if (devTools && !dev) attachDevTools(target.webContents, process.platform);
+    target.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    target.webContents.on('will-navigate', event => event.preventDefault());
+    target.webContents.on('will-redirect', event => event.preventDefault());
+    target.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+    target.on('close', event => {
+      if (quitting) return;
+      event.preventDefault();
+      hideWorkbench();
+    });
+    target.on('closed', () => {
+      if (window === target) window = undefined;
+    });
+    target.once('ready-to-show', () => {
+      if (!quitting && !target.isDestroyed()) showWindow();
+    });
+    await loadWorkbench(target);
+    if (lastWindowMaximized && !target.isDestroyed()) target.maximize();
+    return target;
+  })();
+  windowCreating = creating.finally(() => { windowCreating = undefined; });
+  try {
+    return await windowCreating;
+  } catch (error) {
+    const broken = window;
+    window = undefined;
+    if (broken && !broken.isDestroyed()) broken.destroy();
+    throw error;
+  }
+}
+
 function showWindow() {
+  trayLowMemory?.resume();
+  approvalReminders?.markVisible();
+  if (quitting) return;
+  const existing = window;
+  if (existing && !existing.isDestroyed()) {
+    if (existing.isMinimized()) existing.restore();
+    existing.show();
+    existing.focus();
+    return;
+  }
+  void createWorkbenchWindow()
+    .then(target => {
+      if (quitting || target.isDestroyed()) return;
+      if (target.isMinimized()) target.restore();
+      target.show();
+      target.focus();
+    })
+    .catch(error => {
+      writeCrashLog('window-recreate-failed', {
+        summary: error instanceof Error ? redactSensitiveText(error.message).slice(0, 240) : 'unknown',
+      });
+      dialog.showErrorBox('CreaOne 工作台无法恢复', '无法重新创建工作台窗口，请重新启动 CreaOne。');
+    });
+}
+
+function scheduleLowMemoryRelease() {
+  if (!trayLowMemory) return;
+  let config;
+  try { config = runtime?.desktopConfig().trayLowMemory; }
+  catch (error) {
+    writeCrashLog('tray-low-memory-config', {
+      summary: error instanceof Error ? redactSensitiveText(error.message).slice(0, 240) : 'unknown',
+    });
+    trayLowMemory.cancel();
+    return;
+  }
+  if (!config?.enabled) {
+    trayLowMemory.cancel();
+    return;
+  }
+  trayLowMemory.schedule(config.delaySeconds * 1000);
+}
+
+function hideWorkbench() {
   if (!window || window.isDestroyed()) return;
-  if (window.isMinimized()) window.restore();
-  window.show();
-  window.focus();
+  window.hide();
+  approvalReminders?.markHidden();
+  scheduleLowMemoryRelease();
+}
+
+function prepareWorkbenchForSleep() {
+  const target = window;
+  if (!target || target.isDestroyed()) return Promise.resolve(true);
+  const id = ++traySleepRequestId;
+  return new Promise<boolean>(resolve => {
+    const finish = (ready: boolean) => {
+      if (pendingTraySleep?.id !== id) return;
+      clearTimeout(timeout);
+      pendingTraySleep = undefined;
+      resolve(ready);
+    };
+    const timeout = setTimeout(() => finish(false), 2500);
+    timeout.unref();
+    pendingTraySleep = { id, sender: target.webContents, finish };
+    target.webContents.send('creaone:prepare-tray-sleep', id);
+  });
+}
+
+function suspendWorkbenchForTray() {
+  const target = window;
+  if (!target || target.isDestroyed() || target.isVisible() || quitting) return;
+  lastWindowMaximized = target.isMaximized();
+  lastWindowBounds = target.getNormalBounds();
+  window = undefined;
+  target.destroy();
+}
+
+function scheduleActivityChanged() {
+  if (!window || window.isDestroyed() || activityChangeTimer) return;
+  activityChangeTimer = setTimeout(() => {
+    activityChangeTimer = undefined;
+    if (window && !window.isDestroyed()) window.webContents.send('creaone:activity-changed');
+  }, 80);
+  activityChangeTimer.unref();
+}
+
+function syncApprovalReminders() {
+  if (!approvalReminders) return;
+  const hidden = !window || window.isDestroyed() || !window.isVisible();
+  approvalReminders.sync(runtime?.pendingApprovalIds() ?? [], !hidden);
+  if (!approvalReminders.shouldNotify(hidden, approvalNotificationsEnabled) || approvalNotifyTimer) return;
+  approvalNotifyTimer = setTimeout(() => {
+    approvalNotifyTimer = undefined;
+    const stillHidden = !window || window.isDestroyed() || !window.isVisible();
+    if (!approvalReminders?.shouldNotify(stillHidden, approvalNotificationsEnabled)) return;
+    approvalReminders.acknowledge();
+    showSystemNotification('有任务等待确认，请打开任务中心查看。');
+  }, 160);
+  approvalNotifyTimer.unref();
 }
 
 function trusted(event: IpcMainInvokeEvent) {
@@ -115,26 +325,25 @@ function setupIpc() {
     else if (action === 'maximize') {
       if (window!.isMaximized()) window!.unmaximize();
       else window!.maximize();
-    } else if (action === 'close-to-tray') window!.hide();
+    } else if (action === 'close-to-tray') hideWorkbench();
     else throw new Error('不支持此窗口操作');
+  });
+  ipcMain.on('creaone:tray-sleep-ready', (event, requestId: unknown, ready: unknown) => {
+    if (!pendingTraySleep || event.sender !== pendingTraySleep.sender) return;
+    if (requestId === pendingTraySleep.id) pendingTraySleep.finish(ready === true);
+  });
+  ipcMain.handle('creaone:approval-notifications', (event, enabled: unknown) => {
+    trusted(event);
+    approvalNotificationsEnabled = enabled === true;
+    return true;
   });
   ipcMain.handle('creaone:notify-approval', event => {
     trusted(event);
-    if (!Notification.isSupported()) return false;
-    // 锁屏与系统通知中不展示项目名称、路径或命令。
-    const notification = new Notification({ title: 'CreaOne', body: '有任务等待确认，请打开任务中心查看。' });
-    notification.once('click', showWindow);
-    notification.show();
-    return true;
+    return showSystemNotification('有任务等待确认，请打开任务中心查看。');
   });
   ipcMain.handle('creaone:notify-storage', event => {
     trusted(event);
-    if (!Notification.isSupported()) return false;
-    // 不在通知正文中展示路径或文件名。
-    const notification = new Notification({ title: 'CreaOne', body: '历史副本空间需要整理，请打开工作台查看。' });
-    notification.once('click', showWindow);
-    notification.show();
-    return true;
+    return showSystemNotification('历史副本空间需要整理，请打开工作台查看。');
   });
   ipcMain.handle('creaone:notification-status', event => {
     trusted(event);
@@ -336,8 +545,6 @@ function trayIcon() {
 
 async function bootstrap() {
   const dev = process.env.VITE_DEV_SERVER_URL;
-  // 开发服务器下始终保留开发者工具；打包版默认关闭，排查问题时在启动前设置 CREAONE_DEVTOOLS=1。
-  const devTools = devToolsEnabled(dev, process.env.CREAONE_DEVTOOLS);
   rendererUrl = dev ? new URL(dev) : pathToFileURL(join(app.getAppPath(), 'renderer', 'dist', 'index.html'));
   if (dev && (!['http:', 'https:'].includes(rendererUrl.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(rendererUrl.hostname) ||
     rendererUrl.username || rendererUrl.password)) {
@@ -357,29 +564,19 @@ async function bootstrap() {
   if (!health.ok || (await health.json() as { code?: number }).code !== 0) throw new Error('本机运行时未就绪');
 
   setupIpc();
-  window = new BrowserWindow({
-    width: 1440, height: 920, minWidth: 840, minHeight: 600, show: false, frame: false,
-    webPreferences: {
-      preload: fileURLToPath(new URL('./preload.cjs', import.meta.url)),
-      contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true,
-      devTools,
-    },
+  trayLowMemory = createTrayLowMemoryController({
+    canSuspend: () => !quitting && !!window && !window.isDestroyed() && !window.isVisible(),
+    prepare: prepareWorkbenchForSleep,
+    suspend: suspendWorkbenchForTray,
+    onError: error => writeCrashLog('tray-low-memory', {
+      summary: error instanceof Error ? redactSensitiveText(error.message).slice(0, 240) : 'unknown',
+    }),
   });
-  monitorWorkbench(window);
-  // 打包版的工作台窗口没有可见菜单栏，开发者工具开启时自动弹出，之后可用快捷键开关。
-  if (devTools && !dev) attachDevTools(window.webContents, process.platform);
-
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  window.webContents.on('will-navigate', event => event.preventDefault());
-  window.webContents.on('will-redirect', event => event.preventDefault());
-  window.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
-  window.on('close', event => {
-    if (quitting) return;
-    event.preventDefault();
-    window?.hide();
+  approvalReminders = new ApprovalReminderState(runtime.pendingApprovalIds());
+  unsubscribeRuntimeActivity = runtime.subscribeActivity(change => {
+    if (change.approvalsChanged) syncApprovalReminders();
+    if (window && !window.isDestroyed()) scheduleActivityChanged();
   });
-  window.on('closed', () => { window = undefined; });
-  window.once('ready-to-show', showWindow);
 
   tray = new Tray(trayIcon());
   tray.setToolTip('CreaOne 工作台');
@@ -387,13 +584,13 @@ async function bootstrap() {
     { label: '打开工作台', click: showWindow },
     { label: '退出 CreaOne', click: () => app.quit() },
   ]));
-  tray.on('click', showWindow);
+  tray.on('click', () => showWindow());
   // 注册失败（通常是被其它应用占用）时不会抛出异常，只能通过返回值发现；记入诊断日志以便排查「快捷键无效」。
   shortcutBinding = createGlobalShortcutBinding(globalShortcut, showWindow, accelerator => {
     writeCrashLog('global-shortcut-register-failed', { accelerator });
   });
   shortcutBinding.apply(runtime.desktopConfig().globalShortcut);
-  await loadWorkbench(window);
+  await createWorkbenchWindow();
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -409,6 +606,12 @@ if (!app.requestSingleInstanceLock()) {
     event.preventDefault();
     if (quitting) return;
     quitting = true;
+    trayLowMemory?.dispose();
+    unsubscribeRuntimeActivity?.();
+    if (activityChangeTimer) clearTimeout(activityChangeTimer);
+    if (approvalNotifyTimer) clearTimeout(approvalNotifyTimer);
+    if (metricsTraceTimer) clearInterval(metricsTraceTimer);
+    pendingTraySleep?.finish(false);
     void (async () => {
       try {
         globalShortcut.unregisterAll();
@@ -423,7 +626,10 @@ if (!app.requestSingleInstanceLock()) {
       }
     })().catch(() => {});
   });
-  void app.whenReady().then(bootstrap).catch(error => {
+  void app.whenReady().then(() => {
+    startMetricsTrace();
+    return bootstrap();
+  }).catch(error => {
     logMainError('bootstrap', error);
     dialog.showErrorBox('CreaOne 启动失败', '无法启动本机运行时或加载工作台，请检查桌面环境和应用构建。');
     app.quit();

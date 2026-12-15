@@ -310,12 +310,19 @@ test('非 Electron 测试宿主支持密钥往返与前缀校验', async () => {
   assert.throws(() => keychain.decrypt('example-secret'));
 });
 
-test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法', () => {
+test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法', async () => {
   const source = readFileSync(new URL('../electron/preload.cts', import.meta.url), 'utf8');
   const config = JSON.parse(readFileSync(new URL('../tsconfig.json', import.meta.url), 'utf8'));
   const { options } = ts.convertCompilerOptionsFromJson(config.compilerOptions, process.cwd());
   const { outputText } = ts.transpileModule(source, { fileName: 'preload.cts', compilerOptions: options });
   let bridge;
+  const handlers = new Map();
+  const sent = [];
+  const ipcRenderer = {
+    invoke: (...args) => args,
+    on: (event, listener) => handlers.set(event, listener),
+    send: (...args) => sent.push(args),
+  };
   runInNewContext(outputText, { require(name) {
     assert.equal(name, 'electron');
     return {
@@ -323,10 +330,10 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
         assert.equal(key, 'creaoneHost');
         bridge = value;
       } },
-      ipcRenderer: { invoke: (...args) => args },
+      ipcRenderer,
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'openExternal', 'pickDirectory', 'revealStorageEntry', 'saveDiffAs', 'saveVersionAs', 'setGlobalShortcut', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'onActivityChanged', 'onTraySleepPrepare', 'openExternal', 'pickDirectory', 'revealStorageEntry', 'saveDiffAs', 'saveVersionAs', 'setApprovalNotifications', 'setGlobalShortcut', 'windowControl']);
   assert.deepEqual(bridge.saveVersionAs('s', 'a.txt', 'v', 'h'), ['creaone:save-version-as', 's', 'a.txt', 'v', 'h']);
   assert.deepEqual(bridge.saveDiffAs('s', 'a.xlsx', 'v', 'h', 'c'), ['creaone:save-diff-as', 's', 'a.xlsx', 'v', 'h', 'c']);
   assert.deepEqual(bridge.exportWorkbookFilters([], '销售.xlsx'), ['creaone:export-workbook-filters', [], '销售.xlsx']);
@@ -334,6 +341,7 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
   assert.deepEqual(bridge.revealStorageEntry('exports', 's/report.docx'), ['creaone:reveal-storage-entry', 'exports', 's/report.docx']);
   assert.deepEqual(bridge.deliverable('s', 'a.txt', 'preview'), ['creaone:deliverable', 's', 'a.txt', 'preview']);
   assert.deepEqual(bridge.windowControl('minimize'), ['creaone:window', 'minimize']);
+  assert.deepEqual(bridge.setApprovalNotifications(true), ['creaone:approval-notifications', true]);
   assert.deepEqual(bridge.notificationStatus(), ['creaone:notification-status']);
   assert.deepEqual(bridge.copyText('筛选结果'), ['creaone:copy-text', '筛选结果']);
   assert.deepEqual(bridge.notifyApproval(), ['creaone:notify-approval']);
@@ -345,6 +353,21 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
     ['creaone:update-download', { url: 'https://example.test/CreaOne.exe', fileName: 'CreaOne.exe' }]);
   assert.deepEqual(bridge.cancelUpdateDownload(), ['creaone:update-cancel']);
   assert.deepEqual(bridge.installUpdate('C:/updates/CreaOne.exe'), ['creaone:update-install', 'C:/updates/CreaOne.exe']);
+
+  let activityEvents = 0;
+  const stopActivity = bridge.onActivityChanged(() => { activityEvents += 1; });
+  handlers.get('creaone:activity-changed')({});
+  stopActivity();
+  handlers.get('creaone:activity-changed')({});
+  assert.equal(activityEvents, 1);
+
+  let saved = 0;
+  const stopSleep = bridge.onTraySleepPrepare(async () => { saved += 1; });
+  handlers.get('creaone:prepare-tray-sleep')({}, 9);
+  await new Promise(resolve => setImmediate(resolve));
+  stopSleep();
+  assert.equal(saved, 1);
+  assert.deepEqual(sent.at(-1), ['creaone:tray-sleep-ready', 9, true]);
 });
 
 test('Shell 保留 UTF-8，复合命令和越界读取均判定为 L3', async t => {

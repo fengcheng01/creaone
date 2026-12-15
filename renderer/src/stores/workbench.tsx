@@ -139,6 +139,7 @@ import {
   serializeAttachmentDrafts,
   type AttachmentDraftMap
 } from "../utils/composerDraft";
+import { clearTraySnapshot, patchTraySnapshot, readTraySnapshot } from "../utils/traySnapshot";
 import { composerTextStore } from "./composerDrafts";
 import {
   DEFAULT_ATTACHMENT_PROMPT,
@@ -615,7 +616,9 @@ export interface WorkbenchContextValue {
   // 桌面宿主配置（全局唤起快捷键，空字符串表示关闭）
   desktopConfig: DesktopConfig | null;
   savingGlobalShortcut: boolean;
+  savingTrayLowMemory: boolean;
   saveGlobalShortcut: (accelerator: string) => Promise<DesktopConfig | null>;
+  saveTrayLowMemory: (config: NonNullable<DesktopConfig["trayLowMemory"]>) => Promise<DesktopConfig | null>;
 
   // Toast 通知
   toasts: ToastMessage[];
@@ -797,6 +800,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [appUpdateDownload, setAppUpdateDownload] = useState<AppUpdateDownloadState | null>(null);
   const [desktopConfig, setDesktopConfig] = useState<DesktopConfig | null>(null);
   const [savingGlobalShortcut, setSavingGlobalShortcut] = useState(false);
+  const [savingTrayLowMemory, setSavingTrayLowMemory] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const startupUpdateCheckedRef = useRef(false);
@@ -811,6 +815,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   sessionsRef.current = sessions;
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
+  const activeWorkspaceIdRef = useRef<string | null>(null);
+  activeWorkspaceIdRef.current = activeWorkspaceId;
   const openDeliverable = useCallback((sessionId: string, path: string) => {
     if (activeSessionIdRef.current !== sessionId) return;
     setDeliverable({ sessionId, path });
@@ -832,6 +838,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const streamBatchRef = useRef<StreamBatcher | null>(null);
   const workflowCheckpointSyncRef = useRef<Record<string, WorkflowCheckpointSyncState>>({});
   const sessionDetailRequestRef = useRef(0);
+
+  useEffect(() => {
+    return window.creaoneHost?.onTraySleepPrepare?.(() => {
+      composerTextStore.flush();
+      patchTraySnapshot({
+        activeSessionId: activeSessionIdRef.current ?? undefined,
+        activeWorkspaceId: activeWorkspaceIdRef.current ?? undefined
+      });
+    });
+  }, []);
 
   /** 发送全局 Toast */
   const pushToast = useCallback((text: string, kind: "info" | "error" = "info") => {
@@ -1377,9 +1393,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         resetActiveSessionData();
         setRuntimeStatus("online");
 
-        // 确定初始激活会话与工作空间
-        const firstSession = sessList[0] ?? null;
-        const targetWorkspaceId = firstSession?.workspaceId ?? wsList[0]?.id ?? null;
+        // 托盘释放界面后优先回到原会话；普通冷启动仍沿用会话列表顺序。
+        const traySnapshot = readTraySnapshot();
+        const restoredSession = traySnapshot?.activeSessionId
+          ? sessList.find((session) => session.id === traySnapshot.activeSessionId)
+          : undefined;
+        const restoredWorkspace = traySnapshot?.activeWorkspaceId
+          ? wsList.find((workspace) => workspace.id === traySnapshot.activeWorkspaceId)
+          : undefined;
+        if (traySnapshot?.activeSessionId && !restoredSession) clearTraySnapshot();
+        const firstSession = restoredSession
+          ?? (restoredWorkspace ? sessList.find((session) => session.workspaceId === restoredWorkspace.id) : undefined)
+          ?? sessList[0] ?? null;
+        const targetWorkspaceId = firstSession?.workspaceId ?? restoredWorkspace?.id ?? wsList[0]?.id ?? null;
         setActiveWorkspaceId(targetWorkspaceId);
 
         if (firstSession) {
@@ -5213,6 +5239,28 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast, desktopConfig]
   );
 
+  /** 保存托盘低内存策略；实际计时由桌面主进程在隐藏窗口时读取最新配置。 */
+  const saveTrayLowMemory = useCallback(
+    async (input: NonNullable<DesktopConfig["trayLowMemory"]>): Promise<DesktopConfig | null> => {
+      setSavingTrayLowMemory(true);
+      try {
+        const saved = await apiClient.saveDesktopConfig({ trayLowMemory: input });
+        setDesktopConfig(saved);
+        pushToast(input.enabled
+          ? `已启用托盘低内存，隐藏 ${input.delaySeconds >= 60 ? `${Math.round(input.delaySeconds / 60)} 分钟` : `${input.delaySeconds} 秒`}后释放界面`
+          : "已关闭托盘低内存模式");
+        return saved;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "保存托盘设置失败";
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        setSavingTrayLowMemory(false);
+      }
+    },
+    [pushToast]
+  );
+
   /** 检查应用版本更新（支持传入临时 feedUrl 与静默模式） */
   const checkAppUpdate = useCallback(
     async (options?: { feedUrl?: string; silent?: boolean }): Promise<UpdateCheckResult | null> => {
@@ -5575,7 +5623,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     desktopConfig,
     savingGlobalShortcut,
+    savingTrayLowMemory,
     saveGlobalShortcut,
+    saveTrayLowMemory,
 
     toasts,
     pushToast

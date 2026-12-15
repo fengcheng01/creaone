@@ -30,6 +30,9 @@ test('紧凑历史保留早期产物与交付信息，详情仅对当前会话�
   const log = '大段文本'.repeat(3000);
   db.append(id, 'tool', 'tool_result', { toolName: 'write_file', ok: true, output: { path: 'a', log } });
   db.append(id, 'tool', 'tool_result', { toolName: 'run_project_action', output: { status: 'failed', logExcerpt: log } });
+  assert.ok(db.artifactBytes(id, 'diff', 'snap-0', new URLSearchParams({ page: '0', source: 'file_snapshot', path: 'batch-0.ts' }).toString()) > 0);
+  assert.ok(db.artifactBytes(id, 'diff', 'cp', new URLSearchParams({ page: '0', source: 'git_checkpoint', path: files[0].filePath }).toString()) > 0);
+  assert.ok(db.artifactBytes(id, 'diff', 'worker', new URLSearchParams({ page: '0', source: 'worktree_task', path: files[0].filePath }).toString()) > 0);
   for (let i = 0; i < 24; i++) db.append(id, 'user', 'user_message', { turnId: 'later-' + i, content: '继续' });
   db.close();
 
@@ -62,6 +65,12 @@ test('紧凑历史保留早期产物与交付信息，详情仅对当前会话�
     const output = previous.events.find(e => e.payload.outputRef);
     assert.equal(output.id, output.payload.outputRef);
     assert.equal(args.id, args.payload.argsRef);
+    const inspect = new Store(home, true);
+    try {
+      assert.ok(inspect.artifactBytes(id, 'output', output.id, 'page=0') > 0);
+      assert.ok(inspect.artifactBytes(id, 'args', args.id, 'page=0') > 0);
+      assert.ok(inspect.artifactBytes(id, 'table', table.eventId, 'page=0') > 0);
+    } finally { inspect.close(); }
     assert.match((await read('output/' + output.id)).stdout, /end-of-log-0$/u);
     assert.equal((await read('args/' + args.id)).rows[999]['列35'], 'cell-999-35');
     assert.equal((await read('table/' + table.eventId)).rows.length, 1000);

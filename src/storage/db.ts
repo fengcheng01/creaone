@@ -976,6 +976,35 @@ export class Store extends DatabaseConnection {
     this.run('DELETE FROM sessions WHERE id=?', id);
   }
 
+  /** 预览调度只需要体量档位，不读取正文；调用方会按产物键缓存结果。 */
+  artifactBytes(sessionId: string, kind: 'args' | 'output' | 'diff' | 'table', id: string, query: string) {
+    const params = new URLSearchParams(query);
+    if (kind === 'diff') {
+      const source = params.get('source');
+      const path = params.get('path');
+      if (source === 'file_snapshot' && path !== null) {
+        return this.get<{ bytes: number }>(
+          'SELECT octet_length(diff_text) AS bytes FROM file_snapshots WHERE session_id=? AND id=? AND file_path=?',
+          sessionId, id, path)?.bytes;
+      }
+      if (source === 'git_checkpoint') {
+        return this.get<{ bytes: number }>(
+          'SELECT octet_length(files_json) AS bytes FROM git_checkpoints WHERE session_id=? AND id=?',
+          sessionId, id)?.bytes;
+      }
+      if (source === 'worktree_task') {
+        return this.get<{ bytes: number }>(
+          'SELECT octet_length(files_json) AS bytes FROM agent_tasks WHERE session_id=? AND id=?',
+          sessionId, id)?.bytes;
+      }
+      return undefined;
+    }
+    const type = kind === 'args' ? 'tool_call' : kind === 'output' ? 'tool_result' : 'artifact_preview';
+    return this.get<{ bytes: number }>(
+      'SELECT octet_length(payload_json) AS bytes FROM events WHERE session_id=? AND id=? AND type=?',
+      sessionId, id, type)?.bytes;
+  }
+
   events(id: string) {
     this.session(id);
     return this.readEvents(id, false, '1');

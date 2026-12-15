@@ -11,6 +11,7 @@ app.setPath('userData', home);
 app.setPath('sessionData', home);
 const lastPage = process.argv.includes('--last');
 const distinct = lastPage || process.argv.includes('--distinct');
+const adaptive = process.argv.includes('--adaptive');
 const mib = bytes => +(bytes / 1048576).toFixed(1);
 
 function seed() {
@@ -46,7 +47,10 @@ function seed() {
 void app.whenReady().then(async () => {
   const { id, requests, bytes } = seed();
   const jobs = new DatabaseJobs(home);
-  const page = (item, n, preview) => jobs.run({ type: 'page', sessionId: id, id: item.id, kind: item.kind, query: 'page=' + n + item.query }, undefined, preview);
+  const page = (item, n, preview) => jobs.run({
+    type: 'page', sessionId: id, id: item.id, kind: item.kind, query: 'page=' + n + item.query,
+    ...(adaptive ? { large: true } : {}),
+  }, undefined, preview);
   // RSS 包括主线程和所有工作线程。只在请求期间采样，不计入构造数据的峰值。
   const before = process.memoryUsage.rss();
   let peak = before;
@@ -103,7 +107,8 @@ void app.whenReady().then(async () => {
       }
     }
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
-      distinct, lastPage, backMs, distantMs, dataMiB: mib(bytes), beforeMiB: mib(before), peakMiB: mib(peak), deltaMiB: mib(peak - before), first,
+      distinct, lastPage, adaptive, backMs, distantMs, dataMiB: mib(bytes), beforeMiB: mib(before),
+      peakMiB: mib(peak), deltaMiB: mib(peak - before), first,
     }));
   } finally {
     clearInterval(timer);

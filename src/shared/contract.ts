@@ -122,7 +122,14 @@ export const updateCheckSchema = updateConfigSchema.pick({ feedUrl: true }).part
 /** 全局唤起快捷键（Electron Accelerator），空字符串表示关闭；能否注册成功由桌面宿主最终判定。 */
 export const globalShortcutSchema = z.string().trim().max(64)
   .regex(/^(?:[A-Za-z0-9]+(?:\+[A-Za-z0-9]+)*)?$/u, '快捷键格式无效');
-export const desktopConfigSchema = z.object({ globalShortcut: globalShortcutSchema }).strict();
+const trayLowMemorySchema = z.object({
+  enabled: z.boolean(),
+  delaySeconds: z.number().int().min(60).max(3600),
+}).strict();
+export const desktopConfigSchema = z.object({
+  globalShortcut: globalShortcutSchema,
+  trayLowMemory: trayLowMemorySchema.optional(),
+}).strict();
 export const desktopConfigPatchSchema = desktopConfigSchema.partial().strict();
 const sceneFields = z.object({
   label, shortLabel: label.optional(), description: z.string().trim().max(4096).optional(),
@@ -1236,6 +1243,7 @@ export type CheckUpdateInput = z.input<typeof updateCheckSchema>;
 export type DesktopConfig = z.infer<typeof desktopConfigSchema>;
 export type DesktopConfigPatch = z.input<typeof desktopConfigPatchSchema>;
 export const DEFAULT_GLOBAL_SHORTCUT = 'Alt+Space';
+export const DEFAULT_TRAY_LOW_MEMORY = { enabled: false, delaySeconds: 300 } as const;
 export const DEFAULT_DESKTOP_CONFIG: Readonly<DesktopConfig> = { globalShortcut: DEFAULT_GLOBAL_SHORTCUT };
 export const DEFAULT_UPDATE_CONFIG: Readonly<UpdateConfig> = {
   feedUrl: 'https://github.com/fengcheng01/creaone/releases/latest/download/latest.json',
@@ -1890,6 +1898,12 @@ export interface CreaOneHostBridge {
   getRuntimeConfig(): Promise<RuntimeConfig>;
   pickDirectory(): Promise<string | null>;
   windowControl(action: 'minimize' | 'maximize' | 'close-to-tray'): Promise<void>;
+  /** 主进程在销毁工作台前请求保存草稿、当前会话和滚动位置。 */
+  onTraySleepPrepare?(listener: () => void | Promise<void>): () => void;
+  /** 后台任务状态或审批列表变化时触发轻量补全，替代未打开任务中心时的定时请求。 */
+  onActivityChanged?(listener: () => void): () => void;
+  /** 同步界面里的审批通知偏好，供窗口隐藏期间主进程独立提醒。 */
+  setApprovalNotifications?(enabled: boolean): Promise<boolean>;
   notifyApproval?(): Promise<boolean>;
   notifyStorage?(): Promise<boolean>;
   notificationStatus?(): Promise<NotificationStatus>;

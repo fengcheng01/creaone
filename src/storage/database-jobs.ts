@@ -5,7 +5,7 @@ import { ApiError } from '../shared/errors.ts';
 export type DatabaseJob =
   | { type: 'versionStorage'; sessionId: string; input: Input<'versionStorage'> }
   | { type: 'versionMove'; sessionId: string; input: Input<'versionMove'> }
-  | { type: 'page'; sessionId: string; kind: 'args' | 'output' | 'diff' | 'table'; id: string; query: string }
+  | { type: 'page'; sessionId: string; kind: 'args' | 'output' | 'diff' | 'table'; id: string; query: string; large?: boolean }
   | { type: 'versions'; sessionId: string; path: string }
   | { type: 'compare'; base?: string; sessionId: string; path: string; version: string;
       sheet?: string; page?: number; pageSize?: number }
@@ -36,6 +36,9 @@ type Request = {
   resolve(value: unknown): void;
   reject(error: Error): void;
 };
+
+/** 超过 16 MiB 的日志或 Diff 预览改用单路，避免两份顺序扫描同时持有大量临时窗口。 */
+export const LARGE_PREVIEW_BYTES = 16 * 1024 * 1024;
 
 // 每个线程只派发一个任务。队列留在主进程，先空闲的线程可以直接领取下一份产物。
 class Lane {
@@ -163,14 +166,16 @@ export class DatabaseJobs {
         }
       } else if (request.job.type === 'page') {
         const busy = this.pool.filter(p => p.current?.job.type === 'page');
+        const largeBusy = busy.filter(p => p.current?.job.type === 'page' && p.current.job.large).length;
         if (!busy.some(p => p.current?.key === request.key)) {
-          if (busy.length < 2) {
+          if (busy.length < 2 && (!request.job.large || largeBusy === 0)) {
             // 同线程正在索引时，等待当前记录结束并让出线程，避免换线程重读整份正文。
             const owner = this.pool.find(p => p.warm && p.tailKeys.has(request.key!));
             if (owner?.current?.job.type !== 'index') lane = owner && !owner.current ? owner : this.available();
-          } else if (request.first) {
+          } else if (request.first && !request.job.large) {
             // 同批打开多份产物时，请一个尚未发出首屏的任务先让出线程。
-            const donor = busy.filter(p => p.current?.first)[waiting++]?.current;
+            const donor = busy.filter(p =>
+              p.current?.first && p.current.job.type === 'page' && !p.current.job.large)[waiting++]?.current;
             if (donor?.flag) Atomics.store(donor.flag, 1, 1);
           }
         }
@@ -191,11 +196,11 @@ export class DatabaseJobs {
     }
     lane.release(request.job.type === 'index' ? 3000 : request.job.type === 'prepare' ? 15000 : undefined);
     if (deferred) {
-      // 首屏已送达。只允许已有的其他首屏插队，不能越过同一产物或整理。
+      // 首屏已送达。用户随后查看的页面优先于后台补齐缓存，整理仍需等待缓存写入。
       if (request.flag && Atomics.load(request.flag, 0)) request.reject(new ApiError(40901, '请求已取消'));
       else {
-        let at = 0;
-        while (this.pending[at]?.first && this.pending[at].key !== request.key) at++;
+        const compact = this.pending.findIndex(item => item.job.type === 'compact');
+        const at = compact >= 0 ? compact : this.pending.length;
         this.pending.splice(at, 0, request);
       }
     }

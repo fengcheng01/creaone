@@ -11,7 +11,7 @@ import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import { formatStepTime } from "../utils/chatUi";
 import { resolveWorkflowCurrentPhaseLabel } from "../utils/orchestration";
-import { issueLabels, summarizeActivity, taskBudgets } from "../utils/taskActivity";
+import { issueLabels, summarizeActivity, taskActivityPollInterval, taskBudgets } from "../utils/taskActivity";
 import "../styles/tasks.css";
 
 type Status = SessionActivity["status"];
@@ -136,20 +136,38 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyStale, setHistoryStale] = useState(false);
   const [notify, setNotify] = useState(() => localStorage.getItem(notificationKey) === "1");
+  const [pageVisible, setPageVisible] = useState(() => !document.hidden);
   const [target, setTarget] = useState<SessionActivity | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const lastPending = useRef(new Set<string>());
   const online = runtimeStatus === "online";
 
   useEffect(() => {
+    const syncVisibility = () => setPageVisible(!document.hidden);
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => document.removeEventListener("visibilitychange", syncVisibility);
+  }, []);
+
+  useEffect(() => {
+    void window.creaoneHost?.setApprovalNotifications?.(notify).catch(() => false);
+  }, [notify]);
+
+  useEffect(() => {
     if (!online) {
       setRows([]);
       return;
     }
+    // 窗口隐藏后不拉取完整活动列表；待审批提醒改由主进程按运行时事件独立发送。
+    if (!pageVisible) return;
     let disposed = false;
     let running = false;
+    let queued = false;
     const refresh = async () => {
-      if (disposed || running) return;
+      if (disposed) return;
+      if (running) {
+        queued = true;
+        return;
+      }
       running = true;
       try {
         const next = await apiClient.listActivity(visible);
@@ -160,7 +178,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
           r.approvalIds.length ? r.approvalIds : [r.workflowId ?? r.sessionId]);
         const fresh = ids.some((id) => !lastPending.current.has(id));
         lastPending.current = new Set(ids);
-        if (fresh && notify && !document.hasFocus()) {
+        if (fresh && notify && !document.hasFocus() && document.visibilityState !== "hidden") {
           const sent = await window.creaoneHost?.notifyApproval?.().catch(() => false);
           if (!sent && !disposed) pushToast("未能发送桌面通知，请检查系统通知设置", "error");
         }
@@ -168,20 +186,27 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         if (!disposed) setStale(true);
       } finally {
         running = false;
+        if (queued && !disposed) {
+          queued = false;
+          void refresh();
+        }
       }
     };
     void refresh();
-    const timer = window.setInterval(refresh, 3000);
+    const unsubscribeActivity = window.creaoneHost?.onActivityChanged?.(() => void refresh());
+    const pollMs = taskActivityPollInterval(visible, Boolean(unsubscribeActivity));
+    const timer = pollMs === null ? undefined : window.setInterval(() => void refresh(), pollMs);
     window.addEventListener("focus", refresh);
     return () => {
       disposed = true;
-      clearInterval(timer);
+      if (timer !== undefined) clearInterval(timer);
+      unsubscribeActivity?.();
       window.removeEventListener("focus", refresh);
     };
-  }, [online, runtimeBaseUrl, visible, notify, pendingApprovals, pushToast]);
+  }, [online, runtimeBaseUrl, visible, pageVisible, notify, pendingApprovals, pushToast]);
 
   useEffect(() => {
-    if (!visible || view !== "history" || !online) return;
+    if (!visible || view !== "history" || !online || !pageVisible) return;
     let disposed = false;
     let running = false;
     const refresh = async (initial = false) => {
@@ -209,7 +234,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [visible, view, online, runtimeBaseUrl, range]);
+  }, [visible, view, online, pageVisible, runtimeBaseUrl, range]);
 
   const bySession = useMemo(() => new Map(rows.map((r) => [r.sessionId, r])), [rows]);
   const sorted = useMemo(() => {

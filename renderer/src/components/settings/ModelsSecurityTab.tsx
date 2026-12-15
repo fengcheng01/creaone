@@ -6,6 +6,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import type {
   ApiType,
   DefaultPermissionMode,
+  DesktopConfig,
   DiscoveredModelItem,
   ModelProvider
 } from "../../types/contract";
@@ -17,7 +18,7 @@ import {
   HARD_DENY_GUARDRAILS,
   normalizeDefaultPermissionMode
 } from "../../utils/permissions";
-import { DEFAULT_GLOBAL_SHORTCUT } from "../../types/contract";
+import { DEFAULT_GLOBAL_SHORTCUT, DEFAULT_TRAY_LOW_MEMORY } from "../../types/contract";
 import {
   formatContextWindowTag
 } from "../../utils/telemetry";
@@ -193,7 +194,9 @@ export const ModelsSecurityTab: React.FC = () => {
     saveAgentConfig,
     desktopConfig,
     savingGlobalShortcut,
+    savingTrayLowMemory,
     saveGlobalShortcut,
+    saveTrayLowMemory,
     pushToast
   } = useWorkbench();
 
@@ -230,6 +233,18 @@ export const ModelsSecurityTab: React.FC = () => {
 
   const handleToggleShortcut = async (enabled: boolean) => {
     await saveGlobalShortcut(enabled ? DEFAULT_GLOBAL_SHORTCUT : "");
+  };
+
+  // ---------------- 托盘低内存 ----------------
+  const savedTray = desktopConfig?.trayLowMemory ?? DEFAULT_TRAY_LOW_MEMORY;
+  const [trayDraft, setTrayDraft] = useState<NonNullable<DesktopConfig["trayLowMemory"]>>(savedTray);
+  useEffect(() => {
+    setTrayDraft({ enabled: savedTray.enabled, delaySeconds: savedTray.delaySeconds });
+  }, [savedTray.enabled, savedTray.delaySeconds]);
+  const trayDirty = trayDraft.enabled !== savedTray.enabled || trayDraft.delaySeconds !== savedTray.delaySeconds;
+  const handleSaveTrayLowMemory = async (event: React.FormEvent) => {
+    event.preventDefault();
+    await saveTrayLowMemory(trayDraft);
   };
 
   // ---------------- Magpie 路由管理状态 ----------------
@@ -768,6 +783,60 @@ export const ModelsSecurityTab: React.FC = () => {
           </>
         ) : (
           <div style={{ fontSize: 12, color: "var(--text-muted)" }}>全局唤起快捷键仅在桌面端可用。</div>
+        )}
+      </form>
+
+      <form className="ext-card" onSubmit={(event) => void handleSaveTrayLowMemory(event)}>
+        <div className="ext-top">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong>托盘低内存模式</strong>
+            <span className="source-tag builtin">
+              {savedTray.enabled ? `隐藏 ${Math.round(savedTray.delaySeconds / 60)} 分钟后释放` : "当前关闭"}
+            </span>
+          </div>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+          关闭窗口并隐藏到托盘一段时间后，先保存输入草稿、当前会话和聊天位置，再释放工作台界面。
+          本地 Runtime、后台 Agent、消息队列和待审批任务继续运行，不会因为释放界面而停止。
+        </div>
+        {window.creaoneHost ? (
+          <>
+            <div className="form-grid">
+              <label className="about-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={trayDraft.enabled}
+                  onChange={(event) => setTrayDraft((prev) => ({ ...prev, enabled: event.target.checked }))}
+                  style={{ accentColor: "var(--accent)" }}
+                />
+                <span>启用托盘低内存模式</span>
+              </label>
+              <label className="form-field">
+                <span className="form-label">隐藏后等待时间</span>
+                <select
+                  className="form-input"
+                  value={trayDraft.delaySeconds}
+                  disabled={!trayDraft.enabled}
+                  onChange={(event) => setTrayDraft((prev) => ({ ...prev, delaySeconds: Number(event.target.value) }))}
+                >
+                  <option value={60}>1 分钟</option>
+                  <option value={300}>5 分钟</option>
+                  <option value={900}>15 分钟</option>
+                  <option value={1800}>30 分钟</option>
+                </select>
+              </label>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+              <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                从托盘重新打开时会恢复界面；后台运行和审批提醒不受影响。
+              </span>
+              <button type="submit" className="btn btn-accent" disabled={!trayDirty || savingTrayLowMemory}>
+                {savingTrayLowMemory ? "保存中…" : "保存托盘设置"}
+              </button>
+            </div>
+          </>
+        ) : (
+          <div style={{ fontSize: 12, color: "var(--text-muted)" }}>托盘低内存模式仅在桌面端可用。</div>
         )}
       </form>
 

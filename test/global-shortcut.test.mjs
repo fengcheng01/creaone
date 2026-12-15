@@ -107,6 +107,18 @@ test('桌面配置接口保存全局唤起快捷键并在重启后恢复', { tim
   await runtime.close();
   runtime = await startRuntime({ host: createKeychain(), home });
   assert.deepEqual(await api(config), { globalShortcut: 'Ctrl+Alt+C' });
-  assert.deepEqual(await api(config, 'PATCH', { globalShortcut: '' }), { globalShortcut: '' });
+  assert.deepEqual(await api(config, 'PATCH', { trayLowMemory: { enabled: true, delaySeconds: 900 } }), {
+    globalShortcut: 'Ctrl+Alt+C', trayLowMemory: { enabled: true, delaySeconds: 900 }
+  });
+  for (const invalid of [
+    { trayLowMemory: { enabled: true, delaySeconds: 10 } },
+    { trayLowMemory: { enabled: 'yes', delaySeconds: 300 } },
+  ]) {
+    assert.equal((await raw(config, 'PATCH', invalid)).code, 40001);
+  }
+  assert.deepEqual(await api(config, 'PATCH', { globalShortcut: '' }), {
+    globalShortcut: '', trayLowMemory: { enabled: true, delaySeconds: 900 }
+  });
   assert.equal(runtime.desktopConfig().globalShortcut, '');
+  assert.deepEqual(runtime.desktopConfig().trayLowMemory, { enabled: true, delaySeconds: 900 });
 });

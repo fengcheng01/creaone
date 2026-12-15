@@ -88,6 +88,13 @@ import {
   useComposerText
 } from "../stores/composerDrafts";
 import {
+  captureChatScroll,
+  clearTraySnapshot,
+  patchTraySnapshot,
+  readTraySnapshot,
+  restoreChatScroll
+} from "../utils/traySnapshot";
+import {
   timelineTimestamps,
   splitAssistantOutput,
   copyTextToClipboard,
@@ -1571,6 +1578,7 @@ export const ChatStage: React.FC = () => {
   /** 仅当用户停留在底部附近时才自动跟随新消息；用户上滚查看历史时不被强制拉回底部 */
   const chatStickToBottomRef = useRef(true);
   const chatPrevSessionRef = useRef<string | undefined>(undefined);
+  const trayRestoreAttemptedRef = useRef<string | null>(null);
   const [historyJumps, setHistoryJumps] = useState<"hidden" | "latest" | "both">("hidden");
   const [jumpId, setJumpId] = useState<string | null>(null);
   useLayoutEffect(() => {
@@ -1619,11 +1627,31 @@ export const ChatStage: React.FC = () => {
     chatStickToBottomRef.current = toLatest && !smooth;
     el.scrollTo({ top, behavior: smooth ? "smooth" : "instant" });
   };
+  useEffect(() => {
+    return window.creaoneHost?.onTraySleepPrepare?.(() => {
+      const el = chatScrollRef.current;
+      const sessionId = activeSession?.id;
+      if (!el || !sessionId) return;
+      patchTraySnapshot({ scroll: captureChatScroll(sessionId, el) });
+    });
+  }, [activeSession?.id]);
   useLayoutEffect(() => {
     const el = chatScrollRef.current;
     if (!el) return;
     const sessionChanged = chatPrevSessionRef.current !== activeSession?.id;
     chatPrevSessionRef.current = activeSession?.id;
+    if (!loadingSessionData && activeSession?.id && trayRestoreAttemptedRef.current !== activeSession.id) {
+      const snapshot = readTraySnapshot();
+      trayRestoreAttemptedRef.current = activeSession.id;
+      if (snapshot?.scroll?.sessionId === activeSession.id) {
+        restoreChatScroll(el, snapshot.scroll);
+        chatStickToBottomRef.current = snapshot.scroll.atBottom;
+        const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+        setHistoryJumps(gap < 120 ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
+        clearTraySnapshot();
+        return;
+      }
+    }
     if (sessionChanged || loadingSessionData) {
       chatStickToBottomRef.current = true;
       setHistoryJumps("hidden");

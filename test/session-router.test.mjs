@@ -478,6 +478,8 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
   let runtime;
   try {
     runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data'), externalHarnesses: [fake('claude-code'), fake('codex')] });
+    const activityChanges = [];
+    runtime.subscribeActivity(change => activityChanges.push(change));
     const { baseUrl, token } = runtime.config;
     const raw = (path, method = 'GET', body) => fetch(baseUrl + path, {
       method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
@@ -500,6 +502,7 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
         if (frame.data.turnId !== data.turnId) continue;
         if (frame.type === 'turn_started') assert.equal(frame.data.harnessId, id);
         if (frame.type === 'approval_required') {
+          assert.ok(runtime.pendingApprovalIds().includes(frame.data.approvalId));
           assert.equal((await api(path + '/harness', 'POST', { harnessId: 'codex' })).code, 40301);
           if (abort) assert.equal((await api(path + '/abort', 'POST', {})).data.aborted, true);
           else assert.equal((await api('/approvals/' + frame.data.approvalId + '/resolve', 'POST', { decision: 'allow_once' })).code, 0);
@@ -510,6 +513,8 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
       assert.fail('缺少轮次结束事件');
     };
     assert.equal(await turn('claude-code', '第一问'), 'stop');
+    assert.equal(runtime.pendingApprovalIds().length, 0);
+    assert.ok(activityChanges.some(change => change.approvalsChanged));
     const longPrompt = '第二问' + '验'.repeat(15_000) + '本轮要求的结尾';
     assert.equal(await turn('codex', longPrompt), 'stop');
     assert.match(requests[0].systemAppend, /保留旧数据/u);

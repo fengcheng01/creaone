@@ -2,6 +2,22 @@ type Host = import('../src/shared/contract.ts').CreaOneHostBridge;
 type Progress = import('../src/shared/contract.ts').UpdateDownloadProgress;
 const { contextBridge, ipcRenderer } = require('electron') as typeof import('electron');
 
+const activityListeners = new Set<() => void>();
+const traySleepListeners = new Set<() => void | Promise<void>>();
+
+ipcRenderer.on('creaone:activity-changed', () => {
+  for (const listener of activityListeners) {
+    try { listener(); } catch { /* 单个界面订阅失败不影响其它订阅方 */ }
+  }
+});
+
+ipcRenderer.on('creaone:prepare-tray-sleep', (_event, requestId: unknown) => {
+  const tasks = [...traySleepListeners].map(listener => Promise.resolve().then(listener));
+  void Promise.allSettled(tasks).then(results => {
+    ipcRenderer.send('creaone:tray-sleep-ready', requestId, results.every(result => result.status === 'fulfilled'));
+  });
+});
+
 const bridge: Host = {
   saveVersionAs: (...args) => ipcRenderer.invoke('creaone:save-version-as', ...args),
   saveDiffAs: (...args) => ipcRenderer.invoke('creaone:save-diff-as', ...args),
@@ -12,6 +28,15 @@ const bridge: Host = {
   getRuntimeConfig: () => ipcRenderer.invoke('creaone:runtime'),
   pickDirectory: () => ipcRenderer.invoke('creaone:directory'),
   windowControl: action => ipcRenderer.invoke('creaone:window', action),
+  onTraySleepPrepare: listener => {
+    traySleepListeners.add(listener);
+    return () => traySleepListeners.delete(listener);
+  },
+  onActivityChanged: listener => {
+    activityListeners.add(listener);
+    return () => activityListeners.delete(listener);
+  },
+  setApprovalNotifications: enabled => ipcRenderer.invoke('creaone:approval-notifications', enabled),
   notifyApproval: () => ipcRenderer.invoke('creaone:notify-approval'),
   notifyStorage: () => ipcRenderer.invoke('creaone:notify-storage'),
   notificationStatus: () => ipcRenderer.invoke('creaone:notification-status'),

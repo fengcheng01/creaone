@@ -340,6 +340,29 @@ test('首屏让出时取消不会重新入队或残留缓存', async t => {
   } finally { await jobs.close(); }
 });
 
+test('超大体量预览只占一路，小产物继续使用第二个预览线程', async t => {
+  const { db, home, id } = fixture(t);
+  const owners = Array.from({ length: 3 }, (_, i) =>
+    db.append(id, 'tool', 'tool_result', { output: '体量-' + i + '\n' + 'x'.repeat(2200000) + 'End' + i }));
+  const jobs = new DatabaseJobs(home);
+  const post = t.mock.method(Worker.prototype, 'postMessage');
+  const requests = () => post.mock.calls.filter(c => c.arguments[0]?.job);
+  const page = (owner, large) => jobs.run({
+    type: 'page', sessionId: id, kind: 'output', id: owner, query: 'page=0', ...(large ? { large: true } : {}),
+  });
+  try {
+    const firstLarge = page(owners[0], true);
+    const secondLarge = page(owners[1], true);
+    const small = page(owners[2], false);
+    const started = requests();
+    assert.equal(started.filter(call => call.arguments[0].job.large).length, 1);
+    assert.equal(started.length, 2);
+    await Promise.all([firstLarge, secondLarge, small]);
+    assert.equal(new Set(requests().map(call => call.this)).size, 2);
+    assert.ok(db.artifactBytes(id, 'output', owners[0], 'page=0') > 2_000_000);
+  } finally { await jobs.close(); }
+});
+
 test('长历史预热只创建一个轻量线程，首次预览复用该线程，关闭后不再启动', async t => {
   const { db, id, home } = fixture(t);
   const owner = db.append(id, 'tool', 'tool_result', { output: '长日志🌱'.repeat(320000) });

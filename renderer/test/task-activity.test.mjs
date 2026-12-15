@@ -3,7 +3,9 @@ import test from "node:test";
 import {
   isTaskHistoryRange, summarizeTaskHistory, taskHistoryRangeMs, taskHistoryTrend
 } from "../../common/task-history.ts";
-import { summarizeActivity, taskBudgets } from "../src/utils/taskActivity.ts";
+import {
+  TASK_ACTIVITY_FALLBACK_POLL_MS, TASK_ACTIVITY_POLL_MS, summarizeActivity, taskActivityPollInterval, taskBudgets
+} from "../src/utils/taskActivity.ts";
 
 const usage = { elapsedMs: 5000, inputTokens: 10, outputTokens: 15, calls: 2, partialCalls: 0, tokenLimit: 100, timeLimitMs: 0 };
 
@@ -86,4 +88,11 @@ test("任务历史趋势按范围分桶，范围外样本不会进入图表", ()
   assert.equal(taskHistoryRangeMs["30d"], 30 * 24 * hour);
   assert.equal(isTaskHistoryRange("24h"), true);
   assert.equal(isTaskHistoryRange("90d"), false);
+});
+
+test("任务中心打开时实时刷新，关闭面板后桌面端的事件通道替代轮询", () => {
+  assert.equal(taskActivityPollInterval(true, true), TASK_ACTIVITY_POLL_MS);
+  assert.equal(taskActivityPollInterval(true, false), TASK_ACTIVITY_POLL_MS);
+  assert.equal(taskActivityPollInterval(false, true), null);
+  assert.equal(taskActivityPollInterval(false, false), TASK_ACTIVITY_FALLBACK_POLL_MS);
 });

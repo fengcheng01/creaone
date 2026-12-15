@@ -24,6 +24,7 @@
     "benchmark:search": "npm run build:main && electron scripts/benchmark-search.mjs",
     "benchmark:writes": "npm run build:main && electron scripts/benchmark-writes.mjs",
     "benchmark:large": "npm run build && electron scripts/benchmark-large.mjs",
+    "benchmark:desktop": "node scripts/benchmark-desktop.mjs",
     "benchmark:artifacts": "npm run build && electron scripts/benchmark-history.mjs --artifacts",
     "benchmark:history": "npm run build && electron scripts/benchmark-history.mjs",
     "verify:browser-host": "npm run build:main && electron scripts/verify-browser-host.mjs",

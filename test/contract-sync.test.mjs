@@ -7,4 +7,5 @@ test('前后端契约中手工保留的运行时常量保持一致', async () =>
   const renderer = await import('../renderer/src/types/contract.ts');
   assert.deepEqual(renderer.DEFAULT_AGENT_CONFIG, runtime.DEFAULT_AGENT_CONFIG);
   assert.equal(renderer.DEFAULT_GLOBAL_SHORTCUT, runtime.DEFAULT_DESKTOP_CONFIG.globalShortcut);
+  assert.deepEqual(renderer.DEFAULT_TRAY_LOW_MEMORY, runtime.DEFAULT_TRAY_LOW_MEMORY);
 });

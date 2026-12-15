@@ -2,7 +2,7 @@
 import type * as Wire from "../../../src/shared/contract.ts";
 import type {
   AgentRuntimeConfig, AttachmentMeta, CreaOneHostBridge, HandoffMode, HarnessId,
-  OrchestrationProfile, RightTabType, SceneConfig, SceneType, SessionStats, WorkflowGraphRecord, WorkflowRun,
+  DesktopConfig, OrchestrationProfile, RightTabType, SceneConfig, SceneType, SessionStats, WorkflowGraphRecord, WorkflowRun,
 } from "../../../src/shared/contract.ts";
 export type {
   AcpHarnessPreset, AgentRuntimeConfig, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, ApiType,
@@ -130,6 +130,12 @@ export const DEFAULT_AGENT_CONFIG: AgentRuntimeConfig = {
 
 /** 默认全局唤起快捷键，与运行时契约保持一致 */
 export const DEFAULT_GLOBAL_SHORTCUT = "Alt+Space";
+
+/** 默认托盘低内存策略：关闭，保留现有常驻行为 */
+export const DEFAULT_TRAY_LOW_MEMORY: NonNullable<DesktopConfig["trayLowMemory"]> = {
+  enabled: false,
+  delaySeconds: 300
+};
 
 /** 会话列表分组视图模式 */
 export type SessionGroupMode = "space" | "time";

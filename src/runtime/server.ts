@@ -18,13 +18,13 @@ import {
 } from '../shared/contract.ts';
 import type {
   ApiResponse, ArtifactPreview, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig,
-  SessionStats, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
+  SessionStats, StreamEvents, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
 } from '../shared/contract.ts';
 import { isTaskHistoryRange } from '../../common/task-history.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
-import { DatabaseJobs } from '../storage/database-jobs.ts';
+import { DatabaseJobs, LARGE_PREVIEW_BYTES } from '../storage/database-jobs.ts';
 import { cachedTableExport } from '../storage/artifact-blocks.ts';
 import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../storage/artifact-view.ts';
 import { publicAgentTask, Store } from '../storage/db.ts';
@@ -93,6 +93,10 @@ export interface Runtime {
   config: RuntimeConfig;
   /** 桌面宿主启动时据此注册全局唤起快捷键。 */
   desktopConfig(): DesktopConfig;
+  /** 轻量返回当前待审批 ID，供托盘隐藏期间去重提醒，不查询数据库。 */
+  pendingApprovalIds(): string[];
+  /** 任务状态或审批发生可观察变化时通知桌面宿主，不携带高频流式正文。 */
+  subscribeActivity(listener: (change: { approvalsChanged: boolean }) => void): () => void;
   saveVersionAs(sid: string, path: string, version: string, digest: string, destination: string): Promise<void>;
   saveDiffAs(sid: string, path: string, version: string, versionHash: string, currentHash: string,
     destination: string, base?: string, sheet?: string, query?: string, fields?: VersionDiffExportField[],
@@ -186,11 +190,41 @@ export async function startRuntime({
   home = realpathSync.native(home);
   const store = new Store(home);
   const jobs = new DatabaseJobs(home);
+  const largePreviewCache = new Map<string, boolean>();
+  function isLargePreview(sessionId: string, kind: 'args' | 'output' | 'diff' | 'table', id: string, query: string) {
+    const params = new URLSearchParams(query);
+    const key = JSON.stringify([sessionId, kind, id,
+      kind === 'diff' ? [params.get('source'), params.get('path')] : null]);
+    const cached = largePreviewCache.get(key);
+    if (cached !== undefined) return cached;
+    const bytes = store.artifactBytes(sessionId, kind, id, query);
+    const large = bytes !== undefined && bytes >= LARGE_PREVIEW_BYTES;
+    if (largePreviewCache.size >= 256) largePreviewCache.delete(largePreviewCache.keys().next().value!);
+    largePreviewCache.set(key, large);
+    return large;
+  }
   let compacting = false;
   let mutations = 0;
   let storageCleanupPending = false;
   const attachments = new AttachmentStore(home);
   const streams = new EventStreams();
+  const activityListeners = new Set<(change: { approvalsChanged: boolean }) => void>();
+  const activityEvents = new Set<keyof StreamEvents>([
+    'queue_changed', 'workflow_updated', 'task_dispatched', 'task_completed', 'task_merged', 'task_discarded',
+    'turn_started', 'turn_completed', 'turn_error', 'turn_metrics', 'approval_required', 'approval_resolved',
+    'snapshot_created', 'session_title_updated', 'harness_switched',
+  ]);
+  const emitActivity = (approvalsChanged = false) => {
+    for (const listener of activityListeners) {
+      try { listener({ approvalsChanged }); } catch { /* 宿主订阅失败不影响运行时事件 */ }
+    }
+  };
+  const publishAll: Publish = (type, data, replayTurnId, eventId) => {
+    streams.publish(type, data, replayTurnId, eventId);
+    if (activityEvents.has(type) || (type === 'tool_result' && 'ok' in data && data.ok === false)) {
+      emitActivity(type === 'approval_required' || type === 'approval_resolved');
+    }
+  };
   const snapshots = new Snapshots(store, home);
   const checkpoints = new GitCheckpoints(store, home);
   const models = new Models(store, host);
@@ -219,7 +253,7 @@ export async function startRuntime({
   const island = new IslandBridge(islandBridgePath);
   const gate = persistentPermissionGate(store, (type, data) => {
     if (type === 'approval_required' && 'sessionId' in data) queues.pause(data.sessionId, '需要审批，处理后请手动继续');
-    streams.publish(type, data);
+    publishAll(type, data);
   }, pending => island.syncPendingApprovals(pending));
   const publishTurn: Publish = (type, data, replayTurnId, eventId) => {
     if ('sessionId' in data) {
@@ -253,10 +287,10 @@ export async function startRuntime({
       }
     }
     if (type === 'tool_result') scheduleIndex();
-    streams.publish(type, data, replayTurnId, eventId);
+    publishAll(type, data, replayTurnId, eventId);
   };
   const budgets: TaskBudgets = new TaskBudgets({
-    store, gate, publish: streams.publish,
+    store, gate, publish: publishAll,
     stop({ sessionId, turnId }) {
       if (pipeline.isTurnActive(sessionId, turnId)) void pipeline.abortSessionRuns(sessionId);
       else if (agent.activeTurnId(sessionId) === turnId) void agent.abort(sessionId);
@@ -336,7 +370,7 @@ export async function startRuntime({
   // 跨引擎统一的会话标题自动总结服务（内置引擎 / 外部引擎 / 编排流水线共用，关闭前统一等待）。
   const titles = new SessionTitleService({ store, models, publish: publishTurn, signal: shutdown.signal });
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
-    store, registry, checkpoints, gate, budgets, publish: streams.publish, home, island,
+    store, registry, checkpoints, gate, budgets, publish: publishAll, home, island,
     ...(Number(process.env.CREAONE_WORKER_TIMEOUT_MS) > 0 ? { workerTimeoutMs: Number(process.env.CREAONE_WORKER_TIMEOUT_MS) } : {}),
     ...(Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) > 0 ? { workerIdleTimeoutMs: Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) } : {}),
     isMasterActive: context => agent.isMasterActive(context) ||
@@ -353,7 +387,7 @@ export async function startRuntime({
     },
   });
   const pipeline = new WorkflowPipelineEngine({
-    store, registry, orchestrator, publish: streams.publish, island, titles, attachments,
+    store, registry, orchestrator, publish: publishAll, island, titles, attachments,
     assertSessionIdle(id) {
       assertSessionAvailable(id);
       if (queues.get(id).items.length) throw new ApiError(40301, '请先处理待发送指令再启动流水线');
@@ -361,7 +395,7 @@ export async function startRuntime({
     },
   });
   const queues: MessageQueues = new MessageQueues({
-    store, agent, publish: streams.publish, hasPending: id => gate.hasPending(id),
+    store, agent, publish: publishAll, hasPending: id => gate.hasPending(id),
     acceptsInstruction: (id, turnId, input) => agent.acceptsInstruction(id, turnId, input),
     checkAvailable(id) {
       assertSessionAvailable(id);
@@ -548,7 +582,7 @@ export async function startRuntime({
       const stats: SessionStats = { ...session.stats, contextWindow: resolution.tokens, contextWindowSource: resolution.source };
       store.updateSessionStats(session.id, stats);
       const turnId = agent.activeTurnId(session.id) ?? pipeline.activeTurnId(session.id) ?? store.latestEventTurnId(session.id) ?? '';
-      streams.publish('turn_metrics', { sessionId: session.id, turnId, stats });
+      publishAll('turn_metrics', { sessionId: session.id, turnId, stats });
     }
   }
 
@@ -837,7 +871,7 @@ export async function startRuntime({
           // 手动改名（title_auto 已置 0）写入时间线并广播，异步自动总结此后不得覆盖。
           const event = { sessionId: id, title: updated.title };
           store.append(id, 'system', 'session_title_updated', event);
-          streams.publish('session_title_updated', event);
+          publishAll('session_title_updated', event);
         }
         return send(res, updated);
       }
@@ -870,6 +904,7 @@ export async function startRuntime({
       }
       if (count === 4 && id && nested && method === 'GET') {
         if (url.searchParams.has('page') && (action === 'args' || action === 'output' || action === 'table' || action === 'diff')) {
+          const query = url.searchParams.toString();
           const preview = req.headers.accept === 'application/x-ndjson' ? (value: ArtifactPreview) => {
             if (res.destroyed) return;
             store.session(id);
@@ -877,7 +912,10 @@ export async function startRuntime({
             res.write(JSON.stringify({ preview: value }) + '\n');
           } : undefined;
           try {
-            const result = await queryDatabase(res, { type: 'page', sessionId: id, kind: action, id: nested, query: url.searchParams.toString() }, preview);
+            const result = await queryDatabase(res, {
+              type: 'page', sessionId: id, kind: action, id: nested, query,
+              large: isLargePreview(id, action, nested, query),
+            }, preview);
             store.session(id);
             if (!res.headersSent) return send(res, result);
             res.end(JSON.stringify({ code: 0, message: 'ok', data: result }) + '\n');
@@ -1395,6 +1433,11 @@ export async function startRuntime({
   return {
     config: { baseUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + prefix, token },
     desktopConfig: () => store.desktopConfig(),
+    pendingApprovalIds: () => gate.listPending().map(row => row.approvalId),
+    subscribeActivity(listener) {
+      activityListeners.add(listener);
+      return () => { activityListeners.delete(listener); };
+    },
     async saveVersionAs(sid, path, version, digest, destination) {
       const saved = await jobs.run({ type: 'versionBytes', sessionId: sid, path, version }) as { target: string; bytes: Uint8Array };
       const { workspaceId } = store.session(sid);
@@ -1506,6 +1549,7 @@ export async function startRuntime({
         clearTimeout(retentionTimer);
         sourceWarmup?.abort();
         streams.close();
+        activityListeners.clear();
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
         server.closeAllConnections();
         try {
