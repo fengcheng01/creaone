@@ -84,7 +84,7 @@ export const WORKFLOW_MODE_OPTIONS: Array<{
     id: "full",
     label: "全栈闭环",
     shortLabel: "全栈",
-    description: "规划 -> 人工门禁 -> 前后端并行 Worktree 实现与合并 -> 只读审测与返工",
+    description: "规划 -> 人工门禁 -> 按依赖实现与合并 -> 只读审测与返工",
     involvedRoles: ["planner", "frontend", "backend", "reviewer"]
   },
   {
@@ -421,6 +421,10 @@ export function resolveWorkflowStatusMeta(status: WorkflowRunStatus): {
 /** 解析熔断原因中文说明 */
 export function resolveWorkflowHaltReasonLabel(reason: WorkflowHaltReason | null): string {
   switch (reason) {
+    case "revision_limit":
+      return "重新规划次数已用尽，任务已停止";
+    case "route_blocked":
+      return "本轮问题需要人工处理，已停止自动返工";
     case "contract_conflict":
       return "审测发现跨端接口契约冲突，已自动熔断并交由人工裁决";
     case "repeated_error":
@@ -592,7 +596,7 @@ export function resolveWorkflowPhaseSteps(run: WorkflowRun): WorkflowPhaseStepIt
     approvalState = "skipped";
   } else if (run.status === "awaiting_approval") {
     approvalState = "active";
-  } else if (run.haltReason === "user_rejected") {
+  } else if (run.haltReason === "user_rejected" || run.haltReason === "revision_limit") {
     approvalState = "warning";
   } else if (hasImplemented || (hasPlanned && (run.status === "implementing" || run.status === "reviewing" || run.status === "fixing" || run.status === "completed"))) {
     approvalState = "done";
@@ -610,7 +614,7 @@ export function resolveWorkflowPhaseSteps(run: WorkflowRun): WorkflowPhaseStepIt
     implementingState = "done";
   } else if (run.haltReason === "merge_conflict") {
     implementingState = "error";
-  } else if (!isWorkflowRunActive(run.status) && !hasReviewed && (hasPlanned || skipPlanning) && run.haltReason !== "user_rejected") {
+  } else if (!isWorkflowRunActive(run.status) && !hasReviewed && (hasPlanned || skipPlanning) && run.haltReason !== "user_rejected" && run.haltReason !== "revision_limit") {
     implementingState = terminalFailState;
   }
 
@@ -626,7 +630,7 @@ export function resolveWorkflowPhaseSteps(run: WorkflowRun): WorkflowPhaseStepIt
     run.status === "halted" &&
     (run.haltReason === "contract_conflict" ||
       run.haltReason === "repeated_error" ||
-      run.haltReason === "max_rounds_exceeded")
+      run.haltReason === "route_blocked" || run.haltReason === "max_rounds_exceeded")
   ) {
     reviewingState = "warning";
   } else if (hasReviewed && run.status === "failed") {

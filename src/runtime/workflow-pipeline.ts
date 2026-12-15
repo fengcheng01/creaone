@@ -11,7 +11,8 @@ import type {
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles } from '../shared/orchestration-profile.ts';
-import { workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
+import { fixTargets, implementationGroups, participants, remainingRevisions, type Implementer as ImplementationRole } from '../../common/workflow-routing.ts';
+import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
 import { detectGitRepo } from '../storage/git-checkpoints.ts';
 import { normalizeAttachments } from './attachment-prompt.ts';
@@ -23,13 +24,9 @@ import { SessionTitleService } from './session-title.ts';
 
 export { DEFAULT_ORCHESTRATION_PROFILE, ORCHESTRATION_PRESETS } from '../shared/orchestration-profile.ts';
 
-type ImplementationRole = 'frontend' | 'backend';
-const implementationRoles: Record<WorkflowRunMode, ImplementationRole[]> = {
-  full: ['frontend', 'backend'], frontend_only: ['frontend'], backend_only: ['backend'], review_only: ['frontend', 'backend'],
-};
-
-function participatingRoles(mode: WorkflowRunMode): OrchestrationRoleId[] {
-  return mode === 'review_only' ? ['reviewer', ...implementationRoles[mode]] : ['planner', ...implementationRoles[mode], 'reviewer'];
+function participatingRoles(mode: WorkflowRunMode, graph?: WorkflowRun['graphSnapshot']): OrchestrationRoleId[] {
+  if (mode !== 'review_only') return ['planner', ...participants(mode), 'reviewer'];
+  return ['reviewer', ...participants(mode).filter(role => fixTargets(graph, mode, [role]) !== null)];
 }
 
 const haltMessages: Record<WorkflowHaltReason, string> = {
@@ -38,6 +35,8 @@ const haltMessages: Record<WorkflowHaltReason, string> = {
   max_rounds_exceeded: '已达到审测轮次上限',
   merge_conflict: '合并工作树时发生冲突',
   user_rejected: '用户拒绝了实施计划',
+  revision_limit: '已达重新规划上限，未进入实现阶段',
+  route_blocked: '当前执行规则或模式不允许自动处理本轮问题，请人工核对',
 };
 
 const now = () => new Date().toISOString();
@@ -223,6 +222,27 @@ function reviewMarkdown(review: WorkflowReviewRound) {
 }
 
 type RunEnd = { status: 'completed' | 'halted' | 'failed' | 'cancelled'; haltReason?: WorkflowHaltReason; errorMessage?: string };
+function reviewDecision(run: WorkflowRun, review: WorkflowReviewRound, previous?: WorkflowReviewRound):
+  { end: RunEnd } | { end?: undefined; roles: ImplementationRole[] } {
+  const { graphSnapshot: graph, profileSnapshot: profile } = run;
+  const issues = review.issues.filter(unresolved);
+  if (review.passed && !issues.length) return { end: { status: 'completed' } };
+  if (graph && !graph.execution && workflowRoleNode(graph, 'reviewer')?.onFail === 'block' && issues.length) {
+    return { end: { status: 'halted', haltReason: 'max_rounds_exceeded', errorMessage: '图审测策略配置为失败即阻断' } };
+  }
+  if (profile.haltOnContractConflict && issues.some(issue => issue.owner === 'contract')) {
+    return { end: { status: 'halted', haltReason: 'contract_conflict' } };
+  }
+  const key = fingerprint(review);
+  if (profile.haltOnRepeatedError && previous && key && key === fingerprint(previous)) {
+    return { end: { status: 'halted', haltReason: 'repeated_error' } };
+  }
+  const roles = fixTargets(graph, run.mode, issues.map(issue => issue.owner));
+  if (!roles || (graph?.execution && !roles.length)) return { end: { status: 'halted', haltReason: 'route_blocked' } };
+  if (run.round >= run.maxRounds) return { end: { status: 'halted', haltReason: 'max_rounds_exceeded' } };
+  return { roles };
+}
+
 type Execution = {
   run: WorkflowRun;
   context: OrchestratorContext;
@@ -274,7 +294,7 @@ export class WorkflowPipelineEngine {
 
   usesHarness(id: HarnessId) {
     return [...this.active.values()].some(({ run }) =>
-      participatingRoles(run.mode).some(role => run.profileSnapshot.roles[role].harnessId === id));
+      participatingRoles(run.mode, run.graphSnapshot).some(role => run.profileSnapshot.roles[role].harnessId === id));
   }
 
   private async probe(id: HarnessId) {
@@ -290,7 +310,7 @@ export class WorkflowPipelineEngine {
     return { name: id, defaultModel: '', available: false, authenticated: false, reason: '引擎未注册' };
   }
 
-  private async resolveProfile(profile: OrchestrationProfile, mode: WorkflowRunMode): Promise<OrchestrationPreflightResult> {
+  private async resolveProfile(profile: OrchestrationProfile, mode: WorkflowRunMode, graph?: WorkflowRun['graphSnapshot']): Promise<OrchestrationPreflightResult> {
     const ids = [...new Set(orchestrationRoles.map(role => profile.roles[role].harnessId))];
     const probes = new Map(await Promise.all(ids.map(async id => [id, await this.probe(id)] as const)));
     const resolvedRoles = mapOrchestrationRoles<OrchestrationPreflightRole>(role => {
@@ -301,7 +321,7 @@ export class WorkflowPipelineEngine {
       const reason = available && authenticated ? null : info.reason || (available ? '引擎尚未认证' : '引擎不可用');
       return { role, harnessId, modelId: modelId || info.defaultModel, name: info.name, available, authenticated, reason };
     });
-    const missing = participatingRoles(mode).flatMap(role => {
+    const missing = participatingRoles(mode, graph).flatMap(role => {
       const { available, authenticated, harnessId, name, reason } = resolvedRoles[role];
       return available && authenticated ? [] : [{ role, harnessId, name, reason: reason || '引擎不可用' }];
     });
@@ -318,8 +338,15 @@ export class WorkflowPipelineEngine {
     }) };
   }
 
+  private activeGraph() {
+    const { activeGraphId, graphs } = this.store.workflowGraphs();
+    const graph = graphs.find(item => item.id === activeGraphId);
+    if (graph?.execution) validateWorkflowGraph(graph);
+    return graph;
+  }
+
   preflight(input: OrchestrationPreflightInput) {
-    return this.resolveProfile(this.configuredProfile(input), input.mode ?? 'full');
+    return this.resolveProfile(this.configuredProfile(input), input.mode ?? 'full', this.activeGraph());
   }
 
   private assertIdle(sessionId: string) {
@@ -332,9 +359,8 @@ export class WorkflowPipelineEngine {
     this.assertIdle(sessionId);
     const mode = input.mode ?? 'full';
     const profileSnapshot = this.configuredProfile(input);
-    const { activeGraphId, graphs } = this.store.workflowGraphs();
-    const graphSnapshot = graphs.find(graph => graph.id === activeGraphId);
-    const { resolvedRoles, missing } = await this.resolveProfile(profileSnapshot, mode);
+    const graphSnapshot = this.activeGraph();
+    const { resolvedRoles, missing } = await this.resolveProfile(profileSnapshot, mode, graphSnapshot);
     this.assertIdle(sessionId);
     if (missing.length && !input.fallbackUnavailableToNative) {
       throw new ApiError(40001, '以下角色的引擎不可用：' + missing.map(role =>
@@ -351,7 +377,7 @@ export class WorkflowPipelineEngine {
         profileSnapshot.roles[role] = { ...profileSnapshot.roles[role], harnessId: NATIVE_HARNESS, modelId: native.defaultModel };
       }
     }
-    for (const role of participatingRoles(mode)) {
+    for (const role of participatingRoles(mode, graphSnapshot)) {
       if (!this.options.registry.has(profileSnapshot.roles[role].harnessId)) {
         throw new ApiError(40001, orchestrationRoleNames[role] + '引擎已被移除，请重新预检');
       }
@@ -400,7 +426,7 @@ export class WorkflowPipelineEngine {
     const sessionId = run.sessionId;
     // 与「启动流水线」一致：会话流水线未结束，或存在进行中的聊天轮次/协同任务时不得重跑，避免并发写同一工作区。
     this.assertIdle(sessionId);
-    if (!participatingRoles(run.mode).includes(role)) throw new ApiError(40001, '该阶段不属于本次运行，无法重跑');
+    if (!participatingRoles(run.mode, run.graphSnapshot).includes(role)) throw new ApiError(40001, '该阶段不属于本次运行，无法重跑');
     const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
     if (override) {
       profile.roles[role] = {
@@ -477,7 +503,16 @@ export class WorkflowPipelineEngine {
     }
     const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
     const lastReview = run.reviews.at(-1);
-    let pendingIssues = lastReview && !lastReview.passed ? lastReview.issues.filter(unresolved) : [];
+    let pendingIssues = lastReview?.issues.filter(unresolved) ?? [];
+    if (run.graphSnapshot?.execution) {
+      validateWorkflowGraph(run.graphSnapshot);
+      if (run.haltReason === 'revision_limit' || run.haltReason === 'user_rejected') {
+        throw new ApiError(40001, '本次规划未通过确认，请重新启动任务');
+      }
+      if (pendingIssues.length && !fixTargets(run.graphSnapshot, run.mode, pendingIssues.map(issue => issue.owner))) {
+        throw new ApiError(40001, '本次执行规则已阻止自动返工，请人工修复并重跑审测');
+      }
+    }
     if (pendingIssues.some(issue => issue.owner === 'contract') && profile.haltOnContractConflict) {
       throw new ApiError(40001, '上一轮审测存在前后端契约冲突，请先人工裁决并重跑审测阶段');
     }
@@ -496,7 +531,6 @@ export class WorkflowPipelineEngine {
     let outcome: RunEnd = { status: 'halted', haltReason: 'max_rounds_exceeded' };
     try {
       const graph = execution.run.graphSnapshot;
-      const onFail = graph && workflowRoleNode(graph, 'reviewer')?.onFail;
       const startRound = execution.run.reviews.length + 1;
       // 每轮采用「先返工、再审测」：这样“继续/提高 N 轮”= 实打实 N 次修复机会（每轮先修上一轮遗留问题，再验证），
       // 不会把最后一轮浪费在“只测不修”上。
@@ -509,10 +543,11 @@ export class WorkflowPipelineEngine {
         const r = execution.run;
         // 1) 先把上一轮遗留问题返工（每轮都有一次修复机会）
         if (pendingIssues.length) {
-          const fixRoles = implementationRoles[mode].filter(role => pendingIssues.some(issue => issue.owner === role || issue.owner === 'contract'));
+          const fixRoles = fixTargets(graph, mode, pendingIssues.map(issue => issue.owner));
+          if (!fixRoles) { outcome = { status: 'halted', haltReason: 'route_blocked' }; break; }
           if (fixRoles.length) {
             this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
-              activeEdgeIds: edgeIds(r, 'loop', [roleNodeId(r, 'reviewer')], fixRoles.map(role => roleNodeId(r, role))) });
+              activeEdgeIds: edgeIds(r, 'loop', [roleNodeId(r, 'reviewer')], implementationGroups(graph, fixRoles)[0].map(role => roleNodeId(r, role))) });
             const oc = await this.implement(execution, 'fixing', fixRoles, isolated, pendingIssues);
             if (oc) { outcome = oc; break; }
           }
@@ -526,17 +561,8 @@ export class WorkflowPipelineEngine {
         const previous = execution.run.reviews.at(-1);
         const review = parseReview(task.summary!, execution.run);
         this.update(execution, { reviews: [...execution.run.reviews, review] });
-        if (review.passed && !review.issues.some(unresolved)) { outcome = { status: 'completed' }; break; }
-        if (onFail === 'block' && review.issues.some(unresolved)) {
-          outcome = { status: 'halted', haltReason: 'max_rounds_exceeded', errorMessage: '图审测策略配置为失败即阻断' }; break;
-        }
-        if (profile.haltOnContractConflict && review.issues.some(issue => issue.owner === 'contract' && unresolved(issue))) {
-          outcome = { status: 'halted', haltReason: 'contract_conflict' }; break;
-        }
-        const issuesKey = fingerprint(review);
-        if (profile.haltOnRepeatedError && previous && issuesKey && issuesKey === fingerprint(previous)) {
-          outcome = { status: 'halted', haltReason: 'repeated_error' }; break;
-        }
+        const decision = reviewDecision(execution.run, review, previous);
+        if (decision.end) { outcome = decision.end; break; }
         pendingIssues = review.issues.filter(unresolved);
       }
     } catch (error) {
@@ -614,14 +640,15 @@ export class WorkflowPipelineEngine {
     execution.approval = undefined;
     this.options.island?.clearWorkflowGate(id);
     const status = input.decision === 'revise' ? 'planning' : 'implementing';
-    if (input.decision !== 'reject') {
+    const exhausted = input.decision === 'revise' && remainingRevisions(run) === 0;
+    if (input.decision !== 'reject' && !exhausted) {
       const revising = input.decision === 'revise';
-      const targets = revising ? ['planner'] as const : implementationRoles[run.mode];
+      const targets = revising ? ['planner'] as const : implementationGroups(run.graphSnapshot, participants(run.mode))[0];
       this.update(execution, { status, currentPhase: status, loopTriggered: false,
         activeEdgeIds: edgeIds(run, revising ? 'loop' : 'normal', [controlNodeId(run, 'gate')], targets.map(role => roleNodeId(run, role))) });
     }
     approval.resolve(input);
-    if (input.decision === 'reject') await execution.done.promise;
+    if (input.decision === 'reject' || exhausted) await execution.done.promise;
     return execution.run;
   }
 
@@ -789,6 +816,21 @@ export class WorkflowPipelineEngine {
 
   private async implement(execution: Execution, phase: 'implementing' | 'fixing', roles: ImplementationRole[],
     isolated: boolean, issues: WorkflowReviewIssue[] = []) {
+    const groups = implementationGroups(execution.run.graphSnapshot, roles);
+    for (const [index, group] of groups.entries()) {
+      const run = execution.run;
+      if (index > 0) {
+        // 上游完成且工作树合并成功后，才允许下游基于新状态创建工作树。
+        this.update(execution, { activeEdgeIds: edgeIds(run, 'normal',
+          [roleNodeId(run, groups[index - 1][0])], [roleNodeId(run, group[0])]) });
+      }
+      const outcome = await this.implementGroup(execution, phase, group, isolated, issues);
+      if (outcome) return outcome;
+    }
+  }
+
+  private async implementGroup(execution: Execution, phase: 'implementing' | 'fixing', roles: ImplementationRole[],
+    isolated: boolean, issues: WorkflowReviewIssue[]) {
     const run = execution.run;
     // 单角色失败不再立即中止整条流水线：每个角色最多自动重试 1 次，仍失败则仅标记该阶段失败并继续推进审测/返工。
     const retryHint = (error: unknown) => {
@@ -953,18 +995,18 @@ export class WorkflowPipelineEngine {
         execution.controller.signal.throwIfAborted();
         if (decision?.decision === 'reject') return { status: 'halted', haltReason: 'user_rejected' };
         if (decision?.decision === 'approve') break;
+        if (remainingRevisions(execution.run) === 0) return { status: 'halted', haltReason: 'revision_limit' };
         feedback = decision?.feedback ?? '';
       }
       if (execution.run.status !== 'implementing') {
         const run = execution.run;
         this.update(execution, { status: 'implementing', currentPhase: 'implementing', loopTriggered: false,
-          activeEdgeIds: edgeIds(run, 'normal', [controlNodeId(run, 'gate')], implementationRoles[mode].map(role => roleNodeId(run, role))) });
+          activeEdgeIds: edgeIds(run, 'normal', [controlNodeId(run, 'gate')], implementationGroups(run.graphSnapshot, participants(mode))[0].map(role => roleNodeId(run, role))) });
       }
-      const outcome = await this.implement(execution, 'implementing', implementationRoles[mode], isolated);
+      const outcome = await this.implement(execution, 'implementing', participants(mode), isolated);
       if (outcome) return outcome;
     }
     const graph = execution.run.graphSnapshot;
-    const onFail = graph && workflowRoleNode(graph, 'reviewer')?.onFail;
     for (let round = 1; round <= maxRounds; round++) {
       const run = execution.run;
       const implemented = run.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
@@ -981,21 +1023,11 @@ export class WorkflowPipelineEngine {
       const previous = execution.run.reviews.at(-1);
       const review = parseReview(task.summary!, execution.run);
       this.update(execution, { reviews: [...execution.run.reviews, review] });
-      if (review.passed && !review.issues.some(unresolved)) return { status: 'completed' };
-      if (onFail === 'block' && review.issues.some(unresolved)) {
-        return { status: 'halted', haltReason: 'max_rounds_exceeded', errorMessage: '图审测策略配置为失败即阻断' };
-      }
-      if (profile.haltOnContractConflict && review.issues.some(issue => issue.owner === 'contract' && unresolved(issue))) {
-        return { status: 'halted', haltReason: 'contract_conflict' };
-      }
-      const issuesKey = fingerprint(review);
-      if (profile.haltOnRepeatedError && previous && issuesKey && issuesKey === fingerprint(previous)) {
-        return { status: 'halted', haltReason: 'repeated_error' };
-      }
-      if (round === maxRounds) return { status: 'halted', haltReason: 'max_rounds_exceeded' };
-      const roles = implementationRoles[mode].filter(role => review.issues.some(issue => issue.owner === role || issue.owner === 'contract'));
+      const decision = reviewDecision(execution.run, review, previous);
+      if (decision.end) return decision.end;
+      const roles = decision.roles;
       if (roles.length) {
-        const targets = roles.map(role => roleNodeId(run, role));
+        const targets = implementationGroups(graph, roles)[0].map(role => roleNodeId(run, role));
         this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
           activeEdgeIds: edgeIds(run, 'loop', [roleNodeId(run, 'reviewer')], targets) });
         const outcome = await this.implement(execution, 'fixing', roles, isolated, review.issues);

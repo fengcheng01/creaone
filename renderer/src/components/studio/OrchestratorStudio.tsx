@@ -36,6 +36,8 @@ import {
 import { selectStudioPendingApprovals } from "../../utils/approvals";
 import { canAllowSessionForApproval, resolveSessionGrantLabel } from "../../utils/permissions";
 import { GraphCanvas, type StudioSelection } from "./GraphCanvas";
+import { remainingRevisions } from "../../../../common/workflow-routing";
+import { ExecutionRules } from "./ExecutionRules";
 import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
 
 /** 深拷贝编排图记录，确保草稿编辑不污染原始状态 */
@@ -153,6 +155,7 @@ export const OrchestratorStudio: React.FC = () => {
   const [cloneDescInput, setCloneDescInput] = useState("");
   const [cloning, setCloning] = useState(false);
 
+  const [rulesOpen, setRulesOpen] = useState(false);
   const [quickStartOpen, setQuickStartOpen] = useState(false);
   const [quickPrompt, setQuickPrompt] = useState("");
   const [quickMode, setQuickMode] = useState<WorkflowRunMode>("full");
@@ -312,6 +315,7 @@ export const OrchestratorStudio: React.FC = () => {
           description: graphToSave.description,
           nodes: graphToSave.nodes,
           edges: graphToSave.edges,
+          execution: graphToSave.execution,
           activate: true
         });
         if (updated) {
@@ -515,6 +519,7 @@ export const OrchestratorStudio: React.FC = () => {
         sourceGraphId: draftGraph.id,
         nodes: draftGraph.nodes,
         edges: draftGraph.edges,
+        execution: draftGraph.execution,
         activate: true
       });
       if (created) {
@@ -680,6 +685,8 @@ export const OrchestratorStudio: React.FC = () => {
           {studioMode === "runtime" && observedRun && <UsageBadge turnId={observedRun.turnId} />}
           {studioMode === "design" ? (
             <>
+              <button type="button" className="btn btn-subtle studio-btn-sm" disabled={savingGraph}
+                onClick={() => setRulesOpen(true)}>执行规则与试运行</button>
               <button
                 type="button"
                 className={`btn ${isDirty ? "btn-accent" : "btn-subtle"} studio-btn-sm`}
@@ -738,6 +745,8 @@ export const OrchestratorStudio: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-accent studio-btn-sm"
+                  disabled={isDirty || savingGraph}
+                  title={isDirty ? "请先在设计页保存当前画布" : undefined}
                   onClick={() => setQuickStartOpen(true)}
                 >
                   启动任务
@@ -849,7 +858,7 @@ export const OrchestratorStudio: React.FC = () => {
                 })}
               </div>
 
-              {/* 画布结构暂不开放编辑：执行顺序由流水线固定，新增节点不会参与执行。 */}
+              {/* 只开放标准节点间的执行规则。 */}
               {DISPLAY_ONLY_GRAPH_EDITABLE && (
                 <>
                   <div className="studio-rail-section-title" style={{ marginTop: 6 }}>
@@ -1010,7 +1019,7 @@ export const OrchestratorStudio: React.FC = () => {
                 <>
                   <span>
                     <strong>🛡️ 人工确认门禁：</strong>
-                    规划规格与接口契约已产出，是否批准前后端在独立 Worktree 启动并行实现？
+                    规划已完成，是否按本次执行规则开始实现？
                   </span>
                   <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                     <button
@@ -1019,15 +1028,15 @@ export const OrchestratorStudio: React.FC = () => {
                       disabled={submittingApproval}
                       onClick={() => void handleGateDecision("approve")}
                     >
-                      ✓ 批准并开始并行开发
+                      ✓ 批准并开发
                     </button>
                     <button
                       type="button"
                       className="btn btn-subtle studio-btn-sm"
-                      disabled={submittingApproval}
-                      onClick={() => focusCanvasNode("n-gate")}
+                      disabled={submittingApproval || remainingRevisions(observedRun) === 0}
+                      onClick={() => focusCanvasNode(displayGraph.nodes.find(node => node.role === "gate")?.id ?? "n-gate")}
                     >
-                      ✎ 填写修改意见
+                      {remainingRevisions(observedRun) === 0 ? "修订已达上限" : "✎ 填写修改意见"}
                     </button>
                     <button
                       type="button"
@@ -1296,6 +1305,7 @@ export const OrchestratorStudio: React.FC = () => {
 
         {/* 右侧属性检查器 & 运行观测抽屉 */}
         <NodeInspectorDrawer
+          routed={!!displayGraph.execution}
           mode={studioMode}
           nodes={displayGraph.nodes}
           edges={displayGraph.edges}
@@ -1320,6 +1330,8 @@ export const OrchestratorStudio: React.FC = () => {
         />
       </div>
 
+      {rulesOpen && <ExecutionRules graph={draftGraph} profile={orchestrationProfile} busy={savingGraph}
+        onSave={persistDraftGraph} onClose={() => setRulesOpen(false)} />}
       {/* 新建自定义编排副本弹窗 */}
       {cloneModalOpen && (
         <div className="modal-backdrop" onClick={() => setCloneModalOpen(false)}>

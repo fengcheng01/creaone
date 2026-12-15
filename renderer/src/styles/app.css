@@ -9432,3 +9432,34 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .move-choice span { color: var(--accent); }
 .move-pages { display: flex; justify-content: center; gap: 8px; margin-top: 6px; }
 .batch-moves .tool-primary { width: 100%; justify-content: center; }
+
+.execution-rules {
+  margin: auto; width: min(540px, 94vw); max-height: 92vh; padding: 0; overflow: auto;
+  color: var(--text-primary); background: var(--bg-panel); border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); font-size: 13px;
+}
+.execution-rules::backdrop { background: rgb(12 18 34 / 35%); }
+.execution-rules form { padding: 20px; display: grid; gap: 16px; }
+.execution-rules header, .execution-rules footer { display: flex; gap: 8px; align-items: center; }
+.execution-rules header { font-size: 15px; }
+.execution-rules header > svg { color: var(--accent); }
+.execution-rules header button, .execution-rules footer button:first-of-type { margin-left: auto; }
+.execution-rules p { font-size: 12px; color: var(--text-secondary); line-height: 1.6; margin: 0; }
+.execution-rules fieldset, .trial-selects { display: grid; gap: 12px; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.execution-rules fieldset { border: 0; margin: 0; min-width: 0; padding: 0; align-items: end; }
+.execution-rules fieldset p { align-self: center; padding-top: 12px; }
+.execution-rules label { display: grid; gap: 5px; font-size: 12px; }
+.execution-rules select {
+  width: 100%; border: 1px solid var(--border-strong); background: var(--bg-panel);
+  color: var(--text-primary); padding: 7px; border-radius: var(--radius-sm); font-size: 13px;
+}
+.execution-rules section { display: grid; gap: 8px; padding: 14px; background: var(--bg-shell); border-radius: var(--radius-md); }
+.execution-rules ol { display: flex; flex-wrap: wrap; gap: 5px; margin: 3px 0 0; padding: 0; }
+.execution-rules li { display: inline-flex; gap: 5px; align-items: center; color: var(--text-muted); }
+.execution-rules li span { font-size: 12px; color: var(--text-primary); background: var(--bg-panel); padding: 4px 7px; border-radius: 5px; }
+.execution-rules li:last-child span { color: var(--green); font-weight: 600; }
+.execution-rules ol[data-halted=true] li:last-child span { color: var(--amber); }
+@media (max-width: 1000px) {
+  .studio-topbar .studio-dirty-pill { display: none; }
+  .studio-topbar .studio-inline-title-input { width: 120px; }
+}

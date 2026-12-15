@@ -844,3 +844,26 @@ test("画布结构默认只读；流水线只读取各职责的标准节点，�
   const renamed = nodes.map((node) => (node.id === "n-review" ? { ...node, id: "n-review-copy" } : node));
   assert.equal(findExecutionNodeId(renamed, "reviewer"), "n-review-copy");
 });
+
+test("试运行按实际依赖和责任方推演，单端与只审测模式不额外派发实现", async () => {
+  const { applyRouting, routingError, trialRoute, remainingRevisions } = await import("../../common/workflow-routing.ts");
+  const graph = buildDefaultStandardGraphElements();
+  const original = JSON.stringify(graph);
+  const routed = applyRouting(graph, { first: "backend", frontend: true, backend: false, maxRevisions: 1 }, 3);
+  const profile = { ...DEFAULT_ORCHESTRATION_PROFILE, haltOnContractConflict: true };
+  assert.equal(routingError(routed), undefined);
+  assert.equal(JSON.stringify(graph), original);
+  const run = (mode, result) => trialRoute(routed, mode, result, profile);
+  assert.deepEqual(run("full", "frontend"), ["规划", "人工确认", "后端实现", "前端实现", "汇总改动",
+    "审测 1", "前端返工", "汇总改动", "审测 2", "交付"]);
+  assert.deepEqual(run("review_only", "pass"), ["审测 1", "交付"]);
+  assert.ok(!run("frontend_only", "backend").includes("后端返工"));
+  assert.match(run("full", "both").at(-1), /人工处理/);
+  assert.match(run("review_only", "contract").at(-1), /契约冲突/);
+  assert.match(run("full", "revise").at(-1), /重规划上限/);
+  const stage = { phase: "planning", status: "completed" };
+  assert.equal(remainingRevisions({ graphSnapshot: routed, stages: [stage, { ...stage, status: "failed" }] }), 1);
+  assert.equal(remainingRevisions({ graphSnapshot: routed, stages: [stage, stage] }), 0);
+  const bounded = applyRouting(routed, { first: "independent", frontend: true, backend: true, maxRevisions: 0 }, 2);
+  assert.match(trialRoute(bounded, "full", "repeat", { ...profile, haltOnRepeatedError: false }).at(-1), /审测上限/);
+});

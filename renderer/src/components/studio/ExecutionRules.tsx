@@ -1,0 +1,91 @@
+import { useEffect, useRef, useState } from "react";
+import { ArrowRight, Route, X } from "lucide-react";
+import { applyRouting, readRouting, routingError, trialRoute, type Routing, type Trial } from "../../../../common/workflow-routing";
+import type { OrchestrationProfile, WorkflowGraphRecord, WorkflowRunMode } from "../../types/contract";
+import { WORKFLOW_MODE_OPTIONS } from "../../utils/orchestration";
+
+export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
+  graph: WorkflowGraphRecord; profile: OrchestrationProfile; busy: boolean;
+  onSave(graph: WorkflowGraphRecord): Promise<boolean>; onClose(): void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [rules, setRules] = useState(() => readRouting(graph));
+  const [rounds, setRounds] = useState(graph.nodes.find(n => n.role === "reviewer")?.maxRounds ?? profile.maxReviewRounds);
+  const [mode, setMode] = useState<WorkflowRunMode>("full");
+  const [trial, setTrial] = useState<Trial>("pass");
+  const approval = graph.nodes.find(n => n.role === "gate")?.requireApproval ?? profile.requirePlanApproval;
+  const error = routingError(graph);
+  const draft = error ? null : applyRouting(graph, rules, rounds);
+  const path = draft ? trialRoute(draft, mode, trial, profile) : [];
+  const halted = path.at(-1)?.endsWith("停止");
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return <dialog ref={ref} className="execution-rules" aria-labelledby="rules-title"
+    onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
+    <form onSubmit={async event => {
+      event.preventDefault();
+      if (draft && !busy && await onSave(draft)) onClose();
+    }}>
+      <header><Route size={18} /><strong id="rules-title">执行规则</strong>
+        <button type="button" className="icon-btn" aria-label="关闭执行规则" disabled={busy} onClick={onClose}><X size={16} /></button>
+      </header>
+      {error ? <p role="alert">{error}</p> : <>
+        <fieldset disabled={busy}>
+          <label>实现依赖
+            <select value={rules.first} onChange={event => setRules({ ...rules, first: event.target.value as Routing["first"] })}>
+              <option value="independent">前后端独立</option>
+              <option value="backend">后端完成后再做前端</option>
+              <option value="frontend">前端完成后再做后端</option>
+            </select>
+          </label>
+          <label>重新规划上限
+            <select value={rules.maxRevisions} disabled={!approval}
+              onChange={event => setRules({ ...rules, maxRevisions: Number(event.target.value) })}>
+              {[0, 1, 2, 3, 4, 5].map(n => <option value={n} key={n}>{!approval ? "已跳过规划确认" : n + " 次"}</option>)}
+            </select>
+          </label>
+          {(["frontend", "backend"] as const).map(role => <label key={role}>{role === "frontend" ? "前端" : "后端"}阻塞问题
+            <select value={rules[role] ? "fix" : "halt"} onChange={event => setRules({ ...rules, [role]: event.target.value === "fix" })}>
+              <option value="fix">交给{role === "frontend" ? "前端" : "后端"}返工</option>
+              <option value="halt">停止，交由人工处理</option>
+            </select>
+          </label>)}
+          <label>审测上限
+            <select value={rounds} onChange={event => setRounds(Number(event.target.value))}>
+              {[1, 2, 3, 4, 5].map(n => <option key={n} value={n}>{n} 轮（含首次）</option>)}
+            </select>
+          </label>
+          <p>{rules.first === "independent" ? "开启隔离且项目支持 Git 工作树时可并行。" : "上游失败或合并冲突时，下游不会启动。"}</p>
+        </fieldset>
+        <section>
+          <strong>试运行</strong>
+          <p>只推演执行路径，不调用模型或写入文件。单次问题按返工后通过推演。</p>
+          <div className="trial-selects">
+            <select aria-label="试运行模式" value={mode} onChange={event => {
+              setMode(event.target.value as WorkflowRunMode);
+              if (event.target.value === "review_only" && trial === "revise") setTrial("pass");
+            }}>
+              {WORKFLOW_MODE_OPTIONS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
+            </select>
+            <select aria-label="模拟结果" value={trial} onChange={event => setTrial(event.target.value as Trial)}>
+              <option value="pass">首次审测通过</option>
+              <option value="frontend">前端有问题</option><option value="backend">后端有问题</option>
+              <option value="both">两端都有问题</option><option value="contract">契约冲突</option>
+              <option value="repeat">每轮出现相同问题</option>
+              {approval && mode !== "review_only" && <option value="revise">每次要求修改方案</option>}
+            </select>
+          </div>
+          <ol aria-live="polite" data-halted={halted}>{path.map((step, index) =>
+            <li key={index}>{index > 0 && <ArrowRight size={12} />}<span>{step}</span></li>)}</ol>
+        </section>
+        <footer><p>保存当前画布后，从下次启动生效。</p>
+          <button type="button" className="btn btn-subtle" disabled={busy} onClick={onClose}>取消</button>
+          <button className="btn btn-accent" disabled={busy}>{busy ? "保存中…" : "保存并同步"}</button>
+        </footer>
+      </>}
+    </form>
+  </dialog>;
+}

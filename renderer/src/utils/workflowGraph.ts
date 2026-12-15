@@ -334,6 +334,12 @@ export function buildGraphEdgePath(
     };
   }
 
+  if (Math.abs(fromNode.x - toNode.x) < nodeWidth && Math.abs(fromNode.y - toNode.y) > nodeHeight) {
+    const down = fromNode.y < toNode.y;
+    const x = fromNode.x + nodeWidth / 2, end = toNode.x + nodeWidth / 2;
+    const y = fromNode.y + (down ? nodeHeight : 0), bottom = toNode.y + (down ? 0 : nodeHeight);
+    return { d: `M ${x} ${y} L ${end} ${bottom}`, labelPos: { x: (x + end) / 2, y: (y + bottom) / 2 } };
+  }
   const x1 = fromNode.x + nodeWidth;
   const y1 = fromNode.y + nodeHeight / 2;
   const x2 = toNode.x;
@@ -923,9 +929,9 @@ export function projectWorkflowRunVisuals(
         status = "waiting";
         subtitle = "等待人工批准放行";
         durationText = "待审批";
-      } else if (run.haltReason === "user_rejected") {
+      } else if (run.haltReason === "user_rejected" || run.haltReason === "revision_limit") {
         status = "failed";
-        subtitle = "用户已拒绝规划";
+        subtitle = run.haltReason === "revision_limit" ? "修订已达上限" : "用户已拒绝规划";
       } else if (hasEnteredImplement) {
         status = "done";
         subtitle = node.requireApproval === false ? "自动放行" : "人工门禁已批准";
@@ -1003,7 +1009,7 @@ export function projectWorkflowRunVisuals(
         (run.status === "halted" &&
           (run.haltReason === "contract_conflict" ||
             run.haltReason === "repeated_error" ||
-            run.haltReason === "max_rounds_exceeded"))
+            run.haltReason === "route_blocked" || run.haltReason === "max_rounds_exceeded"))
       ) {
         status = "failed";
         subtitle =
@@ -1354,8 +1360,7 @@ export function autoLayoutStandardGraph(nodes: readonly WorkflowGraphNode[]): Wo
 
 /**
  * 画布上只影响展示的内容（节点增删、连线、工具权限、门禁处置策略与不变量说明）是否开放编辑。
- * 执行顺序由流水线固定，各阶段权限由阶段类型决定，这些内容目前不参与执行；
- * 图驱动执行落地前一律只读，避免让人以为改了就改了流程。
+ * 标准节点的执行依赖通过规则面板生成，不允许手绘连线绕过审批和审测。
  */
 export const DISPLAY_ONLY_GRAPH_EDITABLE = false;
 

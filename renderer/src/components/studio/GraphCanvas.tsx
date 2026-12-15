@@ -4,6 +4,8 @@
  * 节点拖拽定位、空白画布平移、滚轮缩放、端口连线以及运行态脉冲/内联审批交互
  */
 
+import { remainingRevisions } from "../../../../common/workflow-routing";
+
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   HarnessInfo,
@@ -394,7 +396,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`
         }}
       >
-        {/* Git Worktree 并行隔离舱 */}
+        {/* 前后端实现 */}
         {worktreePod && (
           <div
             className={`studio-worktree-pod ${
@@ -408,8 +410,8 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             }}
           >
             <div className="studio-worktree-pod-header">
-              <span>🌿 Git Worktree 并行隔离舱</span>
-              <span style={{ opacity: 0.78, fontWeight: 500 }}>独立工作树 · 防写冲突</span>
+              <span>🌿 前后端实现</span>
+              <span style={{ opacity: 0.78, fontWeight: 500 }}>依赖顺序见执行规则</span>
             </div>
           </div>
         )}
@@ -655,13 +657,13 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                       type="button"
                       className="btn btn-subtle studio-btn-sm"
                       data-gate-action="revise"
-                      disabled={submittingApproval}
+                      disabled={submittingApproval || remainingRevisions(activeRun) === 0}
                       onClick={() => {
                         onSelect({ kind: "node", id: node.id });
                         onToast?.("请在右侧抽屉输入修改意见后点击「提交重规划」");
                       }}
                     >
-                      ✎ 修订
+                      {remainingRevisions(activeRun) === 0 ? "修订已达上限" : "✎ 修订"}
                     </button>
                     <button
                       type="button"
@@ -724,7 +726,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       {/* 右下角交互引导胶囊 */}
       <div className="studio-canvas-hint-pill">
         {isDesign
-          ? "点击节点配置角色 · 拖动标题调整位置 · 执行顺序固定"
+          ? "点击节点配置角色 · 拖动标题只调整位置"
           : "点击节点查看执行轨迹、输出和变更"}
       </div>
     </div>

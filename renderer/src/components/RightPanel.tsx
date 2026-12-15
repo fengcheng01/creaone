@@ -6,6 +6,8 @@
  * Tab 4：Electron 内置双会话 CDP 工作浏览器（work / ephemeral 隔离）与人工接管面板
  */
 
+import { implementationGroups, remainingRevisions } from "../../../common/workflow-routing";
+
 import React, { useEffect, useMemo, useState } from "react";
 import type {
   BrowserMode,
@@ -1827,6 +1829,7 @@ export const RightPanel: React.FC = () => {
                   const extraNodes = miniDisplayGraph.nodes.filter((n) => !stdSet.has(n.id));
                   const waitingGate = latestWorkflowRun?.status === "awaiting_approval";
 
+                  const groups = implementationGroups(miniDisplayGraph, ["frontend", "backend"]);
                   const gateBox = waitingGate ? (
                     <div className="mini-gate-box">
                       <input
@@ -1851,10 +1854,10 @@ export const RightPanel: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-subtle studio-btn-sm"
-                          disabled={submittingMiniGate}
+                          disabled={submittingMiniGate || remainingRevisions(latestWorkflowRun) === 0}
                           onClick={() => void handleMiniGateDecision("revise")}
                         >
-                          ✎ 修订
+                          {remainingRevisions(latestWorkflowRun) === 0 ? "修订已达上限" : "✎ 修订"}
                         </button>
                         <button
                           type="button"
@@ -1909,10 +1912,12 @@ export const RightPanel: React.FC = () => {
                       {renderMiniNode("n-gate")}
                       {gateBox ?? <div className="mini-arrow">↓</div>}
 
-                      <div className="mini-parallel">
-                        {renderMiniNode("n-fe")}
-                        {renderMiniNode("n-be")}
-                      </div>
+                      {groups.map((group, index) => <React.Fragment key={group[0]}>
+                        {index > 0 && <div className="mini-arrow">↓</div>}
+                        <div className={group.length > 1 ? "mini-parallel" : undefined}>
+                          {group.map(role => renderMiniNode(role === "frontend" ? "n-fe" : "n-be"))}
+                        </div>
+                      </React.Fragment>)}
 
                       <div className="mini-arrow">↓</div>
                       {renderMiniNode("n-merge")}

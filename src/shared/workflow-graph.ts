@@ -1,3 +1,4 @@
+import { routingError } from '../../common/workflow-routing.ts';
 import { NATIVE_HARNESS } from './contract.ts';
 import type {
   OrchestrationPreset, OrchestrationProfile, OrchestrationRoleId, WorkflowGraphEdge, WorkflowGraphNode, WorkflowGraphRecord,
@@ -53,7 +54,12 @@ export function createBuiltinWorkflowGraph(preset: OrchestrationPreset, updatedA
     { ...DEFAULT_ORCHESTRATION_PROFILE, roles: presetRoleConfigs(preset) });
 }
 
-export function validateWorkflowGraph(nodes: WorkflowGraphNode[], edges: WorkflowGraphEdge[]) {
+export function validateWorkflowGraph(graph: WorkflowGraphRecord) {
+  const { nodes, edges } = graph;
+  if (graph.execution) {
+    const issue = routingError(graph);
+    if (issue) throw new ApiError(40001, issue);
+  }
   if (nodes.length < 1 || nodes.length > 32) throw new ApiError(40001, '编排图必须包含 1 到 32 个节点');
   if (!nodes.some(node => node.type === 'role')) throw new ApiError(40001, '编排图至少需要一个角色节点');
   const nodeIds = new Set(nodes.map(node => node.id));

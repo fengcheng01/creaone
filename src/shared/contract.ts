@@ -380,7 +380,7 @@ export type WorkflowRunMode = z.infer<typeof workflowRunModeSchema>;
 export const activeWorkflowStatuses = ['planning', 'awaiting_approval', 'implementing', 'reviewing', 'fixing'] as const;
 export type WorkflowRunStatus = typeof activeWorkflowStatuses[number] | 'completed' | 'halted' | 'failed' | 'cancelled';
 export type WorkflowHaltReason =
-  'contract_conflict' | 'repeated_error' | 'max_rounds_exceeded' | 'merge_conflict' | 'user_rejected';
+  'contract_conflict' | 'repeated_error' | 'max_rounds_exceeded' | 'merge_conflict' | 'user_rejected' | 'revision_limit' | 'route_blocked';
 
 const orchestrationRoleConfigSchema = z.strictObject({
   harnessId: z.string().trim().min(1).max(128), modelId: harnessDefaultModel, extraPrompt: z.string().max(4000),
@@ -436,6 +436,7 @@ export const workflowGraphEdgeSchema = z.strictObject({
 export type WorkflowGraphEdge = z.infer<typeof workflowGraphEdgeSchema>;
 
 export const workflowGraphRecordSchema = z.strictObject({
+  execution: z.strictObject({ maxRevisions: z.number().int().min(0).max(5) }).optional(),
   id: z.string().min(1), name: z.string().trim().min(1).max(120), description: z.string().max(500),
   builtin: z.boolean(), presetId: z.string().optional(), updatedAt: z.string(),
   nodes: z.array(workflowGraphNodeSchema).min(1).max(32), edges: z.array(workflowGraphEdgeSchema),
@@ -447,7 +448,7 @@ export const workflowGraphsStateSchema = z.strictObject({
 });
 export type WorkflowGraphsState = z.infer<typeof workflowGraphsStateSchema>;
 
-export const createWorkflowGraphSchema = workflowGraphRecordSchema.pick({ name: true, description: true, nodes: true, edges: true })
+export const createWorkflowGraphSchema = workflowGraphRecordSchema.pick({ execution: true, name: true, description: true, nodes: true, edges: true })
   .partial({ description: true, nodes: true, edges: true }).extend({
     sourceGraphId: workflowGraphRecordSchema.shape.id.optional(), activate: z.boolean().optional(),
   });

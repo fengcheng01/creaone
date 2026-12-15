@@ -4172,7 +4172,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (input.decision === "approve") {
           pushToast("已确认规划方案，开始进入编码实现阶段");
         } else if (input.decision === "revise") {
-          pushToast("已提交修改建议，正在重新规划");
+          pushToast(run.haltReason === "revision_limit" ? "重新规划次数已用尽，任务已停止" : "已提交修改建议，正在重新规划");
         } else {
           pushToast("已取消本次编排流水线");
         }

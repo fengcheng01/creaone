@@ -4,6 +4,8 @@
  * 运行态：三泳道执行时间轴（Input / Model / Tool）、实时流式输出与变更 Diff / Git Checkpoint 回滚
  */
 
+import { remainingRevisions } from "../../../../common/workflow-routing";
+
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { MarkdownRenderer } from "../MarkdownRenderer";
 import type {
@@ -28,6 +30,7 @@ import {
 } from "../../utils/workflowGraph";
 
 interface NodeInspectorDrawerProps {
+  routed: boolean;
   mode: "design" | "runtime";
   nodes: WorkflowGraphNode[];
   edges: WorkflowGraphEdge[];
@@ -124,6 +127,7 @@ const ownerLabel = (value?: string) =>
 
 export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   mode,
+  routed,
   nodes,
   edges,
   harnesses,
@@ -393,18 +397,18 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                         setGateFeedback("");
                       }}
                     >
-                      ✓ 批准并并行开发
+                      ✓ 批准并开发
                     </button>
                     <button
                       type="button"
                       className="btn btn-subtle studio-btn-sm"
-                      disabled={submittingApproval}
+                      disabled={submittingApproval || remainingRevisions(activeRun) === 0}
                       onClick={() => {
                         onGateDecision("revise", gateFeedback.trim() || undefined);
                         setGateFeedback("");
                       }}
                     >
-                      ✎ 提交重规划
+                      {remainingRevisions(activeRun) === 0 ? "修订已达上限" : "✎ 提交重规划"}
                     </button>
                     <button
                       type="button"
@@ -825,7 +829,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               <br />
               2. 拖动节点卡片标题可自由调整坐标，Git Worktree 并行隔离舱随节点位置自动伸缩；
               <br />
-              3. 连线用于展示阶段之间的流转关系，不改变执行顺序；可调整的是各节点的引擎、模型、思考等级与提示词。
+              3. 在「执行规则与试运行」中设置依赖、返工和重规划次数。
             </div>
           </>
         )}
@@ -866,7 +870,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             </div>
             {!DISPLAY_ONLY_GRAPH_EDITABLE && (
               <ReadonlyNote>
-                不改变执行：连线用于展示阶段之间的流转关系，执行顺序由流水线固定，不随连线改变。
+                在「执行规则与试运行」中调整依赖和返工条件。拖动节点只改变布局。
               </ReadonlyNote>
             )}
             {DISPLAY_ONLY_GRAPH_EDITABLE && (
@@ -895,7 +899,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               />
             </div>
 
-            <div className="studio-form-group">
+            {selectedNode.role === "gate" && <div className="studio-form-group">
               <label className="studio-form-label" htmlFor="studio-gate-approve">
                 需人工点击确认才放行
               </label>
@@ -912,33 +916,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 <option value="true">是 · 暂停流水线等待人工确认</option>
                 <option value="false">否 · 一键跳过确认自动放行</option>
               </select>
-            </div>
-
-            <div className="studio-form-group">
-              <label className="studio-form-label" htmlFor="studio-gate-onfail">
-                未通过 / 驳回时处置策略（onFail）
-              </label>
-              <select
-                id="studio-gate-onfail"
-                className="studio-form-select"
-                value={selectedNode.onFail ?? "block"}
-                disabled={!DISPLAY_ONLY_GRAPH_EDITABLE}
-                onChange={(e) =>
-                  onUpdateNode(selectedNode.id, {
-                    onFail: e.target.value as "block" | `loop-to:${string}`
-                  })
-                }
-              >
-                <option value="block">直接阻断熔断（block）</option>
-                {nodes
-                  .filter((n) => n.id !== selectedNode.id)
-                  .map((other) => (
-                    <option key={other.id} value={`loop-to:${other.id}`}>
-                      回跳至「{other.title}」修订（loop-to）
-                    </option>
-                  ))}
-              </select>
-            </div>
+            </div>}
 
             <div className="studio-form-group">
               <label className="studio-form-label" htmlFor="studio-gate-invariant">
@@ -955,13 +933,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
 
             {!DISPLAY_ONLY_GRAPH_EDITABLE && (
               <ReadonlyNote>
-                不改变执行：处置策略与不变量说明仅作展示。规划被驳回时由用户选择重新规划或终止本次运行，审测判定不读取这里的文字。
+                在「执行规则与试运行」设置重规划上限。不变量说明仅供参考。
               </ReadonlyNote>
             )}
-
-            <div className="studio-sync-notice">
-              ✓ 门禁开关支持「一键跳过确认」切换为全自动无人值守流水线
-            </div>
 
             {isExecutionNode(nodes, selectedNode) ? (
               !DISPLAY_ONLY_GRAPH_EDITABLE && (
@@ -1131,33 +1105,17 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
 
             {selectedNode.role === "reviewer" && (
               <>
-                <div className="studio-form-group">
-                  <label className="studio-form-label" htmlFor="studio-node-onfail">
-                    审测失败回跳策略（onFail）
-                  </label>
-                  <select
-                    id="studio-node-onfail"
-                    className="studio-form-select"
-                    value={selectedNode.onFail ?? "loop-to:n-fe"}
-                    onChange={(e) =>
-                      onUpdateNode(selectedNode.id, {
-                        onFail: e.target.value as "block" | `loop-to:${string}`
-                      })
-                    }
-                  >
-                    <option value="block">发现阻塞问题直接阻断熔断（block）</option>
-                    {nodes
-                      .filter((n) => n.id !== selectedNode.id)
-                      .map((other) => (
-                        <option key={other.id} value={`loop-to:${other.id}`}>
-                          回跳至「{other.title}」返工（loop-to）
-                        </option>
-                      ))}
-                  </select>
-                </div>
-                <ReadonlyNote>
-                  只有「直接阻断」与「回跳返工」之分生效：回跳给前端还是后端由问题的归属决定，与这里选的目标节点无关。
-                </ReadonlyNote>
+                {routed ? <ReadonlyNote>按责任方处理阻塞问题，请在「执行规则与试运行」中调整。</ReadonlyNote> :
+                  <div className="studio-form-group">
+                    <label className="studio-form-label" htmlFor="studio-node-onfail">审测失败时</label>
+                    <select id="studio-node-onfail" className="studio-form-select"
+                      value={selectedNode.onFail === "block" ? "block" : "fix"}
+                      onChange={event => onUpdateNode(selectedNode.id, { onFail: event.target.value === "block"
+                        ? "block" : `loop-to:${nodes.find(node => node.role === "frontend")?.id ?? "n-fe"}` })}>
+                      <option value="block">停止并交给人工处理</option>
+                      <option value="fix">按问题归属返工</option>
+                    </select>
+                  </div>}
 
                 <div className="studio-form-group">
                   <label className="studio-form-label" htmlFor="studio-node-maxrounds">

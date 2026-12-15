@@ -891,3 +891,106 @@ test('编排流水线启动后自动总结会话标题，review_only 空提示�
     await delay(50);
   }
 });
+
+async function saveRoute(f, rules = {}, rounds = 3) {
+  const { applyRouting } = await import('../common/workflow-routing.ts');
+  const { graphs } = (await f.api('/orchestration/graphs')).data;
+  const graph = graphs.find(item => item.id === 'creaone-native-only');
+  const { nodes, edges, execution } = applyRouting(graph, {
+    first: 'backend', maxRevisions: 1, frontend: true, backend: true, ...rules,
+  }, rounds);
+  const result = await f.api('/orchestration/graphs/' + graph.id, 'PATCH', { nodes, edges, execution, activate: true });
+  assert.equal(result.code, 0, result.message);
+  return result.data;
+}
+
+test('执行规则按依赖先合并后端，前端读到上游结果，运行中的规则不受模板切换影响', { timeout: 30000 }, async t => {
+  let upstream;
+  const f = await fixture(t, ({ task }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[reviewing/')) return review();
+    if (task.startsWith('[implementing/frontend/')) {
+      upstream = readFileSync(join(f.root, 'api.txt'), 'utf8');
+      return [['write_file', { path: 'client.txt', content: 'UI' }]];
+    }
+    return [['write_file', { path: 'api.txt', content: 'API' }]];
+  });
+  const graph = await saveRoute(f);
+  assert.equal((await f.launch('检查实际依赖顺序')).code, 0);
+  const pending = await f.latest(run => run.status === 'awaiting_approval');
+  await saveRoute(f, { first: 'frontend' });
+  const approved = await f.api(f.workflow + pending.id + '/approve', 'POST', { decision: 'approve' });
+  assert.deepEqual(approved.data.activeEdgeIds, ['e3']);
+  const done = await f.latest(terminal);
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(upstream, 'API');
+  assert.deepEqual(done.stages.map(s => s.role), ['planner', 'backend', 'frontend', 'reviewer']);
+  assert.equal(done.checkpointIds.length, 2);
+  assert.deepEqual(done.graphSnapshot, graph);
+});
+
+test('执行规则在上游重试失败后不会启动下游或审测', { timeout: 30000 }, async t => {
+  const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : '没有产生改动');
+  await saveRoute(f, { first: 'frontend' });
+  await f.configure({ requirePlanApproval: false });
+  assert.equal((await f.launch('检查依赖失败')).code, 0);
+  const failed = await f.latest(terminal);
+  assert.equal(failed.status, 'failed');
+  assert.deepEqual(failed.stages.map(s => s.role), ['planner', 'frontend', 'frontend']);
+});
+
+test('执行规则约束审批回跳，超过重规划次数直接停止，不能继续进入未批准的实现', async t => {
+  const f = await fixture(t, () => plan);
+  await saveRoute(f, { maxRevisions: 1 });
+  assert.equal((await f.launch('检查重规划上限')).code, 0);
+  const pending = await f.latest(run => run.status === 'awaiting_approval');
+  const route = f.workflow + pending.id;
+  assert.equal((await f.api(route + '/approve', 'POST', { decision: 'revise' })).data.status, 'planning');
+  await f.latest(run => run.status === 'awaiting_approval' && run.stages.length === 2);
+  const { data } = await f.api(route + '/approve', 'POST', { decision: 'revise' });
+  assert.equal(data.haltReason, 'revision_limit');
+  assert.deepEqual(data.stages.map(s => s.role), ['planner', 'planner']);
+  assert.equal((await f.api(route + '/continue', 'POST', { extraRounds: 1 })).code, 40001);
+});
+
+test('执行规则按责任方阻断整轮返工，禁用的回跳在重启和继续时仍然无效', async t => {
+  const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan :
+    task.startsWith('[reviewing/') ? review(issue('frontend'), issue('backend')) : '完成');
+  await saveRoute(f, { backend: false, maxRevisions: 0 });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false });
+  await f.restart();
+  assert.equal((await f.launch('检查条件分支')).code, 0);
+  const halted = await f.latest(terminal);
+  assert.equal(halted.haltReason, 'route_blocked');
+  assert.ok(!halted.graphSnapshot.edges.some(edge => edge.id === 'e10' || edge.id === 'e9'));
+  assert.deepEqual(halted.stages.map(s => s.role), ['planner', 'backend', 'frontend', 'reviewer']);
+  assert.equal((await f.api(f.workflow + halted.id + '/continue', 'POST', { extraRounds: 1 })).code, 40001);
+});
+
+test('执行规则拒绝双向依赖、缺失合并、非法跳转和过高重规划次数，保留旧图', async t => {
+  const f = await fixture(t);
+  const graph = await saveRoute(f);
+  const { edges } = graph;
+  const path = '/orchestration/graphs';
+  for (const patch of [
+    { edges: [...edges, { id: 'opposite', from: 'n-fe', to: 'n-be', label: '', kind: 'normal' }] },
+    { edges: edges.filter(e => e.id !== 'e4') },
+    { nodes: graph.nodes.map(node => node.role === 'reviewer' ? { ...node, onFail: 'block' } : node) },
+    { edges: [...edges, { id: 'bypass', from: 'n-plan', to: 'n-done', label: '', kind: 'loop' }] },
+    { execution: { maxRevisions: 6 } }, { execution: { maxRevisions: 0 } },
+  ]) assert.equal((await f.api(path + '/' + graph.id, 'PATCH', patch)).code, 40001);
+  const clone = await f.api(path, 'POST', { name: '复用依赖', sourceGraphId: graph.id });
+  assert.deepEqual(clone.data.edges, edges);
+  assert.deepEqual(clone.data.execution, graph.execution);
+});
+
+test('执行规则仅审测时无需为不会派发的返工分支配置引擎', async t => {
+  const f = await fixture(t, () => review());
+  await saveRoute(f, { frontend: false, backend: true });
+  const input = { mode: 'review_only', roleOverrides: { frontend: { harnessId: 'not-installed' } } };
+  assert.equal((await f.api('/orchestration/preflight', 'POST', input)).data.ok, true);
+  assert.equal((await f.launch('只做审测', input)).code, 0);
+  const done = await f.latest(terminal);
+  assert.equal(done.status, 'completed');
+  assert.deepEqual(done.stages.map(stage => stage.role), ['reviewer']);
+});

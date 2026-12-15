@@ -4,6 +4,8 @@
  * 各轮审测问题清单、熔断与关联 Checkpoint 说明、终审报告查看及一键导出 .md
  */
 
+import { remainingRevisions } from "../../../common/workflow-routing";
+
 import React, { useEffect, useState } from "react";
 import type {
   ApproveWorkflowInput,
@@ -248,10 +250,10 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
               <button
                 type="button"
                 className="btn btn-subtle"
-                disabled={submittingApprove}
+                disabled={submittingApprove || remainingRevisions(run) === 0}
                 onClick={() => void handleDecision("revise")}
               >
-                ✎ 补充要求重规划
+                {remainingRevisions(run) === 0 ? "修订已达上限" : "✎ 补充要求重规划"}
               </button>
               <button
                 type="button"

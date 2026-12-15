@@ -478,7 +478,7 @@ export class Store extends DatabaseConnection {
       return { activeGraphId: saved.activeGraphId, graphs: [
         ...builtins.map(graph => {
           const copy = saved.graphs.find(item => item.id === graph.id);
-          if (!copy?.builtin) return copy ?? graph;
+          if (!copy?.builtin || copy.execution) return copy ?? graph;
           const missingLoops = graph.edges.filter(edge => edge.kind === 'loop'
             && !copy.edges.some(item => item.id === edge.id
               || (item.kind === edge.kind && item.from === edge.from && item.to === edge.to))
@@ -527,7 +527,7 @@ export class Store extends DatabaseConnection {
     return graph;
   }
 
-  createWorkflowGraph({ name, description, sourceGraphId, nodes, edges, activate }: CreateWorkflowGraphInput) {
+  createWorkflowGraph({ name, description, sourceGraphId, nodes, edges, execution, activate }: CreateWorkflowGraphInput) {
     return this.transaction(() => {
       const state = this.workflowGraphs();
       const source = this.findWorkflowGraph(state, sourceGraphId ?? state.activeGraphId);
@@ -535,8 +535,8 @@ export class Store extends DatabaseConnection {
       let id: string;
       do { id = 'custom-' + slug + '-' + randomUUID().slice(0, 8); } while (state.graphs.some(graph => graph.id === id));
       const graph = { id, name, description: description ?? source.description, builtin: false,
-        nodes: nodes ?? source.nodes, edges: edges ?? source.edges, updatedAt: now() };
-      validateWorkflowGraph(graph.nodes, graph.edges);
+        nodes: nodes ?? source.nodes, edges: edges ?? source.edges, execution: execution ?? source.execution, updatedAt: now() };
+      validateWorkflowGraph(graph);
       return this.saveWorkflowGraph(state, graph, activate === true);
     });
   }
@@ -549,7 +549,7 @@ export class Store extends DatabaseConnection {
         throw new ApiError(40001, '内置编排图不可改名');
       }
       const graph = { ...current, ...patch, updatedAt: now() };
-      validateWorkflowGraph(graph.nodes, graph.edges);
+      validateWorkflowGraph(graph);
       return this.saveWorkflowGraph(state, graph, activate === true);
     });
   }
@@ -558,6 +558,7 @@ export class Store extends DatabaseConnection {
     return this.transaction(() => {
       const state = this.workflowGraphs();
       const graph = this.findWorkflowGraph(state, id);
+      validateWorkflowGraph(graph);
       state.activeGraphId = id;
       const profile = this.syncProfileFromGraph(graph);
       this.saveWorkflowGraphs(state);
