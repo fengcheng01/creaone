@@ -37,19 +37,15 @@ function ageFile(path, days) {
   utimesSync(path, time, time);
 }
 
-function historySnapshotDirectory(t, store, home) {
-  const project = mkdtempSync(join(tmpdir(), 'creaone-unreadable-history-'));
-  t.after(() => rmSync(project, { recursive: true, force: true }));
-  const workspace = store.createWorkspace({ name: '历史权限验证', kind: 'coding', rootPath: project });
-  const session = store.createSession({ workspaceId: workspace.id, title: '历史权限会话' });
-  const snapshots = new Snapshots(store, home);
-  const root = workspace.rootPath;
-  const target = join(root, 'history.txt');
-  writeFileSync(target, '修改前');
-  snapshots.write(session.id, 'turn1', root, 'history.txt', '修改前');
-  writeFileSync(target, '修改后');
-  snapshots.write(session.id, 'turn2', root, 'history.txt', '修改后');
-  return join(home, 'snapshots', session.id);
+function failStorageOverview(store) {
+  const run = store.run;
+  store.run = function (sql, ...args) {
+    if (String(sql).includes('storage_usage_history')) throw new Error('存储总览暂不可用');
+    return run.call(this, sql, ...args);
+  };
+  return () => {
+    store.run = run;
+  };
 }
 
 test('大日志不重复建立全文索引，保留跨事件检索和事务回滚', t => {
@@ -209,6 +205,78 @@ test('统一存储总览汇总数据库、历史副本、附件和导出且不�
   assert.equal(overview.totalBytes,
     overview.database.diskBytes + overview.history.bytes + overview.attachments.bytes + overview.exports.bytes);
   assert.equal(overview.limited, false);
+});
+
+test('历史副本目录不可读时总览保留部分统计并阻止清理', t => {
+  if (process.platform === 'win32' ||
+      (typeof process.getuid === 'function' && process.getuid() === 0)) {
+    return t.skip('仅验证非 root 的 POSIX 目录权限');
+  }
+  const { home, store } = fixture(t);
+  const project = mkdtempSync(join(tmpdir(), 'creaone-partial-overview-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const workspace = store.createWorkspace({ name: '部分历史统计', kind: 'coding', rootPath: project });
+  const root = workspace.rootPath;
+  const first = store.createSession({ workspaceId: workspace.id, title: '历史一' });
+  const second = store.createSession({ workspaceId: workspace.id, title: '历史二' });
+  const snapshots = new Snapshots(store, home);
+  const addHistory = (session, name, before, after) => {
+    const target = join(root, name);
+    writeFileSync(target, before);
+    snapshots.write(session.id, 'turn1', root, name, before);
+    writeFileSync(target, after);
+    snapshots.write(session.id, 'turn2', root, name, after);
+  };
+  const firstBefore = '第一份写入前内容';
+  addHistory(first, 'first.txt', firstBefore, '第一份写入后内容');
+  addHistory(second, 'second.txt', '第二份写入前内容', '第二份写入后内容');
+  const attachments = join(home, 'attachments', second.id);
+  mkdirSync(attachments, { recursive: true });
+  writeFileSync(join(attachments, 'photo.bin'), Buffer.alloc(31, 1));
+  const exports = join(home, 'exports', second.id);
+  mkdirSync(exports, { recursive: true });
+  writeFileSync(join(exports, 'report.docx'), Buffer.alloc(29, 2));
+
+  const full = storageOverview(store, home);
+  const locked = join(home, 'snapshots', first.id, 'turn2');
+  const lockedFiles = readdirSync(locked).length;
+  assert.ok(lockedFiles > 0);
+  let partial;
+  let failedPlan;
+  let preview;
+  chmodSync(locked, 0o000);
+  try {
+    partial = storageOverview(store, home);
+    preview = versionStorage(store, home, first.id, { action: 'preview', scope: 'all' });
+    try {
+      versionStorage(store, home, first.id, { action: 'clean', scope: 'all', plan: preview.plan });
+    } catch (error) {
+      failedPlan = error;
+    }
+  } finally {
+    chmodSync(locked, 0o700);
+  }
+
+  assert.ok(partial);
+  assert.equal(partial.history.incomplete, true);
+  assert.equal(partial.history.backups, full.history.backups - Buffer.byteLength(firstBefore));
+  assert.equal(partial.history.contents, full.history.contents);
+  assert.equal(partial.history.count, full.history.count - 1);
+  assert.equal(partial.attachments.bytes, 31);
+  assert.equal(partial.attachments.files, 1);
+  assert.equal(partial.attachments.incomplete, false);
+  assert.equal(partial.exports.bytes, 29);
+  assert.equal(partial.exports.files, 1);
+  assert.equal(partial.exports.incomplete, false);
+  assert.equal(partial.totalBytes,
+    partial.database.diskBytes + partial.history.bytes + partial.attachments.bytes + partial.exports.bytes);
+  assert.equal(preview.incomplete, true);
+  assert.equal(failedPlan?.code, 40901);
+  assert.equal(readdirSync(locked).length, lockedFiles);
+
+  const recovered = storageOverview(store, home);
+  assert.equal(recovered.history.incomplete, false);
+  assert.equal(recovered.history.backups, full.history.backups);
 });
 
 test('旧版定时策略表升级后补齐每日调度的默认列并保留已有策略', t => {
@@ -903,12 +971,7 @@ test('批量删除按项记录成功与权限失败，保留已删数量和剩�
 });
 
 test('批量删除在总览刷新失败时仍返回已删除结果', t => {
-  if (process.platform === 'win32' ||
-      (typeof process.getuid === 'function' && process.getuid() === 0)) {
-    return t.skip('仅验证非 root 的 POSIX 目录权限');
-  }
   const { home, store, id } = fixture(t);
-  const snapshotRoot = historySnapshotDirectory(t, store, home);
   const exports = join(home, 'exports', id);
   mkdirSync(exports, { recursive: true });
   const target = join(exports, 'manual-overview.txt');
@@ -916,11 +979,9 @@ test('批量删除在总览刷新失败时仍返回已删除结果', t => {
   const overview = storageOverview(store, home);
   const item = overview.exports.items.find(entry => entry.path.endsWith('/manual-overview.txt'));
   assert.ok(item);
-  let locked = false;
   let removed;
+  const restoreOverview = failStorageOverview(store);
   try {
-    chmodSync(snapshotRoot, 0o000);
-    locked = true;
     removed = deleteStorageEntries(store, home, {
       items: [{
         area: 'exports',
@@ -930,7 +991,7 @@ test('批量删除在总览刷新失败时仍返回已删除结果', t => {
       }],
     });
   } finally {
-    if (locked) chmodSync(snapshotRoot, 0o700);
+    restoreOverview();
   }
   assert.equal(removed.status, 'completed');
   assert.equal(removed.removedEntries, 1);
@@ -1091,12 +1152,7 @@ test('文件保留策略在单项拒绝访问时记录部分完成、成功数�
 });
 
 test('保留策略清理后总览不可用仍保存完成状态和逐项结果', t => {
-  if (process.platform === 'win32' ||
-      (typeof process.getuid === 'function' && process.getuid() === 0)) {
-    return t.skip('仅验证非 root 的 POSIX 目录权限');
-  }
   const { home, store, id } = fixture(t);
-  const snapshotRoot = historySnapshotDirectory(t, store, home);
   const exportRoot = join(home, 'exports', id);
   mkdirSync(exportRoot, { recursive: true });
   const target = join(exportRoot, 'retention-overview.txt');
@@ -1113,20 +1169,16 @@ test('保留策略清理后总览不可用仍保存完成状态和逐项结果',
     },
   });
   assert.equal('run' in saved, false);
-  let locked = false;
   let result;
+  const restoreOverview = failStorageOverview(store);
   try {
-    chmodSync(snapshotRoot, 0o000);
-    locked = true;
-    assert.throws(() => storageOverview(store, home), error =>
-      error?.code === 'EACCES' || error?.code === 'EPERM');
     result = runStorageRetentionPolicy(store, home, {
       action: 'run',
       trigger: 'manual',
       plan: saved.plan,
     });
   } finally {
-    if (locked) chmodSync(snapshotRoot, 0o700);
+    restoreOverview();
   }
   assert.equal(result.overview, null);
   assert.equal(result.run.status, 'cleaned');

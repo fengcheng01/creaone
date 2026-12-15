@@ -437,11 +437,26 @@ function collectSession(store: Store, home: string, sid: string, title: string, 
     return { path, bytes: stat.size, identity: [stat.dev, stat.ino, stat.size, stat.ctimeMs].join(':') };
   }
   function scanDirectory(kind: 'backups' | 'contents', folder: string, turn?: string) {
-    if (!fileInfo(workspacePath(home, folder, true))) return;
-    const dir = opendirSync(folder);
+    check?.();
+    let dir: ReturnType<typeof opendirSync>;
     try {
-      for (let entry; (entry = dir.readSync());) {
+      if (!fileInfo(workspacePath(home, folder, true))) return;
+      dir = opendirSync(folder);
+    } catch {
+      scan.incomplete = true;
+      return;
+    }
+    try {
+      for (;;) {
         check?.();
+        let entry;
+        try {
+          entry = dir.readSync();
+        } catch {
+          scan.incomplete = true;
+          return;
+        }
+        if (!entry) break;
         const { name } = entry;
         if (!isPortablePathSegment(name) || entry.isSymbolicLink()) { scan.incomplete = true; continue; }
         const path = join(folder, name);
@@ -464,7 +479,13 @@ function collectSession(store: Store, home: string, sid: string, title: string, 
         });
         else scan.protectedBytes += file.bytes;
       }
-    } finally { dir.closeSync(); }
+    } finally {
+      try {
+        dir.closeSync();
+      } catch {
+        scan.incomplete = true;
+      }
+    }
   }
   scanDirectory('backups', join(home, 'snapshots', sid));
   scanDirectory('contents', join(home, 'version-content', sid));
