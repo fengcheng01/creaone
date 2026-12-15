@@ -62,6 +62,8 @@ export interface HarnessAdapter {
   name: string;
   kind?: HarnessInfo['kind'];
   capabilities: HarnessCapabilities;
+  /** 本地可直接解析目标模型窗口时提供，无法判断则返回 undefined。 */
+  contextWindow?(modelId?: string, providerId?: string): number | undefined;
   probe(config: UpdateHarnessConfigInput, signal: AbortSignal): Promise<HarnessInfo>;
   run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks): Promise<void>;
   close?(): Promise<void>;

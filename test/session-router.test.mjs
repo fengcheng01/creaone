@@ -7,6 +7,7 @@ import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { startRuntime } from '../src/runtime/server.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+import { handoffMaxBytes } from '../src/runtime/harnesses/handoff.ts';
 
 test('外部引擎失败和未重新绑定的中止轮次均推进交接游标', { timeout: 30000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-resume-'));
@@ -86,6 +87,72 @@ test('HTTP 切换引擎持久化会话字段和时间线，校验请求和不存
     await runtime?.close();
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('按目标模型窗口裁剪全量交接，并返回各引擎可续接或首次交接模式', { timeout: 30000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-budget-'));
+  const requests = [];
+  const fake = id => ({
+    id, name: id,
+    async probe(config) {
+      return {
+        id, name: id, defaultModel: config.defaultModel || 'small',
+        models: [{ id: 'small', label: 'Small', contextWindow: id === 'codex' ? 6_000 : 200_000 }],
+      };
+    },
+    async run(request, callbacks) {
+      requests.push({
+        id, content: request.input.content, prefix: request.handoffPrefix, systemAppend: request.systemAppend,
+      });
+      callbacks.bind(id + '-thread');
+      callbacks.emit('text_delta', { delta: '已完成' });
+    },
+  });
+  const runtime = await startRuntime({
+    host: createKeychain(), home, externalHarnesses: [fake('claude-code'), fake('codex')],
+  });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const request = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  for (const id of ['claude-code', 'codex']) {
+    assert.equal((await request('/harnesses/' + id + '/config', 'PATCH', {
+      executablePath: process.execPath, defaultModel: 'small',
+    })).code, 0);
+  }
+  const { data: session } = await request('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const path = '/sessions/' + session.id;
+  const before = await request(path + '/handoff-options');
+  assert.ok(before.data.every(option => option.mode === 'none'));
+  const runTurn = async (harnessId, content) => {
+    const accepted = await request(path + '/messages', 'POST', { harnessId, content, modelId: 'small' });
+    assert.equal(accepted.code, 0, accepted.message);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const { data: events } = await request(path + '/events');
+      if (events.some(event => event.payload.turnId === accepted.data.turnId &&
+          ['turn_completed', 'turn_error'].includes(event.type))) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('轮次未结束');
+  };
+  await runTurn('claude-code', '历史讨论：' + '长内容'.repeat(6_000));
+  const afterHistory = await request(path + '/handoff-options');
+  const modes = Object.fromEntries(afterHistory.data.map(option => [option.harnessId, option.mode]));
+  assert.equal(modes['claude-code'], 'resume');
+  assert.equal(modes.codex, 'full_handoff');
+
+  const current = '本轮必须完整保留的指令';
+  await runTurn('codex', current);
+  const handoff = requests.at(-1);
+  assert.equal(handoff.content, current);
+  const budget = handoffMaxBytes({
+    contextWindow: 6_000, systemText: handoff.systemAppend, currentInput: current,
+  });
+  assert.ok(budget > 0 && budget < 40_000);
+  assert.ok(Buffer.byteLength(handoff.prefix) <= budget);
+  assert.match(handoff.prefix, /历史讨论/u);
 });
 
 test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 30000 }, async () => {

@@ -24,6 +24,7 @@ import {
   type OrchestrationPreflightResult,
   type PendingApprovalRecord,
   type SceneConfig,
+  type SessionHandoffOption,
   type WorkflowRun,
   type WorkflowRunMode,
   type ReasoningLevel
@@ -51,6 +52,7 @@ import {
   isServerAttachmentId
 } from "../utils/attachments";
 import {
+  groupHarnessChoices,
   resolveHandoffModeLabel,
   resolveHarnessDisplayMeta,
   shouldShowPersonalHarnessHint
@@ -289,6 +291,9 @@ const HarnessSwitchedCard: React.FC<{
         <span className="harness-handoff-pill" title={handoff.desc}>
           {handoff.label}
         </span>
+        {sw.handoffMode !== "none" && (
+          <span className="harness-handoff-detail">{handoff.desc}</span>
+        )}
       </div>
     </div>
   );
@@ -1020,6 +1025,7 @@ export const ChatStage: React.FC = () => {
   const [inputText, setInputText] = useComposerText(activeDraftSessionId);
   const [scenePopoverOpen, setScenePopoverOpen] = useState(false);
   const [harnessPopoverOpen, setHarnessPopoverOpen] = useState(false);
+  const [sessionHandoffOptions, setSessionHandoffOptions] = useState<SessionHandoffOption[] | null>(null);
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
@@ -1336,6 +1342,24 @@ export const ChatStage: React.FC = () => {
     return () => document.removeEventListener("click", handleClickOutside);
   }, []);
 
+  /** 打开引擎菜单时读取当前会话各目标引擎的真实交接模式。 */
+  useEffect(() => {
+    if (!harnessPopoverOpen || !activeSession?.id) return;
+    let cancelled = false;
+    apiClient.listSessionHandoffOptions(activeSession.id).then((options) => {
+      if (!cancelled) setSessionHandoffOptions(options);
+    }).catch(() => {
+      if (!cancelled) setSessionHandoffOptions(null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [harnessPopoverOpen, activeSession?.id]);
+
+  useEffect(() => {
+    setSessionHandoffOptions(null);
+  }, [activeSession?.id]);
+
   /** 打开模型选择器时自动聚焦搜索框 */
   useEffect(() => {
     if (modelPopoverOpen) {
@@ -1360,6 +1384,14 @@ export const ChatStage: React.FC = () => {
   const activeHarnessMeta = useMemo(
     () => resolveHarnessDisplayMeta(activeHarness, harnesses),
     [activeHarness, harnesses]
+  );
+  const sessionHandoffMap = useMemo(
+    () => new Map((sessionHandoffOptions ?? []).map((item) => [item.harnessId, item.mode])),
+    [sessionHandoffOptions]
+  );
+  const harnessChoiceGroups = useMemo(
+    () => groupHarnessChoices(harnesses, activeHarness, sessionHandoffOptions),
+    [activeHarness, harnesses, sessionHandoffOptions]
   );
 
   const showPersonalHarnessHint = useMemo(
@@ -2577,66 +2609,82 @@ export const ChatStage: React.FC = () => {
                     }}
                   >
                     <div className="scene-popover-head">
-                      选择 Agent 执行引擎（同会话无损/增量切换）
+                      选择 Agent 执行引擎（同一会话内续接或交接）
                     </div>
                     <div className="scene-popover-list">
-                      {harnesses.map((h) => {
-                        const isCur = h.id === activeHarness;
-                        const canSelect = h.available && h.capabilities.canBeMaster && !isStreaming && !switchingHarness;
-                        const dotCls = h.available ? (h.authenticated ? "ready" : "unauth") : "offline";
-                        const statusText = !h.available
-                          ? "不可用"
-                          : !h.authenticated
-                            ? "未登录"
-                            : h.version && h.version !== "builtin"
-                              ? `v${h.version}`
-                              : "就绪";
+                      {harnessChoiceGroups.map((group) => (
+                        <React.Fragment key={group.key}>
+                          <div className="harness-choice-group-label">{group.label}</div>
+                          {group.items.map((h) => {
+                            const isCur = h.id === activeHarness;
+                            const canSelect = h.available && h.capabilities.canBeMaster && !isStreaming && !switchingHarness;
+                            const dotCls = h.available ? (h.authenticated ? "ready" : "unauth") : "offline";
+                            const handoffMode = sessionHandoffMap.get(h.id);
+                            const handoff = !isCur && sessionHandoffOptions
+                              ? resolveHandoffModeLabel(handoffMode ?? "none")
+                              : null;
+                            const statusText = !h.available
+                              ? "不可用"
+                              : !h.authenticated
+                                ? "未登录"
+                                : h.version && h.version !== "builtin"
+                                  ? `v${h.version}`
+                                  : "就绪";
 
-                        return (
-                          <button
-                            key={h.id}
-                            type="button"
-                            disabled={!canSelect && !isCur}
-                            className={`composer-scene-opt composer-harness-opt ${isCur ? "active" : ""} ${
-                              !h.available ? "disabled" : ""
-                            }`}
-                            onClick={() => {
-                              setHarnessPopoverOpen(false);
-                              if (!isCur && canSelect) {
-                                void switchSessionHarness(h.id);
-                              }
-                              textareaRef.current?.focus();
-                            }}
-                          >
-                            <div className="scene-opt-main">
-                              <div className="scene-opt-title">
-                                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                                  <span className={`harness-dot ${dotCls}`} />
-                                  <span>{h.name}</span>
-                                  {(h.kind === "acp" || h.id.startsWith("acp-")) && (
-                                    <span className="harness-badge tone-acp">ACP</span>
-                                  )}
-                                </span>
-                                <span
-                                  className={`source-tag ${
-                                    !h.available ? "" : h.authenticated ? "builtin" : "local"
-                                  }`}
-                                >
-                                  {statusText}
-                                </span>
-                              </div>
-                              <div className="scene-opt-desc">
-                                {!h.available || !h.authenticated
-                                  ? h.reason || "请前往设置中心检测 CLI 路径或完成登录认证"
-                                  : h.id === "creaone-native"
-                                    ? "支持全部内置办公导出、双会话工作浏览器与快照回滚"
-                                    : "支持代码读写、命令执行、审批穿透与 Git Checkpoint 回滚"}
-                              </div>
-                            </div>
-                            {isCur && <span className="model-check">✓</span>}
-                          </button>
-                        );
-                      })}
+                            return (
+                              <button
+                                key={h.id}
+                                type="button"
+                                disabled={!canSelect && !isCur}
+                                className={`composer-scene-opt composer-harness-opt ${isCur ? "active" : ""} ${
+                                  !h.available ? "disabled" : ""
+                                }`}
+                                onClick={() => {
+                                  setHarnessPopoverOpen(false);
+                                  if (!isCur && canSelect) {
+                                    void switchSessionHarness(h.id);
+                                  }
+                                  textareaRef.current?.focus();
+                                }}
+                              >
+                                <div className="scene-opt-main">
+                                  <div className="scene-opt-title">
+                                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                      <span className={`harness-dot ${dotCls}`} />
+                                      <span>{h.name}</span>
+                                      {(h.kind === "acp" || h.id.startsWith("acp-")) && (
+                                        <span className="harness-badge tone-acp">ACP</span>
+                                      )}
+                                      {handoff && (
+                                        <span className={`harness-handoff-tag mode-${handoffMode ?? "none"}`}>
+                                          {handoff.label}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span
+                                      className={`source-tag ${
+                                        !h.available ? "" : h.authenticated ? "builtin" : "local"
+                                      }`}
+                                    >
+                                      {statusText}
+                                    </span>
+                                  </div>
+                                  <div className="scene-opt-desc">
+                                    {!h.available || !h.authenticated
+                                      ? h.reason || "请前往设置中心检测 CLI 路径或完成登录认证"
+                                      : handoff
+                                        ? handoff.desc
+                                        : h.id === "creaone-native"
+                                          ? "支持全部内置办公导出、双会话工作浏览器与快照回滚"
+                                          : "支持代码读写、命令执行、审批穿透与 Git Checkpoint 回滚"}
+                                  </div>
+                                </div>
+                                {isCur && <span className="model-check">✓</span>}
+                              </button>
+                            );
+                          })}
+                        </React.Fragment>
+                      ))}
                     </div>
                     <div className="model-popover-foot">
                       <button

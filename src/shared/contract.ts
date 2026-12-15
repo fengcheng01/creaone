@@ -195,6 +195,11 @@ export const NATIVE_HARNESS = 'creaone-native';
 export type HarnessId = 'creaone-native' | 'claude-code' | 'codex' | 'deepseek-harness' | 'opencode' | 'mimo-code' | 'antigravity' | (string & {});
 export type HandoffMode = 'resume' | 'full_handoff' | 'delta_handoff' | 'none';
 
+export interface SessionHandoffOption {
+  harnessId: HarnessId;
+  mode: HandoffMode;
+}
+
 export interface HarnessCapabilities {
   canBeMaster: boolean;
   canInjectMcp: boolean;

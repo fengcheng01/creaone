@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type { HarnessCapabilities, HarnessId, HarnessInfo, HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
+import { normalizeContextWindowTokens } from '../../shared/context-window.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
 import type { HarnessAdapter } from './types.ts';
@@ -12,6 +13,7 @@ export class HarnessRegistry {
   private readonly installing = new Set<HarnessId>();
   private readonly adapters: Map<HarnessId, HarnessAdapter>;
   private readonly cache = new Map<HarnessId, Promise<HarnessInfo>>();
+  private readonly contextWindows = new Map<HarnessId, { defaultModel: string; models: Map<string, number> }>();
   private readonly configFor: (id: HarnessId) => UpdateHarnessConfigInput;
   private readonly shutdown = new AbortController();
   private readonly users = new Map<HarnessAdapter, { count: number; idle: PromiseWithResolvers<void> }>();
@@ -55,12 +57,14 @@ export class HarnessRegistry {
   replace(adapter: HarnessAdapter) {
     const old = this.get(adapter.id);
     this.adapters.set(adapter.id, adapter);
+    this.contextWindows.delete(adapter.id);
     this.retire(old);
   }
 
   unregister(id: HarnessId) {
     const old = this.get(id);
     this.adapters.delete(id);
+    this.contextWindows.delete(id);
     this.retire(old);
   }
 
@@ -87,12 +91,48 @@ export class HarnessRegistry {
     const cached = !force && this.cache.get(id);
     if (cached) return cached;
     const pending = adapter.probe(this.configFor(id), this.shutdown.signal)
-      .then(info => ({ ...info, kind: info.kind ?? adapter.kind ?? 'builtin' as const }));
+      .then(info => {
+        const resolved = { ...info, kind: info.kind ?? adapter.kind ?? 'builtin' as const };
+        this.rememberModelWindows(id, resolved);
+        return resolved;
+      });
     this.cache.set(id, pending);
     void pending.catch(() => {
       if (this.cache.get(id) === pending) this.cache.delete(id);
     });
     return pending;
+  }
+
+  private rememberModelWindows(id: HarnessId, info: HarnessInfo) {
+    const models = new Map<string, number>();
+    if (Array.isArray(info.models)) {
+      for (const model of info.models) {
+        const contextWindow = normalizeContextWindowTokens(model.contextWindow);
+        if (contextWindow !== undefined) models.set(model.id, contextWindow);
+      }
+    }
+    this.contextWindows.set(id, { defaultModel: info.defaultModel ?? '', models });
+  }
+
+  rememberContextWindow(id: HarnessId, modelId: string, contextWindow: unknown) {
+    const tokens = normalizeContextWindowTokens(contextWindow);
+    if (!modelId || tokens === undefined) return;
+    const current = this.contextWindows.get(id) ?? { defaultModel: '', models: new Map<string, number>() };
+    current.models.set(modelId, tokens);
+    this.contextWindows.set(id, current);
+  }
+
+  modelContextWindow(id: HarnessId, modelId?: string, providerId?: string): { modelId: string; tokens: number } | undefined {
+    const adapter = this.lookup(id);
+    const cached = this.contextWindows.get(id);
+    const resolvedModelId = modelId || cached?.defaultModel || '';
+    const local = normalizeContextWindowTokens(adapter.contextWindow?.(resolvedModelId || undefined, providerId));
+    const tokens = local ?? (resolvedModelId ? cached?.models.get(resolvedModelId) : undefined);
+    return tokens !== undefined && tokens > 0 ? { modelId: resolvedModelId, tokens } : undefined;
+  }
+
+  ids() {
+    return [...this.adapters.keys()];
   }
 
   list() {

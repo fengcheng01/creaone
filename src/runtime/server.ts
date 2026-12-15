@@ -930,6 +930,10 @@ export async function startRuntime({
           return;
         }
         if (method === 'GET' && action === 'events') return send(res, store.workbenchEvents(id));
+        if (method === 'GET' && action === 'handoff-options') {
+          assertSessionAvailable(id);
+          return send(res, agent.handoffOptions(id));
+        }
         if (method === 'PATCH' && action === 'reviews') {
           const input = await readBody(req, schemas.reviewEdit);
           assertSessionNotDeleting(id, store.session(id).workspaceId);

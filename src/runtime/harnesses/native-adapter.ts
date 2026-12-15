@@ -25,6 +25,14 @@ export class NativeAdapter implements HarnessAdapter {
     return this.models.select(providerId, modelId);
   }
 
+  contextWindow(modelId?: string, providerId?: string) {
+    try {
+      return this.models.contextWindow(this.models.select(providerId, modelId));
+    } catch {
+      return undefined;
+    }
+  }
+
   async probe(config: UpdateHarnessConfigInput): Promise<HarnessInfo> {
     const providers = this.store.providers();
     const defaultModel = config.defaultModel || (providers.length ? this.select().id : '');

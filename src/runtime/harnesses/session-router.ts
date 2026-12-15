@@ -4,7 +4,7 @@ import { fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath 
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentMeta, HarnessId, HarnessSwitchedPayload, Input, Publish, RevertCheckpointInput, Session, Snapshot, StreamEvents,
-  SwitchSessionHarnessInput, SwitchSessionHarnessResult,
+  SessionHandoffOption, SwitchSessionHarnessInput, SwitchSessionHarnessResult,
 } from '../../shared/contract.ts';
 import { ApiError, apiError } from '../../shared/errors.ts';
 import type { CheckpointRecord, Store } from '../../storage/db.ts';
@@ -22,7 +22,7 @@ import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
 import { SessionTitleService } from '../session-title.ts';
 import { formatOrchestrationPrompt } from '../workflow-pipeline.ts';
-import { HandoffBuilder } from './handoff.ts';
+import { HandoffBuilder, handoffMaxBytes } from './handoff.ts';
 import type { NativeAdapter } from './native-adapter.ts';
 import { resolveHarnessExecutable } from './registry.ts';
 import type { HarnessRegistry } from './registry.ts';
@@ -96,12 +96,13 @@ export class SessionRouter {
     if (this.isActive(id)) throw busy();
   }
 
-  private switching(session: Session, target: HarnessId, modelId: string, history: ReturnType<Store['events']>): HarnessSwitchedPayload | undefined {
+  private switching(session: Session, target: HarnessId, modelId: string, history: ReturnType<Store['events']>,
+    handoffMode = this.handoff.mode(session, this.binding(session.id, target, history), history)): HarnessSwitchedPayload | undefined {
     const fromHarness = session.activeHarness ?? NATIVE_HARNESS;
     if (fromHarness === target) return;
     return {
       sessionId: session.id, fromHarness, toHarness: target, modelId,
-      handoffMode: this.handoff.mode(session, this.binding(session.id, target, history), history),
+      handoffMode,
     };
   }
 
@@ -122,6 +123,15 @@ export class SessionRouter {
     }
     if (event) this.store.append(session.id, 'system', 'harness_switched', event);
     return this.store.session(session.id);
+  }
+
+  handoffOptions(id: string): SessionHandoffOption[] {
+    const session = this.store.session(id);
+    const history = this.store.events(id);
+    return this.registry.ids().map(harnessId => ({
+      harnessId,
+      mode: this.handoff.mode(session, this.binding(id, harnessId, history), history),
+    }));
   }
 
   switchHarness(id: string, input: SwitchSessionHarnessInput): SwitchSessionHarnessResult {
@@ -193,6 +203,19 @@ export class SessionRouter {
       }
     }
     const mode = this.handoff.mode(session, binding, history);
+    const targetModel = this.registry.modelContextWindow(target, modelId || undefined, providerId);
+    const contextWindow = targetModel?.tokens;
+    const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
+    const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
+    const planningSystem = this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
+      external && adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0);
+    const fullHandoffBytes = handoffMaxBytes({ contextWindow, systemText: planningSystem, currentInput: effectiveContent });
+    const deltaHandoffBytes = mode === 'delta_handoff'
+      ? handoffMaxBytes({
+        contextWindow, systemText: planningSystem, currentInput: effectiveContent,
+        retainedContextTokens: targetStats?.lastContextTokens ?? 0,
+      })
+      : fullHandoffBytes;
     const needsFallbackHandoff = adapter.kind === 'acp' && Boolean(binding?.externalSessionId);
     // 内置引擎恒有 read_session_history；外部引擎须支持注入 MCP 才提示按序号回查，ACP 要到建会话后才知道，不提示。
     const historyLookup = !external ||
@@ -212,9 +235,10 @@ export class SessionRouter {
       const status = repo && (mode === 'delta_handoff' || mode === 'full_handoff' || needsFallbackHandoff)
         ? await gitStatus(cwd).catch(() => undefined) : undefined;
       if (needsFallbackHandoff) {
-        request.resumeFallbackPrefix = this.handoff.build(session, undefined, history, status, undefined, historyLookup).prefix;
+        request.resumeFallbackPrefix = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup).prefix;
       }
-      return this.handoff.build(session, binding, history, status, undefined, historyLookup).prefix;
+      return this.handoff.build(session, binding, history, status,
+        mode === 'delta_handoff' ? deltaHandoffBytes : fullHandoffBytes, historyLookup).prefix;
     };
     const afterTurn = async () => {
       if (controller.signal.aborted) await this.orchestrator?.abortSessionTasks(id);
@@ -359,7 +383,13 @@ export class SessionRouter {
     const callbacks: HarnessTurnCallbacks = {
       emit,
       startAnswer: () => { textGap = true; },
-      usage: snapshot => { meter.report(snapshot); publishMetrics(true); },
+      usage: snapshot => {
+        if (started.modelId && snapshot.contextWindow !== undefined) {
+          this.registry.rememberContextWindow(adapter.id, started.modelId, snapshot.contextWindow);
+        }
+        meter.report(snapshot);
+        publishMetrics(true);
+      },
       resumeFallback: () => {
         meter.begin(turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix }), 0);
         const payload = { ...scope, harnessId: adapter.id };

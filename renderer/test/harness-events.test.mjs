@@ -8,6 +8,7 @@ import {
   DEFAULT_ACP_PRESETS,
   DEFAULT_HARNESS_LIST,
   extractTurnHarnessMap,
+  groupHarnessChoices,
   projectEventsToChatEntries,
   resolveHandoffModeLabel,
   resolveHarnessDisplayMeta,
@@ -189,6 +190,7 @@ test("引擎元数据解析、模型兜底、Handoff 文案与个人空间提示
   assert.equal(resolveHandoffModeLabel("delta_handoff").label, "增量交接");
   assert.equal(resolveHandoffModeLabel("full_handoff").label, "全量交接");
   assert.equal(resolveHandoffModeLabel("none").label, "全新起步");
+  assert.match(resolveHandoffModeLabel("delta_handoff").desc, /旧附件不会自动重发/u);
 
   const mockClaude = {
     ...DEFAULT_HARNESS_LIST[1],
@@ -418,4 +420,20 @@ test("中断重启后仅收起没有结果的工具和子代理，不改写已�
   assert.equal(entry.isStreaming, false);
   assert.deepEqual(entry.toolCalls.map((tool) => tool.status), ["done", "interrupted"]);
   assert.equal(entry.subagents[0].status, "interrupted");
+});
+
+test("引擎选择器按当前会话的真实交接模式分组，区分原会话续接与首次交接", () => {
+  const groups = groupHarnessChoices(DEFAULT_HARNESS_LIST, "claude-code", [
+    { harnessId: "creaone-native", mode: "resume" },
+    { harnessId: "codex", mode: "full_handoff" },
+    { harnessId: "opencode", mode: "none" },
+  ]);
+  assert.deepEqual(groups.map((group) => group.key), ["current", "resumable", "handoff", "fresh"]);
+  assert.deepEqual(groups[0].items.map((item) => item.id), ["claude-code"]);
+  assert.deepEqual(groups[1].items.map((item) => item.id), ["creaone-native"]);
+  assert.deepEqual(groups[2].items.map((item) => item.id), ["codex"]);
+  assert.ok(groups[3].items.some((item) => item.id === "opencode"));
+
+  const fallback = groupHarnessChoices(DEFAULT_HARNESS_LIST, "claude-code", null);
+  assert.deepEqual(fallback.map((group) => group.key), ["current", "all"]);
 });

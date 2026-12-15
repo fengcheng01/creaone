@@ -29,7 +29,7 @@ export type {
   ProjectActionPresetSummary, ProjectActionResult, ProjectActionStatus, ProjectActionTestStats,
   ReasoningLevel, ResolveBrowserHandoffInput, RevertCheckpointInput, RevertCheckpointResult,
   ReviewChecklistPayload, RightTabType, RuntimeConfig, SaveWorkspaceProjectActionsInput, SceneConfig,
-  SceneType, Session, SessionStats, SetBrowserVisibilityInput, SetModelContextWindowInput,
+  SceneType, Session, SessionHandoffOption, SessionStats, SetBrowserVisibilityInput, SetModelContextWindowInput,
   SseTurnMetricsPayload, SwitchSessionHarnessInput, SwitchSessionHarnessResult, TablePreviewPayload,
   TaskCompletedPayload, TaskDiscardedPayload, TaskDispatchedPayload, TaskHistory, TaskHistoryRange,
   TaskMergedPayload, TaskProgressPayload,

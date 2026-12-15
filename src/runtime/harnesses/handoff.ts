@@ -1,16 +1,47 @@
 import type { HandoffMode, HistoryEvent, Session } from '../../shared/contract.ts';
 import { redactSensitiveText } from '../../shared/redaction.ts';
 import type { SessionHarnessBinding } from '../../storage/db.ts';
+import { estimateTokens } from '../../../common/token-estimate.ts';
 import { clipContextText } from '../context-text.ts';
 import { object, string } from './types.ts';
 
+const maxHandoffBytes = 40_000;
+const maxHandoffTokens = 16_000;
 const maxFullTurns = 20;
 const maxSingleMessage = 16_000;
+const maxAttachmentEntries = 8;
 const dialogue = (event: HistoryEvent) =>
   (event.type === 'user_message' || event.type === 'turn_instruction' || event.type === 'assistant_message') &&
   typeof event.payload.content === 'string';
-const changesContext = (event: HistoryEvent) => event.type !== 'harness_switched' &&
-  event.type !== 'harness_resume_fallback' && (!event.type.startsWith('task_') || event.type === 'task_merged');
+const changesContext = (event: HistoryEvent) =>
+  dialogue(event) ||
+  event.type === 'task_merged' ||
+  event.type === 'snapshot_created' ||
+  event.type === 'checkpoint_created' ||
+  (event.type === 'tool_result' && event.payload.toolName === 'run_project_action');
+
+/**
+ * 按目标模型窗口给历史交接留出保守空间。
+ * 本轮输入始终由调用方完整放在交接内容之后，这里只压缩可回溯的历史。
+ */
+export function handoffMaxBytes({
+  contextWindow, systemText = '', currentInput = '', retainedContextTokens = 0,
+}: {
+  contextWindow?: number;
+  systemText?: string;
+  currentInput?: string;
+  retainedContextTokens?: number;
+}): number {
+  if (typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow <= 0) return maxHandoffBytes;
+  const fixedTokens = estimateTokens(systemText) + estimateTokens(currentInput);
+  const outputReserve = Math.min(8_192, Math.max(512, Math.ceil(contextWindow * 0.15)));
+  const safetyReserve = Math.max(512, Math.ceil(contextWindow * 0.10));
+  const retained = Number.isFinite(retainedContextTokens) ? Math.max(0, Math.ceil(retainedContextTokens)) : 0;
+  const availableTokens = contextWindow - fixedTokens - outputReserve - safetyReserve - retained;
+  if (availableTokens < 768) return 0;
+  const budgetTokens = Math.min(maxHandoffTokens, Math.floor(contextWindow * 0.25), availableTokens);
+  return Math.min(maxHandoffBytes, Math.floor(budgetTokens * 2.5));
+}
 
 function executionSummary(events: HistoryEvent[], gitStatus?: string) {
   const files = new Set<string>();
@@ -50,6 +81,57 @@ function executionSummary(events: HistoryEvent[], gitStatus?: string) {
   return parts.length ? '\n\n执行摘要：\n' + clipContextText(redactSensitiveText(parts.join('\n')), 3_500, true) : '';
 }
 
+type AttachmentEntry = { kind: '图片' | '文件'; name: string; mime: string; count: number };
+
+function attachmentName(value: string) {
+  const leaf = value.replaceAll('\\', '/').replace(/\/+$/u, '').split('/').pop() ?? '';
+  const name = leaf.replace(/[\x00-\x1f\x7f]/gu, '').trim().slice(0, 120);
+  return name === '.' || name === '..' ? '' : name;
+}
+
+function attachmentMime(value: string) {
+  return /^[\w.+-]+\/[\w.+-]+$/u.test(value) ? value.slice(0, 80) : '';
+}
+
+/** 历史附件只交接名称、类型和数量，不复制字节，也不把本机路径带入新引擎。 */
+function attachmentSummary(events: HistoryEvent[]) {
+  const entries = new Map<string, AttachmentEntry>();
+  let total = 0;
+  const add = (kind: AttachmentEntry['kind'], rawName: string, rawMime: string) => {
+    const name = attachmentName(rawName);
+    if (!name) return;
+    const mime = attachmentMime(rawMime);
+    const key = kind + '\0' + name + '\0' + mime;
+    const current = entries.get(key);
+    if (current) current.count++;
+    else entries.set(key, { kind, name, mime, count: 1 });
+    total++;
+  };
+  for (let index = events.length - 1; index >= 0; index--) {
+    const event = events[index];
+    if (event.type !== 'user_message') continue;
+    const metas = Array.isArray(event.payload.attachments) ? event.payload.attachments : [];
+    if (metas.length) {
+      for (const value of metas) {
+        const meta = object(value);
+        add(string(meta.kind) === 'image' ? '图片' : '文件', string(meta.name), string(meta.mime));
+      }
+      continue;
+    }
+    const files = Array.isArray(event.payload.attachedFiles) ? event.payload.attachedFiles : [];
+    for (const value of files) add('文件', string(value), '');
+  }
+  if (!entries.size) return '';
+  const all = [...entries.values()];
+  const shown = all.slice(0, maxAttachmentEntries);
+  const shownCount = shown.reduce((count, item) => count + item.count, 0);
+  const lines = shown.map(item =>
+    '- ' + item.name + '（' + item.kind + (item.mime ? '，' + item.mime : '') + (item.count > 1 ? ' ×' + item.count : '') + '）');
+  if (total > shownCount) lines.push('- 另有 ' + (total - shownCount) + ' 个附件未列出');
+  return '\n\n历史附件（仅清单，不会自动重新发送）：\n' + lines.join('\n') +
+    '\n如需目标 Agent 读取旧附件，请在当前消息中重新附加或提供工作区路径。';
+}
+
 export class HandoffBuilder {
   // UTF-8 字节作为跨引擎预算代理。40 KB 按约 2.5 字节/token 估算约为 16K tokens。
   private readonly maxBytes: number;
@@ -84,22 +166,36 @@ export class HandoffBuilder {
     }
 
     const heading = delta ? '[引擎交接：上次运行后新增的对话]' : '[引擎交接：会话历史]';
-    const budget = Math.min(this.maxBytes, maxBytes);
-    const anchor = original ? '\n首轮需求 #' + original.seq + '：' +
-      clipContextText(string(original.payload.content), Math.min(3_200, Math.floor(budget / 5)), true) : '';
-    const summary = !delta && session.summaryText ? '\n历史摘要：\n' +
-      clipContextText(session.summaryText, Math.min(4_000, Math.floor(budget / 8)), true) : '';
-    const evidence = clipContextText(executionSummary(relevant, gitStatus), Math.floor(budget / 6), true);
-    let remaining = budget - Buffer.byteLength(heading + anchor + summary + evidence) - 500;
+    const budget = Math.max(0, Math.min(this.maxBytes, maxBytes));
+    if (budget === 0) return { mode };
+    const headingBytes = Buffer.byteLength(heading);
+    if (headingBytes >= budget) return { mode, prefix: clipContextText(heading, budget, true) };
+    let available = budget - headingBytes;
+    const take = (value: string, share: number, cap: number) => {
+      if (!value || available <= 0) return '';
+      const clipped = clipContextText(value, Math.min(cap, Math.floor(available * share)), true);
+      available -= Buffer.byteLength(clipped);
+      return clipped;
+    };
+    const originalContent = original ? string(original.payload.content) : '';
+    const anchorRaw = original ? '\n首轮需求 #' + original.seq + '：' + originalContent : '';
+    const anchor = take(anchorRaw, 0.18, 3_200);
+    const summary = take(!delta && session.summaryText ? '\n历史摘要：\n' + session.summaryText : '', 0.14, 4_000);
+    const evidence = take(executionSummary(relevant, gitStatus), 0.22, 3_500);
+    const attachments = take(attachmentSummary(relevant), 0.18, 2_400);
+    const lookupReserve = Math.min(available, 260);
+    let remaining = Math.max(0, available - lookupReserve);
     const included = new Set<number>();
-    if (original && anchor.endsWith(string(original.payload.content))) included.add(original.seq);
+    if (original && originalContent.trim() && anchor.endsWith(originalContent)) included.add(original.seq);
     const lines: string[] = [];
     for (let index = messages.length - 1; index >= 0 && remaining > 80; index--) {
       const event = messages[index];
       const label = '\n' + (event.type === 'assistant_message' ? '助手' : '用户') + ' #' + event.seq + '：';
       const content = string(event.payload.content).trim();
       if (!content) continue;
-      const visible = clipContextText(content, Math.min(remaining - Buffer.byteLength(label), maxSingleMessage), true);
+      const contentBudget = remaining - Buffer.byteLength(label);
+      if (contentBudget <= 0) break;
+      const visible = clipContextText(content, Math.min(contentBudget, maxSingleMessage), true);
       if (visible === content) included.add(event.seq);
       const line = label + visible;
       lines.push(line);
@@ -109,9 +205,10 @@ export class HandoffBuilder {
     const first = omitted[0]?.seq;
     const last = omitted.at(-1)?.seq;
     // 只有目标引擎确实能拿到 read_session_history 工具时才提示按序号回查。
-    const lookup = first === undefined ? '' : '\n\n' + (historyLookup
+    const lookupRaw = first === undefined ? '' : '\n\n' + (historyLookup
       ? '历史有省略，可用 read_session_history 按序号回查 #' + first + (last === first ? '。' : ' 至 #' + last + '。')
       : '历史有省略：更早的对话未包含在本次交接中。');
-    return { mode, prefix: heading + anchor + summary + lines.reverse().join('') + evidence + lookup };
+    const lookup = lookupRaw ? clipContextText(lookupRaw, lookupReserve, true) : '';
+    return { mode, prefix: heading + anchor + summary + lines.reverse().join('') + evidence + attachments + lookup };
   }
 }

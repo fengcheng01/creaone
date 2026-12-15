@@ -11,6 +11,7 @@ import type {
   HarnessId,
   HarnessInfo,
   SessionEventRecord,
+  SessionHandoffOption,
   SessionStats,
   SceneType,
   WorkspaceKind
@@ -423,15 +424,53 @@ export function resolveHandoffModeLabel(mode?: HandoffMode | string): {
 } {
   switch (mode) {
     case "resume":
-      return { label: "断点续接", desc: "复用该引擎已有会话上下文与提示缓存" };
+      return { label: "断点续接", desc: "继续该引擎原会话，不重复注入历史；其他引擎会话保持不变" };
     case "delta_handoff":
-      return { label: "增量交接", desc: "仅补充切换期间的新增对话与 Git 状态" };
+      return { label: "增量交接", desc: "复用该引擎原会话，只补切换期间的新增对话、执行摘要与 Git 变更；旧附件不会自动重发" };
     case "full_handoff":
-      return { label: "全量交接", desc: "已注入历史摘要、近期完整对话与 Git 变更清单" };
+      return { label: "全量交接", desc: "为首次使用的目标引擎注入摘要、近期对话与执行摘要；旧附件只列清单，不会自动重发" };
     case "none":
     default:
       return { label: "全新起步", desc: "当前无历史上下文，直接以目标引擎开启" };
   }
+}
+
+export interface HarnessChoiceGroup {
+  key: "current" | "resumable" | "handoff" | "fresh" | "all";
+  label: string;
+  items: HarnessInfo[];
+}
+
+/** 引擎菜单按目标会话的真实交接能力分组，避免把“续接原会话”和“首次交接”混在一起。 */
+export function groupHarnessChoices(
+  harnesses: readonly HarnessInfo[],
+  activeHarness: HarnessId,
+  options?: readonly SessionHandoffOption[] | null
+): HarnessChoiceGroup[] {
+  const current = harnesses.filter((item) => item.id === activeHarness);
+  const others = harnesses.filter((item) => item.id !== activeHarness);
+  if (!options) {
+    return [
+      ...(current.length ? [{ key: "current" as const, label: "当前引擎", items: current }] : []),
+      ...(others.length ? [{ key: "all" as const, label: "切换执行引擎", items: others }] : [])
+    ];
+  }
+  const modes = new Map(options.map((item) => [item.harnessId, item.mode]));
+  const resumable = others.filter((item) => {
+    const mode = modes.get(item.id);
+    return mode === "resume" || mode === "delta_handoff";
+  });
+  const handoff = others.filter((item) => modes.get(item.id) === "full_handoff");
+  const fresh = others.filter((item) => {
+    const mode = modes.get(item.id);
+    return mode === "none" || mode === undefined;
+  });
+  return [
+    ...(current.length ? [{ key: "current" as const, label: "当前引擎", items: current }] : []),
+    ...(resumable.length ? [{ key: "resumable" as const, label: "已有原会话 · 可续接", items: resumable }] : []),
+    ...(handoff.length ? [{ key: "handoff" as const, label: "首次交给此引擎 · 精简历史交接", items: handoff }] : []),
+    ...(fresh.length ? [{ key: "fresh" as const, label: "全新起步", items: fresh }] : [])
+  ];
 }
 
 /** 解析指定外部引擎当前应使用的默认或选定模型 ID */

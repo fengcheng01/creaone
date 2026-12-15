@@ -83,6 +83,7 @@ import type {
   SendMessageResult,
   Session,
   SessionEventRecord,
+  SessionHandoffOption,
   SetModelContextWindowInput,
   SseApprovalRequiredPayload,
   SseApprovalResolvedPayload,
@@ -397,6 +398,10 @@ class CreaOneApiClient {
 
   public listSessionEvents(sessionId: string): Promise<SessionEventRecord[]> {
     return this.request<SessionEventRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/events`);
+  }
+
+  public listSessionHandoffOptions(sessionId: string): Promise<SessionHandoffOption[]> {
+    return this.request<SessionHandoffOption[]>(`/sessions/${encodeURIComponent(sessionId)}/handoff-options`);
   }
 
   public listActivity(metrics = false): Promise<SessionActivity[]> {
