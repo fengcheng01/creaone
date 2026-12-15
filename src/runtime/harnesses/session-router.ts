@@ -698,7 +698,7 @@ export class SessionRouter {
     // 发送前断线时保留旧绑定对应的模型窗口和上下文占用，下一次重试仍按旧会话重新判断预算。
     const committedStats = delivered ? stats : session.stats;
     const boundary = answerStart && answerStart < text.length ? { answerStart } : {};
-    const terminal = { ...scope, stats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
+    const terminal = { ...scope, stats: committedStats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
     this.store.transaction(() => {
       if (reasoning) this.store.append(sessionId, 'assistant', 'reasoning_delta', { turnId: scope.turnId, delta: reasoning });
       if (text.trim()) this.store.append(sessionId, 'assistant', 'assistant_message', { turnId: scope.turnId, content: text });

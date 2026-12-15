@@ -1006,6 +1006,270 @@ async function saveChecks(f) {
   return result.data;
 }
 
+async function restoreInterruptedRun(f, snapshot, patch = {}) {
+  await f.restart(async () => {
+    const store = new Store(f.data);
+    try {
+      store.updateWorkflowRun(snapshot.id, {
+        status: snapshot.status,
+        currentPhase: snapshot.currentPhase,
+        round: snapshot.round,
+        maxRounds: snapshot.maxRounds,
+        specMd: snapshot.specMd,
+        tasksMd: snapshot.tasksMd,
+        reviews: snapshot.reviews,
+        stages: snapshot.stages,
+        finalReportMd: '',
+        haltReason: null,
+        checkpointIds: snapshot.checkpointIds,
+        errorMessage: null,
+        activeEdgeIds: snapshot.activeEdgeIds ?? [],
+        loopTriggered: snapshot.loopTriggered ?? false,
+        ...patch
+      });
+    } finally {
+      store.close();
+    }
+  });
+}
+
+test('运行时中断后规划重做，审批中断后重新确认且不重复规划', { timeout: 60_000 }, async t => {
+  let planningCalls = 0;
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) {
+      planningCalls += 1;
+      return plan;
+    }
+    if (task.startsWith('[implementing/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', { path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt', content: '已实现' }]];
+    }
+    return review();
+  });
+  await f.configure({ requirePlanApproval: true, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+
+  const started = await f.launch('规划中断恢复');
+  assert.equal(started.code, 0, started.message);
+  const snapshot = {
+    ...started.data,
+    status: 'planning', currentPhase: 'planning', round: 0, specMd: '', tasksMd: '',
+    reviews: [], stages: [], finalReportMd: '', haltReason: null, errorMessage: null,
+    checkpointIds: [], activeEdgeIds: []
+  };
+  await restoreInterruptedRun(f, snapshot);
+  const interrupted = (await f.api(f.path + '/workflows')).data.find(run => run.id === started.data.id);
+  assert.equal(interrupted.status, 'cancelled');
+  assert.equal(interrupted.errorMessage, '运行时退出，流水线已中止');
+
+  planningCalls = 0;
+  const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const waiting = await f.latest(run => run.id === started.data.id && run.status === 'awaiting_approval');
+  assert.equal(planningCalls, 1);
+  assert.equal(waiting.specMd, plan.split('# 任务拆解')[0].replace('# 规格书\n', '').trim());
+  assert.equal((await f.api(f.workflow + waiting.id + '/approve', 'POST', { decision: 'approve' })).code, 0);
+  const done = await f.latest(run => run.id === waiting.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+
+  // 等待规划确认时退出：重启恢复后必须重新进入确认门禁，规划本身不重跑。
+  const second = await f.launch('审批中断恢复');
+  assert.equal(second.code, 0, second.message);
+  const approvalSnapshot = await f.latest(run => run.id === second.data.id && run.status === 'awaiting_approval');
+  const callsBeforeApproval = planningCalls;
+  await restoreInterruptedRun(f, approvalSnapshot);
+  const approvalStopped = (await f.api(f.path + '/workflows')).data.find(run => run.id === second.data.id);
+  assert.equal(approvalStopped.status, 'cancelled');
+  assert.equal(approvalStopped.errorMessage, '运行时退出，流水线已中止');
+  const resumed = await f.api(f.workflow + second.data.id + '/recover', 'POST', {});
+  assert.equal(resumed.code, 0, resumed.message);
+  const reWaiting = await f.latest(run => run.id === second.data.id && run.status === 'awaiting_approval');
+  assert.equal(planningCalls, callsBeforeApproval);
+  assert.equal(reWaiting.specMd, approvalSnapshot.specMd);
+  assert.equal((await f.api(f.workflow + reWaiting.id + '/approve', 'POST', { decision: 'approve' })).code, 0);
+  const secondDone = await f.latest(run => run.id === reWaiting.id && terminal(run));
+  assert.equal(secondDone.status, 'completed', secondDone.errorMessage);
+});
+
+test('实现中断只补未应用角色，已完成且文件未变的阶段不重复执行', { timeout: 60_000 }, async t => {
+  const requests = [];
+  const f = await fixture(t, ({ task, toolCount }) => {
+    requests.push(task.split('\n', 1)[0]);
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', { path: 'frontend.txt', content: '前端首版' }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', { path: 'backend.txt', content: '后端恢复版' }]];
+    }
+    return review();
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('实现中断恢复');
+  assert.equal(started.code, 0, started.message);
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  rmSync(join(f.root, 'backend.txt'), { force: true });
+  const snapshot = {
+    ...completed,
+    status: 'implementing', currentPhase: 'implementing', round: 0, reviews: [],
+    stages: completed.stages.flatMap(stage => {
+      if (stage.phase === 'reviewing' || stage.phase === 'fixing') return [];
+      if (stage.phase === 'implementing' && stage.role === 'backend') {
+        return [{ ...stage, status: 'running', summary: '', finishedAt: undefined, files: undefined,
+          fileFingerprints: undefined, changeApplied: undefined, output: undefined }];
+      }
+      return [stage];
+    }),
+    finalReportMd: '', haltReason: null, errorMessage: null, checkpointIds: [], activeEdgeIds: []
+  };
+  assert.equal(snapshot.stages.find(stage => stage.role === 'frontend' && stage.phase === 'implementing').changeApplied, true);
+  await restoreInterruptedRun(f, snapshot);
+  const fromResume = requests.length;
+  const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  const resumedRequests = requests.slice(fromResume);
+  assert.ok(resumedRequests.some(task => task.startsWith('[implementing/backend/0]')));
+  assert.ok(resumedRequests.some(task => task.startsWith('[reviewing/reviewer/1]')));
+  assert.equal(resumedRequests.some(task => task.startsWith('[implementing/frontend/0]')), false);
+  assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '前端首版');
+  assert.equal(readFileSync(join(f.root, 'backend.txt'), 'utf8'), '后端恢复版');
+});
+
+test('恢复前发现已落盘文件被外部修改时会重跑对应阶段', { timeout: 60_000 }, async t => {
+  let frontendCalls = 0;
+  const requests = [];
+  const f = await fixture(t, ({ task, toolCount }) => {
+    requests.push(task.split('\n', 1)[0]);
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      frontendCalls += 1;
+      if (toolCount) return '已完成写入';
+      return [['write_file', { path: 'frontend.txt', content: frontendCalls === 1 ? '前端首版' : '核对后重跑前端' }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', { path: 'backend.txt', content: '后端恢复版' }]];
+    }
+    return review();
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('文件指纹核对');
+  assert.equal(started.code, 0, started.message);
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  rmSync(join(f.root, 'backend.txt'), { force: true });
+  const snapshot = {
+    ...completed,
+    status: 'implementing', currentPhase: 'implementing', round: 0, reviews: [],
+    stages: completed.stages.flatMap(stage => {
+      if (stage.phase === 'reviewing' || stage.phase === 'fixing') return [];
+      if (stage.phase === 'implementing' && stage.role === 'backend') {
+        return [{ ...stage, status: 'running', summary: '', finishedAt: undefined, files: undefined,
+          fileFingerprints: undefined, changeApplied: undefined, output: undefined }];
+      }
+      return [stage];
+    }),
+    finalReportMd: '', haltReason: null, errorMessage: null, checkpointIds: [], activeEdgeIds: []
+  };
+  await restoreInterruptedRun(f, snapshot);
+  writeFileSync(join(f.root, 'frontend.txt'), '外部修改');
+  const fromResume = requests.length;
+  const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  const resumedRequests = requests.slice(fromResume);
+  assert.ok(resumedRequests.some(task => task.startsWith('[implementing/frontend/0]')));
+  assert.ok(resumedRequests.some(task => task.startsWith('[implementing/backend/0]')));
+  assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '核对后重跑前端');
+});
+
+test('审测专项中断只复用已完成结论并补跑剩余节点', { timeout: 60_000 }, async t => {
+  const requests = [];
+  const f = await fixture(t, ({ task }) => {
+    requests.push(task);
+    if (task.includes('专项要求0')) return review();
+    if (task.includes('专项要求1')) {
+      return review();
+    }
+    return review();
+  });
+  await saveChecks(f);
+  await f.configure({ useWorktreeForParallel: false, maxReviewRounds: 1 });
+  await f.restart();
+  const started = await f.launch('审测恢复', { mode: 'review_only' });
+  assert.equal(started.code, 0, started.message);
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  const reviewerId = completed.graphSnapshot.nodes.find(node => node.role === 'reviewer').id;
+  const snapshot = {
+    ...completed,
+    status: 'reviewing', currentPhase: 'reviewing', round: 1, reviews: [],
+    stages: completed.stages.flatMap(stage => {
+      if (stage.nodeId === reviewerId) return [];
+      if (stage.nodeId === 'check-1') {
+        return [{ ...stage, status: 'running', summary: '', finishedAt: undefined,
+          reviewResult: undefined, reviewPassed: undefined, output: undefined }];
+      }
+      return [stage];
+    }),
+    finalReportMd: '', haltReason: null, errorMessage: null, checkpointIds: [], activeEdgeIds: []
+  };
+  assert.ok(snapshot.stages.find(stage => stage.nodeId === 'check-0')?.reviewResult);
+  await restoreInterruptedRun(f, snapshot);
+  const fromResume = requests.length;
+  const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(done.reviews.length, 1);
+  assert.equal(done.stages.filter(stage => stage.nodeId === 'check-0').length, 1);
+  assert.equal(done.stages.filter(stage => stage.nodeId === 'check-1').length, 2);
+  const resumedRequests = requests.slice(fromResume);
+  assert.equal(resumedRequests.some(task => task.includes('专项要求0')), false);
+  assert.ok(resumedRequests.some(task => task.includes('专项要求1')));
+  assert.ok(resumedRequests.some(task => task.startsWith('[reviewing/reviewer/1]') && !task.includes('专项要求')));
+});
+
+test('末轮审测后退出会按现有结论结算，不追加返工或重复审测', { timeout: 60_000 }, async t => {
+  const requests = [];
+  const f = await fixture(t, ({ task }) => {
+    requests.push(task.split('\n', 1)[0]);
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[reviewing/')) return review(issue('backend'));
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('末轮结算恢复');
+  assert.equal(started.code, 0, started.message);
+  const halted = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(halted.status, 'halted');
+  assert.equal(halted.haltReason, 'max_rounds_exceeded');
+
+  const snapshot = {
+    ...halted,
+    status: 'reviewing', currentPhase: 'reviewing', round: 1, maxRounds: 1,
+    finalReportMd: '', haltReason: null, errorMessage: null, activeEdgeIds: []
+  };
+  await restoreInterruptedRun(f, snapshot);
+  const fromResume = requests.length;
+  const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const settled = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(settled.status, 'halted');
+  assert.equal(settled.haltReason, 'max_rounds_exceeded');
+  assert.equal(settled.reviews.length, 1);
+  assert.deepEqual(requests.slice(fromResume), []);
+});
+
 test('只读专项逐一执行，综合审测不能覆盖专项阻塞，返工后按快照复审，来源和依据可回放', async t => {
   const f = await fixture(t, ({ task }) => task.startsWith('[fixing/') ? '完成' :
     task.includes('专项要求0') && task.startsWith('[reviewing/reviewer/1]') ? review(issue('backend')) : review());

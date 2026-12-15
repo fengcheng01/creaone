@@ -39,6 +39,8 @@ import { GraphCanvas, type StudioSelection } from "./GraphCanvas";
 import { remainingRevisions, reviewChecks, withReviewChecks } from "../../../../common/workflow-routing";
 import { ExecutionRules } from "./ExecutionRules";
 import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
+import { WorkflowRecoveryPanel } from "./WorkflowRecoveryPanel";
+import { workflowRunInterrupted } from "../../../../common/workflow-recovery";
 
 /** 深拷贝编排图记录，确保草稿编辑不污染原始状态 */
 function cloneGraphRecord(graph: WorkflowGraphRecord): WorkflowGraphRecord {
@@ -77,6 +79,7 @@ export const OrchestratorStudio: React.FC = () => {
     startWorkflow,
     retryWorkflowStage,
     continueWorkflow,
+    recoverWorkflow,
     approveWorkflow,
     abortWorkflow,
     exportWorkflowMarkdown,
@@ -201,6 +204,7 @@ export const OrchestratorStudio: React.FC = () => {
   }, [selectedRunId, sessionWorkflows]);
 
   const [retryingStage, setRetryingStage] = useState(false);
+  const [recoveringRun, setRecoveringRun] = useState(false);
   /** 单独重跑某个阶段（可就地覆盖引擎/模型/思考等级） */
   const handleRetryStage = async (
     role: "planner" | "frontend" | "backend" | "reviewer",
@@ -224,6 +228,17 @@ export const OrchestratorStudio: React.FC = () => {
       await continueWorkflow(observedRun.id, extraRounds);
     } finally {
       setContinuingRun(false);
+    }
+  };
+
+  /** 核对已完成阶段并从中断处恢复运行 */
+  const handleRecoverRun = async () => {
+    if (!observedRun || recoveringRun) return;
+    setRecoveringRun(true);
+    try {
+      await recoverWorkflow(observedRun.id);
+    } finally {
+      setRecoveringRun(false);
     }
   };
 
@@ -625,6 +640,7 @@ export const OrchestratorStudio: React.FC = () => {
     ? observedRun.stages[observedRun.stages.length - 1].status
     : undefined;
   const retriedAfterHalt = Boolean(observedRun && !isRunActive && lastStageStatus === "completed");
+  const isInterruptedRecovery = Boolean(observedRun && observedRun.status === "cancelled" && workflowRunInterrupted(observedRun));
 
   return (
     <div className="studio-root" data-unsaved={isDirty || savingGraph}>
@@ -1004,7 +1020,9 @@ export const OrchestratorStudio: React.FC = () => {
           {studioMode === "runtime" && observedRun && (
             <div
               className={`studio-runtime-banner ${
-                observedRun.status === "awaiting_approval"
+                isInterruptedRecovery
+                  ? "recovery"
+                  : observedRun.status === "awaiting_approval"
                   ? "gate-waiting"
                   : observedRun.loopTriggered ||
                       observedRun.status === "fixing" ||
@@ -1081,6 +1099,18 @@ export const OrchestratorStudio: React.FC = () => {
                     onClick={() => focusCanvasNode("n-done")}
                   >
                     查看终审交付
+                  </button>
+                </>
+              ) : isInterruptedRecovery ? (
+                <>
+                  <WorkflowRecoveryPanel
+                    run={observedRun}
+                    compact
+                    recovering={recoveringRun}
+                    onRecover={() => void handleRecoverRun()}
+                  />
+                  <button type="button" className="btn btn-subtle studio-btn-sm" onClick={handleJumpToRightDiff}>
+                    核对变更
                   </button>
                 </>
               ) : observedRun.status === "cancelled" ? (
@@ -1317,6 +1347,8 @@ export const OrchestratorStudio: React.FC = () => {
           activeRun={observedRun}
           sessionRuns={sessionWorkflows}
           onSelectRun={setSelectedRunId}
+          onRecoverRun={() => void handleRecoverRun()}
+          recoveringRun={recoveringRun}
           checkpoints={checkpoints}
           submittingApproval={submittingApproval}
           revertingCheckpointId={revertingCheckpointId}

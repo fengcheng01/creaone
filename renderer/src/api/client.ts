@@ -1114,6 +1114,14 @@ class CreaOneApiClient {
     });
   }
 
+  /** 恢复运行时退出中断的流水线，核对已落盘阶段后从中断处继续 */
+  public recoverWorkflow(runId: string): Promise<WorkflowRun> {
+    return this.request<WorkflowRun>(`/workflows/${encodeURIComponent(runId)}/recover`, {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+  }
+
   /** 获取指定会话的全部闭环编排流水线记录（按创建时间倒序） */
   public listSessionWorkflows(sessionId: string): Promise<WorkflowRun[]> {
     return this.request<WorkflowRun[]>(`/sessions/${encodeURIComponent(sessionId)}/workflows`);

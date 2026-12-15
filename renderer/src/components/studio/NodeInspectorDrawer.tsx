@@ -42,6 +42,8 @@ interface NodeInspectorDrawerProps {
   activeRun?: WorkflowRun | null;
   sessionRuns: readonly WorkflowRun[];
   onSelectRun: (id: string) => void;
+  onRecoverRun?: () => void;
+  recoveringRun?: boolean;
   checkpoints: GitCheckpoint[];
   submittingApproval?: boolean;
   revertingCheckpointId?: string | null;
@@ -140,6 +142,8 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   activeRun,
   sessionRuns,
   onSelectRun,
+  onRecoverRun,
+  recoveringRun,
   checkpoints,
   submittingApproval = false,
   revertingCheckpointId = null,
@@ -393,7 +397,8 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
         {/* ===================== 运行态内容 ===================== */}
         {mode === "runtime" && runtimeTab === "diagnosis" && (
           activeRun
-            ? <RunDiagnosisPanel run={activeRun} nowMs={nowTick} sessionRuns={sessionRuns} onSelectRun={onSelectRun} />
+            ? <RunDiagnosisPanel run={activeRun} nowMs={nowTick} sessionRuns={sessionRuns} onSelectRun={onSelectRun}
+                onRecoverRun={onRecoverRun} recoveringRun={recoveringRun} />
             : <div className="diagnosis-empty">当前会话还没有可对照的运行记录。</div>
         )}
         {mode === "runtime" && runtimeTab !== "diagnosis" && runtimeNode && (

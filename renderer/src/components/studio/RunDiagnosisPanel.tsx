@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import type { WorkflowRun } from "../../types/contract";
 import { resolveWorkflowModeLabel, resolveWorkflowStatusMeta } from "../../utils/orchestration";
 import type { Trial } from "../../../../common/workflow-routing";
+import { WorkflowRecoveryPanel } from "./WorkflowRecoveryPanel";
 import {
   availableTrialScenarios,
   diagnoseWorkflowRun,
@@ -15,6 +16,8 @@ interface RunDiagnosisPanelProps {
   run: WorkflowRun;
   sessionRuns: readonly WorkflowRun[];
   onSelectRun: (id: string) => void;
+  onRecoverRun?: () => void;
+  recoveringRun?: boolean;
   nowMs?: number;
 }
 
@@ -94,7 +97,14 @@ function checkResultLabel(result: WorkflowCheckResult) {
   }
 }
 
-export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({ run, nowMs, sessionRuns, onSelectRun }) => {
+export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({
+  run,
+  nowMs,
+  sessionRuns,
+  onSelectRun,
+  onRecoverRun,
+  recoveringRun
+}) => {
   const [scenario, setScenario] = useState<Trial>("pass");
   const scenarios = useMemo(() => availableTrialScenarios(run), [run]);
 
@@ -113,6 +123,7 @@ export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({ run, nowMs
 
   return (
     <div className="workflow-diagnosis">
+      <WorkflowRecoveryPanel run={run} recovering={recoveringRun} onRecover={onRecoverRun} />
       <section className="diagnosis-head-card">
         <label>
           <span>试运行假设</span>

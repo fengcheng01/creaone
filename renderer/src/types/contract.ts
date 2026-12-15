@@ -40,7 +40,7 @@ export type {
   WorkflowGraphEdgeKind, WorkflowGraphNode, WorkflowGraphNodeType, WorkflowGraphPermission,
   WorkflowGraphRecord, WorkflowGraphsState, WorkflowHaltReason, WorkflowRetryStageInput, WorkflowRetryStageResult, WorkflowReviewIssue,
   WorkflowReviewRound, WorkflowRun, WorkflowRunMode, WorkflowRunStatus, WorkflowStageFileDiff,
-  WorkflowStageRecord, WorkflowTraceEntry, WorkflowTraceLane, Workspace, WorkspaceKind,
+  WorkflowFileFingerprint, WorkflowStageRecord, WorkflowStageReviewResult, WorkflowTraceEntry, WorkflowTraceLane, Workspace, WorkspaceKind,
   WorkspaceProjectActionsConfig, WorkspaceProjectActionsResponse, WorktreeReadyPayload,
 } from "../../../src/shared/contract.ts";
 

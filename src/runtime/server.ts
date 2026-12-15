@@ -747,6 +747,10 @@ export async function startRuntime({
         await readBody(req, emptyBodySchema);
         return send(res, await pipeline.abort(id));
       }
+      if (action === 'recover' && method === 'POST') {
+        await readBody(req, emptyBodySchema);
+        return send(res, await pipeline.resumeInterrupted(id));
+      }
       if (action === 'export' && method === 'GET') return send(res, pipeline.exportMarkdown(id));
       if (action === 'continue' && method === 'POST') {
         const input = await readBody(req, workflowContinueSchema);

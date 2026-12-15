@@ -559,6 +559,17 @@ export interface WorkflowReviewRound {
   rawOutput?: string;
   finishedAt: string;
 }
+export interface WorkflowStageReviewResult {
+  passed: boolean;
+  summary: string;
+  issues: WorkflowReviewIssue[];
+}
+export interface WorkflowFileFingerprint {
+  filePath: string;
+  state: 'file' | 'missing';
+  size?: number;
+  sha256?: string;
+}
 export type WorkflowTraceLane = 'input' | 'model' | 'tool';
 export interface WorkflowTraceEntry {
   id: string;
@@ -594,6 +605,9 @@ export interface WorkflowStageRecord {
   output?: string;
   traces?: WorkflowTraceEntry[];
   files?: WorkflowStageFileDiff[];
+  changeApplied?: boolean;
+  fileFingerprints?: WorkflowFileFingerprint[];
+  reviewResult?: WorkflowStageReviewResult;
 }
 export interface WorkflowRun {
   id: string;

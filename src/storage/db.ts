@@ -16,6 +16,7 @@ import type {
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { taskHistoryRangeMs } from '../../common/task-history.ts';
+import { WORKFLOW_INTERRUPTED_MESSAGE } from '../../common/workflow-recovery.ts';
 import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens } from '../shared/context-window.ts';
 import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
@@ -25,7 +26,7 @@ import { matchLogs } from './log-search.ts';
 import { indexFileSources } from './file-sources.ts';
 import { migrate } from './schema.ts';
 
-const interruptedWorkflow = '运行时退出，流水线已中止';
+const interruptedWorkflow = WORKFLOW_INTERRUPTED_MESSAGE;
 
 // 出错文本可能包含命令或本地路径。活动列表只返回归类。
 function activityIssue(message: string | null, workflow: boolean): SessionActivity['issue'] {

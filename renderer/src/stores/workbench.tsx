@@ -534,6 +534,7 @@ export interface WorkbenchContextValue {
   startWorkflow: (input: StartWorkflowInput) => Promise<WorkflowRun | null>;
   retryWorkflowStage: (runId: string, role: string, input: WorkflowRetryStageInput) => Promise<WorkflowRun | null>;
   continueWorkflow: (runId: string, extraRounds?: number) => Promise<WorkflowRun | null>;
+  recoverWorkflow: (runId: string) => Promise<WorkflowRun | null>;
   approveWorkflow: (runId: string, input: ApproveWorkflowInput) => Promise<WorkflowRun | null>;
   abortWorkflow: (runId: string) => Promise<boolean>;
   exportWorkflowMarkdown: (runId: string) => Promise<ExportWorkflowResult | null>;
@@ -4282,6 +4283,23 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [pushToast]
   );
 
+  /** 恢复运行时退出中断的流水线，复用已完成阶段并重新执行必要确认 */
+  const recoverWorkflow = useCallback(
+    async (runId: string): Promise<WorkflowRun | null> => {
+      try {
+        const run = await apiClient.recoverWorkflow(runId);
+        setSessionWorkflows((prev) => upsertWorkflowRun(prev, run));
+        pushToast("已核对已完成阶段，正在从中断处恢复流水线");
+        return run;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "恢复流水线失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
   /** 审批规划结果（确认继续、补充意见重规划或取消） */
   const approveWorkflow = useCallback(
     async (runId: string, input: ApproveWorkflowInput): Promise<WorkflowRun | null> => {
@@ -5484,6 +5502,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     startWorkflow,
     retryWorkflowStage,
     continueWorkflow,
+    recoverWorkflow,
     approveWorkflow,
     abortWorkflow,
     exportWorkflowMarkdown,

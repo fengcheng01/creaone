@@ -1,21 +1,25 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
 import type {
   AgentTaskRecord, AttachmentInput, HarnessId, OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole,
   OrchestrationProfile, OrchestrationRoleId, Publish, WorkflowApproveInput, WorkflowHaltReason, WorkflowReviewIssue,
-  WorkflowGraphEdgeKind, WorkflowRetryStageInput, WorkflowRetryStageResult, WorkflowReviewRound, WorkflowRun, WorkflowRunMode, WorkflowRunStatus,
-  WorkflowStageRecord, WorkflowStartInput, WorkflowTraceEntry,
+  WorkflowFileFingerprint, WorkflowGraphEdgeKind, WorkflowRetryStageInput, WorkflowRetryStageResult, WorkflowReviewRound,
+  WorkflowRun, WorkflowRunMode, WorkflowRunStatus, WorkflowStageRecord, WorkflowStageReviewResult, WorkflowStartInput,
+  WorkflowTraceEntry,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles } from '../shared/orchestration-profile.ts';
 import { fixTargets, implementationGroups, participants, remainingRevisions, reviewChecks, type Implementer as ImplementationRole } from '../../common/workflow-routing.ts';
 import { workflowRunAuditMarkdown } from '../../common/workflow-diagnosis.ts';
+import { workflowRecoveryPlan } from '../../common/workflow-recovery.ts';
 import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
 import { detectGitRepo } from '../storage/git-checkpoints.ts';
+import { fileInfo, workspacePath } from '../platform/paths.ts';
 import { normalizeAttachments } from './attachment-prompt.ts';
 import type { AttachmentStore } from './attachments.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
@@ -42,6 +46,49 @@ const haltMessages: Record<WorkflowHaltReason, string> = {
 
 const now = () => new Date().toISOString();
 const unresolved = (issue: WorkflowReviewIssue) => issue.severity !== 'minor';
+const fingerprintChunkSize = 1024 * 1024;
+
+async function fingerprintWorkspaceFile(rootPath: string | null, filePath: string): Promise<WorkflowFileFingerprint | null> {
+  try {
+    const target = workspacePath(rootPath, filePath, true);
+    const info = fileInfo(target);
+    if (!info) return { filePath, state: 'missing' };
+    if (!info.isFile()) return null;
+    const handle = await open(target, 'r');
+    try {
+      const stat = await handle.stat();
+      const hash = createHash('sha256');
+      const buffer = Buffer.allocUnsafe(fingerprintChunkSize);
+      for (;;) {
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+        if (!bytesRead) break;
+        hash.update(buffer.subarray(0, bytesRead));
+      }
+      return { filePath, state: 'file', size: stat.size, sha256: hash.digest('hex') };
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    // 路径越界、链接或不可读文件都视为无法确认，不把旧阶段当作已安全落盘。
+    return null;
+  }
+}
+
+async function captureFileFingerprints(rootPath: string | null, files: string[]) {
+  const unique = [...new Set(files.filter(Boolean))];
+  const values = await Promise.all(unique.map(filePath => fingerprintWorkspaceFile(rootPath, filePath)));
+  return values.filter((value): value is WorkflowFileFingerprint => value !== null);
+}
+
+async function fingerprintsStillMatch(rootPath: string | null, expected: WorkflowFileFingerprint[]) {
+  if (!expected.length) return false;
+  const current = await Promise.all(expected.map(item => fingerprintWorkspaceFile(rootPath, item.filePath)));
+  return current.every((value, index) => {
+    const wanted = expected[index];
+    if (!value || value.state !== wanted.state) return false;
+    return value.state === 'missing' || (value.size === wanted.size && value.sha256 === wanted.sha256);
+  });
+}
 
 function roleNodeId(run: WorkflowRun, role: OrchestrationRoleId) {
   return run.graphSnapshot && workflowRoleNode(run.graphSnapshot, role)?.id;
@@ -257,6 +304,10 @@ type Execution = {
   traceFlushTimer?: ReturnType<typeof setTimeout>;
   lastTraceFlushAt?: number;
   dirtyTraces?: boolean;
+  /** 恢复运行前核验通过、可以安全跳过的已应用阶段。 */
+  verifiedAppliedStages?: Set<string>;
+  /** 运行时退出前保存的中断阶段，恢复完成后不再使用。 */
+  resumingPhase?: string;
 };
 
 interface Options {
@@ -415,6 +466,49 @@ export class WorkflowPipelineEngine {
       void execution.done.promise.catch(() => {});
     });
     return run;
+  }
+
+  /**
+   * 恢复运行时退出中断的流水线：核对已落盘文件、跳过仍可信的完成阶段，
+   * 并从原中断位置继续。规划批准与工具权限会按原规则重新确认。
+   */
+  async resumeInterrupted(runId: string): Promise<WorkflowRun> {
+    const original = this.store.workflowRun(runId);
+    const recovery = workflowRecoveryPlan(original);
+    if (!recovery) throw new ApiError(40001, '该运行不是运行时退出中断，或已经完成恢复处理');
+    const sessionId = original.sessionId;
+    this.assertIdle(sessionId);
+    if (original.graphSnapshot?.execution) validateWorkflowGraph(original.graphSnapshot);
+    const profile = JSON.parse(JSON.stringify(original.profileSnapshot)) as OrchestrationProfile;
+    const workspace = this.store.workspace(original.workspaceId);
+    const controller = new AbortController();
+    const context: OrchestratorContext = {
+      sessionId, turnId: original.turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true,
+    };
+    const execution: Execution = {
+      run: { ...original, profileSnapshot: profile }, context, controller, done: Promise.withResolvers<void>(),
+      requireImplementationFiles: workspace.kind === 'coding', resumingPhase: original.currentPhase
+    };
+    const initialStatus: WorkflowRunStatus = recovery.action === 'implement' ? 'implementing'
+      : recovery.action === 'fix' ? 'fixing'
+        : recovery.action === 'review' || recovery.action === 'settle' ? 'reviewing' : 'planning';
+    this.active.set(sessionId, execution);
+    try {
+      this.update(execution, {
+        status: initialStatus, currentPhase: initialStatus, errorMessage: null, haltReason: null,
+        finalReportMd: '', activeEdgeIds: [], loopTriggered: false
+      });
+    } catch (error) {
+      this.active.delete(sessionId);
+      controller.abort();
+      throw error;
+    }
+    queueMicrotask(() => {
+      void this.resumeExecution(execution)
+        .then(execution.done.resolve, execution.done.reject);
+      void execution.done.promise.catch(() => {});
+    });
+    return execution.run;
   }
 
   /**
@@ -786,10 +880,19 @@ export class WorkflowPipelineEngine {
         const detail = formatStageFailureDetail(execution.run, stage.id) || previousToolFailure;
         throw new EmptyImplementationOutput(role, detail || '未产生任何文件改动（请实际修改工作区文件，不要只汇报）');
       }
+      const stageFiles = task.files.map(({ filePath, additions, deletions, diffText }) => ({ filePath, additions, deletions, diffText }));
+      const appliedDirectly = implementationPhase && !useWorktree;
+      const noFilesToMerge = implementationPhase && useWorktree && stageFiles.length === 0;
+      const fileFingerprints = appliedDirectly && stageFiles.length
+        ? await captureFileFingerprints(this.store.workspace(execution.run.workspaceId).rootPath,
+          stageFiles.map(file => file.filePath))
+        : undefined;
       this.updateStage(execution, stage.id, {
         status: 'completed', summary: task.summary?.slice(0, 2000) ?? '',
         startedAt: task.startedAt ?? undefined, finishedAt: task.finishedAt ?? now(),
-        files: task.files.map(({ filePath, additions, deletions, diffText }) => ({ filePath, additions, deletions, diffText })),
+        files: stageFiles,
+        ...((appliedDirectly || noFilesToMerge) && { changeApplied: true }),
+        ...(fileFingerprints !== undefined && { fileFingerprints }),
       });
       return task;
     } catch (error) {
@@ -806,7 +909,7 @@ export class WorkflowPipelineEngine {
   }
 
   private async implement(execution: Execution, phase: 'implementing' | 'fixing', roles: ImplementationRole[],
-    isolated: boolean, issues: WorkflowReviewIssue[] = []) {
+    isolated: boolean, issues: WorkflowReviewIssue[] = [], skipApplied = false) {
     const groups = implementationGroups(execution.run.graphSnapshot, roles);
     for (const [index, group] of groups.entries()) {
       const run = execution.run;
@@ -815,9 +918,19 @@ export class WorkflowPipelineEngine {
         this.update(execution, { activeEdgeIds: edgeIds(run, 'normal',
           [roleNodeId(run, groups[index - 1][0])], [roleNodeId(run, group[0])]) });
       }
-      const outcome = await this.implementGroup(execution, phase, group, isolated, issues, index > 0 ? groups[index - 1][0] : undefined);
+      const targets = skipApplied
+        ? group.filter(role => !this.stageApplied(execution, phase, role, execution.run.round))
+        : group;
+      if (!targets.length) continue;
+      const outcome = await this.implementGroup(execution, phase, targets, isolated, issues, index > 0 ? groups[index - 1][0] : undefined);
       if (outcome) return outcome;
     }
+  }
+
+  private stageApplied(execution: Execution, phase: WorkflowStageRecord['phase'], role: WorkflowStageRecord['role'], round: number) {
+    const stage = [...execution.run.stages].reverse().find(item => item.phase === phase &&
+      item.role === role && item.round === round && item.status === 'completed');
+    return Boolean(stage && execution.verifiedAppliedStages?.has(stage.id));
   }
 
   private async implementGroup(execution: Execution, phase: 'implementing' | 'fixing', roles: ImplementationRole[],
@@ -898,6 +1011,12 @@ export class WorkflowPipelineEngine {
           return { status: 'halted', haltReason: 'merge_conflict', errorMessage: problem.message } satisfies RunEnd;
         }
         if (merged.checkpointId) this.update(execution, { checkpointIds: [...execution.run.checkpointIds, merged.checkpointId] });
+        const stage = execution.run.stages.find(item => item.taskId === task.id);
+        if (stage) {
+          const fileFingerprints = await captureFileFingerprints(
+            this.store.workspace(execution.run.workspaceId).rootPath, merged.mergedFiles);
+          this.updateStage(execution, stage.id, { changeApplied: true, fileFingerprints });
+        }
       }
     }
     // 所有参与角色均未成功产出时，直接以首个错误判定失败，避免「实现全失败却被审测放行」而误报完成。
@@ -917,8 +1036,12 @@ export class WorkflowPipelineEngine {
   }
 
   // 将专项结果与综合审测合为一轮。任一节点未完成都不产生可交付的审测记录。
-  private async reviewRound(execution: Execution, round: number, manual = false): Promise<WorkflowReviewRound> {
+  private async reviewRound(execution: Execution, round: number, manual = false, resume = false): Promise<WorkflowReviewRound> {
     const run = execution.run;
+    if (resume) {
+      const existing = run.reviews.find(review => review.round === round);
+      if (existing) return existing;
+    }
     const checks = reviewChecks(run.graphSnapshot);
     const reviewerId = roleNodeId(run, 'reviewer');
     const implemented = run.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
@@ -929,13 +1052,34 @@ export class WorkflowPipelineEngine {
         '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。' +
         '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。\n\n' +
         this.planContext(execution.run);
-    for (const check of [...checks, undefined]) {
+    for (let index = 0; index < checks.length + 1; index++) {
+      const check = checks[index];
       const nodeId = check?.id ?? reviewerId;
       const title = check?.title ?? '综合审测';
-      const trigger = (manual ? '手动重跑审测 · ' : '') + (reports.length ? checks[reports.length - 1].title + ' 已提交结果'
-        : manual || !implemented ? '直接审查当前工作区' : run.stages.at(-1)?.phase === 'fixing' ? '返工后复查工作区' : '实现阶段已结束，开始只读检查');
+      const trigger = (manual ? '手动重跑审测 · ' : resume && reports.length ? '恢复审测 · 已完成 ' + reports.length + ' 项'
+        : reports.length ? checks[reports.length - 1].title + ' 已提交结果'
+          : manual || !implemented ? '直接审查当前工作区' : run.stages.at(-1)?.phase === 'fixing' ? '返工后复查工作区' : '实现阶段已结束，开始只读检查');
       this.update(execution, { status: 'reviewing', currentPhase: 'reviewing', round, loopTriggered: false,
         activeEdgeIds: edgeIds(run, 'normal', [from], [nodeId]) });
+      const previousStage = resume ? [...execution.run.stages].reverse().find(item =>
+        item.phase === 'reviewing' && item.round === round && item.role === 'reviewer' && item.status === 'completed' &&
+        (item.nodeId === nodeId || (!item.nodeId && nodeId === reviewerId))) : undefined;
+      let saved: WorkflowStageReviewResult | undefined = previousStage?.reviewResult
+        ? {
+            passed: previousStage.reviewResult.passed,
+            summary: previousStage.reviewResult.summary,
+            issues: previousStage.reviewResult.issues
+          }
+        : undefined;
+      if (!saved && previousStage && !check) {
+        const parsed = reviewJson(previousStage.output ?? previousStage.summary ?? '');
+        if (parsed) saved = { passed: parsed.passed, summary: parsed.summary, issues: parsed.issues };
+      }
+      if (saved) {
+        reports.push({ ...saved, round, finishedAt: previousStage?.finishedAt ?? now() });
+        from = nodeId;
+        continue;
+      }
       const instructions = (check ? '只读专项审查【' + title + '】。只针对以下要求报告问题，禁止修改工作区。\n' +
         check.prompt + '\n\n' : '') + reviewInstructions;
       let task;
@@ -947,17 +1091,27 @@ export class WorkflowPipelineEngine {
         throw error;
       }
       const result = parseReview(task.summary!, execution.run);
+      const stage = execution.run.stages.findLast(item => item.taskId === task.id)!;
       if (checks.length) {
-        const stage = execution.run.stages.findLast(item => item.taskId === task.id)!;
         result.passed = result.passed && !result.issues.some(unresolved);
         this.updateStage(execution, stage.id, { reviewPassed: result.passed, summary: result.summary.slice(0, 2000) });
         result.issues = result.issues.map((issue, index) => ({ ...issue, sourceNodeId: nodeId, sourceTitle: title,
           id: nodeId + '/' + index + '/' + issue.id }));
         result.summary = '【' + title + ' · ' + (result.passed ? '通过' : '未通过') + '】' + result.summary;
+        this.updateStage(execution, stage.id, {
+          reviewResult: { passed: result.passed, summary: result.summary, issues: result.issues }
+        });
+      } else {
+        this.updateStage(execution, stage.id, {
+          reviewPassed: result.passed && !result.issues.some(unresolved),
+          reviewResult: { passed: result.passed, summary: result.summary, issues: result.issues }
+        });
       }
       from = nodeId;
       reports.push(result);
     }
+    const existing = resume ? execution.run.reviews.find(review => review.round === round) : undefined;
+    if (existing) return existing;
     const review = checks.length ? {
       round, passed: reports.every(item => item.passed), summary: reports.map(item => item.summary).join('\n'),
       issues: reports.flatMap(item => item.issues), finishedAt: now(),
@@ -1011,19 +1165,20 @@ export class WorkflowPipelineEngine {
     throw new ApiError(50001, emptyLabel);
   }
 
-  private async runPhases(execution: Execution): Promise<RunEnd> {
-    const { mode, profileSnapshot: profile, maxRounds, workspaceId } = execution.run;
+  private async planningPhase(execution: Execution, reuseExistingPlan: boolean): Promise<RunEnd | undefined> {
+    const { mode, profileSnapshot: profile, workspaceId } = execution.run;
+    if (mode === 'review_only') return undefined;
     const workspace = this.store.workspace(workspaceId);
-    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
-    if (mode !== 'review_only') {
-      let feedback: string | undefined;
-      const overview = workspaceDirectoryOverview(workspace.rootPath);
-      const scopeHint = mode === 'frontend_only'
-        ? '当前执行模式：仅前端（重点规划前端改造与对现有后端接口的复用，不涉及大规模后端重构）。'
-        : mode === 'backend_only'
-          ? '当前执行模式：仅后端（重点规划后端实现与接口契约）。'
-          : '当前执行模式：前后端全栈。';
-      while (true) {
+    let feedback: string | undefined;
+    let hasPlan = reuseExistingPlan && Boolean(execution.run.specMd || execution.run.tasksMd);
+    const overview = workspaceDirectoryOverview(workspace.rootPath);
+    const scopeHint = mode === 'frontend_only'
+      ? '当前执行模式：仅前端（重点规划前端改造与对现有后端接口的复用，不涉及大规模后端重构）。'
+      : mode === 'backend_only'
+        ? '当前执行模式：仅后端（重点规划后端实现与接口契约）。'
+        : '当前执行模式：前后端全栈。';
+    while (true) {
+      if (!hasPlan) {
         const baseInstructions =
           (overview ? '工作区目录概览：\n' + overview + '\n\n' : '') +
           scopeHint + '\n' +
@@ -1036,24 +1191,139 @@ export class WorkflowPipelineEngine {
         const task = await this.runReadOnlyStageWithRetry(execution, 'planning', 'planner', baseInstructions, '规划代理未输出规格书', undefined,
           { trigger: feedback === undefined ? '根据任务需求制定方案' : '人工确认时要求修改方案' });
         this.applyPlan(execution, task);
-        if (!profile.requirePlanApproval) break;
-        const gate = Promise.withResolvers<WorkflowApproveInput | undefined>();
-        execution.approval = gate;
-        this.update(execution, { status: 'awaiting_approval', currentPhase: 'awaiting_approval', loopTriggered: false,
-          activeEdgeIds: edgeIds(execution.run, 'normal', [roleNodeId(execution.run, 'planner')], [controlNodeId(execution.run, 'gate')]) });
-        const decision = await gate.promise;
-        execution.approval = undefined;
-        execution.controller.signal.throwIfAborted();
-        if (decision?.decision === 'reject') return { status: 'halted', haltReason: 'user_rejected' };
-        if (decision?.decision === 'approve') break;
-        if (remainingRevisions(execution.run) === 0) return { status: 'halted', haltReason: 'revision_limit' };
-        feedback = decision?.feedback ?? '';
+        hasPlan = true;
       }
-      if (execution.run.status !== 'implementing') {
+      if (!profile.requirePlanApproval) break;
+      const gate = Promise.withResolvers<WorkflowApproveInput | undefined>();
+      execution.approval = gate;
+      this.update(execution, { status: 'awaiting_approval', currentPhase: 'awaiting_approval', loopTriggered: false,
+        activeEdgeIds: edgeIds(execution.run, 'normal', [roleNodeId(execution.run, 'planner')], [controlNodeId(execution.run, 'gate')]) });
+      const decision = await gate.promise;
+      execution.approval = undefined;
+      execution.controller.signal.throwIfAborted();
+      if (decision?.decision === 'reject') return { status: 'halted', haltReason: 'user_rejected' };
+      if (decision?.decision === 'approve') break;
+      if (remainingRevisions(execution.run) === 0) return { status: 'halted', haltReason: 'revision_limit' };
+      feedback = decision?.feedback ?? '';
+      hasPlan = false;
+    }
+    const run = execution.run;
+    this.update(execution, { status: 'implementing', currentPhase: 'implementing', loopTriggered: false,
+      activeEdgeIds: edgeIds(run, 'normal', [controlNodeId(run, 'gate')], implementationGroups(run.graphSnapshot, participants(mode))[0].map(role => roleNodeId(run, role))) });
+    return undefined;
+  }
+
+  private async verifyAppliedStages(execution: Execution, isolated: boolean) {
+    const applied = new Set<string>();
+    const rootPath = this.store.workspace(execution.run.workspaceId).rootPath;
+    for (const stage of execution.run.stages) {
+      if ((stage.phase !== 'implementing' && stage.phase !== 'fixing') || stage.status !== 'completed') continue;
+      if (stage.changeApplied === false) continue;
+      const files = [...new Set(stage.files?.map(file => file.filePath).filter(Boolean) ?? [])];
+      if (!files.length) {
+        if (stage.changeApplied === true || !isolated) applied.add(stage.id);
+        continue;
+      }
+      if (isolated && stage.changeApplied !== true) continue;
+      const expected = stage.fileFingerprints ?? [];
+      const capturedPaths = new Set(expected.map(item => item.filePath));
+      if (!files.every(filePath => capturedPaths.has(filePath))) continue;
+      if (expected.length && await fingerprintsStillMatch(rootPath, expected)) applied.add(stage.id);
+    }
+    return applied;
+  }
+
+  private async resumePhases(execution: Execution, interruptedPhase: string): Promise<RunEnd> {
+    const { mode, profileSnapshot: profile, workspaceId } = execution.run;
+    const workspace = this.store.workspace(workspaceId);
+    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
+    execution.verifiedAppliedStages = await this.verifyAppliedStages(execution, isolated);
+    if (mode !== 'review_only') {
+      if (interruptedPhase === 'planning' || interruptedPhase === 'awaiting_approval') {
+        const planned = await this.planningPhase(execution, true);
+        if (planned) return planned;
+      } else if (!execution.run.specMd && !execution.run.tasksMd) {
+        const planned = await this.planningPhase(execution, false);
+        if (planned) return planned;
+      }
+      const initialRoles = participants(mode);
+      const alreadyImplemented = initialRoles.every(role => this.stageApplied(execution, 'implementing', role, 0));
+      const resumeInitialImplementation = interruptedPhase === 'planning' || interruptedPhase === 'awaiting_approval' ||
+        interruptedPhase === 'implementing';
+      if (resumeInitialImplementation && !alreadyImplemented) {
         const run = execution.run;
         this.update(execution, { status: 'implementing', currentPhase: 'implementing', loopTriggered: false,
-          activeEdgeIds: edgeIds(run, 'normal', [controlNodeId(run, 'gate')], implementationGroups(run.graphSnapshot, participants(mode))[0].map(role => roleNodeId(run, role))) });
+          activeEdgeIds: edgeIds(run, 'normal', [controlNodeId(run, 'gate')],
+            implementationGroups(run.graphSnapshot, initialRoles)[0].map(role => roleNodeId(run, role))) });
+        const outcome = await this.implement(execution, 'implementing', initialRoles, isolated, [], true);
+        if (outcome) return outcome;
       }
+    }
+    return this.resumeReviewLoop(execution, interruptedPhase, isolated);
+  }
+
+  private async resumeReviewLoop(execution: Execution, interruptedPhase: string, isolated: boolean): Promise<RunEnd> {
+    const graph = execution.run.graphSnapshot;
+    const maxRounds = execution.run.maxRounds;
+    let nextRound = 1;
+    if (interruptedPhase === 'fixing') {
+      const last = execution.run.reviews.at(-1);
+      if (!last) return { status: 'failed', errorMessage: '中断记录缺少返工依据，无法继续' };
+      const decision = reviewDecision(execution.run, last, execution.run.reviews.at(-2));
+      if (decision.end) return decision.end;
+      if (decision.roles.length) {
+        const run = execution.run;
+        const targets = implementationGroups(graph, decision.roles)[0].map(role => roleNodeId(run, role));
+        this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
+          activeEdgeIds: edgeIds(run, 'loop', [roleNodeId(run, 'reviewer')], targets) });
+        const outcome = await this.implement(execution, 'fixing', decision.roles, isolated, last.issues, true);
+        if (outcome) return outcome;
+      }
+      nextRound = last.round + 1;
+    } else if (interruptedPhase === 'reviewing') {
+      nextRound = Math.max(1, execution.run.round || execution.run.reviews.length + 1);
+    } else {
+      const last = execution.run.reviews.at(-1);
+      if (last) {
+        const decision = reviewDecision(execution.run, last, execution.run.reviews.at(-2));
+        if (decision.end) return decision.end;
+        if (decision.roles.length && !decision.roles.every(role => this.stageApplied(execution, 'fixing', role, last.round))) {
+          const run = execution.run;
+          const targets = implementationGroups(graph, decision.roles)[0].map(role => roleNodeId(run, role));
+          this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
+            activeEdgeIds: edgeIds(run, 'loop', [roleNodeId(run, 'reviewer')], targets) });
+          const outcome = await this.implement(execution, 'fixing', decision.roles, isolated, last.issues, true);
+          if (outcome) return outcome;
+        }
+        nextRound = last.round + 1;
+      }
+    }
+
+    for (let round = nextRound; round <= maxRounds; round++) {
+      const existing = execution.run.reviews.find(review => review.round === round);
+      const review = existing ?? await this.reviewRound(execution, round, false, true);
+      const previous = execution.run.reviews.find(item => item.round === round - 1);
+      const decision = reviewDecision(execution.run, review, previous);
+      if (decision.end) return decision.end;
+      if (decision.roles.length) {
+        const run = execution.run;
+        const targets = implementationGroups(graph, decision.roles)[0].map(role => roleNodeId(run, role));
+        this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
+          activeEdgeIds: edgeIds(run, 'loop', [roleNodeId(run, 'reviewer')], targets) });
+        const outcome = await this.implement(execution, 'fixing', decision.roles, isolated, review.issues, true);
+        if (outcome) return outcome;
+      }
+    }
+    return { status: 'halted', haltReason: 'max_rounds_exceeded' };
+  }
+
+  private async runPhases(execution: Execution): Promise<RunEnd> {
+    const { mode, profileSnapshot: profile, maxRounds, workspaceId } = execution.run;
+    const workspace = this.store.workspace(workspaceId);
+    const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
+    if (mode !== 'review_only') {
+      const planned = await this.planningPhase(execution, false);
+      if (planned) return planned;
       const outcome = await this.implement(execution, 'implementing', participants(mode), isolated);
       if (outcome) return outcome;
     }
@@ -1077,13 +1347,30 @@ export class WorkflowPipelineEngine {
   }
 
   private async execute(execution: Execution) {
-    const { sessionId, turnId } = execution.run;
     let outcome: RunEnd;
     try {
       outcome = await this.runPhases(execution);
     } catch (error) {
       outcome = execution.controller.signal.aborted ? { status: 'cancelled' } : { status: 'failed', errorMessage: apiError(error).message };
     }
+    await this.finishExecution(execution, outcome);
+  }
+
+  private async resumeExecution(execution: Execution) {
+    const interruptedPhase = execution.resumingPhase ?? execution.run.currentPhase;
+    execution.resumingPhase = undefined;
+    let outcome: RunEnd;
+    try {
+      outcome = await this.resumePhases(execution, interruptedPhase);
+    } catch (error) {
+      outcome = execution.controller.signal.aborted ? { status: 'cancelled' } : { status: 'failed', errorMessage: apiError(error).message };
+    }
+    await this.finishExecution(execution, outcome);
+  }
+
+  private async finishExecution(execution: Execution, initialOutcome: RunEnd) {
+    const { sessionId, turnId } = execution.run;
+    let outcome = initialOutcome;
     try {
       if (outcome.status !== 'completed' || execution.controller.signal.aborted) {
         try {

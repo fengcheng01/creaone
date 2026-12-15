@@ -9,6 +9,73 @@ import { startRuntime } from '../src/runtime/server.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { handoffMaxBytes } from '../src/runtime/harnesses/handoff.ts';
 
+test('发送前停止不把未送达的用量写入结束事件或会话状态', { timeout: 20000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-undelivered-stop-'));
+  const started = Promise.withResolvers();
+  const fake = {
+    id: 'codex', name: 'Codex',
+    async probe() { return { id: 'codex' }; },
+    async run(request, callbacks) {
+      callbacks.bind('saved');
+      if (request.input.content === '先完成') {
+        callbacks.delivered?.();
+        callbacks.usage({ inputTokens: 80, outputTokens: 20, contextTokens: 100, contextWindow: 1_000 });
+        callbacks.emit('text_delta', { delta: '已完成' });
+        return;
+      }
+      callbacks.usage({ inputTokens: 250, outputTokens: 50, contextTokens: 300, contextWindow: 1_000 });
+      started.resolve();
+      await new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true }));
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const path = '/sessions/' + session.id;
+  const waitTerminal = async turnId => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const { data: events } = await api(path + '/events');
+      const terminal = events.find(event => event.payload.turnId === turnId &&
+        ['turn_completed', 'turn_error'].includes(event.type));
+      if (terminal) return terminal;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('轮次未结束');
+  };
+
+  const first = await api(path + '/messages', 'POST', { harnessId: 'codex', content: '先完成' });
+  assert.equal(first.code, 0, first.message);
+  assert.equal((await waitTerminal(first.data.turnId)).type, 'turn_completed');
+  const sessionStats = async () => (await api('/sessions')).data.find(item => item.id === session.id).stats;
+  const baseline = await sessionStats();
+  assert.equal(baseline.totalTokens, 100);
+  assert.equal(baseline.rounds, 1);
+
+  const stopped = await api(path + '/messages', 'POST', { harnessId: 'codex', content: '未送达后停止' });
+  assert.equal(stopped.code, 0, stopped.message);
+  await started.promise;
+  assert.equal((await api(path + '/abort', 'POST', {})).data.aborted, true);
+  const terminal = await waitTerminal(stopped.data.turnId);
+  assert.equal(terminal.type, 'turn_completed');
+  assert.equal(terminal.payload.finishReason, 'aborted');
+  assert.equal(terminal.payload.stats.totalTokens, baseline.totalTokens);
+  assert.equal(terminal.payload.stats.rounds, baseline.rounds);
+  const current = await sessionStats();
+  assert.equal(current.totalTokens, baseline.totalTokens);
+  assert.equal(current.rounds, baseline.rounds);
+
+  const { data: reloaded } = await api(path + '/events');
+  const replayed = reloaded.find(event => event.payload.turnId === stopped.data.turnId &&
+    event.type === 'turn_completed');
+  assert.equal(replayed.payload.stats.totalTokens, baseline.totalTokens);
+});
+
 test('发送前断线不推进交接游标，送达确认后失败也保留绑定且不重复补发', { timeout: 30000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-resume-'));
   const seen = [];
