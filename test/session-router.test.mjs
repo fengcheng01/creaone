@@ -503,6 +503,8 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
         if (frame.type === 'turn_started') assert.equal(frame.data.harnessId, id);
         if (frame.type === 'approval_required') {
           assert.ok(runtime.pendingApprovalIds().includes(frame.data.approvalId));
+          assert.ok(runtime.pendingApprovalTargets().some(item =>
+            item.approvalId === frame.data.approvalId && item.sessionId === session.id));
           assert.equal((await api(path + '/harness', 'POST', { harnessId: 'codex' })).code, 40301);
           if (abort) assert.equal((await api(path + '/abort', 'POST', {})).data.aborted, true);
           else assert.equal((await api('/approvals/' + frame.data.approvalId + '/resolve', 'POST', { decision: 'allow_once' })).code, 0);

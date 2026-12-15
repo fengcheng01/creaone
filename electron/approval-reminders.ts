@@ -43,6 +43,11 @@ export class ApprovalReminderState {
     this.unseen.clear();
   }
 
+  /** 合并通知优先定位最近一条尚未处理的审批。 */
+  notificationApprovalId() {
+    return [...this.unseen].at(-1);
+  }
+
   get unseenCount() {
     return this.unseen.size;
   }

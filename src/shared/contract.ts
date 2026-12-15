@@ -1443,6 +1443,13 @@ export interface TaskHistory {
   records: TaskHistoryRecord[];
 }
 
+/** 桌面通知点击后由主进程交给工作台的导航目标，只包含会话与任务标识。 */
+export interface TaskNavigationTarget {
+  sessionId: string;
+  workflowId?: string;
+  approvalId?: string;
+}
+
 export interface PendingApprovalRecord extends Turn {
   budget?: true;
   approvalId: string; callId: string; toolName: string; riskLevel: 'L2' | 'L3';
@@ -2004,9 +2011,11 @@ export interface CreaOneHostBridge {
   onTraySleepPrepare?(listener: () => void | Promise<void>): () => void;
   /** 后台任务状态或审批列表变化时触发轻量补全，替代未打开任务中心时的定时请求。 */
   onActivityChanged?(listener: () => void): () => void;
+  /** 点击后台通知后，将原会话、审批或编排目标交给工作台。 */
+  onTaskOpen?(listener: (target: TaskNavigationTarget) => void): () => void;
   /** 同步界面里的审批通知偏好，供窗口隐藏期间主进程独立提醒。 */
   setApprovalNotifications?(enabled: boolean): Promise<boolean>;
-  notifyApproval?(): Promise<boolean>;
+  notifyApproval?(target?: TaskNavigationTarget): Promise<boolean>;
   /** 同步后台任务完成或失败通知偏好，供窗口隐藏、最小化或失焦时由主进程独立提醒。 */
   setTaskNotifications?(enabled: boolean): Promise<boolean>;
   notifyStorage?(): Promise<boolean>;

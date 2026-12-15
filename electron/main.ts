@@ -27,6 +27,8 @@ import { createTrayLowMemoryController } from './tray-low-memory.ts';
 import type { TrayLowMemoryController } from './tray-low-memory.ts';
 import { ApprovalReminderState } from './approval-reminders.ts';
 import { TaskReminderState } from './task-reminders.ts';
+import { normalizeTaskNavigationTarget, TaskNavigationState } from './task-navigation.ts';
+import type { TaskResultSignal } from '../src/runtime/activity-results.ts';
 
 let window: BrowserWindow | undefined;
 let windowCreating: Promise<BrowserWindow> | undefined;
@@ -44,6 +46,9 @@ let approvalNotifyTimer: NodeJS.Timeout | undefined;
 let taskNotificationsEnabled = false;
 let taskReminders: TaskReminderState | undefined;
 let taskNotifyTimer: NodeJS.Timeout | undefined;
+let pendingApprovalSessions = new Map<string, string>();
+let workbenchLoaded = false;
+const taskNavigation = new TaskNavigationState();
 let activityChangeTimer: NodeJS.Timeout | undefined;
 let metricsTraceTimer: NodeJS.Timeout | undefined;
 let unsubscribeRuntimeActivity: (() => void) | undefined;
@@ -182,11 +187,11 @@ function monitorWorkbench(target: BrowserWindow) {
   });
 }
 
-function showSystemNotification(body: string) {
+function showSystemNotification(body: string, onClick?: () => void) {
   if (!Notification.isSupported()) return false;
   // 锁屏与系统通知中不展示项目名称、路径或命令。
   const notification = new Notification({ title: 'CreaOne', body });
-  notification.once('click', showWindow);
+  notification.once('click', onClick ?? showWindow);
   notification.show();
   return true;
 }
@@ -220,6 +225,7 @@ async function createWorkbenchWindow() {
       },
     });
     window = target;
+    workbenchLoaded = false;
     monitorWorkbench(target);
     target.on('focus', () => markTaskWorkbenchActive());
     // 打包版的工作台窗口没有可见菜单栏，开发者工具开启时自动弹出，之后可用快捷键开关。
@@ -228,13 +234,27 @@ async function createWorkbenchWindow() {
     target.webContents.on('will-navigate', event => event.preventDefault());
     target.webContents.on('will-redirect', event => event.preventDefault());
     target.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+    target.webContents.on('did-start-loading', () => {
+      if (window === target) workbenchLoaded = false;
+    });
+    target.webContents.on('did-finish-load', () => {
+      if (window !== target) return;
+      workbenchLoaded = true;
+      deliverTaskNavigation();
+    });
     target.on('close', event => {
       if (quitting) return;
       event.preventDefault();
       hideWorkbench();
     });
     target.on('closed', () => {
-      if (window === target) window = undefined;
+      if (window === target) {
+        window = undefined;
+        workbenchLoaded = false;
+      }
+    });
+    target.on('show', () => {
+      if (window === target) deliverTaskNavigation();
     });
     target.once('ready-to-show', () => {
       if (!quitting && !target.isDestroyed()) showWindow();
@@ -249,9 +269,22 @@ async function createWorkbenchWindow() {
   } catch (error) {
     const broken = window;
     window = undefined;
+    workbenchLoaded = false;
     if (broken && !broken.isDestroyed()) broken.destroy();
     throw error;
   }
+}
+
+function deliverTaskNavigation() {
+  if (!workbenchLoaded || !window || window.isDestroyed() || !window.isVisible()) return;
+  const target = taskNavigation.take(true);
+  if (target) window.webContents.send('creaone:open-task', target);
+}
+
+function openTaskFromNotification(value: unknown) {
+  taskNavigation.request(value);
+  showWindow();
+  deliverTaskNavigation();
 }
 
 function showWindow() {
@@ -264,6 +297,7 @@ function showWindow() {
     if (existing.isMinimized()) existing.restore();
     existing.show();
     existing.focus();
+    deliverTaskNavigation();
     return;
   }
   void createWorkbenchWindow()
@@ -272,6 +306,7 @@ function showWindow() {
       if (target.isMinimized()) target.restore();
       target.show();
       target.focus();
+      deliverTaskNavigation();
     })
     .catch(error => {
       writeCrashLog('window-recreate-failed', {
@@ -330,6 +365,7 @@ function suspendWorkbenchForTray() {
   lastWindowMaximized = target.isMaximized();
   lastWindowBounds = target.getNormalBounds();
   window = undefined;
+  workbenchLoaded = false;
   target.destroy();
 }
 
@@ -345,14 +381,19 @@ function scheduleActivityChanged() {
 function syncApprovalReminders() {
   if (!approvalReminders) return;
   const hidden = !window || window.isDestroyed() || !window.isVisible();
-  approvalReminders.sync(runtime?.pendingApprovalIds() ?? [], !hidden);
+  const targets = runtime?.pendingApprovalTargets() ?? [];
+  pendingApprovalSessions = new Map(targets.map(item => [item.approvalId, item.sessionId]));
+  approvalReminders.sync(targets.map(item => item.approvalId), !hidden);
   if (!approvalReminders.shouldNotify(hidden, approvalNotificationsEnabled) || approvalNotifyTimer) return;
   approvalNotifyTimer = setTimeout(() => {
     approvalNotifyTimer = undefined;
     const stillHidden = !window || window.isDestroyed() || !window.isVisible();
     if (!approvalReminders?.shouldNotify(stillHidden, approvalNotificationsEnabled)) return;
+    const approvalId = approvalReminders.notificationApprovalId();
+    const sessionId = approvalId ? pendingApprovalSessions.get(approvalId) : undefined;
     approvalReminders.acknowledge();
-    showSystemNotification('有任务等待确认，请打开任务中心查看。');
+    showSystemNotification('有任务等待确认，请打开任务中心查看。',
+      sessionId ? () => openTaskFromNotification({ sessionId, ...(approvalId ? { approvalId } : {}) }) : undefined);
   }, 160);
   approvalNotifyTimer.unref();
 }
@@ -373,10 +414,10 @@ function markTaskWorkbenchActive() {
   clearTaskNotifyTimer();
 }
 
-function syncTaskReminders(result?: { key: string; outcome: 'completed' | 'failed' }) {
+function syncTaskReminders(result?: TaskResultSignal) {
   if (!taskReminders) return;
   const background = taskWorkbenchBackground();
-  if (result) taskReminders.record(result.key, result.outcome, background, taskNotificationsEnabled);
+  if (result) taskReminders.record(result, background, taskNotificationsEnabled);
   if (!taskReminders.shouldNotify(background, taskNotificationsEnabled) || taskNotifyTimer) return;
   taskNotifyTimer = setTimeout(() => {
     taskNotifyTimer = undefined;
@@ -386,8 +427,9 @@ function syncTaskReminders(result?: { key: string; outcome: 'completed' | 'faile
       return;
     }
     const body = taskReminders.notificationBody();
+    const target = taskReminders.notificationTarget();
     taskReminders.acknowledge();
-    showSystemNotification(body);
+    showSystemNotification(body, target ? () => openTaskFromNotification(target) : undefined);
   }, 160);
   taskNotifyTimer.unref();
 }
@@ -433,9 +475,11 @@ function setupIpc() {
     approvalNotificationsEnabled = enabled === true;
     return true;
   });
-  ipcMain.handle('creaone:notify-approval', event => {
+  ipcMain.handle('creaone:notify-approval', (event, rawTarget: unknown) => {
     trusted(event);
-    return showSystemNotification('有任务等待确认，请打开任务中心查看。');
+    const target = normalizeTaskNavigationTarget(rawTarget);
+    return showSystemNotification('有任务等待确认，请打开任务中心查看。',
+      target ? () => openTaskFromNotification(target) : undefined);
   });
   ipcMain.handle('creaone:task-notifications', (event, enabled: unknown) => {
     trusted(event);
@@ -678,7 +722,9 @@ async function bootstrap() {
       summary: error instanceof Error ? redactSensitiveText(error.message).slice(0, 240) : 'unknown',
     }),
   });
-  approvalReminders = new ApprovalReminderState(runtime.pendingApprovalIds());
+  const pendingApprovals = runtime.pendingApprovalTargets();
+  pendingApprovalSessions = new Map(pendingApprovals.map(item => [item.approvalId, item.sessionId]));
+  approvalReminders = new ApprovalReminderState(pendingApprovals.map(item => item.approvalId));
   taskReminders = new TaskReminderState();
   unsubscribeRuntimeActivity = runtime.subscribeActivity(change => {
     if (change.approvalsChanged) syncApprovalReminders();

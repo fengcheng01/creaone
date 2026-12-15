@@ -4,6 +4,8 @@ import type { StreamEvents, WorkflowRunStatus } from '../shared/contract.ts';
 export interface TaskResultSignal {
   key: string;
   outcome: 'completed' | 'failed';
+  sessionId: string;
+  workflowId?: string;
 }
 
 const activeWorkflow = new Set<WorkflowRunStatus>(activeWorkflowStatuses);
@@ -28,13 +30,14 @@ export class TaskResultTracker {
       if (this.finishedTurns.has(event.turnId)) return undefined;
       this.rememberFinishedTurn(event.turnId);
       if (event.finishReason === 'aborted') return undefined;
-      return { key: 'turn:' + event.turnId, outcome: event.stepLimitReached ? 'failed' : 'completed' };
+      return { key: 'turn:' + event.turnId, outcome: event.stepLimitReached ? 'failed' : 'completed',
+        sessionId: event.sessionId };
     }
     if (type === 'turn_error') {
       const event = data as StreamEvents['turn_error'];
       if (event.recoverable || this.finishedTurns.has(event.turnId)) return undefined;
       this.rememberFinishedTurn(event.turnId);
-      return { key: 'turn:' + event.turnId, outcome: 'failed' };
+      return { key: 'turn:' + event.turnId, outcome: 'failed', sessionId: event.sessionId };
     }
     if (type !== 'workflow_updated') return undefined;
     const { run } = data as StreamEvents['workflow_updated'];
@@ -46,8 +49,10 @@ export class TaskResultTracker {
     this.activeWorkflows.delete(run.id);
     if (attempt === undefined) return undefined;
     const key = 'workflow:' + run.id + ':' + attempt;
-    if (run.status === 'completed') return { key, outcome: 'completed' };
-    if (run.status === 'failed' || run.status === 'halted') return { key, outcome: 'failed' };
+    if (run.status === 'completed') return { key, outcome: 'completed', sessionId: run.sessionId, workflowId: run.id };
+    if (run.status === 'failed' || run.status === 'halted') {
+      return { key, outcome: 'failed', sessionId: run.sessionId, workflowId: run.id };
+    }
     return undefined;
   }
 }

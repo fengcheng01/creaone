@@ -10,6 +10,7 @@ test('隐藏期间的新审批只提醒一次，已有审批和已解决的审�
   reminders.sync(['old', 'new'], false);
   assert.equal(reminders.shouldNotify(true, true), true);
   assert.equal(reminders.unseenCount, 1);
+  assert.equal(reminders.notificationApprovalId(), 'new');
   reminders.acknowledge();
   assert.equal(reminders.shouldNotify(true, true), false);
 
@@ -18,6 +19,7 @@ test('隐藏期间的新审批只提醒一次，已有审批和已解决的审�
   reminders.sync(['old'], false);
   reminders.sync(['old', 'new'], false);
   assert.equal(reminders.shouldNotify(true, true), true, '解决后以同一 ID 重新出现仍应按新审批处理');
+  assert.equal(reminders.notificationApprovalId(), 'new');
 });
 
 test('可见时到达的审批不进入后台提醒，重新显示会丢弃未发出的提醒', () => {
@@ -27,6 +29,7 @@ test('可见时到达的审批不进入后台提醒，重新显示会丢弃未�
 
   reminders.sync(['visible', 'hidden'], false);
   assert.equal(reminders.shouldNotify(true, true), true);
+  assert.equal(reminders.notificationApprovalId(), 'hidden');
   reminders.markVisible();
   assert.equal(reminders.shouldNotify(false, true), false);
   assert.equal(reminders.shouldNotify(true, true), false);

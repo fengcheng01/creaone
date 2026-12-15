@@ -97,6 +97,8 @@ export interface Runtime {
   desktopConfig(): DesktopConfig;
   /** 轻量返回当前待审批 ID，供托盘隐藏期间去重提醒，不查询数据库。 */
   pendingApprovalIds(): string[];
+  /** 返回待审批的会话目标，供桌面通知点击后直达原审批卡片。 */
+  pendingApprovalTargets(): Array<{ approvalId: string; sessionId: string }>;
   /** 任务状态或审批发生可观察变化时通知桌面宿主，不携带高频流式正文。 */
   subscribeActivity(listener: (change: ActivityChange) => void): () => void;
   saveVersionAs(sid: string, path: string, version: string, digest: string, destination: string): Promise<void>;
@@ -1480,6 +1482,7 @@ export async function startRuntime({
     config: { baseUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port + prefix, token },
     desktopConfig: () => store.desktopConfig(),
     pendingApprovalIds: () => gate.listPending().map(row => row.approvalId),
+    pendingApprovalTargets: () => gate.listPending().map(row => ({ approvalId: row.approvalId, sessionId: row.sessionId })),
     subscribeActivity(listener) {
       activityListeners.add(listener);
       return () => { activityListeners.delete(listener); };

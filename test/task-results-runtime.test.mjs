@@ -52,6 +52,7 @@ test('运行时只在轮次完成后发出任务结果信号，主动停止不�
       const match = results.find(item => item.key === key);
       if (match) {
         assert.equal(match.outcome, outcome);
+        assert.equal(match.sessionId, session.id);
         return match;
       }
       await new Promise(resolve => setTimeout(resolve, 20));
@@ -149,7 +150,10 @@ test('运行时编排完成只发出一次结果信号，手动取消不误报',
   await until(() => results.some(item => item.key.startsWith('workflow:' + completed.data.id + ':')
     && item.outcome === 'completed'), '未收到编排完成结果信号');
   await new Promise(resolve => setTimeout(resolve, 80));
-  assert.equal(results.filter(item => item.key.startsWith('workflow:' + completed.data.id + ':')).length, 1);
+  const completedResults = results.filter(item => item.key.startsWith('workflow:' + completed.data.id + ':'));
+  assert.equal(completedResults.length, 1);
+  assert.equal(completedResults[0].sessionId, session.id);
+  assert.equal(completedResults[0].workflowId, completed.data.id);
 
   const cancelled = await api(sessionPath + '/workflows', 'POST', { prompt: '取消编排', mode: 'review_only' });
   assert.equal(cancelled.code, 0, cancelled.message);

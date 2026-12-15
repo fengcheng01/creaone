@@ -1,13 +1,45 @@
 type Host = import('../src/shared/contract.ts').CreaOneHostBridge;
 type Progress = import('../src/shared/contract.ts').UpdateDownloadProgress;
+type TaskTarget = import('../src/shared/contract.ts').TaskNavigationTarget;
 const { contextBridge, ipcRenderer } = require('electron') as typeof import('electron');
 
 const activityListeners = new Set<() => void>();
 const traySleepListeners = new Set<() => void | Promise<void>>();
+const taskOpenListeners = new Set<(target: TaskTarget) => void>();
+let pendingTaskOpen: TaskTarget | undefined;
+
+function normalizeTaskTarget(value: unknown): TaskTarget | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  const id = (item: unknown) => typeof item === 'string' && item.length > 0 && item.length <= 256 ? item : undefined;
+  const sessionId = id(record.sessionId);
+  if (!sessionId) return undefined;
+  const workflowId = record.workflowId === undefined ? undefined : id(record.workflowId);
+  if (record.workflowId !== undefined && !workflowId) return undefined;
+  const approvalId = record.approvalId === undefined ? undefined : id(record.approvalId);
+  if (record.approvalId !== undefined && !approvalId) return undefined;
+  return {
+    sessionId,
+    ...(workflowId ? { workflowId } : {}),
+    ...(approvalId ? { approvalId } : {}),
+  };
+}
 
 ipcRenderer.on('creaone:activity-changed', () => {
   for (const listener of activityListeners) {
     try { listener(); } catch { /* 单个界面订阅失败不影响其它订阅方 */ }
+  }
+});
+
+ipcRenderer.on('creaone:open-task', (_event, rawTarget: unknown) => {
+  const target = normalizeTaskTarget(rawTarget);
+  if (!target) return;
+  if (!taskOpenListeners.size) {
+    pendingTaskOpen = target;
+    return;
+  }
+  for (const listener of taskOpenListeners) {
+    try { listener(target); } catch { /* 单个界面订阅失败不影响其它订阅方 */ }
   }
 });
 
@@ -36,8 +68,19 @@ const bridge: Host = {
     activityListeners.add(listener);
     return () => activityListeners.delete(listener);
   },
+  onTaskOpen: listener => {
+    taskOpenListeners.add(listener);
+    if (pendingTaskOpen) {
+      const target = pendingTaskOpen;
+      pendingTaskOpen = undefined;
+      for (const current of taskOpenListeners) {
+        try { current(target); } catch { /* 单个界面订阅失败不影响其它订阅方 */ }
+      }
+    }
+    return () => taskOpenListeners.delete(listener);
+  },
   setApprovalNotifications: enabled => ipcRenderer.invoke('creaone:approval-notifications', enabled),
-  notifyApproval: () => ipcRenderer.invoke('creaone:notify-approval'),
+  notifyApproval: target => ipcRenderer.invoke('creaone:notify-approval', target),
   setTaskNotifications: enabled => ipcRenderer.invoke('creaone:task-notifications', enabled),
   notifyStorage: () => ipcRenderer.invoke('creaone:notify-storage'),
   notificationStatus: () => ipcRenderer.invoke('creaone:notification-status'),

@@ -3,7 +3,8 @@ import {
   ArrowDown, ArrowUp, ArrowUpRight, ChevronDown, ChevronUp, History, ListOrdered, ListTodo, Pause, Pencil, Play, X
 } from "lucide-react";
 import type {
-  Input, MessageQueue, MessageQueueItem, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord
+  Input, MessageQueue, MessageQueueItem, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord,
+  TaskNavigationTarget
 } from "../../../src/shared/contract.ts";
 import {
   summarizeTaskHistory,
@@ -41,6 +42,14 @@ const order = Object.keys(labels) as Status[];
 const notificationKey = "creaone.notifyApprovals";
 const taskNotificationKey = "creaone.notifyTaskResults";
 type TaskCenterView = "current" | "history";
+type TaskFocusTarget = {
+  sessionId: string;
+  approvalId?: string;
+  workflowId?: string;
+  status?: Status;
+  recoveryCount?: number;
+  queueCount?: number;
+};
 
 function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
   const width = 600, height = 78, left = 10, right = 10, top = 10, bottom = 8;
@@ -163,7 +172,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [notify, setNotify] = useState(() => localStorage.getItem(notificationKey) === "1");
   const [taskNotify, setTaskNotify] = useState(() => localStorage.getItem(taskNotificationKey) === "1");
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
-  const [target, setTarget] = useState<SessionActivity | null>(null);
+  const [target, setTarget] = useState<TaskFocusTarget | null>(null);
+  const [navigationTarget, setNavigationTarget] = useState<TaskNavigationTarget | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const expandedQueueRef = useRef<string | null>(null);
   const queueRequest = useRef(0);
@@ -207,12 +217,21 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         if (disposed) return;
         setStale(false);
         setRows((prev) => JSON.stringify(next) === JSON.stringify(prev) ? prev : next);
-        const ids = next.filter((r) => r.status === "pending").flatMap((r) =>
-          r.approvalIds.length ? r.approvalIds : [r.workflowId ?? r.sessionId]);
-        const fresh = ids.some((id) => !lastPending.current.has(id));
-        lastPending.current = new Set(ids);
+        const pending = next.filter((r) => r.status === "pending").flatMap((r) => {
+          const ids = r.approvalIds.length ? r.approvalIds : [r.workflowId ?? r.sessionId];
+          return ids.map((id) => {
+            const target: TaskNavigationTarget = {
+              sessionId: r.sessionId,
+              ...(r.workflowId ? { workflowId: r.workflowId } : {}),
+              ...(r.approvalIds.length ? { approvalId: id } : {}),
+            };
+            return { id, target };
+          });
+        });
+        const fresh = pending.find((item) => !lastPending.current.has(item.id));
+        lastPending.current = new Set(pending.map((item) => item.id));
         if (fresh && notify && !document.hasFocus() && document.visibilityState !== "hidden") {
-          const sent = await window.creaoneHost?.notifyApproval?.().catch(() => false);
+          const sent = await window.creaoneHost?.notifyApproval?.(fresh.target).catch(() => false);
           if (!sent && !disposed) pushToast("未能发送桌面通知，请检查系统通知设置", "error");
         }
       } catch {
@@ -373,10 +392,37 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   }, [visible]);
 
   useEffect(() => {
+    const unsubscribe = window.creaoneHost?.onTaskOpen?.((next) => setNavigationTarget(next));
+    return () => unsubscribe?.();
+  }, []);
+
+  useEffect(() => {
+    if (!navigationTarget || runtimeStatus !== "online") return;
+    const next = navigationTarget;
+    setNavigationTarget(null);
+    if (!sessions.some((session) => session.id === next.sessionId)) {
+      setVisible(true);
+      pushToast("通知对应的会话已不存在，已打开任务中心", "info");
+      return;
+    }
+    if (!confirmLeaveStudio()) return;
+    setVisible(false);
+    setMainView("chat");
+    void selectSession(next.sessionId)
+      .then(() => {
+        setTarget({ sessionId: next.sessionId, approvalId: next.approvalId, workflowId: next.workflowId });
+      })
+      .catch((error) => {
+        setVisible(true);
+        pushToast(error instanceof Error ? error.message : "无法打开通知对应的会话", "error");
+      });
+  }, [navigationTarget, runtimeStatus, sessions, selectSession, setMainView, pushToast]);
+
+  useEffect(() => {
     if (!target || loadingSessionData) return;
     setTarget(null);
     if (target.sessionId !== activeSession?.id) return;
-    const approvalId = target.approvalIds[0];
+    const approvalId = target.approvalId;
     if (approvalId) {
       const card = document.getElementById("approval-" + approvalId);
       if (card) {
@@ -396,7 +442,14 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     setVisible(false);
     setMainView("chat");
     await selectSession(row.sessionId);
-    setTarget(row);
+    setTarget({
+      sessionId: row.sessionId,
+      approvalId: row.approvalIds[0],
+      workflowId: row.workflowId,
+      status: row.status,
+      recoveryCount: row.recoveryCount,
+      queueCount: row.queueCount,
+    });
   };
 
   const jumpHistory = async (row: TaskHistoryRecord) => {

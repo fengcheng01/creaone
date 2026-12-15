@@ -333,7 +333,7 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
       ipcRenderer,
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'diagnoseProcesses', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'onActivityChanged', 'onTraySleepPrepare', 'openExternal', 'pickDirectory', 'revealStorageEntry', 'saveDiffAs', 'saveVersionAs', 'setApprovalNotifications', 'setGlobalShortcut', 'setTaskNotifications', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'diagnoseProcesses', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'onActivityChanged', 'onTaskOpen', 'onTraySleepPrepare', 'openExternal', 'pickDirectory', 'revealStorageEntry', 'saveDiffAs', 'saveVersionAs', 'setApprovalNotifications', 'setGlobalShortcut', 'setTaskNotifications', 'windowControl']);
   assert.deepEqual(bridge.diagnoseProcesses(), ['creaone:diagnose-processes']);
   assert.deepEqual(bridge.saveVersionAs('s', 'a.txt', 'v', 'h'), ['creaone:save-version-as', 's', 'a.txt', 'v', 'h']);
   assert.deepEqual(bridge.saveDiffAs('s', 'a.xlsx', 'v', 'h', 'c'), ['creaone:save-diff-as', 's', 'a.xlsx', 'v', 'h', 'c']);
@@ -346,7 +346,9 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
   assert.deepEqual(bridge.setTaskNotifications(true), ['creaone:task-notifications', true]);
   assert.deepEqual(bridge.notificationStatus(), ['creaone:notification-status']);
   assert.deepEqual(bridge.copyText('筛选结果'), ['creaone:copy-text', '筛选结果']);
-  assert.deepEqual(bridge.notifyApproval(), ['creaone:notify-approval']);
+  assert.deepEqual(bridge.notifyApproval(), ['creaone:notify-approval', undefined]);
+  assert.deepEqual(bridge.notifyApproval({ sessionId: 's1', approvalId: 'a1' }),
+    ['creaone:notify-approval', { sessionId: 's1', approvalId: 'a1' }]);
   assert.deepEqual(bridge.notifyStorage(), ['creaone:notify-storage']);
   assert.deepEqual(bridge.openExternal('https://example.test/'), ['creaone:open-external', 'https://example.test/']);
   assert.deepEqual(bridge.setGlobalShortcut('Control+Shift+K'), ['creaone:shortcut', 'Control+Shift+K']);
@@ -362,6 +364,19 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
   stopActivity();
   handlers.get('creaone:activity-changed')({});
   assert.equal(activityEvents, 1);
+
+  const taskEvents = [];
+  handlers.get('creaone:open-task')({}, { sessionId: 'buffered', workflowId: 'w1' });
+  const stopTask = bridge.onTaskOpen(target => taskEvents.push(target));
+  assert.deepEqual({ ...taskEvents[0] }, { sessionId: 'buffered', workflowId: 'w1' });
+  handlers.get('creaone:open-task')({}, { sessionId: 'next', approvalId: 'a1' });
+  assert.deepEqual({ ...taskEvents.at(-1) }, { sessionId: 'next', approvalId: 'a1' });
+  handlers.get('creaone:open-task')({}, { sessionId: '' });
+  handlers.get('creaone:open-task')({}, { sessionId: 'bad', workflowId: 4 });
+  assert.equal(taskEvents.length, 2);
+  stopTask();
+  handlers.get('creaone:open-task')({}, { sessionId: 'after' });
+  assert.equal(taskEvents.length, 2);
 
   let saved = 0;
   const stopSleep = bridge.onTraySleepPrepare(async () => { saved += 1; });
