@@ -131,6 +131,120 @@ test('历史摘录必须来自真实原文，并整理为独立上下文块', ()
   assert.match(context, /当前轮的具体要求仍以下方消息为准/u);
 });
 
+const codeMessage = [
+  '已完成两处修改。',
+  '',
+  '> 引用 `src/OrderService.java:42–44`',
+  '```java',
+  'int total = order.total();',
+  'return total;',
+  '```',
+  '',
+  '> 引用 `renderer/src/App.tsx:7`',
+  '````tsx',
+  'const fence = "```";',
+  'return <div>{fence}</div>;',
+  '````',
+  '',
+  '```ts',
+  '> 引用 `src/NotARealQuote.ts:1`',
+  '```',
+].join('\n');
+
+const codeEvents = [
+  { seq: 1, type: 'user_message', payload: { turnId: 'turn-1', content: '请检查这两处实现。' } },
+  { seq: 2, type: 'assistant_message', payload: { turnId: 'turn-1', content: codeMessage } },
+  {
+    seq: 3,
+    type: 'user_message',
+    payload: {
+      turnId: 'turn-2',
+      content: '继续核对输入校验。\n\n> 引用 `src/UserInput.java:10`\n```java\nreturn input.trim();\n```',
+    },
+  },
+];
+
+test('交接卡从真实历史消息提取代码引用，忽略普通代码块里的伪引用', () => {
+  const card = buildSessionHandoffCard('session-1', 'codex', codeEvents, []);
+  assert.deepEqual(card.codeReferences.map(item => [
+    item.round, item.role, item.reference, item.language,
+  ]), [
+    [1, 'assistant', 'src/OrderService.java:42–44', 'java'],
+    [1, 'assistant', 'renderer/src/App.tsx:7', 'tsx'],
+    [2, 'user', 'src/UserInput.java:10', 'java'],
+  ]);
+  assert.equal(new Set(card.codeReferences.map(item => item.id)).size, 3);
+  assert.match(card.codeReferences[1].excerpt, /const fence = "```";/u);
+  assert.doesNotMatch(JSON.stringify(card.codeReferences), /NotARealQuote|\/Users\//u);
+});
+
+test('代码引用确认只接受真实历史中的候选，并按预算上下文格式交给目标引擎', () => {
+  const card = buildSessionHandoffCard('session-1', 'codex', codeEvents, []);
+  const candidate = card.codeReferences[1];
+  const selection = resolveHandoffSelection(codeEvents, {
+    harnessId: 'claude-code', kind: 'code', sourceSeq: candidate.seq, referenceId: candidate.id,
+  });
+  assert.equal(selection.kind, 'code');
+  assert.equal(selection.round, 1);
+  assert.equal(selection.sourceTurnId, 'turn-1');
+  assert.match(selection.label, /第 1 轮 · 助手代码引用/u);
+  assert.equal(selection.payload.reference, 'renderer/src/App.tsx:7');
+  assert.equal(selection.payload.role, 'assistant');
+
+  assert.throws(
+    () => resolveHandoffSelection(codeEvents, {
+      harnessId: 'claude-code', kind: 'code', sourceSeq: 2, referenceId: 'code:2:999',
+    }),
+    { code: 40401 },
+  );
+  assert.throws(
+    () => resolveHandoffSelection(codeEvents, {
+      harnessId: 'claude-code', kind: 'code', sourceSeq: 3, referenceId: candidate.id,
+    }),
+    { code: 40401 },
+  );
+
+  const stored = {
+    id: 'selection-code', sessionId: 'session-1', harnessId: 'claude-code',
+    ...selection, status: 'pending', createdAt: '2026-12-15T00:00:00.000Z',
+  };
+  const context = selectedHandoffContext([stored]);
+  assert.match(context, /^\[用户确认交接的代码引用\]/u);
+  assert.match(context, /来自第 1 轮（助手）· `renderer\/src\/App\.tsx:7`：/u);
+  assert.match(context, /````tsx\nconst fence = "```";/u);
+  assert.match(context, /不会自动重传整份文件/u);
+  assert.doesNotMatch(context, /OrderService\.java/u);
+});
+
+test('超长代码摘录按上限保留前缀，并明确标记截断', () => {
+  const longCode = 'x'.repeat(4_120);
+  const longEvents = [
+    { seq: 1, type: 'user_message', payload: { turnId: 'turn-long', content: '查看长片段。' } },
+    {
+      seq: 2,
+      type: 'assistant_message',
+      payload: {
+        turnId: 'turn-long',
+        content: '> 引用 `src/Long.java:1–2`\n```java\n' + longCode + '\n```',
+      },
+    },
+  ];
+  const card = buildSessionHandoffCard('session-1', 'codex', longEvents, []);
+  assert.equal(card.codeReferences.length, 1);
+  assert.equal(card.codeReferences[0].excerpt.length, 4_000);
+  assert.equal(card.codeReferences[0].fullLength, 4_120);
+  assert.equal(card.codeReferences[0].truncated, true);
+
+  const selection = resolveHandoffSelection(longEvents, {
+    harnessId: 'codex', kind: 'code', sourceSeq: 2, referenceId: card.codeReferences[0].id,
+  });
+  const stored = {
+    id: 'selection-long', sessionId: 'session-1', harnessId: 'codex',
+    ...selection, status: 'pending', createdAt: '2026-12-15T00:00:00.000Z',
+  };
+  assert.match(selectedHandoffContext([stored]), /摘录已截断，仅交接以上内容/u);
+});
+
 function cardAttachmentId(seq) {
   return buildSessionHandoffCard('session-1', 'codex', events, [])
     .attachments.find(item => item.seq === seq).id;

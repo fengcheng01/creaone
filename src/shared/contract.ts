@@ -885,6 +885,11 @@ export const schemas = {
       attachmentId: z.string().trim().min(1).max(320),
     }),
     z.strictObject({ harnessId: id, kind: z.literal('excerpt'), sourceSeq: z.number().int().positive(), excerpt: z.string().trim().min(1).max(4000) }),
+    z.strictObject({
+      harnessId: id, kind: z.literal('code'),
+      sourceSeq: z.number().int().positive(),
+      referenceId: z.string().trim().min(1).max(320),
+    }),
   ]),
   handoffCancel: z.strictObject({ harnessId: id, id }),
   attachmentUpload: z.object({
@@ -1457,11 +1462,27 @@ export interface SessionHandoffExcerpt {
   fullLength: number;
 }
 
+export interface SessionHandoffCodeReference {
+  id: string;
+  seq: number;
+  turnId?: string;
+  round: number;
+  role: 'user' | 'assistant';
+  path: string;
+  startLine: number;
+  endLine: number;
+  reference: string;
+  language?: string;
+  excerpt: string;
+  fullLength: number;
+  truncated: boolean;
+}
+
 export interface SessionHandoffSelection {
   id: string;
   sessionId: string;
   harnessId: HarnessId;
-  kind: 'attachment' | 'excerpt';
+  kind: 'attachment' | 'excerpt' | 'code';
   sourceSeq: number;
   sourceTurnId?: string;
   round: number;
@@ -1478,6 +1499,7 @@ export interface SessionHandoffCard {
   harnessId: HarnessId;
   attachments: SessionHandoffAttachment[];
   excerpts: SessionHandoffExcerpt[];
+  codeReferences: SessionHandoffCodeReference[];
   pending: SessionHandoffSelection[];
 }
 

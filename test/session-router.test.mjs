@@ -864,6 +864,7 @@ test('交接卡按轮次区分同名附件，默认不重传，确认后在送�
         content: request.input.content,
         attachments: request.input.attachments ?? [],
         systemAppend: request.systemAppend ?? '',
+        handoffPrefix: request.handoffPrefix ?? '',
       });
       if (request.input.content === '发送前失败') {
         callbacks.bind('unsent');
@@ -908,7 +909,15 @@ test('交接卡按轮次区分同名附件，默认不重传，确认后在送�
 
   const first = await upload('第一版需求');
   const second = await upload('第二版需求');
-  for (const [content, attachment] of [['第一轮', first], ['第二轮', second]]) {
+  const quotedTurn = [
+    '第一轮，请核对这个返回值。',
+    '',
+    '> 引用 `src/OrderService.java:42–43`',
+    '```java',
+    'return order.total();',
+    '```',
+  ].join('\n');
+  for (const [content, attachment] of [[quotedTurn, first], ['第二轮', second]]) {
     const accepted = await api(path + '/messages', 'POST', {
       harnessId: 'claude-code', content, attachments: [{ kind: 'file', id: attachment.data.id }],
     });
@@ -920,6 +929,11 @@ test('交接卡按轮次区分同名附件，默认不重传，确认后在送�
   const card = (await api(path + '/handoff-card?harnessId=codex')).data;
   assert.deepEqual(card.attachments.map(item => [item.round, item.name]), [
     [1, '需求.txt'], [2, '需求.txt'],
+  ]);
+  assert.deepEqual(card.codeReferences.map(item => [
+    item.round, item.role, item.reference, item.language,
+  ]), [
+    [1, 'user', 'src/OrderService.java:42–43', 'java'],
   ]);
   assert.deepEqual(card.pending, []);
   assert.doesNotMatch(JSON.stringify(card), /\/Users\/|creaone-attachments/u);
@@ -949,4 +963,27 @@ test('交接卡按轮次区分同名附件，默认不重传，确认后在送�
   await send('后续');
   assert.deepEqual(codexRequests.at(-1).attachments, []);
   assert.doesNotMatch(codexRequests.at(-1).systemAppend, /需求\.txt: /u);
+
+  const codeReference = card.codeReferences[0];
+  const injected = await api(path + '/handoff-confirm', 'POST', {
+    harnessId: 'codex', kind: 'code', sourceSeq: codeReference.seq,
+    referenceId: codeReference.id, excerpt: '前端伪造的代码内容',
+  });
+  assert.equal(injected.code, 40001);
+  const confirmedCode = await api(path + '/handoff-confirm', 'POST', {
+    harnessId: 'codex', kind: 'code', sourceSeq: codeReference.seq, referenceId: codeReference.id,
+  });
+  assert.equal(confirmedCode.code, 0, confirmedCode.message);
+  assert.equal(confirmedCode.data.pending.length, 1);
+  assert.match(confirmedCode.data.pending[0].label, /第 1 轮 · 用户代码引用/u);
+
+  assert.equal((await send('继续处理这段代码')).type, 'turn_completed');
+  assert.match(codexRequests.at(-1).handoffPrefix, /\[用户确认交接的代码引用\]/u);
+  assert.match(codexRequests.at(-1).handoffPrefix, /src\/OrderService\.java:42–43/u);
+  assert.match(codexRequests.at(-1).handoffPrefix, /return order\.total\(\);/u);
+  assert.doesNotMatch(codexRequests.at(-1).handoffPrefix, /整份文件内容/u);
+  assert.equal((await api(path + '/handoff-card?harnessId=codex')).data.pending.length, 0);
+
+  await send('后续普通消息');
+  assert.doesNotMatch(codexRequests.at(-1).handoffPrefix, /\[用户确认交接的代码引用\]/u);
 });

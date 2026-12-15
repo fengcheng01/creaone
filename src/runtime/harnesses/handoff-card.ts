@@ -1,21 +1,25 @@
 import { attachmentIdPattern } from '../../shared/contract.ts';
 import type {
-  AttachmentInput, AttachmentMeta, HistoryEvent, SessionHandoffAttachment, SessionHandoffCard, SessionHandoffExcerpt,
-  SessionHandoffSelection,
+  AttachmentInput, AttachmentMeta, HistoryEvent, SessionHandoffAttachment, SessionHandoffCard,
+  SessionHandoffCodeReference, SessionHandoffExcerpt, SessionHandoffSelection,
 } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 import type { StoredHandoffSelection } from '../../storage/db.ts';
+import { parseCodeQuoteReference, type CodeQuoteReference } from '../../../common/code-reference.ts';
 import { workspaceAttachmentMime } from '../attachments.ts';
 import { attachmentMime, attachmentName } from './handoff.ts';
 import { object, string } from './types.ts';
 
 const maxExcerptLength = 4_000;
+const maxCodeExcerptLength = 4_000;
 const maxAttachmentCandidates = 50;
 const maxExcerptCandidates = 80;
+const maxCodeReferenceCandidates = 80;
 
 export type HandoffConfirmInput =
   | { harnessId: string; kind: 'attachment'; sourceSeq: number; attachmentId: string }
-  | { harnessId: string; kind: 'excerpt'; sourceSeq: number; excerpt: string };
+  | { harnessId: string; kind: 'excerpt'; sourceSeq: number; excerpt: string }
+  | { harnessId: string; kind: 'code'; sourceSeq: number; referenceId: string };
 
 type InternalAttachment = AttachmentMeta & {
   publicId: string;
@@ -34,6 +38,93 @@ function compact(value: string, limit: number) {
 
 function positiveInteger(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+interface ExtractedCodeReference {
+  index: number;
+  reference: CodeQuoteReference;
+  language?: string;
+  excerpt: string;
+  fullLength: number;
+  truncated: boolean;
+}
+
+function longestBacktickRun(value: string) {
+  let longest = 0;
+  let current = 0;
+  for (const char of value) {
+    if (char === '`') {
+      current++;
+      longest = Math.max(longest, current);
+    } else {
+      current = 0;
+    }
+  }
+  return longest;
+}
+
+function safeLanguage(value: unknown) {
+  const language = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return /^[a-z0-9_+.-]{1,24}$/u.test(language) ? language : '';
+}
+
+/** 只识别「> 引用 `路径:行号`」后紧跟的代码围栏，忽略普通代码块里的相似文本。 */
+function extractCodeReferences(content: string): ExtractedCodeReference[] {
+  const lines = content.replace(/\r\n?/gu, '\n').split('\n');
+  const result: ExtractedCodeReference[] = [];
+  let cursor = 0;
+  while (cursor < lines.length) {
+    const quoted = /^ {0,3}> 引用 `([^`]+)`\s*$/u.exec(lines[cursor]);
+    if (quoted) {
+      const reference = parseCodeQuoteReference(quoted[1]);
+      let openingIndex = cursor + 1;
+      if (openingIndex < lines.length && !lines[openingIndex].trim()) openingIndex++;
+      const opening = openingIndex < lines.length
+        ? /^ {0,3}(`{3,})([A-Za-z0-9_+.-]{0,24})\s*$/u.exec(lines[openingIndex])
+        : null;
+      if (reference && opening) {
+        let closingIndex = -1;
+        for (let index = openingIndex + 1; index < lines.length; index++) {
+          const closing = /^ {0,3}(`{3,})\s*$/u.exec(lines[index]);
+          if (closing && closing[1].length >= opening[1].length) {
+            closingIndex = index;
+            break;
+          }
+        }
+        if (closingIndex > openingIndex) {
+          const snippet = lines.slice(openingIndex + 1, closingIndex).join('\n');
+          if (snippet.trim()) {
+            result.push({
+              index: result.length,
+              reference,
+              ...(opening[2] ? { language: opening[2].toLowerCase() } : {}),
+              excerpt: snippet.length > maxCodeExcerptLength ? snippet.slice(0, maxCodeExcerptLength) : snippet,
+              fullLength: snippet.length,
+              truncated: snippet.length > maxCodeExcerptLength,
+            });
+          }
+          cursor = closingIndex + 1;
+          continue;
+        }
+      }
+    }
+    const fence = /^ {0,3}(`{3,})/u.exec(lines[cursor]);
+    if (fence) {
+      let closingIndex = -1;
+      for (let index = cursor + 1; index < lines.length; index++) {
+        const closing = /^ {0,3}(`{3,})\s*$/u.exec(lines[index]);
+        if (closing && closing[1].length >= fence[1].length) {
+          closingIndex = index;
+          break;
+        }
+      }
+      if (closingIndex < 0) break;
+      cursor = closingIndex + 1;
+      continue;
+    }
+    cursor++;
+  }
+  return result;
 }
 
 /**
@@ -102,11 +193,31 @@ export function buildSessionHandoffCard(
 ): SessionHandoffCard {
   const attachments: SessionHandoffAttachment[] = [];
   const excerpts: SessionHandoffExcerpt[] = [];
+  const codeReferences: SessionHandoffCodeReference[] = [];
   let round = 0;
 
   for (const event of events) {
     const payload = event.payload;
     const turnId = string(payload.turnId) || undefined;
+    const addCodeReferences = (content: string, role: SessionHandoffCodeReference['role']) => {
+      for (const item of extractCodeReferences(content)) {
+        codeReferences.push({
+          id: 'code:' + event.seq + ':' + item.index,
+          seq: event.seq,
+          ...(turnId ? { turnId } : {}),
+          round,
+          role,
+          path: item.reference.path,
+          startLine: item.reference.startLine,
+          endLine: item.reference.endLine,
+          reference: item.reference.raw,
+          ...(item.language ? { language: item.language } : {}),
+          excerpt: item.excerpt,
+          fullLength: item.fullLength,
+          truncated: item.truncated,
+        });
+      }
+    };
     if (event.type === 'user_message') {
       round++;
       const content = string(payload.content);
@@ -115,6 +226,7 @@ export function buildSessionHandoffCard(
           id: 'user:' + event.seq, seq: event.seq, ...(turnId ? { turnId } : {}), round,
           role: 'user', content: clip(content, maxExcerptLength), fullLength: content.length,
         });
+        addCodeReferences(content, 'user');
       }
       const sourcePrompt = compact(content, 120);
       for (const item of collectAttachments(event, round, sourcePrompt)) {
@@ -129,6 +241,7 @@ export function buildSessionHandoffCard(
           id: 'instruction:' + event.seq, seq: event.seq, ...(turnId ? { turnId } : {}), round,
           role: 'user', content: clip(content, maxExcerptLength), fullLength: content.length,
         });
+        addCodeReferences(content, 'user');
       }
       continue;
     }
@@ -139,6 +252,7 @@ export function buildSessionHandoffCard(
           id: 'assistant:' + event.seq, seq: event.seq, ...(turnId ? { turnId } : {}), round,
           role: 'assistant', content: clip(content, maxExcerptLength), fullLength: content.length,
         });
+        addCodeReferences(content, 'assistant');
       }
     }
   }
@@ -147,6 +261,7 @@ export function buildSessionHandoffCard(
     sessionId, harnessId,
     attachments: attachments.slice(-maxAttachmentCandidates),
     excerpts: excerpts.slice(-maxExcerptCandidates),
+    codeReferences: codeReferences.slice(-maxCodeReferenceCandidates),
     pending: pending.map(publicSelection),
   };
 }
@@ -200,7 +315,32 @@ export function resolveHandoffSelection(events: HistoryEvent[], input: HandoffCo
   const content = event ? string(event.payload.content) : '';
   if (!event || !content.trim() ||
       !['user_message', 'turn_instruction', 'assistant_message'].includes(event.type)) {
-    throw new ApiError(40401, '未找到对应的历史摘录，请刷新交接卡后重试');
+    throw new ApiError(40401, '未找到对应的历史消息，请刷新交接卡后重试');
+  }
+  if (input.kind === 'code') {
+    const round = roundAt(events, event.seq);
+    if (round < 1) throw new ApiError(40001, '所选内容还未形成完整对话轮次');
+    const role = event.type === 'assistant_message' ? 'assistant' as const : 'user' as const;
+    const found = extractCodeReferences(content).find(item => 'code:' + event.seq + ':' + item.index === input.referenceId);
+    if (!found) throw new ApiError(40401, '未找到对应的历史代码引用，请刷新交接卡后重试');
+    const roleLabel = role === 'assistant' ? '助手' : '用户';
+    return {
+      kind: 'code', sourceSeq: event.seq, round,
+      ...(string(event.payload.turnId) ? { sourceTurnId: string(event.payload.turnId) } : {}),
+      label: '第 ' + round + ' 轮 · ' + roleLabel + '代码引用',
+      preview: compact(found.reference.raw + ' · ' + found.excerpt, 120),
+      payload: {
+        reference: found.reference.raw,
+        path: found.reference.path,
+        startLine: found.reference.startLine,
+        endLine: found.reference.endLine,
+        ...(found.language ? { language: found.language } : {}),
+        excerpt: found.excerpt,
+        fullLength: found.fullLength,
+        truncated: found.truncated,
+        role,
+      },
+    };
   }
   const excerpt = input.excerpt.trim();
   if (!excerpt || !content.includes(excerpt)) {
@@ -218,20 +358,46 @@ export function resolveHandoffSelection(events: HistoryEvent[], input: HandoffCo
   };
 }
 
-/** 将用户确认的摘录整理成下一轮请求中的独立上下文块。 */
+function codeReferenceContext(selection: StoredHandoffSelection) {
+  const reference = parseCodeQuoteReference(string(selection.payload.reference));
+  const excerpt = string(selection.payload.excerpt);
+  if (!reference || !excerpt.trim()) return '';
+  const role = string(selection.payload.role) === 'assistant' ? '助手' : '用户';
+  const language = safeLanguage(selection.payload.language);
+  const fence = '`'.repeat(Math.max(3, longestBacktickRun(excerpt) + 1));
+  const truncated = selection.payload.truncated === true || positiveInteger(selection.payload.fullLength) > excerpt.length;
+  return [
+    '来自第 ' + selection.round + ' 轮（' + role + '）· `' + reference.raw + '`：',
+    fence + language,
+    excerpt,
+    fence,
+    ...(truncated ? ['（摘录已截断，仅交接以上内容。）'] : []),
+  ].join('\n');
+}
+
+/** 将用户确认的摘录与代码引用整理成下一轮请求中的独立上下文块。 */
 export function selectedHandoffContext(selections: StoredHandoffSelection[]) {
   const excerpts = selections.filter(selection => selection.kind === 'excerpt');
-  if (!excerpts.length) return '';
-  const blocks = excerpts.map(selection => {
+  const codeReferences = selections.filter(selection => selection.kind === 'code');
+  const sections: string[] = [];
+  const excerptBlocks = excerpts.map(selection => {
     const content = string(selection.payload.excerpt);
     if (!content) return '';
     const role = string(selection.payload.role) === 'assistant' ? '助手' : '用户';
     return '来自第 ' + selection.round + ' 轮（' + role + '）：\n' + content;
   }).filter(Boolean);
-  if (!blocks.length) return '';
-  return '[用户确认交接的历史摘录]\n' +
-    '以下内容由用户从旧会话中明确选择交给当前引擎，用于延续任务；当前轮的具体要求仍以下方消息为准。\n\n' +
-    blocks.join('\n\n');
+  if (excerptBlocks.length) {
+    sections.push('[用户确认交接的历史摘录]\n' +
+      '以下内容由用户从旧会话中明确选择交给当前引擎，用于延续任务；当前轮的具体要求仍以下方消息为准。\n\n' +
+      excerptBlocks.join('\n\n'));
+  }
+  const codeBlocks = codeReferences.map(codeReferenceContext).filter(Boolean);
+  if (codeBlocks.length) {
+    sections.push('[用户确认交接的代码引用]\n' +
+      '以下代码摘录由用户从旧会话中明确选择交给当前引擎，仅用于延续任务；不会自动重传整份文件，当前轮的具体要求仍以下方消息为准。\n\n' +
+      codeBlocks.join('\n\n'));
+  }
+  return sections.join('\n\n');
 }
 
 /** 将用户确认的旧附件还原为当前轮的附件引用；卡片默认不会走到这里。 */

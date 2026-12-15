@@ -26,7 +26,9 @@ import {
   type SceneConfig,
   type SessionHandoffAttachment,
   type SessionHandoffCard,
+  type SessionHandoffCodeReference,
   type SessionHandoffExcerpt,
+  type SessionHandoffSelection,
   type SessionHandoffOption,
   type WorkflowRun,
   type WorkflowRunMode,
@@ -277,7 +279,14 @@ const CompactedSummaryCard: React.FC<{ entry: ChatEntry }> = memo(function Compa
 
 type HandoffCandidate =
   | { kind: "attachment"; item: SessionHandoffAttachment }
-  | { kind: "excerpt"; item: SessionHandoffExcerpt; excerpt: string };
+  | { kind: "excerpt"; item: SessionHandoffExcerpt; excerpt: string }
+  | { kind: "code"; item: SessionHandoffCodeReference };
+
+function handoffSelectionKindLabel(kind: SessionHandoffSelection["kind"]) {
+  if (kind === "attachment") return "附件";
+  if (kind === "code") return "代码引用";
+  return "摘录";
+}
 
 function formatHandoffBytes(size: number) {
   if (!Number.isFinite(size) || size <= 0) return "";
@@ -286,7 +295,7 @@ function formatHandoffBytes(size: number) {
   return Math.round(size) + " B";
 }
 
-/** 引擎切换时间线分隔卡组件，可展开查看并明确确认要交接的旧附件或历史摘录 */
+/** 引擎切换时间线分隔卡组件，可展开查看并明确确认要交接的旧附件、历史摘录或代码引用 */
 const HarnessSwitchedCard: React.FC<{
   entry: ChatEntry;
   harnesses: HarnessInfo[];
@@ -297,7 +306,7 @@ const HarnessSwitchedCard: React.FC<{
   const sw = entry.harnessSwitch;
   const [expanded, setExpanded] = useState(false);
   const [card, setCard] = useState<SessionHandoffCard | null>(null);
-  const [tab, setTab] = useState<"attachments" | "excerpts">("attachments");
+  const [tab, setTab] = useState<"attachments" | "excerpts" | "code">("attachments");
   const [candidate, setCandidate] = useState<HandoffCandidate | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -337,25 +346,36 @@ const HarnessSwitchedCard: React.FC<{
   const handoff = resolveHandoffModeLabel(sw.handoffMode);
   const pendingCount = card?.pending.length ?? 0;
   const recentExcerpts = card ? card.excerpts.slice(-30).reverse() : [];
+  const recentCodeReferences = card ? card.codeReferences.slice(-30).reverse() : [];
 
   const confirmCandidate = async () => {
     if (!sessionId || !candidate || busy) return;
     setBusy(true);
     setConfirmError(null);
     try {
-      const next = candidate.kind === "attachment"
-        ? await apiClient.confirmHandoffSelection(sessionId, {
-            harnessId: sw.toHarness,
-            kind: "attachment",
-            sourceSeq: candidate.item.seq,
-            attachmentId: candidate.item.attachmentId ?? candidate.item.id
-          })
-        : await apiClient.confirmHandoffSelection(sessionId, {
-            harnessId: sw.toHarness,
-            kind: "excerpt",
-            sourceSeq: candidate.item.seq,
-            excerpt: candidate.excerpt.trim()
-          });
+      let next: SessionHandoffCard;
+      if (candidate.kind === "attachment") {
+        next = await apiClient.confirmHandoffSelection(sessionId, {
+          harnessId: sw.toHarness,
+          kind: "attachment",
+          sourceSeq: candidate.item.seq,
+          attachmentId: candidate.item.attachmentId ?? candidate.item.id
+        });
+      } else if (candidate.kind === "excerpt") {
+        next = await apiClient.confirmHandoffSelection(sessionId, {
+          harnessId: sw.toHarness,
+          kind: "excerpt",
+          sourceSeq: candidate.item.seq,
+          excerpt: candidate.excerpt.trim()
+        });
+      } else {
+        next = await apiClient.confirmHandoffSelection(sessionId, {
+          harnessId: sw.toHarness,
+          kind: "code",
+          sourceSeq: candidate.item.seq,
+          referenceId: candidate.item.id
+        });
+      }
       setCard(next);
       setCandidate(null);
       onNotice?.("已确认交接内容，将在下一条目标引擎消息送达后标记为已交接", "info");
@@ -426,7 +446,7 @@ const HarnessSwitchedCard: React.FC<{
             <div className="handoff-card-head">
               <div>
                 <strong>交给 {toMeta.name}</strong>
-                <p>默认只发送引擎切换摘要，不重传旧附件全文。只有这里明确确认的项目，才会随下一条目标引擎消息交接。</p>
+                <p>默认只发送引擎切换摘要，不重传旧附件全文或整份代码文件。只有这里明确确认的项目，才会随下一条目标引擎消息交接。</p>
               </div>
               <button
                 type="button"
@@ -447,7 +467,7 @@ const HarnessSwitchedCard: React.FC<{
               </div>
             )}
             {loading && !card && (
-              <div className="handoff-card-loading"><LoaderCircle size={14} className="spin" /> 正在整理历史附件与摘录…</div>
+              <div className="handoff-card-loading"><LoaderCircle size={14} className="spin" /> 正在整理历史附件、摘录与代码引用…</div>
             )}
 
             {card && (
@@ -458,7 +478,7 @@ const HarnessSwitchedCard: React.FC<{
                     {card.pending.map((item) => (
                       <div key={item.id} className="handoff-pending-item">
                         <div>
-                          <strong>{item.kind === "attachment" ? "附件" : "摘录"} · {item.label}</strong>
+                          <strong>{handoffSelectionKindLabel(item.kind)} · {item.label}</strong>
                           <small>{item.preview || "等待随下一条消息交接"}</small>
                         </div>
                         <button
@@ -492,9 +512,18 @@ const HarnessSwitchedCard: React.FC<{
                   >
                     历史摘录 {card.excerpts.length}
                   </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === "code"}
+                    className={tab === "code" ? "active" : ""}
+                    onClick={() => { setTab("code"); setCandidate(null); setConfirmError(null); }}
+                  >
+                    代码引用 {card.codeReferences.length}
+                  </button>
                 </div>
 
-                {tab === "attachments" ? (
+                {tab === "attachments" && (
                   card.attachments.length ? (
                     <div className="handoff-candidate-list" role="list">
                       {[...card.attachments].reverse().map((item) => {
@@ -526,7 +555,9 @@ const HarnessSwitchedCard: React.FC<{
                   ) : (
                     <div className="handoff-empty">当前会话还没有可交接的旧附件。</div>
                   )
-                ) : (
+                )}
+
+                {tab === "excerpts" && (
                   recentExcerpts.length ? (
                     <>
                       {card.excerpts.length > recentExcerpts.length && (
@@ -560,13 +591,61 @@ const HarnessSwitchedCard: React.FC<{
                   )
                 )}
 
+                {tab === "code" && (
+                  recentCodeReferences.length ? (
+                    <>
+                      {card.codeReferences.length > recentCodeReferences.length && (
+                        <div className="handoff-list-note">仅显示最近 {recentCodeReferences.length} 条代码引用</div>
+                      )}
+                      <div className="handoff-candidate-list" role="list">
+                        {recentCodeReferences.map((item) => {
+                          const selected = candidate?.kind === "code" && candidate.item.id === item.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              role="listitem"
+                              className={`handoff-candidate code ${selected ? "selected" : ""}`}
+                              onClick={() => {
+                                setCandidate({ kind: "code", item });
+                                setConfirmError(null);
+                              }}
+                            >
+                              <span className="handoff-candidate-title">
+                                第 {item.round} 轮 · {item.role === "assistant" ? "助手" : "你"}
+                              </span>
+                              <span className="handoff-code-reference">
+                                {item.reference}{item.language ? ` · ${item.language}` : ""}
+                              </span>
+                              <span className="handoff-code-excerpt">{item.excerpt}</span>
+                              {item.truncated && (
+                                <span className="handoff-candidate-meta">
+                                  仅显示前 {item.excerpt.length} 字符 · 原文 {item.fullLength} 字符
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="handoff-empty">当前会话还没有可交接的代码引用。</div>
+                  )
+                )}
+
                 {candidate && (
                   <div className="handoff-confirm-box">
-                    <strong>
-                      {candidate.kind === "attachment"
-                        ? `确认交接第 ${candidate.item.round} 轮附件「${candidate.item.name}」？`
-                        : `确认交接第 ${candidate.item.round} 轮摘录？`}
-                    </strong>
+                    {candidate.kind === "attachment" && (
+                      <strong>确认交接第 {candidate.item.round} 轮附件「{candidate.item.name}」？</strong>
+                    )}
+                    {candidate.kind === "excerpt" && (
+                      <strong>确认交接第 {candidate.item.round} 轮摘录？</strong>
+                    )}
+                    {candidate.kind === "code" && (
+                      <strong>
+                        确认交接第 {candidate.item.round} 轮代码引用「{candidate.item.reference}」？
+                      </strong>
+                    )}
                     {candidate.kind === "excerpt" && (
                       <textarea
                         rows={4}
@@ -579,6 +658,19 @@ const HarnessSwitchedCard: React.FC<{
                           setConfirmError(null);
                         }}
                       />
+                    )}
+                    {candidate.kind === "code" && (
+                      <>
+                        <span className="handoff-code-reference">
+                          {candidate.item.reference}{candidate.item.language ? ` · ${candidate.item.language}` : ""}
+                        </span>
+                        <pre className="handoff-code-preview">{candidate.item.excerpt}</pre>
+                        <small>
+                          来源：第 {candidate.item.round} 轮 · {candidate.item.role === "assistant" ? "助手" : "你"}。
+                          只交接这段代码摘录，不读取或重传整份文件。
+                          {candidate.item.truncated ? ` 原文共 ${candidate.item.fullLength} 字符，当前仅显示前 ${candidate.item.excerpt.length} 字符。` : ""}
+                        </small>
+                      </>
                     )}
                     {candidate.kind === "attachment" && candidate.item.sourcePrompt && (
                       <small>来源：{candidate.item.sourcePrompt}</small>
