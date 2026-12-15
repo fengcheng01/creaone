@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Link2 } from "lucide-react";
+import { ArrowRight, Link2 } from "lucide-react";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type { MoveResult, SessionFile } from "../types/contract";
-import { uniqueMoves } from "../utils/fileCatalog";
+import { directoryMovePreview, uniqueMoves } from "../utils/fileCatalog";
 
 const batchSize = 20;
 
@@ -17,6 +17,9 @@ export function BatchMoves({ sessionId, files }: { sessionId: string; files: Ses
   const scan = useRef<AbortController | null>(null);
   useEffect(() => () => scan.current?.abort(), []);
   const rows = result?.preview ?? [];
+  const directory = result && !result.limited
+    ? directoryMovePreview(rows)
+    : { groups: [], mappedCount: 0, manualCount: rows.length };
   const unique = uniqueMoves(rows);
   const links = rows.flatMap(({ path, choices }) => {
     const choice = choices.find(item => item.destination === selected.get(path));
@@ -28,6 +31,15 @@ export function BatchMoves({ sessionId, files }: { sessionId: string; files: Ses
     const next = new Map(selected);
     if (destination) next.set(path, destination);
     else next.delete(path);
+    setSelected(next);
+  };
+  const toggleGroup = (moves: { path: string; destination: string }[]) => {
+    const allSelected = moves.every(move => selected.get(move.path) === move.destination);
+    const next = new Map(selected);
+    for (const move of moves) {
+      if (allSelected) next.delete(move.path);
+      else next.set(move.path, move.destination);
+    }
     setSelected(next);
   };
   const search = async (start: number) => {
@@ -71,6 +83,47 @@ export function BatchMoves({ sessionId, files }: { sessionId: string; files: Ses
     <fieldset disabled={!!busy}>
       {result && <>
         <p>仅关联历史，不移动文件。请核对新位置，未选择的文件会跳过。</p>
+        {!!directory.groups.length && <section className="directory-move-preview" aria-label="目录映射预览">
+          <div className="directory-move-title">
+            <strong>目录映射预览</strong>
+            <span>{directory.groups.length} 组 · {directory.mappedCount} 个文件</span>
+          </div>
+          <p>按原目录和目标目录归组，仅包含一对一且无冲突的匹配。选择整组后仍需确认关联。</p>
+          <div className="directory-move-groups">
+            {directory.groups.map(group => {
+              const allSelected = group.moves.every(move => selected.get(move.path) === move.destination);
+              return <article className="directory-move-group" key={JSON.stringify([group.sourceDirectory, group.destinationDirectory])}>
+                <div className="directory-move-head">
+                  <div className="directory-move-route">
+                    <strong>
+                      <span>{group.sourceDirectory || "根目录"}</span>
+                      <ArrowRight size={12} aria-hidden />
+                      <span>{group.destinationDirectory || "根目录"}</span>
+                    </strong>
+                    <small>{group.moves.length} 个文件</small>
+                  </div>
+                  <button type="button" aria-pressed={allSelected} onClick={() => toggleGroup(group.moves)}>
+                    {allSelected ? "取消本组" : "选中本组"}
+                  </button>
+                </div>
+                <details>
+                  <summary>查看路径对应（{group.moves.length}）</summary>
+                  <ul className="directory-move-paths">
+                    {group.moves.map(move => <li key={move.path}>
+                      <span>{move.path}</span>
+                      <span className="directory-move-destination">
+                        <ArrowRight size={11} aria-hidden />{move.destination}
+                      </span>
+                    </li>)}
+                  </ul>
+                </details>
+              </article>;
+            })}
+          </div>
+          {directory.manualCount > 0 && <p className="directory-move-note">
+            其余 {directory.manualCount} 项未归入目录组，请在下方逐项核对。
+          </p>}
+        </section>}
         {result.limited ? <p>搜索达到上限，仅列出部分候选，请逐项选择。</p> :
           <div className="linked-file">
             <button type="button" disabled={!unique.size} onClick={() => setSelected(new Map([...unique, ...selected]))}>

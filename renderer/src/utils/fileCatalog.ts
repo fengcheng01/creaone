@@ -28,3 +28,86 @@ export function uniqueMoves(rows: MovePreview[]) {
   }
   return selected;
 }
+
+export function normalizeFilePath(path: string) {
+  return path.replaceAll("\\", "/").replace(/^(\.\/)+/u, "").replace(/\/+/gu, "/");
+}
+
+export function parentDirectory(path: string) {
+  const normalized = normalizeFilePath(path);
+  const separator = normalized.lastIndexOf("/");
+  return separator > 0 ? normalized.slice(0, separator) : "";
+}
+
+export function directoryFilterKey(directory: string) {
+  return directory ? "dir:" + directory : "root";
+}
+
+export interface CatalogDirectoryOption {
+  key: string;
+  path: string;
+  count: number;
+}
+
+export function directoryOptions(paths: readonly string[]): CatalogDirectoryOption[] {
+  const counts = new Map<string, number>();
+  for (const path of paths) {
+    const directory = parentDirectory(path);
+    counts.set(directory, (counts.get(directory) ?? 0) + 1);
+  }
+  return [...counts].map(([path, count]) => ({
+    key: directoryFilterKey(path),
+    path,
+    count,
+  })).sort((left, right) => {
+    if (!left.path) return 1;
+    if (!right.path) return -1;
+    return left.path.localeCompare(right.path);
+  });
+}
+
+export interface DirectoryMoveGroup {
+  sourceDirectory: string;
+  destinationDirectory: string;
+  moves: { path: string; destination: string; plan: string }[];
+}
+
+export interface DirectoryMovePreview {
+  groups: DirectoryMoveGroup[];
+  mappedCount: number;
+  manualCount: number;
+}
+
+// 只为当前扫描页中目标唯一且无冲突的文件生成目录映射。用户仍需选择整组并确认关联。
+export function directoryMovePreview(rows: MovePreview[]): DirectoryMovePreview {
+  const unique = uniqueMoves(rows);
+  const grouped = new Map<string, DirectoryMoveGroup>();
+  for (const row of rows) {
+    const destination = unique.get(row.path);
+    if (!destination) continue;
+    const choice = row.choices.find(item => item.destination === destination && item.plan);
+    if (!choice?.plan) continue;
+    const sourceDirectory = parentDirectory(row.path);
+    const destinationDirectory = parentDirectory(choice.destination);
+    const key = sourceDirectory + "\u0000" + destinationDirectory;
+    const group = grouped.get(key) ?? {
+      sourceDirectory,
+      destinationDirectory,
+      moves: [],
+    };
+    group.moves.push({ path: row.path, destination: choice.destination, plan: choice.plan });
+    grouped.set(key, group);
+  }
+  const groups = [...grouped.values()]
+    .filter(group => group.moves.length > 1)
+    .sort((left, right) =>
+      right.moves.length - left.moves.length ||
+      left.sourceDirectory.localeCompare(right.sourceDirectory) ||
+      left.destinationDirectory.localeCompare(right.destinationDirectory));
+  const mappedCount = groups.reduce((sum, group) => sum + group.moves.length, 0);
+  return {
+    groups,
+    mappedCount,
+    manualCount: Math.max(0, rows.length - mappedCount),
+  };
+}

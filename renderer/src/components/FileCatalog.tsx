@@ -3,7 +3,9 @@ import { HardDrive, History, File, FileArchive, FileCode2, FileImage, Files, Fil
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type { FileCatalog } from "../types/contract";
-import { categories, fileCategory, fileSize } from "../utils/fileCatalog";
+import {
+  categories, directoryFilterKey, directoryOptions, fileCategory, fileSize, parentDirectory,
+} from "../utils/fileCatalog";
 import { BatchMoves } from "./BatchMoves";
 import { VersionStoragePanel } from "./VersionTools";
 import { FileLink, useExternalAction } from "./Deliverable";
@@ -22,6 +24,7 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
   const [refresh, setRefresh] = useState(0);
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("");
+  const [directory, setDirectory] = useState("");
   const [showDeleted, setShowDeleted] = useState(false);
   const [storage, setStorage] = useState(false);
   const [storageScope, setStorageScope] = useState<"session" | "all">("session");
@@ -58,12 +61,21 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
 
   const deleted = !!catalog?.deleted.length && showDeleted;
   const files = deleted ? catalog?.deleted : catalog?.files;
+  const directories = useMemo(
+    () => directoryOptions(catalog?.deleted.map(file => file.path) ?? []),
+    [catalog?.deleted]
+  );
+  useEffect(() => {
+    if (directory && !directories.some(option => option.key === directory)) setDirectory("");
+  }, [directory, directories]);
   const matches = useMemo(() => {
     const needle = query.trim().replaceAll("\\", "/").toLowerCase();
-    return files?.filter(({ path }) => (!category || fileCategory(path) === category) &&
+    return files?.filter(({ path }) =>
+      (!category || fileCategory(path) === category) &&
+      (!directory || !deleted || directoryFilterKey(parentDirectory(path)) === directory) &&
       path.replaceAll("\\", "/").toLowerCase().includes(needle)) ?? [];
-  }, [files, category, query]);
-  const filtered = !!(category || query);
+  }, [deleted, directory, files, category, query]);
+  const filtered = !!(category || query || (deleted && directory));
   return <section className="catalog" aria-label="会话产物">
     <div className="panel-title">会话产物 {catalog && <span>{filtered ? matches.length + " / " : ""}{files?.length}</span>}
       <button type="button" aria-label="管理历史版本空间" title="管理历史版本空间" aria-expanded={storage}
@@ -93,15 +105,27 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
         <option value="">全部类型</option>{categories.map(name => <option key={name}>{name}</option>)}
       </select>
     </div>
+    {deleted && <div className="catalog-directory-filter">
+      <span>原目录</span>
+      <select aria-label="原目录" value={directory}
+        onChange={event => { setDirectory(event.target.value); setLimit(pageSize); }}>
+        <option value="">全部原目录（{catalog?.deleted.length}）</option>
+        {directories.map(option => <option key={option.key} value={option.key}>
+          {option.path || "根目录"}（{option.count}）
+        </option>)}
+      </select>
+    </div>}
     {deleted && <p>打开文件可找回历史版本，移动或改名后可查找新位置。</p>}
-    {deleted && !!matches.length && !busy && !error && <BatchMoves key={JSON.stringify([query, category])}
+    {deleted && !!matches.length && !busy && !error && <BatchMoves key={JSON.stringify([query, category, directory])}
       sessionId={sessionId} files={matches} />}
     {error && <p role="alert">{error}</p>}
     {busy && <p role="status">正在整理会话文件…</p>}
     {catalog?.limited && <p>文件或历史内容较多，当前仅展示部分产物。</p>}
     {catalog && !matches.length && !busy && <div className="catalog-empty">
       <Files size={26} />
-      {filtered ? <>未找到匹配文件<button type="button" onClick={() => { setQuery(""); setCategory(""); }}>清除筛选</button></>
+      {filtered ? <>未找到匹配文件<button type="button" onClick={() => {
+        setQuery(""); setCategory(""); setDirectory("");
+      }}>清除筛选</button></>
         : <>本会话暂无可用文件<p>生成、修改或在回复中提到的本地文件会显示在这里。</p></>}
     </div>}
     {matches.slice(0, limit).map(({ path, source, bytes, modified }) => {
