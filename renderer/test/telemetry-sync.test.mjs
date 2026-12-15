@@ -4,7 +4,11 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolveModelContextWindow } from "../src/utils/telemetry.ts";
+import {
+  isMagpieModelProvider,
+  resolveModelContextWindow,
+  shouldShowMagpie,
+} from "../src/utils/telemetry.ts";
 import { resolveContextWindow } from "../../src/runtime/models.ts";
 
 test("ISS-001: 前端 resolveModelContextWindow 与后端 resolveContextWindow 逐项严格一致", () => {
@@ -48,4 +52,17 @@ test("旧外部会话用可见记录估算，微量占用显示小于 1%，未�
   assert.equal(contextPercentLabel(4, 128000), "<1%");
   assert.equal(contextPercentLabel(0, 128000), "—");
   assert.equal(contextPercentLabel(100, 0), "—");
+});
+
+test("未安装、未配置且没有已保存供应商时不展示 Magpie 入口", () => {
+  const hidden = { installed: false, configured: false, online: false };
+  assert.equal(shouldShowMagpie(hidden, false), false);
+  assert.equal(shouldShowMagpie(null, false), false);
+  assert.equal(shouldShowMagpie({ ...hidden, installed: true }, false), true);
+  assert.equal(shouldShowMagpie({ ...hidden, configured: true }, false), true);
+  assert.equal(shouldShowMagpie({ ...hidden, online: true }, false), true);
+  assert.equal(shouldShowMagpie(hidden, true), true, "已保存供应商仍应可管理");
+  assert.equal(isMagpieModelProvider({ id: "magpie-router", baseUrl: "https://example.com" }), true);
+  assert.equal(isMagpieModelProvider({ id: "custom", baseUrl: "http://localhost:3425/v1" }), true);
+  assert.equal(isMagpieModelProvider({ id: "custom", baseUrl: "https://example.com" }), false);
 });

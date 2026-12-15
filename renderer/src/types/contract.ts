@@ -23,6 +23,7 @@ export type {
   GitCheckpoint, GitCheckpointFile, GuidanceResult, HandoffFallbackReason, HandoffMode, HarnessCapabilities, HarnessId, HarnessInfo,
   HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, MagpieModelItem,
   MagpieStatusData, McpStatus,
+  ProcessMemoryDiagnostic,
   MergeTaskInput, MergeTaskResult, ModelContextWindowItem, ObserveBrowserInput, OpenBrowserInput,
   OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole, OrchestrationPreset,
   OrchestrationProfile, OrchestrationProfilePatch, OrchestrationRoleConfig, OrchestrationRoleId,

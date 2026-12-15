@@ -41,6 +41,7 @@ const bridge: Host = {
   notifyStorage: () => ipcRenderer.invoke('creaone:notify-storage'),
   notificationStatus: () => ipcRenderer.invoke('creaone:notification-status'),
   copyText: text => ipcRenderer.invoke('creaone:copy-text', text),
+  diagnoseProcesses: () => ipcRenderer.invoke('creaone:diagnose-processes'),
   getPlatformInfo: () => ipcRenderer.invoke('creaone:platform'),
   openExternal: url => ipcRenderer.invoke('creaone:open-external', url),
   setGlobalShortcut: accelerator => ipcRenderer.invoke('creaone:shortcut', accelerator),

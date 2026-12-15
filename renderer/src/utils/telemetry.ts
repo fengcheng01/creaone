@@ -5,7 +5,7 @@ import { estimateTokens } from "../../../common/token-estimate.ts";
 
 import type {
   ChatEntry, SessionStats, ContextWindowResolution,
-  MagpieModelItem,
+  MagpieModelItem, MagpieStatusData,
   ModelContextWindowItem,
   ModelProvider
 } from "../types/contract.ts";
@@ -76,6 +76,14 @@ export function isMagpieModelProvider(provider: Pick<ModelProvider, "id" | "base
     provider.baseUrl.includes("127.0.0.1:3425") ||
     provider.baseUrl.includes("localhost:3425")
   );
+}
+
+/** 本机没有安装、没有显式配置、网关未在线且没有已保存 Magpie 供应商时，不展示 Magpie 入口。 */
+export function shouldShowMagpie(
+  status: Pick<MagpieStatusData, "installed" | "configured" | "online"> | null,
+  hasSavedProvider: boolean
+): boolean {
+  return hasSavedProvider || Boolean(status?.installed || status?.configured || status?.online);
 }
 
 /** 生成单个模型的展示元数据（友好显示 Magpie 路由组名称与带来源的上下文窗口） */

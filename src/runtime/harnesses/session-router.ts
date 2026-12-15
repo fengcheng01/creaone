@@ -303,6 +303,7 @@ export class SessionRouter {
     const attachedPaths: string[] = [];
     const attachedFiles: string[] = [];
     const attachmentMetas: AttachmentMeta[] = [];
+    const tempAttachmentIds: string[] = [];
     if (external) {
       for (const ref of refs) {
         if ('path' in ref) {
@@ -313,9 +314,9 @@ export class SessionRouter {
           continue;
         }
         if (!this.attachments) throw new ApiError(50001, '附件存储未初始化');
-        const meta = this.attachments.readMeta(id, ref.id);
+        const { path: tempPath, meta } = this.attachments.previewTemp(id, ref.id);
         if (meta.kind !== ref.kind) throw new ApiError(40001, '附件类型不匹配');
-        const tempPath = this.attachments.materializeTemp(id, ref.id);
+        tempAttachmentIds.push(ref.id);
         attachedPaths.push(meta.kind === 'image' ? '[图片] ' + meta.name + ': ' + tempPath : meta.name + ': ' + tempPath);
         attachmentMetas.push(meta);
       }
@@ -458,40 +459,51 @@ export class SessionRouter {
     };
     let task: Promise<void>;
     let release: (() => void) | undefined;
-    if (external) {
-      const next = this.store.transaction(() => {
-        const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas };
-        onAccept(message);
-        const updated = input.scene || input.permissionMode
-          ? this.store.updateSession(id, { scene: input.scene, permissionMode: input.permissionMode }) : this.store.session(id);
-        this.store.append(id, 'user', 'user_message', message);
-        return updated;
-      });
-      request.systemAppend = this.externalSystemPrompt(next, rootPath, attachedPaths,
-        adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), request.depth);
-      if (adapter.kind === 'acp') release = this.registry.retain(adapter);
-      task = Promise.resolve().then(() => this.runExternal(adapter, next, request, beforeTurn, afterTurn, synchronize,
-        path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
-          selectedIds,
-          ...(contextFallback ? {
-            contextFallback: {
-              reason: 'context_window',
-              message: '目标模型无法容纳原会话上下文，已改用新会话并发送精简交接上下文。',
-            },
-          } : {}),
-        }));
-    } else {
-      task = this.native.run(request, {
-        bind: synchronize,
-        delivered: () => {
-          active.delivered = true;
-          if (selectedIds.length) this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
+    let materializedTemps: ReturnType<AttachmentStore['materializeTemps']> | undefined;
+    try {
+      if (external) {
+        // 上下文与交接预检全部通过后才落临时副本；拒绝发送不会在 tmpdir 留下本次附件。
+        if (tempAttachmentIds.length) {
+          if (!this.attachments) throw new ApiError(50001, '附件存储未初始化');
+          materializedTemps = this.attachments.materializeTemps(id, tempAttachmentIds);
+        }
+        request.systemAppend = planningSystem;
+        const next = this.store.transaction(() => {
+          const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas };
+          onAccept(message);
+          const updated = input.scene || input.permissionMode
+            ? this.store.updateSession(id, { scene: input.scene, permissionMode: input.permissionMode }) : this.store.session(id);
+          this.store.append(id, 'user', 'user_message', message);
+          return updated;
+        });
+        if (adapter.kind === 'acp') release = this.registry.retain(adapter);
+        task = Promise.resolve().then(() => this.runExternal(adapter, next, request, beforeTurn, afterTurn, synchronize,
+          path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
+            selectedIds,
+            ...(contextFallback ? {
+              contextFallback: {
+                reason: 'context_window',
+                message: '目标模型无法容纳原会话上下文，已改用新会话并发送精简交接上下文。',
+              },
+            } : {}),
+          }));
+      } else {
+        task = this.native.run(request, {
+          bind: synchronize,
+          delivered: () => {
+            active.delivered = true;
+            if (selectedIds.length) this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
+          },
+          approve: () => false,
+          emit: () => {},
         },
-        approve: () => false,
-        emit: () => {},
-      },
-        { controller, onAccept, beforeTurn, afterTurn,
-          orchestration: this.orchestrator && adapter.capabilities.canBeMaster ? { engine: this.orchestrator, context } : undefined });
+          { controller, onAccept, beforeTurn, afterTurn,
+            orchestration: this.orchestrator && adapter.capabilities.canBeMaster ? { engine: this.orchestrator, context } : undefined });
+      }
+    } catch (error) {
+      // 仅回收本次预检后新建且尚未交给适配器的副本；已有副本与会话附件保持不动。
+      materializedTemps?.cleanup();
+      throw error;
     }
     if (repo) this.repos.add(repo);
     const completion = task.catch(error => {

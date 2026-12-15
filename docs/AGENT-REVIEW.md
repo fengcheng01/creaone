@@ -949,6 +949,40 @@ macOS arm64 打包版、隔离数据、托盘低内存延迟 300 秒的一次采
 - [预览基准](../scripts/benchmark-preview-memory.mjs)新增 `--revisit`：预热四份共 `114.4 MiB` 的产物后，第一遍读取 32 个远页约 `50.19 ms`，随后对同样的 8 个热页连续回看 24 轮（共 768 次）合计约 `23.81 ms`，平均约 `0.031 ms/页`。同机未命中远页的独立采样约 `3.4 ms/页`；数值只代表这项本地读取压力测试，不包含 Electron IPC 和界面排版。
 - 本轮不改变界面布局或交互，也不打开新的外部服务。后端测试增至 `459` 项（`455` 项通过、`4` 项 Windows 专属用例在 macOS 跳过），前端仍为 `174` 项；Lint、前后端类型检查、构建、读取器校验、运行时冒烟和 `git diff --check` 通过。Windows 桌面仍未实测。
 
+## 2026-12-15 附件预检、进程诊断、代码引用与 Magpie 条件展示
+
+### 附件只在预检通过后落盘
+
+- [附件存储](../src/runtime/attachments.ts)新增只计算临时路径的 `previewTemp()` 与批量物化的 `materializeTemps()`。批量物化只记录本批新建的文件，中途失败时只回收这些文件，之前已存在的共享临时副本保持不变。
+- [会话路由](../src/runtime/harnesses/session-router.ts)把外部引擎临时附件复制移到附件校验、上下文窗口与交接预算预检全部通过之后。预算不足、上下文不足以交接或预检拒绝时不再在 `tmpdir` 留下本次附件副本，原草稿和已有会话附件保持不变。进入适配器执行后，不根据缺少送达确认擅自删除，避免误删可能已经提交的数据。
+- [消息附件回归](../test/message-attachments.test.mjs)覆盖小窗口拒绝发送时临时文件不存在、原件保留、未启动外部引擎，以及改回可用窗口后重试才创建副本；另直接验证批量物化失败只删除本批新建副本、保留已有临时附件。
+
+### 按需进程内存诊断
+
+- [桌面进程统计](../src/shared/desktop-processes.ts)复用 Electron 指标分组和外部 CLI 进程树识别，统一解析 macOS/Linux `ps` 与 Windows PowerShell 进程表，只保留进程名、PID 与内存，不保存命令行。
+- [桌面主进程](../electron/main.ts)新增 `creaone:diagnose-processes` IPC，每次点击才读取一次 `app.getAppMetrics()` 和系统进程表；系统进程表读取失败时仍返回 Electron 自身数据并附提示。诊断文本由[共享格式化模块](../common/process-diagnostics.ts)生成，不包含本机路径、提示词或密钥。
+- 实窗检查发现统计命令自身的 `ps`、PowerShell 与 Git 辅助进程会短暂混入外部 Agent。采样现在排除诊断子进程 PID，并忽略 `ps`、PowerShell、`git` 与 `git-remote-*` 辅助进程；回归测试覆盖了这些噪声。
+- [模型与安全设置](../renderer/src/components/settings/ModelsSecurityTab.tsx)新增「进程内存诊断」卡片，展示主进程、界面、GPU、Utility、Electron 合计、外部 Agent 与全部合计，支持「查看当前占用」和「复制诊断」。不常驻轮询，也不会自动结束 Agent 进程。
+- [桌面指标测试](../test/desktop-metrics.test.mjs)覆盖分组汇总、外部 Agent 汇总、排除应用进程树外进程、POSIX 与 Windows 解析以及诊断文本脱敏；[桌面基准脚本](../scripts/benchmark-desktop.mjs)改为复用同一进程识别模块。
+
+### 代码选区引用到对话
+
+- [代码引用逻辑](../renderer/src/utils/codeQuote.ts)按选区真实文本偏移计算起止行号，重复代码行不会定位到前一处；展示路径不暴露本机用户目录，能识别项目目录时显示 `src/...` 等相对路径。单次摘录最多 8,000 字符，草稿总长上限仍为 20,000 字符，空间不足时拒绝插入且不改写已有草稿。
+- [代码预览](../renderer/src/components/FilePreview.tsx)监听鼠标、键盘和触摸选区，非空选区显示「引用到对话」按钮。内容或文件变化时清空旧选区，避免引用旧行号。[产出面板](../renderer/src/components/Deliverable.tsx)把引用追加到当前会话草稿，不创建附件副本；跨 Agent 交接时引用作为普通消息文本随上下文预算裁剪。
+- [代码引用测试](../renderer/test/code-quote.test.mjs)覆盖路径脱敏、重复行定位、安全围栏与截断、草稿追加和空间不足。
+
+### Magpie 按安装状态展示
+
+- [安装探测](../src/runtime/magpie-install.ts)只检查 PATH 和官方常见安装位置，不启动子进程；macOS 覆盖应用包、Homebrew 与本地 CLI，Windows 覆盖 PATH、`%LOCALAPPDATA%` 和 Program Files，Linux 覆盖 PATH 与常见 CLI 路径。
+- [Magpie 状态监控](../src/runtime/magpie.ts)在探测结果中返回 `installed` 与显式地址配置 `configured`。[前端展示条件](../renderer/src/utils/telemetry.ts)只在已安装、已显式配置、网关在线或已有保存的 Magpie 供应商时显示入口；已保存的供应商仍可编辑或删除，已安装但网关未启动时显示「已安装 · 网关未在线」。
+- [模型设置](../renderer/src/components/settings/ModelsSecurityTab.tsx)与[对话模型选择器](../renderer/src/components/ChatStage.tsx)隐藏未安装时的 Magpie 卡片、预设、占位文案和空态提示。[Magpie 状态测试](../test/magpie-status.test.mjs)与[前端遥测测试](../renderer/test/telemetry-sync.test.mjs)覆盖安装探测、显式配置、隐藏条件和已保存供应商。
+
+### 验证范围
+
+- 后端完整测试 `474` 项中 `470` 项通过、`4` 项 Windows 专属用例在 macOS 跳过；前端 `179` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和 `git diff --check` 通过。
+- macOS arm64 打包目录实窗验证输出 `MAC_ATTACHMENT_DIAGNOSTICS_QUOTES_PASS`，覆盖按需进程诊断与真实系统剪贴板复制、诊断文本脱敏、未安装 Magpie 时隐藏模型设置和模型选择器入口、代码选区引用到可编辑草稿且不创建附件，以及 `1440 × 920` 浅色和 `980 × 720` 深色窄窗无横向溢出。
+- 以上验证使用本地模拟模型和临时目录，不调用真实外部模型，也没有把 macOS 结果当作 Windows 桌面实测。
+
 ## 初次评估与验收标准
 
 CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑。下表保留改版前发现的问题和验收标准，最新进度见上表。
@@ -966,7 +1000,7 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 | 执行中补充指令 | [普通对话](../renderer/src/components/ChatStage.tsx)支持下一轮队列与「引导本轮」。内置引擎在下一个安全工具节点注入，Codex 通过 `turn/steer` 插入，Claude Code 与 ACP 明确降级到下一轮。 | 用更多真实外部 CLI 版本核验 `turn/steer` 的实际协议行为和错误恢复。 |
 | 成本与执行边界 | 已支持任务级用量、耗时预算和超限确认；任务中心可回看近期已结束任务、成功率、耗时中位数和历史趋势。 | 在供应商单价、缓存计价和用量均可核对时再展示金额。 |
 | 编排能力 | [画布](../renderer/src/utils/workflowGraph.ts) 支持角色、引擎、模型、提示词、依赖、条件返工和最多三个只读专项审查。运行抽屉可查看执行依据、路径偏差、专项汇总、恢复记录和同会话近期运行趋势；审测期间明确检测到工作区变化会作废结论并自动复查一次，持续变化则暂停。趋势按冻结执行规则分开历史样本，并可显式对比另一版本的指标与冻结配置。 | 在更多真实模型运行中核验并发编辑门槛、中断恢复和偏差解释，并补充 Windows 桌面实测。 |
-| 启动与重开 | 引擎探测结果与模型列表写入本地缓存，10 分钟内重开直接复用；缓存过期或配置、可执行文件变化时先返回旧结果再后台复检，其他全局配置不等待引擎探测。Magpie 网关状态在进程内缓存 30 秒并合并并发请求，过期时先返回上次结果再后台复检。 | 在 Windows 安装包和全新用户目录上补充冷启动、重开与版本升级后的耗时对照，并核验多引擎登录态变化。 |
+| 启动与重开 | 引擎探测结果与模型列表写入本地缓存，10 分钟内重开直接复用；缓存过期或配置、可执行文件变化时先返回旧结果再后台复检，其他全局配置不等待引擎探测。Magpie 网关状态在进程内缓存 30 秒并合并并发请求，过期时先返回上次结果再后台复检；本机未安装、未配置、未在线且无已保存供应商时不展示 Magpie 入口。 | 在 Windows 安装包和全新用户目录上补充冷启动、重开与版本升级后的耗时对照，并核验多引擎登录态变化。 |
 | 长会话性能 | 已完成按轮分页、离屏页面回收及大型工具和产物实测。 | 已实测多份首屏调度、深层 JSON 跳页与索引线程复用。已支持大型日志与深层 JSON 末尾预览、连续回翻和预览线程按需加载。已改用有容量上限的回翻缓冲区并缩小首页解码块。已支持输入页码、跨窗口读取和按需预热；频繁回看的远页由每份最多 16 页的 LRU 缓存承接。下一步关注全新系统安装和 Windows 桌面实测。 |
 
 ## 本轮界面改动

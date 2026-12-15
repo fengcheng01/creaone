@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { listenLoopback } from '../src/platform/loopback.ts';
 import { MagpieStatusMonitor } from '../src/runtime/magpie.ts';
+import { detectMagpieInstallation } from '../src/runtime/magpie-install.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 
 function magpieModel(id) {
@@ -254,4 +255,68 @@ test('关闭 Magpie 监控器会中止在途探测', async () => {
   const result = await pending;
   assert.equal(aborted, true);
   assert.equal(result.online, false);
+});
+
+test('Magpie 安装探测覆盖 macOS 应用包、PATH、Windows 安装目录与未安装场景', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-magpie-install-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  assert.equal(detectMagpieInstallation({
+    platform: 'darwin', home, env: { PATH: '' }, systemApplicationDirs: [], systemBinaryDirs: [],
+  }), false);
+
+  mkdirSync(join(home, 'Applications', 'magpie.app'), { recursive: true });
+  assert.equal(detectMagpieInstallation({
+    platform: 'darwin', home, env: { PATH: '' },
+    systemApplicationDirs: [join(home, 'Applications')], systemBinaryDirs: [],
+  }), true);
+
+  const pathHome = join(home, 'path-home');
+  const bin = join(home, 'bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'magpie'), '#!/bin/sh\n', { mode: 0o755 });
+  assert.equal(detectMagpieInstallation({
+    platform: 'darwin', home: pathHome, env: { PATH: bin }, systemApplicationDirs: [], systemBinaryDirs: [],
+  }), true);
+
+  const local = join(home, 'local-app-data');
+  const windowsExe = join(local, 'Programs', 'Magpie', 'Magpie.exe');
+  mkdirSync(join(local, 'Programs', 'Magpie'), { recursive: true });
+  writeFileSync(windowsExe, 'stub');
+  assert.equal(detectMagpieInstallation({
+    platform: 'win32', home: pathHome, env: { PATH: '', LOCALAPPDATA: local },
+  }), true);
+});
+
+test('Magpie 状态区分已安装与显式地址配置，未安装且未配置时保持隐藏依据', async () => {
+  const previousUrl = process.env.CREAONE_MAGPIE_URL;
+  delete process.env.CREAONE_MAGPIE_URL;
+  const monitor = new MagpieStatusMonitor(fakeRegistry(), {
+    detectInstalled: () => false,
+    probe: () => Promise.resolve([]),
+  });
+  try {
+    const status = await monitor.status();
+    assert.equal(status.installed, false);
+    assert.equal(status.configured, false);
+    assert.equal(status.online, true);
+  } finally {
+    await monitor.close();
+    if (previousUrl === undefined) delete process.env.CREAONE_MAGPIE_URL;
+    else process.env.CREAONE_MAGPIE_URL = previousUrl;
+  }
+
+  process.env.CREAONE_MAGPIE_URL = 'http://127.0.0.1:4999';
+  const configuredMonitor = new MagpieStatusMonitor(fakeRegistry(), {
+    detectInstalled: () => false,
+    probe: () => Promise.resolve([]),
+  });
+  try {
+    const status = await configuredMonitor.status();
+    assert.equal(status.installed, false);
+    assert.equal(status.configured, true);
+  } finally {
+    await configuredMonitor.close();
+    if (previousUrl === undefined) delete process.env.CREAONE_MAGPIE_URL;
+    else process.env.CREAONE_MAGPIE_URL = previousUrl;
+  }
 });

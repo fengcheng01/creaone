@@ -272,6 +272,10 @@ export interface MagpieModelItem {
 /** Magpie 本地网关探测响应（接口组 14） */
 export interface MagpieStatusData {
   online: boolean;
+  /** 本机发现 Magpie 应用或 CLI；显式地址配置单独由 configured 表示。 */
+  installed: boolean;
+  /** 用户通过 CREAONE_MAGPIE_URL 显式配置了非默认地址。 */
+  configured: boolean;
   baseUrl: string;
   dashboardUrl: string;
   error: string | null;
@@ -282,6 +286,36 @@ export interface MagpieStatusData {
   stale: boolean;
   /** 已有一个后台或手动复检请求正在执行。 */
   refreshing: boolean;
+}
+
+export type ProcessMemoryGroup = 'main' | 'renderer' | 'gpu' | 'utility' | 'other' | 'external';
+
+export interface ProcessMemorySummary {
+  count: number;
+  workingSetBytes: number;
+}
+
+export interface ProcessMemoryEntry {
+  pid: number;
+  group: ProcessMemoryGroup;
+  label: string;
+  workingSetBytes: number;
+}
+
+export interface ExternalProcessSummary extends ProcessMemorySummary {
+  name: string;
+}
+
+export interface ProcessMemoryDiagnostic {
+  sampledAt: string;
+  platform: string;
+  appVersion: string;
+  total: ProcessMemorySummary;
+  electron: ProcessMemorySummary;
+  groups: Record<ProcessMemoryGroup, ProcessMemorySummary>;
+  externalByName: ExternalProcessSummary[];
+  processes: ProcessMemoryEntry[];
+  warning?: string;
 }
 
 export interface HarnessInstallResult {
@@ -1933,6 +1967,8 @@ export interface CreaOneHostBridge {
   notifyStorage?(): Promise<boolean>;
   notificationStatus?(): Promise<NotificationStatus>;
   copyText?(text: string): Promise<boolean>;
+  /** 按需采样主进程、界面、GPU 与外部 Agent 进程占用；不轮询也不终止进程。 */
+  diagnoseProcesses?(): Promise<ProcessMemoryDiagnostic>;
   getPlatformInfo(): Promise<{ platform: 'win32' | 'darwin' | 'linux'; version: string }>;
   openExternal(url: string): Promise<{ opened: boolean }>;
   /** 试注册全局唤起快捷键，空字符串表示关闭；无效或被占用时保留原快捷键并返回 false。 */

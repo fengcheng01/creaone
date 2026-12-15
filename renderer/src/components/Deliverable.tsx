@@ -5,6 +5,8 @@ import type { DeliverableAction, DeliverableInfo } from "../types/contract";
 import { fileSize } from "../utils/fileCatalog";
 import { FileVersionPanel } from "./FileVersionPanel";
 import { useWorkbench } from "../stores/workbench";
+import { composerTextStore, draftKeyForSession } from "../stores/composerDrafts";
+import { appendCodeQuote, type CodeQuoteSelection } from "../utils/codeQuote";
 
 interface Selection { sessionId: string; path: string }
 interface MenuTarget extends Selection { x: number; y: number; trigger: HTMLElement }
@@ -118,7 +120,7 @@ class PreviewBoundary extends React.Component<{ children: React.ReactNode }> {
 
 export function DeliverablePanel({ file, close }: { file: Selection; close(): void }) {
   const actions = useContext(FileActions);
-  const { rightTab } = useWorkbench();
+  const { rightTab, pushToast } = useWorkbench();
   const run = useExternalAction();
   const [info, setInfo] = useState<DeliverableInfo>();
   const [error, setError] = useState("");
@@ -135,6 +137,20 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
   }, [file, retry, sheet]);
   const name = info?.name ?? file.path.split(/[\\/]/u).pop()!;
   const Icon = /\.(exe|msi|dmg|pkg|zip|tar|gz|7z)$/iu.test(name) ? FileArchive : FileText;
+  const quoteToComposer = (selection: CodeQuoteSelection) => {
+    const key = draftKeyForSession(file.sessionId);
+    const result = appendCodeQuote(composerTextStore.getText(key), selection);
+    if (!result.inserted) {
+      pushToast("当前草稿接近 20,000 字上限，未加入代码引用", "error");
+      return;
+    }
+    composerTextStore.setText(key, result.text);
+    pushToast(
+      result.truncated
+        ? `已引用 ${result.reference}（摘录已按长度截断）`
+        : `已引用 ${result.reference}`
+    );
+  };
   return <section className="file-panel" aria-label="产出文件">
     <div className="panel-title">
       {rightTab === "files" ? <button type="button" aria-label="关闭文件预览" onClick={close}><ArrowLeft size={15} />返回会话产物</button>
@@ -165,7 +181,9 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
       <button type="button" onClick={() => { setSheet(undefined); setRetry(n => n + 1); }}><RefreshCw size={13} />重试</button>
     </div>}
     {info && (info.text !== undefined || info.table || info.pdf) &&
-      <PreviewBoundary><React.Suspense fallback={<small>正在准备预览…</small>}><FilePreview info={info} setSheet={setSheet} /></React.Suspense></PreviewBoundary>}
+      <PreviewBoundary><React.Suspense fallback={<small>正在准备预览…</small>}>
+        <FilePreview info={info} setSheet={setSheet} path={file.path} onQuote={quoteToComposer} />
+      </React.Suspense></PreviewBoundary>}
     </>}
   </section>;
 }

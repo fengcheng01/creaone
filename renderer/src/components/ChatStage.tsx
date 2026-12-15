@@ -75,7 +75,9 @@ import {
   contextPercentLabel,
   formatContextWindowTag,
   formatTokensPerSec,
+  isMagpieModelProvider,
   resolveModelOptionMeta,
+  shouldShowMagpie,
   type ModelOptionMeta
 } from "../utils/telemetry";
 import {
@@ -173,9 +175,9 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
   {
     id: "/model",
     title: "切换主模型 / 路由组",
-    desc: "打开右下角可搜索模型选择器，切换模型或 Magpie 路由组",
+    desc: "打开右下角可搜索模型选择器，切换模型或本地路由组",
     badge: "模型",
-    keywords: ["model", "moxing", "模型", "magpie", "路由"]
+    keywords: ["model", "moxing", "模型", "路由"]
   },
   {
     id: "/mcp",
@@ -1792,6 +1794,11 @@ export const ChatStage: React.FC = () => {
     () => modelOptions.find((m) => m.key === selectedModelKey) ?? modelOptions[0] ?? null,
     [modelOptions, selectedModelKey]
   );
+  const hasSavedMagpieProvider = useMemo(
+    () => models.some(isMagpieModelProvider),
+    [models]
+  );
+  const showMagpie = shouldShowMagpie(magpieStatus, hasSavedMagpieProvider);
 
   /** 按搜索词过滤并按供应商分组的模型列表 */
   const groupedModelOptions = useMemo(() => {
@@ -3535,7 +3542,7 @@ export const ChatStage: React.FC = () => {
                         {modelOptions.length === 0 ? (
                           <div className="model-popover-empty">
                             <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                              尚未配置可用模型或 Magpie 本地路由。
+                              {showMagpie ? "尚未配置可用模型或 Magpie 本地路由。" : "尚未配置可用模型。"}
                             </div>
                             <button
                               type="button"
@@ -3624,7 +3631,7 @@ export const ChatStage: React.FC = () => {
                               openSettings("models");
                             }}
                           >
-                            ⚙ 管理模型供应商与 Magpie 路由
+                            {showMagpie ? "⚙ 管理模型供应商与 Magpie 路由" : "⚙ 管理模型供应商"}
                           </button>
                         </div>
                       </>

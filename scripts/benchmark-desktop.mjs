@@ -1,9 +1,17 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline/promises';
-import { basename, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import {
+  externalDescendants,
+  metricGroup,
+  parsePsProcesses,
+  parseWindowsProcesses,
+} from '../src/shared/desktop-processes.ts';
+
+export { externalDescendants, metricGroup };
 
 const execFileAsync = promisify(execFile);
 const SAMPLE_MS = 500;
@@ -30,50 +38,6 @@ export function parseMetricsText(text) {
     }
   }
   return rows;
-}
-
-/** Electron 自己报告的进程类型比 PID 更可靠，主进程、渲染器和 GPU 分别保留。 */
-export function metricGroup(sample, metric) {
-  if (metric.pid === sample.pid || metric.type === 'Browser') return 'main';
-  if (metric.type === 'Tab') return 'renderer';
-  if (metric.type === 'GPU') return 'gpu';
-  if (metric.type === 'Utility') return 'utility';
-  return 'other';
-}
-
-/** 只保留应用进程树中不属于 Electron 的子进程，Codex、Qoder 等外部 CLI 会单独列出。 */
-export function externalDescendants(processes, roots, helperPrefix = 'CreaOne Helper') {
-  const rootSet = new Set(roots.filter(pid => Number.isInteger(pid) && pid > 0));
-  const byParent = new Map();
-  const byPid = new Map();
-  for (const process of processes) {
-    if (!Number.isInteger(process.pid) || process.pid <= 0) continue;
-    byPid.set(process.pid, process);
-    const list = byParent.get(process.ppid) ?? [];
-    list.push(process);
-    byParent.set(process.ppid, list);
-  }
-  const seen = new Set(rootSet);
-  const queue = [...rootSet];
-  const external = [];
-  while (queue.length) {
-    const parent = queue.shift();
-    for (const child of byParent.get(parent) ?? []) {
-      if (seen.has(child.pid)) continue;
-      seen.add(child.pid);
-      queue.push(child.pid);
-      // 渲染进程刚退出时可能短暂落在 Electron 指标之外，仍应按辅助进程排除。
-      if (!rootSet.has(child.pid) && !String(child.name || '').startsWith(helperPrefix)) {
-        external.push({
-          pid: child.pid,
-          ppid: child.ppid,
-          name: child.name || basename(child.command || '未知进程'),
-          rssKb: Math.max(0, Number(child.rssKb) || 0),
-        });
-      }
-    }
-  }
-  return external.sort((a, b) => a.pid - b.pid);
 }
 
 function phaseRows(collectorRows, kind) {
@@ -300,26 +264,12 @@ async function listProcesses() {
       '-NoProfile', '-NonInteractive', '-Command',
       'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize,Name | ConvertTo-Json -Compress'
     ], { maxBuffer: 16 * 1024 * 1024, windowsHide: true });
-    const parsed = stdout.trim() ? JSON.parse(stdout) : [];
-    return (Array.isArray(parsed) ? parsed : [parsed]).map(row => ({
-      pid: Number(row.ProcessId),
-      ppid: Number(row.ParentProcessId),
-      rssKb: Number(row.WorkingSetSize) || 0,
-      name: String(row.Name || ''),
-    }));
+    return parseWindowsProcesses(stdout);
   }
   const { stdout } = await execFileAsync('ps', ['-axo', 'pid=,ppid=,rss=,comm='], {
     maxBuffer: 16 * 1024 * 1024,
   });
-  return stdout.split('\n').flatMap(line => {
-    const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+?)\s*$/u);
-    return match ? [{
-      pid: Number(match[1]),
-      ppid: Number(match[2]),
-      rssKb: Number(match[3]) || 0,
-      name: basename(match[4]),
-    }] : [];
-  });
+  return parsePsProcesses(stdout);
 }
 
 function appendJsonLine(file, value) {

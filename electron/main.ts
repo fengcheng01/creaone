@@ -2,7 +2,9 @@ import { execFile } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { ApiError } from '../src/shared/errors.ts';
-import type { DeliverableResult, VersionDiffCellChange, VersionDiffExportField } from '../src/shared/contract.ts';
+import type { DeliverableResult, ProcessMemoryDiagnostic, VersionDiffCellChange, VersionDiffExportField } from '../src/shared/contract.ts';
+import { buildProcessMemoryDiagnostic, parsePsProcesses, parseWindowsProcesses } from '../src/shared/desktop-processes.ts';
+import type { SystemProcess } from '../src/shared/desktop-processes.ts';
 import { inspectDeliverable } from '../src/runtime/deliverables.ts';
 import { basename, extname, join } from 'node:path';
 import { types } from 'node:util';
@@ -89,6 +91,59 @@ function startMetricsTrace() {
     }
   }, 500);
   metricsTraceTimer.unref();
+}
+
+function runProcessTable(command: string, args: string[]) {
+  return new Promise<{ stdout: string; pid?: number }>((resolve, reject) => {
+    const child = execFile(command, args, {
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 5_000,
+      windowsHide: true,
+    }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve({ stdout: String(stdout), pid: child.pid });
+    });
+  });
+}
+
+async function listSystemProcesses() {
+  if (process.platform === 'win32') {
+    const { stdout, pid } = await runProcessTable('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-Command',
+      'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize,Name | ConvertTo-Json -Compress',
+    ]);
+    return { processes: parseWindowsProcesses(stdout), helperPid: pid };
+  }
+  const { stdout, pid } = await runProcessTable('ps', ['-axo', 'pid=,ppid=,rss=,comm=']);
+  return { processes: parsePsProcesses(stdout), helperPid: pid };
+}
+
+async function diagnoseProcessMemory(): Promise<ProcessMemoryDiagnostic> {
+  const metrics = app.getAppMetrics().map(metric => ({
+    pid: metric.pid,
+    type: metric.type,
+    workingSetKb: metric.memory.workingSetSize,
+  }));
+  let processes: SystemProcess[] = [];
+  let warning: string | undefined;
+  let helperPid: number | undefined;
+  try {
+    const listed = await listSystemProcesses();
+    processes = listed.processes;
+    helperPid = listed.helperPid;
+  } catch {
+    warning = '系统进程表暂时不可读，仅显示 Electron 自身进程；可稍后重试。';
+  }
+  return buildProcessMemoryDiagnostic({
+    appPid: process.pid,
+    appVersion: app.getVersion(),
+    platform: process.platform,
+    metrics,
+    processes,
+    warning,
+    helperPrefix: app.isPackaged ? 'CreaOne Helper' : 'Electron Helper',
+    excludePids: helperPid ? [helperPid] : [],
+  });
 }
 
 function loadWorkbench(target: BrowserWindow) {
@@ -354,6 +409,10 @@ function setupIpc() {
     if (typeof text !== 'string' || text.length > 2_000_000) return false;
     clipboard.writeText(text);
     return true;
+  });
+  ipcMain.handle('creaone:diagnose-processes', event => {
+    trusted(event);
+    return diagnoseProcessMemory();
   });
   ipcMain.handle('creaone:platform', event => {
     trusted(event);

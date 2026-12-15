@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +7,7 @@ import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
 import { listenLoopback } from '../src/platform/loopback.ts';
+import { AttachmentStore } from '../src/runtime/attachments.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { schemas } from '../src/shared/contract.ts';
 import { startFakeModel } from './fixtures/fake-model.mjs';
@@ -20,6 +21,34 @@ test('消息允许纯附件，空白消息和非法附件字段返回参数错�
   assert.equal(schemas.message.safeParse({ content: ' ' }).success, false);
   assert.equal(schemas.message.safeParse({ content: 'hello', attachments: [{ ...image, id: '../file' }] }).success, false);
   assert.equal(schemas.message.safeParse({ content: 'hello', attachments: Array(13).fill(image) }).success, false);
+});
+
+test('批量物化失败只回收本批新建副本，保留已有临时附件', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-materialize-temp-'));
+  const sessionId = 'materialize-' + Date.now();
+  const tempDir = join(tmpdir(), 'creaone-attachments', sessionId);
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+  const store = new AttachmentStore(home);
+  const save = (name, content) => store.save(sessionId, {
+    fileName: name,
+    mime: 'text/plain',
+    size: Buffer.byteLength(content),
+    base64Data: Buffer.from(content).toString('base64'),
+  });
+  const existing = save('existing.txt', '已存在副本');
+  const fresh = save('fresh.txt', '本批新建');
+  mkdirSync(tempDir, { recursive: true });
+  const existingTemp = join(tempDir, existing.id + '.txt');
+  writeFileSync(existingTemp, '已存在副本');
+  assert.throws(() => store.materializeTemps(sessionId, [existing.id, fresh.id, 'f'.repeat(24)]), {
+    code: 40401,
+  });
+  assert.equal(existsSync(existingTemp), true, '之前已存在的临时副本不应被本次失败删除');
+  assert.equal(existsSync(join(tempDir, fresh.id + '.txt')), false, '本批新建副本应被回收');
+  assert.equal(readFileSync(join(home, 'attachments', sessionId, fresh.id), 'utf8'), '本批新建', '草稿原件保持不动');
 });
 
 test('归一化、旧文本格式和图片顺序', async () => {
@@ -191,4 +220,96 @@ test('外部引擎发送图片附件时自动物化临时文件路径并持久�
   const userMsg = events.find(e => e.type === 'user_message' && e.payload.turnId === turnId);
   assert.equal(userMsg.payload.attachments.length, 1);
   assert.equal(userMsg.payload.attachments[0].id, img.id);
+});
+
+test('小窗口拒绝发送时不物化本次附件，重试通过后才创建临时副本', { timeout: 30_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-rejected-attachment-'));
+  const requests = [];
+  const adapter = {
+    id: 'codex',
+    name: 'Mock Codex',
+    capabilities: { canBeMaster: false, canInjectMcp: false, supportsResume: false, supportsApprovals: false, supportsStreaming: true, supportsOfficeAndBrowser: false },
+    async probe(config) {
+      return {
+        id: 'codex', name: 'Mock Codex', capabilities: this.capabilities, available: true, authenticated: true,
+        version: '1.0.0', executablePath: process.execPath, configuredPath: process.execPath,
+        defaultModel: config.defaultModel || 'large', reason: null,
+        models: [
+          { id: 'large', label: 'Large', isDefault: true, contextWindow: 6_000 },
+          { id: 'tiny', label: 'Tiny', contextWindow: 1_500 },
+        ],
+        checkedAt: new Date().toISOString(),
+      };
+    },
+    async run(request, callbacks) {
+      requests.push(request);
+      callbacks.bind('saved-thread');
+      callbacks.delivered?.();
+      if (request.input.content === '先讨论方案') {
+        callbacks.usage({ inputTokens: 5_400, outputTokens: 50, contextTokens: 5_450, contextWindow: 6_000 });
+      }
+      callbacks.emit('text_delta', { delta: '已完成' });
+    },
+  };
+  let runtime;
+  t.after(async () => { await runtime?.close(); rmSync(home, { recursive: true, force: true }); });
+  runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [adapter] });
+  const { baseUrl, token } = runtime.config;
+  const request = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10_000),
+  })).json();
+  assert.equal((await request('/harnesses/codex/config', 'PATCH', {
+    executablePath: process.execPath, defaultModel: 'large',
+  })).code, 0);
+  assert.equal((await request('/harnesses/codex/probe', 'POST', {})).code, 0);
+  const { data: session } = await request('/sessions', 'POST', { workspaceId: 'personal' });
+  const path = '/sessions/' + session.id;
+  const waitTerminal = async turnId => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const { data: events } = await request(path + '/events');
+      const terminal = events.find(event => event.payload.turnId === turnId &&
+        ['turn_completed', 'turn_error'].includes(event.type));
+      if (terminal) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('轮次未结束');
+  };
+  const content = '必须保留的附件内容';
+  const attachment = (await request(path + '/attachments', 'POST', {
+    fileName: 'memo.txt', mime: 'text/plain', size: Buffer.byteLength(content),
+    base64Data: Buffer.from(content).toString('base64'),
+  })).data;
+  const first = await request(path + '/messages', 'POST', {
+    harnessId: 'codex', modelId: 'large', content: '先讨论方案',
+  });
+  assert.equal(first.code, 0, first.message);
+  await waitTerminal(first.data.turnId);
+
+  const stored = join(home, 'attachments', session.id, attachment.id);
+  const temp = join(tmpdir(), 'creaone-attachments', session.id, attachment.id + '.txt');
+  assert.equal(readFileSync(stored, 'utf8'), content);
+  assert.equal(existsSync(temp), false);
+  const eventsBefore = (await request(path + '/events')).data.length;
+
+  const rejected = await request(path + '/messages', 'POST', {
+    harnessId: 'codex', modelId: 'tiny', content: '继续',
+    attachments: [{ kind: 'file', id: attachment.id }],
+  });
+  assert.equal(rejected.code, 40901);
+  assert.match(rejected.message, /上下文不足以交接历史/u);
+  assert.equal(requests.length, 1, '预算拒绝不应启动外部引擎');
+  assert.equal(existsSync(temp), false, '预算拒绝不应在临时目录留下本次附件副本');
+  assert.equal(readFileSync(stored, 'utf8'), content, '草稿原件与会话附件必须保留');
+  assert.equal((await request(path + '/events')).data.length, eventsBefore);
+
+  const retried = await request(path + '/messages', 'POST', {
+    harnessId: 'codex', modelId: 'large', content: '继续',
+    attachments: [{ kind: 'file', id: attachment.id }],
+  });
+  assert.equal(retried.code, 0, retried.message);
+  await waitTerminal(retried.data.turnId);
+  assert.equal(requests.length, 2);
+  assert.equal(existsSync(temp), true, '预检通过并实际发送时才创建临时副本');
+  assert.equal(readFileSync(temp, 'utf8'), content);
 });

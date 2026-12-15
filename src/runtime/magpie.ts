@@ -4,6 +4,7 @@ import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { discoverModelList, publicProvider } from './models.ts';
 import type { Models } from './models.ts';
+import { detectMagpieInstallation } from './magpie-install.ts';
 
 const defaultUrl = 'http://127.0.0.1:3425';
 const defaultRefreshAfterMs = 30_000;
@@ -25,6 +26,8 @@ export interface MagpieStatusMonitorOptions {
   now?: () => number;
   /** 测试或宿主可替换模型读取，状态缓存与并发合并仍由监控器统一处理。 */
   probe?: (baseUrl: string, signal: AbortSignal) => Promise<MagpieModelItem[]>;
+  /** 测试可替换本机安装探测，避免依赖运行测试的机器环境。 */
+  detectInstalled?: () => boolean;
 }
 
 /**
@@ -36,6 +39,7 @@ export class MagpieStatusMonitor {
   private readonly refreshAfterMs: number;
   private readonly now: () => number;
   private readonly probeModels?: MagpieStatusMonitorOptions['probe'];
+  private readonly detectInstalled: () => boolean;
   private readonly shutdown = new AbortController();
   private readonly cache = new Map<string, CachedMagpieStatus>();
   private readonly pending = new Map<string, Promise<MagpieStatusData>>();
@@ -45,6 +49,7 @@ export class MagpieStatusMonitor {
     this.refreshAfterMs = options.refreshAfterMs ?? defaultRefreshAfterMs;
     this.now = options.now ?? Date.now;
     this.probeModels = options.probe;
+    this.detectInstalled = options.detectInstalled ?? detectMagpieInstallation;
   }
 
   private addressKey() {
@@ -67,6 +72,8 @@ export class MagpieStatusMonitor {
   }
 
   private async probe(): Promise<CachedMagpieStatus> {
+    const installed = this.detectInstalled();
+    const configured = Boolean(process.env.CREAONE_MAGPIE_URL?.trim());
     let addresses = urls(defaultUrl);
     try {
       addresses = urls();
@@ -74,10 +81,12 @@ export class MagpieStatusMonitor {
         ? await this.probeModels(addresses.baseUrl, this.shutdown.signal)
         : await discoverModelList(addresses.baseUrl, 'openai-compatible', undefined, this.shutdown.signal, true);
       this.registry.rememberContextWindows(addresses.baseUrl, 'openai-compatible', models);
-      return { ...addresses, online: true, error: null, models, checkedAtMs: this.now() };
+      return { ...addresses, installed, configured, online: true, error: null, models, checkedAtMs: this.now() };
     } catch (error) {
       return {
         ...addresses,
+        installed,
+        configured,
         online: false,
         error: error instanceof ApiError ? error.message : 'Magpie 网关不可用',
         models: [],

@@ -8,7 +8,8 @@ import type {
   DefaultPermissionMode,
   DesktopConfig,
   DiscoveredModelItem,
-  ModelProvider
+  ModelProvider,
+  ProcessMemoryDiagnostic
 } from "../../types/contract";
 import { DatabaseStorage } from "./DatabaseStorage";
 import { MODEL_PROVIDER_PRESETS, type ModelProviderPreset } from "../../data/modelPresets";
@@ -20,7 +21,9 @@ import {
 } from "../../utils/permissions";
 import { DEFAULT_GLOBAL_SHORTCUT, DEFAULT_TRAY_LOW_MEMORY } from "../../types/contract";
 import {
-  formatContextWindowTag
+  formatContextWindowTag,
+  isMagpieModelProvider,
+  shouldShowMagpie
 } from "../../utils/telemetry";
 import {
   formatContextWindowSourceLabel,
@@ -29,6 +32,7 @@ import {
   resolveContextWindow
 } from "../../utils/modelContext";
 import { buildModelKey, useWorkbench } from "../../stores/workbench";
+import { formatProcessMemoryDiagnostic } from "../../../../common/process-diagnostics";
 
 /** 判断 API Base URL 是否为本机回环地址（Magpie / Ollama 等可免真实 Key） */
 function isLoopbackBaseUrl(rawUrl: string): boolean {
@@ -55,6 +59,10 @@ function parseModelIdList(raw: string): string[] {
     }
   }
   return result;
+}
+
+function formatProcessMemory(bytes: number): string {
+  return `${(Math.max(0, bytes) / 1024 / 1024).toFixed(1)} MiB`;
 }
 
 /** 复用的可搜索多选模型 Chip 面板 */
@@ -247,6 +255,49 @@ export const ModelsSecurityTab: React.FC = () => {
     await saveTrayLowMemory(trayDraft);
   };
 
+  // ---------------- 按需进程内存诊断 ----------------
+  const [processDiagnostic, setProcessDiagnostic] = useState<ProcessMemoryDiagnostic | null>(null);
+  const [samplingProcesses, setSamplingProcesses] = useState(false);
+  const sampleProcessMemory = async (notifyFailure = true): Promise<ProcessMemoryDiagnostic | null> => {
+    const diagnose = window.creaoneHost?.diagnoseProcesses;
+    if (!diagnose) {
+      if (notifyFailure) pushToast("进程内存诊断仅在桌面端可用", "error");
+      return null;
+    }
+    setSamplingProcesses(true);
+    try {
+      const result = await diagnose();
+      setProcessDiagnostic(result);
+      return result;
+    } catch (error) {
+      if (notifyFailure) {
+        pushToast(error instanceof Error ? error.message : "读取进程占用失败", "error");
+      }
+      return null;
+    } finally {
+      setSamplingProcesses(false);
+    }
+  };
+  const handleCopyProcessDiagnostic = async () => {
+    const result = processDiagnostic ?? await sampleProcessMemory(false);
+    if (!result) {
+      pushToast("无法获取进程占用，请稍后重试", "error");
+      return;
+    }
+    const text = formatProcessMemoryDiagnostic(result);
+    try {
+      let copied = true;
+      if (window.creaoneHost?.copyText) {
+        copied = await window.creaoneHost.copyText(text);
+      } else {
+        await navigator.clipboard.writeText(text);
+      }
+      pushToast(copied ? "已复制进程内存诊断" : "复制失败", copied ? undefined : "error");
+    } catch {
+      pushToast("复制失败", "error");
+    }
+  };
+
   // ---------------- Magpie 路由管理状态 ----------------
   const [probingMagpie, setProbingMagpie] = useState(false);
   const [magpieManageOpen, setMagpieManageOpen] = useState(false);
@@ -259,7 +310,7 @@ export const ModelsSecurityTab: React.FC = () => {
   // ---------------- 新增/编辑模型供应商表单状态 ----------------
   const [modelFormOpen, setModelFormOpen] = useState(false);
   const [editingModelId, setEditingModelId] = useState<string | undefined>(undefined);
-  const [selectedPresetId, setSelectedPresetId] = useState<string>("magpie-router");
+  const [selectedPresetId, setSelectedPresetId] = useState<string>("deepseek");
   const [presetHint, setPresetHint] = useState<string>("");
   const [providerName, setProviderName] = useState("");
   const [apiType, setApiType] = useState<ApiType>("openai-compatible");
@@ -389,14 +440,13 @@ export const ModelsSecurityTab: React.FC = () => {
   };
 
   const currentMagpieProvider = useMemo(
-    () =>
-      models.find(
-        (m) =>
-          m.id === "magpie-router" ||
-          m.baseUrl.includes("127.0.0.1:3425") ||
-          m.baseUrl.includes("localhost:3425")
-      ) ?? null,
+    () => models.find(isMagpieModelProvider) ?? null,
     [models]
+  );
+  const showMagpie = shouldShowMagpie(magpieStatus, Boolean(currentMagpieProvider));
+  const visibleProviderPresets = useMemo(
+    () => MODEL_PROVIDER_PRESETS.filter((preset) => preset.id !== "magpie-router" || showMagpie),
+    [showMagpie]
   );
 
   const magpieRoutingGroupsCount = useMemo(
@@ -866,6 +916,72 @@ export const ModelsSecurityTab: React.FC = () => {
         )}
       </form>
 
+      <div className="ext-card process-diagnostic-card">
+        <div className="ext-top">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong>进程内存诊断</strong>
+            <span className="source-tag">按需采样</span>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-subtle"
+              disabled={samplingProcesses || !window.creaoneHost?.diagnoseProcesses}
+              onClick={() => void sampleProcessMemory()}
+            >
+              {samplingProcesses ? "采样中…" : "查看当前占用"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-subtle"
+              disabled={samplingProcesses || !window.creaoneHost?.diagnoseProcesses}
+              onClick={() => void handleCopyProcessDiagnostic()}
+            >
+              复制诊断
+            </button>
+          </div>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+          查看主进程、界面、GPU、Utility 与 Codex、Qoder 等外部 Agent 的当前占用。
+          只在点击时读取一次，不会定时轮询，也不会自动结束 Agent 进程。
+        </div>
+        {processDiagnostic && (
+          <>
+            <div className="process-diagnostic-grid">
+              {[
+                ["主进程", processDiagnostic.groups.main.workingSetBytes],
+                ["界面", processDiagnostic.groups.renderer.workingSetBytes],
+                ["GPU", processDiagnostic.groups.gpu.workingSetBytes],
+                ["Utility", processDiagnostic.groups.utility.workingSetBytes],
+                ["Electron 合计", processDiagnostic.electron.workingSetBytes],
+                ["外部 Agent", processDiagnostic.groups.external.workingSetBytes],
+                ["全部合计", processDiagnostic.total.workingSetBytes]
+              ].map(([label, bytes]) => (
+                <div className="process-diagnostic-metric" key={String(label)}>
+                  <span>{label}</span>
+                  <strong>{formatProcessMemory(Number(bytes))}</strong>
+                </div>
+              ))}
+            </div>
+            {processDiagnostic.externalByName.length > 0 && (
+              <div className="process-diagnostic-external">
+                {processDiagnostic.externalByName.map((item) => (
+                  <span key={item.name}>
+                    <code>{item.name}</code> {formatProcessMemory(item.workingSetBytes)} · {item.count} 个
+                  </span>
+                ))}
+              </div>
+            )}
+            {processDiagnostic.warning && (
+              <div className="magpie-offline-note">{processDiagnostic.warning}</div>
+            )}
+            <div className="process-diagnostic-time">
+              采样时间：{new Date(processDiagnostic.sampledAt).toLocaleString("zh-CN", { hour12: false })}
+            </div>
+          </>
+        )}
+      </div>
+
       <DatabaseStorage />
 
       {/* 本机输入框草稿隐私与一键清理 */}
@@ -924,7 +1040,7 @@ export const ModelsSecurityTab: React.FC = () => {
               <div className="form-field">
                 <span className="form-label">选择厂商预设（自动填充默认 API 地址与常用模型）</span>
                 <div className="preset-grid">
-                  {MODEL_PROVIDER_PRESETS.map((preset) => (
+                  {visibleProviderPresets.map((preset) => (
                     <button
                       key={preset.id}
                       type="button"
@@ -947,7 +1063,9 @@ export const ModelsSecurityTab: React.FC = () => {
                   className="form-input"
                   value={providerName}
                   onChange={(e) => setProviderName(e.target.value)}
-                  placeholder="例如：Magpie 本地路由 / 小米 MiMo / 智谱 AI"
+                  placeholder={showMagpie
+                    ? "例如：Magpie 本地路由 / 小米 MiMo / 智谱 AI"
+                    : "例如：小米 MiMo / 智谱 AI"}
                   required
                 />
               </label>
@@ -1057,7 +1175,9 @@ export const ModelsSecurityTab: React.FC = () => {
 
       {models.length === 0 ? (
         <div className="phase-placeholder">
-          添加模型供应商，或从下方的 Magpie 本地路由同步模型。
+          {showMagpie
+            ? "添加模型供应商，或从下方的 Magpie 本地路由同步模型。"
+            : "添加模型供应商后即可开始对话。"}
         </div>
       ) : (
         models.map((m) => {
@@ -1277,8 +1397,8 @@ export const ModelsSecurityTab: React.FC = () => {
         })
       )}
 
-      {/* Magpie 本地模型路由管理专属卡片 */}
-      <div className="ext-card magpie-card">
+      {/* 未安装、未显式配置且没有已保存供应商时，不展示任何 Magpie 入口。 */}
+      {showMagpie && <div className="ext-card magpie-card">
         <div className="ext-top">
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <strong>Magpie 本地路由</strong>
@@ -1292,10 +1412,16 @@ export const ModelsSecurityTab: React.FC = () => {
                 : magpieStatus?.refreshing
                   ? magpieStatus.online
                     ? "◐ 上次在线 · 正在复检"
-                    : "◐ 上次未在线 · 正在复检"
+                    : magpieStatus.installed
+                      ? "◐ 已安装 · 正在复检网关"
+                      : "◐ 上次未在线 · 正在复检"
                   : magpieStatus?.online
                     ? `● 在线 · ${magpieRoutingGroupsCount} 路由组 / ${magpieStatus.models.length} 模型`
-                    : "○ 未在线"}
+                    : magpieStatus?.installed
+                      ? "● 已安装 · 网关未在线"
+                      : magpieStatus?.configured
+                        ? "○ 已配置 · 网关未在线"
+                        : "○ 未在线"}
             </span>
             {currentMagpieProvider && (
               <span className="source-tag builtin">
@@ -1354,7 +1480,11 @@ export const ModelsSecurityTab: React.FC = () => {
 
         {!magpieRefreshing && magpieStatus && !magpieStatus.online && (
           <div className="magpie-offline-note">
-            未检测到本机 Magpie 网关运行：{magpieStatus.error || "连接被拒绝"}。请在本地启动 Magpie 后点击「↻ 探测」，或打开控制台地址配置上游渠道。
+            {magpieStatus.installed
+              ? `已检测到本机 Magpie，但网关当前未运行：${magpieStatus.error || "连接被拒绝"}。请启动 Magpie 后点击「↻ 探测」。`
+              : magpieStatus.configured
+                ? `已配置 Magpie 地址，但网关当前不可用：${magpieStatus.error || "连接被拒绝"}。请确认服务已启动后重试。`
+                : `未检测到 Magpie 网关运行：${magpieStatus.error || "连接被拒绝"}。请启动 Magpie 后点击「↻ 探测」。`}
           </div>
         )}
 
@@ -1469,7 +1599,7 @@ export const ModelsSecurityTab: React.FC = () => {
             </div>
           </div>
         )}
-      </div>
+      </div>}
 
     </>
   );

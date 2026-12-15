@@ -201,18 +201,57 @@ export class AttachmentStore {
     return { name: meta.name, content: decodeText(this.readBytes(sessionId, id, meta)) };
   }
 
-  materializeTemp(sessionId: string, id: string): string {
+  /** 只计算发送时使用的临时路径，不创建目录或文件；供上下文预检前读取。 */
+  previewTemp(sessionId: string, id: string): { path: string; meta: AttachmentMeta } {
     const meta = this.readMeta(sessionId, id);
+    const extension = imageExtensions.get(meta.mime) ?? extnameForMime(meta.mime);
+    if (!sessionIdPattern.test(sessionId)) throw new ApiError(40001, '会话标识无效');
+    return { path: join(tempRoot, sessionId, id + extension), meta };
+  }
+
+  private materializeTempEntry(sessionId: string, id: string): { path: string; created: boolean } {
+    const preview = this.previewTemp(sessionId, id);
+    const { meta } = preview;
     const extension = imageExtensions.get(meta.mime) ?? extnameForMime(meta.mime);
     const file = join(this.directory(sessionId, true, tempRoot)!, id + extension);
     const bytes = this.readBytes(sessionId, id, meta);
+    let created = false;
     try {
       writeFileSync(file, bytes, { flag: 'wx', mode: 0o600 });
+      created = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       if (!readRegularFile(file, meta.size).equals(bytes)) throw new ApiError(40301, '附件临时文件不合法');
     }
-    return file;
+    return { path: file, created };
+  }
+
+  materializeTemp(sessionId: string, id: string): string {
+    return this.materializeTempEntry(sessionId, id).path;
+  }
+
+  /**
+   * 批量物化发送附件。只有本批新建的文件会在中途失败时回收，
+   * 之前已存在的共享临时副本不会因为本次失败被删除。
+   */
+  materializeTemps(sessionId: string, ids: string[]): { paths: string[]; cleanup(): void } {
+    const created: string[] = [];
+    try {
+      const paths = ids.map(id => {
+        const result = this.materializeTempEntry(sessionId, id);
+        if (result.created) created.push(result.path);
+        return result.path;
+      });
+      return {
+        paths,
+        cleanup() {
+          for (const path of created) rmSync(path, { force: true });
+        },
+      };
+    } catch (error) {
+      for (const path of created) rmSync(path, { force: true });
+      throw error;
+    }
   }
 
   listSession(sessionId: string): AttachmentMeta[] {

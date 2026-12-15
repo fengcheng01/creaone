@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import type { RootContent } from "hast";
 import type { DeliverableInfo } from "../types/contract";
 import { fileCategory } from "../utils/fileCatalog";
+import { lineRangeForOffsets, type CodeQuoteSelection } from "../utils/codeQuote";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import HighlightWorker from "./highlight.worker?worker";
 
@@ -16,9 +17,33 @@ function tokens(nodes: RootContent[]): React.ReactNode {
   });
 }
 
-function CodePreview({ text, language }: { text: string; language: string }) {
+function selectionOffsets(root: HTMLElement, range: Range): { start: number; end: number } | undefined {
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return undefined;
+  const prefix = document.createRange();
+  prefix.selectNodeContents(root);
+  prefix.setEnd(range.startContainer, range.startOffset);
+  const start = prefix.toString().length;
+  prefix.setEnd(range.endContainer, range.endOffset);
+  return { start, end: prefix.toString().length };
+}
+
+function CodePreview({
+  text,
+  language,
+  path,
+  onQuote,
+}: {
+  text: string;
+  language: string;
+  path: string;
+  onQuote(selection: CodeQuoteSelection): void;
+}) {
   const [content, setContent] = useState<React.ReactNode>();
+  const [selected, setSelected] = useState<{ text: string; startLine: number; endLine: number } | null>(null);
+  const preRef = useRef<HTMLPreElement>(null);
   useEffect(() => {
+    setContent(undefined);
+    setSelected(null);
     const worker = new HighlightWorker();
     const stop = () => worker.terminate();
     const timer = setTimeout(stop, 2000);
@@ -29,10 +54,61 @@ function CodePreview({ text, language }: { text: string; language: string }) {
     worker.postMessage({ text, language });
     return () => { clearTimeout(timer); stop(); };
   }, [language, text]);
-  return <pre>{content ?? text}</pre>;
+  useEffect(() => {
+    setSelected(null);
+  }, [path]);
+  const captureSelection = useCallback(() => {
+    const root = preRef.current;
+    const selection = window.getSelection();
+    if (!root || !selection || selection.rangeCount === 0 || selection.isCollapsed) {
+      setSelected(null);
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    const offsets = selectionOffsets(root, range);
+    const selectedText = range.toString();
+    if (!offsets || !selectedText.trim()) {
+      setSelected(null);
+      return;
+    }
+    const lines = lineRangeForOffsets(text, offsets.start, offsets.end);
+    setSelected({ text: selectedText, ...lines });
+  }, [text]);
+  return <>
+    {selected && <div className="code-quote-bar" role="status">
+      <span>
+        已选 {selected.startLine === selected.endLine
+          ? `第 ${selected.startLine} 行`
+          : `第 ${selected.startLine}–${selected.endLine} 行`}
+      </span>
+      <button
+        type="button"
+        onClick={() => {
+          onQuote({ path, text: selected.text, startLine: selected.startLine, endLine: selected.endLine, language });
+          setSelected(null);
+          window.getSelection()?.removeAllRanges();
+        }}
+      >
+        引用到对话
+      </button>
+    </div>}
+    <pre ref={preRef} onMouseUp={captureSelection} onKeyUp={captureSelection} onTouchEnd={captureSelection}>
+      {content ?? text}
+    </pre>
+  </>;
 }
 
-export default function FilePreview({ info, setSheet }: { info: DeliverableInfo; setSheet(sheet: string): void }) {
+export default function FilePreview({
+  info,
+  setSheet,
+  path,
+  onQuote,
+}: {
+  info: DeliverableInfo;
+  setSheet(sheet: string): void;
+  path: string;
+  onQuote(selection: CodeQuoteSelection): void;
+}) {
   const [raw, setRaw] = useState(false);
   const { text = "", name, table, truncated, pdf } = info;
   if (pdf) return <PdfPreview bytes={pdf} />;
@@ -61,7 +137,8 @@ export default function FilePreview({ info, setSheet }: { info: DeliverableInfo;
     {md && <div className="file-toolbar"><span>Markdown</span>
       <button type="button" onClick={() => setRaw(!raw)}>{raw ? "查看预览" : "查看源码"}</button></div>}
     {md && !raw ? <div className="msg-prose file-markdown"><MarkdownRenderer localPreview content={text} /></div>
-      : fileCategory(name) === "代码" ? <CodePreview text={text} language={aliases[language] ?? language} />
+      : fileCategory(name) === "代码"
+        ? <CodePreview text={text} language={aliases[language] ?? language} path={path} onQuote={onQuote} />
       : <pre>{text}</pre>}
   </>;
 }
