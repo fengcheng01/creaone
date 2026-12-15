@@ -1625,8 +1625,20 @@ export interface StorageDeletion {
   removedFiles: number;
 }
 
+export interface StorageDeletionItemResult {
+  area: 'attachments' | 'exports';
+  path: string;
+  status: 'removed' | 'failed';
+  removedFiles: number;
+  removedBytes: number;
+  error: string | null;
+}
+
 export interface StorageBatchDeletion extends StorageDeletion {
   removedEntries: number;
+  failedEntries: number;
+  status: 'completed' | 'partial' | 'failed';
+  items: StorageDeletionItemResult[];
 }
 
 export interface StorageRetentionRule {
@@ -1644,7 +1656,7 @@ export interface StorageRetentionPolicyInput {
 }
 
 export type StorageRetentionTrigger = 'manual' | 'schedule' | 'retry';
-export type StorageRetentionStatus = 'cleaned' | 'empty' | 'blocked' | 'failed';
+export type StorageRetentionStatus = 'cleaned' | 'partial' | 'empty' | 'blocked' | 'failed';
 
 export interface StorageRetentionRun {
   id: string;
@@ -1652,8 +1664,10 @@ export interface StorageRetentionRun {
   trigger: StorageRetentionTrigger;
   status: StorageRetentionStatus;
   removedEntries: number;
+  failedEntries: number;
   removedFiles: number;
   removedBytes: number;
+  items: StorageDeletionItemResult[];
   message: string;
   scheduledFor: string | null;
   catchUp: boolean;

@@ -250,7 +250,8 @@ const schema = /* sql */ `
   CREATE INDEX IF NOT EXISTS storage_usage_history_time ON storage_usage_history(recorded_at DESC);
   CREATE TABLE IF NOT EXISTS storage_retention_history (
     id TEXT PRIMARY KEY, started_at TEXT NOT NULL, trigger TEXT NOT NULL, status TEXT NOT NULL,
-    removed_entries INTEGER NOT NULL, removed_files INTEGER NOT NULL, removed_bytes INTEGER NOT NULL,
+    removed_entries INTEGER NOT NULL, failed_entries INTEGER NOT NULL DEFAULT 0,
+    removed_files INTEGER NOT NULL, removed_bytes INTEGER NOT NULL, items_json TEXT NOT NULL DEFAULT '[]',
     message TEXT NOT NULL, scheduled_for TEXT, catch_up INTEGER NOT NULL DEFAULT 0,
     missed_count INTEGER NOT NULL DEFAULT 0, retry_attempt INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT
   );
@@ -417,7 +418,8 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'storage_retention_history', {
       scheduled_for: 'TEXT', catch_up: 'INTEGER NOT NULL DEFAULT 0',
       missed_count: 'INTEGER NOT NULL DEFAULT 0', retry_attempt: 'INTEGER NOT NULL DEFAULT 0',
-      next_retry_at: 'TEXT',
+      next_retry_at: 'TEXT', failed_entries: 'INTEGER NOT NULL DEFAULT 0',
+      items_json: "TEXT NOT NULL DEFAULT '[]'",
     });
     db.prepare(`INSERT OR IGNORE INTO version_schedule(id,enabled,mode,interval_hours,daily_time,time_zone,quota_only,notify)
       VALUES(1,0,'interval',24,'03:00','',0,1)`).run();

@@ -3,7 +3,8 @@ import { lstatSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node
 import { basename, join, sep } from 'node:path';
 import { fileInfo, workspacePath } from '../platform/paths.ts';
 import type {
-  DatabaseStats, Input, StorageBatchDeletion, StorageDeletion, StorageFileEntry, StorageOverview,
+  DatabaseStats, Input, StorageBatchDeletion, StorageDeletion, StorageDeletionItemResult,
+  StorageFileEntry, StorageOverview,
   StorageRetentionArea, StorageRetentionAreaState, StorageRetentionFile, StorageRetentionPolicy,
   StorageRetentionPolicyInput, StorageRetentionReason, StorageRetentionRule, StorageRetentionRun,
   StorageRetentionRunResult, StorageRetentionState, StorageTimelineEntry, StorageUsagePoint,
@@ -287,6 +288,7 @@ const staleStorage = () => new ApiError(40901, '存储文件已变化，请刷�
 
 type StorageDeleteItem = Input<'storageDelete'>;
 type PlannedDeletion = { path: string; identity: string; bytes: number };
+type PlannedDeletionEntry = { area: StorageDeleteItem['area']; path: string; files: PlannedDeletion[] };
 
 function storageIdentity(stat: NonNullable<ReturnType<typeof fileInfo>>) {
   return [stat.dev, stat.ino, stat.size, stat.ctimeMs, stat.mtimeMs].join(':');
@@ -299,7 +301,7 @@ function assertStorageIdentity(target: PlannedDeletion) {
 }
 
 function planStorageDeletions(home: string, items: StorageDeleteItem[], maxItems = 100): {
-  entries: number;
+  entries: PlannedDeletionEntry[];
   files: Map<string, PlannedDeletion>;
 } {
   if (!items.length || items.length > maxItems) {
@@ -307,6 +309,7 @@ function planStorageDeletions(home: string, items: StorageDeleteItem[], maxItems
   }
   const selected = new Set<string>();
   const files = new Map<string, PlannedDeletion>();
+  const entries: PlannedDeletionEntry[] = [];
   for (const item of items) {
     const root = join(home, item.area);
     const target = workspacePath(root, item.path, false);
@@ -314,22 +317,38 @@ function planStorageDeletions(home: string, items: StorageDeleteItem[], maxItems
     if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 ||
         stat.size !== item.expectedBytes ||
         new Date(stat.mtimeMs).toISOString() !== item.expectedModifiedAt) throw staleStorage();
+    // 同一个目标可能已被前一条附件的元数据计划占用，不能再作为独立条目重复计数。
+    if (selected.has(target) || files.has(target)) continue;
     selected.add(target);
-    files.set(target, { path: target, identity: storageIdentity(stat), bytes: stat.size });
+    const primary = { path: target, identity: storageIdentity(stat), bytes: stat.size };
+    const entry: PlannedDeletionEntry = { area: item.area, path: item.path, files: [primary] };
+    files.set(target, primary);
     if (item.area === 'attachments' && attachmentIdPattern.test(basename(target))) {
       const candidate = target + '.json';
       const meta = fileInfo(candidate);
-      if (!meta) continue;
-      if (!meta.isFile() || meta.isSymbolicLink() || meta.nlink !== 1) throw staleStorage();
-      const sidecar: PlannedDeletion = {
-        path: candidate, identity: storageIdentity(meta), bytes: meta.size,
-      };
-      const existing = files.get(candidate);
-      if (existing && existing.identity !== sidecar.identity) throw staleStorage();
-      files.set(candidate, sidecar);
+      if (meta) {
+        if (!meta.isFile() || meta.isSymbolicLink() || meta.nlink !== 1) throw staleStorage();
+        const sidecar: PlannedDeletion = {
+          path: candidate, identity: storageIdentity(meta), bytes: meta.size,
+        };
+        const existing = files.get(candidate);
+        if (existing && existing.identity !== sidecar.identity) throw staleStorage();
+        files.set(candidate, sidecar);
+        if (!existing) entry.files.push(sidecar);
+      }
     }
+    entries.push(entry);
   }
-  return { entries: selected.size, files };
+  return { entries, files };
+}
+
+function storageDeletionFailure(error: unknown) {
+  if (error instanceof ApiError) return error.message;
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'EACCES' || code === 'EPERM') return '权限不足，无法删除';
+  if (code === 'EBUSY') return '文件正在被占用，无法删除';
+  if (code === 'ENOENT') return '文件已不存在，可能已被其他操作删除';
+  return '删除文件失败';
 }
 
 function deleteStorageItems(store: Store, home: string, items: StorageDeleteItem[],
@@ -338,26 +357,58 @@ function deleteStorageItems(store: Store, home: string, items: StorageDeleteItem
   const plan = planStorageDeletions(home, items, maxItems);
   for (const target of plan.files.values()) assertStorageIdentity(target);
   check?.();
-  let removedFiles = 0;
-  let removedBytes = 0;
-  for (const target of plan.files.values()) {
-    assertStorageIdentity(target);
-    unlinkSync(target.path);
-    removedFiles++;
-    removedBytes += target.bytes;
+  const results: StorageDeletionItemResult[] = [];
+  for (const entry of plan.entries) {
+    let removedFiles = 0;
+    let removedBytes = 0;
+    let error: string | null = null;
+    for (const target of entry.files) {
+      try {
+        assertStorageIdentity(target);
+        unlinkSync(target.path);
+        removedFiles++;
+        removedBytes += target.bytes;
+      } catch (failure) {
+        error = storageDeletionFailure(failure);
+        break;
+      }
+    }
+    results.push({
+      area: entry.area,
+      path: entry.path,
+      status: error ? 'failed' : 'removed',
+      removedFiles,
+      removedBytes,
+      error,
+    });
   }
+  const removedEntries = results.filter(item => item.status === 'removed').length;
+  const failedEntries = results.length - removedEntries;
+  const removedFiles = results.reduce((sum, item) => sum + item.removedFiles, 0);
+  const removedBytes = results.reduce((sum, item) => sum + item.removedBytes, 0);
+  // 删除开始后无法回滚；即使请求随后被取消，也必须先完成逐项结算和用量汇总。
+  const overview = storageOverview(store, home);
   return {
-    overview: storageOverview(store, home, check),
+    overview,
     removedBytes,
     removedFiles,
-    removedEntries: plan.entries,
+    removedEntries,
+    failedEntries,
+    status: !failedEntries ? 'completed' : removedFiles > 0 ? 'partial' : 'failed',
+    items: results,
   };
 }
 
 export function deleteStorageEntry(store: Store, home: string, input: Input<'storageDelete'>,
   check?: () => void): StorageDeletion {
-  const { removedEntries: _removedEntries, ...deletion } = deleteStorageItems(store, home, [input], check);
-  return deletion;
+  const deletion = deleteStorageItems(store, home, [input], check);
+  const failed = deletion.items.find(item => item.status === 'failed');
+  if (failed) throw new ApiError(50001, failed.error ?? '删除文件失败');
+  const {
+    removedEntries: _removedEntries, failedEntries: _failedEntries, status: _status, items: _items,
+    ...result
+  } = deletion;
+  return result;
 }
 
 export function deleteStorageEntries(store: Store, home: string, input: Input<'storageDeleteBatch'>,
@@ -418,13 +469,41 @@ function readRetentionRule(value: unknown, fallback: StorageRetentionRule): Stor
   };
 }
 
+function readRetentionItems(value: unknown): StorageDeletionItemResult[] {
+  let source = value;
+  if (typeof source === 'string') {
+    try {
+      source = JSON.parse(source);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(source)) return [];
+  return source.slice(0, retentionDeleteLimit).flatMap(value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+    const input = value as Record<string, unknown>;
+    if ((input.area !== 'attachments' && input.area !== 'exports') ||
+        typeof input.path !== 'string' || !input.path ||
+        (input.status !== 'removed' && input.status !== 'failed')) return [];
+    return [{
+      area: input.area,
+      path: input.path.slice(0, 4096),
+      status: input.status,
+      removedFiles: Math.max(0, Math.trunc(Number(input.removedFiles) || 0)),
+      removedBytes: Math.max(0, Math.trunc(Number(input.removedBytes) || 0)),
+      error: typeof input.error === 'string' && input.error ? input.error.slice(0, 240) : null,
+    }];
+  });
+}
+
 function readRetentionRun(value: unknown): StorageRetentionRun | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const input = value as Record<string, unknown>;
   if (typeof input.at !== 'string' || !Number.isFinite(Date.parse(input.at)) ||
       !['manual', 'schedule', 'retry'].includes(String(input.trigger ?? '')) ||
-      !['cleaned', 'empty', 'blocked', 'failed'].includes(String(input.status ?? '')) ||
+      !['cleaned', 'partial', 'empty', 'blocked', 'failed'].includes(String(input.status ?? '')) ||
       typeof input.message !== 'string') return null;
+  const items = readRetentionItems(input.items ?? input.itemsJson);
   const at = input.at;
   const scheduledFor = typeof input.scheduledFor === 'string' && Number.isFinite(Date.parse(input.scheduledFor))
     ? new Date(Date.parse(input.scheduledFor)).toISOString() : null;
@@ -437,8 +516,11 @@ function readRetentionRun(value: unknown): StorageRetentionRun | null {
     trigger: input.trigger as StorageRetentionRun['trigger'],
     status: input.status as StorageRetentionRun['status'],
     removedEntries: Math.max(0, Number(input.removedEntries) || 0),
+    failedEntries: Math.max(0, Number(input.failedEntries) ||
+      items.filter(item => item.status === 'failed').length),
     removedFiles: Math.max(0, Number(input.removedFiles) || 0),
     removedBytes: Math.max(0, Number(input.removedBytes) || 0),
+    items,
     message: input.message,
     scheduledFor,
     catchUp: input.catchUp === true,
@@ -486,7 +568,8 @@ function readStoredRetentionPolicy(store: Store): StoredStorageRetentionPolicy {
 
 function readStorageRetentionHistory(store: Store): StorageRetentionRun[] {
   return store.all<Record<string, unknown>>(`SELECT id,started_at AS at,trigger,status,
-    removed_entries AS removedEntries,removed_files AS removedFiles,removed_bytes AS removedBytes,message,
+    removed_entries AS removedEntries,failed_entries AS failedEntries,
+    removed_files AS removedFiles,removed_bytes AS removedBytes,items_json AS itemsJson,message,
     scheduled_for AS scheduledFor,catch_up AS catchUp,missed_count AS missedCount,
     retry_attempt AS retryAttempt,next_retry_at AS nextRetryAt
     FROM storage_retention_history ORDER BY started_at DESC,rowid DESC LIMIT ?`, retentionHistoryLimit)
@@ -795,7 +878,8 @@ function analyzeStorageRetention(store: Store, home: string, policy: StorageRete
 
 export function recordStorageRetentionRun(store: Store, trigger: StorageRetentionRun['trigger'],
   status: StorageRetentionRun['status'], details: {
-    removedEntries?: number; removedFiles?: number; removedBytes?: number; message: string;
+    removedEntries?: number; failedEntries?: number; removedFiles?: number; removedBytes?: number;
+    items?: StorageDeletionItemResult[]; message: string;
   }, now = Date.now()): StorageRetentionRun {
   const current = readStoredRetentionPolicy(store);
   const active = current.autoEnabled && retentionPolicyActive(current);
@@ -808,7 +892,8 @@ export function recordStorageRetentionRun(store: Store, trigger: StorageRetentio
   const retryAttempt = trigger === 'retry'
     ? current.retryCount
     : trigger === 'schedule' && current.retryScheduledFor ? current.retryCount : 0;
-  const retryableFailure = status === 'failed' && (trigger === 'schedule' || trigger === 'retry');
+  const retryableFailure = (status === 'failed' || status === 'partial') &&
+    (trigger === 'schedule' || trigger === 'retry');
   let retryCount = 0;
   let retryScheduledFor: string | null = null;
   let nextRetryAt: string | null = null;
@@ -820,14 +905,17 @@ export function recordStorageRetentionRun(store: Store, trigger: StorageRetentio
     nextRetryAt = new Date(now + storageRetentionRetryDelay(nextAttempt)).toISOString();
     if (!normalNextRunAt || Date.parse(nextRetryAt) < Date.parse(normalNextRunAt)) nextRunAt = nextRetryAt;
   }
+  const items = readRetentionItems(details.items ?? []);
   const run: StorageRetentionRun = {
     id: randomUUID(),
     at: new Date(now).toISOString(),
     trigger,
     status,
     removedEntries: Math.max(0, details.removedEntries ?? 0),
+    failedEntries: Math.max(0, details.failedEntries ?? items.filter(item => item.status === 'failed').length),
     removedFiles: Math.max(0, details.removedFiles ?? 0),
     removedBytes: Math.max(0, details.removedBytes ?? 0),
+    items,
     message: details.message,
     scheduledFor: scheduledFor && Number.isFinite(Date.parse(scheduledFor))
       ? new Date(Date.parse(scheduledFor)).toISOString() : null,
@@ -847,11 +935,11 @@ export function recordStorageRetentionRun(store: Store, trigger: StorageRetentio
     lastResult: run,
   });
   store.run(`INSERT INTO storage_retention_history(id,started_at,trigger,status,
-    removed_entries,removed_files,removed_bytes,message,scheduled_for,catch_up,missed_count,
-    retry_attempt,next_retry_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-  run.id, run.at, run.trigger, run.status, run.removedEntries, run.removedFiles,
-  run.removedBytes, run.message, run.scheduledFor, run.catchUp ? 1 : 0, run.missedCount,
-  run.retryAttempt, run.nextRetryAt);
+    removed_entries,failed_entries,removed_files,removed_bytes,items_json,message,scheduled_for,catch_up,missed_count,
+    retry_attempt,next_retry_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  run.id, run.at, run.trigger, run.status, run.removedEntries, run.failedEntries,
+  run.removedFiles, run.removedBytes, JSON.stringify(run.items), run.message,
+  run.scheduledFor, run.catchUp ? 1 : 0, run.missedCount, run.retryAttempt, run.nextRetryAt);
   store.run(`DELETE FROM storage_retention_history WHERE id NOT IN (
     SELECT id FROM storage_retention_history ORDER BY started_at DESC,rowid DESC LIMIT ?)`, retentionHistoryLimit);
   return run;
@@ -919,31 +1007,63 @@ export function runStorageRetentionPolicy(store: Store, home: string, input: Inp
       message: '没有符合文件保留策略的可清理项',
     }, now));
   }
+  const plannedItems: StorageDeleteItem[] = analysis.selections.map(entry => ({
+    area: entry.file.area,
+    path: entry.file.path,
+    expectedBytes: entry.file.bytes,
+    expectedModifiedAt: entry.file.modifiedAt,
+  }));
+  let removed: StorageBatchDeletion;
   try {
-    const removed = deleteStorageItems(store, home, analysis.selections.map(entry => ({
-      area: entry.file.area,
-      path: entry.file.path,
-      expectedBytes: entry.file.bytes,
-      expectedModifiedAt: entry.file.modifiedAt,
-    })), check, retentionDeleteLimit);
-    const run = recordStorageRetentionRun(store, trigger, 'cleaned', {
-      removedEntries: removed.removedEntries,
-      removedFiles: removed.removedFiles,
-      removedBytes: removed.removedBytes,
-      message: '已清理 ' + removed.removedEntries + ' 项未被历史引用的文件',
-    }, now);
-    const next = analyzeStorageRetention(store, home, storageRetentionPolicy(store), check, now).state;
-    return {
-      state: { ...next, timeline: readStorageTimeline(store) },
-      overview: removed.overview,
-      run,
-    };
+    removed = deleteStorageItems(store, home, plannedItems, check, retentionDeleteLimit);
   } catch (error) {
+    const message = error instanceof ApiError ? error.message : '文件保留策略执行失败';
     recordStorageRetentionRun(store, trigger, 'failed', {
-      message: error instanceof ApiError ? error.message : '文件保留策略执行失败',
+      failedEntries: plannedItems.length,
+      items: plannedItems.map(item => ({
+        area: item.area,
+        path: item.path,
+        status: 'failed',
+        removedFiles: 0,
+        removedBytes: 0,
+        error: message,
+      })),
+      message: '清理失败：' + message,
     }, now);
     throw error;
   }
+  const failedItems = removed.items.filter(item => item.status === 'failed');
+  if (removed.status === 'failed') {
+    const message = '清理失败：' + removed.failedEntries + ' 项均未删除' +
+      (failedItems[0]?.error ? '；' + failedItems[0].error : '');
+    recordStorageRetentionRun(store, trigger, 'failed', {
+      removedEntries: removed.removedEntries,
+      failedEntries: removed.failedEntries,
+      removedFiles: removed.removedFiles,
+      removedBytes: removed.removedBytes,
+      items: removed.items,
+      message,
+    }, now);
+    throw new ApiError(50001, message);
+  }
+  const partial = removed.status === 'partial';
+  const run = recordStorageRetentionRun(store, trigger, partial ? 'partial' : 'cleaned', {
+    removedEntries: removed.removedEntries,
+    failedEntries: removed.failedEntries,
+    removedFiles: removed.removedFiles,
+    removedBytes: removed.removedBytes,
+    items: removed.items,
+    message: partial
+      ? '部分完成：已清理 ' + removed.removedEntries + ' 项，' + removed.failedEntries +
+        ' 项失败并保留在磁盘中' + (failedItems[0]?.error ? '；' + failedItems[0].error : '')
+      : '已清理 ' + removed.removedEntries + ' 项未被历史引用的文件',
+  }, now);
+  const next = analyzeStorageRetention(store, home, storageRetentionPolicy(store), check, now).state;
+  return {
+    state: { ...next, timeline: readStorageTimeline(store) },
+    overview: removed.overview,
+    run,
+  };
 }
 
 export function manageStorageRetention(store: Store, home: string, input: Input<'storageRetention'>,
@@ -959,17 +1079,19 @@ export function storageRetentionReminder(
 ): VersionStorageReminder {
   const policy = readStoredRetentionPolicy(store);
   const last = policy.lastResult;
-  if (!last || last.trigger === 'manual' || (last.status !== 'failed' && last.status !== 'blocked') ||
+  if (!last || last.trigger === 'manual' ||
+      (last.status !== 'failed' && last.status !== 'partial' && last.status !== 'blocked') ||
       !policy.autoEnabled || !retentionPolicyActive(policy)) {
     return { needed: false, kind: null, message: '', signature: '' };
   }
   const pendingRetry = policy.retryCount > 0 && !!policy.nextRetryAt;
   const kind: VersionStorageReminder['kind'] = last.status === 'blocked'
     ? 'retention-blocked' : 'retention-failed';
+  const label = last.status === 'blocked' ? '已暂停' : last.status === 'partial' ? '部分完成' : '执行失败';
   const message = pendingRetry
-    ? `文件保留策略${last.status === 'blocked' ? '已暂停' : '执行失败'}：${last.message}；` +
+    ? `文件保留策略${label}：${last.message}；` +
       `已安排第 ${policy.retryCount}/${policy.maxRetries} 次自动重试`
-    : `文件保留策略${last.status === 'blocked' ? '已暂停' : '执行失败'}：${last.message}；` +
+    : `文件保留策略${label}：${last.message}；` +
       '自动重试已结束，请在存储设置中立即重试';
   const signature = createHash('sha256').update(JSON.stringify([
     kind, last.id, last.at, last.trigger, last.message, last.retryAttempt,

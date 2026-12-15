@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync,
+  utimesSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,7 +15,7 @@ import { Store } from '../src/storage/db.ts';
 import {
   databaseStats, deleteStorageEntries, deleteStorageEntry, manageStorageRetention,
   recordStorageRetentionReminder, recordStorageRetentionRun, storageOverview, storageRetentionPolicy,
-  storageRetentionReminder, storageRetentionRetryDelay, storageRetentionPreview,
+  storageRetentionReminder, storageRetentionRetryDelay, storageRetentionPreview, runStorageRetentionPolicy,
 } from '../src/storage/maintenance.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { versionStorage } from '../src/storage/version-storage.ts';
@@ -816,9 +819,17 @@ test('批量删除先完整预校验，阻止部分删除并去重统计附件�
         expectedBytes: latestExport.bytes, expectedModifiedAt: latestExport.modifiedAt },
     ],
   });
+  assert.equal(removed.status, 'completed');
   assert.equal(removed.removedEntries, 2);
+  assert.equal(removed.failedEntries, 0);
   assert.equal(removed.removedFiles, 3);
   assert.equal(removed.removedBytes, latestAttachment.bytes + Buffer.byteLength(metaText) + latestExport.bytes);
+  assert.deepEqual(removed.items.map(item => ({
+    area: item.area, status: item.status, removedFiles: item.removedFiles, error: item.error,
+  })), [
+    { area: 'attachments', status: 'removed', removedFiles: 2, error: null },
+    { area: 'exports', status: 'removed', removedFiles: 1, error: null },
+  ]);
   assert.equal(existsSync(attachment), false);
   assert.equal(existsSync(meta), false);
   assert.equal(existsSync(report), false);
@@ -826,6 +837,54 @@ test('批量删除先完整预校验，阻止部分删除并去重统计附件�
   assert.equal(removed.overview.exports.files, 0);
   assert.equal(removed.overview.attachments.files, 1);
   assert.equal(removed.overview.attachments.bytes, 30);
+});
+
+test('批量删除按项记录成功与权限失败，保留已删数量和剩余文件', t => {
+  if (process.platform === 'win32' ||
+      (typeof process.getuid === 'function' && process.getuid() === 0)) {
+    return t.skip('仅验证非 root 的 POSIX 目录权限');
+  }
+  const { home, store, id } = fixture(t);
+  const exportRoot = join(home, 'exports', id);
+  const lockedFolder = join(exportRoot, 'locked');
+  mkdirSync(lockedFolder, { recursive: true });
+  const first = join(exportRoot, 'a-first.txt');
+  const second = join(lockedFolder, 'b-second.txt');
+  writeFileSync(first, Buffer.alloc(13, 1));
+  writeFileSync(second, Buffer.alloc(17, 2));
+  const overview = storageOverview(store, home);
+  const firstItem = overview.exports.items.find(item => item.path.endsWith('/a-first.txt'));
+  const secondItem = overview.exports.items.find(item => item.path.endsWith('/b-second.txt'));
+  assert.ok(firstItem);
+  assert.ok(secondItem);
+  chmodSync(lockedFolder, 0o500);
+  let removed;
+  try {
+    removed = deleteStorageEntries(store, home, {
+      items: [firstItem, secondItem].map(item => ({
+        area: 'exports', path: item.path, expectedBytes: item.bytes, expectedModifiedAt: item.modifiedAt,
+      })),
+    });
+  } finally {
+    chmodSync(lockedFolder, 0o700);
+  }
+  assert.equal(removed.status, 'partial');
+  assert.equal(removed.removedEntries, 1);
+  assert.equal(removed.failedEntries, 1);
+  assert.equal(removed.removedFiles, 1);
+  assert.equal(removed.removedBytes, 13);
+  assert.deepEqual(removed.items.map(item => ({
+    path: item.path, status: item.status, removedFiles: item.removedFiles,
+    removedBytes: item.removedBytes,
+  })), [
+    { path: firstItem.path, status: 'removed', removedFiles: 1, removedBytes: 13 },
+    { path: secondItem.path, status: 'failed', removedFiles: 0, removedBytes: 0 },
+  ]);
+  assert.match(removed.items[1].error, /权限不足/u);
+  assert.equal(existsSync(first), false);
+  assert.equal(existsSync(second), true);
+  assert.equal(removed.overview.exports.files, 1);
+  assert.equal(removed.overview.exports.bytes, 17);
 });
 
 test('运行时存储删除接口校验文件快照并返回更新后的用量', async t => {
@@ -890,7 +949,9 @@ test('运行时批量存储删除接口在任一快照过期时保持全部文�
     });
     const result = await removed.json();
     assert.equal(removed.status, 200, JSON.stringify(result));
+    assert.equal(result.data.status, 'completed');
     assert.equal(result.data.removedEntries, 2);
+    assert.equal(result.data.failedEntries, 0);
     assert.equal(result.data.removedFiles, 2);
     assert.equal(result.data.overview.exports.bytes, 0);
     assert.equal(existsSync(first), false);
@@ -898,6 +959,80 @@ test('运行时批量存储删除接口在任一快照过期时保持全部文�
   } finally {
     await runtime.close();
   }
+});
+
+test('文件保留策略在单项拒绝访问时记录部分完成、成功数量和逐项结果', t => {
+  if (process.platform === 'win32' ||
+      (typeof process.getuid === 'function' && process.getuid() === 0)) {
+    return t.skip('仅验证非 root 的 POSIX 目录权限');
+  }
+  const { home, store, id } = fixture(t);
+  const exportRoot = join(home, 'exports', id);
+  const lockedFolder = join(exportRoot, 'locked');
+  mkdirSync(lockedFolder, { recursive: true });
+  const first = join(exportRoot, 'a-first.xlsx');
+  const second = join(lockedFolder, 'b-second.xlsx');
+  writeFileSync(first, Buffer.alloc(29, 1));
+  writeFileSync(second, Buffer.alloc(37, 2));
+  ageFile(first, 50);
+  ageFile(second, 40);
+  const saved = manageStorageRetention(store, home, {
+    action: 'save',
+    policy: {
+      attachments: { enabled: false, maxAgeDays: 0, maxBytes: 0 },
+      exports: { enabled: true, maxAgeDays: 30, maxBytes: 0 },
+      autoEnabled: false,
+      intervalHours: 24,
+      totalMaxBytes: 0,
+    },
+  });
+  assert.equal('run' in saved, false);
+  assert.equal(saved.areas.exports.eligibleFiles, 2);
+  let checks = 0;
+  let locked = false;
+  let result;
+  try {
+    result = runStorageRetentionPolicy(store, home, {
+      action: 'run', trigger: 'manual', plan: saved.plan,
+    }, () => {
+      checks++;
+      // 第 6 次校验位于完整预检之后、第一项删除之前，用来模拟扫描成功后目录写权限被收回。
+      if (checks === 6) {
+        chmodSync(lockedFolder, 0o500);
+        locked = true;
+      }
+    });
+  } finally {
+    if (locked) chmodSync(lockedFolder, 0o700);
+  }
+  assert.ok(checks >= 6);
+  assert.equal(result.run.status, 'partial');
+  assert.equal(result.run.removedEntries, 1);
+  assert.equal(result.run.failedEntries, 1);
+  assert.equal(result.run.removedFiles, 1);
+  assert.equal(result.run.removedBytes, 29);
+  assert.match(result.run.message, /部分完成/u);
+  assert.deepEqual(result.run.items.map(item => ({
+    path: item.path, status: item.status, removedBytes: item.removedBytes,
+  })), [
+    { path: first.replace(home + '/exports/', ''), status: 'removed', removedBytes: 29 },
+    { path: second.replace(home + '/exports/', ''), status: 'failed', removedBytes: 0 },
+  ]);
+  assert.equal(existsSync(first), false);
+  assert.equal(existsSync(second), true);
+  assert.equal(result.overview.exports.files, 1);
+  assert.equal(result.overview.exports.bytes, 37);
+  const stored = storageRetentionPolicy(store);
+  assert.equal(stored.lastResult.status, 'partial');
+  assert.equal(stored.lastResult.removedEntries, 1);
+  assert.equal(stored.lastResult.failedEntries, 1);
+  assert.equal(stored.history[0].status, 'partial');
+  assert.equal(stored.history[0].removedEntries, 1);
+  assert.equal(stored.history[0].failedEntries, 1);
+  assert.equal(stored.history[0].items.length, 2);
+  assert.equal(stored.history[0].items[0].status, 'removed');
+  assert.equal(stored.history[0].items[1].status, 'failed');
+  assert.match(stored.history[0].items[1].error, /权限不足/u);
 });
 
 test('运行时提醒接口核对签名并持久化渠道历史', async t => {

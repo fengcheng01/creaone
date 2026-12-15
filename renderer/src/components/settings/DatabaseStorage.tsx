@@ -6,8 +6,11 @@ import { apiClient } from "../../api/client";
 import { useWorkbench } from "../../stores/workbench";
 import type {
   StorageFileEntry, StorageOverview, StorageRetentionArea, StorageRetentionPolicy,
-  StorageRetentionPolicyInput, StorageRetentionReason, StorageRetentionState,
+  StorageRetentionPolicyInput, StorageRetentionReason, StorageRetentionRun, StorageRetentionState,
 } from "../../../../src/shared/contract";
+import {
+  retentionAttentionTitle, retentionItemPreview, retentionRunStatus,
+} from "../../utils/storageRetention";
 
 function size(bytes: number) {
   if (bytes < 1024) return bytes + " B";
@@ -69,8 +72,32 @@ function retentionReason(reason: StorageRetentionReason) {
   return reason === "age" ? "超过保留天数" : reason === "size" ? "超出目录上限" : "超出文件总预算";
 }
 
-function retentionRunStatus(status: "cleaned" | "empty" | "blocked" | "failed") {
-  return { cleaned: "已清理", empty: "无需清理", blocked: "已阻止", failed: "失败" }[status];
+function RetentionItemResults({ run }: { run: StorageRetentionRun }) {
+  if (!run.items.length) return null;
+  const preview = retentionItemPreview(run.items);
+  return <details className="storage-retention-item-results">
+    <summary>逐项结果 · 成功 {preview.removedTotal} 项 · 失败 {preview.failedTotal} 项</summary>
+    <ul>
+      {preview.failed.map((item, index) => <li key={"failed:" + item.area + ":" + item.path + ":" + index}
+        className="is-failed">
+        <span className="storage-retention-item-state">失败</span>
+        <span><strong>{item.area === "attachments" ? "附件" : "导出"} · {item.path}</strong>
+          <small>{item.error || "删除失败，文件已保留"}</small>
+          {item.removedFiles > 0 && <small className="storage-retention-item-progress">
+            已移除 {item.removedFiles} 个文件，释放 {size(item.removedBytes)}
+          </small>}</span>
+      </li>)}
+      {preview.removed.map((item, index) => <li key={"removed:" + item.area + ":" + item.path + ":" + index}>
+        <span className="storage-retention-item-state">已删除</span>
+        <span><strong>{item.area === "attachments" ? "附件" : "导出"} · {item.path}</strong>
+          <small>{item.removedFiles} 个文件 · {size(item.removedBytes)}</small></span>
+      </li>)}
+    </ul>
+    {(preview.hiddenFailed > 0 || preview.hiddenRemoved > 0) && <small className="storage-retention-item-more">
+      {preview.hiddenFailed > 0 ? "另有 " + preview.hiddenFailed + " 项失败记录。" : ""}
+      {preview.hiddenRemoved > 0 ? "另有 " + preview.hiddenRemoved + " 项成功记录未展开。" : ""}
+    </small>}
+  </details>;
 }
 
 export function DatabaseStorage() {
@@ -161,11 +188,12 @@ export function DatabaseStorage() {
 
   const deleteFiles = async () => {
     if (!pendingDelete?.length || busy || deleting || retentionBusy) return;
+    const requested = pendingDelete;
     setDeleting(true);
-    setMessage("正在删除 " + pendingDelete.length + " 个文件…");
+    setMessage("正在删除 " + requested.length + " 个文件…");
     try {
       const result = await apiClient.deleteStorageFiles({
-        items: pendingDelete.map(item => ({
+        items: requested.map(item => ({
           area: item.area,
           path: item.path,
           expectedBytes: item.bytes,
@@ -180,15 +208,31 @@ export function DatabaseStorage() {
         setDraft(nextDraft);
         setSavedDraft(nextDraft);
       }
-      const removed = new Set(pendingDelete.map(storageEntryKey));
-      setSelected(current => new Set([...current].filter(key => !removed.has(key))));
-      const metadataCount = result.removedFiles - result.removedEntries;
-      setPendingDelete(null);
-      setMessage(pendingDelete.length === 1
-        ? "已删除「" + pendingDelete[0].name + "」，释放 " + size(result.removedBytes) +
-          (metadataCount > 0 ? "（含 " + metadataCount + " 个关联元数据）" : "")
-        : "已删除 " + result.removedEntries + " 项，释放 " + size(result.removedBytes) +
-          (metadataCount > 0 ? "（含 " + metadataCount + " 个关联元数据）" : ""));
+      const removedKeys = new Set(result.items
+        .filter(item => item.status === "removed")
+        .map(item => item.area + "\u0000" + item.path));
+      const failedKeys = new Set(result.items
+        .filter(item => item.status === "failed")
+        .map(item => item.area + "\u0000" + item.path));
+      setSelected(current => new Set([...current].filter(key => !removedKeys.has(key))));
+      const failedItems = requested.filter(item => failedKeys.has(storageEntryKey(item)));
+      setPendingDelete(failedItems.length ? failedItems : null);
+      const firstFailure = result.items.find(item => item.status === "failed")?.error;
+      if (result.status === "partial") {
+        setMessage("部分完成：已移除 " + result.removedFiles + " 个文件（" + result.removedEntries +
+          " 项），释放 " + size(result.removedBytes) + "；" + result.failedEntries +
+          " 项未完成并保留在磁盘中" + (firstFailure ? "；" + firstFailure : "") + "。可检查原因后重试。");
+      } else if (result.status === "failed") {
+        setMessage("删除失败：" + result.failedEntries + " 项均未删除，文件仍保留" +
+          (firstFailure ? "；" + firstFailure : "") + "。");
+      } else {
+        const metadataCount = result.removedFiles - result.removedEntries;
+        setMessage(requested.length === 1
+          ? "已删除「" + requested[0].name + "」，释放 " + size(result.removedBytes) +
+            (metadataCount > 0 ? "（含 " + metadataCount + " 个关联元数据）" : "")
+          : "已删除 " + result.removedEntries + " 项，释放 " + size(result.removedBytes) +
+            (metadataCount > 0 ? "（含 " + metadataCount + " 个关联元数据）" : ""));
+      }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "无法删除所选存储文件");
     } finally {
@@ -311,7 +355,8 @@ export function DatabaseStorage() {
   const canRunRetention = !!retention && !retentionDirty && !retentionBlocked &&
     retentionEligibleFiles > 0 && !retentionBusy && !busy && !deleting;
   const retentionFailure = retention?.policy.lastResult &&
-    (retention.policy.lastResult.status === "failed" || retention.policy.lastResult.status === "blocked")
+    (retention.policy.lastResult.status === "failed" || retention.policy.lastResult.status === "partial" ||
+      retention.policy.lastResult.status === "blocked")
     ? retention.policy.lastResult : null;
   const retentionRetryPaused = retention?.policy.autoEnabled === false;
   const retentionRetryAt = retention?.policy.nextRetryAt
@@ -494,9 +539,7 @@ export function DatabaseStorage() {
               role="alert">
               <AlertTriangle size={16} />
               <div>
-                <strong>
-                  {retentionFailure.status === "blocked" ? "自动清理已安全暂停" : "自动清理执行失败"}
-                </strong>
+                <strong>{retentionAttentionTitle(retentionFailure.status)}</strong>
                 <span>{retentionFailure.message}</span>
                 <small>
                   {retention.policy.retryCount > 0
@@ -714,8 +757,11 @@ export function DatabaseStorage() {
                     <small>{pointTime.format(new Date(entry.run.at))}
                       {entry.run.removedEntries > 0
                         ? " · 清理 " + entry.run.removedEntries + " 项，释放 " + size(entry.run.removedBytes) : ""}
+                      {entry.run.failedEntries > 0
+                        ? " · " + entry.run.failedEntries + " 项失败并保留" : ""}
                       {entry.run.nextRetryAt
                         ? " · 下次重试 " + pointTime.format(new Date(entry.run.nextRetryAt)) : ""}</small>
+                    <RetentionItemResults run={entry.run} />
                   </span>
                 </> : entry.usage ? <>
                   <span className="storage-retention-status sample">空间采样</span>

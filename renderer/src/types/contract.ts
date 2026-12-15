@@ -12,7 +12,7 @@ export type {
   VersionStorageSchedule, VersionScheduleRun, VersionScheduleMode, VersionScheduleHistoryEntry,
   VersionReminderHistoryEntry, VersionReminderChannel, VersionStorageReminder, VersionDiffExportField,
   VersionDiffCellChange, NotificationStatus, StorageOverview, StorageFileEntry, StorageDeletion,
-  StorageBatchDeletion, StorageRetentionRule, StorageRetentionPolicyInput, StorageRetentionPolicy,
+  StorageDeletionItemResult, StorageBatchDeletion, StorageRetentionRule, StorageRetentionPolicyInput, StorageRetentionPolicy,
   StorageRetentionTrigger, StorageRetentionStatus, StorageRetentionRun, StorageRetentionArea,
   StorageRetentionReason, StorageRetentionFile, StorageRetentionAreaState, StorageRetentionState,
   StorageRetentionRunResult, MovePreview, MoveResult, SheetChanges,
