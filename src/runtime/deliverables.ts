@@ -1,7 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { basename, extname } from 'node:path';
+import { basename, extname, join, relative } from 'node:path';
 import { resolveSessionFile } from '../platform/paths.ts';
 import type { DeliverableInfo } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -10,7 +10,14 @@ import { imageInfo } from './attachments.ts';
 
 // 路径来自模型回复，只有会话和桌面宿主能决定可访问的目录。
 export function resolveDeliverable(store: Store, home: string, sessionId: string, input: string) {
-  return resolveSessionFile(store.workspace(store.session(sessionId).workspaceId).rootPath, home, sessionId, input);
+  const session = store.session(sessionId);
+  const rootPath = store.workspace(session.workspaceId).rootPath;
+  const file = resolveSessionFile(rootPath, home, sessionId, input);
+  const base = rootPath ?? join(home, 'exports', sessionId);
+  return {
+    ...file,
+    referencePath: relative(base, file.target).replaceAll('\\', '/'),
+  };
 }
 
 const textLimit = 64 * 1024;
@@ -43,8 +50,17 @@ function officePreview(buffer: Buffer, ext: string, sheet?: string) {
   });
 }
 
-export async function inspectDeliverable({ target, stat }: ReturnType<typeof resolveDeliverable>, sheet?: string): Promise<DeliverableInfo> {
-  const info: DeliverableInfo = { name: basename(target), path: target, bytes: stat.size, modified: stat.mtimeMs };
+export async function inspectDeliverable(
+  { target, stat, referencePath }: ReturnType<typeof resolveDeliverable>,
+  sheet?: string,
+): Promise<DeliverableInfo> {
+  const info: DeliverableInfo = {
+    name: basename(target),
+    path: target,
+    referencePath,
+    bytes: stat.size,
+    modified: stat.mtimeMs,
+  };
   const ext = extname(target).toLowerCase();
   const image = /^\.(png|jpe?g|webp|gif)$/iu.test(ext);
   const pdf = ext === '.pdf';

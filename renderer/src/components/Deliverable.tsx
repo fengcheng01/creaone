@@ -1,17 +1,22 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AppWindow, ArrowLeft, File, FileArchive, FileText, FolderOpen, PanelRightOpen, RefreshCw, X } from "lucide-react";
+import { AppWindow, ArrowLeft, File, FileArchive, FileText, FolderOpen, LocateFixed, PanelRightOpen, RefreshCw, X } from "lucide-react";
 import type { DeliverableAction, DeliverableInfo } from "../types/contract";
 import { fileSize } from "../utils/fileCatalog";
 import { FileVersionPanel } from "./FileVersionPanel";
 import { useWorkbench } from "../stores/workbench";
 import { composerTextStore, draftKeyForSession } from "../stores/composerDrafts";
-import { appendCodeQuote, type CodeQuoteSelection } from "../utils/codeQuote";
+import {
+  appendCodeQuote,
+  type CodeLocation,
+  type CodeQuoteReference,
+  type CodeQuoteSelection,
+} from "../utils/codeQuote";
 
-interface Selection { sessionId: string; path: string }
+interface Selection { sessionId: string; path: string; location?: CodeLocation }
 interface MenuTarget extends Selection { x: number; y: number; trigger: HTMLElement }
 const FileActions = createContext<{
-  preview(path: string): void;
+  preview(path: string, location?: CodeLocation): void;
   menu(event: React.MouseEvent | React.KeyboardEvent, path: string): void;
 } | null>(null);
 
@@ -36,7 +41,7 @@ export function DeliverableProvider({ children }: { children: React.ReactNode })
   const [target, setTarget] = useState<MenuTarget | null>(null);
   const close = useCallback(() => setTarget(null), []);
   const actions = useMemo(() => sessionId ? {
-    preview: (path: string) => openDeliverable(sessionId, path),
+    preview: (path: string, location?: CodeLocation) => openDeliverable(sessionId, path, location),
     menu(event: React.MouseEvent | React.KeyboardEvent, path: string) {
       event.preventDefault();
       const trigger = event.currentTarget as HTMLElement;
@@ -108,6 +113,31 @@ export function FileLink({ path, children, row }: { path: string; row?: boolean;
   </button>;
 }
 
+export function CodeQuoteLink({ reference, children }: {
+  reference: CodeQuoteReference;
+  children?: React.ReactNode;
+}) {
+  const actions = useContext(FileActions);
+  const label = children ?? reference.raw;
+  const range = reference.startLine === reference.endLine
+    ? `第 ${reference.startLine} 行`
+    : `第 ${reference.startLine} 至 ${reference.endLine} 行`;
+  if (!actions) return <code className="md-inline-code">{label}</code>;
+  return <button
+    type="button"
+    className="code-quote-link"
+    title={`${reference.raw}\n单击在右侧打开并定位到${range}`}
+    aria-label={`打开代码引用 ${reference.path}，${range}`}
+    onClick={() => actions.preview(reference.path, {
+      startLine: reference.startLine,
+      endLine: reference.endLine,
+    })}
+  >
+    <LocateFixed size={12} aria-hidden />
+    <span>{label}</span>
+  </button>;
+}
+
 const FilePreview = React.lazy(() => import("./FilePreview"));
 
 class PreviewBoundary extends React.Component<{ children: React.ReactNode }> {
@@ -171,7 +201,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
       <button type="button" aria-pressed={!history} onClick={() => setHistory(false)}>预览</button>
       <button type="button" aria-pressed={history} onClick={() => setHistory(true)}>版本与来源</button>
     </div>}
-    {(history && info) || error ? <FileVersionPanel {...file} onRestored={() => {
+    {(history && info) || error ? <FileVersionPanel sessionId={file.sessionId} path={file.path} onRestored={() => {
       setHistory(false);
       setSheet(undefined);
       setRetry(n => n + 1);
@@ -182,7 +212,13 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
     </div>}
     {info && (info.text !== undefined || info.table || info.pdf) &&
       <PreviewBoundary><React.Suspense fallback={<small>正在准备预览…</small>}>
-        <FilePreview info={info} setSheet={setSheet} path={file.path} onQuote={quoteToComposer} />
+        <FilePreview
+          info={info}
+          setSheet={setSheet}
+          path={info.referencePath ?? file.path}
+          location={file.location}
+          onQuote={quoteToComposer}
+        />
       </React.Suspense></PreviewBoundary>}
     </>}
   </section>;

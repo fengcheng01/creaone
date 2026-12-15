@@ -1,5 +1,6 @@
 import { UsageContext, useUsageFeed } from "./usage";
 import type { GuidanceResult, Input, MessageQueue, SavedReview } from "../../../src/shared/contract.ts";
+import type { CodeLocation } from "../utils/codeQuote";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
  * 负责协调本地 Runtime 连接、工作空间/会话切换、SSE 实时流归并、审批交互、快照回滚与设置同步
@@ -367,8 +368,8 @@ export interface WorkbenchContextValue {
   studioSelectedRunId: string | null;
   rightCollapsed: boolean;
   rightTab: RightTabType;
-  deliverable: { sessionId: string; path: string } | null;
-  openDeliverable: (sessionId: string, path: string) => void;
+  deliverable: { sessionId: string; path: string; location?: CodeLocation } | null;
+  openDeliverable: (sessionId: string, path: string, location?: CodeLocation) => void;
   closeDeliverable: () => void;
   settingsOpen: boolean;
   settingsTab: SettingsTabType;
@@ -667,7 +668,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [rightCollapsed, setRightCollapsed] = useState(
     () => localStorage.getItem("creaone.panelOpen") !== "true"
   );
-  const [deliverable, setDeliverable] = useState<{ sessionId: string; path: string } | null>(null);
+  const [deliverable, setDeliverable] = useState<{ sessionId: string; path: string; location?: CodeLocation } | null>(null);
   const closeDeliverable = useCallback(() => setDeliverable(null), []);
   const [rightTab, setRightTab] = useState<RightTabType>("diff");
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -817,9 +818,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   activeSessionIdRef.current = activeSessionId;
   const activeWorkspaceIdRef = useRef<string | null>(null);
   activeWorkspaceIdRef.current = activeWorkspaceId;
-  const openDeliverable = useCallback((sessionId: string, path: string) => {
+  const openDeliverable = useCallback((sessionId: string, path: string, location?: CodeLocation) => {
     if (activeSessionIdRef.current !== sessionId) return;
-    setDeliverable({ sessionId, path });
+    setDeliverable({ sessionId, path, ...(location ? { location } : {}) });
     setRightCollapsed(false);
   }, []);
   const attachmentDraftsRef = useRef<AttachmentDraftMap>(attachmentDrafts);

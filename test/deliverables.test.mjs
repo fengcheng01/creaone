@@ -30,7 +30,13 @@ test('产物按会话授权，支持反斜线和中文，安装包只返回元�
   const path = join(root, 'installer', name);
   writeFileSync(path, 'dummy');
   const info = await inspectDeliverable(file('installer\\' + name));
-  assert.deepEqual(info, { path, name, bytes: 5, modified: file(path).stat.mtimeMs });
+  assert.deepEqual(info, {
+    path,
+    referencePath: `installer/${name}`,
+    name,
+    bytes: 5,
+    modified: file(path).stat.mtimeMs,
+  });
   const text = 'a'.repeat(65535);
   writeFileSync(join(root, '测试 1.md'), text + '🌱');
   const preview = await inspectDeliverable(file('测试 1.md'));

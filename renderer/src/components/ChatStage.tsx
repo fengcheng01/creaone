@@ -43,9 +43,10 @@ import { MessageFinder } from "./MessageFinder";
 import { UsageBadge } from "./UsageBadge";
 import { MessageQueueBar } from "./MessageQueueBar";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { FileLink } from "./Deliverable";
+import { CodeQuoteLink, FileLink } from "./Deliverable";
 import { AnswerProse, MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
+import { parseCodeQuoteReference } from "../utils/codeQuote";
 import {
   FILE_INPUT_ACCEPT,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -219,7 +220,11 @@ function renderInlineCodeText(text: string): React.ReactNode {
   const parts = text.split(/(`[^`\n]+`)/g);
   return parts.map((part, idx) => {
     if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-      return <code key={idx}>{part.slice(1, -1)}</code>;
+      const value = part.slice(1, -1);
+      const reference = parseCodeQuoteReference(value);
+      return reference
+        ? <CodeQuoteLink key={idx} reference={reference} />
+        : <code key={idx}>{value}</code>;
     }
     return <React.Fragment key={idx}>{part}</React.Fragment>;
   });

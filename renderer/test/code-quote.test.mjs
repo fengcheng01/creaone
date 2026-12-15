@@ -6,6 +6,7 @@ import {
   displayCodePath,
   formatCodeQuote,
   lineRangeForOffsets,
+  parseCodeQuoteReference,
 } from "../src/utils/codeQuote.ts";
 
 test('代码引用使用相对展示路径，并隐藏本机用户目录', () => {
@@ -65,4 +66,34 @@ test('引用追加到草稿末尾且不改写已有内容，空间不足时拒�
   const rejected = appendCodeQuote(full, selection);
   assert.equal(rejected.inserted, false);
   assert.equal(rejected.text, full);
+});
+
+test('解析对话中的代码引用，并拒绝绝对路径、越界段与非法行号', () => {
+  assert.deepEqual(parseCodeQuoteReference('src/OrderService.java:42–67'), {
+    path: 'src/OrderService.java',
+    startLine: 42,
+    endLine: 67,
+    raw: 'src/OrderService.java:42–67',
+  });
+  assert.deepEqual(parseCodeQuoteReference('./renderer/src\\App.tsx:7-9'), {
+    path: 'renderer/src/App.tsx',
+    startLine: 7,
+    endLine: 9,
+    raw: 'renderer/src/App.tsx:7–9',
+  });
+  for (const invalid of [
+    '/Users/alice/project/src/App.tsx:1',
+    'C:\\project\\src\\App.tsx:1',
+    '../secret/App.tsx:1',
+    'src/../secret/App.tsx:1',
+    'https://example.com/App.tsx:1',
+    'src/App.tsx:0',
+    'src/App.tsx:9–3',
+    'src/App.tsx:1–100002',
+    'src/no-extension:1',
+    'README.md:3',
+    'src/App.tsx:1\u0000',
+  ]) {
+    assert.equal(parseCodeQuoteReference(invalid), null, invalid);
+  }
 });

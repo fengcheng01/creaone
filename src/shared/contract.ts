@@ -1925,6 +1925,8 @@ export interface FileCatalog {
 export interface DeliverableInfo {
   name: string;
   path: string;
+  /** 相对当前工作空间或会话导出目录的稳定路径，用于代码引用与跨 Agent 交接。 */
+  referencePath?: string;
   bytes: number;
   modified: number;
   text?: string;

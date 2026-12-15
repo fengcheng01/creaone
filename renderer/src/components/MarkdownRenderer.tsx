@@ -6,9 +6,10 @@
 import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { FileLink } from "./Deliverable";
+import { CodeQuoteLink, FileLink } from "./Deliverable";
 import { deliverablePath } from "../../../common/deliverable";
 import { openExternalSafe } from "../utils/browserUpdate";
+import { parseCodeQuoteReference } from "../utils/codeQuote";
 
 interface MarkdownRendererProps {
   content: string;
@@ -92,6 +93,8 @@ const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language,
 };
 
 const InLink = React.createContext(false);
+/** 只有段落、列表和表格单元格里的行内代码才尝试解析代码引用，围栏代码块保持原样。 */
+const InlineCodeContext = React.createContext(false);
 const remarkPlugins = [remarkGfm];
 
 export function AnswerProse({ content, streaming, onLinkError }: MarkdownRendererProps & { streaming?: boolean }) {
@@ -143,6 +146,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
   const components = useMemo<Components>(
     () => ({
       ...(localPreview ? { img: ({ alt }: { alt?: string }) => <span>[图片 · {alt || "已阻止外部加载"}]</span> } : {}),
+      p({ children, node: _node, ...props }) {
+        return <p {...props}><InlineCodeContext.Provider value={Boolean(files)}>{children}</InlineCodeContext.Provider></p>;
+      },
+      li({ children, node: _node, ...props }) {
+        return <li {...props}><InlineCodeContext.Provider value={Boolean(files)}>{children}</InlineCodeContext.Provider></li>;
+      },
       pre({ children }) {
         const child = Array.isArray(children) ? children[0] : children;
         if (React.isValidElement<{ className?: string; children?: React.ReactNode }>(child)) {
@@ -156,7 +165,11 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
       },
       code: function InlineCode({ className, children, node: _node, ...props }) {
         const nested = React.useContext(InLink);
-        const path = files && !nested && deliverablePath(extractPlainText(children));
+        const inline = React.useContext(InlineCodeContext);
+        const text = extractPlainText(children);
+        const reference = files && inline && !nested ? parseCodeQuoteReference(text) : null;
+        if (reference) return <CodeQuoteLink reference={reference} />;
+        const path = files && !nested && deliverablePath(text);
         if (path) return <FileLink path={path} />;
         return (
           <code className={`md-inline-code ${className ?? ""}`.trim()} {...props}>
@@ -166,7 +179,12 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = memo(function M
       },
       td({ children, node: _node, ...props }) {
         const path = files && typeof children === "string" && deliverablePath(children);
-        return <td {...props}>{path ? <FileLink path={path} /> : children}</td>;
+        return <td {...props}><InlineCodeContext.Provider value={Boolean(files)}>
+          {path ? <FileLink path={path} /> : children}
+        </InlineCodeContext.Provider></td>;
+      },
+      th({ children, node: _node, ...props }) {
+        return <th {...props}><InlineCodeContext.Provider value={Boolean(files)}>{children}</InlineCodeContext.Provider></th>;
       },
       table({ children }) {
         return (

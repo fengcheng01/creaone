@@ -1,21 +1,14 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { RootContent } from "hast";
+import { LocateFixed } from "lucide-react";
 import type { DeliverableInfo } from "../types/contract";
 import { fileCategory } from "../utils/fileCatalog";
-import { lineRangeForOffsets, type CodeQuoteSelection } from "../utils/codeQuote";
+import { lineRangeForOffsets, type CodeLocation, type CodeQuoteSelection } from "../utils/codeQuote";
+import { flattenHighlightNodes, splitCodeSegments, type CodeSegment } from "../utils/codeHighlight";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import HighlightWorker from "./highlight.worker?worker";
 
 const PdfPreview = React.lazy(() => import("./PdfPreview"));
-
-function tokens(nodes: RootContent[]): React.ReactNode {
-  return nodes.map((node, i) => {
-    if (node.type === "text") return node.value;
-    if (node.type !== "element") return null;
-    const classes = node.properties.className;
-    return <span className={Array.isArray(classes) ? classes.join(" ") : ""} key={i}>{tokens(node.children)}</span>;
-  });
-}
 
 function selectionOffsets(root: HTMLElement, range: Range): { start: number; end: number } | undefined {
   if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return undefined;
@@ -27,28 +20,57 @@ function selectionOffsets(root: HTMLElement, range: Range): { start: number; end
   return { start, end: prefix.toString().length };
 }
 
+function locationSummary(location: CodeLocation, lineCount: number, truncated: boolean) {
+  if (location.startLine > lineCount) {
+    return {
+      warning: true,
+      text: truncated
+        ? `引用从第 ${location.startLine} 行开始，位于当前显示的前 64 KiB 之后`
+        : `引用从第 ${location.startLine} 行开始，但当前文件只有 ${lineCount} 行`,
+    };
+  }
+  const endLine = Math.min(location.endLine, lineCount);
+  const range = location.startLine === endLine
+    ? `第 ${location.startLine} 行`
+    : `第 ${location.startLine}–${endLine} 行`;
+  if (location.endLine > lineCount) {
+    return {
+      warning: true,
+      text: truncated
+        ? `已定位到当前预览的${range}，引用末尾可能位于前 64 KiB 之后`
+        : `已定位到${range}，原引用末尾第 ${location.endLine} 行已不存在`,
+    };
+  }
+  return { warning: false, text: `已定位到${range}` };
+}
+
 function CodePreview({
   text,
   language,
   path,
+  location,
+  truncated,
   onQuote,
 }: {
   text: string;
   language: string;
   path: string;
+  location?: CodeLocation;
+  truncated: boolean;
   onQuote(selection: CodeQuoteSelection): void;
 }) {
-  const [content, setContent] = useState<React.ReactNode>();
+  const [highlighted, setHighlighted] = useState<RootContent[]>();
   const [selected, setSelected] = useState<{ text: string; startLine: number; endLine: number } | null>(null);
   const preRef = useRef<HTMLPreElement>(null);
+  const locatedRef = useRef("");
   useEffect(() => {
-    setContent(undefined);
+    setHighlighted(undefined);
     setSelected(null);
     const worker = new HighlightWorker();
     const stop = () => worker.terminate();
     const timer = setTimeout(stop, 2000);
     worker.onmessage = ({ data }) => {
-      if (data) setContent(tokens(data));
+      if (data) setHighlighted(data);
       stop();
     };
     worker.postMessage({ text, language });
@@ -57,6 +79,39 @@ function CodePreview({
   useEffect(() => {
     setSelected(null);
   }, [path]);
+  const lines = useMemo(
+    () => splitCodeSegments(highlighted ? flattenHighlightNodes(highlighted) : [{ text }]),
+    [highlighted, text],
+  );
+  const targetStart = location && location.startLine <= lines.length ? location.startLine : undefined;
+  const targetEnd = targetStart === undefined || !location ? undefined : Math.min(location.endLine, lines.length);
+  const summary = location ? locationSummary(location, lines.length, truncated) : null;
+  useLayoutEffect(() => {
+    if (targetStart === undefined || !location || !preRef.current) return;
+    const key = `${path}:${location.startLine}:${location.endLine}:${text.length}`;
+    if (locatedRef.current === key) return;
+    const target = preRef.current.querySelector<HTMLElement>(".code-line-highlight");
+    if (!target) return;
+    let ran = false;
+    const frame = requestAnimationFrame(() => {
+      ran = true;
+      locatedRef.current = key;
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const behavior: ScrollBehavior = reduceMotion ? "auto" : "smooth";
+      const scroller = target.closest<HTMLElement>(".right-content");
+      if (!scroller) {
+        target.scrollIntoView({ block: "center", behavior });
+        return;
+      }
+      const top = target.getBoundingClientRect().top - scroller.getBoundingClientRect().top +
+        scroller.scrollTop - scroller.clientHeight * 0.32;
+      scroller.scrollTo({ top: Math.max(0, top), behavior });
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      if (!ran && locatedRef.current === key) locatedRef.current = "";
+    };
+  }, [lines, location, path, targetStart, text.length]);
   const captureSelection = useCallback(() => {
     const root = preRef.current;
     const selection = window.getSelection();
@@ -75,6 +130,10 @@ function CodePreview({
     setSelected({ text: selectedText, ...lines });
   }, [text]);
   return <>
+    {location && summary && <div className={`code-location-bar${summary.warning ? " warning" : ""}`} role="status" aria-live="polite">
+      <LocateFixed size={13} aria-hidden />
+      <span>{summary.text}</span>
+    </div>}
     {selected && <div className="code-quote-bar" role="status">
       <span>
         已选 {selected.startLine === selected.endLine
@@ -92,8 +151,22 @@ function CodePreview({
         引用到对话
       </button>
     </div>}
-    <pre ref={preRef} onMouseUp={captureSelection} onKeyUp={captureSelection} onTouchEnd={captureSelection}>
-      {content ?? text}
+    <pre ref={preRef} className="code-preview-pre" onMouseUp={captureSelection} onKeyUp={captureSelection} onTouchEnd={captureSelection}>
+      <code>
+        {lines.map((segments, index) => {
+          const line = index + 1;
+          const active = targetStart !== undefined && targetEnd !== undefined &&
+            line >= targetStart && line <= targetEnd;
+          return <React.Fragment key={line}>
+            <span className={active ? "code-line code-line-highlight" : "code-line"} data-line={line}>
+              {segments.map((segment: CodeSegment, segmentIndex) => segment.className
+                ? <span className={segment.className} key={segmentIndex}>{segment.text}</span>
+                : <React.Fragment key={segmentIndex}>{segment.text}</React.Fragment>)}
+            </span>
+            {index < lines.length - 1 && "\n"}
+          </React.Fragment>;
+        })}
+      </code>
     </pre>
   </>;
 }
@@ -102,11 +175,13 @@ export default function FilePreview({
   info,
   setSheet,
   path,
+  location,
   onQuote,
 }: {
   info: DeliverableInfo;
   setSheet(sheet: string): void;
   path: string;
+  location?: CodeLocation;
   onQuote(selection: CodeQuoteSelection): void;
 }) {
   const [raw, setRaw] = useState(false);
@@ -138,7 +213,14 @@ export default function FilePreview({
       <button type="button" onClick={() => setRaw(!raw)}>{raw ? "查看预览" : "查看源码"}</button></div>}
     {md && !raw ? <div className="msg-prose file-markdown"><MarkdownRenderer localPreview content={text} /></div>
       : fileCategory(name) === "代码"
-        ? <CodePreview text={text} language={aliases[language] ?? language} path={path} onQuote={onQuote} />
+        ? <CodePreview
+            text={text}
+            language={aliases[language] ?? language}
+            path={path}
+            location={location}
+            truncated={Boolean(truncated)}
+            onQuote={onQuote}
+          />
       : <pre>{text}</pre>}
   </>;
 }

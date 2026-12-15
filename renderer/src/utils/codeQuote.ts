@@ -1,4 +1,5 @@
 import { MAX_DRAFT_TEXT_LENGTH } from "./composerDraft.ts";
+import { fileCategory } from "./fileCatalog.ts";
 
 export const MAX_CODE_QUOTE_CHARS = 8_000;
 
@@ -8,6 +9,16 @@ export interface CodeQuoteSelection {
   startLine: number;
   endLine: number;
   language?: string;
+}
+
+export interface CodeLocation {
+  startLine: number;
+  endLine: number;
+}
+
+export interface CodeQuoteReference extends CodeLocation {
+  path: string;
+  raw: string;
 }
 
 export interface FormattedCodeQuote {
@@ -34,6 +45,40 @@ export function displayCodePath(path: string): string {
     ["src", "renderer", "electron", "common", "test", "tests"].includes(segment));
   if (projectSegment >= 0) return segments.slice(projectSegment).join("/");
   return segments.at(-1) || "代码片段";
+}
+
+const MAX_REFERENCE_PATH_LENGTH = 1024;
+const MAX_REFERENCE_LINE = 1_000_000;
+const MAX_REFERENCE_SPAN = 100_000;
+
+/**
+ * 解析对话中的 `相对路径:42`、`相对路径:42–67` 引用。
+ * 只接受当前会话可解析的相对文件路径，拒绝绝对路径、URL、越界段和非法行号；
+ * 真正的目录边界仍由主进程的会话文件授权再校验一次。
+ */
+export function parseCodeQuoteReference(value: string): CodeQuoteReference | null {
+  const raw = value.trim();
+  const match = /^(.*):(\d{1,9})(?:\s*[-–—]\s*(\d{1,9}))?$/u.exec(raw);
+  if (!match) return null;
+  const rawPath = match[1].replaceAll("\\", "/").replace(/^\.\/+/u, "");
+  if (!rawPath || rawPath.length > MAX_REFERENCE_PATH_LENGTH) return null;
+  if (rawPath.startsWith("/") || rawPath.startsWith("~") || rawPath.includes("://") ||
+      rawPath.includes(":") || /[\x00-\x1f<>"|?*]/u.test(rawPath)) return null;
+  const segments = rawPath.split("/");
+  if (segments.some(segment => !segment || segment === "." || segment === "..")) return null;
+  const name = segments.at(-1) ?? "";
+  if (!/^[^/]+\.[A-Za-z][A-Za-z0-9]{0,12}$/u.test(name) || fileCategory(name) !== "代码") return null;
+  const startLine = Number(match[2]);
+  const endLine = Number(match[3] ?? match[2]);
+  if (!Number.isSafeInteger(startLine) || !Number.isSafeInteger(endLine) ||
+      startLine < 1 || endLine < startLine || endLine > MAX_REFERENCE_LINE ||
+      endLine - startLine > MAX_REFERENCE_SPAN) return null;
+  return {
+    path: segments.join("/"),
+    startLine,
+    endLine,
+    raw: `${segments.join("/")}:${startLine}${endLine > startLine ? `–${endLine}` : ""}`,
+  };
 }
 
 export function lineRangeForOffsets(text: string, startOffset: number, endOffset: number): {
