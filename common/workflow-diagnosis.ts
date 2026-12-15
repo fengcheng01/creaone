@@ -1,0 +1,517 @@
+import type {
+  WorkflowGraphRecord,
+  WorkflowReviewIssue,
+  WorkflowRun,
+  WorkflowStageRecord
+} from '../src/shared/contract.ts';
+import { implementationGroups, trialRoute, type Implementer, type Trial } from './workflow-routing.ts';
+
+export type WorkflowPathStatus = 'matched' | 'extra' | 'missing' | 'pending';
+export type WorkflowDiagnosisTone = 'ok' | 'info' | 'warn' | 'error';
+export type WorkflowCheckResult = 'passed' | 'failed' | 'running' | 'pending';
+
+export interface WorkflowPathStep {
+  label: string;
+  status: WorkflowPathStatus;
+}
+
+export interface WorkflowCheckSummary {
+  nodeId: string;
+  title: string;
+  executions: number;
+  rounds: number[];
+  durationMs: number;
+  result: WorkflowCheckResult;
+  latestSummary: string;
+}
+
+export interface WorkflowDiagnosisNote {
+  tone: WorkflowDiagnosisTone;
+  title: string;
+  detail: string;
+}
+
+export interface WorkflowRunDiagnosis {
+  scenario: Trial;
+  scenarioLabel: string;
+  expectedPath: string[];
+  actualPath: string[];
+  expectedSteps: WorkflowPathStep[];
+  actualSteps: WorkflowPathStep[];
+  deviations: number;
+  notes: WorkflowDiagnosisNote[];
+  checks: WorkflowCheckSummary[];
+  totalDurationMs: number;
+  retryCount: number;
+  manualRerunCount: number;
+  outcome: string;
+}
+
+export const workflowTrialScenarios: ReadonlyArray<{ id: Trial; label: string }> = [
+  { id: 'pass', label: '首次审测通过' },
+  { id: 'frontend', label: '前端有问题' },
+  { id: 'backend', label: '后端有问题' },
+  { id: 'both', label: '两端都有问题' },
+  { id: 'contract', label: '契约冲突' },
+  { id: 'repeat', label: '每轮出现相同问题' },
+  { id: 'revise', label: '每次要求修改方案' }
+];
+
+const roleNames: Record<Implementer, string> = { frontend: '前端', backend: '后端' };
+const terminalStatuses = new Set<WorkflowRun['status']>(['completed', 'halted', 'failed', 'cancelled']);
+
+function scenarioName(scenario: Trial) {
+  return workflowTrialScenarios.find(item => item.id === scenario)?.label ?? scenario;
+}
+
+/** 判断该运行是否已经结束。 */
+export function workflowRunTerminal(run: WorkflowRun) {
+  return terminalStatuses.has(run.status);
+}
+
+/** 统一将毫秒耗时格式化为紧凑读数。 */
+export function formatWorkflowDuration(ms: number) {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`;
+  const minutes = Math.floor(ms / 60_000);
+  const seconds = Math.round((ms % 60_000) / 1000);
+  return `${minutes} 分 ${seconds} 秒`;
+}
+
+function validTimestamp(value?: string) {
+  const parsed = value ? Date.parse(value) : NaN;
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function stageDuration(stage: WorkflowStageRecord, nowMs: number) {
+  const start = validTimestamp(stage.startedAt);
+  const finished = validTimestamp(stage.finishedAt);
+  const wall = start === undefined ? 0
+    : Math.max(0, (finished ?? (stage.status === 'running' || stage.status === 'queued' ? nowMs : start)) - start);
+  const traced = stage.traces?.reduce((sum, trace) => sum + Math.max(0, trace.durationMs || 0), 0) ?? 0;
+  return Math.max(wall, traced);
+}
+
+function totalRunDuration(run: WorkflowRun, nowMs: number) {
+  const start = validTimestamp(run.createdAt);
+  const updated = validTimestamp(run.updatedAt);
+  if (start === undefined) return 0;
+  const end = workflowRunTerminal(run) ? updated ?? start : nowMs;
+  const wall = Math.max(0, end - start);
+  const longestStage = run.stages.reduce((max, stage) => Math.max(max, stageDuration(stage, nowMs)), 0);
+  return Math.max(wall, longestStage);
+}
+
+function retryKind(stage: WorkflowStageRecord): 'normal' | 'auto' | 'manual' {
+  const trigger = stage.trigger ?? '';
+  if (trigger.startsWith('手动重跑') || trigger.includes('手动重跑')) return 'manual';
+  if (trigger.startsWith('上次') || trigger.includes('自动重试')) return 'auto';
+  return 'normal';
+}
+
+function stripReviewSummary(summary: string) {
+  return summary.replace(/^【[^】]+】\s*/u, '').trim();
+}
+
+/** 按专项审查节点汇总执行轮次、耗时、结果与最近结论。 */
+export function summarizeWorkflowChecks(run: WorkflowRun, nowMs = Date.now()): WorkflowCheckSummary[] {
+  const graph = run.graphSnapshot;
+  if (!graph) return [];
+  return graph.nodes.filter(node => node.role === 'custom').map(node => {
+    const stages = run.stages.filter(stage => stage.nodeId === node.id);
+    const latest = stages.at(-1);
+    let result: WorkflowCheckResult = 'pending';
+    if (latest) {
+      if (latest.reviewPassed === true) result = 'passed';
+      else if (latest.reviewPassed === false || latest.status === 'failed' || latest.status === 'cancelled') result = 'failed';
+      else if (latest.status === 'running' || latest.status === 'queued') result = 'running';
+      else if (latest.status === 'completed') {
+        result = /未通过/u.test(latest.summary) ? 'failed' : 'passed';
+      }
+    }
+    const durationMs = stages.reduce((sum, stage) => sum + stageDuration(stage, nowMs), 0);
+    return {
+      nodeId: node.id,
+      title: node.title,
+      executions: stages.length,
+      rounds: [...new Set(stages.map(stage => Math.max(1, stage.round)))].sort((a, b) => a - b),
+      durationMs,
+      result,
+      latestSummary: stripReviewSummary(latest?.summary ?? '').slice(0, 1200)
+    };
+  });
+}
+
+function comparisonGraph(run: WorkflowRun): WorkflowGraphRecord | undefined {
+  const graph = run.graphSnapshot;
+  if (!graph) return undefined;
+  const standardRoles = ['planner', 'gate', 'frontend', 'backend', 'merge', 'reviewer', 'delivery'];
+  if (standardRoles.some(role => !graph.nodes.some(node => node.role === role))) return undefined;
+  return {
+    ...graph,
+    nodes: graph.nodes.map(node => {
+      if (node.role === 'reviewer') return { ...node, maxRounds: run.maxRounds };
+      if (node.role === 'gate') return { ...node, requireApproval: run.profileSnapshot.requirePlanApproval };
+      return node;
+    })
+  };
+}
+
+function actualOutcomeLabel(run: WorkflowRun) {
+  if (run.status === 'completed') return '交付';
+  if (run.status === 'cancelled') return '已取消';
+  if (run.status === 'failed') return '执行失败';
+  if (run.status !== 'halted') return '';
+  switch (run.haltReason) {
+    case 'contract_conflict': return '契约冲突，停止';
+    case 'repeated_error': return '重复问题，停止';
+    case 'max_rounds_exceeded': return '达到审测上限，停止';
+    case 'merge_conflict': return '合并冲突，停止';
+    case 'user_rejected': return '用户拒绝，停止';
+    case 'revision_limit': return '达到重规划上限，停止';
+    case 'route_blocked': return '需要人工处理，停止';
+    default: return '已暂停';
+  }
+}
+
+/** 将阶段记录归一成与试运行相同的路径词汇，保留重试、手动重跑和实际终止结果。 */
+export function buildActualWorkflowPath(run: WorkflowRun) {
+  const stages = run.stages;
+  const graph = run.graphSnapshot;
+  const steps: string[] = [];
+  let revisions = 0;
+  let mergePending = false;
+  let index = 0;
+
+  while (index < stages.length) {
+    const stage = stages[index];
+    if (stage.phase === 'planning') {
+      const trigger = stage.trigger ?? '';
+      const kind = retryKind(stage);
+      let label = '规划';
+      if (trigger.startsWith('人工确认时要求修改方案')) {
+        revisions += 1;
+        label = `重规划 ${revisions}`;
+      } else if (kind === 'manual') {
+        label = '手动重跑规划';
+      } else if (kind === 'auto') {
+        label = '自动重试 · 规划';
+      }
+      steps.push(label);
+
+      if (stage.status === 'completed' && run.mode !== 'review_only' && run.profileSnapshot.requirePlanApproval && kind !== 'manual') {
+        const later = stages.slice(index + 1);
+        const stoppedByGate = run.haltReason === 'user_rejected' || run.haltReason === 'revision_limit';
+        if (later.length > 0 || run.status === 'completed' || stoppedByGate) {
+          steps.push('人工确认');
+        } else if (run.status === 'awaiting_approval') {
+          steps.push('等待人工确认');
+        }
+      }
+      index += 1;
+      continue;
+    }
+
+    if (stage.phase === 'implementing' || stage.phase === 'fixing') {
+      const phase = stage.phase;
+      const round = stage.round;
+      let end = index + 1;
+      while (end < stages.length && stages[end].phase === phase && stages[end].round === round) end += 1;
+      const block = stages.slice(index, end);
+      const roles = [...new Set(block.map(item => item.role))]
+        .filter((role): role is Implementer => role === 'frontend' || role === 'backend');
+      const groups = roles.length < 2 ? [roles] : implementationGroups(graph, roles);
+      const phaseName = phase === 'fixing' ? '返工' : '实现';
+
+      for (const group of groups) {
+        const present = group.filter(role => roles.includes(role));
+        if (!present.length) continue;
+        const normalRoles = present.filter(role =>
+          block.some(stageItem => stageItem.role === role && retryKind(stageItem) === 'normal'));
+        if (normalRoles.length) {
+          steps.push(normalRoles.map(role => roleNames[role]).join('、') + phaseName);
+        }
+        for (const role of present) {
+          const roleStages = block.filter(stageItem => stageItem.role === role);
+          for (let attempt = 0; attempt < roleStages.filter(item => retryKind(item) === 'auto').length; attempt += 1) {
+            steps.push(`自动重试 · ${roleNames[role]}${phaseName}`);
+          }
+          for (let attempt = 0; attempt < roleStages.filter(item => retryKind(item) === 'manual').length; attempt += 1) {
+            steps.push(`手动重跑 · ${roleNames[role]}${phaseName}`);
+          }
+        }
+      }
+      mergePending = true;
+      index = end;
+      continue;
+    }
+
+    if (stage.phase === 'reviewing') {
+      if (mergePending) {
+        steps.push('汇总改动');
+        mergePending = false;
+      }
+      const node = graph?.nodes.find(item => item.id === stage.nodeId)
+        ?? graph?.nodes.find(item => item.role === (stage.nodeId?.startsWith('check-') ? 'custom' : 'reviewer'));
+      const base = node?.role === 'custom'
+        ? node.title
+        : node?.role === 'reviewer'
+          ? `审测 ${Math.max(1, stage.round)}`
+          : `审测 ${Math.max(1, stage.round)}`;
+      const kind = retryKind(stage);
+      steps.push(kind === 'manual' ? `手动重跑 · ${base}` : kind === 'auto' ? `自动重试 · ${base}` : base);
+      index += 1;
+      continue;
+    }
+
+    index += 1;
+  }
+
+  const outcome = actualOutcomeLabel(run);
+  if (outcome) steps.push(outcome);
+  return steps;
+}
+
+function matchPaths(expected: string[], actual: string[], allowPartialImplementation = false) {
+  const rows = expected.length + 1;
+  const cols = actual.length + 1;
+  const dp = Array.from({ length: rows }, () => new Uint16Array(cols));
+  for (let i = 1; i < rows; i += 1) {
+    for (let j = 1; j < cols; j += 1) {
+      dp[i][j] = expected[i - 1] === actual[j - 1]
+        ? dp[i - 1][j - 1] + 1
+        : Math.max(dp[i - 1][j], dp[i][j - 1]);
+    }
+  }
+  const expectedMatched = new Array<boolean>(expected.length).fill(false);
+  const actualMatched = new Array<boolean>(actual.length).fill(false);
+  let i = expected.length;
+  let j = actual.length;
+  while (i > 0 && j > 0) {
+    if (expected[i - 1] === actual[j - 1]) {
+      expectedMatched[i - 1] = true;
+      actualMatched[j - 1] = true;
+      i -= 1;
+      j -= 1;
+    } else if (dp[i - 1][j] >= dp[i][j - 1]) {
+      i -= 1;
+    } else {
+      j -= 1;
+    }
+  }
+  if (allowPartialImplementation) {
+    for (let actualIndex = 0; actualIndex < actual.length; actualIndex += 1) {
+      if (actualMatched[actualIndex]) continue;
+      const actualLabel = actual[actualIndex];
+      const phase = actualLabel.endsWith('返工') ? '返工' : actualLabel.endsWith('实现') ? '实现' : '';
+      if (!phase || actualLabel.startsWith('自动重试') || actualLabel.startsWith('手动重跑')) continue;
+      const actualRoles = actualLabel.slice(0, -phase.length).split('、');
+      const expectedIndex = expected.findIndex((label, index) =>
+        !expectedMatched[index] && label.endsWith(phase) && label !== actualLabel
+        && actualRoles.every(role => label.includes(role)));
+      if (expectedIndex >= 0) {
+        expectedMatched[expectedIndex] = true;
+        actualMatched[actualIndex] = true;
+      }
+    }
+  }
+  return { expectedMatched, actualMatched };
+}
+
+function issueOwners(issues: WorkflowReviewIssue[]) {
+  const counts = new Map<string, number>();
+  for (const issue of issues) counts.set(issue.owner, (counts.get(issue.owner) ?? 0) + 1);
+  return [...counts.entries()].map(([owner, count]) => {
+    const name = owner === 'frontend' ? '前端' : owner === 'backend' ? '后端' : '契约';
+    return `${name} ${count} 项`;
+  }).join('、');
+}
+
+function compactList(items: string[], limit = 4) {
+  const unique = [...new Set(items)];
+  if (!unique.length) return '无';
+  if (unique.length <= limit) return unique.join('、');
+  return `${unique.slice(0, limit).join('、')} 等 ${unique.length} 项`;
+}
+
+function stageRoleLabel(stage: WorkflowStageRecord, graph?: WorkflowGraphRecord) {
+  if (stage.phase === 'reviewing') {
+    const node = graph?.nodes.find(item => item.id === stage.nodeId);
+    return node?.role === 'custom' ? node.title : `审测 ${Math.max(1, stage.round)}`;
+  }
+  if (stage.phase === 'planning') return '规划';
+  const role = stage.role === 'frontend' ? '前端' : stage.role === 'backend' ? '后端' : stage.role;
+  return `${role}${stage.phase === 'fixing' ? '返工' : '实现'}`;
+}
+
+function haltDetail(run: WorkflowRun) {
+  if (run.errorMessage?.trim()) return run.errorMessage.trim();
+  switch (run.haltReason) {
+    case 'revision_limit': return '重新规划次数已用尽。';
+    case 'route_blocked': return '当前规则不允许对这些问题自动返工。';
+    case 'contract_conflict': return '审测发现前后端契约冲突，需要人工裁决。';
+    case 'repeated_error': return '连续两轮出现相同主要问题，已自动停止。';
+    case 'max_rounds_exceeded': return '已达到当前审测轮次上限。';
+    case 'merge_conflict': return '工作树合并发生文件冲突。';
+    case 'user_rejected': return '用户拒绝了规划方案。';
+    default: return run.status === 'cancelled' ? '运行已中止。' : '运行提前结束。';
+  }
+}
+
+/** 将试运行路径、实际路径、阶段来源与专项记录组织成可供界面和导出共用的诊断结果。 */
+export function diagnoseWorkflowRun(run: WorkflowRun, options: { scenario?: Trial; nowMs?: number } = {}): WorkflowRunDiagnosis {
+  const nowMs = options.nowMs ?? Date.now();
+  const requestedScenario = options.scenario ?? 'pass';
+  const scenario = requestedScenario === 'revise'
+    && (run.mode === 'review_only' || !run.profileSnapshot.requirePlanApproval)
+    ? 'pass'
+    : requestedScenario;
+  const graph = comparisonGraph(run);
+  const expectedPath = graph ? trialRoute(graph, run.mode, scenario, run.profileSnapshot) : [];
+  const actualPath = buildActualWorkflowPath(run);
+  const runEnded = workflowRunTerminal(run);
+  const { expectedMatched, actualMatched } = matchPaths(expectedPath, actualPath, !runEnded);
+  const expectedSteps = expectedPath.map((label, index) => ({
+    label,
+    status: expectedMatched[index] ? 'matched' as const : runEnded ? 'missing' as const : 'pending' as const
+  }));
+  const actualSteps = actualPath.map((label, index) => ({
+    label,
+    status: actualMatched[index] ? 'matched' as const : 'extra' as const
+  }));
+  const missing = expectedSteps.filter(step => step.status === 'missing').map(step => step.label);
+  const extra = actualSteps.filter(step => step.status === 'extra').map(step => step.label);
+  const checks = summarizeWorkflowChecks(run, nowMs);
+  const retryStages = run.stages.filter(stage => retryKind(stage) === 'auto');
+  const manualStages = run.stages.filter(stage => retryKind(stage) === 'manual');
+  const outcome = actualOutcomeLabel(run);
+  const notes: WorkflowDiagnosisNote[] = [];
+
+  if (!graph) {
+    notes.push({
+      tone: 'info',
+      title: '缺少编排图快照',
+      detail: '该历史运行没有保存完整图结构，仍可查看实际路径与阶段记录。'
+    });
+  } else if (!runEnded) {
+    notes.push({
+      tone: 'info',
+      title: '运行进行中',
+      detail: `当前已记录 ${run.stages.length} 个阶段，后续步骤会随实际执行继续更新对照。`
+    });
+  } else if (missing.length === 0 && extra.length === 0) {
+    notes.push({
+      tone: 'ok',
+      title: '与试运行假设一致',
+      detail: `实际按「${scenarioName(scenario)}」路径完成对照，结果为「${outcome || '已结束'}」。`
+    });
+  } else {
+    const expectedEnd = expectedPath.at(-1) ?? '';
+    const expectedStops = expectedEnd.includes('停止');
+    const actualStops = outcome !== '交付' && outcome !== '';
+    let detail = `多出：${compactList(extra)}。缺少：${compactList(missing)}。`;
+    if (!expectedStops && actualStops) {
+      detail = `试运行假设可交付，实际因「${outcome}」提前结束，基准中 ${compactList(missing)} 未执行。`;
+    } else if (expectedStops && outcome === '交付') {
+      detail = `试运行假设会在「${expectedEnd}」结束，实际继续完成并生成交付。`;
+    } else if (expectedStops && actualStops && expectedEnd !== outcome) {
+      detail = `试运行假设以「${expectedEnd}」结束，实际结果为「${outcome}」。`;
+    }
+    notes.push({
+      tone: actualStops && outcome === '执行失败' ? 'error' : 'warn',
+      title: `实际路径与假设有 ${missing.length + extra.length} 项差异`,
+      detail
+    });
+  }
+
+  for (const review of run.reviews) {
+    const blocking = review.issues.filter(issue => issue.severity !== 'minor');
+    if (!blocking.length) continue;
+    const sources = [...new Set(blocking.map(issue => issue.sourceTitle).filter((value): value is string => Boolean(value)))];
+    const summaries = [...new Set(blocking.map(issue => issue.summary.trim()).filter(Boolean))];
+    const fixes = run.stages.filter(stage => stage.phase === 'fixing' && stage.round === review.round);
+    const fixRoles = [...new Set(fixes.map(stage => stage.role === 'frontend' ? '前端' : stage.role === 'backend' ? '后端' : ''))]
+      .filter(Boolean);
+    notes.push({
+      tone: 'warn',
+      title: `第 ${review.round} 轮审测发现 ${blocking.length} 个待处理问题`,
+      detail: `责任分布：${issueOwners(blocking)}。${sources.length ? `问题来源：${sources.join('、')}。` : ''}${
+        summaries.length ? `问题：${compactList(summaries, 3)}。` : ''}${
+        fixRoles.length ? `已派发 ${fixRoles.join('、')} 返工。` : '该轮未派发自动返工。'}`
+    });
+  }
+
+  if (retryStages.length) {
+    notes.push({
+      tone: 'info',
+      title: `自动重试 ${retryStages.length} 次`,
+      detail: compactList(retryStages.map(stage => stageRoleLabel(stage, run.graphSnapshot)), 6)
+    });
+  }
+  if (manualStages.length) {
+    notes.push({
+      tone: 'info',
+      title: `手动重跑 ${manualStages.length} 次`,
+      detail: compactList(manualStages.map(stage => stageRoleLabel(stage, run.graphSnapshot)), 6)
+    });
+  }
+  if (runEnded && (run.status !== 'completed' || run.haltReason || run.errorMessage)) {
+    notes.push({
+      tone: run.status === 'failed' ? 'error' : run.status === 'completed' ? 'ok' : 'warn',
+      title: `运行结果：${outcome || '已结束'}`,
+      detail: run.status === 'completed' ? '最终审测通过并完成交付。' : haltDetail(run)
+    });
+  }
+
+  return {
+    scenario,
+    scenarioLabel: scenarioName(scenario),
+    expectedPath,
+    actualPath,
+    expectedSteps,
+    actualSteps,
+    deviations: missing.length + extra.length,
+    notes,
+    checks,
+    totalDurationMs: totalRunDuration(run, nowMs),
+    retryCount: retryStages.length,
+    manualRerunCount: manualStages.length,
+    outcome
+  };
+}
+
+function markdownCell(value: string) {
+  return value.replace(/\|/gu, '\\|').replace(/\s+/gu, ' ').trim();
+}
+
+function checkResultLabel(result: WorkflowCheckResult) {
+  switch (result) {
+    case 'passed': return '通过';
+    case 'failed': return '未通过';
+    case 'running': return '执行中';
+    default: return '待执行';
+  }
+}
+
+/** 生成运行导出用的实际路径与专项审查汇总，不改变运行状态。 */
+export function workflowRunAuditMarkdown(run: WorkflowRun, nowMs = Date.now()) {
+  const actual = buildActualWorkflowPath(run);
+  const checks = summarizeWorkflowChecks(run, nowMs);
+  if (!actual.length && !checks.length) return '';
+  const sections = ['## 运行诊断'];
+  sections.push('### 实际执行路径\n\n' + (actual.length ? actual.join(' → ') : '暂无阶段记录'));
+  if (checks.length) {
+    sections.push('### 专项审查汇总\n\n' +
+      '| 专项 | 结果 | 执行次数 | 耗时 |\n' +
+      '| --- | --- | ---: | ---: |\n' +
+      checks.map(check => `| ${markdownCell(check.title)} | ${checkResultLabel(check.result)} | ${check.executions} | ${formatWorkflowDuration(check.durationMs)} |`).join('\n'));
+  }
+  return sections.join('\n\n');
+}
+
+/** 供诊断界面按条件过滤可用的试运行假设。 */
+export function availableTrialScenarios(run: WorkflowRun) {
+  return workflowTrialScenarios.filter(item => item.id !== 'revise' ||
+    (run.mode !== 'review_only' && run.profileSnapshot.requirePlanApproval));
+}

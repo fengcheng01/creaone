@@ -1,0 +1,362 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { applyRouting, withReviewChecks } from "../../common/workflow-routing.ts";
+import {
+  availableTrialScenarios,
+  buildActualWorkflowPath,
+  diagnoseWorkflowRun,
+  summarizeWorkflowChecks,
+  workflowRunAuditMarkdown
+} from "../../common/workflow-diagnosis.ts";
+import {
+  DEFAULT_ORCHESTRATION_PRESETS,
+  DEFAULT_ORCHESTRATION_PROFILE
+} from "../src/utils/orchestration.ts";
+import { createFallbackWorkflowGraphsState } from "../src/utils/workflowGraph.ts";
+
+function sampleGraph() {
+  const base = createFallbackWorkflowGraphsState(
+    DEFAULT_ORCHESTRATION_PRESETS,
+    DEFAULT_ORCHESTRATION_PROFILE
+  ).graphs[0];
+  const routed = applyRouting(base, {
+    first: "independent",
+    maxRevisions: 1,
+    frontend: true,
+    backend: true
+  }, 2);
+  return withReviewChecks(routed, [{
+    id: "check-doc",
+    role: "custom",
+    type: "role",
+    title: "文档检查",
+    icon: "📄",
+    prompt: "核对使用说明与实际行为。",
+    permission: "read_only",
+    harnessId: "creaone-native",
+    modelId: "",
+    x: 0,
+    y: 0
+  }]);
+}
+
+function stageFactory() {
+  let cursor = Date.parse("2026-12-15T10:00:00.000Z");
+  return (overrides) => {
+    const duration = overrides.durationMs ?? 100;
+    const startedAt = new Date(cursor).toISOString();
+    const finishedAt = overrides.status === "running" || overrides.status === "queued"
+      ? undefined
+      : new Date(cursor + duration).toISOString();
+    cursor += duration;
+    const { durationMs, ...rest } = overrides;
+    return {
+      id: "stage-" + cursor,
+      phase: "reviewing",
+      role: "reviewer",
+      round: 1,
+      harnessId: "creaone-native",
+      modelId: "primary",
+      status: "completed",
+      summary: "",
+      startedAt,
+      finishedAt,
+      ...rest
+    };
+  };
+}
+
+function sampleRun(graph, overrides = {}) {
+  return {
+    id: "run-diagnosis",
+    sessionId: "sess-1",
+    workspaceId: "ws-1",
+    turnId: "turn-1",
+    mode: "full",
+    prompt: "核对文档并交付",
+    status: "completed",
+    currentPhase: "completed",
+    round: 1,
+    maxRounds: 2,
+    profileSnapshot: { ...DEFAULT_ORCHESTRATION_PROFILE, maxReviewRounds: 2 },
+    specMd: "# 规格书\n核对文档",
+    tasksMd: "# 任务拆解\n执行检查",
+    reviews: [],
+    stages: [],
+    finalReportMd: "完成",
+    haltReason: null,
+    checkpointIds: [],
+    errorMessage: null,
+    graphSnapshot: graph,
+    createdAt: "2026-12-15T10:00:00.000Z",
+    updatedAt: "2026-12-15T10:01:00.000Z",
+    ...overrides
+  };
+}
+
+test("首次通过的实际路径与试运行一致，专项汇总包含次数、耗时和结论", () => {
+  const graph = sampleGraph();
+  const makeStage = stageFactory();
+  const run = sampleRun(graph, {
+    stages: [
+      makeStage({
+        phase: "planning",
+        role: "planner",
+        trigger: "根据任务需求制定方案",
+        durationMs: 100
+      }),
+      makeStage({
+        phase: "implementing",
+        role: "frontend",
+        trigger: "规划已获批准，开始实现",
+        durationMs: 120
+      }),
+      makeStage({
+        phase: "implementing",
+        role: "backend",
+        trigger: "规划已获批准，开始实现",
+        durationMs: 130
+      }),
+      makeStage({
+        nodeId: "check-doc",
+        summary: "【文档检查 · 通过】文档与行为一致",
+        reviewPassed: true,
+        trigger: "实现阶段已结束，开始只读检查",
+        durationMs: 150
+      }),
+      makeStage({
+        summary: "【综合审测 · 通过】可以交付",
+        reviewPassed: true,
+        trigger: "文档检查 已提交结果",
+        durationMs: 200
+      })
+    ],
+    reviews: [{
+      round: 1,
+      passed: true,
+      summary: "文档通过，综合审测通过",
+      issues: [],
+      finishedAt: "2026-12-15T10:00:01.000Z"
+    }]
+  });
+
+  const diagnosis = diagnoseWorkflowRun(run, { scenario: "pass" });
+  assert.deepEqual(diagnosis.expectedPath, [
+    "规划",
+    "人工确认",
+    "前端、后端实现",
+    "汇总改动",
+    "文档检查",
+    "审测 1",
+    "交付"
+  ]);
+  assert.deepEqual(diagnosis.actualPath, diagnosis.expectedPath);
+  assert.equal(diagnosis.deviations, 0);
+  assert.equal(diagnosis.expectedSteps.every(step => step.status === "matched"), true);
+  assert.equal(diagnosis.actualSteps.every(step => step.status === "matched"), true);
+  assert.equal(diagnosis.notes[0].tone, "ok");
+  assert.equal(diagnosis.notes[0].title, "与试运行假设一致");
+  assert.deepEqual(diagnosis.checks, [{
+    nodeId: "check-doc",
+    title: "文档检查",
+    executions: 1,
+    rounds: [1],
+    durationMs: 150,
+    result: "passed",
+    latestSummary: "文档与行为一致"
+  }]);
+
+  const audit = workflowRunAuditMarkdown(run, Date.parse("2026-12-15T10:02:00.000Z"));
+  assert.match(audit, /## 运行诊断/u);
+  assert.match(audit, /规划 → 人工确认 → 前端、后端实现/u);
+  assert.match(audit, /\| 文档检查 \| 通过 \| 1 \| 150 ms \|/u);
+});
+
+test("专项阻塞触发返工后按前端假设对齐，解释来源、责任方和两轮耗时", () => {
+  const graph = sampleGraph();
+  const makeStage = stageFactory();
+  const run = sampleRun(graph, {
+    round: 2,
+    profileSnapshot: { ...DEFAULT_ORCHESTRATION_PROFILE, requirePlanApproval: false, maxReviewRounds: 2 },
+    stages: [
+      makeStage({ phase: "planning", role: "planner", trigger: "已关闭人工确认，按规划实现" }),
+      makeStage({ phase: "implementing", role: "frontend", trigger: "已关闭人工确认，按规划实现" }),
+      makeStage({ phase: "implementing", role: "backend", trigger: "已关闭人工确认，按规划实现" }),
+      makeStage({
+        nodeId: "check-doc",
+        round: 1,
+        summary: "【文档检查 · 未通过】缺少示例",
+        reviewPassed: false,
+        durationMs: 80
+      }),
+      makeStage({
+        round: 1,
+        summary: "【综合审测 · 未通过】等待修复",
+        reviewPassed: false,
+        durationMs: 90
+      }),
+      makeStage({
+        phase: "fixing",
+        role: "frontend",
+        round: 1,
+        trigger: "返工依据 · 文档检查 · 缺少示例",
+        durationMs: 110
+      }),
+      makeStage({
+        nodeId: "check-doc",
+        round: 2,
+        summary: "【文档检查 · 通过】示例已补齐",
+        reviewPassed: true,
+        durationMs: 70
+      }),
+      makeStage({
+        round: 2,
+        summary: "【综合审测 · 通过】可以交付",
+        reviewPassed: true,
+        durationMs: 60
+      })
+    ],
+    reviews: [
+      {
+        round: 1,
+        passed: false,
+        summary: "文档检查未通过",
+        issues: [{
+          id: "check-doc/0/missing-doc",
+          severity: "major",
+          owner: "frontend",
+          summary: "缺少示例",
+          sourceTitle: "文档检查"
+        }],
+        finishedAt: "2026-12-15T10:00:00.500Z"
+      },
+      {
+        round: 2,
+        passed: true,
+        summary: "通过",
+        issues: [],
+        finishedAt: "2026-12-15T10:00:01.000Z"
+      }
+    ]
+  });
+
+  const diagnosis = diagnoseWorkflowRun(run, { scenario: "frontend" });
+  assert.deepEqual(diagnosis.expectedPath, [
+    "规划",
+    "前端、后端实现",
+    "汇总改动",
+    "文档检查",
+    "审测 1",
+    "前端返工",
+    "汇总改动",
+    "文档检查",
+    "审测 2",
+    "交付"
+  ]);
+  assert.deepEqual(diagnosis.actualPath, diagnosis.expectedPath);
+  assert.equal(diagnosis.deviations, 0);
+  const rework = diagnosis.notes.find(note => note.title.includes("第 1 轮审测"));
+  assert.ok(rework);
+  assert.match(rework.detail, /责任分布：前端 1 项/u);
+  assert.match(rework.detail, /问题来源：文档检查/u);
+  assert.match(rework.detail, /已派发 前端 返工/u);
+  assert.equal(diagnosis.checks[0].executions, 2);
+  assert.equal(diagnosis.checks[0].durationMs, 150);
+  assert.deepEqual(diagnosis.checks[0].rounds, [1, 2]);
+  assert.equal(diagnosis.checks[0].result, "passed");
+});
+
+test("偏差解释区分基准未发生与实际新增，并统计自动重试和手动重跑", () => {
+  const graph = sampleGraph();
+  const makeStage = stageFactory();
+  const run = sampleRun(graph, {
+    stages: [
+      makeStage({
+        phase: "planning",
+        role: "planner",
+        status: "failed",
+        summary: "输出为空",
+        trigger: "根据任务需求制定方案"
+      }),
+      makeStage({
+        phase: "planning",
+        role: "planner",
+        trigger: "上次执行失败或输出无效，自动重试"
+      }),
+      makeStage({
+        phase: "implementing",
+        role: "frontend",
+        trigger: "规划已获批准，开始实现"
+      }),
+      makeStage({
+        phase: "implementing",
+        role: "backend",
+        trigger: "规划已获批准，开始实现"
+      }),
+      makeStage({
+        nodeId: "check-doc",
+        summary: "【文档检查 · 通过】正常",
+        reviewPassed: true
+      }),
+      makeStage({
+        summary: "【综合审测 · 通过】正常",
+        reviewPassed: true
+      }),
+      makeStage({
+        summary: "【综合审测 · 通过】手动重跑",
+        reviewPassed: true,
+        trigger: "手动重跑审测 · 直接审查当前工作区"
+      })
+    ],
+    reviews: [{ round: 1, passed: true, summary: "通过", issues: [], finishedAt: "2026-12-15T10:00:02.000Z" }]
+  });
+
+  assert.deepEqual(buildActualWorkflowPath(run), [
+    "规划",
+    "自动重试 · 规划",
+    "人工确认",
+    "前端、后端实现",
+    "汇总改动",
+    "文档检查",
+    "审测 1",
+    "手动重跑 · 审测 1",
+    "交付"
+  ]);
+
+  const diagnosis = diagnoseWorkflowRun(run, { scenario: "contract" });
+  assert.ok(diagnosis.deviations > 0);
+  assert.equal(diagnosis.retryCount, 1);
+  assert.equal(diagnosis.manualRerunCount, 1);
+  assert.match(diagnosis.notes[0].detail, /试运行假设会在「契约冲突，停止」结束/u);
+  assert.match(diagnosis.notes.find(note => note.title.includes("自动重试")).detail, /规划/u);
+  assert.match(diagnosis.notes.find(note => note.title.includes("手动重跑")).detail, /审测 1/u);
+  assert.deepEqual(summarizeWorkflowChecks(run).map(check => check.executions), [1]);
+});
+
+test("进行中的运行保留待执行步骤，历史缺图回退到实际路径", () => {
+  const graph = sampleGraph();
+  const makeStage = stageFactory();
+  const active = sampleRun(graph, {
+    status: "implementing",
+    currentPhase: "implementing",
+    profileSnapshot: { ...DEFAULT_ORCHESTRATION_PROFILE, requirePlanApproval: false },
+    stages: [
+      makeStage({ phase: "planning", role: "planner", trigger: "已关闭人工确认，按规划实现" }),
+      makeStage({ phase: "implementing", role: "frontend", status: "running", trigger: "已关闭人工确认，按规划实现" })
+    ]
+  });
+  const running = diagnoseWorkflowRun(active, { scenario: "pass", nowMs: Date.parse("2026-12-15T10:05:00.000Z") });
+  assert.equal(running.deviations, 0);
+  assert.equal(running.expectedSteps.some(step => step.status === "pending"), true);
+  assert.equal(running.expectedSteps.some(step => step.status === "missing"), false);
+  assert.equal(running.notes[0].title, "运行进行中");
+
+  const legacy = sampleRun(undefined, { graphSnapshot: undefined, stages: [] });
+  const fallback = diagnoseWorkflowRun(legacy);
+  assert.deepEqual(fallback.expectedPath, []);
+  assert.deepEqual(fallback.actualPath, ["交付"]);
+  assert.equal(fallback.notes[0].title, "缺少编排图快照");
+  assert.equal(availableTrialScenarios(legacy).some(item => item.id === "revise"), true);
+  const reviewOnly = sampleRun(graph, { mode: "review_only", profileSnapshot: { ...DEFAULT_ORCHESTRATION_PROFILE, requirePlanApproval: true } });
+  assert.equal(availableTrialScenarios(reviewOnly).some(item => item.id === "revise"), false);
+});

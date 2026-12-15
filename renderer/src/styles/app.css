@@ -9480,3 +9480,89 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 }
 .telemetry-context-btn { white-space: nowrap; }
 .telemetry-bar { font-variant-numeric: tabular-nums; }
+
+/* 运行抽屉：试运行与实际路径对照、专项汇总。 */
+.studio-drawer-tabs { flex-wrap: wrap; }
+.studio-drawer-tab { flex: 1 1 62px; white-space: nowrap; }
+.studio-drawer-heartbeat { flex: 0 0 100%; justify-content: flex-end; margin-left: 0; min-height: 16px; }
+
+.workflow-diagnosis { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.diagnosis-head-card {
+  display: grid; gap: 7px; padding: 10px; border-radius: var(--radius-md);
+  background: var(--bg-shell); border: 1px solid var(--border-hairline);
+}
+.diagnosis-head-card label { display: grid; gap: 5px; font-size: 11px; font-weight: 700; color: var(--text-secondary); }
+.diagnosis-head-card select {
+  width: 100%; padding: 6px 8px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong);
+  background: var(--bg-panel); color: var(--text-primary); font-size: 12px;
+}
+.diagnosis-head-card p, .diagnosis-empty { margin: 0; font-size: 11.5px; line-height: 1.6; color: var(--text-muted); overflow-wrap: anywhere; }
+.diagnosis-empty { padding: 12px; border: 1px dashed var(--border-strong); border-radius: var(--radius-md); background: var(--bg-shell); }
+.diagnosis-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.diagnosis-metrics > div {
+  display: grid; gap: 3px; min-width: 0; padding: 8px 6px; border-radius: var(--radius-sm);
+  background: var(--bg-shell); border: 1px solid var(--border-hairline);
+}
+.diagnosis-metrics span { font-size: 10px; color: var(--text-muted); }
+.diagnosis-metrics strong { font-size: 12px; color: var(--text-primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.diagnosis-path-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: start; }
+.diagnosis-path-grid > section { min-width: 0; display: grid; gap: 7px; }
+.diagnosis-path-title { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+.diagnosis-path-title strong { font-size: 12px; color: var(--text-primary); }
+.diagnosis-path-title span { font-size: 10px; color: var(--text-muted); text-align: right; overflow-wrap: anywhere; }
+.diagnosis-step-list { list-style: none; display: flex; flex-direction: column; gap: 5px; margin: 0; padding: 0; }
+.diagnosis-step-list li {
+  display: flex; align-items: flex-start; gap: 6px; min-width: 0; padding: 6px 7px;
+  border: 1px solid var(--border-hairline); border-radius: 6px; background: var(--bg-elevated);
+  font-size: 11.5px; line-height: 1.45; color: var(--text-secondary); overflow-wrap: anywhere;
+}
+.diagnosis-step-list li i {
+  width: 16px; height: 16px; flex-shrink: 0; display: inline-grid; place-items: center;
+  border-radius: 50%; font-size: 9.5px; font-style: normal; font-weight: 700;
+  color: var(--text-muted); background: var(--bg-muted);
+}
+.diagnosis-step-list li.is-matched { border-color: color-mix(in srgb, var(--green) 32%, var(--border-hairline)); }
+.diagnosis-step-list li.is-matched i { color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); }
+.diagnosis-step-list li.is-extra {
+  border-color: color-mix(in srgb, var(--amber) 48%, var(--border-hairline));
+  background: color-mix(in srgb, var(--amber) 8%, var(--bg-elevated)); color: var(--text-primary);
+}
+.diagnosis-step-list li.is-extra i { color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, transparent); }
+.diagnosis-step-list li.is-missing {
+  border-color: color-mix(in srgb, var(--amber) 38%, var(--border-hairline));
+  background: color-mix(in srgb, var(--amber) 5%, var(--bg-elevated));
+}
+.diagnosis-step-list li.is-missing i { color: var(--amber); background: color-mix(in srgb, var(--amber) 12%, transparent); }
+.diagnosis-step-list li.is-pending { border-style: dashed; color: var(--text-muted); }
+.diagnosis-legend { display: flex; flex-wrap: wrap; gap: 8px 12px; font-size: 10.5px; color: var(--text-muted); }
+.diagnosis-legend span { display: inline-flex; align-items: center; gap: 4px; }
+.diagnosis-legend i { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
+.diagnosis-legend i.matched { background: var(--green); }
+.diagnosis-legend i.extra, .diagnosis-legend i.missing { background: var(--amber); }
+.diagnosis-legend i.pending { background: transparent; border: 1px solid var(--text-muted); }
+.diagnosis-section { display: grid; gap: 8px; min-width: 0; }
+.diagnosis-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.diagnosis-section-head strong { font-size: 12px; color: var(--text-primary); }
+.diagnosis-section-head span { font-size: 10.5px; color: var(--text-muted); text-align: right; }
+.diagnosis-notes, .diagnosis-checks { display: grid; gap: 6px; }
+.diagnosis-note {
+  display: grid; gap: 3px; padding: 8px 9px; border-radius: 7px;
+  border-left: 2px solid var(--accent); background: var(--bg-shell);
+}
+.diagnosis-note strong { font-size: 11.5px; color: var(--text-primary); }
+.diagnosis-note p { margin: 0; font-size: 11px; line-height: 1.55; color: var(--text-secondary); overflow-wrap: anywhere; }
+.diagnosis-note.tone-ok { border-left-color: var(--green); }
+.diagnosis-note.tone-warn { border-left-color: var(--amber); background: color-mix(in srgb, var(--amber) 4%, var(--bg-shell)); }
+.diagnosis-note.tone-error { border-left-color: var(--red); background: color-mix(in srgb, var(--red) 4%, var(--bg-shell)); }
+.diagnosis-check {
+  display: grid; gap: 5px; padding: 9px; border-radius: 7px;
+  border: 1px solid var(--border-hairline); background: var(--bg-shell); min-width: 0;
+}
+.diagnosis-check-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.diagnosis-check-head strong { font-size: 12px; color: var(--text-primary); overflow-wrap: anywhere; }
+.diagnosis-check-result { flex-shrink: 0; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; color: var(--text-secondary); background: var(--bg-muted); }
+.diagnosis-check-result.is-passed { color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); }
+.diagnosis-check-result.is-failed { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
+.diagnosis-check-result.is-running { color: var(--accent); background: var(--accent-soft); }
+.diagnosis-check-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 10.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.diagnosis-check p { margin: 1px 0 0; font-size: 11px; line-height: 1.55; color: var(--text-secondary); overflow-wrap: anywhere; }

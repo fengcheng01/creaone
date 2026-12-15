@@ -12,6 +12,7 @@ import type {
 import { ApiError, apiError } from '../shared/errors.ts';
 import { mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles } from '../shared/orchestration-profile.ts';
 import { fixTargets, implementationGroups, participants, remainingRevisions, reviewChecks, type Implementer as ImplementationRole } from '../../common/workflow-routing.ts';
+import { workflowRunAuditMarkdown } from '../../common/workflow-diagnosis.ts';
 import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
 import { detectGitRepo } from '../storage/git-checkpoints.ts';
@@ -1143,11 +1144,13 @@ export class WorkflowPipelineEngine {
       const title = run.graphSnapshot?.nodes.find(node => node.id === stage.nodeId)?.title ?? orchestrationRoleNames[stage.role];
       return '- ' + title + ' · ' + stage.trigger;
     });
+    const audit = workflowRunAuditMarkdown(run);
     const markdown = [
       '# 多 Agent 编排流水线', '## 用户需求\n\n' + run.prompt,
       '## 规格书\n\n' + (run.specMd || '暂无规格书'),
       '## 任务拆解\n\n' + (run.tasksMd || '暂无任务拆解'),
       ...(triggers.length ? ['## 执行依据\n\n' + triggers.join('\n')] : []),
+      ...(audit ? [audit] : []),
       '## 审测记录\n\n' + (run.reviews.map(reviewMarkdown).join('\n\n') || '暂无审测记录'),
       run.finalReportMd || '## 终审报告\n\n暂无终审报告',
     ].join('\n\n') + '\n';

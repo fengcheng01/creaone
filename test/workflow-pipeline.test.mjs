@@ -1022,7 +1022,10 @@ test('只读专项逐一执行，综合审测不能覆盖专项阻塞，返工�
   assert.equal(done.reviews[0].issues[0].sourceTitle, '文档检查');
   assert.match(done.stages[3].trigger, /文档检查.*补齐校验/u);
   const route = f.workflow + done.id;
-  assert.match((await f.api(route + '/export')).data.markdown, /执行依据[\s\S]*性能审查/u);
+  const exported = (await f.api(route + '/export')).data.markdown;
+  assert.match(exported, /执行依据[\s\S]*性能审查/u);
+  assert.match(exported, /## 运行诊断[\s\S]*### 实际执行路径[\s\S]*文档检查 → 性能审查 → 审测 1 → 后端返工/u);
+  assert.match(exported, /### 专项审查汇总[\s\S]*\| 文档检查 \| 通过 \| 2 \|[\s\S]*\| 性能审查 \| 通过 \| 2 \|/u);
   const replay = await f.api(route + '/stages/reviewer/retry', 'POST', {});
   assert.deepEqual(replay.data.run.stages.slice(-3).map(stage => stage.nodeId), ['check-0', 'check-1', 'n-review']);
 });

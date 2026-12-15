@@ -28,6 +28,7 @@ import {
   resolveStudioEngineColor,
   type WorkflowRunVisualProjection
 } from "../../utils/workflowGraph";
+import { RunDiagnosisPanel } from "./RunDiagnosisPanel";
 
 interface NodeInspectorDrawerProps {
   routed: boolean;
@@ -59,7 +60,7 @@ interface NodeInspectorDrawerProps {
   retryingStage?: boolean;
 }
 
-type RuntimeDrawerTab = "trace" | "output" | "diff";
+type RuntimeDrawerTab = "trace" | "output" | "diff" | "diagnosis";
 
 /** 标注只用于展示、不改变执行的编辑项 */
 function ReadonlyNote({ children }: { children: React.ReactNode }) {
@@ -281,7 +282,12 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   // 1. 运行态抽屉头部文案
   let headerTitle = "节点检查器";
   let headerSubtitle = "点击画布节点或连线查看详情";
-  if (mode === "runtime" && runtimeNode) {
+  if (mode === "runtime" && runtimeTab === "diagnosis") {
+    headerTitle = "🧭 运行路径对照";
+    headerSubtitle = activeRun
+      ? `试运行与实际执行 · Round ${activeRun.round}/${activeRun.maxRounds}`
+      : "当前会话暂无流水线记录";
+  } else if (mode === "runtime" && runtimeNode) {
     const engMeta = resolveStudioEngineColor(runtimeNode.harnessId, harnesses);
     headerTitle = `${runtimeNode.icon} ${runtimeNode.title}`;
     headerSubtitle = `${engMeta.name} · ${runtimeNode.modelId || "默认模型"}`;
@@ -329,8 +335,10 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             aria-selected={runtimeTab === "trace"}
             className={`studio-drawer-tab ${runtimeTab === "trace" ? "active" : ""}`}
             onClick={() => setRuntimeTab("trace")}
+            aria-label="三泳道轨迹"
+            title="三泳道轨迹"
           >
-            📊 三泳道轨迹
+            📊 轨迹
           </button>
           <button
             type="button"
@@ -338,8 +346,10 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             aria-selected={runtimeTab === "output"}
             className={`studio-drawer-tab ${runtimeTab === "output" ? "active" : ""}`}
             onClick={() => setRuntimeTab("output")}
+            aria-label="实时输出"
+            title="实时输出"
           >
-            📝 实时输出
+            📝 输出
           </button>
           <button
             type="button"
@@ -347,8 +357,21 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             aria-selected={runtimeTab === "diff"}
             className={`studio-drawer-tab ${runtimeTab === "diff" ? "active" : ""}`}
             onClick={() => setRuntimeTab("diff")}
+            aria-label="变更与 Diff"
+            title="变更与 Diff"
           >
-            🌿 变更 & Diff
+            🌿 变更
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={runtimeTab === "diagnosis"}
+            className={`studio-drawer-tab ${runtimeTab === "diagnosis" ? "active" : ""}`}
+            onClick={() => setRuntimeTab("diagnosis")}
+            aria-label="运行路径对照"
+            title="运行路径对照"
+          >
+            🧭 对照
           </button>
           {activeRun && (
             <span
@@ -364,7 +387,12 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
 
       <div className="studio-drawer-body">
         {/* ===================== 运行态内容 ===================== */}
-        {mode === "runtime" && runtimeNode && (
+        {mode === "runtime" && runtimeTab === "diagnosis" && (
+          activeRun
+            ? <RunDiagnosisPanel run={activeRun} nowMs={nowTick} />
+            : <div className="diagnosis-empty">当前会话还没有可对照的运行记录。</div>
+        )}
+        {mode === "runtime" && runtimeTab !== "diagnosis" && runtimeNode && (
           <>
             {runtimeVisual?.reason && <div className="node-reason">
               <strong>执行依据</strong>{runtimeVisual.reason}
