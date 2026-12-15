@@ -6,6 +6,7 @@ import test from 'node:test';
 import { Store } from '../src/storage/db.ts';
 import { inflateRawSync, deflateRawSync } from 'node:zlib';
 import { artifactPage, cachedTableExport } from '../src/storage/artifact-blocks.ts';
+import { SeekIndex } from '../src/storage/artifact-seek.ts';
 import { indexLogs } from '../src/storage/log-search.ts';
 import { largeText } from '../src/storage/artifact-text.ts';
 import { formatToolText, toolPageOffsets } from '../common/tool-text.ts';
@@ -375,4 +376,28 @@ test('长行差异回翻跨过环形缓冲区边界，已覆盖的页按字节�
   }
   assert.equal(read('diff', 'wrap', 0, params).text, short);
   assert.equal(count(), 0);
+});
+
+test('远页重放使用有界 LRU 缓存，重复回看不重新打开读取游标', t => {
+  const { store, id, read } = fixture(t);
+  const lines = Array.from({ length: 120000 }, (_, i) =>
+    `+page cache line ${String(i).padStart(6, '0')} abcdefghijklmnopqrstuvwxyz\n`);
+  store.run("INSERT INTO file_snapshots VALUES('cache',?,'t','cache.ts',1,'','hash',NULL,NULL,1,0,?,0,?)",
+    id, lines.join(''), new Date().toISOString());
+  const params = { source: 'file_snapshot', path: 'cache.ts' };
+  const { pages } = read('diff', 'cache', 'last', params);
+  assert.ok(pages > 400);
+
+  const replay = t.mock.method(SeekIndex.prototype, 'read');
+  const first = read('diff', 'cache', 10, params);
+  const second = read('diff', 'cache', 20, params);
+  assert.deepEqual(read('diff', 'cache', 10, params), first);
+  assert.deepEqual(read('diff', 'cache', 20, params), second);
+  assert.equal(replay.mock.calls.length, 2);
+
+  // 再次访问 10 后会把它移到最新位置；写入 15 个新页后，20 成为最旧项并被淘汰。
+  read('diff', 'cache', 10, params);
+  for (let page = 30; page < 45; page++) read('diff', 'cache', page, params);
+  assert.deepEqual(read('diff', 'cache', 20, params), second);
+  assert.equal(replay.mock.calls.length, 18);
 });

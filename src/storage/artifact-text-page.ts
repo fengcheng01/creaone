@@ -114,12 +114,15 @@ function diffOffsets(text: string, check?: () => void) {
 // 复用固定大小的环形缓冲区。按 UTF-16 码元记录位置，避免字符串切片长期引用解码块。
 const windowPages = 256;
 const windowChars = 2 * 1024 * 1024;
+const distantPageCache = 16;
 
 class TailWindow {
   readonly version: number;
   readonly index: SeekIndex;
   private readonly buffer = Buffer.allocUnsafeSlow(windowChars * 2);
   private readonly starts = new Float64Array(windowPages);
+  // 用户常在前几页、中间和末尾之间来回跳。只缓存按需重放过的远页，固定容量避免长期持有整份正文。
+  private readonly recent = new Map<number, string>();
   private end = 0;
   pages = 0;
 
@@ -147,6 +150,20 @@ class TailWindow {
     const stop = offset + (end - start) * 2;
     const text = this.buffer.toString('utf16le', offset, stop);
     return (stop > this.buffer.length ? text + this.buffer.toString('utf16le', 0, stop - this.buffer.length) : text).toWellFormed();
+  }
+
+  cached(page: number) {
+    const text = this.recent.get(page);
+    if (text === undefined) return;
+    this.recent.delete(page);
+    this.recent.set(page, text);
+    return text;
+  }
+
+  remember(page: number, text: string) {
+    this.recent.delete(page);
+    this.recent.set(page, text);
+    if (this.recent.size > distantPageCache) this.recent.delete(this.recent.keys().next().value!);
   }
 }
 
@@ -220,8 +237,14 @@ export function textPage(store: DatabaseConnection, sessionId: string, kind: 'ou
         const text = window.read(last ? window.pages - 1 : page);
         if (text !== undefined) return { pages: window.pages, text };
         if (page >= window.pages) throw invalid();
-        const distant = window.index.read(store, key, page, check);
-        if (distant !== undefined && window.version === revision(store)) return { pages: window.pages, text: distant };
+        const target = last ? window.pages - 1 : page;
+        const cached = window.cached(target);
+        if (cached !== undefined) return { pages: window.pages, text: cached };
+        const distant = window.index.read(store, key, target, check);
+        if (distant !== undefined && window.version === revision(store)) {
+          window.remember(target, distant);
+          return { pages: window.pages, text: distant };
+        }
       }
     }
   }

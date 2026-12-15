@@ -12,6 +12,7 @@ app.setPath('sessionData', home);
 const lastPage = process.argv.includes('--last');
 const distinct = lastPage || process.argv.includes('--distinct');
 const adaptive = process.argv.includes('--adaptive');
+const revisit = lastPage && process.argv.includes('--revisit');
 const mib = bytes => +(bytes / 1048576).toFixed(1);
 
 function seed() {
@@ -71,7 +72,7 @@ void app.whenReady().then(async () => {
       return { end: lastPage ? result.text : undefined, pages: result.pages, ms: frames[0].ms, completeMs: Math.round(performance.now() - start) };
     }));
     clearInterval(timer);
-    let backMs, distantMs;
+    let backMs, distantMs, revisitColdMs, revisitWarmMs, revisitPages;
     if (lastPage) {
       const back = performance.now();
       for (const [i, item] of requests.entries()) {
@@ -95,6 +96,25 @@ void app.whenReady().then(async () => {
       try { assert.equal(db.get('SELECT count(*) AS n FROM artifact_blocks').n, 0); }
       finally { db.close(); }
     }
+    if (revisit) {
+      const hot = requests.map((item, i) => Array.from({ length: 8 }, (_, slot) => {
+        const span = Math.max(1, first[i].pages - 512);
+        return Math.floor(span * (slot + 1) / 9);
+      }));
+      revisitPages = hot.reduce((sum, pages) => sum + pages.length, 0);
+      const cold = performance.now();
+      for (const [i, item] of requests.entries()) {
+        for (const n of hot[i]) assert.ok((await page(item, n)).text.includes('构建通过'));
+      }
+      revisitColdMs = +(performance.now() - cold).toFixed(2);
+      const warm = performance.now();
+      for (let round = 0; round < 24; round++) {
+        for (const [i, item] of requests.entries()) {
+          for (const n of hot[i]) await page(item, n);
+        }
+      }
+      revisitWarmMs = +(performance.now() - warm).toFixed(2);
+    }
     for (const [i, item] of requests.entries()) {
       if (lastPage) await page(item, 0);
       const last = await page(item, first[i].pages - 1);
@@ -108,7 +128,7 @@ void app.whenReady().then(async () => {
     }
     console.log(process.platform, process.arch, process.versions.electron, JSON.stringify({
       distinct, lastPage, adaptive, backMs, distantMs, dataMiB: mib(bytes), beforeMiB: mib(before),
-      peakMiB: mib(peak), deltaMiB: mib(peak - before), first,
+      peakMiB: mib(peak), deltaMiB: mib(peak - before), revisitPages, revisitColdMs, revisitWarmMs, first,
     }));
   } finally {
     clearInterval(timer);
