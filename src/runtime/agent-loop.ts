@@ -92,6 +92,7 @@ interface Turn {
 
 interface ActiveTurn {
   turnId: string;
+  acceptsInstruction: (input: Input<'message'>) => boolean;
   controller: AbortController;
   task: Promise<void>;
 }
@@ -121,7 +122,7 @@ function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq: number
   return events.flatMap<{ role: 'user' | 'assistant'; content: string; turnId: string }>(event => {
     const { seq, type, payload } = event;
     if (seq <= compactedBeforeSeq || typeof payload.content !== 'string') return [];
-    const role = type === 'user_message' ? 'user' : type === 'assistant_message' ? 'assistant' : undefined;
+    const role = type === 'user_message' || type === 'turn_instruction' ? 'user' : type === 'assistant_message' ? 'assistant' : undefined;
     if (!role) return [];
     let content = payload.content;
     if (role === 'user' && Array.isArray(payload.attachments)) {
@@ -151,9 +152,12 @@ export class AgentLoop {
   private readonly shutdown = new AbortController();
   readonly gate: PermissionGate;
   readonly budgets?: TaskBudgets;
+  private readonly takeInstruction?: (sessionId: string, turnId: string) => string | undefined;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
-    projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, budgets?: TaskBudgets) {
+    projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, budgets?: TaskBudgets,
+    takeInstruction?: (sessionId: string, turnId: string) => string | undefined) {
+    this.takeInstruction = takeInstruction;
     this.budgets = budgets;
     this.store = store;
     this.snapshots = snapshots;
@@ -173,6 +177,11 @@ export class AgentLoop {
 
   activeTurnId(sessionId: string) {
     return this.active.get(sessionId)?.turnId;
+  }
+
+  acceptsInstruction(sessionId: string, turnId: string, input: Input<'message'>) {
+    const active = this.active.get(sessionId);
+    return active?.turnId === turnId && active.acceptsInstruction(input);
   }
 
   start(sessionId: string, input: Input<'message'>, options: NativeTurnOptions = {}) {
@@ -253,7 +262,13 @@ export class AgentLoop {
       this.budgets ? this.budgets.track({ sessionId, turnId }, turn.executionSignal, false, run) : run())
       .catch(() => this.publish('turn_error', { sessionId, turnId, code: 50001, message: '无法保存轮次事件' }))
       .finally(() => this.active.delete(sessionId));
-    this.active.set(sessionId, { turnId, controller, task });
+    this.active.set(sessionId, { turnId, controller, task,
+      acceptsInstruction: next => !turn.executionSignal.aborted &&
+        (!next.harnessId || next.harnessId === NATIVE_HARNESS) &&
+        (!next.modelId || next.modelId === model.id) && (!next.providerId || next.providerId === model.provider.id) &&
+        (!next.scene || next.scene === session.scene) && (!next.reasoning || next.reasoning === input.reasoning) &&
+        next.permissionMode === session.permissionMode,
+    });
     return { turnId, accepted: true as const };
   }
 
@@ -474,11 +489,19 @@ export class AgentLoop {
         text += delta;
         this.publish('text_delta', { ...scope, delta });
       };
-      const streamStep = async (_step: number, stepTools: ToolSet | undefined, separateOnStart: boolean) => {
+      let afterTools = false;
+      const streamStep = async (step: number, stepTools: ToolSet | undefined, separateOnStart: boolean) => {
         stats = { ...stats, steps: stats.steps + 1 };
         for (let streamRetries = 0; ;) {
           signal.throwIfAborted();
           await this.budgets?.before(scope, 'main', signal);
+          signal.throwIfAborted();
+          // 仅在工具返回后的正常模型步骤接收。网络重试沿用同一份消息，步数耗尽后的汇总不接收。
+          if (afterTools && step < maxSteps) {
+            afterTools = false;
+            const instruction = this.takeInstruction?.(sessionId, turnId);
+            if (instruction) messages.push({ role: 'user', content: instruction });
+          }
           executedCallIds.clear();
           const stepStartMs = performance.now();
           const modelIdleTimeoutMs = 180_000;
@@ -590,7 +613,7 @@ export class AgentLoop {
               throw new ApiError(50001, '模型响应超时，请稍后重试');
             }
             const failureKind = classifyProviderError(error);
-            if (!imageFallbackApplied && imageParts.length > 0 && _step === 0 && !signal.aborted &&
+            if (!imageFallbackApplied && imageParts.length > 0 && step === 0 && !signal.aborted &&
               !toolCount && !stepText && !stepReasoning && failureKind === 'unsupported_vision') {
               imageFallbackApplied = true;
               messages[currentUserMessageIndex] = {
@@ -621,6 +644,7 @@ export class AgentLoop {
         lastMetricsMs = performance.now();
         if (toolCount) {
           messages.push(...(await result.response).messages);
+          afterTools = true;
           retries = 0;
           lengthContinuations = 0;
           nextSeparate = true;

@@ -22,11 +22,16 @@ async function fixture(t) {
   const rootPath = join(dir, 'work');
   mkdirSync(rootPath);
   const seen = [];
+  const requests = [];
   const hold = Promise.withResolvers();
-  const model = await startFakeModel({ async respond({ task, toolCount, write }) {
+  const model = await startFakeModel({ async respond({ body, task, toolCount, write }) {
+    requests.push(body.messages);
     seen.push(task);
     if (task === '等待') await hold.promise;
-    if (task === '申请写入' && !toolCount) writeToolCalls(write, ['write_file', { path: 'test.md', content: 'ok' }]);
+    if (task === '查看目录' && !toolCount) {
+      await hold.promise;
+      writeToolCalls(write, ['list_dir', { path: '.' }]);
+    } else if (task === '申请写入' && !toolCount) writeToolCalls(write, ['write_file', { path: 'test.md', content: 'ok' }]);
     else write({ content: '已完成' }, 'stop');
     return true;
   } });
@@ -52,12 +57,110 @@ async function fixture(t) {
   const path = await session('指令队列');
   const queue = path + '/queue';
   return {
-    api, path, seen, session, release: hold.resolve, databasePath: join(dir, 'data', 'creaone.sqlite'),
+    api, path, seen, requests, session, release: hold.resolve, databasePath: join(dir, 'data', 'creaone.sqlite'),
     restart: async () => { await runtime.close(); runtime = await start(); },
     get: () => api(queue), add: (content, extra) => api(queue, { content, ...extra }),
     edit: (q, op, extra, code) => api(queue, { revision: q.revision, op, ...extra }, 'PATCH', code),
   };
 }
+
+test('本轮补充仅在工具返回后接收一次，保留普通队列顺序和后续上下文', async t => {
+  const { api, path, seen, requests, get, add, edit, release } = await fixture(t);
+  const { turnId } = await api(path + '/messages', { content: '查看目录' });
+  await add('正常排队');
+  const q = await add('只列名称');
+  const id = q.items[1].id;
+  await edit(q, 'supplement', { id, turnId: 'expired' }, 40301);
+  const marked = await edit(q, 'supplement', { id, turnId });
+  assert.equal(marked.items[1].targetTurnId, turnId);
+  await edit(marked, 'supplement', { id: q.items[0].id, turnId }, 40301);
+  release();
+  await until(async () => seen.length >= 3 || (await get()).paused);
+  assert.deepEqual(seen, ['查看目录', '只列名称', '正常排队']);
+  assert.equal(requests[1].at(-2).role, 'tool');
+  assert.equal(requests[1].at(-1).role, 'user');
+  assert.equal(requests[2].filter(m => m.content === '只列名称').length, 1);
+  const events = await api(path + '/events');
+  assert.deepEqual(events.filter(e => e.type === 'turn_instruction').map(e => e.payload.turnId), [turnId]);
+  assert.equal(events.filter(e => e.type === 'user_message').length, 2);
+  assert.deepEqual((await get()).items, []);
+});
+
+test('没有下一工具步骤时保留补充，不会误发到新轮次，重启后也要显式转回排队', async t => {
+  const { api, path, seen, get, add, edit, release, restart } = await fixture(t);
+  const { turnId } = await api(path + '/messages', { content: '等待' });
+  const q = await add('未送达');
+  const id = q.items[0].id;
+  await edit(q, 'supplement', { id, turnId });
+  release();
+  await until(async () => (await get()).paused);
+  await restart();
+  const paused = await get();
+  assert.match(paused.paused, /补充未送达/u);
+  await edit(paused, 'resume', {}, 40301);
+  assert.deepEqual(seen, ['等待']);
+  await edit(await edit(paused, 'requeue', { id }), 'resume');
+  await until(() => seen.length === 2);
+  assert.deepEqual(seen, ['等待', '未送达']);
+});
+
+test('拒绝附件、技能和不同模型的补充，权限变更后不再注入', async t => {
+  const { api, path, get, add, edit, release } = await fixture(t);
+  const { turnId } = await api(path + '/messages', { content: '查看目录', permissionMode: 'workspace' });
+  for (const extra of [{ attachedFiles: ['a'] }, { skillIds: ['s'] }, { modelId: 'other' }, { harnessId: 'external' }]) {
+    const q = await add('不兼容', extra);
+    const id = q.items[0].id;
+    await edit(q, 'supplement', { id, turnId }, extra.modelId || extra.harnessId ? 40301 : 40001);
+    await edit(q, 'remove', { id });
+  }
+  const q = await add('补充');
+  await edit(q, 'supplement', { id: q.items[0].id, turnId });
+  await api(path, { permissionMode: 'standard' }, 'PATCH');
+  release();
+  await until(async () => (await get()).paused);
+  assert.equal((await get()).items.length, 1);
+  assert.ok(!(await api(path + '/events')).some(e => e.type === 'turn_instruction'));
+});
+
+test('暂停后撤回本轮补充，其他指令仍需手动继续', async t => {
+  const { api, path, get, add, edit, release, seen } = await fixture(t);
+  const { turnId } = await api(path + '/messages', { content: '查看目录' });
+  await add('普通指令');
+  const q = await add('应撤回');
+  const id = q.items[1].id;
+  const marked = await edit(q, 'supplement', { id, turnId });
+  const paused = await edit(marked, 'pause');
+  await edit(paused, 'resume', {}, 40301);
+  await edit(paused, 'remove', { id });
+  release();
+  await until(async () => (await api(path + '/events')).some(e => e.type === 'turn_completed'));
+  assert.deepEqual(seen, ['查看目录', '查看目录']);
+  const remaining = await get();
+  assert.ok(remaining.paused);
+  assert.equal(remaining.items.length, 1);
+  await edit(remaining, 'resume');
+  await until(() => seen.length === 3);
+  assert.equal(seen[2], '普通指令');
+});
+
+test('本轮补充写入失败时回滚出队，保留原指令且禁止自动重发', async t => {
+  const { api, databasePath, path, seen, get, add, edit, release } = await fixture(t);
+  const { turnId } = await api(path + '/messages', { content: '查看目录' });
+  const q = await add('显示文件名');
+  const marked = await edit(q, 'supplement', { id: q.items[0].id, turnId });
+  const db = new DatabaseSync(databasePath);
+  try {
+    db.exec(`CREATE TRIGGER reject_instruction BEFORE INSERT ON events WHEN NEW.type='turn_instruction'
+      BEGIN SELECT RAISE(ABORT, 'reject_instruction'); END`);
+    release();
+    await until(async () => (await get()).paused);
+    assert.deepEqual((await get()).items, marked.items);
+    assert.deepEqual(seen, ['查看目录']);
+    assert.ok(!(await api(path + '/events')).some(e => e.type === 'turn_instruction'));
+  } finally {
+    db.close();
+  }
+});
 
 test('队列按修订版本编辑、调序和撤回，按最终顺序逐轮发送且会话隔离', async t => {
   const { api, path, seen, session, get, add, edit, release } = await fixture(t);

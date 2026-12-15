@@ -14,6 +14,8 @@ import {
   resolveApprovalStatusLabel,
   summarizeEditTargetPreview,
   summarizeTrace,
+  formatStepTime,
+  recoveryDraft,
   summarizeToolArgs
 } from "../src/utils/chatUi.ts";
 
@@ -175,6 +177,39 @@ test("并发工具与子代理按首次出现排序，结束顺序和重复上�
   assert.deepEqual(trace.steps.map(step => step.callId ?? step.subagentId), ["first", "child", "other", "second", "late"]);
   assert.deepEqual(trace.marks, ["done", "done", "error", "done", "done"]);
   assert.equal(trace.issues, 1);
+});
+
+test("补充归入同轮助手卡片，可按用户指令检索，不额外创建轮次", async () => {
+  const { projectEventsToChatEntries } = await import("../src/utils/harness.ts");
+  const entries = projectEventsToChatEntries(["user_message", "turn_started", "turn_instruction", "assistant_message"].map(
+    (type, seq) => ({ type, seq, role: type === "turn_instruction" ? "user" : "system",
+      payload: { turnId: "a", id: "b", content: ["任务", "", "只列名称", "已完成"][seq] } })), []);
+  assert.equal(entries.length, 2);
+  assert.deepEqual(entries[1].instructions, [{ id: "b", content: "只列名称" }]);
+  assert.equal(entries[1].content, "已完成");
+  const [match] = findChatMessages(entries, "名称");
+  assert.equal(match.id, entries[1].id);
+  assert.equal(match.role, "user");
+});
+
+test("步骤耗时忽略无效样本和执行中的步骤，保留原始序号", () => {
+  const steps = [0, 50, NaN, -1, undefined, 1200, 9000].map((durationMs, i) =>
+    ({ status: i === 6 ? "running" : "done", durationMs, toolName: "list_dir" }));
+  assert.deepEqual(summarizeTrace(steps, [], false).timing, { count: 3, longestStep: 6, longestMs: 1200, totalMs: 1250 });
+  assert.equal(summarizeTrace(steps.slice(2, 5), [], false).timing, null);
+  assert.equal(formatStepTime(1250), "1.3 秒");
+  assert.equal(formatStepTime(66000), "1 分 6 秒");
+  assert.equal(formatStepTime(0), "0 ms");
+});
+
+test("恢复草稿只引用异常序号和已知动作，不带入参数、输出、外部名称或子代理原文", () => {
+  const draft = recoveryDraft([{ status: "done", toolName: "write_file" },
+    { status: "error", toolName: "run_shell", args: { command: "private" }, summary: "private" },
+    { status: "interrupted", task: "private", role: "private" },
+    { status: "error", toolName: "private", output: "private" }]);
+  assert.match(draft, /第 2 步（执行命令，失败）.*第 3 步（子代理调研，中断）.*第 4 步（工具调用，失败）/u);
+  assert.doesNotMatch(draft, /private|写入文件/u);
+  assert.equal(recoveryDraft([{ status: "running" }]), "");
 });
 
 test("执行摘要仅统计真实结果，同时标明并行、失败、中断与待确认", () => {

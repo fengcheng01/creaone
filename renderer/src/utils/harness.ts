@@ -677,6 +677,13 @@ export function projectEventsToChatEntries(
     const p = ev.payload ?? {};
     const turnId = typeof p.turnId === "string" ? p.turnId : undefined;
 
+    if (ev.type === "turn_instruction") {
+      if (turnId && typeof p.id === "string" && typeof p.content === "string") {
+        const entry = ensureAssistantEntry(turnId, ev.createdAt);
+        (entry.instructions ??= []).push({ id: p.id, content: p.content });
+      }
+      continue;
+    }
     if (ev.role === "user" || ev.type === "user_message") {
       const content =
         typeof p.content === "string"

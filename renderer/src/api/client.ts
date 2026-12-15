@@ -1171,6 +1171,7 @@ class CreaOneApiClient {
       beforeEvent?: (eventName: keyof StreamEvents) => void;
       onQueueChanged?: (p: StreamEvents["queue_changed"]) => void;
       onUserMessage?: (p: SseUserMessagePayload) => void;
+      onTurnInstruction?: (p: StreamEvents["turn_instruction"]) => void;
       onTurnStarted?: (p: SseTurnStartedPayload) => void;
       onHarnessSwitched?: (p: HarnessSwitchedPayload) => void;
       onHarnessResumeFallback?: (p: HarnessResumeFallbackPayload) => void;
@@ -1252,6 +1253,7 @@ class CreaOneApiClient {
 
       bind("queue_changed", handlers.onQueueChanged);
       bind("user_message", handlers.onUserMessage);
+      bind("turn_instruction", handlers.onTurnInstruction);
       bind("turn_started", handlers.onTurnStarted);
       bind("harness_switched", handlers.onHarnessSwitched);
       bind("harness_resume_fallback", handlers.onHarnessResumeFallback);

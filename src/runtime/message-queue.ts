@@ -9,10 +9,12 @@ interface Options {
   publish: Publish;
   agent: SessionRouter;
   hasPending: (id: string) => boolean;
+  acceptsInstruction: (id: string, turnId: string, input: Input<'message'>) => boolean;
   checkAvailable: (id: string) => void;
 }
 
 const approval = '需要审批，处理后请手动继续';
+const missed = '本轮补充未送达，请转为排队或撤回';
 
 export class MessageQueues {
   private readonly options: Options;
@@ -63,11 +65,40 @@ export class MessageQueues {
     this.save(q);
   }
 
+  private canDeliver(id: string, turnId: string, input: Input<'message'>) {
+    return !this.options.hasPending(id) && input.permissionMode === this.options.store.session(id).permissionMode &&
+      this.options.acceptsInstruction(id, turnId, input);
+  }
+
+  takeInstruction(sessionId: string, turnId: string) {
+    const q = this.get(sessionId);
+    if (q.paused) return;
+    const index = q.items.findIndex(item => item.targetTurnId === turnId);
+    if (index < 0) return;
+    const { id, input } = q.items[index];
+    if (!this.canDeliver(sessionId, turnId, input)) {
+      q.paused = missed;
+      this.save(q);
+      return;
+    }
+    const event = { sessionId, turnId, id, content: input.content };
+    const { store, publish } = this.options;
+    store.transaction(() => {
+      q.items.splice(index, 1);
+      this.save(q, false);
+      store.append(sessionId, 'user', 'turn_instruction', event);
+    });
+    publish('turn_instruction', event);
+    this.notify(q);
+    return input.content;
+  }
+
   edit(id: string, change: Input<'queueEdit'>) {
     const q = this.get(id);
     if (q.revision !== change.revision || !q.items.length) throw new ApiError(40301, '队列已变化，请核对后重试');
     if (change.op === 'resume') {
       if (!q.paused) throw new ApiError(40301, '队列正在运行');
+      if (q.items.some(item => item.targetTurnId)) throw new ApiError(40301, missed);
       if (this.options.hasPending(id)) throw new ApiError(40301, '请先处理待审批操作');
       q.paused = null;
       this.save(q);
@@ -78,6 +109,19 @@ export class MessageQueues {
     else {
       const i = q.items.findIndex(item => item.id === change.id);
       if (i < 0) throw new ApiError(40001, '未找到待发送指令');
+      if (change.op === 'supplement') {
+        const { input } = q.items[i];
+        if (q.paused || q.items.some(item => item.targetTurnId)) throw new ApiError(40301, '请先处理队列中的暂停或补充指令');
+        if (input.attachments?.length || input.attachedFiles?.length || input.skillIds?.length) {
+          throw new ApiError(40001, '仅支持无附件、无技能的纯文本补充');
+        }
+        if (!this.canDeliver(id, change.turnId, input)) throw new ApiError(40301, '请确认内置轮次仍在执行，且模型、场景和权限与本轮一致');
+        q.items[i].targetTurnId = change.turnId;
+      }
+      if (change.op === 'requeue' || change.op === 'remove') {
+        if (q.items[i].targetTurnId && q.paused === missed) q.paused = '请确认后继续队列';
+        delete q.items[i].targetTurnId;
+      }
       if (change.op === 'edit') q.items[i].input.content = change.content;
       if (change.op === 'remove') q.items.splice(i, 1);
       if (change.op === 'move') {
@@ -93,6 +137,7 @@ export class MessageQueues {
   advance(id: string, manual = false) {
     const q = this.get(id);
     if (q.paused || !q.items.length) return;
+    if (q.items.some(item => item.targetTurnId)) return this.pause(id, missed);
     const { checkAvailable, hasPending, agent, store } = this.options;
     try {
       checkAvailable(id);

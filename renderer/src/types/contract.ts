@@ -302,6 +302,7 @@ export interface ApprovalCardItem {
 
 /** 前端展示用消息/轮次项 */
 export interface ChatEntry {
+  instructions?: { id: string; content: string }[];
   answerStart?: number;
   id: string;
   role: "user" | "assistant" | "system";

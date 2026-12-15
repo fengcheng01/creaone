@@ -730,6 +730,8 @@ export const schemas = {
     .refine(input => input.scene !== undefined || input.title !== undefined || input.permissionMode !== undefined, '至少提供一个待更新字段'),
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
   queueEdit: z.discriminatedUnion('op', [
+    z.object({ op: z.literal('supplement'), id, turnId: id }),
+    z.object({ op: z.literal('requeue'), id }),
     z.object({ op: z.literal('edit'), id, content: z.string().trim().min(1).max(1_000_000) }),
     z.object({ op: z.literal('remove'), id }),
     z.object({ op: z.literal('move'), id, direction: z.enum(['up', 'down']) }),
@@ -1231,7 +1233,7 @@ export interface MessageQueue {
   sessionId: string;
   revision: number;
   paused: string | null;
-  items: { id: string; input: Input<'message'> }[];
+  items: { id: string; input: Input<'message'>; targetTurnId?: string }[];
 }
 
 export interface SessionActivity {
@@ -1263,6 +1265,7 @@ export interface StreamEvents {
   task_merged: TaskMergedPayload;
   task_discarded: TaskDiscardedPayload;
   user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[] };
+  turn_instruction: Turn & { id: string; content: string };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
   harness_switched: HarnessSwitchedPayload;
   harness_resume_fallback: Turn & { harnessId: HarnessId };

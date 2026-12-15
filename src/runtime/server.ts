@@ -262,7 +262,8 @@ export async function startRuntime({
       else void orchestrator.abortSessionTasks(sessionId, turnId);
     },
   });
-  const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, budgets);
+  const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, budgets,
+    (id, turnId) => queues.takeInstruction(id, turnId));
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
     ...config, envKeys: Object.keys(envCipher).sort(),
@@ -360,6 +361,7 @@ export async function startRuntime({
   });
   const queues: MessageQueues = new MessageQueues({
     store, agent, publish: streams.publish, hasPending: id => gate.hasPending(id),
+    acceptsInstruction: (id, turnId, input) => loop.acceptsInstruction(id, turnId, input),
     checkAvailable(id) {
       assertSessionAvailable(id);
       if (orchestrator.hasActiveTasks(id)) throw new ApiError(40301, '请等待协同任务结束');

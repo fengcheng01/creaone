@@ -92,6 +92,8 @@ import {
   resolveApprovalStatusLabel,
   summarizeEditTargetPreview,
   summarizeTrace,
+  recoveryDraft,
+  formatStepTime,
   toolAction,
   summarizeToolArgs
 } from "../utils/chatUi";
@@ -552,6 +554,7 @@ const AssistantMessageCard: React.FC<{
   tasks: AgentTaskRecord[];
   taskProgressMap: Record<string, AgentTaskProgressMeta>;
   streamingBusy: boolean;
+  onDraftRecovery?: (text: string) => void;
   onContinueSteps: () => void;
   onLinkError: (msg: string) => void;
   onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
@@ -566,6 +569,7 @@ const AssistantMessageCard: React.FC<{
   tasks,
   taskProgressMap,
   streamingBusy,
+  onDraftRecovery,
   onContinueSteps,
   onLinkError,
   onResolveApproval,
@@ -610,6 +614,12 @@ const AssistantMessageCard: React.FC<{
           {entry.modelId && <span style={{ fontFamily: "var(--font-mono)" }}>· {entry.modelId}</span>}
           {entry.turnId && <UsageBadge turnId={entry.turnId} />}
         </div>
+        {entry.instructions?.map(item => (
+          <details className="turn-instruction" key={item.id}>
+            <summary><strong>你的本轮补充</strong><span>{item.content}</span></summary>
+            <p>{item.content}</p>
+          </details>
+        ))}
 
         {(progress || entry.reasoning || trace || resolvedApprovals.length > 0) && (
           <div className="activity-group">
@@ -717,6 +727,20 @@ const AssistantMessageCard: React.FC<{
                       onClick={() => setIssuesOnly(!issuesOnly)}>只看异常 · {trace.issues}</button>
                   )}
                 </div>
+                {(trace.timing || (trace.issues > 0 && onDraftRecovery)) && (
+                  <div className="trace-analysis">
+                    {trace.timing && (
+                      <span title="仅统计已上报耗时的结束步骤，并行和嵌套步骤可能重叠">
+                        {trace.timing.count} 步累计 {formatStepTime(trace.timing.totalMs)}
+                        {trace.timing.count > 1 && <> · 最慢为第 {trace.timing.longestStep} 步（{formatStepTime(trace.timing.longestMs)}）</>}
+                      </span>
+                    )}
+                    {trace.issues > 0 && onDraftRecovery && (
+                      <button type="button" title="将异常步骤追加到输入框，确认后再发送"
+                        onClick={() => onDraftRecovery(recoveryDraft(trace.steps))}>拟定恢复指令</button>
+                    )}
+                  </div>
+                )}
                 {trace.steps.map((step, index) => {
                   if (issuesOnly && trace.issues && step.status !== "error" && step.status !== "interrupted") return null;
                   const number = <span className="trace-number">第 {index + 1} 步</span>;
@@ -729,7 +753,7 @@ const AssistantMessageCard: React.FC<{
                           <span className="badge sub">子代理</span>
                           <span className={`badge ${step.status === "error" ? "fail" : step.status}`}>{label}</span>
                           <strong>{step.role}</strong>
-                          {typeof step.durationMs === "number" && <span className="time">{step.durationMs}ms</span>}
+                          {typeof step.durationMs === "number" && <span className="time">{formatStepTime(step.durationMs)}</span>}
                         </div>
                         {step.task && <div className="subagent-task-line">任务 · {step.task}</div>}
                         {step.summary && <div className="subagent-summary-line">结论 · {step.summary}</div>}
@@ -786,7 +810,7 @@ const AssistantMessageCard: React.FC<{
                           );
                         })}
                         {typeof tool.durationMs === "number" && (
-                          <span className="time">{tool.durationMs}ms</span>
+                          <span className="time">{formatStepTime(tool.durationMs)}</span>
                         )}
                       </div>
                       {detail?.callId === tool.callId && (
@@ -908,6 +932,7 @@ export const ChatStage: React.FC = () => {
     loadEarlier,
     loadingSessionData,
     isStreaming,
+    streamingTurnId,
     sessionStats: reportedStats,
     compactingSession,
     compactCurrentSession,
@@ -1886,6 +1911,13 @@ export const ChatStage: React.FC = () => {
     "上下文与速度对应当前引擎，轮次、步数和用量按会话累计"
   ].filter(Boolean).join("\n");
 
+  const handleDraftRecovery = useCallback((text: string) => {
+    const current = composerTextStore.getText(draftKeyForSession(activeDraftSessionId));
+    if (!current.includes(text)) setInputText(current ? current + "\n\n" + text : text);
+    textareaRef.current?.focus();
+  }, [activeDraftSessionId, setInputText]);
+
+  const latestMessage = chatEntries.at(-1);
   const handleContinueRemainingSteps = useCallback(() => {
     if (isStreaming || sending) return;
     void sendMessage("请继续执行上面尚未完成的剩余步骤，并在完成后汇总最终结果。");
@@ -1985,6 +2017,8 @@ export const ChatStage: React.FC = () => {
         tasks={entry.turnId ? (tasksByTurnId.get(entry.turnId) ?? EMPTY_TASKS) : EMPTY_TASKS}
         taskProgressMap={taskProgressMap}
         streamingBusy={isStreaming || sending}
+        onDraftRecovery={entry === latestMessage && !sourceCall && !isStreaming && !sending && !editingMessageMeta &&
+          !orchestrateBarOpen && !pendingApprovals.length && !loadingSessionData ? handleDraftRecovery : undefined}
         onContinueSteps={handleContinueRemainingSteps}
         onLinkError={handleLinkError}
         onResolveApproval={resolveApproval}
@@ -2120,6 +2154,7 @@ export const ChatStage: React.FC = () => {
         )}
         {messageQueue && messageQueue.items.length > 0 && (
           <MessageQueueBar key={messageQueue.sessionId} queue={messageQueue}
+            turnId={activeHarness === "creaone-native" ? streamingTurnId : null}
             pending={!!pendingApprovals.length} edit={editQueue} />
         )}
         {pendingApprovals.length > 0 && !loadingSessionData && (

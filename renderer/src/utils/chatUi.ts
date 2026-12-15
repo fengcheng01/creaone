@@ -235,9 +235,30 @@ export function toolAction(name: string) {
   return toolActions.get(name) ?? formatToolDisplayName(name);
 }
 
+type TraceStep = ToolTraceItem | SubagentTraceItem;
+
+/** 恢复草稿仅包含固定动作名，不复用外部工具名、调用参数、输出或子代理任务原文。 */
+export function recoveryDraft(steps: readonly TraceStep[]) {
+  const issues: string[] = [];
+  for (const [index, step] of steps.entries()) {
+    if (step.status !== "error" && step.status !== "interrupted") continue;
+    const name = "toolName" in step ? toolActions.get(step.toolName) ?? "工具调用" : "子代理调研";
+    issues.push(`第 ${index + 1} 步（${name}，${step.status === "error" ? "失败" : "中断"}）`);
+  }
+  if (!issues.length) return "";
+  const list = issues.slice(0, 8).join("、") + (issues.length > 8 ? `等 ${issues.length} 项` : "");
+  return `请复查上一轮的${list}。先核对当前状态和已完成的改动，只继续尚未完成的工作。不要重复已生效的操作，情况不明时先向我确认。完成后说明验证结果。`;
+}
+
+export function formatStepTime(ms: number) {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const seconds = Math.round(ms / 100) / 10;
+  return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${Math.floor(seconds % 60)} 秒`;
+}
+
 /** 只统计已收到的步骤。模型尚未规划的工具调用没有可靠的总数。 */
 export function summarizeTrace(tools: ChatEntry["toolCalls"], agents: ChatEntry["subagents"], waiting: boolean) {
-  const steps: (ToolTraceItem | SubagentTraceItem)[] = [];
+  const steps: TraceStep[] = [];
   let toolIndex = 0;
   for (const agent of agents ?? []) {
     const before = Math.min(agent.precedingTools ?? 0, tools.length);
@@ -248,8 +269,18 @@ export function summarizeTrace(tools: ChatEntry["toolCalls"], agents: ChatEntry[
   if (!steps.length) return null;
   const counts = { running: 0, done: 0, error: 0, interrupted: 0 };
   let action = "";
-  for (const step of steps) {
+  const timing = { count: 0, totalMs: 0, longestMs: 0, longestStep: 0 };
+  for (const [index, step] of steps.entries()) {
     counts[step.status]++;
+    const ms = step.durationMs;
+    if (step.status !== "running" && typeof ms === "number" && Number.isFinite(ms) && ms >= 0) {
+      timing.count++;
+      timing.totalMs += ms;
+      if (!timing.longestStep || ms > timing.longestMs) {
+        timing.longestStep = index + 1;
+        timing.longestMs = ms;
+      }
+    }
     if (step.status === "running") {
       if ("toolName" in step) {
         const verb = toolActions.get(step.toolName);
@@ -268,7 +299,8 @@ export function summarizeTrace(tools: ChatEntry["toolCalls"], agents: ChatEntry[
     counts.interrupted && `${counts.interrupted} 项中断`,
     agents?.length && `${agents.length} 个子代理`
   ].filter(Boolean).join(" · ");
-  return { state, label, details, steps, issues: counts.error + counts.interrupted, marks: steps.slice(-10).map(step => step.status) };
+  return { state, label, details, steps, timing: timing.count ? timing : null,
+    issues: counts.error + counts.interrupted, marks: steps.slice(-10).map(step => step.status) };
 }
 
 /** 保留原始正文。旧版仅在有多次工具调用和明确完结段时折叠短更新。 */
@@ -298,7 +330,8 @@ export function findChatMessages(entries: readonly ChatEntry[], query: string, l
   for (let index = entries.length - 1; index >= 0 && matches.length < limit; index--) {
     const entry = entries[index];
     if (entry.role === "system") continue;
-    const text = entry.role === "assistant" ? splitAssistantOutput(entry).answer : entry.content;
+    const instruction = keyword && entry.instructions?.find(item => item.content.toLowerCase().includes(keyword));
+    const text = instruction ? instruction.content : entry.role === "assistant" ? splitAssistantOutput(entry).answer : entry.content;
     if (!text.trim()) continue;
     const offset = keyword ? text.toLowerCase().indexOf(keyword) : 0;
     if (offset < 0) continue;
@@ -310,7 +343,7 @@ export function findChatMessages(entries: readonly ChatEntry[], query: string, l
     const excerpt = (start ? "…" : "") + source.replace(/\s+/gu, " ").trim() + (start + 128 < text.length ? "…" : "");
     const term = keyword.replace(/\s+/gu, " ");
     const hit = term ? excerpt.toLowerCase().indexOf(term) : -1;
-    matches.push({ id: entry.id, role: entry.role, excerpt, createdAt: entry.createdAt, hit, length: term.length });
+    matches.push({ id: entry.id, role: instruction ? "user" : entry.role, excerpt, createdAt: entry.createdAt, hit, length: term.length });
   }
   return matches;
 }

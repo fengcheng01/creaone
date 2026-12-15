@@ -434,6 +434,7 @@ export interface WorkbenchContextValue {
   loadEarlier: () => Promise<void>;
   loadingSessionData: boolean;
   isStreaming: boolean;
+  streamingTurnId: string | null;
   sessionStats: SessionStats;
   compactingSession: boolean;
   compactCurrentSession: () => Promise<boolean>;
@@ -1508,6 +1509,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             }
           ];
         });
+      },
+      onTurnInstruction: ({ sessionId, turnId, id, content }) => {
+        if (activeSessionIdRef.current !== sessionId) return;
+        setChatEntries(prev => prev.map(entry =>
+          entry.role === "assistant" && entry.turnId === turnId && !entry.instructions?.some(item => item.id === id)
+            ? { ...entry, instructions: [...(entry.instructions ?? []), { id, content }] } : entry));
       },
       onTurnStarted: (p) => {
         streamFirstDeltaAtRef.current = null;
@@ -5291,6 +5298,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     loadEarlier,
     loadingSessionData,
     isStreaming: streamingTurnId !== null,
+    streamingTurnId,
     sessionStats,
     compactingSession,
     compactCurrentSession,

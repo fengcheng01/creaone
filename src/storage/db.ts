@@ -894,7 +894,7 @@ export class Store extends DatabaseConnection {
         ELSE json_extract(payload_json, '$.content') END AS text,
       CASE WHEN type = 'tool_result' THEN json_extract(payload_json, '$.toolName') END AS toolName
       FROM events WHERE session_id = ? AND seq BETWEEN ? AND ? AND json_valid(payload_json)
-        AND (type IN ('user_message', 'assistant_message') OR (? = 1 AND type = 'tool_result'))
+        AND (type IN ('user_message', 'turn_instruction', 'assistant_message') OR (? = 1 AND type = 'tool_result'))
       ORDER BY seq LIMIT 101`);
     for (const row of rows.iterate(id, fromSeq, toSeq, Number(includeToolSummaries))) {
       yield { seq: Number(row.seq), type: String(row.type), text: typeof row.text === 'string' ? row.text : '',

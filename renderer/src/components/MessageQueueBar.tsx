@@ -5,11 +5,12 @@ import "../styles/queue.css";
 
 type Props = {
   queue: MessageQueue;
+  turnId: string | null;
   pending: boolean;
   edit: (sid: string, change: Input<"queueEdit">) => Promise<boolean>;
 };
 
-export function MessageQueueBar({ queue, pending, edit }: Props) {
+export function MessageQueueBar({ queue, pending, turnId, edit }: Props) {
   const [expanded, setExpanded] = useState(false);
   const [editing, setEditing] = useState<{ id: string; content: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -23,7 +24,9 @@ export function MessageQueueBar({ queue, pending, edit }: Props) {
       setBusy(false);
     }
   };
-  const summary = paused && paused !== "已手动暂停" ? paused : items[0].input.content || "附件";
+  const instruction = items.find(item => item.targetTurnId);
+  const summary = instruction ? (paused ? "补充未送达，请转为排队或撤回" : "等待工具返回后补充本轮")
+    : paused && paused !== "已手动暂停" ? paused : items[0].input.content || "附件";
   return (
     <section className="message-queue" aria-label="指令队列">
       <div className="queue-head">
@@ -34,14 +37,14 @@ export function MessageQueueBar({ queue, pending, edit }: Props) {
           <span title={summary}>{summary}</span>
           {expanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
         </button>
-        <button type="button" className="queue-switch" disabled={busy || !!draft || (!!paused && pending)}
+        <button type="button" className="queue-switch" disabled={busy || !!draft || (!!paused && (pending || !!instruction))}
           title={pending ? "请先处理审批" : paused ? "按当前会话权限继续队列" : "暂停队列，当前轮继续运行"}
           onClick={() => void change({ op: paused ? "resume" : "pause", revision })}>
           {paused ? <><Play size={13} />继续队列</> : <><Pause size={13} />暂停队列</>}
         </button>
       </div>
       {expanded && <ol>
-        {items.map(({ id, input }, index) => {
+        {items.map(({ id, input, targetTurnId }, index) => {
           const count = input.attachments?.length || input.attachedFiles?.length || 0;
           return (
             <li key={id}>
@@ -62,8 +65,17 @@ export function MessageQueueBar({ queue, pending, edit }: Props) {
                 <>
                   <div className="queue-content">
                     <p title={input.content}>{input.content || "附件"}</p>
-                    <small>{[input.modelId, count ? count + " 个附件" : ""].filter(Boolean).join(" · ")}</small>
+                    <small>{[targetTurnId && (paused ? "未送达" : "待补充"), input.modelId, count ? count + " 个附件" : ""].filter(Boolean).join(" · ")}</small>
                   </div>
+                  {targetTurnId ? (
+                    <button type="button" className="queue-switch" disabled={busy || !!draft}
+                      onClick={() => void change({ op: "requeue", id, revision })}>转为排队</button>
+                  ) : turnId && !instruction && !paused && !pending && !count && !input.skillIds?.length &&
+                    (!input.harnessId || input.harnessId === "creaone-native") && (
+                    <button type="button" className="queue-switch" disabled={busy || !!draft}
+                      title="在下次工具返回后补充给当前模型。若本轮结束，将暂停队列等待确认"
+                      onClick={() => void change({ op: "supplement", id, revision, turnId })}>补充本轮</button>
+                  )}
                   <button type="button" title="上移" aria-label="上移" disabled={busy || !!draft || !index}
                     onClick={() => void change({ op: "move", id, revision, direction: "up" })}><ArrowUp size={14} /></button>
                   <button type="button" title="下移" aria-label="下移" disabled={busy || !!draft || index === items.length - 1}

@@ -833,6 +833,25 @@ html[data-os="win"] .win-controls {
 .trace-heading button:is(:hover, [aria-pressed="true"]) { background: var(--red-soft); }
 .trace-number { font-size: 11px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 
+.trace-analysis, .turn-instruction summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.trace-analysis { flex-wrap: wrap; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.trace-analysis button { padding: 4px 8px; border-radius: 6px; color: var(--accent); background: var(--bg-muted); }
+.trace-analysis button:hover { background: var(--bg-elevated); }
+.turn-instruction { margin: 6px 0; padding: 6px 10px; border-left: 2px solid var(--accent); background: var(--bg-muted); }
+.turn-instruction summary { cursor: pointer; }
+.turn-instruction summary::before { content: "▸"; }
+.turn-instruction[open] summary::before { content: "▾"; }
+.turn-instruction strong { flex-shrink: 0; color: var(--accent); }
+.turn-instruction span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.turn-instruction[open] span { display: none; }
+.turn-instruction p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; max-height: 12em; overflow: auto; }
+
 .trace-step-wrap {
   scroll-margin-top: 42px;
   position: relative;

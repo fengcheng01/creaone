@@ -7,7 +7,8 @@ import { object, string } from './types.ts';
 const maxFullTurns = 20;
 const maxSingleMessage = 16_000;
 const dialogue = (event: HistoryEvent) =>
-  (event.type === 'user_message' || event.type === 'assistant_message') && typeof event.payload.content === 'string';
+  (event.type === 'user_message' || event.type === 'turn_instruction' || event.type === 'assistant_message') &&
+  typeof event.payload.content === 'string';
 const changesContext = (event: HistoryEvent) => event.type !== 'harness_switched' &&
   event.type !== 'harness_resume_fallback' && (!event.type.startsWith('task_') || event.type === 'task_merged');
 
@@ -95,7 +96,7 @@ export class HandoffBuilder {
     const lines: string[] = [];
     for (let index = messages.length - 1; index >= 0 && remaining > 80; index--) {
       const event = messages[index];
-      const label = '\n' + (event.type === 'user_message' ? '用户' : '助手') + ' #' + event.seq + '：';
+      const label = '\n' + (event.type === 'assistant_message' ? '助手' : '用户') + ' #' + event.seq + '：';
       const content = string(event.payload.content).trim();
       if (!content) continue;
       const visible = clipContextText(content, Math.min(remaining - Buffer.byteLength(label), maxSingleMessage), true);
