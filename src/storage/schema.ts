@@ -50,6 +50,24 @@ const schema = /* sql */ `
     harness_id TEXT NOT NULL, external_session_id TEXT, last_synced_seq INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL, PRIMARY KEY(session_id, harness_id)
   );
+  CREATE TABLE IF NOT EXISTS session_handoff_selections (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    harness_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    source_seq INTEGER NOT NULL,
+    source_round INTEGER NOT NULL,
+    source_turn_id TEXT,
+    label TEXT NOT NULL,
+    preview TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    turn_id TEXT,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT
+  );
+  CREATE INDEX IF NOT EXISTS handoff_selections_pending
+    ON session_handoff_selections(session_id, harness_id, status);
   CREATE TABLE IF NOT EXISTS git_checkpoints (
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     turn_id TEXT NOT NULL, harness_id TEXT NOT NULL, repo_root TEXT NOT NULL, before_ref TEXT NOT NULL,

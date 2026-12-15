@@ -362,7 +362,7 @@ export async function startRuntime({
   });
   const queues: MessageQueues = new MessageQueues({
     store, agent, publish: streams.publish, hasPending: id => gate.hasPending(id),
-    acceptsInstruction: (id, turnId, input) => loop.acceptsInstruction(id, turnId, input),
+    acceptsInstruction: (id, turnId, input) => agent.acceptsInstruction(id, turnId, input),
     checkAvailable(id) {
       assertSessionAvailable(id);
       if (orchestrator.hasActiveTasks(id)) throw new ApiError(40301, '请等待协同任务结束');
@@ -934,6 +934,20 @@ export async function startRuntime({
           assertSessionAvailable(id);
           return send(res, agent.handoffOptions(id));
         }
+        if (method === 'GET' && action === 'handoff-card') {
+          assertSessionAvailable(id);
+          const harnessId = url.searchParams.get('harnessId') ?? '';
+          if (!harnessId) throw badRequest();
+          return send(res, agent.handoffCard(id, harnessId));
+        }
+        if (method === 'POST' && action === 'handoff-confirm') {
+          assertSessionAvailable(id);
+          return send(res, agent.confirmHandoff(id, await readBody(req, schemas.handoffConfirm)));
+        }
+        if (method === 'POST' && action === 'handoff-cancel') {
+          assertSessionAvailable(id);
+          return send(res, agent.cancelHandoff(id, await readBody(req, schemas.handoffCancel)));
+        }
         if (method === 'PATCH' && action === 'reviews') {
           const input = await readBody(req, schemas.reviewEdit);
           assertSessionNotDeleting(id, store.session(id).workspaceId);
@@ -988,6 +1002,11 @@ export async function startRuntime({
           const queue = queues.get(id);
           if (queue.items.length && !queue.paused) throw new ApiError(40301, '请加入队列，或先处理待发送指令');
           return send(res, agent.start(id, input));
+        }
+        if (method === 'POST' && action === 'guidance') {
+          const input = await readBody(req, schemas.guidance);
+          assertSessionAvailable(id);
+          return send(res, await queues.guide(id, input));
         }
         if (method === 'POST' && action === 'harness') {
           const input = await readBody(req, switchSessionHarnessSchema);

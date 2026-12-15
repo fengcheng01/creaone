@@ -207,6 +207,8 @@ export interface HarnessCapabilities {
   supportsApprovals: boolean;
   supportsStreaming: boolean;
   supportsOfficeAndBrowser: boolean;
+  /** 当前引擎能否安全地把用户新指令送入正在执行的轮次；不支持时必须明确走下一轮队列。 */
+  supportsSteering?: boolean;
 }
 
 export interface HarnessModelOption {
@@ -333,6 +335,7 @@ export interface GitCheckpoint {
 export type HarnessSwitchedPayload = {
   sessionId: string; fromHarness: HarnessId; toHarness: HarnessId; modelId: string; handoffMode: HandoffMode;
 };
+export type HandoffFallbackReason = 'resume_failed' | 'context_window';
 export type CheckpointCreatedPayload = Turn & { checkpoint: GitCheckpoint };
 
 export const agentTaskModeSchema = z.enum(['read_only', 'workspace_write']);
@@ -754,6 +757,22 @@ export const schemas = {
     attachedFiles: z.array(attachmentPath).max(32).optional(),
   }).refine(input => Boolean(input.content.trim() || input.attachments?.length || input.attachedFiles?.length),
     '消息内容与附件不能同时为空'),
+  guidance: z.strictObject({
+    turnId: id,
+    content: z.string().trim().min(1).max(1_000_000),
+    scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
+    providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
+    reasoning: reasoningLevelSchema.optional(),
+  }),
+  handoffConfirm: z.discriminatedUnion('kind', [
+    z.strictObject({
+      harnessId: id, kind: z.literal('attachment'),
+      sourceSeq: z.number().int().positive(),
+      attachmentId: z.string().trim().min(1).max(320),
+    }),
+    z.strictObject({ harnessId: id, kind: z.literal('excerpt'), sourceSeq: z.number().int().positive(), excerpt: z.string().trim().min(1).max(4000) }),
+  ]),
+  handoffCancel: z.strictObject({ harnessId: id, id }),
   attachmentUpload: z.object({
     fileName: z.string().min(1).max(255),
     mime: z.string().max(256),
@@ -1292,6 +1311,61 @@ export interface PendingApprovalRecord extends Turn {
   guardrailReason?: string; allowSession: boolean; sessionGrantLabel?: string;
 }
 
+export interface GuidanceResult {
+  sessionId: string;
+  turnId: string;
+  mode: 'live' | 'queued';
+  instruction?: { id: string; content: string };
+  queue?: MessageQueue;
+}
+
+export interface SessionHandoffAttachment {
+  id: string;
+  attachmentId?: string;
+  seq: number;
+  turnId?: string;
+  round: number;
+  kind: AttachmentKind;
+  name: string;
+  mime: string;
+  size: number;
+  sourcePrompt: string;
+}
+
+export interface SessionHandoffExcerpt {
+  id: string;
+  seq: number;
+  turnId?: string;
+  round: number;
+  role: 'user' | 'assistant';
+  content: string;
+  fullLength: number;
+}
+
+export interface SessionHandoffSelection {
+  id: string;
+  sessionId: string;
+  harnessId: HarnessId;
+  kind: 'attachment' | 'excerpt';
+  sourceSeq: number;
+  sourceTurnId?: string;
+  round: number;
+  label: string;
+  preview: string;
+  status: 'pending' | 'delivered' | 'cancelled';
+  turnId?: string;
+  createdAt: string;
+  deliveredAt?: string;
+}
+
+export interface SessionHandoffCard {
+  sessionId: string;
+  harnessId: HarnessId;
+  attachments: SessionHandoffAttachment[];
+  excerpts: SessionHandoffExcerpt[];
+  pending: SessionHandoffSelection[];
+}
+
 export interface StreamEvents {
   queue_changed: Pick<MessageQueue, 'sessionId' | 'revision'>;
   workflow_updated: Turn & { run: WorkflowRun };
@@ -1305,7 +1379,7 @@ export interface StreamEvents {
   turn_instruction: Turn & { id: string; content: string };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };
   harness_switched: HarnessSwitchedPayload;
-  harness_resume_fallback: Turn & { harnessId: HarnessId };
+  harness_resume_fallback: Turn & { harnessId: HarnessId; reason?: HandoffFallbackReason; message?: string };
   checkpoint_created: CheckpointCreatedPayload;
   text_delta: Turn & { delta: string };
   reasoning_delta: Turn & { delta: string };

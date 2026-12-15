@@ -439,8 +439,14 @@ export class AcpAdapter implements HarnessAdapter {
     let isolatedGeminiDir: string | undefined;
     let sessionId = '';
     let prompting = false;
+    let delivered = false;
     let localMcp = false;
     let hasText = false;
+    const markDelivered = () => {
+      if (delivered) return;
+      delivered = true;
+      callbacks.delivered?.();
+    };
     const trackedCallbacks: HarnessTurnCallbacks = {
       ...callbacks,
       emit(type, data) {
@@ -451,6 +457,7 @@ export class AcpAdapter implements HarnessAdapter {
     const handlers: RpcHandlers = {
       notify: (method, params) => {
         if (prompting && method === 'session/update' && params.sessionId === sessionId && !approvalSignal.aborted) {
+          markDelivered();
           this.update(calls, trackedCallbacks, object(params.update), cwd, request.worker?.worktreeRoot, depth > 0);
         }
       },
@@ -513,6 +520,9 @@ export class AcpAdapter implements HarnessAdapter {
         }
       }
       if (!resumed) {
+        if (externalSessionId && request.fallbackRequiresHandoff && !request.resumeFallbackPrefix) {
+          throw new ApiError(50001, '原会话无法续接，且目标模型上下文不足以建立带历史的新会话');
+        }
         session = object(await rpc.request('session/new', setup, signal, sessionCreateTimeout));
         sessionId = string(session.sessionId);
         if (!sessionId) throw new ApiError(50001, 'ACP 引擎未返回有效的会话标识');
@@ -561,6 +571,7 @@ export class AcpAdapter implements HarnessAdapter {
           { sessionId, prompt: [{ type: 'text', text: turnPrompt({ ...request, handoffPrefix }) }] },
           promptSignal.signal, promptTimeout, true));
         signal.throwIfAborted();
+        markDelivered();
         const usage = object(promptResult.usage);
         if (typeof usage.inputTokens === 'number' && typeof usage.outputTokens === 'number') {
           callbacks.usage?.({ inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,

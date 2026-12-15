@@ -86,6 +86,47 @@ test('本轮补充仅在工具返回后接收一次，保留普通队列顺序�
   assert.deepEqual((await get()).items, []);
 });
 
+test('引导接口直接绑定当前内置轮次，在下一个安全工具节点注入一次', async t => {
+  const { api, path, seen, requests, get, release } = await fixture(t);
+  const { turnId } = await api(path + '/messages', { content: '查看目录' });
+  const guidance = await api(path + '/guidance', { turnId, content: '只列名称' });
+  assert.equal(guidance.mode, 'live');
+  assert.equal(guidance.queue.items[0].targetTurnId, turnId);
+  assert.equal(guidance.instruction, undefined);
+
+  release();
+  await until(async () => (await get()).items.length === 0 &&
+    (await api(path + '/events')).some(event => event.type === 'turn_completed'));
+  assert.deepEqual(seen, ['查看目录', '只列名称']);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].at(-2).role, 'tool');
+  assert.equal(requests[1].at(-1).role, 'user');
+  assert.match(requests[1].at(-1).content, /只列名称/u);
+  const events = await api(path + '/events');
+  assert.deepEqual(
+    events.filter(event => event.type === 'turn_instruction').map(event => event.payload),
+    [{ sessionId: guidance.sessionId, turnId, id: guidance.queue.items[0].id, content: '只列名称' }],
+  );
+  assert.equal(events.filter(event => event.type === 'user_message').length, 1);
+});
+
+test('内置轮次没有后续工具步骤时，本轮引导保持待处理且不会误投下一轮', async t => {
+  const { api, path, seen, get, release } = await fixture(t);
+  const { turnId } = await api(path + '/messages', { content: '等待' });
+  const guidance = await api(path + '/guidance', { turnId, content: '不要漏掉约束' });
+  assert.equal(guidance.mode, 'live');
+  assert.equal(guidance.queue.items[0].targetTurnId, turnId);
+  release();
+  await until(async () => Boolean((await get()).paused));
+  const paused = await get();
+  assert.match(paused.paused, /本轮补充未送达/u);
+  assert.equal(paused.items.length, 1);
+  assert.equal(paused.items[0].targetTurnId, turnId);
+  const events = await api(path + '/events');
+  assert.equal(events.filter(event => event.type === 'turn_instruction').length, 0);
+  assert.deepEqual(seen, ['等待']);
+});
+
 test('没有下一工具步骤时保留补充，不会误发到新轮次，重启后也要显式转回排队', async t => {
   const { api, path, seen, get, add, edit, release, restart } = await fixture(t);
   const { turnId } = await api(path + '/messages', { content: '等待' });

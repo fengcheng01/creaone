@@ -246,6 +246,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     if (!request.executablePath) throw new ApiError(40001, '未找到 Claude Code 可执行文件，请检查引擎设置');
     let sessionId = '';
     let succeeded = false;
+    let delivered = false;
     let activeMessageId = '';
     let streamedText = '';
     let streamedReasoning = '';
@@ -282,6 +283,10 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     for await (const value of run) {
       request.signal.throwIfAborted();
       const event = object(value);
+      if (!delivered && ['stream_event', 'assistant', 'user', 'result'].includes(string(event.type))) {
+        delivered = true;
+        callbacks.delivered?.();
+      }
       const externalId = string(event.session_id);
       if (externalId && sessionId !== externalId) {
         callbacks.bind(externalId);

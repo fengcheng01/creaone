@@ -9,6 +9,7 @@ export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0], 's
   blockedPath?: string;
 };
 export type TurnSignal = 'text_delta' | 'reasoning_delta' | 'tool_call' | 'tool_result';
+export type HarnessSteer = (content: string) => Promise<void>;
 
 export interface HarnessTurnRequest {
   sessionId: string;
@@ -22,6 +23,8 @@ export interface HarnessTurnRequest {
   externalSessionId?: string;
   handoffPrefix?: string;
   resumeFallbackPrefix?: string;
+  /** 原会话续接失败时必须能携带交接上下文；若预算不足则拒绝静默新建空会话。 */
+  fallbackRequiresHandoff?: boolean;
   systemAppend?: string;
   depth?: number;
   mcpServers?: Record<string, { type: 'http'; url: string; headers?: Record<string, string> }>;
@@ -51,6 +54,10 @@ export interface HarnessTurnCallbacks {
   startAnswer?(): void;
   emit<K extends TurnSignal>(type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>): void;
   bind(externalSessionId: string): void;
+  /** 目标引擎已真正接收本轮用户输入；仅完成会话绑定不代表已经送达。 */
+  delivered?(): void;
+  /** 支持安全插入时注册实时引导处理器；不支持则保持缺省，界面必须明确降级为排队。 */
+  setSteer?(steer: HarnessSteer | undefined): void;
   resumeFallback?(): void;
   /** Worker 的审批等待结束时通知编排器，看门狗据此从零重新计时。 */
   approvalSettled?(): void;
@@ -71,7 +78,7 @@ export interface HarnessAdapter {
 
 export const externalCapabilities: HarnessCapabilities = {
   canBeMaster: true, canInjectMcp: false, supportsResume: true, supportsApprovals: true,
-  supportsStreaming: true, supportsOfficeAndBrowser: false,
+  supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: false,
 };
 
 export function turnPrompt(request: HarnessTurnRequest) {

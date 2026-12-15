@@ -44,6 +44,7 @@ import type {
   ExtensionsData,
   FileSnapshot,
   GitCheckpoint,
+  GuidanceResult,
   HarnessId,
   HarnessInfo,
   HarnessUpgradeInfo,
@@ -83,6 +84,7 @@ import type {
   SendMessageResult,
   Session,
   SessionEventRecord,
+  SessionHandoffCard,
   SessionHandoffOption,
   SetModelContextWindowInput,
   SseApprovalRequiredPayload,
@@ -404,6 +406,24 @@ class CreaOneApiClient {
     return this.request<SessionHandoffOption[]>(`/sessions/${encodeURIComponent(sessionId)}/handoff-options`);
   }
 
+  public getHandoffCard(sessionId: string, harnessId: HarnessId): Promise<SessionHandoffCard> {
+    return this.request<SessionHandoffCard>(
+      `/sessions/${encodeURIComponent(sessionId)}/handoff-card?harnessId=${encodeURIComponent(harnessId)}`
+    );
+  }
+
+  public confirmHandoffSelection(sessionId: string, input: Input<"handoffConfirm">): Promise<SessionHandoffCard> {
+    return this.request<SessionHandoffCard>(`/sessions/${encodeURIComponent(sessionId)}/handoff-confirm`, {
+      method: "POST", body: JSON.stringify(input)
+    });
+  }
+
+  public cancelHandoffSelection(sessionId: string, input: Input<"handoffCancel">): Promise<SessionHandoffCard> {
+    return this.request<SessionHandoffCard>(`/sessions/${encodeURIComponent(sessionId)}/handoff-cancel`, {
+      method: "POST", body: JSON.stringify(input)
+    });
+  }
+
   public listActivity(metrics = false): Promise<SessionActivity[]> {
     return this.request<SessionActivity[]>(metrics ? "/activity?metrics=1" : "/activity", { signal: AbortSignal.timeout(5000) });
   }
@@ -450,6 +470,13 @@ class CreaOneApiClient {
 
   public sendMessage(sessionId: string, input: SendMessageInput): Promise<SendMessageResult> {
     return this.request<SendMessageResult>(`/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public sendGuidance(sessionId: string, input: Input<"guidance">): Promise<GuidanceResult> {
+    return this.request<GuidanceResult>(`/sessions/${encodeURIComponent(sessionId)}/guidance`, {
       method: "POST",
       body: JSON.stringify(input)
     });

@@ -151,6 +151,23 @@ class CodexConnection {
         turn.remoteId = string(remote.id) || turn.remoteId;
         if (signal.aborted) abort();
         if (!turn.remoteId) throw new ApiError(50001, 'Codex 未返回有效的轮次标识');
+        // RPC 成功后才代表目标轮次已接收本轮的交接与用户输入。
+        callbacks.delivered?.();
+        callbacks.setSteer?.(async content => {
+          const expectedTurnId = turn.remoteId;
+          if (!expectedTurnId || !this.alive) {
+            throw new ApiError(50001, 'Codex 当前轮次已结束，无法继续接收引导');
+          }
+          const response = object(await this.rpc.request('turn/steer', {
+            threadId,
+            expectedTurnId,
+            input: [{ type: 'text', text: content, text_elements: [] }],
+          }, signal));
+          const acceptedTurnId = string(response.turnId);
+          if (acceptedTurnId && acceptedTurnId !== expectedTurnId) {
+            throw new ApiError(40901, 'Codex 返回的引导轮次与当前轮次不一致');
+          }
+        });
       });
       const [outcome] = await Promise.all([completed.promise, start]);
       signal.throwIfAborted();
@@ -164,6 +181,7 @@ class CodexConnection {
       clearTimeout(interruptDeadline);
       signal.removeEventListener('abort', abort);
       turn.approvalSignal.abort();
+      callbacks.setSteer?.(undefined);
       this.turns.delete(threadId);
     }
   }
@@ -277,7 +295,7 @@ class CodexConnection {
 export class CodexAdapter implements HarnessAdapter {
   readonly id = 'codex';
   readonly name = 'Codex';
-  readonly capabilities = { ...externalCapabilities, canInjectMcp: true };
+  readonly capabilities = { ...externalCapabilities, canInjectMcp: true, supportsSteering: true };
   private readonly spawn: CodexProcessFactory;
   private readonly connections = new Map<string, { value: CodexConnection; users: number }>();
   private latestPath?: string;

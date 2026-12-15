@@ -7,6 +7,7 @@ import type {
   AcpHarnessPreset,
   AttachmentMeta,
   ChatEntry,
+  HandoffFallbackReason,
   HandoffMode,
   HarnessId,
   HarnessInfo,
@@ -20,12 +21,20 @@ import { settleEndedTurnApprovals } from "./approvals.ts";
 
 export { settleEndedTurnApprovals };
 
-export function harnessResumeFallbackEntry(turnId: string, createdAt: string): ChatEntry {
+export function harnessResumeFallbackEntry(
+  turnId: string,
+  createdAt: string,
+  reason?: HandoffFallbackReason,
+  message?: string
+): ChatEntry {
+  const fallback = reason === "context_window"
+    ? "目标引擎旧会话上下文空间不足，已改用新会话并发送精简交接上下文。"
+    : "引擎未能续接原会话，已新建引擎会话并使用本地交接上下文。";
   return {
     id: `harness-resume-fallback-${turnId}`,
     role: "system",
     type: "harness_resume_fallback",
-    content: "引擎未能续接原会话，已新建引擎会话并使用本地交接上下文。",
+    content: message?.trim() || fallback,
     toolCalls: [],
     approvals: [],
     createdAt
@@ -52,7 +61,8 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsResume: true,
       supportsApprovals: true,
       supportsStreaming: true,
-      supportsOfficeAndBrowser: true
+      supportsOfficeAndBrowser: true,
+      supportsSteering: true
     },
     checkedAt: ""
   },
@@ -74,7 +84,8 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsResume: true,
       supportsApprovals: true,
       supportsStreaming: true,
-      supportsOfficeAndBrowser: false
+      supportsOfficeAndBrowser: false,
+      supportsSteering: false
     },
     checkedAt: ""
   },
@@ -96,7 +107,8 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsResume: true,
       supportsApprovals: true,
       supportsStreaming: true,
-      supportsOfficeAndBrowser: false
+      supportsOfficeAndBrowser: false,
+      supportsSteering: true
     },
     checkedAt: ""
   },

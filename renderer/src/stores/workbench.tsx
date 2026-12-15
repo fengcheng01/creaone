@@ -1,5 +1,5 @@
 import { UsageContext, useUsageFeed } from "./usage";
-import type { Input, MessageQueue, SavedReview } from "../../../src/shared/contract.ts";
+import type { GuidanceResult, Input, MessageQueue, SavedReview } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 工作台全局状态管理（React Context + Actions）
  * 负责协调本地 Runtime 连接、工作空间/会话切换、SSE 实时流归并、审批交互、快照回滚与设置同步
@@ -449,6 +449,10 @@ export interface WorkbenchContextValue {
   setSelectedSkillId: (skillId: string | null) => void;
   messageQueue: MessageQueue | null;
   editQueue: (sessionId: string, input: Input<"queueEdit">) => Promise<boolean>;
+  sendGuidance: (
+    content: string,
+    options?: { restoreTextOnFailure?: boolean }
+  ) => Promise<GuidanceResult | null>;
   sendMessage: (content: string, options?: { restoreTextOnFailure?: boolean; queue?: boolean }) => Promise<boolean>;
   abortGeneration: () => Promise<void>;
   pendingApprovals: PendingApprovalRecord[];
@@ -841,6 +845,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const applyQueue = useCallback((next: MessageQueue) => {
     if (next.sessionId !== activeSessionIdRef.current) return;
     setQueue((prev) => prev?.sessionId === next.sessionId && prev.revision >= next.revision ? prev : next);
+  }, []);
+  const appendTurnInstruction = useCallback((turnId: string, id: string, content: string) => {
+    setChatEntries((prev) => {
+      let matched = false;
+      const next = prev.map((entry) => {
+        if (entry.role !== "assistant" || entry.turnId !== turnId) return entry;
+        matched = true;
+        if (entry.instructions?.some((item) => item.id === id)) return entry;
+        return { ...entry, instructions: [...(entry.instructions ?? []), { id, content }] };
+      });
+      if (!matched) return prev;
+      return next;
+    });
   }, []);
   const refreshQueue = useCallback(async (sid: string) => {
     try {
@@ -1512,9 +1529,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTurnInstruction: ({ sessionId, turnId, id, content }) => {
         if (activeSessionIdRef.current !== sessionId) return;
-        setChatEntries(prev => prev.map(entry =>
-          entry.role === "assistant" && entry.turnId === turnId && !entry.instructions?.some(item => item.id === id)
-            ? { ...entry, instructions: [...(entry.instructions ?? []), { id, content }] } : entry));
+        appendTurnInstruction(turnId, id, content);
       },
       onTurnStarted: (p) => {
         streamFirstDeltaAtRef.current = null;
@@ -1557,7 +1572,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onHarnessResumeFallback: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
-        const entry = harnessResumeFallbackEntry(p.turnId, new Date().toISOString());
+        const entry = harnessResumeFallbackEntry(
+          p.turnId,
+          new Date().toISOString(),
+          p.reason,
+          p.message
+        );
         setChatEntries((prev) => {
           if (prev.some((item) => item.id === entry.id)) return prev;
           const turnIndex = prev.findIndex((item) => item.role === "assistant" && item.turnId === p.turnId);
@@ -2196,7 +2216,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       if (streamBatchRef.current === streamBatch) streamBatchRef.current = null;
     };
-  }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, loadUsage, updateUsage, pushToast, bumpLocalStreamRate, mergeSessionsStats]);
+  }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, loadUsage, updateUsage, pushToast, bumpLocalStreamRate, mergeSessionsStats, appendTurnInstruction]);
 
   /** 应用启动并连接 Runtime 后按配置异步静默检查一次更新（失败静默不弹窗） */
   useEffect(() => {
@@ -3083,6 +3103,77 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     },
     [activeWorkspace?.rootPath, addAttachmentsForKey, pushToast, uploadDraftFile]
+  );
+
+  /** 向正在执行的轮次直接发送引导；内置引擎在下一个安全步骤注入，Codex 直接实时插入 */
+  const sendGuidance = useCallback(
+    async (
+      rawContent: string,
+      options?: { restoreTextOnFailure?: boolean }
+    ): Promise<GuidanceResult | null> => {
+      const targetSessionId = activeSessionId;
+      const targetTurnId = streamingTurnId;
+      const content = rawContent.trim();
+      const initialDraftKey = draftKeyForSession(targetSessionId);
+      const restoreTextIfNeeded = () => {
+        if (!options?.restoreTextOnFailure) return;
+        const newer = composerTextStore.getText(initialDraftKey);
+        composerTextStore.setText(initialDraftKey, [content, newer].filter(Boolean).join("\n"));
+      };
+      if (!targetSessionId || !targetTurnId || !content) {
+        restoreTextIfNeeded();
+        return null;
+      }
+      if (hasActiveWorkflowRun(sessionWorkflows, targetSessionId)) {
+        pushToast("当前会话存在活跃的多 Agent 闭环流水线，请先完成确认或中止", "error");
+        restoreTextIfNeeded();
+        return null;
+      }
+      const modelParsed = parseModelKey(selectedModelKey);
+      const currentHarness = activeHarness;
+      const effectiveModelId =
+        currentHarness === "creaone-native"
+          ? modelParsed?.modelId
+          : selectedHarnessModelId || undefined;
+      const effectiveProviderId =
+        currentHarness === "creaone-native" ? modelParsed?.providerId : undefined;
+      const input: Input<"guidance"> = {
+        turnId: targetTurnId,
+        content,
+        scene: activeScene,
+        permissionMode: activePermissionMode,
+        harnessId: currentHarness,
+        reasoning: reasoningLevel,
+        ...(effectiveProviderId ? { providerId: effectiveProviderId } : {}),
+        ...(effectiveModelId ? { modelId: effectiveModelId } : {})
+      };
+      try {
+        const result = await apiClient.sendGuidance(targetSessionId, input);
+        if (result.queue) applyQueue(result.queue);
+        if (result.instruction && activeSessionIdRef.current === targetSessionId) {
+          appendTurnInstruction(targetTurnId, result.instruction.id, result.instruction.content);
+        }
+        return result;
+      } catch (error) {
+        pushToast(error instanceof Error ? error.message : "引导本轮失败", "error");
+        restoreTextIfNeeded();
+        return null;
+      }
+    },
+    [
+      activeHarness,
+      activePermissionMode,
+      activeScene,
+      activeSessionId,
+      appendTurnInstruction,
+      applyQueue,
+      pushToast,
+      reasoningLevel,
+      selectedHarnessModelId,
+      selectedModelKey,
+      sessionWorkflows,
+      streamingTurnId
+    ]
   );
 
   /** 发送消息并触发 Agent Loop（按捕获会话键清空与回滚草稿，切会话互不串扰） */
@@ -5320,6 +5411,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setSelectedSkillId,
     messageQueue: queue?.sessionId === activeSessionId ? queue : null,
     editQueue,
+    sendGuidance,
     sendMessage,
     abortGeneration,
     pendingApprovals,

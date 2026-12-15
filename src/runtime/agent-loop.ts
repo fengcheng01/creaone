@@ -264,6 +264,7 @@ export class AgentLoop {
       .finally(() => this.active.delete(sessionId));
     this.active.set(sessionId, { turnId, controller, task,
       acceptsInstruction: next => !turn.executionSignal.aborted &&
+        !next.attachments?.length && !next.attachedFiles?.length && !next.skillIds?.length &&
         (!next.harnessId || next.harnessId === NATIVE_HARNESS) &&
         (!next.modelId || next.modelId === model.id) && (!next.providerId || next.providerId === model.provider.id) &&
         (!next.scene || next.scene === session.scene) && (!next.reasoning || next.reasoning === input.reasoning) &&

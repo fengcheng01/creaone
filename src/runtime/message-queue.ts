@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Input, MessageQueue, Publish } from '../shared/contract.ts';
+import type { GuidanceResult, Input, MessageQueue, Publish } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { SessionRouter } from './harnesses/session-router.ts';
@@ -56,6 +56,47 @@ export class MessageQueues {
     else if (!agent.activeTurnId(id)) q.paused ??= '当前轮已结束，请确认后继续';
     q.items.push({ id: randomUUID(), input: { ...input, permissionMode: store.session(id).permissionMode } });
     return this.save(q);
+  }
+
+  async guide(id: string, input: Input<'guidance'>): Promise<GuidanceResult> {
+    const { store, agent } = this.options;
+    if (agent.activeTurnId(id) !== input.turnId) {
+      throw new ApiError(40301, '当前轮次已结束，请改为发送下一轮');
+    }
+    const session = store.session(id);
+    const messageInput: Input<'message'> = {
+      content: input.content,
+      ...(input.scene ? { scene: input.scene } : {}),
+      permissionMode: input.permissionMode ?? session.permissionMode,
+      ...(input.providerId ? { providerId: input.providerId } : {}),
+      ...(input.modelId ? { modelId: input.modelId } : {}),
+      ...(input.harnessId ? { harnessId: input.harnessId } : {}),
+      ...(input.reasoning ? { reasoning: input.reasoning } : {}),
+    };
+    if (!agent.supportsSteering(id, input.turnId)) {
+      return {
+        sessionId: id, turnId: input.turnId, mode: 'queued',
+        queue: this.add(id, messageInput),
+      };
+    }
+    if (!agent.acceptsInstruction(id, input.turnId, messageInput)) {
+      throw new ApiError(40301, '当前引导的模型、场景、权限或引擎与本轮不一致，请改为发送下一轮');
+    }
+    if (agent.canSteer(id, input.turnId)) {
+      const instruction = await agent.steer(id, input.turnId, input.content);
+      return { sessionId: id, turnId: input.turnId, mode: 'live', instruction };
+    }
+    if (!agent.usesStepSteering(id, input.turnId)) {
+      throw new ApiError(40901, '目标引擎尚未准备好接收中途引导，请稍后重试或加入下一轮队列');
+    }
+    // 内置引擎不能改变正在生成的一段文本，但在下一个安全模型步骤前注入本轮指令。
+    const q = this.get(id);
+    if (q.paused) throw new ApiError(40301, '指令队列已暂停，请先处理后再引导本轮');
+    q.items.push({
+      id: randomUUID(), targetTurnId: input.turnId,
+      input: { ...messageInput, permissionMode: session.permissionMode },
+    });
+    return { sessionId: id, turnId: input.turnId, mode: 'live', queue: this.save(q) };
   }
 
   pause(id: string, reason: string) {

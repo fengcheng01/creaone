@@ -25,7 +25,8 @@ export function MessageQueueBar({ queue, pending, turnId, edit }: Props) {
     }
   };
   const instruction = items.find(item => item.targetTurnId);
-  const summary = instruction ? (paused ? "补充未送达，请转为排队或撤回" : "等待工具返回后补充本轮")
+  const summary = instruction
+    ? (paused ? "本轮引导未送达，请转为排队或撤回" : "将在本轮下个安全步骤注入")
     : paused && paused !== "已手动暂停" ? paused : items[0].input.content || "附件";
   return (
     <section className="message-queue" aria-label="指令队列">
@@ -33,7 +34,7 @@ export function MessageQueueBar({ queue, pending, turnId, edit }: Props) {
         <button type="button" className="queue-toggle" aria-expanded={expanded}
           disabled={!!draft} onClick={() => setExpanded(!expanded)}>
           <ListOrdered size={15} />
-          <strong>{items.length} 条{paused ? "已暂停" : "待发送"}</strong>
+          <strong>{items.length} 条{paused ? " · 已暂停" : instruction ? " · 待引导" : "待发送"}</strong>
           <span title={summary}>{summary}</span>
           {expanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
         </button>
@@ -65,7 +66,7 @@ export function MessageQueueBar({ queue, pending, turnId, edit }: Props) {
                 <>
                   <div className="queue-content">
                     <p title={input.content}>{input.content || "附件"}</p>
-                    <small>{[targetTurnId && (paused ? "未送达" : "待补充"), input.modelId, count ? count + " 个附件" : ""].filter(Boolean).join(" · ")}</small>
+                    <small>{[targetTurnId && (paused ? "未送达" : "待引导本轮"), input.modelId, count ? count + " 个附件" : ""].filter(Boolean).join(" · ")}</small>
                   </div>
                   {targetTurnId ? (
                     <button type="button" className="queue-switch" disabled={busy || !!draft}
@@ -74,7 +75,7 @@ export function MessageQueueBar({ queue, pending, turnId, edit }: Props) {
                     (!input.harnessId || input.harnessId === "creaone-native") && (
                     <button type="button" className="queue-switch" disabled={busy || !!draft}
                       title="在下次工具返回后补充给当前模型。若本轮结束，将暂停队列等待确认"
-                      onClick={() => void change({ op: "supplement", id, revision, turnId })}>补充本轮</button>
+                      onClick={() => void change({ op: "supplement", id, revision, turnId })}>用于本轮</button>
                   )}
                   <button type="button" title="上移" aria-label="上移" disabled={busy || !!draft || !index}
                     onClick={() => void change({ op: "move", id, revision, direction: "up" })}><ArrowUp size={14} /></button>

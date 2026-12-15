@@ -157,9 +157,10 @@ test('历史附件只交接去重清单与数量，不暴露路径也不重复�
     },
   ];
   const full = handoff.build({ summaryText: null }, undefined, events);
-  assert.match(full.prefix, /历史附件（仅清单，不会自动重新发送）/u);
-  assert.match(full.prefix, /设计稿\.png（图片，image\/png ×2）/u);
-  assert.match(full.prefix, /报告\.pdf（文件，application\/pdf）/u);
+  assert.match(full.prefix, /历史附件（仅清单，按来源轮次区分；不会自动重新发送）/u);
+  assert.match(full.prefix, /第 2 轮 · 设计稿\.png（图片，image\/png）/u);
+  assert.match(full.prefix, /第 1 轮 · 设计稿\.png（图片，image\/png）/u);
+  assert.match(full.prefix, /第 1 轮 · 报告\.pdf（文件，application\/pdf）/u);
   assert.match(full.prefix, /不会自动复制|不会自动重新发送|重新附加/u);
   assert.doesNotMatch(full.prefix, /\/Users\/|\/tmp\/|C:\\Users|secret\.png/u);
 

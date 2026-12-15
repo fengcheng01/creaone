@@ -252,3 +252,82 @@ test('Codex 常规文件修改与命令允许按策略自动放行，提权请�
     await adapter.close();
   }
 });
+
+const steeringProcess = String.raw`
+const assert = require('node:assert/strict');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const expectedTurnId = process.argv[1];
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  const reply = result => send({ id, result });
+  if (method === 'initialize') reply({});
+  if (method === 'thread/start') reply({ thread: { id: 'steer-thread' } });
+  if (method === 'turn/start') reply({ turn: { id: 'turn-steer' } });
+  if (method === 'turn/steer') {
+    assert.equal(params.threadId, 'steer-thread');
+    assert.equal(params.expectedTurnId, 'turn-steer');
+    assert.deepEqual(params.input, [{ type: 'text', text: '必须使用 Java 8', text_elements: [] }]);
+    reply({ turnId: expectedTurnId });
+    send({ method: 'turn/completed', params: { threadId: 'steer-thread', turn: { id: 'turn-steer', status: 'completed' } } });
+  }
+});
+`;
+
+test('Codex turn/start 送达后注册 turn/steer，实时插入引导并校验返回轮次', { timeout: 30000 }, async () => {
+  let receivedSteer;
+  let delivered = false;
+  const steerCallbacks = [];
+  const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', steeringProcess, 'turn-steer'], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+  }));
+  try {
+    assert.equal(adapter.capabilities.supportsSteering, true);
+    const running = adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      input: { content: '先做任务' }, cwd: process.cwd(),
+    }, {
+      bind: id => assert.equal(id, 'steer-thread'),
+      delivered: () => { delivered = true; },
+      setSteer: handler => { steerCallbacks.push(handler); },
+      emit: () => {},
+      approve: () => true,
+    });
+    for (let attempt = 0; attempt < 100 && !receivedSteer; attempt++) {
+      if (typeof steerCallbacks[0] === 'function') receivedSteer = steerCallbacks[0];
+      else await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(delivered, true);
+    assert.equal(typeof receivedSteer, 'function');
+    await receivedSteer('必须使用 Java 8');
+    await running;
+    assert.equal(steerCallbacks.at(-1), undefined);
+  } finally {
+    await adapter.close();
+  }
+
+  const mismatch = new CodexAdapter(() => spawn(process.execPath, ['-e', steeringProcess, 'other-turn'], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+  }));
+  try {
+    let handler;
+    const running = mismatch.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      input: { content: '先做任务' }, cwd: process.cwd(),
+    }, {
+      bind: () => {},
+      delivered: () => {},
+      setSteer: value => { if (value) handler = value; },
+      emit: () => {},
+      approve: () => true,
+    });
+    for (let attempt = 0; attempt < 100 && !handler; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(typeof handler, 'function');
+    await assert.rejects(handler('必须使用 Java 8'), { code: 40901 });
+    await running;
+  } finally {
+    await mismatch.close();
+  }
+});

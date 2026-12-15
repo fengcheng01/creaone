@@ -9,6 +9,7 @@ import {
   DEFAULT_HARNESS_LIST,
   extractTurnHarnessMap,
   groupHarnessChoices,
+  harnessResumeFallbackEntry,
   projectEventsToChatEntries,
   resolveHandoffModeLabel,
   resolveHarnessDisplayMeta,
@@ -436,4 +437,22 @@ test("引擎选择器按当前会话的真实交接模式分组，区分原会�
 
   const fallback = groupHarnessChoices(DEFAULT_HARNESS_LIST, "claude-code", null);
   assert.deepEqual(fallback.map((group) => group.key), ["current", "all"]);
+});
+
+test("续接失败与上下文不足使用不同的恢复提示，默认引擎声明实时引导能力", () => {
+  assert.equal(DEFAULT_HARNESS_LIST.find(item => item.id === "creaone-native").capabilities.supportsSteering, true);
+  assert.equal(DEFAULT_HARNESS_LIST.find(item => item.id === "codex").capabilities.supportsSteering, true);
+  assert.equal(DEFAULT_HARNESS_LIST.find(item => item.id === "claude-code").capabilities.supportsSteering, false);
+  assert.match(
+    harnessResumeFallbackEntry("t1", "2026-12-15T00:00:00.000Z", "context_window").content,
+    /上下文空间不足.*新会话.*精简交接上下文/u,
+  );
+  assert.match(
+    harnessResumeFallbackEntry("t2", "2026-12-15T00:00:00.000Z", "resume_failed").content,
+    /未能续接原会话.*本地交接上下文/u,
+  );
+  assert.equal(
+    harnessResumeFallbackEntry("t3", "2026-12-15T00:00:00.000Z", "context_window", "自定义恢复说明").content,
+    "自定义恢复说明",
+  );
 });

@@ -9,7 +9,7 @@ import { startRuntime } from '../src/runtime/server.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { handoffMaxBytes } from '../src/runtime/harnesses/handoff.ts';
 
-test('外部引擎失败和未重新绑定的中止轮次均推进交接游标', { timeout: 30000 }, async t => {
+test('发送前断线不推进交接游标，送达确认后失败也保留绑定且不重复补发', { timeout: 30000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-resume-'));
   const seen = [];
   const started = Promise.withResolvers();
@@ -17,17 +17,28 @@ test('外部引擎失败和未重新绑定的中止轮次均推进交接游标',
     id: 'codex', name: 'Codex',
     async probe() { return { id: 'codex' }; },
     async run(request, callbacks) {
-      seen.push({ externalId: request.externalSessionId, prefix: request.handoffPrefix });
+      seen.push({ content: request.input.content, externalId: request.externalSessionId, prefix: request.handoffPrefix });
       if (request.input.content === '失败') {
         callbacks.bind('saved');
         throw new Error('测试轮次失败');
       }
       if (request.input.content === '中止') {
+        callbacks.bind('aborted');
         const stopped = Promise.withResolvers();
         request.signal.addEventListener('abort', stopped.resolve, { once: true });
         started.resolve();
         await stopped.promise;
+        return;
       }
+      if (request.input.content === '送达后失败') {
+        callbacks.bind('saved');
+        callbacks.delivered?.();
+        callbacks.emit('text_delta', { delta: '已收到但未完成' });
+        throw new Error('送达后测试失败');
+      }
+      callbacks.bind('saved');
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: '已完成' });
     },
   };
   const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
@@ -40,7 +51,7 @@ test('外部引擎失败和未重新绑定的中止轮次均推进交接游标',
   await request('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
   const { data: session } = await request('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
   const path = '/sessions/' + session.id;
-  for (const content of ['失败', '中止', '续接']) {
+  for (const content of ['失败', '中止', '续接', '送达后失败', '最后续接']) {
     const { data } = await request(path + '/messages', 'POST', { content, harnessId: 'codex' });
     if (content === '中止') {
       await started.promise;
@@ -52,9 +63,18 @@ test('外部引擎失败和未重新绑定的中止轮次均推进交接游标',
       await new Promise(resolve => setTimeout(resolve, 20));
     }
   }
-  assert.deepEqual(seen, [
-    { externalId: undefined, prefix: undefined }, { externalId: 'saved', prefix: undefined }, { externalId: 'saved', prefix: undefined },
+  assert.deepEqual(seen.map(item => ({ content: item.content, externalId: item.externalId })), [
+    { content: '失败', externalId: undefined },
+    { content: '中止', externalId: undefined },
+    { content: '续接', externalId: undefined },
+    { content: '送达后失败', externalId: 'saved' },
+    { content: '最后续接', externalId: 'saved' },
   ]);
+  assert.equal(seen[0].prefix, undefined);
+  assert.match(seen[1].prefix, /失败/u);
+  assert.match(seen[2].prefix, /失败[\s\S]*中止/u);
+  assert.equal(seen[3].prefix, undefined);
+  assert.equal(seen[4].prefix, undefined);
 });
 
 test('HTTP 切换引擎持久化会话字段和时间线，校验请求和不存在资源', async () => {
@@ -105,6 +125,7 @@ test('按目标模型窗口裁剪全量交接，并返回各引擎可续接或�
         id, content: request.input.content, prefix: request.handoffPrefix, systemAppend: request.systemAppend,
       });
       callbacks.bind(id + '-thread');
+      callbacks.delivered?.();
       callbacks.emit('text_delta', { delta: '已完成' });
     },
   });
@@ -155,6 +176,95 @@ test('按目标模型窗口裁剪全量交接，并返回各引擎可续接或�
   assert.match(handoff.prefix, /历史讨论/u);
 });
 
+test('旧引擎会话上下文已满时改用新会话接管；新旧会话都放不下则保留游标并拒绝发送', { timeout: 30000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-p1-'));
+  const requests = [];
+  const fake = id => ({
+    id, name: id,
+    async probe(config) {
+      return {
+        id, name: id, defaultModel: config.defaultModel || 'small',
+        models: [
+          { id: 'small', label: 'Small', contextWindow: id === 'codex' ? 6_000 : 200_000 },
+          { id: 'tiny', label: 'Tiny', contextWindow: 1_500 },
+        ],
+      };
+    },
+    async run(request, callbacks) {
+      requests.push({
+        id, content: request.input.content, modelId: request.modelId,
+        externalId: request.externalSessionId, prefix: request.handoffPrefix,
+      });
+      const nextId = id === 'codex'
+        ? (request.externalSessionId ?? (request.modelId === 'small' ? 'codex-new' : 'codex-tiny'))
+        : 'claude-thread';
+      callbacks.bind(nextId);
+      callbacks.delivered?.();
+      if (id === 'codex' && request.input.content === '先讨论方案') {
+        callbacks.usage({
+          inputTokens: 5_400, outputTokens: 50, contextTokens: 5_450, contextWindow: 6_000,
+        });
+      }
+      callbacks.emit('text_delta', { delta: '已完成' });
+    },
+  });
+  const runtime = await startRuntime({
+    host: createKeychain(), home, externalHarnesses: [fake('claude-code'), fake('codex')],
+  });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const request = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  for (const id of ['claude-code', 'codex']) {
+    assert.equal((await request('/harnesses/' + id + '/config', 'PATCH', {
+      executablePath: process.execPath, defaultModel: 'small',
+    })).code, 0);
+    assert.equal((await request('/harnesses/' + id + '/probe', 'POST', {})).code, 0);
+  }
+  const { data: session } = await request('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const path = '/sessions/' + session.id;
+  const runTurn = async (harnessId, modelId, content) => {
+    const accepted = await request(path + '/messages', 'POST', { harnessId, modelId, content });
+    assert.equal(accepted.code, 0, accepted.message);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const { data: events } = await request(path + '/events');
+      if (events.some(event => event.payload.turnId === accepted.data.turnId &&
+          ['turn_completed', 'turn_error'].includes(event.type))) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('轮次未结束');
+  };
+
+  await runTurn('codex', 'small', '先讨论方案');
+  await runTurn('claude-code', 'small', '必须使用 Java 8');
+  const rejected = await request(path + '/messages', 'POST', {
+    harnessId: 'codex', modelId: 'tiny', content: '继续',
+  });
+  assert.equal(rejected.code, 40901);
+  assert.match(rejected.message, /上下文不足以交接历史/u);
+  assert.equal(requests.filter(item => item.id === 'codex').length, 1);
+
+  await runTurn('codex', 'small', '继续');
+  const fallback = requests.at(-1);
+  assert.equal(fallback.id, 'codex');
+  assert.equal(fallback.externalId, undefined);
+  assert.match(fallback.prefix, /先讨论方案/u);
+  assert.match(fallback.prefix, /必须使用 Java 8/u);
+  const events = (await request(path + '/events')).data;
+  const switchEvents = events.filter(event => event.type === 'harness_switched');
+  assert.equal(switchEvents.at(-1).payload.handoffMode, 'full_handoff');
+  const notice = events.filter(event => event.type === 'harness_resume_fallback').at(-1);
+  assert.equal(notice.payload.reason, 'context_window');
+  assert.match(notice.payload.message, /新会话并发送精简交接上下文/u);
+
+  await runTurn('codex', 'small', '最后确认');
+  const resumed = requests.at(-1);
+  assert.equal(resumed.externalId, 'codex-new');
+  assert.equal(resumed.prefix, undefined);
+});
+
 test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 30000 }, async () => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-router-turn-')));
   const root = join(home, 'workspace');
@@ -169,6 +279,7 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
       requests.push({ id, externalSessionId: request.externalSessionId, handoffPrefix: request.handoffPrefix,
         systemAppend: request.systemAppend, content: request.input.content });
       callbacks.bind(id + '-thread');
+      callbacks.delivered?.();
       if (id === 'claude-code') {
         const approved = await callbacks.approve({ callId: 'tool-1', toolName: 'run_shell', riskLevel: 'L3', commandOrPath: 'echo ok' });
         assert.equal(approved, true);
@@ -261,6 +372,7 @@ test('支持注入 MCP 的外部引擎能拿到历史回查工具，交接提示
     async run(request, callbacks) {
       prefixes.push(request.handoffPrefix);
       callbacks.bind('thread');
+      callbacks.delivered?.();
       callbacks.emit('text_delta', { delta: '答复' });
     },
   });
@@ -314,6 +426,7 @@ test('外部引擎命令按 L1/L2/L3 与护栏分级，工作区自动模式下�
     async probe(config) { return { id: 'claude-code', defaultModel: config.defaultModel }; },
     async run(request, callbacks) {
       callbacks.bind('claude-risk-thread');
+      callbacks.delivered?.();
       // 1. 只读管道命令应判为 L1，在 standard 与 workspace 下均自动放行
       assert.equal(await callbacks.approve({
         callId: 'c-read', toolName: 'run_shell', riskLevel: 'L3',
@@ -376,6 +489,7 @@ test('手动修改会话标题锁定 title_auto=0 防止覆盖，外部引擎无
     async probe() { return { id: 'codex' }; },
     async run(_req, callbacks) {
       callbacks.bind('t-title');
+      callbacks.delivered?.();
       callbacks.emit('text_delta', { delta: '已完成实现' });
     },
   };
@@ -423,4 +537,229 @@ test('手动修改会话标题锁定 title_auto=0 防止覆盖，外部引擎无
   }
   await new Promise(r => setTimeout(r, 120));
   assert.equal((await api('/sessions')).data.find(s => s.id === s2.id).title, '手动命名会话');
+});
+
+test('支持实时引导的外部引擎在送达后通过 turn/steer 插入当前轮，送达前明确拒绝', { timeout: 20_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-steer-'));
+  const allowDelivered = Promise.withResolvers();
+  const adapterReady = Promise.withResolvers();
+  const steerReady = Promise.withResolvers();
+  const steerReceived = Promise.withResolvers();
+  const finishTurn = Promise.withResolvers();
+  const fake = {
+    id: 'codex', name: 'Codex',
+    capabilities: {
+      canBeMaster: true, canInjectMcp: false, supportsResume: true, supportsApprovals: true,
+      supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: true,
+    },
+    async probe(config) { return { id: 'codex', defaultModel: config.defaultModel || 'small' }; },
+    async run(_request, callbacks) {
+      callbacks.bind('steer-thread');
+      adapterReady.resolve();
+      await allowDelivered.promise;
+      callbacks.delivered?.();
+      callbacks.setSteer?.(async content => {
+        steerReceived.resolve(content);
+      });
+      steerReady.resolve();
+      const content = await steerReceived.promise;
+      callbacks.emit('text_delta', { delta: '已按引导继续' });
+      assert.equal(content, '必须使用 Java 8');
+      await finishTurn.promise;
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const path = '/sessions/' + session.id;
+  const accepted = await api(path + '/messages', 'POST', { harnessId: 'codex', content: '先做任务' });
+  assert.equal(accepted.code, 0, accepted.message);
+  const { turnId } = accepted.data;
+  await adapterReady.promise;
+
+  const early = await api(path + '/guidance', 'POST', { turnId, content: '必须使用 Java 8', harnessId: 'codex' });
+  assert.equal(early.code, 40901);
+
+  allowDelivered.resolve();
+  await steerReady.promise;
+  const guided = await api(path + '/guidance', 'POST', { turnId, content: '必须使用 Java 8', harnessId: 'codex' });
+  assert.equal(guided.code, 0, guided.message);
+  assert.equal(guided.data.mode, 'live');
+  assert.equal(guided.data.instruction.content, '必须使用 Java 8');
+  assert.equal(await steerReceived.promise, '必须使用 Java 8');
+  finishTurn.resolve();
+
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const { data: events } = await api(path + '/events');
+    if (events.some(event => event.payload.turnId === turnId && event.type === 'turn_completed')) {
+      const instruction = events.find(event => event.type === 'turn_instruction');
+      assert.equal(instruction.payload.turnId, turnId);
+      assert.equal(instruction.payload.content, '必须使用 Java 8');
+      assert.deepEqual((await api(path + '/queue')).data.items, []);
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.fail('轮次未结束');
+});
+
+test('不支持实时引导的外部引擎会明确降级，将引导排到下一轮执行', { timeout: 20_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-steer-queue-'));
+  const hold = Promise.withResolvers();
+  const seen = [];
+  const fake = {
+    id: 'claude-code', name: 'Claude Code',
+    capabilities: {
+      canBeMaster: true, canInjectMcp: false, supportsResume: true, supportsApprovals: true,
+      supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: false,
+    },
+    async probe(config) { return { id: 'claude-code', defaultModel: config.defaultModel || 'small' }; },
+    async run(request, callbacks) {
+      seen.push(request.input.content);
+      callbacks.bind('claude-thread');
+      callbacks.delivered?.();
+      if (request.input.content === '第一轮') await hold.promise;
+      callbacks.emit('text_delta', { delta: '已完成' });
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { hold.resolve(); await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  await api('/harnesses/claude-code/config', 'PATCH', { executablePath: process.execPath });
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const path = '/sessions/' + session.id;
+  const accepted = await api(path + '/messages', 'POST', { harnessId: 'claude-code', content: '第一轮' });
+  assert.equal(accepted.code, 0, accepted.message);
+  for (let attempt = 0; attempt < 100 && seen.length === 0; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const guided = await api(path + '/guidance', 'POST', {
+    turnId: accepted.data.turnId, content: '下一轮要求', harnessId: 'claude-code',
+  });
+  assert.equal(guided.code, 0, guided.message);
+  assert.equal(guided.data.mode, 'queued');
+  assert.equal(guided.data.queue.items[0].input.content, '下一轮要求');
+  assert.equal(guided.data.queue.items[0].targetTurnId, undefined);
+  hold.resolve();
+  for (let attempt = 0; attempt < 100 && seen.length < 2; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(seen, ['第一轮', '下一轮要求']);
+});
+
+test('交接卡按轮次区分同名附件，默认不重传，确认后在送达时完成交接', { timeout: 20_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-handoff-card-'));
+  const codexRequests = [];
+  const claude = {
+    id: 'claude-code', name: 'Claude Code',
+    async probe(config) { return { id: 'claude-code', defaultModel: config.defaultModel || 'small' }; },
+    async run(_request, callbacks) {
+      callbacks.bind('claude-thread');
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: '已完成' });
+    },
+  };
+  const codex = {
+    id: 'codex', name: 'Codex',
+    async probe(config) { return { id: 'codex', defaultModel: config.defaultModel || 'small' }; },
+    async run(request, callbacks) {
+      codexRequests.push({
+        content: request.input.content,
+        attachments: request.input.attachments ?? [],
+        systemAppend: request.systemAppend ?? '',
+      });
+      if (request.input.content === '发送前失败') {
+        callbacks.bind('unsent');
+        throw new Error('发送前断线');
+      }
+      callbacks.bind('codex-thread');
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: '已完成' });
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [claude, codex] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  for (const id of ['claude-code', 'codex']) {
+    assert.equal((await api('/harnesses/' + id + '/config', 'PATCH', { executablePath: process.execPath })).code, 0);
+  }
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const path = '/sessions/' + session.id;
+  const upload = async content => api(path + '/attachments', 'POST', {
+    fileName: '需求.txt', mime: 'text/plain',
+    size: Buffer.byteLength(content), base64Data: Buffer.from(content).toString('base64'),
+  });
+  const waitTurn = async turnId => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const { data: events } = await api(path + '/events');
+      const terminal = events.find(event => event.payload.turnId === turnId &&
+        ['turn_completed', 'turn_error'].includes(event.type));
+      if (terminal) return terminal;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('轮次未结束');
+  };
+  const send = async (content, attachments) => {
+    const accepted = await api(path + '/messages', 'POST', { harnessId: 'codex', content, attachments });
+    assert.equal(accepted.code, 0, accepted.message);
+    return waitTurn(accepted.data.turnId);
+  };
+
+  const first = await upload('第一版需求');
+  const second = await upload('第二版需求');
+  for (const [content, attachment] of [['第一轮', first], ['第二轮', second]]) {
+    const accepted = await api(path + '/messages', 'POST', {
+      harnessId: 'claude-code', content, attachments: [{ kind: 'file', id: attachment.data.id }],
+    });
+    assert.equal(accepted.code, 0, accepted.message);
+    assert.equal((await waitTurn(accepted.data.turnId)).type, 'turn_completed');
+  }
+  assert.equal((await api(path + '/harness', 'POST', { harnessId: 'codex' })).code, 0);
+
+  const card = (await api(path + '/handoff-card?harnessId=codex')).data;
+  assert.deepEqual(card.attachments.map(item => [item.round, item.name]), [
+    [1, '需求.txt'], [2, '需求.txt'],
+  ]);
+  assert.deepEqual(card.pending, []);
+  assert.doesNotMatch(JSON.stringify(card), /\/Users\/|creaone-attachments/u);
+
+  await send('普通继续');
+  assert.deepEqual(codexRequests.at(-1).attachments, []);
+  assert.doesNotMatch(codexRequests.at(-1).systemAppend, /需求\.txt: /u);
+
+  const selected = card.attachments.find(item => item.round === 2);
+  const confirmed = await api(path + '/handoff-confirm', 'POST', {
+    harnessId: 'codex', kind: 'attachment', sourceSeq: selected.seq, attachmentId: selected.attachmentId,
+  });
+  assert.equal(confirmed.code, 0, confirmed.message);
+  assert.equal(confirmed.data.pending.length, 1);
+  assert.match(confirmed.data.pending[0].label, /第 2 轮 · 需求\.txt/u);
+
+  const failed = await send('发送前失败');
+  assert.equal(failed.type, 'turn_error');
+  assert.deepEqual(codexRequests.at(-1).attachments, [{ kind: 'file', id: second.data.id }]);
+  assert.match(codexRequests.at(-1).systemAppend, /需求\.txt: /u);
+  assert.equal((await api(path + '/handoff-card?harnessId=codex')).data.pending.length, 1);
+
+  assert.equal((await send('继续交付')).type, 'turn_completed');
+  assert.deepEqual(codexRequests.at(-1).attachments, [{ kind: 'file', id: second.data.id }]);
+  assert.equal((await api(path + '/handoff-card?harnessId=codex')).data.pending.length, 0);
+
+  await send('后续');
+  assert.deepEqual(codexRequests.at(-1).attachments, []);
+  assert.doesNotMatch(codexRequests.at(-1).systemAppend, /需求\.txt: /u);
 });

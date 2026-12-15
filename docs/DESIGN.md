@@ -224,7 +224,10 @@ flowchart TB
 主会话不绑定单一引擎。「设置 → Agent 引擎」统一管理引擎：内置引擎 `creaone-native` 开箱可用；Claude Code 与 Codex 经各自的进程协议接入；DeepSeek Harness、OpenCode、MiMo Code、Antigravity、ZCode、Gemini CLI 及自定义本地 Agent 经 ACP 协议接入。设置页展示各引擎的探测结果（版本、认证状态、上下文窗口与能力标签），版本优先读取 CLI 真实版本而非 ACP 桥接的占位值；Claude Code、Codex、DeepSeek Harness、OpenCode、MiMo Code 与 ZCode 桥接支持一键 npm 安装与更新，自定义 ACP 引擎可填写命令、参数与脱敏的环境变量。
 
 * **逐会话切换**：会话输入框可直接选择引擎与模型，切换只影响当前会话。会话与引擎的绑定、该引擎自己的外部会话标识和已同步的事件序号记录在 `session_harness_bindings`。
-* **交接摘要**：切回曾使用过的引擎且其后没有新对话时直接续接（`resume`）；有新增对话时只交接新增部分（`delta_handoff`）；首次切到某引擎或该引擎没有可续接的外部会话时交接完整历史（`full_handoff`）；全新会话不交接（`none`）。交接文本在约 40 KB 预算内保留首轮需求、历史摘要、近期对话、执行摘要（修改过的文件、最近验证、编排合入、当前 Git 变更）。共享记忆另行注入系统提示，见 8.3。
+* **交接摘要**：切回曾使用过的引擎且其后没有新对话时直接续接（`resume`）；有新增对话时只交接新增部分（`delta_handoff`）；首次切到某引擎或该引擎没有可续接的外部会话时交接完整历史（`full_handoff`）；全新会话不交接（`none`）。交接文本按目标模型上下文窗口预留系统提示、当前指令、输出与安全余量，再为历史保留预算，最多 40 KB 或 16K Token。保留内容包含首轮需求、历史摘要、近期对话、执行摘要（修改过的文件、最近验证、编排合入、当前 Git 变更）和按来源轮次区分的附件清单。共享记忆另行注入系统提示，见 8.3。
+* **送达语义**：绑定保存与 `last_synced_seq` 推进以目标引擎确认接收本轮输入为前提。发送前断线时保留原绑定和待交接状态，下次继续补发。送达后即使轮次失败，也保留新绑定与同步位点，避免重复交接。增量预算为零时优先创建新会话并发送精简完整交接，新旧会话都放不下时返回 `40901`，不调用目标引擎也不推进游标。
+* **可确认交接卡**：切换分隔卡列出最近旧附件与历史摘录，并按来源轮次区分同名附件。用户明确确认的附件或摘录保存为待交接项，随下一条目标引擎消息发送，只有目标引擎确认收到后才标记为已交付。旧附件默认不重传，摘录必须来自真实历史事件，卡片不返回本机绝对路径。
+* **执行中引导**：普通对话可另发纯文本引导当前轮。内置引擎在下一个安全工具节点注入一次，Codex 在 `turn/start` 确认后通过 `turn/steer` 插入当前轮，Claude Code 与 ACP 引擎不支持实时插入时明确降级到下一轮队列。附件、技能、模型、权限或场景变化继续走下一轮。
 * **按需回查**：`read_session_history` 供模型按事件序号回查被摘要省略的历史。内置引擎直接注册该工具，外部引擎经 `creaone-orchestrator` MCP 调用，后台 Worker 不提供。
 * **统一权限与记忆**：外部引擎的工具调用同样经过 7.1 的权限闸门；记忆由内置引擎、外部引擎和编排流水线共用同一份注入文本。
 * **Git 检查点**：在 Git 仓库中，每轮开始前记录工作树快照，轮次结束后对比出本轮变更，可在右侧 Diff 面板按文件或整轮回滚；文件被外部修改时提示冲突，确认后才覆盖。非 Git 目录使用逐文件快照。
@@ -568,6 +571,7 @@ creaone/
 | `log_search` | `event_id`、`session_id`、`signature`、`sample`、`segments`、`raw_start`、`raw_bytes` | 工具结果 JSON 达到 64 KiB 时异步生成字符位图、首中尾样本及完全相同片段的共享标识。若正文与原始字节一致，记录起点和长度，在该范围内核对关键词。索引优先复用闲置的预览线程，前台检索使用独立线程。交互请求到达后，索引处理完当前记录就让出资源。仅对完全相同的片段复用位图，重新计算跨界窗口。位图只用于排除，其余按样本、已核实的片段或原文确认 |
 | `artifact_blocks`、`artifact_cache` | 会话、来源、产物 ID、路径、分块内容或大小 | 首次预览时生成压缩分块并记录用量，按生成顺序淘汰。达到 2 MiB 的文件快照差异和工具事件分段解码，达到 512 KiB 的表格事件逐行校验和压缩。macOS 和 Windows x64 工作线程使用 SQLite 增量 BLOB 接口，每次最多读取 512 KiB。其他平台使用 SQL 分块返回。换窗时释放已淘汰窗口的独立缓冲区。工作台可用 `Accept: application/x-ndjson` 请求文本指定页或表格首页，页边界确定后提前返回可展示内容，第二行返回完整分页结果或错误。文本请求支持 `page=last`。缓存未命中时，可先返回最多 4,096 个 UTF-16 码元的末尾片段，再按原分页规则扫描得到精确页数和末页，跳过压缩及缓存写入。深层 JSON 从末尾约 32 KiB 反向匹配容器和转义引号，按原缩进排版后去掉补齐的前缀，无法确定边界时等待精确分页。每个连接最多为四份大型工具事件或文件快照各保留一个 4 MiB 环形缓冲区，按会话、来源、产物 ID 和路径区分。以 UTF-16 码元为单位记下最近 256 页的起始位置，若起点已被覆盖则按临时索引重放目标页涉及的原始字节段。每份最多记录 65,536 页、8,192 段和 65,536 个原文码元，无法定位时回退到常规分块。回翻优先使用原线程，事务内绕开临时页，事务外用 `artifact_revision` 单行版本号校验。事件和文件快照的正文或标识变更、同 ID 替换、删除均通过触发器递增版本。后台索引和追加新消息不影响回翻。历史页含折叠的工具正文且线程池为空时，先返回历史页，再预热一个轻量连接，闲置 15 秒回收。工作线程首次预览大文本或构建索引时仅打开轻量连接，按需加载完整工作台模型。同时最多两份预览进行分块。若其他产物的首页或末尾正在排队，当前任务可在首屏送达后关闭游标，将完整分页重新排队一次。缓存命中、排序或筛选仍返回普通 JSON。导出按选中顺序逐行解压并写入 Excel |
 | `session_harness_bindings` | `session_id`, `harness_id`, `external_session_id`, `last_synced_seq` | 会话与外部引擎的绑定、外部会话标识及跨引擎交接的同步位点 |
+| `session_handoff_selections` | `id`, `session_id`, `harness_id`, `kind`, `source_seq`, `source_turn_id`, `round`, `label`, `preview`, `payload_json`, `status`, `turn_id`, `created_at`, `delivered_at` | 交接卡中由用户明确确认的旧附件或历史摘录，按待交接、已送达和已取消状态持久化 |
 | `git_checkpoints` | `id`, `session_id`, `turn_id`, `harness_id`, `repo_root`, `before_tree`, `after_tree`, `files_json`, `reverted` | 每轮 Git 检查点、变更文件清单与回滚状态 |
 | `agent_tasks` | `id`, `session_id`, `parent_turn_id`, `master_harness`, `worker_harness`, `role`, `mode`, `status`, `worktree_path`, `worktree_branch`, `base_tree`, `files_json` | 后台 Worker 任务、隔离 Worktree 与合入状态 |
 | `workflow_runs` | `id`, `session_id`, `workspace_id`, `mode`, `status`, `round`, `profile_snapshot_json`, `reviews_json`, `stages_json`, `halt_reason`, `checkpoint_ids_json` | 编排流水线运行记录、审测轮次与中断原因 |

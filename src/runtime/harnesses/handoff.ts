@@ -25,15 +25,16 @@ const changesContext = (event: HistoryEvent) =>
  * 本轮输入始终由调用方完整放在交接内容之后，这里只压缩可回溯的历史。
  */
 export function handoffMaxBytes({
-  contextWindow, systemText = '', currentInput = '', retainedContextTokens = 0,
+  contextWindow, systemText = '', currentInput = '', extraContext = '', retainedContextTokens = 0,
 }: {
   contextWindow?: number;
   systemText?: string;
   currentInput?: string;
+  extraContext?: string;
   retainedContextTokens?: number;
 }): number {
   if (typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow <= 0) return maxHandoffBytes;
-  const fixedTokens = estimateTokens(systemText) + estimateTokens(currentInput);
+  const fixedTokens = estimateTokens(systemText) + estimateTokens(currentInput) + estimateTokens(extraContext);
   const outputReserve = Math.min(8_192, Math.max(512, Math.ceil(contextWindow * 0.15)));
   const safetyReserve = Math.max(512, Math.ceil(contextWindow * 0.10));
   const retained = Number.isFinite(retainedContextTokens) ? Math.max(0, Math.ceil(retainedContextTokens)) : 0;
@@ -81,55 +82,62 @@ function executionSummary(events: HistoryEvent[], gitStatus?: string) {
   return parts.length ? '\n\n执行摘要：\n' + clipContextText(redactSensitiveText(parts.join('\n')), 3_500, true) : '';
 }
 
-type AttachmentEntry = { kind: '图片' | '文件'; name: string; mime: string; count: number };
+type AttachmentEntry = { kind: '图片' | '文件'; name: string; mime: string; round: number; count: number };
 
-function attachmentName(value: string) {
+export function attachmentName(value: string) {
   const leaf = value.replaceAll('\\', '/').replace(/\/+$/u, '').split('/').pop() ?? '';
   const name = leaf.replace(/[\x00-\x1f\x7f]/gu, '').trim().slice(0, 120);
   return name === '.' || name === '..' ? '' : name;
 }
 
-function attachmentMime(value: string) {
+export function attachmentMime(value: string) {
   return /^[\w.+-]+\/[\w.+-]+$/u.test(value) ? value.slice(0, 80) : '';
 }
 
-/** 历史附件只交接名称、类型和数量，不复制字节，也不把本机路径带入新引擎。 */
-function attachmentSummary(events: HistoryEvent[]) {
+/** 历史附件只交接名称、类型、来源轮次和数量，不复制字节，也不把本机路径带入新引擎。 */
+function attachmentSummary(events: HistoryEvent[], relevant = events) {
+  const rounds = new Map<number, number>();
+  let round = 0;
+  for (const event of events) {
+    if (event.type === 'user_message') rounds.set(event.seq, ++round);
+  }
   const entries = new Map<string, AttachmentEntry>();
   let total = 0;
-  const add = (kind: AttachmentEntry['kind'], rawName: string, rawMime: string) => {
+  const add = (kind: AttachmentEntry['kind'], rawName: string, rawMime: string, sourceRound: number) => {
     const name = attachmentName(rawName);
     if (!name) return;
     const mime = attachmentMime(rawMime);
-    const key = kind + '\0' + name + '\0' + mime;
+    const key = sourceRound + '\0' + kind + '\0' + name + '\0' + mime;
     const current = entries.get(key);
     if (current) current.count++;
-    else entries.set(key, { kind, name, mime, count: 1 });
+    else entries.set(key, { kind, name, mime, round: sourceRound, count: 1 });
     total++;
   };
-  for (let index = events.length - 1; index >= 0; index--) {
-    const event = events[index];
+  for (let index = relevant.length - 1; index >= 0; index--) {
+    const event = relevant[index];
     if (event.type !== 'user_message') continue;
+    const sourceRound = rounds.get(event.seq) ?? 0;
     const metas = Array.isArray(event.payload.attachments) ? event.payload.attachments : [];
     if (metas.length) {
       for (const value of metas) {
         const meta = object(value);
-        add(string(meta.kind) === 'image' ? '图片' : '文件', string(meta.name), string(meta.mime));
+        add(string(meta.kind) === 'image' ? '图片' : '文件', string(meta.name), string(meta.mime), sourceRound);
       }
       continue;
     }
     const files = Array.isArray(event.payload.attachedFiles) ? event.payload.attachedFiles : [];
-    for (const value of files) add('文件', string(value), '');
+    for (const value of files) add('文件', string(value), '', sourceRound);
   }
   if (!entries.size) return '';
   const all = [...entries.values()];
   const shown = all.slice(0, maxAttachmentEntries);
   const shownCount = shown.reduce((count, item) => count + item.count, 0);
   const lines = shown.map(item =>
-    '- ' + item.name + '（' + item.kind + (item.mime ? '，' + item.mime : '') + (item.count > 1 ? ' ×' + item.count : '') + '）');
+    '- ' + (item.round ? '第 ' + item.round + ' 轮 · ' : '') + item.name + '（' + item.kind +
+    (item.mime ? '，' + item.mime : '') + (item.count > 1 ? ' ×' + item.count : '') + '）');
   if (total > shownCount) lines.push('- 另有 ' + (total - shownCount) + ' 个附件未列出');
-  return '\n\n历史附件（仅清单，不会自动重新发送）：\n' + lines.join('\n') +
-    '\n如需目标 Agent 读取旧附件，请在当前消息中重新附加或提供工作区路径。';
+  return '\n\n历史附件（仅清单，按来源轮次区分；不会自动重新发送）：\n' + lines.join('\n') +
+    '\n如需目标 Agent 读取某个旧附件，可在切换卡中明确选择后随下一条消息交接，或在当前消息中重新附加。';
 }
 
 export class HandoffBuilder {
@@ -181,9 +189,10 @@ export class HandoffBuilder {
     const anchorRaw = original ? '\n首轮需求 #' + original.seq + '：' + originalContent : '';
     const anchor = take(anchorRaw, 0.18, 3_200);
     const summary = take(!delta && session.summaryText ? '\n历史摘要：\n' + session.summaryText : '', 0.14, 4_000);
-    const evidence = take(executionSummary(relevant, gitStatus), 0.22, 3_500);
-    const attachments = take(attachmentSummary(relevant), 0.18, 2_400);
-    const lookupReserve = Math.min(available, 260);
+    // 增量交接优先让新增对话拿到预算，避免执行摘要和附件清单挤掉用户刚补充的关键约束。
+    const evidence = take(executionSummary(relevant, gitStatus), delta ? 0.12 : 0.22, 3_500);
+    const attachments = take(attachmentSummary(events, relevant), delta ? 0.10 : 0.18, 2_400);
+    const lookupReserve = Math.min(available, delta ? 180 : 260);
     let remaining = Math.max(0, available - lookupReserve);
     const included = new Set<number>();
     if (original && originalContent.trim() && anchor.endsWith(originalContent)) included.add(original.seq);

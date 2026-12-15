@@ -3,11 +3,11 @@ import { resolve } from 'node:path';
 import { fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
-  AttachmentMeta, HarnessId, HarnessSwitchedPayload, Input, Publish, RevertCheckpointInput, Session, Snapshot, StreamEvents,
-  SessionHandoffOption, SwitchSessionHarnessInput, SwitchSessionHarnessResult,
+  AttachmentInput, AttachmentMeta, HandoffFallbackReason, HarnessId, HarnessSwitchedPayload, Input, Publish, RevertCheckpointInput,
+  Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents, SwitchSessionHarnessInput, SwitchSessionHarnessResult,
 } from '../../shared/contract.ts';
 import { ApiError, apiError } from '../../shared/errors.ts';
-import type { CheckpointRecord, Store } from '../../storage/db.ts';
+import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
 import { detectGitRepo, gitStatus } from '../../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../../storage/git-checkpoints.ts';
 import type { Snapshots } from '../../storage/snapshots.ts';
@@ -22,18 +22,29 @@ import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
 import { SessionTitleService } from '../session-title.ts';
 import { formatOrchestrationPrompt } from '../workflow-pipeline.ts';
+import { buildSessionHandoffCard, resolveHandoffSelection, selectedHandoffAttachments, selectedHandoffContext } from './handoff-card.ts';
 import { HandoffBuilder, handoffMaxBytes } from './handoff.ts';
 import type { NativeAdapter } from './native-adapter.ts';
 import { resolveHarnessExecutable } from './registry.ts';
 import type { HarnessRegistry } from './registry.ts';
 import { turnPrompt } from './types.ts';
-import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, TurnSignal } from './types.ts';
+import type { HarnessAdapter, HarnessSteer, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, TurnSignal } from './types.ts';
 
 const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
 const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务，并调用 read_session_history 回查当前会话。' +
   '需要处理 Word/Excel/PDF 或工作浏览器时，可派单给 creaone-native。' +
   '编码写入任务默认在独立 Git 工作树完成，由用户在 Diff 面板采纳。';
-type Active = { turnId: string; harnessId: HarnessId; controller: AbortController; task: Promise<void> };
+type Active = {
+  turnId: string;
+  harnessId: HarnessId;
+  controller: AbortController;
+  task: Promise<void>;
+  supportsSteering: boolean;
+  delivered: boolean;
+  steer?: HarnessSteer;
+  steerQueue: Promise<void>;
+  acceptsInstruction?: (input: Input<'message'>) => boolean;
+};
 
 export class SessionRouter {
   private readonly store: Store;
@@ -80,6 +91,77 @@ export class SessionRouter {
 
   activeTurnId(id: string) {
     return this.active.get(id)?.turnId;
+  }
+
+  supportsSteering(id: string, turnId: string) {
+    const active = this.active.get(id);
+    return active?.turnId === turnId && active.supportsSteering;
+  }
+
+  acceptsInstruction(id: string, turnId: string, input: Input<'message'>) {
+    const active = this.active.get(id);
+    if (!active || active.turnId !== turnId) return false;
+    if (active.harnessId === NATIVE_HARNESS) {
+      return this.native.loop.acceptsInstruction(id, turnId, input);
+    }
+    return active.acceptsInstruction?.(input) === true;
+  }
+
+  canSteer(id: string, turnId: string) {
+    const active = this.active.get(id);
+    return active?.turnId === turnId && active.delivered && Boolean(active.steer);
+  }
+
+  usesStepSteering(id: string, turnId: string) {
+    const active = this.active.get(id);
+    return active?.turnId === turnId && active.harnessId === NATIVE_HARNESS;
+  }
+
+  async steer(id: string, turnId: string, content: string): Promise<{ id: string; content: string }> {
+    const active = this.active.get(id);
+    if (!active || active.turnId !== turnId) throw new ApiError(40301, '当前轮次已结束，请改为发送下一轮');
+    if (!active.delivered || !active.steer) {
+      if (!active.supportsSteering) throw new ApiError(40301, '当前引擎不支持实时引导，请加入下一轮队列');
+      throw new ApiError(40901, '目标引擎尚未准备好接收引导，请稍后重试');
+    }
+    const handler = active.steer;
+    const operation = active.steerQueue.then(() => handler(content));
+    active.steerQueue = operation.then(() => undefined, () => undefined);
+    await operation;
+    const event = { sessionId: id, turnId, id: randomUUID(), content };
+    this.store.append(id, 'user', 'turn_instruction', event);
+    this.publish('turn_instruction', event);
+    return { id: event.id, content };
+  }
+
+  handoffCard(id: string, harnessId: HarnessId): SessionHandoffCard {
+    this.store.session(id);
+    this.registry.get(harnessId);
+    return buildSessionHandoffCard(id, harnessId, this.store.events(id),
+      this.store.pendingHandoffSelections(id, harnessId));
+  }
+
+  confirmHandoff(id: string, input: Input<'handoffConfirm'>): SessionHandoffCard {
+    this.store.session(id);
+    this.registry.get(input.harnessId);
+    const events = this.store.events(id);
+    const resolved = resolveHandoffSelection(events, input);
+    const selection: StoredHandoffSelection = {
+      id: randomUUID(), sessionId: id, harnessId: input.harnessId,
+      ...resolved,
+      status: 'pending', createdAt: new Date().toISOString(),
+    };
+    this.store.replacePendingHandoffSelection(selection);
+    return buildSessionHandoffCard(id, input.harnessId, events,
+      this.store.pendingHandoffSelections(id, input.harnessId));
+  }
+
+  cancelHandoff(id: string, input: Input<'handoffCancel'>): SessionHandoffCard {
+    this.store.session(id);
+    this.registry.get(input.harnessId);
+    this.store.cancelPendingHandoffSelection(id, input.harnessId, input.id);
+    return buildSessionHandoffCard(id, input.harnessId, this.store.events(id),
+      this.store.pendingHandoffSelections(id, input.harnessId));
   }
 
   isHarnessActive(id: HarnessId) {
@@ -172,20 +254,56 @@ export class SessionRouter {
     if (repo && this.repos.has(repo)) throw new ApiError(40301, '该 Git 工作区已有进行中的轮次或回滚操作');
     const history = this.store.events(id);
     const binding = this.binding(id, target, history);
-    const event = this.switching(session, target, modelId, history);
     const controller = new AbortController();
     const turnId = randomUUID();
     const cwd = rootPath ?? hostHomeDirectory();
     const external = target !== NATIVE_HARNESS;
     const executablePath = external ? resolveHarnessExecutable(target, config) : null;
     if (external && !executablePath) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
+
+    const pendingSelections = this.store.pendingHandoffSelections(id, target);
+    const selectedInputs: AttachmentInput[] = [];
+    for (const selection of pendingSelections) {
+      if (selection.kind !== 'attachment') continue;
+      const selected = selectedHandoffAttachments([selection])[0];
+      if (!selected) throw new ApiError(40001, '已确认的交接附件数据无效，请在交接卡中重新选择');
+      if ('id' in selected.input) {
+        if (!this.attachments) throw new ApiError(50001, '附件存储未初始化');
+        try {
+          const meta = this.attachments.readMeta(id, selected.input.id);
+          if (meta.kind !== selected.input.kind) throw new ApiError(40001, '交接附件类型不匹配');
+        } catch {
+          throw new ApiError(40401, '已确认的交接附件已不可用，请在交接卡中取消或重新选择');
+        }
+      } else {
+        try {
+          workspacePath(rootPath, selected.input.path, false, this.snapshots.home);
+        } catch {
+          throw new ApiError(40401, '已确认的交接附件路径已不可用，请在交接卡中取消或重新选择');
+        }
+      }
+      selectedInputs.push(selected.input);
+    }
+    const refs = normalizeAttachments({
+      attachments: [...normalizeAttachments(input), ...selectedInputs],
+    });
+    const { attachments: _originalAttachments, attachedFiles: _originalAttachedFiles, ...inputBase } = input;
+    const selectedContext = selectedHandoffContext(pendingSelections);
+    const effectiveContent = input.content.trim()
+      ? input.content
+      : (refs.length ? defaultAttachmentPrompt : input.content);
+    const turnInput: Input<'message'> = {
+      ...inputBase,
+      content: effectiveContent,
+      modelId: modelId || undefined,
+      providerId,
+      ...(refs.length ? { attachments: refs } : {}),
+    };
+
     const attachedPaths: string[] = [];
     const attachedFiles: string[] = [];
     const attachmentMetas: AttachmentMeta[] = [];
-    let effectiveContent = input.content;
     if (external) {
-      const refs = normalizeAttachments(input);
-      effectiveContent = input.content.trim() ? input.content : (refs.length ? defaultAttachmentPrompt : input.content);
       for (const ref of refs) {
         if ('path' in ref) {
           const resolved = workspacePath(rootPath, ref.path, false, this.snapshots.home);
@@ -202,21 +320,42 @@ export class SessionRouter {
         attachmentMetas.push(meta);
       }
     }
-    const mode = this.handoff.mode(session, binding, history);
+
+    const plannedMode = this.handoff.mode(session, binding, history);
     const targetModel = this.registry.modelContextWindow(target, modelId || undefined, providerId);
     const contextWindow = targetModel?.tokens;
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
-    const planningSystem = this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
-      external && adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0);
-    const fullHandoffBytes = handoffMaxBytes({ contextWindow, systemText: planningSystem, currentInput: effectiveContent });
-    const deltaHandoffBytes = mode === 'delta_handoff'
+    const planningSystem = external ? this.externalSystemPrompt(planningSession, rootPath, attachedPaths,
+      adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), 0) : '';
+    const fullHandoffBytes = external ? handoffMaxBytes({
+      contextWindow, systemText: planningSystem, currentInput: effectiveContent, extraContext: selectedContext,
+    }) : 0;
+    const deltaHandoffBytes = external && plannedMode === 'delta_handoff'
       ? handoffMaxBytes({
         contextWindow, systemText: planningSystem, currentInput: effectiveContent,
+        extraContext: selectedContext,
         retainedContextTokens: targetStats?.lastContextTokens ?? 0,
       })
       : fullHandoffBytes;
-    const needsFallbackHandoff = adapter.kind === 'acp' && Boolean(binding?.externalSessionId);
+    let actualMode = plannedMode;
+    let externalSessionId = binding?.externalSessionId ?? undefined;
+    let contextFallback = false;
+    if (external) {
+      if (plannedMode === 'delta_handoff' && deltaHandoffBytes === 0) {
+        if (fullHandoffBytes === 0) {
+          throw new ApiError(40901, '目标模型上下文不足以交接历史，已保留原会话与待交接状态。请缩短本轮消息或切换上下文更大的模型');
+        }
+        actualMode = 'full_handoff';
+        externalSessionId = undefined;
+        contextFallback = true;
+      } else if (plannedMode === 'full_handoff' && fullHandoffBytes === 0) {
+        throw new ApiError(40901, '目标模型上下文不足以交接历史，已保留原会话与待交接状态。请缩短本轮消息或切换上下文更大的模型');
+      }
+    }
+    const needsFallbackHandoff = adapter.kind === 'acp' && Boolean(binding?.externalSessionId) && !contextFallback;
+    const fallbackRequiresHandoff = needsFallbackHandoff && fullHandoffBytes === 0;
+    const event = this.switching(session, target, modelId, history, actualMode);
     // 内置引擎恒有 read_session_history；外部引擎须支持注入 MCP 才提示按序号回查，ACP 要到建会话后才知道，不提示。
     const historyLookup = !external ||
       (adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp));
@@ -232,13 +371,30 @@ export class SessionRouter {
         }
       }
       controller.signal.throwIfAborted();
-      const status = repo && (mode === 'delta_handoff' || mode === 'full_handoff' || needsFallbackHandoff)
+      const status = repo && (actualMode === 'delta_handoff' || actualMode === 'full_handoff' || needsFallbackHandoff)
         ? await gitStatus(cwd).catch(() => undefined) : undefined;
       if (needsFallbackHandoff) {
-        request.resumeFallbackPrefix = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup).prefix;
+        const fallback = fullHandoffBytes > 0
+          ? this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup).prefix
+          : undefined;
+        request.resumeFallbackPrefix = fallback
+          ? [fallback, selectedContext].filter(Boolean).join('\n\n') || undefined
+          : undefined;
+        request.fallbackRequiresHandoff = fallbackRequiresHandoff;
       }
-      return this.handoff.build(session, binding, history, status,
-        mode === 'delta_handoff' ? deltaHandoffBytes : fullHandoffBytes, historyLookup).prefix;
+      if (contextFallback) {
+        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup).prefix;
+        return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
+      }
+      if (actualMode === 'delta_handoff') {
+        const automatic = this.handoff.build(session, binding, history, status, deltaHandoffBytes, historyLookup).prefix;
+        return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
+      }
+      if (actualMode === 'full_handoff') {
+        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup).prefix;
+        return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
+      }
+      return selectedContext || undefined;
     };
     const afterTurn = async () => {
       if (controller.signal.aborted) await this.orchestrator?.abortSessionTasks(id);
@@ -266,15 +422,32 @@ export class SessionRouter {
       this.saveSelection(session, target, modelId, providerId, event);
     };
     const request: HarnessTurnRequest = {
-      sessionId: id, turnId, cwd, input: { ...input, content: effectiveContent, modelId: modelId || undefined, providerId },
+      sessionId: id, turnId, cwd, input: turnInput,
       modelId, executablePath: executablePath ?? undefined, signal: controller.signal,
-      externalSessionId: binding?.externalSessionId ?? undefined,
+      externalSessionId,
       depth: 0,
     };
     const context = { sessionId: id, turnId, masterHarness: target, depth: 0, signal: controller.signal };
     const synchronize = (externalSessionId: string) => this.store.saveHarnessBinding(id, target, {
       externalSessionId, lastSyncedSeq: this.store.latestEventSeq(id),
     });
+    const effectiveScene = input.scene ?? session.scene;
+    const effectivePermissionMode = input.permissionMode ?? session.permissionMode;
+    const acceptsExternalInstruction = (next: Input<'message'>) => !controller.signal.aborted &&
+      !next.attachments?.length && !next.attachedFiles?.length && !next.skillIds?.length &&
+      (!next.harnessId || next.harnessId === target) &&
+      (!next.modelId || next.modelId === modelId) &&
+      (!next.providerId || next.providerId === providerId) &&
+      (!next.scene || next.scene === effectiveScene) &&
+      (!next.reasoning || next.reasoning === input.reasoning) &&
+      (!next.permissionMode || next.permissionMode === effectivePermissionMode);
+    const selectedIds = pendingSelections.map(selection => selection.id);
+    const active: Active = {
+      turnId, harnessId: target, controller, task: Promise.resolve(),
+      supportsSteering: target === NATIVE_HARNESS || adapter.capabilities?.supportsSteering === true,
+      delivered: false, steerQueue: Promise.resolve(),
+      ...(external ? { acceptsInstruction: acceptsExternalInstruction } : {}),
+    };
     let task: Promise<void>;
     let release: (() => void) | undefined;
     if (external) {
@@ -290,9 +463,25 @@ export class SessionRouter {
         adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp), request.depth);
       if (adapter.kind === 'acp') release = this.registry.retain(adapter);
       task = Promise.resolve().then(() => this.runExternal(adapter, next, request, beforeTurn, afterTurn, synchronize,
-        path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path))));
+        path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
+          selectedIds,
+          ...(contextFallback ? {
+            contextFallback: {
+              reason: 'context_window',
+              message: '目标引擎旧会话上下文空间不足，已改用新会话并发送精简交接上下文。',
+            },
+          } : {}),
+        }));
     } else {
-      task = this.native.run(request, { bind: synchronize, approve: () => false, emit: () => {} },
+      task = this.native.run(request, {
+        bind: synchronize,
+        delivered: () => {
+          active.delivered = true;
+          if (selectedIds.length) this.store.markHandoffSelectionsDelivered(id, selectedIds, turnId);
+        },
+        approve: () => false,
+        emit: () => {},
+      },
         { controller, onAccept, beforeTurn, afterTurn,
           orchestration: this.orchestrator && adapter.capabilities.canBeMaster ? { engine: this.orchestrator, context } : undefined });
     }
@@ -306,7 +495,8 @@ export class SessionRouter {
       this.active.delete(id);
       this.onSettled?.(id);
     });
-    this.active.set(id, { turnId, harnessId: target, controller, task: completion });
+    active.task = completion;
+    this.active.set(id, active);
     if (queuedMessage) this.publish('user_message', queuedMessage);
     if (event) this.publish('harness_switched', event, turnId);
     return { turnId, accepted: true as const };
@@ -336,7 +526,8 @@ export class SessionRouter {
 
   private async runExternal(adapter: HarnessAdapter, session: Session, request: HarnessTurnRequest,
     before: () => Promise<string | undefined>, after: () => Promise<void>, synchronize: (id: string) => void,
-    coveredByCheckpoint: (path: string) => boolean) {
+    coveredByCheckpoint: (path: string) => boolean, active: Active,
+    options: { selectedIds: string[]; contextFallback?: { reason: HandoffFallbackReason; message: string } }) {
     const sessionId = session.id;
     const scope = { sessionId, turnId: request.turnId };
     const { signal } = request;
@@ -344,6 +535,10 @@ export class SessionRouter {
     let text = '';
     let reasoning = '';
     let externalId = '';
+    let delivered = false;
+    let deliveredExternalId = '';
+    let fallbackNotice = options.contextFallback;
+    let fallbackEmitted = false;
     let textGap = false;
     let answerStart = 0;
     const meter = new ExternalMeter();
@@ -380,6 +575,13 @@ export class SessionRouter {
       const eventId = type === 'tool_call' || type === 'tool_result' ? this.store.append(sessionId, 'tool', type, payload) : undefined;
       this.publish(type, payload as StreamEvents[K], undefined, eventId);
     };
+    const emitFallback = () => {
+      if (!fallbackNotice || fallbackEmitted) return;
+      fallbackEmitted = true;
+      const payload = { ...scope, harnessId: adapter.id, reason: fallbackNotice.reason, message: fallbackNotice.message };
+      this.store.append(sessionId, 'system', 'harness_resume_fallback', payload);
+      this.publish('harness_resume_fallback', payload);
+    };
     const callbacks: HarnessTurnCallbacks = {
       emit,
       startAnswer: () => { textGap = true; },
@@ -392,15 +594,24 @@ export class SessionRouter {
       },
       resumeFallback: () => {
         meter.begin(turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix }), 0);
-        const payload = { ...scope, harnessId: adapter.id };
-        this.store.append(sessionId, 'system', 'harness_resume_fallback', payload);
-        this.publish('harness_resume_fallback', payload);
+        fallbackNotice ??= {
+          reason: 'resume_failed',
+          message: '引擎未能续接原会话，已新建引擎会话并发送交接上下文。',
+        };
       },
       bind: externalSessionId => {
         externalId = externalSessionId;
-        const current = this.store.harnessBinding(sessionId, adapter.id);
-        if (current?.externalSessionId === externalId) return;
-        this.store.saveHarnessBinding(sessionId, adapter.id, { externalSessionId: externalId, lastSyncedSeq: 0 });
+        if (delivered) deliveredExternalId = externalSessionId;
+      },
+      delivered: () => {
+        if (delivered) return;
+        delivered = true;
+        active.delivered = true;
+        deliveredExternalId ||= externalId || request.externalSessionId || '';
+        emitFallback();
+      },
+      setSteer: steer => {
+        active.steer = steer;
       },
       approve: async (tool, toolSignal) => {
         const approvalSignal = AbortSignal.any([signal, approvals.signal, ...(toolSignal ? [toolSignal] : [])]);
@@ -416,7 +627,6 @@ export class SessionRouter {
       },
     };
     let failure: ReturnType<SessionRouter['errorPayload']> | undefined;
-    let promptCompleted = false;
     let token: string | undefined;
     this.store.append(sessionId, 'system', 'turn_started', started);
     this.publish('turn_started', started);
@@ -453,12 +663,12 @@ export class SessionRouter {
         }
       };
       await (budgets ? budgets.track(scope, signal, true, run) : run());
-      promptCompleted = true;
     } catch (error) {
       if (!signal.aborted) failure = this.errorPayload(error);
     } finally {
       if (token) this.orchestratorMcp?.revokeSessionToken(token);
       approvals.abort();
+      active.steer = undefined;
       try {
         await after();
       } catch (error) {
@@ -482,9 +692,12 @@ export class SessionRouter {
       this.store.updateSessionStats(sessionId, stats);
       if (failure) this.store.append(sessionId, 'system', 'turn_error', { ...scope, ...failure });
       else this.store.append(sessionId, 'system', 'turn_completed', terminal);
-      const boundId = externalId || request.externalSessionId;
-      // ACP 会话创建和模型配置先于提示词发送，失败轮次的消息需要在下次续接时补发。
-      if (boundId && (adapter.kind !== 'acp' || (promptCompleted && !signal.aborted))) synchronize(boundId);
+      // 只有目标引擎确认接收本轮输入后才推进同步游标；发送前断线时下轮继续补发。
+      if (delivered) {
+        const boundId = externalId || deliveredExternalId || request.externalSessionId;
+        if (boundId) synchronize(boundId);
+        this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
+      }
     });
     this.publish('turn_metrics', { ...scope, stats });
     if (failure) this.publish('turn_error', { ...scope, ...failure });

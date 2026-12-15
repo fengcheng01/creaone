@@ -10,7 +10,9 @@ import type { HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from '.
 export class NativeAdapter implements HarnessAdapter {
   readonly id = NATIVE_HARNESS;
   readonly name = 'CreaOne 内置';
-  readonly capabilities = { ...externalCapabilities, canInjectMcp: true, supportsOfficeAndBrowser: true };
+  readonly capabilities = {
+    ...externalCapabilities, canInjectMcp: true, supportsOfficeAndBrowser: true, supportsSteering: true,
+  };
   readonly loop: AgentLoop;
   private readonly store: Store;
   private readonly models: Models;
@@ -53,6 +55,7 @@ export class NativeAdapter implements HarnessAdapter {
     const accepted = this.loop.start(sessionId, request.input, {
       ...options, turnId: request.turnId, handoffPrefix: request.handoffPrefix,
     });
+    callbacks.delivered?.();
     return this.loop.waitForTurn(sessionId).then(() => {
       if (this.store.events(sessionId).some(event =>
         event.payload.turnId === accepted.turnId && (event.type === 'user_message' || event.type === 'turn_started'))) {

@@ -54,3 +54,15 @@
 }
 .queue-form > div { display: flex; justify-content: flex-end; }
 .queue-form button:last-child { color: var(--accent); }
+
+@media (max-width: 560px) {
+  .message-queue {
+    padding: 4px;
+  }
+  .message-queue :is(.queue-head, li) {
+    flex-wrap: wrap;
+  }
+  .message-queue li > .queue-switch {
+    margin-left: auto;
+  }
+}

@@ -12,7 +12,7 @@ import type {
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
-  TaskHistory, TaskHistoryRange, TaskHistoryRecord, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun,
+  TaskHistory, TaskHistoryRange, TaskHistoryRecord, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, SessionHandoffSelection,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { taskHistoryRangeMs } from '../../common/task-history.ts';
@@ -88,6 +88,8 @@ type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: strin
 type EventRow = Omit<HistoryEvent, 'payload'> & { payloadJson: string };
 type SessionRow = Omit<Session, 'stats'> & { statsJson: string };
 export type SessionHarnessBinding = { externalSessionId: string | null; lastSyncedSeq: number };
+export type StoredHandoffSelection = SessionHandoffSelection & { payload: Record<string, unknown> };
+type HandoffSelectionRow = Omit<StoredHandoffSelection, 'payload'> & { payloadJson: string };
 /** /v1/models 发现的上下文窗口持久化记录 */
 export type DiscoveredContextWindowRecord = { at: number; baseUrl: string; windows: Record<string, number> };
 export type StoredAcpHarness = {
@@ -339,6 +341,48 @@ export class Store extends DatabaseConnection {
     this.run('INSERT INTO session_harness_bindings VALUES (?,?,?,?,?) ON CONFLICT(session_id,harness_id) DO UPDATE SET ' +
       'external_session_id=excluded.external_session_id, last_synced_seq=excluded.last_synced_seq, updated_at=excluded.updated_at',
       sessionId, harnessId, binding.externalSessionId, binding.lastSyncedSeq, now());
+  }
+
+  private handoffSelectionValue({ payloadJson, ...row }: HandoffSelectionRow): StoredHandoffSelection {
+    return { ...row, payload: JSON.parse(payloadJson) as Record<string, unknown> };
+  }
+
+  pendingHandoffSelections(sessionId: string, harnessId: HarnessId): StoredHandoffSelection[] {
+    return this.all<HandoffSelectionRow>(
+      'SELECT id, session_id AS sessionId, harness_id AS harnessId, kind, source_seq AS sourceSeq, ' +
+      'source_round AS round, source_turn_id AS sourceTurnId, label, preview, payload_json AS payloadJson, ' +
+      'status, turn_id AS turnId, created_at AS createdAt, delivered_at AS deliveredAt ' +
+      "FROM session_handoff_selections WHERE session_id=? AND harness_id=? AND status='pending' ORDER BY created_at, id",
+      sessionId, harnessId,
+    ).map(row => this.handoffSelectionValue(row));
+  }
+
+  replacePendingHandoffSelection(selection: StoredHandoffSelection) {
+    this.transaction(() => {
+      this.run("UPDATE session_handoff_selections SET status='cancelled' " +
+        "WHERE session_id=? AND harness_id=? AND status='pending'", selection.sessionId, selection.harnessId);
+      this.run('INSERT INTO session_handoff_selections VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        selection.id, selection.sessionId, selection.harnessId, selection.kind, selection.sourceSeq, selection.round,
+        selection.sourceTurnId ?? null, selection.label, selection.preview, JSON.stringify(selection.payload),
+        selection.status, selection.turnId ?? null, selection.createdAt, selection.deliveredAt ?? null);
+    });
+    return selection;
+  }
+
+  cancelPendingHandoffSelection(sessionId: string, harnessId: HarnessId, id: string) {
+    this.run("UPDATE session_handoff_selections SET status='cancelled' " +
+      "WHERE session_id=? AND harness_id=? AND id=? AND status='pending'", sessionId, harnessId, id);
+  }
+
+  markHandoffSelectionsDelivered(sessionId: string, ids: string[], turnId: string) {
+    if (!ids.length) return;
+    const timestamp = now();
+    this.transaction(() => {
+      for (const id of ids) {
+        this.run("UPDATE session_handoff_selections SET status='delivered', turn_id=?, delivered_at=? " +
+          "WHERE session_id=? AND id=? AND status='pending'", turnId, timestamp, sessionId, id);
+      }
+    });
   }
 
   harnessConfigs(): Record<string, UpdateHarnessConfigInput> {
