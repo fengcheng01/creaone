@@ -1,5 +1,6 @@
 import type {
   StorageDeletionItemResult,
+  StorageRetentionRun,
   StorageRetentionStatus,
 } from "../../../src/shared/contract.ts";
 
@@ -19,6 +20,19 @@ export function retentionAttentionTitle(status: StorageRetentionStatus) {
   if (status === "blocked") return "自动清理已安全暂停";
   if (status === "partial") return "清理部分完成";
   return "自动清理执行失败";
+}
+
+export function retentionCompletionMessage(
+  run: Pick<StorageRetentionRun, "status" | "removedEntries" | "removedBytes" | "message">,
+  formatBytes: (bytes: number) => string,
+  overviewAvailable: boolean,
+) {
+  const summary = run.status === "cleaned"
+    ? "已清理 " + run.removedEntries + " 项，释放 " + formatBytes(run.removedBytes) + "。"
+    : run.message;
+  if (overviewAvailable) return summary;
+  if (run.status === "cleaned") return "清理已完成，统计暂不可用。" + summary;
+  return summary + (/[。！？]$/u.test(summary) ? " " : "。") + "存储统计暂不可用，请稍后刷新。";
 }
 
 export interface RetentionItemPreview {

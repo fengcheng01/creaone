@@ -1620,7 +1620,7 @@ export interface StorageFileEntry {
 }
 
 export interface StorageDeletion {
-  overview: StorageOverview;
+  overview: StorageOverview | null;
   removedBytes: number;
   removedFiles: number;
 }
@@ -1733,7 +1733,7 @@ export interface StorageTimelineEntry {
 
 export interface StorageRetentionRunResult {
   state: StorageRetentionState;
-  overview: StorageOverview;
+  overview: StorageOverview | null;
   run: StorageRetentionRun;
 }
 

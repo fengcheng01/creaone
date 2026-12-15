@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   retentionAttentionTitle,
+  retentionCompletionMessage,
   retentionItemPreview,
   retentionRunStatus,
 } from "../src/utils/storageRetention.ts";
@@ -51,4 +52,30 @@ test("空逐项结果不会伪造成功或失败数量", () => {
     hiddenFailed: 0,
     hiddenRemoved: 0,
   });
+});
+
+test("总览刷新失败时保留清理成功与部分完成消息", () => {
+  const bytes = value => value + " B";
+  const cleaned = {
+    status: "cleaned",
+    removedEntries: 2,
+    removedBytes: 2048,
+    message: "已清理 2 项未被历史引用的文件",
+  };
+  assert.equal(retentionCompletionMessage(cleaned, bytes, true), "已清理 2 项，释放 2048 B。");
+  assert.equal(
+    retentionCompletionMessage(cleaned, bytes, false),
+    "清理已完成，统计暂不可用。已清理 2 项，释放 2048 B。",
+  );
+
+  const partial = {
+    status: "partial",
+    removedEntries: 1,
+    removedBytes: 512,
+    message: "部分完成：已清理 1 项，1 项失败并保留在磁盘中",
+  };
+  assert.equal(
+    retentionCompletionMessage(partial, bytes, false),
+    "部分完成：已清理 1 项，1 项失败并保留在磁盘中。存储统计暂不可用，请稍后刷新。",
+  );
 });

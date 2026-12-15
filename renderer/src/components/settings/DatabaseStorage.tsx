@@ -9,7 +9,7 @@ import type {
   StorageRetentionPolicyInput, StorageRetentionReason, StorageRetentionRun, StorageRetentionState,
 } from "../../../../src/shared/contract";
 import {
-  retentionAttentionTitle, retentionItemPreview, retentionRunStatus,
+  retentionAttentionTitle, retentionCompletionMessage, retentionItemPreview, retentionRunStatus,
 } from "../../utils/storageRetention";
 
 function size(bytes: number) {
@@ -200,7 +200,7 @@ export function DatabaseStorage() {
           expectedModifiedAt: item.modifiedAt,
         })),
       });
-      setStats(result.overview);
+      if (result.overview) setStats(result.overview);
       const retentionValue = await apiClient.storageRetention().catch(() => null);
       if (retentionValue) {
         setRetention(retentionValue);
@@ -218,21 +218,23 @@ export function DatabaseStorage() {
       const failedItems = requested.filter(item => failedKeys.has(storageEntryKey(item)));
       setPendingDelete(failedItems.length ? failedItems : null);
       const firstFailure = result.items.find(item => item.status === "failed")?.error;
+      let summary: string;
       if (result.status === "partial") {
-        setMessage("部分完成：已移除 " + result.removedFiles + " 个文件（" + result.removedEntries +
+        summary = "部分完成：已移除 " + result.removedFiles + " 个文件（" + result.removedEntries +
           " 项），释放 " + size(result.removedBytes) + "；" + result.failedEntries +
-          " 项未完成并保留在磁盘中" + (firstFailure ? "；" + firstFailure : "") + "。可检查原因后重试。");
+          " 项未完成并保留在磁盘中" + (firstFailure ? "；" + firstFailure : "") + "。可检查原因后重试。";
       } else if (result.status === "failed") {
-        setMessage("删除失败：" + result.failedEntries + " 项均未删除，文件仍保留" +
-          (firstFailure ? "；" + firstFailure : "") + "。");
+        summary = "删除失败：" + result.failedEntries + " 项均未删除，文件仍保留" +
+          (firstFailure ? "；" + firstFailure : "") + "。";
       } else {
         const metadataCount = result.removedFiles - result.removedEntries;
-        setMessage(requested.length === 1
+        summary = requested.length === 1
           ? "已删除「" + requested[0].name + "」，释放 " + size(result.removedBytes) +
             (metadataCount > 0 ? "（含 " + metadataCount + " 个关联元数据）" : "")
           : "已删除 " + result.removedEntries + " 项，释放 " + size(result.removedBytes) +
-            (metadataCount > 0 ? "（含 " + metadataCount + " 个关联元数据）" : ""));
+            (metadataCount > 0 ? "（含 " + metadataCount + " 个关联元数据）" : "");
       }
+      setMessage(summary + (result.overview ? "" : " 存储统计暂不可用，请稍后刷新。"));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "无法删除所选存储文件");
     } finally {
@@ -294,13 +296,11 @@ export function DatabaseStorage() {
       });
       if (!("run" in result)) throw new Error("清理结果无效");
       setRetention(result.state);
-      setStats(result.overview);
+      if (result.overview) setStats(result.overview);
       const nextDraft = retentionDraft(result.state.policy);
       setDraft(nextDraft);
       setSavedDraft(nextDraft);
-      setMessage(result.run.status === "cleaned"
-        ? "已清理 " + result.run.removedEntries + " 项，释放 " + size(result.run.removedBytes) + "。"
-        : result.run.message);
+      setMessage(retentionCompletionMessage(result.run, size, !!result.overview));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "无法执行文件保留策略");
       const latest = await apiClient.storageRetention().catch(() => null);

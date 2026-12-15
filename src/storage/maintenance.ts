@@ -351,8 +351,19 @@ function storageDeletionFailure(error: unknown) {
   return '删除文件失败';
 }
 
-function deleteStorageItems(store: Store, home: string, items: StorageDeleteItem[],
-  check?: () => void, maxItems = 100): StorageBatchDeletion {
+// 总览只是删除后的展示刷新。它失败时仍必须保留已经完成的删除结算。
+function storageOverviewOrNull(store: Store, home: string): StorageOverview | null {
+  try {
+    return storageOverview(store, home);
+  } catch {
+    return null;
+  }
+}
+
+type StorageDeletionSummary = Omit<StorageBatchDeletion, 'overview'>;
+
+function deleteStorageItems(home: string, items: StorageDeleteItem[],
+  check?: () => void, maxItems = 100): StorageDeletionSummary {
   check?.();
   const plan = planStorageDeletions(home, items, maxItems);
   for (const target of plan.files.values()) assertStorageIdentity(target);
@@ -386,10 +397,7 @@ function deleteStorageItems(store: Store, home: string, items: StorageDeleteItem
   const failedEntries = results.length - removedEntries;
   const removedFiles = results.reduce((sum, item) => sum + item.removedFiles, 0);
   const removedBytes = results.reduce((sum, item) => sum + item.removedBytes, 0);
-  // 删除开始后无法回滚；即使请求随后被取消，也必须先完成逐项结算和用量汇总。
-  const overview = storageOverview(store, home);
   return {
-    overview,
     removedBytes,
     removedFiles,
     removedEntries,
@@ -401,19 +409,20 @@ function deleteStorageItems(store: Store, home: string, items: StorageDeleteItem
 
 export function deleteStorageEntry(store: Store, home: string, input: Input<'storageDelete'>,
   check?: () => void): StorageDeletion {
-  const deletion = deleteStorageItems(store, home, [input], check);
+  const deletion = deleteStorageItems(home, [input], check);
   const failed = deletion.items.find(item => item.status === 'failed');
   if (failed) throw new ApiError(50001, failed.error ?? '删除文件失败');
   const {
     removedEntries: _removedEntries, failedEntries: _failedEntries, status: _status, items: _items,
     ...result
   } = deletion;
-  return result;
+  return { ...result, overview: storageOverviewOrNull(store, home) };
 }
 
 export function deleteStorageEntries(store: Store, home: string, input: Input<'storageDeleteBatch'>,
   check?: () => void): StorageBatchDeletion {
-  return deleteStorageItems(store, home, input.items, check);
+  const deletion = deleteStorageItems(home, input.items, check);
+  return { ...deletion, overview: storageOverviewOrNull(store, home) };
 }
 
 const retentionSettingKey = 'storage_retention';
@@ -992,7 +1001,7 @@ export function runStorageRetentionPolicy(store: Store, home: string, input: Inp
       policy: storageRetentionPolicy(store),
       timeline: readStorageTimeline(store),
     },
-    overview: storageOverview(store, home, check),
+    overview: storageOverviewOrNull(store, home),
     run,
   });
   if (analysis.state.incomplete || analysis.state.truncated) {
@@ -1013,9 +1022,9 @@ export function runStorageRetentionPolicy(store: Store, home: string, input: Inp
     expectedBytes: entry.file.bytes,
     expectedModifiedAt: entry.file.modifiedAt,
   }));
-  let removed: StorageBatchDeletion;
+  let removed: StorageDeletionSummary;
   try {
-    removed = deleteStorageItems(store, home, plannedItems, check, retentionDeleteLimit);
+    removed = deleteStorageItems(home, plannedItems, check, retentionDeleteLimit);
   } catch (error) {
     const message = error instanceof ApiError ? error.message : '文件保留策略执行失败';
     recordStorageRetentionRun(store, trigger, 'failed', {
@@ -1061,7 +1070,7 @@ export function runStorageRetentionPolicy(store: Store, home: string, input: Inp
   const next = analyzeStorageRetention(store, home, storageRetentionPolicy(store), check, now).state;
   return {
     state: { ...next, timeline: readStorageTimeline(store) },
-    overview: removed.overview,
+    overview: storageOverviewOrNull(store, home),
     run,
   };
 }

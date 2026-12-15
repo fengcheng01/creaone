@@ -37,6 +37,21 @@ function ageFile(path, days) {
   utimesSync(path, time, time);
 }
 
+function historySnapshotDirectory(t, store, home) {
+  const project = mkdtempSync(join(tmpdir(), 'creaone-unreadable-history-'));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const workspace = store.createWorkspace({ name: '历史权限验证', kind: 'coding', rootPath: project });
+  const session = store.createSession({ workspaceId: workspace.id, title: '历史权限会话' });
+  const snapshots = new Snapshots(store, home);
+  const root = workspace.rootPath;
+  const target = join(root, 'history.txt');
+  writeFileSync(target, '修改前');
+  snapshots.write(session.id, 'turn1', root, 'history.txt', '修改前');
+  writeFileSync(target, '修改后');
+  snapshots.write(session.id, 'turn2', root, 'history.txt', '修改后');
+  return join(home, 'snapshots', session.id);
+}
+
 test('大日志不重复建立全文索引，保留跨事件检索和事务回滚', t => {
   const { id, store } = fixture(t);
   assert.throws(() => store.transaction(() => {
@@ -887,6 +902,46 @@ test('批量删除按项记录成功与权限失败，保留已删数量和剩�
   assert.equal(removed.overview.exports.bytes, 17);
 });
 
+test('批量删除在总览刷新失败时仍返回已删除结果', t => {
+  if (process.platform === 'win32' ||
+      (typeof process.getuid === 'function' && process.getuid() === 0)) {
+    return t.skip('仅验证非 root 的 POSIX 目录权限');
+  }
+  const { home, store, id } = fixture(t);
+  const snapshotRoot = historySnapshotDirectory(t, store, home);
+  const exports = join(home, 'exports', id);
+  mkdirSync(exports, { recursive: true });
+  const target = join(exports, 'manual-overview.txt');
+  writeFileSync(target, Buffer.alloc(23, 8));
+  const overview = storageOverview(store, home);
+  const item = overview.exports.items.find(entry => entry.path.endsWith('/manual-overview.txt'));
+  assert.ok(item);
+  let locked = false;
+  let removed;
+  try {
+    chmodSync(snapshotRoot, 0o000);
+    locked = true;
+    removed = deleteStorageEntries(store, home, {
+      items: [{
+        area: 'exports',
+        path: item.path,
+        expectedBytes: item.bytes,
+        expectedModifiedAt: item.modifiedAt,
+      }],
+    });
+  } finally {
+    if (locked) chmodSync(snapshotRoot, 0o700);
+  }
+  assert.equal(removed.status, 'completed');
+  assert.equal(removed.removedEntries, 1);
+  assert.equal(removed.removedFiles, 1);
+  assert.equal(removed.removedBytes, 23);
+  assert.equal(removed.overview, null);
+  assert.equal(removed.items[0].status, 'removed');
+  assert.equal(existsSync(target), false);
+  assert.equal(storageOverview(store, home).exports.files, 0);
+});
+
 test('运行时存储删除接口校验文件快照并返回更新后的用量', async t => {
   const { home, store, id } = fixture(t);
   const exports = join(home, 'exports', id);
@@ -1033,6 +1088,62 @@ test('文件保留策略在单项拒绝访问时记录部分完成、成功数�
   assert.equal(stored.history[0].items[0].status, 'removed');
   assert.equal(stored.history[0].items[1].status, 'failed');
   assert.match(stored.history[0].items[1].error, /权限不足/u);
+});
+
+test('保留策略清理后总览不可用仍保存完成状态和逐项结果', t => {
+  if (process.platform === 'win32' ||
+      (typeof process.getuid === 'function' && process.getuid() === 0)) {
+    return t.skip('仅验证非 root 的 POSIX 目录权限');
+  }
+  const { home, store, id } = fixture(t);
+  const snapshotRoot = historySnapshotDirectory(t, store, home);
+  const exportRoot = join(home, 'exports', id);
+  mkdirSync(exportRoot, { recursive: true });
+  const target = join(exportRoot, 'retention-overview.txt');
+  writeFileSync(target, Buffer.alloc(37, 9));
+  ageFile(target, 50);
+  const saved = manageStorageRetention(store, home, {
+    action: 'save',
+    policy: {
+      attachments: { enabled: false, maxAgeDays: 0, maxBytes: 0 },
+      exports: { enabled: true, maxAgeDays: 30, maxBytes: 0 },
+      autoEnabled: false,
+      intervalHours: 24,
+      totalMaxBytes: 0,
+    },
+  });
+  assert.equal('run' in saved, false);
+  let locked = false;
+  let result;
+  try {
+    chmodSync(snapshotRoot, 0o000);
+    locked = true;
+    assert.throws(() => storageOverview(store, home), error =>
+      error?.code === 'EACCES' || error?.code === 'EPERM');
+    result = runStorageRetentionPolicy(store, home, {
+      action: 'run',
+      trigger: 'manual',
+      plan: saved.plan,
+    });
+  } finally {
+    if (locked) chmodSync(snapshotRoot, 0o700);
+  }
+  assert.equal(result.overview, null);
+  assert.equal(result.run.status, 'cleaned');
+  assert.equal(result.run.removedEntries, 1);
+  assert.equal(result.run.failedEntries, 0);
+  assert.equal(result.run.removedFiles, 1);
+  assert.equal(result.run.removedBytes, 37);
+  assert.equal(result.run.items[0].status, 'removed');
+  assert.equal(existsSync(target), false);
+  const stored = storageRetentionPolicy(store);
+  assert.equal(stored.lastResult.status, 'cleaned');
+  assert.equal(stored.lastResult.removedEntries, 1);
+  assert.equal(stored.lastResult.failedEntries, 0);
+  assert.equal(stored.lastResult.removedBytes, 37);
+  assert.equal(stored.lastResult.items[0].status, 'removed');
+  assert.equal(stored.history[0].status, 'cleaned');
+  assert.equal(storageOverview(store, home).exports.files, 0);
 });
 
 test('运行时提醒接口核对签名并持久化渠道历史', async t => {
