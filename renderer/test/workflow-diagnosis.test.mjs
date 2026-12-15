@@ -5,6 +5,8 @@ import {
   availableTrialScenarios,
   buildActualWorkflowPath,
   diagnoseWorkflowRun,
+  formatWorkflowDuration,
+  recentWorkflowTrend,
   summarizeWorkflowChecks,
   workflowRunAuditMarkdown
 } from "../../common/workflow-diagnosis.ts";
@@ -93,6 +95,54 @@ function sampleRun(graph, overrides = {}) {
     ...overrides
   };
 }
+
+test("近期趋势只取同会话、同图、同模式最近十次终态，保留历史顺序", () => {
+  const graph = sampleGraph();
+  const history = Array.from({ length: 12 }, (_, index) => sampleRun(graph, {
+    id: String(index), createdAt: new Date(Date.UTC(2026, 11, 15, 9, index)).toISOString()
+  }));
+  const selected = sampleRun(graph, { status: "reviewing" });
+  const excluded = [
+    selected,
+    sampleRun(graph, { sessionId: "other" }),
+    sampleRun(graph, { mode: "review_only" }),
+    sampleRun({ ...graph, id: "other" }),
+    sampleRun(undefined),
+    sampleRun(graph, { createdAt: "invalid" })
+  ];
+  const runs = [...history, ...excluded];
+  const trend = recentWorkflowTrend(selected, runs);
+  assert.deepEqual(trend.entries.map(entry => entry.id), history.slice(2).reverse().map(run => run.id));
+  assert.deepEqual(runs, [...history, ...excluded]);
+  assert.equal(recentWorkflowTrend(selected, [...excluded, history[0]]), null);
+  assert.equal(recentWorkflowTrend(sampleRun(undefined), runs), null);
+});
+
+test("返工按任务去重，交付中位数排除异常时间、熔断、失败和取消", () => {
+  const graph = sampleGraph();
+  const stage = stageFactory();
+  const completed = sampleRun(graph, { id: "done", stages: [
+    stage({ phase: "fixing", role: "frontend" }),
+    stage({ phase: "fixing", role: "backend" })
+  ] });
+  const runs = [
+    completed,
+    sampleRun(graph, { id: "second", updatedAt: "2026-12-15T10:00:30Z" }),
+    sampleRun(graph, { id: "legacy", updatedAt: "invalid" }),
+    sampleRun(graph, { id: "halted", status: "halted", updatedAt: "2026-12-15T10:05:00Z" }),
+    sampleRun(graph, { id: "failed", status: "failed", stages: [stage({ phase: "fixing", status: "failed" })] }),
+    sampleRun(graph, { id: "cancelled", status: "cancelled", stages: [stage({ phase: "fixing", status: "queued" })] })
+  ];
+  const trend = recentWorkflowTrend(completed, runs);
+  assert.equal(trend.delivered, 3);
+  assert.equal(trend.reworked, 2);
+  assert.equal(trend.medianMs, 45_000);
+  assert.equal(trend.longestMs, 300_000);
+  assert.equal(trend.entries.find(entry => entry.id === "legacy").durationMs, null);
+  assert.equal(recentWorkflowTrend(completed, runs.slice(1)).medianMs, 30_000);
+  assert.equal(recentWorkflowTrend(completed, runs.slice(3)).medianMs, null);
+  assert.equal(formatWorkflowDuration(119_900), "2 分 0 秒");
+});
 
 test("首次通过的实际路径与试运行一致，专项汇总包含次数、耗时和结论", () => {
   const graph = sampleGraph();

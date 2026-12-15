@@ -7,7 +7,11 @@ export function HistoryBlock({ pinned, children }: { pinned: boolean; children: 
   const [height, setHeight] = useState<number | null>(null);
   useLayoutEffect(() => {
     const node = ref.current;
-    if (!node || pinned) return;
+    if (pinned) {
+      setHeight(null);
+      return;
+    }
+    if (!node) return;
     const observer = new IntersectionObserver(([entry]) => {
       if (entry.isIntersecting || node.contains(document.activeElement)) {
         setHeight(null);

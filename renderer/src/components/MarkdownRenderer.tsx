@@ -3,7 +3,7 @@
  * 支持标题、粗斜体/删除线、列表、横向滚动表格、引用块、分割线、安全外链与带一键复制按钮的代码块
  */
 
-import React, { memo, useEffect, useMemo, useState } from "react";
+import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { FileLink } from "./Deliverable";
@@ -30,6 +30,14 @@ function extractPlainText(node: React.ReactNode): string {
 /** 带语言标签与一键复制反馈的多行代码块卡片 */
 const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language, code }) => {
   const [copied, setCopied] = useState(false);
+  const [folded, setFolded] = useState(false);
+  const codeId = React.useId();
+  const lines = useMemo(() => {
+    let count = 1;
+    for (let pos = code.indexOf("\n"); pos >= 0; pos = code.indexOf("\n", pos + 1)) count++;
+    return count;
+  }, [code]);
+  const collapsed = folded && lines >= 12;
 
   useEffect(() => {
     if (!copied) return;
@@ -62,6 +70,12 @@ const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language,
     <div className="md-code-block">
       <div className="md-code-head">
         <span className="md-code-lang">{language || "text"}</span>
+        {lines >= 12 && (
+          <button type="button" className="md-code-copy" aria-controls={codeId} aria-expanded={!collapsed}
+            onClick={() => setFolded(!collapsed)}>
+            {collapsed ? "展开" : "折叠"} · {lines} 行
+          </button>
+        )}
         <button
           type="button"
           className={`md-code-copy ${copied ? "copied" : ""}`}
@@ -70,7 +84,7 @@ const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language,
           {copied ? "✓ 已复制" : "复制"}
         </button>
       </div>
-      <pre className="md-code-pre">
+      <pre id={codeId} className="md-code-pre" hidden={collapsed}>
         <code>{code}</code>
       </pre>
     </div>
@@ -79,6 +93,47 @@ const CodeBlockCard: React.FC<{ language: string; code: string }> = ({ language,
 
 const InLink = React.createContext(false);
 const remarkPlugins = [remarkGfm];
+
+export function AnswerProse({ content, streaming, onLinkError }: MarkdownRendererProps & { streaming?: boolean }) {
+  const body = useRef<HTMLDivElement>(null);
+  const [headings, setHeadings] = useState<HTMLElement[]>([]);
+  useLayoutEffect(() => {
+    if (streaming || !body.current) return;
+    const nodes = Array.from(body.current.querySelectorAll<HTMLElement>(":scope > :is(h1,h2,h3,h4,h5,h6)"))
+      .filter(node => node.textContent?.trim());
+    setHeadings(previous => nodes.length >= 3 ? nodes : previous.length ? [] : previous);
+  }, [content, streaming]);
+  const level = headings.reduce((min, node) => Math.min(min, Number(node.tagName[1])), 6);
+  return (
+    <div ref={body} className="msg-prose answer-prose">
+      {!streaming && headings.length > 0 && (
+        <details className="answer-outline" onKeyDown={event => {
+          if (event.key !== "Escape") return;
+          event.currentTarget.open = false;
+          event.currentTarget.querySelector("summary")?.focus();
+        }}>
+          <summary>回复目录 · {headings.length} 节</summary>
+          <nav aria-label="回复目录">
+            {headings.map((node, index) => (
+              <button type="button" key={index}
+                style={{ paddingInlineStart: 10 + 12 * (Number(node.tagName[1]) - level) }}
+                onClick={event => {
+                  const outline = event.currentTarget.closest("details");
+                  if (outline) outline.open = false;
+                  node.tabIndex = -1;
+                  node.focus({ preventScroll: true });
+                  node.scrollIntoView({ block: "start" });
+                }}>
+                <span>{index + 1}</span>{node.textContent}
+              </button>
+            ))}
+          </nav>
+        </details>
+      )}
+      <MarkdownRenderer files content={content} onLinkError={onLinkError} />
+    </div>
+  );
+}
 
 /**
  * 记忆化：内容与链接错误回调都不变时整段跳过，流式输出刷新其它消息时历史消息不重新解析 Markdown。

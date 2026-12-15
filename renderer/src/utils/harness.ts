@@ -831,6 +831,7 @@ export function projectEventsToChatEntries(
       if (!list.some((s) => s.subagentId === subagentId)) {
         list.push({
           subagentId,
+          precedingTools: entry.toolCalls.length,
           role: typeof p.role === "string" ? p.role : "只读子代理",
           task: typeof p.task === "string" ? p.task : "",
           status: "running"
@@ -853,6 +854,7 @@ export function projectEventsToChatEntries(
       } else {
         list.push({
           subagentId: subagentId || ev.id,
+          precedingTools: entry.toolCalls.length,
           role: typeof p.role === "string" ? p.role : "只读子代理",
           task: "",
           status: ok ? "done" : "error",

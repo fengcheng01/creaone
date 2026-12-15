@@ -270,6 +270,7 @@ export interface ToolTraceItem {
 
 /** 单个 Subagent 只读子代理调度状态条目 */
 export interface SubagentTraceItem {
+  precedingTools?: number;
   subagentId: string;
   role: string;
   task: string;

@@ -3,7 +3,7 @@
  * 负责审批记录拆分统计、已处理审批汇总文案格式化及文本安全复制
  */
 
-import type { ApprovalCardItem, ChatEntry } from "../types/contract.ts";
+import type { ApprovalCardItem, ChatEntry, SubagentTraceItem, ToolTraceItem } from "../types/contract.ts";
 
 /** 已处理审批的分项计数 */
 export interface ApprovalResolvedCounts {
@@ -237,7 +237,14 @@ export function toolAction(name: string) {
 
 /** 只统计已收到的步骤。模型尚未规划的工具调用没有可靠的总数。 */
 export function summarizeTrace(tools: ChatEntry["toolCalls"], agents: ChatEntry["subagents"], waiting: boolean) {
-  const steps = agents?.length ? [...agents, ...tools] : tools;
+  const steps: (ToolTraceItem | SubagentTraceItem)[] = [];
+  let toolIndex = 0;
+  for (const agent of agents ?? []) {
+    const before = Math.min(agent.precedingTools ?? 0, tools.length);
+    while (toolIndex < before) steps.push(tools[toolIndex++]);
+    steps.push(agent);
+  }
+  while (toolIndex < tools.length) steps.push(tools[toolIndex++]);
   if (!steps.length) return null;
   const counts = { running: 0, done: 0, error: 0, interrupted: 0 };
   let action = "";
@@ -261,7 +268,7 @@ export function summarizeTrace(tools: ChatEntry["toolCalls"], agents: ChatEntry[
     counts.interrupted && `${counts.interrupted} 项中断`,
     agents?.length && `${agents.length} 个子代理`
   ].filter(Boolean).join(" · ");
-  return { state, label, details, marks: steps.slice(-10).map(step => step.status) };
+  return { state, label, details, steps, issues: counts.error + counts.interrupted, marks: steps.slice(-10).map(step => step.status) };
 }
 
 /** 保留原始正文。旧版仅在有多次工具调用和明确完结段时折叠短更新。 */
@@ -283,4 +290,27 @@ export function splitAssistantOutput(entry: ChatEntry) {
   const answer = content.slice(start).replace(/^\s*\n/u, "");
   if (!answer.trim() || !progress || (progress.match(/^ {0,3}(?:`{3,}|~{3,})/gmu)?.length ?? 0) % 2) return full;
   return { progress, answer };
+}
+
+export function findChatMessages(entries: readonly ChatEntry[], query: string, limit = 40) {
+  const keyword = query.trim().toLowerCase();
+  const matches = [];
+  for (let index = entries.length - 1; index >= 0 && matches.length < limit; index--) {
+    const entry = entries[index];
+    if (entry.role === "system") continue;
+    const text = entry.role === "assistant" ? splitAssistantOutput(entry).answer : entry.content;
+    if (!text.trim()) continue;
+    const offset = keyword ? text.toLowerCase().indexOf(keyword) : 0;
+    if (offset < 0) continue;
+    const start = Math.max(0, offset - 32);
+    const fragment = text.slice(start, start + 128);
+    const plain = fragment.replace(/^ {0,3}#{1,6}\s+|^ {0,3}(?:`{3,}|~{3,})[^\n]*/gmu, "")
+      .replace(/\*\*([^*\n]+)\*\*/gu, "$1");
+    const source = entry.role === "assistant" && plain.toLowerCase().includes(keyword) ? plain : fragment;
+    const excerpt = (start ? "…" : "") + source.replace(/\s+/gu, " ").trim() + (start + 128 < text.length ? "…" : "");
+    const term = keyword.replace(/\s+/gu, " ");
+    const hit = term ? excerpt.toLowerCase().indexOf(term) : -1;
+    matches.push({ id: entry.id, role: entry.role, excerpt, createdAt: entry.createdAt, hit, length: term.length });
+  }
+  return matches;
 }

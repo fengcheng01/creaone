@@ -1940,7 +1940,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 turnId: p.turnId,
                 content: "",
                 toolCalls: [],
-                subagents: [item],
+                subagents: [{ ...item, precedingTools: 0 }],
                 approvals: [],
                 isStreaming: true
               }
@@ -1950,7 +1950,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             if (e.turnId !== p.turnId || e.role !== "assistant") return e;
             const current = e.subagents ?? [];
             if (current.some((s) => s.subagentId === p.subagentId)) return e;
-            return { ...e, subagents: [...current, item] };
+            return { ...e, subagents: [...current, { ...item, precedingTools: e.toolCalls.length }] };
           });
         });
       },
@@ -1976,6 +1976,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   ...current,
                   {
                     subagentId: p.subagentId,
+                    precedingTools: e.toolCalls.length,
                     role: p.role,
                     task: "",
                     status: p.ok ? ("done" as const) : ("error" as const),

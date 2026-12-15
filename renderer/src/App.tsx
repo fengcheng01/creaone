@@ -54,6 +54,12 @@ const WorkbenchShell: React.FC = () => {
           search?.focus();
           search?.select();
         });
+      } else if (key === "f" && !event.defaultPrevented && !settingsOpen) {
+        const finder = document.querySelector<HTMLButtonElement>(".main-stage .message-find");
+        if (finder) {
+          event.preventDefault();
+          finder.click();
+        }
       } else if (key === "n" && runtimeStatus === "online") {
         event.preventDefault();
         void createSession().then((session) => {
@@ -63,7 +69,7 @@ const WorkbenchShell: React.FC = () => {
     };
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, [mainView, createSession, runtimeStatus, narrow, rightCollapsed, toggleRightPanel]);
+  }, [mainView, createSession, runtimeStatus, narrow, rightCollapsed, toggleRightPanel, settingsOpen]);
 
   return (
     <div className="app-shell">

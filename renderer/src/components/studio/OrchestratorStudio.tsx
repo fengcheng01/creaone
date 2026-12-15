@@ -1315,6 +1315,8 @@ export const OrchestratorStudio: React.FC = () => {
           selected={selected}
           runtimeProjection={runtimeProjection}
           activeRun={observedRun}
+          sessionRuns={sessionWorkflows}
+          onSelectRun={setSelectedRunId}
           checkpoints={checkpoints}
           submittingApproval={submittingApproval}
           revertingCheckpointId={revertingCheckpointId}

@@ -1,17 +1,72 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type { WorkflowRun } from "../../types/contract";
+import { resolveWorkflowModeLabel, resolveWorkflowStatusMeta } from "../../utils/orchestration";
 import type { Trial } from "../../../../common/workflow-routing";
 import {
   availableTrialScenarios,
   diagnoseWorkflowRun,
   formatWorkflowDuration,
+  recentWorkflowTrend,
   type WorkflowCheckResult,
   type WorkflowPathStatus
 } from "../../../../common/workflow-diagnosis";
 
 interface RunDiagnosisPanelProps {
   run: WorkflowRun;
+  sessionRuns: readonly WorkflowRun[];
+  onSelectRun: (id: string) => void;
   nowMs?: number;
+}
+
+const trendTime = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+});
+
+function RunTrend({ run, sessionRuns, onSelectRun }: RunDiagnosisPanelProps) {
+  const trend = useMemo(() => recentWorkflowTrend(run, sessionRuns), [run, sessionRuns]);
+  if (!trend) return null;
+  return (
+    <details className="run-trend">
+      <summary>
+        <strong>近期趋势</strong>
+        <span>近 {trend.entries.length} 次 · 交付 {trend.delivered} · 返工 {trend.reworked}</span>
+      </summary>
+      <div className="run-trend-body">
+        <p>本会话同一编排图的「{resolveWorkflowModeLabel(run.mode)}」任务，按启动时间从新到旧排列。仅统计已结束的运行，含中止和失败。</p>
+        <div className="diagnosis-section-head">
+          <strong>交付耗时中位数</strong>
+          <strong>{trend.medianMs === null ? "—" : formatWorkflowDuration(trend.medianMs)}</strong>
+        </div>
+        {trend.entries.map(entry => {
+          const meta = resolveWorkflowStatusMeta(entry.status);
+          const width = trend.longestMs && entry.durationMs ? entry.durationMs / trend.longestMs * 100 : 0;
+          return (
+            <button type="button" key={entry.id} className="run-trend-row"
+              aria-current={entry.id === run.id ? "true" : undefined}
+              title={entry.prompt} onClick={event => {
+                const details = event.currentTarget.closest("details");
+                if (details) {
+                  details.open = false;
+                  details.querySelector("summary")?.focus({ preventScroll: true });
+                  details.scrollIntoView({ block: "nearest" });
+                }
+                onSelectRun(entry.id);
+              }}>
+              <span className="run-trend-prompt">{entry.prompt || "未填写需求"}</span>
+              <strong>{entry.durationMs === null ? "—" : formatWorkflowDuration(entry.durationMs)}</strong>
+              <span className="run-trend-meta">
+                <time dateTime={entry.createdAt}>{trendTime.format(new Date(entry.createdAt))}</time>
+                <span className={`workflow-status-pill tone-${meta.tone}`}>{meta.label}</span>
+                {entry.reworked && <span>有返工</span>}
+              </span>
+              <span className="run-trend-track" aria-hidden="true"><i style={{ width: width + "%" }} /></span>
+            </button>
+          );
+        })}
+        <p>横条表示运行总耗时，含等待时间。返工按发生过返工的任务计数。点击记录可查看该次运行的路径。</p>
+      </div>
+    </details>
+  );
 }
 
 function pathStatusLabel(status: WorkflowPathStatus) {
@@ -32,7 +87,7 @@ function checkResultLabel(result: WorkflowCheckResult) {
   }
 }
 
-export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({ run, nowMs }) => {
+export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({ run, nowMs, sessionRuns, onSelectRun }) => {
   const [scenario, setScenario] = useState<Trial>("pass");
   const scenarios = useMemo(() => availableTrialScenarios(run), [run]);
 
@@ -73,6 +128,8 @@ export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({ run, nowMs
         <div><span>运行耗时</span><strong>{formatWorkflowDuration(diagnosis.totalDurationMs)}</strong></div>
         <div><span>路径差异</span><strong>{diagnosis.deviations}</strong></div>
       </div>
+
+      <RunTrend run={run} sessionRuns={sessionRuns} onSelectRun={onSelectRun} />
 
       {diagnosis.expectedSteps.length > 0 ? (
         <div className="diagnosis-path-grid" aria-label="试运行与实际路径对照">

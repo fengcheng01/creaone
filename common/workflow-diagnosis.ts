@@ -74,9 +74,8 @@ export function formatWorkflowDuration(ms: number) {
   if (!Number.isFinite(ms) || ms < 0) return '—';
   if (ms < 1000) return `${Math.round(ms)} ms`;
   if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} s`;
-  const minutes = Math.floor(ms / 60_000);
-  const seconds = Math.round((ms % 60_000) / 1000);
-  return `${minutes} 分 ${seconds} 秒`;
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
 }
 
 function validTimestamp(value?: string) {
@@ -101,6 +100,37 @@ function totalRunDuration(run: WorkflowRun, nowMs: number) {
   const wall = Math.max(0, end - start);
   const longestStage = run.stages.reduce((max, stage) => Math.max(max, stageDuration(stage, nowMs)), 0);
   return Math.max(wall, longestStage);
+}
+
+export function recentWorkflowTrend(selected: WorkflowRun, runs: readonly WorkflowRun[]) {
+  const graphId = selected.graphSnapshot?.id;
+  if (!graphId) return null;
+  const recent = runs
+    .filter(run => run.sessionId === selected.sessionId && run.mode === selected.mode &&
+      run.graphSnapshot?.id === graphId && workflowRunTerminal(run) && validTimestamp(run.createdAt) !== undefined)
+    .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
+    .slice(0, 10);
+  if (recent.length < 2) return null;
+
+  const entries = recent.map(run => {
+    const end = validTimestamp(run.updatedAt);
+    const durationMs = end !== undefined && end >= Date.parse(run.createdAt) ? totalRunDuration(run, end) : null;
+    const reworked = run.stages.some(stage => stage.phase === 'fixing' && stage.status !== 'queued');
+    return { id: run.id, prompt: run.prompt, status: run.status, createdAt: run.createdAt, durationMs, reworked };
+  });
+  const delivered = entries.filter(entry => entry.status === 'completed');
+  const durations = delivered.flatMap(entry => entry.durationMs === null ? [] : [entry.durationMs])
+    .sort((left, right) => left - right);
+  const middle = Math.floor(durations.length / 2);
+  const medianMs = !durations.length ? null : durations.length % 2
+    ? durations[middle] : (durations[middle - 1] + durations[middle]) / 2;
+  return {
+    entries,
+    delivered: delivered.length,
+    reworked: entries.filter(entry => entry.reworked).length,
+    medianMs,
+    longestMs: Math.max(...entries.map(entry => entry.durationMs ?? 0))
+  };
 }
 
 function retryKind(stage: WorkflowStageRecord): 'normal' | 'auto' | 'manual' {

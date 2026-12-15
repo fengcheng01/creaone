@@ -8,7 +8,7 @@ import brandIcon from "../../../build/icon.png";
 
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Brain, CircleCheck, CircleAlert, CirclePause, LoaderCircle, ArrowUp, Bug, ChevronDown, ClipboardCheck, CodeXml, FileText, ListPlus, Paperclip,
+  Brain, CircleCheck, CircleAlert, CirclePause, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, Paperclip,
   ShieldCheck, ShieldAlert, Square, Workflow
 } from "lucide-react";
 import { ToolDetail } from "./ArtifactDetail";
@@ -35,11 +35,12 @@ import {
   type LightboxImageItem
 } from "./AttachmentPreview";
 import { HistoryBlock } from "./HistoryBlock";
+import { MessageFinder } from "./MessageFinder";
 import { UsageBadge } from "./UsageBadge";
 import { MessageQueueBar } from "./MessageQueueBar";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { FileLink } from "./Deliverable";
-import { MarkdownRenderer } from "./MarkdownRenderer";
+import { AnswerProse, MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
 import {
   FILE_INPUT_ACCEPT,
@@ -580,7 +581,7 @@ const AssistantMessageCard: React.FC<{
     [entry.harnessId, harnesses]
   );
 
-  const subagents = entry.subagents ?? [];
+  const [issuesOnly, setIssuesOnly] = useState(false);
   const { pending: pendingApprovals, resolved: resolvedApprovals, counts: resolvedCounts } = useMemo(
     () => partitionApprovals(entry.approvals),
     [entry.approvals]
@@ -600,7 +601,7 @@ const AssistantMessageCard: React.FC<{
   );
 
   return (
-    <div className="msg-row anim-in">
+    <div className="msg-row anim-in" data-message-id={entry.id}>
       <div className="msg-assistant">
         <div className="msg-head">
           <img className="agent-avatar" alt="" src={brandIcon} />
@@ -626,7 +627,10 @@ const AssistantMessageCard: React.FC<{
               {trace && (
                 <button type="button" className={`trace-summary ${trace.state}`} aria-live="polite"
                   aria-expanded={panel === "trace"} aria-controls={panel === "trace" ? panelId : undefined}
-                  onClick={() => setPanel(panel === "trace" ? null : "trace")}>
+                  onClick={() => {
+                    setIssuesOnly(false);
+                    setPanel(panel === "trace" ? null : "trace");
+                  }}>
                   <StateIcon className="activity-icon" size={15} />
                   <span className="activity-title" title={trace.label}>{trace.label}</span>
                   {trace.details && <span className="activity-meta">{trace.details}</span>}
@@ -706,36 +710,33 @@ const AssistantMessageCard: React.FC<{
             )}
             {panel === "trace" && trace && (
               <div id={panelId} className="trace-body">
-                {subagents.map((sub) => {
-                  const statusClass =
-                    sub.status === "running"
-                      ? "badge running"
-                      : sub.status === "error"
-                        ? "badge fail"
-                        : "badge";
-                  const statusLabel =
-                    sub.status === "interrupted" ? "已中断" : sub.status === "running" ? "并发调研中" : sub.status === "error" ? "异常" : "已完成";
-                  return (
-                    <div key={sub.subagentId} className={`subagent-trace-item ${sub.status}`}>
-                      <div className="trace-step">
-                        <span className="badge sub">Subagent</span>
-                        <span className={statusClass}>{statusLabel}</span>
-                        <strong style={{ color: "var(--text-primary)" }}>{sub.role}</strong>
-                        {typeof sub.durationMs === "number" && (
-                          <span className="time">{sub.durationMs}ms</span>
-                        )}
+                <div className="trace-heading">
+                  <strong>执行时间线 · {trace.steps.length} 步</strong>
+                  {trace.issues > 0 && (
+                    <button type="button" aria-pressed={issuesOnly}
+                      onClick={() => setIssuesOnly(!issuesOnly)}>只看异常 · {trace.issues}</button>
+                  )}
+                </div>
+                {trace.steps.map((step, index) => {
+                  if (issuesOnly && trace.issues && step.status !== "error" && step.status !== "interrupted") return null;
+                  const number = <span className="trace-number">第 {index + 1} 步</span>;
+                  if ("subagentId" in step) {
+                    const label = { running: "调研中", interrupted: "已中断", error: "异常", done: "已完成" }[step.status];
+                    return (
+                      <div key={`agent-${step.subagentId}`} className={`trace-step-wrap ${step.status}`}>
+                        <div className="trace-step">
+                          {number}
+                          <span className="badge sub">子代理</span>
+                          <span className={`badge ${step.status === "error" ? "fail" : step.status}`}>{label}</span>
+                          <strong>{step.role}</strong>
+                          {typeof step.durationMs === "number" && <span className="time">{step.durationMs}ms</span>}
+                        </div>
+                        {step.task && <div className="subagent-task-line">任务 · {step.task}</div>}
+                        {step.summary && <div className="subagent-summary-line">结论 · {step.summary}</div>}
                       </div>
-                      {sub.task && (
-                        <div className="subagent-task-line">任务：{sub.task}</div>
-                      )}
-                      {sub.summary && (
-                        <div className="subagent-summary-line">结论：{sub.summary}</div>
-                      )}
-                    </div>
-                  );
-                })}
-
-                {entry.toolCalls.map((tool) => {
+                    );
+                  }
+                  const tool = step;
                   const isSubagentTool = tool.toolName === "spawn_subagent";
                   const badgeClass =
                     tool.status === "running"
@@ -754,10 +755,11 @@ const AssistantMessageCard: React.FC<{
                   const outputExpanded = detail?.callId === tool.callId && detail.field === "output";
                   return (
                     <div
-                      key={tool.callId}
+                      key={`tool-${tool.callId}`}
                       className={`trace-step-wrap ${tool.status}${sourceCall === tool.callId ? " source-step" : ""}`}
                     >
                       <div className="trace-step">
+                        {number}
                         <span className={badgeClass}>{statusLabel}</span>
                         {isSubagentTool && <span className="badge sub">Subagent</span>}
                         <strong
@@ -812,9 +814,7 @@ const AssistantMessageCard: React.FC<{
 
         {/* 正文文本渲染（全功能 GFM Markdown） */}
         {answer && (
-          <div className="msg-prose answer-prose">
-            <MarkdownRenderer files content={answer} onLinkError={onLinkError} />
-          </div>
+          <AnswerProse content={answer} streaming={entry.isStreaming} onLinkError={onLinkError} />
         )}
 
         {showActivity && (
@@ -1229,7 +1229,20 @@ export const ChatStage: React.FC = () => {
   /** 仅当用户停留在底部附近时才自动跟随新消息；用户上滚查看历史时不被强制拉回底部 */
   const chatStickToBottomRef = useRef(true);
   const chatPrevSessionRef = useRef<string | undefined>(undefined);
-  const [showLatest, setShowLatest] = useState(false);
+  const [historyJumps, setHistoryJumps] = useState<"hidden" | "latest" | "both">("hidden");
+  const [jumpId, setJumpId] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (!jumpId) return;
+    const target = chatScrollRef.current?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(jumpId)}"]`);
+    if (target) {
+      chatStickToBottomRef.current = false;
+      target.tabIndex = -1;
+      target.addEventListener("blur", () => target.removeAttribute("tabindex"), { once: true });
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start" });
+    }
+    setJumpId(null);
+  }, [jumpId]);
   const anchor = useRef<{ node: HTMLElement; top: number } | null>(null);
   const requestEarlier = () => {
     const node = chatScrollRef.current?.querySelector<HTMLElement>(".history-block");
@@ -1253,7 +1266,16 @@ export const ChatStage: React.FC = () => {
     if (!el) return;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
     chatStickToBottomRef.current = gap < 120;
-    setShowLatest(gap > el.clientHeight);
+    setHistoryJumps(gap < 120 ? "hidden" : el.scrollTop > el.clientHeight ? "both" : "latest");
+  };
+  const jumpInHistory = (toLatest: boolean) => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const top = toLatest ? el.scrollHeight - el.clientHeight : 0;
+    const smooth = !isStreaming && Math.abs(top - el.scrollTop) <= el.clientHeight * 4 &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    chatStickToBottomRef.current = toLatest && !smooth;
+    el.scrollTo({ top, behavior: smooth ? "smooth" : "instant" });
   };
   useLayoutEffect(() => {
     const el = chatScrollRef.current;
@@ -1262,7 +1284,7 @@ export const ChatStage: React.FC = () => {
     chatPrevSessionRef.current = activeSession?.id;
     if (sessionChanged || loadingSessionData) {
       chatStickToBottomRef.current = true;
-      setShowLatest(false);
+      setHistoryJumps("hidden");
     }
     if (chatStickToBottomRef.current) el.scrollTop = el.scrollHeight;
   }, [liveEntries, sessionWorkflows, activeSession?.id, loadingSessionData]);
@@ -1911,7 +1933,7 @@ export const ChatStage: React.FC = () => {
         </div>
       </div>
     ) : entry.role === "user" ? (
-      <div key={entry.id} className="msg-row anim-in">
+      <div key={entry.id} className="msg-row anim-in" data-message-id={entry.id}>
         <div className="msg-user-wrap">
           <div className="msg-user">
             <div>{renderInlineCodeText(entry.content)}</div>
@@ -2026,7 +2048,8 @@ export const ChatStage: React.FC = () => {
               </button>
             )}
             {timelineBlocks.map((block, idx) => (
-              <HistoryBlock key={block.key} pinned={block.pinned || idx === timelineBlocks.length - 1}>
+              <HistoryBlock key={block.key} pinned={block.pinned || idx === timelineBlocks.length - 1 ||
+                (jumpId !== null && block.items.some(item => item.kind === "entry" && item.entry.id === jumpId))}>
                 {() => block.items.map(item => renderTimelineItem(item))}
               </HistoryBlock>
             ))}
@@ -2083,13 +2106,17 @@ export const ChatStage: React.FC = () => {
         onDragLeave={handleComposerDragLeave}
         onDrop={handleComposerDrop}
       >
-        {!sourceTask && showLatest && !loadingSessionData && !pendingApprovals.length && (
-          <button className="history-latest" onClick={() => {
-            const el = chatScrollRef.current;
-            if (el) el.scrollTop = el.scrollHeight;
-          }}>
-            <ChevronDown size={14} />回到最新
-          </button>
+        {!sourceTask && historyJumps !== "hidden" && !loadingSessionData && !pendingApprovals.length && (
+          <div className="history-jumps" role="group" aria-label="对话跳转">
+            {historyJumps === "both" && (
+              <button type="button" className="history-top" title="回到已加载消息的顶部" onClick={() => jumpInHistory(false)}>
+                <ChevronUp size={14} />回到顶部
+              </button>
+            )}
+            <button type="button" className="history-latest" onClick={() => jumpInHistory(true)}>
+              <ChevronDown size={14} />回到最新
+            </button>
+          </div>
         )}
         {messageQueue && messageQueue.items.length > 0 && (
           <MessageQueueBar key={messageQueue.sessionId} queue={messageQueue}
@@ -3170,6 +3197,8 @@ export const ChatStage: React.FC = () => {
         {!empty && !loadingSessionData && (
           <div className="telemetry-bar">
             <div className="telemetry-group">
+              {!sourceTask && <MessageFinder key={activeSession?.id} entries={chatEntries}
+                loading={history.loading} hasEarlier={history.before !== null} onEarlier={requestEarlier} onSelect={setJumpId} />}
               <span className="telemetry-item" title="当前会话已完成轮次、工具/推理步数及输出速度">
                 <span className={`telemetry-dot ${isStreaming ? "live" : ""}`} aria-hidden="true" />
                 <span>

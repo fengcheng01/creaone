@@ -5,6 +5,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  findChatMessages,
   timelineTimestamps,
   formatCharCount,
   formatResolvedApprovalsSummary,
@@ -130,6 +131,50 @@ test("临时回复和审批保持在当前用户消息之后，不能用数组�
     { createdAt: first }, {}, { createdAt: "invalid" }, { createdAt: second }, {}, { createdAt: first }
   ]);
   assert.deepEqual(stamps, [first, first, first, second, second, second].map(Date.parse));
+});
+
+test("会话内查找从最新消息返回命中片段，排除系统、思考和折叠进度", () => {
+  const progress = "正在分析隐藏内容。\n\n";
+  const entries = [
+    { id: "one", role: "user", content: "查找 ReadMe" },
+    { id: "two", role: "assistant", reasoning: "隐藏内容", answerStart: progress.length,
+      content: progress + "很长的开头".repeat(90) + "README.md 已更新。" },
+    { id: "three", role: "system", content: "README 系统消息" },
+    { id: "four", role: "assistant", reasoning: "隐藏内容", content: "" }
+  ];
+  assert.deepEqual(findChatMessages(entries, "  readme ").map(item => item.id), ["two", "one"]);
+  assert.deepEqual(findChatMessages(entries, "隐藏内容"), []);
+  assert.deepEqual(findChatMessages(entries, "", 1).map(item => item.id), ["two"]);
+  assert.match(findChatMessages(entries, "README", 1)[0].excerpt, /^….+README\.md/u);
+  const [match] = findChatMessages([{ id: "doc", role: "assistant", content: "## 说明\n\n核对 **README**" }], "readme");
+  assert.equal(match.excerpt, "说明 核对 README");
+  assert.equal(match.excerpt.slice(match.hit, match.hit + match.length), "README");
+});
+
+test("并发工具与子代理按首次出现排序，结束顺序和重复上报不影响时间线", async () => {
+  const { projectEventsToChatEntries } = await import("../src/utils/harness.ts");
+  const events = [
+    ["turn_started", {}],
+    ["tool_call", { callId: "first", toolName: "spawn_subagent" }],
+    ["subagent_started", { subagentId: "child" }],
+    ["subagent_started", { subagentId: "other" }],
+    ["tool_call", { callId: "second", toolName: "read_file" }],
+    ["subagent_started", { subagentId: "child" }],
+    ["tool_result", { callId: "second", ok: true }],
+    ["subagent_completed", { subagentId: "other", ok: false }],
+    ["subagent_completed", { subagentId: "child", ok: true }],
+    ["tool_result", { callId: "first", ok: true }],
+    ["subagent_completed", { subagentId: "late", ok: true }],
+    ["turn_completed", {}]
+  ].map(([type, payload], seq) => ({
+    type, id: String(seq), seq, role: "system", payload: { turnId: "turn", ...payload },
+    createdAt: "2026-12-15T10:00:00Z"
+  }));
+  const [entry] = projectEventsToChatEntries(events.reverse(), []);
+  const trace = summarizeTrace(entry.toolCalls, entry.subagents, false);
+  assert.deepEqual(trace.steps.map(step => step.callId ?? step.subagentId), ["first", "child", "other", "second", "late"]);
+  assert.deepEqual(trace.marks, ["done", "done", "error", "done", "done"]);
+  assert.equal(trace.issues, 1);
 });
 
 test("执行摘要仅统计真实结果，同时标明并行、失败、中断与待确认", () => {

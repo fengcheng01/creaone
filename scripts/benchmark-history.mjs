@@ -113,15 +113,30 @@ async function verifyPaging() {
     const marker = '结果-10000-' + (2000 - i * 24);
     if (!block.previousElementSibling?.textContent.includes(marker)) throw new Error('分页顺序错误 ' + marker);
   }
-  scroller.scrollTop = 0;
-  await wait(() => scroller.textContent.includes('结果-10000-1881'));
+  scroller.scrollTop = scroller.clientHeight * 2;
+  await wait(() => document.querySelector('.history-top'));
+  document.querySelector('.history-top').click();
+  await wait(() => scroller.scrollTop < 1 && scroller.textContent.includes('结果-10000-1881'));
+  if (scroller.querySelectorAll('.history-block').length !== 5) throw new Error('回到顶部不应自动加载历史');
   const latest = document.querySelector('.history-latest');
   latest.click();
   await wait(() => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 2 &&
     scroller.querySelectorAll('.msg-row').length <= 96);
   const last = scroller.textContent.includes('结果-10000-2000');
-  scroller.scrollTop = 0;
-  await wait(() => scroller.textContent.includes('结果-10000-1881'));
+  await wait(() => !document.querySelector('.history-jumps'));
+  document.querySelector('.message-find').click();
+  await wait(() => document.querySelector('.message-finder[open] input'));
+  const input = document.querySelector('.message-finder input');
+  const marker = '结果-10000-1881';
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, marker);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  await wait(() => document.querySelector('.message-results button')?.textContent.includes(marker));
+  document.querySelector('.message-results button').click();
+  await wait(() => scroller.querySelector('.msg-row:focus')?.textContent.includes(marker) &&
+    scroller.querySelectorAll('.msg-row').length <= 96);
+  const target = scroller.querySelector('.msg-row:focus').getBoundingClientRect();
+  const viewport = scroller.getBoundingClientRect();
+  if (target.top < viewport.top || target.top >= viewport.bottom) throw new Error('查找后未跳到离屏消息');
   return { maxShift, last, rows: scroller.querySelectorAll('.msg-row').length };
 }
 
