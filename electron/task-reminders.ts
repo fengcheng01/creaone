@@ -1,4 +1,8 @@
-import type { TaskNavigationTarget, TaskNotificationSettings } from '../src/shared/contract.ts';
+import type {
+  TaskNavigationTarget,
+  TaskNotificationQuietHours,
+  TaskNotificationSettings
+} from '../src/shared/contract.ts';
 
 export type TaskReminderOutcome = 'completed' | 'failed';
 export interface TaskReminderRecord extends TaskNavigationTarget {
@@ -6,16 +10,54 @@ export interface TaskReminderRecord extends TaskNavigationTarget {
   outcome: TaskReminderOutcome;
 }
 
-/** 校验界面传入的成功与失败通知偏好，缺失字段或非布尔值都视为无效。 */
+function normalizeClock(value: unknown) {
+  return typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(value) ? value : undefined;
+}
+
+function normalizeQuietHours(value: unknown): TaskNotificationQuietHours | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.enabled !== 'boolean') return undefined;
+  const start = normalizeClock(record.start);
+  const end = normalizeClock(record.end);
+  if (!start || !end) return undefined;
+  return { enabled: record.enabled, start, end };
+}
+
+/** 校验界面传入的成功、失败与勿扰时段偏好，旧版两项设置仍然兼容。 */
 export function normalizeTaskNotificationSettings(value: unknown): TaskNotificationSettings | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
   if (typeof record.completed !== 'boolean' || typeof record.failed !== 'boolean') return undefined;
-  return { completed: record.completed, failed: record.failed };
+  if (record.quietHours === undefined) return { completed: record.completed, failed: record.failed };
+  const quietHours = normalizeQuietHours(record.quietHours);
+  if (!quietHours) return undefined;
+  return { completed: record.completed, failed: record.failed, quietHours };
 }
 
 function outcomeEnabled(outcome: TaskReminderOutcome, settings: TaskNotificationSettings) {
   return outcome === 'failed' ? settings.failed : settings.completed;
+}
+
+function clockMinutes(value: string) {
+  const [hours, minutes] = value.split(':').map(Number);
+  return hours * 60 + minutes;
+}
+
+/** 按主进程本地时间判断是否处于任务结果勿扰时段，开始与结束相同视为未生效。 */
+export function isTaskNotificationQuiet(
+  settings: TaskNotificationSettings,
+  now: Date = new Date(),
+) {
+  const quietHours = settings.quietHours;
+  if (!quietHours?.enabled) return false;
+  const start = clockMinutes(quietHours.start);
+  const end = clockMinutes(quietHours.end);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start === end) return false;
+  const current = now.getHours() * 60 + now.getMinutes();
+  return start < end
+    ? current >= start && current < end
+    : current >= start || current < end;
 }
 
 /** 后台结果只保留尚未展示的结束事件，避免重复事件、重复投递和回到工作台后的误提醒。 */
@@ -30,10 +72,15 @@ export class TaskReminderState {
     if (oldest !== undefined) this.seen.delete(oldest);
   }
 
-  record(record: TaskReminderRecord, background: boolean, settings: TaskNotificationSettings) {
+  record(
+    record: TaskReminderRecord,
+    background: boolean,
+    settings: TaskNotificationSettings,
+    now: Date = new Date(),
+  ) {
     if (this.seen.has(record.key) || this.unseen.has(record.key)) return;
     this.remember(record.key);
-    if (!background || !outcomeEnabled(record.outcome, settings)) return;
+    if (!background || !outcomeEnabled(record.outcome, settings) || isTaskNotificationQuiet(settings, now)) return;
     this.unseen.set(record.key, {
       key: record.key,
       outcome: record.outcome,
@@ -48,15 +95,16 @@ export class TaskReminderState {
     this.unseen.clear();
   }
 
-  /** 关闭某一类提醒后，丢弃尚未发送的同类结果，不影响仍启用的另一类。 */
-  retainEnabled(settings: TaskNotificationSettings) {
+  /** 关闭提醒或进入勿扰时段后，丢弃不再应发送的待提醒结果。 */
+  retainEnabled(settings: TaskNotificationSettings, now: Date = new Date()) {
+    const quiet = isTaskNotificationQuiet(settings, now);
     for (const [key, entry] of this.unseen) {
-      if (!outcomeEnabled(entry.outcome, settings)) this.unseen.delete(key);
+      if (quiet || !outcomeEnabled(entry.outcome, settings)) this.unseen.delete(key);
     }
   }
 
-  shouldNotify(background: boolean, settings: TaskNotificationSettings) {
-    if (!background || this.unseen.size === 0) return false;
+  shouldNotify(background: boolean, settings: TaskNotificationSettings, now: Date = new Date()) {
+    if (!background || this.unseen.size === 0 || isTaskNotificationQuiet(settings, now)) return false;
     for (const entry of this.unseen.values()) {
       if (outcomeEnabled(entry.outcome, settings)) return true;
     }

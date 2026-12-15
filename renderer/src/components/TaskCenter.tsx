@@ -4,7 +4,7 @@ import {
 } from "lucide-react";
 import type {
   Input, MessageQueue, MessageQueueItem, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord,
-  TaskNavigationTarget, TaskNotificationSettings
+  TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings
 } from "../../../src/shared/contract.ts";
 import {
   summarizeTaskHistory,
@@ -32,6 +32,7 @@ import {
   taskBudgets
 } from "../utils/taskActivity";
 import {
+  DEFAULT_TASK_QUIET_HOURS,
   readTaskNotificationSettings,
   writeTaskNotificationSettings
 } from "../utils/taskNotifications";
@@ -564,6 +565,20 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     });
   };
 
+  const updateTaskQuietHours = (patch: Partial<TaskNotificationQuietHours>) => {
+    setTaskNotify(current => {
+      const next = {
+        ...current,
+        quietHours: {
+          ...(current.quietHours ?? DEFAULT_TASK_QUIET_HOURS),
+          ...patch,
+        },
+      };
+      writeTaskNotificationSettings(next);
+      return next;
+    });
+  };
+
   const sendTestNotification = async () => {
     if (testingNotification) return;
     setTestingNotification(true);
@@ -867,6 +882,34 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                   onChange={(event) => updateTaskNotify({ completed: event.target.checked })} />
                 后台任务完成时发送桌面通知
               </label>}
+              {window.creaoneHost?.setTaskNotifications && <label>
+                <input type="checkbox" checked={taskNotify.quietHours?.enabled ?? false}
+                  onChange={(event) => updateTaskQuietHours({ enabled: event.target.checked })} />
+                勿扰时段不发送任务结果通知
+              </label>}
+              {window.creaoneHost?.setTaskNotifications && taskNotify.quietHours?.enabled && (
+                <span className="task-quiet-hours">
+                  <input type="time" aria-label="勿扰开始时间" value={taskNotify.quietHours.start}
+                    onChange={(event) => {
+                      if (/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(event.target.value)) {
+                        updateTaskQuietHours({ start: event.target.value });
+                      }
+                    }} />
+                  <span>至</span>
+                  <input type="time" aria-label="勿扰结束时间" value={taskNotify.quietHours.end}
+                    onChange={(event) => {
+                      if (/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(event.target.value)) {
+                        updateTaskQuietHours({ end: event.target.value });
+                      }
+                    }} />
+                  <small className={taskNotify.quietHours.start === taskNotify.quietHours.end
+                    ? "task-notification-warning" : ""}>
+                    {taskNotify.quietHours.start === taskNotify.quietHours.end
+                      ? "开始和结束相同，勿扰时段不会生效"
+                      : "按本机时间生效，跨午夜可用，静默期间不补发"}
+                  </small>
+                </span>
+              )}
             </div>
             {(window.creaoneHost?.notifyTest || notificationSupported === false) && (
               <div className="task-notification-actions">

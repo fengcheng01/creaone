@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_TASK_QUIET_HOURS,
   LEGACY_TASK_NOTIFICATION_KEY,
   readTaskNotificationSettings,
   TASK_NOTIFICATION_COMPLETED_KEY,
   TASK_NOTIFICATION_FAILED_KEY,
+  TASK_NOTIFICATION_QUIET_ENABLED_KEY,
+  TASK_NOTIFICATION_QUIET_END_KEY,
+  TASK_NOTIFICATION_QUIET_START_KEY,
   writeTaskNotificationSettings,
 } from '../src/utils/taskNotifications.ts';
 
@@ -20,10 +24,14 @@ function storage(initial = {}) {
 
 test('旧版合并开关会迁移为成功与失败分别开启或关闭', () => {
   const legacyOn = storage({ [LEGACY_TASK_NOTIFICATION_KEY]: '1' });
-  assert.deepEqual(readTaskNotificationSettings(legacyOn), { completed: true, failed: true });
+  assert.deepEqual(readTaskNotificationSettings(legacyOn), {
+    completed: true, failed: true, quietHours: DEFAULT_TASK_QUIET_HOURS,
+  });
 
   const legacyOff = storage({ [LEGACY_TASK_NOTIFICATION_KEY]: '0' });
-  assert.deepEqual(readTaskNotificationSettings(legacyOff), { completed: false, failed: false });
+  assert.deepEqual(readTaskNotificationSettings(legacyOff), {
+    completed: false, failed: false, quietHours: DEFAULT_TASK_QUIET_HOURS,
+  });
 });
 
 test('新拆分键优先于旧版值，未设置的一类继续沿用旧版选择', () => {
@@ -31,18 +39,27 @@ test('新拆分键优先于旧版值，未设置的一类继续沿用旧版选�
     [LEGACY_TASK_NOTIFICATION_KEY]: '1',
     [TASK_NOTIFICATION_COMPLETED_KEY]: '0',
   });
-  assert.deepEqual(readTaskNotificationSettings(current), { completed: false, failed: true });
+  assert.deepEqual(readTaskNotificationSettings(current), {
+    completed: false, failed: true, quietHours: DEFAULT_TASK_QUIET_HOURS,
+  });
   assert.deepEqual(readTaskNotificationSettings(storage({ [TASK_NOTIFICATION_FAILED_KEY]: '1' })),
-    { completed: false, failed: true });
+    { completed: false, failed: true, quietHours: DEFAULT_TASK_QUIET_HOURS });
   assert.deepEqual(readTaskNotificationSettings(storage({ [TASK_NOTIFICATION_COMPLETED_KEY]: 'other' })),
-    { completed: false, failed: false });
+    { completed: false, failed: false, quietHours: DEFAULT_TASK_QUIET_HOURS });
 });
 
-test('保存拆分后的偏好并移除旧版键，存储异常时安全回退', () => {
+test('保存拆分后的偏好与勿扰时段并移除旧版键，存储异常时安全回退', () => {
   const current = storage({ [LEGACY_TASK_NOTIFICATION_KEY]: '1' });
-  writeTaskNotificationSettings({ completed: false, failed: true }, current);
+  writeTaskNotificationSettings({
+    completed: false,
+    failed: true,
+    quietHours: { enabled: true, start: '23:30', end: '06:45' },
+  }, current);
   assert.equal(current.value(TASK_NOTIFICATION_COMPLETED_KEY), '0');
   assert.equal(current.value(TASK_NOTIFICATION_FAILED_KEY), '1');
+  assert.equal(current.value(TASK_NOTIFICATION_QUIET_ENABLED_KEY), '1');
+  assert.equal(current.value(TASK_NOTIFICATION_QUIET_START_KEY), '23:30');
+  assert.equal(current.value(TASK_NOTIFICATION_QUIET_END_KEY), '06:45');
   assert.equal(current.value(LEGACY_TASK_NOTIFICATION_KEY), null);
 
   const broken = {
@@ -50,6 +67,29 @@ test('保存拆分后的偏好并移除旧版键，存储异常时安全回退',
     setItem() { throw new Error('storage unavailable'); },
     removeItem() { throw new Error('storage unavailable'); },
   };
-  assert.deepEqual(readTaskNotificationSettings(broken), { completed: false, failed: false });
+  assert.deepEqual(readTaskNotificationSettings(broken), {
+    completed: false, failed: false, quietHours: DEFAULT_TASK_QUIET_HOURS,
+  });
   assert.doesNotThrow(() => writeTaskNotificationSettings({ completed: true, failed: true }, broken));
+});
+
+test('勿扰时段读取有效时间，缺失或无效值回退默认，旧调用仍写入默认值', () => {
+  const current = storage({
+    [TASK_NOTIFICATION_QUIET_ENABLED_KEY]: '1',
+    [TASK_NOTIFICATION_QUIET_START_KEY]: '23:30',
+    [TASK_NOTIFICATION_QUIET_END_KEY]: '06:45',
+  });
+  assert.deepEqual(readTaskNotificationSettings(current).quietHours, {
+    enabled: true, start: '23:30', end: '06:45',
+  });
+  assert.deepEqual(readTaskNotificationSettings(storage({
+    [TASK_NOTIFICATION_QUIET_START_KEY]: '25:00',
+    [TASK_NOTIFICATION_QUIET_END_KEY]: 'bad',
+  })).quietHours, DEFAULT_TASK_QUIET_HOURS);
+
+  const legacyCaller = storage();
+  writeTaskNotificationSettings({ completed: true, failed: false }, legacyCaller);
+  assert.equal(legacyCaller.value(TASK_NOTIFICATION_QUIET_ENABLED_KEY), '0');
+  assert.equal(legacyCaller.value(TASK_NOTIFICATION_QUIET_START_KEY), DEFAULT_TASK_QUIET_HOURS.start);
+  assert.equal(legacyCaller.value(TASK_NOTIFICATION_QUIET_END_KEY), DEFAULT_TASK_QUIET_HOURS.end);
 });

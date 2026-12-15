@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeTaskNotificationSettings, TaskReminderState } from '../electron/task-reminders.ts';
+import {
+  isTaskNotificationQuiet,
+  normalizeTaskNotificationSettings,
+  TaskReminderState
+} from '../electron/task-reminders.ts';
 import { TaskResultTracker } from '../src/runtime/activity-results.ts';
 
 const both = { completed: true, failed: true };
@@ -78,6 +82,99 @@ test('通知偏好只接受两个布尔字段，缺失或错误类型会被拒�
   assert.equal(normalizeTaskNotificationSettings({ completed: 1, failed: false }), undefined);
   assert.equal(normalizeTaskNotificationSettings(null), undefined);
   assert.equal(normalizeTaskNotificationSettings([]), undefined);
+});
+
+test('勿扰时段支持同日与跨午夜，开始和结束相同时不静默', () => {
+  const at = (hour, minute) => new Date(2026, 11, 16, hour, minute);
+  const day = {
+    ...both,
+    quietHours: { enabled: true, start: '13:00', end: '14:00' },
+  };
+  assert.equal(isTaskNotificationQuiet(day, at(12, 59)), false);
+  assert.equal(isTaskNotificationQuiet(day, at(13, 0)), true);
+  assert.equal(isTaskNotificationQuiet(day, at(13, 59)), true);
+  assert.equal(isTaskNotificationQuiet(day, at(14, 0)), false);
+
+  const night = {
+    ...both,
+    quietHours: { enabled: true, start: '22:30', end: '06:15' },
+  };
+  assert.equal(isTaskNotificationQuiet(night, at(22, 29)), false);
+  assert.equal(isTaskNotificationQuiet(night, at(22, 30)), true);
+  assert.equal(isTaskNotificationQuiet(night, at(0, 0)), true);
+  assert.equal(isTaskNotificationQuiet(night, at(6, 14)), true);
+  assert.equal(isTaskNotificationQuiet(night, at(6, 15)), false);
+
+  assert.equal(isTaskNotificationQuiet({
+    ...both,
+    quietHours: { enabled: true, start: '08:00', end: '08:00' },
+  }, at(8, 0)), false);
+  assert.equal(isTaskNotificationQuiet({
+    ...both,
+    quietHours: { enabled: false, start: '13:00', end: '14:00' },
+  }, at(13, 30)), false);
+});
+
+test('勿扰期间的结果被记录为已处理，时段结束后不会补发旧结果', () => {
+  const reminders = new TaskReminderState();
+  const quiet = {
+    ...both,
+    quietHours: { enabled: true, start: '13:00', end: '14:00' },
+  };
+  const duringQuiet = new Date(2026, 11, 16, 13, 30);
+  const afterQuiet = new Date(2026, 11, 16, 14, 30);
+  const result = { key: 'turn:quiet', outcome: 'completed', sessionId: 's1' };
+
+  reminders.record(result, true, quiet, duringQuiet);
+  assert.equal(reminders.unseenCount, 0);
+  reminders.record(result, true, { ...both, quietHours: { ...quiet.quietHours, enabled: false } }, afterQuiet);
+  assert.equal(reminders.unseenCount, 0);
+});
+
+test('启用勿扰会清理尚未发送的提醒，其他结果仍可在时段外等待', () => {
+  const reminders = new TaskReminderState();
+  const morning = new Date(2026, 11, 16, 10, 0);
+  const night = new Date(2026, 11, 16, 23, 0);
+  const quiet = {
+    ...both,
+    quietHours: { enabled: true, start: '22:00', end: '08:00' },
+  };
+  reminders.record({ key: 'pending', outcome: 'completed', sessionId: 's1' }, true, both, morning);
+  assert.equal(reminders.unseenCount, 1);
+  reminders.retainEnabled(quiet, night);
+  assert.equal(reminders.unseenCount, 0);
+  assert.equal(reminders.shouldNotify(true, quiet, night), false);
+  const beforeQuiet = new Date(2026, 11, 16, 21, 0);
+  reminders.record({ key: 'daytime', outcome: 'failed', sessionId: 's2' }, true, quiet, beforeQuiet);
+  assert.equal(reminders.unseenCount, 1);
+  assert.equal(reminders.shouldNotify(true, quiet, beforeQuiet), true);
+});
+
+test('勿扰设置会严格校验开关与 HH:mm，旧版两项设置继续兼容', () => {
+  assert.deepEqual(normalizeTaskNotificationSettings({
+    completed: true,
+    failed: false,
+    quietHours: { enabled: true, start: '22:30', end: '06:15' },
+  }), {
+    completed: true,
+    failed: false,
+    quietHours: { enabled: true, start: '22:30', end: '06:15' },
+  });
+  assert.equal(normalizeTaskNotificationSettings({
+    completed: true,
+    failed: false,
+    quietHours: { enabled: true, start: '24:00', end: '06:15' },
+  }), undefined);
+  assert.equal(normalizeTaskNotificationSettings({
+    completed: true,
+    failed: false,
+    quietHours: { enabled: 'yes', start: '22:30', end: '06:15' },
+  }), undefined);
+  assert.equal(normalizeTaskNotificationSettings({
+    completed: true,
+    failed: false,
+    quietHours: null,
+  }), undefined);
 });
 
 test('运行时只把真实结束的轮次和编排转成结果信号，忽略停止、恢复中错误和中间阶段', () => {

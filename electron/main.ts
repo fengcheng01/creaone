@@ -26,7 +26,11 @@ import type { UpdateInstaller } from './update-installer.ts';
 import { createTrayLowMemoryController } from './tray-low-memory.ts';
 import type { TrayLowMemoryController } from './tray-low-memory.ts';
 import { ApprovalReminderState } from './approval-reminders.ts';
-import { normalizeTaskNotificationSettings, TaskReminderState } from './task-reminders.ts';
+import {
+  isTaskNotificationQuiet,
+  normalizeTaskNotificationSettings,
+  TaskReminderState
+} from './task-reminders.ts';
 import { normalizeTaskNavigationTarget, TaskNavigationState } from './task-navigation.ts';
 import type { TaskResultSignal } from '../src/runtime/activity-results.ts';
 import type { TaskNotificationSettings } from '../src/shared/contract.ts';
@@ -427,7 +431,11 @@ function syncTaskReminders(result?: TaskResultSignal) {
       taskReminders?.markActive();
       return;
     }
-    if (!taskReminders?.shouldNotify(stillBackground, taskNotificationSettings)) return;
+    const now = new Date();
+    if (!taskReminders?.shouldNotify(stillBackground, taskNotificationSettings, now)) {
+      if (isTaskNotificationQuiet(taskNotificationSettings, now)) taskReminders?.markActive();
+      return;
+    }
     const body = taskReminders.notificationBody();
     const target = taskReminders.notificationTarget();
     taskReminders.acknowledge();

@@ -1450,10 +1450,21 @@ export interface TaskNavigationTarget {
   approvalId?: string;
 }
 
+/** 后台任务结果通知的本地勿扰时段。 */
+export interface TaskNotificationQuietHours {
+  enabled: boolean;
+  /** 本地时间 HH:mm。 */
+  start: string;
+  /** 本地时间 HH:mm，允许早于开始时间以表示跨午夜。 */
+  end: string;
+}
+
 /** 后台任务通知偏好，分别控制成功完成和失败结果。 */
 export interface TaskNotificationSettings {
   completed: boolean;
   failed: boolean;
+  /** 只静默后台任务结果通知，不影响待审批提醒和手动测试通知。 */
+  quietHours?: TaskNotificationQuietHours;
 }
 
 export interface PendingApprovalRecord extends Turn {

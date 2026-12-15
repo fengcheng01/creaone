@@ -43,6 +43,25 @@
   margin-left: auto;
 }
 .task-notification-options label { white-space: nowrap; }
+.task-quiet-hours {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.task-quiet-hours input[type=time] {
+  width: 84px;
+  padding: 2px 5px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  background: var(--bg-shell);
+  color: var(--text-primary);
+  color-scheme: light dark;
+  font: inherit;
+}
+.task-quiet-hours small { flex-basis: 100%; color: var(--text-muted); }
 .task-notification-actions {
   flex: 1 0 100%;
   display: flex;
