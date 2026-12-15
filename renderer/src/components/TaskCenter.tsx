@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, History, ListTodo, X } from "lucide-react";
+import { ArrowUpRight, History, ListTodo, Pause, Play, X } from "lucide-react";
 import type { SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord } from "../../../src/shared/contract.ts";
 import {
   summarizeTaskHistory,
@@ -11,7 +11,14 @@ import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import { formatStepTime } from "../utils/chatUi";
 import { resolveWorkflowCurrentPhaseLabel } from "../utils/orchestration";
-import { issueLabels, summarizeActivity, taskActivityPollInterval, taskBudgets } from "../utils/taskActivity";
+import {
+  issueLabels,
+  queueActionMeta,
+  queueActivitySummary,
+  summarizeActivity,
+  taskActivityPollInterval,
+  taskBudgets
+} from "../utils/taskActivity";
 import "../styles/tasks.css";
 
 type Status = SessionActivity["status"];
@@ -135,6 +142,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [history, setHistory] = useState<TaskHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyStale, setHistoryStale] = useState(false);
+  const [queueBusy, setQueueBusy] = useState<string | null>(null);
   const [notify, setNotify] = useState(() => localStorage.getItem(notificationKey) === "1");
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
   const [target, setTarget] = useState<SessionActivity | null>(null);
@@ -294,6 +302,42 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     if (row.workflowId) openOrchestratorStudio("runtime", null, row.workflowId);
   };
 
+  const toggleQueue = async (row: SessionActivity) => {
+    const action = queueActionMeta(row, Boolean(queueBusy));
+    if (!action || action.disabled || row.queueRevision === undefined) return;
+    setQueueBusy(row.sessionId);
+    try {
+      const next = await apiClient.editQueue(row.sessionId, action.op === "pause"
+        ? { op: "pause", revision: row.queueRevision }
+        : { op: "resume", revision: row.queueRevision });
+      const refreshed = await apiClient.listActivity(visible).catch(() => null);
+      if (refreshed) {
+        setRows(previous => JSON.stringify(previous) === JSON.stringify(refreshed) ? previous : refreshed);
+        setStale(false);
+      } else {
+        setRows(previous => previous.map(item => item.sessionId !== row.sessionId ? item : {
+          ...item,
+          queueCount: next.items.length,
+          queueRevision: next.revision,
+          queuePaused: Boolean(next.paused),
+          queueWorkflowCount: next.items.filter(entry => entry.kind === "workflow").length,
+          ...(next.paused ? { queuePausedReason: next.paused } : { queuePausedReason: undefined })
+        }));
+      }
+      pushToast(action.op === "pause" ? "已暂停后台队列" : "已继续后台队列");
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "更新后台队列失败", "error");
+      try {
+        setRows(await apiClient.listActivity(visible));
+        setStale(false);
+      } catch {
+        setStale(true);
+      }
+    } finally {
+      setQueueBusy(null);
+    }
+  };
+
   return (
     <ActivityContext.Provider value={{ bySession, stale: stale || !online, open: () => {
       setView("current");
@@ -378,32 +422,46 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             {view === "current" ? (
               stale || !online ? <p>暂时无法同步，连接恢复后将自动更新。</p>
                 : shownCurrent.length === 0 ? <p>{filter === "all" ? "发送第一条消息后，可在这里跟踪进度。" : "没有符合条件的任务"}</p>
-                : shownCurrent.map((r) => (
-                <button key={r.sessionId} className="task-row" onClick={() => void jump(r)}>
-                  <span className={`task-state ${r.status}`}>{labels[r.status]}</span>
-                  <span>
-                    <strong>{r.session.title}</strong>
-                    <small>{r.session.workspaceName} · {r.approvalIds.length ? `${r.approvalIds.length} 项操作待确认`
-                      : r.recoveryCount ? `${r.recoveryCount} 项写入待核对`
-                      : r.workflowId ? resolveWorkflowCurrentPhaseLabel(r.workflowStatus) + (r.round ? ` · 第 ${r.round} 轮` : "")
-                      : r.activeWorkers ? `${r.activeWorkers} 个协同任务` : "对话"}
-                      {r.queueCount ? ` · ${r.queueCount} 条${r.queuePaused ? "已暂停" : "待发送"}` : null}</small>
-                    {(r.issue || r.usage) && <span className="task-detail">
-                      {r.issue && <em>{issueLabels[r.issue]}</em>}
-                      {r.usage && <span>{formatStepTime(r.usage.elapsedMs)} · {r.usage.calls} 次调用 · {(r.usage.inputTokens + r.usage.outputTokens).toLocaleString()} Token{r.usage.partialCalls ? "（部分）" : ""}</span>}
-                    </span>}
-                    {taskBudgets(r).map(({ name, percent }) => (
-                      <span className="task-budget" key={name}>
-                        {name}<progress aria-label={name} value={Math.min(percent, 100)} max={100} />{percent}%
-                      </span>
-                    ))}
-                  </span>
-                  <time dateTime={r.updatedAt}>{new Date(r.updatedAt).toLocaleString("zh-CN", {
-                    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"
-                  })}</time>
-                  <ArrowUpRight size={15} />
-                </button>
-              ))
+                : shownCurrent.map((r) => {
+                  const queue = queueActivitySummary(r);
+                  const action = queueActionMeta(r, Boolean(queueBusy));
+                  return (
+                    <div key={r.sessionId} className="task-row-shell">
+                      <button className="task-row" onClick={() => void jump(r)}>
+                        <span className={`task-state ${r.status}`}>{labels[r.status]}</span>
+                        <span>
+                          <strong>{r.session.title}</strong>
+                          <small>{r.session.workspaceName} · {r.approvalIds.length ? `${r.approvalIds.length} 项操作待确认`
+                            : r.recoveryCount ? `${r.recoveryCount} 项写入待核对`
+                            : r.workflowId ? resolveWorkflowCurrentPhaseLabel(r.workflowStatus) + (r.round ? ` · 第 ${r.round} 轮` : "")
+                            : r.activeWorkers ? `${r.activeWorkers} 个协同任务` : "对话"}
+                            {queue ? ` · ${queue.label}${queue.composition ? `（${queue.composition}）` : ""}` : null}</small>
+                          {queue?.reason && <span className="task-queue-reason" title={queue.reason}>{queue.reason}</span>}
+                          {(r.issue || r.usage) && <span className="task-detail">
+                            {r.issue && <em>{issueLabels[r.issue]}</em>}
+                            {r.usage && <span>{formatStepTime(r.usage.elapsedMs)} · {r.usage.calls} 次调用 · {(r.usage.inputTokens + r.usage.outputTokens).toLocaleString()} Token{r.usage.partialCalls ? "（部分）" : ""}</span>}
+                          </span>}
+                          {taskBudgets(r).map(({ name, percent }) => (
+                            <span className="task-budget" key={name}>
+                              {name}<progress aria-label={name} value={Math.min(percent, 100)} max={100} />{percent}%
+                            </span>
+                          ))}
+                        </span>
+                        <time dateTime={r.updatedAt}>{new Date(r.updatedAt).toLocaleString("zh-CN", {
+                          month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"
+                        })}</time>
+                        <ArrowUpRight size={15} />
+                      </button>
+                      {action && <button type="button" className={`task-queue-action ${r.queuePaused ? "paused" : ""}`}
+                        disabled={action.disabled} title={action.title}
+                        aria-label={`${action.label}：${r.session.title}`}
+                        onClick={() => void toggleQueue(r)}>
+                        {action.op === "resume" ? <Play size={13} /> : <Pause size={13} />}
+                        <span>{queueBusy === r.sessionId ? "更新中…" : action.label}</span>
+                      </button>}
+                    </div>
+                  );
+                })
             ) : !online && !history ? <p>连接运行时后可读取任务历史。</p>
               : historyLoading && !history ? <p>正在读取任务历史…</p>
               : historyStale && !history ? <p>暂时无法读取任务历史，稍后会自动重试。</p>

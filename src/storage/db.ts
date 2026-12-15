@@ -777,7 +777,8 @@ export class Store extends DatabaseConnection {
       turnUsage?: string; workflowUsage?: string;
       aborted: number; interrupted: number; limited: number; workflowId: string | null;
       workflowAt: string | null; workflowStatus: WorkflowRunStatus | null; workflowTurn: string | null;
-      queueCount: number | null; queuePaused: number; workflowInterrupted: number; activeWorkers: number; recoveryCount: number; updatedAt: string;
+      queueCount: number | null; queueRevision: number | null; queuePausedReason: string | null;
+      queueWorkflowCount: number; workflowInterrupted: number; activeWorkers: number; recoveryCount: number; updatedAt: string;
     };
     const rows = this.all<Row>(`
       SELECT s.id AS sessionId, s.updated_at AS updatedAt, e.type AS eventType, e.created_at AS eventAt,
@@ -786,7 +787,11 @@ export class Store extends DatabaseConnection {
         w.id AS workflowId, w.updated_at AS workflowAt, w.status AS workflowStatus, w.turn_id AS workflowTurn,
         w.round AS round, w.error_message AS workflowMessage, e.payload_json ->> 'message' AS message,
         ${activeElapsed ? 'tu.usage_json AS turnUsage, wu.usage_json AS workflowUsage,' : ''}
-        w.error_message = ? AS workflowInterrupted, q.item_count AS queueCount, q.paused IS NOT NULL AS queuePaused,
+        w.error_message = ? AS workflowInterrupted, q.item_count AS queueCount, q.revision AS queueRevision,
+        q.paused AS queuePausedReason,
+        CASE WHEN q.item_count > 0 AND json_valid(q.items_json)
+          THEN (SELECT count(*) FROM json_each(q.items_json) WHERE json_extract(value, '$.kind')='workflow')
+          ELSE 0 END AS queueWorkflowCount,
         (SELECT count(*) FROM file_writes WHERE session_id=s.id AND needs_review=1) AS recoveryCount,
         (SELECT count(*) FROM agent_tasks WHERE session_id=s.id AND status IN ('queued','running')) AS activeWorkers
       FROM sessions s
@@ -817,7 +822,7 @@ export class Store extends DatabaseConnection {
       else if (eventType === 'turn_completed') status = row.aborted ? 'cancelled' : row.limited ? 'failed' : 'completed';
       else if (row.queueCount) status = 'paused';
       else continue;
-      if (row.queuePaused && status === 'completed') status = 'paused';
+      if (row.queuePausedReason && status === 'completed') status = 'paused';
       const turnId = workflow ? row.workflowTurn : row.turnId;
       const json = workflow ? row.workflowUsage : row.turnUsage;
       let usage: SessionActivity['usage'];
@@ -831,7 +836,13 @@ export class Store extends DatabaseConnection {
           : activityIssue(workflow ? row.workflowMessage : row.message, Boolean(workflow));
       result.push({ sessionId, status, approvalIds, activeWorkers, recoveryCount: row.recoveryCount,
         ...(issue ? { issue } : {}), ...(usage ? { usage } : {}),
-        ...(row.queueCount ? { queueCount: row.queueCount, queuePaused: Boolean(row.queuePaused) } : {}),
+        ...(row.queueCount ? {
+          queueCount: row.queueCount,
+          queueRevision: row.queueRevision ?? 0,
+          queuePaused: Boolean(row.queuePausedReason),
+          queueWorkflowCount: row.queueWorkflowCount,
+          ...(row.queuePausedReason ? { queuePausedReason: row.queuePausedReason } : {})
+        } : {}),
         ...(workflow && row.workflowId && workflowStatus ? { workflowId: row.workflowId, workflowStatus, round: row.round } : {}),
         updatedAt: (workflow ? row.workflowAt : row.eventAt) ?? row.updatedAt });
     }

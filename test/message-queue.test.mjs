@@ -328,7 +328,7 @@ test('队列上限拒绝多余指令，重启后非空队列暂停，删除会�
 });
 
 test('旧数据库队列项缺少 kind 时仍按普通消息读取和编辑', async t => {
-  const { databasePath, path, get, edit } = await fixture(t);
+  const { api, databasePath, path, get, edit } = await fixture(t);
   const sessionId = path.slice('/sessions/'.length);
   const legacy = [{ id: 'legacy-item', input: { content: '旧版队列消息', permissionMode: 'standard' } }];
   const db = new DatabaseSync(databasePath);
@@ -341,6 +341,11 @@ test('旧数据库队列项缺少 kind 时仍按普通消息读取和编辑', as
   const queue = await get();
   assert.equal(queue.items[0].kind, 'message');
   assert.equal(queue.items[0].input.content, '旧版队列消息');
+  const [activity] = await api('/activity');
+  assert.equal(activity.queueCount, 1);
+  assert.equal(activity.queueRevision, 1);
+  assert.equal(activity.queueWorkflowCount, 0);
+  assert.equal(activity.queuePaused, false);
   const empty = await edit(queue, 'remove', { id: 'legacy-item' });
   assert.deepEqual(empty.items, []);
 });

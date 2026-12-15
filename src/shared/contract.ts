@@ -1403,7 +1403,10 @@ export interface SessionActivity {
   round?: number;
   issue?: 'interrupted' | 'writes' | 'steps' | 'access' | 'timeout' | 'network' | 'quota' | 'context' | 'workflow' | 'execution';
   queueCount?: number;
+  queueRevision?: number;
   queuePaused?: boolean;
+  queuePausedReason?: string;
+  queueWorkflowCount?: number;
   recoveryCount: number;
   sessionId: string;
   status: 'pending' | 'running' | 'paused' | 'failed' | 'interrupted' | 'completed' | 'cancelled';

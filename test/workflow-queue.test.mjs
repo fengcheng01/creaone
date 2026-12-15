@@ -109,6 +109,12 @@ test('队列可编辑、调序、撤回并隔离；普通轮次结束后依次�
   await f.enqueueMessage('后续消息');
   const queued = await f.queue();
   assert.deepEqual(queued.items.map(item => item.kind), ['workflow', 'workflow', 'message']);
+  const [activity] = await f.api('/activity');
+  assert.equal(activity.queueCount, 3);
+  assert.equal(activity.queueWorkflowCount, 2);
+  assert.equal(activity.queueRevision, queued.revision);
+  assert.equal(activity.queuePaused, false);
+  assert.equal(activity.queuePausedReason, undefined);
   const other = await f.newSession('隔离会话');
   assert.deepEqual((await f.api('/sessions/' + other.id + '/queue')).items, []);
 
@@ -202,6 +208,11 @@ test('手动停止编排会保留后续队列并暂停，确认后才继续下�
   const paused = await f.queue();
   assert.match(paused.paused, /编排已停止/u);
   assert.deepEqual(paused.items.map(item => item.input.content), ['停止后不自动发送', '编排运行中新增']);
+  const [activity] = await f.api('/activity');
+  assert.equal(activity.queueCount, 2);
+  assert.equal(activity.queueRevision, paused.revision);
+  assert.equal(activity.queuePaused, true);
+  assert.match(activity.queuePausedReason, /编排已停止/u);
   assert.equal(f.seen.some(task => task === '停止后不自动发送'), false);
 
   await f.editQueue(paused, 'resume');

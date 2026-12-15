@@ -76,9 +76,36 @@
   border-block: 1px solid var(--border-hairline);
 }
 .task-rows p { text-align: center; color: var(--text-secondary); padding: 48px 8px; }
+.task-row-shell { display: flex; align-items: stretch; gap: 4px; border-radius: 9px; }
+.task-row-shell .task-row { flex: 1; min-width: 0; }
 .task-row { text-align: left; width: 100%; border-radius: 9px; padding: 12px; gap: 14px; color: var(--text-primary); }
 .task-row .task-state { width: 48px; font-size: 12px; }
 .task-row > span:nth-child(2) { flex: 1; min-width: 0; }
+.task-queue-action {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 82px;
+  padding: 0 10px;
+  border-radius: 9px;
+  color: var(--accent);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.task-queue-action.paused { color: var(--amber); }
+.task-queue-action:hover:enabled { background: var(--bg-hover); }
+.task-queue-action:disabled { opacity: 0.55; cursor: not-allowed; }
+.task-queue-reason {
+  display: block;
+  margin-top: 4px;
+  color: var(--amber);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .task-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -129,6 +156,11 @@
   .task-history-controls { align-items: flex-start; flex-wrap: wrap; }
   .task-history-controls [role=status] { margin-left: 0; }
   .task-row time { display: none; }
+}
+@media (max-width: 520px) {
+  .task-row-shell { gap: 2px; }
+  .task-queue-action { min-width: 0; padding: 0 8px; }
+  .task-queue-action span { display: none; }
 }
 .task-row strong, .task-row small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .task-row strong { font-weight: 550; font-size: 14px; }

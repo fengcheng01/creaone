@@ -41,3 +41,40 @@ export function taskBudgets({ usage, status }: SessionActivity) {
     ...item, percent: Math.floor(item.used / item.limit * 100)
   }));
 }
+
+export function queueActivitySummary(row: SessionActivity) {
+  if (!row.queueCount) return null;
+  const workflows = Math.max(0, Math.min(row.queueCount, row.queueWorkflowCount ?? 0));
+  const messages = row.queueCount - workflows;
+  const composition = [
+    workflows ? `${workflows} 个编排` : "",
+    messages ? `${messages} 条消息` : ""
+  ].filter(Boolean).join(" · ");
+  return {
+    label: `${row.queueCount} 条${row.queuePaused ? "已暂停" : "待发送"}`,
+    composition,
+    reason: row.queuePaused ? (row.queuePausedReason?.trim() || "") : ""
+  };
+}
+
+export function queueActionMeta(row: SessionActivity, busy = false) {
+  if (!row.queueCount) return null;
+  if (row.queuePaused) {
+    const approvalBlocked = row.status === "pending" || row.approvalIds.length > 0;
+    const instructionBlocked = row.queuePausedReason?.includes("本轮补充未送达") ?? false;
+    return {
+      op: "resume" as const,
+      label: "继续队列",
+      disabled: busy || approvalBlocked || instructionBlocked || row.queueRevision === undefined,
+      title: approvalBlocked ? "请先处理待确认操作"
+        : instructionBlocked ? "请先在会话中转为排队或撤回"
+          : row.queuePausedReason?.trim() || "继续执行该会话的待发队列"
+    };
+  }
+  return {
+    op: "pause" as const,
+    label: "暂停队列",
+    disabled: busy || row.queueRevision === undefined,
+    title: busy ? "正在更新队列" : "暂停该会话的后续待发项"
+  };
+}

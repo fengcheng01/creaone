@@ -4,7 +4,13 @@ import {
   isTaskHistoryRange, summarizeTaskHistory, taskHistoryRangeMs, taskHistoryTrend
 } from "../../common/task-history.ts";
 import {
-  TASK_ACTIVITY_FALLBACK_POLL_MS, TASK_ACTIVITY_POLL_MS, summarizeActivity, taskActivityPollInterval, taskBudgets
+  TASK_ACTIVITY_FALLBACK_POLL_MS,
+  TASK_ACTIVITY_POLL_MS,
+  queueActionMeta,
+  queueActivitySummary,
+  summarizeActivity,
+  taskActivityPollInterval,
+  taskBudgets
 } from "../src/utils/taskActivity.ts";
 
 const usage = { elapsedMs: 5000, inputTokens: 10, outputTokens: 15, calls: 2, partialCalls: 0, tokenLimit: 100, timeLimitMs: 0 };
@@ -95,4 +101,32 @@ test("任务中心打开时实时刷新，关闭面板后桌面端的事件通�
   assert.equal(taskActivityPollInterval(true, false), TASK_ACTIVITY_POLL_MS);
   assert.equal(taskActivityPollInterval(false, true), null);
   assert.equal(taskActivityPollInterval(false, false), TASK_ACTIVITY_FALLBACK_POLL_MS);
+});
+
+test("任务中心显示后台队列组成与暂停原因，并按审批状态控制继续操作", () => {
+  const base = {
+    sessionId: "s1", status: "paused", updatedAt: "2026-12-15T10:00:00.000Z",
+    recoveryCount: 0, approvalIds: [], activeWorkers: 0, queueRevision: 4
+  };
+  const paused = {
+    ...base, queueCount: 3, queueWorkflowCount: 2, queuePaused: true, queuePausedReason: "编排已停止"
+  };
+  assert.deepEqual(queueActivitySummary(paused), {
+    label: "3 条已暂停", composition: "2 个编排 · 1 条消息", reason: "编排已停止"
+  });
+  assert.equal(queueActivitySummary({ ...base, queueCount: 0 }), null);
+  assert.deepEqual(queueActionMeta(paused), {
+    op: "resume", label: "继续队列", disabled: false, title: "编排已停止"
+  });
+  assert.equal(queueActionMeta({ ...paused, status: "pending", approvalIds: ["a1"] }).disabled, true);
+  assert.equal(queueActionMeta(paused, true).disabled, true);
+  const missed = { ...paused, queuePausedReason: "本轮补充未送达，请转为排队或撤回" };
+  assert.equal(queueActionMeta(missed).disabled, true);
+  assert.equal(queueActionMeta(missed).title, "请先在会话中转为排队或撤回");
+  assert.deepEqual(queueActionMeta({
+    ...base, status: "running", queueCount: 1, queueWorkflowCount: 0, queuePaused: false
+  }), {
+    op: "pause", label: "暂停队列", disabled: false, title: "暂停该会话的后续待发项"
+  });
+  assert.equal(queueActionMeta({ ...base, queueCount: 0 }), null);
 });
