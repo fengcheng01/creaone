@@ -5001,6 +5001,11 @@ html[data-theme="dark"] .harness-badge.tone-acp {
 .harness-card.active-harness {
   border-color: var(--accent);
 }
+.harness-toolbar, .harness-card > .ext-top { flex-wrap: wrap; }
+.harness-card > .ext-top .btn { padding: 4px 9px; font-size: 11.5px; }
+.harness-details:not([hidden]) { display: flex; flex-direction: column; gap: 10px; }
+.harness-path { color: var(--text-secondary); font-size: 11.5px; overflow-wrap: anywhere; }
+.harness-path > span:first-child { margin-right: 6px; }
 
 .harness-status-pill {
   display: inline-flex;
@@ -5068,58 +5073,20 @@ html[data-theme="dark"] .harness-badge.tone-acp {
   background: var(--bg-elevated);
 }
 
-.harness-update-row {
+.harness-version {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 6px 9px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-shell);
-  border: 1px dashed var(--border-hairline);
-}
-
-.harness-update-badge {
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.harness-update-badge.tone-update { color: var(--amber); }
-.harness-update-badge.tone-latest { color: var(--green); }
-.harness-update-badge.tone-manual { color: var(--text-secondary); }
-.harness-update-badge.tone-unknown { color: var(--text-muted); }
-
-.harness-update-cmd {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  padding: 3px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-elevated);
   color: var(--text-secondary);
-  cursor: pointer;
-  font-size: 11px;
+  font-size: 12px;
 }
 
-.harness-update-cmd:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-.harness-update-cmd code {
-  font-family: var(--font-mono);
-  max-width: 260px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.harness-update-cmd span {
-  flex-shrink: 0;
-  font-weight: 600;
-}
+.harness-version code, .harness-version strong { font-family: var(--font-mono); }
+.harness-version strong { color: var(--amber); }
+.harness-version .btn { padding: 3px 9px; font-size: 12px; }
+.harness-update-cmd { color: var(--text-secondary); font-size: 11.5px; }
+.harness-update-cmd:hover { color: var(--accent); }
 
 .harness-form-grid {
   display: grid;

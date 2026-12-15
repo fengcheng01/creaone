@@ -122,6 +122,7 @@ export const HarnessesTab: React.FC = () => {
   // Agent 引擎版本更新探测结果（id -> 更新信息）与进行中状态
   const [harnessUpdates, setHarnessUpdates] = useState<Record<string, HarnessUpgradeInfo>>({});
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [openCards, setOpenCards] = useState<Record<string, boolean>>({});
   // 正在一键安装的引擎 id
   const [installingId, setInstallingId] = useState<HarnessId | null>(null);
 
@@ -381,7 +382,8 @@ export const HarnessesTab: React.FC = () => {
       if (list) {
         setHarnessUpdates(Object.fromEntries(list.map((item) => [item.id, item])));
         const upgradable = list.filter((item) => item.hasUpdate).length;
-        pushToast(upgradable > 0 ? `发现 ${upgradable} 个引擎有新版本` : "已完成版本检查（已是最新或需手动升级）");
+        const unknown = list.filter(item => item.status === "unknown").length;
+        pushToast(`检查完成，${upgradable} 个 Agent 有新版本${unknown ? `，${unknown} 个未能确认版本` : ""}`);
       }
     } finally {
       setCheckingUpdates(false);
@@ -389,35 +391,26 @@ export const HarnessesTab: React.FC = () => {
   };
 
   /** 一键安装未检测到的外部引擎，安装后自动重新探测 */
-  const handleInstall = async (id: HarnessId): Promise<boolean> => {
+  const handleInstall = async (id: HarnessId, upgrade = false): Promise<boolean> => {
     if (installingId) return false;
     setInstallingId(id);
     try {
-      return await installHarness(id);
+      const ok = await installHarness(id, upgrade);
+      if (ok) setHarnessUpdates(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => key !== id)));
+      return ok;
     } finally {
       setInstallingId(null);
-    }
-  };
-
-  /** 一键更新已有引擎到最新版本，完成后重新探测并刷新版本提示 */
-  const handleUpgrade = async (id: HarnessId) => {
-    const installed = await handleInstall(id);
-    if (!installed) return;
-    const list = await checkHarnessUpdates();
-    if (list) {
-      setHarnessUpdates(Object.fromEntries(list.map((item) => [item.id, item])));
     }
   };
 
   return (
     <>
       <div className="ext-card">
-        <div className="ext-top">
+        <div className="ext-top harness-toolbar">
           <div>
-            <strong>多 Agent 执行引擎与并发编排控制面</strong>
+            <strong>本机 Agent</strong>
             <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3, lineHeight: 1.5 }}>
-              支持在同一会话内自由切换 Master 执行引擎（CreaOne 内置 / Claude Code / Codex / 自定义本地 ACP 引擎）。
-              支持动态 MCP 注入的引擎可作为 Master 并发派单多 Worker 协作，并在编码区自动以独立 Git Worktree 隔离修改与一键合并。
+              检查 CLI 版本，展开详情可配置启动路径和默认模型。
             </div>
           </div>
           <div style={{ display: "flex", gap: 8, flexShrink: 0, alignItems: "center", flexWrap: "wrap" }}>
@@ -426,23 +419,23 @@ export const HarnessesTab: React.FC = () => {
               className={`btn ${addFormOpen ? "btn-subtle" : "btn-accent"}`}
               onClick={handleToggleAddForm}
             >
-              {addFormOpen ? "收起添加表单" : "➕ 添加 ACP 引擎"}
+              {addFormOpen ? "收起添加表单" : "添加 ACP 引擎"}
             </button>
             <button
               type="button"
               className="btn btn-subtle"
-              disabled={checkingUpdates}
+              disabled={checkingUpdates || installingId !== null || probingAll || !!probingHarnessId}
               onClick={() => void handleCheckUpdates()}
             >
-              {checkingUpdates ? "检查更新中…" : "🧭 检查 Agent 更新"}
+              {checkingUpdates ? "检查更新中…" : "检查 Agent 更新"}
             </button>
             <button
               type="button"
               className="btn btn-subtle"
-              disabled={probingAll || probingHarnessId !== null}
+              disabled={checkingUpdates || installingId !== null || probingAll || probingHarnessId !== null}
               onClick={() => void handleProbeAll()}
             >
-              {probingAll ? "检测中…" : "🔍 全部重新检测"}
+              {probingAll ? "检测中…" : "重新检测连接"}
             </button>
           </div>
         </div>
@@ -599,9 +592,11 @@ export const HarnessesTab: React.FC = () => {
         const isDeleting = deletingId === h.id;
         const isConfirmingDelete = confirmDeleteId === h.id;
         const isCurrent = activeHarness === h.id;
+        const expanded = !!openCards[h.id];
+        const update = harnessUpdates[h.id]?.currentVersion === h.version ? harnessUpdates[h.id] : undefined;
         const statusTone = !h.available ? "offline" : h.authenticated ? "ready" : "unauth";
         const statusLabel = !h.available
-          ? "未检测到"
+          ? h.executablePath ? "连接异常" : h.id === "zcode" && h.version ? "未安装桥接" : "未检测到"
           : h.authenticated
             ? "已就绪"
             : "未认证";
@@ -613,48 +608,30 @@ export const HarnessesTab: React.FC = () => {
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <span className={`harness-dot ${statusTone}`} />
                   <strong style={{ fontSize: 13.5 }}>{h.name}</strong>
-                  {isAcpProtocol ? (
-                    <>
-                      <span className="harness-badge tone-acp">ACP</span>
-                      <span className="harness-id-code">{h.id}</span>
-                    </>
-                  ) : (
-                    <span className={`harness-badge tone-${meta.badgeTone}`}>{h.id}</span>
-                  )}
+                  {isAcpProtocol && <span className="harness-badge tone-acp">ACP</span>}
                   <span className={`harness-status-pill ${statusTone}`}>{statusLabel}</span>
-                  {h.version && h.version !== "builtin" && (
-                    <span className="source-tag builtin">v{h.version}</span>
-                  )}
                   {isCurrent && <span className="source-tag local">当前会话使用中</span>}
                 </div>
-
-                <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                  {isNative ? (
-                    <span>运行模式：CreaOne 内置 AgentLoop（支持全量办公导出、工作浏览器与文件快照）</span>
-                  ) : isAcpProtocol ? (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                      <span>
-                        启动命令：
-                        <code style={{ fontFamily: "var(--font-mono)" }}>
-                          {h.command || "-"} {(h.args ?? []).join(" ")}
-                        </code>
-                      </span>
-                      <span>
-                        探测路径：
-                        <code style={{ fontFamily: "var(--font-mono)" }}>
-                          {h.executablePath || "未探测到可执行文件"}
-                        </code>
-                      </span>
-                    </div>
-                  ) : (
-                    <span>
-                      探测路径：
-                      <code style={{ fontFamily: "var(--font-mono)" }}>
-                        {h.executablePath || "未探测到可执行文件"}
-                      </code>
-                    </span>
-                  )}
-                </div>
+                {!isNative && (h.version || update || h.id === "zcode") && (
+                  <div className="harness-version">
+                    <code>{h.version ? `v${h.version.replace(/^v/i, "")}` : h.executablePath ? "版本未知" : "未检测到 CLI"}</code>
+                    {update?.hasUpdate && <strong>→ {update.latestVersion}</strong>}
+                    {update?.canUpgrade && (
+                      <button type="button" className="btn btn-accent"
+                        title={update.upgradeCommand ?? undefined}
+                        disabled={checkingUpdates || installingId !== null || isProbing || isDeleting || isSaving}
+                        onClick={() => void handleInstall(h.id, true)}>
+                        {installingId === h.id ? "升级中…" : "一键升级"}
+                      </button>
+                    )}
+                    {update?.status === "latest" && <span>已是最新</span>}
+                    {update?.note && update.status !== "missing" && <span>{update.note}</span>}
+                    {update?.hasUpdate && update.upgradeCommand && (
+                      <button type="button" className="harness-update-cmd" title={update.upgradeCommand}
+                        onClick={() => void handleCopyUpgrade(update.upgradeCommand!)}>复制命令</button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center", flexWrap: "wrap" }}>
@@ -669,25 +646,30 @@ export const HarnessesTab: React.FC = () => {
                     设为当前引擎
                   </button>
                 )}
-                {!h.available && INSTALLABLE_HARNESS_IDS.has(h.id) && (
+                {!h.executablePath && INSTALLABLE_HARNESS_IDS.has(h.id) && (
                   <button
                     type="button"
                     className="btn btn-accent"
                     style={{ fontSize: 11.5, padding: "4px 9px" }}
-                    disabled={installingId !== null || isProbing || isDeleting}
+                    disabled={checkingUpdates || installingId !== null || isProbing || isDeleting}
                     onClick={() => void handleInstall(h.id)}
                   >
-                    {installingId === h.id ? "安装中…" : "⚡ 一键安装"}
+                    {installingId === h.id ? "安装中…" : h.id === "zcode" ? "安装 ACP 桥接" : "一键安装"}
                   </button>
                 )}
                 <button
                   type="button"
                   className="btn btn-subtle"
                   style={{ fontSize: 11.5, padding: "4px 9px" }}
-                  disabled={isProbing || probingAll || isDeleting}
+                  disabled={checkingUpdates || installingId !== null || isProbing || probingAll || isDeleting}
                   onClick={() => void probeHarness(h.id)}
                 >
                   {isProbing ? "检测中…" : "重新检测"}
+                </button>
+                <button type="button" className="btn btn-subtle" aria-expanded={expanded}
+                  aria-controls={`harness-details-${h.id}`}
+                  onClick={() => setOpenCards(prev => ({ ...prev, [h.id]: !expanded }))}>
+                  {expanded ? "收起" : "详情"}
                 </button>
                 {isCustomAcp && (
                   isConfirmingDelete ? (
@@ -726,250 +708,231 @@ export const HarnessesTab: React.FC = () => {
               </div>
             </div>
 
-            {/* 未就绪或未认证时的原因提示 */}
-            {h.reason && (
-              <div className={`harness-reason-banner ${statusTone}`}>
-                <span>{!h.available ? "✕" : "⚠"} {h.reason}</span>
-              </div>
-            )}
-
-            {/* 能力矩阵标签 */}
-            <div className="harness-caps-row">
-              <span
-                className={`harness-cap-pill ${
-                  h.capabilities.canBeMaster && h.capabilities.canInjectMcp ? "on master-orch" : ""
-                }`}
-              >
-                {h.capabilities.canBeMaster && h.capabilities.canInjectMcp
-                  ? "✓ 支持 Master 编排（MCP 注入）"
-                  : "✕ 暂不支持 Master 编排"}
-              </span>
-              <span className={`harness-cap-pill ${h.capabilities.supportsResume ? "on" : ""}`}>
-                {h.capabilities.supportsResume ? "✓" : "✕"} 会话续接
-              </span>
-              <span className={`harness-cap-pill ${h.capabilities.supportsApprovals ? "on" : ""}`}>
-                {h.capabilities.supportsApprovals ? "✓" : "✕"} 审批穿透
-              </span>
-              <span className={`harness-cap-pill ${h.capabilities.supportsStreaming ? "on" : ""}`}>
-                {h.capabilities.supportsStreaming ? "✓" : "✕"} 实时流式
-              </span>
-              <span className={`harness-cap-pill ${h.capabilities.canInjectMcp ? "on" : ""}`}>
-                {h.capabilities.canInjectMcp ? "✓" : "✕"} MCP 注入
-              </span>
-              <span className={`harness-cap-pill ${h.capabilities.supportsOfficeAndBrowser ? "on" : ""}`}>
-                {h.capabilities.supportsOfficeAndBrowser ? "✓ 办公与工作浏览器" : "仅编码与终端工具"}
-              </span>
-            </div>
-
-            {/* Agent 版本更新提示（点击顶部「检查 Agent 更新」后展示，仅提示不自动安装） */}
-            {(() => {
-              const u = harnessUpdates[h.id];
-              if (!u) return null;
-              const toneClass =
-                u.status === "update-available"
-                  ? "tone-update"
-                  : u.status === "latest"
-                    ? "tone-latest"
-                    : u.status === "manual"
-                      ? "tone-manual"
-                      : "tone-unknown";
-              const text =
-                u.status === "update-available"
-                  ? `可升级：当前 ${u.currentVersion ?? "未知"} → 最新 ${u.latestVersion}`
-                  : u.status === "latest"
-                    ? `已是最新版本${u.latestVersion ? ` ${u.latestVersion}` : ""}`
-                    : u.status === "manual"
-                      ? u.note || "该引擎需按官方渠道手动升级"
-                      : "未能获取最新版本（可手动升级）";
-              return (
-                <div className="harness-update-row">
-                  <span className={`harness-update-badge ${toneClass}`}>{text}</span>
-                  {u.status === "update-available" && INSTALLABLE_HARNESS_IDS.has(h.id) && (
-                    <button
-                      type="button"
-                      className="btn btn-accent"
-                      style={{ fontSize: 11.5, padding: "4px 9px" }}
-                      disabled={installingId !== null || isStreaming || isProbing || isDeleting}
-                      onClick={() => void handleUpgrade(h.id)}
-                    >
-                      {installingId === h.id ? "更新中…" : "⬆ 一键更新"}
-                    </button>
-                  )}
-                  {u.upgradeCommand && (
-                    <button
-                      type="button"
-                      className="harness-update-cmd"
-                      title={`复制升级命令：${u.upgradeCommand}`}
-                      onClick={() => void handleCopyUpgrade(u.upgradeCommand as string)}
-                    >
-                      <code>{u.upgradeCommand}</code>
-                      <span>复制</span>
-                    </button>
-                  )}
-                </div>
-              );
-            })()}
-
-            {/* 外部引擎配置表单 */}
-            {!isNative && (
-              <div className="harness-form-grid">
-                {isCustomAcp && (
-                  <>
-                    <div className="form-group">
-                      <label className="form-label">引擎显示名称</label>
-                      <input
-                        type="text"
-                        className="form-input"
-                        value={draft.name}
-                        onChange={(e) => handleDraftFieldChange(h.id, "name", e.target.value)}
-                        placeholder="例如 Gemini CLI (ACP)"
-                      />
-                    </div>
-
-                    <div className="form-group">
-                      <label className="form-label">启动命令</label>
-                      <input
-                        type="text"
-                        className="form-input"
-                        value={draft.command}
-                        onChange={(e) => handleDraftFieldChange(h.id, "command", e.target.value)}
-                        placeholder="例如 gemini 或 opencode"
-                      />
-                    </div>
-
-                    <div className="form-group" style={{ gridColumn: "1 / -1" }}>
-                      <label className="form-label">启动参数（空格或逐行拆分）</label>
-                      <textarea
-                        className="form-textarea acp-args-textarea"
-                        rows={2}
-                        value={draft.argsText}
-                        onChange={(e) => handleDraftFieldChange(h.id, "argsText", e.target.value)}
-                        placeholder="例如 --experimental-acp"
-                      />
-                    </div>
-                  </>
+            <div id={`harness-details-${h.id}`} className="harness-details" hidden={!expanded}>
+              <div className="harness-path">
+                <span className={`harness-badge tone-${meta.badgeTone}`}>{h.id}</span>
+                {isNative ? (
+                  <span>运行模式：CreaOne 内置 AgentLoop（支持全量办公导出、工作浏览器与文件快照）</span>
+                ) : isAcpProtocol ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <span>
+                      启动命令：
+                      <code style={{ fontFamily: "var(--font-mono)" }}>
+                        {h.command || "-"} {(h.args ?? []).join(" ")}
+                      </code>
+                    </span>
+                    <span>
+                      探测路径：
+                      <code style={{ fontFamily: "var(--font-mono)" }}>
+                        {h.executablePath || "未探测到可执行文件"}
+                      </code>
+                    </span>
+                  </div>
+                ) : (
+                  <span>
+                    探测路径：
+                    <code style={{ fontFamily: "var(--font-mono)" }}>
+                      {h.executablePath || "未探测到可执行文件"}
+                    </code>
+                  </span>
                 )}
-
-                <div className="form-group">
-                  <label className="form-label">自定义可执行路径（留空则自动从 PATH / 命令探测）</label>
-                  <input
-                    type="text"
-                    className="form-input"
-                    value={draft.executablePath}
-                    onChange={(e) => handleDraftFieldChange(h.id, "executablePath", e.target.value)}
-                    placeholder={
-                      h.id === "claude-code"
-                        ? "例如 C:\\Users\\...\\npm\\claude.cmd 或 claude"
-                        : h.id === "codex"
-                          ? "例如 C:\\Users\\...\\npm\\codex.cmd 或 codex"
-                          : h.id === "deepseek-harness"
-                            ? "例如 C:\\Users\\...\\npm\\dsh.cmd 或 dsh"
-                            : h.id === "opencode"
-                              ? "例如 C:\\Users\\...\\npm\\opencode.cmd 或 opencode"
-                              : h.id === "antigravity"
-                                ? "例如 C:\\Users\\...\\agy\\bin\\agy.EXE 或 agy"
-                                : "可选：覆盖默认探测到的可执行文件绝对路径"
-                    }
-                  />
+              </div>
+              {/* 未就绪或未认证时的原因提示 */}
+              {h.reason && (
+                <div className={`harness-reason-banner ${statusTone}`}>
+                  <span>{!h.available ? "✕" : "⚠"} {h.reason}</span>
                 </div>
+              )}
 
-                <div className="form-group">
-                  <label className="form-label">默认模型</label>
-                  {h.models.length > 0 ? (
-                    <select
-                      className="form-select"
-                      value={draft.defaultModel}
-                      onChange={(e) => handleDraftFieldChange(h.id, "defaultModel", e.target.value)}
-                    >
-                      <option value="">跟随 CLI 默认配置</option>
-                      {h.models.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label || m.id}
-                          {typeof m.contextWindow === "number" && m.contextWindow > 0
-                            ? ` (${formatContextWindowTag(m.contextWindow)})`
-                            : ""}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
+              {/* 能力矩阵标签 */}
+              <div className="harness-caps-row">
+                <span
+                  className={`harness-cap-pill ${
+                    h.capabilities.canBeMaster && h.capabilities.canInjectMcp ? "on master-orch" : ""
+                  }`}
+                >
+                  {h.capabilities.canBeMaster && h.capabilities.canInjectMcp
+                    ? "✓ 支持 Master 编排（MCP 注入）"
+                    : "✕ 暂不支持 Master 编排"}
+                </span>
+                <span className={`harness-cap-pill ${h.capabilities.supportsResume ? "on" : ""}`}>
+                  {h.capabilities.supportsResume ? "✓" : "✕"} 会话续接
+                </span>
+                <span className={`harness-cap-pill ${h.capabilities.supportsApprovals ? "on" : ""}`}>
+                  {h.capabilities.supportsApprovals ? "✓" : "✕"} 审批穿透
+                </span>
+                <span className={`harness-cap-pill ${h.capabilities.supportsStreaming ? "on" : ""}`}>
+                  {h.capabilities.supportsStreaming ? "✓" : "✕"} 实时流式
+                </span>
+                <span className={`harness-cap-pill ${h.capabilities.canInjectMcp ? "on" : ""}`}>
+                  {h.capabilities.canInjectMcp ? "✓" : "✕"} MCP 注入
+                </span>
+                <span className={`harness-cap-pill ${h.capabilities.supportsOfficeAndBrowser ? "on" : ""}`}>
+                  {h.capabilities.supportsOfficeAndBrowser ? "✓ 办公与工作浏览器" : "仅编码与终端工具"}
+                </span>
+              </div>
+
+              {/* 外部引擎配置表单 */}
+              {!isNative && (
+                <div className="harness-form-grid">
+                  {isCustomAcp && (
+                    <>
+                      <div className="form-group">
+                        <label className="form-label">引擎显示名称</label>
+                        <input
+                          type="text"
+                          className="form-input"
+                          value={draft.name}
+                          onChange={(e) => handleDraftFieldChange(h.id, "name", e.target.value)}
+                          placeholder="例如 Gemini CLI (ACP)"
+                        />
+                      </div>
+
+                      <div className="form-group">
+                        <label className="form-label">启动命令</label>
+                        <input
+                          type="text"
+                          className="form-input"
+                          value={draft.command}
+                          onChange={(e) => handleDraftFieldChange(h.id, "command", e.target.value)}
+                          placeholder="例如 gemini 或 opencode"
+                        />
+                      </div>
+
+                      <div className="form-group" style={{ gridColumn: "1 / -1" }}>
+                        <label className="form-label">启动参数（空格或逐行拆分）</label>
+                        <textarea
+                          className="form-textarea acp-args-textarea"
+                          rows={2}
+                          value={draft.argsText}
+                          onChange={(e) => handleDraftFieldChange(h.id, "argsText", e.target.value)}
+                          placeholder="例如 --experimental-acp"
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  <div className="form-group">
+                    <label className="form-label">自定义可执行路径（留空则自动从 PATH / 命令探测）</label>
                     <input
                       type="text"
                       className="form-input"
-                      value={draft.defaultModel}
-                      onChange={(e) => handleDraftFieldChange(h.id, "defaultModel", e.target.value)}
-                      placeholder="留空则使用 CLI 默认模型"
+                      value={draft.executablePath}
+                      onChange={(e) => handleDraftFieldChange(h.id, "executablePath", e.target.value)}
+                      placeholder={
+                        h.id === "claude-code"
+                          ? "例如 C:\\Users\\...\\npm\\claude.cmd 或 claude"
+                          : h.id === "codex"
+                            ? "例如 C:\\Users\\...\\npm\\codex.cmd 或 codex"
+                            : h.id === "deepseek-harness"
+                              ? "例如 C:\\Users\\...\\npm\\dsh.cmd 或 dsh"
+                              : h.id === "opencode"
+                                ? "例如 C:\\Users\\...\\npm\\opencode.cmd 或 opencode"
+                                : h.id === "antigravity"
+                                  ? "例如 C:\\Users\\...\\agy\\bin\\agy.EXE 或 agy"
+                                  : "可选：覆盖默认探测到的可执行文件绝对路径"
+                      }
                     />
-                  )}
-                </div>
-
-                {isCustomAcp && (
-                  <div className="form-group" style={{ gridColumn: "1 / -1" }}>
-                    <label className="form-label">环境变量（密钥加密存储，仅脱敏展示已配置键名）</label>
-                    <div className="acp-env-keys-bar">
-                      {(h.envKeys ?? []).length > 0 ? (
-                        (h.envKeys ?? []).map((envKey) => {
-                          const markedRemove = draft.removedEnvKeys.includes(envKey);
-                          return (
-                            <span
-                              key={envKey}
-                              className={`acp-env-key-chip ${markedRemove ? "marked-remove" : ""}`}
-                            >
-                              <code>{envKey}=••••••</code>
-                              <button
-                                type="button"
-                                className="acp-env-key-remove"
-                                title={markedRemove ? "撤销移除" : "保存时删除该环境变量"}
-                                onClick={() => handleToggleRemoveEnvKey(h.id, envKey)}
-                              >
-                                {markedRemove ? "撤销" : "✕"}
-                              </button>
-                            </span>
-                          );
-                        })
-                      ) : (
-                        <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                          暂未配置自定义环境变量
-                        </span>
-                      )}
-                    </div>
-                    <textarea
-                      className="form-textarea acp-env-textarea"
-                      rows={2}
-                      value={draft.envText}
-                      onChange={(e) => handleDraftFieldChange(h.id, "envText", e.target.value)}
-                      placeholder="增量更新：每行一条 KEY=VALUE 新增或覆盖；留空值如 KEY= 表示删除该环境变量"
-                    />
-                    <div className="acp-env-hint">
-                      🔒 出于安全规范，已保存的密钥值绝不回传明文；若无需修改可留空。
-                    </div>
                   </div>
-                )}
 
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gridColumn: "1 / -1"
-                  }}
-                >
-                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {h.checkedAt
-                      ? `上次检测：${new Date(h.checkedAt).toLocaleString("zh-CN")}`
-                      : "尚未完成实时检测"}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-accent"
-                    style={{ padding: "5px 12px", fontSize: 12 }}
-                    disabled={isSaving || isDeleting}
-                    onClick={() => void handleSave(h)}
+                  <div className="form-group">
+                    <label className="form-label">默认模型</label>
+                    {h.models.length > 0 ? (
+                      <select
+                        className="form-select"
+                        value={draft.defaultModel}
+                        onChange={(e) => handleDraftFieldChange(h.id, "defaultModel", e.target.value)}
+                      >
+                        <option value="">跟随 CLI 默认配置</option>
+                        {h.models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label || m.id}
+                            {typeof m.contextWindow === "number" && m.contextWindow > 0
+                              ? ` (${formatContextWindowTag(m.contextWindow)})`
+                              : ""}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        className="form-input"
+                        value={draft.defaultModel}
+                        onChange={(e) => handleDraftFieldChange(h.id, "defaultModel", e.target.value)}
+                        placeholder="留空则使用 CLI 默认模型"
+                      />
+                    )}
+                  </div>
+
+                  {isCustomAcp && (
+                    <div className="form-group" style={{ gridColumn: "1 / -1" }}>
+                      <label className="form-label">环境变量（密钥加密存储，仅脱敏展示已配置键名）</label>
+                      <div className="acp-env-keys-bar">
+                        {(h.envKeys ?? []).length > 0 ? (
+                          (h.envKeys ?? []).map((envKey) => {
+                            const markedRemove = draft.removedEnvKeys.includes(envKey);
+                            return (
+                              <span
+                                key={envKey}
+                                className={`acp-env-key-chip ${markedRemove ? "marked-remove" : ""}`}
+                              >
+                                <code>{envKey}=••••••</code>
+                                <button
+                                  type="button"
+                                  className="acp-env-key-remove"
+                                  title={markedRemove ? "撤销移除" : "保存时删除该环境变量"}
+                                  onClick={() => handleToggleRemoveEnvKey(h.id, envKey)}
+                                >
+                                  {markedRemove ? "撤销" : "✕"}
+                                </button>
+                              </span>
+                            );
+                          })
+                        ) : (
+                          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                            暂未配置自定义环境变量
+                          </span>
+                        )}
+                      </div>
+                      <textarea
+                        className="form-textarea acp-env-textarea"
+                        rows={2}
+                        value={draft.envText}
+                        onChange={(e) => handleDraftFieldChange(h.id, "envText", e.target.value)}
+                        placeholder="增量更新：每行一条 KEY=VALUE 新增或覆盖；留空值如 KEY= 表示删除该环境变量"
+                      />
+                      <div className="acp-env-hint">
+                        🔒 出于安全规范，已保存的密钥值绝不回传明文；若无需修改可留空。
+                      </div>
+                    </div>
+                  )}
+
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gridColumn: "1 / -1"
+                    }}
                   >
-                    {isSaving ? "保存中…" : "💾 保存配置并重新探测"}
-                  </button>
+                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      {h.checkedAt
+                        ? `上次检测：${new Date(h.checkedAt).toLocaleString("zh-CN")}`
+                        : "尚未完成实时检测"}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-accent"
+                      style={{ padding: "5px 12px", fontSize: 12 }}
+                      disabled={isSaving || isDeleting}
+                      onClick={() => void handleSave(h)}
+                    >
+                      {isSaving ? "保存中…" : "💾 保存配置并重新探测"}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         );
       })}

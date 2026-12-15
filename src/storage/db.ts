@@ -25,6 +25,17 @@ import { indexFileSources } from './file-sources.ts';
 import { migrate } from './schema.ts';
 
 const interruptedWorkflow = '运行时退出，流水线已中止';
+
+// 出错文本可能包含命令或本地路径。活动列表只返回归类。
+function activityIssue(message: string | null, workflow: boolean): SessionActivity['issue'] {
+  const text = message ?? '';
+  if (/超时|timeout|timed out/iu.test(text)) return 'timeout';
+  if (/上下文|context length|context window/iu.test(text)) return 'context';
+  if (/配额|额度|预算|限流|余额|429|rate limit|quota/iu.test(text)) return 'quota';
+  if (/权限|认证|登录|密钥|api key|401|403|unauthorized|forbidden/iu.test(text)) return 'access';
+  if (/网络|连接|network|fetch failed|econn|enotfound/iu.test(text)) return 'network';
+  return workflow ? 'workflow' : 'execution';
+}
 const now = () => new Date().toISOString();
 const workspaceColumns = 'id, name, kind, root_path AS rootPath, last_opened_at AS lastOpenedAt';
 const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspaceName, w.kind AS workspaceKind, s.scene, s.title, ' +
@@ -658,7 +669,7 @@ export class Store extends DatabaseConnection {
   }
 
   // 每个会话只投影最新轮次，避免为全局状态读取消息正文、工具输出或流水线轨迹。
-  sessionActivity(pending: PendingApprovalRecord[] = []): SessionActivity[] {
+  sessionActivity(pending: PendingApprovalRecord[] = [], activeElapsed?: (sid: string, tid: string) => number | undefined): SessionActivity[] {
     const approvals = new Map<string, string[]>();
     for (const { sessionId, approvalId } of pending) {
       const ids = approvals.get(sessionId) ?? [];
@@ -667,6 +678,8 @@ export class Store extends DatabaseConnection {
     }
     type Row = {
       sessionId: string; eventType: string | null; eventAt: string | null; turnId: string | null;
+      message: string | null; workflowMessage: string | null; round: number;
+      turnUsage?: string; workflowUsage?: string;
       aborted: number; interrupted: number; limited: number; workflowId: string | null;
       workflowAt: string | null; workflowStatus: WorkflowRunStatus | null; workflowTurn: string | null;
       queueCount: number | null; queuePaused: number; workflowInterrupted: number; activeWorkers: number; recoveryCount: number; updatedAt: string;
@@ -676,6 +689,8 @@ export class Store extends DatabaseConnection {
         e.payload_json ->> 'turnId' AS turnId, e.payload_json ->> 'finishReason' = 'aborted' AS aborted,
         e.payload_json ->> 'interrupted' AS interrupted, e.payload_json ->> 'stepLimitReached' AS limited,
         w.id AS workflowId, w.updated_at AS workflowAt, w.status AS workflowStatus, w.turn_id AS workflowTurn,
+        w.round AS round, w.error_message AS workflowMessage, e.payload_json ->> 'message' AS message,
+        ${activeElapsed ? 'tu.usage_json AS turnUsage, wu.usage_json AS workflowUsage,' : ''}
         w.error_message = ? AS workflowInterrupted, q.item_count AS queueCount, q.paused IS NOT NULL AS queuePaused,
         (SELECT count(*) FROM file_writes WHERE session_id=s.id AND needs_review=1) AS recoveryCount,
         (SELECT count(*) FROM agent_tasks WHERE session_id=s.id AND status IN ('queued','running')) AS activeWorkers
@@ -685,6 +700,8 @@ export class Store extends DatabaseConnection {
         AND type IN ('turn_started','turn_completed','turn_error') ORDER BY seq DESC LIMIT 1)
       LEFT JOIN workflow_runs w ON w.id=(SELECT id FROM workflow_runs WHERE session_id=s.id
         ORDER BY updated_at DESC,rowid DESC LIMIT 1)
+      ${activeElapsed ? `LEFT JOIN task_usage tu ON tu.session_id=s.id AND tu.turn_id=(e.payload_json ->> 'turnId')
+      LEFT JOIN task_usage wu ON wu.session_id=s.id AND wu.turn_id=w.turn_id` : ''}
       ORDER BY s.updated_at DESC`, interruptedWorkflow);
     const result: SessionActivity[] = [];
     for (const row of rows) {
@@ -706,9 +723,21 @@ export class Store extends DatabaseConnection {
       else if (row.queueCount) status = 'paused';
       else continue;
       if (row.queuePaused && status === 'completed') status = 'paused';
+      const turnId = workflow ? row.workflowTurn : row.turnId;
+      const json = workflow ? row.workflowUsage : row.turnUsage;
+      let usage: SessionActivity['usage'];
+      if (json && turnId && activeElapsed) {
+        const { calls, inputTokens, outputTokens, elapsedMs, partialCalls, tokenLimit, timeLimitMs } = JSON.parse(json);
+        usage = { calls, inputTokens, outputTokens, partialCalls, tokenLimit, timeLimitMs,
+          elapsedMs: activeElapsed(sessionId, turnId) ?? elapsedMs };
+      }
+      const issue = status === 'interrupted' ? (row.recoveryCount ? 'writes' : 'interrupted')
+        : status !== 'failed' ? undefined : !workflow && row.limited ? 'steps'
+          : activityIssue(workflow ? row.workflowMessage : row.message, Boolean(workflow));
       result.push({ sessionId, status, approvalIds, activeWorkers, recoveryCount: row.recoveryCount,
+        ...(issue ? { issue } : {}), ...(usage ? { usage } : {}),
         ...(row.queueCount ? { queueCount: row.queueCount, queuePaused: Boolean(row.queuePaused) } : {}),
-        ...(workflow && row.workflowId ? { workflowId: row.workflowId } : {}),
+        ...(workflow && row.workflowId && workflowStatus ? { workflowId: row.workflowId, workflowStatus, round: row.round } : {}),
         updatedAt: (workflow ? row.workflowAt : row.eventAt) ?? row.updatedAt });
     }
     return result;

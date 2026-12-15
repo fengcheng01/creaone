@@ -26,6 +26,11 @@ export function isInstallableHarness(id: string): boolean {
   return Object.hasOwn(installSpecs, id);
 }
 
+export function agentPackage(id: string) {
+  // ZCode 安装项是 ACP 桥接，不能当作 CLI 的发布源。
+  return id !== 'zcode' && isInstallableHarness(id) ? installSpecs[id].packages[0] : null;
+}
+
 export async function installHarness(id: string, signal: AbortSignal): Promise<HarnessInstallResult> {
   const spec = installSpecs[id];
   if (!spec) throw new ApiError(40001, '该引擎暂不支持一键安装，请参考官方文档手动安装');
@@ -36,14 +41,10 @@ export async function installHarness(id: string, signal: AbortSignal): Promise<H
   const command = 'npm ' + args.join(' ');
   const result = await runProcess(npm, args, homedir(), signal, 5 * 60_000, process.env, { outputPolicy: 'head_tail' });
   const output = (result.combinedOutput || [result.stdout, result.stderr].filter(Boolean).join('\n')).trim();
-  // 关键：即便 npm 因清理告警等非致命错误返回非零，只要目标可执行文件已就位即视为安装成功。
-  const executablePath = resolveCliExecutable(spec.bin);
-  if (executablePath) {
-    return { installed: true, command, output: output.slice(-2000), executablePath };
-  }
-  if (result.exitCode !== 0) {
+  if (result.timedOut || result.exitCode !== 0) {
     const detail = output.slice(-800) || ('npm 退出码 ' + result.exitCode);
     throw new ApiError(50001, (result.timedOut ? '安装超时：' : '安装失败：') + detail);
   }
-  return { installed: false, command, output: output.slice(-2000), executablePath: null };
+  const executablePath = resolveCliExecutable(spec.bin);
+  return { installed: Boolean(executablePath), command, output: output.slice(-2000), executablePath };
 }

@@ -1,25 +1,10 @@
-/**
- * 外部 Agent 引擎版本更新探测。
- * 仅读取已安装版本并联网核对 npm 最新版本，给出「是否可更新」与升级命令提示，绝不自动执行安装。
- */
-import type { HarnessInfo, HarnessUpgradeInfo } from '../../shared/contract.ts';
-
-type UpgradeSpec = { packageName?: string; command: string; note?: string };
-
-/** 各外部引擎的升级来源与命令（未知来源时标记为手动升级） */
-const upgradeSpecs: Record<string, UpgradeSpec> = {
-  'claude-code': { packageName: '@anthropic-ai/claude-code', command: 'npm install -g @anthropic-ai/claude-code@latest' },
-  codex: { packageName: '@openai/codex', command: 'npm install -g @openai/codex@latest' },
-  opencode: { packageName: 'opencode-ai', command: 'npm install -g opencode-ai@latest' },
-  'mimo-code': { packageName: '@mimo-ai/cli', command: 'npm install -g @mimo-ai/cli@latest',
-    note: '官方推荐原生安装脚本；若通过原生安装器安装，请按官方说明升级' },
-  'gemini-cli': { packageName: '@google/gemini-cli', command: 'npm install -g @google/gemini-cli@latest' },
-  // 页面显示的是 ACP 桥接版本，监测与一键更新同一 npm 包；ZCode 主程序按官方渠道升级。
-  zcode: { packageName: 'acp-extension-zcode', command: 'npm install -g acp-extension-zcode@latest',
-    note: '此处监测 ACP 桥接版本；ZCode 主程序请通过官方渠道升级' },
-  'deepseek-harness': { packageName: '@deepseek-ai/dsh', command: 'npm install -g @deepseek-ai/dsh@latest', note: '若通过其他渠道安装，请按官方说明升级' },
-  antigravity: { command: '请通过 Antigravity 官方安装器升级', note: 'Antigravity 无统一 npm 包，请按官方渠道升级' },
-};
+import { homedir } from 'node:os';
+import { join, sep } from 'node:path';
+import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
+import type { HarnessInfo, HarnessUpgradeInfo, HarnessInstallResult } from '../../shared/contract.ts';
+import { ApiError } from '../../shared/errors.ts';
+import { cliVersion } from './cli-version.ts';
+import { agentPackage } from './install.ts';
 
 /** 从版本串中提取数字核心版本（剔除 v 前缀与预发布后缀） */
 export function coreVersion(raw?: string | null): string | null {
@@ -72,48 +57,107 @@ function registryUrl(packageName: string): string {
   return 'https://registry.npmjs.org/' + encoded;
 }
 
-async function fetchLatestVersion(packageName: string, signal: AbortSignal): Promise<string | null> {
-  const response = await fetch(registryUrl(packageName), {
+function upgradePlan(h: HarnessInfo, packageName: string | null) {
+  const path = h.executablePath;
+  if (!path || h.id.startsWith('acp-')) return null;
+  const normalized = path.replaceAll('\\', '/');
+  if (packageName && (normalized.includes('/node_modules/' + packageName + '/') ||
+    (process.platform === 'win32' && /\.cmd$/iu.test(path)))) {
+    return { method: 'npm', command: 'npm install -g ' + packageName + '@latest' };
+  }
+  if (/\/(?:Cellar|Caskroom)\//u.test(normalized)) {
+    const formula = new Map([['claude-code', 'claude-code'], ['opencode', 'opencode'], ['codex', 'codex']]).get(h.id);
+    if (!formula || !normalized.includes('/' + formula + '/')) return null;
+    const type = normalized.includes('/Caskroom/') ? 'cask' : 'formula';
+    return { method: 'brew', command: 'brew upgrade --' + type + ' ' + formula,
+      url: 'https://formulae.brew.sh/api/' + type + '/' + formula + '.json' };
+  }
+  if (h.id === 'antigravity') return { method: 'native', command: 'agy update' };
+  if (h.id === 'claude-code') return { method: 'native', command: 'claude update' };
+  if (h.id === 'opencode') return { method: 'native', command: 'opencode upgrade' };
+  return null;
+}
+
+function releaseUrl(packageName: string | null) {
+  const platform = process.platform === 'win32' ? 'windows' : process.platform;
+  const arch = process.arch === 'x64' ? 'amd64' : process.arch;
+  return packageName ? registryUrl(packageName) + '/latest'
+    : 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/' + platform + '_' + arch + '.json';
+}
+
+async function fetchLatestVersion(url: string, signal: AbortSignal) {
+  const response = await fetch(url, {
     signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
     headers: { Accept: 'application/json' },
   });
   if (!response.ok) return null;
-  const body = await response.json() as { 'dist-tags'?: { latest?: unknown } };
-  const latest = body?.['dist-tags']?.latest;
-  return typeof latest === 'string' ? latest : null;
+  const body = await response.json() as { version?: unknown; versions?: { stable?: unknown }; 'dist-tags'?: { latest?: unknown } };
+  const latest = body?.version ?? body?.versions?.stable ?? body?.['dist-tags']?.latest;
+  return typeof latest === 'string' && cliVersion(latest) === latest ? latest : null;
 }
 
-/** 批量探测外部引擎的版本更新情况（跳过内置引擎与未登记来源的自定义 ACP 引擎） */
 export async function checkHarnessUpdates(harnesses: HarnessInfo[], signal: AbortSignal): Promise<HarnessUpgradeInfo[]> {
-  const specFor = (h: HarnessInfo) => upgradeSpecs[h.id] ?? (h.presetId ? upgradeSpecs[h.presetId] : undefined);
-  const targets = harnesses.filter(h => h.id !== 'creaone-native' && specFor(h));
-  return Promise.all(targets.map(async (h): Promise<HarnessUpgradeInfo> => {
-    const spec = specFor(h) as UpgradeSpec;
-    const current = coreVersion(h.version);
-    const installed = /\b(\d+(?:\.\d+){0,2}(?:-[\w.-]+)?(?:\+[\w.-]+)?)/u.exec(h.version ?? '')?.[1] ?? current;
-    let latest: string | null = null;
-    if (spec.packageName) {
-      try {
-        latest = await fetchLatestVersion(spec.packageName, signal);
-      } catch {
-        latest = null;
-      }
+  const sources = new Map<string, Promise<string | null>>();
+  const results: Promise<HarnessUpgradeInfo>[] = [];
+  for (const h of harnesses) {
+    const id = h.presetId || h.id;
+    const packageName = agentPackage(id);
+    if (!packageName && id !== 'antigravity' && id !== 'zcode') continue;
+    const currentVersion = cliVersion(h.version);
+    const plan = upgradePlan(h, packageName);
+    const base = { id: h.id, name: h.name, currentVersion, packageName, hasUpdate: false, canUpgrade: false,
+      latestVersion: null, upgradeCommand: null };
+    if (!currentVersion || id === 'zcode') {
+      const missing = !currentVersion && !h.executablePath;
+      results.push(Promise.resolve({ ...base, status: missing ? 'missing' : !currentVersion ? 'unknown' : 'manual',
+        note: id === 'zcode' ? 'ZCode CLI 由官方安装渠道更新，ACP 桥接单独安装'
+          : missing ? '未安装' : '无法读取 Agent 版本，请检查可执行路径' }));
+      continue;
     }
-    let status: HarnessUpgradeInfo['status'];
-    if (!spec.packageName) status = 'manual';
-    else if (!latest) status = 'unknown';
-    else if (installed && compareVersions(latest, installed) > 0) status = 'update-available';
-    else status = 'latest';
-    return {
-      id: h.id,
-      name: h.name,
-      currentVersion: current,
-      latestVersion: latest,
-      hasUpdate: status === 'update-available',
-      packageName: spec.packageName ?? null,
-      upgradeCommand: spec.command,
-      status,
-      ...(spec.note ? { note: spec.note } : {}),
-    };
-  }));
+    const url = plan?.url ?? releaseUrl(packageName);
+    if (!sources.has(url)) sources.set(url, fetchLatestVersion(url, signal).catch(() => null));
+    results.push(sources.get(url)!.then((latestVersion): HarnessUpgradeInfo => {
+      signal.throwIfAborted();
+      const hasUpdate = !!latestVersion && compareVersions(latestVersion, currentVersion) > 0;
+      const status = !latestVersion ? 'unknown' : hasUpdate ? 'update-available' : 'latest';
+      return { ...base, latestVersion, status, hasUpdate, canUpgrade: hasUpdate && !!plan,
+        upgradeCommand: plan?.command ?? null,
+        note: !latestVersion ? '无法获取最新版本，请稍后重试' : hasUpdate && !plan ? '请通过原安装渠道升级' : undefined };
+    }));
+  }
+  return Promise.all(results);
+}
+
+// 升级时重新判定安装渠道，命令及参数只从本地固定清单产生，不接受客户端命令或远端版本作为参数。
+export async function upgradeHarness(h: HarnessInfo, signal: AbortSignal, reprobe: () => Promise<HarnessInfo>) {
+  const [info] = await checkHarnessUpdates([h], signal);
+  const plan = info && upgradePlan(h, info.packageName);
+  if (!info?.canUpgrade || !plan || !info.latestVersion || !h.executablePath) {
+    throw new ApiError(40001, info?.note || '当前没有可一键升级的版本，请重新检查');
+  }
+  const [bin, ...args] = plan.command.split(' ');
+  const executable = plan.method === 'native' ? h.executablePath : resolveCliExecutable(bin);
+  if (!executable) throw new ApiError(40001, '未找到 ' + bin + '，请检查原安装渠道');
+  if (plan.method === 'npm') {
+    const prefix = await runProcess(executable, ['prefix', '-g'], homedir(), signal, 10_000);
+    const root = prefix.stdout.trim();
+    const expected = join(root, process.platform === 'win32' ? '' : 'lib', 'node_modules', info.packageName!);
+    const binName = h.command || (h.id === 'claude-code' ? 'claude' : h.id);
+    const matches = process.platform === 'win32'
+      ? h.executablePath.toLowerCase() === join(root, binName + '.cmd').toLowerCase()
+      : h.executablePath.startsWith(expected + sep);
+    if (prefix.exitCode !== 0 || !root || !matches) throw new ApiError(40001, '当前 npm 全局目录与 Agent 安装位置不一致，请使用原安装渠道');
+  }
+  const result = await runProcess(executable, args, homedir(), signal, 5 * 60_000, process.env, { outputPolicy: 'head_tail' });
+  const output = (result.combinedOutput || result.stdout || result.stderr).trim().slice(-800);
+  if (result.timedOut || result.exitCode !== 0) {
+    throw new ApiError(50001, result.timedOut ? '升级超时，请重新检查版本' : '升级失败：' + (output || result.exitCode));
+  }
+  const harness = await reprobe();
+  const version = cliVersion(harness.version);
+  if (!version || compareVersions(version, info.latestVersion) < 0) {
+    throw new ApiError(50001, '升级后仍未检测到目标版本 ' + info.latestVersion + '，请核对实际启动路径和安装渠道');
+  }
+  const installed: HarnessInstallResult = { installed: true, command: plan.command, output, executablePath: harness.executablePath };
+  return { result: installed, harness };
 }

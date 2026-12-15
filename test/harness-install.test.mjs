@@ -81,5 +81,8 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
   assert.equal(done.data.harness.id, 'codex');
   assert.equal(done.data.harness.available, true);
   assert.equal(done.data.harness.version, '0.50.0');
+  writeFileSync(marker, 'failed');
+  assert.equal((await install('codex')).code, 50001, '旧版本仍在时，安装失败不能报成功');
+  assert.equal((await api('/harnesses/codex/upgrade', { command: 'anything' })).code, 40001);
   assert.equal(process.env[pathKey], originalPath);
 });

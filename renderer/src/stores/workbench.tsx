@@ -503,7 +503,7 @@ export interface WorkbenchContextValue {
   refreshAcpPresets: () => Promise<AcpHarnessPreset[]>;
   probeHarness: (id: HarnessId) => Promise<HarnessInfo | null>;
   checkHarnessUpdates: () => Promise<HarnessUpgradeInfo[] | null>;
-  installHarness: (id: HarnessId) => Promise<boolean>;
+  installHarness: (id: HarnessId, upgrade?: boolean) => Promise<boolean>;
   updateHarnessConfig: (id: HarnessId, input: UpdateHarnessConfigInput) => Promise<HarnessInfo | null>;
   createAcpHarness: (input: CreateAcpHarnessInput) => Promise<HarnessInfo | null>;
   deleteAcpHarness: (id: HarnessId) => Promise<boolean>;
@@ -3758,7 +3758,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const checkHarnessUpdates = useCallback(
     async (): Promise<HarnessUpgradeInfo[] | null> => {
       try {
-        return await apiClient.checkHarnessUpdates();
+        const updates = await apiClient.checkHarnessUpdates();
+        const fresh = await apiClient.listHarnesses();
+        setHarnesses(fresh);
+        return updates;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "检查 Agent 版本更新失败";
         pushToast(msg, "error");
@@ -3770,9 +3773,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 一键安装外部 Agent 引擎（后端执行固定的 npm 全局安装命令），完成后刷新该引擎状态 */
   const installHarness = useCallback(
-    async (id: HarnessId): Promise<boolean> => {
+    async (id: HarnessId, upgrade = false): Promise<boolean> => {
       try {
-        const res: HarnessInstallResponse = await apiClient.installHarness(id);
+        const res: HarnessInstallResponse = await apiClient.installHarness(id, upgrade);
         const harness = res.harness;
         if (harness) {
           setHarnesses((prev) => {
@@ -3780,7 +3783,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             return exists ? prev.map((h) => (h.id === harness.id ? harness : h)) : [...prev, harness];
           });
         }
-        if (harness?.available) {
+        if (upgrade) {
+          pushToast(`${harness.name} 已升级到 v${harness.version}${harness.available ? "" : "，请重新检查连接"}`);
+        } else if (harness?.id === "zcode" && res.result.installed) {
+          pushToast("ZCode ACP 桥接已安装，CLI 需由官方渠道安装和更新");
+        } else if (harness?.available) {
           pushToast(`${harness.name} 安装并检测就绪${harness.version ? `（v${harness.version}）` : ""}`);
         } else {
           pushToast(`${res.result.command} 已执行，但暂未检测到可执行文件；可稍后重新检测或手动指定路径`, "info");

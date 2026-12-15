@@ -3,6 +3,9 @@ import { ArrowUpRight, ListTodo, X } from "lucide-react";
 import type { SessionActivity } from "../../../src/shared/contract.ts";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
+import { formatStepTime } from "../utils/chatUi";
+import { resolveWorkflowCurrentPhaseLabel } from "../utils/orchestration";
+import { issueLabels, summarizeActivity, taskBudgets } from "../utils/taskActivity";
 import "../styles/tasks.css";
 
 type Status = SessionActivity["status"];
@@ -81,7 +84,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       if (disposed || running) return;
       running = true;
       try {
-        const next = await apiClient.listActivity();
+        const next = await apiClient.listActivity(visible);
         if (disposed) return;
         setStale(false);
         setRows((prev) => JSON.stringify(next) === JSON.stringify(prev) ? prev : next);
@@ -118,6 +121,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     }).sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || b.updatedAt.localeCompare(a.updatedAt));
   }, [rows, sessions]);
   const shown = filter === "all" ? sorted : sorted.filter((r) => r.status === filter);
+  const summary = visible && online && !stale ? summarizeActivity(shown) : null;
 
   useEffect(() => {
     if (visible) dialog.current?.showModal();
@@ -171,6 +175,16 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               </button>
             ))}
           </nav>
+          {summary && summary.measured > 0 && (
+            <div className="task-metrics" aria-label="筛选结果用量">
+              <span>有记录的会话<strong>{summary.measured} / {shown.length}</strong></span>
+              <span>模型调用<strong>{summary.calls.toLocaleString()} 次</strong></span>
+              <span>{summary.partial ? "已上报 Token（部分）" : "已上报 Token"}<strong>{summary.tokens.toLocaleString()}</strong></span>
+              <span title={`按 ${summary.completed} 个已完成任务统计`}>完成耗时中位数
+                <strong>{summary.median === null ? "—" : formatStepTime(summary.median)}</strong>
+              </span>
+            </div>
+          )}
           <div className="task-rows">
             {stale || !online ? <p>暂时无法同步，连接恢复后将自动更新。</p>
               : shown.length === 0 ? <p>{filter === "all" ? "发送第一条消息后，可在这里跟踪进度。" : "没有符合条件的任务"}</p>
@@ -181,9 +195,18 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                     <strong>{r.session.title}</strong>
                     <small>{r.session.workspaceName} · {r.approvalIds.length ? `${r.approvalIds.length} 项操作待确认`
                       : r.recoveryCount ? `${r.recoveryCount} 项写入待核对`
-                      : r.workflowId ? r.status === "pending" ? "确认流水线规划" : "流水线"
+                      : r.workflowId ? resolveWorkflowCurrentPhaseLabel(r.workflowStatus) + (r.round ? ` · 第 ${r.round} 轮` : "")
                       : r.activeWorkers ? `${r.activeWorkers} 个协同任务` : "对话"}
                       {r.queueCount ? ` · ${r.queueCount} 条${r.queuePaused ? "已暂停" : "待发送"}` : null}</small>
+                    {(r.issue || r.usage) && <span className="task-detail">
+                      {r.issue && <em>{issueLabels[r.issue]}</em>}
+                      {r.usage && <span>{formatStepTime(r.usage.elapsedMs)} · {r.usage.calls} 次调用 · {(r.usage.inputTokens + r.usage.outputTokens).toLocaleString()} Token{r.usage.partialCalls ? "（部分）" : ""}</span>}
+                    </span>}
+                    {taskBudgets(r).map(({ name, percent }) => (
+                      <span className="task-budget" key={name}>
+                        {name}<progress aria-label={name} value={Math.min(percent, 100)} max={100} />{percent}%
+                      </span>
+                    ))}
                   </span>
                   <time dateTime={r.updatedAt}>{new Date(r.updatedAt).toLocaleString("zh-CN", {
                     month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"

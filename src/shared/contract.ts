@@ -231,7 +231,7 @@ export interface HarnessInfo {
   envKeys?: string[];
 }
 
-/** 外部 Agent 引擎的版本更新提示（检测当前版本 + 联网核对最新版本，仅提示不自动安装） */
+/** 检查只读取版本，升级需单独点击，执行渠道由运行时决定。 */
 export interface HarnessUpgradeInfo {
   id: HarnessId;
   name: string;
@@ -240,7 +240,8 @@ export interface HarnessUpgradeInfo {
   hasUpdate: boolean;
   packageName: string | null;
   upgradeCommand: string | null;
-  status: 'latest' | 'update-available' | 'unknown' | 'manual';
+  status: 'latest' | 'update-available' | 'unknown' | 'manual' | 'missing';
+  canUpgrade: boolean;
   note?: string;
 }
 
@@ -1237,6 +1238,10 @@ export interface MessageQueue {
 }
 
 export interface SessionActivity {
+  usage?: Pick<TaskUsage, 'elapsedMs' | 'calls' | 'inputTokens' | 'outputTokens' | 'partialCalls' | 'timeLimitMs' | 'tokenLimit'>;
+  workflowStatus?: WorkflowRunStatus;
+  round?: number;
+  issue?: 'interrupted' | 'writes' | 'steps' | 'access' | 'timeout' | 'network' | 'quota' | 'context' | 'workflow' | 'execution';
   queueCount?: number;
   queuePaused?: boolean;
   recoveryCount: number;

@@ -397,8 +397,8 @@ class CreaOneApiClient {
     return this.request<SessionEventRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/events`);
   }
 
-  public listActivity(): Promise<SessionActivity[]> {
-    return this.request<SessionActivity[]>("/activity", { signal: AbortSignal.timeout(5000) });
+  public listActivity(metrics = false): Promise<SessionActivity[]> {
+    return this.request<SessionActivity[]>(metrics ? "/activity?metrics=1" : "/activity", { signal: AbortSignal.timeout(5000) });
   }
 
   public editReview(sessionId: string, input: Input<"reviewEdit">): Promise<SavedReview> {
@@ -555,8 +555,8 @@ class CreaOneApiClient {
   }
 
   /** 一键安装外部 Agent 引擎（后端执行固定的 npm 全局安装命令） */
-  public installHarness(id: HarnessId): Promise<HarnessInstallResponse> {
-    return this.request<HarnessInstallResponse>(`/harnesses/${encodeURIComponent(id)}/install`, {
+  public installHarness(id: HarnessId, upgrade = false): Promise<HarnessInstallResponse> {
+    return this.request<HarnessInstallResponse>(`/harnesses/${encodeURIComponent(id)}/${upgrade ? "upgrade" : "install"}`, {
       method: "POST",
       body: JSON.stringify({})
     });

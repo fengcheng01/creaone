@@ -406,7 +406,14 @@ test('全局任务状态只显示每个会话的最新轮次，优先待审批�
   store.append(sessionId, 'system', 'turn_started', turn);
   store.append(other, 'system', 'turn_completed', { turnId: 'two', finishReason: 'stop' });
   assert.deepEqual(state(), { [sessionId]: 'running', [other]: 'completed' });
-  const entry = store.sessionActivity([{ ...turn, approvalId: 'pending', detail: 'private' }]).find(row => row.sessionId === sessionId);
+  const usage = { elapsedMs: 200, calls: 2, inputTokens: 100, outputTokens: 50, tokenLimit: 1000,
+    timeLimitMs: 0, partialCalls: 0 };
+  store.run('INSERT INTO task_usage(session_id,turn_id,usage_json) VALUES (?,?,?)', sessionId, turn.turnId,
+    JSON.stringify({ ...usage, sources: { private: true } }));
+  assert.equal(store.sessionActivity().find(row => row.sessionId === sessionId).usage, undefined);
+  const entry = store.sessionActivity([{ ...turn, approvalId: 'pending', detail: 'private' }],
+    (sid, tid) => sid === sessionId && tid === turn.turnId ? 4300 : undefined).find(row => row.sessionId === sessionId);
+  assert.deepEqual(entry.usage, { ...usage, elapsedMs: 4300 });
   assert.equal(entry.status, 'pending');
   assert.deepEqual(entry.approvalIds, ['pending']);
   assert.equal(JSON.stringify(entry).includes('private'), false);
@@ -414,6 +421,13 @@ test('全局任务状态只显示每个会话的最新轮次，优先待审批�
   store.recoverInterruptedTurns();
   assert.equal(store.events(sessionId).length, 2);
   assert.deepEqual(state(), { [sessionId]: 'interrupted', [other]: 'completed' });
+  assert.equal(store.sessionActivity().find(row => row.sessionId === sessionId).issue, 'interrupted');
+  store.append(other, 'system', 'turn_error', { turnId: 'three', message: '连接超时 private' });
+  const error = store.sessionActivity().find(row => row.sessionId === other);
+  assert.equal(error.issue, 'timeout');
+  assert.equal(JSON.stringify(error).includes('private'), false);
+  store.append(other, 'system', 'turn_completed', { turnId: 'four', stepLimitReached: true });
+  assert.equal(store.sessionActivity().find(row => row.sessionId === other).issue, 'steps');
   store.append(sessionId, 'system', 'turn_error', { turnId: 'three', message: 'error' });
   store.append(other, 'system', 'turn_completed', { turnId: 'four', finishReason: 'aborted' });
   assert.deepEqual(state(), { [sessionId]: 'failed', [other]: 'cancelled' });
@@ -430,6 +444,7 @@ test('任务中心识别待确认规划以及各阶段中断，保留恢复所�
     store.updateWorkflowRun(run.id, { specMd: '需求', tasksMd: '任务', checkpointIds: ['cp'],
       stages: [{ phase, status: 'running', id: 'stage' }] });
     const item = store.sessionActivity().find(r => r.workflowId === run.id);
+    assert.equal(item.workflowStatus, phase);
     assert.equal(item.status, phase === 'awaiting_approval' ? 'pending' : 'running');
   }
   store.recoverInterruptedWorkflowRuns();

@@ -54,7 +54,7 @@ import { ClaudeCodeAdapter } from './harnesses/claude-code-adapter.ts';
 import { CodexAdapter } from './harnesses/codex-adapter.ts';
 import { NativeAdapter } from './harnesses/native-adapter.ts';
 import { HarnessRegistry } from './harnesses/registry.ts';
-import { checkHarnessUpdates } from './harnesses/updates.ts';
+import { checkHarnessUpdates, upgradeHarness } from './harnesses/updates.ts';
 import { installHarness } from './harnesses/install.ts';
 import { SessionRouter } from './harnesses/session-router.ts';
 import type { HarnessAdapter } from './harnesses/types.ts';
@@ -667,7 +667,8 @@ export async function startRuntime({
     }
 
     if (method === 'GET' && resource === 'activity' && count === 1) {
-      return send(res, store.sessionActivity(gate.listPending()));
+      return send(res, store.sessionActivity(gate.listPending(), url.searchParams.get('metrics') === '1'
+        ? (sid, tid) => budgets.activeElapsed(sid, tid) : undefined));
     }
 
     if (resource === 'workspaces') {
@@ -753,7 +754,7 @@ export async function startRuntime({
     if (resource === 'harnesses') {
       if (count === 1 && method === 'GET') return send(res, await registry.list());
       if (id === 'updates' && count === 2 && method === 'GET') {
-        return send(res, await checkHarnessUpdates(await registry.list(), shutdown.signal));
+        return send(res, await checkHarnessUpdates(await registry.versions(), shutdown.signal));
       }
       if (id === 'acp' && count === 3 && action === 'presets' && method === 'GET') return send(res, ACP_HARNESS_PRESETS);
       if (id === 'acp' && count === 2 && method === 'POST') {
@@ -776,16 +777,26 @@ export async function startRuntime({
         await readBody(req, emptyBodySchema);
         return send(res, await registry.probe(id, true));
       }
-      if (count === 3 && id && action === 'install' && method === 'POST') {
+      if (count === 3 && id && (action === 'install' || action === 'upgrade') && method === 'POST') {
         await readBody(req, emptyBodySchema);
         if (!registry.has(id)) throw new ApiError(40401, '引擎不存在');
-        const result = await installHarness(id, shutdown.signal);
-        const harness = await registry.probe(id, true);
-        return send(res, { result, harness } satisfies HarnessInstallResponse);
+        if (agent.isHarnessActive(id) || orchestrator.usesHarness(id) || pipeline.usesHarness(id)) {
+          throw new ApiError(40301, '该引擎正在执行任务或安装更新，请稍后再试');
+        }
+        return registry.withInstallation(id, async () => {
+          if (action === 'upgrade') {
+            const current = await registry.version(id);
+            return send(res, await upgradeHarness(current, shutdown.signal, () => registry.probe(id, true)));
+          }
+          const result = await installHarness(id, shutdown.signal);
+          const harness = await registry.probe(id, true);
+          return send(res, { result, harness } satisfies HarnessInstallResponse);
+        });
       }
       if (count === 3 && id && action === 'config' && method === 'PATCH') {
         const config = await readBody(req, updateHarnessConfigSchema);
-        if (id.startsWith('acp-') && registry.get(id).kind === 'acp') {
+        const adapter = registry.get(id);
+        if (id.startsWith('acp-') && adapter.kind === 'acp') {
           registry.replace(acpAdapter(store.saveCustomAcpHarness(id, config, host)));
         } else {
           const { name, command, args, env, ...builtin } = config;

@@ -12,6 +12,7 @@ import { assessShellCommand } from '../../tools/shell-tool.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { modelOptions } from './registry.ts';
+import { cliVersion, zcodeVersion } from './cli-version.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
 
@@ -275,11 +276,13 @@ export class AcpAdapter implements HarnessAdapter {
   /** ACP 桥接上报的 agentInfo.version 可能是占位值（dsh 固定 0.0.1），优先读取 CLI 自身版本。 */
   private async cliVersion(executablePath: string, signal: AbortSignal): Promise<string | null> {
     try {
-      const probe = await runProcess(executablePath, [...this.config.args, '--version'], homedir(), signal, 3500,
+      // 内置引擎的 acp 子命令可能忽略 --version，或者启动协议服务。
+      const args = this.id.startsWith('acp-') ? this.config.args : [];
+      const probe = await runProcess(executablePath, [...args, '--version'], homedir(), signal, 3500,
         environment(this.config.readEnv?.() ?? {}));
       if (probe.exitCode !== 0) return null;
       const output = `${probe.stdout}\n${probe.stderr}`;
-      return output.match(/\b\d+\.\d+\.\d+(?:[-+][\w.-]+)?/u)?.[0] ?? null;
+      return cliVersion(output);
     } catch {
       signal.throwIfAborted();
       return null;
@@ -331,9 +334,10 @@ export class AcpAdapter implements HarnessAdapter {
     const reportedVersion = result?.version ?? null;
     const placeholderVersion = !reportedVersion || /^0\.0\.[01]$/u.test(reportedVersion);
     const knownPreset = Boolean(this.config.presetId) && this.config.presetId !== 'custom';
-    const version = executablePath && (knownPreset || placeholderVersion)
-      ? (await this.cliVersion(executablePath, signal)) ?? reportedVersion
-      : reportedVersion;
+    const version = this.config.presetId === 'zcode'
+      ? await zcodeVersion(environment(this.config.readEnv?.() ?? {}), signal)
+      : executablePath && (knownPreset || placeholderVersion)
+        ? await this.cliVersion(executablePath, signal) : reportedVersion;
     return {
       id: this.id, name: this.name, kind: this.kind, command: this.config.command, args: this.config.args,
       presetId: this.config.presetId, envKeys: this.config.envKeys ?? [],

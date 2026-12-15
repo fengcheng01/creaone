@@ -5,9 +5,11 @@ import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type { HarnessCapabilities, HarnessId, HarnessInfo, HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
+import { cliVersion, zcodeVersion } from './cli-version.ts';
 import type { HarnessAdapter } from './types.ts';
 
 export class HarnessRegistry {
+  private readonly installing = new Set<HarnessId>();
   private readonly adapters: Map<HarnessId, HarnessAdapter>;
   private readonly cache = new Map<HarnessId, Promise<HarnessInfo>>();
   private readonly configFor: (id: HarnessId) => UpdateHarnessConfigInput;
@@ -21,6 +23,11 @@ export class HarnessRegistry {
   }
 
   get(id: HarnessId) {
+    if (this.installing.has(id)) throw new ApiError(40301, '该引擎正在安装或升级，请稍后再试');
+    return this.lookup(id);
+  }
+
+  private lookup(id: HarnessId) {
     const adapter = this.adapters.get(id);
     if (!adapter) throw new ApiError(40401, '引擎不存在');
     return adapter;
@@ -28,6 +35,16 @@ export class HarnessRegistry {
 
   has(id: HarnessId) {
     return this.adapters.has(id);
+  }
+
+  async withInstallation<T>(id: HarnessId, work: () => Promise<T>): Promise<T> {
+    this.get(id);
+    this.installing.add(id);
+    try {
+      return await work();
+    } finally {
+      this.installing.delete(id);
+    }
   }
 
   register(adapter: HarnessAdapter) {
@@ -66,7 +83,7 @@ export class HarnessRegistry {
   }
 
   probe(id: HarnessId, force = false): Promise<HarnessInfo> {
-    const adapter = this.get(id);
+    const adapter = this.lookup(id);
     const cached = !force && this.cache.get(id);
     if (cached) return cached;
     const pending = adapter.probe(this.configFor(id), this.shutdown.signal)
@@ -80,6 +97,31 @@ export class HarnessRegistry {
 
   list() {
     return Promise.all([...this.adapters.keys()].map(id => this.probe(id, id === NATIVE_HARNESS)));
+  }
+
+  // 检查更新不为每个已连接的 ACP 引擎重复创建会话。实际路径或版本变动时再刷新连接状态。
+  async version(id: HarnessId) {
+    const info = await this.probe(id);
+    if (id.startsWith('acp-')) return info.presetId && info.presetId !== 'custom' ? this.probe(id, true) : info;
+    if (!Object.hasOwn(BUILTIN_COMMANDS, id)) return info;
+    const path = resolveHarnessExecutable(id, this.configFor(id));
+    if (path !== info.executablePath) return this.probe(id, true);
+    const signal = this.shutdown.signal;
+    let version: string | null = null;
+    if (id === 'zcode') version = await zcodeVersion(process.env, signal);
+    else if (path) {
+      try {
+        const result = await runProcess(path, ['--version'], homedir(), signal, 3500);
+        if (result.exitCode === 0) version = cliVersion(result.stdout + '\n' + result.stderr);
+      } catch {
+        signal.throwIfAborted();
+      }
+    }
+    return version === info.version ? info : this.probe(id, true);
+  }
+
+  versions() {
+    return Promise.all([...this.adapters.keys()].filter(id => id !== NATIVE_HARNESS).map(id => this.version(id)));
   }
 
   async close() {
@@ -127,7 +169,7 @@ export async function probeCli(
   try {
     if (executablePath) {
       const result = await runProcess(executablePath, ['--version'], homedir(), signal, 3500);
-      if (result.exitCode === 0) output = result.stdout.trim();
+      if (result.exitCode === 0) output = result.stdout.trim() || result.stderr.trim();
     }
   } catch {
     signal.throwIfAborted();
@@ -135,7 +177,7 @@ export async function probeCli(
   const defaultModel = config.defaultModel ?? '';
   return {
     id: adapter.id, name: adapter.name, capabilities: adapter.capabilities, executablePath, configuredPath, defaultModel,
-    available: Boolean(output), authenticated, version: output.match(/\b\d+\.\d+\.\d+(?:[-+][\w.-]+)?/u)?.[0] ?? (output || null),
+    available: Boolean(output), authenticated, version: cliVersion(output),
     reason: !executablePath ? '未找到可执行文件，请安装引擎或设置路径'
       : !output ? '无法运行引擎，请检查可执行文件' : !authenticated ? '未检测到引擎登录态' : null,
     models: modelOptions([], defaultModel), checkedAt: new Date().toISOString(),

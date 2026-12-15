@@ -701,6 +701,13 @@ Mac arm64 打包版使用隔离的项目和会话。两份测试工作簿检出 
 - [执行时间线](../renderer/src/components/ChatStage.tsx)统计有有效耗时的结束步骤，标记耗时最长的原始步骤编号。最近一轮的异常可生成待核对草稿，避免直接重放有副作用的调用。
 - [队列测试](../test/message-queue.test.mjs)覆盖轮次失效、权限变化、重启、撤回和写入回滚。[界面测试](../renderer/test/chat-ui.test.mjs)覆盖补充回放与查找、异常草稿内容和缺失耗时。macOS arm64 的 Electron 使用本地模拟模型验证输入框排队、补充送达、草稿保留及深色窄窗口。
 
+## 2026-12-15 长任务跟踪和外部 Agent 更新
+
+- [任务中心](../renderer/src/components/TaskCenter.tsx)打开时读取每个会话最近一次任务的用量。进行中的计时来自相应轮次的预算时钟，已结束的任务按持久化用量汇总。状态筛选同步更新统计，错误只显示类别。关闭任务中心后，侧栏轮询跳过用量查询。
+- [版本检查](../src/runtime/harnesses/updates.ts)使用 CLI 自身版本，保留预发布号。按安装方式查询 npm、Homebrew 或 Antigravity 版本清单。ZCode 单独解析 CLI，桥接和桌面应用的版本不能用于判断 CLI 是否过期。
+- [升级接口](../src/runtime/server.ts)与首次安装分离。执行前检查运行中的任务，升级期间阻止同一引擎重复升级、修改配置或启动新任务。非零退出、超时和复检版本未达到目标均提示失败。
+- [更新测试](../test/harness-updates.test.mjs)覆盖版本来源、预发布号、模拟升级、命令失败和安装目录冲突。[任务统计测试](../renderer/test/task-activity.test.mjs)覆盖缺失或部分用量、中位数和预算超额。
+
 ## 初次评估与验收标准
 
 CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑。下表保留改版前发现的问题和验收标准，最新进度见上表。

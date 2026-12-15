@@ -60,6 +60,11 @@ export class TaskBudgets {
     return state.usage.elapsedMs + (state.usage.waiting ? 0 : Math.max(0, Math.floor(performance.now() - state.tick)));
   }
 
+  activeElapsed(sessionId: string, turnId: string) {
+    const state = this.active.get(this.key({ sessionId, turnId }));
+    return state ? this.elapsed(state) : undefined;
+  }
+
   list(sessionId: string, turnIds?: string[]): TaskUsage[] {
     // 工作流独立于对话分页，运行页始终可以查看它的用量。
     const filter = turnIds ? ` AND turn_id IN (SELECT value FROM json_each(?)
