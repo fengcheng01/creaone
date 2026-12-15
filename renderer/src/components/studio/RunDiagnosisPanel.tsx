@@ -29,10 +29,14 @@ function RunTrend({ run, sessionRuns, onSelectRun }: RunDiagnosisPanelProps) {
     <details className="run-trend">
       <summary>
         <strong>近期趋势</strong>
-        <span>近 {trend.entries.length} 次 · 交付 {trend.delivered} · 返工 {trend.reworked}</span>
+        <span>当前规则近 {trend.entries.length} 次 · 交付 {trend.delivered} · 返工 {trend.reworked}</span>
       </summary>
       <div className="run-trend-body">
-        <p>本会话同一编排图的「{resolveWorkflowModeLabel(run.mode)}」任务，按启动时间从新到旧排列。仅统计已结束的运行，含中止和失败。</p>
+        <p>
+          本会话同一编排图、相同执行规则的「{resolveWorkflowModeLabel(run.mode)}」任务，
+          按启动时间从新到旧排列。仅统计已结束的运行，含中止和失败。
+          {trend.otherRuleRuns > 0 && ` 同图另有 ${trend.otherRuleRuns} 次运行使用不同规则，未混入本组。`}
+        </p>
         <div className="diagnosis-section-head">
           <strong>交付耗时中位数</strong>
           <strong>{trend.medianMs === null ? "—" : formatWorkflowDuration(trend.medianMs)}</strong>
@@ -63,7 +67,10 @@ function RunTrend({ run, sessionRuns, onSelectRun }: RunDiagnosisPanelProps) {
             </button>
           );
         })}
-        <p>横条表示运行总耗时，含等待时间。返工按发生过返工的任务计数。点击记录可查看该次运行的路径。</p>
+        <p>
+          规则指纹 {trend.ruleVersion}。横条表示运行总耗时，含等待时间。
+          返工按发生过返工的任务计数。点击记录可查看该次运行的路径。
+        </p>
       </div>
     </details>
   );

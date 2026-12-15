@@ -445,7 +445,7 @@ test("续接失败与上下文不足使用不同的恢复提示，默认引擎�
   assert.equal(DEFAULT_HARNESS_LIST.find(item => item.id === "claude-code").capabilities.supportsSteering, false);
   assert.match(
     harnessResumeFallbackEntry("t1", "2026-12-15T00:00:00.000Z", "context_window").content,
-    /上下文空间不足.*新会话.*精简交接上下文/u,
+    /目标模型无法容纳原会话上下文.*新会话.*精简交接上下文/u,
   );
   assert.match(
     harnessResumeFallbackEntry("t2", "2026-12-15T00:00:00.000Z", "resume_failed").content,

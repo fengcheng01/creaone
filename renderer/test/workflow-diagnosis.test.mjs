@@ -8,6 +8,8 @@ import {
   formatWorkflowDuration,
   recentWorkflowTrend,
   summarizeWorkflowChecks,
+  workflowRuleSignature,
+  workflowRuleVersion,
   workflowRunAuditMarkdown
 } from "../../common/workflow-diagnosis.ts";
 import {
@@ -142,6 +144,53 @@ test("返工按任务去重，交付中位数排除异常时间、熔断、失�
   assert.equal(recentWorkflowTrend(completed, runs.slice(1)).medianMs, 30_000);
   assert.equal(recentWorkflowTrend(completed, runs.slice(3)).medianMs, null);
   assert.equal(formatWorkflowDuration(119_900), "2 分 0 秒");
+});
+
+test("趋势按执行规则分组，忽略布局变化并隔离规则修改前的历史样本", () => {
+  const graph = sampleGraph();
+  const selected = sampleRun(graph, { id: "current" });
+  const cosmetic = {
+    ...graph,
+    name: "重新命名的画布",
+    updatedAt: "2026-12-16T00:00:00.000Z",
+    nodes: graph.nodes.map(node => ({ ...node, x: node.x + 120, y: node.y + 40, icon: "✦" }))
+  };
+  const changedModel = {
+    ...graph,
+    nodes: graph.nodes.map(node =>
+      node.role === "reviewer" ? { ...node, modelId: "different-model" } : node)
+  };
+  const changedProfile = {
+    ...DEFAULT_ORCHESTRATION_PROFILE,
+    maxReviewRounds: 2,
+    haltOnRepeatedError: false
+  };
+  const sameRule = [
+    sampleRun(graph, { id: "same-1", createdAt: "2026-12-15T09:00:00.000Z" }),
+    sampleRun(cosmetic, { id: "same-2", createdAt: "2026-12-15T09:01:00.000Z" })
+  ];
+  const changedRules = [
+    sampleRun(changedModel, { id: "model-change", createdAt: "2026-12-15T09:02:00.000Z" }),
+    sampleRun(graph, {
+      id: "profile-change",
+      profileSnapshot: changedProfile,
+      createdAt: "2026-12-15T09:03:00.000Z"
+    })
+  ];
+  assert.equal(workflowRuleSignature(sameRule[0]), workflowRuleSignature(sameRule[1]));
+  assert.notEqual(workflowRuleSignature(sameRule[0]), workflowRuleSignature(changedRules[0]));
+  assert.notEqual(workflowRuleSignature(sameRule[0]), workflowRuleSignature(changedRules[1]));
+  assert.equal(workflowRuleVersion(sameRule[0]), workflowRuleVersion(sameRule[1]));
+  assert.match(workflowRuleVersion(selected), /^[0-9A-F]{8}$/u);
+
+  const trend = recentWorkflowTrend(selected, [...sameRule, ...changedRules]);
+  assert.deepEqual(trend.entries.map(entry => entry.id), ["same-2", "same-1"]);
+  assert.equal(trend.otherRuleRuns, 2);
+  assert.equal(trend.ruleVersion, workflowRuleVersion(selected));
+
+  const sparse = recentWorkflowTrend(selected, [sameRule[0], changedRules[0]]);
+  assert.equal(sparse.entries.length, 1);
+  assert.equal(sparse.otherRuleRuns, 1);
 });
 
 test("首次通过的实际路径与试运行一致，专项汇总包含次数、耗时和结论", () => {

@@ -23,7 +23,7 @@ import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts
 import { SessionTitleService } from '../session-title.ts';
 import { formatOrchestrationPrompt } from '../workflow-pipeline.ts';
 import { buildSessionHandoffCard, resolveHandoffSelection, selectedHandoffAttachments, selectedHandoffContext } from './handoff-card.ts';
-import { HandoffBuilder, handoffMaxBytes } from './handoff.ts';
+import { HandoffBuilder, handoffMaxBytes, resumeFitsContextWindow } from './handoff.ts';
 import type { NativeAdapter } from './native-adapter.ts';
 import { resolveHarnessExecutable } from './registry.ts';
 import type { HarnessRegistry } from './registry.ts';
@@ -342,7 +342,15 @@ export class SessionRouter {
     let externalSessionId = binding?.externalSessionId ?? undefined;
     let contextFallback = false;
     if (external) {
-      if (plannedMode === 'delta_handoff' && deltaHandoffBytes === 0) {
+      const retainedModelId = targetStats?.windowModelId || (same ? session.activeModel : '');
+      const modelChanged = Boolean(retainedModelId && modelId && retainedModelId !== modelId);
+      const resumeFits = plannedMode === 'resume' && modelChanged
+        ? resumeFitsContextWindow({
+          contextWindow, systemText: planningSystem, currentInput: effectiveContent,
+          extraContext: selectedContext, retainedContextTokens: targetStats?.lastContextTokens,
+        })
+        : undefined;
+      if ((plannedMode === 'delta_handoff' && deltaHandoffBytes === 0) || resumeFits === false) {
         if (fullHandoffBytes === 0) {
           throw new ApiError(40901, '目标模型上下文不足以交接历史，已保留原会话与待交接状态。请缩短本轮消息或切换上下文更大的模型');
         }
@@ -468,7 +476,7 @@ export class SessionRouter {
           ...(contextFallback ? {
             contextFallback: {
               reason: 'context_window',
-              message: '目标引擎旧会话上下文空间不足，已改用新会话并发送精简交接上下文。',
+              message: '目标模型无法容纳原会话上下文，已改用新会话并发送精简交接上下文。',
             },
           } : {}),
         }));

@@ -96,6 +96,7 @@ import {
   partitionApprovals,
   resolveApprovalStatusLabel,
   summarizeEditTargetPreview,
+  settleEndedTurnTraces,
   summarizeTrace,
   recoveryDraft,
   formatStepTime,
@@ -899,8 +900,14 @@ const AssistantMessageCard: React.FC<{
   );
   const waiting = pendingApprovals.length > 0;
   const hasRejected = resolvedCounts.rejected + resolvedCounts.timedOut + resolvedCounts.cancelled > 0;
-  const trace = useMemo(() => summarizeTrace(entry.toolCalls, entry.subagents, waiting),
-    [entry.toolCalls, entry.subagents, waiting]);
+  const settledEntry = useMemo(
+    () => (entry.finishReason || entry.errorMessage ? settleEndedTurnTraces(entry) : entry),
+    [entry]
+  );
+  const trace = useMemo(
+    () => summarizeTrace(settledEntry.toolCalls, settledEntry.subagents, waiting),
+    [settledEntry.toolCalls, settledEntry.subagents, waiting]
+  );
   const StateIcon = trace?.state === "running" ? LoaderCircle : trace?.state === "waiting" ? ShieldAlert
     : trace?.state === "error" ? CircleAlert : trace?.state === "interrupted" ? CirclePause : CircleCheck;
   const { progress, answer } = useMemo(() => splitAssistantOutput(entry), [entry]);

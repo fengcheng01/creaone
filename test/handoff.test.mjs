@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { HandoffBuilder, handoffMaxBytes } from '../src/runtime/harnesses/handoff.ts';
+import { HandoffBuilder, handoffMaxBytes, resumeFitsContextWindow } from '../src/runtime/harnesses/handoff.ts';
 import { NativeAdapter } from '../src/runtime/harnesses/native-adapter.ts';
 
 test('内置轮次中止或失败仍同步已经接收的用户消息', async () => {
@@ -132,6 +132,27 @@ test('按目标模型窗口收紧交接预算，未知窗口保留默认上限�
   const bounded = handoff.build({ summaryText: null }, undefined, history, undefined, small);
   assert.ok(Buffer.byteLength(bounded.prefix) <= small);
   assert.equal(handoff.build({ summaryText: null }, undefined, history, undefined, 0).prefix, undefined);
+});
+
+test('同引擎换模型时仅在窗口和旧上下文都已知且明确放不下时重建会话', () => {
+  assert.equal(resumeFitsContextWindow({}), undefined);
+  assert.equal(resumeFitsContextWindow({ contextWindow: 4_000 }), undefined);
+  assert.equal(resumeFitsContextWindow({
+    contextWindow: 4_000,
+    retainedContextTokens: 1_000,
+    currentInput: '继续',
+  }), true);
+  assert.equal(resumeFitsContextWindow({
+    contextWindow: 4_000,
+    retainedContextTokens: 5_450,
+    currentInput: '继续',
+  }), false);
+  assert.equal(resumeFitsContextWindow({
+    contextWindow: 1_500,
+    retainedContextTokens: 200,
+    systemText: '规则'.repeat(200),
+    currentInput: '继续',
+  }), false);
 });
 
 test('历史附件只交接去重清单与数量，不暴露路径也不重复发送内容', () => {

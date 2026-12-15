@@ -31,6 +31,25 @@ export interface WorkflowDiagnosisNote {
   detail: string;
 }
 
+export interface WorkflowTrendEntry {
+  id: string;
+  prompt: string;
+  status: WorkflowRun['status'];
+  createdAt: string;
+  durationMs: number | null;
+  reworked: boolean;
+}
+
+export interface WorkflowTrend {
+  entries: WorkflowTrendEntry[];
+  delivered: number;
+  reworked: number;
+  medianMs: number | null;
+  longestMs: number;
+  ruleVersion: string;
+  otherRuleRuns: number;
+}
+
 export interface WorkflowRunDiagnosis {
   scenario: Trial;
   scenarioLabel: string;
@@ -102,17 +121,104 @@ function totalRunDuration(run: WorkflowRun, nowMs: number) {
   return Math.max(wall, longestStage);
 }
 
-export function recentWorkflowTrend(selected: WorkflowRun, runs: readonly WorkflowRun[]) {
+function compareText(left: string, right: string) {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function shortFingerprint(value: string) {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index++) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0').toUpperCase().slice(0, 8);
+}
+
+/**
+ * 冻结运行中真正影响执行行为的规则。
+ * 画布坐标、图标、名称和更新时间只影响展示，不应拆散可比较的历史样本。
+ */
+export function workflowRuleSignature(run: WorkflowRun) {
+  const graph = run.graphSnapshot;
+  if (!graph) return null;
+  const nodeKeys = new Map<string, string>();
+  for (const node of graph.nodes) {
+    nodeKeys.set(node.id, node.role === 'custom'
+      ? `check:${node.title}`
+      : `node:${node.role}:${node.type}`);
+  }
+  const nodes = graph.nodes.map(node => ({
+    key: nodeKeys.get(node.id)!,
+    type: node.type,
+    role: node.role,
+    title: node.title,
+    permission: node.permission,
+    harnessId: node.harnessId,
+    modelId: node.modelId,
+    reasoning: node.reasoning ?? null,
+    worktreeGroup: node.worktreeGroup ?? false,
+    prompt: node.prompt ?? '',
+    requireApproval: node.requireApproval ?? null,
+    invariant: node.invariant ?? null,
+    onFail: node.onFail ?? null,
+    maxRounds: node.maxRounds ?? null
+  })).sort((left, right) => compareText(left.key, right.key));
+  const edges = graph.edges.map(edge => ({
+    from: nodeKeys.get(edge.from) ?? edge.from,
+    to: nodeKeys.get(edge.to) ?? edge.to,
+    kind: edge.kind
+  })).sort((left, right) => compareText(left.from, right.from) || compareText(left.to, right.to)
+    || compareText(left.kind, right.kind));
+  const profile = run.profileSnapshot;
+  return JSON.stringify({
+    graph: {
+      maxRevisions: graph.execution?.maxRevisions ?? null,
+      nodes,
+      edges
+    },
+    profile: {
+      requirePlanApproval: profile.requirePlanApproval,
+      useWorktreeForParallel: profile.useWorktreeForParallel,
+      maxReviewRounds: profile.maxReviewRounds,
+      haltOnContractConflict: profile.haltOnContractConflict,
+      haltOnRepeatedError: profile.haltOnRepeatedError,
+      injectIntoMasterPrompt: profile.injectIntoMasterPrompt,
+      roles: (['planner', 'frontend', 'backend', 'reviewer'] as const).map(role => {
+        const config = profile.roles[role];
+        return {
+          role,
+          harnessId: config.harnessId,
+          modelId: config.modelId,
+          extraPrompt: config.extraPrompt,
+          reasoning: config.reasoning ?? null
+        };
+      })
+    }
+  });
+}
+
+/** 为趋势界面提供稳定、不可逆的规则短标识，仅用于区分样本。 */
+export function workflowRuleVersion(run: WorkflowRun) {
+  const signature = workflowRuleSignature(run);
+  return signature === null ? null : shortFingerprint(signature);
+}
+
+export function recentWorkflowTrend(selected: WorkflowRun, runs: readonly WorkflowRun[]): WorkflowTrend | null {
   const graphId = selected.graphSnapshot?.id;
   if (!graphId) return null;
-  const recent = runs
+  const selectedSignature = workflowRuleSignature(selected);
+  if (!selectedSignature) return null;
+  const sameGraph = runs
     .filter(run => run.sessionId === selected.sessionId && run.mode === selected.mode &&
-      run.graphSnapshot?.id === graphId && workflowRunTerminal(run) && validTimestamp(run.createdAt) !== undefined)
+      run.graphSnapshot?.id === graphId && workflowRunTerminal(run) && validTimestamp(run.createdAt) !== undefined);
+  const matching = sameGraph.filter(run => workflowRuleSignature(run) === selectedSignature);
+  const otherRuleRuns = sameGraph.length - matching.length;
+  const recent = matching
     .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
     .slice(0, 10);
-  if (recent.length < 2) return null;
+  if (recent.length < 2 && otherRuleRuns === 0) return null;
 
-  const entries = recent.map(run => {
+  const entries: WorkflowTrendEntry[] = recent.map(run => {
     const end = validTimestamp(run.updatedAt);
     const durationMs = end !== undefined && end >= Date.parse(run.createdAt) ? totalRunDuration(run, end) : null;
     const reworked = run.stages.some(stage => stage.phase === 'fixing' && stage.status !== 'queued');
@@ -129,7 +235,9 @@ export function recentWorkflowTrend(selected: WorkflowRun, runs: readonly Workfl
     delivered: delivered.length,
     reworked: entries.filter(entry => entry.reworked).length,
     medianMs,
-    longestMs: Math.max(...entries.map(entry => entry.durationMs ?? 0))
+    longestMs: Math.max(...entries.map(entry => entry.durationMs ?? 0)),
+    ruleVersion: shortFingerprint(selectedSignature),
+    otherRuleRuns
   };
 }
 

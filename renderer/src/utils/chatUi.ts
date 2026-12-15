@@ -237,6 +237,32 @@ export function toolAction(name: string) {
 
 type TraceStep = ToolTraceItem | SubagentTraceItem;
 
+/**
+ * 收敛已结束轮次中缺少结果事件的步骤。
+ * 未返回结果不能视为完成，统一记为中断，避免停止或断线后残留“正在执行”。
+ */
+export function settleEndedTurnTraces(entry: ChatEntry): ChatEntry {
+  if (entry.role !== "assistant") return entry;
+  const hasRunningTool = entry.toolCalls.some((step) => step.status === "running");
+  const hasRunningAgent = entry.subagents?.some((step) => step.status === "running") ?? false;
+  if (!hasRunningTool && !hasRunningAgent) return entry;
+  return {
+    ...entry,
+    toolCalls: hasRunningTool
+      ? entry.toolCalls.map((step) =>
+          step.status === "running" ? { ...step, status: "interrupted" as const } : step
+        )
+      : entry.toolCalls,
+    ...(entry.subagents && hasRunningAgent
+      ? {
+          subagents: entry.subagents.map((step) =>
+            step.status === "running" ? { ...step, status: "interrupted" as const } : step
+          )
+        }
+      : {})
+  };
+}
+
 /** 恢复草稿仅包含固定动作名，不复用外部工具名、调用参数、输出或子代理任务原文。 */
 export function recoveryDraft(steps: readonly TraceStep[]) {
   const issues: string[] = [];
@@ -294,7 +320,7 @@ export function summarizeTrace(tools: ChatEntry["toolCalls"], agents: ChatEntry[
     : state === "done" ? `已完成 ${steps.length} 步` : `共 ${steps.length} 步`;
   const details = [
     !waiting && counts.running > 1 && `${counts.running} 项进行中`,
-    (waiting || counts.running) && counts.done && `已完成 ${counts.done} 步`,
+    counts.done > 0 && steps.length > counts.done && `已完成 ${counts.done} 步`,
     counts.error && `${counts.error} 项失败`,
     counts.interrupted && `${counts.interrupted} 项中断`,
     agents?.length && `${agents.length} 个子代理`

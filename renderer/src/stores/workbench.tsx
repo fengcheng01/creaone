@@ -198,6 +198,7 @@ import {
   settleEndedTurnApprovals,
   upsertPendingApproval
 } from "../utils/approvals";
+import { settleEndedTurnTraces } from "../utils/chatUi";
 import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
 import { changeGlobalShortcut } from "../utils/globalShortcut";
 import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
@@ -2031,13 +2032,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setChatEntries((prev) =>
           prev.map((e) =>
             e.turnId === p.turnId && e.role === "assistant"
-              ? settleEndedTurnApprovals({
-                  ...e,
-                  isStreaming: false,
-                  finishReason: p.finishReason,
-                  answerStart: p.answerStart,
-                  ...(p.stepLimitReached ? { stepLimitReached: true } : {})
-                })
+              ? settleEndedTurnTraces(settleEndedTurnApprovals({
+                ...e,
+                isStreaming: false,
+                finishReason: p.finishReason,
+                answerStart: p.answerStart,
+                ...(p.stepLimitReached ? { stepLimitReached: true } : {})
+              }))
               : e
           )
         );
@@ -2080,7 +2081,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setChatEntries((prev) =>
           prev.map((e) =>
             e.turnId === p.turnId && e.role === "assistant"
-              ? settleEndedTurnApprovals({ ...e, isStreaming: false, errorMessage: p.message })
+              ? settleEndedTurnTraces(
+                  settleEndedTurnApprovals({ ...e, isStreaming: false, errorMessage: p.message })
+                )
               : e
           )
         );

@@ -20,6 +20,13 @@ const changesContext = (event: HistoryEvent) =>
   event.type === 'checkpoint_created' ||
   (event.type === 'tool_result' && event.payload.toolName === 'run_project_action');
 
+function contextReserves(contextWindow: number) {
+  return {
+    outputReserve: Math.min(8_192, Math.max(512, Math.ceil(contextWindow * 0.15))),
+    safetyReserve: Math.max(512, Math.ceil(contextWindow * 0.10)),
+  };
+}
+
 /**
  * 按目标模型窗口给历史交接留出保守空间。
  * 本轮输入始终由调用方完整放在交接内容之后，这里只压缩可回溯的历史。
@@ -35,13 +42,35 @@ export function handoffMaxBytes({
 }): number {
   if (typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow <= 0) return maxHandoffBytes;
   const fixedTokens = estimateTokens(systemText) + estimateTokens(currentInput) + estimateTokens(extraContext);
-  const outputReserve = Math.min(8_192, Math.max(512, Math.ceil(contextWindow * 0.15)));
-  const safetyReserve = Math.max(512, Math.ceil(contextWindow * 0.10));
+  const { outputReserve, safetyReserve } = contextReserves(contextWindow);
   const retained = Number.isFinite(retainedContextTokens) ? Math.max(0, Math.ceil(retainedContextTokens)) : 0;
   const availableTokens = contextWindow - fixedTokens - outputReserve - safetyReserve - retained;
   if (availableTokens < 768) return 0;
   const budgetTokens = Math.min(maxHandoffTokens, Math.floor(contextWindow * 0.25), availableTokens);
   return Math.min(maxHandoffBytes, Math.floor(budgetTokens * 2.5));
+}
+
+/**
+ * 判断已有原生会话能否直接容纳新模型下的一轮输入。
+ * 仅在目标窗口与已占用上下文都有真实数据时返回布尔值；未知时保留原续接行为。
+ */
+export function resumeFitsContextWindow({
+  contextWindow, systemText = '', currentInput = '', extraContext = '', retainedContextTokens,
+}: {
+  contextWindow?: number;
+  systemText?: string;
+  currentInput?: string;
+  extraContext?: string;
+  retainedContextTokens?: number;
+}): boolean | undefined {
+  if (typeof contextWindow !== 'number' || !Number.isSafeInteger(contextWindow) || contextWindow <= 0) return undefined;
+  if (typeof retainedContextTokens !== 'number' || !Number.isFinite(retainedContextTokens) || retainedContextTokens <= 0) {
+    return undefined;
+  }
+  const fixedTokens = estimateTokens(systemText) + estimateTokens(currentInput) + estimateTokens(extraContext);
+  const retained = Math.ceil(retainedContextTokens);
+  const { outputReserve, safetyReserve } = contextReserves(contextWindow);
+  return retained + fixedTokens + outputReserve + safetyReserve <= contextWindow;
 }
 
 function executionSummary(events: HistoryEvent[], gitStatus?: string) {

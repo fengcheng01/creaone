@@ -265,6 +265,106 @@ test('旧引擎会话上下文已满时改用新会话接管；新旧会话都�
   assert.equal(resumed.prefix, undefined);
 });
 
+test('同引擎换小窗口模型时，放得下继续原生会话，放不下则重建或拒绝', { timeout: 30000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-model-window-'));
+  const requests = [];
+  let assignedSessions = 0;
+  const fake = {
+    id: 'codex',
+    name: 'Codex',
+    async probe(config) {
+      return {
+        id: 'codex',
+        name: 'Codex',
+        defaultModel: config.defaultModel || 'large',
+        models: [
+          { id: 'large', label: 'Large', contextWindow: 8_000 },
+          { id: 'small', label: 'Small', contextWindow: 4_000 },
+          { id: 'tiny', label: 'Tiny', contextWindow: 1_500 },
+        ],
+      };
+    },
+    async run(request, callbacks) {
+      const assigned = request.externalSessionId || 'codex-native-' + (++assignedSessions);
+      requests.push({
+        content: request.input.content,
+        modelId: request.modelId,
+        externalId: request.externalSessionId,
+        assigned,
+        prefix: request.handoffPrefix,
+      });
+      callbacks.bind(assigned);
+      callbacks.delivered?.();
+      if (request.input.content === '轻量任务') {
+        callbacks.usage({ inputTokens: 900, outputTokens: 100, contextTokens: 1_000, contextWindow: 8_000 });
+      }
+      if (request.input.content === '先讨论方案') {
+        callbacks.usage({ inputTokens: 5_400, outputTokens: 50, contextTokens: 5_450, contextWindow: 8_000 });
+      }
+      callbacks.emit('text_delta', { delta: '已完成' });
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const request = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  assert.equal((await request('/harnesses/codex/config', 'PATCH', {
+    executablePath: process.execPath,
+    defaultModel: 'large',
+  })).code, 0);
+  assert.equal((await request('/harnesses/codex/probe', 'POST', {})).code, 0);
+  const createSession = async () => (await request('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID })).data;
+  const runTurn = async (path, modelId, content) => {
+    const accepted = await request(path + '/messages', 'POST', { harnessId: 'codex', modelId, content });
+    assert.equal(accepted.code, 0, accepted.message);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const { data: events } = await request(path + '/events');
+      if (events.some(event => event.payload.turnId === accepted.data.turnId &&
+          ['turn_completed', 'turn_error'].includes(event.type))) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('轮次未结束');
+  };
+
+  const lightweight = await createSession();
+  const lightweightPath = '/sessions/' + lightweight.id;
+  await runTurn(lightweightPath, 'large', '轻量任务');
+  await runTurn(lightweightPath, 'small', '继续轻量任务');
+  assert.equal(requests[1].externalId, requests[0].assigned);
+  assert.equal(requests[1].prefix, undefined);
+
+  const crowded = await createSession();
+  const crowdedPath = '/sessions/' + crowded.id;
+  await runTurn(crowdedPath, 'large', '先讨论方案');
+  const beforeReject = requests.length;
+  const rejected = await request(crowdedPath + '/messages', 'POST', {
+    harnessId: 'codex',
+    modelId: 'tiny',
+    content: '继续',
+  });
+  assert.equal(rejected.code, 40901);
+  assert.match(rejected.message, /上下文不足以交接历史/u);
+  assert.equal(requests.length, beforeReject);
+
+  await runTurn(crowdedPath, 'small', '继续');
+  const rebuilt = requests.at(-1);
+  assert.equal(rebuilt.modelId, 'small');
+  assert.equal(rebuilt.externalId, undefined);
+  assert.match(rebuilt.prefix, /先讨论方案/u);
+  const notice = (await request(crowdedPath + '/events')).data
+    .filter(event => event.type === 'harness_resume_fallback').at(-1);
+  assert.equal(notice.payload.reason, 'context_window');
+  assert.match(notice.payload.message, /目标模型无法容纳原会话上下文/u);
+
+  await runTurn(crowdedPath, 'small', '确认');
+  const resumed = requests.at(-1);
+  assert.equal(resumed.externalId, rebuilt.assigned);
+  assert.equal(resumed.prefix, undefined);
+});
+
 test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 30000 }, async () => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-router-turn-')));
   const root = join(home, 'workspace');

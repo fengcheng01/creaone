@@ -18,8 +18,9 @@ import type {
   WorkspaceKind
 } from "../types/contract.ts";
 import { settleEndedTurnApprovals } from "./approvals.ts";
+import { settleEndedTurnTraces } from "./chatUi.ts";
 
-export { settleEndedTurnApprovals };
+export { settleEndedTurnApprovals, settleEndedTurnTraces };
 
 export function harnessResumeFallbackEntry(
   turnId: string,
@@ -28,7 +29,7 @@ export function harnessResumeFallbackEntry(
   message?: string
 ): ChatEntry {
   const fallback = reason === "context_window"
-    ? "目标引擎旧会话上下文空间不足，已改用新会话并发送精简交接上下文。"
+    ? "目标模型无法容纳原会话上下文，已改用新会话并发送精简交接上下文。"
     : "引擎未能续接原会话，已新建引擎会话并使用本地交接上下文。";
   return {
     id: `harness-resume-fallback-${turnId}`,
@@ -962,11 +963,6 @@ export function projectEventsToChatEntries(
     if (ev.type === "turn_error") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt);
       entry.errorMessage = typeof p.message === "string" ? p.message : "执行过程中出现异常";
-      if (p.interrupted === true) {
-        for (const trace of [...entry.toolCalls, ...(entry.subagents ?? [])]) {
-          if (trace.status === "running") trace.status = "interrupted";
-        }
-      }
       entry.isStreaming = false;
       endedEntries.add(entry);
       continue;
@@ -1029,7 +1025,10 @@ export function projectEventsToChatEntries(
 
   // 对已结束轮次内仍无 approval_resolved 的遗留待审批事件自动收敛，避免重放产生永久 pending 僵尸卡
   if (endedEntries.size > 0) {
-    return entries.map((entry) => (endedEntries.has(entry) ? settleEndedTurnApprovals(entry) : entry));
+    return entries.map((entry) => {
+      if (!endedEntries.has(entry)) return entry;
+      return settleEndedTurnTraces(settleEndedTurnApprovals(entry));
+    });
   }
 
   return entries;

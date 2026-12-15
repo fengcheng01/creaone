@@ -12,6 +12,7 @@ import {
   formatToolDisplayName,
   partitionApprovals,
   resolveApprovalStatusLabel,
+  settleEndedTurnTraces,
   summarizeEditTargetPreview,
   summarizeTrace,
   formatStepTime,
@@ -226,6 +227,46 @@ test("执行摘要仅统计真实结果，同时标明并行、失败、中断�
   const completed = summarizeTrace(Array(100).fill(done), [], false);
   assert.equal(completed.label, "已完成 100 步");
   assert.equal(completed.marks.length, 10);
+});
+
+test("手动停止后收敛仍在运行的步骤，不继续显示正在执行", async () => {
+  const { projectEventsToChatEntries } = await import("../src/utils/harness.ts");
+  const events = [
+    ["turn_started", {}],
+    ["tool_call", { callId: "done", toolName: "read_file" }],
+    ["tool_result", { callId: "done", toolName: "read_file", ok: true, durationMs: 120 }],
+    ["tool_call", { callId: "shell-a", toolName: "run_shell" }],
+    ["tool_call", { callId: "shell-b", toolName: "run_shell" }],
+    ["tool_call", { callId: "shell-c", toolName: "run_shell" }],
+    ["subagent_started", { subagentId: "review", task: "检查边界" }],
+    ["turn_completed", { finishReason: "aborted" }]
+  ].map(([type, payload], seq) => ({
+    type, id: String(seq), seq, role: "system", payload: { turnId: "turn", ...payload },
+    createdAt: "2026-12-15T10:00:00Z"
+  }));
+  const [entry] = projectEventsToChatEntries(events, []);
+  assert.deepEqual(entry.toolCalls.map((step) => step.status), ["done", "interrupted", "interrupted", "interrupted"]);
+  assert.equal(entry.subagents?.[0].status, "interrupted");
+  const trace = summarizeTrace(entry.toolCalls, entry.subagents, false);
+  assert.equal(trace.state, "interrupted");
+  assert.equal(trace.details, "已完成 1 步 · 4 项中断 · 1 个子代理");
+  assert.doesNotMatch(`${trace.label} ${trace.details}`, /正在执行|项进行中/u);
+});
+
+test("终态收敛保留成功步骤，并同时覆盖普通错误与未返回结果的子代理", () => {
+  const entry = {
+    role: "assistant",
+    toolCalls: [
+      { callId: "done", status: "done" },
+      { callId: "missing", status: "running" }
+    ],
+    subagents: [{ subagentId: "agent", status: "running" }, { subagentId: "ok", status: "done" }]
+  };
+  const settled = settleEndedTurnTraces(entry);
+  assert.deepEqual(settled.toolCalls.map((step) => step.status), ["done", "interrupted"]);
+  assert.deepEqual(settled.subagents.map((step) => step.status), ["interrupted", "done"]);
+  assert.notEqual(settled, entry);
+  assert.equal(settleEndedTurnTraces(settled), settled);
 });
 
 test("过程可折叠，历史回放保留分界，不折叠中止、代码或无明确结论的正文", async () => {
