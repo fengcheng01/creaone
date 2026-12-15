@@ -81,6 +81,15 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
   assert.equal(done.data.harness.id, 'codex');
   assert.equal(done.data.harness.available, true);
   assert.equal(done.data.harness.version, '0.50.0');
+
+  // Qoder 的 npm 兼容包依赖 postinstall，安装白名单单独放行脚本，其他引擎仍保持禁用。
+  fakeCli(bin, 'qoder', { batch: ['echo qoder-cli 1.1.112'], posix: ['echo "qoder-cli 1.1.112"'] });
+  const qoder = await install('qoder');
+  assert.equal(qoder.code, 0, qoder.message);
+  assert.equal(qoder.data.result.installed, true);
+  assert.equal(qoder.data.result.command, 'npm install -g --force --no-audit --no-fund @qoder-ai/qodercli@latest');
+  assert.equal(qoder.data.result.executablePath, realpathSync.native(join(bin, windows ? 'qoder.cmd' : 'qoder')));
+
   writeFileSync(marker, 'failed');
   assert.equal((await install('codex')).code, 50001, '旧版本仍在时，安装失败不能报成功');
   assert.equal((await api('/harnesses/codex/upgrade', { command: 'anything' })).code, 40001);

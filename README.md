@@ -35,7 +35,7 @@
 - **同进程只读 Subagent 与自动换窗摘要**
   - 支持主 Agent 通过 `spawn_subagent` 并行委派独立只读调研/复核任务，联动父会话中止；当上下文达到 `75%` 阈值且满足历史轮次条件时由辅助模型自动压缩换窗。
 - **多引擎控制面与跨引擎交接**
-  - 内置引擎开箱可用，另可接入 Claude Code、Codex，以及经 ACP 协议接入的 DeepSeek Harness、OpenCode、MiMo Code、Antigravity、ZCode、Gemini CLI 与自定义本地 Agent。
+  - 内置引擎开箱可用，另可接入 Claude Code、Codex，以及经 ACP 协议接入的 DeepSeek Harness、OpenCode、MiMo Code、Antigravity、Qoder、ZCode、Gemini CLI 与自定义本地 Agent。
   - 「设置 → Agent 引擎」列出各 Agent 的本机 CLI 版本。点击「检查 Agent 更新」后，可按安装渠道一键升级受支持的引擎，并自动复查版本。ZCode CLI 由原安装渠道更新，ACP 桥接可独立安装。会话内可逐轮切换引擎与模型。
   - 切换引擎时按原引擎绑定直接续接、只交接增量或进行完整交接，保留首轮需求、近期对话、执行摘要与当前 Git 变更；交接文本按目标模型上下文窗口预留系统提示、本轮指令和输出空间，模型可用 `read_session_history` 按序号回查被省略的历史。
   - 交接绑定和同步游标只在目标引擎确认收到消息后推进。发送前断线会继续补发，送达后失败不会重复发送。增量预算不足或同一引擎换到明确装不下旧上下文的小窗口模型时，自动改用新会话发送精简交接；新旧会话都放不下时拒绝发送并保留原状态。

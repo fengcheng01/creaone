@@ -318,7 +318,7 @@ test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () =
   // 本地兜底 ACP 预设完整包含内置与自定义模板
   assert.deepEqual(
     DEFAULT_ACP_PRESETS.map((p) => p.id),
-    ["deepseek-harness", "opencode", "mimo-code", "antigravity", "zcode", "gemini-cli", "custom"]
+    ["deepseek-harness", "opencode", "mimo-code", "antigravity", "qoder", "zcode", "gemini-cli", "custom"]
   );
 
   // zcode 作为内置 ACP 预设接入，兜底元信息解析为 acp 色调且命名正确
@@ -334,6 +334,8 @@ test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () =
   assert.equal(resolveHarnessDisplayMeta("mimo-code", DEFAULT_HARNESS_LIST).shortLabel, "MiMo");
   assert.equal(resolveHarnessDisplayMeta("antigravity", DEFAULT_HARNESS_LIST).badgeTone, "acp");
   assert.equal(resolveHarnessDisplayMeta("antigravity", DEFAULT_HARNESS_LIST).shortLabel, "Antigravity");
+  assert.equal(resolveHarnessDisplayMeta("qoder", DEFAULT_HARNESS_LIST).badgeTone, "acp");
+  assert.equal(resolveHarnessDisplayMeta("qoder", DEFAULT_HARNESS_LIST).shortLabel, "Qoder");
 });
 
 test("syncHarnessDrafts 在引擎刷新或重新检测时保留用户未保存草稿，仅同步未修改字段", () => {

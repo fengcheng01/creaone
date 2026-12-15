@@ -762,6 +762,16 @@ Mac arm64 打包版使用隔离的项目和会话。两份测试工作簿检出 
 - macOS Electron 使用隔离数据和本地 Codex 协议桩验证：三个命令步骤运行时显示“正在执行命令 · 3 项进行中”，点击停止后立即变为“共 3 步 · 3 项中断”，展开后三个步骤均为已中断，刷新会话仍保持中断态。检查了 `1440 × 920` 浅色和 `980 × 720` 深色窄窗口。
 - 本轮未接入真实外部模型执行手动停止或模型切换，也未运行 Windows 桌面；趋势验证使用单元测试和冻结样本，没有额外构造跨版本对比界面。
 
+## 2026-12-15 Qoder ACP 接入与未送达重试隔离
+
+- [Qoder 官方 ACP 文档](https://docs.qoder.com/cli/acp.md)确认标准启动方式为 `qoder --acp`，登录复用 `qoder login` 的本机状态，也可通过 `QODER_PERSONAL_ACCESS_TOKEN` 认证。[官方安装文档](https://docs.qoder.com/cli/installation.md)说明优先使用安装脚本，npm 包作为兼容安装渠道，并提供 `qoder update`。
+- [ACP 预设](../src/runtime/harnesses/acp-adapter.ts)把 Qoder 注册为内置 ACP 引擎，沿用通用协议适配器的流式正文、思考、工具审批、MCP、模型发现、会话续接和上下文用量上报。探测失败时会明确提示登录或环境变量配置方式。
+- [引擎设置](../renderer/src/components/settings/HarnessesTab.tsx)显示 Qoder 的安装状态、CLI 版本、ACP 连接状态与能力标签，支持覆盖可执行路径、选择发现到的模型和从原安装渠道执行升级。原生安装使用 `qoder update`，npm 安装继续走全局 npm 包。
+- [编排色谱](../renderer/src/utils/workflowGraph.ts)与执行规则可直接选择 Qoder，无需创建自定义 ACP 引擎。[预设与路由测试](../test/acp-adapter.test.mjs)和[版本测试](../test/harness-updates.test.mjs)覆盖命令映射、内置保护、预设清单、npm 最新版本查询与原生更新命令。
+- [会话路由](../src/runtime/harnesses/session-router.ts)只在适配器确认送达后发布并持久化本轮的模型窗口与上下文遥测。新会话在收到消息前断开时，旧绑定、`windowModelId`、窗口大小和上下文占用保持不变，后续重试仍会重新判断预算并补发完整交接。
+- [重试回归](../test/session-router.test.mjs)覆盖旧会话占用 `5,450` tokens、切换到 `4,000` 窗口、首次替代会话发送前断线、原遥测未被覆盖、再次重试仍创建新会话与补发交接，以及成功后才续接新原生会话。
+- 本轮仅核对官方协议与安装方式，并使用现有本地 ACP 协议桩验证通用适配路径，没有启动真实 Qoder 账号会话。
+
 ## 初次评估与验收标准
 
 CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑。下表保留改版前发现的问题和验收标准，最新进度见上表。

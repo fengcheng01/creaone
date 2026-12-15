@@ -220,10 +220,12 @@ Apple 芯片 Mac 下载 `CreaOne-<版本>-mac-arm64.dmg`，Intel 芯片 Mac 下�
 
 点击「检查 Agent 更新」，核对每个外部 Agent 的 CLI 版本。发现更新时，名称下方显示「当前版本 → 新版本」。点击「一键升级」后，CreaOne 会再次检测实际运行的 CLI，确认它已达到目标版本。正在使用该引擎的任务结束后才能升级。CreaOne 应用自身和内置引擎通过「版本与更新」升级。
 
-- 通过 npm 全局安装的 Claude Code、Codex、DeepSeek Harness、OpenCode 和 MiMo Code 会先核对 npm 全局目录。识别为 Homebrew 安装的 Claude Code、Codex 和 OpenCode 通过对应的 Homebrew 渠道升级。
-- Antigravity 使用官方平台版本清单和 `agy update`。原生安装的 Claude Code 和 OpenCode 可使用自带更新命令。
+- 通过 npm 全局安装的 Claude Code、Codex、DeepSeek Harness、OpenCode、MiMo Code 和 Qoder 会先核对 npm 全局目录。识别为 Homebrew 安装的 Claude Code、Codex 和 OpenCode 通过对应的 Homebrew 渠道升级。
+- Antigravity 使用官方平台版本清单和 `agy update`，Qoder 使用 `qoder update`。原生安装的 Claude Code 和 OpenCode 可使用自带更新命令。
 - ZCode 优先读取 `ZCODE_BIN` 指向的 CLI，然后查找 PATH 和桌面应用内置 CLI。该版本可能与桌面应用版本不同。请从原安装渠道更新 ZCode，「安装 ACP 桥接」仅安装用于连接的程序。
 - 自定义 ACP 引擎及无法确认升级渠道的安装需手动更新。「重新检测连接」会重新检查启动和登录状态。
+
+Qoder 以官方 `qoder --acp` 方式接入。首次使用先运行 `qoder login` 完成浏览器登录，ACP 会复用同一登录状态。若通过自定义 ACP 引擎接入，也可用脱敏环境变量配置 `QODER_PERSONAL_ACCESS_TOKEN`。Qoder 官方推荐安装脚本，CreaOne 的「一键安装」使用其 npm 兼容包，已有官方原生安装则按 `qoder update` 更新。
 
 发送消息前可在输入框选择引擎与模型，切换只影响当前会话。引擎菜单会按当前会话将可选目标分为「已有原会话 · 可续接」「首次交给此引擎 · 精简历史交接」和「全新起步」。再次切回曾用过的引擎会恢复原引擎会话，并只补充切换期间新增的内容。首次交给某引擎时会新建目标会话并注入完整交接。交接文本按目标模型上下文窗口裁剪，始终完整保留本轮指令和当前消息附件。
 

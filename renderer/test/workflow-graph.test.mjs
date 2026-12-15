@@ -516,6 +516,7 @@ test("图结构合法性校验、自动排布与异构引擎色谱解析", () =>
   const newEdge = createDraftGraphEdge("n-plan", "n-fe", edges, "normal");
   assert.ok(newEdge.id.startsWith("e-"));
   assert.equal(resolveStudioEngineColor("codex").color, "var(--green)");
+  assert.equal(resolveStudioEngineColor("qoder").color, "var(--studio-blue)");
   assert.equal(resolveStudioEngineColor("acp-custom-agent").shortLabel, "Custom Agent");
   assert.equal(resolveNodePermissionMeta("worktree_write").shortLabel, "Worktree");
 });

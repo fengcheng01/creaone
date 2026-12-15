@@ -552,6 +552,8 @@ export class SessionRouter {
     const meter = new ExternalMeter();
     let lastMetricsAt = 0;
     const publishMetrics = (force = false) => {
+      // 未确认送达的尝试属于可原样重试的临时会话，不能推进当前会话的模型与上下文遥测。
+      if (!delivered) return;
       if (!force && Date.now() - lastMetricsAt < 300) return;
       lastMetricsAt = Date.now();
       this.publish('turn_metrics', { ...scope, stats: meter.snapshot(session.stats, started.modelId) });
@@ -617,6 +619,7 @@ export class SessionRouter {
         active.delivered = true;
         deliveredExternalId ||= externalId || request.externalSessionId || '';
         emitFallback();
+        publishMetrics(true);
       },
       setSteer: steer => {
         active.steer = steer;
@@ -692,12 +695,14 @@ export class SessionRouter {
       }
     }
     const stats = meter.snapshot(session.stats, started.modelId, !failure && !signal.aborted);
+    // 发送前断线时保留旧绑定对应的模型窗口和上下文占用，下一次重试仍按旧会话重新判断预算。
+    const committedStats = delivered ? stats : session.stats;
     const boundary = answerStart && answerStart < text.length ? { answerStart } : {};
     const terminal = { ...scope, stats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
     this.store.transaction(() => {
       if (reasoning) this.store.append(sessionId, 'assistant', 'reasoning_delta', { turnId: scope.turnId, delta: reasoning });
       if (text.trim()) this.store.append(sessionId, 'assistant', 'assistant_message', { turnId: scope.turnId, content: text });
-      this.store.updateSessionStats(sessionId, stats);
+      if (delivered) this.store.updateSessionStats(sessionId, stats);
       if (failure) this.store.append(sessionId, 'system', 'turn_error', { ...scope, ...failure });
       else this.store.append(sessionId, 'system', 'turn_completed', terminal);
       // 只有目标引擎确认接收本轮输入后才推进同步游标；发送前断线时下轮继续补发。
@@ -707,7 +712,7 @@ export class SessionRouter {
         this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
       }
     });
-    this.publish('turn_metrics', { ...scope, stats });
+    this.publish('turn_metrics', { ...scope, stats: committedStats });
     if (failure) this.publish('turn_error', { ...scope, ...failure });
     else this.publish('turn_completed', terminal);
     if (!failure && !signal.aborted) {

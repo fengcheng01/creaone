@@ -192,7 +192,7 @@ export type ProjectActionTestStats = z.infer<typeof projectActionTestStatsSchema
 export type ProjectActionResult = z.infer<typeof projectActionResultSchema>;
 
 export const NATIVE_HARNESS = 'creaone-native';
-export type HarnessId = 'creaone-native' | 'claude-code' | 'codex' | 'deepseek-harness' | 'opencode' | 'mimo-code' | 'antigravity' | (string & {});
+export type HarnessId = 'creaone-native' | 'claude-code' | 'codex' | 'deepseek-harness' | 'opencode' | 'mimo-code' | 'antigravity' | 'qoder' | (string & {});
 export type HandoffMode = 'resume' | 'full_handoff' | 'delta_handoff' | 'none';
 
 export interface SessionHandoffOption {
@@ -286,7 +286,7 @@ export const createAcpHarnessSchema = z.strictObject({
   args: acpArgs.optional(),
   env: acpEnv.optional(),
   defaultModel: harnessDefaultModel.optional(),
-  presetId: z.enum(['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'gemini-cli', 'zcode', 'custom']).optional(),
+  presetId: z.enum(['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'gemini-cli', 'zcode', 'custom']).optional(),
 });
 export interface AcpHarnessPreset {
   id: NonNullable<CreateAcpHarnessInput['presetId']>;

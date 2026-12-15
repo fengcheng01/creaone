@@ -3881,6 +3881,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           pushToast(`${harness.name} 已升级到 v${harness.version}${harness.available ? "" : "，请重新检查连接"}`);
         } else if (harness?.id === "zcode" && res.result.installed) {
           pushToast("ZCode ACP 桥接已安装，CLI 需由官方渠道安装和更新");
+        } else if (harness?.id === "qoder" && res.result.installed) {
+          pushToast("Qoder CLI 已通过 npm 兼容渠道安装；也可按官方文档使用安装脚本，登录后即可接入");
         } else if (harness?.available) {
           pushToast(`${harness.name} 安装并检测就绪${harness.version ? `（v${harness.version}）` : ""}`);
         } else {

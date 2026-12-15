@@ -7,7 +7,7 @@ import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
 import type { HarnessInstallResult } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 
-type InstallSpec = { packages: string[]; bin: string; label: string };
+type InstallSpec = { packages: string[]; bin: string; label: string; ignoreScripts?: boolean };
 
 /** 各引擎对应的 npm 包与可执行名（与前端可安装清单保持一致） */
 const installSpecs: Record<string, InstallSpec> = {
@@ -17,6 +17,8 @@ const installSpecs: Record<string, InstallSpec> = {
   opencode: { packages: ['opencode-ai'], bin: 'opencode', label: 'OpenCode' },
   'mimo-code': { packages: ['@mimo-ai/cli'], bin: 'mimo', label: 'MiMo Code' },
   'gemini-cli': { packages: ['@google/gemini-cli'], bin: 'gemini', label: 'Gemini CLI' },
+  // Qoder 官方推荐安装脚本，npm 包保留为兼容安装渠道，提供 qoder / qodercli 两个入口。
+  qoder: { packages: ['@qoder-ai/qodercli'], bin: 'qoder', label: 'Qoder CLI', ignoreScripts: false },
   // ZCode 通过 ACP 桥接接入：acp-extension-zcode 提供 acp-extension-zcode / zcode-acp 等 bin。
   // 该桥接会调用本机已安装并登录的 ZCode CLI（或经 ZCODE_BIN 指定）。
   zcode: { packages: ['acp-extension-zcode'], bin: 'acp-extension-zcode', label: 'ZCode ACP 桥接' },
@@ -36,8 +38,10 @@ export async function installHarness(id: string, signal: AbortSignal): Promise<H
   if (!spec) throw new ApiError(40001, '该引擎暂不支持一键安装，请参考官方文档手动安装');
   const npm = resolveCliExecutable('npm');
   if (!npm) throw new ApiError(40001, '未找到 npm，请先安装 Node.js / npm 后再试');
-  // --force 覆盖历史残留的同名 bin shim（如旧 @brokkai/zcode-acp 遗留导致的 EEXIST）；--ignore-scripts 规避部分包在 Windows 上不兼容的 postinstall；--no-audit/--no-fund 提速并减少噪音。
-  const args = ['install', '-g', '--force', '--ignore-scripts', '--no-audit', '--no-fund', ...spec.packages.map(pkg => pkg + '@latest')];
+  // --force 覆盖历史残留的同名 bin shim（如旧 @brokkai/zcode-acp 遗留导致的 EEXIST）。
+  // 默认跳过 postinstall 以规避部分包在 Windows 上不兼容的脚本；需要 postinstall 的白名单包单独启用。
+  const scripts = spec.ignoreScripts === false ? [] : ['--ignore-scripts'];
+  const args = ['install', '-g', '--force', ...scripts, '--no-audit', '--no-fund', ...spec.packages.map(pkg => pkg + '@latest')];
   const command = 'npm ' + args.join(' ');
   const result = await runProcess(npm, args, homedir(), signal, 5 * 60_000, process.env, { outputPolicy: 'head_tail' });
   const output = (result.combinedOutput || [result.stdout, result.stderr].filter(Boolean).join('\n')).trim();

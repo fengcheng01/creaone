@@ -177,6 +177,7 @@ const BUILTIN_COMMANDS: Record<string, string> = {
   opencode: 'opencode',
   'mimo-code': 'mimo',
   antigravity: 'agy',
+  qoder: 'qoder',
   zcode: 'acp-extension-zcode',
 };
 

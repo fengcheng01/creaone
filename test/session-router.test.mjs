@@ -294,6 +294,10 @@ test('同引擎换小窗口模型时，放得下继续原生会话，放不下�
         prefix: request.handoffPrefix,
       });
       callbacks.bind(assigned);
+      if (request.input.content === '首次断线') {
+        callbacks.usage({ inputTokens: 260, outputTokens: 40, contextTokens: 300, contextWindow: 4_000 });
+        throw new Error('新会话收到消息前断开');
+      }
       callbacks.delivered?.();
       if (request.input.content === '轻量任务') {
         callbacks.usage({ inputTokens: 900, outputTokens: 100, contextTokens: 1_000, contextWindow: 8_000 });
@@ -349,10 +353,21 @@ test('同引擎换小窗口模型时，放得下继续原生会话，放不下�
   assert.match(rejected.message, /上下文不足以交接历史/u);
   assert.equal(requests.length, beforeReject);
 
+  await runTurn(crowdedPath, 'small', '首次断线');
+  const disconnectedAttempt = requests.at(-1);
+  assert.equal(disconnectedAttempt.externalId, undefined);
+  assert.match(disconnectedAttempt.prefix, /先讨论方案/u);
+  const afterDisconnect = (await request('/sessions')).data.find(item => item.id === crowded.id);
+  assert.equal(afterDisconnect.activeModel, 'small');
+  assert.equal(afterDisconnect.stats.windowModelId, 'large');
+  assert.equal(afterDisconnect.stats.contextWindow, 8_000);
+  assert.equal(afterDisconnect.stats.lastContextTokens, 5_450);
+
   await runTurn(crowdedPath, 'small', '继续');
   const rebuilt = requests.at(-1);
   assert.equal(rebuilt.modelId, 'small');
   assert.equal(rebuilt.externalId, undefined);
+  assert.notEqual(rebuilt.assigned, disconnectedAttempt.assigned);
   assert.match(rebuilt.prefix, /先讨论方案/u);
   const notice = (await request(crowdedPath + '/events')).data
     .filter(event => event.type === 'harness_resume_fallback').at(-1);

@@ -25,6 +25,8 @@ export const ACP_HARNESS_PRESETS: AcpHarnessPreset[] = [
     command: 'mimo', args: ['acp'], defaultModel: '' },
   { id: 'antigravity', name: 'Antigravity (ACP)', description: 'Google Antigravity CLI（agy acp）',
     command: 'agy', args: ['acp'], defaultModel: '' },
+  { id: 'qoder', name: 'Qoder (ACP)', description: 'Qoder 官方编程 Agent（qoder --acp）',
+    command: 'qoder', args: ['--acp'], defaultModel: '' },
   { id: 'zcode', name: 'ZCode (ACP)', description: '智谱 Z.AI ZCode CLI（GLM 模型，经 acp-extension-zcode 桥接为 ACP）',
     command: 'acp-extension-zcode', args: [], defaultModel: '' },
   { id: 'gemini-cli', name: 'Gemini CLI (ACP)', description: 'Google Gemini CLI（通过 ACP 协议接入）',
@@ -97,13 +99,14 @@ export function extractAcpModels(session: Record<string, unknown>): { models: Ha
   return { models: [...seen.values()], currentModel };
 }
 
-/** 创建随 CreaOne 随附启用的内置 ACP 引擎实例（DeepSeek Harness、OpenCode、Antigravity CLI、ZCode）。 */
+/** 创建随 CreaOne 随附启用的内置 ACP 引擎实例。 */
 export function createBuiltinAcpHarnesses(): AcpAdapter[] {
   return [
     new AcpAdapter({ id: 'deepseek-harness', name: 'DeepSeek Harness', command: 'dsh', args: ['--profile', 'acp'], presetId: 'deepseek-harness' }),
     new AcpAdapter({ id: 'opencode', name: 'OpenCode', command: 'opencode', args: ['acp'], presetId: 'opencode' }),
     new AcpAdapter({ id: 'mimo-code', name: 'MiMo Code', command: 'mimo', args: ['acp'], presetId: 'mimo-code' }),
     new AcpAdapter({ id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], presetId: 'antigravity' }),
+    new AcpAdapter({ id: 'qoder', name: 'Qoder', command: 'qoder', args: ['--acp'], presetId: 'qoder' }),
     new AcpAdapter({ id: 'zcode', name: 'ZCode', command: 'acp-extension-zcode', args: [], presetId: 'zcode' }),
   ];
 }
@@ -319,13 +322,17 @@ export class AcpAdapter implements HarnessAdapter {
         } catch {
           signal.throwIfAborted();
         }
-        if (!authenticated) reason = 'ACP 引擎无法创建会话，请检查登录状态与引擎设置';
+        if (!authenticated) reason = this.config.presetId === 'qoder'
+          ? 'Qoder 无法创建会话，请先在终端运行 qoder login，或通过自定义 ACP 引擎配置 QODER_PERSONAL_ACCESS_TOKEN'
+          : 'ACP 引擎无法创建会话，请检查登录状态与引擎设置';
       } catch {
         signal.throwIfAborted();
         reason = 'ACP 引擎握手失败，请检查命令、参数和协议版本' +
           (this.config.presetId === 'zcode'
             ? '；ZCode 需先安装官方 ZCode CLI 并登录（凭证位于 ~/.zcode/v2/config.json），或设置环境变量 ZCODE_BIN 指向其入口'
-            : '');
+            : this.config.presetId === 'qoder'
+              ? '；Qoder 需先安装官方 Qoder CLI 并登录，或通过自定义 ACP 引擎配置 QODER_PERSONAL_ACCESS_TOKEN'
+              : '');
       } finally {
         if (rpc) await this.disconnect(rpc);
       }
