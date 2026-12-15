@@ -6,6 +6,7 @@ import { redactSensitiveText } from '../shared/redaction.ts';
 const providers = new Map([
   ['creaone-native', 'creaone'], ['codex', 'codex'], ['antigravity', 'antigravity'], ['deepseek-harness', 'dsh'],
   ['dsh', 'dsh'], ['claude-code', 'claudeCode'], ['opencode', 'opencode'], ['zcode', 'zcode'],
+  ['mimo-code', 'mimo'], ['mimo', 'mimo'],
 ]);
 const heartbeatMs = 8_000;
 const retentionMs = 300_000;

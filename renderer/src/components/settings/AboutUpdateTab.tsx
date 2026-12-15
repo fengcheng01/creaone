@@ -5,7 +5,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useWorkbench } from "../../stores/workbench";
 import {
-  formatAssetPlatformLabel,
   formatReleaseNotes,
   formatPlatformLabel,
   formatUpdateProgress,
@@ -81,10 +80,6 @@ export const AboutUpdateTab: React.FC = () => {
 
   const releaseNotes = useMemo(() => formatReleaseNotes(updateCheckResult?.notes), [updateCheckResult?.notes]);
 
-  const downloadEntries = updateCheckResult?.downloads
-    ? Object.entries(updateCheckResult.downloads)
-    : [];
-
   /** 桌面宿主支持在应用内完成下载与安装时，用进度条替代跳转浏览器下载 */
   const inAppUpdateSupported = Boolean(
     window.creaoneHost?.downloadUpdate && window.creaoneHost?.installUpdate
@@ -151,8 +146,9 @@ export const AboutUpdateTab: React.FC = () => {
                 {updateCheckResult.hasUpdate ? "发现可用新版本" : "已是最新版本"}
               </span>
               <strong>
-                {formatVersionTag(updateCheckResult.currentVersion)} →{" "}
-                {formatVersionTag(updateCheckResult.latestVersion)}
+                {updateCheckResult.hasUpdate
+                  ? `${formatVersionTag(updateCheckResult.currentVersion)} → ${formatVersionTag(updateCheckResult.latestVersion)}`
+                  : formatVersionTag(updateCheckResult.currentVersion)}
               </strong>
             </div>
             <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
@@ -233,9 +229,11 @@ export const AboutUpdateTab: React.FC = () => {
                 ) : (
                   <>
                     <button type="button" className="btn btn-accent" onClick={() => void downloadAppUpdate()}>
-                      ⬇ 在应用内下载
+                      ⬇ 下载更新
                     </button>
-                    <span className="about-update-hint">下载并校验完成后，点击「重启并安装」即可完成升级</span>
+                    <span className="about-update-hint">
+                      下载当前平台/架构对应的安装包，校验完成后点击「重启并安装」即可完成升级
+                    </span>
                   </>
                 )
               ) : (
@@ -246,7 +244,7 @@ export const AboutUpdateTab: React.FC = () => {
                     disabled={openingExternal}
                     onClick={() => void handleOpenExternalUrl(updateCheckResult.downloadUrl!)}
                   >
-                    ⬇ 下载当前平台安装包
+                    ⬇ 下载更新
                   </button>
                 )
               )}
@@ -256,24 +254,6 @@ export const AboutUpdateTab: React.FC = () => {
                   {downloadState.error}
                 </span>
               )}
-            </div>
-          )}
-
-          {updateCheckResult.hasUpdate && downloadEntries.length > 0 && (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-              <span className="about-update-hint">全部安装包：</span>
-              {downloadEntries.map(([key, asset]) => (
-                <button
-                  key={key}
-                  type="button"
-                  className="btn btn-subtle"
-                  disabled={openingExternal}
-                  title={asset.sha256 ? `SHA-256: ${asset.sha256}` : asset.fileName}
-                  onClick={() => void handleOpenExternalUrl(asset.url)}
-                >
-                  {formatAssetPlatformLabel(key)}（{asset.fileName}）
-                </button>
-              ))}
             </div>
           )}
         </div>

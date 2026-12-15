@@ -37,6 +37,7 @@ import {
 import { HistoryBlock } from "./HistoryBlock";
 import { UsageBadge } from "./UsageBadge";
 import { MessageQueueBar } from "./MessageQueueBar";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { FileLink } from "./Deliverable";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
@@ -142,7 +143,7 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
   {
     id: "/skill",
     title: "挂载工作法 Skill",
-    desc: "检索并挂载已启用的工作法 Skill（支持 /skill 关键词）",
+    desc: "打开工作法 Skill 子面板检索挂载，也可在 / 后直接输入 Skill 名称",
     badge: "技能",
     keywords: ["skill", "jineng", "技能", "工作法", "挂载"]
   },
@@ -175,6 +176,22 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
     keywords: ["settings", "config", "shezhi", "设置", "配置"]
   }
 ];
+
+/** 按关键词匹配已启用工作法 Skill；一级斜杠菜单与 /skill 子面板共用同一检索规则 */
+function filterSlashSkills(enabledSkills: ExtensionSkill[], scenes: SceneConfig[], rawQuery: string): ExtensionSkill[] {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return enabledSkills;
+  return enabledSkills.filter((sk) => {
+    const sceneLabel = resolveSceneMeta(sk.scene, scenes).label;
+    return (
+      sk.name.toLowerCase().includes(q) ||
+      (sk.description ?? "").toLowerCase().includes(q) ||
+      sceneLabel.toLowerCase().includes(q) ||
+      sk.source.toLowerCase().includes(q) ||
+      sk.contentMd.toLowerCase().includes(q)
+    );
+  });
+}
 
 /** 没有协同任务的回合共用同一个空数组，保证传给消息卡片的引用稳定 */
 const EMPTY_TASKS: AgentTaskRecord[] = [];
@@ -985,6 +1002,7 @@ export const ChatStage: React.FC = () => {
   const [slashSubView, setSlashSubView] = useState<"skill" | null>(null);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
+  const slashListRef = useRef<HTMLDivElement | null>(null);
   const [sending, setSending] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [lightboxState, setLightboxState] = useState<{
@@ -1024,6 +1042,7 @@ export const ChatStage: React.FC = () => {
   const [editingMessageMeta, setEditingMessageMeta] = useState<{ entryId: string; preview: string } | null>(null);
   const [draftBeforeEdit, setDraftBeforeEdit] = useState<string | null>(null);
   const [orchestrateBarOpen, setOrchestrateBarOpen] = useState(false);
+  const [compactConfirmOpen, setCompactConfirmOpen] = useState(false);
   const [orchestrateMode, setOrchestrateMode] = useState<WorkflowRunMode>("full");
   const [orchestrating, setOrchestrating] = useState(false);
   const [preflightBlocker, setPreflightBlocker] = useState<{
@@ -1411,27 +1430,38 @@ export const ChatStage: React.FC = () => {
 
   const filteredSlashSkills = useMemo(() => {
     if (!slashPopoverVisible || !inSkillSubView) return [];
-    const rawQuery = skillPrefixMatch?.[1] ?? "";
-    const q = rawQuery.trim().toLowerCase();
-    if (!q) return enabledSkills;
-    return enabledSkills.filter((sk) => {
-      const sceneLabel = resolveSceneMeta(sk.scene, scenes).label;
-      return (
-        sk.name.toLowerCase().includes(q) ||
-        (sk.description ?? "").toLowerCase().includes(q) ||
-        sceneLabel.toLowerCase().includes(q) ||
-        sk.source.toLowerCase().includes(q) ||
-        sk.contentMd.toLowerCase().includes(q)
-      );
-    });
+    return filterSlashSkills(enabledSkills, scenes, skillPrefixMatch?.[1] ?? "");
   }, [slashPopoverVisible, inSkillSubView, skillPrefixMatch, enabledSkills, scenes]);
+
+  /** 一级斜杠菜单中直接列出的已启用 Skill（输入 /grill 等名称即可直达） */
+  const directSlashSkills = useMemo(() => {
+    if (!slashPopoverVisible || inSkillSubView) return [];
+    return filterSlashSkills(enabledSkills, scenes, inputText.slice(1));
+  }, [slashPopoverVisible, inSkillSubView, inputText, enabledSkills, scenes]);
 
   const activeSlashCount = inSkillSubView
     ? filteredSlashSkills.length
-    : filteredSlashCommands.length;
+    : filteredSlashCommands.length + directSlashSkills.length;
 
   const clampedSlashIndex =
     activeSlashCount > 0 ? Math.min(slashActiveIndex, activeSlashCount - 1) : 0;
+
+  /** 键盘/悬停切换选中项时，确保整项完整滚入菜单可视区域，避免被底部裁切 */
+  useLayoutEffect(() => {
+    if (!slashPopoverVisible) return;
+    const list = slashListRef.current;
+    if (!list) return;
+    const active = list.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (!active) return;
+    const listRect = list.getBoundingClientRect();
+    const itemRect = active.getBoundingClientRect();
+    const margin = 6;
+    if (itemRect.top < listRect.top + margin) {
+      list.scrollTop -= listRect.top + margin - itemRect.top;
+    } else if (itemRect.bottom > listRect.bottom - margin) {
+      list.scrollTop += itemRect.bottom - (listRect.bottom - margin);
+    }
+  }, [clampedSlashIndex, inSkillSubView, activeSlashCount, inputText, slashPopoverVisible]);
 
   /** 发起多 Agent 闭环编排流水线（含启动前引擎就绪预检与回退拦截） */
   const launchOrchestration = async (
@@ -1722,9 +1752,12 @@ export const ChatStage: React.FC = () => {
         if (inSkillSubView) {
           const picked = filteredSlashSkills[clampedSlashIndex];
           if (picked) handlePickSlashSkill(picked);
-        } else {
+        } else if (clampedSlashIndex < filteredSlashCommands.length) {
           const picked = filteredSlashCommands[clampedSlashIndex];
           if (picked) executeSlashCommand(picked.id);
+        } else {
+          const picked = directSlashSkills[clampedSlashIndex - filteredSlashCommands.length];
+          if (picked) handlePickSlashSkill(picked);
         }
         return;
       }
@@ -2077,7 +2110,7 @@ export const ChatStage: React.FC = () => {
           )}
           {/* `/` 斜杠命令弹出面板 */}
           {slashPopoverVisible && (
-            <div className="slash-popover" role="listbox" aria-label="斜杠命令菜单">
+            <div className="slash-popover" role="listbox" aria-label="斜杠命令与工作法菜单">
               <div className="slash-popover-head">
                 {inSkillSubView ? (
                   <>
@@ -2096,7 +2129,7 @@ export const ChatStage: React.FC = () => {
                     </button>
                   </>
                 ) : (
-                  <span>斜杠命令（↑↓ 选择 · Enter/Tab 执行 · Esc 关闭）</span>
+                  <span>斜杠命令 · 工作法 Skill（↑↓ 选择 · Enter/Tab 执行/挂载 · Esc 关闭）</span>
                 )}
               </div>
 
@@ -2108,7 +2141,7 @@ export const ChatStage: React.FC = () => {
                       : "未匹配到符合关键词的已启用 Skill。"}
                   </div>
                 ) : (
-                  <div className="slash-list">
+                  <div className="slash-list" ref={slashListRef}>
                     {filteredSlashSkills.map((sk, idx) => (
                       <button
                         key={sk.id}
@@ -2132,12 +2165,12 @@ export const ChatStage: React.FC = () => {
                     ))}
                   </div>
                 )
-              ) : filteredSlashCommands.length === 0 ? (
+              ) : filteredSlashCommands.length + directSlashSkills.length === 0 ? (
                 <div className="slash-empty">
                   未匹配到命令，可按 Esc 关闭或继续输入（支持 /compact、/skill、/new、/model、/mcp、/settings）
                 </div>
               ) : (
-                <div className="slash-list">
+                <div className="slash-list" ref={slashListRef}>
                   {filteredSlashCommands.map((cmd, idx) => (
                     <button
                       key={cmd.id}
@@ -2156,6 +2189,30 @@ export const ChatStage: React.FC = () => {
                       <div className="slash-desc">{cmd.desc}</div>
                     </button>
                   ))}
+                  {directSlashSkills.map((sk, skillIdx) => {
+                    const idx = filteredSlashCommands.length + skillIdx;
+                    return (
+                      <button
+                        key={sk.id}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === clampedSlashIndex}
+                        className={`slash-item ${idx === clampedSlashIndex ? "active" : ""}`}
+                        onMouseEnter={() => setSlashActiveIndex(idx)}
+                        onClick={() => handlePickSlashSkill(sk)}
+                      >
+                        <div className="slash-item-main">
+                          <span className="slash-cmd">⚡ {sk.name}</span>
+                          <span className="source-tag">
+                            {resolveSceneMeta(sk.scene, scenes).shortLabel} · {sk.source}
+                          </span>
+                        </div>
+                        <div className="slash-desc">
+                          {sk.description || sk.contentMd.replace(/\s+/g, " ").slice(0, 72)}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -3142,8 +3199,9 @@ export const ChatStage: React.FC = () => {
                 isContextCritical ? "danger" : isContextHigh ? "warn" : ""
               }`}
               disabled={compactingSession || runtimeStatus !== "online"}
-              onClick={() => void compactCurrentSession()}
-              title={telemetryDetailTooltip + "\n点击执行 /compact 压缩历史"}
+              aria-haspopup="dialog"
+              onClick={() => setCompactConfirmOpen(true)}
+              title={telemetryDetailTooltip + "\n点击确认后压缩历史（也可使用 /compact）"}
             >
               <svg className="context-ring" viewBox="0 0 18 18" aria-hidden="true">
                 <circle className="context-ring-track" cx="9" cy="9" r={ringRadius} />
@@ -3175,6 +3233,27 @@ export const ChatStage: React.FC = () => {
           images={lightboxState.images}
           initialIndex={lightboxState.initialIndex}
           onClose={() => setLightboxState(null)}
+        />
+      )}
+
+      {compactConfirmOpen && (
+        <ConfirmDialog
+          title="压缩当前会话上下文？"
+          description="将归档早期消息并生成摘要，压缩后原始历史不再进入上下文，当前会话仍可继续。"
+          detail={
+            contextTokens
+              ? `当前上下文占用：${contextEstimated ? "≈" : ""}${formatCompactTokens(contextTokens)}${
+                  hasValidContextWindow ? ` / ${formatContextWindowTag(safeContextWindow)}（${percentLabel}）` : ""
+                }`
+              : "当前上下文占用：—"
+          }
+          confirmLabel={compactingSession ? "压缩中…" : "确认压缩"}
+          busy={compactingSession}
+          onCancel={() => setCompactConfirmOpen(false)}
+          onConfirm={() => {
+            setCompactConfirmOpen(false);
+            void compactCurrentSession();
+          }}
         />
       )}
 

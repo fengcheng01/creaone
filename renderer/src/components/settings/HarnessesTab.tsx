@@ -31,7 +31,7 @@ interface NewAcpFormState {
 const ACP_ID_PATTERN = /^acp-[a-z0-9][a-z0-9-]{1,40}$/;
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** 支持一键安装的外部引擎（与后端 install.ts 白名单保持一致） */
-const INSTALLABLE_HARNESS_IDS = new Set(["claude-code", "codex", "opencode", "zcode"]);
+const INSTALLABLE_HARNESS_IDS = new Set(["claude-code", "codex", "deepseek-harness", "opencode", "mimo-code", "zcode"]);
 
 /** 将参数输入文本解析为字符串数组（含换行按行拆分，单行按空白拆分） */
 function parseArgsInput(raw: string): string[] {
@@ -389,13 +389,23 @@ export const HarnessesTab: React.FC = () => {
   };
 
   /** 一键安装未检测到的外部引擎，安装后自动重新探测 */
-  const handleInstall = async (id: HarnessId) => {
-    if (installingId) return;
+  const handleInstall = async (id: HarnessId): Promise<boolean> => {
+    if (installingId) return false;
     setInstallingId(id);
     try {
-      await installHarness(id);
+      return await installHarness(id);
     } finally {
       setInstallingId(null);
+    }
+  };
+
+  /** 一键更新已有引擎到最新版本，完成后重新探测并刷新版本提示 */
+  const handleUpgrade = async (id: HarnessId) => {
+    const installed = await handleInstall(id);
+    if (!installed) return;
+    const list = await checkHarnessUpdates();
+    if (list) {
+      setHarnessUpdates(Object.fromEntries(list.map((item) => [item.id, item])));
     }
   };
 
@@ -774,6 +784,17 @@ export const HarnessesTab: React.FC = () => {
               return (
                 <div className="harness-update-row">
                   <span className={`harness-update-badge ${toneClass}`}>{text}</span>
+                  {u.status === "update-available" && INSTALLABLE_HARNESS_IDS.has(h.id) && (
+                    <button
+                      type="button"
+                      className="btn btn-accent"
+                      style={{ fontSize: 11.5, padding: "4px 9px" }}
+                      disabled={installingId !== null || isStreaming || isProbing || isDeleting}
+                      onClick={() => void handleUpgrade(h.id)}
+                    >
+                      {installingId === h.id ? "更新中…" : "⬆ 一键更新"}
+                    </button>
+                  )}
                   {u.upgradeCommand && (
                     <button
                       type="button"

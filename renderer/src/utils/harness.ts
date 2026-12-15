@@ -148,6 +148,30 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
     checkedAt: ""
   },
   {
+    id: "mimo-code",
+    name: "MiMo Code",
+    kind: "acp",
+    command: "mimo",
+    args: ["acp"],
+    available: false,
+    authenticated: false,
+    version: null,
+    executablePath: null,
+    configuredPath: "",
+    defaultModel: "",
+    reason: "正在检测本机 MiMo Code CLI 状态…",
+    models: [],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: true,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: false
+    },
+    checkedAt: ""
+  },
+  {
     id: "antigravity",
     name: "Antigravity",
     kind: "acp",
@@ -222,6 +246,14 @@ export const DEFAULT_ACP_PRESETS: AcpHarnessPreset[] = [
     name: "OpenCode (ACP)",
     description: "OpenCode 终端编程 Agent（opencode acp）",
     command: "opencode",
+    args: ["acp"],
+    defaultModel: ""
+  },
+  {
+    id: "mimo-code",
+    name: "MiMo Code (ACP)",
+    description: "小米 MiMo Code 编程 Agent（mimo acp）",
+    command: "mimo",
     args: ["acp"],
     defaultModel: ""
   },
@@ -340,6 +372,17 @@ export function resolveHarnessDisplayMeta(
       id,
       name: found?.name || "OpenCode",
       shortLabel: "OpenCode",
+      badgeTone: "acp",
+      available: found?.available ?? false,
+      authenticated: found?.authenticated ?? false,
+      reason: found?.reason ?? null
+    };
+  }
+  if (id === "mimo-code") {
+    return {
+      id,
+      name: found?.name || "MiMo Code",
+      shortLabel: "MiMo",
       badgeTone: "acp",
       available: found?.available ?? false,
       authenticated: found?.authenticated ?? false,

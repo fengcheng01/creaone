@@ -10,6 +10,7 @@ import {
   Puzzle, Search, SquarePen, Trash2, UserRound, X
 } from "lucide-react";
 import { TaskButton, SessionStatus } from "./TaskCenter";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import { formatVersionTag, shouldShowUpdateBanner } from "../utils/browserUpdate";
@@ -225,6 +226,11 @@ export const Sidebar: React.FC = () => {
   const [spaceName, setSpaceName] = useState("");
   const [spaceRootPath, setSpaceRootPath] = useState("");
   const [submittingSpace, setSubmittingSpace] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: "session"; id: string; title: string }
+    | { kind: "workspace"; id: string; name: string }
+    | null
+  >(null);
 
   /** 打开系统目录选择器并自动推导项目名称 */
   const handlePickDirectory = async () => {
@@ -338,7 +344,7 @@ export const Sidebar: React.FC = () => {
       onSelect={(id) => void selectSession(id)}
       onRename={renameSession}
       onDelete={(id) => {
-        if (window.confirm(`确定删除「${session.title}」及其历史记录？此操作无法撤销。`)) void deleteSession(id);
+        setPendingDelete({ kind: "session", id, title: session.title });
       }}
     />
   );
@@ -399,9 +405,7 @@ export const Sidebar: React.FC = () => {
                   {ws.id !== "personal" && (
                     <button className="tiny-del-btn" title="删除工作空间" aria-label={`删除工作空间 ${ws.name}`}
                       onClick={() => {
-                        if (window.confirm(`确定删除空间「${ws.name}」及其中所有会话？此操作无法撤销。`)) {
-                          void deleteWorkspace(ws.id);
-                        }
+                        setPendingDelete({ kind: "workspace", id: ws.id, name: ws.name });
                       }}>
                       <Trash2 size={13} />
                     </button>
@@ -455,6 +459,31 @@ export const Sidebar: React.FC = () => {
           </button>
         </div>
       </aside>
+
+      {pendingDelete && (
+        <ConfirmDialog
+          tone="danger"
+          title={pendingDelete.kind === "session" ? "删除会话" : "删除工作空间"}
+          description={
+            pendingDelete.kind === "session"
+              ? "删除后将同时清除该会话的消息记录、上下文摘要与关联记录，且无法恢复。"
+              : "该工作空间内的所有会话与记录都会被删除，且无法恢复。"
+          }
+          detail={
+            pendingDelete.kind === "session"
+              ? `会话：${pendingDelete.title}`
+              : `工作空间：${pendingDelete.name}`
+          }
+          confirmLabel={pendingDelete.kind === "session" ? "删除会话" : "删除空间"}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={() => {
+            const target = pendingDelete;
+            setPendingDelete(null);
+            if (target.kind === "session") void deleteSession(target.id);
+            else void deleteWorkspace(target.id);
+          }}
+        />
+      )}
 
       {/* 新建工作空间弹窗 */}
       {spaceModalOpen && (

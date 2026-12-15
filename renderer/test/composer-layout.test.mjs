@@ -68,3 +68,10 @@ test("ChatStage 渲染的 composer 类名与样式表保持一致", () => {
     assert.ok(chatStage.includes(className), "ChatStage 缺少类名：" + className);
   }
 });
+
+test("斜杠菜单直接列出可挂载 Skill，键盘导航时选中项完整滚入可视区", () => {
+  assert.match(chatStage, /const directSlashSkills = useMemo/u, "一级斜杠菜单需直接包含已启用 Skill");
+  assert.match(chatStage, /filteredSlashCommands\.length \+ directSlashSkills\.length/u, "键盘导航数量需包含直属 Skill");
+  assert.match(chatStage, /querySelector<HTMLElement>\('\[aria-selected="true"\]'\)/u, "需定位当前选中项以修正滚动位置");
+  assert.match(chatStage, /list\.scrollTop \+= itemRect\.bottom/u, "选中项超出底部时需滚入完整可见区域");
+});

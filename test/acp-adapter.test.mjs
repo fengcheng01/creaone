@@ -20,10 +20,10 @@ const mcpServers = { 'creaone-orchestrator': {
   type: 'http', url: 'http://127.0.0.1:1/mcp', headers: { Authorization: 'Bearer fixture' },
 } };
 
-function adapter(t, flags = []) {
+function adapter(t, flags = [], presetId) {
   const exits = [];
   const children = [];
-  const engine = new AcpAdapter({ id: 'acp-fixture', name: '测试引擎', command: process.execPath, args: [fixture, ...flags] },
+  const engine = new AcpAdapter({ id: 'acp-fixture', name: '测试引擎', command: process.execPath, args: [fixture, ...flags], presetId },
     (exe, args, opts) => {
       const process = spawnCliProcess(exe, args, opts);
       children.push(process);
@@ -70,6 +70,16 @@ test('ACP 探测协议与能力，握手失败也回收探测进程', { timeout:
   assert.equal((await unsupported.probe({}, AbortSignal.timeout(15000))).available, false);
   const silent = adapter(t, ['--no-initialize']).engine;
   assert.equal((await silent.probe({}, AbortSignal.timeout(20000))).available, false);
+});
+
+test('ACP 探测优先显示 CLI 真实版本，而不是桥接硬编码的占位版本', { timeout: 30000 }, async t => {
+  for (const presetId of ['deepseek-harness', 'opencode', 'mimo-code']) {
+    const { engine, exits } = adapter(t, ['--placeholder-version'], presetId);
+    const info = await engine.probe({}, AbortSignal.timeout(15000));
+    assert.equal(info.available, true);
+    assert.equal(info.version, '0.2.2-rc.5', presetId);
+    await Promise.all(exits);
+  }
 });
 
 test('ACP 续接时注入 HTTP MCP，归一化流与审批并屏蔽历史回放', { timeout: 20000 }, async t => {
@@ -220,7 +230,7 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
     return res.json();
   };
   const presets = await api('/harnesses/acp/presets');
-  assert.deepEqual(presets.data.map(item => item.id), ['deepseek-harness', 'opencode', 'antigravity', 'zcode', 'gemini-cli', 'custom']);
+  assert.deepEqual(presets.data.map(item => item.id), ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'zcode', 'gemini-cli', 'custom']);
   assert.equal((await api('/harnesses')).data[0].kind, 'builtin');
   const plain = '仅供测试的值';
   const input = { name: '测试引擎', command: process.execPath, args: [fixture, '--env-added'],
@@ -405,13 +415,15 @@ test('ACP 模型解析兼容分组、扁平与 models.availableModels，且支�
 test('内置 ACP 引擎受删除保护、支持配置默认模型，且命令映射解析正确', { timeout: 20000 }, async t => {
   // 校验命令映射（指向一个明确存在的系统可执行路径测试配置覆盖与默认映射一致性）
   const builtins = createBuiltinAcpHarnesses();
-  assert.deepEqual(builtins.map(item => item.id), ['deepseek-harness', 'opencode', 'antigravity', 'zcode']);
+  assert.deepEqual(builtins.map(item => item.id), ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'zcode']);
   const realExec = realpathSync.native(process.execPath);
   assert.equal(resolveHarnessExecutable('deepseek-harness', { executablePath: process.execPath }), realExec);
   assert.equal(resolveHarnessExecutable('opencode', { executablePath: process.execPath }), realExec);
+  assert.equal(resolveHarnessExecutable('mimo-code', { executablePath: process.execPath }), realExec);
   assert.equal(resolveHarnessExecutable('antigravity', { executablePath: process.execPath }), realExec);
   assert.equal(resolveHarnessExecutable('deepseek-harness'), resolveCliExecutable('dsh'));
   assert.equal(resolveHarnessExecutable('opencode'), resolveCliExecutable('opencode'));
+  assert.equal(resolveHarnessExecutable('mimo-code'), resolveCliExecutable('mimo'));
   assert.equal(resolveHarnessExecutable('antigravity'), resolveCliExecutable('agy'));
   assert.equal(resolveHarnessExecutable('zcode'), resolveCliExecutable('acp-extension-zcode'));
 

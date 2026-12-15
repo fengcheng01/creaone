@@ -93,6 +93,7 @@ const BUILTIN_COMMANDS: Record<string, string> = {
   codex: 'codex',
   'deepseek-harness': 'dsh',
   opencode: 'opencode',
+  'mimo-code': 'mimo',
   antigravity: 'agy',
   zcode: 'acp-extension-zcode',
 };

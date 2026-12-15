@@ -59,6 +59,7 @@ const BUILTIN_ENGINE_COLORS: Record<string, { color: string; softBg: string }> =
   codex: { color: "var(--green)", softBg: "var(--green-soft)" },
   "deepseek-harness": { color: "var(--studio-indigo)", softBg: "var(--studio-indigo-soft)" },
   opencode: { color: "var(--studio-copper)", softBg: "var(--studio-copper-soft)" },
+  "mimo-code": { color: "var(--studio-copper)", softBg: "var(--studio-copper-soft)" },
   "creaone-native": { color: "var(--studio-slate)", softBg: "var(--studio-slate-soft)" }
 };
 

@@ -13,7 +13,10 @@ type InstallSpec = { packages: string[]; bin: string; label: string };
 const installSpecs: Record<string, InstallSpec> = {
   'claude-code': { packages: ['@anthropic-ai/claude-code'], bin: 'claude', label: 'Claude Code' },
   codex: { packages: ['@openai/codex'], bin: 'codex', label: 'Codex' },
+  'deepseek-harness': { packages: ['@deepseek-ai/dsh'], bin: 'dsh', label: 'DeepSeek Harness' },
   opencode: { packages: ['opencode-ai'], bin: 'opencode', label: 'OpenCode' },
+  'mimo-code': { packages: ['@mimo-ai/cli'], bin: 'mimo', label: 'MiMo Code' },
+  'gemini-cli': { packages: ['@google/gemini-cli'], bin: 'gemini', label: 'Gemini CLI' },
   // ZCode 通过 ACP 桥接接入：acp-extension-zcode 提供 acp-extension-zcode / zcode-acp 等 bin。
   // 该桥接会调用本机已安装并登录的 ZCode CLI（或经 ZCODE_BIN 指定）。
   zcode: { packages: ['acp-extension-zcode'], bin: 'acp-extension-zcode', label: 'ZCode ACP 桥接' },

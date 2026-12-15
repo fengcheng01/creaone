@@ -221,7 +221,7 @@ flowchart TB
 
 ### 4.6 多引擎控制面与跨引擎交接
 
-主会话不绑定单一引擎。「设置 → Agent 引擎」统一管理引擎：内置引擎 `creaone-native` 开箱可用；Claude Code 与 Codex 经各自的进程协议接入；DeepSeek Harness、OpenCode、Antigravity、ZCode、Gemini CLI 及自定义本地 Agent 经 ACP 协议接入。设置页展示各引擎的探测结果（版本、认证状态、上下文窗口与能力标签），Claude Code、Codex、OpenCode 与 ZCode 桥接支持一键 npm 安装，自定义 ACP 引擎可填写命令、参数与脱敏的环境变量。
+主会话不绑定单一引擎。「设置 → Agent 引擎」统一管理引擎：内置引擎 `creaone-native` 开箱可用；Claude Code 与 Codex 经各自的进程协议接入；DeepSeek Harness、OpenCode、MiMo Code、Antigravity、ZCode、Gemini CLI 及自定义本地 Agent 经 ACP 协议接入。设置页展示各引擎的探测结果（版本、认证状态、上下文窗口与能力标签），版本优先读取 CLI 真实版本而非 ACP 桥接的占位值；Claude Code、Codex、DeepSeek Harness、OpenCode、MiMo Code 与 ZCode 桥接支持一键 npm 安装与更新，自定义 ACP 引擎可填写命令、参数与脱敏的环境变量。
 
 * **逐会话切换**：会话输入框可直接选择引擎与模型，切换只影响当前会话。会话与引擎的绑定、该引擎自己的外部会话标识和已同步的事件序号记录在 `session_harness_bindings`。
 * **交接摘要**：切回曾使用过的引擎且其后没有新对话时直接续接（`resume`）；有新增对话时只交接新增部分（`delta_handoff`）；首次切到某引擎或该引擎没有可续接的外部会话时交接完整历史（`full_handoff`）；全新会话不交接（`none`）。交接文本在约 40 KB 预算内保留首轮需求、历史摘要、近期对话、执行摘要（修改过的文件、最近验证、编排合入、当前 Git 变更）。共享记忆另行注入系统提示，见 8.3。

@@ -4,6 +4,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   formatAssetPlatformLabel,
   formatReleaseNotes,
@@ -183,6 +184,17 @@ test("formatAssetPlatformLabel 准确区分 darwin-arm64、darwin-x64 与 win32 
   assert.equal(formatAssetPlatformLabel("darwin-x64"), "macOS 安装包（Intel 芯片 x64）");
   assert.equal(formatAssetPlatformLabel("darwin"), "macOS 安装包");
   assert.equal(formatAssetPlatformLabel("win32"), "Windows 安装包（x64）");
+});
+
+test("桌面更新页只提供当前平台下载更新，不平铺全部平台安装包", () => {
+  const source = readFileSync(
+    new URL("../src/components/settings/AboutUpdateTab.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.doesNotMatch(source, /全部安装包/u);
+  assert.doesNotMatch(source, /downloadEntries/u);
+  assert.match(source, /下载更新/u);
+  assert.match(source, /updateCheckResult\?\.download\b/u);
 });
 
 test("resolveSceneMeta 支持内置场景解析、动态自定义场景命中及未知 ID 安全兜底", () => {

@@ -7,6 +7,10 @@ import { createInterface } from 'node:readline';
 
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 const flag = name => process.argv.includes('--' + name);
+if (flag('version')) {
+  process.stdout.write('0.2.2-rc.5\n');
+  process.exit(0);
+}
 const options = [
   { kind: 'allow_always', optionId: 'yes-always', name: '始终允许' },
   { kind: 'reject_always', optionId: 'no-always', name: '始终拒绝' },
@@ -113,7 +117,8 @@ createInterface({ input: process.stdin }).on('line', async line => {
     approvals.delete(id);
   } else if (method === 'initialize') {
     assert.equal(params.protocolVersion, 1);
-    if (!flag('no-initialize')) reply({ protocolVersion: flag('bad-version') ? 2 : 1, agentInfo: { version: '1.2.3' },
+    if (!flag('no-initialize')) reply({ protocolVersion: flag('bad-version') ? 2 : 1,
+      agentInfo: { version: flag('placeholder-version') ? '0.0.1' : '1.2.3' },
       agentCapabilities: { loadSession: !flag('no-resume'), mcpCapabilities: { http: !flag('no-mcp') } } });
   } else if (method === 'session/new' || method === 'session/load') {
     assert.ok(Array.isArray(params.mcpServers));

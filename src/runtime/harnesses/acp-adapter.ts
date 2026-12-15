@@ -4,7 +4,7 @@ import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dataHome } from '../../platform/paths.ts';
-import { resolveCliExecutable, spawnCliProcess } from '../../platform/process.ts';
+import { resolveCliExecutable, runProcess, spawnCliProcess } from '../../platform/process.ts';
 import { VERSION } from '../../shared/contract.ts';
 import type { AcpHarnessPreset, HarnessInfo, HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
@@ -20,6 +20,8 @@ export const ACP_HARNESS_PRESETS: AcpHarnessPreset[] = [
     command: 'dsh', args: ['--profile', 'acp'], defaultModel: '' },
   { id: 'opencode', name: 'OpenCode (ACP)', description: 'OpenCode 终端编程 Agent（opencode acp）',
     command: 'opencode', args: ['acp'], defaultModel: '' },
+  { id: 'mimo-code', name: 'MiMo Code (ACP)', description: '小米 MiMo Code 编程 Agent（mimo acp）',
+    command: 'mimo', args: ['acp'], defaultModel: '' },
   { id: 'antigravity', name: 'Antigravity (ACP)', description: 'Google Antigravity CLI（agy acp）',
     command: 'agy', args: ['acp'], defaultModel: '' },
   { id: 'zcode', name: 'ZCode (ACP)', description: '智谱 Z.AI ZCode CLI（GLM 模型，经 acp-extension-zcode 桥接为 ACP）',
@@ -99,6 +101,7 @@ export function createBuiltinAcpHarnesses(): AcpAdapter[] {
   return [
     new AcpAdapter({ id: 'deepseek-harness', name: 'DeepSeek Harness', command: 'dsh', args: ['--profile', 'acp'], presetId: 'deepseek-harness' }),
     new AcpAdapter({ id: 'opencode', name: 'OpenCode', command: 'opencode', args: ['acp'], presetId: 'opencode' }),
+    new AcpAdapter({ id: 'mimo-code', name: 'MiMo Code', command: 'mimo', args: ['acp'], presetId: 'mimo-code' }),
     new AcpAdapter({ id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], presetId: 'antigravity' }),
     new AcpAdapter({ id: 'zcode', name: 'ZCode', command: 'acp-extension-zcode', args: [], presetId: 'zcode' }),
   ];
@@ -269,6 +272,20 @@ export class AcpAdapter implements HarnessAdapter {
     return { capabilities, version: string(object(result.agentInfo).version) || null, canLoad, canResume, canClose };
   }
 
+  /** ACP 桥接上报的 agentInfo.version 可能是占位值（dsh 固定 0.0.1），优先读取 CLI 自身版本。 */
+  private async cliVersion(executablePath: string, signal: AbortSignal): Promise<string | null> {
+    try {
+      const probe = await runProcess(executablePath, [...this.config.args, '--version'], homedir(), signal, 3500,
+        environment(this.config.readEnv?.() ?? {}));
+      if (probe.exitCode !== 0) return null;
+      const output = `${probe.stdout}\n${probe.stderr}`;
+      return output.match(/\b\d+\.\d+\.\d+(?:[-+][\w.-]+)?/u)?.[0] ?? null;
+    } catch {
+      signal.throwIfAborted();
+      return null;
+    }
+  }
+
   async probe(config: UpdateHarnessConfigInput, signal: AbortSignal): Promise<HarnessInfo> {
     signal.throwIfAborted();
     const configuredPath = config.executablePath ?? '';
@@ -311,11 +328,17 @@ export class AcpAdapter implements HarnessAdapter {
       }
       signal.throwIfAborted();
     }
+    const reportedVersion = result?.version ?? null;
+    const placeholderVersion = !reportedVersion || /^0\.0\.[01]$/u.test(reportedVersion);
+    const knownPreset = Boolean(this.config.presetId) && this.config.presetId !== 'custom';
+    const version = executablePath && (knownPreset || placeholderVersion)
+      ? (await this.cliVersion(executablePath, signal)) ?? reportedVersion
+      : reportedVersion;
     return {
       id: this.id, name: this.name, kind: this.kind, command: this.config.command, args: this.config.args,
       presetId: this.config.presetId, envKeys: this.config.envKeys ?? [],
       executablePath, configuredPath, defaultModel, models: modelOptions(discoveredModels, defaultModel || currentModel),
-      available: Boolean(result), authenticated, reason, version: result?.version ?? null,
+      available: Boolean(result), authenticated, reason, version,
       capabilities: result?.capabilities ?? { ...externalCapabilities, supportsResume: false },
       checkedAt: new Date().toISOString(),
     };

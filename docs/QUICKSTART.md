@@ -184,7 +184,7 @@ Apple 芯片 Mac 下载 `CreaOne-<版本>-mac-arm64.dmg`，Intel 芯片 Mac 下�
 
 ## 选择 Agent 引擎
 
-「设置 → Agent 引擎」列出内置引擎、Claude Code、Codex 以及经 ACP 接入的其它引擎，并显示探测到的版本、登录状态和能力。Claude Code、Codex、OpenCode 与 ZCode 桥接未安装时可在此页一键安装；自定义本地 ACP Agent 可填写启动命令与参数。
+「设置 → Agent 引擎」列出内置引擎、Claude Code、Codex 以及经 ACP 接入的其它引擎（DeepSeek Harness、OpenCode、MiMo Code、Antigravity、ZCode 等），并显示探测到的真实版本、登录状态和能力。Claude Code、Codex、DeepSeek Harness、OpenCode、MiMo Code 与 ZCode 桥接未安装时可在此页一键安装，点击「检查 Agent 更新」后发现新版本可一键更新；自定义本地 ACP Agent 可填写启动命令与参数。
 
 发送消息前可在输入框选择引擎与模型，切换只影响当前会话。切到另一个引擎时，CreaOne 会把已有对话整理成交接摘要带过去；再次切回曾用过的引擎可直接续接。
 
