@@ -533,6 +533,8 @@ export const workflowContinueSchema = z.strictObject({
 export type WorkflowContinueInput = z.infer<typeof workflowContinueSchema>;
 
 export interface WorkflowReviewIssue {
+  sourceNodeId?: string;
+  sourceTitle?: string;
   id: string;
   severity: 'blocker' | 'major' | 'minor';
   owner: 'frontend' | 'backend' | 'contract';
@@ -566,6 +568,8 @@ export interface WorkflowStageFileDiff {
   diffText?: string;
 }
 export interface WorkflowStageRecord {
+  trigger?: string;
+  reviewPassed?: boolean;
   id: string;
   phase: 'planning' | 'implementing' | 'reviewing' | 'fixing';
   role: OrchestrationRoleId;
@@ -869,19 +873,26 @@ export interface Session {
   activeModel?: string;
 }
 
-export interface SessionStats {
+export interface HarnessContextStats {
+  lastContextTokens: number;
+  contextWindow: number;
+  contextWindowSource?: ContextWindowSource;
+  tokensPerSec: number;
+  contextEstimated?: boolean;
+  windowModelId?: string;
+  rateEstimated?: boolean;
+}
+
+export interface SessionStats extends HarnessContextStats {
+  otherContexts?: Record<string, HarnessContextStats>;
+  usageEstimated?: boolean;
+  cacheReported?: boolean;
   rounds: number;
   steps: number;
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens: number;
   totalTokens: number;
-  lastContextTokens: number;
-  contextWindow: number;
-  /** 当前上下文窗口数据来源（用户手动覆盖 / 接口发现 / 供应商默认 / 内置规则 / 默认估算） */
-  contextWindowSource?: ContextWindowSource;
-  // 用量缺失或仍在生成时，按每四个输出字符估算。
-  tokensPerSec: number;
   cacheHitRate: number;
 }
 
@@ -1273,7 +1284,7 @@ export interface StreamEvents {
   browser_state_updated: BrowserSessionState & { turnId?: string };
   browser_handoff_required: Turn & { mode: BrowserMode; reason: string; url: string };
   browser_handoff_resolved: { sessionId: string; action: BrowserHandoffAction; url: string };
-  turn_completed: SseTurnMetricsPayload & { finishReason: 'stop' | 'aborted'; stepLimitReached?: boolean };
+  turn_completed: SseTurnMetricsPayload & { answerStart?: number; finishReason: 'stop' | 'aborted'; stepLimitReached?: boolean };
   turn_error: Turn & { code: number; message: string; recoverable?: boolean };
   heartbeat: { ts: number; replayGap?: boolean };
 }

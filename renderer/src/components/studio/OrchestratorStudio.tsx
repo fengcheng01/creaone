@@ -36,7 +36,7 @@ import {
 import { selectStudioPendingApprovals } from "../../utils/approvals";
 import { canAllowSessionForApproval, resolveSessionGrantLabel } from "../../utils/permissions";
 import { GraphCanvas, type StudioSelection } from "./GraphCanvas";
-import { remainingRevisions } from "../../../../common/workflow-routing";
+import { remainingRevisions, reviewChecks, withReviewChecks } from "../../../../common/workflow-routing";
 import { ExecutionRules } from "./ExecutionRules";
 import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
 
@@ -313,7 +313,7 @@ export const OrchestratorStudio: React.FC = () => {
         const updated = await updateWorkflowGraph(graphToSave.id, {
           ...(graphToSave.builtin ? {} : { name: graphToSave.name }),
           description: graphToSave.description,
-          nodes: graphToSave.nodes,
+          nodes: reviewChecks(graphToSave).length ? withReviewChecks(graphToSave, reviewChecks(graphToSave)).nodes : graphToSave.nodes,
           edges: graphToSave.edges,
           execution: graphToSave.execution,
           activate: true
@@ -377,7 +377,7 @@ export const OrchestratorStudio: React.FC = () => {
   const handleAutoLayout = useCallback(() => {
     setDraftGraph((prev) => ({
       ...prev,
-      nodes: autoLayoutStandardGraph(prev.nodes)
+      nodes: autoLayoutStandardGraph(prev.nodes, !!prev.execution)
     }));
     setIsDirty(true);
     pushToast("已恢复标准工程级自动排布");
@@ -435,7 +435,8 @@ export const OrchestratorStudio: React.FC = () => {
         pushToast("拓扑图至少需保留 1 个节点", "error");
         return;
       }
-      setDraftGraph((prev) => ({
+      setDraftGraph((prev) => reviewChecks(prev).some(n => n.id === nodeId)
+        ? withReviewChecks(prev, reviewChecks(prev).filter(n => n.id !== nodeId)) : ({
         ...prev,
         nodes: prev.nodes.filter((n) => n.id !== nodeId),
         edges: prev.edges.filter((e) => e.from !== nodeId && e.to !== nodeId)

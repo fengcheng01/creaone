@@ -147,3 +147,19 @@ test("执行摘要仅统计真实结果，同时标明并行、失败、中断�
   assert.equal(completed.label, "已完成 100 步");
   assert.equal(completed.marks.length, 10);
 });
+
+test("过程可折叠，历史回放保留分界，不折叠中止、代码或无明确结论的正文", async () => {
+  const { splitAssistantOutput } = await import("../src/utils/chatUi.ts");
+  const { projectEventsToChatEntries } = await import("../src/utils/harness.ts");
+  const progress = "先检查。\n\n开始修改。\n\n正在验证。";
+  const answer = "已完成修改。\n\n- 文件 A\n- 文件 B";
+  const content = progress + "\n\n" + answer;
+  const entry = { content, finishReason: "stop", toolCalls: [{}, {}, {}] };
+  assert.deepEqual(splitAssistantOutput(entry), { progress, answer });
+  assert.equal(splitAssistantOutput({ ...entry, finishReason: "aborted" }).answer, content);
+  assert.equal(splitAssistantOutput({ ...entry, content: "~~~text\n" + content, answerStart: 12 }).progress, "");
+  assert.equal(splitAssistantOutput({ ...entry, content: progress }).progress, "");
+  const [restored] = projectEventsToChatEntries(["turn_started", "assistant_message", "turn_completed"].map((type, seq) =>
+    ({ type, seq, payload: { turnId: "turn", content, ...(seq === 2 && { answerStart: progress.length }) } })));
+  assert.deepEqual(splitAssistantOutput(restored), { progress, answer });
+});

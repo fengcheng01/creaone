@@ -15,17 +15,62 @@ const phases: [Role, Role][] = [
 ];
 const key = (from: Role, to: Role) => from + '/' + to;
 
-// 规则仅允许标准角色间的依赖与受限回跳。旧画布的展示连线不自动升级为执行指令。
+export const maxReviewChecks = 3;
+
+// 旧画布上的展示节点不能自动成为 Agent。专项节点按保存顺序逐个审查。
+export function reviewChecks(graph?: WorkflowGraphRecord) {
+  return graph?.execution ? graph.nodes.filter(node => node.role === 'custom') : [];
+}
+
+export function withReviewChecks(graph: WorkflowGraphRecord, checks: WorkflowGraphNode[]): WorkflowGraphRecord {
+  const previous = reviewChecks(graph);
+  const reviewer = graph.nodes.find(node => node.role === 'reviewer')!;
+  const merge = graph.nodes.find(node => node.role === 'merge')!;
+  const shift = (checks.length - previous.length) * 300;
+  const nodes = graph.nodes.filter(node => node.role !== 'custom').map(node =>
+    node.role === 'reviewer' || node.role === 'delivery' ? { ...node, x: node.x + shift } : node);
+  const custom = checks.map((node, index) => ({
+    ...node, harnessId: reviewer.harnessId, modelId: reviewer.modelId, reasoning: reviewer.reasoning,
+    ...(previous[index]?.id === node.id ? {} : { x: reviewer.x + (index - previous.length) * 300, y: reviewer.y }),
+  }));
+  const ids = new Set(previous.map(node => node.id));
+  const edges = graph.edges.filter(edge => !ids.has(edge.from) && !ids.has(edge.to)
+    && !(edge.from === merge.id && edge.to === reviewer.id));
+  let from = merge.id;
+  for (const node of [...custom, reviewer]) {
+    let id = node === reviewer ? 'e6' : 'to-' + node.id;
+    while (edges.some(edge => edge.id === id)) id += '-';
+    edges.push({ id, from, to: node.id, kind: 'normal', label: node === reviewer ? '提请审测' : '专项审查' });
+    from = node.id;
+  }
+  return { ...graph, nodes: [...nodes, ...custom], edges };
+}
+
+// 只允许合并 → 有序专项审查 → 综合审测，禁止绕过任何一项检查。
 export function routingError(graph: WorkflowGraphRecord): string | undefined {
   const types = { planner: 'role', gate: 'gate', frontend: 'role', backend: 'role', merge: 'merge', reviewer: 'role', delivery: 'gate' };
-  if (graph.nodes.length !== 7 || Object.entries(types).some(([role, type]) =>
+  const checks = reviewChecks(graph);
+  if (checks.length > maxReviewChecks) return '每轮最多添加三个专项审查节点。';
+  if (checks.some(node => node.type !== 'role' || node.permission !== 'read_only' || node.worktreeGroup ||
+    node.onFail || node.maxRounds || node.requireApproval || node.invariant)) return '专项审查只能使用只读角色，不能设置独立回跳或审批。';
+  if (checks.some(node => !node.title.trim() || node.title.length > 32 || !node.prompt?.trim())) return '请填写专项名称（最多 32 字）和检查要求。';
+  if (new Set(checks.map(node => node.title.trim())).size !== checks.length) return '专项审查名称不能重复。';
+  if (graph.nodes.length !== 7 + checks.length || Object.entries(types).some(([role, type]) =>
     !graph.nodes.some(node => node.role === role && node.type === type))) return '执行规则需要完整的七个标准节点，每个角色只能出现一次。';
   const roles = new Map(graph.nodes.map(node => [node.id, node.role]));
   const required = new Set(phases.map(([from, to]) => key(from, to)));
+  const chain = [graph.nodes.find(node => node.role === 'merge')!, ...checks, graph.nodes.find(node => node.role === 'reviewer')!];
+  const links = new Map(chain.slice(1).map((node, index) => [chain[index].id, node.id]));
   const seen = new Set<string>();
   for (const edge of graph.edges) {
     const from = roles.get(edge.from), to = roles.get(edge.to);
-    if (!from || !to || from === to) return '依赖必须连接不同的现有节点。';
+    if (!from || !to || edge.from === edge.to) return '依赖必须连接不同的现有节点。';
+    if (checks.length && (from === 'merge' || to === 'reviewer' || from === 'custom' || to === 'custom')) {
+      if (edge.kind !== 'normal' || links.get(edge.from) !== edge.to) return '专项审查必须按顺序连接合并与综合审测，不能跳过或回跳。';
+      links.delete(edge.from);
+      if (!links.size) required.delete('merge/reviewer');
+      continue;
+    }
     const pair = key(from, to);
     if (seen.has(pair)) return '同一对节点不能重复连接。';
     seen.add(pair);
@@ -133,7 +178,7 @@ export function trialRoute(graph: WorkflowGraphRecord, mode: WorkflowRunMode, tr
     implement(participants(mode), '实现');
   }
   for (let round = 1; round <= rounds; round++) {
-    steps.push('审测 ' + round);
+    steps.push(...reviewChecks(graph).map(check => check.title), '审测 ' + round);
     if (trial === 'pass' || trial === 'revise' || (round > 1 && trial !== 'repeat')) return [...steps, '交付'];
     if (trial === 'contract' && profile.haltOnContractConflict) return [...steps, '契约冲突，停止'];
     if (round > 1 && trial === 'repeat' && profile.haltOnRepeatedError) return [...steps, '问题重复，停止'];

@@ -64,6 +64,8 @@ import {
 import { filterEnabledChatSkills } from "../utils/skills";
 import {
   formatCompactTokens,
+  recoverLegacyStats,
+  contextPercentLabel,
   formatContextWindowTag,
   formatTokensPerSec,
   resolveModelOptionMeta,
@@ -80,6 +82,7 @@ import {
 } from "../stores/composerDrafts";
 import {
   timelineTimestamps,
+  splitAssistantOutput,
   copyTextToClipboard,
   formatCharCount,
   formatResolvedApprovalsSummary,
@@ -551,7 +554,7 @@ const AssistantMessageCard: React.FC<{
   onCancelTask,
   onViewDiff
 }) {
-  const [panel, setPanel] = useState<"reasoning" | "trace" | "approvals" | null>(sourceCall ? "trace" : null);
+  const [panel, setPanel] = useState<"reasoning" | "trace" | "approvals" | "progress" | null>(sourceCall ? "trace" : null);
   const panelId = React.useId();
   const [detail, setDetail] = useState<{ callId: string; field: "args" | "output" } | null>(null);
 
@@ -571,6 +574,7 @@ const AssistantMessageCard: React.FC<{
     [entry.toolCalls, entry.subagents, waiting]);
   const StateIcon = trace?.state === "running" ? LoaderCircle : trace?.state === "waiting" ? ShieldAlert
     : trace?.state === "error" ? CircleAlert : trace?.state === "interrupted" ? CirclePause : CircleCheck;
+  const { progress, answer } = useMemo(() => splitAssistantOutput(entry), [entry]);
   const thinking = entry.isStreaming && !entry.content && !trace && !waiting;
   const showActivity = entry.isStreaming && !waiting && trace?.state !== "running" && !(thinking && entry.reasoning);
   const resolvedApprovalsSummary = useMemo(
@@ -589,7 +593,7 @@ const AssistantMessageCard: React.FC<{
           {entry.turnId && <UsageBadge turnId={entry.turnId} />}
         </div>
 
-        {(entry.reasoning || trace || resolvedApprovals.length > 0) && (
+        {(progress || entry.reasoning || trace || resolvedApprovals.length > 0) && (
           <div className="activity-group">
             <div className="activity-buttons">
               {entry.reasoning && (
@@ -617,6 +621,13 @@ const AssistantMessageCard: React.FC<{
                   <ChevronDown className="activity-chevron" size={14} />
                 </button>
               )}
+              {progress && <button type="button" className="reasoning-toggle"
+                aria-expanded={panel === "progress"} aria-controls={panel === "progress" ? panelId : undefined}
+                onClick={() => setPanel(panel === "progress" ? null : "progress")}>
+                <ListPlus size={15} />执行进度
+                <span className="activity-meta">{formatCharCount(progress.length)}</span>
+                <ChevronDown className="activity-chevron" size={14} />
+              </button>}
               {resolvedApprovals.length > 0 && (
                 <button type="button" className="approval-history-summary"
                   title={resolvedApprovalsSummary} aria-label={resolvedApprovalsSummary}
@@ -628,6 +639,9 @@ const AssistantMessageCard: React.FC<{
                 </button>
               )}
             </div>
+            {panel === "progress" && progress && <div id={panelId} className="msg-prose progress-prose">
+              <MarkdownRenderer files content={progress} onLinkError={onLinkError} />
+            </div>}
             {/* 执行中把最新一段思考实时露出来：DeepSeek 等外部引擎把叙述写在 reasoning 通道，
                 否则整轮只剩「正在执行命令」，看不到任何流式文字。 */}
             {entry.isStreaming && !entry.content && entry.reasoning && panel !== "reasoning" && (
@@ -780,9 +794,9 @@ const AssistantMessageCard: React.FC<{
         )}
 
         {/* 正文文本渲染（全功能 GFM Markdown） */}
-        {entry.content && (
-          <div className="msg-prose">
-            <MarkdownRenderer files content={entry.content} onLinkError={onLinkError} />
+        {answer && (
+          <div className="msg-prose answer-prose">
+            <MarkdownRenderer files content={answer} onLinkError={onLinkError} />
           </div>
         )}
 
@@ -877,7 +891,7 @@ export const ChatStage: React.FC = () => {
     loadEarlier,
     loadingSessionData,
     isStreaming,
-    sessionStats,
+    sessionStats: reportedStats,
     compactingSession,
     compactCurrentSession,
     attachments,
@@ -1780,6 +1794,8 @@ export const ChatStage: React.FC = () => {
   };
 
   /** 计算底部遥测状态栏展示指标（不再使用硬编码 128000，未知窗口显示 —） */
+  const sessionStats = useMemo(() => recoverLegacyStats(reportedStats, chatEntries, activeHarness),
+    [reportedStats, chatEntries, activeHarness]);
   const safeContextWindow = sessionStats.contextWindow > 0 ? sessionStats.contextWindow : 0;
   const hasValidContextWindow = safeContextWindow > 0;
   const contextTokens = Math.max(0, sessionStats.lastContextTokens);
@@ -1789,9 +1805,11 @@ export const ChatStage: React.FC = () => {
   const isContextHigh = hasValidContextWindow && contextPercent >= 75;
   const isContextCritical = hasValidContextWindow && contextPercent >= 90;
   const cacheHitPercent = Math.max(0, Math.min(100, Math.round(sessionStats.cacheHitRate)));
-  // 外部引擎（ACP）不上报 token 与缓存用量：tok 按字符估算、缓存命中率无数据可算，界面不能假装是 0。
-  const cacheReported = sessionStats.cachedInputTokens > 0;
-  const usageEstimated = activeHarness !== "creaone-native";
+  const cacheReported = activeHarness === "creaone-native" ? sessionStats.cachedInputTokens > 0
+    : sessionStats.cacheReported === true;
+  const usageEstimated = sessionStats.usageEstimated;
+  const contextEstimated = sessionStats.contextEstimated || currentModelContextResolution?.source === "fallback";
+  const percentLabel = contextPercentLabel(contextTokens, safeContextWindow);
   const ringRadius = 6;
   const ringCircumference = 2 * Math.PI * ringRadius;
   const ringOffset = ringCircumference * (1 - contextPercent / 100);
@@ -1802,15 +1820,16 @@ export const ChatStage: React.FC = () => {
     : "上下文窗口：未知（尚未配置模型）";
   const telemetryDetailTooltip = [
     hasValidContextWindow
-      ? `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextWindow.toLocaleString()} tokens (${contextPercent}%)`
+      ? `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextWindow.toLocaleString()} tokens (${percentLabel})`
       : `当前上下文占用：${contextTokens.toLocaleString()} tokens（窗口上限未知）`,
     `累计输入：${sessionStats.inputTokens.toLocaleString()} · ${
       cacheReported ? `缓存命中：${sessionStats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%)` : "缓存命中：引擎未上报"
     } · 累计输出：${sessionStats.outputTokens.toLocaleString()}`,
-    usageEstimated ? "外部引擎不返回 token 用量，tok 与上下文占用按字符估算" : "",
+    usageEstimated ? "≈ 表示含文本估算值。估算部分不计入任务预算，旧会话仅估算已加载记录。" : "",
+    contextEstimated ? "上下文用量或窗口为估算值，可能不含引擎内部记录" : "",
     telemetrySourceLine,
-    "点击执行 /compact 压缩历史"
-  ].join("\n");
+    "上下文与速度对应当前引擎，轮次、步数和用量按会话累计"
+  ].filter(Boolean).join("\n");
 
   const handleContinueRemainingSteps = useCallback(() => {
     if (isStreaming || sending) return;
@@ -3101,7 +3120,7 @@ export const ChatStage: React.FC = () => {
                 </span>
                 <span className="telemetry-sep">·</span>
                 <span className={isStreaming ? "telemetry-rate-live" : ""}>
-                  {formatTokensPerSec(sessionStats.tokensPerSec)} tok/s
+                  {sessionStats.tokensPerSec > 0 ? (sessionStats.rateEstimated ? "≈" : "") + formatTokensPerSec(sessionStats.tokensPerSec) : "—"} tok/s
                 </span>
               </span>
 
@@ -3109,9 +3128,9 @@ export const ChatStage: React.FC = () => {
 
               <span
                 className="telemetry-item"
-                title={`累计输入 ${sessionStats.inputTokens.toLocaleString()} · 累计输出 ${sessionStats.outputTokens.toLocaleString()} · 缓存命中 ${sessionStats.cachedInputTokens.toLocaleString()}`}
+                title={telemetryDetailTooltip}
               >
-                <span>{formatCompactTokens(sessionStats.totalTokens)} tok</span>
+                <span>{usageEstimated ? "≈" : ""}{sessionStats.totalTokens ? formatCompactTokens(sessionStats.totalTokens) : "—"} tok</span>
                 <span className="telemetry-sep">·</span>
                 <span>{cacheReported ? `缓存命中 ${cacheHitPercent}%` : "缓存命中 —"}</span>
               </span>
@@ -3124,7 +3143,7 @@ export const ChatStage: React.FC = () => {
               }`}
               disabled={compactingSession || runtimeStatus !== "online"}
               onClick={() => void compactCurrentSession()}
-              title={telemetryDetailTooltip}
+              title={telemetryDetailTooltip + "\n点击执行 /compact 压缩历史"}
             >
               <svg className="context-ring" viewBox="0 0 18 18" aria-hidden="true">
                 <circle className="context-ring-track" cx="9" cy="9" r={ringRadius} />
@@ -3140,9 +3159,8 @@ export const ChatStage: React.FC = () => {
               <span>
                 {compactingSession
                   ? "压缩中…"
-                  : hasValidContextWindow
-                    ? `${contextPercent}%`
-                    : "—"}
+                  : contextTokens ? `上下文 ${contextEstimated ? "≈" : ""}${formatCompactTokens(contextTokens)}${hasValidContextWindow ? " / " + formatContextWindowTag(safeContextWindow) + " · " + percentLabel : ""}`
+                    : "上下文 —"}
               </span>
               {!compactingSession && isContextHigh && (
                 <span className="telemetry-compact-hint">压缩</span>

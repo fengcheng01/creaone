@@ -9452,3 +9452,31 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
   .studio-topbar .studio-dirty-pill { display: none; }
   .studio-topbar .studio-inline-title-input { width: 120px; }
 }
+.review-presets, .review-check > div { display: flex; gap: 6px; flex-wrap: wrap; }
+.review-check > div { justify-content: space-between; }
+.review-checks button { font-size: 12px; padding: 4px 7px; border-radius: 5px; color: var(--accent); background: var(--bg-panel); border: 1px solid var(--border-hairline); overflow-wrap: anywhere; }
+.review-checks button:disabled { opacity: .5; }
+.review-checks button:hover { border-color: var(--accent); }
+.review-check input, .review-check textarea { display: block; padding: 8px; margin-top: 6px; width: 100%; font: inherit; line-height: 1.55; color: inherit; background: var(--bg-panel); border: 1px solid var(--border-strong); border-radius: 6px; resize: vertical; }
+.review-checks p[role=alert] { color: var(--red); }
+.node-reason { display: grid; gap: 4px; font-size: 12px; line-height: 1.65; padding: 10px 12px; border-radius: 8px; color: var(--text-secondary); background: var(--bg-shell); overflow-wrap: anywhere; }
+.node-reason strong { color: var(--text-primary); }
+
+/* 让长路径、工具进度与最终答复各自保持清楚的层次。 */
+.msg-head { flex-wrap: wrap; row-gap: 5px; overflow-wrap: anywhere; }
+.msg-assistant .answer-prose { min-width: 0; line-height: 1.8; font-weight: 400; overflow-wrap: anywhere; }
+.answer-prose :is(p, ul, ol) { margin: .8em 0; }
+.answer-prose :is(ul, ol) { gap: .52em; padding-inline-start: 1.55em; }
+.answer-prose li { padding-left: .18em; }
+.answer-prose li::marker { color: var(--text-muted); }
+.answer-prose :is(h1, h2, h3) { margin: 1.25em 0 .5em; line-height: 1.5; }
+.answer-prose .md-inline-code, .progress-prose .md-inline-code {
+  padding: .08em .32em; border: none; background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  font-size: .91em; overflow-wrap: anywhere; box-decoration-break: clone; -webkit-box-decoration-break: clone;
+}
+.msg-assistant .progress-prose {
+  margin: 9px 0 4px 5px; padding-left: 14px; border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary); font-size: 13px; line-height: 1.7; max-height: min(36vh, 350px); overflow: auto;
+}
+.telemetry-context-btn { white-space: nowrap; }
+.telemetry-bar { font-variant-numeric: tabular-nums; }

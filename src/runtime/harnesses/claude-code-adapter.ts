@@ -305,6 +305,20 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       }
       const message = object(event.message);
       const content = message.content;
+      if (event.type === 'assistant' || event.type === 'result') {
+        const usage = object(event.type === 'result' ? event.usage : message.usage);
+        if (typeof usage.input_tokens === 'number' && typeof usage.output_tokens === 'number') {
+          const read = typeof usage.cache_read_input_tokens === 'number' ? usage.cache_read_input_tokens : undefined;
+          const input = usage.input_tokens + (read ?? 0) +
+            (typeof usage.cache_creation_input_tokens === 'number' ? usage.cache_creation_input_tokens : 0);
+          if (event.type === 'result') {
+            const models = Object.values(object(event.modelUsage));
+            const window = object(models.length === 1 ? models[0] : object(event.modelUsage)[request.modelId ?? '']).contextWindow;
+            callbacks.usage?.({ inputTokens: input, outputTokens: usage.output_tokens, cachedInputTokens: read,
+              contextWindow: typeof window === 'number' ? window : undefined });
+          } else callbacks.usage?.({ contextTokens: input + usage.output_tokens });
+        }
+      }
       if ((event.type === 'assistant' || event.type === 'user') && Array.isArray(content)) {
         if (event.type === 'assistant') {
           const messageId = string(message.id);

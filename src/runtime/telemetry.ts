@@ -1,4 +1,7 @@
+import { estimateTokens, tokenWeight } from '../../common/token-estimate.ts';
+export { estimateTokens } from '../../common/token-estimate.ts';
 import type { streamText } from 'ai';
+import type { HarnessUsage } from './harnesses/types.ts';
 import type { SessionStats } from '../shared/contract.ts';
 
 type StepResult = Pick<ReturnType<typeof streamText>, 'usage' | 'totalUsage' | 'providerMetadata'>;
@@ -9,16 +12,6 @@ function validTokens(value: unknown): value is number {
 
 export function estimateOutputTokens(characters: number) {
   return Math.ceil(characters / 4);
-}
-
-/**
- * 按字符估算 token 数，供不上报用量的外部引擎（ACP）使用：
- * 中日韩字符约 1 字符 1 token，其余按 4 字符 1 token。
- */
-export function estimateTokens(text: string): number {
-  let cjk = 0;
-  for (const char of text) if (/\p{Script=Han}|\p{Script=Hiragana}|\p{Script=Katakana}/u.test(char)) cjk += 1;
-  return cjk + Math.ceil(Math.max(0, text.length - cjk) / 4);
 }
 
 export function tokenRate(tokens: number, durationMs: number) {
@@ -49,4 +42,73 @@ export async function collectStepStats(
     tokensPerSec: outputTokens > 0 ? tokenRate(outputTokens, generationMs) : stats.tokensPerSec,
     cacheHitRate: cumulativeInput > 0 ? Math.min(100, Math.round(cumulativeCache / cumulativeInput * 100)) : 0,
   };
+}
+
+/** 每个引擎恢复自己的会话上下文。累计用量与步数仍按整个会话统计。 */
+export function switchStats(stats: SessionStats, from: string, to: string): SessionStats {
+  if (from === to) return stats;
+  const { lastContextTokens, contextWindow, contextWindowSource, tokensPerSec, contextEstimated, rateEstimated, windowModelId } = stats;
+  const otherContexts = { ...stats.otherContexts, [from]: {
+    lastContextTokens, contextWindow, contextWindowSource, tokensPerSec, contextEstimated, rateEstimated, windowModelId,
+  } };
+  const restored = Object.hasOwn(otherContexts, to) ? otherContexts[to] : undefined;
+  delete otherContexts[to];
+  return { ...stats, otherContexts, lastContextTokens: 0, contextWindow: 0, tokensPerSec: 0,
+    contextWindowSource: undefined, contextEstimated: undefined, rateEstimated: undefined, windowModelId: undefined, ...restored };
+}
+
+export class ExternalMeter {
+  private readonly start = Date.now();
+  private readonly calls = new Set<string>();
+  private readonly usage: HarnessUsage = {};
+  private output = 0;
+  private input = 0;
+  private previousContext = 0;
+
+  begin(prompt: string, previousContext: number) {
+    this.input = estimateTokens(prompt);
+    this.previousContext = previousContext;
+  }
+
+  tool(callId: string) { this.calls.add(callId); }
+
+  append(delta: string) {
+    // 累计分数，避免流式英文单字符被逐块向上取整。
+    this.output += tokenWeight(delta);
+  }
+
+  report(snapshot: HarnessUsage) {
+    for (const key of ['inputTokens', 'outputTokens', 'cachedInputTokens', 'contextTokens', 'contextWindow'] as const) {
+      const value = snapshot[key];
+      if (validTokens(value) && Number.isSafeInteger(value) && (value > 0 || key === 'cachedInputTokens' ||
+        (key === 'outputTokens' && snapshot.inputTokens))) this.usage[key] = value;
+    }
+  }
+
+  reportedUsage() {
+    const { inputTokens, outputTokens } = this.usage;
+    return { inputTokens, outputTokens };
+  }
+
+  snapshot(base: SessionStats, modelId: string, completed = false): SessionStats {
+    const usage = this.usage;
+    const input = usage.inputTokens ?? this.input;
+    const output = usage.outputTokens ?? Math.ceil(this.output);
+    const inputTokens = base.inputTokens + input;
+    const outputTokens = base.outputTokens + output;
+    const cachedInputTokens = base.cachedInputTokens + (usage.cachedInputTokens ?? 0);
+    const window = usage.contextWindow ?? (base.windowModelId === modelId ? base.contextWindow : 0);
+    return {
+      ...base, rounds: base.rounds + Number(completed), steps: base.steps + this.calls.size,
+      inputTokens, outputTokens, cachedInputTokens, totalTokens: inputTokens + outputTokens,
+      usageEstimated: !!base.usageEstimated || usage.inputTokens === undefined || usage.outputTokens === undefined,
+      cacheReported: usage.cachedInputTokens !== undefined,
+      cacheHitRate: inputTokens ? Math.min(100, Math.round(cachedInputTokens / inputTokens * 100)) : 0,
+      lastContextTokens: usage.contextTokens ?? this.previousContext + this.input + Math.ceil(this.output),
+      contextEstimated: usage.contextTokens === undefined, contextWindow: window, windowModelId: modelId,
+      contextWindowSource: window ? 'discovered' : undefined,
+      rateEstimated: usage.outputTokens === undefined,
+      tokensPerSec: tokenRate(output, Math.max(250, Date.now() - this.start)),
+    };
+  }
 }

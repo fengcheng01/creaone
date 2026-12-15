@@ -84,6 +84,10 @@ export function syncGraphWithProfile(graph: WorkflowGraphRecord, profile: Orches
       ...(role === 'reviewer' && { maxRounds: profile.maxReviewRounds }) });
   }
   return { ...graph, nodes: graph.nodes.map(node => {
+    if (graph.execution && node.role === 'custom') {
+      const { harnessId, modelId, reasoning } = profile.roles.reviewer;
+      return { ...node, harnessId, modelId, reasoning };
+    }
     if (node === gate) return { ...node, requireApproval: profile.requirePlanApproval };
     const config = settings.get(node);
     return config ? { ...node, ...config } : node;

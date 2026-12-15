@@ -614,3 +614,42 @@ test('外部引擎轮次把工具步数与 token 估算写回会话遥测（重�
   assert.ok(listed.stats.totalTokens > 0);
   assert.equal(listed.stats.rounds, 1);
 });
+
+test('ACP 分开记录累计 Token 和窗口占用，切换引擎可恢复，任务仅计上报用量', async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-acp-meter-')));
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const api = async (path, body) => {
+    const result = await (await fetch(runtime.config.baseUrl + path, {
+      method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+      headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
+    })).json();
+    assert.equal(result.code, 0, result.message);
+    return result.data;
+  };
+  const harnessId = 'acp-meter';
+  await api('/harnesses/acp', { id: harnessId, name: harnessId, command: process.execPath, args: [fixture] });
+  const path = '/sessions/' + (await api('/sessions', { workspaceId: 'personal', title: '多引擎' })).id;
+  const { turnId } = await api(path + '/messages', { content: '实测用量', harnessId });
+  let end;
+  for (let i = 0; i < 200 && !end; i++) {
+    await delay(25);
+    end = (await api(path + '/events')).find(e => e.type === 'turn_completed' && e.payload.turnId === turnId)?.payload;
+  }
+  assert.equal(end.answerStart, '正在核对文档。'.length);
+  assert.equal(end.stats.totalTokens, 3120);
+  assert.equal(end.stats.cacheHitRate, 30);
+  assert.equal(end.stats.usageEstimated, false);
+  assert.equal(end.stats.contextEstimated, false);
+  assert.equal(end.stats.lastContextTokens, 2345);
+  assert.equal(end.stats.contextWindow, 64000);
+  const usage = (await api(path + '/usage')).find(row => row.turnId === turnId);
+  assert.equal(usage.outputTokens, 120);
+  assert.equal(usage.partialCalls, 0);
+  const switched = (await api(path + '/harness', { harnessId: 'creaone-native' })).session.stats;
+  assert.equal(switched.lastContextTokens, 0);
+  assert.equal(switched.totalTokens, 3120);
+  const back = (await api(path + '/harness', { harnessId })).session.stats;
+  assert.equal(back.lastContextTokens, 2345);
+  assert.equal(back.contextWindow, 64000);
+});

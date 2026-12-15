@@ -994,3 +994,53 @@ test('执行规则仅审测时无需为不会派发的返工分支配置引擎',
   assert.equal(done.status, 'completed');
   assert.deepEqual(done.stages.map(stage => stage.role), ['reviewer']);
 });
+
+async function saveChecks(f) {
+  const { withReviewChecks } = await import('../common/workflow-routing.ts');
+  const graph = await saveRoute(f);
+  const { nodes, edges } = withReviewChecks(graph, ['文档检查', '性能审查'].map((title, index) => ({
+    id: 'check-' + index, role: 'custom', type: 'role', title, icon: '🔎', prompt: '专项要求' + index, permission: 'read_only',
+  })));
+  const result = await f.api('/orchestration/graphs/' + graph.id, 'PATCH', { nodes, edges, activate: true });
+  assert.equal(result.code, 0, result.message);
+  return result.data;
+}
+
+test('只读专项逐一执行，综合审测不能覆盖专项阻塞，返工后按快照复审，来源和依据可回放', async t => {
+  const f = await fixture(t, ({ task }) => task.startsWith('[fixing/') ? '完成' :
+    task.includes('专项要求0') && task.startsWith('[reviewing/reviewer/1]') ? review(issue('backend')) : review());
+  await saveChecks(f);
+  await f.configure({ useWorktreeForParallel: false });
+  await f.restart();
+  assert.equal((await f.launch('检查文档', { mode: 'review_only' })).code, 0);
+  const done = await f.latest(terminal);
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.deepEqual(done.stages.map(stage => stage.nodeId),
+    ['check-0', 'check-1', 'n-review', 'n-be', 'check-0', 'check-1', 'n-review']);
+  assert.equal(done.reviews.length, 2);
+  assert.equal(done.reviews[0].passed, false);
+  assert.equal(done.reviews[0].issues[0].sourceTitle, '文档检查');
+  assert.match(done.stages[3].trigger, /文档检查.*补齐校验/u);
+  const route = f.workflow + done.id;
+  assert.match((await f.api(route + '/export')).data.markdown, /执行依据[\s\S]*性能审查/u);
+  const replay = await f.api(route + '/stages/reviewer/retry', 'POST', {});
+  assert.deepEqual(replay.data.run.stages.slice(-3).map(stage => stage.nodeId), ['check-0', 'check-1', 'n-review']);
+});
+
+test('专项失败时原地重试后停止，拒绝提权、绕过、空提示与额外连线', async t => {
+  const f = await fixture(t, () => '格式不正确');
+  const graph = await saveChecks(f);
+  const path = '/orchestration/graphs/' + graph.id;
+  const change = patch => ({ nodes: graph.nodes.map(n => n.id === 'check-0' ? { ...n, ...patch } : n) });
+  for (const patch of [change({ permission: 'worktree_write' }), change({ worktreeGroup: true }), change({ prompt: '  ' }),
+    change({ title: '性能审查' }), { edges: graph.edges.filter(edge => edge.from !== 'check-1') },
+    { edges: [...graph.edges, { id: 'skip', from: 'n-merge', to: 'n-review', kind: 'normal', label: '' }] }]) {
+    assert.equal((await f.api(path, 'PATCH', patch)).code, 40001);
+  }
+  assert.equal((await f.launch('无效专项', { mode: 'review_only' })).code, 0);
+  const run = await f.latest(terminal);
+  assert.equal(run.status, 'failed');
+  assert.match(run.errorMessage, /文档检查/u);
+  assert.equal(run.reviews.length, 0);
+  assert.deepEqual(run.stages.map(s => s.nodeId), ['check-0', 'check-0']);
+});

@@ -1,8 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Route, X } from "lucide-react";
-import { applyRouting, readRouting, routingError, trialRoute, type Routing, type Trial } from "../../../../common/workflow-routing";
+import { applyRouting, maxReviewChecks, reviewChecks, withReviewChecks, readRouting, routingError, trialRoute, type Routing, type Trial } from "../../../../common/workflow-routing";
 import type { OrchestrationProfile, WorkflowGraphRecord, WorkflowRunMode } from "../../types/contract";
 import { WORKFLOW_MODE_OPTIONS } from "../../utils/orchestration";
+
+const presets = [
+  ["安全审查", "检查改动涉及的访问控制、敏感信息处理和输入校验，指出有依据的风险。", "🛡️"],
+  ["性能审查", "检查新增的重复请求、无界循环、资源泄漏和大数据量下的性能问题。", "⚡"],
+  ["文档检查", "核对使用说明、参数示例和实际行为，列出需要同步的文档。", "📄"],
+  ["自定义", "", "🔎"]
+];
 
 export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
   graph: WorkflowGraphRecord; profile: OrchestrationProfile; busy: boolean;
@@ -14,8 +21,12 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
   const [mode, setMode] = useState<WorkflowRunMode>("full");
   const [trial, setTrial] = useState<Trial>("pass");
   const approval = graph.nodes.find(n => n.role === "gate")?.requireApproval ?? profile.requirePlanApproval;
+  const [checks, setChecks] = useState(() => reviewChecks(graph));
+  const [editing, setEditing] = useState("");
   const error = routingError(graph);
-  const draft = error ? null : applyRouting(graph, rules, rounds);
+  const routed = error ? null : applyRouting(graph, rules, rounds);
+  const draft = routed && (checks.length || reviewChecks(graph).length) ? withReviewChecks(routed, checks) : routed;
+  const invalid = draft && routingError(draft);
   const path = draft ? trialRoute(draft, mode, trial, profile) : [];
   const halted = path.at(-1)?.endsWith("停止");
   useEffect(() => {
@@ -27,7 +38,7 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
     onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
     <form onSubmit={async event => {
       event.preventDefault();
-      if (draft && !busy && await onSave(draft)) onClose();
+      if (draft && !invalid && !busy && await onSave(draft)) onClose();
     }}>
       <header><Route size={18} /><strong id="rules-title">执行规则</strong>
         <button type="button" className="icon-btn" aria-label="关闭执行规则" disabled={busy} onClick={onClose}><X size={16} /></button>
@@ -60,6 +71,36 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
           </label>
           <p>{rules.first === "independent" ? "开启隔离且项目支持 Git 工作树时可并行。" : "上游失败或合并冲突时，下游不会启动。"}</p>
         </fieldset>
+        <section className="review-checks">
+          <strong>专项审查 · {checks.length}/{maxReviewChecks}</strong>
+          <p>每轮综合审测前依次执行，共用审测引擎。每项会多调用一个只读 Agent，问题统一判定返工。</p>
+          {checks.map((check, index) => <div className="review-check" key={check.id}>
+            <div>
+              <button type="button" aria-expanded={editing === check.id} disabled={busy}
+                onClick={() => setEditing(editing === check.id ? "" : check.id)}>
+                {index + 1}. {check.title || "未命名审查"} · {editing === check.id ? "收起" : "编辑"}
+              </button>
+              <button type="button" disabled={busy} aria-label={"移除" + check.title}
+                onClick={() => setChecks(checks.filter(item => item !== check))}>移除</button>
+            </div>
+            {editing === check.id && <>
+              <input aria-label="专项名称" disabled={busy} placeholder="专项名称" maxLength={32} value={check.title}
+                onChange={event => setChecks(checks.map(item => item === check ? { ...item, title: event.target.value } : item))} />
+              <textarea aria-label="检查要求" disabled={busy} rows={3} placeholder="说明需要检查的内容与判断依据" maxLength={4000}
+                value={check.prompt} onChange={event => setChecks(checks.map(item => item === check ? { ...item, prompt: event.target.value } : item))} />
+            </>}
+          </div>)}
+          {checks.length < maxReviewChecks && <div className="review-presets">
+            {presets.map(([name, prompt, icon]) => <button key={name} type="button"
+              disabled={busy || checks.some(check => check.title === name)} onClick={() => {
+                const id = "check-" + crypto.randomUUID();
+                setChecks([...checks, { id, title: prompt ? name : "", prompt, icon, role: "custom", type: "role",
+                  permission: "read_only", harnessId: "creaone-native", modelId: "", x: 0, y: 0 }]);
+                setEditing(id);
+              }}>＋{name}</button>)}
+          </div>}
+          {invalid && <p role="alert">{invalid}</p>}
+        </section>
         <section>
           <strong>试运行</strong>
           <p>只推演执行路径，不调用模型或写入文件。单次问题按返工后通过推演。</p>
@@ -83,7 +124,7 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
         </section>
         <footer><p>保存当前画布后，从下次启动生效。</p>
           <button type="button" className="btn btn-subtle" disabled={busy} onClick={onClose}>取消</button>
-          <button className="btn btn-accent" disabled={busy}>{busy ? "保存中…" : "保存并同步"}</button>
+          <button className="btn btn-accent" disabled={busy || !!invalid}>{busy ? "保存中…" : "保存并同步"}</button>
         </footer>
       </>}
     </form>

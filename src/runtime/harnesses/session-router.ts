@@ -17,7 +17,7 @@ import type { AttachmentStore } from '../attachments.ts';
 import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '../attachment-prompt.ts';
 import { buildMemoryContext } from '../memory-context.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
-import { estimateTokens, tokenRate } from '../telemetry.ts';
+import { ExternalMeter, switchStats } from '../telemetry.ts';
 import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts';
 import { SessionTitleService } from '../session-title.ts';
@@ -26,6 +26,7 @@ import { HandoffBuilder } from './handoff.ts';
 import type { NativeAdapter } from './native-adapter.ts';
 import { resolveHarnessExecutable } from './registry.ts';
 import type { HarnessRegistry } from './registry.ts';
+import { turnPrompt } from './types.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, TurnSignal } from './types.ts';
 
 const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
@@ -116,6 +117,8 @@ export class SessionRouter {
   private saveSelection(session: Session, target: HarnessId, modelId: string, providerId?: string, event?: HarnessSwitchedPayload) {
     if (session.activeHarness !== target || session.activeModel !== modelId || this.store.sessionProvider(session.id) !== providerId) {
       this.store.setSessionHarness(session.id, target, modelId, providerId);
+      const from = session.activeHarness ?? NATIVE_HARNESS;
+      if (from !== target) this.store.updateSessionStats(session.id, switchStats(session.stats, from, target));
     }
     if (event) this.store.append(session.id, 'system', 'harness_switched', event);
     return this.store.session(session.id);
@@ -318,8 +321,14 @@ export class SessionRouter {
     let reasoning = '';
     let externalId = '';
     let textGap = false;
-    let steps = 0;
-    const turnStartedAt = Date.now();
+    let answerStart = 0;
+    const meter = new ExternalMeter();
+    let lastMetricsAt = 0;
+    const publishMetrics = (force = false) => {
+      if (!force && Date.now() - lastMetricsAt < 300) return;
+      lastMetricsAt = Date.now();
+      this.publish('turn_metrics', { ...scope, stats: meter.snapshot(session.stats, started.modelId) });
+    };
     const approvals = new AbortController();
     const watched = new Map<string, ReturnType<Snapshots['watchExternal']>>();
     const emit = <K extends TurnSignal>(
@@ -330,23 +339,29 @@ export class SessionRouter {
         const delta = String(data.delta ?? '');
         // 工具调用后模型重新开口时补一个空行：外部引擎的文本块不带前导换行，
         // 直接拼接会把多段说明粘成一句（内置引擎的 emitText 也是同样处理）。
+        if (textGap && text && delta.trim()) answerStart = text.length;
         if (textGap && text && !text.endsWith('\n\n') && !/^\s*\n/u.test(delta) && delta.trim()) {
           const separator = text.endsWith('\n') ? '\n' : '\n\n';
           text += separator;
           this.publish('text_delta', { ...scope, delta: separator });
         }
-        textGap = false;
+        if (delta.trim()) textGap = false;
         text += delta;
       }
       if (type === 'tool_call' || type === 'tool_result') textGap = true;
-      if (type === 'tool_call') steps += 1;
+      if (type === 'tool_call' && 'callId' in data) meter.tool(String(data.callId));
+      if ('delta' in data) meter.append(String(data.delta));
+      publishMetrics(type === 'tool_call');
       if (type === 'reasoning_delta' && 'delta' in data) reasoning += data.delta;
       const eventId = type === 'tool_call' || type === 'tool_result' ? this.store.append(sessionId, 'tool', type, payload) : undefined;
       this.publish(type, payload as StreamEvents[K], undefined, eventId);
     };
     const callbacks: HarnessTurnCallbacks = {
       emit,
+      startAnswer: () => { textGap = true; },
+      usage: snapshot => { meter.report(snapshot); publishMetrics(true); },
       resumeFallback: () => {
+        meter.begin(turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix }), 0);
         const payload = { ...scope, harnessId: adapter.id };
         this.store.append(sessionId, 'system', 'harness_resume_fallback', payload);
         this.publish('harness_resume_fallback', payload);
@@ -395,8 +410,18 @@ export class SessionRouter {
           request.mcpServers = enableMcp();
         }
       }
-      const run = () => adapter.run(request, callbacks);
       const budgets = this.native.loop.budgets;
+      const run = async () => {
+        meter.begin(turnPrompt(request), request.externalSessionId ? session.stats.lastContextTokens : 0);
+        publishMetrics(true);
+        try {
+          await adapter.run(request, callbacks);
+        } finally {
+          // 预算仅计入引擎实际报告的数据，估计值只用于会话状态栏。
+          const usage = meter.reportedUsage();
+          if (usage.inputTokens !== undefined || usage.outputTokens !== undefined) budgets?.record(scope, 'external', usage);
+        }
+      };
       await (budgets ? budgets.track(scope, signal, true, run) : run());
       promptCompleted = true;
     } catch (error) {
@@ -418,21 +443,9 @@ export class SessionRouter {
         }
       }
     }
-    // 外部引擎不返回 token 用量：步数按真实工具调用累计，token 按字符估算。
-    // 这样「步数 / tok/s / 上下文占用」在本轮结束后与重启后都还有可参考的值，不再一律显示 0。
-    const inputEstimate = estimateTokens([request.input.content ?? '', request.handoffPrefix ?? ''].join('\n'));
-    const outputEstimate = estimateTokens(text) + estimateTokens(reasoning);
-    const stats: Session['stats'] = {
-      ...session.stats,
-      rounds: session.stats.rounds + Number(!failure && !signal.aborted),
-      steps: session.stats.steps + steps,
-      inputTokens: session.stats.inputTokens + inputEstimate,
-      outputTokens: session.stats.outputTokens + outputEstimate,
-      totalTokens: session.stats.totalTokens + inputEstimate + outputEstimate,
-      lastContextTokens: inputEstimate + outputEstimate,
-      tokensPerSec: outputEstimate > 0 ? tokenRate(outputEstimate, Date.now() - turnStartedAt) : session.stats.tokensPerSec,
-    };
-    const terminal = { ...scope, stats, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
+    const stats = meter.snapshot(session.stats, started.modelId, !failure && !signal.aborted);
+    const boundary = answerStart && answerStart < text.length ? { answerStart } : {};
+    const terminal = { ...scope, stats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
     this.store.transaction(() => {
       if (reasoning) this.store.append(sessionId, 'assistant', 'reasoning_delta', { turnId: scope.turnId, delta: reasoning });
       if (text.trim()) this.store.append(sessionId, 'assistant', 'assistant_message', { turnId: scope.turnId, content: text });

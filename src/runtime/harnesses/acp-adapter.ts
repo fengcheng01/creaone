@@ -324,6 +324,11 @@ export class AcpAdapter implements HarnessAdapter {
   private update(calls: Map<string, ToolCall>, callbacks: HarnessTurnCallbacks, data: Record<string, unknown>,
     defaultCwd?: string, worktreeRoot?: string, worker = false) {
     const type = data.sessionUpdate;
+    if (type === 'usage_update') {
+      callbacks.usage?.({ contextTokens: typeof data.used === 'number' ? data.used : undefined,
+        contextWindow: typeof data.size === 'number' ? data.size : undefined });
+      return;
+    }
     const content = object(data.content);
     if (type === 'agent_message_chunk' || type === 'agent_thought_chunk') {
       const delta = content.type === 'text' ? string(content.text) : '';
@@ -529,6 +534,11 @@ export class AcpAdapter implements HarnessAdapter {
           { sessionId, prompt: [{ type: 'text', text: turnPrompt({ ...request, handoffPrefix }) }] },
           promptSignal.signal, promptTimeout, true));
         signal.throwIfAborted();
+        const usage = object(promptResult.usage);
+        if (typeof usage.inputTokens === 'number' && typeof usage.outputTokens === 'number') {
+          callbacks.usage?.({ inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+            cachedInputTokens: typeof usage.cachedReadTokens === 'number' ? usage.cachedReadTokens : undefined });
+        }
         const stopReason = string(promptResult.stopReason);
         if (!hasText && stopReason && stopReason !== 'end_turn') {
           throw new ApiError(50001, 'ACP 引擎提前中止（' + stopReason + '），未产出回复内容');

@@ -76,6 +76,7 @@ function assessRemoteMcp(rawName: string, riskLevel: Risk, commandOrPath: string
 }
 
 interface Turn {
+  answerStart?: number;
   session: Session;
   turnId: string;
   controller: AbortController;
@@ -234,6 +235,7 @@ export class AgentLoop {
     const message = { turnId, content, attachedFiles, attachments: attachmentMetas };
     this.store.transaction(() => {
       options.onAccept?.(message);
+      if (session.activeHarness !== NATIVE_HARNESS) session = this.store.session(sessionId);
       if ((input.scene && input.scene !== session.scene) || (input.permissionMode && input.permissionMode !== session.permissionMode)) {
         session = this.store.updateSession(sessionId, { scene: input.scene, permissionMode: input.permissionMode });
       }
@@ -463,6 +465,7 @@ export class AgentLoop {
       let lastMetricsMs = -Infinity;
       const maxSteps = this.store.agentConfig().maxModelSteps;
       const emitText = (delta: string, separate: boolean) => {
+        if (separate && text) turn.answerStart = text.length;
         if (separate && text && !text.endsWith('\n\n')) {
           const separator = text.endsWith('\n') ? '\n' : '\n\n';
           text += separator;
@@ -699,7 +702,7 @@ export class AgentLoop {
 
   private finish(turn: Turn, text: string, reasoning: string, finishReason: 'stop' | 'aborted', stats: SessionStats, stepLimitReached = false) {
     const metrics = { sessionId: turn.session.id, turnId: turn.turnId, stats };
-    const event = { ...metrics, finishReason, ...(stepLimitReached ? { stepLimitReached } : {}) };
+    const event = { ...metrics, finishReason, ...(turn.answerStart && { answerStart: turn.answerStart }), ...(stepLimitReached ? { stepLimitReached } : {}) };
     this.store.transaction(() => {
       this.persistOutput(turn, text, reasoning, stepLimitReached);
       this.store.updateSessionStats(turn.session.id, stats);

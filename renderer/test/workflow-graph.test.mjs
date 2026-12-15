@@ -867,3 +867,22 @@ test("试运行按实际依赖和责任方推演，单端与只审测模式不�
   const bounded = applyRouting(routed, { first: "independent", frontend: true, backend: true, maxRevisions: 0 }, 2);
   assert.match(trialRoute(bounded, "full", "repeat", { ...profile, haltOnRepeatedError: false }).at(-1), /审测上限/);
 });
+
+test("专项审查独立投影，试运行逐轮检查，移除后恢复原路径", async () => {
+  const { withReviewChecks, applyRouting, trialRoute, routingError } = await import("../../common/workflow-routing.ts");
+  const graph = applyRouting(buildDefaultStandardGraphElements(), { first: "frontend", frontend: true, backend: true, maxRevisions: 1 }, 2);
+  const next = withReviewChecks(graph, [{ role: "custom", id: "docs", title: "文档检查", type: "role", permission: "read_only", prompt: "检查示例" }]);
+  assert.equal(routingError(next), undefined);
+  assert.deepEqual(trialRoute(next, "review_only", "frontend", DEFAULT_ORCHESTRATION_PROFILE),
+    ["文档检查", "审测 1", "前端返工", "汇总改动", "文档检查", "审测 2", "交付"]);
+  const run = createSampleRun({ mode: "review_only", status: "reviewing", graphSnapshot: next, reviews: [],
+    stages: [{ phase: "reviewing", role: "reviewer", nodeId: "docs", status: "running", trigger: "已进入专项" }] });
+  const { nodeVisuals } = projectWorkflowRunVisuals(run, next);
+  assert.equal(nodeVisuals.docs.reason, "已进入专项");
+  assert.equal(nodeVisuals.docs.status, "running");
+  assert.notEqual(nodeVisuals["n-review"].status, "running");
+  assert.match(nodeVisuals["n-fe"].reason, /跳过/);
+  const removed = withReviewChecks(next, []);
+  assert.equal(routingError(removed), undefined);
+  assert.deepEqual(removed.nodes, graph.nodes);
+});

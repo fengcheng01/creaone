@@ -158,6 +158,10 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     });
   }, []);
 
+  useEffect(() => {
+    if (autoFit.current) handleFitView();
+  }, [nodes.length, handleFitView]);
+
   // 展开模板或属性后重新适配画布，保留用户手动平移、缩放与节点聚焦。
   useEffect(() => {
     const el = viewportRef.current;
@@ -544,7 +548,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             mode === "runtime" ? (visual?.status ?? "idle") : "idle";
           const stateClass = mode === "runtime" && rtStatus !== "idle" ? `state-${rtStatus}` : "";
           const isWaitingApproval = mode === "runtime" && Boolean(visual?.waitingApproval);
-          const kindLabel = node.type === "gate" ? "门禁" : node.type === "merge" ? "检查点" : "角色";
+          const kindLabel = node.type === "gate" ? "门禁" : node.type === "merge" ? "检查点" : node.role === "custom" && node.permission === "read_only" ? "只读" : "角色";
           const kindClass = node.type === "gate" ? "gate" : node.type === "merge" ? "merge" : "";
           const subtitle = mode === "runtime" ? visual?.subtitle : "";
           const subtitleTitle = mode === "runtime" ? (visual?.liveDetailTitle || subtitle) : "";

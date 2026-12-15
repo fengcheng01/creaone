@@ -1664,6 +1664,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             return {
               ...e,
               isStreaming: true,
+              answerStart: e.content.length || undefined,
               toolCalls: [
                 ...e.toolCalls,
                 {
@@ -2006,6 +2007,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                   ...e,
                   isStreaming: false,
                   finishReason: p.finishReason,
+                  answerStart: p.answerStart,
                   ...(p.stepLimitReached ? { stepLimitReached: true } : {})
                 })
               : e
@@ -2263,6 +2265,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /** 当前选中模型的上下文窗口解析结果（优先后端权威解析，缺省时本地离线估算） */
   const currentModelContextResolution = useMemo<ContextWindowResolution | null>(() => {
     if (activeHarness !== "creaone-native") {
+      const raw = (activeSessionId && sessionStatsMap[activeSessionId]) || activeSession?.stats;
+      if (raw?.contextWindow && raw.windowModelId === selectedHarnessModelId && raw.contextWindowSource === "discovered") {
+        return { tokens: raw.contextWindow, source: "discovered", detail: "当前引擎实时上报" };
+      }
       const matched = activeHarnessInfo.models.find((m) => m.id === selectedHarnessModelId);
       return resolveContextWindow({
         modelId: selectedHarnessModelId || activeHarness,
@@ -2301,6 +2307,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [
     activeHarness,
     activeHarnessInfo,
+    activeSessionId, activeSession, sessionStatsMap,
     selectedHarnessModelId,
     selectedModelKey,
     modelContextWindows,
@@ -3835,6 +3842,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           ...(resolvedProviderId ? { providerId: resolvedProviderId } : {})
         });
         setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+        setSessionStatsMap(prev => ({ ...prev, [res.session.id]: res.session.stats }));
         setDraftHarnessId(harnessId);
         if (harnessId !== "creaone-native" && resolvedModelId) {
           setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: resolvedModelId }));

@@ -193,3 +193,15 @@ test('Claude 流式思考与正文紧跟 assistant 帧时不重复输出，且�
   assert.equal(approvalRequests[2].toolName, 'run_shell');
   assert.equal(approvalRequests[2].allowSession, true);
 });
+
+test('Claude 分离末次上下文与整轮统计，输入包含缓存读取与写入', async () => {
+  const adapter = new ClaudeCodeAdapter(async function* () {
+    yield { type: 'assistant', message: { content: [], usage: { input_tokens: 100, output_tokens: 18, cache_read_input_tokens: 30 } } };
+    yield { type: 'result', subtype: 'success', modelUsage: { primary: { contextWindow: 200000 } },
+      usage: { input_tokens: 300, output_tokens: 48, cache_read_input_tokens: 90, cache_creation_input_tokens: 20 } };
+  });
+  const snapshots = [];
+  await adapter.run({ executablePath: process.execPath, signal: new AbortController().signal, input: { content: '测试' }, cwd: process.cwd() },
+    { bind: () => {}, emit: () => {}, usage: report => snapshots.push(report), approve: () => false });
+  assert.deepEqual(snapshots, [{ contextTokens: 148 }, { inputTokens: 410, outputTokens: 48, cachedInputTokens: 90, contextWindow: 200000 }]);
+});

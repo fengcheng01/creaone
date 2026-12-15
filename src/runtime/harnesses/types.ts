@@ -37,7 +37,18 @@ export interface HarnessTurnRequest {
   };
 }
 
+// 用量为当轮累计值，contextTokens 只表示最近一次上下文。未上报的字段保持缺省。
+export interface HarnessUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+  contextTokens?: number;
+  contextWindow?: number;
+}
+
 export interface HarnessTurnCallbacks {
+  usage?(usage: HarnessUsage): void;
+  startAnswer?(): void;
   emit<K extends TurnSignal>(type: K, data: Omit<StreamEvents[K], 'sessionId' | 'turnId'>): void;
   bind(externalSessionId: string): void;
   resumeFallback?(): void;

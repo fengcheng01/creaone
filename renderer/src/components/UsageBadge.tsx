@@ -31,7 +31,7 @@ export function UsageBadge({ turnId }: { turnId: string }) {
   if (!row) return null;
   const total = row.inputTokens + row.outputTokens;
   const elapsed = row.elapsedMs + (live ? Math.max(0, now - row.receivedAt) : 0);
-  const tokens = total ? total.toLocaleString() + " tok" : row.running ? "统计中" : row.partialCalls ? "用量不全" : "0 tok";
+  const tokens = total ? total.toLocaleString() + " tok" : row.running ? "统计中" : row.partialCalls ? "用量未上报" : "0 tok";
   const over = (row.tokenLimit > 0 && total >= row.tokenLimit) || (row.timeLimitMs > 0 && elapsed >= row.timeLimitMs);
   return (
     <>

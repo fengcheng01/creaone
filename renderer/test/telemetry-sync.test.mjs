@@ -34,3 +34,18 @@ test("ISS-001: 前端 resolveModelContextWindow 与后端 resolveContextWindow �
     assert.equal(feValue, expected, `模型 ${modelId} 未命中预期上下文窗口`);
   }
 });
+
+test("旧外部会话用可见记录估算，微量占用显示小于 1%，未知窗口保留缺失状态", async () => {
+  const { recoverLegacyStats, contextPercentLabel } = await import("../src/utils/telemetry.ts");
+  const raw = { steps: 0, totalTokens: 0, lastContextTokens: 0 };
+  const entries = [{ role: "user", turnId: "a", content: "测试" },
+    { role: "assistant", turnId: "a", harnessId: "codex", content: "已完成", toolCalls: [{}, {}], finishReason: "stop" }];
+  const stats = recoverLegacyStats(raw, entries, "codex");
+  assert.equal(stats.totalTokens, 5);
+  assert.equal(stats.steps, 2);
+  assert.equal(stats.contextEstimated, true);
+  assert.equal(recoverLegacyStats(raw, entries, "claude-code"), raw);
+  assert.equal(contextPercentLabel(4, 128000), "<1%");
+  assert.equal(contextPercentLabel(0, 128000), "—");
+  assert.equal(contextPercentLabel(100, 0), "—");
+});

@@ -52,6 +52,14 @@ async function prompt(params) {
   if (flag('no-mcp') || flag('expect-no-mcp') || worker) assert.deepEqual(setup.mcpServers, []);
   if (flag('env-added')) assert.equal(process.env.CREAONE_ACP_FIXTURE, '仅供测试的值');
   if (flag('env-removed')) assert.equal(process.env.CREAONE_ACP_FIXTURE, undefined);
+  if (text.endsWith('实测用量')) {
+    chunk('正在核对文档。');
+    notify({ sessionUpdate: 'tool_call', toolCallId: 'read', title: '核对文档', kind: 'read', status: 'completed' });
+    chunk('已核对示例。');
+    notify({ sessionUpdate: 'usage_update', used: 2345, size: 64000 });
+    send({ id: promptId, result: { stopReason: 'end_turn', usage: { inputTokens: 3000, outputTokens: 120, cachedReadTokens: 900 } } });
+    return;
+  }
   if (master) {
     const task = await callMcp('dispatch_task', { workerHarness: 'acp-worker', role: '编辑', taskPrompt: '工作树写入', mode: 'workspace_write' });
     const [completed] = await callMcp('wait_tasks', { taskIds: [task.id] });

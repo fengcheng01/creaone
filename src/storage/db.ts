@@ -149,6 +149,11 @@ function sessionValue({ statsJson, ...row }: SessionRow): Session {
   }
   // 保留合法的上下文窗口来源，实时同步到会话遥测。
   if (isContextWindowSource(saved?.contextWindowSource)) stats.contextWindowSource = saved.contextWindowSource;
+  for (const key of ['contextEstimated', 'rateEstimated', 'usageEstimated', 'cacheReported'] as const) {
+    if (typeof saved?.[key] === 'boolean') stats[key] = saved[key];
+  }
+  if (typeof saved?.windowModelId === 'string') stats.windowModelId = saved.windowModelId;
+  if (saved?.otherContexts && typeof saved.otherContexts === 'object') stats.otherContexts = saved.otherContexts;
   return { ...row, stats };
 }
 

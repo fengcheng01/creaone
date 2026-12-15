@@ -11,7 +11,7 @@ import type {
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles } from '../shared/orchestration-profile.ts';
-import { fixTargets, implementationGroups, participants, remainingRevisions, type Implementer as ImplementationRole } from '../../common/workflow-routing.ts';
+import { fixTargets, implementationGroups, participants, remainingRevisions, reviewChecks, type Implementer as ImplementationRole } from '../../common/workflow-routing.ts';
 import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
 import { detectGitRepo } from '../storage/git-checkpoints.ts';
@@ -217,7 +217,7 @@ function reviewMarkdown(review: WorkflowReviewRound) {
     '### 第 ' + review.round + ' 轮 · ' + (review.passed && !review.issues.some(unresolved) ? '通过' : '未通过'),
     review.summary,
     ...review.issues.map(issue => '- **' + issue.severity + ' / ' + issue.owner + '** ' +
-      (issue.file ? issue.file + ' · ' : '') + issue.summary + (issue.suggestion ? '。建议：' + issue.suggestion : '')),
+      (issue.sourceTitle ? '【' + issue.sourceTitle + '】' : '') + (issue.file ? issue.file + ' · ' : '') + issue.summary + (issue.suggestion ? '。建议：' + issue.suggestion : '')),
   ].join('\n');
 }
 
@@ -443,11 +443,13 @@ export class WorkflowPipelineEngine {
     const context: OrchestratorContext = {
       sessionId, turnId: run.turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true,
     };
+    if (run.graphSnapshot?.execution) validateWorkflowGraph(run.graphSnapshot);
     const runForExec: WorkflowRun = { ...run, profileSnapshot: profile };
     const execution: Execution = { run: runForExec, context, controller, done: Promise.withResolvers<void>(),
       requireImplementationFiles: workspace.kind === 'coding' };
     const priorStatus = run.status;
     const priorPhase = run.currentPhase;
+    const activeEdgeIds = run.activeEdgeIds ?? [];
     this.active.set(sessionId, execution);
     const runningStatus: WorkflowRunStatus = phase === 'planning' ? 'planning' : phase === 'reviewing' ? 'reviewing' : 'implementing';
     try {
@@ -461,24 +463,22 @@ export class WorkflowPipelineEngine {
             haltReason: outcome.haltReason ?? null, errorMessage: outcome.errorMessage ?? null });
           return { run: execution.run, retryError: null };
         }
+      } else if (role === 'planner') {
+        const task = await this.runReadOnlyStageWithRetry(execution, 'planning', 'planner',
+          '重新执行规划阶段：请重新只读检查工作区，' + planFormat + '。\n\n' + this.planContext(execution.run),
+          '规划代理未输出规格书', undefined, { trigger: '手动重跑规划' });
+        this.applyPlan(execution, task);
       } else {
-        const instructions = role === 'planner'
-          ? '重新执行规划阶段：此前该阶段未通过或需要重跑。请重新只读检查工作区，' + planFormat + '。\n\n' + this.planContext(execution.run)
-          : '重新执行审测阶段：请重新审查当前工作区并按格式输出 JSON（passed/summary/issues）。\n\n' + this.planContext(execution.run);
-        const task = await this.runReadOnlyStageWithRetry(execution, phase as 'planning' | 'reviewing', role as 'planner' | 'reviewer',
-          instructions, role === 'planner' ? '规划代理未输出规格书' : '审测代理未输出审测结果',
-          role === 'reviewer' ? invalidReviewHint : undefined);
-        if (role === 'planner') this.applyPlan(execution, task);
-        else this.update(execution, { reviews: [...execution.run.reviews, parseReview(task.summary!, execution.run)] });
+        await this.reviewRound(execution, run.round, true);
       }
       // 重跑成功：清除过期错误/熔断原因，避免顶部横幅继续显示旧的失败原因（如“等待引擎响应超时”）。
       const restoredStatus: WorkflowRunStatus = priorStatus === 'failed' ? 'halted' : priorStatus;
-      this.update(execution, { status: restoredStatus, currentPhase: priorPhase, errorMessage: null, haltReason: null });
+      this.update(execution, { status: restoredStatus, currentPhase: priorPhase, activeEdgeIds, errorMessage: null, haltReason: null });
       return { run: execution.run, retryError: null };
     } catch (error) {
       // 重跑失败或被中止：运行回到重跑前的终态，原有的失败原因保持不变。
       const retryError = controller.signal.aborted ? '重跑已中止' : apiError(error).message;
-      this.update(execution, { status: priorStatus, currentPhase: priorPhase });
+      this.update(execution, { status: priorStatus, currentPhase: priorPhase, activeEdgeIds });
       return { run: execution.run, retryError };
     } finally {
       this.active.delete(sessionId);
@@ -534,11 +534,6 @@ export class WorkflowPipelineEngine {
       const startRound = execution.run.reviews.length + 1;
       // 每轮采用「先返工、再审测」：这样“继续/提高 N 轮”= 实打实 N 次修复机会（每轮先修上一轮遗留问题，再验证），
       // 不会把最后一轮浪费在“只测不修”上。
-      const reviewInstructions =
-        '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
-        '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。' +
-        '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。\n\n' +
-        this.planContext(execution.run);
       for (let round = startRound; round <= maxRounds; round++) {
         const r = execution.run;
         // 1) 先把上一轮遗留问题返工（每轮都有一次修复机会）
@@ -553,14 +548,8 @@ export class WorkflowPipelineEngine {
           }
         }
         // 2) 再审测本轮修复结果
-        const implemented = execution.run.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
-        this.update(execution, { status: 'reviewing', currentPhase: 'reviewing', round, loopTriggered: false,
-          activeEdgeIds: implemented ? edgeIds(execution.run, 'normal', [controlNodeId(execution.run, 'merge')], [roleNodeId(execution.run, 'reviewer')]) : [] });
-        const task = await this.runReadOnlyStageWithRetry(execution, 'reviewing', 'reviewer', reviewInstructions, '审测代理未输出审测结果',
-          invalidReviewHint);
         const previous = execution.run.reviews.at(-1);
-        const review = parseReview(task.summary!, execution.run);
-        this.update(execution, { reviews: [...execution.run.reviews, review] });
+        const review = await this.reviewRound(execution, round);
         const decision = reviewDecision(execution.run, review, previous);
         if (decision.end) { outcome = decision.end; break; }
         pendingIssues = review.issues.filter(unresolved);
@@ -758,12 +747,13 @@ export class WorkflowPipelineEngine {
   }
 
   private async stage(execution: Execution, phase: WorkflowStageRecord['phase'], role: OrchestrationRoleId,
-    instructions: string, useWorktree = false, previousToolFailure = '') {
+    instructions: string, useWorktree = false, previousToolFailure = '',
+    meta: Pick<WorkflowStageRecord, 'nodeId' | 'trigger'> = {}) {
     execution.controller.signal.throwIfAborted();
     const run = execution.run;
     const { harnessId, modelId, extraPrompt, reasoning } = run.profileSnapshot.roles[role];
     const stage: WorkflowStageRecord = {
-      id: randomUUID(), phase, role, round: run.round, harnessId, modelId, status: 'queued', summary: '', nodeId: roleNodeId(run, role),
+      id: randomUUID(), phase, role, round: run.round, harnessId, modelId, status: 'queued', summary: '', nodeId: roleNodeId(run, role), ...meta,
     };
     this.update(execution, { stages: [...run.stages, stage] });
     let task: AgentTaskRecord | undefined;
@@ -824,13 +814,13 @@ export class WorkflowPipelineEngine {
         this.update(execution, { activeEdgeIds: edgeIds(run, 'normal',
           [roleNodeId(run, groups[index - 1][0])], [roleNodeId(run, group[0])]) });
       }
-      const outcome = await this.implementGroup(execution, phase, group, isolated, issues);
+      const outcome = await this.implementGroup(execution, phase, group, isolated, issues, index > 0 ? groups[index - 1][0] : undefined);
       if (outcome) return outcome;
     }
   }
 
   private async implementGroup(execution: Execution, phase: 'implementing' | 'fixing', roles: ImplementationRole[],
-    isolated: boolean, issues: WorkflowReviewIssue[]) {
+    isolated: boolean, issues: WorkflowReviewIssue[], upstream?: ImplementationRole) {
     const run = execution.run;
     // 单角色失败不再立即中止整条流水线：每个角色最多自动重试 1 次，仍失败则仅标记该阶段失败并继续推进审测/返工。
     const retryHint = (error: unknown) => {
@@ -841,8 +831,14 @@ export class WorkflowPipelineEngine {
     };
     const dispatch = async (role: ImplementationRole) => {
       const scope = role === 'frontend' ? '仅修改前端负责的文件' : '仅修改后端负责的文件';
+      const assigned = issues.filter(issue => unresolved(issue) && (issue.owner === role || issue.owner === 'contract'));
+      const dependency = upstream ? orchestrationRoleNames[upstream] + '已完成，依赖已满足。' : '';
+      const trigger = dependency + (phase === 'fixing'
+        ? assigned.length ? '返工依据 · ' + assigned.map(issue => (issue.sourceTitle ? issue.sourceTitle + ' · ' : '') + issue.summary).join('、').slice(0, 300)
+          : '手动重跑实现'
+        : run.profileSnapshot.requirePlanApproval ? '规划已获批准，开始实现' : '已关闭人工确认，按规划实现');
       const findings = phase === 'fixing'
-        ? '\n\n本轮分配给你的问题：\n' + JSON.stringify(issues.filter(issue => issue.owner === role || issue.owner === 'contract')).slice(0, 10_000)
+        ? '\n\n本轮分配给你的问题：\n' + JSON.stringify(assigned).slice(0, 10_000)
         : '';
       const base = scope + '，遵守规格和接口契约。**必须使用文件写入/编辑工具真正修改工作区文件并落盘**，不要只回复计划或分析；若确实无需改动，请说明可核对的依据。' +
         '本轮若含多个子任务：**按复杂度分批**——简单、耗时小的小改动一次性做完，不必再拆；较大/耗时任务先完成并落盘一个“最小可用且可合并”的子集，剩余子任务在回复中逐条列明（下一轮继续），避免单个会话过长超时。完成必要的验证并汇报结果。\n\n' +
@@ -852,7 +848,8 @@ export class WorkflowPipelineEngine {
         const hint = attempt === 1 ? '' : retryHint(lastError);
         try {
           return await this.stage(execution, phase, role, base + hint, isolated,
-            lastError instanceof EmptyImplementationOutput ? lastError.detail : '');
+            lastError instanceof EmptyImplementationOutput ? lastError.detail : '',
+            { trigger: attempt > 1 ? '上次实现失败，自动重试。' + trigger : trigger });
         } catch (error) {
           execution.controller.signal.throwIfAborted();
           lastError = error;
@@ -918,6 +915,56 @@ export class WorkflowPipelineEngine {
       : { ...stage, summary: planSplitWarning + (stage.summary ? '\n' + stage.summary : '') }) }) });
   }
 
+  // 将专项结果与综合审测合为一轮。任一节点未完成都不产生可交付的审测记录。
+  private async reviewRound(execution: Execution, round: number, manual = false): Promise<WorkflowReviewRound> {
+    const run = execution.run;
+    const checks = reviewChecks(run.graphSnapshot);
+    const reviewerId = roleNodeId(run, 'reviewer');
+    const implemented = run.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
+    let from = implemented ? controlNodeId(run, 'merge') : undefined;
+    const reports: WorkflowReviewRound[] = [];
+    const reviewInstructions =
+        '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
+        '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。' +
+        '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。\n\n' +
+        this.planContext(execution.run);
+    for (const check of [...checks, undefined]) {
+      const nodeId = check?.id ?? reviewerId;
+      const title = check?.title ?? '综合审测';
+      const trigger = (manual ? '手动重跑审测 · ' : '') + (reports.length ? checks[reports.length - 1].title + ' 已提交结果'
+        : manual || !implemented ? '直接审查当前工作区' : run.stages.at(-1)?.phase === 'fixing' ? '返工后复查工作区' : '实现阶段已结束，开始只读检查');
+      this.update(execution, { status: 'reviewing', currentPhase: 'reviewing', round, loopTriggered: false,
+        activeEdgeIds: edgeIds(run, 'normal', [from], [nodeId]) });
+      const instructions = (check ? '只读专项审查【' + title + '】。只针对以下要求报告问题，禁止修改工作区。\n' +
+        check.prompt + '\n\n' : '') + reviewInstructions;
+      let task;
+      try {
+        task = await this.runReadOnlyStageWithRetry(execution, 'reviewing', 'reviewer', instructions,
+          '审测代理未输出审测结果', invalidReviewHint, { nodeId, trigger });
+      } catch (error) {
+        if (check) throw new ApiError(50001, title + '未完成：' + apiError(error).message);
+        throw error;
+      }
+      const result = parseReview(task.summary!, execution.run);
+      if (checks.length) {
+        const stage = execution.run.stages.findLast(item => item.taskId === task.id)!;
+        result.passed = result.passed && !result.issues.some(unresolved);
+        this.updateStage(execution, stage.id, { reviewPassed: result.passed, summary: result.summary.slice(0, 2000) });
+        result.issues = result.issues.map((issue, index) => ({ ...issue, sourceNodeId: nodeId, sourceTitle: title,
+          id: nodeId + '/' + index + '/' + issue.id }));
+        result.summary = '【' + title + ' · ' + (result.passed ? '通过' : '未通过') + '】' + result.summary;
+      }
+      from = nodeId;
+      reports.push(result);
+    }
+    const review = checks.length ? {
+      round, passed: reports.every(item => item.passed), summary: reports.map(item => item.summary).join('\n'),
+      issues: reports.flatMap(item => item.issues), finishedAt: now(),
+    } : reports[0];
+    this.update(execution, { reviews: [...execution.run.reviews, review] });
+    return review;
+  }
+
   /**
    * 执行只读阶段并在空输出或输出不可用时带纠偏提示自动重试 1 次，仍失败则标记阶段失败并抛出诊断信息。
    * invalidOutput：输出非空但不可用（如审测 JSON 无效）时返回诊断信息；这类失败只原地重试，不计入实现返工轮次。
@@ -929,12 +976,14 @@ export class WorkflowPipelineEngine {
     baseInstructions: string,
     emptyLabel: string,
     invalidOutput?: (summary: string) => string | undefined,
+    meta: Pick<WorkflowStageRecord, 'nodeId' | 'trigger'> = {},
   ) {
     let instructions = baseInstructions;
     for (let attempt = 1; attempt <= 2; attempt++) {
       let task;
       try {
-        task = await this.stage(execution, phase, role, instructions);
+        task = await this.stage(execution, phase, role, instructions, false, '', { ...meta,
+          trigger: attempt > 1 ? '上次执行失败或输出无效，自动重试' : meta.trigger });
       } catch (error) {
         // 审测/规划阶段遇超时等异常自动重试 1 次（而不是一次超时即判失败）。
         if (attempt === 2 || execution.controller.signal.aborted) throw error;
@@ -983,7 +1032,8 @@ export class WorkflowPipelineEngine {
           '拿到足够上下文后（通常 8~15 次读取内）立即收敛并' + planFormat + '。' +
           '任务拆解请**按复杂度决定粒度**：简单/小改动（预计很快即可完成）合并为同一任务，**不要过度拆分**；仅对耗时大、跨多个模块或需独立验证的任务再细分，并为每个任务标注负责端(frontend/backend)、涉及文件与验收点。' +
           (feedback === undefined ? '' : '\n\n请修订上次方案。用户反馈：\n' + feedback + '\n\n' + this.planContext(execution.run));
-        const task = await this.runReadOnlyStageWithRetry(execution, 'planning', 'planner', baseInstructions, '规划代理未输出规格书');
+        const task = await this.runReadOnlyStageWithRetry(execution, 'planning', 'planner', baseInstructions, '规划代理未输出规格书', undefined,
+          { trigger: feedback === undefined ? '根据任务需求制定方案' : '人工确认时要求修改方案' });
         this.applyPlan(execution, task);
         if (!profile.requirePlanApproval) break;
         const gate = Promise.withResolvers<WorkflowApproveInput | undefined>();
@@ -1009,20 +1059,8 @@ export class WorkflowPipelineEngine {
     const graph = execution.run.graphSnapshot;
     for (let round = 1; round <= maxRounds; round++) {
       const run = execution.run;
-      const implemented = run.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
-      this.update(execution, { status: 'reviewing', currentPhase: 'reviewing', round, loopTriggered: false,
-        activeEdgeIds: implemented ? edgeIds(run, 'normal', [controlNodeId(run, 'merge')], [roleNodeId(run, 'reviewer')]) : [] });
-      const task = await this.runReadOnlyStageWithRetry(execution, 'reviewing', 'reviewer',
-        '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
-        '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。' +
-        '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、' +
-        'severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。\n\n' +
-        this.planContext(execution.run),
-        '审测代理未输出审测结果',
-        invalidReviewHint);
       const previous = execution.run.reviews.at(-1);
-      const review = parseReview(task.summary!, execution.run);
-      this.update(execution, { reviews: [...execution.run.reviews, review] });
+      const review = await this.reviewRound(execution, round);
       const decision = reviewDecision(execution.run, review, previous);
       if (decision.end) return decision.end;
       const roles = decision.roles;
@@ -1101,10 +1139,15 @@ export class WorkflowPipelineEngine {
 
   exportMarkdown(id: string) {
     const run = this.store.workflowRun(id);
+    const triggers = run.stages.filter(stage => stage.trigger).map(stage => {
+      const title = run.graphSnapshot?.nodes.find(node => node.id === stage.nodeId)?.title ?? orchestrationRoleNames[stage.role];
+      return '- ' + title + ' · ' + stage.trigger;
+    });
     const markdown = [
       '# 多 Agent 编排流水线', '## 用户需求\n\n' + run.prompt,
       '## 规格书\n\n' + (run.specMd || '暂无规格书'),
       '## 任务拆解\n\n' + (run.tasksMd || '暂无任务拆解'),
+      ...(triggers.length ? ['## 执行依据\n\n' + triggers.join('\n')] : []),
       '## 审测记录\n\n' + (run.reviews.map(reviewMarkdown).join('\n\n') || '暂无审测记录'),
       run.finalReportMd || '## 终审报告\n\n暂无终审报告',
     ].join('\n\n') + '\n';

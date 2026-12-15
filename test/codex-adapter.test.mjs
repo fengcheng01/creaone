@@ -60,6 +60,11 @@ rl.on('line', line => {
   if (method === 'turn/start') {
     reply({ turn: { id: 'turn-2' } });
     const context = { threadId: 'saved', turnId: 'turn-2' };
+    const report = (totalTokens, inputTokens, outputTokens) => send({ method: 'thread/tokenUsage/updated',
+      params: { ...context, tokenUsage: { total: { totalTokens }, last: { inputTokens, outputTokens, cachedInputTokens: 10 }, modelContextWindow: 250000 } } });
+    report(70000, 600, 20);
+    report(70000, 600, 20);
+    report(71000, 900, 100);
     send({ method: 'item/agentMessage/delta', params: { ...context, itemId: 'item-1', delta: '答复' } });
     send({ id: 'approval', method: 'item/commandExecution/requestApproval', params: { ...context, itemId: 'command-1', command: 'echo ok' } });
   }
@@ -75,15 +80,19 @@ test('Codex 通过本地 JSONL 续接线程、流式输出并回复审批', { ti
     detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
   }));
   const events = [];
+  const usage = [];
   try {
     await adapter.run({
       executablePath: process.execPath, signal: new AbortController().signal, externalSessionId: 'saved',
       input: { content: '测试' }, cwd: process.cwd(),
     }, {
+      usage: value => usage.push(value),
       bind: id => assert.equal(id, 'saved'),
       emit: (type, data) => events.push([type, data]),
       approve: input => { assert.equal(input.callId, 'command-1'); return true; },
     });
+    assert.equal(usage.length, 2);
+    assert.deepEqual(usage.at(-1), { inputTokens: 1500, outputTokens: 120, cachedInputTokens: 20, contextTokens: 1000, contextWindow: 250000 });
     assert.deepEqual(events, [['text_delta', { delta: '答复' }]]);
   } finally {
     await adapter.close();

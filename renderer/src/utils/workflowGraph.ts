@@ -24,7 +24,7 @@ import type {
   WorkflowTraceLane
 } from "../types/contract.ts";
 import { DEFAULT_HARNESS_LIST, resolveHarnessDisplayMeta } from "./harness.ts";
-import { DEFAULT_ORCHESTRATION_PRESETS, DEFAULT_ORCHESTRATION_PROFILE } from "./orchestration.ts";
+import { resolveWorkflowHaltReasonLabel, DEFAULT_ORCHESTRATION_PRESETS, DEFAULT_ORCHESTRATION_PROFILE } from "./orchestration.ts";
 
 /** 画布节点标准尺寸（与 CSS .studio-node-card 严格对齐） */
 export const GRAPH_NODE_WIDTH = 242;
@@ -398,6 +398,7 @@ export interface NodeRuntimeVisual {
   status: NodeRuntimeStatus;
   subtitle: string;
   durationText: string;
+  reason?: string;
   stage: WorkflowStageRecord | null;
   traces: WorkflowTraceEntry[];
   output: string;
@@ -794,7 +795,7 @@ const MONITOR_PRIORITY: Record<NodeRuntimeStatus, number> = {
 /** 将 WorkflowRun 运行态精准投影至图节点、连线、Worktree 隔离舱与底部监控排序列表 */
 export function projectWorkflowRunVisuals(
   run: WorkflowRun | null | undefined,
-  graph: Pick<WorkflowGraphRecord, "nodes" | "edges">,
+  graph: Pick<WorkflowGraphRecord, "nodes" | "edges" | "execution">,
   options?: ProjectWorkflowVisualsOptions
 ): WorkflowRunVisualProjection {
   const nodeVisuals: Record<string, NodeRuntimeVisual> = {};
@@ -831,6 +832,8 @@ export function projectWorkflowRunVisuals(
   }
 
   // 按节点归集关联的全部阶段记录
+  const reviewing = run.status === "reviewing" && (!graph.execution || !graph.nodes.some(node => node.role === "custom")
+    || run.stages.at(-1)?.nodeId === graph.nodes.find(node => node.role === "reviewer")?.id);
   const stagesByNode = new Map<string, WorkflowStageRecord[]>();
   const nodeIdSet = new Set(graph.nodes.map((n) => n.id));
   for (const stage of run.stages) {
@@ -881,7 +884,7 @@ export function projectWorkflowRunVisuals(
     const latestStage = activeStage ?? (nodeStages.length > 0 ? nodeStages[nodeStages.length - 1] : null);
     let isNodeRunning = false;
     if (node.role === "reviewer") {
-      isNodeRunning = latestStage?.status === "running" || run.status === "reviewing";
+      isNodeRunning = latestStage?.status === "running" || reviewing;
     } else if (node.role === "planner") {
       isNodeRunning =
         run.mode !== "review_only" &&
@@ -890,7 +893,7 @@ export function projectWorkflowRunVisuals(
       isNodeRunning =
         latestStage?.status === "running" ||
         (!latestStage &&
-          run.status === "implementing" &&
+          !graph.execution && run.status === "implementing" &&
           (node.role === "frontend" || node.role === "backend"));
     }
     if (isNodeRunning) {
@@ -960,7 +963,9 @@ export function projectWorkflowRunVisuals(
         run.stages.filter((s) => s.phase === "implementing" || s.phase === "fixing")
       );
       if (nodeFiles.length === 0) nodeFiles = allImplFiles;
-      if (run.haltReason === "merge_conflict") {
+      if (run.mode === "review_only" && !run.stages.some(stage => stage.phase === "fixing")) {
+        subtitle = "仅审测，跳过合并";
+      } else if (run.haltReason === "merge_conflict") {
         status = "failed";
         subtitle = "合并发生文件冲突";
       } else if (run.checkpointIds.length > 0 || hasEnteredReview) {
@@ -968,7 +973,7 @@ export function projectWorkflowRunVisuals(
         subtitle =
           run.checkpointIds.length > 0
             ? `已留存 ${run.checkpointIds.length} 个 Checkpoint`
-            : "Worktree 已合并";
+            : "已汇总工作区改动";
         durationText = run.checkpointIds[run.checkpointIds.length - 1]?.slice(0, 8) ?? "";
       } else if (
         run.status === "implementing" &&
@@ -985,7 +990,7 @@ export function projectWorkflowRunVisuals(
       }
     } else if (node.role === "reviewer") {
       // 只读审测节点
-      if (latestStage?.status === "running" || run.status === "reviewing") {
+      if (latestStage?.status === "running" || reviewing) {
         status = "running";
         const activity = extractLiveNodeActivity({
           traces: activeStage?.traces ?? [],
@@ -1088,10 +1093,10 @@ export function projectWorkflowRunVisuals(
         status = "failed";
         subtitle = sanitizeNodeSubtitle(latestStage.summary) || "执行异常";
       } else if (latestStage?.status === "completed") {
-        status = "done";
+        status = latestStage.reviewPassed === false ? "failed" : "done";
         subtitle = sanitizeNodeSubtitle(latestStage.summary) || "阶段已完成";
       } else if (
-        run.status === "implementing" &&
+        !graph.execution && run.status === "implementing" &&
         (node.role === "frontend" || node.role === "backend")
       ) {
         status = "running";
@@ -1107,7 +1112,29 @@ export function projectWorkflowRunVisuals(
       }
     }
 
+    const stopped = ["failed", "halted", "cancelled"].includes(run.status);
+    const stopReason = run.errorMessage || resolveWorkflowHaltReasonLabel(run.haltReason) || (run.status === "cancelled" ? "运行已取消" : "运行提前停止");
+    let reason = latestStage?.trigger || subtitle;
+    if (!latestStage && node.type === "role" && !subtitle) {
+      reason = stopped ? "未执行 · " + stopReason : run.mode === "review_only" && ["frontend", "backend"].includes(node.role)
+        ? "仅审测模式跳过初次实现，出现对应问题时才会返工" : "等待前置步骤完成";
+    }
+    if (node.role === "delivery") reason = stopped ? "未交付 · " + stopReason :
+      run.status === "completed" ? "审测已通过，没有未解决的阻塞或严重问题" : "等待审测通过";
+    if (node.role === "reviewer" && stopped && run.haltReason) reason = stopReason;
+    if (node.role === "reviewer" && run.status === "fixing" && latestReview) {
+      reason = "触发返工 · " + latestReview.issues.filter(issue => issue.severity !== "minor")
+        .map(issue => (issue.sourceTitle ? issue.sourceTitle + " · " : "") + issue.summary).join("、").slice(0, 300);
+    }
+    if (node.role === "merge" && !reason) reason = stopped ? "未合并 · " + stopReason : "等待实现完成";
+    if (node.role === "gate" && !reason) reason = stopped ? "未放行 · " + stopReason : "等待规划完成";
+    if (node.role === "custom" && latestStage?.reviewPassed !== undefined) reason += latestStage.reviewPassed ? " · 专项通过" : " · 专项未通过";
+    if (run.status === "fixing" && (node.role === "frontend" || node.role === "backend") &&
+      !latestReview?.issues.some(issue => issue.severity !== "minor" && (issue.owner === node.role || issue.owner === "contract"))) {
+      reason = "本轮没有分配给该端的阻塞或严重问题，跳过返工";
+    }
     nodeVisuals[node.id] = {
+      reason,
       nodeId: node.id,
       status,
       subtitle,
@@ -1340,12 +1367,14 @@ export function validateWorkflowGraphDraft(
 }
 
 /** 恢复标准工程级自动排布（标准节点归位，自定义扩展节点排在下方安全区） */
-export function autoLayoutStandardGraph(nodes: readonly WorkflowGraphNode[]): WorkflowGraphNode[] {
+export function autoLayoutStandardGraph(nodes: readonly WorkflowGraphNode[], routed = false): WorkflowGraphNode[] {
+  const count = routed ? nodes.filter(node => node.role === "custom").length : 0;
   let customIdx = 0;
   return nodes.map((node) => {
+    if (count && node.role === "custom") return { ...node, x: 1292 + customIdx++ * 300, y: 184 };
     const stdPos = STANDARD_NODE_POSITIONS[node.id];
     if (stdPos) {
-      return { ...node, x: stdPos.x, y: stdPos.y };
+      return { ...node, x: stdPos.x + (["reviewer", "delivery"].includes(node.role) ? 300 * count : 0), y: stdPos.y };
     }
     const col = customIdx % 4;
     const row = Math.floor(customIdx / 4);

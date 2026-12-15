@@ -288,6 +288,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
                 {run.stages.map((stage) => {
                   const harnessMeta = resolveHarnessDisplayMeta(stage.harnessId, harnesses);
                   const roleMeta = ORCHESTRATION_ROLE_META[stage.role];
+                  const node = run.graphSnapshot?.nodes.find(n => n.id === stage.nodeId);
                   const stageStatus = resolveStageStatusMeta(stage.status);
                   return (
                     <div key={stage.id} className={`workflow-stage-row tone-${stageStatus.tone}`}>
@@ -297,7 +298,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
                           {stage.round > 0 ? ` · R${stage.round}` : ""}
                         </span>
                         <span className="workflow-stage-role">
-                          {roleMeta.icon} {roleMeta.shortLabel}
+                          {node?.icon ?? roleMeta.icon} {node?.role === "custom" ? node.title : roleMeta.shortLabel}
                         </span>
                         <span className={`harness-badge tone-${harnessMeta.badgeTone}`}>
                           {harnessMeta.shortLabel}
@@ -308,7 +309,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
                       </div>
                       <div className="workflow-stage-right">
                         {stage.summary && (
-                          <span className="workflow-stage-summary" title={stage.summary}>
+                          <span className="workflow-stage-summary" title={[stage.trigger, stage.summary].filter(Boolean).join("\n")}>
                             {stage.summary}
                           </span>
                         )}
@@ -420,7 +421,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
                                   <code className="workflow-issue-file">{issue.file}</code>
                                 )}
                               </div>
-                              <div className="workflow-issue-summary">{issue.summary}</div>
+                              <div className="workflow-issue-summary">{issue.sourceTitle && <strong>{issue.sourceTitle} · </strong>}{issue.summary}</div>
                               {issue.suggestion && (
                                 <div className="workflow-issue-suggestion">
                                   建议：{issue.suggestion}

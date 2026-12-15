@@ -1,9 +1,10 @@
+import { estimateTokens } from "../../../common/token-estimate.ts";
 /**
  * 会话遥测统计格式化、模型上下文窗口推断与 Magpie 模型展示名称工具函数
  */
 
 import type {
-  ContextWindowResolution,
+  ChatEntry, SessionStats, ContextWindowResolution,
   MagpieModelItem,
   ModelContextWindowItem,
   ModelProvider
@@ -153,4 +154,23 @@ export function resolveModelOptionMeta(
     contextResolution,
     offlineEstimated: !serverItem && offlineEstimated
   };
+}
+
+export function contextPercentLabel(used: number, limit: number) {
+  if (!limit || !used) return "—";
+  const percent = used * 100 / limit;
+  return percent < 1 ? "<1%" : Math.min(100, Math.round(percent)) + "%";
+}
+
+// 老版本仅写入轮次。对已加载历史使用文本估算，不改写数据库和预算。
+export function recoverLegacyStats(raw: SessionStats, entries: ChatEntry[], harness: string): SessionStats {
+  if (harness === "creaone-native" || raw.totalTokens || raw.lastContextTokens || raw.usageEstimated !== undefined) return raw;
+  const replies = entries.filter(e => e.role === "assistant" && e.harnessId === harness && e.finishReason === "stop");
+  if (!replies.length) return raw;
+  const turns = new Set(replies.map(e => e.turnId));
+  const inputTokens = entries.reduce((sum, e) => sum + (e.role === "user" && turns.has(e.turnId) ? estimateTokens(e.content) : 0), 0);
+  const outputTokens = replies.reduce((sum, e) => sum + estimateTokens(e.content) + estimateTokens(e.reasoning ?? ""), 0);
+  const steps = replies.reduce((sum, e) => sum + e.toolCalls.length, 0);
+  return { ...raw, steps: Math.max(raw.steps, steps), inputTokens, outputTokens, totalTokens: inputTokens + outputTokens,
+    usageEstimated: true, contextEstimated: true, lastContextTokens: inputTokens + outputTokens };
 }

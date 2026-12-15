@@ -6,7 +6,7 @@ import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
-import type { HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
+import type { HarnessUsage, HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
 
 type CodexProcessFactory = (executable: string) => ChildProcessWithoutNullStreams;
 const turnTimeoutMs = 25 * 60_000;
@@ -19,6 +19,8 @@ type ActiveTurn = {
   orchestratorMcp?: boolean;
   items: Map<string, Item>;
   textItems: Set<string>;
+  usage?: HarnessUsage;
+  lastTotal?: number;
   notify: (params: Item) => void;
   fail: (error: Error) => void;
 };
@@ -208,6 +210,27 @@ class CodexConnection {
     const { callbacks } = turn;
     try {
       if (method === 'turn/completed') turn.notify(remote);
+      if (method === 'thread/tokenUsage/updated') {
+        const usage = object(params.tokenUsage);
+        const last = object(usage.last);
+        const total = object(usage.total).totalTokens;
+        // total 跨轮累计，恢复线程后仍含历史用量。只将新快照的 last 计入本轮。
+        if (typeof total === 'number' && total > (turn.lastTotal ?? 0) &&
+          typeof last.inputTokens === 'number' && last.inputTokens >= 0 &&
+          typeof last.outputTokens === 'number' && last.outputTokens >= 0 &&
+          last.inputTokens + last.outputTokens > 0) {
+          turn.lastTotal = total;
+          turn.usage = {
+            inputTokens: (turn.usage?.inputTokens ?? 0) + last.inputTokens,
+            outputTokens: (turn.usage?.outputTokens ?? 0) + last.outputTokens,
+            cachedInputTokens: typeof last.cachedInputTokens === 'number'
+              ? (turn.usage?.cachedInputTokens ?? 0) + last.cachedInputTokens : undefined,
+            contextTokens: typeof last.totalTokens === 'number' && last.totalTokens > 0 ? last.totalTokens : last.inputTokens + last.outputTokens,
+            contextWindow: typeof usage.modelContextWindow === 'number' ? usage.modelContextWindow : undefined,
+          };
+          callbacks.usage?.(turn.usage);
+        }
+      }
       const delta = string(params.delta);
       if (method === 'item/agentMessage/delta' && delta) {
         turn.textItems.add(string(params.itemId));
@@ -220,6 +243,7 @@ class CodexConnection {
         const item = object(params.item);
         const callId = string(item.id);
         const kind = string(item.type);
+        if (method === 'item/started' && kind === 'agentMessage' && item.phase === 'final_answer') callbacks.startAnswer?.();
         if (method === 'item/completed' && kind === 'agentMessage' && !turn.textItems.has(callId) && string(item.text)) {
           callbacks.emit('text_delta', { delta: string(item.text) });
         }

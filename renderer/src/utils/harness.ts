@@ -871,6 +871,7 @@ export function projectEventsToChatEntries(
 
     if (ev.type === "turn_completed") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt);
+      if (typeof p.answerStart === "number") entry.answerStart = p.answerStart;
       entry.finishReason = p.finishReason === "aborted" ? "aborted" : "stop";
       if (p.stepLimitReached === true) entry.stepLimitReached = true;
       entry.isStreaming = false;

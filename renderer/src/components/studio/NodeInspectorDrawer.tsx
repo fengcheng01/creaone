@@ -194,7 +194,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     let max = 0;
     const bump = (value?: string) => { const ms = value ? Date.parse(value) : NaN; if (Number.isFinite(ms)) max = Math.max(max, ms); };
     for (const stage of run.stages) {
-      if (roleFilter && stage.role !== roleFilter && stage.nodeId !== nodeId) continue;
+      if (roleFilter && (stage.nodeId ? stage.nodeId !== nodeId : stage.role !== roleFilter)) continue;
       bump(stage.startedAt); bump(stage.finishedAt);
       for (const tr of stage.traces ?? []) { bump(tr.startedAt); bump(tr.finishedAt); }
     }
@@ -265,6 +265,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   }, [mode, nodes, selectedNode]);
 
   const runtimeVisual = runtimeNode ? runtimeProjection?.nodeVisuals[runtimeNode.id] ?? null : null;
+  const triggerHistory = activeRun?.stages.filter(stage => stage.nodeId === runtimeNode?.id && stage.trigger) ?? [];
   const traceMetrics = useMemo(
     () => computeTraceTimelineMetrics(runtimeVisual?.traces ?? []),
     [runtimeVisual?.traces]
@@ -365,6 +366,13 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
         {/* ===================== 运行态内容 ===================== */}
         {mode === "runtime" && runtimeNode && (
           <>
+            {runtimeVisual?.reason && <div className="node-reason">
+              <strong>执行依据</strong>{runtimeVisual.reason}
+              {triggerHistory.length > 1 && <details>
+                <summary>历次执行（{triggerHistory.length}）</summary>
+                {triggerHistory.map((stage, index) => <div key={stage.id}>{index + 1}. {stage.trigger}</div>)}
+              </details>}
+            </div>}
             {/* 门禁节点处于等待确认时，提供完整审批操作与重规划意见输入 */}
             {runtimeVisual?.status === "waiting" &&
               activeRun?.status === "awaiting_approval" &&
@@ -810,7 +818,8 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                     )
                   }
                 >
-                  {retryingStage ? "重跑中…" : "↻ 重跑本阶段"}
+                  {retryingStage ? "重跑中…" : selectedNode.role === "reviewer" && routed && nodes.some(n => n.role === "custom")
+                    ? "↻ 重跑全部审测" : "↻ 重跑本阶段"}
                 </button>
               </div>
               <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
@@ -967,6 +976,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               />
             </div>
 
+            {routed && selectedNode.role === "custom" ? (
+              <ReadonlyNote>每轮在综合审测前只读执行，使用审测角色的引擎和模型。可在执行规则中管理专项。</ReadonlyNote>
+            ) : <>
             <div className="studio-form-group">
               <label className="studio-form-label" htmlFor="studio-node-engine">
                 绑定执行引擎（支持跨厂商混搭）
@@ -1141,9 +1153,10 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               </>
             )}
 
+            </>}
             <div className="studio-form-group">
               <label className="studio-form-label" htmlFor="studio-node-prompt">
-                节点专属系统提示词 / 约束规范
+                {routed && selectedNode.role === "custom" ? "检查要求" : "节点专属系统提示词 / 约束规范"}
               </label>
               <textarea
                 id="studio-node-prompt"
@@ -1153,9 +1166,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               />
             </div>
 
-            <div className="studio-sync-notice">
+            {selectedNode.role !== "custom" && <div className="studio-sync-notice">
               ✓ 已开启双轨同步：保存后全局 4 角色配置与日常 Master 提示词同步更新
-            </div>
+            </div>}
 
             {isExecutionNode(nodes, selectedNode) ? (
               !DISPLAY_ONLY_GRAPH_EDITABLE && (
