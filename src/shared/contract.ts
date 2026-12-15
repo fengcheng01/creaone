@@ -613,6 +613,8 @@ export const setModelContextWindowSchema = z.strictObject({
   providerId: id, modelId: label, tokens: z.number().int().min(0).max(MAX_CONTEXT_WINDOW_TOKENS),
 });
 
+const movePath = z.string().min(1).max(4096);
+const moveDigest = z.string().regex(/^[a-f0-9]{64}$/u);
 export const schemas = {
   versionStorage: z.strictObject({
     keep: z.number().int().min(0).max(1000).optional(),
@@ -675,12 +677,17 @@ export const schemas = {
     plan: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
     trigger: z.enum(['manual', 'schedule', 'retry']).optional(),
   }),
-  versionMove: z.strictObject({
-    path: z.string().min(1).max(4096),
-    destination: z.string().min(1).max(4096).optional(),
-    action: z.enum(['search', 'check', 'link', 'unlink']),
-    digest: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
-  }),
+  versionMove: z.union([
+    z.strictObject({
+      path: movePath, destination: movePath.optional(),
+      action: z.enum(['search', 'check', 'link', 'unlink']),
+      digest: moveDigest.optional(),
+    }),
+    z.strictObject({ action: z.literal('scan'), paths: z.array(movePath).min(1).max(20) }),
+    z.strictObject({ action: z.literal('linkBatch'), links: z.array(z.strictObject({
+      path: movePath, destination: movePath, plan: moveDigest,
+    })).min(1).max(20) }),
+  ]),
   versionFile: z.strictObject({
     path: z.string().min(1).max(4096), version: id, base: id.optional(),
     sheet: z.string().min(1).max(128).optional(),
@@ -1581,7 +1588,15 @@ export interface VersionCleanupRecord {
   trigger: 'manual' | 'system';
 }
 
+export interface MovePreview {
+  path: string;
+  issue?: string;
+  choices: { destination: string; plan?: string; conflict?: string }[];
+}
+
 export interface MoveResult {
+  preview?: MovePreview[];
+  linked?: number;
   candidates: string[];
   limited?: boolean;
   digest?: string;
@@ -1618,6 +1633,7 @@ export interface FileVersion {
 
 export interface FileVersions {
   origins?: string[];
+  moves?: { origin: string; linkedTo?: string; createdAt: string }[];
   movedTo?: string;
   path: string;
   missing: boolean;

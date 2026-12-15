@@ -379,6 +379,7 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'workflow_runs', { graph_snapshot_json: 'TEXT', runtime_visual_json: 'TEXT' });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });
+    addMissingColumns(db, 'file_moves', { linked_to: 'TEXT' });
     addMissingColumns(db, 'version_cleanup', { trigger: "TEXT NOT NULL DEFAULT 'manual'" });
     addMissingColumns(db, 'version_schedule', {
       mode: "TEXT NOT NULL DEFAULT 'interval'", daily_time: "TEXT NOT NULL DEFAULT '03:00'",

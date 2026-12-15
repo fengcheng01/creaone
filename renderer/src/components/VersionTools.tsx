@@ -26,6 +26,7 @@ const message = (error: unknown) => error instanceof Error ? error.message : "�
 const mib = 1024 * 1024;
 const quotaValue = (bytes: number) => bytes ? String(Math.round(bytes / mib * 10000) / 10000) : "";
 const storageKey = (file: Pick<VersionStorageFile, "sessionId" | "path">) => file.sessionId + "\u0000" + file.path;
+const moveDate = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "medium" });
 const cleanupDate = new Intl.DateTimeFormat("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
 const localTimeZone = (() => {
   try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; }
@@ -560,8 +561,19 @@ export function MovePanel({ sessionId, path, list, refresh }: {
   const canLink = list.missing && list.items.some(item => item.version);
   if (!canLink && !list.origins?.length) return null;
   return <div className="version-tools">
-    {list.origins?.map(origin => <div className="linked-file" key={origin}><span>原路径 · {origin}</span>
-      <button type="button" disabled={busy || isStreaming} onClick={() => void request("unlink", origin)}>解除关联</button></div>)}
+    {!!list.moves?.length && <details className="move-timeline" open={list.moves.length <= 3}>
+      <summary>路径时间线 · {list.moves.length} 次关联</summary>
+      <ol>{list.moves.map(move => <li key={move.origin}>
+        <div className="linked-file">
+          <time dateTime={move.createdAt}>{moveDate.format(new Date(move.createdAt))}</time>
+          <button type="button" disabled={busy || isStreaming} aria-label={"解除关联 " + move.origin}
+            onClick={() => void request("unlink", move.origin)}>解除关联</button>
+        </div>
+        <span>{move.origin}</span>
+        {move.linkedTo ? <strong> → {move.linkedTo}</strong> : <small> · 旧记录未保存当时的目标</small>}
+      </li>)}</ol>
+      <p>解除后仅拆分对应原路径的历史，磁盘文件保持不变。</p>
+    </details>}
     {canLink && <button type="button" aria-expanded={show} onClick={() => setShow(!show)}><Link2 size={14} />已移动或重命名？关联新位置</button>}
     {canLink && show && <fieldset disabled={busy}>
       <button type="button" onClick={() => void request("search")}><Search size={13} />查找相同内容</button>

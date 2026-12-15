@@ -15,7 +15,7 @@ export type {
   StorageBatchDeletion, StorageRetentionRule, StorageRetentionPolicyInput, StorageRetentionPolicy,
   StorageRetentionTrigger, StorageRetentionStatus, StorageRetentionRun, StorageRetentionArea,
   StorageRetentionReason, StorageRetentionFile, StorageRetentionAreaState, StorageRetentionState,
-  StorageRetentionRunResult, MoveResult, SheetChanges,
+  StorageRetentionRunResult, MovePreview, MoveResult, SheetChanges,
   WorkbookFilterField, WorkbookFilterPortable, WorkbookFilterRange,
   WorkbookDiffPage, DeliverableAction, DeliverableInfo, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
   ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,

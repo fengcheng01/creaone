@@ -44,6 +44,10 @@ export function fileVersions(store: Store, home: string, sid: string, path: stri
   const aliases = movesTo(store, sid, name);
   if (!aliases.length) return history;
   history.origins = aliases.map(alias => label(alias.origin));
+  // destination 随后续改名更新，linked_to 保留确认时的目标。旧数据没有记录中间路径。
+  history.moves = aliases.map(alias => ({
+    origin: label(alias.origin), linkedTo: alias.linkedTo ? label(alias.linkedTo) : undefined, createdAt: alias.created,
+  })).reverse();
   for (const alias of aliases) {
     check?.();
     let previous: FileVersions;

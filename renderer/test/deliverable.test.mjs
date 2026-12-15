@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { fileCategory } from '../src/utils/fileCatalog.ts';
+import { fileCategory, uniqueMoves } from '../src/utils/fileCatalog.ts';
 import { deliverablePath } from '../../common/deliverable.ts';
 
 test('将完整的文件名、路径和编码后的 Markdown 目标识别为产物', () => {
@@ -21,4 +21,14 @@ test('会话文件分类兼容中文、混合大小写和多重扩展名', () =>
   assert.equal(fileCategory('报告.xlsx'), '表格');
   assert.equal(fileCategory('icon.PNG'), '图片');
   assert.equal(fileCategory('LICENSE'), '其他');
+});
+
+test('批量选择跳过多候选、共享目标、已有历史和未匹配的文件', () => {
+  const row = (path, ...names) => ({ path, choices: names.map(destination => ({ destination, plan: 'ok' })) });
+  const choices = uniqueMoves([
+    row('a', 'one'), row('b', 'two', 'three'), row('c', 'two'), row('d'),
+    { path: 'e', choices: [{ destination: 'four', conflict: '已关联' }] },
+    row('f', 'shared'), row('g', 'shared'),
+  ]);
+  assert.deepEqual([...choices], [['a', 'one']]);
 });

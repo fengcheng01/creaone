@@ -103,6 +103,36 @@ test('个人导出改名后关联版本，清理需要有效的预览计划，�
   assert.equal(existsSync(filePath), false);
 });
 
+test('个人导出批量关联仅扫描本会话，校验数量与计划并返回相对路径时间线', async t => {
+  const { start, home } = sandbox(t);
+  const { api, request } = await start();
+  const session = await api('/sessions', 'POST', { workspaceId: 'personal', scene: 'office' });
+  const other = await api('/sessions', 'POST', { workspaceId: 'personal', scene: 'office' });
+  const route = '/sessions/' + session.id;
+  const versions = route + '/versions';
+  const { filePath } = await api(route + '/export/excel', 'POST', { title: '原表', columns: ['数量'], rows: [{ 数量: 1 }] });
+  const path = '原表.xlsx', destination = '移交表.xlsx';
+  const target = join(home, 'exports', session.id, destination);
+  renameSync(filePath, target);
+  mkdirSync(join(home, 'exports', other.id), { recursive: true });
+  writeFileSync(join(home, 'exports', other.id, '其他会话.xlsx'), readFileSync(target));
+  const move = versions + '/move';
+  for (const paths of [[], Array(21).fill(path)]) {
+    assert.equal((await request(move, 'POST', { action: 'scan', paths })).code, 40001);
+  }
+  const { preview: [row] } = await api(move, 'POST', { action: 'scan', paths: [path] });
+  assert.deepEqual(row.choices.map(choice => choice.destination), [destination]);
+  const link = { path, ...row.choices[0] };
+  const batch = { action: 'linkBatch', links: [link] };
+  assert.equal((await request(move, 'POST', { ...batch, links: [{ ...link, plan: 'invalid' }] })).code, 40001);
+  assert.equal((await api(move, 'POST', batch)).linked, 1);
+  const { moves: [record] } = await api(versions + '?path=' + encodeURIComponent(destination));
+  assert.equal(record.origin, path);
+  assert.equal(record.linkedTo, destination);
+  assert.ok(Date.parse(record.createdAt));
+  assert.equal((await api(route + '/files')).deleted.length, 0);
+});
+
 test('项目导出接口保存二进制快照并可还原覆盖前的字节', async t => {
   const { start, project } = sandbox(t);
   const { api } = await start();

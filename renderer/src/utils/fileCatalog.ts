@@ -1,3 +1,5 @@
+import type { MovePreview } from "../types/contract";
+
 export const categories = ["文档", "表格", "代码", "图片", "安装包与压缩包", "其他"] as const;
 export function fileCategory(path: string): typeof categories[number] {
   if (/\.(pdf|docx?|pptx?|rtf|md|txt|log)$/iu.test(path)) return "文档";
@@ -11,4 +13,18 @@ export function fileCategory(path: string): typeof categories[number] {
 export function fileSize(bytes: number) {
   const unit = Math.min(3, Math.floor(Math.log2(Math.max(1, bytes)) / 10));
   return `${(bytes / 1024 ** unit).toFixed(unit ? 1 : 0)} ${["B", "KiB", "MiB", "GiB"][unit]}`;
+}
+
+// 同一新位置可能匹配多个旧文件。仅一对一且没有冲突的候选可一次选中。
+export function uniqueMoves(rows: MovePreview[]) {
+  const counts = new Map<string, number>();
+  for (const row of rows) for (const { destination } of row.choices) {
+    counts.set(destination, (counts.get(destination) ?? 0) + 1);
+  }
+  const selected = new Map<string, string>();
+  for (const { path, choices } of rows) {
+    const target = choices[0];
+    if (choices.length === 1 && target.plan && counts.get(target.destination) === 1) selected.set(path, target.destination);
+  }
+  return selected;
 }

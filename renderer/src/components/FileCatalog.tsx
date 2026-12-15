@@ -4,6 +4,7 @@ import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import type { FileCatalog } from "../types/contract";
 import { categories, fileCategory, fileSize } from "../utils/fileCatalog";
+import { BatchMoves } from "./BatchMoves";
 import { VersionStoragePanel } from "./VersionTools";
 import { FileLink, useExternalAction } from "./Deliverable";
 
@@ -92,7 +93,9 @@ export function FileCatalogPanel({ sessionId }: { sessionId: string }) {
         <option value="">全部类型</option>{categories.map(name => <option key={name}>{name}</option>)}
       </select>
     </div>
-    {deleted && <p>原路径下已找不到这些文件。点开查看可找回的版本。</p>}
+    {deleted && <p>打开文件可找回历史版本，移动或改名后可查找新位置。</p>}
+    {deleted && !!matches.length && !busy && !error && <BatchMoves key={JSON.stringify([query, category])}
+      sessionId={sessionId} files={matches} />}
     {error && <p role="alert">{error}</p>}
     {busy && <p role="status">正在整理会话文件…</p>}
     {catalog?.limited && <p>文件或历史内容较多，当前仅展示部分产物。</p>}

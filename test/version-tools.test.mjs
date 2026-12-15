@@ -147,6 +147,110 @@ test('关联拒绝跨目录、错误扩展名、未删除原件和跨会话的�
   assert.equal(store.get('SELECT count(*) AS n FROM file_moves').n, 0);
 });
 
+test('批量关联只匹配相同内容和扩展名，拒绝重复目标，文件变化时整批回滚', async t => {
+  const { root, store, move, write, history } = fixture(t);
+  for (const path of ['a.md', 'b.md']) {
+    write(path, '相同');
+    renameSync(join(root, path), join(root, 'new-' + path));
+  }
+  writeFileSync(join(root, 'other.txt'), '相同');
+  const scan = { action: 'scan', paths: ['a.md', 'b.md', '无历史.md', '../越界.md'] };
+  const { preview, limited } = await move(scan);
+  assert.equal(limited, false);
+  for (const row of preview.slice(0, 2)) {
+    assert.deepEqual(row.choices.map(item => item.destination).sort(), ['new-a.md', 'new-b.md']);
+  }
+  assert.match(preview[2].issue, /历史版本/u);
+  assert.match(preview[3].issue, /只能访问/u);
+  assert.equal(history('new-a.md').items.length, 0);
+  const link = (index, target) => ({ path: preview[index].path,
+    ...preview[index].choices.find(item => item.destination === target) });
+  const links = [link(0, 'new-a.md'), link(1, 'new-b.md')];
+  const batch = { action: 'linkBatch', links };
+  await assert.rejects(move({ ...batch, links: [links[0], link(1, 'new-a.md')] }), /只能关联一次/u);
+  await assert.rejects(move({ ...batch, links: [{ ...links[0], destination: '../outside.md' }] }), { code: 40301 });
+  await assert.rejects(move({ ...batch, links: [{ ...links[0], destination: 'new-b.md' }] }), { code: 40901 });
+  writeFileSync(join(root, 'new-b.md'), '改变');
+  await assert.rejects(move(batch), { code: 40901 });
+  assert.equal(store.get('SELECT count(*) AS n FROM file_moves').n, 0);
+  assert.equal(history('new-a.md').items.length, 0);
+  writeFileSync(join(root, 'new-b.md'), '相同');
+  assert.equal((await move(batch)).linked, 2);
+  assert.equal(history('new-b.md').items[0].origin, 'b.md');
+  await assert.rejects(move(batch), { code: 40901 });
+  assert.equal(readFileSync(join(root, 'new-a.md'), 'utf8'), '相同');
+  assert.equal(existsSync(join(root, 'a.md')), false);
+});
+
+test('批量预览标明独立历史和已有关联，旧路径复现、历史改变或跨会话不能沿用预览', async t => {
+  const { root, store, home, id, move, write } = fixture(t);
+  write('独立.md', '正文');
+  const mention = store.db.prepare("INSERT INTO file_sources VALUES(?,?,'mention',?,?,?,'','2099-01-01T00:00:00.000Z')");
+  for (let i = 1; i <= 201; i++) mention.run(id, i, join(root, '独立.md'), 'm' + i, 'r' + i);
+  assert.ok(fileVersions(store, home, id, '独立.md').items.every(item => item.source === 'mention'));
+  write('已关联.md', '正文');
+  renameSync(join(root, '已关联.md'), join(root, '占用.md'));
+  const old = { path: '已关联.md', destination: '占用.md' };
+  const { digest } = await move({ action: 'check', ...old });
+  await move({ action: 'link', ...old, digest });
+  write('旧.md', '正文');
+  renameSync(join(root, '旧.md'), join(root, '新.md'));
+  const { preview: [row] } = await move({ action: 'scan', paths: ['旧.md'] });
+  const choice = destination => row.choices.find(item => item.destination === destination);
+  assert.match(choice('独立.md').conflict, /独立历史/u);
+  assert.match(choice('占用.md').conflict, /已有其他关联/u);
+  assert.equal(choice('占用.md').plan, undefined);
+  const batch = { action: 'linkBatch', links: [{ path: row.path, ...choice('新.md') }] };
+  const other = store.createSession({ workspaceId: store.session(id).workspaceId });
+  await assert.rejects(versionMove(store, home, other.id, batch), { code: 40401 });
+  write('旧.md', '正文');
+  await assert.rejects(move(batch), { code: 40901 });
+  rmSync(join(root, '旧.md'));
+  await assert.rejects(move(batch), { code: 40901 });
+});
+
+test('批量查找跳过隐藏文件和依赖目录，标明截断，确认时拒绝新出现的 Git 历史', async t => {
+  const { root, store, id, move, write } = fixture(t);
+  write('old.md', 'sample');
+  renameSync(join(root, 'old.md'), join(root, 'new.md'));
+  mkdirSync(join(root, 'node_modules'));
+  writeFileSync(join(root, 'node_modules', 'other.md'), 'sample');
+  writeFileSync(join(root, '.other.md'), 'sample');
+  const scan = { action: 'scan', paths: ['old.md'] };
+  const { preview: [row] } = await move(scan);
+  assert.deepEqual(row.choices.map(item => item.destination), ['new.md']);
+  store.run(`INSERT INTO git_checkpoints(id,session_id,turn_id,harness_id,repo_root,before_ref,before_tree,
+    after_tree,files_json,created_at) VALUES('commit',?,'turn-git','native',?,'ref','before','after',?,?)`,
+    id, root, JSON.stringify([{ filePath: 'new.md', isNew: true }]), new Date().toISOString());
+  const batch = { action: 'linkBatch', links: [{ path: row.path, ...row.choices[0] }] };
+  await assert.rejects(move(batch), /独立历史/u);
+  for (let n = 0; n < 12; n++) writeFileSync(join(root, n + '.md'), 'sample');
+  const result = await move(scan);
+  assert.equal(result.limited, true);
+  assert.equal(result.preview[0].choices.length, 12);
+  assert.equal(store.get('SELECT count(*) AS n FROM file_moves').n, 0);
+});
+
+test('连续改名按确认顺序保存当时的目标，解除中间关联不会改写其他记录', async t => {
+  const { root, home, store, move, write, history } = fixture(t);
+  write('甲.md', '内容');
+  for (const [path, destination] of [['甲.md', '乙.md'], ['乙.md', '丙.md'], ['丙.md', '丁.md']]) {
+    renameSync(join(root, path), join(root, destination));
+    const { preview } = await move({ action: 'scan', paths: [path] });
+    assert.equal(preview[0].choices[0].destination, destination);
+    await move({ action: 'linkBatch', links: [{ path, ...preview[0].choices[0] }] });
+  }
+  const timeline = () => history('丁.md').moves.map(item => [item.origin, item.linkedTo]);
+  assert.deepEqual(timeline(), [['甲.md', '乙.md'], ['乙.md', '丙.md'], ['丙.md', '丁.md']]);
+  await move({ action: 'unlink', path: '乙.md', destination: '丁.md' });
+  assert.deepEqual(timeline(), [['甲.md', '乙.md'], ['丙.md', '丁.md']]);
+  store.db.exec('ALTER TABLE file_moves DROP COLUMN linked_to');
+  const migrated = new Store(home);
+  migrated.close();
+  assert.deepEqual(timeline()[0], ['甲.md', undefined]);
+  assert.equal(history('丁.md').items[0].origin, '甲.md');
+});
+
 test('Excel 直接互比识别新增移除表、类型、公式、空值和稀疏坐标，忽略样式', async t => {
   const { root, home, store, id, write, history } = fixture(t);
   const workbook = async changed => {
