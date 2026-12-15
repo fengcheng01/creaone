@@ -8,7 +8,7 @@ import { implementationGroups, trialRoute, type Implementer, type Trial } from '
 
 export type WorkflowPathStatus = 'matched' | 'extra' | 'missing' | 'pending';
 export type WorkflowDiagnosisTone = 'ok' | 'info' | 'warn' | 'error';
-export type WorkflowCheckResult = 'passed' | 'failed' | 'running' | 'pending';
+export type WorkflowCheckResult = 'passed' | 'failed' | 'running' | 'pending' | 'invalidated';
 
 export interface WorkflowPathStep {
   label: string;
@@ -35,6 +35,7 @@ export interface WorkflowTrendEntry {
   id: string;
   prompt: string;
   status: WorkflowRun['status'];
+  haltReason: WorkflowRun['haltReason'];
   createdAt: string;
   durationMs: number | null;
   reworked: boolean;
@@ -48,6 +49,28 @@ export interface WorkflowTrend {
   longestMs: number;
   ruleVersion: string;
   otherRuleRuns: number;
+}
+
+export interface WorkflowRuleVersionGroup {
+  version: string;
+  current: boolean;
+  entries: WorkflowTrendEntry[];
+  delivered: number;
+  reworked: number;
+  medianMs: number | null;
+  longestMs: number;
+}
+
+export interface WorkflowRuleDifference {
+  label: string;
+  current: string;
+  other: string;
+}
+
+export interface WorkflowRuleComparison {
+  current: WorkflowRuleVersionGroup;
+  other: WorkflowRuleVersionGroup;
+  differences: WorkflowRuleDifference[];
 }
 
 export interface WorkflowRunDiagnosis {
@@ -222,7 +245,15 @@ export function recentWorkflowTrend(selected: WorkflowRun, runs: readonly Workfl
     const end = validTimestamp(run.updatedAt);
     const durationMs = end !== undefined && end >= Date.parse(run.createdAt) ? totalRunDuration(run, end) : null;
     const reworked = run.stages.some(stage => stage.phase === 'fixing' && stage.status !== 'queued');
-    return { id: run.id, prompt: run.prompt, status: run.status, createdAt: run.createdAt, durationMs, reworked };
+    return {
+      id: run.id,
+      prompt: run.prompt,
+      status: run.status,
+      haltReason: run.haltReason,
+      createdAt: run.createdAt,
+      durationMs,
+      reworked
+    };
   });
   const delivered = entries.filter(entry => entry.status === 'completed');
   const durations = delivered.flatMap(entry => entry.durationMs === null ? [] : [entry.durationMs])
@@ -239,6 +270,235 @@ export function recentWorkflowTrend(selected: WorkflowRun, runs: readonly Workfl
     ruleVersion: shortFingerprint(selectedSignature),
     otherRuleRuns
   };
+}
+
+function comparableTerminalRuns(selected: WorkflowRun, runs: readonly WorkflowRun[]) {
+  const graphId = selected.graphSnapshot?.id;
+  if (!graphId) return [];
+  return runs
+    .filter(run => run.sessionId === selected.sessionId && run.mode === selected.mode &&
+      run.graphSnapshot?.id === graphId && workflowRunTerminal(run) && validTimestamp(run.createdAt) !== undefined)
+    .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
+}
+
+function trendEntry(run: WorkflowRun): WorkflowTrendEntry {
+  const createdAt = Date.parse(run.createdAt);
+  const end = validTimestamp(run.updatedAt);
+  return {
+    id: run.id,
+    prompt: run.prompt,
+    status: run.status,
+    haltReason: run.haltReason,
+    createdAt: run.createdAt,
+    durationMs: end !== undefined && end >= createdAt ? totalRunDuration(run, end) : null,
+    reworked: run.stages.some(stage => stage.phase === 'fixing' && stage.status !== 'queued')
+  };
+}
+
+function medianDuration(entries: WorkflowTrendEntry[]) {
+  const durations = entries.filter(entry => entry.status === 'completed')
+    .flatMap(entry => entry.durationMs === null ? [] : [entry.durationMs])
+    .sort((left, right) => left - right);
+  const middle = Math.floor(durations.length / 2);
+  return !durations.length ? null : durations.length % 2
+    ? durations[middle] : (durations[middle - 1] + durations[middle]) / 2;
+}
+
+function buildRuleVersionGroup(signature: string, runs: WorkflowRun[], current: boolean): WorkflowRuleVersionGroup {
+  const entries = runs.slice(0, 10).map(trendEntry);
+  const delivered = entries.filter(entry => entry.status === 'completed').length;
+  return {
+    version: shortFingerprint(signature),
+    current,
+    entries,
+    delivered,
+    reworked: entries.filter(entry => entry.reworked).length,
+    medianMs: medianDuration(entries),
+    longestMs: entries.length ? Math.max(...entries.map(entry => entry.durationMs ?? 0)) : 0
+  };
+}
+
+/** 按冻结规则归组同会话、同图、同模式的终态运行，按当前规则优先和最近运行排序。 */
+export function workflowRuleVersionGroups(selected: WorkflowRun, runs: readonly WorkflowRun[]): WorkflowRuleVersionGroup[] {
+  const selectedSignature = workflowRuleSignature(selected);
+  if (!selected.graphSnapshot?.id || !selectedSignature) return [];
+  const grouped = new Map<string, WorkflowRun[]>([[selectedSignature, []]]);
+  for (const run of comparableTerminalRuns(selected, runs)) {
+    const signature = workflowRuleSignature(run);
+    if (!signature) continue;
+    const bucket = grouped.get(signature) ?? [];
+    bucket.push(run);
+    grouped.set(signature, bucket);
+  }
+  return [...grouped.entries()]
+    .map(([signature, groupRuns]) => buildRuleVersionGroup(signature, groupRuns, signature === selectedSignature))
+    .sort((left, right) => {
+      if (left.current !== right.current) return left.current ? -1 : 1;
+      return (validTimestamp(right.entries[0]?.createdAt) ?? 0) -
+        (validTimestamp(left.entries[0]?.createdAt) ?? 0);
+    });
+}
+
+const ruleRoleNames: Record<string, string> = {
+  planner: '规划角色',
+  frontend: '前端角色',
+  backend: '后端角色',
+  reviewer: '审测角色'
+};
+const ruleNodeTypeNames: Record<string, string> = { role: '角色节点', gate: '门禁节点', merge: '合并节点' };
+const rulePermissionNames: Record<string, string> = {
+  read_only: '只读',
+  worktree_write: '工作树写入',
+  approval: '需要审批',
+  checkpoint: '检查点'
+};
+const ruleReasoningNames: Record<string, string> = { auto: '自动', low: '低', medium: '中', high: '高' };
+
+function ruleNodeSettingLabel(node: WorkflowGraphRecord['nodes'][number]) {
+  if (node.role === 'custom') return `专项审查「${node.title}」`;
+  if (node.role === 'gate') return '人工门禁';
+  if (node.role === 'merge') return '汇总改动';
+  if (node.role === 'delivery') return '交付节点';
+  return ruleRoleNames[node.role] ?? node.title ?? node.role;
+}
+
+function compactRuleText(value: string | undefined, fallback = '未设置') {
+  const normalized = (value ?? '').replace(/\s+/gu, ' ').trim();
+  if (!normalized) return fallback;
+  return normalized.length > 52 ? normalized.slice(0, 49) + '…' : normalized;
+}
+
+function ruleBoolean(value: boolean | undefined) {
+  return value === undefined ? '未设置' : value ? '开启' : '关闭';
+}
+
+function ruleFailure(value: string | undefined) {
+  if (!value) return '默认';
+  if (value === 'block') return '失败即阻断';
+  return value.startsWith('loop-to:') ? '失败后回跳' : compactRuleText(value);
+}
+
+function workflowRuleDifferenceNodes(run: WorkflowRun) {
+  const graph = run.graphSnapshot;
+  if (!graph) return { nodes: new Map<string, WorkflowGraphRecord['nodes'][number]>(), keys: new Map<string, string>() };
+  const keys = new Map<string, string>();
+  for (const node of graph.nodes) {
+    keys.set(node.id, node.role === 'custom' ? `check:${node.title}` : `node:${node.role}:${node.type}`);
+  }
+  const nodes = new Map<string, WorkflowGraphRecord['nodes'][number]>();
+  for (const node of graph.nodes) nodes.set(keys.get(node.id)!, node);
+  return { nodes, keys };
+}
+
+function workflowRuleDifferences(current: WorkflowRun, other: WorkflowRun): WorkflowRuleDifference[] {
+  const differences: WorkflowRuleDifference[] = [];
+  const seen = new Set<string>();
+  const add = (label: string, currentValue: string, otherValue: string) => {
+    if (currentValue === otherValue) return;
+    const key = [label, currentValue, otherValue].join('\0');
+    if (seen.has(key)) return;
+    seen.add(key);
+    differences.push({ label, current: currentValue, other: otherValue });
+  };
+  const left = workflowRuleDifferenceNodes(current);
+  const right = workflowRuleDifferenceNodes(other);
+  const nodeKeys = [...new Set([...left.nodes.keys(), ...right.nodes.keys()])].sort(compareText);
+  for (const key of nodeKeys) {
+    const leftNode = left.nodes.get(key);
+    const rightNode = right.nodes.get(key);
+    if (!leftNode && rightNode) {
+      add('执行节点', `新增「${rightNode.title}」`, '未包含');
+      continue;
+    }
+    if (leftNode && !rightNode) {
+      add('执行节点', '未包含', `原有「${leftNode.title}」`);
+      continue;
+    }
+    if (!leftNode || !rightNode) continue;
+    const base = ruleNodeSettingLabel(leftNode);
+    add(base + ' · 类型', ruleNodeTypeNames[leftNode.type] ?? leftNode.type,
+      ruleNodeTypeNames[rightNode.type] ?? rightNode.type);
+    add(base + ' · 名称', compactRuleText(leftNode.title), compactRuleText(rightNode.title));
+    add(base + ' · 引擎', compactRuleText(leftNode.harnessId), compactRuleText(rightNode.harnessId));
+    add(base + ' · 模型', compactRuleText(leftNode.modelId), compactRuleText(rightNode.modelId));
+    add(base + ' · 思考等级', ruleReasoningNames[leftNode.reasoning ?? ''] ?? '默认',
+      ruleReasoningNames[rightNode.reasoning ?? ''] ?? '默认');
+    add(base + ' · 权限', rulePermissionNames[leftNode.permission] ?? leftNode.permission,
+      rulePermissionNames[rightNode.permission] ?? rightNode.permission);
+    add(base + ' · 并行分组', ruleBoolean(leftNode.worktreeGroup), ruleBoolean(rightNode.worktreeGroup));
+    add(base + (leftNode.role === 'custom' ? ' · 检查要求' : ' · 补充要求'),
+      compactRuleText(leftNode.prompt), compactRuleText(rightNode.prompt));
+    add(base + ' · 人工确认', ruleBoolean(leftNode.requireApproval), ruleBoolean(rightNode.requireApproval));
+    add(base + ' · 不变量', compactRuleText(leftNode.invariant), compactRuleText(rightNode.invariant));
+    add(base + ' · 失败策略', ruleFailure(leftNode.onFail), ruleFailure(rightNode.onFail));
+    add(base + ' · 轮次上限', leftNode.maxRounds === undefined ? '默认' : `${leftNode.maxRounds} 轮`,
+      rightNode.maxRounds === undefined ? '默认' : `${rightNode.maxRounds} 轮`);
+  }
+
+  const edgeSet = (run: WorkflowRun, keys: Map<string, string>) => {
+    const labels = new Map<string, string>();
+    for (const node of run.graphSnapshot?.nodes ?? []) labels.set(keys.get(node.id)!, ruleNodeSettingLabel(node));
+    const edges = (run.graphSnapshot?.edges ?? []).map(edge => {
+      const from = keys.get(edge.from) ?? edge.from;
+      const to = keys.get(edge.to) ?? edge.to;
+      return { key: `${edge.kind}:${from}->${to}`, text: `${labels.get(from) ?? from} → ${labels.get(to) ?? to}（${edge.kind === 'loop' ? '返工' : '顺序'}）` };
+    }).sort((first, second) => compareText(first.key, second.key));
+    return edges;
+  };
+  const leftEdges = edgeSet(current, left.keys);
+  const rightEdges = edgeSet(other, right.keys);
+  const leftEdgeKeys = new Set(leftEdges.map(edge => edge.key));
+  const rightEdgeKeys = new Set(rightEdges.map(edge => edge.key));
+  const addedEdges = leftEdges.filter(edge => !rightEdgeKeys.has(edge.key));
+  const removedEdges = rightEdges.filter(edge => !leftEdgeKeys.has(edge.key));
+  if (addedEdges.length || removedEdges.length) {
+    const edgeList = (edges: typeof leftEdges) => compactRuleText(
+      edges.slice(0, 2).map(edge => edge.text).join('、') + (edges.length > 2 ? ` 等 ${edges.length} 条` : ''));
+    add('依赖与返工连线',
+      `${leftEdges.length} 条${addedEdges.length ? '，新增 ' + edgeList(addedEdges) : ''}`,
+      `${rightEdges.length} 条${removedEdges.length ? '，原有 ' + edgeList(removedEdges) : ''}`);
+  }
+
+  const leftGraph = current.graphSnapshot;
+  const rightGraph = other.graphSnapshot;
+  const maxRevisions = (graph: WorkflowGraphRecord | undefined) =>
+    graph?.execution?.maxRevisions === undefined ? '默认' : `${graph.execution.maxRevisions} 次`;
+  add('重新规划上限', maxRevisions(leftGraph), maxRevisions(rightGraph));
+  const profiles = { left: current.profileSnapshot, right: other.profileSnapshot };
+  add('规划人工确认', ruleBoolean(profiles.left.requirePlanApproval), ruleBoolean(profiles.right.requirePlanApproval));
+  add('并行工作树', ruleBoolean(profiles.left.useWorktreeForParallel), ruleBoolean(profiles.right.useWorktreeForParallel));
+  add('最大审测轮次', `${profiles.left.maxReviewRounds} 轮`, `${profiles.right.maxReviewRounds} 轮`);
+  add('契约冲突熔断', ruleBoolean(profiles.left.haltOnContractConflict), ruleBoolean(profiles.right.haltOnContractConflict));
+  add('重复问题熔断', ruleBoolean(profiles.left.haltOnRepeatedError), ruleBoolean(profiles.right.haltOnRepeatedError));
+  add('注入主提示词', ruleBoolean(profiles.left.injectIntoMasterPrompt), ruleBoolean(profiles.right.injectIntoMasterPrompt));
+  for (const role of ['planner', 'frontend', 'backend', 'reviewer'] as const) {
+    const label = ruleRoleNames[role];
+    const leftRole = profiles.left.roles[role];
+    const rightRole = profiles.right.roles[role];
+    add(label + ' · 引擎', compactRuleText(leftRole.harnessId), compactRuleText(rightRole.harnessId));
+    add(label + ' · 模型', compactRuleText(leftRole.modelId), compactRuleText(rightRole.modelId));
+    add(label + ' · 思考等级', ruleReasoningNames[leftRole.reasoning ?? ''] ?? '默认',
+      ruleReasoningNames[rightRole.reasoning ?? ''] ?? '默认');
+    add(label + ' · 补充要求', compactRuleText(leftRole.extraPrompt), compactRuleText(rightRole.extraPrompt));
+  }
+  return differences;
+}
+
+/** 选择同一会话、同一编排图中的另一规则版本，返回两侧指标与冻结配置差异。 */
+export function compareWorkflowRuleVersions(
+  selected: WorkflowRun,
+  runs: readonly WorkflowRun[],
+  otherVersion?: string
+): WorkflowRuleComparison | null {
+  const groups = workflowRuleVersionGroups(selected, runs);
+  const current = groups.find(group => group.current);
+  const others = groups.filter(group => !group.current);
+  const other = otherVersion ? others.find(group => group.version === otherVersion) : others[0];
+  if (!current || !other) return null;
+  const representative = comparableTerminalRuns(selected, runs)
+    .find(run => workflowRuleVersion(run) === other.version);
+  if (!representative) return null;
+  return { current, other, differences: workflowRuleDifferences(selected, representative) };
 }
 
 function retryKind(stage: WorkflowStageRecord): 'normal' | 'auto' | 'manual' {
@@ -261,7 +521,8 @@ export function summarizeWorkflowChecks(run: WorkflowRun, nowMs = Date.now()): W
     const latest = stages.at(-1);
     let result: WorkflowCheckResult = 'pending';
     if (latest) {
-      if (latest.reviewPassed === true) result = 'passed';
+      if (latest.reviewInvalidated) result = 'invalidated';
+      else if (latest.reviewPassed === true) result = 'passed';
       else if (latest.reviewPassed === false || latest.status === 'failed' || latest.status === 'cancelled') result = 'failed';
       else if (latest.status === 'running' || latest.status === 'queued') result = 'running';
       else if (latest.status === 'completed') {
@@ -309,6 +570,7 @@ function actualOutcomeLabel(run: WorkflowRun) {
     case 'user_rejected': return '用户拒绝，停止';
     case 'revision_limit': return '达到重规划上限，停止';
     case 'route_blocked': return '需要人工处理，停止';
+    case 'review_workspace_changed': return '工作区持续变化，暂停';
     default: return '已暂停';
   }
 }
@@ -488,6 +750,7 @@ function haltDetail(run: WorkflowRun) {
   switch (run.haltReason) {
     case 'revision_limit': return '重新规划次数已用尽。';
     case 'route_blocked': return '当前规则不允许对这些问题自动返工。';
+    case 'review_workspace_changed': return '审测期间工作区连续发生变化，本轮结论已作废；请完成编辑后重新审测。';
     case 'contract_conflict': return '审测发现前后端契约冲突，需要人工裁决。';
     case 'repeated_error': return '连续两轮出现相同主要问题，已自动停止。';
     case 'max_rounds_exceeded': return '已达到当前审测轮次上限。';
@@ -628,6 +891,7 @@ function checkResultLabel(result: WorkflowCheckResult) {
     case 'passed': return '通过';
     case 'failed': return '未通过';
     case 'running': return '执行中';
+    case 'invalidated': return '结论作废';
     default: return '待执行';
   }
 }

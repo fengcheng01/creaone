@@ -9,11 +9,14 @@ import {
 } from "../../../../common/workflow-recovery";
 import {
   availableTrialScenarios,
+  compareWorkflowRuleVersions,
   diagnoseWorkflowRun,
   formatWorkflowDuration,
   recentWorkflowTrend,
+  workflowRuleVersionGroups,
   type WorkflowCheckResult,
-  type WorkflowPathStatus
+  type WorkflowPathStatus,
+  type WorkflowRuleVersionGroup
 } from "../../../../common/workflow-diagnosis";
 
 interface RunDiagnosisPanelProps {
@@ -28,6 +31,81 @@ interface RunDiagnosisPanelProps {
 const trendTime = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23"
 });
+
+function RuleVersionCard({ group, label }: { group: WorkflowRuleVersionGroup; label: string }) {
+  return (
+    <article className="run-compare-card">
+      <div className="run-compare-card-head">
+        <span>{label}</span>
+        <code>{group.version}</code>
+      </div>
+      <div className="run-compare-card-metrics">
+        <span>样本 <strong>{group.entries.length}</strong></span>
+        <span>交付 <strong>{group.delivered}/{group.entries.length}</strong></span>
+        <span>返工 <strong>{group.reworked}</strong></span>
+      </div>
+      <p>交付耗时中位数 {group.medianMs === null ? "—" : formatWorkflowDuration(group.medianMs)}</p>
+    </article>
+  );
+}
+
+function RunRuleComparison({ run, sessionRuns }: Pick<RunDiagnosisPanelProps, "run" | "sessionRuns">) {
+  const groups = useMemo(() => workflowRuleVersionGroups(run, sessionRuns), [run, sessionRuns]);
+  const others = useMemo(() => groups.filter(group => !group.current), [groups]);
+  const [otherVersion, setOtherVersion] = useState("");
+  const selectedVersion = others.some(group => group.version === otherVersion)
+    ? otherVersion : others[0]?.version ?? "";
+  useEffect(() => {
+    if (others.length && selectedVersion !== otherVersion) setOtherVersion(selectedVersion);
+  }, [otherVersion, others.length, selectedVersion]);
+  const comparison = useMemo(
+    () => compareWorkflowRuleVersions(run, sessionRuns, selectedVersion || undefined),
+    [run, selectedVersion, sessionRuns]
+  );
+  if (!others.length || !comparison) return null;
+  return (
+    <details className="run-compare">
+      <summary>
+        <strong>跨规则版本对比</strong>
+        <span>{others.length} 个其他版本</span>
+      </summary>
+      <div className="run-compare-body">
+        <label className="run-compare-select">
+          <span>对比规则</span>
+          <select aria-label="选择要对比的规则版本" value={selectedVersion}
+            onChange={event => setOtherVersion(event.target.value)}>
+            {others.map(group => (
+              <option key={group.version} value={group.version}>
+                规则 {group.version} · {group.entries.length} 次 · 最近 {trendTime.format(new Date(group.entries[0].createdAt))}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="run-compare-cards">
+          <RuleVersionCard group={comparison.current} label="当前规则" />
+          <RuleVersionCard group={comparison.other} label="对比规则" />
+        </div>
+        <div className="run-compare-diff-head">
+          <strong>冻结配置差异</strong>
+          <span>{comparison.differences.length} 项</span>
+        </div>
+        {comparison.differences.length ? (
+          <ul className="run-compare-diffs" aria-label="冻结配置差异">
+            {comparison.differences.map((item, index) => (
+              <li key={index}>
+                <strong>{item.label}</strong>
+                <div><span>当前</span><p>{item.current}</p></div>
+                <div><span>对比</span><p>{item.other}</p></div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="run-compare-same">两份冻结快照的执行规则一致，仅时间与运行结果不同。</p>
+        )}
+      </div>
+    </details>
+  );
+}
 
 function RunTrend({ run, sessionRuns, onSelectRun }: RunDiagnosisPanelProps) {
   const trend = useMemo(() => recentWorkflowTrend(run, sessionRuns), [run, sessionRuns]);
@@ -48,8 +126,9 @@ function RunTrend({ run, sessionRuns, onSelectRun }: RunDiagnosisPanelProps) {
           <strong>交付耗时中位数</strong>
           <strong>{trend.medianMs === null ? "—" : formatWorkflowDuration(trend.medianMs)}</strong>
         </div>
+        <RunRuleComparison run={run} sessionRuns={sessionRuns} />
         {trend.entries.map(entry => {
-          const meta = resolveWorkflowStatusMeta(entry.status);
+          const meta = resolveWorkflowStatusMeta(entry.status, entry.haltReason);
           const width = trend.longestMs && entry.durationMs ? entry.durationMs / trend.longestMs * 100 : 0;
           return (
             <button type="button" key={entry.id} className="run-trend-row"
@@ -77,6 +156,7 @@ function RunTrend({ run, sessionRuns, onSelectRun }: RunDiagnosisPanelProps) {
         <p>
           规则指纹 {trend.ruleVersion}。横条表示运行总耗时，含等待时间。
           返工按发生过返工的任务计数。点击记录可查看该次运行的路径。
+          {trend.otherRuleRuns > 0 && " 其他规则版本可在上方展开对比。"}
         </p>
       </div>
     </details>
@@ -97,6 +177,7 @@ function checkResultLabel(result: WorkflowCheckResult) {
     case "passed": return "通过";
     case "failed": return "未通过";
     case "running": return "执行中";
+    case "invalidated": return "结论作废";
     default: return "待执行";
   }
 }

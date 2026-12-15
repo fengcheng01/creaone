@@ -1375,6 +1375,265 @@ test('审测通过后工作区未变会直接复用结论交付', { timeout: 60_
   assert.ok(record?.checks.some(check => check.kind === 'review' && check.decision === 'reused'));
 });
 
+test('审测期间工作区变化会作废结论并自动复查一次，保留人工改动后交付', { timeout: 60_000 }, async t => {
+  let reviewCalls = 0;
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '实现版本'
+      }]];
+    }
+    if (task.startsWith('[reviewing/')) {
+      reviewCalls += 1;
+      if (reviewCalls === 1) {
+        assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '实现版本');
+        writeFileSync(join(f.root, 'frontend.txt'), '审测中人工修改');
+      }
+      return review();
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('审测期间修改文件');
+  assert.equal(started.code, 0, started.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage ?? done.finalReportMd);
+  assert.equal(reviewCalls, 2);
+  const reviewing = done.stages.filter(stage => stage.phase === 'reviewing');
+  assert.equal(reviewing.length, 2);
+  assert.equal(reviewing[0].reviewPassed, false);
+  assert.equal(reviewing[0].reviewResult, undefined);
+  assert.match(reviewing[0].summary, /本轮结论作废.*保留当前文件并自动重新只读检查/u);
+  assert.equal(reviewing[1].reviewPassed, true);
+  assert.ok(reviewing[1].reviewResult?.passed);
+  assert.match(reviewing[1].trigger ?? '', /自动重试.*审测期间工作区发生变化/u);
+  assert.equal(done.reviews.length, 1);
+  assert.ok(done.reviews[0].workspaceFingerprint);
+  assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '审测中人工修改');
+  const exported = (await f.api(f.workflow + started.data.id + '/export')).data.markdown;
+  assert.match(exported, /自动重试 · 审测 1/u);
+});
+
+test('审测期间连续修改工作区会暂停交付，继续后从同一轮重新只读审测', { timeout: 60_000 }, async t => {
+  let reviewCalls = 0;
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '实现版本'
+      }]];
+    }
+    if (task.startsWith('[reviewing/')) {
+      reviewCalls += 1;
+      if (reviewCalls <= 2) {
+        writeFileSync(join(f.root, 'frontend.txt'), '审测第 ' + reviewCalls + ' 次修改');
+      }
+      return review();
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('审测持续修改文件');
+  assert.equal(started.code, 0, started.message);
+  const paused = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(paused.status, 'halted');
+  assert.equal(paused.haltReason, 'review_workspace_changed');
+  assert.equal(paused.reviews.length, 0);
+  assert.match(paused.finalReportMd, /审测期间工作区持续变化.*暂停交付/u);
+  assert.equal(reviewCalls, 2);
+  const reviewing = paused.stages.filter(stage => stage.phase === 'reviewing');
+  assert.equal(reviewing.length, 2);
+  assert.ok(reviewing.every(stage => stage.reviewPassed === false && stage.reviewResult === undefined));
+  assert.ok(reviewing.every(stage => /本轮结论作废/u.test(stage.summary)));
+  assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '审测第 2 次修改');
+
+  const continued = await f.api(f.workflow + paused.id + '/continue', 'POST', {});
+  assert.equal(continued.code, 0, continued.message);
+  assert.equal(continued.data.status, 'completed', continued.data.errorMessage);
+  assert.equal(continued.data.haltReason, null);
+  assert.equal(reviewCalls, 3);
+  assert.equal(continued.data.reviews.length, 1);
+  assert.ok(continued.data.reviews[0].workspaceFingerprint);
+  assert.equal(continued.data.stages.filter(stage => stage.phase === 'reviewing').length, 3);
+  assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '审测第 2 次修改');
+});
+
+test('手动重跑审测期间持续修改工作区会撤销旧结论并暂停交付', { timeout: 60_000 }, async t => {
+  let reviewCalls = 0;
+  let mutateDuringReview = false;
+  const f = await fixture(t, ({ task }) => {
+    if (task.startsWith('[reviewing/')) {
+      reviewCalls += 1;
+      if (mutateDuringReview) {
+        writeFileSync(join(f.root, 'frontend.txt'), '重审第 ' + (reviewCalls - 1) + ' 次修改');
+      }
+      return review();
+    }
+    return '完成';
+  });
+  writeFileSync(join(f.root, 'frontend.txt'), '初始内容');
+  await f.configure({ maxReviewRounds: 1 });
+  const started = await f.launch('手动重跑审测门槛', { mode: 'review_only' });
+  assert.equal(started.code, 0, started.message);
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  assert.equal(completed.reviews.length, 1);
+
+  mutateDuringReview = true;
+  const retried = await f.api(f.workflow + completed.id + '/stages/reviewer/retry', 'POST', {});
+  assert.equal(retried.code, 0, retried.message);
+  assert.match(retried.data.retryError ?? '', /审测期间工作区持续变化.*暂停交付/u);
+  assert.equal(retried.data.run.status, 'halted');
+  assert.equal(retried.data.run.haltReason, 'review_workspace_changed');
+  assert.equal(retried.data.run.reviews.length, 0);
+  assert.match(retried.data.run.finalReportMd ?? '', /审测期间工作区持续变化.*暂停交付/u);
+  assert.equal(reviewCalls, 3);
+  const reviewing = retried.data.run.stages.filter(stage => stage.phase === 'reviewing');
+  assert.equal(reviewing.length, 3);
+  assert.ok(reviewing.slice(1).every(stage => stage.reviewPassed === false && stage.reviewInvalidated === true &&
+    stage.reviewResult === undefined && /本轮结论作废/u.test(stage.summary)));
+  assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '重审第 2 次修改');
+
+  mutateDuringReview = false;
+  const continued = await f.api(f.workflow + completed.id + '/continue', 'POST', {});
+  assert.equal(continued.code, 0, continued.message);
+  assert.equal(continued.data.status, 'completed', continued.data.errorMessage);
+  assert.equal(continued.data.reviews.length, 1);
+  assert.equal(reviewCalls, 4);
+  assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '重审第 2 次修改');
+});
+
+test('手动重跑审测首次检测到变化后复查失败，也不会恢复旧交付结论', { timeout: 60_000 }, async t => {
+  let reviewCalls = 0;
+  let breakRecheck = false;
+  const f = await fixture(t, ({ task }) => {
+    if (task.startsWith('[reviewing/')) {
+      reviewCalls += 1;
+      if (!breakRecheck) return review();
+      if (reviewCalls === 2) {
+        writeFileSync(join(f.root, 'frontend.txt'), '重审期间修改');
+        return review();
+      }
+      return '没有结构化结果';
+    }
+    return '完成';
+  });
+  writeFileSync(join(f.root, 'frontend.txt'), '初始内容');
+  await f.configure({ maxReviewRounds: 1 });
+  const started = await f.launch('手动重跑复查失败', { mode: 'review_only' });
+  assert.equal(started.code, 0, started.message);
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+
+  breakRecheck = true;
+  const retried = await f.api(f.workflow + completed.id + '/stages/reviewer/retry', 'POST', {});
+  assert.equal(retried.code, 0, retried.message);
+  assert.match(retried.data.retryError ?? '', /审测代理未输出有效的审测 JSON 结果/u);
+  assert.equal(retried.data.run.status, 'failed');
+  assert.equal(retried.data.run.haltReason, null);
+  assert.match(retried.data.run.errorMessage ?? '', /本轮审测结论已作废/u);
+  assert.equal(retried.data.run.reviews.length, 0);
+  assert.equal(reviewCalls, 4);
+  assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '重审期间修改');
+
+  breakRecheck = false;
+  const continued = await f.api(f.workflow + completed.id + '/continue', 'POST', {});
+  assert.equal(continued.code, 0, continued.message);
+  assert.equal(continued.data.status, 'completed', continued.data.errorMessage);
+  assert.equal(continued.data.reviews.length, 1);
+  assert.equal(reviewCalls, 5);
+});
+
+test('恢复后的重审期间再次修改文件，也会作废结论并自动复查', { timeout: 60_000 }, async t => {
+  let reviewCalls = 0;
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '实现版本'
+      }]];
+    }
+    if (task.startsWith('[reviewing/')) {
+      reviewCalls += 1;
+      if (reviewCalls === 2) {
+        assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '恢复前人工修改');
+        writeFileSync(join(f.root, 'frontend.txt'), '重审期间再次修改');
+      }
+      return review();
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('恢复重审期间修改文件');
+  assert.equal(started.code, 0, started.message);
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  assert.equal(reviewCalls, 1);
+  const snapshot = {
+    ...completed,
+    status: 'reviewing', currentPhase: 'reviewing', round: 1,
+    finalReportMd: '', haltReason: null, errorMessage: null, activeEdgeIds: []
+  };
+  await restoreInterruptedRun(f, snapshot);
+  writeFileSync(join(f.root, 'frontend.txt'), '恢复前人工修改');
+  const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(reviewCalls, 3);
+  assert.equal(done.reviews.length, 1);
+  assert.ok(done.reviews[0].workspaceFingerprint);
+  assert.equal(done.stages.filter(stage => stage.phase === 'reviewing').length, 3);
+  assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '重审期间再次修改');
+  assert.ok(done.recoveryRecords?.at(-1)?.checks.some(check =>
+    check.kind === 'review' && check.decision === 'rerun' && /工作区已变化/u.test(check.detail)));
+});
+
+test('自动重审稳定的结论仍按真实问题触发返工', { timeout: 60_000 }, async t => {
+  let reviewCalls = 0;
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '初始实现'
+      }]];
+    }
+    if (task.startsWith('[fixing/')) {
+      if (toolCount) return '修复完成';
+      return [['write_file', { path: 'frontend.txt', content: '修复版本' }]];
+    }
+    if (task.startsWith('[reviewing/')) {
+      reviewCalls += 1;
+      if (reviewCalls === 1) writeFileSync(join(f.root, 'frontend.txt'), '审测期间变化');
+      return reviewCalls === 2 ? review(issue('frontend', '需要返工')) : review();
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 2 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('重审保留真实阻塞');
+  assert.equal(started.code, 0, started.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(reviewCalls, 3);
+  assert.equal(done.reviews.length, 2);
+  assert.equal(done.reviews[0].passed, false);
+  assert.deepEqual(done.stages.filter(stage => stage.phase === 'fixing').map(stage => stage.role), ['frontend']);
+  assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '修复版本');
+});
+
 test('旧审测记录缺少工作区摘要时恢复会保守重跑只读审测', { timeout: 60_000 }, async t => {
   let reviewCalls = 0;
   const f = await fixture(t, ({ task, toolCount }) => {

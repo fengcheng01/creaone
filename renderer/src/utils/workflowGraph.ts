@@ -1016,7 +1016,8 @@ export function projectWorkflowRunVisuals(
         (run.status === "halted" &&
           (run.haltReason === "contract_conflict" ||
             run.haltReason === "repeated_error" ||
-            run.haltReason === "route_blocked" || run.haltReason === "max_rounds_exceeded"))
+            run.haltReason === "route_blocked" || run.haltReason === "max_rounds_exceeded" ||
+            run.haltReason === "review_workspace_changed"))
       ) {
         status = "failed";
         subtitle =
@@ -1095,7 +1096,7 @@ export function projectWorkflowRunVisuals(
         status = "failed";
         subtitle = sanitizeNodeSubtitle(latestStage.summary) || "执行异常";
       } else if (latestStage?.status === "completed") {
-        status = latestStage.reviewPassed === false ? "failed" : "done";
+        status = latestStage.reviewPassed === false || latestStage.reviewInvalidated ? "failed" : "done";
         subtitle = sanitizeNodeSubtitle(latestStage.summary) || "阶段已完成";
       } else if (
         !graph.execution && run.status === "implementing" &&
@@ -1130,7 +1131,10 @@ export function projectWorkflowRunVisuals(
     }
     if (node.role === "merge" && !reason) reason = stopped ? "未合并 · " + stopReason : "等待实现完成";
     if (node.role === "gate" && !reason) reason = stopped ? "未放行 · " + stopReason : "等待规划完成";
-    if (node.role === "custom" && latestStage?.reviewPassed !== undefined) reason += latestStage.reviewPassed ? " · 专项通过" : " · 专项未通过";
+    if (node.role === "custom" && latestStage?.reviewInvalidated) reason += " · 结论作废";
+    else if (node.role === "custom" && latestStage?.reviewPassed !== undefined) {
+      reason += latestStage.reviewPassed ? " · 专项通过" : " · 专项未通过";
+    }
     if (run.status === "fixing" && (node.role === "frontend" || node.role === "backend") &&
       !latestReview?.issues.some(issue => issue.severity !== "minor" && (issue.owner === node.role || issue.owner === "contract"))) {
       reason = "本轮没有分配给该端的阻塞或严重问题，跳过返工";

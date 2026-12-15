@@ -53,7 +53,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
   onOpenDoc,
   onLinkError
 }) => {
-  const statusMeta = resolveWorkflowStatusMeta(run.status);
+  const statusMeta = resolveWorkflowStatusMeta(run.status, run.haltReason);
   const phaseSteps = resolveWorkflowPhaseSteps(run);
   const modeLabel = resolveWorkflowModeLabel(run.mode);
   const haltReasonText = resolveWorkflowHaltReasonLabel(run.haltReason);

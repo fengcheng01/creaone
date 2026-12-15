@@ -4,10 +4,12 @@ import { applyRouting, withReviewChecks } from "../../common/workflow-routing.ts
 import {
   availableTrialScenarios,
   buildActualWorkflowPath,
+  compareWorkflowRuleVersions,
   diagnoseWorkflowRun,
   formatWorkflowDuration,
   recentWorkflowTrend,
   summarizeWorkflowChecks,
+  workflowRuleVersionGroups,
   workflowRuleSignature,
   workflowRuleVersion,
   workflowRunAuditMarkdown
@@ -193,6 +195,101 @@ test("趋势按执行规则分组，忽略布局变化并隔离规则修改前�
   assert.equal(sparse.otherRuleRuns, 1);
 });
 
+test("跨规则版本对比按版本汇总指标，并列出冻结配置的具体差异", () => {
+  const base = sampleGraph();
+  const currentProfile = {
+    ...DEFAULT_ORCHESTRATION_PROFILE,
+    maxReviewRounds: 2,
+    haltOnRepeatedError: true,
+    roles: {
+      ...DEFAULT_ORCHESTRATION_PROFILE.roles,
+      reviewer: {
+        ...DEFAULT_ORCHESTRATION_PROFILE.roles.reviewer,
+        modelId: "new-reviewer-model"
+      }
+    }
+  };
+  const currentGraph = {
+    ...base,
+    nodes: base.nodes.map(node => {
+      if (node.role === "reviewer") return { ...node, modelId: "new-reviewer-model" };
+      if (node.role === "frontend") return { ...node, prompt: "当前前端要求" };
+      return node;
+    })
+  };
+  const oldProfile = {
+    ...currentProfile,
+    maxReviewRounds: 3,
+    haltOnRepeatedError: false,
+    roles: {
+      ...currentProfile.roles,
+      reviewer: { ...currentProfile.roles.reviewer, modelId: "old-reviewer-model" }
+    }
+  };
+  const oldGraph = {
+    ...currentGraph,
+    nodes: currentGraph.nodes.map(node => {
+      if (node.role === "reviewer") return { ...node, modelId: "old-reviewer-model" };
+      if (node.role === "frontend") return { ...node, prompt: "旧前端要求" };
+      return node;
+    })
+  };
+  const timed = (graph, profile, id, status, createdMinute, durationSeconds, stages = []) => {
+    const createdAt = new Date(Date.UTC(2026, 11, 15, 9, createdMinute)).toISOString();
+    return sampleRun(graph, {
+      id,
+      status,
+      profileSnapshot: profile,
+      stages,
+      createdAt,
+      updatedAt: new Date(Date.parse(createdAt) + durationSeconds * 1000).toISOString()
+    });
+  };
+  const reworked = sampleRun(undefined, { stages: [stageFactory()({ phase: "fixing", role: "frontend" })] }).stages;
+  const currentRuns = [
+    timed(currentGraph, currentProfile, "cur-1", "completed", 0, 20, reworked),
+    timed(currentGraph, currentProfile, "cur-2", "completed", 5, 40),
+    timed(currentGraph, currentProfile, "cur-3", "halted", 10, 10)
+  ];
+  const oldRuns = [
+    timed(oldGraph, oldProfile, "old-1", "completed", 15, 60),
+    timed(oldGraph, oldProfile, "old-2", "failed", 20, 15)
+  ];
+  const runs = [...currentRuns, ...oldRuns];
+  const selected = sampleRun(currentGraph, { id: "selected", status: "reviewing", profileSnapshot: currentProfile });
+
+  const groups = workflowRuleVersionGroups(selected, runs);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].current, true);
+  assert.equal(groups[0].version, workflowRuleVersion(selected));
+  assert.equal(groups[0].entries.length, 3);
+  assert.equal(groups[0].delivered, 2);
+  assert.equal(groups[0].reworked, 1);
+  assert.equal(groups[0].medianMs, 30_000);
+  assert.equal(groups[1].current, false);
+  assert.equal(groups[1].version, workflowRuleVersion(oldRuns[0]));
+  assert.equal(groups[1].entries.length, 2);
+  assert.equal(groups[1].delivered, 1);
+  assert.equal(groups[1].medianMs, 60_000);
+
+  const comparison = compareWorkflowRuleVersions(selected, runs);
+  assert.equal(comparison.current.version, workflowRuleVersion(selected));
+  assert.equal(comparison.other.version, workflowRuleVersion(oldRuns[0]));
+  const difference = label => comparison.differences.find(item => item.label === label);
+  assert.equal(difference("最大审测轮次").current, "2 轮");
+  assert.equal(difference("最大审测轮次").other, "3 轮");
+  assert.equal(difference("重复问题熔断").current, "开启");
+  assert.equal(difference("重复问题熔断").other, "关闭");
+  assert.equal(difference("审测角色 · 模型").current, "new-reviewer-model");
+  assert.equal(difference("审测角色 · 模型").other, "old-reviewer-model");
+  assert.equal(difference("前端角色 · 补充要求").current, "当前前端要求");
+  assert.equal(difference("前端角色 · 补充要求").other, "旧前端要求");
+  assert.equal(
+    compareWorkflowRuleVersions(selected, currentRuns),
+    null
+  );
+});
+
 test("首次通过的实际路径与试运行一致，专项汇总包含次数、耗时和结论", () => {
   const graph = sampleGraph();
   const makeStage = stageFactory();
@@ -269,6 +366,23 @@ test("首次通过的实际路径与试运行一致，专项汇总包含次数�
   assert.match(audit, /## 运行诊断/u);
   assert.match(audit, /规划 → 人工确认 → 前端、后端实现/u);
   assert.match(audit, /\| 文档检查 \| 通过 \| 1 \| 150 ms \|/u);
+});
+
+test("作废的专项结论显示为结论作废，不计作通过或内容未通过", () => {
+  const graph = sampleGraph();
+  const makeStage = stageFactory();
+  const run = sampleRun(graph, {
+    stages: [makeStage({
+      nodeId: "check-doc",
+      round: 1,
+      summary: "本轮结论作废：审测期间工作区发生变化",
+      reviewPassed: false,
+      reviewInvalidated: true
+    })]
+  });
+  const check = summarizeWorkflowChecks(run)[0];
+  assert.equal(check.result, "invalidated");
+  assert.equal(check.executions, 1);
 });
 
 test("专项阻塞触发返工后按前端假设对齐，解释来源、责任方和两轮耗时", () => {

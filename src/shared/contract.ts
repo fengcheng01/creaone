@@ -389,7 +389,8 @@ export type WorkflowRunMode = z.infer<typeof workflowRunModeSchema>;
 export const activeWorkflowStatuses = ['planning', 'awaiting_approval', 'implementing', 'reviewing', 'fixing'] as const;
 export type WorkflowRunStatus = typeof activeWorkflowStatuses[number] | 'completed' | 'halted' | 'failed' | 'cancelled';
 export type WorkflowHaltReason =
-  'contract_conflict' | 'repeated_error' | 'max_rounds_exceeded' | 'merge_conflict' | 'user_rejected' | 'revision_limit' | 'route_blocked';
+  'contract_conflict' | 'repeated_error' | 'max_rounds_exceeded' | 'merge_conflict' | 'user_rejected' | 'revision_limit' | 'route_blocked' |
+  'review_workspace_changed';
 
 const orchestrationRoleConfigSchema = z.strictObject({
   harnessId: z.string().trim().min(1).max(128), modelId: harnessDefaultModel, extraPrompt: z.string().max(4000),
@@ -620,6 +621,7 @@ export interface WorkflowStageFileDiff {
 export interface WorkflowStageRecord {
   trigger?: string;
   reviewPassed?: boolean;
+  reviewInvalidated?: boolean;
   id: string;
   phase: 'planning' | 'implementing' | 'reviewing' | 'fixing';
   role: OrchestrationRoleId;

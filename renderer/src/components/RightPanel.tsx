@@ -1715,9 +1715,9 @@ export const RightPanel: React.FC = () => {
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     {latestWorkflowRun && (
                       <span
-                        className={`workflow-status-pill tone-${resolveWorkflowStatusMeta(latestWorkflowRun.status).tone}`}
+                        className={`workflow-status-pill tone-${resolveWorkflowStatusMeta(latestWorkflowRun.status, latestWorkflowRun.haltReason).tone}`}
                       >
-                        {resolveWorkflowStatusMeta(latestWorkflowRun.status).label}
+                        {resolveWorkflowStatusMeta(latestWorkflowRun.status, latestWorkflowRun.haltReason).label}
                       </span>
                     )}
                     <button

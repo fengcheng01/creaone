@@ -391,7 +391,7 @@ export function sortWorkflowRunsForTimeline(runs: readonly WorkflowRun[]): Workf
 }
 
 /** 解析流水线状态中文标签与语义色调 */
-export function resolveWorkflowStatusMeta(status: WorkflowRunStatus): {
+export function resolveWorkflowStatusMeta(status: WorkflowRunStatus, haltReason?: WorkflowHaltReason | null): {
   label: string;
   tone: "running" | "approval" | "completed" | "halted" | "failed" | "cancelled";
   isActive: boolean;
@@ -410,6 +410,9 @@ export function resolveWorkflowStatusMeta(status: WorkflowRunStatus): {
     case "completed":
       return { label: "已完成交付", tone: "completed", isActive: false };
     case "halted":
+      if (haltReason === "review_workspace_changed") {
+        return { label: "已暂停待复查", tone: "halted", isActive: false };
+      }
       return { label: "已触发熔断", tone: "halted", isActive: false };
     case "failed":
       return { label: "执行失败", tone: "failed", isActive: false };
@@ -425,6 +428,8 @@ export function resolveWorkflowHaltReasonLabel(reason: WorkflowHaltReason | null
       return "重新规划次数已用尽，任务已停止";
     case "route_blocked":
       return "本轮问题需要人工处理，已停止自动返工";
+    case "review_workspace_changed":
+      return "审测期间检测到工作区持续变化，已暂停交付，请完成编辑后重新审测";
     case "contract_conflict":
       return "审测发现跨端接口契约冲突，已自动熔断并交由人工裁决";
     case "repeated_error":
@@ -630,7 +635,8 @@ export function resolveWorkflowPhaseSteps(run: WorkflowRun): WorkflowPhaseStepIt
     run.status === "halted" &&
     (run.haltReason === "contract_conflict" ||
       run.haltReason === "repeated_error" ||
-      run.haltReason === "route_blocked" || run.haltReason === "max_rounds_exceeded")
+      run.haltReason === "route_blocked" || run.haltReason === "max_rounds_exceeded" ||
+      run.haltReason === "review_workspace_changed")
   ) {
     reviewingState = "warning";
   } else if (hasReviewed && run.status === "failed") {

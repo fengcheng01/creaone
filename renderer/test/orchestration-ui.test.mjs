@@ -170,6 +170,15 @@ test("流水线步骤条投影覆盖规划门禁、按责返工、只读模式�
   assert.equal(haltedSteps.find((s) => s.id === "reviewing")?.state, "warning");
   assert.equal(haltedSteps.find((s) => s.id === "delivery")?.state, "warning");
   assert.ok(resolveWorkflowHaltReasonLabel(haltedRun.haltReason).includes("契约冲突"));
+  const workspaceChanged = {
+    ...haltedRun,
+    haltReason: "review_workspace_changed"
+  };
+  const workspaceChangedSteps = resolveWorkflowPhaseSteps(workspaceChanged);
+  assert.equal(workspaceChangedSteps.find((s) => s.id === "reviewing")?.state, "warning");
+  assert.equal(workspaceChangedSteps.find((s) => s.id === "delivery")?.state, "warning");
+  assert.match(resolveWorkflowHaltReasonLabel(workspaceChanged.haltReason), /暂停交付.*重新审测/u);
+  assert.equal(resolveWorkflowStatusMeta("halted", "review_workspace_changed").label, "已暂停待复查");
 
   // 4. 完成交付态
   const completedRun = createWorkflowRun({

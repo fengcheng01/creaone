@@ -632,14 +632,15 @@ export const OrchestratorStudio: React.FC = () => {
   );
 
   // 运行态横幅元数据
-  const runStatusMeta = observedRun ? resolveWorkflowStatusMeta(observedRun.status) : null;
+  const runStatusMeta = observedRun ? resolveWorkflowStatusMeta(observedRun.status, observedRun.haltReason) : null;
   const haltText = observedRun ? resolveWorkflowHaltReasonLabel(observedRun.haltReason) : "";
   const isRunActive = observedRun ? isWorkflowRunActive(observedRun.status) : false;
   // 若运行已停止但最后阶段是「已完成」，说明是熔断后重跑成功，旧的 errorMessage 已过期，不应再展示
   const lastStageStatus = observedRun && observedRun.stages.length > 0
     ? observedRun.stages[observedRun.stages.length - 1].status
     : undefined;
-  const retriedAfterHalt = Boolean(observedRun && !isRunActive && lastStageStatus === "completed");
+  const retriedAfterHalt = Boolean(observedRun && !isRunActive && !observedRun.haltReason &&
+    lastStageStatus === "completed");
   const isInterruptedRecovery = Boolean(observedRun && observedRun.status === "cancelled" && workflowRunInterrupted(observedRun));
 
   return (
@@ -753,7 +754,7 @@ export const OrchestratorStudio: React.FC = () => {
                 >
                   {sessionWorkflows.map((run) => (
                     <option key={run.id} value={run.id}>
-                      [{resolveWorkflowStatusMeta(run.status).label}] {run.prompt.slice(0, 22)}
+                      [{resolveWorkflowStatusMeta(run.status, run.haltReason).label}] {run.prompt.slice(0, 22)}
                     </option>
                   ))}
                 </select>
@@ -971,7 +972,7 @@ export const OrchestratorStudio: React.FC = () => {
                   </div>
                   <div className="studio-run-history-list">
                     {sessionWorkflows.slice(0, 8).map((run) => {
-                      const meta = resolveWorkflowStatusMeta(run.status);
+                      const meta = resolveWorkflowStatusMeta(run.status, run.haltReason);
                       const isSel = run.id === observedRun?.id;
                       return (
                         <button
@@ -1141,7 +1142,7 @@ export const OrchestratorStudio: React.FC = () => {
                       ? "最近阶段已重跑完成，可继续重跑其他阶段，或从失败处继续流水线"
                       : haltText || observedRun.errorMessage || "已暂停（可重跑单个阶段后继续）"}
                   </span>
-                  {observedRun.specMd && (
+                  {(observedRun.specMd || observedRun.mode === "review_only") && (
                     <>
                       <button
                         type="button"

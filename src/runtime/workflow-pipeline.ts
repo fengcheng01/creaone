@@ -43,6 +43,7 @@ const haltMessages: Record<WorkflowHaltReason, string> = {
   user_rejected: '用户拒绝了实施计划',
   revision_limit: '已达重新规划上限，未进入实现阶段',
   route_blocked: '当前执行规则或模式不允许自动处理本轮问题，请人工核对',
+  review_workspace_changed: '审测期间工作区持续变化，已暂停交付；请完成编辑后重新审测',
 };
 
 const now = () => new Date().toISOString();
@@ -374,6 +375,21 @@ function reviewMarkdown(review: WorkflowReviewRound) {
 }
 
 type RunEnd = { status: 'completed' | 'halted' | 'failed' | 'cancelled'; haltReason?: WorkflowHaltReason; errorMessage?: string };
+class ReviewWorkspaceChangedError extends Error {
+  constructor() {
+    super('审测期间工作区连续发生变化，已暂停交付；请完成编辑后重新审测');
+    this.name = 'ReviewWorkspaceChangedError';
+  }
+}
+
+function failedRunEnd(error: unknown, aborted: boolean): RunEnd {
+  if (aborted) return { status: 'cancelled' };
+  if (error instanceof ReviewWorkspaceChangedError) {
+    return { status: 'halted', haltReason: 'review_workspace_changed' };
+  }
+  return { status: 'failed', errorMessage: apiError(error).message };
+}
+
 function reviewDecision(run: WorkflowRun, review: WorkflowReviewRound, previous?: WorkflowReviewRound):
   { end: RunEnd } | { end?: undefined; roles: ImplementationRole[] } {
   const { graphSnapshot: graph, profileSnapshot: profile } = run;
@@ -414,6 +430,8 @@ type Execution = {
   resumingPhase?: string;
   /** 当前恢复操作的审计记录标识。 */
   recoveryRecordId?: string;
+  /** 本轮审测已有结论因子文件变化被作废，后续失败时不得恢复为原交付状态。 */
+  reviewInvalidated?: boolean;
 };
 
 interface Options {
@@ -639,6 +657,7 @@ export class WorkflowPipelineEngine {
    * 对已停止的某次运行单独重跑某个阶段（可就地覆盖该阶段的引擎/模型/思考等级）。
    * 仅重跑目标阶段，成功则记录新阶段结果（实现阶段在隔离工作树下会合并改动），并把运行状态恢复到重跑前的终态，避免误把整条运行标记完成。
    * 重跑失败同样恢复到重跑前的终态，不改写原有的失败原因：这次重跑的失败原因随结果单独返回，供界面提示；阶段列表里保留失败的阶段记录。
+   * 审测期间持续检测到工作区变化属于交付门槛，不恢复为原终态，而是撤销本轮结论并暂停交付。
    */
   async retryStage(runId: string, role: OrchestrationRoleId, override?: WorkflowRetryStageInput): Promise<WorkflowRetryStageResult> {
     const run = this.store.workflowRun(runId);
@@ -695,6 +714,34 @@ export class WorkflowPipelineEngine {
       this.update(execution, { status: restoredStatus, currentPhase: priorPhase, activeEdgeIds, errorMessage: null, haltReason: null });
       return { run: execution.run, retryError: null };
     } catch (error) {
+      if (!controller.signal.aborted && error instanceof ReviewWorkspaceChangedError) {
+        const haltMessage = haltMessages.review_workspace_changed;
+        this.update(execution, {
+          status: 'halted',
+          currentPhase: 'halted',
+          haltReason: 'review_workspace_changed',
+          errorMessage: null,
+          activeEdgeIds: [],
+          loopTriggered: false,
+          finalReportMd: '## 终审报告\n\n' + haltMessage,
+        });
+        return { run: execution.run, retryError: haltMessage };
+      }
+      if (execution.reviewInvalidated) {
+        const retryError = controller.signal.aborted ? '重跑已中止' : apiError(error).message;
+        const detail = retryError + '；本轮审测结论已作废，请稳定工作区后重新审测';
+        const status: WorkflowRunStatus = controller.signal.aborted ? 'cancelled' : 'failed';
+        this.update(execution, {
+          status,
+          currentPhase: status,
+          haltReason: null,
+          errorMessage: detail,
+          activeEdgeIds: [],
+          loopTriggered: false,
+          finalReportMd: '## 终审报告\n\n' + detail,
+        });
+        return { run: execution.run, retryError };
+      }
       // 重跑失败或被中止：运行回到重跑前的终态，原有的失败原因保持不变。
       const retryError = controller.signal.aborted ? '重跑已中止' : apiError(error).message;
       this.update(execution, { status: priorStatus, currentPhase: priorPhase, activeEdgeIds });
@@ -713,7 +760,9 @@ export class WorkflowPipelineEngine {
     const sessionId = run.sessionId;
     // 与「启动流水线」一致：会话流水线未结束，或存在进行中的聊天轮次/协同任务时不得并发继续。
     this.assertIdle(sessionId);
-    if (!run.specMd && !run.tasksMd) throw new ApiError(40001, '该运行尚无规划产物（规格书/任务拆解），无法继续');
+    if (!run.specMd && !run.tasksMd && run.mode !== 'review_only') {
+      throw new ApiError(40001, '该运行尚无规划产物（规格书/任务拆解），无法继续');
+    }
     const extra = Math.max(0, Math.min(10, Math.floor(extraRounds) || 0));
     const raisedRounds = extra > 0 ? Math.min(12, run.maxRounds + extra) : run.maxRounds;
     // 继续不会执行任何阶段时明确报错，避免既不返工也不审测、却再落一份相同的终审报告。
@@ -774,7 +823,7 @@ export class WorkflowPipelineEngine {
         pendingIssues = review.issues.filter(unresolved);
       }
     } catch (error) {
-      outcome = controller.signal.aborted ? { status: 'cancelled' } : { status: 'failed', errorMessage: apiError(error).message };
+      outcome = failedRunEnd(error, controller.signal.aborted);
     }
     try {
       const { status, haltReason = null, errorMessage = null } = outcome;
@@ -784,7 +833,7 @@ export class WorkflowPipelineEngine {
         status === 'completed' ? '流水线完成，审测通过。' : haltMessage ? haltMessage
           : status === 'cancelled' ? '流水线已中止。' : '流水线执行失败。',
         errorMessage === haltMessage ? null : errorMessage,
-        execution.run.reviews.at(-1)?.summary,
+        ...(haltReason === 'review_workspace_changed' ? [] : [execution.run.reviews.at(-1)?.summary]),
         ...(execution.run.checkpointIds.length ? ['检查点：' + execution.run.checkpointIds.join('、')] : []),
       ].filter(Boolean).join('\n\n');
       const finalRun = execution.run;
@@ -1210,8 +1259,13 @@ export class WorkflowPipelineEngine {
       decision: 'rerun',
       detail: reviewRerunDetail(state),
     });
+    const staleIndex = execution.run.reviews.findLastIndex(item => item.round === review.round);
+    if (staleIndex >= 0) {
+      this.update(execution, {
+        reviews: execution.run.reviews.filter((_, index) => index !== staleIndex)
+      });
+    }
     return this.reviewRound(execution, review.round, {
-      replaceExisting: true,
       rerunReason: reviewRerunReason(state),
     });
   }
@@ -1225,121 +1279,169 @@ export class WorkflowPipelineEngine {
     const { manual = false, resume = false, replaceExisting = false, rerunReason } = options;
     const run = execution.run;
     const rootPath = this.store.workspace(run.workspaceId).rootPath;
-    const startingFingerprint = await captureWorkspaceFingerprint(rootPath);
     const checks = reviewChecks(run.graphSnapshot);
     const reviewerId = roleNodeId(run, 'reviewer');
     const implemented = run.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
     let from = implemented ? controlNodeId(run, 'merge') : undefined;
-    const reports: WorkflowReviewRound[] = [];
     const reviewInstructions =
         '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
         '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。' +
         '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。\n\n' +
         this.planContext(execution.run);
-    for (let index = 0; index < checks.length + 1; index++) {
-      const check = checks[index];
-      const nodeId = check?.id ?? reviewerId;
-      const title = check?.title ?? '综合审测';
-      this.update(execution, { status: 'reviewing', currentPhase: 'reviewing', round, loopTriggered: false,
-        activeEdgeIds: edgeIds(run, 'normal', [from], [nodeId]) });
-      const previousStage = resume && !replaceExisting ? [...execution.run.stages].reverse().find(item =>
-        item.phase === 'reviewing' && item.round === round && item.role === 'reviewer' && item.status === 'completed' &&
-        (item.nodeId === nodeId || (!item.nodeId && nodeId === reviewerId))) : undefined;
-      const stageWorkspaceCurrent = workspaceFingerprintsEqual(startingFingerprint ?? undefined, previousStage?.reviewWorkspaceFingerprint);
-      const missingWorkspaceProof = previousStage && (!previousStage.reviewWorkspaceFingerprint || !startingFingerprint);
-      const changedWorkspace = previousStage && previousStage.reviewWorkspaceFingerprint && startingFingerprint && !stageWorkspaceCurrent;
-      const trigger = rerunReason ?? (missingWorkspaceProof ? reviewRerunReason('unverified')
-        : changedWorkspace ? reviewRerunReason('changed')
-          : manual ? '手动重跑审测 · ' : resume && reports.length ? '恢复审测 · 已完成 ' + reports.length + ' 项'
-            : reports.length ? checks[reports.length - 1].title + ' 已提交结果'
-              : manual || !implemented ? '直接审查当前工作区' : run.stages.at(-1)?.phase === 'fixing' ? '返工后复查工作区' : '实现阶段已结束，开始只读检查');
-      let saved: WorkflowStageReviewResult | undefined = previousStage?.reviewResult && stageWorkspaceCurrent
-        ? {
-            passed: previousStage.reviewResult.passed,
-            summary: previousStage.reviewResult.summary,
-            issues: previousStage.reviewResult.issues
-          }
-        : undefined;
-      if (!saved && previousStage && !check && stageWorkspaceCurrent) {
-        const parsed = reviewJson(previousStage.output ?? previousStage.summary ?? '');
-        if (parsed) saved = { passed: parsed.passed, summary: parsed.summary, issues: parsed.issues };
-      }
-      if (resume && !replaceExisting) {
-        const label = '第 ' + round + ' 轮 · ' + title;
-        if (saved) {
-          this.noteRecoveryCheck(execution, {
-            kind: 'review',
-            label,
-            decision: 'reused',
-            detail: '工作区摘要未变，复用已完成结论',
-          });
-        } else if (previousStage) {
-          this.noteRecoveryCheck(execution, {
-            kind: 'review',
-            label,
-            decision: 'rerun',
-            detail: missingWorkspaceProof ? reviewRerunDetail('unverified')
-              : changedWorkspace ? reviewRerunDetail('changed') : '已保存结论不可复用，重新只读审测',
-          });
-        } else {
-          this.noteRecoveryCheck(execution, {
-            kind: 'review',
-            label,
-            decision: 'rerun',
-            detail: '审测尚未完成，继续执行只读检查',
-          });
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const startingFingerprint = await captureWorkspaceFingerprint(rootPath);
+      const reports: WorkflowReviewRound[] = [];
+      const attemptResults = new Map<string, WorkflowReviewRound>();
+      const attemptStageIds: string[] = [];
+      from = implemented ? controlNodeId(run, 'merge') : undefined;
+      const automaticTrigger = attempt === 2
+        ? '自动重试 · 审测期间工作区发生变化，重新只读检查' : undefined;
+      for (let index = 0; index < checks.length + 1; index++) {
+        const check = checks[index];
+        const nodeId = check?.id ?? reviewerId;
+        const title = check?.title ?? '综合审测';
+        this.update(execution, { status: 'reviewing', currentPhase: 'reviewing', round, loopTriggered: false,
+          activeEdgeIds: edgeIds(run, 'normal', [from], [nodeId]) });
+        const previousStage = resume && !replaceExisting && attempt === 1
+          ? [...execution.run.stages].reverse().find(item =>
+            item.phase === 'reviewing' && item.round === round && item.role === 'reviewer' && item.status === 'completed' &&
+            (item.nodeId === nodeId || (!item.nodeId && nodeId === reviewerId))) : undefined;
+        const stageWorkspaceCurrent = workspaceFingerprintsEqual(startingFingerprint ?? undefined, previousStage?.reviewWorkspaceFingerprint);
+        const missingWorkspaceProof = previousStage && (!previousStage.reviewWorkspaceFingerprint || !startingFingerprint);
+        const changedWorkspace = previousStage && previousStage.reviewWorkspaceFingerprint && startingFingerprint && !stageWorkspaceCurrent;
+        const trigger = automaticTrigger ? automaticTrigger + ' · ' + title
+          : rerunReason ?? (missingWorkspaceProof ? reviewRerunReason('unverified')
+            : changedWorkspace ? reviewRerunReason('changed')
+              : manual ? '手动重跑审测 · ' : resume && reports.length ? '恢复审测 · 已完成 ' + reports.length + ' 项'
+                : reports.length ? checks[reports.length - 1].title + ' 已提交结果'
+                  : manual || !implemented ? '直接审查当前工作区' : run.stages.at(-1)?.phase === 'fixing' ? '返工后复查工作区' : '实现阶段已结束，开始只读检查');
+        let saved: WorkflowStageReviewResult | undefined = previousStage?.reviewResult && stageWorkspaceCurrent
+          ? {
+              passed: previousStage.reviewResult.passed,
+              summary: previousStage.reviewResult.summary,
+              issues: previousStage.reviewResult.issues
+            }
+          : undefined;
+        if (!saved && previousStage && !check && stageWorkspaceCurrent) {
+          const parsed = reviewJson(previousStage.output ?? previousStage.summary ?? '');
+          if (parsed) saved = { passed: parsed.passed, summary: parsed.summary, issues: parsed.issues };
         }
-      }
-      if (saved) {
-        reports.push({ ...saved, round, finishedAt: previousStage?.finishedAt ?? now() });
+        if (resume && !replaceExisting && attempt === 1) {
+          const label = '第 ' + round + ' 轮 · ' + title;
+          if (saved) {
+            this.noteRecoveryCheck(execution, {
+              kind: 'review',
+              label,
+              decision: 'reused',
+              detail: '工作区摘要未变，复用已完成结论',
+            });
+          } else if (previousStage) {
+            this.noteRecoveryCheck(execution, {
+              kind: 'review',
+              label,
+              decision: 'rerun',
+              detail: missingWorkspaceProof ? reviewRerunDetail('unverified')
+                : changedWorkspace ? reviewRerunDetail('changed') : '已保存结论不可复用，重新只读审测',
+            });
+          } else {
+            this.noteRecoveryCheck(execution, {
+              kind: 'review',
+              label,
+              decision: 'rerun',
+              detail: '审测尚未完成，继续执行只读检查',
+            });
+          }
+        }
+        if (saved) {
+          attemptStageIds.push(previousStage!.id);
+          reports.push({ ...saved, round, finishedAt: previousStage?.finishedAt ?? now() });
+          from = nodeId;
+          continue;
+        }
+        const instructions = (check ? '只读专项审查【' + title + '】。只针对以下要求报告问题，禁止修改工作区。\n' +
+          check.prompt + '\n\n' : '') + reviewInstructions;
+        let task;
+        try {
+          task = await this.runReadOnlyStageWithRetry(execution, 'reviewing', 'reviewer', instructions,
+            '审测代理未输出审测结果', invalidReviewHint, { nodeId, trigger });
+        } catch (error) {
+          if (check) throw new ApiError(50001, title + '未完成：' + apiError(error).message);
+          throw error;
+        }
+        const result = parseReview(task.summary!, execution.run);
+        const stage = execution.run.stages.findLast(item => item.taskId === task.id)!;
+        if (checks.length) {
+          result.passed = result.passed && !result.issues.some(unresolved);
+          result.issues = result.issues.map((issue, index) => ({ ...issue, sourceNodeId: nodeId, sourceTitle: title,
+            id: nodeId + '/' + index + '/' + issue.id }));
+          result.summary = '【' + title + ' · ' + (result.passed ? '通过' : '未通过') + '】' + result.summary;
+        }
+        attemptStageIds.push(stage.id);
+        attemptResults.set(stage.id, result);
         from = nodeId;
-        continue;
+        reports.push(result);
       }
-      const instructions = (check ? '只读专项审查【' + title + '】。只针对以下要求报告问题，禁止修改工作区。\n' +
-        check.prompt + '\n\n' : '') + reviewInstructions;
-      let task;
-      try {
-        task = await this.runReadOnlyStageWithRetry(execution, 'reviewing', 'reviewer', instructions,
-          '审测代理未输出审测结果', invalidReviewHint, { nodeId, trigger });
-      } catch (error) {
-        if (check) throw new ApiError(50001, title + '未完成：' + apiError(error).message);
-        throw error;
+      const endingFingerprint = await captureWorkspaceFingerprint(rootPath);
+      const workspaceChanged = Boolean(startingFingerprint && endingFingerprint &&
+        !workspaceFingerprintsEqual(startingFingerprint, endingFingerprint));
+      if (workspaceChanged) {
+        const detail = attempt === 1
+          ? '本轮结论作废：审测期间工作区发生变化，已保留当前文件并自动重新只读检查。'
+          : '本轮结论作废：审测期间工作区再次发生变化，已暂停交付；请完成编辑后重新审测。';
+        this.invalidateReviewAttempt(execution, attemptStageIds, detail);
+        const reviewsWithoutInvalidRound = execution.run.reviews.filter(item => item.round !== round);
+        if (reviewsWithoutInvalidRound.length !== execution.run.reviews.length) {
+          this.update(execution, { reviews: reviewsWithoutInvalidRound });
+        }
+        if (attempt === 1) continue;
+        throw new ReviewWorkspaceChangedError();
       }
-      const result = parseReview(task.summary!, execution.run);
-      const stage = execution.run.stages.findLast(item => item.taskId === task.id)!;
-      if (checks.length) {
-        result.passed = result.passed && !result.issues.some(unresolved);
-        this.updateStage(execution, stage.id, { reviewPassed: result.passed, summary: result.summary.slice(0, 2000) });
-        result.issues = result.issues.map((issue, index) => ({ ...issue, sourceNodeId: nodeId, sourceTitle: title,
-          id: nodeId + '/' + index + '/' + issue.id }));
-        result.summary = '【' + title + ' · ' + (result.passed ? '通过' : '未通过') + '】' + result.summary;
-        this.updateStage(execution, stage.id, {
+      const workspaceFingerprint = workspaceFingerprintsEqual(startingFingerprint ?? undefined, endingFingerprint ?? undefined)
+        ? endingFingerprint ?? undefined : undefined;
+      const stages = execution.run.stages.map(stage => {
+        const result = attemptResults.get(stage.id);
+        if (!result) return stage;
+        return {
+          ...stage,
+          reviewPassed: checks.length ? result.passed : result.passed && !result.issues.some(unresolved),
+          summary: result.summary.slice(0, 2000),
           reviewResult: { passed: result.passed, summary: result.summary, issues: result.issues },
           ...(startingFingerprint && { reviewWorkspaceFingerprint: startingFingerprint })
-        });
-      } else {
-        this.updateStage(execution, stage.id, {
-          reviewPassed: result.passed && !result.issues.some(unresolved),
-          reviewResult: { passed: result.passed, summary: result.summary, issues: result.issues },
-          ...(startingFingerprint && { reviewWorkspaceFingerprint: startingFingerprint })
-        });
-      }
-      from = nodeId;
-      reports.push(result);
+        };
+      });
+      if (attemptResults.size) this.update(execution, { stages });
+      const review: WorkflowReviewRound = checks.length ? {
+        round, passed: reports.every(item => item.passed), summary: reports.map(item => item.summary).join('\n'),
+        issues: reports.flatMap(item => item.issues), ...(workspaceFingerprint && { workspaceFingerprint }), finishedAt: now(),
+      } : { ...reports[0], ...(workspaceFingerprint && { workspaceFingerprint }) };
+      const replaceIndex = replaceExisting ? execution.run.reviews.findLastIndex(item => item.round === round) : -1;
+      const reviews = replaceIndex >= 0
+        ? execution.run.reviews.map((item, index) => index === replaceIndex ? review : item)
+        : [...execution.run.reviews, review];
+      this.update(execution, { reviews });
+      return review;
     }
-    const endingFingerprint = await captureWorkspaceFingerprint(rootPath);
-    const workspaceFingerprint = workspaceFingerprintsEqual(startingFingerprint ?? undefined, endingFingerprint ?? undefined)
-      ? endingFingerprint ?? undefined : undefined;
-    const review: WorkflowReviewRound = checks.length ? {
-      round, passed: reports.every(item => item.passed), summary: reports.map(item => item.summary).join('\n'),
-      issues: reports.flatMap(item => item.issues), ...(workspaceFingerprint && { workspaceFingerprint }), finishedAt: now(),
-    } : { ...reports[0], ...(workspaceFingerprint && { workspaceFingerprint }) };
-    const replaceIndex = replaceExisting ? execution.run.reviews.findLastIndex(item => item.round === round) : -1;
-    const reviews = replaceIndex >= 0
-      ? execution.run.reviews.map((item, index) => index === replaceIndex ? review : item)
-      : [...execution.run.reviews, review];
-    this.update(execution, { reviews });
-    return review;
+    throw new ApiError(50001, '审测期间工作区持续变化，无法生成可交付结论');
+  }
+
+  private invalidateReviewAttempt(execution: Execution, stageIds: string[], detail: string) {
+    execution.reviewInvalidated = true;
+    const targets = new Set(stageIds);
+    if (!targets.size) return;
+    this.update(execution, {
+      stages: execution.run.stages.map(stage => {
+        if (!targets.has(stage.id)) return stage;
+        const summary = [stage.summary.trim(), detail].filter(Boolean).join('\n\n').slice(0, 2400);
+        return {
+          ...stage,
+          reviewPassed: false,
+          reviewInvalidated: true,
+          reviewResult: undefined,
+          reviewWorkspaceFingerprint: undefined,
+          summary
+        };
+      })
+    });
   }
 
   /**
@@ -1622,7 +1724,7 @@ export class WorkflowPipelineEngine {
     try {
       outcome = await this.runPhases(execution);
     } catch (error) {
-      outcome = execution.controller.signal.aborted ? { status: 'cancelled' } : { status: 'failed', errorMessage: apiError(error).message };
+      outcome = failedRunEnd(error, execution.controller.signal.aborted);
     }
     await this.finishExecution(execution, outcome);
   }
@@ -1634,7 +1736,7 @@ export class WorkflowPipelineEngine {
     try {
       outcome = await this.resumePhases(execution, interruptedPhase);
     } catch (error) {
-      outcome = execution.controller.signal.aborted ? { status: 'cancelled' } : { status: 'failed', errorMessage: apiError(error).message };
+      outcome = failedRunEnd(error, execution.controller.signal.aborted);
     }
     await this.finishExecution(execution, outcome);
   }
@@ -1662,7 +1764,7 @@ export class WorkflowPipelineEngine {
         status === 'completed' ? '流水线完成，审测通过。' : haltMessage ? haltMessage
           : status === 'cancelled' ? '流水线已中止。' : '流水线执行失败。',
         errorMessage === haltMessage ? null : errorMessage,
-        execution.run.reviews.at(-1)?.summary,
+        ...(haltReason === 'review_workspace_changed' ? [] : [execution.run.reviews.at(-1)?.summary]),
         ...(execution.run.checkpointIds.length ? ['检查点：' + execution.run.checkpointIds.join('、')] : []),
       ].filter(Boolean).join('\n\n');
       this.active.delete(sessionId);
