@@ -2007,6 +2007,8 @@ export interface CreaOneHostBridge {
   /** 同步界面里的审批通知偏好，供窗口隐藏期间主进程独立提醒。 */
   setApprovalNotifications?(enabled: boolean): Promise<boolean>;
   notifyApproval?(): Promise<boolean>;
+  /** 同步后台任务完成或失败通知偏好，供窗口隐藏、最小化或失焦时由主进程独立提醒。 */
+  setTaskNotifications?(enabled: boolean): Promise<boolean>;
   notifyStorage?(): Promise<boolean>;
   notificationStatus?(): Promise<NotificationStatus>;
   copyText?(text: string): Promise<boolean>;

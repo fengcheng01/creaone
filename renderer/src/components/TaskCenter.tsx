@@ -39,6 +39,7 @@ const labels = {
 };
 const order = Object.keys(labels) as Status[];
 const notificationKey = "creaone.notifyApprovals";
+const taskNotificationKey = "creaone.notifyTaskResults";
 type TaskCenterView = "current" | "history";
 
 function HistoryTrend({ points }: { points: TaskHistoryTrendPoint[] }) {
@@ -160,6 +161,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [queueBusy, setQueueBusy] = useState<{ sessionId: string; action: string } | null>(null);
   const [queueEditing, setQueueEditing] = useState<{ sessionId: string; itemId: string; content: string } | null>(null);
   const [notify, setNotify] = useState(() => localStorage.getItem(notificationKey) === "1");
+  const [taskNotify, setTaskNotify] = useState(() => localStorage.getItem(taskNotificationKey) === "1");
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
   const [target, setTarget] = useState<SessionActivity | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -178,6 +180,10 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     void window.creaoneHost?.setApprovalNotifications?.(notify).catch(() => false);
   }, [notify]);
+
+  useEffect(() => {
+    void window.creaoneHost?.setTaskNotifications?.(taskNotify).catch(() => false);
+  }, [taskNotify]);
 
   useEffect(() => {
     if (!online) {
@@ -747,12 +753,20 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             <span>{view === "current" ? "每个会话显示最近一次任务"
               : history?.truncated ? "仅保留所选范围内最近 200 条已结束任务"
                 : "仅统计所选范围内已结束任务"}</span>
-            {window.creaoneHost?.notifyApproval && <label>
-              <input type="checkbox" checked={notify} onChange={(event) => {
-                setNotify(event.target.checked);
-                localStorage.setItem(notificationKey, event.target.checked ? "1" : "0");
-              }} />后台待确认时发送桌面通知
-            </label>}
+            <div className="task-notification-options">
+              {window.creaoneHost?.setApprovalNotifications && <label>
+                <input type="checkbox" checked={notify} onChange={(event) => {
+                  setNotify(event.target.checked);
+                  localStorage.setItem(notificationKey, event.target.checked ? "1" : "0");
+                }} />后台待确认时发送桌面通知
+              </label>}
+              {window.creaoneHost?.setTaskNotifications && <label>
+                <input type="checkbox" checked={taskNotify} onChange={(event) => {
+                  setTaskNotify(event.target.checked);
+                  localStorage.setItem(taskNotificationKey, event.target.checked ? "1" : "0");
+                }} />后台任务完成或失败时发送桌面通知
+              </label>}
+            </div>
           </footer>
         </div>}
       </dialog>

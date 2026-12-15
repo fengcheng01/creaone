@@ -33,6 +33,16 @@
   gap: 6px;
 }
 .task-dialog header, .task-dialog footer { justify-content: space-between; padding: 14px 20px; }
+.task-dialog footer { flex-wrap: wrap; row-gap: 8px; }
+.task-notification-options {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-left: auto;
+}
+.task-notification-options label { white-space: nowrap; }
 .task-dialog h2 { font-size: 17px; font-weight: 600; }
 .task-view-tabs { display: flex; gap: 4px; padding: 0 18px 10px; }
 .task-view-tabs button, .task-history-controls button {

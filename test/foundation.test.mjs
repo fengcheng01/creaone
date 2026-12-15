@@ -333,7 +333,7 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
       ipcRenderer,
     };
   } });
-  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'diagnoseProcesses', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'onActivityChanged', 'onTraySleepPrepare', 'openExternal', 'pickDirectory', 'revealStorageEntry', 'saveDiffAs', 'saveVersionAs', 'setApprovalNotifications', 'setGlobalShortcut', 'windowControl']);
+  assert.deepEqual(Object.keys(bridge).sort(), ['cancelUpdateDownload', 'copyText', 'deliverable', 'diagnoseProcesses', 'downloadUpdate', 'exportWorkbookFilters', 'getPlatformInfo', 'getRuntimeConfig', 'importWorkbookFilters', 'installUpdate', 'notificationStatus', 'notifyApproval', 'notifyStorage', 'onActivityChanged', 'onTraySleepPrepare', 'openExternal', 'pickDirectory', 'revealStorageEntry', 'saveDiffAs', 'saveVersionAs', 'setApprovalNotifications', 'setGlobalShortcut', 'setTaskNotifications', 'windowControl']);
   assert.deepEqual(bridge.diagnoseProcesses(), ['creaone:diagnose-processes']);
   assert.deepEqual(bridge.saveVersionAs('s', 'a.txt', 'v', 'h'), ['creaone:save-version-as', 's', 'a.txt', 'v', 'h']);
   assert.deepEqual(bridge.saveDiffAs('s', 'a.xlsx', 'v', 'h', 'c'), ['creaone:save-diff-as', 's', 'a.xlsx', 'v', 'h', 'c']);
@@ -343,6 +343,7 @@ test('沙盒 preload 在精简的 CommonJS 环境只暴露约定的 IPC 方法',
   assert.deepEqual(bridge.deliverable('s', 'a.txt', 'preview'), ['creaone:deliverable', 's', 'a.txt', 'preview']);
   assert.deepEqual(bridge.windowControl('minimize'), ['creaone:window', 'minimize']);
   assert.deepEqual(bridge.setApprovalNotifications(true), ['creaone:approval-notifications', true]);
+  assert.deepEqual(bridge.setTaskNotifications(true), ['creaone:task-notifications', true]);
   assert.deepEqual(bridge.notificationStatus(), ['creaone:notification-status']);
   assert.deepEqual(bridge.copyText('筛选结果'), ['creaone:copy-text', '筛选结果']);
   assert.deepEqual(bridge.notifyApproval(), ['creaone:notify-approval']);

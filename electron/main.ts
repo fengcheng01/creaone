@@ -26,6 +26,7 @@ import type { UpdateInstaller } from './update-installer.ts';
 import { createTrayLowMemoryController } from './tray-low-memory.ts';
 import type { TrayLowMemoryController } from './tray-low-memory.ts';
 import { ApprovalReminderState } from './approval-reminders.ts';
+import { TaskReminderState } from './task-reminders.ts';
 
 let window: BrowserWindow | undefined;
 let windowCreating: Promise<BrowserWindow> | undefined;
@@ -40,6 +41,9 @@ let lastWindowMaximized = false;
 let approvalNotificationsEnabled = false;
 let approvalReminders: ApprovalReminderState | undefined;
 let approvalNotifyTimer: NodeJS.Timeout | undefined;
+let taskNotificationsEnabled = false;
+let taskReminders: TaskReminderState | undefined;
+let taskNotifyTimer: NodeJS.Timeout | undefined;
 let activityChangeTimer: NodeJS.Timeout | undefined;
 let metricsTraceTimer: NodeJS.Timeout | undefined;
 let unsubscribeRuntimeActivity: (() => void) | undefined;
@@ -217,6 +221,7 @@ async function createWorkbenchWindow() {
     });
     window = target;
     monitorWorkbench(target);
+    target.on('focus', () => markTaskWorkbenchActive());
     // 打包版的工作台窗口没有可见菜单栏，开发者工具开启时自动弹出，之后可用快捷键开关。
     if (devTools && !dev) attachDevTools(target.webContents, process.platform);
     target.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -252,6 +257,7 @@ async function createWorkbenchWindow() {
 function showWindow() {
   trayLowMemory?.resume();
   approvalReminders?.markVisible();
+  markTaskWorkbenchActive();
   if (quitting) return;
   const existing = window;
   if (existing && !existing.isDestroyed()) {
@@ -351,6 +357,41 @@ function syncApprovalReminders() {
   approvalNotifyTimer.unref();
 }
 
+function taskWorkbenchBackground() {
+  const target = window;
+  return !target || target.isDestroyed() || !target.isVisible() || target.isMinimized() || !target.isFocused();
+}
+
+function clearTaskNotifyTimer() {
+  if (!taskNotifyTimer) return;
+  clearTimeout(taskNotifyTimer);
+  taskNotifyTimer = undefined;
+}
+
+function markTaskWorkbenchActive() {
+  taskReminders?.markActive();
+  clearTaskNotifyTimer();
+}
+
+function syncTaskReminders(result?: { key: string; outcome: 'completed' | 'failed' }) {
+  if (!taskReminders) return;
+  const background = taskWorkbenchBackground();
+  if (result) taskReminders.record(result.key, result.outcome, background, taskNotificationsEnabled);
+  if (!taskReminders.shouldNotify(background, taskNotificationsEnabled) || taskNotifyTimer) return;
+  taskNotifyTimer = setTimeout(() => {
+    taskNotifyTimer = undefined;
+    const stillBackground = taskWorkbenchBackground();
+    if (!taskReminders?.shouldNotify(stillBackground, taskNotificationsEnabled)) {
+      if (!stillBackground || !taskNotificationsEnabled) taskReminders?.markActive();
+      return;
+    }
+    const body = taskReminders.notificationBody();
+    taskReminders.acknowledge();
+    showSystemNotification(body);
+  }, 160);
+  taskNotifyTimer.unref();
+}
+
 function trusted(event: IpcMainInvokeEvent) {
   const frame = event.senderFrame;
   if (!window || event.sender !== window.webContents || !frame || frame !== window.webContents.mainFrame) {
@@ -395,6 +436,12 @@ function setupIpc() {
   ipcMain.handle('creaone:notify-approval', event => {
     trusted(event);
     return showSystemNotification('有任务等待确认，请打开任务中心查看。');
+  });
+  ipcMain.handle('creaone:task-notifications', (event, enabled: unknown) => {
+    trusted(event);
+    taskNotificationsEnabled = enabled === true;
+    if (!taskNotificationsEnabled) markTaskWorkbenchActive();
+    return true;
   });
   ipcMain.handle('creaone:notify-storage', event => {
     trusted(event);
@@ -632,8 +679,10 @@ async function bootstrap() {
     }),
   });
   approvalReminders = new ApprovalReminderState(runtime.pendingApprovalIds());
+  taskReminders = new TaskReminderState();
   unsubscribeRuntimeActivity = runtime.subscribeActivity(change => {
     if (change.approvalsChanged) syncApprovalReminders();
+    if (change.taskResult) syncTaskReminders(change.taskResult);
     if (window && !window.isDestroyed()) scheduleActivityChanged();
   });
 
@@ -669,6 +718,7 @@ if (!app.requestSingleInstanceLock()) {
     unsubscribeRuntimeActivity?.();
     if (activityChangeTimer) clearTimeout(activityChangeTimer);
     if (approvalNotifyTimer) clearTimeout(approvalNotifyTimer);
+    if (taskNotifyTimer) clearTimeout(taskNotifyTimer);
     if (metricsTraceTimer) clearInterval(metricsTraceTimer);
     pendingTraySleep?.finish(false);
     void (async () => {

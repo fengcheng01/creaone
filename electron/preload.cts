@@ -38,6 +38,7 @@ const bridge: Host = {
   },
   setApprovalNotifications: enabled => ipcRenderer.invoke('creaone:approval-notifications', enabled),
   notifyApproval: () => ipcRenderer.invoke('creaone:notify-approval'),
+  setTaskNotifications: enabled => ipcRenderer.invoke('creaone:task-notifications', enabled),
   notifyStorage: () => ipcRenderer.invoke('creaone:notify-storage'),
   notificationStatus: () => ipcRenderer.invoke('creaone:notification-status'),
   copyText: text => ipcRenderer.invoke('creaone:copy-text', text),

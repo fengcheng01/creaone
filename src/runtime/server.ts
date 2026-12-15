@@ -5,6 +5,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
+import { TaskResultTracker } from './activity-results.ts';
+import type { TaskResultSignal } from './activity-results.ts';
 import { resolveDeliverable } from './deliverables.ts';
 import { listenLoopback } from '../platform/loopback.ts';
 import { dataHome, fileInfo, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
@@ -96,7 +98,7 @@ export interface Runtime {
   /** 轻量返回当前待审批 ID，供托盘隐藏期间去重提醒，不查询数据库。 */
   pendingApprovalIds(): string[];
   /** 任务状态或审批发生可观察变化时通知桌面宿主，不携带高频流式正文。 */
-  subscribeActivity(listener: (change: { approvalsChanged: boolean }) => void): () => void;
+  subscribeActivity(listener: (change: ActivityChange) => void): () => void;
   saveVersionAs(sid: string, path: string, version: string, digest: string, destination: string): Promise<void>;
   saveDiffAs(sid: string, path: string, version: string, versionHash: string, currentHash: string,
     destination: string, base?: string, sheet?: string, query?: string, fields?: VersionDiffExportField[],
@@ -108,6 +110,11 @@ export interface Runtime {
   resolveStorageEntry(area: 'attachments' | 'exports', path: string): string;
   deliverable(sessionId: string, path: string): ReturnType<typeof resolveDeliverable>;
   close(): Promise<void>;
+}
+
+export interface ActivityChange {
+  approvalsChanged: boolean;
+  taskResult?: TaskResultSignal;
 }
 
 function send(res: ServerResponse, data: unknown, error?: ApiError, status = error?.status ?? 200) {
@@ -208,21 +215,22 @@ export async function startRuntime({
   let storageCleanupPending = false;
   const attachments = new AttachmentStore(home);
   const streams = new EventStreams();
-  const activityListeners = new Set<(change: { approvalsChanged: boolean }) => void>();
+  const activityListeners = new Set<(change: ActivityChange) => void>();
+  const taskResults = new TaskResultTracker();
   const activityEvents = new Set<keyof StreamEvents>([
     'queue_changed', 'workflow_updated', 'task_dispatched', 'task_completed', 'task_merged', 'task_discarded',
     'turn_started', 'turn_completed', 'turn_error', 'turn_metrics', 'approval_required', 'approval_resolved',
     'snapshot_created', 'session_title_updated', 'harness_switched',
   ]);
-  const emitActivity = (approvalsChanged = false) => {
+  const emitActivity = (approvalsChanged = false, taskResult?: TaskResultSignal) => {
     for (const listener of activityListeners) {
-      try { listener({ approvalsChanged }); } catch { /* 宿主订阅失败不影响运行时事件 */ }
+      try { listener({ approvalsChanged, ...(taskResult ? { taskResult } : {}) }); } catch { /* 宿主订阅失败不影响运行时事件 */ }
     }
   };
   const publishAll: Publish = (type, data, replayTurnId, eventId) => {
     streams.publish(type, data, replayTurnId, eventId);
     if (activityEvents.has(type) || (type === 'tool_result' && 'ok' in data && data.ok === false)) {
-      emitActivity(type === 'approval_required' || type === 'approval_resolved');
+      emitActivity(type === 'approval_required' || type === 'approval_resolved', taskResults.accept(type, data));
     }
   };
   const snapshots = new Snapshots(store, home);
