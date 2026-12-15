@@ -253,7 +253,8 @@ test('旧版 SQLite 运行记录升级后可读，旧表单设置用于生成默
   });
   original.close();
   const legacy = new DatabaseSync(join(data, 'creaone.sqlite'));
-  legacy.exec('ALTER TABLE workflow_runs DROP COLUMN graph_snapshot_json; ALTER TABLE workflow_runs DROP COLUMN runtime_visual_json');
+  legacy.exec('ALTER TABLE workflow_runs DROP COLUMN graph_snapshot_json; ALTER TABLE workflow_runs DROP COLUMN runtime_visual_json; ' +
+    'ALTER TABLE workflow_runs DROP COLUMN recovery_records_json');
   profileSnapshot.presetId = 'claude-codex';
   profileSnapshot.roles.reviewer.extraPrompt = '旧配置';
   legacy.prepare("INSERT INTO app_settings VALUES ('orchestration_profile', ?)").run(JSON.stringify(profileSnapshot));

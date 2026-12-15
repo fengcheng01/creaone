@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   WORKFLOW_INTERRUPTED_MESSAGE,
+  workflowRecoveryDecisionLabel,
+  workflowRecoveryHistoryMarkdown,
+  workflowRecoveryOutcomeLabel,
   workflowRecoveryPlan,
   workflowRunInterrupted
 } from "../../common/workflow-recovery.ts";
@@ -214,4 +217,70 @@ test("下一轮审测已开始时不再回看上一轮返工", () => {
   assert.equal(plan.action, "review");
   assert.equal(plan.pending.some(item => item.id.startsWith("fixing-")), false);
   assert.ok(plan.pending.some(item => item.id.startsWith("2-")));
+});
+
+test("恢复清单会提示审测结论的工作区新鲜度边界", () => {
+  const verified = workflowRecoveryPlan(sampleRun({
+    mode: "review_only",
+    currentPhase: "reviewing",
+    round: 1,
+    maxRounds: 1,
+    reviews: [{
+      round: 1,
+      passed: true,
+      summary: "通过",
+      issues: [],
+      workspaceFingerprint: { digest: "a".repeat(64), files: 2, bytes: 120 },
+      finishedAt: "2026-12-15T10:02:00.000Z"
+    }]
+  }));
+  assert.match(verified.warnings.join("\n"), /核对工作区摘要/u);
+  assert.match(verified.pending.find(item => item.id === "settle-1").detail, /未变化就复用结论/u);
+  assert.match(verified.completed.find(item => item.id === "1-reviewer").detail, /恢复时复核工作区/u);
+
+  const legacy = workflowRecoveryPlan(sampleRun({
+    mode: "review_only",
+    currentPhase: "reviewing",
+    round: 1,
+    maxRounds: 1,
+    reviews: [{
+      round: 1,
+      passed: true,
+      summary: "通过",
+      issues: [],
+      finishedAt: "2026-12-15T10:02:00.000Z"
+    }]
+  }));
+  assert.match(legacy.warnings.join("\n"), /缺少工作区摘要/u);
+  assert.match(legacy.pending.find(item => item.id === "settle-1").detail, /先重新只读审测/u);
+});
+
+test("恢复记录可导出每次复用的阶段、重跑原因与最终结果", () => {
+  const record = {
+    id: "recovery-1",
+    startedAt: "2026-12-15T11:00:00.000Z",
+    finishedAt: "2026-12-15T11:01:00.000Z",
+    sourcePhase: "reviewing",
+    sourcePhaseLabel: "只读审测",
+    action: "settle",
+    actionLabel: "结算审测结果",
+    summary: "上次运行在「只读审测」阶段中断，已保留 2 项进度。",
+    warnings: ["第 1 轮审测会先核对工作区摘要。"],
+    checks: [
+      { id: "check-1", kind: "review", label: "第 1 轮审测", decision: "rerun", detail: "审测后工作区已变化" },
+      { id: "check-2", kind: "implement", label: "前端实现", decision: "reused", detail: "文件摘要一致" }
+    ],
+    outcome: "completed"
+  };
+  const run = sampleRun({ recoveryRecords: [record] });
+  const markdown = workflowRecoveryHistoryMarkdown(run);
+  assert.match(markdown, /## 恢复记录/u);
+  assert.match(markdown, /结算审测结果/u);
+  assert.match(markdown, /重新执行 · 第 1 轮审测：审测后工作区已变化/u);
+  assert.match(markdown, /复用 · 前端实现：文件摘要一致/u);
+  assert.match(markdown, /提示：第 1 轮审测会先核对工作区摘要/u);
+  assert.equal(workflowRecoveryOutcomeLabel(record), "已完成");
+  assert.equal(workflowRecoveryOutcomeLabel({ ...record, outcome: "interrupted" }), "再次中断");
+  assert.equal(workflowRecoveryDecisionLabel("approval"), "重新确认");
+  assert.equal(workflowRecoveryHistoryMarkdown(sampleRun()), "");
 });

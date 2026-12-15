@@ -33,7 +33,7 @@ export const WorkflowRecoveryPanel: React.FC<WorkflowRecoveryPanelProps> = ({
         <div>
           <span className="workflow-recovery-kicker">🧭 运行中断恢复</span>
           <strong>{plan.summary}</strong>
-          <p>恢复前会核对已完成阶段的文件指纹。已确认落盘的步骤会跳过，需要写入或审批的步骤会重新走权限门禁。</p>
+          <p>恢复前会核对实现文件与审测时的摘要。未变化的阶段和结论会复用，内容改变或无法确认时会重新执行；写入与审批仍走权限门禁。</p>
         </div>
         {onRecover && (
           <button

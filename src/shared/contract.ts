@@ -557,12 +557,42 @@ export interface WorkflowReviewRound {
   summary: string;
   issues: WorkflowReviewIssue[];
   rawOutput?: string;
+  workspaceFingerprint?: WorkflowWorkspaceFingerprint;
   finishedAt: string;
 }
 export interface WorkflowStageReviewResult {
   passed: boolean;
   summary: string;
   issues: WorkflowReviewIssue[];
+}
+export interface WorkflowWorkspaceFingerprint {
+  digest: string;
+  files: number;
+  bytes: number;
+}
+export type WorkflowRecoveryAction = 'plan' | 'approval' | 'implement' | 'fix' | 'review' | 'settle';
+export type WorkflowRecoveryDecision = 'reused' | 'rerun' | 'approval';
+export type WorkflowRecoveryOutcome = 'completed' | 'halted' | 'failed' | 'cancelled' | 'interrupted';
+export interface WorkflowRecoveryCheck {
+  id: string;
+  kind: 'plan' | 'approval' | 'implement' | 'fix' | 'review';
+  label: string;
+  decision: WorkflowRecoveryDecision;
+  detail: string;
+}
+/** 一次恢复操作的持久化决策记录，供运行抽屉和导出核对复用、重跑与重新审批的原因。 */
+export interface WorkflowRecoveryRecord {
+  id: string;
+  startedAt: string;
+  finishedAt?: string;
+  sourcePhase: string;
+  sourcePhaseLabel: string;
+  action: WorkflowRecoveryAction;
+  actionLabel: string;
+  summary: string;
+  warnings: string[];
+  checks: WorkflowRecoveryCheck[];
+  outcome?: WorkflowRecoveryOutcome;
 }
 export interface WorkflowFileFingerprint {
   filePath: string;
@@ -608,6 +638,7 @@ export interface WorkflowStageRecord {
   changeApplied?: boolean;
   fileFingerprints?: WorkflowFileFingerprint[];
   reviewResult?: WorkflowStageReviewResult;
+  reviewWorkspaceFingerprint?: WorkflowWorkspaceFingerprint;
 }
 export interface WorkflowRun {
   id: string;
@@ -634,6 +665,7 @@ export interface WorkflowRun {
   graphSnapshot?: WorkflowGraphRecord;
   activeEdgeIds?: string[];
   loopTriggered?: boolean;
+  recoveryRecords?: WorkflowRecoveryRecord[];
 }
 
 /** 设置或清除单模型上下文窗口覆盖（tokens=0 清空恢复自动解析） */

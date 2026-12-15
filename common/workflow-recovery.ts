@@ -1,11 +1,14 @@
 import {
+  type WorkflowRecoveryAction,
+  type WorkflowRecoveryDecision,
+  type WorkflowRecoveryRecord,
   type WorkflowReviewIssue,
   type WorkflowRun,
   type WorkflowStageRecord
 } from '../src/shared/contract.ts';
 import { fixTargets, participants, reviewChecks, type Implementer } from './workflow-routing.ts';
 
-export type WorkflowRecoveryAction = 'plan' | 'approval' | 'implement' | 'fix' | 'review' | 'settle';
+export type { WorkflowRecoveryAction };
 export type WorkflowRecoveryItemState = 'completed' | 'pending';
 export const WORKFLOW_INTERRUPTED_MESSAGE = '运行时退出，流水线已中止';
 
@@ -34,6 +37,43 @@ export interface WorkflowRecoveryPlan {
   artifacts: WorkflowRecoveryArtifacts;
   warnings: string[];
   requiresApproval: boolean;
+}
+
+export function workflowRecoveryDecisionLabel(decision: WorkflowRecoveryDecision) {
+  if (decision === 'reused') return '复用';
+  if (decision === 'rerun') return '重新执行';
+  return '重新确认';
+}
+
+export function workflowRecoveryOutcomeLabel(record: WorkflowRecoveryRecord) {
+  switch (record.outcome) {
+    case 'completed': return '已完成';
+    case 'halted': return '已停止';
+    case 'failed': return '失败';
+    case 'cancelled': return '已取消';
+    case 'interrupted': return '再次中断';
+    default: return '进行中';
+  }
+}
+
+/** 将已持久化的恢复决策导出为可核对的 Markdown，不包含工作区绝对路径或模型原文。 */
+export function workflowRecoveryHistoryMarkdown(run: WorkflowRun) {
+  const records = run.recoveryRecords ?? [];
+  if (!records.length) return '';
+  const blocks = records.map(record => {
+    const lines = [
+      '### ' + record.startedAt + ' · ' + record.actionLabel,
+      '- 中断阶段：' + record.sourcePhaseLabel,
+      '- 结果：' + workflowRecoveryOutcomeLabel(record),
+      '- 清单：' + record.summary,
+    ];
+    for (const check of record.checks) {
+      lines.push('- ' + workflowRecoveryDecisionLabel(check.decision) + ' · ' + check.label + '：' + check.detail);
+    }
+    for (const warning of record.warnings) lines.push('- 提示：' + warning);
+    return lines.join('\n');
+  });
+  return '## 恢复记录\n\n' + blocks.join('\n\n');
 }
 
 const roleLabels: Record<Implementer, string> = { frontend: '前端', backend: '后端' };
@@ -181,6 +221,11 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
   const movedPastLastReview = lastReview !== undefined && (run.reviews.length > lastReview.round ||
     run.round > lastReview.round ||
     run.stages.some(stage => stage.phase === 'reviewing' && stage.round > lastReview.round));
+  if (lastReview && !movedPastLastReview) {
+    warnings.push(lastReview.workspaceFingerprint
+      ? `第 ${lastReview.round} 轮审测会先核对工作区摘要；工作区未变时复用，发生变化或无法确认时重新只读审测。`
+      : `第 ${lastReview.round} 轮审测来自旧记录，缺少工作区摘要，恢复时会先重新只读审测。`);
+  }
   const lastIssues = lastReview?.issues.filter(unresolved) ?? [];
   let fixRoles: Implementer[] | null = null;
   let settlementLabel = '';
@@ -202,7 +247,10 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
       fixRoles = targets;
     } else {
       settlementLabel = passed ? '结算并交付' : '结算本轮审测结果';
-      settlementDetail = passed ? `第 ${lastReview.round} 轮审测已通过，恢复后将直接完成交付`
+      settlementDetail = passed
+        ? lastReview.workspaceFingerprint
+          ? `第 ${lastReview.round} 轮审测已通过；恢复时先核对工作区，未变化就复用结论并交付，有变化或无法确认会重新只读审测`
+          : `第 ${lastReview.round} 轮审测旧记录缺少工作区摘要，恢复时会先重新只读审测，再决定是否交付`
         : reviewerBlocked ? '图审测策略配置为失败即阻断，恢复后将停止并保留现有产物'
           : contractStopped ? '审测发现契约冲突，恢复后将按停止策略熔断'
             : repeatedStopped ? '连续两轮出现相同的主要问题，恢复后将按停止策略熔断'
@@ -274,7 +322,7 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
       completed.push({
         id: `${reviewRound}-${expected.id}`,
         label: `第 ${reviewRound} 轮 · ${expected.label}`,
-        detail: expected.detail + '已完成',
+        detail: expected.detail + (roundSettled ? '已完成（恢复时复核工作区，未变则复用）' : '已完成'),
         state: 'completed'
       });
     } else {

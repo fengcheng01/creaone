@@ -1,8 +1,12 @@
 import React, { useEffect, useMemo, useState } from "react";
-import type { WorkflowRun } from "../../types/contract";
+import type { WorkflowRecoveryRecord, WorkflowRun } from "../../types/contract";
 import { resolveWorkflowModeLabel, resolveWorkflowStatusMeta } from "../../utils/orchestration";
 import type { Trial } from "../../../../common/workflow-routing";
 import { WorkflowRecoveryPanel } from "./WorkflowRecoveryPanel";
+import {
+  workflowRecoveryDecisionLabel,
+  workflowRecoveryOutcomeLabel
+} from "../../../../common/workflow-recovery";
 import {
   availableTrialScenarios,
   diagnoseWorkflowRun,
@@ -97,6 +101,91 @@ function checkResultLabel(result: WorkflowCheckResult) {
   }
 }
 
+function recoveryTime(value: string) {
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? trendTime.format(new Date(timestamp)) : value;
+}
+
+function RecoveryChecks({ record }: { record: WorkflowRecoveryRecord }) {
+  if (!record.checks.length) {
+    return <p className="recovery-record-empty">正在核对已保存阶段与工作区，决策会随恢复进度记录。</p>;
+  }
+  return (
+    <ul className="recovery-record-checks" aria-label="恢复决策明细">
+      {record.checks.map(check => (
+        <li key={check.id} className={`is-${check.decision}`}>
+          <span>{workflowRecoveryDecisionLabel(check.decision)}</span>
+          <div>
+            <strong>{check.label}</strong>
+            <p>{check.detail}</p>
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function RecoveryRecordBody({ record }: { record: WorkflowRecoveryRecord }) {
+  const reused = record.checks.filter(check => check.decision === "reused").length;
+  const rerun = record.checks.filter(check => check.decision === "rerun").length;
+  const approvals = record.checks.filter(check => check.decision === "approval").length;
+  return (
+    <>
+      <div className="recovery-record-meta">
+        {reused > 0 && <span>复用 {reused}</span>}
+        {rerun > 0 && <span>重跑 {rerun}</span>}
+        {approvals > 0 && <span>重新确认 {approvals}</span>}
+        {!reused && !rerun && !approvals && <span>等待执行</span>}
+      </div>
+      <RecoveryChecks record={record} />
+      {record.warnings.length > 0 && (
+        <div className="recovery-record-warnings">
+          {record.warnings.map((warning, index) => <p key={index}>⚠ {warning}</p>)}
+        </div>
+      )}
+    </>
+  );
+}
+
+function RecoveryHistory({ run }: { run: WorkflowRun }) {
+  const records = run.recoveryRecords ?? [];
+  if (!records.length) return null;
+  const latest = records[records.length - 1];
+  const older = records.slice(0, -1).reverse();
+  return (
+    <section className="diagnosis-section recovery-history" aria-label="恢复记录">
+      <div className="diagnosis-section-head">
+        <strong>最近一次恢复</strong>
+        <span>{recoveryTime(latest.startedAt)} · {workflowRecoveryOutcomeLabel(latest)}</span>
+      </div>
+      <article className={`recovery-record is-${latest.outcome ?? "running"}`}>
+        <div className="recovery-record-head">
+          <strong>{latest.actionLabel}</strong>
+          <span>中断于{latest.sourcePhaseLabel}</span>
+        </div>
+        <p>{latest.summary}</p>
+        <RecoveryRecordBody record={latest} />
+      </article>
+      {older.length > 0 && (
+        <div className="recovery-record-history">
+          <span className="recovery-record-history-title">更早的恢复 · {older.length}</span>
+          {older.map(record => (
+            <details key={record.id} className="recovery-record-old">
+              <summary>
+                <span>{recoveryTime(record.startedAt)}</span>
+                <strong>{record.actionLabel}</strong>
+                <em>{workflowRecoveryOutcomeLabel(record)}</em>
+              </summary>
+              <p>{record.summary}</p>
+              <RecoveryRecordBody record={record} />
+            </details>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({
   run,
   nowMs,
@@ -124,6 +213,7 @@ export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({
   return (
     <div className="workflow-diagnosis">
       <WorkflowRecoveryPanel run={run} recovering={recoveringRun} onRecover={onRecoverRun} />
+      <RecoveryHistory run={run} />
       <section className="diagnosis-head-card">
         <label>
           <span>试运行假设</span>

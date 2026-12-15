@@ -39,8 +39,10 @@ export type {
   UpdateHarnessConfigInput, UpdateInstallResult, UpdateWorkflowGraphInput, WorkflowGraphEdge,
   WorkflowGraphEdgeKind, WorkflowGraphNode, WorkflowGraphNodeType, WorkflowGraphPermission,
   WorkflowGraphRecord, WorkflowGraphsState, WorkflowHaltReason, WorkflowRetryStageInput, WorkflowRetryStageResult, WorkflowReviewIssue,
+  WorkflowRecoveryAction, WorkflowRecoveryCheck, WorkflowRecoveryDecision, WorkflowRecoveryOutcome, WorkflowRecoveryRecord,
   WorkflowReviewRound, WorkflowRun, WorkflowRunMode, WorkflowRunStatus, WorkflowStageFileDiff,
-  WorkflowFileFingerprint, WorkflowStageRecord, WorkflowStageReviewResult, WorkflowTraceEntry, WorkflowTraceLane, Workspace, WorkspaceKind,
+  WorkflowFileFingerprint, WorkflowStageRecord, WorkflowStageReviewResult, WorkflowTraceEntry, WorkflowTraceLane,
+  WorkflowWorkspaceFingerprint, Workspace, WorkspaceKind,
   WorkspaceProjectActionsConfig, WorkspaceProjectActionsResponse, WorktreeReadyPayload,
 } from "../../../src/shared/contract.ts";
 

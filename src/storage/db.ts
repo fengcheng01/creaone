@@ -126,7 +126,7 @@ const mutableTaskColumns = {
   finishedAt: 'finished_at', mergedAt: 'merged_at',
 } as const;
 
-type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'stages' | 'checkpointIds';
+type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'stages' | 'checkpointIds' | 'recoveryRecords';
 type WorkflowVisual = Pick<WorkflowRun, 'activeEdgeIds' | 'loopTriggered'>;
 type WorkflowRow = Omit<WorkflowRun, WorkflowJsonKey | keyof WorkflowVisual | 'graphSnapshot'> & Record<WorkflowJsonKey, string> & {
   graphSnapshot: string | null; runtimeVisual: string | null;
@@ -136,7 +136,7 @@ type CreateWorkflowRun = Pick<WorkflowRun, 'sessionId' | 'workspaceId' | 'turnId
 const mutableWorkflowColumns = {
   status: 'status', currentPhase: 'current_phase', round: 'round', specMd: 'spec_md', tasksMd: 'tasks_md',
   reviews: 'reviews_json', stages: 'stages_json', finalReportMd: 'final_report_md', haltReason: 'halt_reason',
-  checkpointIds: 'checkpoint_ids_json', errorMessage: 'error_message', profileSnapshot: 'profile_snapshot_json',
+  checkpointIds: 'checkpoint_ids_json', recoveryRecords: 'recovery_records_json', errorMessage: 'error_message', profileSnapshot: 'profile_snapshot_json',
   maxRounds: 'max_rounds',
 } as const;
 export type WorkflowRunPatch = Partial<Pick<WorkflowRun, keyof typeof mutableWorkflowColumns>> & WorkflowVisual;
@@ -144,12 +144,14 @@ const workflowColumns = 'id, session_id AS sessionId, workspace_id AS workspaceI
   'status, current_phase AS currentPhase, round, max_rounds AS maxRounds, profile_snapshot_json AS profileSnapshot, ' +
   'spec_md AS specMd, tasks_md AS tasksMd, reviews_json AS reviews, stages_json AS stages, final_report_md AS finalReportMd, ' +
   'halt_reason AS haltReason, checkpoint_ids_json AS checkpointIds, error_message AS errorMessage, ' +
-  'graph_snapshot_json AS graphSnapshot, runtime_visual_json AS runtimeVisual, created_at AS createdAt, updated_at AS updatedAt';
+  'recovery_records_json AS recoveryRecords, graph_snapshot_json AS graphSnapshot, runtime_visual_json AS runtimeVisual, ' +
+  'created_at AS createdAt, updated_at AS updatedAt';
 const workflowStatuses = activeWorkflowStatuses.map(() => '?').join(',');
 
-function workflowValue({ profileSnapshot, reviews, stages, checkpointIds, graphSnapshot, runtimeVisual, ...row }: WorkflowRow): WorkflowRun {
+function workflowValue({ profileSnapshot, reviews, stages, checkpointIds, recoveryRecords, graphSnapshot, runtimeVisual, ...row }: WorkflowRow): WorkflowRun {
   return { ...row, profileSnapshot: JSON.parse(profileSnapshot), reviews: JSON.parse(reviews),
     stages: JSON.parse(stages), checkpointIds: JSON.parse(checkpointIds),
+    recoveryRecords: JSON.parse(recoveryRecords || '[]'),
     ...(graphSnapshot && { graphSnapshot: JSON.parse(graphSnapshot) }), ...(runtimeVisual && JSON.parse(runtimeVisual)) };
 }
 

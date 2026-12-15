@@ -1,21 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, readdir, readlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
 import type {
   AgentTaskRecord, AttachmentInput, HarnessId, OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole,
   OrchestrationProfile, OrchestrationRoleId, Publish, WorkflowApproveInput, WorkflowHaltReason, WorkflowReviewIssue,
-  WorkflowFileFingerprint, WorkflowGraphEdgeKind, WorkflowRetryStageInput, WorkflowRetryStageResult, WorkflowReviewRound,
+  WorkflowFileFingerprint, WorkflowGraphEdgeKind, WorkflowRetryStageInput, WorkflowRetryStageResult,
+  WorkflowRecoveryCheck, WorkflowRecoveryOutcome, WorkflowRecoveryRecord, WorkflowReviewRound,
   WorkflowRun, WorkflowRunMode, WorkflowRunStatus, WorkflowStageRecord, WorkflowStageReviewResult, WorkflowStartInput,
-  WorkflowTraceEntry,
+  WorkflowTraceEntry, WorkflowWorkspaceFingerprint,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles } from '../shared/orchestration-profile.ts';
 import { fixTargets, implementationGroups, participants, remainingRevisions, reviewChecks, type Implementer as ImplementationRole } from '../../common/workflow-routing.ts';
 import { workflowRunAuditMarkdown } from '../../common/workflow-diagnosis.ts';
-import { workflowRecoveryPlan } from '../../common/workflow-recovery.ts';
+import { workflowRecoveryHistoryMarkdown, workflowRecoveryPlan } from '../../common/workflow-recovery.ts';
 import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
 import { detectGitRepo } from '../storage/git-checkpoints.ts';
@@ -47,6 +48,121 @@ const haltMessages: Record<WorkflowHaltReason, string> = {
 const now = () => new Date().toISOString();
 const unresolved = (issue: WorkflowReviewIssue) => issue.severity !== 'minor';
 const fingerprintChunkSize = 1024 * 1024;
+const workspaceFingerprintIgnored = new Set([
+  '.git', 'node_modules', '.orchestrator', '.creaone',
+  '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
+  '.cache', 'coverage', '.nyc_output', '.DS_Store', 'Thumbs.db',
+]);
+const workspaceFingerprintLimits = { files: 8_000, bytes: 256 * 1024 * 1024 };
+
+async function digestOpenFile(handle: Awaited<ReturnType<typeof open>>, expectedSize?: number) {
+  const before = await handle.stat({ bigint: true });
+  if (!before.isFile()) return null;
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(fingerprintChunkSize);
+  let size = 0n;
+  for (;;) {
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+    if (!bytesRead) break;
+    size += BigInt(bytesRead);
+    hash.update(buffer.subarray(0, bytesRead));
+  }
+  const after = await handle.stat({ bigint: true });
+  if (size !== before.size || before.size !== after.size ||
+      before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || before.mode !== after.mode ||
+      (expectedSize !== undefined && size !== BigInt(expectedSize))) return null;
+  return { size: Number(size), mode: Number(before.mode), sha256: hash.digest('hex') };
+}
+
+async function digestRegularFile(target: string, expectedSize?: number) {
+  try {
+    const handle = await open(target, 'r');
+    try {
+      return await digestOpenFile(handle, expectedSize);
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 汇总工作区源文件的路径、类型与内容摘要，用于判断只读审测后是否有人改动。
+ * 跳过依赖和运行时目录；超出扫描上限或遇到无法读取的条目时返回 null，恢复时按“无法确认”处理。
+ */
+async function captureWorkspaceFingerprint(rootPath: string | null): Promise<WorkflowWorkspaceFingerprint | null> {
+  if (!rootPath) return null;
+  const summary = createHash('sha256');
+  let files = 0;
+  let bytes = 0;
+  const walk = async (directory: string, prefix: string): Promise<boolean> => {
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+    for (const entry of entries) {
+      if (workspaceFingerprintIgnored.has(entry.name) && (entry.isDirectory() || entry.isSymbolicLink() ||
+          entry.name === '.git' || entry.name === '.DS_Store' || entry.name === 'Thumbs.db')) continue;
+      const relative = prefix ? prefix + '/' + entry.name : entry.name;
+      const target = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (!(await walk(target, relative))) return false;
+      } else if (entry.isSymbolicLink()) {
+        let link;
+        try {
+          link = await readlink(target);
+        } catch {
+          return false;
+        }
+        files += 1;
+        if (files > workspaceFingerprintLimits.files) return false;
+        summary.update('link\0' + relative + '\0' + link + '\n');
+      } else if (entry.isFile()) {
+        const info = fileInfo(target);
+        if (!info || !info.isFile()) return false;
+        bytes += info.size;
+        files += 1;
+        if (files > workspaceFingerprintLimits.files || bytes > workspaceFingerprintLimits.bytes) return false;
+        const digest = await digestRegularFile(target, info.size);
+        if (!digest) return false;
+        summary.update('file\0' + relative + '\0' + (digest.mode & 0o7777).toString(8) + '\0' +
+          digest.size + '\0' + digest.sha256 + '\n');
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  return await walk(rootPath, '') ? {
+    digest: summary.digest('hex'),
+    files,
+    bytes,
+  } : null;
+}
+
+function workspaceFingerprintsEqual(left?: WorkflowWorkspaceFingerprint, right?: WorkflowWorkspaceFingerprint) {
+  return Boolean(left && right && left.digest === right.digest && left.files === right.files && left.bytes === right.bytes);
+}
+
+type ReviewReuseState = 'unchanged' | 'changed' | 'unverified';
+
+function reviewRerunReason(state: Exclude<ReviewReuseState, 'unchanged'>) {
+  return state === 'changed'
+    ? '恢复审测 · 工作区在审测后已变化，重新只读检查'
+    : '恢复审测 · 无法确认工作区未变化，重新只读检查';
+}
+
+function reviewRerunDetail(state: Exclude<ReviewReuseState, 'unchanged'>) {
+  return state === 'changed'
+    ? '审测后工作区已变化，保留当前文件并重新只读审测'
+    : '无法确认审测后的工作区未变化，保守地重新只读审测';
+}
+
+const recoveryRoleNames: Record<ImplementationRole, string> = { frontend: '前端', backend: '后端' };
 
 async function fingerprintWorkspaceFile(rootPath: string | null, filePath: string): Promise<WorkflowFileFingerprint | null> {
   try {
@@ -54,20 +170,8 @@ async function fingerprintWorkspaceFile(rootPath: string | null, filePath: strin
     const info = fileInfo(target);
     if (!info) return { filePath, state: 'missing' };
     if (!info.isFile()) return null;
-    const handle = await open(target, 'r');
-    try {
-      const stat = await handle.stat();
-      const hash = createHash('sha256');
-      const buffer = Buffer.allocUnsafe(fingerprintChunkSize);
-      for (;;) {
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-        if (!bytesRead) break;
-        hash.update(buffer.subarray(0, bytesRead));
-      }
-      return { filePath, state: 'file', size: stat.size, sha256: hash.digest('hex') };
-    } finally {
-      await handle.close();
-    }
+    const digest = await digestRegularFile(target, info.size);
+    return digest ? { filePath, state: 'file', size: digest.size, sha256: digest.sha256 } : null;
   } catch {
     // 路径越界、链接或不可读文件都视为无法确认，不把旧阶段当作已安全落盘。
     return null;
@@ -308,6 +412,8 @@ type Execution = {
   verifiedAppliedStages?: Set<string>;
   /** 运行时退出前保存的中断阶段，恢复完成后不再使用。 */
   resumingPhase?: string;
+  /** 当前恢复操作的审计记录标识。 */
+  recoveryRecordId?: string;
 };
 
 interface Options {
@@ -492,11 +598,29 @@ export class WorkflowPipelineEngine {
     const initialStatus: WorkflowRunStatus = recovery.action === 'implement' ? 'implementing'
       : recovery.action === 'fix' ? 'fixing'
         : recovery.action === 'review' || recovery.action === 'settle' ? 'reviewing' : 'planning';
+    const recoveryStartedAt = now();
+    const previousRecords = (original.recoveryRecords ?? []).map(record =>
+      record.finishedAt && record.outcome
+        ? record
+        : { ...record, finishedAt: recoveryStartedAt, outcome: 'interrupted' as const });
+    const recoveryRecord: WorkflowRecoveryRecord = {
+      id: randomUUID(),
+      startedAt: recoveryStartedAt,
+      sourcePhase: original.currentPhase,
+      sourcePhaseLabel: recovery.phaseLabel,
+      action: recovery.action,
+      actionLabel: recovery.actionLabel,
+      summary: recovery.summary,
+      warnings: [...recovery.warnings],
+      checks: [],
+    };
+    execution.recoveryRecordId = recoveryRecord.id;
     this.active.set(sessionId, execution);
     try {
       this.update(execution, {
         status: initialStatus, currentPhase: initialStatus, errorMessage: null, haltReason: null,
-        finalReportMd: '', activeEdgeIds: [], loopTriggered: false
+        finalReportMd: '', activeEdgeIds: [], loopTriggered: false,
+        recoveryRecords: [...previousRecords, recoveryRecord].slice(-20),
       });
     } catch (error) {
       this.active.delete(sessionId);
@@ -564,7 +688,7 @@ export class WorkflowPipelineEngine {
           '规划代理未输出规格书', undefined, { trigger: '手动重跑规划' });
         this.applyPlan(execution, task);
       } else {
-        await this.reviewRound(execution, run.round, true);
+        await this.reviewRound(execution, run.round, { manual: true });
       }
       // 重跑成功：清除过期错误/熔断原因，避免顶部横幅继续显示旧的失败原因（如“等待引擎响应超时”）。
       const restoredStatus: WorkflowRunStatus = priorStatus === 'failed' ? 'halted' : priorStatus;
@@ -712,6 +836,31 @@ export class WorkflowPipelineEngine {
     }
     this.publish(execution.run);
     return execution.run;
+  }
+
+  private noteRecoveryCheck(execution: Execution, check: Omit<WorkflowRecoveryCheck, 'id'>) {
+    if (!execution.recoveryRecordId) return;
+    const records = execution.run.recoveryRecords ?? [];
+    const index = records.findLastIndex(record => record.id === execution.recoveryRecordId);
+    if (index < 0) return;
+    const record = records[index];
+    if (record.checks.some(item => item.kind === check.kind && item.label === check.label &&
+        item.decision === check.decision && item.detail === check.detail)) return;
+    const next = [...records];
+    next[index] = { ...record, checks: [...record.checks, { ...check, id: randomUUID() }].slice(-80) };
+    this.update(execution, { recoveryRecords: next });
+  }
+
+  private closeRecoveryRecord(execution: Execution, outcome: WorkflowRecoveryOutcome) {
+    if (!execution.recoveryRecordId) return undefined;
+    const records = execution.run.recoveryRecords ?? [];
+    const index = records.findLastIndex(record => record.id === execution.recoveryRecordId);
+    if (index < 0) return undefined;
+    const record = records[index];
+    if (record.finishedAt && record.outcome) return undefined;
+    const next = [...records];
+    next[index] = { ...record, finishedAt: record.finishedAt ?? now(), outcome: record.outcome ?? outcome };
+    return next;
   }
 
   async approve(id: string, input: WorkflowApproveInput) {
@@ -1036,12 +1185,47 @@ export class WorkflowPipelineEngine {
   }
 
   // 将专项结果与综合审测合为一轮。任一节点未完成都不产生可交付的审测记录。
-  private async reviewRound(execution: Execution, round: number, manual = false, resume = false): Promise<WorkflowReviewRound> {
-    const run = execution.run;
-    if (resume) {
-      const existing = run.reviews.find(review => review.round === round);
-      if (existing) return existing;
+  private async reviewReuseState(execution: Execution, review?: WorkflowReviewRound): Promise<ReviewReuseState> {
+    if (!review?.workspaceFingerprint) return 'unverified';
+    const rootPath = this.store.workspace(execution.run.workspaceId).rootPath;
+    const current = await captureWorkspaceFingerprint(rootPath);
+    if (!current) return 'unverified';
+    return workspaceFingerprintsEqual(current, review.workspaceFingerprint) ? 'unchanged' : 'changed';
+  }
+
+  private async currentReviewForRecovery(execution: Execution, review: WorkflowReviewRound) {
+    const state = await this.reviewReuseState(execution, review);
+    if (state === 'unchanged') {
+      this.noteRecoveryCheck(execution, {
+        kind: 'review',
+        label: '第 ' + review.round + ' 轮审测',
+        decision: 'reused',
+        detail: '审测后的工作区摘要未变，复用已保存结论',
+      });
+      return review;
     }
+    this.noteRecoveryCheck(execution, {
+      kind: 'review',
+      label: '第 ' + review.round + ' 轮审测',
+      decision: 'rerun',
+      detail: reviewRerunDetail(state),
+    });
+    return this.reviewRound(execution, review.round, {
+      replaceExisting: true,
+      rerunReason: reviewRerunReason(state),
+    });
+  }
+
+  private async reviewRound(execution: Execution, round: number, options: {
+    manual?: boolean;
+    resume?: boolean;
+    replaceExisting?: boolean;
+    rerunReason?: string;
+  } = {}): Promise<WorkflowReviewRound> {
+    const { manual = false, resume = false, replaceExisting = false, rerunReason } = options;
+    const run = execution.run;
+    const rootPath = this.store.workspace(run.workspaceId).rootPath;
+    const startingFingerprint = await captureWorkspaceFingerprint(rootPath);
     const checks = reviewChecks(run.graphSnapshot);
     const reviewerId = roleNodeId(run, 'reviewer');
     const implemented = run.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
@@ -1056,24 +1240,55 @@ export class WorkflowPipelineEngine {
       const check = checks[index];
       const nodeId = check?.id ?? reviewerId;
       const title = check?.title ?? '综合审测';
-      const trigger = (manual ? '手动重跑审测 · ' : resume && reports.length ? '恢复审测 · 已完成 ' + reports.length + ' 项'
-        : reports.length ? checks[reports.length - 1].title + ' 已提交结果'
-          : manual || !implemented ? '直接审查当前工作区' : run.stages.at(-1)?.phase === 'fixing' ? '返工后复查工作区' : '实现阶段已结束，开始只读检查');
       this.update(execution, { status: 'reviewing', currentPhase: 'reviewing', round, loopTriggered: false,
         activeEdgeIds: edgeIds(run, 'normal', [from], [nodeId]) });
-      const previousStage = resume ? [...execution.run.stages].reverse().find(item =>
+      const previousStage = resume && !replaceExisting ? [...execution.run.stages].reverse().find(item =>
         item.phase === 'reviewing' && item.round === round && item.role === 'reviewer' && item.status === 'completed' &&
         (item.nodeId === nodeId || (!item.nodeId && nodeId === reviewerId))) : undefined;
-      let saved: WorkflowStageReviewResult | undefined = previousStage?.reviewResult
+      const stageWorkspaceCurrent = workspaceFingerprintsEqual(startingFingerprint ?? undefined, previousStage?.reviewWorkspaceFingerprint);
+      const missingWorkspaceProof = previousStage && (!previousStage.reviewWorkspaceFingerprint || !startingFingerprint);
+      const changedWorkspace = previousStage && previousStage.reviewWorkspaceFingerprint && startingFingerprint && !stageWorkspaceCurrent;
+      const trigger = rerunReason ?? (missingWorkspaceProof ? reviewRerunReason('unverified')
+        : changedWorkspace ? reviewRerunReason('changed')
+          : manual ? '手动重跑审测 · ' : resume && reports.length ? '恢复审测 · 已完成 ' + reports.length + ' 项'
+            : reports.length ? checks[reports.length - 1].title + ' 已提交结果'
+              : manual || !implemented ? '直接审查当前工作区' : run.stages.at(-1)?.phase === 'fixing' ? '返工后复查工作区' : '实现阶段已结束，开始只读检查');
+      let saved: WorkflowStageReviewResult | undefined = previousStage?.reviewResult && stageWorkspaceCurrent
         ? {
             passed: previousStage.reviewResult.passed,
             summary: previousStage.reviewResult.summary,
             issues: previousStage.reviewResult.issues
           }
         : undefined;
-      if (!saved && previousStage && !check) {
+      if (!saved && previousStage && !check && stageWorkspaceCurrent) {
         const parsed = reviewJson(previousStage.output ?? previousStage.summary ?? '');
         if (parsed) saved = { passed: parsed.passed, summary: parsed.summary, issues: parsed.issues };
+      }
+      if (resume && !replaceExisting) {
+        const label = '第 ' + round + ' 轮 · ' + title;
+        if (saved) {
+          this.noteRecoveryCheck(execution, {
+            kind: 'review',
+            label,
+            decision: 'reused',
+            detail: '工作区摘要未变，复用已完成结论',
+          });
+        } else if (previousStage) {
+          this.noteRecoveryCheck(execution, {
+            kind: 'review',
+            label,
+            decision: 'rerun',
+            detail: missingWorkspaceProof ? reviewRerunDetail('unverified')
+              : changedWorkspace ? reviewRerunDetail('changed') : '已保存结论不可复用，重新只读审测',
+          });
+        } else {
+          this.noteRecoveryCheck(execution, {
+            kind: 'review',
+            label,
+            decision: 'rerun',
+            detail: '审测尚未完成，继续执行只读检查',
+          });
+        }
       }
       if (saved) {
         reports.push({ ...saved, round, finishedAt: previousStage?.finishedAt ?? now() });
@@ -1099,24 +1314,31 @@ export class WorkflowPipelineEngine {
           id: nodeId + '/' + index + '/' + issue.id }));
         result.summary = '【' + title + ' · ' + (result.passed ? '通过' : '未通过') + '】' + result.summary;
         this.updateStage(execution, stage.id, {
-          reviewResult: { passed: result.passed, summary: result.summary, issues: result.issues }
+          reviewResult: { passed: result.passed, summary: result.summary, issues: result.issues },
+          ...(startingFingerprint && { reviewWorkspaceFingerprint: startingFingerprint })
         });
       } else {
         this.updateStage(execution, stage.id, {
           reviewPassed: result.passed && !result.issues.some(unresolved),
-          reviewResult: { passed: result.passed, summary: result.summary, issues: result.issues }
+          reviewResult: { passed: result.passed, summary: result.summary, issues: result.issues },
+          ...(startingFingerprint && { reviewWorkspaceFingerprint: startingFingerprint })
         });
       }
       from = nodeId;
       reports.push(result);
     }
-    const existing = resume ? execution.run.reviews.find(review => review.round === round) : undefined;
-    if (existing) return existing;
-    const review = checks.length ? {
+    const endingFingerprint = await captureWorkspaceFingerprint(rootPath);
+    const workspaceFingerprint = workspaceFingerprintsEqual(startingFingerprint ?? undefined, endingFingerprint ?? undefined)
+      ? endingFingerprint ?? undefined : undefined;
+    const review: WorkflowReviewRound = checks.length ? {
       round, passed: reports.every(item => item.passed), summary: reports.map(item => item.summary).join('\n'),
-      issues: reports.flatMap(item => item.issues), finishedAt: now(),
-    } : reports[0];
-    this.update(execution, { reviews: [...execution.run.reviews, review] });
+      issues: reports.flatMap(item => item.issues), ...(workspaceFingerprint && { workspaceFingerprint }), finishedAt: now(),
+    } : { ...reports[0], ...(workspaceFingerprint && { workspaceFingerprint }) };
+    const replaceIndex = replaceExisting ? execution.run.reviews.findLastIndex(item => item.round === round) : -1;
+    const reviews = replaceIndex >= 0
+      ? execution.run.reviews.map((item, index) => index === replaceIndex ? review : item)
+      : [...execution.run.reviews, review];
+    this.update(execution, { reviews });
     return review;
   }
 
@@ -1198,6 +1420,12 @@ export class WorkflowPipelineEngine {
       execution.approval = gate;
       this.update(execution, { status: 'awaiting_approval', currentPhase: 'awaiting_approval', loopTriggered: false,
         activeEdgeIds: edgeIds(execution.run, 'normal', [roleNodeId(execution.run, 'planner')], [controlNodeId(execution.run, 'gate')]) });
+      this.noteRecoveryCheck(execution, {
+        kind: 'approval',
+        label: '规划确认',
+        decision: 'approval',
+        detail: '运行时退出使原批准失效，恢复后重新进入确认门禁',
+      });
       const decision = await gate.promise;
       execution.approval = undefined;
       execution.controller.signal.throwIfAborted();
@@ -1239,6 +1467,15 @@ export class WorkflowPipelineEngine {
     const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
     execution.verifiedAppliedStages = await this.verifyAppliedStages(execution, isolated);
     if (mode !== 'review_only') {
+      const hasPlan = Boolean(execution.run.specMd || execution.run.tasksMd);
+      if (interruptedPhase === 'planning' || interruptedPhase === 'awaiting_approval' || !hasPlan) {
+        this.noteRecoveryCheck(execution, {
+          kind: 'plan',
+          label: hasPlan ? '规划产物' : '规划生成',
+          decision: hasPlan ? 'reused' : 'rerun',
+          detail: hasPlan ? '已保存规格书与任务拆解，沿用原规划' : '上次尚未保存规划产物，重新生成规格书与任务拆解',
+        });
+      }
       if (interruptedPhase === 'planning' || interruptedPhase === 'awaiting_approval') {
         const planned = await this.planningPhase(execution, true);
         if (planned) return planned;
@@ -1250,6 +1487,17 @@ export class WorkflowPipelineEngine {
       const alreadyImplemented = initialRoles.every(role => this.stageApplied(execution, 'implementing', role, 0));
       const resumeInitialImplementation = interruptedPhase === 'planning' || interruptedPhase === 'awaiting_approval' ||
         interruptedPhase === 'implementing';
+      if (resumeInitialImplementation) {
+        for (const role of initialRoles) {
+          const reused = this.stageApplied(execution, 'implementing', role, 0);
+          this.noteRecoveryCheck(execution, {
+            kind: 'implement',
+            label: recoveryRoleNames[role] + '实现',
+            decision: reused ? 'reused' : 'rerun',
+            detail: reused ? '文件摘要一致，跳过已完成实现' : '实现未完成、文件已变化或无法确认，重新执行',
+          });
+        }
+      }
       if (resumeInitialImplementation && !alreadyImplemented) {
         const run = execution.run;
         this.update(execution, { status: 'implementing', currentPhase: 'implementing', loopTriggered: false,
@@ -1262,16 +1510,31 @@ export class WorkflowPipelineEngine {
     return this.resumeReviewLoop(execution, interruptedPhase, isolated);
   }
 
+  private noteRecoveryFixChecks(execution: Execution, roles: ImplementationRole[], round: number) {
+    for (const role of roles) {
+      const reused = this.stageApplied(execution, 'fixing', role, round);
+      this.noteRecoveryCheck(execution, {
+        kind: 'fix',
+        label: '第 ' + round + ' 轮' + recoveryRoleNames[role] + '返工',
+        decision: reused ? 'reused' : 'rerun',
+        detail: reused ? '文件摘要一致，跳过已完成返工' : '返工未完成、文件已变化或无法确认，重新执行',
+      });
+    }
+  }
+
   private async resumeReviewLoop(execution: Execution, interruptedPhase: string, isolated: boolean): Promise<RunEnd> {
     const graph = execution.run.graphSnapshot;
     const maxRounds = execution.run.maxRounds;
     let nextRound = 1;
     if (interruptedPhase === 'fixing') {
-      const last = execution.run.reviews.at(-1);
-      if (!last) return { status: 'failed', errorMessage: '中断记录缺少返工依据，无法继续' };
-      const decision = reviewDecision(execution.run, last, execution.run.reviews.at(-2));
+      const saved = execution.run.reviews.at(-1);
+      if (!saved) return { status: 'failed', errorMessage: '中断记录缺少返工依据，无法继续' };
+      const last = await this.currentReviewForRecovery(execution, saved);
+      const previous = execution.run.reviews.find(item => item.round === last.round - 1);
+      const decision = reviewDecision(execution.run, last, previous);
       if (decision.end) return decision.end;
       if (decision.roles.length) {
+        this.noteRecoveryFixChecks(execution, decision.roles, last.round);
         const run = execution.run;
         const targets = implementationGroups(graph, decision.roles)[0].map(role => roleNodeId(run, role));
         this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
@@ -1283,10 +1546,13 @@ export class WorkflowPipelineEngine {
     } else if (interruptedPhase === 'reviewing') {
       nextRound = Math.max(1, execution.run.round || execution.run.reviews.length + 1);
     } else {
-      const last = execution.run.reviews.at(-1);
-      if (last) {
-        const decision = reviewDecision(execution.run, last, execution.run.reviews.at(-2));
+      const saved = execution.run.reviews.at(-1);
+      if (saved) {
+        const last = await this.currentReviewForRecovery(execution, saved);
+        const previous = execution.run.reviews.find(item => item.round === last.round - 1);
+        const decision = reviewDecision(execution.run, last, previous);
         if (decision.end) return decision.end;
+        if (decision.roles.length) this.noteRecoveryFixChecks(execution, decision.roles, last.round);
         if (decision.roles.length && !decision.roles.every(role => this.stageApplied(execution, 'fixing', role, last.round))) {
           const run = execution.run;
           const targets = implementationGroups(graph, decision.roles)[0].map(role => roleNodeId(run, role));
@@ -1300,8 +1566,13 @@ export class WorkflowPipelineEngine {
     }
 
     for (let round = nextRound; round <= maxRounds; round++) {
-      const existing = execution.run.reviews.find(review => review.round === round);
-      const review = existing ?? await this.reviewRound(execution, round, false, true);
+      const existing = execution.run.reviews.findLast(review => review.round === round);
+      let review: WorkflowReviewRound;
+      if (existing) {
+        review = await this.currentReviewForRecovery(execution, existing);
+      } else {
+        review = await this.reviewRound(execution, round, { resume: true });
+      }
       const previous = execution.run.reviews.find(item => item.round === round - 1);
       const decision = reviewDecision(execution.run, review, previous);
       if (decision.end) return decision.end;
@@ -1396,8 +1667,10 @@ export class WorkflowPipelineEngine {
       ].filter(Boolean).join('\n\n');
       this.active.delete(sessionId);
       const run = execution.run;
+      const recoveryRecords = this.closeRecoveryRecord(execution, status);
       this.update(execution, { status, currentPhase: status, haltReason, errorMessage, finalReportMd: report, loopTriggered: false,
-        activeEdgeIds: status === 'completed' ? edgeIds(run, 'normal', [roleNodeId(run, 'reviewer')], [controlNodeId(run, 'delivery')]) : [] });
+        activeEdgeIds: status === 'completed' ? edgeIds(run, 'normal', [roleNodeId(run, 'reviewer')], [controlNodeId(run, 'delivery')]) : [],
+        ...(recoveryRecords && { recoveryRecords }) });
       this.emitWorkflowChatResult(run);
     } finally {
       clearTimeout(execution.traceFlushTimer);
@@ -1432,12 +1705,14 @@ export class WorkflowPipelineEngine {
       return '- ' + title + ' · ' + stage.trigger;
     });
     const audit = workflowRunAuditMarkdown(run);
+    const recoveryHistory = workflowRecoveryHistoryMarkdown(run);
     const markdown = [
       '# 多 Agent 编排流水线', '## 用户需求\n\n' + run.prompt,
       '## 规格书\n\n' + (run.specMd || '暂无规格书'),
       '## 任务拆解\n\n' + (run.tasksMd || '暂无任务拆解'),
       ...(triggers.length ? ['## 执行依据\n\n' + triggers.join('\n')] : []),
       ...(audit ? [audit] : []),
+      ...(recoveryHistory ? [recoveryHistory] : []),
       '## 审测记录\n\n' + (run.reviews.map(reviewMarkdown).join('\n\n') || '暂无审测记录'),
       run.finalReportMd || '## 终审报告\n\n暂无终审报告',
     ].join('\n\n') + '\n';
