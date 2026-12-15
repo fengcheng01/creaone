@@ -4,6 +4,8 @@
  * L2/L3 风险审批卡、会话压缩摘要卡、/ 斜杠命令面板、右下角模型选择器与底部 Harness 遥测栏
  */
 
+import brandIcon from "../../../build/icon.png";
+
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Brain, CircleCheck, CircleAlert, CirclePause, LoaderCircle, ArrowUp, Bug, ChevronDown, ClipboardCheck, CodeXml, FileText, ListPlus, Paperclip,
@@ -580,7 +582,7 @@ const AssistantMessageCard: React.FC<{
     <div className="msg-row anim-in">
       <div className="msg-assistant">
         <div className="msg-head">
-          <span className="agent-avatar">C</span>
+          <img className="agent-avatar" alt="" src={brandIcon} />
           <strong>{harnessMeta.id === "creaone-native" ? "CreaOne" : harnessMeta.shortLabel}</strong>
           {entry.scene && <span>· {resolveSceneMeta(entry.scene, scenes).label}</span>}
           {entry.modelId && <span style={{ fontFamily: "var(--font-mono)" }}>· {entry.modelId}</span>}

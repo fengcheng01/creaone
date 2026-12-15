@@ -1,3 +1,5 @@
+<img src="assets/brand/creaone.svg" width="76" height="76" alt="CreaOne 纸燕" />
+
 # CreaOne
 
 **CreaOne（v1.2.3）** 是一款面向 **Windows + macOS** 双端的本地优先多 Agent 桌面工作台，聚焦**编码实现、问题排查、需求评审与日常办公文档/数据处理**四大复合场景，兼顾本地安全边界与团队一键分发能力。
@@ -213,7 +215,7 @@ npm run benchmark:preview-memory -- --last
 ### 本地打包
 
 ```bash
-# 生成应用图标并构建 unpacked 目录用于本地校验
+# 从 assets/brand/creaone.svg 生成 PNG、ICO 和托盘图标，再构建 unpacked 目录用于本地校验
 npm run generate:icons
 npm run dist:dir
 

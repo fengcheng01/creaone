@@ -328,19 +328,8 @@ function setupIpc() {
 }
 
 function trayIcon() {
-  const size = 20;
-  const bitmap = Buffer.alloc(size * size * 4);
-  for (let y = 2; y < size - 2; y++) {
-    for (let x = 2; x < size - 2; x++) {
-      const corner = (x < 4 || x >= size - 4) && (y < 4 || y >= size - 4);
-      const middle = x >= 7 && y >= 6 && y <= 13;
-      if (corner || middle) continue;
-      const offset = (y * size + x) * 4;
-      if (process.platform !== 'darwin') bitmap.set([47, 83, 217, 255], offset);
-      else bitmap[offset + 3] = 255;
-    }
-  }
-  const icon = nativeImage.createFromBitmap(bitmap, { width: size, height: size });
+  const file = process.platform === 'darwin' ? 'trayTemplate.png' : 'tray.png';
+  const icon = nativeImage.createFromPath(join(app.getAppPath(), 'assets', 'brand', file));
   if (process.platform === 'darwin') icon.setTemplateImage(true);
   return icon;
 }

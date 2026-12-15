@@ -168,7 +168,19 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [512, 512]);
   const ico = read('build/icon.ico');
   assert.equal(ico.readUInt16LE(2), 1);
-  assert.ok(ico.readUInt16LE(4) > 0);
+  const sizes = [16, 24, 32, 48, 64, 128, 256];
+  assert.equal(ico.readUInt16LE(4), sizes.length);
+  sizes.forEach((size, index) => {
+    const entry = 6 + index * 16;
+    const offset = ico.readUInt32LE(entry + 12);
+    assert.equal(ico[entry] || 256, size);
+    assert.deepEqual([ico.readUInt32BE(offset + 16), ico.readUInt32BE(offset + 20)], [size, size]);
+  });
+  for (const [name, size] of [['tray', 32], ['trayTemplate', 18], ['trayTemplate@2x', 36]]) {
+    const image = read('assets/brand/' + name + '.png');
+    assert.deepEqual([image.readUInt32BE(16), image.readUInt32BE(20)], [size, size]);
+  }
+  assert.ok(config.files.includes('assets/brand/*.png'));
   assert.ok(statSync(new URL('../assets/builtin/plugins/.keep', import.meta.url)).isFile());
   const workflowText = read('.github/workflows/release.yml').toString();
   const workflow = parse(workflowText);

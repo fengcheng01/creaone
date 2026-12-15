@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>CreaOne · 纸燕</title>
+  <defs>
+    <linearGradient id="sky" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#486BFF"/><stop offset=".5" stop-color="#3437DC"/><stop offset="1" stop-color="#17105D"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#C0E8FF" stop-opacity=".65"/><stop offset=".55" stop-color="#B3C2FF" stop-opacity=".08"/><stop offset="1" stop-color="#100B54" stop-opacity=".6"/>
+    </linearGradient>
+    <linearGradient id="aqua" x1="0" y1="1" x2=".85" y2=".32">
+      <stop stop-color="#31CEFF"/><stop offset=".62" stop-color="#5AFAE1"/><stop offset="1" stop-color="#CDFFF5"/>
+    </linearGradient>
+    <linearGradient id="ice" x1=".2" y1=".2" x2=".7" y2="1">
+      <stop stop-color="white"/><stop offset=".55" stop-color="#F4FCFF"/><stop offset="1" stop-color="#98BCFF"/>
+    </linearGradient>
+  </defs>
+  <g id="tile">
+    <path fill="url(#sky)" stroke="url(#rim)" stroke-width="4" d="M256 26 C356 26 406 26 446 66 S486 156 486 256 486 406 446 446 356 486 256 486 106 486 66 446 26 356 26 256 26 106 66 66 156 26 256 26Z"/>
+  </g>
+  <g id="swift">
+    <path fill="url(#aqua)" d="M99 160 199 211 312 91 275 254 224 282Z"/>
+    <path fill="#509CFF" d="M199 211 312 91 252 220 224 282Z"/>
+    <path fill="url(#ice)" d="M88 115 217 158 297 237 232 269Z"/>
+    <path fill="#ABCFFF" d="M88 115 258 218 232 269Z"/>
+    <path fill="url(#aqua)" d="M78 350 232 238 317 252 132 420 186 333Z"/>
+    <path fill="#3794F9" d="M78 350 232 238 317 252 186 333Z"/>
+    <path fill="white" d="M132 420 232 238 333 185 Q361 170 384 194 L400 211 348 236 284 310 202 335Z"/>
+    <path fill="#D5EEFF" d="M132 420 252 279 348 236 284 310 202 335Z"/>
+    <path fill="#FFBA35" d="M375 223 384 194 448 201Z"/>
+    <path fill="#18207E" d="M336 207 360 200 351 214Z"/>
+  </g>
+</svg>
