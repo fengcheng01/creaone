@@ -476,8 +476,8 @@ export class WorkflowPipelineEngine {
   private async probe(id: HarnessId) {
     const { registry } = this.options;
     try {
-      // 优先使用缓存的探测结果（force=false），避免每次预检/启动都对 ACP 引擎强制重连（ZCode 建会话可达 20s+）导致严重卡顿。
-      const info = await registry.probe(id);
+      // 优先使用本进程或持久化的探测缓存，避免每次预检/启动都对 ACP 引擎强制重连（ZCode 建会话可达 20s+）导致严重卡顿。
+      const info = await registry.inspect(id);
       if (registry.has(id)) return { ...info, defaultModel: info.defaultModel || info.models?.find(model => model.isDefault)?.id || '' };
     } catch {
       if (registry.has(id)) return { name: registry.get(id).name, defaultModel: '', available: false,

@@ -1,13 +1,40 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
-import { NATIVE_HARNESS } from '../../shared/contract.ts';
+import { NATIVE_HARNESS, VERSION } from '../../shared/contract.ts';
 import type { HarnessCapabilities, HarnessId, HarnessInfo, HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
 import { normalizeContextWindowTokens } from '../../shared/context-window.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
 import type { HarnessAdapter } from './types.ts';
+
+export interface HarnessProbeCacheRecord {
+  fingerprint: string;
+  info: HarnessInfo;
+}
+
+export interface HarnessProbeCache {
+  get(id: HarnessId): HarnessProbeCacheRecord | undefined;
+  set(id: HarnessId, record: HarnessProbeCacheRecord): void;
+  remove?(id: HarnessId): void;
+}
+
+export interface HarnessRegistryOptions {
+  probeCache?: HarnessProbeCache;
+  /** 缓存在此间隔内直接复用，过期后先返回缓存并在后台复检。 */
+  refreshAfterMs?: number;
+}
+
+const defaultRefreshAfterMs = 10 * 60_000;
+
+function stableValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, item]) => [key, stableValue(item)]));
+}
 
 export class HarnessRegistry {
   private readonly installing = new Set<HarnessId>();
@@ -15,13 +42,19 @@ export class HarnessRegistry {
   private readonly cache = new Map<HarnessId, Promise<HarnessInfo>>();
   private readonly contextWindows = new Map<HarnessId, { defaultModel: string; models: Map<string, number> }>();
   private readonly configFor: (id: HarnessId) => UpdateHarnessConfigInput;
+  private readonly options: HarnessRegistryOptions;
   private readonly shutdown = new AbortController();
   private readonly users = new Map<HarnessAdapter, { count: number; idle: PromiseWithResolvers<void> }>();
   private readonly retiring = new Set<Promise<void>>();
 
-  constructor(adapters: HarnessAdapter[], configFor: (id: HarnessId) => UpdateHarnessConfigInput) {
+  constructor(
+    adapters: HarnessAdapter[],
+    configFor: (id: HarnessId) => UpdateHarnessConfigInput,
+    options: HarnessRegistryOptions = {},
+  ) {
     this.adapters = new Map(adapters.map(adapter => [adapter.id, adapter]));
     this.configFor = configFor;
+    this.options = options;
   }
 
   get(id: HarnessId) {
@@ -65,6 +98,11 @@ export class HarnessRegistry {
     const old = this.get(id);
     this.adapters.delete(id);
     this.contextWindows.delete(id);
+    try {
+      this.options.probeCache?.remove?.(id);
+    } catch {
+      // 持久化缓存失效失败时仍继续注销引擎。
+    }
     this.retire(old);
   }
 
@@ -86,14 +124,63 @@ export class HarnessRegistry {
     this.retiring.add(closed);
   }
 
+  private cacheFingerprint(id: HarnessId, config: UpdateHarnessConfigInput) {
+    const executable = id === NATIVE_HARNESS ? null : resolveHarnessExecutable(id, config);
+    let stamp = '';
+    if (executable) {
+      try {
+        const info = statSync(executable);
+        stamp = `${info.size}:${info.mtimeMs}`;
+      } catch {
+        stamp = 'missing';
+      }
+    }
+    return JSON.stringify([VERSION, process.platform, id, stableValue(config), executable, stamp]);
+  }
+
+  private persisted(id: HarnessId, config = this.configFor(id)): HarnessInfo | undefined {
+    try {
+      const record = this.options.probeCache?.get(id);
+      if (!record || record.info?.id !== id) return;
+      if (record.fingerprint !== this.cacheFingerprint(id, config)) return;
+      if (!this.contextWindows.has(id)) this.rememberModelWindows(id, record.info);
+      return record.info;
+    } catch {
+      return;
+    }
+  }
+
+  private isStale(info: HarnessInfo) {
+    const checked = Date.parse(info.checkedAt);
+    return !Number.isFinite(checked) ||
+      Date.now() - checked >= (this.options.refreshAfterMs ?? defaultRefreshAfterMs);
+  }
+
+  /** 优先返回上次探测结果，过期时只在后台复检，不阻塞界面和首次预检。 */
+  inspect(id: HarnessId): Promise<HarnessInfo> {
+    const cached = this.persisted(id);
+    if (!cached) return this.probe(id);
+    if (this.isStale(cached) && !this.cache.has(id)) void this.probe(id, true).catch(() => {});
+    return Promise.resolve(cached);
+  }
+
   probe(id: HarnessId, force = false): Promise<HarnessInfo> {
     const adapter = this.lookup(id);
     const cached = !force && this.cache.get(id);
     if (cached) return cached;
-    const pending = adapter.probe(this.configFor(id), this.shutdown.signal)
+    const config = this.configFor(id);
+    const fingerprint = this.cacheFingerprint(id, config);
+    const pending = adapter.probe(config, this.shutdown.signal)
       .then(info => {
         const resolved = { ...info, kind: info.kind ?? adapter.kind ?? 'builtin' as const };
         this.rememberModelWindows(id, resolved);
+        if (id !== NATIVE_HARNESS && this.options.probeCache && this.cacheFingerprint(id, this.configFor(id)) === fingerprint) {
+          try {
+            this.options.probeCache.set(id, { fingerprint, info: resolved });
+          } catch {
+            // 缓存写入失败不影响本轮探测结果。
+          }
+        }
         return resolved;
       });
     this.cache.set(id, pending);
@@ -136,7 +223,15 @@ export class HarnessRegistry {
   }
 
   list() {
-    return Promise.all([...this.adapters.keys()].map(id => this.probe(id, id === NATIVE_HARNESS)));
+    return Promise.all([...this.adapters.keys()].map(id => this.inspect(id)));
+  }
+
+  /** 等待已过期或缺失的探测完成；仍新鲜的缓存直接返回，不重新拉起外部进程。 */
+  listFresh() {
+    return Promise.all([...this.adapters.keys()].map(id => {
+      const cached = this.persisted(id);
+      return cached && !this.isStale(cached) && !this.cache.has(id) ? cached : this.probe(id);
+    }));
   }
 
   // 检查更新不为每个已连接的 ACP 引擎重复创建会话。实际路径或版本变动时再刷新连接状态。

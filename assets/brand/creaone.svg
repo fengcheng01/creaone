@@ -1,32 +1,38 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <title>CreaOne · 纸燕</title>
   <defs>
-    <linearGradient id="sky" x1="0.2" y1="0" x2="0.8" y2="1">
-      <stop stop-color="#486BFF"/><stop offset=".5" stop-color="#3437DC"/><stop offset="1" stop-color="#17105D"/>
+    <linearGradient id="coal" x1="0.15" y1="0" x2="0.88" y2="1">
+      <stop stop-color="#35302B"/><stop offset=".55" stop-color="#211E1B"/><stop offset="1" stop-color="#12100F"/>
     </linearGradient>
-    <linearGradient id="rim" x2="0" y2="1">
-      <stop stop-color="#C0E8FF" stop-opacity=".65"/><stop offset=".55" stop-color="#B3C2FF" stop-opacity=".08"/><stop offset="1" stop-color="#100B54" stop-opacity=".6"/>
+    <linearGradient id="rim" x1="0" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#F7EBD9" stop-opacity=".35"/><stop offset=".5" stop-color="#F7EBD9" stop-opacity=".06"/><stop offset="1" stop-color="#000000" stop-opacity=".45"/>
     </linearGradient>
-    <linearGradient id="aqua" x1="0" y1="1" x2=".85" y2=".32">
-      <stop stop-color="#31CEFF"/><stop offset=".62" stop-color="#5AFAE1"/><stop offset="1" stop-color="#CDFFF5"/>
+    <linearGradient id="ivory" x1="0.1" y1="0" x2="0.85" y2="1">
+      <stop stop-color="#FFFBF2"/><stop offset=".58" stop-color="#F2E5CE"/><stop offset="1" stop-color="#CBAE80"/>
     </linearGradient>
-    <linearGradient id="ice" x1=".2" y1=".2" x2=".7" y2="1">
-      <stop stop-color="white"/><stop offset=".55" stop-color="#F4FCFF"/><stop offset="1" stop-color="#98BCFF"/>
+    <linearGradient id="ember" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#C53F22"/><stop offset=".6" stop-color="#E85A31"/><stop offset="1" stop-color="#F49A61"/>
+    </linearGradient>
+    <linearGradient id="shade" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#E4D2B2"/><stop offset="1" stop-color="#B99A69"/>
     </linearGradient>
   </defs>
   <g id="tile">
-    <path fill="url(#sky)" stroke="url(#rim)" stroke-width="4" d="M256 26 C356 26 406 26 446 66 S486 156 486 256 486 406 446 446 356 486 256 486 106 486 66 446 26 356 26 256 26 106 66 66 156 26 256 26Z"/>
+    <path fill="url(#coal)" d="M256 26 C356 26 406 26 446 66 S486 156 486 256 486 406 446 446 356 486 256 486 106 486 66 446 26 356 26 256 26 106 66 66 156 26 256 26Z"/>
+    <circle cx="386" cy="138" r="46" fill="#E85A31" opacity=".28"/>
+    <path fill="none" stroke="url(#rim)" stroke-width="4" d="M256 26 C356 26 406 26 446 66 S486 156 486 256 486 406 446 446 356 486 256 486 106 486 66 446 26 356 26 256 26 106 66 66 156 26 256 26Z"/>
   </g>
   <g id="swift">
-    <path fill="url(#aqua)" d="M99 160 199 211 312 91 275 254 224 282Z"/>
-    <path fill="#509CFF" d="M199 211 312 91 252 220 224 282Z"/>
-    <path fill="url(#ice)" d="M88 115 217 158 297 237 232 269Z"/>
-    <path fill="#ABCFFF" d="M88 115 258 218 232 269Z"/>
-    <path fill="url(#aqua)" d="M78 350 232 238 317 252 132 420 186 333Z"/>
-    <path fill="#3794F9" d="M78 350 232 238 317 252 186 333Z"/>
-    <path fill="white" d="M132 420 232 238 333 185 Q361 170 384 194 L400 211 348 236 284 310 202 335Z"/>
-    <path fill="#D5EEFF" d="M132 420 252 279 348 236 284 310 202 335Z"/>
-    <path fill="#FFBA35" d="M375 223 384 194 448 201Z"/>
-    <path fill="#18207E" d="M336 207 360 200 351 214Z"/>
+    <path fill="url(#ivory)" d="M104 154 208 206 322 84 281 258 226 286Z"/>
+    <path fill="url(#shade)" d="M208 206 322 84 260 224 226 286Z"/>
+    <path fill="url(#ivory)" d="M84 124 219 164 302 242 234 272Z"/>
+    <path fill="url(#shade)" d="M84 124 260 224 234 272Z"/>
+    <path fill="url(#ember)" d="M78 362 238 242 318 256 132 430 188 340Z"/>
+    <path fill="#A72F19" d="M78 362 238 242 318 256 188 340Z"/>
+    <path fill="url(#ivory)" d="M132 430 238 242 336 188 Q364 171 388 196 L404 214 350 240 286 314 204 340Z"/>
+    <path fill="url(#shade)" d="M132 430 256 284 350 240 286 314 204 340Z"/>
+    <path fill="#FFF9EF" d="M132 430 204 340 286 314 238 378Z"/>
+    <path fill="#F0A13A" d="M378 226 388 196 454 204Z"/>
+    <path fill="#211E1B" d="M338 210 364 202 354 216Z"/>
   </g>
 </svg>

@@ -8,7 +8,7 @@ import {
 } from '../shared/contract.ts';
 import type {
   AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent, HistoryPage,
-  HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
+  HarnessInfo, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
@@ -27,6 +27,11 @@ import { indexFileSources } from './file-sources.ts';
 import { migrate } from './schema.ts';
 
 const interruptedWorkflow = WORKFLOW_INTERRUPTED_MESSAGE;
+
+export interface StoredHarnessProbe {
+  fingerprint: string;
+  info: HarnessInfo;
+}
 
 // 出错文本可能包含命令或本地路径。活动列表只返回归类。
 function activityIssue(message: string | null, workflow: boolean): SessionActivity['issue'] {
@@ -395,6 +400,23 @@ export class Store extends DatabaseConnection {
 
   harnessConfig(id: HarnessId) {
     return (id.startsWith('acp-') ? this.customAcpHarnesses()[id] : undefined) ?? this.harnessConfigs()[id];
+  }
+
+  harnessProbes(): Record<string, StoredHarnessProbe> {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='harness_probe_cache'");
+    if (!row) return {};
+    try {
+      const parsed = JSON.parse(row.value) as unknown;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, StoredHarnessProbe> : {};
+    } catch {
+      return {};
+    }
+  }
+
+  saveHarnessProbes(records: Record<string, StoredHarnessProbe>) {
+    this.run("INSERT INTO app_settings VALUES ('harness_probe_cache',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify(records));
   }
 
   saveHarnessConfig(id: HarnessId, patch: Pick<UpdateHarnessConfigInput, 'executablePath' | 'defaultModel'>) {

@@ -304,8 +304,22 @@ export async function startRuntime({
     ...config, envKeys: Object.keys(envCipher).sort(),
     readEnv: () => Object.fromEntries(Object.entries(envCipher).map(([key, value]) => [key, host.decrypt(value)])),
   });
+  const storedHarnessProbes = store.harnessProbes();
   const registry = new HarnessRegistry(
     [native, ...externalHarnesses, ...Object.values(store.customAcpHarnesses()).map(acpAdapter)], id => store.harnessConfig(id) ?? {},
+    {
+      probeCache: {
+        get: id => storedHarnessProbes[id],
+        set: (id, record) => {
+          storedHarnessProbes[id] = record;
+          store.saveHarnessProbes(storedHarnessProbes);
+        },
+        remove: id => {
+          delete storedHarnessProbes[id];
+          store.saveHarnessProbes(storedHarnessProbes);
+        },
+      },
+    },
   );
   const shutdown = new AbortController();
   let indexTimer: NodeJS.Timeout | undefined;
@@ -796,7 +810,9 @@ export async function startRuntime({
     }
 
     if (resource === 'harnesses') {
-      if (count === 1 && method === 'GET') return send(res, await registry.list());
+      if (count === 1 && method === 'GET') {
+        return send(res, url.searchParams.get('refresh') === '1' ? await registry.listFresh() : await registry.list());
+      }
       if (id === 'updates' && count === 2 && method === 'GET') {
         return send(res, await checkHarnessUpdates(await registry.versions(), shutdown.signal));
       }

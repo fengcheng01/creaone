@@ -1104,17 +1104,52 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
   }, []);
 
+  const harnessListRequest = useRef(0);
+  const applyHarnessList = useCallback((list: HarnessInfo[]) => {
+    setHarnesses(list);
+    setDraftHarnessId((cur) =>
+      cur !== "creaone-native" && !list.some((h) => h.id === cur) ? "creaone-native" : cur
+    );
+  }, []);
+
+  /** 先应用上次探测缓存，再等待后台复检结果；启动阶段不阻塞其他全局配置。 */
+  const loadHarnessList = useCallback(async (options?: { silent?: boolean }): Promise<HarnessInfo[]> => {
+    const request = ++harnessListRequest.current;
+    try {
+      const quick = await apiClient.listHarnesses();
+      if (request !== harnessListRequest.current) return quick;
+      if (quick.length > 0) applyHarnessList(quick);
+      const fresh = await apiClient.listHarnesses(true).catch(() => null);
+      if (!fresh) return quick;
+      if (request !== harnessListRequest.current) return fresh;
+      if (fresh.length > 0) applyHarnessList(fresh);
+      return fresh;
+    } catch (err) {
+      if (!options?.silent) {
+        const msg = err instanceof Error ? err.message : "获取 Agent 引擎列表失败";
+        pushToast(msg, "error");
+      }
+      return [];
+    }
+  }, [applyHarnessList, pushToast]);
+
   /** 拉取模型、引擎列表、扩展、MCP、Magpie、团队配置包、记忆、场景、Agent 配置、更新配置与桌面配置 */
   const loadGlobalConfigs = useCallback(async (workspaceId?: string | null) => {
     const modelLoad = loadModels();
+    void loadHarnessList({ silent: true });
+    // Magpie 可能未启动或响应很慢，不阻塞模型、技能、工作空间等配置加载。
+    void apiClient.getMagpieStatus()
+      .then((status) => {
+        setMagpieStatus(status);
+        void refreshModelContextWindows();
+      })
+      .catch(() => {});
     const [
       contextWinRes,
-      harnessList,
       presetList,
       extData,
       memoryList,
       mcpList,
-      magpieData,
       bundleCfg,
       updateCfg,
       sceneList,
@@ -1125,12 +1160,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       desktopCfg
     ] = await Promise.all([
       apiClient.listModelContextWindows().catch(() => null),
-      apiClient.listHarnesses().catch(() => [] as HarnessInfo[]),
       apiClient.listAcpPresets().catch(() => [] as AcpHarnessPreset[]),
       apiClient.listExtensions().catch(() => ({ plugins: [], skills: [] })),
       apiClient.listMemories(workspaceId ?? undefined).catch(() => [] as MemoryItem[]),
       apiClient.listMcpServers().catch(() => [] as McpServer[]),
-      apiClient.getMagpieStatus().catch(() => null),
       apiClient.getTeamBundleConfig().catch(() => null),
       apiClient.getUpdateConfig().catch(() => null),
       apiClient.listScenes().catch(() => null),
@@ -1159,9 +1192,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     } else {
       setModelContextWindowsLoaded(false);
     }
-    if (harnessList.length > 0) {
-      setHarnesses(harnessList);
-    }
     if (presetList.length > 0) {
       setAcpPresets(presetList);
     }
@@ -1169,9 +1199,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setSkills(extData.skills);
     setMemories(memoryList);
     setMcpServers(mcpList);
-    if (magpieData) {
-      setMagpieStatus(magpieData);
-    }
     if (bundleCfg) {
       setTeamBundleConfig(bundleCfg);
     }
@@ -1212,7 +1239,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         )
       );
     }
-  }, [loadModels]);
+  }, [loadHarnessList, loadModels, refreshModelContextWindows]);
 
   /** 将会话列表中携带的 stats 合并进本地遥测缓存 */
   const mergeSessionsStats = useCallback((list: Session[]) => {
@@ -3737,19 +3764,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 刷新引擎状态列表 */
   const refreshHarnesses = useCallback(async (): Promise<HarnessInfo[]> => {
-    try {
-      const list = await apiClient.listHarnesses();
-      setHarnesses(list);
-      setDraftHarnessId((cur) =>
-        cur !== "creaone-native" && !list.some((h) => h.id === cur) ? "creaone-native" : cur
-      );
-      return list;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "获取 Agent 引擎列表失败";
-      pushToast(msg, "error");
-      return [];
-    }
-  }, [pushToast]);
+    return loadHarnessList();
+  }, [loadHarnessList]);
 
   /** 刷新内置 ACP 预设模板清单 */
   const refreshAcpPresets = useCallback(async (): Promise<AcpHarnessPreset[]> => {

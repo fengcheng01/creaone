@@ -585,8 +585,8 @@ class CreaOneApiClient {
   }
 
   /* -------------------- M1：多 Harness 控制面与 Git Checkpoint -------------------- */
-  public listHarnesses(): Promise<HarnessInfo[]> {
-    return this.request<HarnessInfo[]>("/harnesses");
+  public listHarnesses(refresh = false): Promise<HarnessInfo[]> {
+    return this.request<HarnessInfo[]>(refresh ? "/harnesses?refresh=1" : "/harnesses");
   }
 
   /** 检测外部 Agent 引擎版本更新（联网核对 npm 最新版本，仅提示不安装） */

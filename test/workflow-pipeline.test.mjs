@@ -785,6 +785,8 @@ test('高频 taskTrace 合并节流减少写盘与 SSE 次数，且阶段结束�
   let capturedTask;
   let releaseWorker = Promise.withResolvers();
   let pipeline;
+  const probe = async () => ({ id: 'creaone-native', name: '内置', available: true, authenticated: true,
+    defaultModel: 'm1', models: [{ id: 'm1', isDefault: true }] });
   const fakeOrchestrator = {
     dispatchTask(ctx, raw) {
       capturedTask = {
@@ -812,7 +814,8 @@ test('高频 taskTrace 合并节流减少写盘与 SSE 次数，且阶段结束�
     registry: {
       has: () => true,
       get: () => ({ name: '内置' }),
-      probe: async () => ({ id: 'creaone-native', name: '内置', available: true, authenticated: true, defaultModel: 'm1', models: [{ id: 'm1', isDefault: true }] }),
+      inspect: probe,
+      probe,
     },
   });
   store.patchOrchestrationProfile({
