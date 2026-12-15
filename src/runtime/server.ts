@@ -403,19 +403,30 @@ export async function startRuntime({
   });
   const pipeline = new WorkflowPipelineEngine({
     store, registry, orchestrator, publish: publishAll, island, titles, attachments,
-    assertSessionIdle(id) {
+    assertSessionIdle(id, ignoreQueue = false) {
       assertSessionAvailable(id);
-      if (queues.get(id).items.length) throw new ApiError(40301, '请先处理待发送指令再启动流水线');
+      if (!ignoreQueue && queues.get(id).items.length) throw new ApiError(40301, '请先处理待发送指令再启动流水线');
       if (agent.isActive(id) || orchestrator.hasActiveTasks(id)) throw new ApiError(40301, '该会话已有进行中的轮次或协同任务');
+    },
+    onSettled(id, status) {
+      if (shutdown.signal.aborted) return;
+      if (status === 'completed') queues.advance(id);
+      else if (status === 'cancelled') queues.pause(id, '编排已停止');
+      else if (status === 'halted') queues.pause(id, '编排已暂停，请核对后继续');
+      else queues.pause(id, '编排执行失败');
     },
   });
   const queues: MessageQueues = new MessageQueues({
     store, agent, publish: publishAll, hasPending: id => gate.hasPending(id),
     acceptsInstruction: (id, turnId, input) => agent.acceptsInstruction(id, turnId, input),
-    checkAvailable(id) {
-      assertSessionAvailable(id);
-      if (orchestrator.hasActiveTasks(id)) throw new ApiError(40301, '请等待协同任务结束');
+    isBusy(id) {
+      return agent.isActive(id) || pipeline.hasActiveRun(id) || orchestrator.hasActiveTasks(id);
     },
+    checkAvailable(id) {
+      const { workspaceId } = store.session(id);
+      assertSessionNotDeleting(id, workspaceId);
+    },
+    startWorkflow: async (id, input) => { await pipeline.startQueued(id, input); },
   });
 
   function storageCleanupExclusive() {
@@ -907,6 +918,12 @@ export async function startRuntime({
           deletingSessions.delete(id);
         }
       }
+      if (count === 4 && id && action === 'queue' && nested === 'workflows' && method === 'POST') {
+        const input = await readBody(req, workflowStartSchema);
+        const { workspaceId } = store.session(id);
+        assertSessionNotDeleting(id, workspaceId);
+        return send(res, queues.addWorkflow(id, input));
+      }
       if (attachmentPreview && id) {
         store.session(id);
         const meta = attachments.readMeta(id, nested);
@@ -1045,12 +1062,14 @@ export async function startRuntime({
           }
           if (method === 'POST') {
             const input = await readBody(req, schemas.message);
-            assertSessionAvailable(id);
+            const { workspaceId } = store.session(id);
+            assertSessionNotDeleting(id, workspaceId);
             return send(res, queues.add(id, input));
           }
           if (method === 'PATCH') {
             const input = await readBody(req, schemas.queueEdit);
-            assertSessionAvailable(id);
+            const { workspaceId } = store.session(id);
+            assertSessionNotDeleting(id, workspaceId);
             return send(res, queues.edit(id, input));
           }
         }

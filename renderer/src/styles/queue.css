@@ -42,6 +42,17 @@
 .message-queue ol { max-height: min(25vh, 200px); overflow-y: auto; }
 .message-queue li { border-top: 1px solid var(--border-strong); padding: 5px 0 5px 6px; }
 .queue-content p { color: var(--text-primary); }
+.queue-kind {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 1px 5px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 10px;
+  line-height: 1.4;
+  vertical-align: 1px;
+}
 .queue-form textarea {
   display: block;
   width: 100%;

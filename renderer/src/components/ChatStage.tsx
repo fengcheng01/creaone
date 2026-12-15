@@ -30,6 +30,7 @@ import {
   type SessionHandoffExcerpt,
   type SessionHandoffSelection,
   type SessionHandoffOption,
+  type StartWorkflowInput,
   type WorkflowRun,
   type WorkflowRunMode,
   type ReasoningLevel
@@ -1397,6 +1398,7 @@ export const ChatStage: React.FC = () => {
     hasActiveWorkflow,
     preflightOrchestration,
     startWorkflow,
+    queueWorkflow,
     approveWorkflow,
     abortWorkflow,
     exportWorkflowMarkdown,
@@ -1991,11 +1993,7 @@ export const ChatStage: React.FC = () => {
     mode: WorkflowRunMode,
     fallbackUnavailableToNative = false
   ): Promise<boolean> => {
-    if (orchestrating || isStreaming || sending) return false;
-    if (hasActiveWorkflow) {
-      pushToast("当前会话已有活跃的闭环编排流水线，请等待或中止后再发起", "error");
-      return false;
-    }
+    if (orchestrating || sending) return false;
 
     let prompt = rawPrompt.trim();
     if (!prompt && mode === "review_only") {
@@ -2017,29 +2015,34 @@ export const ChatStage: React.FC = () => {
     }
     // 随编排一并提交当前就绪附件（图片/文档），后端会落地为可读文件并注入各角色任务提示
     const attachmentInputs = draftsToAttachmentInputs(attachments);
+    const workflowInput: StartWorkflowInput = {
+      prompt,
+      mode,
+      ...(attachmentInputs.length > 0 ? { attachments: attachmentInputs } : {}),
+      ...(fallbackUnavailableToNative ? { fallbackUnavailableToNative: true } : {})
+    };
+    const shouldQueueWorkflow = isStreaming || hasActiveWorkflow || Boolean(messageQueue?.items.length);
 
     const draftKey = draftKeyForSession(activeDraftSessionId);
     setOrchestrating(true);
     try {
-      if (!fallbackUnavailableToNative) {
-        const preflight = await preflightOrchestration({ mode });
-        if (preflight && !preflight.ok) {
-          setPreflightBlocker({
-            prompt,
-            mode,
-            result: preflight
-          });
-          return false;
+      if (shouldQueueWorkflow) {
+        if (!await queueWorkflow(workflowInput)) return false;
+      } else {
+        if (!fallbackUnavailableToNative) {
+          const preflight = await preflightOrchestration({ mode });
+          if (preflight && !preflight.ok) {
+            setPreflightBlocker({
+              prompt,
+              mode,
+              result: preflight
+            });
+            return false;
+          }
         }
+        const run = await startWorkflow(workflowInput);
+        if (!run) return false;
       }
-
-      const run = await startWorkflow({
-        prompt,
-        mode,
-        ...(attachmentInputs.length > 0 ? { attachments: attachmentInputs } : {}),
-        ...(fallbackUnavailableToNative ? { fallbackUnavailableToNative: true } : {})
-      });
-      if (!run) return false;
 
       setPreflightBlocker(null);
       setOrchestrateBarOpen(false);
@@ -2116,7 +2119,7 @@ export const ChatStage: React.FC = () => {
     }
   };
 
-  const shouldQueue = !hasActiveWorkflow && (isStreaming || !!messageQueue?.items.length);
+  const shouldQueue = isStreaming || !!messageQueue?.items.length || hasActiveWorkflow;
   const steeringSupported = activeHarnessInfo.capabilities.supportsSteering === true;
   const guidanceReady =
     runtimeStatus === "online" &&
@@ -2167,10 +2170,6 @@ export const ChatStage: React.FC = () => {
   const handleSend = async () => {
     if (sending || orchestrating || guiding) return;
     const cmdMatch = parseOrchestrateCommand(inputText);
-    if (shouldQueue && (orchestrateBarOpen || cmdMatch.matched)) {
-      pushToast("请先完成当前对话和队列，再发起编排", "info");
-      return;
-    }
     if (cmdMatch.matched) {
       if (!cmdMatch.prompt && orchestrateMode !== "review_only") {
         setInputText("");

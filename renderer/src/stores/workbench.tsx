@@ -538,6 +538,7 @@ export interface WorkbenchContextValue {
     input?: OrchestrationPreflightInput
   ) => Promise<OrchestrationPreflightResult | null>;
   startWorkflow: (input: StartWorkflowInput) => Promise<WorkflowRun | null>;
+  queueWorkflow: (input: StartWorkflowInput) => Promise<MessageQueue | null>;
   retryWorkflowStage: (runId: string, role: string, input: WorkflowRetryStageInput) => Promise<WorkflowRun | null>;
   continueWorkflow: (runId: string, extraRounds?: number) => Promise<WorkflowRun | null>;
   recoverWorkflow: (runId: string) => Promise<WorkflowRun | null>;
@@ -3271,7 +3272,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
 
-      if (hasActiveWorkflowRun(sessionWorkflows, activeSessionId)) {
+      if (hasActiveWorkflowRun(sessionWorkflows, activeSessionId) && !options?.queue) {
         pushToast("当前会话存在活跃的多 Agent 闭环流水线，请先完成确认或中止后再发送普通对话", "error");
         restoreTextIfNeeded(initialDraftKey);
         return false;
@@ -4292,6 +4293,41 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       pushToast,
       sessionWorkflows,
       streamingTurnId
+    ]
+  );
+
+  /** 当前会话有轮次、编排或待发项时，把下一次编排排到队尾，结束后自动启动。 */
+  const queueWorkflow = useCallback(
+    async (input: StartWorkflowInput): Promise<MessageQueue | null> => {
+      let targetSessionId = activeSessionId;
+      if (!targetSessionId) {
+        const created = await createSession(
+          activeWorkspaceId ?? undefined,
+          activeScene,
+          activePermissionMode
+        );
+        if (!created) return null;
+        targetSessionId = created.id;
+      }
+      try {
+        const next = await apiClient.enqueueWorkflow(targetSessionId, input);
+        applyQueue(next);
+        pushToast("已加入编排队列");
+        return next;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "加入编排队列失败";
+        pushToast(msg, "error");
+        return null;
+      }
+    },
+    [
+      activePermissionMode,
+      activeScene,
+      activeSessionId,
+      activeWorkspaceId,
+      applyQueue,
+      createSession,
+      pushToast
     ]
   );
 
@@ -5570,6 +5606,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     deleteWorkflowGraph,
     preflightOrchestration,
     startWorkflow,
+    queueWorkflow,
     retryWorkflowStage,
     continueWorkflow,
     recoverWorkflow,

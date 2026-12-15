@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import type { GuidanceResult, Input, MessageQueue, Publish } from '../shared/contract.ts';
+import type {
+  GuidanceResult, Input, MessageQueue, MessageQueueItem, MessageQueueMessageItem, MessageQueueWorkflowItem,
+  Publish, WorkflowStartInput,
+} from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { SessionRouter } from './harnesses/session-router.ts';
@@ -11,6 +14,8 @@ interface Options {
   hasPending: (id: string) => boolean;
   acceptsInstruction: (id: string, turnId: string, input: Input<'message'>) => boolean;
   checkAvailable: (id: string) => void;
+  isBusy: (id: string) => boolean;
+  startWorkflow: (id: string, input: WorkflowStartInput) => Promise<void>;
 }
 
 const approval = '需要审批，处理后请手动继续';
@@ -18,6 +23,7 @@ const missed = '本轮补充未送达，请转为排队或撤回';
 
 export class MessageQueues {
   private readonly options: Options;
+  private readonly starting = new Set<string>();
 
   constructor(options: Options) {
     this.options = options;
@@ -28,8 +34,11 @@ export class MessageQueues {
   get(sessionId: string): MessageQueue {
     const row = this.options.store.get<{ revision: number; paused: string | null; items_json: string }>(
       'SELECT revision, paused, items_json FROM session_queues WHERE session_id=?', sessionId);
+    const stored = row ? JSON.parse(row.items_json) as Array<MessageQueueItem | (Omit<MessageQueueMessageItem, 'kind'> & { kind?: undefined })> : [];
     return { sessionId, revision: row?.revision ?? 0, paused: row?.paused ?? null,
-      items: row ? JSON.parse(row.items_json) : [] };
+      items: stored.map(item => item.kind === 'workflow'
+        ? item
+        : { ...item, kind: 'message' as const }) };
   }
 
   private save(q: MessageQueue, notify = true) {
@@ -49,13 +58,30 @@ export class MessageQueues {
     this.options.publish('queue_changed', { sessionId, revision });
   }
 
+  private isBusy(id: string) {
+    return this.starting.has(id) || this.options.isBusy(id);
+  }
+
   add(id: string, input: Input<'message'>) {
     const q = this.get(id);
-    const { store, agent, hasPending } = this.options;
+    const { store, hasPending } = this.options;
     if (hasPending(id)) q.paused = approval;
-    else if (!agent.activeTurnId(id)) q.paused ??= '当前轮已结束，请确认后继续';
-    q.items.push({ id: randomUUID(), input: { ...input, permissionMode: store.session(id).permissionMode } });
+    else if (!this.isBusy(id)) q.paused ??= '当前轮已结束，请确认后继续';
+    q.items.push({
+      id: randomUUID(), kind: 'message',
+      input: { ...input, permissionMode: store.session(id).permissionMode },
+    });
     return this.save(q);
+  }
+
+  addWorkflow(id: string, workflow: WorkflowStartInput) {
+    const q = this.get(id);
+    if (this.options.hasPending(id)) q.paused = approval;
+    else if (!this.isBusy(id) && q.items.length) q.paused ??= '队列已暂停，请确认后继续';
+    q.items.push({ id: randomUUID(), kind: 'workflow', workflow });
+    const saved = this.save(q);
+    if (!saved.paused && !this.isBusy(id)) this.advance(id);
+    return saved;
   }
 
   async guide(id: string, input: Input<'guidance'>): Promise<GuidanceResult> {
@@ -93,7 +119,7 @@ export class MessageQueues {
     const q = this.get(id);
     if (q.paused) throw new ApiError(40301, '指令队列已暂停，请先处理后再引导本轮');
     q.items.push({
-      id: randomUUID(), targetTurnId: input.turnId,
+      id: randomUUID(), kind: 'message', targetTurnId: input.turnId,
       input: { ...messageInput, permissionMode: session.permissionMode },
     });
     return { sessionId: id, turnId: input.turnId, mode: 'live', queue: this.save(q) };
@@ -114,9 +140,10 @@ export class MessageQueues {
   takeInstruction(sessionId: string, turnId: string) {
     const q = this.get(sessionId);
     if (q.paused) return;
-    const index = q.items.findIndex(item => item.targetTurnId === turnId);
+    const index = q.items.findIndex(item => item.kind === 'message' && item.targetTurnId === turnId);
     if (index < 0) return;
-    const { id, input } = q.items[index];
+    const item = q.items[index] as MessageQueueMessageItem;
+    const { id, input } = item;
     if (!this.canDeliver(sessionId, turnId, input)) {
       q.paused = missed;
       this.save(q);
@@ -137,33 +164,45 @@ export class MessageQueues {
   edit(id: string, change: Input<'queueEdit'>) {
     const q = this.get(id);
     if (q.revision !== change.revision || !q.items.length) throw new ApiError(40301, '队列已变化，请核对后重试');
+    if (this.starting.has(id)) throw new ApiError(40301, '队列项正在启动，请稍候');
     if (change.op === 'resume') {
       if (!q.paused) throw new ApiError(40301, '队列正在运行');
-      if (q.items.some(item => item.targetTurnId)) throw new ApiError(40301, missed);
+      if (q.items.some(item => item.kind === 'message' && item.targetTurnId)) throw new ApiError(40301, missed);
       if (this.options.hasPending(id)) throw new ApiError(40301, '请先处理待审批操作');
       q.paused = null;
       this.save(q);
-      if (!this.options.agent.activeTurnId(id)) this.advance(id, true);
+      if (!this.isBusy(id)) this.advance(id, true);
       return this.get(id);
     }
     if (change.op === 'pause') q.paused = '已手动暂停';
     else {
       const i = q.items.findIndex(item => item.id === change.id);
       if (i < 0) throw new ApiError(40001, '未找到待发送指令');
+      const item = q.items[i];
       if (change.op === 'supplement') {
-        const { input } = q.items[i];
-        if (q.paused || q.items.some(item => item.targetTurnId)) throw new ApiError(40301, '请先处理队列中的暂停或补充指令');
+        if (item.kind !== 'message') throw new ApiError(40001, '编排任务不能用于本轮补充');
+        const { input } = item;
+        if (q.paused || q.items.some(entry => entry.kind === 'message' && entry.targetTurnId)) {
+          throw new ApiError(40301, '请先处理队列中的暂停或补充指令');
+        }
         if (input.attachments?.length || input.attachedFiles?.length || input.skillIds?.length) {
           throw new ApiError(40001, '仅支持无附件、无技能的纯文本补充');
         }
         if (!this.canDeliver(id, change.turnId, input)) throw new ApiError(40301, '请确认内置轮次仍在执行，且模型、场景和权限与本轮一致');
-        q.items[i].targetTurnId = change.turnId;
+        item.targetTurnId = change.turnId;
       }
       if (change.op === 'requeue' || change.op === 'remove') {
-        if (q.items[i].targetTurnId && q.paused === missed) q.paused = '请确认后继续队列';
-        delete q.items[i].targetTurnId;
+        if (item.kind === 'message' && item.targetTurnId && q.paused === missed) q.paused = '请确认后继续队列';
+        if (item.kind === 'message') delete item.targetTurnId;
       }
-      if (change.op === 'edit') q.items[i].input.content = change.content;
+      if (change.op === 'edit') {
+        if (item.kind === 'workflow') {
+          if (change.content.length > 24_000) throw new ApiError(40001, '编排需求最多 24,000 字符');
+          item.workflow.prompt = change.content;
+        } else {
+          item.input.content = change.content;
+        }
+      }
       if (change.op === 'remove') q.items.splice(i, 1);
       if (change.op === 'move') {
         const j = i + (change.direction === 'up' ? -1 : 1);
@@ -178,12 +217,15 @@ export class MessageQueues {
   advance(id: string, manual = false) {
     const q = this.get(id);
     if (q.paused || !q.items.length) return;
-    if (q.items.some(item => item.targetTurnId)) return this.pause(id, missed);
+    if (q.items.some(item => item.kind === 'message' && item.targetTurnId)) return this.pause(id, missed);
+    if (this.isBusy(id)) return;
+    const head = q.items[0];
+    if (head.kind === 'workflow') return void this.advanceWorkflow(id, head);
     const { checkAvailable, hasPending, agent, store } = this.options;
     try {
       checkAvailable(id);
       if (hasPending(id)) throw new ApiError(40301, approval);
-      const { input } = q.items[0];
+      const { input } = head;
       if (!manual && input.permissionMode !== store.session(id).permissionMode) {
         throw new ApiError(40301, '会话权限已变更，请确认后按当前权限继续');
       }
@@ -196,5 +238,28 @@ export class MessageQueues {
     } catch (error) {
       this.pause(id, apiError(error).message);
     }
+  }
+
+  private async advanceWorkflow(id: string, item: MessageQueueWorkflowItem) {
+    this.starting.add(id);
+    let started = false;
+    try {
+      this.options.checkAvailable(id);
+      if (this.options.hasPending(id)) throw new ApiError(40301, approval);
+      await this.options.startWorkflow(id, item.workflow);
+      const current = this.get(id);
+      if (current.items[0]?.id !== item.id) return;
+      current.items.shift();
+      this.save(current);
+      started = true;
+    } catch (error) {
+      const current = this.get(id);
+      if (current.items[0]?.id === item.id) this.pause(id, apiError(error).message);
+    } finally {
+      this.starting.delete(id);
+    }
+    // 极快的编排可能在 startWorkflow 返回前已经结束；完成回调当时会被 starting 挡住，
+    // 所以先释放启动标记，再补一次推进，避免下一条永久等待。
+    if (started) this.advance(id);
   }
 }

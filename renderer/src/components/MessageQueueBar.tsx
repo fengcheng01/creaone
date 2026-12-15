@@ -1,6 +1,13 @@
 import { useState } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, ListOrdered, Pause, Pencil, Play, X } from "lucide-react";
 import type { Input, MessageQueue } from "../../../src/shared/contract.ts";
+import {
+  queueItemAttachmentCount,
+  queueItemEditText,
+  queueItemMeta,
+  queueItemTitle,
+  queueMessageInstruction,
+} from "../utils/messageQueue";
 import "../styles/queue.css";
 
 type Props = {
@@ -24,12 +31,13 @@ export function MessageQueueBar({ queue, pending, turnId, edit }: Props) {
       setBusy(false);
     }
   };
-  const instruction = items.find(item => item.targetTurnId);
+  const instruction = queueMessageInstruction(items);
+  const head = items[0];
   const summary = instruction
     ? (paused ? "本轮引导未送达，请转为排队或撤回" : "将在本轮下个安全步骤注入")
-    : paused && paused !== "已手动暂停" ? paused : items[0].input.content || "附件";
+    : paused && paused !== "已手动暂停" ? paused : head ? queueItemTitle(head) : "";
   return (
-    <section className="message-queue" aria-label="指令队列">
+    <section className="message-queue" aria-label="指令与编排队列">
       <div className="queue-head">
         <button type="button" className="queue-toggle" aria-expanded={expanded}
           disabled={!!draft} onClick={() => setExpanded(!expanded)}>
@@ -45,8 +53,12 @@ export function MessageQueueBar({ queue, pending, turnId, edit }: Props) {
         </button>
       </div>
       {expanded && <ol>
-        {items.map(({ id, input, targetTurnId }, index) => {
-          const count = input.attachments?.length || input.attachedFiles?.length || 0;
+        {items.map((item, index) => {
+          const { id } = item;
+          const workflow = item.kind === "workflow";
+          const input = item.kind === "message" ? item.input : undefined;
+          const targetTurnId = item.kind === "message" ? item.targetTurnId : undefined;
+          const count = queueItemAttachmentCount(item);
           return (
             <li key={id}>
               <span>{index + 1}</span>
@@ -65,13 +77,16 @@ export function MessageQueueBar({ queue, pending, turnId, edit }: Props) {
               ) : (
                 <>
                   <div className="queue-content">
-                    <p title={input.content}>{input.content || "附件"}</p>
-                    <small>{[targetTurnId && (paused ? "未送达" : "待引导本轮"), input.modelId, count ? count + " 个附件" : ""].filter(Boolean).join(" · ")}</small>
+                    <p title={queueItemTitle(item)}>
+                      {workflow && <span className="queue-kind">编排</span>}
+                      {queueItemTitle(item)}
+                    </p>
+                    <small>{queueItemMeta(item, paused)}</small>
                   </div>
-                  {targetTurnId ? (
+                  {!workflow && targetTurnId ? (
                     <button type="button" className="queue-switch" disabled={busy || !!draft}
                       onClick={() => void change({ op: "requeue", id, revision })}>转为排队</button>
-                  ) : turnId && !instruction && !paused && !pending && !count && !input.skillIds?.length &&
+                  ) : !workflow && input && turnId && !instruction && !paused && !pending && !count && !input.skillIds?.length &&
                     (!input.harnessId || input.harnessId === "creaone-native") && (
                     <button type="button" className="queue-switch" disabled={busy || !!draft}
                       title="在下次工具返回后补充给当前模型。若本轮结束，将暂停队列等待确认"
@@ -83,7 +98,9 @@ export function MessageQueueBar({ queue, pending, turnId, edit }: Props) {
                     onClick={() => void change({ op: "move", id, revision, direction: "down" })}><ArrowDown size={14} /></button>
                   <button type="button" title="编辑并暂停队列" aria-label="编辑" disabled={busy || !!draft}
                     onClick={async () => {
-                      if (paused || await change({ op: "pause", revision })) setEditing({ id, content: input.content });
+                      if (paused || await change({ op: "pause", revision })) {
+                        setEditing({ id, content: queueItemEditText(item) });
+                      }
                     }}><Pencil size={14} /></button>
                   <button type="button" title="撤回" aria-label="撤回" disabled={busy || !!draft}
                     onClick={() => void change({ op: "remove", revision, id })}><X size={15} /></button>

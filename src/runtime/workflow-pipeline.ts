@@ -444,7 +444,9 @@ interface Options {
   traceFlushIntervalMs?: number;
   /** 跨引擎统一的会话标题自动总结服务（缺省时自建降级实例） */
   titles?: SessionTitleService;
-  assertSessionIdle(sessionId: string): void;
+  assertSessionIdle(sessionId: string, ignoreQueue?: boolean): void;
+  /** 一次由队列自动推进的编排真正进入终态后通知队列。 */
+  onSettled?(sessionId: string, status: WorkflowRunStatus): void;
 }
 
 export class WorkflowPipelineEngine {
@@ -525,19 +527,28 @@ export class WorkflowPipelineEngine {
     return this.resolveProfile(this.configuredProfile(input), input.mode ?? 'full', this.activeGraph());
   }
 
-  private assertIdle(sessionId: string) {
+  private assertIdle(sessionId: string, ignoreQueue = false) {
     this.store.session(sessionId);
     if (this.closed || this.hasActiveRun(sessionId)) throw new ApiError(40301, '该会话已有活跃流水线或运行时正在关闭');
-    this.options.assertSessionIdle(sessionId);
+    this.options.assertSessionIdle(sessionId, ignoreQueue);
   }
 
   async start(sessionId: string, input: WorkflowStartInput) {
-    this.assertIdle(sessionId);
+    return this.startRun(sessionId, input, false);
+  }
+
+  /** 由会话队列在空闲时启动；队首项仍在队列中，因此不执行“队列为空”校验。 */
+  async startQueued(sessionId: string, input: WorkflowStartInput) {
+    return this.startRun(sessionId, input, true);
+  }
+
+  private async startRun(sessionId: string, input: WorkflowStartInput, fromQueue: boolean) {
+    this.assertIdle(sessionId, fromQueue);
     const mode = input.mode ?? 'full';
     const profileSnapshot = this.configuredProfile(input);
     const graphSnapshot = this.activeGraph();
     const { resolvedRoles, missing } = await this.resolveProfile(profileSnapshot, mode, graphSnapshot);
-    this.assertIdle(sessionId);
+    this.assertIdle(sessionId, fromQueue);
     if (missing.length && !input.fallbackUnavailableToNative) {
       throw new ApiError(40001, '以下角色的引擎不可用：' + missing.map(role =>
         orchestrationRoleNames[role.role] + '（' + role.role + '，' + role.name + '）：' + role.reason).join('；'));
@@ -545,7 +556,7 @@ export class WorkflowPipelineEngine {
     for (const role of orchestrationRoles) profileSnapshot.roles[role].modelId = resolvedRoles[role].modelId;
     if (missing.length) {
       const native = await this.probe(NATIVE_HARNESS);
-      this.assertIdle(sessionId);
+      this.assertIdle(sessionId, fromQueue);
       if (!native.available || !native.authenticated) {
         throw new ApiError(40001, 'CreaOne 内置引擎无法用于回退：' + (native.reason || '请检查内置引擎设置'));
       }
@@ -1780,6 +1791,7 @@ export class WorkflowPipelineEngine {
       execution.dirtyTraces = false;
       this.options.island?.clearWorkflowGate(execution.run.id);
       this.active.delete(sessionId);
+      this.options.onSettled?.(sessionId, outcome.status);
     }
   }
 

@@ -1375,11 +1375,26 @@ export interface WriteRecovery {
   preview?: string;
 }
 
+export interface MessageQueueMessageItem {
+  id: string;
+  kind: 'message';
+  input: Input<'message'>;
+  targetTurnId?: string;
+}
+
+export interface MessageQueueWorkflowItem {
+  id: string;
+  kind: 'workflow';
+  workflow: WorkflowStartInput;
+}
+
+export type MessageQueueItem = MessageQueueMessageItem | MessageQueueWorkflowItem;
+
 export interface MessageQueue {
   sessionId: string;
   revision: number;
   paused: string | null;
-  items: { id: string; input: Input<'message'>; targetTurnId?: string }[];
+  items: MessageQueueItem[];
 }
 
 export interface SessionActivity {

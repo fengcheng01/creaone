@@ -66,6 +66,8 @@ export const OrchestratorStudio: React.FC = () => {
     models,
     sessionWorkflows,
     hasActiveWorkflow,
+    isStreaming,
+    messageQueue,
     checkpoints,
     pendingApprovals,
     resolvingApprovalIds,
@@ -77,6 +79,7 @@ export const OrchestratorStudio: React.FC = () => {
     resetWorkflowGraph,
     deleteWorkflowGraph,
     startWorkflow,
+    queueWorkflow,
     retryWorkflowStage,
     continueWorkflow,
     recoverWorkflow,
@@ -572,8 +575,16 @@ export const OrchestratorStudio: React.FC = () => {
     e.preventDefault();
     const prompt = quickPrompt.trim();
     if (!prompt || startingRun) return;
+    const shouldQueue = isStreaming || hasActiveWorkflow || Boolean(messageQueue?.items.length);
     setStartingRun(true);
     try {
+      if (shouldQueue) {
+        if (await queueWorkflow({ prompt, mode: quickMode })) {
+          setQuickStartOpen(false);
+          setQuickPrompt("");
+        }
+        return;
+      }
       const run = await startWorkflow({ prompt, mode: quickMode });
       if (run) {
         setSelectedRunId(run.id);
@@ -1438,7 +1449,11 @@ export const OrchestratorStudio: React.FC = () => {
             onSubmit={handleQuickStartWorkflow}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong>⚡ 启动多 Agent 闭环编排流水线</strong>
+              <strong>
+                {isStreaming || hasActiveWorkflow || messageQueue?.items.length
+                  ? "⚡ 将多 Agent 编排加入队列"
+                  : "⚡ 启动多 Agent 闭环编排流水线"}
+              </strong>
               <button
                 type="button"
                 className="icon-btn"
@@ -1487,7 +1502,11 @@ export const OrchestratorStudio: React.FC = () => {
                 className="btn btn-accent"
                 disabled={startingRun || !quickPrompt.trim()}
               >
-                {startingRun ? "启动中…" : "▶ 立即启动"}
+                {startingRun
+                  ? "提交中…"
+                  : isStreaming || hasActiveWorkflow || messageQueue?.items.length
+                    ? "加入队列"
+                    : "▶ 立即启动"}
               </button>
             </div>
           </form>

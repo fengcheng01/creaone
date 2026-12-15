@@ -462,6 +462,12 @@ class CreaOneApiClient {
     });
   }
 
+  public enqueueWorkflow(sessionId: string, input: StartWorkflowInput) {
+    return this.request<MessageQueue>(`/sessions/${encodeURIComponent(sessionId)}/queue/workflows`, {
+      method: "POST", body: JSON.stringify(input)
+    });
+  }
+
   public editQueue(sessionId: string, input: Input<"queueEdit">) {
     return this.request<MessageQueue>(`/sessions/${encodeURIComponent(sessionId)}/queue`, {
       method: "PATCH", body: JSON.stringify(input)
