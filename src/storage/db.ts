@@ -12,9 +12,10 @@ import type {
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
-  WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun,
+  TaskHistory, TaskHistoryRange, TaskHistoryRecord, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import { taskHistoryRangeMs } from '../../common/task-history.ts';
 import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens } from '../shared/context-window.ts';
 import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
@@ -36,6 +37,31 @@ function activityIssue(message: string | null, workflow: boolean): SessionActivi
   if (/网络|连接|network|fetch failed|econn|enotfound/iu.test(text)) return 'network';
   return workflow ? 'workflow' : 'execution';
 }
+
+function activityUsage(json: string | null | undefined): SessionActivity['usage'] | undefined {
+  if (!json) return undefined;
+  try {
+    const value = JSON.parse(json) as Partial<NonNullable<SessionActivity['usage']>>;
+    const number = (input: unknown) => typeof input === 'number' && Number.isFinite(input) ? input : 0;
+    return {
+      elapsedMs: number(value.elapsedMs),
+      calls: number(value.calls),
+      inputTokens: number(value.inputTokens),
+      outputTokens: number(value.outputTokens),
+      partialCalls: number(value.partialCalls),
+      timeLimitMs: number(value.timeLimitMs),
+      tokenLimit: number(value.tokenLimit)
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function promptExcerpt(value: string | null): string {
+  const text = (value ?? '').replace(/\s+/gu, ' ').trim();
+  return text.length > 160 ? text.slice(0, 159) + '…' : text;
+}
+
 const now = () => new Date().toISOString();
 const workspaceColumns = 'id, name, kind, root_path AS rootPath, last_opened_at AS lastOpenedAt';
 const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspaceName, w.kind AS workspaceKind, s.scene, s.title, ' +
@@ -741,6 +767,108 @@ export class Store extends DatabaseConnection {
         updatedAt: (workflow ? row.workflowAt : row.eventAt) ?? row.updatedAt });
     }
     return result;
+  }
+
+  // 任务历史只返回已结束任务，排除工具日志、错误原文、命令和本机路径。
+  taskHistory(range: TaskHistoryRange, at = Date.now()): TaskHistory {
+    const limit = 200;
+    const fromMs = at - taskHistoryRangeMs[range];
+    const from = new Date(fromMs).toISOString();
+    const generatedAt = new Date(at).toISOString();
+    const records: TaskHistoryRecord[] = [];
+    type WorkflowHistoryRow = {
+      workflowId: string; sessionId: string; sessionTitle: string; workspaceName: string;
+      turnId: string; prompt: string | null; workflowStatus: WorkflowRunStatus; round: number;
+      message: string | null; updatedAt: string; usageJson: string | null;
+    };
+    const workflows = this.all<WorkflowHistoryRow>(`
+      SELECT w.id AS workflowId, w.session_id AS sessionId, s.title AS sessionTitle,
+        ws.name AS workspaceName, w.turn_id AS turnId, substr(w.prompt, 1, 4096) AS prompt,
+        w.status AS workflowStatus, w.round AS round, w.error_message AS message,
+        w.updated_at AS updatedAt, tu.usage_json AS usageJson
+      FROM workflow_runs w
+      JOIN sessions s ON s.id=w.session_id
+      JOIN workspaces ws ON ws.id=s.workspace_id
+      LEFT JOIN task_usage tu ON tu.session_id=w.session_id AND tu.turn_id=w.turn_id
+      WHERE w.status IN ('completed','halted','failed','cancelled') AND w.updated_at>=?
+      ORDER BY w.updated_at DESC, w.rowid DESC LIMIT ?`, from, limit + 1);
+    for (const row of workflows) {
+      const interrupted = row.message === interruptedWorkflow;
+      const status: TaskHistoryRecord['status'] = row.workflowStatus === 'completed' ? 'completed'
+        : row.workflowStatus === 'cancelled' ? (interrupted ? 'interrupted' : 'cancelled') : 'failed';
+      const issue = status === 'interrupted' ? 'interrupted'
+        : status === 'failed' ? activityIssue(row.message, true) : undefined;
+      const usage = activityUsage(row.usageJson);
+      records.push({
+        id: row.workflowId, sessionId: row.sessionId, sessionTitle: row.sessionTitle,
+        workspaceName: row.workspaceName, promptExcerpt: promptExcerpt(row.prompt), turnId: row.turnId,
+        status, updatedAt: row.updatedAt, workflowId: row.workflowId, workflowStatus: row.workflowStatus,
+        round: row.round, ...(issue ? { issue } : {}), ...(usage ? { usage } : {})
+      });
+    }
+
+    type TurnHistoryRow = {
+      eventId: string; sessionId: string; sessionTitle: string; workspaceName: string;
+      turnId: string; eventType: string; finishReason: string | null; interrupted: number | null;
+      limited: number | null; message: string | null; prompt: string | null;
+      updatedAt: string; usageJson: string | null;
+    };
+    const turns = this.all<TurnHistoryRow>(`
+      SELECT e.id AS eventId, e.session_id AS sessionId, s.title AS sessionTitle,
+        ws.name AS workspaceName, json_extract(e.payload_json, '$.turnId') AS turnId,
+        e.type AS eventType, e.payload_json ->> '$.finishReason' AS finishReason,
+        e.payload_json ->> '$.interrupted' AS interrupted,
+        e.payload_json ->> '$.stepLimitReached' AS limited,
+        e.payload_json ->> '$.message' AS message, e.created_at AS updatedAt,
+        tu.usage_json AS usageJson,
+        (SELECT substr(json_extract(um.payload_json, '$.content'), 1, 4096) FROM events um
+          WHERE um.session_id=e.session_id AND um.type='user_message' AND json_valid(um.payload_json)
+            AND json_extract(um.payload_json, '$.turnId')=json_extract(e.payload_json, '$.turnId')
+          ORDER BY um.seq DESC LIMIT 1) AS prompt
+      FROM events e
+      JOIN sessions s ON s.id=e.session_id
+      JOIN workspaces ws ON ws.id=s.workspace_id
+      LEFT JOIN task_usage tu ON tu.session_id=e.session_id
+        AND tu.turn_id=json_extract(e.payload_json, '$.turnId')
+      WHERE e.type IN ('turn_completed','turn_error') AND e.created_at>=? AND json_valid(e.payload_json)
+        AND typeof(json_extract(e.payload_json, '$.turnId'))='text'
+        AND NOT EXISTS (
+          SELECT 1 FROM workflow_runs w WHERE w.session_id=e.session_id
+            AND w.turn_id=json_extract(e.payload_json, '$.turnId')
+        )
+      ORDER BY e.created_at DESC, e.seq DESC LIMIT ?`, from, limit + 1);
+    const seen = new Set<string>();
+    for (const row of turns) {
+      const key = row.sessionId + '\0' + row.turnId;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      let status: TaskHistoryRecord['status'];
+      if (row.eventType === 'turn_completed') {
+        status = row.finishReason === 'aborted' ? 'cancelled' : row.limited ? 'failed' : 'completed';
+      } else {
+        status = row.interrupted ? 'interrupted' : 'failed';
+      }
+      const issue = status === 'interrupted' ? 'interrupted'
+        : status !== 'failed' ? undefined
+          : row.limited ? 'steps' : activityIssue(row.message, false);
+      const usage = activityUsage(row.usageJson);
+      records.push({
+        id: row.sessionId + ':' + row.turnId, sessionId: row.sessionId,
+        sessionTitle: row.sessionTitle, workspaceName: row.workspaceName,
+        promptExcerpt: promptExcerpt(row.prompt), turnId: row.turnId, status,
+        updatedAt: row.updatedAt, ...(issue ? { issue } : {}), ...(usage ? { usage } : {})
+      });
+    }
+    records.sort((left, right) => {
+      const leftAt = Date.parse(left.updatedAt);
+      const rightAt = Date.parse(right.updatedAt);
+      return (Number.isFinite(rightAt) ? rightAt : 0) - (Number.isFinite(leftAt) ? leftAt : 0);
+    });
+    return {
+      range, from, generatedAt,
+      truncated: records.length > limit,
+      records: records.slice(0, limit)
+    };
   }
 
   unfinishedTurns() {

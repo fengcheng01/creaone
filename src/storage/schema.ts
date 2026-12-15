@@ -35,6 +35,11 @@ const schema = /* sql */ `
   CREATE INDEX IF NOT EXISTS events_user_message ON events(session_id, seq DESC) WHERE type='user_message';
   CREATE INDEX IF NOT EXISTS events_turn_state ON events(session_id, seq DESC)
     WHERE type IN ('turn_started','turn_completed','turn_error');
+  CREATE INDEX IF NOT EXISTS events_turn_history ON events(created_at DESC)
+    WHERE type IN ('turn_completed','turn_error');
+  CREATE INDEX IF NOT EXISTS events_user_turn_lookup ON events(
+    session_id, json_extract(payload_json, '$.turnId'), seq DESC
+  ) WHERE type='user_message' AND json_valid(payload_json);
   CREATE TABLE IF NOT EXISTS review_changes (
     event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,
     item_id TEXT NOT NULL, done INTEGER NOT NULL, level TEXT, text TEXT,

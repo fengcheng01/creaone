@@ -1253,6 +1253,33 @@ export interface SessionActivity {
   activeWorkers: number;
 }
 
+export type TaskHistoryRange = '24h' | '7d' | '30d';
+export type TaskHistoryStatus = 'completed' | 'failed' | 'interrupted' | 'cancelled';
+
+export interface TaskHistoryRecord {
+  id: string;
+  sessionId: string;
+  sessionTitle: string;
+  workspaceName: string;
+  promptExcerpt: string;
+  turnId: string;
+  status: TaskHistoryStatus;
+  updatedAt: string;
+  usage?: SessionActivity['usage'];
+  workflowId?: string;
+  workflowStatus?: WorkflowRunStatus;
+  round?: number;
+  issue?: SessionActivity['issue'];
+}
+
+export interface TaskHistory {
+  range: TaskHistoryRange;
+  from: string;
+  generatedAt: string;
+  truncated: boolean;
+  records: TaskHistoryRecord[];
+}
+
 export interface PendingApprovalRecord extends Turn {
   budget?: true;
   approvalId: string; callId: string; toolName: string; riskLevel: 'L2' | 'L3';

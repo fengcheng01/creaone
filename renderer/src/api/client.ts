@@ -113,6 +113,8 @@ import type {
   TaskCompletedPayload,
   TaskDiscardedPayload,
   TaskDispatchedPayload,
+  TaskHistory,
+  TaskHistoryRange,
   TaskMergedPayload,
   TaskProgressPayload,
   TeamBundleConfig,
@@ -399,6 +401,12 @@ class CreaOneApiClient {
 
   public listActivity(metrics = false): Promise<SessionActivity[]> {
     return this.request<SessionActivity[]>(metrics ? "/activity?metrics=1" : "/activity", { signal: AbortSignal.timeout(5000) });
+  }
+
+  public taskHistory(range: TaskHistoryRange): Promise<TaskHistory> {
+    return this.request<TaskHistory>("/activity/history?range=" + encodeURIComponent(range), {
+      signal: AbortSignal.timeout(8000)
+    });
   }
 
   public editReview(sessionId: string, input: Input<"reviewEdit">): Promise<SavedReview> {

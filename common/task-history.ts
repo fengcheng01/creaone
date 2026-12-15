@@ -1,0 +1,153 @@
+import type {
+  TaskHistoryRange,
+  TaskHistoryRecord,
+  TaskHistoryStatus
+} from '../src/shared/contract.ts';
+
+export const taskHistoryRanges: ReadonlyArray<{ id: TaskHistoryRange; label: string }> = [
+  { id: '24h', label: '近 24 小时' },
+  { id: '7d', label: '近 7 天' },
+  { id: '30d', label: '近 30 天' }
+];
+
+const hour = 60 * 60 * 1000;
+export const taskHistoryRangeMs: Record<TaskHistoryRange, number> = {
+  '24h': 24 * hour,
+  '7d': 7 * 24 * hour,
+  '30d': 30 * 24 * hour
+};
+
+export function isTaskHistoryRange(value: unknown): value is TaskHistoryRange {
+  return value === '24h' || value === '7d' || value === '30d';
+}
+
+function median(values: number[]) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((left, right) => left - right);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+function successRate(completed: number, failed: number, interrupted: number) {
+  const terminal = completed + failed + interrupted;
+  return terminal ? completed / terminal * 100 : null;
+}
+
+function failedStatus(status: TaskHistoryStatus) {
+  return status === 'failed' || status === 'interrupted';
+}
+
+export interface TaskHistoryMetrics {
+  total: number;
+  completed: number;
+  failed: number;
+  interrupted: number;
+  cancelled: number;
+  successRate: number | null;
+  measured: number;
+  calls: number;
+  tokens: number;
+  partial: boolean;
+  medianMs: number | null;
+}
+
+/** 汇总已结束任务。成功率排除用户取消，耗时中位数只采用已完成且有耗时记录的任务。 */
+export function summarizeTaskHistory(rows: readonly TaskHistoryRecord[]): TaskHistoryMetrics {
+  let completed = 0, failed = 0, interrupted = 0, cancelled = 0;
+  let measured = 0, calls = 0, tokens = 0;
+  let partial = false;
+  const durations: number[] = [];
+  for (const row of rows) {
+    if (row.status === 'completed') completed++;
+    else if (row.status === 'failed') failed++;
+    else if (row.status === 'interrupted') interrupted++;
+    else cancelled++;
+    if (!row.usage) continue;
+    measured++;
+    calls += row.usage.calls;
+    tokens += row.usage.inputTokens + row.usage.outputTokens;
+    if (row.usage.partialCalls) partial = true;
+    if (row.status === 'completed' && Number.isFinite(row.usage.elapsedMs)) {
+      durations.push(row.usage.elapsedMs);
+    }
+  }
+  return {
+    total: rows.length, completed, failed, interrupted, cancelled,
+    successRate: successRate(completed, failed, interrupted),
+    measured, calls, tokens, partial, medianMs: median(durations)
+  };
+}
+
+export interface TaskHistoryTrendPoint {
+  key: string;
+  label: string;
+  startAt: string;
+  endAt: string;
+  taskCount: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  successRate: number | null;
+  medianMs: number | null;
+  tokens: number;
+}
+
+function bucketLayout(range: TaskHistoryRange) {
+  if (range === '24h') return { count: 6, spanMs: 4 * hour, clock: true };
+  if (range === '7d') return { count: 7, spanMs: 24 * hour, clock: false };
+  return { count: 10, spanMs: 72 * hour, clock: false };
+}
+
+function bucketLabel(at: number, clock: boolean) {
+  return new Intl.DateTimeFormat('zh-CN', clock
+    ? { hour: '2-digit', minute: '2-digit', hour12: false }
+    : { month: 'numeric', day: 'numeric' }).format(new Date(at));
+}
+
+/** 按所选范围均匀分桶，展示任务量、成功率与完成耗时中位数的变化。 */
+export function taskHistoryTrend(
+  rows: readonly TaskHistoryRecord[],
+  range: TaskHistoryRange,
+  nowMs = Date.now()
+): TaskHistoryTrendPoint[] {
+  const layout = bucketLayout(range);
+  const rangeMs = taskHistoryRangeMs[range];
+  const start = nowMs - rangeMs;
+  const buckets = Array.from({ length: layout.count }, (_, index) => ({
+    index,
+    start: start + index * layout.spanMs,
+    end: Math.min(nowMs, start + (index + 1) * layout.spanMs),
+    taskCount: 0, completed: 0, failed: 0, cancelled: 0,
+    durations: [] as number[], tokens: 0
+  }));
+  for (const row of rows) {
+    const timestamp = Date.parse(row.updatedAt);
+    if (!Number.isFinite(timestamp) || timestamp < start || timestamp > nowMs) continue;
+    const index = Math.min(layout.count - 1,
+      Math.max(0, Math.floor((timestamp - start) / layout.spanMs)));
+    const bucket = buckets[index];
+    bucket.taskCount++;
+    if (row.status === 'completed') {
+      bucket.completed++;
+      if (row.usage && Number.isFinite(row.usage.elapsedMs)) bucket.durations.push(row.usage.elapsedMs);
+    } else if (failedStatus(row.status)) {
+      bucket.failed++;
+    } else {
+      bucket.cancelled++;
+    }
+    if (row.usage) bucket.tokens += row.usage.inputTokens + row.usage.outputTokens;
+  }
+  return buckets.map(bucket => ({
+    key: String(bucket.index),
+    label: bucketLabel(bucket.start, layout.clock),
+    startAt: new Date(bucket.start).toISOString(),
+    endAt: new Date(bucket.end).toISOString(),
+    taskCount: bucket.taskCount,
+    completed: bucket.completed,
+    failed: bucket.failed,
+    cancelled: bucket.cancelled,
+    successRate: successRate(bucket.completed, bucket.failed, 0),
+    medianMs: median(bucket.durations),
+    tokens: bucket.tokens
+  }));
+}

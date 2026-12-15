@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {
+  isTaskHistoryRange, summarizeTaskHistory, taskHistoryRangeMs, taskHistoryTrend
+} from "../../common/task-history.ts";
 import { summarizeActivity, taskBudgets } from "../src/utils/taskActivity.ts";
 
 const usage = { elapsedMs: 5000, inputTokens: 10, outputTokens: 15, calls: 2, partialCalls: 0, tokenLimit: 100, timeLimitMs: 0 };
@@ -23,4 +26,64 @@ test("仅展示正在执行或等待确认任务的实际预算占用，保留�
   assert.deepEqual(taskBudgets({ status: "running" }), []);
   assert.deepEqual(taskBudgets({ status: "running", usage }), [{ name: "Token 预算", used: 25, limit: 100, percent: 25 }]);
   assert.equal(taskBudgets({ status: "pending", usage: { ...usage, timeLimitMs: 4000 } })[0].percent, 125);
+});
+
+test("任务历史汇总排除取消样本的成功率并只统计已完成耗时", () => {
+  const row = (status, elapsedMs, partialCalls = 0) => ({
+    status, updatedAt: "2026-12-15T10:00:00.000Z",
+    usage: { ...usage, elapsedMs, partialCalls }
+  });
+  const summary = summarizeTaskHistory([
+    row("completed", 5000),
+    row("completed", 1000, 1),
+    row("failed", 7000),
+    row("interrupted", 3000),
+    row("cancelled", 9000),
+    { status: "completed", updatedAt: "2026-12-15T10:00:00.000Z" }
+  ]);
+  assert.deepEqual(summary, {
+    total: 6, completed: 3, failed: 1, interrupted: 1, cancelled: 1,
+    successRate: 60, measured: 5, calls: 10, tokens: 125,
+    partial: true, medianMs: 3000
+  });
+  assert.equal(summarizeTaskHistory([]).successRate, null);
+  assert.equal(summarizeTaskHistory([row("cancelled", 1)]).successRate, null);
+});
+
+test("任务历史趋势按范围分桶，范围外样本不会进入图表", () => {
+  const hour = 60 * 60 * 1000;
+  const now = Date.UTC(2026, 11, 15, 12);
+  const record = (status, hoursAgo, elapsedMs = 0, tokens = 0) => ({
+    status,
+    updatedAt: new Date(now - hoursAgo * hour).toISOString(),
+    usage: {
+      elapsedMs, calls: 1, inputTokens: tokens, outputTokens: 0,
+      partialCalls: 0, tokenLimit: 0, timeLimitMs: 0
+    }
+  });
+  const rows = [
+    record("completed", 10, 5000, 20),
+    record("completed", 2, 1000, 30),
+    record("failed", 3, 2000, 40),
+    record("cancelled", 5, 3000),
+    record("completed", 48, 9000, 50),
+    record("completed", 200, 500, 10)
+  ];
+  const day = taskHistoryTrend(rows, "24h", now);
+  assert.equal(day.length, 6);
+  assert.deepEqual(day.map(point => point.taskCount), [0, 0, 0, 1, 1, 2]);
+  assert.equal(day[3].successRate, 100);
+  assert.equal(day[3].medianMs, 5000);
+  assert.equal(day[4].successRate, null);
+  assert.equal(day[4].cancelled, 1);
+  assert.equal(day[5].successRate, 50);
+  assert.equal(day[5].medianMs, 1000);
+  assert.equal(day[5].cancelled, 0);
+  assert.equal(taskHistoryTrend(rows, "7d", now).reduce((sum, point) => sum + point.taskCount, 0), 5);
+  assert.equal(taskHistoryTrend(rows, "7d", now).length, 7);
+  assert.equal(taskHistoryTrend(rows, "30d", now).reduce((sum, point) => sum + point.taskCount, 0), 6);
+  assert.equal(taskHistoryTrend(rows, "30d", now).length, 10);
+  assert.equal(taskHistoryRangeMs["30d"], 30 * 24 * hour);
+  assert.equal(isTaskHistoryRange("24h"), true);
+  assert.equal(isTaskHistoryRange("90d"), false);
 });

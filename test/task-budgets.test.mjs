@@ -80,6 +80,16 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
   assert.equal(done.tokenLimit, 4608);
   assert.equal(done.partialCalls, 0);
   assert.ok(done.elapsedMs > 0);
+  const history = await f.api('/activity/history?range=24h');
+  const record = history.records.find(item => item.turnId === done.turnId);
+  assert.equal(record.status, 'completed');
+  assert.equal(record.promptExcerpt, '复核');
+  assert.deepEqual(record.usage, {
+    elapsedMs: done.elapsedMs, calls: done.calls, inputTokens: done.inputTokens,
+    outputTokens: done.outputTokens, partialCalls: done.partialCalls,
+    timeLimitMs: done.timeLimitMs, tokenLimit: done.tokenLimit,
+  });
+  await f.api('/activity/history?range=bad', undefined, 'GET', 40001);
   await f.restart();
   assert.deepEqual(await f.usage(), [done]);
   assert.equal((await f.api(config)).taskTimeLimitMinutes, 5);
