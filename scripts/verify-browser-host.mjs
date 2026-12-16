@@ -71,6 +71,12 @@ const server = createServer((req, res) => {
       setTimeout(() => { document.getElementById('content').textContent = '页面内容已动态改写'; }, 300);
     </script>`);
   }
+  if (req.url === '/ordered') {
+    return res.end('<title>Ordered</title><main><h2>标题一</h2><p>正文一</p><h2>标题二</h2><p>正文二</p></main>');
+  }
+  if (req.url === '/base') {
+    return res.end('<title>Base</title><base href="/wiki/"><a href="details">查看详情</a>');
+  }
   return res.end('<title>Work</title><form action="/next"><input name="name" aria-label="Name">' +
     '<select name="pick" aria-label="Pick"><option>Uno</option><optgroup disabled><option value="Dos">Disabled</option></optgroup><option value="Dos">Second</option></select><button>Go</button></form>');
 });
@@ -149,6 +155,13 @@ async function verifyBrowserHost() {
   assert.ok(content.links.some(link => link.text === '查看详情' && link.url === base + '/issues/42'));
   assert.ok(!content.links.some(link => link.text === '危险链接'));
   assert.ok(content.totalChars > 0 && content.nextOffset === null);
+  const located = await host.read('one', 'work', { maxChars: 500, query: '登录接口' });
+  assert.equal(located.matchCount, 1);
+  assert.match(located.matches[0].snippet, /登录接口返回 500/u);
+  const locatedPage = await host.read('one', 'work', {
+    snapshotId: located.snapshotId, offset: located.matches[0].offset, maxChars: 500,
+  });
+  assert.match(locatedPage.text, /^登录接口返回 500/u);
 
   stage = '正文续读绑定首次读取快照';
   await host.open('one', 'work', base + '/dynamic');
@@ -166,6 +179,19 @@ async function verifyBrowserHost() {
   await assert.rejects(host.read('one', 'work', {
     snapshotId: firstRead.snapshotId, offset: firstRead.nextOffset,
   }), error => error.code === 40901 && /快照已失效/u.test(error.message));
+
+  stage = '正文按语义树子节点顺序保持标题与正文对应';
+  await host.open('one', 'work', base + '/ordered');
+  const ordered = await host.read('one', 'work', { maxChars: 500 });
+  const order = ['标题一', '正文一', '标题二', '正文二'].map(text => ordered.text.indexOf(text));
+  assert.ok(order.every(index => index >= 0), ordered.text);
+  assert.deepEqual([...order].sort((a, b) => a - b), order, ordered.text);
+
+  stage = '站内链接按浏览器 base href 解析';
+  await host.open('one', 'work', base + '/base');
+  const based = await host.read('one', 'work', { maxChars: 500 });
+  assert.ok(based.links.some(link => link.text === '查看详情' && link.url === base + '/wiki/details'),
+    JSON.stringify(based.links));
 
   stage = '新窗口请求返回明确错误';
   await host.open('one', 'work', base + '/popup');

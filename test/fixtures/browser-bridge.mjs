@@ -31,13 +31,25 @@ export function memoryBrowser() {
       return save(id, { lastObservationId: randomUUID(), screenshotDataUrl: screenshot,
         elements: [{ targetId: 'button', role: 'button', name: '提交', tag: 'button' }] });
     },
-    async read(id) {
+    async read(id, _mode, options = {}) {
       const state = states.get(id);
+      const text = '# 项目详情\n修复登录问题';
+      const query = options.query?.trim();
+      const needle = query?.toLocaleLowerCase();
+      const matches = query
+        ? [...text.toLocaleLowerCase().matchAll(new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'gu'))]
+          .map(match => ({
+            offset: Array.from(text.slice(0, match.index)).length,
+            length: Array.from(match[0]).length,
+            snippet: text,
+          }))
+        : undefined;
       return {
-        url: state?.url ?? '', title: state?.title ?? '', text: '# 项目详情\n修复登录问题', viewportText: '# 项目详情\n修复登录问题',
+        url: state?.url ?? '', title: state?.title ?? '', text, viewportText: text,
         snapshotId: 'read-snapshot', offset: 0,
         totalChars: 13, nextOffset: null, sourceTruncated: false,
         headings: [{ text: '项目详情', level: 1 }], links: [{ text: '详情', url: 'https://example.test/issue/42' }],
+        ...(matches ? { matches, matchCount: matches.length } : {}),
       };
     },
     async act(id) { return save(id, { lastObservationId: null, screenshotDataUrl: null, elements: [] }); },

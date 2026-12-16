@@ -104,7 +104,31 @@ test('中心被遮挡但仍有可点击区域时只点击目标自身的命中�
   assert.equal(events[0].y, 130);
 });
 
-test('页面读取单独返回当前视口摘要，正文保持文档顺序并保留安全链接', async () => {
+test('页面读取按无障碍子节点顺序保留标题与正文对应关系', async () => {
+  const nodes = [
+    { nodeId: 'title-one', parentId: 'root', backendDOMNodeId: 1, ignored: false,
+      role: { value: 'heading' }, name: { value: '标题一' },
+      properties: [{ name: 'level', value: { value: 2 } }] },
+    { nodeId: 'title-two', parentId: 'root', backendDOMNodeId: 2, ignored: false,
+      role: { value: 'heading' }, name: { value: '标题二' },
+      properties: [{ name: 'level', value: { value: 2 } }] },
+    { nodeId: 'body-one', parentId: 'root', backendDOMNodeId: 3, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '正文一' } },
+    { nodeId: 'body-two', parentId: 'root', backendDOMNodeId: 4, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '正文二' } },
+    { nodeId: 'root', childIds: ['title-one', 'body-one', 'title-two', 'body-two'], ignored: true },
+  ];
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 50, 200, 28) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const page = await collectPageContent(send, { url: 'https://example.test/doc', title: '文档' });
+  assert.equal(page.text, ['## 标题一', '正文一', '## 标题二', '正文二'].join('\n'));
+});
+
+test('页面读取使用浏览器解析后的链接并单独返回当前视口摘要', async () => {
   const nodes = [
     { nodeId: 'old', backendDOMNodeId: 1, ignored: false, role: { value: 'StaticText' }, name: { value: '上方旧内容' } },
     { nodeId: 'heading', backendDOMNodeId: 2, ignored: false, role: { value: 'heading' }, name: { value: '当前问题' },
@@ -133,9 +157,12 @@ test('页面读取单独返回当前视口摘要，正文保持文档顺序并�
       if (!box) throw new Error('No box');
       return { model: { border: box } };
     }
-    if (method === 'DOM.describeNode') {
-      return { node: { localName: 'a', attributes: ['href', params.backendNodeId === 5 ? '/issues/42' : 'javascript:alert(1)'] } };
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'link-' + params.backendNodeId } };
+    if (method === 'Runtime.callFunctionOn') {
+      return { result: { value: params.objectId === 'link-5'
+        ? 'https://example.test/base/issues/42' : 'javascript:alert(1)' } };
     }
+    if (method === 'Runtime.releaseObject') return {};
     throw new Error('Unexpected CDP command ' + method);
   };
   const page = await collectPageContent(send, { url: 'https://example.test/board', title: '看板' }, { maxChars: 500 });
@@ -156,7 +183,7 @@ test('页面读取单独返回当前视口摘要，正文保持文档顺序并�
     '[输入框] 状态：处理中',
   ].join('\n'));
   assert.deepEqual(page.headings, [{ text: '当前问题', level: 2 }]);
-  assert.deepEqual(page.links, [{ text: '打开详情', url: 'https://example.test/issues/42' }]);
+  assert.deepEqual(page.links, [{ text: '打开详情', url: 'https://example.test/base/issues/42' }]);
   assert.equal(page.nextOffset, null);
 });
 
@@ -250,7 +277,29 @@ test('同一正文快照分页不受读取后的 DOM 改写影响', async () => 
   assert.equal(first.text + second.text, original);
 });
 
+test('页面读取可在同一快照中定位关键词并按匹配偏移续读', () => {
+  const text = '开头🙂 关键内容 alpha\n第二段关键内容 beta\n第三段关键内容 gamma\n第四段关键内容 delta';
+  const snapshot = {
+    url: 'https://example.test/search', title: '搜索', text, viewportText: '',
+    totalChars: Array.from(text).length, sourceTruncated: false, headings: [], links: [],
+  };
+  const first = pageContentFromSnapshot(snapshot, { maxChars: 500, query: '关键内容' }, 'snapshot-1');
+  assert.equal(first.snapshotId, 'snapshot-1');
+  assert.equal(first.matchCount, 4);
+  assert.equal(first.matches.length, 4);
+  assert.equal(first.matches[0].offset, Array.from('开头🙂 ').length);
+  assert.match(first.matches[0].snippet, /关键内容 alpha/u);
+  const second = pageContentFromSnapshot(snapshot, {
+    offset: first.matches[1].offset, maxChars: 500, query: '关键内容',
+  }, 'snapshot-1');
+  assert.ok(second.text.startsWith('关键内容 beta'));
+  assert.deepEqual(second.matches, first.matches);
+  assert.equal(second.matchCount, 4);
+});
+
 test('继续读取正文的接口参数必须携带 snapshotId', () => {
   assert.equal(browserReadSchema.safeParse({ offset: 500 }).success, false);
   assert.equal(browserReadSchema.safeParse({ snapshotId: 'snapshot-1', offset: 500 }).success, true);
+  assert.equal(browserReadSchema.safeParse({ query: '   ' }).success, false);
+  assert.equal(browserReadSchema.safeParse({ query: '登录问题' }).success, true);
 });

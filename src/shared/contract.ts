@@ -107,6 +107,7 @@ export const browserReadSchema = z.object({
   snapshotId: id.optional(),
   offset: z.number().int().min(0).max(1_000_000).optional(),
   maxChars: z.number().int().min(500).max(16_000).optional(),
+  query: z.string().trim().min(1).max(200).optional(),
 }).strict().refine(input => (input.offset ?? 0) === 0 || input.snapshotId !== undefined,
   '继续读取正文需要提供第一次读取返回的 snapshotId');
 export const browserActSchema = z.object({
@@ -1295,6 +1296,12 @@ export interface BrowserPageLink {
   url: string;
 }
 
+export interface BrowserPageMatch {
+  offset: number;
+  length: number;
+  snippet: string;
+}
+
 export interface BrowserPageContent {
   url: string;
   title: string;
@@ -1307,6 +1314,8 @@ export interface BrowserPageContent {
   sourceTruncated: boolean;
   headings: BrowserPageHeading[];
   links: BrowserPageLink[];
+  matches?: BrowserPageMatch[];
+  matchCount?: number;
 }
 
 export function emptyBrowserState(sessionId: string, mode: BrowserMode, supported = true): BrowserSessionState {
@@ -1325,7 +1334,7 @@ export interface BrowserHostBridge {
   open(sessionId: string, mode: BrowserMode, url: string): Promise<BrowserSessionState>;
   observe(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;
   read(sessionId: string, mode: BrowserMode, options?: {
-    snapshotId?: string; offset?: number; maxChars?: number;
+    snapshotId?: string; offset?: number; maxChars?: number; query?: string;
   }): Promise<BrowserPageContent>;
   act(sessionId: string, mode: BrowserMode, action: BrowserAction): Promise<BrowserSessionState>;
   setVisibility(sessionId: string, mode: BrowserMode, visible: boolean): Promise<BrowserSessionState>;

@@ -1343,6 +1343,20 @@ macOS arm64 打包版、隔离数据、托盘低内存延迟 300 秒的一次采
 
 后端 `524` 项测试中 `520` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `209` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟、真实 Electron Chromium 实窗验证和 `git diff --check` 通过。实窗验证使用本地动态页面，未访问真实外部站点，Windows 桌面未实测。
 
+## 2026-12-16 工作浏览器文档顺序与浏览器链接解析
+
+- [页面正文提取](../electron/browser-cdp.ts)不再依赖 `Accessibility.getFullAXTree` 数组本身的排列。它以无障碍节点的 `childIds` 为边，从根节点深度优先遍历，再按遍历结果提取标题、正文、控件与链接，忽略节点仍会保留其子节点。这样「标题一 → 正文一 → 标题二 → 正文二」在扁平节点数组被分组时也不会错位。
+- 正文链接和点击前的协议校验改用浏览器元素自身的 `href` 属性解析结果，不再用页面地址手工拼接 HTML `href`。页面含 `<base href>` 时，站内详情链接会遵循浏览器实际目标，随后继续只保留 HTTP(S) 链接。
+- [浏览器回归](../test/browser-cdp.test.mjs)构造标题先分组、正文后分组的无障碍树并断言最终顺序；链接回归使用浏览器解析后的绝对地址并排除 `javascript:`。[Electron 实窗脚本](../scripts/verify-browser-host.mjs)增加真实标题正文混排页和 `<base href>` 页面，核对提取顺序及 `/wiki/details` 解析结果。
+
+## 2026-12-16 工作浏览器正文关键词定位
+
+- `browser_read` 新增可选 `query`，在当前正文快照内按 Unicode 文本查找，忽略英文大小写。结果返回最多 20 个 `matches`，每项包含文档正文的 Unicode 字符偏移 `offset`、长度 `length` 和上下文摘要 `snippet`；`matchCount` 保留完整命中数，便于判断是否还有更多结果。
+- 关键词查找复用首次读取的正文快照，因此滚动和页面脚本改写不会改变匹配偏移。Agent 可以用匹配偏移配合原 `snapshotId` 调用 `browser_read`，只读取命中附近的一页；没有匹配时返回空数组和 `matchCount: 0`。查找不执行页面脚本，也不扩大快照保存量。
+- [单元回归](../test/browser-cdp.test.mjs)覆盖带代理对文本的字符偏移、多次命中、摘要和按命中偏移续读。[浏览器工具回归](../test/browser.test.mjs)确认 `query` 经工具参数传入并返回匹配；[Electron 实窗脚本](../scripts/verify-browser-host.mjs)在真实页面中定位正文并从命中偏移继续读取。
+
+后端 `526` 项测试中 `522` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `209` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟、真实 Electron Chromium 实窗验证和 `git diff --check` 通过。实窗页面覆盖语义树标题正文顺序、`<base href>` 链接和关键词定位；未访问真实外部站点，Windows 桌面未实测。
+
 ## 初次评估与验收标准
 
 CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑。下表保留改版前发现的问题和验收标准，最新进度见上表。

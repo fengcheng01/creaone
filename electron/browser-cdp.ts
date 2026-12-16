@@ -1,7 +1,7 @@
 import type { WebContents } from 'electron';
 import { isHttpUrl } from '../src/shared/contract.ts';
 import type {
-  BrowserAction, BrowserElementInfo, BrowserPageContent, BrowserPageHeading, BrowserPageLink,
+  BrowserAction, BrowserElementInfo, BrowserPageContent, BrowserPageHeading, BrowserPageLink, BrowserPageMatch,
 } from '../src/shared/contract.ts';
 import { ApiError } from '../src/shared/errors.ts';
 
@@ -9,6 +9,7 @@ type AxNode = {
   nodeId?: string;
   backendDOMNodeId?: number;
   parentId?: string;
+  childIds?: string[];
   ignored: boolean;
   role?: { value?: string };
   name?: { value?: string };
@@ -30,6 +31,8 @@ const controlLabels: Record<string, string> = {
 const semanticContentRoles = new Set(['heading', 'link', ...Object.keys(controlLabels)]);
 const pageCaptureChars = 200_000;
 const viewportCaptureChars = 4_000;
+const pageMatchLimit = 20;
+const pageMatchContextChars = 60;
 const keys: Record<string, number> = {
   Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34,
   ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, ' ': 32,
@@ -214,13 +217,58 @@ function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>)
   };
 }
 
+function documentOrderedNodes(nodes: AxNode[]) {
+  const byId = new Map(nodes.flatMap(node => node.nodeId ? [[node.nodeId, node] as const] : []));
+  const visitedIds = new Set<string>();
+  const visitedNodes = new Set<AxNode>();
+  const ordered: AxNode[] = [];
+  const visit = (node: AxNode) => {
+    if (visitedNodes.has(node)) return;
+    if (node.nodeId) {
+      if (visitedIds.has(node.nodeId)) return;
+      visitedIds.add(node.nodeId);
+    }
+    visitedNodes.add(node);
+    ordered.push(node);
+    for (const childId of node.childIds ?? []) {
+      const child = byId.get(childId);
+      if (child) visit(child);
+    }
+  };
+  for (const node of nodes) {
+    if (!node.parentId || !byId.has(node.parentId)) visit(node);
+  }
+  for (const node of nodes) visit(node);
+  return ordered;
+}
+
+async function resolvedHref(send: SendCommand, backendNodeId: number) {
+  let objectId: string | undefined;
+  try {
+    const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
+    objectId = object.objectId;
+    if (!objectId) return undefined;
+    const { result } = await send<{ result: { value?: unknown } }>('Runtime.callFunctionOn', {
+      objectId, returnByValue: true,
+      functionDeclaration: `function () { return typeof this.href === 'string' ? this.href : ''; }`,
+    });
+    return typeof result.value === 'string' && result.value ? result.value : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (objectId) await send('Runtime.releaseObject', { objectId }).catch(() => {});
+  }
+}
+
 export async function collectPageSnapshot(
   send: SendCommand,
   page: { url: string; title: string },
 ): Promise<CollectedPageSnapshot> {
   const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
   const parents = new Map(nodes.flatMap(node => node.nodeId ? [[node.nodeId, node] as const] : []));
-  const blocks = nodes.map((node, order) => contentBlock(node, order, parents)).filter((block): block is ContentBlock => Boolean(block));
+  const blocks = documentOrderedNodes(nodes)
+    .map((node, order) => contentBlock(node, order, parents))
+    .filter((block): block is ContentBlock => Boolean(block));
   const backendIds = [...new Set(blocks.flatMap(block => block.backendNodeId === undefined ? [] : [block.backendNodeId]))];
   const metrics = await send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics').catch(() => undefined);
   const boxes = new Map<number, Box>();
@@ -257,15 +305,9 @@ export async function collectPageSnapshot(
   const seenLinks = new Set<string>();
   const linkBlocks = blocks.filter(block => block.kind === 'link' && block.backendNodeId !== undefined).slice(0, 120);
   const described = await mapInBatches(linkBlocks, 16, async block => {
-    const result = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId: block.backendNodeId }).catch(() => undefined);
-    const href = result ? attribute(result.node, 'href') : undefined;
+    const href = await resolvedHref(send, block.backendNodeId!);
     if (!href) return undefined;
-    try {
-      const url = new URL(href, page.url).href;
-      return isHttpUrl(url) ? { text: block.text.replace(/^\[链接\] /u, ''), url } : undefined;
-    } catch {
-      return undefined;
-    }
+    return isHttpUrl(href) ? { text: block.text.replace(/^\[链接\] /u, ''), url: href } : undefined;
   });
   for (const link of described) {
     if (!link) continue;
@@ -289,7 +331,7 @@ export async function collectPageSnapshot(
 
 export function pageContentFromSnapshot(
   snapshot: CollectedPageSnapshot,
-  options: { offset?: number; maxChars?: number } = {},
+  options: { offset?: number; maxChars?: number; query?: string } = {},
   snapshotId?: string,
 ): BrowserPageContent {
   const offset = Math.max(0, Math.trunc(options.offset ?? 0));
@@ -298,6 +340,23 @@ export function pageContentFromSnapshot(
   const start = Math.min(offset, codePoints.length);
   const end = Math.min(start + maxChars, codePoints.length);
   const firstPage = offset === 0;
+  const query = options.query?.trim();
+  const matches: BrowserPageMatch[] = [];
+  let matchCount: number | undefined;
+  if (query) {
+    const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'giu');
+    for (const match of snapshot.text.matchAll(pattern)) {
+      matchCount = (matchCount ?? 0) + 1;
+      if (matches.length >= pageMatchLimit) continue;
+      const matchOffset = codePointLength(snapshot.text.slice(0, match.index));
+      const matchLength = codePointLength(match[0]);
+      const snippet = codePoints.slice(
+        Math.max(0, matchOffset - pageMatchContextChars),
+        Math.min(codePoints.length, matchOffset + matchLength + pageMatchContextChars),
+      ).join('').replace(/\s+/gu, ' ').trim();
+      matches.push({ offset: matchOffset, length: matchLength, snippet });
+    }
+  }
   return {
     url: snapshot.url,
     title: snapshot.title,
@@ -310,13 +369,14 @@ export function pageContentFromSnapshot(
     sourceTruncated: snapshot.sourceTruncated,
     headings: firstPage ? snapshot.headings.map(item => ({ ...item })) : [],
     links: firstPage ? snapshot.links.map(item => ({ ...item })) : [],
+    ...(matchCount !== undefined ? { matches, matchCount } : {}),
   };
 }
 
 export async function collectPageContent(
   send: SendCommand,
   page: { url: string; title: string },
-  options: { offset?: number; maxChars?: number } = {},
+  options: { offset?: number; maxChars?: number; query?: string } = {},
 ): Promise<BrowserPageContent> {
   return pageContentFromSnapshot(await collectPageSnapshot(send, page), options);
 }
@@ -435,8 +495,10 @@ export async function dispatchBrowserAction(contents: WebContents, send: SendCom
   if (!backendNodeId) throw new ApiError(40001, '该动作需要有效的目标元素');
   if (action.action === 'click') {
     const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId });
-    const href = ['a', 'area'].includes(node.localName) ? attribute(node, 'href') : undefined;
-    if (href && !isHttpUrl(new URL(href, contents.getURL()).href)) throw new ApiError(40001, '目标链接必须使用 HTTP 或 HTTPS');
+    if (['a', 'area'].includes(node.localName) && attribute(node, 'href') !== undefined) {
+      const href = await resolvedHref(send, backendNodeId);
+      if (!href || !isHttpUrl(href)) throw new ApiError(40001, '目标链接必须使用 HTTP 或 HTTPS');
+    }
     await send('DOM.scrollIntoViewIfNeeded', { backendNodeId });
     const { x, y, width, height } = await bounds(send, backendNodeId);
     if (width <= 0 || height <= 0) throw new ApiError(40001, '目标元素不可见');

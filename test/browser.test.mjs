@@ -124,7 +124,7 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
       switch (toolCount) {
         case 0: writeToolCalls(write, ['browser_open', { url: 'https://example.test/login' }]); break;
         case 1: writeToolCalls(write, ['browser_observe', {}]); break;
-        case 2: writeToolCalls(write, ['browser_read', { maxChars: 2000 }]); break;
+        case 2: writeToolCalls(write, ['browser_read', { maxChars: 2000, query: '登录' }]); break;
         case 3:
         case 4: {
           const observation = body.messages.filter(message => message.role === 'tool')[1];
@@ -160,6 +160,8 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
   assert.equal(read?.ok, true);
   assert.equal(read.output.snapshotId, 'read-snapshot');
   assert.match(read.output.text, /项目详情/u);
+  assert.equal(read.output.matchCount, 1);
+  assert.equal(read.output.matches[0].snippet, '# 项目详情\n修复登录问题');
   assert.deepEqual(read.output.links, [{ text: '详情', url: 'https://example.test/issue/42' }]);
   const actions = results.filter(event => event.toolName === 'browser_act');
   assert.equal(actions[0].ok, true);
