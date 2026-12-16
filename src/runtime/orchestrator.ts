@@ -673,24 +673,25 @@ export class OrchestratorEngine {
       disposeWatchdogs();
       finishTrace('error');
       let cleanupError: unknown;
+      let deferredWorktreeCleanup = false;
       // 未确认退出的适配器可能仍在工作树内写入。先保留工作树，待其真正结束后再清理。
       if (!unconfirmedAdapter) {
         try { await this.remove(work.task, work.repo); } catch (failure) { cleanupError = failure; }
       } else if (work.task.worktreePath && adapterRun) {
+        deferredWorktreeCleanup = true;
         const task = work.task;
-        void adapterRun.then(async () => {
-          try {
-            await this.remove(task, work.repo);
-            this.store.updateAgentTask(task.id, clearedWorktree);
-          } catch { /* 工作树保留供恢复或人工清理 */ }
-        }).catch(() => {});
+        const cleanup = () => this.remove(task, work.repo);
+        // 适配器以取消错误退出同样代表已经结束，成功和失败分支都必须回收工作树。
+        void adapterRun.then(cleanup, cleanup).then(() => {
+          this.store.updateAgentTask(task.id, clearedWorktree);
+        }).catch(() => { /* 工作树与引用保留供恢复或人工清理 */ });
       }
       const timedOut = Boolean(timeoutReason);
       try {
         this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed',
           summary: outputOverflow ? null : text.trim() || null,
           errorMessage: cleanupError ? apiError(cleanupError).message : timedOut ? timeoutReason! : signal.aborted ? null : apiError(error).message,
-          files: [], ...(!cleanupError && clearedWorktree) });
+          files: [], ...(!deferredWorktreeCleanup && !cleanupError && clearedWorktree) });
       } catch (failure) {
         work.persistenceError = new TaskPersistenceError(failure);
         throw work.persistenceError;

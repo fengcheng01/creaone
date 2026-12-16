@@ -1339,6 +1339,56 @@ test('宽限期后未确认退出的可写 Worker 保留工作区锁，直到适
   assert.equal(acquired, true);
 });
 
+test('隔离 Worker 超过停止宽限期后才报错退出，仍保留引用并完成工作树清理', { timeout: 10_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worktree-cancel-')));
+  const root = join(home, 'repo');
+  const store = new Store(join(home, 'data'));
+  store.saveHarnessConfig('antigravity', { executablePath: process.execPath });
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  writeFileSync(join(root, 'note.txt'), '基线');
+  const workspace = store.createWorkspace({ name: '隔离取消回归', kind: 'coding', rootPath: root });
+  const sessionId = store.createSession({ workspaceId: workspace.id }).id;
+  const started = Promise.withResolvers();
+  const finishAdapter = Promise.withResolvers();
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    workerIdleTimeoutMs: 0, workerAbortGraceMs: 30,
+    registry: { get: () => ({ async run() {
+      started.resolve();
+      await finishAdapter.promise;
+      throw new Error('adapter cancelled after grace');
+    } }) },
+  });
+  t.after(async () => {
+    finishAdapter.resolve();
+    await engine.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, {
+    workerHarness: 'antigravity', role: '修改', taskPrompt: '宽限期后报错退出', mode: 'workspace_write', useWorktree: true,
+  });
+  await started.promise;
+  const cancelled = await engine.cancelSessionTask(sessionId, task.id);
+  assert.equal(cancelled.task.status, 'cancelled');
+  assert.ok(cancelled.task.worktreePath, '适配器退出未确认前必须保留工作树引用');
+  assert.ok(existsSync(cancelled.task.worktreePath), '适配器退出未确认前不能删除仍在使用的目录');
+
+  finishAdapter.resolve();
+  for (let round = 0; round < 100; round++) {
+    const current = store.agentTask(task.id);
+    if (!current.worktreePath && !existsSync(cancelled.task.worktreePath)) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  const cleaned = store.agentTask(task.id);
+  assert.deepEqual({ worktreePath: cleaned.worktreePath, worktreeBranch: cleaned.worktreeBranch, baseTree: cleaned.baseTree },
+    { worktreePath: null, worktreeBranch: null, baseTree: null });
+  assert.equal(existsSync(cancelled.task.worktreePath), false);
+  assert.equal(execFileSync('git', ['-C', root, 'branch', '--list', 'creaone/wt/*'], { encoding: 'utf8' }).trim(), '');
+});
+
 test('工作区自动与只读模式下编排子任务执行 Test-Path node_modules 直接放行不弹窗', { timeout: 10_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-test-path-orchestrator-'));
   const data = join(home, 'data');

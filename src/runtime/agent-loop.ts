@@ -43,6 +43,7 @@ import { SessionTitleService } from './session-title.ts';
 import { readSessionHistory, sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 import { collectStepStats, estimateOutputTokens, tokenRate } from './telemetry.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
+import { sliceWorkflowAttachmentText, WorkflowAttachmentTextCache } from './workflow-attachment-cache.ts';
 import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
 import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
@@ -1349,6 +1350,7 @@ export class AgentLoop {
     if (worker?.taskId && this.attachments) {
       const attachmentStore = this.attachments;
       const workflowAttachments = this.store.workflowAttachmentsForTask(session.id, worker.taskId);
+      const attachmentTextCache = new WorkflowAttachmentTextCache();
       if (workflowAttachments.length) {
         const attachmentInput = jsonSchema<{ index: number; offset?: number; limit?: number }>({
           type: 'object', additionalProperties: false, required: ['index'],
@@ -1380,16 +1382,15 @@ export class AgentLoop {
               throw new ApiError(40901, '附件内容已变化，请重新运行编排');
             }
             const attachmentName = ref.name || ref.path || '';
-            const { text, extractedTruncated } = await extractReadableAttachmentText(
-              { bytes, name: attachmentName, mime: ref.mime }, signal);
+            const cacheKey = [ref.sha256, ref.size, attachmentName, ref.mime].join('\0');
+            const cached = await attachmentTextCache.get(cacheKey, () =>
+              extractReadableAttachmentText({ bytes, name: attachmentName, mime: ref.mime }, signal));
             // offset/limit 按 Unicode 字符计算，避免切在代理对中间生成乱码。
-            const characters = Array.from(text);
-            const safeOffset = Math.max(0, Math.min(offset, characters.length));
+            const safeOffset = Math.max(0, Math.min(offset, cached.totalLength));
             const safeLimit = Math.max(1, Math.min(limit, 8_000));
-            const end = Math.min(characters.length, safeOffset + safeLimit);
-            return { index, offset: safeOffset, totalLength: characters.length,
-              text: characters.slice(safeOffset, end).join(''),
-              hasMore: end < characters.length, extractedTruncated };
+            const page = sliceWorkflowAttachmentText(cached.text, safeOffset, safeLimit);
+            return { index, offset: safeOffset, totalLength: cached.totalLength,
+              text: page.text, hasMore: page.end < cached.totalLength, extractedTruncated: cached.extractedTruncated };
           }, readOnlyRisk);
       }
     }
