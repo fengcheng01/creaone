@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, ChevronDown, ChevronUp, History, ListOrdered, ListTodo,
-  Pause, Pencil, Play, X
+  Pause, Pencil, Play, Search, X
 } from "lucide-react";
 import type {
   Input, MessageQueue, MessageQueueItem, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord,
@@ -24,6 +24,8 @@ import {
 } from "../utils/messageQueue";
 import { resolveWorkflowCurrentPhaseLabel } from "../utils/orchestration";
 import {
+  filterTaskActivities,
+  filterTaskHistory,
   issueLabels,
   queueActionMeta,
   queueActivityPatch,
@@ -165,6 +167,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [visible, setVisible] = useState(false);
   const [view, setView] = useState<TaskCenterView>("current");
   const [filter, setFilter] = useState<Status | "all">("all");
+  const [search, setSearch] = useState("");
   const [range, setRange] = useState<TaskHistoryRange>("7d");
   const [history, setHistory] = useState<TaskHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -394,11 +397,15 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     }).sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || b.updatedAt.localeCompare(a.updatedAt));
   }, [rows, sessions]);
   const historyRows = history?.records ?? [];
-  const activeRows: ReadonlyArray<SessionActivity | TaskHistoryRecord> = view === "history" ? historyRows : sorted;
-  const shownCurrent = filter === "all" ? sorted : sorted.filter((r) => r.status === filter);
-  const shownHistory = filter === "all" ? historyRows : historyRows.filter((r) => r.status === filter);
+  const searchedCurrent = filterTaskActivities(search, sorted);
+  const searchedHistory = filterTaskHistory(search, historyRows);
+  const activeRows: ReadonlyArray<SessionActivity | TaskHistoryRecord> =
+    view === "history" ? searchedHistory : searchedCurrent;
+  const shownCurrent = filter === "all" ? searchedCurrent : searchedCurrent.filter((r) => r.status === filter);
+  const shownHistory = filter === "all" ? searchedHistory : searchedHistory.filter((r) => r.status === filter);
   const summary = view === "current" && visible && online && !stale ? summarizeActivity(shownCurrent) : null;
   const historySummary = view === "history" && history ? summarizeTaskHistory(historyRows) : null;
+  const searching = Boolean(search.trim());
   const trend = useMemo(() => history?.records.length
     ? taskHistoryTrend(history.records, history.range, Date.parse(history.generatedAt))
     : [], [history]);
@@ -421,6 +428,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     const next = navigationTarget;
     setNavigationTarget(null);
     if (!sessions.some((session) => session.id === next.sessionId)) {
+      setSearch("");
       setVisible(true);
       pushToast("通知对应的会话已不存在，已打开任务中心", "info");
       return;
@@ -433,6 +441,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         setTarget({ sessionId: next.sessionId, approvalId: next.approvalId, workflowId: next.workflowId });
       })
       .catch((error) => {
+        setSearch("");
         setVisible(true);
         pushToast(error instanceof Error ? error.message : "无法打开通知对应的会话", "error");
       });
@@ -619,6 +628,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     <ActivityContext.Provider value={{ bySession, stale: stale || !online, open: () => {
       setView("current");
       setFilter("all");
+      setSearch("");
       setVisible(true);
     } }}>
       {children}
@@ -638,6 +648,22 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               onClick={() => { setView("history"); setFilter("all"); }}>
               <History size={14} />历史与趋势
             </button>
+          </div>
+          <div className="task-search">
+            <Search size={14} aria-hidden="true" />
+            <input type="search" value={search} maxLength={80} aria-label="搜索任务"
+              placeholder={view === "history" ? "搜索会话、工作区、任务内容或编排 ID" : "搜索会话、工作区、异常或编排 ID"}
+              onChange={(event) => setSearch(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && search) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setSearch("");
+                }
+              }} />
+            {searching && <span role="status">{activeRows.length} 个匹配</span>}
+            {search && <button type="button" aria-label="清除任务搜索" title="清除搜索"
+              onClick={() => setSearch("")}><X size={13} /></button>}
           </div>
           {view === "history" && (
             <div className="task-history-controls">
@@ -698,7 +724,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
           <div className="task-rows">
             {view === "current" ? (
               stale || !online ? <p>暂时无法同步，连接恢复后将自动更新。</p>
-                : shownCurrent.length === 0 ? <p>{filter === "all" ? "发送第一条消息后，可在这里跟踪进度。" : "没有符合条件的任务"}</p>
+                : shownCurrent.length === 0 ? <p>{searching ? "没有符合条件的搜索和筛选结果。"
+                  : filter === "all" ? "发送第一条消息后，可在这里跟踪进度。" : "没有符合条件的任务"}</p>
                 : shownCurrent.map((r) => {
                   const queue = queueActivitySummary(r);
                   const expanded = expandedQueue === r.sessionId;
@@ -859,7 +886,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             ) : !online && !history ? <p>连接运行时后可读取任务历史。</p>
               : historyLoading && !history ? <p>正在读取任务历史…</p>
               : historyStale && !history ? <p>暂时无法读取任务历史，稍后会自动重试。</p>
-              : shownHistory.length === 0 ? <p>{filter === "all"
+              : shownHistory.length === 0 ? <p>{searching ? "没有符合搜索和筛选条件的历史任务。"
+                : filter === "all"
                 ? "所选时间范围没有已结束的任务。" : "没有符合筛选条件的历史任务。"}</p>
               : shownHistory.map((r) => {
                 const title = r.promptExcerpt || r.sessionTitle;

@@ -44,12 +44,16 @@ export class MessageQueues {
   private save(q: MessageQueue, notify = true) {
     if (!q.items.length) q.paused = null;
     const json = JSON.stringify(q.items);
+    const workflowCount = q.items.reduce((count, item) => count + (item.kind === 'workflow' ? 1 : 0), 0);
     if (q.items.length > 20 || Buffer.byteLength(json) > 4 * 1024 * 1024) {
       throw new ApiError(40001, '每个会话最多排队 20 条，总大小不超过 4 MB');
     }
-    this.options.store.run(`INSERT INTO session_queues(session_id,revision,paused,item_count,items_json) VALUES(?,?,?,?,?)
+    this.options.store.run(`INSERT INTO session_queues(
+        session_id,revision,paused,item_count,workflow_count,items_json
+      ) VALUES(?,?,?,?,?,?)
       ON CONFLICT(session_id) DO UPDATE SET revision=excluded.revision,paused=excluded.paused,
-      item_count=excluded.item_count,items_json=excluded.items_json`, q.sessionId, ++q.revision, q.paused, q.items.length, json);
+      item_count=excluded.item_count,workflow_count=excluded.workflow_count,items_json=excluded.items_json`,
+    q.sessionId, ++q.revision, q.paused, q.items.length, workflowCount, json);
     if (notify) this.notify(q);
     return q;
   }

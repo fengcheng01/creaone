@@ -788,10 +788,7 @@ export class Store extends DatabaseConnection {
         w.round AS round, w.error_message AS workflowMessage, e.payload_json ->> 'message' AS message,
         ${activeElapsed ? 'tu.usage_json AS turnUsage, wu.usage_json AS workflowUsage,' : ''}
         w.error_message = ? AS workflowInterrupted, q.item_count AS queueCount, q.revision AS queueRevision,
-        q.paused AS queuePausedReason,
-        CASE WHEN q.item_count > 0 AND json_valid(q.items_json)
-          THEN (SELECT count(*) FROM json_each(q.items_json) WHERE json_extract(value, '$.kind')='workflow')
-          ELSE 0 END AS queueWorkflowCount,
+        q.paused AS queuePausedReason, q.workflow_count AS queueWorkflowCount,
         (SELECT count(*) FROM file_writes WHERE session_id=s.id AND needs_review=1) AS recoveryCount,
         (SELECT count(*) FROM agent_tasks WHERE session_id=s.id AND status IN ('queued','running')) AS activeWorkers
       FROM sessions s

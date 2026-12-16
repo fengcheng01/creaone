@@ -6,7 +6,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
+import { MessageQueues } from '../src/runtime/message-queue.ts';
 import { startRuntime } from '../src/runtime/server.ts';
+import { Store } from '../src/storage/db.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
 async function until(check) {
@@ -348,4 +350,69 @@ test('旧数据库队列项缺少 kind 时仍按普通消息读取和编辑', as
   assert.equal(activity.queuePaused, false);
   const empty = await edit(queue, 'remove', { id: 'legacy-item' });
   assert.deepEqual(empty.items, []);
+});
+
+test('旧库升级回填编排计数，撤回和编排出队始终同步 workflow_count', async () => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-queue-count-')));
+  const databasePath = join(dir, 'creaone.sqlite');
+  let store;
+  try {
+    const initial = new Store(dir);
+    const workspace = initial.createWorkspace({ kind: 'coding', rootPath: dir, name: '计数迁移' });
+    const session = initial.createSession({
+      workspaceId: workspace.id, title: '编排计数', permissionMode: 'standard',
+    });
+    const items = [
+      { id: 'w1', kind: 'workflow', workflow: { prompt: '先执行编排', mode: 'review_only' } },
+      { id: 'm1', kind: 'message', input: { content: '保留消息', permissionMode: 'standard' } },
+      { id: 'w2', kind: 'workflow', workflow: { prompt: '撤回编排', mode: 'review_only' } },
+    ];
+    initial.run(`INSERT INTO session_queues(session_id,revision,paused,item_count,items_json)
+      VALUES(?,?,?,?,?)`, session.id, 1, '已手动暂停', items.length, JSON.stringify(items));
+    initial.close();
+
+    const raw = new DatabaseSync(databasePath);
+    try {
+      raw.exec('ALTER TABLE session_queues DROP COLUMN workflow_count');
+    } finally {
+      raw.close();
+    }
+
+    store = new Store(dir);
+    assert.equal(store.get('SELECT workflow_count FROM session_queues WHERE session_id=?', session.id).workflow_count, 2);
+    assert.equal(store.sessionActivity().find(row => row.sessionId === session.id).queueWorkflowCount, 2);
+
+    let busy = false;
+    const started = [];
+    const queues = new MessageQueues({
+      store,
+      publish() {},
+      agent: {},
+      hasPending: () => false,
+      acceptsInstruction: () => false,
+      checkAvailable() {},
+      isBusy: () => busy,
+      async startWorkflow(_id, input) {
+        started.push(input.prompt);
+        busy = true;
+      },
+    });
+    const current = queues.get(session.id);
+    const withdrawn = queues.edit(session.id, { revision: current.revision, op: 'remove', id: 'w2' });
+    assert.equal(withdrawn.items.filter(item => item.kind === 'workflow').length, 1);
+    assert.equal(store.get('SELECT workflow_count FROM session_queues WHERE session_id=?', session.id).workflow_count, 1);
+
+    await queues.edit(session.id, { revision: withdrawn.revision, op: 'resume' });
+    await until(() => started.length === 1 && queues.get(session.id).items.length === 1);
+    assert.deepEqual(started, ['先执行编排']);
+    assert.equal(store.get('SELECT workflow_count FROM session_queues WHERE session_id=?', session.id).workflow_count, 0);
+    assert.equal(store.sessionActivity().find(row => row.sessionId === session.id).queueWorkflowCount, 0);
+
+    const added = queues.addWorkflow(session.id, { prompt: '新增编排', mode: 'review_only' });
+    assert.equal(added.items.filter(item => item.kind === 'workflow').length, 1);
+    assert.equal(store.get('SELECT workflow_count FROM session_queues WHERE session_id=?', session.id).workflow_count, 1);
+  } finally {
+    store?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

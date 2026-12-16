@@ -25,7 +25,8 @@ const schema = /* sql */ `
   );
   CREATE TABLE IF NOT EXISTS session_queues (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-    revision INTEGER NOT NULL, paused TEXT, item_count INTEGER NOT NULL, items_json TEXT NOT NULL
+    revision INTEGER NOT NULL, paused TEXT, item_count INTEGER NOT NULL, workflow_count INTEGER NOT NULL DEFAULT 0,
+    items_json TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -372,6 +373,9 @@ function addMissingColumns(db: DatabaseSync, table: string, definitions: Record<
 export function migrate(db: DatabaseSync): void {
   db.exec('PRAGMA journal_size_limit=8388608; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
   try {
+    const queueColumns = db.prepare('PRAGMA table_info(session_queues)').all();
+    const upgradeQueueWorkflowCount = queueColumns.length > 0 &&
+      !queueColumns.some(column => column.name === 'workflow_count');
     const upgradeCache = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_cache'").get();
     const upgradeSearch = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_search'").get();
     const upgradeFiles = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_checkpoint_pending'").get();
@@ -405,6 +409,13 @@ export function migrate(db: DatabaseSync): void {
     });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });
+    addMissingColumns(db, 'session_queues', { workflow_count: 'INTEGER NOT NULL DEFAULT 0' });
+    if (upgradeQueueWorkflowCount) {
+      db.exec(`UPDATE session_queues SET workflow_count = CASE
+        WHEN item_count > 0 AND json_valid(items_json)
+        THEN (SELECT count(*) FROM json_each(items_json) WHERE json_extract(value, '$.kind')='workflow')
+        ELSE 0 END`);
+    }
     addMissingColumns(db, 'file_moves', { linked_to: 'TEXT' });
     addMissingColumns(db, 'version_cleanup', { trigger: "TEXT NOT NULL DEFAULT 'manual'" });
     addMissingColumns(db, 'version_schedule', {

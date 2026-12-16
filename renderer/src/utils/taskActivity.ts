@@ -1,4 +1,4 @@
-import type { MessageQueue, SessionActivity } from "../../../src/shared/contract.ts";
+import type { MessageQueue, SessionActivity, TaskHistoryRecord } from "../../../src/shared/contract.ts";
 
 export const TASK_ACTIVITY_POLL_MS = 3000;
 export const TASK_ACTIVITY_FALLBACK_POLL_MS = 15000;
@@ -14,6 +14,45 @@ export const issueLabels: Record<NonNullable<SessionActivity["issue"]>, string> 
   timeout: "请求超时", network: "网络连接", quota: "额度或限流", context: "上下文限制",
   workflow: "编排异常", execution: "执行异常"
 };
+
+type TaskActivitySearchRow = SessionActivity & {
+  session: { title: string; workspaceName: string };
+};
+
+function taskSearchTerms(query: string) {
+  return query.normalize("NFKC").toLowerCase().split(/\s+/u).filter(Boolean);
+}
+
+function taskSearchMatches(terms: readonly string[], values: ReadonlyArray<string | undefined>) {
+  const text = values.filter(Boolean).join("\n").normalize("NFKC").toLowerCase();
+  return terms.every(term => text.includes(term));
+}
+
+/** 任务中心的会话搜索，多个关键词需要同时命中。 */
+export function filterTaskActivities(query: string, rows: readonly TaskActivitySearchRow[]) {
+  const terms = taskSearchTerms(query);
+  if (!terms.length) return rows;
+  return rows.filter(row => taskSearchMatches(terms, [
+    row.session.title,
+    row.session.workspaceName,
+    row.workflowId,
+    row.queuePausedReason,
+    row.issue ? issueLabels[row.issue] : undefined
+  ]));
+}
+
+/** 历史任务还会匹配需求摘要，便于从已结束内容中定位原任务。 */
+export function filterTaskHistory(query: string, rows: readonly TaskHistoryRecord[]) {
+  const terms = taskSearchTerms(query);
+  if (!terms.length) return rows;
+  return rows.filter(row => taskSearchMatches(terms, [
+    row.sessionTitle,
+    row.workspaceName,
+    row.promptExcerpt,
+    row.workflowId,
+    row.issue ? issueLabels[row.issue] : undefined
+  ]));
+}
 
 export function summarizeActivity(rows: readonly SessionActivity[]) {
   const elapsed: number[] = [];

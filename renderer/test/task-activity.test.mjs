@@ -6,6 +6,8 @@ import {
 import {
   TASK_ACTIVITY_FALLBACK_POLL_MS,
   TASK_ACTIVITY_POLL_MS,
+  filterTaskActivities,
+  filterTaskHistory,
   queueActionMeta,
   queueActivityPatch,
   queueActivitySummary,
@@ -153,4 +155,43 @@ test("队列操作结果可直接同步任务中心的队列数量、修订号�
     queuePausedReason: undefined,
     queueWorkflowCount: 0
   });
+});
+
+test("最近任务搜索匹配会话、工作区、异常与编排，并支持归一化和多关键词", () => {
+  const rows = [
+    {
+      sessionId: "s1", status: "failed", issue: "timeout", workflowId: "wf-login",
+      session: { title: "修复 Java 8 兼容", workspaceName: "CreaOne" }
+    },
+    {
+      sessionId: "s2", status: "paused", workflowId: "wf-token", queuePausedReason: "需要审批",
+      session: { title: "刷新登录令牌", workspaceName: "个人空间" }
+    }
+  ];
+  const ids = query => filterTaskActivities(query, rows).map(row => row.sessionId);
+  assert.equal(filterTaskActivities("", rows), rows);
+  assert.deepEqual(ids("ＣＲＥＡＯＮＥ java"), ["s1"]);
+  assert.deepEqual(ids("请求超时"), ["s1"]);
+  assert.deepEqual(ids("wf-token"), ["s2"]);
+  assert.deepEqual(ids("审批 令牌"), ["s2"]);
+  assert.deepEqual(ids("creaone 令牌"), []);
+});
+
+test("历史任务搜索额外匹配需求摘要和异常分类", () => {
+  const rows = [
+    {
+      id: "r1", sessionTitle: "旧会话", workspaceName: "CreaOne", promptExcerpt: "必须使用 Java 8 重构",
+      workflowId: "wf-old", issue: "context"
+    },
+    {
+      id: "r2", sessionTitle: "登录排查", workspaceName: "个人空间", promptExcerpt: "检查 token 刷新",
+      issue: "network"
+    }
+  ];
+  const ids = query => filterTaskHistory(query, rows).map(row => row.id);
+  assert.equal(filterTaskHistory("", rows), rows);
+  assert.deepEqual(ids("java 重构"), ["r1"]);
+  assert.deepEqual(ids("上下文限制"), ["r1"]);
+  assert.deepEqual(ids("网络 token"), ["r2"]);
+  assert.deepEqual(ids("不存在"), []);
 });
