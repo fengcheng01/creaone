@@ -548,6 +548,103 @@ test('外部轮次走共享审批、同会话增量交接与中止', { timeout: 
   }
 });
 
+test('普通快照单文件和整轮回滚都遵守同会话及同目录写锁', { timeout: 30000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-router-snapshot-lock-')));
+  const root = join(home, 'workspace');
+  mkdirSync(root);
+  const file = join(root, 'note.txt');
+  writeFileSync(file, '原文');
+  let holding = Promise.withResolvers();
+  const fake = {
+    id: 'codex', name: 'Codex',
+    async probe() { return { id: 'codex' }; },
+    async run(request, callbacks) {
+      callbacks.bind('thread');
+      callbacks.delivered?.();
+      if (request.input.content === '写入快照') {
+        assert.equal(await callbacks.approve({
+          callId: 'write-note', toolName: 'apply_patch', riskLevel: 'L1', commandOrPath: file, writePaths: [file],
+        }), true);
+        writeFileSync(file, 'Agent 修改');
+        callbacks.emit('text_delta', { delta: '已修改' });
+        return;
+      }
+      holding.resolve();
+      await new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true }));
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data'), externalHarnesses: [fake] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath, defaultModel: 'fake' });
+  const { data: workspace } = await api('/workspaces', 'POST', { name: '快照锁项目', kind: 'coding', rootPath: root });
+  const { data: first } = await api('/sessions', 'POST', { workspaceId: workspace.id, permissionMode: 'full' });
+  const { data: second } = await api('/sessions', 'POST', { workspaceId: workspace.id, permissionMode: 'full' });
+  const path = '/sessions/' + first.id;
+  const waitTerminal = async (sessionId, turnId) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const { data: events } = await api('/sessions/' + sessionId + '/events');
+      const terminal = events.find(event => event.payload.turnId === turnId &&
+        ['turn_completed', 'turn_error'].includes(event.type));
+      if (terminal) return terminal;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('轮次未结束');
+  };
+
+  const written = await api(path + '/messages', 'POST', { harnessId: 'codex', content: '写入快照' });
+  assert.equal(written.code, 0, written.message);
+  assert.equal((await waitTerminal(first.id, written.data.turnId)).type, 'turn_completed');
+  const { data: snapshots } = await api(path + '/snapshots');
+  assert.equal(snapshots.length, 1);
+  assert.equal(readFileSync(file, 'utf8'), 'Agent 修改');
+
+  const hold = async sessionId => {
+    holding = Promise.withResolvers();
+    const message = await api('/sessions/' + sessionId + '/messages', 'POST', { harnessId: 'codex', content: '保持运行' });
+    assert.equal(message.code, 0, message.message);
+    await holding.promise;
+    return message.data.turnId;
+  };
+  // 同一会话的普通轮次占用工作区时，两条回滚入口都必须等待轮次结束。
+  const sameSessionTurn = await hold(first.id);
+  assert.equal((await api(path + '/turns/' + written.data.turnId + '/revert', 'POST', {})).code, 40301);
+  assert.equal((await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {})).code, 40301);
+  assert.equal(readFileSync(file, 'utf8'), 'Agent 修改');
+  assert.equal((await api(path + '/abort', 'POST', {})).data.aborted, true);
+  await waitTerminal(first.id, sameSessionTurn);
+
+  // 同目录的另一个会话持有 Worker 写锁时，原会话也不能绕过。
+  const otherSessionTurn = await hold(second.id);
+  assert.equal((await api(path + '/turns/' + written.data.turnId + '/revert', 'POST', {})).code, 40301);
+  assert.equal((await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {})).code, 40301);
+  assert.equal(readFileSync(file, 'utf8'), 'Agent 修改');
+  assert.equal((await api('/sessions/' + second.id + '/abort', 'POST', {})).data.aborted, true);
+  await waitTerminal(second.id, otherSessionTurn);
+
+  assert.equal((await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {})).data.reverted, true);
+  assert.equal(readFileSync(file, 'utf8'), '原文');
+
+  // 个人空间没有工作区目录，导出快照仍应按实际导出目标进入锁。
+  const { data: personal } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID, permissionMode: 'full' });
+  const personalPath = '/sessions/' + personal.id;
+  const exported = await api(personalPath + '/export/excel', 'POST', {
+    title: '快照报告', columns: ['数量'], rows: [{ 数量: 1 }], fileName: 'report.xlsx',
+  });
+  assert.equal(exported.code, 0, exported.message);
+  const { data: personalSnapshots } = await api(personalPath + '/snapshots');
+  assert.equal(personalSnapshots.length, 1);
+  const personalTurn = await hold(personal.id);
+  assert.equal((await api('/snapshots/' + personalSnapshots[0].id + '/revert', 'POST', {})).code, 40301);
+  assert.equal((await api(personalPath + '/abort', 'POST', {})).data.aborted, true);
+  await waitTerminal(personal.id, personalTurn);
+  assert.equal((await api('/snapshots/' + personalSnapshots[0].id + '/revert', 'POST', {})).data.reverted, true);
+});
+
 test('支持注入 MCP 的外部引擎能拿到历史回查工具，交接提示里保留按序号回查的指引', { timeout: 30000 }, async () => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-router-history-tool-')));
   const root = join(home, 'workspace');

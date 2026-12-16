@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { relative, resolve, sep } from 'node:path';
+import { join, relative, resolve, sep } from 'node:path';
 import { canonicalDirectory, fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
@@ -192,6 +192,14 @@ export class SessionRouter {
 
   private workspaceKey(rootPath: string) {
     return detectGitRepo(rootPath) ?? canonicalDirectory(rootPath);
+  }
+
+  private restoreTargetKey(path: string) {
+    return resolve(path);
+  }
+
+  private personalExportKey(id: string) {
+    return join(canonicalDirectory(this.snapshots.home), 'exports', id);
   }
 
   private switching(session: Session, target: HarnessId, modelId: string, history: HistoryEvent[],
@@ -817,46 +825,84 @@ export class SessionRouter {
     this.native.loop.recordSnapshot(sessionId, turnId, snapshot, source);
   }
 
+  async revertSnapshot(snapshotId: string, force = false) {
+    const id = this.snapshots.snapshotSession(snapshotId);
+    const session = this.store.session(id);
+    const rootPath = this.store.workspace(session.workspaceId).rootPath;
+    const targets = this.snapshots.restoreTargets(id, { snapshotId });
+    return this.withRestoreLock(id, rootPath, targets, `snapshot:${snapshotId}`, () => {
+      this.snapshots.revert(snapshotId, force);
+      return { reverted: true, snapshotId };
+    });
+  }
+
   async revertCheckpoint(id: string, checkpointId: string, input: RevertCheckpointInput) {
-    this.store.session(id);
+    const session = this.store.session(id);
+    const scope = this.store.workspace(session.workspaceId).rootPath;
     const record = this.store.checkpoint(checkpointId);
-    if (!record?.afterTree || record.sessionId !== id) throw new ApiError(40401, '检查点不存在');
-    if (input.filePath !== undefined) {
-      return this.withCheckpointLock(id, record.repoRoot, () =>
-        this.checkpoints.revertFile(checkpointId, input.filePath!, input.force === true));
-    }
-    const scope = this.store.workspace(this.store.session(id).workspaceId).rootPath;
-    const checkpointPaths = record.files.map(file => resolve(record.repoRoot, file.filePath))
-      .map(path => scope ? relative(scope, path) : path);
-    const snapshots = this.snapshots.prepareTurnRestore(id, record.turnId, input.force === true, true, checkpointPaths);
-    const result = await this.withCheckpointLock(id, record.repoRoot, () =>
-      this.checkpoints.revertTurn(id, record.turnId, input.force === true, snapshots));
-    return { ...result, turnId: record.turnId, revertedIds: snapshots.revertedIds };
+    const targets = record?.sessionId === id ? this.snapshots.restoreTargets(id, { turnId: record.turnId }) : [];
+    return this.withRestoreLock(id, scope, targets, `checkpoint:${randomUUID()}`, async () => {
+      const current = this.store.checkpoint(checkpointId);
+      if (!current?.afterTree || current.sessionId !== id) throw new ApiError(40401, '检查点不存在');
+      if (input.filePath !== undefined) {
+        return this.checkpoints.revertFile(checkpointId, input.filePath, input.force === true);
+      }
+      const checkpointPaths = current.files.map(file => resolve(current.repoRoot, file.filePath))
+        .map(path => scope ? relative(scope, path) : path);
+      const snapshots = this.snapshots.prepareTurnRestore(id, current.turnId, input.force === true, true, checkpointPaths);
+      const result = await this.checkpoints.revertTurn(id, current.turnId, input.force === true, snapshots);
+      return { ...result, turnId: current.turnId, revertedIds: snapshots.revertedIds };
+    });
   }
 
   async revertTurn(id: string, turnId: string, force: boolean) {
-    this.store.session(id);
-    const record = this.store.turnCheckpoint(id, turnId);
-    if (!record) return this.snapshots.revertTurn(id, turnId, force);
-    const scope = this.store.workspace(this.store.session(id).workspaceId).rootPath;
-    const checkpointPaths = record.files.map(file => resolve(record.repoRoot, file.filePath))
-      .map(path => scope ? relative(scope, path) : path);
-    const snapshots = this.snapshots.prepareTurnRestore(id, turnId, force, true, checkpointPaths);
-    const result = await this.withCheckpointLock(id, record.repoRoot, () =>
-      this.checkpoints.revertTurn(id, turnId, force, snapshots));
-    return { ...result, turnId, revertedIds: snapshots.revertedIds };
+    const session = this.store.session(id);
+    const scope = this.store.workspace(session.workspaceId).rootPath;
+    const targets = this.snapshots.restoreTargets(id, { turnId });
+    return this.withRestoreLock(id, scope, targets, `restore:${turnId}`, async () => {
+      const record = this.store.turnCheckpoint(id, turnId);
+      if (!record) return this.snapshots.revertTurn(id, turnId, force);
+      const checkpointPaths = record.files.map(file => resolve(record.repoRoot, file.filePath))
+        .map(path => scope ? relative(scope, path) : path);
+      const snapshots = this.snapshots.prepareTurnRestore(id, turnId, force, true, checkpointPaths);
+      const result = await this.checkpoints.revertTurn(id, turnId, force, snapshots);
+      return { ...result, turnId, revertedIds: snapshots.revertedIds };
+    });
   }
 
   async withCheckpointLock<T>(id: string, repo: string, work: () => Promise<T>) {
+    return this.withRestoreLock(id, repo, [], `checkpoint:${randomUUID()}`, work);
+  }
+
+  private async withRestoreLock<T>(id: string, rootPath: string | null, targets: string[],
+    tokenPrefix: string, work: () => Promise<T> | T) {
     this.ensureIdle(id);
     this.exclusive.add(id);
-    let releaseWorkspace: (() => void) | undefined;
+    const keys = [
+      ...(rootPath ? [this.workspaceKey(rootPath)] : []),
+      ...[...new Set(targets.map(path => this.restoreTargetKey(path)))].sort(),
+    ];
+    if (!rootPath && !keys.length) keys.push(this.personalExportKey(id));
+    const releases: Array<() => void> = [];
     try {
-      releaseWorkspace = this.workspaceWrites.acquireSession(this.workspaceKey(repo), id, `checkpoint:${randomUUID()}`);
+      for (const [index, key] of keys.entries()) {
+        releases.push(this.workspaceWrites.acquireSession(key, id, `${tokenPrefix}:${index}`));
+      }
       return await work();
     } finally {
-      releaseWorkspace?.();
+      for (const release of releases.reverse()) release();
       this.exclusive.delete(id);
+    }
+  }
+
+  /** 直接文件写入与快照回滚共享目标锁；它不占用整个工作区，避免阻止无关轮次。 */
+  async withFileTargetLock<T>(id: string, target: string, work: () => Promise<T>) {
+    const release = this.workspaceWrites.acquireSession(
+      this.restoreTargetKey(target), id, `file:${randomUUID()}`);
+    try {
+      return await work();
+    } finally {
+      release();
     }
   }
 

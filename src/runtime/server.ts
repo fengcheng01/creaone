@@ -44,7 +44,7 @@ import {
 } from '../storage/version-storage.ts';
 import { recordStorageRetentionRun, storageRetentionPolicy } from '../storage/maintenance.ts';
 import { McpManager } from '../tools/mcp-manager.ts';
-import { exportExcelToWorkspace, exportWordToWorkspace } from '../tools/office-tools.ts';
+import { exportExcelToWorkspace, exportWordToWorkspace, officeExportName } from '../tools/office-tools.ts';
 import { PluginLoader, syncTeamBundle } from '../tools/plugin-loader.ts';
 import {
   checkProjectActionsEnvironment, detectHostJavaAndMaven, projectActionPresets, validateProjectActionModule,
@@ -1360,6 +1360,9 @@ export async function startRuntime({
           beforeSave: () => assertSessionNotDeleting(id, store.session(id).workspaceId),
           onSnapshot: (snapshot: Parameters<AgentLoop['recordSnapshot']>[2]) => agent.recordSnapshot(id, turnId, snapshot, 'export'),
         };
+        const target = (name: string) => root
+          ? resolveHostPath(root, name, { allowMissing: true, protectedHome: home }).target
+          : workspacePath(home, join('exports', id, name), true);
         if (nested === 'table') {
           const { eventId, indices } = await readBody(req, schemas.exportTableRows);
           let table = cachedTableExport(store, id, eventId, indices);
@@ -1368,11 +1371,22 @@ export async function startRuntime({
             table = cachedTableExport(store, id, eventId, indices);
             if (!table) throw new ApiError(40901, '表格缓存已更新，请重试');
           }
-          return send(res, await exportExcelToWorkspace(root, table, context));
+          const name = officeExportName(table.title, '.xlsx');
+          return send(res, await agent.withFileTargetLock(id, target(name), () =>
+            exportExcelToWorkspace(root, table!, context)));
         }
-        const result = nested === 'excel'
-          ? await exportExcelToWorkspace(root, await readBody(req, schemas.exportExcel), context)
-          : await exportWordToWorkspace(root, await readBody(req, schemas.exportWord), context);
+        let result;
+        if (nested === 'excel') {
+          const payload = await readBody(req, schemas.exportExcel);
+          const name = officeExportName(payload.title, '.xlsx', payload.fileName);
+          result = await agent.withFileTargetLock(id, target(name), () =>
+            exportExcelToWorkspace(root, payload, context));
+        } else {
+          const payload = await readBody(req, schemas.exportWord);
+          const name = officeExportName(payload.title, '.docx', payload.fileName);
+          result = await agent.withFileTargetLock(id, target(name), () =>
+            exportWordToWorkspace(root, payload, context));
+        }
         return send(res, result);
       }
       if (count === 4 && id && action === 'versions' && method === 'POST' && (nested === 'storage' || nested === 'move')) {
@@ -1527,7 +1541,7 @@ export async function startRuntime({
 
     if (resource === 'snapshots' && count === 3 && id && action === 'revert' && method === 'POST') {
       const { force } = await readBody(req, schemas.revert);
-      return send(res, snapshots.revert(id, force === true));
+      return send(res, await agent.revertSnapshot(id, force === true));
     }
 
     if (resource === 'models') {

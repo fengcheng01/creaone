@@ -42,6 +42,35 @@ export class Snapshots {
       .map(publicSnapshot);
   }
 
+  snapshotSession(id: string) {
+    const row = this.store.get<{ sessionId: string }>(
+      'SELECT session_id AS sessionId FROM file_snapshots WHERE id=?', id);
+    if (!row) throw new ApiError(40401, '快照不存在');
+    return row.sessionId;
+  }
+
+  /** 返回恢复会实际改写的目标；有工作区时由路由层使用工作区锁，无工作区时逐目标加锁。 */
+  restoreTargets(sessionId: string, selector: { snapshotId?: string; turnId?: string }) {
+    const session = this.store.session(sessionId);
+    const root = this.store.workspace(session.workspaceId).rootPath;
+    const rows = selector.snapshotId !== undefined
+      ? this.store.all<SnapshotRow>('SELECT ' + columns + ' FROM file_snapshots WHERE id=? AND session_id=?',
+        selector.snapshotId, sessionId)
+      : selector.turnId !== undefined
+        ? this.store.all<SnapshotRow>('SELECT ' + columns +
+          ' FROM file_snapshots WHERE session_id=? AND turn_id=? AND reverted=0 ORDER BY rowid DESC', sessionId, selector.turnId)
+        : [];
+    return rows.map(row => root
+      ? resolveHostPath(root, row.filePath, {
+        allowMissing: true, allowOutside: isAbsolute(row.filePath), protectedHome: this.home, rejectLinks: true,
+      }).target
+      : !root && within(join(this.home, 'exports', sessionId), row.filePath)
+        ? this.exportPath(sessionId, row.filePath)
+        : resolveHostPath(root, row.filePath, {
+          allowMissing: true, allowOutside: true, protectedHome: this.home, rejectLinks: true,
+        }).target);
+  }
+
   trackCheckpoint(turnId: string, covers: (path: string) => boolean) {
     this.checkpointPaths.set(turnId, covers);
     return () => { this.checkpointPaths.delete(turnId); };

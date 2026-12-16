@@ -296,7 +296,7 @@ function makeWord(title: string, sections: Section[]) {
   return Packer.toBuffer(new Document({ title, sections: [{ children }] }));
 }
 
-function exportName(title: string, extension: string, fileName?: string) {
+export function officeExportName(title: string, extension: string, fileName?: string) {
   if (fileName !== undefined && !isPortablePathSegment(fileName)) throw new ApiError(40301, '导出文件名不能包含路径或保留字符');
   const base = title.replace(/[\\/<>:"|?*\x00-\x1f]/gu, ' ').trim().slice(0, 80).replace(/[. ]+$/u, '');
   const name = fileName ?? (isPortablePathSegment(base) ? base : '报告');
@@ -325,13 +325,13 @@ function saveExport(rootPath: string | null, path: string, bytes: Buffer, contex
 }
 
 export async function exportExcelToWorkspace(rootPath: string | null, payload: Omit<Input<'exportExcel'>, 'rows'> & Pick<Sheet, 'rows'>, context: ExportContext) {
-  const name = exportName(payload.title, '.xlsx', payload.fileName);
+  const name = officeExportName(payload.title, '.xlsx', payload.fileName);
   const bytes = await makeExcel([{ ...payload, name: payload.title }], context.signal);
   return saveExport(rootPath, name, bytes, context);
 }
 
 export async function exportWordToWorkspace(rootPath: string | null, payload: Input<'exportWord'>, context: ExportContext) {
-  const name = exportName(payload.title, '.docx', payload.fileName);
+  const name = officeExportName(payload.title, '.docx', payload.fileName);
   const bytes = await makeWord(payload.title, [{
     paragraphs: [payload.summary],
     table: { columns: ['级别', '复核事项', '完成状态'], rows: payload.items.map(item => [item.level, item.text, item.done ? '已完成' : '待完成']) },
