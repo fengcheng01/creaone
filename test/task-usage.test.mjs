@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
+import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { TaskUsageTracker } from '../src/runtime/task-usage.ts';
 import { Store } from '../src/storage/db.ts';
@@ -192,6 +193,46 @@ test('编排 Worker 的模型调用计入同一任务的用量记录', { timeout
   assert.ok(usage.sources.worker.calls >= 1);
   assert.equal(usage.inputTokens, usage.sources.worker.inputTokens);
   assert.equal(usage.outputTokens, usage.sources.worker.outputTokens);
+});
+
+test('外部 Worker 的累计 Token 只结算一次，并发、中途失败和无上报分别保留完整性', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'creaone-external-worker-usage-'));
+  const store = new Store(dir);
+  const usage = new TaskUsageTracker({ store, publish() {} });
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const engine = new OrchestratorEngine({
+    store, home: dir, usage, publish: () => {}, isMasterActive: () => true,
+    registry: { get: () => ({
+      id: 'codex', name: 'Codex', capabilities: { canBeMaster: true },
+      async run(request, callbacks) {
+        const prompt = String(request.input.content);
+        if (prompt.includes('累计完成')) {
+          callbacks.usage?.({ inputTokens: 60, outputTokens: 10 });
+          callbacks.usage?.({ inputTokens: 120, outputTokens: 30 });
+          return;
+        }
+        if (prompt.includes('中途失败')) {
+          callbacks.usage?.({ inputTokens: 40, outputTokens: 5 });
+          throw new Error('模型中途失败');
+        }
+      },
+    }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: store.workspaces()[0].id }).id;
+  const context = { sessionId, turnId: 'external-workers', masterHarness: 'codex', depth: 0 };
+  const tasks = ['累计完成甲', '累计完成乙', '中途失败', '完全未上报'].map(taskPrompt =>
+    engine.dispatchTask(context, { workerHarness: 'codex', role: taskPrompt, taskPrompt }));
+  await engine.waitTasks(context, { taskIds: tasks.map(task => task.id), timeoutMs: 5000 });
+  const [record] = usage.list(sessionId, [context.turnId]);
+  assert.equal(record.calls, 4);
+  assert.equal(record.inputTokens, 280);
+  assert.equal(record.outputTokens, 65);
+  assert.equal(record.partialCalls, 1);
+  assert.equal(record.sources.worker.calls, 4);
+  assert.equal(record.sources.worker.inputTokens, 280);
+  assert.equal(record.sources.worker.outputTokens, 65);
+  assert.equal(record.sources.worker.partialCalls, 1);
 });
 
 test('并发执行共享同一任务时钟，缺失用量显式标记为部分统计', async t => {

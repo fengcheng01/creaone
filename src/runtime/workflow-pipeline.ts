@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readdirSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { open, readdir, readlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
 import type {
@@ -11,7 +11,7 @@ import type {
   WorkflowRecoveryCheck, WorkflowRecoveryOutcome, WorkflowRecoveryRecord, WorkflowReviewRound,
   WorkflowReviewAttempt,
   WorkflowRun, WorkflowRunMode, WorkflowRunStatus, WorkflowStageRecord, WorkflowStageReviewResult, WorkflowStartInput,
-  WorkflowTraceEntry, WorkflowWorkspaceFingerprint,
+  WorkflowTraceEntry, WorkflowWorkspaceFingerprint, WorkflowAttachmentRef,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles } from '../shared/orchestration-profile.ts';
@@ -22,7 +22,7 @@ import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '..
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
 import { detectGitRepo } from '../storage/git-checkpoints.ts';
 import { fileInfo, workspacePath } from '../platform/paths.ts';
-import { normalizeAttachments } from './attachment-prompt.ts';
+import { normalizeAttachments, pathAttachment } from './attachment-prompt.ts';
 import type { AttachmentStore } from './attachments.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
@@ -53,6 +53,7 @@ const haltMessages: Record<WorkflowHaltReason, string> = {
 
 const now = () => new Date().toISOString();
 const unresolved = (issue: WorkflowReviewIssue) => issue.severity !== 'minor';
+const taskPromptLimit = 63_800;
 const fingerprintChunkSize = 1024 * 1024;
 const workspaceFingerprintIgnored = new Set([
   '.git', 'node_modules', '.orchestrator', '.creaone',
@@ -170,6 +171,41 @@ function reviewRerunDetail(state: Exclude<ReviewReuseState, 'unchanged'>) {
 
 const recoveryRoleNames: Record<ImplementationRole, string> = { frontend: '前端', backend: '后端' };
 
+function clipPromptSection(text: string, budget: number) {
+  if (!text || budget <= 0) return '';
+  if (text.length <= budget) return text;
+  const omitted = text.length - budget;
+  const marker = `\n…[本段已省略 ${omitted} 字符，原始内容可由编排记录按阶段回查]…\n`;
+  if (budget <= marker.length + 8) return text.slice(0, budget);
+  const keep = budget - marker.length;
+  const head = Math.max(4, Math.floor(keep * 0.62));
+  const tail = keep - head;
+  return text.slice(0, head) + marker + (tail > 0 ? text.slice(-tail) : '');
+}
+
+/** 派单前按优先级装配提示：完整保留用户需求和首尾角色约束，先压缩附带资料，保证不超过协议上限。 */
+function composeStagePrompt(input: {
+  tag: string;
+  requirement: string;
+  roleInstructions: string;
+  attachments: string;
+  footer: string;
+}) {
+  const header = input.tag;
+  const requirement = '用户需求：\n' + input.requirement;
+  const roleFull = '角色要求与验收条件：\n' + input.roleInstructions;
+  const footer = input.footer;
+  const fixed = [header, requirement, footer].join('\n\n').length + 2;
+  const remaining = taskPromptLimit - fixed;
+  const attachmentBudget = input.attachments
+    ? Math.min(input.attachments.length, Math.max(0, Math.floor(remaining * 0.42)))
+    : 0;
+  const attachments = clipPromptSection(input.attachments, attachmentBudget);
+  const roleBudget = Math.max(0, remaining - (attachments ? attachments.length + 2 : 0));
+  const role = clipPromptSection(roleFull, roleBudget);
+  return [header, requirement, role, attachments, footer].filter(Boolean).join('\n\n');
+}
+
 async function fingerprintWorkspaceFile(rootPath: string | null, filePath: string): Promise<WorkflowFileFingerprint | null> {
   try {
     const target = workspacePath(rootPath, filePath, true);
@@ -184,8 +220,23 @@ async function fingerprintWorkspaceFile(rootPath: string | null, filePath: strin
   }
 }
 
+/** 编排任务返回的 Git 路径相对仓库根，而文件指纹始终相对当前工作区根。这里只转换一次并拒绝越界。 */
+function workspaceRelativeFiles(rootPath: string | null, files: string[]) {
+  if (!rootPath) return files.length ? undefined : [];
+  const repo = detectGitRepo(rootPath);
+  const normalized: string[] = [];
+  for (const file of files.filter(Boolean)) {
+    if (isAbsolute(file)) return undefined;
+    const target = repo ? resolve(repo, file) : resolve(rootPath, file);
+    const value = relative(rootPath, target);
+    if (!value || value === '..' || value.startsWith('..' + sep) || isAbsolute(value)) return undefined;
+    normalized.push(value.split(sep).join('/'));
+  }
+  return [...new Set(normalized)];
+}
+
 async function captureFileFingerprints(rootPath: string | null, files: string[]) {
-  const unique = [...new Set(files.filter(Boolean))];
+  const unique = workspaceRelativeFiles(rootPath, files) ?? [];
   const values = await Promise.all(unique.map(filePath => fingerprintWorkspaceFile(rootPath, filePath)));
   return values.filter((value): value is WorkflowFileFingerprint => value !== null);
 }
@@ -319,6 +370,11 @@ const reviewSchema = z.object({
     owner: z.enum(['frontend', 'backend', 'contract']), file: z.string().optional(),
     summary: z.string().trim().min(1), suggestion: z.string().optional(),
   })),
+  roleReviews: z.array(z.object({
+    role: z.enum(['frontend', 'backend']),
+    decision: z.enum(['change_required', 'no_change_required']),
+    reason: z.string().trim().min(1),
+  })).optional(),
 });
 
 function reviewJson(output: string) {
@@ -361,6 +417,40 @@ function parseReview(output: string, run: WorkflowRun): WorkflowReviewRound {
   // 无效输出已由 invalidReviewHint 在原地重试中拦截；此处兜底直接报错，不伪装成某一端的实现缺陷派发返工。
   if (!parsed) throw new ApiError(50001, invalidReviewMessage);
   return { ...parsed, round: run.round, rawOutput: output, finishedAt: now() };
+}
+
+function unresolvedRequiredRoles(run: WorkflowRun) {
+  if (run.mode === 'review_only') return [];
+  return participants(run.mode).flatMap(role => {
+    const latest = run.stages.findLast(stage =>
+      stage.role === role && (stage.phase === 'implementing' || stage.phase === 'fixing'));
+    if (!latest || latest.status === 'completed') return [];
+    return [{
+      role,
+      summary: latest.summary.trim() || latest.output?.trim() || '未产出可交付的实现结果',
+      files: latest.files?.length ?? 0,
+    }];
+  });
+}
+
+/** 审测通过不能覆盖未完成的必要角色；只有明确复核且给出依据才能接受部分交付。 */
+function enforceRequiredRoleReview(run: WorkflowRun, review: WorkflowReviewRound) {
+  const unresolvedRoles = unresolvedRequiredRoles(run);
+  if (!unresolvedRoles.length) return review;
+  const decisions = new Map((review.roleReviews ?? []).map(item => [item.role, item]));
+  const issues = [...review.issues];
+  for (const item of unresolvedRoles) {
+    const decision = decisions.get(item.role);
+    if (decision?.decision === 'no_change_required' && decision.reason.trim()) continue;
+    issues.push({
+      id: 'required-role/' + item.role,
+      severity: 'major',
+      owner: item.role,
+      summary: `${orchestrationRoleNames[item.role]}实现阶段未完成，且审测没有明确给出“无需变更”的复核结论：${item.summary.slice(0, 300)}`,
+      suggestion: '重新运行该角色，或在审测 JSON 的 roleReviews 中逐项说明为何当前工作区已无需该角色变更。',
+    });
+  }
+  return { ...review, passed: review.passed && issues.length === review.issues.length, issues };
 }
 
 function fingerprint(review: WorkflowReviewRound) {
@@ -437,8 +527,6 @@ type Execution = {
   controller: AbortController;
   approval?: PromiseWithResolvers<WorkflowApproveInput | undefined>;
   done: PromiseWithResolvers<void>;
-  /** 用户随编排提交的附件清单文本（注入各阶段任务提示） */
-  attachmentsContext?: string;
   /** 是否为真实 coding 工作区：为真时实现/返工阶段必须产生文件改动，否则视为空产出（避免零改动进入审测） */
   requireImplementationFiles?: boolean;
   traceFlushTimer?: ReturnType<typeof setTimeout>;
@@ -599,19 +687,20 @@ export class WorkflowPipelineEngine {
     const status = mode === 'review_only' ? 'reviewing' : 'planning';
     const turnId = randomUUID();
     const { workspaceId } = this.store.session(sessionId);
-    const attachmentsContext = this.buildAttachmentsContext(sessionId, input.attachments);
+    const attachments = this.captureWorkflowAttachments(sessionId, input.attachments);
     // 队列启动时把创建运行记录和消费队首放在同一事务中，提交后再发布和执行。
     // 若在两者之间退出，重启后不会同时看到原运行和残留队首而重复启动同一任务。
     const run = this.store.transaction(() => {
       const created = this.store.createWorkflowRun({
         sessionId, workspaceId, turnId, mode, prompt: input.prompt, status, currentPhase: status,
-        maxRounds: profileSnapshot.maxReviewRounds, profileSnapshot, graphSnapshot, activeEdgeIds: [], loopTriggered: false,
+        maxRounds: profileSnapshot.maxReviewRounds, profileSnapshot, graphSnapshot, attachments,
+        activeEdgeIds: [], loopTriggered: false,
       });
       onRunCreated?.();
       return created;
     });
     const context = { sessionId, turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true };
-    const execution = { run, context, controller, done: Promise.withResolvers<void>(), attachmentsContext,
+    const execution = { run, context, controller, done: Promise.withResolvers<void>(),
       requireImplementationFiles: this.store.workspace(workspaceId).kind === 'coding', attemptId: randomUUID() } satisfies Execution;
     this.active.set(sessionId, execution);
     try {
@@ -1153,37 +1242,81 @@ export class WorkflowPipelineEngine {
     }
   }
 
-  /** 将用户随编排提交的附件解析为「可读路径 + 文本摘要」清单，注入各阶段任务提示（图片/文档落地为临时文件）。 */
-  private buildAttachmentsContext(sessionId: string, refs?: AttachmentInput[]): string {
-    if (!refs || refs.length === 0) return '';
+  /** 在创建运行记录前固化附件身份与内容摘要；后续恢复、继续和重跑只引用这份快照。 */
+  private captureWorkflowAttachments(sessionId: string, refs?: AttachmentInput[]): WorkflowAttachmentRef[] {
+    if (!refs?.length) return [];
     const store = this.options.attachments;
-    const normalized = normalizeAttachments({ attachments: refs });
+    const rootPath = this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
+    return normalizeAttachments({ attachments: refs }).map(ref => {
+      if ('path' in ref) {
+        const target = workspacePath(rootPath, ref.path, false);
+        const info = fileInfo(target);
+        if (!info?.isFile()) throw new ApiError(40001, '编排附件必须是工作区内的普通文件：' + ref.path);
+        const bytes = readFileSync(target);
+        const meta = pathAttachment(ref.path, bytes.length);
+        return {
+          source: 'workspace', kind: 'file', name: ref.path, mime: meta.mime, size: bytes.length, path: ref.path,
+          sha256: createHash('sha256').update(bytes).digest('hex'),
+        };
+      }
+      if (!store) throw new ApiError(50001, '附件存储未初始化');
+      const meta = store.readMeta(sessionId, ref.id);
+      if (meta.kind !== ref.kind) throw new ApiError(40001, '编排附件类型不匹配：' + meta.name);
+      const bytes = store.readBytes(sessionId, ref.id, meta);
+      return {
+        source: 'uploaded', kind: meta.kind, name: meta.name, mime: meta.mime, size: meta.size, id: meta.id,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      };
+    });
+  }
+
+  /** 每次阶段执行都验证明文未变并重新生成临时路径；缺失或变化时明确阻止发送，不静默漏读。 */
+  private buildAttachmentsContext(sessionId: string, refs?: WorkflowAttachmentRef[]): string {
+    if (!refs?.length) return '';
+    const store = this.options.attachments;
+    const rootPath = this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
     const lines: string[] = [];
+    const broken: string[] = [];
     let index = 0;
-    for (const ref of normalized) {
+    for (const ref of refs) {
       index += 1;
       try {
-        if ('path' in ref) {
-          lines.push('[附件 #' + index + '] 工作区内文件（相对路径）: ' + ref.path);
-          continue;
+        let abs: string;
+        let width: number | undefined;
+        let height: number | undefined;
+        let bytes: Buffer;
+        if (ref.source === 'uploaded') {
+          if (!store || !ref.id) throw new Error('missing');
+          const meta = store.readMeta(sessionId, ref.id);
+          if (meta.kind !== ref.kind || meta.name !== ref.name || meta.mime !== ref.mime || meta.size !== ref.size) throw new Error('changed');
+          bytes = store.readBytes(sessionId, ref.id, meta);
+          width = meta.width;
+          height = meta.height;
+          abs = store.materializeTemp(sessionId, ref.id);
+        } else {
+          if (!ref.path) throw new Error('missing');
+          const target = workspacePath(rootPath, ref.path, false);
+          const info = fileInfo(target);
+          if (!info?.isFile()) throw new Error('missing');
+          bytes = readFileSync(target);
+          abs = target;
         }
-        if (!store) continue;
-        const meta = store.readMeta(sessionId, ref.id);
-        if (meta.kind !== ref.kind) continue;
-        const abs = store.materializeTemp(sessionId, ref.id);
-        const dims = meta.width && meta.height ? '，' + meta.width + '×' + meta.height : '';
-        let line = '[附件 #' + index + '] ' + (meta.kind === 'image' ? '图片' : '文件') +
-          '「' + meta.name + '」（' + meta.mime + dims + '），可读取路径: ' + abs;
-        if (meta.kind === 'file' && meta.mime.startsWith('text/')) {
-          try {
-            const text = store.text(sessionId, ref.id, meta).content;
-            if (text.trim()) line += '\n文本内容（截断）：\n' + text.slice(0, 2000);
-          } catch { /* 文本读取失败忽略，仍保留路径 */ }
+        if (bytes.length !== ref.size || createHash('sha256').update(bytes).digest('hex') !== ref.sha256) throw new Error('changed');
+        const dims = width && height ? '，' + width + '×' + height : '';
+        let line = '[附件 #' + index + '] ' + (ref.kind === 'image' ? '图片' : '文件') +
+          '「' + ref.name + '」（' + ref.mime + dims + '），可读取路径: ' + abs;
+        if (ref.kind === 'file' && ref.mime.startsWith('text/')) {
+          const text = bytes.toString('utf8');
+          if (text.trim()) line += '\n文本内容（截断）：\n' + text.slice(0, 2000);
         }
         lines.push(line);
-      } catch { /* 单个附件解析失败不影响其余附件 */ }
+      } catch {
+        broken.push(ref.name);
+      }
     }
-    if (!lines.length) return '';
+    if (broken.length) {
+      throw new ApiError(40901, '编排附件缺失或内容已变化：' + broken.join('、') + '。请重新提交附件后再继续');
+    }
     return '## 用户提供的附件（请结合参考）\n' + lines.join('\n') +
       '\n\n说明：图片可直接查看或按需读取；文档/文本请用文件工具按上面的路径读取后再作答。';
   }
@@ -1201,14 +1334,19 @@ export class WorkflowPipelineEngine {
     this.update(execution, { stages: [...run.stages, stage] });
     let task: AgentTaskRecord | undefined;
     try {
+      const attachmentsContext = this.buildAttachmentsContext(run.sessionId, run.attachments);
+      const taskPrompt = composeStagePrompt({
+        tag: '[' + phase + '/' + role + '/' + run.round + ']',
+        requirement: run.prompt,
+        roleInstructions: instructions + (extraPrompt ? '\n\n角色补充要求：\n' + extraPrompt : ''),
+        attachments: attachmentsContext,
+        footer: '编排文档与审测报告通过回复提交，禁止在工作区创建 .orchestrator/ 或保存流水线产物。',
+      });
       task = this.orchestrator.dispatchTask(execution.context, {
         workerHarness: harnessId, role,
         modelId, useWorktree, mode: phase === 'planning' || phase === 'reviewing' ? 'read_only' : 'workspace_write',
         ...(reasoning ? { reasoning } : {}),
-        taskPrompt: '[' + phase + '/' + role + '/' + run.round + ']\n' +
-          '用户需求：\n' + run.prompt + '\n\n' + instructions + (extraPrompt ? '\n\n角色补充要求：\n' + extraPrompt : '') +
-          (execution.attachmentsContext ? '\n\n' + execution.attachmentsContext : '') +
-          '\n\n编排文档与审测报告通过回复提交，禁止在工作区创建 .orchestrator/ 或保存流水线产物。',
+        taskPrompt,
       }, { validationGrants: execution.validationGrants });
       this.updateStage(execution, stage.id, { taskId: task.id });
       do {
@@ -1435,10 +1573,18 @@ export class WorkflowPipelineEngine {
     const reviewerId = roleNodeId(run, 'reviewer');
     const implemented = run.stages.some(stage => stage.phase === 'implementing' || stage.phase === 'fixing');
     let from = implemented ? controlNodeId(run, 'merge') : undefined;
+    const requiredRoleNotice = unresolvedRequiredRoles(run);
+    const requiredRoleContext = requiredRoleNotice.length
+      ? '\n\n以下必要实现角色最近一次执行未完成。你必须核对当前工作区并逐项在 roleReviews 中给出结论；' +
+        '只有确认当前成果已无需该角色变更，才可填 no_change_required 并说明具体依据，否则填 change_required：\n' +
+        requiredRoleNotice.map(item => '- ' + orchestrationRoleNames[item.role] + '：' + item.summary.slice(0, 500)).join('\n')
+      : '';
     const reviewInstructions =
         '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
         '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。' +
-        '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。\n\n' +
+        '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、summary，以及可选的 file 和 suggestion。' +
+        '若存在未完成的必要角色，还必须输出 roleReviews 数组，每项包含 role、decision（change_required 或 no_change_required）和 reason。' +
+        requiredRoleContext + '\n\n' +
         this.planContext(execution.run);
     for (let attempt = 1; attempt <= 2; attempt++) {
       const startingFingerprint = await captureWorkspaceFingerprint(rootPath);
@@ -1521,6 +1667,13 @@ export class WorkflowPipelineEngine {
           throw error;
         }
         const result = parseReview(task.summary!, execution.run);
+        const missingRoleReview = unresolvedRequiredRoles(execution.run).some(item =>
+          !(result.roleReviews ?? []).some(decision => decision.role === item.role && decision.decision === 'no_change_required' &&
+            decision.reason.trim()));
+        if (missingRoleReview) {
+          result.passed = false;
+          result.summary = '【未完成的必要角色尚无明确复核结论】' + result.summary;
+        }
         const stage = execution.run.stages.findLast(item => item.taskId === task.id)!;
         if (checks.length) {
           result.passed = result.passed && !result.issues.some(unresolved);
@@ -1562,10 +1715,13 @@ export class WorkflowPipelineEngine {
         };
       });
       if (attemptResults.size) this.update(execution, { stages });
-      const review: WorkflowReviewRound = checks.length ? {
+      const combinedReview: WorkflowReviewRound = checks.length ? {
         round, passed: reports.every(item => item.passed), summary: reports.map(item => item.summary).join('\n'),
-        issues: reports.flatMap(item => item.issues), ...(workspaceFingerprint && { workspaceFingerprint }), finishedAt: now(),
+        issues: reports.flatMap(item => item.issues),
+        roleReviews: reports.flatMap(item => item.roleReviews ?? []),
+        ...(workspaceFingerprint && { workspaceFingerprint }), finishedAt: now(),
       } : { ...reports[0], ...(workspaceFingerprint && { workspaceFingerprint }) };
+      const review = enforceRequiredRoleReview(execution.run, combinedReview);
       const existing = replaceExisting ? execution.run.reviews.findLast(item => item.round === round) : undefined;
       const archived = existing ? {
         ...existing,
@@ -1724,9 +1880,11 @@ export class WorkflowPipelineEngine {
         continue;
       }
       if (isolated && stage.changeApplied !== true) continue;
+      const workspaceFiles = workspaceRelativeFiles(rootPath, files);
+      if (!workspaceFiles) continue;
       const expected = stage.fileFingerprints ?? [];
       const capturedPaths = new Set(expected.map(item => item.filePath));
-      if (!files.every(filePath => capturedPaths.has(filePath))) continue;
+      if (!workspaceFiles.every(filePath => capturedPaths.has(filePath))) continue;
       if (expected.length && await fingerprintsStillMatch(rootPath, expected)) applied.add(stage.id);
     }
     return applied;

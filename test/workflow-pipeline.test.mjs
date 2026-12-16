@@ -27,6 +27,8 @@ async function fixture(t, respond = () => '已完成', options = {}) {
   const islandBridgePath = options.bridge ? join(home, 'island.json') : null;
   mkdirSync(root);
   execFileSync('git', ['-C', root, 'init', '-q']);
+  const workspaceRoot = options.subdir ? join(root, options.subdir) : root;
+  if (options.subdir) mkdirSync(workspaceRoot);
   const fake = await startFakeModel({ async respond(context) {
     if (context.task.includes('中止测试') && context.task.startsWith('[implementing/')) return 'hold';
     const result = await respond(context);
@@ -51,7 +53,7 @@ async function fixture(t, respond = () => '已完成', options = {}) {
   assert.equal((await api('/models', 'POST', {
     name: '离线模型', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret', models: ['primary'], isDefault: true,
   })).code, 0);
-  const { data: workspace } = await api('/workspaces', 'POST', { name: '代码', kind: 'coding', rootPath: root });
+  const { data: workspace } = await api('/workspaces', 'POST', { name: '代码', kind: 'coding', rootPath: workspaceRoot });
   const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id });
   const path = '/sessions/' + session.id;
   const workflow = '/workflows/';
@@ -72,7 +74,7 @@ async function fixture(t, respond = () => '已完成', options = {}) {
   const subscribe = async () => stream(await fetch(runtime.config.baseUrl + path + '/stream', {
     headers: { Authorization: 'Bearer ' + runtime.config.token }, signal: AbortSignal.timeout(60_000),
   }));
-  return { root, data, workspace, api, path, workflow, configure, launch, latest, subscribe, fake, islandBridgePath,
+  return { root: workspaceRoot, data, workspace, api, path, workflow, configure, launch, latest, subscribe, fake, islandBridgePath,
     restart: async prepare => { await runtime.close(); await prepare?.(); await start(); } };
 }
 
@@ -1398,6 +1400,203 @@ test('恢复前发现已落盘文件被外部修改时会重跑对应阶段', { 
   assert.ok(resumedRequests.some(task => task.startsWith('[implementing/frontend/0]')));
   assert.ok(resumedRequests.some(task => task.startsWith('[implementing/backend/0]')));
   assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '核对后重跑前端');
+});
+
+test('子目录工作区的 Git 文件指纹按工作区根解释，交付文件缺失后不会复用旧阶段', { timeout: 60_000 }, async t => {
+  let frontendCalls = 0;
+  const requests = [];
+  const f = await fixture(t, ({ task, toolCount }) => {
+    requests.push(task.split('\n', 1)[0]);
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      frontendCalls += 1;
+      if (toolCount) return '已完成写入';
+      return [['write_file', { path: 'frontend.txt', content: frontendCalls === 1 ? '前端首版' : '子目录恢复版' }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', { path: 'backend.txt', content: '后端恢复版' }]];
+    }
+    return review();
+  }, { subdir: 'pkg' });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('子目录文件指纹');
+  assert.equal(started.code, 0, started.message);
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  const frontend = completed.stages.find(stage => (
+    stage.phase === 'implementing' && stage.role === 'frontend'
+  ));
+  assert.equal(frontend.fileFingerprints[0].filePath, 'frontend.txt');
+  rmSync(join(f.root, 'frontend.txt'), { force: true });
+  const snapshot = {
+    ...completed,
+    status: 'implementing', currentPhase: 'implementing', round: 0, reviews: [],
+    stages: completed.stages.flatMap(stage => {
+      if (stage.phase === 'reviewing' || stage.phase === 'fixing') return [];
+      if (stage.phase === 'implementing' && stage.role === 'backend') {
+        return [{ ...stage, status: 'running', summary: '', finishedAt: undefined, files: undefined,
+          fileFingerprints: undefined, changeApplied: undefined, output: undefined }];
+      }
+      return [stage];
+    }),
+    finalReportMd: '', haltReason: null, errorMessage: null, checkpointIds: [], activeEdgeIds: [],
+  };
+  await restoreInterruptedRun(f, snapshot);
+  const fromResume = requests.length;
+  const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.ok(requests.slice(fromResume).some(task => task.startsWith('[implementing/frontend/0]')));
+  assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '子目录恢复版');
+});
+
+test('必要实现角色失败后，综合审测通过也不能直接交付', { timeout: 60_000 }, async t => {
+  const f = await fixture(t, async ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      return toolCount ? '' : [['write_file', { path: '../越界前端.txt', content: '不应写入' }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      return [['write_file', { path: 'backend.txt', content: '后端已完成' }]];
+    }
+    return review();
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('必要角色交付门槛');
+  assert.equal(started.code, 0, started.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'halted');
+  assert.equal(done.haltReason, 'max_rounds_exceeded');
+  assert.match(done.finalReportMd, /未完成|必要角色/u);
+  assert.ok(done.reviews.at(-1).issues.some(item => item.owner === 'frontend' && /实现阶段未完成/u.test(item.summary)));
+});
+
+test('审测逐项复核未完成角色且确认无需变更后，可记录依据并交付现有成果', { timeout: 60_000 }, async t => {
+  const accepted = JSON.stringify({
+    passed: true,
+    summary: '已复核后端成果，当前验收范围不需要前端改动',
+    issues: [],
+    roleReviews: [{ role: 'frontend', decision: 'no_change_required', reason: '本次仅交付后端接口，前端需求已明确移出范围' }],
+  });
+  const f = await fixture(t, async ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      return toolCount ? '' : [['write_file', { path: '../越界前端.txt', content: '不应写入' }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      return [['write_file', { path: 'backend.txt', content: '后端已完成' }]];
+    }
+    return accepted;
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('必要角色复核依据');
+  assert.equal(started.code, 0, started.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.deepEqual(done.reviews.at(-1).roleReviews, [{
+    role: 'frontend', decision: 'no_change_required', reason: '本次仅交付后端接口，前端需求已明确移出范围',
+  }]);
+});
+
+test('编排附件引用跨重跑保留、计入已引用额度，原文件缺失时明确暂停', { timeout: 90_000 }, async t => {
+  const prompts = [];
+  const f = await fixture(t, async ({ task }) => {
+    prompts.push(task);
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      return [['write_file', { path: 'frontend.txt', content: '前端实现' }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      return [['write_file', { path: 'backend.txt', content: '后端实现' }]];
+    }
+    return review();
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const upload = async (index, runIndex) => {
+    const name = '需求-' + runIndex + '-' + index + '.txt';
+    const content = '附件文本标记-' + runIndex + '-' + index;
+    const response = await f.api(f.path + '/attachments', 'POST', {
+      fileName: name, mime: 'text/plain', size: Buffer.byteLength(content), base64Data: Buffer.from(content).toString('base64'),
+    });
+    assert.equal(response.code, 0, response.message);
+    return { ...response.data, name, content };
+  };
+  const runs = [];
+  let firstAttachment;
+  for (let runIndex = 0; runIndex < 3; runIndex++) {
+    const attachments = [];
+    for (let index = 0; index < 10; index++) attachments.push(await upload(index, runIndex));
+    if (runIndex === 0) firstAttachment = attachments[0];
+    const started = await f.launch('附件重跑 ' + runIndex, {
+      attachments: attachments.map(item => ({ kind: 'file', id: item.id })),
+    });
+    assert.equal(started.code, 0, started.message);
+    const done = await f.latest(run => run.id === started.data.id && terminal(run));
+    assert.equal(done.status, 'completed', done.errorMessage);
+    assert.equal(done.attachments.length, 10);
+    runs.push(done);
+  }
+
+  const extra = await upload(10, 0);
+  assert.ok(extra.id);
+
+  const beforeRetry = prompts.length;
+  const retried = await f.api(f.workflow + runs[0].id + '/stages/reviewer/retry', 'POST', {});
+  assert.equal(retried.code, 0, retried.message);
+  assert.equal(retried.data.retryError, null);
+  assert.ok(prompts.slice(beforeRetry).some(task => task.includes('附件文本标记-0-0')));
+
+  rmSync(join(f.data, 'attachments', runs[0].sessionId, firstAttachment.id), { force: true });
+  const missing = await f.api(f.workflow + runs[0].id + '/stages/reviewer/retry', 'POST', {});
+  assert.equal(missing.code, 0, missing.message);
+  assert.match(missing.data.retryError, /编排附件缺失或内容已变化：.*需求-0-0\.txt/u);
+});
+
+test('需求、附件与规划拼接接近派单上限时按角色裁剪，保留完整需求和验收约束', { timeout: 90_000 }, async t => {
+  const prompts = [];
+  const longPlan = plan + '\n\n' + '补充规格资料。'.repeat(2_700);
+  const f = await fixture(t, async ({ task }) => {
+    prompts.push(task);
+    if (task.startsWith('[planning/')) return longPlan;
+    if (task.startsWith('[implementing/frontend/')) {
+      return [['write_file', { path: 'frontend.txt', content: '前端实现' }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      return [['write_file', { path: 'backend.txt', content: '后端实现' }]];
+    }
+    return review();
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const attachments = [];
+  for (let index = 0; index < 12; index++) {
+    const content = '附件-' + index + '：' + '附'.repeat(1_997);
+    const uploaded = await f.api(f.path + '/attachments', 'POST', {
+      fileName: '资料-' + index + '.txt', mime: 'text/plain', size: Buffer.byteLength(content),
+      base64Data: Buffer.from(content).toString('base64'),
+    });
+    assert.equal(uploaded.code, 0, uploaded.message);
+    attachments.push({ kind: 'file', id: uploaded.data.id });
+  }
+  const requirement = '需求起点' + '甲'.repeat(23_990) + '需求终点';
+  const started = await f.launch(requirement, { attachments });
+  assert.equal(started.code, 0, started.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.ok(prompts.length > 0);
+  assert.ok(prompts.every(prompt => prompt.length <= 64_000));
+  const implementationPrompt = prompts.find(prompt => prompt.startsWith('[implementing/frontend/0]'));
+  assert.ok(implementationPrompt);
+  assert.match(implementationPrompt, /需求起点[\s\S]*需求终点/u);
+  assert.match(implementationPrompt, /必须使用文件写入\/编辑工具真正修改工作区文件并落盘/u);
+  assert.match(implementationPrompt, /编排文档与审测报告通过回复提交/u);
+  assert.match(implementationPrompt, /本段已省略/u);
 });
 
 test('审测专项中断只复用已完成结论并补跑剩余节点', { timeout: 60_000 }, async t => {

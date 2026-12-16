@@ -659,6 +659,12 @@ export interface WorkflowReviewRound {
   passed: boolean;
   summary: string;
   issues: WorkflowReviewIssue[];
+  /** 审测对未完成必要角色的明确复核结论；没有逐项结论时不得直接交付。 */
+  roleReviews?: Array<{
+    role: 'frontend' | 'backend';
+    decision: 'change_required' | 'no_change_required';
+    reason: string;
+  }>;
   rawOutput?: string;
   workspaceFingerprint?: WorkflowWorkspaceFingerprint;
   finishedAt: string;
@@ -768,6 +774,17 @@ export interface WorkflowStageRecord {
   reviewResult?: WorkflowStageReviewResult;
   reviewWorkspaceFingerprint?: WorkflowWorkspaceFingerprint;
 }
+export interface WorkflowAttachmentRef {
+  source: 'uploaded' | 'workspace';
+  kind: 'image' | 'file';
+  name: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  /** 上传附件的会话内标识；工作区附件使用 path。 */
+  id?: string;
+  path?: string;
+}
 export interface WorkflowRun {
   id: string;
   sessionId: string;
@@ -794,6 +811,8 @@ export interface WorkflowRun {
   haltReason: WorkflowHaltReason | null;
   checkpointIds: string[];
   errorMessage: string | null;
+  /** 创建运行时固化的附件引用；恢复、继续和重跑都重新核对同一内容。 */
+  attachments?: WorkflowAttachmentRef[];
   createdAt: string;
   updatedAt: string;
   graphSnapshot?: WorkflowGraphRecord;

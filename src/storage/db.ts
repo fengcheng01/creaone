@@ -165,13 +165,13 @@ const mutableTaskColumns = {
   finishedAt: 'finished_at', mergedAt: 'merged_at',
 } as const;
 
-type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'reviewAttempts' | 'stages' | 'checkpointIds' | 'recoveryRecords' | 'planApproval';
+type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'reviewAttempts' | 'stages' | 'checkpointIds' | 'recoveryRecords' | 'planApproval' | 'attachments';
 type WorkflowVisual = Pick<WorkflowRun, 'activeEdgeIds' | 'loopTriggered'>;
 type WorkflowRow = Omit<WorkflowRun, WorkflowJsonKey | keyof WorkflowVisual | 'graphSnapshot'> & Record<WorkflowJsonKey, string> & {
   graphSnapshot: string | null; runtimeVisual: string | null;
 };
 type CreateWorkflowRun = Pick<WorkflowRun, 'sessionId' | 'workspaceId' | 'turnId' | 'mode' | 'prompt' | 'status' |
-  'currentPhase' | 'maxRounds' | 'profileSnapshot' | 'graphSnapshot'> & WorkflowVisual;
+  'currentPhase' | 'maxRounds' | 'profileSnapshot' | 'graphSnapshot' | 'attachments'> & WorkflowVisual;
 const mutableWorkflowColumns = {
   status: 'status', currentPhase: 'current_phase', round: 'round', specMd: 'spec_md', tasksMd: 'tasks_md',
   reviews: 'reviews_json', reviewAttempts: 'review_attempts_json', stages: 'stages_json',
@@ -184,15 +184,17 @@ const workflowColumns = 'id, session_id AS sessionId, workspace_id AS workspaceI
   'status, current_phase AS currentPhase, round, max_rounds AS maxRounds, profile_snapshot_json AS profileSnapshot, ' +
   'spec_md AS specMd, tasks_md AS tasksMd, reviews_json AS reviews, stages_json AS stages, final_report_md AS finalReportMd, ' +
   'review_attempts_json AS reviewAttempts, plan_version AS planVersion, plan_approval_json AS planApproval, ' +
+  'attachments_json AS attachments, ' +
   'halt_reason AS haltReason, checkpoint_ids_json AS checkpointIds, error_message AS errorMessage, ' +
   'recovery_records_json AS recoveryRecords, graph_snapshot_json AS graphSnapshot, runtime_visual_json AS runtimeVisual, ' +
   'created_at AS createdAt, updated_at AS updatedAt';
 const workflowStatuses = activeWorkflowStatuses.map(() => '?').join(',');
 
 function workflowValue({ profileSnapshot, reviews, reviewAttempts, stages, checkpointIds, recoveryRecords, planApproval,
-  graphSnapshot, runtimeVisual, ...row }: WorkflowRow): WorkflowRun {
+  attachments, graphSnapshot, runtimeVisual, ...row }: WorkflowRow): WorkflowRun {
   return { ...row, profileSnapshot: JSON.parse(profileSnapshot), reviews: JSON.parse(reviews),
     reviewAttempts: JSON.parse(reviewAttempts || '[]'), stages: JSON.parse(stages), checkpointIds: JSON.parse(checkpointIds),
+    ...(attachments && attachments !== '[]' && { attachments: JSON.parse(attachments) }),
     ...(planApproval && { planApproval: JSON.parse(planApproval) }),
     recoveryRecords: JSON.parse(recoveryRecords || '[]'),
     ...(graphSnapshot && { graphSnapshot: JSON.parse(graphSnapshot) }), ...(runtimeVisual && JSON.parse(runtimeVisual)) };
@@ -787,9 +789,10 @@ export class Store extends DatabaseConnection {
     const timestamp = now();
     const { graphSnapshot, activeEdgeIds, loopTriggered } = input;
     this.run('INSERT INTO workflow_runs (id,session_id,workspace_id,turn_id,mode,prompt,status,current_phase,max_rounds,' +
-      'profile_snapshot_json,graph_snapshot_json,runtime_visual_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      'profile_snapshot_json,graph_snapshot_json,attachments_json,runtime_visual_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     id, input.sessionId, input.workspaceId, input.turnId, input.mode, input.prompt, input.status, input.currentPhase,
     input.maxRounds, JSON.stringify(input.profileSnapshot), graphSnapshot ? JSON.stringify(graphSnapshot) : null,
+    JSON.stringify(input.attachments ?? []),
     activeEdgeIds !== undefined || loopTriggered !== undefined ? JSON.stringify({ activeEdgeIds, loopTriggered }) : null, timestamp, timestamp);
     return this.workflowRun(id);
   }
@@ -1592,12 +1595,81 @@ export class Store extends DatabaseConnection {
     }
   }
 
+  /**
+   * 对话与交接专用的轻量投影。只读取正文、压缩点、文件名和验证摘要，
+   * 不把大段工具输出、Diff 或快照正文载入主线程。
+   */
+  conversationEvents(sessionId: string, afterSeq = 0): HistoryEvent[] {
+    this.session(sessionId);
+    type Row = {
+      id: string; seq: number; role: Role; type: HistoryEvent['type']; createdAt: string; content: string | null; turnId: string | null;
+      attachmentsJson: string | null; attachedFilesJson: string | null; filePath: string | null; filesJson: string | null;
+      ok: number | null; summary: string | null; outputSummary: string | null; mergedFilesJson: string | null;
+      taskSummary: string | null; taskRole: string | null;
+    };
+    const rows = this.all<Row>(`
+      SELECT id, seq, role, type, created_at AS createdAt,
+        CASE WHEN type IN ('user_message','turn_instruction','assistant_message')
+          THEN json_extract(payload_json,'$.content') END AS content,
+        json_extract(payload_json,'$.turnId') AS turnId,
+        CASE WHEN type='user_message' THEN (
+          SELECT json_group_array(json_object(
+            'id', json_extract(value,'$.id'), 'kind', json_extract(value,'$.kind'),
+            'name', json_extract(value,'$.name'), 'mime', json_extract(value,'$.mime')
+          )) FROM json_each(payload_json,'$.attachments')
+        ) END AS attachmentsJson,
+        CASE WHEN type='user_message' THEN json_extract(payload_json,'$.attachedFiles') END AS attachedFilesJson,
+        json_extract(payload_json,'$.snapshot.filePath') AS filePath,
+        CASE WHEN type='checkpoint_created' THEN (
+          SELECT json_group_array(json_object('filePath', json_extract(file.value,'$.filePath')))
+          FROM json_each(payload_json,'$.checkpoint.files') AS file
+        ) END AS filesJson,
+        json_extract(payload_json,'$.ok') AS ok,
+        json_extract(payload_json,'$.summary') AS summary,
+        json_extract(payload_json,'$.output.summary') AS outputSummary,
+        json_extract(payload_json,'$.mergedFiles') AS mergedFilesJson,
+        json_extract(payload_json,'$.task.summary') AS taskSummary,
+        json_extract(payload_json,'$.task.role') AS taskRole
+      FROM events
+      WHERE session_id=? AND seq>? AND json_valid(payload_json)
+        AND (type IN ('user_message','turn_instruction','assistant_message','snapshot_created','checkpoint_created','task_merged')
+          OR (type='tool_result' AND json_extract(payload_json,'$.toolName')='run_project_action'))
+      ORDER BY seq`, sessionId, afterSeq);
+    return rows.map(row => {
+      const parsed = (value: string | null) => {
+        if (!value) return [];
+        try { return JSON.parse(value) as unknown[]; } catch { return []; }
+      };
+      const payload: HistoryEvent['payload'] = row.type === 'user_message' ? {
+        content: row.content ?? '', ...(row.turnId && { turnId: row.turnId }),
+        attachments: parsed(row.attachmentsJson), attachedFiles: parsed(row.attachedFilesJson),
+      } : row.type === 'turn_instruction' || row.type === 'assistant_message' ? {
+        content: row.content ?? '', ...(row.turnId && { turnId: row.turnId }),
+      } : row.type === 'snapshot_created' ? {
+        snapshot: { filePath: row.filePath ?? '' },
+      } : row.type === 'checkpoint_created' ? {
+        checkpoint: { files: parsed(row.filesJson) },
+      } : row.type === 'tool_result' ? {
+        toolName: 'run_project_action', ok: Boolean(row.ok), summary: row.summary ?? '',
+        output: { summary: row.outputSummary ?? '' },
+      } : {
+        mergedFiles: parsed(row.mergedFilesJson), task: { summary: row.taskSummary ?? '', role: row.taskRole ?? '' },
+      };
+      return { id: row.id, sessionId, seq: Number(row.seq), role: row.role, type: row.type, payload, createdAt: row.createdAt };
+    });
+  }
+
   sentAttachmentIds(sessionId: string): Set<string> {
     const rows = this.all<{ id: string }>(
       `SELECT DISTINCT attachment.value ->> 'id' AS id
        FROM events, json_each(payload_json, '$.attachments') AS attachment
        WHERE events.session_id=? AND events.type='user_message'
-         AND json_type(attachment.value, '$.id')='text' AND attachment.value ->> 'path' IS NULL`, sessionId);
+         AND json_type(attachment.value, '$.id')='text' AND attachment.value ->> 'path' IS NULL
+       UNION
+       SELECT DISTINCT attachment.value ->> 'id' AS id
+       FROM workflow_runs, json_each(workflow_runs.attachments_json) AS attachment
+       WHERE workflow_runs.session_id=? AND json_type(attachment.value, '$.id')='text'`,
+    sessionId, sessionId);
     return new Set(rows.map(row => row.id));
   }
 

@@ -112,7 +112,9 @@ export class TaskUsageTracker {
     this.save(state);
   }
 
-  record(scope: Scope, source: UsageSource, usage: Pick<LanguageModelUsage, 'inputTokens' | 'outputTokens'>) {
+  record(scope: Scope, source: UsageSource, usage: Pick<LanguageModelUsage, 'inputTokens' | 'outputTokens'> | {
+    inputTokens?: number; outputTokens?: number;
+  }) {
     const state = this.active.get(this.key(scope));
     const group = state?.usage.sources[source];
     if (!state || !group) return;

@@ -192,7 +192,7 @@ const schema = /* sql */ `
     reviews_json TEXT NOT NULL DEFAULT '[]', stages_json TEXT NOT NULL DEFAULT '[]', final_report_md TEXT NOT NULL DEFAULT '',
     halt_reason TEXT, checkpoint_ids_json TEXT NOT NULL DEFAULT '[]', error_message TEXT,
     recovery_records_json TEXT NOT NULL DEFAULT '[]', review_attempts_json TEXT NOT NULL DEFAULT '[]',
-    plan_version INTEGER NOT NULL DEFAULT 0, plan_approval_json TEXT,
+    plan_version INTEGER NOT NULL DEFAULT 0, plan_approval_json TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
     graph_snapshot_json TEXT, runtime_visual_json TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
@@ -414,6 +414,7 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'workflow_runs', {
       recovery_records_json: "TEXT NOT NULL DEFAULT '[]'", graph_snapshot_json: 'TEXT', runtime_visual_json: 'TEXT',
       review_attempts_json: "TEXT NOT NULL DEFAULT '[]'", plan_version: 'INTEGER NOT NULL DEFAULT 0', plan_approval_json: 'TEXT',
+      attachments_json: "TEXT NOT NULL DEFAULT '[]'",
     });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });

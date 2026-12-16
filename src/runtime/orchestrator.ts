@@ -21,7 +21,7 @@ import { assessShellCommand } from '../tools/shell-tool.ts';
 import { resolveHarnessExecutable } from './harnesses/registry.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
 import { object, string } from './harnesses/types.ts';
-import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks } from './harnesses/types.ts';
+import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessUsage } from './harnesses/types.ts';
 import type { IslandBridge } from './island-bridge.ts';
 import { buildMemoryContext } from './memory-context.ts';
 import { workerToolCallId } from './permission-gate.ts';
@@ -348,6 +348,7 @@ export class OrchestratorEngine {
       operationKind: WorkflowTraceEntry['operationKind'];
     }>();
     let text = '', progress = '', lastProgress = 0, liveOutput = '';
+    const reportedUsage: HarnessUsage = {};
     const report = (message: string, islandSummary: string, toolName?: string) => {
       if (signal.aborted) return;
       island?.updateTaskSummary(id, islandSummary);
@@ -472,6 +473,12 @@ export class OrchestratorEngine {
       };
       const callbacks: HarnessTurnCallbacks = {
         bind: () => {},
+        usage: snapshot => {
+          for (const key of ['inputTokens', 'outputTokens', 'cachedInputTokens', 'contextTokens', 'contextWindow'] as const) {
+            const value = snapshot[key];
+            if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) reportedUsage[key] = value;
+          }
+        },
         approve: async (tool, toolSignal) => {
           if (!signal.aborted && !toolSignal?.aborted && !tools.has(tool.callId)) {
             recordToolAction(tool.callId, tool.toolName, tool.toolName === 'run_shell' ? { command: tool.commandOrPath }
@@ -550,9 +557,20 @@ export class OrchestratorEngine {
           work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId),
         ].filter(Boolean).join('\n\n'),
       }, callbacks);
+      const external = workerHarness !== NATIVE_HARNESS;
+      const runWithUsage = async () => {
+        if (external) this.options.usage?.before({ sessionId, turnId }, 'worker');
+        try {
+          await run();
+        } finally {
+          if (external && (reportedUsage.inputTokens !== undefined || reportedUsage.outputTokens !== undefined)) {
+            this.options.usage?.record({ sessionId, turnId }, 'worker', reportedUsage);
+          }
+        }
+      };
       const adapterRun = Promise.resolve().then(() => this.options.usage
-        ? this.options.usage.track({ sessionId, turnId }, workerHarness !== NATIVE_HARNESS, run)
-        : run());
+        ? this.options.usage.track({ sessionId, turnId }, false, runWithUsage)
+        : runWithUsage());
       adapterRun.catch(() => {});
       try {
         await new Promise<void>((resolve, reject) => {
