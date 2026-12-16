@@ -3,6 +3,7 @@ import type { WorkflowRecoveryRecord, WorkflowRun } from "../../types/contract";
 import { resolveWorkflowModeLabel, resolveWorkflowStatusMeta } from "../../utils/orchestration";
 import type { Trial } from "../../../../common/workflow-routing";
 import { WorkflowRecoveryPanel } from "./WorkflowRecoveryPanel";
+import { WorkflowIssueList } from "./WorkflowIssueList";
 import {
   workflowRecoveryDecisionLabel,
   workflowRecoveryOutcomeLabel
@@ -16,7 +17,8 @@ import {
   workflowRuleVersionGroups,
   type WorkflowCheckResult,
   type WorkflowPathStatus,
-  type WorkflowRuleVersionGroup
+  type WorkflowRuleVersionGroup,
+  type WorkflowRunTiming
 } from "../../../../common/workflow-diagnosis";
 
 interface RunDiagnosisPanelProps {
@@ -25,6 +27,7 @@ interface RunDiagnosisPanelProps {
   onSelectRun: (id: string) => void;
   onRecoverRun?: () => void;
   recoveringRun?: boolean;
+  onInspectOutput?: (nodeId?: string) => void;
   nowMs?: number;
 }
 
@@ -267,13 +270,97 @@ function RecoveryHistory({ run }: { run: WorkflowRun }) {
   );
 }
 
+function timingAdvice(timing: WorkflowRunTiming) {
+  const dominant = [...timing.phases].sort((left, right) => right.coveredMs - left.coveredMs)[0];
+  if (timing.unattributedMs > timing.coveredMs && timing.unattributedMs > 2_000) {
+    return "阶段外耗时超过阶段覆盖，先检查人工确认等待、合并冲突、队列暂停或运行时调度间隔。";
+  }
+  if (!dominant) return "阶段刚开始，产生更多时间戳后会给出耗时占比。";
+  if (dominant.phase === "reviewing") {
+    return "审测是当前最长的阶段类型。优先减少不必要的再审测轮次，并让审测只聚焦本轮改动与未解决问题。";
+  }
+  if (dominant.phase === "implementing" || dominant.phase === "fixing") {
+    return "实现或返工占用最多。优先复用 Worker 的原生会话与仓库上下文，减少每阶段冷启动和重复阅读。";
+  }
+  return "规划占用最多。可优先复用已有规格与任务拆解，避免每次重试重新生成完整方案。";
+}
+
+function TimingBreakdown({ timing }: { timing: WorkflowRunTiming }) {
+  if (timing.totalMs <= 0) return null;
+  const maxPhase = Math.max(1, ...timing.phases.map(item => item.coveredMs));
+  const maxTrace = Math.max(1, timing.traces.inputMs, timing.traces.modelMs, timing.traces.toolMs);
+  const traceRows: Array<[string, number]> = [
+    ["输入与准备", timing.traces.inputMs],
+    ["模型", timing.traces.modelMs],
+    ["工具", timing.traces.toolMs]
+  ];
+  return (
+    <section className="diagnosis-section timing-section" aria-label="运行耗时拆解">
+      <div className="diagnosis-section-head">
+        <strong>耗时拆解</strong>
+        <span>墙钟与累计轨迹分开统计</span>
+      </div>
+      <div className="timing-metrics">
+        <div><span>运行总耗时</span><strong>{formatWorkflowDuration(timing.totalMs)}</strong></div>
+        <div><span>阶段覆盖</span><strong>{formatWorkflowDuration(timing.coveredMs)}</strong></div>
+        <div><span>阶段外</span><strong>{formatWorkflowDuration(timing.unattributedMs)}</strong></div>
+        <div><span>轨迹累计</span><strong>{formatWorkflowDuration(timing.traces.cumulativeMs)}</strong></div>
+      </div>
+      {timing.phases.length > 0 && (
+        <div className="timing-phase-list" aria-label="各阶段覆盖耗时">
+          {timing.phases.map(phase => (
+            <div key={phase.phase} className="timing-phase-row">
+              <span>{phase.label}</span>
+              <i aria-hidden="true"><b style={{ width: `${phase.coveredMs / maxPhase * 100}%` }} /></i>
+              <strong>{formatWorkflowDuration(phase.coveredMs)}</strong>
+              <small>{phase.stageCount} 个阶段</small>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="timing-trace-list" aria-label="轨迹累计耗时">
+        {traceRows.map(([label, value]) => (
+          <div key={label} className="timing-trace-row">
+            <span>{label}</span>
+            <i aria-hidden="true"><b style={{ width: `${value / maxTrace * 100}%` }} /></i>
+            <strong>{formatWorkflowDuration(value)}</strong>
+          </div>
+        ))}
+      </div>
+      {timing.slowestStages.length > 0 && (
+        <div className="timing-slowest">
+          <div className="timing-subhead">
+            <strong>最慢阶段</strong>
+            <span>前 {Math.min(4, timing.slowestStages.length)} 个</span>
+          </div>
+          {timing.slowestStages.slice(0, 4).map(stage => (
+            <div key={stage.id} className="timing-slowest-row">
+              <div>
+                <strong>{stage.label}</strong>
+                <span>第 {stage.round} 轮 · {stage.status === "running" ? "执行中" : stage.status === "failed" ? "失败" : stage.status === "cancelled" ? "已中止" : "已完成"}</span>
+              </div>
+              <strong>{formatWorkflowDuration(stage.durationMs)}</strong>
+            </div>
+          ))}
+        </div>
+      )}
+      <p className="timing-advice">{timingAdvice(timing)}</p>
+      <p className="timing-note">
+        阶段外包含人工确认、合并、排队与调度；轨迹累计可能因并行 Worker 或模型与工具重叠而高于墙钟。
+        未上报的进程启动与模型等待只计入阶段墙钟。并行重叠 {formatWorkflowDuration(timing.overlapMs)}。
+      </p>
+    </section>
+  );
+}
+
 export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({
   run,
   nowMs,
   sessionRuns,
   onSelectRun,
   onRecoverRun,
-  recoveringRun
+  recoveringRun,
+  onInspectOutput
 }) => {
   const [scenario, setScenario] = useState<Trial>("pass");
   const scenarios = useMemo(() => availableTrialScenarios(run), [run]);
@@ -317,6 +404,31 @@ export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({
         <div><span>运行耗时</span><strong>{formatWorkflowDuration(diagnosis.totalDurationMs)}</strong></div>
         <div><span>路径差异</span><strong>{diagnosis.deviations}</strong></div>
       </div>
+
+      {diagnosis.latestReview && (
+        <section className="diagnosis-section" data-runtime-section="issues" aria-label="最近一轮审测问题">
+          <div className="diagnosis-section-head">
+            <strong>审测问题优先</strong>
+            {onInspectOutput && (
+              <button
+                type="button"
+                className="diagnosis-inline-action"
+                onClick={() => onInspectOutput()}
+              >
+                打开完整输出 →
+              </button>
+            )}
+          </div>
+          <WorkflowIssueList
+            title={`第 ${diagnosis.latestReview.round} 轮审测问题单`}
+            passed={diagnosis.latestReview.passed}
+            summary={diagnosis.latestReview.summary}
+            issues={diagnosis.latestReview.issues}
+          />
+        </section>
+      )}
+
+      <TimingBreakdown timing={diagnosis.timing} />
 
       <RunTrend run={run} sessionRuns={sessionRuns} onSelectRun={onSelectRun} />
 

@@ -1126,13 +1126,23 @@ export function projectWorkflowRunVisuals(
       run.status === "completed" ? "审测已通过，没有未解决的阻塞或严重问题" : "等待审测通过";
     if (node.role === "reviewer" && stopped && run.haltReason) reason = stopReason;
     if (node.role === "reviewer" && run.status === "fixing" && latestReview) {
-      reason = "触发返工 · " + latestReview.issues.filter(issue => issue.severity !== "minor")
-        .map(issue => (issue.sourceTitle ? issue.sourceTitle + " · " : "") + issue.summary).join("、").slice(0, 300);
+      const actionable = latestReview.issues.filter(issue => issue.severity !== "minor");
+      const owners = [...new Set(actionable.map(issue => issue.owner))]
+        .map(owner => owner === "frontend" ? "前端" : owner === "backend" ? "后端" : "契约")
+        .join("、");
+      const first = actionable[0]?.summary.replace(/\s+/gu, " ").trim().slice(0, 64);
+      reason = `触发返工 · ${actionable.length} 项待修复${owners ? ` · ${owners}` : ""}${first ? ` · ${first}` : ""}`;
     }
     if (node.role === "merge" && !reason) reason = stopped ? "未合并 · " + stopReason : "等待实现完成";
     if (node.role === "gate" && !reason) reason = stopped ? "未放行 · " + stopReason : "等待规划完成";
-    if (node.role === "custom" && latestStage?.reviewInvalidated) reason += " · 结论作废";
-    else if (node.role === "custom" && latestStage?.reviewPassed !== undefined) {
+    if (node.role === "custom" && latestStage?.reviewInvalidated) {
+      reason = "专项结论作废 · 工作区已变化，等待重新审测";
+    } else if (node.role === "custom" && latestStage?.reviewResult) {
+      const actionable = latestStage.reviewResult.issues.filter(issue => issue.severity !== "minor").length;
+      reason = latestStage.reviewResult.passed
+        ? "专项通过 · 没有未解决的阻塞或严重问题"
+        : `专项未通过 · ${actionable} 项待处理 · 打开右侧“输出”查看问题单`;
+    } else if (node.role === "custom" && latestStage?.reviewPassed !== undefined) {
       reason += latestStage.reviewPassed ? " · 专项通过" : " · 专项未通过";
     }
     if (run.status === "fixing" && (node.role === "frontend" || node.role === "backend") &&

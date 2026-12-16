@@ -6,6 +6,12 @@ import type {
   WorkflowStageRecord
 } from '../src/shared/contract.ts';
 import { implementationGroups, trialRoute, type Implementer, type Trial } from './workflow-routing.ts';
+import {
+  summarizeWorkflowReviewIssues,
+  toWorkflowReviewIssueView,
+  type WorkflowReviewIssueSummary,
+  type WorkflowReviewIssueView
+} from './workflow-review.ts';
 
 export type WorkflowPathStatus = 'matched' | 'extra' | 'missing' | 'pending';
 export type WorkflowDiagnosisTone = 'ok' | 'info' | 'warn' | 'error';
@@ -88,7 +94,51 @@ export interface WorkflowRunDiagnosis {
   retryCount: number;
   manualRerunCount: number;
   approvalSummary: WorkflowApprovalSummary;
+  latestReview: WorkflowLatestReviewSummary | null;
+  timing: WorkflowRunTiming;
   outcome: string;
+}
+
+export interface WorkflowLatestReviewSummary {
+  round: number;
+  passed: boolean;
+  summary: string;
+  issues: WorkflowReviewIssueView[];
+  issueSummary: WorkflowReviewIssueSummary;
+}
+
+export interface WorkflowPhaseTimingSummary {
+  phase: WorkflowStageRecord['phase'];
+  label: string;
+  stageCount: number;
+  coveredMs: number;
+  cumulativeMs: number;
+}
+
+export interface WorkflowStageTimingSummary {
+  id: string;
+  label: string;
+  phase: WorkflowStageRecord['phase'];
+  round: number;
+  durationMs: number;
+  status: WorkflowStageRecord['status'];
+}
+
+export interface WorkflowRunTiming {
+  totalMs: number;
+  coveredMs: number;
+  unattributedMs: number;
+  cumulativeStageMs: number;
+  overlapMs: number;
+  phases: WorkflowPhaseTimingSummary[];
+  traces: {
+    count: number;
+    inputMs: number;
+    modelMs: number;
+    toolMs: number;
+    cumulativeMs: number;
+  };
+  slowestStages: WorkflowStageTimingSummary[];
 }
 
 export interface WorkflowApprovalSummary {
@@ -784,6 +834,123 @@ function stageRoleLabel(stage: WorkflowStageRecord, graph?: WorkflowGraphRecord)
   return `${role}${stage.phase === 'fixing' ? '返工' : '实现'}`;
 }
 
+type TimeInterval = [number, number];
+
+const timingPhaseLabels: Record<WorkflowStageRecord['phase'], string> = {
+  planning: '规划',
+  implementing: '实现',
+  reviewing: '审测',
+  fixing: '返工'
+};
+
+function stageInterval(stage: WorkflowStageRecord, nowMs: number): TimeInterval | null {
+  const traceStarts = (stage.traces ?? [])
+    .map(trace => validTimestamp(trace.startedAt))
+    .filter((value): value is number => value !== undefined);
+  const traceEnds = (stage.traces ?? []).flatMap(trace => {
+    const started = validTimestamp(trace.startedAt);
+    const finished = validTimestamp(trace.finishedAt)
+      ?? (started === undefined ? undefined : started + Math.max(0, trace.durationMs || 0));
+    return finished === undefined ? [] : [finished];
+  });
+  const started = validTimestamp(stage.startedAt) ?? (traceStarts.length ? Math.min(...traceStarts) : undefined);
+  if (started === undefined) return null;
+  const finished = validTimestamp(stage.finishedAt)
+    ?? (stage.status === 'completed' || stage.status === 'failed' || stage.status === 'cancelled'
+      ? (traceEnds.length ? Math.max(...traceEnds) : started)
+      : nowMs);
+  return [started, Math.max(started, finished)];
+}
+
+function clippedIntervals(intervals: readonly TimeInterval[], startMs: number, endMs: number): TimeInterval[] {
+  return intervals
+    .map(([start, end]): TimeInterval => [Math.max(startMs, start), Math.min(endMs, end)])
+    .filter(([start, end]) => end > start)
+    .sort((left, right) => left[0] - right[0] || left[1] - right[1]);
+}
+
+function unionDuration(intervals: readonly TimeInterval[]) {
+  if (!intervals.length) return 0;
+  let start = intervals[0][0];
+  let end = intervals[0][1];
+  let total = 0;
+  for (const [nextStart, nextEnd] of intervals.slice(1)) {
+    if (nextStart <= end) {
+      end = Math.max(end, nextEnd);
+    } else {
+      total += end - start;
+      start = nextStart;
+      end = nextEnd;
+    }
+  }
+  return total + end - start;
+}
+
+/** 用阶段时间戳计算墙钟覆盖，避免把并行 Worker 或并发轨迹误加成运行总耗时。 */
+export function workflowRunTiming(run: WorkflowRun, nowMs = Date.now()): WorkflowRunTiming {
+  const totalMs = totalRunDuration(run, nowMs);
+  const startMs = validTimestamp(run.createdAt) ?? nowMs;
+  const endMs = startMs + totalMs;
+  const records = run.stages.flatMap(stage => {
+    const interval = stageInterval(stage, nowMs);
+    if (!interval) return [];
+    const [clipped] = clippedIntervals([interval], startMs, endMs);
+    if (!clipped) return [];
+    return [{
+      stage,
+      interval: clipped,
+      durationMs: clipped[1] - clipped[0],
+      label: stageRoleLabel(stage, run.graphSnapshot)
+    }];
+  });
+  const coveredMs = unionDuration(records.map(record => record.interval));
+  const cumulativeStageMs = records.reduce((sum, record) => sum + record.durationMs, 0);
+  const phases = (['planning', 'implementing', 'reviewing', 'fixing'] as const).flatMap(phase => {
+    const matched = records.filter(record => record.stage.phase === phase);
+    if (!matched.length) return [];
+    return [{
+      phase,
+      label: timingPhaseLabels[phase],
+      stageCount: matched.length,
+      coveredMs: unionDuration(matched.map(record => record.interval)),
+      cumulativeMs: matched.reduce((sum, record) => sum + record.durationMs, 0)
+    }];
+  });
+  const traceTotals = { inputMs: 0, modelMs: 0, toolMs: 0, count: 0 };
+  for (const stage of run.stages) {
+    for (const trace of stage.traces ?? []) {
+      traceTotals.count += 1;
+      const duration = Math.max(0, trace.durationMs || 0);
+      if (trace.lane === 'input') traceTotals.inputMs += duration;
+      else if (trace.lane === 'model') traceTotals.modelMs += duration;
+      else traceTotals.toolMs += duration;
+    }
+  }
+  return {
+    totalMs,
+    coveredMs,
+    unattributedMs: Math.max(0, totalMs - coveredMs),
+    cumulativeStageMs,
+    overlapMs: Math.max(0, cumulativeStageMs - coveredMs),
+    phases,
+    traces: {
+      ...traceTotals,
+      cumulativeMs: traceTotals.inputMs + traceTotals.modelMs + traceTotals.toolMs
+    },
+    slowestStages: records
+      .map(({ stage, durationMs, label }) => ({
+        id: stage.id,
+        label,
+        phase: stage.phase,
+        round: Math.max(1, stage.round),
+        durationMs,
+        status: stage.status
+      }))
+      .sort((left, right) => right.durationMs - left.durationMs || compareText(left.id, right.id))
+      .slice(0, 8)
+  };
+}
+
 function haltDetail(run: WorkflowRun) {
   if (run.errorMessage?.trim()) return run.errorMessage.trim();
   switch (run.haltReason) {
@@ -824,6 +991,18 @@ export function diagnoseWorkflowRun(run: WorkflowRun, options: { scenario?: Tria
   const extra = actualSteps.filter(step => step.status === 'extra').map(step => step.label);
   const checks = summarizeWorkflowChecks(run, nowMs);
   const approvalSummary = summarizeWorkflowApprovals(run);
+  const timing = workflowRunTiming(run, nowMs);
+  const latestRound = run.reviews.at(-1);
+  const latestIssues = (latestRound?.issues ?? [])
+    .map(toWorkflowReviewIssueView)
+    .filter((issue): issue is WorkflowReviewIssueView => Boolean(issue));
+  const latestReview: WorkflowLatestReviewSummary | null = latestRound ? {
+    round: latestRound.round,
+    passed: latestRound.passed && !latestIssues.some(issue => issue.severity !== 'minor'),
+    summary: latestRound.summary,
+    issues: latestIssues,
+    issueSummary: summarizeWorkflowReviewIssues(latestIssues)
+  } : null;
   const retryStages = run.stages.filter(stage => retryKind(stage) === 'auto');
   const manualStages = run.stages.filter(stage => retryKind(stage) === 'manual');
   const outcome = actualOutcomeLabel(run);
@@ -870,7 +1049,6 @@ export function diagnoseWorkflowRun(run: WorkflowRun, options: { scenario?: Tria
     const blocking = review.issues.filter(issue => issue.severity !== 'minor');
     if (!blocking.length) continue;
     const sources = [...new Set(blocking.map(issue => issue.sourceTitle).filter((value): value is string => Boolean(value)))];
-    const summaries = [...new Set(blocking.map(issue => issue.summary.trim()).filter(Boolean))];
     const fixes = run.stages.filter(stage => stage.phase === 'fixing' && stage.round === review.round);
     const fixRoles = [...new Set(fixes.map(stage => stage.role === 'frontend' ? '前端' : stage.role === 'backend' ? '后端' : ''))]
       .filter(Boolean);
@@ -878,8 +1056,8 @@ export function diagnoseWorkflowRun(run: WorkflowRun, options: { scenario?: Tria
       tone: 'warn',
       title: `第 ${review.round} 轮审测发现 ${blocking.length} 个待处理问题`,
       detail: `责任分布：${issueOwners(blocking)}。${sources.length ? `问题来源：${sources.join('、')}。` : ''}${
-        summaries.length ? `问题：${compactList(summaries, 3)}。` : ''}${
-        fixRoles.length ? `已派发 ${fixRoles.join('、')} 返工。` : '该轮未派发自动返工。'}`
+        fixRoles.length ? `已派发 ${fixRoles.join('、')} 返工。` : '该轮未派发自动返工。'}` +
+        ' 逐项问题、文件和建议已单独列在本轮审测问题单中。'
     });
   }
 
@@ -928,6 +1106,8 @@ export function diagnoseWorkflowRun(run: WorkflowRun, options: { scenario?: Tria
     retryCount: retryStages.length,
     manualRerunCount: manualStages.length,
     approvalSummary,
+    latestReview,
+    timing,
     outcome
   };
 }
@@ -951,9 +1131,19 @@ export function workflowRunAuditMarkdown(run: WorkflowRun, nowMs = Date.now()) {
   const actual = buildActualWorkflowPath(run);
   const checks = summarizeWorkflowChecks(run, nowMs);
   const approvals = summarizeWorkflowApprovals(run);
+  const timing = workflowRunTiming(run, nowMs);
   if (!actual.length && !checks.length && !approvals.total) return '';
   const sections = ['## 运行诊断'];
   sections.push('### 实际执行路径\n\n' + (actual.length ? actual.join(' → ') : '暂无阶段记录'));
+  if (timing.totalMs > 0) {
+    const slowest = timing.slowestStages[0];
+    sections.push('### 耗时拆解\n\n' +
+      `- 运行总耗时：${formatWorkflowDuration(timing.totalMs)}\n` +
+      `- 阶段覆盖：${formatWorkflowDuration(timing.coveredMs)}\n` +
+      `- 阶段外（含确认、合并与调度）：${formatWorkflowDuration(timing.unattributedMs)}\n` +
+      `- 轨迹累计：输入 ${formatWorkflowDuration(timing.traces.inputMs)}，模型 ${formatWorkflowDuration(timing.traces.modelMs)}，工具 ${formatWorkflowDuration(timing.traces.toolMs)}\n` +
+      (slowest ? `- 最慢阶段：${markdownCell(slowest.label)} · 第 ${slowest.round} 轮 · ${formatWorkflowDuration(slowest.durationMs)}` : ''));
+  }
   if (checks.length) {
     sections.push('### 专项审查汇总\n\n' +
       '| 专项 | 结果 | 执行次数 | 耗时 |\n' +

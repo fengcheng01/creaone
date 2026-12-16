@@ -13,6 +13,7 @@ import {
   workflowRuleVersionGroups,
   workflowRuleSignature,
   workflowRuleVersion,
+  workflowRunTiming,
   workflowRunAuditMarkdown
 } from "../../common/workflow-diagnosis.ts";
 import {
@@ -366,6 +367,8 @@ test("首次通过的实际路径与试运行一致，专项汇总包含次数�
   const audit = workflowRunAuditMarkdown(run, Date.parse("2026-12-15T10:02:00.000Z"));
   assert.match(audit, /## 运行诊断/u);
   assert.match(audit, /规划 → 人工确认 → 前端、后端实现/u);
+  assert.match(audit, /### 耗时拆解/u);
+  assert.match(audit, /轨迹累计：输入/u);
   assert.match(audit, /\| 文档检查 \| 通过 \| 1 \| 150 ms \|/u);
 });
 
@@ -474,10 +477,160 @@ test("专项阻塞触发返工后按前端假设对齐，解释来源、责任�
   assert.match(rework.detail, /责任分布：前端 1 项/u);
   assert.match(rework.detail, /问题来源：文档检查/u);
   assert.match(rework.detail, /已派发 前端 返工/u);
+  assert.doesNotMatch(rework.detail, /缺少示例/u);
+  assert.equal(diagnosis.latestReview?.round, 2);
+  assert.equal(diagnosis.latestReview?.passed, true);
   assert.equal(diagnosis.checks[0].executions, 2);
   assert.equal(diagnosis.checks[0].durationMs, 150);
   assert.deepEqual(diagnosis.checks[0].rounds, [1, 2]);
   assert.equal(diagnosis.checks[0].result, "passed");
+});
+
+test("最近一轮审测问题独立成结构化清单，历史问题说明保持简短", () => {
+  const graph = sampleGraph();
+  const makeStage = stageFactory();
+  const longProblem = "列表接口返回字段与页面约定不一致，导致筛选无法生效，并且分页总数使用了错误的缓存值";
+  const run = sampleRun(graph, {
+    status: "fixing",
+    loopTriggered: true,
+    stages: [
+      makeStage({
+        round: 1,
+        summary: "【综合审测 · 未通过】等待修复",
+        reviewPassed: false
+      })
+    ],
+    reviews: [{
+      round: 1,
+      passed: false,
+      summary: "需要修复后端接口",
+      issues: [
+        {
+          id: "backend/list",
+          severity: "major",
+          owner: "backend",
+          file: "src/runtime/server.ts",
+          summary: longProblem,
+          suggestion: "统一字段名并按筛选后的总数分页",
+          sourceTitle: "接口审查"
+        },
+        {
+          id: "frontend/loading",
+          severity: "minor",
+          owner: "frontend",
+          summary: "按钮加载态可以更明显"
+        }
+      ],
+      finishedAt: "2026-12-15T10:00:02.000Z"
+    }]
+  });
+
+  const diagnosis = diagnoseWorkflowRun(run);
+  assert.equal(diagnosis.latestReview?.issueSummary.actionable, 1);
+  assert.equal(diagnosis.latestReview?.issueSummary.minor, 1);
+  assert.equal(diagnosis.latestReview?.issues[0].file, "src/runtime/server.ts");
+  assert.equal(diagnosis.latestReview?.issues[0].suggestion, "统一字段名并按筛选后的总数分页");
+  const note = diagnosis.notes.find(item => item.title.includes("第 1 轮审测"));
+  assert.ok(note);
+  assert.match(note.detail, /后端 1 项/u);
+  assert.doesNotMatch(note.detail, new RegExp(longProblem, "u"));
+  assert.match(note.detail, /单独列在本轮审测问题单/u);
+});
+
+test("耗时拆解按墙钟合并并行阶段，并单列阶段外与轨迹累计", () => {
+  const graph = sampleGraph();
+  const run = sampleRun(graph, {
+    createdAt: "2026-12-15T10:00:00.000Z",
+    updatedAt: "2026-12-15T10:00:10.000Z",
+    stages: [
+      {
+        id: "frontend",
+        phase: "implementing",
+        role: "frontend",
+        round: 1,
+        harnessId: "creaone-native",
+        modelId: "primary",
+        status: "completed",
+        summary: "完成",
+        startedAt: "2026-12-15T10:00:00.000Z",
+        finishedAt: "2026-12-15T10:00:04.000Z",
+        traces: [
+          {
+            id: "frontend-model",
+            lane: "model",
+            title: "模型",
+            status: "ok",
+            startedAt: "2026-12-15T10:00:00.000Z",
+            finishedAt: "2026-12-15T10:00:01.000Z",
+            durationMs: 1000
+          }
+        ]
+      },
+      {
+        id: "backend",
+        phase: "implementing",
+        role: "backend",
+        round: 1,
+        harnessId: "creaone-native",
+        modelId: "primary",
+        status: "completed",
+        summary: "完成",
+        startedAt: "2026-12-15T10:00:01.000Z",
+        finishedAt: "2026-12-15T10:00:05.000Z",
+        traces: [
+          {
+            id: "backend-model",
+            lane: "model",
+            title: "模型",
+            status: "ok",
+            startedAt: "2026-12-15T10:00:01.000Z",
+            finishedAt: "2026-12-15T10:00:03.000Z",
+            durationMs: 2000
+          },
+          {
+            id: "backend-tool",
+            lane: "tool",
+            title: "run_shell",
+            status: "ok",
+            startedAt: "2026-12-15T10:00:03.000Z",
+            finishedAt: "2026-12-15T10:00:03.500Z",
+            durationMs: 500
+          }
+        ]
+      },
+      {
+        id: "review",
+        phase: "reviewing",
+        role: "reviewer",
+        round: 1,
+        harnessId: "creaone-native",
+        modelId: "primary",
+        status: "completed",
+        summary: "通过",
+        startedAt: "2026-12-15T10:00:06.000Z",
+        finishedAt: "2026-12-15T10:00:08.000Z",
+        traces: []
+      }
+    ]
+  });
+
+  const timing = workflowRunTiming(run, Date.parse("2026-12-15T10:00:20.000Z"));
+  assert.equal(timing.totalMs, 10_000);
+  assert.equal(timing.coveredMs, 7_000);
+  assert.equal(timing.unattributedMs, 3_000);
+  assert.equal(timing.cumulativeStageMs, 10_000);
+  assert.equal(timing.overlapMs, 3_000);
+  assert.equal(timing.phases.find(item => item.phase === "implementing")?.coveredMs, 5_000);
+  assert.equal(timing.phases.find(item => item.phase === "implementing")?.cumulativeMs, 8_000);
+  assert.equal(timing.phases.find(item => item.phase === "reviewing")?.coveredMs, 2_000);
+  assert.deepEqual(timing.traces, {
+    count: 3,
+    inputMs: 0,
+    modelMs: 3_000,
+    toolMs: 500,
+    cumulativeMs: 3_500
+  });
+  assert.equal(timing.slowestStages[0].durationMs, 4_000);
 });
 
 test("偏差解释区分基准未发生与实际新增，并统计自动重试和手动重跑", () => {

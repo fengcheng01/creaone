@@ -30,6 +30,13 @@ import {
   type WorkflowRunVisualProjection
 } from "../../utils/workflowGraph";
 import { RunDiagnosisPanel } from "./RunDiagnosisPanel";
+import { StageFailureEvidence } from "./StageFailureEvidence";
+import { WorkflowIssueList } from "./WorkflowIssueList";
+import {
+  parseWorkflowReviewOutput,
+  toWorkflowReviewIssueView,
+  type WorkflowReviewIssueView
+} from "../../../../common/workflow-review";
 
 interface NodeInspectorDrawerProps {
   routed: boolean;
@@ -63,10 +70,19 @@ interface NodeInspectorDrawerProps {
     override: { harnessId?: HarnessId; modelId?: string; reasoning?: ReasoningLevel }
   ) => void;
   retryingStage?: boolean;
+  /** 由画布横幅或诊断区发起的精确定位请求 */
+  viewRequest?: RuntimeDrawerRequest | null;
+  onInspectNodeOutput?: (nodeId?: string) => void;
   onClose?: () => void;
 }
 
-type RuntimeDrawerTab = "trace" | "output" | "diff" | "diagnosis";
+export type RuntimeDrawerTab = "trace" | "output" | "diff" | "diagnosis";
+
+export interface RuntimeDrawerRequest {
+  tab: RuntimeDrawerTab;
+  section?: "issues" | "failures";
+  seq: number;
+}
 
 /** 标注只用于展示、不改变执行的编辑项 */
 function ReadonlyNote({ children }: { children: React.ReactNode }) {
@@ -101,37 +117,6 @@ function formatTraceTime(iso?: string): string {
   });
 }
 
-interface ParsedReviewOutput {
-  passed?: boolean;
-  summary?: string;
-  issues?: Array<{ id?: string; severity?: string; owner?: string; file?: string; summary?: string; suggestion?: string }>;
-}
-
-/** 把阶段输出解析为「审测结论 JSON」（含 summary/issues），便于结构化展示；解析失败返回 null。 */
-function asReviewOutput(raw: string): ParsedReviewOutput | null {
-  const text = raw.trim();
-  if (!text) return null;
-  const fenced = /```(?:json)?\s*\n([\s\S]*?)```/iu.exec(text);
-  const candidates: string[] = [];
-  if (fenced?.[1]) candidates.push(fenced[1]);
-  candidates.push(text);
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start >= 0 && end > start) candidates.push(text.slice(start, end + 1));
-  for (const candidate of candidates) {
-    try {
-      const value = JSON.parse(candidate.trim()) as ParsedReviewOutput;
-      if (value && typeof value === "object" && typeof value.summary === "string" && Array.isArray(value.issues)) return value;
-    } catch { /* 继续尝试下一个候选片段 */ }
-  }
-  return null;
-}
-
-const severityLabel = (value?: string) =>
-  value === "blocker" ? "阻断" : value === "major" ? "严重" : value === "minor" ? "次要" : value || "问题";
-const ownerLabel = (value?: string) =>
-  value === "frontend" ? "前端" : value === "backend" ? "后端" : value === "contract" ? "契约" : value || "";
-
 export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   mode,
   routed,
@@ -159,16 +144,46 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   onRetryStage,
   onSaveNodeConfig,
   retryingStage = false,
+  viewRequest,
+  onInspectNodeOutput,
   onClose
 }) => {
   const [runtimeTab, setRuntimeTab] = useState<RuntimeDrawerTab>("trace");
   const [selectedTraceIdx, setSelectedTraceIdx] = useState(0);
   const [gateFeedback, setGateFeedback] = useState("");
+  const drawerBodyRef = useRef<HTMLDivElement | null>(null);
+  const selectRuntimeTab = (tab: RuntimeDrawerTab) => {
+    setRuntimeTab(tab);
+    requestAnimationFrame(() => drawerBodyRef.current?.scrollTo({ top: 0, behavior: "auto" }));
+  };
 
   /** 切换选中节点时重置展开的轨迹索引，防止越界 */
   useEffect(() => {
     setSelectedTraceIdx(0);
   }, [selected?.kind, selected?.id]);
+
+  useEffect(() => {
+    if (!viewRequest || mode !== "runtime") return;
+    setRuntimeTab(viewRequest.tab);
+    if (!viewRequest.section) return;
+    let innerFrame = 0;
+    const outerFrame = requestAnimationFrame(() => {
+      innerFrame = requestAnimationFrame(() => {
+        const section = drawerBodyRef.current?.querySelector<HTMLElement>(
+          `[data-runtime-section="${viewRequest.section}"]`
+        );
+        const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+        section?.scrollIntoView({
+          block: "start",
+          behavior: reduceMotion ? "auto" : "smooth"
+        });
+      });
+    });
+    return () => {
+      cancelAnimationFrame(outerFrame);
+      if (innerFrame) cancelAnimationFrame(innerFrame);
+    };
+  }, [mode, viewRequest]);
 
   useEffect(() => {
     if (!onClose) return;
@@ -370,7 +385,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             role="tab"
             aria-selected={runtimeTab === "trace"}
             className={`studio-drawer-tab ${runtimeTab === "trace" ? "active" : ""}`}
-            onClick={() => setRuntimeTab("trace")}
+            onClick={() => selectRuntimeTab("trace")}
             aria-label="三泳道轨迹"
             title="三泳道轨迹"
           >
@@ -381,7 +396,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             role="tab"
             aria-selected={runtimeTab === "output"}
             className={`studio-drawer-tab ${runtimeTab === "output" ? "active" : ""}`}
-            onClick={() => setRuntimeTab("output")}
+            onClick={() => selectRuntimeTab("output")}
             aria-label="实时输出"
             title="实时输出"
           >
@@ -392,7 +407,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             role="tab"
             aria-selected={runtimeTab === "diff"}
             className={`studio-drawer-tab ${runtimeTab === "diff" ? "active" : ""}`}
-            onClick={() => setRuntimeTab("diff")}
+            onClick={() => selectRuntimeTab("diff")}
             aria-label="变更与 Diff"
             title="变更与 Diff"
           >
@@ -403,7 +418,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             role="tab"
             aria-selected={runtimeTab === "diagnosis"}
             className={`studio-drawer-tab ${runtimeTab === "diagnosis" ? "active" : ""}`}
-            onClick={() => setRuntimeTab("diagnosis")}
+            onClick={() => selectRuntimeTab("diagnosis")}
             aria-label="运行路径对照"
             title="运行路径对照"
           >
@@ -421,12 +436,13 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
         </div>
       )}
 
-      <div className="studio-drawer-body">
+      <div className="studio-drawer-body" ref={drawerBodyRef}>
         {/* ===================== 运行态内容 ===================== */}
         {mode === "runtime" && runtimeTab === "diagnosis" && (
           activeRun
             ? <RunDiagnosisPanel run={activeRun} nowMs={nowTick} sessionRuns={sessionRuns} onSelectRun={onSelectRun}
-                onRecoverRun={onRecoverRun} recoveringRun={recoveringRun} />
+                onRecoverRun={onRecoverRun} recoveringRun={recoveringRun}
+                onInspectOutput={onInspectNodeOutput} />
             : <div className="diagnosis-empty">当前会话还没有可对照的运行记录。</div>
         )}
         {mode === "runtime" && runtimeTab !== "diagnosis" && runtimeNode && (
@@ -634,43 +650,67 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             {/* Tab 2: 实时输出 */}
             {runtimeTab === "output" && (() => {
               const raw = runtimeVisual?.output?.trim() || "";
-              const review = raw ? asReviewOutput(raw) : null;
-              const unresolvedCount = review?.issues?.filter((issue) => issue.severity !== "minor").length ?? 0;
+              const parsedReview = raw ? parseWorkflowReviewOutput(raw) : null;
+              const stageReview = runtimeVisual?.stage?.reviewResult;
+              const currentRoundReview = runtimeNode?.role === "reviewer" && runtimeVisual?.stage
+                ? [...(activeRun?.reviews ?? [])].reverse()
+                  .find(review => review.round === runtimeVisual.stage?.round)
+                : undefined;
+              const normalizeIssues = (
+                issues: ReadonlyArray<Parameters<typeof toWorkflowReviewIssueView>[0]>
+              ): WorkflowReviewIssueView[] => issues
+                .map(toWorkflowReviewIssueView)
+                .filter((issue): issue is WorkflowReviewIssueView => Boolean(issue));
+              const review = currentRoundReview && runtimeVisual?.stage?.status !== "running"
+                ? {
+                    passed: currentRoundReview.passed,
+                    summary: currentRoundReview.summary,
+                    issues: normalizeIssues(currentRoundReview.issues)
+                  }
+                : stageReview
+                  ? {
+                      passed: stageReview.passed,
+                      summary: stageReview.summary,
+                      issues: normalizeIssues(stageReview.issues)
+                    }
+                  : parsedReview;
+              const isReviewNode = runtimeNode?.role === "reviewer" || runtimeNode?.role === "custom";
+              const outputTitle = review
+                ? runtimeNode?.role === "custom"
+                  ? "专项审查问题单"
+                  : "本轮审测问题单"
+                : "节点输出";
               return (
                 <>
-                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", fontWeight: 600 }}>
-                    节点实时流式产物 / 结构化结论
+                  <div className="studio-output-heading">
+                    <strong>{outputTitle}</strong>
+                    <span>{isReviewNode ? "问题优先展示，原始审测 JSON 已折叠" : "失败工具和测试输出优先展示"}</span>
                   </div>
-                  {!raw ? (
-                    <div className="studio-code-box" style={{ maxHeight: "none" }}>
-                      该节点尚未产生运行输出（等待流水线流转至此阶段）。
+                  <StageFailureEvidence stage={runtimeVisual?.stage} traces={runtimeVisual?.traces ?? []} />
+                  {review && (
+                    <div data-runtime-section="issues">
+                      <WorkflowIssueList
+                        title={runtimeNode?.role === "custom" ? "专项问题明细" : "本轮审测问题明细"}
+                        passed={review.passed}
+                        summary={review.summary}
+                        issues={review.issues}
+                      />
                     </div>
-                  ) : review ? (
-                    <div className="studio-review-view">
-                      <div className="studio-review-head">
-                        <span className={`studio-review-verdict ${review.passed && unresolvedCount === 0 ? "pass" : "fail"}`}>
-                          {review.passed && unresolvedCount === 0 ? "✓ 审测通过" : "✕ 审测未通过"}
-                        </span>
-                        <span className="studio-review-count">
-                          {review.issues?.length ?? 0} 个问题{unresolvedCount ? `（其中 ${unresolvedCount} 个需处理）` : ""}
-                        </span>
-                      </div>
-                      {review.summary && <p className="studio-review-summary">{review.summary}</p>}
-                      {(review.issues ?? []).map((issue, idx) => (
-                        <div key={issue.id ?? idx} className={`studio-review-issue sev-${issue.severity ?? "minor"}`}>
-                          <div className="studio-review-issue-head">
-                            <span className={`studio-sev ${issue.severity ?? "minor"}`}>{severityLabel(issue.severity)}</span>
-                            {issue.owner && <span className="studio-owner">{ownerLabel(issue.owner)}</span>}
-                            {issue.file && <code className="studio-review-file" title={issue.file}>{issue.file}</code>}
-                          </div>
-                          {issue.summary && <div className="studio-review-issue-summary">{issue.summary}</div>}
-                          {issue.suggestion && <div className="studio-review-issue-sug">建议：{issue.suggestion}</div>}
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
+                  )}
+                  {!review && raw && (
                     <div className="studio-output-prose">
                       <MarkdownRenderer content={raw} />
+                    </div>
+                  )}
+                  {review && raw && (
+                    <details className="studio-raw-output">
+                      <summary>查看原始审测输出</summary>
+                      <pre>{raw}</pre>
+                    </details>
+                  )}
+                  {!review && !raw && (
+                    <div className="studio-code-box" style={{ maxHeight: "none" }}>
+                      该节点尚未产生运行输出（等待流水线流转至此阶段）。
                     </div>
                   )}
                 </>

@@ -41,9 +41,18 @@ import { canAllowSessionForApproval, resolveSessionGrantLabel } from "../../util
 import { GraphCanvas, type StudioSelection } from "./GraphCanvas";
 import { remainingRevisions, reviewChecks, withReviewChecks } from "../../../../common/workflow-routing";
 import { ExecutionRules } from "./ExecutionRules";
-import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
+import {
+  NodeInspectorDrawer,
+  type RuntimeDrawerRequest,
+  type RuntimeDrawerTab
+} from "./NodeInspectorDrawer";
 import { WorkflowRecoveryPanel } from "./WorkflowRecoveryPanel";
 import { workflowRunInterrupted } from "../../../../common/workflow-recovery";
+import {
+  summarizeWorkflowReviewIssues,
+  toWorkflowReviewIssueView,
+  type WorkflowReviewIssueView
+} from "../../../../common/workflow-review";
 
 /** 深拷贝编排图记录，确保草稿编辑不污染原始状态 */
 function cloneGraphRecord(graph: WorkflowGraphRecord): WorkflowGraphRecord {
@@ -133,6 +142,8 @@ export const OrchestratorStudio: React.FC = () => {
   );
   const [focusNodeSignal, setFocusNodeSignal] = useState<{ nodeId: string; seq: number } | null>(null);
   const focusSeqRef = useRef(0);
+  const [runtimeViewRequest, setRuntimeViewRequest] = useState<RuntimeDrawerRequest | null>(null);
+  const runtimeViewSeqRef = useRef(0);
   // 记录画布内部点击同步到 store 的节点 ID，避免内部选区变化反推画布平移居中
   const internalSelectedNodeIdRef = useRef<string | null>(null);
 
@@ -211,6 +222,18 @@ export const OrchestratorStudio: React.FC = () => {
     }
     return sessionWorkflows[0] ?? null;
   }, [selectedRunId, sessionWorkflows]);
+
+  const latestObservedReview = observedRun?.reviews.at(-1) ?? null;
+  const currentReviewIssues = useMemo<WorkflowReviewIssueView[]>(
+    () => (latestObservedReview?.issues ?? [])
+      .map(toWorkflowReviewIssueView)
+      .filter((issue): issue is WorkflowReviewIssueView => Boolean(issue)),
+    [latestObservedReview]
+  );
+  const currentIssueSummary = useMemo(
+    () => summarizeWorkflowReviewIssues(currentReviewIssues),
+    [currentReviewIssues]
+  );
 
   const [retryingStage, setRetryingStage] = useState(false);
   const [recoveringRun, setRecoveringRun] = useState(false);
@@ -323,6 +346,10 @@ export const OrchestratorStudio: React.FC = () => {
       }),
     [displayGraph, liveNowMs, observedRun, studioPendingApprovals]
   );
+  const observedReviewNodeId = displayGraph.nodes.find(node => node.role === "reviewer")?.id ?? "n-review";
+  const issueOwnerSummary = currentIssueSummary.owners
+    .map(owner => `${owner.label} ${owner.count}`)
+    .join(" · ");
 
   /** 封装选区变化：仅同步选中状态至 WorkbenchContext，不触发画布自动跳回聚焦 */
   const handleSelect = useCallback(
@@ -347,6 +374,19 @@ export const OrchestratorStudio: React.FC = () => {
       setFocusNodeSignal({ nodeId, seq: focusSeqRef.current });
     },
     [setStudioSelectedNodeId]
+  );
+
+  const openRuntimeView = useCallback(
+    (nodeId: string, tab: RuntimeDrawerTab = "output", section?: RuntimeDrawerRequest["section"]) => {
+      focusCanvasNode(nodeId);
+      runtimeViewSeqRef.current += 1;
+      setRuntimeViewRequest({
+        tab,
+        section,
+        seq: runtimeViewSeqRef.current
+      });
+    },
+    [focusCanvasNode]
   );
 
   /** 持久化保存当前草稿图至服务端 */
@@ -1145,14 +1185,19 @@ export const OrchestratorStudio: React.FC = () => {
                 </>
               ) : observedRun.loopTriggered || observedRun.status === "fixing" ? (
                 <>
-                  <span>
-                    <strong>🔁 失败回跳闭环：</strong>
-                    只读审测检出阻塞/严重问题，已触发朱红回跳弧线并派发定向返工修复中…
+                  <span className="studio-runtime-banner-copy">
+                    <strong>
+                      🔁 待修复 {currentIssueSummary.actionable || latestObservedReview?.issues.length || 0} 项
+                      {latestObservedReview ? ` · 第 ${latestObservedReview.round} 轮审测` : ""}
+                    </strong>
+                    {currentIssueSummary.total > 0
+                      ? `${issueOwnerSummary || "责任方待确认"} · 问题单已置顶，定向返工正在进行`
+                      : "只读审测触发回跳，正在派发定向返工修复"}
                   </span>
                   <button
                     type="button"
                     className="btn btn-subtle studio-btn-sm"
-                    onClick={() => focusCanvasNode("n-review")}
+                    onClick={() => openRuntimeView(observedReviewNodeId, "output", "issues")}
                   >
                     查看审测问题单
                   </button>
@@ -1438,6 +1483,10 @@ export const OrchestratorStudio: React.FC = () => {
           onDeleteEdge={handleDeleteEdge}
           onRetryStage={(role, override) => void handleRetryStage(role, override)}
           retryingStage={retryingStage}
+          viewRequest={runtimeViewRequest}
+          onInspectNodeOutput={(nodeId) =>
+            openRuntimeView(nodeId ?? observedReviewNodeId, "output", "issues")
+          }
           onClose={() => setInspectorOpen(false)}
         />
       </div>

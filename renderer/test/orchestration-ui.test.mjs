@@ -30,6 +30,8 @@ const rendererRoot = fileURLToPath(new URL("..", import.meta.url));
 const drawerSource = readFileSync(join(rendererRoot, "src/components/studio/NodeInspectorDrawer.tsx"), "utf8");
 const studioSource = readFileSync(join(rendererRoot, "src/components/studio/OrchestratorStudio.tsx"), "utf8");
 const runCardSource = readFileSync(join(rendererRoot, "src/components/WorkflowRunCard.tsx"), "utf8");
+const diagnosisSource = readFileSync(join(rendererRoot, "src/components/studio/RunDiagnosisPanel.tsx"), "utf8");
+const issueListSource = readFileSync(join(rendererRoot, "src/components/studio/WorkflowIssueList.tsx"), "utf8");
 
 function createWorkflowRun(overrides = {}) {
   return {
@@ -97,6 +99,19 @@ test("编排工作台右侧抽屉提供关闭按钮与 Escape，计划审批可�
   assert.match(studioSource, /validationActions: selectedValidationActions/u);
   assert.match(runCardSource, /workflow-approval-validation/u);
   assert.match(runCardSource, /\?\s*\{\s*validationActions\s*\}/u);
+});
+
+test("审测问题与测试失败从原始输出中独立展示，横幅可直接打开问题单", () => {
+  assert.match(studioSource, /openRuntimeView\(observedReviewNodeId, "output", "issues"\)/u);
+  assert.match(studioSource, /currentIssueSummary\.actionable/u);
+  assert.match(drawerSource, /<StageFailureEvidence/u);
+  assert.match(drawerSource, /<WorkflowIssueList/u);
+  assert.match(drawerSource, /data-runtime-section="issues"/u);
+  assert.match(drawerSource, /<details className="studio-raw-output">/u);
+  assert.match(diagnosisSource, /<TimingBreakdown timing=\{diagnosis\.timing\}/u);
+  assert.match(diagnosisSource, /最近一轮审测问题/u);
+  assert.match(issueListSource, /workflow-issue-panel/u);
+  assert.match(issueListSource, /修复建议/u);
 });
 
 test("编排配置规范化与参数边界校验（maxReviewRounds 1..5 与引擎非空）", () => {
