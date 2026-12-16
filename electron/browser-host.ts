@@ -288,6 +288,9 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
           const cached = entry.readSnapshot;
           const expired = cached && Date.now() - cached.createdAt > readSnapshotTtlMs;
           if (cached?.id === options.snapshotId && !expired) {
+            if ((options.includeValues === true) !== cached.value.includesValues) {
+              throw new ApiError(40001, '该快照的表单值采集范围不同，请从 offset 0 重新读取');
+            }
             return pageContentFromSnapshot(cached.value, options, cached.id);
           }
           if (cached?.id === options.snapshotId) clearReadSnapshot(entry);
@@ -302,7 +305,7 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
         if (entry.reason) throw new ApiError(40302, entry.reason);
         const snapshot = await collectPageSnapshot(send, {
           url, title: entry.window.webContents.getTitle().slice(0, 1024),
-        });
+        }, { includeValues: options?.includeValues === true });
         if (entry.revision !== revision) throw new ApiError(40901, '页面已变化，请从 offset 0 重新读取');
         const snapshotId = randomUUID();
         entry.readSnapshot = { id: snapshotId, createdAt: Date.now(), value: snapshot };

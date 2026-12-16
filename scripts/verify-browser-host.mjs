@@ -50,8 +50,8 @@ const server = createServer((req, res) => {
     return res.end('<title>Popup</title><button onclick="window.open(\'/next\', \'_blank\')">打开新窗口</button>');
   }
   if (req.url === '/list') {
-    const buttons = Array.from({ length: 160 }, (_, index) =>
-      `<button>${index === 159 ? '底部操作' : '列表按钮 ' + index}</button>`).join('');
+    const buttons = Array.from({ length: 2000 }, (_, index) =>
+      `<button>${index === 1999 ? '底部操作' : '列表按钮 ' + index}</button>`).join('');
     return res.end(`<title>Long List</title><style>button { display: block; width: 220px; height: 32px; }</style>
       ${buttons}<script>window.scrollTo(0, document.body.scrollHeight);</script>`);
   }
@@ -149,12 +149,18 @@ async function verifyBrowserHost() {
   assert.match(content.text, /^上方旧内容/u);
   assert.match(content.viewportText, /^## 当前问题/u);
   assert.match(content.text, /登录接口返回 500/u);
-  assert.match(content.text, /\[数字输入框\] 数量：7/u);
-  assert.match(content.text, /\[滑块\] 进度：42/u);
+  assert.match(content.text, /\[数字输入框\] 数量/u);
+  assert.doesNotMatch(content.text, /数量：7|进度：42/u);
+  assert.equal(content.includesValues, false);
+  assert.ok(!Number.isNaN(Date.parse(content.capturedAt)));
   assert.deepEqual(content.headings, [{ text: '当前问题', level: 2 }]);
   assert.ok(content.links.some(link => link.text === '查看详情' && link.url === base + '/issues/42'));
   assert.ok(!content.links.some(link => link.text === '危险链接'));
   assert.ok(content.totalChars > 0 && content.nextOffset === null);
+  const withValues = await host.read('one', 'work', { maxChars: 500, includeValues: true });
+  assert.match(withValues.text, /\[数字输入框\] 数量：7/u);
+  assert.match(withValues.text, /\[滑块\] 进度：42/u);
+  assert.equal(withValues.includesValues, true);
   const located = await host.read('one', 'work', { maxChars: 500, query: '登录接口' });
   assert.equal(located.matchCount, 1);
   assert.match(located.matches[0].snippet, /登录接口返回 500/u);
@@ -168,13 +174,21 @@ async function verifyBrowserHost() {
   const firstRead = await host.read('one', 'work', { maxChars: 500 });
   assert.ok(firstRead.snapshotId);
   assert.equal(firstRead.nextOffset, 500);
+  assert.ok(!Number.isNaN(Date.parse(firstRead.capturedAt)));
   await new Promise(resolve => setTimeout(resolve, 500));
+  await assert.rejects(host.read('one', 'work', {
+    snapshotId: firstRead.snapshotId, offset: firstRead.nextOffset, includeValues: true,
+  }), error => error.code === 40001 && /采集范围不同/u.test(error.message));
   const secondRead = await host.read('one', 'work', {
     snapshotId: firstRead.snapshotId, offset: firstRead.nextOffset, maxChars: 500,
   });
   assert.equal(secondRead.snapshotId, firstRead.snapshotId);
+  assert.equal(secondRead.capturedAt, firstRead.capturedAt);
   assert.equal(secondRead.viewportText, '');
   assert.equal(firstRead.text + secondRead.text, dynamicPageText);
+  const refreshed = await host.read('one', 'work', { maxChars: 500 });
+  assert.match(refreshed.text, /页面内容已动态改写/u);
+  assert.notEqual(refreshed.capturedAt, firstRead.capturedAt);
   await host.open('one', 'work', base + '/article');
   await assert.rejects(host.read('one', 'work', {
     snapshotId: firstRead.snapshotId, offset: firstRead.nextOffset,

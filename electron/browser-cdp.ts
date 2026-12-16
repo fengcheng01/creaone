@@ -20,7 +20,7 @@ type DomNode = { localName: string; attributes?: string[] };
 export type BrowserTarget = { nodeId: number; element: BrowserElementInfo };
 export type SendCommand = <T>(method: string, params?: object) => Promise<T>;
 type Box = NonNullable<BrowserElementInfo['box']>;
-type Viewport = { clientWidth: number; clientHeight: number };
+type Viewport = { clientWidth: number; clientHeight: number; pageX?: number; pageY?: number };
 
 const interactive = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'listbox', 'option', 'checkbox',
   'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'slider', 'spinbutton', 'treeitem']);
@@ -84,17 +84,55 @@ function inViewport(box: Box | undefined, viewport: Viewport) {
     box.y < viewport.clientHeight && box.y + box.height > 0);
 }
 
+async function snapshotLayoutBoxes(send: SendCommand) {
+  try {
+    const { documents = [] } = await send<{
+      documents?: {
+        nodes?: { backendNodeId?: number[] };
+        layout?: { nodeIndex?: number[]; bounds?: number[][] };
+      }[];
+    }>('DOMSnapshot.captureSnapshot', { computedStyles: [] });
+    const boxes = new Map<number, Box>();
+    for (const document of documents) {
+      const backendNodeIds = document.nodes?.backendNodeId ?? [];
+      const nodeIndexes = document.layout?.nodeIndex ?? [];
+      const boundsList = document.layout?.bounds ?? [];
+      for (let index = 0; index < nodeIndexes.length; index++) {
+        const backendNodeId = backendNodeIds[nodeIndexes[index]];
+        const [x, y, width, height] = boundsList[index] ?? [];
+        if (!backendNodeId || ![x, y, width, height].every(Number.isFinite)) continue;
+        boxes.set(backendNodeId, { x, y, width, height });
+      }
+    }
+    return boxes;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function collectTargets(send: SendCommand, observationId: string) {
   const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
   const candidates = nodes.filter(node => !node.ignored && node.backendDOMNodeId && interactive.has(node.role?.value ?? ''));
-  const metrics = await send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics').catch(() => undefined);
-  const measured = metrics
-    ? await mapInBatches(candidates, 24, async ax => {
+  const [metrics, layoutBoxes] = await Promise.all([
+    send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics').catch(() => undefined),
+    snapshotLayoutBoxes(send),
+  ]);
+  const measured = metrics && layoutBoxes
+    ? candidates.map(ax => {
+      const backendNodeId = ax.backendDOMNodeId!;
+      const absolute = layoutBoxes.get(backendNodeId);
+      const box = absolute ? {
+        ...absolute, x: absolute.x - (metrics.cssVisualViewport.pageX ?? 0), y: absolute.y - (metrics.cssVisualViewport.pageY ?? 0),
+      } : undefined;
+      return { ax, backendNodeId, box, visible: inViewport(box, metrics.cssVisualViewport) };
+    })
+    : metrics
+      ? await mapInBatches(candidates, 24, async ax => {
       const backendNodeId = ax.backendDOMNodeId!;
       const box = await bounds(send, backendNodeId).catch(() => undefined);
       return { ax, backendNodeId, box, visible: inViewport(box, metrics.cssVisualViewport) };
     })
-    : candidates.map(ax => ({ ax, backendNodeId: ax.backendDOMNodeId!, box: undefined, visible: false }));
+      : candidates.map(ax => ({ ax, backendNodeId: ax.backendDOMNodeId!, box: undefined, visible: false }));
   const ordered = [...measured.filter(item => item.visible), ...measured.filter(item => !item.visible)].slice(0, 150);
   const items = await mapInBatches(ordered, 24, async ({ ax, backendNodeId, box }, index) => {
     try {
@@ -175,17 +213,40 @@ export type CollectedPageSnapshot = {
   title: string;
   text: string;
   viewportText: string;
+  capturedAt: string;
+  includesValues: boolean;
   totalChars: number;
   sourceTruncated: boolean;
   headings: BrowserPageHeading[];
   links: BrowserPageLink[];
 };
 
-function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>): ContentBlock | undefined {
+function controlStates(node: AxNode) {
+  const property = (name: string) => node.properties?.find(item => item.name === name)?.value.value;
+  const states: string[] = [];
+  if (property('disabled') === true) states.push('禁用');
+  if (property('required') === true) states.push('必填');
+  if (property('readonly') === true || property('readOnly') === true) states.push('只读');
+  if (property('selected') === true) states.push('已选中');
+  for (const [name, labels] of [
+    ['checked', ['已勾选', '未勾选', '部分勾选']],
+    ['pressed', ['已按下', '未按下', '部分按下']],
+    ['expanded', ['已展开', '已折叠', '']],
+  ] as const) {
+    const state = property(name);
+    const label = state === true || state === 'true' ? labels[0]
+      : state === false || state === 'false' ? labels[1]
+        : state === 'mixed' ? labels[2] : undefined;
+    if (label) states.push(label);
+  }
+  return states;
+}
+
+function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>, includeValues: boolean): ContentBlock | undefined {
   if (node.ignored) return undefined;
   const role = node.role?.value ?? '';
   const name = normalizePageText(node.name?.value);
-  const value = normalizePageText(node.value?.value);
+  const value = includeValues ? normalizePageText(node.value?.value) : '';
   if (role === 'StaticText') {
     if (!name) return undefined;
     let parentId = node.parentId;
@@ -207,12 +268,16 @@ function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>)
     return { kind: 'heading', text: name, role, backendNodeId: node.backendDOMNodeId, order, level };
   }
   if (!semanticContentRoles.has(role)) return undefined;
-  const detail = role === 'link' ? name : name && value && value !== name ? `${name}：${value}` : name || value;
-  if (!detail) return undefined;
+  if (role === 'link' && !name) return undefined;
   const label = controlLabels[role];
+  const states = role === 'link' ? [] : controlStates(node);
+  const stateText = states.length ? `（${states.join('，')}）` : '';
+  const detail = role === 'link'
+    ? `[链接] ${name}`
+    : `[${label ?? role}]${name ? ' ' + name : ''}${stateText}${value && value !== name ? '：' + value : ''}`;
   return {
     kind: role === 'link' ? 'link' : 'control',
-    text: role === 'link' ? `[链接] ${detail}` : `[${label ?? role}] ${detail}`,
+    text: detail,
     role, backendNodeId: node.backendDOMNodeId, order, level: null,
   };
 }
@@ -263,11 +328,13 @@ async function resolvedHref(send: SendCommand, backendNodeId: number) {
 export async function collectPageSnapshot(
   send: SendCommand,
   page: { url: string; title: string },
+  options: { includeValues?: boolean } = {},
 ): Promise<CollectedPageSnapshot> {
   const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
   const parents = new Map(nodes.flatMap(node => node.nodeId ? [[node.nodeId, node] as const] : []));
+  const includeValues = options.includeValues === true;
   const blocks = documentOrderedNodes(nodes)
-    .map((node, order) => contentBlock(node, order, parents))
+    .map((node, order) => contentBlock(node, order, parents, includeValues))
     .filter((block): block is ContentBlock => Boolean(block));
   const backendIds = [...new Set(blocks.flatMap(block => block.backendNodeId === undefined ? [] : [block.backendNodeId]))];
   const metrics = await send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics').catch(() => undefined);
@@ -322,6 +389,8 @@ export async function collectPageSnapshot(
     title: page.title,
     text: captured,
     viewportText: joinLimitedLines(viewportLines, viewportCaptureChars),
+    capturedAt: new Date().toISOString(),
+    includesValues: includeValues,
     totalChars,
     sourceTruncated: totalChars > capturedChars,
     headings,
@@ -331,7 +400,7 @@ export async function collectPageSnapshot(
 
 export function pageContentFromSnapshot(
   snapshot: CollectedPageSnapshot,
-  options: { offset?: number; maxChars?: number; query?: string } = {},
+  options: { offset?: number; maxChars?: number; query?: string; includeValues?: boolean } = {},
   snapshotId?: string,
 ): BrowserPageContent {
   const offset = Math.max(0, Math.trunc(options.offset ?? 0));
@@ -363,6 +432,8 @@ export function pageContentFromSnapshot(
     text: codePoints.slice(start, end).join(''),
     viewportText: firstPage ? snapshot.viewportText : '',
     ...(snapshotId ? { snapshotId } : {}),
+    capturedAt: snapshot.capturedAt,
+    includesValues: snapshot.includesValues,
     offset: start,
     totalChars: snapshot.totalChars,
     nextOffset: end < codePoints.length ? end : null,
@@ -376,9 +447,9 @@ export function pageContentFromSnapshot(
 export async function collectPageContent(
   send: SendCommand,
   page: { url: string; title: string },
-  options: { offset?: number; maxChars?: number; query?: string } = {},
+  options: { offset?: number; maxChars?: number; query?: string; includeValues?: boolean } = {},
 ): Promise<BrowserPageContent> {
-  return pageContentFromSnapshot(await collectPageSnapshot(send, page), options);
+  return pageContentFromSnapshot(await collectPageSnapshot(send, page, options), options);
 }
 
 async function press(send: SendCommand, key: string) {

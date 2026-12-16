@@ -44,6 +44,61 @@ test('观察结果达到 150 项上限时优先保留当前视口内的控件', 
     ['observation:1', 'observation:2', 'observation:3', 'observation:4', 'observation:5']);
 });
 
+test('八千个控件按批量布局快照筛选视口，不逐项测量整页', async () => {
+  const count = 8_000;
+  const pageY = 100_000;
+  const nodes = Array.from({ length: count }, (_, index) => ({
+    backendDOMNodeId: index + 1,
+    ignored: false,
+    role: { value: 'button' },
+    name: { value: index >= count - 150 ? `底部操作 ${index - (count - 150)}` : `长列表 ${index}` },
+  }));
+  let snapshotCalls = 0;
+  let boxCalls = 0;
+  let describeCalls = 0;
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') {
+      return { cssVisualViewport: { clientWidth: 800, clientHeight: 600, pageX: 0, pageY } };
+    }
+    if (method === 'DOMSnapshot.captureSnapshot') {
+      snapshotCalls++;
+      return {
+        documents: [{
+          nodes: { backendNodeId: nodes.map(node => node.backendDOMNodeId) },
+          layout: {
+            nodeIndex: nodes.map((_, index) => index),
+            bounds: nodes.map((_, index) => {
+              const visibleIndex = index - (count - 150);
+              return index >= count - 150
+                ? [20, pageY + 40 + visibleIndex * 32, 180, 28]
+                : [20, pageY + 1000 + index * 32, 180, 28];
+            }),
+          },
+        }],
+      };
+    }
+    if (method === 'DOM.describeNode') {
+      describeCalls++;
+      return { node: { localName: 'button' } };
+    }
+    if (method === 'DOM.getBoxModel') {
+      boxCalls++;
+      throw new Error('不应逐项测量布局');
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+
+  const targets = await collectTargets(send, 'large-observation');
+  const elements = [...targets.values()].map(target => target.element);
+  assert.equal(elements.length, 150);
+  assert.deepEqual(elements.slice(0, 5).map(element => element.name),
+    ['底部操作 0', '底部操作 1', '底部操作 2', '底部操作 3', '底部操作 4']);
+  assert.equal(snapshotCalls, 1);
+  assert.equal(describeCalls, 150);
+  assert.equal(boxCalls, 0);
+});
+
 async function clickTarget(hitAt) {
   const events = [];
   const send = async (method, params) => {
@@ -172,7 +227,7 @@ test('页面读取使用浏览器解析后的链接并单独返回当前视口�
     '这里描述当前问题。',
     '[链接] 打开详情',
     '[链接] 危险链接',
-    '[输入框] 状态：处理中',
+    '[输入框] 状态',
     '底部内容',
   ].join('\n'));
   assert.equal(page.viewportText, [
@@ -180,7 +235,7 @@ test('页面读取使用浏览器解析后的链接并单独返回当前视口�
     '这里描述当前问题。',
     '[链接] 打开详情',
     '[链接] 危险链接',
-    '[输入框] 状态：处理中',
+    '[输入框] 状态',
   ].join('\n'));
   assert.deepEqual(page.headings, [{ text: '当前问题', level: 2 }]);
   assert.deepEqual(page.links, [{ text: '打开详情', url: 'https://example.test/base/issues/42' }]);
@@ -200,7 +255,9 @@ test('页面读取兼容数字输入框和滑块的数值类型', async () => {
     if (method === 'DOM.getBoxModel') return { model: { border: border(20, 40 + params.backendNodeId * 40, 200, 28) } };
     throw new Error('Unexpected CDP command ' + method);
   };
-  const page = await collectPageContent(send, { url: 'https://example.test/form', title: '表单' });
+  const page = await collectPageContent(send, {
+    url: 'https://example.test/form', title: '表单',
+  }, { includeValues: true });
   assert.equal(page.text, [
     '普通正文',
     '[数字输入框] 数量：7',
@@ -208,6 +265,37 @@ test('页面读取兼容数字输入框和滑块的数值类型', async () => {
     '后续正文',
   ].join('\n'));
   assert.equal(page.viewportText, page.text);
+});
+
+test('表单默认只返回标签与状态，显式开启后才包含未提交的值', async () => {
+  const nodes = [
+    { backendDOMNodeId: 1, ignored: false, role: { value: 'StaticText' }, name: { value: '普通正文' } },
+    { backendDOMNodeId: 2, ignored: false, role: { value: 'textbox' }, name: { value: '备注' },
+      value: { value: '未提交的测试草稿' }, properties: [{ name: 'disabled', value: { value: true } }] },
+    { backendDOMNodeId: 3, ignored: false, role: { value: 'checkbox' }, name: { value: '同意条款' },
+      properties: [{ name: 'checked', value: { value: true } }] },
+    { backendDOMNodeId: 4, ignored: false, role: { value: 'slider' }, name: { value: '强度' },
+      value: { value: 80 } },
+  ];
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 40, 200, 28) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const page = { url: 'https://example.test/form', title: '表单' };
+  const redacted = await collectPageContent(send, page);
+  assert.equal(redacted.text, [
+    '普通正文', '[输入框] 备注（禁用）', '[复选框] 同意条款（已勾选）', '[滑块] 强度',
+  ].join('\n'));
+  assert.equal(redacted.includesValues, false);
+  assert.doesNotMatch(redacted.text, /未提交的测试草稿|80/u);
+  assert.ok(!Number.isNaN(Date.parse(redacted.capturedAt)));
+
+  const included = await collectPageContent(send, page, { includeValues: true });
+  assert.equal(included.includesValues, true);
+  assert.match(included.text, /\[输入框\] 备注（禁用）：未提交的测试草稿/u);
+  assert.match(included.text, /\[滑块\] 强度：80/u);
 });
 
 test('页面读取按 Unicode 字符分页，不拆开代理对', async () => {
@@ -281,6 +369,7 @@ test('页面读取可在同一快照中定位关键词并按匹配偏移续读',
   const text = '开头🙂 关键内容 alpha\n第二段关键内容 beta\n第三段关键内容 gamma\n第四段关键内容 delta';
   const snapshot = {
     url: 'https://example.test/search', title: '搜索', text, viewportText: '',
+    capturedAt: '2026-12-16T00:00:00.000Z', includesValues: false,
     totalChars: Array.from(text).length, sourceTruncated: false, headings: [], links: [],
   };
   const first = pageContentFromSnapshot(snapshot, { maxChars: 500, query: '关键内容' }, 'snapshot-1');
@@ -302,4 +391,6 @@ test('继续读取正文的接口参数必须携带 snapshotId', () => {
   assert.equal(browserReadSchema.safeParse({ snapshotId: 'snapshot-1', offset: 500 }).success, true);
   assert.equal(browserReadSchema.safeParse({ query: '   ' }).success, false);
   assert.equal(browserReadSchema.safeParse({ query: '登录问题' }).success, true);
+  assert.equal(browserReadSchema.safeParse({ includeValues: true }).success, true);
+  assert.equal(browserReadSchema.safeParse({ includeValues: 'yes' }).success, false);
 });

@@ -124,7 +124,7 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
       switch (toolCount) {
         case 0: writeToolCalls(write, ['browser_open', { url: 'https://example.test/login' }]); break;
         case 1: writeToolCalls(write, ['browser_observe', {}]); break;
-        case 2: writeToolCalls(write, ['browser_read', { maxChars: 2000, query: '登录' }]); break;
+        case 2: writeToolCalls(write, ['browser_read', { maxChars: 2000, query: '登录', includeValues: true }]); break;
         case 3:
         case 4: {
           const observation = body.messages.filter(message => message.role === 'tool')[1];
@@ -159,6 +159,7 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
   const read = results.find(event => event.toolName === 'browser_read');
   assert.equal(read?.ok, true);
   assert.equal(read.output.snapshotId, 'read-snapshot');
+  assert.equal(read.output.includesValues, true);
   assert.match(read.output.text, /项目详情/u);
   assert.equal(read.output.matchCount, 1);
   assert.equal(read.output.matches[0].snippet, '# 项目详情\n修复登录问题');
