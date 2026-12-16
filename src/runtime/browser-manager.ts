@@ -146,8 +146,10 @@ export class BrowserManager {
   }
 
   closePage(id: string) {
-    return this.run(id, async context =>
-      this.update(context, await this.host().closePage(id, context.state.mode)));
+    return this.run(id, async context => {
+      if (context.pending) throw new ApiError(40301, '请先取消或完成工作浏览器人工接管，再关闭网页');
+      return this.update(context, await this.host().closePage(id, context.state.mode));
+    });
   }
 
   async handoff({ sessionId, turnId, signal }: BrowserToolScope, reason: string) {

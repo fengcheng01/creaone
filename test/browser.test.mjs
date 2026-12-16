@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
+import { BrowserManager } from '../src/runtime/browser-manager.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { memoryBrowser, screenshot } from './fixtures/browser-bridge.mjs';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
@@ -116,6 +117,29 @@ test('浏览器 REST 隔离两个会话并拒绝过期观察及危险协议', as
   assert.equal(browser.temporary.has(sessionId), false);
   assert.ok(browser.closed.includes(sessionId));
   assert.equal((await raw(path)).status, 404);
+});
+
+test('人工接管开始后拒绝关闭网页并保留接管状态', async () => {
+  const browser = memoryBrowser();
+  const manager = new BrowserManager({
+    session: id => ({ id }),
+    append() {},
+  }, () => {}, browser);
+  await manager.open('handoff-close', 'https://example.test/login', 'work');
+  const pending = manager.handoff({
+    sessionId: 'handoff-close', turnId: 'turn-1', signal: new AbortController().signal,
+  }, '人工确认');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(manager.get('handoff-close').handoffRequired, true);
+  assert.equal(manager.get('handoff-close').isOpen, true);
+  await assert.rejects(manager.closePage('handoff-close'),
+    error => error.code === 40301 && /取消或完成.*人工接管.*关闭网页/u.test(error.message));
+  assert.equal(manager.get('handoff-close').handoffRequired, true);
+  assert.equal(manager.get('handoff-close').isOpen, true);
+  await manager.resolve('handoff-close', 'cancel');
+  await assert.rejects(pending, error => error.code === 40301);
+  assert.equal((await manager.closePage('handoff-close')).isOpen, false);
+  await manager.close();
 });
 
 test('浏览器工具按插件装配，经过审批、人工接管和中止，子代理工具保持只读', { timeout: 15_000 }, async t => {
