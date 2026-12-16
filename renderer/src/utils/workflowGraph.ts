@@ -872,6 +872,7 @@ export function projectWorkflowRunVisuals(
     run.stages.some((s) => s.phase === "reviewing");
 
   // 预先收集当前运行中的角色节点用于精准绑定会话挂起审批
+  const runTerminal = run.status === "completed" || run.status === "halted" || run.status === "failed" || run.status === "cancelled";
   const runningCandidates: Array<{
     node: WorkflowGraphNode;
     traces: readonly WorkflowTraceEntry[];
@@ -882,18 +883,19 @@ export function projectWorkflowRunVisuals(
       continue;
     }
     const nodeStages = stagesByNode.get(node.id) ?? [];
-    const activeStage = [...nodeStages].reverse().find((s) => s.status === "running") ?? null;
-    const latestStage = activeStage ?? (nodeStages.length > 0 ? nodeStages[nodeStages.length - 1] : null);
+    const latestStage = nodeStages.length > 0 ? nodeStages[nodeStages.length - 1] : null;
+    const activeStage = !runTerminal && latestStage?.status === "running" && latestStage.phase === run.status
+      ? latestStage : null;
     let isNodeRunning = false;
     if (node.role === "reviewer") {
-      isNodeRunning = latestStage?.status === "running" || reviewing;
+      isNodeRunning = Boolean(activeStage) || (!latestStage && reviewing);
     } else if (node.role === "planner") {
       isNodeRunning =
         run.mode !== "review_only" &&
-        (latestStage?.status === "running" || run.status === "planning");
+        (Boolean(activeStage) || (!latestStage && run.status === "planning"));
     } else if (isRoleIncludedInMode(run.mode, node.role)) {
       isNodeRunning =
-        latestStage?.status === "running" ||
+        Boolean(activeStage) ||
         (!latestStage &&
           !graph.execution && run.status === "implementing" &&
           (node.role === "frontend" || node.role === "backend"));
@@ -910,8 +912,9 @@ export function projectWorkflowRunVisuals(
 
   for (const node of graph.nodes) {
     const nodeStages = stagesByNode.get(node.id) ?? [];
-    const activeStage = [...nodeStages].reverse().find((s) => s.status === "running") ?? null;
-    const latestStage = activeStage ?? (nodeStages.length > 0 ? nodeStages[nodeStages.length - 1] : null);
+    const latestStage = nodeStages.length > 0 ? nodeStages[nodeStages.length - 1] : null;
+    const activeStage = !runTerminal && latestStage?.status === "running" && latestStage.phase === run.status
+      ? latestStage : null;
     const traces = nodeStages.flatMap((s) => s.traces ?? []);
     const files = mergeStageFiles(nodeStages);
 
@@ -992,7 +995,7 @@ export function projectWorkflowRunVisuals(
       }
     } else if (node.role === "reviewer") {
       // 只读审测节点
-      if (latestStage?.status === "running" || reviewing) {
+      if (activeStage || (!latestStage && reviewing)) {
         status = "running";
         const activity = extractLiveNodeActivity({
           traces: activeStage?.traces ?? [],
@@ -1048,7 +1051,7 @@ export function projectWorkflowRunVisuals(
       if (run.mode === "review_only") {
         status = "idle";
         subtitle = "仅审测模式跳过";
-      } else if (latestStage?.status === "running" || run.status === "planning") {
+      } else if (activeStage || (!latestStage && run.status === "planning")) {
         status = "running";
         const activity = extractLiveNodeActivity({
           traces: activeStage?.traces ?? [],
@@ -1078,7 +1081,7 @@ export function projectWorkflowRunVisuals(
       if (!roleIncluded) {
         status = "idle";
         subtitle = "当前模式跳过";
-      } else if (latestStage?.status === "running") {
+      } else if (activeStage) {
         status = "running";
         const activity = extractLiveNodeActivity({
           traces: activeStage?.traces ?? [],

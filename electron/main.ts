@@ -55,6 +55,7 @@ let pendingApprovalSessions = new Map<string, string>();
 let workbenchLoaded = false;
 const taskNavigation = new TaskNavigationState();
 let activityChangeTimer: NodeJS.Timeout | undefined;
+let activityApprovalsChanged = false;
 let metricsTraceTimer: NodeJS.Timeout | undefined;
 let unsubscribeRuntimeActivity: (() => void) | undefined;
 let traySleepRequestId = 0;
@@ -374,11 +375,14 @@ function suspendWorkbenchForTray() {
   target.destroy();
 }
 
-function scheduleActivityChanged() {
+function scheduleActivityChanged(approvalsChanged = false) {
+  activityApprovalsChanged ||= approvalsChanged;
   if (!window || window.isDestroyed() || activityChangeTimer) return;
   activityChangeTimer = setTimeout(() => {
     activityChangeTimer = undefined;
-    if (window && !window.isDestroyed()) window.webContents.send('creaone:activity-changed');
+    const signal = { approvalsChanged: activityApprovalsChanged };
+    activityApprovalsChanged = false;
+    if (window && !window.isDestroyed()) window.webContents.send('creaone:activity-changed', signal);
   }, 80);
   activityChangeTimer.unref();
 }
@@ -747,7 +751,7 @@ async function bootstrap() {
   unsubscribeRuntimeActivity = runtime.subscribeActivity(change => {
     if (change.approvalsChanged) syncApprovalReminders();
     if (change.taskResult) syncTaskReminders(change.taskResult);
-    if (window && !window.isDestroyed()) scheduleActivityChanged();
+    if (window && !window.isDestroyed()) scheduleActivityChanged(change.approvalsChanged);
   });
 
   tray = new Tray(trayIcon());

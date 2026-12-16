@@ -633,6 +633,57 @@ test("耗时拆解按墙钟合并并行阶段，并单列阶段外与轨迹累�
   assert.equal(timing.slowestStages[0].durationMs, 4_000);
 });
 
+test("重叠的模型与工具轨迹不抬高运行总耗时或阶段外耗时", () => {
+  const graph = sampleGraph();
+  const run = sampleRun(graph, {
+    createdAt: "2026-12-15T10:00:00.000Z",
+    updatedAt: "2026-12-15T10:05:00.000Z",
+    stages: [
+      {
+        id: "worker",
+        phase: "implementing",
+        role: "frontend",
+        round: 1,
+        harnessId: "codex",
+        modelId: "gpt-test",
+        status: "completed",
+        summary: "完成",
+        startedAt: "2026-12-15T10:00:00.000Z",
+        finishedAt: "2026-12-15T10:05:00.000Z",
+        traces: [
+          {
+            id: "model-overlap",
+            lane: "model",
+            title: "模型流式输出",
+            status: "ok",
+            startedAt: "2026-12-15T10:00:00.000Z",
+            finishedAt: "2026-12-15T10:04:00.000Z",
+            durationMs: 240_000
+          },
+          {
+            id: "tool-overlap",
+            lane: "tool",
+            title: "run_shell",
+            status: "ok",
+            startedAt: "2026-12-15T10:00:00.000Z",
+            finishedAt: "2026-12-15T10:04:00.000Z",
+            durationMs: 240_000
+          }
+        ]
+      }
+    ]
+  });
+
+  const timing = workflowRunTiming(run);
+  assert.equal(timing.totalMs, 300_000);
+  assert.equal(timing.coveredMs, 300_000);
+  assert.equal(timing.unattributedMs, 0);
+  assert.equal(timing.overlapMs, 0);
+  assert.equal(timing.traces.modelMs, 240_000);
+  assert.equal(timing.traces.toolMs, 240_000);
+  assert.equal(timing.traces.cumulativeMs, 480_000);
+});
+
 test("偏差解释区分基准未发生与实际新增，并统计自动重试和手动重跑", () => {
   const graph = sampleGraph();
   const makeStage = stageFactory();

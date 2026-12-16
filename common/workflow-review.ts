@@ -1,4 +1,4 @@
-import type { WorkflowReviewIssue, WorkflowTraceEntry } from '../src/shared/contract.ts';
+import type { WorkflowOperationKind, WorkflowReviewIssue, WorkflowTraceEntry } from '../src/shared/contract.ts';
 
 export type WorkflowReviewSeverity = WorkflowReviewIssue['severity'] | 'unknown';
 export type WorkflowReviewOwner = WorkflowReviewIssue['owner'] | 'unknown';
@@ -139,9 +139,335 @@ export function summarizeWorkflowReviewIssues(
   };
 }
 
-/** 只用于界面分组提示测试相关失败记录，不据此改变任务状态或交付结论。 */
-export function isWorkflowTestTrace(trace: Pick<WorkflowTraceEntry, 'title' | 'payload'>) {
-  const text = `${trace.title}\n${trace.payload ?? ''}`;
-  return /(?:^|[\s/\\])(?:npm|pnpm|yarn|bun|mvn|mvnw|gradle|gradlew|vitest|jest|pytest|playwright|cargo|dotnet|go)(?:[\s/\\]|$)/iu.test(text)
-    || /surefire|junit|测试|test(?:s|ing)?\b/iu.test(text);
+const operationKindSet = new Set<WorkflowOperationKind>(['install', 'build', 'test', 'other', 'unknown']);
+
+export const workflowOperationGroups: ReadonlyArray<{
+  kind: WorkflowOperationKind;
+  label: string;
+}> = [
+  { kind: 'install', label: '安装相关失败' },
+  { kind: 'build', label: '构建相关失败' },
+  { kind: 'test', label: '测试相关失败' },
+  { kind: 'other', label: '其他工具失败' },
+  { kind: 'unknown', label: '操作类型未知' },
+];
+
+export function workflowOperationLabel(kind: WorkflowOperationKind) {
+  if (kind === 'install') return '安装';
+  if (kind === 'build') return '构建';
+  if (kind === 'test') return '测试';
+  if (kind === 'other') return '其他';
+  return '未知';
+}
+
+/** 读取 Worker 保存的结构化操作类型；旧记录不做文本猜测，统一视为未知。 */
+export function workflowTraceOperationKind(
+  trace: Pick<WorkflowTraceEntry, 'operationKind'>
+): WorkflowOperationKind {
+  return trace.operationKind && operationKindSet.has(trace.operationKind) ? trace.operationKind : 'unknown';
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function nestedArguments(value: unknown): unknown[] {
+  const item = record(value);
+  if (!item) return [value];
+  return [
+    value,
+    item.rawInput,
+    item.input,
+    item.arguments,
+    record(item.arguments)?.rawInput
+  ].filter((entry): entry is Exclude<typeof entry, null | undefined> => entry !== undefined && entry !== null);
+}
+
+function textField(value: unknown, keys: readonly string[]): string {
+  for (const candidate of nestedArguments(value)) {
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed) as unknown;
+          if (parsed !== candidate) {
+            const nested = textField(parsed, keys);
+            if (nested) return nested;
+          }
+        } catch {
+          // 非 JSON 字符串可能本身就是终端命令。
+        }
+      }
+    }
+    const item = record(candidate);
+    if (!item) continue;
+    for (const key of keys) {
+      const found = item[key];
+      if (typeof found === 'string' && found.trim()) return found.trim();
+    }
+  }
+  return '';
+}
+
+function shellCommandFromArgs(args: unknown) {
+  const command = textField(args, ['command', 'cmd', 'CommandLine', 'commandLine']);
+  if (command) return command;
+  if (typeof args === 'string' && !args.trim().startsWith('{')) return args.trim();
+  return '';
+}
+
+function commandTokens(command: string): string[][] {
+  const segments: string[][] = [];
+  let tokens: string[] = [];
+  let token = '';
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  const pushToken = () => {
+    if (token) tokens.push(token);
+    token = '';
+  };
+  const pushSegment = () => {
+    pushToken();
+    if (tokens.length) segments.push(tokens);
+    tokens = [];
+  };
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index];
+    if (escaped) {
+      token += char;
+      escaped = false;
+      continue;
+    }
+    if (char === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (char === quote) quote = null;
+      else token += char;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    if (char === '#' && !token) break;
+    if (char === '&' || char === '|' || char === ';' || char === '\n' || char === '\r') {
+      pushSegment();
+      continue;
+    }
+    if (/\s/u.test(char)) {
+      pushToken();
+      continue;
+    }
+    if (char === '(' || char === ')') {
+      pushSegment();
+      continue;
+    }
+    token += char;
+  }
+  pushSegment();
+  return segments;
+}
+
+function executableName(value: string) {
+  const base = value.split(/[\\/]/u).at(-1)?.toLowerCase() ?? '';
+  return base.replace(/\.(?:exe|cmd|bat)$/u, '');
+}
+
+function scriptKind(script: string): WorkflowOperationKind {
+  const name = script.toLowerCase();
+  if (/^(?:pre|post)?(?:install|prepare)(?:[:._-]|$)/u.test(name)) return 'install';
+  if (/^(?:pre|post)?(?:build|compile)(?:[:._-]|$)/u.test(name)) return 'build';
+  if (/^(?:pre|post)?(?:test|coverage)(?:[:._-]|$)/u.test(name)) return 'test';
+  return 'other';
+}
+
+function packageManagerKind(manager: string, args: readonly string[]): WorkflowOperationKind {
+  const values = args.map(item => item.toLowerCase());
+  const direct = new Map<string, WorkflowOperationKind>([
+    ['install', 'install'], ['i', 'install'], ['ci', 'install'], ['add', 'install'],
+    ['uninstall', 'install'], ['remove', 'install'], ['rm', 'install'], ['update', 'install'],
+    ['build', 'build'], ['compile', 'build'],
+    ['test', 'test'], ['t', 'test'], ['tst', 'test'],
+  ]);
+  const optionsWithValue = new Set([
+    '--prefix', '-c', '--dir', '--cwd', '--filter', '-w', '--workspace',
+    '--config', '--registry', '--cache', '--userconfig', '--loglevel'
+  ]);
+  let commandIndex = 0;
+  while (commandIndex < values.length && values[commandIndex].startsWith('-')) {
+    commandIndex += optionsWithValue.has(values[commandIndex]) ? 2 : 1;
+  }
+  if (commandIndex >= values.length) return 'unknown';
+  const command = values[commandIndex];
+  if (!direct.has(command) && command !== 'run' && command !== 'run-script') return 'unknown';
+  if (command === 'run' || command === 'run-script') {
+    const script = values.slice(commandIndex + 1).find(value => !value.startsWith('-'));
+    if (!script) return 'unknown';
+    if (manager === 'bun' && direct.has(script)) return direct.get(script)!;
+    return scriptKind(script);
+  }
+  return direct.get(command) ?? 'unknown';
+}
+
+function taskRunnerKind(tokens: readonly string[]): WorkflowOperationKind {
+  const tasks = tokens.slice(1).map(item => item.toLowerCase()).filter(item => !item.startsWith('-'));
+  if (tasks.some(task => task === 'test' || task === 'check' || task.endsWith(':test') || task.startsWith('test'))) {
+    return 'test';
+  }
+  if (tasks.some(task => task === 'build' || task === 'assemble' || task.startsWith('compile') || task === 'classes')) {
+    return 'build';
+  }
+  if (tasks.some(task => task.startsWith('install'))) return 'install';
+  return tasks.length ? 'other' : 'unknown';
+}
+
+function mavenKind(tokens: readonly string[]): WorkflowOperationKind {
+  const phases: string[] = [];
+  const optionsWithValue = new Set(['-f', '--file', '-s', '--settings', '-gs', '--global-settings', '-t', '--toolchains', '-pl', '--projects']);
+  for (let index = 1; index < tokens.length; index += 1) {
+    const token = tokens[index].toLowerCase();
+    if (optionsWithValue.has(token)) {
+      index += 1;
+      continue;
+    }
+    if (token.startsWith('-')) continue;
+    phases.push(token);
+  }
+  if (phases.some(phase => ['test', 'verify', 'integration-test'].includes(phase) || phase.includes('failsafe:integration-test'))) {
+    return 'test';
+  }
+  if (phases.some(phase => phase === 'install')) return 'install';
+  if (phases.some(phase => ['compile', 'test-compile', 'package'].includes(phase)
+    || phase.startsWith('resources:') || phase.startsWith('compiler:'))) return 'build';
+  return 'unknown';
+}
+
+function pythonKind(tokens: readonly string[]): WorkflowOperationKind {
+  const lower = tokens.slice(1).map(item => item.toLowerCase());
+  const moduleIndex = lower.findIndex(item => item === '-m');
+  if (moduleIndex >= 0) {
+    const moduleName = lower[moduleIndex + 1];
+    if (moduleName === 'pytest' || moduleName === 'unittest') return 'test';
+    if (moduleName === 'pip') {
+      const action = lower.slice(moduleIndex + 2).find(item => !item.startsWith('-'));
+      return action === 'install' ? 'install' : action === 'wheel' ? 'build' : 'other';
+    }
+    if (moduleName === 'build') return 'build';
+  }
+  return lower.some(item => /^(?:pytest|py\.test)$/u.test(executableName(item))) ? 'test' : 'other';
+}
+
+function classifyCommandTokens(input: readonly string[]): WorkflowOperationKind {
+  let tokens = [...input];
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(token)
+      || ['env', 'command', 'exec', 'time', 'nohup'].includes(executableName(token))) {
+      index += 1;
+      continue;
+    }
+    if (executableName(token) === 'timeout') {
+      index += 2;
+      while (tokens[index]?.startsWith('-')) index += 1;
+      continue;
+    }
+    if (executableName(token) === 'corepack') {
+      index += 1;
+      continue;
+    }
+    break;
+  }
+  tokens = tokens.slice(index);
+  if (!tokens.length) return 'unknown';
+  const executable = executableName(tokens[0]);
+
+  if (['bash', 'sh', 'zsh', 'pwsh', 'powershell', 'cmd'].includes(executable)) {
+    const flagIndex = tokens.findIndex((token, idx) => idx > 0
+      && /^(?:-c|-lc|\/c|-command)$/iu.test(token));
+    if (flagIndex >= 0 && tokens[flagIndex + 1]) return classifyShellCommand(tokens.slice(flagIndex + 1).join(' '));
+    return 'unknown';
+  }
+
+  if (['npx', 'bunx'].includes(executable)) {
+    const next = tokens.findIndex((token, idx) => idx > 0 && !token.startsWith('-'));
+    return next < 0 ? 'unknown' : classifyCommandTokens(tokens.slice(next));
+  }
+  if (['npm', 'pnpm', 'yarn', 'bun'].includes(executable)) {
+    return packageManagerKind(executable, tokens.slice(1));
+  }
+  if (['mvn', 'mvnw'].includes(executable)) return mavenKind(tokens);
+  if (['gradle', 'gradlew'].includes(executable)) return taskRunnerKind(tokens);
+  if (['pytest', 'jest', 'vitest', 'playwright', 'mocha', 'ava'].includes(executable)) return 'test';
+  if (['tsc', 'webpack', 'rollup', 'esbuild'].includes(executable)) return 'build';
+  if (['vite', 'next', 'ng'].includes(executable)) {
+    return tokens.slice(1).some(token => token.toLowerCase() === 'build') ? 'build' : 'other';
+  }
+  if (['pip', 'pip3', 'uv'].includes(executable)) {
+    return tokens.slice(1).some(token => token.toLowerCase() === 'install')
+      ? 'install'
+      : tokens.slice(1).some(token => token.toLowerCase() === 'wheel') ? 'build' : 'other';
+  }
+  if (executable.startsWith('python')) return pythonKind(tokens);
+  if (executable === 'cargo') {
+    const command = tokens.slice(1).find(token => !token.startsWith('-'))?.toLowerCase();
+    if (command === 'test') return 'test';
+    if (command === 'build' || command === 'check') return 'build';
+    if (command === 'install') return 'install';
+    return command ? 'other' : 'unknown';
+  }
+  if (executable === 'go') {
+    const command = tokens.slice(1).find(token => !token.startsWith('-'))?.toLowerCase();
+    if (command === 'test') return 'test';
+    if (command === 'build') return 'build';
+    if (command === 'install' || command === 'get' || command === 'mod') return 'install';
+    return command ? 'other' : 'unknown';
+  }
+  if (executable === 'dotnet') {
+    const command = tokens.slice(1).find(token => !token.startsWith('-'))?.toLowerCase();
+    if (command === 'test') return 'test';
+    if (command === 'build' || command === 'publish') return 'build';
+    if (command === 'restore') return 'install';
+    return command ? 'other' : 'unknown';
+  }
+  if (executable === 'make') return taskRunnerKind(tokens);
+  if (['git', 'rg', 'grep', 'find', 'ls', 'dir', 'cat', 'type', 'echo', 'sed', 'awk', 'javac'].includes(executable)) {
+    return executable === 'javac' ? 'build' : 'other';
+  }
+  return 'unknown';
+}
+
+function classifyShellCommand(command: string): WorkflowOperationKind {
+  const kinds = commandTokens(command).map(classifyCommandTokens);
+  const primary = new Set(kinds.filter((kind): kind is 'install' | 'build' | 'test' =>
+    kind === 'install' || kind === 'build' || kind === 'test'));
+  if (primary.size === 1) return [...primary][0];
+  if (primary.size > 1) return 'unknown';
+  return kinds.includes('other') ? 'other' : 'unknown';
+}
+
+/**
+ * 根据结构化的项目动作或真实命令参数判断操作类型，不从失败标题和日志文本猜测。
+ * 仅用于失败证据分组，不改变任务状态或交付结论。
+ */
+export function classifyWorkflowToolOperation(toolName: string, args: unknown): WorkflowOperationKind {
+  const name = executableName(toolName.replace(/([a-z])([A-Z])/gu, '$1_$2')).replace(/_/gu, '');
+  if (/^(?:run)?projectaction$/u.test(name)) {
+    const actionId = textField(args, ['actionId', 'action_id']).toLowerCase();
+    if (actionId === 'compile') return 'build';
+    if (actionId === 'test_class') return 'test';
+    return 'unknown';
+  }
+  if (/^(?:bash|shell|runshell|runcommand|commandexecution|powershell)$/u.test(name)) {
+    const command = shellCommandFromArgs(args);
+    return command ? classifyShellCommand(command) : 'unknown';
+  }
+  if (/^(?:read|readfile|viewfile|write|writefile|edit|editfile|multiedit|patchfile|applypatch|deletefile|movefile|search|searchfiles|searchtext|grep|ripgrep|glob|listdir|listdirectory|browser|websearch|webfetch)$/u.test(name)) {
+    return 'other';
+  }
+  return 'unknown';
 }

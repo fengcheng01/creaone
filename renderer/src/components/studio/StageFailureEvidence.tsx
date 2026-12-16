@@ -1,6 +1,9 @@
 import React from "react";
 import type { WorkflowStageRecord, WorkflowTraceEntry } from "../../types/contract";
-import { isWorkflowTestTrace } from "../../../../common/workflow-review";
+import {
+  workflowOperationGroups,
+  workflowTraceOperationKind
+} from "../../../../common/workflow-review";
 
 interface StageFailureEvidenceProps {
   stage?: WorkflowStageRecord | null;
@@ -16,24 +19,38 @@ function traceTime(value?: string) {
 }
 
 function TraceDetail({ trace, open = false }: { trace: WorkflowTraceEntry; open?: boolean }) {
+  const summary = trace.errorSummary
+    ?? trace.payload
+    ?? "工具返回了失败状态，但未附带可展示的摘要。";
+  const extra = trace.payload && trace.payload !== summary ? trace.payload : "";
   return (
-    <details className="stage-failure-trace" open={open}>
-      <summary>
+    <article className="stage-failure-trace">
+      <div className="stage-failure-trace-head">
         <span>{trace.title}</span>
         <time dateTime={trace.startedAt}>{traceTime(trace.finishedAt ?? trace.startedAt)}</time>
-      </summary>
-      {trace.payload ? <pre>{trace.payload}</pre> : <p>工具返回了失败状态，但未附带可展示的摘要。</p>}
-    </details>
+      </div>
+      <p className="stage-failure-error-summary">{summary}</p>
+      {extra && (
+        <details open={open}>
+          <summary>查看工具记录</summary>
+          <pre>{extra}</pre>
+        </details>
+      )}
+    </article>
   );
 }
 
-/** 把阶段失败和失败工具轨迹从普通回复中提出来，避免测试问题淹没在长输出里。 */
+/** 把阶段失败和失败工具轨迹按执行器保存的真实操作类型分组，避免从日志文本猜类型。 */
 export const StageFailureEvidence: React.FC<StageFailureEvidenceProps> = ({ stage, traces }) => {
   const failures = traces
     .filter(trace => trace.status === "error" && !trace.approvalAudit)
     .reverse();
-  const testFailures = failures.filter(isWorkflowTestTrace);
-  const otherFailures = failures.filter(trace => !isWorkflowTestTrace(trace));
+  const groups = workflowOperationGroups
+    .map(group => ({
+      ...group,
+      traces: failures.filter(trace => workflowTraceOperationKind(trace) === group.kind)
+    }))
+    .filter(group => group.traces.length > 0);
   const stageFailed = stage?.status === "failed" || stage?.status === "cancelled";
   if (!stageFailed && failures.length === 0) return null;
   return (
@@ -54,22 +71,14 @@ export const StageFailureEvidence: React.FC<StageFailureEvidenceProps> = ({ stag
           <p>{stage.summary || "阶段未返回明确原因，请查看下方原始输出与轨迹。"}</p>
         </article>
       )}
-      {testFailures.length > 0 && (
-        <div className="stage-test-failures">
-          <strong>测试相关失败 {testFailures.length} 条</strong>
-          {testFailures.map((trace, index) => (
-            <TraceDetail key={`${trace.id}-${trace.startedAt}-${index}`} trace={trace} open={index < 2} />
-          ))}
-        </div>
-      )}
-      {otherFailures.length > 0 && (
-        <div className="stage-other-failures">
-          <strong>其他工具失败 {otherFailures.length} 条</strong>
-          {otherFailures.map((trace, index) => (
+      {groups.map(group => (
+        <div key={group.kind} className={`stage-failure-group kind-${group.kind}`}>
+          <strong>{group.label} {group.traces.length} 条</strong>
+          {group.traces.map((trace, index) => (
             <TraceDetail key={`${trace.id}-${trace.startedAt}-${index}`} trace={trace} />
           ))}
         </div>
-      )}
+      ))}
     </section>
   );
 };

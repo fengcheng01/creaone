@@ -67,6 +67,48 @@ test('同一会话最多并行四个 Worker，级联中止覆盖运行中和排�
   assert.deepEqual(store.agentTasks(sessionId).map(task => task.status), Array(5).fill('cancelled'));
 });
 
+test('Worker 工具轨迹保存真实操作类型与脱敏失败摘要', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-trace-operation-'));
+  const store = new Store(home);
+  const traces = new Map();
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    onTaskTrace(_task, trace) { traces.set(trace.id, trace); },
+    registry: { get: () => ({ async run(_request, callbacks) {
+      for (const [callId, command, summary] of [
+        ['install', 'npm install --no-audit', 'ERR! token=secret-value'],
+        ['build', 'npm run build', 'ERR! build failed'],
+        ['test', 'mvn -B test', 'ERR! Tests run: 1, Failures: 1'],
+        ['unknown', './custom-verifier --check', 'ERR! verifier failed'],
+        ['read', '', 'ERR! cannot read file'],
+      ]) {
+        callbacks.emit('tool_call', {
+          callId, toolName: callId === 'read' ? 'read_file' : 'run_shell',
+          args: callId === 'read' ? { path: 'src/main.ts' } : { command }, riskLevel: 'L1',
+        });
+        callbacks.emit('tool_result', {
+          callId, toolName: callId === 'read' ? 'read_file' : 'run_shell',
+          ok: false, summary, durationMs: 2, output: '完整原始输出不应进入摘要',
+        });
+      }
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '验证', taskPrompt: '验证命令分类' });
+  await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 15_000 });
+
+  const byCall = Object.fromEntries([...traces.values()].map(trace => [trace.id.split(':').at(-1), trace]));
+  assert.equal(byCall.install.operationKind, 'install');
+  assert.equal(byCall.build.operationKind, 'build');
+  assert.equal(byCall.test.operationKind, 'test');
+  assert.equal(byCall.read.operationKind, 'other');
+  assert.equal(byCall.unknown.operationKind, 'unknown');
+  assert.match(byCall.install.errorSummary, /\[已隐藏\]/u);
+  assert.doesNotMatch(byCall.install.errorSummary, /secret-value|完整原始输出/u);
+});
+
 test('外部编排 Worker 每次派单读取最新项目记忆，并优先于个人记忆', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-worker-memory-'));
   const store = new Store(home);

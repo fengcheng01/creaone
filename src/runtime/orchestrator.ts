@@ -10,6 +10,7 @@ import type {
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
+import { classifyWorkflowToolOperation } from '../../common/workflow-review.ts';
 import { publicAgentTask } from '../storage/db.ts';
 import type { Store, StoredAgentTask } from '../storage/db.ts';
 import { captureTree, changedFiles, detectGitRepo } from '../storage/git-checkpoints.ts';
@@ -148,7 +149,9 @@ function recordTaskTrace(emit: EmitTaskTrace) {
   });
   const publish = ({ entry, tick }: RunningTrace, status: WorkflowTraceEntry['status'], payload?: string, output?: string,
     durationMs = Math.round(performance.now() - tick)) => {
+    const errorSummary = status === 'error' && payload ? payload.slice(0, 300) : entry.errorSummary;
     emit({ ...entry, status, payload, durationMs,
+      ...(errorSummary ? { errorSummary } : {}),
       ...(status !== 'running' && { finishedAt: now() }) }, output);
   };
   const input = begin('input', '准备任务输入与工作目录');
@@ -181,11 +184,12 @@ function recordTaskTrace(emit: EmitTaskTrace) {
       if (wait <= 0) flushModel();
       else timer = setTimeout(flushModel, wait);
     },
-    toolCall(callId: string, toolName: string, detail?: string) {
+    toolCall(callId: string, toolName: string, detail?: string, operationKind?: WorkflowTraceEntry['operationKind']) {
       const title = toolTitle(toolName);
       const trace = tools.get(callId) ?? begin('tool', title, 0, callId);
       trace.entry.title = title;
       trace.entry.payload = detail;
+      if (operationKind) trace.entry.operationKind = operationKind;
       tools.set(callId, trace);
       publish(trace, 'running', detail);
     },
@@ -316,7 +320,12 @@ export class OrchestratorEngine {
     const { signal } = work.controller;
     const { id, sessionId, parentTurnId: turnId, workerHarness, role, mode, modelId } = work.task;
     const island = this.options.island;
-    const tools = new Map<string, { toolName: string; detail: string; islandSummary: string }>();
+    const tools = new Map<string, {
+      toolName: string;
+      detail: string;
+      islandSummary: string;
+      operationKind: WorkflowTraceEntry['operationKind'];
+    }>();
     let text = '', progress = '', lastProgress = 0, liveOutput = '';
     const report = (message: string, islandSummary: string, toolName?: string) => {
       if (signal.aborted) return;
@@ -331,11 +340,13 @@ export class OrchestratorEngine {
     const recordToolAction = (callId: string, toolName: string, args: unknown) => {
       const detail = summarizeToolAction(toolName, args);
       const islandSummary = summarizeToolAction(toolName, args, false);
+      const operationKind = classifyWorkflowToolOperation(toolName, args);
       const previous = tools.get(callId);
-      if (previous?.toolName === toolName && previous.detail === detail && previous.islandSummary === islandSummary) return;
-      tools.set(callId, { toolName, detail, islandSummary });
+      if (previous?.toolName === toolName && previous.detail === detail
+        && previous.islandSummary === islandSummary && previous.operationKind === operationKind) return;
+      tools.set(callId, { toolName, detail, islandSummary, operationKind });
       report(detail, islandSummary, toolName);
-      trace?.toolCall(workerToolCallId(id, callId), toolName, detail);
+      trace?.toolCall(workerToolCallId(id, callId), toolName, detail, operationKind);
     };
     let traceFinished = false;
     const finishTrace = (status: TraceStatus) => {

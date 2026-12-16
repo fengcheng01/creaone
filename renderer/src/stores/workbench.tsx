@@ -204,6 +204,7 @@ import {
   settleEndedTurnApprovals,
   upsertPendingApproval
 } from "../utils/approvals";
+import { ApprovalSnapshotCoordinator } from "../utils/approvalSync";
 import { settleEndedTurnTraces } from "../utils/chatUi";
 import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
 import { changeGlobalShortcut } from "../utils/globalShortcut";
@@ -843,6 +844,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const streamFirstDeltaAtRef = useRef<number | null>(null);
   const streamDeltaCharsRef = useRef<number>(0);
   const streamLastEstimateAtRef = useRef<number>(0);
+  const approvalSnapshotRef = useRef<ApprovalSnapshotCoordinator | null>(null);
+  approvalSnapshotRef.current ??= new ApprovalSnapshotCoordinator();
+  const markPendingApprovalsChanged = useCallback(() => {
+    approvalSnapshotRef.current!.markChanged();
+  }, []);
   const streamHasServerMetricsRef = useRef<boolean>(false);
   /** 当前会话的流式增量攒批器；会话之外的动作（如中断）要先把它攒下的增量应用掉 */
   const streamBatchRef = useRef<StreamBatcher | null>(null);
@@ -1268,6 +1274,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 统一重置当前激活会话关联的视图与运行态内存数据，防止新建会话或空工作空间残留旧会话流水线 */
   const resetActiveSessionData = useCallback(() => {
+    markPendingApprovalsChanged();
     setDeliverable(null);
     setSourceTask(null);
     sessionDetailRequestRef.current++;
@@ -1291,6 +1298,25 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setStudioSelectedNodeId(null);
     setStudioSelectedRunId(null);
     workflowCheckpointSyncRef.current = {};
+  }, [markPendingApprovalsChanged]);
+
+  /** 以服务端当前挂起集合为准；较旧的详情或补全请求不得覆盖期间到达的审批事件。 */
+  const syncPendingApprovals = useCallback(async (sessionId: string) => {
+    const snapshot = approvalSnapshotRef.current!.beginSnapshot(sessionId);
+    try {
+      const next = await apiClient.listPendingApprovals(sessionId);
+      if (!approvalSnapshotRef.current!.accepts(snapshot, activeSessionIdRef.current)) return false;
+      setPendingApprovals(next);
+      setResolvingApprovalIds(prev => {
+        const activeIds = new Set(next.map(item => item.approvalId));
+        const entries = Object.entries(prev).filter(([id, submitting]) => submitting && activeIds.has(id));
+        return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries);
+      });
+      setChatEntries(prev => reconcileChatEntriesWithActiveApprovals(prev, next));
+      return true;
+    } catch {
+      return false;
+    }
   }, []);
 
   // 翻页只追加已结束的旧记录，不替换正在流式更新的消息、审批和工作面板。
@@ -1323,6 +1349,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setLoadingSessionData(true);
     try {
       if (pendingReview.current) await pendingReview.current.catch(() => null);
+      const approvalSnapshot = approvalSnapshotRef.current!.beginSnapshot(sessionId);
       const [page, snaps, cps, tasks, workflows, bState, activeApprovals] = await Promise.all([
         apiClient.historyPage(sessionId),
         apiClient.listSnapshots(sessionId),
@@ -1367,9 +1394,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const mId = targetSession.activeModel;
         setHarnessModelsMap((prev) => ({ ...prev, [hId]: mId }));
       }
+      const currentApprovals = activeApprovals !== null
+        && approvalSnapshotRef.current!.accepts(approvalSnapshot, activeSessionIdRef.current)
+        ? activeApprovals
+        : null;
       const reconciledEntries =
-        activeApprovals !== null
-          ? reconcileChatEntriesWithActiveApprovals(entries, activeApprovals)
+        currentApprovals !== null
+          ? reconcileChatEntriesWithActiveApprovals(entries, currentApprovals)
           : entries;
       const syncMap: Record<string, WorkflowCheckpointSyncState> = {};
       for (const wf of workflows) {
@@ -1378,8 +1409,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       workflowCheckpointSyncRef.current = syncMap;
       // 断线重连触发的重载不得清空仍在流式输出回合已收到的内容（事件表此时还没有这段文本）。
       setChatEntries((prev) => preserveStreamingTurns(prev, reconciledEntries));
-      setPendingApprovals(activeApprovals ?? []);
-      setResolvingApprovalIds({});
+      if (currentApprovals !== null) {
+        setPendingApprovals(currentApprovals);
+        setResolvingApprovalIds({});
+      }
       setSessionEvents(events);
       setSnapshots(snaps);
       setCheckpoints(cps);
@@ -1522,6 +1555,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
       onOpen: () => {
         void refreshQueue(sid);
+        // REST 详情与 SSE 建连之间可能恰好产生审批；建连后立即以服务端挂起集合补齐。
+        void syncPendingApprovals(sid);
         if (connected) void loadUsage(sid);
         connected = true;
       },
@@ -1839,6 +1874,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onApprovalRequired: (p) => {
         if (p.sessionId && activeSessionIdRef.current !== p.sessionId) return;
+        markPendingApprovalsChanged();
         // 无条件写入全局会话级待审批队列（不依赖 chatEntries 是否存在同 turnId 条目，确保编排流水线 Worker 审批可见）
         setPendingApprovals((prev) => upsertPendingApproval(prev, { ...p, allowSession: p.allowSession ?? false }));
         setChatEntries((prev) =>
@@ -1870,6 +1906,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onApprovalResolved: (p) => {
         if (p.sessionId && activeSessionIdRef.current !== p.sessionId) return;
+        markPendingApprovalsChanged();
         setPendingApprovals((prev) => removePendingApproval(prev, p.approvalId));
         setResolvingApprovalIds((prev) => {
           if (!prev[p.approvalId]) return prev;
@@ -2092,6 +2129,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             [p.sessionId]: p.stats!
           }));
         }
+        markPendingApprovalsChanged();
         setPendingApprovals((prev) => prev.filter((item) => item.turnId !== p.turnId));
         setChatEntries((prev) =>
           prev.map((e) =>
@@ -2141,6 +2179,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTurnError: (p) => {
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
+        markPendingApprovalsChanged();
         setPendingApprovals((prev) => prev.filter((item) => item.turnId !== p.turnId));
         setChatEntries((prev) =>
           prev.map((e) =>
@@ -2283,7 +2322,28 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       if (streamBatchRef.current === streamBatch) streamBatchRef.current = null;
     };
-  }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, loadUsage, updateUsage, pushToast, bumpLocalStreamRate, mergeSessionsStats, appendTurnInstruction]);
+  }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, syncPendingApprovals, loadUsage, updateUsage,
+    pushToast, bumpLocalStreamRate, mergeSessionsStats, appendTurnInstruction, markPendingApprovalsChanged]);
+
+  /** 页面恢复焦点或主进程报告审批变化时补拉权威列表，覆盖后台事件遗漏。 */
+  useEffect(() => {
+    if (runtimeStatus !== "online" || !activeSessionId) return;
+    const sessionId = activeSessionId;
+    const refreshOnResume = () => {
+      if (!document.hidden) void syncPendingApprovals(sessionId);
+    };
+    window.addEventListener("focus", refreshOnResume);
+    document.addEventListener("visibilitychange", refreshOnResume);
+    const unsubscribe = window.creaoneHost?.onActivityChanged?.((change) => {
+      if (change && !change.approvalsChanged) return;
+      void syncPendingApprovals(sessionId);
+    });
+    return () => {
+      window.removeEventListener("focus", refreshOnResume);
+      document.removeEventListener("visibilitychange", refreshOnResume);
+      unsubscribe?.();
+    };
+  }, [activeSessionId, runtimeStatus, syncPendingApprovals]);
 
   /** 应用启动并连接 Runtime 后按配置异步静默检查一次更新（失败静默不弹窗） */
   useEffect(() => {
@@ -3460,6 +3520,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setChatEntries((prev) => settleChatEntryApprovalSubmitting(prev, approvalId, true));
       try {
         const resolved = await apiClient.resolveApproval(approvalId, { decision, reason });
+        markPendingApprovalsChanged();
         setPendingApprovals((prev) => removePendingApproval(prev, approvalId));
         setChatEntries((prev) =>
           reconcileChatEntryApprovalStatus(prev, approvalId, {
@@ -3471,6 +3532,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       } catch (err) {
         if (isApprovalExpiredOrNotFoundError(err)) {
+          markPendingApprovalsChanged();
           setPendingApprovals((prev) => removePendingApproval(prev, approvalId));
           setChatEntries((prev) =>
             reconcileChatEntryApprovalStatus(prev, approvalId, {
@@ -3494,7 +3556,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         });
       }
     },
-    [pushToast]
+    [markPendingApprovalsChanged, pushToast]
   );
 
   /** 调用后端辅助模型压缩当前会话历史并更新统计 */

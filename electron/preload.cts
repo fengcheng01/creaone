@@ -3,7 +3,7 @@ type Progress = import('../src/shared/contract.ts').UpdateDownloadProgress;
 type TaskTarget = import('../src/shared/contract.ts').TaskNavigationTarget;
 const { contextBridge, ipcRenderer } = require('electron') as typeof import('electron');
 
-const activityListeners = new Set<() => void>();
+const activityListeners = new Set<(change: { approvalsChanged: boolean }) => void>();
 const traySleepListeners = new Set<() => void | Promise<void>>();
 const taskOpenListeners = new Set<(target: TaskTarget) => void>();
 let pendingTaskOpen: TaskTarget | undefined;
@@ -25,9 +25,13 @@ function normalizeTaskTarget(value: unknown): TaskTarget | undefined {
   };
 }
 
-ipcRenderer.on('creaone:activity-changed', () => {
+ipcRenderer.on('creaone:activity-changed', (_event, raw: unknown) => {
+  const approvalFlag = raw && typeof raw === 'object'
+    ? (raw as { approvalsChanged?: unknown }).approvalsChanged
+    : undefined;
+  const change = { approvalsChanged: approvalFlag === true };
   for (const listener of activityListeners) {
-    try { listener(); } catch { /* 单个界面订阅失败不影响其它订阅方 */ }
+    try { listener(change); } catch { /* 单个界面订阅失败不影响其它订阅方 */ }
   }
 });
 

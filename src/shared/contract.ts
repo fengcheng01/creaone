@@ -691,6 +691,7 @@ export interface WorkflowFileFingerprint {
   sha256?: string;
 }
 export type WorkflowTraceLane = 'input' | 'model' | 'tool';
+export type WorkflowOperationKind = 'install' | 'build' | 'test' | 'other' | 'unknown';
 export type WorkflowApprovalOutcome = 'auto_allow' | 'auto_deny' | 'guided' | 'manual_allow' | 'manual_reject';
 export interface WorkflowApprovalAudit {
   applicant: string;
@@ -709,6 +710,10 @@ export interface WorkflowTraceEntry {
   finishedAt?: string;
   durationMs: number;
   payload?: string;
+  /** Worker 根据真实工具参数保存的操作类型；历史记录或信息不足时缺省为未知。 */
+  operationKind?: WorkflowOperationKind;
+  /** 失败工具的脱敏摘要，供界面直接展示，不包含原始参数或完整日志。 */
+  errorSummary?: string;
   /** 仅审批决策写入；用于运行汇总，不包含命令正文或凭据。 */
   approvalAudit?: WorkflowApprovalAudit;
 }
@@ -2159,7 +2164,7 @@ export interface CreaOneHostBridge {
   /** 主进程在销毁工作台前请求保存草稿、当前会话和滚动位置。 */
   onTraySleepPrepare?(listener: () => void | Promise<void>): () => void;
   /** 后台任务状态或审批列表变化时触发轻量补全，替代未打开任务中心时的定时请求。 */
-  onActivityChanged?(listener: () => void): () => void;
+  onActivityChanged?(listener: (change: ActivityChangedSignal) => void): () => void;
   /** 点击后台通知后，将原会话、审批或编排目标交给工作台。 */
   onTaskOpen?(listener: (target: TaskNavigationTarget) => void): () => void;
   /** 同步界面里的审批通知偏好，供窗口隐藏期间主进程独立提醒。 */
@@ -2184,4 +2189,8 @@ export interface CreaOneHostBridge {
   /** 退出工作台并启动已下载的安装包完成升级。 */
   installUpdate?(filePath: string): Promise<UpdateInstallResult>;
   pathForFile?(file: File): Promise<string>;
+}
+
+export interface ActivityChangedSignal {
+  approvalsChanged: boolean;
 }

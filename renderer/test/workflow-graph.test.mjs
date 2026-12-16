@@ -757,6 +757,93 @@ test("运行态实时活动提取：running/completed 工具轨迹、流式输�
   assert.equal(proj.sortedMonitorNodes[0].node.id, "n-be");
 });
 
+test("节点状态只跟随自己的当前阶段，不因整轮仍在实现或返工而常亮", () => {
+  const { nodes, edges } = buildDefaultStandardGraphElements();
+  const graph = { nodes, edges };
+  const baseStage = {
+    round: 1,
+    harnessId: "codex",
+    modelId: "gpt-test",
+    summary: "",
+    startedAt: "2026-12-07T10:00:00.000Z"
+  };
+
+  const implementing = createSampleRun({
+    status: "implementing",
+    currentPhase: "implementing",
+    stages: [
+      {
+        ...baseStage,
+        id: "fe-done",
+        phase: "implementing",
+        role: "frontend",
+        nodeId: "n-fe",
+        status: "completed",
+        summary: "前端已完成",
+        finishedAt: "2026-12-07T10:01:00.000Z"
+      },
+      {
+        ...baseStage,
+        id: "be-running",
+        phase: "implementing",
+        role: "backend",
+        nodeId: "n-be",
+        status: "running",
+        startedAt: "2026-12-07T10:01:01.000Z"
+      }
+    ]
+  });
+  const implementingProjection = projectWorkflowRunVisuals(implementing, graph);
+  assert.equal(implementingProjection.nodeVisuals["n-fe"].status, "done");
+  assert.equal(implementingProjection.nodeVisuals["n-be"].status, "running");
+
+  const fixing = createSampleRun({
+    status: "fixing",
+    currentPhase: "fixing",
+    round: 2,
+    loopTriggered: true,
+    stages: [
+      {
+        ...baseStage,
+        id: "fe-old-running",
+        phase: "implementing",
+        role: "frontend",
+        nodeId: "n-fe",
+        status: "running"
+      },
+      {
+        ...baseStage,
+        id: "be-fix-running",
+        phase: "fixing",
+        role: "backend",
+        nodeId: "n-be",
+        round: 2,
+        status: "running"
+      }
+    ],
+    reviews: [
+      {
+        round: 1,
+        passed: false,
+        summary: "仅后端需要返工",
+        issues: [
+          {
+            id: "ISS-BE",
+            severity: "major",
+            owner: "backend",
+            summary: "接口字段错误"
+          }
+        ],
+        finishedAt: "2026-12-07T10:02:00.000Z"
+      }
+    ]
+  });
+  const fixingProjection = projectWorkflowRunVisuals(fixing, graph);
+  assert.equal(fixingProjection.nodeVisuals["n-fe"].status, "idle");
+  assert.match(fixingProjection.nodeVisuals["n-fe"].reason, /跳过返工/u);
+  assert.equal(fixingProjection.nodeVisuals["n-be"].status, "running");
+});
+
 test("审测节点字幕清洗：优先取结构化 latestReview.summary 并过滤原始 Markdown/JSON 围栏", () => {
   const { nodes, edges } = buildDefaultStandardGraphElements();
   const graph = { nodes, edges };

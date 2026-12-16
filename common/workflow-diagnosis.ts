@@ -189,10 +189,9 @@ function validTimestamp(value?: string) {
 function stageDuration(stage: WorkflowStageRecord, nowMs: number) {
   const start = validTimestamp(stage.startedAt);
   const finished = validTimestamp(stage.finishedAt);
-  const wall = start === undefined ? 0
-    : Math.max(0, (finished ?? (stage.status === 'running' || stage.status === 'queued' ? nowMs : start)) - start);
-  const traced = stage.traces?.reduce((sum, trace) => sum + Math.max(0, trace.durationMs || 0), 0) ?? 0;
-  return Math.max(wall, traced);
+  if (start === undefined) return 0;
+  const end = finished ?? (stage.status === 'running' || stage.status === 'queued' ? nowMs : start);
+  return Math.max(0, end - start);
 }
 
 function totalRunDuration(run: WorkflowRun, nowMs: number) {
@@ -200,9 +199,7 @@ function totalRunDuration(run: WorkflowRun, nowMs: number) {
   const updated = validTimestamp(run.updatedAt);
   if (start === undefined) return 0;
   const end = workflowRunTerminal(run) ? updated ?? start : nowMs;
-  const wall = Math.max(0, end - start);
-  const longestStage = run.stages.reduce((max, stage) => Math.max(max, stageDuration(stage, nowMs)), 0);
-  return Math.max(wall, longestStage);
+  return Math.max(0, end - start);
 }
 
 const approvalOutcomes = new Set<WorkflowApprovalOutcome>([
@@ -844,20 +841,11 @@ const timingPhaseLabels: Record<WorkflowStageRecord['phase'], string> = {
 };
 
 function stageInterval(stage: WorkflowStageRecord, nowMs: number): TimeInterval | null {
-  const traceStarts = (stage.traces ?? [])
-    .map(trace => validTimestamp(trace.startedAt))
-    .filter((value): value is number => value !== undefined);
-  const traceEnds = (stage.traces ?? []).flatMap(trace => {
-    const started = validTimestamp(trace.startedAt);
-    const finished = validTimestamp(trace.finishedAt)
-      ?? (started === undefined ? undefined : started + Math.max(0, trace.durationMs || 0));
-    return finished === undefined ? [] : [finished];
-  });
-  const started = validTimestamp(stage.startedAt) ?? (traceStarts.length ? Math.min(...traceStarts) : undefined);
+  const started = validTimestamp(stage.startedAt);
   if (started === undefined) return null;
   const finished = validTimestamp(stage.finishedAt)
     ?? (stage.status === 'completed' || stage.status === 'failed' || stage.status === 'cancelled'
-      ? (traceEnds.length ? Math.max(...traceEnds) : started)
+      ? started
       : nowMs);
   return [started, Math.max(started, finished)];
 }

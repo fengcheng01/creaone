@@ -8972,16 +8972,34 @@ svg.studio-edge-layer {
   overflow-wrap: anywhere;
 }
 
-.stage-test-failures,
-.stage-other-failures {
+.stage-failure-group {
   display: grid;
   gap: 5px;
 }
 
-.stage-test-failures > strong,
-.stage-other-failures > strong {
+.stage-failure-group > strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 11px;
   color: var(--text-secondary);
+}
+
+.stage-failure-group > strong::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  content: "";
+}
+
+.stage-failure-group.kind-build > strong::before,
+.stage-failure-group.kind-install > strong::before {
+  background: var(--amber, #d97706);
+}
+
+.stage-failure-group.kind-test > strong::before {
+  background: var(--red);
 }
 
 .stage-failure-trace {
@@ -8991,25 +9009,45 @@ svg.studio-edge-layer {
   background: var(--bg-elevated);
 }
 
-.stage-failure-trace summary {
+.stage-failure-trace-head {
   display: flex;
   justify-content: space-between;
   gap: 8px;
   padding: 6px 8px;
-  cursor: pointer;
   font-size: 11px;
   color: var(--text-primary);
 }
 
-.stage-failure-trace summary span {
+.stage-failure-trace-head span {
   min-width: 0;
   overflow-wrap: anywhere;
+  font-weight: 600;
 }
 
-.stage-failure-trace summary time {
+.stage-failure-trace-head time {
   flex-shrink: 0;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
+}
+
+.stage-failure-error-summary {
+  margin: 0;
+  padding: 0 8px 7px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.stage-failure-trace details {
+  border-top: 1px solid var(--border-hairline);
+}
+
+.stage-failure-trace details > summary {
+  padding: 5px 8px;
+  cursor: pointer;
+  font-size: 10.5px;
+  color: var(--text-muted);
 }
 
 .stage-failure-trace pre {
@@ -9024,14 +9062,6 @@ svg.studio-edge-layer {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--text-secondary);
-}
-
-.stage-failure-trace p {
-  margin: 0;
-  padding: 8px;
-  border-top: 1px solid var(--border-hairline);
-  font-size: 11px;
-  color: var(--text-muted);
 }
 
 /* 运行态抽屉：最后活动时间/心跳 */

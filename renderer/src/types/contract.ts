@@ -45,7 +45,8 @@ export type {
   WorkflowGraphRecord, WorkflowGraphsState, WorkflowHaltReason, WorkflowRetryStageInput, WorkflowRetryStageResult, WorkflowReviewIssue,
   WorkflowRecoveryAction, WorkflowRecoveryCheck, WorkflowRecoveryDecision, WorkflowRecoveryOutcome, WorkflowRecoveryRecord,
   WorkflowReviewRound, WorkflowRun, WorkflowRunMode, WorkflowRunStatus, WorkflowStageFileDiff,
-  WorkflowFileFingerprint, WorkflowStageRecord, WorkflowStageReviewResult, WorkflowTraceEntry, WorkflowTraceLane,
+  WorkflowFileFingerprint, WorkflowOperationKind, WorkflowStageRecord, WorkflowStageReviewResult,
+  WorkflowTraceEntry, WorkflowTraceLane,
   WorkflowWorkspaceFingerprint, Workspace, WorkspaceKind,
   WorkspaceProjectActionsConfig, WorkspaceProjectActionsResponse, WorktreeReadyPayload,
 } from "../../../src/shared/contract.ts";

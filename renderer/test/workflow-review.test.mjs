@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  isWorkflowTestTrace,
+  classifyWorkflowToolOperation,
   parseWorkflowReviewOutput,
-  summarizeWorkflowReviewIssues
+  summarizeWorkflowReviewIssues,
+  workflowTraceOperationKind
 } from "../../common/workflow-review.ts";
 
 test("审测输出解析兼容 JSON 围栏并把未知字段降级为可读问题", () => {
@@ -52,11 +53,28 @@ test("审测输出解析兼容 JSON 围栏并把未知字段降级为可读问�
   assert.equal(summary.owners.find(item => item.owner === "backend")?.count, 1);
 });
 
-test("失败工具只在展示层标记测试相关记录，不改变任务状态", () => {
-  assert.equal(isWorkflowTestTrace({ title: "run_shell", payload: "mvn -q -DskipITs=false test" }), true);
-  assert.equal(isWorkflowTestTrace({ title: "run_shell", payload: "npm run test:unit" }), true);
-  assert.equal(isWorkflowTestTrace({ title: "run_shell", payload: "python -m pytest -q" }), true);
-  assert.equal(isWorkflowTestTrace({ title: "run_shell", payload: "运行测试并收集 Surefire 报告" }), true);
-  assert.equal(isWorkflowTestTrace({ title: "read_file", payload: "src/main/App.tsx" }), false);
-  assert.equal(isWorkflowTestTrace({ title: "run_shell", payload: "git diff --stat" }), false);
+test("失败工具按真实子命令和结构化动作分类，不从标题或日志猜测", () => {
+  const shell = (command, toolName = "run_shell") =>
+    classifyWorkflowToolOperation(toolName, { command });
+
+  assert.equal(shell("npm install --no-audit"), "install");
+  assert.equal(shell("npm --prefix test install"), "install");
+  assert.equal(shell("pnpm add react"), "install");
+  assert.equal(shell("npm run build"), "build");
+  assert.equal(shell("pnpm --filter web run build:client"), "build");
+  assert.equal(shell("mvn -B -DskipITs=false clean test"), "test");
+  assert.equal(shell("mvn -B test-compile"), "build");
+  assert.equal(shell("npm test -- --runInBand"), "test");
+  assert.equal(shell("python -m pytest -q"), "test");
+  assert.equal(shell("powershell -Command \"npm run build\""), "build");
+  assert.equal(shell("cd renderer && npm run test:unit"), "test");
+  assert.equal(shell("git diff --stat"), "other");
+  assert.equal(shell("custom-verifier --check"), "unknown");
+  assert.equal(shell("npm install && npm run build"), "unknown");
+  assert.equal(classifyWorkflowToolOperation("run_project_action", { actionId: "compile" }), "build");
+  assert.equal(classifyWorkflowToolOperation("run_project_action", { action_id: "test_class" }), "test");
+  assert.equal(classifyWorkflowToolOperation("read_file", { path: "src/main/App.tsx" }), "other");
+  assert.equal(classifyWorkflowToolOperation("custom_mcp", { title: "run tests" }), "unknown");
+  assert.equal(workflowTraceOperationKind({}), "unknown");
+  assert.equal(workflowTraceOperationKind({ operationKind: "build" }), "build");
 });
