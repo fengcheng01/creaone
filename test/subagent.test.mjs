@@ -109,6 +109,66 @@ test('子代理并行运行独立只读对话，结果写入 SSE 与主代理上
   assert.deepEqual(history.filter(event => event.type === 'subagent_completed').map(event => event.payload), completed);
 });
 
+test('六个并行子代理共享供应商后台额度，同一时刻最多三个模型请求', { timeout: 15_000 }, async t => {
+  let active = 0;
+  let peak = 0;
+  const roles = ['甲', '乙', '丙', '丁', '戊', '己'];
+  const { fake, api, route, connect } = await setup(t, async ({ body, task, toolCount, write }) => {
+    if (isSubagent(body)) {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise(resolve => setTimeout(resolve, 60));
+      write({ content: '完成：' + JSON.parse(task).role }, 'stop');
+      active -= 1;
+      return true;
+    }
+    if (!toolCount) writeToolCalls(write, ...roles.map(role => spawn(role, '并行任务')));
+    else write({ content: '六项调研均已完成' }, 'stop');
+    return true;
+  });
+  const live = await connect();
+  await api(route + '/messages', 'POST', { content: '并行执行六项调研' });
+  const events = await collect(live);
+  const completed = events.filter(event => event.type === 'subagent_completed');
+  assert.equal(completed.length, 6);
+  assert.ok(completed.every(event => event.data.ok));
+  assert.equal(peak, 3);
+  assert.equal(fake.contexts.filter(isSubagent).length, 6);
+});
+
+test('子代理等待供应商额度时中止任务会清空队列，不继续发出模型请求', { timeout: 15_000 }, async t => {
+  const threeActive = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  let active = 0;
+  let closedCount = 0;
+  const roles = ['甲', '乙', '丙', '丁', '戊', '己'];
+  const { fake, api, route, connect } = await setup(t, ({ body, res, write }) => {
+    if (isSubagent(body)) {
+      active += 1;
+      res.once('close', () => { if (++closedCount === 3) closed.resolve(); });
+      if (active === 3) threeActive.resolve();
+      return 'hold';
+    }
+    writeToolCalls(write, ...roles.map(role => spawn(role, '等待后中止')));
+    return true;
+  });
+  const aborting = threeActive.promise.then(async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    return api(route + '/abort', 'POST');
+  });
+  const live = await connect();
+  await api(route + '/messages', 'POST', { content: '并行执行六项等待任务' });
+  const events = await collect(live);
+  assert.equal((await aborting).aborted, true);
+  const started = events.filter(event => event.type === 'subagent_started');
+  assert.ok(started.length >= 3 && started.length <= 6);
+  const completed = events.filter(event => event.type === 'subagent_completed');
+  assert.equal(completed.length, started.length);
+  assert.ok(completed.every(event => !event.data.ok && event.data.summary.includes('中止')));
+  assert.equal(fake.contexts.filter(isSubagent).length, 3);
+  await closed.promise;
+});
+
 test('主会话中止会关闭全部在途子代理并记录完成状态', { timeout: 12_000 }, async t => {
   const running = Promise.withResolvers();
   const closed = Promise.withResolvers();

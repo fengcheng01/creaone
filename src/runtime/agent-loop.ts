@@ -28,7 +28,7 @@ import type { ImageAttachment, TextAttachment } from './attachment-prompt.ts';
 import type { HarnessTurnCallbacks, HarnessTurnRequest } from './harnesses/types.ts';
 import { buildMemoryContext } from './memory-context.ts';
 import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './models.ts';
-import type { Models } from './models.ts';
+import type { Models, ModelRequestSlotKind } from './models.ts';
 import { orchestratorTools } from './orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
 import { ApprovalTimeoutError, persistentPermissionGate } from './permission-gate.ts';
@@ -94,6 +94,8 @@ interface Turn {
   projectActions: Set<Promise<unknown>>;
   orchestration?: NativeTurnOptions['orchestration'];
   worker?: NonNullable<HarnessTurnRequest['worker']> & { callbacks: HarnessTurnCallbacks };
+  /** 当前主模型请求占用供应商名额；工具等待后台结果时主动归还，下一步再重新获取。 */
+  releaseModelSlot?: () => void;
 }
 
 interface ActiveTurn {
@@ -236,6 +238,13 @@ export class AgentLoop {
     this.attachments = attachments;
     this.gate = gate ?? persistentPermissionGate(store, publish);
     this.titles = new SessionTitleService({ store, models, publish, signal: this.shutdown.signal });
+  }
+
+  private acquireModelRequestSlot(providerId: string, kind: ModelRequestSlotKind, signal: AbortSignal) {
+    const acquire = (this.models as Partial<Pick<Models, 'acquireRequestSlot'>>).acquireRequestSlot;
+    return acquire
+      ? acquire.call(this.models, providerId, kind, signal)
+      : Promise.resolve(() => {});
   }
 
   isActive(sessionId: string) {
@@ -393,7 +402,7 @@ export class AgentLoop {
       const files = enabled.has('coding-essentials') && (root || worker.mode === 'workspace_write')
         ? new FileTools(root, this.snapshots, sessionId, turnId, snapshot => this.recordSnapshot(sessionId, turnId, snapshot),
           worker.mode === 'workspace_write', worker.worktreeRoot, worker.repoRoot) : undefined;
-      const tools = await this.tools(turn, root, model, enabled, new Set(), files);
+      const tools = await this.tools(turn, root, model, selection.provider.id, enabled, new Set(), files);
       const workerOffice = selection.provider.apiType === 'openai' && tools.office_export_spreadsheet
         ? { openai: { strictJsonSchema: false } } : undefined;
       const workerReasoning = reasoningProviderOptions(selection, request.reasoning);
@@ -401,23 +410,29 @@ export class AgentLoop {
       const workerProviderOptions = (workerOffice || workerReasoning)
         ? { ...(workerOffice ?? {}), ...(workerReasoning ?? {}), ...(Object.keys(workerMergedOpenai).length ? { openai: workerMergedOpenai } : {}) }
         : undefined;
-      const result = streamText({
-        prepareStep: () => {
-          this.usage?.before(request, 'worker');
-          return {};
-        },
-        onStepFinish: ({ usage }) => this.usage?.record(request, 'worker', usage),
-        model, tools, abortSignal: executionSignal, stopWhen: stepCountIs(agentSafetyStepLimit),
-        maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
-        providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
-        system: [this.systemPrompt(session, this.store.workspace(session.workspaceId).rootPath, skills, enabled, [], request.depth), request.systemAppend]
-          .filter(Boolean).join('\n\n'),
-        prompt: request.input.content,
-        onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
-      });
-      for await (const part of result.fullStream) {
-        if (part.type === 'error') throw part.error;
-        if (part.type === 'text-delta') callbacks.emit('text_delta', { delta: part.text });
+      const releaseModelSlot = await this.acquireModelRequestSlot(selection.provider.id, 'background', executionSignal);
+      try {
+        executionSignal.throwIfAborted();
+        const result = streamText({
+          prepareStep: () => {
+            this.usage?.before(request, 'worker');
+            return {};
+          },
+          onStepFinish: ({ usage }) => this.usage?.record(request, 'worker', usage),
+          model, tools, abortSignal: executionSignal, stopWhen: stepCountIs(agentSafetyStepLimit),
+          maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
+          providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
+          system: [this.systemPrompt(session, this.store.workspace(session.workspaceId).rootPath, skills, enabled, [], request.depth), request.systemAppend]
+            .filter(Boolean).join('\n\n'),
+          prompt: request.input.content,
+          onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
+        });
+        for await (const part of result.fullStream) {
+          if (part.type === 'error') throw part.error;
+          if (part.type === 'text-delta') callbacks.emit('text_delta', { delta: part.text });
+        }
+      } finally {
+        releaseModelSlot();
       }
       executionSignal.throwIfAborted();
     } finally {
@@ -548,7 +563,7 @@ export class AgentLoop {
       const maxOutputTokens = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
         ?? resolveDefaultMaxOutputTokens(selection);
       const executedCallIds = new Set<string>();
-      const tools = await this.tools(turn, root, model, enabledPlugins, executedCallIds,
+      const tools = await this.tools(turn, root, model, selection.provider.id, enabledPlugins, executedCallIds,
         enabledPlugins.has('coding-essentials') ? files : undefined);
       const needsLooseSchema = selection.provider.apiType === 'openai' && Object.keys(tools).some(name =>
         name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
@@ -632,6 +647,8 @@ export class AgentLoop {
           let stepText = '';
           let stepReasoning = '';
           let toolCount = 0;
+          let releaseModelSlot = () => {};
+          let releaseTurnSlot: (() => void) | undefined;
           const clearIdleTimeout = () => {
             if (idleTimer !== undefined) {
               clearTimeout(idleTimer);
@@ -647,6 +664,10 @@ export class AgentLoop {
             }, modelIdleTimeoutMs);
           };
           try {
+            releaseModelSlot = await this.acquireModelRequestSlot(selection.provider.id, 'foreground', stepSignal);
+            signal.throwIfAborted();
+            releaseTurnSlot = () => releaseModelSlot();
+            turn.releaseModelSlot = releaseTurnSlot;
             armIdleTimeout();
             const looseSchemaOptions = stepTools && needsLooseSchema ? { openai: { strictJsonSchema: false } } : {};
             const reasoningOptions = reasoningProviderOptions(selection, input.reasoning) ?? {};
@@ -757,6 +778,8 @@ export class AgentLoop {
             }
             throw error;
           } finally {
+            if (turn.releaseModelSlot === releaseTurnSlot) turn.releaseModelSlot = undefined;
+            releaseModelSlot();
             clearIdleTimeout();
           }
         }
@@ -885,7 +908,8 @@ export class AgentLoop {
     ].filter(Boolean).join('\n\n');
   }
 
-  private async tools(turn: Turn, root: string | null, model: ReturnType<Models['connect']>, enabledPlugins: Set<string>,
+  private async tools(turn: Turn, root: string | null, model: ReturnType<Models['connect']>, providerId: string,
+    enabledPlugins: Set<string>,
     executedCallIds: Set<string>, files?: FileTools) {
     const { session, turnId, executionSignal: signal, worker } = turn;
     const shellRoot = root ?? hostHomeDirectory();
@@ -1180,9 +1204,11 @@ export class AgentLoop {
         officeInputs.emit_review_checklist, input => emit({ ...scope, kind: 'review', payload: { ...input, kind: 'review' } }), readOnlyRisk);
     }
     if (!worker) tools.spawn_subagent = define('spawn_subagent', '并行委派独立的只读调研或复核任务', subagentInput, async input => {
+      turn.releaseModelSlot?.();
       const task = runSubagent(model, input, {
         ...scope, root, protectedHome: this.snapshots.home, files: root ? files?.forWorkspace() : undefined, officeEnabled,
         usage: this.usage, signal: AbortSignal.any([signal, turn.subagentController.signal]),
+        acquireSlot: subagentSignal => this.acquireModelRequestSlot(providerId, 'background', subagentSignal),
         started: event => {
           this.store.append(session.id, 'tool', 'subagent_started', event);
           this.publish('subagent_started', event);
@@ -1205,7 +1231,11 @@ export class AgentLoop {
       const { list_agents, dispatch_task, wait_tasks, get_task_output, cancel_task } = actions;
       tools.orchestrator_list_agents = define('orchestrator_list_agents', list_agents.description, list_agents.schema, list_agents.run, readOnlyRisk);
       tools.orchestrator_dispatch_task = define('orchestrator_dispatch_task', dispatch_task.description, dispatch_task.schema, dispatch_task.run, readOnlyRisk);
-      tools.orchestrator_wait_tasks = define('orchestrator_wait_tasks', wait_tasks.description, wait_tasks.schema, wait_tasks.run, readOnlyRisk);
+      tools.orchestrator_wait_tasks = define('orchestrator_wait_tasks', wait_tasks.description, wait_tasks.schema, async input => {
+        // Worker 共享同一供应商额度；等待期间让出主代理请求名额，避免额度被等待者占满。
+        turn.releaseModelSlot?.();
+        return wait_tasks.run(input);
+      }, readOnlyRisk);
       tools.orchestrator_get_task_output = define('orchestrator_get_task_output', get_task_output.description, get_task_output.schema, get_task_output.run, readOnlyRisk);
       tools.orchestrator_cancel_task = define('orchestrator_cancel_task', cancel_task.description, cancel_task.schema, cancel_task.run, readOnlyRisk);
     }

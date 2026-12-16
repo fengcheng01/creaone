@@ -21,6 +21,92 @@ interface ModelSelection {
   provider: ModelProvider;
 }
 
+export type ModelRequestSlotKind = 'foreground' | 'background';
+export interface ModelRequestConcurrency {
+  total: number;
+  background: number;
+}
+
+const defaultModelRequestConcurrency: ModelRequestConcurrency = { total: 4, background: 3 };
+
+type SlotState = {
+  active: number;
+  backgroundActive: number;
+  waiters: Array<{
+    kind: ModelRequestSlotKind;
+    signal: AbortSignal;
+    resolve: (release: () => void) => void;
+    reject: (reason: unknown) => void;
+    abort: () => void;
+  }>;
+};
+
+/** 按供应商限制模型请求；后台任务最多占用 total - 1，始终给主对话保留一个请求名额。 */
+export class ProviderRequestLimiter {
+  private readonly states = new Map<string, SlotState>();
+  readonly limits: ModelRequestConcurrency;
+
+  constructor(limits: Partial<ModelRequestConcurrency> = {}) {
+    const total = Math.max(1, Math.floor(limits.total ?? defaultModelRequestConcurrency.total));
+    this.limits = {
+      total,
+      background: Math.max(1, Math.min(total - 1 || 1, Math.floor(limits.background ?? defaultModelRequestConcurrency.background))),
+    };
+  }
+
+  acquire(providerId: string, kind: ModelRequestSlotKind, signal: AbortSignal): Promise<() => void> {
+    if (signal.aborted) return Promise.reject(signal.reason);
+    return new Promise((resolve, reject) => {
+      const state = this.states.get(providerId) ?? { active: 0, backgroundActive: 0, waiters: [] };
+      this.states.set(providerId, state);
+      const waiter = {
+        kind, signal, resolve, reject,
+        abort: () => {
+          const index = state.waiters.indexOf(waiter);
+          if (index >= 0) state.waiters.splice(index, 1);
+          reject(signal.reason);
+          this.gc(providerId, state);
+        },
+      };
+      state.waiters.push(waiter);
+      signal.addEventListener('abort', waiter.abort, { once: true });
+      this.drain(providerId, state);
+    });
+  }
+
+  private canStart(state: SlotState, kind: ModelRequestSlotKind) {
+    if (state.active >= this.limits.total) return false;
+    return kind === 'foreground' || state.backgroundActive < this.limits.background;
+  }
+
+  private drain(providerId: string, state: SlotState) {
+    for (;;) {
+      // 等待中的主对话优先使用释放出的名额，避免被新派发的后台任务插队。
+      let index = state.waiters.findIndex(waiter => waiter.kind === 'foreground' && this.canStart(state, waiter.kind));
+      if (index < 0) index = state.waiters.findIndex(waiter => waiter.kind === 'background' && this.canStart(state, waiter.kind));
+      if (index < 0) break;
+      const [waiter] = state.waiters.splice(index, 1);
+      waiter.signal.removeEventListener('abort', waiter.abort);
+      state.active += 1;
+      if (waiter.kind === 'background') state.backgroundActive += 1;
+      let released = false;
+      waiter.resolve(() => {
+        if (released) return;
+        released = true;
+        state.active = Math.max(0, state.active - 1);
+        if (waiter.kind === 'background') state.backgroundActive = Math.max(0, state.backgroundActive - 1);
+        this.drain(providerId, state);
+        this.gc(providerId, state);
+      });
+    }
+    this.gc(providerId, state);
+  }
+
+  private gc(providerId: string, state: SlotState) {
+    if (!state.active && !state.waiters.length) this.states.delete(providerId);
+  }
+}
+
 /**
  * 将「思考等级」映射为 AI SDK 的 providerOptions。
  * - OpenAI 系列：reasoningEffort（low/medium/high）
@@ -139,10 +225,16 @@ export class Models {
   private readonly store: Store;
   private readonly host: HostBridge;
   private readonly contextWindows = new Map<string, Map<string, number>>();
+  private readonly requestLimiter: ProviderRequestLimiter;
 
-  constructor(store: Store, host: HostBridge) {
+  constructor(store: Store, host: HostBridge, requestConcurrency: Partial<ModelRequestConcurrency> = {}) {
     this.store = store;
     this.host = host;
+    this.requestLimiter = new ProviderRequestLimiter(requestConcurrency);
+  }
+
+  acquireRequestSlot(providerId: string, kind: ModelRequestSlotKind, signal: AbortSignal) {
+    return this.requestLimiter.acquire(providerId, kind, signal);
   }
 
   select(providerId?: string, modelId?: string): ModelSelection {
