@@ -15,7 +15,8 @@ import {
 import {
   workflowDeliveryEvidence,
   workflowDeliveryMarkdown,
-  type WorkflowDeliveryEvidence
+  type WorkflowDeliveryEvidence,
+  type WorkflowDeliveryEvidenceState
 } from './workflow-delivery.ts';
 
 export type WorkflowPathStatus = 'matched' | 'extra' | 'missing' | 'pending';
@@ -51,6 +52,8 @@ export interface WorkflowTrendEntry {
   createdAt: string;
   durationMs: number | null;
   reworked: boolean;
+  deliveryState: WorkflowDeliveryEvidenceState | 'unverified';
+  delivered: boolean;
 }
 
 export interface WorkflowTrend {
@@ -333,31 +336,13 @@ export function recentWorkflowTrend(selected: WorkflowRun, runs: readonly Workfl
     .slice(0, 10);
   if (recent.length < 2 && otherRuleRuns === 0) return null;
 
-  const entries: WorkflowTrendEntry[] = recent.map(run => {
-    const end = validTimestamp(run.updatedAt);
-    const durationMs = end !== undefined && end >= Date.parse(run.createdAt) ? totalRunDuration(run, end) : null;
-    const reworked = run.stages.some(stage => stage.phase === 'fixing' && stage.status !== 'queued');
-    return {
-      id: run.id,
-      prompt: run.prompt,
-      status: run.status,
-      haltReason: run.haltReason,
-      createdAt: run.createdAt,
-      durationMs,
-      reworked
-    };
-  });
-  const delivered = entries.filter(entry => entry.status === 'completed');
-  const durations = delivered.flatMap(entry => entry.durationMs === null ? [] : [entry.durationMs])
-    .sort((left, right) => left - right);
-  const middle = Math.floor(durations.length / 2);
-  const medianMs = !durations.length ? null : durations.length % 2
-    ? durations[middle] : (durations[middle - 1] + durations[middle]) / 2;
+  const entries = recent.map(trendEntry);
+  const delivered = entries.filter(entry => entry.delivered);
   return {
     entries,
     delivered: delivered.length,
     reworked: entries.filter(entry => entry.reworked).length,
-    medianMs,
+    medianMs: medianDuration(entries),
     longestMs: Math.max(...entries.map(entry => entry.durationMs ?? 0)),
     ruleVersion: shortFingerprint(selectedSignature),
     otherRuleRuns
@@ -376,6 +361,14 @@ function comparableTerminalRuns(selected: WorkflowRun, runs: readonly WorkflowRu
 function trendEntry(run: WorkflowRun): WorkflowTrendEntry {
   const createdAt = Date.parse(run.createdAt);
   const end = validTimestamp(run.updatedAt);
+  const evidence = workflowDeliveryEvidence(run);
+  const assessable = run.reviews.length > 0 || Boolean(run.planApproval) ||
+    run.stages.some(stage => (stage.files?.length ?? 0) > 0);
+  const deliveryState = evidence.state === 'ready'
+    ? 'ready'
+    : run.status === 'completed' && !assessable
+      ? 'unverified'
+      : evidence.state;
   return {
     id: run.id,
     prompt: run.prompt,
@@ -383,12 +376,14 @@ function trendEntry(run: WorkflowRun): WorkflowTrendEntry {
     haltReason: run.haltReason,
     createdAt: run.createdAt,
     durationMs: end !== undefined && end >= createdAt ? totalRunDuration(run, end) : null,
-    reworked: run.stages.some(stage => stage.phase === 'fixing' && stage.status !== 'queued')
+    reworked: run.stages.some(stage => stage.phase === 'fixing' && stage.status !== 'queued'),
+    deliveryState,
+    delivered: run.status === 'completed' && deliveryState !== 'blocked'
   };
 }
 
 function medianDuration(entries: WorkflowTrendEntry[]) {
-  const durations = entries.filter(entry => entry.status === 'completed')
+  const durations = entries.filter(entry => entry.delivered)
     .flatMap(entry => entry.durationMs === null ? [] : [entry.durationMs])
     .sort((left, right) => left - right);
   const middle = Math.floor(durations.length / 2);
@@ -398,7 +393,7 @@ function medianDuration(entries: WorkflowTrendEntry[]) {
 
 function buildRuleVersionGroup(signature: string, runs: WorkflowRun[], current: boolean): WorkflowRuleVersionGroup {
   const entries = runs.slice(0, 10).map(trendEntry);
-  const delivered = entries.filter(entry => entry.status === 'completed').length;
+  const delivered = entries.filter(entry => entry.delivered).length;
   return {
     version: shortFingerprint(signature),
     current,

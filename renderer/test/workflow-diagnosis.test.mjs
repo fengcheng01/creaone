@@ -124,6 +124,88 @@ test("近期趋势只取同会话、同图、同模式最近十次终态，保�
   assert.equal(recentWorkflowTrend(sampleRun(undefined), runs), null);
 });
 
+test("近期趋势只把交付依据齐全或无法重查的历史完成记录计入交付", () => {
+  const graph = sampleGraph();
+  const stages = [
+    {
+      id: "frontend-ready",
+      phase: "implementing",
+      role: "frontend",
+      round: 1,
+      harnessId: "creaone-native",
+      modelId: "primary",
+      status: "completed",
+      summary: "前端已完成",
+      files: [{ filePath: "frontend.txt", additions: 2, deletions: 0 }],
+      changeApplied: true,
+      finishedAt: "2026-12-15T09:04:00.000Z"
+    },
+    {
+      id: "backend-ready",
+      phase: "implementing",
+      role: "backend",
+      round: 1,
+      harnessId: "creaone-native",
+      modelId: "primary",
+      status: "completed",
+      summary: "后端已完成",
+      files: [{ filePath: "backend.txt", additions: 2, deletions: 0 }],
+      changeApplied: true,
+      finishedAt: "2026-12-15T09:04:30.000Z"
+    }
+  ];
+  const review = {
+    round: 1,
+    planVersion: 1,
+    passed: true,
+    summary: "当前版本通过",
+    issues: [],
+    finishedAt: "2026-12-15T09:05:00.000Z"
+  };
+  const approval = {
+    version: 1,
+    digest: "a".repeat(64),
+    approvedAt: "2026-12-15T09:00:00.000Z"
+  };
+  const ready = sampleRun(graph, {
+    id: "ready",
+    planVersion: 1,
+    planApproval: approval,
+    stages,
+    reviews: [review],
+    createdAt: "2026-12-15T09:00:00.000Z",
+    updatedAt: "2026-12-15T09:05:00.000Z"
+  });
+  const blocked = sampleRun(graph, {
+    id: "blocked",
+    planVersion: 2,
+    planApproval: approval,
+    stages,
+    reviews: [review],
+    createdAt: "2026-12-15T09:01:00.000Z",
+    updatedAt: "2026-12-15T09:06:00.000Z"
+  });
+  const legacy = sampleRun(graph, {
+    id: "legacy",
+    createdAt: "2026-12-15T09:02:00.000Z",
+    updatedAt: "2026-12-15T09:07:00.000Z"
+  });
+  const selected = sampleRun(graph, { id: "selected", status: "reviewing" });
+  const trend = recentWorkflowTrend(selected, [ready, blocked, legacy]);
+
+  const readyEntry = trend.entries.find(entry => entry.id === "ready");
+  const blockedEntry = trend.entries.find(entry => entry.id === "blocked");
+  const legacyEntry = trend.entries.find(entry => entry.id === "legacy");
+  assert.equal(readyEntry?.deliveryState, "ready");
+  assert.equal(readyEntry?.delivered, true);
+  assert.equal(blockedEntry?.deliveryState, "blocked");
+  assert.equal(blockedEntry?.delivered, false);
+  assert.equal(legacyEntry?.deliveryState, "unverified");
+  assert.equal(legacyEntry?.delivered, true);
+  assert.equal(trend.delivered, 2);
+  assert.equal(trend.medianMs, 300_000);
+});
+
 test("返工按任务去重，交付中位数排除异常时间、熔断、失败和取消", () => {
   const graph = sampleGraph();
   const stage = stageFactory();

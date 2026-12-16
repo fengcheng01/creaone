@@ -112,6 +112,8 @@ test("审测问题与测试失败从原始输出中独立展示，横幅可直�
   assert.match(drawerSource, /<details className="studio-raw-output">/u);
   assert.match(diagnosisSource, /<TimingBreakdown timing=\{diagnosis\.timing\}/u);
   assert.match(diagnosisSource, /最近一轮审测问题/u);
+  assert.match(diagnosisSource, /entry\.status === "completed" && entry\.deliveryState === "blocked"/u);
+  assert.match(diagnosisSource, /run-trend-delivery-gap[\s\S]*依据有缺口/u);
   assert.match(issueListSource, /workflow-issue-panel/u);
   assert.match(issueListSource, /修复建议/u);
 });

@@ -11517,6 +11517,13 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .run-trend-row[aria-current] { border-color: var(--accent); background: var(--accent-soft); }
 .run-trend-prompt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text-primary); font-size: 12px; }
 .run-trend-meta { grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.run-trend-delivery-gap {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-weight: 600;
+}
 .run-trend-track { grid-column: 1 / -1; background: var(--bg-muted); height: 4px; border-radius: 3px; }
 .run-trend-track i { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .run-compare {

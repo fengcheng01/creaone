@@ -157,6 +157,14 @@ function RunTrend({ run, sessionRuns, onSelectRun }: RunDiagnosisPanelProps) {
               <span className="run-trend-meta">
                 <time dateTime={entry.createdAt}>{trendTime.format(new Date(entry.createdAt))}</time>
                 <span className={`workflow-status-pill tone-${meta.tone}`}>{meta.label}</span>
+                {entry.status === "completed" && entry.deliveryState === "blocked" && (
+                  <span
+                    className="run-trend-delivery-gap"
+                    title="运行状态已结束，但计划、角色或审测依据不完整；该记录不计入交付数。"
+                  >
+                    依据有缺口
+                  </span>
+                )}
                 {entry.reworked && <span>有返工</span>}
               </span>
               <span className="run-trend-track" aria-hidden="true"><i style={{ width: width + "%" }} /></span>
