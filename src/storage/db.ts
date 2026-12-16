@@ -993,6 +993,35 @@ export class Store extends DatabaseConnection {
     `;
     const cteParams = [interruptedWorkflow, from, generatedAt, from, generatedAt];
     const searchWhere = searchTerms.map(() => 'AND instr(searchText, ?) > 0').join(' ');
+    const snapshotTable = 'task_history_snapshot';
+    this.run(`DROP TABLE IF EXISTS temp.${snapshotTable}`);
+    try {
+      this.run(`
+        CREATE TEMP TABLE ${snapshotTable} AS
+        ${historyCte}
+        SELECT ${historyColumns}
+        FROM task_history
+        WHERE 1=1 ${searchWhere}`,
+      ...cteParams, ...searchTerms);
+      return this.readTaskHistorySnapshot(
+        snapshotTable, range, at, before, normalizedQuery, status, limit, from, generatedAt
+      );
+    } finally {
+      this.run(`DROP TABLE IF EXISTS temp.${snapshotTable}`);
+    }
+  }
+
+  private readTaskHistorySnapshot(
+    snapshotTable: string,
+    range: TaskHistoryRange,
+    at: number,
+    before: TaskHistoryCursor | undefined,
+    normalizedQuery: string,
+    status: TaskHistoryStatus | 'all',
+    limit: number,
+    from: string,
+    generatedAt: string
+  ): TaskHistory {
     const validUsage = `usageJson IS NOT NULL AND json_valid(usageJson) AND json_type(usageJson)='object'`;
     const usageNumber = (field: string) => `CASE
       WHEN ${validUsage} AND json_type(usageJson, '$.${field}') IN ('integer','real')
@@ -1011,16 +1040,13 @@ export class Store extends DatabaseConnection {
       tokens: number;
       partial: number;
     }>(`
-      ${historyCte}
       SELECT status, count(*) AS count,
         SUM(${measuredExpr}) AS measured,
         SUM(${usageNumber('calls')}) AS calls,
         SUM(${tokensExpr}) AS tokens,
         MAX(CASE WHEN ${usageNumber('partialCalls')} <> 0 THEN 1 ELSE 0 END) AS partial
-      FROM task_history
-      WHERE 1=1 ${searchWhere}
-      GROUP BY status`,
-    ...cteParams, ...searchTerms);
+      FROM ${snapshotTable}
+      GROUP BY status`);
     const validStatusRows = statusRows.filter(row => isTaskHistoryStatus(row.status));
     const counts = { all: 0, completed: 0, failed: 0, interrupted: 0, cancelled: 0 };
     for (const row of validStatusRows) {
@@ -1057,18 +1083,17 @@ export class Store extends DatabaseConnection {
     const selectedStatusParams = status === 'all' ? [] : [status];
     if (summary.completed) {
       const medianRow = this.get<{ medianMs: number | null }>(`
-        ${historyCte}
         SELECT avg(elapsedMs) AS medianMs
         FROM (
           SELECT ${elapsedExpr} AS elapsedMs,
             ROW_NUMBER() OVER (ORDER BY ${elapsedExpr}) AS rowNumber,
             COUNT(*) OVER() AS rowCount
-          FROM task_history
-          WHERE 1=1 ${selectedStatusWhere} ${searchWhere}
+          FROM ${snapshotTable}
+          WHERE 1=1 ${selectedStatusWhere}
             AND ${elapsedExpr} IS NOT NULL
         )
         WHERE rowNumber IN ((rowCount + 1) / 2, (rowCount + 2) / 2)`,
-      ...cteParams, ...selectedStatusParams, ...searchTerms);
+      ...selectedStatusParams);
       const medianMs = medianRow?.medianMs === null || medianRow?.medianMs === undefined
         ? null : Number(medianRow.medianMs);
       summary.medianMs = medianMs !== null && Number.isFinite(medianMs) ? medianMs : null;
@@ -1084,7 +1109,6 @@ export class Store extends DatabaseConnection {
       tokens: number;
       medianMs: number | null;
     }>(`
-      ${historyCte}
       SELECT bucket,
         COUNT(*) AS taskCount,
         SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed,
@@ -1110,13 +1134,13 @@ export class Store extends DatabaseConnection {
             status,
             ${tokensExpr} AS tokens,
             ${elapsedExpr} AS elapsedMs
-          FROM task_history
-          WHERE 1=1 ${selectedStatusWhere} ${searchWhere}
+          FROM ${snapshotTable}
+          WHERE 1=1 ${selectedStatusWhere}
         )
       )
       GROUP BY bucket
       ORDER BY bucket`,
-    ...cteParams, trendLayout.startMs, trendLayout.spanMs, ...selectedStatusParams, ...searchTerms);
+    trendLayout.startMs, trendLayout.spanMs, ...selectedStatusParams);
     const trendByBucket = new Map(trendRows.map(row => [Number(row.bucket), row]));
     const trend: TaskHistoryTrendPoint[] = trendLayout.buckets.map(bucket => {
       const row = trendByBucket.get(Number(bucket.key));
@@ -1152,15 +1176,12 @@ export class Store extends DatabaseConnection {
       ? 'AND (updatedAt < ? OR (updatedAt = ? AND id < ?))'
       : '';
     const rows = this.all<HistoryRow>(`
-      ${historyCte}
-      SELECT ${historyColumns}
-      FROM task_history
-      WHERE 1=1 ${statusWhere} ${searchWhere} ${cursorWhere}
+      SELECT *
+      FROM ${snapshotTable}
+      WHERE 1=1 ${statusWhere} ${cursorWhere}
       ORDER BY updatedAt DESC, id DESC
       LIMIT ?`,
-    ...cteParams,
     ...(status === 'all' ? [] : [status]),
-    ...searchTerms,
     ...(before ? [before.updatedAt, before.updatedAt, before.id] : []),
     limit + 1);
     const truncated = rows.length > limit;
