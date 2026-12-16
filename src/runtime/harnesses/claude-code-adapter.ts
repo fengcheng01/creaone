@@ -280,20 +280,33 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         return allowed;
       },
     });
+    let pendingSessionId = '';
     for await (const value of run) {
       request.signal.throwIfAborted();
       const event = object(value);
-      if (!delivered && ['stream_event', 'assistant', 'user', 'result'].includes(string(event.type))) {
+      const externalId = string(event.session_id);
+      if (externalId) pendingSessionId = externalId;
+      const stream = object(event.event);
+      // system 帧或带 session_id 的错误终帧只能证明进程建立过连接。只有协议给出实际消费输入的
+      // 证据后才确认送达；否则 num_turns=0 的错误会错误消耗待交接内容并推进同步游标。
+      const acceptanceEvidence =
+        event.type === 'assistant' || event.type === 'user' ||
+        (event.type === 'stream_event' && (
+          stream.type === 'message_start' || ['text_delta', 'thinking_delta'].includes(string(object(stream.delta).type))
+        )) ||
+        (event.type === 'result' && (
+          (!event.is_error && event.subtype === 'success') ||
+          (typeof event.num_turns === 'number' && event.num_turns > 0)
+        ));
+      if (!delivered && acceptanceEvidence) {
         delivered = true;
         callbacks.delivered?.();
       }
-      const externalId = string(event.session_id);
-      if (externalId && sessionId !== externalId) {
-        callbacks.bind(externalId);
-        sessionId = externalId;
+      if (delivered && pendingSessionId && sessionId !== pendingSessionId) {
+        callbacks.bind(pendingSessionId);
+        sessionId = pendingSessionId;
       }
       if (event.type === 'stream_event') {
-        const stream = object(event.event);
         if (stream.type === 'message_start') {
           resetMessageState(string(object(stream.message).id));
         }
