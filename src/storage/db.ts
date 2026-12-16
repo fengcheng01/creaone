@@ -18,7 +18,7 @@ import type {
 import { ApiError } from '../shared/errors.ts';
 import {
   TASK_HISTORY_EXPORT_MAX_BYTES, TASK_HISTORY_EXPORT_MAX_RECORDS, TASK_HISTORY_PAGE_SIZE,
-  encodeTaskHistoryCursor, isTaskHistoryStatus, normalizeTaskHistoryQuery, parseTaskHistoryCursor,
+  encodeTaskHistoryCursor, isTaskHistoryStatus, normalizeTaskHistoryQuery,
   taskHistoryCsvHeader, taskHistoryCsvRow, taskHistoryRangeMs, taskHistorySearchTerms,
   taskHistoryTrendLayout, taskIssueLabels, type TaskHistoryCursor,
 } from '../../common/task-history.ts';
@@ -46,6 +46,25 @@ export interface TaskHistoryCsvResult {
   truncated: boolean;
   generatedAt: string;
 }
+
+type TaskHistoryRow = {
+  id: string;
+  sessionId: string;
+  sessionTitle: string;
+  workspaceName: string;
+  turnId: string;
+  prompt: string | null;
+  status: TaskHistoryStatus;
+  updatedAt: string;
+  usageJson: string | null;
+  workflowId: string | null;
+  workflowStatus: WorkflowRunStatus | null;
+  round: number | null;
+  message: string | null;
+  eventType: string | null;
+  interrupted: number | null;
+  limited: number | null;
+};
 
 // 出错文本可能包含命令或本地路径。活动列表只返回归类。
 function activityIssue(message: string | null, workflow: boolean): SessionActivity['issue'] {
@@ -880,7 +899,24 @@ export class Store extends DatabaseConnection {
     if (before && (before.query !== normalizedQuery || before.status !== status)) {
       throw new ApiError(40001, '任务历史分页筛选条件不匹配');
     }
-    const limit = TASK_HISTORY_PAGE_SIZE;
+    return this.withTaskHistorySnapshot(range, at, normalizedQuery, (snapshotTable, from, generatedAt) =>
+      this.readTaskHistorySnapshot(
+        snapshotTable, range, at, before, normalizedQuery, status,
+        TASK_HISTORY_PAGE_SIZE, from, generatedAt
+      )
+    );
+  }
+
+  /**
+   * 生成一次连接级临时快照，供统计、分页与 CSV 导出复用。
+   * 快照在回调结束后立即删除，不落盘，也不跨连接共享。
+   */
+  private withTaskHistorySnapshot<T>(
+    range: TaskHistoryRange,
+    at: number,
+    normalizedQuery: string,
+    read: (snapshotTable: string, from: string, generatedAt: string) => T
+  ): T {
     const fromMs = at - taskHistoryRangeMs[range];
     const from = new Date(fromMs).toISOString();
     const generatedAt = new Date(at).toISOString();
@@ -1003,12 +1039,62 @@ export class Store extends DatabaseConnection {
         FROM task_history
         WHERE 1=1 ${searchWhere}`,
       ...cteParams, ...searchTerms);
-      return this.readTaskHistorySnapshot(
-        snapshotTable, range, at, before, normalizedQuery, status, limit, from, generatedAt
-      );
+      return read(snapshotTable, from, generatedAt);
     } finally {
       this.run(`DROP TABLE IF EXISTS temp.${snapshotTable}`);
     }
+  }
+
+  private taskHistoryRecord(row: TaskHistoryRow): TaskHistoryRecord {
+    const workflow = Boolean(row.workflowId);
+    const issue = row.status === 'interrupted' ? 'interrupted'
+      : row.status !== 'failed' ? undefined
+        : !workflow && row.limited ? 'steps' : activityIssue(row.message, workflow);
+    const usage = activityUsage(row.usageJson);
+    return {
+      id: row.id,
+      sessionId: row.sessionId,
+      sessionTitle: row.sessionTitle,
+      workspaceName: row.workspaceName,
+      promptExcerpt: promptExcerpt(row.prompt),
+      turnId: row.turnId,
+      status: row.status,
+      updatedAt: row.updatedAt,
+      ...(row.workflowId && row.workflowStatus ? {
+        workflowId: row.workflowId, workflowStatus: row.workflowStatus, round: row.round ?? 0
+      } : {}),
+      ...(issue ? { issue } : {}),
+      ...(usage ? { usage } : {})
+    };
+  }
+
+  /** 在已生成的快照上读取一页记录，导出与常规分页共用同一排序和游标边界。 */
+  private readTaskHistoryRows(
+    snapshotTable: string,
+    status: TaskHistoryStatus | 'all',
+    before: TaskHistoryCursor | undefined,
+    limit: number
+  ): { records: TaskHistoryRecord[]; truncated: boolean; last?: TaskHistoryRow } {
+    const statusWhere = status === 'all' ? '' : 'AND status=?';
+    const cursorWhere = before
+      ? 'AND (updatedAt < ? OR (updatedAt = ? AND id < ?))'
+      : '';
+    const rows = this.all<TaskHistoryRow>(`
+      SELECT *
+      FROM ${snapshotTable}
+      WHERE 1=1 ${statusWhere} ${cursorWhere}
+      ORDER BY updatedAt DESC, id DESC
+      LIMIT ?`,
+    ...(status === 'all' ? [] : [status]),
+    ...(before ? [before.updatedAt, before.updatedAt, before.id] : []),
+    limit + 1);
+    const truncated = rows.length > limit;
+    const pageRows = rows.slice(0, limit);
+    return {
+      records: pageRows.map(row => this.taskHistoryRecord(row)),
+      truncated,
+      last: pageRows.at(-1)
+    };
   }
 
   private readTaskHistorySnapshot(
@@ -1164,58 +1250,14 @@ export class Store extends DatabaseConnection {
       };
     });
 
-    type HistoryRow = {
-      id: string; sessionId: string; sessionTitle: string; workspaceName: string;
-      turnId: string; prompt: string | null; status: TaskHistoryStatus; updatedAt: string;
-      usageJson: string | null; workflowId: string | null; workflowStatus: WorkflowRunStatus | null;
-      round: number | null; message: string | null; eventType: string | null;
-      interrupted: number | null; limited: number | null;
-    };
-    const statusWhere = status === 'all' ? '' : 'AND status=?';
-    const cursorWhere = before
-      ? 'AND (updatedAt < ? OR (updatedAt = ? AND id < ?))'
-      : '';
-    const rows = this.all<HistoryRow>(`
-      SELECT *
-      FROM ${snapshotTable}
-      WHERE 1=1 ${statusWhere} ${cursorWhere}
-      ORDER BY updatedAt DESC, id DESC
-      LIMIT ?`,
-    ...(status === 'all' ? [] : [status]),
-    ...(before ? [before.updatedAt, before.updatedAt, before.id] : []),
-    limit + 1);
-    const truncated = rows.length > limit;
-    const pageRows = rows.slice(0, limit);
-    const records: TaskHistoryRecord[] = pageRows.map(row => {
-      const workflow = Boolean(row.workflowId);
-      const issue = row.status === 'interrupted' ? 'interrupted'
-        : row.status !== 'failed' ? undefined
-          : !workflow && row.limited ? 'steps' : activityIssue(row.message, workflow);
-      const usage = activityUsage(row.usageJson);
-      return {
-        id: row.id,
-        sessionId: row.sessionId,
-        sessionTitle: row.sessionTitle,
-        workspaceName: row.workspaceName,
-        promptExcerpt: promptExcerpt(row.prompt),
-        turnId: row.turnId,
-        status: row.status,
-        updatedAt: row.updatedAt,
-        ...(row.workflowId && row.workflowStatus ? {
-          workflowId: row.workflowId, workflowStatus: row.workflowStatus, round: row.round ?? 0
-        } : {}),
-        ...(issue ? { issue } : {}),
-        ...(usage ? { usage } : {})
-      };
-    });
+    const page = this.readTaskHistoryRows(snapshotTable, status, before, limit);
     const history: TaskHistory = {
       range, from, generatedAt, query: normalizedQuery, status, counts,
-      summary, trend, truncated, records
+      summary, trend, truncated: page.truncated, records: page.records
     };
-    const last = pageRows.at(-1);
-    if (truncated && last) {
+    if (page.truncated && page.last) {
       history.nextBefore = encodeTaskHistoryCursor({
-        range, at, updatedAt: last.updatedAt, id: last.id,
+        range, at, updatedAt: page.last.updatedAt, id: page.last.id,
         query: normalizedQuery, status
       });
     }
@@ -1238,42 +1280,52 @@ export class Store extends DatabaseConnection {
       TASK_HISTORY_EXPORT_MAX_BYTES,
       limits.maxBytes ?? TASK_HISTORY_EXPORT_MAX_BYTES
     ));
-    const header = taskHistoryCsvHeader();
-    const chunks = [header];
-    let bytes = Buffer.byteLength(header);
-    let records = 0;
-    let total = 0;
-    let cursor: TaskHistoryCursor | undefined;
-    let stopped = false;
-    while (!stopped) {
-      const page = this.taskHistory(range, at, cursor, query, status);
-      if (!cursor) total = status === 'all' ? page.counts.all : page.counts[status];
-      for (const record of page.records) {
-        if (records >= maxRecords) {
-          stopped = true;
-          break;
+    if (status !== 'all' && !isTaskHistoryStatus(status)) throw new ApiError(40001, '任务历史状态筛选无效');
+    const normalizedQuery = normalizeTaskHistoryQuery(query);
+    return this.withTaskHistorySnapshot(range, at, normalizedQuery,
+      (snapshotTable, _from, generatedAt) => {
+        const statusWhere = status === 'all' ? '' : 'WHERE status=?';
+        const total = Number(this.get<{ total: number }>(
+          `SELECT count(*) AS total FROM ${snapshotTable} ${statusWhere}`,
+          ...(status === 'all' ? [] : [status])
+        )?.total ?? 0);
+        const header = taskHistoryCsvHeader();
+        const chunks = [header];
+        let bytes = Buffer.byteLength(header);
+        let records = 0;
+        let cursor: TaskHistoryCursor | undefined;
+        let stopped = false;
+        while (!stopped) {
+          const page = this.readTaskHistoryRows(snapshotTable, status, cursor, TASK_HISTORY_PAGE_SIZE);
+          for (const record of page.records) {
+            if (records >= maxRecords) {
+              stopped = true;
+              break;
+            }
+            const row = taskHistoryCsvRow(record);
+            const rowBytes = Buffer.byteLength(row);
+            if (bytes + rowBytes > maxBytes) {
+              stopped = true;
+              break;
+            }
+            chunks.push(row);
+            bytes += rowBytes;
+            records++;
+          }
+          if (stopped || !page.truncated || !page.last) break;
+          cursor = {
+            range, at, updatedAt: page.last.updatedAt, id: page.last.id,
+            query: normalizedQuery, status
+          };
         }
-        const row = taskHistoryCsvRow(record);
-        const rowBytes = Buffer.byteLength(row);
-        if (bytes + rowBytes > maxBytes) {
-          stopped = true;
-          break;
-        }
-        chunks.push(row);
-        bytes += rowBytes;
-        records++;
-      }
-      if (stopped || !page.nextBefore) break;
-      cursor = parseTaskHistoryCursor(page.nextBefore) ?? undefined;
-      if (!cursor) break;
-    }
-    return {
-      csv: chunks.join(''),
-      records,
-      total,
-      truncated: records < total,
-      generatedAt: new Date(at).toISOString()
-    };
+        return {
+          csv: chunks.join(''),
+          records,
+          total,
+          truncated: records < total,
+          generatedAt
+        };
+      });
   }
 
   unfinishedTurns() {

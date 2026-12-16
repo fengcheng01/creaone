@@ -61,12 +61,32 @@ try {
       maxMs: round(Math.max(...samples))
     };
   };
+  const measureExport = () => {
+    const maxRecords = Math.min(count, 20_000);
+    store.taskHistoryCsv('30d', now, 'maven', 'all', { maxRecords });
+    const samples = [];
+    for (let index = 0; index < runs; index++) {
+      const started = performance.now();
+      const exported = store.taskHistoryCsv('30d', now, 'maven', 'all', { maxRecords });
+      samples.push(performance.now() - started);
+      assert.equal(exported.records, maxRecords);
+      assert.equal(exported.total, count);
+      assert.equal(exported.truncated, maxRecords < count);
+    }
+    return {
+      records: maxRecords,
+      medianMs: percentile(samples, 0.5),
+      p95Ms: percentile(samples, 0.95),
+      maxMs: round(Math.max(...samples))
+    };
+  };
   const result = {
     tasks: count,
     runs,
     all: measure('', 'all'),
     search: measure('maven', 'all'),
-    filtered: measure('maven', 'failed')
+    filtered: measure('maven', 'failed'),
+    export: measureExport()
   };
   console.log(process.platform, process.arch, process.versions.node, JSON.stringify(result));
 } finally {

@@ -412,6 +412,11 @@ test('任务历史 CSV 跨全部分页导出，并按筛选结果和容量上限
   assert.deepEqual([limited.records, limited.total, limited.truncated], [3, 205, true]);
   assert.equal(limited.csv.trimEnd().split('\r\n').length, 4);
 
+  const empty = store.taskHistoryCsv('24h', now, 'maven', 'all', { maxRecords: 0 });
+  assert.deepEqual([empty.records, empty.total, empty.truncated], [0, 205, true]);
+  assert.equal(empty.csv, taskHistoryCsvHeader());
+  assert.throws(() => store.taskHistoryCsv('24h', now, 'maven', 'invalid'), /状态筛选无效/u);
+
   const firstRecord = store.taskHistory('24h', now, undefined, 'maven').records[0];
   const headerBytes = Buffer.byteLength(taskHistoryCsvHeader());
   const rowBytes = Buffer.byteLength(taskHistoryCsvRow(firstRecord));
@@ -420,4 +425,30 @@ test('任务历史 CSV 跨全部分页导出，并按筛选结果和容量上限
   });
   assert.deepEqual([byteLimited.records, byteLimited.total, byteLimited.truncated], [0, 205, true]);
   assert.equal(byteLimited.csv, taskHistoryCsvHeader());
+});
+
+test('任务历史 CSV 导出复用单次查询快照并跨多页保持顺序', t => {
+  const store = fixture(t);
+  const session = store.createSession({ workspaceId: 'personal', title: 'Maven 快照导出历史' });
+  const now = Date.parse('2026-12-15T12:00:00.000Z');
+  store.transaction(() => {
+    for (let index = 0; index < 450; index++) {
+      appendTurn(store, session.id, 'snapshot-export-' + index, '快照导出任务 ' + index,
+        'turn_completed', { finishReason: 'stop' }, now - index * 1000);
+    }
+  });
+  const originalSnapshot = store.withTaskHistorySnapshot;
+  let snapshotBuilds = 0;
+  store.withTaskHistorySnapshot = function (...args) {
+    snapshotBuilds++;
+    return originalSnapshot.apply(this, args);
+  };
+  const exported = store.taskHistoryCsv('24h', now, 'maven');
+  store.withTaskHistorySnapshot = originalSnapshot;
+  assert.equal(snapshotBuilds, 1);
+  assert.deepEqual([exported.records, exported.total, exported.truncated], [450, 450, false]);
+  const lines = exported.csv.trimEnd().split('\r\n');
+  assert.equal(lines.length, 451);
+  assert.match(lines[1], /快照导出任务 0/u);
+  assert.match(lines.at(-1), /快照导出任务 449/u);
 });
