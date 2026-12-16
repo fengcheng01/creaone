@@ -379,10 +379,36 @@ export function upsertWorkflowRun(
   nextRun: WorkflowRun
 ): WorkflowRun[] {
   const exists = runs.some((item) => item.id === nextRun.id);
+  const current = runs.find((item) => item.id === nextRun.id);
+  if (
+    current &&
+    current.sessionId !== nextRun.sessionId
+  ) return [...runs];
+  if (
+    current &&
+    current.revision !== undefined &&
+    nextRun.revision !== undefined &&
+    nextRun.revision < current.revision
+  ) return [...runs];
   const merged = exists
     ? runs.map((item) => (item.id === nextRun.id ? nextRun : item))
     : [nextRun, ...runs];
   return [...merged].sort((a, b) => parseTimeMs(b.createdAt) - parseTimeMs(a.createdAt));
+}
+
+/** 全量回源也逐条按版本合并，旧快照不能覆盖已经先到的终态。 */
+export function mergeWorkflowRunLists(
+  current: readonly WorkflowRun[],
+  incoming: readonly WorkflowRun[],
+  sessionId: string | null | undefined
+): WorkflowRun[] {
+  if (!sessionId) return [];
+  let merged = current.filter((run) => run.sessionId === sessionId);
+  for (const run of incoming) {
+    if (run.sessionId !== sessionId) continue;
+    merged = upsertWorkflowRun(merged, run);
+  }
+  return merged;
 }
 
 /** 将轨迹增量合入当前运行；版本断档时由调用方回源完整列表，避免在旧快照上继续拼补。 */

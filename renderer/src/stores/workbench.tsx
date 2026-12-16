@@ -190,6 +190,7 @@ import {
   buildWorkflowCheckpointSyncState,
   filterWorkflowRunsBySession,
   hasActiveWorkflowRun,
+  mergeWorkflowRunLists,
   normalizeOrchestrationProfile,
   shouldRefreshCheckpointsOnWorkflowUpdate,
   triggerMarkdownDownload,
@@ -856,6 +857,17 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const workflowCheckpointSyncRef = useRef<Record<string, WorkflowCheckpointSyncState>>({});
   const sessionWorkflowsRef = useRef<WorkflowRun[]>([]);
   sessionWorkflowsRef.current = sessionWorkflows;
+  const commitWorkflowRuns = useCallback((
+    sessionId: string,
+    incoming: readonly WorkflowRun[]
+  ) => {
+    if (activeSessionIdRef.current !== sessionId) return;
+    setSessionWorkflows((prev) => {
+      const next = mergeWorkflowRunLists(prev, incoming, sessionId);
+      sessionWorkflowsRef.current = next;
+      return next;
+    });
+  }, []);
   const workflowResyncRef = useRef<Set<string>>(new Set());
   const sessionDetailRequestRef = useRef(0);
 
@@ -1419,7 +1431,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setSnapshots(snaps);
       setCheckpoints(cps);
       setSessionTasks(tasks);
-      setSessionWorkflows(workflows);
+      setSessionWorkflows((prev) => {
+        const next = mergeWorkflowRunLists(prev, workflows, sessionId);
+        sessionWorkflowsRef.current = next;
+        return next;
+      });
       setTaskProgressMap({});
       setTablePreviews(previews.tables);
       setReviewChecklists(previews.reviews);
@@ -2333,9 +2349,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         void apiClient
           .listSessionWorkflows(p.sessionId)
           .then((list) => {
-            if (activeSessionIdRef.current !== p.sessionId) return;
-            sessionWorkflowsRef.current = list;
-            setSessionWorkflows(list);
+            commitWorkflowRuns(p.sessionId, list);
           })
           .catch(() => {})
           .finally(() => workflowResyncRef.current.delete(p.runId));
@@ -2354,6 +2368,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (streamBatchRef.current === streamBatch) streamBatchRef.current = null;
     };
   }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, syncPendingApprovals, loadUsage, updateUsage,
+    commitWorkflowRuns,
     pushToast, bumpLocalStreamRate, mergeSessionsStats, appendTurnInstruction, markPendingApprovalsChanged]);
 
   /** 页面恢复焦点或主进程报告审批变化时补拉权威列表，覆盖后台事件遗漏。 */
@@ -4375,7 +4390,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       try {
         const run = await apiClient.startWorkflow(targetSessionId, input);
-        setSessionWorkflows((prev) => upsertWorkflowRun(prev, run));
+        commitWorkflowRuns(targetSessionId, [run]);
         pushToast("已启动多 Agent 闭环编排流水线");
         return run;
       } catch (err) {
@@ -4389,6 +4404,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       activeScene,
       activeSessionId,
       activeWorkspaceId,
+      commitWorkflowRuns,
       createSession,
       pushToast,
       sessionWorkflows,
@@ -4436,7 +4452,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (runId: string, role: string, input: WorkflowRetryStageInput): Promise<WorkflowRun | null> => {
       try {
         const { run, retryError } = await apiClient.retryWorkflowStage(runId, role, input);
-        setSessionWorkflows((prev) => upsertWorkflowRun(prev, run));
+        commitWorkflowRuns(run.sessionId, [run]);
         // 重跑失败不会改写运行原有的终态与失败原因，结果只能靠这里提示。
         if (retryError) pushToast(`重跑未完成，已保留原来的运行状态：${retryError}`, "error");
         else pushToast("已重跑该阶段");
@@ -4447,7 +4463,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return null;
       }
     },
-    [pushToast]
+    [commitWorkflowRuns, pushToast]
   );
 
   /** 从当前进度继续流水线（重跑审测→返工→交付）；extraRounds>0 时先提高审测轮次上限 */
@@ -4455,7 +4471,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (runId: string, extraRounds = 0): Promise<WorkflowRun | null> => {
       try {
         const run = await apiClient.continueWorkflow(runId, extraRounds);
-        setSessionWorkflows((prev) => upsertWorkflowRun(prev, run));
+        commitWorkflowRuns(run.sessionId, [run]);
         pushToast(extraRounds > 0 ? `已提高审测轮次上限（+${extraRounds}）并继续流水线` : "已继续流水线（审测→返工→交付）");
         return run;
       } catch (err) {
@@ -4464,7 +4480,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return null;
       }
     },
-    [pushToast]
+    [commitWorkflowRuns, pushToast]
   );
 
   /** 恢复运行时退出中断的流水线，复用已完成阶段并重新执行必要确认 */
@@ -4472,7 +4488,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (runId: string): Promise<WorkflowRun | null> => {
       try {
         const run = await apiClient.recoverWorkflow(runId);
-        setSessionWorkflows((prev) => upsertWorkflowRun(prev, run));
+        commitWorkflowRuns(run.sessionId, [run]);
         pushToast("已核对已完成阶段，正在从中断处恢复流水线");
         return run;
       } catch (err) {
@@ -4481,7 +4497,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return null;
       }
     },
-    [pushToast]
+    [commitWorkflowRuns, pushToast]
   );
 
   /** 审批规划结果（确认继续、补充意见重规划或取消） */
@@ -4489,7 +4505,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (runId: string, input: ApproveWorkflowInput): Promise<WorkflowRun | null> => {
       try {
         const run = await apiClient.approveWorkflow(runId, input);
-        setSessionWorkflows((prev) => upsertWorkflowRun(prev, run));
+        commitWorkflowRuns(run.sessionId, [run]);
         if (input.decision === "approve") {
           pushToast("已确认规划方案，开始进入编码实现阶段");
         } else if (input.decision === "revise") {
@@ -4504,7 +4520,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return null;
       }
     },
-    [pushToast]
+    [commitWorkflowRuns, pushToast]
   );
 
   /** 中止运行中或等待中的流水线并清理残留 Worktree */
@@ -4512,7 +4528,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (runId: string): Promise<boolean> => {
       try {
         const res = await apiClient.abortWorkflow(runId);
-        setSessionWorkflows((prev) => upsertWorkflowRun(prev, res.run));
+        commitWorkflowRuns(res.run.sessionId, [res.run]);
         pushToast(res.aborted ? "已中止编排流水线并清理临时 Worktree" : "流水线当前已结束");
         return res.aborted;
       } catch (err) {
@@ -4521,7 +4537,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
     },
-    [pushToast]
+    [commitWorkflowRuns, pushToast]
   );
 
   /** 导出流水线报告 Markdown 并触发浏览器本地下载（绝不写入目标业务仓库） */

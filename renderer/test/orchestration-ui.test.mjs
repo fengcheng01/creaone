@@ -14,6 +14,7 @@ import {
   applyWorkflowRunDelta,
   filterWorkflowRunsBySession,
   hasActiveWorkflowRun,
+  mergeWorkflowRunLists,
   normalizeOrchestrationProfile,
   parseOrchestrateCommand,
   resolveMatchingPresetId,
@@ -330,4 +331,15 @@ test("运行轨迹增量按版本只替换变化阶段，版本断档或阶段�
   assert.equal(applyWorkflowRunDelta([base], { runId: base.id, revision: 9, stages: [changed] }).gap, true);
   assert.equal(applyWorkflowRunDelta([base], { runId: "missing", revision: 8, stages: [] }).gap, true);
   assert.equal(applyWorkflowRunDelta([base], { runId: base.id, revision: 8, stages: [{ ...changed, id: "unknown" }] }).gap, true);
+});
+
+test("全量编排响应逐条按版本合并，不覆盖先到的终态也不混入其他会话", () => {
+  const current = createWorkflowRun({ id: "wf-a", sessionId: "sess-a", status: "completed", revision: 12 });
+  const older = createWorkflowRun({ id: "wf-a", sessionId: "sess-a", status: "reviewing", revision: 10 });
+  const newerOther = createWorkflowRun({ id: "wf-b", sessionId: "sess-b", status: "planning", revision: 20 });
+  const merged = mergeWorkflowRunLists([current], [older, newerOther], "sess-a");
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].status, "completed");
+  assert.equal(merged[0].revision, 12);
+  assert.deepEqual(upsertWorkflowRun([current], older)[0].status, "completed");
 });
