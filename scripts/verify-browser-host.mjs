@@ -58,6 +58,8 @@ const server = createServer((req, res) => {
       body { margin: 0; } .spacer { height: 900px; }
     </style><div class="spacer">上方旧内容</div>
       <main><h2>当前问题</h2><p>登录接口返回 500</p>
+      <label>数量 <input type="number" value="7"></label>
+      <label>进度 <input type="range" value="42"></label>
       <a href="/issues/42">查看详情</a><a href="javascript:alert(1)">危险链接</a></main>
       <script>window.scrollTo(0, document.body.scrollHeight);</script>`);
   }
@@ -127,11 +129,14 @@ async function verifyBrowserHost() {
   assert.equal(observed.elements.length, 150);
   assert.ok(observed.elements.some(element => element.name === '底部操作'), JSON.stringify(observed.elements.slice(0, 5)));
 
-  stage = '页面正文优先当前视口并解析安全链接';
+  stage = '页面正文保留文档顺序并返回当前视口摘要';
   await host.open('one', 'work', base + '/article');
   const content = await host.read('one', 'work', { maxChars: 500 });
-  assert.match(content.text, /^## 当前问题/u);
+  assert.match(content.text, /^上方旧内容/u);
+  assert.match(content.viewportText, /^## 当前问题/u);
   assert.match(content.text, /登录接口返回 500/u);
+  assert.match(content.text, /\[数字输入框\] 数量：7/u);
+  assert.match(content.text, /\[滑块\] 进度：42/u);
   assert.deepEqual(content.headings, [{ text: '当前问题', level: 2 }]);
   assert.ok(content.links.some(link => link.text === '查看详情' && link.url === base + '/issues/42'));
   assert.ok(!content.links.some(link => link.text === '危险链接'));

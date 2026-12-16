@@ -12,7 +12,7 @@ type AxNode = {
   ignored: boolean;
   role?: { value?: string };
   name?: { value?: string };
-  value?: { value?: string };
+  value?: { value?: unknown };
   properties?: { name: string; value: { value?: unknown } }[];
 };
 type DomNode = { localName: string; attributes?: string[] };
@@ -25,10 +25,11 @@ const interactive = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox
   'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'slider', 'spinbutton', 'treeitem']);
 const controlLabels: Record<string, string> = {
   button: '按钮', checkbox: '复选框', radio: '单选框', switch: '开关', tab: '标签页', menuitem: '菜单项',
-  option: '选项', textbox: '输入框', searchbox: '搜索框', combobox: '下拉框', spinbutton: '数字输入框',
+  option: '选项', textbox: '输入框', searchbox: '搜索框', combobox: '下拉框', spinbutton: '数字输入框', slider: '滑块',
 };
 const semanticContentRoles = new Set(['heading', 'link', ...Object.keys(controlLabels)]);
 const pageCaptureChars = 200_000;
+const viewportCaptureChars = 4_000;
 const keys: Record<string, number> = {
   Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34,
   ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, ' ': 32,
@@ -126,13 +127,31 @@ function attribute(node: DomNode, name: string) {
   return index < 0 ? undefined : items[index + 1];
 }
 
-function normalizePageText(value: string | undefined) {
-  return (value ?? '').replace(/\u00a0/gu, ' ').replace(/\r\n?/gu, '\n')
+function normalizePageText(value: unknown) {
+  const text = typeof value === 'string' ? value : typeof value === 'number' && Number.isFinite(value)
+    ? String(value) : typeof value === 'boolean' ? String(value) : '';
+  return text.replace(/\u00a0/gu, ' ').replace(/\r\n?/gu, '\n')
     .split('\n').map(line => line.replace(/[ \t\f\v]+/gu, ' ').trim()).filter(Boolean).join('\n');
 }
 
 function codePointLength(value: string) {
   return Array.from(value).length;
+}
+
+function joinLimitedLines(lines: string[], limit: number) {
+  let output = '';
+  let used = 0;
+  for (const line of lines) {
+    const separator = output ? 1 : 0;
+    const remaining = limit - used - separator;
+    if (remaining <= 0) break;
+    const points = Array.from(line);
+    const piece = points.length <= remaining ? line : points.slice(0, remaining).join('');
+    output += (output ? '\n' : '') + piece;
+    used += separator + Math.min(points.length, remaining);
+    if (points.length > remaining) break;
+  }
+  return output;
 }
 
 function clampPageRead(value: number | undefined, fallback: number, minimum: number, maximum: number) {
@@ -160,7 +179,8 @@ function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>)
       const parent = parents.get(parentId);
       if (!parent) break;
       const parentRole = parent.role?.value ?? '';
-      if (semanticContentRoles.has(parentRole) && (parent.name?.value || parent.value?.value)) return undefined;
+      if (semanticContentRoles.has(parentRole) &&
+        (normalizePageText(parent.name?.value) || normalizePageText(parent.value?.value))) return undefined;
       parentId = parent.parentId;
     }
     return { kind: 'text', text: name, role, backendNodeId: node.backendDOMNodeId, order, level: null };
@@ -173,9 +193,7 @@ function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>)
     return { kind: 'heading', text: name, role, backendNodeId: node.backendDOMNodeId, order, level };
   }
   if (!semanticContentRoles.has(role)) return undefined;
-  const detail = role === 'link' || role === 'heading' || role === 'StaticText'
-    ? name
-    : name && value && value !== name ? `${name}：${value}` : name || value;
+  const detail = role === 'link' ? name : name && value && value !== name ? `${name}：${value}` : name || value;
   if (!detail) return undefined;
   const label = controlLabels[role];
   return {
@@ -208,21 +226,13 @@ export async function collectPageContent(
     if (!box) return 1;
     return inViewport(box, metrics.cssVisualViewport) ? 0 : 2;
   };
-  const ordered = [...blocks].sort((a, b) => visibility(a) - visibility(b) || a.order - b.order);
-  const lines = ordered.map(block => block.kind === 'heading' && block.level ? `${'#'.repeat(block.level)} ${block.text}` : block.text);
+  const line = (block: ContentBlock) =>
+    block.kind === 'heading' && block.level ? `${'#'.repeat(block.level)} ${block.text}` : block.text;
+  const lines = blocks.map(line);
+  const viewportLines = metrics ? blocks.filter(block => visibility(block) === 0).map(line) : [];
   const totalChars = lines.reduce((total, line, index) => total + codePointLength(line) + (index ? 1 : 0), 0);
-  let captured = '';
-  let capturedChars = 0;
-  for (const line of lines) {
-    const separator = captured ? 1 : 0;
-    const remaining = pageCaptureChars - capturedChars - separator;
-    if (remaining <= 0) break;
-    const lineChars = codePointLength(line);
-    const piece = lineChars <= remaining ? line : Array.from(line).slice(0, remaining).join('');
-    captured += (captured ? '\n' : '') + piece;
-    capturedChars += separator + codePointLength(piece);
-    if (piece.length < line.length || codePointLength(piece) < lineChars) break;
-  }
+  const captured = joinLimitedLines(lines, pageCaptureChars);
+  const capturedChars = codePointLength(captured);
   const offset = Math.max(0, Math.trunc(options.offset ?? 0));
   const maxChars = clampPageRead(options.maxChars, 8_000, 500, 16_000);
   const codePoints = Array.from(captured);
@@ -232,7 +242,7 @@ export async function collectPageContent(
   const headings: BrowserPageHeading[] = [];
   const seenHeadings = new Set<string>();
   if (firstPage) {
-    for (const block of ordered) {
+    for (const block of blocks) {
       if (block.kind !== 'heading') continue;
       const key = `${block.level ?? ''}\0${block.text}`;
       if (seenHeadings.has(key)) continue;
@@ -244,7 +254,7 @@ export async function collectPageContent(
   const links: BrowserPageLink[] = [];
   const seenLinks = new Set<string>();
   if (firstPage) {
-    const linkBlocks = ordered.filter(block => block.kind === 'link' && block.backendNodeId !== undefined).slice(0, 120);
+    const linkBlocks = blocks.filter(block => block.kind === 'link' && block.backendNodeId !== undefined).slice(0, 120);
     const described = await mapInBatches(linkBlocks, 16, async block => {
       const result = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId: block.backendNodeId }).catch(() => undefined);
       const href = result ? attribute(result.node, 'href') : undefined;
@@ -269,6 +279,7 @@ export async function collectPageContent(
     url: page.url,
     title: page.title,
     text: codePoints.slice(start, end).join(''),
+    viewportText: firstPage ? joinLimitedLines(viewportLines, viewportCaptureChars) : '',
     offset: start,
     totalChars,
     nextOffset: end < codePoints.length ? end : null,

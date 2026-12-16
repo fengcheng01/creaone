@@ -101,7 +101,7 @@ test('中心被遮挡但仍有可点击区域时只点击目标自身的命中�
   assert.equal(events[0].y, 130);
 });
 
-test('页面读取优先当前视口文字，保留标题和安全的 HTTP(S) 链接', async () => {
+test('页面读取单独返回当前视口摘要，正文保持文档顺序并保留安全链接', async () => {
   const nodes = [
     { nodeId: 'old', backendDOMNodeId: 1, ignored: false, role: { value: 'StaticText' }, name: { value: '上方旧内容' } },
     { nodeId: 'heading', backendDOMNodeId: 2, ignored: false, role: { value: 'heading' }, name: { value: '当前问题' },
@@ -137,17 +137,47 @@ test('页面读取优先当前视口文字，保留标题和安全的 HTTP(S) �
   };
   const page = await collectPageContent(send, { url: 'https://example.test/board', title: '看板' }, { maxChars: 500 });
   assert.equal(page.text, [
+    '上方旧内容',
     '## 当前问题',
     '这里描述当前问题。',
     '[链接] 打开详情',
     '[链接] 危险链接',
     '[输入框] 状态：处理中',
-    '上方旧内容',
     '底部内容',
+  ].join('\n'));
+  assert.equal(page.viewportText, [
+    '## 当前问题',
+    '这里描述当前问题。',
+    '[链接] 打开详情',
+    '[链接] 危险链接',
+    '[输入框] 状态：处理中',
   ].join('\n'));
   assert.deepEqual(page.headings, [{ text: '当前问题', level: 2 }]);
   assert.deepEqual(page.links, [{ text: '打开详情', url: 'https://example.test/issues/42' }]);
   assert.equal(page.nextOffset, null);
+});
+
+test('页面读取兼容数字输入框和滑块的数值类型', async () => {
+  const nodes = [
+    { backendDOMNodeId: 1, ignored: false, role: { value: 'StaticText' }, name: { value: '普通正文' } },
+    { backendDOMNodeId: 2, ignored: false, role: { value: 'spinbutton' }, name: { value: '数量' }, value: { value: 7 } },
+    { backendDOMNodeId: 3, ignored: false, role: { value: 'slider' }, name: { value: '进度' }, value: { value: 42 } },
+    { backendDOMNodeId: 4, ignored: false, role: { value: 'StaticText' }, name: { value: '后续正文' } },
+  ];
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, 40 + params.backendNodeId * 40, 200, 28) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const page = await collectPageContent(send, { url: 'https://example.test/form', title: '表单' });
+  assert.equal(page.text, [
+    '普通正文',
+    '[数字输入框] 数量：7',
+    '[滑块] 进度：42',
+    '后续正文',
+  ].join('\n'));
+  assert.equal(page.viewportText, page.text);
 });
 
 test('页面读取按 Unicode 字符分页，不拆开代理对', async () => {
@@ -167,5 +197,33 @@ test('页面读取按 Unicode 字符分页，不拆开代理对', async () => {
   const second = await collectPageContent(send, page, { offset: 500, maxChars: 500 });
   assert.equal(Array.from(second.text).length, 300);
   assert.equal(second.nextOffset, null);
+  assert.equal(first.text + second.text, full);
+});
+
+test('滚动后继续读取仍按固定文档顺序拼接，不重复也不漏段', async () => {
+  const fullLines = Array.from({ length: 12 }, (_, index) => `第 ${index} 段 ${'甲'.repeat(60)}`);
+  const full = fullLines.join('\n');
+  const nodes = fullLines.map((text, index) => ({
+    backendDOMNodeId: index + 1, ignored: false, role: { value: 'StaticText' }, name: { value: text },
+  }));
+  let scrolled = false;
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') {
+      const index = params.backendNodeId - 1;
+      const visible = scrolled ? index < 3 : index >= 9;
+      return { model: { border: border(20, visible ? 40 + (index % 3) * 80 : 1000 + index * 40, 220, 28) } };
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const page = { url: 'https://example.test/long', title: '长文' };
+  const first = await collectPageContent(send, page, { maxChars: 500 });
+  assert.ok(first.text.startsWith(fullLines[0]));
+  assert.match(first.viewportText, /第 11 段/u);
+  assert.equal(first.nextOffset, 500);
+  scrolled = true;
+  const second = await collectPageContent(send, page, { offset: first.nextOffset, maxChars: 500 });
+  assert.equal(second.viewportText, '');
   assert.equal(first.text + second.text, full);
 });

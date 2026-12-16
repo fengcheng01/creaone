@@ -1297,6 +1297,7 @@ export interface BrowserPageContent {
   url: string;
   title: string;
   text: string;
+  viewportText: string;
   offset: number;
   totalChars: number;
   nextOffset: number | null;
