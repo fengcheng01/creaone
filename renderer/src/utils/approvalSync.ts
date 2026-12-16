@@ -56,6 +56,7 @@ export class ApprovalSnapshotCoordinator {
     this.flights.set(options.sessionId, flight);
     flight.promise = (async () => {
       let applied = false;
+      let failureRetryUsed = false;
       try {
         while (flight.pending) {
           if (options.activeSessionId() !== options.sessionId) return applied;
@@ -65,6 +66,10 @@ export class ApprovalSnapshotCoordinator {
           try {
             snapshot = await options.load(options.sessionId);
           } catch {
+            if (flight.pending && !failureRetryUsed && options.activeSessionId() === options.sessionId) {
+              failureRetryUsed = true;
+              continue;
+            }
             return applied;
           }
           if (!this.accepts(token, options.activeSessionId())) {

@@ -4,8 +4,12 @@ import { ApprovalSnapshotCoordinator } from "../src/utils/approvalSync.ts";
 
 function deferred() {
   let resolve;
-  const promise = new Promise(done => { resolve = done; });
-  return { promise, resolve };
+  let reject;
+  const promise = new Promise((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
 }
 
 test("旧详情快照不能覆盖建连期间到达的新审批", () => {
@@ -152,4 +156,84 @@ test("已解决的审批卡片不会因旧快照迟到而复活", async () => {
   assert.equal(loads, 2);
   assert.deepEqual(visible, ["A"]);
   assert.deepEqual(applied, [["A"]]);
+});
+
+test("首次补拉网络失败且已有刷新排队时继续补拉一次", async () => {
+  const coordinator = new ApprovalSnapshotCoordinator();
+  const first = deferred();
+  const second = deferred();
+  let loads = 0;
+  let visible = ["B"];
+  const applied = [];
+  const options = {
+    sessionId: "session-a",
+    activeSessionId: () => "session-a",
+    load: async () => {
+      const current = loads;
+      loads += 1;
+      return current === 0 ? first.promise : second.promise;
+    },
+    apply: snapshot => {
+      visible = snapshot;
+      applied.push(snapshot);
+    }
+  };
+
+  const reconnect = coordinator.sync(options);
+  const queuedRefresh = coordinator.sync(options);
+  first.reject(new Error("network offline"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  assert.equal(loads, 2);
+  second.resolve(["A", "B"]);
+  await Promise.all([reconnect, queuedRefresh]);
+  assert.deepEqual(visible, ["A", "B"]);
+  assert.deepEqual(applied, [["A", "B"]]);
+});
+
+test("排队后的补拉继续失败时停止，下一次外部触发仍可恢复", async () => {
+  const coordinator = new ApprovalSnapshotCoordinator();
+  const first = deferred();
+  const second = deferred();
+  const third = deferred();
+  let loads = 0;
+  let visible = ["B"];
+  const applied = [];
+  const options = {
+    sessionId: "session-a",
+    activeSessionId: () => "session-a",
+    load: async () => {
+      const current = loads;
+      loads += 1;
+      if (current === 0) return first.promise;
+      if (current === 1) return second.promise;
+      return third.promise;
+    },
+    apply: snapshot => {
+      visible = snapshot;
+      applied.push(snapshot);
+    }
+  };
+
+  const reconnect = coordinator.sync(options);
+  const queuedRefresh = coordinator.sync(options);
+  first.reject(new Error("network offline"));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(loads, 2);
+
+  // 第二次补拉仍在途时又来了触发，但连续失败后不能自动无限重试。
+  const queuedAgain = coordinator.sync(options);
+  second.reject(new Error("still offline"));
+  await Promise.all([reconnect, queuedRefresh, queuedAgain]);
+  assert.equal(loads, 2);
+  assert.deepEqual(applied, []);
+  assert.deepEqual(visible, ["B"]);
+
+  // 下一次重新聚焦或重连发起新的补拉，可以恢复正常。
+  const focusRetry = coordinator.sync(options);
+  third.resolve(["A", "B"]);
+  await focusRetry;
+  assert.equal(loads, 3);
+  assert.deepEqual(visible, ["A", "B"]);
+  assert.deepEqual(applied, [["A", "B"]]);
 });
