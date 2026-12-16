@@ -13,7 +13,7 @@ import type {
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
   TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint,
-  WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, SessionHandoffSelection,
+  WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, WorkflowStageRecord, SessionHandoffSelection,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import {
@@ -187,7 +187,7 @@ const workflowColumns = 'id, session_id AS sessionId, workspace_id AS workspaceI
   'attachments_json AS attachments, ' +
   'halt_reason AS haltReason, checkpoint_ids_json AS checkpointIds, error_message AS errorMessage, ' +
   'recovery_records_json AS recoveryRecords, graph_snapshot_json AS graphSnapshot, runtime_visual_json AS runtimeVisual, ' +
-  'created_at AS createdAt, updated_at AS updatedAt';
+  'revision, created_at AS createdAt, updated_at AS updatedAt';
 const workflowStatuses = activeWorkflowStatuses.map(() => '?').join(',');
 
 function workflowValue({ profileSnapshot, reviews, reviewAttempts, stages, checkpointIds, recoveryRecords, planApproval,
@@ -821,9 +821,34 @@ export class Store extends DatabaseConnection {
       values.push(JSON.stringify({ activeEdgeIds, loopTriggered }));
     }
     if (setters.length) {
-      this.run('UPDATE workflow_runs SET ' + setters.join(',') + ',updated_at=? WHERE id=?', ...values, now(), id);
+      this.run('UPDATE workflow_runs SET ' + setters.join(',') + ',revision=revision+1,updated_at=? WHERE id=?', ...values, now(), id);
     }
     return this.workflowRun(id);
+  }
+
+  /** 只更新轨迹所属阶段并推进一次版本，避免工具刷新读取和回写整条阶段数组。 */
+  updateWorkflowStages(id: string, stages: WorkflowStageRecord[]) {
+    if (!stages.length) return this.workflowRun(id).revision ?? 0;
+    return this.transaction(() => {
+      const positions = new Map(this.all<{ id: string; position: number }>(
+        "SELECT json_extract(value,'$.id') AS id,CAST(key AS INTEGER) AS position " +
+        'FROM workflow_runs,json_each(workflow_runs.stages_json) WHERE workflow_runs.id=?', id)
+        .map(row => [row.id, row.position]));
+      let expression = 'stages_json';
+      const params: SQLInputValue[] = [];
+      for (const stage of stages) {
+        const position = positions.get(stage.id);
+        if (position === undefined) throw new ApiError(40401, '流水线阶段不存在');
+        expression = `json_set(${expression},'$[${position}]',json(?))`;
+        params.push(JSON.stringify(stage));
+      }
+      const updated = this.run(`UPDATE workflow_runs SET stages_json=${expression},revision=revision+1,updated_at=? WHERE id=?`,
+        ...params, now(), id).changes;
+      if (!updated) throw new ApiError(40401, '流水线运行记录不存在');
+      const row = this.get<{ revision: number }>('SELECT revision FROM workflow_runs WHERE id=?', id);
+      if (!row) throw new ApiError(40401, '流水线运行记录不存在');
+      return row.revision;
+    });
   }
 
   recoverInterruptedWorkflowRuns() {

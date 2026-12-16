@@ -186,6 +186,7 @@ import {
 import {
   DEFAULT_ORCHESTRATION_PRESETS,
   DEFAULT_ORCHESTRATION_PROFILE,
+  applyWorkflowRunDelta,
   buildWorkflowCheckpointSyncState,
   filterWorkflowRunsBySession,
   hasActiveWorkflowRun,
@@ -853,6 +854,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   /** 当前会话的流式增量攒批器；会话之外的动作（如中断）要先把它攒下的增量应用掉 */
   const streamBatchRef = useRef<StreamBatcher | null>(null);
   const workflowCheckpointSyncRef = useRef<Record<string, WorkflowCheckpointSyncState>>({});
+  const sessionWorkflowsRef = useRef<WorkflowRun[]>([]);
+  sessionWorkflowsRef.current = sessionWorkflows;
+  const workflowResyncRef = useRef<Set<string>>(new Set());
   const sessionDetailRequestRef = useRef(0);
 
   useEffect(() => {
@@ -2292,7 +2296,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onWorkflowUpdated: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
-        setSessionWorkflows((prev) => upsertWorkflowRun(prev, p.run));
+        setSessionWorkflows((prev) => {
+          const next = upsertWorkflowRun(prev, p.run);
+          sessionWorkflowsRef.current = next;
+          return next;
+        });
         const { shouldFetch, nextState } = shouldRefreshCheckpointsOnWorkflowUpdate(
           workflowCheckpointSyncRef.current[p.run.id],
           p.run
@@ -2306,6 +2314,26 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             })
             .catch(() => {});
         }
+      },
+      onWorkflowDelta: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        const result = applyWorkflowRunDelta(sessionWorkflowsRef.current, p);
+        if (!result.gap) {
+          sessionWorkflowsRef.current = result.runs;
+          setSessionWorkflows(result.runs);
+          return;
+        }
+        if (workflowResyncRef.current.has(p.runId)) return;
+        workflowResyncRef.current.add(p.runId);
+        void apiClient
+          .listSessionWorkflows(p.sessionId)
+          .then((list) => {
+            if (activeSessionIdRef.current !== p.sessionId) return;
+            sessionWorkflowsRef.current = list;
+            setSessionWorkflows(list);
+          })
+          .catch(() => {})
+          .finally(() => workflowResyncRef.current.delete(p.runId));
       }
     });
 

@@ -101,6 +101,7 @@ export type SseTurnCompletedPayload = Wire.StreamEvents["turn_completed"];
 export type SseTurnErrorPayload = Wire.StreamEvents["turn_error"];
 export type SseTurnStartedPayload = Wire.StreamEvents["turn_started"];
 export type SseUserMessagePayload = Wire.StreamEvents["user_message"];
+export type SseWorkflowDeltaPayload = Wire.StreamEvents["workflow_delta"];
 export type SseWorkflowUpdatedPayload = Wire.StreamEvents["workflow_updated"];
 export type StartWorkflowInput = Wire.WorkflowStartInput;
 export type SyncMagpieInput = Wire.Input<"magpieSync">;

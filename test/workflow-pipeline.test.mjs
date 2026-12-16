@@ -1006,12 +1006,20 @@ test('高频 taskTrace 合并节流减少写盘与 SSE 次数，且阶段结束�
     async abortSessionTasks() {},
     async discardTask() { return { discarded: true, task: capturedTask }; },
   };
+  let publishedDeltas = 0;
   pipeline = new WorkflowPipelineEngine({
     store,
     orchestrator: fakeOrchestrator,
     traceFlushIntervalMs: 120,
     assertSessionIdle: () => {},
-    publish: type => { if (type === 'workflow_updated') publishedRuns++; },
+    publish: (type, payload) => {
+      if (type === 'workflow_updated') publishedRuns++;
+      if (type === 'workflow_delta') {
+        publishedDeltas++;
+        assert.equal('run' in payload, false);
+        assert.ok(payload.stages.length <= 1);
+      }
+    },
     registry: {
       has: () => true,
       get: () => ({ name: '内置' }),
@@ -1032,6 +1040,7 @@ test('高频 taskTrace 合并节流减少写盘与 SSE 次数，且阶段结束�
   const run = await pipeline.start(sessionId, { prompt: '验证节流', mode: 'frontend_only' });
   while (!capturedTask) await delay(10);
   const beforeTraces = publishedRuns;
+  const beforeDeltas = publishedDeltas;
   for (let i = 1; i <= 20; i++) {
     pipeline.taskTrace(capturedTask, {
       id: 'tr-' + i, lane: 'tool', title: 'run_shell', status: 'ok',
@@ -1040,6 +1049,9 @@ test('高频 taskTrace 合并节流减少写盘与 SSE 次数，且阶段结束�
   }
   const duringBurst = publishedRuns - beforeTraces;
   assert.ok(duringBurst <= 2, '高频轨迹应被节流合并，实际推送次数=' + duringBurst);
+  await delay(160);
+  assert.ok(publishedDeltas - beforeDeltas >= 1 && publishedDeltas - beforeDeltas <= 2,
+    '实时轨迹应只推送变化阶段，实际增量推送次数=' + (publishedDeltas - beforeDeltas));
   releaseWorker.resolve();
   // 让后续实施与审测阶段快速走完
   for (let tick = 0; tick < 50; tick++) {

@@ -110,6 +110,7 @@ import type {
   SseTurnStartedPayload,
   SseUserMessagePayload,
   SseWorkflowUpdatedPayload,
+  SseWorkflowDeltaPayload,
   StartWorkflowInput,
   SwitchSessionHarnessInput,  SwitchSessionHarnessResult,
   SyncMagpieInput,
@@ -1339,6 +1340,7 @@ class CreaOneApiClient {
       onTaskMerged?: (p: TaskMergedPayload) => void;
       onTaskDiscarded?: (p: TaskDiscardedPayload) => void;
       onWorkflowUpdated?: (p: SseWorkflowUpdatedPayload) => void;
+      onWorkflowDelta?: (p: SseWorkflowDeltaPayload) => void;
     }
   ): () => void {
     let closed = false;
@@ -1429,6 +1431,7 @@ class CreaOneApiClient {
       bind("task_merged", handlers.onTaskMerged);
       bind("task_discarded", handlers.onTaskDiscarded);
       bind("workflow_updated", handlers.onWorkflowUpdated);
+      bind("workflow_delta", handlers.onWorkflowDelta);
 
       es.onerror = () => {
         if (closed || source !== es) return;

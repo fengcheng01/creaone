@@ -194,7 +194,7 @@ const schema = /* sql */ `
     recovery_records_json TEXT NOT NULL DEFAULT '[]', review_attempts_json TEXT NOT NULL DEFAULT '[]',
     plan_version INTEGER NOT NULL DEFAULT 0, plan_approval_json TEXT, attachments_json TEXT NOT NULL DEFAULT '[]',
     graph_snapshot_json TEXT, runtime_visual_json TEXT,
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS file_checkpoint_pending (
     checkpoint_id TEXT PRIMARY KEY REFERENCES git_checkpoints(id) ON DELETE CASCADE,
@@ -415,6 +415,7 @@ export function migrate(db: DatabaseSync): void {
       recovery_records_json: "TEXT NOT NULL DEFAULT '[]'", graph_snapshot_json: 'TEXT', runtime_visual_json: 'TEXT',
       review_attempts_json: "TEXT NOT NULL DEFAULT '[]'", plan_version: 'INTEGER NOT NULL DEFAULT 0', plan_approval_json: 'TEXT',
       attachments_json: "TEXT NOT NULL DEFAULT '[]'",
+      revision: 'INTEGER NOT NULL DEFAULT 1',
     });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });

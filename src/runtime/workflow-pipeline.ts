@@ -531,7 +531,7 @@ type Execution = {
   requireImplementationFiles?: boolean;
   traceFlushTimer?: ReturnType<typeof setTimeout>;
   lastTraceFlushAt?: number;
-  dirtyTraces?: boolean;
+  dirtyTraceStages?: Set<string>;
   /** 恢复运行前核验通过、可以安全跳过的已应用阶段。 */
   verifiedAppliedStages?: Set<string>;
   /** 运行时退出前保存的中断阶段，恢复完成后不再使用。 */
@@ -1031,16 +1031,25 @@ export class WorkflowPipelineEngine {
     this.options.publish('workflow_updated', { sessionId: run.sessionId, turnId: run.turnId, run });
   }
 
+  private publishDelta(run: WorkflowRun, stages: WorkflowStageRecord[]) {
+    this.options.publish('workflow_delta', {
+      sessionId: run.sessionId, turnId: run.turnId, runId: run.id, revision: run.revision ?? 0, stages,
+    });
+  }
+
   private flushPendingTraces(execution: Execution) {
     if (execution.traceFlushTimer) {
       clearTimeout(execution.traceFlushTimer);
       execution.traceFlushTimer = undefined;
     }
-    if (!execution.dirtyTraces) return;
-    execution.dirtyTraces = false;
+    const dirty = execution.dirtyTraceStages;
+    execution.dirtyTraceStages = undefined;
+    if (!dirty?.size) return;
     execution.lastTraceFlushAt = performance.now();
-    execution.run = this.store.updateWorkflowRun(execution.run.id, { stages: execution.run.stages });
-    this.publish(execution.run);
+    const stages = execution.run.stages.filter(stage => dirty.has(stage.id));
+    const revision = this.store.updateWorkflowStages(execution.run.id, stages);
+    execution.run = { ...execution.run, revision };
+    this.publishDelta(execution.run, stages);
   }
 
   private update(execution: Execution, patch: WorkflowRunPatch) {
@@ -1048,9 +1057,9 @@ export class WorkflowPipelineEngine {
       clearTimeout(execution.traceFlushTimer);
       execution.traceFlushTimer = undefined;
     }
-    if (execution.dirtyTraces) {
+    if (execution.dirtyTraceStages?.size) {
       if (patch.stages === undefined) patch = { stages: execution.run.stages, ...patch };
-      execution.dirtyTraces = false;
+      execution.dirtyTraceStages = undefined;
       execution.lastTraceFlushAt = performance.now();
     }
     const previous = execution.run.status;
@@ -1228,7 +1237,8 @@ export class WorkflowPipelineEngine {
       ...execution.run,
       stages: execution.run.stages.map(item => item.id === stage.id ? nextStage : item),
     };
-    execution.dirtyTraces = true;
+    execution.dirtyTraceStages ??= new Set();
+    execution.dirtyTraceStages.add(stage.id);
     const interval = this.options.traceFlushIntervalMs ?? 600;
     const elapsed = performance.now() - (execution.lastTraceFlushAt ?? -Infinity);
     // 新工具开始执行或阶段首次产生输出属于关键状态跃迁，立即推送避免在节流窗口内被后续完成态覆盖。
@@ -2104,7 +2114,7 @@ export class WorkflowPipelineEngine {
     } finally {
       clearTimeout(execution.traceFlushTimer);
       execution.traceFlushTimer = undefined;
-      execution.dirtyTraces = false;
+      execution.dirtyTraceStages = undefined;
       this.options.island?.clearWorkflowGate(execution.run.id);
       this.active.delete(sessionId);
       this.options.onSettled?.(sessionId, outcome.status);

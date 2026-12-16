@@ -157,9 +157,14 @@ test('运行态通过 SSE 推送三泳道和 Diff，审测阻断策略随运行�
   const start = await ok(sessions + '/workflows', 'POST', { prompt: '验证轨迹', mode: 'backend_only' });
   assert.deepEqual(start.graphSnapshot, custom);
   const seen = [];
+  const liveStages = [];
   let done;
   let approvals = 0;
   for await (const event of events) {
+    if (event.type === 'workflow_delta') {
+      liveStages.push(...event.data.stages);
+      continue;
+    }
     if (event.type !== 'workflow_updated') continue;
     const { run } = event.data;
     seen.push(run);
@@ -184,8 +189,8 @@ test('运行态通过 SSE 推送三泳道和 Diff，审测阻断策略随运行�
   assert.deepEqual(new Set(backend.traces.map(entry => entry.lane)), new Set(['input', 'model', 'tool']));
   assert.ok(backend.traces.every(entry => entry.finishedAt && entry.status === 'ok' && entry.durationMs >= 0));
   assert.doesNotMatch(JSON.stringify(backend.traces), new RegExp(secret, 'u'));
-  assert.ok(seen.some(run => run.stages.some(stage => stage.traces?.some(entry => entry.lane === 'tool' && entry.status === 'running'))));
-  assert.ok(seen.some(run => run.stages.some(stage => stage.status === 'running' && stage.output)));
+  assert.ok(liveStages.some(stage => stage.traces?.some(entry => entry.lane === 'tool' && entry.status === 'running')));
+  assert.ok(liveStages.some(stage => stage.status === 'running' && stage.output));
   for (const edge of ['e1', 'e3', 'e5', 'e6', 'e9']) assert.ok(seen.some(run => run.activeEdgeIds?.includes(edge)), edge);
   assert.equal(backend.files[0]?.filePath, 'backend.txt');
   assert.equal(backend.files[0]?.additions, 1);

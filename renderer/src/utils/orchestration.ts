@@ -385,6 +385,24 @@ export function upsertWorkflowRun(
   return [...merged].sort((a, b) => parseTimeMs(b.createdAt) - parseTimeMs(a.createdAt));
 }
 
+/** 将轨迹增量合入当前运行；版本断档时由调用方回源完整列表，避免在旧快照上继续拼补。 */
+export function applyWorkflowRunDelta(
+  runs: readonly WorkflowRun[],
+  payload: { runId: string; revision: number; stages: WorkflowStageRecord[] }
+): { runs: WorkflowRun[]; gap: boolean } {
+  const index = runs.findIndex(run => run.id === payload.runId);
+  if (index < 0) return { runs: [...runs], gap: true };
+  const current = runs[index];
+  if (current.revision !== undefined && current.revision >= payload.revision) return { runs: [...runs], gap: false };
+  if (current.revision === undefined || current.revision + 1 !== payload.revision) return { runs: [...runs], gap: true };
+  const stageIndexes = new Map(current.stages.map((stage, stageIndex) => [stage.id, stageIndex]));
+  if (payload.stages.some(stage => !stageIndexes.has(stage.id))) return { runs: [...runs], gap: true };
+  const stages = [...current.stages];
+  for (const stage of payload.stages) stages[stageIndexes.get(stage.id)!] = stage;
+  const next = { ...current, revision: payload.revision, stages };
+  return { runs: runs.map((run, runIndex) => runIndex === index ? next : run), gap: false };
+}
+
 /** 按创建时间正序排列流水线列表，用于对话时间线按顺序展示 */
 export function sortWorkflowRunsForTimeline(runs: readonly WorkflowRun[]): WorkflowRun[] {
   return [...runs].sort((a, b) => parseTimeMs(a.createdAt) - parseTimeMs(b.createdAt));

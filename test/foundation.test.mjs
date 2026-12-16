@@ -500,3 +500,24 @@ test('任务中心识别待确认规划以及各阶段中断，保留恢复所�
     assert.deepEqual(run.checkpointIds, ['cp']);
   }
 });
+
+test('轨迹增量只修改目标阶段并推进一次运行版本', async t => {
+  const { Store } = await import('../src/storage/db.ts');
+  const store = new Store(fixture(t, () => store.close()));
+  const session = store.createSession({ workspaceId: 'personal' });
+  const run = store.createWorkflowRun({ sessionId: session.id, workspaceId: 'personal', turnId: 'trace', prompt: '轨迹',
+    mode: 'full', status: 'implementing', currentPhase: 'implementing', maxRounds: 1, profileSnapshot: {} });
+  assert.equal(run.revision, 1);
+  const stages = [
+    { id: 'plain', phase: 'planning', role: 'planner', round: 0, harnessId: 'codex', modelId: '', status: 'completed', summary: '保留' },
+    { id: 'live', phase: 'implementing', role: 'backend', round: 0, harnessId: 'codex', modelId: '', status: 'running', summary: '开始' },
+  ];
+  const saved = store.updateWorkflowRun(run.id, { stages });
+  assert.equal(saved.revision, 2);
+  const revision = store.updateWorkflowStages(run.id, [{ ...stages[1], status: 'completed', summary: '完成' }]);
+  assert.equal(revision, 3);
+  const next = store.workflowRun(run.id);
+  assert.equal(next.revision, 3);
+  assert.deepEqual(next.stages[0], stages[0]);
+  assert.equal(next.stages[1].summary, '完成');
+});

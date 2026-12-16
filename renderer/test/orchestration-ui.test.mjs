@@ -11,6 +11,7 @@ import {
   DEFAULT_ORCHESTRATION_PRESETS,
   DEFAULT_ORCHESTRATION_PROFILE,
   applyOrchestrationPreset,
+  applyWorkflowRunDelta,
   filterWorkflowRunsBySession,
   hasActiveWorkflowRun,
   normalizeOrchestrationProfile,
@@ -311,4 +312,22 @@ test("ISS-001 回归：跨会话切换、新建会话或空会话状态时，不
   assert.equal(resolveWorkflowCurrentPhaseLabel("awaiting_approval"), "等待人工确认规划方案");
   assert.equal(resolveWorkflowCurrentPhaseLabel("implementing"), "编码实现与隔离合并中");
   assert.equal(resolveWorkflowCurrentPhaseLabel("completed"), "已完成闭环交付");
+});
+
+test("运行轨迹增量按版本只替换变化阶段，版本断档或阶段缺失要求完整回源", () => {
+  const stages = [
+    { id: "plain", phase: "planning", role: "planner", round: 0, harnessId: "codex", modelId: "", status: "completed", summary: "规划" },
+    { id: "work", phase: "implementing", role: "backend", round: 0, harnessId: "codex", modelId: "", status: "running", summary: "实现" }
+  ];
+  const base = createWorkflowRun({ revision: 7, stages });
+  const changed = { ...stages[1], summary: "实现完成", status: "completed" };
+  const applied = applyWorkflowRunDelta([base], { runId: base.id, revision: 8, stages: [changed] });
+  assert.equal(applied.gap, false);
+  assert.equal(applied.runs[0].revision, 8);
+  assert.equal(applied.runs[0].stages[0], stages[0]);
+  assert.deepEqual(applied.runs[0].stages[1], changed);
+
+  assert.equal(applyWorkflowRunDelta([base], { runId: base.id, revision: 9, stages: [changed] }).gap, true);
+  assert.equal(applyWorkflowRunDelta([base], { runId: "missing", revision: 8, stages: [] }).gap, true);
+  assert.equal(applyWorkflowRunDelta([base], { runId: base.id, revision: 8, stages: [{ ...changed, id: "unknown" }] }).gap, true);
 });

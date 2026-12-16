@@ -819,6 +819,8 @@ export interface WorkflowRun {
   activeEdgeIds?: string[];
   loopTriggered?: boolean;
   recoveryRecords?: WorkflowRecoveryRecord[];
+  /** 每次持久化更新递增；实时增量据此发现断档并回源完整快照。 */
+  revision?: number;
 }
 
 export interface WorkflowPlanApproval {
@@ -1734,6 +1736,12 @@ export interface SessionHandoffCard {
 export interface StreamEvents {
   queue_changed: Pick<MessageQueue, 'sessionId' | 'revision'>;
   workflow_updated: Turn & { run: WorkflowRun };
+  workflow_delta: Turn & {
+    runId: string;
+    revision: number;
+    /** 仅包含本轮变化阶段，避免轨迹刷新反复携带整条运行及已完成阶段的 Diff。 */
+    stages: WorkflowStageRecord[];
+  };
   task_dispatched: TaskDispatchedPayload;
   task_progress: TaskProgressPayload;
   task_completed: TaskCompletedPayload;
