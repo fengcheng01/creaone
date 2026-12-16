@@ -1031,9 +1031,10 @@ export function projectWorkflowRunVisuals(
         status = "waiting";
         subtitle = "等待人工批准放行";
         durationText = "待审批";
-      } else if (run.haltReason === "user_rejected" || run.haltReason === "revision_limit") {
+      } else if (run.haltReason === "user_rejected" || run.haltReason === "revision_limit" || run.haltReason === "plan_changed") {
         status = "failed";
-        subtitle = run.haltReason === "revision_limit" ? "修订已达上限" : "用户已拒绝规划";
+        subtitle = run.haltReason === "revision_limit" ? "修订已达上限"
+          : run.haltReason === "plan_changed" ? "规划已更新，等待重新确认" : "用户已拒绝规划";
       } else if (hasEnteredImplement) {
         status = "done";
         subtitle = node.requireApproval === false ? "自动放行" : "人工门禁已批准";

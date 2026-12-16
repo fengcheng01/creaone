@@ -355,6 +355,31 @@ test('切回内置小窗口模型时保留首轮约束和最近消息，裁剪�
   assert.ok(historyText.length < 20_000);
 });
 
+test('原生模型回放历史与摘要前统一脱敏，原始会话事件保持不变', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doStream: [textResponse()] });
+  const fixture = setup(t, model, undefined, 'openai-compatible');
+  const { agent, session, store, emitter } = fixture;
+  const userSecret = 'history-password-secret';
+  const assistantSecret = 'assistant-bearer-secret';
+  const summarySecret = 'summary-password-secret';
+  store.append(session.id, 'user', 'user_message', {
+    turnId: 'old-user', content: '配置 password=' + userSecret + ' 后继续',
+  });
+  store.append(session.id, 'assistant', 'assistant_message', {
+    turnId: 'old-assistant', content: 'Authorization: Bearer ' + assistantSecret,
+  });
+  store.saveSessionCompaction(session.id, '历史摘要 password=' + summarySecret, 1, session.stats);
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  const request = JSON.stringify(model.doStreamCalls[0].prompt);
+  assert.doesNotMatch(request, new RegExp([userSecret, assistantSecret, summarySecret].join('|'), 'u'));
+  assert.match(request, /\[已隐藏\]/u);
+  // 本地原始事件不被脱敏副本覆盖，界面与导出仍可保留用户提交的原文。
+  assert.ok(store.events(session.id).some(event => String(event.payload.content ?? '').includes(userSecret)));
+});
+
 test('仅本轮必发内容超过模型窗口时不调用上游并返回明确错误', { timeout: 10_000 }, async t => {
   const model = new MockLanguageModelV3({ doStream: [textResponse()] });
   const fixture = setup(t, model, undefined, 'openai-compatible', false, 4_096);

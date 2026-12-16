@@ -490,7 +490,7 @@ export const activeWorkflowStatuses = ['planning', 'awaiting_approval', 'impleme
 export type WorkflowRunStatus = typeof activeWorkflowStatuses[number] | 'completed' | 'halted' | 'failed' | 'cancelled';
 export type WorkflowHaltReason =
   'contract_conflict' | 'repeated_error' | 'max_rounds_exceeded' | 'merge_conflict' | 'user_rejected' | 'revision_limit' | 'route_blocked' |
-  'review_workspace_changed' | 'review_not_passed';
+  'review_workspace_changed' | 'review_not_passed' | 'plan_changed';
 
 const orchestrationRoleConfigSchema = z.strictObject({
   harnessId: z.string().trim().min(1).max(128), modelId: harnessDefaultModel, extraPrompt: z.string().max(4000),
@@ -657,6 +657,8 @@ export interface WorkflowReviewIssue {
 }
 export interface WorkflowReviewRound {
   round: number;
+  /** 生成该结论时的计划版本；规划更新后旧审测不得继续作为交付依据。 */
+  planVersion?: number;
   passed: boolean;
   summary: string;
   issues: WorkflowReviewIssue[];

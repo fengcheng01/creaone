@@ -458,6 +458,8 @@ export function resolveWorkflowHaltReasonLabel(reason: WorkflowHaltReason | null
       return "Worktree 自动合并至主工作区时发生文件冲突，已停止流水线并清理残留分支";
     case "user_rejected":
       return "用户已拒绝本次规划方案，流水线终止";
+    case "plan_changed":
+      return "规划已更新，原审测结论已作废，请重新确认计划后执行";
     default:
       return "";
   }
@@ -619,7 +621,7 @@ export function resolveWorkflowPhaseSteps(run: WorkflowRun): WorkflowPhaseStepIt
     approvalState = "skipped";
   } else if (run.status === "awaiting_approval") {
     approvalState = "active";
-  } else if (run.haltReason === "user_rejected" || run.haltReason === "revision_limit") {
+  } else if (run.haltReason === "user_rejected" || run.haltReason === "revision_limit" || run.haltReason === "plan_changed") {
     approvalState = "warning";
   } else if (hasImplemented || (hasPlanned && (run.status === "implementing" || run.status === "reviewing" || run.status === "fixing" || run.status === "completed"))) {
     approvalState = "done";
@@ -637,7 +639,8 @@ export function resolveWorkflowPhaseSteps(run: WorkflowRun): WorkflowPhaseStepIt
     implementingState = "done";
   } else if (run.haltReason === "merge_conflict") {
     implementingState = "error";
-  } else if (!isWorkflowRunActive(run.status) && !hasReviewed && (hasPlanned || skipPlanning) && run.haltReason !== "user_rejected" && run.haltReason !== "revision_limit") {
+  } else if (!isWorkflowRunActive(run.status) && !hasReviewed && (hasPlanned || skipPlanning) &&
+    run.haltReason !== "user_rejected" && run.haltReason !== "revision_limit" && run.haltReason !== "plan_changed") {
     implementingState = terminalFailState;
   }
 

@@ -81,7 +81,15 @@ type Work = {
   validationCwd?: string;
   dynamicProbes: { seen: Set<string>; locked: boolean };
   done: PromiseWithResolvers<void>;
+  persistenceError?: TaskPersistenceError;
 };
+
+class TaskPersistenceError extends Error {
+  constructor(cause: unknown) {
+    super('Worker 终态写入存储失败：' + apiError(cause).message);
+    this.name = 'TaskPersistenceError';
+  }
+}
 
 interface Options {
   usage?: import('./task-usage.ts').TaskUsageTracker;
@@ -319,6 +327,9 @@ export class OrchestratorEngine {
     this.active.delete(work.task.id);
     work.releaseAdapter?.();
     work.done.resolve();
+    // 终态没有落盘时不再启动下一条任务，也不能通知队列继续推进；
+    // 等待者会因库中仍为 running 且内存已无活动任务而收到明确恢复错误。
+    if (work.persistenceError) return;
     this.schedule(work.task.sessionId);
     if (!this.hasActiveTasks(work.task.sessionId)) this.options.onSettled?.(work.task.sessionId);
   }
@@ -627,17 +638,30 @@ export class OrchestratorEngine {
       signal.throwIfAborted();
       if (isolated && !files.length) await this.remove(work.task, work.repo);
       signal.throwIfAborted();
-      this.complete(work, { status: 'completed', summary: text.trim() || null, errorMessage: null, files,
-        ...(!files.length && clearedWorktree) });
+      try {
+        this.complete(work, { status: 'completed', summary: text.trim() || null, errorMessage: null, files,
+          ...(!files.length && clearedWorktree) });
+      } catch (error) {
+        throw new TaskPersistenceError(error);
+      }
     } catch (error) {
+      if (error instanceof TaskPersistenceError) {
+        work.persistenceError = error;
+        throw error;
+      }
       disposeWatchdogs();
       finishTrace('error');
       let cleanupError: unknown;
       try { await this.remove(work.task, work.repo); } catch (failure) { cleanupError = failure; }
       const timedOut = Boolean(timeoutReason);
-      this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed', summary: text.trim() || null,
-        errorMessage: cleanupError ? apiError(cleanupError).message : timedOut ? timeoutReason! : signal.aborted ? null : apiError(error).message,
-        files: [], ...(!cleanupError && clearedWorktree) });
+      try {
+        this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed', summary: text.trim() || null,
+          errorMessage: cleanupError ? apiError(cleanupError).message : timedOut ? timeoutReason! : signal.aborted ? null : apiError(error).message,
+          files: [], ...(!cleanupError && clearedWorktree) });
+      } catch (failure) {
+        work.persistenceError = new TaskPersistenceError(failure);
+        throw work.persistenceError;
+      }
     } finally {
       releaseWorkspaceLock?.();
     }
@@ -803,7 +827,13 @@ export class OrchestratorEngine {
         ctx.signal?.removeEventListener('abort', abort);
       }
     }
-    return tasks.map(task => publicAgentTask(this.ownedTask(task.sessionId, task.id)));
+    const current = tasks.map(task => this.ownedTask(task.sessionId, task.id));
+    const stranded = current.filter(task => pending(task) && !this.active.has(task.id));
+    if (stranded.length) {
+      throw new ApiError(50001, 'Worker 终态未能写入存储，已停止继续等待并暂停自动推进：' +
+        stranded.map(task => task.id).join('、') + '。请检查存储可用性后重试。');
+    }
+    return current.map(publicAgentTask);
   }
 
   getTaskOutput(ctx: OrchestratorContext, taskId: string) {

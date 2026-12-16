@@ -91,6 +91,61 @@ test('最后一个后台 Worker 退出时通知会话由忙转闲且只通知一
   assert.equal(engine.hasActiveTasks(sessionId), false);
 });
 
+test('Worker 终态写库失败时停止后续调度并返回明确的恢复错误', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-worker-persistence-failure-'));
+  const store = new Store(home);
+  const release = Promise.withResolvers();
+  const runs = [];
+  const settled = [];
+  const engine = new OrchestratorEngine({
+    store,
+    home,
+    publish: () => {},
+    isMasterActive: () => true,
+    onSettled: sessionId => settled.push(sessionId),
+    registry: { get: () => ({ async run(request) {
+      const prompt = request.input.content;
+      runs.push(prompt);
+      if (prompt === '终态写库失败') {
+        await release.promise;
+        return;
+      }
+      await new Promise(resolve => request.signal?.addEventListener('abort', resolve, { once: true }));
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const tasks = [
+    engine.dispatchTask(context, { workerHarness: 'creaone-native', role: '收尾', taskPrompt: '终态写库失败', mode: 'read_only' }),
+    ...Array.from({ length: 4 }, (_, index) => engine.dispatchTask(context, {
+      workerHarness: 'creaone-native',
+      role: '等待',
+      taskPrompt: '占位任务 ' + index,
+      mode: 'read_only',
+    })),
+  ];
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(runs.length, 4);
+  assert.equal(store.agentTasks(sessionId).find(task => task.id === tasks[4].id).status, 'queued');
+
+  const updateAgentTask = store.updateAgentTask.bind(store);
+  store.updateAgentTask = (id, patch) => {
+    if (id === tasks[0].id && patch.status === 'completed') throw new Error('injected task terminal write failure');
+    return updateAgentTask(id, patch);
+  };
+  release.resolve();
+  await assert.rejects(
+    engine.waitTasks(context, { taskIds: [tasks[0].id], timeoutMs: 5_000 }),
+    /Worker 终态未能写入存储.*暂停自动推进/u,
+  );
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(runs.length, 4, '终态写库失败后不应启动排队中的第五个 Worker');
+  assert.equal(store.agentTasks(sessionId).find(task => task.id === tasks[4].id).status, 'queued');
+  assert.equal(store.agentTasks(sessionId).find(task => task.id === tasks[0].id).status, 'running');
+  assert.deepEqual(settled, []);
+});
+
 test('不同会话直接写入同一非 Git 工作区时串行执行，写前采集到完成始终持有锁', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-direct-write-lock-'));
   const root = join(home, 'workspace');

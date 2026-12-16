@@ -18,6 +18,16 @@ import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
 const issue = (owner, summary = '补齐校验') => ({ id: 'check', owner, severity: 'major', file: 'backend.txt', summary });
 const review = (...issues) => '审测结果\n```json\n' + JSON.stringify({ passed: !issues.length, summary: '审测结果', issues }) + '\n```';
+const reviewWithoutChanges = (...roles) => '审测结果\n```json\n' + JSON.stringify({
+  passed: true,
+  summary: '审测结果',
+  issues: [],
+  roleReviews: roles.map(role => ({
+    role,
+    decision: 'no_change_required',
+    reason: '本次实现范围已由其他角色完整覆盖',
+  })),
+}) + '\n```';
 const plan = '# 规格书\n实现工作流。\n\n# 任务拆解\n各端实现独立文件。';
 
 async function fixture(t, respond = () => '已完成', options = {}) {
@@ -378,12 +388,14 @@ test('禁用工作树时串行实现，本轮审测无有效 JSON 时带纠偏�
       // 第 1 次只输出纯文字；第 2 次带上次输出纠偏后给出合法结果。
       const retry = task.includes('以下是上次输出的开头');
       reviewPrompts.push(task);
-      return retry ? '正文末尾 ' + JSON.stringify({ passed: true, summary: '已修复', issues: [] }) : '没有结构化结果';
+      return retry ? '正文末尾 ' + reviewWithoutChanges('frontend', 'backend').split('```json\n')[1].split('\n```')[0]
+        : '没有结构化结果';
     }
     assert.doesNotMatch(body.messages[0].content, /用户设置的多 Agent 编排规则/u);
     return '完成';
   });
   await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
   assert.equal((await f.launch('验证串行')).code, 0);
   const done = await f.latest(terminal);
   assert.equal(done.status, 'completed', done.errorMessage);
@@ -438,11 +450,13 @@ test('继续运行与重跑审测阶段遇到无效审测 JSON 时同样原地�
       reviewAttempts++;
       // 首次审测给出真实问题（触发轮次上限）；之后每次的首个输出都无效，带纠偏提示的重试才给出合法结果。
       if (reviewAttempts === 1) return review(issue('backend'));
-      return alwaysInvalid || !task.includes('以下是上次输出的开头') ? '没有结构化结果' : review();
+      return alwaysInvalid || !task.includes('以下是上次输出的开头') ? '没有结构化结果'
+        : reviewWithoutChanges('frontend', 'backend');
     }
     return '完成';
   });
   await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
   const { data: started } = await f.launch('验证继续与重跑');
   const halted = await f.latest(item => item.id === started.id && terminal(item));
   assert.equal(halted.haltReason, 'max_rounds_exceeded');
@@ -451,7 +465,9 @@ test('继续运行与重跑审测阶段遇到无效审测 JSON 时同样原地�
   const continued = await f.api(f.workflow + started.id + '/continue', 'POST', { extraRounds: 1 });
   assert.equal(continued.code, 0, continued.message);
   const done = await f.latest(item => item.id === started.id && item.status === 'completed');
-  assert.deepEqual(sequence.slice(4), ['[fixing/backend/1]', '[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
+  assert.deepEqual(sequence.slice(4), [
+    '[fixing/frontend/1]', '[fixing/backend/1]', '[reviewing/reviewer/2]', '[reviewing/reviewer/2]',
+  ]);
   assert.deepEqual(done.reviews.map(item => item.passed), [false, true]);
   // 重跑审测阶段：无效输出先原地重试，成功后追加审测记录并恢复运行状态。
   sequence.length = 0;
@@ -597,7 +613,10 @@ test('手动重跑审测发现重大问题后撤销旧通过结论并暂停交�
   const f = await fixture(t, ({ task, toolCount }) => {
     if (task.startsWith('[planning/')) return plan;
     if (task.startsWith('[implementing/')) {
-      return toolCount ? '已写入' : [['write_file', { path: 'frontend.txt', content: '实现内容' }]];
+      return toolCount ? '已写入' : [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '实现内容',
+      }]];
     }
     if (task.startsWith('[reviewing/')) return failing ? review(issue('backend', '手动复查发现重大问题')) : review();
     return '完成';
@@ -617,6 +636,65 @@ test('手动重跑审测发现重大问题后撤销旧通过结论并暂停交�
   assert.deepEqual(retried.data.run.reviews.map(item => item.passed), [false]);
   assert.equal(retried.data.run.reviewAttempts?.length, 1);
   assert.equal(retried.data.run.reviewAttempts?.[0].passed, true);
+});
+
+test('拒绝计划后单独重跑审测不能绕过计划批准直接交付', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, ({ task }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[reviewing/')) return reviewWithoutChanges('frontend', 'backend');
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: true, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  const started = await f.launch('拒绝后重跑审测');
+  assert.equal(started.code, 0, started.message);
+  const waiting = await f.latest(run => run.id === started.data.id && run.status === 'awaiting_approval');
+  assert.equal((await f.api(f.workflow + waiting.id + '/approve', 'POST', { decision: 'reject' })).code, 0);
+  const rejected = await f.latest(run => run.id === waiting.id && terminal(run));
+  assert.equal(rejected.haltReason, 'user_rejected');
+
+  const retried = await f.api(f.workflow + waiting.id + '/stages/reviewer/retry', 'POST', {});
+  assert.equal(retried.code, 0, retried.message);
+  assert.equal(retried.data.run.status, 'halted');
+  assert.equal(retried.data.run.haltReason, 'review_not_passed');
+  assert.equal(retried.data.run.planApproval, null);
+  assert.match(retried.data.run.errorMessage ?? '', /尚未获得批准/u);
+});
+
+test('已交付运行重跑规划并改变内容时归档旧审测并要求重新确认', { timeout: 60_000 }, async t => {
+  let planningCalls = 0;
+  const f = await fixture(t, ({ task }) => {
+    if (task.startsWith('[planning/')) {
+      planningCalls += 1;
+      return planningCalls === 1 ? plan : plan.replace('实现工作流', '按新的约束实现工作流');
+    }
+    if (task.startsWith('[implementing/')) {
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '实现结果',
+      }]];
+    }
+    if (task.startsWith('[reviewing/')) return review();
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('规划变化后重新确认');
+  assert.equal(started.code, 0, started.message);
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  assert.equal(completed.reviews.at(-1).passed, true);
+
+  const retried = await f.api(f.workflow + completed.id + '/stages/planner/retry', 'POST', {});
+  assert.equal(retried.code, 0, retried.message);
+  const changed = retried.data.run;
+  assert.equal(changed.status, 'halted');
+  assert.equal(changed.haltReason, 'plan_changed');
+  assert.equal(changed.planVersion, (completed.planVersion ?? 0) + 1);
+  assert.equal(changed.planApproval, null);
+  assert.deepEqual(changed.reviews, []);
+  assert.equal(changed.reviewAttempts?.at(-1)?.passed, true);
+  assert.match(changed.reviewAttempts?.at(-1)?.reason ?? '', /旧审测结论作废/u);
+  assert.match(changed.finalReportMd, /重新确认计划/u);
 });
 
 test('计划批准写库失败可原样重试，发布事件失败也不阻止唤醒执行', async t => {
@@ -660,6 +738,54 @@ test('计划批准写库失败可原样重试，发布事件失败也不阻止�
   assert.equal(approved.planApproval?.version, 0);
   assert.equal(pipeline.active.get(sessionId)?.approval, undefined);
   pipeline.active.delete(sessionId);
+});
+
+test('流水线终态事务回滚时不通知队列按成功推进', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-terminal-transaction-'));
+  const store = new Store(home);
+  t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const run = store.createWorkflowRun({
+    sessionId,
+    workspaceId: PERSONAL_WORKSPACE_ID,
+    turnId: 'turn-terminal',
+    mode: 'full',
+    prompt: '终态事务失败',
+    status: 'reviewing',
+    currentPhase: 'reviewing',
+    maxRounds: 1,
+    profileSnapshot: store.orchestrationProfile(),
+    graphSnapshot: undefined,
+    activeEdgeIds: [],
+    loopTriggered: false,
+  });
+  const settled = [];
+  const pipeline = new WorkflowPipelineEngine({
+    store,
+    orchestrator: {},
+    assertSessionIdle: () => {},
+    publish: () => {},
+    registry: { has: () => true },
+    onSettled: (id, status) => settled.push([id, status]),
+  });
+  const execution = {
+    run,
+    context: { sessionId, turnId: run.turnId, masterHarness: PERSONAL_WORKSPACE_ID, depth: 0 },
+    controller: new AbortController(),
+    done: Promise.withResolvers(),
+    attemptId: 'attempt-terminal-failure',
+  };
+  pipeline.active.set(sessionId, execution);
+  store.enqueueWorkflowChatDelivery = () => { throw new Error('injected delivery transaction failure'); };
+
+  await assert.rejects(
+    pipeline.finishExecution(execution, { status: 'completed' }),
+    /injected delivery transaction failure/u,
+  );
+  assert.equal(store.workflowRun(run.id).status, 'reviewing');
+  assert.equal(store.workflowChatDelivery(run.id, execution.attemptId), undefined);
+  assert.deepEqual(settled, [[sessionId, 'failed']]);
+  assert.equal(pipeline.active.has(sessionId), false);
 });
 
 test('整轮回滚只恢复已归属的工具写入，执行期间人工另存的文件会保留并列出', { timeout: 30000 }, async t => {
@@ -750,11 +876,12 @@ test('继续不会执行任何阶段时明确报错且不重复落账；聊天�
       if (task.includes('用户需求：\n契约继续')) return review(issue('contract'));
       const failing = failNextReview;
       failNextReview = false;
-      return failing ? review(issue('backend')) : review();
+      return failing ? review(issue('backend')) : reviewWithoutChanges('frontend', 'backend');
     }
     return '完成';
   });
   await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
   const countEvents = async type => (await f.api(f.path + '/events')).data.filter(event => event.type === type).length;
   const stopped = async id => f.latest(item => item.id === id && terminal(item));
 
@@ -772,7 +899,9 @@ test('继续不会执行任何阶段时明确报错且不重复落账；聊天�
   const continued = await f.api(f.workflow + halted.id + '/continue', 'POST', { extraRounds: 2 });
   assert.equal(continued.code, 0, continued.message);
   assert.equal((await f.latest(item => item.id === halted.id && item.status === 'completed')).reviews.length, 2);
-  assert.deepEqual(sequence.slice(before.tasks), ['[fixing/backend/1]', '[reviewing/reviewer/2]']);
+  assert.deepEqual(sequence.slice(before.tasks), [
+    '[fixing/frontend/1]', '[fixing/backend/1]', '[reviewing/reviewer/2]',
+  ]);
 
   // 上一轮审测带契约冲突且开启「契约冲突即停」：继续同样不会执行任何阶段（仅审测模式没有规划产物，不能继续，故用完整运行）。
   sequence.length = 0;
@@ -947,7 +1076,10 @@ for (const phase of ['implementing', 'fixing']) {
         async probe() { return { id: this.id, name: this.name, available: true, authenticated: true, defaultModel: 'test-model' }; },
         async run(request, callbacks) {
           const writeImpl = () => {
-            try { mkdirSync(request.cwd, { recursive: true }); writeFileSync(join(request.cwd, 'impl-change.txt'), 'changed'); } catch { /* 忽略写入失败 */ }
+            try {
+              mkdirSync(request.cwd, { recursive: true });
+              writeFileSync(join(request.cwd, 'impl-change.txt'), 'changed-' + attempts.length);
+            } catch { /* 忽略写入失败 */ }
           };
           if (!request.input.content.startsWith('[' + phase + '/')) {
             writeImpl();
@@ -956,7 +1088,7 @@ for (const phase of ['implementing', 'fixing']) {
           }
           attempts.push(request);
           if (attempts.length === 2) {
-            if (succeeds) { if (phase === 'implementing') writeImpl(); callbacks.emit('text_delta', { delta: '纠偏后完成' }); }
+            if (succeeds) { writeImpl(); callbacks.emit('text_delta', { delta: '纠偏后完成' }); }
             return;
           }
           callbacks.emit('tool_call', { callId: 'c1', toolName: 'run_shell', args: {}, riskLevel: 'L3' });
@@ -1266,6 +1398,7 @@ async function restoreInterruptedRun(f, snapshot, patch = {}) {
 
 test('运行时中断后规划重做，审批中断后重新确认且不重复规划', { timeout: 60_000 }, async t => {
   let planningCalls = 0;
+  let implementationVersion = 0;
   const f = await fixture(t, ({ task, toolCount }) => {
     if (task.startsWith('[planning/')) {
       planningCalls += 1;
@@ -1273,7 +1406,10 @@ test('运行时中断后规划重做，审批中断后重新确认且不重复�
     }
     if (task.startsWith('[implementing/')) {
       if (toolCount) return '已完成写入';
-      return [['write_file', { path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt', content: '已实现' }]];
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '已实现-' + (++implementationVersion),
+      }]];
     }
     return review();
   });
@@ -1431,6 +1567,7 @@ test('恢复前发现已落盘文件被外部修改时会重跑对应阶段', { 
 
 test('子目录工作区的 Git 文件指纹按工作区根解释，交付文件缺失后不会复用旧阶段', { timeout: 60_000 }, async t => {
   let frontendCalls = 0;
+  let backendCalls = 0;
   const requests = [];
   const f = await fixture(t, ({ task, toolCount }) => {
     requests.push(task.split('\n', 1)[0]);
@@ -1441,8 +1578,9 @@ test('子目录工作区的 Git 文件指纹按工作区根解释，交付文件
       return [['write_file', { path: 'frontend.txt', content: frontendCalls === 1 ? '前端首版' : '子目录恢复版' }]];
     }
     if (task.startsWith('[implementing/backend/')) {
+      backendCalls += 1;
       if (toolCount) return '已完成写入';
-      return [['write_file', { path: 'backend.txt', content: '后端恢复版' }]];
+      return [['write_file', { path: 'backend.txt', content: '后端恢复版-' + backendCalls }]];
     }
     return review();
   }, { subdir: 'pkg' });
@@ -1502,6 +1640,35 @@ test('必要实现角色失败后，综合审测通过也不能直接交付', { 
   assert.ok(done.reviews.at(-1).issues.some(item => item.owner === 'frontend' && /实现阶段未完成/u.test(item.summary)));
 });
 
+test('必要角色只返工文字、没有落盘证据时，第二轮普通通过仍不能解除交付阻断', { timeout: 60_000 }, async t => {
+  let reviewCount = 0;
+  const f = await fixture(t, async ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      return toolCount ? '' : [['write_file', { path: '../越界前端.txt', content: '不应写入' }]];
+    }
+    if (task.startsWith('[fixing/frontend/')) return '已核对，当前没有文件需要修改';
+    if (task.startsWith('[implementing/backend/')) {
+      return [['write_file', { path: 'backend.txt', content: '后端已完成' }]];
+    }
+    if (task.startsWith('[reviewing/')) return ++reviewCount === 1 ? review(issue('frontend')) : review();
+    return review();
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 2 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('零文件返工不能解除阻断');
+  assert.equal(started.code, 0, started.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'halted');
+  assert.equal(done.haltReason, 'max_rounds_exceeded');
+  const fixes = done.stages.filter(stage => stage.phase === 'fixing' && stage.role === 'frontend');
+  assert.equal(fixes.length, 1);
+  assert.equal(fixes[0].files.length, 0);
+  assert.ok(done.reviews.at(-1).issues.some(item => (
+    item.owner === 'frontend' && item.id === 'required-role/frontend' && /无需变更/u.test(item.summary)
+  )));
+});
+
 test('审测逐项复核未完成角色且确认无需变更后，可记录依据并交付现有成果', { timeout: 60_000 }, async t => {
   const accepted = JSON.stringify({
     passed: true,
@@ -1536,10 +1703,12 @@ test('编排附件引用跨重跑保留、计入已引用额度，原文件缺�
     prompts.push(task);
     if (task.startsWith('[planning/')) return plan;
     if (task.startsWith('[implementing/frontend/')) {
-      return [['write_file', { path: 'frontend.txt', content: '前端实现' }]];
+      const runTag = task.match(/附件重跑 (\d+)/u)?.[1] ?? 'retry';
+      return [['write_file', { path: 'frontend.txt', content: '前端实现-' + runTag }]];
     }
     if (task.startsWith('[implementing/backend/')) {
-      return [['write_file', { path: 'backend.txt', content: '后端实现' }]];
+      const runTag = task.match(/附件重跑 (\d+)/u)?.[1] ?? 'retry';
+      return [['write_file', { path: 'backend.txt', content: '后端实现-' + runTag }]];
     }
     return review();
   });
