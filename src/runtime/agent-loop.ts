@@ -43,6 +43,7 @@ import { SessionTitleService } from './session-title.ts';
 import { readSessionHistory, sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 import { collectStepStats, estimateOutputTokens, tokenRate } from './telemetry.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
+import { filterCurrentWorkflowReports } from './workflow-report-history.ts';
 import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
 import type { DynamicProbeGuidance, WorkerValidationGrant } from './worker-approval.ts';
@@ -358,7 +359,8 @@ export class AgentLoop {
     if (this.active.has(sessionId)) throw new ApiError(40301, '请先结束当前轮次');
     let session = this.store.session(sessionId);
     const model = this.models.select(input.providerId, input.modelId);
-    const past = options.history ?? this.store.conversationEvents(sessionId);
+    const projectedHistory = options.history ?? this.store.conversationEvents(sessionId);
+    const past = filterCurrentWorkflowReports(projectedHistory, this.store.workflowReportOrigins(sessionId));
     const turnId = options.turnId ?? randomUUID();
     const controller = options.controller ?? new AbortController();
     const root = this.store.workspace(session.workspaceId).rootPath;
@@ -521,7 +523,7 @@ export class AgentLoop {
     if (this.active.has(sessionId)) throw new ApiError(40301, '请先停止当前回复再压缩会话');
     if (this.compactions.has(sessionId)) throw new ApiError(40301, '请等待当前会话压缩完成');
     const session = this.store.session(sessionId);
-    const events = this.store.events(sessionId);
+    const events = filterCurrentWorkflowReports(this.store.events(sessionId), this.store.workflowReportOrigins(sessionId));
     const history = uncompressedMessages(events, session.compactedBeforeSeq ?? 0);
     if (history.length < 2) throw new ApiError(40001, '当前暂无足够的可压缩历史对话');
     const selection = this.models.select(input.providerId, input.modelId);

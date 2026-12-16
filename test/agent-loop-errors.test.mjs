@@ -29,6 +29,7 @@ function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = f
     select: () => ({ id: model.modelId, provider: { apiType } }),
     contextWindow: () => contextWindow,
     maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
+    utility: selection => selection,
     connect: () => model,
   }, (type, data) => {
     events.push({ type, data });
@@ -65,6 +66,42 @@ function textResponse() {
     { type: 'text-start', id: 'answer' }, { type: 'text-delta', id: 'answer', delta: '已完成' },
     { type: 'text-end', id: 'answer' }, finish('stop'),
   ] }) };
+}
+
+function summaryResponse(text = '压缩摘要') {
+  return {
+    content: [{ type: 'text', text }],
+    finishReason: { unified: 'stop' },
+    usage: { inputTokens: { total: 10 }, outputTokens: { total: 5 } },
+    warnings: [],
+  };
+}
+
+function promptText(call) {
+  return call.prompt.filter(item => item.role === 'user' || item.role === 'assistant')
+    .flatMap(item => typeof item.content === 'string' ? [item.content]
+      : item.content.filter(part => part.type === 'text').map(part => part.text)).join('\n');
+}
+
+function seedVersionedWorkflowReports(store, session) {
+  const turnId = 'workflow-report-history';
+  store.append(session.id, 'user', 'user_message', { turnId, content: '实现需求' });
+  const run = store.createWorkflowRun({
+    sessionId: session.id, workspaceId: session.workspaceId, turnId, prompt: '实现需求',
+    mode: 'full', status: 'completed', currentPhase: 'completed', maxRounds: 1, profileSnapshot: {},
+  });
+  const oldRevision = run.revision ?? 1;
+  store.updateWorkflowRun(run.id, { status: 'failed', finalReportMd: '新版重大问题标记' });
+  const currentRevision = store.workflowRun(run.id).revision ?? oldRevision + 1;
+  store.append(session.id, 'assistant', 'assistant_message', {
+    turnId, content: '新版重大问题标记：不能交付。', sourceKind: 'workflow',
+    workflowRunId: run.id, runRevision: currentRevision,
+  });
+  store.append(session.id, 'assistant', 'assistant_message', {
+    turnId, content: '旧版唯一通过标记：审测通过。', sourceKind: 'workflow',
+    workflowRunId: run.id, runRevision: oldRevision,
+  });
+  return run;
 }
 
 async function runWorkspaceTurn({ agent, store, session, root, events }, worker, turnId) {
@@ -353,6 +390,41 @@ test('切回内置小窗口模型时保留首轮约束和最近消息，裁剪�
   assert.match(historyText, /继续/u);
   assert.doesNotMatch(historyText, /中间历史-7/u);
   assert.ok(historyText.length < 20_000);
+});
+
+test('内置续聊只回放当前版本编排报告，旧报告仍保留在本地时间线', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doStream: [textResponse()] });
+  const fixture = setup(t, model, undefined, 'openai-compatible');
+  const { agent, session, store, emitter } = fixture;
+  seedVersionedWorkflowReports(store, session);
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  const request = promptText(model.doStreamCalls[0]);
+  assert.match(request, /新版重大问题标记/u);
+  assert.doesNotMatch(request, /旧版唯一通过标记/u);
+  const reports = store.conversationEvents(session.id).filter(event =>
+    event.type === 'assistant_message' && event.payload.sourceKind === 'workflow');
+  assert.equal(reports.length, 2);
+  assert.ok(reports.some(event => event.payload.content.includes('旧版唯一通过标记')));
+});
+
+test('压缩摘要只使用当前版本编排报告，不把晚到的旧通过结论带入摘要', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({
+    doGenerate: [summaryResponse('压缩摘要：新版仍存在重大问题。')],
+    doStream: [textResponse()],
+  });
+  const fixture = setup(t, model, undefined, 'openai-compatible');
+  const { agent, session, store } = fixture;
+  seedVersionedWorkflowReports(store, session);
+  const result = await agent.compactSession(session.id);
+  assert.match(result.summaryText, /新版仍存在重大问题/u);
+  const request = JSON.stringify(model.doGenerateCalls[0].prompt);
+  assert.match(request, /新版重大问题标记/u);
+  assert.doesNotMatch(request, /旧版唯一通过标记/u);
+  assert.ok(store.events(session.id).some(event =>
+    event.type === 'assistant_message' && event.payload.content.includes('旧版唯一通过标记')));
 });
 
 test('原生模型回放历史与摘要前统一脱敏，原始会话事件保持不变', { timeout: 10_000 }, async t => {
