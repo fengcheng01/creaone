@@ -14,6 +14,8 @@ import { AcpAdapter, acpRuntimeArgs, createBuiltinAcpHarnesses, extractAcpModels
 import { JsonRpcStdio } from '../src/runtime/harnesses/jsonrpc-stdio.ts';
 import { resolveHarnessExecutable } from '../src/runtime/harnesses/registry.ts';
 import { startRuntime } from '../src/runtime/server.ts';
+import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+import { Store } from '../src/storage/db.ts';
 
 const fixture = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url));
 const mcpServers = { 'creaone-orchestrator': {
@@ -296,8 +298,53 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
     assert.equal((await api('/sessions')).data[0].activeHarness, 'creaone-native');
     assert.equal((await api(idPath, 'DELETE')).code, 40401);
     assert.equal((await api(configPath, 'PATCH', {})).code, 40401);
+    const recreated = await api('/harnesses/acp', 'POST', { ...input, name: '测试引擎', env: {} });
+    assert.equal(recreated.code, 0, recreated.message);
+    assert.notEqual(recreated.data.id, harness.id);
   } finally {
     db.close();
+  }
+});
+
+test('自定义 ACP 删除或接收方配置变化时取消旧交接并暂停引用队列', () => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-acp-identity-'));
+  const store = new Store(home);
+  try {
+    const host = createKeychain();
+    const id = 'acp-identity';
+    const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: 'ACP 身份回归' });
+    store.saveCustomAcpHarness(id, { name: '旧接收方', command: process.execPath, args: [fixture] }, host);
+    const queue = [{
+      id: 'queued-message', kind: 'message',
+      input: { content: '继续', harnessId: id, permissionMode: 'standard' },
+    }];
+    store.run(`INSERT INTO session_queues(session_id,revision,paused,item_count,workflow_count,items_json)
+      VALUES(?,0,NULL,1,0,?)`, session.id, JSON.stringify(queue));
+    store.replacePendingHandoffSelection({
+      id: 'selection', sessionId: session.id, harnessId: id, kind: 'attachment', sourceSeq: 1, round: 1,
+      label: '第 1 轮 · 需求.txt', preview: '需求', payload: { attachmentId: 'attachment' },
+      status: 'pending', createdAt: new Date().toISOString(),
+    });
+    store.saveCustomAcpHarness(id, { command: process.execPath, args: [fixture, '--changed'] }, host);
+    assert.equal(store.pendingHandoffSelections(session.id, id).length, 0);
+    const changed = store.get('SELECT paused,revision FROM session_queues WHERE session_id=?', session.id);
+    assert.match(changed.paused, /命令、账号或版本配置已变化/u);
+    assert.equal(changed.revision, 1);
+
+    store.replacePendingHandoffSelection({
+      id: 'selection-delete', sessionId: session.id, harnessId: id, kind: 'attachment', sourceSeq: 1, round: 1,
+      label: '第 1 轮 · 需求.txt', preview: '需求', payload: { attachmentId: 'attachment' },
+      status: 'pending', createdAt: new Date().toISOString(),
+    });
+    store.deleteCustomAcpHarness(id);
+    assert.equal(store.pendingHandoffSelections(session.id, id).length, 0);
+    assert.ok(store.deletedAcpHarnessIds().includes(id));
+    const deleted = store.get('SELECT paused,revision FROM session_queues WHERE session_id=?', session.id);
+    assert.match(deleted.paused, /引擎已删除/u);
+    assert.equal(deleted.revision, 2);
+  } finally {
+    store.close();
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

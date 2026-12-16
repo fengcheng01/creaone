@@ -140,7 +140,11 @@ export class OrchestratorMcpServer {
       ...(ticket.context.signal ? [ticket.context.signal] : [])]);
     if (signal.aborted || !this.isActive(ticket.context)) return this.reply(res, 401, '编排 MCP 令牌无效');
     res.once('close', () => client.abort());
-    const tools = orchestratorTools(this.engine, { ...ticket.context, signal });
+    const tools = orchestratorTools(this.engine, {
+      ...ticket.context,
+      signal,
+      parentSignal: ticket.context.signal ?? ticket.controller.signal,
+    });
     const server = new McpServer({ name: ORCHESTRATOR_MCP_NAME, version: '1.0.0' });
     const reply = async (run: () => unknown) => {
       try {

@@ -259,15 +259,15 @@ async function serveDeliverableVideo(
   }
 }
 
-function acpHarnessId(input: CreateAcpHarnessInput, registry: HarnessRegistry) {
+function acpHarnessId(input: CreateAcpHarnessInput, registry: HarnessRegistry, reserved = new Set<string>()) {
   if (input.id) {
-    if (registry.has(input.id)) throw new ApiError(40901, '引擎标识已存在');
+    if (registry.has(input.id) || reserved.has(input.id)) throw new ApiError(40901, '引擎标识已存在或曾被已删除的实例使用');
     return input.id;
   }
   const slug = input.name.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '');
   const base = slug.length >= 2 ? slug : input.presetId ?? (slug ? slug + '-agent' : 'agent');
   let id = 'acp-' + base.slice(0, 41);
-  for (let index = 2; registry.has(id); index++) {
+  for (let index = 2; registry.has(id) || reserved.has(id); index++) {
     const suffix = '-' + index;
     id = 'acp-' + base.slice(0, 41 - suffix.length) + suffix;
   }
@@ -489,6 +489,9 @@ export async function startRuntime({
       (context.masterHarness === NATIVE_HARNESS && pipeline.isTurnActive(context.sessionId, context.turnId)),
     onTaskRunning: task => pipeline.taskRunning(task),
     onTaskTrace: (task, trace, output) => pipeline.taskTrace(task, trace, output),
+    onSettled: id => {
+      if (!shutdown.signal.aborted) queues.advance(id);
+    },
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
   });
   const orchestratorMcp = new OrchestratorMcpServer(orchestrator, context => agent.isMasterActive(context));
@@ -968,7 +971,7 @@ export async function startRuntime({
       if (id === 'acp' && count === 3 && action === 'presets' && method === 'GET') return send(res, ACP_HARNESS_PRESETS);
       if (id === 'acp' && count === 2 && method === 'POST') {
         const input = await readBody(req, createAcpHarnessSchema);
-        const target = acpHarnessId(input, registry);
+        const target = acpHarnessId(input, registry, new Set(store.deletedAcpHarnessIds()));
         registry.register(acpAdapter(store.saveCustomAcpHarness(target, input, host)));
         return send(res, await registry.probe(target));
       }

@@ -37,6 +37,8 @@ export interface OrchestratorContext {
   masterHarness: HarnessId;
   depth: number;
   signal?: AbortSignal;
+  /** Master 轮次生命周期。MCP 单次请求的 signal 在响应结束后会中止，不能用来取消其派生的后台 Worker。 */
+  parentSignal?: AbortSignal;
   captureWorkspaceDiff?: boolean;
 }
 
@@ -96,6 +98,8 @@ interface Options {
   isMasterActive(context: OrchestratorContext): boolean;
   onTaskRunning?(task: AgentTaskRecord): void;
   onTaskTrace?(task: AgentTaskRecord, trace: WorkflowTraceEntry, output?: string): void;
+  /** 最后一个后台 Worker 退出后通知会话空闲；只应在没有 queued/running Worker 时调用。 */
+  onSettled?(sessionId: string): void;
   withRepoLock<T>(sessionId: string, repo: string, callback: () => Promise<T>): Promise<T>;
 }
 
@@ -277,11 +281,12 @@ export class OrchestratorEngine {
     // 父级执行尝试的取消信号就是全部 Worker 的停止信号。断开时等待 Worker 自己的
     // 宽限退出流程收尾，避免上层已经返回“已取消”，后台模型或可写工具还在继续。
     const stopWithParent = () => { void this.cancel(work); };
-    if (ctx.signal) {
-      if (ctx.signal.aborted) stopWithParent();
+    const parentSignal = ctx.parentSignal ?? (ctx.depth === 0 ? ctx.signal : undefined);
+    if (parentSignal) {
+      if (parentSignal.aborted) stopWithParent();
       else {
-        ctx.signal.addEventListener('abort', stopWithParent, { once: true });
-        work.detachParentAbort = () => ctx.signal?.removeEventListener('abort', stopWithParent);
+        parentSignal.addEventListener('abort', stopWithParent, { once: true });
+        work.detachParentAbort = () => parentSignal.removeEventListener('abort', stopWithParent);
       }
     }
     this.active.set(task.id, work);
@@ -311,6 +316,7 @@ export class OrchestratorEngine {
     work.releaseAdapter?.();
     work.done.resolve();
     this.schedule(work.task.sessionId);
+    if (!this.hasActiveTasks(work.task.sessionId)) this.options.onSettled?.(work.task.sessionId);
   }
 
   private complete(work: Work, patch: Pick<StoredAgentTask, 'status' | 'summary' | 'errorMessage' | 'files'> &

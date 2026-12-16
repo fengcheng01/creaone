@@ -52,12 +52,17 @@ export class NativeAdapter implements HarnessAdapter {
   run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks, options?: NativeTurnOptions) {
     if ((request.depth ?? 0) > 0) return this.loop.runWorker(request, callbacks);
     const sessionId = request.sessionId;
+    let delivered = false;
     const accepted = this.loop.start(sessionId, request.input, {
       ...options, turnId: request.turnId, handoffPrefix: request.handoffPrefix,
+      onDelivered: () => {
+        if (delivered) return;
+        delivered = true;
+        callbacks.delivered?.();
+      },
     });
-    callbacks.delivered?.();
     return this.loop.waitForTurn(sessionId).then(() => {
-      if (this.store.events(sessionId).some(event =>
+      if (delivered && this.store.events(sessionId).some(event =>
         event.payload.turnId === accepted.turnId && (event.type === 'user_message' || event.type === 'turn_started'))) {
         callbacks.bind(sessionId);
       }

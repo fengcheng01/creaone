@@ -503,8 +503,37 @@ export class Store extends DatabaseConnection {
       ...existing, ...patch, id, name, command, envCipher: Object.fromEntries(envCipher),
       args: patch.args ?? existing?.args ?? [], defaultModel: patch.defaultModel ?? existing?.defaultModel ?? '',
     };
-    this.writeCustomAcpHarnesses({ ...configs, [id]: config });
+    const receiverChanged = Boolean(existing && (
+      existing.name !== config.name || existing.command !== config.command ||
+      existing.executablePath !== config.executablePath || existing.presetId !== config.presetId ||
+      JSON.stringify(existing.args) !== JSON.stringify(config.args) ||
+      JSON.stringify(existing.envCipher) !== JSON.stringify(config.envCipher)
+    ));
+    this.transaction(() => {
+      this.writeCustomAcpHarnesses({ ...configs, [id]: config });
+      if (receiverChanged) this.invalidateAcpIdentity(id, '目标引擎的命令、账号或版本配置已变化，请重新确认交接与队列');
+    });
     return config;
+  }
+
+  /** 接收方配置变化或引擎实例被删除时，旧交接选择不能再用于新目标。 */
+  private invalidateAcpIdentity(id: string, reason: string) {
+    this.run("UPDATE session_handoff_selections SET status='cancelled' WHERE harness_id=? AND status='pending'", id);
+    this.run(`UPDATE session_queues SET paused=?,revision=revision+1
+      WHERE item_count>0 AND EXISTS (
+        SELECT 1 FROM json_each(items_json) item WHERE
+          (json_extract(item.value,'$.kind')='message' AND json_extract(item.value,'$.input.harnessId')=?)
+          OR (json_extract(item.value,'$.kind')='workflow' AND (
+            json_extract(item.value,'$.workflow.harnessId')=?
+            OR EXISTS (SELECT 1 FROM json_each(json_extract(item.value,'$.workflow.roleOverrides')) role
+              WHERE json_extract(role.value,'$.harnessId')=?)
+          ))
+      )`, reason, id, id, id);
+  }
+
+  deletedAcpHarnessIds(): string[] {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='deleted_acp_harness_ids'");
+    return row ? JSON.parse(row.value) as string[] : [];
   }
 
   deleteCustomAcpHarness(id: string) {
@@ -512,9 +541,14 @@ export class Store extends DatabaseConnection {
       const configs = this.customAcpHarnesses();
       delete configs[id];
       this.writeCustomAcpHarnesses(configs);
+      const deleted = new Set(this.deletedAcpHarnessIds());
+      deleted.add(id);
+      this.run("INSERT INTO app_settings VALUES ('deleted_acp_harness_ids',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        JSON.stringify([...deleted].slice(-1000)));
       this.run("UPDATE sessions SET active_harness=?,active_model='',active_provider='',updated_at=? WHERE active_harness=?",
         NATIVE_HARNESS, now(), id);
       this.run('DELETE FROM session_harness_bindings WHERE harness_id=?', id);
+      this.invalidateAcpIdentity(id, '排队或交接引用的自定义 ACP 引擎已删除，请重新选择');
     });
   }
 

@@ -12,7 +12,7 @@ import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 
-function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = false) {
+function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = false, contextWindow = 128_000) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-tool-errors-')));
   const data = codingWorkspace ? join(home, 'data') : home;
   const store = new Store(data);
@@ -27,7 +27,7 @@ function setup(t, model, mcp, apiType = 'openai-compatible', codingWorkspace = f
   const emitter = new EventEmitter();
   const agent = new AgentLoop(store, new Snapshots(store, data), {
     select: () => ({ id: model.modelId, provider: { apiType } }),
-    contextWindow: () => 128_000,
+    contextWindow: () => contextWindow,
     maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
     connect: () => model,
   }, (type, data) => {
@@ -322,4 +322,47 @@ test('无输出无工具调用的响应流中断自动重试 1 次；连续失�
   assert.equal(terminal2.type, 'turn_error');
   assert.equal(terminal2.data.message, '模型响应流异常中断或返回数据不完整，请稍后重试');
   assert.equal(alwaysFailModel.doStreamCalls.length, 2);
+});
+
+test('切回内置小窗口模型时保留首轮约束和最近消息，裁剪超长历史并给回查序号', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doStream: [textResponse()] });
+  const fixture = setup(t, model, undefined, 'openai-compatible', false, 4_096);
+  const { agent, session, store } = fixture;
+  store.append(session.id, 'user', 'user_message', {
+    turnId: 'old-first', content: '首轮约束标记：必须使用 Java 8。' + '旧'.repeat(20_000),
+  });
+  for (let index = 0; index < 14; index++) {
+    store.append(session.id, 'assistant', 'assistant_message', {
+      turnId: 'old-' + index, content: '中间历史-' + index + '文'.repeat(700),
+    });
+  }
+  store.append(session.id, 'assistant', 'assistant_message', {
+    turnId: 'old-recent', content: '最近结论标记：下一步只运行 Maven 验证。',
+  });
+  const done = once(fixture.emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  const prompt = model.doStreamCalls[0].prompt;
+  const historyText = prompt.filter(item => item.role === 'user' || item.role === 'assistant')
+    .flatMap(item => typeof item.content === 'string' ? [item.content]
+      : item.content.filter(part => part.type === 'text').map(part => part.text)).join('\n');
+  assert.match(historyText, /首轮约束标记：必须使用 Java 8/u);
+  assert.match(historyText, /最近结论标记/u);
+  assert.match(historyText, /read_session_history/u);
+  assert.match(historyText, /继续/u);
+  assert.doesNotMatch(historyText, /中间历史-7/u);
+  assert.ok(historyText.length < 20_000);
+});
+
+test('仅本轮必发内容超过模型窗口时不调用上游并返回明确错误', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doStream: [textResponse()] });
+  const fixture = setup(t, model, undefined, 'openai-compatible', false, 4_096);
+  const done = once(fixture.emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  fixture.agent.start(fixture.session.id, { content: '超额输入'.repeat(5_000) });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_error');
+  assert.equal(terminal.data.code, 40901);
+  assert.match(terminal.data.message, /目标模型上下文不足/u);
+  assert.equal(model.doStreamCalls.length, 0);
 });

@@ -67,6 +67,29 @@ test('同一会话最多并行四个 Worker，级联中止覆盖运行中和排�
   assert.deepEqual(store.agentTasks(sessionId).map(task => task.status), Array(5).fill('cancelled'));
 });
 
+test('最后一个后台 Worker 退出时通知会话由忙转闲且只通知一次', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-worker-settled-'));
+  const store = new Store(home);
+  const release = Promise.withResolvers();
+  const settled = [];
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    onSettled: sessionId => settled.push(sessionId),
+    registry: { get: () => ({ async run() { await release.promise; } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, { workerHarness: 'creaone-native', role: '收尾', taskPrompt: '等待完成' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(settled, []);
+  assert.equal(engine.hasActiveTasks(sessionId), true);
+  release.resolve();
+  await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
+  assert.deepEqual(settled, [sessionId]);
+  assert.equal(engine.hasActiveTasks(sessionId), false);
+});
+
 test('Worker 工具轨迹保存真实操作类型与脱敏失败摘要', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-trace-operation-'));
   const store = new Store(home);

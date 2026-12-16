@@ -834,6 +834,7 @@ export class WorkflowPipelineEngine {
       if (controller.signal.aborted) await this.abortAttemptWorkers(execution);
       this.active.delete(sessionId);
       this.options.island?.clearWorkflowGate(run.id);
+      this.options.onSettled?.(sessionId, this.store.workflowRun(runId).status);
       // 中止与关闭流程会等待这次执行退出，重跑结束后必须给出信号。
       execution.done.resolve();
     }
@@ -931,6 +932,7 @@ export class WorkflowPipelineEngine {
       if (controller.signal.aborted) await this.abortAttemptWorkers(execution);
       this.active.delete(sessionId);
       this.options.island?.clearWorkflowGate(run.id);
+      this.options.onSettled?.(sessionId, this.store.workflowRun(run.id).status);
       // 中止与关闭流程会等待这次执行退出，继续结束后必须给出信号。
       execution.done.resolve();
     }

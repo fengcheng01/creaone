@@ -550,7 +550,11 @@ test('重跑在标记运行中时写库失败，不会把会话留在有活跃�
   const run = store.createWorkflowRun({ sessionId, workspaceId: PERSONAL_WORKSPACE_ID, turnId: 'turn-retry', mode: 'full', prompt: '重跑',
     status: 'completed', currentPhase: 'completed', maxRounds: 1, profileSnapshot: store.orchestrationProfile(),
     graphSnapshot: undefined, activeEdgeIds: [], loopTriggered: false });
-  const pipeline = new WorkflowPipelineEngine({ store, orchestrator: {}, assertSessionIdle: () => {}, publish: () => {}, registry: { has: () => true } });
+  const settled = [];
+  const pipeline = new WorkflowPipelineEngine({
+    store, orchestrator: {}, assertSessionIdle: () => {}, publish: () => {}, registry: { has: () => true },
+    onSettled: (id, status) => settled.push([id, status]),
+  });
   const updateWorkflowRun = store.updateWorkflowRun.bind(store);
   let failures = 1;
   store.updateWorkflowRun = (id, patch) => {
@@ -563,10 +567,12 @@ test('重跑在标记运行中时写库失败，不会把会话留在有活跃�
   assert.equal(result.run.status, 'completed');
   assert.equal(typeof result.retryError, 'string');
   assert.equal(pipeline.hasActiveRun(sessionId), false);
+  assert.deepEqual(settled, [[sessionId, 'completed']]);
   // 持续失败时错误向上抛出，但活跃标记同样被清理。
   failures = Infinity;
   await assert.rejects(pipeline.retryStage(run.id, 'reviewer'), /disk full/u);
   assert.equal(pipeline.hasActiveRun(sessionId), false);
+  assert.deepEqual(settled, [[sessionId, 'completed'], [sessionId, 'completed']]);
 });
 
 test('手动重跑审测发现重大问题后撤销旧通过结论并暂停交付', { timeout: 30000 }, async t => {

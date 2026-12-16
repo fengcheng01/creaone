@@ -39,6 +39,7 @@ import { SessionTitleService } from './session-title.ts';
 import { readSessionHistory, sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 import { collectStepStats, estimateOutputTokens, tokenRate } from './telemetry.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
+import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
 import type { DynamicProbeGuidance } from './worker-approval.ts';
 import { matchValidationGrant } from './validation-grant.ts';
@@ -109,6 +110,8 @@ export interface NativeTurnOptions {
   handoffPrefix?: string;
   beforeTurn?: () => Promise<string | undefined>;
   afterTurn?: () => Promise<void>;
+  /** 上游真正返回首个有效响应或工具事件后确认送达。 */
+  onDelivered?: () => void;
   orchestration?: { engine: OrchestratorEngine; context: OrchestratorContext };
 }
 
@@ -136,7 +139,7 @@ class WorkerGuidanceError extends ApiError {
 }
 
 function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq: number) {
-  return events.flatMap<{ role: 'user' | 'assistant'; content: string; turnId: string }>(event => {
+  return events.flatMap<{ role: 'user' | 'assistant'; content: string; turnId: string; seq: number }>(event => {
     const { seq, type, payload } = event;
     if (seq <= compactedBeforeSeq || typeof payload.content !== 'string') return [];
     const role = type === 'user_message' || type === 'turn_instruction' ? 'user' : type === 'assistant_message' ? 'assistant' : undefined;
@@ -150,8 +153,52 @@ function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq: number
         content += '\n\n' + manifest.join('\n');
       }
     }
-    return [{ role, content, turnId: typeof payload.turnId === 'string' ? payload.turnId : event.id }];
+    return [{ role, content, turnId: typeof payload.turnId === 'string' ? payload.turnId : event.id, seq }];
   });
+}
+
+function truncateForTokens(text: string, budget: number) {
+  if (budget <= 0) return '';
+  if (estimateTokens(text) <= budget) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (estimateTokens(text.slice(0, mid)) <= budget) low = mid;
+    else high = mid - 1;
+  }
+  return low ? text.slice(0, low) + '…' : '';
+}
+
+/** 目标窗口不足时保留首轮约束和最近对话，并给出被省略消息的序号范围。 */
+function fitHistoryToBudget(history: ReturnType<typeof uncompressedMessages>, budget: number) {
+  if (estimateTokens(history.map(item => item.content).join('\n')) <= budget) return history;
+  if (!history.length || budget < 48) return [];
+  const first = history[0];
+  const preservedFirst = first.role === 'user'
+    ? { ...first, content: truncateForTokens(first.content, Math.max(24, Math.floor(budget * 0.25))) } : undefined;
+  let remaining = budget - (preservedFirst ? estimateTokens(preservedFirst.content) + 36 : 36);
+  const recent: typeof history = [];
+  for (let index = history.length - 1; index >= (preservedFirst ? 1 : 0); index--) {
+    const item = history[index];
+    const cost = estimateTokens(item.content);
+    if (cost <= remaining) {
+      recent.unshift(item);
+      remaining -= cost;
+    } else if (!recent.length && remaining > 12) {
+      recent.unshift({ ...item, content: truncateForTokens(item.content, remaining) });
+      remaining = 0;
+      break;
+    } else break;
+  }
+  const omittedStart = preservedFirst ? first.seq + 1 : (recent[0]?.seq ?? first.seq);
+  const omittedEnd = recent.at(-1)?.seq ?? first.seq;
+  const omitted = history.length - recent.length - (preservedFirst ? 1 : 0);
+  const marker = omitted > 0
+    ? `[系统说明] 目标模型上下文不足，已省略序号 ${omittedStart}–${omittedEnd} 之间的 ${omitted} 条历史消息。已保留首轮约束和最近对话；需要细节时调用 read_session_history 按序号回查。`
+    : '[系统说明] 旧历史已按目标模型窗口裁剪，需要细节时可调用 read_session_history 回查。';
+  const notice = { role: 'user' as const, content: marker, turnId: first.turnId, seq: first.seq };
+  return preservedFirst ? [{ ...preservedFirst, role: 'user' as const }, notice, ...recent] : [notice, ...recent];
 }
 
 export class AgentLoop {
@@ -481,10 +528,10 @@ export class AgentLoop {
       signal.throwIfAborted();
       let cursor = session.compactedBeforeSeq ?? 0;
       let summary = cursor > 0 ? session.summaryText : null;
-      const history = uncompressedMessages(past, cursor);
-      if (session.stats.contextWindow > 0 && session.stats.lastContextTokens / session.stats.contextWindow >= 0.75 && history.length >= 4) {
+      const retainedHistory = uncompressedMessages(past, cursor);
+      if (session.stats.contextWindow > 0 && session.stats.lastContextTokens / session.stats.contextWindow >= 0.75 && retainedHistory.length >= 4) {
         try {
-          const compacted = await this.compact(session, history, past.at(-1)!.seq, selection, signal, turnId);
+          const compacted = await this.compact(session, retainedHistory, past.at(-1)!.seq, selection, signal, turnId);
           cursor = compacted.compactedBeforeSeq;
           summary = compacted.summaryText;
           stats = { ...compacted.stats, contextWindow: stats.contextWindow };
@@ -507,11 +554,30 @@ export class AgentLoop {
       const system = this.systemPrompt(session, root, extensions.skills, enabledPlugins, input.skillIds ?? []) +
         (summary ? '\n\n历史对话压缩摘要用于参考，以本轮用户要求为准。' : '');
       const messages: ModelMessage[] = [];
+      const fullHistory = uncompressedMessages(past, cursor);
+      const promptText = buildPromptText(content, textBlocks, imageAttachments);
+      let history: ReturnType<typeof uncompressedMessages> = fullHistory;
+      const contextWindow = stats.contextWindow;
+      if (contextWindow > 0) {
+        let toolText = '';
+        try { toolText = JSON.stringify(tools, (_key, value) => typeof value === 'function' ? undefined : value) ?? ''; } catch { /* 使用保守估算 */ }
+        const toolCost = Math.min(Math.max(Object.keys(tools).length * 90, estimateTokens(toolText)), Math.floor(contextWindow * 0.3));
+        const systemCost = estimateTokens(system);
+        const currentCost = estimateTokens(promptText) + imageAttachments.length * 1024;
+        const handoffCost = handoffPrefix ? estimateTokens(handoffPrefix) : 0;
+        const outputReserve = Math.min(maxOutputTokens ?? 2_048, Math.max(256, Math.floor(contextWindow * 0.2)));
+        const summaryCost = summary ? estimateTokens(summaryPrefix + summary) : 0;
+        const mandatoryCost = systemCost + currentCost + handoffCost + toolCost + outputReserve + summaryCost;
+        if (mandatoryCost > contextWindow) {
+          throw new ApiError(40901, `目标模型上下文不足：系统提示、工具定义、摘要与本轮输入预计占用 ${mandatoryCost} tokens，窗口为 ${contextWindow}。请缩短本轮消息、附件或切换更大窗口模型`);
+        }
+        const historyBudget = contextWindow - mandatoryCost;
+        history = fitHistoryToBudget(fullHistory, historyBudget);
+      }
       if (summary) messages.push({ role: 'user', content: summaryPrefix + summary });
-      for (const { role, content } of uncompressedMessages(past, summary ? cursor : 0)) messages.push({ role, content });
+      for (const { role, content } of history) messages.push({ role, content });
       if (handoffPrefix) messages.push({ role: 'user', content: handoffPrefix });
       let imageFallbackApplied = false;
-      const promptText = buildPromptText(content, textBlocks, imageAttachments);
       const imageParts = buildImageParts(imageAttachments);
       const currentUserMessageIndex = messages.length;
       messages.push(
@@ -523,6 +589,12 @@ export class AgentLoop {
       let lengthContinuations = 0;
       let nextSeparate = false;
       let lastMetricsMs = -Infinity;
+      let deliveredConfirmed = false;
+      const confirmDelivered = () => {
+        if (deliveredConfirmed) return;
+        deliveredConfirmed = true;
+        options.onDelivered?.();
+      };
       const maxSteps = agentSafetyStepLimit;
       const emitText = (delta: string, separate: boolean) => {
         if (separate && text) turn.answerStart = text.length;
@@ -596,6 +668,11 @@ export class AgentLoop {
                 signal.throwIfAborted();
                 if (stepTimedOut) throw new ApiError(50001, '模型响应超时，请稍后重试');
                 continue;
+              }
+              if ((part.type === 'text-delta' && part.text) ||
+                  (part.type === 'reasoning-delta' && part.text) ||
+                  part.type === 'tool-call' || part.type === 'tool-result' || part.type === 'tool-error') {
+                confirmDelivered();
               }
               if (part.type === 'tool-call') {
                 toolCount++;

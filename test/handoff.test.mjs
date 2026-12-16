@@ -5,7 +5,10 @@ import { NativeAdapter } from '../src/runtime/harnesses/native-adapter.ts';
 
 test('内置轮次中止或失败仍同步已经接收的用户消息', async () => {
   for (const type of ['turn_completed', 'turn_error']) {
-    const loop = { start: () => ({ turnId: 'turn' }), waitForTurn: async () => {} };
+    const loop = { start: (_sessionId, _input, options) => {
+      options.onDelivered?.();
+      return { turnId: 'turn' };
+    }, waitForTurn: async () => {} };
     const store = { events: () => [
       { type: 'user_message', payload: { turnId: 'turn' } },
       { type, payload: { turnId: 'turn', finishReason: 'aborted' } },
@@ -15,6 +18,37 @@ test('内置轮次中止或失败仍同步已经接收的用户消息', async ()
     await adapter.run({ sessionId: 'session', input: {} }, { bind: id => synced.push(id) });
     assert.deepEqual(synced, ['session']);
   }
+});
+
+test('内置轮次在首个上游有效事件前失败时不确认送达或绑定会话', async () => {
+  const loop = { start: () => ({ turnId: 'turn' }), waitForTurn: async () => {} };
+  const store = { events: () => [{ type: 'user_message', payload: { turnId: 'turn' } }] };
+  let delivered = 0;
+  let bound = 0;
+  const adapter = new NativeAdapter(loop, store, {});
+  await adapter.run({ sessionId: 'session', input: {} }, {
+    delivered: () => { delivered++; },
+    bind: () => { bound++; },
+  });
+  assert.equal(delivered, 0);
+  assert.equal(bound, 0);
+});
+
+test('内置轮次收到首个响应事件后确认送达，并在随后失败时保留一次绑定', async () => {
+  const loop = { start: (_sessionId, _input, options) => {
+    options.onDelivered?.();
+    return { turnId: 'turn' };
+  }, waitForTurn: async () => {} };
+  const store = { events: () => [{ type: 'user_message', payload: { turnId: 'turn' } }] };
+  let delivered = 0;
+  const bound = [];
+  const adapter = new NativeAdapter(loop, store, {});
+  await adapter.run({ sessionId: 'session', input: {} }, {
+    delivered: () => { delivered++; },
+    bind: id => bound.push(id),
+  });
+  assert.equal(delivered, 1);
+  assert.deepEqual(bound, ['session']);
 });
 
 test('交接区分首轮、首次切换、增量同步和直接续接', () => {
