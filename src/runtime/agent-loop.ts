@@ -182,6 +182,33 @@ function truncateForTokens(text: string, budget: number) {
   return low ? text.slice(0, low) + '…' : '';
 }
 
+const essentialToolNames = new Set([
+  'list_dir', 'search_files', 'search_text', 'read_file', 'patch_file', 'write_file', 'run_shell',
+  'read_session_history', 'run_project_action',
+  'orchestrator_list_agents', 'orchestrator_dispatch_task', 'orchestrator_wait_tasks',
+  'orchestrator_get_task_output', 'orchestrator_cancel_task',
+]);
+
+function toolDefinitionCost(tools: ToolSet) {
+  let text = '';
+  try {
+    text = JSON.stringify(tools, (_key, value) => typeof value === 'function' ? undefined : value) ?? '';
+  } catch {
+    // 无法序列化时按每个工具保守估算。
+  }
+  return Math.max(Object.keys(tools).length * 90, estimateTokens(text));
+}
+
+/** 小窗口先移除预览、MCP、浏览器等可选工具，再拿剩余预算裁剪历史。 */
+function fitToolsToBudget(tools: ToolSet, budget: number): ToolSet {
+  if (toolDefinitionCost(tools) <= budget) return tools;
+  const fitted = { ...tools };
+  for (const name of Object.keys(fitted)) {
+    if (!essentialToolNames.has(name)) delete fitted[name];
+  }
+  return fitted;
+}
+
 /** 目标窗口不足时保留首轮约束和最近对话，并给出被省略消息的序号范围。 */
 function fitHistoryToBudget(history: ReturnType<typeof uncompressedMessages>, budget: number) {
   if (estimateTokens(history.map(item => item.content).join('\n')) <= budget) return history;
@@ -569,10 +596,10 @@ export class AgentLoop {
       const extensions = this.store.extensions();
       const enabledPlugins = new Set(extensions.plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
       const model = this.models.connect(selection);
-      const maxOutputTokens = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
+      let maxOutputTokens = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
         ?? resolveDefaultMaxOutputTokens(selection);
       const executedCallIds = new Set<string>();
-      const tools = await this.tools(turn, root, model, selection.provider.id, enabledPlugins, executedCallIds,
+      let tools = await this.tools(turn, root, model, selection.provider.id, enabledPlugins, executedCallIds,
         enabledPlugins.has('coding-essentials') ? files : undefined);
       const needsLooseSchema = selection.provider.apiType === 'openai' && Object.keys(tools).some(name =>
         name.startsWith('mcp__') || name.startsWith('orchestrator_') || name === 'mcp_upsert' ||
@@ -585,18 +612,20 @@ export class AgentLoop {
       let history: ReturnType<typeof uncompressedMessages> = fullHistory;
       const contextWindow = stats.contextWindow;
       if (contextWindow > 0) {
-        let toolText = '';
-        try { toolText = JSON.stringify(tools, (_key, value) => typeof value === 'function' ? undefined : value) ?? ''; } catch { /* 使用保守估算 */ }
-        const toolCost = Math.min(Math.max(Object.keys(tools).length * 90, estimateTokens(toolText)), Math.floor(contextWindow * 0.3));
         const systemCost = estimateTokens(system);
         const currentCost = estimateTokens(promptText) + imageAttachments.length * 1024;
         const handoffCost = handoffPrefix ? estimateTokens(handoffPrefix) : 0;
         const outputReserve = Math.min(maxOutputTokens ?? 2_048, Math.max(256, Math.floor(contextWindow * 0.2)));
         const summaryCost = summary ? estimateTokens(summaryPrefix + summary) : 0;
+        const toolBudget = contextWindow - systemCost - currentCost - handoffCost - outputReserve - summaryCost;
+        tools = fitToolsToBudget(tools, toolBudget);
+        const toolCost = toolDefinitionCost(tools);
         const mandatoryCost = systemCost + currentCost + handoffCost + toolCost + outputReserve + summaryCost;
         if (mandatoryCost > contextWindow) {
-          throw new ApiError(40901, `目标模型上下文不足：系统提示、工具定义、摘要与本轮输入预计占用 ${mandatoryCost} tokens，窗口为 ${contextWindow}。请缩短本轮消息、附件或切换更大窗口模型`);
+          throw new ApiError(40901, `目标模型上下文不足：系统提示、核心工具定义、摘要与本轮输入预计占用 ${mandatoryCost} tokens，窗口为 ${contextWindow}。请缩短本轮消息、附件、减少同时启用的插件或切换更大窗口模型`);
         }
+        // 上游请求的最大输出必须落在本次已预留的额度内，不能按模型默认值单独超发。
+        maxOutputTokens = outputReserve;
         const historyBudget = contextWindow - mandatoryCost;
         history = fitHistoryToBudget(fullHistory, historyBudget);
       }

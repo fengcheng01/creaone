@@ -392,6 +392,30 @@ test('仅本轮必发内容超过模型窗口时不调用上游并返回明确�
   assert.equal(model.doStreamCalls.length, 0);
 });
 
+test('小窗口请求输出上限服从实际预算，不按模型默认上限超发', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doStream: [textResponse()] });
+  const fixture = setup(t, model, undefined, 'anthropic', false, 4_096);
+  const done = once(fixture.emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  fixture.agent.start(fixture.session.id, { content: '简短回答' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  assert.equal(model.doStreamCalls.length, 1);
+  assert.equal(model.doStreamCalls[0].maxOutputTokens, 819);
+});
+
+test('核心工具定义本身超过小窗口时在发送前返回可操作提示', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doStream: [textResponse()] });
+  const fixture = setup(t, model, undefined, 'openai-compatible', true, 2_048);
+  fixture.store.togglePlugin('coding-essentials', true);
+  const done = once(fixture.emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  fixture.agent.start(fixture.session.id, { content: '检查代码' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_error');
+  assert.equal(terminal.data.code, 40901);
+  assert.match(terminal.data.message, /核心工具定义/u);
+  assert.equal(model.doStreamCalls.length, 0);
+});
+
 test('内置单次对话只读取轻量历史投影，不再加载或解析完整大工具输出', { timeout: 10_000 }, async t => {
   const model = new MockLanguageModelV3({ doStream: [textResponse()] });
   const fixture = setup(t, model);
