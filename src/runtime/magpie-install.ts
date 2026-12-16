@@ -22,7 +22,9 @@ function isDirectory(path: string): boolean {
 function isExecutableFile(path: string, windows: boolean): boolean {
   try {
     if (!statSync(path).isFile()) return false;
-    if (!windows) accessSync(path, constants.X_OK);
+    // POSIX 执行位只在实际使用 POSIX 文件系统的宿主上有意义。Windows 宿主会忽略 chmod，
+    // 即使测试注入 darwin 平台，也不能要求扩展名为空的文件具备可执行位。
+    if (!windows && process.platform !== 'win32') accessSync(path, constants.X_OK);
     return true;
   } catch {
     return false;
