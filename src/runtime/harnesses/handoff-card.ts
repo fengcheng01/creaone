@@ -21,6 +21,7 @@ export type WorkflowReportOrigin = {
   runId: string;
   turnId: string;
   name: string;
+  revision?: number;
   prompt?: string;
   attachments?: readonly WorkflowAttachmentRef[];
 };

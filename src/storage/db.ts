@@ -945,9 +945,9 @@ export class Store extends DatabaseConnection {
   workflowReportOrigins(sessionId: string) {
     this.session(sessionId);
     return this.all<{
-      runId: string; turnId: string; mode: string; prompt: string; name: string | null; attachmentsJson: string;
+      runId: string; turnId: string; mode: string; prompt: string; name: string | null; revision: number; attachmentsJson: string;
     }>(
-      "SELECT id AS runId, turn_id AS turnId, mode, prompt, json_extract(graph_snapshot_json,'$.name') AS name, " +
+      "SELECT id AS runId, turn_id AS turnId, mode, prompt, revision, json_extract(graph_snapshot_json,'$.name') AS name, " +
       "attachments_json AS attachmentsJson FROM workflow_runs WHERE session_id=? ORDER BY created_at DESC,rowid DESC",
       sessionId,
     ).map(row => {
@@ -957,6 +957,7 @@ export class Store extends DatabaseConnection {
         if (Array.isArray(value) && value.length) attachments = value as WorkflowAttachmentRef[];
       } catch { /* 损坏的历史附件只影响交接附件候选，不影响来源名称。 */ }
       return { runId: row.runId, turnId: row.turnId, mode: row.mode, prompt: row.prompt,
+        revision: row.revision,
         ...(row.name ? { name: row.name } : {}), ...(attachments ? { attachments } : {}) };
     });
   }
@@ -1838,7 +1839,7 @@ export class Store extends DatabaseConnection {
     this.session(sessionId);
     type Row = {
       id: string; seq: number; role: Role; type: HistoryEvent['type']; createdAt: string; content: string | null; turnId: string | null;
-      sourceKind: string | null; workflowRunId: string | null;
+      sourceKind: string | null; workflowRunId: string | null; runRevision: number | null;
       attachmentsJson: string | null; attachedFilesJson: string | null; filePath: string | null; filesJson: string | null;
       ok: number | null; summary: string | null; outputSummary: string | null; mergedFilesJson: string | null;
       taskSummary: string | null; taskRole: string | null;
@@ -1850,6 +1851,7 @@ export class Store extends DatabaseConnection {
         json_extract(payload_json,'$.turnId') AS turnId,
         CASE WHEN type='assistant_message' THEN json_extract(payload_json,'$.sourceKind') END AS sourceKind,
         CASE WHEN type='assistant_message' THEN json_extract(payload_json,'$.workflowRunId') END AS workflowRunId,
+        CASE WHEN type='assistant_message' THEN json_extract(payload_json,'$.runRevision') END AS runRevision,
         CASE WHEN type='user_message' THEN (
           SELECT json_group_array(json_object(
             'id', json_extract(value,'$.id'), 'kind', json_extract(value,'$.kind'),
@@ -1885,6 +1887,7 @@ export class Store extends DatabaseConnection {
         content: row.content ?? '', ...(row.turnId && { turnId: row.turnId }),
         ...(row.sourceKind && { sourceKind: row.sourceKind }),
         ...(row.workflowRunId && { workflowRunId: row.workflowRunId }),
+        ...(typeof row.runRevision === 'number' && { runRevision: row.runRevision }),
       } : row.type === 'snapshot_created' ? {
         snapshot: { filePath: row.filePath ?? '' },
       } : row.type === 'checkpoint_created' ? {

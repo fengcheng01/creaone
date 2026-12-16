@@ -8,6 +8,7 @@ import {
   recoverWorkflowChatDeliveries,
   workflowChatDeliveryMaxAttempts,
 } from '../src/runtime/workflow-chat-delivery.ts';
+import { HandoffBuilder } from '../src/runtime/harnesses/handoff.ts';
 import { Store } from '../src/storage/db.ts';
 
 function fixture(t, options = {}) {
@@ -28,6 +29,7 @@ function fixture(t, options = {}) {
       store.updateWorkflowRun(run.id, { status: 'completed', finalReportMd: '## 终审报告\n\n完成。' });
       store.enqueueWorkflowChatDelivery({
         runId: run.id, attemptId, sessionId: session.id, turnId: run.turnId,
+        runRevision: store.workflowRun(run.id).revision ?? 0,
       });
     });
   }
@@ -63,6 +65,7 @@ test('终态与待发布记录同事务保存，失败后补偿一次且按运�
   assert.equal(first.length, 1);
   assert.equal(first[0].payload.workflowRunId, run.id);
   assert.equal(first[0].payload.sourceKind, 'workflow');
+  assert.equal(first[0].payload.runRevision, delivery.runRevision ?? store.workflowRun(run.id).revision ?? 0);
   assert.match(first[0].payload.content, /编排总结/u);
   assert.equal(recoverWorkflowChatDeliveries(store, renderSummary, session.id), 0);
   assert.equal(assistantEvents(store, session.id).length, 1);
@@ -71,6 +74,7 @@ test('终态与待发布记录同事务保存，失败后补偿一次且按运�
   const secondAttempt = 'attempt-2';
   store.enqueueWorkflowChatDelivery({
     runId: run.id, attemptId: secondAttempt, sessionId: session.id, turnId: run.turnId,
+    runRevision: store.workflowRun(run.id).revision ?? 0,
   });
   assert.equal(deliverWorkflowChatResult(store, run.id, secondAttempt, renderSummary), true);
   assert.equal(deliverWorkflowChatResult(store, run.id, secondAttempt, renderSummary), true);
@@ -150,6 +154,69 @@ test('延迟补偿使用提交时的报告快照，不串入后续版本的审�
   const delivery = store.workflowChatDelivery(run.id, attemptId);
   assert.equal(delivery.runRevision, 2);
   assert.match(delivery.reportMd ?? '', /旧版结论/u);
+});
+
+test('旧版报告晚到仍保留历史，但全量和增量交接只使用运行当前版本', t => {
+  const { store, session, run } = fixture(t, { enqueue: false });
+  store.append(session.id, 'user', 'user_message', { turnId: run.turnId, content: '完成编排' });
+  const oldRevision = store.workflowRun(run.id).revision ?? 0;
+  store.enqueueWorkflowChatDelivery({
+    runId: run.id, attemptId: 'attempt-old', sessionId: session.id, turnId: run.turnId,
+    reportMd: '# 旧版报告\n\n审测通过。', runRevision: oldRevision,
+  });
+  store.updateWorkflowRun(run.id, { status: 'failed', finalReportMd: '发现重大问题。' });
+  const currentRevision = store.workflowRun(run.id).revision ?? 0;
+  store.enqueueWorkflowChatDelivery({
+    runId: run.id, attemptId: 'attempt-current', sessionId: session.id, turnId: run.turnId,
+    reportMd: '# 新版报告\n\n发现重大问题。', runRevision: currentRevision,
+  });
+  assert.equal(deliverWorkflowChatResult(store, run.id, 'attempt-current', () => ''), true);
+  assert.equal(deliverWorkflowChatResult(store, run.id, 'attempt-old', () => ''), true);
+
+  const events = store.conversationEvents(session.id);
+  const reports = events.filter(event => event.type === 'assistant_message');
+  assert.deepEqual(reports.map(event => event.payload.runRevision), [currentRevision, oldRevision]);
+  const origins = store.workflowReportOrigins(session.id).map(item => ({
+    runId: item.runId, turnId: item.turnId, name: item.name ?? '编排', revision: item.revision,
+    prompt: item.prompt, attachments: item.attachments ?? [],
+  }));
+  const handoff = new HandoffBuilder();
+  const full = handoff.build(session, undefined, events, undefined, undefined, true, origins);
+  assert.match(full.prefix, /新版报告[\s\S]*发现重大问题/u);
+  assert.doesNotMatch(full.prefix, /旧版报告|审测通过/u);
+
+  const delta = handoff.build(
+    session, { externalSessionId: 'remote', lastSyncedSeq: 1, receiverVersion: 0 },
+    events, undefined, undefined, true, origins,
+  );
+  assert.equal(delta.mode, 'delta_handoff');
+  assert.match(delta.prefix, /新版报告[\s\S]*发现重大问题/u);
+  assert.doesNotMatch(delta.prefix, /旧版报告|审测通过/u);
+});
+
+test('缺少版本字段的历史报告不会继承当前版本，也不会压过当前结论', t => {
+  const { store, session, run } = fixture(t, { enqueue: false });
+  store.append(session.id, 'user', 'user_message', { turnId: run.turnId, content: '完成编排' });
+  store.enqueueWorkflowChatDelivery({
+    runId: run.id, attemptId: 'attempt-legacy', sessionId: session.id, turnId: run.turnId,
+    reportMd: '# 无版本旧报告\n\n审测通过。',
+  });
+  store.updateWorkflowRun(run.id, { status: 'failed', finalReportMd: '发现重大问题。' });
+  const currentRevision = store.workflowRun(run.id).revision ?? 0;
+  store.enqueueWorkflowChatDelivery({
+    runId: run.id, attemptId: 'attempt-current', sessionId: session.id, turnId: run.turnId,
+    reportMd: '# 当前报告\n\n发现重大问题。', runRevision: currentRevision,
+  });
+  assert.equal(deliverWorkflowChatResult(store, run.id, 'attempt-current', () => ''), true);
+  assert.equal(deliverWorkflowChatResult(store, run.id, 'attempt-legacy', () => ''), true);
+
+  const events = store.conversationEvents(session.id);
+  const reports = events.filter(event => event.type === 'assistant_message');
+  assert.deepEqual(reports.map(event => event.payload.runRevision), [currentRevision, undefined]);
+  const origins = store.workflowReportOrigins(session.id);
+  const full = new HandoffBuilder().build(session, undefined, events, undefined, undefined, true, origins);
+  assert.match(full.prefix, /当前报告[\s\S]*发现重大问题/u);
+  assert.doesNotMatch(full.prefix, /无版本旧报告|审测通过/u);
 });
 
 test('自动补偿达到最大次数后停止重试并保留最后错误码', t => {

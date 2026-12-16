@@ -34,10 +34,12 @@ export function deliverWorkflowChatResult(
   }
   try {
     const run = store.workflowRun(runId);
+    const runRevision = typeof delivery.runRevision === 'number' ? delivery.runRevision : undefined;
     store.transaction(() => {
       if (!store.hasWorkflowChatDeliveryEvent(runId, attemptId, run.turnId)) {
         store.append(run.sessionId, 'assistant', 'assistant_message', {
           turnId: run.turnId, content, sourceKind: 'workflow', workflowRunId: run.id, workflowAttemptId: attemptId,
+          ...(runRevision !== undefined && { runRevision }),
         });
         store.append(run.sessionId, 'system', 'turn_completed', {
           sessionId: run.sessionId, turnId: run.turnId, finishReason: 'stop',

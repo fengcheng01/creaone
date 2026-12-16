@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
-import { relative, resolve } from 'node:path';
+import { extname, relative, resolve } from 'node:path';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within } from '../platform/paths.ts';
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import type {
@@ -17,7 +17,9 @@ import { FileTools, fsInputs } from '../tools/fs-tools.ts';
 import { redactMcpInput } from '../tools/mcp-manager.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
 import type { McpManager } from '../tools/mcp-manager.ts';
-import { exportSpreadsheet, exportWord, isOfficeFile, officeInputs, readDocument, readSpreadsheet } from '../tools/office-tools.ts';
+import {
+  exportSpreadsheet, exportWord, isOfficeFile, officeInputs, readDocument, readDocumentBytes, readSpreadsheet,
+} from '../tools/office-tools.ts';
 import { executeProjectAction, projectActionResult } from '../tools/project-actions.ts';
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { assessShellCommand, runShell, shellInput } from '../tools/shell-tool.ts';
@@ -53,6 +55,33 @@ const agentSafetyStepLimit = 256;
 const stepLimitPrompt = '已达到本轮安全执行步数上限，请立即停止继续调用工具，直接用清晰的 Markdown 结构汇总已完成的工作、当前状态、关键证据以及尚未完成的下一步建议。';
 const maxLengthContinuations = 3;
 const mcpCommandToolName = /(?:^|[_-])(terminal|shell|exec|execute|command|cmd|bash|powershell)(?:$|[_-])/iu;
+const readableTextExtensions = new Set([
+  '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.jsonl', '.xml', '.yaml', '.yml', '.log',
+  '.java', '.kt', '.kts', '.groovy', '.gradle', '.properties', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs',
+  '.py', '.go', '.rs', '.c', '.h', '.cc', '.cpp', '.hpp', '.cs', '.sql', '.html', '.htm', '.css', '.scss',
+  '.sh', '.bash', '.zsh', '.ps1', '.bat', '.cmd',
+]);
+
+function isReadableTextAttachment(name: string, mime: string) {
+  return mime.toLowerCase().startsWith('text/') ||
+    /^(?:application\/(?:json|xml|javascript|x-yaml|yaml|toml))$/iu.test(mime) ||
+    readableTextExtensions.has(extname(name).toLowerCase());
+}
+
+/** 按文件实际格式提取可读正文；压缩文档和 PDF 不再被当作 UTF-8 文本直接解码。 */
+export async function extractReadableAttachmentText(
+  { bytes, name, mime }: { bytes: Buffer; name: string; mime: string },
+  signal?: AbortSignal,
+) {
+  const extension = extname(name).toLowerCase();
+  if (extension === '.docx' || extension === '.pdf') {
+    const document = await readDocumentBytes(bytes, extension, 1_000_000, signal);
+    return { text: document.text, extractedTruncated: document.truncated };
+  }
+  if (isReadableTextAttachment(name, mime)) return { text: bytes.toString('utf8'), extractedTruncated: false };
+  throw new ApiError(40001,
+    '该附件格式不能按文本读取。read_workflow_attachment 仅支持纯文本、.docx 和 .pdf；其他格式请使用对应专用工具或工作区程序');
+}
 
 function mcpCommandText(input: unknown) {
   if (!input || typeof input !== 'object') return '';
@@ -1348,12 +1377,17 @@ export class AgentLoop {
             if (bytes.length !== ref.size || createHash('sha256').update(bytes).digest('hex') !== ref.sha256) {
               throw new ApiError(40901, '附件内容已变化，请重新运行编排');
             }
-            const text = bytes.toString('utf8');
-            const safeOffset = Math.max(0, Math.min(offset, text.length));
+            const attachmentName = ref.name || ref.path || '';
+            const { text, extractedTruncated } = await extractReadableAttachmentText(
+              { bytes, name: attachmentName, mime: ref.mime }, signal);
+            // offset/limit 按 Unicode 字符计算，避免切在代理对中间生成乱码。
+            const characters = Array.from(text);
+            const safeOffset = Math.max(0, Math.min(offset, characters.length));
             const safeLimit = Math.max(1, Math.min(limit, 8_000));
-            return { index, offset: safeOffset, totalLength: text.length,
-              text: text.slice(safeOffset, safeOffset + safeLimit),
-              hasMore: safeOffset + safeLimit < text.length };
+            const end = Math.min(characters.length, safeOffset + safeLimit);
+            return { index, offset: safeOffset, totalLength: characters.length,
+              text: characters.slice(safeOffset, end).join(''),
+              hasMore: end < characters.length, extractedTruncated };
           }, readOnlyRisk);
       }
     }

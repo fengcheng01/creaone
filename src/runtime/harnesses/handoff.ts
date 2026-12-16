@@ -215,7 +215,29 @@ export class HandoffBuilder {
     if (mode === 'none' || mode === 'resume') return { mode };
     const delta = mode === 'delta_handoff';
     const relevant = delta ? events.filter(event => event.seq > binding!.lastSyncedSeq) : events;
-    const allMessages = relevant.filter(dialogue);
+    const versionedOrigins = workflowOrigins.filter(origin => typeof origin.revision === 'number');
+    const originByRunId = new Map(versionedOrigins.map(origin => [origin.runId, origin]));
+    const originByTurnId = new Map(versionedOrigins.map(origin => [origin.turnId, origin]));
+    const originOfReport = (event: HistoryEvent) => {
+      if (event.type !== 'assistant_message') return undefined;
+      const runId = string(event.payload.workflowRunId);
+      const turnId = string(event.payload.turnId);
+      return (runId ? originByRunId.get(runId) : undefined) ??
+        (turnId ? originByTurnId.get(turnId) : undefined);
+    };
+    // 无版本的历史报告只有在运行从未进入后续版本、且没有同运行的新格式报告时，才作为兼容回退保留。
+    const currentVersionedReportRuns = new Set(events.flatMap(event => {
+      const origin = originOfReport(event);
+      return origin && event.payload.runRevision === origin.revision ? [origin.runId] : [];
+    }));
+    const isSupersededWorkflowReport = (event: HistoryEvent) => {
+      const origin = originOfReport(event);
+      if (!origin) return false;
+      const deliveredRevision = typeof event.payload.runRevision === 'number' ? event.payload.runRevision : undefined;
+      if (deliveredRevision !== undefined) return deliveredRevision !== origin.revision;
+      return (origin.revision ?? 0) > 1 || currentVersionedReportRuns.has(origin.runId);
+    };
+    const allMessages = relevant.filter(event => dialogue(event) && !isSupersededWorkflowReport(event));
     const original = delta ? undefined : allMessages.find(event => event.type === 'user_message');
     const candidates = allMessages.filter(event => event !== original);
     let messages = candidates;
