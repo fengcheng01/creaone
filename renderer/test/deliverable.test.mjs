@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileCategory, uniqueMoves } from '../src/utils/fileCatalog.ts';
-import { deliverableContentUrl, deliverablePath, deliverableVideoMime } from '../../common/deliverable.ts';
+import { deliverableContentUrl, deliverablePath, deliverableVideoMime, resumeVideoTime } from '../../common/deliverable.ts';
 import { deliverableSelectionKey, nextDeliverableSelection } from '../src/utils/deliverableState.ts';
 
 test('将完整的文件名、路径和编码后的 Markdown 目标识别为产物', () => {
@@ -79,4 +79,17 @@ test('视频重试先清掉旧地址并重新请求文件预览信息', () => {
   assert.match(retryBlock, /setRetry\(value => value \+ 1\)/u);
   assert.match(source, /deliverableUrl\(file\.sessionId, info\.path, info\.revision\)/u);
   assert.match(source, /key=\{`\$\{info\.path\}:\$\{info\.revision\}:\$\{videoAttempt\}`\}/u);
+});
+
+test('视频重试保留位置并适配新版本时长', () => {
+  assert.equal(resumeVideoTime(42.5, 100), 42.5);
+  assert.equal(resumeVideoTime(12, 8), 7.9);
+  assert.equal(resumeVideoTime(12, 0), 0);
+  assert.equal(resumeVideoTime(-1, 100), 0);
+  assert.equal(resumeVideoTime(12, Number.POSITIVE_INFINITY), 0);
+
+  const source = readFileSync(new URL('../src/components/Deliverable.tsx', import.meta.url), 'utf8');
+  assert.match(source, /resumeVideoTime\(videoPosition\.current, event\.currentTarget\.duration\)/u);
+  assert.match(source, /onTimeUpdate=\{event => \{ videoPosition\.current = event\.currentTarget\.currentTime; \}\}/u);
+  assert.match(source, /videoPosition\.current = 0; \}, \[file\.sessionId, file\.path, sheet\]/u);
 });

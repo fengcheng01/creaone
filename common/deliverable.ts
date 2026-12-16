@@ -35,6 +35,11 @@ export function deliverableFileRevision(stat: DeliverableRevisionStat): string {
   ].join(".");
 }
 
+export function resumeVideoTime(saved: number, duration: number): number {
+  if (!Number.isFinite(saved) || saved <= 0 || !Number.isFinite(duration) || duration <= 0) return 0;
+  return Math.min(saved, Math.max(0, duration - 0.1));
+}
+
 export function deliverableContentUrl(
   baseUrl: string,
   token: string,

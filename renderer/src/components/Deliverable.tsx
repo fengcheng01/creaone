@@ -2,7 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useLayoutEffe
 import { createPortal } from "react-dom";
 import { AppWindow, ArrowLeft, File, FileArchive, FileText, FileVideo, FolderOpen, LocateFixed, PanelRightOpen, RefreshCw, X } from "lucide-react";
 import type { DeliverableAction, DeliverableInfo } from "../types/contract";
-import { deliverableVideoMime } from "../../../common/deliverable";
+import { deliverableVideoMime, resumeVideoTime } from "../../../common/deliverable";
 import { apiClient } from "../api/client";
 import { fileSize } from "../utils/fileCatalog";
 import { FileVersionPanel } from "./FileVersionPanel";
@@ -161,6 +161,8 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
   const [retry, setRetry] = useState(0);
   const [videoError, setVideoError] = useState(false);
   const [videoAttempt, setVideoAttempt] = useState(0);
+  const videoPosition = useRef(0);
+  useEffect(() => { videoPosition.current = 0; }, [file.sessionId, file.path, sheet]);
   useEffect(() => {
     let current = true;
     setInfo(undefined);
@@ -238,7 +240,12 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
         playsInline
         preload="metadata"
         aria-label={`播放视频 ${name}`}
-        onLoadedMetadata={() => setVideoError(false)}
+        onLoadedMetadata={event => {
+          const resume = resumeVideoTime(videoPosition.current, event.currentTarget.duration);
+          if (resume > 0) event.currentTarget.currentTime = resume;
+          setVideoError(false);
+        }}
+        onTimeUpdate={event => { videoPosition.current = event.currentTarget.currentTime; }}
         onError={() => setVideoError(true)}
       />}
     </div>}
