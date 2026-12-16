@@ -5,12 +5,13 @@ import {
 } from "lucide-react";
 import type {
   Input, MessageQueue, MessageQueueItem, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord,
-  TaskHistoryStatus, TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings
+  TaskHistoryIssue, TaskHistoryStatus, TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings
 } from "../../../src/shared/contract.ts";
 import {
   TASK_HISTORY_EXPORT_MAX_BYTES,
   TASK_HISTORY_EXPORT_MAX_RECORDS,
   normalizeTaskHistoryQuery,
+  taskHistoryIssues,
   taskHistoryRanges,
   type TaskHistoryTrendPoint
 } from "../../../common/task-history";
@@ -173,6 +174,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [filter, setFilter] = useState<Status | "all">("all");
   const [search, setSearch] = useState("");
   const [range, setRange] = useState<TaskHistoryRange>("7d");
+  const [historyIssueFilter, setHistoryIssueFilter] = useState<TaskHistoryIssue | "all">("all");
   const [historyQuery, setHistoryQuery] = useState("");
   const [history, setHistory] = useState<TaskHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -332,7 +334,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       try {
         const next = await apiClient.taskHistory(range, {
           query: historyQuery,
-          status: historyStatusFilter
+          status: historyStatusFilter,
+          issue: historyIssueFilter
         });
         if (disposed) return;
         setHistoryStale(false);
@@ -356,7 +359,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [visible, view, online, pageVisible, runtimeBaseUrl, range, historyQuery, historyStatusFilter, historySessionKey]);
+  }, [visible, view, online, pageVisible, runtimeBaseUrl, range, historyQuery, historyStatusFilter,
+    historyIssueFilter, historySessionKey]);
 
   const bySession = useMemo(() => new Map(rows.map((r) => [r.sessionId, r])), [rows]);
   const expandedRevision = expandedQueue ? bySession.get(expandedQueue)?.queueRevision : undefined;
@@ -419,17 +423,19 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     const requestedRange = range;
     const requestedQuery = historyQuery;
     const requestedStatus = historyStatusFilter;
+    const requestedIssue = historyIssueFilter;
     if (!before || historyLoadingMore || history.range !== requestedRange
-      || history.query !== requestedQuery || history.status !== requestedStatus) return;
+      || history.query !== requestedQuery || history.status !== requestedStatus
+      || history.issue !== requestedIssue) return;
     const request = ++historyMoreRequest.current;
     setHistoryLoadingMore(true);
     try {
       const page = await apiClient.taskHistory(requestedRange, {
-        before, query: requestedQuery, status: requestedStatus
+        before, query: requestedQuery, status: requestedStatus, issue: requestedIssue
       });
       if (historyMoreRequest.current !== request) return;
       setHistory(current => current?.range === requestedRange && current.query === requestedQuery
-        && current.status === requestedStatus && current.nextBefore === before
+        && current.status === requestedStatus && current.issue === requestedIssue && current.nextBefore === before
         ? appendTaskHistoryPage(current, page, historySessionIdsRef.current)
         : current);
     } catch (error) {
@@ -445,6 +451,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     const requestedRange = range;
     const requestedQuery = historyQuery;
     const requestedStatus = historyStatusFilter;
+    const requestedIssue = historyIssueFilter;
     const expected = requestedStatus === "all"
       ? history.counts.all
       : history.counts[requestedStatus];
@@ -453,7 +460,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     try {
       const exported = await apiClient.exportTaskHistory(requestedRange, {
         query: requestedQuery,
-        status: requestedStatus
+        status: requestedStatus,
+        issue: requestedIssue
       });
       if (!exported.records) {
         pushToast("当前筛选没有可导出的历史任务", "info");
@@ -817,6 +825,21 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                   }}>{item.label}</button>
                 ))}
               </div>
+              <label className="task-history-issue">
+                <span>异常</span>
+                <select aria-label="按异常分类筛选历史任务" value={historyIssueFilter}
+                  onChange={(event) => {
+                    const issue = event.target.value as TaskHistoryIssue | "all";
+                    if (issue === historyIssueFilter) return;
+                    resetHistoryView();
+                    setHistoryIssueFilter(issue);
+                  }}>
+                  <option value="all">全部</option>
+                  {taskHistoryIssues.map(issue => (
+                    <option key={issue} value={issue}>{issueLabels[issue]}</option>
+                  ))}
+                </select>
+              </label>
               <div className="task-history-actions">
                 {historyLoading && <span role="status">正在读取…</span>}
                 {(historyStale || !online) && <span className="task-history-warning" role="status">

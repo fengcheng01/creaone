@@ -107,6 +107,10 @@ test('任务历史按范围汇总已结束对话与编排，排除工作流重�
     ['cancelled', 'done', 'flow-done', 'flow-halted', 'limited', 'timeout', 'week']);
   const weekFlow = week.records.find(row => row.turnId === 'flow-halted');
   assert.deepEqual([weekFlow.status, weekFlow.workflowStatus, weekFlow.issue], ['failed', 'halted', 'workflow']);
+  const workflowIssues = store.taskHistory('7d', now, undefined, '', 'all', 'workflow');
+  assert.deepEqual(workflowIssues.records.map(row => row.turnId), ['flow-halted']);
+  const stepIssues = store.taskHistory('7d', now, undefined, '', 'all', 'steps');
+  assert.deepEqual(stepIssues.records.map(row => row.turnId), ['limited']);
   assert.equal(week.records.find(row => row.turnId === 'week').promptExcerpt.length, 160);
   assert.match(week.records.find(row => row.turnId === 'week').promptExcerpt, /…$/u);
 
@@ -139,7 +143,8 @@ test('任务历史按稳定游标分页，每页最多 200 条且不重复不遗
     updatedAt: history.records.at(-1).updatedAt,
     id: history.records.at(-1).id,
     query: '',
-    status: 'all'
+    status: 'all',
+    issue: 'all'
   });
   const older = store.taskHistory('24h', cursor.at, cursor);
   assert.equal(older.records.length, 5);
@@ -331,8 +336,12 @@ test('同时间戳的对话与编排跨页顺序稳定，损坏或跨范围游�
   assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, at: 'now' })), null);
   assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, at: 1e20 })), null);
   assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, status: 'running' })), null);
+  assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, issue: 'unknown' })), null);
   assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, query: 'x'.repeat(81) })), null);
   assert.equal(parseTaskHistoryCursor(encodeTaskHistoryCursor({ ...cursor, id: 'x'.repeat(513) })), null);
+  const legacyCursor = { ...cursor };
+  delete legacyCursor.issue;
+  assert.equal(parseTaskHistoryCursor(JSON.stringify(legacyCursor)).issue, 'all');
 });
 
 test('任务历史可在完整时间范围搜索、统计状态分布并按筛选结果稳定分页', t => {
@@ -375,9 +384,18 @@ test('任务历史可在完整时间范围搜索、统计状态分布并按筛�
   const byIssue = store.taskHistory('24h', now, undefined, '权限', 'all');
   assert.equal(byIssue.counts.all, 1);
   assert.equal(byIssue.records[0].turnId, 'maven-2');
+  const access = store.taskHistory('24h', now, undefined, 'maven', 'all', 'access');
+  assert.equal(access.issue, 'access');
+  assert.deepEqual(access.counts, { all: 1, completed: 0, failed: 1, interrupted: 0, cancelled: 0 });
+  assert.equal(access.records[0].turnId, 'maven-2');
+  const network = store.taskHistory('24h', now, undefined, 'maven', 'all', 'network');
+  assert.equal(network.counts.all, 0);
+  assert.deepEqual(network.records, []);
 
   assert.throws(() => store.taskHistory('24h', cursor.at, cursor, '不同搜索', 'all'), /筛选条件不匹配/u);
   assert.throws(() => store.taskHistory('24h', cursor.at, cursor, cursor.query, 'failed'), /筛选条件不匹配/u);
+  assert.throws(() => store.taskHistory('24h', cursor.at, cursor, cursor.query, 'all', 'access'),
+    /筛选条件不匹配/u);
 });
 
 test('任务历史 CSV 跨全部分页导出，并按筛选结果和容量上限截断', t => {
@@ -408,19 +426,24 @@ test('任务历史 CSV 跨全部分页导出，并按筛选结果和容量上限
   assert.match(failed.csv, /Maven 导出任务 2/u);
   assert.match(failed.csv, /权限或认证/u);
 
-  const limited = store.taskHistoryCsv('24h', now, 'maven', 'all', { maxRecords: 3 });
+  const limited = store.taskHistoryCsv('24h', now, 'maven', 'all', 'all', { maxRecords: 3 });
   assert.deepEqual([limited.records, limited.total, limited.truncated], [3, 205, true]);
   assert.equal(limited.csv.trimEnd().split('\r\n').length, 4);
 
-  const empty = store.taskHistoryCsv('24h', now, 'maven', 'all', { maxRecords: 0 });
+  const empty = store.taskHistoryCsv('24h', now, 'maven', 'all', 'all', { maxRecords: 0 });
   assert.deepEqual([empty.records, empty.total, empty.truncated], [0, 205, true]);
   assert.equal(empty.csv, taskHistoryCsvHeader());
   assert.throws(() => store.taskHistoryCsv('24h', now, 'maven', 'invalid'), /状态筛选无效/u);
+  assert.throws(() => store.taskHistoryCsv('24h', now, 'maven', 'all', 'invalid'), /异常分类筛选无效/u);
+  const access = store.taskHistoryCsv('24h', now, 'maven', 'all', 'access');
+  assert.deepEqual([access.records, access.total, access.truncated], [1, 1, false]);
+  assert.match(access.csv, /Maven 导出任务 2/u);
+  assert.match(access.csv, /权限或认证/u);
 
   const firstRecord = store.taskHistory('24h', now, undefined, 'maven').records[0];
   const headerBytes = Buffer.byteLength(taskHistoryCsvHeader());
   const rowBytes = Buffer.byteLength(taskHistoryCsvRow(firstRecord));
-  const byteLimited = store.taskHistoryCsv('24h', now, 'maven', 'all', {
+  const byteLimited = store.taskHistoryCsv('24h', now, 'maven', 'all', 'all', {
     maxBytes: headerBytes + rowBytes - 1
   });
   assert.deepEqual([byteLimited.records, byteLimited.total, byteLimited.truncated], [0, 205, true]);

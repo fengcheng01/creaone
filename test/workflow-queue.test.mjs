@@ -7,6 +7,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
 import { startRuntime } from '../src/runtime/server.ts';
+import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
+import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
+import { Store } from '../src/storage/db.ts';
 import { startFakeModel } from './fixtures/fake-model.mjs';
 
 const passedReview = '审测结果\n```json\n{"passed":true,"summary":"审测通过","issues":[]}\n```';
@@ -245,10 +248,11 @@ test('编排在启动返回前结束并触发推进时，下一条仍会在启�
     acceptsInstruction: () => true,
     checkAvailable() {},
     isBusy: () => false,
-    async startWorkflow(_id, input) {
+    async startWorkflow(_id, input, consumeQueueItem) {
       started.push(input.prompt);
+      consumeQueueItem();
       if (started.length === 1) {
-        // 模拟编排在队首真正出队前就完成，完成回调先尝试推进队列。
+        // 队首在启动事务内出队；模拟编排在启动返回前就完成，完成回调先尝试推进队列。
         queues.advance('fast');
         await release.promise;
       }
@@ -260,4 +264,82 @@ test('编排在启动返回前结束并触发推进时，下一条仍会在启�
   await delay(0);
   assert.deepEqual(started, ['第一条', '第二条']);
   assert.deepEqual(queues.get('fast').items, []);
+});
+
+test('编排创建运行记录与消费队首同事务，提交失败不会留下半启动状态', async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-workflow-atomic-')));
+  const store = new Store(home);
+  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '事务编排' });
+  store.patchOrchestrationProfile({ presetId: 'creaone-native-only', requirePlanApproval: false });
+  let task;
+  const orchestrator = {
+    dispatchTask(context, raw) {
+      const timestamp = new Date().toISOString();
+      task = {
+        id: 'task-atomic', sessionId: context.sessionId, parentTurnId: context.turnId,
+        masterHarness: context.masterHarness, workerHarness: raw.workerHarness, role: raw.role,
+        taskPrompt: raw.taskPrompt, mode: raw.mode, modelId: raw.modelId ?? '', status: 'running',
+        summary: null, errorMessage: null, worktreePath: null, worktreeBranch: null,
+        files: [], createdAt: timestamp, startedAt: timestamp, finishedAt: null, mergedAt: null,
+      };
+      return task;
+    },
+    async waitTasks(context) {
+      if (!context.signal.aborted) {
+        await new Promise(resolve => context.signal.addEventListener('abort', resolve, { once: true }));
+      }
+      return [{ ...task, status: 'cancelled', finishedAt: new Date().toISOString() }];
+    },
+    async abortSessionTasks() {},
+    async discardTask() { return { discarded: true, task }; },
+    async mergeTask() { return { merged: true, task }; },
+  };
+  const registry = {
+    has: id => id === 'creaone-native',
+    get: () => ({ name: '内置引擎' }),
+    inspect: async () => ({
+      id: 'creaone-native', name: '内置引擎', available: true, authenticated: true, defaultModel: 'm1',
+      models: [{ id: 'm1', isDefault: true }], version: '', executablePath: '', configuredPath: '',
+      reason: null, checkedAt: new Date().toISOString(),
+    }),
+  };
+  const pipeline = new WorkflowPipelineEngine({
+    store, registry, orchestrator, assertSessionIdle: () => {}, publish: () => {},
+  });
+  let failCommit = true;
+  let blocked = true;
+  const queues = new MessageQueues({
+    store, publish() {}, agent: {}, hasPending: () => false, acceptsInstruction: () => false,
+    checkAvailable() {}, isBusy: id => blocked || pipeline.hasActiveRun(id),
+    startWorkflow: async (id, input, consumeQueueItem) => {
+      await pipeline.startQueued(id, input, () => {
+        consumeQueueItem();
+        if (failCommit) throw new Error('模拟队首出队写库失败');
+      });
+    },
+  });
+  t.after(async () => {
+    await pipeline.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  queues.addWorkflow(session.id, { prompt: '原子性回归', mode: 'review_only' });
+  blocked = false;
+  queues.advance(session.id, true);
+  await until(() => Boolean(queues.get(session.id).paused));
+  const rolledBack = queues.get(session.id);
+  assert.ok(rolledBack.paused);
+  assert.equal(rolledBack.items.length, 1);
+  assert.deepEqual(store.workflowRuns(session.id), []);
+  assert.equal(pipeline.hasActiveRun(session.id), false);
+
+  failCommit = false;
+  queues.edit(session.id, { revision: rolledBack.revision, op: 'resume' });
+  await until(() => store.workflowRuns(session.id).length === 1);
+  const run = store.workflowRuns(session.id)[0];
+  assert.equal(run.status, 'reviewing');
+  assert.deepEqual(queues.get(session.id).items, []);
+  assert.equal(pipeline.hasActiveRun(session.id), true);
+  await pipeline.abort(run.id);
 });

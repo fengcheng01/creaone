@@ -23,7 +23,7 @@ import type {
   SessionStats, StreamEvents, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
 } from '../shared/contract.ts';
 import {
-  TASK_HISTORY_QUERY_MAX, isTaskHistoryRange, isTaskHistoryStatus, normalizeTaskHistoryQuery,
+  TASK_HISTORY_QUERY_MAX, isTaskHistoryIssue, isTaskHistoryRange, isTaskHistoryStatus, normalizeTaskHistoryQuery,
   parseTaskHistoryCursor
 } from '../../common/task-history.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
@@ -439,7 +439,9 @@ export async function startRuntime({
       const { workspaceId } = store.session(id);
       assertSessionNotDeleting(id, workspaceId);
     },
-    startWorkflow: async (id, input) => { await pipeline.startQueued(id, input); },
+    startWorkflow: async (id, input, consumeQueueItem) => {
+      await pipeline.startQueued(id, input, consumeQueueItem);
+    },
   });
 
   function storageCleanupExclusive() {
@@ -752,7 +754,9 @@ export async function startRuntime({
       const query = normalizeTaskHistoryQuery(rawQuery);
       const status = url.searchParams.get('status') ?? 'all';
       if (status !== 'all' && !isTaskHistoryStatus(status)) throw badRequest();
-      const exported = store.taskHistoryCsv(range, Date.now(), query, status);
+      const issue = url.searchParams.get('issue') ?? 'all';
+      if (issue !== 'all' && !isTaskHistoryIssue(issue)) throw badRequest();
+      const exported = store.taskHistoryCsv(range, Date.now(), query, status, issue);
       res.writeHead(200, {
         'Content-Type': 'text/csv; charset=utf-8',
         'Content-Disposition': `attachment; filename="creaone-task-history-${range}.csv"`,
@@ -773,11 +777,14 @@ export async function startRuntime({
       const query = normalizeTaskHistoryQuery(rawQuery);
       const status = url.searchParams.get('status') ?? 'all';
       if (status !== 'all' && !isTaskHistoryStatus(status)) throw badRequest();
+      const issue = url.searchParams.get('issue') ?? 'all';
+      if (issue !== 'all' && !isTaskHistoryIssue(issue)) throw badRequest();
       const before = url.searchParams.get('before');
-      if (before === null) return send(res, store.taskHistory(range, Date.now(), undefined, query, status));
+      if (before === null) return send(res, store.taskHistory(range, Date.now(), undefined, query, status, issue));
       const cursor = parseTaskHistoryCursor(before);
-      if (!cursor || cursor.range !== range || cursor.query !== query || cursor.status !== status) throw badRequest();
-      return send(res, store.taskHistory(range, cursor.at, cursor, query, status));
+      if (!cursor || cursor.range !== range || cursor.query !== query
+        || cursor.status !== status || cursor.issue !== issue) throw badRequest();
+      return send(res, store.taskHistory(range, cursor.at, cursor, query, status, issue));
     }
 
     if (resource === 'workspaces') {

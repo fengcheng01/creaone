@@ -163,6 +163,27 @@
 }
 .task-history-controls > div { display: flex; gap: 2px; flex-wrap: wrap; }
 .task-history-controls > .task-history-actions { margin-left: auto; align-items: center; gap: 8px; }
+.task-history-issue {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.task-history-issue select {
+  max-width: 128px;
+  padding: 5px 24px 5px 8px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 11px;
+}
+.task-history-issue select:focus-visible {
+  outline: 2px solid var(--accent-soft);
+  outline-offset: 1px;
+}
 .task-history-export {
   display: inline-flex;
   align-items: center;

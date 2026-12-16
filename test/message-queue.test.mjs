@@ -392,8 +392,9 @@ test('旧库升级回填编排计数，撤回和编排出队始终同步 workflo
       acceptsInstruction: () => false,
       checkAvailable() {},
       isBusy: () => busy,
-      async startWorkflow(_id, input) {
+      async startWorkflow(_id, input, consumeQueueItem) {
         started.push(input.prompt);
+        consumeQueueItem();
         busy = true;
       },
     });

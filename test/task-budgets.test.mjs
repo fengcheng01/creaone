@@ -86,6 +86,7 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
   assert.equal(done.partialCalls, 0);
   assert.ok(done.elapsedMs > 0);
   const history = await f.api('/activity/history?range=24h');
+  assert.equal(history.issue, 'all');
   const record = history.records.find(item => item.turnId === done.turnId);
   assert.equal(record.status, 'completed');
   assert.equal(record.promptExcerpt, '复核');
@@ -117,6 +118,11 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
     successRate: null, measured: 0, calls: 0, tokens: 0, partial: false, medianMs: null,
   });
   assert.equal(failed.trend.reduce((sum, point) => sum + point.taskCount, 0), 0);
+  const network = await f.api('/activity/history?range=24h&q=' + encodeURIComponent('复核')
+    + '&status=completed&issue=network');
+  assert.equal(network.issue, 'network');
+  assert.equal(network.records.length, 0);
+  assert.equal(network.counts.all, 0);
   const exported = await f.raw('/activity/history/export?range=24h&q=' + encodeURIComponent('复核') + '&status=completed');
   assert.equal(exported.status, 200);
   assert.match(exported.headers.get('content-type') ?? '', /^text\/csv/u);
@@ -134,7 +140,9 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
   await f.api('/activity/history/export?range=bad', undefined, 'GET', 40001);
   await f.api('/activity/history?range=24h&before=not-a-cursor', undefined, 'GET', 40001);
   await f.api('/activity/history?range=24h&status=running', undefined, 'GET', 40001);
+  await f.api('/activity/history?range=24h&issue=unknown', undefined, 'GET', 40001);
   await f.api('/activity/history/export?range=24h&status=running', undefined, 'GET', 40001);
+  await f.api('/activity/history/export?range=24h&issue=unknown', undefined, 'GET', 40001);
   await f.api('/activity/history?range=24h&q=' + 'x'.repeat(81), undefined, 'GET', 40001);
   await f.api('/activity/history/export?range=24h&q=' + 'x'.repeat(81), undefined, 'GET', 40001);
   await f.restart();

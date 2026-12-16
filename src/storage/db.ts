@@ -12,13 +12,13 @@ import type {
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
-  TaskHistory, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint,
+  TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint,
   WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, SessionHandoffSelection,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import {
   TASK_HISTORY_EXPORT_MAX_BYTES, TASK_HISTORY_EXPORT_MAX_RECORDS, TASK_HISTORY_PAGE_SIZE,
-  encodeTaskHistoryCursor, isTaskHistoryStatus, normalizeTaskHistoryQuery,
+  encodeTaskHistoryCursor, isTaskHistoryIssue, isTaskHistoryStatus, normalizeTaskHistoryQuery,
   taskHistoryCsvHeader, taskHistoryCsvRow, taskHistoryRangeMs, taskHistorySearchTerms,
   taskHistoryTrendLayout, taskIssueLabels, type TaskHistoryCursor,
 } from '../../common/task-history.ts';
@@ -64,6 +64,7 @@ type TaskHistoryRow = {
   eventType: string | null;
   interrupted: number | null;
   limited: number | null;
+  issue: TaskHistoryIssue | null;
 };
 
 // 出错文本可能包含命令或本地路径。活动列表只返回归类。
@@ -252,6 +253,8 @@ export class Store extends DatabaseConnection {
     super(home, secondary ? undefined : migrate);
     this.db.function('creaone_norm', { deterministic: true }, value =>
       typeof value === 'string' ? value.normalize('NFKC').toLowerCase() : '');
+    this.db.function('creaone_issue', { deterministic: true }, (message, workflow) =>
+      activityIssue(typeof message === 'string' ? message : null, Number(workflow) === 1) ?? '');
     this.db.function('creaone_issue_label', { deterministic: true }, (message, workflow) => {
       const issue = activityIssue(typeof message === 'string' ? message : null, Number(workflow) === 1);
       return issue ? taskIssueLabels[issue] : '';
@@ -891,17 +894,19 @@ export class Store extends DatabaseConnection {
     at = Date.now(),
     before?: TaskHistoryCursor,
     query = '',
-    status: TaskHistoryStatus | 'all' = 'all'
+    status: TaskHistoryStatus | 'all' = 'all',
+    issue: TaskHistoryIssue | 'all' = 'all'
   ): TaskHistory {
     if (status !== 'all' && !isTaskHistoryStatus(status)) throw new ApiError(40001, '任务历史状态筛选无效');
+    if (issue !== 'all' && !isTaskHistoryIssue(issue)) throw new ApiError(40001, '任务历史异常分类筛选无效');
     const normalizedQuery = normalizeTaskHistoryQuery(query);
     if (before && before.range !== range) throw new ApiError(40001, '任务历史分页范围不匹配');
-    if (before && (before.query !== normalizedQuery || before.status !== status)) {
+    if (before && (before.query !== normalizedQuery || before.status !== status || before.issue !== issue)) {
       throw new ApiError(40001, '任务历史分页筛选条件不匹配');
     }
-    return this.withTaskHistorySnapshot(range, at, normalizedQuery, (snapshotTable, from, generatedAt) =>
+    return this.withTaskHistorySnapshot(range, at, normalizedQuery, issue, (snapshotTable, from, generatedAt) =>
       this.readTaskHistorySnapshot(
-        snapshotTable, range, at, before, normalizedQuery, status,
+        snapshotTable, range, at, before, normalizedQuery, status, issue,
         TASK_HISTORY_PAGE_SIZE, from, generatedAt
       )
     );
@@ -915,47 +920,46 @@ export class Store extends DatabaseConnection {
     range: TaskHistoryRange,
     at: number,
     normalizedQuery: string,
+    issue: TaskHistoryIssue | 'all',
     read: (snapshotTable: string, from: string, generatedAt: string) => T
   ): T {
     const fromMs = at - taskHistoryRangeMs[range];
     const from = new Date(fromMs).toISOString();
     const generatedAt = new Date(at).toISOString();
     const searchTerms = taskHistorySearchTerms(normalizedQuery);
-    const historyColumns = [
+    const historyBaseColumns = [
       'id', 'sessionId', 'sessionTitle', 'workspaceName', 'turnId', 'prompt', 'status',
       'updatedAt', 'usageJson', 'workflowId', 'workflowStatus', 'round', 'message',
       'eventType', 'interrupted', 'limited'
     ].join(', ');
-    const workflowSearchText = `creaone_norm(
+    const historyColumns = historyBaseColumns + ', issue';
+    const issueExpr = `CASE
+      WHEN status='interrupted' THEN 'interrupted'
+      WHEN status!='failed' THEN NULL
+      WHEN workflowId IS NOT NULL THEN creaone_issue(message, 1)
+      WHEN limited=1 THEN 'steps'
+      ELSE creaone_issue(message, 0)
+    END`;
+    const issueLabelExpr = `CASE
+      WHEN status='interrupted' THEN '运行中断'
+      WHEN status='failed' AND workflowId IS NOT NULL THEN creaone_issue_label(message, 1)
+      WHEN status='failed' AND limited=1 THEN '达到步数上限'
+      WHEN status='failed' THEN creaone_issue_label(message, 0)
+      ELSE ''
+    END`;
+    const searchTextExpr = `creaone_norm(
       COALESCE(sessionTitle, '') || char(10) || COALESCE(workspaceName, '') ||
       char(10) || COALESCE(prompt, '') || char(10) || COALESCE(workflowId, '') ||
-      char(10) || CASE
-        WHEN status='interrupted' THEN '运行中断'
-        WHEN status='failed' THEN creaone_issue_label(message, 1)
-        ELSE ''
-      END
+      char(10) || ${issueLabelExpr}
     )`;
-    const turnSearchText = `creaone_norm(
-      COALESCE(sessionTitle, '') || char(10) || COALESCE(workspaceName, '') ||
-      char(10) || COALESCE(prompt, '') ||
-      char(10) || CASE
-        WHEN status='interrupted' THEN '运行中断'
-        WHEN status='failed' AND limited=1 THEN '达到步数上限'
-        WHEN status='failed' THEN creaone_issue_label(message, 0)
-        ELSE ''
-      END
+    const taskHistoryCte = `task_history AS (
+      SELECT ${historyBaseColumns}, ${issueExpr} AS issue${searchTerms.length ? `, ${searchTextExpr} AS searchText` : ''}
+      FROM (
+        SELECT ${historyBaseColumns} FROM workflow_history
+        UNION ALL
+        SELECT ${historyBaseColumns} FROM turn_history
+      )
     )`;
-    const taskHistoryCte = searchTerms.length
-      ? `task_history AS (
-          SELECT ${historyColumns}, ${workflowSearchText} AS searchText FROM workflow_history
-          UNION ALL
-          SELECT ${historyColumns}, ${turnSearchText} AS searchText FROM turn_history
-        )`
-      : `task_history AS (
-          SELECT ${historyColumns} FROM workflow_history
-          UNION ALL
-          SELECT ${historyColumns} FROM turn_history
-        )`;
     const historyCte = `
       WITH workflow_history AS (
         SELECT w.id AS id, w.session_id AS sessionId, s.title AS sessionTitle,
@@ -1029,6 +1033,7 @@ export class Store extends DatabaseConnection {
     `;
     const cteParams = [interruptedWorkflow, from, generatedAt, from, generatedAt];
     const searchWhere = searchTerms.map(() => 'AND instr(searchText, ?) > 0').join(' ');
+    const issueWhere = issue === 'all' ? '' : 'AND issue=?';
     const snapshotTable = 'task_history_snapshot';
     this.run(`DROP TABLE IF EXISTS temp.${snapshotTable}`);
     try {
@@ -1037,8 +1042,8 @@ export class Store extends DatabaseConnection {
         ${historyCte}
         SELECT ${historyColumns}
         FROM task_history
-        WHERE 1=1 ${searchWhere}`,
-      ...cteParams, ...searchTerms);
+        WHERE 1=1 ${searchWhere} ${issueWhere}`,
+      ...cteParams, ...searchTerms, ...(issue === 'all' ? [] : [issue]));
       return read(snapshotTable, from, generatedAt);
     } finally {
       this.run(`DROP TABLE IF EXISTS temp.${snapshotTable}`);
@@ -1047,9 +1052,10 @@ export class Store extends DatabaseConnection {
 
   private taskHistoryRecord(row: TaskHistoryRow): TaskHistoryRecord {
     const workflow = Boolean(row.workflowId);
-    const issue = row.status === 'interrupted' ? 'interrupted'
-      : row.status !== 'failed' ? undefined
-        : !workflow && row.limited ? 'steps' : activityIssue(row.message, workflow);
+    const issue = row.issue && isTaskHistoryIssue(row.issue) ? row.issue
+      : row.status === 'interrupted' ? 'interrupted'
+        : row.status !== 'failed' ? undefined
+          : !workflow && row.limited ? 'steps' : activityIssue(row.message, workflow);
     const usage = activityUsage(row.usageJson);
     return {
       id: row.id,
@@ -1104,6 +1110,7 @@ export class Store extends DatabaseConnection {
     before: TaskHistoryCursor | undefined,
     normalizedQuery: string,
     status: TaskHistoryStatus | 'all',
+    issue: TaskHistoryIssue | 'all',
     limit: number,
     from: string,
     generatedAt: string
@@ -1252,13 +1259,13 @@ export class Store extends DatabaseConnection {
 
     const page = this.readTaskHistoryRows(snapshotTable, status, before, limit);
     const history: TaskHistory = {
-      range, from, generatedAt, query: normalizedQuery, status, counts,
+      range, from, generatedAt, query: normalizedQuery, status, issue, counts,
       summary, trend, truncated: page.truncated, records: page.records
     };
     if (page.truncated && page.last) {
       history.nextBefore = encodeTaskHistoryCursor({
         range, at, updatedAt: page.last.updatedAt, id: page.last.id,
-        query: normalizedQuery, status
+        query: normalizedQuery, status, issue
       });
     }
     return history;
@@ -1270,6 +1277,7 @@ export class Store extends DatabaseConnection {
     at = Date.now(),
     query = '',
     status: TaskHistoryStatus | 'all' = 'all',
+    issue: TaskHistoryIssue | 'all' = 'all',
     limits: { maxRecords?: number; maxBytes?: number } = {}
   ): TaskHistoryCsvResult {
     const maxRecords = Math.max(0, Math.min(
@@ -1281,8 +1289,9 @@ export class Store extends DatabaseConnection {
       limits.maxBytes ?? TASK_HISTORY_EXPORT_MAX_BYTES
     ));
     if (status !== 'all' && !isTaskHistoryStatus(status)) throw new ApiError(40001, '任务历史状态筛选无效');
+    if (issue !== 'all' && !isTaskHistoryIssue(issue)) throw new ApiError(40001, '任务历史异常分类筛选无效');
     const normalizedQuery = normalizeTaskHistoryQuery(query);
-    return this.withTaskHistorySnapshot(range, at, normalizedQuery,
+    return this.withTaskHistorySnapshot(range, at, normalizedQuery, issue,
       (snapshotTable, _from, generatedAt) => {
         const statusWhere = status === 'all' ? '' : 'WHERE status=?';
         const total = Number(this.get<{ total: number }>(
@@ -1315,7 +1324,7 @@ export class Store extends DatabaseConnection {
           if (stopped || !page.truncated || !page.last) break;
           cursor = {
             range, at, updatedAt: page.last.updatedAt, id: page.last.id,
-            query: normalizedQuery, status
+            query: normalizedQuery, status, issue
           };
         }
         return {

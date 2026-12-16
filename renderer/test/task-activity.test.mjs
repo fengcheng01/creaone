@@ -234,6 +234,7 @@ const historyPage = (records, extra = {}) => {
     generatedAt,
     query: "",
     status: "all",
+    issue: "all",
     counts,
     summary: summarizeTaskHistory(records),
     trend: taskHistoryTrend(records, range, generatedMs),
@@ -270,6 +271,8 @@ test("任务历史追加更早一页时去重并保留当前统计时间锚点",
     counts: { all: 1, completed: 0, failed: 1, interrupted: 0, cancelled: 0 }
   });
   assert.equal(appendTaskHistoryPage(current, failedPage), failedPage);
+  const networkPage = historyPage([historyRow("r-network", 0)], { issue: "network" });
+  assert.equal(appendTaskHistoryPage(current, networkPage), networkPage);
 });
 
 test("历史分页追加沿用当前统计快照，刷新合并采用最新完整统计", () => {
@@ -527,13 +530,15 @@ test("导出客户端传递完整筛选条件并读取服务端截断元数据",
 
   const exported = await apiClient.exportTaskHistory("30d", {
     query: "Maven 失败",
-    status: "failed"
+    status: "failed",
+    issue: "network"
   });
   const url = new URL(requestedUrl);
   assert.equal(url.pathname, "/api/v1/activity/history/export");
   assert.equal(url.searchParams.get("range"), "30d");
   assert.equal(url.searchParams.get("q"), "Maven 失败");
   assert.equal(url.searchParams.get("status"), "failed");
+  assert.equal(url.searchParams.get("issue"), "network");
   assert.equal(requestedAuth, "Bearer export-token");
   assert.deepEqual(exported, {
     csv: "\uFEFF历史 CSV",
@@ -541,4 +546,24 @@ test("导出客户端传递完整筛选条件并读取服务端截断元数据",
     truncated: true,
     generatedAt: "2026-12-16T12:00:00.000Z"
   });
+});
+
+test("历史查询客户端传递异常分类筛选", async t => {
+  apiClient.setConfig({ baseUrl: "http://127.0.0.1:47123", token: "history-token" });
+  t.after(() => apiClient.setConfig({ baseUrl: "", token: "" }));
+  let requestedUrl = "";
+  t.mock.method(globalThis, "fetch", async (input) => {
+    requestedUrl = String(input);
+    return new Response(JSON.stringify({ code: 0, message: "ok", data: historyPage([]) }), {
+      status: 200, headers: { "Content-Type": "application/json" }
+    });
+  });
+  await apiClient.taskHistory("7d", { query: "Maven", status: "failed", issue: "network", before: "cursor-1" });
+  const url = new URL(requestedUrl);
+  assert.equal(url.pathname, "/api/v1/activity/history");
+  assert.equal(url.searchParams.get("range"), "7d");
+  assert.equal(url.searchParams.get("q"), "Maven");
+  assert.equal(url.searchParams.get("status"), "failed");
+  assert.equal(url.searchParams.get("issue"), "network");
+  assert.equal(url.searchParams.get("before"), "cursor-1");
 });

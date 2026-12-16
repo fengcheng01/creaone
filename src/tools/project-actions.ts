@@ -336,10 +336,15 @@ export async function executeProjectAction(
       ? '项目验证超时，未能确认子进程树已全部回收' : statusSummary.timed_out, fields);
     const testStats = actionId === 'test_class' ? parseSurefireSummary(logExcerpt) : undefined;
     const withStats = testStats ? { ...fields, testStats } : fields;
-    if (actionId === 'test_class' && (testStats?.run === 0 || /No tests (?:matching pattern [^\r\n]+ )?were executed/iu.test(logExcerpt))) {
-      return result('no_tests', statusSummary.no_tests, withStats);
+    const executedTests = testStats ? Math.max(0, testStats.run - testStats.skipped) : 0;
+    const testFailures = testStats ? testStats.failures + testStats.errors : 0;
+    if (actionId === 'test_class' && testFailures === 0 &&
+      (testStats?.run === 0 || (testStats && executedTests === 0)
+        || /No tests (?:matching pattern [^\r\n]+ )?were executed/iu.test(logExcerpt))) {
+      const allSkipped = Boolean(testStats && testStats.run > 0 && executedTests === 0);
+      return result('no_tests', allSkipped ? '测试全部被跳过，没有实际执行测试' : statusSummary.no_tests, withStats);
     }
-    if (output.exitCode === 0 && (actionId === 'compile' || (testStats && testStats.run > 0 && !testStats.failures && !testStats.errors))) {
+    if (output.exitCode === 0 && (actionId === 'compile' || (testStats && executedTests > 0 && testFailures === 0))) {
       return result('passed', statusSummary.passed, withStats);
     }
     return result('failed', actionId === 'test_class' && output.exitCode === 0 && !testStats

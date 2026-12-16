@@ -15,7 +15,7 @@ interface Options {
   acceptsInstruction: (id: string, turnId: string, input: Input<'message'>) => boolean;
   checkAvailable: (id: string) => void;
   isBusy: (id: string) => boolean;
-  startWorkflow: (id: string, input: WorkflowStartInput) => Promise<void>;
+  startWorkflow: (id: string, input: WorkflowStartInput, consumeQueueItem: () => void) => Promise<void>;
 }
 
 const approval = '需要审批，处理后请手动继续';
@@ -246,21 +246,35 @@ export class MessageQueues {
 
   private async advanceWorkflow(id: string, item: MessageQueueWorkflowItem) {
     this.starting.add(id);
-    let started = false;
+    let failed: unknown;
     try {
       this.options.checkAvailable(id);
       if (this.options.hasPending(id)) throw new ApiError(40301, approval);
-      await this.options.startWorkflow(id, item.workflow);
-      const current = this.get(id);
-      if (current.items[0]?.id !== item.id) return;
-      current.items.shift();
-      this.save(current);
-      started = true;
+      await this.options.startWorkflow(id, item.workflow, () => {
+        const current = this.get(id);
+        if (current.items[0]?.id !== item.id) throw new ApiError(40301, '队列项已变化，请稍候重试');
+        current.items.shift();
+        this.save(current, false);
+      });
     } catch (error) {
-      const current = this.get(id);
-      if (current.items[0]?.id === item.id) this.pause(id, apiError(error).message);
+      failed = error;
     } finally {
       this.starting.delete(id);
+    }
+    const current = this.get(id);
+    let started = false;
+    if (current.items[0]?.id !== item.id) {
+      // 队首已在创建运行记录的同一事务中消费，提交后再通知界面并继续后续队列。
+      this.notify(current);
+      if (failed) {
+        if (current.items.length) this.pause(id, apiError(failed).message);
+      } else {
+        started = true;
+      }
+    } else if (failed) {
+      this.pause(id, apiError(failed).message);
+    } else {
+      this.pause(id, '编排启动后未消费队列项，请核对后重试');
     }
     // 极快的编排可能在 startWorkflow 返回前已经结束；完成回调当时会被 starting 挡住，
     // 所以先释放启动标记，再补一次推进，避免下一条永久等待。

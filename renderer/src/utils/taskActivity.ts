@@ -107,7 +107,8 @@ function sortTaskHistory(records: readonly TaskHistoryRecord[]) {
 }
 
 function sameTaskHistoryView(left: TaskHistory, right: TaskHistory) {
-  return left.range === right.range && left.query === right.query && left.status === right.status;
+  return left.range === right.range && left.query === right.query
+    && left.status === right.status && left.issue === right.issue;
 }
 
 function taskHistoryTotal(history: TaskHistory) {
@@ -166,6 +167,7 @@ export function appendTaskHistoryPage(
     generatedAt: current.generatedAt,
     query: current.query,
     status: current.status,
+    issue: current.issue,
     counts: page.counts,
     summary: current.summary,
     trend: current.trend,
@@ -202,6 +204,7 @@ export function reconcileTaskHistory(
     generatedAt: newest.generatedAt,
     query: newest.query,
     status: newest.status,
+    issue: newest.issue,
     counts: newest.counts,
     summary: newest.summary,
     trend: newest.trend,

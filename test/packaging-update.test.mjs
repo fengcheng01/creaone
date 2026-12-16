@@ -151,6 +151,8 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.equal(config.productName, 'CreaOne');
   assert.deepEqual(config.win.target, ['nsis']);
   assert.deepEqual(config.mac.target, ['dmg']);
+  assert.equal(config.win.icon, 'build/icon.ico');
+  assert.equal(config.mac.icon, 'build/icon.png');
   assert.equal(config.mac.artifactName, '${productName}-${version}-mac-${arch}.${ext}');
   for (const path of ['electron/dist/**/*', 'renderer/dist/**/*', 'assets/builtin/**/*']) assert.ok(config.files.includes(path));
   // Claude Code SDK 的平台运行时约 360 MB，适配器只用本机安装的 claude 命令，安装包必须排除它。
@@ -191,6 +193,7 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.match(workflowText, /mac-x64\/CreaOne\.app\/Contents\/Resources/u);
   assert.match(workflowText, /mac\/CreaOne\.app\/Contents\/Resources/u);
   assert.match(workflowText, /installers\/\*\.exe installers\/\*\.dmg/u);
+  assert.match(workflowText, /npm run generate:icons[\s\S]*npm run dist:/u);
   assert.match(read('docs/QUICKSTART.md').toString(), /SmartScreen[\s\S]*Gatekeeper/u);
 });
 

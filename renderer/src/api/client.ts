@@ -117,6 +117,7 @@ import type {
   TaskDiscardedPayload,
   TaskDispatchedPayload,
   TaskHistory,
+  TaskHistoryIssue,
   TaskHistoryRange,
   TaskHistoryStatus,
   TaskMergedPayload,
@@ -469,11 +470,13 @@ class CreaOneApiClient {
     before?: string;
     query?: string;
     status?: TaskHistoryStatus | "all";
+    issue?: TaskHistoryIssue | "all";
   } = {}): Promise<TaskHistory> {
     const search = new URLSearchParams({ range });
     if (options.before) search.set("before", options.before);
     if (options.query) search.set("q", options.query);
     if (options.status && options.status !== "all") search.set("status", options.status);
+    if (options.issue && options.issue !== "all") search.set("issue", options.issue);
     return this.request<TaskHistory>("/activity/history?" + search.toString(), {
       signal: AbortSignal.timeout(8000)
     });
@@ -482,10 +485,12 @@ class CreaOneApiClient {
   public async exportTaskHistory(range: TaskHistoryRange, options: {
     query?: string;
     status?: TaskHistoryStatus | "all";
+    issue?: TaskHistoryIssue | "all";
   } = {}): Promise<TaskHistoryExportResult> {
     const search = new URLSearchParams({ range });
     if (options.query) search.set("q", options.query);
     if (options.status && options.status !== "all") search.set("status", options.status);
+    if (options.issue && options.issue !== "all") search.set("issue", options.issue);
     const { text, response } = await this.requestText("/activity/history/export?" + search.toString(), {
       signal: AbortSignal.timeout(30000)
     });

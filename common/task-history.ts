@@ -1,5 +1,6 @@
 import type {
   SessionActivity,
+  TaskHistoryIssue,
   TaskHistoryRange,
   TaskHistoryRecord,
   TaskHistoryStatus,
@@ -31,6 +32,7 @@ export const taskIssueLabels: Record<NonNullable<SessionActivity["issue"]>, stri
   timeout: "请求超时", network: "网络连接", quota: "额度或限流", context: "上下文限制",
   workflow: "编排异常", execution: "执行异常"
 };
+export const taskHistoryIssues = Object.keys(taskIssueLabels) as TaskHistoryIssue[];
 
 const hour = 60 * 60 * 1000;
 export const taskHistoryRangeMs: Record<TaskHistoryRange, number> = {
@@ -45,6 +47,10 @@ export function isTaskHistoryRange(value: unknown): value is TaskHistoryRange {
 
 export function isTaskHistoryStatus(value: unknown): value is TaskHistoryStatus {
   return value === 'completed' || value === 'failed' || value === 'interrupted' || value === 'cancelled';
+}
+
+export function isTaskHistoryIssue(value: unknown): value is TaskHistoryIssue {
+  return typeof value === 'string' && Object.hasOwn(taskIssueLabels, value);
 }
 
 /** 搜索词在前后端共用同一套全角归一化、空白折叠和长度边界。 */
@@ -107,6 +113,7 @@ export interface TaskHistoryCursor {
   id: string;
   query: string;
   status: TaskHistoryStatus | 'all';
+  issue: TaskHistoryIssue | 'all';
 }
 
 export function encodeTaskHistoryCursor(cursor: TaskHistoryCursor): string {
@@ -124,14 +131,16 @@ export function parseTaskHistoryCursor(raw: string): TaskHistoryCursor | null {
       || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))
       || typeof value.id !== 'string' || !value.id || value.id.length > 512
       || (value.query !== undefined && (typeof value.query !== 'string' || value.query.length > TASK_HISTORY_QUERY_MAX))
-      || (value.status !== undefined && value.status !== 'all' && !isTaskHistoryStatus(value.status))) return null;
+      || (value.status !== undefined && value.status !== 'all' && !isTaskHistoryStatus(value.status))
+      || (value.issue !== undefined && value.issue !== 'all' && !isTaskHistoryIssue(value.issue))) return null;
     return {
       range: value.range,
       at: value.at,
       updatedAt: new Date(Date.parse(value.updatedAt)).toISOString(),
       id: value.id,
       query: normalizeTaskHistoryQuery(value.query),
-      status: value.status ?? 'all'
+      status: value.status ?? 'all',
+      issue: value.issue ?? 'all'
     };
   } catch {
     return null;

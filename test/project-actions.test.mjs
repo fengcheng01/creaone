@@ -153,6 +153,7 @@ test('Surefire 汇总优先于逐类统计且各种执行结果精确分类', as
     ['no_tests', processResult('No tests were executed!', 1)],
     ['no_tests', processResult('No tests matching pattern "Demo" were executed!', 1)],
     ['no_tests', processResult('Tests run: 0, Failures: 0, Errors: 0, Skipped: 0')],
+    ['no_tests', processResult('Tests run: 2, Failures: 0, Errors: 0, Skipped: 2')],
     ['failed', processResult(failed)],
     ['failed', processResult('BUILD SUCCESS')],
     ['failed', processResult('编译失败', 1)],
@@ -165,6 +166,11 @@ test('Surefire 汇总优先于逐类统计且各种执行结果精确分类', as
     assert.equal(result.exitCode, output.exitCode);
     assert.match(result.workingDir, /项目 根/u);
   }
+  const skipped = await executeProjectAction('test_class', config, root, signal,
+    executor(() => processResult('Tests run: 2, Failures: 0, Errors: 0, Skipped: 2')));
+  assert.equal(skipped.status, 'no_tests');
+  assert.match(skipped.summary, /全部被跳过，没有实际执行测试/u);
+  assert.deepEqual(skipped.testStats, { run: 2, failures: 0, errors: 0, skipped: 2 });
   const controller = new AbortController();
   const aborted = await executeProjectAction('test_class', config, root, controller.signal, executor(() => {
     controller.abort();

@@ -537,12 +537,14 @@ export class WorkflowPipelineEngine {
     return this.startRun(sessionId, input, false);
   }
 
-  /** 由会话队列在空闲时启动；队首项仍在队列中，因此不执行“队列为空”校验。 */
-  async startQueued(sessionId: string, input: WorkflowStartInput) {
-    return this.startRun(sessionId, input, true);
+  /** 由会话队列在空闲时启动；创建运行记录与消费队首由同一事务提交。 */
+  async startQueued(sessionId: string, input: WorkflowStartInput, onRunCreated?: () => void) {
+    return this.startRun(sessionId, input, true, onRunCreated);
   }
 
-  private async startRun(sessionId: string, input: WorkflowStartInput, fromQueue: boolean) {
+  private async startRun(
+    sessionId: string, input: WorkflowStartInput, fromQueue: boolean, onRunCreated?: () => void
+  ) {
     this.assertIdle(sessionId, fromQueue);
     const mode = input.mode ?? 'full';
     const profileSnapshot = this.configuredProfile(input);
@@ -574,9 +576,15 @@ export class WorkflowPipelineEngine {
     const turnId = randomUUID();
     const { workspaceId } = this.store.session(sessionId);
     const attachmentsContext = this.buildAttachmentsContext(sessionId, input.attachments);
-    const run = this.store.createWorkflowRun({
-      sessionId, workspaceId, turnId, mode, prompt: input.prompt, status, currentPhase: status,
-      maxRounds: profileSnapshot.maxReviewRounds, profileSnapshot, graphSnapshot, activeEdgeIds: [], loopTriggered: false,
+    // 队列启动时把创建运行记录和消费队首放在同一事务中，提交后再发布和执行。
+    // 若在两者之间退出，重启后不会同时看到原运行和残留队首而重复启动同一任务。
+    const run = this.store.transaction(() => {
+      const created = this.store.createWorkflowRun({
+        sessionId, workspaceId, turnId, mode, prompt: input.prompt, status, currentPhase: status,
+        maxRounds: profileSnapshot.maxReviewRounds, profileSnapshot, graphSnapshot, activeEdgeIds: [], loopTriggered: false,
+      });
+      onRunCreated?.();
+      return created;
     });
     const context = { sessionId, turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true };
     const execution = { run, context, controller, done: Promise.withResolvers<void>(), attachmentsContext,

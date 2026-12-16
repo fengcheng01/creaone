@@ -1418,6 +1418,7 @@ export interface SessionActivity {
 
 export type TaskHistoryRange = '24h' | '7d' | '30d';
 export type TaskHistoryStatus = 'completed' | 'failed' | 'interrupted' | 'cancelled';
+export type TaskHistoryIssue = NonNullable<SessionActivity['issue']>;
 
 export interface TaskHistoryRecord {
   id: string;
@@ -1469,6 +1470,7 @@ export interface TaskHistory {
   generatedAt: string;
   query: string;
   status: TaskHistoryStatus | 'all';
+  issue: TaskHistoryIssue | 'all';
   counts: {
     all: number;
     completed: number;
