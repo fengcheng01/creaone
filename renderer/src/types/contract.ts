@@ -320,6 +320,7 @@ export interface ChatEntry {
     toHarness: HarnessId;
     modelId?: string;
     handoffMode: HandoffMode;
+    receiverChanged?: boolean;
   };
   toolCalls: ToolTraceItem[];
   subagents?: SubagentTraceItem[];

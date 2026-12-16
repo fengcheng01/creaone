@@ -220,6 +220,38 @@ test('Windows ACP 父进程先退出时回收子进程', { skip: process.platfor
   assert.throws(() => process.kill(Number(readFileSync(pidFile, 'utf8')), 0), { code: 'ESRCH' });
 });
 
+test('旧库会话绑定补齐接收方版本，未带版本的 ACP 配置按首版读取', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-acp-version-migration-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const old = new DatabaseSync(join(home, 'creaone.sqlite'));
+  old.exec(`
+    CREATE TABLE app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL);
+    CREATE TABLE session_harness_bindings (
+      session_id TEXT NOT NULL, harness_id TEXT NOT NULL, external_session_id TEXT,
+      last_synced_seq INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+      PRIMARY KEY(session_id, harness_id)
+    );
+  `);
+  old.prepare('INSERT INTO app_settings VALUES (?,?)').run('custom_acp_harnesses', JSON.stringify({
+    'acp-old': { id: 'acp-old', name: '旧 ACP', command: 'node', args: [], defaultModel: '', envCipher: {} },
+  }));
+  old.prepare('INSERT INTO session_harness_bindings VALUES (?,?,?,?,?)')
+    .run('old-session', 'acp-old', 'remote-old', 4, '2026-01-01T00:00:00.000Z');
+  old.close();
+
+  const store = new Store(home);
+  try {
+    assert.ok(store.db.prepare('PRAGMA table_info(session_harness_bindings)').all()
+      .some(column => column.name === 'receiver_version'));
+    assert.deepEqual({ ...store.harnessBinding('old-session', 'acp-old') }, {
+      externalSessionId: 'remote-old', lastSyncedSeq: 4, receiverVersion: 0,
+    });
+    assert.equal(store.harnessReceiverVersion('acp-old'), 1);
+  } finally {
+    store.close();
+  }
+});
+
 test('ACP REST 预设、校验、加密持久化、配置更新和删除回退', { timeout: 45000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-acp-rest-'));
   const host = createKeychain();
@@ -263,6 +295,7 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
   try {
     assert.equal(settings().includes(plain), false);
     assert.ok(settings().includes(host.encrypt(plain)));
+    assert.equal(JSON.parse(settings())[harness.id].receiverVersion, 1);
     await runtime.close();
     runtime = await startRuntime({ host, home, externalHarnesses: [] });
     assert.deepEqual((await api('/harnesses/' + harness.id + '/probe', 'POST', {})).data.envKeys, harness.envKeys);
@@ -280,6 +313,14 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
     const retriedEvents = await waitTurn(api, path, retried.data.turnId);
     assert.match(retriedEvents.find(event => event.type === 'assistant_message').payload.content, /增量|上次运行后新增的对话/u);
     assert.match(retriedEvents.find(event => event.type === 'assistant_message').payload.content, /未送达/u);
+    const { data: inactive } = await api('/sessions', 'POST', { workspaceId: workspaces[0].id });
+    const inactivePath = '/sessions/' + inactive.id;
+    assert.equal((await api(inactivePath + '/harness', 'POST', { harnessId: harness.id })).code, 0);
+    const inactiveTurn = await api(inactivePath + '/messages', 'POST', { content: '保存切走后的窗口统计' });
+    await waitTurn(api, inactivePath, inactiveTurn.data.turnId);
+    assert.equal((await api(inactivePath + '/harness', 'POST', { harnessId: 'creaone-native' })).code, 0);
+    const beforePatchStats = JSON.parse(db.prepare('SELECT stats_json FROM sessions WHERE id=?').get(inactive.id).stats_json);
+    assert.ok(beforePatchStats.otherContexts[harness.id]);
     const configPath = '/harnesses/' + harness.id + '/config';
     assert.equal((await api(configPath, 'PATCH', { name: '' })).code, 40001);
     const patched = await api(configPath, 'PATCH', { name: '新名称', args: [fixture, '--env-removed', '--no-resume'],
@@ -288,10 +329,30 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
     assert.equal(patched.data.capabilities.supportsResume, false);
     assert.deepEqual(patched.data.envKeys, ['KEEP']);
     assert.equal(settings().includes(host.encrypt(plain)), false);
+    assert.equal(JSON.parse(settings())[harness.id].receiverVersion, 2);
+    const invalidated = db.prepare('SELECT external_session_id AS externalSessionId, last_synced_seq AS lastSyncedSeq, ' +
+      'receiver_version AS receiverVersion FROM session_harness_bindings WHERE session_id=? AND harness_id=?').get(session.id, harness.id);
+    assert.deepEqual({ ...invalidated }, { externalSessionId: null, lastSyncedSeq: 0, receiverVersion: 1 });
+    const resetStats = JSON.parse(db.prepare('SELECT stats_json FROM sessions WHERE id=?').get(session.id).stats_json);
+    assert.equal(resetStats.lastContextTokens, 0);
+    assert.equal(resetStats.contextWindow, 0);
+    assert.equal(resetStats.tokensPerSec, 0);
+    assert.ok(resetStats.totalTokens > 0);
+    const inactiveStats = JSON.parse(db.prepare('SELECT stats_json FROM sessions WHERE id=?').get(inactive.id).stats_json);
+    assert.equal(Object.hasOwn(inactiveStats.otherContexts ?? {}, harness.id), false);
+    assert.equal(inactiveStats.lastContextTokens, 0);
+    assert.ok(inactiveStats.totalTokens > 0);
     const resumed = await api(path + '/messages', 'POST', { content: '检查交接' });
     const events = await waitTurn(api, path, resumed.data.turnId);
     assert.match(events.find(event => event.type === 'assistant_message').payload.content, /会话历史.*保存对话/su);
-    assert.deepEqual(events.filter(event => event.type === 'harness_resume_fallback').map(event => event.payload.harnessId), [harness.id]);
+    assert.equal(events.some(event => event.type === 'harness_resume_fallback'), false);
+    const changed = (await api(path + '/events')).data.find(event =>
+      event.type === 'harness_switched' && event.payload.receiverChanged === true);
+    assert.equal(changed?.payload.handoffMode, 'full_handoff');
+    const rebound = db.prepare('SELECT external_session_id AS externalSessionId, receiver_version AS receiverVersion ' +
+      'FROM session_harness_bindings WHERE session_id=? AND harness_id=?').get(session.id, harness.id);
+    assert.ok(rebound.externalSessionId);
+    assert.equal(rebound.receiverVersion, 2);
     assert.equal((await api('/harnesses/acp/creaone-native', 'DELETE')).code, 40301);
     const idPath = '/harnesses/acp/' + harness.id;
     assert.deepEqual((await api(idPath, 'DELETE')).data, { deleted: true, id: harness.id });
@@ -382,6 +443,9 @@ test('ACP Master 经 HTTP MCP 派单给 ACP Worker，运行时保护删除且采
   for (const id of ['acp-master', 'acp-worker']) {
     assert.equal((await api('/harnesses/acp/' + id, 'DELETE')).code, 40301);
   }
+  assert.equal((await api('/harnesses/acp-worker/config', 'PATCH', {
+    args: [fixture, '--changed-while-running'],
+  })).code, 40301);
   const patched = await api('/harnesses/acp-worker/config', 'PATCH', { name: '运行中更新配置' });
   assert.equal(patched.data.name, '运行中更新配置');
   assert.equal((await api('/approvals/' + approval.payload.approvalId + '/resolve', 'POST', { decision: 'allow_once' })).code, 0);

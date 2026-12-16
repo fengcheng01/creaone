@@ -1706,6 +1706,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }
           const fromLabel = resolveHarnessDisplayMeta(p.fromHarness, harnessesRef.current).shortLabel;
           const toLabel = resolveHarnessDisplayMeta(p.toHarness, harnessesRef.current).shortLabel;
+          const receiverChanged = p.receiverChanged === true;
           setChatEntries((prev) => {
             const last = prev[prev.length - 1];
             if (
@@ -1714,7 +1715,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               last.harnessSwitch?.fromHarness === p.fromHarness &&
               last.harnessSwitch?.toHarness === p.toHarness &&
               last.harnessSwitch?.handoffMode === p.handoffMode &&
-              last.harnessSwitch?.modelId === p.modelId
+              last.harnessSwitch?.modelId === p.modelId &&
+              Boolean(last.harnessSwitch?.receiverChanged) === receiverChanged
             ) {
               return prev;
             }
@@ -1724,12 +1726,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
                 id: `harness-switch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                 role: "system",
                 type: "harness_switched",
-                content: `引擎已从「${fromLabel}」切换至「${toLabel}」`,
+                content: receiverChanged
+                  ? `「${toLabel}」的接收方身份已变化，下一条消息将重新交接`
+                  : `引擎已从「${fromLabel}」切换至「${toLabel}」`,
                 harnessSwitch: {
                   fromHarness: p.fromHarness,
                   toHarness: p.toHarness,
                   modelId: p.modelId,
-                  handoffMode: p.handoffMode
+                  handoffMode: p.handoffMode,
+                  ...(receiverChanged ? { receiverChanged: true } : {})
                 },
                 toolCalls: [],
                 approvals: [],

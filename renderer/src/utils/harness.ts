@@ -813,18 +813,22 @@ export function projectEventsToChatEntries(
       );
       const modelId = typeof p.modelId === "string" && p.modelId.trim() ? p.modelId.trim() : undefined;
       const handoffMode = normalizeHandoffMode(p.handoffMode);
+      const receiverChanged = p.receiverChanged === true;
       const fromLabel = resolveHarnessDisplayMeta(fromHarness, harnesses).shortLabel;
       const toLabel = resolveHarnessDisplayMeta(toHarness, harnesses).shortLabel;
       entries.push({
         id: ev.id,
         role: "system",
         type: "harness_switched",
-        content: `引擎已从「${fromLabel}」切换至「${toLabel}」`,
+        content: receiverChanged
+          ? `「${toLabel}」的接收方身份已变化，下一条消息将重新交接`
+          : `引擎已从「${fromLabel}」切换至「${toLabel}」`,
         harnessSwitch: {
           fromHarness,
           toHarness,
           modelId,
-          handoffMode
+          handoffMode,
+          ...(receiverChanged ? { receiverChanged: true } : {})
         },
         toolCalls: [],
         approvals: [],

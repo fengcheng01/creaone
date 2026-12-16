@@ -178,6 +178,31 @@ test("projectEventsToChatEntries 向后兼容不含 harnessId 的历史事件", 
   assert.equal(resolveHarnessDisplayMeta(entries[0].harnessId).id, "creaone-native");
 });
 
+test("同一 ACP 引擎的接收方身份变化会显示为新接收方交接", () => {
+  const [entry] = projectEventsToChatEntries([
+    {
+      id: "receiver-changed",
+      sessionId: "s1",
+      seq: 1,
+      role: "system",
+      type: "harness_switched",
+      payload: {
+        sessionId: "s1",
+        fromHarness: "acp-team",
+        toHarness: "acp-team",
+        modelId: "team-model",
+        handoffMode: "full_handoff",
+        receiverChanged: true
+      },
+      createdAt: "2026-12-16T10:00:00.000Z"
+    }
+  ]);
+  assert.equal(entry.type, "harness_switched");
+  assert.equal(entry.harnessSwitch?.receiverChanged, true);
+  assert.equal(entry.harnessSwitch?.handoffMode, "full_handoff");
+  assert.match(entry.content, /接收方身份已变化/u);
+});
+
 test("引擎元数据解析、模型兜底、Handoff 文案与个人空间提示判定", () => {
   const claudeMeta = resolveHarnessDisplayMeta("claude-code", DEFAULT_HARNESS_LIST);
   assert.equal(claudeMeta.shortLabel, "Claude Code");

@@ -345,6 +345,7 @@ const HarnessSwitchedCard: React.FC<{
 
   const fromMeta = resolveHarnessDisplayMeta(sw.fromHarness, harnesses);
   const toMeta = resolveHarnessDisplayMeta(sw.toHarness, harnesses);
+  const receiverChanged = sw.receiverChanged === true;
   const handoff = resolveHandoffModeLabel(sw.handoffMode);
   const pendingCount = card?.pending.length ?? 0;
   const recentExcerpts = card ? card.excerpts.slice(-30).reverse() : [];
@@ -414,11 +415,17 @@ const HarnessSwitchedCard: React.FC<{
       <div className="harness-switch-divider" title={handoff.desc}>
         <div className="harness-switch-main">
           <div className="harness-switch-left">
-            <span className="harness-switch-badge">⇄ 引擎切换</span>
+            <span className="harness-switch-badge">{receiverChanged ? "⇄ 接收方变更" : "⇄ 引擎切换"}</span>
             <span className="harness-switch-flow">
-              <span className={`harness-badge tone-${fromMeta.badgeTone}`}>{fromMeta.shortLabel}</span>
-              <span className="harness-switch-arrow">→</span>
-              <span className={`harness-badge tone-${toMeta.badgeTone}`}>{toMeta.shortLabel}</span>
+              {receiverChanged ? (
+                <span className={`harness-badge tone-${toMeta.badgeTone}`}>{toMeta.shortLabel} · 新接收方</span>
+              ) : (
+                <>
+                  <span className={`harness-badge tone-${fromMeta.badgeTone}`}>{fromMeta.shortLabel}</span>
+                  <span className="harness-switch-arrow">→</span>
+                  <span className={`harness-badge tone-${toMeta.badgeTone}`}>{toMeta.shortLabel}</span>
+                </>
+              )}
             </span>
             {sw.modelId && <span className="harness-switch-model">{sw.modelId}</span>}
           </div>

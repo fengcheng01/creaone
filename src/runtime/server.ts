@@ -1058,7 +1058,11 @@ export async function startRuntime({
         const config = await readBody(req, updateHarnessConfigSchema);
         const adapter = registry.get(id);
         if (id.startsWith('acp-') && adapter.kind === 'acp') {
-          registry.replace(acpAdapter(store.saveCustomAcpHarness(id, config, host)));
+          registry.replace(acpAdapter(store.saveCustomAcpHarness(id, config, host, receiverChanged => {
+            if (receiverChanged && (agent.isHarnessActive(id) || orchestrator.usesHarness(id) || pipeline.usesHarness(id))) {
+              throw new ApiError(40301, '该 ACP 接收方仍有运行中的轮次或任务，请结束后再修改命令、参数或环境配置');
+            }
+          })));
         } else {
           const { name, command, args, env, ...builtin } = config;
           if (name !== undefined || command !== undefined || args !== undefined || env !== undefined) throw badRequest();

@@ -203,21 +203,30 @@ export class SessionRouter {
   }
 
   private switching(session: Session, target: HarnessId, modelId: string, history: HistoryEvent[],
-    handoffMode = this.handoff.mode(session, this.binding(session.id, target, history), history)): HarnessSwitchedPayload | undefined {
+    handoffMode = this.handoff.mode(session, this.binding(session.id, target, history), history),
+    receiverChanged = false): HarnessSwitchedPayload | undefined {
     const fromHarness = session.activeHarness ?? NATIVE_HARNESS;
-    if (fromHarness === target) return;
+    if (fromHarness === target && !receiverChanged) return;
     return {
       sessionId: session.id, fromHarness, toHarness: target, modelId,
       handoffMode,
+      ...(receiverChanged ? { receiverChanged: true as const } : {}),
     };
+  }
+
+  private receiverChanged(id: string, harness: HarnessId) {
+    const current = this.store.harnessBinding(id, harness);
+    return Boolean(current && current.receiverVersion !== this.store.harnessReceiverVersion(harness));
   }
 
   private binding(id: string, harness: HarnessId, history: HistoryEvent[]) {
     const current = this.store.harnessBinding(id, harness);
-    if (current || harness !== NATIVE_HARNESS || !history.some(event => event.type === 'user_message')) return current;
+    const receiverVersion = this.store.harnessReceiverVersion(harness);
+    if (current) return current.receiverVersion === receiverVersion ? current : undefined;
+    if (harness !== NATIVE_HARNESS || !history.some(event => event.type === 'user_message')) return undefined;
     // 旧版会话的内置历史直接从事件重建，无需再作为交接文本注入一次。
     if (!this.store.hasExternalTurnStarted(id)) {
-      return { externalSessionId: id, lastSyncedSeq: history.at(-1)!.seq };
+      return { externalSessionId: id, lastSyncedSeq: history.at(-1)!.seq, receiverVersion };
     }
   }
 
@@ -277,6 +286,7 @@ export class SessionRouter {
     const repo = session.workspaceKind === 'coding' && rootPath ? detectGitRepo(rootPath) : null;
     const workspaceKey = rootPath ? repo ?? canonicalDirectory(rootPath) : null;
     const history = this.store.conversationEvents(id);
+    const receiverChanged = target === (session.activeHarness ?? NATIVE_HARNESS) && this.receiverChanged(id, target);
     const binding = this.binding(id, target, history);
     const controller = new AbortController();
     const turnId = randomUUID();
@@ -389,7 +399,7 @@ export class SessionRouter {
     }
     const needsFallbackHandoff = adapter.kind === 'acp' && Boolean(binding?.externalSessionId) && !contextFallback;
     const fallbackRequiresHandoff = needsFallbackHandoff && fullHandoffBytes === 0;
-    const event = this.switching(session, target, modelId, history, actualMode);
+    const event = this.switching(session, target, modelId, history, actualMode, receiverChanged);
     // 内置引擎恒有 read_session_history；外部引擎须支持注入 MCP 才提示按序号回查，ACP 要到建会话后才知道，不提示。
     const historyLookup = !external ||
       (adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp));
@@ -472,6 +482,7 @@ export class SessionRouter {
     const context = { sessionId: id, turnId, masterHarness: target, depth: 0, signal: controller.signal };
     const synchronize = (externalSessionId: string) => this.store.saveHarnessBinding(id, target, {
       externalSessionId, lastSyncedSeq: this.store.latestEventSeq(id),
+      receiverVersion: this.store.harnessReceiverVersion(target),
     });
     const effectiveScene = input.scene ?? session.scene;
     const effectivePermissionMode = input.permissionMode ?? session.permissionMode;

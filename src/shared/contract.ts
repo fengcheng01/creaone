@@ -434,6 +434,8 @@ export interface GitCheckpoint {
 
 export type HarnessSwitchedPayload = {
   sessionId: string; fromHarness: HarnessId; toHarness: HarnessId; modelId: string; handoffMode: HandoffMode;
+  /** 同一引擎的命令、参数或账号身份已变化，下一条消息需要发给新的接收方。 */
+  receiverChanged?: true;
 };
 export type HandoffFallbackReason = 'resume_failed' | 'context_window';
 export type CheckpointCreatedPayload = Turn & { checkpoint: GitCheckpoint };

@@ -127,7 +127,11 @@ type McpConfig = Pick<McpServer, 'connectionCipher' | 'riskLevel' | 'tools'>;
 type McpRow = Omit<McpServer, keyof McpConfig | 'enabled'> & { configJson: string; enabled: number };
 type EventRow = Omit<HistoryEvent, 'payload'> & { payloadJson: string };
 type SessionRow = Omit<Session, 'stats'> & { statsJson: string };
-export type SessionHarnessBinding = { externalSessionId: string | null; lastSyncedSeq: number };
+export type SessionHarnessBinding = {
+  externalSessionId: string | null;
+  lastSyncedSeq: number;
+  receiverVersion: number;
+};
 export type StoredHandoffSelection = SessionHandoffSelection & { payload: Record<string, unknown> };
 type HandoffSelectionRow = Omit<StoredHandoffSelection, 'payload'> & { payloadJson: string };
 /** /v1/models 发现的上下文窗口持久化记录 */
@@ -141,6 +145,7 @@ export type StoredAcpHarness = {
   executablePath?: string;
   presetId?: CreateAcpHarnessInput['presetId'];
   envCipher: Record<string, string>;
+  receiverVersion: number;
 };
 export type CheckpointRecord = Omit<GitCheckpoint, 'afterTree'> & {
   repoRoot: string; beforeRef: string; afterRef: string | null; afterTree: string | null;
@@ -401,14 +406,17 @@ export class Store extends DatabaseConnection {
   }
 
   harnessBinding(sessionId: string, harnessId: HarnessId) {
-    return this.get<SessionHarnessBinding>('SELECT external_session_id AS externalSessionId, last_synced_seq AS lastSyncedSeq ' +
+    return this.get<SessionHarnessBinding>('SELECT external_session_id AS externalSessionId, last_synced_seq AS lastSyncedSeq, ' +
+      'receiver_version AS receiverVersion ' +
       'FROM session_harness_bindings WHERE session_id=? AND harness_id=?', sessionId, harnessId);
   }
 
   saveHarnessBinding(sessionId: string, harnessId: HarnessId, binding: SessionHarnessBinding) {
-    this.run('INSERT INTO session_harness_bindings VALUES (?,?,?,?,?) ON CONFLICT(session_id,harness_id) DO UPDATE SET ' +
-      'external_session_id=excluded.external_session_id, last_synced_seq=excluded.last_synced_seq, updated_at=excluded.updated_at',
-      sessionId, harnessId, binding.externalSessionId, binding.lastSyncedSeq, now());
+    this.run('INSERT INTO session_harness_bindings ' +
+      '(session_id,harness_id,external_session_id,last_synced_seq,updated_at,receiver_version) VALUES (?,?,?,?,?,?) ' +
+      'ON CONFLICT(session_id,harness_id) DO UPDATE SET external_session_id=excluded.external_session_id, ' +
+      'last_synced_seq=excluded.last_synced_seq, updated_at=excluded.updated_at, receiver_version=excluded.receiver_version',
+      sessionId, harnessId, binding.externalSessionId, binding.lastSyncedSeq, now(), binding.receiverVersion);
   }
 
   private handoffSelectionValue({ payloadJson, ...row }: HandoffSelectionRow): StoredHandoffSelection {
@@ -489,7 +497,13 @@ export class Store extends DatabaseConnection {
 
   customAcpHarnesses(): Record<string, StoredAcpHarness> {
     const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='custom_acp_harnesses'");
-    return row ? JSON.parse(row.value) as Record<string, StoredAcpHarness> : {};
+    if (!row) return {};
+    const configs = JSON.parse(row.value) as Record<string, StoredAcpHarness>;
+    return Object.fromEntries(Object.entries(configs).map(([id, config]) => [id, {
+      ...config,
+      receiverVersion: Number.isSafeInteger(config.receiverVersion) && config.receiverVersion > 0
+        ? config.receiverVersion : 1,
+    }]));
   }
 
   private writeCustomAcpHarnesses(configs: Record<string, StoredAcpHarness>) {
@@ -497,7 +511,8 @@ export class Store extends DatabaseConnection {
       JSON.stringify(configs));
   }
 
-  saveCustomAcpHarness(id: string, input: UpdateHarnessConfigInput & Pick<CreateAcpHarnessInput, 'presetId'>, host: HostBridge) {
+  saveCustomAcpHarness(id: string, input: UpdateHarnessConfigInput & Pick<CreateAcpHarnessInput, 'presetId'>,
+    host: HostBridge, assertReceiverCanChange?: (changed: boolean) => void) {
     const configs = this.customAcpHarnesses();
     const existing = configs[id];
     const { env, ...patch } = input;
@@ -513,16 +528,23 @@ export class Store extends DatabaseConnection {
       if (existing && value === '') envCipher.delete(key);
       else envCipher.set(key, host.encrypt(value));
     }
-    const config: StoredAcpHarness = {
+    const identity = (value: Pick<StoredAcpHarness, 'command' | 'executablePath' | 'presetId' | 'args' | 'envCipher'>) => ({
+      command: value.command,
+      executablePath: value.executablePath,
+      presetId: value.presetId,
+      args: value.args,
+      envCipher: Object.entries(value.envCipher).sort(([left], [right]) => left.localeCompare(right)),
+    });
+    const next = {
       ...existing, ...patch, id, name, command, envCipher: Object.fromEntries(envCipher),
       args: patch.args ?? existing?.args ?? [], defaultModel: patch.defaultModel ?? existing?.defaultModel ?? '',
     };
-    const receiverChanged = Boolean(existing && (
-      existing.name !== config.name || existing.command !== config.command ||
-      existing.executablePath !== config.executablePath || existing.presetId !== config.presetId ||
-      JSON.stringify(existing.args) !== JSON.stringify(config.args) ||
-      JSON.stringify(existing.envCipher) !== JSON.stringify(config.envCipher)
-    ));
+    const receiverChanged = Boolean(existing && JSON.stringify(identity(existing)) !== JSON.stringify(identity(next)));
+    assertReceiverCanChange?.(receiverChanged);
+    const config: StoredAcpHarness = {
+      ...next,
+      receiverVersion: (existing?.receiverVersion ?? 1) + Number(receiverChanged),
+    };
     this.transaction(() => {
       this.writeCustomAcpHarnesses({ ...configs, [id]: config });
       if (receiverChanged) this.invalidateAcpIdentity(id, '目标引擎的命令、账号或版本配置已变化，请重新确认交接与队列');
@@ -532,6 +554,9 @@ export class Store extends DatabaseConnection {
 
   /** 接收方配置变化或引擎实例被删除时，旧交接选择不能再用于新目标。 */
   private invalidateAcpIdentity(id: string, reason: string) {
+    this.run('UPDATE session_harness_bindings SET external_session_id=NULL,last_synced_seq=0,updated_at=? WHERE harness_id=?',
+      now(), id);
+    this.clearHarnessContextStats(id);
     this.run("UPDATE session_handoff_selections SET status='cancelled' WHERE harness_id=? AND status='pending'", id);
     this.run(`UPDATE session_queues SET paused=?,revision=revision+1
       WHERE item_count>0 AND EXISTS (
@@ -543,6 +568,39 @@ export class Store extends DatabaseConnection {
               WHERE json_extract(role.value,'$.harnessId')=?)
           ))
       )`, reason, id, id, id);
+  }
+
+  /** 只清某个接收方的窗口占用与速率；会话累计 Token 和轮次仍属于整段对话。 */
+  private clearHarnessContextStats(id: HarnessId) {
+    const rows = this.all<{ id: string; activeHarness: string; statsJson: string }>(
+      'SELECT id,active_harness AS activeHarness,stats_json AS statsJson FROM sessions');
+    for (const row of rows) {
+      let stats: SessionStats;
+      try {
+        stats = JSON.parse(row.statsJson) as SessionStats;
+      } catch {
+        continue;
+      }
+      const contexts = { ...stats.otherContexts };
+      delete contexts[id];
+      const next = { ...stats };
+      if (row.activeHarness === id) {
+        next.lastContextTokens = 0;
+        next.contextWindow = 0;
+        next.tokensPerSec = 0;
+        delete next.contextWindowSource;
+        delete next.contextEstimated;
+        delete next.windowModelId;
+        delete next.rateEstimated;
+      }
+      if (Object.keys(contexts).length) next.otherContexts = contexts;
+      else delete next.otherContexts;
+      this.run('UPDATE sessions SET stats_json=? WHERE id=?', JSON.stringify(next), row.id);
+    }
+  }
+
+  harnessReceiverVersion(id: HarnessId) {
+    return id.startsWith('acp-') ? this.customAcpHarnesses()[id]?.receiverVersion ?? 0 : 0;
   }
 
   deletedAcpHarnessIds(): string[] {
