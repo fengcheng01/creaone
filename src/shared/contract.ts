@@ -1717,6 +1717,8 @@ export interface SessionHandoffExcerpt {
   role: 'user' | 'assistant';
   content: string;
   fullLength: number;
+  /** 内容已按长度上限保留原文切片；省略号仅作界面提示，不进入提交字段。 */
+  truncated: boolean;
 }
 
 export interface SessionHandoffCodeReference {

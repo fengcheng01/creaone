@@ -270,6 +270,39 @@ test('用户确认的摘录与代码引用在发送前同样完成完整字段�
   assert.doesNotMatch(context, /manual-secret-value|code-secret-value/u);
 });
 
+test('默认摘录只提交原文切片，长度边界与表情符号不会混入展示省略号', () => {
+  const cardFor = content => buildSessionHandoffCard('session-1', 'claude-code', [
+    { seq: 1, type: 'user_message', payload: { turnId: 'turn-1', content } },
+  ], []);
+
+  const exact = cardFor('a'.repeat(4_000)).excerpts[0];
+  assert.equal(exact.content.length, 4_000);
+  assert.equal(exact.truncated, false);
+
+  const over = cardFor('b'.repeat(4_001)).excerpts[0];
+  assert.equal(over.content.length, 4_000);
+  assert.equal(over.truncated, true);
+  assert.equal(over.content.endsWith('…'), false);
+  const selection = resolveHandoffSelection([
+    { seq: 1, type: 'user_message', payload: { turnId: 'turn-1', content: 'b'.repeat(4_001) } },
+  ], {
+    harnessId: 'claude-code', kind: 'excerpt', sourceSeq: 1, excerpt: over.content,
+  });
+  assert.equal(selection.kind, 'excerpt');
+  assert.equal(selection.payload.excerpt, 'b'.repeat(4_000));
+
+  const source = 'c'.repeat(3_999) + '😀' + '尾';
+  const emoji = cardFor(source).excerpts[0];
+  assert.equal(emoji.truncated, true);
+  assert.equal(emoji.content, 'c'.repeat(3_999));
+  assert.equal(/[\ud800-\udbff](?![\udc00-\udfff])/u.test(emoji.content), false);
+  assert.doesNotThrow(() => resolveHandoffSelection([
+    { seq: 1, type: 'user_message', payload: { turnId: 'turn-1', content: source } },
+  ], {
+    harnessId: 'claude-code', kind: 'excerpt', sourceSeq: 1, excerpt: emoji.content,
+  }));
+});
+
 function cardAttachmentId(seq) {
   return buildSessionHandoffCard('session-1', 'codex', events, [])
     .attachments.find(item => item.seq === seq).id;

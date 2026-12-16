@@ -33,6 +33,15 @@ function clip(value: string, limit: number) {
   return value.length > limit ? value.slice(0, limit - 1) + '…' : value;
 }
 
+/** 摘录提交值必须是原文子串，不把展示省略号混入可提交字段，也不切断 UTF-16 代理对。 */
+function excerptSlice(value: string, limit: number) {
+  if (value.length <= limit) return value;
+  let end = limit;
+  const boundary = value.charCodeAt(end - 1);
+  if (boundary >= 0xd800 && boundary <= 0xdbff) end -= 1;
+  return value.slice(0, end);
+}
+
 function compact(value: string, limit: number) {
   return clip(value.replace(/\s+/gu, ' ').trim(), limit);
 }
@@ -99,7 +108,7 @@ function extractCodeReferences(content: string): ExtractedCodeReference[] {
               index: result.length,
               reference,
               ...(opening[2] ? { language: opening[2].toLowerCase() } : {}),
-              excerpt: snippet.length > maxCodeExcerptLength ? snippet.slice(0, maxCodeExcerptLength) : snippet,
+              excerpt: excerptSlice(snippet, maxCodeExcerptLength),
               fullLength: snippet.length,
               truncated: snippet.length > maxCodeExcerptLength,
             });
@@ -223,9 +232,10 @@ export function buildSessionHandoffCard(
       round++;
       const content = string(payload.content);
       if (content.trim()) {
+        const visible = excerptSlice(content, maxExcerptLength);
         excerpts.push({
           id: 'user:' + event.seq, seq: event.seq, ...(turnId ? { turnId } : {}), round,
-          role: 'user', content: clip(content, maxExcerptLength), fullLength: content.length,
+          role: 'user', content: visible, fullLength: content.length, truncated: visible.length < content.length,
         });
         addCodeReferences(content, 'user');
       }
@@ -238,9 +248,10 @@ export function buildSessionHandoffCard(
     if (event.type === 'turn_instruction' && round > 0) {
       const content = string(payload.content);
       if (content.trim()) {
+        const visible = excerptSlice(content, maxExcerptLength);
         excerpts.push({
           id: 'instruction:' + event.seq, seq: event.seq, ...(turnId ? { turnId } : {}), round,
-          role: 'user', content: clip(content, maxExcerptLength), fullLength: content.length,
+          role: 'user', content: visible, fullLength: content.length, truncated: visible.length < content.length,
         });
         addCodeReferences(content, 'user');
       }
@@ -249,9 +260,10 @@ export function buildSessionHandoffCard(
     if (event.type === 'assistant_message' && round > 0) {
       const content = string(payload.content);
       if (content.trim()) {
+        const visible = excerptSlice(content, maxExcerptLength);
         excerpts.push({
           id: 'assistant:' + event.seq, seq: event.seq, ...(turnId ? { turnId } : {}), round,
-          role: 'assistant', content: clip(content, maxExcerptLength), fullLength: content.length,
+          role: 'assistant', content: visible, fullLength: content.length, truncated: visible.length < content.length,
         });
         addCodeReferences(content, 'assistant');
       }

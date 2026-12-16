@@ -582,7 +582,15 @@ const HarnessSwitchedCard: React.FC<{
                               <span className="handoff-candidate-title">
                                 第 {item.round} 轮 · {item.role === "assistant" ? "助手" : "你"}
                               </span>
-                              <span className="handoff-excerpt-text">{item.content}</span>
+                              <span className="handoff-excerpt-text">
+                                {item.content}
+                                {item.truncated && <span aria-hidden="true">…</span>}
+                              </span>
+                              {item.truncated && (
+                                <span className="handoff-candidate-meta">
+                                  仅显示前 {item.content.length} 字符 · 原文 {item.fullLength} 字符
+                                </span>
+                              )}
                             </button>
                           );
                         })}
