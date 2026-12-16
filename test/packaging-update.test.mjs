@@ -154,6 +154,12 @@ test('Windows 和 macOS 安装包配置、内置资源、图标和工作流完�
   assert.equal(config.win.icon, 'build/icon.ico');
   assert.equal(config.mac.icon, 'build/icon.png');
   assert.equal(config.mac.artifactName, '${productName}-${version}-mac-${arch}.${ext}');
+  assert.equal(config.nsis.include, 'build/installer.nsh');
+  const installerScript = read('build/installer.nsh').toString();
+  assert.match(installerScript, /!macro customInstall/u);
+  assert.match(installerScript, /\$\{if\} \$\{isUpdated\}/u);
+  assert.match(installerScript, /StdUtils\.ExecShellAsUser/u);
+  assert.match(installerScript, /\$INSTDIR\\\$\{APP_EXECUTABLE_FILENAME\}/u);
   for (const path of ['electron/dist/**/*', 'renderer/dist/**/*', 'assets/builtin/**/*']) assert.ok(config.files.includes(path));
   // Claude Code SDK 的平台运行时约 360 MB，适配器只用本机安装的 claude 命令，安装包必须排除它。
   assert.ok(config.files.includes('!node_modules/@anthropic-ai/claude-agent-sdk-*/**'));
@@ -312,4 +318,25 @@ test('安装只接受下载目录内的安装包', async t => {
   const missing = await installer.install(join(directory, 'CreaOne-9.9.9-win-x64.exe'));
   assert.equal(missing.ok, false);
   assert.match(missing.error, /不存在/u);
+});
+
+test('Windows 更新静默安装后由安装器钩子拉起新版本', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-win-install-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const filePath = join(directory, 'CreaOne-9.9.9-win-x64.exe');
+  writeFileSync(filePath, 'stub');
+  const spawned = [];
+  let quit = 0;
+  const installer = createUpdateInstaller({
+    request: () => { throw new Error('测试不应发起请求'); },
+    directory,
+    platform: 'win32',
+    spawnInstaller: (file, args) => spawned.push({ file, args }),
+    quit: () => { quit += 1; },
+  });
+  assert.deepEqual(await installer.install(filePath), { ok: true });
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].file, filePath);
+  assert.deepEqual(spawned[0].args, ['/S', '--updated']);
+  assert.equal(quit, 1);
 });

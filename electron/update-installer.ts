@@ -70,6 +70,9 @@ export interface UpdateInstallerDeps {
   directory: string;
   /** 触发应用退出，桌面宿主传入 app.quit。 */
   quit(): void;
+  /** 测试可覆盖当前平台与安装器启动，避免在 CI 宿主上执行真实安装包。 */
+  platform?: NodeJS.Platform;
+  spawnInstaller?: (file: string, args: string[]) => void;
 }
 
 export interface UpdateInstaller {
@@ -80,6 +83,8 @@ export interface UpdateInstaller {
 
 export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstaller {
   let active: { abort(): void } | null = null;
+  const platform = deps.platform ?? process.platform;
+  const launchInstaller = deps.spawnInstaller ?? ((file: string, args: string[]) => spawnDetached(file, args));
 
   async function discard(path: string) {
     await rm(path, { force: true }).catch(() => {});
@@ -196,15 +201,16 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       return { ok: false, error: '安装包不存在，请重新下载' };
     }
 
-    if (process.platform === 'win32') {
-      // NSIS：/S 静默安装覆盖原目录，--updated 让安装器按「更新」处理（含等待旧进程退出），--force-run 装完自动拉起。
+    if (platform === 'win32') {
+      // NSIS：/S 静默安装覆盖原目录，--updated 让安装器按「更新」处理（含等待旧进程退出）。
+      // 安装完成后的自动启动由 build/installer.nsh 的 customInstall 直接拉起新版本。
       if (!/\.exe$/iu.test(resolved)) return { ok: false, error: '安装包格式与当前平台不符' };
-      spawnDetached(resolved, ['/S', '--updated', '--force-run']);
+      launchInstaller(resolved, ['/S', '--updated']);
       deps.quit();
       return { ok: true };
     }
 
-    if (process.platform === 'darwin') {
+    if (platform === 'darwin') {
       const bundle = resolve(process.execPath, '../../..');
       if (!/\.dmg$/iu.test(resolved)) return { ok: false, error: '安装包格式与当前平台不符' };
       if (!bundle.endsWith('.app')) {
@@ -221,7 +227,7 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       } catch {
         return { ok: false, requiresManualInstall: true, error: '无法准备安装脚本，请手动打开已下载的 DMG' };
       }
-      spawnDetached('/bin/sh', [script, String(process.pid), resolved, bundle]);
+      launchInstaller('/bin/sh', [script, String(process.pid), resolved, bundle]);
       deps.quit();
       return { ok: true };
     }
