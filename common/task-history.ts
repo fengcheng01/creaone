@@ -13,6 +13,15 @@ export const taskHistoryRanges: ReadonlyArray<{ id: TaskHistoryRange; label: str
 
 export const TASK_HISTORY_PAGE_SIZE = 200;
 export const TASK_HISTORY_QUERY_MAX = 80;
+export const TASK_HISTORY_EXPORT_MAX_RECORDS = 20_000;
+export const TASK_HISTORY_EXPORT_MAX_BYTES = 32 * 1024 * 1024;
+
+export const taskHistoryStatusLabels: Record<TaskHistoryStatus, string> = {
+  completed: "已完成",
+  failed: "失败",
+  interrupted: "已中断",
+  cancelled: "已取消"
+};
 
 export const taskIssueLabels: Record<NonNullable<SessionActivity["issue"]>, string> = {
   interrupted: "运行中断", writes: "写入待核对", steps: "达到步数上限", access: "权限或认证",
@@ -43,6 +52,49 @@ export function normalizeTaskHistoryQuery(value: string | null | undefined): str
 export function taskHistorySearchTerms(query: string): string[] {
   const normalized = normalizeTaskHistoryQuery(query).toLowerCase();
   return normalized ? normalized.split(' ') : [];
+}
+
+function csvCell(value: string | number | undefined) {
+  let text = value === undefined ? '' : String(value);
+  if (text.length > 4_096) text = text.slice(0, 4_095) + '…';
+  if (/^(?:\s*[=+\-@]|[\t\r])/u.test(text)) text = "'" + text;
+  return `"${text.replace(/"/gu, '""')}"`;
+}
+
+const taskHistoryCsvColumns = [
+  '结束时间', '状态', '异常分类', '工作区', '会话', '任务来源', '编排轮次',
+  '需求摘要', '耗时（毫秒）', '模型调用', '输入 Token', '输出 Token', 'Token 合计', '用量完整'
+];
+
+/** 生成带 UTF-8 BOM 和公式注入保护的 CSV 表头。 */
+export function taskHistoryCsvHeader(): string {
+  return '\uFEFF' + taskHistoryCsvColumns.map(csvCell).join(',') + '\r\n';
+}
+
+/** 将一条历史任务编码为 CSV 行，不包含表头。 */
+export function taskHistoryCsvRow(record: TaskHistoryRecord): string {
+  const usage = record.usage;
+  return [
+    record.updatedAt,
+    taskHistoryStatusLabels[record.status],
+    record.issue ? taskIssueLabels[record.issue] : '',
+    record.workspaceName,
+    record.sessionTitle,
+    record.workflowId ? '编排' : '对话',
+    record.round,
+    record.promptExcerpt,
+    usage?.elapsedMs,
+    usage?.calls,
+    usage?.inputTokens,
+    usage?.outputTokens,
+    usage ? usage.inputTokens + usage.outputTokens : undefined,
+    usage ? usage.partialCalls ? '部分' : '完整' : ''
+  ].map(csvCell).join(',') + '\r\n';
+}
+
+/** 将历史任务生成完整 CSV，供浏览器下载和本地导出共用。 */
+export function taskHistoryCsv(records: readonly TaskHistoryRecord[]): string {
+  return taskHistoryCsvHeader() + records.map(taskHistoryCsvRow).join('');
 }
 
 export interface TaskHistoryCursor {

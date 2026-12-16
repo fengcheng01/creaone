@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   TASK_HISTORY_PAGE_SIZE, encodeTaskHistoryCursor, parseTaskHistoryCursor,
+  taskHistoryCsvHeader, taskHistoryCsvRow,
 } from '../common/task-history.ts';
 import { Store } from '../src/storage/db.ts';
 
@@ -248,4 +249,46 @@ test('任务历史可在完整时间范围搜索、统计状态分布并按筛�
 
   assert.throws(() => store.taskHistory('24h', cursor.at, cursor, '不同搜索', 'all'), /筛选条件不匹配/u);
   assert.throws(() => store.taskHistory('24h', cursor.at, cursor, cursor.query, 'failed'), /筛选条件不匹配/u);
+});
+
+test('任务历史 CSV 跨全部分页导出，并按筛选结果和容量上限截断', t => {
+  const store = fixture(t);
+  const session = store.createSession({ workspaceId: 'personal', title: 'Maven 导出历史' });
+  const now = Date.parse('2026-12-15T12:00:00.000Z');
+  store.transaction(() => {
+    for (let index = 0; index < 205; index++) {
+      appendTurn(store, session.id, 'export-' + index, 'Maven 导出任务 ' + index,
+        index === 2 ? 'turn_error' : 'turn_completed',
+        index === 2 ? { message: '权限不足' } : { finishReason: 'stop' },
+        now - index * 1000, index === 0 ? usage(8000, 100, 50, 2) : undefined);
+    }
+  });
+
+  const all = store.taskHistoryCsv('24h', now, 'maven');
+  assert.deepEqual([all.records, all.total, all.truncated], [205, 205, false]);
+  assert.equal(all.generatedAt, new Date(now).toISOString());
+  assert.equal(all.csv.startsWith('\uFEFF'), true);
+  assert.equal(all.csv.startsWith(taskHistoryCsvHeader()), true);
+  assert.equal(all.csv.trimEnd().split('\r\n').length, 206);
+  assert.match(all.csv, /Maven 导出任务 204/u);
+  assert.match(all.csv, /权限或认证/u);
+  assert.equal(all.csv.includes('/private/key'), false);
+
+  const failed = store.taskHistoryCsv('24h', now, 'maven', 'failed');
+  assert.deepEqual([failed.records, failed.total, failed.truncated], [1, 1, false]);
+  assert.match(failed.csv, /Maven 导出任务 2/u);
+  assert.match(failed.csv, /权限或认证/u);
+
+  const limited = store.taskHistoryCsv('24h', now, 'maven', 'all', { maxRecords: 3 });
+  assert.deepEqual([limited.records, limited.total, limited.truncated], [3, 205, true]);
+  assert.equal(limited.csv.trimEnd().split('\r\n').length, 4);
+
+  const firstRecord = store.taskHistory('24h', now, undefined, 'maven').records[0];
+  const headerBytes = Buffer.byteLength(taskHistoryCsvHeader());
+  const rowBytes = Buffer.byteLength(taskHistoryCsvRow(firstRecord));
+  const byteLimited = store.taskHistoryCsv('24h', now, 'maven', 'all', {
+    maxBytes: headerBytes + rowBytes - 1
+  });
+  assert.deepEqual([byteLimited.records, byteLimited.total, byteLimited.truncated], [0, 205, true]);
+  assert.equal(byteLimited.csv, taskHistoryCsvHeader());
 });

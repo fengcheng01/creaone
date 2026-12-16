@@ -8,6 +8,8 @@ import type {
   TaskHistoryStatus, TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings
 } from "../../../src/shared/contract.ts";
 import {
+  TASK_HISTORY_EXPORT_MAX_BYTES,
+  TASK_HISTORY_EXPORT_MAX_RECORDS,
   normalizeTaskHistoryQuery,
   summarizeTaskHistory,
   taskHistoryRanges,
@@ -28,13 +30,13 @@ import {
   appendTaskHistoryPage,
   filterTaskActivities,
   filterTaskByStatus,
+  filterTaskHistoryRecords,
   issueLabels,
   queueActionMeta,
   queueActivityPatch,
   queueActivitySummary,
   reconcileTaskHistory,
   summarizeActivity,
-  taskHistoryCsv,
   taskHistoryExportName,
   taskStatusLabels,
   taskActivityPollInterval,
@@ -177,6 +179,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [history, setHistory] = useState<TaskHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
+  const [historyExporting, setHistoryExporting] = useState(false);
   const [historyStale, setHistoryStale] = useState(false);
   const [expandedQueue, setExpandedQueue] = useState<string | null>(null);
   const [queueDetail, setQueueDetail] = useState<MessageQueue | null>(null);
@@ -198,6 +201,13 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const historyMoreRequest = useRef(0);
   const queueBusyRef = useRef(false);
   const lastPending = useRef(new Set<string>());
+  const historySessionIds = useMemo(() => new Set(sessions.map(session => session.id)), [sessions]);
+  const historySessionIdsRef = useRef<ReadonlySet<string>>(historySessionIds);
+  historySessionIdsRef.current = historySessionIds;
+  const historySessionKey = useMemo(
+    () => [...historySessionIds].sort().join("\u0000"),
+    [historySessionIds]
+  );
   const online = runtimeStatus === "online";
   const normalizedHistorySearch = normalizeTaskHistoryQuery(search);
   const historyStatusFilter: TaskHistoryStatus | "all" =
@@ -212,6 +222,17 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     );
     return () => window.clearTimeout(timer);
   }, [normalizedHistorySearch]);
+
+  useEffect(() => {
+    if (!online) return;
+    setHistory(current => {
+      if (!current) return current;
+      const records = filterTaskHistoryRecords(
+        current.records, current.from, current.generatedAt, historySessionIdsRef.current
+      );
+      return records.length === current.records.length ? current : { ...current, records };
+    });
+  }, [online, historySessionKey]);
 
   useEffect(() => {
     const syncVisibility = () => setPageVisible(!document.hidden);
@@ -318,7 +339,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         if (disposed) return;
         setHistoryStale(false);
         setHistory(previous => {
-          const merged = reconcileTaskHistory(previous, next);
+          const merged = reconcileTaskHistory(previous, next, historySessionIdsRef.current);
           return previous && JSON.stringify(previous) === JSON.stringify(merged) ? previous : merged;
         });
       } catch {
@@ -337,7 +358,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [visible, view, online, pageVisible, runtimeBaseUrl, range, historyQuery, historyStatusFilter]);
+  }, [visible, view, online, pageVisible, runtimeBaseUrl, range, historyQuery, historyStatusFilter, historySessionKey]);
 
   const bySession = useMemo(() => new Map(rows.map((r) => [r.sessionId, r])), [rows]);
   const expandedRevision = expandedQueue ? bySession.get(expandedQueue)?.queueRevision : undefined;
@@ -411,7 +432,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       if (historyMoreRequest.current !== request) return;
       setHistory(current => current?.range === requestedRange && current.query === requestedQuery
         && current.status === requestedStatus && current.nextBefore === before
-        ? appendTaskHistoryPage(current, page)
+        ? appendTaskHistoryPage(current, page, historySessionIdsRef.current)
         : current);
     } catch (error) {
       if (historyMoreRequest.current === request) {
@@ -421,18 +442,42 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       if (historyMoreRequest.current === request) setHistoryLoadingMore(false);
     }
   };
-  const exportHistory = () => {
-    if (!shownHistory.length || !history) return;
-    const downloaded = triggerCsvDownload(
-      taskHistoryExportName(history.range, history.generatedAt),
-      taskHistoryCsv(shownHistory)
-    );
-    if (!downloaded) {
-      pushToast("当前环境无法导出历史任务", "error");
-      return;
+  const exportHistory = async () => {
+    if (!online || historyExporting || !history) return;
+    const requestedRange = range;
+    const requestedQuery = historyQuery;
+    const requestedStatus = historyStatusFilter;
+    const expected = requestedStatus === "all"
+      ? history.counts.all
+      : history.counts[requestedStatus];
+    if (!expected) return;
+    setHistoryExporting(true);
+    try {
+      const exported = await apiClient.exportTaskHistory(requestedRange, {
+        query: requestedQuery,
+        status: requestedStatus
+      });
+      if (!exported.records) {
+        pushToast("当前筛选没有可导出的历史任务", "info");
+        return;
+      }
+      const downloaded = triggerCsvDownload(
+        taskHistoryExportName(requestedRange, exported.generatedAt),
+        exported.csv
+      );
+      if (!downloaded) {
+        pushToast("当前环境无法导出历史任务", "error");
+        return;
+      }
+      const maxMiB = Math.floor(TASK_HISTORY_EXPORT_MAX_BYTES / (1024 * 1024));
+      pushToast(exported.truncated
+        ? `已导出前 ${exported.records} 条历史任务，达到 ${TASK_HISTORY_EXPORT_MAX_RECORDS.toLocaleString()} 条或 ${maxMiB} MiB 上限，请收窄条件后导出其余任务`
+        : `已导出全部 ${exported.records} 条历史任务`);
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : "导出历史任务失败，请稍后重试", "error");
+    } finally {
+      setHistoryExporting(false);
     }
-    const partialHint = history.truncated ? "，加载更早任务后可导出更多" : "";
-    pushToast(`已导出当前筛选的 ${shownHistory.length} 条历史任务${partialHint}`);
   };
   const closeQueueDetails = () => {
     queueRequest.current++;
@@ -474,7 +519,9 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       return session ? [{ ...r, session }] : [];
     }).sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || b.updatedAt.localeCompare(a.updatedAt));
   }, [rows, sessions]);
-  const historyRows = history?.records ?? [];
+  const historyRows = useMemo(() => history
+    ? filterTaskHistoryRecords(history.records, history.from, history.generatedAt, historySessionIds)
+    : [], [history, historySessionIds]);
   const searchedCurrent = filterTaskActivities(search, sorted);
   const shownCurrent = filterTaskByStatus(searchedCurrent, filter);
   const shownHistory = historyRows;
@@ -491,15 +538,18 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     return 0;
   };
   const searchMatchCount = view === "history" ? taskFilterCount(filter) : shownCurrent.length;
+  const historyExportCount = history
+    ? historyStatusFilter === "all" ? history.counts.all : history.counts[historyStatusFilter]
+    : 0;
   const summary = view === "current" && visible && online && !stale ? summarizeActivity(shownCurrent) : null;
   const historySummary = view === "history" && history ? summarizeTaskHistory(historyRows) : null;
   const searching = Boolean(search.trim());
   const filterKeys = view === "history"
     ? ["all", "completed", "failed", "interrupted", "cancelled"] as const
     : ["all", ...order] as const;
-  const trend = useMemo(() => history?.records.length
-    ? taskHistoryTrend(history.records, history.range, Date.parse(history.generatedAt))
-    : [], [history]);
+  const trend = useMemo(() => history && historyRows.length
+    ? taskHistoryTrend(historyRows, history.range, Date.parse(history.generatedAt))
+    : [], [history, historyRows]);
 
   useEffect(() => {
     if (visible) dialog.current?.showModal();
@@ -776,12 +826,14 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                 {(historyStale || !online) && <span className="task-history-warning" role="status">
                   {!online ? "连接已断开，显示上次结果" : "同步失败，显示上次结果"}
                 </span>}
-                <button type="button" className="task-history-export" disabled={!shownHistory.length}
-                  aria-label="导出当前筛选的历史任务"
-                  title={!shownHistory.length ? "当前筛选没有可导出的历史任务"
-                    : history?.truncated ? "导出当前筛选的已加载记录，加载更早任务后可导出更多"
-                      : "导出当前筛选的全部历史任务"}
-                  onClick={exportHistory}><Download size={13} />导出 CSV</button>
+                <button type="button" className="task-history-export"
+                  disabled={!online || historyExporting || !historyExportCount}
+                  aria-label="导出当前筛选的全部历史任务"
+                  title={!online ? "连接断开时无法导出历史任务"
+                    : !historyExportCount ? "当前筛选没有可导出的历史任务"
+                      : historyExporting ? "正在读取完整筛选结果"
+                        : `导出当前筛选的全部 ${historyExportCount} 条历史任务`}
+                  onClick={() => void exportHistory()}><Download size={13} />{historyExporting ? "正在导出…" : "导出 CSV"}</button>
               </div>
             </div>
           )}

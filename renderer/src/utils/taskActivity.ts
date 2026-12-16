@@ -1,5 +1,5 @@
 import {
-  TASK_HISTORY_PAGE_SIZE, taskHistorySearchTerms, taskIssueLabels
+  TASK_HISTORY_PAGE_SIZE, taskHistoryCsv, taskHistorySearchTerms, taskIssueLabels
 } from "../../../common/task-history.ts";
 import type {
   MessageQueue, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord
@@ -15,6 +15,7 @@ export function taskActivityPollInterval(panelOpen: boolean, hasEventChannel: bo
 }
 
 export const issueLabels = taskIssueLabels;
+export { taskHistoryCsv };
 
 export const taskStatusLabels: Record<SessionActivity["status"], string> = {
   pending: "待确认", running: "运行中", paused: "已暂停", interrupted: "已中断",
@@ -68,41 +69,6 @@ export function filterTaskByStatus<T extends { status: SessionActivity["status"]
   return status === "all" ? rows : rows.filter(row => row.status === status);
 }
 
-function csvCell(value: string | number | undefined) {
-  let text = value === undefined ? "" : String(value);
-  if (text.length > 4_096) text = text.slice(0, 4_095) + "…";
-  if (/^(?:\s*[=+\-@]|[\t\r])/u.test(text)) text = "'" + text;
-  return `"${text.replace(/"/gu, '""')}"`;
-}
-
-/** 将当前筛选出的历史任务生成 CSV。单元格按电子表格公式注入规则转义。 */
-export function taskHistoryCsv(records: readonly TaskHistoryRecord[]): string {
-  const header = [
-    "结束时间", "状态", "异常分类", "工作区", "会话", "任务来源", "编排轮次",
-    "需求摘要", "耗时（毫秒）", "模型调用", "输入 Token", "输出 Token", "Token 合计", "用量完整"
-  ];
-  const rows = records.map(record => {
-    const usage = record.usage;
-    return [
-      record.updatedAt,
-      taskStatusLabels[record.status],
-      record.issue ? issueLabels[record.issue] : "",
-      record.workspaceName,
-      record.sessionTitle,
-      record.workflowId ? "编排" : "对话",
-      record.round,
-      record.promptExcerpt,
-      usage?.elapsedMs,
-      usage?.calls,
-      usage?.inputTokens,
-      usage?.outputTokens,
-      usage ? usage.inputTokens + usage.outputTokens : undefined,
-      usage ? usage.partialCalls ? "部分" : "完整" : ""
-    ].map(csvCell).join(",");
-  });
-  return "\uFEFF" + [header.map(csvCell).join(","), ...rows].join("\r\n") + "\r\n";
-}
-
 export function taskHistoryExportName(range: TaskHistoryRange, generatedAt: string) {
   const timestamp = Date.parse(generatedAt);
   const date = Number.isFinite(timestamp) ? new Date(timestamp) : new Date();
@@ -144,13 +110,42 @@ function sameTaskHistoryView(left: TaskHistory, right: TaskHistory) {
   return left.range === right.range && left.query === right.query && left.status === right.status;
 }
 
+/** 按服务端查询边界与会话集合清理已缓存的历史记录。 */
+export function filterTaskHistoryRecords(
+  records: readonly TaskHistoryRecord[],
+  from: string,
+  generatedAt: string,
+  sessionIds?: ReadonlySet<string>
+): TaskHistoryRecord[] {
+  const lower = Date.parse(from);
+  const upper = Date.parse(generatedAt);
+  if (!Number.isFinite(lower) || !Number.isFinite(upper)) return sessionIds
+    ? records.filter(record => sessionIds.has(record.sessionId))
+    : [...records];
+  return records.filter(record => {
+    const updatedAt = Date.parse(record.updatedAt);
+    return Number.isFinite(updatedAt) && updatedAt >= lower && updatedAt <= upper
+      && (!sessionIds || sessionIds.has(record.sessionId));
+  });
+}
+
 /** 把下一页更早的历史追加到当前列表，保留当前范围的统计时间锚点。 */
-export function appendTaskHistoryPage(current: TaskHistory, page: TaskHistory): TaskHistory {
+export function appendTaskHistoryPage(
+  current: TaskHistory,
+  page: TaskHistory,
+  sessionIds?: ReadonlySet<string>
+): TaskHistory {
   if (!sameTaskHistoryView(current, page)) return page;
-  const seen = new Set(current.records.map(record => record.id));
+  const currentRecords = filterTaskHistoryRecords(
+    current.records, current.from, current.generatedAt, sessionIds
+  );
+  const seen = new Set(currentRecords.map(record => record.id));
+  const pageRecords = filterTaskHistoryRecords(
+    page.records, current.from, current.generatedAt, sessionIds
+  );
   const records = [
-    ...current.records,
-    ...page.records.filter(record => !seen.has(record.id))
+    ...currentRecords,
+    ...pageRecords.filter(record => !seen.has(record.id))
   ];
   const next: TaskHistory = {
     range: current.range,
@@ -167,27 +162,36 @@ export function appendTaskHistoryPage(current: TaskHistory, page: TaskHistory): 
 }
 
 /**
- * 后台刷新第一页时保留已经加载的旧记录。
- * 第一页与现有记录没有重叠时无法确认中间没有缺口，回到最新一页。
+ * 后台刷新第一页时保留仍有效的旧记录。
+ * 完整结果直接替换；仍需分页且页面没有重叠时回到最新一页。
  */
-export function reconcileTaskHistory(current: TaskHistory | null, newest: TaskHistory): TaskHistory {
-  if (!current || !sameTaskHistoryView(current, newest) || current.records.length <= TASK_HISTORY_PAGE_SIZE) {
+export function reconcileTaskHistory(
+  current: TaskHistory | null,
+  newest: TaskHistory,
+  sessionIds?: ReadonlySet<string>
+): TaskHistory {
+  if (!current || !sameTaskHistoryView(current, newest) || !newest.truncated
+    || current.records.length <= TASK_HISTORY_PAGE_SIZE) {
     return newest;
   }
   const newestIds = new Set(newest.records.map(record => record.id));
-  if (!current.records.some(record => newestIds.has(record.id))) return newest;
-  const older = current.records.filter(record => !newestIds.has(record.id));
+  const currentRecords = filterTaskHistoryRecords(
+    current.records, newest.from, newest.generatedAt, sessionIds
+  );
+  if (!currentRecords.some(record => newestIds.has(record.id))) return newest;
+  const older = currentRecords.filter(record => !newestIds.has(record.id));
   const next: TaskHistory = {
-    range: current.range,
+    range: newest.range,
     from: newest.from,
     generatedAt: newest.generatedAt,
     query: newest.query,
     status: newest.status,
     counts: newest.counts,
-    truncated: current.truncated,
+    truncated: true,
     records: sortTaskHistory([...newest.records, ...older])
   };
-  if (current.nextBefore) next.nextBefore = current.nextBefore;
+  const nextBefore = current.nextBefore ?? newest.nextBefore;
+  if (nextBefore) next.nextBefore = nextBefore;
   return next;
 }
 

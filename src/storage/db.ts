@@ -16,8 +16,10 @@ import type {
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import {
-  TASK_HISTORY_PAGE_SIZE, encodeTaskHistoryCursor, isTaskHistoryStatus, normalizeTaskHistoryQuery,
-  taskHistoryRangeMs, taskHistorySearchTerms, taskIssueLabels, type TaskHistoryCursor,
+  TASK_HISTORY_EXPORT_MAX_BYTES, TASK_HISTORY_EXPORT_MAX_RECORDS, TASK_HISTORY_PAGE_SIZE,
+  encodeTaskHistoryCursor, isTaskHistoryStatus, normalizeTaskHistoryQuery, parseTaskHistoryCursor,
+  taskHistoryCsvHeader, taskHistoryCsvRow, taskHistoryRangeMs, taskHistorySearchTerms,
+  taskIssueLabels, type TaskHistoryCursor,
 } from '../../common/task-history.ts';
 import { WORKFLOW_INTERRUPTED_MESSAGE } from '../../common/workflow-recovery.ts';
 import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens } from '../shared/context-window.ts';
@@ -34,6 +36,14 @@ const interruptedWorkflow = WORKFLOW_INTERRUPTED_MESSAGE;
 export interface StoredHarnessProbe {
   fingerprint: string;
   info: HarnessInfo;
+}
+
+export interface TaskHistoryCsvResult {
+  csv: string;
+  records: number;
+  total: number;
+  truncated: boolean;
+  generatedAt: string;
 }
 
 // 出错文本可能包含命令或本地路径。活动列表只返回归类。
@@ -1055,6 +1065,60 @@ export class Store extends DatabaseConnection {
       });
     }
     return history;
+  }
+
+  /** 按完整筛选结果分页导出 CSV，记录数和字节数均有硬上限。 */
+  taskHistoryCsv(
+    range: TaskHistoryRange,
+    at = Date.now(),
+    query = '',
+    status: TaskHistoryStatus | 'all' = 'all',
+    limits: { maxRecords?: number; maxBytes?: number } = {}
+  ): TaskHistoryCsvResult {
+    const maxRecords = Math.max(0, Math.min(
+      TASK_HISTORY_EXPORT_MAX_RECORDS,
+      limits.maxRecords ?? TASK_HISTORY_EXPORT_MAX_RECORDS
+    ));
+    const maxBytes = Math.max(0, Math.min(
+      TASK_HISTORY_EXPORT_MAX_BYTES,
+      limits.maxBytes ?? TASK_HISTORY_EXPORT_MAX_BYTES
+    ));
+    const header = taskHistoryCsvHeader();
+    const chunks = [header];
+    let bytes = Buffer.byteLength(header);
+    let records = 0;
+    let total = 0;
+    let cursor: TaskHistoryCursor | undefined;
+    let stopped = false;
+    while (!stopped) {
+      const page = this.taskHistory(range, at, cursor, query, status);
+      if (!cursor) total = status === 'all' ? page.counts.all : page.counts[status];
+      for (const record of page.records) {
+        if (records >= maxRecords) {
+          stopped = true;
+          break;
+        }
+        const row = taskHistoryCsvRow(record);
+        const rowBytes = Buffer.byteLength(row);
+        if (bytes + rowBytes > maxBytes) {
+          stopped = true;
+          break;
+        }
+        chunks.push(row);
+        bytes += rowBytes;
+        records++;
+      }
+      if (stopped || !page.nextBefore) break;
+      cursor = parseTaskHistoryCursor(page.nextBefore) ?? undefined;
+      if (!cursor) break;
+    }
+    return {
+      csv: chunks.join(''),
+      records,
+      total,
+      truncated: records < total,
+      generatedAt: new Date(at).toISOString()
+    };
   }
 
   unfinishedTurns() {

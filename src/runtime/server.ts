@@ -744,6 +744,27 @@ export async function startRuntime({
       return send(res, store.sessionActivity(gate.listPending(), url.searchParams.get('metrics') === '1'
         ? (sid, tid) => budgets.activeElapsed(sid, tid) : undefined));
     }
+    if (method === 'GET' && resource === 'activity' && id === 'history' && action === 'export' && count === 3) {
+      const range = url.searchParams.get('range') ?? '7d';
+      if (!isTaskHistoryRange(range)) throw badRequest();
+      const rawQuery = url.searchParams.get('q') ?? '';
+      if (rawQuery.length > TASK_HISTORY_QUERY_MAX) throw badRequest();
+      const query = normalizeTaskHistoryQuery(rawQuery);
+      const status = url.searchParams.get('status') ?? 'all';
+      if (status !== 'all' && !isTaskHistoryStatus(status)) throw badRequest();
+      const exported = store.taskHistoryCsv(range, Date.now(), query, status);
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="creaone-task-history-${range}.csv"`,
+        'Cache-Control': 'no-store',
+        'Access-Control-Expose-Headers': 'X-Creaone-Export-Records, X-Creaone-Export-Truncated, X-Creaone-Export-Generated-At',
+        'X-Creaone-Export-Records': String(exported.records),
+        'X-Creaone-Export-Truncated': exported.truncated ? '1' : '0',
+        'X-Creaone-Export-Generated-At': exported.generatedAt
+      });
+      res.end(exported.csv);
+      return;
+    }
     if (method === 'GET' && resource === 'activity' && id === 'history' && count === 2) {
       const range = url.searchParams.get('range') ?? '7d';
       if (!isTaskHistoryRange(range)) throw badRequest();

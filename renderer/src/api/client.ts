@@ -162,6 +162,13 @@ export class ApiError extends Error {
   }
 }
 
+export interface TaskHistoryExportResult {
+  csv: string;
+  records: number;
+  truncated: boolean;
+  generatedAt: string;
+}
+
 /** 规范化 Base URL，确保拼接路径始终指向 /api/v1 */
 function normalizeApiBase(rawBaseUrl: string): string {
   const trimmed = rawBaseUrl.trim().replace(/\/+$/, "");
@@ -305,6 +312,35 @@ class CreaOneApiClient {
     return payload.data;
   }
 
+  /** 读取非 JSON 的本地导出响应，并保留服务端返回的截断元数据。 */
+  private async requestText(path: string, init: RequestInit = {}): Promise<{ text: string; response: Response }> {
+    if (!this.config.baseUrl) {
+      throw new ApiError(50001, "本地 Runtime 地址尚未配置", 0);
+    }
+    const headers = new Headers(init.headers);
+    if (this.config.token) headers.set("Authorization", `Bearer ${this.config.token}`);
+    let response: Response;
+    try {
+      response = await fetch(`${this.config.baseUrl}${path}`, { ...init, headers });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "网络请求失败";
+      throw new ApiError(50001, `无法连接到本地 Runtime（${msg}）`, 0);
+    }
+    if (!response.ok) {
+      let message = `请求失败（HTTP ${response.status}）`;
+      let code = response.status === 409 ? 40901 : 50001;
+      try {
+        const payload = await response.json() as ApiResponse<unknown>;
+        if (payload.message) message = payload.message;
+        if (typeof payload.code === "number") code = payload.code;
+      } catch {
+        // 错误响应无法解析时保留 HTTP 状态说明。
+      }
+      throw new ApiError(code, message, response.status);
+    }
+    return { text: await response.text(), response };
+  }
+
   /* -------------------- 接口 1：健康检查 -------------------- */
   public getHealth(): Promise<HealthData> {
     return this.request<HealthData>("/health");
@@ -441,6 +477,25 @@ class CreaOneApiClient {
     return this.request<TaskHistory>("/activity/history?" + search.toString(), {
       signal: AbortSignal.timeout(8000)
     });
+  }
+
+  public async exportTaskHistory(range: TaskHistoryRange, options: {
+    query?: string;
+    status?: TaskHistoryStatus | "all";
+  } = {}): Promise<TaskHistoryExportResult> {
+    const search = new URLSearchParams({ range });
+    if (options.query) search.set("q", options.query);
+    if (options.status && options.status !== "all") search.set("status", options.status);
+    const { text, response } = await this.requestText("/activity/history/export?" + search.toString(), {
+      signal: AbortSignal.timeout(30000)
+    });
+    const parsedRecords = Number(response.headers.get("X-Creaone-Export-Records"));
+    return {
+      csv: text.startsWith("\uFEFF") ? text : `\uFEFF${text}`,
+      records: Number.isSafeInteger(parsedRecords) && parsedRecords >= 0 ? parsedRecords : 0,
+      truncated: response.headers.get("X-Creaone-Export-Truncated") === "1",
+      generatedAt: response.headers.get("X-Creaone-Export-Generated-At") ?? new Date().toISOString()
+    };
   }
 
   public editReview(sessionId: string, input: Input<"reviewEdit">): Promise<SavedReview> {

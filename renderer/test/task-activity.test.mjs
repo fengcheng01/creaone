@@ -10,6 +10,7 @@ import {
   filterTaskActivities,
   filterTaskByStatus,
   filterTaskHistory,
+  filterTaskHistoryRecords,
   queueActionMeta,
   queueActivityPatch,
   queueActivitySummary,
@@ -20,6 +21,7 @@ import {
   taskActivityPollInterval,
   taskBudgets
 } from "../src/utils/taskActivity.ts";
+import { apiClient } from "../src/api/client.ts";
 
 const usage = { elapsedMs: 5000, inputTokens: 10, outputTokens: 15, calls: 2, partialCalls: 0, tokenLimit: 100, timeLimitMs: 0 };
 
@@ -287,6 +289,91 @@ test("后台刷新合并新任务，不丢已加载旧页；首屏完全换一�
   assert.equal(reconcileTaskHistory(current, shifted), shifted);
 });
 
+test("完整刷新直接替换旧页，已删除和超出范围的缓存任务不会进入 CSV", () => {
+  const keep = Array.from({ length: TASK_HISTORY_PAGE_SIZE }, (_, index) => historyRow("keep-" + index, index));
+  const stale = [
+    { ...historyRow("deleted", 300), sessionId: "deleted-session", sessionTitle: "已删除会话", promptExcerpt: "stale-deleted" },
+    { ...historyRow("expired", 0), updatedAt: new Date(historyNow - 24 * 60 * 60 * 1000 + 30000).toISOString(),
+      promptExcerpt: "stale-expired" }
+  ];
+  const current = historyPage([...keep, ...stale], {
+    range: "24h", truncated: false, nextBefore: undefined
+  });
+  const refreshedAt = historyNow + 60000;
+  const newest = historyPage(keep, {
+    range: "24h",
+    from: new Date(refreshedAt - 24 * 60 * 60 * 1000).toISOString(),
+    generatedAt: new Date(refreshedAt).toISOString(),
+    truncated: false
+  });
+
+  const reconciled = reconcileTaskHistory(current, newest, new Set(["s1"]));
+  assert.equal(reconciled, newest);
+  assert.equal(reconciled.records.length, 200);
+  assert.equal(reconciled.records.some(row => row.id === "deleted" || row.id === "expired"), false);
+  const csv = taskHistoryCsv(reconciled.records);
+  assert.equal(csv.trimEnd().split("\r\n").length, 201);
+  assert.equal(csv.includes("stale-deleted"), false);
+  assert.equal(csv.includes("stale-expired"), false);
+});
+
+test("仍需分页时刷新与追加都会过滤时间边界和已删除会话", () => {
+  const currentRows = Array.from({ length: 205 }, (_, index) => historyRow("r" + index, index));
+  const deleted = {
+    ...historyRow("deleted", 300), sessionId: "deleted-session",
+    sessionTitle: "已删除会话", promptExcerpt: "deleted-cache"
+  };
+  const expired = {
+    ...historyRow("expired", 0),
+    updatedAt: new Date(historyNow - 24 * 60 * 60 * 1000 + 30000).toISOString(),
+    promptExcerpt: "expired-cache"
+  };
+  const current = historyPage([...currentRows, deleted, expired], {
+    range: "24h",
+    from: new Date(historyNow - 24 * 60 * 60 * 1000).toISOString(),
+    truncated: true,
+    nextBefore: "older-cursor"
+  });
+  const refreshedAt = historyNow + 60000;
+  const newestRecords = [
+    ...Array.from({ length: 5 }, (_, index) => historyRow("new-" + index, -5 + index)),
+    ...currentRows.slice(0, 195)
+  ];
+  const newest = historyPage(newestRecords, {
+    range: "24h",
+    from: new Date(refreshedAt - 24 * 60 * 60 * 1000).toISOString(),
+    generatedAt: new Date(refreshedAt).toISOString(),
+    truncated: true,
+    nextBefore: "fresh-cursor"
+  });
+
+  const merged = reconcileTaskHistory(current, newest, new Set(["s1"]));
+  assert.equal(merged.records.length, 210);
+  assert.equal(merged.records.some(row => row.id === "deleted" || row.id === "expired"), false);
+  assert.equal(merged.records.filter(row => row.id.startsWith("r")).length, 205);
+
+  const appendCurrent = historyPage([...currentRows, deleted, expired], {
+    range: "24h",
+    from: newest.from,
+    generatedAt: newest.generatedAt,
+    truncated: true,
+    nextBefore: "append-cursor"
+  });
+  const nextPage = historyPage([
+    ...Array.from({ length: 5 }, (_, index) => historyRow("r" + (index + 205), index + 205)),
+    deleted,
+    expired
+  ], {
+    range: "24h", truncated: false, from: appendCurrent.from, generatedAt: appendCurrent.generatedAt,
+    counts: { ...appendCurrent.counts, all: 210, completed: 210 }
+  });
+  const appended = appendTaskHistoryPage(appendCurrent, nextPage, new Set(["s1"]));
+  assert.equal(appended.records.length, 210);
+  assert.equal(appended.records.some(row => row.id === "deleted" || row.id === "expired"), false);
+  assert.deepEqual(filterTaskHistoryRecords(appended.records, appended.from, appended.generatedAt, new Set(["s1"])),
+    appended.records);
+});
+
 test("搜索框可按当前状态筛选取数，状态标签仍各自统计搜索命中", () => {
   const rows = [
     { status: "completed", promptExcerpt: "Maven 构建完成" },
@@ -324,4 +411,41 @@ test("历史任务导出保留用量并防护电子表格公式注入", () => {
   assert.match(csv, /"编排","2","'=HYPERLINK/u);
   assert.match(csv, /"4200","3","100","50","150","部分"/u);
   assert.equal(taskHistoryExportName("7d", "2026-12-16T12:34:00.000Z"), "creaone-task-history-7d-202612161234.csv");
+});
+
+test("导出客户端传递完整筛选条件并读取服务端截断元数据", async t => {
+  apiClient.setConfig({ baseUrl: "http://127.0.0.1:47123", token: "export-token" });
+  t.after(() => apiClient.setConfig({ baseUrl: "", token: "" }));
+  let requestedUrl = "";
+  let requestedAuth = "";
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    requestedUrl = String(input);
+    requestedAuth = new Headers(init?.headers).get("Authorization") ?? "";
+    return new Response("\uFEFF历史 CSV", {
+      status: 200,
+      headers: {
+        "Content-Type": "text/csv; charset=utf-8",
+        "X-Creaone-Export-Records": "20000",
+        "X-Creaone-Export-Truncated": "1",
+        "X-Creaone-Export-Generated-At": "2026-12-16T12:00:00.000Z"
+      }
+    });
+  });
+
+  const exported = await apiClient.exportTaskHistory("30d", {
+    query: "Maven 失败",
+    status: "failed"
+  });
+  const url = new URL(requestedUrl);
+  assert.equal(url.pathname, "/api/v1/activity/history/export");
+  assert.equal(url.searchParams.get("range"), "30d");
+  assert.equal(url.searchParams.get("q"), "Maven 失败");
+  assert.equal(url.searchParams.get("status"), "failed");
+  assert.equal(requestedAuth, "Bearer export-token");
+  assert.deepEqual(exported, {
+    csv: "\uFEFF历史 CSV",
+    records: 20000,
+    truncated: true,
+    generatedAt: "2026-12-16T12:00:00.000Z"
+  });
 });

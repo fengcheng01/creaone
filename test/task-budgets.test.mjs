@@ -38,11 +38,16 @@ async function fixture(t, respond) {
     assert.equal(result.code, code, route + ' ' + result.message);
     return result.data;
   }
+  async function raw(route) {
+    return fetch(runtime.config.baseUrl + route, {
+      headers: { Authorization: 'Bearer ' + runtime.config.token }
+    });
+  }
   await api('/models', { apiType: 'openai-compatible', baseUrl: model.baseUrl, name: '模拟', models: ['group/test'], isDefault: true });
   const ws = await api('/workspaces', { name: '预算', kind: 'coding', rootPath: dir });
   const session = await api('/sessions', { workspaceId: ws.id, scene: 'coding', title: '任务预算', permissionMode: 'full' });
   const path = '/sessions/' + session.id;
-  return { api, path,
+  return { api, raw, path,
     pending: async () => (await until(() => api(path + '/approvals'), rows => rows.length === 1))[0],
     usage: () => api(path + '/usage'),
     resolve: (id, decision, code) => api('/approvals/' + id + '/resolve', { decision }, 'POST', code),
@@ -96,10 +101,26 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
   const failed = await f.api('/activity/history?range=24h&q=' + encodeURIComponent('复核') + '&status=failed');
   assert.equal(failed.records.length, 0);
   assert.deepEqual(failed.counts, history.counts);
+  const exported = await f.raw('/activity/history/export?range=24h&q=' + encodeURIComponent('复核') + '&status=completed');
+  assert.equal(exported.status, 200);
+  assert.match(exported.headers.get('content-type') ?? '', /^text\/csv/u);
+  assert.match(exported.headers.get('content-disposition') ?? '', /attachment; filename="creaone-task-history-24h\.csv"/u);
+  assert.equal(exported.headers.get('x-creaone-export-records'), '1');
+  assert.equal(exported.headers.get('x-creaone-export-truncated'), '0');
+  assert.ok(exported.headers.get('x-creaone-export-generated-at'));
+  const bytes = new Uint8Array(await exported.arrayBuffer());
+  assert.deepEqual([...bytes.slice(0, 3)], [0xef, 0xbb, 0xbf]);
+  const csv = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+  assert.equal(csv.startsWith('\uFEFF"结束时间"'), true);
+  assert.equal(csv.trimEnd().split('\r\n').length, 2);
+  assert.match(csv, /复核/u);
   await f.api('/activity/history?range=bad', undefined, 'GET', 40001);
+  await f.api('/activity/history/export?range=bad', undefined, 'GET', 40001);
   await f.api('/activity/history?range=24h&before=not-a-cursor', undefined, 'GET', 40001);
   await f.api('/activity/history?range=24h&status=running', undefined, 'GET', 40001);
+  await f.api('/activity/history/export?range=24h&status=running', undefined, 'GET', 40001);
   await f.api('/activity/history?range=24h&q=' + 'x'.repeat(81), undefined, 'GET', 40001);
+  await f.api('/activity/history/export?range=24h&q=' + 'x'.repeat(81), undefined, 'GET', 40001);
   await f.restart();
   assert.deepEqual(await f.usage(), [done]);
   assert.equal((await f.api(config)).taskTimeLimitMinutes, 5);
