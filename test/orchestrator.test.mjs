@@ -18,6 +18,7 @@ import { Store } from '../src/storage/db.ts';
 import { detectGitRepo } from '../src/storage/git-checkpoints.ts';
 import { GitWorktrees } from '../src/storage/git-worktrees.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
+import { WorkspaceWriteLock } from '../src/runtime/workspace-write-lock.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
 const usage = { inputTokens: { total: 10 }, outputTokens: { total: 5 } };
@@ -88,6 +89,43 @@ test('最后一个后台 Worker 退出时通知会话由忙转闲且只通知一
   await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
   assert.deepEqual(settled, [sessionId]);
   assert.equal(engine.hasActiveTasks(sessionId), false);
+});
+
+test('不同会话直接写入同一非 Git 工作区时串行执行，写前采集到完成始终持有锁', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-direct-write-lock-'));
+  const root = join(home, 'workspace');
+  mkdirSync(root);
+  const store = new Store(join(home, 'data'));
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const workspace = store.createWorkspace({ name: '直接写入', kind: 'coding', rootPath: root });
+  const firstSession = store.createSession({ workspaceId: workspace.id }).id;
+  const secondSession = store.createSession({ workspaceId: workspace.id }).id;
+  const lock = new WorkspaceWriteLock();
+  let active = 0;
+  let peak = 0;
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true, withRepoLock: (_id, _repo, work) => work(),
+    acquireWorkspaceLock: (sessionId, rootPath, taskId, signal) => {
+      assert.equal(realpathSync(rootPath), realpathSync(root));
+      return lock.acquireWorker(rootPath, sessionId, taskId, signal);
+    },
+    registry: { get: () => ({ async run() {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      active--;
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const tasks = [firstSession, secondSession].map(sessionId =>
+    engine.dispatchTask({ sessionId, turnId: sessionId, masterHarness: 'codex', depth: 0 },
+      { workerHarness: 'codex', role: '修改', taskPrompt: '直接写入', mode: 'workspace_write', useWorktree: false }));
+  const done = await Promise.all(tasks.map(task =>
+    engine.waitTasks({ sessionId: task.sessionId, turnId: task.sessionId, masterHarness: 'codex', depth: 0 },
+      { taskIds: [task.id], timeoutMs: 5_000 })));
+  assert.deepEqual(done.flat().map(task => task.status), ['completed', 'completed'],
+    done.flat().map(task => task.errorMessage).join('；'));
+  assert.equal(peak, 1);
 });
 
 test('Worker 工具轨迹保存真实操作类型与脱敏失败摘要', async t => {

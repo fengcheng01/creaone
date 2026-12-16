@@ -69,6 +69,7 @@ type Work = {
   releaseAdapter?: () => void;
   session: Session;
   cwd: string;
+  workspaceRoot: string | null;
   repo: string | null;
   captureWorkspaceDiff?: boolean;
   executablePath?: string;
@@ -101,6 +102,8 @@ interface Options {
   /** 最后一个后台 Worker 退出后通知会话空闲；只应在没有 queued/running Worker 时调用。 */
   onSettled?(sessionId: string): void;
   withRepoLock<T>(sessionId: string, repo: string, callback: () => Promise<T>): Promise<T>;
+  /** 获取直接写入工作区的互斥权；隔离工作树无需调用。 */
+  acquireWorkspaceLock?(sessionId: string, rootPath: string, taskId: string, signal: AbortSignal): Promise<() => void>;
 }
 
 type RunningTrace = { entry: WorkflowTraceEntry; tick: number };
@@ -273,7 +276,7 @@ export class OrchestratorEngine {
       return record;
     });
     const controller = new AbortController();
-    const work: Work = { task, session, cwd, repo, adapter, executablePath: executablePath ?? undefined,
+    const work: Work = { task, session, cwd, workspaceRoot: rootPath, repo, adapter, executablePath: executablePath ?? undefined,
       captureWorkspaceDiff: ctx.captureWorkspaceDiff, reasoning,
       validationGrants: authorization?.validationGrants ? [...authorization.validationGrants] : undefined,
       releaseAdapter: adapter.kind === 'acp' ? this.options.registry.retain(adapter) : undefined,
@@ -419,6 +422,7 @@ export class OrchestratorEngine {
       }
       touchActivity();
     };
+    let releaseWorkspaceLock: (() => void) | undefined;
     try {
       const preset = workerHarness.startsWith('acp-') ? this.store.customAcpHarnesses()[workerHarness]?.presetId : undefined;
       island?.upsertTask(id, workerHarness, role, work.cwd, preset);
@@ -433,6 +437,10 @@ export class OrchestratorEngine {
       const cwd = isolated && work.repo
         ? workspacePath(isolated.worktreePath, relative(work.repo, work.cwd) || '.', true) : work.cwd;
       if (isolated) mkdirSync(cwd, { recursive: true });
+      if (!isolated && mode === 'workspace_write' && work.workspaceRoot && this.options.acquireWorkspaceLock) {
+        releaseWorkspaceLock = await this.options.acquireWorkspaceLock(sessionId, work.workspaceRoot, id, signal);
+        signal.throwIfAborted();
+      }
       work.validationCwd = cwd;
       work.validationGrants = isolated && mode === 'workspace_write' && (role === 'frontend' || role === 'backend')
         ? [...(work.validationGrants ?? [])]
@@ -616,6 +624,8 @@ export class OrchestratorEngine {
       this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed', summary: text.trim() || null,
         errorMessage: cleanupError ? apiError(cleanupError).message : timedOut ? timeoutReason! : signal.aborted ? null : apiError(error).message,
         files: [], ...(!cleanupError && clearedWorktree) });
+    } finally {
+      releaseWorkspaceLock?.();
     }
   }
 

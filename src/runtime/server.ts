@@ -493,6 +493,7 @@ export async function startRuntime({
       if (!shutdown.signal.aborted) queues.advance(id);
     },
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
+    acquireWorkspaceLock: (id, rootPath, taskId, signal) => agent.acquireWorkspaceWriteLock(id, rootPath, taskId, signal),
   });
   const orchestratorMcp = new OrchestratorMcpServer(orchestrator, context => agent.isMasterActive(context));
   const agent: SessionRouter = new SessionRouter({

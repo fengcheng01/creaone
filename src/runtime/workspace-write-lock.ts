@@ -1,0 +1,103 @@
+import { ApiError } from '../shared/errors.ts';
+
+type Holder =
+  | { sessionId: string; token: string; kind: 'session' }
+  | { sessionId: string; token: string; kind: 'worker' };
+
+type Waiter = {
+  sessionId: string;
+  token: string;
+  resolve: (release: () => void) => void;
+  reject: (error: unknown) => void;
+  cleanup: () => void;
+};
+
+type State = {
+  holders: Map<string, Holder>;
+  waiters: Waiter[];
+};
+
+const busy = () => new ApiError(40301, '该工作区已有进行中的写入、轮次或回滚操作');
+
+/**
+ * 协调直接写入同一工作区的会话和 Worker。普通会话持有外层写入权时，
+ * 它派出的直接写入 Worker 可以进入，但同一工作区一次仍只允许一个 Worker 取得写入权。
+ */
+export class WorkspaceWriteLock {
+  private readonly states = new Map<string, State>();
+
+  private state(key: string) {
+    let state = this.states.get(key);
+    if (!state) {
+      state = { holders: new Map(), waiters: [] };
+      this.states.set(key, state);
+    }
+    return state;
+  }
+
+  private canAcquire(state: State, sessionId: string, kind: Holder['kind']) {
+    const holders = [...state.holders.values()];
+    if (!holders.length) return true;
+    if (kind === 'session') return false;
+    return !holders.some(holder => holder.kind === 'worker') &&
+      holders.every(holder => holder.sessionId === sessionId);
+  }
+
+  private hold(key: string, sessionId: string, token: string, kind: Holder['kind']) {
+    const state = this.state(key);
+    if (!this.canAcquire(state, sessionId, kind)) throw busy();
+    if (state.holders.has(token)) throw new ApiError(40301, '该工作区写入请求已在执行');
+    state.holders.set(token, { sessionId, token, kind });
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      state.holders.delete(token);
+      this.pump(key);
+      if (!state.holders.size && !state.waiters.length) this.states.delete(key);
+    };
+  }
+
+  /** 普通会话轮次和检查点操作不排队，遇到占用立即返回，保持现有交互反馈。 */
+  acquireSession(key: string, sessionId: string, token: string) {
+    return this.hold(key, sessionId, token, 'session');
+  }
+
+  /** 编排 Worker 可以等待其他写入结束；等待期间取消会立刻移除排队项。 */
+  acquireWorker(key: string, sessionId: string, token: string, signal?: AbortSignal): Promise<() => void> {
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new ApiError(40301, '等待工作区写入权已取消'));
+    const state = this.state(key);
+    if (this.canAcquire(state, sessionId, 'worker')) return Promise.resolve(this.hold(key, sessionId, token, 'worker'));
+    return new Promise((resolve, reject) => {
+      const remove = () => {
+        const index = state.waiters.indexOf(waiter);
+        if (index >= 0) state.waiters.splice(index, 1);
+        signal?.removeEventListener('abort', onAbort);
+        if (!state.holders.size && !state.waiters.length) this.states.delete(key);
+      };
+      const onAbort = () => {
+        remove();
+        reject(signal?.reason ?? new ApiError(40301, '等待工作区写入权已取消'));
+      };
+      const waiter: Waiter = { sessionId, token, resolve, reject, cleanup: remove };
+      state.waiters.push(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+    });
+  }
+
+  private pump(key: string) {
+    const state = this.states.get(key);
+    if (!state) return;
+    const index = state.waiters.findIndex(waiter => this.canAcquire(state, waiter.sessionId, 'worker'));
+    if (index < 0) return;
+    const [waiter] = state.waiters.splice(index, 1);
+    waiter.cleanup();
+    try {
+      waiter.resolve(this.hold(key, waiter.sessionId, waiter.token, 'worker'));
+    } catch (error) {
+      waiter.reject(error);
+      this.pump(key);
+    }
+  }
+}

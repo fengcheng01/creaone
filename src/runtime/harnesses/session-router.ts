@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { relative, resolve, sep } from 'node:path';
-import { fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
+import { canonicalDirectory, fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentInput, AttachmentMeta, HandoffFallbackReason, HarnessId, HarnessSwitchedPayload, Input, Publish, RevertCheckpointInput,
@@ -29,6 +29,7 @@ import { resolveHarnessExecutable } from './registry.ts';
 import type { HarnessRegistry } from './registry.ts';
 import { turnPrompt } from './types.ts';
 import type { HarnessAdapter, HarnessSteer, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, TurnSignal } from './types.ts';
+import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
 
 const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
 const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务，并调用 read_session_history 回查当前会话。' +
@@ -56,7 +57,7 @@ export class SessionRouter {
   private readonly handoff = new HandoffBuilder();
   private readonly active = new Map<string, Active>();
   private readonly exclusive = new Set<string>();
-  private readonly repos = new Set<string>();
+  private readonly workspaceWrites = new WorkspaceWriteLock();
   private readonly shutdown = new AbortController();
   private readonly orchestrator?: OrchestratorEngine;
   private readonly orchestratorMcp?: OrchestratorMcpServer;
@@ -178,6 +179,10 @@ export class SessionRouter {
     if (this.isActive(id)) throw busy();
   }
 
+  private workspaceKey(rootPath: string) {
+    return detectGitRepo(rootPath) ?? canonicalDirectory(rootPath);
+  }
+
   private switching(session: Session, target: HarnessId, modelId: string, history: HistoryEvent[],
     handoffMode = this.handoff.mode(session, this.binding(session.id, target, history), history)): HarnessSwitchedPayload | undefined {
     const fromHarness = session.activeHarness ?? NATIVE_HARNESS;
@@ -251,7 +256,7 @@ export class SessionRouter {
     }
     const { rootPath } = this.store.workspace(session.workspaceId);
     const repo = session.workspaceKind === 'coding' && rootPath ? detectGitRepo(rootPath) : null;
-    if (repo && this.repos.has(repo)) throw new ApiError(40301, '该 Git 工作区已有进行中的轮次或回滚操作');
+    const workspaceKey = rootPath ? repo ?? canonicalDirectory(rootPath) : null;
     const history = this.store.conversationEvents(id);
     const binding = this.binding(id, target, history);
     const controller = new AbortController();
@@ -467,8 +472,11 @@ export class SessionRouter {
     };
     let task: Promise<void>;
     let release: (() => void) | undefined;
+    let releaseWorkspace: (() => void) | undefined;
     let materializedTemps: ReturnType<AttachmentStore['materializeTemps']> | undefined;
     try {
+      releaseWorkspace = workspaceKey
+        ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
       if (external) {
         // 上下文与交接预检全部通过后才落临时副本；拒绝发送不会在 tmpdir 留下本次附件。
         if (tempAttachmentIds.length) {
@@ -511,15 +519,15 @@ export class SessionRouter {
     } catch (error) {
       // 仅回收本次预检后新建且尚未交给适配器的副本；已有副本与会话附件保持不动。
       materializedTemps?.cleanup();
+      releaseWorkspace?.();
       throw error;
     }
-    if (repo) this.repos.add(repo);
     const completion = task.catch(error => {
       const failure = { sessionId: id, turnId, ...this.errorPayload(error) };
       this.publish('turn_error', failure);
     }).finally(() => {
       release?.();
-      if (repo) this.repos.delete(repo);
+      releaseWorkspace?.();
       this.active.delete(id);
       this.onSettled?.(id);
     });
@@ -829,15 +837,19 @@ export class SessionRouter {
 
   async withCheckpointLock<T>(id: string, repo: string, work: () => Promise<T>) {
     this.ensureIdle(id);
-    if (this.repos.has(repo)) throw new ApiError(40301, '该 Git 工作区已有进行中的轮次或回滚操作');
-    this.repos.add(repo);
     this.exclusive.add(id);
+    let releaseWorkspace: (() => void) | undefined;
     try {
+      releaseWorkspace = this.workspaceWrites.acquireSession(this.workspaceKey(repo), id, `checkpoint:${randomUUID()}`);
       return await work();
     } finally {
-      this.repos.delete(repo);
+      releaseWorkspace?.();
       this.exclusive.delete(id);
     }
+  }
+
+  acquireWorkspaceWriteLock(id: string, rootPath: string, taskId: string, signal: AbortSignal) {
+    return this.workspaceWrites.acquireWorker(this.workspaceKey(rootPath), id, `worker:${taskId}`, signal);
   }
 
   async forget(ids: string[], remove: () => void) {
