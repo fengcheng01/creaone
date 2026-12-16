@@ -1366,6 +1366,14 @@ macOS arm64 打包版、隔离数据、托盘低内存延迟 300 秒的一次采
 
 后端 `528` 项测试中 `524` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `209` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟、真实 Electron Chromium 实窗验证和 `git diff --check` 通过。真实页面使用本地测试页，未访问真实外部站点，Windows 桌面未实测。
 
+## 2026-12-16 工作浏览器关键词匹配分页
+
+- `browser_read` 的 `query` 结果新增 `nextMatchOffset`。同一次快照中命中超过 20 项时，调用方把该值作为 `matchOffset` 再次读取，就能继续取得下一批匹配；`matchCount` 始终表示快照内的完整命中数，最后一批返回后 `nextMatchOffset` 为 `null`。
+- 匹配分页只改变本批摘要的起点，`offset` 仍是正文分页的 Unicode 字符位置，两者互不混用。续读沿用同一个 `snapshotId`、正文页与表单采集范围，因此每条匹配的字符偏移和采集时间保持稳定。
+- [单元回归](../test/browser-cdp.test.mjs)用 45 次命中的正文验证 20、20、5 三批结果、连续游标、完整计数和稳定快照时间；参数契约拒绝只给 `matchOffset` 而不给 `query`。[Electron 实窗脚本](../scripts/verify-browser-host.mjs)在真实页面中分三批取回全部 45 项匹配，并核对采集时间沿用首次快照。
+
+后端 `529` 项测试中 `525` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `209` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟、真实 Electron Chromium 实窗验证和 `git diff --check` 通过。真实页面使用本地测试页，未访问真实外部站点，Windows 桌面未实测。
+
 ## 初次评估与验收标准
 
 CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑。下表保留改版前发现的问题和验收标准，最新进度见上表。

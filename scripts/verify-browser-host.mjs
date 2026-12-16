@@ -77,6 +77,10 @@ const server = createServer((req, res) => {
   if (req.url === '/base') {
     return res.end('<title>Base</title><base href="/wiki/"><a href="details">查看详情</a>');
   }
+  if (req.url === '/many-matches') {
+    const lines = Array.from({ length: 45 }, (_, index) => `<p>匹配词 ${index}</p>`).join('');
+    return res.end(`<title>Many Matches</title>${lines}`);
+  }
   return res.end('<title>Work</title><form action="/next"><input name="name" aria-label="Name">' +
     '<select name="pick" aria-label="Pick"><option>Uno</option><optgroup disabled><option value="Dos">Disabled</option></optgroup><option value="Dos">Second</option></select><button>Go</button></form>');
 });
@@ -168,6 +172,26 @@ async function verifyBrowserHost() {
     snapshotId: located.snapshotId, offset: located.matches[0].offset, maxChars: 500,
   });
   assert.match(locatedPage.text, /^登录接口返回 500/u);
+  await host.open('one', 'work', base + '/many-matches');
+  const matchesFirst = await host.read('one', 'work', { maxChars: 500, query: '匹配词' });
+  assert.equal(matchesFirst.matches.length, 20);
+  assert.equal(matchesFirst.matchCount, 45);
+  assert.equal(matchesFirst.nextMatchOffset, 20);
+  const matchesSecond = await host.read('one', 'work', {
+    snapshotId: matchesFirst.snapshotId, offset: 0, maxChars: 500, query: '匹配词',
+    matchOffset: matchesFirst.nextMatchOffset,
+  });
+  assert.equal(matchesSecond.matches.length, 20);
+  assert.match(matchesSecond.matches[0].snippet, /匹配词 20/u);
+  assert.equal(matchesSecond.nextMatchOffset, 40);
+  const matchesLast = await host.read('one', 'work', {
+    snapshotId: matchesFirst.snapshotId, offset: 0, maxChars: 500, query: '匹配词',
+    matchOffset: matchesSecond.nextMatchOffset,
+  });
+  assert.equal(matchesLast.matches.length, 5);
+  assert.match(matchesLast.matches.at(-1).snippet, /匹配词 44/u);
+  assert.equal(matchesLast.nextMatchOffset, null);
+  assert.equal(matchesLast.capturedAt, matchesFirst.capturedAt);
 
   stage = '正文续读绑定首次读取快照';
   await host.open('one', 'work', base + '/dynamic');

@@ -400,7 +400,7 @@ export async function collectPageSnapshot(
 
 export function pageContentFromSnapshot(
   snapshot: CollectedPageSnapshot,
-  options: { offset?: number; maxChars?: number; query?: string; includeValues?: boolean } = {},
+  options: { offset?: number; maxChars?: number; query?: string; matchOffset?: number; includeValues?: boolean } = {},
   snapshotId?: string,
 ): BrowserPageContent {
   const offset = Math.max(0, Math.trunc(options.offset ?? 0));
@@ -410,20 +410,22 @@ export function pageContentFromSnapshot(
   const end = Math.min(start + maxChars, codePoints.length);
   const firstPage = offset === 0;
   const query = options.query?.trim();
+  const matchOffset = Math.max(0, Math.trunc(options.matchOffset ?? 0));
   const matches: BrowserPageMatch[] = [];
   let matchCount: number | undefined;
   if (query) {
     const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'giu');
     for (const match of snapshot.text.matchAll(pattern)) {
-      matchCount = (matchCount ?? 0) + 1;
-      if (matches.length >= pageMatchLimit) continue;
-      const matchOffset = codePointLength(snapshot.text.slice(0, match.index));
+      const index = matchCount ?? 0;
+      matchCount = index + 1;
+      if (index < matchOffset || matches.length >= pageMatchLimit) continue;
+      const charOffset = codePointLength(snapshot.text.slice(0, match.index));
       const matchLength = codePointLength(match[0]);
       const snippet = codePoints.slice(
-        Math.max(0, matchOffset - pageMatchContextChars),
-        Math.min(codePoints.length, matchOffset + matchLength + pageMatchContextChars),
+        Math.max(0, charOffset - pageMatchContextChars),
+        Math.min(codePoints.length, charOffset + matchLength + pageMatchContextChars),
       ).join('').replace(/\s+/gu, ' ').trim();
-      matches.push({ offset: matchOffset, length: matchLength, snippet });
+      matches.push({ offset: charOffset, length: matchLength, snippet });
     }
   }
   return {
@@ -440,14 +442,17 @@ export function pageContentFromSnapshot(
     sourceTruncated: snapshot.sourceTruncated,
     headings: firstPage ? snapshot.headings.map(item => ({ ...item })) : [],
     links: firstPage ? snapshot.links.map(item => ({ ...item })) : [],
-    ...(matchCount !== undefined ? { matches, matchCount } : {}),
+    ...(matchCount !== undefined ? {
+      matches, matchCount,
+      nextMatchOffset: matchOffset + matches.length < matchCount ? matchOffset + matches.length : null,
+    } : {}),
   };
 }
 
 export async function collectPageContent(
   send: SendCommand,
   page: { url: string; title: string },
-  options: { offset?: number; maxChars?: number; query?: string; includeValues?: boolean } = {},
+  options: { offset?: number; maxChars?: number; query?: string; matchOffset?: number; includeValues?: boolean } = {},
 ): Promise<BrowserPageContent> {
   return pageContentFromSnapshot(await collectPageSnapshot(send, page, options), options);
 }

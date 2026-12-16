@@ -36,7 +36,7 @@ export function memoryBrowser() {
       const text = '# 项目详情\n修复登录问题';
       const query = options.query?.trim();
       const needle = query?.toLocaleLowerCase();
-      const matches = query
+      const allMatches = query
         ? [...text.toLocaleLowerCase().matchAll(new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'gu'))]
           .map(match => ({
             offset: Array.from(text.slice(0, match.index)).length,
@@ -44,13 +44,18 @@ export function memoryBrowser() {
             snippet: text,
           }))
         : undefined;
+      const matchOffset = options.matchOffset ?? 0;
+      const matches = allMatches?.slice(matchOffset, matchOffset + 20);
       return {
         url: state?.url ?? '', title: state?.title ?? '', text, viewportText: text,
         snapshotId: 'read-snapshot', capturedAt: '2026-12-16T00:00:00.000Z',
         includesValues: options.includeValues === true, offset: 0,
         totalChars: 13, nextOffset: null, sourceTruncated: false,
         headings: [{ text: '项目详情', level: 1 }], links: [{ text: '详情', url: 'https://example.test/issue/42' }],
-        ...(matches ? { matches, matchCount: matches.length } : {}),
+        ...(matches ? {
+          matches, matchCount: allMatches.length,
+          nextMatchOffset: matchOffset + matches.length < allMatches.length ? matchOffset + matches.length : null,
+        } : {}),
       };
     },
     async act(id) { return save(id, { lastObservationId: null, screenshotDataUrl: null, elements: [] }); },

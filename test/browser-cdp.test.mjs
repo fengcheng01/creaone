@@ -378,12 +378,41 @@ test('页面读取可在同一快照中定位关键词并按匹配偏移续读',
   assert.equal(first.matches.length, 4);
   assert.equal(first.matches[0].offset, Array.from('开头🙂 ').length);
   assert.match(first.matches[0].snippet, /关键内容 alpha/u);
+  assert.equal(first.nextMatchOffset, null);
   const second = pageContentFromSnapshot(snapshot, {
     offset: first.matches[1].offset, maxChars: 500, query: '关键内容',
   }, 'snapshot-1');
   assert.ok(second.text.startsWith('关键内容 beta'));
   assert.deepEqual(second.matches, first.matches);
   assert.equal(second.matchCount, 4);
+});
+
+test('关键词匹配可按 matchOffset 分页并返回下一页游标', () => {
+  const text = Array.from({ length: 45 }, (_, index) => `命中 ${index}`).join(' | ');
+  const snapshot = {
+    url: 'https://example.test/matches', title: '匹配分页', text, viewportText: '',
+    capturedAt: '2026-12-16T00:00:00.000Z', includesValues: false,
+    totalChars: Array.from(text).length, sourceTruncated: false, headings: [], links: [],
+  };
+  const first = pageContentFromSnapshot(snapshot, { query: '命中', maxChars: 500 }, 'snapshot-1');
+  assert.equal(first.matches.length, 20);
+  assert.equal(first.matchCount, 45);
+  assert.equal(first.nextMatchOffset, 20);
+  assert.match(first.matches[0].snippet, /^命中 0/u);
+  const second = pageContentFromSnapshot(snapshot, {
+    query: '命中', matchOffset: first.nextMatchOffset, maxChars: 500,
+  }, 'snapshot-1');
+  assert.equal(second.matches.length, 20);
+  assert.match(second.matches[0].snippet, /命中 20/u);
+  assert.ok(second.matches[0].offset > first.matches[19].offset);
+  assert.equal(second.nextMatchOffset, 40);
+  const third = pageContentFromSnapshot(snapshot, {
+    query: '命中', matchOffset: second.nextMatchOffset, maxChars: 500,
+  }, 'snapshot-1');
+  assert.equal(third.matches.length, 5);
+  assert.match(third.matches.at(-1).snippet, /命中 44/u);
+  assert.equal(third.nextMatchOffset, null);
+  assert.equal(first.capturedAt, third.capturedAt);
 });
 
 test('继续读取正文的接口参数必须携带 snapshotId', () => {
@@ -393,4 +422,6 @@ test('继续读取正文的接口参数必须携带 snapshotId', () => {
   assert.equal(browserReadSchema.safeParse({ query: '登录问题' }).success, true);
   assert.equal(browserReadSchema.safeParse({ includeValues: true }).success, true);
   assert.equal(browserReadSchema.safeParse({ includeValues: 'yes' }).success, false);
+  assert.equal(browserReadSchema.safeParse({ matchOffset: 20 }).success, false);
+  assert.equal(browserReadSchema.safeParse({ query: '登录', matchOffset: 20 }).success, true);
 });
