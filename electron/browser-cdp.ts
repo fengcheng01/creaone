@@ -242,11 +242,22 @@ function controlStates(node: AxNode) {
   return states;
 }
 
+function editableText(node: AxNode, parents: Map<string, AxNode>) {
+  let current: AxNode | undefined = node;
+  while (current) {
+    const editable = current.properties?.find(item => item.name === 'editable')?.value.value;
+    if (editable === true || (typeof editable === 'string' && editable && editable !== 'false')) return true;
+    current = current.parentId ? parents.get(current.parentId) : undefined;
+  }
+  return false;
+}
+
 function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>, includeValues: boolean): ContentBlock | undefined {
   if (node.ignored) return undefined;
   const role = node.role?.value ?? '';
   const name = normalizePageText(node.name?.value);
   const value = includeValues ? normalizePageText(node.value?.value) : '';
+  if (!includeValues && editableText(node, parents) && !Object.hasOwn(controlLabels, role)) return undefined;
   if (role === 'StaticText') {
     if (!name) return undefined;
     let parentId = node.parentId;
@@ -414,10 +425,10 @@ export function pageContentFromSnapshot(
   const matches: BrowserPageMatch[] = [];
   let matchCount: number | undefined;
   if (query) {
+    let seen = 0;
     const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'giu');
     for (const match of snapshot.text.matchAll(pattern)) {
-      const index = matchCount ?? 0;
-      matchCount = index + 1;
+      const index = seen++;
       if (index < matchOffset || matches.length >= pageMatchLimit) continue;
       const charOffset = codePointLength(snapshot.text.slice(0, match.index));
       const matchLength = codePointLength(match[0]);
@@ -427,6 +438,7 @@ export function pageContentFromSnapshot(
       ).join('').replace(/\s+/gu, ' ').trim();
       matches.push({ offset: charOffset, length: matchLength, snippet });
     }
+    matchCount = seen;
   }
   return {
     url: snapshot.url,

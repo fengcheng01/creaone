@@ -298,6 +298,40 @@ test('表单默认只返回标签与状态，显式开启后才包含未提交�
   assert.match(included.text, /\[滑块\] 强度：80/u);
 });
 
+test('contenteditable 草稿按实际可编辑区域脱敏，默认读取和搜索都不命中', async () => {
+  const nodes = [
+    { nodeId: 'normal', backendDOMNodeId: 1, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '普通正文' } },
+    { nodeId: 'editor', childIds: ['draft'], backendDOMNodeId: 2, ignored: true,
+      role: { value: 'GenericContainer' }, properties: [{ name: 'editable', value: { value: 'richtext' } }] },
+    { nodeId: 'draft', parentId: 'editor', backendDOMNodeId: 3, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '未提交的富文本草稿' } },
+  ];
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 40, 220, 28) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const page = { url: 'https://example.test/editor', title: '编辑页' };
+  const redactedSnapshot = await collectPageSnapshot(send, page);
+  const redacted = pageContentFromSnapshot(redactedSnapshot, {
+    maxChars: 500, query: '未提交的富文本草稿',
+  }, 'snapshot-1');
+  assert.equal(redacted.text, '普通正文');
+  assert.equal(redacted.viewportText, '普通正文');
+  assert.equal(redacted.matchCount, 0);
+  assert.deepEqual(redacted.matches, []);
+
+  const includedSnapshot = await collectPageSnapshot(send, page, { includeValues: true });
+  const included = pageContentFromSnapshot(includedSnapshot, {
+    maxChars: 500, query: '未提交的富文本草稿',
+  }, 'snapshot-2');
+  assert.match(included.text, /普通正文\n未提交的富文本草稿/u);
+  assert.equal(included.matchCount, 1);
+  assert.match(included.matches[0].snippet, /未提交的富文本草稿/u);
+});
+
 test('页面读取按 Unicode 字符分页，不拆开代理对', async () => {
   const full = '甲🙂'.repeat(400);
   const nodes = [{ backendDOMNodeId: 1, ignored: false, role: { value: 'StaticText' }, name: { value: full } }];

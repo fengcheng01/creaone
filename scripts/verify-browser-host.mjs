@@ -62,6 +62,7 @@ const server = createServer((req, res) => {
       <main><h2>当前问题</h2><p>登录接口返回 500</p>
       <label>数量 <input type="number" value="7"></label>
       <label>进度 <input type="range" value="42"></label>
+      <div contenteditable="true"><p>未提交编辑草稿</p></div>
       <a href="/issues/42">查看详情</a><a href="javascript:alert(1)">危险链接</a></main>
       <script>window.scrollTo(0, document.body.scrollHeight);</script>`);
   }
@@ -154,7 +155,7 @@ async function verifyBrowserHost() {
   assert.match(content.viewportText, /^## 当前问题/u);
   assert.match(content.text, /登录接口返回 500/u);
   assert.match(content.text, /\[数字输入框\] 数量/u);
-  assert.doesNotMatch(content.text, /数量：7|进度：42/u);
+  assert.doesNotMatch(content.text, /数量：7|进度：42|未提交编辑草稿/u);
   assert.equal(content.includesValues, false);
   assert.ok(!Number.isNaN(Date.parse(content.capturedAt)));
   assert.deepEqual(content.headings, [{ text: '当前问题', level: 2 }]);
@@ -164,7 +165,17 @@ async function verifyBrowserHost() {
   const withValues = await host.read('one', 'work', { maxChars: 500, includeValues: true });
   assert.match(withValues.text, /\[数字输入框\] 数量：7/u);
   assert.match(withValues.text, /\[滑块\] 进度：42/u);
+  assert.match(withValues.text, /未提交编辑草稿/u);
   assert.equal(withValues.includesValues, true);
+  const includedDraft = await host.read('one', 'work', {
+    snapshotId: withValues.snapshotId, offset: 0, maxChars: 500, includeValues: true,
+    query: '未提交编辑草稿',
+  });
+  assert.equal(includedDraft.matchCount, 1);
+  const hiddenDraft = await host.read('one', 'work', {
+    maxChars: 500, query: '未提交编辑草稿',
+  });
+  assert.equal(hiddenDraft.matchCount, 0);
   const located = await host.read('one', 'work', { maxChars: 500, query: '登录接口' });
   assert.equal(located.matchCount, 1);
   assert.match(located.matches[0].snippet, /登录接口返回 500/u);
