@@ -53,6 +53,14 @@ const server = createServer((req, res) => {
     return res.end(`<title>Long List</title><style>button { display: block; width: 220px; height: 32px; }</style>
       ${buttons}<script>window.scrollTo(0, document.body.scrollHeight);</script>`);
   }
+  if (req.url === '/article') {
+    return res.end(`<title>项目详情</title><style>
+      body { margin: 0; } .spacer { height: 900px; }
+    </style><div class="spacer">上方旧内容</div>
+      <main><h2>当前问题</h2><p>登录接口返回 500</p>
+      <a href="/issues/42">查看详情</a><a href="javascript:alert(1)">危险链接</a></main>
+      <script>window.scrollTo(0, document.body.scrollHeight);</script>`);
+  }
   return res.end('<title>Work</title><form action="/next"><input name="name" aria-label="Name">' +
     '<select name="pick" aria-label="Pick"><option>Uno</option><optgroup disabled><option value="Dos">Disabled</option></optgroup><option value="Dos">Second</option></select><button>Go</button></form>');
 });
@@ -118,6 +126,16 @@ async function verifyBrowserHost() {
   observed = await host.observe('one', 'work');
   assert.equal(observed.elements.length, 150);
   assert.ok(observed.elements.some(element => element.name === '底部操作'), JSON.stringify(observed.elements.slice(0, 5)));
+
+  stage = '页面正文优先当前视口并解析安全链接';
+  await host.open('one', 'work', base + '/article');
+  const content = await host.read('one', 'work', { maxChars: 500 });
+  assert.match(content.text, /^## 当前问题/u);
+  assert.match(content.text, /登录接口返回 500/u);
+  assert.deepEqual(content.headings, [{ text: '当前问题', level: 2 }]);
+  assert.ok(content.links.some(link => link.text === '查看详情' && link.url === base + '/issues/42'));
+  assert.ok(!content.links.some(link => link.text === '危险链接'));
+  assert.ok(content.totalChars > 0 && content.nextOffset === null);
 
   stage = '新窗口请求返回明确错误';
   await host.open('one', 'work', base + '/popup');

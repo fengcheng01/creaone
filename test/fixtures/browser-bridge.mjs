@@ -31,6 +31,14 @@ export function memoryBrowser() {
       return save(id, { lastObservationId: randomUUID(), screenshotDataUrl: screenshot,
         elements: [{ targetId: 'button', role: 'button', name: '提交', tag: 'button' }] });
     },
+    async read(id) {
+      const state = states.get(id);
+      return {
+        url: state?.url ?? '', title: state?.title ?? '', text: '# 项目详情\n修复登录问题', offset: 0,
+        totalChars: 13, nextOffset: null, sourceTruncated: false,
+        headings: [{ text: '项目详情', level: 1 }], links: [{ text: '详情', url: 'https://example.test/issue/42' }],
+      };
+    },
     async act(id) { return save(id, { lastObservationId: null, screenshotDataUrl: null, elements: [] }); },
     async setVisibility(id, _mode, visible) { return save(id, { isVisible: visible }); },
     async requestHumanHandoff(id) { return save(id, { isVisible: true, lastObservationId: null, screenshotDataUrl: null, elements: [] }); },

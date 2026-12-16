@@ -109,6 +109,23 @@ export class BrowserManager {
     });
   }
 
+  async read(id: string, scope: BrowserToolScope, options: { offset?: number; maxChars?: number } = {}) {
+    const handoffReason = this.context(id).state.handoffReason;
+    if (handoffReason) await this.handoff(scope, handoffReason);
+    const read = () => this.run(id, async context => {
+      scope.signal.throwIfAborted();
+      this.ensureAvailable(context);
+      return this.host().read(id, context.state.mode, options);
+    });
+    try {
+      return await read();
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.code !== 40302) throw error;
+      await this.handoff(scope, error.message);
+      return read();
+    }
+  }
+
   act(id: string, input: BrowserAction, scope?: BrowserToolScope) {
     return this.run(id, async context => {
       scope?.signal.throwIfAborted();

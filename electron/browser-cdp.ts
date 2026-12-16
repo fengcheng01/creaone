@@ -1,13 +1,18 @@
 import type { WebContents } from 'electron';
 import { isHttpUrl } from '../src/shared/contract.ts';
-import type { BrowserAction, BrowserElementInfo } from '../src/shared/contract.ts';
+import type {
+  BrowserAction, BrowserElementInfo, BrowserPageContent, BrowserPageHeading, BrowserPageLink,
+} from '../src/shared/contract.ts';
 import { ApiError } from '../src/shared/errors.ts';
 
 type AxNode = {
+  nodeId?: string;
   backendDOMNodeId?: number;
+  parentId?: string;
   ignored: boolean;
   role?: { value?: string };
   name?: { value?: string };
+  value?: { value?: string };
   properties?: { name: string; value: { value?: unknown } }[];
 };
 type DomNode = { localName: string; attributes?: string[] };
@@ -18,6 +23,12 @@ type Viewport = { clientWidth: number; clientHeight: number };
 
 const interactive = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'listbox', 'option', 'checkbox',
   'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'slider', 'spinbutton', 'treeitem']);
+const controlLabels: Record<string, string> = {
+  button: '按钮', checkbox: '复选框', radio: '单选框', switch: '开关', tab: '标签页', menuitem: '菜单项',
+  option: '选项', textbox: '输入框', searchbox: '搜索框', combobox: '下拉框', spinbutton: '数字输入框',
+};
+const semanticContentRoles = new Set(['heading', 'link', ...Object.keys(controlLabels)]);
+const pageCaptureChars = 200_000;
 const keys: Record<string, number> = {
   Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34,
   ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, ' ': 32,
@@ -113,6 +124,158 @@ function attribute(node: DomNode, name: string) {
   const items = node.attributes ?? [];
   const index = items.findIndex((value, position) => position % 2 === 0 && value === name);
   return index < 0 ? undefined : items[index + 1];
+}
+
+function normalizePageText(value: string | undefined) {
+  return (value ?? '').replace(/\u00a0/gu, ' ').replace(/\r\n?/gu, '\n')
+    .split('\n').map(line => line.replace(/[ \t\f\v]+/gu, ' ').trim()).filter(Boolean).join('\n');
+}
+
+function codePointLength(value: string) {
+  return Array.from(value).length;
+}
+
+function clampPageRead(value: number | undefined, fallback: number, minimum: number, maximum: number) {
+  return Math.max(minimum, Math.min(maximum, Math.trunc(value ?? fallback)));
+}
+
+type ContentBlock = {
+  kind: 'text' | 'heading' | 'link' | 'control';
+  text: string;
+  role: string;
+  backendNodeId?: number;
+  order: number;
+  level: number | null;
+};
+
+function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>): ContentBlock | undefined {
+  if (node.ignored) return undefined;
+  const role = node.role?.value ?? '';
+  const name = normalizePageText(node.name?.value);
+  const value = normalizePageText(node.value?.value);
+  if (role === 'StaticText') {
+    if (!name) return undefined;
+    let parentId = node.parentId;
+    while (parentId) {
+      const parent = parents.get(parentId);
+      if (!parent) break;
+      const parentRole = parent.role?.value ?? '';
+      if (semanticContentRoles.has(parentRole) && (parent.name?.value || parent.value?.value)) return undefined;
+      parentId = parent.parentId;
+    }
+    return { kind: 'text', text: name, role, backendNodeId: node.backendDOMNodeId, order, level: null };
+  }
+  if (role === 'heading') {
+    if (!name) return undefined;
+    const rawLevel = node.properties?.find(property => property.name === 'level')?.value.value;
+    const level = typeof rawLevel === 'number' && Number.isFinite(rawLevel)
+      ? Math.max(1, Math.min(6, Math.trunc(rawLevel))) : null;
+    return { kind: 'heading', text: name, role, backendNodeId: node.backendDOMNodeId, order, level };
+  }
+  if (!semanticContentRoles.has(role)) return undefined;
+  const detail = role === 'link' || role === 'heading' || role === 'StaticText'
+    ? name
+    : name && value && value !== name ? `${name}：${value}` : name || value;
+  if (!detail) return undefined;
+  const label = controlLabels[role];
+  return {
+    kind: role === 'link' ? 'link' : 'control',
+    text: role === 'link' ? `[链接] ${detail}` : `[${label ?? role}] ${detail}`,
+    role, backendNodeId: node.backendDOMNodeId, order, level: null,
+  };
+}
+
+export async function collectPageContent(
+  send: SendCommand,
+  page: { url: string; title: string },
+  options: { offset?: number; maxChars?: number } = {},
+): Promise<BrowserPageContent> {
+  const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
+  const parents = new Map(nodes.flatMap(node => node.nodeId ? [[node.nodeId, node] as const] : []));
+  const blocks = nodes.map((node, order) => contentBlock(node, order, parents)).filter((block): block is ContentBlock => Boolean(block));
+  const backendIds = [...new Set(blocks.flatMap(block => block.backendNodeId === undefined ? [] : [block.backendNodeId]))];
+  const metrics = await send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics').catch(() => undefined);
+  const boxes = new Map<number, Box>();
+  if (metrics) {
+    const measured = await mapInBatches(backendIds, 24, async backendNodeId => ({
+      backendNodeId, box: await bounds(send, backendNodeId).catch(() => undefined),
+    }));
+    for (const item of measured) if (item.box) boxes.set(item.backendNodeId, item.box);
+  }
+  const visibility = (block: ContentBlock) => {
+    if (!metrics) return 1;
+    const box = block.backendNodeId === undefined ? undefined : boxes.get(block.backendNodeId);
+    if (!box) return 1;
+    return inViewport(box, metrics.cssVisualViewport) ? 0 : 2;
+  };
+  const ordered = [...blocks].sort((a, b) => visibility(a) - visibility(b) || a.order - b.order);
+  const lines = ordered.map(block => block.kind === 'heading' && block.level ? `${'#'.repeat(block.level)} ${block.text}` : block.text);
+  const totalChars = lines.reduce((total, line, index) => total + codePointLength(line) + (index ? 1 : 0), 0);
+  let captured = '';
+  let capturedChars = 0;
+  for (const line of lines) {
+    const separator = captured ? 1 : 0;
+    const remaining = pageCaptureChars - capturedChars - separator;
+    if (remaining <= 0) break;
+    const lineChars = codePointLength(line);
+    const piece = lineChars <= remaining ? line : Array.from(line).slice(0, remaining).join('');
+    captured += (captured ? '\n' : '') + piece;
+    capturedChars += separator + codePointLength(piece);
+    if (piece.length < line.length || codePointLength(piece) < lineChars) break;
+  }
+  const offset = Math.max(0, Math.trunc(options.offset ?? 0));
+  const maxChars = clampPageRead(options.maxChars, 8_000, 500, 16_000);
+  const codePoints = Array.from(captured);
+  const start = Math.min(offset, codePoints.length);
+  const end = Math.min(start + maxChars, codePoints.length);
+  const firstPage = offset === 0;
+  const headings: BrowserPageHeading[] = [];
+  const seenHeadings = new Set<string>();
+  if (firstPage) {
+    for (const block of ordered) {
+      if (block.kind !== 'heading') continue;
+      const key = `${block.level ?? ''}\0${block.text}`;
+      if (seenHeadings.has(key)) continue;
+      seenHeadings.add(key);
+      headings.push({ text: block.text, level: block.level });
+      if (headings.length >= 60) break;
+    }
+  }
+  const links: BrowserPageLink[] = [];
+  const seenLinks = new Set<string>();
+  if (firstPage) {
+    const linkBlocks = ordered.filter(block => block.kind === 'link' && block.backendNodeId !== undefined).slice(0, 120);
+    const described = await mapInBatches(linkBlocks, 16, async block => {
+      const result = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId: block.backendNodeId }).catch(() => undefined);
+      const href = result ? attribute(result.node, 'href') : undefined;
+      if (!href) return undefined;
+      try {
+        const url = new URL(href, page.url).href;
+        return isHttpUrl(url) ? { text: block.text.replace(/^\[链接\] /u, ''), url } : undefined;
+      } catch {
+        return undefined;
+      }
+    });
+    for (const link of described) {
+      if (!link) continue;
+      const key = `${link.url}\0${link.text}`;
+      if (seenLinks.has(key)) continue;
+      seenLinks.add(key);
+      links.push(link);
+      if (links.length >= 80) break;
+    }
+  }
+  return {
+    url: page.url,
+    title: page.title,
+    text: codePoints.slice(start, end).join(''),
+    offset: start,
+    totalChars,
+    nextOffset: end < codePoints.length ? end : null,
+    sourceTruncated: totalChars > capturedChars,
+    headings,
+    links,
+  };
 }
 
 async function press(send: SendCommand, key: string) {

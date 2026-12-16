@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { collectTargets, dispatchBrowserAction } from '../electron/browser-cdp.ts';
+import { collectPageContent, collectTargets, dispatchBrowserAction } from '../electron/browser-cdp.ts';
 
 const border = (x, y, width, height) => [x, y, x + width, y, x + width, y + height, x, y + height];
 
@@ -99,4 +99,73 @@ test('中心被遮挡但仍有可点击区域时只点击目标自身的命中�
   assert.equal(events[1].type, 'mouseReleased');
   assert.equal(events[0].x, 140);
   assert.equal(events[0].y, 130);
+});
+
+test('页面读取优先当前视口文字，保留标题和安全的 HTTP(S) 链接', async () => {
+  const nodes = [
+    { nodeId: 'old', backendDOMNodeId: 1, ignored: false, role: { value: 'StaticText' }, name: { value: '上方旧内容' } },
+    { nodeId: 'heading', backendDOMNodeId: 2, ignored: false, role: { value: 'heading' }, name: { value: '当前问题' },
+      properties: [{ name: 'level', value: { value: 2 } }] },
+    { nodeId: 'heading-text', parentId: 'heading', backendDOMNodeId: 3, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '当前问题' } },
+    { nodeId: 'paragraph', backendDOMNodeId: 4, ignored: false, role: { value: 'StaticText' }, name: { value: '这里描述当前问题。' } },
+    { nodeId: 'link', backendDOMNodeId: 5, ignored: false, role: { value: 'link' }, name: { value: '打开详情' } },
+    { nodeId: 'link-text', parentId: 'link', backendDOMNodeId: 6, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '打开详情' } },
+    { nodeId: 'unsafe-link', backendDOMNodeId: 7, ignored: false, role: { value: 'link' }, name: { value: '危险链接' } },
+    { nodeId: 'field', backendDOMNodeId: 8, ignored: false, role: { value: 'textbox' },
+      name: { value: '状态' }, value: { value: '处理中' } },
+    { nodeId: 'bottom', backendDOMNodeId: 9, ignored: false, role: { value: 'StaticText' }, name: { value: '底部内容' } },
+  ];
+  const boxes = new Map([
+    [1, border(20, 1000, 180, 24)], [2, border(20, 40, 180, 30)], [4, border(20, 80, 220, 24)],
+    [5, border(20, 120, 160, 28)], [7, border(20, 160, 160, 28)], [8, border(20, 200, 180, 30)],
+    [9, border(20, 1100, 180, 24)],
+  ]);
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') {
+      const box = boxes.get(params.backendNodeId);
+      if (!box) throw new Error('No box');
+      return { model: { border: box } };
+    }
+    if (method === 'DOM.describeNode') {
+      return { node: { localName: 'a', attributes: ['href', params.backendNodeId === 5 ? '/issues/42' : 'javascript:alert(1)'] } };
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const page = await collectPageContent(send, { url: 'https://example.test/board', title: '看板' }, { maxChars: 500 });
+  assert.equal(page.text, [
+    '## 当前问题',
+    '这里描述当前问题。',
+    '[链接] 打开详情',
+    '[链接] 危险链接',
+    '[输入框] 状态：处理中',
+    '上方旧内容',
+    '底部内容',
+  ].join('\n'));
+  assert.deepEqual(page.headings, [{ text: '当前问题', level: 2 }]);
+  assert.deepEqual(page.links, [{ text: '打开详情', url: 'https://example.test/issues/42' }]);
+  assert.equal(page.nextOffset, null);
+});
+
+test('页面读取按 Unicode 字符分页，不拆开代理对', async () => {
+  const full = '甲🙂'.repeat(400);
+  const nodes = [{ backendDOMNodeId: 1, ignored: false, role: { value: 'StaticText' }, name: { value: full } }];
+  const send = async (method) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, 40, 400, 100) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const page = { url: 'https://example.test/', title: '长文' };
+  const first = await collectPageContent(send, page, { maxChars: 500 });
+  assert.equal(Array.from(first.text).length, 500);
+  assert.equal(first.nextOffset, 500);
+  assert.equal(first.totalChars, 800);
+  const second = await collectPageContent(send, page, { offset: 500, maxChars: 500 });
+  assert.equal(Array.from(second.text).length, 300);
+  assert.equal(second.nextOffset, null);
+  assert.equal(first.text + second.text, full);
 });

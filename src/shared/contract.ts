@@ -103,6 +103,10 @@ const browserAction = z.enum(['click', 'type', 'press', 'select', 'scroll', 'bac
 const handoffAction = z.enum(['resume', 'cancel']);
 export const browserOpenSchema = z.object({ mode: browserMode.optional(), url: httpUrl }).strict();
 export const browserObserveSchema = z.object({ mode: browserMode.optional() }).strict();
+export const browserReadSchema = z.object({
+  offset: z.number().int().min(0).max(1_000_000).optional(),
+  maxChars: z.number().int().min(500).max(16_000).optional(),
+}).strict();
 export const browserActSchema = z.object({
   observationId: id, action: browserAction, targetId: id.optional(),
   text: z.string().max(32_768).optional(), key: z.string().min(1).max(32).optional(),
@@ -1248,6 +1252,7 @@ export type BrowserAction = z.infer<typeof browserActSchema>;
 export type BrowserHandoffAction = z.infer<typeof handoffAction>;
 export type OpenBrowserInput = z.input<typeof browserOpenSchema>;
 export type ObserveBrowserInput = z.input<typeof browserObserveSchema>;
+export type ReadBrowserInput = z.input<typeof browserReadSchema>;
 export type SetBrowserVisibilityInput = z.input<typeof browserVisibilitySchema>;
 export type ResolveBrowserHandoffInput = z.input<typeof browserResolveSchema>;
 
@@ -1278,6 +1283,28 @@ export interface BrowserSessionState {
   updatedAt: string;
 }
 
+export interface BrowserPageHeading {
+  text: string;
+  level: number | null;
+}
+
+export interface BrowserPageLink {
+  text: string;
+  url: string;
+}
+
+export interface BrowserPageContent {
+  url: string;
+  title: string;
+  text: string;
+  offset: number;
+  totalChars: number;
+  nextOffset: number | null;
+  sourceTruncated: boolean;
+  headings: BrowserPageHeading[];
+  links: BrowserPageLink[];
+}
+
 export function emptyBrowserState(sessionId: string, mode: BrowserMode, supported = true): BrowserSessionState {
   return {
     sessionId, supported, mode, isOpen: false, isVisible: false, url: '', title: '', handoffRequired: false,
@@ -1293,6 +1320,7 @@ export function withoutObservation(state: BrowserSessionState): BrowserSessionSt
 export interface BrowserHostBridge {
   open(sessionId: string, mode: BrowserMode, url: string): Promise<BrowserSessionState>;
   observe(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;
+  read(sessionId: string, mode: BrowserMode, options?: { offset?: number; maxChars?: number }): Promise<BrowserPageContent>;
   act(sessionId: string, mode: BrowserMode, action: BrowserAction): Promise<BrowserSessionState>;
   setVisibility(sessionId: string, mode: BrowserMode, visible: boolean): Promise<BrowserSessionState>;
   requestHumanHandoff(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;

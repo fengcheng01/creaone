@@ -124,14 +124,15 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
       switch (toolCount) {
         case 0: writeToolCalls(write, ['browser_open', { url: 'https://example.test/login' }]); break;
         case 1: writeToolCalls(write, ['browser_observe', {}]); break;
-        case 2:
-        case 3: {
+        case 2: writeToolCalls(write, ['browser_read', { maxChars: 2000 }]); break;
+        case 3:
+        case 4: {
           const observation = body.messages.filter(message => message.role === 'tool')[1];
           const { observationId } = JSON.parse(observation.content).output;
           writeToolCalls(write, ['browser_act', { observationId, action: 'reload' }]);
           break;
         }
-        case 4: writeToolCalls(write, ['spawn_subagent', { role: '复核', task: '只读复核' }]); break;
+        case 5: writeToolCalls(write, ['spawn_subagent', { role: '复核', task: '只读复核' }]); break;
         default: write({ content: '完成' }, 'stop');
       }
     }
@@ -155,11 +156,15 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
   const results = events.filter(event => event.type === 'tool_result').map(event => event.data);
   assert.ok(results.some(event => event.toolName === 'browser_open' && event.ok));
   assert.ok(results.some(event => event.toolName === 'browser_observe' && event.ok));
+  const read = results.find(event => event.toolName === 'browser_read');
+  assert.equal(read?.ok, true);
+  assert.match(read.output.text, /项目详情/u);
+  assert.deepEqual(read.output.links, [{ text: '详情', url: 'https://example.test/issue/42' }]);
   const actions = results.filter(event => event.toolName === 'browser_act');
   assert.equal(actions[0].ok, true);
   assert.match(actions[1].summary, /stale_observation/u);
   const browserNames = body => body.tools?.map(item => item.function.name).filter(name => name.startsWith('browser_')) ?? [];
-  assert.equal(browserNames(fake.contexts[0]).length, 4);
+  assert.equal(browserNames(fake.contexts[0]).length, 5);
   const child = fake.contexts.find(isSubagent);
   assert.ok(child);
   assert.deepEqual(browserNames(child), []);

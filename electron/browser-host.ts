@@ -4,7 +4,9 @@ import type { Session } from 'electron';
 import { browserActSchema, emptyBrowserState, isHttpUrl } from '../src/shared/contract.ts';
 import type { BrowserHostBridge, BrowserMode, BrowserSessionState } from '../src/shared/contract.ts';
 import { ApiError, staleObservation } from '../src/shared/errors.ts';
-import { captureScreenshot, collectTargets, detectChallenge, dispatchBrowserAction, urlChallenge } from './browser-cdp.ts';
+import {
+  captureScreenshot, collectPageContent, collectTargets, detectChallenge, dispatchBrowserAction, urlChallenge,
+} from './browser-cdp.ts';
 import type { BrowserTarget, SendCommand } from './browser-cdp.ts';
 
 type BrowserEntry = {
@@ -263,6 +265,17 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
           emit(entry);
           throw error;
         }
+      });
+    },
+    async read(id, mode, options) {
+      const entry = windows.get(id)?.get(mode);
+      const url = entry ? pageUrl(entry) : '';
+      if (!entry || !url) throw new ApiError(40001, '请先打开工作浏览器网页');
+      return operate(entry, async () => {
+        const send = command(entry);
+        await challenge(entry, send);
+        if (entry.reason) throw new ApiError(40302, entry.reason);
+        return collectPageContent(send, { url, title: entry.window.webContents.getTitle().slice(0, 1024) }, options);
       });
     },
     async act(id, mode, input) {
