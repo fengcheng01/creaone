@@ -1375,6 +1375,8 @@ test('隔离 Worker 超过停止宽限期后才报错退出，仍保留引用并
   assert.equal(cancelled.task.status, 'cancelled');
   assert.ok(cancelled.task.worktreePath, '适配器退出未确认前必须保留工作树引用');
   assert.ok(existsSync(cancelled.task.worktreePath), '适配器退出未确认前不能删除仍在使用的目录');
+  assert.throws(() => engine.discardTask(sessionId, task.id), /Worker 仍在退出/u);
+  assert.ok(existsSync(cancelled.task.worktreePath), '手动丢弃也必须等待适配器退出确认');
 
   finishAdapter.resolve();
   for (let round = 0; round < 100; round++) {

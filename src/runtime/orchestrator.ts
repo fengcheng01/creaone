@@ -237,6 +237,8 @@ export class OrchestratorEngine {
   private readonly stopping = new Set<string>();
   private readonly merging = new Set<string>();
   private readonly discarding = new Map<string, Promise<DiscardTaskResult>>();
+  /** 适配器超过停止宽限期仍未退出时，保留工作树直到适配器给出退出确认。 */
+  private readonly awaitingWorkerExit = new Map<string, Promise<void>>();
   private closed = false;
 
   constructor(options: Options) {
@@ -682,9 +684,13 @@ export class OrchestratorEngine {
         const task = work.task;
         const cleanup = () => this.remove(task, work.repo);
         // 适配器以取消错误退出同样代表已经结束，成功和失败分支都必须回收工作树。
-        void adapterRun.then(cleanup, cleanup).then(() => {
+        const deferred = adapterRun.then(cleanup, cleanup).then(() => {
           this.store.updateAgentTask(task.id, clearedWorktree);
         }).catch(() => { /* 工作树与引用保留供恢复或人工清理 */ });
+        this.awaitingWorkerExit.set(task.id, deferred);
+        void deferred.then(() => {
+          if (this.awaitingWorkerExit.get(task.id) === deferred) this.awaitingWorkerExit.delete(task.id);
+        });
       }
       const timedOut = Boolean(timeoutReason);
       try {
@@ -997,6 +1003,9 @@ export class OrchestratorEngine {
     const task = this.ownedTask(sessionId, taskId);
     const active = this.discarding.get(taskId);
     if (active) return active;
+    if (this.awaitingWorkerExit.has(taskId)) {
+      throw new ApiError(40901, 'Worker 仍在退出，请收到退出确认后再丢弃');
+    }
     if (task.status === 'discarded' && !task.worktreePath) return Promise.resolve({ discarded: true, task: publicAgentTask(task) });
     if (pending(task) || task.status === 'merged' || !task.worktreePath || this.merging.has(taskId)) {
       throw new ApiError(40001, '该任务当前不能丢弃');
@@ -1017,6 +1026,10 @@ export class OrchestratorEngine {
     const result = discard().finally(() => this.discarding.delete(taskId));
     this.discarding.set(taskId, result);
     return result;
+  }
+
+  isTaskAwaitingWorkerExit(taskId: string) {
+    return this.awaitingWorkerExit.has(taskId);
   }
 
   async cleanupSession(sessionId: string) {

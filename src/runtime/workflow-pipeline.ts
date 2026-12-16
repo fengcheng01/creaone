@@ -2414,7 +2414,7 @@ export class WorkflowPipelineEngine {
         try {
           await this.orchestrator.abortSessionTasks(sessionId, turnId);
           const disposable = this.store.agentTasks(sessionId).filter(task => task.parentTurnId === turnId &&
-            task.worktreePath && task.status !== 'merged');
+            task.worktreePath && task.status !== 'merged' && !this.orchestrator.isTaskAwaitingWorkerExit(task.id));
           const results = await Promise.allSettled(disposable.map(async task => this.orchestrator.discardTask(sessionId, task.id)));
           if (results.some(result => result.status === 'rejected')) throw new Error('工作树清理失败');
         } catch {

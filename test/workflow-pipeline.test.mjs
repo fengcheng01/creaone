@@ -293,6 +293,60 @@ test('中止流水线清理在途工作树，启动恢复取消遗留运行并�
   assert.equal(existsSync(recoveredTree.worktreePath), false);
 });
 
+test('整条编排停止后等待未退出 Worker，确认退出后再自动清理工作树', { timeout: 30000 }, async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const external = {
+    id: 'codex', name: '停在停止宽限期外的 Worker',
+    capabilities: { canBeMaster: true, canInjectMcp: false, supportsResume: false, supportsApprovals: true,
+      supportsStreaming: true, supportsOfficeAndBrowser: false },
+    async probe() { return { id: this.id, name: this.name, available: true, authenticated: true, defaultModel: 'primary' }; },
+    async run(_request, callbacks) {
+      callbacks.bind('stuck-worker');
+      entered.resolve();
+      await release.promise;
+    },
+  };
+  const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review(), { externalHarnesses: [external] });
+  await f.configure({
+    requirePlanApproval: false,
+    roles: {
+      planner: { harnessId: 'creaone-native' },
+      backend: { harnessId: 'codex', modelId: 'primary' },
+      reviewer: { harnessId: 'creaone-native' },
+    },
+  });
+  const { data: started } = await f.launch('停止整条编排', { mode: 'backend_only' });
+  await entered.promise;
+  const { data: tasks } = await f.api(f.path + '/tasks');
+  const worker = tasks.find(task => task.mode === 'workspace_write');
+  assert.ok(worker?.worktreePath && existsSync(worker.worktreePath));
+
+  const stopped = await f.api(f.workflow + started.id + '/abort', 'POST', {});
+  assert.equal(stopped.data.aborted, true);
+  assert.equal(stopped.data.run.status, 'cancelled');
+  assert.equal(stopped.data.run.errorMessage ?? '', '');
+  assert.equal(existsSync(worker.worktreePath), true, '整条编排收尾不能提前删除未退出 Worker 的工作树');
+  const { data: kept } = await f.api(f.path + '/tasks');
+  assert.equal(kept.find(task => task.id === worker.id)?.worktreePath, worker.worktreePath);
+  const manual = await f.api(f.path + '/tasks/' + worker.id + '/discard', 'POST', {});
+  assert.equal(manual.code, 40901);
+  assert.match(manual.message, /Worker 仍在退出/u);
+
+  release.resolve();
+  let cleaned = worker;
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const { data: current } = await f.api(f.path + '/tasks');
+    cleaned = current.find(task => task.id === worker.id);
+    if (!cleaned?.worktreePath) break;
+    await delay(25);
+  }
+  assert.equal(cleaned?.worktreePath, null);
+  assert.equal(existsSync(worker.worktreePath), false);
+});
+
 test('Master 注入配置，关闭同步后移除编排分工', async t => {
   let externalPrompt;
   const external = {
