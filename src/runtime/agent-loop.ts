@@ -446,15 +446,23 @@ export class AgentLoop {
       const workerProviderOptions = (workerOffice || workerReasoning)
         ? { ...(workerOffice ?? {}), ...(workerReasoning ?? {}), ...(Object.keys(workerMergedOpenai).length ? { openai: workerMergedOpenai } : {}) }
         : undefined;
-      const releaseModelSlot = await this.acquireModelRequestSlot(selection.provider.id, 'background', executionSignal);
+      let releaseModelSlot = () => {};
       try {
         executionSignal.throwIfAborted();
         const result = streamText({
-          prepareStep: () => {
+          prepareStep: async () => {
+            // 每个模型步骤单独排队；工具执行、审批等待和下一步之间不占用供应商并发名额。
+            releaseModelSlot();
+            releaseModelSlot = await this.acquireModelRequestSlot(selection.provider.id, 'background', executionSignal);
+            turn.releaseModelSlot = releaseModelSlot;
             this.usage?.before(request, 'worker');
             return {};
           },
-          onStepFinish: ({ usage }) => this.usage?.record(request, 'worker', usage),
+          onStepFinish: ({ usage }) => {
+            this.usage?.record(request, 'worker', usage);
+            if (turn.releaseModelSlot === releaseModelSlot) turn.releaseModelSlot = undefined;
+            releaseModelSlot();
+          },
           model, tools, abortSignal: executionSignal, stopWhen: stepCountIs(agentSafetyStepLimit),
           maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
           providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
@@ -468,6 +476,7 @@ export class AgentLoop {
           if (part.type === 'text-delta') callbacks.emit('text_delta', { delta: part.text });
         }
       } finally {
+        turn.releaseModelSlot = undefined;
         releaseModelSlot();
       }
       executionSignal.throwIfAborted();
@@ -956,6 +965,8 @@ export class AgentLoop {
     const assessmentWorktreeRoot = worktreeRoot ?? (root && worker?.mode === 'read_only' ? root : undefined);
     const trackTool = <T>(callId: string, execute: () => Promise<T>, projectAction = false) => {
       signal.throwIfAborted();
+      // 模型已经产出工具调用，后续执行与审批不属于上游推理，先归还请求名额。
+      turn.releaseModelSlot?.();
       executedCallIds.add(callId);
       const pending = Promise.resolve().then(() => {
         signal.throwIfAborted();
