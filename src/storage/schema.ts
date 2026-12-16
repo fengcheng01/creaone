@@ -349,6 +349,8 @@ const schema = /* sql */ `
   END;`)).join('\n')}
   CREATE INDEX IF NOT EXISTS idx_workflow_activity ON workflow_runs(session_id, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_workflow_runs_session ON workflow_runs(session_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS workflow_history_range ON workflow_runs(updated_at DESC, id DESC)
+    WHERE status IN ('completed','halted','failed','cancelled');
 `;
 
 const plugins = [

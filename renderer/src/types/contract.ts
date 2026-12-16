@@ -35,7 +35,7 @@ export type {
   SessionHandoffExcerpt, SessionHandoffOption,
   SessionHandoffSelection, SessionStats, SetBrowserVisibilityInput, SetModelContextWindowInput,
   SseTurnMetricsPayload, SwitchSessionHarnessInput, SwitchSessionHarnessResult, TablePreviewPayload,
-  TaskCompletedPayload, TaskDiscardedPayload, TaskDispatchedPayload, TaskHistory, TaskHistoryRange,
+  TaskCompletedPayload, TaskDiscardedPayload, TaskDispatchedPayload, TaskHistory, TaskHistoryRange, TaskHistoryStatus,
   TaskMergedPayload, TaskProgressPayload,
   TeamBundleConfig, TeamBundleSyncResult, UpdateCheckResult, UpdateConfig, UpdateConfigPatch,
   UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult,

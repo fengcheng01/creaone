@@ -5,9 +5,10 @@ import {
 } from "lucide-react";
 import type {
   Input, MessageQueue, MessageQueueItem, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord,
-  TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings
+  TaskHistoryStatus, TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings
 } from "../../../src/shared/contract.ts";
 import {
+  normalizeTaskHistoryQuery,
   summarizeTaskHistory,
   taskHistoryRanges,
   taskHistoryTrend,
@@ -27,7 +28,6 @@ import {
   appendTaskHistoryPage,
   filterTaskActivities,
   filterTaskByStatus,
-  filterTaskHistory,
   issueLabels,
   queueActionMeta,
   queueActivityPatch,
@@ -173,6 +173,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [filter, setFilter] = useState<Status | "all">("all");
   const [search, setSearch] = useState("");
   const [range, setRange] = useState<TaskHistoryRange>("7d");
+  const [historyQuery, setHistoryQuery] = useState("");
   const [history, setHistory] = useState<TaskHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
@@ -198,6 +199,19 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const queueBusyRef = useRef(false);
   const lastPending = useRef(new Set<string>());
   const online = runtimeStatus === "online";
+  const normalizedHistorySearch = normalizeTaskHistoryQuery(search);
+  const historyStatusFilter: TaskHistoryStatus | "all" =
+    filter === "completed" || filter === "failed" || filter === "interrupted" || filter === "cancelled"
+      ? filter
+      : "all";
+
+  useEffect(() => {
+    const timer = window.setTimeout(
+      () => setHistoryQuery(normalizedHistorySearch),
+      normalizedHistorySearch ? 180 : 0
+    );
+    return () => window.clearTimeout(timer);
+  }, [normalizedHistorySearch]);
 
   useEffect(() => {
     const syncVisibility = () => setPageVisible(!document.hidden);
@@ -288,6 +302,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!visible || view !== "history" || !online || !pageVisible) return;
+    historyMoreRequest.current++;
+    setHistoryLoadingMore(false);
     let disposed = false;
     let running = false;
     const refresh = async (initial = false) => {
@@ -295,7 +311,10 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       running = true;
       if (initial) setHistoryLoading(true);
       try {
-        const next = await apiClient.taskHistory(range);
+        const next = await apiClient.taskHistory(range, {
+          query: historyQuery,
+          status: historyStatusFilter
+        });
         if (disposed) return;
         setHistoryStale(false);
         setHistory(previous => {
@@ -318,7 +337,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [visible, view, online, pageVisible, runtimeBaseUrl, range]);
+  }, [visible, view, online, pageVisible, runtimeBaseUrl, range, historyQuery, historyStatusFilter]);
 
   const bySession = useMemo(() => new Map(rows.map((r) => [r.sessionId, r])), [rows]);
   const expandedRevision = expandedQueue ? bySession.get(expandedQueue)?.queueRevision : undefined;
@@ -365,16 +384,33 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       if (queueRequest.current === request) setQueueDetailLoading(false);
     }
   };
+  const resetHistoryView = () => {
+    historyMoreRequest.current++;
+    setHistoryLoadingMore(false);
+    setHistoryLoading(true);
+    setHistory(null);
+    setHistoryStale(false);
+  };
+  const changeSearch = (value: string) => {
+    if (view === "history" && normalizeTaskHistoryQuery(value) !== historyQuery) resetHistoryView();
+    setSearch(value);
+  };
   const loadMoreHistory = async () => {
     const before = history?.nextBefore;
-    if (!before || historyLoadingMore) return;
-    const request = ++historyMoreRequest.current;
     const requestedRange = range;
+    const requestedQuery = historyQuery;
+    const requestedStatus = historyStatusFilter;
+    if (!before || historyLoadingMore || history.range !== requestedRange
+      || history.query !== requestedQuery || history.status !== requestedStatus) return;
+    const request = ++historyMoreRequest.current;
     setHistoryLoadingMore(true);
     try {
-      const page = await apiClient.taskHistory(requestedRange, before);
+      const page = await apiClient.taskHistory(requestedRange, {
+        before, query: requestedQuery, status: requestedStatus
+      });
       if (historyMoreRequest.current !== request) return;
-      setHistory(current => current?.range === requestedRange && current.nextBefore === before
+      setHistory(current => current?.range === requestedRange && current.query === requestedQuery
+        && current.status === requestedStatus && current.nextBefore === before
         ? appendTaskHistoryPage(current, page)
         : current);
     } catch (error) {
@@ -440,15 +476,27 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   }, [rows, sessions]);
   const historyRows = history?.records ?? [];
   const searchedCurrent = filterTaskActivities(search, sorted);
-  const searchedHistory = filterTaskHistory(search, historyRows);
-  const activeRows: ReadonlyArray<SessionActivity | TaskHistoryRecord> =
-    view === "history" ? searchedHistory : searchedCurrent;
   const shownCurrent = filterTaskByStatus(searchedCurrent, filter);
-  const shownHistory = filterTaskByStatus(searchedHistory, filter);
-  const searchMatchCount = view === "history" ? shownHistory.length : shownCurrent.length;
+  const shownHistory = historyRows;
+  const taskFilterCount = (key: Status | "all") => {
+    if (view !== "history") {
+      return key === "all" ? searchedCurrent.length
+        : searchedCurrent.filter(row => row.status === key).length;
+    }
+    if (!history) return 0;
+    if (key === "all") return history.counts.all;
+    if (key === "completed" || key === "failed" || key === "interrupted" || key === "cancelled") {
+      return history.counts[key];
+    }
+    return 0;
+  };
+  const searchMatchCount = view === "history" ? taskFilterCount(filter) : shownCurrent.length;
   const summary = view === "current" && visible && online && !stale ? summarizeActivity(shownCurrent) : null;
   const historySummary = view === "history" && history ? summarizeTaskHistory(historyRows) : null;
   const searching = Boolean(search.trim());
+  const filterKeys = view === "history"
+    ? ["all", "completed", "failed", "interrupted", "cancelled"] as const
+    : ["all", ...order] as const;
   const trend = useMemo(() => history?.records.length
     ? taskHistoryTrend(history.records, history.range, Date.parse(history.generatedAt))
     : [], [history]);
@@ -688,7 +736,11 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
               <ListTodo size={14} />最近任务
             </button>
             <button aria-pressed={view === "history"}
-              onClick={() => { setView("history"); setFilter("all"); }}>
+              onClick={() => {
+                resetHistoryView();
+                setView("history");
+                setFilter("all");
+              }}>
               <History size={14} />历史与趋势
             </button>
           </div>
@@ -696,17 +748,17 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             <Search size={14} aria-hidden="true" />
             <input type="search" value={search} maxLength={80} aria-label="搜索任务"
               placeholder={view === "history" ? "搜索会话、工作区、任务内容或编排 ID" : "搜索会话、工作区、异常或编排 ID"}
-              onChange={(event) => setSearch(event.target.value)}
+              onChange={(event) => changeSearch(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === "Escape" && search) {
                   event.preventDefault();
                   event.stopPropagation();
-                  setSearch("");
+                  changeSearch("");
                 }
               }} />
             {searching && <span role="status">{searchMatchCount} 个匹配</span>}
             {search && <button type="button" aria-label="清除任务搜索" title="清除搜索"
-              onClick={() => setSearch("")}><X size={13} /></button>}
+              onClick={() => changeSearch("")}><X size={13} /></button>}
           </div>
           {view === "history" && (
             <div className="task-history-controls">
@@ -714,11 +766,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                 {taskHistoryRanges.map(item => (
                   <button key={item.id} aria-pressed={range === item.id} onClick={() => {
                     if (range === item.id) return;
-                    historyMoreRequest.current++;
-                    setHistoryLoadingMore(false);
+                    resetHistoryView();
                     setRange(item.id);
-                    setHistory(null);
-                    setHistoryStale(false);
                   }}>{item.label}</button>
                 ))}
               </div>
@@ -737,10 +786,13 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             </div>
           )}
           <nav aria-label="筛选任务">
-            {(["all", ...order] as const).map((key) => (
-              <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>
-                {key === "all" ? "全部" : labels[key]} {key === "all" ? activeRows.length
-                  : activeRows.filter(r => r.status === key).length}
+            {filterKeys.map((key) => (
+              <button key={key} aria-pressed={filter === key} onClick={() => {
+                if (filter === key) return;
+                if (view === "history") resetHistoryView();
+                setFilter(key);
+              }}>
+                {key === "all" ? "全部" : labels[key]} {taskFilterCount(key)}
               </button>
             ))}
           </nav>
@@ -939,12 +991,9 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             ) : !online && !history ? <p>连接运行时后可读取任务历史。</p>
               : historyLoading && !history ? <p>正在读取任务历史…</p>
               : historyStale && !history ? <p>暂时无法读取任务历史，稍后会自动重试。</p>
-              : shownHistory.length === 0 ? <p>{searching
-                ? (history?.truncated
-                  ? "当前已加载记录中没有符合搜索和筛选条件的任务，可加载更早任务继续查找。"
-                  : "没有符合搜索和筛选条件的历史任务。")
-                : filter === "all"
-                ? "所选时间范围没有已结束的任务。" : "没有符合筛选条件的历史任务。"}</p>
+              : shownHistory.length === 0 ? <p>{searching || filter !== "all"
+                ? "没有符合搜索和筛选条件的历史任务。"
+                : "所选时间范围没有已结束的任务。"}</p>
               : shownHistory.map((r) => {
                 const title = r.promptExcerpt || r.sessionTitle;
                 const context = r.workflowId
@@ -980,9 +1029,13 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
           )}
           <footer>
             <span>{view === "current" ? "每个会话显示最近一次任务"
-              : !history?.records.length ? "所选范围暂无已结束任务"
-                : history.truncated ? `已加载 ${history.records.length} 条，可继续加载更早记录`
-                  : `已显示所选范围内全部 ${history.records.length} 条已结束任务`}</span>
+              : !history ? "正在读取所选范围的历史任务"
+                : !history.records.length ? (searching || filter !== "all"
+                  ? "当前筛选没有已结束任务" : "所选范围暂无已结束任务")
+                  : history.truncated ? `已加载当前筛选的 ${history.records.length} 条，可继续加载更早记录`
+                    : searching || filter !== "all"
+                      ? `已显示当前筛选的全部 ${history.records.length} 条已结束任务`
+                      : `已显示所选范围内全部 ${history.records.length} 条已结束任务`}</span>
             <div className="task-notification-options">
               {window.creaoneHost?.setApprovalNotifications && <label>
                 <input type="checkbox" checked={notify} onChange={(event) => {

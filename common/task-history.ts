@@ -1,4 +1,5 @@
 import type {
+  SessionActivity,
   TaskHistoryRange,
   TaskHistoryRecord,
   TaskHistoryStatus
@@ -11,6 +12,13 @@ export const taskHistoryRanges: ReadonlyArray<{ id: TaskHistoryRange; label: str
 ];
 
 export const TASK_HISTORY_PAGE_SIZE = 200;
+export const TASK_HISTORY_QUERY_MAX = 80;
+
+export const taskIssueLabels: Record<NonNullable<SessionActivity["issue"]>, string> = {
+  interrupted: "运行中断", writes: "写入待核对", steps: "达到步数上限", access: "权限或认证",
+  timeout: "请求超时", network: "网络连接", quota: "额度或限流", context: "上下文限制",
+  workflow: "编排异常", execution: "执行异常"
+};
 
 const hour = 60 * 60 * 1000;
 export const taskHistoryRangeMs: Record<TaskHistoryRange, number> = {
@@ -23,11 +31,27 @@ export function isTaskHistoryRange(value: unknown): value is TaskHistoryRange {
   return value === '24h' || value === '7d' || value === '30d';
 }
 
+export function isTaskHistoryStatus(value: unknown): value is TaskHistoryStatus {
+  return value === 'completed' || value === 'failed' || value === 'interrupted' || value === 'cancelled';
+}
+
+/** 搜索词在前后端共用同一套全角归一化、空白折叠和长度边界。 */
+export function normalizeTaskHistoryQuery(value: string | null | undefined): string {
+  return (value ?? '').normalize('NFKC').trim().replace(/\s+/gu, ' ').slice(0, TASK_HISTORY_QUERY_MAX);
+}
+
+export function taskHistorySearchTerms(query: string): string[] {
+  const normalized = normalizeTaskHistoryQuery(query).toLowerCase();
+  return normalized ? normalized.split(' ') : [];
+}
+
 export interface TaskHistoryCursor {
   range: TaskHistoryRange;
   at: number;
   updatedAt: string;
   id: string;
+  query: string;
+  status: TaskHistoryStatus | 'all';
 }
 
 export function encodeTaskHistoryCursor(cursor: TaskHistoryCursor): string {
@@ -43,12 +67,16 @@ export function parseTaskHistoryCursor(raw: string): TaskHistoryCursor | null {
       || typeof value.at !== 'number' || !Number.isSafeInteger(value.at)
       || !Number.isFinite(new Date(value.at).getTime())
       || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))
-      || typeof value.id !== 'string' || !value.id || value.id.length > 512) return null;
+      || typeof value.id !== 'string' || !value.id || value.id.length > 512
+      || (value.query !== undefined && (typeof value.query !== 'string' || value.query.length > TASK_HISTORY_QUERY_MAX))
+      || (value.status !== undefined && value.status !== 'all' && !isTaskHistoryStatus(value.status))) return null;
     return {
       range: value.range,
       at: value.at,
       updatedAt: new Date(Date.parse(value.updatedAt)).toISOString(),
-      id: value.id
+      id: value.id,
+      query: normalizeTaskHistoryQuery(value.query),
+      status: value.status ?? 'all'
     };
   } catch {
     return null;

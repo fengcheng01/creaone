@@ -212,14 +212,23 @@ const historyRow = (id, offset) => ({
   status: "completed",
   updatedAt: new Date(historyNow - offset * 1000).toISOString()
 });
-const historyPage = (records, extra = {}) => ({
-  range: "7d",
-  from: new Date(historyNow - 7 * 24 * 60 * 60 * 1000).toISOString(),
-  generatedAt: new Date(historyNow).toISOString(),
-  truncated: false,
-  records,
-  ...extra
-});
+const historyPage = (records, extra = {}) => {
+  const counts = { all: records.length, completed: 0, failed: 0, interrupted: 0, cancelled: 0 };
+  for (const record of records) {
+    if (record.status in counts) counts[record.status]++;
+  }
+  return {
+    range: "7d",
+    from: new Date(historyNow - 7 * 24 * 60 * 60 * 1000).toISOString(),
+    generatedAt: new Date(historyNow).toISOString(),
+    query: "",
+    status: "all",
+    counts,
+    truncated: false,
+    records,
+    ...extra
+  };
+};
 
 test("任务历史追加更早一页时去重并保留当前统计时间锚点", () => {
   const currentRecords = Array.from({ length: TASK_HISTORY_PAGE_SIZE }, (_, index) => historyRow("r" + index, index));
@@ -231,6 +240,7 @@ test("任务历史追加更早一页时去重并保留当前统计时间锚点",
   const olderRecords = Array.from({ length: 5 }, (_, index) => historyRow("r" + (index + 200), index + 200));
   const next = appendTaskHistoryPage(current, historyPage([...olderRecords, currentRecords.at(-1)], {
     generatedAt: "2026-12-16T11:00:00.000Z",
+    counts: current.counts,
     truncated: false
   }));
   assert.equal(next.records.length, 205);
@@ -239,6 +249,14 @@ test("任务历史追加更早一页时去重并保留当前统计时间锚点",
   assert.equal(next.generatedAt, "2026-12-16T12:05:00.000Z");
   assert.equal(next.truncated, false);
   assert.equal(next.nextBefore, undefined);
+  assert.deepEqual(next.counts, current.counts);
+
+  const failedPage = historyPage([historyRow("r-failed", 0)], {
+    status: "failed",
+    query: "Maven",
+    counts: { all: 1, completed: 0, failed: 1, interrupted: 0, cancelled: 0 }
+  });
+  assert.equal(appendTaskHistoryPage(current, failedPage), failedPage);
 });
 
 test("后台刷新合并新任务，不丢已加载旧页；首屏完全换一批时回到最新页", () => {
@@ -248,17 +266,19 @@ test("后台刷新合并新任务，不丢已加载旧页；首屏完全换一�
     ...Array.from({ length: 5 }, (_, index) => historyRow("new-" + index, -5 + index)),
     ...currentRecords.slice(0, 195)
   ];
-  const merged = reconcileTaskHistory(current, historyPage(freshRecords, {
+  const newest = historyPage(freshRecords, {
     truncated: true,
     nextBefore: "fresh-cursor",
     generatedAt: "2026-12-16T12:06:00.000Z"
-  }));
+  });
+  const merged = reconcileTaskHistory(current, newest);
   assert.equal(merged.records.length, 210);
   assert.equal(new Set(merged.records.map(row => row.id)).size, 210);
   assert.equal(merged.records[0].id, "new-0");
   assert.equal(merged.generatedAt, "2026-12-16T12:06:00.000Z");
   assert.equal(merged.truncated, true);
   assert.equal(merged.nextBefore, "older-cursor");
+  assert.deepEqual(merged.counts, newest.counts);
 
   const shifted = historyPage(
     Array.from({ length: TASK_HISTORY_PAGE_SIZE }, (_, index) => historyRow("q" + index, index)),

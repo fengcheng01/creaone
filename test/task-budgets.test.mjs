@@ -84,13 +84,22 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
   const record = history.records.find(item => item.turnId === done.turnId);
   assert.equal(record.status, 'completed');
   assert.equal(record.promptExcerpt, '复核');
+  assert.deepEqual(history.counts, { all: 1, completed: 1, failed: 0, interrupted: 0, cancelled: 0 });
   assert.deepEqual(record.usage, {
     elapsedMs: done.elapsedMs, calls: done.calls, inputTokens: done.inputTokens,
     outputTokens: done.outputTokens, partialCalls: done.partialCalls,
     timeLimitMs: done.timeLimitMs, tokenLimit: done.tokenLimit,
   });
+  const searched = await f.api('/activity/history?range=24h&q=' + encodeURIComponent('复核') + '&status=completed');
+  assert.equal(searched.records.length, 1);
+  assert.deepEqual(searched.counts, history.counts);
+  const failed = await f.api('/activity/history?range=24h&q=' + encodeURIComponent('复核') + '&status=failed');
+  assert.equal(failed.records.length, 0);
+  assert.deepEqual(failed.counts, history.counts);
   await f.api('/activity/history?range=bad', undefined, 'GET', 40001);
   await f.api('/activity/history?range=24h&before=not-a-cursor', undefined, 'GET', 40001);
+  await f.api('/activity/history?range=24h&status=running', undefined, 'GET', 40001);
+  await f.api('/activity/history?range=24h&q=' + 'x'.repeat(81), undefined, 'GET', 40001);
   await f.restart();
   assert.deepEqual(await f.usage(), [done]);
   assert.equal((await f.api(config)).taskTimeLimitMinutes, 5);

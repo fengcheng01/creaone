@@ -1439,6 +1439,15 @@ export interface TaskHistory {
   range: TaskHistoryRange;
   from: string;
   generatedAt: string;
+  query: string;
+  status: TaskHistoryStatus | 'all';
+  counts: {
+    all: number;
+    completed: number;
+    failed: number;
+    interrupted: number;
+    cancelled: number;
+  };
   truncated: boolean;
   /** 加载更早记录时原样传给下一次历史查询，不包含任务正文。 */
   nextBefore?: string;

@@ -83,6 +83,9 @@ test('任务历史按范围汇总已结束对话与编排，排除工作流重�
   const day = store.taskHistory('24h', now);
   assert.equal(day.from, new Date(ago(24)).toISOString());
   assert.equal(day.truncated, false);
+  assert.equal(day.query, '');
+  assert.equal(day.status, 'all');
+  assert.deepEqual(day.counts, { all: 5, completed: 2, failed: 2, interrupted: 0, cancelled: 1 });
   assert.deepEqual(day.records.map(row => row.turnId).sort(), ['cancelled', 'done', 'flow-done', 'limited', 'timeout']);
   const done = day.records.find(row => row.turnId === 'done');
   assert.equal(done.status, 'completed');
@@ -133,7 +136,9 @@ test('任务历史按稳定游标分页，每页最多 200 条且不重复不遗
     range: '24h',
     at: now,
     updatedAt: history.records.at(-1).updatedAt,
-    id: history.records.at(-1).id
+    id: history.records.at(-1).id,
+    query: '',
+    status: 'all'
   });
   const older = store.taskHistory('24h', cursor.at, cursor);
   assert.equal(older.records.length, 5);
@@ -195,5 +200,52 @@ test('同时间戳的对话与编排跨页顺序稳定，损坏或跨范围游�
   assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, id: '' })), null);
   assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, at: 'now' })), null);
   assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, at: 1e20 })), null);
+  assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, status: 'running' })), null);
+  assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, query: 'x'.repeat(81) })), null);
   assert.equal(parseTaskHistoryCursor(encodeTaskHistoryCursor({ ...cursor, id: 'x'.repeat(513) })), null);
+});
+
+test('任务历史可在完整时间范围搜索、统计状态分布并按筛选结果稳定分页', t => {
+  const store = fixture(t);
+  const session = store.createSession({ workspaceId: 'personal', title: 'Maven 构建历史' });
+  const now = Date.parse('2026-12-15T12:00:00.000Z');
+  store.transaction(() => {
+    for (let index = 0; index < 205; index++) {
+      appendTurn(store, session.id, 'maven-' + index, 'Maven 任务 ' + index,
+        index === 2 ? 'turn_error' : 'turn_completed',
+        index === 2 ? { message: '权限不足' } : { finishReason: 'stop' },
+        now - index * 1000);
+    }
+  });
+
+  const searched = store.taskHistory('24h', now, undefined, 'ＭＡＶＥＮ');
+  assert.equal(searched.query, 'MAVEN');
+  assert.equal(searched.status, 'all');
+  assert.deepEqual(searched.counts, { all: 205, completed: 204, failed: 1, interrupted: 0, cancelled: 0 });
+  assert.equal(searched.records.length, TASK_HISTORY_PAGE_SIZE);
+  assert.equal(searched.truncated, true);
+  const cursor = parseTaskHistoryCursor(searched.nextBefore);
+  assert.equal(cursor.query, 'MAVEN');
+  assert.equal(cursor.status, 'all');
+  const older = store.taskHistory('24h', cursor.at, cursor, cursor.query, cursor.status);
+  assert.equal(older.records.length, 5);
+  assert.equal(older.truncated, false);
+  assert.equal(older.counts.all, 205);
+  const ids = [...searched.records, ...older.records].map(row => row.id);
+  assert.equal(ids.length, 205);
+  assert.equal(new Set(ids).size, 205);
+  assert.equal(older.records.at(-1).turnId, 'maven-204');
+
+  const failed = store.taskHistory('24h', now, undefined, 'maven', 'failed');
+  assert.deepEqual(failed.counts, searched.counts);
+  assert.equal(failed.records.length, 1);
+  assert.equal(failed.records[0].turnId, 'maven-2');
+  assert.equal(failed.records[0].issue, 'access');
+
+  const byIssue = store.taskHistory('24h', now, undefined, '权限', 'all');
+  assert.equal(byIssue.counts.all, 1);
+  assert.equal(byIssue.records[0].turnId, 'maven-2');
+
+  assert.throws(() => store.taskHistory('24h', cursor.at, cursor, '不同搜索', 'all'), /筛选条件不匹配/u);
+  assert.throws(() => store.taskHistory('24h', cursor.at, cursor, cursor.query, 'failed'), /筛选条件不匹配/u);
 });

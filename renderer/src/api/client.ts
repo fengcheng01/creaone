@@ -118,6 +118,7 @@ import type {
   TaskDispatchedPayload,
   TaskHistory,
   TaskHistoryRange,
+  TaskHistoryStatus,
   TaskMergedPayload,
   TaskProgressPayload,
   TeamBundleConfig,
@@ -428,10 +429,16 @@ class CreaOneApiClient {
     return this.request<SessionActivity[]>(metrics ? "/activity?metrics=1" : "/activity", { signal: AbortSignal.timeout(5000) });
   }
 
-  public taskHistory(range: TaskHistoryRange, before?: string): Promise<TaskHistory> {
-    const query = new URLSearchParams({ range });
-    if (before) query.set("before", before);
-    return this.request<TaskHistory>("/activity/history?" + query.toString(), {
+  public taskHistory(range: TaskHistoryRange, options: {
+    before?: string;
+    query?: string;
+    status?: TaskHistoryStatus | "all";
+  } = {}): Promise<TaskHistory> {
+    const search = new URLSearchParams({ range });
+    if (options.before) search.set("before", options.before);
+    if (options.query) search.set("q", options.query);
+    if (options.status && options.status !== "all") search.set("status", options.status);
+    return this.request<TaskHistory>("/activity/history?" + search.toString(), {
       signal: AbortSignal.timeout(8000)
     });
   }

@@ -12,11 +12,12 @@ import type {
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
-  TaskHistory, TaskHistoryRange, TaskHistoryRecord, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, SessionHandoffSelection,
+  TaskHistory, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, SessionHandoffSelection,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import {
-  TASK_HISTORY_PAGE_SIZE, encodeTaskHistoryCursor, taskHistoryRangeMs, type TaskHistoryCursor,
+  TASK_HISTORY_PAGE_SIZE, encodeTaskHistoryCursor, isTaskHistoryStatus, normalizeTaskHistoryQuery,
+  taskHistoryRangeMs, taskHistorySearchTerms, taskIssueLabels, type TaskHistoryCursor,
 } from '../../common/task-history.ts';
 import { WORKFLOW_INTERRUPTED_MESSAGE } from '../../common/workflow-recovery.ts';
 import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens } from '../shared/context-window.ts';
@@ -219,6 +220,12 @@ function mcpValue({ configJson, enabled, ...row }: McpRow): McpServer {
 export class Store extends DatabaseConnection {
   constructor(home: string, secondary = false) {
     super(home, secondary ? undefined : migrate);
+    this.db.function('creaone_norm', { deterministic: true }, value =>
+      typeof value === 'string' ? value.normalize('NFKC').toLowerCase() : '');
+    this.db.function('creaone_issue_label', { deterministic: true }, (message, workflow) => {
+      const issue = activityIssue(typeof message === 'string' ? message : null, Number(workflow) === 1);
+      return issue ? taskIssueLabels[issue] : '';
+    });
   }
 
   workspaces() {
@@ -849,133 +856,202 @@ export class Store extends DatabaseConnection {
   }
 
   // 任务历史只返回已结束任务，排除工具日志、错误原文、命令和本机路径。
-  taskHistory(range: TaskHistoryRange, at = Date.now(), before?: TaskHistoryCursor): TaskHistory {
+  taskHistory(
+    range: TaskHistoryRange,
+    at = Date.now(),
+    before?: TaskHistoryCursor,
+    query = '',
+    status: TaskHistoryStatus | 'all' = 'all'
+  ): TaskHistory {
+    if (status !== 'all' && !isTaskHistoryStatus(status)) throw new ApiError(40001, '任务历史状态筛选无效');
+    const normalizedQuery = normalizeTaskHistoryQuery(query);
     if (before && before.range !== range) throw new ApiError(40001, '任务历史分页范围不匹配');
+    if (before && (before.query !== normalizedQuery || before.status !== status)) {
+      throw new ApiError(40001, '任务历史分页筛选条件不匹配');
+    }
     const limit = TASK_HISTORY_PAGE_SIZE;
     const fromMs = at - taskHistoryRangeMs[range];
     const from = new Date(fromMs).toISOString();
     const generatedAt = new Date(at).toISOString();
-    const records: TaskHistoryRecord[] = [];
-    const workflowCursor = before
-      ? 'AND (w.updated_at < ? OR (w.updated_at = ? AND w.id < ?))'
-      : '';
-    type WorkflowHistoryRow = {
-      workflowId: string; sessionId: string; sessionTitle: string; workspaceName: string;
-      turnId: string; prompt: string | null; workflowStatus: WorkflowRunStatus; round: number;
-      message: string | null; updatedAt: string; usageJson: string | null;
-    };
-    const workflows = this.all<WorkflowHistoryRow>(`
-      SELECT w.id AS workflowId, w.session_id AS sessionId, s.title AS sessionTitle,
-        ws.name AS workspaceName, w.turn_id AS turnId, substr(w.prompt, 1, 4096) AS prompt,
-        w.status AS workflowStatus, w.round AS round, w.error_message AS message,
-        w.updated_at AS updatedAt, tu.usage_json AS usageJson
-      FROM workflow_runs w
-      JOIN sessions s ON s.id=w.session_id
-      JOIN workspaces ws ON ws.id=s.workspace_id
-      LEFT JOIN task_usage tu ON tu.session_id=w.session_id AND tu.turn_id=w.turn_id
-      WHERE w.status IN ('completed','halted','failed','cancelled') AND w.updated_at>=? AND w.updated_at<=?
-        ${workflowCursor}
-      ORDER BY w.updated_at DESC, w.id DESC LIMIT ?`,
-    from, generatedAt, ...(before ? [before.updatedAt, before.updatedAt, before.id] : []), limit + 1);
-    for (const row of workflows) {
-      const interrupted = row.message === interruptedWorkflow;
-      const status: TaskHistoryRecord['status'] = row.workflowStatus === 'completed' ? 'completed'
-        : row.workflowStatus === 'cancelled' ? (interrupted ? 'interrupted' : 'cancelled') : 'failed';
-      const issue = status === 'interrupted' ? 'interrupted'
-        : status === 'failed' ? activityIssue(row.message, true) : undefined;
-      const usage = activityUsage(row.usageJson);
-      records.push({
-        id: row.workflowId, sessionId: row.sessionId, sessionTitle: row.sessionTitle,
-        workspaceName: row.workspaceName, promptExcerpt: promptExcerpt(row.prompt), turnId: row.turnId,
-        status, updatedAt: row.updatedAt, workflowId: row.workflowId, workflowStatus: row.workflowStatus,
-        round: row.round, ...(issue ? { issue } : {}), ...(usage ? { usage } : {})
-      });
+    const searchTerms = taskHistorySearchTerms(normalizedQuery);
+    const historyColumns = [
+      'id', 'sessionId', 'sessionTitle', 'workspaceName', 'turnId', 'prompt', 'status',
+      'updatedAt', 'usageJson', 'workflowId', 'workflowStatus', 'round', 'message',
+      'eventType', 'interrupted', 'limited'
+    ].join(', ');
+    const workflowSearchText = `creaone_norm(
+      COALESCE(sessionTitle, '') || char(10) || COALESCE(workspaceName, '') ||
+      char(10) || COALESCE(prompt, '') || char(10) || COALESCE(workflowId, '') ||
+      char(10) || CASE
+        WHEN status='interrupted' THEN '运行中断'
+        WHEN status='failed' THEN creaone_issue_label(message, 1)
+        ELSE ''
+      END
+    )`;
+    const turnSearchText = `creaone_norm(
+      COALESCE(sessionTitle, '') || char(10) || COALESCE(workspaceName, '') ||
+      char(10) || COALESCE(prompt, '') ||
+      char(10) || CASE
+        WHEN status='interrupted' THEN '运行中断'
+        WHEN status='failed' AND limited=1 THEN '达到步数上限'
+        WHEN status='failed' THEN creaone_issue_label(message, 0)
+        ELSE ''
+      END
+    )`;
+    const taskHistoryCte = searchTerms.length
+      ? `task_history AS (
+          SELECT ${historyColumns}, ${workflowSearchText} AS searchText FROM workflow_history
+          UNION ALL
+          SELECT ${historyColumns}, ${turnSearchText} AS searchText FROM turn_history
+        )`
+      : `task_history AS (
+          SELECT ${historyColumns} FROM workflow_history
+          UNION ALL
+          SELECT ${historyColumns} FROM turn_history
+        )`;
+    const historyCte = `
+      WITH workflow_history AS (
+        SELECT w.id AS id, w.session_id AS sessionId, s.title AS sessionTitle,
+          ws.name AS workspaceName, w.turn_id AS turnId, substr(w.prompt, 1, 4096) AS prompt,
+          CASE
+            WHEN w.status='completed' THEN 'completed'
+            WHEN w.status='cancelled' THEN CASE WHEN w.error_message=? THEN 'interrupted' ELSE 'cancelled' END
+            ELSE 'failed'
+          END AS status,
+          w.updated_at AS updatedAt, tu.usage_json AS usageJson,
+          w.id AS workflowId, w.status AS workflowStatus, w.round AS round,
+          w.error_message AS message, NULL AS eventType, NULL AS interrupted, NULL AS limited
+        FROM workflow_runs w
+        JOIN sessions s ON s.id=w.session_id
+        JOIN workspaces ws ON ws.id=s.workspace_id
+        LEFT JOIN task_usage tu ON tu.session_id=w.session_id AND tu.turn_id=w.turn_id
+        WHERE w.status IN ('completed','halted','failed','cancelled')
+          AND w.updated_at>=? AND w.updated_at<=?
+      ),
+      turn_candidates AS (
+        SELECT e.session_id AS sessionId, s.title AS sessionTitle, ws.name AS workspaceName,
+          json_extract(e.payload_json, '$.turnId') AS turnId, e.type AS eventType,
+          e.payload_json ->> '$.finishReason' AS finishReason,
+          CASE WHEN COALESCE(json_extract(e.payload_json, '$.interrupted'), 0) NOT IN (0,'0','false','')
+            THEN 1 ELSE 0 END AS interrupted,
+          CASE WHEN COALESCE(json_extract(e.payload_json, '$.stepLimitReached'), 0) NOT IN (0,'0','false','')
+            THEN 1 ELSE 0 END AS limited,
+          e.payload_json ->> '$.message' AS message, e.created_at AS updatedAt,
+          tu.usage_json AS usageJson,
+          (e.session_id || ':' || json_extract(e.payload_json, '$.turnId')) AS recordId,
+          (SELECT substr(json_extract(um.payload_json, '$.content'), 1, 4096) FROM events um
+            WHERE um.session_id=e.session_id AND um.type='user_message' AND json_valid(um.payload_json)
+              AND json_extract(um.payload_json, '$.turnId')=json_extract(e.payload_json, '$.turnId')
+            ORDER BY um.seq DESC LIMIT 1) AS prompt
+        FROM events e
+        JOIN sessions s ON s.id=e.session_id
+        JOIN workspaces ws ON ws.id=s.workspace_id
+        LEFT JOIN task_usage tu ON tu.session_id=e.session_id
+          AND tu.turn_id=json_extract(e.payload_json, '$.turnId')
+        WHERE e.type IN ('turn_completed','turn_error') AND e.created_at>=? AND e.created_at<=?
+          AND json_valid(e.payload_json)
+          AND typeof(json_extract(e.payload_json, '$.turnId'))='text'
+          AND e.seq = (
+            SELECT max(latest.seq) FROM events latest
+            WHERE latest.session_id=e.session_id
+              AND latest.type IN ('turn_completed','turn_error')
+              AND json_valid(latest.payload_json)
+              AND json_extract(latest.payload_json, '$.turnId')=json_extract(e.payload_json, '$.turnId')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM workflow_runs w WHERE w.session_id=e.session_id
+              AND w.turn_id=json_extract(e.payload_json, '$.turnId')
+          )
+      ),
+      turn_history AS (
+        SELECT recordId AS id, sessionId, sessionTitle, workspaceName, turnId, prompt,
+          CASE
+            WHEN eventType='turn_completed' THEN CASE
+              WHEN finishReason='aborted' THEN 'cancelled'
+              WHEN limited=1 THEN 'failed'
+              ELSE 'completed'
+            END
+            WHEN interrupted=1 THEN 'interrupted'
+            ELSE 'failed'
+          END AS status,
+          updatedAt, usageJson, NULL AS workflowId, NULL AS workflowStatus, NULL AS round,
+          message, eventType, interrupted, limited
+        FROM turn_candidates
+      ),
+      ${taskHistoryCte}
+    `;
+    const cteParams = [interruptedWorkflow, from, generatedAt, from, generatedAt];
+    const searchWhere = searchTerms.map(() => 'AND instr(searchText, ?) > 0').join(' ');
+    const countRows = this.all<{ status: TaskHistoryStatus; count: number }>(`
+      ${historyCte}
+      SELECT status, count(*) AS count
+      FROM task_history
+      WHERE 1=1 ${searchWhere}
+      GROUP BY status`,
+    ...cteParams, ...searchTerms);
+    const counts = { all: 0, completed: 0, failed: 0, interrupted: 0, cancelled: 0 };
+    for (const row of countRows) {
+      if (!isTaskHistoryStatus(row.status)) continue;
+      counts[row.status] = Number(row.count);
     }
+    counts.all = counts.completed + counts.failed + counts.interrupted + counts.cancelled;
 
-    type TurnHistoryRow = {
-      eventId: string; sessionId: string; sessionTitle: string; workspaceName: string;
-      turnId: string; eventType: string; finishReason: string | null; interrupted: number | null;
-      limited: number | null; message: string | null; prompt: string | null;
-      updatedAt: string; usageJson: string | null; recordId: string;
+    type HistoryRow = {
+      id: string; sessionId: string; sessionTitle: string; workspaceName: string;
+      turnId: string; prompt: string | null; status: TaskHistoryStatus; updatedAt: string;
+      usageJson: string | null; workflowId: string | null; workflowStatus: WorkflowRunStatus | null;
+      round: number | null; message: string | null; eventType: string | null;
+      interrupted: number | null; limited: number | null;
     };
-    const turnCursor = before
-      ? `AND (e.created_at < ? OR (e.created_at = ? AND
-          (e.session_id || ':' || json_extract(e.payload_json, '$.turnId')) < ?))`
+    const statusWhere = status === 'all' ? '' : 'AND status=?';
+    const cursorWhere = before
+      ? 'AND (updatedAt < ? OR (updatedAt = ? AND id < ?))'
       : '';
-    const turns = this.all<TurnHistoryRow>(`
-      SELECT e.id AS eventId, e.session_id AS sessionId, s.title AS sessionTitle,
-        ws.name AS workspaceName, json_extract(e.payload_json, '$.turnId') AS turnId,
-        e.type AS eventType, e.payload_json ->> '$.finishReason' AS finishReason,
-        e.payload_json ->> '$.interrupted' AS interrupted,
-        e.payload_json ->> '$.stepLimitReached' AS limited,
-        e.payload_json ->> '$.message' AS message, e.created_at AS updatedAt,
-        tu.usage_json AS usageJson,
-        (e.session_id || ':' || json_extract(e.payload_json, '$.turnId')) AS recordId,
-        (SELECT substr(json_extract(um.payload_json, '$.content'), 1, 4096) FROM events um
-          WHERE um.session_id=e.session_id AND um.type='user_message' AND json_valid(um.payload_json)
-            AND json_extract(um.payload_json, '$.turnId')=json_extract(e.payload_json, '$.turnId')
-          ORDER BY um.seq DESC LIMIT 1) AS prompt
-      FROM events e
-      JOIN sessions s ON s.id=e.session_id
-      JOIN workspaces ws ON ws.id=s.workspace_id
-      LEFT JOIN task_usage tu ON tu.session_id=e.session_id
-        AND tu.turn_id=json_extract(e.payload_json, '$.turnId')
-      WHERE e.type IN ('turn_completed','turn_error') AND e.created_at>=? AND e.created_at<=? AND json_valid(e.payload_json)
-        AND typeof(json_extract(e.payload_json, '$.turnId'))='text'
-        AND e.seq = (
-          SELECT max(latest.seq) FROM events latest
-          WHERE latest.session_id=e.session_id
-            AND latest.type IN ('turn_completed','turn_error')
-            AND json_valid(latest.payload_json)
-            AND json_extract(latest.payload_json, '$.turnId')=json_extract(e.payload_json, '$.turnId')
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM workflow_runs w WHERE w.session_id=e.session_id
-            AND w.turn_id=json_extract(e.payload_json, '$.turnId')
-        )
-        ${turnCursor}
-      ORDER BY e.created_at DESC, recordId DESC LIMIT ?`,
-    from, generatedAt, ...(before ? [before.updatedAt, before.updatedAt, before.id] : []), limit + 1);
-    const seen = new Set<string>();
-    for (const row of turns) {
-      const key = row.sessionId + '\0' + row.turnId;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      let status: TaskHistoryRecord['status'];
-      if (row.eventType === 'turn_completed') {
-        status = row.finishReason === 'aborted' ? 'cancelled' : row.limited ? 'failed' : 'completed';
-      } else {
-        status = row.interrupted ? 'interrupted' : 'failed';
-      }
-      const issue = status === 'interrupted' ? 'interrupted'
-        : status !== 'failed' ? undefined
-          : row.limited ? 'steps' : activityIssue(row.message, false);
+    const rows = this.all<HistoryRow>(`
+      ${historyCte}
+      SELECT ${historyColumns}
+      FROM task_history
+      WHERE 1=1 ${statusWhere} ${searchWhere} ${cursorWhere}
+      ORDER BY updatedAt DESC, id DESC
+      LIMIT ?`,
+    ...cteParams,
+    ...(status === 'all' ? [] : [status]),
+    ...searchTerms,
+    ...(before ? [before.updatedAt, before.updatedAt, before.id] : []),
+    limit + 1);
+    const truncated = rows.length > limit;
+    const pageRows = rows.slice(0, limit);
+    const records: TaskHistoryRecord[] = pageRows.map(row => {
+      const workflow = Boolean(row.workflowId);
+      const issue = row.status === 'interrupted' ? 'interrupted'
+        : row.status !== 'failed' ? undefined
+          : !workflow && row.limited ? 'steps' : activityIssue(row.message, workflow);
       const usage = activityUsage(row.usageJson);
-      records.push({
-        id: row.sessionId + ':' + row.turnId, sessionId: row.sessionId,
-        sessionTitle: row.sessionTitle, workspaceName: row.workspaceName,
-        promptExcerpt: promptExcerpt(row.prompt), turnId: row.turnId, status,
-        updatedAt: row.updatedAt, ...(issue ? { issue } : {}), ...(usage ? { usage } : {})
-      });
-    }
-    records.sort((left, right) => {
-      const leftAt = Date.parse(left.updatedAt);
-      const rightAt = Date.parse(right.updatedAt);
-      const byTime = (Number.isFinite(rightAt) ? rightAt : 0) - (Number.isFinite(leftAt) ? leftAt : 0);
-      if (byTime) return byTime;
-      return left.id === right.id ? 0 : left.id < right.id ? 1 : -1;
+      return {
+        id: row.id,
+        sessionId: row.sessionId,
+        sessionTitle: row.sessionTitle,
+        workspaceName: row.workspaceName,
+        promptExcerpt: promptExcerpt(row.prompt),
+        turnId: row.turnId,
+        status: row.status,
+        updatedAt: row.updatedAt,
+        ...(row.workflowId && row.workflowStatus ? {
+          workflowId: row.workflowId, workflowStatus: row.workflowStatus, round: row.round ?? 0
+        } : {}),
+        ...(issue ? { issue } : {}),
+        ...(usage ? { usage } : {})
+      };
     });
-    const truncated = records.length > limit;
-    const page = records.slice(0, limit);
-    const last = page.at(-1);
     const history: TaskHistory = {
-      range, from, generatedAt,
-      truncated,
-      records: page
+      range, from, generatedAt, query: normalizedQuery, status, counts,
+      truncated, records
     };
+    const last = pageRows.at(-1);
     if (truncated && last) {
       history.nextBefore = encodeTaskHistoryCursor({
-        range, at, updatedAt: last.updatedAt, id: last.id
+        range, at, updatedAt: last.updatedAt, id: last.id,
+        query: normalizedQuery, status
       });
     }
     return history;

@@ -22,7 +22,10 @@ import type {
   ApiResponse, ArtifactPreview, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig,
   SessionStats, StreamEvents, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
 } from '../shared/contract.ts';
-import { isTaskHistoryRange, parseTaskHistoryCursor } from '../../common/task-history.ts';
+import {
+  TASK_HISTORY_QUERY_MAX, isTaskHistoryRange, isTaskHistoryStatus, normalizeTaskHistoryQuery,
+  parseTaskHistoryCursor
+} from '../../common/task-history.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
@@ -744,11 +747,16 @@ export async function startRuntime({
     if (method === 'GET' && resource === 'activity' && id === 'history' && count === 2) {
       const range = url.searchParams.get('range') ?? '7d';
       if (!isTaskHistoryRange(range)) throw badRequest();
+      const rawQuery = url.searchParams.get('q') ?? '';
+      if (rawQuery.length > TASK_HISTORY_QUERY_MAX) throw badRequest();
+      const query = normalizeTaskHistoryQuery(rawQuery);
+      const status = url.searchParams.get('status') ?? 'all';
+      if (status !== 'all' && !isTaskHistoryStatus(status)) throw badRequest();
       const before = url.searchParams.get('before');
-      if (before === null) return send(res, store.taskHistory(range));
+      if (before === null) return send(res, store.taskHistory(range, Date.now(), undefined, query, status));
       const cursor = parseTaskHistoryCursor(before);
-      if (!cursor || cursor.range !== range) throw badRequest();
-      return send(res, store.taskHistory(range, cursor.at, cursor));
+      if (!cursor || cursor.range !== range || cursor.query !== query || cursor.status !== status) throw badRequest();
+      return send(res, store.taskHistory(range, cursor.at, cursor, query, status));
     }
 
     if (resource === 'workspaces') {

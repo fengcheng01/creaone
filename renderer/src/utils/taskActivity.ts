@@ -1,4 +1,6 @@
-import { TASK_HISTORY_PAGE_SIZE } from "../../../common/task-history.ts";
+import {
+  TASK_HISTORY_PAGE_SIZE, taskHistorySearchTerms, taskIssueLabels
+} from "../../../common/task-history.ts";
 import type {
   MessageQueue, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord
 } from "../../../src/shared/contract.ts";
@@ -12,11 +14,7 @@ export function taskActivityPollInterval(panelOpen: boolean, hasEventChannel: bo
   return hasEventChannel ? null : TASK_ACTIVITY_FALLBACK_POLL_MS;
 }
 
-export const issueLabels: Record<NonNullable<SessionActivity["issue"]>, string> = {
-  interrupted: "运行中断", writes: "写入待核对", steps: "达到步数上限", access: "权限或认证",
-  timeout: "请求超时", network: "网络连接", quota: "额度或限流", context: "上下文限制",
-  workflow: "编排异常", execution: "执行异常"
-};
+export const issueLabels = taskIssueLabels;
 
 export const taskStatusLabels: Record<SessionActivity["status"], string> = {
   pending: "待确认", running: "运行中", paused: "已暂停", interrupted: "已中断",
@@ -28,7 +26,7 @@ type TaskActivitySearchRow = SessionActivity & {
 };
 
 function taskSearchTerms(query: string) {
-  return query.normalize("NFKC").toLowerCase().split(/\s+/u).filter(Boolean);
+  return taskHistorySearchTerms(query);
 }
 
 function taskSearchMatches(terms: readonly string[], values: ReadonlyArray<string | undefined>) {
@@ -142,9 +140,13 @@ function sortTaskHistory(records: readonly TaskHistoryRecord[]) {
   });
 }
 
+function sameTaskHistoryView(left: TaskHistory, right: TaskHistory) {
+  return left.range === right.range && left.query === right.query && left.status === right.status;
+}
+
 /** 把下一页更早的历史追加到当前列表，保留当前范围的统计时间锚点。 */
 export function appendTaskHistoryPage(current: TaskHistory, page: TaskHistory): TaskHistory {
-  if (current.range !== page.range) return page;
+  if (!sameTaskHistoryView(current, page)) return page;
   const seen = new Set(current.records.map(record => record.id));
   const records = [
     ...current.records,
@@ -154,6 +156,9 @@ export function appendTaskHistoryPage(current: TaskHistory, page: TaskHistory): 
     range: current.range,
     from: current.from,
     generatedAt: current.generatedAt,
+    query: current.query,
+    status: current.status,
+    counts: page.counts,
     truncated: page.truncated,
     records
   };
@@ -166,7 +171,7 @@ export function appendTaskHistoryPage(current: TaskHistory, page: TaskHistory): 
  * 第一页与现有记录没有重叠时无法确认中间没有缺口，回到最新一页。
  */
 export function reconcileTaskHistory(current: TaskHistory | null, newest: TaskHistory): TaskHistory {
-  if (!current || current.range !== newest.range || current.records.length <= TASK_HISTORY_PAGE_SIZE) {
+  if (!current || !sameTaskHistoryView(current, newest) || current.records.length <= TASK_HISTORY_PAGE_SIZE) {
     return newest;
   }
   const newestIds = new Set(newest.records.map(record => record.id));
@@ -176,6 +181,9 @@ export function reconcileTaskHistory(current: TaskHistory | null, newest: TaskHi
     range: current.range,
     from: newest.from,
     generatedAt: newest.generatedAt,
+    query: newest.query,
+    status: newest.status,
+    counts: newest.counts,
     truncated: current.truncated,
     records: sortTaskHistory([...newest.records, ...older])
   };
