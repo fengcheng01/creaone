@@ -1299,6 +1299,7 @@ export interface BrowserPageHeading {
 export interface BrowserPageLink {
   text: string;
   url: string;
+  offset: number | null;
 }
 
 export interface BrowserPageMatch {

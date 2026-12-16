@@ -286,8 +286,56 @@ test('页面读取使用浏览器解析后的链接并单独返回当前视口�
     '[输入框] 状态',
   ].join('\n'));
   assert.deepEqual(page.headings, [{ text: '当前问题', level: 2, offset: 6 }]);
-  assert.deepEqual(page.links, [{ text: '打开详情', url: 'https://example.test/base/issues/42' }]);
+  assert.deepEqual(page.links, [{ text: '打开详情', url: 'https://example.test/base/issues/42', offset: 24 }]);
   assert.equal(page.nextOffset, null);
+});
+
+test('链接偏移按 Unicode 字符定位，并可在同一快照中读取所在段落', async () => {
+  const nodes = [
+    { nodeId: 'intro', backendDOMNodeId: 1, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '开头🙂' } },
+    { nodeId: 'link', backendDOMNodeId: 2, ignored: false,
+      role: { value: 'link' }, name: { value: '打开详情' } },
+    { nodeId: 'link-text', parentId: 'link', backendDOMNodeId: 3, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '打开详情' } },
+    { nodeId: 'root', childIds: ['intro', 'link', 'link-text'], ignored: true },
+  ];
+  const boxes = new Map([
+    [1, border(20, 40, 220, 28)], [2, border(20, 80, 220, 28)],
+  ]);
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: boxes.get(params.backendNodeId) } };
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'link-2' } };
+    if (method === 'Runtime.callFunctionOn') return { result: { value: 'https://example.test/details/2' } };
+    if (method === 'Runtime.releaseObject') return {};
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const snapshot = await collectPageSnapshot(send, { url: 'https://example.test/', title: '链接' });
+  assert.deepEqual(snapshot.links, [{ text: '打开详情', url: 'https://example.test/details/2', offset: 4 }]);
+  assert.equal(Array.from(snapshot.text).slice(4).join(''), '[链接] 打开详情');
+  const context = pageContentFromSnapshot(snapshot, { offset: snapshot.links[0].offset, maxChars: 500 }, 'snapshot-1');
+  assert.match(context.text, /^\[链接\] 打开详情/u);
+});
+
+test('链接超出正文采集上限时保留地址但偏移为 null', async () => {
+  const nodes = [
+    { backendDOMNodeId: 1, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '甲'.repeat(200_001) } },
+    { backendDOMNodeId: 2, ignored: false, role: { value: 'link' }, name: { value: '较远链接' } },
+  ];
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 40, 220, 28) } };
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'link-2' } };
+    if (method === 'Runtime.callFunctionOn') return { result: { value: 'https://example.test/far' } };
+    if (method === 'Runtime.releaseObject') return {};
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const snapshot = await collectPageSnapshot(send, { url: 'https://example.test/', title: '长文' });
+  assert.deepEqual(snapshot.links, [{ text: '较远链接', url: 'https://example.test/far', offset: null }]);
 });
 
 test('标题偏移按 Unicode 字符定位，并可在同一快照中直接续读章节', async () => {

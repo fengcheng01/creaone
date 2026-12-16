@@ -178,7 +178,12 @@ async function verifyBrowserHost() {
     snapshotId: content.snapshotId, offset: content.headings[0].offset, maxChars: 500,
   });
   assert.match(headingPage.text, /^## 当前问题/u);
-  assert.ok(content.links.some(link => link.text === '查看详情' && link.url === base + '/issues/42'));
+  const detailLink = content.links.find(link => link.text === '查看详情' && link.url === base + '/issues/42');
+  assert.ok(Number.isInteger(detailLink.offset), JSON.stringify(content.links));
+  const linkPage = await host.read('one', 'work', {
+    snapshotId: content.snapshotId, offset: detailLink.offset, maxChars: 500,
+  });
+  assert.match(linkPage.text, /^\[链接\] 查看详情/u);
   assert.ok(!content.links.some(link => link.text === '危险链接'));
   assert.ok(content.totalChars > 0 && content.nextOffset === null);
   const withValues = await host.read('one', 'work', { maxChars: 500, includeValues: true });

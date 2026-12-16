@@ -1416,6 +1416,14 @@ macOS arm64 打包版、隔离数据、托盘低内存延迟 300 秒的一次采
 
 后端 `535` 项测试中 `531` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `209` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟、真实 Electron Chromium 实窗验证和 `git diff --check` 通过。真实页面使用本地测试页，未访问真实外部站点，Windows 桌面未实测。
 
+## 2026-12-16 工作浏览器链接偏移与段落定位
+
+- `browser_read` 的 `links` 现在包含 `offset`。偏移指向正文快照中该链接 Markdown 行的起点，与 `text`、标题偏移、`nextOffset` 和关键词匹配使用相同的 Unicode 字符计数基准。中文与 emoji 之前的正文不会让偏移按 UTF-16 代码单元或字节错位；Agent 可把链接偏移与同一个 `snapshotId` 传给 `browser_read`，直接读取链接所在段落及后续内容。
+- 链接仍按浏览器解析后的 HTTP(S) 地址返回，并按文本与地址去重。相同文字指向不同地址时会分别保留，各有自己的偏移。链接位于 `200,000` 字符正文采集上限之外时仍保留安全地址，`offset` 明确返回 `null`，不会给出无法从当前快照读取的位置。
+- [浏览器回归](../test/browser-cdp.test.mjs)覆盖 emoji 之前的链接偏移、同一快照按偏移续读，以及超限链接保留地址但偏移为空；[浏览器工具回归](../test/browser.test.mjs)同步核对新字段。[Electron 实窗脚本](../scripts/verify-browser-host.mjs)在真实页面取得详情链接偏移后用同一 `snapshotId` 跳转，确认返回正文从对应链接行开始。
+
+后端 `537` 项测试中 `533` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `209` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟、真实 Electron Chromium 实窗验证和 `git diff --check` 通过。真实页面使用本地测试页，未访问真实外部站点，Windows 桌面未实测。
+
 ## 初次评估与验收标准
 
 CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑。下表保留改版前发现的问题和验收标准，最新进度见上表。

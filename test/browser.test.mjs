@@ -169,7 +169,7 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
   assert.match(read.output.text, /项目详情/u);
   assert.equal(read.output.matchCount, 1);
   assert.equal(read.output.matches[0].snippet, '# 项目详情\n修复登录问题');
-  assert.deepEqual(read.output.links, [{ text: '详情', url: 'https://example.test/issue/42' }]);
+  assert.deepEqual(read.output.links, [{ text: '详情', url: 'https://example.test/issue/42', offset: null }]);
   const actions = results.filter(event => event.toolName === 'browser_act');
   assert.equal(actions[0].ok, true);
   assert.match(actions[1].summary, /stale_observation/u);

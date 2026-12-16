@@ -432,18 +432,20 @@ export async function collectPageSnapshot(
   }
   const links: BrowserPageLink[] = [];
   const seenLinks = new Set<string>();
-  const linkBlocks = blocks.filter(block => block.kind === 'link' && block.backendNodeId !== undefined).slice(0, 120);
-  const described = await mapInBatches(linkBlocks, 16, async block => {
+  const linkEntries = blocks.flatMap((block, index) =>
+    block.kind === 'link' && block.backendNodeId !== undefined ? [{ block, index }] : []).slice(0, 120);
+  const described = await mapInBatches(linkEntries, 16, async ({ block }) => {
     const href = await resolvedHref(send, block.backendNodeId!);
     if (!href) return undefined;
     return isHttpUrl(href) ? { text: block.text.replace(/^\[链接\] /u, ''), url: href } : undefined;
   });
-  for (const link of described) {
+  for (const [position, link] of described.entries()) {
     if (!link) continue;
     const key = `${link.url}\0${link.text}`;
     if (seenLinks.has(key)) continue;
     seenLinks.add(key);
-    links.push(link);
+    const offset = lineOffsets[linkEntries[position].index];
+    links.push({ ...link, offset: offset < capturedChars ? offset : null });
     if (links.length >= 80) break;
   }
   return {
