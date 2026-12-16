@@ -11,7 +11,7 @@ import type {
   WorkflowRecoveryCheck, WorkflowRecoveryOutcome, WorkflowRecoveryRecord, WorkflowReviewRound,
   WorkflowReviewAttempt,
   WorkflowRun, WorkflowRunMode, WorkflowRunStatus, WorkflowStageRecord, WorkflowStageReviewResult, WorkflowStartInput,
-  WorkflowTraceEntry, WorkflowWorkspaceFingerprint, WorkflowAttachmentRef,
+  WorkflowTraceEntry, WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, WorkflowAttachmentRef,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles } from '../shared/orchestration-profile.ts';
@@ -94,21 +94,25 @@ async function digestRegularFile(target: string, expectedSize?: number) {
   }
 }
 
+type WorkspaceFingerprintCapture =
+  | { fingerprint: WorkflowWorkspaceFingerprint; reason?: string }
+  | { fingerprint?: undefined; reason: string };
+
 /**
  * 汇总工作区源文件的路径、类型与内容摘要，用于判断只读审测后是否有人改动。
- * 跳过依赖和运行时目录；超出扫描上限或遇到无法读取的条目时返回 null，恢复时按“无法确认”处理。
+ * 跳过依赖和运行时目录；超出扫描上限或遇到无法读取的条目时返回可持久化的具体原因。
  */
-async function captureWorkspaceFingerprint(rootPath: string | null): Promise<WorkflowWorkspaceFingerprint | null> {
-  if (!rootPath) return null;
+async function captureWorkspaceFingerprint(rootPath: string | null): Promise<WorkspaceFingerprintCapture> {
+  if (!rootPath) return { reason: '未配置工作区目录' };
   const summary = createHash('sha256');
   let files = 0;
   let bytes = 0;
-  const walk = async (directory: string, prefix: string): Promise<boolean> => {
+  const walk = async (directory: string, prefix: string): Promise<string | undefined> => {
     let entries;
     try {
       entries = await readdir(directory, { withFileTypes: true });
     } catch {
-      return false;
+      return '存在无法读取的工作区目录';
     }
     entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
     for (const entry of entries) {
@@ -117,42 +121,131 @@ async function captureWorkspaceFingerprint(rootPath: string | null): Promise<Wor
       const relative = prefix ? prefix + '/' + entry.name : entry.name;
       const target = join(directory, entry.name);
       if (entry.isDirectory()) {
-        if (!(await walk(target, relative))) return false;
+        const failure = await walk(target, relative);
+        if (failure) return failure;
       } else if (entry.isSymbolicLink()) {
         let link;
         try {
           link = await readlink(target);
         } catch {
-          return false;
+          return '存在无法读取的符号链接';
         }
         files += 1;
-        if (files > workspaceFingerprintLimits.files) return false;
+        if (files > workspaceFingerprintLimits.files) {
+          return `超过 ${workspaceFingerprintLimits.files} 个文件的扫描上限`;
+        }
         summary.update('link\0' + relative + '\0' + link + '\n');
       } else if (entry.isFile()) {
         const info = fileInfo(target);
-        if (!info || !info.isFile()) return false;
+        if (!info || !info.isFile()) return '存在无法读取的工作区文件';
         bytes += info.size;
         files += 1;
-        if (files > workspaceFingerprintLimits.files || bytes > workspaceFingerprintLimits.bytes) return false;
+        if (files > workspaceFingerprintLimits.files) {
+          return `超过 ${workspaceFingerprintLimits.files} 个文件的扫描上限`;
+        }
+        if (bytes > workspaceFingerprintLimits.bytes) {
+          return `超过 ${Math.floor(workspaceFingerprintLimits.bytes / 1024 / 1024)} MiB 的扫描上限`;
+        }
         const digest = await digestRegularFile(target, info.size);
-        if (!digest) return false;
+        if (!digest) return '存在无法读取或读取期间发生变化的工作区文件';
         summary.update('file\0' + relative + '\0' + (digest.mode & 0o7777).toString(8) + '\0' +
           digest.size + '\0' + digest.sha256 + '\n');
       } else {
-        return false;
+        return '工作区包含无法核验的特殊文件';
       }
     }
-    return true;
+    return undefined;
   };
-  return await walk(rootPath, '') ? {
-    digest: summary.digest('hex'),
-    files,
-    bytes,
-  } : null;
+  const failure = await walk(rootPath, '');
+  return failure ? { reason: failure } : {
+    fingerprint: {
+      digest: summary.digest('hex'),
+      files,
+      bytes,
+    }
+  };
 }
 
 function workspaceFingerprintsEqual(left?: WorkflowWorkspaceFingerprint, right?: WorkflowWorkspaceFingerprint) {
   return Boolean(left && right && left.digest === right.digest && left.files === right.files && left.bytes === right.bytes);
+}
+
+async function captureChangedFileFingerprint(
+  rootPath: string | null,
+  files: string[],
+): Promise<WorkspaceFingerprintCapture> {
+  const normalized = workspaceRelativeFiles(rootPath, files);
+  if (!normalized?.length) return { reason: '本次运行没有可核验的文件改动' };
+  const values = await Promise.all(normalized.sort().map(async filePath => ({
+    filePath,
+    value: await fingerprintWorkspaceFile(rootPath, filePath),
+  })));
+  if (values.some(item => !item.value)) return { reason: '本次改动文件中有路径越界或无法读取的文件' };
+  const fingerprints = values.map(item => item.value!);
+  return {
+    fingerprint: {
+      digest: createHash('sha256').update(JSON.stringify(fingerprints)).digest('hex'),
+      files: fingerprints.length,
+      bytes: fingerprints.reduce((total, item) => total + (item.size ?? 0), 0),
+    }
+  };
+}
+
+type ReviewWorkspaceSnapshot = {
+  scope: WorkflowWorkspaceVerification['scope'];
+  fingerprint?: WorkflowWorkspaceFingerprint;
+  reason?: string;
+};
+
+async function captureReviewWorkspaceSnapshot(
+  rootPath: string | null,
+  changedFiles: string[],
+  preferredScope?: 'workspace' | 'changed-files',
+): Promise<ReviewWorkspaceSnapshot> {
+  if (preferredScope === 'changed-files') {
+    const scoped = await captureChangedFileFingerprint(rootPath, changedFiles);
+    return scoped.fingerprint
+      ? { scope: 'changed-files', fingerprint: scoped.fingerprint }
+      : { scope: 'none', reason: scoped.reason };
+  }
+  const full = await captureWorkspaceFingerprint(rootPath);
+  if (full.fingerprint) return { scope: 'workspace', fingerprint: full.fingerprint };
+  if (preferredScope === 'workspace') return { scope: 'none', reason: full.reason };
+  const scoped = await captureChangedFileFingerprint(rootPath, changedFiles);
+  if (scoped.fingerprint) {
+    return {
+      scope: 'changed-files',
+      fingerprint: scoped.fingerprint,
+      reason: `全量工作区无法确认（${full.reason}），已改核验本次改动的 ${scoped.fingerprint.files} 个文件`,
+    };
+  }
+  return { scope: 'none', reason: full.reason + '；' + scoped.reason };
+}
+
+function changedWorkspaceFiles(run: Pick<WorkflowRun, 'stages'>, rootPath: string | null) {
+  const files = run.stages
+    .filter(stage => stage.status === 'completed' && (stage.phase === 'implementing' || stage.phase === 'fixing'))
+    .flatMap(stage => (stage.files ?? []).map(file => file.filePath));
+  return workspaceRelativeFiles(rootPath, files) ?? [];
+}
+
+function workspaceVerification(
+  start: ReviewWorkspaceSnapshot,
+  end: ReviewWorkspaceSnapshot,
+): WorkflowWorkspaceVerification {
+  const scope = start.scope === end.scope ? start.scope : 'none';
+  if (!start.fingerprint || !end.fingerprint || !scope || scope === 'none') {
+    return {
+      status: 'unverified', scope: 'none', files: 0, bytes: 0,
+      reason: end.reason ?? start.reason ?? '审测前后工作区范围不一致',
+    };
+  }
+  const status = workspaceFingerprintsEqual(start.fingerprint, end.fingerprint) ? 'consistent' : 'changed';
+  return {
+    status, scope,
+    files: start.fingerprint.files, bytes: start.fingerprint.bytes,
+    ...(start.reason ? { reason: start.reason } : {}),
+  };
 }
 
 type ReviewReuseState = 'unchanged' | 'changed' | 'unverified';
@@ -486,8 +579,8 @@ function planIsApproved(run: WorkflowRun) {
 
 type RunEnd = { status: 'completed' | 'halted' | 'failed' | 'cancelled'; haltReason?: WorkflowHaltReason; errorMessage?: string };
 class ReviewWorkspaceChangedError extends Error {
-  constructor() {
-    super('审测期间工作区连续发生变化，已暂停交付；请完成编辑后重新审测');
+  constructor(message = '审测期间工作区连续发生变化，已暂停交付；请完成编辑后重新审测') {
+    super(message);
     this.name = 'ReviewWorkspaceChangedError';
   }
 }
@@ -495,7 +588,7 @@ class ReviewWorkspaceChangedError extends Error {
 function failedRunEnd(error: unknown, aborted: boolean): RunEnd {
   if (aborted) return { status: 'cancelled' };
   if (error instanceof ReviewWorkspaceChangedError) {
-    return { status: 'halted', haltReason: 'review_workspace_changed' };
+    return { status: 'halted', haltReason: 'review_workspace_changed', errorMessage: error.message };
   }
   return { status: 'failed', errorMessage: apiError(error).message };
 }
@@ -1535,11 +1628,18 @@ export class WorkflowPipelineEngine {
 
   // 将专项结果与综合审测合为一轮。任一节点未完成都不产生可交付的审测记录。
   private async reviewReuseState(execution: Execution, review?: WorkflowReviewRound): Promise<ReviewReuseState> {
-    if (!review?.workspaceFingerprint) return 'unverified';
+    if (!review?.workspaceFingerprint || review.workspaceVerification?.status === 'changed' ||
+        review.workspaceVerification?.status === 'unverified') return 'unverified';
     const rootPath = this.store.workspace(execution.run.workspaceId).rootPath;
-    const current = await captureWorkspaceFingerprint(rootPath);
-    if (!current) return 'unverified';
-    return workspaceFingerprintsEqual(current, review.workspaceFingerprint) ? 'unchanged' : 'changed';
+    const scope = review.workspaceVerification?.scope ?? 'workspace';
+    if (scope === 'none') return 'unverified';
+    const current = await captureReviewWorkspaceSnapshot(
+      rootPath,
+      changedWorkspaceFiles(execution.run, rootPath),
+      scope,
+    );
+    if (!current.fingerprint) return 'unverified';
+    return workspaceFingerprintsEqual(current.fingerprint, review.workspaceFingerprint) ? 'unchanged' : 'changed';
   }
 
   private async currentReviewForRecovery(execution: Execution, review: WorkflowReviewRound) {
@@ -1597,7 +1697,14 @@ export class WorkflowPipelineEngine {
         requiredRoleContext + '\n\n' +
         this.planContext(execution.run);
     for (let attempt = 1; attempt <= 2; attempt++) {
-      const startingFingerprint = await captureWorkspaceFingerprint(rootPath);
+      const changedFiles = changedWorkspaceFiles(execution.run, rootPath);
+      const startingSnapshot = await captureReviewWorkspaceSnapshot(rootPath, changedFiles);
+      const startingFingerprint = startingSnapshot.fingerprint;
+      if (!startingFingerprint || startingSnapshot.scope === 'none') {
+        throw new ReviewWorkspaceChangedError(
+          '无法确认审测开始时工作区是否稳定，已暂停交付：' + (startingSnapshot.reason ?? '工作区无法核验') +
+          '。请缩小工作区规模或修复读取权限后重新审测');
+      }
       const reports: WorkflowReviewRound[] = [];
       const attemptResults = new Map<string, WorkflowReviewRound>();
       const attemptStageIds: string[] = [];
@@ -1614,7 +1721,10 @@ export class WorkflowPipelineEngine {
           ? [...execution.run.stages].reverse().find(item =>
             item.phase === 'reviewing' && item.round === round && item.role === 'reviewer' && item.status === 'completed' &&
             (item.nodeId === nodeId || (!item.nodeId && nodeId === reviewerId))) : undefined;
-        const stageWorkspaceCurrent = workspaceFingerprintsEqual(startingFingerprint ?? undefined, previousStage?.reviewWorkspaceFingerprint);
+        const previousScope = previousStage?.reviewWorkspaceVerification?.scope ??
+          (previousStage?.reviewWorkspaceFingerprint ? 'workspace' : 'none');
+        const stageWorkspaceCurrent = previousScope === startingSnapshot.scope &&
+          workspaceFingerprintsEqual(startingFingerprint, previousStage?.reviewWorkspaceFingerprint);
         const missingWorkspaceProof = previousStage && (!previousStage.reviewWorkspaceFingerprint || !startingFingerprint);
         const changedWorkspace = previousStage && previousStage.reviewWorkspaceFingerprint && startingFingerprint && !stageWorkspaceCurrent;
         const trigger = automaticTrigger ? automaticTrigger + ' · ' + title
@@ -1696,10 +1806,19 @@ export class WorkflowPipelineEngine {
         from = nodeId;
         reports.push(result);
       }
-      const endingFingerprint = await captureWorkspaceFingerprint(rootPath);
-      const workspaceChanged = Boolean(startingFingerprint && endingFingerprint &&
-        !workspaceFingerprintsEqual(startingFingerprint, endingFingerprint));
-      if (workspaceChanged) {
+      const endingSnapshot = await captureReviewWorkspaceSnapshot(rootPath, changedFiles, startingSnapshot.scope);
+      const verification = workspaceVerification(startingSnapshot, endingSnapshot);
+      if (verification.status === 'unverified') {
+        const detail = '本轮结论作废：无法确认审测期间工作区是否保持稳定，已暂停交付；' +
+          (verification.reason ?? '请等工作区可读取后重新审测') + '。';
+        this.invalidateReviewAttempt(execution, attemptStageIds, detail);
+        const reviewsWithoutInvalidRound = execution.run.reviews.filter(item => item.round !== round);
+        if (reviewsWithoutInvalidRound.length !== execution.run.reviews.length) {
+          this.update(execution, { reviews: reviewsWithoutInvalidRound });
+        }
+        throw new ReviewWorkspaceChangedError(detail);
+      }
+      if (verification.status === 'changed') {
         const detail = attempt === 1
           ? '本轮结论作废：审测期间工作区发生变化，已保留当前文件并自动重新只读检查。'
           : '本轮结论作废：审测期间工作区再次发生变化，已暂停交付；请完成编辑后重新审测。';
@@ -1711,8 +1830,7 @@ export class WorkflowPipelineEngine {
         if (attempt === 1) continue;
         throw new ReviewWorkspaceChangedError();
       }
-      const workspaceFingerprint = workspaceFingerprintsEqual(startingFingerprint ?? undefined, endingFingerprint ?? undefined)
-        ? endingFingerprint ?? undefined : undefined;
+      const workspaceFingerprint = endingSnapshot.fingerprint;
       const stages = execution.run.stages.map(stage => {
         const result = attemptResults.get(stage.id);
         if (!result) return stage;
@@ -1721,7 +1839,8 @@ export class WorkflowPipelineEngine {
           reviewPassed: checks.length ? result.passed : result.passed && !result.issues.some(unresolved),
           summary: result.summary.slice(0, 2000),
           reviewResult: { passed: result.passed, summary: result.summary, issues: result.issues },
-          ...(startingFingerprint && { reviewWorkspaceFingerprint: startingFingerprint })
+          reviewWorkspaceFingerprint: startingFingerprint,
+          reviewWorkspaceVerification: verification,
         };
       });
       if (attemptResults.size) this.update(execution, { stages });
@@ -1729,8 +1848,8 @@ export class WorkflowPipelineEngine {
         round, passed: reports.every(item => item.passed), summary: reports.map(item => item.summary).join('\n'),
         issues: reports.flatMap(item => item.issues),
         roleReviews: reports.flatMap(item => item.roleReviews ?? []),
-        ...(workspaceFingerprint && { workspaceFingerprint }), finishedAt: now(),
-      } : { ...reports[0], ...(workspaceFingerprint && { workspaceFingerprint }) };
+        workspaceFingerprint, workspaceVerification: verification, finishedAt: now(),
+      } : { ...reports[0], workspaceFingerprint, workspaceVerification: verification };
       const review = enforceRequiredRoleReview(execution.run, combinedReview);
       const existing = replaceExisting ? execution.run.reviews.findLast(item => item.round === round) : undefined;
       const archived = existing ? {
@@ -1764,6 +1883,7 @@ export class WorkflowPipelineEngine {
           reviewInvalidated: true,
           reviewResult: undefined,
           reviewWorkspaceFingerprint: undefined,
+          reviewWorkspaceVerification: undefined,
           summary
         };
       })

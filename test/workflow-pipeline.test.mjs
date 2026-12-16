@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -145,7 +145,7 @@ test('规划修订后审批，前后端并行合并并对后端返工，SSE 与 
   const approvals = await Promise.all([1, 2].map(() => f.api(f.workflow + started.id + '/approve', 'POST', { decision: 'approve' })));
   assert.deepEqual(approvals.map(result => result.code).sort(), [0, 40301]);
   const done = await f.latest(terminal);
-  assert.equal(done.status, 'completed', done.errorMessage ?? done.finalReportMd);
+  assert.equal(done.status, 'completed', done.errorMessage);
   assert.equal(done.round, 2);
   assert.deepEqual(done.stages.filter(stage => stage.phase === 'fixing').map(stage => stage.role), ['backend']);
   assert.equal(done.checkpointIds.length, 3);
@@ -1786,6 +1786,74 @@ test('审测通过后工作区未变会直接复用结论交付', { timeout: 60_
   const record = done.recoveryRecords?.at(-1);
   assert.equal(record?.outcome, 'completed');
   assert.ok(record?.checks.some(check => check.kind === 'review' && check.decision === 'reused'));
+});
+
+test('全量工作区无法读取时降级核验本次改动文件，并记录覆盖范围', { timeout: 60_000, skip: process.platform === 'win32' }, async t => {
+  let reviewCalls = 0;
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '实现版本'
+      }]];
+    }
+    if (task.startsWith('[reviewing/')) {
+      reviewCalls += 1;
+      return review();
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('全量扫描不可用时核验改动文件');
+  assert.equal(started.code, 0, started.message);
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  const blocked = join(f.root, 'unreadable.bin');
+  writeFileSync(blocked, '无法读取的无关文件');
+  chmodSync(blocked, 0);
+  await restoreInterruptedRun(f, {
+    ...completed,
+    status: 'reviewing', currentPhase: 'reviewing', round: 1,
+    finalReportMd: '', haltReason: null, errorMessage: null, activeEdgeIds: []
+  });
+  const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  chmodSync(blocked, 0o600);
+  assert.equal(done.status, 'completed', done.errorMessage ?? done.finalReportMd);
+  assert.equal(reviewCalls, 2);
+  const verification = done.reviews[0].workspaceVerification;
+  assert.equal(verification?.status, 'consistent');
+  assert.equal(verification?.scope, 'changed-files');
+  assert.equal(verification?.files, 2);
+  assert.match(verification?.reason ?? '', /全量工作区无法确认.*无法读取.*已改核验本次改动的 2 个文件/u);
+  assert.equal(done.stages.findLast(stage => stage.phase === 'reviewing')?.reviewWorkspaceVerification?.scope, 'changed-files');
+});
+
+test('全量无法确认且没有可降级核验的改动文件时，在派发审测前暂停交付', { timeout: 60_000, skip: process.platform === 'win32' }, async t => {
+  let f;
+  let blocked;
+  let reviewCalls = 0;
+  f = await fixture(t, ({ task }) => {
+    if (task.startsWith('[reviewing/')) reviewCalls += 1;
+    return review();
+  });
+  blocked = join(f.root, 'unreadable.bin');
+  writeFileSync(blocked, '无法读取的无关文件');
+  chmodSync(blocked, 0);
+  await f.configure({ maxReviewRounds: 1 });
+  const started = await f.launch('无法形成稳定审测结论', { mode: 'review_only' });
+  assert.equal(started.code, 0, started.message);
+  const paused = await f.latest(run => run.id === started.data.id && terminal(run));
+  chmodSync(blocked, 0o600);
+  assert.equal(paused.status, 'halted');
+  assert.equal(paused.haltReason, 'review_workspace_changed');
+  assert.match(paused.errorMessage ?? '', /无法确认审测开始时工作区是否稳定.*无法读取/u);
+  assert.equal(reviewCalls, 0);
+  assert.equal(paused.reviews.length, 0);
 });
 
 test('审测期间工作区变化会作废结论并自动复查一次，保留人工改动后交付', { timeout: 60_000 }, async t => {

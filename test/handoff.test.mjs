@@ -228,3 +228,31 @@ test('历史附件只交接去重清单与数量，不暴露路径也不重复�
   assert.match(delta.prefix, /设计稿\.png/u);
   assert.doesNotMatch(delta.prefix, /报告\.pdf/u);
 });
+
+test('全量和增量自动交接先对完整字段脱敏再裁剪，截断不会留下凭据前缀', () => {
+  const handoff = new HandoffBuilder();
+  const credentials = {
+    api: 'api_key=' + 'A'.repeat(600),
+    password: 'password=summary-secret-value',
+    bearer: 'Authorization: Bearer delta-secret-value',
+  };
+  const events = [
+    { seq: 1, type: 'user_message', payload: { content: '首轮约束 ' + credentials.api } },
+    { seq: 2, type: 'assistant_message', payload: { content: credentials.password } },
+    { seq: 3, type: 'user_message', payload: { content: '继续 ' + credentials.bearer } },
+  ];
+  const full = handoff.build({ summaryText: '摘要 ' + credentials.password }, undefined, events, undefined, 1_200);
+  assert.match(full.prefix, /\[已隐藏\]/u);
+  assert.doesNotMatch(full.prefix, /AAAAAAAA|[A-Z]+$|summary-secret-value|delta-secret-value/u);
+
+  const delta = handoff.build(
+    { summaryText: null },
+    { externalSessionId: 'remote', lastSyncedSeq: 2 },
+    events,
+    undefined,
+    1_200,
+  );
+  assert.equal(delta.mode, 'delta_handoff');
+  assert.match(delta.prefix, /\[已隐藏\]/u);
+  assert.doesNotMatch(delta.prefix, /delta-secret-value/u);
+});

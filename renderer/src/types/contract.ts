@@ -48,7 +48,7 @@ export type {
   WorkflowReviewRound, WorkflowRun, WorkflowRunMode, WorkflowRunStatus, WorkflowStageFileDiff,
   WorkflowFileFingerprint, WorkflowOperationKind, WorkflowStageRecord, WorkflowStageReviewResult,
   WorkflowTraceEntry, WorkflowTraceLane,
-  WorkflowWorkspaceFingerprint, Workspace, WorkspaceKind,
+  WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, Workspace, WorkspaceKind,
   WorkspaceProjectActionsConfig, WorkspaceProjectActionsResponse, WorktreeReadyPayload,
 } from "../../../src/shared/contract.ts";
 

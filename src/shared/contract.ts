@@ -667,6 +667,8 @@ export interface WorkflowReviewRound {
   }>;
   rawOutput?: string;
   workspaceFingerprint?: WorkflowWorkspaceFingerprint;
+  /** 本轮审测前后工作区稳定性核验；无法确认时不得进入可交付结论。 */
+  workspaceVerification?: WorkflowWorkspaceVerification;
   finishedAt: string;
 }
 /** 被同一逻辑轮次的手动重跑或实现变更替代的审测尝试。 */
@@ -684,6 +686,13 @@ export interface WorkflowWorkspaceFingerprint {
   digest: string;
   files: number;
   bytes: number;
+}
+export interface WorkflowWorkspaceVerification {
+  status: 'consistent' | 'changed' | 'unverified';
+  scope: 'workspace' | 'changed-files' | 'none';
+  files: number;
+  bytes: number;
+  reason?: string;
 }
 export type WorkflowRecoveryAction = 'plan' | 'approval' | 'implement' | 'fix' | 'review' | 'settle';
 export type WorkflowRecoveryDecision = 'reused' | 'rerun' | 'approval';
@@ -754,6 +763,8 @@ export interface WorkflowStageRecord {
   trigger?: string;
   reviewPassed?: boolean;
   reviewInvalidated?: boolean;
+  /** 生成该审测阶段结果时实际核验的工作区范围。 */
+  reviewWorkspaceVerification?: WorkflowWorkspaceVerification;
   id: string;
   phase: 'planning' | 'implementing' | 'reviewing' | 'fixing';
   role: OrchestrationRoleId;

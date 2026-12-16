@@ -222,9 +222,12 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
     run.round > lastReview.round ||
     run.stages.some(stage => stage.phase === 'reviewing' && stage.round > lastReview.round));
   if (lastReview && !movedPastLastReview) {
-    warnings.push(lastReview.workspaceFingerprint
-      ? `第 ${lastReview.round} 轮审测会先核对工作区摘要；工作区未变时复用，发生变化或无法确认时重新只读审测。`
-      : `第 ${lastReview.round} 轮审测来自旧记录，缺少工作区摘要，恢复时会先重新只读审测。`);
+    const verification = lastReview.workspaceVerification;
+    warnings.push(!lastReview.workspaceFingerprint
+      ? `第 ${lastReview.round} 轮审测来自旧记录，缺少工作区摘要，恢复时会先重新只读审测。`
+      : verification?.scope === 'changed-files'
+        ? `第 ${lastReview.round} 轮审测仅核验本次改动的 ${verification.files} 个文件；恢复时按相同范围复核，发生变化或无法确认会重新只读审测。`
+        : `第 ${lastReview.round} 轮审测会先核对工作区摘要；工作区未变时复用，发生变化或无法确认时重新只读审测。`);
   }
   const lastIssues = lastReview?.issues.filter(unresolved) ?? [];
   let fixRoles: Implementer[] | null = null;
@@ -248,9 +251,11 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
     } else {
       settlementLabel = passed ? '结算并交付' : '结算本轮审测结果';
       settlementDetail = passed
-        ? lastReview.workspaceFingerprint
-          ? `第 ${lastReview.round} 轮审测已通过；恢复时先核对工作区，未变化就复用结论并交付，有变化或无法确认会重新只读审测`
-          : `第 ${lastReview.round} 轮审测旧记录缺少工作区摘要，恢复时会先重新只读审测，再决定是否交付`
+        ? !lastReview.workspaceFingerprint
+          ? `第 ${lastReview.round} 轮审测旧记录缺少工作区摘要，恢复时会先重新只读审测，再决定是否交付`
+          : lastReview.workspaceVerification?.scope === 'changed-files'
+            ? `第 ${lastReview.round} 轮审测已通过；恢复时复核其覆盖的 ${lastReview.workspaceVerification.files} 个改动文件，一致就复用结论，有变化或无法确认会重新只读审测`
+            : `第 ${lastReview.round} 轮审测已通过；恢复时先核对工作区，未变化就复用结论并交付，有变化或无法确认会重新只读审测`
         : reviewerBlocked ? '图审测策略配置为失败即阻断，恢复后将停止并保留现有产物'
           : contractStopped ? '审测发现契约冲突，恢复后将按停止策略熔断'
             : repeatedStopped ? '连续两轮出现相同的主要问题，恢复后将按停止策略熔断'

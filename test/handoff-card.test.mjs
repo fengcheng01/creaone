@@ -245,6 +245,31 @@ test('超长代码摘录按上限保留前缀，并明确标记截断', () => {
   assert.match(selectedHandoffContext([stored]), /摘录已截断，仅交接以上内容/u);
 });
 
+test('用户确认的摘录与代码引用在发送前同样完成完整字段脱敏', () => {
+  const selections = [
+    {
+      id: 'excerpt-secret', sessionId: 'session-1', harnessId: 'claude-code',
+      kind: 'excerpt', sourceSeq: 1, round: 1, label: '摘录',
+      preview: '', status: 'pending', createdAt: '2026-12-16T00:00:00.000Z',
+      payload: { role: 'user', excerpt: '配置 password=manual-secret-value 后执行' },
+    },
+    {
+      id: 'code-secret', sessionId: 'session-1', harnessId: 'claude-code',
+      kind: 'code', sourceSeq: 2, round: 1, label: '代码引用',
+      preview: '', status: 'pending', createdAt: '2026-12-16T00:00:00.000Z',
+      payload: {
+        role: 'assistant', reference: 'src/Auth.java:7', path: 'src/Auth.java',
+        startLine: 7, endLine: 7, excerpt: 'String token = "code-secret-value";',
+        fullLength: 39, truncated: false,
+      },
+    },
+  ];
+  const context = selectedHandoffContext(selections);
+  assert.match(context, /\[用户确认交接的历史摘录\]/u);
+  assert.match(context, /\[用户确认交接的代码引用\]/u);
+  assert.doesNotMatch(context, /manual-secret-value|code-secret-value/u);
+});
+
 function cardAttachmentId(seq) {
   return buildSessionHandoffCard('session-1', 'codex', events, [])
     .attachments.find(item => item.seq === seq).id;

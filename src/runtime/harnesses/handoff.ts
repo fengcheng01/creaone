@@ -210,11 +210,12 @@ export class HandoffBuilder {
     let available = budget - headingBytes;
     const take = (value: string, share: number, cap: number) => {
       if (!value || available <= 0) return '';
-      const clipped = clipContextText(value, Math.min(cap, Math.floor(available * share)), true);
+      // 必须先对完整字段脱敏再裁剪，避免长凭据被截断后绕过敏感字段识别。
+      const clipped = clipContextText(redactSensitiveText(value), Math.min(cap, Math.floor(available * share)), true);
       available -= Buffer.byteLength(clipped);
       return clipped;
     };
-    const originalContent = original ? string(original.payload.content) : '';
+    const originalContent = original ? redactSensitiveText(string(original.payload.content)) : '';
     const anchorRaw = original ? '\n首轮需求 #' + original.seq + '：' + originalContent : '';
     const anchor = take(anchorRaw, 0.18, 3_200);
     const summary = take(!delta && session.summaryText ? '\n历史摘要：\n' + session.summaryText : '', 0.14, 4_000);
@@ -229,7 +230,7 @@ export class HandoffBuilder {
     for (let index = messages.length - 1; index >= 0 && remaining > 80; index--) {
       const event = messages[index];
       const label = '\n' + (event.type === 'assistant_message' ? '助手' : '用户') + ' #' + event.seq + '：';
-      const content = string(event.payload.content).trim();
+      const content = redactSensitiveText(string(event.payload.content)).trim();
       if (!content) continue;
       const contentBudget = remaining - Buffer.byteLength(label);
       if (contentBudget <= 0) break;

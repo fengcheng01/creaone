@@ -1,4 +1,5 @@
 import { attachmentIdPattern } from '../../shared/contract.ts';
+import { redactSensitiveText } from '../../shared/redaction.ts';
 import type {
   AttachmentInput, AttachmentMeta, HistoryEvent, SessionHandoffAttachment, SessionHandoffCard,
   SessionHandoffCodeReference, SessionHandoffExcerpt, SessionHandoffSelection,
@@ -360,7 +361,7 @@ export function resolveHandoffSelection(events: HistoryEvent[], input: HandoffCo
 
 function codeReferenceContext(selection: StoredHandoffSelection) {
   const reference = parseCodeQuoteReference(string(selection.payload.reference));
-  const excerpt = string(selection.payload.excerpt);
+  const excerpt = redactSensitiveText(string(selection.payload.excerpt));
   if (!reference || !excerpt.trim()) return '';
   const role = string(selection.payload.role) === 'assistant' ? '助手' : '用户';
   const language = safeLanguage(selection.payload.language);
@@ -381,7 +382,7 @@ export function selectedHandoffContext(selections: StoredHandoffSelection[]) {
   const codeReferences = selections.filter(selection => selection.kind === 'code');
   const sections: string[] = [];
   const excerptBlocks = excerpts.map(selection => {
-    const content = string(selection.payload.excerpt);
+    const content = redactSensitiveText(string(selection.payload.excerpt));
     if (!content) return '';
     const role = string(selection.payload.role) === 'assistant' ? '助手' : '用户';
     return '来自第 ' + selection.round + ' 轮（' + role + '）：\n' + content;

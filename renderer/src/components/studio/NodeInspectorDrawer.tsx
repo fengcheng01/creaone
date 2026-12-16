@@ -19,7 +19,8 @@ import type {
   WorkflowGraphEdgeKind,
   WorkflowGraphNode,
   WorkflowGraphPermission,
-  WorkflowRun
+  WorkflowRun,
+  WorkflowWorkspaceVerification
 } from "../../types/contract";
 import type { StudioSelection } from "./GraphCanvas";
 import {
@@ -78,6 +79,31 @@ interface NodeInspectorDrawerProps {
 }
 
 export type RuntimeDrawerTab = "trace" | "output" | "diff" | "diagnosis";
+
+function ReviewWorkspaceVerificationBadge({ verification }: { verification: WorkflowWorkspaceVerification }) {
+  const status = verification.status === "consistent"
+    ? "工作区稳定"
+    : verification.status === "changed"
+      ? "审测期间有改动"
+      : "无法确认稳定";
+  const scope = verification.scope === "workspace"
+    ? `全工作区 ${verification.files} 项`
+    : verification.scope === "changed-files"
+      ? `本次改动 ${verification.files} 项`
+      : "未形成可靠核验范围";
+  return (
+    <div
+      className={`studio-review-verification ${verification.status}`}
+      role="status"
+      title={verification.reason}
+      data-runtime-section="workspace-verification"
+    >
+      <strong>{status}</strong>
+      <span>{scope}</span>
+      {verification.reason && <small>{verification.reason}</small>}
+    </div>
+  );
+}
 
 export interface RuntimeDrawerRequest {
   tab: RuntimeDrawerTab;
@@ -706,6 +732,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                     <strong>{outputTitle}</strong>
                     <span>{isReviewNode ? "问题优先展示，原始审测 JSON 已折叠" : "失败工具和测试输出优先展示"}</span>
                   </div>
+                  {currentRoundReview?.workspaceVerification && (
+                    <ReviewWorkspaceVerificationBadge verification={currentRoundReview.workspaceVerification} />
+                  )}
                   <StageFailureEvidence stage={runtimeVisual?.stage} traces={runtimeVisual?.traces ?? []} />
                   {review && (
                     <div data-runtime-section="issues">
