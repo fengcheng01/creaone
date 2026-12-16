@@ -167,6 +167,17 @@ type ContentBlock = {
   level: number | null;
 };
 
+export type CollectedPageSnapshot = {
+  url: string;
+  title: string;
+  text: string;
+  viewportText: string;
+  totalChars: number;
+  sourceTruncated: boolean;
+  headings: BrowserPageHeading[];
+  links: BrowserPageLink[];
+};
+
 function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>): ContentBlock | undefined {
   if (node.ignored) return undefined;
   const role = node.role?.value ?? '';
@@ -203,11 +214,10 @@ function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>)
   };
 }
 
-export async function collectPageContent(
+export async function collectPageSnapshot(
   send: SendCommand,
   page: { url: string; title: string },
-  options: { offset?: number; maxChars?: number } = {},
-): Promise<BrowserPageContent> {
+): Promise<CollectedPageSnapshot> {
   const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
   const parents = new Map(nodes.flatMap(node => node.nodeId ? [[node.nodeId, node] as const] : []));
   const blocks = nodes.map((node, order) => contentBlock(node, order, parents)).filter((block): block is ContentBlock => Boolean(block));
@@ -233,60 +243,82 @@ export async function collectPageContent(
   const totalChars = lines.reduce((total, line, index) => total + codePointLength(line) + (index ? 1 : 0), 0);
   const captured = joinLimitedLines(lines, pageCaptureChars);
   const capturedChars = codePointLength(captured);
-  const offset = Math.max(0, Math.trunc(options.offset ?? 0));
-  const maxChars = clampPageRead(options.maxChars, 8_000, 500, 16_000);
-  const codePoints = Array.from(captured);
-  const start = Math.min(offset, codePoints.length);
-  const end = Math.min(start + maxChars, codePoints.length);
-  const firstPage = offset === 0;
   const headings: BrowserPageHeading[] = [];
   const seenHeadings = new Set<string>();
-  if (firstPage) {
-    for (const block of blocks) {
-      if (block.kind !== 'heading') continue;
-      const key = `${block.level ?? ''}\0${block.text}`;
-      if (seenHeadings.has(key)) continue;
-      seenHeadings.add(key);
-      headings.push({ text: block.text, level: block.level });
-      if (headings.length >= 60) break;
-    }
+  for (const block of blocks) {
+    if (block.kind !== 'heading') continue;
+    const key = `${block.level ?? ''}\0${block.text}`;
+    if (seenHeadings.has(key)) continue;
+    seenHeadings.add(key);
+    headings.push({ text: block.text, level: block.level });
+    if (headings.length >= 60) break;
   }
   const links: BrowserPageLink[] = [];
   const seenLinks = new Set<string>();
-  if (firstPage) {
-    const linkBlocks = blocks.filter(block => block.kind === 'link' && block.backendNodeId !== undefined).slice(0, 120);
-    const described = await mapInBatches(linkBlocks, 16, async block => {
-      const result = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId: block.backendNodeId }).catch(() => undefined);
-      const href = result ? attribute(result.node, 'href') : undefined;
-      if (!href) return undefined;
-      try {
-        const url = new URL(href, page.url).href;
-        return isHttpUrl(url) ? { text: block.text.replace(/^\[链接\] /u, ''), url } : undefined;
-      } catch {
-        return undefined;
-      }
-    });
-    for (const link of described) {
-      if (!link) continue;
-      const key = `${link.url}\0${link.text}`;
-      if (seenLinks.has(key)) continue;
-      seenLinks.add(key);
-      links.push(link);
-      if (links.length >= 80) break;
+  const linkBlocks = blocks.filter(block => block.kind === 'link' && block.backendNodeId !== undefined).slice(0, 120);
+  const described = await mapInBatches(linkBlocks, 16, async block => {
+    const result = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId: block.backendNodeId }).catch(() => undefined);
+    const href = result ? attribute(result.node, 'href') : undefined;
+    if (!href) return undefined;
+    try {
+      const url = new URL(href, page.url).href;
+      return isHttpUrl(url) ? { text: block.text.replace(/^\[链接\] /u, ''), url } : undefined;
+    } catch {
+      return undefined;
     }
+  });
+  for (const link of described) {
+    if (!link) continue;
+    const key = `${link.url}\0${link.text}`;
+    if (seenLinks.has(key)) continue;
+    seenLinks.add(key);
+    links.push(link);
+    if (links.length >= 80) break;
   }
   return {
     url: page.url,
     title: page.title,
-    text: codePoints.slice(start, end).join(''),
-    viewportText: firstPage ? joinLimitedLines(viewportLines, viewportCaptureChars) : '',
-    offset: start,
+    text: captured,
+    viewportText: joinLimitedLines(viewportLines, viewportCaptureChars),
     totalChars,
-    nextOffset: end < codePoints.length ? end : null,
     sourceTruncated: totalChars > capturedChars,
     headings,
     links,
   };
+}
+
+export function pageContentFromSnapshot(
+  snapshot: CollectedPageSnapshot,
+  options: { offset?: number; maxChars?: number } = {},
+  snapshotId?: string,
+): BrowserPageContent {
+  const offset = Math.max(0, Math.trunc(options.offset ?? 0));
+  const maxChars = clampPageRead(options.maxChars, 8_000, 500, 16_000);
+  const codePoints = Array.from(snapshot.text);
+  const start = Math.min(offset, codePoints.length);
+  const end = Math.min(start + maxChars, codePoints.length);
+  const firstPage = offset === 0;
+  return {
+    url: snapshot.url,
+    title: snapshot.title,
+    text: codePoints.slice(start, end).join(''),
+    viewportText: firstPage ? snapshot.viewportText : '',
+    ...(snapshotId ? { snapshotId } : {}),
+    offset: start,
+    totalChars: snapshot.totalChars,
+    nextOffset: end < codePoints.length ? end : null,
+    sourceTruncated: snapshot.sourceTruncated,
+    headings: firstPage ? snapshot.headings.map(item => ({ ...item })) : [],
+    links: firstPage ? snapshot.links.map(item => ({ ...item })) : [],
+  };
+}
+
+export async function collectPageContent(
+  send: SendCommand,
+  page: { url: string; title: string },
+  options: { offset?: number; maxChars?: number } = {},
+): Promise<BrowserPageContent> {
+  return pageContentFromSnapshot(await collectPageSnapshot(send, page), options);
 }
 
 async function press(send: SendCommand, key: string) {

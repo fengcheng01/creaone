@@ -104,9 +104,11 @@ const handoffAction = z.enum(['resume', 'cancel']);
 export const browserOpenSchema = z.object({ mode: browserMode.optional(), url: httpUrl }).strict();
 export const browserObserveSchema = z.object({ mode: browserMode.optional() }).strict();
 export const browserReadSchema = z.object({
+  snapshotId: id.optional(),
   offset: z.number().int().min(0).max(1_000_000).optional(),
   maxChars: z.number().int().min(500).max(16_000).optional(),
-}).strict();
+}).strict().refine(input => (input.offset ?? 0) === 0 || input.snapshotId !== undefined,
+  '继续读取正文需要提供第一次读取返回的 snapshotId');
 export const browserActSchema = z.object({
   observationId: id, action: browserAction, targetId: id.optional(),
   text: z.string().max(32_768).optional(), key: z.string().min(1).max(32).optional(),
@@ -1298,6 +1300,7 @@ export interface BrowserPageContent {
   title: string;
   text: string;
   viewportText: string;
+  snapshotId?: string;
   offset: number;
   totalChars: number;
   nextOffset: number | null;
@@ -1321,7 +1324,9 @@ export function withoutObservation(state: BrowserSessionState): BrowserSessionSt
 export interface BrowserHostBridge {
   open(sessionId: string, mode: BrowserMode, url: string): Promise<BrowserSessionState>;
   observe(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;
-  read(sessionId: string, mode: BrowserMode, options?: { offset?: number; maxChars?: number }): Promise<BrowserPageContent>;
+  read(sessionId: string, mode: BrowserMode, options?: {
+    snapshotId?: string; offset?: number; maxChars?: number;
+  }): Promise<BrowserPageContent>;
   act(sessionId: string, mode: BrowserMode, action: BrowserAction): Promise<BrowserSessionState>;
   setVisibility(sessionId: string, mode: BrowserMode, visible: boolean): Promise<BrowserSessionState>;
   requestHumanHandoff(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;

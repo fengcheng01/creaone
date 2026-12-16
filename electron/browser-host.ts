@@ -5,9 +5,10 @@ import { browserActSchema, emptyBrowserState, isHttpUrl } from '../src/shared/co
 import type { BrowserHostBridge, BrowserMode, BrowserSessionState } from '../src/shared/contract.ts';
 import { ApiError, staleObservation } from '../src/shared/errors.ts';
 import {
-  captureScreenshot, collectPageContent, collectTargets, detectChallenge, dispatchBrowserAction, urlChallenge,
+  captureScreenshot, collectPageSnapshot, collectTargets, detectChallenge, dispatchBrowserAction,
+  pageContentFromSnapshot, urlChallenge,
 } from './browser-cdp.ts';
-import type { BrowserTarget, SendCommand } from './browser-cdp.ts';
+import type { BrowserTarget, CollectedPageSnapshot, SendCommand } from './browser-cdp.ts';
 
 type BrowserEntry = {
   id: string;
@@ -16,6 +17,7 @@ type BrowserEntry = {
   window: BrowserWindow;
   revision: number;
   observation?: { id: string; targets: Map<string, BrowserTarget>; screenshotDataUrl: string };
+  readSnapshot?: { id: string; createdAt: number; value: CollectedPageSnapshot };
   reason: string | null;
   error: string | null;
   interaction: number;
@@ -23,6 +25,7 @@ type BrowserEntry = {
 };
 
 const blockedWindowMessage = '新窗口已拦截，请改用当前窗口链接，或复制目标地址后调用 browser_open。';
+const readSnapshotTtlMs = 10 * 60_000;
 
 function configurePartition(partition: Session) {
   partition.setPermissionCheckHandler(() => false);
@@ -48,6 +51,10 @@ function pageUrl(entry: BrowserEntry) {
 function invalidate(entry: BrowserEntry) {
   entry.revision += 1;
   entry.observation = undefined;
+}
+
+function clearReadSnapshot(entry: BrowserEntry) {
+  entry.readSnapshot = undefined;
 }
 
 function command(entry: BrowserEntry, revision?: number): SendCommand {
@@ -108,6 +115,7 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
     contexts.delete(entry.mode);
     if (!contexts.size) windows.delete(entry.id);
     invalidate(entry);
+    clearReadSnapshot(entry);
     if (!entry.window.isDestroyed()) entry.window.destroy();
     emit(entry, false);
     if (entry.mode === 'ephemeral') return cleanup(entry.partition);
@@ -141,6 +149,7 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
     contents.on('will-redirect', event => { if (!isHttpUrl(event.url)) event.preventDefault(); });
     contents.on('did-start-navigation', event => {
       invalidate(entry);
+      clearReadSnapshot(entry);
       if (event.isMainFrame) {
         entry.reason = isHttpUrl(event.url) ? urlChallenge(event.url) : null;
         entry.error = null;
@@ -149,6 +158,7 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
     });
     const navigated = () => {
       invalidate(entry);
+      clearReadSnapshot(entry);
       entry.reason = urlChallenge(pageUrl(entry));
       if (!entry.interaction) emit(entry);
     };
@@ -157,6 +167,7 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
     contents.on('page-title-updated', () => { if (!entry.interaction) emit(entry); });
     contents.on('render-process-gone', () => {
       invalidate(entry);
+      clearReadSnapshot(entry);
       entry.error = '工作浏览器页面进程已退出';
       if (!entry.interaction) emit(entry);
     });
@@ -228,6 +239,7 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
       const entry = entryFor(id, mode);
       return operate(entry, async () => {
         invalidate(entry);
+        clearReadSnapshot(entry);
         entry.error = null;
         entry.reason = null;
         const contents = entry.window.webContents;
@@ -272,10 +284,29 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
       const url = entry ? pageUrl(entry) : '';
       if (!entry || !url) throw new ApiError(40001, '请先打开工作浏览器网页');
       return operate(entry, async () => {
+        if (options?.snapshotId) {
+          const cached = entry.readSnapshot;
+          const expired = cached && Date.now() - cached.createdAt > readSnapshotTtlMs;
+          if (cached?.id === options.snapshotId && !expired) {
+            return pageContentFromSnapshot(cached.value, options, cached.id);
+          }
+          if (cached?.id === options.snapshotId) clearReadSnapshot(entry);
+          throw new ApiError(40901, '页面正文快照已失效，请从 offset 0 重新读取');
+        }
+        if ((options?.offset ?? 0) > 0) {
+          throw new ApiError(40001, '继续读取正文需要提供第一次读取返回的 snapshotId');
+        }
+        const revision = entry.revision;
         const send = command(entry);
         await challenge(entry, send);
         if (entry.reason) throw new ApiError(40302, entry.reason);
-        return collectPageContent(send, { url, title: entry.window.webContents.getTitle().slice(0, 1024) }, options);
+        const snapshot = await collectPageSnapshot(send, {
+          url, title: entry.window.webContents.getTitle().slice(0, 1024),
+        });
+        if (entry.revision !== revision) throw new ApiError(40901, '页面已变化，请从 offset 0 重新读取');
+        const snapshotId = randomUUID();
+        entry.readSnapshot = { id: snapshotId, createdAt: Date.now(), value: snapshot };
+        return pageContentFromSnapshot(snapshot, options, snapshotId);
       });
     },
     async act(id, mode, input) {
@@ -291,6 +322,7 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
         try {
           await challenge(entry, send);
           if (!entry.reason) {
+            if (action.data.action !== 'scroll') clearReadSnapshot(entry);
             await dispatchBrowserAction(entry.window.webContents, send, action.data, target);
             await new Promise<void>(resolve => setImmediate(resolve));
             if (entry.windowBlocked) throw new ApiError(40001, blockedWindowMessage);
@@ -328,6 +360,7 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
       const entry = windows.get(id)?.get(mode);
       if (entry) {
         invalidate(entry);
+        clearReadSnapshot(entry);
         entry.reason = urlChallenge(pageUrl(entry));
         entry.window.setAlwaysOnTop(false);
       }

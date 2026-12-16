@@ -15,6 +15,8 @@ app.on('render-process-gone', (_event, _contents, details) => console.error('Ele
 app.on('web-contents-created', (_event, contents) => {
   contents.on('did-fail-load', (_event, code, description) => console.error('测试页加载失败', code, description));
 });
+const dynamicPageText = Array.from({ length: 12 }, (_, index) =>
+  `动态段落 ${index} ${'甲'.repeat(60)}`).join('\n');
 const server = createServer((req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   if (req.url === '/login') return res.end('<input type="password">');
@@ -62,6 +64,12 @@ const server = createServer((req, res) => {
       <label>进度 <input type="range" value="42"></label>
       <a href="/issues/42">查看详情</a><a href="javascript:alert(1)">危险链接</a></main>
       <script>window.scrollTo(0, document.body.scrollHeight);</script>`);
+  }
+  if (req.url === '/dynamic') {
+    return res.end(`<title>Dynamic</title><pre id="content"></pre><script>
+      document.getElementById('content').textContent = ${JSON.stringify(dynamicPageText)};
+      setTimeout(() => { document.getElementById('content').textContent = '页面内容已动态改写'; }, 300);
+    </script>`);
   }
   return res.end('<title>Work</title><form action="/next"><input name="name" aria-label="Name">' +
     '<select name="pick" aria-label="Pick"><option>Uno</option><optgroup disabled><option value="Dos">Disabled</option></optgroup><option value="Dos">Second</option></select><button>Go</button></form>');
@@ -141,6 +149,23 @@ async function verifyBrowserHost() {
   assert.ok(content.links.some(link => link.text === '查看详情' && link.url === base + '/issues/42'));
   assert.ok(!content.links.some(link => link.text === '危险链接'));
   assert.ok(content.totalChars > 0 && content.nextOffset === null);
+
+  stage = '正文续读绑定首次读取快照';
+  await host.open('one', 'work', base + '/dynamic');
+  const firstRead = await host.read('one', 'work', { maxChars: 500 });
+  assert.ok(firstRead.snapshotId);
+  assert.equal(firstRead.nextOffset, 500);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  const secondRead = await host.read('one', 'work', {
+    snapshotId: firstRead.snapshotId, offset: firstRead.nextOffset, maxChars: 500,
+  });
+  assert.equal(secondRead.snapshotId, firstRead.snapshotId);
+  assert.equal(secondRead.viewportText, '');
+  assert.equal(firstRead.text + secondRead.text, dynamicPageText);
+  await host.open('one', 'work', base + '/article');
+  await assert.rejects(host.read('one', 'work', {
+    snapshotId: firstRead.snapshotId, offset: firstRead.nextOffset,
+  }), error => error.code === 40901 && /快照已失效/u.test(error.message));
 
   stage = '新窗口请求返回明确错误';
   await host.open('one', 'work', base + '/popup');

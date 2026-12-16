@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { collectPageContent, collectTargets, dispatchBrowserAction } from '../electron/browser-cdp.ts';
+import {
+  collectPageContent, collectPageSnapshot, collectTargets, dispatchBrowserAction, pageContentFromSnapshot,
+} from '../electron/browser-cdp.ts';
+import { browserReadSchema } from '../src/shared/contract.ts';
 
 const border = (x, y, width, height) => [x, y, x + width, y, x + width, y + height, x, y + height];
 
@@ -226,4 +229,28 @@ test('滚动后继续读取仍按固定文档顺序拼接，不重复也不漏�
   const second = await collectPageContent(send, page, { offset: first.nextOffset, maxChars: 500 });
   assert.equal(second.viewportText, '');
   assert.equal(first.text + second.text, full);
+});
+
+test('同一正文快照分页不受读取后的 DOM 改写影响', async () => {
+  const original = Array.from({ length: 12 }, (_, index) => `原始段落 ${index} ${'乙'.repeat(60)}`).join('\n');
+  const nodes = [{ backendDOMNodeId: 1, ignored: false, role: { value: 'StaticText' }, name: { value: original } }];
+  const send = async (method) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, 40, 400, 100) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const snapshot = await collectPageSnapshot(send, { url: 'https://example.test/dynamic', title: '动态页面' });
+  const first = pageContentFromSnapshot(snapshot, { maxChars: 500 }, 'snapshot-1');
+  nodes[0].name.value = '页面内容已改写';
+  assert.equal(first.snapshotId, 'snapshot-1');
+  assert.equal(first.nextOffset, 500);
+  const second = pageContentFromSnapshot(snapshot, { offset: first.nextOffset, maxChars: 500 }, 'snapshot-1');
+  assert.equal(second.snapshotId, 'snapshot-1');
+  assert.equal(first.text + second.text, original);
+});
+
+test('继续读取正文的接口参数必须携带 snapshotId', () => {
+  assert.equal(browserReadSchema.safeParse({ offset: 500 }).success, false);
+  assert.equal(browserReadSchema.safeParse({ snapshotId: 'snapshot-1', offset: 500 }).success, true);
 });

@@ -158,6 +158,7 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
   assert.ok(results.some(event => event.toolName === 'browser_observe' && event.ok));
   const read = results.find(event => event.toolName === 'browser_read');
   assert.equal(read?.ok, true);
+  assert.equal(read.output.snapshotId, 'read-snapshot');
   assert.match(read.output.text, /项目详情/u);
   assert.deepEqual(read.output.links, [{ text: '详情', url: 'https://example.test/issue/42' }]);
   const actions = results.filter(event => event.toolName === 'browser_act');

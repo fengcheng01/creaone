@@ -109,7 +109,9 @@ export class BrowserManager {
     });
   }
 
-  async read(id: string, scope: BrowserToolScope, options: { offset?: number; maxChars?: number } = {}) {
+  async read(id: string, scope: BrowserToolScope, options: {
+    snapshotId?: string; offset?: number; maxChars?: number;
+  } = {}) {
     const handoffReason = this.context(id).state.handoffReason;
     if (handoffReason) await this.handoff(scope, handoffReason);
     const read = () => this.run(id, async context => {
