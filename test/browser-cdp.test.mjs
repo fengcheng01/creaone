@@ -99,6 +99,54 @@ test('八千个控件按批量布局快照筛选视口，不逐项测量整页',
   assert.equal(boxCalls, 0);
 });
 
+test('八千段正文按批量布局快照生成视口摘要，不逐项测量整页', async () => {
+  const count = 8_000;
+  const pageY = 100_000;
+  const nodes = Array.from({ length: count }, (_, index) => ({
+    backendDOMNodeId: index + 1,
+    ignored: false,
+    role: { value: 'StaticText' },
+    name: { value: `段落 ${index} ${'甲'.repeat(32)}` },
+  }));
+  let snapshotCalls = 0;
+  let boxCalls = 0;
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') {
+      return { cssVisualViewport: { clientWidth: 800, clientHeight: 600, pageX: 0, pageY } };
+    }
+    if (method === 'DOMSnapshot.captureSnapshot') {
+      snapshotCalls++;
+      return {
+        documents: [{
+          nodes: { backendNodeId: nodes.map(node => node.backendDOMNodeId) },
+          layout: {
+            nodeIndex: nodes.map((_, index) => index),
+            bounds: nodes.map((_, index) => index >= count - 20
+              ? [20, pageY + 40 + (index - (count - 20)) * 20, 700, 18]
+              : [20, pageY + 1000 + index * 20, 700, 18]),
+          },
+        }],
+      };
+    }
+    if (method === 'DOM.getBoxModel') {
+      boxCalls++;
+      throw new Error('不应逐项测量正文布局');
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+
+  const snapshot = await collectPageSnapshot(send, { url: 'https://example.test/long', title: '长文' });
+  assert.equal(snapshot.sourceTruncated, true);
+  assert.match(snapshot.text, /^段落 0/u);
+  assert.doesNotMatch(snapshot.text, /段落 7999/u);
+  assert.equal(snapshot.viewportText.split('\n').length, 20);
+  assert.match(snapshot.viewportText, /^段落 7980/u);
+  assert.match(snapshot.viewportText, /段落 7999/u);
+  assert.equal(snapshotCalls, 1);
+  assert.equal(boxCalls, 0);
+});
+
 async function clickTarget(hitAt) {
   const events = [];
   const send = async (method, params) => {

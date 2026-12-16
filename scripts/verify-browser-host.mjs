@@ -55,6 +55,11 @@ const server = createServer((req, res) => {
     return res.end(`<title>Long List</title><style>button { display: block; width: 220px; height: 32px; }</style>
       ${buttons}<script>window.scrollTo(0, document.body.scrollHeight);</script>`);
   }
+  if (req.url === '/long-article') {
+    const paragraphs = Array.from({ length: 2000 }, (_, index) => `<p>长文第 ${index} 段</p>`).join('');
+    return res.end(`<title>Long Article</title><style>p { height: 24px; margin: 0; }</style>
+      ${paragraphs}<script>window.scrollTo(0, document.body.scrollHeight);</script>`);
+  }
   if (req.url === '/article') {
     return res.end(`<title>项目详情</title><style>
       body { margin: 0; } .spacer { height: 900px; }
@@ -147,6 +152,12 @@ async function verifyBrowserHost() {
   observed = await host.observe('one', 'work');
   assert.equal(observed.elements.length, 150);
   assert.ok(observed.elements.some(element => element.name === '底部操作'), JSON.stringify(observed.elements.slice(0, 5)));
+
+  stage = '长正文滚动后批量读取当前视口摘要';
+  await host.open('one', 'work', base + '/long-article');
+  const longContent = await host.read('one', 'work', { maxChars: 8000 });
+  assert.match(longContent.text, /^长文第 0 段/u);
+  assert.match(longContent.viewportText, /长文第 1999 段/u);
 
   stage = '页面正文保留文档顺序并返回当前视口摘要';
   await host.open('one', 'work', base + '/article');

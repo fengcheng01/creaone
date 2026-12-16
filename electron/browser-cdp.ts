@@ -373,19 +373,36 @@ export async function collectPageSnapshot(
     .filter((block): block is ContentBlock => Boolean(block));
   const redactions = includeValues ? [] : pageRedactions(orderedNodes, parents);
   const backendIds = [...new Set(blocks.flatMap(block => block.backendNodeId === undefined ? [] : [block.backendNodeId]))];
-  const metrics = await send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics').catch(() => undefined);
+  const [layoutMetrics, layoutBoxes] = await Promise.all([
+    send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics').catch(() => undefined),
+    snapshotLayoutBoxes(send),
+  ]);
+  const metrics = layoutMetrics?.cssVisualViewport;
   const boxes = new Map<number, Box>();
   if (metrics) {
-    const measured = await mapInBatches(backendIds, 24, async backendNodeId => ({
-      backendNodeId, box: await bounds(send, backendNodeId).catch(() => undefined),
-    }));
-    for (const item of measured) if (item.box) boxes.set(item.backendNodeId, item.box);
+    if (layoutBoxes) {
+      for (const backendNodeId of backendIds) {
+        const absolute = layoutBoxes.get(backendNodeId);
+        if (absolute) {
+          boxes.set(backendNodeId, {
+            ...absolute,
+            x: absolute.x - (metrics.pageX ?? 0),
+            y: absolute.y - (metrics.pageY ?? 0),
+          });
+        }
+      }
+    } else {
+      const measured = await mapInBatches(backendIds, 24, async backendNodeId => ({
+        backendNodeId, box: await bounds(send, backendNodeId).catch(() => undefined),
+      }));
+      for (const item of measured) if (item.box) boxes.set(item.backendNodeId, item.box);
+    }
   }
   const visibility = (block: ContentBlock) => {
     if (!metrics) return 1;
     const box = block.backendNodeId === undefined ? undefined : boxes.get(block.backendNodeId);
     if (!box) return 1;
-    return inViewport(box, metrics.cssVisualViewport) ? 0 : 2;
+    return inViewport(box, metrics) ? 0 : 2;
   };
   const line = (block: ContentBlock) =>
     block.kind === 'heading' && block.level ? `${'#'.repeat(block.level)} ${block.text}` : block.text;
