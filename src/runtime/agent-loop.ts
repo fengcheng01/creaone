@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
-import { relative } from 'node:path';
+import { relative, resolve } from 'node:path';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within } from '../platform/paths.ts';
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import type {
   ArtifactPreviewPayload, AttachmentMeta, StreamEvents, CompactSessionResult, HistoryEvent, Input, ProjectActionId, ProjectActionResult,
-  Publish, Risk, Session, SessionStats, Snapshot,
+  Publish, Risk, Session, SessionStats, Snapshot, WorkspaceProjectActionsConfig,
 } from '../shared/contract.ts';
 import { ApiError, apiError, classifyProviderError, toolFailureSummary } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
@@ -41,8 +41,8 @@ import { collectStepStats, estimateOutputTokens, tokenRate } from './telemetry.t
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
 import { estimateTokens } from '../../common/token-estimate.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
-import type { DynamicProbeGuidance } from './worker-approval.ts';
-import { matchValidationGrant } from './validation-grant.ts';
+import type { DynamicProbeGuidance, WorkerValidationGrant } from './worker-approval.ts';
+import { matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
 
 const metricsIntervalMs = 300;
 const summaryPrefix = '[历史对话压缩摘要]：\n';
@@ -97,6 +97,12 @@ interface Turn {
   /** 当前主模型请求占用供应商名额；工具等待后台结果时主动归还，下一步再重新获取。 */
   releaseModelSlot?: () => void;
 }
+
+type ValidationGrantExecution = {
+  grant: WorkerValidationGrant;
+  config: WorkspaceProjectActionsConfig;
+  projectRoot: string;
+};
 
 interface ActiveTurn {
   turnId: string;
@@ -979,13 +985,17 @@ export class AgentLoop {
           let autoApprove = false;
           let dynamicRetry = false;
           let gatedReason = '该操作需要用户授权';
+          let validationExecution: ValidationGrantExecution | undefined;
           if (worker) {
             if (name === 'run_shell' && worker.taskId) {
               dynamicRetry = Boolean(this.inspectDynamicProbe(worker.taskId, request.commandOrPath));
             }
-            const authorizedValidation = name === 'run_shell'
-              ? matchValidationGrant(request.commandOrPath, worker.validationGrants ?? [])
-              : undefined;
+            const matchedValidation = name === 'run_shell'
+              ? matchValidationGrant(request.commandOrPath, worker.validationGrants ?? []) : undefined;
+            validationExecution = matchedValidation
+              ? this.validationGrantExecution(turn, shellRoot, matchedValidation) : undefined;
+            const authorizedValidation = validationExecution?.grant;
+            const outsideWorkspace = Boolean(request.outsideWorkspace) && !validationExecution;
             const decision = decideWorkerApproval({
               mode: worker.mode,
               permissionMode,
@@ -993,13 +1003,13 @@ export class AgentLoop {
               cwd: shellRoot,
               toolName: name,
               riskLevel: request.riskLevel,
-              outsideWorkspace: Boolean(request.outsideWorkspace),
+              outsideWorkspace,
               command: name === 'run_shell' ? request.commandOrPath : undefined,
               shell: name === 'run_shell' ? {
                 riskLevel: request.riskLevel,
                 guardrail: guardrail ?? 'none',
                 guardrailReason: request.guardrailReason,
-                outsideWorkspace: Boolean(request.outsideWorkspace),
+                outsideWorkspace,
                 compoundOnly: assessment.compoundOnly,
                 workerSafeCompound,
                 executesProjectCode: assessment.executesProjectCode,
@@ -1092,14 +1102,29 @@ export class AgentLoop {
               throw new ApiError(40301, current.guardrailReason ?? '安全评估结果已变化，请重新发起操作');
             }
           }
-          const completed = await run(input);
-          signal.throwIfAborted();
-          output = completed;
-          if (name === 'run_shell') {
-            const status = output as { exitCode: number; timedOut: boolean };
-            ok = status.exitCode === 0 && !status.timedOut;
-          } else ok = !remoteMcp || !(output as { isError?: boolean }).isError;
-          summary = ok ? '操作完成' : remoteMcp ? 'MCP 工具报告执行失败' : '命令执行失败或超时';
+          if (name === 'run_shell' && validationExecution) {
+            const { grant, config, projectRoot } = validationExecution;
+            const approvedConfig = JSON.stringify(config);
+            const configStillCurrent = () => approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(session.workspaceId));
+            output = configStillCurrent()
+              ? await executeProjectAction(grant.actionId, config, projectRoot, signal, this.projectActionExecutor,
+                () => configStillCurrent())
+              : projectActionResult(grant.actionId, config, projectRoot, 'env_error',
+                '项目验证配置已变化，请重新批准验证动作', started);
+            signal.throwIfAborted();
+            const actionOutput = output as ProjectActionResult;
+            ok = actionOutput.status === 'passed';
+            summary = actionOutput.summary;
+          } else {
+            const completed = await run(input);
+            signal.throwIfAborted();
+            output = completed;
+            if (name === 'run_shell') {
+              const status = output as { exitCode: number; timedOut: boolean };
+              ok = status.exitCode === 0 && !status.timedOut;
+            } else ok = !remoteMcp || !(output as { isError?: boolean }).isError;
+            summary = ok ? '操作完成' : remoteMcp ? 'MCP 工具报告执行失败' : '命令执行失败或超时';
+          }
         } catch (error) {
           if (!signal.aborted && error instanceof WorkerGuidanceError) {
             worker?.callbacks.approvalAudit?.({
@@ -1166,10 +1191,14 @@ export class AgentLoop {
       inputSchema: sessionHistorySchema,
       execute: input => readSessionHistory(this.store, session.id, input, signal),
     });
-    if (!worker && root && files && session.workspaceKind === 'coding' && enabledPlugins.has('coding-essentials') &&
-        this.store.getWorkspaceProjectActions(session.workspaceId).updatedAt) {
+    const projectActionEnabled = root && files && session.workspaceKind === 'coding' &&
+      enabledPlugins.has('coding-essentials') && this.store.getWorkspaceProjectActions(session.workspaceId).updatedAt &&
+      (!worker || (worker.mode === 'workspace_write' && Boolean(worker.validationGrants?.length)));
+    if (projectActionEnabled) {
       tools.run_project_action = tool({
-        description: '运行本机配置中的 Maven 编译或指定测试类验证预设。已信任项目的每次执行均须获得用户批准。',
+        description: worker
+          ? '按预设 ID 运行本次编排计划已经批准的 Maven 编译或指定测试类验证动作，使用当前 Worktree 和项目设置中的 JDK/Maven。未获批动作仍需用户确认。'
+          : '运行本机配置中的 Maven 编译或指定测试类验证预设。已信任项目的每次执行均须获得用户批准。',
         inputSchema: projectActionInputSchema,
         execute: ({ actionId }, { toolCallId }) => trackTool(toolCallId,
           () => this.runProjectAction(turn, root, actionId, toolCallId), true),
@@ -1268,34 +1297,81 @@ export class AgentLoop {
     return tools;
   }
 
+  private validationGrantExecution(turn: Turn, root: string, grant: WorkerValidationGrant): ValidationGrantExecution | undefined {
+    const worker = turn.worker;
+    if (!worker || worker.mode !== 'workspace_write' || !worker.worktreeRoot ||
+        !within(resolve(worker.worktreeRoot), resolve(root))) return undefined;
+    const config = this.store.getWorkspaceProjectActions(turn.session.workspaceId);
+    if (!config.trusted || (grant.configurationDigest &&
+        validationGrantConfigDigest(config) !== grant.configurationDigest)) return undefined;
+    return { grant, config, projectRoot: resolve(worker.worktreeRoot) };
+  }
+
   private async runProjectAction(turn: Turn, root: string, actionId: ProjectActionId, callId: string) {
     const { session, turnId, executionSignal: signal } = turn;
     const { id: sessionId, workspaceId } = session;
+    const worker = turn.worker;
     const started = Date.now();
     const common = { sessionId, turnId, callId, toolName: 'run_project_action' };
     const call = { ...common, args: { actionId }, riskLevel: 'L3' as const };
-    const config = this.store.getWorkspaceProjectActions(workspaceId);
-    const callEventId = this.store.append(sessionId, 'tool', 'tool_call', call);
-    this.publish('tool_call', call, undefined, callEventId);
+    const grant = worker?.validationGrants?.find(item => item.actionId === actionId);
+    const authorized = grant ? this.validationGrantExecution(turn, root, grant) : undefined;
+    const config = authorized?.config ?? this.store.getWorkspaceProjectActions(workspaceId);
+    const projectRoot = authorized?.projectRoot ?? root;
+    if (worker) worker.callbacks.emit('tool_call', call);
+    else {
+      const callEventId = this.store.append(sessionId, 'tool', 'tool_call', call);
+      this.publish('tool_call', call, undefined, callEventId);
+    }
     let output: ProjectActionResult;
     try {
-      if (!config.trusted || (actionId === 'test_class' && !config.testClass)) {
-        output = await executeProjectAction(actionId, config, root, signal, this.projectActionExecutor);
+      if (authorized) {
+        worker?.callbacks.approvalAudit?.({
+          toolName: 'run_project_action', outcome: 'auto_allow',
+          reason: `本次运行已批准验证动作：${authorized.grant.label}`, riskLevel: 'L3',
+        });
+        const approvedConfig = JSON.stringify(config);
+        const configStillCurrent = () => approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(workspaceId));
+        output = await executeProjectAction(actionId, config, projectRoot, signal, this.projectActionExecutor,
+          () => configStillCurrent());
+      } else if (!config.trusted || (actionId === 'test_class' && !config.testClass)) {
+        output = await executeProjectAction(actionId, config, projectRoot, signal, this.projectActionExecutor);
       } else {
-        const result = projectActionResult(actionId, config, root, 'rejected', '用户拒绝了项目验证', started);
+        const result = projectActionResult(actionId, config, projectRoot, 'rejected', '用户拒绝了项目验证', started);
         const { commandPreview, workingDir, jdkHome } = result;
         const commandOrPath = [commandPreview, '工作目录 ' + workingDir, 'JDK ' + (jdkHome || '未配置')].join('\n');
         const permissionMode = this.store.session(sessionId).permissionMode;
         let approved: boolean;
+        let queued = false;
         try {
-          approved = await this.gate.wait({
-            ...common, workspaceId, permissionMode, riskLevel: 'L3', commandOrPath, guardrail: 'force_confirm', allowSession: false,
-          }, signal, { rejectOnTimeout: true });
+          const approval = this.gate.wait({
+            ...common, ...(worker?.taskId ? { taskId: worker.taskId } : {}),
+            workspaceId, permissionMode, riskLevel: 'L3', commandOrPath, guardrail: 'force_confirm', allowSession: false,
+          }, signal, { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
+          queued = Boolean(worker?.taskId && this.gate.hasPendingTask(worker.taskId));
+          if (queued) worker?.callbacks.approvalPending?.();
+          try {
+            approved = await approval;
+          } finally {
+            if (queued) worker?.callbacks.approvalSettled?.();
+          }
+          if (worker) worker.callbacks.approvalAudit?.({
+            toolName: 'run_project_action',
+            outcome: queued ? (approved ? 'manual_allow' : 'manual_reject') : (approved ? 'auto_allow' : 'auto_deny'),
+            reason: queued
+              ? approved ? '用户在审批卡中允许了本次操作' : '用户拒绝了本次操作'
+              : approved ? '项目验证需要用户授权' : '该操作未满足自动放行条件',
+            riskLevel: 'L3',
+          });
         } catch (error) {
           if (!(error instanceof ApiError) || error.code !== 40301) throw error;
           approved = false;
           if (error instanceof ApprovalTimeoutError) result.status = 'approval_timeout';
           result.summary = error.message;
+          worker?.callbacks.approvalAudit?.({
+            toolName: 'run_project_action', outcome: queued ? 'manual_reject' : 'auto_deny',
+            reason: error.message, riskLevel: 'L3',
+          });
         }
         signal.throwIfAborted();
         result.durationMs = Date.now() - started;
@@ -1303,7 +1379,7 @@ export class AgentLoop {
           const approvedConfig = JSON.stringify(config);
           const configStillCurrent = () => approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(workspaceId));
           output = configStillCurrent()
-            ? await executeProjectAction(actionId, config, root, signal, this.projectActionExecutor,
+            ? await executeProjectAction(actionId, config, projectRoot, signal, this.projectActionExecutor,
               preview => preview === commandPreview && configStillCurrent())
             : { ...result, status: 'env_error', summary: '本机项目验证配置已变化，请重新发起审批' };
         } else {
@@ -1312,15 +1388,18 @@ export class AgentLoop {
       }
     } catch (error) {
       output = signal.aborted
-        ? projectActionResult(actionId, config, root, 'aborted', '项目验证已取消', started)
-        : projectActionResult(actionId, config, root, 'env_error',
+        ? projectActionResult(actionId, config, projectRoot, 'aborted', '项目验证已取消', started)
+        : projectActionResult(actionId, config, projectRoot, 'env_error',
           error instanceof ApiError ? error.message : '项目验证运行异常，请重新发起验证', started);
     }
     const { summary } = output;
     const response = { ok: output.status === 'passed', summary, output };
     const event = { ...common, ...response, durationMs: Date.now() - started };
-    const resultEventId = this.store.append(sessionId, 'tool', 'tool_result', event);
-    this.publish('tool_result', event, undefined, resultEventId);
+    if (worker) worker.callbacks.emit('tool_result', event);
+    else {
+      const resultEventId = this.store.append(sessionId, 'tool', 'tool_result', event);
+      this.publish('tool_result', event, undefined, resultEventId);
+    }
     return response;
   }
 }

@@ -1,16 +1,37 @@
-import type { ProjectActionId } from '../shared/contract.ts';
-import type { SaveWorkspaceProjectActionsInput } from '../shared/contract.ts';
+import { createHash } from 'node:crypto';
+import type { ProjectActionId, SaveWorkspaceProjectActionsInput } from '../shared/contract.ts';
+import { projectActionCommandPreview, projectActionMavenArgs } from '../tools/project-actions.ts';
 import type { WorkerValidationGrant } from './worker-approval.ts';
-import { projectActionMavenArgs } from '../tools/project-actions.ts';
 
 function quoteArgument(value: string) {
   if (!/[\s"'&|<>;()$`*?[\]]/u.test(value)) return value;
   return '"' + value.replaceAll('"', '') + '"';
 }
 
-/** 生成可原样运行、可与实际命令逐参数比对的 Maven 验证命令。 */
-export function validationGrantCommand(actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput) {
+/** 生成可原样运行、可与实际命令逐参数比对的验证命令；已知工作树时直接指向配置的 JDK/Maven。 */
+export function validationGrantCommand(
+  actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput, root?: string,
+) {
+  if (root && config.jdkHome && config.mavenHome) return projectActionCommandPreview(actionId, config, root);
   return ['mvn', ...projectActionMavenArgs(actionId, config).map(quoteArgument)].join(' ');
+}
+
+export function validationGrantConfigDigest(config: SaveWorkspaceProjectActionsInput) {
+  return createHash('sha256').update(JSON.stringify([
+    config.trusted === true,
+    config.jdkHome ?? '',
+    config.mavenHome ?? '',
+    config.modulePath ?? '',
+    config.testClass ?? '',
+    config.timeoutSec ?? 180,
+  ])).digest('hex');
+}
+
+/** 外部 Worker 拿到的是当前实际工作树中的完整命令；计划批准时冻结的参数不会因配置变化而扩大。 */
+export function bindValidationGrantsToRoot(grants: readonly WorkerValidationGrant[], root: string) {
+  return grants.map(grant => grant.configuration
+    ? { ...grant, command: validationGrantCommand(grant.actionId, grant.configuration, root) }
+    : grant);
 }
 
 /**
@@ -22,6 +43,15 @@ export function createValidationGrants(
   config: SaveWorkspaceProjectActionsInput & { readonly trusted?: boolean },
 ): WorkerValidationGrant[] {
   if (!actions?.length || config.trusted !== true) return [];
+  const configuration = {
+    trusted: true as const,
+    jdkHome: config.jdkHome ?? '',
+    mavenHome: config.mavenHome ?? '',
+    modulePath: config.modulePath ?? '',
+    testClass: config.testClass ?? '',
+    timeoutSec: config.timeoutSec ?? 180,
+  };
+  const configurationDigest = validationGrantConfigDigest(configuration);
   const unique = new Set(actions);
   const grants: WorkerValidationGrant[] = [];
   if (unique.has('compile') && config.jdkHome && config.mavenHome) {
@@ -29,6 +59,8 @@ export function createValidationGrants(
       actionId: 'compile',
       label: '编译（test-compile）',
       command: validationGrantCommand('compile', config),
+      configuration,
+      configurationDigest,
     });
   }
   if (unique.has('test_class') && config.jdkHome && config.mavenHome && config.testClass) {
@@ -36,16 +68,18 @@ export function createValidationGrants(
       actionId: 'test_class',
       label: '运行指定测试类（test）',
       command: validationGrantCommand('test_class', config),
+      configuration,
+      configurationDigest,
     });
   }
   return grants;
 }
 
 /**
- * 仅接受不含重定向、管道、子表达式或动态展开的单条 Maven 命令。
+ * 仅接受不含重定向、管道、子表达式或动态展开的单条静态命令。
  * 解析只用于和已批准预设做逐参数比对，不会用于拆分并执行命令。
  */
-export function parseStaticMavenCommand(command: string): string[] | undefined {
+function parseStaticCommand(command: string): string[] | undefined {
   if (!command.trim() || /[\r\n\0]/u.test(command)) return undefined;
   const words: string[] = [];
   let current = '';
@@ -85,7 +119,12 @@ export function parseStaticMavenCommand(command: string): string[] | undefined {
   }
   if (quote) return undefined;
   push();
-  if (!words.length) return undefined;
+  return words.length ? words : undefined;
+}
+
+export function parseStaticMavenCommand(command: string): string[] | undefined {
+  const words = parseStaticCommand(command);
+  if (!words) return undefined;
   // 只匹配计划卡展示的 Maven 预设命令。不要接受工作区里的 ./mvnw、任意绝对路径
   // 或 PATH 搜索到的同名脚本；这些启动器可能来自 Agent 刚写入的工作树文件。
   const executable = words[0].toLowerCase();
@@ -98,13 +137,23 @@ function canonicalArguments(args: readonly string[]) {
 }
 
 export function matchValidationGrant(command: string, grants: readonly WorkerValidationGrant[]) {
-  const args = parseStaticMavenCommand(command);
-  if (!args) return undefined;
-  const actual = canonicalArguments(args);
+  const words = parseStaticCommand(command);
+  if (!words) return undefined;
+  const mavenArgs = parseStaticMavenCommand(command);
+  const actualMaven = mavenArgs ? canonicalArguments(mavenArgs) : undefined;
   return grants.find(grant => {
-    const expected = parseStaticMavenCommand(grant.command);
-    if (!expected) return false;
-    const canonical = canonicalArguments(expected);
-    return canonical.length === actual.length && canonical.every((word, index) => word === actual[index]);
+    if (actualMaven) {
+      const expected = parseStaticMavenCommand(grant.command);
+      if (expected) {
+        const canonical = canonicalArguments(expected);
+        if (canonical.length === actualMaven.length &&
+            canonical.every((word, index) => word === actualMaven[index])) return true;
+      }
+    }
+    // 配置了 JDK/Maven 的授权会直接携带完整启动命令。仅接受与授权命令逐参数一致的形式，
+    // 仍禁止追加参数、管道或改写可执行文件。
+    const expected = parseStaticCommand(grant.command);
+    return Boolean(expected && expected.length === words.length &&
+      expected.every((word, index) => word === words[index]));
   });
 }

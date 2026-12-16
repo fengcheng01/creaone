@@ -196,7 +196,7 @@ export interface RevertSnapshotResult {
   revertedIds?: string[];
   checkpointId?: string;
   revertedFiles?: string[];
-  skippedFiles?: { filePath: string; reason: "unowned" | "changed" | "conflict" }[];
+  skippedFiles?: { filePath: string; reason: "unowned" | "unverified" | "changed" | "conflict" }[];
   partial?: boolean;
 }
 

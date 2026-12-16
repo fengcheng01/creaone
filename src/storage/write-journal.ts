@@ -47,6 +47,13 @@ export class WriteJournal {
       snapshot_json=CASE WHEN ? THEN snapshot_json ELSE NULL END WHERE id=?`, result, Number(waitForCheckpoint), id);
   }
 
+  /** 返回待确认写入的写后摘要，供检查点证明当前文件确实来自这次合并。 */
+  ownership(ids: readonly string[]) {
+    if (!ids.length) return [];
+    return this.store.all<{ filePath: string; afterHash: string }>(`SELECT file_path AS filePath, after_hash AS afterHash
+      FROM file_writes WHERE id IN (${ids.map(() => '?').join(',')})`, ...ids);
+  }
+
   private markInterruptedTurn(sessionId: string, turnId: string) {
     // 同一轮连续编辑同一文件，只需核对最后一次写入。
     this.store.run(`UPDATE file_writes SET needs_review=1 WHERE rowid IN (

@@ -30,7 +30,7 @@ import type { PermissionGate } from './permission-gate.ts';
 import { readSessionHistory } from './session-history.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
 import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from './worker-approval.ts';
-import { matchValidationGrant } from './validation-grant.ts';
+import { bindValidationGrantsToRoot, matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
 
 export interface OrchestratorContext {
   sessionId: string;
@@ -438,6 +438,9 @@ export class OrchestratorEngine {
       work.validationGrants = isolated && mode === 'workspace_write' && (role === 'frontend' || role === 'backend')
         ? [...(work.validationGrants ?? [])]
         : [];
+      if (isolated && work.validationGrants?.length) {
+        work.validationGrants = bindValidationGrantsToRoot(work.validationGrants, isolated.worktreePath);
+      }
       const repo = !isolated && work.captureWorkspaceDiff && mode === 'workspace_write' && work.session.workspaceKind === 'coding'
         ? detectGitRepo(cwd) : null;
       const before = repo && await captureTree(repo, cwd, { fromCurrentIndex: true }).catch(() => null);
@@ -544,8 +547,14 @@ export class OrchestratorEngine {
               '隔离工作树中的静态只读命令与普通文件写入可按安全策略自动放行。构建和测试会执行项目代码，只有本次计划勾选并原样匹配的验证预设可免重复确认；避免变量拼接、命令替换、解释器注入和高危开关。'),
           '动态探查命令首次被拒不是执行结果：请改用 list_dir、read_file、search_text 或 search_dependency 等结构化工具；原命令再次请求才会进入人工确认。用户已拒绝后，不要通过更换变量名或拼接方式重复申请同一类探查。',
           work.validationGrants?.length
-            ? '本次编排计划已获得下列验证动作授权。只能在当前分配目录原样运行对应的单条命令；改动参数、目录或拼接其他命令会重新进入审批：\n' +
-              work.validationGrants.map(grant => '- ' + grant.label + '：' + grant.command).join('\n')
+            ? work.task.workerHarness === NATIVE_HARNESS
+              ? '本次编排计划已获得下列验证动作授权。需要验证时请调用 run_project_action 并传入对应 actionId，' +
+                '由 CreaOne 使用当前 Worktree 与项目设置中的 JDK/Maven 执行；不要直接运行 mvn。' +
+                '传入未获批的 actionId 仍会重新进入审批：\n' +
+                work.validationGrants.map(grant => '- ' + grant.label + '：' + grant.actionId + '（预设命令：' + grant.command + '）').join('\n')
+              : '本次编排计划已获得下列验证动作授权。只能在当前分配目录原样运行对应的单条命令；' +
+                '改动参数、目录或拼接其他命令会重新进入审批：\n' +
+                work.validationGrants.map(grant => '- ' + grant.label + '：' + grant.command).join('\n')
             : '',
           work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId),
         ].filter(Boolean).join('\n\n'),
@@ -680,9 +689,18 @@ export class OrchestratorEngine {
       }
       dynamicRetry = true;
     }
-    const authorizedValidation = shell && work.validationCwd === toolCwd
+    const matchedValidation = shell && work.validationCwd === toolCwd
       ? matchValidationGrant(tool.commandOrPath, work.validationGrants ?? [])
       : undefined;
+    const currentValidationConfig = matchedValidation?.configurationDigest
+      ? this.store.getWorkspaceProjectActions(work.session.workspaceId) : undefined;
+    const authorizedValidation = matchedValidation && (!currentValidationConfig ||
+      validationGrantConfigDigest(currentValidationConfig) === matchedValidation.configurationDigest)
+      ? matchedValidation : undefined;
+    // 受信任项目配置生成的完整 JDK/Maven 命令会显式引用工作区外安装目录。
+    // 只有携带冻结配置摘要且逐参数命中本次授权的命令才按“已校验路径”处理；硬拒绝和引擎强制确认仍保留。
+    const configuredValidation = Boolean(authorizedValidation?.configuration);
+    const decisionOutside = outside && !configuredValidation;
     const decision = decideWorkerApproval({
       mode,
       permissionMode,
@@ -690,9 +708,9 @@ export class OrchestratorEngine {
       cwd,
       toolName: tool.toolName,
       riskLevel: tool.riskLevel,
-      outsideWorkspace: outside,
+      outsideWorkspace: decisionOutside,
       command: shell ? tool.commandOrPath : undefined,
-      shell: assessment,
+      shell: assessment && configuredValidation ? { ...assessment, outsideWorkspace: false } : assessment,
       writePaths: tool.writePaths,
       engineGuardrail: tool.guardrail === 'force_confirm' ? 'force_confirm' : undefined,
       engineGuardrailReason: tool.guardrailReason,
@@ -856,8 +874,9 @@ export class OrchestratorEngine {
               journal.prepare(sessionId, task.parentTurnId, relative(scope, item.path), item.old, item.next)));
           },
           finalize: async files => {
+            const ownership = journal.ownership(writeIds);
             const result = await this.options.checkpoints.captureAfter(checkpoint, scope, files,
-              files.map(filePath => ({ filePath })));
+              ownership);
             checkpointId = result?.id;
             updated = this.store.transaction(() => {
               for (const writeId of writeIds) journal.finish(writeId, 'applied');

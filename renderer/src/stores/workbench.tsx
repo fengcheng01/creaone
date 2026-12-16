@@ -3720,7 +3720,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const result = await apiClient.revertTurn(activeSessionId, turnId, force);
         await Promise.all([refreshSnapshots(), refreshCheckpoints()]);
         pushToast(result.partial
-          ? `已回滚 ${result.revertedFiles?.length ?? 0} 个文件，${result.skippedFiles?.length ?? 0} 个文件因归属不明或已变化而保留`
+          ? `已回滚 ${result.revertedFiles?.length ?? 0} 个文件，${result.skippedFiles?.length ?? 0} 个文件因缺少写入证据或已变化而保留`
           : "已整轮撤销本轮修改的文件");
         return {};
       } catch (err) {
@@ -3749,7 +3749,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           force
         });
         await refreshCheckpoints();
-        pushToast(filePath ? `已回滚文件 ${filePath}` : result.partial
+        pushToast(result.skippedFiles?.length
+          ? `已保留 ${result.skippedFiles.length} 个文件，请核对差异后再确认覆盖`
+          : filePath ? `已回滚文件 ${filePath}` : result.partial
           ? `已回滚 ${result.revertedFiles?.length ?? 0} 个文件，${result.skippedFiles?.length ?? 0} 个文件已保留`
           : "已整轮回滚 Git Checkpoint 修改");
         return {};

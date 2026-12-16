@@ -629,7 +629,7 @@ function executesProjectCode(words: string[]) {
 }
 
 function pathArgument(word: string) {
-  if (/^(?:--?[\w-]+[=:]|of=)/iu.test(word)) word = word.slice(word.search(/[=:]/u) + 1);
+  if (/^(?:--?[\w.-]+[=:]|of=)/iu.test(word)) word = word.slice(word.search(/[=:]/u) + 1);
   if (!word || /^--?/u.test(word) || /^[a-z][\w+.-]*:\/\//iu.test(word)) return '';
   return word;
 }

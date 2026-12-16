@@ -5,6 +5,16 @@ export interface WorkerValidationGrant {
   actionId: 'compile' | 'test_class';
   label: string;
   command: string;
+  /** 计划批准时冻结的项目配置；配置变更后旧授权不再自动放行。 */
+  configuration?: {
+    trusted: true;
+    jdkHome: string;
+    mavenHome: string;
+    modulePath: string;
+    testClass: string;
+    timeoutSec: number;
+  };
+  configurationDigest?: string;
 }
 
 export interface WorkerApprovalInput {

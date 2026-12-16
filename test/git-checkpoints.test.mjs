@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,9 +31,13 @@ test('检查点保护 Git index，整轮回滚先检测所有文件，再恢复�
     const before = await checkpoints.captureBefore(session.id, 'turn-id', 'codex', repo);
     writeFileSync(original, '轮后\n');
     writeFileSync(added, '新增\n');
-    const checkpoint = await checkpoints.captureAfter(before);
+    const checkpoint = await checkpoints.captureAfter(before, repo, [], [
+      { filePath: 'original.txt', afterHash: sha256('轮后\n') },
+      { filePath: '新增.txt', afterHash: sha256('新增\n') },
+    ]);
     assert.equal(checkpoint.files.length, 2);
     assert.equal(checkpoint.files.find(file => file.filePath === '新增.txt').isNew, true);
+    assert.ok(checkpoint.files.every(file => file.ownership === 'confirmed'));
     assert.deepEqual(readFileSync(join(root, '.git', 'index')), index);
     writeFileSync(added, '外部修改\n');
     await assert.rejects(checkpoints.revertTurn(session.id, 'turn-id', false), { code: 40901 });
@@ -48,6 +53,63 @@ test('检查点保护 Git index，整轮回滚先检测所有文件，再恢复�
   } finally {
     store.close();
   }
+});
+
+function sha256(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+async function checkpointFixture(t, prefix) {
+  const home = mkdtempSync(join(tmpdir(), prefix));
+  t.after(() => rmSync(home, { force: true, recursive: true }));
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  writeFileSync(join(root, 'draft.txt'), '原始\n');
+  git('add', '.');
+  git('-c', 'user.name=测试', '-c', 'user.email=test@example.com', 'commit', '-qm', '初始');
+  const store = new Store(join(home, 'data'));
+  t.after(() => store.close());
+  const workspace = store.createWorkspace({ name: '项目', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id });
+  const repo = detectGitRepo(workspace.rootPath);
+  assert.ok(repo);
+  return { root, store, session, repo, checkpoints: new GitCheckpoints(store) };
+}
+
+test('旧检查点缺少归属证据时默认保留草稿并列出，确认覆盖后才逐文件恢复', async t => {
+  const { root, session, repo, checkpoints } = await checkpointFixture(t, 'creaone-legacy-checkpoint-');
+  const before = await checkpoints.captureBefore(session.id, 'legacy-turn', 'codex', repo);
+  writeFileSync(join(root, 'draft.txt'), '旧版检查点写入\n');
+  const checkpoint = await checkpoints.captureAfter(before, repo);
+  assert.equal(checkpoint.files[0].ownership, undefined);
+  writeFileSync(join(root, 'draft.txt'), '用户后续草稿\n');
+
+  const skipped = await checkpoints.revertTurn(session.id, 'legacy-turn', false);
+  assert.equal(skipped.reverted, false);
+  assert.equal(skipped.partial, true);
+  assert.deepEqual(skipped.skippedFiles, [{ filePath: 'draft.txt', reason: 'unverified' }]);
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户后续草稿\n');
+
+  const one = await checkpoints.revertFile(checkpoint.id, 'draft.txt', true);
+  assert.deepEqual(one.revertedFiles, ['draft.txt']);
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '原始\n');
+});
+
+test('外部引擎只声明路径而没有写后摘要时不会覆盖同文件手工编辑', async t => {
+  const { root, session, repo, checkpoints } = await checkpointFixture(t, 'creaone-declared-checkpoint-');
+  const before = await checkpoints.captureBefore(session.id, 'declared-turn', 'codex', repo);
+  writeFileSync(join(root, 'draft.txt'), '外部引擎申报写入\n');
+  const checkpoint = await checkpoints.captureAfter(before, repo, [], [{ filePath: 'draft.txt' }]);
+  assert.equal(checkpoint.files[0].ownership, 'unverified');
+  writeFileSync(join(root, 'draft.txt'), '用户同文件手工编辑\n');
+
+  const result = await checkpoints.revertFile(checkpoint.id, 'draft.txt', false);
+  assert.equal(result.reverted, false);
+  assert.equal(result.partial, true);
+  assert.deepEqual(result.skippedFiles, [{ filePath: 'draft.txt', reason: 'unverified' }]);
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户同文件手工编辑\n');
 });
 
 test('改动文件的差异预览按总耗时封顶，超出预算的文件保留增删统计并注明预览已省略', async t => {

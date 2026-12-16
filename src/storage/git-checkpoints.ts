@@ -291,7 +291,9 @@ export class GitCheckpoints {
         continue;
       }
       if (proof.afterHash === undefined) {
-        file.ownership = 'confirmed';
+        // 外部引擎只申报“可能写过”不能证明当前内容确实来自本轮。缺少写后摘要时保留文件，
+        // 等用户核对差异后再明确选择逐文件恢复。
+        file.ownership = 'unverified';
         continue;
       }
       try {
@@ -368,8 +370,11 @@ export class GitCheckpoints {
     const plan: { key: string; path: string; current: FileState; next: FileState }[] = [];
     for (const file of active) {
       const key = file.filePath;
-      if (!force && file.ownership && file.ownership !== 'confirmed') {
-        skippedFiles.push({ filePath: key, reason: file.ownership });
+      // 旧版本检查点没有 ownership 字段，无法确认文件是否混有用户后续编辑。默认保守保留，
+      // 由用户核对差异后通过 force 逐文件覆盖，不能沿用旧版直接回滚行为。
+      const ownership = file.ownership ?? 'unverified';
+      if (!force && ownership !== 'confirmed') {
+        skippedFiles.push({ filePath: key, reason: ownership });
         continue;
       }
       const path = safeTarget(repo, scope, key, this.home);

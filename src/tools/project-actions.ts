@@ -245,7 +245,8 @@ export function projectActionMavenArgs(actionId: ProjectActionId, config: SaveWo
 }
 
 function commandPreview(executable: string, args: string[]) {
-  return [executable, ...args].map(arg => /[\s"]/u.test(arg) ? '"' + arg.replaceAll('"', '\\"') + '"' : arg).join(' ');
+  return [executable, ...args].map(arg => /[\s"'&|<>;()$`*?[\]]/u.test(arg)
+    ? '"' + arg.replaceAll('"', '\\"') + '"' : arg).join(' ');
 }
 
 function projectActionCommand(actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput, root: string) {
@@ -257,6 +258,13 @@ function projectActionCommand(actionId: ProjectActionId, config: SaveWorkspacePr
     ? commandPreview(join(jdkHome, 'bin', javaFile), [...launcherArgs(launcher, root), ...fixed])
     : commandPreview('mvn', fixed);
   return { jdkHome: jdkHome ?? config.jdkHome, preview };
+}
+
+/** 供外部 Worker 原样执行，也供计划卡与测试核对实际使用的 JDK/Maven 路径。 */
+export function projectActionCommandPreview(
+  actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput, root: string,
+) {
+  return projectActionCommand(actionId, config, root).preview;
 }
 
 export function projectActionPresets(config: SaveWorkspaceProjectActionsInput, root: string | null): ProjectActionPresetSummary[] {

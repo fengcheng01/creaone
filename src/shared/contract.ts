@@ -394,7 +394,7 @@ export type UpdateHarnessConfigInput = z.infer<typeof updateHarnessConfigSchema>
 export type SwitchSessionHarnessInput = z.infer<typeof switchSessionHarnessSchema>;
 export type RevertCheckpointInput = z.infer<typeof revertCheckpointSchema>;
 export type SwitchSessionHarnessResult = { session: Session; switched: boolean; fromHarness: HarnessId; toHarness: HarnessId };
-export type RevertSkippedReason = 'unowned' | 'changed' | 'conflict';
+export type RevertSkippedReason = 'unowned' | 'unverified' | 'changed' | 'conflict';
 export type RevertCheckpointResult = {
   reverted: boolean;
   checkpointId: string;
@@ -413,10 +413,11 @@ export interface GitCheckpointFile {
   diffText: string;
   reverted: boolean;
   /**
-   * 本轮对文件的归属证明。旧检查点没有该字段，按已有行为处理。
-   * unowned 表示执行期间出现但没有被任何工具声明的改动；changed 表示归属记录的写后摘要与当前检查点不一致。
+   * 本轮对文件的归属证明。旧检查点没有该字段，回滚时按缺少证据处理。
+   * unowned 表示执行期间出现但没有被任何工具声明的改动；unverified 表示只有路径声明、没有写后摘要；
+   * changed 表示归属记录的写后摘要与当前检查点不一致。
    */
-  ownership?: 'confirmed' | 'unowned' | 'changed';
+  ownership?: 'confirmed' | 'unowned' | 'unverified' | 'changed';
 }
 
 export interface GitCheckpoint {
