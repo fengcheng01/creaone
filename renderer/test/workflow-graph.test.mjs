@@ -17,6 +17,7 @@ import {
   createDraftGraphEdge,
   createDraftGraphNode,
   createFallbackWorkflowGraphsState,
+  describeRuntimeActivityBadge,
   extractLiveNodeActivity,
   formatLiveElapsed,
   findExecutionNodeId,
@@ -842,6 +843,61 @@ test("节点状态只跟随自己的当前阶段，不因整轮仍在实现或�
   assert.equal(fixingProjection.nodeVisuals["n-fe"].status, "idle");
   assert.match(fixingProjection.nodeVisuals["n-fe"].reason, /跳过返工/u);
   assert.equal(fixingProjection.nodeVisuals["n-be"].status, "running");
+});
+
+test("右侧抽屉徽标绑定所选节点，已完成节点不因整轮运行而显示运行中", () => {
+  const now = Date.parse("2026-12-07T10:03:10.000Z");
+  const runningAt = Date.parse("2026-12-07T10:01:01.000Z");
+  const doneBadge = describeRuntimeActivityBadge({
+    scope: "node",
+    visual: { status: "done" },
+    runActive: true,
+    lastActivityAt: Date.parse("2026-12-07T10:01:00.000Z"),
+    nowMs: now
+  });
+  assert.equal(doneBadge.tone, "done");
+  assert.equal(doneBadge.text, "已完成");
+  assert.doesNotMatch(doneBadge.text, /运行中/u);
+
+  const liveBadge = describeRuntimeActivityBadge({
+    scope: "node",
+    visual: { status: "running" },
+    runActive: true,
+    lastActivityAt: runningAt,
+    nowMs: Date.parse("2026-12-07T10:01:05.000Z")
+  });
+  assert.equal(liveBadge.tone, "live");
+  assert.match(liveBadge.text, /运行中 · 最近活动 4s 前/u);
+
+  const staleBadge = describeRuntimeActivityBadge({
+    scope: "node",
+    visual: { status: "running" },
+    runActive: true,
+    lastActivityAt: runningAt,
+    nowMs: now
+  });
+  assert.equal(staleBadge.tone, "stale");
+  assert.match(staleBadge.title, /可能卡住/u);
+
+  const waitingBadge = describeRuntimeActivityBadge({
+    scope: "node",
+    visual: { status: "running", waitingApproval: true },
+    runActive: true,
+    lastActivityAt: runningAt,
+    nowMs: now
+  });
+  assert.equal(waitingBadge.tone, "waiting");
+  assert.equal(waitingBadge.text, "等待审批");
+
+  const runBadge = describeRuntimeActivityBadge({
+    scope: "run",
+    visual: null,
+    runActive: true,
+    lastActivityAt: runningAt,
+    nowMs: Date.parse("2026-12-07T10:01:05.000Z")
+  });
+  assert.equal(runBadge.tone, "live");
+  assert.match(runBadge.text, /运行中 · 最近活动 4s 前/u);
 });
 
 test("审测节点字幕清洗：优先取结构化 latestReview.summary 并过滤原始 Markdown/JSON 围栏", () => {

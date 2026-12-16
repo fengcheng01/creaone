@@ -1551,3 +1551,12 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [主进程](../electron/main.ts)与[预加载桥](../electron/preload.cts)的轻量活动信号新增 `approvalsChanged`，只有审批集合变化才触发当前会话补拉，普通任务活动不增加审批请求。[审批同步回归](../renderer/test/approval-sync.test.mjs)覆盖延迟空快照与已到达审批的竞态、同修订下后发请求优先以及切换会话后的迟到响应。
 
 后端的 `557` 项测试中 `553` 项通过，`4` 项 Windows 专用用例在 macOS 跳过。前端 `227` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟与 `git diff --check` 通过。Electron 开发运行时加载生产前端，并使用隔离目录与本地模拟模型完成两组实窗验证。审批竞态用延迟返回的空审批快照配合先到的 SSE 审批事件，确认任务中心未打开时对话页直接显示待审批卡片，结果 `APPROVAL_RACE_PASS`。失败证据验证节点自身状态、安装、构建、测试与未知四组失败及脱敏摘要，结果 `WORKFLOW_EVIDENCE_PASS`。验证没有调用真实 Codex、Claude Code、ACP 或 Windows 桌面环境。
+
+## 2026-12-16 审批补拉收敛与抽屉节点徽标
+
+- 审查指出的两处遗漏成立。重连补拉 A 尚未返回时收到新审批 B，旧 A 快照会因修订变化被丢弃，但此前没有合并重拉，界面可能永久缺少仍在服务器等待的 A。右侧抽屉顶部徽标仍按整轮状态显示“运行中”，却按所选节点时间判断卡住，前端已完成、后端仍执行时会产生误报。
+- [审批快照协调器](../renderer/src/utils/approvalSync.ts)新增按会话调度的 `sync`。同一会话只允许一个在途补拉，期间再次触发只登记一次待重查；响应落盘前若修订号变化，当前快照作废并自动重拉最新服务端列表。切换会话后旧请求直接停止，已解决的审批不会因旧响应迟到而回到列表。[工作台](../renderer/src/stores/workbench.tsx)的重连、焦点恢复、页面可见与主进程审批事件统一走该入口。
+- [审批同步回归](../renderer/test/approval-sync.test.mjs)使用真实的 `ApprovalSnapshotCoordinator` 模拟事件顺序。延迟的 A 快照在 B 到达并推进修订后被丢弃，只收到事件也能自动重查一次并最终得到 A、B。另一用例在补拉期间解决 B，迟到快照包含 A、B 时不会重新提交，最终只剩 A。并发补拉用例确认同一会话始终只有一个在途请求，多次触发合并为一次重拉。
+- [节点徽标投影](../renderer/src/utils/workflowGraph.ts)新增 `describeRuntimeActivityBadge`，节点页签读取所选节点的运行态投影，只有节点自身为 `running` 时才显示“运行中”和最后活动时间，超过 2 分钟才标记可能卡住。已完成、失败、等待批准、等待审批和待执行分别显示对应文案。[右侧抽屉](../renderer/src/components/studio/NodeInspectorDrawer.tsx)的轨迹、输出和变更页签使用节点级徽标，「对照」页继续显示整轮状态。
+
+后端的 `557` 项测试中 `553` 项通过，`4` 项 Windows 专用用例在 macOS 跳过。前端 `231` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟与 `git diff --check` 通过。Electron 开发运行时加载生产前端，并使用隔离目录和本地构造的运行记录完成 `NODE_HEARTBEAT_BADGE_PASS`：前端节点已经完成、整轮仍处于返工时，右侧抽屉顶部显示“已完成”且不再带有运行中或卡住样式；原有 `APPROVAL_RACE_PASS` 继续通过，任务中心未打开时对话页仍能直接显示待审批卡片。A、B 事件顺序与已解决审批不复活使用真实协调器和模拟异步响应验证。本轮没有在 Windows 桌面安装包上复测，也没有调用真实 Codex、Claude Code 或 ACP 模型。

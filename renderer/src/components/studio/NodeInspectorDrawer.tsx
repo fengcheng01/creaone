@@ -25,6 +25,7 @@ import type { StudioSelection } from "./GraphCanvas";
 import {
   DISPLAY_ONLY_GRAPH_EDITABLE,
   computeTraceTimelineMetrics,
+  describeRuntimeActivityBadge,
   isExecutionNode,
   resolveStudioEngineColor,
   type WorkflowRunVisualProjection
@@ -216,6 +217,11 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     () => (selected?.kind === "node" ? nodes.find((n) => n.id === selected.id) ?? null : null),
     [nodes, selected]
   );
+  const runtimeNode = useMemo(() => {
+    if (mode !== "runtime") return null;
+    if (selectedNode) return selectedNode;
+    return nodes[0] ?? null;
+  }, [mode, nodes, selectedNode]);
 
   // 4B：运行态「最后活动时间/心跳」——即便引擎不上报工具事件，也能看出 worker 是否还在动、是否静默过久。
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -225,28 +231,31 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     const timer = setInterval(() => setNowTick(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [runIsActive]);
-  const lastActivityAt = useMemo(() => {
+  const activityTimes = useMemo(() => {
     const run = activeRun;
-    if (!run) return 0;
-    const roleFilter = selectedNode?.role;
-    const nodeId = selectedNode?.id;
-    let max = 0;
-    const bump = (value?: string) => { const ms = value ? Date.parse(value) : NaN; if (Number.isFinite(ms)) max = Math.max(max, ms); };
+    if (!run) return { run: 0, node: 0 };
+    let runMax = 0;
+    let nodeMax = 0;
+    const bump = (value: string | undefined, current: number) => {
+      const ms = value ? Date.parse(value) : NaN;
+      return Number.isFinite(ms) ? Math.max(current, ms) : current;
+    };
     for (const stage of run.stages) {
-      if (roleFilter && (stage.nodeId ? stage.nodeId !== nodeId : stage.role !== roleFilter)) continue;
-      bump(stage.startedAt); bump(stage.finishedAt);
-      for (const tr of stage.traces ?? []) { bump(tr.startedAt); bump(tr.finishedAt); }
+      const matchesNode = Boolean(runtimeNode) && (
+        stage.nodeId ? stage.nodeId === runtimeNode!.id : stage.role === runtimeNode!.role
+      );
+      const values: Array<string | undefined> = [stage.startedAt, stage.finishedAt];
+      for (const tr of stage.traces ?? []) values.push(tr.startedAt, tr.finishedAt);
+      for (const value of values) {
+        runMax = bump(value, runMax);
+        if (matchesNode) nodeMax = bump(value, nodeMax);
+      }
     }
-    if (!max) bump(run.updatedAt);
-    return max;
-  }, [activeRun, selectedNode]);
-  const activityAgoSec = lastActivityAt ? Math.max(0, Math.round((nowTick - lastActivityAt) / 1000)) : 0;
-  const activityText = !runIsActive
-    ? "已结束"
-    : lastActivityAt
-      ? `最近活动 ${activityAgoSec < 60 ? activityAgoSec + "s" : Math.floor(activityAgoSec / 60) + "m" + (activityAgoSec % 60) + "s"} 前`
-      : "等待开始";
-  const heartbeatStale = runIsActive && activityAgoSec > 120;
+    const updated = Date.parse(run.updatedAt);
+    if (!runMax) runMax = Number.isFinite(updated) ? updated : 0;
+    if (!nodeMax) nodeMax = runMax;
+    return { run: runMax, node: nodeMax };
+  }, [activeRun, runtimeNode]);
 
 
   // 单阶段重跑的就地覆盖状态（引擎/模型/思考等级），随选中节点重置为节点当前配置
@@ -297,13 +306,17 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     [edges, selected]
   );
 
-  const runtimeNode = useMemo(() => {
-    if (mode !== "runtime") return null;
-    if (selectedNode) return selectedNode;
-    return nodes[0] ?? null;
-  }, [mode, nodes, selectedNode]);
-
   const runtimeVisual = runtimeNode ? runtimeProjection?.nodeVisuals[runtimeNode.id] ?? null : null;
+  const heartbeatScope = runtimeTab === "diagnosis" ? "run" : "node";
+  const heartbeatBadge = activeRun
+    ? describeRuntimeActivityBadge({
+        scope: heartbeatScope,
+        visual: heartbeatScope === "node" ? runtimeVisual : null,
+        runActive: runIsActive,
+        lastActivityAt: heartbeatScope === "run" ? activityTimes.run : activityTimes.node,
+        nowMs: nowTick
+      })
+    : null;
   const triggerHistory = activeRun?.stages.filter(stage => stage.nodeId === runtimeNode?.id && stage.trigger) ?? [];
   const traceMetrics = useMemo(
     () => computeTraceTimelineMetrics(runtimeVisual?.traces ?? []),
@@ -424,13 +437,13 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
           >
             🧭 对照
           </button>
-          {activeRun && (
+          {heartbeatBadge && (
             <span
-              className={`studio-drawer-heartbeat ${runIsActive ? (heartbeatStale ? "stale" : "live") : "ended"}`}
-              title="Worker 最后活动时间（超过 2 分钟无活动会变黄，提示可能卡住）"
+              className={`studio-drawer-heartbeat ${heartbeatBadge.tone}`}
+              title={heartbeatBadge.title}
             >
               <span className="studio-hb-dot" aria-hidden="true" />
-              {runIsActive ? `运行中 · ${activityText}` : activityText}
+              {heartbeatBadge.text}
             </span>
           )}
         </div>

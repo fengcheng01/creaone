@@ -9096,6 +9096,26 @@ svg.studio-edge-layer {
   background: var(--amber, #d97706);
 }
 
+.studio-drawer-heartbeat.done .studio-hb-dot {
+  background: var(--green);
+}
+
+.studio-drawer-heartbeat.failed {
+  color: var(--red);
+}
+
+.studio-drawer-heartbeat.failed .studio-hb-dot {
+  background: var(--red);
+}
+
+.studio-drawer-heartbeat.waiting {
+  color: var(--amber, #d97706);
+}
+
+.studio-drawer-heartbeat.waiting .studio-hb-dot {
+  background: var(--amber, #d97706);
+}
+
 @keyframes trace-spin { to { transform: rotate(360deg); } }
 @keyframes activity-pulse {
   0%, 65%, 100% { opacity: .42; transform: translateY(0); }

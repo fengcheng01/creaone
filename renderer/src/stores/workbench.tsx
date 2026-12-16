@@ -1300,24 +1300,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     workflowCheckpointSyncRef.current = {};
   }, [markPendingApprovalsChanged]);
 
-  /** 以服务端当前挂起集合为准；较旧的详情或补全请求不得覆盖期间到达的审批事件。 */
-  const syncPendingApprovals = useCallback(async (sessionId: string) => {
-    const snapshot = approvalSnapshotRef.current!.beginSnapshot(sessionId);
-    try {
-      const next = await apiClient.listPendingApprovals(sessionId);
-      if (!approvalSnapshotRef.current!.accepts(snapshot, activeSessionIdRef.current)) return false;
-      setPendingApprovals(next);
-      setResolvingApprovalIds(prev => {
-        const activeIds = new Set(next.map(item => item.approvalId));
-        const entries = Object.entries(prev).filter(([id, submitting]) => submitting && activeIds.has(id));
-        return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries);
-      });
-      setChatEntries(prev => reconcileChatEntriesWithActiveApprovals(prev, next));
-      return true;
-    } catch {
-      return false;
-    }
-  }, []);
+  /** 以服务端当前挂起集合为准；同一会话只保留一个在途补拉，旧快照作废后合并重查。 */
+  const syncPendingApprovals = useCallback((sessionId: string) =>
+    approvalSnapshotRef.current!.sync({
+      sessionId,
+      activeSessionId: () => activeSessionIdRef.current,
+      load: id => apiClient.listPendingApprovals(id),
+      apply: next => {
+        setPendingApprovals(next);
+        setResolvingApprovalIds(prev => {
+          const activeIds = new Set(next.map(item => item.approvalId));
+          const entries = Object.entries(prev).filter(([id, submitting]) => submitting && activeIds.has(id));
+          return entries.length === Object.keys(prev).length ? prev : Object.fromEntries(entries);
+        });
+        setChatEntries(prev => reconcileChatEntriesWithActiveApprovals(prev, next));
+      }
+    }), []);
 
   // 翻页只追加已结束的旧记录，不替换正在流式更新的消息、审批和工作面板。
   const loadEarlier = useCallback(async () => {

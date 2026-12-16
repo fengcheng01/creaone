@@ -439,6 +439,100 @@ export interface ProjectWorkflowVisualsOptions {
   pendingApprovals?: readonly PendingApprovalRecord[];
 }
 
+export type RuntimeActivityBadgeTone = "live" | "stale" | "waiting" | "done" | "failed" | "ended";
+
+export interface RuntimeActivityBadge {
+  tone: RuntimeActivityBadgeTone;
+  text: string;
+  title: string;
+}
+
+function recentActivityLabel(lastActivityAt: number, nowMs: number) {
+  if (!Number.isFinite(lastActivityAt) || lastActivityAt <= 0 || !Number.isFinite(nowMs)) {
+    return { label: "", stale: false };
+  }
+  const seconds = Math.max(0, Math.round((nowMs - lastActivityAt) / 1000));
+  const elapsed = seconds < 60
+    ? `${seconds}s`
+    : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  return { label: `最近活动 ${elapsed} 前`, stale: seconds > 120 };
+}
+
+/**
+ * 将右侧抽屉顶部徽标绑定到实际观测对象。
+ * 节点页签只使用所选节点的投影状态，运行路径对照使用整轮状态。
+ */
+export function describeRuntimeActivityBadge(input: {
+  scope: "run" | "node";
+  visual?: Pick<NodeRuntimeVisual, "status" | "waitingApproval"> | null;
+  runActive: boolean;
+  lastActivityAt: number;
+  nowMs: number;
+}): RuntimeActivityBadge {
+  const activity = recentActivityLabel(input.lastActivityAt, input.nowMs);
+
+  if (input.scope === "run") {
+    if (!input.runActive) {
+      return { tone: "ended", text: "已结束", title: "当前运行已结束" };
+    }
+    return activity.stale
+      ? {
+          tone: "stale",
+          text: `运行中 · ${activity.label}`,
+          title: "整条编排超过 2 分钟无活动，可能卡住"
+        }
+      : {
+          tone: "live",
+          text: activity.label ? `运行中 · ${activity.label}` : "运行中",
+          title: "整条编排正在运行"
+        };
+  }
+
+  const visual = input.visual;
+  if (!input.runActive) {
+    if (visual?.status === "done") {
+      return { tone: "done", text: "已完成", title: "所选节点已完成" };
+    }
+    if (visual?.status === "failed") {
+      return { tone: "failed", text: "检出问题", title: "所选节点已结束并检出问题" };
+    }
+    return { tone: "ended", text: "已结束", title: "当前运行已结束" };
+  }
+  if (!visual) {
+    return { tone: "ended", text: "待执行", title: "所选节点当前没有运行中的阶段" };
+  }
+  if (visual.status === "waiting") {
+    return { tone: "waiting", text: "等待批准", title: "所选节点正在等待人工批准" };
+  }
+  if (visual.status === "running" && visual.waitingApproval) {
+    return { tone: "waiting", text: "等待审批", title: "所选节点正在等待操作审批" };
+  }
+  if (visual.status === "done") {
+    return {
+      tone: "done",
+      text: "已完成",
+      title: "所选节点已完成，整条编排可能仍在执行其他节点"
+    };
+  }
+  if (visual.status === "failed") {
+    return { tone: "failed", text: "检出问题", title: "所选节点已结束并检出问题" };
+  }
+  if (visual.status === "running") {
+    return activity.stale
+      ? {
+          tone: "stale",
+          text: `运行中 · ${activity.label}`,
+          title: "所选节点超过 2 分钟无活动，可能卡住"
+        }
+      : {
+          tone: "live",
+          text: activity.label ? `运行中 · ${activity.label}` : "运行中",
+          title: "所选节点正在运行"
+        };
+  }
+  return { tone: "ended", text: "待执行", title: "所选节点当前没有运行中的阶段" };
+}
+
 /** 运行态监控条节点摘要 */
 export interface MonitorNodeItem {
   node: WorkflowGraphNode;
