@@ -695,6 +695,7 @@ type Execution = {
   traceFlushTimer?: ReturnType<typeof setTimeout>;
   lastTraceFlushAt?: number;
   dirtyTraceStages?: Set<string>;
+  traceFlushRetries?: number;
   /** 恢复运行前核验通过、可以安全跳过的已应用阶段。 */
   verifiedAppliedStages?: Set<string>;
   /** 运行时退出前保存的中断阶段，恢复完成后不再使用。 */
@@ -1255,13 +1256,31 @@ export class WorkflowPipelineEngine {
       execution.traceFlushTimer = undefined;
     }
     const dirty = execution.dirtyTraceStages;
-    execution.dirtyTraceStages = undefined;
     if (!dirty?.size) return;
     execution.lastTraceFlushAt = performance.now();
     const stages = execution.run.stages.filter(stage => dirty.has(stage.id));
-    const revision = this.store.updateWorkflowStages(execution.run.id, stages);
+    let revision: number;
+    try {
+      revision = this.store.updateWorkflowStages(execution.run.id, stages);
+    } catch {
+      const retries = (execution.traceFlushRetries ?? 0) + 1;
+      execution.traceFlushRetries = retries;
+      if (retries <= 3 && !this.closed) {
+        const interval = this.options.traceFlushIntervalMs ?? 600;
+        execution.traceFlushTimer = setTimeout(() => this.flushPendingTraces(execution),
+          Math.max(20, Math.min(interval, 80 * 2 ** (retries - 1))));
+        execution.traceFlushTimer.unref();
+      }
+      return;
+    }
+    execution.traceFlushRetries = 0;
+    for (const id of dirty) execution.dirtyTraceStages?.delete(id);
     execution.run = { ...execution.run, revision };
-    this.publishDelta(execution.run, stages);
+    try {
+      this.publishDelta(execution.run, stages);
+    } catch {
+      // 数据库已是权威状态；实时推送失败只影响本帧，前端下次同步会补全。
+    }
   }
 
   private update(execution: Execution, patch: WorkflowRunPatch, persist?: (run: WorkflowRun) => void) {
@@ -1271,7 +1290,6 @@ export class WorkflowPipelineEngine {
     }
     if (execution.dirtyTraceStages?.size) {
       if (patch.stages === undefined) patch = { stages: execution.run.stages, ...patch };
-      execution.dirtyTraceStages = undefined;
       execution.lastTraceFlushAt = performance.now();
     }
     const previous = execution.run.status;
@@ -1282,6 +1300,7 @@ export class WorkflowPipelineEngine {
         return updated;
       })
       : this.store.updateWorkflowRun(execution.run.id, patch);
+    if (execution.dirtyTraceStages?.size) execution.dirtyTraceStages.clear();
     const { id, status, workspaceId } = execution.run;
     if (status === 'awaiting_approval' && previous !== status && this.options.island) {
       this.options.island.setWorkflowGate(id, this.store.workspace(workspaceId).rootPath ?? undefined);

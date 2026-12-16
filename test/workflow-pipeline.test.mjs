@@ -1276,6 +1276,15 @@ test('高频 taskTrace 合并节流减少写盘与 SSE 次数，且阶段结束�
       probe,
     },
   });
+  const updateWorkflowStages = store.updateWorkflowStages.bind(store);
+  let failTraceWrite = true;
+  store.updateWorkflowStages = (...args) => {
+    if (failTraceWrite) {
+      failTraceWrite = false;
+      throw new Error('injected delayed trace write failure');
+    }
+    return updateWorkflowStages(...args);
+  };
   store.patchOrchestrationProfile({
     presetId: 'creaone-native-only',
     requirePlanApproval: false,
@@ -1301,6 +1310,9 @@ test('高频 taskTrace 合并节流减少写盘与 SSE 次数，且阶段结束�
   await delay(160);
   assert.ok(publishedDeltas - beforeDeltas >= 1 && publishedDeltas - beforeDeltas <= 2,
     '实时轨迹应只推送变化阶段，实际增量推送次数=' + (publishedDeltas - beforeDeltas));
+  const recoveredTrace = store.workflowRun(run.id).stages.find(stage => stage.taskId === capturedTask.id);
+  assert.equal(recoveredTrace?.traces?.length, 20, '延迟写入失败后应合并最新版本并自动重试');
+  assert.equal(recoveredTrace?.output, 'output-20');
   releaseWorker.resolve();
   // 让后续实施与审测阶段快速走完
   for (let tick = 0; tick < 50; tick++) {
