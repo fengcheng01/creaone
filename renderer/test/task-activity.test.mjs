@@ -8,12 +8,15 @@ import {
   TASK_ACTIVITY_POLL_MS,
   appendTaskHistoryPage,
   filterTaskActivities,
+  filterTaskByStatus,
   filterTaskHistory,
   queueActionMeta,
   queueActivityPatch,
   queueActivitySummary,
   reconcileTaskHistory,
   summarizeActivity,
+  taskHistoryCsv,
+  taskHistoryExportName,
   taskActivityPollInterval,
   taskBudgets
 } from "../src/utils/taskActivity.ts";
@@ -262,4 +265,43 @@ test("后台刷新合并新任务，不丢已加载旧页；首屏完全换一�
     { truncated: true, nextBefore: "shifted-cursor" }
   );
   assert.equal(reconcileTaskHistory(current, shifted), shifted);
+});
+
+test("搜索框可按当前状态筛选取数，状态标签仍各自统计搜索命中", () => {
+  const rows = [
+    { status: "completed", promptExcerpt: "Maven 构建完成" },
+    { status: "completed", promptExcerpt: "Maven 编译完成" },
+    { status: "failed", promptExcerpt: "网络请求失败" }
+  ];
+  const searched = filterTaskHistory("Maven", rows);
+  assert.equal(searched.length, 2);
+  assert.equal(filterTaskByStatus(searched, "all").length, 2);
+  assert.equal(filterTaskByStatus(searched, "completed").length, 2);
+  assert.equal(filterTaskByStatus(searched, "failed").length, 0);
+});
+
+test("历史任务导出保留用量并防护电子表格公式注入", () => {
+  const rows = [
+    {
+      ...historyRow("r1", 0),
+      promptExcerpt: '=HYPERLINK("https://example.invalid","打开")',
+      sessionTitle: '  +cmd|" /C calc',
+      workspaceName: "CreaOne",
+      workflowId: "wf-1",
+      workflowStatus: "completed",
+      round: 2,
+      usage: {
+        elapsedMs: 4200, calls: 3, inputTokens: 100, outputTokens: 50,
+        partialCalls: 1, tokenLimit: 0, timeLimitMs: 0
+      }
+    }
+  ];
+  const csv = taskHistoryCsv(rows);
+  assert.ok(csv.startsWith("\uFEFF"));
+  assert.match(csv, /"结束时间","状态","异常分类"/u);
+  assert.match(csv, /"'=HYPERLINK\(""https:\/\/example\.invalid"",""打开""\)"/u);
+  assert.match(csv, /"'  \+cmd\|"" \/C calc"/u);
+  assert.match(csv, /"编排","2","'=HYPERLINK/u);
+  assert.match(csv, /"4200","3","100","50","150","部分"/u);
+  assert.equal(taskHistoryExportName("7d", "2026-12-16T12:34:00.000Z"), "creaone-task-history-7d-202612161234.csv");
 });

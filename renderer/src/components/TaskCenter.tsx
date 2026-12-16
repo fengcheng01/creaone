@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, ChevronDown, ChevronUp, History, ListOrdered, ListTodo,
+  ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, ChevronDown, ChevronUp, Download, History, ListOrdered, ListTodo,
   Pause, Pencil, Play, Search, X
 } from "lucide-react";
 import type {
@@ -26,6 +26,7 @@ import { resolveWorkflowCurrentPhaseLabel } from "../utils/orchestration";
 import {
   appendTaskHistoryPage,
   filterTaskActivities,
+  filterTaskByStatus,
   filterTaskHistory,
   issueLabels,
   queueActionMeta,
@@ -33,8 +34,12 @@ import {
   queueActivitySummary,
   reconcileTaskHistory,
   summarizeActivity,
+  taskHistoryCsv,
+  taskHistoryExportName,
+  taskStatusLabels,
   taskActivityPollInterval,
-  taskBudgets
+  taskBudgets,
+  triggerCsvDownload
 } from "../utils/taskActivity";
 import {
   DEFAULT_TASK_QUIET_HOURS,
@@ -45,10 +50,7 @@ import {
 import "../styles/tasks.css";
 
 type Status = SessionActivity["status"];
-const labels = {
-  pending: "待确认", running: "运行中", paused: "已暂停", interrupted: "已中断",
-  failed: "失败", completed: "已完成", cancelled: "已取消"
-};
+const labels = taskStatusLabels;
 const order = Object.keys(labels) as Status[];
 const notificationKey = "creaone.notifyApprovals";
 type TaskCenterView = "current" | "history";
@@ -383,6 +385,19 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       if (historyMoreRequest.current === request) setHistoryLoadingMore(false);
     }
   };
+  const exportHistory = () => {
+    if (!shownHistory.length || !history) return;
+    const downloaded = triggerCsvDownload(
+      taskHistoryExportName(history.range, history.generatedAt),
+      taskHistoryCsv(shownHistory)
+    );
+    if (!downloaded) {
+      pushToast("当前环境无法导出历史任务", "error");
+      return;
+    }
+    const partialHint = history.truncated ? "，加载更早任务后可导出更多" : "";
+    pushToast(`已导出当前筛选的 ${shownHistory.length} 条历史任务${partialHint}`);
+  };
   const closeQueueDetails = () => {
     queueRequest.current++;
     expandedQueueRef.current = null;
@@ -428,8 +443,9 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const searchedHistory = filterTaskHistory(search, historyRows);
   const activeRows: ReadonlyArray<SessionActivity | TaskHistoryRecord> =
     view === "history" ? searchedHistory : searchedCurrent;
-  const shownCurrent = filter === "all" ? searchedCurrent : searchedCurrent.filter((r) => r.status === filter);
-  const shownHistory = filter === "all" ? searchedHistory : searchedHistory.filter((r) => r.status === filter);
+  const shownCurrent = filterTaskByStatus(searchedCurrent, filter);
+  const shownHistory = filterTaskByStatus(searchedHistory, filter);
+  const searchMatchCount = view === "history" ? shownHistory.length : shownCurrent.length;
   const summary = view === "current" && visible && online && !stale ? summarizeActivity(shownCurrent) : null;
   const historySummary = view === "history" && history ? summarizeTaskHistory(historyRows) : null;
   const searching = Boolean(search.trim());
@@ -688,7 +704,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                   setSearch("");
                 }
               }} />
-            {searching && <span role="status">{activeRows.length} 个匹配</span>}
+            {searching && <span role="status">{searchMatchCount} 个匹配</span>}
             {search && <button type="button" aria-label="清除任务搜索" title="清除搜索"
               onClick={() => setSearch("")}><X size={13} /></button>}
           </div>
@@ -706,10 +722,18 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                   }}>{item.label}</button>
                 ))}
               </div>
-              {historyLoading && <span role="status">正在读取…</span>}
-              {(historyStale || !online) && <span className="task-history-warning" role="status">
-                {!online ? "连接已断开，显示上次结果" : "同步失败，显示上次结果"}
-              </span>}
+              <div className="task-history-actions">
+                {historyLoading && <span role="status">正在读取…</span>}
+                {(historyStale || !online) && <span className="task-history-warning" role="status">
+                  {!online ? "连接已断开，显示上次结果" : "同步失败，显示上次结果"}
+                </span>}
+                <button type="button" className="task-history-export" disabled={!shownHistory.length}
+                  aria-label="导出当前筛选的历史任务"
+                  title={!shownHistory.length ? "当前筛选没有可导出的历史任务"
+                    : history?.truncated ? "导出当前筛选的已加载记录，加载更早任务后可导出更多"
+                      : "导出当前筛选的全部历史任务"}
+                  onClick={exportHistory}><Download size={13} />导出 CSV</button>
+              </div>
             </div>
           )}
           <nav aria-label="筛选任务">

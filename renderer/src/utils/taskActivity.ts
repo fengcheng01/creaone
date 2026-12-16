@@ -1,5 +1,7 @@
 import { TASK_HISTORY_PAGE_SIZE } from "../../../common/task-history.ts";
-import type { MessageQueue, SessionActivity, TaskHistory, TaskHistoryRecord } from "../../../src/shared/contract.ts";
+import type {
+  MessageQueue, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord
+} from "../../../src/shared/contract.ts";
 
 export const TASK_ACTIVITY_POLL_MS = 3000;
 export const TASK_ACTIVITY_FALLBACK_POLL_MS = 15000;
@@ -14,6 +16,11 @@ export const issueLabels: Record<NonNullable<SessionActivity["issue"]>, string> 
   interrupted: "运行中断", writes: "写入待核对", steps: "达到步数上限", access: "权限或认证",
   timeout: "请求超时", network: "网络连接", quota: "额度或限流", context: "上下文限制",
   workflow: "编排异常", execution: "执行异常"
+};
+
+export const taskStatusLabels: Record<SessionActivity["status"], string> = {
+  pending: "待确认", running: "运行中", paused: "已暂停", interrupted: "已中断",
+  failed: "失败", completed: "已完成", cancelled: "已取消"
 };
 
 type TaskActivitySearchRow = SessionActivity & {
@@ -53,6 +60,76 @@ export function filterTaskHistory(query: string, rows: readonly TaskHistoryRecor
     row.workflowId,
     row.issue ? issueLabels[row.issue] : undefined
   ]));
+}
+
+/** 状态筛选用于列表和搜索计数，避免搜索框沿用筛选前的命中数。 */
+export function filterTaskByStatus<T extends { status: SessionActivity["status"] }>(
+  rows: readonly T[],
+  status: SessionActivity["status"] | "all"
+): readonly T[] {
+  return status === "all" ? rows : rows.filter(row => row.status === status);
+}
+
+function csvCell(value: string | number | undefined) {
+  let text = value === undefined ? "" : String(value);
+  if (text.length > 4_096) text = text.slice(0, 4_095) + "…";
+  if (/^(?:\s*[=+\-@]|[\t\r])/u.test(text)) text = "'" + text;
+  return `"${text.replace(/"/gu, '""')}"`;
+}
+
+/** 将当前筛选出的历史任务生成 CSV。单元格按电子表格公式注入规则转义。 */
+export function taskHistoryCsv(records: readonly TaskHistoryRecord[]): string {
+  const header = [
+    "结束时间", "状态", "异常分类", "工作区", "会话", "任务来源", "编排轮次",
+    "需求摘要", "耗时（毫秒）", "模型调用", "输入 Token", "输出 Token", "Token 合计", "用量完整"
+  ];
+  const rows = records.map(record => {
+    const usage = record.usage;
+    return [
+      record.updatedAt,
+      taskStatusLabels[record.status],
+      record.issue ? issueLabels[record.issue] : "",
+      record.workspaceName,
+      record.sessionTitle,
+      record.workflowId ? "编排" : "对话",
+      record.round,
+      record.promptExcerpt,
+      usage?.elapsedMs,
+      usage?.calls,
+      usage?.inputTokens,
+      usage?.outputTokens,
+      usage ? usage.inputTokens + usage.outputTokens : undefined,
+      usage ? usage.partialCalls ? "部分" : "完整" : ""
+    ].map(csvCell).join(",");
+  });
+  return "\uFEFF" + [header.map(csvCell).join(","), ...rows].join("\r\n") + "\r\n";
+}
+
+export function taskHistoryExportName(range: TaskHistoryRange, generatedAt: string) {
+  const timestamp = Date.parse(generatedAt);
+  const date = Number.isFinite(timestamp) ? new Date(timestamp) : new Date();
+  const stamp = date.toISOString().slice(0, 16).replace(/[-:T]/gu, "").slice(0, 12);
+  return `creaone-task-history-${range}-${stamp}.csv`;
+}
+
+/** 通过 Blob 下载当前筛选结果，不写入工作区或项目目录。 */
+export function triggerCsvDownload(filename: string, csv: string): boolean {
+  if (typeof document === "undefined" || typeof URL === "undefined") return false;
+  const safeName = filename.trim() || `creaone-task-history-${Date.now()}.csv`;
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = safeName.endsWith(".csv") ? safeName : `${safeName}.csv`;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  try {
+    link.click();
+    return true;
+  } finally {
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
 }
 
 function sortTaskHistory(records: readonly TaskHistoryRecord[]) {
