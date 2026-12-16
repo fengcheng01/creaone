@@ -27,7 +27,7 @@ import {
   TASK_HISTORY_QUERY_MAX, isTaskHistoryIssue, isTaskHistoryRange, isTaskHistoryStatus, normalizeTaskHistoryQuery,
   parseTaskHistoryCursor
 } from '../../common/task-history.ts';
-import { deliverableVideoMime } from '../../common/deliverable.ts';
+import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
@@ -194,7 +194,10 @@ async function serveDeliverableVideo(
   res: ServerResponse,
   file: ReturnType<typeof resolveDeliverable>,
   mime: string,
+  revision: string | null,
 ) {
+  if (!revision || revision.length > 512) throw new ApiError(40001, '视频文件地址缺少有效版本，请重新打开文件');
+  if (revision !== deliverableFileRevision(file.stat)) throw new ApiError(40901, '视频文件已变动，请重新获取预览');
   let handle: Awaited<ReturnType<typeof open>>;
   try {
     handle = await open(file.target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -211,6 +214,7 @@ async function serveDeliverableVideo(
         current.size !== file.stat.size || current.mtimeMs !== file.stat.mtimeMs) {
       throw new ApiError(40901, '文件已变动，请重新打开');
     }
+    if (revision !== deliverableFileRevision(current)) throw new ApiError(40901, '视频文件已变动，请重新获取预览');
     const size = current.size;
     const range = parseByteRange(req.headers.range, size);
     const headers = {
@@ -1075,7 +1079,7 @@ export async function startRuntime({
         const file = resolveDeliverable(store, home, id, path);
         const mime = deliverableVideoMime(file.target);
         if (!mime) throw new ApiError(40001, '仅支持在应用内预览视频文件');
-        return serveDeliverableVideo(req, res, file, mime);
+        return serveDeliverableVideo(req, res, file, mime, url.searchParams.get('v'));
       }
       if (count === 4 && id && nested && method === 'GET') {
         if (url.searchParams.has('page') && (action === 'args' || action === 'output' || action === 'table' || action === 'diff')) {

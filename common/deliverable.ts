@@ -14,18 +14,39 @@ export function deliverableVideoMime(path: string): string | undefined {
   return dot >= 0 ? videoMimeByExtension.get(name.slice(dot)) : undefined;
 }
 
+export interface DeliverableRevisionStat {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  birthtimeMs: number;
+  dev: number;
+  ino: number;
+}
+
+export function deliverableFileRevision(stat: DeliverableRevisionStat): string {
+  const micros = (value: number) => Math.round(value * 1000).toString(36);
+  return [
+    stat.size.toString(36),
+    micros(stat.mtimeMs),
+    micros(stat.ctimeMs),
+    micros(stat.birthtimeMs),
+    stat.dev.toString(36),
+    stat.ino.toString(36),
+  ].join(".");
+}
+
 export function deliverableContentUrl(
   baseUrl: string,
   token: string,
   sessionId: string,
   path: string,
-  revision?: number
+  revision?: string
 ): string {
   const base = baseUrl.trim().replace(/\/+$/u, "");
   if (!base || !sessionId || !path) return "";
   const query = new URLSearchParams({ path });
   if (token) query.set("token", token);
-  if (revision !== undefined) query.set("v", String(Math.trunc(revision)));
+  if (revision !== undefined) query.set("v", revision);
   return `${base}/sessions/${encodeURIComponent(sessionId)}/deliverable?${query.toString()}`;
 }
 

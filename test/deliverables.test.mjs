@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { inspectDeliverable, resolveDeliverable } from '../src/runtime/deliverables.ts';
+import { deliverableFileRevision } from '../common/deliverable.ts';
 import { DatabaseJobs } from '../src/storage/database-jobs.ts';
 import { indexFileSources, indexCheckpointPaths } from '../src/storage/file-sources.ts';
 import { replaceFile } from '../src/storage/file-state.ts';
@@ -36,6 +37,7 @@ test('产物按会话授权，支持反斜线和中文，安装包只返回元�
     name,
     bytes: 5,
     modified: file(path).stat.mtimeMs,
+    revision: deliverableFileRevision(file(path).stat),
   });
   const text = 'a'.repeat(65535);
   writeFileSync(join(root, '测试 1.md'), text + '🌱');

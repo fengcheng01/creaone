@@ -175,7 +175,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
   const Icon = video ? FileVideo
     : /\.(exe|msi|dmg|pkg|zip|tar|gz|7z)$/iu.test(name) ? FileArchive : FileText;
   const videoUrl = info?.video
-    ? apiClient.deliverableUrl(file.sessionId, info.path, info.modified)
+    ? apiClient.deliverableUrl(file.sessionId, info.path, info.revision)
     : "";
   const quoteToComposer = (selection: CodeQuoteSelection) => {
     const key = draftKeyForSession(file.sessionId);
@@ -224,12 +224,14 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
         <div>
           <button type="button" onClick={() => {
             setVideoError(false);
+            setInfo(undefined);
             setVideoAttempt(value => value + 1);
+            setRetry(value => value + 1);
           }}><RefreshCw size={13} />重试播放</button>
           <button type="button" onClick={() => run(file, "openWith")}><AppWindow size={13} />使用其他应用打开</button>
         </div>
       </div> : <video
-        key={`${info.path}:${info.modified}:${videoAttempt}`}
+        key={`${info.path}:${info.revision}:${videoAttempt}`}
         className="file-video"
         src={videoUrl}
         controls

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileCategory, uniqueMoves } from '../src/utils/fileCatalog.ts';
 import { deliverableContentUrl, deliverablePath, deliverableVideoMime } from '../../common/deliverable.ts';
@@ -61,11 +62,21 @@ test('视频产物识别常见内嵌格式并生成带会话授权的编码 URL'
     'token&1',
     'session/1',
     'D:\\项目\\演示 1&2.mp4',
-    1234.9
+    'mtime.ctime.ino'
   );
   const url = new URL(raw);
   assert.equal(url.pathname, '/api/v1/sessions/session%2F1/deliverable');
   assert.equal(url.searchParams.get('path'), 'D:\\项目\\演示 1&2.mp4');
   assert.equal(url.searchParams.get('token'), 'token&1');
-  assert.equal(url.searchParams.get('v'), '1234');
+  assert.equal(url.searchParams.get('v'), 'mtime.ctime.ino');
+});
+
+test('视频重试先清掉旧地址并重新请求文件预览信息', () => {
+  const source = readFileSync(new URL('../src/components/Deliverable.tsx', import.meta.url), 'utf8');
+  const retryAt = source.indexOf('重试播放');
+  const retryBlock = source.slice(Math.max(0, retryAt - 400), retryAt + 300);
+  assert.match(retryBlock, /setInfo\(undefined\)/u);
+  assert.match(retryBlock, /setRetry\(value => value \+ 1\)/u);
+  assert.match(source, /deliverableUrl\(file\.sessionId, info\.path, info\.revision\)/u);
+  assert.match(source, /key=\{`\$\{info\.path\}:\$\{info\.revision\}:\$\{videoAttempt\}`\}/u);
 });

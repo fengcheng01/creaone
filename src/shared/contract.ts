@@ -2103,6 +2103,8 @@ export interface DeliverableInfo {
   referencePath?: string;
   bytes: number;
   modified: number;
+  /** 当前文件状态与身份的版本标识，用于拒绝旧地址读取被覆盖后的同名文件。 */
+  revision: string;
   text?: string;
   truncated?: boolean;
   image?: string;

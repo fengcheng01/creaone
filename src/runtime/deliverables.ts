@@ -7,7 +7,7 @@ import type { DeliverableInfo } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { imageInfo } from './attachments.ts';
-import { deliverableVideoMime } from '../../common/deliverable.ts';
+import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
 
 // 路径来自模型回复，只有会话和桌面宿主能决定可访问的目录。
 export function resolveDeliverable(store: Store, home: string, sessionId: string, input: string) {
@@ -61,6 +61,7 @@ export async function inspectDeliverable(
     referencePath,
     bytes: stat.size,
     modified: stat.mtimeMs,
+    revision: deliverableFileRevision(stat),
   };
   const ext = extname(target).toLowerCase();
   const image = /^\.(png|jpe?g|webp|gif)$/iu.test(ext);

@@ -269,7 +269,7 @@ class CreaOneApiClient {
   }
 
   /** 构造会话内视频产物的授权流式 URL，供原生 video 元素直接播放。 */
-  public deliverableUrl(sessionId: string, path: string, revision?: number): string {
+  public deliverableUrl(sessionId: string, path: string, revision?: string): string {
     return deliverableContentUrl(this.config.baseUrl, this.config.token, sessionId, path, revision);
   }
 

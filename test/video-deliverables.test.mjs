@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deliverableContentUrl } from '../common/deliverable.ts';
+import { deliverableContentUrl, deliverableFileRevision } from '../common/deliverable.ts';
 import { createKeychain } from '../electron/keychain.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 
@@ -42,11 +42,12 @@ test('视频产物经会话授权流式读取，支持 Range 拖动并隔离其�
     name: '视频项目', kind: 'coding', rootPath: project,
   });
   const { id: sessionId } = await api('/sessions', 'POST', { workspaceId });
-  const media = (path, token = runtime.config.token) => deliverableContentUrl(
+  const media = (path, token = runtime.config.token, revision = deliverableFileRevision(statSync(path))) => deliverableContentUrl(
     runtime.config.baseUrl,
     token,
     sessionId,
     path,
+    revision,
   );
   const url = media(video);
 
@@ -115,6 +116,31 @@ test('视频产物经会话授权流式读取，支持 Range 拖动并隔离其�
   const nonVideo = await fetch(media(note), { signal: AbortSignal.timeout(10_000) });
   assert.equal(nonVideo.status, 400);
   assert.equal((await nonVideo.json()).code, 40001);
+
+  const replacement = Buffer.from('ABCDEFGHIJKLMNOP');
+  writeFileSync(video, replacement);
+  const staleRange = await fetch(url, {
+    headers: { Range: 'bytes=2-5' },
+    signal: AbortSignal.timeout(10_000),
+  });
+  assert.equal(staleRange.status, 409);
+  assert.equal((await staleRange.json()).code, 40901);
+  const freshUrl = media(video);
+  assert.notEqual(freshUrl, url);
+  const freshRange = await fetch(freshUrl, {
+    headers: { Range: 'bytes=2-5' },
+    signal: AbortSignal.timeout(10_000),
+  });
+  assert.equal(freshRange.status, 206);
+  assert.equal(Buffer.from(await freshRange.arrayBuffer()).toString(), 'CDEF');
+  const missingVersion = await fetch(deliverableContentUrl(
+    runtime.config.baseUrl,
+    runtime.config.token,
+    sessionId,
+    video,
+  ), { signal: AbortSignal.timeout(10_000) });
+  assert.equal(missingVersion.status, 400);
+  assert.equal((await missingVersion.json()).code, 40001);
 
   const firstPersonal = await api('/sessions', 'POST', { workspaceId: 'personal' });
   const secondPersonal = await api('/sessions', 'POST', { workspaceId: 'personal' });
