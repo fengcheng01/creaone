@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
 import { relative, resolve } from 'node:path';
@@ -1302,6 +1303,48 @@ export class AgentLoop {
     }
     if (worker?.mode === 'read_only') {
       for (const name of ['patch_file', 'write_file', 'run_shell', 'office_export_spreadsheet', 'office_export_word', 'browser_act']) delete tools[name];
+    }
+    if (worker?.taskId && this.attachments) {
+      const attachmentStore = this.attachments;
+      const workflowAttachments = this.store.workflowAttachmentsForTask(session.id, worker.taskId);
+      if (workflowAttachments.length) {
+        const attachmentInput = jsonSchema<{ index: number; offset?: number; limit?: number }>({
+          type: 'object', additionalProperties: false, required: ['index'],
+          properties: {
+            index: { type: 'integer', minimum: 1, description: '附件清单中的编号' },
+            offset: { type: 'integer', minimum: 0, description: '从第几个字符开始，默认 0' },
+            limit: { type: 'integer', minimum: 1, maximum: 8_000, description: '最多返回字符数，默认 4,000' },
+          },
+        });
+        tools.read_workflow_attachment = define('read_workflow_attachment',
+          '按附件清单编号分段读取本次编排的文本附件；每次读取都会校验内容摘要，摘要变化时拒绝返回。',
+          attachmentInput, async ({ index, offset = 0, limit = 4_000 }) => {
+            const ref = workflowAttachments[index - 1];
+            if (!ref || ref.kind !== 'file') throw new ApiError(40001, '附件编号不存在或不是可读取文件');
+            let bytes: Buffer;
+            if (ref.source === 'uploaded') {
+              if (!ref.id) throw new ApiError(40901, '附件引用不完整');
+              const meta = attachmentStore.readMeta(session.id, ref.id);
+              if (meta.kind !== ref.kind || meta.name !== ref.name || meta.size !== ref.size) throw new ApiError(40901, '附件已变化，请重新运行编排');
+              bytes = attachmentStore.readBytes(session.id, ref.id, meta);
+            } else {
+              if (!ref.path) throw new ApiError(40901, '附件引用不完整');
+              const sourceRoot = this.store.workspace(session.workspaceId).rootPath;
+              const target = sourceRoot ? resolve(sourceRoot, ref.path) : undefined;
+              if (!sourceRoot || !target || !within(sourceRoot, target)) throw new ApiError(40301, '附件路径不在当前工作区');
+              bytes = fileInfo(target)?.isFile() ? readFileSync(target) : Buffer.alloc(0);
+            }
+            if (bytes.length !== ref.size || createHash('sha256').update(bytes).digest('hex') !== ref.sha256) {
+              throw new ApiError(40901, '附件内容已变化，请重新运行编排');
+            }
+            const text = bytes.toString('utf8');
+            const safeOffset = Math.max(0, Math.min(offset, text.length));
+            const safeLimit = Math.max(1, Math.min(limit, 8_000));
+            return { index, offset: safeOffset, totalLength: text.length,
+              text: text.slice(safeOffset, safeOffset + safeLimit),
+              hasMore: safeOffset + safeLimit < text.length };
+          }, readOnlyRisk);
+      }
     }
     const mcp = worker ? undefined : this.mcp;
     if (mcp) {

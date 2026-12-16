@@ -1851,7 +1851,7 @@ test('需求、附件与规划拼接接近派单上限时按角色裁剪，保�
   assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
   const attachments = [];
   for (let index = 0; index < 12; index++) {
-    const content = '附件-' + index + '：' + '附'.repeat(1_997);
+    const content = (index === 7 ? '验收条件唯一标记：' : '') + '附件-' + index + '：' + '附'.repeat(1_997);
     const uploaded = await f.api(f.path + '/attachments', 'POST', {
       fileName: '资料-' + index + '.txt', mime: 'text/plain', size: Buffer.byteLength(content),
       base64Data: Buffer.from(content).toString('base64'),
@@ -1872,6 +1872,10 @@ test('需求、附件与规划拼接接近派单上限时按角色裁剪，保�
   assert.match(implementationPrompt, /必须使用文件写入\/编辑工具真正修改工作区文件并落盘/u);
   assert.match(implementationPrompt, /编排文档与审测报告通过回复提交/u);
   assert.match(implementationPrompt, /本段已省略/u);
+  for (let index = 0; index < 12; index++) {
+    assert.match(implementationPrompt, new RegExp('\\[附件 #' + (index + 1) + '\\][^\\n]*资料-' + index + '\\.txt', 'u'));
+  }
+  assert.match(implementationPrompt, /read_workflow_attachment\(index, offset, limit\)/u);
 });
 
 test('审测专项中断只复用已完成结论并补跑剩余节点', { timeout: 60_000 }, async t => {

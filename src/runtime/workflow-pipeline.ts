@@ -283,7 +283,7 @@ function composeStagePrompt(input: {
   tag: string;
   requirement: string;
   roleInstructions: string;
-  attachments: string;
+  attachments: { manifest: string; excerpts: string };
   footer: string;
 }) {
   const header = input.tag;
@@ -292,12 +292,19 @@ function composeStagePrompt(input: {
   const footer = input.footer;
   const fixed = [header, requirement, footer].join('\n\n').length + 2;
   const remaining = taskPromptLimit - fixed;
-  const attachmentBudget = input.attachments
-    ? Math.min(input.attachments.length, Math.max(0, Math.floor(remaining * 0.42)))
-    : 0;
-  const attachments = clipPromptSection(input.attachments, attachmentBudget);
-  const roleBudget = Math.max(0, remaining - (attachments ? attachments.length + 2 : 0));
+  // 清单是附件的稳定身份，不能随正文一起从中部裁掉。清单本身放不下时明确拒绝，
+  // 由上层减少附件后重试；文本摘录和角色说明才竞争剩余空间。
+  const manifest = input.attachments.manifest;
+  if (manifest.length + (manifest ? 2 : 0) > remaining) {
+    throw new ApiError(40901, '附件清单超过单次派单上限，请减少附件数量后重新运行');
+  }
+  const afterManifest = Math.max(0, remaining - (manifest ? manifest.length + 2 : 0));
+  const excerptBudget = input.attachments.excerpts
+    ? Math.min(input.attachments.excerpts.length, Math.floor(afterManifest * 0.3)) : 0;
+  const excerpts = clipPromptSection(input.attachments.excerpts, excerptBudget);
+  const roleBudget = Math.max(0, afterManifest - (excerpts ? excerpts.length + 2 : 0));
   const role = clipPromptSection(roleFull, roleBudget);
+  const attachments = [manifest, excerpts].filter(Boolean).join('\n\n');
   return [header, requirement, role, attachments, footer].filter(Boolean).join('\n\n');
 }
 
@@ -1515,11 +1522,12 @@ export class WorkflowPipelineEngine {
   }
 
   /** 每次阶段执行都验证明文未变并重新生成临时路径；缺失或变化时明确阻止发送，不静默漏读。 */
-  private buildAttachmentsContext(sessionId: string, refs?: WorkflowAttachmentRef[]): string {
-    if (!refs?.length) return '';
+  private buildAttachmentsContext(sessionId: string, refs?: WorkflowAttachmentRef[]) {
+    if (!refs?.length) return { manifest: '', excerpts: '' };
     const store = this.options.attachments;
     const rootPath = this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
-    const lines: string[] = [];
+    const manifestLines: string[] = [];
+    const excerptLines: string[] = [];
     const broken: string[] = [];
     let index = 0;
     for (const ref of refs) {
@@ -1547,13 +1555,13 @@ export class WorkflowPipelineEngine {
         }
         if (bytes.length !== ref.size || createHash('sha256').update(bytes).digest('hex') !== ref.sha256) throw new Error('changed');
         const dims = width && height ? '，' + width + '×' + height : '';
-        let line = '[附件 #' + index + '] ' + (ref.kind === 'image' ? '图片' : '文件') +
+        const line = '[附件 #' + index + '] ' + (ref.kind === 'image' ? '图片' : '文件') +
           '「' + ref.name + '」（' + ref.mime + dims + '），可读取路径: ' + abs;
+        manifestLines.push(line);
         if (ref.kind === 'file' && ref.mime.startsWith('text/')) {
           const text = bytes.toString('utf8');
-          if (text.trim()) line += '\n文本内容（截断）：\n' + text.slice(0, 2000);
+          if (text.trim()) excerptLines.push('[附件 #' + index + '] 文本摘录（截断）：\n' + text.slice(0, 2000));
         }
-        lines.push(line);
       } catch {
         broken.push(ref.name);
       }
@@ -1561,8 +1569,12 @@ export class WorkflowPipelineEngine {
     if (broken.length) {
       throw new ApiError(40901, '编排附件缺失或内容已变化：' + broken.join('、') + '。请重新提交附件后再继续');
     }
-    return '## 用户提供的附件（请结合参考）\n' + lines.join('\n') +
-      '\n\n说明：图片可直接查看或按需读取；文档/文本请用文件工具按上面的路径读取后再作答。';
+    return {
+      manifest: '## 用户提供的附件（请结合参考）\n' + manifestLines.join('\n') +
+        '\n\n说明：清单始终完整保留；图片可直接查看。文档/文本请按路径和编号用文件工具分段读取，' +
+        '内置 Worker 也可调用 read_workflow_attachment(index, offset, limit)，每次读取都会复核原摘要。',
+      excerpts: excerptLines.join('\n\n'),
+    };
   }
 
   private async stage(execution: Execution, phase: WorkflowStageRecord['phase'], role: OrchestrationRoleId,

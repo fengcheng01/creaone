@@ -13,7 +13,7 @@ import type {
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
   TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint,
-  WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, WorkflowStageRecord, SessionHandoffSelection,
+  WorkflowAttachmentRef, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, WorkflowStageRecord, SessionHandoffSelection,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import {
@@ -917,6 +917,22 @@ export class Store extends DatabaseConnection {
     const row = this.get<WorkflowRow>('SELECT ' + workflowColumns + ' FROM workflow_runs WHERE id=?', id);
     if (!row) throw new ApiError(40401, '流水线运行记录不存在');
     return workflowValue(row);
+  }
+
+  /** Worker 只能通过自己的任务 ID 取得所属运行的附件清单。 */
+  workflowAttachmentsForTask(sessionId: string, taskId: string): WorkflowAttachmentRef[] {
+    const row = this.get<{ json: string }>(
+      'SELECT w.attachments_json AS json FROM workflow_runs w JOIN agent_tasks t ' +
+      'ON t.session_id=w.session_id AND t.parent_turn_id=w.turn_id WHERE t.id=? AND t.session_id=? LIMIT 1',
+      taskId, sessionId,
+    );
+    if (!row) return [];
+    try {
+      const value = JSON.parse(row.json) as unknown;
+      return Array.isArray(value) ? value as WorkflowAttachmentRef[] : [];
+    } catch {
+      return [];
+    }
   }
 
   workflowRuns(sessionId: string) {
