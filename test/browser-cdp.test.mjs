@@ -143,6 +143,7 @@ test('八千段正文按批量布局快照生成视口摘要，不逐项测量�
   assert.equal(snapshot.viewportText.split('\n').length, 20);
   assert.match(snapshot.viewportText, /^段落 7980/u);
   assert.match(snapshot.viewportText, /段落 7999/u);
+  assert.equal(snapshot.viewportOffset, null);
   assert.equal(snapshotCalls, 1);
   assert.equal(boxCalls, 0);
 });
@@ -285,9 +286,41 @@ test('页面读取使用浏览器解析后的链接并单独返回当前视口�
     '[链接] 危险链接',
     '[输入框] 状态',
   ].join('\n'));
+  assert.equal(page.viewportOffset, 6);
   assert.deepEqual(page.headings, [{ text: '当前问题', level: 2, offset: 6 }]);
   assert.deepEqual(page.links, [{ text: '打开详情', url: 'https://example.test/base/issues/42', offset: 24 }]);
   assert.equal(page.nextOffset, null);
+});
+
+test('视口偏移定位首个可见段落，并可从同一快照继续读取', async () => {
+  const nodes = [
+    { nodeId: 'old', backendDOMNodeId: 1, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '上方旧内容' } },
+    { nodeId: 'heading', backendDOMNodeId: 2, ignored: false,
+      role: { value: 'heading' }, name: { value: '当前段落' },
+      properties: [{ name: 'level', value: { value: 2 } }] },
+    { nodeId: 'body', backendDOMNodeId: 3, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '眼前正文' } },
+    { nodeId: 'root', childIds: ['old', 'heading', 'body'], ignored: true },
+  ];
+  const boxes = new Map([
+    [1, border(20, 1000, 220, 28)], [2, border(20, 40, 220, 28)], [3, border(20, 80, 220, 28)],
+  ]);
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: boxes.get(params.backendNodeId) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const snapshot = await collectPageSnapshot(send, { url: 'https://example.test/viewport', title: '当前段落' });
+  assert.equal(snapshot.viewportOffset, 6);
+  assert.equal(snapshot.viewportText, '## 当前段落\n眼前正文');
+  const content = pageContentFromSnapshot(snapshot, {
+    offset: snapshot.viewportOffset, maxChars: 500,
+  }, 'snapshot-1');
+  assert.equal(content.text, snapshot.viewportText);
+  assert.equal(content.viewportText, '');
+  assert.equal(content.viewportOffset, null);
 });
 
 test('链接偏移按 Unicode 字符定位，并可在同一快照中读取所在段落', async () => {
@@ -562,7 +595,7 @@ test('同一正文快照分页不受读取后的 DOM 改写影响', async () => 
 test('页面读取可在同一快照中定位关键词并按匹配偏移续读', () => {
   const text = '开头🙂 关键内容 alpha\n第二段关键内容 beta\n第三段关键内容 gamma\n第四段关键内容 delta';
   const snapshot = {
-    url: 'https://example.test/search', title: '搜索', text, viewportText: '',
+    url: 'https://example.test/search', title: '搜索', text, viewportText: '', viewportOffset: null,
     capturedAt: '2026-12-16T00:00:00.000Z', includesValues: false, redactions: [],
     totalChars: Array.from(text).length, sourceTruncated: false, headings: [], links: [],
   };
@@ -584,7 +617,7 @@ test('页面读取可在同一快照中定位关键词并按匹配偏移续读',
 test('关键词匹配可按 matchOffset 分页并返回下一页游标', () => {
   const text = Array.from({ length: 45 }, (_, index) => `命中 ${index}`).join(' | ');
   const snapshot = {
-    url: 'https://example.test/matches', title: '匹配分页', text, viewportText: '',
+    url: 'https://example.test/matches', title: '匹配分页', text, viewportText: '', viewportOffset: null,
     capturedAt: '2026-12-16T00:00:00.000Z', includesValues: false, redactions: [],
     totalChars: Array.from(text).length, sourceTruncated: false, headings: [], links: [],
   };

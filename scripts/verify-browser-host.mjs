@@ -161,6 +161,11 @@ async function verifyBrowserHost() {
   const longContent = await host.read('one', 'work', { maxChars: 8000 });
   assert.match(longContent.text, /^长文第 0 段/u);
   assert.match(longContent.viewportText, /长文第 1999 段/u);
+  assert.ok(Number.isInteger(longContent.viewportOffset), JSON.stringify(longContent));
+  const longViewportPage = await host.read('one', 'work', {
+    snapshotId: longContent.snapshotId, offset: longContent.viewportOffset, maxChars: 4000,
+  });
+  assert.ok(longViewportPage.text.startsWith(longContent.viewportText), longViewportPage.text);
 
   stage = '页面正文保留文档顺序并返回当前视口摘要';
   await host.open('one', 'work', base + '/article');
@@ -174,10 +179,16 @@ async function verifyBrowserHost() {
   assert.deepEqual(content.redactions, ['formValues', 'editableText']);
   assert.ok(!Number.isNaN(Date.parse(content.capturedAt)));
   assert.deepEqual(content.headings, [{ text: '当前问题', level: 2, offset: 6 }]);
+  assert.equal(content.viewportOffset, 6);
   const headingPage = await host.read('one', 'work', {
     snapshotId: content.snapshotId, offset: content.headings[0].offset, maxChars: 500,
   });
   assert.match(headingPage.text, /^## 当前问题/u);
+  const viewportPage = await host.read('one', 'work', {
+    snapshotId: content.snapshotId, offset: content.viewportOffset, maxChars: 500,
+  });
+  assert.ok(viewportPage.text.startsWith(content.viewportText), viewportPage.text);
+  assert.equal(viewportPage.viewportOffset, null);
   const detailLink = content.links.find(link => link.text === '查看详情' && link.url === base + '/issues/42');
   assert.ok(Number.isInteger(detailLink.offset), JSON.stringify(content.links));
   const linkPage = await host.read('one', 'work', {

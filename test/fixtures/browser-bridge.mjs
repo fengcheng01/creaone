@@ -47,7 +47,7 @@ export function memoryBrowser() {
       const matchOffset = options.matchOffset ?? 0;
       const matches = allMatches?.slice(matchOffset, matchOffset + 20);
       return {
-        url: state?.url ?? '', title: state?.title ?? '', text, viewportText: text,
+        url: state?.url ?? '', title: state?.title ?? '', text, viewportText: text, viewportOffset: 0,
         snapshotId: 'read-snapshot', capturedAt: '2026-12-16T00:00:00.000Z',
         includesValues: options.includeValues === true, redactions: [], offset: 0,
         totalChars: 13, nextOffset: null, sourceTruncated: false,

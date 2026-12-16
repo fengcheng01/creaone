@@ -1315,6 +1315,7 @@ export interface BrowserPageContent {
   title: string;
   text: string;
   viewportText: string;
+  viewportOffset: number | null;
   snapshotId?: string;
   capturedAt: string;
   includesValues: boolean;

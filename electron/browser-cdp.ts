@@ -214,6 +214,7 @@ export type CollectedPageSnapshot = {
   title: string;
   text: string;
   viewportText: string;
+  viewportOffset: number | null;
   capturedAt: string;
   includesValues: boolean;
   redactions: BrowserPageRedaction[];
@@ -415,9 +416,12 @@ export async function collectPageSnapshot(
     totalChars += codePointLength(value);
     return value;
   });
-  const viewportLines = metrics ? blocks.filter(block => visibility(block) === 0).map(line) : [];
+  const viewportBlocks = metrics ? blocks.flatMap((block, index) =>
+    visibility(block) === 0 ? [{ block, index }] : []) : [];
+  const viewportLines = viewportBlocks.map(({ block }) => line(block));
   const captured = joinLimitedLines(lines, pageCaptureChars);
   const capturedChars = codePointLength(captured);
+  const firstViewportOffset = viewportBlocks.length ? lineOffsets[viewportBlocks[0].index] : null;
   const headings: BrowserPageHeading[] = [];
   const seenHeadings = new Set<string>();
   for (const [index, block] of blocks.entries()) {
@@ -453,6 +457,7 @@ export async function collectPageSnapshot(
     title: page.title,
     text: captured,
     viewportText: joinLimitedLines(viewportLines, viewportCaptureChars),
+    viewportOffset: firstViewportOffset !== null && firstViewportOffset < capturedChars ? firstViewportOffset : null,
     capturedAt: new Date().toISOString(),
     includesValues: includeValues,
     redactions,
@@ -499,6 +504,7 @@ export function pageContentFromSnapshot(
     title: snapshot.title,
     text: codePoints.slice(start, end).join(''),
     viewportText: firstPage ? snapshot.viewportText : '',
+    viewportOffset: firstPage ? snapshot.viewportOffset : null,
     ...(snapshotId ? { snapshotId } : {}),
     capturedAt: snapshot.capturedAt,
     includesValues: snapshot.includesValues,
