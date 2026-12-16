@@ -183,7 +183,10 @@ test('Magpie 状态接口合并并发请求，手动 refresh=1 等待并更新�
   };
 
   const concurrent = Promise.all([getStatus(), getStatus()]);
-  await delay(50);
+  const requestDeadline = Date.now() + 5_000;
+  while (requests === 0 && Date.now() < requestDeadline) await delay(10);
+  assert.equal(requests, 1, '首个状态请求应触发 Magpie 探测');
+  await delay(100);
   assert.equal(requests, 1, '两个并发状态请求应只访问一次 Magpie');
   holdFirst.resolve();
   const [left, right] = await concurrent;
