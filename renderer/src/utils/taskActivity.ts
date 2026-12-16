@@ -110,6 +110,19 @@ function sameTaskHistoryView(left: TaskHistory, right: TaskHistory) {
   return left.range === right.range && left.query === right.query && left.status === right.status;
 }
 
+function taskHistoryTotal(history: TaskHistory) {
+  return history.status === "all" ? history.counts.all : history.counts[history.status];
+}
+
+/** 去重合并后已经覆盖当前筛选总数时，结束分页并丢弃遗留游标。 */
+function completeTaskHistory(history: TaskHistory): TaskHistory {
+  if (!history.truncated && !history.nextBefore) return history;
+  if (history.records.length < taskHistoryTotal(history)) return history;
+  const complete: TaskHistory = { ...history, truncated: false };
+  delete complete.nextBefore;
+  return complete;
+}
+
 /** 按服务端查询边界与会话集合清理已缓存的历史记录。 */
 export function filterTaskHistoryRecords(
   records: readonly TaskHistoryRecord[],
@@ -160,7 +173,7 @@ export function appendTaskHistoryPage(
     records
   };
   if (page.nextBefore) next.nextBefore = page.nextBefore;
-  return next;
+  return completeTaskHistory(next);
 }
 
 /**
@@ -174,14 +187,15 @@ export function reconcileTaskHistory(
 ): TaskHistory {
   if (!current || !sameTaskHistoryView(current, newest) || !newest.truncated
     || current.records.length <= TASK_HISTORY_PAGE_SIZE) {
-    return newest;
+    return completeTaskHistory(newest);
   }
   const newestIds = new Set(newest.records.map(record => record.id));
   const currentRecords = filterTaskHistoryRecords(
     current.records, newest.from, newest.generatedAt, sessionIds
   );
-  if (!currentRecords.some(record => newestIds.has(record.id))) return newest;
+  if (!currentRecords.some(record => newestIds.has(record.id))) return completeTaskHistory(newest);
   const older = currentRecords.filter(record => !newestIds.has(record.id));
+  const records = sortTaskHistory([...newest.records, ...older]);
   const next: TaskHistory = {
     range: newest.range,
     from: newest.from,
@@ -192,8 +206,9 @@ export function reconcileTaskHistory(
     summary: newest.summary,
     trend: newest.trend,
     truncated: true,
-    records: sortTaskHistory([...newest.records, ...older])
+    records
   };
+  if (records.length >= taskHistoryTotal(next)) return completeTaskHistory(next);
   const nextBefore = current.nextBefore ?? newest.nextBefore;
   if (nextBefore) next.nextBefore = nextBefore;
   return next;

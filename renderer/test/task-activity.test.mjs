@@ -318,6 +318,8 @@ test("后台刷新合并新任务，不丢已加载旧页；首屏完全换一�
     ...currentRecords.slice(0, 195)
   ];
   const newest = historyPage(freshRecords, {
+    counts: { all: 250, completed: 250, failed: 0, interrupted: 0, cancelled: 0 },
+    summary: { ...summarizeTaskHistory(currentRecords), total: 250, completed: 250 },
     truncated: true,
     nextBefore: "fresh-cursor",
     generatedAt: "2026-12-16T12:06:00.000Z"
@@ -333,9 +335,51 @@ test("后台刷新合并新任务，不丢已加载旧页；首屏完全换一�
 
   const shifted = historyPage(
     Array.from({ length: TASK_HISTORY_PAGE_SIZE }, (_, index) => historyRow("q" + index, index)),
-    { truncated: true, nextBefore: "shifted-cursor" }
+    {
+      counts: { all: 250, completed: 250, failed: 0, interrupted: 0, cancelled: 0 },
+      summary: { ...summarizeTaskHistory(currentRecords), total: 250, completed: 250 },
+      truncated: true,
+      nextBefore: "shifted-cursor"
+    }
   );
   assert.equal(reconcileTaskHistory(current, shifted), shifted);
+});
+
+test("已加载当前筛选全部 202 条后，后台刷新不会重新显示加载更早任务", () => {
+  const allRecords = Array.from({ length: 202 }, (_, index) => historyRow("r" + index, index));
+  const counts = { all: 202, completed: 202, failed: 0, interrupted: 0, cancelled: 0 };
+  const summary = summarizeTaskHistory(allRecords);
+  const trend = taskHistoryTrend(allRecords, "7d", historyNow);
+  const first = historyPage(allRecords.slice(0, TASK_HISTORY_PAGE_SIZE), {
+    counts, summary, trend, truncated: true, nextBefore: "page-2"
+  });
+  const complete = appendTaskHistoryPage(first, historyPage(allRecords.slice(TASK_HISTORY_PAGE_SIZE), {
+    counts, summary, trend, truncated: false, nextBefore: undefined
+  }));
+  assert.equal(complete.records.length, 202);
+  assert.equal(complete.truncated, false);
+  assert.equal(complete.nextBefore, undefined);
+
+  const newest = historyPage(allRecords.slice(0, TASK_HISTORY_PAGE_SIZE), {
+    counts,
+    summary,
+    trend,
+    truncated: true,
+    nextBefore: "fresh-page-2",
+    generatedAt: "2026-12-16T12:06:00.000Z"
+  });
+  const merged = reconcileTaskHistory(complete, newest);
+  assert.equal(merged.records.length, 202);
+  assert.equal(new Set(merged.records.map(row => row.id)).size, 202);
+  assert.equal(merged.truncated, false);
+  assert.equal(merged.nextBefore, undefined);
+  assert.deepEqual(merged.summary, summary);
+  assert.deepEqual(merged.trend, trend);
+
+  const refreshedAgain = reconcileTaskHistory(merged, newest);
+  assert.equal(refreshedAgain.records.length, 202);
+  assert.equal(refreshedAgain.truncated, false);
+  assert.equal(refreshedAgain.nextBefore, undefined);
 });
 
 test("完整刷新直接替换旧页，已删除和超出范围的缓存任务不会进入 CSV", () => {
