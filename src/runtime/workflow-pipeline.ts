@@ -620,7 +620,9 @@ export class WorkflowPipelineEngine {
     const recovery = workflowRecoveryPlan(original);
     if (!recovery) throw new ApiError(40001, '该运行不是运行时退出中断，或已经完成恢复处理');
     const sessionId = original.sessionId;
-    this.assertIdle(sessionId);
+    // 恢复的是已出队的原运行；重启后保留的后续队列可以继续暂停，不能阻止原任务恢复。
+    // 这里只忽略队列，仍会拒绝聊天轮次或其他协同任务正在占用同一会话的情况。
+    this.assertIdle(sessionId, true);
     if (original.graphSnapshot?.execution) validateWorkflowGraph(original.graphSnapshot);
     const profile = JSON.parse(JSON.stringify(original.profileSnapshot)) as OrchestrationProfile;
     const workspace = this.store.workspace(original.workspaceId);

@@ -43,18 +43,21 @@ async function fixture(t, options = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-workflow-queue-')));
   const chatHold = Promise.withResolvers();
   const reviewHold = Promise.withResolvers();
+  const recoveryHold = Promise.withResolvers();
   const seen = [];
   const fake = await startFakeModel({ async respond({ task, write }) {
     seen.push(task);
     if (task === '等待') await chatHold.promise;
     else if (task.startsWith('[reviewing/') && task.includes('停止测试')) await reviewHold.promise;
+    else if (task.startsWith('[reviewing/') && task.includes('恢复第一项')) await recoveryHold.promise;
     if (task.startsWith('[reviewing/')) write({ content: passedReview }, 'stop');
     else write({ content: '已完成' }, 'stop');
     return true;
   } });
+  const dataHome = join(home, 'data');
   let runtime;
   const start = () => startRuntime({
-    home: join(home, 'data'),
+    home: dataHome,
     host: createKeychain(),
     islandBridgePath: null,
     externalHarnesses: options.reviewerUnavailable ? [unavailableCodex] : [],
@@ -63,6 +66,7 @@ async function fixture(t, options = {}) {
   t.after(async () => {
     chatHold.resolve();
     reviewHold.resolve();
+    recoveryHold.resolve();
     await runtime?.close();
     await fake.close();
     rmSync(home, { recursive: true, force: true });
@@ -92,14 +96,17 @@ async function fixture(t, options = {}) {
   const session = await call('/sessions', 'POST', { workspaceId: 'personal', title: '编排排队' });
   const path = '/sessions/' + session.id;
   return {
-    api: call, path, seen,
+    api: call, path, seen, dataHome,
     releaseChat: chatHold.resolve,
+    releaseRecovery: recoveryHold.resolve,
     queue: () => call(path + '/queue'),
     workflows: () => call(path + '/workflows'),
     enqueueWorkflow: (prompt, extra = {}) => call(path + '/queue/workflows', 'POST', { prompt, mode: 'review_only', ...extra }),
     enqueueMessage: content => call(path + '/queue', 'POST', { content }),
     editQueue: (q, op, extra = {}) => call(path + '/queue', 'PATCH', { revision: q.revision, op, ...extra }),
     newSession: title => call('/sessions', 'POST', { workspaceId: 'personal', title }),
+    stop: async () => { await runtime.close(); runtime = undefined; },
+    start: async () => { runtime = await start(); },
     restart: async () => { await runtime.close(); runtime = await start(); },
   };
 }
@@ -192,6 +199,50 @@ test('运行时重启后保留编排队列并暂停，不会自动重发，手�
   await until(async () => {
     const [queue, runs] = await Promise.all([f.queue(), f.workflows()]);
     return queue.items.length === 0 && runs.length === 1 && runs[0].status === 'completed';
+  });
+});
+
+test('第一项运行中断且后续队列暂停时可直接恢复，恢复完成不自动启动后续项', { timeout: 45_000 }, async t => {
+  const f = await fixture(t);
+  await f.enqueueWorkflow('恢复第一项');
+  await until(async () => (await f.workflows()).some(run => run.status === 'reviewing'));
+  const original = (await f.workflows()).find(run => run.status === 'reviewing');
+  const queued = await f.enqueueWorkflow('暂停的第二项');
+  await f.editQueue(queued, 'pause');
+  await f.stop();
+  const store = new Store(f.dataHome);
+  store.updateWorkflowRun(original.id, {
+    status: 'reviewing', currentPhase: 'reviewing', errorMessage: null,
+  });
+  store.close();
+  await f.start();
+
+  const restored = await f.queue();
+  assert.match(restored.paused, /暂停|应用已重启/u);
+  assert.deepEqual(restored.items.map(item => item.workflow.prompt), ['暂停的第二项']);
+  const interrupted = (await f.workflows()).find(run => run.id === original.id);
+  assert.equal(interrupted.status, 'cancelled');
+  assert.match(interrupted.errorMessage, /运行时退出/u);
+
+  const recovered = await f.api('/workflows/' + original.id + '/recover', 'POST', {});
+  assert.equal(recovered.id, original.id);
+  assert.equal(recovered.status, 'reviewing');
+  await until(() => f.seen.filter(task => task.startsWith('[reviewing/') && task.includes('恢复第一项')).length >= 2);
+  assert.equal(f.seen.some(task => task === '暂停的第二项'), false);
+  assert.equal((await f.queue()).paused, restored.paused);
+
+  f.releaseRecovery();
+  await until(async () => (await f.workflows()).find(run => run.id === original.id)?.status === 'completed');
+  await delay(100);
+  const stillPaused = await f.queue();
+  assert.equal(stillPaused.paused, restored.paused);
+  assert.deepEqual(stillPaused.items.map(item => item.workflow.prompt), ['暂停的第二项']);
+  assert.equal(f.seen.some(task => task === '暂停的第二项'), false);
+
+  await f.editQueue(stillPaused, 'resume');
+  await until(async () => {
+    const [queue, runs] = await Promise.all([f.queue(), f.workflows()]);
+    return queue.items.length === 0 && runs.length === 2 && runs.every(run => run.status === 'completed');
   });
 });
 
