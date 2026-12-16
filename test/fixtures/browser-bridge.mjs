@@ -51,7 +51,8 @@ export function memoryBrowser() {
         snapshotId: 'read-snapshot', capturedAt: '2026-12-16T00:00:00.000Z',
         includesValues: options.includeValues === true, redactions: [], offset: 0,
         totalChars: 13, nextOffset: null, sourceTruncated: false,
-        headings: [{ text: '项目详情', level: 1 }], links: [{ text: '详情', url: 'https://example.test/issue/42' }],
+        headings: [{ text: '项目详情', level: 1, offset: 0 }],
+        links: [{ text: '详情', url: 'https://example.test/issue/42' }],
         ...(matches ? {
           matches, matchCount: allMatches.length,
           nextMatchOffset: matchOffset + matches.length < allMatches.length ? matchOffset + matches.length : null,

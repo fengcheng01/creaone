@@ -159,7 +159,11 @@ async function verifyBrowserHost() {
   assert.equal(content.includesValues, false);
   assert.deepEqual(content.redactions, ['formValues', 'editableText']);
   assert.ok(!Number.isNaN(Date.parse(content.capturedAt)));
-  assert.deepEqual(content.headings, [{ text: '当前问题', level: 2 }]);
+  assert.deepEqual(content.headings, [{ text: '当前问题', level: 2, offset: 6 }]);
+  const headingPage = await host.read('one', 'work', {
+    snapshotId: content.snapshotId, offset: content.headings[0].offset, maxChars: 500,
+  });
+  assert.match(headingPage.text, /^## 当前问题/u);
   assert.ok(content.links.some(link => link.text === '查看详情' && link.url === base + '/issues/42'));
   assert.ok(!content.links.some(link => link.text === '危险链接'));
   assert.ok(content.totalChars > 0 && content.nextOffset === null);

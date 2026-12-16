@@ -389,19 +389,28 @@ export async function collectPageSnapshot(
   };
   const line = (block: ContentBlock) =>
     block.kind === 'heading' && block.level ? `${'#'.repeat(block.level)} ${block.text}` : block.text;
-  const lines = blocks.map(line);
+  const lineOffsets: number[] = [];
+  let totalChars = 0;
+  const lines = blocks.map((block, index) => {
+    if (index) totalChars++;
+    lineOffsets.push(totalChars);
+    const value = line(block);
+    totalChars += codePointLength(value);
+    return value;
+  });
   const viewportLines = metrics ? blocks.filter(block => visibility(block) === 0).map(line) : [];
-  const totalChars = lines.reduce((total, line, index) => total + codePointLength(line) + (index ? 1 : 0), 0);
   const captured = joinLimitedLines(lines, pageCaptureChars);
   const capturedChars = codePointLength(captured);
   const headings: BrowserPageHeading[] = [];
   const seenHeadings = new Set<string>();
-  for (const block of blocks) {
+  for (const [index, block] of blocks.entries()) {
     if (block.kind !== 'heading') continue;
+    const offset = lineOffsets[index];
+    if (offset >= capturedChars) break;
     const key = `${block.level ?? ''}\0${block.text}`;
     if (seenHeadings.has(key)) continue;
     seenHeadings.add(key);
-    headings.push({ text: block.text, level: block.level });
+    headings.push({ text: block.text, level: block.level, offset });
     if (headings.length >= 60) break;
   }
   const links: BrowserPageLink[] = [];

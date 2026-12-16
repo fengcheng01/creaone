@@ -1391,6 +1391,14 @@ macOS arm64 打包版、隔离数据、托盘低内存延迟 300 秒的一次采
 
 后端 `530` 项测试中 `526` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `209` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟、真实 Electron Chromium 实窗验证和 `git diff --check` 通过。真实页面使用本地测试页，未访问真实外部站点，Windows 桌面未实测。
 
+## 2026-12-16 工作浏览器标题偏移与章节跳读
+
+- `browser_read` 的 `headings` 现在同时返回 `text`、`level` 和 `offset`。偏移是该标题在正文快照中的行起点，带层级时对应 Markdown 标题的第一个 `#`；它与 `text`、`offset` 和 `nextOffset` 使用相同的 Unicode 字符计数基准，中文、emoji 等字符不会按 UTF-16 代码单元或字节错位。Agent 可把标题偏移与同一个 `snapshotId` 传给 `browser_read`，直接从目标章节开始读取一页，无需从第一页顺序翻找。
+- 标题偏移基于已经规范化并按文档顺序排列的正文计算，因此与后续续读文字严格对应。标题行起点超出单次 `200,000` 字符采集上限时不再返回该标题，避免给出快照中无法读取的偏移；已有去重、最多 60 项和采集范围限制保持不变。
+- [浏览器回归](../test/browser-cdp.test.mjs)覆盖带 emoji 和中文的正文、标题偏移与正文起点逐项一致、同一快照按第二章节偏移直读，以及采集上限之外的标题不返回。`browser_read` 工具说明同步写明偏移单位和标题续读方式。[Electron 实窗脚本](../scripts/verify-browser-host.mjs)在真实 Chromium 页面读取标题后用同一 `snapshotId` 和偏移跳读，返回正文以目标 Markdown 标题开头。
+
+后端 `532` 项测试中 `528` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `209` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟、真实 Electron Chromium 实窗验证和 `git diff --check` 通过。真实页面使用本地测试页，未访问真实外部站点，Windows 桌面未实测。
+
 ## 初次评估与验收标准
 
 CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑。下表保留改版前发现的问题和验收标准，最新进度见上表。

@@ -237,9 +237,69 @@ test('页面读取使用浏览器解析后的链接并单独返回当前视口�
     '[链接] 危险链接',
     '[输入框] 状态',
   ].join('\n'));
-  assert.deepEqual(page.headings, [{ text: '当前问题', level: 2 }]);
+  assert.deepEqual(page.headings, [{ text: '当前问题', level: 2, offset: 6 }]);
   assert.deepEqual(page.links, [{ text: '打开详情', url: 'https://example.test/base/issues/42' }]);
   assert.equal(page.nextOffset, null);
+});
+
+test('标题偏移按 Unicode 字符定位，并可在同一快照中直接续读章节', async () => {
+  const nodes = [
+    { nodeId: 'intro', backendDOMNodeId: 1, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '开头🙂' } },
+    { nodeId: 'title-one', backendDOMNodeId: 2, ignored: false,
+      role: { value: 'heading' }, name: { value: '第一章' },
+      properties: [{ name: 'level', value: { value: 2 } }] },
+    { nodeId: 'body-one', backendDOMNodeId: 3, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '正文一' } },
+    { nodeId: 'title-two', backendDOMNodeId: 4, ignored: false,
+      role: { value: 'heading' }, name: { value: '第二章' },
+      properties: [{ name: 'level', value: { value: 3 } }] },
+    { nodeId: 'body-two', backendDOMNodeId: 5, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '正文二' } },
+    { nodeId: 'root', childIds: ['intro', 'title-one', 'body-one', 'title-two', 'body-two'], ignored: true },
+  ];
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 40, 220, 28) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const snapshot = await collectPageSnapshot(send, { url: 'https://example.test/guide', title: '指南' });
+  assert.deepEqual(snapshot.headings, [
+    { text: '第一章', level: 2, offset: 4 },
+    { text: '第二章', level: 3, offset: 15 },
+  ]);
+  const points = Array.from(snapshot.text);
+  for (const heading of snapshot.headings) {
+    assert.ok(points.slice(heading.offset).join('').startsWith(`${'#'.repeat(heading.level)} ${heading.text}`));
+  }
+
+  const first = pageContentFromSnapshot(snapshot, { maxChars: 500 }, 'snapshot-1');
+  assert.equal(first.headings[0].offset, 4);
+  const second = pageContentFromSnapshot(snapshot, {
+    offset: first.headings[1].offset, maxChars: 500,
+  }, 'snapshot-1');
+  assert.ok(second.text.startsWith('### 第二章\n正文二'));
+  assert.equal(second.headings.length, 0);
+});
+
+test('标题起点超出正文采集上限时不返回不可达偏移', async () => {
+  const nodes = [
+    { backendDOMNodeId: 1, ignored: false,
+      role: { value: 'StaticText' }, name: { value: '甲'.repeat(200_001) } },
+    { backendDOMNodeId: 2, ignored: false,
+      role: { value: 'heading' }, name: { value: '不可达标题' },
+      properties: [{ name: 'level', value: { value: 2 } }] },
+  ];
+  const send = async (method, params) => {
+    if (method === 'Accessibility.getFullAXTree') return { nodes };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.getBoxModel') return { model: { border: border(20, params.backendNodeId * 40, 220, 28) } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  const snapshot = await collectPageSnapshot(send, { url: 'https://example.test/long', title: '长文' });
+  assert.equal(Array.from(snapshot.text).length, 200_000);
+  assert.deepEqual(snapshot.headings, []);
 });
 
 test('页面读取兼容数字输入框和滑块的数值类型', async () => {

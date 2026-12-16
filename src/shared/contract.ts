@@ -1293,6 +1293,7 @@ export interface BrowserSessionState {
 export interface BrowserPageHeading {
   text: string;
   level: number | null;
+  offset: number;
 }
 
 export interface BrowserPageLink {
