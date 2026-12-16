@@ -333,6 +333,14 @@ test('整条编排停止后等待未退出 Worker，确认退出后再自动清�
   const manual = await f.api(f.path + '/tasks/' + worker.id + '/discard', 'POST', {});
   assert.equal(manual.code, 40901);
   assert.match(manual.message, /Worker 仍在退出/u);
+  const deleteSession = await f.api(f.path, 'DELETE');
+  assert.equal(deleteSession.code, 40901);
+  assert.match(deleteSession.message, /Worker 仍在退出/u);
+  assert.equal(existsSync(worker.worktreePath), true, '删除会话不能提前删除未退出 Worker 的工作树');
+  const deleteWorkspace = await f.api('/workspaces/' + f.workspace.id, 'DELETE');
+  assert.equal(deleteWorkspace.code, 40901);
+  assert.match(deleteWorkspace.message, /Worker 仍在退出/u);
+  assert.equal(existsSync(worker.worktreePath), true, '删除工作区不能提前删除未退出 Worker 的工作树');
 
   release.resolve();
   let cleaned = worker;

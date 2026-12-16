@@ -1034,8 +1034,11 @@ export class OrchestratorEngine {
 
   async cleanupSession(sessionId: string) {
     await this.abortSessionTasks(sessionId);
-    const repo = detectGitRepo(this.scope(sessionId));
     const tasks = this.store.agentTasks(sessionId);
+    if (tasks.some(task => this.awaitingWorkerExit.has(task.id))) {
+      throw new ApiError(40901, 'Worker 仍在退出，请确认退出后再删除会话或工作区');
+    }
+    const repo = detectGitRepo(this.scope(sessionId));
     await Promise.allSettled(tasks.map(task => this.discarding.get(task.id)));
     const trees = tasks.flatMap(({ worktreePath, worktreeBranch }) => worktreePath && worktreeBranch
       ? [{ repoRoot: repo, worktreePath, worktreeBranch }] : []);
