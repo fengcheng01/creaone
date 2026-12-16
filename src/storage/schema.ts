@@ -196,6 +196,21 @@ const schema = /* sql */ `
     graph_snapshot_json TEXT, runtime_visual_json TEXT,
     revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS workflow_chat_deliveries (
+    run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    attempt_id TEXT NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    last_error_code TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    delivered_at TEXT,
+    PRIMARY KEY(run_id, attempt_id)
+  );
+  CREATE INDEX IF NOT EXISTS workflow_chat_deliveries_pending
+    ON workflow_chat_deliveries(session_id, status, updated_at);
   CREATE TABLE IF NOT EXISTS file_checkpoint_pending (
     checkpoint_id TEXT PRIMARY KEY REFERENCES git_checkpoints(id) ON DELETE CASCADE,
     session_id TEXT NOT NULL, token TEXT NOT NULL

@@ -153,6 +153,11 @@ test('规划修订后审批，前后端并行合并并对后端返工，SSE 与 
   assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '初次实现');
   assert.equal(existsSync(join(f.root, '.orchestrator')), false);
   assert.equal((await finalEvent).turnId, done.turnId);
+  const history = await f.api(f.path + '/history');
+  const report = history.data.events.find(event => event.type === 'assistant_message' && event.payload.workflowRunId === done.id);
+  assert.ok(report, '编排完成总结应写入会话时间线并关联运行 ID');
+  assert.equal(report.payload.sourceKind, 'workflow');
+  assert.match(report.payload.content, /终审报告/u);
   const result = await f.api(f.workflow + started.id + '/export');
   assert.match(result.data.filename, /\.md$/u);
   assert.match(result.data.markdown, /补齐校验/);

@@ -28,6 +28,7 @@ import type { HarnessRegistry } from './harnesses/registry.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
 import type { IslandBridge } from './island-bridge.ts';
 import { SessionTitleService } from './session-title.ts';
+import { deliverWorkflowChatResult, recoverWorkflowChatDeliveries } from './workflow-chat-delivery.ts';
 import { projectActionPresets } from '../tools/project-actions.ts';
 import { createValidationGrants } from './validation-grant.ts';
 import type { WorkerValidationGrant } from './worker-approval.ts';
@@ -636,7 +637,7 @@ type Execution = {
   /** 计划批准时选定，仅绑定当前执行实例；恢复、重试或结束后不继承。 */
   validationGrants?: WorkerValidationGrant[];
   /** 一次执行入口的不可复用标识，用来隔离手动重跑、继续和恢复产生的阶段。 */
-  attemptId?: string;
+  attemptId: string;
 };
 
 interface Options {
@@ -669,6 +670,11 @@ export class WorkflowPipelineEngine {
   private get orchestrator() { return this.options.orchestrator; }
 
   hasActiveRun(sessionId: string) { return this.active.has(sessionId); }
+  /** 打开会话或启动时补偿未能写入时间线的编排总结。 */
+  recoverWorkflowChatDeliveries(sessionId?: string, limit = 20) {
+    if (this.closed) return 0;
+    return recoverWorkflowChatDeliveries(this.store, id => this.exportMarkdown(id).markdown, sessionId, limit);
+  }
   activeTurnId(sessionId: string) { return this.active.get(sessionId)?.run.turnId; }
   isTurnActive(sessionId: string, turnId: string) {
     const execution = this.active.get(sessionId);
@@ -1106,9 +1112,14 @@ export class WorkflowPipelineEngine {
         ...(execution.run.checkpointIds.length ? ['检查点：' + execution.run.checkpointIds.join('、')] : []),
       ].filter(Boolean).join('\n\n');
       const finalRun = execution.run;
+      const attemptId = execution.attemptId;
       this.update(execution, { status, currentPhase: status, haltReason, errorMessage, finalReportMd: report, loopTriggered: false,
-        activeEdgeIds: status === 'completed' ? edgeIds(finalRun, 'normal', [roleNodeId(finalRun, 'reviewer')], [controlNodeId(finalRun, 'delivery')]) : [] });
-      this.emitWorkflowChatResult(finalRun);
+        activeEdgeIds: status === 'completed' ? edgeIds(finalRun, 'normal', [roleNodeId(finalRun, 'reviewer')], [controlNodeId(finalRun, 'delivery')]) : [] }, () => {
+        this.store.enqueueWorkflowChatDelivery({
+          runId: finalRun.id, attemptId, sessionId: finalRun.sessionId, turnId: finalRun.turnId,
+        });
+      });
+      deliverWorkflowChatResult(this.store, finalRun.id, attemptId, id => this.exportMarkdown(id).markdown);
       return execution.run;
     } finally {
       if (controller.signal.aborted) await this.abortAttemptWorkers(execution);
@@ -1145,7 +1156,7 @@ export class WorkflowPipelineEngine {
     this.publishDelta(execution.run, stages);
   }
 
-  private update(execution: Execution, patch: WorkflowRunPatch) {
+  private update(execution: Execution, patch: WorkflowRunPatch, persist?: () => void) {
     if (execution.traceFlushTimer) {
       clearTimeout(execution.traceFlushTimer);
       execution.traceFlushTimer = undefined;
@@ -1156,7 +1167,13 @@ export class WorkflowPipelineEngine {
       execution.lastTraceFlushAt = performance.now();
     }
     const previous = execution.run.status;
-    execution.run = this.store.updateWorkflowRun(execution.run.id, patch);
+    execution.run = persist
+      ? this.store.transaction(() => {
+        const updated = this.store.updateWorkflowRun(execution.run.id, patch);
+        persist();
+        return updated;
+      })
+      : this.store.updateWorkflowRun(execution.run.id, patch);
     const { id, status, workspaceId } = execution.run;
     if (status === 'awaiting_approval' && previous !== status && this.options.island) {
       this.options.island.setWorkflowGate(id, this.store.workspace(workspaceId).rootPath ?? undefined);
@@ -2226,11 +2243,16 @@ export class WorkflowPipelineEngine {
       ].filter(Boolean).join('\n\n');
       this.active.delete(sessionId);
       const run = execution.run;
+      const attemptId = execution.attemptId;
       const recoveryRecords = this.closeRecoveryRecord(execution, status);
       this.update(execution, { status, currentPhase: status, haltReason, errorMessage, finalReportMd: report, loopTriggered: false,
         activeEdgeIds: status === 'completed' ? edgeIds(run, 'normal', [roleNodeId(run, 'reviewer')], [controlNodeId(run, 'delivery')]) : [],
-        ...(recoveryRecords && { recoveryRecords }) });
-      this.emitWorkflowChatResult(run);
+        ...(recoveryRecords && { recoveryRecords }) }, () => {
+        this.store.enqueueWorkflowChatDelivery({
+          runId: run.id, attemptId, sessionId: run.sessionId, turnId: run.turnId,
+        });
+      });
+      deliverWorkflowChatResult(this.store, run.id, attemptId, id => this.exportMarkdown(id).markdown);
     } finally {
       clearTimeout(execution.traceFlushTimer);
       execution.traceFlushTimer = undefined;
@@ -2239,25 +2261,6 @@ export class WorkflowPipelineEngine {
       this.active.delete(sessionId);
       this.options.onSettled?.(sessionId, outcome.status);
     }
-  }
-
-  /** 把整条编排任务的总结（用户需求 / 规格书 / 任务拆解 / 审测记录 / 终审报告）写入会话时间线，主对话可见。 */
-  private emitWorkflowChatResult(run: WorkflowRun) {
-    let summary: string;
-    try {
-      summary = this.exportMarkdown(run.id).markdown;
-    } catch {
-      summary = run.finalReportMd || '## 编排任务总结\n\n编排已结束。';
-    }
-    const content = summary.trim() || '编排已结束。';
-    try {
-      this.store.transaction(() => {
-        this.store.append(run.sessionId, 'assistant', 'assistant_message', {
-          turnId: run.turnId, content, sourceKind: 'workflow', workflowRunId: run.id,
-        });
-        this.store.append(run.sessionId, 'system', 'turn_completed', { sessionId: run.sessionId, turnId: run.turnId, finishReason: 'stop' });
-      });
-    } catch { /* 写入时间线失败不影响运行结果 */ }
   }
 
   exportMarkdown(id: string) {

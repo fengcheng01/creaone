@@ -1194,6 +1194,8 @@ export async function startRuntime({
         if (method === 'GET' && action === 'history') {
           const cursor = url.searchParams.get('before');
           if (cursor !== null && (!/^[1-9]\d*$/u.test(cursor) || !Number.isSafeInteger(Number(cursor)))) throw badRequest();
+          // 用户打开会话（首次页）时补偿此前写入时间线失败的编排总结；失败记录保留脱敏错误码与重试次数。
+          if (cursor === null) pipeline.recoverWorkflowChatDeliveries(id);
           const page = store.historyPage(id, cursor === null ? undefined : Number(cursor), compact);
           const turnIds = new Set<string>();
           for (const { payload } of page.events) {
@@ -1658,6 +1660,7 @@ export async function startRuntime({
     snapshots.recover();
     await orchestrator.recoverInterruptedTasks();
     store.recoverInterruptedWorkflowRuns();
+    pipeline.recoverWorkflowChatDeliveries();
     store.recoverInterruptedApprovals();
     store.recoverInterruptedTurns();
     await orchestratorMcp.start();

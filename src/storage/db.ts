@@ -190,6 +190,16 @@ const workflowColumns = 'id, session_id AS sessionId, workspace_id AS workspaceI
   'revision, created_at AS createdAt, updated_at AS updatedAt';
 const workflowStatuses = activeWorkflowStatuses.map(() => '?').join(',');
 
+export type WorkflowChatDeliveryStatus = 'pending' | 'failed' | 'delivered';
+export type WorkflowChatDeliveryRecord = {
+  runId: string; attemptId: string; sessionId: string; turnId: string;
+  status: WorkflowChatDeliveryStatus; retryCount: number; lastErrorCode: string | null;
+  createdAt: string; updatedAt: string; deliveredAt: string | null;
+};
+const workflowChatDeliveryColumns = 'run_id AS runId, attempt_id AS attemptId, session_id AS sessionId, ' +
+  'turn_id AS turnId, status, retry_count AS retryCount, last_error_code AS lastErrorCode, ' +
+  'created_at AS createdAt, updated_at AS updatedAt, delivered_at AS deliveredAt';
+
 function workflowValue({ profileSnapshot, reviews, reviewAttempts, stages, checkpointIds, recoveryRecords, planApproval,
   attachments, graphSnapshot, runtimeVisual, ...row }: WorkflowRow): WorkflowRun {
   return { ...row, profileSnapshot: JSON.parse(profileSnapshot), reviews: JSON.parse(reviews),
@@ -869,6 +879,59 @@ export class Store extends DatabaseConnection {
         });
       }
     });
+  }
+
+  /** 与运行终态同事务登记待发布的会话总结；同一运行尝试重复登记不会覆盖已有投递状态。 */
+  enqueueWorkflowChatDelivery(input: { runId: string; attemptId: string; sessionId: string; turnId: string }) {
+    const timestamp = now();
+    this.run('INSERT OR IGNORE INTO workflow_chat_deliveries (run_id,attempt_id,session_id,turn_id,status,retry_count,created_at,updated_at) ' +
+      'VALUES (?,?,?,?,?,0,?,?)', input.runId, input.attemptId, input.sessionId, input.turnId, 'pending', timestamp, timestamp);
+    return this.workflowChatDelivery(input.runId, input.attemptId)!;
+  }
+
+  workflowChatDelivery(runId: string, attemptId: string) {
+    return this.get<WorkflowChatDeliveryRecord>(
+      'SELECT ' + workflowChatDeliveryColumns + ' FROM workflow_chat_deliveries WHERE run_id=? AND attempt_id=?',
+      runId, attemptId);
+  }
+
+  workflowChatDeliveries(sessionId: string) {
+    return this.all<WorkflowChatDeliveryRecord>(
+      'SELECT ' + workflowChatDeliveryColumns + ' FROM workflow_chat_deliveries WHERE session_id=? ORDER BY created_at,rowid',
+      sessionId);
+  }
+
+  retriableWorkflowChatDeliveries(sessionId: string | undefined, maxAttempts: number, limit: number) {
+    const statuses = "status IN ('pending','failed') AND retry_count < ?";
+    return sessionId
+      ? this.all<WorkflowChatDeliveryRecord>('SELECT ' + workflowChatDeliveryColumns + ' FROM workflow_chat_deliveries ' +
+        'WHERE session_id=? AND ' + statuses + ' ORDER BY updated_at,rowid LIMIT ?', sessionId, maxAttempts, limit)
+      : this.all<WorkflowChatDeliveryRecord>('SELECT ' + workflowChatDeliveryColumns + ' FROM workflow_chat_deliveries ' +
+        'WHERE ' + statuses + ' ORDER BY updated_at,rowid LIMIT ?', maxAttempts, limit);
+  }
+
+  /**
+   * 判断该运行尝试是否已经写入过聊天总结。
+   * 旧版报告没有 attempt 标识，按运行 ID 或 turnId 识别，避免升级后的补偿重复插入。
+   */
+  hasWorkflowChatDeliveryEvent(runId: string, attemptId: string, turnId: string) {
+    return Boolean(this.get(`SELECT 1 AS found FROM events
+      WHERE type='assistant_message' AND json_valid(payload_json) AND (
+        (json_extract(payload_json,'$.workflowRunId')=?
+          AND (json_extract(payload_json,'$.workflowAttemptId')=? OR json_extract(payload_json,'$.workflowAttemptId') IS NULL))
+        OR (json_extract(payload_json,'$.turnId')=? AND json_extract(payload_json,'$.workflowAttemptId') IS NULL)
+      ) LIMIT 1`, runId, attemptId, turnId));
+  }
+
+  markWorkflowChatDeliveryDelivered(runId: string, attemptId: string) {
+    const timestamp = now();
+    this.run("UPDATE workflow_chat_deliveries SET status='delivered', last_error_code=NULL, delivered_at=?, updated_at=? " +
+      'WHERE run_id=? AND attempt_id=?', timestamp, timestamp, runId, attemptId);
+  }
+
+  recordWorkflowChatDeliveryFailure(runId: string, attemptId: string, errorCode: string) {
+    this.run("UPDATE workflow_chat_deliveries SET status='failed', retry_count=retry_count+1, last_error_code=?, updated_at=? " +
+      "WHERE run_id=? AND attempt_id=? AND status<>'delivered'", errorCode, now(), runId, attemptId);
   }
 
   // 每个会话只投影最新轮次，避免为全局状态读取消息正文、工具输出或流水线轨迹。
