@@ -24,6 +24,7 @@ import { object, string } from './harnesses/types.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessUsage } from './harnesses/types.ts';
 import type { IslandBridge } from './island-bridge.ts';
 import { buildMemoryContext } from './memory-context.ts';
+import { PausableTimeout } from './pausable-timeout.ts';
 import { workerToolCallId } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
 import { readSessionHistory } from './session-history.ts';
@@ -384,43 +385,35 @@ export class OrchestratorEngine {
     const workerAbortGraceMs = this.options.workerAbortGraceMs ?? 8_000;
     const workerApprovalTimeoutMs = this.options.workerApprovalTimeoutMs ?? 0;
     let timeoutReason: string | undefined;
-    let pendingApprovals = 0;
-    let idleTimer: NodeJS.Timeout | undefined;
-    let hardTimer: NodeJS.Timeout | undefined;
-    const clearWatchdogs = () => {
-      clearTimeout(idleTimer);
-      clearTimeout(hardTimer);
-      idleTimer = undefined;
-      hardTimer = undefined;
-    };
     const triggerTimeout = (reason: string) => {
       if (timeoutReason || signal.aborted) return;
       timeoutReason = reason;
       work.controller.abort(new ApiError(50001, reason));
     };
-    // 等待人工审批期间挂起：空闲看门狗与总时限都不计时，审批结束后从零重新计时。
-    const awaitingApproval = () => pendingApprovals > 0 || Boolean(this.options.gate?.hasPendingTask?.(id));
-    const touchActivity = () => {
-      clearTimeout(idleTimer);
-      idleTimer = undefined;
-      if (timeoutReason || signal.aborted || workerIdleTimeoutMs <= 0) return;
-      idleTimer = setTimeout(() => {
-        idleTimer = undefined;
-        if (!awaitingApproval()) triggerTimeout('Worker 长时间无输出或工具进展，已自动中止以防卡死');
-      }, workerIdleTimeoutMs);
-      idleTimer.unref();
+    // 审批只暂停计时；批准后继续消耗此前剩余额度，不能反复审批重置总时限。
+    const hardTimeout = new PausableTimeout(workerTimeoutMs,
+      () => triggerTimeout('Worker 执行超时，已自动中止'));
+    const idleTimeout = new PausableTimeout(workerIdleTimeoutMs,
+      () => triggerTimeout('Worker 长时间无输出或工具进展，已自动中止以防卡死'));
+    const disposeWatchdogs = () => {
+      hardTimeout.dispose();
+      idleTimeout.dispose();
     };
-    const restartWatchdogs = () => {
-      clearTimeout(hardTimer);
-      hardTimer = undefined;
-      if (!timeoutReason && !signal.aborted && workerTimeoutMs > 0) {
-        hardTimer = setTimeout(() => {
-          hardTimer = undefined;
-          if (!awaitingApproval()) triggerTimeout('Worker 执行超时，已自动中止');
-        }, workerTimeoutMs);
-        hardTimer.unref();
-      }
-      touchActivity();
+    const touchActivity = () => {
+      if (!timeoutReason && !signal.aborted) idleTimeout.reset();
+    };
+    const startWatchdogs = () => {
+      if (timeoutReason || signal.aborted) return;
+      hardTimeout.start();
+      idleTimeout.start();
+    };
+    const pauseWatchdogs = () => {
+      hardTimeout.pause();
+      idleTimeout.pause();
+    };
+    const resumeWatchdogs = () => {
+      hardTimeout.resume();
+      idleTimeout.resume();
     };
     let releaseWorkspaceLock: (() => void) | undefined;
     try {
@@ -492,28 +485,20 @@ export class OrchestratorEngine {
             recordToolAction(tool.callId, tool.toolName, tool.toolName === 'run_shell' ? { command: tool.commandOrPath }
               : { path: tool.blockedPath || tool.writePaths?.[0] || tool.commandOrPath });
           }
-          pendingApprovals++;
-          // 等待审批期间空闲看门狗先停下；总时限只对真正挂起的审批暂停，自动放行时保持计时。
-          clearTimeout(idleTimer);
-          idleTimer = undefined;
           let queued = false;
+          pauseWatchdogs();
           try {
             const decision = this.approve(work, cwd, tool, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal, auditApproval);
-            // 只有真正挂起的审批才暂停总时限、结束后重置看门狗并提示用户，自动放行不延长 Worker 的总时限。
             queued = Boolean(this.options.gate?.hasPendingTask?.(id));
-            if (queued) {
-              clearTimeout(hardTimer);
-              hardTimer = undefined;
-              report('等待人工审批，处理后继续', '等待人工审批');
-            }
+            if (queued) report('等待人工审批，处理后继续', '等待人工审批');
             return await decision;
           } finally {
-            pendingApprovals = Math.max(0, pendingApprovals - 1);
-            if (queued) restartWatchdogs();
-            else touchActivity();
+            resumeWatchdogs();
+            if (!queued) touchActivity();
           }
         },
-        approvalSettled: restartWatchdogs,
+        approvalPending: pauseWatchdogs,
+        approvalSettled: resumeWatchdogs,
         approvalAudit: auditApproval,
         emit: (type, data) => {
           if (signal.aborted) return;
@@ -544,7 +529,7 @@ export class OrchestratorEngine {
           }
         },
       };
-      restartWatchdogs();
+      startWatchdogs();
       const run = () => work.adapter.run({
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
         worker: { taskId: id, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
@@ -603,7 +588,7 @@ export class OrchestratorEngine {
           adapterRun.then(() => finish(), error => finish(error));
         });
       } finally {
-        clearWatchdogs();
+        disposeWatchdogs();
       }
       signal.throwIfAborted();
       finishTrace('ok');
@@ -616,7 +601,7 @@ export class OrchestratorEngine {
       this.complete(work, { status: 'completed', summary: text.trim() || null, errorMessage: null, files,
         ...(!files.length && clearedWorktree) });
     } catch (error) {
-      clearWatchdogs();
+      disposeWatchdogs();
       finishTrace('error');
       let cleanupError: unknown;
       try { await this.remove(work.task, work.repo); } catch (failure) { cleanupError = failure; }

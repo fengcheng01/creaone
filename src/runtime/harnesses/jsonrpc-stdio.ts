@@ -103,6 +103,7 @@ export class JsonRpcStdio {
     signal?.throwIfAborted();
     return new Promise<unknown>((resolve, reject) => {
       const id = ++this.nextId;
+      const timed = timeoutMs > 0;
       let timer: NodeJS.Timeout | undefined;
       const timeoutMessage = idle
         ? `等待引擎响应超时：引擎已连续 ${Math.max(1, Math.round(timeoutMs / 60_000))} 分钟没有任何输出`
@@ -110,6 +111,7 @@ export class JsonRpcStdio {
       // idle=true 的请求（如整轮 session/prompt）按「连续无输出」计时：一轮里几十次工具调用本就可能超过
       // 固定时长，只要引擎还在推送消息就继续等，避免长时间正常执行被误判为超时。
       const arm = () => {
+        if (!timed) return;
         clearTimeout(timer);
         timer = setTimeout(() => settle(new ApiError(50001, timeoutMessage)), timeoutMs);
       };
@@ -122,8 +124,8 @@ export class JsonRpcStdio {
         else resolve(value);
       };
       const abort = () => settle(signal?.reason ?? disconnected());
-      arm();
-      if (idle) this.activity.add(arm);
+      if (timed) arm();
+      if (idle && timed) this.activity.add(arm);
       signal?.addEventListener('abort', abort, { once: true });
       this.pending.set(id, settle);
       try {

@@ -62,7 +62,9 @@ export interface HarnessTurnCallbacks {
   /** 支持安全插入时注册实时引导处理器；不支持则保持缺省，界面必须明确降级为排队。 */
   setSteer?(steer: HarnessSteer | undefined): void;
   resumeFallback?(): void;
-  /** Worker 的审批等待结束时通知编排器，看门狗据此从零重新计时。 */
+  /** Worker 的审批开始进入等待时通知编排器暂停执行时限。 */
+  approvalPending?(): void;
+  /** Worker 的审批等待结束时通知编排器恢复此前剩余的计时额度。 */
   approvalSettled?(): void;
   /** 记录自动处理、结构化引导和人工确认的结果，不包含命令正文。 */
   approvalAudit?(event: WorkerApprovalAuditEvent): void;

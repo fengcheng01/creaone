@@ -868,7 +868,41 @@ test('后台 Worker 的审批挂起到用户处理，等待期间不计入空闲
   assert.equal(done.summary, '审批后完成');
 });
 
-test('内置 Worker 的审批直接经过闸门时同样挂起，审批结束后看门狗从零重新计时', { timeout: 10_000 }, async t => {
+test('审批只暂停总执行预算，批准后继续使用此前剩余额度', { timeout: 10_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-approval-budget-')));
+  const store = new Store(home);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const approvals = [];
+  const gate = new PermissionGate((type, data) => { if (type === 'approval_required') approvals.push(data); });
+  const engine = new OrchestratorEngine({
+    store, home, gate, publish: () => {}, isMasterActive: () => true,
+    workerIdleTimeoutMs: 0, workerTimeoutMs: 260, workerAbortGraceMs: 0,
+    registry: { get: () => ({ async run(request, callbacks) {
+      await new Promise(resolve => setTimeout(resolve, 130));
+      assert.equal(await callbacks.approve({
+        callId: 'c1', toolName: 'apply_patch', commandOrPath: 'a.txt', writePaths: ['a.txt'], riskLevel: 'L2',
+      }), true);
+      await new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true }));
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, { workerHarness: 'codex', role: '实现', taskPrompt: '累计预算', mode: 'workspace_write' });
+  for (let round = 0; round < 100 && !approvals.length; round++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(approvals.length, 1);
+  // 审批等待远长于整个总时限，但暂停期间不应被中止。
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(store.agentTask(task.id).status, 'running');
+  gate.resolve(approvals[0].approvalId, 'allow_once');
+  // 此前已消耗约一半；若批准后错误地从零重计，180ms 内不会触发 260ms 的总时限。
+  await new Promise(resolve => setTimeout(resolve, 180));
+  assert.equal(store.agentTask(task.id).status, 'failed');
+  const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
+  assert.match(done.errorMessage, /执行超时/);
+});
+
+test('内置 Worker 的审批直接经过闸门时同样挂起，审批结束后恢复剩余计时额度', { timeout: 10_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-native-approval-suspend-')));
   const store = new Store(home);
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
@@ -879,11 +913,12 @@ test('内置 Worker 的审批直接经过闸门时同样挂起，审批结束后
     workerIdleTimeoutMs: 120, workerTimeoutMs: 240,
     registry: { get: () => ({ async run(request, callbacks) {
       // 模拟内置 Worker：工具审批直接走闸门并通知编排器，不经过 approve 回调。
+      callbacks.approvalPending();
       assert.equal(await gate.wait({ sessionId: request.sessionId, turnId: request.turnId, taskId: request.worker.taskId,
         workspaceId: PERSONAL_WORKSPACE_ID, callId: 'c1', toolName: 'run_shell', commandOrPath: 'npm test', riskLevel: 'L3' },
       request.signal, { rejectOnTimeout: true, timeoutMs: request.worker.approvalTimeoutMs }), true);
       callbacks.approvalSettled();
-      // 放行后再无任何输出：重新武装的空闲看门狗应中止该 Worker。
+      // 放行后再无任何输出：恢复剩余空闲额度后应中止该 Worker。
       await new Promise(resolve => request.signal.addEventListener('abort', () => resolve(), { once: true }));
     } }) },
   });

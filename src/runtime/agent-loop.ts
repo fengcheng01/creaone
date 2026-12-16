@@ -1035,6 +1035,7 @@ export class AgentLoop {
             { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
             // 审批真正挂起时才通知编排器重新计时，自动放行不重置 Worker 的总时限。
             const queued = Boolean(worker?.taskId && this.gate.hasPendingTask(worker.taskId));
+            if (queued) worker?.callbacks.approvalPending?.();
             let approved: boolean;
             try {
               approved = await approval;

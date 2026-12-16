@@ -3,6 +3,7 @@ import { spawnCliProcess } from '../../platform/process.ts';
 import type { HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
+import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
@@ -21,6 +22,8 @@ type ActiveTurn = {
   textItems: Set<string>;
   usage?: HarnessUsage;
   lastTotal?: number;
+  pauseTimeout: () => void;
+  resumeTimeout: () => void;
   notify: (params: Item) => void;
   fail: (error: Error) => void;
 };
@@ -117,19 +120,20 @@ class CodexConnection {
 
     const completed = Promise.withResolvers<Item>();
     void completed.promise.catch(() => {});
+    const deadline = new PausableTimeout(turnTimeoutMs, () => {
+      void this.close();
+      completed.reject(new ApiError(50001, 'Codex 轮次等待响应超时，已自动中止'));
+    });
     const turn: ActiveTurn = {
       callbacks, worker, orchestratorMcp, approvalSignal: new AbortController(), items: new Map(), textItems: new Set(),
+      pauseTimeout: () => deadline.pause(), resumeTimeout: () => deadline.resume(),
       notify: completed.resolve, fail: completed.reject,
     };
     if (this.turns.has(threadId)) throw new ApiError(40301, '该 Codex 会话已有进行中的轮次');
     this.turns.set(threadId, turn);
     let interrupt: Promise<unknown> | undefined;
     let interruptDeadline: NodeJS.Timeout | undefined;
-    const turnDeadline = setTimeout(() => {
-      void this.close();
-      completed.reject(new ApiError(50001, 'Codex 轮次等待响应超时，已自动中止'));
-    }, turnTimeoutMs);
-    turnDeadline.unref();
+    deadline.start();
     const abort = () => {
       turn.approvalSignal.abort();
       if (!interrupt && turn.remoteId) {
@@ -177,7 +181,7 @@ class CodexConnection {
       if (!turn.remoteId || signal.aborted && !interrupt) await this.close();
       throw error;
     } finally {
-      clearTimeout(turnDeadline);
+      deadline.dispose();
       clearTimeout(interruptDeadline);
       signal.removeEventListener('abort', abort);
       turn.approvalSignal.abort();
@@ -204,17 +208,25 @@ class CodexConnection {
     const explicitEscalation = Boolean(params.grantRoot || params.networkApprovalContext);
     const unknownWrite = !shell && !targets.length;
     const forceConfirm = explicitEscalation || unknownWrite;
-    const allowed = await Promise.resolve().then(() => turn.callbacks.approve({
-      callId, toolName: shell ? 'run_shell' : 'apply_patch',
-      riskLevel: forceConfirm || shell ? 'L3' : 'L2',
-      commandOrPath: shell ? string(params.command) || string(item?.command) || string(params.reason)
-        : targets.join('\n') || string(params.grantRoot) || string(params.reason),
-      writePaths: shell ? undefined : targets,
-      cwd: string(params.cwd) || string(item?.cwd),
-      allowSession: !forceConfirm,
-      outsideWorkspace: explicitEscalation,
-      guardrail: forceConfirm ? 'force_confirm' : undefined,
-    }, turn.approvalSignal.signal)).catch(() => false);
+    turn.pauseTimeout();
+    let allowed = false;
+    try {
+      allowed = await turn.callbacks.approve({
+        callId, toolName: shell ? 'run_shell' : 'apply_patch',
+        riskLevel: forceConfirm || shell ? 'L3' : 'L2',
+        commandOrPath: shell ? string(params.command) || string(item?.command) || string(params.reason)
+          : targets.join('\n') || string(params.grantRoot) || string(params.reason),
+        writePaths: shell ? undefined : targets,
+        cwd: string(params.cwd) || string(item?.cwd),
+        allowSession: !forceConfirm,
+        outsideWorkspace: explicitEscalation,
+        guardrail: forceConfirm ? 'force_confirm' : undefined,
+      }, turn.approvalSignal.signal);
+    } catch {
+      allowed = false;
+    } finally {
+      turn.resumeTimeout();
+    }
     return { decision: allowed ? 'accept' : 'decline' };
   }
 

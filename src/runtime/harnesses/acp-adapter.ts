@@ -10,6 +10,7 @@ import type { AcpHarnessPreset, HarnessInfo, HarnessModelOption, UpdateHarnessCo
 import { ApiError } from '../../shared/errors.ts';
 import { assessShellCommand } from '../../tools/shell-tool.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
+import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { modelOptions } from './registry.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
@@ -461,6 +462,7 @@ export class AcpAdapter implements HarnessAdapter {
     let delivered = false;
     let localMcp = false;
     let hasText = false;
+    let promptIdleTimeout: PausableTimeout | undefined;
     const markDelivered = () => {
       if (delivered) return;
       delivered = true;
@@ -468,6 +470,15 @@ export class AcpAdapter implements HarnessAdapter {
     };
     const trackedCallbacks: HarnessTurnCallbacks = {
       ...callbacks,
+      async approve(input, approvalToolSignal) {
+        promptIdleTimeout?.reset();
+        promptIdleTimeout?.pause();
+        try {
+          return await callbacks.approve(input, approvalToolSignal);
+        } finally {
+          promptIdleTimeout?.resume();
+        }
+      },
       emit(type, data) {
         if (type === 'text_delta' && 'delta' in data && data.delta) hasText = true;
         callbacks.emit(type, data);
@@ -476,6 +487,7 @@ export class AcpAdapter implements HarnessAdapter {
     const handlers: RpcHandlers = {
       notify: (method, params) => {
         if (prompting && method === 'session/update' && params.sessionId === sessionId && !approvalSignal.aborted) {
+          promptIdleTimeout?.reset();
           markDelivered();
           this.update(calls, trackedCallbacks, object(params.update), cwd, workerAssessmentRoot, depth > 0);
         }
@@ -569,6 +581,9 @@ export class AcpAdapter implements HarnessAdapter {
       }
       signal.throwIfAborted();
       const promptSignal = new AbortController();
+      promptIdleTimeout = new PausableTimeout(promptTimeout,
+        () => promptSignal.abort(new ApiError(50001,
+          `等待引擎响应超时：引擎已连续 ${Math.max(1, Math.round(promptTimeout / 60_000))} 分钟没有任何输出`)));
       let cancelDeadline: NodeJS.Timeout | undefined;
       const abort = () => {
         try {
@@ -584,11 +599,12 @@ export class AcpAdapter implements HarnessAdapter {
       };
       signal.addEventListener('abort', abort, { once: true });
       prompting = true;
+      promptIdleTimeout.start();
       try {
         const handoffPrefix = !resumed && externalSessionId ? request.resumeFallbackPrefix ?? request.handoffPrefix : request.handoffPrefix;
         const promptResult = object(await rpc.request('session/prompt',
           { sessionId, prompt: [{ type: 'text', text: turnPrompt({ ...request, handoffPrefix }) }] },
-          promptSignal.signal, promptTimeout, true));
+          promptSignal.signal, 0, true));
         signal.throwIfAborted();
         markDelivered();
         const usage = object(promptResult.usage);
@@ -604,6 +620,8 @@ export class AcpAdapter implements HarnessAdapter {
         signal.throwIfAborted();
         throw error;
       } finally {
+        promptIdleTimeout?.dispose();
+        promptIdleTimeout = undefined;
         clearTimeout(cancelDeadline);
         signal.removeEventListener('abort', abort);
       }
