@@ -20,6 +20,13 @@ import {
   type WorkflowRuleVersionGroup,
   type WorkflowRunTiming
 } from "../../../../common/workflow-diagnosis";
+import {
+  workflowDeliveryEvidence,
+  type WorkflowDeliveryEvidenceState,
+  type WorkflowPlanEvidence,
+  type WorkflowReviewEvidence,
+  type WorkflowRoleEvidenceState
+} from "../../../../common/workflow-delivery";
 
 interface RunDiagnosisPanelProps {
   run: WorkflowRun;
@@ -188,6 +195,127 @@ function checkResultLabel(result: WorkflowCheckResult) {
 function recoveryTime(value: string) {
   const timestamp = Date.parse(value);
   return Number.isFinite(timestamp) ? trendTime.format(new Date(timestamp)) : value;
+}
+
+function deliveryStateLabel(state: WorkflowDeliveryEvidenceState) {
+  switch (state) {
+    case "ready": return "可核对";
+    case "in-progress": return "形成中";
+    default: return "有缺口";
+  }
+}
+
+function roleEvidenceLabel(state: WorkflowRoleEvidenceState) {
+  switch (state) {
+    case "delivered": return "已交付";
+    case "reviewed-no-change": return "复核无需变更";
+    case "running": return "执行中";
+    default: return "待补齐";
+  }
+}
+
+function planEvidenceDetail(plan: WorkflowPlanEvidence) {
+  if (plan.state === "approved") {
+    const digest = plan.digest ? ` · 凭证 ${plan.digest.slice(0, 8)}` : "";
+    const approvedAt = plan.approvedAt ? ` · ${recoveryTime(plan.approvedAt)}` : "";
+    return `当前第 ${plan.version} 版${digest}${approvedAt}`;
+  }
+  if (plan.state === "pending") {
+    return plan.approvedVersion !== undefined
+      ? `批准凭证仍对应第 ${plan.approvedVersion} 版，当前为第 ${plan.version} 版`
+      : `当前为第 ${plan.version} 版，等待人工确认`;
+  }
+  return plan.version ? `当前第 ${plan.version} 版按规则直接生效` : "当前计划无需人工批准";
+}
+
+function reviewEvidenceDetail(review: WorkflowReviewEvidence) {
+  if (review.round === undefined) return review.summary;
+  const plan = review.planVersion === undefined ? "计划版本未记录" : `计划 v${review.planVersion}`;
+  const summary = review.summary.trim().slice(0, 180);
+  return `第 ${review.round} 轮 · ${plan}${summary ? ` · ${summary}` : ""}`;
+}
+
+function DeliveryEvidence({
+  run,
+  onInspectOutput
+}: Pick<RunDiagnosisPanelProps, "run" | "onInspectOutput">) {
+  const evidence = useMemo(() => workflowDeliveryEvidence(run), [run]);
+  const inspect = (nodeId?: string) => {
+    if (nodeId && onInspectOutput) onInspectOutput(nodeId);
+  };
+  return (
+    <section className={`delivery-evidence is-${evidence.state}`} aria-label="当前交付依据">
+      <div className="diagnosis-section-head">
+        <strong>交付依据</strong>
+        <span className={`delivery-state is-${evidence.state}`}>{deliveryStateLabel(evidence.state)}</span>
+      </div>
+      <div className="delivery-evidence-summary">
+        <strong>{evidence.label}</strong>
+        <p>{evidence.summary}</p>
+      </div>
+      <div className="delivery-evidence-grid">
+        <article className={`delivery-evidence-card is-${evidence.plan.state}`}>
+          <div>
+            <span>实施计划</span>
+            <em>{evidence.plan.state === "approved" ? "已批准" : evidence.plan.state === "pending" ? "待确认" : "免确认"}</em>
+          </div>
+          <strong>{evidence.plan.label}</strong>
+          <p>{planEvidenceDetail(evidence.plan)}</p>
+          {evidence.plan.state === "pending" && evidence.plan.nodeId && onInspectOutput && (
+            <button type="button" onClick={() => inspect(evidence.plan.nodeId)}>查看规划 →</button>
+          )}
+        </article>
+        <article className={`delivery-evidence-card is-${evidence.review.state}`}>
+          <div>
+            <span>有效审测</span>
+            <em>{evidence.review.passed ? "通过" : evidence.review.label}</em>
+          </div>
+          <strong>{evidence.review.label}</strong>
+          <p>{reviewEvidenceDetail(evidence.review)}</p>
+          {evidence.review.state !== "passed" && evidence.review.nodeId && onInspectOutput && (
+            <button type="button" onClick={() => inspect(evidence.review.nodeId)}>查看审测 →</button>
+          )}
+        </article>
+      </div>
+      {evidence.roles.length > 0 && (
+        <div className="delivery-role-list" aria-label="必要角色交付证据">
+          {evidence.roles.map(role => (
+            <article key={role.role} className={`delivery-role-row is-${role.state}`}>
+              <span className="delivery-role-state">{roleEvidenceLabel(role.state)}</span>
+              <div>
+                <strong>{role.label}</strong>
+                <p>{role.reason}</p>
+              </div>
+              {role.nodeId && onInspectOutput && (
+                <button type="button" onClick={() => inspect(role.nodeId)} aria-label={`查看${role.label}阶段`}>详情</button>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
+      {evidence.unmerged.length > 0 && (
+        <div className="delivery-unmerged">
+          <strong>尚未合入的改动</strong>
+          {evidence.unmerged.map(item => (
+            <article key={item.role}>
+              <div>
+                <span>{item.label} · {item.files} 个文件</span>
+                <p>{item.summary.slice(0, 160)}</p>
+              </div>
+              {item.nodeId && onInspectOutput && (
+                <button type="button" onClick={() => inspect(item.nodeId)}>查看</button>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
+      {evidence.blockers.length > 0 && evidence.state !== "ready" && (
+        <ul className="delivery-blockers" aria-label="交付依据缺口">
+          {evidence.blockers.map(blocker => <li key={blocker}>{blocker}</li>)}
+        </ul>
+      )}
+    </section>
+  );
 }
 
 function RecoveryChecks({ record }: { record: WorkflowRecoveryRecord }) {
@@ -404,6 +532,8 @@ export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({
         <div><span>运行耗时</span><strong>{formatWorkflowDuration(diagnosis.totalDurationMs)}</strong></div>
         <div><span>路径差异</span><strong>{diagnosis.deviations}</strong></div>
       </div>
+
+      <DeliveryEvidence run={run} onInspectOutput={onInspectOutput} />
 
       {diagnosis.latestReview && (
         <section className="diagnosis-section" data-runtime-section="issues" aria-label="最近一轮审测问题">

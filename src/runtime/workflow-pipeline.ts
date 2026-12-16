@@ -17,6 +17,7 @@ import { ApiError, apiError } from '../shared/errors.ts';
 import { mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles } from '../shared/orchestration-profile.ts';
 import { fixTargets, implementationGroups, participants, remainingRevisions, reviewChecks, type Implementer as ImplementationRole } from '../../common/workflow-routing.ts';
 import { workflowRunAuditMarkdown } from '../../common/workflow-diagnosis.ts';
+import { workflowRoleEvidence } from '../../common/workflow-delivery.ts';
 import { workflowRecoveryHistoryMarkdown, workflowRecoveryPlan } from '../../common/workflow-recovery.ts';
 import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
@@ -534,29 +535,12 @@ function parseReview(output: string, run: WorkflowRun): WorkflowReviewRound {
 }
 
 function unresolvedRequiredRoles(run: WorkflowRun) {
-  if (run.mode === 'review_only') return [];
-  const currentPlanVersion = run.planVersion ?? 0;
-  return participants(run.mode).flatMap(role => {
-    const latest = run.stages.findLast(stage =>
-      stage.role === role && (stage.phase === 'implementing' || stage.phase === 'fixing'));
-    const delivered = latest?.status === 'completed' && (latest.files?.length ?? 0) > 0 &&
-      latest.changeApplied !== false;
-    if (delivered) return [];
-    const latestFinished = latest?.finishedAt;
-    const reviewedWithoutChange = run.reviews.some(review =>
-      (review.planVersion === undefined ? currentPlanVersion === 0 : review.planVersion === currentPlanVersion) &&
-      (!latestFinished || review.finishedAt >= latestFinished) &&
-      (review.roleReviews ?? []).some(decision => decision.role === role &&
-        decision.decision === 'no_change_required' && decision.reason.trim()));
-    if (reviewedWithoutChange) return [];
-    return [{
-      role,
-      summary: latest
-        ? latest.summary.trim() || latest.output?.trim() || '未产出可交付的实现结果'
-        : '尚未执行实现阶段，没有可核验的落盘或合并记录',
-      files: latest?.files?.length ?? 0,
-    }];
-  });
+  return workflowRoleEvidence(run).flatMap(evidence =>
+    evidence.state === 'delivered' || evidence.state === 'reviewed-no-change' ? [] : [{
+      role: evidence.role,
+      summary: evidence.summary,
+      files: evidence.files,
+    }]);
 }
 
 /** 审测通过不能覆盖未完成的必要角色；只有明确复核且给出依据才能接受部分交付。 */

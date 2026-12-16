@@ -1,0 +1,271 @@
+import type { WorkflowReviewRound, WorkflowRun, WorkflowStageRecord } from '../src/shared/contract.ts';
+import { participants, type Implementer } from './workflow-routing.ts';
+
+export type WorkflowRoleEvidenceState = 'delivered' | 'reviewed-no-change' | 'running' | 'unresolved';
+export type WorkflowReviewEvidenceState = 'passed' | 'failed' | 'missing' | 'stale-plan' | 'unstable-workspace' | 'stale-implementation';
+export type WorkflowDeliveryEvidenceState = 'ready' | 'in-progress' | 'blocked';
+
+export interface WorkflowRoleEvidence {
+  role: Implementer;
+  label: string;
+  state: WorkflowRoleEvidenceState;
+  summary: string;
+  reason: string;
+  files: number;
+  stageId?: string;
+  nodeId?: string;
+  finishedAt?: string;
+}
+
+export interface WorkflowPlanEvidence {
+  state: 'approved' | 'pending' | 'not-required';
+  label: string;
+  version: number;
+  approvedVersion?: number;
+  approvedAt?: string;
+  digest?: string;
+  nodeId?: string;
+}
+
+export interface WorkflowReviewEvidence {
+  state: WorkflowReviewEvidenceState;
+  label: string;
+  round?: number;
+  planVersion?: number;
+  passed?: boolean;
+  issues: number;
+  summary: string;
+  nodeId?: string;
+}
+
+export interface WorkflowUnmergedEvidence {
+  role: Implementer;
+  label: string;
+  files: number;
+  summary: string;
+  nodeId?: string;
+}
+
+export interface WorkflowDeliveryEvidence {
+  state: WorkflowDeliveryEvidenceState;
+  label: string;
+  summary: string;
+  plan: WorkflowPlanEvidence;
+  roles: WorkflowRoleEvidence[];
+  review: WorkflowReviewEvidence;
+  unmerged: WorkflowUnmergedEvidence[];
+  blockers: string[];
+}
+
+const roleNames: Record<Implementer, string> = { frontend: '前端', backend: '后端' };
+const terminalStatuses = new Set<WorkflowRun['status']>(['completed', 'halted', 'failed', 'cancelled']);
+
+function currentPlanVersion(run: WorkflowRun) {
+  return run.planVersion ?? 0;
+}
+
+function reviewBelongsToCurrentPlan(run: WorkflowRun, review: WorkflowReviewRound) {
+  const current = currentPlanVersion(run);
+  return review.planVersion === undefined ? current === 0 : review.planVersion === current;
+}
+
+function roleNodeId(run: WorkflowRun, role: Implementer) {
+  return run.graphSnapshot?.nodes.find(node => node.role === role)?.id;
+}
+
+function latestRoleStage(run: WorkflowRun, role: Implementer) {
+  return [...run.stages].reverse().find(stage =>
+    stage.role === role && (stage.phase === 'implementing' || stage.phase === 'fixing'));
+}
+
+function stageSummary(stage?: WorkflowStageRecord) {
+  return stage
+    ? stage.summary.trim() || stage.output?.trim() || '未产出可交付的实现结果'
+    : '尚未执行实现阶段，没有可核验的落盘或合并记录';
+}
+
+function reviewedWithoutChange(run: WorkflowRun, evidence: {
+  role: Implementer;
+  stage?: WorkflowStageRecord;
+}) {
+  const latestFinished = evidence.stage?.finishedAt;
+  return run.reviews.some(review =>
+    reviewBelongsToCurrentPlan(run, review) &&
+    (!latestFinished || review.finishedAt >= latestFinished) &&
+    (review.roleReviews ?? []).some(decision =>
+      decision.role === evidence.role && decision.decision === 'no_change_required' && decision.reason.trim()));
+}
+
+/** 按必要角色核对真实交付证据，前后端的交付门禁和运行抽屉共用这一份判断。 */
+export function workflowRoleEvidence(run: WorkflowRun): WorkflowRoleEvidence[] {
+  if (run.mode === 'review_only') return [];
+  return participants(run.mode).map(role => {
+    const stage = latestRoleStage(run, role);
+    const files = stage?.files?.length ?? 0;
+    const summary = stageSummary(stage);
+    const nodeId = stage?.nodeId ?? roleNodeId(run, role);
+    const base = {
+      role, label: roleNames[role], summary, files, nodeId,
+      ...(stage?.id && { stageId: stage.id }),
+      ...(stage?.finishedAt && { finishedAt: stage.finishedAt }),
+    };
+    const delivered = stage?.status === 'completed' && files > 0 && stage.changeApplied !== false;
+    if (delivered) {
+      return {
+        ...base,
+        state: 'delivered' as const,
+        reason: stage.changeApplied === true ? `${files} 个文件已应用或合入` : `${files} 个文件已形成可核验交付`,
+      };
+    }
+    if (reviewedWithoutChange(run, { role, stage })) {
+      const reason = [...run.reviews].reverse().flatMap(review => review.roleReviews ?? [])
+        .find(decision => decision.role === role && decision.decision === 'no_change_required' && decision.reason.trim())
+        ?.reason.trim() ?? '审测确认无需变更';
+      return { ...base, state: 'reviewed-no-change' as const, reason };
+    }
+    if (stage?.status === 'running' || stage?.status === 'queued') {
+      return { ...base, state: 'running' as const, reason: '该必要角色尚未执行结束' };
+    }
+    return {
+      ...base,
+      state: 'unresolved' as const,
+      reason: stage?.changeApplied === false && files > 0 ? `${files} 个文件尚未合入` : '尚无落盘或无需变更的明确复核结论',
+    };
+  });
+}
+
+function workflowPlanEvidence(run: WorkflowRun): WorkflowPlanEvidence {
+  const version = currentPlanVersion(run);
+  const nodeId = run.graphSnapshot?.nodes.find(node => node.role === 'planner')?.id;
+  if (run.mode === 'review_only' || !run.profileSnapshot.requirePlanApproval) {
+    return { state: 'not-required', label: '无需人工批准', version, nodeId };
+  }
+  const approval = run.planApproval;
+  if (approval && approval.version === version) {
+    return {
+      state: 'approved',
+      label: `第 ${version} 版计划已批准`,
+      version,
+      approvedVersion: approval.version,
+      approvedAt: approval.approvedAt,
+      digest: approval.digest,
+      nodeId,
+    };
+  }
+  return {
+    state: 'pending',
+    label: approval ? '当前计划的批准已失效' : '当前计划尚未批准',
+    version,
+    ...(approval && { approvedVersion: approval.version }),
+    nodeId,
+  };
+}
+
+function latestReviewNodeId(run: WorkflowRun, review?: WorkflowReviewRound) {
+  const reviewer = run.graphSnapshot?.nodes.find(node => node.role === 'reviewer')?.id;
+  if (!review) return reviewer;
+  return [...run.stages].reverse().find(stage =>
+    stage.phase === 'reviewing' && stage.round === review.round)?.nodeId ?? reviewer;
+}
+
+function workflowReviewEvidence(run: WorkflowRun): WorkflowReviewEvidence {
+  const review = run.reviews.at(-1);
+  if (!review) {
+    return {
+      state: 'missing',
+      label: run.status === 'reviewing' ? '正在审测' : '尚无审测结论',
+      issues: 0,
+      summary: run.status === 'reviewing' ? '当前轮次尚未提交审测结果。' : '尚无可用于交付的审测结论。',
+      nodeId: latestReviewNodeId(run),
+    };
+  }
+  const currentVersion = currentPlanVersion(run);
+  const nodeId = latestReviewNodeId(run, review);
+  const base = {
+    round: review.round,
+    planVersion: review.planVersion,
+    passed: review.passed,
+    issues: review.issues.filter(issue => issue.severity !== 'minor').length,
+    nodeId,
+    summary: review.summary,
+  };
+  if (!reviewBelongsToCurrentPlan(run, review)) {
+    return {
+      ...base,
+      state: 'stale-plan',
+      label: '结论属于旧版计划',
+      summary: `审测记录对应第 ${review.planVersion ?? '未知'} 版计划，当前为第 ${currentVersion} 版。`,
+    };
+  }
+  if (review.workspaceVerification?.status === 'changed' || review.workspaceVerification?.status === 'unverified') {
+    return {
+      ...base,
+      state: 'unstable-workspace',
+      label: '工作区稳定性未通过',
+      summary: review.workspaceVerification.reason ?? '无法确认审测期间工作区保持不变。',
+    };
+  }
+  const latestImplementation = [...run.stages].reverse().find(stage =>
+    stage.phase === 'implementing' || stage.phase === 'fixing');
+  if (latestImplementation?.finishedAt && review.finishedAt < latestImplementation.finishedAt) {
+    return {
+      ...base,
+      state: 'stale-implementation',
+      label: '结论早于最新实现',
+      summary: '最新实现或返工结束后尚未产生新的审测结论。',
+    };
+  }
+  if (!review.passed || base.issues > 0) {
+    return {
+      ...base,
+      state: 'failed',
+      label: base.issues ? `${base.issues} 个待处理问题` : '审测未通过',
+    };
+  }
+  return { ...base, state: 'passed', label: '当前版本审测通过' };
+}
+
+function workflowUnmergedEvidence(run: WorkflowRun, roles: WorkflowRoleEvidence[]): WorkflowUnmergedEvidence[] {
+  return roles.flatMap(evidence => {
+    const stage = run.stages.find(stage => stage.id === evidence.stageId);
+    if (!stage || stage.status !== 'completed' || stage.changeApplied !== false || !(stage.files?.length)) return [];
+    const detail = stage.summary.trim();
+    return [{
+      role: evidence.role,
+      label: evidence.label,
+      files: stage.files.length,
+      summary: (detail ? detail + ' · ' : '') + `${stage.files.length} 个文件尚未合入主工作区`,
+      ...(evidence.nodeId && { nodeId: evidence.nodeId }),
+    }];
+  });
+}
+
+/** 汇总当前运行真正可用于交付核对的依据；历史尝试仍留作诊断，不参与这里。 */
+export function workflowDeliveryEvidence(run: WorkflowRun): WorkflowDeliveryEvidence {
+  const plan = workflowPlanEvidence(run);
+  const roles = workflowRoleEvidence(run);
+  const review = workflowReviewEvidence(run);
+  const unmerged = workflowUnmergedEvidence(run, roles);
+  const blockers: string[] = [];
+  if (plan.state === 'pending') blockers.push(plan.label);
+  for (const role of roles) {
+    if (role.state === 'unresolved' || role.state === 'running') {
+      blockers.push(`${role.label}尚未交付可核验结果`);
+    }
+  }
+  if (review.state !== 'passed') blockers.push(review.label);
+  const terminal = terminalStatuses.has(run.status);
+  const state: WorkflowDeliveryEvidenceState = !terminal
+    ? 'in-progress'
+    : run.status === 'completed' && blockers.length === 0 ? 'ready' : 'blocked';
+  const label = state === 'ready' ? '交付依据齐全'
+    : state === 'in-progress' ? (blockers.length ? `正在补全 ${blockers.length} 项` : '等待运行结算')
+      : run.status === 'completed' ? '完成状态与依据不一致' : '当前不能交付';
+  const summary = state === 'ready'
+    ? '当前计划、必要角色和审测结论均能对应本次交付。'
+    : state === 'in-progress'
+      ? blockers.length ? '运行结束后会再次核对下列依据；等待审批或阶段执行期间出现缺口属于正常过程。'
+        : '当前可核对的依据已经齐全，等待运行完成最终结算。'
+      : `尚有 ${blockers.length} 项依据不满足交付条件，先核对缺失阶段或重新审测。`;
+  return { state, label, summary, plan, roles, review, unmerged, blockers };
+}
