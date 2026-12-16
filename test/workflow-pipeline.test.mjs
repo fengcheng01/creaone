@@ -1059,6 +1059,29 @@ test('会话删除进行中拒绝办公导出，避免与删除竞态', { timeou
   assert.equal((await f.api(route, 'POST', payload)).code, 40401);
 });
 
+test('规划正式产物不沿用实时预览截断，超过 24000 字符时开头约束仍进入批准与派单', { timeout: 60_000 }, async t => {
+  const prompts = [];
+  const longPlan = '# 规格书\n唯一开头约束：必须保留 Java 8。\n' +
+    '规格正文。'.repeat(4_900) + '\n\n# 任务拆解\n按规格实现并验证。';
+  const f = await fixture(t, async ({ task }) => {
+    prompts.push(task);
+    if (task.startsWith('[planning/')) return longPlan;
+    if (task.startsWith('[implementing/frontend/')) return [['write_file', { path: 'frontend.txt', content: '实现' }]];
+    if (task.startsWith('[implementing/backend/')) return [['write_file', { path: 'backend.txt', content: '实现' }]];
+    return review();
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('保留完整规划');
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.match(done.specMd, /唯一开头约束：必须保留 Java 8/u);
+  assert.match(done.specMd, /规格正文/u);
+  const implementation = prompts.find(prompt => prompt.startsWith('[implementing/frontend/0]'));
+  assert.ok(implementation);
+  assert.match(implementation, /唯一开头约束：必须保留 Java 8/u);
+});
+
 test('规划产物优先按显式标签切分，未命中时回退标题，缺失任务拆解时在规划阶段告警', { timeout: 30000 }, async t => {
   const plans = [
     ['<spec>\n# 规格书\n标签规格正文\n</spec>\n<tasks>\n# 任务拆解\n- 标签任务一\n</tasks>', '标签规格正文', '- 标签任务一'],

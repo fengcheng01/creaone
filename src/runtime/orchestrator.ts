@@ -59,6 +59,9 @@ type DispatchInput = z.input<typeof dispatchTaskSchema>;
 type WaitInput = z.input<typeof waitTasksSchema>;
 
 const workerLimit = 4;
+// 正式任务结果不再复用实时预览的截断缓冲。保留完整结果，超过安全上限时明确失败，
+// 避免把缺少开头的片段交给审批或下游阶段。
+const maxTaskOutputCharacters = 1_000_000;
 const pending = (task: AgentTaskRecord) => task.status === 'queued' || task.status === 'running';
 const now = () => new Date().toISOString();
 const notFound = () => new ApiError(40401, '派单任务不存在');
@@ -363,6 +366,7 @@ export class OrchestratorEngine {
       operationKind: WorkflowTraceEntry['operationKind'];
     }>();
     let text = '', progress = '', lastProgress = 0, liveOutput = '';
+    let outputOverflow = false;
     const reportedUsage: HarnessUsage = {};
     const report = (message: string, islandSummary: string, toolName?: string) => {
       if (signal.aborted) return;
@@ -518,7 +522,13 @@ export class OrchestratorEngine {
           if (signal.aborted) return;
           touchActivity();
           if (type === 'text_delta' && 'delta' in data) {
-            text = (text + data.delta).slice(-24_000);
+            if (!outputOverflow) {
+              text += data.delta;
+              if (text.length > maxTaskOutputCharacters) {
+                outputOverflow = true;
+                text = text.slice(0, maxTaskOutputCharacters);
+              }
+            }
             liveOutput = (liveOutput + data.delta).slice(-24_000);
             progress = (progress + data.delta).slice(-500);
             report(progress, '正在生成任务回复');
@@ -632,6 +642,9 @@ export class OrchestratorEngine {
       }
       signal.throwIfAborted();
       finishTrace('ok');
+      if (outputOverflow) {
+        throw new ApiError(40901, '任务正式输出超过 1,000,000 字符，已拒绝提交不完整结果。请按章节拆分成更小的任务后重试');
+      }
       const files = isolated ? await this.worktrees.diffWorktree(isolated.worktreePath, isolated.baseTree) : repo && before
         ? await captureTree(repo, cwd, { fromCurrentIndex: true }).then(after =>
           changedFiles(repo, before, after, '二进制文件内容未预览')).catch(() => []) : [];
@@ -655,7 +668,8 @@ export class OrchestratorEngine {
       try { await this.remove(work.task, work.repo); } catch (failure) { cleanupError = failure; }
       const timedOut = Boolean(timeoutReason);
       try {
-        this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed', summary: text.trim() || null,
+        this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed',
+          summary: outputOverflow ? null : text.trim() || null,
           errorMessage: cleanupError ? apiError(cleanupError).message : timedOut ? timeoutReason! : signal.aborted ? null : apiError(error).message,
           files: [], ...(!cleanupError && clearedWorktree) });
       } catch (failure) {
