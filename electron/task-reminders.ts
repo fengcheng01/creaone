@@ -3,6 +3,10 @@ import type {
   TaskNotificationQuietHours,
   TaskNotificationSettings
 } from '../src/shared/contract.ts';
+import {
+  TASK_NOTIFICATION_MUTED_SESSION_LIMIT,
+  TASK_NOTIFICATION_SESSION_ID_LENGTH
+} from '../common/task-notifications.ts';
 
 export type TaskReminderOutcome = 'completed' | 'failed';
 export interface TaskReminderRecord extends TaskNavigationTarget {
@@ -24,19 +28,42 @@ function normalizeQuietHours(value: unknown): TaskNotificationQuietHours | undef
   return { enabled: record.enabled, start, end };
 }
 
-/** 校验界面传入的成功、失败与勿扰时段偏好，旧版两项设置仍然兼容。 */
+function normalizeMutedSessionIds(value: unknown): string[] | undefined {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > TASK_NOTIFICATION_MUTED_SESSION_LIMIT) return undefined;
+  const muted = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== 'string' || !item || item.length > TASK_NOTIFICATION_SESSION_ID_LENGTH) return undefined;
+    muted.add(item);
+  }
+  return [...muted];
+}
+
+/** 校验成功、失败、勿扰时段与会话静音偏好，旧版设置字段仍然兼容。 */
 export function normalizeTaskNotificationSettings(value: unknown): TaskNotificationSettings | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
   if (typeof record.completed !== 'boolean' || typeof record.failed !== 'boolean') return undefined;
-  if (record.quietHours === undefined) return { completed: record.completed, failed: record.failed };
-  const quietHours = normalizeQuietHours(record.quietHours);
-  if (!quietHours) return undefined;
-  return { completed: record.completed, failed: record.failed, quietHours };
+  const quietHours = record.quietHours === undefined
+    ? undefined
+    : normalizeQuietHours(record.quietHours);
+  if (record.quietHours !== undefined && !quietHours) return undefined;
+  const mutedSessionIds = normalizeMutedSessionIds(record.mutedSessionIds);
+  if (!mutedSessionIds) return undefined;
+  return {
+    completed: record.completed,
+    failed: record.failed,
+    ...(quietHours ? { quietHours } : {}),
+    ...(record.mutedSessionIds === undefined ? {} : { mutedSessionIds }),
+  };
 }
 
 function outcomeEnabled(outcome: TaskReminderOutcome, settings: TaskNotificationSettings) {
   return outcome === 'failed' ? settings.failed : settings.completed;
+}
+
+function sessionMuted(sessionId: string, settings: TaskNotificationSettings) {
+  return settings.mutedSessionIds?.includes(sessionId) ?? false;
 }
 
 function clockMinutes(value: string) {
@@ -80,7 +107,8 @@ export class TaskReminderState {
   ) {
     if (this.seen.has(record.key) || this.unseen.has(record.key)) return;
     this.remember(record.key);
-    if (!background || !outcomeEnabled(record.outcome, settings) || isTaskNotificationQuiet(settings, now)) return;
+    if (!background || !outcomeEnabled(record.outcome, settings) ||
+        isTaskNotificationQuiet(settings, now) || sessionMuted(record.sessionId, settings)) return;
     this.unseen.set(record.key, {
       key: record.key,
       outcome: record.outcome,
@@ -95,18 +123,20 @@ export class TaskReminderState {
     this.unseen.clear();
   }
 
-  /** 关闭提醒或进入勿扰时段后，丢弃不再应发送的待提醒结果。 */
+  /** 关闭提醒、进入勿扰时段或静音会话后，丢弃不再应发送的待提醒结果。 */
   retainEnabled(settings: TaskNotificationSettings, now: Date = new Date()) {
     const quiet = isTaskNotificationQuiet(settings, now);
     for (const [key, entry] of this.unseen) {
-      if (quiet || !outcomeEnabled(entry.outcome, settings)) this.unseen.delete(key);
+      if (quiet || !outcomeEnabled(entry.outcome, settings) || sessionMuted(entry.sessionId, settings)) {
+        this.unseen.delete(key);
+      }
     }
   }
 
   shouldNotify(background: boolean, settings: TaskNotificationSettings, now: Date = new Date()) {
     if (!background || this.unseen.size === 0 || isTaskNotificationQuiet(settings, now)) return false;
     for (const entry of this.unseen.values()) {
-      if (outcomeEnabled(entry.outcome, settings)) return true;
+      if (outcomeEnabled(entry.outcome, settings) && !sessionMuted(entry.sessionId, settings)) return true;
     }
     return false;
   }

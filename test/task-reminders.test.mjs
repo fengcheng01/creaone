@@ -5,6 +5,7 @@ import {
   normalizeTaskNotificationSettings,
   TaskReminderState
 } from '../electron/task-reminders.ts';
+import { TASK_NOTIFICATION_MUTED_SESSION_LIMIT } from '../common/task-notifications.ts';
 import { TaskResultTracker } from '../src/runtime/activity-results.ts';
 
 const both = { completed: true, failed: true };
@@ -174,6 +175,64 @@ test('勿扰设置会严格校验开关与 HH:mm，旧版两项设置继续兼�
     completed: true,
     failed: false,
     quietHours: null,
+  }), undefined);
+});
+
+test('会话单独静音只忽略该会话的结果，重新启用后不会补发旧结果', () => {
+  const reminders = new TaskReminderState();
+  const muted = { ...both, mutedSessionIds: ['s2'] };
+  reminders.record({ key: 'muted', outcome: 'completed', sessionId: 's2' }, true, muted);
+  assert.equal(reminders.unseenCount, 0);
+  reminders.record({ key: 'muted', outcome: 'completed', sessionId: 's2' }, true, both);
+  assert.equal(reminders.unseenCount, 0, '恢复会话通知后不应补发已经处理过的结果');
+
+  reminders.record({ key: 'visible', outcome: 'failed', sessionId: 's1' }, true, muted);
+  assert.equal(reminders.unseenCount, 1);
+  assert.equal(reminders.notificationBody(), '后台任务执行失败，请打开任务中心查看。');
+  assert.deepEqual(reminders.notificationTarget(), { sessionId: 's1' });
+});
+
+test('静音会话会清理其待发结果，其他会话仍可合并提醒', () => {
+  const reminders = new TaskReminderState();
+  reminders.record({ key: 's1', outcome: 'completed', sessionId: 's1' }, true, both);
+  reminders.record({ key: 's2', outcome: 'failed', sessionId: 's2' }, true, both);
+  assert.equal(reminders.unseenCount, 2);
+  const muted = { ...both, mutedSessionIds: ['s2'] };
+  reminders.retainEnabled(muted);
+  assert.equal(reminders.unseenCount, 1);
+  assert.equal(reminders.shouldNotify(true, muted), true);
+  assert.deepEqual(reminders.notificationTarget(), { sessionId: 's1' });
+});
+
+test('会话静音列表去重并限制数量，非法输入会被拒绝', () => {
+  assert.deepEqual(normalizeTaskNotificationSettings({
+    completed: true,
+    failed: true,
+    mutedSessionIds: ['s1', 's2', 's1'],
+  }), {
+    completed: true,
+    failed: true,
+    mutedSessionIds: ['s1', 's2'],
+  });
+  assert.equal(normalizeTaskNotificationSettings({
+    completed: true,
+    failed: true,
+    mutedSessionIds: 's1',
+  }), undefined);
+  assert.equal(normalizeTaskNotificationSettings({
+    completed: true,
+    failed: true,
+    mutedSessionIds: ['s1', 2],
+  }), undefined);
+  assert.equal(normalizeTaskNotificationSettings({
+    completed: true,
+    failed: true,
+    mutedSessionIds: Array.from({ length: TASK_NOTIFICATION_MUTED_SESSION_LIMIT + 1 }, (_, i) => 's' + i),
+  }), undefined);
+  assert.equal(normalizeTaskNotificationSettings({
+    completed: true,
+    failed: true,
+    mutedSessionIds: ['x'.repeat(257)],
   }), undefined);
 });
 

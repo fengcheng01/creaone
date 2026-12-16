@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, ArrowUpRight, ChevronDown, ChevronUp, History, ListOrdered, ListTodo, Pause, Pencil, Play, X
+  ArrowDown, ArrowUp, ArrowUpRight, Bell, BellOff, ChevronDown, ChevronUp, History, ListOrdered, ListTodo,
+  Pause, Pencil, Play, X
 } from "lucide-react";
 import type {
   Input, MessageQueue, MessageQueueItem, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord,
@@ -33,6 +34,7 @@ import {
 } from "../utils/taskActivity";
 import {
   DEFAULT_TASK_QUIET_HOURS,
+  TASK_NOTIFICATION_MUTED_SESSION_LIMIT,
   readTaskNotificationSettings,
   writeTaskNotificationSettings
 } from "../utils/taskNotifications";
@@ -579,6 +581,20 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     });
   };
 
+  const toggleSessionNotification = (sessionId: string) => {
+    const current = taskNotify.mutedSessionIds ?? [];
+    const muted = current.includes(sessionId);
+    if (!muted && current.length >= TASK_NOTIFICATION_MUTED_SESSION_LIMIT) {
+      pushToast(`最多可单独静音 ${TASK_NOTIFICATION_MUTED_SESSION_LIMIT} 个会话`, "error");
+      return;
+    }
+    updateTaskNotify({
+      mutedSessionIds: muted
+        ? current.filter(item => item !== sessionId)
+        : [...current, sessionId],
+    });
+  };
+
   const sendTestNotification = async () => {
     if (testingNotification) return;
     setTestingNotification(true);
@@ -597,6 +613,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     : notificationSupported === false ? "当前系统不支持系统通知"
       : notificationDenied ? "系统通知权限已被拒绝"
         : "系统通知可用";
+  const mutedSessionIds = taskNotify.mutedSessionIds ?? [];
 
   return (
     <ActivityContext.Provider value={{ bySession, stale: stale || !online, open: () => {
@@ -688,6 +705,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                   const detail = expanded && queueDetail?.sessionId === r.sessionId ? queueDetail : null;
                   const editingAny = Boolean(queueEditing);
                   const action = queueActionMeta(r, Boolean(queueBusy) || editingAny);
+                  const sessionMuted = mutedSessionIds.includes(r.sessionId);
                   return (
                     <div key={r.sessionId} className="task-row-card">
                       <div className="task-row-shell">
@@ -716,6 +734,14 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                           })}</time>
                           <ArrowUpRight size={15} />
                         </button>
+                        {window.creaoneHost?.setTaskNotifications && <button type="button"
+                          className={`task-session-notify ${sessionMuted ? "muted" : ""}`}
+                          aria-pressed={sessionMuted}
+                          aria-label={`${sessionMuted ? "恢复" : "静音"}此会话的任务通知：${r.session.title}`}
+                          title={sessionMuted ? "恢复此会话的任务结果通知" : "静音此会话的任务结果通知"}
+                          onClick={() => toggleSessionNotification(r.sessionId)}>
+                          {sessionMuted ? <BellOff size={15} /> : <Bell size={15} />}
+                        </button>}
                         {queue && <button type="button" className="task-queue-toggle"
                           aria-expanded={expanded}
                           aria-controls={`task-queue-${r.sessionId}`}
@@ -909,6 +935,12 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                       : "按本机时间生效，跨午夜可用，静默期间不补发"}
                   </small>
                 </span>
+              )}
+              {window.creaoneHost?.setTaskNotifications && mutedSessionIds.length > 0 && (
+                <button type="button" className="task-notification-clear"
+                  onClick={() => updateTaskNotify({ mutedSessionIds: [] })}>
+                  清除会话静音（{mutedSessionIds.length}）
+                </button>
               )}
             </div>
             {(window.creaoneHost?.notifyTest || notificationSupported === false) && (

@@ -1,7 +1,10 @@
-import type {
-  TaskNotificationQuietHours,
-  TaskNotificationSettings
-} from "../../../src/shared/contract.ts";
+import {
+  TASK_NOTIFICATION_MUTED_SESSION_LIMIT,
+  TASK_NOTIFICATION_SESSION_ID_LENGTH
+} from "../../../common/task-notifications.ts";
+import type { TaskNotificationQuietHours, TaskNotificationSettings } from "../../../src/shared/contract.ts";
+
+export { TASK_NOTIFICATION_MUTED_SESSION_LIMIT } from "../../../common/task-notifications.ts";
 
 export const TASK_NOTIFICATION_COMPLETED_KEY = "creaone.notifyTaskCompleted";
 export const TASK_NOTIFICATION_FAILED_KEY = "creaone.notifyTaskFailed";
@@ -9,6 +12,7 @@ export const LEGACY_TASK_NOTIFICATION_KEY = "creaone.notifyTaskResults";
 export const TASK_NOTIFICATION_QUIET_ENABLED_KEY = "creaone.notifyTaskQuietEnabled";
 export const TASK_NOTIFICATION_QUIET_START_KEY = "creaone.notifyTaskQuietStart";
 export const TASK_NOTIFICATION_QUIET_END_KEY = "creaone.notifyTaskQuietEnd";
+export const TASK_NOTIFICATION_MUTED_SESSIONS_KEY = "creaone.notifyTaskMutedSessions";
 export const DEFAULT_TASK_QUIET_HOURS: TaskNotificationQuietHours = {
   enabled: false,
   start: "22:00",
@@ -21,7 +25,23 @@ function clock(value: string | null, fallback: string) {
   return value && /^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(value) ? value : fallback;
 }
 
-/** 读取成功、失败与勿扰时段偏好，并把旧版合并开关迁移为两类都开启或关闭。 */
+function readMutedSessionIds(value: string | null) {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const muted = new Set<string>();
+    for (const item of parsed) {
+      if (muted.size >= TASK_NOTIFICATION_MUTED_SESSION_LIMIT) break;
+      if (typeof item === "string" && item && item.length <= TASK_NOTIFICATION_SESSION_ID_LENGTH) muted.add(item);
+    }
+    return [...muted];
+  } catch {
+    return [];
+  }
+}
+
+/** 读取成功、失败、勿扰时段与会话静音偏好，并迁移旧版合并开关。 */
 export function readTaskNotificationSettings(storage: PreferenceStorage = localStorage): TaskNotificationSettings {
   try {
     const legacy = storage.getItem(LEGACY_TASK_NOTIFICATION_KEY) === "1";
@@ -35,17 +55,19 @@ export function readTaskNotificationSettings(storage: PreferenceStorage = localS
         start: clock(storage.getItem(TASK_NOTIFICATION_QUIET_START_KEY), DEFAULT_TASK_QUIET_HOURS.start),
         end: clock(storage.getItem(TASK_NOTIFICATION_QUIET_END_KEY), DEFAULT_TASK_QUIET_HOURS.end),
       },
+      mutedSessionIds: readMutedSessionIds(storage.getItem(TASK_NOTIFICATION_MUTED_SESSIONS_KEY)),
     };
   } catch {
     return {
       completed: false,
       failed: false,
       quietHours: { ...DEFAULT_TASK_QUIET_HOURS },
+      mutedSessionIds: [],
     };
   }
 }
 
-/** 保存拆分后的开关与勿扰时段，并移除旧版合并键，避免再次升级时覆盖用户选择。 */
+/** 保存拆分后的开关、勿扰时段与会话静音，并移除旧版合并键。 */
 export function writeTaskNotificationSettings(
   settings: TaskNotificationSettings,
   storage: PreferenceStorage = localStorage,
@@ -57,6 +79,12 @@ export function writeTaskNotificationSettings(
     storage.setItem(TASK_NOTIFICATION_QUIET_ENABLED_KEY, quietHours.enabled ? "1" : "0");
     storage.setItem(TASK_NOTIFICATION_QUIET_START_KEY, quietHours.start);
     storage.setItem(TASK_NOTIFICATION_QUIET_END_KEY, quietHours.end);
+    if (settings.mutedSessionIds !== undefined) {
+      const muted = [...new Set(settings.mutedSessionIds)]
+        .filter(item => item && item.length <= TASK_NOTIFICATION_SESSION_ID_LENGTH)
+        .slice(0, TASK_NOTIFICATION_MUTED_SESSION_LIMIT);
+      storage.setItem(TASK_NOTIFICATION_MUTED_SESSIONS_KEY, JSON.stringify(muted));
+    }
     storage.removeItem(LEGACY_TASK_NOTIFICATION_KEY);
   } catch {
     // 本地存储不可用时仍允许当前会话使用通知，重启后恢复默认值。

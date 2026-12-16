@@ -1465,6 +1465,8 @@ export interface TaskNotificationSettings {
   failed: boolean;
   /** 只静默后台任务结果通知，不影响待审批提醒和手动测试通知。 */
   quietHours?: TaskNotificationQuietHours;
+  /** 单独静音后台任务结果通知的会话标识，不影响待审批提醒。 */
+  mutedSessionIds?: string[];
 }
 
 export interface PendingApprovalRecord extends Turn {
