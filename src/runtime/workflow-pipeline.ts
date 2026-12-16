@@ -2252,7 +2252,9 @@ export class WorkflowPipelineEngine {
     const content = summary.trim() || '编排已结束。';
     try {
       this.store.transaction(() => {
-        this.store.append(run.sessionId, 'assistant', 'assistant_message', { turnId: run.turnId, content });
+        this.store.append(run.sessionId, 'assistant', 'assistant_message', {
+          turnId: run.turnId, content, sourceKind: 'workflow', workflowRunId: run.id,
+        });
         this.store.append(run.sessionId, 'system', 'turn_completed', { sessionId: run.sessionId, turnId: run.turnId, finishReason: 'stop' });
       });
     } catch { /* 写入时间线失败不影响运行结果 */ }

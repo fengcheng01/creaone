@@ -4,6 +4,7 @@ import type { SessionHarnessBinding } from '../../storage/db.ts';
 import { estimateTokens } from '../../../common/token-estimate.ts';
 import { clipContextText } from '../context-text.ts';
 import { object, string } from './types.ts';
+import type { WorkflowReportOrigin } from './handoff-card.ts';
 
 const maxHandoffBytes = 40_000;
 const maxHandoffTokens = 16_000;
@@ -185,7 +186,7 @@ export class HandoffBuilder {
 
   build(session: Pick<Session, 'summaryText' | 'compactedBeforeSeq'>, binding: SessionHarnessBinding | undefined,
     events: HistoryEvent[], gitStatus?: string, maxBytes = this.maxBytes,
-    historyLookup = true): { mode: HandoffMode; prefix?: string } {
+    historyLookup = true, workflowOrigins: readonly WorkflowReportOrigin[] = []): { mode: HandoffMode; prefix?: string } {
     const mode = this.mode(session, binding, events);
     if (mode === 'none' || mode === 'resume') return { mode };
     const delta = mode === 'delta_handoff';
@@ -229,7 +230,13 @@ export class HandoffBuilder {
     const lines: string[] = [];
     for (let index = messages.length - 1; index >= 0 && remaining > 80; index--) {
       const event = messages[index];
-      const label = '\n' + (event.type === 'assistant_message' ? '助手' : '用户') + ' #' + event.seq + '：';
+      const explicitWorkflow = string(event.payload.sourceKind) === 'workflow' || Boolean(string(event.payload.workflowRunId));
+      const turnId = string(event.payload.turnId);
+      const legacyWorkflow = event.type === 'assistant_message' && Boolean(turnId) &&
+        workflowOrigins.some(origin => origin.turnId === turnId);
+      const roleLabel = event.type === 'assistant_message'
+        ? (explicitWorkflow || legacyWorkflow ? '编排报告' : '助手') : '用户';
+      const label = '\n' + roleLabel + ' #' + event.seq + '：';
       const content = redactSensitiveText(string(event.payload.content)).trim();
       if (!content) continue;
       const contentBudget = remaining - Buffer.byteLength(label);

@@ -1719,6 +1719,9 @@ export interface SessionHandoffExcerpt {
   fullLength: number;
   /** 内容已按长度上限保留原文切片；省略号仅作界面提示，不进入提交字段。 */
   truncated: boolean;
+  /** 纯编排报告直接关联来源运行，不依赖此前是否出现过普通用户消息。 */
+  sourceRunId?: string;
+  sourceLabel?: string;
 }
 
 export interface SessionHandoffCodeReference {
@@ -1727,6 +1730,9 @@ export interface SessionHandoffCodeReference {
   turnId?: string;
   round: number;
   role: 'user' | 'assistant';
+  /** 来源为编排报告时关联的运行与展示名称。 */
+  sourceRunId?: string;
+  sourceLabel?: string;
   path: string;
   startLine: number;
   endLine: number;

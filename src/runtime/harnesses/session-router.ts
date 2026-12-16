@@ -23,6 +23,7 @@ import type { OrchestratorContext, OrchestratorEngine } from '../orchestrator.ts
 import { SessionTitleService } from '../session-title.ts';
 import { formatOrchestrationPrompt } from '../workflow-pipeline.ts';
 import { buildSessionHandoffCard, resolveHandoffSelection, selectedHandoffAttachments, selectedHandoffContext } from './handoff-card.ts';
+import type { WorkflowReportOrigin } from './handoff-card.ts';
 import { HandoffBuilder, handoffMaxBytes, resumeFitsContextWindow } from './handoff.ts';
 import type { NativeAdapter } from './native-adapter.ts';
 import { resolveHarnessExecutable } from './registry.ts';
@@ -139,14 +140,15 @@ export class SessionRouter {
     this.store.session(id);
     this.registry.get(harnessId);
     return buildSessionHandoffCard(id, harnessId, this.store.conversationEvents(id),
-      this.store.pendingHandoffSelections(id, harnessId));
+      this.store.pendingHandoffSelections(id, harnessId), this.workflowReportOrigins(id));
   }
 
   confirmHandoff(id: string, input: Input<'handoffConfirm'>): SessionHandoffCard {
     this.store.session(id);
     this.registry.get(input.harnessId);
     const events = this.store.conversationEvents(id);
-    const resolved = resolveHandoffSelection(events, input);
+    const origins = this.workflowReportOrigins(id);
+    const resolved = resolveHandoffSelection(events, input, origins);
     const selection: StoredHandoffSelection = {
       id: randomUUID(), sessionId: id, harnessId: input.harnessId,
       ...resolved,
@@ -154,7 +156,7 @@ export class SessionRouter {
     };
     this.store.replacePendingHandoffSelection(selection);
     return buildSessionHandoffCard(id, input.harnessId, events,
-      this.store.pendingHandoffSelections(id, input.harnessId));
+      this.store.pendingHandoffSelections(id, input.harnessId), origins);
   }
 
   cancelHandoff(id: string, input: Input<'handoffCancel'>): SessionHandoffCard {
@@ -162,7 +164,15 @@ export class SessionRouter {
     this.registry.get(input.harnessId);
     this.store.cancelPendingHandoffSelection(id, input.harnessId, input.id);
     return buildSessionHandoffCard(id, input.harnessId, this.store.conversationEvents(id),
-      this.store.pendingHandoffSelections(id, input.harnessId));
+      this.store.pendingHandoffSelections(id, input.harnessId), this.workflowReportOrigins(id));
+  }
+
+  /** 旧版编排报告只在事件中保留 turnId，用运行表补全来源运行与展示名称。 */
+  private workflowReportOrigins(sessionId: string): WorkflowReportOrigin[] {
+    const names: Record<string, string> = { full: '全栈闭环', frontend_only: '仅前端', backend_only: '仅后端', review_only: '仅审测修复' };
+    return this.store.workflowRuns(sessionId).map(run => ({
+      runId: run.id, turnId: run.turnId, name: run.graphSnapshot?.name ?? names[run.mode] ?? '多 Agent 编排',
+    }));
   }
 
   isHarnessActive(id: HarnessId) {
@@ -328,6 +338,7 @@ export class SessionRouter {
     }
 
     const plannedMode = this.handoff.mode(session, binding, history);
+    const workflowOrigins = this.workflowReportOrigins(id);
     const targetModel = this.registry.modelContextWindow(target, modelId || undefined, providerId);
     const contextWindow = targetModel?.tokens;
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
@@ -390,7 +401,7 @@ export class SessionRouter {
         ? await gitStatus(cwd).catch(() => undefined) : undefined;
       if (needsFallbackHandoff) {
         const fallback = fullHandoffBytes > 0
-          ? this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup).prefix
+          ? this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins).prefix
           : undefined;
         request.resumeFallbackPrefix = fallback
           ? [fallback, selectedContext].filter(Boolean).join('\n\n') || undefined
@@ -398,15 +409,15 @@ export class SessionRouter {
         request.fallbackRequiresHandoff = fallbackRequiresHandoff;
       }
       if (contextFallback) {
-        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup).prefix;
+        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins).prefix;
         return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
       }
       if (actualMode === 'delta_handoff') {
-        const automatic = this.handoff.build(session, binding, history, status, deltaHandoffBytes, historyLookup).prefix;
+        const automatic = this.handoff.build(session, binding, history, status, deltaHandoffBytes, historyLookup, workflowOrigins).prefix;
         return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
       }
       if (actualMode === 'full_handoff') {
-        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup).prefix;
+        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins).prefix;
         return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
       }
       return selectedContext || undefined;

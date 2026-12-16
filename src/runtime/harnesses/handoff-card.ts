@@ -17,6 +17,28 @@ const maxAttachmentCandidates = 50;
 const maxExcerptCandidates = 80;
 const maxCodeReferenceCandidates = 80;
 
+export type WorkflowReportOrigin = {
+  runId: string;
+  turnId: string;
+  name: string;
+};
+
+function workflowReportIdentity(
+  event: HistoryEvent,
+  origins: readonly WorkflowReportOrigin[],
+): { runId?: string; label: string } | undefined {
+  if (event.type !== 'assistant_message') return undefined;
+  const explicit = string(event.payload.workflowRunId);
+  const turnId = string(event.payload.turnId);
+  const origin = origins.find(item => explicit ? item.runId === explicit : Boolean(turnId && item.turnId === turnId));
+  const marked = string(event.payload.sourceKind) === 'workflow' || Boolean(explicit) || Boolean(origin);
+  if (!marked) return undefined;
+  return {
+    ...(origin?.runId || explicit ? { runId: origin?.runId ?? explicit } : {}),
+    label: origin?.name ? '编排「' + origin.name + '」' : '多 Agent 编排',
+  };
+}
+
 export type HandoffConfirmInput =
   | { harnessId: string; kind: 'attachment'; sourceSeq: number; attachmentId: string }
   | { harnessId: string; kind: 'excerpt'; sourceSeq: number; excerpt: string }
@@ -200,16 +222,23 @@ export function buildSessionHandoffCard(
   harnessId: string,
   events: HistoryEvent[],
   pending: StoredHandoffSelection[],
+  workflowOrigins: readonly WorkflowReportOrigin[] = [],
 ): SessionHandoffCard {
   const attachments: SessionHandoffAttachment[] = [];
   const excerpts: SessionHandoffExcerpt[] = [];
   const codeReferences: SessionHandoffCodeReference[] = [];
   let round = 0;
+  const userTurnIds = new Set<string>();
 
   for (const event of events) {
     const payload = event.payload;
     const turnId = string(payload.turnId) || undefined;
-    const addCodeReferences = (content: string, role: SessionHandoffCodeReference['role']) => {
+    const workflowReport = workflowReportIdentity(event, workflowOrigins);
+    const addCodeReferences = (
+      content: string,
+      role: SessionHandoffCodeReference['role'],
+      workflow?: { runId?: string; label: string },
+    ) => {
       for (const item of extractCodeReferences(content)) {
         codeReferences.push({
           id: 'code:' + event.seq + ':' + item.index,
@@ -217,6 +246,8 @@ export function buildSessionHandoffCard(
           ...(turnId ? { turnId } : {}),
           round,
           role,
+          ...(workflow?.runId ? { sourceRunId: workflow.runId } : {}),
+          ...(workflow ? { sourceLabel: workflow.label } : {}),
           path: item.reference.path,
           startLine: item.reference.startLine,
           endLine: item.reference.endLine,
@@ -230,6 +261,7 @@ export function buildSessionHandoffCard(
     };
     if (event.type === 'user_message') {
       round++;
+      if (turnId) userTurnIds.add(turnId);
       const content = string(payload.content);
       if (content.trim()) {
         const visible = excerptSlice(content, maxExcerptLength);
@@ -242,6 +274,22 @@ export function buildSessionHandoffCard(
       const sourcePrompt = compact(content, 120);
       for (const item of collectAttachments(event, round, sourcePrompt)) {
         attachments.push(publicAttachment(item, event.seq, turnId, round, sourcePrompt));
+      }
+      continue;
+    }
+    if (workflowReport) {
+      if (!turnId || !userTurnIds.has(turnId)) round++;
+      const content = string(payload.content);
+      if (content.trim()) {
+        const visible = excerptSlice(content, maxExcerptLength);
+        excerpts.push({
+          id: 'workflow:' + (workflowReport.runId ?? '-') + ':' + event.seq, seq: event.seq,
+          ...(turnId ? { turnId } : {}), round, role: 'assistant',
+          content: visible, fullLength: content.length, truncated: visible.length < content.length,
+          ...(workflowReport.runId ? { sourceRunId: workflowReport.runId } : {}),
+          sourceLabel: workflowReport.label,
+        });
+        addCodeReferences(content, 'assistant', workflowReport);
       }
       continue;
     }
@@ -279,10 +327,17 @@ export function buildSessionHandoffCard(
   };
 }
 
-function roundAt(events: HistoryEvent[], seq: number) {
+function roundAt(events: HistoryEvent[], seq: number, origins: readonly WorkflowReportOrigin[] = []) {
   let round = 0;
+  const userTurnIds = new Set<string>();
   for (const event of events) {
-    if (event.type === 'user_message') round++;
+    const turnId = string(event.payload.turnId);
+    if (event.type === 'user_message') {
+      round++;
+      if (turnId) userTurnIds.add(turnId);
+    } else if (workflowReportIdentity(event, origins) && (!turnId || !userTurnIds.has(turnId))) {
+      round++;
+    }
     if (event.seq >= seq) break;
   }
   return round;
@@ -301,7 +356,11 @@ function findAttachment(events: HistoryEvent[], seq: number, id: string) {
 /**
  * 校验并解析用户明确确认的交接项。摘录必须来自所选历史事件，不能借卡片注入任意文本。
  */
-export function resolveHandoffSelection(events: HistoryEvent[], input: HandoffConfirmInput): Omit<StoredHandoffSelection, 'id' | 'sessionId' | 'harnessId' | 'status' | 'createdAt'> {
+export function resolveHandoffSelection(
+  events: HistoryEvent[],
+  input: HandoffConfirmInput,
+  workflowOrigins: readonly WorkflowReportOrigin[] = [],
+): Omit<StoredHandoffSelection, 'id' | 'sessionId' | 'harnessId' | 'status' | 'createdAt'> {
   if (input.kind === 'attachment') {
     const found = findAttachment(events, input.sourceSeq, input.attachmentId);
     if (!found) throw new ApiError(40401, '未找到要交接的旧附件，请刷新交接卡后重试');
@@ -331,12 +390,13 @@ export function resolveHandoffSelection(events: HistoryEvent[], input: HandoffCo
     throw new ApiError(40401, '未找到对应的历史消息，请刷新交接卡后重试');
   }
   if (input.kind === 'code') {
-    const round = roundAt(events, event.seq);
+    const round = roundAt(events, event.seq, workflowOrigins);
+    const workflowReport = workflowReportIdentity(event, workflowOrigins);
     if (round < 1) throw new ApiError(40001, '所选内容还未形成完整对话轮次');
     const role = event.type === 'assistant_message' ? 'assistant' as const : 'user' as const;
     const found = extractCodeReferences(content).find(item => 'code:' + event.seq + ':' + item.index === input.referenceId);
     if (!found) throw new ApiError(40401, '未找到对应的历史代码引用，请刷新交接卡后重试');
-    const roleLabel = role === 'assistant' ? '助手' : '用户';
+    const roleLabel = workflowReport ? workflowReport.label : role === 'assistant' ? '助手' : '用户';
     return {
       kind: 'code', sourceSeq: event.seq, round,
       ...(string(event.payload.turnId) ? { sourceTurnId: string(event.payload.turnId) } : {}),
@@ -352,6 +412,7 @@ export function resolveHandoffSelection(events: HistoryEvent[], input: HandoffCo
         fullLength: found.fullLength,
         truncated: found.truncated,
         role,
+        ...(workflowReport?.runId ? { workflowRunId: workflowReport.runId } : {}),
       },
     };
   }
@@ -359,15 +420,19 @@ export function resolveHandoffSelection(events: HistoryEvent[], input: HandoffCo
   if (!excerpt || !content.includes(excerpt)) {
     throw new ApiError(40001, '交接摘录必须来自所选历史消息，请重新选择或调整范围');
   }
-  const round = roundAt(events, event.seq);
+  const round = roundAt(events, event.seq, workflowOrigins);
   if (round < 1) throw new ApiError(40001, '所选内容还未形成完整对话轮次');
-  const role = event.type === 'assistant_message' ? '助手' : '用户';
+  const workflowReport = workflowReportIdentity(event, workflowOrigins);
+  const role = workflowReport ? workflowReport.label : event.type === 'assistant_message' ? '助手' : '用户';
   return {
     kind: 'excerpt', sourceSeq: event.seq, round,
     ...(string(event.payload.turnId) ? { sourceTurnId: string(event.payload.turnId) } : {}),
     label: '第 ' + round + ' 轮 · ' + role + '摘录',
     preview: compact(excerpt, 120),
-    payload: { excerpt, role: event.type === 'assistant_message' ? 'assistant' : 'user' },
+    payload: {
+      excerpt, role: event.type === 'assistant_message' ? 'assistant' : 'user',
+      ...(workflowReport?.runId ? { workflowRunId: workflowReport.runId } : {}),
+    },
   };
 }
 

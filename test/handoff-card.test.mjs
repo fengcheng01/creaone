@@ -303,6 +303,62 @@ test('默认摘录只提交原文切片，长度边界与表情符号不会混�
   }));
 });
 
+test('纯编排会话的每次报告各自成轮，并带来源运行名称与可确认的代码引用', () => {
+  const origins = [
+    { runId: 'run-a', turnId: 'wf-turn-1', name: '全栈闭环' },
+    { runId: 'run-b', turnId: 'wf-turn-2', name: '仅前端' },
+    { runId: 'run-c', turnId: 'wf-turn-3', name: '仅审测修复' },
+  ];
+  const workflowEvents = [
+    { seq: 1, type: 'assistant_message', payload: {
+      turnId: 'wf-turn-1', sourceKind: 'workflow', workflowRunId: 'run-a',
+      content: '## 编排总结\n\n> 引用 `src/A.java:12`\n```java\nclass A {}\n```',
+    } },
+    { seq: 2, type: 'assistant_message', payload: {
+      turnId: 'wf-turn-2', sourceKind: 'workflow', workflowRunId: 'run-b', content: '仅前端编排完成。',
+    } },
+    // 旧数据只有 turnId，没有显式 sourceKind/workflowRunId。
+    { seq: 3, type: 'assistant_message', payload: { turnId: 'wf-turn-3', content: '仅审测修复完成。' } },
+  ];
+  const card = buildSessionHandoffCard('session-1', 'codex', workflowEvents, [], origins);
+  assert.deepEqual(card.excerpts.map(item => [item.round, item.sourceRunId, item.sourceLabel]), [
+    [1, 'run-a', '编排「全栈闭环」'],
+    [2, 'run-b', '编排「仅前端」'],
+    [3, 'run-c', '编排「仅审测修复」'],
+  ]);
+  assert.equal(card.codeReferences.length, 1);
+  assert.equal(card.codeReferences[0].round, 1);
+  assert.equal(card.codeReferences[0].sourceRunId, 'run-a');
+  assert.equal(card.codeReferences[0].sourceLabel, '编排「全栈闭环」');
+
+  const excerpt = resolveHandoffSelection(workflowEvents, {
+    harnessId: 'claude-code', kind: 'excerpt', sourceSeq: 3, excerpt: '仅审测修复完成。',
+  }, origins);
+  assert.equal(excerpt.round, 3);
+  assert.equal(excerpt.payload.workflowRunId, 'run-c');
+  assert.match(excerpt.label, /第 3 轮 · 编排「仅审测修复」摘录/u);
+
+  const code = resolveHandoffSelection(workflowEvents, {
+    harnessId: 'claude-code', kind: 'code', sourceSeq: 1, referenceId: card.codeReferences[0].id,
+  }, origins);
+  assert.equal(code.round, 1);
+  assert.equal(code.payload.workflowRunId, 'run-a');
+  assert.match(code.label, /编排「全栈闭环」代码引用/u);
+});
+
+test('普通对话之后的纯编排报告不沿用上一条助手回复的轮次', () => {
+  const origins = [{ runId: 'run-1', turnId: 'wf-turn-1', name: '全栈闭环' }];
+  const mixed = [
+    { seq: 1, type: 'user_message', payload: { turnId: 'turn-1', content: '先讨论方案。' } },
+    { seq: 2, type: 'assistant_message', payload: { turnId: 'turn-1', content: '讨论结论。' } },
+    { seq: 3, type: 'assistant_message', payload: { turnId: 'wf-turn-1', content: '编排完成总结。' } },
+  ];
+  const card = buildSessionHandoffCard('session-1', 'codex', mixed, [], origins);
+  assert.deepEqual(card.excerpts.map(item => [item.round, item.sourceLabel ?? item.role]), [
+    [1, 'user'], [1, 'assistant'], [2, '编排「全栈闭环」'],
+  ]);
+});
+
 function cardAttachmentId(seq) {
   return buildSessionHandoffCard('session-1', 'codex', events, [])
     .attachments.find(item => item.seq === seq).id;

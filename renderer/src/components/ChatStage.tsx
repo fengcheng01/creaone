@@ -580,7 +580,7 @@ const HarnessSwitchedCard: React.FC<{
                               }}
                             >
                               <span className="handoff-candidate-title">
-                                第 {item.round} 轮 · {item.role === "assistant" ? "助手" : "你"}
+                                第 {item.round} 轮 · {item.sourceLabel ?? (item.role === "assistant" ? "助手" : "你")}
                               </span>
                               <span className="handoff-excerpt-text">
                                 {item.content}
@@ -622,7 +622,7 @@ const HarnessSwitchedCard: React.FC<{
                               }}
                             >
                               <span className="handoff-candidate-title">
-                                第 {item.round} 轮 · {item.role === "assistant" ? "助手" : "你"}
+                                第 {item.round} 轮 · {item.sourceLabel ?? (item.role === "assistant" ? "助手" : "你")}
                               </span>
                               <span className="handoff-code-reference">
                                 {item.reference}{item.language ? ` · ${item.language}` : ""}
@@ -649,7 +649,9 @@ const HarnessSwitchedCard: React.FC<{
                       <strong>确认交接第 {candidate.item.round} 轮附件「{candidate.item.name}」？</strong>
                     )}
                     {candidate.kind === "excerpt" && (
-                      <strong>确认交接第 {candidate.item.round} 轮摘录？</strong>
+                      <strong>
+                        确认交接第 {candidate.item.round} 轮{candidate.item.sourceLabel ? `「${candidate.item.sourceLabel}」` : ""}摘录？
+                      </strong>
                     )}
                     {candidate.kind === "code" && (
                       <strong>
@@ -676,7 +678,7 @@ const HarnessSwitchedCard: React.FC<{
                         </span>
                         <pre className="handoff-code-preview">{candidate.item.excerpt}</pre>
                         <small>
-                          来源：第 {candidate.item.round} 轮 · {candidate.item.role === "assistant" ? "助手" : "你"}。
+                          来源：第 {candidate.item.round} 轮 · {candidate.item.sourceLabel ?? (candidate.item.role === "assistant" ? "助手" : "你")}。
                           只交接这段代码摘录，不读取或重传整份文件。
                           {candidate.item.truncated ? ` 原文共 ${candidate.item.fullLength} 字符，当前仅显示前 ${candidate.item.excerpt.length} 字符。` : ""}
                         </small>
