@@ -170,8 +170,8 @@ export class SessionRouter {
   /** 旧版编排报告只在事件中保留 turnId，用运行表补全来源运行与展示名称。 */
   private workflowReportOrigins(sessionId: string): WorkflowReportOrigin[] {
     const names: Record<string, string> = { full: '全栈闭环', frontend_only: '仅前端', backend_only: '仅后端', review_only: '仅审测修复' };
-    return this.store.workflowRuns(sessionId).map(run => ({
-      runId: run.id, turnId: run.turnId, name: run.graphSnapshot?.name ?? names[run.mode] ?? '多 Agent 编排',
+    return this.store.workflowReportOrigins(sessionId).map(run => ({
+      runId: run.runId, turnId: run.turnId, name: run.name ?? names[run.mode] ?? '多 Agent 编排',
       prompt: run.prompt, attachments: run.attachments ?? [],
     }));
   }
@@ -362,7 +362,8 @@ export class SessionRouter {
     }
 
     const plannedMode = this.handoff.mode(session, binding, history);
-    const workflowOrigins = this.workflowReportOrigins(id);
+    let workflowOrigins: WorkflowReportOrigin[] | undefined;
+    const origins = () => workflowOrigins ??= this.workflowReportOrigins(id);
     const targetModel = this.registry.modelContextWindow(target, modelId || undefined, providerId);
     const contextWindow = targetModel?.tokens;
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
@@ -426,7 +427,7 @@ export class SessionRouter {
       const backgroundTasks = this.store.agentTasks(id);
       if (needsFallbackHandoff) {
         const fallback = fullHandoffBytes > 0
-          ? this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins,
+          ? this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, origins(),
             backgroundTasks).prefix
           : undefined;
         request.resumeFallbackPrefix = fallback
@@ -435,17 +436,17 @@ export class SessionRouter {
         request.fallbackRequiresHandoff = fallbackRequiresHandoff;
       }
       if (contextFallback) {
-        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins,
+        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, origins(),
           backgroundTasks).prefix;
         return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
       }
       if (actualMode === 'delta_handoff') {
-        const automatic = this.handoff.build(session, binding, history, status, deltaHandoffBytes, historyLookup, workflowOrigins,
+        const automatic = this.handoff.build(session, binding, history, status, deltaHandoffBytes, historyLookup, origins(),
           backgroundTasks).prefix;
         return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
       }
       if (actualMode === 'full_handoff') {
-        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins,
+        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, origins(),
           backgroundTasks).prefix;
         return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
       }

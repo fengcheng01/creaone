@@ -96,6 +96,18 @@ async function digestRegularFile(target: string, expectedSize?: number) {
   }
 }
 
+async function readFilePrefix(target: string, size: number, limit = 8_192) {
+  if (size <= 0) return Buffer.alloc(0);
+  const handle = await open(target, 'r');
+  try {
+    const buffer = Buffer.alloc(Math.min(size, limit));
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+
 type WorkspaceFingerprintCapture =
   | { fingerprint: WorkflowWorkspaceFingerprint; reason?: string }
   | { fingerprint?: undefined; reason: string };
@@ -1541,7 +1553,7 @@ export class WorkflowPipelineEngine {
   }
 
   /** 每次阶段执行都验证明文未变并重新生成临时路径；缺失或变化时明确阻止发送，不静默漏读。 */
-  private buildAttachmentsContext(sessionId: string, refs?: WorkflowAttachmentRef[]) {
+  private async buildAttachmentsContext(sessionId: string, refs?: WorkflowAttachmentRef[]) {
     if (!refs?.length) return { manifest: '', excerpts: '' };
     const store = this.options.attachments;
     const rootPath = this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
@@ -1555,30 +1567,29 @@ export class WorkflowPipelineEngine {
         let abs: string;
         let width: number | undefined;
         let height: number | undefined;
-        let bytes: Buffer;
         if (ref.source === 'uploaded') {
           if (!store || !ref.id) throw new Error('missing');
           const meta = store.readMeta(sessionId, ref.id);
           if (meta.kind !== ref.kind || meta.name !== ref.name || meta.mime !== ref.mime || meta.size !== ref.size) throw new Error('changed');
-          bytes = store.readBytes(sessionId, ref.id, meta);
           width = meta.width;
           height = meta.height;
           abs = store.materializeTemp(sessionId, ref.id);
+          // 上传附件按不可变内容寻址，元数据一致时复用已固化摘要，不再每个阶段读取整份文件。
         } else {
           if (!ref.path) throw new Error('missing');
           const target = workspacePath(rootPath, ref.path, false);
           const info = fileInfo(target);
           if (!info?.isFile()) throw new Error('missing');
-          bytes = readFileSync(target);
+          const digest = await digestRegularFile(target, info.size);
+          if (!digest || digest.size !== ref.size || digest.sha256 !== ref.sha256) throw new Error('changed');
           abs = target;
         }
-        if (bytes.length !== ref.size || createHash('sha256').update(bytes).digest('hex') !== ref.sha256) throw new Error('changed');
         const dims = width && height ? '，' + width + '×' + height : '';
         const line = '[附件 #' + index + '] ' + (ref.kind === 'image' ? '图片' : '文件') +
           '「' + ref.name + '」（' + ref.mime + dims + '），可读取路径: ' + abs;
         manifestLines.push(line);
         if (ref.kind === 'file' && ref.mime.startsWith('text/')) {
-          const text = bytes.toString('utf8');
+          const text = (await readFilePrefix(abs, ref.size)).toString('utf8');
           if (text.trim()) excerptLines.push('[附件 #' + index + '] 文本摘录（截断）：\n' + text.slice(0, 2000));
         }
       } catch {
@@ -1609,7 +1620,7 @@ export class WorkflowPipelineEngine {
     this.update(execution, { stages: [...run.stages, stage] });
     let task: AgentTaskRecord | undefined;
     try {
-      const attachmentsContext = this.buildAttachmentsContext(run.sessionId, run.attachments);
+      const attachmentsContext = await this.buildAttachmentsContext(run.sessionId, run.attachments);
       const taskPrompt = composeStagePrompt({
         tag: '[' + phase + '/' + role + '/' + run.round + ']',
         requirement: run.prompt,

@@ -941,6 +941,26 @@ export class Store extends DatabaseConnection {
       sessionId).map(workflowValue);
   }
 
+  /** 旧报告来源只需要少量列，避免普通交接把每次运行的阶段、轨迹和审测 JSON 全部解析。 */
+  workflowReportOrigins(sessionId: string) {
+    this.session(sessionId);
+    return this.all<{
+      runId: string; turnId: string; mode: string; prompt: string; name: string | null; attachmentsJson: string;
+    }>(
+      "SELECT id AS runId, turn_id AS turnId, mode, prompt, json_extract(graph_snapshot_json,'$.name') AS name, " +
+      "attachments_json AS attachmentsJson FROM workflow_runs WHERE session_id=? ORDER BY created_at DESC,rowid DESC",
+      sessionId,
+    ).map(row => {
+      let attachments: WorkflowAttachmentRef[] | undefined;
+      try {
+        const value = JSON.parse(row.attachmentsJson) as unknown;
+        if (Array.isArray(value) && value.length) attachments = value as WorkflowAttachmentRef[];
+      } catch { /* 损坏的历史附件只影响交接附件候选，不影响来源名称。 */ }
+      return { runId: row.runId, turnId: row.turnId, mode: row.mode, prompt: row.prompt,
+        ...(row.name ? { name: row.name } : {}), ...(attachments ? { attachments } : {}) };
+    });
+  }
+
   updateWorkflowRun(id: string, { activeEdgeIds, loopTriggered, ...patch }: WorkflowRunPatch) {
     const keys = (Object.keys(mutableWorkflowColumns) as (keyof typeof patch)[]).filter(key => patch[key] !== undefined);
     const setters = keys.map(key => mutableWorkflowColumns[key] + '=?');
