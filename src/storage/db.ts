@@ -12,14 +12,15 @@ import type {
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
-  TaskHistory, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, SessionHandoffSelection,
+  TaskHistory, TaskHistoryRange, TaskHistoryRecord, TaskHistoryStatus, TaskHistorySummary, TaskHistoryTrendPoint,
+  WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, SessionHandoffSelection,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import {
   TASK_HISTORY_EXPORT_MAX_BYTES, TASK_HISTORY_EXPORT_MAX_RECORDS, TASK_HISTORY_PAGE_SIZE,
   encodeTaskHistoryCursor, isTaskHistoryStatus, normalizeTaskHistoryQuery, parseTaskHistoryCursor,
   taskHistoryCsvHeader, taskHistoryCsvRow, taskHistoryRangeMs, taskHistorySearchTerms,
-  taskIssueLabels, type TaskHistoryCursor,
+  taskHistoryTrendLayout, taskIssueLabels, type TaskHistoryCursor,
 } from '../../common/task-history.ts';
 import { WORKFLOW_INTERRUPTED_MESSAGE } from '../../common/workflow-recovery.ts';
 import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens } from '../shared/context-window.ts';
@@ -992,19 +993,152 @@ export class Store extends DatabaseConnection {
     `;
     const cteParams = [interruptedWorkflow, from, generatedAt, from, generatedAt];
     const searchWhere = searchTerms.map(() => 'AND instr(searchText, ?) > 0').join(' ');
-    const countRows = this.all<{ status: TaskHistoryStatus; count: number }>(`
+    const validUsage = `usageJson IS NOT NULL AND json_valid(usageJson) AND json_type(usageJson)='object'`;
+    const usageNumber = (field: string) => `CASE
+      WHEN ${validUsage} AND json_type(usageJson, '$.${field}') IN ('integer','real')
+      THEN json_extract(usageJson, '$.${field}') ELSE 0 END`;
+    const measuredExpr = `CASE WHEN ${validUsage} THEN 1 ELSE 0 END`;
+    const tokensExpr = `(${usageNumber('inputTokens')} + ${usageNumber('outputTokens')})`;
+    const elapsedExpr = `CASE
+      WHEN status='completed' AND ${validUsage}
+        AND json_type(usageJson, '$.elapsedMs') IN ('integer','real')
+      THEN json_extract(usageJson, '$.elapsedMs') END`;
+    const statusRows = this.all<{
+      status: TaskHistoryStatus;
+      count: number;
+      measured: number;
+      calls: number;
+      tokens: number;
+      partial: number;
+    }>(`
       ${historyCte}
-      SELECT status, count(*) AS count
+      SELECT status, count(*) AS count,
+        SUM(${measuredExpr}) AS measured,
+        SUM(${usageNumber('calls')}) AS calls,
+        SUM(${tokensExpr}) AS tokens,
+        MAX(CASE WHEN ${usageNumber('partialCalls')} <> 0 THEN 1 ELSE 0 END) AS partial
       FROM task_history
       WHERE 1=1 ${searchWhere}
       GROUP BY status`,
     ...cteParams, ...searchTerms);
+    const validStatusRows = statusRows.filter(row => isTaskHistoryStatus(row.status));
     const counts = { all: 0, completed: 0, failed: 0, interrupted: 0, cancelled: 0 };
-    for (const row of countRows) {
-      if (!isTaskHistoryStatus(row.status)) continue;
+    for (const row of validStatusRows) {
       counts[row.status] = Number(row.count);
     }
     counts.all = counts.completed + counts.failed + counts.interrupted + counts.cancelled;
+    const selectedStatusRows = status === 'all'
+      ? validStatusRows
+      : validStatusRows.filter(row => row.status === status);
+    const includesStatus = (value: TaskHistoryStatus) => status === 'all' || status === value;
+    let measured = 0, calls = 0, tokens = 0, partial = false;
+    for (const row of selectedStatusRows) {
+      measured += Number(row.measured ?? 0);
+      calls += Number(row.calls ?? 0);
+      tokens += Number(row.tokens ?? 0);
+      if (Number(row.partial ?? 0) !== 0) partial = true;
+    }
+    const summary: TaskHistorySummary = {
+      total: status === 'all' ? counts.all : counts[status],
+      completed: includesStatus('completed') ? counts.completed : 0,
+      failed: includesStatus('failed') ? counts.failed : 0,
+      interrupted: includesStatus('interrupted') ? counts.interrupted : 0,
+      cancelled: includesStatus('cancelled') ? counts.cancelled : 0,
+      successRate: null,
+      measured,
+      calls,
+      tokens,
+      partial,
+      medianMs: null
+    };
+    const summaryTerminal = summary.completed + summary.failed + summary.interrupted;
+    summary.successRate = summaryTerminal ? summary.completed / summaryTerminal * 100 : null;
+    const selectedStatusWhere = status === 'all' ? '' : 'AND status=?';
+    const selectedStatusParams = status === 'all' ? [] : [status];
+    if (summary.completed) {
+      const medianRow = this.get<{ medianMs: number | null }>(`
+        ${historyCte}
+        SELECT avg(elapsedMs) AS medianMs
+        FROM (
+          SELECT ${elapsedExpr} AS elapsedMs,
+            ROW_NUMBER() OVER (ORDER BY ${elapsedExpr}) AS rowNumber,
+            COUNT(*) OVER() AS rowCount
+          FROM task_history
+          WHERE 1=1 ${selectedStatusWhere} ${searchWhere}
+            AND ${elapsedExpr} IS NOT NULL
+        )
+        WHERE rowNumber IN ((rowCount + 1) / 2, (rowCount + 2) / 2)`,
+      ...cteParams, ...selectedStatusParams, ...searchTerms);
+      const medianMs = medianRow?.medianMs === null || medianRow?.medianMs === undefined
+        ? null : Number(medianRow.medianMs);
+      summary.medianMs = medianMs !== null && Number.isFinite(medianMs) ? medianMs : null;
+    }
+
+    const trendLayout = taskHistoryTrendLayout(range, at);
+    const trendRows = this.all<{
+      bucket: number;
+      taskCount: number;
+      completed: number;
+      failed: number;
+      cancelled: number;
+      tokens: number;
+      medianMs: number | null;
+    }>(`
+      ${historyCte}
+      SELECT bucket,
+        COUNT(*) AS taskCount,
+        SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed,
+        SUM(CASE WHEN status IN ('failed','interrupted') THEN 1 ELSE 0 END) AS failed,
+        SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) AS cancelled,
+        SUM(tokens) AS tokens,
+        AVG(CASE
+          WHEN status='completed' AND durationRow IN ((durationCount + 1) / 2, (durationCount + 2) / 2)
+          THEN elapsedMs END) AS medianMs
+      FROM (
+        SELECT bucket, status, tokens, elapsedMs,
+          ROW_NUMBER() OVER (
+            PARTITION BY bucket, CASE WHEN elapsedMs IS NOT NULL THEN 1 ELSE 0 END
+            ORDER BY elapsedMs
+          ) AS durationRow,
+          COUNT(elapsedMs) OVER (PARTITION BY bucket) AS durationCount
+        FROM (
+          SELECT
+            MIN(${trendLayout.count - 1}, MAX(0,
+              (CAST(ROUND((julianday(updatedAt) - 2440587.5) * 86400000) AS INTEGER) - CAST(? AS INTEGER))
+                / CAST(? AS INTEGER)
+            )) AS bucket,
+            status,
+            ${tokensExpr} AS tokens,
+            ${elapsedExpr} AS elapsedMs
+          FROM task_history
+          WHERE 1=1 ${selectedStatusWhere} ${searchWhere}
+        )
+      )
+      GROUP BY bucket
+      ORDER BY bucket`,
+    ...cteParams, trendLayout.startMs, trendLayout.spanMs, ...selectedStatusParams, ...searchTerms);
+    const trendByBucket = new Map(trendRows.map(row => [Number(row.bucket), row]));
+    const trend: TaskHistoryTrendPoint[] = trendLayout.buckets.map(bucket => {
+      const row = trendByBucket.get(Number(bucket.key));
+      const completed = Number(row?.completed ?? 0);
+      const failed = Number(row?.failed ?? 0);
+      const cancelled = Number(row?.cancelled ?? 0);
+      const terminal = completed + failed;
+      const medianMs = row?.medianMs === null || row?.medianMs === undefined ? null : Number(row.medianMs);
+      return {
+        key: bucket.key,
+        label: bucket.label,
+        startAt: bucket.startAt,
+        endAt: bucket.endAt,
+        taskCount: Number(row?.taskCount ?? 0),
+        completed,
+        failed,
+        cancelled,
+        successRate: terminal ? completed / terminal * 100 : null,
+        medianMs: medianMs !== null && Number.isFinite(medianMs) ? medianMs : null,
+        tokens: Number(row?.tokens ?? 0)
+      };
+    });
 
     type HistoryRow = {
       id: string; sessionId: string; sessionTitle: string; workspaceName: string;
@@ -1055,7 +1189,7 @@ export class Store extends DatabaseConnection {
     });
     const history: TaskHistory = {
       range, from, generatedAt, query: normalizedQuery, status, counts,
-      truncated, records
+      summary, trend, truncated, records
     };
     const last = pageRows.at(-1);
     if (truncated && last) {

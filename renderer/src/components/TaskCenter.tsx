@@ -11,9 +11,7 @@ import {
   TASK_HISTORY_EXPORT_MAX_BYTES,
   TASK_HISTORY_EXPORT_MAX_RECORDS,
   normalizeTaskHistoryQuery,
-  summarizeTaskHistory,
   taskHistoryRanges,
-  taskHistoryTrend,
   type TaskHistoryTrendPoint
 } from "../../../common/task-history";
 import { apiClient } from "../api/client";
@@ -542,14 +540,12 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     ? historyStatusFilter === "all" ? history.counts.all : history.counts[historyStatusFilter]
     : 0;
   const summary = view === "current" && visible && online && !stale ? summarizeActivity(shownCurrent) : null;
-  const historySummary = view === "history" && history ? summarizeTaskHistory(historyRows) : null;
+  const historySummary = view === "history" && history ? history.summary : null;
   const searching = Boolean(search.trim());
   const filterKeys = view === "history"
     ? ["all", "completed", "failed", "interrupted", "cancelled"] as const
     : ["all", ...order] as const;
-  const trend = useMemo(() => history && historyRows.length
-    ? taskHistoryTrend(historyRows, history.range, Date.parse(history.generatedAt))
-    : [], [history, historyRows]);
+  const trend = history?.trend ?? [];
 
   useEffect(() => {
     if (visible) dialog.current?.showModal();
@@ -859,7 +855,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             </div>
           )}
           {view === "history" && historySummary && (
-            <div className="task-metrics task-history-metrics" aria-label="已加载历史任务效率">
+            <div className="task-metrics task-history-metrics" aria-label="筛选结果历史任务效率">
               <span>已完成 / 任务数<strong>{historySummary.completed} / {historySummary.total}</strong></span>
               <span title="取消的任务不计入成功率">成功率
                 <strong>{historySummary.successRate === null ? "—" : `${Math.round(historySummary.successRate)}%`}</strong>
@@ -874,7 +870,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             </div>
           )}
           {view === "history" && history && (
-            trend.length
+            trend.some(point => point.taskCount > 0)
               ? <HistoryTrend points={trend} />
               : <p className="task-trend-empty">所选范围暂无已结束任务，完成或中断一次任务后会显示执行趋势。</p>
           )}

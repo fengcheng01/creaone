@@ -1435,6 +1435,34 @@ export interface TaskHistoryRecord {
   issue?: SessionActivity['issue'];
 }
 
+export interface TaskHistorySummary {
+  total: number;
+  completed: number;
+  failed: number;
+  interrupted: number;
+  cancelled: number;
+  successRate: number | null;
+  measured: number;
+  calls: number;
+  tokens: number;
+  partial: boolean;
+  medianMs: number | null;
+}
+
+export interface TaskHistoryTrendPoint {
+  key: string;
+  label: string;
+  startAt: string;
+  endAt: string;
+  taskCount: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  successRate: number | null;
+  medianMs: number | null;
+  tokens: number;
+}
+
 export interface TaskHistory {
   range: TaskHistoryRange;
   from: string;
@@ -1448,6 +1476,8 @@ export interface TaskHistory {
     interrupted: number;
     cancelled: number;
   };
+  summary: TaskHistorySummary;
+  trend: TaskHistoryTrendPoint[];
   truncated: boolean;
   /** 加载更早记录时原样传给下一次历史查询，不包含任务正文。 */
   nextBefore?: string;

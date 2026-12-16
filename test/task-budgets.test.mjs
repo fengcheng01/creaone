@@ -90,6 +90,16 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
   assert.equal(record.status, 'completed');
   assert.equal(record.promptExcerpt, '复核');
   assert.deepEqual(history.counts, { all: 1, completed: 1, failed: 0, interrupted: 0, cancelled: 0 });
+  assert.deepEqual(history.summary, {
+    total: 1, completed: 1, failed: 0, interrupted: 0, cancelled: 0,
+    successRate: 100, measured: 1, calls: done.calls,
+    tokens: done.inputTokens + done.outputTokens, partial: false, medianMs: done.elapsedMs,
+  });
+  assert.equal(history.trend.length, 6);
+  assert.equal(history.trend.reduce((sum, point) => sum + point.taskCount, 0), 1);
+  assert.equal(history.trend.reduce((sum, point) => sum + point.completed, 0), 1);
+  assert.equal(history.trend.reduce((sum, point) => sum + point.tokens, 0),
+    done.inputTokens + done.outputTokens);
   assert.deepEqual(record.usage, {
     elapsedMs: done.elapsedMs, calls: done.calls, inputTokens: done.inputTokens,
     outputTokens: done.outputTokens, partialCalls: done.partialCalls,
@@ -98,9 +108,15 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
   const searched = await f.api('/activity/history?range=24h&q=' + encodeURIComponent('复核') + '&status=completed');
   assert.equal(searched.records.length, 1);
   assert.deepEqual(searched.counts, history.counts);
+  assert.deepEqual(searched.summary, history.summary);
   const failed = await f.api('/activity/history?range=24h&q=' + encodeURIComponent('复核') + '&status=failed');
   assert.equal(failed.records.length, 0);
   assert.deepEqual(failed.counts, history.counts);
+  assert.deepEqual(failed.summary, {
+    total: 0, completed: 0, failed: 0, interrupted: 0, cancelled: 0,
+    successRate: null, measured: 0, calls: 0, tokens: 0, partial: false, medianMs: null,
+  });
+  assert.equal(failed.trend.reduce((sum, point) => sum + point.taskCount, 0), 0);
   const exported = await f.raw('/activity/history/export?range=24h&q=' + encodeURIComponent('复核') + '&status=completed');
   assert.equal(exported.status, 200);
   assert.match(exported.headers.get('content-type') ?? '', /^text\/csv/u);

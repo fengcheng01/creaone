@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  TASK_HISTORY_PAGE_SIZE, isTaskHistoryRange, summarizeTaskHistory, taskHistoryRangeMs, taskHistoryTrend
+  TASK_HISTORY_PAGE_SIZE, isTaskHistoryRange, summarizeTaskHistory, taskHistoryRangeMs, taskHistoryTrend,
+  taskHistoryTrendLayout
 } from "../../common/task-history.ts";
 import {
   TASK_ACTIVITY_FALLBACK_POLL_MS,
@@ -89,6 +90,11 @@ test("任务历史趋势按范围分桶，范围外样本不会进入图表", ()
   ];
   const day = taskHistoryTrend(rows, "24h", now);
   assert.equal(day.length, 6);
+  assert.deepEqual(day.map(point => ({
+    key: point.key, label: point.label, startAt: point.startAt, endAt: point.endAt
+  })), taskHistoryTrendLayout("24h", now).buckets.map(({ key, label, startAt, endAt }) => ({
+    key, label, startAt, endAt
+  })));
   assert.deepEqual(day.map(point => point.taskCount), [0, 0, 0, 1, 1, 2]);
   assert.equal(day[3].successRate, 100);
   assert.equal(day[3].medianMs, 5000);
@@ -219,13 +225,18 @@ const historyPage = (records, extra = {}) => {
   for (const record of records) {
     if (record.status in counts) counts[record.status]++;
   }
+  const range = extra.range ?? "7d";
+  const generatedAt = extra.generatedAt ?? new Date(historyNow).toISOString();
+  const generatedMs = Date.parse(generatedAt);
   return {
-    range: "7d",
-    from: new Date(historyNow - 7 * 24 * 60 * 60 * 1000).toISOString(),
-    generatedAt: new Date(historyNow).toISOString(),
+    range,
+    from: extra.from ?? new Date(generatedMs - taskHistoryRangeMs[range]).toISOString(),
+    generatedAt,
     query: "",
     status: "all",
     counts,
+    summary: summarizeTaskHistory(records),
+    trend: taskHistoryTrend(records, range, generatedMs),
     truncated: false,
     records,
     ...extra
@@ -259,6 +270,44 @@ test("任务历史追加更早一页时去重并保留当前统计时间锚点",
     counts: { all: 1, completed: 0, failed: 1, interrupted: 0, cancelled: 0 }
   });
   assert.equal(appendTaskHistoryPage(current, failedPage), failedPage);
+});
+
+test("历史分页追加沿用当前统计快照，刷新合并采用最新完整统计", () => {
+  const currentRecords = Array.from({ length: TASK_HISTORY_PAGE_SIZE }, (_, index) => historyRow("r" + index, index));
+  const currentSummary = {
+    total: 205, completed: 204, failed: 1, interrupted: 0, cancelled: 0,
+    successRate: 204 / 205 * 100, measured: 205, calls: 410, tokens: 12345,
+    partial: false, medianMs: 4200
+  };
+  const currentTrend = taskHistoryTrend(currentRecords, "7d", historyNow);
+  const current = historyPage(currentRecords, {
+    truncated: true, nextBefore: "older-cursor", summary: currentSummary, trend: currentTrend
+  });
+  const olderSummary = { ...currentSummary, total: 5, calls: 2, tokens: 30 };
+  const olderTrend = taskHistoryTrend(currentRecords.slice(0, 5), "7d", historyNow);
+  const older = historyPage(
+    Array.from({ length: 5 }, (_, index) => historyRow("r" + (index + 200), index + 200)),
+    { counts: current.counts, summary: olderSummary, trend: olderTrend, truncated: false }
+  );
+  const appended = appendTaskHistoryPage(current, older);
+  assert.equal(appended.records.length, 205);
+  assert.deepEqual(appended.summary, currentSummary);
+  assert.deepEqual(appended.trend, currentTrend);
+
+  const newestSummary = { ...currentSummary, total: 207, calls: 414, tokens: 12405 };
+  const freshRecords = [
+    ...Array.from({ length: 2 }, (_, index) => historyRow("new-" + index, -2 + index)),
+    ...currentRecords.slice(0, 198)
+  ];
+  const newest = historyPage(freshRecords, {
+    truncated: true, nextBefore: "fresh-cursor", summary: newestSummary,
+    trend: taskHistoryTrend(currentRecords.slice(0, 198), "7d", historyNow),
+    generatedAt: "2026-12-16T12:06:00.000Z"
+  });
+  const merged = reconcileTaskHistory(appended, newest);
+  assert.equal(merged.records.length, 207);
+  assert.deepEqual(merged.summary, newestSummary);
+  assert.deepEqual(merged.trend, newest.trend);
 });
 
 test("后台刷新合并新任务，不丢已加载旧页；首屏完全换一批时回到最新页", () => {

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   TASK_HISTORY_PAGE_SIZE, encodeTaskHistoryCursor, parseTaskHistoryCursor,
-  taskHistoryCsvHeader, taskHistoryCsvRow,
+  taskHistoryCsvHeader, taskHistoryCsvRow, taskHistoryTrend, taskHistoryTrendLayout,
 } from '../common/task-history.ts';
 import { Store } from '../src/storage/db.ts';
 
@@ -151,6 +151,135 @@ test('任务历史按稳定游标分页，每页最多 200 条且不重复不遗
   assert.equal(ids.length, 205);
   assert.equal(new Set(ids).size, 205);
   assert.throws(() => store.taskHistory('7d', cursor.at, cursor), /分页范围不匹配/u);
+});
+
+test('任务历史首屏只返回 200 条时，汇总与趋势仍覆盖完整筛选结果', t => {
+  const store = fixture(t);
+  const session = store.createSession({ workspaceId: 'personal', title: '完整历史统计' });
+  const now = Date.parse('2026-12-15T12:00:00.000Z');
+  const expectedRecords = [];
+  store.transaction(() => {
+    for (let index = 0; index < 205; index++) {
+      const turnId = 'summary-' + index;
+      const type = index === 2 ? 'turn_error' : 'turn_completed';
+      const payload = type === 'turn_error'
+        ? { message: '权限不足' }
+        : { finishReason: index === 4 ? 'aborted' : 'stop' };
+      const prompt = (index % 10 === 0 ? 'Maven ' : '') + '任务 ' + index;
+      const taskUsage = index === 0 || index === 1 || index === 5 ? undefined
+        : index === 2 ? usage(9000, 10, 5, 2, 1)
+          : index === 3 ? usage(5000, 100, 20, 3)
+            : index === 4 ? usage(3000, 7, 3, 1)
+              : usage(index * 100, 10, 5, 1);
+      const updatedAt = new Date(now - index * 6 * 60 * 1000).toISOString();
+      appendTurn(store, session.id, turnId, prompt, type, payload,
+        now - index * 6 * 60 * 1000, taskUsage);
+      expectedRecords.push({
+        status: index === 2 ? 'failed' : index === 4 ? 'cancelled' : 'completed',
+        updatedAt,
+        ...(taskUsage ? { usage: taskUsage } : {})
+      });
+    }
+    store.run('INSERT INTO task_usage(session_id,turn_id,usage_json) VALUES (?,?,?)',
+      session.id, 'summary-1', 'not-json');
+    store.run('INSERT INTO task_usage(session_id,turn_id,usage_json) VALUES (?,?,?)',
+      session.id, 'summary-5', '[]');
+  });
+
+  const durations = [5000, ...Array.from({ length: 199 }, (_, index) => (index + 6) * 100)]
+    .sort((left, right) => left - right);
+  const expectedMedian = (durations[99] + durations[100]) / 2;
+  const history = store.taskHistory('24h', now);
+  assert.equal(history.records.length, TASK_HISTORY_PAGE_SIZE);
+  assert.equal(history.truncated, true);
+  assert.deepEqual(history.counts, {
+    all: 205, completed: 203, failed: 1, interrupted: 0, cancelled: 1
+  });
+  assert.deepEqual(history.summary, {
+    total: 205,
+    completed: 203,
+    failed: 1,
+    interrupted: 0,
+    cancelled: 1,
+    successRate: 203 / 204 * 100,
+    measured: 202,
+    calls: 205,
+    tokens: 3130,
+    partial: true,
+    medianMs: expectedMedian
+  });
+  const layout = taskHistoryTrendLayout('24h', now);
+  assert.deepEqual(history.trend.map(point => ({
+    key: point.key, label: point.label, startAt: point.startAt, endAt: point.endAt
+  })), layout.buckets.map(({ key, label, startAt, endAt }) => ({
+    key, label, startAt, endAt
+  })));
+  assert.deepEqual(history.trend.map(point => point.taskCount), [4, 40, 40, 40, 40, 41]);
+  assert.equal(history.trend.reduce((sum, point) => sum + point.taskCount, 0), 205);
+  assert.equal(history.trend.reduce((sum, point) => sum + point.completed, 0), 203);
+  assert.equal(history.trend.reduce((sum, point) => sum + point.failed, 0), 1);
+  assert.equal(history.trend.reduce((sum, point) => sum + point.cancelled, 0), 1);
+  assert.equal(history.trend.reduce((sum, point) => sum + point.tokens, 0), 3130);
+  assert.deepEqual(history.trend, taskHistoryTrend(expectedRecords, '24h', now));
+
+  const failed = store.taskHistory('24h', now, undefined, '', 'failed');
+  assert.deepEqual(failed.counts, history.counts);
+  assert.equal(failed.records.length, 1);
+  assert.deepEqual(failed.summary, {
+    total: 1,
+    completed: 0,
+    failed: 1,
+    interrupted: 0,
+    cancelled: 0,
+    successRate: 0,
+    measured: 1,
+    calls: 2,
+    tokens: 15,
+    partial: true,
+    medianMs: null
+  });
+  assert.equal(failed.trend.reduce((sum, point) => sum + point.taskCount, 0), 1);
+  assert.equal(failed.trend.reduce((sum, point) => sum + point.failed, 0), 1);
+  assert.equal(failed.trend.reduce((sum, point) => sum + point.completed, 0), 0);
+
+  const searched = store.taskHistory('24h', now, undefined, 'maven');
+  assert.equal(searched.records.length, 21);
+  assert.equal(searched.truncated, false);
+  assert.deepEqual(searched.summary, {
+    total: 21,
+    completed: 21,
+    failed: 0,
+    interrupted: 0,
+    cancelled: 0,
+    successRate: 100,
+    measured: 20,
+    calls: 20,
+    tokens: 300,
+    partial: false,
+    medianMs: 10500
+  });
+  assert.equal(searched.trend.reduce((sum, point) => sum + point.taskCount, 0), 21);
+  assert.ok(searched.trend.some(point => point.taskCount > 0));
+
+  const empty = store.taskHistory('24h', now, undefined, 'maven', 'failed');
+  assert.deepEqual(empty.counts, {
+    all: 21, completed: 21, failed: 0, interrupted: 0, cancelled: 0
+  });
+  assert.equal(empty.records.length, 0);
+  assert.deepEqual(empty.summary, {
+    total: 0,
+    completed: 0,
+    failed: 0,
+    interrupted: 0,
+    cancelled: 0,
+    successRate: null,
+    measured: 0,
+    calls: 0,
+    tokens: 0,
+    partial: false,
+    medianMs: null
+  });
+  assert.equal(empty.trend.reduce((sum, point) => sum + point.taskCount, 0), 0);
 });
 
 test('同时间戳的对话与编排跨页顺序稳定，损坏或跨范围游标会被拒绝', t => {

@@ -2,8 +2,11 @@ import type {
   SessionActivity,
   TaskHistoryRange,
   TaskHistoryRecord,
-  TaskHistoryStatus
+  TaskHistoryStatus,
+  TaskHistorySummary,
+  TaskHistoryTrendPoint
 } from '../src/shared/contract.ts';
+export type { TaskHistoryTrendPoint };
 
 export const taskHistoryRanges: ReadonlyArray<{ id: TaskHistoryRange; label: string }> = [
   { id: '24h', label: '近 24 小时' },
@@ -151,19 +154,7 @@ function failedStatus(status: TaskHistoryStatus) {
   return status === 'failed' || status === 'interrupted';
 }
 
-export interface TaskHistoryMetrics {
-  total: number;
-  completed: number;
-  failed: number;
-  interrupted: number;
-  cancelled: number;
-  successRate: number | null;
-  measured: number;
-  calls: number;
-  tokens: number;
-  partial: boolean;
-  medianMs: number | null;
-}
+export type TaskHistoryMetrics = TaskHistorySummary;
 
 /** 汇总已结束任务。成功率排除用户取消，耗时中位数只采用已完成且有耗时记录的任务。 */
 export function summarizeTaskHistory(rows: readonly TaskHistoryRecord[]): TaskHistoryMetrics {
@@ -192,20 +183,6 @@ export function summarizeTaskHistory(rows: readonly TaskHistoryRecord[]): TaskHi
   };
 }
 
-export interface TaskHistoryTrendPoint {
-  key: string;
-  label: string;
-  startAt: string;
-  endAt: string;
-  taskCount: number;
-  completed: number;
-  failed: number;
-  cancelled: number;
-  successRate: number | null;
-  medianMs: number | null;
-  tokens: number;
-}
-
 function bucketLayout(range: TaskHistoryRange) {
   if (range === '24h') return { count: 6, spanMs: 4 * hour, clock: true };
   if (range === '7d') return { count: 7, spanMs: 24 * hour, clock: false };
@@ -218,19 +195,50 @@ function bucketLabel(at: number, clock: boolean) {
     : { month: 'numeric', day: 'numeric' }).format(new Date(at));
 }
 
+export interface TaskHistoryTrendBucketLayout {
+  key: string;
+  label: string;
+  startAt: string;
+  endAt: string;
+  startMs: number;
+  endMs: number;
+}
+
+/** 返回前后端共用的趋势分桶边界和标签。 */
+export function taskHistoryTrendLayout(range: TaskHistoryRange, nowMs: number) {
+  const layout = bucketLayout(range);
+  const start = nowMs - taskHistoryRangeMs[range];
+  return {
+    count: layout.count,
+    spanMs: layout.spanMs,
+    startMs: start,
+    buckets: Array.from({ length: layout.count }, (_, index): TaskHistoryTrendBucketLayout => {
+      const bucketStart = start + index * layout.spanMs;
+      const bucketEnd = Math.min(nowMs, bucketStart + layout.spanMs);
+      return {
+        key: String(index),
+        label: bucketLabel(bucketStart, layout.clock),
+        startAt: new Date(bucketStart).toISOString(),
+        endAt: new Date(bucketEnd).toISOString(),
+        startMs: bucketStart,
+        endMs: bucketEnd
+      };
+    })
+  };
+}
+
 /** 按所选范围均匀分桶，展示任务量、成功率与完成耗时中位数的变化。 */
 export function taskHistoryTrend(
   rows: readonly TaskHistoryRecord[],
   range: TaskHistoryRange,
   nowMs = Date.now()
 ): TaskHistoryTrendPoint[] {
-  const layout = bucketLayout(range);
-  const rangeMs = taskHistoryRangeMs[range];
-  const start = nowMs - rangeMs;
-  const buckets = Array.from({ length: layout.count }, (_, index) => ({
+  const layout = taskHistoryTrendLayout(range, nowMs);
+  const start = layout.startMs;
+  const buckets = layout.buckets.map((bucket, index) => ({
+    ...bucket,
     index,
-    start: start + index * layout.spanMs,
-    end: Math.min(nowMs, start + (index + 1) * layout.spanMs),
+    end: bucket.endMs,
     taskCount: 0, completed: 0, failed: 0, cancelled: 0,
     durations: [] as number[], tokens: 0
   }));
@@ -253,9 +261,9 @@ export function taskHistoryTrend(
   }
   return buckets.map(bucket => ({
     key: String(bucket.index),
-    label: bucketLabel(bucket.start, layout.clock),
-    startAt: new Date(bucket.start).toISOString(),
-    endAt: new Date(bucket.end).toISOString(),
+    label: bucket.label,
+    startAt: bucket.startAt,
+    endAt: bucket.endAt,
     taskCount: bucket.taskCount,
     completed: bucket.completed,
     failed: bucket.failed,

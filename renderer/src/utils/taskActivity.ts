@@ -154,6 +154,8 @@ export function appendTaskHistoryPage(
     query: current.query,
     status: current.status,
     counts: page.counts,
+    summary: current.summary,
+    trend: current.trend,
     truncated: page.truncated,
     records
   };
@@ -187,6 +189,8 @@ export function reconcileTaskHistory(
     query: newest.query,
     status: newest.status,
     counts: newest.counts,
+    summary: newest.summary,
+    trend: newest.trend,
     truncated: true,
     records: sortTaskHistory([...newest.records, ...older])
   };
