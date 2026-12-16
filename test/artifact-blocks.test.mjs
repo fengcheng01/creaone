@@ -122,12 +122,24 @@ test('侧栏选择图表字段时读取完整样本，默认缓存和旧索引�
   assert.equal(selected.chartRows.length, 45);
   assert.deepEqual(selected.chartRows[44], { module: '模块-44', duration: 308 });
   assert.ok(selected.chartRows.every(row => Object.keys(row).sort().join(',') === 'duration,module'));
+  const chartFields = { chartLabel: 'module', chartValue: 'duration' };
+  const filtered = read('table', event, 0, { ...chartFields, chartRange: 'filtered', q: '第 3 天' });
+  assert.equal(filtered.chartRange, 'filtered');
+  assert.deepEqual(filtered.rows.map(row => row.day), ['第 3 天']);
+  assert.deepEqual(filtered.chartRows, [{ module: '模块-2', duration: 14 }]);
+  const empty = read('table', event, 0, { ...chartFields, chartRange: 'filtered', q: '没有这一行' });
+  assert.equal(empty.rows.length, 0);
+  assert.equal(empty.chartRows.length, 0);
+  assert.equal(read('table', event, 0, { ...chartFields, chartRange: 'all', q: '第 3 天' }).chartRows.length, 45);
+  assert.equal(read('table', event, 0, { ...chartFields, q: '第 3 天' }).chartRows.length, 45);
   for (const params of [
     { chartLabel: 'module' },
     { chartValue: 'duration' },
     { chartLabel: 'missing', chartValue: 'duration' },
     { chartLabel: 'module', chartValue: 'missing' },
-    { chartLabel: 'module', chartValue: 'module' }
+    { chartLabel: 'module', chartValue: 'module' },
+    { ...chartFields, chartRange: 'recent' },
+    { chartRange: 'all' }
   ]) assert.throws(() => read('table', event, 0, params), { code: 40001 });
 
   // 模拟升级前只保存 12 条图表样本、没有数值列清单的旧索引。

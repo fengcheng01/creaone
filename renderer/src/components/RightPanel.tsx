@@ -18,7 +18,7 @@ import type {
 } from "../types/contract";
 import {
   compareCells, formatCellText, matchesRow, resolveChartSpec, tableNumericColumns, tablePageSize,
-  type TableChartType, type TablePage
+  type TableChartRange, type TableChartType, type TablePage
 } from "../../../common/table-view";
 import { mergeDiffTimeline, type UnifiedDiffFileItem } from "../utils/diffTimeline";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
@@ -148,6 +148,7 @@ export const RightPanel: React.FC = () => {
   const [lastExcelPath, setLastExcelPath] = useState<string | null>(null);
   const [chartSelection, setChartSelection] = useState<TableChartSelection>({ scope: "" });
   const [chartDiscovery, setChartDiscovery] = useState<TableChartDiscovery>({ scope: "", numericColumns: [] });
+  const [fullChartKey, setFullChartKey] = useState<string | null>(null);
 
   // 评审清单状态
   const [selectedReviewIndex, setSelectedReviewIndex] = useState(0);
@@ -180,6 +181,7 @@ export const RightPanel: React.FC = () => {
   /** 新增表格或评审清单时自动定位到最新一份 */
   useEffect(() => {
     setLastExcelPath(null);
+    setFullChartKey(null);
     if (tablePreviews.length > 0) {
       setSelectedTableIndex(tablePreviews.length - 1);
       setSortState(null);
@@ -250,6 +252,10 @@ export const RightPanel: React.FC = () => {
     : "";
   const currentChartSelection = chartSelection.scope === chartScope ? chartSelection : null;
   const currentChartDiscovery = chartDiscovery.scope === chartScope ? chartDiscovery : null;
+  const chartSearch = tableSearch.trim();
+  const chartFilterKey = JSON.stringify([chartScope, chartSearch]);
+  const showFullChart = Boolean(chartSearch && fullChartKey === chartFilterKey);
+  const chartRange: TableChartRange = chartSearch && !showFullChart ? "filtered" : "all";
   const localRows = useMemo(() => {
     if (!activeTable || activeTable.eventId) return [];
     const query = tableSearch.trim().toLowerCase();
@@ -277,6 +283,7 @@ export const RightPanel: React.FC = () => {
   if (requestLabelKey && requestValueKey && requestLabelKey !== requestValueKey) {
     params.set("chartLabel", requestLabelKey);
     params.set("chartValue", requestValueKey);
+    params.set("chartRange", chartRange);
   }
   const tablePage = useArtifactPage<TablePage>(
     activeSession?.id, "table", selectedTab === "table" ? activeTable?.eventId : undefined,
@@ -312,14 +319,19 @@ export const RightPanel: React.FC = () => {
     ? activeTable.columns.filter(column => numericSet.has(column))
     : [];
   let chartSource: TablePage | undefined;
-  for (const source of [remote, tablePage.previous]) {
+  const chartSources = chartRange === "filtered" ? [remote] : [remote, tablePage.previous];
+  for (const source of chartSources) {
     if (!source?.chart) continue;
-    if (source.chart.labelKey === chartLabelKey && source.chart.valueKey === chartValueKey) {
+    if (source.chart.labelKey === chartLabelKey && source.chart.valueKey === chartValueKey
+      && source.chartRange === chartRange) {
       chartSource = source;
       break;
     }
   }
-  const chartRows = chartSource?.chartRows ?? (activeTable?.rows.length ? activeTable.rows : []);
+  const localChartRows = activeTable?.rows.length && chartRange === "filtered"
+    ? activeTable.rows.filter(row => matchesRow(activeTable.columns, row, chartSearch.toLowerCase()))
+    : activeTable?.rows ?? [];
+  const chartRows = chartSource?.chartRows ?? localChartRows;
   const chartLoading = Boolean(activeTable?.eventId && resolvedChart && !chartSource);
 
   useEffect(() => {
@@ -1015,6 +1027,7 @@ export const RightPanel: React.FC = () => {
                           setLastExcelPath(null);
                           setSortState(null);
                           setTableSearch("");
+                          setFullChartKey(null);
                         }}
                       >
                         {tablePreviews.map((tbl, idx) => (
@@ -1040,10 +1053,13 @@ export const RightPanel: React.FC = () => {
                         rows={chartRows}
                         numericColumns={chartNumericColumns}
                         type={resolvedChart.type}
+                        range={chartRange}
+                        filterActive={Boolean(chartSearch)}
                         loading={chartLoading}
                         onTypeChange={type => updateTableChart({ type })}
                         onLabelKeyChange={labelKey => updateTableChart({ labelKey })}
                         onValueKeyChange={valueKey => updateTableChart({ valueKey })}
+                        onRangeChange={range => setFullChartKey(range === "all" ? chartFilterKey : null)}
                       />
                     </React.Suspense>
                   )}
@@ -1054,7 +1070,10 @@ export const RightPanel: React.FC = () => {
                       className="form-input"
                       style={{ flex: 1, padding: "4px 8px", fontSize: 11.5 }}
                       value={tableSearch}
-                      onChange={(e) => setTableSearch(e.target.value)}
+                      onChange={(e) => {
+                        setTableSearch(e.target.value);
+                        setFullChartKey(null);
+                      }}
                       placeholder="搜索表格单元格内容…"
                     />
                     <span style={{ fontSize: 11, fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>

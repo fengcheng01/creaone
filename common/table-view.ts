@@ -4,11 +4,13 @@ type TableRow = TablePreviewPayload['rows'][number];
 type TableCellValue = TableRow[string];
 export type TablePreviewChart = NonNullable<TablePreviewPayload['chart']>;
 export type TableChartType = TablePreviewChart['type'];
+export type TableChartRange = 'all' | 'filtered';
 export type TableChartPoint = { label: string; value: number };
 export type TableSort = { column: string; dir: 'asc' | 'desc' };
 export type TablePage = {
   pages: number; rows: TableRow[]; indices: number[];
-  chart?: TablePreviewChart; chartRows: TableRow[]; numericColumns: string[];
+  chart?: TablePreviewChart; chartRange?: TableChartRange;
+  chartRows: TableRow[]; numericColumns: string[];
 };
 
 export const TABLE_CHART_TYPES: ReadonlyArray<{ value: TableChartType; label: string }> = [
@@ -98,6 +100,11 @@ export function donutChartPoints(points: TableChartPoint[]): TableChartPoint[] {
 export function lineAxisLabelInterval(count: number, maxLabels = TABLE_CHART_MAX_AXIS_LABELS): number {
   if (count <= 0) return 0;
   return Math.max(0, Math.ceil(count / Math.max(1, maxLabels)) - 1);
+}
+
+/** 明确标注图表与当前筛选或整张表格的范围关系 */
+export function tableChartRangeLabel(range: TableChartRange, count: number): string {
+  return `${range === 'filtered' ? '筛选结果' : '全表'} · ${count} 项`;
 }
 
 export function matchesRow(columns: string[], row: TableRow, query: string) {

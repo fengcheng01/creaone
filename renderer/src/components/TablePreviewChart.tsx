@@ -9,6 +9,8 @@ import {
   lineAxisLabelInterval,
   TABLE_CHART_TYPES,
   tableChartPoints,
+  tableChartRangeLabel,
+  type TableChartRange,
   type TableChartType
 } from "../../../common/table-view";
 import type { TablePreviewChart as TableChartSpec, TablePreviewPayload } from "../types/contract";
@@ -185,13 +187,16 @@ export const TablePreviewChart: React.FC<{
   rows: TablePreviewPayload["rows"];
   numericColumns: string[];
   type: TableChartType;
+  range: TableChartRange;
+  filterActive: boolean;
   loading: boolean;
   onTypeChange(type: TableChartType): void;
   onLabelKeyChange(labelKey: string): void;
   onValueKeyChange(valueKey: string): void;
+  onRangeChange(range: TableChartRange): void;
 }> = ({
-  table, chart, rows, numericColumns, type, loading,
-  onTypeChange, onLabelKeyChange, onValueKeyChange
+  table, chart, rows, numericColumns, type, range, filterActive, loading,
+  onTypeChange, onLabelKeyChange, onValueKeyChange, onRangeChange
 }) => {
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<ReturnType<typeof init> | null>(null);
@@ -206,11 +211,12 @@ export const TablePreviewChart: React.FC<{
     return allPoints;
   }, [allPoints, type]);
   const height = chartHeight(type, points.length);
+  const scopeSummary = tableChartRangeLabel(range, allPoints.length);
   const pointSummary = type === "horizontalBar" && allPoints.length > points.length
-    ? `前 ${points.length} / ${allPoints.length} 项`
+    ? `${scopeSummary} · 显示前 ${points.length} 项`
     : type === "donut" && allPoints.filter(point => point.value > 0).length > points.length
-      ? `主要 ${points.length - 1} 项 + 其他`
-      : `${points.length} 项`;
+      ? `${scopeSummary} · 主要 ${points.length - 1} 项 + 其他`
+      : scopeSummary;
   const labelOptions = table.columns.filter(column => column !== chart.valueKey);
   const valueOptions = numericColumns.filter(column => column !== chart.labelKey);
 
@@ -248,6 +254,27 @@ export const TablePreviewChart: React.FC<{
         </span>
         <span className="table-chart-count">{loading ? "正在更新…" : pointSummary}</span>
       </div>
+      {filterActive && (
+        <div className="table-chart-range" role="group" aria-label="图表数据范围">
+          <span>数据范围</span>
+          <div>
+            <button
+              type="button"
+              aria-pressed={range === "filtered"}
+              onClick={() => onRangeChange("filtered")}
+            >
+              筛选结果
+            </button>
+            <button
+              type="button"
+              aria-pressed={range === "all"}
+              onClick={() => onRangeChange("all")}
+            >
+              查看全表
+            </button>
+          </div>
+        </div>
+      )}
       <div className="table-chart-controls">
         <label>
           <span>图表类型</span>
@@ -281,8 +308,8 @@ export const TablePreviewChart: React.FC<{
         {(loading || points.length === 0) && (
           <div className="table-chart-empty" role="status">
             {loading ? "正在按所选字段更新图表…" : type === "donut"
-              ? "当前字段没有可用于环形图的正数"
-              : "当前字段没有可绘制的数值"}
+              ? `${range === "filtered" ? "筛选结果" : "当前数据"}中没有可用于环形图的正数`
+              : `${range === "filtered" ? "筛选结果" : "当前数据"}中没有可绘制的数值`}
           </div>
         )}
       </div>

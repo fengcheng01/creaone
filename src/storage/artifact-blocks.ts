@@ -1,7 +1,7 @@
 import { ApiError } from '../shared/errors.ts';
 import type { TablePreviewPayload } from '../shared/contract.ts';
 import { compareCells, matchesRow, resolveChartSpec, tablePageSize, toFiniteNumber } from '../../common/table-view.ts';
-import type { TablePage, TableSort } from '../../common/table-view.ts';
+import type { TableChartRange, TablePage, TableSort } from '../../common/table-view.ts';
 import { formatToolText } from '../../common/tool-text.ts';
 import { blockReader, blockWriter, checkEvent, invalid, textPage } from './artifact-text-page.ts';
 import type { Key, Preview } from './artifact-text-page.ts';
@@ -109,6 +109,10 @@ function tablePage(store: Store, key: Key, page: number, params: URLSearchParams
   const requestedChart = chartLabel !== null || chartValue !== null;
   if (requestedChart && (!chartLabel || !chartValue || chartLabel === chartValue
     || !columns.includes(chartLabel) || !columns.includes(chartValue))) throw invalid();
+  const rawChartRange = params.get('chartRange');
+  if (rawChartRange !== null && rawChartRange !== 'all' && rawChartRange !== 'filtered') throw invalid();
+  if (rawChartRange !== null && !requestedChart) throw invalid();
+  const selectedChartRange = rawChartRange as TableChartRange | null;
   const selectedChart: TablePage['chart'] = requestedChart ? {
     type: chart?.type ?? 'bar',
     labelKey: chartLabel!,
@@ -133,10 +137,12 @@ function tablePage(store: Store, key: Key, page: number, params: URLSearchParams
           if (!numericColumns!.includes(name) && toFiniteNumber(row[name]) !== null) numericColumns!.push(name);
         }
       }
-      if (requestedChart && toFiniteNumber(row[chartValue!]) !== null) {
+      const matches = !query || matchesRow(columns, row, query);
+      if (requestedChart && (selectedChartRange !== 'filtered' || matches)
+        && toFiniteNumber(row[chartValue!]) !== null) {
         chartRows.push(chartRow(row, chartLabel!, chartValue!));
       }
-      if (query && !matchesRow(columns, row, query)) continue;
+      if (!matches) continue;
       if (column) values[i] = row[column];
     }
     indices.push(i);
@@ -156,7 +162,7 @@ function tablePage(store: Store, key: Key, page: number, params: URLSearchParams
   if (!pages[page]) throw invalid();
   return {
     pages: pages.length, rows: pages[page].map(read), indices,
-    chart: selectedChart, chartRows,
+    chart: selectedChart, chartRange: selectedChartRange ?? undefined, chartRows,
     numericColumns: columns.filter(column => numericColumns!.includes(column))
   };
 }

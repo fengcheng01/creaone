@@ -6,6 +6,7 @@ import {
   lineAxisLabelInterval,
   resolveChartSpec,
   tableChartPoints,
+  tableChartRangeLabel,
   tableNumericColumns
 } from "../../common/table-view.ts";
 import { tablePreviewSchema } from "../../src/shared/contract.ts";
@@ -54,6 +55,12 @@ test("数值列按整表识别，30 天趋势保留全部数据点并只减少�
   assert.equal(lineAxisLabelInterval(30), 3);
   assert.ok(Math.ceil(30 / (lineAxisLabelInterval(30) + 1)) <= 8);
   assert.equal(lineAxisLabelInterval(5), 0);
+});
+
+test("图表范围文案区分全表和当前搜索筛选，零行也明确显示", () => {
+  assert.equal(tableChartRangeLabel("all", 30), "全表 · 30 项");
+  assert.equal(tableChartRangeLabel("filtered", 3), "筛选结果 · 3 项");
+  assert.equal(tableChartRangeLabel("filtered", 0), "筛选结果 · 0 项");
 });
 
 test("横向条形可展示 30 至 60 个类目，超出时明确截到 60 项", () => {
