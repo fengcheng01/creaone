@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  diagnoseWorkflowRun,
+  workflowRunAuditMarkdown
+} from "../../common/workflow-diagnosis.ts";
+import {
+  workflowDeliveryMarkdown,
   workflowDeliveryEvidence,
   workflowRoleEvidence
 } from "../../common/workflow-delivery.ts";
@@ -138,4 +143,41 @@ test("运行仍进行时展示形成中的依据，不提前标记为不可交�
   assert.equal(evidence.roles.find(role => role.role === "frontend")?.state, "running");
   assert.equal(evidence.review.state, "missing");
   assert.match(evidence.summary, /运行结束后会再次核对/u);
+});
+
+test("运行诊断和 Markdown 导出沿用同一份交付核对结果", () => {
+  const run = sampleRun();
+  const evidence = workflowDeliveryEvidence(run);
+  const diagnosis = diagnoseWorkflowRun(run);
+  assert.deepEqual(diagnosis.delivery, evidence);
+
+  const section = workflowDeliveryMarkdown(evidence);
+  assert.match(section, /### 交付核对[\s\S]*- 状态：交付依据齐全/u);
+  assert.match(section, /### 交付核对[\s\S]*\| 前端 \| 已交付 \|[\s\S]*\| 后端 \| 已交付 \|/u);
+
+  const exported = workflowRunAuditMarkdown(run);
+  assert.match(exported, /## 运行诊断[\s\S]*### 交付核对[\s\S]*- 状态：交付依据齐全/u);
+  assert.match(exported, /- 有效审测：当前版本审测通过 · 第 1 轮 · 计划 v1/u);
+});
+
+test("导出保留计划、审测、未合入改动和缺口的具体原因", () => {
+  const run = sampleRun({
+    status: "halted",
+    planVersion: 2,
+    stages: [
+      implementation("frontend", {
+        files: [{ filePath: "frontend.txt", additions: 3, deletions: 1 }],
+        changeApplied: false,
+        summary: "前端 | 待手工合入"
+      }),
+      implementation("backend", { changeApplied: true })
+    ],
+    reviews: [passedReview({ planVersion: 1 })]
+  });
+  const markdown = workflowRunAuditMarkdown(run);
+  assert.match(markdown, /### 交付核对[\s\S]*- 状态：有缺口/u);
+  assert.match(markdown, /- 实施计划：当前计划的批准已失效/u);
+  assert.match(markdown, /- 有效审测：结论属于旧版计划 · 第 1 轮 · 计划 v1/u);
+  assert.match(markdown, /#### 尚未合入的改动[\s\S]*前端：1 个文件 · 前端 \| 待手工合入/u);
+  assert.match(markdown, /#### 交付缺口[\s\S]*- 当前计划的批准已失效/u);
 });

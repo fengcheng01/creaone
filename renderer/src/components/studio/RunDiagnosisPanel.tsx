@@ -21,7 +21,7 @@ import {
   type WorkflowRunTiming
 } from "../../../../common/workflow-diagnosis";
 import {
-  workflowDeliveryEvidence,
+  type WorkflowDeliveryEvidence,
   type WorkflowDeliveryEvidenceState,
   type WorkflowPlanEvidence,
   type WorkflowReviewEvidence,
@@ -236,10 +236,9 @@ function reviewEvidenceDetail(review: WorkflowReviewEvidence) {
 }
 
 function DeliveryEvidence({
-  run,
+  evidence,
   onInspectOutput
-}: Pick<RunDiagnosisPanelProps, "run" | "onInspectOutput">) {
-  const evidence = useMemo(() => workflowDeliveryEvidence(run), [run]);
+}: Pick<RunDiagnosisPanelProps, "onInspectOutput"> & { evidence: WorkflowDeliveryEvidence }) {
   const inspect = (nodeId?: string) => {
     if (nodeId && onInspectOutput) onInspectOutput(nodeId);
   };
@@ -533,7 +532,7 @@ export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({
         <div><span>路径差异</span><strong>{diagnosis.deviations}</strong></div>
       </div>
 
-      <DeliveryEvidence run={run} onInspectOutput={onInspectOutput} />
+      <DeliveryEvidence evidence={diagnosis.delivery} onInspectOutput={onInspectOutput} />
 
       {diagnosis.latestReview && (
         <section className="diagnosis-section" data-runtime-section="issues" aria-label="最近一轮审测问题">

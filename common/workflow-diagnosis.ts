@@ -12,6 +12,11 @@ import {
   type WorkflowReviewIssueSummary,
   type WorkflowReviewIssueView
 } from './workflow-review.ts';
+import {
+  workflowDeliveryEvidence,
+  workflowDeliveryMarkdown,
+  type WorkflowDeliveryEvidence
+} from './workflow-delivery.ts';
 
 export type WorkflowPathStatus = 'matched' | 'extra' | 'missing' | 'pending';
 export type WorkflowDiagnosisTone = 'ok' | 'info' | 'warn' | 'error';
@@ -95,6 +100,7 @@ export interface WorkflowRunDiagnosis {
   manualRerunCount: number;
   approvalSummary: WorkflowApprovalSummary;
   latestReview: WorkflowLatestReviewSummary | null;
+  delivery: WorkflowDeliveryEvidence;
   timing: WorkflowRunTiming;
   outcome: string;
 }
@@ -979,6 +985,7 @@ export function diagnoseWorkflowRun(run: WorkflowRun, options: { scenario?: Tria
   const extra = actualSteps.filter(step => step.status === 'extra').map(step => step.label);
   const checks = summarizeWorkflowChecks(run, nowMs);
   const approvalSummary = summarizeWorkflowApprovals(run);
+  const delivery = workflowDeliveryEvidence(run);
   const timing = workflowRunTiming(run, nowMs);
   const latestRound = run.reviews.at(-1);
   const latestIssues = (latestRound?.issues ?? [])
@@ -1095,6 +1102,7 @@ export function diagnoseWorkflowRun(run: WorkflowRun, options: { scenario?: Tria
     manualRerunCount: manualStages.length,
     approvalSummary,
     latestReview,
+    delivery,
     timing,
     outcome
   };
@@ -1114,14 +1122,14 @@ function checkResultLabel(result: WorkflowCheckResult) {
   }
 }
 
-/** 生成运行导出用的实际路径与专项审查汇总，不改变运行状态。 */
+/** 生成运行导出用的交付核对、实际路径、耗时、专项与审批汇总，不改变运行状态。 */
 export function workflowRunAuditMarkdown(run: WorkflowRun, nowMs = Date.now()) {
   const actual = buildActualWorkflowPath(run);
   const checks = summarizeWorkflowChecks(run, nowMs);
   const approvals = summarizeWorkflowApprovals(run);
+  const delivery = workflowDeliveryEvidence(run);
   const timing = workflowRunTiming(run, nowMs);
-  if (!actual.length && !checks.length && !approvals.total) return '';
-  const sections = ['## 运行诊断'];
+  const sections = ['## 运行诊断', workflowDeliveryMarkdown(delivery)];
   sections.push('### 实际执行路径\n\n' + (actual.length ? actual.join(' → ') : '暂无阶段记录'));
   if (timing.totalMs > 0) {
     const slowest = timing.slowestStages[0];

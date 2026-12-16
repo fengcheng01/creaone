@@ -269,3 +269,63 @@ export function workflowDeliveryEvidence(run: WorkflowRun): WorkflowDeliveryEvid
       : `尚有 ${blockers.length} 项依据不满足交付条件，先核对缺失阶段或重新审测。`;
   return { state, label, summary, plan, roles, review, unmerged, blockers };
 }
+
+function markdownCell(value: string) {
+  return value.replace(/\|/gu, '\\|').replace(/\s+/gu, ' ').trim();
+}
+
+function deliveryStateLabel(state: WorkflowDeliveryEvidenceState) {
+  switch (state) {
+    case 'ready': return '交付依据齐全';
+    case 'in-progress': return '形成中';
+    default: return '有缺口';
+  }
+}
+
+function roleStateLabel(state: WorkflowRoleEvidenceState) {
+  switch (state) {
+    case 'delivered': return '已交付';
+    case 'reviewed-no-change': return '复核无需变更';
+    case 'running': return '执行中';
+    default: return '待补齐';
+  }
+}
+
+/** 生成可随运行记录导出的交付核对；不写入凭证以外的审批内容。 */
+export function workflowDeliveryMarkdown(evidence: WorkflowDeliveryEvidence) {
+  const plan = evidence.plan.digest ? `${evidence.plan.label}（凭证 ${evidence.plan.digest}）` : evidence.plan.label;
+  const review = [
+    evidence.review.label,
+    evidence.review.round === undefined ? '' : `第 ${evidence.review.round} 轮`,
+    evidence.review.planVersion === undefined ? '' : `计划 v${evidence.review.planVersion}`,
+    evidence.review.summary.replace(/\s+/gu, ' ').trim(),
+  ].filter(Boolean).join(' · ');
+  const lines = [
+    '### 交付核对',
+    `- 状态：${deliveryStateLabel(evidence.state)}`,
+    `- 结论：${evidence.summary}`,
+    `- 实施计划：${plan}`,
+    `- 有效审测：${review}`,
+  ];
+  if (evidence.roles.length) {
+    lines.push(
+      '',
+      '| 必要角色 | 核对结果 | 依据 | 文件数 |',
+      '| --- | --- | --- | ---: |',
+      ...evidence.roles.map(role =>
+        `| ${role.label} | ${roleStateLabel(role.state)} | ${markdownCell(role.reason)} | ${role.files} |`)
+    );
+  }
+  if (evidence.unmerged.length) {
+    lines.push(
+      '',
+      '#### 尚未合入的改动',
+      ...evidence.unmerged.map(item =>
+        `- ${item.label}：${item.files} 个文件 · ${item.summary.replace(/\s+/gu, ' ').trim()}`)
+    );
+  }
+  if (evidence.blockers.length) {
+    lines.push('', '#### 交付缺口', ...evidence.blockers.map(blocker => `- ${blocker}`));
+  }
+  return lines.join('\n');
+}
