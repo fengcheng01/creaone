@@ -17,7 +17,10 @@ type BrowserEntry = {
   reason: string | null;
   error: string | null;
   interaction: number;
+  windowBlocked: boolean;
 };
+
+const blockedWindowMessage = '新窗口已拦截，请改用当前窗口链接，或复制目标地址后调用 browser_open。';
 
 function configurePartition(partition: Session) {
   partition.setPermissionCheckHandler(() => false);
@@ -119,11 +122,18 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
       webPreferences: { session: partition, contextIsolation: true, sandbox: true, nodeIntegration: false,
         webSecurity: true, webviewTag: false, devTools: false, backgroundThrottling: false },
     });
-    const entry: BrowserEntry = { id, mode, partition, window, revision: 0, reason: null, error: null, interaction: 0 };
+    const entry: BrowserEntry = {
+      id, mode, partition, window, revision: 0, reason: null, error: null, interaction: 0, windowBlocked: false,
+    };
     const contents = window.webContents;
     contexts.set(mode, entry);
     windows.set(id, contexts);
-    contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    contents.setWindowOpenHandler(() => {
+      entry.windowBlocked = true;
+      entry.error = blockedWindowMessage;
+      if (!entry.interaction) emit(entry);
+      return { action: 'deny' };
+    });
     contents.on('will-attach-webview', event => event.preventDefault());
     contents.on('will-frame-navigate', event => { if (!isHttpUrl(event.url)) event.preventDefault(); });
     contents.on('will-redirect', event => { if (!isHttpUrl(event.url)) event.preventDefault(); });
@@ -264,9 +274,14 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
       invalidate(entry);
       return operate(entry, async () => {
         const send = command(entry, entry.revision);
+        entry.windowBlocked = false;
         try {
           await challenge(entry, send);
-          if (!entry.reason) await dispatchBrowserAction(entry.window.webContents, send, action.data, target);
+          if (!entry.reason) {
+            await dispatchBrowserAction(entry.window.webContents, send, action.data, target);
+            await new Promise<void>(resolve => setImmediate(resolve));
+            if (entry.windowBlocked) throw new ApiError(40001, blockedWindowMessage);
+          }
           return state(id, mode, entry);
         } catch (error) {
           emit(entry);

@@ -16,9 +16,43 @@ app.on('web-contents-created', (_event, contents) => {
   contents.on('did-fail-load', (_event, code, description) => console.error('测试页加载失败', code, description));
 });
 const server = createServer((req, res) => {
-  res.setHeader('Content-Type', 'text/html');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
   if (req.url === '/login') return res.end('<input type="password">');
   if (req.url.startsWith('/next')) return res.end('<title>Next</title><button>Back</button>');
+  if (req.url.startsWith('/clicked')) {
+    const which = new URL(req.url, 'http://localhost').searchParams.get('which');
+    return res.end(`<title>Clicked ${which}</title><p>clicked ${which}</p>`);
+  }
+  if (req.url === '/overlap') {
+    return res.end(`<title>Overlap</title><style>
+      body { margin: 0; } .stage { position: relative; width: 360px; height: 180px; }
+      button { position: absolute; top: 20px; height: 60px; }
+      #target-a { left: 20px; width: 160px; }
+      #cover-b { left: 80px; width: 120px; z-index: 2; }
+    </style><div class="stage">
+      <button id="target-a" onclick="location.href='/clicked?which=A'"><span>目标 A</span></button>
+      <button id="cover-b" onclick="location.href='/clicked?which=B'">遮挡 B</button>
+    </div>`);
+  }
+  if (req.url === '/covered') {
+    return res.end(`<title>Covered</title><style>
+      body { margin: 0; } .stage { position: relative; width: 360px; height: 180px; }
+      button { position: absolute; left: 20px; top: 20px; width: 160px; height: 60px; }
+      #cover-b { z-index: 2; }
+    </style><div class="stage">
+      <button id="target-a" onclick="location.href='/clicked?which=A'">目标 A</button>
+      <button id="cover-b" onclick="location.href='/clicked?which=B'">完全遮挡 B</button>
+    </div>`);
+  }
+  if (req.url === '/popup') {
+    return res.end('<title>Popup</title><button onclick="window.open(\'/next\', \'_blank\')">打开新窗口</button>');
+  }
+  if (req.url === '/list') {
+    const buttons = Array.from({ length: 160 }, (_, index) =>
+      `<button>${index === 159 ? '底部操作' : '列表按钮 ' + index}</button>`).join('');
+    return res.end(`<title>Long List</title><style>button { display: block; width: 220px; height: 32px; }</style>
+      ${buttons}<script>window.scrollTo(0, document.body.scrollHeight);</script>`);
+  }
   return res.end('<title>Work</title><form action="/next"><input name="name" aria-label="Name">' +
     '<select name="pick" aria-label="Pick"><option>Uno</option><optgroup disabled><option value="Dos">Disabled</option></optgroup><option value="Dos">Second</option></select><button>Go</button></form>');
 });
@@ -59,6 +93,40 @@ async function verifyBrowserHost() {
   if (clicked.title === 'Next') next.resolve(clicked);
   assert.equal((await next.promise).url, base + '/next?name=Hello&pick=Dos');
   unlisten();
+
+  stage = '重叠目标只点击真实命中点';
+  await host.open('one', 'work', base + '/overlap');
+  observed = await host.observe('one', 'work');
+  const clickedA = Promise.withResolvers();
+  const unlistenClick = host.onStateChanged(state => { if (state.url.startsWith(base + '/clicked')) clickedA.resolve(state); });
+  await host.act('one', 'work', { action: 'click', targetId: observed.elements.find(element => element.name === '目标 A').targetId,
+    observationId: observed.lastObservationId });
+  assert.match((await clickedA.promise).url, /[?&]which=A(?:&|$)/u);
+  unlistenClick();
+
+  stage = '完全遮挡目标时拒绝点击';
+  await host.open('one', 'work', base + '/covered');
+  observed = await host.observe('one', 'work');
+  await assert.rejects(host.act('one', 'work', {
+    action: 'click', targetId: observed.elements.find(element => element.name === '目标 A').targetId,
+    observationId: observed.lastObservationId,
+  }), error => error.code === 40001 && /目标被遮挡/u.test(error.message));
+  assert.equal((await host.observe('one', 'work')).url, base + '/covered');
+
+  stage = '长列表滚动后优先返回视口控件';
+  await host.open('one', 'work', base + '/list');
+  observed = await host.observe('one', 'work');
+  assert.equal(observed.elements.length, 150);
+  assert.ok(observed.elements.some(element => element.name === '底部操作'), JSON.stringify(observed.elements.slice(0, 5)));
+
+  stage = '新窗口请求返回明确错误';
+  await host.open('one', 'work', base + '/popup');
+  observed = await host.observe('one', 'work');
+  const popupButton = observed.elements.find(element => element.name === '打开新窗口');
+  await assert.rejects(host.act('one', 'work', {
+    action: 'click', targetId: popupButton.targetId, observationId: observed.lastObservationId,
+  }), error => error.code === 40001 && /新窗口已拦截/u.test(error.message));
+  assert.equal((await host.observe('one', 'work')).url, base + '/popup');
 
   stage = '人工接管和清理临时分区';
   const ephemeral = await host.open('one', 'ephemeral', base + '/login');

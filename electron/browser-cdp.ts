@@ -13,6 +13,8 @@ type AxNode = {
 type DomNode = { localName: string; attributes?: string[] };
 export type BrowserTarget = { nodeId: number; element: BrowserElementInfo };
 export type SendCommand = <T>(method: string, params?: object) => Promise<T>;
+type Box = NonNullable<BrowserElementInfo['box']>;
+type Viewport = { clientWidth: number; clientHeight: number };
 
 const interactive = new Set(['button', 'link', 'textbox', 'searchbox', 'combobox', 'listbox', 'option', 'checkbox',
   'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'slider', 'spinbutton', 'treeitem']);
@@ -53,28 +55,49 @@ async function bounds(send: SendCommand, backendNodeId: number) {
   return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y };
 }
 
+async function mapInBatches<T, R>(items: T[], size: number, run: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const results: R[] = [];
+  for (let index = 0; index < items.length; index += size) {
+    results.push(...await Promise.all(items.slice(index, index + size).map((item, offset) => run(item, index + offset))));
+  }
+  return results;
+}
+
+function inViewport(box: Box | undefined, viewport: Viewport) {
+  return Boolean(box && box.width > 0 && box.height > 0 &&
+    box.x < viewport.clientWidth && box.x + box.width > 0 &&
+    box.y < viewport.clientHeight && box.y + box.height > 0);
+}
+
 export async function collectTargets(send: SendCommand, observationId: string) {
   const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
-  const targets = new Map<string, BrowserTarget>();
-  const candidates = nodes.filter(node => !node.ignored && node.backendDOMNodeId && interactive.has(node.role?.value ?? '')).slice(0, 150);
-  await Promise.all(candidates.map(async (ax, index) => {
-    const backendNodeId = ax.backendDOMNodeId!;
-    const targetId = observationId + ':' + (index + 1);
+  const candidates = nodes.filter(node => !node.ignored && node.backendDOMNodeId && interactive.has(node.role?.value ?? ''));
+  const metrics = await send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics').catch(() => undefined);
+  const measured = metrics
+    ? await mapInBatches(candidates, 24, async ax => {
+      const backendNodeId = ax.backendDOMNodeId!;
+      const box = await bounds(send, backendNodeId).catch(() => undefined);
+      return { ax, backendNodeId, box, visible: inViewport(box, metrics.cssVisualViewport) };
+    })
+    : candidates.map(ax => ({ ax, backendNodeId: ax.backendDOMNodeId!, box: undefined, visible: false }));
+  const ordered = [...measured.filter(item => item.visible), ...measured.filter(item => !item.visible)].slice(0, 150);
+  const items = await mapInBatches(ordered, 24, async ({ ax, backendNodeId, box }, index) => {
     try {
-      const [{ node }, box] = await Promise.all([
+      const [{ node }, finalBox] = await Promise.all([
         send<{ node: DomNode }>('DOM.describeNode', { backendNodeId }),
-        bounds(send, backendNodeId).catch(() => undefined),
+        box ? Promise.resolve(box) : bounds(send, backendNodeId).catch(() => undefined),
       ]);
+      const targetId = observationId + ':' + (index + 1);
       const element: BrowserElementInfo = { targetId, role: ax.role!.value!, name: (ax.name?.value ?? '').slice(0, 256), tag: node.localName };
       if (ax.properties?.some(property => property.name === 'disabled' && property.value.value === true)) element.disabled = true;
-      if (box) element.box = box;
+      if (finalBox) element.box = finalBox;
       return { nodeId: backendNodeId, element };
     } catch {
       return undefined;
     }
-  })).then(items => {
-    for (const target of items) if (target) targets.set(target.element.targetId, target);
   });
+  const targets = new Map<string, BrowserTarget>();
+  for (const target of items) if (target) targets.set(target.element.targetId, target);
   return targets;
 }
 
@@ -132,6 +155,58 @@ async function selectOption(send: SendCommand, backendNodeId: number, text: stri
   }
 }
 
+function clickPoints(box: Box, viewport: Viewport) {
+  const left = Math.max(0, box.x);
+  const top = Math.max(0, box.y);
+  const right = Math.min(viewport.clientWidth, box.x + box.width);
+  const bottom = Math.min(viewport.clientHeight, box.y + box.height);
+  if (right - left < 1 || bottom - top < 1) return [];
+  const ratios = [0.5, 0.25, 0.75, 0.1, 0.9];
+  return ratios.flatMap((fy, yIndex) => ratios.map((fx, xIndex) => ({
+    x: left + (right - left) * fx,
+    y: top + (bottom - top) * fy,
+    distance: (fx - 0.5) ** 2 + (fy - 0.5) ** 2,
+    order: yIndex * ratios.length + xIndex,
+  }))).sort((a, b) => a.distance - b.distance || a.order - b.order)
+    .map(({ x, y }) => ({ x, y }));
+}
+
+async function pointHitsTarget(send: SendCommand, backendNodeId: number, point: { x: number; y: number }) {
+  let targetObjectId: string | undefined;
+  try {
+    const target = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
+    targetObjectId = target.object.objectId;
+    if (!targetObjectId) return false;
+    const { result } = await send<{ result: { value?: boolean } }>('Runtime.callFunctionOn', {
+      objectId: targetObjectId,
+      arguments: [{ value: point.x }, { value: point.y }],
+      returnByValue: true,
+      functionDeclaration: `function (x, y) {
+        if (!this.isConnected) return false;
+        const root = this.getRootNode();
+        const scope = root && typeof root.elementFromPoint === 'function' ? root : this.ownerDocument;
+        if (!scope || typeof scope.elementFromPoint !== 'function') return false;
+        const hit = scope.elementFromPoint(x, y);
+        if (!hit) return false;
+        if (hit === this || this.contains(hit)) return true;
+        const path = typeof hit.composedPath === 'function' ? hit.composedPath() : [];
+        if (path.includes(this)) return true;
+        let current = hit;
+        while (current) {
+          if (current === this) return true;
+          current = current.assignedSlot || current.parentNode || current.host || null;
+        }
+        return false;
+      }`,
+    });
+    return result.value === true;
+  } catch {
+    return false;
+  } finally {
+    if (targetObjectId) await send('Runtime.releaseObject', { objectId: targetObjectId }).catch(() => {});
+  }
+}
+
 export async function dispatchBrowserAction(contents: WebContents, send: SendCommand, action: BrowserAction, target?: BrowserTarget) {
   const { nodeId: backendNodeId, element } = target ?? {};
   if (action.targetId && (!backendNodeId || element?.disabled)) throw new ApiError(40001, '观察中没有可操作的目标元素');
@@ -159,7 +234,16 @@ export async function dispatchBrowserAction(contents: WebContents, send: SendCom
     await send('DOM.scrollIntoViewIfNeeded', { backendNodeId });
     const { x, y, width, height } = await bounds(send, backendNodeId);
     if (width <= 0 || height <= 0) throw new ApiError(40001, '目标元素不可见');
-    const mouse = { x: x + width / 2, y: y + height / 2, button: 'left', clickCount: 1 };
+    const { cssVisualViewport } = await send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics');
+    let clickPoint: { x: number; y: number } | undefined;
+    for (const point of clickPoints({ x, y, width, height }, cssVisualViewport)) {
+      if (await pointHitsTarget(send, backendNodeId, point)) {
+        clickPoint = point;
+        break;
+      }
+    }
+    if (!clickPoint) throw new ApiError(40001, '目标被遮挡，未执行点击');
+    const mouse = { x: clickPoint.x, y: clickPoint.y, button: 'left', clickCount: 1 };
     await send('Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed', buttons: 1 });
     await send('Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased', buttons: 0 });
     return;
