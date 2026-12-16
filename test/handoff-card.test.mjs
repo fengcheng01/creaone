@@ -359,6 +359,51 @@ test('普通对话之后的纯编排报告不沿用上一条助手回复的轮�
   ]);
 });
 
+test('纯编排输入附件按来源运行展示，确认后可还原为原附件引用', () => {
+  const uploadedId = 'a'.repeat(24);
+  const origins = [{
+    runId: 'run-files', turnId: 'wf-files', name: '全栈闭环', prompt: '按附件实现功能',
+    attachments: [
+      { source: 'uploaded', kind: 'file', name: '需求.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size: 2_048, id: uploadedId, sha256: 'x' },
+      { source: 'workspace', kind: 'file', name: 'docs/spec.md', mime: 'text/markdown', size: 128,
+        path: 'docs/spec.md', sha256: 'y' },
+    ],
+  }];
+  const workflowEvents = [{
+    seq: 1, type: 'assistant_message',
+    payload: { turnId: 'wf-files', sourceKind: 'workflow', workflowRunId: 'run-files', content: '编排完成。' },
+  }];
+  const card = buildSessionHandoffCard('session-1', 'codex', workflowEvents, [], origins);
+  assert.equal(card.attachments.length, 2);
+  assert.deepEqual(card.attachments.map(item => [item.round, item.name, item.sourceRunId, item.sourceLabel]), [
+    [1, '需求.docx', 'run-files', '编排「全栈闭环」'],
+    [1, 'spec.md', 'run-files', '编排「全栈闭环」'],
+  ]);
+
+  const uploaded = resolveHandoffSelection(workflowEvents, {
+    harnessId: 'claude-code', kind: 'attachment', sourceSeq: 1, attachmentId: card.attachments[0].id,
+  }, origins);
+  assert.equal(uploaded.kind, 'attachment');
+  assert.equal(uploaded.round, 1);
+  assert.equal(uploaded.payload.workflowRunId, 'run-files');
+  assert.equal(uploaded.payload.attachment.id, uploadedId);
+  assert.match(uploaded.label, /编排「全栈闭环」附件「需求\.docx」/u);
+  const storedUploaded = {
+    id: 'selection-file', sessionId: 'session-1', harnessId: 'claude-code',
+    ...uploaded, status: 'pending', createdAt: '2026-12-16T00:00:00.000Z',
+  };
+  assert.deepEqual(selectedHandoffAttachments([storedUploaded]), [
+    { selectionId: 'selection-file', input: { kind: 'file', id: uploadedId } },
+  ]);
+
+  const workspace = resolveHandoffSelection(workflowEvents, {
+    harnessId: 'claude-code', kind: 'attachment', sourceSeq: 1, attachmentId: card.attachments[1].id,
+  }, origins);
+  assert.equal(workspace.payload.attachment.path, 'docs/spec.md');
+  assert.equal(workspace.payload.attachment.id, '');
+});
+
 function cardAttachmentId(seq) {
   return buildSessionHandoffCard('session-1', 'codex', events, [])
     .attachments.find(item => item.seq === seq).id;

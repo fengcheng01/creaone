@@ -2,7 +2,7 @@ import { attachmentIdPattern } from '../../shared/contract.ts';
 import { redactSensitiveText } from '../../shared/redaction.ts';
 import type {
   AttachmentInput, AttachmentMeta, HistoryEvent, SessionHandoffAttachment, SessionHandoffCard,
-  SessionHandoffCodeReference, SessionHandoffExcerpt, SessionHandoffSelection,
+  SessionHandoffCodeReference, SessionHandoffExcerpt, SessionHandoffSelection, WorkflowAttachmentRef,
 } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 import type { StoredHandoffSelection } from '../../storage/db.ts';
@@ -21,12 +21,14 @@ export type WorkflowReportOrigin = {
   runId: string;
   turnId: string;
   name: string;
+  prompt?: string;
+  attachments?: readonly WorkflowAttachmentRef[];
 };
 
 function workflowReportIdentity(
   event: HistoryEvent,
   origins: readonly WorkflowReportOrigin[],
-): { runId?: string; label: string } | undefined {
+): { runId?: string; label: string; origin?: WorkflowReportOrigin } | undefined {
   if (event.type !== 'assistant_message') return undefined;
   const explicit = string(event.payload.workflowRunId);
   const turnId = string(event.payload.turnId);
@@ -36,7 +38,12 @@ function workflowReportIdentity(
   return {
     ...(origin?.runId || explicit ? { runId: origin?.runId ?? explicit } : {}),
     label: origin?.name ? '编排「' + origin.name + '」' : '多 Agent 编排',
+    ...(origin ? { origin } : {}),
   };
+}
+
+function workflowAttachmentPublicId(runId: string, index: number) {
+  return 'workflow:' + runId + ':' + index;
 }
 
 export type HandoffConfirmInput =
@@ -290,6 +297,22 @@ export function buildSessionHandoffCard(
           sourceLabel: workflowReport.label,
         });
         addCodeReferences(content, 'assistant', workflowReport);
+        const origin = workflowReport.origin;
+        if (origin && workflowReport.runId) {
+          for (const [index, ref] of (origin.attachments ?? []).entries()) {
+            const name = attachmentName(ref.name);
+            if (!name) continue;
+            const uploadedId = ref.source === 'uploaded' && ref.id && attachmentIdPattern.test(ref.id) ? ref.id : undefined;
+            attachments.push({
+              id: workflowAttachmentPublicId(workflowReport.runId, index),
+              ...(uploadedId ? { attachmentId: uploadedId } : {}),
+              seq: event.seq, ...(turnId ? { turnId } : {}), round,
+              kind: ref.kind, name, mime: attachmentMime(ref.mime), size: positiveInteger(ref.size),
+              sourcePrompt: compact(origin.prompt || workflowReport.label, 120),
+              sourceRunId: workflowReport.runId, sourceLabel: workflowReport.label,
+            });
+          }
+        }
       }
       continue;
     }
@@ -353,6 +376,25 @@ function findAttachment(events: HistoryEvent[], seq: number, id: string) {
   return match ? { event, round, match } : undefined;
 }
 
+function findWorkflowAttachment(
+  events: HistoryEvent[],
+  seq: number,
+  id: string,
+  origins: readonly WorkflowReportOrigin[],
+) {
+  const event = events.find(item => item.seq === seq && item.type === 'assistant_message');
+  if (!event) return undefined;
+  const report = workflowReportIdentity(event, origins);
+  const origin = report?.origin;
+  if (!report || !origin) return undefined;
+  const index = (origin.attachments ?? []).findIndex((_, position) => workflowAttachmentPublicId(origin.runId, position) === id);
+  const ref = index >= 0 ? origin.attachments?.[index] : undefined;
+  if (!ref) return undefined;
+  const name = attachmentName(ref.name);
+  if (!name) return undefined;
+  return { event, round: roundAt(events, seq, origins), ref, name, runId: origin.runId, label: report.label, prompt: origin.prompt };
+}
+
 /**
  * 校验并解析用户明确确认的交接项。摘录必须来自所选历史事件，不能借卡片注入任意文本。
  */
@@ -363,6 +405,31 @@ export function resolveHandoffSelection(
 ): Omit<StoredHandoffSelection, 'id' | 'sessionId' | 'harnessId' | 'status' | 'createdAt'> {
   if (input.kind === 'attachment') {
     const found = findAttachment(events, input.sourceSeq, input.attachmentId);
+    if (!found) {
+      const workflowFound = findWorkflowAttachment(events, input.sourceSeq, input.attachmentId, workflowOrigins);
+      if (workflowFound) {
+        const { event, round, ref, name, runId, label, prompt } = workflowFound;
+        const meta: AttachmentMeta = {
+          id: ref.source === 'uploaded' && ref.id ? ref.id : '', kind: ref.kind, name,
+          mime: attachmentMime(ref.mime), size: positiveInteger(ref.size),
+          ...(ref.source === 'workspace' && ref.path ? { path: ref.path } : {}),
+        };
+        const size = meta.size > 0
+          ? (meta.size >= 1024 * 1024 ? (meta.size / 1024 / 1024).toFixed(1) + ' MB'
+            : meta.size >= 1024 ? Math.round(meta.size / 1024) + ' KB' : meta.size + ' B')
+          : '';
+        return {
+          kind: 'attachment', sourceSeq: event.seq, round,
+          ...(string(event.payload.turnId) ? { sourceTurnId: string(event.payload.turnId) } : {}),
+          label: '第 ' + round + ' 轮 · ' + label + '附件「' + name + '」',
+          preview: [meta.kind === 'image' ? '图片' : '文件', meta.mime, size].filter(Boolean).join(' · '),
+          payload: {
+            attachment: meta, workflowRunId: runId,
+            ...(prompt ? { workflowPrompt: prompt } : {}),
+          },
+        };
+      }
+    }
     if (!found) throw new ApiError(40401, '未找到要交接的旧附件，请刷新交接卡后重试');
     const { event, round, match } = found;
     const name = match.name;

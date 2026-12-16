@@ -1707,6 +1707,9 @@ export interface SessionHandoffAttachment {
   mime: string;
   size: number;
   sourcePrompt: string;
+  /** 来源为编排输入附件时关联的运行与展示名称。 */
+  sourceRunId?: string;
+  sourceLabel?: string;
 }
 
 export interface SessionHandoffExcerpt {

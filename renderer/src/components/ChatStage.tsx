@@ -542,7 +542,7 @@ const HarnessSwitchedCard: React.FC<{
                             }}
                           >
                             <span className="handoff-candidate-title">
-                              第 {item.round} 轮 · {item.name}
+                              第 {item.round} 轮 · {item.sourceLabel ? `${item.sourceLabel} · ` : ""}{item.name}
                             </span>
                             <span className="handoff-candidate-meta">
                               {[item.kind === "image" ? "图片" : "文件", item.mime, formatHandoffBytes(item.size)].filter(Boolean).join(" · ")}
@@ -646,7 +646,9 @@ const HarnessSwitchedCard: React.FC<{
                 {candidate && (
                   <div className="handoff-confirm-box">
                     {candidate.kind === "attachment" && (
-                      <strong>确认交接第 {candidate.item.round} 轮附件「{candidate.item.name}」？</strong>
+                      <strong>
+                        确认交接第 {candidate.item.round} 轮{candidate.item.sourceLabel ? `「${candidate.item.sourceLabel}」` : ""}附件「{candidate.item.name}」？
+                      </strong>
                     )}
                     {candidate.kind === "excerpt" && (
                       <strong>

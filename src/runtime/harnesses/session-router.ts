@@ -172,6 +172,7 @@ export class SessionRouter {
     const names: Record<string, string> = { full: '全栈闭环', frontend_only: '仅前端', backend_only: '仅后端', review_only: '仅审测修复' };
     return this.store.workflowRuns(sessionId).map(run => ({
       runId: run.id, turnId: run.turnId, name: run.graphSnapshot?.name ?? names[run.mode] ?? '多 Agent 编排',
+      prompt: run.prompt, attachments: run.attachments ?? [],
     }));
   }
 
