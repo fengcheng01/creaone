@@ -1659,6 +1659,14 @@ export class Store extends DatabaseConnection {
     });
   }
 
+  hasExternalTurnStarted(sessionId: string) {
+    return Boolean(this.get(`SELECT 1 AS found FROM events
+      WHERE session_id=? AND type='turn_started' AND json_valid(payload_json)
+        AND json_extract(payload_json,'$.harnessId') IS NOT NULL
+        AND json_extract(payload_json,'$.harnessId') <> ?
+      LIMIT 1`, sessionId, NATIVE_HARNESS));
+  }
+
   sentAttachmentIds(sessionId: string): Set<string> {
     const rows = this.all<{ id: string }>(
       `SELECT DISTINCT attachment.value ->> 'id' AS id

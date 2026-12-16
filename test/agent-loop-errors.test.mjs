@@ -366,3 +366,31 @@ test('仅本轮必发内容超过模型窗口时不调用上游并返回明确�
   assert.match(terminal.data.message, /目标模型上下文不足/u);
   assert.equal(model.doStreamCalls.length, 0);
 });
+
+test('内置单次对话只读取轻量历史投影，不再加载或解析完整大工具输出', { timeout: 10_000 }, async t => {
+  const model = new MockLanguageModelV3({ doStream: [textResponse()] });
+  const fixture = setup(t, model);
+  const { agent, session, store, emitter } = fixture;
+  store.append(session.id, 'user', 'user_message', { content: '保留的旧需求', turnId: 'old' });
+  store.append(session.id, 'tool', 'tool_result', {
+    toolName: 'read_file', ok: true, summary: '读取大文件', output: '不应载入'.repeat(60_000),
+  });
+  store.append(session.id, 'tool', 'tool_result', {
+    toolName: 'run_project_action', ok: true, summary: '验证通过', output: { summary: '验证通过', raw: '不应载入'.repeat(60_000) },
+  });
+  const projected = store.conversationEvents(session.id);
+  assert.ok(JSON.stringify(projected).length < 2_000);
+  assert.match(JSON.stringify(projected), /保留的旧需求/u);
+  assert.doesNotMatch(JSON.stringify(projected), /不应载入/u);
+
+  let fullReads = 0;
+  store.events = () => {
+    fullReads++;
+    throw new Error('内置轮次不应读取完整事件');
+  };
+  const done = once(emitter, 'terminal', { signal: AbortSignal.timeout(5000) });
+  agent.start(session.id, { content: '继续' });
+  const [terminal] = await done;
+  assert.equal(terminal.type, 'turn_completed');
+  assert.equal(fullReads, 0);
+});

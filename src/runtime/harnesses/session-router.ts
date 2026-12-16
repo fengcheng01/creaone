@@ -4,7 +4,7 @@ import { fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath 
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentInput, AttachmentMeta, HandoffFallbackReason, HarnessId, HarnessSwitchedPayload, Input, Publish, RevertCheckpointInput,
-  Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents, SwitchSessionHarnessInput, SwitchSessionHarnessResult,
+  HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents, SwitchSessionHarnessInput, SwitchSessionHarnessResult,
 } from '../../shared/contract.ts';
 import { ApiError, apiError } from '../../shared/errors.ts';
 import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
@@ -137,14 +137,14 @@ export class SessionRouter {
   handoffCard(id: string, harnessId: HarnessId): SessionHandoffCard {
     this.store.session(id);
     this.registry.get(harnessId);
-    return buildSessionHandoffCard(id, harnessId, this.store.events(id),
+    return buildSessionHandoffCard(id, harnessId, this.store.conversationEvents(id),
       this.store.pendingHandoffSelections(id, harnessId));
   }
 
   confirmHandoff(id: string, input: Input<'handoffConfirm'>): SessionHandoffCard {
     this.store.session(id);
     this.registry.get(input.harnessId);
-    const events = this.store.events(id);
+    const events = this.store.conversationEvents(id);
     const resolved = resolveHandoffSelection(events, input);
     const selection: StoredHandoffSelection = {
       id: randomUUID(), sessionId: id, harnessId: input.harnessId,
@@ -160,7 +160,7 @@ export class SessionRouter {
     this.store.session(id);
     this.registry.get(input.harnessId);
     this.store.cancelPendingHandoffSelection(id, input.harnessId, input.id);
-    return buildSessionHandoffCard(id, input.harnessId, this.store.events(id),
+    return buildSessionHandoffCard(id, input.harnessId, this.store.conversationEvents(id),
       this.store.pendingHandoffSelections(id, input.harnessId));
   }
 
@@ -178,7 +178,7 @@ export class SessionRouter {
     if (this.isActive(id)) throw busy();
   }
 
-  private switching(session: Session, target: HarnessId, modelId: string, history: ReturnType<Store['events']>,
+  private switching(session: Session, target: HarnessId, modelId: string, history: HistoryEvent[],
     handoffMode = this.handoff.mode(session, this.binding(session.id, target, history), history)): HarnessSwitchedPayload | undefined {
     const fromHarness = session.activeHarness ?? NATIVE_HARNESS;
     if (fromHarness === target) return;
@@ -188,11 +188,11 @@ export class SessionRouter {
     };
   }
 
-  private binding(id: string, harness: HarnessId, history: ReturnType<Store['events']>) {
+  private binding(id: string, harness: HarnessId, history: HistoryEvent[]) {
     const current = this.store.harnessBinding(id, harness);
     if (current || harness !== NATIVE_HARNESS || !history.some(event => event.type === 'user_message')) return current;
     // 旧版会话的内置历史直接从事件重建，无需再作为交接文本注入一次。
-    if (!history.some(event => event.type === 'turn_started' && event.payload.harnessId && event.payload.harnessId !== NATIVE_HARNESS)) {
+    if (!this.store.hasExternalTurnStarted(id)) {
       return { externalSessionId: id, lastSyncedSeq: history.at(-1)!.seq };
     }
   }
@@ -209,7 +209,7 @@ export class SessionRouter {
 
   handoffOptions(id: string): SessionHandoffOption[] {
     const session = this.store.session(id);
-    const history = this.store.events(id);
+    const history = this.store.conversationEvents(id);
     return this.registry.ids().map(harnessId => ({
       harnessId,
       mode: this.handoff.mode(session, this.binding(id, harnessId, history), history),
@@ -229,7 +229,7 @@ export class SessionRouter {
       modelId = selection.id;
       providerId = selection.provider.id;
     }
-    const event = this.switching(session, input.harnessId, modelId, this.store.events(id));
+    const event = this.switching(session, input.harnessId, modelId, this.store.conversationEvents(id));
     const next = this.store.transaction(() => this.saveSelection(session, input.harnessId, modelId, providerId, event));
     if (event) this.publish('harness_switched', event);
     return { session: next, switched: Boolean(event), fromHarness: session.activeHarness ?? NATIVE_HARNESS, toHarness: input.harnessId };
@@ -252,7 +252,7 @@ export class SessionRouter {
     const { rootPath } = this.store.workspace(session.workspaceId);
     const repo = session.workspaceKind === 'coding' && rootPath ? detectGitRepo(rootPath) : null;
     if (repo && this.repos.has(repo)) throw new ApiError(40301, '该 Git 工作区已有进行中的轮次或回滚操作');
-    const history = this.store.events(id);
+    const history = this.store.conversationEvents(id);
     const binding = this.binding(id, target, history);
     const controller = new AbortController();
     const turnId = randomUUID();
@@ -505,7 +505,7 @@ export class SessionRouter {
           approve: () => false,
           emit: () => {},
         },
-          { controller, onAccept, beforeTurn, afterTurn,
+          { controller, onAccept, beforeTurn, afterTurn, history,
             orchestration: this.orchestrator && adapter.capabilities.canBeMaster ? { engine: this.orchestrator, context } : undefined });
       }
     } catch (error) {

@@ -106,6 +106,8 @@ interface ActiveTurn {
 export interface NativeTurnOptions {
   turnId?: string;
   controller?: AbortController;
+  /** 路由层已投影的轻量历史，避免内置轮次再次读取完整工具日志。 */
+  history?: HistoryEvent[];
   onAccept?: (message: Omit<StreamEvents['user_message'], 'sessionId'>) => void;
   handoffPrefix?: string;
   beforeTurn?: () => Promise<string | undefined>;
@@ -282,7 +284,7 @@ export class AgentLoop {
     if (this.active.has(sessionId)) throw new ApiError(40301, '请先结束当前轮次');
     let session = this.store.session(sessionId);
     const model = this.models.select(input.providerId, input.modelId);
-    const past = this.store.events(sessionId);
+    const past = options.history ?? this.store.conversationEvents(sessionId);
     const turnId = options.turnId ?? randomUUID();
     const controller = options.controller ?? new AbortController();
     const root = this.store.workspace(session.workspaceId).rootPath;
