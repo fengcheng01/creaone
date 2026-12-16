@@ -214,6 +214,11 @@ test('规划拒绝、契约冲突、重复问题与达到轮次上限均生成�
   const rejected = await f.latest(terminal);
   assert.equal(rejected.haltReason, 'user_rejected');
   assert.match(rejected.finalReportMd, /拒绝/);
+  const blockedRetry = await f.api(f.workflow + planned.id + '/stages/frontend/retry', 'POST', {});
+  assert.equal(blockedRetry.code, 0, blockedRetry.message);
+  assert.match(blockedRetry.data.retryError, /尚未获得批准/u);
+  assert.equal(blockedRetry.data.run.haltReason, 'user_rejected');
+  assert.equal(existsSync(join(f.root, 'frontend.txt')), false);
   for (const [prompt, maxReviewRounds, haltReason] of [
     ['契约冲突', 3, 'contract_conflict'], ['重复问题', 3, 'repeated_error'], ['轮次上限', 1, 'max_rounds_exceeded'],
   ]) {
@@ -438,7 +443,9 @@ test('继续运行与重跑审测阶段遇到无效审测 JSON 时同样原地�
   assert.equal(retried.data.run.status, 'completed');
   assert.equal(retried.data.retryError, null);
   assert.deepEqual(sequence, ['[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
-  assert.deepEqual(retried.data.run.reviews.map(item => item.passed), [false, true, true]);
+  assert.deepEqual(retried.data.run.reviews.map(item => item.passed), [false, true]);
+  assert.equal(retried.data.run.reviewAttempts?.length, 1);
+  assert.equal(retried.data.run.reviewAttempts?.[0].passed, true);
   // 连续两次无效：以明确错误结束，不追加假日志轮次，也不派发返工。
   sequence.length = 0;
   alwaysInvalid = true;
@@ -448,7 +455,7 @@ test('继续运行与重跑审测阶段遇到无效审测 JSON 时同样原地�
   assert.equal(failed.data.run.status, 'completed');
   assert.equal(failed.data.run.errorMessage, null);
   assert.match(failed.data.retryError, /审测代理未输出有效的审测 JSON 结果/u);
-  assert.deepEqual(failed.data.run.reviews.map(item => item.passed), [false, true, true]);
+  assert.deepEqual(failed.data.run.reviews.map(item => item.passed), [false, true]);
   assert.equal(failed.data.run.stages.filter(stage => stage.phase === 'reviewing').at(-1).status, 'failed');
   assert.deepEqual(sequence, ['[reviewing/reviewer/2]', '[reviewing/reviewer/2]']);
 });
@@ -509,6 +516,7 @@ test('继续或重跑进行中可以中止且请求会返回，关闭运行时�
   const aborted = await abort();
   assert.notEqual(aborted, null, '继续运行期间的中止请求没有返回');
   assert.equal(aborted.data.aborted, true);
+  assert.ok(!(await f.api(f.path + '/tasks')).data.some(task => task.status === 'running'), '继续停止后仍有 Worker 运行');
   hold.resolve(review());
   assert.equal((await continuing).data.status, 'cancelled');
 
@@ -519,6 +527,7 @@ test('继续或重跑进行中可以中止且请求会返回，关闭运行时�
   const retriedAbort = await abort();
   assert.notEqual(retriedAbort, null, '重跑期间的中止请求没有返回');
   assert.equal(retriedAbort.data.aborted, true);
+  assert.ok(!(await f.api(f.path + '/tasks')).data.some(task => task.status === 'running'), '重跑停止后仍有 Worker 运行');
   hold.resolve(review());
   const retried = await retrying;
   assert.equal(retried.code, 0, retried.message);
@@ -558,6 +567,146 @@ test('重跑在标记运行中时写库失败，不会把会话留在有活跃�
   failures = Infinity;
   await assert.rejects(pipeline.retryStage(run.id, 'reviewer'), /disk full/u);
   assert.equal(pipeline.hasActiveRun(sessionId), false);
+});
+
+test('手动重跑审测发现重大问题后撤销旧通过结论并暂停交付', { timeout: 30000 }, async t => {
+  let failing = false;
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      return toolCount ? '已写入' : [['write_file', { path: 'frontend.txt', content: '实现内容' }]];
+    }
+    if (task.startsWith('[reviewing/')) return failing ? review(issue('backend', '手动复查发现重大问题')) : review();
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const { data: started } = await f.launch('重跑审测覆盖旧结论', { mode: 'full' });
+  const done = await f.latest(run => run.id === started.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+
+  failing = true;
+  const retried = await f.api(f.workflow + started.id + '/stages/reviewer/retry', 'POST', {});
+  assert.equal(retried.code, 0, retried.message);
+  assert.equal(retried.data.run.status, 'halted');
+  assert.equal(retried.data.run.haltReason, 'review_not_passed');
+  assert.doesNotMatch(retried.data.run.finalReportMd, /流水线完成，审测通过/u);
+  assert.deepEqual(retried.data.run.reviews.map(item => item.passed), [false]);
+  assert.equal(retried.data.run.reviewAttempts?.length, 1);
+  assert.equal(retried.data.run.reviewAttempts?.[0].passed, true);
+});
+
+test('计划批准写库失败可原样重试，发布事件失败也不阻止唤醒执行', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-approval-failure-'));
+  const store = new Store(home);
+  t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const run = store.createWorkflowRun({
+    sessionId, workspaceId: PERSONAL_WORKSPACE_ID, turnId: 'turn-approval', mode: 'full', prompt: '批准失败回归',
+    status: 'awaiting_approval', currentPhase: 'awaiting_approval', maxRounds: 1,
+    profileSnapshot: { ...store.orchestrationProfile(), requirePlanApproval: true },
+    graphSnapshot: undefined, activeEdgeIds: [], loopTriggered: false,
+  });
+  const publishFailure = new Error('event stream unavailable');
+  const pipeline = new WorkflowPipelineEngine({
+    store, orchestrator: {}, assertSessionIdle: () => {}, registry: { has: () => true },
+    publish: () => { throw publishFailure; },
+  });
+  const approval = Promise.withResolvers();
+  const execution = {
+    run, context: { sessionId, turnId: run.turnId, masterHarness: PERSONAL_WORKSPACE_ID, depth: 0 },
+    controller: new AbortController(), approval, done: Promise.withResolvers(),
+  };
+  pipeline.active.set(sessionId, execution);
+  const updateWorkflowRun = store.updateWorkflowRun.bind(store);
+  let failOnce = true;
+  store.updateWorkflowRun = (id, patch) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('injected approval write failure');
+    }
+    return updateWorkflowRun(id, patch);
+  };
+
+  await assert.rejects(pipeline.approve(run.id, { decision: 'approve' }), /injected approval write failure/u);
+  assert.equal(pipeline.active.get(sessionId)?.approval, approval);
+  assert.equal(store.workflowRun(run.id).status, 'awaiting_approval');
+
+  const approved = await pipeline.approve(run.id, { decision: 'approve' });
+  assert.equal(approved.status, 'implementing');
+  assert.equal(approved.planApproval?.version, 0);
+  assert.equal(pipeline.active.get(sessionId)?.approval, undefined);
+  pipeline.active.delete(sessionId);
+});
+
+test('整轮回滚只恢复已归属的工具写入，执行期间人工另存的文件会保留并列出', { timeout: 30000 }, async t => {
+  const f = await fixture(t, ({ toolCount }) => {
+    if (!toolCount) {
+      writeFileSync(join(f.root, 'manual.txt'), '用户执行期间新建的草稿\n');
+      writeFileSync(join(f.root, 'shared.txt'), '用户执行期间编辑的内容\n');
+      return [['write_file', { path: 'in.txt', content: '模型写入\n' }]];
+    }
+    return '已完成';
+  });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  writeFileSync(join(f.root, 'shared.txt'), '任务开始前的内容\n');
+  const sent = await f.api(f.path + '/messages', 'POST', {
+    content: '写一个文件', harnessId: 'creaone-native', modelId: 'primary',
+  });
+  assert.equal(sent.code, 0, sent.message);
+  let checkpoint;
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    checkpoint = (await f.api(f.path + '/checkpoints')).data?.find(item => item.turnId === sent.data.turnId);
+    if (checkpoint) break;
+    await delay(20);
+  }
+  assert.ok(checkpoint, '普通对话没有生成检查点');
+
+  const reverted = await f.api(f.path + '/turns/' + sent.data.turnId + '/revert', 'POST', {});
+  assert.equal(reverted.code, 0, reverted.message);
+  assert.equal(reverted.data.reverted, true);
+  assert.deepEqual(reverted.data.revertedFiles, ['in.txt']);
+  assert.deepEqual(reverted.data.skippedFiles, [
+    { filePath: 'manual.txt', reason: 'unowned' },
+    { filePath: 'shared.txt', reason: 'unowned' },
+  ]);
+  assert.equal(reverted.data.partial, true);
+  assert.equal(existsSync(join(f.root, 'in.txt')), false);
+  assert.equal(readFileSync(join(f.root, 'manual.txt'), 'utf8'), '用户执行期间新建的草稿\n');
+  assert.equal(readFileSync(join(f.root, 'shared.txt'), 'utf8'), '用户执行期间编辑的内容\n');
+});
+
+test('同轮普通文件与被 Git 忽略文件由普通快照一起回滚', { timeout: 30000 }, async t => {
+  const f = await fixture(t, ({ toolCount }) => toolCount ? '已完成' : [
+    ['write_file', { path: 'tracked.txt', content: '普通文件\n' }],
+    ['write_file', { path: 'ignored.txt', content: '忽略文件\n' }],
+  ]);
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  writeFileSync(join(f.root, '.gitignore'), 'ignored.txt\n');
+  const sent = await f.api(f.path + '/messages', 'POST', {
+    content: '同时写普通文件和忽略文件', harnessId: 'creaone-native', modelId: 'primary',
+  });
+  assert.equal(sent.code, 0, sent.message);
+  const deadline = Date.now() + 10_000;
+  let checkpoint;
+  while (Date.now() < deadline) {
+    const snapshots = (await f.api(f.path + '/snapshots')).data ?? [];
+    checkpoint = (await f.api(f.path + '/checkpoints')).data?.find(item => item.turnId === sent.data.turnId);
+    if (checkpoint && snapshots.some(item => item.turnId === sent.data.turnId && item.filePath === 'ignored.txt')) break;
+    await delay(20);
+  }
+  assert.ok(checkpoint, '普通对话没有生成检查点');
+  assert.ok(existsSync(join(f.root, 'tracked.txt')));
+  assert.ok(existsSync(join(f.root, 'ignored.txt')));
+
+  const reverted = await f.api(f.path + '/turns/' + sent.data.turnId + '/revert', 'POST', {});
+  assert.equal(reverted.code, 0, reverted.message);
+  assert.equal(reverted.data.reverted, true);
+  assert.ok(reverted.data.revertedFiles.includes('tracked.txt'));
+  assert.ok(reverted.data.revertedFiles.includes('ignored.txt'));
+  assert.equal(existsSync(join(f.root, 'tracked.txt')), false);
+  assert.equal(existsSync(join(f.root, 'ignored.txt')), false);
 });
 
 test('继续不会执行任何阶段时明确报错且不重复落账；聊天轮次进行中不得重跑阶段或继续', { timeout: 30000 }, async t => {

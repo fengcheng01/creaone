@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { relative, resolve, sep } from 'node:path';
 import { fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
@@ -370,6 +370,7 @@ export class SessionRouter {
       (adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp));
     let checkpoint: CheckpointRecord | undefined;
     let stopTracking: (() => void) | undefined;
+    const declaredWrites = new Set<string>();
     const beforeTurn = async () => {
       controller.signal.throwIfAborted();
       if (repo && rootPath) {
@@ -409,7 +410,14 @@ export class SessionRouter {
       if (controller.signal.aborted) await this.orchestrator?.abortSessionTasks(id);
       stopTracking?.();
       if (!checkpoint || !rootPath) return;
-      const result = await this.checkpoints.captureAfter(checkpoint, rootPath).catch(error => {
+      const journaled = this.store.all<{ filePath: string; afterHash: string }>(`SELECT w.file_path AS filePath,w.after_hash AS afterHash
+        FROM file_writes w WHERE w.session_id=? AND w.turn_id=? AND w.status='applied' AND w.source IN ('file','checkpoint')
+        AND w.rowid=(SELECT max(n.rowid) FROM file_writes n WHERE n.session_id=w.session_id AND n.turn_id=w.turn_id AND n.file_path=w.file_path)`,
+      id, turnId);
+      const ownership = new Map<string, string | undefined>(journaled.map(item => [item.filePath, item.afterHash]));
+      for (const filePath of declaredWrites) ownership.set(filePath, undefined);
+      const result = await this.checkpoints.captureAfter(checkpoint, rootPath, [],
+        [...ownership].map(([filePath, afterHash]) => ({ filePath, ...(afterHash === undefined ? {} : { afterHash }) }))).catch(error => {
         if (stopTracking) this.snapshots.settleCheckpoint(id, turnId, false);
         throw error;
       });
@@ -479,7 +487,7 @@ export class SessionRouter {
         if (adapter.kind === 'acp') release = this.registry.retain(adapter);
         task = Promise.resolve().then(() => this.runExternal(adapter, next, request, beforeTurn, afterTurn, synchronize,
           path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
-            selectedIds,
+            selectedIds, declaredWrites,
             ...(contextFallback ? {
               contextFallback: {
                 reason: 'context_window',
@@ -547,7 +555,7 @@ export class SessionRouter {
   private async runExternal(adapter: HarnessAdapter, session: Session, request: HarnessTurnRequest,
     before: () => Promise<string | undefined>, after: () => Promise<void>, synchronize: (id: string) => void,
     coveredByCheckpoint: (path: string) => boolean, active: Active,
-    options: { selectedIds: string[]; contextFallback?: { reason: HandoffFallbackReason; message: string } }) {
+    options: { selectedIds: string[]; declaredWrites: Set<string>; contextFallback?: { reason: HandoffFallbackReason; message: string } }) {
     const sessionId = session.id;
     const scope = { sessionId, turnId: request.turnId };
     const { signal } = request;
@@ -644,6 +652,7 @@ export class SessionRouter {
         const toolCwd = resolve(request.cwd, tool.cwd || '.');
         for (const file of tool.writePaths ?? []) {
           const path = resolve(toolCwd, file);
+          if (root && within(root, path)) options.declaredWrites.add(relative(root, path).split(sep).join('/'));
           if (!watched.has(path) && !coveredByCheckpoint(path)) watched.set(path, this.snapshots.watchExternal(sessionId, scope.turnId, root, path));
         }
         return true;
@@ -792,17 +801,30 @@ export class SessionRouter {
     this.store.session(id);
     const record = this.store.checkpoint(checkpointId);
     if (!record?.afterTree || record.sessionId !== id) throw new ApiError(40401, '检查点不存在');
-    return this.withCheckpointLock(id, record.repoRoot, () => input.filePath !== undefined
-      ? this.checkpoints.revertFile(checkpointId, input.filePath, input.force === true)
-      : this.checkpoints.revertTurn(id, record.turnId, input.force === true));
+    if (input.filePath !== undefined) {
+      return this.withCheckpointLock(id, record.repoRoot, () =>
+        this.checkpoints.revertFile(checkpointId, input.filePath!, input.force === true));
+    }
+    const scope = this.store.workspace(this.store.session(id).workspaceId).rootPath;
+    const checkpointPaths = record.files.map(file => resolve(record.repoRoot, file.filePath))
+      .map(path => scope ? relative(scope, path) : path);
+    const snapshots = this.snapshots.prepareTurnRestore(id, record.turnId, input.force === true, true, checkpointPaths);
+    const result = await this.withCheckpointLock(id, record.repoRoot, () =>
+      this.checkpoints.revertTurn(id, record.turnId, input.force === true, snapshots));
+    return { ...result, turnId: record.turnId, revertedIds: snapshots.revertedIds };
   }
 
   async revertTurn(id: string, turnId: string, force: boolean) {
     this.store.session(id);
     const record = this.store.turnCheckpoint(id, turnId);
     if (!record) return this.snapshots.revertTurn(id, turnId, force);
-    const result = await this.withCheckpointLock(id, record.repoRoot, () => this.checkpoints.revertTurn(id, turnId, force));
-    return { ...result, turnId, revertedIds: [] as string[] };
+    const scope = this.store.workspace(this.store.session(id).workspaceId).rootPath;
+    const checkpointPaths = record.files.map(file => resolve(record.repoRoot, file.filePath))
+      .map(path => scope ? relative(scope, path) : path);
+    const snapshots = this.snapshots.prepareTurnRestore(id, turnId, force, true, checkpointPaths);
+    const result = await this.withCheckpointLock(id, record.repoRoot, () =>
+      this.checkpoints.revertTurn(id, turnId, force, snapshots));
+    return { ...result, turnId, revertedIds: snapshots.revertedIds };
   }
 
   async withCheckpointLock<T>(id: string, repo: string, work: () => Promise<T>) {

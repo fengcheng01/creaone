@@ -217,6 +217,13 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     () => (selected?.kind === "node" ? nodes.find((n) => n.id === selected.id) ?? null : null),
     [nodes, selected]
   );
+  const retryPlanBlocked = Boolean(
+    activeRun &&
+    activeRun.mode !== "review_only" &&
+    activeRun.profileSnapshot.requirePlanApproval &&
+    (selectedNode?.role === "frontend" || selectedNode?.role === "backend") &&
+    (!activeRun.planApproval || activeRun.planApproval.version !== (activeRun.planVersion ?? 0))
+  );
   const runtimeNode = useMemo(() => {
     if (mode !== "runtime") return null;
     if (selectedNode) return selectedNode;
@@ -924,7 +931,8 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 <button
                   type="button"
                   className="btn btn-accent"
-                  disabled={retryingStage}
+                  disabled={retryingStage || retryPlanBlocked}
+                  title={retryPlanBlocked ? "当前计划尚未批准，不能重跑实现并写入工作区" : undefined}
                   onClick={() =>
                     onRetryStage?.(
                       selectedNode.role as "planner" | "frontend" | "backend" | "reviewer",
@@ -941,7 +949,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 </button>
               </div>
               <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
-                切换引擎后「模型」会列出该引擎可用模型；「保存配置」写入该节点，「重跑本阶段」按当前选择重跑。实现阶段在隔离工作树下会自动合并改动，其余阶段保持不变。
+                {retryPlanBlocked
+                  ? "当前计划尚未批准或规划已变化，只能查看和调整节点配置；请先确认计划后再重跑实现。"
+                  : "切换引擎后「模型」会列出该引擎可用模型；「保存配置」写入该节点，「重跑本阶段」按当前选择重跑。实现阶段在隔离工作树下会自动合并改动，其余阶段保持不变。"}
               </div>
             </div>
           )}

@@ -71,6 +71,7 @@ type Work = {
   captureWorkspaceDiff?: boolean;
   executablePath?: string;
   controller: AbortController;
+  detachParentAbort?: () => void;
   reasoning?: ReasoningLevel;
   validationGrants?: readonly WorkerValidationGrant[];
   validationCwd?: string;
@@ -267,11 +268,23 @@ export class OrchestratorEngine {
       this.store.append(session.id, 'tool', 'task_dispatched', this.turnEvent(record));
       return record;
     });
-    this.active.set(task.id, { task, session, cwd, repo, adapter, executablePath: executablePath ?? undefined,
+    const controller = new AbortController();
+    const work: Work = { task, session, cwd, repo, adapter, executablePath: executablePath ?? undefined,
       captureWorkspaceDiff: ctx.captureWorkspaceDiff, reasoning,
       validationGrants: authorization?.validationGrants ? [...authorization.validationGrants] : undefined,
       releaseAdapter: adapter.kind === 'acp' ? this.options.registry.retain(adapter) : undefined,
-      controller: new AbortController(), dynamicProbes: { seen: new Set(), locked: false }, done: Promise.withResolvers<void>() });
+      controller, dynamicProbes: { seen: new Set(), locked: false }, done: Promise.withResolvers<void>() };
+    // 父级执行尝试的取消信号就是全部 Worker 的停止信号。断开时等待 Worker 自己的
+    // 宽限退出流程收尾，避免上层已经返回“已取消”，后台模型或可写工具还在继续。
+    const stopWithParent = () => { void this.cancel(work); };
+    if (ctx.signal) {
+      if (ctx.signal.aborted) stopWithParent();
+      else {
+        ctx.signal.addEventListener('abort', stopWithParent, { once: true });
+        work.detachParentAbort = () => ctx.signal?.removeEventListener('abort', stopWithParent);
+      }
+    }
+    this.active.set(task.id, work);
     this.options.publish('task_dispatched', this.turnEvent(task));
     queueMicrotask(() => this.schedule(session.id));
     return publicAgentTask(task);
@@ -292,6 +305,8 @@ export class OrchestratorEngine {
   }
 
   private finishWork(work: Work) {
+    work.detachParentAbort?.();
+    work.detachParentAbort = undefined;
     this.active.delete(work.task.id);
     work.releaseAdapter?.();
     work.done.resolve();
@@ -822,7 +837,8 @@ export class OrchestratorEngine {
               journal.prepare(sessionId, task.parentTurnId, relative(scope, item.path), item.old, item.next)));
           },
           finalize: async files => {
-            const result = await this.options.checkpoints.captureAfter(checkpoint, scope, files);
+            const result = await this.options.checkpoints.captureAfter(checkpoint, scope, files,
+              files.map(filePath => ({ filePath })));
             checkpointId = result?.id;
             updated = this.store.transaction(() => {
               for (const writeId of writeIds) journal.finish(writeId, 'applied');

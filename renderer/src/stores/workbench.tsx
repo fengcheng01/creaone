@@ -3689,9 +3689,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (turnId: string, force = false): Promise<{ conflict?: boolean; message?: string }> => {
       if (!activeSessionId) return {};
       try {
-        await apiClient.revertTurn(activeSessionId, turnId, force);
+        const result = await apiClient.revertTurn(activeSessionId, turnId, force);
         await Promise.all([refreshSnapshots(), refreshCheckpoints()]);
-        pushToast("已整轮撤销本轮修改的所有文件");
+        pushToast(result.partial
+          ? `已回滚 ${result.revertedFiles?.length ?? 0} 个文件，${result.skippedFiles?.length ?? 0} 个文件因归属不明或已变化而保留`
+          : "已整轮撤销本轮修改的文件");
         return {};
       } catch (err) {
         if (err instanceof ApiError && (err.code === 40901 || err.status === 409)) {
@@ -3714,12 +3716,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     ): Promise<{ conflict?: boolean; message?: string }> => {
       if (!activeSessionId) return {};
       try {
-        await apiClient.revertCheckpoint(activeSessionId, checkpointId, {
+        const result = await apiClient.revertCheckpoint(activeSessionId, checkpointId, {
           ...(filePath ? { filePath } : {}),
           force
         });
         await refreshCheckpoints();
-        pushToast(filePath ? `已回滚文件 ${filePath}` : "已整轮回滚 Git Checkpoint 修改");
+        pushToast(filePath ? `已回滚文件 ${filePath}` : result.partial
+          ? `已回滚 ${result.revertedFiles?.length ?? 0} 个文件，${result.skippedFiles?.length ?? 0} 个文件已保留`
+          : "已整轮回滚 Git Checkpoint 修改");
         return {};
       } catch (err) {
         if (err instanceof ApiError && (err.code === 40901 || err.status === 409)) {

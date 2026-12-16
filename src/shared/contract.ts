@@ -394,7 +394,15 @@ export type UpdateHarnessConfigInput = z.infer<typeof updateHarnessConfigSchema>
 export type SwitchSessionHarnessInput = z.infer<typeof switchSessionHarnessSchema>;
 export type RevertCheckpointInput = z.infer<typeof revertCheckpointSchema>;
 export type SwitchSessionHarnessResult = { session: Session; switched: boolean; fromHarness: HarnessId; toHarness: HarnessId };
-export type RevertCheckpointResult = { reverted: true; checkpointId: string; filePath?: string; revertedFiles: string[] };
+export type RevertSkippedReason = 'unowned' | 'changed' | 'conflict';
+export type RevertCheckpointResult = {
+  reverted: boolean;
+  checkpointId: string;
+  filePath?: string;
+  revertedFiles: string[];
+  skippedFiles?: { filePath: string; reason: RevertSkippedReason }[];
+  partial?: boolean;
+};
 
 export interface GitCheckpointFile {
   filePath: string;
@@ -404,6 +412,11 @@ export interface GitCheckpointFile {
   deletions: number;
   diffText: string;
   reverted: boolean;
+  /**
+   * 本轮对文件的归属证明。旧检查点没有该字段，按已有行为处理。
+   * unowned 表示执行期间出现但没有被任何工具声明的改动；changed 表示归属记录的写后摘要与当前检查点不一致。
+   */
+  ownership?: 'confirmed' | 'unowned' | 'changed';
 }
 
 export interface GitCheckpoint {
@@ -476,7 +489,7 @@ export const activeWorkflowStatuses = ['planning', 'awaiting_approval', 'impleme
 export type WorkflowRunStatus = typeof activeWorkflowStatuses[number] | 'completed' | 'halted' | 'failed' | 'cancelled';
 export type WorkflowHaltReason =
   'contract_conflict' | 'repeated_error' | 'max_rounds_exceeded' | 'merge_conflict' | 'user_rejected' | 'revision_limit' | 'route_blocked' |
-  'review_workspace_changed';
+  'review_workspace_changed' | 'review_not_passed';
 
 const orchestrationRoleConfigSchema = z.strictObject({
   harnessId: z.string().trim().min(1).max(128), modelId: harnessDefaultModel, extraPrompt: z.string().max(4000),
@@ -650,6 +663,12 @@ export interface WorkflowReviewRound {
   workspaceFingerprint?: WorkflowWorkspaceFingerprint;
   finishedAt: string;
 }
+/** 被同一逻辑轮次的手动重跑或实现变更替代的审测尝试。 */
+export interface WorkflowReviewAttempt extends WorkflowReviewRound {
+  attempt: number;
+  archivedAt: string;
+  reason: string;
+}
 export interface WorkflowStageReviewResult {
   passed: boolean;
   summary: string;
@@ -724,6 +743,8 @@ export interface WorkflowStageFileDiff {
   diffText?: string;
 }
 export interface WorkflowStageRecord {
+  /** 所属执行尝试；取消与恢复按该标识隔离旧尝试留下的阶段。 */
+  attemptId?: string;
   trigger?: string;
   reviewPassed?: boolean;
   reviewInvalidated?: boolean;
@@ -762,6 +783,12 @@ export interface WorkflowRun {
   specMd: string;
   tasksMd: string;
   reviews: WorkflowReviewRound[];
+  /** 被重跑或作废的历史审测尝试，不参与当前交付判断，但保留给诊断与导出。 */
+  reviewAttempts?: WorkflowReviewAttempt[];
+  /** 每次重新生成或修改规划都会递增。 */
+  planVersion?: number;
+  /** 当前计划的批准凭证；规划内容变化后由后端清除。 */
+  planApproval?: WorkflowPlanApproval | null;
   stages: WorkflowStageRecord[];
   finalReportMd: string;
   haltReason: WorkflowHaltReason | null;
@@ -773,6 +800,12 @@ export interface WorkflowRun {
   activeEdgeIds?: string[];
   loopTriggered?: boolean;
   recoveryRecords?: WorkflowRecoveryRecord[];
+}
+
+export interface WorkflowPlanApproval {
+  version: number;
+  digest: string;
+  approvedAt: string;
 }
 
 /** 设置或清除单模型上下文窗口覆盖（tokens=0 清空恢复自动解析） */

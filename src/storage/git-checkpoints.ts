@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
 import { resolveCliExecutable } from '../platform/process.ts';
-import type { GitCheckpointFile, HarnessId, RevertCheckpointResult } from '../shared/contract.ts';
+import type { GitCheckpointFile, HarnessId, RevertCheckpointResult, RevertSkippedReason } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { CheckpointRecord, Store } from './db.ts';
 import { readFileState, replaceFile } from './snapshots.ts';
@@ -146,6 +146,15 @@ export async function changedFiles(repo: string, beforeTree: string, afterTree: 
 }
 
 type FileState = { bytes: Buffer; mode: number; link?: true } | null;
+export type CheckpointOwnership = { filePath: string; afterHash?: string };
+export type RevertCompanion = {
+  revertedFiles: string[];
+  skippedFiles: { filePath: string; reason: RevertSkippedReason }[];
+  revertedIds?: string[];
+  apply(): void;
+  rollback(): void;
+  commit(): void;
+};
 
 function safeTarget(repo: string, scope: string, filePath: string, home: string) {
   const target = resolve(repo, filePath);
@@ -244,13 +253,15 @@ export class GitCheckpoints {
     }
   }
 
-  async captureAfter(record: CheckpointRecord, scope = record.repoRoot, mergeFiles: string[] = []) {
+  async captureAfter(record: CheckpointRecord, scope = record.repoRoot, mergeFiles: string[] = [],
+    ownership?: CheckpointOwnership[]) {
     const { id, repoRoot, beforeRef, beforeTree } = record;
     const afterRef = beforeRef.replace(/before$/u, 'after');
     try {
       const afterTree = await this.captureCheckpointTree(repoRoot, scope, mergeFiles);
       if (beforeTree !== afterTree) {
         const files = await changedFiles(repoRoot, beforeTree, afterTree);
+        if (ownership !== undefined) this.annotateOwnership(repoRoot, scope, files, ownership);
         if (files.length) {
           await git(repoRoot, ['update-ref', afterRef, afterTree]);
           return this.store.completeCheckpoint(id, afterRef, afterTree, files);
@@ -263,6 +274,35 @@ export class GitCheckpoints {
       if (!this.store.checkpoint(id)?.afterTree) {
         await git(repoRoot, ['update-ref', '-d', beforeRef]);
         this.store.deleteCheckpoint(id);
+      }
+    }
+  }
+
+  private annotateOwnership(repoRoot: string, scope: string, files: GitCheckpointFile[], ownership: CheckpointOwnership[]) {
+    const roots = new Map(ownership.map(item => {
+      const absolute = resolve(scope, item.filePath);
+      const repoPath = within(repoRoot, absolute) ? relative(repoRoot, absolute).split(sep).join('/') : item.filePath;
+      return [repoPath, item] as const;
+    }));
+    for (const file of files) {
+      const proof = roots.get(file.filePath);
+      if (!proof) {
+        file.ownership = 'unowned';
+        continue;
+      }
+      if (proof.afterHash === undefined) {
+        file.ownership = 'confirmed';
+        continue;
+      }
+      try {
+        const target = safeTarget(repoRoot, scope, file.filePath, this.home);
+        const state = fileState(target);
+        const digest = !state ? '' : state.link
+          ? createHash('sha256').update(state.bytes).digest('hex')
+          : createHash('sha256').update(state.bytes).digest('hex');
+        file.ownership = digest === proof.afterHash ? 'confirmed' : 'changed';
+      } catch {
+        file.ownership = 'changed';
       }
     }
   }
@@ -294,18 +334,33 @@ export class GitCheckpoints {
     return this.revert(record, filePath, force);
   }
 
-  async revertTurn(sessionId: string, turnId: string, force: boolean) {
+  async revertTurn(sessionId: string, turnId: string, force: boolean, companion?: RevertCompanion) {
     const record = this.store.turnCheckpoint(sessionId, turnId);
     if (!record) throw new ApiError(40401, '该轮次没有检查点');
-    return this.revert(record, undefined, force);
+    return this.revert(record, undefined, force, companion);
   }
 
-  private async revert(record: CheckpointRecord, filePath: string | undefined, force: boolean): Promise<RevertCheckpointResult> {
+  private async revert(record: CheckpointRecord, filePath: string | undefined, force: boolean,
+    companion?: RevertCompanion): Promise<RevertCheckpointResult> {
     if (filePath !== undefined && !record.files.some(file => file.filePath === filePath)) throw new ApiError(40401, '检查点文件不存在');
     const active = record.files.filter(file => !file.reverted && (filePath === undefined || file.filePath === filePath));
-    const result = { reverted: true as const, checkpointId: record.id, ...(filePath !== undefined && { filePath }),
-      revertedFiles: active.map(file => file.filePath) };
-    if (!active.length) return result;
+    const skippedFiles: { filePath: string; reason: RevertSkippedReason }[] = [];
+    const result = { reverted: false, checkpointId: record.id, ...(filePath !== undefined && { filePath }),
+      revertedFiles: [] as string[], ...(skippedFiles.length ? { skippedFiles } : {}) };
+    if (!active.length) {
+      if (!companion) return { ...result, reverted: true };
+      try {
+        companion.apply();
+        this.store.transaction(() => companion.commit());
+      } catch (error) {
+        companion.rollback();
+        throw error;
+      }
+      return {
+        ...result, reverted: companion.revertedFiles.length > 0, revertedFiles: companion.revertedFiles,
+        ...(companion.skippedFiles.length ? { skippedFiles: companion.skippedFiles, partial: true } : {}),
+      };
+    }
     const repo = record.repoRoot;
     const scope = this.store.workspace(this.store.session(record.sessionId).workspaceId).rootPath;
     if (!scope || detectGitRepo(scope) !== repo) throw new ApiError(40301, '工作区仓库已变更，无法回滚检查点');
@@ -313,6 +368,10 @@ export class GitCheckpoints {
     const plan: { key: string; path: string; current: FileState; next: FileState }[] = [];
     for (const file of active) {
       const key = file.filePath;
+      if (!force && file.ownership && file.ownership !== 'confirmed') {
+        skippedFiles.push({ filePath: key, reason: file.ownership });
+        continue;
+      }
       const path = safeTarget(repo, scope, key, this.home);
       const current = fileState(path);
       const expected = after.get(key);
@@ -322,7 +381,9 @@ export class GitCheckpoints {
         const actual = current?.link ? createHash(expected?.hash.length === 64 ? 'sha256' : 'sha1')
           .update('blob ' + current.bytes.length + '\0').update(current.bytes).digest('hex')
           : current ? (await git(repo, ['hash-object', '--path=' + key, '--stdin'], { input: current.bytes })).toString('utf8').trim() : undefined;
-        if (actual !== expected?.hash || Boolean(current?.link) !== (expected?.mode === '120000')) throw conflict();
+        if (actual !== expected?.hash || Boolean(current?.link) !== (expected?.mode === '120000')) {
+          throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + key);
+        }
       }
       const link = original?.mode === '120000' ? true as const : undefined;
       const next = original ? {
@@ -332,16 +393,40 @@ export class GitCheckpoints {
       } : null;
       plan.push({ key, path, current, next });
     }
+    if (!plan.length) {
+      if (!companion) {
+        return { ...result, ...(skippedFiles.length ? { skippedFiles, partial: true } : {}) };
+      }
+      try {
+        companion.apply();
+        this.store.transaction(() => companion.commit());
+      } catch (error) {
+        companion.rollback();
+        throw error;
+      }
+      const allSkipped = [...skippedFiles, ...companion.skippedFiles];
+      return {
+        ...result, reverted: companion.revertedFiles.length > 0, revertedFiles: companion.revertedFiles,
+        ...(allSkipped.length ? { skippedFiles: allSkipped, partial: true } : {}),
+      };
+    }
     // 先删再写，允许整轮恢复普通文件与目录之间的变换。
     plan.sort((a, b) => Number(Boolean(a.next)) - Number(Boolean(b.next)) || b.path.length - a.path.length);
     const replacements = plan.filter(item => item.next && pathInfo(item.path)?.isDirectory()).map(item => item.path);
     const applied: typeof plan = [];
     const created = new Set<string>();
+    let companionApplied = false;
     try {
+      if (companion) {
+        companion.apply();
+        companionApplied = true;
+      }
       this.store.transaction(() => {
         for (const item of plan) {
           const path = safeTarget(repo, scope, item.key, this.home);
-          if (!sameState(fileState(path), item.current)) throw conflict();
+          if (!sameState(fileState(path), item.current)) {
+            throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + item.key);
+          }
           applyFile(path, item.next, created);
           applied.push(item);
           if (!item.next) {
@@ -355,9 +440,10 @@ export class GitCheckpoints {
             }
           }
         }
-        const reverted = new Set(result.revertedFiles);
+        const reverted = new Set(plan.map(item => item.key));
         this.store.updateCheckpointReverts(record.id, record.files.map(file =>
           reverted.has(file.filePath) ? { ...file, reverted: true } : file));
+        companion?.commit();
       });
     } catch (error) {
       for (const item of applied.reverse()) {
@@ -367,10 +453,15 @@ export class GitCheckpoints {
       for (const dir of [...created].sort((a, b) => b.length - a.length)) {
         try { rmdirSync(dir); } catch { /* 保留已有内容的目录。 */ }
       }
+      if (companionApplied) companion!.rollback();
       if ((error as NodeJS.ErrnoException).code === 'ENOTEMPTY' || (error as NodeJS.ErrnoException).code === 'ENOTDIR') throw conflict();
       throw error;
     }
-    return result;
+    const allSkipped = [...skippedFiles, ...(companion?.skippedFiles ?? [])];
+    return {
+      ...result, reverted: true, revertedFiles: [...plan.map(item => item.key), ...(companion?.revertedFiles ?? [])],
+      ...(allSkipped.length ? { skippedFiles: allSkipped, partial: true } : {}),
+    };
   }
 
   async cleanupSession(sessionId: string, workspaceRoot?: string | null) {

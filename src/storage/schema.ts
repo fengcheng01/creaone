@@ -191,7 +191,9 @@ const schema = /* sql */ `
     profile_snapshot_json TEXT NOT NULL, spec_md TEXT NOT NULL DEFAULT '', tasks_md TEXT NOT NULL DEFAULT '',
     reviews_json TEXT NOT NULL DEFAULT '[]', stages_json TEXT NOT NULL DEFAULT '[]', final_report_md TEXT NOT NULL DEFAULT '',
     halt_reason TEXT, checkpoint_ids_json TEXT NOT NULL DEFAULT '[]', error_message TEXT,
-    recovery_records_json TEXT NOT NULL DEFAULT '[]', graph_snapshot_json TEXT, runtime_visual_json TEXT,
+    recovery_records_json TEXT NOT NULL DEFAULT '[]', review_attempts_json TEXT NOT NULL DEFAULT '[]',
+    plan_version INTEGER NOT NULL DEFAULT 0, plan_approval_json TEXT,
+    graph_snapshot_json TEXT, runtime_visual_json TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS file_checkpoint_pending (
@@ -411,6 +413,7 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'skills', { description: "TEXT NOT NULL DEFAULT ''", install_path: 'TEXT', scanned_at: 'TEXT' });
     addMissingColumns(db, 'workflow_runs', {
       recovery_records_json: "TEXT NOT NULL DEFAULT '[]'", graph_snapshot_json: 'TEXT', runtime_visual_json: 'TEXT',
+      review_attempts_json: "TEXT NOT NULL DEFAULT '[]'", plan_version: 'INTEGER NOT NULL DEFAULT 0', plan_approval_json: 'TEXT',
     });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });

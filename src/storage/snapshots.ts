@@ -283,6 +283,104 @@ export class Snapshots {
     return { reverted: true, turnId, revertedIds: active.map(row => row.id) };
   }
 
+  /**
+   * 为同轮 Git 检查点与普通快照的统一回滚准备普通快照部分。
+   * prepare 阶段只做读取和冲突分类；apply/rollback/commit 由统一回滚协调器调用，
+   * 这样 Git 检查点失败时可以恢复已经写出的普通文件，而不是留下半轮回滚。
+   */
+  prepareTurnRestore(sessionId: string, turnId: string, force: boolean, collectConflicts: boolean,
+    excludePaths: readonly string[] = []) {
+    this.store.session(sessionId);
+    const root = this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
+    const excluded = new Set(excludePaths.map(path => path.replaceAll('\\', '/')));
+    const rows = this.store.all<SnapshotRow>('SELECT ' + columns +
+      ' FROM file_snapshots WHERE session_id=? AND turn_id=? AND reverted=0 ORDER BY rowid DESC', sessionId, turnId);
+    const candidates = rows.filter(row => !excluded.has(row.filePath.replaceAll('\\', '/')));
+    const resolvePath = (path: string, allowOutside: boolean) => {
+      if (!root && within(join(this.home, 'exports', sessionId), path)) return this.exportPath(sessionId, path);
+      return resolveHostPath(root, path, {
+        allowMissing: true, allowOutside, protectedHome: this.home, rejectLinks: true,
+      }).target;
+    };
+    const plans = new Map<string, {
+      original: FileState; next: FileState; rows: SnapshotRow[]; label: string;
+    }>();
+    const conflicts = new Map<string, string>();
+    for (const row of candidates) {
+      const path = resolvePath(row.filePath, root === null || isAbsolute(row.filePath));
+      const plan = plans.get(path);
+      const currentPlan = plan ?? (() => {
+        const next = {
+          original: readFileState(path, 20 * 1024 * 1024), next: readFileState(path, 20 * 1024 * 1024),
+          rows: [] as SnapshotRow[], label: row.filePath,
+        };
+        plans.set(path, next);
+        return next;
+      })();
+      if (conflicts.has(path)) continue;
+      if (!force && hash(currentPlan.next) !== row.afterHash) {
+        conflicts.set(path, row.filePath);
+        if (collectConflicts) continue;
+        throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + row.filePath);
+      }
+      const backup = row.snapshotPath ? { bytes: readFileSync(row.snapshotPath), mode: row.mode ?? 0o644 } : null;
+      if (hash(backup) !== row.beforeHash) throw new ApiError(50001, '快照内容损坏');
+      if (backup && !fileInfo(dirname(path))?.isDirectory()) throw new ApiError(40401, '文件的上级目录不存在');
+      currentPlan.next = backup;
+      currentPlan.rows.push(row);
+    }
+    for (const path of conflicts.keys()) plans.delete(path);
+    const skippedFiles = [...conflicts.values()].map(filePath => ({ filePath, reason: 'conflict' as const }));
+    const revertedFiles = [...plans.values()].map(plan => plan.label);
+    const revertedIds = [...plans.values()].flatMap(plan => plan.rows.map(row => row.id));
+    const store = this.store;
+    const applied: string[] = [];
+    let finished = false;
+    return {
+      revertedFiles,
+      skippedFiles,
+      revertedIds,
+      apply() {
+        if (!plans.size) return;
+        try {
+          for (const [path, plan] of plans) {
+            const checked = resolvePath(path, true);
+            if (hash(readFileState(checked, 20 * 1024 * 1024)) !== hash(plan.original)) {
+              throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + plan.label);
+            }
+            replaceFile(checked, plan.next);
+            applied.push(path);
+          }
+        } catch (error) {
+          for (const path of applied.reverse()) {
+            const plan = plans.get(path)!;
+            if (hash(readFileState(resolvePath(path, true), 20 * 1024 * 1024)) === hash(plan.next)) {
+              replaceFile(resolvePath(path, true), plan.original);
+            }
+          }
+          applied.length = 0;
+          throw error;
+        }
+      },
+      rollback() {
+        for (const path of applied.reverse()) {
+          const plan = plans.get(path)!;
+          if (hash(readFileState(resolvePath(path, true), 20 * 1024 * 1024)) === hash(plan.next)) {
+            replaceFile(resolvePath(path, true), plan.original);
+          }
+        }
+        applied.length = 0;
+      },
+      commit() {
+        if (finished) return;
+        for (const plan of plans.values()) {
+          for (const row of plan.rows) store.run('UPDATE file_snapshots SET reverted=1 WHERE id=?', row.id);
+        }
+        finished = true;
+      },
+    };
+  }
+
   private restore(sessionId: string, rows: SnapshotRow[], force: boolean): void {
     const root = this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
     const plans = new Map<string, { original: FileState; next: FileState }>();
