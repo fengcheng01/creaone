@@ -130,6 +130,38 @@ test('整轮强制回滚仍保留同轮用户新建草稿，只有明确选中�
   assert.equal(existsSync(join(root, 'user-draft.txt')), false);
 });
 
+test('整轮强制回滚跳过检查点生成前已被手改的文件，只覆盖已确认文件', async t => {
+  const { root, session, repo, checkpoints } = await checkpointFixture(t, 'creaone-force-changed-');
+  writeFileSync(join(root, 'a.txt'), 'A 原始\n');
+  const before = await checkpoints.captureBefore(session.id, 'force-changed-turn', 'codex', repo);
+  writeFileSync(join(root, 'draft.txt'), 'Agent 写 B\n');
+  writeFileSync(join(root, 'draft.txt'), '用户检查点前手改 B\n');
+  writeFileSync(join(root, 'a.txt'), 'Agent 写 A\n');
+  const checkpoint = await checkpoints.captureAfter(before, repo, [], [
+    { filePath: 'draft.txt', afterHash: sha256('Agent 写 B\n') },
+    { filePath: 'a.txt', afterHash: sha256('Agent 写 A\n') },
+  ]);
+  assert.equal(checkpoint.files.find(file => file.filePath === 'draft.txt').ownership, 'changed');
+  assert.equal(checkpoint.files.find(file => file.filePath === 'a.txt').ownership, 'confirmed');
+  writeFileSync(join(root, 'a.txt'), '用户检查点后手改 A\n');
+
+  await assert.rejects(checkpoints.revertTurn(session.id, 'force-changed-turn', false), { code: 40901 });
+  assert.equal(readFileSync(join(root, 'a.txt'), 'utf8'), '用户检查点后手改 A\n');
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户检查点前手改 B\n');
+
+  const forcedTurn = await checkpoints.revertTurn(session.id, 'force-changed-turn', true);
+  assert.equal(forcedTurn.reverted, true);
+  assert.equal(forcedTurn.partial, true);
+  assert.deepEqual(forcedTurn.revertedFiles, ['a.txt']);
+  assert.deepEqual(forcedTurn.skippedFiles, [{ filePath: 'draft.txt', reason: 'changed' }]);
+  assert.equal(readFileSync(join(root, 'a.txt'), 'utf8'), 'A 原始\n');
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户检查点前手改 B\n');
+
+  const one = await checkpoints.revertFile(checkpoint.id, 'draft.txt', true);
+  assert.deepEqual(one.revertedFiles, ['draft.txt']);
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '原始\n');
+});
+
 test('外部引擎只声明路径而没有写后摘要时不会覆盖同文件手工编辑', async t => {
   const { root, session, repo, checkpoints } = await checkpointFixture(t, 'creaone-declared-checkpoint-');
   const before = await checkpoints.captureBefore(session.id, 'declared-turn', 'codex', repo);
