@@ -194,10 +194,12 @@ export type WorkflowChatDeliveryStatus = 'pending' | 'failed' | 'delivered';
 export type WorkflowChatDeliveryRecord = {
   runId: string; attemptId: string; sessionId: string; turnId: string;
   status: WorkflowChatDeliveryStatus; retryCount: number; lastErrorCode: string | null;
+  reportMd: string | null; runRevision: number | null;
   createdAt: string; updatedAt: string; deliveredAt: string | null;
 };
 const workflowChatDeliveryColumns = 'run_id AS runId, attempt_id AS attemptId, session_id AS sessionId, ' +
   'turn_id AS turnId, status, retry_count AS retryCount, last_error_code AS lastErrorCode, ' +
+  'report_md AS reportMd, run_revision AS runRevision, ' +
   'created_at AS createdAt, updated_at AS updatedAt, delivered_at AS deliveredAt';
 
 function workflowValue({ profileSnapshot, reviews, reviewAttempts, stages, checkpointIds, recoveryRecords, planApproval,
@@ -882,10 +884,15 @@ export class Store extends DatabaseConnection {
   }
 
   /** 与运行终态同事务登记待发布的会话总结；同一运行尝试重复登记不会覆盖已有投递状态。 */
-  enqueueWorkflowChatDelivery(input: { runId: string; attemptId: string; sessionId: string; turnId: string }) {
+  enqueueWorkflowChatDelivery(input: {
+    runId: string; attemptId: string; sessionId: string; turnId: string;
+    reportMd?: string; runRevision?: number;
+  }) {
     const timestamp = now();
-    this.run('INSERT OR IGNORE INTO workflow_chat_deliveries (run_id,attempt_id,session_id,turn_id,status,retry_count,created_at,updated_at) ' +
-      'VALUES (?,?,?,?,?,0,?,?)', input.runId, input.attemptId, input.sessionId, input.turnId, 'pending', timestamp, timestamp);
+    this.run('INSERT OR IGNORE INTO workflow_chat_deliveries ' +
+      '(run_id,attempt_id,session_id,turn_id,status,retry_count,report_md,run_revision,created_at,updated_at) ' +
+      'VALUES (?,?,?,?,?,0,?,?,?,?)', input.runId, input.attemptId, input.sessionId, input.turnId, 'pending',
+    input.reportMd ?? null, input.runRevision ?? null, timestamp, timestamp);
     return this.workflowChatDelivery(input.runId, input.attemptId)!;
   }
 

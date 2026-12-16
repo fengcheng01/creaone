@@ -576,6 +576,25 @@ function reviewMarkdown(review: WorkflowReviewRound) {
   ].join('\n');
 }
 
+function workflowMarkdown(run: WorkflowRun) {
+  const triggers = run.stages.filter(stage => stage.trigger).map(stage => {
+    const title = run.graphSnapshot?.nodes.find(node => node.id === stage.nodeId)?.title ?? orchestrationRoleNames[stage.role];
+    return '- ' + title + ' · ' + stage.trigger;
+  });
+  const audit = workflowRunAuditMarkdown(run);
+  const recoveryHistory = workflowRecoveryHistoryMarkdown(run);
+  return [
+    '# 多 Agent 编排流水线', '## 用户需求\n\n' + run.prompt,
+    '## 规格书\n\n' + (run.specMd || '暂无规格书'),
+    '## 任务拆解\n\n' + (run.tasksMd || '暂无任务拆解'),
+    ...(triggers.length ? ['## 执行依据\n\n' + triggers.join('\n')] : []),
+    ...(audit ? [audit] : []),
+    ...(recoveryHistory ? [recoveryHistory] : []),
+    '## 审测记录\n\n' + (run.reviews.map(reviewMarkdown).join('\n\n') || '暂无审测记录'),
+    run.finalReportMd || '## 终审报告\n\n暂无终审报告',
+  ].join('\n\n') + '\n';
+}
+
 function highestReviewRound(run: WorkflowRun) {
   return Math.max(0, ...run.reviews.map(item => item.round),
     ...(run.reviewAttempts ?? []).map(item => item.round));
@@ -974,14 +993,19 @@ export class WorkflowPipelineEngine {
         const outcome = await this.implement(execution, 'fixing', [role], isolated);
         if (outcome) {
           // 重跑留下的合并冲突需要用户处理新的工作树，属于新的终态，按实际结果记录。
-          this.update(execution, { status: outcome.status as WorkflowRunStatus, currentPhase: outcome.status,
-            haltReason: outcome.haltReason ?? null, errorMessage: outcome.errorMessage ?? null });
+          const status = outcome.status as WorkflowRunStatus;
+          const report = '## 终审报告\n\n' + (outcome.haltReason ? haltMessages[outcome.haltReason]
+            : outcome.errorMessage || (status === 'cancelled' ? '流水线已中止。' : '实现阶段重跑未完成。'));
+          this.commitTerminalReport(execution, {
+            status, currentPhase: status, haltReason: outcome.haltReason ?? null,
+            errorMessage: outcome.errorMessage ?? null, finalReportMd: report, activeEdgeIds: [], loopTriggered: false,
+          });
           return { run: execution.run, retryError: null };
         }
         // 实现已经发生变化，旧审测即使曾通过也不能继续作为交付依据。
         this.archiveCurrentReview(execution, '实现阶段已重跑，工作区内容发生变化，需要重新审测');
         const message = '实现阶段已重跑，原审测结论已作废；请继续流水线重新审测';
-        this.update(execution, {
+        this.commitTerminalReport(execution, {
           status: 'halted', currentPhase: 'halted', haltReason: 'review_not_passed',
           errorMessage: null, activeEdgeIds: [], loopTriggered: false,
           finalReportMd: '## 终审报告\n\n' + message,
@@ -993,7 +1017,7 @@ export class WorkflowPipelineEngine {
           '规划代理未输出规格书', undefined, { trigger: '手动重跑规划' });
         if (this.applyPlan(execution, task)) {
           const message = haltMessages.plan_changed;
-          this.update(execution, {
+          this.commitTerminalReport(execution, {
             status: 'halted', currentPhase: 'halted', haltReason: 'plan_changed', errorMessage: null,
             activeEdgeIds: [], loopTriggered: false, finalReportMd: '## 终审报告\n\n' + message,
           });
@@ -1015,12 +1039,13 @@ export class WorkflowPipelineEngine {
                 : review.summary || '手动重跑审测仍未通过，已暂停交付'),
           };
           const haltMessage = haltMessages[end.haltReason];
-          this.update(execution, {
+          const report = '## 终审报告\n\n' + (haltMessage || '手动重跑审测仍未通过，已暂停交付') +
+            (review.summary ? '\n\n' + review.summary : '');
+          this.commitTerminalReport(execution, {
             status: end.status, currentPhase: end.status,
             haltReason: end.haltReason ?? 'review_not_passed', errorMessage: end.errorMessage ?? null,
             activeEdgeIds: [], loopTriggered: false,
-            finalReportMd: '## 终审报告\n\n' + (haltMessage || '手动重跑审测仍未通过，已暂停交付') +
-              (review.summary ? '\n\n' + review.summary : ''),
+            finalReportMd: report,
           });
           return { run: execution.run, retryError: null };
         }
@@ -1033,14 +1058,14 @@ export class WorkflowPipelineEngine {
         ? '## 终审报告\n\n流水线完成，审测通过。' +
           (execution.run.reviews.at(-1)?.summary ? '\n\n' + execution.run.reviews.at(-1)!.summary : '')
         : execution.run.finalReportMd;
-      this.update(execution, {
+      this.commitTerminalReport(execution, {
         status: restoredStatus, currentPhase: restoredPhase, activeEdgeIds, errorMessage: null, haltReason: null, finalReportMd,
       });
       return { run: execution.run, retryError: null };
     } catch (error) {
       if (!controller.signal.aborted && error instanceof ReviewWorkspaceChangedError) {
         const haltMessage = haltMessages.review_workspace_changed;
-        this.update(execution, {
+        this.commitTerminalReport(execution, {
           status: 'halted',
           currentPhase: 'halted',
           haltReason: 'review_workspace_changed',
@@ -1055,7 +1080,7 @@ export class WorkflowPipelineEngine {
         const retryError = controller.signal.aborted ? '重跑已中止' : apiError(error).message;
         const detail = retryError + '；本轮审测结论已作废，请稳定工作区后重新审测';
         const status: WorkflowRunStatus = controller.signal.aborted ? 'cancelled' : 'failed';
-        this.update(execution, {
+        this.commitTerminalReport(execution, {
           status,
           currentPhase: status,
           haltReason: null,
@@ -1098,37 +1123,63 @@ export class WorkflowPipelineEngine {
     const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
     const lastReview = run.reviews.at(-1);
     let pendingIssues = lastReview?.issues.filter(unresolved) ?? [];
-    if (run.graphSnapshot?.execution) {
-      validateWorkflowGraph(run.graphSnapshot);
-      if (run.haltReason === 'revision_limit' || run.haltReason === 'user_rejected' || run.haltReason === 'plan_changed') {
-        throw new ApiError(40001, '本次规划已变化或未通过确认，请重新启动任务并确认新计划');
-      }
-      if (pendingIssues.length && !fixTargets(run.graphSnapshot, run.mode, pendingIssues.map(issue => issue.owner))) {
-        throw new ApiError(40001, '本次执行规则已阻止自动返工，请人工修复并重跑审测');
-      }
-    }
-    if (pendingIssues.some(issue => issue.owner === 'contract') && profile.haltOnContractConflict) {
-      throw new ApiError(40001, '上一轮审测存在前后端契约冲突，请先人工裁决并重跑审测阶段');
-    }
-    if (extra > 0) run = this.store.updateWorkflowRun(run.id, { maxRounds: raisedRounds });
-    const workspace = this.store.workspace(run.workspaceId);
+    const plannedRun = extra > 0 ? { ...run, maxRounds: raisedRounds } : run;
+    const workspace = this.store.workspace(plannedRun.workspaceId);
     const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
     const controller = new AbortController();
     const context: OrchestratorContext = {
       sessionId, turnId: run.turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true,
     };
-    const execution: Execution = { run: { ...run, profileSnapshot: profile }, context, controller, done: Promise.withResolvers<void>(),
+    const execution: Execution = { run: { ...plannedRun, profileSnapshot: profile }, context, controller, done: Promise.withResolvers<void>(),
       requireImplementationFiles: workspace.kind === 'coding', attemptId: randomUUID() };
+    let reviewReuseState: 'unchanged' | 'changed' | 'unverified' = 'unchanged';
+    if (pendingIssues.length && lastReview) {
+      try {
+        reviewReuseState = await this.reviewReuseState(execution, lastReview);
+      } catch {
+        reviewReuseState = 'unverified';
+      }
+    }
+    const reviewManualChanges = pendingIssues.length > 0 && reviewReuseState !== 'unchanged';
+    if (run.graphSnapshot?.execution) {
+      validateWorkflowGraph(run.graphSnapshot);
+      if (run.haltReason === 'revision_limit' || run.haltReason === 'user_rejected' || run.haltReason === 'plan_changed') {
+        throw new ApiError(40001, '本次规划已变化或未通过确认，请重新启动任务并确认新计划');
+      }
+      if (!reviewManualChanges && pendingIssues.length &&
+          !fixTargets(run.graphSnapshot, run.mode, pendingIssues.map(issue => issue.owner))) {
+        throw new ApiError(40001, '本次执行规则已阻止自动返工，请人工修复并重跑审测');
+      }
+    }
+    if (!reviewManualChanges && pendingIssues.some(issue => issue.owner === 'contract') && profile.haltOnContractConflict) {
+      throw new ApiError(40001, '上一轮审测存在前后端契约冲突，请先人工裁决并重跑审测阶段');
+    }
+    if (extra > 0) {
+      run = this.store.updateWorkflowRun(run.id, { maxRounds: raisedRounds });
+      execution.run = { ...execution.run, maxRounds: run.maxRounds, revision: run.revision };
+    }
     this.active.set(sessionId, execution);
     const mode = run.mode;
     const maxRounds = run.maxRounds;
-    let outcome: RunEnd = { status: 'halted', haltReason: 'max_rounds_exceeded' };
+    let outcome: RunEnd | undefined;
     try {
       const graph = execution.run.graphSnapshot;
+      if (reviewManualChanges && lastReview) {
+        // 工作区在上一轮审测后发生变化：先复核用户已经做的修改，不把旧问题直接交给写 Worker。
+        const review = await this.reviewRound(execution, Math.max(1, lastReview.round), {
+          manual: true,
+          replaceExisting: true,
+          rerunReason: '继续前检测到工作区变化，先只读复核用户手工修改',
+        });
+        const previous = execution.run.reviews.find(item => item.round === review.round - 1);
+        const decision = reviewDecision(execution.run, review, previous);
+        if (decision.end) outcome = decision.end;
+        else pendingIssues = review.issues.filter(unresolved);
+      }
       const startRound = highestReviewRound(execution.run) + 1;
       // 每轮采用「先返工、再审测」：这样“继续/提高 N 轮”= 实打实 N 次修复机会（每轮先修上一轮遗留问题，再验证），
       // 不会把最后一轮浪费在“只测不修”上。
-      for (let round = startRound; round <= maxRounds; round++) {
+      for (let round = startRound; !outcome && round <= maxRounds; round++) {
         const r = execution.run;
         // 1) 先把上一轮遗留问题返工（每轮都有一次修复机会）
         if (pendingIssues.length) {
@@ -1152,6 +1203,7 @@ export class WorkflowPipelineEngine {
     } catch (error) {
       outcome = failedRunEnd(error, controller.signal.aborted);
     }
+    outcome ??= { status: 'halted', haltReason: 'max_rounds_exceeded' };
     try {
       const { status, haltReason = null, errorMessage = null } = outcome;
       const haltMessage = haltReason === 'max_rounds_exceeded' && errorMessage ? errorMessage : haltReason && haltMessages[haltReason];
@@ -1164,14 +1216,11 @@ export class WorkflowPipelineEngine {
         ...(execution.run.checkpointIds.length ? ['检查点：' + execution.run.checkpointIds.join('、')] : []),
       ].filter(Boolean).join('\n\n');
       const finalRun = execution.run;
-      const attemptId = execution.attemptId;
-      this.update(execution, { status, currentPhase: status, haltReason, errorMessage, finalReportMd: report, loopTriggered: false,
-        activeEdgeIds: status === 'completed' ? edgeIds(finalRun, 'normal', [roleNodeId(finalRun, 'reviewer')], [controlNodeId(finalRun, 'delivery')]) : [] }, () => {
-        this.store.enqueueWorkflowChatDelivery({
-          runId: finalRun.id, attemptId, sessionId: finalRun.sessionId, turnId: finalRun.turnId,
-        });
+      this.commitTerminalReport(execution, {
+        status, currentPhase: status, haltReason, errorMessage, finalReportMd: report, loopTriggered: false,
+        activeEdgeIds: status === 'completed'
+          ? edgeIds(finalRun, 'normal', [roleNodeId(finalRun, 'reviewer')], [controlNodeId(finalRun, 'delivery')]) : [],
       });
-      deliverWorkflowChatResult(this.store, finalRun.id, attemptId, id => this.exportMarkdown(id).markdown);
       return execution.run;
     } finally {
       if (controller.signal.aborted) await this.abortAttemptWorkers(execution);
@@ -1208,7 +1257,7 @@ export class WorkflowPipelineEngine {
     this.publishDelta(execution.run, stages);
   }
 
-  private update(execution: Execution, patch: WorkflowRunPatch, persist?: () => void) {
+  private update(execution: Execution, patch: WorkflowRunPatch, persist?: (run: WorkflowRun) => void) {
     if (execution.traceFlushTimer) {
       clearTimeout(execution.traceFlushTimer);
       execution.traceFlushTimer = undefined;
@@ -1222,7 +1271,7 @@ export class WorkflowPipelineEngine {
     execution.run = persist
       ? this.store.transaction(() => {
         const updated = this.store.updateWorkflowRun(execution.run.id, patch);
-        persist();
+        persist(updated);
         return updated;
       })
       : this.store.updateWorkflowRun(execution.run.id, patch);
@@ -1238,6 +1287,29 @@ export class WorkflowPipelineEngine {
       // 持久化已经成功；实时通知失败只能丢失一次界面推送，不能让审批或执行状态回滚。
     }
     return execution.run;
+  }
+
+  /**
+   * 将终态、完整报告快照和待投递记录一起提交，再尝试写入会话时间线。
+   * 任何会改变有效结论的手动重跑也走这里，确保接手 Agent 能看到最新更正。
+   */
+  private commitTerminalReport(execution: Execution, patch: WorkflowRunPatch) {
+    const reportMd = workflowMarkdown({ ...execution.run, ...patch } as WorkflowRun);
+    let committed: WorkflowRun | undefined;
+    this.update(execution, patch, updated => {
+      committed = updated;
+      this.store.enqueueWorkflowChatDelivery({
+        runId: updated.id,
+        attemptId: execution.attemptId,
+        sessionId: updated.sessionId,
+        turnId: updated.turnId,
+        reportMd,
+        runRevision: updated.revision ?? 0,
+      });
+    });
+    if (!committed) throw new ApiError(50001, '编排终态提交后未返回运行记录');
+    deliverWorkflowChatResult(this.store, committed.id, execution.attemptId, id => this.exportMarkdown(id).markdown);
+    return committed;
   }
 
   private assertPlanApproved(run: WorkflowRun) {
@@ -2320,18 +2392,15 @@ export class WorkflowPipelineEngine {
       ].filter(Boolean).join('\n\n');
       this.active.delete(sessionId);
       const run = execution.run;
-      const attemptId = execution.attemptId;
       const recoveryRecords = this.closeRecoveryRecord(execution, status);
-      this.update(execution, { status, currentPhase: status, haltReason, errorMessage, finalReportMd: report, loopTriggered: false,
-        activeEdgeIds: status === 'completed' ? edgeIds(run, 'normal', [roleNodeId(run, 'reviewer')], [controlNodeId(run, 'delivery')]) : [],
-        ...(recoveryRecords && { recoveryRecords }) }, () => {
-        this.store.enqueueWorkflowChatDelivery({
-          runId: run.id, attemptId, sessionId: run.sessionId, turnId: run.turnId,
-        });
+      const committed = this.commitTerminalReport(execution, {
+        status, currentPhase: status, haltReason, errorMessage, finalReportMd: report, loopTriggered: false,
+        activeEdgeIds: status === 'completed'
+          ? edgeIds(run, 'normal', [roleNodeId(run, 'reviewer')], [controlNodeId(run, 'delivery')]) : [],
+        ...(recoveryRecords && { recoveryRecords }),
       });
       // 终态与待投递记录在同一事务中成功提交后，队列才可据此推进。
-      committedStatus = status;
-      deliverWorkflowChatResult(this.store, run.id, attemptId, id => this.exportMarkdown(id).markdown);
+      committedStatus = committed.status;
     } finally {
       clearTimeout(execution.traceFlushTimer);
       execution.traceFlushTimer = undefined;
@@ -2345,22 +2414,6 @@ export class WorkflowPipelineEngine {
 
   exportMarkdown(id: string) {
     const run = this.store.workflowRun(id);
-    const triggers = run.stages.filter(stage => stage.trigger).map(stage => {
-      const title = run.graphSnapshot?.nodes.find(node => node.id === stage.nodeId)?.title ?? orchestrationRoleNames[stage.role];
-      return '- ' + title + ' · ' + stage.trigger;
-    });
-    const audit = workflowRunAuditMarkdown(run);
-    const recoveryHistory = workflowRecoveryHistoryMarkdown(run);
-    const markdown = [
-      '# 多 Agent 编排流水线', '## 用户需求\n\n' + run.prompt,
-      '## 规格书\n\n' + (run.specMd || '暂无规格书'),
-      '## 任务拆解\n\n' + (run.tasksMd || '暂无任务拆解'),
-      ...(triggers.length ? ['## 执行依据\n\n' + triggers.join('\n')] : []),
-      ...(audit ? [audit] : []),
-      ...(recoveryHistory ? [recoveryHistory] : []),
-      '## 审测记录\n\n' + (run.reviews.map(reviewMarkdown).join('\n\n') || '暂无审测记录'),
-      run.finalReportMd || '## 终审报告\n\n暂无终审报告',
-    ].join('\n\n') + '\n';
-    return { filename: 'workflow-' + run.id + '.md', markdown };
+    return { filename: 'workflow-' + run.id + '.md', markdown: workflowMarkdown(run) };
   }
 }

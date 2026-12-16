@@ -204,6 +204,8 @@ const schema = /* sql */ `
     status TEXT NOT NULL DEFAULT 'pending',
     retry_count INTEGER NOT NULL DEFAULT 0,
     last_error_code TEXT,
+    report_md TEXT,
+    run_revision INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     delivered_at TEXT,
@@ -431,6 +433,10 @@ export function migrate(db: DatabaseSync): void {
       review_attempts_json: "TEXT NOT NULL DEFAULT '[]'", plan_version: 'INTEGER NOT NULL DEFAULT 0', plan_approval_json: 'TEXT',
       attachments_json: "TEXT NOT NULL DEFAULT '[]'",
       revision: 'INTEGER NOT NULL DEFAULT 1',
+    });
+    addMissingColumns(db, 'workflow_chat_deliveries', {
+      report_md: 'TEXT',
+      run_revision: 'INTEGER',
     });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });

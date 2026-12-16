@@ -26,7 +26,8 @@ export function deliverWorkflowChatResult(
   if (!delivery || delivery.status === 'delivered') return true;
   let content: string;
   try {
-    content = renderSummary(runId).trim() || '编排已结束。';
+    // 新记录携带提交时的完整报告快照；延迟补偿不会误用后来产生的版本。
+    content = (delivery.reportMd ?? renderSummary(runId)).trim() || '编排已结束。';
   } catch {
     recordFailure(store, runId, attemptId, 'summary_generation_failed');
     return false;

@@ -120,6 +120,38 @@ test('旧版已投递报告不会因补偿重复出现', t => {
   assert.equal(store.workflowChatDelivery(run.id, attemptId).status, 'delivered');
 });
 
+test('延迟补偿使用提交时的报告快照，不串入后续版本的审测结论', t => {
+  const { store, session, run } = fixture(t, { enqueue: false });
+  const attemptId = 'attempt-snapshot';
+  store.transaction(() => {
+    store.updateWorkflowRun(run.id, { status: 'halted', finalReportMd: '## 终审报告\n\n旧版结论：审测通过。' });
+    store.enqueueWorkflowChatDelivery({
+      runId: run.id,
+      attemptId,
+      sessionId: session.id,
+      turnId: run.turnId,
+      reportMd: '# 编排报告\n\n旧版结论：审测通过。',
+      runRevision: store.workflowRun(run.id).revision ?? 0,
+    });
+  });
+  // 后续重跑已经改成失败结论；旧尝试的延迟补偿仍必须写入它提交时的报告。
+  store.updateWorkflowRun(run.id, {
+    status: 'failed',
+    finalReportMd: '## 终审报告\n\n新版结论：发现重大问题。',
+  });
+  assert.equal(
+    deliverWorkflowChatResult(store, run.id, attemptId, () => '# 最新报告\n\n新版结论：发现重大问题。'),
+    true,
+  );
+  const reports = assistantEvents(store, session.id);
+  assert.equal(reports.length, 1);
+  assert.match(reports[0].payload.content, /旧版结论：审测通过/u);
+  assert.doesNotMatch(reports[0].payload.content, /新版结论/u);
+  const delivery = store.workflowChatDelivery(run.id, attemptId);
+  assert.equal(delivery.runRevision, 2);
+  assert.match(delivery.reportMd ?? '', /旧版结论/u);
+});
+
 test('自动补偿达到最大次数后停止重试并保留最后错误码', t => {
   const { store, session, run, attemptId } = fixture(t);
   for (let index = 0; index < workflowChatDeliveryMaxAttempts; index++) {

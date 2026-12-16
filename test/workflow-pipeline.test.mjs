@@ -636,6 +636,15 @@ test('手动重跑审测发现重大问题后撤销旧通过结论并暂停交�
   assert.deepEqual(retried.data.run.reviews.map(item => item.passed), [false]);
   assert.equal(retried.data.run.reviewAttempts?.length, 1);
   assert.equal(retried.data.run.reviewAttempts?.[0].passed, true);
+  const history = await f.api(f.path + '/history');
+  const reports = history.data.events.filter(event => (
+    event.type === 'assistant_message' && event.payload.workflowRunId === started.id
+  ));
+  assert.equal(reports.length, 2, '推翻旧结论后必须向会话时间线追加更正报告');
+  assert.notEqual(reports[0].payload.workflowAttemptId, reports[1].payload.workflowAttemptId);
+  assert.match(reports[1].payload.content, /手动复查发现重大问题/u);
+  assert.match(reports[1].payload.content, /未通过/u);
+  assert.doesNotMatch(reports[1].payload.content, /流水线完成，审测通过/u);
 });
 
 test('拒绝计划后单独重跑审测不能绕过计划批准直接交付', { timeout: 30_000 }, async t => {
@@ -925,6 +934,76 @@ test('继续不会执行任何阶段时明确报错且不重复落账；聊天�
   assert.equal((await f.api(f.workflow + halted.id + '/stages/reviewer/retry', 'POST', {})).code, 40301);
   assert.equal((await f.api(f.workflow + halted.id + '/continue', 'POST', { extraRounds: 0 })).code, 40301);
   assert.equal(sequence.length, blockedTasks);
+});
+
+test('达到上限后用户已手工修复，继续先只读复核且通过后不再派写 Worker', { timeout: 60_000 }, async t => {
+  let reviewCalls = 0;
+  const fixes = [];
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      return toolCount ? '已写入' : [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '初次实现',
+      }]];
+    }
+    if (task.startsWith('[fixing/')) {
+      if (!toolCount) fixes.push(task.split('\n', 1)[0]);
+      return [['write_file', { path: 'backend.txt', content: '自动返工' }]];
+    }
+    if (task.startsWith('[reviewing/')) return ++reviewCalls === 1 ? review(issue('backend')) : review();
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('手工修复后继续');
+  assert.equal(started.code, 0, started.message);
+  const halted = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(halted.haltReason, 'max_rounds_exceeded');
+  assert.equal(fixes.length, 0);
+  writeFileSync(join(f.root, 'backend.txt'), '用户手工修复');
+
+  const continued = await f.api(f.workflow + started.data.id + '/continue', 'POST', { extraRounds: 1 });
+  assert.equal(continued.code, 0, continued.message);
+  const done = await f.latest(run => run.id === started.data.id && run.status === 'completed');
+  assert.equal(reviewCalls, 2, '继续前必须先复核手工修改后的工作区');
+  assert.equal(fixes.length, 0, '只读复核通过后不应再派发写 Worker');
+  assert.equal(done.reviews.at(-1).passed, true);
+  assert.equal(readFileSync(join(f.root, 'backend.txt'), 'utf8'), '用户手工修复');
+});
+
+test('手工修改仍未解决问题时，继续先只读复核，再按新结论返工', { timeout: 60_000 }, async t => {
+  let reviewCalls = 0;
+  const sequence = [];
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (!toolCount) sequence.push(task.split('\n', 1)[0]);
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      return toolCount ? '已写入' : [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '初次实现',
+      }]];
+    }
+    if (task.startsWith('[fixing/')) return [['write_file', { path: 'backend.txt', content: '按最新复核返工' }]];
+    if (task.startsWith('[reviewing/')) return ++reviewCalls < 3 ? review(issue('backend')) : review();
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('手工修复仍失败后继续');
+  assert.equal(started.code, 0, started.message);
+  const halted = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(halted.haltReason, 'max_rounds_exceeded');
+  writeFileSync(join(f.root, 'backend.txt'), '尚未完成的手工修复');
+  const fromContinue = sequence.length;
+
+  const continued = await f.api(f.workflow + started.data.id + '/continue', 'POST', { extraRounds: 1 });
+  assert.equal(continued.code, 0, continued.message);
+  const done = await f.latest(run => run.id === started.data.id && run.status === 'completed');
+  assert.deepEqual(sequence.slice(fromContinue), [
+    '[reviewing/reviewer/1]', '[fixing/backend/1]', '[reviewing/reviewer/2]',
+  ]);
+  assert.equal(done.reviews.at(-1).passed, true);
 });
 
 test('内置 Worker 不再自设 20 分钟硬上限，超时由编排器控制并透出真实原因', { timeout: 30000 }, async t => {
