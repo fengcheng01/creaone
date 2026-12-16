@@ -1277,6 +1277,10 @@ export async function startRuntime({
           const { visible } = await readBody(req, browserVisibilitySchema);
           return send(res, await browser.setVisibility(id, visible));
         }
+        if (count === 4 && nested === 'close') {
+          await readBody(req, emptyBodySchema);
+          return send(res, await browser.closePage(id));
+        }
         if (count === 5 && nested === 'handoff' && operation === 'resolve') {
           const { action } = await readBody(req, browserResolveSchema);
           return send(res, await browser.resolve(id, action));

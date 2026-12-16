@@ -49,6 +49,9 @@ const server = createServer((req, res) => {
   if (req.url === '/popup') {
     return res.end('<title>Popup</title><button onclick="window.open(\'/next\', \'_blank\')">打开新窗口</button>');
   }
+  if (req.url === '/delayed-popup') {
+    return res.end('<title>Delayed Popup</title><button onclick="setTimeout(() => window.open(\'/next\', \'_blank\'), 40)">稍后打开新窗口</button>');
+  }
   if (req.url === '/list') {
     const buttons = Array.from({ length: 2000 }, (_, index) =>
       `<button>${index === 1999 ? '底部操作' : '列表按钮 ' + index}</button>`).join('');
@@ -270,6 +273,46 @@ async function verifyBrowserHost() {
   }), error => error.code === 40001 && /新窗口已拦截/u.test(error.message));
   assert.equal((await host.observe('one', 'work')).url, base + '/popup');
 
+  stage = '延迟的新窗口请求保留到下一次读取';
+  await host.open('one', 'work', base + '/delayed-popup');
+  observed = await host.observe('one', 'work');
+  const delayedPopupButton = observed.elements.find(element => element.name === '稍后打开新窗口');
+  const delayedClick = await host.act('one', 'work', {
+    action: 'click', targetId: delayedPopupButton.targetId, observationId: observed.lastObservationId,
+  });
+  assert.equal(delayedClick.url, base + '/delayed-popup');
+  await new Promise(resolve => setTimeout(resolve, 100));
+  await assert.rejects(host.observe('one', 'work'),
+    error => error.code === 40001 && /新窗口已拦截/u.test(error.message));
+  assert.equal((await host.observe('one', 'work')).url, base + '/delayed-popup');
+
+  stage = '关闭网页并保留持久化登录态';
+  assert.equal((await work.cookies.get({ name: 'test' }))[0].value, 'work');
+  await host.closePage('one', 'work');
+  assert.ok(!BrowserWindow.getAllWindows().some(window => window.webContents.getURL() === base + '/delayed-popup'));
+  assert.equal((await host.observe('one', 'work')).isOpen, false);
+  await host.open('one', 'work', base);
+  assert.equal((await work.cookies.get({ name: 'test' }))[0].value, 'work');
+
+  stage = '长期闲置的隐藏窗口自动回收并保护等待接管页面';
+  const reclaimHost = createBrowserHost({ hiddenWindowIdleMs: 120 });
+  idleHost = reclaimHost;
+  await reclaimHost.open('idle', 'work', base + '/ordered?marker=idle');
+  await new Promise(resolve => setTimeout(resolve, 180));
+  assert.ok(!BrowserWindow.getAllWindows().some(window => window.webContents.getURL().includes('marker=idle')));
+  assert.equal((await reclaimHost.observe('idle', 'work')).isOpen, false);
+  await reclaimHost.open('handoff', 'work', base + '/login');
+  await reclaimHost.requestHumanHandoff('handoff', 'work');
+  await reclaimHost.setVisibility('handoff', 'work', false);
+  await new Promise(resolve => setTimeout(resolve, 180));
+  assert.equal((await reclaimHost.setVisibility('handoff', 'work', true)).isOpen, true);
+  await reclaimHost.resolveHandoff('handoff', 'work', 'resume');
+  await reclaimHost.setVisibility('handoff', 'work', false);
+  await new Promise(resolve => setTimeout(resolve, 180));
+  assert.equal((await reclaimHost.observe('handoff', 'work')).isOpen, false);
+  await reclaimHost.close();
+  idleHost = undefined;
+
   stage = '人工接管和清理临时分区';
   const ephemeral = await host.open('one', 'ephemeral', base + '/login');
   assert.match(ephemeral.handoffReason, /登录/u);
@@ -288,6 +331,7 @@ async function verifyBrowserHost() {
 }
 
 let host;
+let idleHost;
 let stage = '启动 Electron';
 const timeout = setTimeout(() => {
   console.error('Electron 实窗浏览器验证超时：' + stage);
@@ -298,6 +342,7 @@ void app.whenReady().then(verifyBrowserHost).then(() => 0, error => {
   return 1;
 }).then(async exitCode => {
   try { await host?.close(); } finally {
+    await idleHost?.close();
     server.closeAllConnections();
     server.close();
     clearTimeout(timeout);

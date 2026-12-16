@@ -1352,6 +1352,7 @@ export interface BrowserHostBridge {
   setVisibility(sessionId: string, mode: BrowserMode, visible: boolean): Promise<BrowserSessionState>;
   requestHumanHandoff(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;
   resolveHandoff(sessionId: string, mode: BrowserMode, action: BrowserHandoffAction): Promise<BrowserSessionState>;
+  closePage(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;
   clearWorkStorage(): Promise<void>;
   closeSession(sessionId: string): Promise<void>;
   onStateChanged?(listener: (state: BrowserSessionState) => void): () => void;

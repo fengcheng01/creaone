@@ -103,6 +103,11 @@ test('浏览器 REST 隔离两个会话并拒绝过期观察及危险协议', as
   assert.equal(browser.storage(other.sessionId).has('cookie'), false);
   await api(path + '/open', 'POST', { url, mode: 'work' });
   assert.equal(browser.storage(sessionId).get('cookie'), 'work');
+  const closed = await api(path + '/close', 'POST', {});
+  assert.equal(closed.isOpen, false);
+  assert.equal(browser.storage(sessionId).get('cookie'), 'work');
+  await api(path + '/open', 'POST', { url, mode: 'work' });
+  assert.equal(browser.storage(sessionId).get('cookie'), 'work');
   assert.deepEqual(await api('/browser/work/clear', 'POST', {}), { cleared: true });
   assert.equal(browser.storage(sessionId).has('cookie'), false);
   assert.equal(browser.temporary.get(sessionId).get('cookie'), 'ephemeral');

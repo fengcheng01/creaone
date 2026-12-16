@@ -64,6 +64,14 @@ export function memoryBrowser() {
     async requestHumanHandoff(id) { return save(id, { isVisible: true, lastObservationId: null, screenshotDataUrl: null, elements: [] }); },
     async resolveHandoff(id) { return save(id, { handoffReason: null }); },
     async clearWorkStorage() { work.clear(); },
+    async closePage(id, mode) {
+      const closed = save(id, {
+        mode, isOpen: false, isVisible: false, url: '', title: '', handoffReason: null,
+        lastObservationId: null, screenshotDataUrl: null, elements: [], error: null,
+      });
+      if (mode === 'ephemeral') temporary.delete(id);
+      return closed;
+    },
     async closeSession(id) { states.delete(id); temporary.delete(id); closed.push(id); },
   };
 }

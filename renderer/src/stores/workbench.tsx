@@ -601,6 +601,7 @@ export interface WorkbenchContextValue {
   observeBrowser: (mode?: BrowserMode) => Promise<BrowserSessionState | null>;
   actBrowser: (input: ActBrowserInput) => Promise<BrowserSessionState | null>;
   toggleBrowserVisibility: (visible?: boolean) => Promise<BrowserSessionState | null>;
+  closeBrowserPage: () => Promise<BrowserSessionState | null>;
   resolveBrowserHandoff: (action: "resume" | "cancel") => Promise<BrowserSessionState | null>;
   clearWorkBrowserStorage: () => Promise<boolean>;
 
@@ -5169,6 +5170,36 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeSessionId, browserState?.isVisible, pushToast]
   );
 
+  /** 关闭当前网页窗口；持久化工作区保留 Cookie 与登录态 */
+  const closeBrowserPage = useCallback(
+    async (): Promise<BrowserSessionState | null> => {
+      if (!activeSessionId) {
+        pushToast("请先选择或创建一个会话", "error");
+        return null;
+      }
+      setBrowserBusy(true);
+      try {
+        const state = await apiClient.closeBrowserPage(activeSessionId);
+        if (activeSessionIdRef.current === activeSessionId) {
+          setBrowserState(state);
+        }
+        pushToast(
+          state.mode === "work"
+            ? "已关闭网页并保留持久化登录态"
+            : "已关闭临时网页并清理临时分区"
+        );
+        return state;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "关闭工作浏览器网页失败";
+        pushToast(msg, "error");
+        return null;
+      } finally {
+        setBrowserBusy(false);
+      }
+    },
+    [activeSessionId, pushToast]
+  );
+
   /** 处置人工接管状态（交还给 Agent 或取消接管） */
   const resolveBrowserHandoff = useCallback(
     async (action: "resume" | "cancel"): Promise<BrowserSessionState | null> => {
@@ -5661,6 +5692,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     observeBrowser,
     actBrowser,
     toggleBrowserVisibility,
+    closeBrowserPage,
     resolveBrowserHandoff,
     clearWorkBrowserStorage,
 

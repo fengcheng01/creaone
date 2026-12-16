@@ -1016,6 +1016,13 @@ class CreaOneApiClient {
     });
   }
 
+  public closeBrowserPage(sessionId: string): Promise<BrowserSessionState> {
+    return this.request<BrowserSessionState>(`/sessions/${encodeURIComponent(sessionId)}/browser/close`, {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+  }
+
   public resolveBrowserHandoff(sessionId: string, action: "resume" | "cancel"): Promise<BrowserSessionState> {
     return this.request<BrowserSessionState>(`/sessions/${encodeURIComponent(sessionId)}/browser/handoff/resolve`, {
       method: "POST",

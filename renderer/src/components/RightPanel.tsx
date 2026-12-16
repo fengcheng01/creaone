@@ -291,6 +291,7 @@ export const RightPanel: React.FC = () => {
     observeBrowser,
     actBrowser,
     toggleBrowserVisibility,
+    closeBrowserPage,
     resolveBrowserHandoff,
     clearWorkBrowserStorage,
     sessionWorkflows,
@@ -1504,6 +1505,21 @@ export const RightPanel: React.FC = () => {
                   >
                     {browserState?.isVisible ? "🙈 隐藏窗口" : "👁 显示窗口"}
                   </button>
+                  {browserState?.isOpen && !browserModeMismatch && !browserState.handoffRequired && (
+                    <button
+                      type="button"
+                      className="btn btn-subtle"
+                      disabled={browserBusy}
+                      onClick={() => void closeBrowserPage()}
+                      title={
+                        browserState.mode === "work"
+                          ? "关闭当前网页窗口并保留持久化登录态"
+                          : "关闭当前临时网页并清理临时分区"
+                      }
+                    >
+                      ✕ 关闭网页
+                    </button>
+                  )}
                   {browserState?.lastObservationId && !browserModeMismatch && (
                     <>
                       <button

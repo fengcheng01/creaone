@@ -145,6 +145,11 @@ export class BrowserManager {
     return this.run(id, async context => this.update(context, await this.host().setVisibility(id, context.state.mode, visible)));
   }
 
+  closePage(id: string) {
+    return this.run(id, async context =>
+      this.update(context, await this.host().closePage(id, context.state.mode)));
+  }
+
   async handoff({ sessionId, turnId, signal }: BrowserToolScope, reason: string) {
     const pending = await this.run(sessionId, async context => {
       signal.throwIfAborted();

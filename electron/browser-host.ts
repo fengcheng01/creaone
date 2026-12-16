@@ -9,6 +9,9 @@ import {
   pageContentFromSnapshot, urlChallenge,
 } from './browser-cdp.ts';
 import type { BrowserTarget, CollectedPageSnapshot, SendCommand } from './browser-cdp.ts';
+import {
+  clearBlockedWindow, consumeBlockedWindow, markBlockedWindow, shouldReclaimHiddenWindow,
+} from './browser-host-lifecycle.ts';
 
 type BrowserEntry = {
   id: string;
@@ -22,10 +25,13 @@ type BrowserEntry = {
   error: string | null;
   interaction: number;
   windowBlocked: boolean;
+  handoffPending: boolean;
+  idleTimer?: ReturnType<typeof setTimeout>;
 };
 
 const blockedWindowMessage = '新窗口已拦截，请改用当前窗口链接，或复制目标地址后调用 browser_open。';
 const readSnapshotTtlMs = 10 * 60_000;
+const defaultHiddenWindowIdleMs = 30 * 60_000;
 
 function configurePartition(partition: Session) {
   partition.setPermissionCheckHandler(() => false);
@@ -76,12 +82,13 @@ function command(entry: BrowserEntry, revision?: number): SendCommand {
   };
 }
 
-export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void> } {
+export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {}): BrowserHostBridge & { close(): Promise<void> } {
   const work = session.fromPartition('persist:creaone-work');
   configurePartition(work);
   const windows = new Map<string, Map<BrowserMode, BrowserEntry>>();
   const listeners = new Set<(state: BrowserSessionState) => void>();
   const scrubbing = new Set<Promise<void>>();
+  const hiddenWindowIdleMs = Math.max(1, Math.trunc(options.hiddenWindowIdleMs ?? defaultHiddenWindowIdleMs));
   let clearing: Promise<void> | undefined;
 
   function state(id: string, mode: BrowserMode, entry?: BrowserEntry): BrowserSessionState {
@@ -109,7 +116,34 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
     return task;
   }
 
-  function destroy(entry: BrowserEntry) {
+  function cancelIdleReclaim(entry: BrowserEntry) {
+    if (entry.idleTimer === undefined) return;
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = undefined;
+  }
+
+  function canReclaimIdleWindow(entry: BrowserEntry) {
+    if (entry.window.isDestroyed()) return false;
+    return shouldReclaimHiddenWindow({
+      destroyed: false,
+      visible: entry.window.isVisible(),
+      interaction: entry.interaction,
+      handoffPending: entry.handoffPending,
+    });
+  }
+
+  function scheduleIdleReclaim(entry: BrowserEntry) {
+    cancelIdleReclaim(entry);
+    if (!canReclaimIdleWindow(entry)) return;
+    entry.idleTimer = setTimeout(() => {
+      entry.idleTimer = undefined;
+      if (canReclaimIdleWindow(entry)) destroy(entry);
+    }, hiddenWindowIdleMs);
+    entry.idleTimer.unref?.();
+  }
+
+  function destroy(entry: BrowserEntry, notify = true) {
+    cancelIdleReclaim(entry);
     const contexts = windows.get(entry.id);
     if (contexts?.get(entry.mode) !== entry) return;
     contexts.delete(entry.mode);
@@ -117,8 +151,10 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
     invalidate(entry);
     clearReadSnapshot(entry);
     if (!entry.window.isDestroyed()) entry.window.destroy();
-    emit(entry, false);
+    if (notify) emit(entry, false);
     if (entry.mode === 'ephemeral') return cleanup(entry.partition);
+    work.flushStorageData();
+    void work.cookies.flushStore().catch(() => {});
   }
 
   function entryFor(id: string, mode: BrowserMode) {
@@ -134,12 +170,13 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
     });
     const entry: BrowserEntry = {
       id, mode, partition, window, revision: 0, reason: null, error: null, interaction: 0, windowBlocked: false,
+      handoffPending: false,
     };
     const contents = window.webContents;
     contexts.set(mode, entry);
     windows.set(id, contexts);
     contents.setWindowOpenHandler(() => {
-      entry.windowBlocked = true;
+      markBlockedWindow(entry);
       entry.error = blockedWindowMessage;
       if (!entry.interaction) emit(entry);
       return { action: 'deny' };
@@ -173,11 +210,20 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
     });
     window.on('close', event => {
       event.preventDefault();
-      if (mode === 'work') window.hide();
+      if (mode === 'work') {
+        window.hide();
+        scheduleIdleReclaim(entry);
+      }
       else void destroy(entry)?.catch(() => {});
     });
-    window.on('show', () => { if (!entry.interaction) emit(entry); });
-    window.on('hide', () => { if (!entry.interaction) emit(entry); });
+    window.on('show', () => {
+      scheduleIdleReclaim(entry);
+      if (!entry.interaction) emit(entry);
+    });
+    window.on('hide', () => {
+      scheduleIdleReclaim(entry);
+      if (!entry.interaction) emit(entry);
+    });
     window.on('resize', () => {
       if (!entry.observation) return;
       invalidate(entry);
@@ -196,12 +242,20 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
   }
 
   async function operate<T>(entry: BrowserEntry, operation: () => Promise<T>) {
+    cancelIdleReclaim(entry);
     entry.interaction += 1;
     try {
       return await operation();
     } finally {
       entry.interaction -= 1;
+      scheduleIdleReclaim(entry);
     }
+  }
+
+  function takeBlockedWindow(entry: BrowserEntry) {
+    if (!consumeBlockedWindow(entry)) return undefined;
+    entry.error = null;
+    return new ApiError(40001, blockedWindowMessage);
   }
 
   async function challenge(entry: BrowserEntry, send: SendCommand) {
@@ -240,6 +294,7 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
       return operate(entry, async () => {
         invalidate(entry);
         clearReadSnapshot(entry);
+        clearBlockedWindow(entry);
         entry.error = null;
         entry.reason = null;
         const contents = entry.window.webContents;
@@ -261,6 +316,8 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
       const entry = windows.get(id)?.get(mode);
       if (!entry || !pageUrl(entry)) return state(id, mode, entry);
       return operate(entry, async () => {
+        const blocked = takeBlockedWindow(entry);
+        if (blocked) throw blocked;
         invalidate(entry);
         entry.error = null;
         const revision = entry.revision;
@@ -271,6 +328,8 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
           const observationId = randomUUID();
           const [targets, screenshotDataUrl] = await Promise.all([collectTargets(send, observationId), screenshot(entry, send)]);
           if (entry.revision !== revision) throw staleObservation();
+          const lateBlocked = takeBlockedWindow(entry);
+          if (lateBlocked) throw lateBlocked;
           entry.observation = { id: observationId, targets, screenshotDataUrl };
           return state(id, mode, entry);
         } catch (error) {
@@ -284,6 +343,8 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
       const url = entry ? pageUrl(entry) : '';
       if (!entry || !url) throw new ApiError(40001, '请先打开工作浏览器网页');
       return operate(entry, async () => {
+        const blocked = takeBlockedWindow(entry);
+        if (blocked) throw blocked;
         if (options?.snapshotId) {
           const cached = entry.readSnapshot;
           const expired = cached && Date.now() - cached.createdAt > readSnapshotTtlMs;
@@ -307,6 +368,8 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
           url, title: entry.window.webContents.getTitle().slice(0, 1024),
         }, { includeValues: options?.includeValues === true });
         if (entry.revision !== revision) throw new ApiError(40901, '页面已变化，请从 offset 0 重新读取');
+        const lateBlocked = takeBlockedWindow(entry);
+        if (lateBlocked) throw lateBlocked;
         const snapshotId = randomUUID();
         entry.readSnapshot = { id: snapshotId, createdAt: Date.now(), value: snapshot };
         return pageContentFromSnapshot(snapshot, options, snapshotId);
@@ -320,15 +383,21 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
       const target = input.targetId ? entry.observation.targets.get(input.targetId) : undefined;
       invalidate(entry);
       return operate(entry, async () => {
+        const priorBlocked = takeBlockedWindow(entry);
+        if (priorBlocked) throw priorBlocked;
         const send = command(entry, entry.revision);
-        entry.windowBlocked = false;
+        clearBlockedWindow(entry);
         try {
           await challenge(entry, send);
           if (!entry.reason) {
             if (action.data.action !== 'scroll') clearReadSnapshot(entry);
             await dispatchBrowserAction(entry.window.webContents, send, action.data, target);
             await new Promise<void>(resolve => setImmediate(resolve));
-            if (entry.windowBlocked) throw new ApiError(40001, blockedWindowMessage);
+            const latestBlocked = takeBlockedWindow(entry);
+            if (latestBlocked) {
+              entry.error = blockedWindowMessage;
+              throw latestBlocked;
+            }
           }
           return state(id, mode, entry);
         } catch (error) {
@@ -352,6 +421,7 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
       if (!entry || !pageUrl(entry)) throw new ApiError(40001, '请先在工作浏览器打开网页');
       return operate(entry, async () => {
         invalidate(entry);
+        entry.handoffPending = true;
         entry.window.setAlwaysOnTop(true, 'floating');
         if (entry.window.isMinimized()) entry.window.restore();
         entry.window.show();
@@ -362,12 +432,22 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
     async resolveHandoff(id, mode) {
       const entry = windows.get(id)?.get(mode);
       if (entry) {
-        invalidate(entry);
-        clearReadSnapshot(entry);
-        entry.reason = urlChallenge(pageUrl(entry));
-        entry.window.setAlwaysOnTop(false);
+        return operate(entry, async () => {
+          invalidate(entry);
+          clearReadSnapshot(entry);
+          entry.handoffPending = false;
+          entry.reason = urlChallenge(pageUrl(entry));
+          entry.window.setAlwaysOnTop(false);
+          return state(id, mode, entry);
+        });
       }
       return state(id, mode, entry);
+    },
+    async closePage(id, mode) {
+      const entry = windows.get(id)?.get(mode);
+      if (!entry) return state(id, mode);
+      await destroy(entry, false);
+      return state(id, mode);
     },
     clearWorkStorage() {
       clearing ??= Promise.resolve().then(async () => {
@@ -382,7 +462,7 @@ export function createBrowserHost(): BrowserHostBridge & { close(): Promise<void
       return clearing;
     },
     async closeSession(id) {
-      await Promise.all([...(windows.get(id)?.values() ?? [])].map(destroy));
+      await Promise.all([...(windows.get(id)?.values() ?? [])].map(entry => destroy(entry)));
       work.flushStorageData();
       await work.cookies.flushStore();
     },
