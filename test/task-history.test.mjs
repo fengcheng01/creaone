@@ -3,6 +3,9 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import {
+  TASK_HISTORY_PAGE_SIZE, encodeTaskHistoryCursor, parseTaskHistoryCursor,
+} from '../common/task-history.ts';
 import { Store } from '../src/storage/db.ts';
 
 function fixture(t) {
@@ -109,7 +112,7 @@ test('任务历史按范围汇总已结束对话与编排，排除工作流重�
   assert.equal(month.records.find(row => row.turnId === 'old').status, 'completed');
 });
 
-test('任务历史最多返回最近 200 条并标记截断', t => {
+test('任务历史按稳定游标分页，每页最多 200 条且不重复不遗漏', t => {
   const store = fixture(t);
   const session = store.createSession({ workspaceId: 'personal', title: '批量历史' });
   const now = Date.parse('2026-12-15T12:00:00.000Z');
@@ -120,8 +123,77 @@ test('任务历史最多返回最近 200 条并标记截断', t => {
     }
   });
   const history = store.taskHistory('24h', now);
-  assert.equal(history.records.length, 200);
+  assert.equal(history.records.length, TASK_HISTORY_PAGE_SIZE);
   assert.equal(history.truncated, true);
   assert.equal(history.records[0].turnId, 'turn-0');
   assert.equal(history.records.at(-1).turnId, 'turn-199');
+  assert.ok(history.nextBefore);
+  const cursor = parseTaskHistoryCursor(history.nextBefore);
+  assert.deepEqual(cursor, {
+    range: '24h',
+    at: now,
+    updatedAt: history.records.at(-1).updatedAt,
+    id: history.records.at(-1).id
+  });
+  const older = store.taskHistory('24h', cursor.at, cursor);
+  assert.equal(older.records.length, 5);
+  assert.equal(older.truncated, false);
+  assert.equal(older.nextBefore, undefined);
+  assert.equal(older.generatedAt, history.generatedAt);
+  assert.equal(older.from, history.from);
+  const ids = [...history.records, ...older.records].map(row => row.id);
+  assert.equal(ids.length, 205);
+  assert.equal(new Set(ids).size, 205);
+  assert.throws(() => store.taskHistory('7d', cursor.at, cursor), /分页范围不匹配/u);
+});
+
+test('同时间戳的对话与编排跨页顺序稳定，损坏或跨范围游标会被拒绝', t => {
+  const store = fixture(t);
+  const session = store.createSession({ workspaceId: 'personal', title: '同刻任务' });
+  const now = Date.parse('2026-12-15T12:00:00.000Z');
+  const at = now - 60_000;
+  store.transaction(() => {
+    for (let index = 0; index < 105; index++) {
+      appendTurn(store, session.id, 'turn-' + index, '对话 ' + index, 'turn_completed',
+        { finishReason: 'stop' }, at);
+    }
+    for (let index = 0; index < 205; index++) {
+      store.append(session.id, 'system', 'turn_completed', { turnId: 'turn-0', finishReason: 'stop' });
+    }
+    store.run('UPDATE events SET created_at=? WHERE session_id=? AND json_extract(payload_json, \'$.turnId\')=? AND type=\'turn_completed\'',
+      new Date(at).toISOString(), session.id, 'turn-0');
+    for (let index = 0; index < 105; index++) {
+      const run = store.createWorkflowRun({
+        sessionId: session.id, workspaceId: 'personal', turnId: 'flow-' + index, mode: 'full',
+        prompt: '编排 ' + index, status: 'planning', currentPhase: 'planning',
+        maxRounds: 1, profileSnapshot: {}
+      });
+      store.updateWorkflowRun(run.id, { status: 'completed' });
+      store.run('UPDATE workflow_runs SET updated_at=? WHERE id=?', new Date(at).toISOString(), run.id);
+    }
+  });
+
+  const first = store.taskHistory('24h', now);
+  assert.equal(first.records.length, TASK_HISTORY_PAGE_SIZE);
+  assert.equal(first.truncated, true);
+  const cursor = parseTaskHistoryCursor(first.nextBefore);
+  assert.ok(cursor);
+  const older = store.taskHistory('24h', cursor.at, cursor);
+  assert.equal(first.records.length + older.records.length, 210);
+  assert.equal(older.truncated, false);
+  const ids = [...first.records, ...older.records].map(row => row.id);
+  assert.equal(new Set(ids).size, 210);
+  for (let index = 1; index < first.records.length; index++) {
+    const previous = first.records[index - 1];
+    const current = first.records[index];
+    assert.ok(previous.updatedAt > current.updatedAt
+      || (previous.updatedAt === current.updatedAt && previous.id > current.id));
+  }
+
+  assert.equal(parseTaskHistoryCursor('not-json'), null);
+  assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, range: '90d' })), null);
+  assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, id: '' })), null);
+  assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, at: 'now' })), null);
+  assert.equal(parseTaskHistoryCursor(JSON.stringify({ ...cursor, at: 1e20 })), null);
+  assert.equal(parseTaskHistoryCursor(encodeTaskHistoryCursor({ ...cursor, id: 'x'.repeat(513) })), null);
 });

@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  isTaskHistoryRange, summarizeTaskHistory, taskHistoryRangeMs, taskHistoryTrend
+  TASK_HISTORY_PAGE_SIZE, isTaskHistoryRange, summarizeTaskHistory, taskHistoryRangeMs, taskHistoryTrend
 } from "../../common/task-history.ts";
 import {
   TASK_ACTIVITY_FALLBACK_POLL_MS,
   TASK_ACTIVITY_POLL_MS,
+  appendTaskHistoryPage,
   filterTaskActivities,
   filterTaskHistory,
   queueActionMeta,
   queueActivityPatch,
   queueActivitySummary,
+  reconcileTaskHistory,
   summarizeActivity,
   taskActivityPollInterval,
   taskBudgets
@@ -194,4 +196,70 @@ test("历史任务搜索额外匹配需求摘要和异常分类", () => {
   assert.deepEqual(ids("上下文限制"), ["r1"]);
   assert.deepEqual(ids("网络 token"), ["r2"]);
   assert.deepEqual(ids("不存在"), []);
+});
+
+const historyNow = Date.parse("2026-12-16T12:00:00.000Z");
+const historyRow = (id, offset) => ({
+  id,
+  sessionId: "s1",
+  sessionTitle: "历史任务",
+  workspaceName: "CreaOne",
+  promptExcerpt: id,
+  turnId: id,
+  status: "completed",
+  updatedAt: new Date(historyNow - offset * 1000).toISOString()
+});
+const historyPage = (records, extra = {}) => ({
+  range: "7d",
+  from: new Date(historyNow - 7 * 24 * 60 * 60 * 1000).toISOString(),
+  generatedAt: new Date(historyNow).toISOString(),
+  truncated: false,
+  records,
+  ...extra
+});
+
+test("任务历史追加更早一页时去重并保留当前统计时间锚点", () => {
+  const currentRecords = Array.from({ length: TASK_HISTORY_PAGE_SIZE }, (_, index) => historyRow("r" + index, index));
+  const current = historyPage(currentRecords, {
+    generatedAt: "2026-12-16T12:05:00.000Z",
+    truncated: true,
+    nextBefore: "cursor-1"
+  });
+  const olderRecords = Array.from({ length: 5 }, (_, index) => historyRow("r" + (index + 200), index + 200));
+  const next = appendTaskHistoryPage(current, historyPage([...olderRecords, currentRecords.at(-1)], {
+    generatedAt: "2026-12-16T11:00:00.000Z",
+    truncated: false
+  }));
+  assert.equal(next.records.length, 205);
+  assert.equal(new Set(next.records.map(row => row.id)).size, 205);
+  assert.equal(next.records.at(-1).id, "r204");
+  assert.equal(next.generatedAt, "2026-12-16T12:05:00.000Z");
+  assert.equal(next.truncated, false);
+  assert.equal(next.nextBefore, undefined);
+});
+
+test("后台刷新合并新任务，不丢已加载旧页；首屏完全换一批时回到最新页", () => {
+  const currentRecords = Array.from({ length: 205 }, (_, index) => historyRow("r" + index, index));
+  const current = historyPage(currentRecords, { truncated: true, nextBefore: "older-cursor" });
+  const freshRecords = [
+    ...Array.from({ length: 5 }, (_, index) => historyRow("new-" + index, -5 + index)),
+    ...currentRecords.slice(0, 195)
+  ];
+  const merged = reconcileTaskHistory(current, historyPage(freshRecords, {
+    truncated: true,
+    nextBefore: "fresh-cursor",
+    generatedAt: "2026-12-16T12:06:00.000Z"
+  }));
+  assert.equal(merged.records.length, 210);
+  assert.equal(new Set(merged.records.map(row => row.id)).size, 210);
+  assert.equal(merged.records[0].id, "new-0");
+  assert.equal(merged.generatedAt, "2026-12-16T12:06:00.000Z");
+  assert.equal(merged.truncated, true);
+  assert.equal(merged.nextBefore, "older-cursor");
+
+  const shifted = historyPage(
+    Array.from({ length: TASK_HISTORY_PAGE_SIZE }, (_, index) => historyRow("q" + index, index)),
+    { truncated: true, nextBefore: "shifted-cursor" }
+  );
+  assert.equal(reconcileTaskHistory(current, shifted), shifted);
 });

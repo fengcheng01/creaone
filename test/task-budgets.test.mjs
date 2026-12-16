@@ -90,6 +90,7 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
     timeLimitMs: done.timeLimitMs, tokenLimit: done.tokenLimit,
   });
   await f.api('/activity/history?range=bad', undefined, 'GET', 40001);
+  await f.api('/activity/history?range=24h&before=not-a-cursor', undefined, 'GET', 40001);
   await f.restart();
   assert.deepEqual(await f.usage(), [done]);
   assert.equal((await f.api(config)).taskTimeLimitMinutes, 5);

@@ -10,6 +10,8 @@ export const taskHistoryRanges: ReadonlyArray<{ id: TaskHistoryRange; label: str
   { id: '30d', label: '近 30 天' }
 ];
 
+export const TASK_HISTORY_PAGE_SIZE = 200;
+
 const hour = 60 * 60 * 1000;
 export const taskHistoryRangeMs: Record<TaskHistoryRange, number> = {
   '24h': 24 * hour,
@@ -19,6 +21,38 @@ export const taskHistoryRangeMs: Record<TaskHistoryRange, number> = {
 
 export function isTaskHistoryRange(value: unknown): value is TaskHistoryRange {
   return value === '24h' || value === '7d' || value === '30d';
+}
+
+export interface TaskHistoryCursor {
+  range: TaskHistoryRange;
+  at: number;
+  updatedAt: string;
+  id: string;
+}
+
+export function encodeTaskHistoryCursor(cursor: TaskHistoryCursor): string {
+  return JSON.stringify(cursor);
+}
+
+/** 解析历史分页游标，拒绝字段错误或无效时间。调用方再核对范围。 */
+export function parseTaskHistoryCursor(raw: string): TaskHistoryCursor | null {
+  if (!raw || raw.length > 1024) return null;
+  try {
+    const value = JSON.parse(raw) as Partial<TaskHistoryCursor>;
+    if (!value || !isTaskHistoryRange(value.range)
+      || typeof value.at !== 'number' || !Number.isSafeInteger(value.at)
+      || !Number.isFinite(new Date(value.at).getTime())
+      || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))
+      || typeof value.id !== 'string' || !value.id || value.id.length > 512) return null;
+    return {
+      range: value.range,
+      at: value.at,
+      updatedAt: new Date(Date.parse(value.updatedAt)).toISOString(),
+      id: value.id
+    };
+  } catch {
+    return null;
+  }
 }
 
 function median(values: number[]) {

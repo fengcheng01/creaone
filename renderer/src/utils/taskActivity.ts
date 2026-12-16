@@ -1,4 +1,5 @@
-import type { MessageQueue, SessionActivity, TaskHistoryRecord } from "../../../src/shared/contract.ts";
+import { TASK_HISTORY_PAGE_SIZE } from "../../../common/task-history.ts";
+import type { MessageQueue, SessionActivity, TaskHistory, TaskHistoryRecord } from "../../../src/shared/contract.ts";
 
 export const TASK_ACTIVITY_POLL_MS = 3000;
 export const TASK_ACTIVITY_FALLBACK_POLL_MS = 15000;
@@ -52,6 +53,57 @@ export function filterTaskHistory(query: string, rows: readonly TaskHistoryRecor
     row.workflowId,
     row.issue ? issueLabels[row.issue] : undefined
   ]));
+}
+
+function sortTaskHistory(records: readonly TaskHistoryRecord[]) {
+  return [...records].sort((left, right) => {
+    const leftAt = Date.parse(left.updatedAt);
+    const rightAt = Date.parse(right.updatedAt);
+    const byTime = (Number.isFinite(rightAt) ? rightAt : 0) - (Number.isFinite(leftAt) ? leftAt : 0);
+    if (byTime) return byTime;
+    return left.id === right.id ? 0 : left.id < right.id ? 1 : -1;
+  });
+}
+
+/** 把下一页更早的历史追加到当前列表，保留当前范围的统计时间锚点。 */
+export function appendTaskHistoryPage(current: TaskHistory, page: TaskHistory): TaskHistory {
+  if (current.range !== page.range) return page;
+  const seen = new Set(current.records.map(record => record.id));
+  const records = [
+    ...current.records,
+    ...page.records.filter(record => !seen.has(record.id))
+  ];
+  const next: TaskHistory = {
+    range: current.range,
+    from: current.from,
+    generatedAt: current.generatedAt,
+    truncated: page.truncated,
+    records
+  };
+  if (page.nextBefore) next.nextBefore = page.nextBefore;
+  return next;
+}
+
+/**
+ * 后台刷新第一页时保留已经加载的旧记录。
+ * 第一页与现有记录没有重叠时无法确认中间没有缺口，回到最新一页。
+ */
+export function reconcileTaskHistory(current: TaskHistory | null, newest: TaskHistory): TaskHistory {
+  if (!current || current.range !== newest.range || current.records.length <= TASK_HISTORY_PAGE_SIZE) {
+    return newest;
+  }
+  const newestIds = new Set(newest.records.map(record => record.id));
+  if (!current.records.some(record => newestIds.has(record.id))) return newest;
+  const older = current.records.filter(record => !newestIds.has(record.id));
+  const next: TaskHistory = {
+    range: current.range,
+    from: newest.from,
+    generatedAt: newest.generatedAt,
+    truncated: current.truncated,
+    records: sortTaskHistory([...newest.records, ...older])
+  };
+  if (current.nextBefore) next.nextBefore = current.nextBefore;
+  return next;
 }
 
 export function summarizeActivity(rows: readonly SessionActivity[]) {

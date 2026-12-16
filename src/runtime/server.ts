@@ -22,7 +22,7 @@ import type {
   ApiResponse, ArtifactPreview, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig,
   SessionStats, StreamEvents, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
 } from '../shared/contract.ts';
-import { isTaskHistoryRange } from '../../common/task-history.ts';
+import { isTaskHistoryRange, parseTaskHistoryCursor } from '../../common/task-history.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
@@ -744,7 +744,11 @@ export async function startRuntime({
     if (method === 'GET' && resource === 'activity' && id === 'history' && count === 2) {
       const range = url.searchParams.get('range') ?? '7d';
       if (!isTaskHistoryRange(range)) throw badRequest();
-      return send(res, store.taskHistory(range));
+      const before = url.searchParams.get('before');
+      if (before === null) return send(res, store.taskHistory(range));
+      const cursor = parseTaskHistoryCursor(before);
+      if (!cursor || cursor.range !== range) throw badRequest();
+      return send(res, store.taskHistory(range, cursor.at, cursor));
     }
 
     if (resource === 'workspaces') {

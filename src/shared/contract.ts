@@ -1440,6 +1440,8 @@ export interface TaskHistory {
   from: string;
   generatedAt: string;
   truncated: boolean;
+  /** 加载更早记录时原样传给下一次历史查询，不包含任务正文。 */
+  nextBefore?: string;
   records: TaskHistoryRecord[];
 }
 

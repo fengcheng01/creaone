@@ -15,7 +15,9 @@ import type {
   TaskHistory, TaskHistoryRange, TaskHistoryRecord, WorkflowGraphRecord, WorkflowGraphsState, WorkflowRun, SessionHandoffSelection,
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
-import { taskHistoryRangeMs } from '../../common/task-history.ts';
+import {
+  TASK_HISTORY_PAGE_SIZE, encodeTaskHistoryCursor, taskHistoryRangeMs, type TaskHistoryCursor,
+} from '../../common/task-history.ts';
 import { WORKFLOW_INTERRUPTED_MESSAGE } from '../../common/workflow-recovery.ts';
 import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens } from '../shared/context-window.ts';
 import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
@@ -847,12 +849,16 @@ export class Store extends DatabaseConnection {
   }
 
   // 任务历史只返回已结束任务，排除工具日志、错误原文、命令和本机路径。
-  taskHistory(range: TaskHistoryRange, at = Date.now()): TaskHistory {
-    const limit = 200;
+  taskHistory(range: TaskHistoryRange, at = Date.now(), before?: TaskHistoryCursor): TaskHistory {
+    if (before && before.range !== range) throw new ApiError(40001, '任务历史分页范围不匹配');
+    const limit = TASK_HISTORY_PAGE_SIZE;
     const fromMs = at - taskHistoryRangeMs[range];
     const from = new Date(fromMs).toISOString();
     const generatedAt = new Date(at).toISOString();
     const records: TaskHistoryRecord[] = [];
+    const workflowCursor = before
+      ? 'AND (w.updated_at < ? OR (w.updated_at = ? AND w.id < ?))'
+      : '';
     type WorkflowHistoryRow = {
       workflowId: string; sessionId: string; sessionTitle: string; workspaceName: string;
       turnId: string; prompt: string | null; workflowStatus: WorkflowRunStatus; round: number;
@@ -867,8 +873,10 @@ export class Store extends DatabaseConnection {
       JOIN sessions s ON s.id=w.session_id
       JOIN workspaces ws ON ws.id=s.workspace_id
       LEFT JOIN task_usage tu ON tu.session_id=w.session_id AND tu.turn_id=w.turn_id
-      WHERE w.status IN ('completed','halted','failed','cancelled') AND w.updated_at>=?
-      ORDER BY w.updated_at DESC, w.rowid DESC LIMIT ?`, from, limit + 1);
+      WHERE w.status IN ('completed','halted','failed','cancelled') AND w.updated_at>=? AND w.updated_at<=?
+        ${workflowCursor}
+      ORDER BY w.updated_at DESC, w.id DESC LIMIT ?`,
+    from, generatedAt, ...(before ? [before.updatedAt, before.updatedAt, before.id] : []), limit + 1);
     for (const row of workflows) {
       const interrupted = row.message === interruptedWorkflow;
       const status: TaskHistoryRecord['status'] = row.workflowStatus === 'completed' ? 'completed'
@@ -888,8 +896,12 @@ export class Store extends DatabaseConnection {
       eventId: string; sessionId: string; sessionTitle: string; workspaceName: string;
       turnId: string; eventType: string; finishReason: string | null; interrupted: number | null;
       limited: number | null; message: string | null; prompt: string | null;
-      updatedAt: string; usageJson: string | null;
+      updatedAt: string; usageJson: string | null; recordId: string;
     };
+    const turnCursor = before
+      ? `AND (e.created_at < ? OR (e.created_at = ? AND
+          (e.session_id || ':' || json_extract(e.payload_json, '$.turnId')) < ?))`
+      : '';
     const turns = this.all<TurnHistoryRow>(`
       SELECT e.id AS eventId, e.session_id AS sessionId, s.title AS sessionTitle,
         ws.name AS workspaceName, json_extract(e.payload_json, '$.turnId') AS turnId,
@@ -898,6 +910,7 @@ export class Store extends DatabaseConnection {
         e.payload_json ->> '$.stepLimitReached' AS limited,
         e.payload_json ->> '$.message' AS message, e.created_at AS updatedAt,
         tu.usage_json AS usageJson,
+        (e.session_id || ':' || json_extract(e.payload_json, '$.turnId')) AS recordId,
         (SELECT substr(json_extract(um.payload_json, '$.content'), 1, 4096) FROM events um
           WHERE um.session_id=e.session_id AND um.type='user_message' AND json_valid(um.payload_json)
             AND json_extract(um.payload_json, '$.turnId')=json_extract(e.payload_json, '$.turnId')
@@ -907,13 +920,22 @@ export class Store extends DatabaseConnection {
       JOIN workspaces ws ON ws.id=s.workspace_id
       LEFT JOIN task_usage tu ON tu.session_id=e.session_id
         AND tu.turn_id=json_extract(e.payload_json, '$.turnId')
-      WHERE e.type IN ('turn_completed','turn_error') AND e.created_at>=? AND json_valid(e.payload_json)
+      WHERE e.type IN ('turn_completed','turn_error') AND e.created_at>=? AND e.created_at<=? AND json_valid(e.payload_json)
         AND typeof(json_extract(e.payload_json, '$.turnId'))='text'
+        AND e.seq = (
+          SELECT max(latest.seq) FROM events latest
+          WHERE latest.session_id=e.session_id
+            AND latest.type IN ('turn_completed','turn_error')
+            AND json_valid(latest.payload_json)
+            AND json_extract(latest.payload_json, '$.turnId')=json_extract(e.payload_json, '$.turnId')
+        )
         AND NOT EXISTS (
           SELECT 1 FROM workflow_runs w WHERE w.session_id=e.session_id
             AND w.turn_id=json_extract(e.payload_json, '$.turnId')
         )
-      ORDER BY e.created_at DESC, e.seq DESC LIMIT ?`, from, limit + 1);
+        ${turnCursor}
+      ORDER BY e.created_at DESC, recordId DESC LIMIT ?`,
+    from, generatedAt, ...(before ? [before.updatedAt, before.updatedAt, before.id] : []), limit + 1);
     const seen = new Set<string>();
     for (const row of turns) {
       const key = row.sessionId + '\0' + row.turnId;
@@ -939,13 +961,24 @@ export class Store extends DatabaseConnection {
     records.sort((left, right) => {
       const leftAt = Date.parse(left.updatedAt);
       const rightAt = Date.parse(right.updatedAt);
-      return (Number.isFinite(rightAt) ? rightAt : 0) - (Number.isFinite(leftAt) ? leftAt : 0);
+      const byTime = (Number.isFinite(rightAt) ? rightAt : 0) - (Number.isFinite(leftAt) ? leftAt : 0);
+      if (byTime) return byTime;
+      return left.id === right.id ? 0 : left.id < right.id ? 1 : -1;
     });
-    return {
+    const truncated = records.length > limit;
+    const page = records.slice(0, limit);
+    const last = page.at(-1);
+    const history: TaskHistory = {
       range, from, generatedAt,
-      truncated: records.length > limit,
-      records: records.slice(0, limit)
+      truncated,
+      records: page
     };
+    if (truncated && last) {
+      history.nextBefore = encodeTaskHistoryCursor({
+        range, at, updatedAt: last.updatedAt, id: last.id
+      });
+    }
+    return history;
   }
 
   unfinishedTurns() {

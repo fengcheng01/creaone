@@ -24,12 +24,14 @@ import {
 } from "../utils/messageQueue";
 import { resolveWorkflowCurrentPhaseLabel } from "../utils/orchestration";
 import {
+  appendTaskHistoryPage,
   filterTaskActivities,
   filterTaskHistory,
   issueLabels,
   queueActionMeta,
   queueActivityPatch,
   queueActivitySummary,
+  reconcileTaskHistory,
   summarizeActivity,
   taskActivityPollInterval,
   taskBudgets
@@ -171,6 +173,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [range, setRange] = useState<TaskHistoryRange>("7d");
   const [history, setHistory] = useState<TaskHistory | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
   const [historyStale, setHistoryStale] = useState(false);
   const [expandedQueue, setExpandedQueue] = useState<string | null>(null);
   const [queueDetail, setQueueDetail] = useState<MessageQueue | null>(null);
@@ -189,6 +192,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const expandedQueueRef = useRef<string | null>(null);
   const queueRequest = useRef(0);
+  const historyMoreRequest = useRef(0);
   const queueBusyRef = useRef(false);
   const lastPending = useRef(new Set<string>());
   const online = runtimeStatus === "online";
@@ -292,7 +296,10 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
         const next = await apiClient.taskHistory(range);
         if (disposed) return;
         setHistoryStale(false);
-        setHistory(previous => previous && JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+        setHistory(previous => {
+          const merged = reconcileTaskHistory(previous, next);
+          return previous && JSON.stringify(previous) === JSON.stringify(merged) ? previous : merged;
+        });
       } catch {
         if (!disposed) setHistoryStale(true);
       } finally {
@@ -354,6 +361,26 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
       }
     } finally {
       if (queueRequest.current === request) setQueueDetailLoading(false);
+    }
+  };
+  const loadMoreHistory = async () => {
+    const before = history?.nextBefore;
+    if (!before || historyLoadingMore) return;
+    const request = ++historyMoreRequest.current;
+    const requestedRange = range;
+    setHistoryLoadingMore(true);
+    try {
+      const page = await apiClient.taskHistory(requestedRange, before);
+      if (historyMoreRequest.current !== request) return;
+      setHistory(current => current?.range === requestedRange && current.nextBefore === before
+        ? appendTaskHistoryPage(current, page)
+        : current);
+    } catch (error) {
+      if (historyMoreRequest.current === request) {
+        pushToast(error instanceof Error ? error.message : "加载更早任务失败，请稍后重试", "error");
+      }
+    } finally {
+      if (historyMoreRequest.current === request) setHistoryLoadingMore(false);
     }
   };
   const closeQueueDetails = () => {
@@ -671,6 +698,8 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                 {taskHistoryRanges.map(item => (
                   <button key={item.id} aria-pressed={range === item.id} onClick={() => {
                     if (range === item.id) return;
+                    historyMoreRequest.current++;
+                    setHistoryLoadingMore(false);
                     setRange(item.id);
                     setHistory(null);
                     setHistoryStale(false);
@@ -702,7 +731,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             </div>
           )}
           {view === "history" && historySummary && (
-            <div className="task-metrics task-history-metrics" aria-label="历史执行效率">
+            <div className="task-metrics task-history-metrics" aria-label="已加载历史任务效率">
               <span>已完成 / 任务数<strong>{historySummary.completed} / {historySummary.total}</strong></span>
               <span title="取消的任务不计入成功率">成功率
                 <strong>{historySummary.successRate === null ? "—" : `${Math.round(historySummary.successRate)}%`}</strong>
@@ -886,7 +915,10 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
             ) : !online && !history ? <p>连接运行时后可读取任务历史。</p>
               : historyLoading && !history ? <p>正在读取任务历史…</p>
               : historyStale && !history ? <p>暂时无法读取任务历史，稍后会自动重试。</p>
-              : shownHistory.length === 0 ? <p>{searching ? "没有符合搜索和筛选条件的历史任务。"
+              : shownHistory.length === 0 ? <p>{searching
+                ? (history?.truncated
+                  ? "当前已加载记录中没有符合搜索和筛选条件的任务，可加载更早任务继续查找。"
+                  : "没有符合搜索和筛选条件的历史任务。")
                 : filter === "all"
                 ? "所选时间范围没有已结束的任务。" : "没有符合筛选条件的历史任务。"}</p>
               : shownHistory.map((r) => {
@@ -915,10 +947,18 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                 );
               })}
           </div>
+          {view === "history" && history?.nextBefore && (
+            <div className="task-history-more">
+              <button type="button" disabled={historyLoadingMore} onClick={() => void loadMoreHistory()}>
+                {historyLoadingMore ? "正在加载更早任务…" : "加载更早任务"}
+              </button>
+            </div>
+          )}
           <footer>
             <span>{view === "current" ? "每个会话显示最近一次任务"
-              : history?.truncated ? "仅保留所选范围内最近 200 条已结束任务"
-                : "仅统计所选范围内已结束任务"}</span>
+              : !history?.records.length ? "所选范围暂无已结束任务"
+                : history.truncated ? `已加载 ${history.records.length} 条，可继续加载更早记录`
+                  : `已显示所选范围内全部 ${history.records.length} 条已结束任务`}</span>
             <div className="task-notification-options">
               {window.creaoneHost?.setApprovalNotifications && <label>
                 <input type="checkbox" checked={notify} onChange={(event) => {

@@ -428,8 +428,10 @@ class CreaOneApiClient {
     return this.request<SessionActivity[]>(metrics ? "/activity?metrics=1" : "/activity", { signal: AbortSignal.timeout(5000) });
   }
 
-  public taskHistory(range: TaskHistoryRange): Promise<TaskHistory> {
-    return this.request<TaskHistory>("/activity/history?range=" + encodeURIComponent(range), {
+  public taskHistory(range: TaskHistoryRange, before?: string): Promise<TaskHistory> {
+    const query = new URLSearchParams({ range });
+    if (before) query.set("before", before);
+    return this.request<TaskHistory>("/activity/history?" + query.toString(), {
       signal: AbortSignal.timeout(8000)
     });
   }
