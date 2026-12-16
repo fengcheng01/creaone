@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -94,6 +94,8 @@ test('运行时只在轮次完成后发出任务结果信号，主动停止不�
 
 test('运行时编排完成只发出一次结果信号，手动取消不误报', { timeout: 30000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-workflow-results-'));
+  const workspaceRoot = join(home, 'repo');
+  mkdirSync(workspaceRoot);
   const reviewHold = Promise.withResolvers();
   const fake = await startFakeModel({ async respond({ task, write }) {
     if (task.startsWith('[reviewing/') && task.includes('取消编排')) {
@@ -138,7 +140,8 @@ test('运行时编排完成只发出一次结果信号，手动取消不误报',
   assert.equal((await api('/orchestration/profile', 'PATCH', {
     presetId: 'creaone-native-only', requirePlanApproval: false,
   })).code, 0);
-  const { data: session } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID, title: '结果通知' });
+  const { data: workspace } = await api('/workspaces', 'POST', { name: '审测工作区', kind: 'coding', rootPath: workspaceRoot });
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id, title: '结果通知' });
   const sessionPath = '/sessions/' + session.id;
   const results = [];
   runtime.subscribeActivity(change => {

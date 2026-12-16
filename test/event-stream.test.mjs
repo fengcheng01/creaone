@@ -110,8 +110,10 @@ test('会话 SSE 路由以 after 补发离线事件，优先使用 Last-Event-ID
   assert.equal(rename.code, 0, rename.message);
 
   async function firstFrame(headers) {
-    const query = new URLSearchParams({ token, after: '0' });
-    const response = await fetch(baseUrl + path + '/stream?' + query, { headers, signal: AbortSignal.timeout(3000) });
+    const query = new URLSearchParams({ after: '0' });
+    const response = await fetch(baseUrl + path + '/stream?' + query, {
+      headers: { Authorization: 'Bearer ' + token, ...headers }, signal: AbortSignal.timeout(3000),
+    });
     const frames = stream(response);
     try {
       return (await frames.next()).value;

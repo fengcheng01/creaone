@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,7 +8,6 @@ import { createKeychain } from '../electron/keychain.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
-import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 import { startFakeModel } from './fixtures/fake-model.mjs';
 
@@ -55,6 +54,8 @@ async function fixture(t, options = {}) {
     return true;
   } });
   const dataHome = join(home, 'data');
+  const workspaceRoot = join(home, 'repo');
+  mkdirSync(workspaceRoot);
   let runtime;
   const start = () => startRuntime({
     home: dataHome,
@@ -93,7 +94,8 @@ async function fixture(t, options = {}) {
     requirePlanApproval: false,
     ...(options.reviewerUnavailable ? { roles: { reviewer: { harnessId: 'codex' } } } : {}),
   });
-  const session = await call('/sessions', 'POST', { workspaceId: 'personal', title: '编排排队' });
+  const workspace = await call('/workspaces', 'POST', { name: '队列工作区', kind: 'coding', rootPath: workspaceRoot });
+  const session = await call('/sessions', 'POST', { workspaceId: workspace.id, title: '编排排队' });
   const path = '/sessions/' + session.id;
   return {
     api: call, path, seen, dataHome,
@@ -319,8 +321,11 @@ test('编排在启动返回前结束并触发推进时，下一条仍会在启�
 
 test('编排创建运行记录与消费队首同事务，提交失败不会留下半启动状态', async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-workflow-atomic-')));
+  const workspaceRoot = join(home, 'repo');
+  mkdirSync(workspaceRoot);
   const store = new Store(home);
-  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, title: '事务编排' });
+  const workspace = store.createWorkspace({ name: '事务工作区', kind: 'coding', rootPath: workspaceRoot });
+  const session = store.createSession({ workspaceId: workspace.id, title: '事务编排' });
   store.patchOrchestrationProfile({ presetId: 'creaone-native-only', requirePlanApproval: false });
   let task;
   const orchestrator = {

@@ -414,7 +414,8 @@ export async function verifySmoke() {
     assert.equal((await api('/memories?workspaceId=' + workspace.id))[0].title, '常驻约定');
     const { turnId, accepted } = await api('/sessions/' + id + '/messages', 'POST', { content: '请验证写入', skillIds: [skill.id] });
     assert.equal(accepted, true);
-    const response = await fetch(endpoint + '/sessions/' + id + '/stream?token=' + token, {
+    const response = await fetch(endpoint + '/sessions/' + id + '/stream', {
+      headers: { Authorization: 'Bearer ' + token },
       signal: AbortSignal.any([timeout, subscription.signal]),
     });
     stage = '处理 L2/L3 审批并等待会话标题';
