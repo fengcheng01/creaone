@@ -92,9 +92,42 @@ test('旧检查点缺少归属证据时默认保留草稿并列出，确认覆�
   assert.deepEqual(skipped.skippedFiles, [{ filePath: 'draft.txt', reason: 'unverified' }]);
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户后续草稿\n');
 
+  const forcedTurn = await checkpoints.revertTurn(session.id, 'legacy-turn', true);
+  assert.equal(forcedTurn.reverted, false);
+  assert.deepEqual(forcedTurn.skippedFiles, [{ filePath: 'draft.txt', reason: 'unverified' }]);
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户后续草稿\n');
+
   const one = await checkpoints.revertFile(checkpoint.id, 'draft.txt', true);
   assert.deepEqual(one.revertedFiles, ['draft.txt']);
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '原始\n');
+});
+
+test('整轮强制回滚仍保留同轮用户新建草稿，只有明确选中文件确认后才覆盖', async t => {
+  const { root, session, repo, checkpoints } = await checkpointFixture(t, 'creaone-force-scope-');
+  const before = await checkpoints.captureBefore(session.id, 'force-scope-turn', 'codex', repo);
+  writeFileSync(join(root, 'draft.txt'), 'Agent 修改\n');
+  writeFileSync(join(root, 'user-draft.txt'), '用户同轮新建\n');
+  const checkpoint = await checkpoints.captureAfter(before, repo, [], [
+    { filePath: 'draft.txt', afterHash: sha256('Agent 修改\n') },
+  ]);
+  assert.equal(checkpoint.files.find(file => file.filePath === 'draft.txt').ownership, 'confirmed');
+  assert.equal(checkpoint.files.find(file => file.filePath === 'user-draft.txt').ownership, 'unowned');
+  writeFileSync(join(root, 'draft.txt'), '用户后续编辑\n');
+
+  await assert.rejects(checkpoints.revertTurn(session.id, 'force-scope-turn', false), { code: 40901 });
+  assert.equal(readFileSync(join(root, 'user-draft.txt'), 'utf8'), '用户同轮新建\n');
+
+  const forcedTurn = await checkpoints.revertTurn(session.id, 'force-scope-turn', true);
+  assert.equal(forcedTurn.reverted, true);
+  assert.equal(forcedTurn.partial, true);
+  assert.deepEqual(forcedTurn.revertedFiles, ['draft.txt']);
+  assert.deepEqual(forcedTurn.skippedFiles, [{ filePath: 'user-draft.txt', reason: 'unowned' }]);
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '原始\n');
+  assert.equal(readFileSync(join(root, 'user-draft.txt'), 'utf8'), '用户同轮新建\n');
+
+  const one = await checkpoints.revertFile(checkpoint.id, 'user-draft.txt', true);
+  assert.deepEqual(one.revertedFiles, ['user-draft.txt']);
+  assert.equal(existsSync(join(root, 'user-draft.txt')), false);
 });
 
 test('外部引擎只声明路径而没有写后摘要时不会覆盖同文件手工编辑', async t => {

@@ -175,9 +175,18 @@ test('计划批准选定的 Maven 验证授权随自动重试保留，未启用�
     }
     return '已完成';
   });
+  const jdkHome = join(f.data, 'JDK 8');
+  const mavenHome = join(f.data, 'Maven');
+  for (const directory of [join(jdkHome, 'bin'), join(mavenHome, 'bin'), join(mavenHome, 'boot')]) {
+    mkdirSync(directory, { recursive: true });
+  }
+  for (const file of [join(jdkHome, 'bin', process.platform === 'win32' ? 'java.exe' : 'java'),
+    join(mavenHome, 'bin', 'm2.conf'), join(mavenHome, 'boot', 'plexus-classworlds-2.6.0.jar')]) {
+    writeFileSync(file, '');
+  }
   assert.equal((await f.configure({})).code, 0);
   const saved = await f.api('/workspaces/' + f.workspace.id + '/project-actions', 'PATCH', {
-    trusted: false, jdkHome: f.root, mavenHome: f.root, modulePath: '', timeoutSec: 120,
+    trusted: false, jdkHome, mavenHome, modulePath: '', timeoutSec: 120,
   });
   assert.equal(saved.code, 0, saved.message);
   const started = await f.launch('验证授权绑定本次运行', { mode: 'frontend_only' });
@@ -190,7 +199,7 @@ test('计划批准选定的 Maven 验证授权随自动重试保留，未启用�
   assert.match(untrusted.message, /本机项目信任/u);
   assert.equal((await f.latest(run => run.id === gate.id)).status, 'awaiting_approval');
   assert.equal((await f.api('/workspaces/' + f.workspace.id + '/project-actions', 'PATCH', {
-    trusted: true, jdkHome: f.root, mavenHome: f.root, modulePath: '', timeoutSec: 120,
+    trusted: true, jdkHome, mavenHome, modulePath: '', timeoutSec: 120,
   })).code, 0);
   const rejected = await f.api(f.workflow + gate.id + '/approve', 'POST', {
     decision: 'approve', validationActions: ['test_class'],
@@ -205,7 +214,8 @@ test('计划批准选定的 Maven 验证授权随自动重试保留，未启用�
   assert.equal(done.status, 'completed', done.errorMessage);
   assert.ok(grantsSeen.length >= 2);
   assert.ok(grantsSeen.every(prompt => prompt.includes('本次编排计划已获得下列验证动作授权')));
-  assert.ok(grantsSeen.every(prompt => prompt.includes('mvn -B -Dstyle.color=never test-compile')));
+  assert.ok(grantsSeen.every(prompt => prompt.includes('-Dstyle.color=never test-compile')));
+  assert.ok(grantsSeen.every(prompt => prompt.includes('Maven')));
 });
 
 test('规划拒绝、契约冲突、重复问题与达到轮次上限均生成报告', async t => {

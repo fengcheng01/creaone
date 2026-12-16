@@ -439,7 +439,7 @@ export class OrchestratorEngine {
         ? [...(work.validationGrants ?? [])]
         : [];
       if (isolated && work.validationGrants?.length) {
-        work.validationGrants = bindValidationGrantsToRoot(work.validationGrants, isolated.worktreePath);
+        work.validationGrants = bindValidationGrantsToRoot(work.validationGrants, cwd);
       }
       const repo = !isolated && work.captureWorkspaceDiff && mode === 'workspace_write' && work.session.workspaceKind === 'coding'
         ? detectGitRepo(cwd) : null;
@@ -533,6 +533,35 @@ export class OrchestratorEngine {
         },
       };
       startWatchdogs();
+      const validationGuidance = (() => {
+        const grants = work.validationGrants ?? [];
+        if (!grants.length) return '';
+        const available = grants.filter(grant => grant.command);
+        const unavailable = grants.filter(grant => !grant.command);
+        if (work.task.workerHarness === NATIVE_HARNESS) {
+          return [
+            '本次编排计划已获得下列验证动作授权。需要验证时请调用 run_project_action 并传入对应 actionId，' +
+              '由 CreaOne 使用当前 Worktree 与项目设置中的 JDK/Maven 执行；不要直接运行 mvn。' +
+              '传入未获批的 actionId 仍会重新进入审批：',
+            ...available.map(grant => '- ' + grant.label + '：' + grant.actionId + '（预设命令：' + grant.command + '）'),
+            ...unavailable.map(grant => '- ' + grant.label + '：' + grant.actionId +
+              '（当前不可执行：' + (grant.unavailableReason ?? '配置的 JDK/Maven 不可用') +
+              '；调用会返回环境错误，不要改用系统 PATH 中的 mvn）'),
+          ].join('\n');
+        }
+        return [
+          ...(available.length ? [
+            '本次编排计划已获得下列验证动作授权。只能在当前分配目录原样运行对应的单条命令；' +
+              '改动参数、目录或拼接其他命令会重新进入审批：',
+            ...available.map(grant => '- ' + grant.label + '：' + grant.command),
+          ] : []),
+          ...(unavailable.length ? [
+            '以下已获批的验证动作当前不可执行，请向用户报告环境错误，不要改用系统 PATH 中的 mvn：',
+            ...unavailable.map(grant => '- ' + grant.label + '：' +
+              (grant.unavailableReason ?? '配置的 JDK/Maven 不可用')),
+          ] : []),
+        ].join('\n');
+      })();
       const run = () => work.adapter.run({
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
         worker: { taskId: id, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
@@ -546,16 +575,7 @@ export class OrchestratorEngine {
             : '严格使用相对路径操作分配工作目录内的文件，禁止直接按主仓库绝对路径读取或修改。' +
               '隔离工作树中的静态只读命令与普通文件写入可按安全策略自动放行。构建和测试会执行项目代码，只有本次计划勾选并原样匹配的验证预设可免重复确认；避免变量拼接、命令替换、解释器注入和高危开关。'),
           '动态探查命令首次被拒不是执行结果：请改用 list_dir、read_file、search_text 或 search_dependency 等结构化工具；原命令再次请求才会进入人工确认。用户已拒绝后，不要通过更换变量名或拼接方式重复申请同一类探查。',
-          work.validationGrants?.length
-            ? work.task.workerHarness === NATIVE_HARNESS
-              ? '本次编排计划已获得下列验证动作授权。需要验证时请调用 run_project_action 并传入对应 actionId，' +
-                '由 CreaOne 使用当前 Worktree 与项目设置中的 JDK/Maven 执行；不要直接运行 mvn。' +
-                '传入未获批的 actionId 仍会重新进入审批：\n' +
-                work.validationGrants.map(grant => '- ' + grant.label + '：' + grant.actionId + '（预设命令：' + grant.command + '）').join('\n')
-              : '本次编排计划已获得下列验证动作授权。只能在当前分配目录原样运行对应的单条命令；' +
-                '改动参数、目录或拼接其他命令会重新进入审批：\n' +
-                work.validationGrants.map(grant => '- ' + grant.label + '：' + grant.command).join('\n')
-            : '',
+          validationGuidance,
           work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId),
         ].filter(Boolean).join('\n\n'),
       }, callbacks);

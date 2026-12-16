@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ProjectActionId, SaveWorkspaceProjectActionsInput } from '../shared/contract.ts';
-import { projectActionCommandPreview, projectActionMavenArgs } from '../tools/project-actions.ts';
+import { projectActionExecutionCommand, projectActionMavenArgs } from '../tools/project-actions.ts';
 import type { WorkerValidationGrant } from './worker-approval.ts';
 
 function quoteArgument(value: string) {
@@ -12,7 +12,7 @@ function quoteArgument(value: string) {
 export function validationGrantCommand(
   actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput, root?: string,
 ) {
-  if (root && config.jdkHome && config.mavenHome) return projectActionCommandPreview(actionId, config, root);
+  if (root && config.jdkHome && config.mavenHome) return projectActionExecutionCommand(actionId, config, root) ?? '';
   return ['mvn', ...projectActionMavenArgs(actionId, config).map(quoteArgument)].join(' ');
 }
 
@@ -29,9 +29,14 @@ export function validationGrantConfigDigest(config: SaveWorkspaceProjectActionsI
 
 /** 外部 Worker 拿到的是当前实际工作树中的完整命令；计划批准时冻结的参数不会因配置变化而扩大。 */
 export function bindValidationGrantsToRoot(grants: readonly WorkerValidationGrant[], root: string) {
-  return grants.map(grant => grant.configuration
-    ? { ...grant, command: validationGrantCommand(grant.actionId, grant.configuration, root) }
-    : grant);
+  return grants.map(grant => {
+    if (!grant.configuration) return grant;
+    const command = projectActionExecutionCommand(grant.actionId, grant.configuration, root);
+    return {
+      ...grant, command: command ?? '',
+      ...(command ? {} : { unavailableReason: '配置的 JDK 或 Maven 安装不完整，请检查项目验证设置' }),
+    };
+  });
 }
 
 /**

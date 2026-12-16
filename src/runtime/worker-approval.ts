@@ -15,6 +15,8 @@ export interface WorkerValidationGrant {
     timeoutSec: number;
   };
   configurationDigest?: string;
+  /** 配置的 JDK/Maven 不可用时记录原因；该授权不得匹配裸 mvn 或回退系统 PATH。 */
+  unavailableReason?: string;
 }
 
 export interface WorkerApprovalInput {

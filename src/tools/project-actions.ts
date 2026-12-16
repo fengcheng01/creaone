@@ -260,11 +260,23 @@ function projectActionCommand(actionId: ProjectActionId, config: SaveWorkspacePr
   return { jdkHome: jdkHome ?? config.jdkHome, preview };
 }
 
-/** 供外部 Worker 原样执行，也供计划卡与测试核对实际使用的 JDK/Maven 路径。 */
+/** 设置页与计划卡展示用的命令预览；执行授权必须使用 projectActionExecutionCommand，不能回退 PATH。 */
 export function projectActionCommandPreview(
   actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput, root: string,
 ) {
   return projectActionCommand(actionId, config, root).preview;
+}
+
+/** 执行授权必须指向配置的完整 JDK/Maven 启动命令；缺少安装时返回空值，不能回退到 PATH。 */
+export function projectActionExecutionCommand(
+  actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput, root: string,
+) {
+  const jdkHome = installationPath(config.jdkHome);
+  const mavenHome = installationPath(normalizeMavenHome(config.mavenHome));
+  const launcher = mavenHome ? mavenLauncher(mavenHome) : null;
+  const java = jdkHome ? join(jdkHome, 'bin', javaFile) : null;
+  if (!java || !isFile(java) || !launcher) return undefined;
+  return commandPreview(java, [...launcherArgs(launcher, root), ...projectActionMavenArgs(actionId, config)]);
 }
 
 export function projectActionPresets(config: SaveWorkspaceProjectActionsInput, root: string | null): ProjectActionPresetSummary[] {

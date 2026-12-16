@@ -373,7 +373,10 @@ export class GitCheckpoints {
       // 旧版本检查点没有 ownership 字段，无法确认文件是否混有用户后续编辑。默认保守保留，
       // 由用户核对差异后通过 force 逐文件覆盖，不能沿用旧版直接回滚行为。
       const ownership = file.ownership ?? 'unverified';
-      if (!force && ownership !== 'confirmed') {
+      // 整轮强制只处理已有写入证据、但当前内容与写后摘要冲突的文件。
+      // 无归属或缺少证据的文件可能来自用户同轮新建/手工编辑，必须由用户明确选中该文件后再覆盖。
+      const lacksEvidence = ownership === 'unowned' || ownership === 'unverified';
+      if ((lacksEvidence && !(force && filePath !== undefined)) || (!force && ownership !== 'confirmed')) {
         skippedFiles.push({ filePath: key, reason: ownership });
         continue;
       }

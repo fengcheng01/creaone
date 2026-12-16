@@ -169,6 +169,7 @@ export const OrchestratorStudio: React.FC = () => {
   const [revertingCheckpointId, setRevertingCheckpointId] = useState<string | null>(null);
   const [conflictPrompt, setConflictPrompt] = useState<{
     checkpointId: string;
+    filePath?: string;
     message: string;
   } | null>(null);
 
@@ -683,6 +684,7 @@ export const OrchestratorStudio: React.FC = () => {
         if (res.conflict) {
           setConflictPrompt({
             checkpointId,
+            filePath,
             message: res.message || "目标文件已被外部修改，是否强制覆盖回滚该 Checkpoint？"
           });
         }
@@ -699,7 +701,7 @@ export const OrchestratorStudio: React.FC = () => {
     setConflictPrompt(null);
     setRevertingCheckpointId(cpId);
     try {
-      await revertCheckpoint(cpId, undefined, true);
+      await revertCheckpoint(cpId, conflictPrompt.filePath, true);
     } finally {
       setRevertingCheckpointId(null);
     }

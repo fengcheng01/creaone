@@ -1304,7 +1304,9 @@ export class AgentLoop {
     const config = this.store.getWorkspaceProjectActions(turn.session.workspaceId);
     if (!config.trusted || (grant.configurationDigest &&
         validationGrantConfigDigest(config) !== grant.configurationDigest)) return undefined;
-    return { grant, config, projectRoot: resolve(worker.worktreeRoot) };
+    // root 是编排器把原工作区映射到 Worktree 后的实际工作目录；编码工作区可能只是仓库子目录，
+    // 验证必须在该子目录执行，不能回退到 Worktree/仓库根目录。
+    return { grant, config, projectRoot: resolve(root) };
   }
 
   private async runProjectAction(turn: Turn, root: string, actionId: ProjectActionId, callId: string) {

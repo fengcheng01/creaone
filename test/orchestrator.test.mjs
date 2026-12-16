@@ -342,15 +342,17 @@ test('编排 Worker 自动放行静态只读命令链，研发命令须本次授
 test('计划中选定的 Maven 验证动作只绑定当前运行和实际 Worktree，参数变化仍重新审批', async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worker-validation-')));
   const data = join(home, 'data');
-  const root = join(home, 'repo');
-  mkdirSync(root);
-  execFileSync('git', ['-C', root, 'init', '-q']);
+  const repo = join(home, 'repo');
+  const root = join(repo, 'backend');
+  mkdirSync(root, { recursive: true });
+  execFileSync('git', ['-C', repo, 'init', '-q']);
   const jdkHome = join(home, 'JDK 8');
   const mavenHome = join(home, 'Maven');
   for (const directory of [join(jdkHome, 'bin'), join(mavenHome, 'bin'), join(mavenHome, 'boot')]) {
     mkdirSync(directory, { recursive: true });
   }
-  for (const file of [join(mavenHome, 'bin', 'm2.conf'), join(mavenHome, 'boot', 'plexus-classworlds-2.6.0.jar')]) {
+  for (const file of [join(jdkHome, 'bin', process.platform === 'win32' ? 'java.exe' : 'java'),
+    join(mavenHome, 'bin', 'm2.conf'), join(mavenHome, 'boot', 'plexus-classworlds-2.6.0.jar')]) {
     writeFileSync(file, '');
   }
   const store = new Store(data);
@@ -364,6 +366,7 @@ test('计划中选定的 Maven 验证动作只绑定当前运行和实际 Worktr
   const outcomes = [];
   const approvals = [];
   const commands = [];
+  const workdirs = [];
   const engine = new OrchestratorEngine({
     store, home: data, isMasterActive: () => true, publish() {},
     gate: {
@@ -372,7 +375,8 @@ test('计划中选定的 Maven 验证动作只绑定当前运行和实际 Worktr
     },
     registry: { get: () => ({ async run(request, callbacks) {
       requests.push(request.worker.validationGrants?.map(grant => grant.actionId) ?? []);
-      const approved = validationGrantCommand('compile', config, request.worker.worktreeRoot);
+      workdirs.push(request.cwd);
+      const approved = validationGrantCommand('compile', config, request.cwd);
       commands.push(approved);
       if (request.worker.validationGrants?.length) {
         assert.equal(request.worker.validationGrants[0].command, approved);
@@ -406,6 +410,57 @@ test('计划中选定的 Maven 验证动作只绑定当前运行和实际 Worktr
   assert.deepEqual(approvals, [commands[0], commands[0] + ' -DskipTests', commands[1] + ' -DskipTests']);
   assert.match(commands[1], /JDK 8/u);
   assert.match(commands[1], /Maven/u);
+  assert.match(workdirs[1], /[\\/]backend$/u);
+  assert.notEqual(workdirs[1], undefined);
+  assert.ok(commands[1].includes('-Dmaven.multiModuleProjectDirectory=' + workdirs[1]));
+});
+
+test('外部 Worker 的验证授权在配置 Maven 不可用时不会回退到系统 mvn', async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worker-validation-broken-')));
+  const data = join(home, 'data');
+  const repo = join(home, 'repo');
+  mkdirSync(repo);
+  execFileSync('git', ['-C', repo, 'init', '-q']);
+  const jdkHome = join(home, 'JDK 8');
+  const mavenHome = join(home, 'Maven 缺少启动文件');
+  for (const directory of [join(jdkHome, 'bin'), join(mavenHome, 'bin')]) mkdirSync(directory, { recursive: true });
+  writeFileSync(join(jdkHome, 'bin', process.platform === 'win32' ? 'java.exe' : 'java'), '');
+  writeFileSync(join(mavenHome, 'bin', 'm2.conf'), '');
+  const store = new Store(data);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: repo });
+  const session = store.createSession({ workspaceId: workspace.id });
+  const config = store.saveWorkspaceProjectActions(workspace.id, {
+    trusted: true, jdkHome, mavenHome, modulePath: '', testClass: 'DemoTest', timeoutSec: 120,
+  });
+  const grants = createValidationGrants(['compile'], config);
+  const approvals = [];
+  const outcomes = [];
+  const prompts = [];
+  const engine = new OrchestratorEngine({
+    store, home: data, isMasterActive: () => true, publish() {},
+    gate: {
+      wait(request) { approvals.push(request.commandOrPath); return false; },
+      hasPendingTask() { return true; },
+    },
+    registry: { get: () => ({ async run(request, callbacks) {
+      prompts.push(request.systemAppend ?? '');
+      outcomes.push(await callbacks.approve({
+        callId: 'bare-mvn', toolName: 'run_shell',
+        commandOrPath: 'mvn -B -Dstyle.color=never test-compile', riskLevel: 'L3',
+      }));
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const context = { sessionId: session.id, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, {
+    workerHarness: 'codex', role: 'frontend', taskPrompt: '验证', mode: 'workspace_write',
+  }, { validationGrants: grants });
+  await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 15_000 });
+  assert.deepEqual(outcomes, [false]);
+  assert.equal(approvals.length, 1);
+  assert.match(prompts[0], /当前不可执行/u);
+  assert.match(prompts[0], /不要改用系统 PATH 中的 mvn/u);
 });
 
 test('外部 Worker 的动态只读探查首次不弹窗，原样重试才审批，拒绝后改写也不重复申请', async t => {
@@ -1025,7 +1080,8 @@ test('内置 Worker 的静态复合命令直接放行，不进入审批闸门', 
 test('内置 Worker 按预设执行器运行获批 Maven 动作，不依赖系统 PATH 且不进入审批闸门', { timeout: 10_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-native-validation-')));
   const data = join(home, 'data');
-  const root = join(home, 'repo');
+  const repo = join(home, 'repo');
+  const root = join(repo, 'backend');
   const jdkHome = join(home, 'JDK 8');
   const mavenHome = join(home, 'Maven');
   const java = process.platform === 'win32' ? 'java.exe' : 'java';
@@ -1080,7 +1136,7 @@ test('内置 Worker 按预设执行器运行获批 Maven 动作，不依赖系�
     sessionId: session.id, turnId: 'worker-turn', cwd: root, input: { content: '运行已批准验证' },
     signal: AbortSignal.timeout(5000), depth: 1,
     worker: {
-      taskId: 'task-validation', mode: 'workspace_write', worktreeRoot: root, hasWorkspace: true, approvalTimeoutMs: 0,
+      taskId: 'task-validation', mode: 'workspace_write', worktreeRoot: repo, hasWorkspace: true, approvalTimeoutMs: 0,
       validationGrants: grants,
     },
   }, { emit: (type, data) => { if (type === 'tool_result') results.push(data); }, bind: () => {},
@@ -1089,7 +1145,7 @@ test('内置 Worker 按预设执行器运行获批 Maven 动作，不依赖系�
     sessionId: session.id, turnId: 'worker-tool-turn', cwd: root, input: { content: '按预设 ID 运行验证' },
     signal: AbortSignal.timeout(5000), depth: 1,
     worker: {
-      taskId: 'task-project-tool', mode: 'workspace_write', worktreeRoot: root, hasWorkspace: true, approvalTimeoutMs: 0,
+      taskId: 'task-project-tool', mode: 'workspace_write', worktreeRoot: repo, hasWorkspace: true, approvalTimeoutMs: 0,
       validationGrants: grants,
     },
   }, { emit: (type, data) => { if (type === 'tool_result') results.push(data); }, bind: () => {},
