@@ -271,12 +271,16 @@ test('Magpie 安装探测覆盖 macOS 应用包、PATH、Windows 安装目录与
   }), true);
 
   const pathHome = join(home, 'path-home');
-  const bin = join(home, 'bin');
-  mkdirSync(bin, { recursive: true });
-  writeFileSync(join(bin, 'magpie'), '#!/bin/sh\n', { mode: 0o755 });
-  assert.equal(detectMagpieInstallation({
-    platform: 'darwin', home: pathHome, env: { PATH: bin }, systemApplicationDirs: [], systemBinaryDirs: [],
-  }), true);
+  // Windows 的盘符路径含冒号，无法原样放进模拟 macOS 的冒号分隔 PATH；
+  // 该分支由 macOS/Linux 宿主覆盖，Windows 宿主继续验证应用包与安装目录。
+  if (process.platform !== 'win32') {
+    const bin = join(home, 'bin');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'magpie'), '#!/bin/sh\n', { mode: 0o755 });
+    assert.equal(detectMagpieInstallation({
+      platform: 'darwin', home: pathHome, env: { PATH: bin }, systemApplicationDirs: [], systemBinaryDirs: [],
+    }), true);
+  }
 
   const local = join(home, 'local-app-data');
   const windowsExe = join(local, 'Programs', 'Magpie', 'Magpie.exe');
