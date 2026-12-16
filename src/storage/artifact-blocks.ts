@@ -10,7 +10,17 @@ import { diffDetail, tableStream, toolDetail } from './artifact-view.ts';
 import type { Store } from './db.ts';
 
 type Row = TablePreviewPayload['rows'][number];
-type TableIndex = Pick<TablePage, 'chart' | 'chartRows'> & { title?: string; sizes: number[]; columns: string[] };
+type TableIndex = Pick<TablePage, 'chart' | 'chartRows'> & {
+  title?: string; sizes: number[]; columns: string[]; numericColumns?: string[];
+};
+
+function chartRow(row: Row, labelKey: string, valueKey: string): Row {
+  const label = row[labelKey];
+  return {
+    [labelKey]: typeof label === 'string' ? label.slice(0, 128) : label,
+    [valueKey]: row[valueKey]
+  };
+}
 
 function indexTable(store: Store, key: Key, check?: () => void, preview?: Preview) {
   const { table, rows } = tableStream(store, key[0], key[2], check);
@@ -19,6 +29,7 @@ function indexTable(store: Store, key: Key, check?: () => void, preview?: Previe
   const sizes: number[] = [];
   let chart = table.chart;
   let best = table.columns.length;
+  const numericColumns = new Set<string>();
   const limit = tablePageSize(table.columns.length);
   let first: Row[] | undefined = preview && !Array.isArray(rows) ? [] : undefined;
   let firstBytes = 0;
@@ -33,10 +44,11 @@ function indexTable(store: Store, key: Key, check?: () => void, preview?: Previe
         chartRows.length = 0;
       }
     }
+    for (const column of table.columns) {
+      if (!numericColumns.has(column) && toFiniteNumber(row[column]) !== null) numericColumns.add(column);
+    }
     if (chart && chartRows.length < 12 && toFiniteNumber(row[chart.valueKey]) !== null) {
-      const label = row[chart.labelKey];
-      chartRows.push({ [chart.labelKey]: typeof label === 'string' ? label.slice(0, 128) : label,
-        [chart.valueKey]: row[chart.valueKey] });
+      chartRows.push(chartRow(row, chart.labelKey, chart.valueKey));
     }
     const json = JSON.stringify(row);
     const bytes = Buffer.byteLength(json);
@@ -52,7 +64,10 @@ function indexTable(store: Store, key: Key, check?: () => void, preview?: Previe
     write.add(json);
     sizes.push(bytes);
   }
-  const index = { sizes, title: table.title, columns: table.columns, chart, chartRows };
+  const index = {
+    sizes, title: table.title, columns: table.columns, chart, chartRows,
+    numericColumns: table.columns.filter(column => numericColumns.has(column))
+  };
   write.save(JSON.stringify(index), () => checkEvent(store, key));
   return index;
 }
@@ -84,20 +99,44 @@ function tablePage(store: Store, key: Key, page: number, params: URLSearchParams
   const cached = readBlock(-1);
   const index: TableIndex = cached ? JSON.parse(cached) :
     indexTable(store, key, check, !params.get('q')?.trim() && !params.has('column') ? preview : undefined);
-  const { columns, sizes, chart, chartRows } = index;
+  const { columns, sizes, chart } = index;
   const query = (params.get('q') ?? '').trim().toLowerCase();
   const column = params.get('column');
   const dir = params.get('dir');
   if (column !== null && (!columns.includes(column) || (dir !== 'asc' && dir !== 'desc'))) throw invalid();
+  const chartLabel = params.get('chartLabel');
+  const chartValue = params.get('chartValue');
+  const requestedChart = chartLabel !== null || chartValue !== null;
+  if (requestedChart && (!chartLabel || !chartValue || chartLabel === chartValue
+    || !columns.includes(chartLabel) || !columns.includes(chartValue))) throw invalid();
+  const selectedChart: TablePage['chart'] = requestedChart ? {
+    type: chart?.type ?? 'bar',
+    labelKey: chartLabel!,
+    valueKey: chartValue!,
+    ...(chart?.valueKey === chartValue && chart.unit ? { unit: chart.unit } : {})
+  } : chart;
+  let chartRows = requestedChart ? [] : index.chartRows;
+  let numericColumns = index.numericColumns;
+  if (!numericColumns) numericColumns = [];
+  const discoverNumeric = !index.numericColumns;
   const read = (i: number) => JSON.parse(readBlock(i)!) as Row;
   // 普通翻页只取当前行。全表操作逐行保留匹配行号和排序键。
   const indices: number[] = [];
   const values: Row[string][] = [];
+  const scan = Boolean(query || column || requestedChart || discoverNumeric);
   for (let i = 0; i < sizes.length; i++) {
-    if (query || column) {
+    if (scan) {
       check?.();
       const row = read(i);
-      if (!matchesRow(columns, row, query)) continue;
+      if (discoverNumeric) {
+        for (const name of columns) {
+          if (!numericColumns!.includes(name) && toFiniteNumber(row[name]) !== null) numericColumns!.push(name);
+        }
+      }
+      if (requestedChart && toFiniteNumber(row[chartValue!]) !== null) {
+        chartRows.push(chartRow(row, chartLabel!, chartValue!));
+      }
+      if (query && !matchesRow(columns, row, query)) continue;
       if (column) values[i] = row[column];
     }
     indices.push(i);
@@ -115,7 +154,11 @@ function tablePage(store: Store, key: Key, page: number, params: URLSearchParams
     bytes += sizes[i];
   }
   if (!pages[page]) throw invalid();
-  return { pages: pages.length, rows: pages[page].map(read), indices, chart, chartRows };
+  return {
+    pages: pages.length, rows: pages[page].map(read), indices,
+    chart: selectedChart, chartRows,
+    numericColumns: columns.filter(column => numericColumns!.includes(column))
+  };
 }
 
 export function artifactPage(store: Store, sessionId: string, kind: 'output' | 'args' | 'diff' | 'table', id: string, params: URLSearchParams, check?: () => void, preview?: Preview) {

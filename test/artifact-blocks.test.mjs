@@ -100,6 +100,49 @@ test('表格按字节和行数分块，搜索排序跨页且图表维持原始�
   assert.throws(() => read('table', event, 0, { column: 'missing', dir: 'asc' }), { code: 40001 });
 });
 
+test('侧栏选择图表字段时读取完整样本，默认缓存和旧索引仍保持兼容', t => {
+  const { store, id, read } = fixture(t);
+  const rows = Array.from({ length: 45 }, (_, i) => ({
+    day: `第 ${i + 1} 天`,
+    module: `模块-${i}`,
+    duration: i * 7,
+    lateNumber: i < 30 ? '暂无' : i,
+    note: '不进入图表'
+  }));
+  const event = store.append(id, 'tool', 'artifact_preview', {
+    kind: 'table', title: '构建耗时', columns: ['day', 'module', 'duration', 'lateNumber', 'note'],
+    rows, chart: { type: 'donut', labelKey: 'module', valueKey: 'duration', unit: '秒' }
+  });
+  const initial = read('table', event, 0);
+  assert.equal(initial.chartRows.length, 12);
+  assert.deepEqual(initial.numericColumns, ['duration', 'lateNumber']);
+  const selected = read('table', event, 0, { chartLabel: 'module', chartValue: 'duration' });
+  assert.equal(selected.rows.length, initial.rows.length);
+  assert.deepEqual(selected.chart, { type: 'donut', labelKey: 'module', valueKey: 'duration', unit: '秒' });
+  assert.equal(selected.chartRows.length, 45);
+  assert.deepEqual(selected.chartRows[44], { module: '模块-44', duration: 308 });
+  assert.ok(selected.chartRows.every(row => Object.keys(row).sort().join(',') === 'duration,module'));
+  for (const params of [
+    { chartLabel: 'module' },
+    { chartValue: 'duration' },
+    { chartLabel: 'missing', chartValue: 'duration' },
+    { chartLabel: 'module', chartValue: 'missing' },
+    { chartLabel: 'module', chartValue: 'module' }
+  ]) assert.throws(() => read('table', event, 0, params), { code: 40001 });
+
+  // 模拟升级前只保存 12 条图表样本、没有数值列清单的旧索引。
+  const header = JSON.parse(inflateRawSync(store.get('SELECT body FROM artifact_blocks WHERE part=-1').body).toString());
+  delete header.numericColumns;
+  store.run('UPDATE artifact_blocks SET body=? WHERE part=-1', deflateRawSync(JSON.stringify(header)));
+  const legacyDefault = read('table', event, 0);
+  assert.equal(legacyDefault.chartRows.length, 12);
+  assert.deepEqual(legacyDefault.numericColumns, ['duration', 'lateNumber']);
+  const legacy = read('table', event, 0, { chartLabel: 'module', chartValue: 'lateNumber' });
+  assert.deepEqual(legacy.numericColumns, ['duration', 'lateNumber']);
+  assert.equal(legacy.chartRows.length, 15);
+  assert.deepEqual(legacy.chartRows[0], { module: '模块-30', lateNumber: 30 });
+});
+
 test('大工具流式解码保留跨 128 KiB 边界的 UTF-8、反斜杠、引号和 Unicode 转义，逐页与全文一致', t => {
   const { store, id, read } = fixture(t);
   const chunk = 128 * 1024;

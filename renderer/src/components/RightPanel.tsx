@@ -1,7 +1,7 @@
 /**
  * 右侧按需上下文面板组件
  * Tab 1：代码快照列表、Unified Diff 着色对比、单文件/整轮一键撤销及 40901 冲突确认弹窗
- * Tab 2：纯 Node 办公数据表格（支持排序/搜索）+ 纯内联 SVG 统计图 + 导出 .xlsx
+ * Tab 2：纯 Node 办公数据表格（支持排序/搜索）+ ECharts 统计图 + 导出 .xlsx
  * Tab 3：结构化需求评审清单（按高危/中危/边界/测试分组、勾选进度、手动追加）+ 导出 Word (.docx)
  * Tab 4：Electron 内置双会话 CDP 工作浏览器（work / ephemeral 隔离）与人工接管面板
  */
@@ -14,10 +14,12 @@ import type {
   ReviewChecklistItem,
   ReviewItemLevel,
   RightTabType,
-  TablePreviewChart,
-  TablePreviewPayload
+  TablePreviewChart
 } from "../types/contract";
-import { compareCells, formatCellText, matchesRow, resolveChartSpec, tablePageSize, toFiniteNumber, type TablePage } from "../../../common/table-view";
+import {
+  compareCells, formatCellText, matchesRow, resolveChartSpec, tableNumericColumns, tablePageSize,
+  type TableChartType, type TablePage
+} from "../../../common/table-view";
 import { mergeDiffTimeline, type UnifiedDiffFileItem } from "../utils/diffTimeline";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
 import {
@@ -35,6 +37,10 @@ import { DeliverablePanel, FileLink } from "./Deliverable";
 import { deliverableSelectionKey } from "../utils/deliverableState";
 import { FileCatalogPanel } from "./FileCatalog";
 import { RecoveryPanel } from "./RecoveryPanel";
+
+const EChartsTablePreview = React.lazy(() =>
+  import("./TablePreviewChart").then(module => ({ default: module.TablePreviewChart }))
+);
 
 const RIGHT_TABS: Array<{ id: RightTabType; label: string }> = [
   { id: "diff", label: "变更" },
@@ -54,15 +60,6 @@ const REVIEW_LEVEL_CLASS: Record<ReviewItemLevel, string> = {
   测试: "test"
 };
 
-/** 紧凑格式化坐标轴数值刻度 */
-function formatAxisTick(value: number): string {
-  if (!Number.isFinite(value)) return "0";
-  const abs = Math.abs(value);
-  if (abs >= 1_000_000) return `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
-  if (abs >= 1_000) return `${(value / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
-  return Number.isInteger(value) ? String(value) : value.toFixed(1);
-}
-
 /** 冲突二次确认待执行动作 */
 type ConflictPendingAction =
   | { kind: "single_snapshot"; snapshotId: string; filePath: string; message: string }
@@ -71,187 +68,17 @@ type ConflictPendingAction =
   | { kind: "turn_checkpoint"; checkpointId: string; turnId: string; message: string }
   | { kind: "worktree_merge"; taskId: string; taskRole: string; worktreeBranch?: string; message: string };
 
-/** 纯内联 SVG 统计图表组件（支持柱状图 bar 与折线图 line） */
-const InlineSvgChart: React.FC<{
-  table: TablePreviewPayload;
-  chart: TablePreviewChart;
-}> = ({ table, chart }) => {
-  const points = useMemo(() => {
-    const list: Array<{ label: string; value: number }> = [];
-    for (const row of table.rows) {
-      const num = toFiniteNumber(row[chart.valueKey]);
-      if (num === null) continue;
-      const rawLabel = row[chart.labelKey];
-      const label = formatCellText(rawLabel);
-      list.push({ label, value: num });
-      if (list.length >= 12) break;
-    }
-    return list;
-  }, [table.rows, chart.labelKey, chart.valueKey]);
+type TableChartSelection = {
+  scope: string;
+  type?: TableChartType;
+  labelKey?: string;
+  valueKey?: string;
+};
 
-  if (points.length === 0) return null;
-
-  const width = 376;
-  const height = 186;
-  const padLeft = 42;
-  const padRight = 12;
-  const padTop = 16;
-  const padBottom = 34;
-  const plotW = width - padLeft - padRight;
-  const plotH = height - padTop - padBottom;
-
-  const values = points.map((p) => p.value);
-  const maxVal = Math.max(0, ...values);
-  const minVal = Math.min(0, ...values);
-  const span = maxVal - minVal || 1;
-  const ticks = [0, 0.33, 0.67, 1].map((ratio) => minVal + span * ratio);
-  const toY = (val: number) => padTop + plotH - ((val - minVal) / span) * plotH;
-  const zeroY = toY(0);
-
-  return (
-    <div className="svg-chart-card">
-      <div className="svg-chart-head">
-        <span>
-          📊 {chart.valueKey}
-          {chart.unit ? ` (${chart.unit})` : ""}
-        </span>
-        <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, color: "var(--text-muted)" }}>
-          {chart.type === "line" ? "趋势折线" : "分布柱状"} · {points.length} 项
-          {(table.rowCount ?? table.rows.length) > 12 ? `（前 12 / ${table.rowCount ?? table.rows.length}）` : ""}
-        </span>
-      </div>
-
-      <svg
-        className="svg-chart-canvas"
-        viewBox={`0 0 ${width} ${height}`}
-        role="img"
-        aria-label={`${table.title} 统计图`}
-      >
-        {/* 水平参考网格线与 Y 轴刻度 */}
-        {ticks.map((tk, i) => {
-          const y = toY(tk);
-          return (
-            <g key={i}>
-              <line
-                x1={padLeft}
-                y1={y}
-                x2={width - padRight}
-                y2={y}
-                stroke="var(--border-hairline)"
-                strokeDasharray={i === 0 ? undefined : "3 3"}
-              />
-              <text
-                x={padLeft - 6}
-                y={y + 3}
-                textAnchor="end"
-                fontSize="9.5"
-                fill="var(--text-muted)"
-                style={{ fontFamily: "var(--font-mono)" }}
-              >
-                {formatAxisTick(tk)}
-              </text>
-            </g>
-          );
-        })}
-
-        {chart.type === "line" ? (
-          <>
-            {points.length > 1 && (
-              <polygon
-                fill="var(--accent-soft)"
-                points={[
-                  `${padLeft + plotW / (points.length * 2)},${zeroY}`,
-                  ...points.map((pt, idx) => {
-                    const x = padLeft + ((idx + 0.5) / points.length) * plotW;
-                    return `${x},${toY(pt.value)}`;
-                  }),
-                  `${padLeft + ((points.length - 0.5) / points.length) * plotW},${zeroY}`
-                ].join(" ")}
-              />
-            )}
-            <polyline
-              fill="none"
-              stroke="var(--accent)"
-              strokeWidth="2.2"
-              strokeLinejoin="round"
-              strokeLinecap="round"
-              points={points
-                .map((pt, idx) => {
-                  const x = padLeft + ((idx + 0.5) / points.length) * plotW;
-                  return `${x},${toY(pt.value)}`;
-                })
-                .join(" ")}
-            />
-            {points.map((pt, idx) => {
-              const x = padLeft + ((idx + 0.5) / points.length) * plotW;
-              const y = toY(pt.value);
-              const shortLabel = pt.label.length > 6 ? `${pt.label.slice(0, 5)}…` : pt.label;
-              return (
-                <g key={idx}>
-                  <circle cx={x} cy={y} r="3.6" fill="var(--accent)" stroke="var(--bg-panel)" strokeWidth="1.4">
-                    <title>{`${pt.label}: ${pt.value}${chart.unit ? ` ${chart.unit}` : ""}`}</title>
-                  </circle>
-                  <text
-                    x={x}
-                    y={height - 12}
-                    textAnchor="middle"
-                    fontSize="9.5"
-                    fill="var(--text-secondary)"
-                  >
-                    {shortLabel}
-                  </text>
-                </g>
-              );
-            })}
-          </>
-        ) : (
-          points.map((pt, idx) => {
-            const slotW = plotW / points.length;
-            const barW = Math.max(8, Math.min(28, slotW * 0.58));
-            const x = padLeft + idx * slotW + (slotW - barW) / 2;
-            const valY = toY(pt.value);
-            const barTop = Math.min(valY, zeroY);
-            const barH = Math.max(2, Math.abs(zeroY - valY));
-            const shortLabel = pt.label.length > 6 ? `${pt.label.slice(0, 5)}…` : pt.label;
-            return (
-              <g key={idx}>
-                <rect
-                  x={x}
-                  y={barTop}
-                  width={barW}
-                  height={barH}
-                  rx="3"
-                  fill="var(--accent)"
-                  opacity="0.88"
-                >
-                  <title>{`${pt.label}: ${pt.value}${chart.unit ? ` ${chart.unit}` : ""}`}</title>
-                </rect>
-                <text
-                  x={x + barW / 2}
-                  y={barTop - 4}
-                  textAnchor="middle"
-                  fontSize="9"
-                  fill="var(--text-muted)"
-                  style={{ fontFamily: "var(--font-mono)" }}
-                >
-                  {formatAxisTick(pt.value)}
-                </text>
-                <text
-                  x={x + barW / 2}
-                  y={height - 12}
-                  textAnchor="middle"
-                  fontSize="9.5"
-                  fill="var(--text-secondary)"
-                >
-                  {shortLabel}
-                </text>
-              </g>
-            );
-          })
-        )}
-      </svg>
-    </div>
-  );
+type TableChartDiscovery = {
+  scope: string;
+  chart?: TablePreviewChart;
+  numericColumns: string[];
 };
 
 export const RightPanel: React.FC = () => {
@@ -319,6 +146,8 @@ export const RightPanel: React.FC = () => {
   const [sortState, setSortState] = useState<{ column: string; dir: "asc" | "desc" } | null>(null);
   const [exportingExcel, setExportingExcel] = useState(false);
   const [lastExcelPath, setLastExcelPath] = useState<string | null>(null);
+  const [chartSelection, setChartSelection] = useState<TableChartSelection>({ scope: "" });
+  const [chartDiscovery, setChartDiscovery] = useState<TableChartDiscovery>({ scope: "", numericColumns: [] });
 
   // 评审清单状态
   const [selectedReviewIndex, setSelectedReviewIndex] = useState(0);
@@ -413,6 +242,14 @@ export const RightPanel: React.FC = () => {
 
   const safeTableIdx = Math.min(selectedTableIndex, Math.max(0, tablePreviews.length - 1));
   const activeTable = tablePreviews[safeTableIdx];
+  const chartScope = activeTable
+    ? JSON.stringify([
+        activeSession?.id, activeTable.eventId ?? safeTableIdx, activeTable.title,
+        activeTable.rowCount ?? activeTable.rows.length
+      ])
+    : "";
+  const currentChartSelection = chartSelection.scope === chartScope ? chartSelection : null;
+  const currentChartDiscovery = chartDiscovery.scope === chartScope ? chartDiscovery : null;
   const localRows = useMemo(() => {
     if (!activeTable || activeTable.eventId) return [];
     const query = tableSearch.trim().toLowerCase();
@@ -423,16 +260,91 @@ export const RightPanel: React.FC = () => {
   }, [activeTable, tableSearch, sortState]);
   const size = tablePageSize(activeTable?.columns.length ?? 1);
   const params = new URLSearchParams({ q: tableSearch, ...(sortState ?? {}) });
+  const knownChart = activeTable ? resolveChartSpec(activeTable) : null;
+  const requestBaseChart = knownChart ?? currentChartDiscovery?.chart ?? null;
+  const requestOverrideValid = Boolean(
+    activeTable && currentChartSelection?.labelKey && currentChartSelection.valueKey
+      && currentChartSelection.labelKey !== currentChartSelection.valueKey
+      && activeTable.columns.includes(currentChartSelection.labelKey)
+      && activeTable.columns.includes(currentChartSelection.valueKey)
+  );
+  const requestLabelKey = requestOverrideValid
+    ? currentChartSelection!.labelKey
+    : requestBaseChart?.labelKey;
+  const requestValueKey = requestOverrideValid
+    ? currentChartSelection!.valueKey
+    : requestBaseChart?.valueKey;
+  if (requestLabelKey && requestValueKey && requestLabelKey !== requestValueKey) {
+    params.set("chartLabel", requestLabelKey);
+    params.set("chartValue", requestValueKey);
+  }
   const tablePage = useArtifactPage<TablePage>(
     activeSession?.id, "table", selectedTab === "table" ? activeTable?.eventId : undefined,
     Math.ceil(localRows.length / size), params.toString()
   );
   const { value: remote } = tablePage;
   const visibleRows = remote?.rows ?? tablePage.preview?.rows ?? localRows.slice(tablePage.page * size, (tablePage.page + 1) * size);
-  const chartSource = tablePage.previous;
-  const chartTable = useMemo(() => activeTable && chartSource
-    ? { ...activeTable, rows: chartSource.chartRows, chart: chartSource.chart } : activeTable, [activeTable, chartSource]);
-  const resolvedChart = useMemo(() => chartTable ? resolveChartSpec(chartTable) : null, [chartTable]);
+  const displayBaseChart = knownChart ?? remote?.chart ?? tablePage.previous?.chart ?? currentChartDiscovery?.chart ?? null;
+  const displayOverrideValid = Boolean(
+    activeTable && currentChartSelection?.labelKey && currentChartSelection.valueKey
+      && currentChartSelection.labelKey !== currentChartSelection.valueKey
+      && activeTable.columns.includes(currentChartSelection.labelKey)
+      && activeTable.columns.includes(currentChartSelection.valueKey)
+  );
+  const chartLabelKey = displayOverrideValid ? currentChartSelection!.labelKey! : displayBaseChart?.labelKey;
+  const chartValueKey = displayOverrideValid ? currentChartSelection!.valueKey! : displayBaseChart?.valueKey;
+  const resolvedChart: TablePreviewChart | null = activeTable && chartLabelKey && chartValueKey
+    ? {
+        type: currentChartSelection?.type ?? displayBaseChart?.type ?? "bar",
+        labelKey: chartLabelKey,
+        valueKey: chartValueKey,
+        unit: displayBaseChart?.valueKey === chartValueKey ? displayBaseChart.unit : undefined
+      }
+    : null;
+  const numericSet = new Set<string>(activeTable ? tableNumericColumns(activeTable) : []);
+  for (const value of [
+    ...(currentChartDiscovery?.numericColumns ?? []),
+    ...(remote?.numericColumns ?? []),
+    ...(tablePage.previous?.numericColumns ?? [])
+  ]) numericSet.add(value);
+  if (chartValueKey) numericSet.add(chartValueKey);
+  const chartNumericColumns = activeTable
+    ? activeTable.columns.filter(column => numericSet.has(column))
+    : [];
+  let chartSource: TablePage | undefined;
+  for (const source of [remote, tablePage.previous]) {
+    if (!source?.chart) continue;
+    if (source.chart.labelKey === chartLabelKey && source.chart.valueKey === chartValueKey) {
+      chartSource = source;
+      break;
+    }
+  }
+  const chartRows = chartSource?.chartRows ?? (activeTable?.rows.length ? activeTable.rows : []);
+  const chartLoading = Boolean(activeTable?.eventId && resolvedChart && !chartSource);
+
+  useEffect(() => {
+    if (!chartScope || !remote) return;
+    setChartDiscovery(current => current.scope === chartScope ? current : {
+      scope: chartScope,
+      chart: remote.chart,
+      numericColumns: remote.numericColumns
+    });
+  }, [chartScope, remote]);
+
+  const updateTableChart = (patch: {
+    type?: TableChartType;
+    labelKey?: string;
+    valueKey?: string;
+  }) => {
+    if (!resolvedChart || !chartScope) return;
+    setChartSelection({
+      scope: chartScope,
+      type: resolvedChart.type,
+      labelKey: resolvedChart.labelKey,
+      valueKey: resolvedChart.valueKey,
+      ...patch
+    });
+  };
 
   const safeReviewIdx = Math.min(selectedReviewIndex, Math.max(0, reviewChecklists.length - 1));
   const activeReview = reviewChecklists[safeReviewIdx] ?? null;
@@ -1062,7 +974,7 @@ export const RightPanel: React.FC = () => {
             </>
           )}
 
-          {/* Tab 2: 表格与图表（真实数据表 + 纯 SVG 图表 + 导出 .xlsx） */}
+          {/* Tab 2: 表格与图表（真实数据表 + ECharts 图表 + 导出 .xlsx） */}
           {rightTab === "table" && (
             <div className="panel-card anim-in">
               <div className="panel-title">
@@ -1120,7 +1032,21 @@ export const RightPanel: React.FC = () => {
                     </div>
                   )}
 
-                  {!tablePage.preview && resolvedChart && <InlineSvgChart table={chartTable} chart={resolvedChart} />}
+                  {!tablePage.preview && resolvedChart && (
+                    <React.Suspense fallback={<div className="table-chart-loading" role="status">正在加载图表…</div>}>
+                      <EChartsTablePreview
+                        table={activeTable}
+                        chart={resolvedChart}
+                        rows={chartRows}
+                        numericColumns={chartNumericColumns}
+                        type={resolvedChart.type}
+                        loading={chartLoading}
+                        onTypeChange={type => updateTableChart({ type })}
+                        onLabelKeyChange={labelKey => updateTableChart({ labelKey })}
+                        onValueKeyChange={valueKey => updateTableChart({ valueKey })}
+                      />
+                    </React.Suspense>
+                  )}
 
                   <div className="table-toolbar">
                     <input

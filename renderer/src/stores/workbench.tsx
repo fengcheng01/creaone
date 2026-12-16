@@ -299,10 +299,12 @@ function normalizeTablePreviewPayload(raw: Record<string, unknown>): TablePrevie
     ? raw.rows.filter((r): r is Record<string, string | number | boolean | null> => typeof r === "object" && r !== null)
     : [];
   const rawChart = typeof raw.chart === "object" && raw.chart !== null ? (raw.chart as Record<string, unknown>) : null;
-  const chart =
+  const chart: TablePreviewPayload["chart"] =
     rawChart && typeof rawChart.labelKey === "string" && typeof rawChart.valueKey === "string"
       ? {
-          type: rawChart.type === "line" ? ("line" as const) : ("bar" as const),
+          type: rawChart.type === "line" || rawChart.type === "horizontalBar" || rawChart.type === "donut"
+            ? rawChart.type
+            : ("bar" as const),
           labelKey: rawChart.labelKey,
           valueKey: rawChart.valueKey,
           unit: typeof rawChart.unit === "string" ? rawChart.unit : undefined

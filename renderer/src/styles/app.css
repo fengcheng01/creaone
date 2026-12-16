@@ -3433,7 +3433,7 @@ html[data-theme="dark"] .model-source-badge.builtin {
 }
 
 /* ============================================================
-   7. Wave 1 扩展样式：Subagent 轨迹、自动压缩、表格/SVG 图表、评审清单与团队配置包
+   7. Wave 1 扩展样式：Subagent 轨迹、自动压缩、表格/ECharts 图表、评审清单与团队配置包
    ============================================================ */
 
 /* 自动换窗摘要高亮 */
@@ -3505,10 +3505,99 @@ html[data-theme="dark"] .model-source-badge.builtin {
   color: var(--text-primary);
 }
 
-.svg-chart-canvas {
+.table-chart-loading {
+  min-height: 132px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-shell);
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.table-chart-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.table-chart-count {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 400;
+}
+
+.table-chart-controls {
+  display: grid;
+  grid-template-columns: minmax(88px, 0.8fr) repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.table-chart-controls label {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.table-chart-controls label > span {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.table-chart-controls select {
   width: 100%;
-  height: auto;
+  min-width: 0;
+  height: 28px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  padding: 0 6px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.table-chart-controls select:hover {
+  border-color: var(--border-strong);
+}
+
+.table-chart-controls select:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.table-chart-scroll {
+  position: relative;
+  max-height: 520px;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+}
+
+.table-chart-canvas {
+  width: 100%;
   display: block;
+}
+
+.table-chart-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--bg-shell);
+  color: var(--text-muted);
+  text-align: center;
+  font-size: 11.5px;
 }
 
 .table-toolbar {

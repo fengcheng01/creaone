@@ -1,0 +1,291 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { BarChart, LineChart, PieChart } from "echarts/charts";
+import { GridComponent, LegendComponent, TooltipComponent } from "echarts/components";
+import { init, use, type EChartsCoreOption } from "echarts/core";
+import { SVGRenderer } from "echarts/renderers";
+import {
+  donutChartPoints,
+  horizontalChartPoints,
+  lineAxisLabelInterval,
+  TABLE_CHART_TYPES,
+  tableChartPoints,
+  type TableChartType
+} from "../../../common/table-view";
+import type { TablePreviewChart as TableChartSpec, TablePreviewPayload } from "../types/contract";
+
+use([BarChart, LineChart, PieChart, GridComponent, LegendComponent, TooltipComponent, SVGRenderer]);
+
+const EXTRA_COLORS = ["#7c6ee6", "#2aa6b5", "#d56b9d", "#6b9e32"];
+
+function cssToken(styles: CSSStyleDeclaration, name: string, fallback: string): string {
+  return styles.getPropertyValue(name).trim() || fallback;
+}
+
+function compactNumber(value: number): string {
+  const abs = Math.abs(value);
+  if (abs >= 1_000_000) return `${Number((value / 1_000_000).toFixed(1))}M`;
+  if (abs >= 1_000) return `${Number((value / 1_000).toFixed(1))}K`;
+  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(2)));
+}
+
+function chartHeight(type: TableChartType, pointCount: number): number {
+  if (type === "horizontalBar") return Math.max(220, pointCount * 24 + 58);
+  if (type === "donut") return 246;
+  return 224;
+}
+
+function buildChartOption(
+  type: TableChartType,
+  points: Array<{ label: string; value: number }>,
+  valueName: string,
+  unit: string | undefined,
+  reduceMotion: boolean
+): EChartsCoreOption {
+  const rootStyles = getComputedStyle(document.documentElement);
+  const accent = cssToken(rootStyles, "--accent", "#3454c5");
+  const accentSoft = cssToken(rootStyles, "--accent-soft", "rgba(52, 84, 197, 0.09)");
+  const panel = cssToken(rootStyles, "--bg-elevated", "#ffffff");
+  const border = cssToken(rootStyles, "--border-hairline", "#e5e7ec");
+  const primary = cssToken(rootStyles, "--text-primary", "#20232b");
+  const secondary = cssToken(rootStyles, "--text-secondary", "#565e6d");
+  const muted = cssToken(rootStyles, "--text-muted", "#757d8a");
+  const mono = cssToken(rootStyles, "--font-mono", "monospace");
+  const palette = [
+    accent,
+    cssToken(rootStyles, "--green", "#1d7a56"),
+    cssToken(rootStyles, "--amber", "#c27812"),
+    cssToken(rootStyles, "--red", "#c93b30"),
+    ...EXTRA_COLORS
+  ];
+  const labels = points.map(point => point.label);
+  const values = points.map(point => point.value);
+  const textStyle = { color: secondary, fontFamily: mono, fontSize: 10 };
+  const tooltip = {
+    trigger: type === "donut" ? "item" : "axis",
+    confine: type === "donut",
+    appendToBody: type === "horizontalBar",
+    backgroundColor: panel,
+    borderColor: border,
+    borderWidth: 1,
+    padding: [7, 9],
+    textStyle: { color: primary, fontSize: 11 },
+    valueFormatter: (value: unknown) => {
+      const number = Number(value);
+      return Number.isFinite(number) ? `${compactNumber(number)}${unit ? ` ${unit}` : ""}` : String(value ?? "");
+    }
+  };
+  const animation = !reduceMotion;
+
+  if (type === "donut") {
+    return {
+      animation,
+      color: palette,
+      tooltip,
+      legend: {
+        type: "scroll",
+        bottom: 0,
+        left: "center",
+        icon: "circle",
+        itemWidth: 8,
+        itemHeight: 8,
+        itemGap: 10,
+        textStyle: { color: secondary, fontSize: 10 },
+        pageTextStyle: { color: muted },
+        pageIconColor: accent,
+        pageIconInactiveColor: muted
+      },
+      series: [{
+        name: valueName,
+        type: "pie",
+        center: ["50%", "43%"],
+        radius: ["46%", "72%"],
+        avoidLabelOverlap: true,
+        minAngle: 2,
+        padAngle: 1.5,
+        itemStyle: { borderColor: panel, borderWidth: 1.5, borderRadius: 2 },
+        label: { show: false },
+        emphasis: { scaleSize: 5 },
+        data: points.map(point => ({ name: point.label, value: point.value }))
+      }]
+    };
+  }
+
+  const horizontal = type === "horizontalBar";
+  const line = type === "line";
+  return {
+    animation,
+    color: palette,
+    tooltip,
+    grid: {
+      left: horizontal ? 118 : 50,
+      right: horizontal ? 18 : 14,
+      top: 16,
+      bottom: horizontal ? 24 : 42,
+      containLabel: false
+    },
+    xAxis: horizontal ? {
+      type: "value",
+      axisLabel: { ...textStyle, color: muted, formatter: (value: unknown) => compactNumber(Number(value)) },
+      splitLine: { lineStyle: { color: border, type: "dashed" } }
+    } : {
+      type: "category",
+      data: labels,
+      boundaryGap: line ? false : true,
+      axisLine: { lineStyle: { color: border } },
+      axisTick: { show: false },
+      axisLabel: {
+        ...textStyle,
+        color: muted,
+        interval: lineAxisLabelInterval(labels.length),
+        hideOverlap: true,
+        margin: 10
+      }
+    },
+    yAxis: horizontal ? {
+      type: "category",
+      inverse: true,
+      data: labels,
+      axisLine: { show: false },
+      axisTick: { show: false },
+      axisLabel: {
+        ...textStyle,
+        color: secondary,
+        width: 106,
+        overflow: "truncate",
+        margin: 10
+      }
+    } : {
+      type: "value",
+      axisLabel: { ...textStyle, color: muted, formatter: (value: unknown) => compactNumber(Number(value)) },
+      splitLine: { lineStyle: { color: border, type: "dashed" } }
+    },
+    series: [{
+      name: valueName,
+      type: line ? "line" : "bar",
+      data: values,
+      smooth: false,
+      showSymbol: line && values.length <= 40,
+      symbol: "circle",
+      symbolSize: 6,
+      lineStyle: line ? { color: accent, width: 2.2 } : undefined,
+      areaStyle: line ? { color: accentSoft } : undefined,
+      itemStyle: {
+        color: accent,
+        borderRadius: horizontal ? [0, 4, 4, 0] : line ? 0 : [4, 4, 0, 0]
+      },
+      barMaxWidth: horizontal ? 15 : 30,
+      emphasis: { focus: "series" }
+    }]
+  };
+}
+
+export const TablePreviewChart: React.FC<{
+  table: TablePreviewPayload;
+  chart: TableChartSpec;
+  rows: TablePreviewPayload["rows"];
+  numericColumns: string[];
+  type: TableChartType;
+  loading: boolean;
+  onTypeChange(type: TableChartType): void;
+  onLabelKeyChange(labelKey: string): void;
+  onValueKeyChange(valueKey: string): void;
+}> = ({
+  table, chart, rows, numericColumns, type, loading,
+  onTypeChange, onLabelKeyChange, onValueKeyChange
+}) => {
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<ReturnType<typeof init> | null>(null);
+  const [themeRevision, setThemeRevision] = useState(0);
+  const allPoints = useMemo(
+    () => tableChartPoints({ rows }, chart.labelKey, chart.valueKey),
+    [rows, chart.labelKey, chart.valueKey]
+  );
+  const points = useMemo(() => {
+    if (type === "donut") return donutChartPoints(allPoints);
+    if (type === "horizontalBar") return horizontalChartPoints(allPoints);
+    return allPoints;
+  }, [allPoints, type]);
+  const height = chartHeight(type, points.length);
+  const pointSummary = type === "horizontalBar" && allPoints.length > points.length
+    ? `前 ${points.length} / ${allPoints.length} 项`
+    : type === "donut" && allPoints.filter(point => point.value > 0).length > points.length
+      ? `主要 ${points.length - 1} 项 + 其他`
+      : `${points.length} 项`;
+  const labelOptions = table.columns.filter(column => column !== chart.valueKey);
+  const valueOptions = numericColumns.filter(column => column !== chart.labelKey);
+
+  useEffect(() => {
+    const element = canvasRef.current;
+    if (!element) return;
+    const instance = init(element, undefined, { renderer: "svg" });
+    chartRef.current = instance;
+    const resize = new ResizeObserver(() => instance.resize());
+    resize.observe(element);
+    const themeObserver = new MutationObserver(() => setThemeRevision(value => value + 1));
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => {
+      resize.disconnect();
+      themeObserver.disconnect();
+      chartRef.current = null;
+      instance.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!chartRef.current) return;
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    chartRef.current.setOption(
+      buildChartOption(type, points, chart.valueKey, chart.unit, reduceMotion),
+      { notMerge: true, lazyUpdate: true }
+    );
+  }, [chart.unit, chart.valueKey, points, themeRevision, type]);
+
+  return (
+    <section className="svg-chart-card table-chart-card" aria-label={`${table.title} 数据图表`}>
+      <div className="svg-chart-head">
+        <span className="table-chart-title">
+          {chart.valueKey}{chart.unit ? ` (${chart.unit})` : ""}
+        </span>
+        <span className="table-chart-count">{loading ? "正在更新…" : pointSummary}</span>
+      </div>
+      <div className="table-chart-controls">
+        <label>
+          <span>图表类型</span>
+          <select value={type} onChange={event => onTypeChange(event.target.value as TableChartType)}>
+            {TABLE_CHART_TYPES.map(option => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+        </label>
+        <label>
+          <span>分类列</span>
+          <select value={chart.labelKey} onChange={event => onLabelKeyChange(event.target.value)}>
+            {labelOptions.map(column => <option key={column} value={column}>{column}</option>)}
+          </select>
+        </label>
+        <label>
+          <span>数值列</span>
+          <select value={chart.valueKey} onChange={event => onValueKeyChange(event.target.value)}>
+            {valueOptions.map(column => <option key={column} value={column}>{column}</option>)}
+          </select>
+        </label>
+      </div>
+      <div className="table-chart-scroll">
+        <div
+          ref={canvasRef}
+          className="table-chart-canvas"
+          style={{ height }}
+          role="img"
+          aria-label={`${table.title}：${chart.labelKey} 与 ${chart.valueKey} 的${TABLE_CHART_TYPES.find(option => option.value === type)?.label ?? "统计图"}`}
+        />
+        {(loading || points.length === 0) && (
+          <div className="table-chart-empty" role="status">
+            {loading ? "正在按所选字段更新图表…" : type === "donut"
+              ? "当前字段没有可用于环形图的正数"
+              : "当前字段没有可绘制的数值"}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+};
