@@ -8,6 +8,7 @@ import {
   diagnoseWorkflowRun,
   formatWorkflowDuration,
   recentWorkflowTrend,
+  summarizeWorkflowApprovals,
   summarizeWorkflowChecks,
   workflowRuleVersionGroups,
   workflowRuleSignature,
@@ -572,4 +573,55 @@ test("进行中的运行保留待执行步骤，历史缺图回退到实际路�
   assert.equal(availableTrialScenarios(legacy).some(item => item.id === "revise"), true);
   const reviewOnly = sampleRun(graph, { mode: "review_only", profileSnapshot: { ...DEFAULT_ORCHESTRATION_PROFILE, requirePlanApproval: true } });
   assert.equal(availableTrialScenarios(reviewOnly).some(item => item.id === "revise"), false);
+});
+
+test("审批汇总按结构化记录去重，并进入诊断说明和 Markdown 导出", () => {
+  const graph = sampleGraph();
+  const makeStage = stageFactory();
+  const trace = (id, outcome, reason) => ({
+    id,
+    lane: "tool",
+    title: "审批记录",
+    status: outcome.includes("deny") || outcome.includes("reject") ? "error" : "ok",
+    startedAt: "2026-12-15T10:00:00.000Z",
+    finishedAt: "2026-12-15T10:00:00.000Z",
+    durationMs: 0,
+    approvalAudit: {
+      applicant: "frontend",
+      workerTaskId: "task-1",
+      toolName: "run_shell",
+      outcome,
+      reason
+    }
+  });
+  const run = sampleRun(graph, {
+    stages: [
+      makeStage({
+        phase: "implementing",
+        role: "frontend",
+        traces: [
+          trace("approval-1", "guided", "动态探查改用结构化工具"),
+          trace("approval-2", "manual_allow", "用户允许运行未授权验证"),
+          trace("approval-1", "guided", "动态探查改用结构化工具")
+        ]
+      })
+    ]
+  });
+  const summary = summarizeWorkflowApprovals(run);
+  assert.deepEqual(summary, {
+    total: 2,
+    manual: 1,
+    automated: 1,
+    denied: 0,
+    guided: 1,
+    reasons: [
+      { reason: "动态探查改用结构化工具", count: 1 },
+      { reason: "用户允许运行未授权验证", count: 1 }
+    ]
+  });
+  const diagnosis = diagnoseWorkflowRun(run);
+  assert.match(diagnosis.notes.find(note => note.title.includes("审批与自动处理")).detail, /人工确认 1 次/u);
+  const markdown = workflowRunAuditMarkdown(run);
+  assert.match(markdown, /### 审批与自动处理/u);
+  assert.match(markdown, /动态探查改用结构化工具/u);
 });

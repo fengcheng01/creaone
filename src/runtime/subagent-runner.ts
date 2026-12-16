@@ -50,6 +50,8 @@ function readOnlyTools({ root, protectedHome, files: sessionFiles, officeEnabled
     tools.list_dir = read('列出工作空间中的文件和目录', fsInputs.list_dir, input => files.list(input));
     tools.search_files = read('按文件名搜索工作空间', fsInputs.search_files, input => files.search(input));
     tools.search_text = read('按字面量搜索工作空间中的代码正文', fsInputs.search_text, input => files.searchText(input, signal));
+    tools.search_dependency = read('在指定依赖包或工作区内明确目录中搜索源码', fsInputs.search_dependency,
+      input => files.searchDependency(input, signal));
     tools.read_file = read('读取工作空间 UTF-8 文本', fsInputs.read_file, input => files.read(input));
   }
   if (root && officeEnabled) {

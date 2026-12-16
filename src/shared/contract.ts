@@ -610,6 +610,9 @@ export const workflowStartSchema = orchestrationPreflightSchema.extend({
 export type WorkflowStartInput = z.infer<typeof workflowStartSchema>;
 export const workflowApproveSchema = z.strictObject({
   decision: z.enum(['approve', 'revise', 'reject']), feedback: z.string().trim().max(8000).optional(),
+  /** 仅在本次计划批准后有效；绑定当前运行与实际 Worktree，不随重启恢复继承。 */
+  validationActions: z.array(projectActionIdSchema).max(2)
+    .refine(actions => new Set(actions).size === actions.length, '验证动作不能重复').optional(),
 });
 export type WorkflowApproveInput = z.infer<typeof workflowApproveSchema>;
 /** 单独重跑某阶段的覆盖设置（可就地切换引擎/模型/思考等级） */
@@ -688,6 +691,15 @@ export interface WorkflowFileFingerprint {
   sha256?: string;
 }
 export type WorkflowTraceLane = 'input' | 'model' | 'tool';
+export type WorkflowApprovalOutcome = 'auto_allow' | 'auto_deny' | 'guided' | 'manual_allow' | 'manual_reject';
+export interface WorkflowApprovalAudit {
+  applicant: string;
+  workerTaskId: string;
+  toolName: string;
+  outcome: WorkflowApprovalOutcome;
+  reason: string;
+  riskLevel?: 'L2' | 'L3';
+}
 export interface WorkflowTraceEntry {
   id: string;
   lane: WorkflowTraceLane;
@@ -697,6 +709,8 @@ export interface WorkflowTraceEntry {
   finishedAt?: string;
   durationMs: number;
   payload?: string;
+  /** 仅审批决策写入；用于运行汇总，不包含命令正文或凭据。 */
+  approvalAudit?: WorkflowApprovalAudit;
 }
 export interface WorkflowStageFileDiff {
   filePath: string;

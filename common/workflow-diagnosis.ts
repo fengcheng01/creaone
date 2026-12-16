@@ -1,4 +1,5 @@
 import type {
+  WorkflowApprovalOutcome,
   WorkflowGraphRecord,
   WorkflowReviewIssue,
   WorkflowRun,
@@ -86,7 +87,17 @@ export interface WorkflowRunDiagnosis {
   totalDurationMs: number;
   retryCount: number;
   manualRerunCount: number;
+  approvalSummary: WorkflowApprovalSummary;
   outcome: string;
+}
+
+export interface WorkflowApprovalSummary {
+  total: number;
+  manual: number;
+  automated: number;
+  denied: number;
+  guided: number;
+  reasons: Array<{ reason: string; count: number }>;
 }
 
 export const workflowTrialScenarios: ReadonlyArray<{ id: Trial; label: string }> = [
@@ -142,6 +153,34 @@ function totalRunDuration(run: WorkflowRun, nowMs: number) {
   const wall = Math.max(0, end - start);
   const longestStage = run.stages.reduce((max, stage) => Math.max(max, stageDuration(stage, nowMs)), 0);
   return Math.max(wall, longestStage);
+}
+
+const approvalOutcomes = new Set<WorkflowApprovalOutcome>([
+  'auto_allow', 'auto_deny', 'guided', 'manual_allow', 'manual_reject',
+]);
+
+/** 只汇总结构化审批记录；命令正文不会进入这里。 */
+export function summarizeWorkflowApprovals(run: WorkflowRun): WorkflowApprovalSummary {
+  const seen = new Map<string, { outcome: WorkflowApprovalOutcome; reason: string }>();
+  for (const stage of run.stages) {
+    for (const trace of stage.traces ?? []) {
+      const audit = trace.approvalAudit;
+      if (!audit || !approvalOutcomes.has(audit.outcome)) continue;
+      seen.set(trace.id, { outcome: audit.outcome, reason: audit.reason });
+    }
+  }
+  const entries = [...seen.values()];
+  const counts = new Map<string, number>();
+  for (const entry of entries) counts.set(entry.reason, (counts.get(entry.reason) ?? 0) + 1);
+  return {
+    total: entries.length,
+    manual: entries.filter(entry => entry.outcome === 'manual_allow' || entry.outcome === 'manual_reject').length,
+    automated: entries.filter(entry => entry.outcome === 'auto_allow' || entry.outcome === 'auto_deny' || entry.outcome === 'guided').length,
+    denied: entries.filter(entry => entry.outcome === 'auto_deny' || entry.outcome === 'manual_reject').length,
+    guided: entries.filter(entry => entry.outcome === 'guided').length,
+    reasons: [...counts.entries()].map(([reason, count]) => ({ reason, count }))
+      .sort((left, right) => right.count - left.count || compareText(left.reason, right.reason)).slice(0, 5)
+  };
 }
 
 function compareText(left: string, right: string) {
@@ -784,6 +823,7 @@ export function diagnoseWorkflowRun(run: WorkflowRun, options: { scenario?: Tria
   const missing = expectedSteps.filter(step => step.status === 'missing').map(step => step.label);
   const extra = actualSteps.filter(step => step.status === 'extra').map(step => step.label);
   const checks = summarizeWorkflowChecks(run, nowMs);
+  const approvalSummary = summarizeWorkflowApprovals(run);
   const retryStages = run.stages.filter(stage => retryKind(stage) === 'auto');
   const manualStages = run.stages.filter(stage => retryKind(stage) === 'manual');
   const outcome = actualOutcomeLabel(run);
@@ -857,6 +897,15 @@ export function diagnoseWorkflowRun(run: WorkflowRun, options: { scenario?: Tria
       detail: compactList(manualStages.map(stage => stageRoleLabel(stage, run.graphSnapshot)), 6)
     });
   }
+  if (approvalSummary.total) {
+    notes.push({
+      tone: approvalSummary.manual ? 'warn' : 'info',
+      title: `审批与自动处理 ${approvalSummary.total} 次`,
+      detail: `人工确认 ${approvalSummary.manual} 次，自动处理 ${approvalSummary.automated} 次，其中拦截 ${approvalSummary.denied} 次、工具改写引导 ${approvalSummary.guided} 次。${approvalSummary.reasons[0]
+        ? `主要原因：${approvalSummary.reasons[0].reason}${approvalSummary.reasons[0].count > 1 ? `（${approvalSummary.reasons[0].count} 次）` : ''}。`
+        : ''}`
+    });
+  }
   if (runEnded && (run.status !== 'completed' || run.haltReason || run.errorMessage)) {
     notes.push({
       tone: run.status === 'failed' ? 'error' : run.status === 'completed' ? 'ok' : 'warn',
@@ -878,6 +927,7 @@ export function diagnoseWorkflowRun(run: WorkflowRun, options: { scenario?: Tria
     totalDurationMs: totalRunDuration(run, nowMs),
     retryCount: retryStages.length,
     manualRerunCount: manualStages.length,
+    approvalSummary,
     outcome
   };
 }
@@ -900,7 +950,8 @@ function checkResultLabel(result: WorkflowCheckResult) {
 export function workflowRunAuditMarkdown(run: WorkflowRun, nowMs = Date.now()) {
   const actual = buildActualWorkflowPath(run);
   const checks = summarizeWorkflowChecks(run, nowMs);
-  if (!actual.length && !checks.length) return '';
+  const approvals = summarizeWorkflowApprovals(run);
+  if (!actual.length && !checks.length && !approvals.total) return '';
   const sections = ['## 运行诊断'];
   sections.push('### 实际执行路径\n\n' + (actual.length ? actual.join(' → ') : '暂无阶段记录'));
   if (checks.length) {
@@ -908,6 +959,15 @@ export function workflowRunAuditMarkdown(run: WorkflowRun, nowMs = Date.now()) {
       '| 专项 | 结果 | 执行次数 | 耗时 |\n' +
       '| --- | --- | ---: | ---: |\n' +
       checks.map(check => `| ${markdownCell(check.title)} | ${checkResultLabel(check.result)} | ${check.executions} | ${formatWorkflowDuration(check.durationMs)} |`).join('\n'));
+  }
+  if (approvals.total) {
+    sections.push('### 审批与自动处理\n\n' +
+      `共 ${approvals.total} 次，人工确认 ${approvals.manual} 次，自动处理 ${approvals.automated} 次，` +
+      `拦截 ${approvals.denied} 次，工具改写引导 ${approvals.guided} 次。` +
+      (approvals.reasons.length
+        ? '\n\n| 主要原因 | 次数 |\n| --- | ---: |\n' +
+          approvals.reasons.map(item => `| ${markdownCell(item.reason)} | ${item.count} |`).join('\n')
+        : ''));
   }
   return sections.join('\n\n');
 }

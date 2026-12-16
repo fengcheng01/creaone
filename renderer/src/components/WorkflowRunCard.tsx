@@ -11,8 +11,11 @@ import type {
   ApproveWorkflowInput,
   ExportWorkflowResult,
   HarnessInfo,
+  ProjectActionId,
+  ProjectActionPresetSummary,
   WorkflowRun
 } from "../types/contract";
+import { apiClient } from "../api/client";
 import { UsageBadge } from "./UsageBadge";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
@@ -67,6 +70,8 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
   const [submittingApprove, setSubmittingApprove] = useState(false);
   const [aborting, setAborting] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [validationPresets, setValidationPresets] = useState<ProjectActionPresetSummary[]>([]);
+  const [validationActions, setValidationActions] = useState<ProjectActionId[]>([]);
 
   /** 进入审批门禁时自动展开规格书，产出终审报告时自动展开报告面板 */
   useEffect(() => {
@@ -75,6 +80,33 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
     }
   }, [run.status]);
 
+  useEffect(() => {
+    setValidationActions([]);
+  }, [run.id, run.round, run.status]);
+
+  useEffect(() => {
+    if (run.status !== "awaiting_approval") {
+      setValidationPresets([]);
+      return;
+    }
+    let cancelled = false;
+    void apiClient
+      .getWorkspaceProjectActions(run.workspaceId)
+      .then((response) => {
+        if (!cancelled) {
+          setValidationPresets(response.config.trusted
+            ? response.presets.filter((preset) => preset.enabled)
+            : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setValidationPresets([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [run.status, run.workspaceId]);
+
   const handleDecision = async (decision: ApproveWorkflowInput["decision"]) => {
     if (submittingApprove) return;
     setSubmittingApprove(true);
@@ -82,7 +114,10 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
       const trimmed = feedback.trim();
       const updated = await onApprove(run.id, {
         decision,
-        ...(trimmed ? { feedback: trimmed } : {})
+        ...(trimmed ? { feedback: trimmed } : {}),
+        ...(decision === "approve" && validationActions.length
+          ? { validationActions }
+          : {})
       });
       if (updated) {
         setFeedback("");
@@ -229,6 +264,32 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
           <div className="workflow-approval-bar">
             <div className="workflow-approval-title">
               🧭 规划与任务拆解已完成，请审阅下方规格书后确认是否进入实现阶段：
+            </div>
+            <div className="workflow-approval-validation">
+              <span>本次运行允许读取项目，并在各自隔离 Worktree 中实现。</span>
+              {validationPresets.map((preset) => {
+                const checked = validationActions.includes(preset.id);
+                return (
+                  <label key={preset.id}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={submittingApprove}
+                      onChange={() =>
+                        setValidationActions((current) =>
+                          checked ? current.filter((id) => id !== preset.id) : [...current, preset.id]
+                        )
+                      }
+                    />
+                    {preset.label}
+                  </label>
+                );
+              })}
+              <small>
+                {validationPresets.length
+                  ? "勾选的 Maven 验证动作仅在本运行及失败重跑中免重复确认；换目录、改参数、恢复或结束后不继承。"
+                  : "项目尚未信任本机验证或未启用 Maven 预设；构建和测试仍会按需单独确认。"}
+              </small>
             </div>
             <input
               type="text"

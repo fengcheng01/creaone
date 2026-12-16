@@ -27,6 +27,9 @@ import type { HarnessRegistry } from './harnesses/registry.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
 import type { IslandBridge } from './island-bridge.ts';
 import { SessionTitleService } from './session-title.ts';
+import { projectActionPresets } from '../tools/project-actions.ts';
+import { createValidationGrants } from './validation-grant.ts';
+import type { WorkerValidationGrant } from './worker-approval.ts';
 
 export { DEFAULT_ORCHESTRATION_PROFILE, ORCHESTRATION_PRESETS } from '../shared/orchestration-profile.ts';
 
@@ -432,6 +435,8 @@ type Execution = {
   recoveryRecordId?: string;
   /** 本轮审测已有结论因子文件变化被作废，后续失败时不得恢复为原交付状态。 */
   reviewInvalidated?: boolean;
+  /** 计划批准时选定，仅绑定当前执行实例；恢复、重试或结束后不继承。 */
+  validationGrants?: WorkerValidationGrant[];
 };
 
 interface Options {
@@ -940,7 +945,26 @@ export class WorkflowPipelineEngine {
     if (run.status !== 'awaiting_approval' || execution?.run.id !== id || !approval || execution.controller.signal.aborted) {
       throw new ApiError(40301, '此流水线当前不在等待审批');
     }
+    const validationActions = input.decision === 'approve'
+      ? [...new Set(input.validationActions ?? [])]
+      : [];
+    let validationGrants: WorkerValidationGrant[] = [];
+    if (validationActions.length) {
+      const workspace = this.store.workspace(run.workspaceId);
+      const config = this.store.getWorkspaceProjectActions(run.workspaceId);
+      const presets = projectActionPresets(config, workspace.rootPath);
+      const disabled = validationActions.filter(id => !presets.some(preset => preset.id === id && preset.enabled));
+      if (disabled.length) {
+        throw new ApiError(40001, '所选验证动作尚未在项目设置中启用，请重新检查后再批准计划');
+      }
+      if (config.trusted !== true) {
+        throw new ApiError(40001, '请先在项目设置中开启本机项目信任，再批准验证动作');
+      }
+      // 参数也随计划一起冻结，运行中修改项目验证配置不会扩大已经批准的授权。
+      validationGrants = createValidationGrants(validationActions, config);
+    }
     execution.approval = undefined;
+    execution.validationGrants = validationGrants;
     this.options.island?.clearWorkflowGate(id);
     const status = input.decision === 'revise' ? 'planning' : 'implementing';
     const exhausted = input.decision === 'revise' && remainingRevisions(run) === 0;
@@ -1080,7 +1104,7 @@ export class WorkflowPipelineEngine {
           '用户需求：\n' + run.prompt + '\n\n' + instructions + (extraPrompt ? '\n\n角色补充要求：\n' + extraPrompt : '') +
           (execution.attachmentsContext ? '\n\n' + execution.attachmentsContext : '') +
           '\n\n编排文档与审测报告通过回复提交，禁止在工作区创建 .orchestrator/ 或保存流水线产物。',
-      });
+      }, { validationGrants: execution.validationGrants });
       this.updateStage(execution, stage.id, { taskId: task.id });
       do {
         [task] = await this.orchestrator.waitTasks(execution.context, { taskIds: [task.id], timeoutMs: 120_000 });

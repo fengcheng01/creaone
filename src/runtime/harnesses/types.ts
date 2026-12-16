@@ -2,6 +2,7 @@ import type {
   AgentTaskMode, HarnessCapabilities, HarnessId, HarnessInfo, Input, ReasoningLevel, StreamEvents, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import type { PermissionGate } from '../permission-gate.ts';
+import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from '../worker-approval.ts';
 
 export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0], 'sessionId' | 'workspaceId' | 'turnId' | 'taskId' | 'permissionMode'> & {
   writePaths?: string[];
@@ -37,6 +38,8 @@ export interface HarnessTurnRequest {
     hasWorkspace: boolean;
     /** 后台 Worker 的审批等待上限，0 表示一直等到用户处理。 */
     approvalTimeoutMs?: number;
+    /** 仅在当前运行、当前角色和当前实际工作目录有效的验证预设。 */
+    validationGrants?: WorkerValidationGrant[];
   };
 }
 
@@ -61,6 +64,8 @@ export interface HarnessTurnCallbacks {
   resumeFallback?(): void;
   /** Worker 的审批等待结束时通知编排器，看门狗据此从零重新计时。 */
   approvalSettled?(): void;
+  /** 记录自动处理、结构化引导和人工确认的结果，不包含命令正文。 */
+  approvalAudit?(event: WorkerApprovalAuditEvent): void;
   approve(input: HarnessToolApproval, signal?: AbortSignal): Promise<boolean> | boolean;
 }
 

@@ -1,11 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { relative } from 'node:path';
 import { z } from 'zod';
 import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
 import { agentTaskModeSchema, NATIVE_HARNESS, reasoningLevelSchema } from '../shared/contract.ts';
 import type {
-  AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeTaskResult, Publish, ReasoningLevel, Session, WorkflowTraceEntry,
+  AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeTaskResult, Publish, ReasoningLevel, Session,
+  WorkflowTraceEntry,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
@@ -25,6 +26,9 @@ import { buildMemoryContext } from './memory-context.ts';
 import { workerToolCallId } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
 import { readSessionHistory } from './session-history.ts';
+import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
+import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from './worker-approval.ts';
+import { matchValidationGrant } from './validation-grant.ts';
 
 export interface OrchestratorContext {
   sessionId: string;
@@ -67,6 +71,9 @@ type Work = {
   executablePath?: string;
   controller: AbortController;
   reasoning?: ReasoningLevel;
+  validationGrants?: readonly WorkerValidationGrant[];
+  validationCwd?: string;
+  dynamicProbes: { seen: Set<string>; locked: boolean };
   done: PromiseWithResolvers<void>;
 };
 
@@ -235,7 +242,7 @@ export class OrchestratorEngine {
     return task;
   }
 
-  dispatchTask(ctx: OrchestratorContext, raw: DispatchInput) {
+  dispatchTask(ctx: OrchestratorContext, raw: DispatchInput, authorization?: { validationGrants?: readonly WorkerValidationGrant[] }) {
     this.assertMaster(ctx);
     const { workerHarness, role, taskPrompt, mode, modelId, useWorktree, reasoning } = dispatchTaskSchema.parse(raw);
     const adapter = this.options.registry.get(workerHarness);
@@ -258,8 +265,9 @@ export class OrchestratorEngine {
     });
     this.active.set(task.id, { task, session, cwd, repo, adapter, executablePath: executablePath ?? undefined,
       captureWorkspaceDiff: ctx.captureWorkspaceDiff, reasoning,
+      validationGrants: authorization?.validationGrants ? [...authorization.validationGrants] : undefined,
       releaseAdapter: adapter.kind === 'acp' ? this.options.registry.retain(adapter) : undefined,
-      controller: new AbortController(), done: Promise.withResolvers<void>() });
+      controller: new AbortController(), dynamicProbes: { seen: new Set(), locked: false }, done: Promise.withResolvers<void>() });
     this.options.publish('task_dispatched', this.turnEvent(task));
     queueMicrotask(() => this.schedule(session.id));
     return publicAgentTask(task);
@@ -392,12 +400,44 @@ export class OrchestratorEngine {
       const cwd = isolated && work.repo
         ? workspacePath(isolated.worktreePath, relative(work.repo, work.cwd) || '.', true) : work.cwd;
       if (isolated) mkdirSync(cwd, { recursive: true });
+      work.validationCwd = cwd;
+      work.validationGrants = isolated && mode === 'workspace_write' && (role === 'frontend' || role === 'backend')
+        ? [...(work.validationGrants ?? [])]
+        : [];
       const repo = !isolated && work.captureWorkspaceDiff && mode === 'workspace_write' && work.session.workspaceKind === 'coding'
         ? detectGitRepo(cwd) : null;
       const before = repo && await captureTree(repo, cwd, { fromCurrentIndex: true }).catch(() => null);
       signal.throwIfAborted();
       this.options.onTaskRunning?.(publicAgentTask(work.task));
       trace?.finishInput('ok', isolated ? '已挂载隔离工作树' : '已准备工作目录');
+      const auditApproval = (event: WorkerApprovalAuditEvent) => {
+        // 普通只读工具每次都成功放行，记进阶段轨迹会挤掉真正的工具过程。
+        // 只保留需要解释的自动拒绝、引导，以及本次计划明确授权的验证动作和人工结果。
+        if (event.outcome === 'auto_allow' && !event.reason.startsWith('本次运行已批准验证动作')) return;
+        const labels = {
+          auto_allow: '自动放行', auto_deny: '自动拒绝', guided: '工具改写引导',
+          manual_allow: '人工允许', manual_reject: '人工拒绝',
+        } as const;
+        const timestamp = now();
+        this.options.onTaskTrace?.(publicAgentTask(work.task), {
+          id: 'approval-' + randomUUID(),
+          lane: 'tool',
+          title: '审批 · ' + labels[event.outcome],
+          status: event.outcome === 'auto_deny' || event.outcome === 'manual_reject' ? 'error' : 'ok',
+          startedAt: timestamp,
+          finishedAt: timestamp,
+          durationMs: 0,
+          payload: event.reason,
+          approvalAudit: {
+            applicant: role,
+            workerTaskId: id,
+            toolName: event.toolName,
+            outcome: event.outcome,
+            reason: event.reason,
+            ...(event.riskLevel && event.riskLevel !== 'L1' ? { riskLevel: event.riskLevel } : {}),
+          },
+        });
+      };
       const callbacks: HarnessTurnCallbacks = {
         bind: () => {},
         approve: async (tool, toolSignal) => {
@@ -411,7 +451,7 @@ export class OrchestratorEngine {
           idleTimer = undefined;
           let queued = false;
           try {
-            const decision = this.approve(work, cwd, tool, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal);
+            const decision = this.approve(work, cwd, tool, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal, auditApproval);
             // 只有真正挂起的审批才暂停总时限、结束后重置看门狗并提示用户，自动放行不延长 Worker 的总时限。
             queued = Boolean(this.options.gate?.hasPendingTask?.(id));
             if (queued) {
@@ -427,6 +467,7 @@ export class OrchestratorEngine {
           }
         },
         approvalSettled: restartWatchdogs,
+        approvalAudit: auditApproval,
         emit: (type, data) => {
           if (signal.aborted) return;
           touchActivity();
@@ -460,14 +501,20 @@ export class OrchestratorEngine {
       const run = () => work.adapter.run({
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
         worker: { taskId: id, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
-          hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath), approvalTimeoutMs: workerApprovalTimeoutMs },
+          hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath), approvalTimeoutMs: workerApprovalTimeoutMs,
+          validationGrants: [...(work.validationGrants ?? [])] },
         modelId: modelId || undefined, executablePath: work.executablePath,
         reasoning: work.reasoning,
         systemAppend: ['你是独立 Worker，角色为「' + role + '」。仅执行本任务，完成后汇报结果。' +
           (mode === 'read_only'
             ? '全程只读。优先直接使用 read_file 阅读文件；如运行终端检索，可使用工作区内静态只读命令。只读管道、&&/|| 和丢弃输出重定向会按安全策略自动放行；禁止使用变量或命令替换、动态求值、写文件重定向和越界路径。个别工具被拒时，请改用允许的只读工具继续完成分析并务必输出完整回复。'
             : '严格使用相对路径操作分配工作目录内的文件，禁止直接按主仓库绝对路径读取或修改。' +
-              '隔离工作树中的静态只读与常规研发命令组合会按安全策略自动放行；避免变量拼接、命令替换、解释器注入和高危开关，触发安全护栏的操作仍会逐次确认。'),
+              '隔离工作树中的静态只读命令与普通文件写入可按安全策略自动放行。构建和测试会执行项目代码，只有本次计划勾选并原样匹配的验证预设可免重复确认；避免变量拼接、命令替换、解释器注入和高危开关。'),
+          '动态探查命令首次被拒不是执行结果：请改用 list_dir、read_file、search_text 或 search_dependency 等结构化工具；原命令再次请求才会进入人工确认。用户已拒绝后，不要通过更换变量名或拼接方式重复申请同一类探查。',
+          work.validationGrants?.length
+            ? '本次编排计划已获得下列验证动作授权。只能在当前分配目录原样运行对应的单条命令；改动参数、目录或拼接其他命令会重新进入审批：\n' +
+              work.validationGrants.map(grant => '- ' + grant.label + '：' + grant.command).join('\n')
+            : '',
           work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId),
         ].filter(Boolean).join('\n\n'),
       }, callbacks);
@@ -522,16 +569,25 @@ export class OrchestratorEngine {
     }
   }
 
-  private approve(work: Work, cwd: string, tool: HarnessToolApproval, signal: AbortSignal) {
+  private async approve(
+    work: Work, cwd: string, tool: HarnessToolApproval, signal: AbortSignal,
+    audit?: (event: WorkerApprovalAuditEvent) => void,
+  ) {
     signal.throwIfAborted();
     const { worktreePath, mode, sessionId, parentTurnId: turnId } = work.task;
     const worktreeRoot = worktreePath ?? undefined;
     const shell = tool.toolName === 'run_shell';
-    if (shell && !tool.commandOrPath.trim()) return false;
+    if (shell && !tool.commandOrPath.trim()) {
+      audit?.({ toolName: tool.toolName, outcome: 'auto_deny', reason: '终端命令为空，未进入审批' });
+      return false;
+    }
     const pathOptions = { allowOutside: true, protectedHome: this.options.home, worktreeRoot, rejectLinks: true };
     const unsafeSegment = (path: string) => path.split(/[\\/]/u).includes('..');
     const paths = tool.writePaths ?? (shell ? [] : tool.commandOrPath.split('\n'));
-    if (paths.some(unsafeSegment) || (tool.cwd && unsafeSegment(tool.cwd))) return false;
+    if (paths.some(unsafeSegment) || (tool.cwd && unsafeSegment(tool.cwd))) {
+      audit?.({ toolName: tool.toolName, outcome: 'auto_deny', reason: '路径包含上级跳转，已直接拒绝' });
+      return false;
+    }
     let toolCwd: string;
     let resolved: string[];
     try {
@@ -539,40 +595,108 @@ export class OrchestratorEngine {
       resolved = [...paths, tool.blockedPath].filter((path): path is string => Boolean(path))
         .map(path => resolveHostPath(toolCwd, path, { ...pathOptions, allowMissing: true }).target);
     } catch {
+      audit?.({ toolName: tool.toolName, outcome: 'auto_deny', reason: '真实路径或链接校验失败，已直接拒绝' });
       return false;
     }
     const assessmentRoot = worktreeRoot ?? (mode === 'read_only' ? cwd : undefined);
     const assessment = shell ? assessShellCommand(tool.commandOrPath, toolCwd, this.options.home, assessmentRoot) : undefined;
-    if (assessment?.guardrail === 'hard_deny') return false;
+    if (assessment?.guardrail === 'hard_deny') {
+      audit?.({
+        toolName: tool.toolName, outcome: 'auto_deny',
+        reason: assessment.guardrailReason ?? '命令触及禁止项，已直接拒绝',
+      });
+      return false;
+    }
     const outside = Boolean(tool.outsideWorkspace || assessment?.outsideWorkspace || !within(cwd, toolCwd) ||
       resolved.some(path => !within(cwd, path)));
-    // 静态命令链按阶段重新分级：只读 Worker 只放行全只读链，可写 Worker
-    // 仅在隔离工作树中放行常规研发阶段；适配器额外触发的护栏仍优先。
-    const compoundLevel = assessment?.workerSafeCompound;
-    if (!outside && tool.guardrail !== 'force_confirm' && compoundLevel &&
-        (compoundLevel === 'read_only' || (Boolean(worktreeRoot) && mode !== 'read_only'))) return true;
-    const riskLevel = assessment?.riskLevel ?? tool.riskLevel;
-    const confirm = tool.guardrail === 'force_confirm' || assessment?.guardrail === 'force_confirm';
-    if (mode === 'read_only' && (riskLevel !== 'L1' || tool.writePaths?.length || confirm)) return false;
     const permissionMode = this.store.session(sessionId).permissionMode;
-    if (permissionMode === 'full' && mode !== 'read_only' && !confirm && !outside) return true;
-    // 只有评估器因复合语句本身要求确认、且适配器未要求确认时，才检查工作树内的放行例外。
-    const fileWriteCmdlet = /^(?:Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Tee-Object)(?:\s|$)/iu;
-    if (worktreeRoot && !outside && mode !== 'read_only' && assessment?.compoundOnly && tool.guardrail !== 'force_confirm') {
-      if (permissionMode === 'full') return true;
-      const command = tool.commandOrPath;
-      // 标准模式仅豁免简单的文件写入序列，复杂参数交由正常审批。
-      const statements = command.split(/\r?\n|;/u).map(part => part.trim()).filter(Boolean);
-      if (statements.length > 1 && statements.every(part => fileWriteCmdlet.test(part)) &&
-        !/[(){}&<>`$|*?\[\]]/u.test(command) &&
-        !/\b(?:SymbolicLink|Junction|HardLink)\b/iu.test(command)) return true;
+    let dynamicRetry = false;
+    const probe = shell && tool.guardrail !== 'force_confirm'
+      ? dynamicProbeGuidance(tool.commandOrPath)
+      : undefined;
+    if (probe) {
+      if (work.dynamicProbes.locked) {
+        audit?.({
+          toolName: tool.toolName, outcome: 'auto_deny',
+          reason: '用户已拒绝动态探查，同类改写不再重复申请',
+        });
+        return false;
+      }
+      const digest = createHash('sha256').update(tool.commandOrPath).digest('hex');
+      if (!work.dynamicProbes.seen.has(digest)) {
+        work.dynamicProbes.seen.add(digest);
+        // 适配器回调只能返回布尔值；首次拒绝不弹窗，系统提示词要求外部 Worker
+        // 改用等价的结构化读取工具。原命令第二次请求才进入正常人工审批。
+        audit?.({
+          toolName: tool.toolName, outcome: 'guided',
+          reason: '动态只读探查首次未执行，请改用结构化只读工具；原命令重试才进入审批',
+        });
+        return false;
+      }
+      dynamicRetry = true;
     }
-    if (worktreeRoot && !outside && !confirm && (riskLevel !== 'L3' || permissionMode === 'full')) return true;
-    return this.options.gate.wait({ ...tool, sessionId, turnId, taskId: work.task.id, workspaceId: work.session.workspaceId,
-      permissionMode, riskLevel, outsideWorkspace: outside,
-      ...(confirm || (worktreeRoot && outside) ? {
-        guardrail: 'force_confirm', guardrailReason: assessment?.guardrailReason ?? tool.guardrailReason, allowSession: false,
-      } : {}) }, signal, { rejectOnTimeout: true, timeoutMs: this.options.workerApprovalTimeoutMs ?? 0 });
+    const authorizedValidation = shell && work.validationCwd === toolCwd
+      ? matchValidationGrant(tool.commandOrPath, work.validationGrants ?? [])
+      : undefined;
+    const decision = decideWorkerApproval({
+      mode,
+      permissionMode,
+      worktreeRoot,
+      cwd,
+      toolName: tool.toolName,
+      riskLevel: tool.riskLevel,
+      outsideWorkspace: outside,
+      command: shell ? tool.commandOrPath : undefined,
+      shell: assessment,
+      writePaths: tool.writePaths,
+      engineGuardrail: tool.guardrail === 'force_confirm' ? 'force_confirm' : undefined,
+      engineGuardrailReason: tool.guardrailReason,
+      allowSession: tool.allowSession,
+      grantDirectory: tool.grantDirectory,
+      sessionGrantLabel: tool.sessionGrantLabel,
+      authorizedValidation,
+    });
+    if (decision.action === 'allow') {
+      audit?.({
+        toolName: tool.toolName, outcome: 'auto_allow', reason: decision.reason,
+        ...(tool.riskLevel !== 'L1' ? { riskLevel: tool.riskLevel } : {}),
+      });
+      return true;
+    }
+    if (decision.action === 'deny') {
+      audit?.({
+        toolName: tool.toolName, outcome: 'auto_deny', reason: decision.reason,
+        ...(tool.riskLevel !== 'L1' ? { riskLevel: tool.riskLevel } : {}),
+      });
+      return false;
+    }
+    const approval = this.options.gate.wait({
+      ...tool,
+      sessionId,
+      turnId,
+      taskId: work.task.id,
+      workspaceId: work.session.workspaceId,
+      permissionMode,
+      riskLevel: decision.riskLevel,
+      outsideWorkspace: decision.outsideWorkspace,
+      ...(decision.guardrail ? { guardrail: decision.guardrail } : {}),
+      ...(decision.guardrailReason ? { guardrailReason: decision.guardrailReason } : {}),
+      ...(decision.allowSession !== undefined ? { allowSession: decision.allowSession } : {}),
+      ...(decision.grantDirectory ? { grantDirectory: decision.grantDirectory } : {}),
+      ...(decision.sessionGrantLabel ? { sessionGrantLabel: decision.sessionGrantLabel } : {}),
+    }, signal, { rejectOnTimeout: true, timeoutMs: this.options.workerApprovalTimeoutMs ?? 0 });
+    const queued = Boolean(this.options.gate?.hasPendingTask?.(work.task.id));
+    const approved = await approval;
+    audit?.({
+      toolName: tool.toolName,
+      outcome: queued ? (approved ? 'manual_allow' : 'manual_reject') : (approved ? 'auto_allow' : 'auto_deny'),
+      reason: queued
+        ? approved ? '用户在审批卡中允许了本次操作' : '用户拒绝了本次操作'
+        : approved ? decision.reason : '该操作未满足自动放行条件',
+      ...(decision.riskLevel !== 'L1' ? { riskLevel: decision.riskLevel } : {}),
+    });
+    if (!approved && dynamicRetry) work.dynamicProbes.locked = true;
+    return approved;
   }
 
   async waitTasks(ctx: OrchestratorContext, raw: WaitInput) {

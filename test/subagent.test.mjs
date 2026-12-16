@@ -90,7 +90,7 @@ test('子代理并行运行独立只读对话，结果写入 SSE 与主代理上
   assert.equal(calls.length, 4);
   for (const call of calls) {
     assert.deepEqual(call.tools.map(tool => tool.function.name).sort(), [
-      'list_dir', 'office_read_document', 'office_read_spreadsheet', 'read_file', 'search_files', 'search_text',
+      'list_dir', 'office_read_document', 'office_read_spreadsheet', 'read_file', 'search_dependency', 'search_files', 'search_text',
     ]);
     assert.ok(!JSON.stringify(call.messages).includes('主对话私有内容'));
   }

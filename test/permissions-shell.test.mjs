@@ -247,9 +247,9 @@ test('静态解释器包装继承单条工作区命令风险并保留护栏', t 
   const { root, data, outside } = fixture(t);
   const assess = command => shell.assessShellCommand(command, root, data);
   assert.deepEqual(assess('"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command \'npm install --offline --no-package-lock --ignore-scripts\''),
-    { riskLevel: 'L2', guardrail: 'none', outsideWorkspace: false });
+    { riskLevel: 'L2', guardrail: 'none', outsideWorkspace: false, executesProjectCode: true });
   assert.deepEqual(assess(String.raw`"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command 'npm ci --ignore-scripts'`),
-    { riskLevel: 'L2', guardrail: 'none', outsideWorkspace: false });
+    { riskLevel: 'L2', guardrail: 'none', outsideWorkspace: false, executesProjectCode: true });
   assert.equal(assess("pwsh.exe -Command 'npm test'").riskLevel, 'L2');
   assert.equal(assess("pwsh.exe -Command 'git status'").riskLevel, 'L1');
   assert.equal(assess("bash -c 'git status'").riskLevel, 'L1');
@@ -668,7 +668,7 @@ test('个人助手空间挂载本机工具且提示词禁止通过 browser_open 
   }
   assert.ok(capturedRequest, '应收到模型请求');
   const toolNames = (capturedRequest.tools ?? []).map(item => item.function?.name).filter(Boolean);
-  for (const name of ['list_dir', 'search_files', 'search_text', 'read_file', 'write_file', 'patch_file', 'run_shell', 'mcp_list', 'mcp_upsert']) {
+  for (const name of ['list_dir', 'search_files', 'search_text', 'search_dependency', 'read_file', 'write_file', 'patch_file', 'run_shell', 'mcp_list', 'mcp_upsert']) {
     assert.ok(toolNames.includes(name), `个人空间应挂载 ${name}`);
   }
   const systemMessage = capturedRequest.messages.find(msg => msg.role === 'system')?.content ?? '';

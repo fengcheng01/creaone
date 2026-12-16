@@ -387,6 +387,31 @@ export const RunDiagnosisPanel: React.FC<RunDiagnosisPanelProps> = ({
         </div>
       </section>
 
+      {diagnosis.approvalSummary.total > 0 && (
+        <section className="diagnosis-section" aria-label="审批与自动处理">
+          <div className="diagnosis-section-head">
+            <strong>审批与自动处理</strong>
+            <span>
+              {diagnosis.approvalSummary.manual} 次人工 · {diagnosis.approvalSummary.automated} 次自动
+            </span>
+          </div>
+          <div className="diagnosis-notes">
+            <article className="diagnosis-note tone-info">
+              <strong>
+                自动拦截 {diagnosis.approvalSummary.denied} 次 · 工具改写引导 {diagnosis.approvalSummary.guided} 次
+              </strong>
+              <p>仅记录需要解释的审批和本次计划授权的验证动作，普通只读工具不会重复写入轨迹。</p>
+            </article>
+            {diagnosis.approvalSummary.reasons.map(item => (
+              <article key={item.reason} className="diagnosis-note tone-warn">
+                <strong>{item.count} 次</strong>
+                <p>{item.reason}</p>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+
       <section className="diagnosis-section">
         <div className="diagnosis-section-head">
           <strong>专项审查汇总</strong>

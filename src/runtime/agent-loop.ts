@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { generateText, jsonSchema, stepCountIs, streamText, tool } from 'ai';
 import type { FlexibleSchema, ModelMessage, ToolSet } from 'ai';
 import { relative } from 'node:path';
@@ -39,6 +39,9 @@ import { SessionTitleService } from './session-title.ts';
 import { readSessionHistory, sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 import { collectStepStats, estimateOutputTokens, tokenRate } from './telemetry.ts';
 import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
+import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
+import type { DynamicProbeGuidance } from './worker-approval.ts';
+import { matchValidationGrant } from './validation-grant.ts';
 
 const metricsIntervalMs = 300;
 const summaryPrefix = '[历史对话压缩摘要]：\n';
@@ -118,8 +121,19 @@ type ToolAssessment = {
   allowSession?: boolean;
   grantDirectory?: string;
   sessionGrantLabel?: string;
+  compoundOnly?: boolean;
   workerSafeCompound?: 'read_only' | 'workspace';
+  executesProjectCode?: boolean;
 };
+
+class WorkerGuidanceError extends ApiError {
+  readonly guidance: DynamicProbeGuidance & { lockedAfterRejection?: boolean };
+
+  constructor(guidance: DynamicProbeGuidance & { lockedAfterRejection?: boolean }) {
+    super(40301, guidance.reason);
+    this.guidance = guidance;
+  }
+}
 
 function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq: number) {
   return events.flatMap<{ role: 'user' | 'assistant'; content: string; turnId: string }>(event => {
@@ -153,6 +167,7 @@ export class AgentLoop {
   private readonly compactions = new Map<string, Promise<CompactSessionResult>>();
   private readonly titles: SessionTitleService;
   private readonly shutdown = new AbortController();
+  private readonly dynamicProbeAttempts = new Map<string, { seen: Set<string>; locked: boolean }>();
   readonly gate: PermissionGate;
   readonly usage?: TaskUsageTracker;
   private readonly takeInstruction?: (sessionId: string, turnId: string) => string | undefined;
@@ -176,6 +191,33 @@ export class AgentLoop {
 
   isActive(sessionId: string) {
     return this.active.has(sessionId) || this.compactions.has(sessionId);
+  }
+
+  private inspectDynamicProbe(taskId: string, command: string) {
+    const guidance = dynamicProbeGuidance(command);
+    if (!guidance) return undefined;
+    const state = this.dynamicProbeAttempts.get(taskId) ??
+      { seen: new Set<string>(), locked: false };
+    this.dynamicProbeAttempts.set(taskId, state);
+    if (state.locked) {
+      throw new WorkerGuidanceError({
+        ...guidance,
+        lockedAfterRejection: true,
+        reason: '用户已拒绝本次任务中的动态探查命令。请改用结构化只读工具，不能通过改变变量名或拼接方式重复申请同一类探查。',
+      });
+    }
+    const digest = createHash('sha256').update(command).digest('hex');
+    if (!state.seen.has(digest)) {
+      state.seen.add(digest);
+      throw new WorkerGuidanceError(guidance);
+    }
+    return true;
+  }
+
+  private lockDynamicProbes(taskId: string | undefined) {
+    if (!taskId) return;
+    const state = this.dynamicProbeAttempts.get(taskId);
+    if (state) state.locked = true;
   }
 
   activeTurnId(sessionId: string) {
@@ -301,7 +343,7 @@ export class AgentLoop {
       const enabled = new Set(plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
       const files = enabled.has('coding-essentials') && (root || worker.mode === 'workspace_write')
         ? new FileTools(root, this.snapshots, sessionId, turnId, snapshot => this.recordSnapshot(sessionId, turnId, snapshot),
-          worker.mode === 'workspace_write', worker.worktreeRoot) : undefined;
+          worker.mode === 'workspace_write', worker.worktreeRoot, worker.repoRoot) : undefined;
       const tools = await this.tools(turn, root, model, enabled, new Set(), files);
       const workerOffice = selection.provider.apiType === 'openai' && tools.office_export_spreadsheet
         ? { openai: { strictJsonSchema: false } } : undefined;
@@ -332,6 +374,7 @@ export class AgentLoop {
     } finally {
       executionController.abort();
       await Promise.allSettled(turn.inFlightTools);
+      if (worker.taskId) this.dynamicProbeAttempts.delete(worker.taskId);
     }
   }
 
@@ -825,15 +868,89 @@ export class AgentLoop {
               throw new ApiError(40301, '个人空间未启用「编码基础」插件，禁止通过浏览器探测本机端口');
             }
           }
-          const worktreeTool = worktreeRoot && (Object.hasOwn(fsInputs, name) || name === 'run_shell' || name.startsWith('office_'));
-          const requireApproval = worktreeTool && (guardrail === 'force_confirm' || request.outsideWorkspace);
-          const safeWorkerCompound = Boolean(worker && !request.outsideWorkspace && workerSafeCompound &&
-            (workerSafeCompound === 'read_only' || (Boolean(worktreeRoot) && worker.mode !== 'read_only')));
-          const autoApprove = safeWorkerCompound ||
-            (worktreeTool && !requireApproval && (request.riskLevel !== 'L3' || permissionMode === 'full'));
+          const persistentGuardrail = guardrail === 'force_confirm' ? 'force_confirm' as const : undefined;
+          let gateRequest: typeof request & { guardrail?: 'force_confirm' } = {
+            ...request,
+            ...(persistentGuardrail ? { guardrail: persistentGuardrail } : {}),
+          };
+          let autoApprove = false;
+          let dynamicRetry = false;
+          let gatedReason = '该操作需要用户授权';
+          if (worker) {
+            if (name === 'run_shell' && worker.taskId) {
+              dynamicRetry = Boolean(this.inspectDynamicProbe(worker.taskId, request.commandOrPath));
+            }
+            const authorizedValidation = name === 'run_shell'
+              ? matchValidationGrant(request.commandOrPath, worker.validationGrants ?? [])
+              : undefined;
+            const decision = decideWorkerApproval({
+              mode: worker.mode,
+              permissionMode,
+              worktreeRoot,
+              cwd: shellRoot,
+              toolName: name,
+              riskLevel: request.riskLevel,
+              outsideWorkspace: Boolean(request.outsideWorkspace),
+              command: name === 'run_shell' ? request.commandOrPath : undefined,
+              shell: name === 'run_shell' ? {
+                riskLevel: request.riskLevel,
+                guardrail: guardrail ?? 'none',
+                guardrailReason: request.guardrailReason,
+                outsideWorkspace: Boolean(request.outsideWorkspace),
+                compoundOnly: assessment.compoundOnly,
+                workerSafeCompound,
+                executesProjectCode: assessment.executesProjectCode,
+              } : undefined,
+              // Shell 的护栏由 assessShellCommand 产生，已经在 shell 字段中参与统一判定；
+              // 非 Shell 工具的强制确认才视为工具/引擎自身要求，不能被静态只读规则覆盖。
+              engineGuardrail: name !== 'run_shell' && guardrail === 'force_confirm' ? 'force_confirm' : undefined,
+              engineGuardrailReason: request.guardrailReason,
+              allowSession: request.allowSession,
+              grantDirectory: request.grantDirectory,
+              sessionGrantLabel: request.sessionGrantLabel,
+              authorizedValidation,
+            });
+            if (decision.action === 'deny' && dynamicRetry && worker.mode === 'read_only' && !request.outsideWorkspace) {
+              // 首次已给出结构化改写建议；用户仍要求原命令时只允许人工确认这一次，
+              // 不自动放行，也不把它加入只读命令白名单。
+              gateRequest = {
+                ...request,
+                riskLevel: 'L2',
+                outsideWorkspace: false,
+                allowSession: false,
+              };
+              autoApprove = false;
+            } else {
+              if (decision.action === 'deny') {
+                worker.callbacks.approvalAudit?.({
+                  toolName: name, outcome: 'auto_deny', reason: decision.reason,
+                  ...(request.riskLevel !== 'L1' ? { riskLevel: request.riskLevel } : {}),
+                });
+                throw new ApiError(40301, decision.reason);
+              }
+              if (decision.action === 'allow') {
+                autoApprove = true;
+                worker.callbacks.approvalAudit?.({
+                  toolName: name, outcome: 'auto_allow', reason: decision.reason,
+                  ...(request.riskLevel !== 'L1' ? { riskLevel: request.riskLevel } : {}),
+                });
+              } else {
+                gatedReason = decision.reason;
+                gateRequest = {
+                  ...request,
+                  riskLevel: decision.riskLevel,
+                  outsideWorkspace: decision.outsideWorkspace,
+                  guardrail: decision.guardrail,
+                  guardrailReason: decision.guardrailReason,
+                  allowSession: decision.allowSession,
+                  grantDirectory: decision.grantDirectory,
+                  sessionGrantLabel: decision.sessionGrantLabel,
+                };
+              }
+            }
+          }
           if (!autoApprove) {
-            const approval = this.gate.wait({ ...common, ...request, taskId: worker?.taskId,
-              guardrail: requireApproval ? 'force_confirm' : guardrail, allowSession: requireApproval ? false : request.allowSession,
+            const approval = this.gate.wait({ ...common, ...gateRequest, taskId: worker?.taskId,
               workspaceId: session.workspaceId, permissionMode, kind: remoteMcp ? 'mcp' : undefined,
               mcpServerId: remoteMcp ? mcpServerId : undefined }, signal,
             { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
@@ -845,7 +962,20 @@ export class AgentLoop {
             } finally {
               if (queued) worker?.callbacks.approvalSettled?.();
             }
-            if (!approved) throw new ApiError(40301, '用户拒绝了该操作');
+            if (worker) {
+              worker.callbacks.approvalAudit?.({
+                toolName: name,
+                outcome: queued ? (approved ? 'manual_allow' : 'manual_reject') : (approved ? 'auto_allow' : 'auto_deny'),
+                reason: queued
+                  ? approved ? '用户在审批卡中允许了本次操作' : '用户拒绝了本次操作'
+                  : approved ? gatedReason : '该操作未满足自动放行条件',
+                ...(gateRequest.riskLevel !== 'L1' ? { riskLevel: gateRequest.riskLevel } : {}),
+              });
+            }
+            if (!approved) {
+              if (dynamicRetry) this.lockDynamicProbes(worker?.taskId);
+              throw new ApiError(40301, '用户拒绝了该操作');
+            }
           }
           signal.throwIfAborted();
           if (currentMode() !== permissionMode) throw new ApiError(40301, '会话权限已切换，请重新发起操作');
@@ -867,8 +997,19 @@ export class AgentLoop {
           } else ok = !remoteMcp || !(output as { isError?: boolean }).isError;
           summary = ok ? '操作完成' : remoteMcp ? 'MCP 工具报告执行失败' : '命令执行失败或超时';
         } catch (error) {
-          summary = signal.aborted ? '操作已中止' : apiError(error).message;
-          if (!signal.aborted && error instanceof ApiError) code = error.code;
+          if (!signal.aborted && error instanceof WorkerGuidanceError) {
+            worker?.callbacks.approvalAudit?.({
+              toolName: name,
+              outcome: error.guidance.lockedAfterRejection ? 'auto_deny' : 'guided',
+              reason: error.guidance.reason,
+            });
+            output = error.guidance;
+            summary = error.guidance.reason;
+            code = error.code;
+          } else {
+            summary = signal.aborted ? '操作已中止' : apiError(error).message;
+            if (!signal.aborted && error instanceof ApiError) code = error.code;
+          }
         }
         const failure = code === undefined ? {} : { code };
         const result = { ...common, ok, summary, output, ...failure, durationMs: Date.now() - started };
@@ -895,11 +1036,14 @@ export class AgentLoop {
       return { riskLevel, commandOrPath, outsideWorkspace };
     };
     const readOnlyRisk = () => ({ riskLevel: 'L1' as const, commandOrPath: '.' });
+    const dependencyRisk = (input: { packageName?: string; path?: string }) => files!.inspectDependency(input);
     const tools: ToolSet = files ? {
       list_dir: define('list_dir', '列出目录中的文件与子目录', fsInputs.list_dir, input => files.list(input), fileRisk('L1')),
       search_files: define('search_files', '按文件名子串或带星号的模式搜索', fsInputs.search_files, input => files.search(input), fileRisk('L1')),
       search_text: define('search_text', '按字面量在代码正文中搜索文本（自动跳过二进制与 target/node_modules 等生成目录）',
         fsInputs.search_text, input => files.searchText(input, signal), fileRisk('L1')),
+      search_dependency: define('search_dependency', '在指定 npm 依赖包或工作区内明确列出的目录中搜索源码；适合只读查看 node_modules 中的依赖实现',
+        fsInputs.search_dependency, input => files.searchDependency(input, signal), dependencyRisk),
       read_file: define('read_file', '读取 UTF-8 文本，可指定起止行（从 1 开始）', fsInputs.read_file, input => files.read(input), fileRisk('L1')),
       patch_file: define('patch_file', '将单文件 Unified Diff 应用到目标文件并保存快照', fsInputs.patch_file,
         input => files.patch(input), fileRisk('L2'), ({ path }) => ({ path })),

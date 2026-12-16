@@ -8,8 +8,11 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { UsageBadge } from "../UsageBadge";
+import { apiClient } from "../../api/client";
 import { PanelLeft, PanelRight } from "lucide-react";
 import type {
+  ProjectActionId,
+  ProjectActionPresetSummary,
   WorkflowGraphEdge,
   WorkflowGraphNode,
   WorkflowGraphRecord,
@@ -53,6 +56,7 @@ function cloneGraphRecord(graph: WorkflowGraphRecord): WorkflowGraphRecord {
 
 export const OrchestratorStudio: React.FC = () => {
   const {
+    activeSession,
     studioMode,
     setStudioMode,
     studioSelectedNodeId,
@@ -147,6 +151,8 @@ export const OrchestratorStudio: React.FC = () => {
   }, [studioSelectedRunId]);
   const [monitorOpen, setMonitorOpen] = useState(true);
   const [submittingApproval, setSubmittingApproval] = useState(false);
+  const [validationPresets, setValidationPresets] = useState<ProjectActionPresetSummary[]>([]);
+  const [selectedValidationActions, setSelectedValidationActions] = useState<ProjectActionId[]>([]);
   const [abortingRun, setAbortingRun] = useState(false);
   const [exportingRun, setExportingRun] = useState(false);
   const [revertingCheckpointId, setRevertingCheckpointId] = useState<string | null>(null);
@@ -280,6 +286,33 @@ export const OrchestratorStudio: React.FC = () => {
     }, 1000);
     return () => window.clearInterval(timer);
   }, [hasRunningNode]);
+
+  useEffect(() => {
+    setSelectedValidationActions([]);
+  }, [observedRun?.id, observedRun?.round, observedRun?.status]);
+
+  useEffect(() => {
+    if (observedRun?.status !== "awaiting_approval" || !activeSession) {
+      setValidationPresets([]);
+      return;
+    }
+    let cancelled = false;
+    void apiClient
+      .getWorkspaceProjectActions(activeSession.workspaceId)
+      .then((response) => {
+        if (!cancelled) {
+          setValidationPresets(response.config.trusted
+            ? response.presets.filter((preset) => preset.enabled)
+            : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setValidationPresets([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSession, observedRun?.status]);
 
   /** 计算运行态各节点、边与监控条投影 */
   const runtimeProjection = useMemo(
@@ -561,13 +594,16 @@ export const OrchestratorStudio: React.FC = () => {
       try {
         await approveWorkflow(observedRun.id, {
           decision,
-          ...(feedback ? { feedback } : {})
+          ...(feedback ? { feedback } : {}),
+          ...(decision === "approve" && selectedValidationActions.length
+            ? { validationActions: selectedValidationActions }
+            : {})
         });
       } finally {
         setSubmittingApproval(false);
       }
     },
-    [approveWorkflow, observedRun, submittingApproval]
+    [approveWorkflow, observedRun, selectedValidationActions, submittingApproval]
   );
 
   /** 在指挥台内直接发起新的闭环流水线 */
@@ -1048,10 +1084,38 @@ export const OrchestratorStudio: React.FC = () => {
             >
               {observedRun.status === "awaiting_approval" ? (
                 <>
-                  <span>
-                    <strong>🛡️ 人工确认门禁：</strong>
-                    规划已完成，是否按本次执行规则开始实现？
-                  </span>
+                  <div className="studio-plan-confirmation">
+                    <div>
+                      <strong>🛡️ 人工确认门禁：</strong>
+                      规划已完成，是否按本次执行规则开始实现？
+                    </div>
+                    <div className="studio-plan-policy">
+                      <span>本次运行允许读取项目、在各自隔离 Worktree 中实现。</span>
+                      {validationPresets.map((preset) => {
+                        const checked = selectedValidationActions.includes(preset.id);
+                        return (
+                          <label key={preset.id} className="studio-plan-validation-option">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              disabled={submittingApproval}
+                              onChange={() =>
+                                setSelectedValidationActions((current) =>
+                                  checked ? current.filter((id) => id !== preset.id) : [...current, preset.id]
+                                )
+                              }
+                            />
+                            <span>{preset.label}</span>
+                          </label>
+                        );
+                      })}
+                      <small>
+                        {validationPresets.length
+                          ? "仅勾选的 Maven 预设在本运行及失败重跑中免重复确认；改参数、换目录或重启恢复后不继承。"
+                          : "项目尚未信任本机验证或未启用 Maven 预设；构建和测试仍会按需单独确认。"}
+                      </small>
+                    </div>
+                  </div>
                   <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                     <button
                       type="button"
@@ -1374,6 +1438,7 @@ export const OrchestratorStudio: React.FC = () => {
           onDeleteEdge={handleDeleteEdge}
           onRetryStage={(role, override) => void handleRetryStage(role, override)}
           retryingStage={retryingStage}
+          onClose={() => setInspectorOpen(false)}
         />
       </div>
 

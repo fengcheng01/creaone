@@ -157,6 +157,50 @@ test('规划修订后审批，前后端并行合并并对后端返工，SSE 与 
   assert.match(result.data.markdown, /终审报告/);
 });
 
+test('计划批准选定的 Maven 验证授权随自动重试保留，未启用预设和未勾选动作不会生效', { timeout: 65_000 }, async t => {
+  const grantsSeen = [];
+  const f = await fixture(t, async ({ task, body }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[reviewing/')) return review();
+    if (task.startsWith('[implementing/frontend/')) {
+      grantsSeen.push(body.messages.find(message => message.role === 'system')?.content ?? '');
+      return grantsSeen.length === 1 ? '暂未写入' : [['write_file', { path: 'frontend.txt', content: '完成' }]];
+    }
+    return '已完成';
+  });
+  assert.equal((await f.configure({})).code, 0);
+  const saved = await f.api('/workspaces/' + f.workspace.id + '/project-actions', 'PATCH', {
+    trusted: false, jdkHome: f.root, mavenHome: f.root, modulePath: '', timeoutSec: 120,
+  });
+  assert.equal(saved.code, 0, saved.message);
+  const started = await f.launch('验证授权绑定本次运行', { mode: 'frontend_only' });
+  assert.equal(started.code, 0, started.message);
+  const gate = await f.latest(run => run.id === started.data.id && run.status === 'awaiting_approval');
+  const untrusted = await f.api(f.workflow + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['compile'],
+  });
+  assert.equal(untrusted.code, 40001);
+  assert.match(untrusted.message, /本机项目信任/u);
+  assert.equal((await f.latest(run => run.id === gate.id)).status, 'awaiting_approval');
+  assert.equal((await f.api('/workspaces/' + f.workspace.id + '/project-actions', 'PATCH', {
+    trusted: true, jdkHome: f.root, mavenHome: f.root, modulePath: '', timeoutSec: 120,
+  })).code, 0);
+  const rejected = await f.api(f.workflow + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['test_class'],
+  });
+  assert.equal(rejected.code, 40001);
+  assert.equal((await f.latest(run => run.id === gate.id)).status, 'awaiting_approval');
+  const approved = await f.api(f.workflow + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['compile'],
+  });
+  assert.equal(approved.code, 0, approved.message);
+  const done = await f.latest(run => run.id === gate.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.ok(grantsSeen.length >= 2);
+  assert.ok(grantsSeen.every(prompt => prompt.includes('本次编排计划已获得下列验证动作授权')));
+  assert.ok(grantsSeen.every(prompt => prompt.includes('mvn -B -Dstyle.color=never test-compile')));
+});
+
 test('规划拒绝、契约冲突、重复问题与达到轮次上限均生成报告', async t => {
   const f = await fixture(t, ({ task }) => {
     if (task.startsWith('[planning/')) return plan;
@@ -762,7 +806,7 @@ for (const phase of ['implementing', 'fixing']) {
       assert.equal(done.status, succeeds ? 'completed' : 'failed', done.errorMessage);
       assert.equal(attempts.length, 2);
       assert.match(planningPrompt, /文件引用和修改目标.*相对路径/u);
-      assert.match(attempts[0].systemAppend, /相对路径.*静态只读与常规研发命令组合会按安全策略自动放行/u);
+      assert.match(attempts[0].systemAppend, /相对路径.*构建和测试会执行项目代码.*本次计划勾选/u);
       assert.match(attempts[1].input.content, /run_shell.*复合命令被拒/u);
       assert.match(attempts[1].input.content, /禁止.*复合命令.*绝对路径/u);
       const stages = done.stages.filter(stage => stage.phase === phase);

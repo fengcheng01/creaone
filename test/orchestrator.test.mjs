@@ -11,6 +11,7 @@ import { AgentLoop } from '../src/runtime/agent-loop.ts';
 import { resolveDefaultMaxOutputTokens } from '../src/runtime/models.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { PermissionGate } from '../src/runtime/permission-gate.ts';
+import { createValidationGrants, validationGrantCommand } from '../src/runtime/validation-grant.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
@@ -174,10 +175,11 @@ test('Worktree 自动放行静态只读复合命令，完整访问放行普通�
   assert.ok(progress.includes('读取 example.ts · 完成'));
 });
 
-test('编排 Worker 自动放行静态只读与常规研发命令链，动态语法和写文件重定向仍审批', async t => {
+test('编排 Worker 自动放行静态只读命令链，研发命令须本次授权，动态语法和写文件重定向仍审批', async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worker-safe-compound-')));
   const data = join(home, 'data');
   const store = new Store(data);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const root = join(home, 'repo');
   mkdirSync(root);
   execFileSync('git', ['-C', root, 'init', '-q']);
@@ -222,14 +224,112 @@ test('编排 Worker 自动放行静态只读与常规研发命令链，动态语
   const writable = observed.find(item => item.mode === 'workspace_write').results;
   assert.equal(writable['cat AGENTS.md 2>/dev/null | head -100'], true);
   assert.equal(writable['ls -la meeting-parent 2>/dev/null || echo "meeting-parent missing"'], true);
-  assert.equal(writable['npm test && npm run lint'], true);
+  assert.equal(writable['npm test && npm run lint'], false);
   assert.equal(writable['cat "$FILE" || echo missing'], false);
   assert.equal(writable['ls > out.txt'], false);
 
   const readOnly = observed.find(item => item.mode === 'read_only').results;
   assert.equal(readOnly['cat AGENTS.md 2>/dev/null | head -100'], true);
   assert.equal(readOnly['npm test && npm run lint'], false);
-  assert.deepEqual(approvals.map(item => item.commandOrPath), ['cat "$FILE" || echo missing', 'ls > out.txt']);
+  assert.deepEqual(approvals.map(item => item.commandOrPath), [
+    'npm test && npm run lint', 'ls > out.txt',
+  ]);
+});
+
+test('计划中选定的 Maven 验证动作只绑定当前运行和实际 Worktree，参数变化仍重新审批', async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worker-validation-')));
+  const data = join(home, 'data');
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  const store = new Store(data);
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id });
+  const config = store.saveWorkspaceProjectActions(workspace.id, {
+    trusted: true, jdkHome: root, mavenHome: root, modulePath: '', testClass: 'OrderServiceTest', timeoutSec: 120,
+  });
+  const approved = validationGrantCommand('compile', config);
+  const grants = createValidationGrants(['compile'], config);
+  const requests = [];
+  const outcomes = [];
+  const approvals = [];
+  const engine = new OrchestratorEngine({
+    store, home: data, isMasterActive: () => true, publish() {},
+    gate: {
+      wait(request) { approvals.push(request.commandOrPath); return false; },
+      hasPendingTask() { return true; },
+    },
+    registry: { get: () => ({ async run(request, callbacks) {
+      requests.push(request.worker.validationGrants?.map(grant => grant.actionId) ?? []);
+      const exact = await callbacks.approve({
+        callId: 'exact', toolName: 'run_shell', commandOrPath: approved, riskLevel: 'L3',
+      });
+      const changed = await callbacks.approve({
+        callId: 'changed', toolName: 'run_shell', commandOrPath: approved + ' -DskipTests', riskLevel: 'L3',
+      });
+      outcomes.push({ exact, changed });
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const context = { sessionId: session.id, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+
+  const first = engine.dispatchTask(context, {
+    workerHarness: 'creaone-native', role: 'frontend', taskPrompt: '编译并测试', mode: 'workspace_write',
+  });
+  await engine.waitTasks(context, { taskIds: [first.id], timeoutMs: 15_000 });
+  const second = engine.dispatchTask(context, {
+    workerHarness: 'creaone-native', role: 'frontend', taskPrompt: '失败后重试', mode: 'workspace_write',
+  }, { validationGrants: grants });
+  await engine.waitTasks(context, { taskIds: [second.id], timeoutMs: 15_000 });
+
+  assert.deepEqual(requests, [[], ['compile']]);
+  assert.deepEqual(outcomes, [
+    { exact: false, changed: false },
+    { exact: true, changed: false },
+  ]);
+  assert.deepEqual(approvals, [approved, approved + ' -DskipTests', approved + ' -DskipTests']);
+});
+
+test('外部 Worker 的动态只读探查首次不弹窗，原样重试才审批，拒绝后改写也不重复申请', async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-external-guidance-')));
+  const data = join(home, 'data');
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  const store = new Store(data);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id });
+  const first = 'C=src; cat $C/hello.txt 2>/dev/null | head';
+  const rewritten = 'D=src; cat $D/hello.txt 2>/dev/null | head';
+  const approvals = [];
+  const approvalTraces = [];
+  let results = [];
+  const engine = new OrchestratorEngine({
+    store, home: data, isMasterActive: () => true, publish() {},
+    onTaskTrace: (_task, trace) => { if (trace.approvalAudit) approvalTraces.push(trace.approvalAudit); },
+    gate: {
+      wait(request) { approvals.push(request.commandOrPath); return false; },
+      hasPendingTask() { return true; },
+    },
+    registry: { get: () => ({ async run(_request, callbacks) {
+      results = [
+        await callbacks.approve({ callId: 'one', toolName: 'run_shell', commandOrPath: first, riskLevel: 'L3' }),
+        await callbacks.approve({ callId: 'two', toolName: 'run_shell', commandOrPath: first, riskLevel: 'L3' }),
+        await callbacks.approve({ callId: 'three', toolName: 'run_shell', commandOrPath: rewritten, riskLevel: 'L3' }),
+      ];
+    } }) },
+  });
+  t.after(async () => { await engine.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  const context = { sessionId: session.id, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, {
+    workerHarness: 'codex', role: 'frontend', taskPrompt: '动态探查', mode: 'workspace_write',
+  });
+  await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 15_000 });
+  assert.deepEqual(results, [false, false, false]);
+  assert.deepEqual(approvals, [first]);
+  assert.deepEqual(approvalTraces.map(item => item.outcome), ['guided', 'manual_reject', 'auto_deny']);
+  assert.equal(approvalTraces[0].reason.includes(first), false);
 });
 
 test('工作树内借 iex 写文件不再自动放行；完整访问下强制确认项在工作树内外均逐次审批', async t => {
@@ -767,6 +867,86 @@ test('内置 Worker 的静态复合命令直接放行，不进入审批闸门', 
     approve: () => assert.fail('静态复合命令应由内置 Worker 直接放行'),
   });
   assert.equal(waits, 0);
+});
+
+test('内置 Worker 直接运行本次获批的 Maven 验证命令，不进入审批闸门', { timeout: 10_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-native-validation-')));
+  const data = join(home, 'data');
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  const command = 'mvn -B -Dstyle.color=never test-compile';
+  const store = new Store(data);
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id });
+  let waits = 0;
+  const agent = new AgentLoop(store, new Snapshots(store, data), {
+    select: () => ({ id: 'validation-model', provider: { apiType: 'openai-compatible' } }),
+    contextWindow: () => 128_000,
+    maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
+    connect: () => new MockLanguageModelV3({ doStream: [
+      shellCallResponse('approved-shell', command), textResponse('验证完成'),
+    ] }),
+  }, () => {}, undefined, undefined, undefined, {
+    async wait() { waits++; return false; },
+    hasPendingTask() { return false; },
+    forget() {},
+  });
+  t.after(async () => { await agent.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  await agent.runWorker({
+    sessionId: session.id, turnId: 'worker-turn', cwd: root, input: { content: '运行已批准验证' },
+    signal: AbortSignal.timeout(5000), depth: 1,
+    worker: {
+      taskId: 'task-validation', mode: 'workspace_write', worktreeRoot: root, hasWorkspace: true, approvalTimeoutMs: 0,
+      validationGrants: [{ actionId: 'compile', label: '编译（test-compile）', command }],
+    },
+  }, { emit: () => {}, bind: () => {}, approve: () => assert.fail('已批准的验证命令不应进入审批') });
+  assert.equal(waits, 0);
+});
+
+test('内置 Worker 首次把动态只读探查改写为工具建议，重试才审批，拒绝后同类改写不再重提', { timeout: 10_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-native-guidance-')));
+  const data = join(home, 'data');
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  const store = new Store(data);
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id });
+  const first = process.platform === 'win32'
+    ? 'Set-Location .; Get-Content $env:USERPROFILE'
+    : 'C=src; cat $C/hello.txt 2>/dev/null | head';
+  const rewritten = process.platform === 'win32'
+    ? 'Set-Location .; Get-ChildItem $env:TEMP'
+    : 'D=src; cat $D/hello.txt 2>/dev/null | head';
+  const requests = [];
+  const results = [];
+  const agent = new AgentLoop(store, new Snapshots(store, data), {
+    select: () => ({ id: 'guidance-model', provider: { apiType: 'openai-compatible' } }),
+    contextWindow: () => 128_000,
+    maxOutputTokens: selection => resolveDefaultMaxOutputTokens(selection),
+    connect: () => new MockLanguageModelV3({ doStream: [
+      shellCallResponse('probe-guide', first),
+      shellCallResponse('probe-retry', first),
+      shellCallResponse('probe-rewritten', rewritten),
+      textResponse('改用结构化工具'),
+    ] }),
+  }, () => {}, undefined, undefined, undefined, {
+    async wait(request) { requests.push(request.commandOrPath); return false; },
+    hasPendingTask() { return false; },
+    forget() {},
+  });
+  t.after(async () => { await agent.close(); store.close(); rmSync(home, { recursive: true, force: true }); });
+  await agent.runWorker({
+    sessionId: session.id, turnId: 'worker-turn', cwd: root, input: { content: '检查文件' },
+    signal: AbortSignal.timeout(5000), depth: 1,
+    worker: { taskId: 'task-guidance', mode: 'workspace_write', worktreeRoot: root, hasWorkspace: true, approvalTimeoutMs: 0 },
+  }, {
+    emit: (type, data) => { if (type === 'tool_result') results.push(data); },
+    bind: () => {},
+    approve: () => assert.fail('内置 Worker 应直接使用共享闸门'),
+  });
+  assert.deepEqual(requests, [first]);
+  assert.equal(results[0].output.code, 'use_structured_read_tools');
+  assert.equal(results[2].output.lockedAfterRejection, true);
 });
 
 test('Worker 中止后若底层 Adapter 死锁不退出，超过 workerAbortGraceMs 后自动强退并释放任务', { timeout: 10_000 }, async t => {

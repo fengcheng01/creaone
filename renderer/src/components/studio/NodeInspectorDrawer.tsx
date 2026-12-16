@@ -7,6 +7,7 @@
 import { remainingRevisions } from "../../../../common/workflow-routing";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { X } from "lucide-react";
 import { MarkdownRenderer } from "../MarkdownRenderer";
 import type {
   GitCheckpoint,
@@ -62,6 +63,7 @@ interface NodeInspectorDrawerProps {
     override: { harnessId?: HarnessId; modelId?: string; reasoning?: ReasoningLevel }
   ) => void;
   retryingStage?: boolean;
+  onClose?: () => void;
 }
 
 type RuntimeDrawerTab = "trace" | "output" | "diff" | "diagnosis";
@@ -156,7 +158,8 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   onDeleteEdge,
   onRetryStage,
   onSaveNodeConfig,
-  retryingStage = false
+  retryingStage = false,
+  onClose
 }) => {
   const [runtimeTab, setRuntimeTab] = useState<RuntimeDrawerTab>("trace");
   const [selectedTraceIdx, setSelectedTraceIdx] = useState(0);
@@ -166,6 +169,18 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   useEffect(() => {
     setSelectedTraceIdx(0);
   }, [selected?.kind, selected?.id]);
+
+  useEffect(() => {
+    if (!onClose) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
+      onClose();
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onClose]);
 
   /** 汇总 CreaOne 内置引擎可选模型清单 */
   const nativeModels = useMemo(() => {
@@ -332,7 +347,20 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
             {headerSubtitle}
           </div>
         </div>
-        <span className="studio-mini-chip">{mode === "runtime" ? "运行观测" : "设计态"}</span>
+        <div className="studio-drawer-head-actions">
+          <span className="studio-mini-chip">{mode === "runtime" ? "运行观测" : "设计态"}</span>
+          {onClose && (
+            <button
+              type="button"
+              className="studio-drawer-close"
+              aria-label="关闭右侧面板"
+              title="关闭（Esc）"
+              onClick={onClose}
+            >
+              <X size={15} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
 
       {mode === "runtime" && (

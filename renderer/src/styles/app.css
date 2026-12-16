@@ -6900,6 +6900,33 @@ html[data-theme="dark"] .acp-preset-btn.active {
   color: var(--text-primary);
 }
 
+.workflow-approval-validation {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.workflow-approval-validation label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.workflow-approval-validation input {
+  accent-color: var(--accent);
+}
+
+.workflow-approval-validation small {
+  flex-basis: 100%;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
 .workflow-approval-actions {
   display: flex;
   align-items: center;
@@ -7699,8 +7726,45 @@ html[data-theme="dark"] {
 }
 
 .studio-runtime-banner.gate-waiting {
+  align-items: flex-start;
+  flex-wrap: wrap;
   background: linear-gradient(90deg, var(--amber-soft), var(--bg-elevated) 55%);
   border-bottom-color: rgba(194, 120, 18, 0.35);
+}
+
+.studio-plan-confirmation {
+  flex: 1 1 420px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.studio-plan-policy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.studio-plan-validation-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.studio-plan-validation-option input {
+  accent-color: var(--accent);
+}
+
+.studio-plan-policy small {
+  flex-basis: 100%;
+  color: var(--text-muted);
+  font-size: 10.5px;
 }
 
 .studio-runtime-banner.looping {
@@ -8459,6 +8523,37 @@ svg.studio-edge-layer {
   justify-content: space-between;
   gap: 8px;
   background: var(--bg-elevated);
+}
+
+.studio-drawer-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.studio-drawer-close {
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.studio-drawer-close:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+  border-color: var(--border-hairline);
+}
+
+.studio-drawer-close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .studio-drawer-title {

@@ -236,7 +236,7 @@ async function checkEnvironment(root: string | null, input: EnvironmentInput, si
   return { check, launcher, env };
 }
 
-function fixedMavenArgs(actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput) {
+export function projectActionMavenArgs(actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput) {
   const { modulePath, testClass } = config;
   const moduleArgs = modulePath ? ['-pl', modulePath] : [];
   return actionId === 'compile'
@@ -252,7 +252,7 @@ function projectActionCommand(actionId: ProjectActionId, config: SaveWorkspacePr
   const jdkHome = installationPath(config.jdkHome);
   let launcher: ReturnType<typeof mavenLauncher> = null;
   try { launcher = mavenLauncher(installationPath(normalizeMavenHome(config.mavenHome))); } catch { /* 环境检测会报告安装错误。 */ }
-  const fixed = fixedMavenArgs(actionId, config);
+  const fixed = projectActionMavenArgs(actionId, config);
   const preview = jdkHome && launcher
     ? commandPreview(join(jdkHome, 'bin', javaFile), [...launcherArgs(launcher, root), ...fixed])
     : commandPreview('mvn', fixed);
@@ -325,7 +325,7 @@ export async function executeProjectAction(
     signal.throwIfAborted();
     validateProjectActionModule(root, config.modulePath ?? '', true);
     const java = join(check.normalizedJdkHome, 'bin', javaFile);
-    const args = [...launcherArgs(launcher, root), ...fixedMavenArgs(actionId, config)];
+    const args = [...launcherArgs(launcher, root), ...projectActionMavenArgs(actionId, config)];
     const preview = commandPreview(java, args);
     if (!isCurrent(preview)) return result('env_error', '本机项目验证配置已变化，请重新发起审批', { jdkVersion });
     const output = await run(java, args, root, signal, (config.timeoutSec ?? 180) * 1000, env, { outputPolicy: 'head_tail' });

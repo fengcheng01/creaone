@@ -4,6 +4,9 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   DEFAULT_ORCHESTRATION_PRESETS,
   DEFAULT_ORCHESTRATION_PROFILE,
@@ -22,6 +25,11 @@ import {
   upsertWorkflowRun,
   validateOrchestrationProfile
 } from "../src/utils/orchestration.ts";
+
+const rendererRoot = fileURLToPath(new URL("..", import.meta.url));
+const drawerSource = readFileSync(join(rendererRoot, "src/components/studio/NodeInspectorDrawer.tsx"), "utf8");
+const studioSource = readFileSync(join(rendererRoot, "src/components/studio/OrchestratorStudio.tsx"), "utf8");
+const runCardSource = readFileSync(join(rendererRoot, "src/components/WorkflowRunCard.tsx"), "utf8");
 
 function createWorkflowRun(overrides = {}) {
   return {
@@ -78,6 +86,17 @@ test("内置 4 套编排预设匹配与一键填充逻辑准确", () => {
     }
   };
   assert.equal(resolveMatchingPresetId(customized, DEFAULT_ORCHESTRATION_PRESETS), "custom");
+});
+
+test("编排工作台右侧抽屉提供关闭按钮与 Escape，计划审批可选本次验证动作", () => {
+  assert.match(drawerSource, /aria-label="关闭右侧面板"/u);
+  assert.match(drawerSource, /onClick=\{onClose\}/u);
+  assert.match(drawerSource, /event\.key !== "Escape"/u);
+  assert.match(studioSource, /onClose=\{\(\) => setInspectorOpen\(false\)\}/u);
+  assert.match(studioSource, /studio-plan-validation-option/u);
+  assert.match(studioSource, /validationActions: selectedValidationActions/u);
+  assert.match(runCardSource, /workflow-approval-validation/u);
+  assert.match(runCardSource, /\?\s*\{\s*validationActions\s*\}/u);
 });
 
 test("编排配置规范化与参数边界校验（maxReviewRounds 1..5 与引擎非空）", () => {

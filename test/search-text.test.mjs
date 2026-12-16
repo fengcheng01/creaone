@@ -136,6 +136,58 @@ test('跳过二进制、大文件、联接点及运行时数据，仅在全权�
   assert.equal((await full.searchText({ query, path: outside })).matches[0].path, outside);
 });
 
+test('依赖源码检索只接受一个包名或明确目录，并支持 package 内的真实链接', async t => {
+  const { root, files, home } = fixture(t);
+  const packageRoot = join(root, 'node_modules', '.pnpm', 'demo@1.0.0', 'node_modules', 'demo');
+  write(join(packageRoot, 'src', 'index.js'), 'export const marker = "useWidget";');
+  write(join(packageRoot, '.env.local'), 'useWidget=do-not-return');
+  mkdirSync(join(root, 'node_modules'), { recursive: true });
+  symlinkSync(join('.pnpm', 'demo@1.0.0', 'node_modules', 'demo'), join(root, 'node_modules', 'demo'),
+    process.platform === 'win32' ? 'junction' : 'dir');
+
+  const schema = fsInputs.search_dependency;
+  assert.equal(schema.safeParse({ query: 'useWidget' }).success, false);
+  assert.equal(schema.safeParse({ packageName: 'demo', path: 'src', query: 'useWidget' }).success, false);
+  assert.equal(schema.safeParse({ packageName: '../demo', query: 'useWidget' }).success, false);
+
+  const byPackage = await files.searchDependency({ packageName: 'demo', query: 'useWidget' });
+  assert.equal(byPackage.scope.kind, 'package');
+  assert.equal(byPackage.matches.length, 1);
+  assert.equal(byPackage.matches[0].path, 'node_modules/demo/src/index.js');
+  assert.equal(JSON.stringify(byPackage).includes('do-not-return'), false);
+
+  const byDirectory = await files.searchDependency({ path: 'node_modules/demo/src', query: 'useWidget' });
+  assert.equal(byDirectory.scope.kind, 'directory');
+  assert.deepEqual(byDirectory.matches.map(match => match.path), ['node_modules/demo/src/index.js']);
+
+  const outside = join(home, 'outside-package');
+  write(join(outside, 'secret.txt'), 'useWidget');
+  symlinkSync(outside, join(root, 'node_modules', 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(
+    files.searchDependency({ packageName: 'escape', query: 'useWidget' }),
+    { code: 40301 },
+  );
+});
+
+test('隔离工作树可按包名回退读取主工作区依赖，但不能借目录链接逃逸', async t => {
+  const { home, root } = fixture(t);
+  const worktree = join(home, 'worktree');
+  mkdirSync(worktree);
+  write(join(root, 'node_modules', 'shared', 'source.js'), 'sharedDependency');
+  const workerFiles = new FileTools(worktree, { home: join(home, 'data') }, '测试会话', '测试轮次',
+    () => {}, false, worktree, root);
+  const result = await workerFiles.searchDependency({ packageName: 'shared', query: 'sharedDependency' });
+  assert.equal(result.matches[0].path, 'node_modules/shared/source.js');
+
+  const outside = join(home, 'outside-directory');
+  write(join(outside, 'leak.txt'), 'sharedDependency');
+  symlinkSync(outside, join(worktree, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(
+    workerFiles.searchDependency({ path: 'linked', query: 'sharedDependency' }),
+    { code: 40301 },
+  );
+});
+
 test('达到文件预算时可区分扫描未完成与完整无命中', async t => {
   const { root, files } = fixture(t);
   for (let index = 0; index < 5001; index++) writeFileSync(join(root, index + '.txt'), 'a');

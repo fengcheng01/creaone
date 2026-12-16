@@ -11,6 +11,10 @@ import type { FileTools } from './fs-tools.ts';
 
 const readCommands = new Set('ls dir pwd cat type head tail wc stat file tree rg grep get-childitem get-content select-string find fd findstr select-object sort-object measure-object sort uniq cut test-path resolve-path split-path join-path get-item get-location get-filehash which'.split(' '));
 const developmentCommands = new Set('npm pnpm yarn npx bun tsc vite vitest jest eslint prettier pytest pip pip3 uv mvn gradle cargo go make cmake dotnet mkdir md touch cp copy mv move tsx ts-node biome oxlint ruff mypy'.split(' '));
+const projectCodeCommands = new Set([
+  ...developmentCommands,
+  'mvnw', 'mvnw.cmd', 'mvnw.bat', 'gradlew', 'gradlew.bat', 'java', 'javac', 'node', 'tsx', 'ts-node',
+].filter(name => !['mkdir', 'md', 'touch', 'cp', 'copy', 'mv', 'move'].includes(name)));
 const gitReads = new Set('status log diff show rev-parse ls-files describe remote branch tag'.split(' '));
 const gitWrites = new Set('clone checkout switch pull fetch add commit stash merge rebase init'.split(' '));
 const versionCommands = new Set('node npm pnpm yarn git python python3 tsc'.split(' '));
@@ -56,7 +60,11 @@ type Assessment = {
   compoundOnly?: boolean;
   /** 隔离工作树中可自动放行的静态命令链；read_only 仅含只读阶段，workspace 还含常规研发阶段。 */
   workerSafeCompound?: 'read_only' | 'workspace';
+  /** 命令会执行项目代码（构建、测试或脚本）；普通 Worktree 写权限不能替代本次验证授权。 */
+  executesProjectCode?: boolean;
 };
+
+export type ShellAssessment = Assessment;
 
 export const shellInput = z.object({
   command: z.string().trim().min(1).max(4096).refine(command => !command.includes('\0'), '终端命令不能包含空字符'),
@@ -614,6 +622,12 @@ function workerCompoundLevel(command: string): Assessment['workerSafeCompound'] 
   return undefined;
 }
 
+function executesProjectCode(words: string[]) {
+  const executable = invocation(words);
+  if (!projectCodeCommands.has(executable.name)) return false;
+  return !executable.args.every(arg => /^(?:-v|--version|-version|-V)$/u.test(arg)) || executable.args.length === 0;
+}
+
 function pathArgument(word: string) {
   if (/^(?:--?[\w-]+[=:]|of=)/iu.test(word)) word = word.slice(word.search(/[=:]/u) + 1);
   if (!word || /^--?/u.test(word) || /^[a-z][\w+.-]*:\/\//iu.test(word)) return '';
@@ -869,13 +883,16 @@ export function assessShellCommand(command: string, root: string, protectedHome:
   const compoundOnly = worktreeRoot && compound && !hard && !force && !uncertainPath;
   const workerSafeCompound = worktreeRoot && (compound || stages.length > 1) && !hard && !force && !uncertainPath &&
     !outsideWorkspace ? workerCompoundLevel(command) : undefined;
+  const executesProjectCodeCommand = stages.some(executesProjectCode) ||
+    [...evaluatedScripts.values()].some(assessment => assessment.executesProjectCode === true);
   if (worktreeRoot) {
     if (compound) force ??= '工作树内的复合终端命令须逐次确认';
     if (uncertainPath) force ??= '工作树内无法验证的终端路径须逐次确认';
   }
   if (hard) return { riskLevel: 'L3', guardrail: 'hard_deny', guardrailReason: hard, outsideWorkspace };
   if (force) return { riskLevel: 'L3', guardrail: 'force_confirm', guardrailReason: force, outsideWorkspace,
-    ...(compoundOnly ? { compoundOnly: true } : {}), ...(workerSafeCompound ? { workerSafeCompound } : {}) };
+    ...(compoundOnly ? { compoundOnly: true } : {}), ...(workerSafeCompound ? { workerSafeCompound } : {}),
+    ...(executesProjectCodeCommand ? { executesProjectCode: true } : {}) };
   let riskLevel: Risk = 'L3';
   if (!compound && !outsideWorkspace && !uncertainPath) {
     if (stages.every(readOnlyCommand)) riskLevel = 'L1';
@@ -886,7 +903,8 @@ export function assessShellCommand(command: string, root: string, protectedHome:
     }
   }
   return { riskLevel, guardrail: 'none', outsideWorkspace,
-    ...(workerSafeCompound ? { workerSafeCompound } : {}) };
+    ...(workerSafeCompound ? { workerSafeCompound } : {}),
+    ...(executesProjectCodeCommand ? { executesProjectCode: true } : {}) };
 }
 
 export function shellRisk(command: string, root = process.cwd(), protectedHome = dataHome()): Risk {
