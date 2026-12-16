@@ -1306,6 +1306,8 @@ export interface BrowserPageMatch {
   snippet: string;
 }
 
+export type BrowserPageRedaction = 'formValues' | 'editableText';
+
 export interface BrowserPageContent {
   url: string;
   title: string;
@@ -1314,6 +1316,7 @@ export interface BrowserPageContent {
   snapshotId?: string;
   capturedAt: string;
   includesValues: boolean;
+  redactions: BrowserPageRedaction[];
   offset: number;
   totalChars: number;
   nextOffset: number | null;

@@ -157,6 +157,7 @@ async function verifyBrowserHost() {
   assert.match(content.text, /\[数字输入框\] 数量/u);
   assert.doesNotMatch(content.text, /数量：7|进度：42|未提交编辑草稿/u);
   assert.equal(content.includesValues, false);
+  assert.deepEqual(content.redactions, ['formValues', 'editableText']);
   assert.ok(!Number.isNaN(Date.parse(content.capturedAt)));
   assert.deepEqual(content.headings, [{ text: '当前问题', level: 2 }]);
   assert.ok(content.links.some(link => link.text === '查看详情' && link.url === base + '/issues/42'));
@@ -167,15 +168,18 @@ async function verifyBrowserHost() {
   assert.match(withValues.text, /\[滑块\] 进度：42/u);
   assert.match(withValues.text, /未提交编辑草稿/u);
   assert.equal(withValues.includesValues, true);
+  assert.deepEqual(withValues.redactions, []);
   const includedDraft = await host.read('one', 'work', {
     snapshotId: withValues.snapshotId, offset: 0, maxChars: 500, includeValues: true,
     query: '未提交编辑草稿',
   });
   assert.equal(includedDraft.matchCount, 1);
+  assert.deepEqual(includedDraft.redactions, []);
   const hiddenDraft = await host.read('one', 'work', {
     maxChars: 500, query: '未提交编辑草稿',
   });
   assert.equal(hiddenDraft.matchCount, 0);
+  assert.deepEqual(hiddenDraft.redactions, ['formValues', 'editableText']);
   const located = await host.read('one', 'work', { maxChars: 500, query: '登录接口' });
   assert.equal(located.matchCount, 1);
   assert.match(located.matches[0].snippet, /登录接口返回 500/u);

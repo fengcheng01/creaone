@@ -289,11 +289,13 @@ test('表单默认只返回标签与状态，显式开启后才包含未提交�
     '普通正文', '[输入框] 备注（禁用）', '[复选框] 同意条款（已勾选）', '[滑块] 强度',
   ].join('\n'));
   assert.equal(redacted.includesValues, false);
+  assert.deepEqual(redacted.redactions, ['formValues']);
   assert.doesNotMatch(redacted.text, /未提交的测试草稿|80/u);
   assert.ok(!Number.isNaN(Date.parse(redacted.capturedAt)));
 
   const included = await collectPageContent(send, page, { includeValues: true });
   assert.equal(included.includesValues, true);
+  assert.deepEqual(included.redactions, []);
   assert.match(included.text, /\[输入框\] 备注（禁用）：未提交的测试草稿/u);
   assert.match(included.text, /\[滑块\] 强度：80/u);
 });
@@ -322,6 +324,7 @@ test('contenteditable 草稿按实际可编辑区域脱敏，默认读取和搜�
   assert.equal(redacted.viewportText, '普通正文');
   assert.equal(redacted.matchCount, 0);
   assert.deepEqual(redacted.matches, []);
+  assert.deepEqual(redacted.redactions, ['editableText']);
 
   const includedSnapshot = await collectPageSnapshot(send, page, { includeValues: true });
   const included = pageContentFromSnapshot(includedSnapshot, {
@@ -330,6 +333,7 @@ test('contenteditable 草稿按实际可编辑区域脱敏，默认读取和搜�
   assert.match(included.text, /普通正文\n未提交的富文本草稿/u);
   assert.equal(included.matchCount, 1);
   assert.match(included.matches[0].snippet, /未提交的富文本草稿/u);
+  assert.deepEqual(included.redactions, []);
 });
 
 test('页面读取按 Unicode 字符分页，不拆开代理对', async () => {
@@ -403,7 +407,7 @@ test('页面读取可在同一快照中定位关键词并按匹配偏移续读',
   const text = '开头🙂 关键内容 alpha\n第二段关键内容 beta\n第三段关键内容 gamma\n第四段关键内容 delta';
   const snapshot = {
     url: 'https://example.test/search', title: '搜索', text, viewportText: '',
-    capturedAt: '2026-12-16T00:00:00.000Z', includesValues: false,
+    capturedAt: '2026-12-16T00:00:00.000Z', includesValues: false, redactions: [],
     totalChars: Array.from(text).length, sourceTruncated: false, headings: [], links: [],
   };
   const first = pageContentFromSnapshot(snapshot, { maxChars: 500, query: '关键内容' }, 'snapshot-1');
@@ -425,7 +429,7 @@ test('关键词匹配可按 matchOffset 分页并返回下一页游标', () => {
   const text = Array.from({ length: 45 }, (_, index) => `命中 ${index}`).join(' | ');
   const snapshot = {
     url: 'https://example.test/matches', title: '匹配分页', text, viewportText: '',
-    capturedAt: '2026-12-16T00:00:00.000Z', includesValues: false,
+    capturedAt: '2026-12-16T00:00:00.000Z', includesValues: false, redactions: [],
     totalChars: Array.from(text).length, sourceTruncated: false, headings: [], links: [],
   };
   const first = pageContentFromSnapshot(snapshot, { query: '命中', maxChars: 500 }, 'snapshot-1');

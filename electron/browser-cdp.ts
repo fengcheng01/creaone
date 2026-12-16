@@ -2,6 +2,7 @@ import type { WebContents } from 'electron';
 import { isHttpUrl } from '../src/shared/contract.ts';
 import type {
   BrowserAction, BrowserElementInfo, BrowserPageContent, BrowserPageHeading, BrowserPageLink, BrowserPageMatch,
+  BrowserPageRedaction,
 } from '../src/shared/contract.ts';
 import { ApiError } from '../src/shared/errors.ts';
 
@@ -215,6 +216,7 @@ export type CollectedPageSnapshot = {
   viewportText: string;
   capturedAt: string;
   includesValues: boolean;
+  redactions: BrowserPageRedaction[];
   totalChars: number;
   sourceTruncated: boolean;
   headings: BrowserPageHeading[];
@@ -250,6 +252,27 @@ function editableText(node: AxNode, parents: Map<string, AxNode>) {
     current = current.parentId ? parents.get(current.parentId) : undefined;
   }
   return false;
+}
+
+function pageRedactions(nodes: AxNode[], parents: Map<string, AxNode>): BrowserPageRedaction[] {
+  let formValues = false;
+  let editableContent = false;
+  for (const node of nodes) {
+    if (node.ignored) continue;
+    const role = node.role?.value ?? '';
+    if (Object.hasOwn(controlLabels, role)) {
+      if (normalizePageText(node.value?.value)) formValues = true;
+      continue;
+    }
+    if (!editableContent && editableText(node, parents) &&
+      (normalizePageText(node.name?.value) || normalizePageText(node.value?.value))) {
+      editableContent = true;
+    }
+  }
+  return [
+    ...(formValues ? ['formValues' as const] : []),
+    ...(editableContent ? ['editableText' as const] : []),
+  ];
 }
 
 function contentBlock(node: AxNode, order: number, parents: Map<string, AxNode>, includeValues: boolean): ContentBlock | undefined {
@@ -344,9 +367,11 @@ export async function collectPageSnapshot(
   const { nodes } = await send<{ nodes: AxNode[] }>('Accessibility.getFullAXTree');
   const parents = new Map(nodes.flatMap(node => node.nodeId ? [[node.nodeId, node] as const] : []));
   const includeValues = options.includeValues === true;
-  const blocks = documentOrderedNodes(nodes)
+  const orderedNodes = documentOrderedNodes(nodes);
+  const blocks = orderedNodes
     .map((node, order) => contentBlock(node, order, parents, includeValues))
     .filter((block): block is ContentBlock => Boolean(block));
+  const redactions = includeValues ? [] : pageRedactions(orderedNodes, parents);
   const backendIds = [...new Set(blocks.flatMap(block => block.backendNodeId === undefined ? [] : [block.backendNodeId]))];
   const metrics = await send<{ cssVisualViewport: Viewport }>('Page.getLayoutMetrics').catch(() => undefined);
   const boxes = new Map<number, Box>();
@@ -402,6 +427,7 @@ export async function collectPageSnapshot(
     viewportText: joinLimitedLines(viewportLines, viewportCaptureChars),
     capturedAt: new Date().toISOString(),
     includesValues: includeValues,
+    redactions,
     totalChars,
     sourceTruncated: totalChars > capturedChars,
     headings,
@@ -448,6 +474,7 @@ export function pageContentFromSnapshot(
     ...(snapshotId ? { snapshotId } : {}),
     capturedAt: snapshot.capturedAt,
     includesValues: snapshot.includesValues,
+    redactions: [...snapshot.redactions],
     offset: start,
     totalChars: snapshot.totalChars,
     nextOffset: end < codePoints.length ? end : null,

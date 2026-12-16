@@ -1383,6 +1383,14 @@ macOS arm64 打包版、隔离数据、托盘低内存延迟 300 秒的一次采
 
 后端 `530` 项测试中 `526` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `209` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟、真实 Electron Chromium 实窗验证和 `git diff --check` 通过。真实页面使用本地测试页，未访问真实外部站点，Windows 桌面未实测。
 
+## 2026-12-16 工作浏览器脱敏范围提示
+
+- `browser_read` 结果新增 `redactions` 数组。默认采集发现非空表单值时会包含 `formValues`，发现带文字的可编辑区域时会包含 `editableText`；没有需要隐藏的敏感内容或显式设置了 `includeValues: true` 时返回空数组。
+- `redactions` 只说明被保护的内容类别，不返回字段值、草稿长度或草稿摘要。它跟随首次正文快照保存和续读，因此同一 `snapshotId` 内保持一致；Agent 可据此判断是否需要重新从 `offset 0` 以 `includeValues: true` 采集完整内容。
+- [浏览器回归](../test/browser-cdp.test.mjs)验证普通表单返回 `formValues`、未声明 `textbox` 角色的可编辑草稿返回 `editableText`，显式含值读取后两者都清空。[Electron 实窗脚本](../scripts/verify-browser-host.mjs)在同时含数字输入框、滑块和 `contenteditable` 的真实页面核对默认、含值读取及关键词搜索三条路径的脱敏标记。
+
+后端 `530` 项测试中 `526` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `209` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟、真实 Electron Chromium 实窗验证和 `git diff --check` 通过。真实页面使用本地测试页，未访问真实外部站点，Windows 桌面未实测。
+
 ## 初次评估与验收标准
 
 CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑。下表保留改版前发现的问题和验收标准，最新进度见上表。

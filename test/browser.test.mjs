@@ -160,6 +160,7 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
   assert.equal(read?.ok, true);
   assert.equal(read.output.snapshotId, 'read-snapshot');
   assert.equal(read.output.includesValues, true);
+  assert.deepEqual(read.output.redactions, []);
   assert.match(read.output.text, /项目详情/u);
   assert.equal(read.output.matchCount, 1);
   assert.equal(read.output.matches[0].snippet, '# 项目详情\n修复登录问题');
