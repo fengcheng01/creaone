@@ -134,6 +134,37 @@ test('交接保留超长回复首尾和回查位置，合入事件可单独触�
   assert.doesNotMatch(delta.prefix, /验证通过|分析开头/u);
 });
 
+test('后台只读任务进入在途清单，迟到结果触发增量交接且不重复', () => {
+  const handoff = new HandoffBuilder();
+  const session = { summaryText: null, compactedBeforeSeq: 0 };
+  const task = {
+    id: 'task-late', sessionId: 's', parentTurnId: 't1', masterHarness: 'creaone-native',
+    workerHarness: 'creaone-native', role: '核对依赖', taskPrompt: '查找组件引用', mode: 'read_only',
+    modelId: '', status: 'running', worktreePath: null, worktreeBranch: null, summary: null,
+    errorMessage: null, files: [], createdAt: '2026-12-16T00:00:00.000Z', startedAt: '2026-12-16T00:00:01.000Z',
+    finishedAt: null, mergedAt: null,
+  };
+  const first = handoff.build(session, undefined,
+    [{ seq: 1, type: 'user_message', payload: { content: '先切换引擎' } }],
+    undefined, undefined, true, [], [task]);
+  assert.match(first.prefix, /后台任务/u);
+  assert.match(first.prefix, /task-late · 核对依赖 · 执行中 · 只读/u);
+
+  const completed = { ...task, status: 'completed', summary: '唯一结果：组件引用在 B 文件', finishedAt: '2026-12-16T00:01:00.000Z' };
+  const events = [
+    { seq: 1, type: 'user_message', payload: { content: '先切换引擎' } },
+    { seq: 2, type: 'task_completed', payload: { task: completed } },
+  ];
+  const binding = { externalSessionId: 'remote', lastSyncedSeq: 1, receiverVersion: 0 };
+  const delta = handoff.build(session, binding, events);
+  assert.equal(delta.mode, 'delta_handoff');
+  assert.match(delta.prefix, /核对依赖 · 已完成（未合入） · 唯一结果/u);
+  assert.deepEqual(
+    handoff.build(session, { ...binding, lastSyncedSeq: 2 }, events),
+    { mode: 'resume' },
+  );
+});
+
 test('目标引擎拿不到历史回查工具时，交接只说明历史有省略，不提示用工具回查', () => {
   const handoff = new HandoffBuilder(1_200);
   const session = { summaryText: null, compactedBeforeSeq: 0 };

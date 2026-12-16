@@ -1,4 +1,4 @@
-import type { HandoffMode, HistoryEvent, Session } from '../../shared/contract.ts';
+import type { AgentTaskRecord, HandoffMode, HistoryEvent, Session } from '../../shared/contract.ts';
 import { redactSensitiveText } from '../../shared/redaction.ts';
 import type { SessionHarnessBinding } from '../../storage/db.ts';
 import { estimateTokens } from '../../../common/token-estimate.ts';
@@ -17,6 +17,8 @@ const dialogue = (event: HistoryEvent) =>
 const changesContext = (event: HistoryEvent) =>
   dialogue(event) ||
   event.type === 'task_merged' ||
+  event.type === 'task_completed' ||
+  event.type === 'task_discarded' ||
   event.type === 'snapshot_created' ||
   event.type === 'checkpoint_created' ||
   (event.type === 'tool_result' && event.payload.toolName === 'run_project_action');
@@ -102,6 +104,14 @@ function executionSummary(events: HistoryEvent[], gitStatus?: string) {
       const task = object(payload.task);
       merges.push([paths.join('、'), string(task.summary) || string(task.role)].filter(Boolean).join(' · ') || '已合入');
     }
+    if ((type === 'task_completed' || type === 'task_discarded') && merges.length < 3) {
+      const task = object(payload.task);
+      const status = type === 'task_discarded' ? '已丢弃' : ({
+        completed: '已完成（未合入）', failed: '失败', cancelled: '已取消',
+      } as Record<string, string>)[string(task.status)] || string(task.status);
+      const detail = string(task.summary) || string(task.errorMessage) || string(task.role);
+      if (status) merges.push([string(task.role), status, detail].filter(Boolean).join(' · '));
+    }
   }
   const parts = [
     files.size ? '修改文件：' + [...files].join('、') : '',
@@ -110,6 +120,19 @@ function executionSummary(events: HistoryEvent[], gitStatus?: string) {
     gitStatus === undefined ? '' : '当前 Git 变更：\n' + (gitStatus || '无'),
   ].filter(Boolean);
   return parts.length ? '\n\n执行摘要：\n' + clipContextText(redactSensitiveText(parts.join('\n')), 3_500, true) : '';
+}
+
+/** 交接时只列尚未进入历史终态的后台任务，避免把仍在运行的工作误当成已完成。 */
+function activeTaskSummary(tasks: readonly AgentTaskRecord[]) {
+  const active = tasks.filter(task => task.status === 'queued' || task.status === 'running');
+  if (!active.length) return '';
+  const lines = active.slice(0, 12).map(task =>
+    '- ' + task.id + ' · ' + task.role + ' · ' +
+    (task.status === 'queued' ? '排队中' : '执行中') + ' · ' +
+    (task.mode === 'workspace_write' ? '可写' : '只读') +
+    (task.worktreeBranch ? ' · 工作树 ' + task.worktreeBranch : ''));
+  if (active.length > lines.length) lines.push('- 另有 ' + (active.length - lines.length) + ' 个后台任务');
+  return '\n\n后台任务（仍在运行，结果会在下一轮交接中补充）：\n' + lines.join('\n');
 }
 
 type AttachmentEntry = { kind: '图片' | '文件'; name: string; mime: string; round: number; count: number };
@@ -186,7 +209,8 @@ export class HandoffBuilder {
 
   build(session: Pick<Session, 'summaryText' | 'compactedBeforeSeq'>, binding: SessionHarnessBinding | undefined,
     events: HistoryEvent[], gitStatus?: string, maxBytes = this.maxBytes,
-    historyLookup = true, workflowOrigins: readonly WorkflowReportOrigin[] = []): { mode: HandoffMode; prefix?: string } {
+    historyLookup = true, workflowOrigins: readonly WorkflowReportOrigin[] = [],
+    activeTasks: readonly AgentTaskRecord[] = []): { mode: HandoffMode; prefix?: string } {
     const mode = this.mode(session, binding, events);
     if (mode === 'none' || mode === 'resume') return { mode };
     const delta = mode === 'delta_handoff';
@@ -222,6 +246,7 @@ export class HandoffBuilder {
     const summary = take(!delta && session.summaryText ? '\n历史摘要：\n' + session.summaryText : '', 0.14, 4_000);
     // 增量交接优先让新增对话拿到预算，避免执行摘要和附件清单挤掉用户刚补充的关键约束。
     const evidence = take(executionSummary(relevant, gitStatus), delta ? 0.12 : 0.22, 3_500);
+    const background = take(activeTaskSummary(activeTasks), 0.14, 1_800);
     const attachments = take(attachmentSummary(events, relevant), delta ? 0.10 : 0.18, 2_400);
     const lookupReserve = Math.min(available, delta ? 180 : 260);
     let remaining = Math.max(0, available - lookupReserve);
@@ -255,6 +280,6 @@ export class HandoffBuilder {
       ? '历史有省略，可用 read_session_history 按序号回查 #' + first + (last === first ? '。' : ' 至 #' + last + '。')
       : '历史有省略：更早的对话未包含在本次交接中。');
     const lookup = lookupRaw ? clipContextText(lookupRaw, lookupReserve, true) : '';
-    return { mode, prefix: heading + anchor + summary + lines.reverse().join('') + evidence + attachments + lookup };
+    return { mode, prefix: heading + anchor + summary + lines.reverse().join('') + evidence + background + attachments + lookup };
   }
 }

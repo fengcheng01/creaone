@@ -285,6 +285,11 @@ export class SessionRouter {
     const { rootPath } = this.store.workspace(session.workspaceId);
     const repo = session.workspaceKind === 'coding' && rootPath ? detectGitRepo(rootPath) : null;
     const workspaceKey = rootPath ? repo ?? canonicalDirectory(rootPath) : null;
+    const pendingWorkspaceWrites = this.store.agentTasks(id).filter(task =>
+      (task.status === 'queued' || task.status === 'running') && task.mode === 'workspace_write');
+    if (pendingWorkspaceWrites.length) {
+      throw new ApiError(40901, '仍有可写后台任务在执行，请等待完成或停止后再发送新消息');
+    }
     const history = this.store.conversationEvents(id);
     const receiverChanged = target === (session.activeHarness ?? NATIVE_HARNESS) && this.receiverChanged(id, target);
     const binding = this.binding(id, target, history);
@@ -418,9 +423,11 @@ export class SessionRouter {
       controller.signal.throwIfAborted();
       const status = repo && (actualMode === 'delta_handoff' || actualMode === 'full_handoff' || needsFallbackHandoff)
         ? await gitStatus(cwd).catch(() => undefined) : undefined;
+      const backgroundTasks = this.store.agentTasks(id);
       if (needsFallbackHandoff) {
         const fallback = fullHandoffBytes > 0
-          ? this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins).prefix
+          ? this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins,
+            backgroundTasks).prefix
           : undefined;
         request.resumeFallbackPrefix = fallback
           ? [fallback, selectedContext].filter(Boolean).join('\n\n') || undefined
@@ -428,15 +435,18 @@ export class SessionRouter {
         request.fallbackRequiresHandoff = fallbackRequiresHandoff;
       }
       if (contextFallback) {
-        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins).prefix;
+        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins,
+          backgroundTasks).prefix;
         return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
       }
       if (actualMode === 'delta_handoff') {
-        const automatic = this.handoff.build(session, binding, history, status, deltaHandoffBytes, historyLookup, workflowOrigins).prefix;
+        const automatic = this.handoff.build(session, binding, history, status, deltaHandoffBytes, historyLookup, workflowOrigins,
+          backgroundTasks).prefix;
         return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
       }
       if (actualMode === 'full_handoff') {
-        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins).prefix;
+        const automatic = this.handoff.build(session, undefined, history, status, fullHandoffBytes, historyLookup, workflowOrigins,
+          backgroundTasks).prefix;
         return [automatic, selectedContext].filter(Boolean).join('\n\n') || undefined;
       }
       return selectedContext || undefined;
