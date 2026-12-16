@@ -15,8 +15,11 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 const css = readFileSync(join(root, "src/styles/app.css"), "utf8");
 const navigation = readFileSync(join(root, "src/styles/navigation.css"), "utf8");
+const history = readFileSync(join(root, "src/styles/history.css"), "utf8");
+const queue = readFileSync(join(root, "src/styles/queue.css"), "utf8");
 const app = readFileSync(join(root, "src/App.tsx"), "utf8");
 const chatStage = readFileSync(join(root, "src/components/ChatStage.tsx"), "utf8");
+const titleBar = readFileSync(join(root, "src/components/TitleBar.tsx"), "utf8");
 
 /** 提取首个匹配选择器的声明体 */
 function ruleBody(selector) {
@@ -66,6 +69,27 @@ test("workspace-layout 窄屏最小轨道适配 840px 最小窗口，中栏不�
 test("ChatStage 渲染的 composer 类名与样式表保持一致", () => {
   for (const className of ["composer-bar", "composer-tools", "composer-actions", "composer-model-trigger"]) {
     assert.ok(chatStage.includes(className), "ChatStage 缺少类名：" + className);
+  }
+});
+
+test("会话内容列在宽屏共用 1120px 宽度，减少两侧无效留白", () => {
+  assert.match(ruleBody(".main-stage"), /--conversation-width:\s*1120px/u);
+  for (const selector of [".msg-row", ".composer-box", ".telemetry-bar", ".workflow-card"]) {
+    assert.match(ruleBody(selector), /max-width:\s*var\(--conversation-width\)/u, selector);
+  }
+  assert.match(history, /max-width:\s*var\(--conversation-width, 1120px\)/u);
+  assert.match(queue, /max-width:\s*var\(--conversation-width, 1120px\)/u);
+});
+
+test("Windows 窗口按钮尺寸统一，并用 CSS 线条绘制最小化、最大化和关闭图标", () => {
+  const button = ruleBody(".win-btn");
+  assert.match(button, /width:\s*40px/u);
+  assert.match(button, /height:\s*34px/u);
+  for (const selector of [".win-btn.min::before", ".win-btn.max::before", ".win-btn.close::before", ".win-btn.close::after"]) {
+    assert.ok(css.includes(selector + " {"), "缺少窗口图标规则：" + selector);
+  }
+  for (const className of ["win-btn min", "win-btn max", "win-btn close"]) {
+    assert.ok(titleBar.includes(className), "窗口按钮缺少类名：" + className);
   }
 });
 

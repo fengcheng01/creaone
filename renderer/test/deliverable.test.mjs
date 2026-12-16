@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileCategory, uniqueMoves } from '../src/utils/fileCatalog.ts';
-import { deliverablePath } from '../../common/deliverable.ts';
+import { deliverableContentUrl, deliverablePath, deliverableVideoMime } from '../../common/deliverable.ts';
 import { deliverableSelectionKey, nextDeliverableSelection } from '../src/utils/deliverableState.ts';
 
 test('将完整的文件名、路径和编码后的 Markdown 目标识别为产物', () => {
@@ -21,6 +21,7 @@ test('会话文件分类兼容中文、混合大小写和多重扩展名', () =>
   assert.equal(fileCategory('成果.PDF'), '文档');
   assert.equal(fileCategory('报告.xlsx'), '表格');
   assert.equal(fileCategory('icon.PNG'), '图片');
+  assert.equal(fileCategory('介绍.MP4'), '视频');
   assert.equal(fileCategory('LICENSE'), '其他');
 });
 
@@ -45,4 +46,26 @@ test('再次点击同一条代码引用也会生成新的预览标识，重置�
     location,
     openId: 2,
   });
+});
+
+test('视频产物识别常见内嵌格式并生成带会话授权的编码 URL', () => {
+  assert.equal(deliverableVideoMime('D:\\项目\\演示 1&2.MP4'), 'video/mp4');
+  assert.equal(deliverableVideoMime('exports/clip.m4v'), 'video/mp4');
+  assert.equal(deliverableVideoMime('clip.webm'), 'video/webm');
+  assert.equal(deliverableVideoMime('clip.mov'), 'video/quicktime');
+  assert.equal(deliverableVideoMime('clip.mkv'), undefined);
+  assert.equal(deliverableVideoMime('clip.mp3'), undefined);
+
+  const raw = deliverableContentUrl(
+    'http://127.0.0.1:47123/api/v1/',
+    'token&1',
+    'session/1',
+    'D:\\项目\\演示 1&2.mp4',
+    1234.9
+  );
+  const url = new URL(raw);
+  assert.equal(url.pathname, '/api/v1/sessions/session%2F1/deliverable');
+  assert.equal(url.searchParams.get('path'), 'D:\\项目\\演示 1&2.mp4');
+  assert.equal(url.searchParams.get('token'), 'token&1');
+  assert.equal(url.searchParams.get('v'), '1234');
 });

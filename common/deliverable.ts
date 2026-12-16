@@ -1,5 +1,33 @@
 // 仅把完整路径或常见文件名变为操作入口，保留普通代码、版本号和外链。
-const fileExtension = /\.(?:exe|msi|dmg|pkg|deb|rpm|apk|ipa|zip|7z|tar|gz|tgz|bz2|xz|rar|jar|war|pdf|docx?|xlsx?|pptx?|rtf|csv|tsv|md|txt|log|jsonl?|ya?ml|toml|xml|ini|html?|css|[cm]?[jt]sx?|vue|py|java|go|rs|c|cpp|h|sh|sql|diff|patch|png|jpe?g|webp|gif|svg|ico|mp[34]|mov|wav|webm)$/iu;
+const fileExtension = /\.(?:exe|msi|dmg|pkg|deb|rpm|apk|ipa|zip|7z|tar|gz|tgz|bz2|xz|rar|jar|war|pdf|docx?|xlsx?|pptx?|rtf|csv|tsv|md|txt|log|jsonl?|ya?ml|toml|xml|ini|html?|css|[cm]?[jt]sx?|vue|py|java|go|rs|c|cpp|h|sh|sql|diff|patch|png|jpe?g|webp|gif|svg|ico|mp[34]|m4v|mov|ogv|wav|webm)$/iu;
+const videoMimeByExtension = new Map([
+  [".mp4", "video/mp4"],
+  [".m4v", "video/mp4"],
+  [".webm", "video/webm"],
+  [".mov", "video/quicktime"],
+  [".ogv", "video/ogg"]
+]);
+
+export function deliverableVideoMime(path: string): string | undefined {
+  const name = path.split(/[\\/]/u).pop()?.toLowerCase() ?? "";
+  const dot = name.lastIndexOf(".");
+  return dot >= 0 ? videoMimeByExtension.get(name.slice(dot)) : undefined;
+}
+
+export function deliverableContentUrl(
+  baseUrl: string,
+  token: string,
+  sessionId: string,
+  path: string,
+  revision?: number
+): string {
+  const base = baseUrl.trim().replace(/\/+$/u, "");
+  if (!base || !sessionId || !path) return "";
+  const query = new URLSearchParams({ path });
+  if (token) query.set("token", token);
+  if (revision !== undefined) query.set("v", String(Math.trunc(revision)));
+  return `${base}/sessions/${encodeURIComponent(sessionId)}/deliverable?${query.toString()}`;
+}
 
 export function deliverablePath(value: string, link = false): string | undefined {
   if (!value || value.length > 4096) return;

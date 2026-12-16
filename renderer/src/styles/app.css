@@ -138,7 +138,8 @@ html[data-os="win"] .mac-lights {
 .win-controls {
   display: none;
   align-items: center;
-  margin-left: 4px;
+  gap: 2px;
+  margin-left: 8px;
   border-left: 1px solid var(--border-hairline);
   padding-left: 6px;
 }
@@ -148,14 +149,42 @@ html[data-os="win"] .win-controls {
 }
 
 .win-btn {
-  width: 30px;
-  height: 28px;
+  position: relative;
+  width: 40px;
+  height: 34px;
   display: grid;
   place-items: center;
-  border-radius: 5px;
+  border-radius: 6px;
   color: var(--text-secondary);
   transition: background 0.15s;
 }
+
+.win-btn::before, .win-btn::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  background: currentColor;
+  border-radius: 1px;
+}
+.win-btn.min::before {
+  width: 13px;
+  height: 1.5px;
+  transform: translate(-50%, -50%);
+}
+.win-btn.max::before {
+  width: 11px;
+  height: 10px;
+  border: 1.5px solid currentColor;
+  background: transparent;
+  transform: translate(-50%, -50%);
+}
+.win-btn.close::before, .win-btn.close::after {
+  width: 15px;
+  height: 1.5px;
+}
+.win-btn.close::before { transform: translate(-50%, -50%) rotate(45deg); }
+.win-btn.close::after { transform: translate(-50%, -50%) rotate(-45deg); }
 
 .win-btn:hover {
   background: var(--bg-hover);
@@ -267,6 +296,7 @@ html[data-os="win"] .win-controls {
    3. 中间主交互区
    ============================================================ */
 .main-stage {
+  --conversation-width: 1120px;
   background: var(--bg-panel);
   display: flex;
   flex-direction: column;
@@ -316,7 +346,7 @@ html[data-os="win"] .win-controls {
 }
 
 .msg-row {
-  max-width: 820px;
+  max-width: var(--conversation-width);
   width: 100%;
   margin: 0 auto;
   display: flex;
@@ -1202,7 +1232,7 @@ html[data-os="win"] .win-controls {
 }
 
 .composer-box {
-  max-width: 820px;
+  max-width: var(--conversation-width);
   margin: 0 auto;
   background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
@@ -2348,7 +2378,7 @@ html[data-theme="dark"] .model-source-badge.builtin {
 
 /* 底部 DeepSeek Harness 风格遥测状态栏 */
 .telemetry-bar {
-  max-width: 820px;
+  max-width: var(--conversation-width);
   margin: 7px auto 0;
   padding: 0 4px;
   display: flex;
@@ -6511,7 +6541,7 @@ html[data-theme="dark"] .acp-preset-btn.active {
 /* 时间线闭环编排流水线卡片 */
 .workflow-card {
   width: 100%;
-  max-width: 820px;
+  max-width: var(--conversation-width);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -9149,7 +9179,7 @@ svg.studio-edge-layer {
   padding-bottom: 0;
 }
 .welcome .empty-stage { margin: 0 auto; padding: 0 0 15px; }
-.welcome .composer-box { max-width: 760px; padding: 17px 15px 13px; gap: 17px; }
+.welcome .composer-box { max-width: 920px; padding: 17px 15px 13px; gap: 17px; }
 .welcome .composer-input { min-height: 58px; font-size: 15px; }
 .composer-input::placeholder { color: var(--text-muted); }
 .connection-retry { color: var(--red); }
@@ -9380,6 +9410,37 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .file-buttons { display: flex; flex-wrap: wrap; gap: 2px; }
 .file-buttons button { padding: 7px 5px; gap: 4px; }
 .file-panel img, .file-panel small { display: block; max-width: 100%; margin: 12px auto; border-radius: var(--radius-sm); }
+.file-video-preview {
+  margin-top: 12px;
+  overflow: hidden;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: #08090c;
+}
+.file-video {
+  display: block;
+  width: 100%;
+  max-height: min(62vh, 560px);
+  background: #08090c;
+  object-fit: contain;
+}
+.file-video-error {
+  display: grid;
+  gap: 6px;
+  padding: 18px 14px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: center;
+}
+.file-video-error strong { color: var(--text-primary); font-size: 13px; }
+.file-video-error > div { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 6px; }
+.file-video-error button {
+  padding: 7px 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+  color: var(--accent);
+}
 .file-panel pre { white-space: pre-wrap; user-select: text; margin-top: 12px; font: 12px/1.65 var(--font-mono); }
 .code-location-bar {
   position: sticky;

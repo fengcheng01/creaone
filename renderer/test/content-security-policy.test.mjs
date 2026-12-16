@@ -32,6 +32,11 @@ test("数据与图片附件经回环地址上的运行时加载，两个指令�
     ["'self'", "data:", "blob:", "https:"]);
 });
 
+test("视频产物只允许从自身、blob 与回环地址运行时加载", () => {
+  assert.deepEqual(directives().get("media-src"),
+    ["'self'", "blob:", "http://127.0.0.1:*"]);
+});
+
 test("页面脚本不能用 fetch 读取本地文件：connect-src 不含 'self' 与 file:", () => {
   const connect = directives().get("connect-src");
   assert.equal(connect.includes("'self'"), false);

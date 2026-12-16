@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { constants, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -26,6 +27,7 @@ import {
   TASK_HISTORY_QUERY_MAX, isTaskHistoryIssue, isTaskHistoryRange, isTaskHistoryStatus, normalizeTaskHistoryQuery,
   parseTaskHistoryCursor
 } from '../../common/task-history.ts';
+import { deliverableVideoMime } from '../../common/deliverable.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
@@ -166,6 +168,91 @@ function validToken(token: string, supplied: string | null | undefined) {
   const expected = Buffer.from(token);
   const actual = Buffer.from(supplied);
   return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+
+export function parseByteRange(header: string | undefined, size: number): { start: number; end: number } | 'invalid' | undefined {
+  if (!header) return undefined;
+  const match = /^bytes=(\d*)-(\d*)$/iu.exec(header.trim());
+  if (!match || size <= 0) return 'invalid';
+  const [, first, last] = match;
+  if (!first && !last) return 'invalid';
+  if (!first) {
+    const suffix = Number(last);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'invalid';
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(first);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= size) return 'invalid';
+  if (!last) return { start, end: size - 1 };
+  const requestedEnd = Number(last);
+  if (!Number.isSafeInteger(requestedEnd) || requestedEnd < start) return 'invalid';
+  return { start, end: Math.min(requestedEnd, size - 1) };
+}
+
+async function serveDeliverableVideo(
+  req: IncomingMessage,
+  res: ServerResponse,
+  file: ReturnType<typeof resolveDeliverable>,
+  mime: string,
+) {
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(file.target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new ApiError(40401, '文件不存在或已移动');
+    if (code === 'ELOOP') throw new ApiError(40301, '文件路径未授权或越界');
+    throw error;
+  }
+  try {
+    const current = await handle.stat();
+    if (!current.isFile() || current.nlink !== 1 ||
+        current.dev !== file.stat.dev || current.ino !== file.stat.ino ||
+        current.size !== file.stat.size || current.mtimeMs !== file.stat.mtimeMs) {
+      throw new ApiError(40901, '文件已变动，请重新打开');
+    }
+    const size = current.size;
+    const range = parseByteRange(req.headers.range, size);
+    const headers = {
+      'Content-Type': mime,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, no-cache',
+      'Last-Modified': current.mtime.toUTCString(),
+      'X-Content-Type-Options': 'nosniff',
+    };
+    if (range === 'invalid') {
+      res.writeHead(416, { ...headers, 'Content-Range': `bytes */${size}`, 'Content-Length': '0' });
+      res.end();
+      await handle.close();
+      return;
+    }
+    const start = range?.start ?? 0;
+    const end = range?.end ?? (size > 0 ? size - 1 : 0);
+    const length = size > 0 ? end - start + 1 : 0;
+    res.writeHead(range ? 206 : 200, {
+      ...headers,
+      'Content-Length': String(length),
+      ...(range ? { 'Content-Range': `bytes ${start}-${end}/${size}` } : {}),
+    });
+    if (req.method === 'HEAD' || length === 0) {
+      await handle.close();
+      res.end();
+      return;
+    }
+    if (res.destroyed) {
+      await handle.close();
+      return;
+    }
+    const stream = handle.createReadStream({ start, end, autoClose: true });
+    stream.on('error', () => {
+      if (!res.destroyed) res.destroy();
+    });
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
 }
 
 function acpHarnessId(input: CreateAcpHarnessInput, registry: HarnessRegistry) {
@@ -652,6 +739,8 @@ export async function startRuntime({
     const compact = url.searchParams.get('view') === 'compact';
     const streaming = method === 'GET' && resource === 'sessions' && count === 3 && action === 'stream';
     const attachmentPreview = method === 'GET' && resource === 'sessions' && count === 4 && action === 'attachments';
+    const deliverablePreview = (method === 'GET' || method === 'HEAD') &&
+      resource === 'sessions' && count === 3 && action === 'deliverable';
     if (method === 'OPTIONS' && origin && req.headers['access-control-request-method']) {
       if (req.headers['access-control-request-private-network'] === 'true') {
         res.setHeader('Access-Control-Allow-Private-Network', 'true');
@@ -662,7 +751,8 @@ export async function startRuntime({
       return;
     }
     const auth = /^Bearer (\S+)$/iu.exec(req.headers.authorization ?? '')?.[1];
-    if (!healthy && !validToken(token, auth) && !((streaming || attachmentPreview) && validToken(token, url.searchParams.get('token')))) {
+    if (!healthy && !validToken(token, auth) &&
+        !((streaming || attachmentPreview || deliverablePreview) && validToken(token, url.searchParams.get('token')))) {
       throw new ApiError(40100, '运行时令牌无效');
     }
     if (healthy) return send(res, { status: 'ok', version, uptimeSec: Math.floor((Date.now() - started) / 1000) });
@@ -985,6 +1075,14 @@ export async function startRuntime({
         });
         res.end(bytes);
         return;
+      }
+      if (deliverablePreview && id) {
+        const path = url.searchParams.get('path');
+        if (!path || path.length > 4096) throw badRequest();
+        const file = resolveDeliverable(store, home, id, path);
+        const mime = deliverableVideoMime(file.target);
+        if (!mime) throw new ApiError(40001, '仅支持在应用内预览视频文件');
+        return serveDeliverableVideo(req, res, file, mime);
       }
       if (count === 4 && id && nested && method === 'GET') {
         if (url.searchParams.has('page') && (action === 'args' || action === 'output' || action === 'table' || action === 'diff')) {

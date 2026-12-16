@@ -1,5 +1,6 @@
 import { readArtifactStream } from "./artifact-stream.ts";
 import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
+import { deliverableContentUrl } from "../../../common/deliverable.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -265,6 +266,11 @@ class CreaOneApiClient {
     if (!this.config.baseUrl || !sessionId || !attachmentId) return "";
     const tokenParam = this.config.token ? `?token=${encodeURIComponent(this.config.token)}` : "";
     return `${this.config.baseUrl}/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}${tokenParam}`;
+  }
+
+  /** 构造会话内视频产物的授权流式 URL，供原生 video 元素直接播放。 */
+  public deliverableUrl(sessionId: string, path: string, revision?: number): string {
+    return deliverableContentUrl(this.config.baseUrl, this.config.token, sessionId, path, revision);
   }
 
   /** 发起 REST 请求并校验契约响应包装 */

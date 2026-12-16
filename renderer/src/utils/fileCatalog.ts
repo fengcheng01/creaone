@@ -1,12 +1,13 @@
 import type { MovePreview } from "../types/contract";
 import { isCodeFilePath } from "../../../common/code-reference.ts";
 
-export const categories = ["文档", "表格", "代码", "图片", "安装包与压缩包", "其他"] as const;
+export const categories = ["文档", "表格", "代码", "图片", "视频", "安装包与压缩包", "其他"] as const;
 export function fileCategory(path: string): typeof categories[number] {
   if (/\.(pdf|docx?|pptx?|rtf|md|txt|log)$/iu.test(path)) return "文档";
   if (/\.(xlsx?|csv|tsv)$/iu.test(path)) return "表格";
   if (isCodeFilePath(path)) return "代码";
   if (/\.(png|jpe?g|webp|gif|svg|ico)$/iu.test(path)) return "图片";
+  if (/\.(mp4|m4v|webm|mov|ogv|mkv|avi|wmv|flv)$/iu.test(path)) return "视频";
   if (/\.(exe|msi|dmg|pkg|deb|rpm|apk|ipa|zip|7z|tar|gz|tgz|bz2|xz|rar|jar|war)$/iu.test(path)) return "安装包与压缩包";
   return "其他";
 }

@@ -216,28 +216,22 @@ export const TitleBar: React.FC<{
           <div className="win-controls" title="Windows 窗口控件（关闭将最小化至系统托盘）">
             <button
               type="button"
-              className="win-btn"
+              className="win-btn min"
               aria-label="最小化"
               onClick={() => void handleWindowAction("minimize")}
-            >
-              ─
-            </button>
+            />
             <button
               type="button"
-              className="win-btn"
+              className="win-btn max"
               aria-label="最大化"
               onClick={() => void handleWindowAction("maximize")}
-            >
-              □
-            </button>
+            />
             <button
               type="button"
               className="win-btn close"
               aria-label="最小化到托盘"
               onClick={() => void handleWindowAction("close-to-tray")}
-            >
-              ✕
-            </button>
+            />
           </div>
         </div>
       </header>

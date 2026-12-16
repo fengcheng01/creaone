@@ -2043,6 +2043,8 @@ export interface DeliverableInfo {
   truncated?: boolean;
   image?: string;
   pdf?: Uint8Array;
+  /** 可交给应用内播放器直接播放的视频 MIME 类型。 */
+  video?: string;
   table?: { sheets: string[]; sheet: string; columns: string[]; rows: string[][]; totalRows: number };
   notice?: string;
 }

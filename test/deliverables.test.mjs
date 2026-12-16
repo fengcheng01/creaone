@@ -155,6 +155,25 @@ test('损坏与超限文件保留操作入口，不发送整份内容', async t 
   assert.equal((await inspectDeliverable(file('test.pdf'))).pdf.byteLength, 9);
 });
 
+test('常见视频产物返回内嵌播放类型，空文件和未支持格式保留普通文件信息', async t => {
+  const { root, file } = fixture(t);
+  for (const [name, mime] of [
+    ['演示.MP4', 'video/mp4'], ['片段.m4v', 'video/mp4'], ['录屏.webm', 'video/webm'],
+    ['镜头.mov', 'video/quicktime'], ['动画.ogv', 'video/ogg'],
+  ]) {
+    writeFileSync(join(root, name), Buffer.alloc(2048, 1));
+    const info = await inspectDeliverable(file(name));
+    assert.equal(info.video, mime);
+    assert.equal(info.text, undefined);
+  }
+  writeFileSync(join(root, 'empty.mp4'), '');
+  const empty = await inspectDeliverable(file('empty.mp4'));
+  assert.equal(empty.video, undefined);
+  assert.equal(empty.notice, '这是一个空文件。');
+  writeFileSync(join(root, 'unsupported.mkv'), Buffer.alloc(2048, 1));
+  assert.equal((await inspectDeliverable(file('unsupported.mkv'))).video, undefined);
+});
+
 test('文件版本跨页追溯到具体写入步骤，仅匹配哈希一致的副本', async t => {
   const { root, home, store, id } = fixture(t);
   const snapshots = new Snapshots(store, home);

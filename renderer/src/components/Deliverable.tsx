@@ -1,7 +1,9 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AppWindow, ArrowLeft, File, FileArchive, FileText, FolderOpen, LocateFixed, PanelRightOpen, RefreshCw, X } from "lucide-react";
+import { AppWindow, ArrowLeft, File, FileArchive, FileText, FileVideo, FolderOpen, LocateFixed, PanelRightOpen, RefreshCw, X } from "lucide-react";
 import type { DeliverableAction, DeliverableInfo } from "../types/contract";
+import { deliverableVideoMime } from "../../../common/deliverable";
+import { apiClient } from "../api/client";
 import { fileSize } from "../utils/fileCatalog";
 import { FileVersionPanel } from "./FileVersionPanel";
 import { useWorkbench } from "../stores/workbench";
@@ -157,16 +159,24 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
   const [history, setHistory] = useState(false);
   const [sheet, setSheet] = useState<string>();
   const [retry, setRetry] = useState(0);
+  const [videoError, setVideoError] = useState(false);
+  const [videoAttempt, setVideoAttempt] = useState(0);
   useEffect(() => {
     let current = true;
     setInfo(undefined);
     setError("");
+    setVideoError(false);
     void requestFile(file, "preview", sheet).then(value => { if (current) setInfo(value); })
       .catch(err => { if (current) setError(err.message); });
     return () => { current = false; };
   }, [file, retry, sheet]);
   const name = info?.name ?? file.path.split(/[\\/]/u).pop()!;
-  const Icon = /\.(exe|msi|dmg|pkg|zip|tar|gz|7z)$/iu.test(name) ? FileArchive : FileText;
+  const video = info?.video ?? deliverableVideoMime(name);
+  const Icon = video ? FileVideo
+    : /\.(exe|msi|dmg|pkg|zip|tar|gz|7z)$/iu.test(name) ? FileArchive : FileText;
+  const videoUrl = info?.video
+    ? apiClient.deliverableUrl(file.sessionId, info.path, info.modified)
+    : "";
   const quoteToComposer = (selection: CodeQuoteSelection) => {
     const key = draftKeyForSession(file.sessionId);
     const result = appendCodeQuote(composerTextStore.getText(key), selection);
@@ -207,6 +217,29 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
       setRetry(n => n + 1);
     }} /> : <>
     {info?.image && <img src={info.image} alt={name} />}
+    {info?.video && <div className="file-video-preview">
+      {videoError ? <div className="file-video-error" role="alert">
+        <strong>无法在应用内播放此视频</strong>
+        <span>文件可能已变动，或视频编码不受当前系统支持。</span>
+        <div>
+          <button type="button" onClick={() => {
+            setVideoError(false);
+            setVideoAttempt(value => value + 1);
+          }}><RefreshCw size={13} />重试播放</button>
+          <button type="button" onClick={() => run(file, "openWith")}><AppWindow size={13} />使用其他应用打开</button>
+        </div>
+      </div> : <video
+        key={`${info.path}:${info.modified}:${videoAttempt}`}
+        className="file-video"
+        src={videoUrl}
+        controls
+        playsInline
+        preload="metadata"
+        aria-label={`播放视频 ${name}`}
+        onLoadedMetadata={() => setVideoError(false)}
+        onError={() => setVideoError(true)}
+      />}
+    </div>}
     {info?.notice && <div role="status">{info.notice}
       <button type="button" onClick={() => { setSheet(undefined); setRetry(n => n + 1); }}><RefreshCw size={13} />重试</button>
     </div>}

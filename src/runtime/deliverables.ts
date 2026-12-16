@@ -7,6 +7,7 @@ import type { DeliverableInfo } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { imageInfo } from './attachments.ts';
+import { deliverableVideoMime } from '../../common/deliverable.ts';
 
 // 路径来自模型回复，只有会话和桌面宿主能决定可访问的目录。
 export function resolveDeliverable(store: Store, home: string, sessionId: string, input: string) {
@@ -65,8 +66,10 @@ export async function inspectDeliverable(
   const image = /^\.(png|jpe?g|webp|gif)$/iu.test(ext);
   const pdf = ext === '.pdf';
   const office = ext === '.xlsx' || ext === '.docx' || ext === '.csv';
+  const video = deliverableVideoMime(target);
   const maxSize = image ? imageLimit : (pdf ? 12 : ext === '.csv' ? 1 : 8) * 1024 * 1024;
   if (!stat.size) return { ...info, notice: '这是一个空文件。' };
+  if (video) return { ...info, video };
   if (image || pdf || office) {
     if (stat.size > maxSize) return { ...info, notice: '文件超过 ' + maxSize / 1048576 + ' MiB 的预览上限，可使用其他应用打开。' };
   } else if (!textType.test(ext)) return info;
