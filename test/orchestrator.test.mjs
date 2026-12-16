@@ -1287,6 +1287,58 @@ test('Worker 中止后若底层 Adapter 死锁不退出，超过 workerAbortGrac
   assert.ok(Date.now() - started < 3_000, '应在宽限期结束后迅速释放任务');
 });
 
+test('宽限期后未确认退出的可写 Worker 保留工作区锁，直到适配器真正结束', { timeout: 10_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-abort-lock-'));
+  const root = join(home, 'workspace');
+  mkdirSync(root);
+  const store = new Store(join(home, 'data'));
+  store.saveHarnessConfig('antigravity', { executablePath: process.execPath });
+  const workspace = store.createWorkspace({ name: '写锁回归', kind: 'coding', rootPath: root });
+  const sessionId = store.createSession({ workspaceId: workspace.id }).id;
+  const otherSession = store.createSession({ workspaceId: workspace.id }).id;
+  const lock = new WorkspaceWriteLock();
+  const started = Promise.withResolvers();
+  const releaseAdapter = Promise.withResolvers();
+  let releases = 0;
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    workerIdleTimeoutMs: 0, workerAbortGraceMs: 40,
+    acquireWorkspaceLock: async (id, rootPath, taskId, signal) => {
+      const release = await lock.acquireWorker(rootPath, id, taskId, signal);
+      return () => { releases++; release(); };
+    },
+    registry: { get: () => ({ async run() {
+      started.resolve();
+      await releaseAdapter.promise;
+    } }) },
+  });
+  t.after(async () => {
+    releaseAdapter.resolve();
+    await engine.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, {
+    workerHarness: 'antigravity', role: '修改', taskPrompt: '宽限期写锁', mode: 'workspace_write', useWorktree: false,
+  });
+  await started.promise;
+  const cancelled = await engine.cancelSessionTask(sessionId, task.id);
+  assert.equal(cancelled.task.status, 'cancelled');
+  assert.equal(releases, 0, '未确认退出时不能释放写锁');
+
+  let acquired = false;
+  const next = lock.acquireWorker(realpathSync(root), otherSession, 'next-task').then(release => {
+    acquired = true;
+    release();
+  });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(acquired, false, '适配器尚未退出时后继写任务不能取得锁');
+  releaseAdapter.resolve();
+  await next;
+  assert.equal(acquired, true);
+});
+
 test('工作区自动与只读模式下编排子任务执行 Test-Path node_modules 直接放行不弹窗', { timeout: 10_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-test-path-orchestrator-'));
   const data = join(home, 'data');

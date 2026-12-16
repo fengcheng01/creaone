@@ -17,7 +17,7 @@ type State = {
   waiters: Waiter[];
 };
 
-const busy = () => new ApiError(40301, '该工作区已有进行中的写入、轮次或回滚操作');
+const busy = () => new ApiError(40301, '该工作区已有进行中的写入、轮次、回滚或尚未确认退出的停止任务');
 
 /**
  * 协调直接写入同一工作区的会话和 Worker。普通会话持有外层写入权时，

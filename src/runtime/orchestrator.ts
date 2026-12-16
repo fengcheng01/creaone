@@ -431,6 +431,8 @@ export class OrchestratorEngine {
       idleTimeout.resume();
     };
     let releaseWorkspaceLock: (() => void) | undefined;
+    let adapterRun: Promise<void> | undefined;
+    let unconfirmedAdapter = false;
     try {
       const preset = workerHarness.startsWith('acp-') ? this.store.customAcpHarnesses()[workerHarness]?.presetId : undefined;
       island?.upsertTask(id, workerHarness, role, work.cwd, preset);
@@ -611,13 +613,14 @@ export class OrchestratorEngine {
           }
         }
       };
-      const adapterRun = Promise.resolve().then(() => this.options.usage
+      adapterRun = Promise.resolve().then(() => this.options.usage
         ? this.options.usage.track({ sessionId, turnId }, false, runWithUsage)
         : runWithUsage());
       adapterRun.catch(() => {});
       try {
         await new Promise<void>((resolve, reject) => {
           let graceTimer: NodeJS.Timeout | undefined;
+          let adapterSettled = false;
           const finish = (error?: unknown) => {
             clearTimeout(graceTimer);
             signal.removeEventListener('abort', onAbort);
@@ -630,12 +633,17 @@ export class OrchestratorEngine {
               finish(abortError);
               return;
             }
-            graceTimer = setTimeout(() => finish(abortError), workerAbortGraceMs);
+            graceTimer = setTimeout(() => {
+              // 适配器在宽限期内没有确认退出时，任务状态可以立即结束供用户操作，
+              // 但它可能仍持有进程或文件句柄，写锁必须等到真实退出后才能释放。
+              if (!adapterSettled) unconfirmedAdapter = true;
+              finish(abortError);
+            }, workerAbortGraceMs);
             graceTimer.unref();
           };
           if (signal.aborted) onAbort();
           else signal.addEventListener('abort', onAbort, { once: true });
-          adapterRun.then(() => finish(), error => finish(error));
+          adapterRun!.then(() => { adapterSettled = true; finish(); }, error => { adapterSettled = true; finish(error); });
         });
       } finally {
         disposeWatchdogs();
@@ -665,7 +673,18 @@ export class OrchestratorEngine {
       disposeWatchdogs();
       finishTrace('error');
       let cleanupError: unknown;
-      try { await this.remove(work.task, work.repo); } catch (failure) { cleanupError = failure; }
+      // 未确认退出的适配器可能仍在工作树内写入。先保留工作树，待其真正结束后再清理。
+      if (!unconfirmedAdapter) {
+        try { await this.remove(work.task, work.repo); } catch (failure) { cleanupError = failure; }
+      } else if (work.task.worktreePath && adapterRun) {
+        const task = work.task;
+        void adapterRun.then(async () => {
+          try {
+            await this.remove(task, work.repo);
+            this.store.updateAgentTask(task.id, clearedWorktree);
+          } catch { /* 工作树保留供恢复或人工清理 */ }
+        }).catch(() => {});
+      }
       const timedOut = Boolean(timeoutReason);
       try {
         this.complete(work, { status: !timedOut && signal.aborted ? 'cancelled' : 'failed',
@@ -677,6 +696,13 @@ export class OrchestratorEngine {
         throw work.persistenceError;
       }
     } finally {
+      if (unconfirmedAdapter && releaseWorkspaceLock) {
+        const release = releaseWorkspaceLock;
+        releaseWorkspaceLock = undefined;
+        // 不把未确认退出当成已释放。适配器真正结束后自动解锁；若一直不结束，
+        // 后续写任务会收到工作区仍被占用的提示，而不会与其并行写入。
+        void adapterRun?.then(release, release);
+      }
       releaseWorkspaceLock?.();
     }
   }
