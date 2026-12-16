@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deliverableContentUrl, deliverableFileRevision } from '../common/deliverable.ts';
+import { deliverableFileRevision } from '../common/deliverable.ts';
 import { createKeychain } from '../electron/keychain.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 
@@ -42,14 +42,17 @@ test('视频产物经会话授权流式读取，支持 Range 拖动并隔离其�
     name: '视频项目', kind: 'coding', rootPath: project,
   });
   const { id: sessionId } = await api('/sessions', 'POST', { workspaceId });
-  const media = (path, token = runtime.config.token, revision = deliverableFileRevision(statSync(path))) => deliverableContentUrl(
-    runtime.config.baseUrl,
-    token,
-    sessionId,
-    path,
-    revision,
-  );
-  const url = media(video);
+  const issue = (path, revision = deliverableFileRevision(statSync(path)), owner = sessionId) =>
+    request('/sessions/' + owner + '/previews', 'POST', {
+      resources: [{ kind: 'deliverable', path, revision }]
+    });
+  const media = async (...args) => {
+    const response = await issue(...args);
+    const payload = await response.json();
+    assert.equal(payload.code, 0, payload.message);
+    return new URL(payload.data.tickets[0].url, runtime.config.baseUrl).toString();
+  };
+  const url = await media(video);
 
   const full = await fetch(url, { signal: AbortSignal.timeout(10_000) });
   assert.equal(full.status, 200);
@@ -108,15 +111,22 @@ test('视频产物经会话授权流式读取，支持 Range 拖动并隔离其�
   assert.equal(head.headers.get('Content-Length'), String(bytes.length));
   assert.equal((await head.arrayBuffer()).byteLength, 0);
 
-  const wrongToken = await fetch(media(video, 'wrong-token'), { signal: AbortSignal.timeout(10_000) });
-  assert.equal(wrongToken.status, 401);
-  const noToken = await fetch(media(video, ''), { signal: AbortSignal.timeout(10_000) });
+  const legacy = new URL(runtime.config.baseUrl + '/sessions/' + sessionId + '/deliverable');
+  legacy.searchParams.set('path', video);
+  legacy.searchParams.set('v', deliverableFileRevision(statSync(video)));
+  legacy.searchParams.set('token', runtime.config.token);
+  const legacyQueryToken = await fetch(legacy, { signal: AbortSignal.timeout(10_000) });
+  assert.equal(legacyQueryToken.status, 401);
+  const noToken = await fetch(legacy.origin + legacy.pathname + '?path=' + encodeURIComponent(video), {
+    signal: AbortSignal.timeout(10_000),
+  });
   assert.equal(noToken.status, 401);
 
-  const nonVideo = await fetch(media(note), { signal: AbortSignal.timeout(10_000) });
+  const nonVideo = await issue(note);
   assert.equal(nonVideo.status, 400);
   assert.equal((await nonVideo.json()).code, 40001);
 
+  const oldRevision = deliverableFileRevision(statSync(video));
   const replacement = Buffer.from('ABCDEFGHIJKLMNOP');
   writeFileSync(video, replacement);
   const staleRange = await fetch(url, {
@@ -125,7 +135,10 @@ test('视频产物经会话授权流式读取，支持 Range 拖动并隔离其�
   });
   assert.equal(staleRange.status, 409);
   assert.equal((await staleRange.json()).code, 40901);
-  const freshUrl = media(video);
+  const staleRevision = await issue(video, oldRevision);
+  assert.equal(staleRevision.status, 409);
+  assert.equal((await staleRevision.json()).code, 40901);
+  const freshUrl = await media(video);
   assert.notEqual(freshUrl, url);
   const freshRange = await fetch(freshUrl, {
     headers: { Range: 'bytes=2-5' },
@@ -133,12 +146,7 @@ test('视频产物经会话授权流式读取，支持 Range 拖动并隔离其�
   });
   assert.equal(freshRange.status, 206);
   assert.equal(Buffer.from(await freshRange.arrayBuffer()).toString(), 'CDEF');
-  const missingVersion = await fetch(deliverableContentUrl(
-    runtime.config.baseUrl,
-    runtime.config.token,
-    sessionId,
-    video,
-  ), { signal: AbortSignal.timeout(10_000) });
+  const missingVersion = await request('/sessions/' + sessionId + '/deliverable?path=' + encodeURIComponent(video));
   assert.equal(missingVersion.status, 400);
   assert.equal((await missingVersion.json()).code, 40001);
 
@@ -148,12 +156,7 @@ test('视频产物经会话授权流式读取，支持 Range 拖动并隔离其�
   mkdirSync(firstExport, { recursive: true });
   const privateVideo = join(firstExport, 'private.mp4');
   writeFileSync(privateVideo, bytes);
-  const denied = await fetch(deliverableContentUrl(
-    runtime.config.baseUrl,
-    runtime.config.token,
-    secondPersonal.id,
-    privateVideo,
-  ), { signal: AbortSignal.timeout(10_000) });
+  const denied = await issue(privateVideo, deliverableFileRevision(statSync(privateVideo)), secondPersonal.id);
   assert.equal(denied.status, 403);
   assert.equal((await denied.json()).code, 40301);
 });

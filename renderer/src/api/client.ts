@@ -1,6 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
 import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
-import { deliverableContentUrl } from "../../../common/deliverable.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -71,6 +70,8 @@ import type {
   OrchestrationProfile,
   OrchestrationProfilePatch,
   PendingApprovalRecord,
+  PreviewResource,
+  PreviewTicketResult,
   ProjectActionEnvironmentCheck,
   ResolveApprovalInput,
   ResolveApprovalResult,
@@ -149,6 +150,7 @@ import type {
   WorktreeReadyPayload
 } from "../types/contract";
 import { INCREMENTAL_STREAM_EVENTS } from "../utils/streamBatch.ts";
+import { SseFrameParser } from "../utils/sseParser.ts";
 
 const DEV_STORAGE_KEY = "creaone.devRuntimeConfig";
 
@@ -262,16 +264,16 @@ class CreaOneApiClient {
     return this.config.baseUrl;
   }
 
-  /** 构造会话附件预览 URL（自动对路径参数与 token 进行 URL 编码） */
-  public attachmentUrl(sessionId: string, attachmentId: string): string {
-    if (!this.config.baseUrl || !sessionId || !attachmentId) return "";
-    const tokenParam = this.config.token ? `?token=${encodeURIComponent(this.config.token)}` : "";
-    return `${this.config.baseUrl}/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}${tokenParam}`;
-  }
-
-  /** 构造会话内视频产物的授权流式 URL，供原生 video 元素直接播放。 */
-  public deliverableUrl(sessionId: string, path: string, revision?: string): string {
-    return deliverableContentUrl(this.config.baseUrl, this.config.token, sessionId, path, revision);
+  /** 用已鉴权接口换取绑定会话、资源和版本的短时只读票据。 */
+  public async previewTickets(sessionId: string, resources: PreviewResource[]): Promise<PreviewTicketResult[]> {
+    const result = await this.request<{ tickets: PreviewTicketResult[] }>(
+      `/sessions/${encodeURIComponent(sessionId)}/previews`,
+      { method: "POST", body: JSON.stringify({ resources }) }
+    );
+    return result.tickets.map(ticket => ({
+      ...ticket,
+      url: ticket.url.startsWith("/") ? new URL(ticket.url, this.config.baseUrl).toString() : ticket.url
+    }));
   }
 
   /** 发起 REST 请求并校验契约响应包装 */
@@ -1344,7 +1346,7 @@ class CreaOneApiClient {
     }
   ): () => void {
     let closed = false;
-    let source: EventSource | null = null;
+    let controller: AbortController | null = null;
     let reconnectTimer: number | null = null;
     let attempt = 0;
     let lastEventId = "";
@@ -1357,91 +1359,116 @@ class CreaOneApiClient {
       }
     };
 
+    const bindings = new Map<string, (payload: unknown) => void>();
+    const bind = <K extends keyof StreamEvents,>(eventName: K, cb?: (payload: StreamEvents[K]) => void) => {
+      if (cb) bindings.set(eventName, payload => cb(payload as StreamEvents[K]));
+    };
+    bind("queue_changed", handlers.onQueueChanged);
+    bind("user_message", handlers.onUserMessage);
+    bind("turn_instruction", handlers.onTurnInstruction);
+    bind("turn_started", handlers.onTurnStarted);
+    bind("harness_switched", handlers.onHarnessSwitched);
+    bind("harness_resume_fallback", handlers.onHarnessResumeFallback);
+    bind("checkpoint_created", handlers.onCheckpointCreated);
+    bind("text_delta", handlers.onTextDelta);
+    bind("reasoning_delta", handlers.onReasoningDelta);
+    bind("tool_call", handlers.onToolCall);
+    bind("tool_result", handlers.onToolResult);
+    bind("approval_required", handlers.onApprovalRequired);
+    bind("approval_resolved", handlers.onApprovalResolved);
+    bind("snapshot_created", handlers.onSnapshotCreated);
+    bind("session_title_updated", handlers.onSessionTitleUpdated);
+    bind("turn_completed", handlers.onTurnCompleted);
+    bind("turn_error", handlers.onTurnError);
+    bind("task_usage", handlers.onTaskUsage);
+    bind("turn_metrics", handlers.onTurnMetrics);
+    bind("session_compacted", handlers.onSessionCompacted);
+    bind("artifact_preview", handlers.onArtifactPreview);
+    bind("subagent_started", handlers.onSubagentStarted);
+    bind("subagent_completed", handlers.onSubagentCompleted);
+    bind("browser_state_updated", handlers.onBrowserStateUpdated);
+    bind("browser_handoff_required", handlers.onBrowserHandoffRequired);
+    bind("browser_handoff_resolved", handlers.onBrowserHandoffResolved);
+    bind("task_dispatched", handlers.onTaskDispatched);
+    bind("task_progress", handlers.onTaskProgress);
+    bind("task_completed", handlers.onTaskCompleted);
+    bind("worktree_ready", handlers.onWorktreeReady);
+    bind("task_merged", handlers.onTaskMerged);
+    bind("task_discarded", handlers.onTaskDiscarded);
+    bind("workflow_updated", handlers.onWorkflowUpdated);
+    bind("workflow_delta", handlers.onWorkflowDelta);
+
+    const consume = (eventName: string, raw: string, id: string | undefined) => {
+      if (closed) return;
+      if (eventName === "heartbeat") {
+        const payload = parseJson<SseHeartbeatPayload>(raw);
+        if (!payload) return;
+        if (id !== undefined || payload.replayGap) lastEventId = id ?? "";
+        handlers.beforeEvent?.("heartbeat");
+        handlers.onHeartbeat?.(payload);
+        return;
+      }
+      const key = eventName as keyof StreamEvents;
+      const data = parseJson<unknown>(raw);
+      if (!data) return;
+      if (id) {
+        if (lastEventId && Number(id) <= Number(lastEventId)) return;
+        lastEventId = id;
+      }
+      const callback = bindings.get(eventName);
+      if (!callback) return;
+      if (!INCREMENTAL_STREAM_EVENTS.has(key)) handlers.beforeEvent?.(key);
+      callback(data);
+    };
+
+    const scheduleReconnect = (failed: AbortController) => {
+      if (closed || controller !== failed) return;
+      controller = null;
+      attempt += 1;
+      handlers.onReconnect?.(attempt);
+      const delayMs = Math.min(1000 * Math.pow(1.6, attempt - 1), 10000);
+      reconnectTimer = window.setTimeout(connect, delayMs);
+    };
+
     const connect = () => {
       reconnectTimer = null;
       if (closed || !this.config.baseUrl) return;
       const query = new URLSearchParams();
-      if (this.config.token) query.set("token", this.config.token);
       query.set("view", "compact");
       if (lastEventId) query.set("after", lastEventId);
       const streamUrl = `${this.config.baseUrl}/sessions/${encodeURIComponent(sessionId)}/stream`;
-      const es = new EventSource(query.size ? `${streamUrl}?${query}` : streamUrl);
-      source = es;
-
-      es.onopen = () => {
-        if (closed || source !== es) return;
-        attempt = 0;
-        handlers.onOpen?.();
-      };
-
-      const bind = <K extends keyof StreamEvents,>(eventName: K, cb?: (payload: StreamEvents[K]) => void) => {
-        es.addEventListener(eventName, (ev) => {
-          if (closed || source !== es) return;
-          const { data: raw, lastEventId: id } = ev as MessageEvent<string>;
-          const data = parseJson<StreamEvents[K]>(raw);
-          if (!data) return;
-          if (id) {
-            if (lastEventId && Number(id) <= Number(lastEventId)) return;
-            lastEventId = id;
+      const current = new AbortController();
+      controller = current;
+      const headers = new Headers({ Accept: "text/event-stream" });
+      if (this.config.token) headers.set("Authorization", `Bearer ${this.config.token}`);
+      if (lastEventId) headers.set("Last-Event-ID", lastEventId);
+      void (async () => {
+        try {
+          const response = await fetch(query.size ? `${streamUrl}?${query}` : streamUrl,
+            { headers, cache: "no-store", signal: current.signal });
+          if (!response.ok || !response.body) throw new Error(`流连接失败（HTTP ${response.status}）`);
+          if (closed || controller !== current) return;
+          attempt = 0;
+          handlers.onOpen?.();
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          const parser = new SseFrameParser();
+          while (!closed && controller === current) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            for (const frame of parser.push(decoder.decode(value, { stream: true }))) {
+              consume(frame.event, frame.data, frame.id);
+            }
           }
-          if (!INCREMENTAL_STREAM_EVENTS.has(eventName)) handlers.beforeEvent?.(eventName);
-          cb?.(data);
-        });
-      };
-
-      bind("queue_changed", handlers.onQueueChanged);
-      bind("user_message", handlers.onUserMessage);
-      bind("turn_instruction", handlers.onTurnInstruction);
-      bind("turn_started", handlers.onTurnStarted);
-      bind("harness_switched", handlers.onHarnessSwitched);
-      bind("harness_resume_fallback", handlers.onHarnessResumeFallback);
-      bind("checkpoint_created", handlers.onCheckpointCreated);
-      bind("text_delta", handlers.onTextDelta);
-      bind("reasoning_delta", handlers.onReasoningDelta);
-      bind("tool_call", handlers.onToolCall);
-      bind("tool_result", handlers.onToolResult);
-      bind("approval_required", handlers.onApprovalRequired);
-      bind("approval_resolved", handlers.onApprovalResolved);
-      bind("snapshot_created", handlers.onSnapshotCreated);
-      bind("session_title_updated", handlers.onSessionTitleUpdated);
-      bind("turn_completed", handlers.onTurnCompleted);
-      bind("turn_error", handlers.onTurnError);
-      es.addEventListener("heartbeat", (ev) => {
-        if (closed || source !== es) return;
-        const { data: raw, lastEventId: id } = ev as MessageEvent<string>;
-        const payload = parseJson<SseHeartbeatPayload>(raw);
-        if (!payload) return;
-        if (id || payload.replayGap) lastEventId = id;
-        handlers.beforeEvent?.("heartbeat");
-        handlers.onHeartbeat?.(payload);
-      });
-      bind("task_usage", handlers.onTaskUsage);
-      bind("turn_metrics", handlers.onTurnMetrics);
-      bind("session_compacted", handlers.onSessionCompacted);
-      bind("artifact_preview", handlers.onArtifactPreview);
-      bind("subagent_started", handlers.onSubagentStarted);
-      bind("subagent_completed", handlers.onSubagentCompleted);
-      bind("browser_state_updated", handlers.onBrowserStateUpdated);
-      bind("browser_handoff_required", handlers.onBrowserHandoffRequired);
-      bind("browser_handoff_resolved", handlers.onBrowserHandoffResolved);
-      bind("task_dispatched", handlers.onTaskDispatched);
-      bind("task_progress", handlers.onTaskProgress);
-      bind("task_completed", handlers.onTaskCompleted);
-      bind("worktree_ready", handlers.onWorktreeReady);
-      bind("task_merged", handlers.onTaskMerged);
-      bind("task_discarded", handlers.onTaskDiscarded);
-      bind("workflow_updated", handlers.onWorkflowUpdated);
-      bind("workflow_delta", handlers.onWorkflowDelta);
-
-      es.onerror = () => {
-        if (closed || source !== es) return;
-        es.close();
-        source = null;
-        attempt += 1;
-        handlers.onReconnect?.(attempt);
-        const delayMs = Math.min(1000 * Math.pow(1.6, attempt - 1), 10000);
-        reconnectTimer = window.setTimeout(connect, delayMs);
-      };
+          for (const frame of parser.push(decoder.decode())) {
+            consume(frame.event, frame.data, frame.id);
+          }
+          if (!closed && controller === current) throw new Error("事件流已结束");
+        } catch (error) {
+          if (error instanceof Error && error.name === "AbortError" && (closed || controller !== current)) return;
+          scheduleReconnect(current);
+        }
+      })();
     };
 
     connect();
@@ -1449,7 +1476,8 @@ class CreaOneApiClient {
     return () => {
       closed = true;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
-      source?.close();
+      controller?.abort();
+      controller = null;
     };
   }
 }

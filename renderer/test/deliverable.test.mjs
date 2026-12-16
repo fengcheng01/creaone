@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileCategory, uniqueMoves } from '../src/utils/fileCatalog.ts';
-import { deliverableContentUrl, deliverablePath, deliverableVideoMime, resumeVideoTime } from '../../common/deliverable.ts';
+import { deliverablePath, deliverableVideoMime, resumeVideoTime } from '../../common/deliverable.ts';
 import { deliverableSelectionKey, nextDeliverableSelection } from '../src/utils/deliverableState.ts';
 
 test('将完整的文件名、路径和编码后的 Markdown 目标识别为产物', () => {
@@ -49,26 +49,15 @@ test('再次点击同一条代码引用也会生成新的预览标识，重置�
   });
 });
 
-test('视频产物识别常见内嵌格式并生成带会话授权的编码 URL', () => {
+test('视频产物识别常见内嵌格式，不构造携带通用令牌的媒体 URL', () => {
   assert.equal(deliverableVideoMime('D:\\项目\\演示 1&2.MP4'), 'video/mp4');
   assert.equal(deliverableVideoMime('exports/clip.m4v'), 'video/mp4');
   assert.equal(deliverableVideoMime('clip.webm'), 'video/webm');
   assert.equal(deliverableVideoMime('clip.mov'), 'video/quicktime');
   assert.equal(deliverableVideoMime('clip.mkv'), undefined);
   assert.equal(deliverableVideoMime('clip.mp3'), undefined);
-
-  const raw = deliverableContentUrl(
-    'http://127.0.0.1:47123/api/v1/',
-    'token&1',
-    'session/1',
-    'D:\\项目\\演示 1&2.mp4',
-    'mtime.ctime.ino'
-  );
-  const url = new URL(raw);
-  assert.equal(url.pathname, '/api/v1/sessions/session%2F1/deliverable');
-  assert.equal(url.searchParams.get('path'), 'D:\\项目\\演示 1&2.mp4');
-  assert.equal(url.searchParams.get('token'), 'token&1');
-  assert.equal(url.searchParams.get('v'), 'mtime.ctime.ino');
+  const common = readFileSync(new URL('../../common/deliverable.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(common, /deliverableContentUrl|query\.set\(["']token/u);
 });
 
 test('视频重试先清掉旧地址并重新请求文件预览信息', () => {
@@ -77,7 +66,8 @@ test('视频重试先清掉旧地址并重新请求文件预览信息', () => {
   const retryBlock = source.slice(Math.max(0, retryAt - 400), retryAt + 300);
   assert.match(retryBlock, /setInfo\(undefined\)/u);
   assert.match(retryBlock, /setRetry\(value => value \+ 1\)/u);
-  assert.match(source, /deliverableUrl\(file\.sessionId, info\.path, info\.revision\)/u);
+  assert.match(source, /useDeliverablePreviewUrl/u);
+  assert.doesNotMatch(source, /deliverableUrl\(/u);
   assert.match(source, /key=\{`\$\{info\.path\}:\$\{info\.revision\}:\$\{videoAttempt\}`\}/u);
 });
 

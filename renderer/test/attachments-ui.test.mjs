@@ -159,27 +159,36 @@ test("resolveWorkspaceRelative 正确解析 Windows 与 POSIX 相对路径并拦
   assert.equal(resolveWorkspaceRelative("C:\\Users\\a\\b.png", null), null);
 });
 
-test("apiClient.attachmentUrl 正确拼接会话附件预览路径并对 token 与参数进行 URL 编码", () => {
+test("附件预览先通过鉴权接口换取短时票据，不在资源 URL 中携带通用令牌", async (t) => {
   apiClient.setConfig({
-    baseUrl: "http://127.0.0.1:47123",
+    baseUrl: "http://127.0.0.1:47123/api/v1",
     token: "tok+a/b=c&x?y z"
   });
-  const url = apiClient.attachmentUrl("sess-01", "aabbccddeeff001122334455");
-  assert.equal(
-    url,
-    "http://127.0.0.1:47123/api/v1/sessions/sess-01/attachments/aabbccddeeff001122334455?token=tok%2Ba%2Fb%3Dc%26x%3Fy%20z"
-  );
+  t.after(() => apiClient.setConfig({ baseUrl: "", token: "" }));
+  let seen;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    seen = { url: String(url), init };
+    return new Response(JSON.stringify({
+      code: 0,
+      data: { tickets: [{ url: "/api/v1/previews/ticket-1", expiresAt: "2026-12-16T12:00:00.000Z" }] }
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  });
 
-  // 无 token 时不拼接多余 ?token=
-  apiClient.setConfig({ baseUrl: "http://127.0.0.1:47123/api/v1/", token: "" });
-  assert.equal(
-    apiClient.attachmentUrl("sess-01", "aabbccddeeff001122334455"),
-    "http://127.0.0.1:47123/api/v1/sessions/sess-01/attachments/aabbccddeeff001122334455"
-  );
-
-  // 缺参返回空串
-  assert.equal(apiClient.attachmentUrl("", "aabbccddeeff001122334455"), "");
-  assert.equal(apiClient.attachmentUrl("sess-01", ""), "");
+  const tickets = await apiClient.previewTickets("sess/01", [
+    { kind: "attachment", attachmentId: "aabbccddeeff001122334455" }
+  ]);
+  assert.equal(seen.url, "http://127.0.0.1:47123/api/v1/sessions/sess%2F01/previews");
+  assert.equal(seen.init.method, "POST");
+  assert.equal(new Headers(seen.init.headers).get("Authorization"), "Bearer tok+a/b=c&x?y z");
+  assert.deepEqual(JSON.parse(seen.init.body), {
+    resources: [{ kind: "attachment", attachmentId: "aabbccddeeff001122334455" }]
+  });
+  assert.deepEqual(tickets, [{
+    url: "http://127.0.0.1:47123/api/v1/previews/ticket-1",
+    expiresAt: "2026-12-16T12:00:00.000Z"
+  }]);
+  assert.equal("attachmentUrl" in apiClient, false);
+  assert.equal("deliverableUrl" in apiClient, false);
 });
 
 test("draftsToAttachmentInputs 与 isServerAttachmentId 正确映射就绪附件", () => {

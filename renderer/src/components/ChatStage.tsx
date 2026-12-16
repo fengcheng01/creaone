@@ -117,6 +117,7 @@ import {
   summarizeToolArgs
 } from "../utils/chatUi";
 import { collectOrphanPendingApprovals } from "../utils/approvals";
+import { useAttachmentPreviewUrls } from "../hooks/usePreviewTickets";
 import {
   hasAgentTaskDiffFiles,
   isAgentTaskActive,
@@ -1419,6 +1420,19 @@ export const ChatStage: React.FC = () => {
 
   const chatEntries = useMemo(() => history.pages.length
     ? history.pages.flat().concat(liveEntries) : liveEntries, [history.pages, liveEntries]);
+  const serverImageIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const entry of chatEntries) {
+      for (const attachment of entry.attachments ?? []) {
+        if (attachment.kind === "image" && isServerAttachmentId(attachment.id)) ids.add(attachment.id);
+      }
+    }
+    for (const attachment of attachments) {
+      if (attachment.kind === "image" && isServerAttachmentId(attachment.id)) ids.add(attachment.id);
+    }
+    return [...ids];
+  }, [chatEntries, attachments]);
+  const attachmentImageUrls = useAttachmentPreviewUrls(activeSession?.id, serverImageIds);
   const [record, setRecord] = useState<{ task: typeof sourceTask; entries: ChatEntry[]; error?: string }>();
   useEffect(() => {
     if (!sourceTask) { setRecord(undefined); return; }
@@ -1514,8 +1528,9 @@ export const ChatStage: React.FC = () => {
   );
 
   const resolveAttachmentImageUrl = useCallback(
-    (sessionId: string, attachmentId: string) => apiClient.attachmentUrl(sessionId, attachmentId),
-    []
+    (sessionId: string, attachmentId: string) =>
+      sessionId === activeSession?.id ? attachmentImageUrls[attachmentId] ?? "" : "",
+    [activeSession?.id, attachmentImageUrls]
   );
 
   const handleOpenLightbox = useCallback((images: LightboxImageItem[], initialIndex: number) => {
@@ -1532,7 +1547,7 @@ export const ChatStage: React.FC = () => {
         const src =
           item.previewUrl ||
           (activeSession?.id && isServerAttachmentId(item.id)
-            ? apiClient.attachmentUrl(activeSession.id, item.id)
+            ? attachmentImageUrls[item.id] ?? ""
             : "");
         if (!src) continue;
         if (item.id === target.id) {
@@ -1551,7 +1566,7 @@ export const ChatStage: React.FC = () => {
         setLightboxState({ images: readyImages, initialIndex: targetIdx });
       }
     },
-    [activeSession?.id, attachments]
+    [activeSession?.id, attachmentImageUrls, attachments]
   );
 
   /** 将会话多 Agent 任务按 parentTurnId 归类（无匹配 turnId 的归入汇总区） */
@@ -2247,7 +2262,7 @@ export const ChatStage: React.FC = () => {
           att.kind === "image"
             ? att.previewUrl ||
               (activeSession?.id && isServerAttachmentId(att.id)
-                ? apiClient.attachmentUrl(activeSession.id, att.id)
+                ? attachmentImageUrls[att.id]
                 : undefined)
             : undefined,
         status: "ready"
@@ -3001,7 +3016,7 @@ export const ChatStage: React.FC = () => {
                   att.kind === "image"
                     ? att.previewUrl ||
                       (activeSession?.id && isServerAttachmentId(att.id)
-                        ? apiClient.attachmentUrl(activeSession.id, att.id)
+                        ? attachmentImageUrls[att.id]
                         : undefined)
                     : undefined;
                 return (

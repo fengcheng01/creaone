@@ -28,6 +28,7 @@ export type {
   OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole, OrchestrationPreset,
   OrchestrationProfile, OrchestrationProfilePatch, OrchestrationRoleConfig, OrchestrationRoleId,
   PendingApprovalRecord, PermissionMode, ProjectActionEnvironmentCheck, ProjectActionId,
+  PreviewResource, PreviewTicketResult,
   ProjectActionPresetSummary, ProjectActionResult, ProjectActionStatus, ProjectActionTestStats,
   ReasoningLevel, ResolveBrowserHandoffInput, RevertCheckpointInput, RevertCheckpointResult,
   ReviewChecklistPayload, RightTabType, RuntimeConfig, SaveWorkspaceProjectActionsInput, SceneConfig,

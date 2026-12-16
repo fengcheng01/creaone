@@ -40,21 +40,6 @@ export function resumeVideoTime(saved: number, duration: number): number {
   return Math.min(saved, Math.max(0, duration - 0.1));
 }
 
-export function deliverableContentUrl(
-  baseUrl: string,
-  token: string,
-  sessionId: string,
-  path: string,
-  revision?: string
-): string {
-  const base = baseUrl.trim().replace(/\/+$/u, "");
-  if (!base || !sessionId || !path) return "";
-  const query = new URLSearchParams({ path });
-  if (token) query.set("token", token);
-  if (revision !== undefined) query.set("v", revision);
-  return `${base}/sessions/${encodeURIComponent(sessionId)}/deliverable?${query.toString()}`;
-}
-
 export function deliverablePath(value: string, link = false): string | undefined {
   if (!value || value.length > 4096) return;
   let path = value.trim();

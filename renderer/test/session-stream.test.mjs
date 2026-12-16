@@ -4,29 +4,41 @@ import { apiClient } from "../src/api/client.ts";
 import { preserveStreamingTurns } from "../src/utils/harness.ts";
 import { applyStreamBatches, createStreamBatcher } from "../src/utils/streamBatch.ts";
 
-test("会话流用最后收到的 ID 重连，忽略重复帧并在缓冲缺口重置游标", (t) => {
-  const sources = [];
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function installStreamFetch(t) {
+  const connections = [];
+  const encoder = new TextEncoder();
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    let controller;
+    const body = new ReadableStream({
+      start(value) { controller = value; }
+    });
+    const connection = {
+      url: new URL(String(input)),
+      headers: new Headers(init.headers),
+      push(event, id, payload) {
+        controller.enqueue(encoder.encode(
+          `event: ${event}\n${id === undefined ? "" : `id: ${id}\n`}data: ${JSON.stringify(payload)}\n\n`
+        ));
+      },
+      close() { controller.close(); }
+    };
+    connections.push(connection);
+    return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+  });
+  return connections;
+}
+
+test("会话流用请求头鉴权和最后收到的 ID 重连，忽略重复帧并在缓冲缺口重置游标", async (t) => {
   let reconnect;
-  class Source extends EventTarget {
-    constructor(url) {
-      super();
-      this.url = new URL(url);
-      sources.push(this);
-    }
-    close() {}
-    send(type, lastEventId, payload) {
-      this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(payload), lastEventId }));
-    }
-  }
+  const connections = installStreamFetch(t);
   t.mock.method(globalThis, "setTimeout", (callback) => { reconnect = callback; return 1; });
   t.mock.method(globalThis, "clearTimeout", () => {});
-  const originalEventSource = globalThis.EventSource;
-  let unsubscribe;
-  globalThis.EventSource = Source;
   globalThis.window = globalThis;
+  let unsubscribe;
   t.after(() => {
     unsubscribe?.();
-    globalThis.EventSource = originalEventSource;
     delete globalThis.window;
     apiClient.setConfig({ baseUrl: "", token: "" });
   });
@@ -34,22 +46,31 @@ test("会话流用最后收到的 ID 重连，忽略重复帧并在缓冲缺口�
   apiClient.setConfig({ baseUrl: "http://localhost:47123", token: "a+b" });
   const deltas = [];
   unsubscribe = apiClient.subscribeSessionStream("session", { onTextDelta: (p) => deltas.push(p.delta) });
-  const [first] = sources;
+  await flush();
+  const [first] = connections;
+  assert.equal(first.url.searchParams.get("token"), null);
+  assert.equal(first.url.searchParams.get("view"), "compact");
   assert.equal(first.url.searchParams.get("after"), null);
-  first.send("heartbeat", "0", { ts: 1 });
-  first.send("text_delta", "2", { delta: "甲" });
-  first.send("turn_metrics", "3", {});
-  first.onerror();
+  assert.equal(first.headers.get("Authorization"), "Bearer a+b");
+  first.push("heartbeat", "0", { ts: 1 });
+  first.push("text_delta", "2", { delta: "甲" });
+  first.push("turn_metrics", "3", {});
+  first.close();
+  await flush();
+  await flush();
   reconnect();
+  await flush();
 
-  const second = sources[1];
-  assert.equal(second.url.searchParams.get("token"), "a+b");
+  const second = connections[1];
+  assert.equal(second.url.searchParams.get("token"), null);
   assert.equal(second.url.searchParams.get("after"), "3");
-  first.send("text_delta", "4", { delta: "旧连接" });
-  second.send("text_delta", "2", { delta: "重复" });
-  second.send("text_delta", "4", { delta: "乙" });
-  second.send("heartbeat", "", { ts: 2, replayGap: true });
-  second.send("text_delta", "1", { delta: "丙" });
+  assert.equal(second.headers.get("Authorization"), "Bearer a+b");
+  assert.equal(second.headers.get("Last-Event-ID"), "3");
+  second.push("text_delta", "2", { delta: "重复" });
+  second.push("text_delta", "4", { delta: "乙" });
+  second.push("heartbeat", "", { ts: 2, replayGap: true });
+  second.push("text_delta", "1", { delta: "丙" });
+  await flush();
   assert.deepEqual(deltas, ["甲", "乙", "丙"]);
 });
 
@@ -61,24 +82,10 @@ test("历史补拉保留进行中的增量，结束后以已保存的输出为�
   assert.deepEqual(preserveStreamingTurns([live], [finished]), [finished]);
 });
 
-test("非增量事件派发前先通知订阅方应用攒下的增量，增量事件之间不打断攒批", (t) => {
-  const sources = [];
-  class Source extends EventTarget {
-    constructor() {
-      super();
-      sources.push(this);
-    }
-    close() {}
-    send(type, payload) {
-      this.seq = (this.seq ?? 0) + 1;
-      this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(payload), lastEventId: String(this.seq) }));
-    }
-  }
-  const originalEventSource = globalThis.EventSource;
-  globalThis.EventSource = Source;
+test("非增量事件派发前先通知订阅方应用攒下的增量，增量事件之间不打断攒批", async (t) => {
+  const connections = installStreamFetch(t);
   globalThis.window = globalThis;
   t.after(() => {
-    globalThis.EventSource = originalEventSource;
     delete globalThis.window;
     apiClient.setConfig({ baseUrl: "", token: "" });
   });
@@ -104,17 +111,21 @@ test("非增量事件派发前先通知订阅方应用攒下的增量，增量�
   });
   t.after(unsubscribe);
 
-  const [source] = sources;
-  source.send("text_delta", { turnId: "t", delta: "甲" });
-  source.send("reasoning_delta", { turnId: "t", delta: "思" });
+  await flush();
+  const [source] = connections;
+  source.push("text_delta", "1", { turnId: "t", delta: "甲" });
+  source.push("reasoning_delta", "2", { turnId: "t", delta: "思" });
+  await flush();
   assert.deepEqual(before, [], "增量事件不触发提前应用");
   assert.equal(content, "");
 
-  source.send("tool_call", { callId: "c1" });
+  source.push("tool_call", "3", { callId: "c1" });
+  await flush();
   assert.deepEqual(before, ["tool_call"]);
   assert.equal(content, "甲");
-  source.send("turn_completed", {});
-  source.send("heartbeat", { ts: 1 });
+  source.push("turn_completed", "4", {});
+  source.push("heartbeat", "5", { ts: 1 });
+  await flush();
   assert.deepEqual(before, ["tool_call", "turn_completed", "heartbeat"]);
   assert.equal(seenAtCompletion, "甲");
 });

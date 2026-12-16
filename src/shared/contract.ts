@@ -829,6 +829,22 @@ export interface WorkflowPlanApproval {
   approvedAt: string;
 }
 
+export type PreviewResource =
+  | { kind: 'attachment'; attachmentId: string }
+  | { kind: 'deliverable'; path: string; revision: string };
+
+export interface PreviewTicketResult {
+  url: string;
+  expiresAt: string;
+}
+
+export const previewTicketsSchema = z.strictObject({
+  resources: z.array(z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('attachment'), attachmentId: z.string().min(1).max(128) }),
+    z.strictObject({ kind: z.literal('deliverable'), path: z.string().min(1).max(4096), revision: z.string().min(1).max(512) }),
+  ])).min(1).max(64),
+});
+
 /** 设置或清除单模型上下文窗口覆盖（tokens=0 清空恢复自动解析） */
 export const setModelContextWindowSchema = z.strictObject({
   providerId: id, modelId: label, tokens: z.number().int().min(0).max(MAX_CONTEXT_WINDOW_TOKENS),

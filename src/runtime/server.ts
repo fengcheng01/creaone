@@ -14,13 +14,13 @@ import { dataHome, fileInfo, isPortablePathSegment, resolveHostPath, sessionFile
 import {
   agentConfigPatchSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
   checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, desktopConfigPatchSchema, emptyBodySchema, mergeTaskSchema,
-  revertCheckpointSchema, saveWorkspaceProjectActionsSchema, setModelContextWindowSchema,
+  previewTicketsSchema, revertCheckpointSchema, saveWorkspaceProjectActionsSchema, setModelContextWindowSchema,
   maxAttachmentFileBytes, NATIVE_HARNESS, orchestrationPreflightSchema, orchestrationProfilePatchSchema, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
   updateCheckSchema, updateHarnessConfigSchema, updatePatchSchema, updateWorkflowGraphSchema, VERSION,
   workflowApproveSchema, workflowContinueSchema, workflowRetryStageSchema, workflowStartSchema, zipBytesLimit,
 } from '../shared/contract.ts';
 import type {
-  ApiResponse, ArtifactPreview, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, Publish, RuntimeConfig,
+  ApiResponse, ArtifactPreview, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, PreviewResource, Publish, RuntimeConfig,
   SessionStats, StreamEvents, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
 } from '../shared/contract.ts';
 import {
@@ -310,6 +310,27 @@ export async function startRuntime({
   let mutations = 0;
   let storageCleanupPending = false;
   const attachments = new AttachmentStore(home);
+  const previewTickets = new Map<string, { sessionId: string; resource: PreviewResource; expiresAt: number }>();
+  const previewTicketTtlMs = 10 * 60_000;
+  const issuePreviewTicket = (sessionId: string, resource: PreviewResource) => {
+    const now = Date.now();
+    for (const [token, ticket] of previewTickets) if (ticket.expiresAt <= now) previewTickets.delete(token);
+    while (previewTickets.size >= 2_048) previewTickets.delete(previewTickets.keys().next().value!);
+    if (resource.kind === 'attachment') {
+      const meta = attachments.readMeta(sessionId, resource.attachmentId);
+      if (meta.kind !== 'image') throw new ApiError(40001, '仅支持为图片附件签发预览票据');
+    } else {
+      const file = resolveDeliverable(store, home, sessionId, resource.path);
+      if (!deliverableVideoMime(file.target)) throw new ApiError(40001, '仅支持在应用内预览视频文件');
+      if (resource.revision !== deliverableFileRevision(file.stat)) {
+        throw new ApiError(40901, '视频文件已变动，请重新获取预览');
+      }
+    }
+    const token = randomBytes(24).toString('base64url');
+    const expiresAt = now + previewTicketTtlMs;
+    previewTickets.set(token, { sessionId, resource, expiresAt });
+    return { url: prefix + '/previews/' + token, expiresAt: new Date(expiresAt).toISOString() };
+  };
   const streams = new EventStreams();
   const activityListeners = new Set<(change: ActivityChange) => void>();
   const taskResults = new TaskResultTracker();
@@ -742,6 +763,9 @@ export async function startRuntime({
     const attachmentPreview = method === 'GET' && resource === 'sessions' && count === 4 && action === 'attachments';
     const deliverablePreview = (method === 'GET' || method === 'HEAD') &&
       resource === 'sessions' && count === 3 && action === 'deliverable';
+    const previewTicket = (method === 'GET' || method === 'HEAD') && resource === 'previews' && count === 2;
+    const ticketRecord = previewTicket && id ? previewTickets.get(id) : undefined;
+    const ticketValid = Boolean(ticketRecord && ticketRecord.expiresAt > Date.now());
     if (method === 'OPTIONS' && origin && req.headers['access-control-request-method']) {
       if (req.headers['access-control-request-private-network'] === 'true') {
         res.setHeader('Access-Control-Allow-Private-Network', 'true');
@@ -752,12 +776,36 @@ export async function startRuntime({
       return;
     }
     const auth = /^Bearer (\S+)$/iu.exec(req.headers.authorization ?? '')?.[1];
-    if (!healthy && !validToken(token, auth) &&
-        !((streaming || attachmentPreview || deliverablePreview) && validToken(token, url.searchParams.get('token')))) {
+    if (!healthy && !validToken(token, auth) && !ticketValid) {
       throw new ApiError(40100, '运行时令牌无效');
     }
     if (healthy) return send(res, { status: 'ok', version, uptimeSec: Math.floor((Date.now() - started) / 1000) });
     if (shutdown.signal.aborted) throw new ApiError(50001, '运行时正在关闭');
+    if (previewTicket && id) {
+      if (!ticketRecord) throw new ApiError(40100, '预览票据无效或已失效');
+      if (!ticketValid) {
+        previewTickets.delete(id);
+        throw new ApiError(40100, '预览票据已过期，请重新打开预览');
+      }
+      const { sessionId, resource: target } = ticketRecord;
+      store.session(sessionId);
+      if (target.kind === 'attachment') {
+        const meta = attachments.readMeta(sessionId, target.attachmentId);
+        if (meta.kind !== 'image') throw new ApiError(40001, '仅支持预览图片附件');
+        const bytes = attachments.readBytes(sessionId, target.attachmentId, meta);
+        res.writeHead(200, {
+          'Content-Type': meta.mime, 'Content-Length': bytes.length,
+          'Cache-Control': 'private, max-age=' + Math.max(0, Math.floor((ticketRecord.expiresAt - Date.now()) / 1000)),
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(method === 'HEAD' ? undefined : bytes);
+        return;
+      }
+      const file = resolveDeliverable(store, home, sessionId, target.path);
+      const mime = deliverableVideoMime(file.target);
+      if (!mime) throw new ApiError(40001, '仅支持在应用内预览视频文件');
+      return serveDeliverableVideo(req, res, file, mime, target.revision);
+    }
 
     if (compacting && method !== 'GET') throw new ApiError(40901, '数据库正在整理，请稍后重试');
     if (resource === 'app' && id === 'storage' && count === 2 && method === 'GET') {
@@ -1114,6 +1162,11 @@ export async function startRuntime({
         if (action === 'diff') return send(res, diffDetail(store, id, nested, url.searchParams));
       }
       if (count === 3 && id) {
+        if (method === 'POST' && action === 'previews') {
+          store.session(id);
+          const input = await readBody(req, previewTicketsSchema);
+          return send(res, { tickets: input.resources.map(resource => issuePreviewTicket(id, resource)) });
+        }
         if (method === 'POST' && action === 'attachments') {
           store.session(id);
           const input = await readBody(req, schemas.attachmentUpload, maxAttachmentBodyBytes);
@@ -1741,6 +1794,7 @@ export async function startRuntime({
         clearTimeout(retentionTimer);
         sourceWarmup?.abort();
         streams.close();
+        previewTickets.clear();
         activityListeners.clear();
         const closed = new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
         server.closeAllConnections();

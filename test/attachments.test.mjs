@@ -55,10 +55,19 @@ test('附件上传、预览授权、跨会话隔离、重启与删除', async t 
 
   await runtime.close();
   runtime = await startRuntime({ host, home });
-  const image = await raw(path + '/' + id + '?token=' + encodeURIComponent(runtime.config.token), 'GET', undefined, false);
+  const legacy = await raw(path + '/' + id + '?token=' + encodeURIComponent(runtime.config.token), 'GET', undefined, false);
+  assert.equal(legacy.status, 401);
+  const tickets = await api('/sessions/' + first + '/previews', 'POST', {
+    resources: [{ kind: 'attachment', attachmentId: id }]
+  });
+  assert.equal(tickets.code, 0);
+  assert.match(tickets.data.tickets[0].url, /^\/api\/v1\/previews\//u);
+  const image = await fetch(new URL(tickets.data.tickets[0].url, runtime.config.baseUrl), {
+    signal: AbortSignal.timeout(10_000),
+  });
   assert.equal(image.status, 200);
   assert.equal(image.headers.get('Content-Type'), 'image/png');
-  assert.equal(image.headers.get('Cache-Control'), 'private, max-age=3600');
+  assert.match(image.headers.get('Cache-Control') ?? '', /^private, max-age=\d+$/u);
   assert.equal(image.headers.get('X-Content-Type-Options'), 'nosniff');
   assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from(png, 'base64'));
   assert.equal((await api('/sessions/' + first, 'DELETE')).code, 0);

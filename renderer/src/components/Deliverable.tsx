@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { AppWindow, ArrowLeft, File, FileArchive, FileText, FileVideo, FolderOpen, LocateFixed, PanelRightOpen, RefreshCw, X } from "lucide-react";
 import type { DeliverableAction, DeliverableInfo } from "../types/contract";
 import { deliverableVideoMime, resumeVideoTime } from "../../../common/deliverable";
-import { apiClient } from "../api/client";
+import { useDeliverablePreviewUrl } from "../hooks/usePreviewTickets";
 import { fileSize } from "../utils/fileCatalog";
 import { FileVersionPanel } from "./FileVersionPanel";
 import { useWorkbench } from "../stores/workbench";
@@ -176,9 +176,12 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
   const video = info?.video ?? deliverableVideoMime(name);
   const Icon = video ? FileVideo
     : /\.(exe|msi|dmg|pkg|zip|tar|gz|7z)$/iu.test(name) ? FileArchive : FileText;
-  const videoUrl = info?.video
-    ? apiClient.deliverableUrl(file.sessionId, info.path, info.revision)
-    : "";
+  const videoUrl = useDeliverablePreviewUrl(
+    file.sessionId,
+    info?.video ? info.path : undefined,
+    info?.video ? info.revision : undefined,
+    retry + videoAttempt
+  );
   const quoteToComposer = (selection: CodeQuoteSelection) => {
     const key = draftKeyForSession(file.sessionId);
     const result = appendCodeQuote(composerTextStore.getText(key), selection);
