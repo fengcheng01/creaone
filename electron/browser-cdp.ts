@@ -215,6 +215,7 @@ export type CollectedPageSnapshot = {
   text: string;
   viewportText: string;
   viewportOffset: number | null;
+  anchors: { offset: number; backendNodeId: number }[];
   capturedAt: string;
   includesValues: boolean;
   redactions: BrowserPageRedaction[];
@@ -422,6 +423,11 @@ export async function collectPageSnapshot(
   const captured = joinLimitedLines(lines, pageCaptureChars);
   const capturedChars = codePointLength(captured);
   const firstViewportOffset = viewportBlocks.length ? lineOffsets[viewportBlocks[0].index] : null;
+  const anchors: CollectedPageSnapshot['anchors'] = blocks.flatMap((block, index) => {
+    const offset = lineOffsets[index];
+    return block.backendNodeId !== undefined && offset < capturedChars
+      ? [{ offset, backendNodeId: block.backendNodeId }] : [];
+  });
   const headings: BrowserPageHeading[] = [];
   const seenHeadings = new Set<string>();
   for (const [index, block] of blocks.entries()) {
@@ -458,6 +464,7 @@ export async function collectPageSnapshot(
     text: captured,
     viewportText: joinLimitedLines(viewportLines, viewportCaptureChars),
     viewportOffset: firstViewportOffset !== null && firstViewportOffset < capturedChars ? firstViewportOffset : null,
+    anchors,
     capturedAt: new Date().toISOString(),
     includesValues: includeValues,
     redactions,
@@ -466,6 +473,26 @@ export async function collectPageSnapshot(
     headings,
     links,
   };
+}
+
+export async function scrollSnapshotIntoView(
+  send: SendCommand,
+  snapshot: Pick<CollectedPageSnapshot, 'text' | 'anchors'>,
+  offset: number,
+) {
+  const textLength = codePointLength(snapshot.text);
+  if (!Number.isInteger(offset) || offset < 0 || offset >= textLength) {
+    throw new ApiError(40001, '正文偏移超出当前快照范围，请重新读取网页');
+  }
+  let anchor: CollectedPageSnapshot['anchors'][number] | undefined;
+  for (let index = snapshot.anchors.length - 1; index >= 0; index--) {
+    if (snapshot.anchors[index].offset <= offset) {
+      anchor = snapshot.anchors[index];
+      break;
+    }
+  }
+  if (!anchor) throw new ApiError(40001, '该正文位置不在当前快照的可滚动范围内，请重新读取网页');
+  await send('DOM.scrollIntoViewIfNeeded', { backendNodeId: anchor.backendNodeId });
 }
 
 export function pageContentFromSnapshot(

@@ -114,6 +114,10 @@ export const browserReadSchema = z.object({
   '继续读取正文需要提供第一次读取返回的 snapshotId')
   .refine(input => input.matchOffset === undefined || input.query !== undefined,
     '分页查看匹配项需要同时提供 query');
+export const browserScrollToSchema = z.object({
+  snapshotId: id,
+  offset: z.number().int().min(0).max(1_000_000),
+}).strict();
 export const browserActSchema = z.object({
   observationId: id, action: browserAction, targetId: id.optional(),
   text: z.string().max(32_768).optional(), key: z.string().min(1).max(32).optional(),
@@ -1260,6 +1264,7 @@ export type BrowserHandoffAction = z.infer<typeof handoffAction>;
 export type OpenBrowserInput = z.input<typeof browserOpenSchema>;
 export type ObserveBrowserInput = z.input<typeof browserObserveSchema>;
 export type ReadBrowserInput = z.input<typeof browserReadSchema>;
+export type ScrollToBrowserInput = z.input<typeof browserScrollToSchema>;
 export type SetBrowserVisibilityInput = z.input<typeof browserVisibilitySchema>;
 export type ResolveBrowserHandoffInput = z.input<typeof browserResolveSchema>;
 
@@ -1350,6 +1355,7 @@ export interface BrowserHostBridge {
     snapshotId?: string; offset?: number; maxChars?: number; query?: string; matchOffset?: number;
     includeValues?: boolean;
   }): Promise<BrowserPageContent>;
+  scrollTo(sessionId: string, mode: BrowserMode, options: { snapshotId: string; offset: number }): Promise<BrowserSessionState>;
   act(sessionId: string, mode: BrowserMode, action: BrowserAction): Promise<BrowserSessionState>;
   setVisibility(sessionId: string, mode: BrowserMode, visible: boolean): Promise<BrowserSessionState>;
   requestHumanHandoff(sessionId: string, mode: BrowserMode): Promise<BrowserSessionState>;

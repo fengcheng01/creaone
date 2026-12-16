@@ -6,7 +6,7 @@ import type { BrowserHostBridge, BrowserMode, BrowserSessionState } from '../src
 import { ApiError, staleObservation } from '../src/shared/errors.ts';
 import {
   captureScreenshot, collectPageSnapshot, collectTargets, detectChallenge, dispatchBrowserAction,
-  pageContentFromSnapshot, urlChallenge,
+  pageContentFromSnapshot, scrollSnapshotIntoView, urlChallenge,
 } from './browser-cdp.ts';
 import type { BrowserTarget, CollectedPageSnapshot, SendCommand } from './browser-cdp.ts';
 import {
@@ -373,6 +373,37 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
         const snapshotId = randomUUID();
         entry.readSnapshot = { id: snapshotId, createdAt: Date.now(), value: snapshot };
         return pageContentFromSnapshot(snapshot, options, snapshotId);
+      });
+    },
+    async scrollTo(id, mode, options) {
+      const entry = windows.get(id)?.get(mode);
+      if (!entry || !pageUrl(entry)) throw new ApiError(40001, '请先打开工作浏览器网页');
+      return operate(entry, async () => {
+        const blocked = takeBlockedWindow(entry);
+        if (blocked) throw blocked;
+        const cached = entry.readSnapshot;
+        const expired = cached && Date.now() - cached.createdAt > readSnapshotTtlMs;
+        if (!cached || cached.id !== options.snapshotId || expired) {
+          if (cached?.id === options.snapshotId) clearReadSnapshot(entry);
+          throw new ApiError(40901, '页面正文快照已失效，请从 offset 0 重新读取');
+        }
+        const revision = entry.revision;
+        const send = command(entry, revision);
+        await challenge(entry, send);
+        if (entry.reason) throw new ApiError(40302, entry.reason);
+        try {
+          await scrollSnapshotIntoView(send, cached.value, options.offset);
+        } catch (error) {
+          if (error instanceof ApiError) throw error;
+          clearReadSnapshot(entry);
+          entry.observation = undefined;
+          throw new ApiError(40001, '原正文位置已变化，请重新读取网页');
+        }
+        if (entry.revision !== revision) throw new ApiError(40901, '页面已变化，请重新读取网页');
+        const lateBlocked = takeBlockedWindow(entry);
+        if (lateBlocked) throw lateBlocked;
+        entry.observation = undefined;
+        return state(id, mode, entry);
       });
     },
     async act(id, mode, input) {

@@ -129,6 +129,24 @@ export class BrowserManager {
     }
   }
 
+  async scrollTo(id: string, scope: BrowserToolScope, options: { snapshotId: string; offset: number }) {
+    const handoffReason = this.context(id).state.handoffReason;
+    if (handoffReason) await this.handoff(scope, handoffReason);
+    const scroll = () => this.run(id, async context => {
+      scope.signal.throwIfAborted();
+      this.ensureAvailable(context);
+      this.update(context, withoutObservation(context.state), scope.turnId);
+      return this.update(context, await this.host().scrollTo(id, context.state.mode, options), scope.turnId);
+    });
+    try {
+      return await scroll();
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.code !== 40302) throw error;
+      await this.handoff(scope, error.message);
+      return scroll();
+    }
+  }
+
   act(id: string, input: BrowserAction, scope?: BrowserToolScope) {
     return this.run(id, async context => {
       scope?.signal.throwIfAborted();

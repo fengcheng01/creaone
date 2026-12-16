@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   collectPageContent, collectPageSnapshot, collectTargets, dispatchBrowserAction, pageContentFromSnapshot,
+  scrollSnapshotIntoView,
 } from '../electron/browser-cdp.ts';
 import { browserReadSchema } from '../src/shared/contract.ts';
 
@@ -315,12 +316,39 @@ test('视口偏移定位首个可见段落，并可从同一快照继续读取',
   const snapshot = await collectPageSnapshot(send, { url: 'https://example.test/viewport', title: '当前段落' });
   assert.equal(snapshot.viewportOffset, 6);
   assert.equal(snapshot.viewportText, '## 当前段落\n眼前正文');
+  assert.deepEqual(snapshot.anchors, [
+    { offset: 0, backendNodeId: 1 },
+    { offset: 6, backendNodeId: 2 },
+    { offset: 14, backendNodeId: 3 },
+  ]);
   const content = pageContentFromSnapshot(snapshot, {
     offset: snapshot.viewportOffset, maxChars: 500,
   }, 'snapshot-1');
   assert.equal(content.text, snapshot.viewportText);
   assert.equal(content.viewportText, '');
   assert.equal(content.viewportOffset, null);
+});
+
+test('正文快照偏移滚动到最近的正文块并拒绝快照范围外位置', async () => {
+  const snapshot = {
+    text: '开头🙂\n## 章节\n正文',
+    anchors: [
+      { offset: 0, backendNodeId: 10 },
+      { offset: 4, backendNodeId: 20 },
+      { offset: 10, backendNodeId: 30 },
+    ],
+  };
+  const scrolled = [];
+  const send = async (method, params) => {
+    assert.equal(method, 'DOM.scrollIntoViewIfNeeded');
+    scrolled.push(params.backendNodeId);
+  };
+  await scrollSnapshotIntoView(send, snapshot, 8);
+  assert.deepEqual(scrolled, [20]);
+  await assert.rejects(scrollSnapshotIntoView(send, snapshot, Array.from(snapshot.text).length),
+    error => error.code === 40001 && /超出当前快照范围/u.test(error.message));
+  await assert.rejects(scrollSnapshotIntoView(send, { text: '纯文本', anchors: [] }, 0),
+    error => error.code === 40001 && /不在当前快照的可滚动范围/u.test(error.message));
 });
 
 test('链接偏移按 Unicode 字符定位，并可在同一快照中读取所在段落', async () => {

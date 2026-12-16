@@ -166,6 +166,9 @@ async function verifyBrowserHost() {
     snapshotId: longContent.snapshotId, offset: longContent.viewportOffset, maxChars: 4000,
   });
   assert.ok(longViewportPage.text.startsWith(longContent.viewportText), longViewportPage.text);
+  await host.scrollTo('one', 'work', { snapshotId: longContent.snapshotId, offset: 0 });
+  const afterReveal = await host.read('one', 'work', { maxChars: 8000 });
+  assert.match(afterReveal.viewportText, /^长文第 0 段/u);
 
   stage = '页面正文保留文档顺序并返回当前视口摘要';
   await host.open('one', 'work', base + '/article');

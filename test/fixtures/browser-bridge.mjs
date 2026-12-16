@@ -7,6 +7,7 @@ export function memoryBrowser() {
   const work = new Map();
   const temporary = new Map();
   const closed = [];
+  const revealed = [];
   function save(id, patch) {
     const state = { sessionId: id, supported: true, mode: 'work', isOpen: false, isVisible: false,
       url: '', title: '', handoffRequired: false, handoffReason: null, lastObservationId: null,
@@ -20,7 +21,7 @@ export function memoryBrowser() {
     return temporary.get(id);
   }
   return {
-    closed, work, temporary, storage,
+    closed, work, temporary, storage, revealed,
     async open(id, mode, url) {
       return save(id, { mode, url, isOpen: true, title: '测试页面', lastObservationId: null, screenshotDataUrl: null, elements: [],
         handoffReason: new URL(url).pathname === '/login' ? '页面需要人工登录' : null });
@@ -58,6 +59,10 @@ export function memoryBrowser() {
           nextMatchOffset: matchOffset + matches.length < allMatches.length ? matchOffset + matches.length : null,
         } : {}),
       };
+    },
+    async scrollTo(id, _mode, options) {
+      revealed.push({ id, ...options });
+      return save(id, { lastObservationId: null, screenshotDataUrl: null, elements: [] });
     },
     async act(id) { return save(id, { lastObservationId: null, screenshotDataUrl: null, elements: [] }); },
     async setVisibility(id, _mode, visible) { return save(id, { isVisible: visible }); },

@@ -144,7 +144,7 @@ test('人工接管开始后拒绝关闭网页并保留接管状态', async () =>
 
 test('浏览器工具按插件装配，经过审批、人工接管和中止，子代理工具保持只读', { timeout: 15_000 }, async t => {
   const isSubagent = body => body.messages[0].content.includes('CreaOne 只读子代理');
-  const { api, session, connect, fake } = await setup(t, ({ body, task, toolCount, write }) => {
+  const { api, session, connect, fake, browser } = await setup(t, ({ body, task, toolCount, write }) => {
     if (isSubagent(body) || task === '停用浏览器') write({ content: '完成' }, 'stop');
     else if (task === '主动接管') {
       if (!toolCount) writeToolCalls(write, ['browser_request_human_handoff', { reason: '人工确认' }]);
@@ -154,14 +154,16 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
         case 0: writeToolCalls(write, ['browser_open', { url: 'https://example.test/login' }]); break;
         case 1: writeToolCalls(write, ['browser_observe', {}]); break;
         case 2: writeToolCalls(write, ['browser_read', { maxChars: 2000, query: '登录', includeValues: true }]); break;
-        case 3:
-        case 4: {
-          const observation = body.messages.filter(message => message.role === 'tool')[1];
+        case 3: writeToolCalls(write, ['browser_scroll_to', { snapshotId: 'read-snapshot', offset: 1 }]); break;
+        case 4: writeToolCalls(write, ['browser_observe', {}]); break;
+        case 5:
+        case 6: {
+          const observation = body.messages.filter(message => message.role === 'tool')[4];
           const { observationId } = JSON.parse(observation.content).output;
           writeToolCalls(write, ['browser_act', { observationId, action: 'reload' }]);
           break;
         }
-        case 5: writeToolCalls(write, ['spawn_subagent', { role: '复核', task: '只读复核' }]); break;
+        case 7: writeToolCalls(write, ['spawn_subagent', { role: '复核', task: '只读复核' }]); break;
         default: write({ content: '完成' }, 'stop');
       }
     }
@@ -194,11 +196,15 @@ test('浏览器工具按插件装配，经过审批、人工接管和中止，�
   assert.equal(read.output.matchCount, 1);
   assert.equal(read.output.matches[0].snippet, '# 项目详情\n修复登录问题');
   assert.deepEqual(read.output.links, [{ text: '详情', url: 'https://example.test/issue/42', offset: null }]);
+  const scroll = results.find(event => event.toolName === 'browser_scroll_to');
+  assert.equal(scroll?.ok, true);
+  assert.equal(browser.revealed[0].snapshotId, 'read-snapshot');
+  assert.equal(browser.revealed[0].offset, 1);
   const actions = results.filter(event => event.toolName === 'browser_act');
   assert.equal(actions[0].ok, true);
   assert.match(actions[1].summary, /stale_observation/u);
   const browserNames = body => body.tools?.map(item => item.function.name).filter(name => name.startsWith('browser_')) ?? [];
-  assert.equal(browserNames(fake.contexts[0]).length, 5);
+  assert.equal(browserNames(fake.contexts[0]).length, 6);
   const child = fake.contexts.find(isSubagent);
   assert.ok(child);
   assert.deepEqual(browserNames(child), []);
