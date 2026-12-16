@@ -178,10 +178,18 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
         guardrail = 'force_confirm';
         guardrailReason = assessment.guardrailReason;
       } else if (assessment.guardrail === 'force_confirm') {
-        riskLevel = 'L3';
-        allowSession = false;
-        guardrail = 'force_confirm';
-        guardrailReason = assessment.guardrailReason;
+        // 只读 Worker 的静态只读命令链属于已确认的 L1；
+        // 其余静态复合链交由编排器按隔离工作树重新分级，适配器只转达无法消除的护栏。
+        if (assessment.workerSafeCompound === 'read_only') {
+          riskLevel = 'L1';
+        } else {
+          riskLevel = 'L3';
+          allowSession = false;
+          if (!assessment.workerSafeCompound) {
+            guardrail = 'force_confirm';
+            guardrailReason = assessment.guardrailReason;
+          }
+        }
       } else {
         riskLevel = assessment.riskLevel;
       }
@@ -411,7 +419,9 @@ export class AcpAdapter implements HarnessAdapter {
         tool.rawInput = { ...object(previous.rawInput), ...object(incoming.rawInput) };
       }
     }
-    const { approval, hardDeny } = toolDetails(tool, request.cwd, request.worker?.worktreeRoot);
+    const workerAssessmentRoot = request.worker?.worktreeRoot ??
+      (request.worker?.mode === 'read_only' ? request.cwd : undefined);
+    const { approval, hardDeny } = toolDetails(tool, request.cwd, workerAssessmentRoot);
     const options = records(params.options);
     const once = (kind: 'allow_once' | 'reject_once') => options.find(option => option.kind === kind && string(option.optionId));
     const allow = once('allow_once');
@@ -443,6 +453,8 @@ export class AcpAdapter implements HarnessAdapter {
     const approvalSignal = AbortSignal.any([signal, approvals.signal]);
     const calls = new Map<string, ToolCall>();
     const depth = request.depth ?? 0;
+    const workerAssessmentRoot = request.worker?.worktreeRoot ??
+      (request.worker?.mode === 'read_only' ? request.cwd : undefined);
     let isolatedGeminiDir: string | undefined;
     let sessionId = '';
     let prompting = false;
@@ -465,7 +477,7 @@ export class AcpAdapter implements HarnessAdapter {
       notify: (method, params) => {
         if (prompting && method === 'session/update' && params.sessionId === sessionId && !approvalSignal.aborted) {
           markDelivered();
-          this.update(calls, trackedCallbacks, object(params.update), cwd, request.worker?.worktreeRoot, depth > 0);
+          this.update(calls, trackedCallbacks, object(params.update), cwd, workerAssessmentRoot, depth > 0);
         }
       },
       request: async (method, params) => {

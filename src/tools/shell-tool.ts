@@ -54,6 +54,8 @@ type Assessment = {
   outsideWorkspace: boolean;
   /** 工作树内仅因“复合命令”被标记须确认，各段自身均无强制确认项；审批方可在完整访问模式下据此放行。 */
   compoundOnly?: boolean;
+  /** 隔离工作树中可自动放行的静态命令链；read_only 仅含只读阶段，workspace 还含常规研发阶段。 */
+  workerSafeCompound?: 'read_only' | 'workspace';
 };
 
 export const shellInput = z.object({
@@ -193,6 +195,99 @@ function inspectSyntax(command: string) {
     }
   }
   return { stages, piped, stageProcSub, stageHereInput, stageCmdSubWords, compound, scripts };
+}
+
+/**
+ * 去掉不接触文件系统的安全重定向（丢弃输出与文件描述符复制），供 Worker 命令链分级使用。
+ * 出现真正写入文件、读取路径、动态展开或无法确认的重定向时返回 undefined，继续走原有审批。
+ */
+function stripSafeShellRedirects(command: string) {
+  let result = '';
+  let quote: "'" | '"' | undefined;
+  for (let index = 0; index < command.length;) {
+    const char = command[index];
+    if (quote === "'") {
+      result += char;
+      if (char === "'") quote = undefined;
+      index++;
+      continue;
+    }
+    if (quote === '"') {
+      result += char;
+      if (char === '\\' && command[index + 1] === '"') {
+        result += command[index + 1];
+        index += 2;
+        continue;
+      }
+      if (char === '"') quote = undefined;
+      index++;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      result += char;
+      index++;
+      continue;
+    }
+    if (char === '<') return undefined;
+    const safeTarget = process.platform === 'win32'
+      ? '(?:&\\d+|\\/dev\\/null|NUL|\\$null)' : '(?:&\\d+|\\/dev\\/null)';
+    if (char === '>') {
+      const match = command.slice(index).match(new RegExp(`^>>?\\s*${safeTarget}(?=$|[\\s;&|)])`, 'iu'));
+      if (!match) return undefined;
+      result += ' ';
+      index += match[0].length;
+      continue;
+    }
+    if (/\d/u.test(char) && (index === 0 || /[\s;&|(]/u.test(command[index - 1]))) {
+      const match = command.slice(index).match(new RegExp(`^\\d+>>?\\s*${safeTarget}(?=$|[\\s;&|)])`, 'iu'));
+      if (match) {
+        result += ' ';
+        index += match[0].length;
+        continue;
+      }
+    }
+    result += char;
+    index++;
+  }
+  return result;
+}
+
+/** 只读命令链不接受变量展开、命令替换、子表达式、脚本块和后台执行。 */
+function hasDynamicShellSyntax(command: string) {
+  let quote: "'" | '"' | undefined;
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index];
+    if (quote === "'") {
+      if (char === "'") quote = undefined;
+      continue;
+    }
+    if (quote === '"') {
+      // 反斜杠转义引号在 POSIX Shell 与 PowerShell 中语义不同，无法据此可靠切分命令链，不自动放行。
+      if (char === '\\' && command[index + 1] === '"') return true;
+      if (char === '"') {
+        quote = undefined;
+        continue;
+      }
+      if (char === '$' || char === '`' || char === '^') return true;
+      if (char === '%' && /^%[A-Za-z_][\w]*%/u.test(command.slice(index))) return true;
+      continue;
+    }
+    if (char === '\\' && (command[index + 1] === "'" || command[index + 1] === '"')) return true;
+    if (char === "'" || char === '"') {
+      quote = char;
+      continue;
+    }
+    if (/[$`(){}<>@^]/u.test(char)) return true;
+    if (char === '&') {
+      let end = index + 1;
+      while (command[end] === '&') end++;
+      if (end - index !== 2) return true;
+      index = end - 1;
+    }
+    if (char === '%' && /^%[A-Za-z_][\w]*%/u.test(command.slice(index))) return true;
+  }
+  return false;
 }
 
 function invocation(words: string[]) {
@@ -504,6 +599,21 @@ function developmentCommand(words: string[]) {
   return developmentCommands.has(name) || (name === 'git' && gitWrites.has(rest[0]?.toLowerCase()));
 }
 
+function workerCompoundLevel(command: string): Assessment['workerSafeCompound'] {
+  const normalized = stripSafeShellRedirects(command);
+  if (normalized === undefined || hasDynamicShellSyntax(normalized)) return undefined;
+  const syntax = inspectSyntax(normalized);
+  if (syntax.scripts.length || syntax.stageProcSub.some(Boolean) || syntax.stageHereInput.some(Boolean) ||
+      syntax.stageCmdSubWords.some(words => words.size > 0) || syntax.stages.some(words => words.length === 0)) {
+    return undefined;
+  }
+  const readOnlyStage = (words: string[]) => readOnlyCommand(words) ||
+    (!/[\\/]/u.test(words[0] ?? '') && plainTextQueryCommands.has(commandName(words[0] ?? '')));
+  if (syntax.stages.every(readOnlyStage)) return 'read_only';
+  if (syntax.stages.every(words => readOnlyStage(words) || developmentCommand(words))) return 'workspace';
+  return undefined;
+}
+
 function pathArgument(word: string) {
   if (/^(?:--?[\w-]+[=:]|of=)/iu.test(word)) word = word.slice(word.search(/[=:]/u) + 1);
   if (!word || /^--?/u.test(word) || /^[a-z][\w+.-]*:\/\//iu.test(word)) return '';
@@ -577,6 +687,9 @@ export function assessShellCommand(command: string, root: string, protectedHome:
   const inspectPath = (word: string, systemExecutable = false) => {
     let input = pathArgument(word);
     if (!input) return;
+    const portableDevice = input.replaceAll('\\', '/').toLowerCase();
+    if (portableDevice === '/dev/null' || portableDevice === '$null' ||
+        (process.platform === 'win32' && portableDevice === 'nul')) return;
     // PowerShell 模块限定 Provider 路径（Microsoft.PowerShell.Core\FileSystem::C:\... / Microsoft.PowerShell.Core\Registry::... /
     // Registry::HKLM\... / Env::VAR / Variable::x 等）：真实目标位于 :: 之后，整串会被 Node 路径解析误判为工作区内相对路径。
     // 必须拒绝 L1（标记越界/不确定），并对 :: 之后的真实路径继续执行 within/realHostPath/hostPathProtection 校验以命中凭据与运行时护栏。
@@ -754,13 +867,15 @@ export function assessShellCommand(command: string, root: string, protectedHome:
   }
 
   const compoundOnly = worktreeRoot && compound && !hard && !force && !uncertainPath;
+  const workerSafeCompound = worktreeRoot && (compound || stages.length > 1) && !hard && !force && !uncertainPath &&
+    !outsideWorkspace ? workerCompoundLevel(command) : undefined;
   if (worktreeRoot) {
     if (compound) force ??= '工作树内的复合终端命令须逐次确认';
     if (uncertainPath) force ??= '工作树内无法验证的终端路径须逐次确认';
   }
   if (hard) return { riskLevel: 'L3', guardrail: 'hard_deny', guardrailReason: hard, outsideWorkspace };
   if (force) return { riskLevel: 'L3', guardrail: 'force_confirm', guardrailReason: force, outsideWorkspace,
-    ...(compoundOnly ? { compoundOnly: true } : {}) };
+    ...(compoundOnly ? { compoundOnly: true } : {}), ...(workerSafeCompound ? { workerSafeCompound } : {}) };
   let riskLevel: Risk = 'L3';
   if (!compound && !outsideWorkspace && !uncertainPath) {
     if (stages.every(readOnlyCommand)) riskLevel = 'L1';
@@ -770,7 +885,8 @@ export function assessShellCommand(command: string, root: string, protectedHome:
       if (inner?.guardrail === 'none' && !inner.outsideWorkspace && inner.riskLevel !== 'L3') riskLevel = inner.riskLevel;
     }
   }
-  return { riskLevel, guardrail: 'none', outsideWorkspace };
+  return { riskLevel, guardrail: 'none', outsideWorkspace,
+    ...(workerSafeCompound ? { workerSafeCompound } : {}) };
 }
 
 export function shellRisk(command: string, root = process.cwd(), protectedHome = dataHome()): Risk {

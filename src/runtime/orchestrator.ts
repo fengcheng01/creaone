@@ -465,9 +465,9 @@ export class OrchestratorEngine {
         reasoning: work.reasoning,
         systemAppend: ['你是独立 Worker，角色为「' + role + '」。仅执行本任务，完成后汇报结果。' +
           (mode === 'read_only'
-            ? '全程只读。严格遵守工具安全规则：1) 优先直接使用 read_file 阅读文件；2) 如需运行终端检索命令，每次只能执行单条简单工作区内只读命令（如 rg、git ls-files、git status、Get-ChildItem，最多配合单层 | Select-Object/head），严禁在同一条命令中使用 ;、&&、||、>、<、$() 或反引号拼接多条命令，否则会被安全策略拦截并中止本轮；3) 如个别工具被拒，请改用允许的只读工具继续完成分析并务必输出完整回复。'
+            ? '全程只读。优先直接使用 read_file 阅读文件；如运行终端检索，可使用工作区内静态只读命令。只读管道、&&/|| 和丢弃输出重定向会按安全策略自动放行；禁止使用变量或命令替换、动态求值、写文件重定向和越界路径。个别工具被拒时，请改用允许的只读工具继续完成分析并务必输出完整回复。'
             : '严格使用相对路径操作分配工作目录内的文件，禁止直接按主仓库绝对路径读取或修改。' +
-              '执行终端命令时仅运行单条简单命令（如 npm test 或 git status），禁止在同一条命令中使用 ;、&&、|| 拼接多条命令。'),
+              '隔离工作树中的静态只读与常规研发命令组合会按安全策略自动放行；避免变量拼接、命令替换、解释器注入和高危开关，触发安全护栏的操作仍会逐次确认。'),
           work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId),
         ].filter(Boolean).join('\n\n'),
       }, callbacks);
@@ -541,10 +541,16 @@ export class OrchestratorEngine {
     } catch {
       return false;
     }
-    const assessment = shell ? assessShellCommand(tool.commandOrPath, toolCwd, this.options.home, worktreeRoot) : undefined;
+    const assessmentRoot = worktreeRoot ?? (mode === 'read_only' ? cwd : undefined);
+    const assessment = shell ? assessShellCommand(tool.commandOrPath, toolCwd, this.options.home, assessmentRoot) : undefined;
     if (assessment?.guardrail === 'hard_deny') return false;
     const outside = Boolean(tool.outsideWorkspace || assessment?.outsideWorkspace || !within(cwd, toolCwd) ||
       resolved.some(path => !within(cwd, path)));
+    // 静态命令链按阶段重新分级：只读 Worker 只放行全只读链，可写 Worker
+    // 仅在隔离工作树中放行常规研发阶段；适配器额外触发的护栏仍优先。
+    const compoundLevel = assessment?.workerSafeCompound;
+    if (!outside && tool.guardrail !== 'force_confirm' && compoundLevel &&
+        (compoundLevel === 'read_only' || (Boolean(worktreeRoot) && mode !== 'read_only'))) return true;
     const riskLevel = assessment?.riskLevel ?? tool.riskLevel;
     const confirm = tool.guardrail === 'force_confirm' || assessment?.guardrail === 'force_confirm';
     if (mode === 'read_only' && (riskLevel !== 'L1' || tool.writePaths?.length || confirm)) return false;

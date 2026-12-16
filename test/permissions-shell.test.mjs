@@ -154,6 +154,37 @@ test('普通对话的审批超时默认 120 秒，可由 CREAONE_APPROVAL_TIMEOU
   }
 });
 
+test('隔离工作树静态命令链按阶段分级，动态语法和文件重定向继续审批', t => {
+  const { root, data } = fixture(t);
+  const assess = command => shell.assessShellCommand(command, root, data, root);
+  for (const command of [
+    'cat AGENTS.md 2>/dev/null | head -100',
+    'ls -la meeting-parent 2>/dev/null || echo "meeting-parent missing"',
+    'git status && git log -1',
+    "git log --pretty='%h %s' && head -5",
+  ]) {
+    const assessed = assess(command);
+    assert.equal(assessed.workerSafeCompound, 'read_only', command);
+    assert.equal(assessed.outsideWorkspace, false, command);
+  }
+  for (const command of ['npm test && npm run lint', 'npm test 2>&1 | tail -100', 'npm test | tail -100']) {
+    assert.equal(assess(command).workerSafeCompound, 'workspace', command);
+  }
+  for (const command of [
+    'cat "$FILE" || echo missing',
+    'ls > out.txt',
+    'cat AGENTS.md < in.txt',
+    'ls || (cat README.md)',
+    'pwd && git config user.name',
+    'npm test && node -e "console.log(1)"',
+    String.raw`echo foo\' ; rm -rf / ; \'bar && ls`,
+    String.raw`echo foo\" ; rm -rf / ; \"bar && ls`,
+    String.raw`echo "foo\" ; rm -rf / ; \"bar" && ls`,
+  ]) {
+    assert.equal(assess(command).workerSafeCompound, undefined, command);
+  }
+});
+
 test('终端识别只读管道、常规研发命令、护栏与真实路径越界', t => {
   const { root, data, outside } = fixture(t);
   const assess = command => shell.assessShellCommand(command, root, data);

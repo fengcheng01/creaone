@@ -118,6 +118,7 @@ type ToolAssessment = {
   allowSession?: boolean;
   grantDirectory?: string;
   sessionGrantLabel?: string;
+  workerSafeCompound?: 'read_only' | 'workspace';
 };
 
 function uncompressedMessages(events: HistoryEvent[], compactedBeforeSeq: number) {
@@ -767,6 +768,7 @@ export class AgentLoop {
     const { session, turnId, executionSignal: signal, worker } = turn;
     const shellRoot = root ?? hostHomeDirectory();
     const worktreeRoot = worker?.worktreeRoot;
+    const assessmentWorktreeRoot = worktreeRoot ?? (root && worker?.mode === 'read_only' ? root : undefined);
     const trackTool = <T>(callId: string, execute: () => Promise<T>, projectAction = false) => {
       signal.throwIfAborted();
       executedCallIds.add(callId);
@@ -815,7 +817,7 @@ export class AgentLoop {
               this.publish('tool_call', call, undefined, callEventId);
             }
           }
-          const { guardrail, ...request } = assessment;
+          const { guardrail, workerSafeCompound, ...request } = assessment;
           if (guardrail === 'hard_deny') throw new ApiError(40301, request.guardrailReason ?? '操作触及绝对红线');
           if (name === 'browser_open' && !root && !enabledPlugins.has('coding-essentials')) {
             const hostname = new URL(request.commandOrPath).hostname.replace(/\.$/u, '');
@@ -825,7 +827,10 @@ export class AgentLoop {
           }
           const worktreeTool = worktreeRoot && (Object.hasOwn(fsInputs, name) || name === 'run_shell' || name.startsWith('office_'));
           const requireApproval = worktreeTool && (guardrail === 'force_confirm' || request.outsideWorkspace);
-          const autoApprove = worktreeTool && !requireApproval && (request.riskLevel !== 'L3' || permissionMode === 'full');
+          const safeWorkerCompound = Boolean(worker && !request.outsideWorkspace && workerSafeCompound &&
+            (workerSafeCompound === 'read_only' || (Boolean(worktreeRoot) && worker.mode !== 'read_only')));
+          const autoApprove = safeWorkerCompound ||
+            (worktreeTool && !requireApproval && (request.riskLevel !== 'L3' || permissionMode === 'full'));
           if (!autoApprove) {
             const approval = this.gate.wait({ ...common, ...request, taskId: worker?.taskId,
               guardrail: requireApproval ? 'force_confirm' : guardrail, allowSession: requireApproval ? false : request.allowSession,
@@ -903,7 +908,7 @@ export class AgentLoop {
       run_shell: define('run_shell', '在项目目录或个人空间的用户主目录执行 PowerShell 或 Unix Shell 命令，按 L1／L2／L3 分级', shellInput,
         input => runShell(input, shellRoot, this.snapshots.home, files, signal, worktreeRoot, worker?.repoRoot),
         input => {
-          const assessment = assessShellCommand(input.command, shellRoot, this.snapshots.home, worktreeRoot);
+          const assessment = assessShellCommand(input.command, shellRoot, this.snapshots.home, assessmentWorktreeRoot);
           const outsideWorkspace = assessment.outsideWorkspace || (!root && assessment.guardrail !== 'hard_deny');
           return { ...assessment, outsideWorkspace, commandOrPath: input.command };
         }),

@@ -762,7 +762,7 @@ for (const phase of ['implementing', 'fixing']) {
       assert.equal(done.status, succeeds ? 'completed' : 'failed', done.errorMessage);
       assert.equal(attempts.length, 2);
       assert.match(planningPrompt, /文件引用和修改目标.*相对路径/u);
-      assert.match(attempts[0].systemAppend, /相对路径.*单条简单命令/u);
+      assert.match(attempts[0].systemAppend, /相对路径.*静态只读与常规研发命令组合会按安全策略自动放行/u);
       assert.match(attempts[1].input.content, /run_shell.*复合命令被拒/u);
       assert.match(attempts[1].input.content, /禁止.*复合命令.*绝对路径/u);
       const stages = done.stages.filter(stage => stage.phase === phase);

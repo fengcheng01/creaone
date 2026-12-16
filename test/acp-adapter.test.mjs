@@ -516,12 +516,15 @@ test('acpRuntimeArgs 为 Antigravity Worker 自动关闭全局自定义插件，
         const b = await ask('pascal', { kind: 'execute', rawInput: { CommandLine: 'Get-ChildItem -Force . | Select-Object Name, Mode, Length' } });
         const c = await ask('out', { kind: 'execute', rawInput: { command: 'cat ../outside.txt' } });
         const d = await ask('wr', { kind: 'execute', rawInput: { command: 'echo hi > x.txt' } });
+        const e = await ask('safe', { kind: 'execute', rawInput: {
+          command: 'ls -la meeting-parent 2>/dev/null || echo "meeting-parent missing"',
+        } });
         send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', toolCallId: 'f1', name: 'mcp_test', kind: 'other', status: 'in_progress' } } });
         send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'f1', status: 'failed', rawOutput: '权限检查失败：工具被拒绝' } } });
         send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', toolCallId: 'r1', kind: 'read', title: 'Read example.ts', status: 'pending' } } });
         send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'r1', locations: [{ path: 'src/example.ts' }], status: 'in_progress' } } });
         send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'r1', status: 'completed' } } });
-        send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: [a.optionId, b.optionId, c.optionId, d.optionId].join(',') } } } });
+        send({ method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: [a.optionId, b.optionId, c.optionId, d.optionId, e.optionId].join(',') } } } });
         send({ id, result: { stopReason: 'end_turn' } });
       }
     });
@@ -538,8 +541,10 @@ test('acpRuntimeArgs 为 Antigravity Worker 自动关闭全局自定义插件，
   assert.deepEqual(approvedTools.map(item => [item.toolName, item.riskLevel, item.commandOrPath]), [
     ['run_shell', 'L1', 'git status'],
     ['run_shell', 'L1', 'Get-ChildItem -Force . | Select-Object Name, Mode, Length'],
+    ['run_shell', 'L1', 'ls -la meeting-parent 2>/dev/null || echo "meeting-parent missing"'],
   ]);
-  assert.equal(events.find(e => e.type === 'text_delta')?.delta, 'yes,yes,no,no');
+  assert.equal(approvedTools.at(-1)?.guardrail, undefined);
+  assert.equal(events.find(e => e.type === 'text_delta')?.delta, 'yes,yes,no,no,yes');
   assert.match(events.find(e => e.type === 'tool_result')?.summary ?? '', /权限检查失败：工具被拒绝/u);
   assert.deepEqual(events.filter(e => e.type === 'tool_call' && e.callId === 'r1').map(e => [e.toolName, e.args.path]), [
     ['read_file', undefined], ['read_file', 'src/example.ts'],
