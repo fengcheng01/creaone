@@ -1,9 +1,9 @@
 /**
  * 设置中心「场景与行为」Tab
- * 支持调节 Agent 单轮最大工具调用步数上限（8~100，默认 40）与管理/自定义工作场景
+ * 用于管理内置与自定义工作场景
  */
 
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import type { RightTabType, SceneConfig } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
 
@@ -15,27 +15,18 @@ const RIGHT_TAB_OPTIONS: Array<{ value: RightTabType; label: string }> = [
   { value: "browser", label: "工作浏览器" }
 ];
 
-const STEP_PRESETS = [16, 40, 60, 80];
-
 export const ScenesConfigTab: React.FC = () => {
   const {
     scenes,
     sessions,
     activeScene,
-    agentConfig,
-    saveAgentConfig,
     createCustomScene,
     updateSceneConfig,
     deleteCustomScene,
     switchScene
   } = useWorkbench();
 
-  // 1. Agent 步数配置状态
-  const [maxStepsInput, setMaxStepsInput] = useState<number>(agentConfig.maxModelSteps);
-  const [savingBudget, setSavingBudget] = useState(false);
-  const [savingSteps, setSavingSteps] = useState(false);
-
-  // 2. 新增自定义场景表单状态
+  // 1. 新增自定义场景表单状态
   const [createOpen, setCreateOpen] = useState(false);
   const [newId, setNewId] = useState("");
   const [newLabel, setNewLabel] = useState("");
@@ -46,7 +37,7 @@ export const ScenesConfigTab: React.FC = () => {
   const [newInstruction, setNewInstruction] = useState("");
   const [creating, setCreating] = useState(false);
 
-  // 3. 正在编辑的场景状态
+  // 2. 正在编辑的场景状态
   const [editingSceneId, setEditingSceneId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState("");
   const [editShortLabel, setEditShortLabel] = useState("");
@@ -56,25 +47,9 @@ export const ScenesConfigTab: React.FC = () => {
   const [editInstruction, setEditInstruction] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
 
-  // 4. 删除自定义场景二次确认状态
+  // 3. 删除自定义场景二次确认状态
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-
-  useEffect(() => {
-    setMaxStepsInput(agentConfig.maxModelSteps);
-  }, [agentConfig.maxModelSteps]);
-
-  const handleSaveSteps = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const clamped = Math.max(8, Math.min(100, Math.round(Number(maxStepsInput) || 40)));
-    setMaxStepsInput(clamped);
-    setSavingSteps(true);
-    try {
-      await saveAgentConfig({ maxModelSteps: clamped });
-    } finally {
-      setSavingSteps(false);
-    }
-  };
 
   const resetCreateForm = () => {
     setNewId("");
@@ -142,81 +117,7 @@ export const ScenesConfigTab: React.FC = () => {
 
   return (
     <>
-      <form className="ext-card" key={`${agentConfig.taskTokenLimit}-${agentConfig.taskTimeLimitMinutes}`}
-        onSubmit={async e => {
-          e.preventDefault();
-          const data = new FormData(e.currentTarget);
-          setSavingBudget(true);
-          try {
-            await saveAgentConfig({
-              taskTokenLimit: Number(data.get("tokens")),
-              taskTimeLimitMinutes: Number(data.get("minutes"))
-            });
-          } finally {
-            setSavingBudget(false);
-          }
-        }}>
-        <div>
-          <strong>单个任务的执行预算</strong>
-          <p style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
-            每轮对话或每条流水线独立计算，包含子任务和返工。0 表示不限，新任务生效。
-            达到额度后在下次调用前询问，已发出的请求可能超额。外部引擎仅统计耗时，无法限制其内部调用。
-          </p>
-        </div>
-        <div className="budget-inputs">
-          <label>Token 上限<input name="tokens" className="form-input" type="number" required min={0} max={1000000000}
-            defaultValue={agentConfig.taskTokenLimit ?? 0} /></label>
-          <label>耗时上限（分钟）<input name="minutes" className="form-input" type="number" required min={0} max={10080}
-            defaultValue={agentConfig.taskTimeLimitMinutes ?? 0} /></label>
-          <button type="submit" className="btn btn-accent" disabled={savingBudget}>{savingBudget ? "保存中…" : "保存预算"}</button>
-        </div>
-      </form>
-
-      {/* 1. Agent 单轮工具步数上限设置 */}
-      <form className="ext-card" onSubmit={handleSaveSteps}>
-        <div className="ext-top">
-          <div>
-            <strong>Agent 单轮工具调用步数上限</strong>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-              工作浏览器操作（观察 + 动作）等长链路任务会消耗较多步数；默认 40 步，触顶后自动生成阶段汇总且支持一键继续。
-            </div>
-          </div>
-          <span className="source-tag builtin">当前 {agentConfig.maxModelSteps} 步</span>
-        </div>
-
-        <div className="scene-steps-row">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <input
-              type="number"
-              min={8}
-              max={100}
-              className="form-input"
-              style={{ width: 96, fontFamily: "var(--font-mono)" }}
-              value={maxStepsInput}
-              onChange={(e) => setMaxStepsInput(Number(e.target.value))}
-            />
-            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>步（允许 8 ~ 100）</span>
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            {STEP_PRESETS.map((preset) => (
-              <button
-                key={preset}
-                type="button"
-                className={`filter-pill ${maxStepsInput === preset ? "active" : ""}`}
-                onClick={() => setMaxStepsInput(preset)}
-              >
-                {preset} 步{preset === 40 ? "（推荐）" : ""}
-              </button>
-            ))}
-            <button type="submit" className="btn btn-accent" disabled={savingSteps}>
-              {savingSteps ? "保存中…" : "保存步数"}
-            </button>
-          </div>
-        </div>
-      </form>
-
-      {/* 2. 工作场景列表头部与新增入口 */}
+      {/* 1. 工作场景列表头部与新增入口 */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }}>
         <span style={{ fontSize: 12.5, fontWeight: 600 }}>
           工作场景配置（共 {scenes.length} 个，可在对话输入框底部下拉切换）

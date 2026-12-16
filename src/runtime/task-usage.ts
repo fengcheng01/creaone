@@ -1,23 +1,17 @@
-import { randomUUID } from 'node:crypto';
 import type { LanguageModelUsage } from 'ai';
 import type { Publish, TaskUsage, UsageSource, UsageTotals } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
-import type { PermissionGate } from './permission-gate.ts';
 
 type Scope = Pick<TaskUsage, 'sessionId' | 'turnId'>;
 type Active = {
   usage: TaskUsage;
   refs: number;
   tick: number;
-  pending?: Promise<void>;
-  denied?: boolean;
 };
 type Options = {
   store: Store;
-  gate: PermissionGate;
   publish: Publish;
-  stop: (scope: Scope) => void;
 };
 
 function empty(): UsageTotals {
@@ -28,8 +22,8 @@ function tokens(value: number | undefined) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-// 普通轮次和编排均以根 turnId 汇总。并行任务共享时钟、额度和同一张确认卡。
-export class TaskBudgets {
+// 普通轮次和编排均以根 turnId 汇总。并行任务共享时钟与同一份用量记录。
+export class TaskUsageTracker {
   private readonly options: Options;
   private readonly active = new Map<string, Active>();
 
@@ -44,12 +38,9 @@ export class TaskBudgets {
   private open({ sessionId, turnId }: Scope): Active {
     const { store } = this.options;
     const row = store.get<{ json: string }>('SELECT usage_json AS json FROM task_usage WHERE session_id=? AND turn_id=?', sessionId, turnId);
-    const config = store.agentConfig();
-    const tokenIncrement = config.taskTokenLimit ?? 0;
-    const timeIncrementMs = (config.taskTimeLimitMinutes ?? 0) * 60_000;
     const usage: TaskUsage = row ? JSON.parse(row.json) : {
-      sessionId, turnId, ...empty(), sources: {}, elapsedMs: 0, revision: 0,
-      tokenIncrement, timeIncrementMs, tokenLimit: tokenIncrement, timeLimitMs: timeIncrementMs,
+      sessionId, turnId, ...empty(), sources: {}, elapsedMs: 0, running: false, waiting: false, revision: 0,
+      tokenIncrement: 0, timeIncrementMs: 0, tokenLimit: 0, timeLimitMs: 0,
     };
     usage.running = true;
     usage.waiting = false;
@@ -57,7 +48,7 @@ export class TaskBudgets {
   }
 
   private elapsed(state: Active) {
-    return state.usage.elapsedMs + (state.usage.waiting ? 0 : Math.max(0, Math.floor(performance.now() - state.tick)));
+    return state.usage.elapsedMs + Math.max(0, Math.floor(performance.now() - state.tick));
   }
 
   activeElapsed(sessionId: string, turnId: string) {
@@ -90,81 +81,31 @@ export class TaskBudgets {
     this.options.publish('task_usage', usage);
   }
 
-  async track(scope: Scope, signal: AbortSignal, external: boolean, run: () => Promise<void>, taskId?: string) {
+  async track(scope: Scope, external: boolean, run: () => Promise<void>) {
     const key = this.key(scope);
     const state = this.active.get(key) ?? this.open(scope);
     this.active.set(key, state);
     state.refs++;
     try {
       this.save(state);
-      if (external) await this.before(scope, 'external', signal, taskId);
+      if (external) this.before(scope, 'external');
       await run();
     } finally {
       if (!--state.refs) {
         this.active.delete(key);
         state.usage.running = false;
+        state.usage.waiting = false;
         this.save(state);
       }
     }
   }
 
-  waiting(scope: Scope) {
-    return Boolean(this.active.get(this.key(scope))?.pending);
-  }
-
-  private async confirm(state: Active, signal: AbortSignal, taskId?: string) {
-    const { usage } = state;
-    const { sessionId, turnId, tokenLimit, timeLimitMs } = usage;
-    const total = usage.inputTokens + usage.outputTokens;
-    const elapsed = this.elapsed(state);
-    const overTokens = tokenLimit > 0 && total >= tokenLimit;
-    const overTime = timeLimitMs > 0 && elapsed >= timeLimitMs;
-    const nextTokens = total + usage.tokenIncrement;
-    const nextMs = elapsed + usage.timeIncrementMs;
-    const detail = [
-      overTokens && `已用 ${total.toLocaleString()} / ${tokenLimit.toLocaleString()} Token，追加后上限 ${nextTokens.toLocaleString()}`,
-      overTime && `已用 ${Math.floor(elapsed / 1000)} / ${Math.ceil(timeLimitMs / 1000)} 秒，追加后上限 ${Math.ceil(nextMs / 1000)} 秒`,
-    ].filter(Boolean).join(' · ');
-    const { store, gate, stop } = this.options;
-    usage.elapsedMs = elapsed;
-    usage.waiting = true;
-    this.save(state);
-    try {
-      const allowed = await gate.wait({
-        sessionId, turnId, taskId, workspaceId: store.session(sessionId).workspaceId,
-        kind: 'budget', toolName: 'task_budget', callId: randomUUID(), riskLevel: 'L2',
-        commandOrPath: detail, guardrail: 'force_confirm', allowSession: false,
-      }, signal);
-      if (!allowed) throw new ApiError(40301, '任务预算未获追加');
-      if (overTokens) usage.tokenLimit = nextTokens;
-      if (overTime) usage.timeLimitMs = nextMs;
-    } catch (error) {
-      state.denied = true;
-      if (!signal.aborted) stop({ sessionId, turnId });
-      throw error;
-    } finally {
-      state.tick = performance.now();
-      usage.waiting = false;
-      state.pending = undefined;
-      this.save(state);
-    }
-  }
-
-  async before(scope: Scope, source: UsageSource, signal: AbortSignal, taskId?: string) {
+  before(scope: Scope, source: UsageSource) {
     const state = this.active.get(this.key(scope));
     if (!state) throw new ApiError(50001, '任务用量未初始化');
-    const u = state.usage;
-    for (;;) {
-      signal.throwIfAborted();
-      if (state.denied) throw new ApiError(40301, '任务预算未获追加');
-      if (!state.pending && !(u.tokenLimit && u.inputTokens + u.outputTokens >= u.tokenLimit) &&
-          !(u.timeLimitMs && this.elapsed(state) >= u.timeLimitMs)) break;
-      state.pending ??= this.confirm(state, signal, taskId);
-      await state.pending;
-    }
     // 失败、中断或外部引擎未报告用量时，保留调用次数并标记统计不完整。
-    const group = u.sources[source] ??= empty();
-    for (const part of [u, group]) {
+    const group = state.usage.sources[source] ??= empty();
+    for (const part of [state.usage, group]) {
       part.calls++;
       part.partialCalls++;
     }

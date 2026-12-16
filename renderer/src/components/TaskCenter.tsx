@@ -39,7 +39,6 @@ import {
   taskHistoryExportName,
   taskStatusLabels,
   taskActivityPollInterval,
-  taskBudgets,
   triggerCsvDownload
 } from "../utils/taskActivity";
 import {
@@ -926,11 +925,6 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                               {r.issue && <em>{issueLabels[r.issue]}</em>}
                               {r.usage && <span>{formatStepTime(r.usage.elapsedMs)} · {r.usage.calls} 次调用 · {(r.usage.inputTokens + r.usage.outputTokens).toLocaleString()} Token{r.usage.partialCalls ? "（部分）" : ""}</span>}
                             </span>}
-                            {taskBudgets(r).map(({ name, percent }) => (
-                              <span className="task-budget" key={name}>
-                                {name}<progress aria-label={name} value={Math.min(percent, 100)} max={100} />{percent}%
-                              </span>
-                            ))}
                           </span>
                           <time dateTime={r.updatedAt}>{new Date(r.updatedAt).toLocaleString("zh-CN", {
                             month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"

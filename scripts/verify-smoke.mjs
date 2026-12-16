@@ -12,7 +12,7 @@ import { startRuntime } from '../src/runtime/server.ts';
 import { memoryBrowser, screenshot } from '../test/fixtures/browser-bridge.mjs';
 import { fakeMagpieModels, fakeSummary, startFakeModel, writeToolCalls } from '../test/fixtures/fake-model.mjs';
 
-const stepLimitTask = '验证自定义场景与步数上限';
+const longChainTask = '验证自定义场景与长链路';
 
 export async function* stream(response) {
   assert.equal(response.status, 200);
@@ -40,19 +40,17 @@ async function verifyScenesAndAgent({ api, raw, fake, workspace }) {
   const updated = await api('/scenes/' + scene.id, 'PATCH', { instruction: '自定义场景冒烟指令', defaultRightTab: 'review' });
   assert.deepEqual((await api('/scenes')).find(item => item.id === scene.id), updated);
   const config = '/app/agent/config';
-  assert.deepEqual(await api(config), { maxModelSteps: 40, defaultPermissionMode: 'standard' });
-  const invalid = await raw(config, 'PATCH', { maxModelSteps: 7 });
+  assert.deepEqual(await api(config), { defaultPermissionMode: 'standard' });
+  const invalid = await raw(config, 'PATCH', { maxModelSteps: 8 });
   assert.equal(invalid.status, 400);
   assert.equal((await invalid.json()).code, 40001);
-  await api(config, 'PATCH', { maxModelSteps: 8 });
-  assert.deepEqual(await api(config), { maxModelSteps: 8, defaultPermissionMode: 'standard' });
 
   const session = await api('/sessions', 'POST', { workspaceId: workspace.id, scene: scene.id });
   assert.equal(session.scene, scene.id);
   const route = '/sessions/' + session.id;
   const response = await raw(route + '/stream');
   const start = fake.contexts.length;
-  const { turnId } = await api(route + '/messages', 'POST', { content: stepLimitTask });
+  const { turnId } = await api(route + '/messages', 'POST', { content: longChainTask });
   let text = '';
   let completed;
   for await (const { type, data } of stream(response)) {
@@ -65,15 +63,15 @@ async function verifyScenesAndAgent({ api, raw, fake, workspace }) {
     }
   }
   assert.equal(completed?.finishReason, 'stop');
-  assert.equal(completed.stepLimitReached, true);
+  assert.equal(completed.stepLimitReached, undefined);
   assert.equal(completed.stats.steps, 9);
   assert.equal(text, '已核对文件。\n\n## 阶段汇总');
   const calls = fake.contexts.slice(start).filter(body => body.stream);
   assert.equal(calls.length, 9);
   assert.ok(calls[0].messages.some(message => message.role === 'system' && message.content.includes(updated.instruction)));
-  assert.equal(calls.at(-1).tools, undefined);
+  assert.ok(calls.at(-1).tools.length > 0);
   const history = await api(route + '/events');
-  assert.deepEqual(history.find(event => event.type === 'assistant_message').payload, { turnId, content: text, stepLimitReached: true });
+  assert.deepEqual(history.find(event => event.type === 'assistant_message').payload, { turnId, content: text });
   assert.deepEqual(await api('/scenes/' + scene.id, 'DELETE'), { deleted: true });
 }
 
@@ -346,12 +344,13 @@ export async function verifySmoke() {
     writeFileSync(join(project, 'demo.txt'), '初始内容\n');
     fake = await startFakeModel({
       respond({ body, task, toolCount, write }) {
-        if (task === stepLimitTask) {
+        if (task === longChainTask) {
           if (toolCount === 0) write({ content: '已核对文件。' });
-          writeToolCalls(write, ['read_file', { path: 'demo.txt' }]);
+          if (toolCount < 8) writeToolCalls(write, ['read_file', { path: 'demo.txt' }]);
+          else write({ content: '## 阶段汇总' }, 'stop');
           return true;
         }
-        if (body.messages.some(message => message.role === 'user' && message.content === stepLimitTask)) {
+        if (body.messages.some(message => message.role === 'user' && message.content === longChainTask)) {
           write({ content: '## 阶段汇总' }, 'stop');
           return true;
         }

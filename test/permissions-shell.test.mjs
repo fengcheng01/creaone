@@ -61,7 +61,7 @@ test('会话继承安全默认值，局部配置保留其他字段', t => {
   const { store, workspace, session } = fixture(t);
   assert.equal(session.permissionMode, 'standard');
   assert.deepEqual(store.patchAgentConfig({ defaultPermissionMode: 'workspace' }), {
-    maxModelSteps: 40, defaultPermissionMode: 'workspace',
+    defaultPermissionMode: 'workspace',
   });
   assert.equal(store.createSession({ workspaceId: workspace.id }).permissionMode, 'workspace');
   assert.equal(store.updateSession(session.id, { permissionMode: 'full' }).permissionMode, 'full');

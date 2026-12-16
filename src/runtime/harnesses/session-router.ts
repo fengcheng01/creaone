@@ -673,19 +673,19 @@ export class SessionRouter {
           request.mcpServers = enableMcp();
         }
       }
-      const budgets = this.native.loop.budgets;
+      const taskUsage = this.native.loop.usage;
       const run = async () => {
         meter.begin(turnPrompt(request), request.externalSessionId ? session.stats.lastContextTokens : 0);
         publishMetrics(true);
         try {
           await adapter.run(request, callbacks);
         } finally {
-          // 预算仅计入引擎实际报告的数据，估计值只用于会话状态栏。
+          // 任务用量仅计入引擎实际报告的数据，估计值只用于会话状态栏。
           const usage = meter.reportedUsage();
-          if (usage.inputTokens !== undefined || usage.outputTokens !== undefined) budgets?.record(scope, 'external', usage);
+          if (usage.inputTokens !== undefined || usage.outputTokens !== undefined) taskUsage?.record(scope, 'external', usage);
         }
       };
-      await (budgets ? budgets.track(scope, signal, true, run) : run());
+      await (taskUsage ? taskUsage.track(scope, true, run) : run());
     } catch (error) {
       if (!signal.aborted) failure = this.errorPayload(error);
     } finally {

@@ -51,7 +51,7 @@ import {
 } from '../tools/project-actions.ts';
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { scanSkills } from '../tools/skill-scanner.ts';
-import { TaskBudgets } from './task-budgets.ts';
+import { TaskUsageTracker } from './task-usage.ts';
 import { MessageQueues } from './message-queue.ts';
 import { AgentLoop } from './agent-loop.ts';
 import { AttachmentStore } from './attachments.ts';
@@ -389,15 +389,8 @@ export async function startRuntime({
     if (type === 'tool_result') scheduleIndex();
     publishAll(type, data, replayTurnId, eventId);
   };
-  const budgets: TaskBudgets = new TaskBudgets({
-    store, gate, publish: publishAll,
-    stop({ sessionId, turnId }) {
-      if (pipeline.isTurnActive(sessionId, turnId)) void pipeline.abortSessionRuns(sessionId);
-      else if (agent.activeTurnId(sessionId) === turnId) void agent.abort(sessionId);
-      else void orchestrator.abortSessionTasks(sessionId, turnId);
-    },
-  });
-  const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, budgets,
+  const taskUsage = new TaskUsageTracker({ store, publish: publishAll });
+  const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
     (id, turnId) => queues.takeInstruction(id, turnId));
   const native = new NativeAdapter(loop, store, models);
   const acpAdapter = ({ envCipher, ...config }: StoredAcpHarness) => new AcpAdapter({
@@ -485,7 +478,7 @@ export async function startRuntime({
   // 跨引擎统一的会话标题自动总结服务（内置引擎 / 外部引擎 / 编排流水线共用，关闭前统一等待）。
   const titles = new SessionTitleService({ store, models, publish: publishTurn, signal: shutdown.signal });
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
-    store, registry, checkpoints, gate, budgets, publish: publishAll, home, island,
+    store, registry, checkpoints, gate, usage: taskUsage, publish: publishAll, home, island,
     ...(Number(process.env.CREAONE_WORKER_TIMEOUT_MS) > 0 ? { workerTimeoutMs: Number(process.env.CREAONE_WORKER_TIMEOUT_MS) } : {}),
     ...(Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) > 0 ? { workerIdleTimeoutMs: Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) } : {}),
     isMasterActive: context => agent.isMasterActive(context) ||
@@ -834,7 +827,7 @@ export async function startRuntime({
 
     if (method === 'GET' && resource === 'activity' && count === 1) {
       return send(res, store.sessionActivity(gate.listPending(), url.searchParams.get('metrics') === '1'
-        ? (sid, tid) => budgets.activeElapsed(sid, tid) : undefined));
+        ? (sid, tid) => taskUsage.activeElapsed(sid, tid) : undefined));
     }
     if (method === 'GET' && resource === 'activity' && id === 'history' && action === 'export' && count === 3) {
       const range = url.searchParams.get('range') ?? '7d';
@@ -1145,7 +1138,7 @@ export async function startRuntime({
           for (const { payload } of page.events) {
             if (typeof payload.turnId === 'string') turnIds.add(payload.turnId);
           }
-          send(res, { ...page, usage: budgets.list(id, [...turnIds]) });
+          send(res, { ...page, usage: taskUsage.list(id, [...turnIds]) });
           if (compact && cursor === null) warmFileSources(page.before ? id : undefined);
           if (compact && page.events.some(({ payload }) => payload.argsRef || payload.outputRef)) {
             // 预热失败不影响历史消息，真正打开产物时仍会正常重试。
@@ -1201,7 +1194,7 @@ export async function startRuntime({
         }
         if (method === 'GET' && action === 'usage') {
           store.session(id);
-          return send(res, budgets.list(id));
+          return send(res, taskUsage.list(id));
         }
         if (action === 'queue') {
           if (method === 'GET') {

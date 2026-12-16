@@ -141,14 +141,13 @@ export const sceneUpdateSchema = sceneFields.partial();
 export const permissionModeSchema = z.enum(['standard', 'workspace', 'full']);
 export const defaultPermissionModeSchema = z.enum(['standard', 'workspace']);
 const agentConfigFields = {
-  taskTokenLimit: z.number().int().min(0).max(1_000_000_000).optional(),
-  taskTimeLimitMinutes: z.number().int().min(0).max(10_080).optional(),
-  maxModelSteps: z.number().int().min(8).max(100), defaultPermissionMode: defaultPermissionModeSchema,
+  defaultPermissionMode: defaultPermissionModeSchema,
 };
-export const agentConfigSchema = z.strictObject({ ...agentConfigFields, defaultPermissionMode: defaultPermissionModeSchema.default('standard') });
+// 保留普通对象读取，旧版本写入的预算与步数字段会被忽略，不再影响执行。
+export const agentConfigSchema = z.object({ ...agentConfigFields, defaultPermissionMode: defaultPermissionModeSchema.default('standard') });
 export const agentConfigPatchSchema = z.strictObject(agentConfigFields).partial()
   .refine(config => Object.values(config).some(value => value !== undefined), '至少提供一项配置');
-export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = { maxModelSteps: 40, defaultPermissionMode: 'standard' };
+export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = { defaultPermissionMode: 'standard' };
 export const emptyBodySchema = z.object({}).strict();
 export const projectActionIdSchema = z.enum(['compile', 'test_class']);
 export const projectActionStatusSchema = z.enum(['passed', 'failed', 'no_tests', 'env_error', 'rejected', 'approval_timeout', 'timed_out', 'aborted']);
@@ -1212,6 +1211,7 @@ export interface TaskUsage extends Turn, UsageTotals {
   elapsedMs: number;
   running: boolean;
   waiting: boolean;
+  /** 旧版本预算字段，仅用于读取已有记录；新任务固定为 0。 */
   tokenLimit: number;
   timeLimitMs: number;
   tokenIncrement: number;

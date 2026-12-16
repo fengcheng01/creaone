@@ -6,13 +6,13 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
 import { startRuntime } from '../src/runtime/server.ts';
-import { TaskBudgets } from '../src/runtime/task-budgets.ts';
+import { TaskUsageTracker } from '../src/runtime/task-usage.ts';
 import { Store } from '../src/storage/db.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
-async function until(read, check) {
+async function until(read, check, attempts = 300) {
   let data;
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < attempts; i++) {
     data = await read();
     if (check(data)) return data;
     await delay(20);
@@ -20,10 +20,15 @@ async function until(read, check) {
   assert.fail('状态超时 ' + JSON.stringify(data).slice(0, 400));
 }
 
-async function fixture(t, respond) {
-  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-budget-')));
+async function fixture(t, respond, prepare) {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-usage-')));
+  const data = join(dir, 'data');
+  if (prepare) {
+    const store = new Store(data);
+    try { prepare(store); } finally { store.close(); }
+  }
   const model = await startFakeModel({ respond });
-  const start = () => startRuntime({ host: createKeychain(), home: join(dir, 'data'), islandBridgePath: null, externalHarnesses: [] });
+  const start = () => startRuntime({ host: createKeychain(), home: data, islandBridgePath: null, externalHarnesses: [] });
   let runtime = await start();
   t.after(async () => {
     await runtime.close();
@@ -44,47 +49,35 @@ async function fixture(t, respond) {
     });
   }
   await api('/models', { apiType: 'openai-compatible', baseUrl: model.baseUrl, name: '模拟', models: ['group/test'], isDefault: true });
-  const ws = await api('/workspaces', { name: '预算', kind: 'coding', rootPath: dir });
-  const session = await api('/sessions', { workspaceId: ws.id, scene: 'coding', title: '任务预算', permissionMode: 'full' });
+  const ws = await api('/workspaces', { name: '用量', kind: 'coding', rootPath: dir });
+  const session = await api('/sessions', { workspaceId: ws.id, scene: 'coding', title: '任务用量', permissionMode: 'full' });
   const path = '/sessions/' + session.id;
   return { api, raw, path,
-    pending: async () => (await until(() => api(path + '/approvals'), rows => rows.length === 1))[0],
     usage: () => api(path + '/usage'),
-    resolve: (id, decision, code) => api('/approvals/' + id + '/resolve', { decision }, 'POST', code),
     restart: async () => { await runtime.close(); runtime = await start(); },
   };
 }
 
 const config = '/app/agent/config';
 
-test('主对话合并只读子代理用量，完整访问下仍需单次追加，重启保存且新轮独立', async t => {
+test('主对话合并只读子代理用量，历史与导出保持同一份任务统计', async t => {
   const f = await fixture(t, ({ task, toolCount, write }) => {
     if (task === '复核' && !toolCount) writeToolCalls(write, ['spawn_subagent', { role: '复核', task: '检查代码' }]);
     else write({ content: '已完成' }, 'stop');
     return true;
   });
-  await f.api(config, { taskTokenLimit: -1 }, 'PATCH', 40001);
-  await f.api(config, { taskTimeLimitMinutes: 1.5 }, 'PATCH', 40001);
-  await f.api(config, { taskTokenLimit: 2000, taskTimeLimitMinutes: 5 }, 'PATCH');
   await f.api(f.path + '/messages', { content: '复核' });
-  const card = await f.pending();
-  assert.equal(card.toolName, 'task_budget');
-  assert.equal(card.budget, true);
-  assert.match(card.commandOrPath.replaceAll(',', ''), /4608/u);
-  assert.equal(card.allowSession, false);
-  const [paused] = await f.usage();
-  assert.equal(paused.waiting, true);
-  assert.equal(paused.sources.main.inputTokens, 1280);
-  assert.equal(paused.sources.subagent.outputTokens, 24);
-  await f.resolve(card.approvalId, 'allow_session', 40001);
-  await f.resolve(card.approvalId, 'allow_once');
-  await f.resolve(card.approvalId, 'allow_once', 40401);
-  const [done] = await until(f.usage, rows => !rows[0].running);
+  const [done] = await until(f.usage, rows => rows.length === 1 && !rows[0].running);
   assert.equal(done.calls, 3);
+  assert.equal(done.sources.main.inputTokens, 2560);
+  assert.equal(done.sources.subagent.inputTokens, 1280);
+  assert.equal(done.sources.subagent.outputTokens, 24);
   assert.equal(done.inputTokens + done.outputTokens, 3912);
-  assert.equal(done.tokenLimit, 4608);
+  assert.equal(done.tokenLimit, 0);
+  assert.equal(done.timeLimitMs, 0);
   assert.equal(done.partialCalls, 0);
   assert.ok(done.elapsedMs > 0);
+
   const history = await f.api('/activity/history?range=24h');
   assert.equal(history.issue, 'all');
   const record = history.records.find(item => item.turnId === done.turnId);
@@ -104,8 +97,9 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
   assert.deepEqual(record.usage, {
     elapsedMs: done.elapsedMs, calls: done.calls, inputTokens: done.inputTokens,
     outputTokens: done.outputTokens, partialCalls: done.partialCalls,
-    timeLimitMs: done.timeLimitMs, tokenLimit: done.tokenLimit,
+    timeLimitMs: 0, tokenLimit: 0,
   });
+
   const searched = await f.api('/activity/history?range=24h&q=' + encodeURIComponent('复核') + '&status=completed');
   assert.equal(searched.records.length, 1);
   assert.deepEqual(searched.counts, history.counts);
@@ -123,6 +117,7 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
   assert.equal(network.issue, 'network');
   assert.equal(network.records.length, 0);
   assert.equal(network.counts.all, 0);
+
   const exported = await f.raw('/activity/history/export?range=24h&q=' + encodeURIComponent('复核') + '&status=completed');
   assert.equal(exported.status, 200);
   assert.match(exported.headers.get('content-type') ?? '', /^text\/csv/u);
@@ -136,6 +131,7 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
   assert.equal(csv.startsWith('\uFEFF"结束时间"'), true);
   assert.equal(csv.trimEnd().split('\r\n').length, 2);
   assert.match(csv, /复核/u);
+
   await f.api('/activity/history?range=bad', undefined, 'GET', 40001);
   await f.api('/activity/history/export?range=bad', undefined, 'GET', 40001);
   await f.api('/activity/history?range=24h&before=not-a-cursor', undefined, 'GET', 40001);
@@ -145,87 +141,85 @@ test('主对话合并只读子代理用量，完整访问下仍需单次追加�
   await f.api('/activity/history/export?range=24h&issue=unknown', undefined, 'GET', 40001);
   await f.api('/activity/history?range=24h&q=' + 'x'.repeat(81), undefined, 'GET', 40001);
   await f.api('/activity/history/export?range=24h&q=' + 'x'.repeat(81), undefined, 'GET', 40001);
+
   await f.restart();
   assert.deepEqual(await f.usage(), [done]);
-  assert.equal((await f.api(config)).taskTimeLimitMinutes, 5);
+  assert.deepEqual(await f.api(config), { defaultPermissionMode: 'standard' });
   await f.api(f.path + '/messages', { content: '下一轮' });
-  const all = await until(f.usage, rows => rows.length === 2 && rows.every(r => !r.running));
-  assert.equal(all.find(r => r.turnId !== done.turnId).tokenLimit, 2000);
+  const all = await until(f.usage, rows => rows.length === 2 && rows.every(row => !row.running));
+  assert.ok(all.every(row => row.tokenLimit === 0 && row.timeLimitMs === 0));
 });
 
-test('拒绝追加立即停止主轮，队列保留暂停且不再请求模型', async t => {
-  let calls = 0;
-  const f = await fixture(t, ({ write }) => {
-    calls++;
-    writeToolCalls(write, ['list_dir', { path: '.' }]);
+test('旧版本保存的预算和步数限制被忽略，长链路任务继续执行且不触发审批', async t => {
+  const f = await fixture(t, ({ task, toolCount, write }) => {
+    if (task === '旧限制回归') {
+      if (toolCount < 8) writeToolCalls(write, ['list_dir', { path: '.' }]);
+      else write({ content: '长链路完成' }, 'stop');
+    } else write({ content: '已完成' }, 'stop');
     return true;
+  }, store => {
+    store.run("INSERT INTO app_settings(key,value_json) VALUES('agent_config',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify({
+        taskTokenLimit: 1,
+        taskTimeLimitMinutes: 1,
+        maxModelSteps: 8,
+        defaultPermissionMode: 'standard',
+      }));
   });
-  await f.api(config, { taskTokenLimit: 1304 }, 'PATCH');
-  await f.api(f.path + '/messages', { content: '连续检查' });
-  const card = await f.pending();
-  await f.api(f.path + '/queue', { content: '保持排队' });
-  await f.resolve(card.approvalId, 'reject');
-  await until(f.usage, rows => !rows[0].running);
-  assert.equal((await f.api('/activity'))[0].status, 'cancelled');
-  assert.ok((await f.api(f.path + '/queue')).paused);
-  assert.equal(calls, 1);
+  assert.deepEqual(await f.api(config), { defaultPermissionMode: 'standard' });
+  await f.api(f.path + '/messages', { content: '旧限制回归' });
+  const [done] = await until(f.usage, rows => rows.length === 1 && !rows[0].running);
+  assert.equal(done.calls, 9);
+  assert.equal(done.tokenLimit, 0);
+  assert.equal(done.timeLimitMs, 0);
+  assert.deepEqual(await f.api(f.path + '/approvals'), []);
+  const history = await f.api('/activity/history?range=24h');
+  assert.equal(history.records.find(item => item.turnId === done.turnId).status, 'completed');
 });
 
-test('编排 Worker 多步及审测返工共享额度，拒绝后不会自动重试', async t => {
-  let calls = 0;
-  const f = await fixture(t, ({ write, toolCount }) => {
-    calls++;
-    if (!toolCount) writeToolCalls(write, ['list_dir', { path: '.' }]);
-    else write({ content: '缺少审测结果，需要重试' }, 'stop');
+test('编排 Worker 的模型调用计入同一任务的用量记录', { timeout: 20_000 }, async t => {
+  const review = '审测结果\n```json\n' + JSON.stringify({ passed: true, summary: '审测通过', issues: [] }) + '\n```';
+  const f = await fixture(t, ({ task, write }) => {
+    write({ content: String(task).startsWith('[reviewing/') ? review : '已完成' }, 'stop');
     return true;
   });
   await f.api('/orchestration/profile', { presetId: 'creaone-native-only' }, 'PATCH');
-  await f.api(config, { taskTokenLimit: 1304 }, 'PATCH');
-  await f.api(f.path + '/workflows', { prompt: '检查变更', mode: 'review_only' });
-  const first = await f.pending();
-  assert.equal(calls, 1);
-  await f.api(config, { taskTokenLimit: 0 }, 'PATCH');
-  await f.resolve(first.approvalId, 'allow_once');
-  const second = await f.pending();
-  assert.equal(calls, 2);
-  assert.match(second.commandOrPath.replaceAll(',', ''), /3912/u);
-  await f.resolve(second.approvalId, 'reject');
-  await until(() => f.api(f.path + '/workflows'), rows => rows[0].status === 'cancelled');
-  const [u] = await f.usage();
-  assert.equal(calls, 2);
-  assert.equal(u.sources.worker.calls, 2);
-  assert.equal(u.inputTokens, 2560);
+  const started = await f.api(f.path + '/workflows', { prompt: '检查变更', mode: 'review_only' });
+  await until(async () => (await f.api(f.path + '/workflows')).find(run => run.id === started.id),
+    run => run && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status), 800);
+  const rows = await until(f.usage, list => list.find(row => row.turnId === started.turnId && !row.running));
+  const usage = rows.find(row => row.turnId === started.turnId);
+  assert.ok(usage.sources.worker.calls >= 1);
+  assert.equal(usage.inputTokens, usage.sources.worker.inputTokens);
+  assert.equal(usage.outputTokens, usage.sources.worker.outputTokens);
 });
 
-test('并发任务耗时取时间并集，预算等待不计时，共享一次确认，缺失用量显式标记', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'budget-clock-'));
+test('并发执行共享同一任务时钟，缺失用量显式标记为部分统计', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-clock-'));
   const store = new Store(dir);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   const sessionId = store.createSession({ workspaceId: store.workspaces()[0].id }).id;
-  store.patchAgentConfig({ taskTimeLimitMinutes: 1 });
   const scope = { sessionId, turnId: 'test' };
-  const grant = Promise.withResolvers();
-  let now = 0, approvals = 0;
+  let now = 0;
   t.mock.method(performance, 'now', () => now);
-  const signal = new AbortController().signal;
-  const budgets = new TaskBudgets({ store, gate: { wait: () => { approvals++; return grant.promise; } },
-    publish() {}, stop() { assert.fail(); } });
-  await budgets.track(scope, signal, false, async () => {
+  const tracker = new TaskUsageTracker({ store, publish() {} });
+  await tracker.track(scope, false, async () => {
     now = 10_000;
-    await budgets.track(scope, signal, false, async () => {
+    await tracker.track(scope, false, async () => {
       now = 61_000;
-      const a = budgets.before(scope, 'main', signal);
-      const b = budgets.before(scope, 'worker', signal);
+      assert.equal(tracker.activeElapsed(sessionId, 'test'), 61_000);
+      tracker.before(scope, 'main');
+      tracker.before(scope, 'worker');
       now = 131_000;
-      grant.resolve(true);
-      await Promise.all([a, b]);
-      budgets.record(scope, 'worker', { outputTokens: 15 });
+      tracker.record(scope, 'worker', { outputTokens: 15 });
       now = 132_000;
     });
   });
-  const [usage] = budgets.list(sessionId);
-  assert.equal(usage.elapsedMs, 62_000);
+  const [usage] = tracker.list(sessionId);
+  assert.equal(usage.elapsedMs, 132_000);
+  assert.equal(usage.calls, 2);
   assert.equal(usage.partialCalls, 2);
   assert.equal(usage.outputTokens, 15);
-  assert.equal(approvals, 1);
+  assert.equal(usage.tokenLimit, 0);
+  assert.equal(usage.timeLimitMs, 0);
 });

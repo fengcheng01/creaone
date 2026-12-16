@@ -33,7 +33,7 @@ import { orchestratorTools } from './orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
 import { ApprovalTimeoutError, persistentPermissionGate } from './permission-gate.ts';
 import type { PermissionGate } from './permission-gate.ts';
-import type { TaskBudgets } from './task-budgets.ts';
+import type { TaskUsageTracker } from './task-usage.ts';
 import { runSubagent, subagentInput } from './subagent-runner.ts';
 import { SessionTitleService } from './session-title.ts';
 import { readSessionHistory, sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
@@ -42,7 +42,9 @@ import { formatOrchestrationPrompt } from './workflow-pipeline.ts';
 
 const metricsIntervalMs = 300;
 const summaryPrefix = '[历史对话压缩摘要]：\n';
-const stepLimitPrompt = '已达到本轮工具调用步数上限，请立即停止继续调用工具，直接用清晰的 Markdown 结构汇总已完成的工作、当前状态、关键证据以及尚未完成的下一步建议。';
+// 仅用于防止异常模型无限调用工具，不提供用户配置。
+const agentSafetyStepLimit = 256;
+const stepLimitPrompt = '已达到本轮安全执行步数上限，请立即停止继续调用工具，直接用清晰的 Markdown 结构汇总已完成的工作、当前状态、关键证据以及尚未完成的下一步建议。';
 const maxLengthContinuations = 3;
 const mcpCommandToolName = /(?:^|[_-])(terminal|shell|exec|execute|command|cmd|bash|powershell)(?:$|[_-])/iu;
 
@@ -151,14 +153,14 @@ export class AgentLoop {
   private readonly titles: SessionTitleService;
   private readonly shutdown = new AbortController();
   readonly gate: PermissionGate;
-  readonly budgets?: TaskBudgets;
+  readonly usage?: TaskUsageTracker;
   private readonly takeInstruction?: (sessionId: string, turnId: string) => string | undefined;
 
   constructor(store: Store, snapshots: Snapshots, models: Models, publish: Publish, mcp?: McpManager, browser?: BrowserManager,
-    projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, budgets?: TaskBudgets,
+    projectActionExecutor?: ProjectActionExecutor, gate?: PermissionGate, attachments?: AttachmentStore, usage?: TaskUsageTracker,
     takeInstruction?: (sessionId: string, turnId: string) => string | undefined) {
     this.takeInstruction = takeInstruction;
-    this.budgets = budgets;
+    this.usage = usage;
     this.store = store;
     this.snapshots = snapshots;
     this.models = models;
@@ -259,7 +261,7 @@ export class AgentLoop {
     };
     const run = () => this.run(turn, input, model, past, root, workspaceFiles, { content, textBlocks, imageAttachments }, options);
     const task = Promise.resolve().then(() =>
-      this.budgets ? this.budgets.track({ sessionId, turnId }, turn.executionSignal, false, run) : run())
+      this.usage ? this.usage.track({ sessionId, turnId }, false, run) : run())
       .catch(() => this.publish('turn_error', { sessionId, turnId, code: 50001, message: '无法保存轮次事件' }))
       .finally(() => this.active.delete(sessionId));
     this.active.set(sessionId, { turnId, controller, task,
@@ -308,14 +310,12 @@ export class AgentLoop {
         ? { ...(workerOffice ?? {}), ...(workerReasoning ?? {}), ...(Object.keys(workerMergedOpenai).length ? { openai: workerMergedOpenai } : {}) }
         : undefined;
       const result = streamText({
-        prepareStep: async () => {
-          const pending = this.budgets?.before(request, 'worker', executionSignal, worker.taskId);
-          const waiting = this.budgets?.waiting(request);
-          try { await pending; } finally { if (waiting) callbacks.approvalSettled?.(); }
+        prepareStep: () => {
+          this.usage?.before(request, 'worker');
           return {};
         },
-        onStepFinish: ({ usage }) => this.budgets?.record(request, 'worker', usage),
-        model, tools, abortSignal: executionSignal, stopWhen: stepCountIs(this.store.agentConfig().maxModelSteps),
+        onStepFinish: ({ usage }) => this.usage?.record(request, 'worker', usage),
+        model, tools, abortSignal: executionSignal, stopWhen: stepCountIs(agentSafetyStepLimit),
         maxRetries: 0, maxOutputTokens: this.models.maxOutputTokens(selection),
         providerOptions: workerProviderOptions as Parameters<typeof streamText>[0]['providerOptions'],
         system: [this.systemPrompt(session, this.store.workspace(session.workspaceId).rootPath, skills, enabled, [], request.depth), request.systemAppend]
@@ -352,9 +352,9 @@ export class AgentLoop {
   private async compact(session: Session, history: ReturnType<typeof uncompressedMessages>, compactedBeforeSeq: number,
     selection: ReturnType<Models['select']>, signal: AbortSignal, autoTurnId?: string): Promise<CompactSessionResult> {
     const scope = autoTurnId ? { sessionId: session.id, turnId: autoTurnId } : undefined;
-    if (scope) await this.budgets?.before(scope, 'compaction', signal);
+    if (scope) this.usage?.before(scope, 'compaction');
     const { text } = await generateText({
-      onStepFinish: ({ usage }) => { if (scope) this.budgets?.record(scope, 'compaction', usage); },
+      onStepFinish: ({ usage }) => { if (scope) this.usage?.record(scope, 'compaction', usage); },
       model: this.models.connect(this.models.utility(selection)), maxOutputTokens: 2048, maxRetries: 0,
       abortSignal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
       system: '将提供的对话记录和已有摘要合并为简洁的中文结构化摘要。使用「已完成任务」「关键代码/文件结论」「待办与约束」三节。' +
@@ -479,7 +479,7 @@ export class AgentLoop {
       let lengthContinuations = 0;
       let nextSeparate = false;
       let lastMetricsMs = -Infinity;
-      const maxSteps = this.store.agentConfig().maxModelSteps;
+      const maxSteps = agentSafetyStepLimit;
       const emitText = (delta: string, separate: boolean) => {
         if (separate && text) turn.answerStart = text.length;
         if (separate && text && !text.endsWith('\n\n')) {
@@ -495,7 +495,7 @@ export class AgentLoop {
         stats = { ...stats, steps: stats.steps + 1 };
         for (let streamRetries = 0; ;) {
           signal.throwIfAborted();
-          await this.budgets?.before(scope, 'main', signal);
+          this.usage?.before(scope, 'main');
           signal.throwIfAborted();
           // 仅在工具返回后的正常模型步骤接收。网络重试沿用同一份消息，步数耗尽后的汇总不接收。
           if (afterTools && step < maxSteps) {
@@ -538,7 +538,7 @@ export class AgentLoop {
               : undefined;
             const providerOptions = mergedProviderOptions as Parameters<typeof streamText>[0]['providerOptions'];
             const result = streamText({
-              onStepFinish: ({ usage }) => this.budgets?.record(scope, 'main', usage),
+              onStepFinish: ({ usage }) => this.usage?.record(scope, 'main', usage),
               model, tools: stepTools, system, messages, abortSignal: stepSignal, maxRetries: 0, maxOutputTokens,
               providerOptions,
               onError: () => { /* 原始供应商错误可能包含请求头，统一由运行时处理。 */ },
@@ -953,7 +953,7 @@ export class AgentLoop {
     if (!worker) tools.spawn_subagent = define('spawn_subagent', '并行委派独立的只读调研或复核任务', subagentInput, async input => {
       const task = runSubagent(model, input, {
         ...scope, root, protectedHome: this.snapshots.home, files: root ? files?.forWorkspace() : undefined, officeEnabled,
-        budgets: this.budgets, signal: AbortSignal.any([signal, turn.subagentController.signal]),
+        usage: this.usage, signal: AbortSignal.any([signal, turn.subagentController.signal]),
         started: event => {
           this.store.append(session.id, 'tool', 'subagent_started', event);
           this.publish('subagent_started', event);

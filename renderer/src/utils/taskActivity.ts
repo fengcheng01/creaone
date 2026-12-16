@@ -234,16 +234,6 @@ export function summarizeActivity(rows: readonly SessionActivity[]) {
   return { calls, tokens, partial, measured, median, completed: elapsed.length };
 }
 
-export function taskBudgets({ usage, status }: SessionActivity) {
-  if (!usage || (status !== "running" && status !== "pending")) return [];
-  return [
-    { name: "时间预算", used: usage.elapsedMs, limit: usage.timeLimitMs },
-    { name: "Token 预算", used: usage.inputTokens + usage.outputTokens, limit: usage.tokenLimit }
-  ].filter(item => item.limit > 0).map(item => ({
-    ...item, percent: Math.floor(item.used / item.limit * 100)
-  }));
-}
-
 export function queueActivitySummary(row: SessionActivity) {
   if (!row.queueCount) return null;
   const workflows = Math.max(0, Math.min(row.queueCount, row.queueWorkflowCount ?? 0));

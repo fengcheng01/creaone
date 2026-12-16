@@ -71,7 +71,7 @@ type Work = {
 };
 
 interface Options {
-  budgets?: import('./task-budgets.ts').TaskBudgets;
+  usage?: import('./task-usage.ts').TaskUsageTracker;
   store: Store;
   registry: HarnessRegistry;
   checkpoints: GitCheckpoints;
@@ -355,7 +355,7 @@ export class OrchestratorEngine {
       work.controller.abort(new ApiError(50001, reason));
     };
     // 等待人工审批期间挂起：空闲看门狗与总时限都不计时，审批结束后从零重新计时。
-    const awaitingApproval = () => pendingApprovals > 0 || this.options.budgets?.waiting({ sessionId, turnId }) || Boolean(this.options.gate?.hasPendingTask?.(id));
+    const awaitingApproval = () => pendingApprovals > 0 || Boolean(this.options.gate?.hasPendingTask?.(id));
     const touchActivity = () => {
       clearTimeout(idleTimer);
       idleTimer = undefined;
@@ -471,8 +471,8 @@ export class OrchestratorEngine {
           work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId),
         ].filter(Boolean).join('\n\n'),
       }, callbacks);
-      const adapterRun = Promise.resolve().then(() => this.options.budgets
-        ? this.options.budgets.track({ sessionId, turnId }, signal, workerHarness !== NATIVE_HARNESS, run, id)
+      const adapterRun = Promise.resolve().then(() => this.options.usage
+        ? this.options.usage.track({ sessionId, turnId }, workerHarness !== NATIVE_HARNESS, run)
         : run());
       adapterRun.catch(() => {});
       try {

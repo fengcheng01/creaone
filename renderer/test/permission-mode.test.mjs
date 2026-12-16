@@ -20,7 +20,7 @@ import { DEFAULT_AGENT_CONFIG } from "../src/types/contract.ts";
 
 test("DEFAULT_AGENT_CONFIG 与默认权限归一化严禁默认开启 full 模式", () => {
   assert.equal(DEFAULT_AGENT_CONFIG.defaultPermissionMode, "standard");
-  assert.equal(DEFAULT_AGENT_CONFIG.maxModelSteps, 40);
+  assert.equal("maxModelSteps" in DEFAULT_AGENT_CONFIG, false);
 
   assert.equal(normalizeDefaultPermissionMode("standard"), "standard");
   assert.equal(normalizeDefaultPermissionMode("workspace"), "workspace");

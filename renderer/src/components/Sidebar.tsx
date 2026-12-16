@@ -1,13 +1,13 @@
 /**
  * 左侧工作空间与历史会话导航栏组件
- * 支持工作空间切换/创建/删除、FTS5 全文检索、按空间分组折叠 + 组内新建 + 一键切换按时间、底部插件状态卡
+ * 支持工作空间切换/创建/删除、FTS5 全文检索、按空间分组折叠 + 组内新建 + 一键切换按时间、底部设置入口
  */
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { isPluginError, resolveSceneMeta, type Session, type WorkspaceKind } from "../types/contract";
+import { resolveSceneMeta, type Session, type WorkspaceKind } from "../types/contract";
 import {
   ArrowDownWideNarrow, ChevronRight, Folder, FolderPlus, Folders, Pencil, Plus,
-  Puzzle, Search, SquarePen, Trash2, UserRound, X
+  Search, Settings2, SquarePen, Trash2, UserRound, X
 } from "lucide-react";
 import { TaskButton, SessionStatus } from "./TaskCenter";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -202,7 +202,6 @@ export const Sidebar: React.FC = () => {
     sessionGroupMode,
     collapsedSpaces,
     searchQuery,
-    plugins,
     setSearchQuery,
     setSessionGroupMode,
     toggleSpaceCollapsed,
@@ -284,14 +283,6 @@ export const Sidebar: React.FC = () => {
       setSubmittingSpace(false);
     }
   };
-
-  /** 统计插件健康状态 */
-  const pluginStats = useMemo(() => {
-    const healthy = plugins.filter((p) => !isPluginError(p));
-    const enabled = healthy.filter((p) => p.enabled).length;
-    const errored = plugins.filter((p) => isPluginError(p)).length;
-    return { total: healthy.length, enabled, errored };
-  }, [plugins]);
 
   // 全文检索只过滤侧栏。会话上下文、草稿键与设置始终使用完整列表。
   const query = searchQuery.trim();
@@ -452,10 +443,8 @@ export const Sidebar: React.FC = () => {
             </div>
           )}
 
-          <button className="plugin-link" onClick={() => openSettings("plugins")}
-            title={`已启用 ${pluginStats.enabled} / ${pluginStats.total} 个插件`}>
-            <Puzzle size={16} />插件与技能
-            {pluginStats.errored > 0 && <span>{pluginStats.errored} 异常</span>}
+          <button className="sidebar-settings-link" onClick={() => openSettings("models")} title="打开设置中心">
+            <Settings2 size={16} />设置
           </button>
         </div>
       </aside>

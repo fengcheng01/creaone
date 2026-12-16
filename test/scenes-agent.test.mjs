@@ -53,7 +53,7 @@ async function setup(t) {
   return { home, restart, api, expectError, runTurn, get config() { return runtime.config; } };
 }
 
-test('场景 CRUD 与 Agent 步数配置按契约校验并跨重启保存', async t => {
+test('场景 CRUD 与默认权限配置按契约校验并跨重启保存', async t => {
   const env = await setup(t);
   const { api, expectError, restart } = env;
   const config = '/app/agent/config';
@@ -63,7 +63,7 @@ test('场景 CRUD 与 Agent 步数配置按契约校验并跨重启保存', asyn
   const builtins = await api('/scenes');
   assert.deepEqual(new Set(builtins.map(scene => scene.id)), new Set(['coding', 'triage', 'review', 'office']));
   assert.ok(builtins.every(scene => scene.isBuiltin && scene.instruction));
-  assert.deepEqual(await api(config), { maxModelSteps: 40, defaultPermissionMode: 'standard' });
+  assert.deepEqual(await api(config), { defaultPermissionMode: 'standard' });
 
   const create = { id: ' report_2 ', label: '报告整理', instruction: '梳理关键证据。' };
   const report = await api('/scenes', 'POST', create);
@@ -88,15 +88,15 @@ test('场景 CRUD 与 Agent 步数配置按契约校验并跨重启保存', asyn
   const updated = await api('/scenes/' + report.id, 'PATCH', { defaultRightTab: 'table', toolsBadge: '报表工具' });
   assert.deepEqual({ ...updated, updatedAt: report.updatedAt }, { ...report, defaultRightTab: 'table', toolsBadge: '报表工具' });
 
-  for (const maxModelSteps of [7, 101, 8.5, '40']) await expectError(400, 40001, config, 'PATCH', { maxModelSteps });
-  await expectError(400, 40001, config, 'PATCH', { maxModelSteps: 40, unexpected: true });
+  await expectError(400, 40001, config, 'PATCH', { maxModelSteps: 40 });
+  await expectError(400, 40001, config, 'PATCH', { taskTokenLimit: 2000 });
+  await expectError(400, 40001, config, 'PATCH', { taskTimeLimitMinutes: 5 });
+  await expectError(400, 40001, config, 'PATCH', { defaultPermissionMode: 'workspace', unexpected: true });
   await expectError(400, 40001, config, 'PATCH', {});
   await expectError(400, 40001, config, 'PATCH', { defaultPermissionMode: 'full' });
-  assert.deepEqual(await api(config, 'PATCH', { maxModelSteps: 8 }), { maxModelSteps: 8, defaultPermissionMode: 'standard' });
-  assert.deepEqual(await api(config, 'PATCH', { maxModelSteps: 100 }), { maxModelSteps: 100, defaultPermissionMode: 'standard' });
-  assert.deepEqual(await api(config, 'PATCH', { defaultPermissionMode: 'workspace' }), { maxModelSteps: 100, defaultPermissionMode: 'workspace' });
+  assert.deepEqual(await api(config, 'PATCH', { defaultPermissionMode: 'workspace' }), { defaultPermissionMode: 'workspace' });
   await restart();
-  assert.deepEqual(await api(config), { maxModelSteps: 100, defaultPermissionMode: 'workspace' });
+  assert.deepEqual(await api(config), { defaultPermissionMode: 'workspace' });
   const saved = await api('/scenes');
   assert.deepEqual(saved.find(scene => scene.id === 'coding'), coding);
   assert.deepEqual(saved.find(scene => scene.id === report.id), updated);
@@ -105,7 +105,7 @@ test('场景 CRUD 与 Agent 步数配置按契约校验并跨重启保存', asyn
   assert.ok(!(await api('/scenes')).some(scene => scene.id === report.id));
 });
 
-test('自定义场景保留工具并注入提示词，模型跨步分段且触顶无工具总结', async t => {
+test('自定义场景保留工具并注入提示词，长链路不再被旧步数限制截断', async t => {
   const { home, api, runTurn } = await setup(t);
   writeFileSync(join(home, 'evidence.txt'), '可用于总结的证据');
   const fake = await startFakeModel({
@@ -118,11 +118,15 @@ test('自定义场景保留工具并注入提示词，模型跨步分段且触�
           write({ content: '## 结果' });
           write({ content: '\n已核对。' }, 'stop');
         }
-      } else if (task === '验证步数上限') {
+      } else if (task === '验证长链路') {
         if (toolCount === 0) write({ content: '阶段一\n' });
         if (toolCount === 1) write({ content: '阶段二\n\n' });
         if (toolCount === 7) write({ content: '阶段三' });
-        writeToolCalls(write, ['read_file', { path: 'evidence.txt' }]);
+        if (toolCount < 8) writeToolCalls(write, ['read_file', { path: 'evidence.txt' }]);
+        else {
+          write({ reasoning_content: '根据已读取的证据汇总。' });
+          write({ content: '## 阶段汇总' }, 'stop');
+        }
       } else if (task === '验证场景回退') {
         write({ content: '通用提示已启用。' }, 'stop');
       } else {
@@ -153,22 +157,18 @@ test('自定义场景保留工具并注入提示词，模型跨步分段且触�
   }
 
   await api('/scenes/' + scene, 'PATCH', { instruction: '使用更新后的场景指令。' });
-  await api('/app/agent/config', 'PATCH', { maxModelSteps: 8 });
   const start = fake.contexts.length;
-  const { completed, events } = await runTurn(route, '验证步数上限');
+  const { completed, events } = await runTurn(route, '验证长链路');
   assert.equal(completed.finishReason, 'stop');
-  assert.equal(completed.stepLimitReached, true);
+  assert.equal(completed.stepLimitReached, undefined);
   assert.equal(completed.stats.steps - natural.completed.stats.steps, 9);
   assert.equal(completed.stats.rounds - natural.completed.stats.rounds, 1);
   assert.equal(completed.stats.outputTokens - natural.completed.stats.outputTokens, 9 * 24);
   const calls = fake.contexts.slice(start).filter(body => body.stream);
   assert.equal(calls.length, 9);
-  for (const call of calls.slice(0, 8)) assert.ok(call.tools.length);
+  for (const call of calls) assert.ok(call.tools.length);
   assert.match(calls[0].messages.find(message => message.role === 'system').content, /使用更新后的场景指令。/u);
-  const summary = calls.at(-1);
-  assert.equal(summary.tools, undefined);
-  assert.match(summary.messages.at(-1).content, /^已达到本轮工具调用步数上限/u);
-  assert.equal(summary.messages.filter(message => message.role === 'tool').length, 8);
+  assert.equal(calls.at(-1).messages.filter(message => message.role === 'tool').length, 8);
 
   const deltas = events.filter(event => event.type === 'text_delta').map(event => event.data.delta);
   assert.deepEqual(deltas, ['阶段一\n', '\n', '阶段二\n\n', '阶段三', '\n\n', '## 阶段汇总']);
@@ -177,7 +177,7 @@ test('自定义场景保留工具并注入提示词，模型跨步分段且触�
   const history = await api(route + '/events');
   const persisted = history.filter(event => event.payload.turnId === completed.turnId);
   assert.deepEqual(persisted.find(event => event.type === 'assistant_message').payload, {
-    turnId: completed.turnId, content: deltas.join(''), stepLimitReached: true,
+    turnId: completed.turnId, content: deltas.join(''),
   });
   assert.deepEqual(persisted.find(event => event.type === 'reasoning_delta').payload, { turnId: completed.turnId, delta: reasoning });
   assert.deepEqual(persisted.find(event => event.type === 'turn_completed').payload, completed);

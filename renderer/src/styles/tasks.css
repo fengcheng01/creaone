@@ -423,12 +423,11 @@
   border-radius: 10px;
   background: var(--bg-muted);
 }
-.task-metrics, .task-detail, .task-budget { font-size: 11.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.task-metrics, .task-detail { font-size: 11.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .task-metrics strong { display: block; font-size: 15px; color: var(--text-primary); margin-top: 4px; overflow-wrap: anywhere; }
 .task-history-metrics { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-.task-detail, .task-budget { display: flex; align-items: center; gap: 7px; margin-top: 5px; flex-wrap: wrap; }
+.task-detail { display: flex; align-items: center; gap: 7px; margin-top: 5px; flex-wrap: wrap; }
 .task-detail em { color: var(--red); font-style: normal; }
-.task-budget progress { width: min(120px, 45%); height: 6px; accent-color: var(--accent); }
 .task-dialog > div { display: flex; flex-direction: column; max-height: 90vh; }
 .task-trend {
   margin: 0 18px 12px;

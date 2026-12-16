@@ -1266,11 +1266,11 @@ const AssistantMessageCard: React.FC<{
           <LiveActivity label={entry.content ? "正在生成回复" : "思考中"} />
         )}
 
-        {/* 步数触顶阶段性汇总提示与一键继续 */}
+        {/* 兼容旧记录中的安全步数提示与一键继续 */}
         {entry.stepLimitReached && !entry.isStreaming && (
           <div className="step-limit-banner">
             <span>
-              ⚡ 已达到单轮工具调用步数上限，以上为阶段性汇总结果（可在「设置 → 场景与行为」调节步数上限）。
+              ⚡ 上一轮达到安全执行步数上限，以上为阶段性汇总结果。
             </span>
             <button
               type="button"
@@ -2432,7 +2432,7 @@ export const ChatStage: React.FC = () => {
     `累计输入：${sessionStats.inputTokens.toLocaleString()} · ${
       cacheReported ? `缓存命中：${sessionStats.cachedInputTokens.toLocaleString()} (${cacheHitPercent}%)` : "缓存命中：引擎未上报"
     } · 累计输出：${sessionStats.outputTokens.toLocaleString()}`,
-    usageEstimated ? "≈ 表示含文本估算值。估算部分不计入任务预算，旧会话仅估算已加载记录。" : "",
+    usageEstimated ? "≈ 表示含文本估算值。估算部分不计入任务用量，旧会话仅估算已加载记录。" : "",
     contextEstimated ? "上下文用量或窗口为估算值，可能不含引擎内部记录" : "",
     telemetrySourceLine,
     "上下文与速度对应当前引擎，轮次、步数和用量按会话累计"
@@ -3282,7 +3282,7 @@ export const ChatStage: React.FC = () => {
                           openSettings("scenes");
                         }}
                       >
-                        ＋ 自定义工作场景 / 调整步数上限
+                        ＋ 自定义工作场景
                       </button>
                     </div>
                   </div>

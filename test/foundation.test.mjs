@@ -92,7 +92,7 @@ test('旧技能与 MCP 表迁移后保留已有记录并支持重复初始化', 
   }
 });
 
-test('旧会话迁移后保留历史摘要并在重开数据库时还原压缩游标和统计', async t => {
+test('旧会话迁移后保留历史摘要，忽略旧执行限制并还原压缩游标和统计', async t => {
   const { Store } = await import('../src/storage/db.ts');
   const home = fixture(t);
   const old = new DatabaseSync(join(home, 'creaone.sqlite'));
@@ -112,7 +112,7 @@ test('旧会话迁移后保留历史摘要并在重开数据库时还原压缩�
   try {
     const session = initial.session('old-session');
     assert.equal(session.permissionMode, 'standard');
-    assert.deepEqual(initial.agentConfig(), { maxModelSteps: 25, defaultPermissionMode: 'standard' });
+    assert.deepEqual(initial.agentConfig(), { defaultPermissionMode: 'standard' });
     assert.equal(session.summaryText, '旧摘要');
     assert.equal(session.compactedBeforeSeq, 0);
     assert.deepEqual(session.stats, {

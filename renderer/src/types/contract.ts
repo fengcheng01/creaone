@@ -128,7 +128,6 @@ export type SettingsTabType =
 
 /** 默认 Agent 运行时配置 */
 export const DEFAULT_AGENT_CONFIG: AgentRuntimeConfig = {
-  maxModelSteps: 40,
   defaultPermissionMode: "standard"
 };
 

@@ -2811,7 +2811,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeScene, chatEntries.length, pushToast]
   );
 
-  /** 保存 Agent 单轮步数上限与新会话默认权限模式等配置 */
+  /** 保存新会话默认权限模式 */
   const saveAgentConfig = useCallback(
     async (input: Partial<AgentRuntimeConfig>): Promise<AgentRuntimeConfig | null> => {
       try {
@@ -2825,13 +2825,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (!activeSessionIdRef.current && input.defaultPermissionMode !== undefined) {
           setActivePermissionMode(normalized.defaultPermissionMode);
         }
-        if (input.taskTokenLimit !== undefined || input.taskTimeLimitMinutes !== undefined) {
-          pushToast("已保存预算，新任务开始时生效");
-        } else if (input.defaultPermissionMode !== undefined && input.maxModelSteps === undefined) {
+        if (input.defaultPermissionMode !== undefined) {
           const meta = resolvePermissionModeMeta(normalized.defaultPermissionMode);
           pushToast(`已将新会话默认权限模式设为「${meta.shortLabel}」`);
         } else {
-          pushToast(`已更新单轮工具调用上限为 ${normalized.maxModelSteps} 步`);
+          pushToast("已保存 Agent 配置");
         }
         return normalized;
       } catch (err) {

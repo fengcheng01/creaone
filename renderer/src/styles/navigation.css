@@ -108,7 +108,7 @@
   letter-spacing: 0.4px;
   color: var(--text-muted);
 }
-.new-chat-btn, .search-box, .plugin-link {
+.new-chat-btn, .search-box, .sidebar-settings-link {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -172,7 +172,7 @@
 .group-collapse:disabled { visibility: hidden; }
 .session-group-head.active .group-name { color: var(--text-primary); }
 .session-group-head.active .group-name svg { color: var(--accent); }
-.sidebar :is(.nav-group-title button, .session-group-head, .group-add-btn, .group-collapse, .tiny-edit-btn, .plugin-link, .session-item, .search-box:not(:focus-within)):hover {
+.sidebar :is(.nav-group-title button, .session-group-head, .group-add-btn, .group-collapse, .tiny-edit-btn, .sidebar-settings-link, .session-item, .search-box:not(:focus-within)):hover {
   background-color: var(--bg-hover);
 }
 .session-group-head .tiny-del-btn, .session-item-actions {
@@ -234,5 +234,4 @@
   padding-top: 8px;
   border-top: 1px solid var(--border-hairline);
 }
-.plugin-link { width: 100%; }
-.plugin-link span { margin-left: auto; color: var(--amber); font-size: 12px; }
+.sidebar-settings-link { width: 100%; }

@@ -32,25 +32,22 @@ export function UsageBadge({ turnId }: { turnId: string }) {
   const total = row.inputTokens + row.outputTokens;
   const elapsed = row.elapsedMs + (live ? Math.max(0, now - row.receivedAt) : 0);
   const tokens = total ? total.toLocaleString() + " tok" : row.running ? "统计中" : row.partialCalls ? "用量未上报" : "0 tok";
-  const over = (row.tokenLimit > 0 && total >= row.tokenLimit) || (row.timeLimitMs > 0 && elapsed >= row.timeLimitMs);
   return (
     <>
-      <button type="button" className={over ? "usage-badge over" : "usage-badge"} title="查看本任务的用量与预算"
+      <button type="button" className="usage-badge" title="查看本任务的用量"
         aria-haspopup="dialog" onClick={() => setOpen(true)}>
-        <Gauge size={13} /> {row.waiting ? "等待追加" : tokens} · {duration(elapsed)}
+        <Gauge size={13} /> {tokens} · {duration(elapsed)}
       </button>
-      {open && <dialog onClose={() => setOpen(false)} className="usage-dialog" ref={dialog} aria-label="任务用量与预算"
+      {open && <dialog onClose={() => setOpen(false)} className="usage-dialog" ref={dialog} aria-label="任务用量"
         onClick={e => { if (e.target === dialog.current) dialog.current.close(); }}>
         <div>
           <header>
-            <h2>任务用量与预算</h2>
+            <h2>任务用量</h2>
             <button className="icon-btn" type="button" aria-label="关闭用量" onClick={() => dialog.current?.close()}><X size={16} /></button>
           </header>
           <div className="usage-metrics">
-            <div>已记录 Token<strong>{total.toLocaleString()}</strong>
-              {row.tokenLimit ? "额度 " + row.tokenLimit.toLocaleString() : "未设上限"}</div>
-            <div>执行耗时<strong>{duration(elapsed)}</strong>
-              {row.timeLimitMs ? "额度 " + duration(row.timeLimitMs) : "未设上限"}</div>
+            <div>已记录 Token<strong>{total.toLocaleString()}</strong></div>
+            <div>执行耗时<strong>{duration(elapsed)}</strong></div>
           </div>
           <table>
             <thead><tr><th>来源</th><th>调用</th><th>输入</th><th>输出</th></tr></thead>
@@ -65,7 +62,7 @@ export function UsageBadge({ turnId }: { turnId: string }) {
             })}</tbody>
           </table>
           {row.partialCalls > 0 && <p className="usage-note">{row.partialCalls} 次调用正在执行或缺少完整用量，合计仅含已报告的 Token。</p>}
-          <p>同一任务的返工计入总量，并行耗时只计一次。达到额度后，在下一次调用前确认是否追加。</p>
+          <p>同一任务的返工计入总量，并行耗时只计一次。</p>
         </div>
       </dialog>}
     </>

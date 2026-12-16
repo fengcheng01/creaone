@@ -19,8 +19,7 @@ import {
   summarizeActivity,
   taskHistoryCsv,
   taskHistoryExportName,
-  taskActivityPollInterval,
-  taskBudgets
+  taskActivityPollInterval
 } from "../src/utils/taskActivity.ts";
 import { apiClient } from "../src/api/client.ts";
 
@@ -38,13 +37,6 @@ test("任务中心按有记录的会话累计用量，只统计完成任务的�
   assert.equal(summarizeActivity(rows.slice(3)).median, null);
   assert.equal(summarizeActivity(rows.slice(0, 1)).median, 5000);
   assert.equal(summarizeActivity([]).measured, 0);
-});
-
-test("仅展示正在执行或等待确认任务的实际预算占用，保留超额值", () => {
-  assert.deepEqual(taskBudgets({ status: "completed", usage }), []);
-  assert.deepEqual(taskBudgets({ status: "running" }), []);
-  assert.deepEqual(taskBudgets({ status: "running", usage }), [{ name: "Token 预算", used: 25, limit: 100, percent: 25 }]);
-  assert.equal(taskBudgets({ status: "pending", usage: { ...usage, timeLimitMs: 4000 } })[0].percent, 125);
 });
 
 test("任务历史汇总排除取消样本的成功率并只统计已完成耗时", () => {
