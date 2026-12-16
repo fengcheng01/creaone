@@ -1761,7 +1761,7 @@ export interface SessionHandoffSelection {
   round: number;
   label: string;
   preview: string;
-  status: 'pending' | 'delivered' | 'cancelled';
+  status: 'pending' | 'sending' | 'delivered' | 'cancelled';
   turnId?: string;
   createdAt: string;
   deliveredAt?: string;

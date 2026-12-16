@@ -946,6 +946,7 @@ test('不支持实时引导的外部引擎会明确降级，将引导排到下�
 test('交接卡按轮次区分同名附件，默认不重传，确认后在送达时完成交接', { timeout: 20_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-handoff-card-'));
   const codexRequests = [];
+  const delayedDelivery = Promise.withResolvers();
   const claude = {
     id: 'claude-code', name: 'Claude Code',
     async probe(config) { return { id: 'claude-code', defaultModel: config.defaultModel || 'small' }; },
@@ -969,6 +970,7 @@ test('交接卡按轮次区分同名附件，默认不重传，确认后在送�
         callbacks.bind('unsent');
         throw new Error('发送前断线');
       }
+      if (request.input.content === '延迟送达') await delayedDelivery.promise;
       callbacks.bind('codex-thread');
       callbacks.delivered?.();
       callbacks.emit('text_delta', { delta: '已完成' });
@@ -1085,4 +1087,23 @@ test('交接卡按轮次区分同名附件，默认不重传，确认后在送�
 
   await send('后续普通消息');
   assert.doesNotMatch(codexRequests.at(-1).handoffPrefix, /\[用户确认交接的代码引用\]/u);
+
+  const confirmedAgain = await api(path + '/handoff-confirm', 'POST', {
+    harnessId: 'codex', kind: 'code', sourceSeq: codeReference.seq, referenceId: codeReference.id,
+  });
+  const selectionId = confirmedAgain.data.pending[0].id;
+  const delayed = await api(path + '/messages', 'POST', { harnessId: 'codex', content: '延迟送达' });
+  assert.equal(delayed.code, 0, delayed.message);
+  let sending;
+  for (let attempt = 0; attempt < 50; attempt++) {
+    sending = (await api(path + '/handoff-card?harnessId=codex')).data.pending.find(item => item.id === selectionId);
+    if (sending?.status === 'sending') break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(sending?.status, 'sending');
+  const cancel = await api(path + '/handoff-cancel', 'POST', { harnessId: 'codex', id: selectionId });
+  assert.equal(cancel.code, 40901);
+  delayedDelivery.resolve();
+  assert.equal((await waitTurn(delayed.data.turnId)).type, 'turn_completed');
+  assert.equal((await api(path + '/handoff-card?harnessId=codex')).data.pending.length, 0);
 });

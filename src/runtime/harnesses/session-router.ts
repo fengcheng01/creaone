@@ -528,6 +528,7 @@ export class SessionRouter {
         const next = this.store.transaction(() => {
           const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas };
           onAccept(message);
+          this.store.claimPendingHandoffSelections(id, target, selectedIds, turnId);
           const updated = input.scene || input.permissionMode
             ? this.store.updateSession(id, { scene: input.scene, permissionMode: input.permissionMode }) : this.store.session(id);
           this.store.append(id, 'user', 'user_message', message);
@@ -567,6 +568,9 @@ export class SessionRouter {
       const failure = { sessionId: id, turnId, ...this.errorPayload(error) };
       this.publish('turn_error', failure);
     }).finally(() => {
+      if (selectedIds.length && !active.delivered) {
+        this.store.releaseSendingHandoffSelections(id, selectedIds, turnId);
+      }
       release?.();
       releaseWorkspace?.();
       this.active.delete(id);

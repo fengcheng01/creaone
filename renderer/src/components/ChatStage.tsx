@@ -488,14 +488,16 @@ const HarnessSwitchedCard: React.FC<{
                       <div key={item.id} className="handoff-pending-item">
                         <div>
                           <strong>{handoffSelectionKindLabel(item.kind)} · {item.label}</strong>
-                          <small>{item.preview || "等待随下一条消息交接"}</small>
+                          <small>{item.status === "sending"
+                            ? "已随消息发出，正在等待接收确认"
+                            : item.preview || "等待随下一条消息交接"}</small>
                         </div>
                         <button
                           type="button"
-                          disabled={busy}
+                          disabled={busy || item.status === "sending"}
                           onClick={() => void cancelSelection(item.id)}
                         >
-                          取消
+                          {item.status === "sending" ? "已发出" : "取消"}
                         </button>
                       </div>
                     ))}

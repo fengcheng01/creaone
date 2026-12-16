@@ -428,7 +428,7 @@ export class Store extends DatabaseConnection {
       'SELECT id, session_id AS sessionId, harness_id AS harnessId, kind, source_seq AS sourceSeq, ' +
       'source_round AS round, source_turn_id AS sourceTurnId, label, preview, payload_json AS payloadJson, ' +
       'status, turn_id AS turnId, created_at AS createdAt, delivered_at AS deliveredAt ' +
-      "FROM session_handoff_selections WHERE session_id=? AND harness_id=? AND status='pending' ORDER BY created_at, id",
+      "FROM session_handoff_selections WHERE session_id=? AND harness_id=? AND status IN ('pending','sending') ORDER BY created_at, id",
       sessionId, harnessId,
     ).map(row => this.handoffSelectionValue(row));
   }
@@ -445,9 +445,44 @@ export class Store extends DatabaseConnection {
     return selection;
   }
 
+  handoffSelection(sessionId: string, harnessId: HarnessId, id: string) {
+    const row = this.get<HandoffSelectionRow>(
+      'SELECT id, session_id AS sessionId, harness_id AS harnessId, kind, source_seq AS sourceSeq, ' +
+      'source_round AS round, source_turn_id AS sourceTurnId, label, preview, payload_json AS payloadJson, ' +
+      'status, turn_id AS turnId, created_at AS createdAt, delivered_at AS deliveredAt ' +
+      'FROM session_handoff_selections WHERE session_id=? AND harness_id=? AND id=?',
+      sessionId, harnessId, id,
+    );
+    return row && this.handoffSelectionValue(row);
+  }
+
+  /** 与写入用户消息处于同一事务，避免发送后仍被取消接口改成 cancelled。 */
+  claimPendingHandoffSelections(sessionId: string, harnessId: HarnessId, ids: string[], turnId: string) {
+    for (const id of ids) {
+      const result = this.run(
+        "UPDATE session_handoff_selections SET status='sending', turn_id=? " +
+        "WHERE session_id=? AND harness_id=? AND id=? AND status='pending'",
+        turnId, sessionId, harnessId, id,
+      );
+      if (Number(result.changes) !== 1) {
+        const current = this.handoffSelection(sessionId, harnessId, id);
+        if (!current) throw new ApiError(40401, '交接项不存在');
+        throw new ApiError(40901, current.status === 'sending'
+          ? '交接内容已随本轮消息发出，正在等待接收确认'
+          : current.status === 'delivered' ? '交接内容已送达' : '交接内容已取消');
+      }
+    }
+  }
+
   cancelPendingHandoffSelection(sessionId: string, harnessId: HarnessId, id: string) {
-    this.run("UPDATE session_handoff_selections SET status='cancelled' " +
+    const result = this.run("UPDATE session_handoff_selections SET status='cancelled' " +
       "WHERE session_id=? AND harness_id=? AND id=? AND status='pending'", sessionId, harnessId, id);
+    if (Number(result.changes) === 1) return;
+    const current = this.handoffSelection(sessionId, harnessId, id);
+    if (!current) throw new ApiError(40401, '交接项不存在');
+    throw new ApiError(40901, current.status === 'sending'
+      ? '交接内容已随本轮消息发出，不能再取消'
+      : current.status === 'delivered' ? '交接内容已送达，不能再取消' : '交接内容已取消');
   }
 
   markHandoffSelectionsDelivered(sessionId: string, ids: string[], turnId: string) {
@@ -456,7 +491,18 @@ export class Store extends DatabaseConnection {
     this.transaction(() => {
       for (const id of ids) {
         this.run("UPDATE session_handoff_selections SET status='delivered', turn_id=?, delivered_at=? " +
-          "WHERE session_id=? AND id=? AND status='pending'", turnId, timestamp, sessionId, id);
+          "WHERE session_id=? AND id=? AND turn_id=? AND status IN ('sending','pending')",
+        turnId, timestamp, sessionId, id, turnId);
+      }
+    });
+  }
+
+  releaseSendingHandoffSelections(sessionId: string, ids: string[], turnId: string) {
+    if (!ids.length) return;
+    this.transaction(() => {
+      for (const id of ids) {
+        this.run("UPDATE session_handoff_selections SET status='pending', turn_id=NULL " +
+          "WHERE session_id=? AND id=? AND turn_id=? AND status='sending'", sessionId, id, turnId);
       }
     });
   }
