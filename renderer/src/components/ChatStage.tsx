@@ -1408,6 +1408,7 @@ export const ChatStage: React.FC = () => {
     switchingHarness,
     selectedHarnessModelId,
     selectedHarnessProviderId,
+    selectedHarnessModelSource,
     setSelectedHarnessModelId,
     switchSessionHarness,
     cacheDirty,
@@ -1945,6 +1946,11 @@ export const ChatStage: React.FC = () => {
     const list = activeHarnessInfo.models ?? [];
     return list.find((m) => m.id === selectedHarnessModelId) ?? null;
   }, [activeHarness, activeHarnessInfo.models, selectedHarnessModelId]);
+  const selectedNativeModelMissing = activeHarness !== "creaone-native"
+    && selectedHarnessModelSource === "native"
+    && Boolean(selectedHarnessModelId)
+    && activeHarnessInfo.models.length > 0
+    && !activeHarnessInfo.models.some((model) => model.id === selectedHarnessModelId);
 
   /** 仅展示已启用且所属插件未停用/未隔离的 Skills */
   const enabledSkills = useMemo(
@@ -3609,7 +3615,9 @@ export const ChatStage: React.FC = () => {
                     <>
                       <span className={`harness-dot ${activeHarnessInfo.available ? "ready" : "offline"}`} />
                       <span className="model-trigger-name">
-                        {selectedSharedConnection
+                        {selectedNativeModelMissing
+                          ? "固定模型已不可用 · 重选"
+                          : selectedSharedConnection
                           ? `${selectedSharedConnection.name} · ${selectedHarnessModelId}`
                           : selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}
                       </span>
@@ -3679,6 +3687,36 @@ export const ChatStage: React.FC = () => {
 
                     {activeHarness !== "creaone-native" ? (
                       <>
+                        <button
+                          type="button"
+                          className={`composer-model-opt composer-model-follow-default ${
+                            selectedHarnessModelSource === "default" ? "active" : ""
+                          }`}
+                          onClick={() => {
+                            setSelectedHarnessModelId(activeHarness, "", "", "default");
+                            setModelPopoverOpen(false);
+                            textareaRef.current?.focus();
+                          }}
+                        >
+                          <div className="model-opt-left">
+                            <div className="model-opt-title">
+                              <span className="model-opt-name">跟随 Agent 默认</span>
+                            </div>
+                            <div className="model-opt-sub">
+                              由 {activeHarnessMeta.shortLabel} 原生配置决定，下一轮自动使用最新模型
+                            </div>
+                          </div>
+                          <div className="model-opt-right">
+                            {selectedHarnessModelSource === "default" && <span className="model-check">✓</span>}
+                          </div>
+                        </button>
+                        {selectedNativeModelMissing && (
+                          <div className="model-popover-empty">
+                            <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
+                              固定模型「{selectedHarnessModelId}」已不在当前清单中。请重选模型，或改为跟随 Agent 默认。
+                            </div>
+                          </div>
+                        )}
                         {(activeHarnessInfo.models ?? []).length === 0 && sharedHarnessConnections.length === 0 ? (
                           <div className="model-popover-empty">
                             <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
@@ -3708,14 +3746,15 @@ export const ChatStage: React.FC = () => {
                             {externalHarnessModels.length > 0 && <div className="model-group">
                               <div className="model-group-label">{activeHarnessMeta.name} 模型</div>
                               {externalHarnessModels.map((opt) => {
-                                const active = selectedHarnessModelId === opt.id;
+                                const active = selectedHarnessModelSource === "native"
+                                  && selectedHarnessModelId === opt.id;
                                 return (
                                   <button
                                     key={opt.id}
                                     type="button"
                                     className={`composer-model-opt ${active ? "active" : ""}`}
                                     onClick={() => {
-                                      setSelectedHarnessModelId(activeHarness, opt.id, "");
+                                      setSelectedHarnessModelId(activeHarness, opt.id, "", "native");
                                       setModelPopoverOpen(false);
                                       textareaRef.current?.focus();
                                     }}
@@ -3747,7 +3786,8 @@ export const ChatStage: React.FC = () => {
                                   {connection.name} · {connection.providerName}（CreaOne 模型）
                                 </div>
                                 {connectionModels.map(modelId => {
-                                  const active = selectedHarnessProviderId === connection.id &&
+                                  const active = selectedHarnessModelSource === "creaone" &&
+                                    selectedHarnessProviderId === connection.id &&
                                     selectedHarnessModelId === modelId;
                                   return (
                                     <button
@@ -3756,7 +3796,7 @@ export const ChatStage: React.FC = () => {
                                       className={`composer-model-opt ${active ? "active" : ""}`}
                                       title="使用短期本机票据转发，真实 API Key 不会进入 Agent 进程"
                                       onClick={() => {
-                                        setSelectedHarnessModelId(activeHarness, modelId, connection.id);
+                                        setSelectedHarnessModelId(activeHarness, modelId, connection.id, "creaone");
                                         setModelPopoverOpen(false);
                                         textareaRef.current?.focus();
                                       }}

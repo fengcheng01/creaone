@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
 import { externalProfileIdentity } from '../src/runtime/harnesses/external-sessions-util.ts';
+
+function replaceFile(path, content) {
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, content);
+  renameSync(temporary, path);
+}
 
 test('Codex 会话发现和历史分页只调用 thread/list、thread/read、thread/turns/list', { timeout: 30000 }, async () => {
   const stub = String.raw`
@@ -424,5 +434,89 @@ test('Codex turn/start 送达后注册 turn/steer，实时插入引导并校验�
     await running;
   } finally {
     await mismatch.close();
+  }
+});
+
+test('Codex 原生配置变化后换进程，不中断旧轮且新进程续接原线程', { timeout: 30000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-codex-config-'));
+  const config = join(directory, 'config.toml');
+  const log = join(directory, 'methods.jsonl');
+  writeFileSync(config, 'model = "model-a"\n');
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = directory;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const stub = String.raw`
+const fs = require('node:fs');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (['thread/start', 'thread/resume', 'turn/start'].includes(method)) {
+    fs.appendFileSync(process.env.CODEX_TEST_LOG, JSON.stringify({
+      pid: process.pid, method, threadId: params.threadId || 'thread-1',
+    }) + '\n');
+  }
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/start' || method === 'thread/resume') {
+    return send({ id, result: { thread: { id: params.threadId || 'thread-1' } } });
+  }
+  if (method === 'turn/start') {
+    send({ id, result: { turn: { id: 'turn-' + process.pid } } });
+    setTimeout(() => send({
+      method: 'turn/completed',
+      params: { threadId: params.threadId, turn: { id: 'turn-' + process.pid, status: 'completed' } },
+    }), 350);
+    return;
+  }
+  send({ id, result: {} });
+});
+`;
+  const spawned = [];
+  const adapter = new CodexAdapter((executable) => {
+    const child = spawn(executable, ['-e', stub], {
+      detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+      env: { ...process.env, CODEX_TEST_LOG: log },
+    });
+    spawned.push(child.pid);
+    return child;
+  });
+  const callbacks = {
+    bind: () => {}, delivered: () => {}, emit: () => {}, approve: () => true,
+  };
+  try {
+    const first = adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      input: { content: '旧配置轮次' }, cwd: process.cwd(),
+    }, callbacks);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      try {
+        if (readFileSync(log, 'utf8').includes('"method":"thread/start"')) break;
+      } catch {
+        // 子进程尚未写入首条请求。
+      }
+      await delay(10);
+    }
+    replaceFile(config, 'model = "model-b"\n');
+    const second = adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      externalSessionId: 'thread-1', input: { content: '新配置轮次' }, cwd: process.cwd(),
+    }, callbacks);
+    await Promise.all([first, second]);
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(new Set(spawned).size, 2);
+    assert.equal(calls.filter(call => call.method === 'thread/start').length, 1);
+    const resumed = calls.find(call => call.method === 'thread/resume');
+    assert.equal(resumed?.threadId, 'thread-1');
+    assert.notEqual(
+      calls.find(call => call.method === 'thread/start')?.pid,
+      resumed?.pid,
+      '配置版本变化后应使用新进程，但保留原线程 ID',
+    );
+  } finally {
+    await adapter.close();
   }
 });

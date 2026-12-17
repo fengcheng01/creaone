@@ -2222,6 +2222,12 @@ html[data-os="win"] .win-controls {
   color: var(--accent);
 }
 
+.composer-model-follow-default {
+  margin: 6px 6px 0;
+  width: calc(100% - 12px);
+  border: 1px solid var(--border-subtle, var(--border));
+}
+
 .model-opt-sub {
   font-family: var(--font-mono);
   font-size: 10.5px;

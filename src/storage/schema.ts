@@ -447,7 +447,7 @@ export function migrate(db: DatabaseSync): void {
       permission_mode: "TEXT NOT NULL DEFAULT 'standard'",
       compacted_before_seq: 'INTEGER NOT NULL DEFAULT 0', stats_json: "TEXT NOT NULL DEFAULT '{}'",
       active_harness: "TEXT NOT NULL DEFAULT 'creaone-native'", active_model: "TEXT NOT NULL DEFAULT ''",
-      active_provider: "TEXT NOT NULL DEFAULT ''",
+      active_provider: "TEXT NOT NULL DEFAULT ''", active_model_source: "TEXT NOT NULL DEFAULT ''",
     });
     addMissingColumns(db, 'skills', { description: "TEXT NOT NULL DEFAULT ''", install_path: 'TEXT', scanned_at: 'TEXT' });
     addMissingColumns(db, 'workflow_runs', {

@@ -435,6 +435,7 @@ const acpArgs = z.array(z.string().max(4096).regex(/^[^\0]*$/u)).max(128);
 const acpEnv = z.record(z.string().regex(/^[a-z_][a-z0-9_]*$/iu), z.string().max(32_768).regex(/^[^\0]*$/u));
 const harnessDefaultModel = z.string().trim().max(256);
 export const acpHarnessIdSchema = z.string().regex(/^acp-[a-z0-9][a-z0-9-]{1,40}$/u);
+export const sessionModelSourceSchema = z.enum(['default', 'native', 'creaone']);
 
 export const updateHarnessConfigSchema = z.strictObject({
   executablePath: z.string().trim().max(4096).optional(),
@@ -467,7 +468,7 @@ export type CreateAcpHarnessInput = z.infer<typeof createAcpHarnessSchema>;
 export type DeleteAcpHarnessResult = { deleted: true; id: string };
 export const switchSessionHarnessSchema = z.strictObject({
   harnessId: id, modelId: label.optional(), providerId: id.optional(),
-  modelSource: z.enum(['native', 'creaone']).optional(),
+  modelSource: sessionModelSourceSchema.optional(),
 });
 export const revertCheckpointSchema = z.strictObject({
   filePath: z.string().min(1).max(4096).optional(), force: z.boolean().optional(),
@@ -1108,7 +1109,7 @@ export const schemas = {
   message: z.object({
     content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
     providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
-    modelSource: z.enum(['native', 'creaone']).optional(),
+    modelSource: sessionModelSourceSchema.optional(),
     skillIds: z.array(id).max(64).optional(),
     reasoning: reasoningLevelSchema.optional(),
     attachments: z.array(attachmentInputSchema).max(maxMessageAttachments).optional(),
@@ -1121,7 +1122,7 @@ export const schemas = {
     content: z.string().trim().min(1).max(1_000_000),
     scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
     providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
-    modelSource: z.enum(['native', 'creaone']).optional(),
+    modelSource: sessionModelSourceSchema.optional(),
     reasoning: reasoningLevelSchema.optional(),
   }),
   handoffConfirm: z.discriminatedUnion('kind', [
@@ -1264,6 +1265,7 @@ export interface Session {
   activeHarness?: HarnessId;
   activeModel?: string;
   activeProvider?: string;
+  activeModelSource?: z.infer<typeof sessionModelSourceSchema>;
 }
 
 export interface HarnessContextStats {

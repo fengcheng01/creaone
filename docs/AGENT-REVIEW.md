@@ -1767,3 +1767,14 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 首版只支持读取 Claude Code 与 Codex 当前本机配置目录中可发现的文字历史，不包含工具轨迹、附件正文、原权限、审批、MCP、插件、跨机器历史或其他 ACP 引擎。验证使用隔离目录、真实本地 HTTP/SQLite 与模拟适配器，没有读取本机个人历史、调用真实 Claude Code 或 Codex CLI、执行真实模型续接，也没有进行 Windows 桌面或正式安装包验收。
 
 本轮后端 `694` 项测试通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `292` 项测试全部通过。Lint、前后端类型检查、生产构建、SQLite 阅读器校验、运行时冒烟和 `git diff --check` 均通过。
+
+## 2026-12-18 自动感知 CC Switch 等原生模型配置变化
+
+- [原生配置版本](../src/runtime/harnesses/native-config.ts)只对 Claude Code 的 `settings.json`、Codex 的 `config.toml` 及引用模型清单、OpenCode 的全局配置记录文件元数据摘要。原子替换会改变 inode、ctime 或大小，因此无需用户手动重新检测；摘要不包含配置正文、密钥或原始配置路径。Claude 与 Codex 的默认模型展示会读取 Agent 自己配置的模型名，OpenCode 优先生成 ACP 会话返回的当前模型。
+- [引擎注册表](../src/runtime/harnesses/registry.ts)把原生配置版本并入探测指纹，同时修正进程内完成缓存的复用条件。配置未变时普通列表和发送前核对继续复用新鲜缓存；配置变化时无需强制刷新即可重新探测。旧配置的迟到结果仍会在写回前按当前指纹丢弃。
+- 会话新增持久的 `default / native / creaone` 模型来源。跟随默认时模型 ID 不从探测缓存写入请求，发送时由 Agent 读取当前原生配置；固定原生模型保留原 ID，缺失时界面提示重选；共享模型继续保持原有连接语义。升级前来源未知的会话把原模型选择保留为固定原生模型，用户可一键切回跟随默认。
+- [工作台](../renderer/src/stores/workbench.tsx)在窗口恢复和外部消息发送前执行普通列表核对，[模型菜单](../renderer/src/components/ChatStage.tsx)增加“跟随 Agent 默认”并提供固定模型失效提示。正在输出的轮次保持当前连接，后续新轮或排队消息才会读取新配置。
+- [Codex 连接池](../src/runtime/harnesses/codex-adapter.ts)按“可执行文件 + 原生配置版本”区分 App Server 进程。旧版本连接仍被运行中的轮次持有时不会关闭；新连接优先用原线程 ID 执行 `thread/resume`，旧连接空闲后再回收。Claude Code 与 ACP 每轮启动独立会话，不增加统一常驻进程。
+- [原生配置与端到端刷新回归](../test/native-model-config.test.mjs)覆盖原子替换、配置正文不进入版本摘要、普通列表自动重探、新鲜缓存不重复探测、运行中旧模型不中断、下一轮默认模型生效，以及固定模型不被切换。[Codex 适配器回归](../test/codex-adapter.test.mjs)验证配置变化后换进程且续接原线程。
+
+首版自动配置刷新覆盖 Claude Code、Codex 和 OpenCode；Magpie、其他 ACP 引擎、项目级 OpenCode 配置以及无法可靠识别的 Codex 网关或账号身份切换不在这轮范围。验证使用隔离临时目录、模拟适配器和本地 App Server 子进程，没有运行真实 CC Switch、真实 Claude Code/Codex/OpenCode、真实模型供应商或 Windows 桌面安装包。本轮后端 `697` 项测试通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `292` 项测试全部通过。Lint、前后端类型检查、生产构建、SQLite 阅读器校验、运行时冒烟和 `git diff --check` 均通过。

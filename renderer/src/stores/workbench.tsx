@@ -526,7 +526,12 @@ export interface WorkbenchContextValue {
   selectedHarnessModelId: string;
   selectedHarnessProviderId: string;
   selectedHarnessModelSource: "default" | "native" | "creaone";
-  setSelectedHarnessModelId: (harnessId: HarnessId, modelId: string, providerId?: string) => void;
+  setSelectedHarnessModelId: (
+    harnessId: HarnessId,
+    modelId: string,
+    providerId?: string,
+    modelSource?: "default" | "native" | "creaone"
+  ) => void;
   refreshHarnesses: () => Promise<HarnessInfo[]>;
   refreshAcpPresets: () => Promise<AcpHarnessPreset[]>;
   probeHarness: (id: HarnessId) => Promise<HarnessInfo | null>;
@@ -757,7 +762,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const draftHarnessIdRef = useRef<HarnessId>("creaone-native");
   draftHarnessIdRef.current = draftHarnessId;
   const [harnessModelsMap, setHarnessModelsMap] = useState<Record<string, { sessionId: string; modelId: string }>>({});
-  const [harnessProvidersMap, setHarnessProvidersMap] = useState<Record<string, { sessionId: string; providerId: string }>>({});
+  const [harnessProvidersMap, setHarnessProvidersMap] = useState<Record<string, {
+    sessionId: string;
+    providerId: string;
+    modelSource?: "default" | "native" | "creaone";
+  }>>({});
   const [orchestrationPresets, setOrchestrationPresets] = useState<OrchestrationPreset[]>(
     DEFAULT_ORCHESTRATION_PRESETS
   );
@@ -1211,6 +1220,17 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, [applyHarnessList, pushToast]);
 
+  /** 普通列表请求会检查原生配置指纹；指纹未变时后端直接复用缓存。 */
+  const syncHarnessList = useCallback(async () => {
+    const request = ++harnessListRequest.current;
+    try {
+      const list = await apiClient.listHarnesses();
+      if (request === harnessListRequest.current && list.length > 0) applyHarnessList(list);
+    } catch {
+      // 窗口恢复时静默保留当前列表，不打断正在进行的输入或运行。
+    }
+  }, [applyHarnessList]);
+
   /** 拉取模型、引擎列表、扩展、MCP、Magpie、团队配置包、记忆、场景、Agent 配置、更新配置与桌面配置 */
   const loadGlobalConfigs = useCallback(async (workspaceId?: string | null) => {
     const modelLoad = loadModels();
@@ -1455,7 +1475,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const statsSnapshot = targetSession.stats;
         setSessionStatsMap((prev) => ({ ...prev, [sessionId]: statsSnapshot }));
       }
-      if (targetSession?.activeHarness && targetSession.activeHarness !== "creaone-native" && targetSession.activeModel) {
+      if (targetSession?.activeHarness && targetSession.activeHarness !== "creaone-native"
+          && targetSession.activeModel && targetSession.activeModelSource !== "default") {
         const hId = targetSession.activeHarness;
         const mId = targetSession.activeModel;
         setHarnessModelsMap((prev) => ({ ...prev, [hId]: { sessionId, modelId: mId } }));
@@ -2465,6 +2486,20 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   }, [activeSessionId, runtimeStatus, syncPendingApprovals]);
 
+  /** CC Switch 等外部工具切完模型后，回到窗口即可刷新对应引擎，无需手动重新检测。 */
+  useEffect(() => {
+    if (runtimeStatus !== "online") return;
+    const refreshOnResume = () => {
+      if (!document.hidden) void syncHarnessList();
+    };
+    window.addEventListener("focus", refreshOnResume);
+    document.addEventListener("visibilitychange", refreshOnResume);
+    return () => {
+      window.removeEventListener("focus", refreshOnResume);
+      document.removeEventListener("visibilitychange", refreshOnResume);
+    };
+  }, [runtimeStatus, syncHarnessList]);
+
   /** 应用启动并连接 Runtime 后按配置异步静默检查一次更新（失败静默不弹窗） */
   useEffect(() => {
     if (runtimeStatus !== "online" || !updateConfig || startupUpdateCheckedRef.current) return;
@@ -2523,43 +2558,89 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [harnesses, activeHarness]
   );
 
+  const selectedHarnessModelSource = useMemo<"default" | "native" | "creaone">(() => {
+    if (activeHarness === "creaone-native") return "native";
+    const explicit = harnessProvidersMap[activeHarness];
+    const currentKey = activeSessionId ?? "__new_session__";
+    if (explicit?.sessionId === currentKey) {
+      if (explicit.modelSource) return explicit.modelSource;
+      if (explicit.providerId) return "creaone";
+      if (harnessModelsMap[activeHarness]?.sessionId === currentKey &&
+          harnessModelsMap[activeHarness]?.modelId) return "native";
+      return "default";
+    }
+    if (activeSession?.activeHarness === activeHarness) {
+      if (activeSession.activeModelSource) return activeSession.activeModelSource;
+      if (activeSession.activeProvider) return "creaone";
+      if (activeSession.activeModel) return "native";
+      return "default";
+    }
+    if (activeHarnessInfo.sharedConnectionId) return "creaone";
+    return ["claude-code", "codex", "opencode"].includes(activeHarness)
+      || !activeHarnessInfo.defaultModel ? "default" : "native";
+  }, [
+    activeHarness,
+    activeHarnessInfo.defaultModel,
+    activeHarnessInfo.sharedConnectionId,
+    activeSession,
+    activeSessionId,
+    harnessModelsMap,
+    harnessProvidersMap
+  ]);
+
   const selectedHarnessModelId = useMemo(() => {
     if (activeHarness === "creaone-native") {
       return parseModelKey(selectedModelKey)?.modelId ?? "";
     }
     const currentKey = activeSessionId ?? "__new_session__";
     const explicitModel = harnessModelsMap[activeHarness]?.sessionId === currentKey
-      ? harnessModelsMap[activeHarness] : undefined;
-    const preferred = explicitModel?.modelId ??
-      (activeSession?.activeHarness === activeHarness ? activeSession.activeModel : undefined) ??
-      (activeHarnessInfo.sharedConnectionId ? activeHarnessInfo.sharedModelId : undefined);
-    return resolveHarnessEffectiveModel(activeHarnessInfo, preferred);
-  }, [activeHarness, activeHarnessInfo, activeSession, activeSessionId, harnessModelsMap, selectedModelKey]);
+      ? harnessModelsMap[activeHarness].modelId : undefined;
+    const preferred = explicitModel ??
+      (activeSession?.activeHarness === activeHarness ? activeSession.activeModel : undefined);
+    if (selectedHarnessModelSource === "default") {
+      return resolveHarnessEffectiveModel(activeHarnessInfo);
+    }
+    if (selectedHarnessModelSource === "native" && preferred) return preferred;
+    return resolveHarnessEffectiveModel(activeHarnessInfo, preferred ??
+      (activeHarnessInfo.sharedConnectionId ? activeHarnessInfo.sharedModelId : undefined));
+  }, [
+    activeHarness,
+    activeHarnessInfo,
+    activeSession,
+    activeSessionId,
+    harnessModelsMap,
+    selectedHarnessModelSource,
+    selectedModelKey
+  ]);
 
   const selectedHarnessProviderId = useMemo(() => {
-    if (activeHarness === "creaone-native") return "";
+    if (activeHarness === "creaone-native" || selectedHarnessModelSource !== "creaone") return "";
     const explicit = harnessProvidersMap[activeHarness];
     const currentKey = activeSessionId ?? "__new_session__";
     return explicit?.sessionId === currentKey ? explicit.providerId :
       (activeSession?.activeHarness === activeHarness ? activeSession.activeProvider : undefined) ??
       activeHarnessInfo.sharedConnectionId ?? "";
-  }, [activeHarness, activeSession, activeSessionId, harnessProvidersMap]);
+  }, [
+    activeHarness,
+    activeHarnessInfo.sharedConnectionId,
+    activeSession,
+    activeSessionId,
+    harnessProvidersMap,
+    selectedHarnessModelSource
+  ]);
 
-  const selectedHarnessModelSource = useMemo<"default" | "native" | "creaone">(() => {
-    if (activeHarness === "creaone-native") return "native";
-    const explicit = harnessProvidersMap[activeHarness];
-    const currentKey = activeSessionId ?? "__new_session__";
-    if (explicit?.sessionId === currentKey) return explicit.providerId ? "creaone" : "native";
-    if (activeSession?.activeHarness === activeHarness) return activeSession.activeProvider ? "creaone" : "native";
-    return activeHarnessInfo.sharedConnectionId ? "creaone" : "default";
-  }, [activeHarness, activeHarnessInfo.sharedConnectionId, activeSession, activeSessionId, harnessProvidersMap]);
-
-  const setSelectedHarnessModelId = useCallback((harnessId: HarnessId, modelId: string, providerId = "") => {
+  const setSelectedHarnessModelId = useCallback((
+    harnessId: HarnessId,
+    modelId: string,
+    providerId = "",
+    modelSource?: "default" | "native" | "creaone"
+  ) => {
     const sessionId = activeSessionId ?? "__new_session__";
-    setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: { sessionId, modelId } }));
+    const source = modelSource ?? (providerId ? "creaone" : modelId ? "native" : "default");
+    setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: { sessionId, modelId: source === "default" ? "" : modelId } }));
     setHarnessProvidersMap((prev) => ({
       ...prev,
-      [harnessId]: { sessionId, providerId }
+      [harnessId]: { sessionId, providerId: source === "creaone" ? providerId : "", modelSource: source }
     }));
   }, [activeSessionId]);
 
@@ -3497,13 +3578,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       const modelParsed = parseModelKey(selectedModelKey);
       const currentHarness = activeHarness;
+      const effectiveModelSource = currentHarness === "creaone-native" ? undefined : selectedHarnessModelSource;
       const effectiveModelId =
         currentHarness === "creaone-native"
           ? modelParsed?.modelId
-          : selectedHarnessModelId || undefined;
+          : effectiveModelSource === "default" ? undefined : selectedHarnessModelId || undefined;
       const effectiveProviderId =
         currentHarness === "creaone-native" ? modelParsed?.providerId : selectedHarnessProviderId || undefined;
-      const effectiveModelSource = currentHarness === "creaone-native" ? undefined : selectedHarnessModelSource;
       const input: Input<"guidance"> = {
         turnId: targetTurnId,
         content,
@@ -3512,7 +3593,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         harnessId: currentHarness,
         reasoning: reasoningLevel,
         ...(effectiveProviderId ? { providerId: effectiveProviderId } : {}),
-        ...(effectiveModelSource && effectiveModelSource !== "default" ? { modelSource: effectiveModelSource } : {}),
+        ...(effectiveModelSource ? { modelSource: effectiveModelSource } : {}),
         ...(effectiveModelId ? { modelId: effectiveModelId } : {})
       };
       try {
@@ -3538,6 +3619,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       pushToast,
       reasoningLevel,
       selectedHarnessModelId,
+      selectedHarnessModelSource,
+      selectedHarnessProviderId,
       selectedModelKey,
       sessionWorkflows,
       streamingTurnId
@@ -3599,14 +3682,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
 
       const content = trimmedContent || DEFAULT_ATTACHMENT_PROMPT;
+      if (currentHarness !== "creaone-native") {
+        // 指纹未变时后端直接复用缓存；配置刚变化时在发送前完成一次轻量核对。
+        await syncHarnessList();
+      }
       const modelParsed = parseModelKey(selectedModelKey);
+      const effectiveModelSource = currentHarness === "creaone-native" ? undefined : selectedHarnessModelSource;
       const effectiveModelId =
         currentHarness === "creaone-native"
           ? modelParsed?.modelId
-          : selectedHarnessModelId || undefined;
+          : effectiveModelSource === "default" ? undefined : selectedHarnessModelId || undefined;
       const effectiveProviderId =
         currentHarness === "creaone-native" ? modelParsed?.providerId : selectedHarnessProviderId || undefined;
-      const effectiveModelSource = currentHarness === "creaone-native" ? undefined : selectedHarnessModelSource;
       const attachmentInputs = draftsToAttachmentInputs(currentDrafts);
       if (currentDrafts.length > 0 && attachmentInputs.length === 0) {
         pushToast("附件尚未上传完成，请重试或重新添加", "error");
@@ -3651,7 +3738,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           scene: activeScene,
           permissionMode: activePermissionMode,
           providerId: effectiveProviderId,
-          ...(effectiveModelSource && effectiveModelSource !== "default" ? { modelSource: effectiveModelSource } : {}),
+          ...(effectiveModelSource ? { modelSource: effectiveModelSource } : {}),
           modelId: effectiveModelId,
           harnessId: currentHarness,
           skillIds,
@@ -3733,11 +3820,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       reasoningLevel,
       resolvePendingDraftHarness,
       selectedHarnessModelId,
+      selectedHarnessModelSource,
+      selectedHarnessProviderId,
       selectedModelKey,
       selectedSkillId,
       applyQueue,
       sessionWorkflows,
-      skills
+      skills,
+      syncHarnessList
     ]
   );
 
@@ -4300,26 +4390,46 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ? harnessProvidersMap[harnessId] : undefined;
       const explicitModel = harnessModelsMap[harnessId]?.sessionId === currentKey
         ? harnessModelsMap[harnessId]?.modelId : undefined;
+      const resolvedModelSource = harnessId === "creaone-native" ? undefined
+        : explicitRoute?.modelSource ??
+          (explicitRoute?.providerId ? "creaone" as const
+            : explicitModel || modelId ? "native" as const
+            : targetInfo?.sharedConnectionId ? "creaone" as const
+            : ["claude-code", "codex", "opencode"].includes(harnessId)
+              || !targetInfo?.defaultModel ? "default" as const : "native" as const);
       const resolvedProviderId = harnessId === "creaone-native"
         ? parsedNative?.providerId
-        : explicitRoute ? explicitRoute.providerId || undefined : targetInfo?.sharedConnectionId;
-      const resolvedModelSource = harnessId === "creaone-native" ? undefined
-        : explicitRoute ? (explicitRoute.providerId ? "creaone" as const : "native" as const)
-        : targetInfo?.sharedConnectionId ? "creaone" as const : "native" as const;
+        : resolvedModelSource === "creaone"
+          ? explicitRoute?.providerId || targetInfo?.sharedConnectionId
+          : undefined;
       const resolvedModelId =
         modelId ??
         (harnessId === "creaone-native"
           ? parsedNative?.modelId
-          : explicitModel ??
-            (resolvedProviderId && targetInfo?.sharedConnectionId === resolvedProviderId
-              ? targetInfo.sharedModelId : resolveHarnessEffectiveModel(targetInfo)));
+          : resolvedModelSource === "default"
+            ? undefined
+            : explicitModel ??
+              (resolvedModelSource === "creaone" && targetInfo?.sharedConnectionId === resolvedProviderId
+                ? targetInfo?.sharedModelId
+                : resolvedModelSource === "native" ? resolveHarnessEffectiveModel(targetInfo) : undefined));
 
       if (!activeSessionId) {
         draftHarnessManualRef.current = true;
         draftHarnessIdRef.current = harnessId;
         setDraftHarnessId(harnessId);
-        if (harnessId !== "creaone-native" && resolvedModelId) {
-          setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: { sessionId: currentKey, modelId: resolvedModelId } }));
+        if (harnessId !== "creaone-native" && resolvedModelSource) {
+          setHarnessModelsMap((prev) => ({
+            ...prev,
+            [harnessId]: { sessionId: currentKey, modelId: resolvedModelSource === "default" ? "" : resolvedModelId ?? "" }
+          }));
+          setHarnessProvidersMap((prev) => ({
+            ...prev,
+            [harnessId]: {
+              sessionId: currentKey,
+              providerId: resolvedModelSource === "creaone" ? resolvedProviderId ?? "" : "",
+              modelSource: resolvedModelSource
+            }
+          }));
         }
         const label = resolveHarnessDisplayMeta(harnessId, harnesses).shortLabel;
         pushToast(`已选择执行引擎「${label}」，发送消息后生效`);
@@ -4337,8 +4447,19 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
         setSessionStatsMap(prev => ({ ...prev, [res.session.id]: res.session.stats }));
         setDraftHarnessId(harnessId);
-        if (harnessId !== "creaone-native" && resolvedModelId) {
-          setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: { sessionId: currentKey, modelId: resolvedModelId } }));
+        if (harnessId !== "creaone-native" && resolvedModelSource) {
+          setHarnessModelsMap((prev) => ({
+            ...prev,
+            [harnessId]: { sessionId: currentKey, modelId: resolvedModelSource === "default" ? "" : resolvedModelId ?? "" }
+          }));
+          setHarnessProvidersMap((prev) => ({
+            ...prev,
+            [harnessId]: {
+              sessionId: currentKey,
+              providerId: resolvedModelSource === "creaone" ? resolvedProviderId ?? "" : "",
+              modelSource: resolvedModelSource
+            }
+          }));
         }
         const toLabel = resolveHarnessDisplayMeta(res.toHarness, harnesses).shortLabel;
         if (res.switched) {

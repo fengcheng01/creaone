@@ -12,6 +12,7 @@ import { assessShellCommand } from '../../tools/shell-tool.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
+import { nativeConfigRevision } from './native-config.ts';
 import { modelOptions } from './registry.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
@@ -235,6 +236,10 @@ export class AcpAdapter implements HarnessAdapter {
     this.id = config.id;
     this.name = config.name;
     this.processFactory = processFactory;
+  }
+
+  nativeConfigRevision(_config: UpdateHarnessConfigInput) {
+    return this.id === 'opencode' ? nativeConfigRevision(this.id) : '';
   }
 
   private connect(executable: string, cwd: string, handlers: RpcHandlers, extraArgs: string[] = []) {

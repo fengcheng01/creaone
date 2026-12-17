@@ -8,6 +8,7 @@ import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
+import { nativeConfigRevision, nativeConfiguredDefaultModel } from './native-config.ts';
 import { engineConfigFile, hasCredentials, modelOptions, probeCli, resolveHarnessExecutable } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
 import type {
@@ -485,7 +486,7 @@ export class CodexAdapter implements HarnessAdapter {
   };
   private readonly spawn: CodexProcessFactory;
   private readonly connections = new Map<string, { value: CodexConnection; users: number }>();
-  private latestPath?: string;
+  private latestKey?: string;
   private stopped = false;
   private readonly isolated = new Set<CodexConnection>();
   readonly externalSessions: HarnessExternalSessionSource;
@@ -499,7 +500,7 @@ export class CodexAdapter implements HarnessAdapter {
         if (!executable) throw new ApiError(40001, '未找到 Codex 程序，无法读取本机会话');
         const identity = externalProfileIdentity('codex');
         try {
-          const result = await this.usingConnection(executable,
+          const result = await this.usingConnection(executable, nativeConfigRevision(this.id),
             connection => connection.listExternalSessions(identity.profileKey, options, signal));
           return result;
         } catch (error) {
@@ -517,7 +518,7 @@ export class CodexAdapter implements HarnessAdapter {
           throw new ApiError(40901, 'Codex 配置目录已变化，请重新选择来源会话');
         }
         try {
-          const result = await this.usingConnection(executable, connection => connection.readExternalSession(
+          const result = await this.usingConnection(executable, nativeConfigRevision(this.id), connection => connection.readExternalSession(
             identity.profileKey,
             { externalId: input.externalId, ...(input.cursor ? { cursor: input.cursor } : {}), limit: input.limit },
             signal,
@@ -533,14 +534,23 @@ export class CodexAdapter implements HarnessAdapter {
     };
   }
 
-  private async usingConnection<T>(path: string, work: (connection: CodexConnection) => Promise<T>) {
+  nativeConfigRevision() {
+    return nativeConfigRevision(this.id);
+  }
+
+  private connectionKey(path: string, revision: string) {
+    return path + '\0' + revision;
+  }
+
+  private async usingConnection<T>(path: string, revision: string, work: (connection: CodexConnection) => Promise<T>) {
     if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
-    this.latestPath = path;
-    let connection = this.connections.get(path);
+    const key = this.connectionKey(path, revision);
+    this.latestKey = key;
+    let connection = this.connections.get(key);
     if (!connection?.value.alive) {
       const value = new CodexConnection(this.spawn(path));
       connection = { value, users: 0 };
-      this.connections.set(path, connection);
+      this.connections.set(key, connection);
       void value.ready.catch(() => value.close());
     }
     connection.users++;
@@ -549,7 +559,7 @@ export class CodexAdapter implements HarnessAdapter {
     } finally {
       connection.users--;
       for (const [key, old] of this.connections) {
-        if (key !== this.latestPath && !old.users) {
+        if (key !== this.latestKey && !old.users) {
           this.connections.delete(key);
           await old.value.close();
         }
@@ -563,8 +573,9 @@ export class CodexAdapter implements HarnessAdapter {
     const info = await probeCli(this, 'codex', config, authenticated, signal);
     if (!info.available || !info.executablePath) return info;
     try {
-      const models = await this.usingConnection(info.executablePath, client => client.models(signal));
-      const defaultModel = config.defaultModel || models.find(model => model.isDefault)?.id || '';
+      const models = await this.usingConnection(info.executablePath, nativeConfigRevision(this.id), client => client.models(signal));
+      const defaultModel = nativeConfiguredDefaultModel(this.id) || config.defaultModel ||
+        models.find(model => model.isDefault)?.id || '';
       return { ...info, defaultModel, models: modelOptions(models, defaultModel) };
     } catch {
       return info;
@@ -601,7 +612,7 @@ export class CodexAdapter implements HarnessAdapter {
       }
       return;
     }
-    await this.usingConnection(request.executablePath, connection => connection.run(request, callbacks));
+    await this.usingConnection(request.executablePath, nativeConfigRevision(this.id), connection => connection.run(request, callbacks));
   }
 
   async close() {

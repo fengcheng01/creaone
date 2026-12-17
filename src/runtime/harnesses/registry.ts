@@ -44,6 +44,7 @@ export class HarnessRegistry {
   private readonly installing = new Set<HarnessId>();
   private readonly adapters: Map<HarnessId, HarnessAdapter>;
   private readonly cache = new Map<HarnessId, Promise<HarnessInfo>>();
+  private readonly cacheFingerprints = new Map<HarnessId, string>();
   private readonly activeProbes = new Map<HarnessId, {
     promise: Promise<HarnessInfo>;
     adapter: HarnessAdapter;
@@ -133,6 +134,7 @@ export class HarnessRegistry {
 
   private retire(adapter: HarnessAdapter) {
     this.cache.delete(adapter.id);
+    this.cacheFingerprints.delete(adapter.id);
     const closed = (this.users.get(adapter)?.idle.promise ?? Promise.resolve())
       .then(() => adapter.close?.()).catch(() => {}).finally(() => this.retiring.delete(closed));
     this.retiring.add(closed);
@@ -140,6 +142,7 @@ export class HarnessRegistry {
 
   private cacheFingerprint(id: HarnessId, config: UpdateHarnessConfigInput) {
     const executable = id === NATIVE_HARNESS ? null : resolveHarnessExecutable(id, config);
+    const nativeConfig = id === NATIVE_HARNESS ? '' : this.adapters.get(id)?.nativeConfigRevision?.(config) ?? '';
     let stamp = '';
     if (executable) {
       try {
@@ -152,7 +155,7 @@ export class HarnessRegistry {
     const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
     const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
       this.options.sharedModelReady?.(id, config));
-    return JSON.stringify([VERSION, process.platform, id, stableValue(config), executable, stamp, sharedReady]);
+    return JSON.stringify([VERSION, process.platform, id, stableValue(config), executable, stamp, nativeConfig, sharedReady]);
   }
 
   private persisted(id: HarnessId, config = this.configFor(id)): HarnessInfo | undefined {
@@ -215,10 +218,10 @@ export class HarnessRegistry {
 
   probe(id: HarnessId, force = false): Promise<HarnessInfo> {
     const adapter = this.lookup(id);
-    const cached = !force && this.cache.get(id);
-    if (cached) return cached;
     const config = this.configFor(id);
     const fingerprint = this.cacheFingerprint(id, config);
+    const cached = !force && this.cache.get(id);
+    if (cached && this.cacheFingerprints.get(id) === fingerprint) return cached;
     // 首次直接探测前也先恢复上次已确认的实时上报值，避免新进程用旧清单覆盖它。
     this.persisted(id, config);
     let pending!: Promise<HarnessInfo>;
@@ -266,12 +269,16 @@ export class HarnessRegistry {
         return enriched;
       });
     this.cache.set(id, pending);
+    this.cacheFingerprints.set(id, fingerprint);
     this.activeProbes.set(id, { promise: pending, adapter, fingerprint });
     void pending.then(() => {
       if (this.activeProbes.get(id)?.promise === pending) this.activeProbes.delete(id);
     }, () => {
       if (this.activeProbes.get(id)?.promise === pending) this.activeProbes.delete(id);
-      if (this.cache.get(id) === pending) this.cache.delete(id);
+      if (this.cache.get(id) === pending) {
+        this.cache.delete(id);
+        this.cacheFingerprints.delete(id);
+      }
     });
     return pending;
   }

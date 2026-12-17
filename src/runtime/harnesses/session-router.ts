@@ -51,6 +51,47 @@ type Active = {
   steerQueue: Promise<void>;
   acceptsInstruction?: (input: Input<'message'>) => boolean;
 };
+type SessionModelSource = NonNullable<Session['activeModelSource']>;
+type ExternalModelChoice = {
+  modelId?: string;
+  providerId?: string;
+  modelSource?: SessionModelSource;
+};
+
+function externalModelSelection(
+  session: Session,
+  target: HarnessId,
+  choice: ExternalModelChoice,
+  config: ReturnType<Store['harnessConfig']>,
+) {
+  const same = target === session.activeHarness;
+  const shared = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
+  const source: SessionModelSource = choice.modelSource ??
+    (choice.providerId ? 'creaone'
+      : choice.modelId ? 'native'
+      : same && session.activeModelSource ? session.activeModelSource
+      : same && session.activeProvider ? 'creaone'
+      : same && session.activeModel ? 'native'
+      : shared?.sharedConnectionId ? 'creaone'
+      : config?.defaultModel ? 'native' : 'default');
+  if (source === 'default') return { source, modelId: '', providerId: undefined };
+
+  const providerId = source === 'creaone'
+    ? choice.providerId ?? (same && session.activeModelSource === 'creaone' ? session.activeProvider : undefined) ??
+      shared?.sharedConnectionId
+    : undefined;
+  if (source === 'creaone' && !providerId) {
+    throw new ApiError(40001, '请选择 CreaOne 模型连接后再发送');
+  }
+  const retained = same && (
+    (source === 'native' && (!session.activeModelSource || session.activeModelSource === 'native') && !session.activeProvider) ||
+    (source === 'creaone' && session.activeProvider === providerId)
+  ) ? session.activeModel : undefined;
+  const modelId = choice.modelId ?? retained ??
+    (source === 'creaone' && providerId && providerId === shared?.sharedConnectionId ? shared.sharedModelId : undefined) ??
+    config?.defaultModel ?? '';
+  return { source, modelId, providerId };
+}
 
 export class SessionRouter {
   private readonly store: Store;
@@ -243,9 +284,11 @@ export class SessionRouter {
     }
   }
 
-  private saveSelection(session: Session, target: HarnessId, modelId: string, providerId?: string, event?: HarnessSwitchedPayload) {
-    if (session.activeHarness !== target || session.activeModel !== modelId || this.store.sessionProvider(session.id) !== providerId) {
-      this.store.setSessionHarness(session.id, target, modelId, providerId);
+  private saveSelection(session: Session, target: HarnessId, modelId: string, providerId?: string,
+    event?: HarnessSwitchedPayload, modelSource: SessionModelSource = target === NATIVE_HARNESS ? 'native' : 'default') {
+    if (session.activeHarness !== target || session.activeModel !== modelId ||
+        this.store.sessionProvider(session.id) !== providerId || session.activeModelSource !== modelSource) {
+      this.store.setSessionHarness(session.id, target, modelId, providerId, modelSource);
       const from = session.activeHarness ?? NATIVE_HARNESS;
       if (from !== target) this.store.updateSessionStats(session.id, switchStats(session.stats, from, target));
     }
@@ -271,30 +314,25 @@ export class SessionRouter {
     this.ensureIdle(id);
     const session = this.store.session(id);
     this.registry.get(input.harnessId);
-    const current = input.harnessId === session.activeHarness;
     const config = this.store.harnessConfig(input.harnessId);
-    const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
-    const importedNativeDefault = Boolean(this.store.externalSessionImport(id) &&
-      input.modelSource === undefined && !input.providerId && !this.store.sessionProvider(id));
-    let modelId = input.modelId ?? (input.providerId ? '' : current ? session.activeModel || config?.defaultModel : config?.defaultModel) ?? '';
-    let providerId = input.harnessId === NATIVE_HARNESS
-      ? input.providerId ?? (current && !input.modelId ? this.store.sessionProvider(id) : undefined)
-      : input.modelSource === 'native' || importedNativeDefault ? undefined
-      : input.providerId ?? (current && input.modelSource !== 'creaone' &&
-          (!input.modelId || input.modelId === session.activeModel)
-          ? this.store.sessionProvider(id) : sharedConfig?.sharedConnectionId);
-    if (input.harnessId === NATIVE_HARNESS && (input.modelId || input.providerId)) {
-      const selection = this.native.select(providerId, modelId || undefined);
-      modelId = selection.id;
-      providerId = selection.provider.id;
-    } else if (input.harnessId !== NATIVE_HARNESS && providerId && !modelId) {
-      modelId = sharedConfig?.sharedConnectionId === providerId ? sharedConfig.sharedModelId ?? '' : '';
-    } else if (input.harnessId !== NATIVE_HARNESS && !providerId) {
-      modelId = input.modelId ?? (input.modelSource === 'native'
-        ? config?.defaultModel
-        : importedNativeDefault && current
-          ? session.activeModel || config?.defaultModel
-          : current ? session.activeModel : config?.defaultModel) ?? '';
+    const same = input.harnessId === session.activeHarness;
+    let modelId = '';
+    let providerId: string | undefined;
+    let modelSource: SessionModelSource = input.harnessId === NATIVE_HARNESS ? 'native' : 'default';
+    if (input.harnessId === NATIVE_HARNESS) {
+      if (input.modelId || input.providerId) {
+        const selection = this.native.select(input.providerId, input.modelId || undefined);
+        modelId = selection.id;
+        providerId = selection.provider.id;
+      } else {
+        modelId = (same ? session.activeModel : '') || config?.defaultModel || '';
+        providerId = same ? this.store.sessionProvider(id) : undefined;
+      }
+    } else if (input.harnessId !== NATIVE_HARNESS) {
+      const selection = externalModelSelection(session, input.harnessId, input, config);
+      modelId = selection.modelId;
+      providerId = selection.providerId;
+      modelSource = selection.source;
     }
     const history = this.store.conversationEvents(id);
     const routeId = input.harnessId !== NATIVE_HARNESS && providerId
@@ -304,7 +342,8 @@ export class SessionRouter {
       this.receiverChanged(id, input.harnessId, routeId);
     const event = this.switching(session, input.harnessId, modelId, history,
       this.handoff.mode(session, binding, history), receiverChanged, providerId);
-    const next = this.store.transaction(() => this.saveSelection(session, input.harnessId, modelId, providerId, event));
+    const next = this.store.transaction(() => this.saveSelection(
+      session, input.harnessId, modelId, providerId, event, modelSource));
     if (event) this.publish('harness_switched', event);
     return { session: next, switched: Boolean(event), fromHarness: session.activeHarness ?? NATIVE_HARNESS, toHarness: input.harnessId };
   }
@@ -313,32 +352,26 @@ export class SessionRouter {
     this.ensureIdle(id);
     const session = this.store.session(id);
     const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
+    const same = target === session.activeHarness;
     const adapter = this.registry.get(target);
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
       : adapter.id === 'codex' ? 'codex' as const : undefined;
     const config = this.store.harnessConfig(target);
-    const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
-    const same = target === session.activeHarness;
-    const importedNativeDefault = Boolean(this.store.externalSessionImport(id) &&
-      input.modelSource === undefined && !input.providerId && !this.store.sessionProvider(id));
-    let modelId = input.modelId ?? (input.providerId ? '' : same ? session.activeModel || config?.defaultModel : config?.defaultModel) ?? '';
+    let modelId = '';
     let providerId: string | undefined;
+    let modelSource: SessionModelSource = 'native';
     if (target === NATIVE_HARNESS) {
-      const selected = this.native.select(input.providerId ?? (same && !input.modelId ? this.store.sessionProvider(id) : undefined), modelId || undefined);
+      const selected = this.native.select(
+        input.providerId ?? (same && !input.modelId ? this.store.sessionProvider(id) : undefined),
+        input.modelId || (same && !input.providerId ? session.activeModel : undefined) || config?.defaultModel,
+      );
       modelId = selected.id;
       providerId = selected.provider.id;
     } else {
-      providerId = input.modelSource === 'native' || importedNativeDefault ? undefined
-        : input.providerId ?? (same && input.modelSource !== 'creaone' &&
-            (!input.modelId || input.modelId === session.activeModel)
-            ? this.store.sessionProvider(id) : sharedConfig?.sharedConnectionId);
-      if (providerId && !modelId) modelId = sharedConfig?.sharedConnectionId === providerId ? sharedConfig.sharedModelId ?? '' : '';
-      if (!providerId) modelId = input.modelId ??
-        (input.modelSource === 'native'
-          ? config?.defaultModel
-          : importedNativeDefault && same
-            ? session.activeModel || config?.defaultModel
-            : same ? session.activeModel : config?.defaultModel) ?? '';
+      const selection = externalModelSelection(session, target, input, config);
+      modelId = selection.modelId;
+      providerId = selection.providerId;
+      modelSource = selection.source;
     }
     const { rootPath } = this.store.workspace(session.workspaceId);
     const repo = session.workspaceKind === 'coding' && rootPath ? detectGitRepo(rootPath) : null;
@@ -549,7 +582,7 @@ export class SessionRouter {
       }
       // 旧消息接口只为本轮选择供应商。显式切换和带引擎的模型选择才更新会话选项。
       if (!external && same && (!input.harnessId || (!input.modelId && !input.providerId))) return;
-      this.saveSelection(session, target, modelId, providerId, event);
+      this.saveSelection(session, target, modelId, providerId, event, modelSource);
     };
     const request: HarnessTurnRequest = {
       sessionId: id, turnId, cwd, input: turnInput,

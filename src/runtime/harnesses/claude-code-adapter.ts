@@ -15,6 +15,7 @@ import type {
 } from '../../shared/contract.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
+import { nativeConfigRevision, nativeConfiguredDefaultModel } from './native-config.ts';
 import { stopCli } from './jsonrpc-stdio.ts';
 import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
@@ -368,6 +369,10 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     this.externalSessions = createClaudeExternalSessions(sessionReader);
   }
 
+  nativeConfigRevision() {
+    return nativeConfigRevision(this.id);
+  }
+
   async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {
     let authenticated = Boolean(process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN ||
       process.env.CLAUDE_CODE_OAUTH_TOKEN ||
@@ -403,7 +408,8 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       const empty: AsyncIterable<SDKUserMessage> = { async *[Symbol.asyncIterator]() { await hold.promise; } };
       session = query({ prompt: empty, options: { ...buildClaudeSdkOptions(executable, controller, children), cwd: homedir(), persistSession: false } });
       const models = await session.supportedModels();
-      const defaultModel = config.defaultModel || models.find(model => model.value === 'default')?.value || '';
+      const defaultModel = nativeConfiguredDefaultModel(this.id) ||
+        config.defaultModel || models.find(model => model.value === 'default')?.value || '';
       return { ...info, defaultModel, models: modelOptions(models.map(model => ({ id: model.value, label: model.displayName })), defaultModel) };
     } catch {
       return info;

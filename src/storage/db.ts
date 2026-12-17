@@ -107,7 +107,8 @@ const workspaceColumns = 'id, name, kind, root_path AS rootPath, last_opened_at 
 const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspaceName, w.kind AS workspaceKind, s.scene, s.title, ' +
   's.permission_mode AS permissionMode, s.updated_at AS updatedAt, s.summary_text AS summaryText, ' +
   's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson, ' +
-  's.active_harness AS activeHarness, s.active_model AS activeModel, s.active_provider AS activeProvider';
+  's.active_harness AS activeHarness, s.active_model AS activeModel, s.active_provider AS activeProvider, ' +
+  's.active_model_source AS activeModelSource';
 const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id';
 const memoryColumns = 'id, scope, workspace_id AS workspaceId, title, content, enabled, pinned, updated_at AS updatedAt';
 type MemoryRow = Omit<Memory, 'enabled' | 'pinned'> & { enabled: number; pinned: number };
@@ -287,7 +288,7 @@ export type LoadedSkill = Omit<Skill, 'enabled'>;
 const sessionNumericStatKeys = ['rounds', 'steps', 'inputTokens', 'outputTokens', 'cachedInputTokens', 'totalTokens',
   'lastContextTokens', 'contextWindow', 'tokensPerSec', 'cacheHitRate'] as const;
 
-function sessionValue({ statsJson, ...row }: SessionRow): Session {
+function sessionValue({ statsJson, activeModelSource, ...row }: SessionRow): Session {
   const stats: SessionStats = {
     rounds: 0, steps: 0, inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0,
     lastContextTokens: 0, contextWindow: DEFAULT_CONTEXT_WINDOW, tokensPerSec: 0, cacheHitRate: 0,
@@ -304,7 +305,9 @@ function sessionValue({ statsJson, ...row }: SessionRow): Session {
   }
   if (typeof saved?.windowModelId === 'string') stats.windowModelId = saved.windowModelId;
   if (saved?.otherContexts && typeof saved.otherContexts === 'object') stats.otherContexts = saved.otherContexts;
-  return { ...row, stats };
+  const modelSource = activeModelSource === 'default' || activeModelSource === 'native' || activeModelSource === 'creaone'
+    ? activeModelSource : undefined;
+  return { ...row, ...(modelSource ? { activeModelSource: modelSource } : {}), stats };
 }
 
 function skillValue({ enabled, ...row }: SkillRow): Skill {
@@ -413,11 +416,16 @@ export class Store extends DatabaseConnection {
     const id = randomUUID();
     const timestamp = now();
     this.transaction(() => {
-      this.run('INSERT INTO sessions(id,workspace_id,scene,permission_mode,title,title_auto,updated_at,active_harness) ' +
-        'VALUES (?,?,?,?,?,?,?,?)',
+      const harnessId = input.harnessId ?? 'creaone-native';
+      const tracksNativeConfig = harnessId === 'claude-code' || harnessId === 'codex' || harnessId === 'opencode';
+      const modelSource = harnessId === NATIVE_HARNESS ? 'native'
+        : tracksNativeConfig ? 'default'
+        : this.harnessConfig(harnessId)?.defaultModel ? 'native' : 'default';
+      this.run('INSERT INTO sessions(id,workspace_id,scene,permission_mode,title,title_auto,updated_at,active_harness,' +
+        'active_model_source) VALUES (?,?,?,?,?,?,?,?,?)',
         id, workspace.id, input.scene ?? (workspace.kind === 'coding' ? 'coding' : 'office'),
         input.permissionMode ?? this.agentConfig().defaultPermissionMode, input.title ?? DEFAULT_TITLE, Number(!input.title), timestamp,
-        input.harnessId ?? 'creaone-native');
+        harnessId, modelSource);
       this.run('UPDATE workspaces SET last_opened_at=? WHERE id=?', timestamp, workspace.id);
     });
     return this.session(id);
@@ -444,9 +452,10 @@ export class Store extends DatabaseConnection {
     this.run('UPDATE sessions SET stats_json=? WHERE id=?', JSON.stringify(stats), id);
   }
 
-  setSessionHarness(id: string, harnessId: HarnessId, modelId: string, providerId = '') {
-    this.run('UPDATE sessions SET active_harness=?, active_model=?, active_provider=?, updated_at=? WHERE id=?',
-      harnessId, modelId, providerId, now(), id);
+  setSessionHarness(id: string, harnessId: HarnessId, modelId: string, providerId = '',
+    modelSource: Session['activeModelSource'] = harnessId === 'creaone-native' ? 'native' : 'default') {
+    this.run('UPDATE sessions SET active_harness=?, active_model=?, active_provider=?, active_model_source=?, updated_at=? WHERE id=?',
+      harnessId, modelId, providerId, modelSource ?? '', now(), id);
   }
 
   sessionProvider(id: string) {
@@ -553,10 +562,11 @@ export class Store extends DatabaseConnection {
         const timestamp = now();
         const boundNow = input.mode === 'resume' && input.complete;
         this.run('INSERT INTO sessions(id,workspace_id,scene,permission_mode,title,title_auto,updated_at,' +
-          'active_harness,active_model,active_provider) VALUES (?,?,?,?,?,?,?,?,?,?)',
+          'active_harness,active_model,active_provider,active_model_source) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
         sessionId, workspace.id, workspace.kind === 'coding' ? 'coding' : 'office', input.permissionMode,
         input.title, 0, input.sourceUpdatedAt || timestamp,
-        boundNow ? input.sourceHarness : NATIVE_HARNESS, boundNow ? input.model ?? '' : '', '');
+        boundNow ? input.sourceHarness : NATIVE_HARNESS, boundNow ? input.model ?? '' : '', '',
+        boundNow ? input.model ? 'native' : 'default' : 'native');
         this.run('INSERT INTO external_session_imports(session_id,source_harness,source_profile_key,' +
           'source_external_id,source_cwd,source_revision,imported_through,imported_count,resume_bound,created_at,updated_at) ' +
           'VALUES (?,?,?,?,?,?,?,0,0,?,?)',
@@ -611,11 +621,12 @@ export class Store extends DatabaseConnection {
         resumeBound = true;
       }
       if (bindNow || existing) {
-        this.run('UPDATE sessions SET updated_at=?, active_harness=?, active_model=?, active_provider=? WHERE id=?',
+        this.run('UPDATE sessions SET updated_at=?, active_harness=?, active_model=?, active_provider=?, active_model_source=? WHERE id=?',
           existing ? now() : input.sourceUpdatedAt || now(),
           bindNow || existing?.resumeBound ? input.sourceHarness : this.session(sessionId).activeHarness ?? NATIVE_HARNESS,
           bindNow ? input.model ?? '' : this.session(sessionId).activeModel ?? '',
-          bindNow ? '' : this.sessionProvider(sessionId) ?? '', sessionId);
+          bindNow ? '' : this.sessionProvider(sessionId) ?? '',
+          bindNow ? input.model ? 'native' : 'default' : this.session(sessionId).activeModelSource ?? 'native', sessionId);
       }
       this.run('UPDATE external_session_imports SET source_cwd=?, source_revision=?, imported_through=?, ' +
         'imported_count=imported_count+?, resume_bound=?, updated_at=? WHERE session_id=?',
