@@ -3,7 +3,7 @@ import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, wr
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
-import { inspectDeliverable, resolveDeliverable } from '../src/runtime/deliverables.ts';
+import { inspectDeliverable, resolveDeliverable, resolveDeliverableWithJobs } from '../src/runtime/deliverables.ts';
 import { deliverableFileRevision } from '../common/deliverable.ts';
 import { DatabaseJobs } from '../src/storage/database-jobs.ts';
 import { indexFileSources, indexCheckpointPaths } from '../src/storage/file-sources.ts';
@@ -50,33 +50,55 @@ test('产物按会话授权，支持反斜线和中文，安装包只返回元�
   assert.equal((await inspectDeliverable(file('binary.md'))).text, undefined);
 });
 
-test('回复只写裸文件名时按本会话记录定位子目录，同名冲突时不猜测', t => {
+test('回复只写裸文件名时按本会话记录定位子目录，同名冲突时不猜测', async t => {
   const { root, home, store, file, id } = fixture(t);
   const snapshots = new Snapshots(store, home);
-  mkdirSync(join(root, 'web', 'nested'), { recursive: true });
-  writeFileSync(join(root, 'web', 'nested', 'PFD_Edit.html'), '<html></html>');
-  snapshots.write(id, 'edit', root, 'web/nested/PFD_Edit.html', '<html></html>');
-  store.append(id, 'assistant', 'assistant_message', { turnId: 'edit', content: '修复 `PFD_Edit.html`' });
-  assert.equal(file('PFD_Edit.html').target, join(root, 'web', 'nested', 'PFD_Edit.html'));
+  const jobs = new DatabaseJobs(home);
+  try {
+    mkdirSync(join(root, 'web', 'nested'), { recursive: true });
+    writeFileSync(join(root, 'web', 'nested', 'PFD_Edit.html'), '<html></html>');
+    snapshots.write(id, 'edit', root, 'web/nested/PFD_Edit.html', '<html></html>');
+    store.append(id, 'assistant', 'assistant_message', { turnId: 'edit', content: '修复 `PFD_Edit.html`' });
+    assert.equal(file('PFD_Edit.html').target, join(root, 'web', 'nested', 'PFD_Edit.html'));
+    assert.equal(
+      (await resolveDeliverableWithJobs(store, home, id, 'PFD_Edit.html', jobs)).target,
+      join(root, 'web', 'nested', 'PFD_Edit.html'),
+    );
 
-  writeFileSync(join(root, 'root.txt'), 'root');
-  mkdirSync(join(root, 'other'));
-  writeFileSync(join(root, 'other', 'root.txt'), 'nested');
-  snapshots.write(id, 'other', root, 'other/root.txt', 'nested');
-  assert.equal(file('root.txt').target, join(root, 'root.txt'));
+    writeFileSync(join(root, 'root.txt'), 'root');
+    mkdirSync(join(root, 'other'));
+    writeFileSync(join(root, 'other', 'root.txt'), 'nested');
+    snapshots.write(id, 'other', root, 'other/root.txt', 'nested');
+    assert.equal(file('root.txt').target, join(root, 'root.txt'));
 
-  mkdirSync(join(root, 'one'));
-  mkdirSync(join(root, 'two'));
-  for (const directory of ['one', 'two']) {
-    const path = `${directory}/report.txt`;
-    writeFileSync(join(root, path), directory);
-    snapshots.write(id, directory, root, path, directory);
+    mkdirSync(join(root, 'one'));
+    mkdirSync(join(root, 'two'));
+    for (const directory of ['one', 'two']) {
+      const path = `${directory}/report.txt`;
+      writeFileSync(join(root, path), directory);
+      snapshots.write(id, directory, root, path, directory);
+    }
+    assert.throws(() => file('report.txt'), error => error?.code === 40901 && /多个同名文件/u.test(error.message));
+    await assert.rejects(
+      resolveDeliverableWithJobs(store, home, id, 'report.txt', jobs),
+      error => error?.code === 40901 && /多个同名文件/u.test(error.message),
+    );
+    let scans = 0;
+    const direct = await resolveDeliverableWithJobs(store, home, id, 'one/report.txt', {
+      run: async () => {
+        scans++;
+        throw new Error('完整路径不应扫描产物清单');
+      },
+    });
+    assert.equal(direct.target, join(root, 'one', 'report.txt'));
+    assert.equal(scans, 0);
+    assert.throws(() => file('missing/report.txt'), { code: 40401 });
+  } finally {
+    await jobs.close();
   }
-  assert.throws(() => file('report.txt'), error => error?.code === 40901 && /多个同名文件/u.test(error.message));
-  assert.throws(() => file('missing/report.txt'), { code: 40401 });
 });
 
-test('产物清单被截断时，裸文件名不会把不完整清单中的唯一命中当成唯一文件', t => {
+test('产物清单被截断时，裸文件名在工作线程查找且不阻塞主线程', async t => {
   const { root, home, store, file, id } = fixture(t);
   const one = join(root, 'one', 'report.txt');
   const two = join(root, 'two', 'report.txt');
@@ -109,6 +131,19 @@ test('产物清单被截断时，裸文件名不会把不完整清单中的唯�
   assert.ok(!catalog.files.some(item => item.path === join('two', 'report.txt')));
   assert.throws(() => file('report.txt'), error =>
     error?.code === 40901 && /清单不完整/u.test(error.message) && /完整路径/u.test(error.message));
+  const jobs = new DatabaseJobs(home);
+  let ticks = 0;
+  const timer = setInterval(() => { ticks++; }, 1);
+  try {
+    await assert.rejects(
+      resolveDeliverableWithJobs(store, home, id, 'report.txt', jobs),
+      error => error?.code === 40901 && /清单不完整/u.test(error.message),
+    );
+  } finally {
+    clearInterval(timer);
+    await jobs.close();
+  }
+  assert.ok(ticks > 0, '数据库工作线程查找期间主线程定时器应继续运行');
   assert.equal(file('one/report.txt').target, one);
   assert.equal(file('two/report.txt').target, two);
 });

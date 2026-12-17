@@ -654,7 +654,7 @@ function setupIpc() {
     if (typeof sessionId !== 'string' || typeof path !== 'string' ||
         (sheet !== undefined && (typeof sheet !== 'string' || sheet.length > 128))) return { ok: false, message: '无效的文件参数' };
     try {
-      const file = runtime!.deliverable(sessionId, path);
+      const file = await runtime!.deliverable(sessionId, path);
       if (action === 'preview') return { ok: true, info: await inspectDeliverable(file, sheet) };
       if (action === 'reveal') shell.showItemInFolder(file.target);
       else if (action === 'openWith') {
@@ -669,7 +669,7 @@ function setupIpc() {
           });
           if (pick.canceled) return { ok: true };
           // 选择应用期间文件和会话可能已变化，重新验证后才交给系统。
-          const { target } = runtime!.deliverable(sessionId, path);
+          const { target } = await runtime!.deliverable(sessionId, path);
           const application = pick.filePaths[0];
           if (mac) await promisify(execFile)('/usr/bin/open', ['-a', application, target]);
           else await promisify(execFile)(application, [target]);

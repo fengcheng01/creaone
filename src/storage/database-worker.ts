@@ -85,6 +85,11 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
       const { sessionFiles } = await import('./session-files.ts');
       return sessionFiles(store, workerData, job.sessionId, check);
     }
+    case 'deliverableLookup': {
+      const { sessionFiles } = await import('./session-files.ts');
+      const { lookupBareSessionFile } = await import('./session-file-lookup.ts');
+      return lookupBareSessionFile(sessionFiles(store, workerData, job.sessionId, check), job.name);
+    }
     case 'search': return store.sessions(job.workspaceId, job.query, check);
     case 'page': {
       const { artifactPage } = await import('./artifact-blocks.ts');

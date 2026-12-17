@@ -7,29 +7,62 @@ import type { DeliverableInfo } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { sessionFiles } from '../storage/session-files.ts';
+import {
+  isBareSessionFileName,
+  lookupBareSessionFile,
+  type BareSessionFileLookup,
+} from '../storage/session-file-lookup.ts';
 import { imageInfo } from './attachments.ts';
 import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
 
+export interface DeliverableLookupJobs {
+  run(job: { type: 'deliverableLookup'; sessionId: string; name: string }): Promise<unknown>;
+}
+
+function resolveBareLookup(lookup: BareSessionFileLookup): string | undefined {
+  switch (lookup.status) {
+    case 'ambiguous':
+      throw new ApiError(40901, '会话中存在多个同名文件，请从产物列表选择完整路径');
+    case 'incomplete':
+      throw new ApiError(40901, '会话产物清单不完整，无法确认唯一文件，请从产物列表选择完整路径');
+    case 'found':
+      return lookup.path;
+    default:
+      return undefined;
+  }
+}
+
 function resolveBareSessionFile(store: Store, home: string, sessionId: string, input: string) {
-  if (input.includes('/') || input.includes('\\')) return undefined;
-  const key = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
-  const catalog = sessionFiles(store, home, sessionId);
-  const matches = catalog.files
-    .filter(file => key(basename(file.path)) === key(input));
-  if (matches.length > 1) {
-    throw new ApiError(40901, '会话中存在多个同名文件，请从产物列表选择完整路径');
-  }
-  if (catalog.limited) {
-    throw new ApiError(40901, '会话产物清单不完整，无法确认唯一文件，请从产物列表选择完整路径');
-  }
-  return matches[0]?.path;
+  if (!isBareSessionFileName(input)) return undefined;
+  return resolveBareLookup(lookupBareSessionFile(sessionFiles(store, home, sessionId), input));
+}
+
+function isBareSessionFileLookup(value: unknown): value is BareSessionFileLookup {
+  if (!value || typeof value !== 'object') return false;
+  const result = value as { status?: unknown; path?: unknown };
+  if (result.status === 'found') return typeof result.path === 'string' && result.path.length > 0;
+  return result.status === 'ambiguous' || result.status === 'incomplete'
+    || result.status === 'missing' || result.status === 'invalid';
+}
+
+function resolvedDeliverable(
+  rootPath: string | null,
+  home: string,
+  sessionId: string,
+  file: ReturnType<typeof resolveSessionFile>,
+) {
+  const base = rootPath ?? join(home, 'exports', sessionId);
+  return {
+    ...file,
+    referencePath: relative(base, file.target).replaceAll('\\', '/'),
+  };
 }
 
 // 路径来自模型回复，只有会话和桌面宿主能决定可访问的目录。
 export function resolveDeliverable(store: Store, home: string, sessionId: string, input: string) {
   const session = store.session(sessionId);
   const rootPath = store.workspace(session.workspaceId).rootPath;
-  let file;
+  let file: ReturnType<typeof resolveSessionFile>;
   try {
     file = resolveSessionFile(rootPath, home, sessionId, input);
   } catch (error) {
@@ -38,11 +71,37 @@ export function resolveDeliverable(store: Store, home: string, sessionId: string
     if (!resolved) throw error;
     file = resolveSessionFile(rootPath, home, sessionId, resolved);
   }
-  const base = rootPath ?? join(home, 'exports', sessionId);
-  return {
-    ...file,
-    referencePath: relative(base, file.target).replaceAll('\\', '/'),
-  };
+  return resolvedDeliverable(rootPath, home, sessionId, file);
+}
+
+/**
+ * 公开的定位入口。完整路径保持主线程快路径；裸文件名扫描交给数据库工作线程，
+ * 返回的候选路径仍会在主线程按当前会话和工作区重新做授权校验。
+ */
+export async function resolveDeliverableWithJobs(
+  store: Store,
+  home: string,
+  sessionId: string,
+  input: string,
+  jobs: DeliverableLookupJobs,
+) {
+  const session = store.session(sessionId);
+  const rootPath = store.workspace(session.workspaceId).rootPath;
+  let file;
+  try {
+    file = resolveSessionFile(rootPath, home, sessionId, input);
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.code !== 40401) throw error;
+    if (!isBareSessionFileName(input)) throw error;
+    const lookedUp = await jobs.run({ type: 'deliverableLookup', sessionId, name: input });
+    if (!isBareSessionFileLookup(lookedUp)) throw new Error('数据库工作线程返回了无效的产物查找结果');
+    const resolved = resolveBareLookup(lookedUp);
+    if (!resolved) throw error;
+    const currentRootPath = store.workspace(store.session(sessionId).workspaceId).rootPath;
+    if (currentRootPath !== rootPath) throw new ApiError(40901, '会话工作区已变动，请重新打开文件');
+    file = resolveSessionFile(currentRootPath, home, sessionId, resolved);
+  }
+  return resolvedDeliverable(rootPath, home, sessionId, file);
 }
 
 const textLimit = 64 * 1024;

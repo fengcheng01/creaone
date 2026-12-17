@@ -8,7 +8,7 @@ import { dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
 import { TaskResultTracker } from './activity-results.ts';
 import type { TaskResultSignal } from './activity-results.ts';
-import { resolveDeliverable } from './deliverables.ts';
+import { resolveDeliverableWithJobs } from './deliverables.ts';
 import { listenLoopback } from '../platform/loopback.ts';
 import { dataHome, fileInfo, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
 import {
@@ -115,7 +115,7 @@ export interface Runtime {
   saveWorkbookFilters(destination: string, presets: unknown): Promise<{ count: number }>;
   readWorkbookFilters(source: string): Promise<WorkbookFilterPortable[]>;
   resolveStorageEntry(area: 'attachments' | 'exports', path: string): string;
-  deliverable(sessionId: string, path: string): ReturnType<typeof resolveDeliverable>;
+  deliverable(sessionId: string, path: string): ReturnType<typeof resolveDeliverableWithJobs>;
   close(): Promise<void>;
 }
 
@@ -192,7 +192,7 @@ export function parseByteRange(header: string | undefined, size: number): { star
 async function serveDeliverableVideo(
   req: IncomingMessage,
   res: ServerResponse,
-  file: ReturnType<typeof resolveDeliverable>,
+  file: Awaited<ReturnType<typeof resolveDeliverableWithJobs>>,
   mime: string,
   revision: string | null,
 ) {
@@ -312,7 +312,7 @@ export async function startRuntime({
   const attachments = new AttachmentStore(home);
   const previewTickets = new Map<string, { sessionId: string; resource: PreviewResource; expiresAt: number }>();
   const previewTicketTtlMs = 10 * 60_000;
-  const issuePreviewTicket = (sessionId: string, resource: PreviewResource) => {
+  const issuePreviewTicket = async (sessionId: string, resource: PreviewResource) => {
     const now = Date.now();
     for (const [token, ticket] of previewTickets) if (ticket.expiresAt <= now) previewTickets.delete(token);
     while (previewTickets.size >= 2_048) previewTickets.delete(previewTickets.keys().next().value!);
@@ -320,7 +320,7 @@ export async function startRuntime({
       const meta = attachments.readMeta(sessionId, resource.attachmentId);
       if (meta.kind !== 'image') throw new ApiError(40001, '仅支持为图片附件签发预览票据');
     } else {
-      const file = resolveDeliverable(store, home, sessionId, resource.path);
+      const file = await resolveDeliverableWithJobs(store, home, sessionId, resource.path, jobs);
       if (!deliverableVideoMime(file.target)) throw new ApiError(40001, '仅支持在应用内预览视频文件');
       if (resource.revision !== deliverableFileRevision(file.stat)) {
         throw new ApiError(40901, '视频文件已变动，请重新获取预览');
@@ -801,7 +801,7 @@ export async function startRuntime({
         res.end(method === 'HEAD' ? undefined : bytes);
         return;
       }
-      const file = resolveDeliverable(store, home, sessionId, target.path);
+      const file = await resolveDeliverableWithJobs(store, home, sessionId, target.path, jobs);
       const mime = deliverableVideoMime(file.target);
       if (!mime) throw new ApiError(40001, '仅支持在应用内预览视频文件');
       return serveDeliverableVideo(req, res, file, mime, target.revision);
@@ -1133,7 +1133,7 @@ export async function startRuntime({
       if (deliverablePreview && id) {
         const path = url.searchParams.get('path');
         if (!path || path.length > 4096) throw badRequest();
-        const file = resolveDeliverable(store, home, id, path);
+        const file = await resolveDeliverableWithJobs(store, home, id, path, jobs);
         const mime = deliverableVideoMime(file.target);
         if (!mime) throw new ApiError(40001, '仅支持在应用内预览视频文件');
         return serveDeliverableVideo(req, res, file, mime, url.searchParams.get('v'));
@@ -1170,7 +1170,7 @@ export async function startRuntime({
         if (method === 'POST' && action === 'previews') {
           store.session(id);
           const input = await readBody(req, previewTicketsSchema);
-          return send(res, { tickets: input.resources.map(resource => issuePreviewTicket(id, resource)) });
+          return send(res, { tickets: await Promise.all(input.resources.map(resource => issuePreviewTicket(id, resource))) });
         }
         if (method === 'POST' && action === 'attachments') {
           store.session(id);
@@ -1806,7 +1806,7 @@ export async function startRuntime({
       }
       return target;
     },
-    deliverable: (sessionId, path) => resolveDeliverable(store, home, sessionId, path),
+    deliverable: (sessionId, path) => resolveDeliverableWithJobs(store, home, sessionId, path, jobs),
     close() {
       closing ??= (async () => {
         island.close();

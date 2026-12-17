@@ -15,6 +15,7 @@ export type DatabaseJob =
   | { type: 'versionBytes'; sessionId: string; path: string; version: string }
   | { type: 'sourceTurn'; sessionId: string; turnId: string }
   | { type: 'files' | 'sourceIndex'; sessionId: string }
+  | { type: 'deliverableLookup'; sessionId: string; name: string }
   | { type: 'search'; workspaceId?: string; query: string }
   | { type: 'stats' | 'compact' | 'storageOverview' | 'storageReminder' | 'index' | 'prepare' }
   | { type: 'storageDelete'; area: 'attachments' | 'exports'; path: string;
