@@ -21,6 +21,7 @@ import {
   computeCenteredViewportPosition,
   computeWorkflowMergeReadiness,
   computeWorktreePodBounds,
+  describeWorkflowEdgeRuntime,
   resolveNodePermissionMeta,
   resolveStudioEngineColor,
   selectNewWorkflowFlowTokens,
@@ -741,6 +742,9 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             const isActiveFlow = rtState === "active";
             const isWaitingFlow = rtState === "waiting";
             const isDoneFlow = rtState === "done";
+            const runtimeDescription = mode === "runtime"
+              ? describeWorkflowEdgeRuntime(edge, rtState)
+              : null;
 
             const cls = [
               "studio-edge-path",
@@ -788,7 +792,24 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
             return (
               <g key={edge.id} className={`studio-edge-group ${isSelected ? "selected" : ""}`}>
-                <path className="studio-edge-hit" d={d} data-edge-hit={edge.id} />
+                <path
+                  className="studio-edge-hit"
+                  d={d}
+                  data-edge-hit={edge.id}
+                  role={mode === "runtime" ? "button" : undefined}
+                  tabIndex={mode === "runtime" ? 0 : -1}
+                  aria-label={runtimeDescription
+                    ? `${edge.label || "未命名连线"}，${runtimeDescription.label}，${fromNode.title} 到 ${toNode.title}。按 Enter 或空格查看详情`
+                    : undefined}
+                  aria-pressed={mode === "runtime" ? isSelected : undefined}
+                  onKeyDown={(event) => {
+                    if (mode !== "runtime" || event.target !== event.currentTarget) return;
+                    if (event.key !== "Enter" && event.key !== " ") return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    onSelect({ kind: "edge", id: edge.id });
+                  }}
+                />
                 <path className={cls} d={d} markerEnd={marker} />
                 {edge.label && (
                   <>

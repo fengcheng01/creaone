@@ -19,6 +19,7 @@ import {
   createDraftGraphEdge,
   createDraftGraphNode,
   createFallbackWorkflowGraphsState,
+  describeWorkflowEdgeRuntime,
   describeRuntimeActivityBadge,
   extractLiveNodeActivity,
   formatLiveElapsed,
@@ -935,6 +936,22 @@ test("运行态状态投影：活动边写入早于 Worker 启动时不提前显
     graph
   );
   assert.equal(legacyQueuedFix.edgeStates["e10"], "idle", "缺少显式边 ID 时也不按排队目标点亮返工回路");
+});
+
+test("连线运行状态说明统一用于详情与无障碍名称", () => {
+  assert.deepEqual(describeWorkflowEdgeRuntime({ kind: "normal" }, "active"), {
+    label: "执行中",
+    tone: "active",
+    detail: "信号正在沿这条边流向目标节点。"
+  });
+  const waiting = describeWorkflowEdgeRuntime({ kind: "normal" }, "waiting");
+  assert.equal(waiting.label, "等待审批");
+  assert.equal(waiting.tone, "waiting");
+  assert.match(waiting.detail, /目标节点正在等待人工审批/u);
+  assert.equal(describeWorkflowEdgeRuntime({ kind: "loop" }, "loop-active").tone, "loop");
+  assert.equal(describeWorkflowEdgeRuntime({ kind: "normal" }, "done").label, "已完成");
+  assert.match(describeWorkflowEdgeRuntime({ kind: "loop" }, "idle").detail, /返工回路尚未/u);
+  assert.match(describeWorkflowEdgeRuntime({ kind: "normal" }, "idle").detail, /没有活动中的流转/u);
 });
 
 test("节点状态只跟随自己的当前阶段，不因整轮仍在实现或返工而常亮", () => {

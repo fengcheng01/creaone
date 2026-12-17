@@ -394,6 +394,46 @@ export type NodeRuntimeStatus = "idle" | "running" | "waiting" | "done" | "faile
 /** 运行态边视觉状态 */
 export type EdgeRuntimeState = "idle" | "active" | "waiting" | "done" | "loop-active";
 
+export interface WorkflowEdgeRuntimeDescription {
+  label: string;
+  tone: "idle" | "active" | "waiting" | "loop" | "done";
+  detail: string;
+}
+
+/** 统一画布无障碍名称和右侧详情使用的边状态口径。 */
+export function describeWorkflowEdgeRuntime(
+  edge: Pick<WorkflowGraphEdge, "kind">,
+  state: EdgeRuntimeState
+): WorkflowEdgeRuntimeDescription {
+  if (state === "active") {
+    return { label: "执行中", tone: "active", detail: "信号正在沿这条边流向目标节点。" };
+  }
+  if (state === "waiting") {
+    return {
+      label: "等待审批",
+      tone: "waiting",
+      detail: "目标节点正在等待人工审批，这条入边已暂停；批准后会恢复流转并触发一次信号。"
+    };
+  }
+  if (state === "loop-active") {
+    return {
+      label: "返工进行中",
+      tone: "loop",
+      detail: "审测判定需要返工，当前改动正沿这条回路送回负责节点。"
+    };
+  }
+  if (state === "done") {
+    return { label: "已完成", tone: "done", detail: "这条边已完成本轮流转。" };
+  }
+  return {
+    label: "未触发",
+    tone: "idle",
+    detail: edge.kind === "loop"
+      ? "这条返工回路尚未在本轮触发。"
+      : "这条连线当前没有活动中的流转。"
+  };
+}
+
 /** 单个节点运行态视觉投影数据 */
 export interface NodeRuntimeVisual {
   nodeId: string;

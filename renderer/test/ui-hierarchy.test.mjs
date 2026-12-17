@@ -79,8 +79,13 @@ test("运行视图用单次流转信号替换无限虚线，并尊重减少动�
   assert.match(graph, /studio-arrow-waiting/);
   const drawer = read("../src/components/studio/NodeInspectorDrawer.tsx");
   assert.match(drawer, /if \(selected\?\.kind === "edge"\) return null;/);
-  assert.match(drawer, /selectedEdgeState === "waiting"[\s\S]*?目标节点正在等待人工审批/);
+  assert.match(drawer, /describeWorkflowEdgeRuntime\(selectedEdge, selectedEdgeState\)/);
   assert.match(drawer, /className=\{`node-reason studio-edge-runtime-card \$\{selectedEdgeStatus\.tone\}`\}/);
+  assert.match(graph, /role=\{mode === "runtime" \? "button" : undefined\}/);
+  assert.match(graph, /tabIndex=\{mode === "runtime" \? 0 : -1\}/);
+  assert.match(graph, /aria-label=\{runtimeDescription[\s\S]*?按 Enter 或空格查看详情/);
+  assert.match(graph, /event\.key !== "Enter" && event\.key !== " "/);
+  assert.match(appCss, /\.studio-edge-hit:focus-visible[\s\S]*?stroke: var\(--accent-soft\)/);
   assert.match(appCss, /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-done[\s\S]*?stroke: var\(--text-muted\)/);
   assert.match(appCss, /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-idle[\s\S]*?stroke-dasharray: 5 5/);
 });

@@ -8225,6 +8225,15 @@ svg.studio-edge-layer {
   pointer-events: stroke;
 }
 
+.studio-edge-hit:focus {
+  outline: none;
+}
+
+.studio-edge-hit:focus-visible {
+  stroke: var(--accent-soft);
+  stroke-width: 14px;
+}
+
 .studio-edge-path {
   fill: none;
   stroke: var(--border-strong);

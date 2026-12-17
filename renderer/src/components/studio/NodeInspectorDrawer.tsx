@@ -26,6 +26,7 @@ import type { StudioSelection } from "./GraphCanvas";
 import {
   DISPLAY_ONLY_GRAPH_EDITABLE,
   computeTraceTimelineMetrics,
+  describeWorkflowEdgeRuntime,
   describeRuntimeActivityBadge,
   isExecutionNode,
   resolveStudioEngineColor,
@@ -389,21 +390,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   const selectedEdgeState = selectedEdge
     ? runtimeProjection?.edgeStates[selectedEdge.id] ?? "idle"
     : null;
-  const selectedEdgeStatus = selectedEdgeState === "active"
-    ? { label: "执行中", tone: "active", detail: "信号正在沿这条边流向目标节点。" }
-    : selectedEdgeState === "waiting"
-      ? { label: "等待审批", tone: "waiting", detail: "目标节点正在等待人工审批，这条入边已暂停；批准后会恢复流转并触发一次信号。" }
-      : selectedEdgeState === "loop-active"
-        ? { label: "返工进行中", tone: "loop", detail: "审测判定需要返工，当前改动正沿这条回路送回负责节点。" }
-        : selectedEdgeState === "done"
-          ? { label: "已完成", tone: "done", detail: "这条边已完成本轮流转。" }
-          : {
-              label: "未触发",
-              tone: "idle",
-              detail: selectedEdge?.kind === "loop"
-                ? "这条返工回路尚未在本轮触发。"
-                : "这条连线当前没有活动中的流转。"
-            };
+  const selectedEdgeStatus = selectedEdge && selectedEdgeState
+    ? describeWorkflowEdgeRuntime(selectedEdge, selectedEdgeState)
+    : null;
 
   return (
     <aside className="studio-right-drawer" style={{ width: drawerWidth }}>
