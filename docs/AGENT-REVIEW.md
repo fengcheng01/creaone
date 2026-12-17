@@ -1718,3 +1718,12 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [回归](../renderer/test/workflow-graph.test.mjs)覆盖五种连线运行说明，以及返工回路专用空闲说明；[界面回归](../renderer/test/ui-hierarchy.test.mjs)确认运行态角色、Tab 顺序、无障碍名称、键盘选择与焦点样式接线。
 
 前端 `288` 项测试全部通过，Lint、前后端类型检查和生产构建通过。本轮只修改前端运行态交互与共享展示口径，未修改后端调度、审批门禁或工作区保护，也没有进行 Electron 实窗、真实外部引擎或 Windows 桌面实测。
+
+## 2026-12-17 编排节点区分已排队与未触发
+
+- [运行态投影](../renderer/src/utils/workflowGraph.ts)为当前轮已经创建但仍在 `queued` 的阶段提供独立的 `queued` 提示。节点仍保持中性的未运行外观，不会占用蓝色执行态或琥珀色审批态；排队原因会进入节点详情，待 Worker 真正启动后自动消失。
+- [画布节点](../renderer/src/components/studio/GraphCanvas.tsx)、[抽屉徽标](../renderer/src/utils/workflowGraph.ts)与[活跃监控条](../renderer/src/components/studio/OrchestratorStudio.tsx)统一显示“已排队”。监控排序把排队节点放在运行中之后、失败或已完成节点之前，方便看到下一项将启动的工作。
+- 排队判定只接受与当前运行状态匹配的最新阶段记录。旧轮次或上一阶段的排队记录不会给当前节点加提示，也不会改变边状态、合并就绪度或调度行为。
+- [投影与徽标回归](../renderer/test/workflow-graph.test.mjs)验证后端排队时节点和监控语义、Worker 启动后清除排队提示，以及排队徽标保持中性的非审批提示；[界面回归](../renderer/test/ui-hierarchy.test.mjs)确认画布与监控条使用同一排队文案。
+
+前端 `288` 项测试全部通过，Lint、前后端类型检查和生产构建通过。本轮只调整前端展示状态，未修改后端阶段创建、Worker 调度或审批规则，也没有进行 Electron 实窗、真实外部引擎或 Windows 桌面实测。

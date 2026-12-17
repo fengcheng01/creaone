@@ -877,6 +877,9 @@ test("运行态状态投影：活动边写入早于 Worker 启动时不提前显
   const queued = projectWorkflowRunVisuals(queuedRun, graph);
   assert.equal(queued.nodeVisuals["n-fe"].status, "running");
   assert.equal(queued.nodeVisuals["n-be"].status, "idle");
+  assert.equal(queued.nodeVisuals["n-be"].queued, true, "排队阶段应保留中性的已排队提示");
+  assert.equal(queued.nodeVisuals["n-fe"].queued, undefined);
+  assert.match(queued.nodeVisuals["n-be"].reason, /已排队/u);
   assert.equal(queued.edgeStates["e2"], "active", "已启动的前端分支正常显示执行中");
   assert.equal(queued.edgeStates["e3"], "idle", "后端仍在排队时不因 activeEdgeIds 提前变蓝");
 
@@ -890,6 +893,7 @@ test("运行态状态投影：活动边写入早于 Worker 启动时不提前显
     graph
   );
   assert.equal(started.edgeStates["e3"], "active", "Worker 真正启动后才显示执行态");
+  assert.equal(started.nodeVisuals["n-be"].queued, undefined, "启动后不再沿用排队提示");
 
   const queuedFix = projectWorkflowRunVisuals(
     createSampleRun({
@@ -1084,6 +1088,17 @@ test("右侧抽屉徽标绑定所选节点，已完成节点不因整轮运行�
   });
   assert.equal(waitingBadge.tone, "waiting");
   assert.equal(waitingBadge.text, "等待审批");
+
+  const queuedBadge = describeRuntimeActivityBadge({
+    scope: "node",
+    visual: { status: "idle", queued: true },
+    runActive: true,
+    lastActivityAt: 0,
+    nowMs: now
+  });
+  assert.equal(queuedBadge.tone, "ended");
+  assert.equal(queuedBadge.text, "已排队");
+  assert.match(queuedBadge.title, /等待 Worker 启动/u);
 
   const runBadge = describeRuntimeActivityBadge({
     scope: "run",

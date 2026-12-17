@@ -4,6 +4,7 @@ import test from "node:test";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 const graph = read("../src/components/studio/GraphCanvas.tsx");
+const orchestrator = read("../src/components/studio/OrchestratorStudio.tsx");
 const chat = read("../src/components/ChatStage.tsx");
 const taskCenter = read("../src/components/TaskCenter.tsx");
 const modelsSecurity = read("../src/components/settings/ModelsSecurityTab.tsx");
@@ -85,6 +86,9 @@ test("运行视图用单次流转信号替换无限虚线，并尊重减少动�
   assert.match(graph, /tabIndex=\{mode === "runtime" \? 0 : -1\}/);
   assert.match(graph, /aria-label=\{runtimeDescription[\s\S]*?按 Enter 或空格查看详情/);
   assert.match(graph, /event\.key !== "Enter" && event\.key !== " "/);
+  assert.match(graph, /if \(queued\) return "○ 已排队"/);
+  assert.match(graph, /nodeMergeReadiness,\s*Boolean\(visual\?\.queued\)/);
+  assert.match(orchestrator, /visual\.queued\s*\? "已排队"/);
   assert.match(appCss, /\.studio-edge-hit:focus-visible[\s\S]*?stroke: var\(--accent-soft\)/);
   assert.match(appCss, /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-done[\s\S]*?stroke: var\(--text-muted\)/);
   assert.match(appCss, /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-idle[\s\S]*?stroke-dasharray: 5 5/);

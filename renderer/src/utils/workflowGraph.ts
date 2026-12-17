@@ -449,6 +449,8 @@ export interface NodeRuntimeVisual {
   liveStepCount?: number;
   /** 运行中是否命中当前会话挂起的风险审批 */
   waitingApproval?: boolean;
+  /** 已创建阶段并排队，等待 Worker 实际启动 */
+  queued?: boolean;
   /** 当前或最近执行中的工具名 */
   liveToolName?: string;
   /** 悬浮提示用的完整实时操作详情（未截断命令行或审批目标） */
@@ -504,7 +506,7 @@ function recentActivityLabel(lastActivityAt: number, nowMs: number) {
  */
 export function describeRuntimeActivityBadge(input: {
   scope: "run" | "node";
-  visual?: Pick<NodeRuntimeVisual, "status" | "waitingApproval"> | null;
+  visual?: Pick<NodeRuntimeVisual, "status" | "waitingApproval" | "queued"> | null;
   runActive: boolean;
   lastActivityAt: number;
   nowMs: number;
@@ -540,6 +542,9 @@ export function describeRuntimeActivityBadge(input: {
   }
   if (!visual) {
     return { tone: "ended", text: "待执行", title: "所选节点当前没有运行中的阶段" };
+  }
+  if (visual.queued) {
+    return { tone: "ended", text: "已排队", title: "所选节点已排队，等待 Worker 启动" };
   }
   if (visual.status === "waiting") {
     return { tone: "waiting", text: "等待批准", title: "所选节点正在等待人工批准" };
@@ -1066,6 +1071,8 @@ export function projectWorkflowRunVisuals(
     const latestStage = nodeStages.length > 0 ? nodeStages[nodeStages.length - 1] : null;
     const activeStage = !runTerminal && latestStage?.status === "running" && latestStage.phase === run.status
       ? latestStage : null;
+    const queuedStage = !runTerminal && latestStage?.status === "queued" && latestStage.phase === run.status
+      ? latestStage : null;
     const traces = nodeStages.flatMap((s) => s.traces ?? []);
     const files = mergeStageFiles(nodeStages);
 
@@ -1076,6 +1083,7 @@ export function projectWorkflowRunVisuals(
     let nodeFiles = files;
     let liveStepCount: number | undefined;
     let waitingApproval = false;
+    const queued = Boolean(queuedStage);
     let liveToolName: string | undefined;
     let liveDetailTitle: string | undefined;
 
@@ -1301,6 +1309,9 @@ export function projectWorkflowRunVisuals(
     const stopped = ["failed", "halted", "cancelled"].includes(run.status);
     const stopReason = run.errorMessage || resolveWorkflowHaltReasonLabel(run.haltReason) || (run.status === "cancelled" ? "运行已取消" : "运行提前停止");
     let reason = latestStage?.trigger || subtitle;
+    if (queued) {
+      reason = latestStage?.trigger ? `已排队 · ${latestStage.trigger}` : "已排队，等待 Worker 启动";
+    }
     if (!latestStage && node.type === "role" && !subtitle) {
       reason = stopped ? "未执行 · " + stopReason : run.mode === "review_only" && ["frontend", "backend"].includes(node.role)
         ? "仅审测模式跳过初次实现，出现对应问题时才会返工" : "等待前置步骤完成";
@@ -1344,6 +1355,7 @@ export function projectWorkflowRunVisuals(
       files: nodeFiles,
       ...(liveStepCount !== undefined ? { liveStepCount } : {}),
       ...(waitingApproval ? { waitingApproval } : {}),
+      ...(queued ? { queued } : {}),
       ...(liveToolName ? { liveToolName } : {}),
       ...(liveDetailTitle ? { liveDetailTitle } : {})
     };
@@ -1414,6 +1426,7 @@ export function projectWorkflowRunVisuals(
   const rankMonitorNode = (visual?: NodeRuntimeVisual): number => {
     if (!visual) return MONITOR_PRIORITY.idle;
     if (visual.waitingApproval) return MONITOR_PRIORITY.waiting;
+    if (visual.queued) return MONITOR_PRIORITY.running + 0.5;
     return MONITOR_PRIORITY[visual.status];
   };
 

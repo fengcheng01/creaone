@@ -123,9 +123,11 @@ function renderStatusChipText(
 function renderRuntimeStatusChipText(
   status: NodeRuntimeStatus,
   waitingApproval = false,
-  mergeReadiness?: WorkflowMergeReadiness
+  mergeReadiness?: WorkflowMergeReadiness,
+  queued = false
 ): string {
   if (mergeReadiness) return mergeReadiness.text;
+  if (queued) return "○ 已排队";
   if (waitingApproval || status === "waiting") return "Ⅱ 等待审批";
   if (status === "running") return "● 运行中";
   if (status === "done") return "✓ 已完成";
@@ -857,7 +859,8 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           const runtimeStatusText = renderRuntimeStatusChipText(
             rtStatus,
             isWaitingApproval,
-            nodeMergeReadiness
+            nodeMergeReadiness,
+            Boolean(visual?.queued)
           );
           const kindLabel = node.type === "gate" ? "门禁" : node.type === "merge" ? "检查点" : node.role === "custom" && node.permission === "read_only" ? "只读" : "角色";
           const kindClass = node.type === "gate" ? "gate" : node.type === "merge" ? "merge" : "";

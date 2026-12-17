@@ -1439,7 +1439,9 @@ export const OrchestratorStudio: React.FC = () => {
                       typeof visual.liveStepCount === "number" &&
                       visual.liveStepCount > 0
                         ? `${visual.liveStepCount}步 · ${visual.durationText || "运行中"}`
-                        : visual.durationText || (visual.status === "idle" ? "待命" : visual.status);
+                        : visual.queued
+                          ? "已排队"
+                          : visual.durationText || (visual.status === "idle" ? "待命" : visual.status);
                     const showActivity =
                       Boolean(visual.subtitle) &&
                       (visual.status === "running" ||
