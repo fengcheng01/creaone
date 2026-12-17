@@ -1,7 +1,6 @@
 import { ApiError } from '../shared/errors.ts';
 
 type Holder =
-  | { sessionId: string; token: string; kind: 'turn' }
   | { sessionId: string; token: string; kind: 'session' }
   | { sessionId: string; token: string; kind: 'worker' };
 
@@ -22,9 +21,8 @@ const busy = () => new ApiError(40301,
   '该工作区已有进行中的写入、轮次、回滚或尚未确认退出的停止任务。请等待其结束；若持续占用，请重启应用清理残留进程后再试');
 
 /**
- * 协调同一工作区的普通轮次、独占回滚和直接写入 Worker。多个会话的普通轮次可以并行；
- * 整轮回滚等待所有轮次与 Worker 结束，不同会话派出的直接写入 Worker 之间串行。
- * Worker 不受普通轮次阻挡，避免两个会话各自在父轮次里等待自己的 Worker 时形成等待环。
+ * 协调直接写入同一工作区的会话和 Worker。普通会话持有外层写入权时，
+ * 它派出的直接写入 Worker 可以进入，但同一工作区一次仍只允许一个 Worker 取得写入权。
  */
 export class WorkspaceWriteLock {
   private readonly states = new Map<string, State>();
@@ -38,17 +36,17 @@ export class WorkspaceWriteLock {
     return state;
   }
 
-  private canAcquire(state: State, kind: Holder['kind']) {
+  private canAcquire(state: State, sessionId: string, kind: Holder['kind']) {
     const holders = [...state.holders.values()];
     if (!holders.length) return true;
-    if (kind === 'turn') return holders.every(holder => holder.kind === 'turn');
     if (kind === 'session') return false;
-    return !holders.some(holder => holder.kind === 'worker' || holder.kind === 'session');
+    return !holders.some(holder => holder.kind === 'worker') &&
+      holders.every(holder => holder.sessionId === sessionId);
   }
 
   private hold(key: string, sessionId: string, token: string, kind: Holder['kind']) {
     const state = this.state(key);
-    if (!this.canAcquire(state, kind)) throw busy();
+    if (!this.canAcquire(state, sessionId, kind)) throw busy();
     if (state.holders.has(token)) throw new ApiError(40301, '该工作区写入请求已在执行');
     state.holders.set(token, { sessionId, token, kind });
     let released = false;
@@ -61,12 +59,7 @@ export class WorkspaceWriteLock {
     };
   }
 
-  /** 普通会话轮次可与其他会话并行；回滚或直接写入 Worker 占用时立即拒绝。 */
-  acquireTurn(key: string, sessionId: string, token: string) {
-    return this.hold(key, sessionId, token, 'turn');
-  }
-
-  /** 整轮恢复与单目标写入使用独占权，遇到任何进行中的轮次即返回。 */
+  /** 普通会话轮次和检查点操作不排队，遇到占用立即返回，保持现有交互反馈。 */
   acquireSession(key: string, sessionId: string, token: string) {
     return this.hold(key, sessionId, token, 'session');
   }
@@ -75,7 +68,7 @@ export class WorkspaceWriteLock {
   acquireWorker(key: string, sessionId: string, token: string, signal?: AbortSignal): Promise<() => void> {
     if (signal?.aborted) return Promise.reject(signal.reason ?? new ApiError(40301, '等待工作区写入权已取消'));
     const state = this.state(key);
-    if (this.canAcquire(state, 'worker')) return Promise.resolve(this.hold(key, sessionId, token, 'worker'));
+    if (this.canAcquire(state, sessionId, 'worker')) return Promise.resolve(this.hold(key, sessionId, token, 'worker'));
     return new Promise((resolve, reject) => {
       const remove = () => {
         const index = state.waiters.indexOf(waiter);
@@ -97,7 +90,7 @@ export class WorkspaceWriteLock {
   private pump(key: string) {
     const state = this.states.get(key);
     if (!state) return;
-    const index = state.waiters.findIndex(() => this.canAcquire(state, 'worker'));
+    const index = state.waiters.findIndex(waiter => this.canAcquire(state, waiter.sessionId, 'worker'));
     if (index < 0) return;
     const [waiter] = state.waiters.splice(index, 1);
     waiter.cleanup();

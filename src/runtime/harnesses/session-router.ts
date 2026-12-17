@@ -520,7 +520,7 @@ export class SessionRouter {
     let materializedTemps: ReturnType<AttachmentStore['materializeTemps']> | undefined;
     try {
       releaseWorkspace = workspaceKey
-        ? this.workspaceWrites.acquireTurn(workspaceKey, id, `turn:${turnId}`) : undefined;
+        ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
       if (external) {
         // 上下文与交接预检全部通过后才落临时副本；拒绝发送不会在 tmpdir 留下本次附件。
         if (tempAttachmentIds.length) {

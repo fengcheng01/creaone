@@ -1675,3 +1675,11 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [宿主工具回归](../test/session-host-tools.test.mjs)使用模拟 Codex 适配器连接真实本地会话 MCP，实际生成 `.docx`、发出快照事件并打开和观察工作浏览器。另一用例确认标准模式的导出仍需审批，完整访问路径不重复询问，关闭相应插件后不再暴露工具。[办公回归](../test/office-plugins.test.mjs)覆盖个人空间中的内置主代理直接导出 Word 与 Excel。前端回归确认 Codex 和 Claude Code 在个人空间不再显示旧提示。
 
 后端的 `663` 项测试中 `659` 项通过，`4` 项 Windows 专用用例在 macOS 跳过。前端 `278` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和 `git diff --check` 通过。外部引擎验证使用模拟适配器、真实本地 MCP 与 HTTP 调用，没有调用真实 Codex、Claude Code、ACP CLI 或真实模型，也没有进行 Windows 桌面实测。
+
+## 2026-12-17 普通会话恢复独占工作区写锁
+
+- [会话路由](../src/runtime/harnesses/session-router.ts)的普通轮次恢复使用独占 `acquireSession()`。外部写入从审批开始跟踪，到整轮结束才结算文件快照，因此同一目录若允许两个普通会话并行，A 的快照可能采入 B 的写入内容；之后对 A 执行不带强制的普通回滚，就无法从文件状态识别这是另一会话的修改。普通主会话现在按工作区串行，第二个会话会直接收到现有的 `40301` 忙碌提示。
+- [工作区写锁](../src/runtime/workspace-write-lock.ts)恢复会话、回滚和直接写入 Worker 的独占关系。同一会话的父轮次仍可在自身持有写锁时派发直接写入 Worker，便于主会话等待本次编排；一次仍只允许一个直接写入 Worker，其他会话的普通轮次或 Worker 必须等待原会话释放。只读 Worker 不申请该锁，隔离 Worktree 也不写入主工作区，因此这两类编排任务继续并行。
+- [写锁回归](../test/workspace-write-lock.test.mjs)覆盖同一目录的第二个普通会话被拒绝、同会话父轮次内 Worker 可重入、同一工作区只允许一个直接写入 Worker、跨会话 Worker 等待父轮次释放，以及回滚与普通轮次和 Worker 的互斥。[会话路由回归](../test/session-router.test.mjs)使用真实接口和模拟外部 Agent 复现交错场景：A 写入后保持运行，B 的发送得到 `40301`；A 结束后 B 可以写入；随后普通回滚 A 得到 `40901`，磁盘保留 B 的版本。现有编排回归继续验证不同会话的非隔离直接写入 Worker 串行。
+
+后端的 `664` 项测试中 `660` 项通过，`4` 项 Windows 专用用例在 macOS 跳过。前端 `278` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和 `git diff --check` 通过。本轮使用模拟外部 Agent 和本地接口验证路由与锁边界，没有调用真实 Codex、Claude Code 或 ACP CLI，也没有进行 Windows 桌面或正式安装包实测。

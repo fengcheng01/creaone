@@ -661,18 +661,21 @@ test('普通快照单文件和整轮回滚都遵守同会话及同目录写锁',
   assert.equal((await api(path + '/abort', 'POST', {})).data.aborted, true);
   await waitTerminal(first.id, sameSessionTurn);
 
-  // 同一项目的两个会话可以同时运行普通轮次；整轮回滚仍等待这些轮次全部结束。
-  const firstConcurrent = await hold(first.id, '并行 A');
-  const secondConcurrent = await hold(second.id, '并行 B');
+  // 同一项目的普通轮次串行，避免另一个会话把文件内容写进当前轮次尚未结算的快照。
+  const firstTurn = await hold(first.id, '独占 A');
+  const blocked = await api('/sessions/' + second.id + '/messages', 'POST', { harnessId: 'codex', content: '并行 B' });
+  assert.equal(blocked.code, 40301);
+  assert.match(blocked.message, /工作区已有进行中的写入/u);
   assert.equal((await api(path + '/turns/' + written.data.turnId + '/revert', 'POST', {})).code, 40301);
   assert.equal((await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {})).code, 40301);
   assert.equal(readFileSync(file, 'utf8'), 'Agent 修改');
   assert.equal((await api('/sessions/' + first.id + '/abort', 'POST', {})).data.aborted, true);
+  await waitTerminal(first.id, firstTurn);
+
+  const secondTurn = await hold(second.id, '顺序 B');
+  assert.equal((await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {})).code, 40301);
   assert.equal((await api('/sessions/' + second.id + '/abort', 'POST', {})).data.aborted, true);
-  await Promise.all([
-    waitTerminal(first.id, firstConcurrent),
-    waitTerminal(second.id, secondConcurrent),
-  ]);
+  await waitTerminal(second.id, secondTurn);
 
   assert.equal((await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {})).data.reverted, true);
   assert.equal(readFileSync(file, 'utf8'), '原文');
@@ -691,6 +694,90 @@ test('普通快照单文件和整轮回滚都遵守同会话及同目录写锁',
   assert.equal((await api(personalPath + '/abort', 'POST', {})).data.aborted, true);
   await waitTerminal(personal.id, personalTurn);
   assert.equal((await api('/snapshots/' + personalSnapshots[0].id + '/revert', 'POST', {})).data.reverted, true);
+});
+
+test('普通会话串行后，回滚 A 不会覆盖随后由 B 改写的同一文件', { timeout: 30000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-router-session-rollback-')));
+  const root = join(home, 'workspace');
+  mkdirSync(root);
+  const file = join(root, 'note.txt');
+  writeFileSync(file, '原文');
+  const aStarted = Promise.withResolvers();
+  const releaseA = Promise.withResolvers();
+  const fake = {
+    id: 'codex', name: 'Codex',
+    async probe() { return { id: 'codex' }; },
+    async run(request, callbacks) {
+      callbacks.bind('thread');
+      if (request.input.content === 'A 写入') {
+        assert.equal(await callbacks.approve({
+          callId: 'write-a', toolName: 'apply_patch', riskLevel: 'L1', commandOrPath: file, writePaths: [file],
+        }), true);
+        writeFileSync(file, 'A 版本');
+        callbacks.delivered?.();
+        callbacks.emit('text_delta', { delta: 'A 已完成写入' });
+        aStarted.resolve();
+        await releaseA.promise;
+        return;
+      }
+      assert.equal(request.input.content, 'B 写入');
+      assert.equal(await callbacks.approve({
+        callId: 'write-b', toolName: 'apply_patch', riskLevel: 'L1', commandOrPath: file, writePaths: [file],
+      }), true);
+      writeFileSync(file, 'B 版本');
+      callbacks.delivered?.();
+      callbacks.emit('text_delta', { delta: 'B 已完成写入' });
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data'), externalHarnesses: [fake] });
+  t.after(async () => {
+    releaseA.resolve();
+    await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  const waitTerminal = async (sessionId, turnId) => {
+    for (let attempt = 0; attempt < 150; attempt++) {
+      const { data: events } = await api('/sessions/' + sessionId + '/events');
+      const terminal = events.find(event => event.payload.turnId === turnId &&
+        ['turn_completed', 'turn_error'].includes(event.type));
+      if (terminal) return terminal;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('轮次未结束');
+  };
+
+  await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath, defaultModel: 'fake' });
+  const { data: workspace } = await api('/workspaces', 'POST', { name: '会话串行', kind: 'coding', rootPath: root });
+  const { data: first } = await api('/sessions', 'POST', { workspaceId: workspace.id, permissionMode: 'full' });
+  const { data: second } = await api('/sessions', 'POST', { workspaceId: workspace.id, permissionMode: 'full' });
+  const path = '/sessions/' + first.id;
+
+  const firstMessage = await api(path + '/messages', 'POST', { harnessId: 'codex', content: 'A 写入' });
+  assert.equal(firstMessage.code, 0, firstMessage.message);
+  await aStarted.promise;
+  const blocked = await api('/sessions/' + second.id + '/messages', 'POST', { harnessId: 'codex', content: 'B 写入' });
+  assert.equal(blocked.code, 40301, 'A 仍在写入时，B 必须被工作区锁拒绝');
+  assert.equal(readFileSync(file, 'utf8'), 'A 版本');
+
+  releaseA.resolve();
+  assert.equal((await waitTerminal(first.id, firstMessage.data.turnId)).type, 'turn_completed');
+  const { data: snapshots } = await api(path + '/snapshots');
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].turnId, firstMessage.data.turnId);
+
+  const secondMessage = await api('/sessions/' + second.id + '/messages', 'POST', { harnessId: 'codex', content: 'B 写入' });
+  assert.equal(secondMessage.code, 0, secondMessage.message);
+  assert.equal((await waitTerminal(second.id, secondMessage.data.turnId)).type, 'turn_completed');
+  assert.equal(readFileSync(file, 'utf8'), 'B 版本');
+
+  const reverted = await api(path + '/turns/' + firstMessage.data.turnId + '/revert', 'POST', {});
+  assert.equal(reverted.code, 40901);
+  assert.equal(readFileSync(file, 'utf8'), 'B 版本', 'A 的普通回滚不能覆盖 B 后来写入的内容');
 });
 
 test('支持注入 MCP 的外部引擎能拿到历史回查工具，交接提示里保留按序号回查的指引', { timeout: 30000 }, async () => {
