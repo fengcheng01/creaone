@@ -378,6 +378,10 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       if (event.type === 'result') {
         if (event.is_error || event.subtype !== 'success') throw resultError(event);
         succeeded = true;
+        // Claude 的 result 已经是本轮协议终态。后台任务或常驻开发服务可能让底层流继续持有
+        // 句柄；若继续等迭代器自然结束，回合会永久显示“正在生成回复”且耗时持续增长。
+        // 主动结束本轮消费，让 runner 进入既有清理流程；不能把进程存活当成模型仍在生成。
+        break;
       }
     }
     request.signal.throwIfAborted();

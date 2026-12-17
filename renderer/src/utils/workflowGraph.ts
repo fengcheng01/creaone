@@ -548,6 +548,23 @@ export interface WorkflowRunVisualProjection {
   activeNodeCount: number;
 }
 
+/** 合并/验证节点只展示真实依赖的到位情况，不参与调度决策。 */
+export interface WorkflowMergeReadiness {
+  nodeId: string;
+  ready: number;
+  total: number;
+  state: "idle" | "waiting" | "ready" | "running" | "done" | "failed";
+  text: string;
+  ariaLabel: string;
+}
+
+/** 一枚可沿现有 SVG 边路径单次播放的流转信号。 */
+export interface WorkflowFlowSignalToken {
+  edgeId: string;
+  kind: "normal" | "loop";
+  token: string;
+}
+
 /** 将阶段角色映射至标准图节点 ID */
 function resolveFallbackNodeIdForStage(stage: WorkflowStageRecord): string {
   if (stage.nodeId && stage.nodeId.trim()) return stage.nodeId.trim();
@@ -1347,6 +1364,150 @@ export function projectWorkflowRunVisuals(
     sortedMonitorNodes,
     activeNodeCount
   };
+}
+
+/**
+ * 计算运行态合并/验证节点的依赖到位情况。
+ * 这里只读取真实节点与入边做展示，不创建激活、解锁或调度行为。
+ */
+export function computeWorkflowMergeReadiness(
+  run: WorkflowRun | null | undefined,
+  graph: Pick<WorkflowGraphRecord, "nodes" | "edges">,
+  projection: Pick<WorkflowRunVisualProjection, "nodeVisuals"> | null | undefined
+): Record<string, WorkflowMergeReadiness> {
+  const result: Record<string, WorkflowMergeReadiness> = {};
+  if (!run || !projection) return result;
+
+  const includedImplementers = new Set<OrchestrationRoleId>();
+  if (run.mode === "full") {
+    includedImplementers.add("frontend");
+    includedImplementers.add("backend");
+  } else if (run.mode === "frontend_only") {
+    includedImplementers.add("frontend");
+  } else if (run.mode === "backend_only") {
+    includedImplementers.add("backend");
+  }
+
+  for (const mergeNode of graph.nodes.filter(
+    (node) => node.type === "merge" || node.role === "merge"
+  )) {
+    const dependencies = Array.from(new Set(
+      graph.edges
+        .filter((edge) => edge.kind === "normal" && edge.to === mergeNode.id)
+        .map((edge) => graph.nodes.find((node) => node.id === edge.from))
+        .filter((node): node is WorkflowGraphNode =>
+          Boolean(node && includedImplementers.has(node.role as OrchestrationRoleId))
+        )
+        .map((node) => node.id)
+    )).map((id) => graph.nodes.find((node) => node.id === id)!);
+    const total = dependencies.length;
+    const ready = dependencies.filter(
+      (node) => projection.nodeVisuals[node.id]?.status === "done"
+    ).length;
+    const waitingForDependency = dependencies.some((node) => {
+      const visual = projection.nodeVisuals[node.id];
+      return Boolean(visual?.waitingApproval || visual?.status === "waiting");
+    });
+    const mergeVisual = projection.nodeVisuals[mergeNode.id];
+
+    let state: WorkflowMergeReadiness["state"] = "idle";
+    if (waitingForDependency) {
+      state = "waiting";
+    } else if (mergeVisual?.status === "failed") {
+      state = "failed";
+    } else if (mergeVisual?.status === "running") {
+      state = "running";
+    } else if (total > 0 && ready === total) {
+      // 返工后仍保留上一轮检查点时，旧的“已完成”不能冒充本轮验证已完成。
+      state = run.status !== "fixing" && mergeVisual?.status === "done" ? "done" : "ready";
+    } else if (mergeVisual?.status === "done" && total === 0) {
+      state = "done";
+    }
+
+    const ratio = total > 0 ? ` · ${ready}/${total}` : "";
+    const text =
+      state === "waiting"
+        ? `○ 等待上游${ratio}`
+        : state === "running"
+          ? `● 运行中${ratio}`
+          : state === "done"
+            ? `✓ 已完成${ratio}`
+            : state === "failed"
+              ? `× 失败${ratio}`
+              : state === "ready"
+                ? `○ 已就绪${ratio}`
+                : `○ 未触发${ratio}`;
+    const ariaLabel =
+      state === "waiting"
+        ? `等待上游依赖${total > 0 ? `，已到位 ${ready}/${total}` : ""}`
+        : state === "running"
+          ? "合并验证正在运行"
+          : state === "done"
+            ? "合并验证已完成"
+            : state === "failed"
+              ? "合并验证失败"
+              : state === "ready"
+                ? `合并验证依赖已到位，${ready}/${total}`
+                : `合并验证未触发${total > 0 ? `，当前 ${ready}/${total}` : ""}`;
+
+    result[mergeNode.id] = {
+      nodeId: mergeNode.id,
+      ready,
+      total,
+      state,
+      text,
+      ariaLabel
+    };
+  }
+
+  return result;
+}
+
+const ACTIVE_WORKFLOW_RUN_STATUSES = new Set<WorkflowRun["status"]>([
+  "planning",
+  "awaiting_approval",
+  "implementing",
+  "reviewing",
+  "fixing"
+]);
+
+/**
+ * 收集“此刻确实可流转”的边。
+ * 审批只让边保持活动态等待，不产生新 token；解除阻塞后同一 token 重新出现才会播放一次。
+ */
+export function collectWorkflowFlowTokens(
+  run: WorkflowRun | null | undefined,
+  graph: Pick<WorkflowGraphRecord, "edges">,
+  projection: Pick<WorkflowRunVisualProjection, "nodeVisuals" | "edgeStates"> | null | undefined
+): WorkflowFlowSignalToken[] {
+  if (!run || !projection || !ACTIVE_WORKFLOW_RUN_STATUSES.has(run.status)) return [];
+
+  const tokens: WorkflowFlowSignalToken[] = [];
+  for (const edge of graph.edges) {
+    const edgeState = projection.edgeStates[edge.id];
+    if (edgeState !== "active" && edgeState !== "loop-active") continue;
+    const target = projection.nodeVisuals[edge.to];
+    // activeEdgeIds 可能先于 Worker 真正启动写入；必须等目标节点实际运行且没有停在审批上。
+    if (!target || target.status !== "running" || target.waitingApproval) continue;
+    const kind = edgeState === "loop-active" ? "loop" : "normal";
+    const activation = target.stage?.id ?? `round-${run.round}`;
+    tokens.push({
+      edgeId: edge.id,
+      kind,
+      token: `${run.id}:${edge.id}:${kind}:${activation}`
+    });
+  }
+  return tokens;
+}
+
+/** 对比同一运行中的前后快照；首次观测和已存在的流转 token 都不重播。 */
+export function selectNewWorkflowFlowTokens(
+  previous: readonly WorkflowFlowSignalToken[] | null,
+  current: readonly WorkflowFlowSignalToken[]
+): WorkflowFlowSignalToken[] {
+  if (previous === null) return [];
+  const known = new Set(previous.map((item) => item.token));
+  return current.filter((item) => !known.has(item.token));
 }
 
 /** 三泳道甘特分段条数据 */

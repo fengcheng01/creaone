@@ -53,3 +53,32 @@ test("权限规则和首次安装放行指引收进按需展开区域", () => {
   assert.match(appCss, /\.security-guardrail-details > summary/);
   assert.match(appCss, /\.about-install-details > summary/);
 });
+
+test("运行视图用单次流转信号替换无限虚线，并尊重减少动态效果", () => {
+  assert.match(graph, /export const WORKFLOW_FLOW_MOTION_MS = 450;/);
+  assert.match(graph, /getPointAtLength\(headAt\)/);
+  assert.match(graph, /requestAnimationFrame\(tick\)/);
+  assert.match(graph, /prefers-reduced-motion: reduce/);
+  assert.match(graph, /prefersReducedMotion[\s\S]*selectNewWorkflowFlowTokens/);
+  assert.match(graph, /if \(isDesign \|\| !runId \|\| prefersReducedMotion\)[\s\S]*setFlowMotions/);
+  assert.match(graph, /selectNewWorkflowFlowTokens\(previousFlowTokensRef\.current, currentFlowTokens\)/);
+
+  const runtimeActive = appCss.match(
+    /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-active \{[\s\S]*?\}/
+  )?.[0] ?? "";
+  assert.match(runtimeActive, /animation: none;/);
+  assert.match(runtimeActive, /stroke: var\(--accent\)/);
+  assert.match(appCss, /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-done[\s\S]*?stroke: var\(--text-muted\)/);
+  assert.match(appCss, /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-idle[\s\S]*?stroke-dasharray: 5 5/);
+});
+
+test("运行节点只保留任务名、Agent 与状态，设计态信息继续使用原节点结构", () => {
+  assert.match(graph, /className="studio-node-runtime-row"/);
+  assert.match(graph, /className="studio-node-agent"/);
+  assert.match(graph, /\{runtimeStatusText\}/);
+  assert.match(graph, /\{isDesign \? \([\s\S]*?studio-node-engine-row[\s\S]*?studio-node-meta-row[\s\S]*?studio-node-subtitle/);
+  assert.doesNotMatch(
+    graph.match(/className="studio-node-runtime-row"[\s\S]*?<\/div>\s*\)/u)?.[0] ?? "",
+    /durationText|subtitle|liveStepCount/u
+  );
+});

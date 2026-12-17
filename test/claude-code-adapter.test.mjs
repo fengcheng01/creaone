@@ -230,6 +230,39 @@ test('Claude 流式思考与正文紧跟 assistant 帧时不重复输出，且�
   assert.equal(approvalRequests[2].allowSession, true);
 });
 
+test('Claude 收到成功 result 即结束回合，不被后台任务或常驻进程留住的流阻塞', async () => {
+  const events = [];
+  let runnerClosed = false;
+  const adapter = new ClaudeCodeAdapter(async function* () {
+    try {
+      yield { type: 'system', session_id: 'claude-with-background-task' };
+      yield { type: 'assistant', session_id: 'claude-with-background-task',
+        message: { content: [{ type: 'text', text: '本轮回复已经完成' }] } };
+      yield { type: 'result', subtype: 'success', num_turns: 1, session_id: 'claude-with-background-task' };
+      // 真实引擎可能在根任务 result 之后继续接收后台子任务通知；它不应继续占用本轮状态。
+      await new Promise(() => {});
+    } finally {
+      runnerClosed = true;
+    }
+  });
+  await Promise.race([
+    adapter.run({
+      executablePath: process.execPath,
+      signal: new AbortController().signal,
+      input: { content: '启动服务并报告结果' },
+      cwd: process.cwd(),
+    }, {
+      bind: () => {},
+      emit: (type, data) => events.push([type, data]),
+      approve: () => false,
+    }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('result 后仍在等待后台流结束')), 500)),
+  ]);
+  assert.equal(runnerClosed, true);
+  assert.deepEqual(events.map(([type]) => type), ['text_delta']);
+  assert.equal(events[0][1].delta, '本轮回复已经完成');
+});
+
 test('Claude 分离末次上下文与整轮统计，输入包含缓存读取与写入', async () => {
   const adapter = new ClaudeCodeAdapter(async function* () {
     yield { type: 'assistant', message: { content: [], usage: { input_tokens: 100, output_tokens: 18, cache_read_input_tokens: 30 } } };

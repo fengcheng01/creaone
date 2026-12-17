@@ -17,13 +17,18 @@ import {
   GRAPH_NODE_HEIGHT,
   GRAPH_NODE_WIDTH,
   buildGraphEdgePath,
+  collectWorkflowFlowTokens,
   computeCenteredViewportPosition,
+  computeWorkflowMergeReadiness,
   computeWorktreePodBounds,
   resolveNodePermissionMeta,
   resolveStudioEngineColor,
+  selectNewWorkflowFlowTokens,
   shouldApplyCanvasFocusSignal,
   type CanvasFocusSignal,
   type NodeRuntimeStatus,
+  type WorkflowFlowSignalToken,
+  type WorkflowMergeReadiness,
   type WorkflowRunVisualProjection
 } from "../../utils/workflowGraph";
 import {
@@ -80,6 +85,12 @@ const MANUAL_MIN_ZOOM = 0.56;
 const FIT_MIN_ZOOM = 0.72;
 const OVERVIEW_ZOOM_THRESHOLD = 0.8;
 const KEYBOARD_NODE_STEP = 16;
+export const WORKFLOW_FLOW_MOTION_MS = 450;
+
+interface ActiveFlowMotion extends WorkflowFlowSignalToken {
+  motionId: string;
+  path: string;
+}
 
 /** 格式化节点运行态状态徽章文案 */
 function renderStatusChipText(
@@ -106,6 +117,107 @@ function renderStatusChipText(
   }
   return "✕ 检出问题";
 }
+
+/** 运行视图节点只显示状态本身，耗时、日志与摘要保留在详情抽屉。 */
+function renderRuntimeStatusChipText(
+  status: NodeRuntimeStatus,
+  waitingApproval = false,
+  mergeReadiness?: WorkflowMergeReadiness
+): string {
+  if (mergeReadiness) return mergeReadiness.text;
+  if (waitingApproval || status === "waiting") return "Ⅱ 等待审批";
+  if (status === "running") return "● 运行中";
+  if (status === "done") return "✓ 已完成";
+  if (status === "failed") return "× 失败";
+  return "○ 未触发";
+}
+
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = React.useState(() =>
+    typeof window !== "undefined" && window.matchMedia
+      ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      : false
+  );
+  React.useEffect(() => {
+    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const sync = () => setReduced(media.matches);
+    sync();
+    media.addEventListener("change", sync);
+    return () => media.removeEventListener("change", sync);
+  }, []);
+  return reduced;
+}
+
+/**
+ * 单次流转信号：沿现有边路径推进约 450ms，短尾跟随并在到站时卸载。
+ * 使用独立 SVG 叠加层，不修改节点、边或视口坐标。
+ */
+const WorkflowFlowSignal: React.FC<{
+  motion: ActiveFlowMotion;
+  onDone: (motionId: string) => void;
+}> = ({ motion, onDone }) => {
+  const geometryRef = useRef<SVGPathElement | null>(null);
+  const tailRef = useRef<SVGPathElement | null>(null);
+  const headRef = useRef<SVGCircleElement | null>(null);
+
+  useEffect(() => {
+    const geometry = geometryRef.current;
+    const tail = tailRef.current;
+    const head = headRef.current;
+    if (!geometry || !tail || !head) return;
+    const total = geometry.getTotalLength();
+    if (!Number.isFinite(total) || total <= 0) {
+      onDone(motion.motionId);
+      return;
+    }
+
+    let frame = 0;
+    const startedAt = performance.now();
+    const draw = (progress: number) => {
+      const eased = 1 - Math.pow(1 - Math.max(0, Math.min(1, progress)), 3);
+      const headAt = total * eased;
+      const tailLength = Math.min(58, Math.max(10, total * 0.18));
+      const tailAt = Math.max(0, headAt - tailLength);
+      const point = geometry.getPointAtLength(headAt);
+      head.setAttribute("cx", point.x.toFixed(2));
+      head.setAttribute("cy", point.y.toFixed(2));
+
+      const samples: string[] = [];
+      for (let index = 0; index <= 7; index += 1) {
+        const current = geometry.getPointAtLength(
+          tailAt + (headAt - tailAt) * (index / 7)
+        );
+        samples.push(`${index === 0 ? "M" : "L"} ${current.x.toFixed(2)} ${current.y.toFixed(2)}`);
+      }
+      tail.setAttribute("d", samples.join(" "));
+    };
+
+    draw(0);
+    const tick = (now: number) => {
+      const progress = Math.min(1, Math.max(0, (now - startedAt) / WORKFLOW_FLOW_MOTION_MS));
+      draw(progress);
+      if (progress >= 1) {
+        onDone(motion.motionId);
+        return;
+      }
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [motion.motionId, motion.path, onDone]);
+
+  return (
+    <g
+      className={`studio-flow-signal ${motion.kind === "loop" ? "loop" : ""}`}
+      data-flow-token={motion.token}
+      aria-hidden="true"
+    >
+      <path ref={geometryRef} className="studio-flow-signal-geometry" d={motion.path} />
+      <path ref={tailRef} className="studio-flow-signal-tail" />
+      <circle ref={headRef} className="studio-flow-signal-head" r="4" />
+    </g>
+  );
+};
 
 export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   mode,
@@ -137,6 +249,80 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   const [connectFrom, setConnectFrom] = useState<string | null>(null);
 
   const isDesign = mode === "design";
+  const prefersReducedMotion = usePrefersReducedMotion();
+  const [flowMotions, setFlowMotions] = useState<ActiveFlowMotion[]>([]);
+  const previousFlowRunRef = useRef<string | null>(null);
+  const previousFlowTokensRef = useRef<WorkflowFlowSignalToken[] | null>(null);
+  const flowMotionSequenceRef = useRef(0);
+
+  const currentFlowTokens = useMemo(
+    () => isDesign
+      ? []
+      : collectWorkflowFlowTokens(activeRun, { edges }, runtimeProjection),
+    [activeRun, edges, isDesign, runtimeProjection]
+  );
+  const flowTokenSignature = useMemo(
+    () => currentFlowTokens.map((item) => item.token).sort().join("|"),
+    [currentFlowTokens]
+  );
+  const mergeReadiness = useMemo(
+    () => isDesign
+      ? {}
+      : computeWorkflowMergeReadiness(activeRun, { nodes, edges }, runtimeProjection),
+    [activeRun, edges, isDesign, nodes, runtimeProjection]
+  );
+
+  const removeFlowMotion = useCallback((motionId: string) => {
+    setFlowMotions((previous) => previous.filter((motion) => motion.motionId !== motionId));
+  }, []);
+
+  /**
+   * 只在同一运行的投影新增“可流转边”时启动一次。首次挂载、切换运行、刷新后重建、
+   * 缩放/重渲染和减少动态效果模式都只更新基线，不补播历史。
+   */
+  useEffect(() => {
+    const runId = !isDesign && activeRun ? activeRun.id : null;
+    const sameRun = runId !== null && previousFlowRunRef.current === runId;
+    const newTokens = sameRun && !prefersReducedMotion
+      ? selectNewWorkflowFlowTokens(previousFlowTokensRef.current, currentFlowTokens)
+      : [];
+    previousFlowRunRef.current = runId;
+    previousFlowTokensRef.current = runId ? currentFlowTokens : null;
+
+    if (isDesign || !runId || prefersReducedMotion) {
+      setFlowMotions((previous) => previous.length === 0 ? previous : []);
+      return;
+    }
+
+    const eligible = new Set(currentFlowTokens.map((item) => item.token));
+    setFlowMotions((previous) => {
+      const retained = previous.filter((motion) => eligible.has(motion.token));
+      if (newTokens.length === 0) {
+        return retained.length === previous.length ? previous : retained;
+      }
+      const additions = newTokens.map((token) => {
+        const edge = edges.find((item) => item.id === token.edgeId);
+        const fromNode = edge ? nodes.find((item) => item.id === edge.from) : undefined;
+        const toNode = edge ? nodes.find((item) => item.id === edge.to) : undefined;
+        if (!edge || !fromNode || !toNode) return null;
+        flowMotionSequenceRef.current += 1;
+        return {
+          ...token,
+          motionId: `${token.token}:${flowMotionSequenceRef.current}`,
+          path: buildGraphEdgePath(edge, fromNode, toNode).d
+        } satisfies ActiveFlowMotion;
+      }).filter((item): item is ActiveFlowMotion => Boolean(item));
+      return additions.length > 0 ? [...retained, ...additions] : retained;
+    });
+  }, [
+    activeRun,
+    currentFlowTokens,
+    edges,
+    flowTokenSignature,
+    isDesign,
+    nodes,
+    prefersReducedMotion
+  ]);
 
   /** 动态计算 Worktree 并行隔离舱包围盒 */
   const worktreePod = useMemo(() => computeWorktreePodBounds(nodes), [nodes]);
@@ -418,7 +604,9 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   return (
     <div
       ref={viewportRef}
-      className={`studio-canvas-viewport ${isPanning ? "panning" : ""} ${connectFrom ? "connecting" : ""} ${isOverview ? "is-overview" : ""}`}
+      className={`studio-canvas-viewport ${isDesign ? "is-design" : "is-runtime"} ${
+        isPanning ? "panning" : ""
+      } ${connectFrom ? "connecting" : ""} ${isOverview ? "is-overview" : ""}`}
       onPointerDown={handleViewportPointerDown}
       onPointerMove={handleViewportPointerMove}
       onPointerUp={handleViewportPointerUp}
@@ -505,6 +693,17 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--green)" />
             </marker>
             <marker
+              id="studio-arrow-runtime-done"
+              viewBox="0 0 10 10"
+              refX="8"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--text-muted)" />
+            </marker>
+            <marker
               id="studio-arrow-loop"
               viewBox="0 0 10 10"
               refX="8"
@@ -535,6 +734,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               "studio-edge-path",
               edge.kind === "loop" ? "loop" : "",
               isSelected ? "selected" : "",
+              mode === "runtime" ? `runtime-${rtState}` : "",
               isLoopFlow
                 ? "loop-flow"
                 : isActiveFlow
@@ -546,8 +746,15 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               .filter(Boolean)
               .join(" ");
 
-            const marker =
-              edge.kind === "loop"
+            const marker = mode === "runtime"
+              ? isLoopFlow
+                ? "url(#studio-arrow-loop)"
+                : isActiveFlow
+                  ? "url(#studio-arrow-active)"
+                  : isDoneFlow
+                    ? "url(#studio-arrow-runtime-done)"
+                    : "url(#studio-arrow-normal)"
+              : edge.kind === "loop"
                 ? "url(#studio-arrow-loop)"
                 : isActiveFlow || isSelected
                   ? "url(#studio-arrow-active)"
@@ -556,6 +763,8 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                     : "url(#studio-arrow-normal)";
 
             const labelW = Math.max(54, edge.label.length * 9 + 18);
+            const loopLabel =
+              edge.kind === "loop" && (mode === "design" || isLoopFlow);
 
             return (
               <g key={edge.id} className={`studio-edge-group ${isSelected ? "selected" : ""}`}>
@@ -564,7 +773,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                 {edge.label && (
                   <>
                     <rect
-                      className={`studio-edge-label-bg ${edge.kind === "loop" ? "loop" : ""}`}
+                      className={`studio-edge-label-bg ${loopLabel ? "loop" : ""}`}
                       x={labelPos.x - labelW / 2}
                       y={labelPos.y - 10}
                       width={labelW}
@@ -572,7 +781,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                       rx={9}
                     />
                     <text
-                      className={`studio-edge-label-text ${edge.kind === "loop" ? "loop" : ""}`}
+                      className={`studio-edge-label-text ${loopLabel ? "loop" : ""}`}
                       x={labelPos.x}
                       y={labelPos.y + 3}
                       textAnchor="middle"
@@ -584,6 +793,13 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               </g>
             );
           })}
+          {flowMotions.map((motion) => (
+            <WorkflowFlowSignal
+              key={motion.motionId}
+              motion={motion}
+              onDone={removeFlowMotion}
+            />
+          ))}
         </svg>
 
         {/* 节点卡片 HTML 容器 */}
@@ -596,6 +812,12 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             mode === "runtime" ? (visual?.status ?? "idle") : "idle";
           const stateClass = mode === "runtime" && rtStatus !== "idle" ? `state-${rtStatus}` : "";
           const isWaitingApproval = mode === "runtime" && Boolean(visual?.waitingApproval);
+          const nodeMergeReadiness = mergeReadiness[node.id];
+          const runtimeStatusText = renderRuntimeStatusChipText(
+            rtStatus,
+            isWaitingApproval,
+            nodeMergeReadiness
+          );
           const kindLabel = node.type === "gate" ? "门禁" : node.type === "merge" ? "检查点" : node.role === "custom" && node.permission === "read_only" ? "只读" : "角色";
           const kindClass = node.type === "gate" ? "gate" : node.type === "merge" ? "merge" : "";
           const subtitle = mode === "runtime" ? visual?.subtitle : "";
@@ -616,12 +838,16 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               role={showInlineGateActions ? "group" : "button"}
               tabIndex={0}
               aria-pressed={showInlineGateActions ? undefined : isSelected}
-              aria-label={`${node.title}，${kindLabel}，${engMeta.shortLabel}，${renderStatusChipText(
-                mode,
-                rtStatus,
-                visual?.durationText ?? "",
-                isWaitingApproval
-              )}。按 Enter 或空格选择节点${isDesign && onMoveNode ? "，方向键移动节点" : ""}`}
+              aria-label={isDesign
+                ? `${node.title}，${kindLabel}，${engMeta.shortLabel}，${renderStatusChipText(
+                    mode,
+                    rtStatus,
+                    visual?.durationText ?? "",
+                    isWaitingApproval
+                  )}。按 Enter 或空格选择节点${onMoveNode ? "，方向键移动节点" : ""}`
+                : `${node.title}，${engMeta.shortLabel}，${
+                    nodeMergeReadiness?.ariaLabel ?? runtimeStatusText.replace(/^[^\u4e00-\u9fff]+/u, "")
+                  }。按 Enter 或空格查看详情`}
               onKeyDown={(event) => {
                 if (event.target !== event.currentTarget) return;
                 if (event.key === "Enter" || event.key === " ") {
@@ -671,53 +897,73 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                     {node.title}
                   </span>
                 </div>
-                <span className={`studio-node-kind-pill ${kindClass}`}>{kindLabel}</span>
+                {isDesign && (
+                  <span className={`studio-node-kind-pill ${kindClass}`}>{kindLabel}</span>
+                )}
               </div>
 
               <div className="studio-node-body">
-                <div className="studio-node-engine-row">
-                  <span
-                    className="studio-engine-badge"
-                    style={{ background: engMeta.softBg, color: engMeta.color }}
-                  >
-                    <i style={{ background: engMeta.color }} />
-                    {engMeta.shortLabel}
-                  </span>
-                  <span className="studio-model-tag" title={node.modelId || "默认模型"}>
-                    {node.modelId || "默认模型"}
-                  </span>
-                </div>
-
-                <div className="studio-node-meta-row">
-                  <div className="studio-node-meta-left">
-                    <span className="studio-perm-tag">{permMeta.label}</span>
-                    {typeof liveStepCount === "number" && liveStepCount > 0 && (
+                {isDesign ? (
+                  <>
+                    <div className="studio-node-engine-row">
                       <span
-                        className="studio-step-pill"
-                        title={`当前阶段已触发 ${liveStepCount} 步工具调用`}
+                        className="studio-engine-badge"
+                        style={{ background: engMeta.softBg, color: engMeta.color }}
                       >
-                        #{liveStepCount}
+                        <i style={{ background: engMeta.color }} />
+                        {engMeta.shortLabel}
                       </span>
-                    )}
-                  </div>
-                  <span
-                    className={`studio-runtime-chip ${isWaitingApproval ? "waiting" : rtStatus}`}
-                  >
-                    {renderStatusChipText(
-                      mode,
-                      rtStatus,
-                      visual?.durationText ?? "",
-                      isWaitingApproval
-                    )}
-                  </span>
-                </div>
+                      <span className="studio-model-tag" title={node.modelId || "默认模型"}>
+                        {node.modelId || "默认模型"}
+                      </span>
+                    </div>
 
-                {subtitle && (
-                  <div
-                    className={`studio-node-subtitle ${isWaitingApproval ? "waiting-approval" : ""}`}
-                    title={subtitleTitle}
-                  >
-                    {subtitle}
+                    <div className="studio-node-meta-row">
+                      <div className="studio-node-meta-left">
+                        <span className="studio-perm-tag">{permMeta.label}</span>
+                        {typeof liveStepCount === "number" && liveStepCount > 0 && (
+                          <span
+                            className="studio-step-pill"
+                            title={`当前阶段已触发 ${liveStepCount} 步工具调用`}
+                          >
+                            #{liveStepCount}
+                          </span>
+                        )}
+                      </div>
+                      <span
+                        className={`studio-runtime-chip ${isWaitingApproval ? "waiting" : rtStatus}`}
+                      >
+                        {renderStatusChipText(
+                          mode,
+                          rtStatus,
+                          visual?.durationText ?? "",
+                          isWaitingApproval
+                        )}
+                      </span>
+                    </div>
+
+                    {subtitle && (
+                      <div
+                        className={`studio-node-subtitle ${isWaitingApproval ? "waiting-approval" : ""}`}
+                        title={subtitleTitle}
+                      >
+                        {subtitle}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="studio-node-runtime-row">
+                    <span className="studio-node-agent" title={engMeta.name}>
+                      <i style={{ background: engMeta.color }} />
+                      {engMeta.shortLabel}
+                    </span>
+                    <span
+                      className={`studio-runtime-chip ${
+                        isWaitingApproval || rtStatus === "waiting" ? "waiting" : rtStatus
+                      }`}
+                    >
+                      {runtimeStatusText}
+                    </span>
                   </div>
                 )}
 

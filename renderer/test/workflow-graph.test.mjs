@@ -11,8 +11,10 @@ import {
   autoLayoutStandardGraph,
   buildDefaultStandardGraphElements,
   buildGraphEdgePath,
+  collectWorkflowFlowTokens,
   computeCenteredViewportPosition,
   computeTraceTimelineMetrics,
+  computeWorkflowMergeReadiness,
   computeWorktreePodBounds,
   createDraftGraphEdge,
   createDraftGraphNode,
@@ -27,6 +29,7 @@ import {
   resolveNodePermissionMeta,
   resolveStudioEngineColor,
   sanitizeNodeSubtitle,
+  selectNewWorkflowFlowTokens,
   shouldApplyCanvasFocusSignal,
   validateWorkflowGraphDraft
 } from "../src/utils/workflowGraph.ts";
@@ -1029,4 +1032,254 @@ test("专项审查独立投影，试运行逐轮检查，移除后恢复原路�
   const removed = withReviewChecks(next, []);
   assert.equal(routingError(removed), undefined);
   assert.deepEqual(removed.nodes, graph.nodes);
+});
+
+test("合并就绪度只读取真实依赖与节点状态，审批等待不提前点亮验证节点", () => {
+  const graph = buildDefaultStandardGraphElements();
+  const baseVisual = (status, extra = {}) => ({
+    nodeId: "n",
+    status,
+    subtitle: "",
+    durationText: "",
+    stage: null,
+    traces: [],
+    output: "",
+    files: [],
+    ...extra
+  });
+  const projection = {
+    nodeVisuals: {
+      "n-fe": baseVisual("done"),
+      "n-be": baseVisual("running", { waitingApproval: true }),
+      "n-merge": baseVisual("idle")
+    }
+  };
+
+  const waiting = computeWorkflowMergeReadiness(
+    createSampleRun({ status: "implementing" }),
+    graph,
+    projection
+  )["n-merge"];
+  assert.deepEqual(
+    { ready: waiting.ready, total: waiting.total, state: waiting.state, text: waiting.text },
+    { ready: 1, total: 2, state: "waiting", text: "○ 等待上游 · 1/2" }
+  );
+  assert.match(waiting.ariaLabel, /已到位 1\/2/u);
+
+  // 审批解除并真实运行后，信号选择器才会让后端边恢复可播放。
+  const tokensWhileBlocked = collectWorkflowFlowTokens(
+    createSampleRun({
+      status: "implementing",
+      activeEdgeIds: ["e2", "e3"]
+    }),
+    graph,
+    {
+      nodeVisuals: {
+        "n-fe": {
+          ...baseVisual("running"),
+          stage: { id: "fe-stage-1" }
+        },
+        "n-be": {
+          ...baseVisual("running", { waitingApproval: true }),
+          stage: { id: "be-stage-1" }
+        }
+      },
+      edgeStates: { e2: "active", e3: "active" }
+    }
+  );
+  assert.deepEqual(tokensWhileBlocked.map((item) => item.edgeId), ["e2"]);
+
+  const resumedTokens = collectWorkflowFlowTokens(
+    createSampleRun({
+      status: "implementing",
+      activeEdgeIds: ["e2", "e3"]
+    }),
+    graph,
+    {
+      nodeVisuals: {
+        "n-fe": {
+          ...baseVisual("running"),
+          stage: { id: "fe-stage-1" }
+        },
+        "n-be": {
+          ...baseVisual("running"),
+          stage: { id: "be-stage-1" }
+        }
+      },
+      edgeStates: { e2: "active", e3: "active" }
+    }
+  );
+  assert.deepEqual(resumedTokens.map((item) => item.edgeId), ["e2", "e3"]);
+  assert.deepEqual(selectNewWorkflowFlowTokens(null, resumedTokens), []);
+  assert.deepEqual(selectNewWorkflowFlowTokens(resumedTokens, resumedTokens), []);
+  assert.deepEqual(
+    selectNewWorkflowFlowTokens(tokensWhileBlocked, resumedTokens).map((item) => item.edgeId),
+    ["e3"]
+  );
+
+  const bothReady = computeWorkflowMergeReadiness(
+    createSampleRun({ status: "implementing" }),
+    graph,
+    {
+      nodeVisuals: {
+        "n-fe": baseVisual("done"),
+        "n-be": baseVisual("done"),
+        "n-merge": baseVisual("idle")
+      }
+    }
+  )["n-merge"];
+  assert.equal(bothReady.ready, 2);
+  assert.equal(bothReady.state, "ready");
+  assert.equal(bothReady.text, "○ 已就绪 · 2/2");
+
+  // 视觉摘要不会把“2/2”当作调度指令；只有后端投影确实开始验证才进入 running。
+  const actuallyRunning = computeWorkflowMergeReadiness(
+    createSampleRun({ status: "implementing", currentPhase: "merge" }),
+    graph,
+    {
+      nodeVisuals: {
+        "n-fe": baseVisual("done"),
+        "n-be": baseVisual("done"),
+        "n-merge": baseVisual("running")
+      }
+    }
+  )["n-merge"];
+  assert.equal(actuallyRunning.state, "running");
+  assert.equal(actuallyRunning.text, "● 运行中 · 2/2");
+
+  // 返工轮仍有上一轮 checkpoint 时，不得把旧的 merge done 当成当前轮验证完成。
+  const reworkReady = computeWorkflowMergeReadiness(
+    createSampleRun({ status: "fixing", checkpointIds: ["old-checkpoint"] }),
+    graph,
+    {
+      nodeVisuals: {
+        "n-fe": baseVisual("done"),
+        "n-be": baseVisual("done"),
+        "n-merge": baseVisual("done")
+      }
+    }
+  )["n-merge"];
+  assert.equal(reworkReady.state, "ready");
+
+  const backendOnly = computeWorkflowMergeReadiness(
+    createSampleRun({ mode: "backend_only", status: "implementing" }),
+    graph,
+    {
+      nodeVisuals: {
+        "n-fe": baseVisual("idle"),
+        "n-be": baseVisual("done"),
+        "n-merge": baseVisual("idle")
+      }
+    }
+  )["n-merge"];
+  assert.deepEqual([backendOnly.ready, backendOnly.total], [1, 1]);
+});
+
+test("流转信号只在实际返工开始时触发一次，审批、重渲染和终态不补播", () => {
+  const graph = buildDefaultStandardGraphElements();
+  const visual = (status, stageId, extra = {}) => ({
+    nodeId: "n",
+    status,
+    subtitle: "",
+    durationText: "",
+    stage: stageId ? { id: stageId } : null,
+    traces: [],
+    output: "",
+    files: [],
+    ...extra
+  });
+  const fixingRun = createSampleRun({ status: "fixing", round: 2, loopTriggered: true });
+  const loopTokens = collectWorkflowFlowTokens(fixingRun, graph, {
+    nodeVisuals: {
+      "n-fe": visual("running", "frontend-fix-2")
+    },
+    edgeStates: { e8: "loop-active" }
+  });
+  assert.equal(loopTokens.length, 1);
+  assert.equal(loopTokens[0].edgeId, "e8");
+  assert.equal(loopTokens[0].kind, "loop");
+  assert.match(loopTokens[0].token, /e8:loop:frontend-fix-2/u);
+
+  // 同一阶段刷出更多轨迹时 token 不变，不会重复播放。
+  const rerenderedLoopTokens = collectWorkflowFlowTokens(
+    { ...fixingRun, revision: 99 },
+    graph,
+    {
+      nodeVisuals: {
+        "n-fe": visual("running", "frontend-fix-2", {
+          traces: [{ id: "new-tool-step" }]
+        })
+      },
+      edgeStates: { e8: "loop-active" }
+    }
+  );
+  assert.deepEqual(selectNewWorkflowFlowTokens(loopTokens, rerenderedLoopTokens), []);
+
+  // activeEdgeIds 已写入、但 Worker 尚未真正启动时不动。
+  const beforeWorkerStarts = collectWorkflowFlowTokens(
+    createSampleRun({ status: "implementing", activeEdgeIds: ["e3"] }),
+    graph,
+    {
+      nodeVisuals: { "n-fe": visual("idle", null) },
+      edgeStates: { e3: "active" }
+    }
+  );
+  assert.deepEqual(beforeWorkerStarts, []);
+
+  const completed = collectWorkflowFlowTokens(
+    createSampleRun({ status: "completed", activeEdgeIds: [] }),
+    graph,
+    {
+      nodeVisuals: { "n-fe": visual("done", "frontend-1") },
+      edgeStates: { e3: "done" }
+    }
+  );
+  assert.deepEqual(completed, []);
+});
+
+test("审批拒绝或运行取消后不再保留可流转信号", () => {
+  const graph = buildDefaultStandardGraphElements();
+  const running = {
+    nodeId: "n-be",
+    status: "running",
+    subtitle: "",
+    durationText: "",
+    stage: { id: "backend-1" },
+    traces: [],
+    output: "",
+    files: []
+  };
+  const implementing = createSampleRun({
+    status: "implementing",
+    activeEdgeIds: ["e3"]
+  });
+  const beforeDecision = collectWorkflowFlowTokens(implementing, graph, {
+    nodeVisuals: { "n-be": running },
+    edgeStates: { e3: "active" }
+  });
+  assert.deepEqual(beforeDecision.map((item) => item.edgeId), ["e3"]);
+
+  // 拒绝后 Worker 不再实际运行；即使活动边尚未被下一帧清掉，也不能继续播放。
+  const afterReject = collectWorkflowFlowTokens(implementing, graph, {
+    nodeVisuals: {
+      "n-be": {
+        ...running,
+        status: "failed",
+        durationText: "已拒绝"
+      }
+    },
+    edgeStates: { e3: "active" }
+  });
+  assert.deepEqual(afterReject, []);
+
+  // 取消优先于可能晚到的节点投影：终态一旦写入，已有信号立即失去资格。
+  const afterCancel = collectWorkflowFlowTokens(
+    { ...implementing, status: "canceled" },
+    graph,
+    {
+      nodeVisuals: { "n-be": running },
+      edgeStates: { e3: "active" }
+    }
+  );
+  assert.deepEqual(afterCancel, []);
 });

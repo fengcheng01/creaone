@@ -8263,6 +8263,89 @@ svg.studio-edge-layer {
   stroke-width: 2.4px;
 }
 
+/* 新版运行视图：只用静态线表达已发生状态，运行中的移动信号由组件按事件挂载。 */
+.studio-canvas-viewport.is-runtime .studio-edge-path.runtime-idle,
+.studio-canvas-viewport.is-runtime .studio-edge-path.loop.runtime-idle {
+  stroke: var(--border-strong);
+  stroke-width: 2px;
+  stroke-dasharray: 5 5;
+  opacity: 0.86;
+  animation: none;
+}
+
+.studio-canvas-viewport.is-runtime .studio-edge-path.runtime-done {
+  stroke: var(--text-muted);
+  stroke-width: 2.2px;
+  stroke-dasharray: none;
+  opacity: 0.76;
+  animation: none;
+}
+
+.studio-canvas-viewport.is-runtime .studio-edge-path.runtime-active {
+  stroke: var(--accent);
+  stroke-width: 2.6px;
+  stroke-dasharray: none;
+  opacity: 1;
+  animation: none;
+}
+
+.studio-canvas-viewport.is-runtime .studio-edge-path.runtime-loop-active {
+  stroke: var(--red);
+  stroke-width: 2.8px;
+  stroke-dasharray: none;
+  opacity: 1;
+  animation: none;
+}
+
+.studio-canvas-viewport.is-runtime .studio-edge-path.selected:not(.runtime-active):not(.runtime-loop-active) {
+  stroke: var(--text-secondary);
+  stroke-width: 3px;
+}
+
+.studio-canvas-viewport.is-runtime .studio-edge-label-bg {
+  fill: var(--bg-elevated);
+  stroke: var(--border-hairline);
+}
+
+.studio-canvas-viewport.is-runtime .studio-edge-label-text {
+  fill: var(--text-secondary);
+}
+
+.studio-flow-signal-geometry {
+  fill: none;
+  stroke: none;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.studio-flow-signal {
+  pointer-events: none;
+}
+
+.studio-flow-signal-tail {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.4px;
+  stroke-linecap: round;
+  opacity: 0.58;
+}
+
+.studio-flow-signal-head {
+  fill: var(--accent);
+  stroke: var(--bg-elevated);
+  stroke-width: 1.5px;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent) 48%, transparent));
+}
+
+.studio-flow-signal.loop .studio-flow-signal-tail {
+  stroke: var(--red);
+}
+
+.studio-flow-signal.loop .studio-flow-signal-head {
+  fill: var(--red);
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--red) 46%, transparent));
+}
+
 .studio-edge-label-bg {
   fill: var(--bg-elevated);
   stroke: var(--border-hairline);
@@ -8346,6 +8429,202 @@ svg.studio-edge-layer {
 .studio-node-card.state-failed {
   border-color: var(--red);
   box-shadow: 0 0 0 3px var(--red-soft), var(--shadow-md);
+}
+
+/* 浅色运行画布保持白底冷灰描边；深色完全沿用主题变量。蓝色与琥珀仅在状态节点上出现。 */
+.studio-canvas-viewport.is-runtime {
+  background-color: var(--bg-elevated);
+  background-image:
+    radial-gradient(var(--studio-grid-dot) 1px, transparent 1px),
+    radial-gradient(circle at 50% 0, var(--bg-shell), transparent 58%);
+  background-size: 18px 18px, 100% 100%;
+}
+
+.studio-canvas-viewport.is-runtime .studio-worktree-pod {
+  background: transparent;
+  border-color: var(--border-strong);
+  border-style: dashed;
+}
+
+.studio-canvas-viewport.is-runtime .studio-worktree-pod.active {
+  border-color: var(--border-strong);
+  border-style: solid;
+  box-shadow: none;
+}
+
+.studio-canvas-viewport.is-runtime .studio-worktree-pod-header {
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  border-color: var(--border-hairline);
+  box-shadow: none;
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card {
+  height: 112px;
+  background: var(--bg-elevated);
+  border-color: var(--border-hairline);
+  box-shadow: var(--shadow-sm);
+  animation: none;
+  transition: border-color 0.16s var(--ease), background-color 0.16s var(--ease);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card:focus-visible {
+  outline-color: var(--text-secondary);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card.selected {
+  border-color: var(--text-secondary);
+  box-shadow: 0 0 0 2px var(--bg-muted), var(--shadow-sm);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card.state-running {
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-elevated));
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  animation: none;
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card.state-waiting,
+.studio-canvas-viewport.is-runtime .studio-node-card.waiting-approval {
+  background: color-mix(in srgb, var(--amber) 7%, var(--bg-elevated));
+  border-color: var(--amber);
+  box-shadow: 0 0 0 2px var(--amber-soft);
+  animation: none;
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card.state-done {
+  background: color-mix(in srgb, var(--bg-muted) 34%, var(--bg-elevated));
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card.state-failed {
+  background: color-mix(in srgb, var(--red) 5%, var(--bg-elevated));
+  border-color: var(--red);
+  box-shadow: 0 0 0 2px var(--red-soft);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card.state-running.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card.state-done.selected {
+  border-color: var(--text-secondary);
+  box-shadow: 0 0 0 2px var(--bg-muted);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card.state-failed.selected {
+  border-color: var(--red);
+  box-shadow: 0 0 0 3px var(--red-soft);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-card.state-waiting.selected,
+.studio-canvas-viewport.is-runtime .studio-node-card.waiting-approval.selected {
+  border-color: var(--amber);
+  box-shadow: 0 0 0 3px var(--amber-soft);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-stripe,
+.studio-canvas-viewport.is-runtime .studio-node-kind-pill {
+  display: none;
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-header {
+  padding: 13px 13px 9px 14px;
+  border-bottom-color: transparent;
+  cursor: pointer;
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-title {
+  font-size: 14px;
+  color: var(--text-primary);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-icon {
+  filter: grayscale(0.25);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-body {
+  flex: 1;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 13px 13px 14px;
+}
+
+.studio-node-runtime-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.studio-node-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.studio-node-agent i {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+}
+
+.studio-canvas-viewport.is-runtime .studio-runtime-chip {
+  flex-shrink: 0;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.studio-canvas-viewport.is-runtime .studio-runtime-chip.running {
+  color: var(--accent);
+}
+
+.studio-canvas-viewport.is-runtime .studio-runtime-chip.waiting {
+  color: var(--amber);
+}
+
+.studio-canvas-viewport.is-runtime .studio-runtime-chip.done {
+  color: var(--text-secondary);
+}
+
+.studio-canvas-viewport.is-runtime .studio-runtime-chip.failed {
+  color: var(--red);
+}
+
+.studio-canvas-viewport.is-runtime .studio-runtime-chip.idle {
+  color: var(--text-muted);
+}
+
+.studio-canvas-viewport.is-runtime .studio-node-gate-actions {
+  padding-top: 7px;
+}
+
+.studio-canvas-viewport.is-runtime .u104 .u104-node.status-done {
+  fill: var(--text-muted);
+  opacity: 0.76;
+}
+
+.studio-canvas-viewport.is-runtime .u104 .u104-viewport {
+  fill: var(--text-muted);
+  fill-opacity: 0.1;
+  stroke: var(--text-secondary);
 }
 
 .studio-node-stripe {
