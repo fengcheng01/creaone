@@ -1,4 +1,5 @@
-import { readdirSync, realpathSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 import { fileInfo, isPortablePathSegment, within, workspacePath } from '../platform/paths.ts';
@@ -18,7 +19,25 @@ const probeTimeoutMs = 5_000;
 const presets = {
   compile: { label: '编译（test-compile）', description: '编译主代码与测试代码。' },
   test_class: { label: '运行指定测试类（test）', description: '运行本机配置中固定的测试类或方法。' },
+  npm_build: { label: '构建（npm run build）', description: '运行项目根 package.json 中的 build 脚本。' },
+  npm_test: { label: '测试（npm run test）', description: '运行项目根 package.json 中的 test 脚本。' },
 } as const;
+
+export interface NpmProjectActionContext {
+  actionId: 'npm_build' | 'npm_test';
+  script: 'build' | 'test';
+  scriptCommand: string;
+  packageDigest: string;
+  configurationDigest: string;
+  nodePath: string;
+  npmCliPath: string;
+  preview: string;
+  command: string;
+  timeoutSec: number;
+}
+
+export const isNpmProjectAction = (actionId: ProjectActionId) =>
+  actionId === 'npm_build' || actionId === 'npm_test';
 
 function isFile(path: string) {
   return statSync(path, { throwIfNoEntry: false })?.isFile() === true;
@@ -77,7 +96,7 @@ function projectEnvironment(jdkHome: string, mavenHome: string, host: NodeJS.Pro
   }
   return {
     ...env, JAVA_HOME: jdkHome, MAVEN_HOME: mavenHome, M2_HOME: mavenHome,
-    PATH: [join(jdkHome, 'bin'), envValue(host, 'PATH')].filter(Boolean).join(delimiter),
+    PATH: [jdkHome ? join(jdkHome, 'bin') : '', envValue(host, 'PATH')].filter(Boolean).join(delimiter),
   };
 }
 
@@ -249,7 +268,137 @@ function commandPreview(executable: string, args: string[]) {
     ? '"' + arg.replaceAll('"', '\\"') + '"' : arg).join(' ');
 }
 
+function hostExecutableOutsideWorkspace(root: string | null, path: string) {
+  try {
+    const real = realpathSync.native(path);
+    if (!statSync(real).isFile() || (root && within(root, real))) return null;
+    return real;
+  } catch {
+    return null;
+  }
+}
+
+const versionCollator = new Intl.Collator('en', { numeric: true });
+
+function npmRuntimeDirectories(env: NodeJS.ProcessEnv) {
+  const hostHome = envValue(env, 'USERPROFILE') || envValue(env, 'HOME') || homedir();
+  const directories = new Set<string>();
+  const add = (path: string | undefined) => {
+    const directory = path && installationPath(path);
+    if (directory) directories.add(directory);
+  };
+  for (const item of (envValue(env, 'PATH') ?? '').split(delimiter)) {
+    add(item.replace(/^"(.*)"$/u, '$1'));
+  }
+  add(envValue(env, 'NVM_BIN'));
+  add(envValue(env, 'NVM_SYMLINK'));
+  const voltaHome = envValue(env, 'VOLTA_HOME');
+  if (voltaHome) add(join(voltaHome, 'bin'));
+  const addVersions = (base: string, suffix: string[]) => {
+    for (const name of childNames(base).sort((left, right) => versionCollator.compare(right, left))) {
+      add(join(base, name, ...suffix));
+    }
+  };
+  const profile = envValue(env, 'USERPROFILE');
+  if (profile) {
+    add(join(profile, '.volta', 'bin'));
+    add(join(profile, 'scoop', 'apps', 'nodejs', 'current'));
+    add(join(profile, 'scoop', 'apps', 'nodejs', 'current', 'bin'));
+  }
+  add(join(hostHome, '.volta', 'bin'));
+  add(join(hostHome, '.local', 'share', 'fnm', 'aliases', 'default', 'bin'));
+  addVersions(join(envValue(env, 'NVM_DIR') ?? join(hostHome, '.nvm'), 'versions', 'node'), ['bin']);
+  addVersions(join(hostHome, '.fnm', 'node-versions'), ['installation', 'bin']);
+  addVersions(join(hostHome, '.local', 'share', 'fnm', 'node-versions'), ['installation', 'bin']);
+  addVersions(join(hostHome, '.asdf', 'installs', 'nodejs'), ['bin']);
+  if (windows) {
+    for (const key of ['PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432']) {
+      const base = envValue(env, key);
+      if (base) add(join(base, 'nodejs'));
+    }
+    const local = envValue(env, 'LOCALAPPDATA');
+    if (local) {
+      add(join(local, 'Programs', 'nodejs'));
+      add(join(local, 'Volta', 'bin'));
+    }
+  } else {
+    for (const directory of ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']) add(directory);
+  }
+  return [...directories];
+}
+
+function npmLauncher(root: string, env: NodeJS.ProcessEnv) {
+  const nodeNames = windows ? ['node.exe', 'node'] : ['node'];
+  const npmNames = windows ? ['npm.cmd', 'npm'] : ['npm', 'npm-cli.js'];
+  const directories = npmRuntimeDirectories(env);
+  const hostNodes = directories.flatMap(directory => nodeNames.flatMap(name =>
+    hostExecutableOutsideWorkspace(root, join(directory, name)) ?? []));
+  for (const directory of directories) {
+    for (const name of npmNames) {
+      const npmPath = hostExecutableOutsideWorkspace(root, join(directory, name));
+      if (!npmPath) continue;
+      const cliCandidate = basename(npmPath).toLowerCase() === 'npm-cli.js'
+        ? npmPath
+        : windows && /^npm\.cmd$/iu.test(basename(npmPath))
+          ? join(dirname(npmPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
+          : null;
+      const npmCliPath = cliCandidate ? hostExecutableOutsideWorkspace(root, cliCandidate) : null;
+      if (!npmCliPath) continue;
+      const nearbyNode = nodeNames.flatMap(nodeName =>
+        hostExecutableOutsideWorkspace(root, join(directory, nodeName)) ?? [])[0];
+      const nodePath = nearbyNode ?? hostNodes[0];
+      if (nodePath) return { nodePath, npmCliPath };
+    }
+  }
+  return null;
+}
+
+function npmActionScript(actionId: ProjectActionId) {
+  return actionId === 'npm_build' ? 'build' as const : actionId === 'npm_test' ? 'test' as const : null;
+}
+
+/** 读取项目根 package.json 的固定构建/测试脚本。脚本正文只做展示，执行仍由 npm 按冻结摘要核对。 */
+export function npmProjectActionContext(
+  actionId: ProjectActionId, root: string | null, env: NodeJS.ProcessEnv = process.env,
+): NpmProjectActionContext | undefined {
+  const script = npmActionScript(actionId);
+  if (!root || !script) return undefined;
+  try {
+    const packagePath = workspacePath(root, 'package.json');
+    const info = fileInfo(packagePath);
+    if (!info?.isFile() || info.size > 512 * 1024) return undefined;
+    const bytes = readFileSync(packagePath);
+    const parsed = JSON.parse(bytes.toString('utf8')) as { scripts?: Record<string, unknown> };
+    const scriptCommand = parsed.scripts && Object.hasOwn(parsed.scripts, script) ? parsed.scripts[script] : null;
+    if (typeof scriptCommand !== 'string' || !scriptCommand.trim() || scriptCommand.length > 2_000 ||
+        /[\0\r\n]/u.test(scriptCommand)) return undefined;
+    const launcher = npmLauncher(root, env);
+    if (!launcher) return undefined;
+    const packageDigest = createHash('sha256').update(bytes).digest('hex');
+    const configurationDigest = createHash('sha256').update(JSON.stringify([
+      actionId, packageDigest, launcher.nodePath, launcher.npmCliPath, script,
+    ])).digest('hex');
+    const preview = `npm run ${script}`;
+    return {
+      actionId: actionId as NpmProjectActionContext['actionId'],
+      script,
+      scriptCommand: scriptCommand.trim(),
+      packageDigest,
+      configurationDigest,
+      nodePath: launcher.nodePath,
+      npmCliPath: launcher.npmCliPath,
+      preview,
+      command: commandPreview(launcher.nodePath, [launcher.npmCliPath, 'run', script]),
+      timeoutSec: 180,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 function projectActionCommand(actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput, root: string) {
+  const npm = npmProjectActionContext(actionId, root);
+  if (isNpmProjectAction(actionId)) return { jdkHome: '', preview: npm?.preview ?? `npm run ${npmActionScript(actionId) ?? ''}` };
   const jdkHome = installationPath(config.jdkHome);
   let launcher: ReturnType<typeof mavenLauncher> = null;
   try { launcher = mavenLauncher(installationPath(normalizeMavenHome(config.mavenHome))); } catch { /* 环境检测会报告安装错误。 */ }
@@ -271,6 +420,7 @@ export function projectActionCommandPreview(
 export function projectActionExecutionCommand(
   actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput, root: string,
 ) {
+  if (isNpmProjectAction(actionId)) return npmProjectActionContext(actionId, root)?.command;
   const jdkHome = installationPath(config.jdkHome);
   const mavenHome = installationPath(normalizeMavenHome(config.mavenHome));
   const launcher = mavenHome ? mavenLauncher(mavenHome) : null;
@@ -280,10 +430,19 @@ export function projectActionExecutionCommand(
 }
 
 export function projectActionPresets(config: SaveWorkspaceProjectActionsInput, root: string | null): ProjectActionPresetSummary[] {
-  return projectActionIdSchema.options.map(id => ({
-    id, ...presets[id], commandPreview: projectActionCommand(id, config, root ?? '').preview,
-    enabled: Boolean(root && config.jdkHome && config.mavenHome && (id === 'compile' || config.testClass)),
-  }));
+  return projectActionIdSchema.options.map(id => {
+    const npm = npmProjectActionContext(id, root);
+    const description = npm
+      ? `${presets[id].description} package.json: ${npm.script} = ${npm.scriptCommand.slice(0, 180)}`
+      : presets[id].description;
+    return {
+      id, label: presets[id].label, description,
+      commandPreview: projectActionCommand(id, config, root ?? '').preview,
+      enabled: isNpmProjectAction(id)
+        ? Boolean(npm)
+        : Boolean(root && config.jdkHome && config.mavenHome && (id === 'compile' || config.testClass)),
+    };
+  });
 }
 
 export function projectActionResult(
@@ -320,11 +479,58 @@ const statusSummary = {
   timed_out: '项目验证超时', aborted: '项目验证已取消',
 };
 
+async function executeNpmProjectAction(
+  actionId: NpmProjectActionContext['actionId'], baseConfig: SaveWorkspaceProjectActionsInput,
+  root: string, signal: AbortSignal, run: ProjectActionExecutor, isCurrent: (preview: string) => boolean,
+  started: number,
+): Promise<ProjectActionResult> {
+  const context = npmProjectActionContext(actionId, root);
+  const base = projectActionResult(actionId, baseConfig, root, 'env_error', '', started);
+  const result = (status: ProjectActionStatus, summary: string, extra: Partial<ProjectActionResult> = {}): ProjectActionResult => ({
+    ...base, ...extra, status, summary, durationMs: Date.now() - started,
+  });
+  if (signal.aborted) return result('aborted', statusSummary.aborted);
+  if (!context) {
+    return result('env_error', `项目根 package.json 缺少可用的 ${actionId === 'npm_build' ? 'build' : 'test'} 脚本，或本机 Node/npm 不可用`);
+  }
+  if (!isCurrent(context.preview)) return result('env_error', 'package.json、Node 或 npm 已变化，请重新批准验证动作');
+  try {
+    const env = {
+      ...projectEnvironment('', '', process.env),
+      PATH: [dirname(context.nodePath), projectEnvironment('', '', process.env).PATH].filter(Boolean).join(delimiter),
+      NPM_CONFIG_UPDATE_NOTIFIER: 'false',
+      NO_UPDATE_NOTIFIER: '1',
+    };
+    const output = await run(context.nodePath, [context.npmCliPath, 'run', context.script], root, signal,
+      context.timeoutSec * 1000, env, { outputPolicy: 'head_tail' });
+    const fields = {
+      commandPreview: context.preview,
+      exitCode: output.exitCode,
+      truncated: output.truncated,
+      logExcerpt: plainLog(processLog(output)),
+    };
+    if (signal.aborted) return result('aborted', statusSummary.aborted, fields);
+    if (output.timedOut) return result('timed_out', output.treeTerminated === false
+      ? '项目验证超时，未能确认子进程树已全部回收' : statusSummary.timed_out, fields);
+    return output.exitCode === 0
+      ? result('passed', context.script === 'test'
+        ? 'npm run test 已成功退出，未解析测试框架统计'
+        : 'npm run build 已成功退出', fields)
+      : result('failed', `npm run ${context.script} 失败`, fields);
+  } catch (error) {
+    return signal.aborted ? result('aborted', statusSummary.aborted)
+      : result('env_error', error instanceof ApiError ? error.message : '无法启动本机 Node/npm 验证，请检查 Node 和 npm 安装');
+  }
+}
+
 export async function executeProjectAction(
   actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput, root: string, signal: AbortSignal,
   run: ProjectActionExecutor = runProcess, isCurrent: (preview: string) => boolean = () => true,
 ): Promise<ProjectActionResult> {
   const started = Date.now();
+  if (isNpmProjectAction(actionId)) {
+    return executeNpmProjectAction(actionId, config, root, signal, run, isCurrent, started);
+  }
   const base = projectActionResult(actionId, config, root, 'env_error', '', started);
   const result = (status: ProjectActionStatus, summary: string, extra: Partial<ProjectActionResult> = {}): ProjectActionResult => ({
     ...base, ...extra, status, summary, durationMs: Date.now() - started,

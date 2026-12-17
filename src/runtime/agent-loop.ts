@@ -20,7 +20,12 @@ import type { McpManager } from '../tools/mcp-manager.ts';
 import {
   exportSpreadsheet, exportWord, isOfficeFile, officeInputs, readDocument, readDocumentBytes, readSpreadsheet,
 } from '../tools/office-tools.ts';
-import { executeProjectAction, projectActionResult } from '../tools/project-actions.ts';
+import {
+  executeProjectAction,
+  isNpmProjectAction,
+  npmProjectActionContext,
+  projectActionResult
+} from '../tools/project-actions.ts';
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { assessShellCommand, runShell, shellInput } from '../tools/shell-tool.ts';
 import type { BrowserManager } from './browser-manager.ts';
@@ -1181,7 +1186,9 @@ export class AgentLoop {
           if (name === 'run_shell' && validationExecution) {
             const { grant, config, projectRoot } = validationExecution;
             const approvedConfig = JSON.stringify(config);
-            const configStillCurrent = () => approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(session.workspaceId));
+            const configStillCurrent = () => isNpmProjectAction(grant.actionId)
+              ? npmProjectActionContext(grant.actionId, projectRoot)?.configurationDigest === grant.configurationDigest
+              : approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(session.workspaceId));
             output = configStillCurrent()
               ? await executeProjectAction(grant.actionId, config, projectRoot, signal, this.projectActionExecutor,
                 () => configStillCurrent())
@@ -1268,12 +1275,14 @@ export class AgentLoop {
       execute: input => readSessionHistory(this.store, session.id, input, signal),
     });
     const projectActionEnabled = root && files && session.workspaceKind === 'coding' &&
-      enabledPlugins.has('coding-essentials') && this.store.getWorkspaceProjectActions(session.workspaceId).updatedAt &&
-      (!worker || (worker.mode === 'workspace_write' && Boolean(worker.validationGrants?.length)));
+      enabledPlugins.has('coding-essentials') &&
+      (!worker
+        ? this.store.getWorkspaceProjectActions(session.workspaceId).updatedAt
+        : worker.mode === 'workspace_write' && Boolean(worker.validationGrants?.length));
     if (projectActionEnabled) {
       tools.run_project_action = tool({
         description: worker
-          ? '按预设 ID 运行本次编排计划已经批准的 Maven 编译或指定测试类验证动作，使用当前 Worktree 和项目设置中的 JDK/Maven。未获批动作仍需用户确认。'
+          ? '按预设 ID 运行本次编排计划已经批准的 Maven 编译、指定测试类或 npm build/test 验证动作，使用当前 Worktree 和冻结预设。未获批动作仍需用户确认。'
           : '运行本机配置中的 Maven 编译或指定测试类验证预设。已信任项目的每次执行均须获得用户批准。',
         inputSchema: projectActionInputSchema,
         execute: ({ actionId }, { toolCallId }) => trackTool(toolCallId,
@@ -1425,6 +1434,11 @@ export class AgentLoop {
     if (!worker || worker.mode !== 'workspace_write' || !worker.worktreeRoot ||
         !within(resolve(worker.worktreeRoot), resolve(root))) return undefined;
     const config = this.store.getWorkspaceProjectActions(turn.session.workspaceId);
+    if (isNpmProjectAction(grant.actionId)) {
+      const current = npmProjectActionContext(grant.actionId, root);
+      if (!current || current.configurationDigest !== grant.configurationDigest) return undefined;
+      return { grant, config, projectRoot: resolve(root) };
+    }
     if (!config.trusted || (grant.configurationDigest &&
         validationGrantConfigDigest(config) !== grant.configurationDigest)) return undefined;
     // root 是编排器把原工作区映射到 Worktree 后的实际工作目录；编码工作区可能只是仓库子目录，
@@ -1443,6 +1457,8 @@ export class AgentLoop {
     const authorized = grant ? this.validationGrantExecution(turn, root, grant) : undefined;
     const config = authorized?.config ?? this.store.getWorkspaceProjectActions(workspaceId);
     const projectRoot = authorized?.projectRoot ?? root;
+    const npmAction = isNpmProjectAction(actionId);
+    const currentNpm = npmAction ? npmProjectActionContext(actionId, projectRoot) : undefined;
     if (worker) worker.callbacks.emit('tool_call', call);
     else {
       const callEventId = this.store.append(sessionId, 'tool', 'tool_call', call);
@@ -1456,15 +1472,25 @@ export class AgentLoop {
           reason: `本次运行已批准验证动作：${authorized.grant.label}`, riskLevel: 'L3',
         });
         const approvedConfig = JSON.stringify(config);
-        const configStillCurrent = () => approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(workspaceId));
+        const approvedNpmDigest = authorized.grant.configurationDigest;
+        const configStillCurrent = () => npmAction
+          ? npmProjectActionContext(actionId, projectRoot)?.configurationDigest === approvedNpmDigest
+          : approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(workspaceId));
         output = await executeProjectAction(actionId, config, projectRoot, signal, this.projectActionExecutor,
           () => configStillCurrent());
-      } else if (!config.trusted || (actionId === 'test_class' && !config.testClass)) {
+      } else if ((npmAction && !currentNpm) ||
+          (!npmAction && (!config.trusted || (actionId === 'test_class' && !config.testClass)))) {
         output = await executeProjectAction(actionId, config, projectRoot, signal, this.projectActionExecutor);
       } else {
         const result = projectActionResult(actionId, config, projectRoot, 'rejected', '用户拒绝了项目验证', started);
         const { commandPreview, workingDir, jdkHome } = result;
-        const commandOrPath = [commandPreview, '工作目录 ' + workingDir, 'JDK ' + (jdkHome || '未配置')].join('\n');
+        const commandOrPath = [
+          commandPreview,
+          '工作目录 ' + workingDir,
+          npmAction && currentNpm
+            ? `脚本 ${currentNpm.script}: ${currentNpm.scriptCommand}`
+            : 'JDK ' + (jdkHome || '未配置'),
+        ].join('\n');
         const permissionMode = this.store.session(sessionId).permissionMode;
         let approved: boolean;
         let queued = false;
@@ -1502,7 +1528,11 @@ export class AgentLoop {
         result.durationMs = Date.now() - started;
         if (approved) {
           const approvedConfig = JSON.stringify(config);
-          const configStillCurrent = () => approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(workspaceId));
+          const approvedNpmDigest = currentNpm?.configurationDigest;
+          const configStillCurrent = () => npmAction
+            ? Boolean(approvedNpmDigest) &&
+              npmProjectActionContext(actionId, projectRoot)?.configurationDigest === approvedNpmDigest
+            : approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(workspaceId));
           output = configStillCurrent()
             ? await executeProjectAction(actionId, config, projectRoot, signal, this.projectActionExecutor,
               preview => preview === commandPreview && configStillCurrent())

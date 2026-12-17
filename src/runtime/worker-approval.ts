@@ -1,8 +1,8 @@
-import type { AgentTaskMode, PermissionMode, Risk, WorkflowApprovalOutcome } from '../shared/contract.ts';
+import type { AgentTaskMode, PermissionMode, ProjectActionId, Risk, WorkflowApprovalOutcome } from '../shared/contract.ts';
 import type { ShellAssessment } from '../tools/shell-tool.ts';
 
 export interface WorkerValidationGrant {
-  actionId: 'compile' | 'test_class';
+  actionId: ProjectActionId;
   label: string;
   command: string;
   /** 计划批准时冻结的项目配置；配置变更后旧授权不再自动放行。 */
@@ -15,6 +15,14 @@ export interface WorkerValidationGrant {
     timeoutSec: number;
   };
   configurationDigest?: string;
+  /** npm 预设冻结 package.json、Node/npm 入口和脚本名；这些内容变化后授权失效。 */
+  npmConfiguration?: {
+    packageDigest: string;
+    nodePath: string;
+    npmCliPath: string;
+    script: 'build' | 'test';
+    timeoutSec: number;
+  };
   /** 配置的 JDK/Maven 不可用时记录原因；该授权不得匹配裸 mvn 或回退系统 PATH。 */
   unavailableReason?: string;
 }

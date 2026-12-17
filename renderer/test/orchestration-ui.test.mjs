@@ -98,8 +98,11 @@ test("编排工作台右侧抽屉提供关闭按钮与 Escape，计划审批可�
   assert.match(drawerSource, /event\.key !== "Escape"/u);
   assert.match(studioSource, /onClose=\{\(\) => setInspectorOpen\(false\)\}/u);
   assert.match(studioSource, /studio-plan-validation-option/u);
+  assert.match(studioSource, /validationPresets\.filter\(\(preset\) => preset\.enabled\)/u);
+  assert.match(studioSource, /preset\.description/u);
   assert.match(studioSource, /validationActions: selectedValidationActions/u);
   assert.match(runCardSource, /workflow-approval-validation/u);
+  assert.match(runCardSource, /validationPresets\.filter\(\(preset\) => preset\.enabled\)/u);
   assert.match(runCardSource, /\?\s*\{\s*validationActions\s*\}/u);
 });
 

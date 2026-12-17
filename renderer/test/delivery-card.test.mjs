@@ -116,6 +116,36 @@ test("交付卡状态机覆盖全部 11 种状态、全量撤销、事件兜底�
   assert.equal(compileOnly.status, "compile_only");
   assert.equal(compileOnly.badgeText, "编译通过，测试未运行");
 
+  const npmBuild = deriveDeliveryCardState(
+    [makeEditEvent(1), makeVerifyEvent(2, {
+      actionId: "npm_build",
+      actionLabel: "构建（npm run build）",
+      testStats: undefined,
+      jdkHome: "",
+      jdkVersion: null,
+      summary: "npm run build 已成功退出"
+    })],
+    [makeSnapshot("s1", "src/App.tsx")]
+  );
+  assert.equal(npmBuild.status, "compile_only");
+  assert.equal(npmBuild.badgeText, "构建通过，测试未运行");
+  assert.match(npmBuild.detail, /build 脚本/u);
+
+  const npmTest = deriveDeliveryCardState(
+    [makeEditEvent(1), makeVerifyEvent(2, {
+      actionId: "npm_test",
+      actionLabel: "测试（npm run test）",
+      testStats: undefined,
+      jdkHome: "",
+      jdkVersion: null,
+      summary: "npm run test 已成功退出，未解析测试框架统计"
+    })],
+    [makeSnapshot("s1", "src/App.tsx")]
+  );
+  assert.equal(npmTest.status, "verified");
+  assert.equal(npmTest.badgeText, "npm 测试脚本通过");
+  assert.match(npmTest.detail, /未解析测试框架统计/u);
+
   // 定向测试失败 -> 返回 failed 并保留失败摘要
   const failed = deriveDeliveryCardState(
     [makeEditEvent(1), makeVerifyEvent(2, { status: "failed", exitCode: 1, summary: "断言失败", logExcerpt: "AssertionError: expected 1 but was 2" })],

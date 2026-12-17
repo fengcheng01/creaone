@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { decideWorkerApproval, dynamicProbeGuidance } from '../src/runtime/worker-approval.ts';
-import { createValidationGrants, matchValidationGrant } from '../src/runtime/validation-grant.ts';
+import { bindValidationGrantsToRoot, createValidationGrants, matchValidationGrant } from '../src/runtime/validation-grant.ts';
 
 const shell = overrides => ({
   riskLevel: 'L1',
@@ -122,4 +125,60 @@ test('验证命令按固定 Maven 参数比对，拼接、增参和换工具都�
   assert.equal(matchValidationGrant('/tmp/worktree/mvn -B -Dstyle.color=never test-compile -pl service/api -am', grants), undefined);
   assert.equal(matchValidationGrant('mvnw -B -Dstyle.color=never deploy', grants), undefined);
   assert.deepEqual(createValidationGrants(['compile'], { ...config, trusted: false }), []);
+});
+
+test('npm 授权绑定工作树脚本与运行时，改动后失效且固定命令不能追加参数', t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-npm-grant-')));
+  const root = join(home, 'repo');
+  const bin = join(home, process.platform === 'win32' ? 'runtime' : 'bin');
+  mkdirSync(root);
+  mkdirSync(bin, { recursive: true });
+  const npmCli = process.platform === 'win32'
+    ? join(bin, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    : join(bin, 'npm-cli.js');
+  mkdirSync(dirname(npmCli), { recursive: true });
+  writeFileSync(join(bin, process.platform === 'win32' ? 'node.exe' : 'node'), '');
+  writeFileSync(npmCli, '');
+  if (process.platform === 'win32') writeFileSync(join(bin, 'npm.cmd'), '');
+  writeFileSync(join(root, 'package.json'), JSON.stringify({
+    scripts: { build: 'node build.js', test: 'node test.js' },
+  }));
+  const previousPath = process.env.PATH;
+  process.env.PATH = bin + delimiter + (previousPath ?? '');
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  const config = {
+    trusted: false, jdkHome: '', mavenHome: '', modulePath: '', testClass: '', timeoutSec: 180,
+  };
+  const grants = createValidationGrants(['npm_build', 'npm_test'], config, root);
+  assert.deepEqual(grants.map(grant => grant.actionId), ['npm_build', 'npm_test']);
+  const bound = bindValidationGrantsToRoot(grants, root);
+  assert.ok(bound.every(grant => grant.command && grant.npmConfiguration));
+  assert.equal(matchValidationGrant(bound[0].command, bound)?.actionId, 'npm_build');
+  assert.equal(matchValidationGrant(bound[0].command + ' --verbose', bound), undefined);
+  assert.equal(decideWorkerApproval(base({
+    shell: shell({ riskLevel: 'L3' }),
+    command: bound[0].command,
+    authorizedValidation: bound[0],
+  })).action, 'allow');
+  assert.equal(decideWorkerApproval(base({
+    mode: 'read_only',
+    shell: shell({ riskLevel: 'L3' }),
+    authorizedValidation: bound[0],
+  })).action, 'deny');
+  assert.equal(decideWorkerApproval(base({
+    engineGuardrail: 'force_confirm',
+    shell: shell({ riskLevel: 'L3' }),
+    authorizedValidation: bound[0],
+  })).action, 'gate');
+
+  writeFileSync(join(root, 'package.json'), JSON.stringify({
+    scripts: { build: 'node build-2.js', test: 'node test.js' },
+  }));
+  const changed = bindValidationGrantsToRoot(grants, root);
+  assert.equal(changed[0].command, '');
+  assert.match(changed[0].unavailableReason, /package\.json.*已变化/u);
 });

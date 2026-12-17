@@ -6,6 +6,7 @@
 import type {
   FileSnapshot,
   GitCheckpoint,
+  ProjectActionId,
   ProjectActionResult,
   ProjectActionStatus,
   SessionEventRecord
@@ -49,7 +50,8 @@ export function parseProjectActionResult(raw: unknown): ProjectActionResult | nu
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   if (obj.kind !== "project_action_result") return null;
-  if (obj.actionId !== "compile" && obj.actionId !== "test_class") return null;
+  const actionId = obj.actionId;
+  if (!["compile", "test_class", "npm_build", "npm_test"].includes(String(actionId))) return null;
   const validStatuses: ProjectActionStatus[] = [
     "passed",
     "failed",
@@ -69,8 +71,8 @@ export function parseProjectActionResult(raw: unknown): ProjectActionResult | nu
       : null;
   return {
     kind: "project_action_result",
-    actionId: obj.actionId,
-    actionLabel: typeof obj.actionLabel === "string" ? obj.actionLabel : obj.actionId,
+    actionId: actionId as ProjectActionId,
+    actionLabel: typeof obj.actionLabel === "string" ? obj.actionLabel : String(actionId),
     status: obj.status as ProjectActionStatus,
     commandPreview: typeof obj.commandPreview === "string" ? obj.commandPreview : "",
     workingDir: typeof obj.workingDir === "string" ? obj.workingDir : "",
@@ -226,7 +228,7 @@ export function deriveDeliveryCardState(
       tone: "neutral",
       badgeText: "未验证",
       headline: `已修改 ${changedFiles.length} 个文件，尚未运行项目验证`,
-      detail: "当前仅完成了文件改写，尚未运行编译或定向测试。",
+      detail: "当前仅完成了文件改写，尚未运行项目构建或测试预设。",
       changedFiles,
       latestAction: null,
       previousPassedAction: null,
@@ -248,7 +250,7 @@ export function deriveDeliveryCardState(
       headline: allSnapshotsReverted
         ? "代码改动已撤销，旧验证结果不再适用"
         : "验证后代码已再次修改，当前结果已失效",
-      detail: `参考记录：${previousDetail || refAction.summary}。请重新运行编译或定向测试以确认当前工作区状态。`,
+      detail: `参考记录：${previousDetail || refAction.summary}。请重新运行项目构建或测试以确认当前工作区状态。`,
       changedFiles,
       latestAction,
       previousPassedAction,
@@ -276,6 +278,36 @@ export function deriveDeliveryCardState(
         externalEditNote: EXTERNAL_EDIT_NOTE
       };
     }
+    if (latestAction.actionId === "npm_build") {
+      return {
+        status: "compile_only",
+        tone: "info",
+        badgeText: "构建通过，测试未运行",
+        headline: "npm 构建脚本通过，测试未运行",
+        detail: `${metaLine}。已运行项目根 package.json 的 build 脚本，尚未通过测试脚本验证功能逻辑。`,
+        changedFiles,
+        latestAction,
+        previousPassedAction,
+        staleAfterEdit: false,
+        failureExcerpt: "",
+        externalEditNote: EXTERNAL_EDIT_NOTE
+      };
+    }
+    if (latestAction.actionId === "npm_test") {
+      return {
+        status: "verified",
+        tone: "success",
+        badgeText: "npm 测试脚本通过",
+        headline: "npm 测试脚本退出成功",
+        detail: `${metaLine}。${latestAction.summary || "npm run test 已成功退出"}；结果未解析测试框架统计。`,
+        changedFiles,
+        latestAction,
+        previousPassedAction,
+        staleAfterEdit: false,
+        failureExcerpt: "",
+        externalEditNote: EXTERNAL_EDIT_NOTE
+      };
+    }
     return {
       status: "verified",
       tone: "success",
@@ -295,8 +327,8 @@ export function deriveDeliveryCardState(
     Exclude<ProjectActionStatus, "passed">,
     { badgeText: string; headline: string; tone: DeliveryTone }
   > = {
-    failed: { badgeText: "验证失败", headline: "编译或定向测试失败", tone: "error" },
-    no_tests: { badgeText: "未命中测试", headline: "未命中任何测试，不能视为通过", tone: "error" },
+    failed: { badgeText: "验证失败", headline: "项目构建或测试失败", tone: "error" },
+    no_tests: { badgeText: "未命中测试", headline: "未检测到实际执行的测试，不能视为通过", tone: "error" },
     env_error: { badgeText: "环境异常", headline: "验证环境或项目配置异常", tone: "error" },
     rejected: { badgeText: "审批已拒绝", headline: "用户拒绝了本次验证审批", tone: "warn" },
     approval_timeout: { badgeText: "审批超时", headline: "本次验证等待审批超时", tone: "warn" },

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   buildProjectActionPresetPreviews,
   clampProjectActionTimeout,
+  isWorkflowValidationPresetAvailable,
   prepareProjectActionsPayload,
   validateModulePathInput,
   validateTestClassInput
@@ -39,6 +40,17 @@ test("项目验证动作预览与表单保存载荷符合契约约束", () => {
   assert.match(previews[0].commandPreview, /test-compile -pl order-core -am/);
   assert.equal(previews[1].enabled, true);
   assert.match(previews[1].commandPreview, /-DfailIfNoTests=true -Dtest=com\.acme\.OrderServiceTest -pl order-core/);
+  const npmPreset = {
+    id: "npm_test",
+    label: "测试（npm run test）",
+    description: "package.json: test = node --test",
+    commandPreview: "npm run test",
+    enabled: true
+  };
+  assert.equal(isWorkflowValidationPresetAvailable(previews[0], false), false);
+  assert.equal(isWorkflowValidationPresetAvailable(previews[0], true), true);
+  assert.equal(isWorkflowValidationPresetAvailable(npmPreset, false), true);
+  assert.equal(isWorkflowValidationPresetAvailable({ ...npmPreset, enabled: false }, true), false);
 
   const deniedTrust = prepareProjectActionsPayload({
     trusted: true,

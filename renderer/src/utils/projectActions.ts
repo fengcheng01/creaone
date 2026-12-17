@@ -8,6 +8,16 @@ import type { ProjectActionPresetSummary, SaveWorkspaceProjectActionsInput } fro
 const TEST_CLASS_PATTERN = /^[A-Za-z_][A-Za-z0-9_$.#*,-]{0,255}$/;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/u;
 
+/** 计划批准时 Maven 仍要求项目信任，npm 以计划卡中的显式勾选作为本次授权。 */
+export function isWorkflowValidationPresetAvailable(
+  preset: ProjectActionPresetSummary,
+  projectTrusted: boolean
+) {
+  return preset.enabled && (
+    projectTrusted || preset.id === "npm_build" || preset.id === "npm_test"
+  );
+}
+
 /** 夹取超时时间到 15 ~ 600 秒之间，默认 180 秒 */
 export function clampProjectActionTimeout(value: number | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return 180;

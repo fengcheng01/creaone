@@ -1,6 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { ProjectActionId, SaveWorkspaceProjectActionsInput } from '../shared/contract.ts';
-import { projectActionExecutionCommand, projectActionMavenArgs } from '../tools/project-actions.ts';
+import {
+  isNpmProjectAction,
+  npmProjectActionContext,
+  projectActionExecutionCommand,
+  projectActionMavenArgs
+} from '../tools/project-actions.ts';
 import type { WorkerValidationGrant } from './worker-approval.ts';
 
 function quoteArgument(value: string) {
@@ -12,6 +17,7 @@ function quoteArgument(value: string) {
 export function validationGrantCommand(
   actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput, root?: string,
 ) {
+  if (isNpmProjectAction(actionId)) return root ? projectActionExecutionCommand(actionId, config, root) ?? '' : '';
   if (root && config.jdkHome && config.mavenHome) return projectActionExecutionCommand(actionId, config, root) ?? '';
   return ['mvn', ...projectActionMavenArgs(actionId, config).map(quoteArgument)].join(' ');
 }
@@ -30,6 +36,25 @@ export function validationGrantConfigDigest(config: SaveWorkspaceProjectActionsI
 /** 外部 Worker 拿到的是当前实际工作树中的完整命令；计划批准时冻结的参数不会因配置变化而扩大。 */
 export function bindValidationGrantsToRoot(grants: readonly WorkerValidationGrant[], root: string) {
   return grants.map(grant => {
+    if (isNpmProjectAction(grant.actionId)) {
+      const current = npmProjectActionContext(grant.actionId, root);
+      const matched = current && current.configurationDigest === grant.configurationDigest;
+      return {
+        ...grant,
+        command: matched ? current.command : '',
+        ...(matched ? {
+          npmConfiguration: {
+            packageDigest: current.packageDigest,
+            nodePath: current.nodePath,
+            npmCliPath: current.npmCliPath,
+            script: current.script,
+            timeoutSec: current.timeoutSec,
+          },
+        } : {
+          unavailableReason: 'package.json 脚本或本机 Node/npm 已变化，需要重新批准验证动作',
+        }),
+      };
+    }
     if (!grant.configuration) return grant;
     const command = projectActionExecutionCommand(grant.actionId, grant.configuration, root);
     return {
@@ -39,15 +64,13 @@ export function bindValidationGrantsToRoot(grants: readonly WorkerValidationGran
   });
 }
 
-/**
- * 只把用户在当前运行中明确勾选、且在项目设置中仍处于启用状态的预设转为授权。
- * npm 目前没有受信任的固定预设，因此不会由任意 package.json 脚本自动生成授权。
- */
+/** 只把用户在当前运行中明确勾选的固定预设转为授权；npm 仅接受项目根的 build/test。 */
 export function createValidationGrants(
   actions: readonly ProjectActionId[] | undefined,
   config: SaveWorkspaceProjectActionsInput & { readonly trusted?: boolean },
+  root?: string | null,
 ): WorkerValidationGrant[] {
-  if (!actions?.length || config.trusted !== true) return [];
+  if (!actions?.length) return [];
   const configuration = {
     trusted: true as const,
     jdkHome: config.jdkHome ?? '',
@@ -59,7 +82,7 @@ export function createValidationGrants(
   const configurationDigest = validationGrantConfigDigest(configuration);
   const unique = new Set(actions);
   const grants: WorkerValidationGrant[] = [];
-  if (unique.has('compile') && config.jdkHome && config.mavenHome) {
+  if (config.trusted === true && unique.has('compile') && config.jdkHome && config.mavenHome) {
     grants.push({
       actionId: 'compile',
       label: '编译（test-compile）',
@@ -68,13 +91,31 @@ export function createValidationGrants(
       configurationDigest,
     });
   }
-  if (unique.has('test_class') && config.jdkHome && config.mavenHome && config.testClass) {
+  if (config.trusted === true && unique.has('test_class') && config.jdkHome && config.mavenHome && config.testClass) {
     grants.push({
       actionId: 'test_class',
       label: '运行指定测试类（test）',
       command: validationGrantCommand('test_class', config),
       configuration,
       configurationDigest,
+    });
+  }
+  for (const actionId of ['npm_build', 'npm_test'] as const) {
+    if (!unique.has(actionId) || !root) continue;
+    const current = npmProjectActionContext(actionId, root);
+    if (!current) continue;
+    grants.push({
+      actionId,
+      label: actionId === 'npm_build' ? '构建（npm run build）' : '测试（npm run test）',
+      command: current.command,
+      configurationDigest: current.configurationDigest,
+      npmConfiguration: {
+        packageDigest: current.packageDigest,
+        nodePath: current.nodePath,
+        npmCliPath: current.npmCliPath,
+        script: current.script,
+        timeoutSec: current.timeoutSec,
+      },
     });
   }
   return grants;

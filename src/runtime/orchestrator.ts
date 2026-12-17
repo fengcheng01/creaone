@@ -31,6 +31,7 @@ import { readSessionHistory } from './session-history.ts';
 import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts';
 import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from './worker-approval.ts';
 import { bindValidationGrantsToRoot, matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
+import { isNpmProjectAction, npmProjectActionContext } from '../tools/project-actions.ts';
 
 export interface OrchestratorContext {
   sessionId: string;
@@ -563,15 +564,16 @@ export class OrchestratorEngine {
         if (!grants.length) return '';
         const available = grants.filter(grant => grant.command);
         const unavailable = grants.filter(grant => !grant.command);
+        const fallbackCommand = (grant: WorkerValidationGrant) => isNpmProjectAction(grant.actionId) ? 'npm' : 'mvn';
         if (work.task.workerHarness === NATIVE_HARNESS) {
           return [
             '本次编排计划已获得下列验证动作授权。需要验证时请调用 run_project_action 并传入对应 actionId，' +
-              '由 CreaOne 使用当前 Worktree 与项目设置中的 JDK/Maven 执行；不要直接运行 mvn。' +
+              '由 CreaOne 按冻结预设执行；不要绕过预设直接运行命令。' +
               '传入未获批的 actionId 仍会重新进入审批：',
             ...available.map(grant => '- ' + grant.label + '：' + grant.actionId + '（预设命令：' + grant.command + '）'),
             ...unavailable.map(grant => '- ' + grant.label + '：' + grant.actionId +
-              '（当前不可执行：' + (grant.unavailableReason ?? '配置的 JDK/Maven 不可用') +
-              '；调用会返回环境错误，不要改用系统 PATH 中的 mvn）'),
+              '（当前不可执行：' + (grant.unavailableReason ?? '配置的验证运行时不可用') +
+              '；调用会返回环境错误，不要改用系统 PATH 中的 ' + fallbackCommand(grant) + ' 或其他命令）'),
           ].join('\n');
         }
         return [
@@ -581,9 +583,10 @@ export class OrchestratorEngine {
             ...available.map(grant => '- ' + grant.label + '：' + grant.command),
           ] : []),
           ...(unavailable.length ? [
-            '以下已获批的验证动作当前不可执行，请向用户报告环境错误，不要改用系统 PATH 中的 mvn：',
+            '以下已获批的验证动作当前不可执行，请向用户报告环境错误，不要改用其他命令：',
             ...unavailable.map(grant => '- ' + grant.label + '：' +
-              (grant.unavailableReason ?? '配置的 JDK/Maven 不可用')),
+              (grant.unavailableReason ?? '配置的验证运行时不可用') +
+              '；不要改用系统 PATH 中的 ' + fallbackCommand(grant) + ' 或其他命令'),
           ] : []),
         ].join('\n');
       })();
@@ -783,14 +786,17 @@ export class OrchestratorEngine {
     const matchedValidation = shell && work.validationCwd === toolCwd
       ? matchValidationGrant(tool.commandOrPath, work.validationGrants ?? [])
       : undefined;
-    const currentValidationConfig = matchedValidation?.configurationDigest
+    const currentValidationConfig = matchedValidation && !isNpmProjectAction(matchedValidation.actionId) && matchedValidation.configurationDigest
       ? this.store.getWorkspaceProjectActions(work.session.workspaceId) : undefined;
-    const authorizedValidation = matchedValidation && (!currentValidationConfig ||
-      validationGrantConfigDigest(currentValidationConfig) === matchedValidation.configurationDigest)
+    const currentNpmDigest = matchedValidation && isNpmProjectAction(matchedValidation.actionId) && matchedValidation.configurationDigest
+      ? npmProjectActionContext(matchedValidation.actionId, toolCwd)?.configurationDigest : undefined;
+    const authorizedValidation = matchedValidation && (isNpmProjectAction(matchedValidation.actionId)
+      ? Boolean(currentNpmDigest && currentNpmDigest === matchedValidation.configurationDigest)
+      : (!currentValidationConfig || validationGrantConfigDigest(currentValidationConfig) === matchedValidation.configurationDigest))
       ? matchedValidation : undefined;
-    // 受信任项目配置生成的完整 JDK/Maven 命令会显式引用工作区外安装目录。
+    // 已批准的 Maven/npm 预设会显式引用工作区外安装目录或运行时。
     // 只有携带冻结配置摘要且逐参数命中本次授权的命令才按“已校验路径”处理；硬拒绝和引擎强制确认仍保留。
-    const configuredValidation = Boolean(authorizedValidation?.configuration);
+    const configuredValidation = Boolean(authorizedValidation && (authorizedValidation.configuration || authorizedValidation.npmConfiguration));
     const decisionOutside = outside && !configuredValidation;
     const decision = decideWorkerApproval({
       mode,

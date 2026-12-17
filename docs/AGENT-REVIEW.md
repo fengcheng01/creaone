@@ -1529,7 +1529,7 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 
 后端的 `556` 项测试中 `552` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `218` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟与 `git diff --check` 均通过。审批回归使用本地模拟适配器和模拟模型，覆盖首次引导、原样重试、拒绝后改写、只读与可写 Worker、运行级授权、恢复不继承、未信任预设、同名启动器拒绝以及审批摘要导出；没有调用真实 Codex、Claude Code 或 ACP 模型回合。
 
-本轮没有实现 npm 通用验证预设，也没有合并并行 Worker 的“可复用审批”卡片；这两项需要单独定义可信脚本与“允许本次”在多人卡片中的处理语义。外部 Worker 继续使用各自的原生读取工具，受控 `search_dependency` 与首次结构化引导目前由 CreaOne 内置 Worker 直接使用；外部适配器只复用审批判定与护栏。Windows 的 PowerShell、junction、Java 8 与 Maven 组合未在本机实测。
+这一阶段没有实现 npm 验证预设，也没有合并并行 Worker 的“可复用审批”卡片；npm 的白名单边界在后续“项目级 npm 验证预设”中补齐。外部 Worker 继续使用各自的原生读取工具，受控 `search_dependency` 与首次结构化引导目前由 CreaOne 内置 Worker 直接使用；外部适配器只复用审批判定与护栏。Windows 的 PowerShell、junction、Java 8 与 Maven 组合未在本机实测。
 
 ## 2026-12-16 编排问题单与耗时拆解
 
@@ -1587,3 +1587,14 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [趋势回归](../renderer/test/workflow-diagnosis.test.mjs)构造依据齐全、旧计划阻断和无法重查的历史完成记录，确认只有前两者进入交付数，阻断记录不进入交付耗时中位数，返工、时间和趋势分组仍保留原口径。
 
 后端的 `630` 项测试中 `626` 项通过，`4` 项 Windows 专用用例在 macOS 跳过。仓库已跟踪的前端 `245` 项测试全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和差异检查均通过。本轮只改变诊断与展示口径，没有改变运行完成条件、交付门禁或历史记录，也没有调用真实模型。
+
+## 2026-12-17 项目级 npm 验证预设
+
+- [项目验证预设](../src/tools/project-actions.ts)新增项目根 `package.json` 的 `npm_build` 与 `npm_test`。只有对应的 `build` / `test` 脚本为非空、单行且长度受限的字符串，文件位于工作区根且不经过链接，并找到工作区外的 Node/npm 安装时才启用。桌面应用会依次检查当前 PATH、NVM、Volta、fnm、asdf 以及各平台的常见安装目录，Finder 或开始菜单启动时不要求继承终端 PATH。
+- [计划确认卡](../renderer/src/components/WorkflowRunCard.tsx)与[编排工作台](../renderer/src/components/studio/OrchestratorStudio.tsx)只列出可用预设，并直接显示 `package.json` 中对应脚本的摘要。服务端仍会拒绝未启用、未勾选或越界的动作，不能靠修改前端请求扩大范围。
+- [运行级授权](../src/runtime/validation-grant.ts)把动作、完整 `package.json` 摘要、脚本名、Node/npm 实际路径和超时绑定到当前运行与实际 Worktree。脚本、运行时或目录变化后旧授权立即不可执行，不会回退到 PATH 中的 `npm`。外部 Worker 只能原样运行由 CreaOne 生成的 Node + `npm-cli.js` 固定命令，追加参数、拼接命令或换成裸 `npm` 都不会命中；只读 Worker、越界、引擎强制确认和绝对红线保持原有边界。
+- npm 执行沿用脱敏环境和头尾日志截断，设置固定 180 秒超时并关闭 npm 更新提示。[内置 Worker](../src/runtime/agent-loop.ts)与[外部审批回调](../src/runtime/orchestrator.ts)都会在执行前重新核对冻结摘要。`npm run test` 以退出码 0 结束时会明确标注未解析测试框架统计，不宣称已核验用例明细。
+- [交付卡](../renderer/src/utils/deliveryCard.ts)与[失败证据分类](../common/workflow-review.ts)已识别 npm 构建和测试结果：npm build 显示“构建通过，测试未运行”，npm test 显示“npm 测试脚本通过”并保留统计限制，失败仍按构建或测试分组。
+- [项目动作回归](../test/project-actions.test.mjs)覆盖脚本发现、无 PATH 时的宿主运行时发现、固定命令、脱敏环境、成功、失败、超时以及更新后的预设列表；[授权回归](../test/worker-approval.test.mjs)覆盖脚本改变后失效和参数追加拒绝；[流水线回归](../test/workflow-pipeline.test.mjs)验证不启用 Maven 信任也能仅在本次计划勾选 npm build/test 并传入 Worker。前端回归覆盖 npm 交付卡和失败分类。
+
+后端的 `634` 项测试中 `630` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；仓库已跟踪的前端 `245` 项测试全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和差异检查均通过。macOS arm64 额外使用临时项目和真实本机 Node/npm 执行 `build` / `test` 脚本，两个动作均以退出码 0 返回且构建产物实际写入，确认宿主探测和固定命令不依赖模拟执行器。本轮没有增加通用 npm、任意 `package.json` 脚本或终端白名单，也没有运行真实外部 Agent；Windows 的 Node/npm 探测按平台路径实现并进入自动化分支，但未在 Windows 桌面安装包上实测。

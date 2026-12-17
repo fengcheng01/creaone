@@ -30,7 +30,7 @@ import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts'
 import type { IslandBridge } from './island-bridge.ts';
 import { SessionTitleService } from './session-title.ts';
 import { deliverWorkflowChatResult, recoverWorkflowChatDeliveries } from './workflow-chat-delivery.ts';
-import { projectActionPresets } from '../tools/project-actions.ts';
+import { isNpmProjectAction, projectActionPresets } from '../tools/project-actions.ts';
 import { createValidationGrants } from './validation-grant.ts';
 import type { WorkerValidationGrant } from './worker-approval.ts';
 
@@ -1404,11 +1404,11 @@ export class WorkflowPipelineEngine {
       if (disabled.length) {
         throw new ApiError(40001, '所选验证动作尚未在项目设置中启用，请重新检查后再批准计划');
       }
-      if (config.trusted !== true) {
+      if (validationActions.some(action => !isNpmProjectAction(action)) && config.trusted !== true) {
         throw new ApiError(40001, '请先在项目设置中开启本机项目信任，再批准验证动作');
       }
       // 参数也随计划一起冻结，运行中修改项目验证配置不会扩大已经批准的授权。
-      validationGrants = createValidationGrants(validationActions, config);
+      validationGrants = createValidationGrants(validationActions, config, workspace.rootPath);
     }
     const status = input.decision === 'revise' ? 'planning' : 'implementing';
     const exhausted = input.decision === 'revise' && remainingRevisions(run) === 0;

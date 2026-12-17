@@ -169,7 +169,7 @@ export const agentConfigPatchSchema = z.strictObject(agentConfigFields).partial(
   .refine(config => Object.values(config).some(value => value !== undefined), '至少提供一项配置');
 export const DEFAULT_AGENT_CONFIG: Readonly<AgentRuntimeConfig> = { defaultPermissionMode: 'standard' };
 export const emptyBodySchema = z.object({}).strict();
-export const projectActionIdSchema = z.enum(['compile', 'test_class']);
+export const projectActionIdSchema = z.enum(['compile', 'test_class', 'npm_build', 'npm_test']);
 export const projectActionStatusSchema = z.enum(['passed', 'failed', 'no_tests', 'env_error', 'rejected', 'approval_timeout', 'timed_out', 'aborted']);
 export const projectActionInputSchema = z.object({ actionId: projectActionIdSchema }).strict();
 const installPath = z.string().regex(/^[^\p{Cc}]*$/u, '安装路径不能包含控制字符');
@@ -627,7 +627,7 @@ export type WorkflowStartInput = z.infer<typeof workflowStartSchema>;
 export const workflowApproveSchema = z.strictObject({
   decision: z.enum(['approve', 'revise', 'reject']), feedback: z.string().trim().max(8000).optional(),
   /** 仅在本次计划批准后有效；绑定当前运行与实际 Worktree，不随重启恢复继承。 */
-  validationActions: z.array(projectActionIdSchema).max(2)
+  validationActions: z.array(projectActionIdSchema).max(4)
     .refine(actions => new Set(actions).size === actions.length, '验证动作不能重复').optional(),
 });
 export type WorkflowApproveInput = z.infer<typeof workflowApproveSchema>;

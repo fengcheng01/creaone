@@ -38,6 +38,7 @@ import {
 } from "../../utils/workflowGraph";
 import { selectStudioPendingApprovals } from "../../utils/approvals";
 import { canAllowSessionForApproval, resolveSessionGrantLabel } from "../../utils/permissions";
+import { isWorkflowValidationPresetAvailable } from "../../utils/projectActions";
 import { GraphCanvas, type StudioSelection } from "./GraphCanvas";
 import { remainingRevisions, reviewChecks, withReviewChecks } from "../../../../common/workflow-routing";
 import { ExecutionRules } from "./ExecutionRules";
@@ -325,9 +326,8 @@ export const OrchestratorStudio: React.FC = () => {
       .getWorkspaceProjectActions(activeSession.workspaceId)
       .then((response) => {
         if (!cancelled) {
-          setValidationPresets(response.config.trusted
-            ? response.presets.filter((preset) => preset.enabled)
-            : []);
+          setValidationPresets(response.presets.filter((preset) =>
+            isWorkflowValidationPresetAvailable(preset, response.config.trusted)));
         }
       })
       .catch(() => {
@@ -1133,10 +1133,10 @@ export const OrchestratorStudio: React.FC = () => {
                     </div>
                     <div className="studio-plan-policy">
                       <span>本次运行允许读取项目、在各自隔离 Worktree 中实现。</span>
-                      {validationPresets.map((preset) => {
+                      {validationPresets.filter((preset) => preset.enabled).map((preset) => {
                         const checked = selectedValidationActions.includes(preset.id);
                         return (
-                          <label key={preset.id} className="studio-plan-validation-option">
+                          <label key={preset.id} className="studio-plan-validation-option" title={preset.description}>
                             <input
                               type="checkbox"
                               checked={checked}
@@ -1147,14 +1147,17 @@ export const OrchestratorStudio: React.FC = () => {
                                 )
                               }
                             />
-                            <span>{preset.label}</span>
+                            <span style={{ display: "grid", gap: 2 }}>
+                              <strong>{preset.label}</strong>
+                              <small>{preset.description}</small>
+                            </span>
                           </label>
                         );
                       })}
                       <small>
-                        {validationPresets.length
-                          ? "仅勾选的 Maven 预设在本运行及失败重跑中免重复确认；改参数、换目录或重启恢复后不继承。"
-                          : "项目尚未信任本机验证或未启用 Maven 预设；构建和测试仍会按需单独确认。"}
+                        {validationPresets.some((preset) => preset.enabled)
+                          ? "仅勾选的项目验证预设在本运行及失败重跑中免重复确认；脚本、参数、目录或运行时变化，以及重启恢复后不继承。"
+                          : "未找到已信任的 Maven 预设，或项目根 package.json 中可用的 npm build/test 预设；构建和测试仍会按需单独确认。"}
                       </small>
                     </div>
                   </div>

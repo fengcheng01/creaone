@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createKeychain } from '../electron/keychain.ts';
@@ -11,7 +11,14 @@ import { startRuntime } from '../src/runtime/server.ts';
 import { projectActionInputSchema, teamBundleSchema } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
 import { syncTeamBundle } from '../src/tools/plugin-loader.ts';
-import { checkProjectActionsEnvironment, detectHostJavaAndMaven, executeProjectAction, normalizeMavenHome, parseSurefireSummary } from '../src/tools/project-actions.ts';
+import {
+  checkProjectActionsEnvironment,
+  detectHostJavaAndMaven,
+  executeProjectAction,
+  normalizeMavenHome,
+  npmProjectActionContext,
+  parseSurefireSummary
+} from '../src/tools/project-actions.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
 function fixture(t) {
@@ -44,6 +51,24 @@ function executor(run, jdkVersion = '1.8.0_402') {
     if (args.at(-1) === '--version') return processResult('\u001b[1mApache Maven 3.9.9\u001b[0m');
     return run?.(program, args, cwd, activeSignal, timeoutMs, env, options) ?? processResult(passed);
   };
+}
+
+function npmFixture(t, scripts = { build: 'node scripts/build.mjs', test: 'node scripts/test.mjs' }) {
+  const files = fixture(t);
+  const runtime = join(files.home, 'Node Runtime');
+  const bin = join(runtime, process.platform === 'win32' ? '' : 'bin');
+  mkdirSync(bin, { recursive: true });
+  const nodePath = join(bin, process.platform === 'win32' ? 'node.exe' : 'node');
+  const npmCliPath = process.platform === 'win32'
+    ? join(bin, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    : join(bin, 'npm-cli.js');
+  mkdirSync(dirname(npmCliPath), { recursive: true });
+  writeFileSync(nodePath, '');
+  writeFileSync(npmCliPath, '');
+  if (process.platform === 'win32') writeFileSync(join(bin, 'npm.cmd'), '');
+  writeFileSync(join(files.root, 'package.json'), JSON.stringify({ scripts }));
+  const env = { ...process.env, PATH: bin + delimiter + (process.env.PATH ?? '') };
+  return { ...files, env, nodePath, npmCliPath };
 }
 
 const defaults = workspaceId => ({ workspaceId, trusted: false, jdkHome: '', mavenHome: '', modulePath: '',
@@ -110,6 +135,89 @@ test('项目动作只接收固定 ID，并按参数数组启动且不会继承�
   } finally {
     keys.forEach((key, i) => { if (previous[i] === undefined) delete env[key]; else env[key] = previous[i]; });
   }
+});
+
+test('npm 预设只读取项目根 build/test 脚本，并冻结运行时与 package.json 摘要', async t => {
+  const { home, root, env, nodePath, npmCliPath } = npmFixture(t);
+  const build = npmProjectActionContext('npm_build', root, env);
+  const test = npmProjectActionContext('npm_test', root, env);
+  assert.equal(build?.scriptCommand, 'node scripts/build.mjs');
+  assert.equal(test?.scriptCommand, 'node scripts/test.mjs');
+  assert.equal(build?.nodePath, realpathSync.native(nodePath));
+  assert.equal(build?.npmCliPath, realpathSync.native(npmCliPath));
+  assert.equal(build?.command,
+    [realpathSync.native(nodePath), realpathSync.native(npmCliPath), 'run', 'build']
+      .map(value => /[\s"'&|<>;()$`*?[\]]/u.test(value) ? `"${value.replaceAll('"', '\\"')}"` : value).join(' '));
+  assert.equal(build?.preview, 'npm run build');
+  assert.equal(build?.timeoutSec, 180);
+  assert.equal(npmProjectActionContext('compile', root, env), undefined);
+
+  const fallbackBin = join(home, 'nvm-runtime');
+  mkdirSync(fallbackBin, { recursive: true });
+  const fallbackNode = join(fallbackBin, process.platform === 'win32' ? 'node.exe' : 'node');
+  const fallbackCli = process.platform === 'win32'
+    ? join(fallbackBin, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    : join(fallbackBin, 'npm-cli.js');
+  mkdirSync(dirname(fallbackCli), { recursive: true });
+  writeFileSync(fallbackNode, '');
+  writeFileSync(fallbackCli, '');
+  if (process.platform === 'win32') writeFileSync(join(fallbackBin, 'npm.cmd'), '');
+  const fallbackEnv = process.platform === 'win32'
+    ? { USERPROFILE: home, NVM_SYMLINK: fallbackBin, PATH: '' }
+    : { HOME: home, NVM_BIN: fallbackBin, PATH: '' };
+  const discovered = npmProjectActionContext('npm_build', root, fallbackEnv);
+  assert.equal(discovered?.nodePath, realpathSync.native(fallbackNode));
+  assert.equal(discovered?.npmCliPath, realpathSync.native(fallbackCli));
+
+  const original = build.packageDigest;
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: {
+    build: 'node scripts/build-2.mjs', test: 'node scripts/test.mjs',
+  } }));
+  assert.notEqual(npmProjectActionContext('npm_build', root, env)?.packageDigest, original);
+  assert.notEqual(npmProjectActionContext('npm_build', root, env)?.configurationDigest, build.configurationDigest);
+
+  for (const scripts of [{}, { build: '' }, { build: 'x'.repeat(2001) }, { build: 'node build.js\nwhoami' }]) {
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts }));
+    assert.equal(npmProjectActionContext('npm_build', root, env), undefined);
+  }
+});
+
+test('npm 预设使用固定 Node/npm 和脱敏环境，并准确返回成功、失败与超时', async t => {
+  const { root, config, env, nodePath, npmCliPath } = npmFixture(t);
+  const previousPath = process.env.PATH;
+  const previousSecret = process.env.OPENAI_API_KEY;
+  process.env.PATH = env.PATH;
+  process.env.OPENAI_API_KEY = '不应传给项目脚本';
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+    if (previousSecret === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = previousSecret;
+  });
+  let testCalls = 0;
+  const run = t.mock.fn(async (program, args, cwd, activeSignal, timeoutMs, childEnv, options) => {
+    assert.equal(program, realpathSync.native(nodePath));
+    assert.deepEqual(args, [realpathSync.native(npmCliPath), 'run', args[2]]);
+    assert.equal(cwd, root);
+    assert.equal(activeSignal, signal);
+    assert.equal(timeoutMs, 180_000);
+    assert.equal(childEnv.OPENAI_API_KEY, undefined);
+    assert.equal(childEnv.NPM_CONFIG_UPDATE_NOTIFIER, 'false');
+    assert.equal(childEnv.NO_UPDATE_NOTIFIER, '1');
+    assert.equal(childEnv.PATH.split(delimiter)[0], dirname(realpathSync.native(nodePath)));
+    assert.equal(options.outputPolicy, 'head_tail');
+    if (args[2] === 'build') return processResult('构建通过');
+    testCalls++;
+    if (testCalls === 1) return processResult('断言失败', 1);
+    return processResult('', null, { timedOut: true, treeTerminated: true });
+  });
+
+  const built = await executeProjectAction('npm_build', config, root, signal, run);
+  assert.deepEqual([built.status, built.summary, built.commandPreview], ['passed', 'npm run build 已成功退出', 'npm run build']);
+  const failedTest = await executeProjectAction('npm_test', config, root, signal, run);
+  assert.deepEqual([failedTest.status, failedTest.summary], ['failed', 'npm run test 失败']);
+  assert.match(failedTest.logExcerpt, /断言失败/u);
+  const timedOut = await executeProjectAction('npm_test', config, root, signal, run);
+  assert.equal(timedOut.status, 'timed_out');
+  assert.doesNotMatch(timedOut.summary, /未能确认/u);
 });
 
 test('环境检测规范化 Maven 路径、拒绝非 JDK 8 或缺失的安装与模块', async t => {
@@ -253,7 +361,8 @@ test('REST 读写默认值、校验模块和参数、检测时读取覆盖值且
   const { api, path, config, workspaceId, root } = await runtimeFixture(t, executor());
   const result = await api(path);
   assert.deepEqual(result.config, defaults(workspaceId));
-  assert.deepEqual(result.presets.map(preset => [preset.id, preset.enabled]), [['compile', false], ['test_class', false]]);
+  assert.deepEqual(result.presets.map(preset => [preset.id, preset.enabled]),
+    [['compile', false], ['test_class', false], ['npm_build', false], ['npm_test', false]]);
   assert.ok(Object.hasOwn(result.detected, 'jdkHome') && Object.hasOwn(result.detected, 'mavenHome'));
   await api('/workspaces/missing/project-actions', 'GET', undefined, 40401);
   await api('/workspaces/personal/project-actions', 'PATCH', config, 40001);
@@ -265,7 +374,8 @@ test('REST 读写默认值、校验模块和参数、检测时读取覆盖值且
   }
   const saved = await api(path, 'PATCH', config);
   assert.deepEqual(saved.config, { workspaceId, ...config, updatedAt: saved.config.updatedAt });
-  assert.ok(saved.presets.every(item => item.enabled));
+  assert.ok(saved.presets.slice(0, 2).every(item => item.enabled));
+  assert.ok(saved.presets.slice(2).every(item => !item.enabled));
   assert.match(saved.presets[1].commandPreview, /-DfailIfNoTests=true -Dtest=com\.acme\.DemoTest#caseOne/u);
   assert.equal((await api(path + '/check', 'POST')).ok, true);
   const checked = await api(path + '/check', 'POST', { modulePath: '模块链接', mavenHome: join(config.mavenHome, 'bin', 'mvn.bat') });

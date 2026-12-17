@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -226,6 +226,54 @@ test('计划批准选定的 Maven 验证授权随自动重试保留，未启用�
   assert.ok(grantsSeen.every(prompt => prompt.includes('本次编排计划已获得下列验证动作授权')));
   assert.ok(grantsSeen.every(prompt => prompt.includes('-Dstyle.color=never test-compile')));
   assert.ok(grantsSeen.every(prompt => prompt.includes('Maven')));
+});
+
+test('计划批准可仅绑定 npm build/test，不要求 Maven 信任且授权只指向项目根固定脚本', { timeout: 65_000 }, async t => {
+  const grantsSeen = [];
+  const f = await fixture(t, ({ task, body }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[reviewing/')) return review();
+    if (task.startsWith('[implementing/frontend/')) {
+      grantsSeen.push(body.messages.find(message => message.role === 'system')?.content ?? '');
+      return [['write_file', { path: 'frontend.txt', content: '完成' }]];
+    }
+    if (task.startsWith('[implementing/backend/')) return [['write_file', { path: 'backend.txt', content: '完成' }]];
+    return '已完成';
+  });
+  writeFileSync(join(f.root, 'package.json'), JSON.stringify({
+    scripts: { build: 'node scripts/build.mjs', test: 'node scripts/test.mjs' },
+  }));
+  const runtime = join(f.data, 'runtime');
+  const bin = join(runtime, process.platform === 'win32' ? '' : 'bin');
+  mkdirSync(bin, { recursive: true });
+  const npmCli = process.platform === 'win32'
+    ? join(bin, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    : join(bin, 'npm-cli.js');
+  mkdirSync(dirname(npmCli), { recursive: true });
+  writeFileSync(join(bin, process.platform === 'win32' ? 'node.exe' : 'node'), '');
+  writeFileSync(npmCli, '');
+  if (process.platform === 'win32') writeFileSync(join(bin, 'npm.cmd'), '');
+  const previousPath = process.env.PATH;
+  process.env.PATH = bin + delimiter + (previousPath ?? '');
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+  });
+
+  assert.equal((await f.configure({})).code, 0);
+  const { data: started } = await f.launch('验证 npm 预设');
+  const gate = await f.latest(run => run.id === started.id && run.status === 'awaiting_approval');
+  const approved = await f.api(f.workflow + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_build', 'npm_test'],
+  });
+  assert.equal(approved.code, 0, approved.message);
+  const done = await f.latest(run => run.id === gate.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.ok(grantsSeen.length >= 1);
+  assert.ok(grantsSeen.every(prompt => prompt.includes('本次编排计划已获得下列验证动作授权')));
+  assert.ok(grantsSeen.every(prompt => prompt.includes('npm_build')));
+  assert.ok(grantsSeen.every(prompt => prompt.includes('npm_test')));
+  assert.ok(grantsSeen.every(prompt => /npm-cli\.js run build/u.test(prompt)));
+  assert.ok(grantsSeen.every(prompt => /npm-cli\.js run test/u.test(prompt)));
 });
 
 test('规划拒绝、契约冲突、重复问题与达到轮次上限均生成报告', async t => {

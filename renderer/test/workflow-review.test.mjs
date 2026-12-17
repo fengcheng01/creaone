@@ -73,6 +73,8 @@ test("失败工具按真实子命令和结构化动作分类，不从标题或�
   assert.equal(shell("npm install && npm run build"), "unknown");
   assert.equal(classifyWorkflowToolOperation("run_project_action", { actionId: "compile" }), "build");
   assert.equal(classifyWorkflowToolOperation("run_project_action", { action_id: "test_class" }), "test");
+  assert.equal(classifyWorkflowToolOperation("run_project_action", { actionId: "npm_build" }), "build");
+  assert.equal(classifyWorkflowToolOperation("run_project_action", { action_id: "npm_test" }), "test");
   assert.equal(classifyWorkflowToolOperation("read_file", { path: "src/main/App.tsx" }), "other");
   assert.equal(classifyWorkflowToolOperation("custom_mcp", { title: "run tests" }), "unknown");
   assert.equal(workflowTraceOperationKind({}), "unknown");
