@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { AppWindow, ArrowLeft, File, FileArchive, FileText, FileVideo, FolderOpen, LocateFixed, PanelRightOpen, RefreshCw, X } from "lucide-react";
+import { AppWindow, ArrowLeft, File, FileArchive, FileText, FileVideo, FolderOpen, LocateFixed, Maximize2, Minimize2, PanelRightOpen, RefreshCw, X } from "lucide-react";
 import type { DeliverableAction, DeliverableInfo } from "../types/contract";
 import { deliverableVideoMime, resumeVideoTime } from "../../../common/deliverable";
 import { useDeliverablePreviewUrl } from "../hooks/usePreviewTickets";
@@ -161,8 +161,18 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
   const [retry, setRetry] = useState(0);
   const [videoError, setVideoError] = useState(false);
   const [videoAttempt, setVideoAttempt] = useState(0);
+  const [videoExpanded, setVideoExpanded] = useState(false);
   const videoPosition = useRef(0);
+  const videoPreviewRef = useRef<HTMLDivElement>(null);
+  const videoExpandButtonRef = useRef<HTMLButtonElement>(null);
+  const videoCloseButtonRef = useRef<HTMLButtonElement>(null);
+  const videoRestoreRectRef = useRef<DOMRect | null>(null);
+  const videoClosingRef = useRef(false);
   useEffect(() => { videoPosition.current = 0; }, [file.sessionId, file.path, sheet]);
+  useEffect(() => {
+    setVideoExpanded(false);
+    videoClosingRef.current = false;
+  }, [file.sessionId, file.path]);
   useEffect(() => {
     let current = true;
     setInfo(undefined);
@@ -182,6 +192,105 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
     info?.video ? info.revision : undefined,
     retry + videoAttempt
   );
+
+  const expandVideo = () => {
+    const preview = videoPreviewRef.current;
+    if (!preview) return;
+    videoRestoreRectRef.current = preview.getBoundingClientRect();
+    setVideoExpanded(true);
+  };
+
+  const collapseVideo = useCallback(() => {
+    if (!videoExpanded || videoClosingRef.current) return;
+    const preview = videoPreviewRef.current;
+    const restore = videoRestoreRectRef.current;
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!preview || !restore || reducedMotion) {
+      setVideoExpanded(false);
+      videoRestoreRectRef.current = null;
+      requestAnimationFrame(() => videoExpandButtonRef.current?.focus({ preventScroll: true }));
+      return;
+    }
+    videoClosingRef.current = true;
+    const from = preview.getBoundingClientRect();
+    const animation = preview.animate([
+      {
+        left: `${from.left}px`,
+        top: `${from.top}px`,
+        width: `${from.width}px`,
+        height: `${from.height}px`,
+        borderRadius: "0px",
+      },
+      {
+        left: `${restore.left}px`,
+        top: `${restore.top}px`,
+        width: `${restore.width}px`,
+        height: `${restore.height}px`,
+        borderRadius: "12px",
+      },
+    ], {
+      duration: 520,
+      easing: "cubic-bezier(.2,.8,.2,1)",
+    });
+    const finish = () => {
+      if (!videoClosingRef.current) return;
+      videoClosingRef.current = false;
+      videoRestoreRectRef.current = null;
+      setVideoExpanded(false);
+      requestAnimationFrame(() => videoExpandButtonRef.current?.focus({ preventScroll: true }));
+    };
+    animation.onfinish = finish;
+    animation.oncancel = finish;
+  }, [videoExpanded]);
+
+  useLayoutEffect(() => {
+    if (!videoExpanded) return;
+    const preview = videoPreviewRef.current;
+    const restore = videoRestoreRectRef.current;
+    if (!preview) return;
+    if (restore && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      const target = preview.getBoundingClientRect();
+      preview.animate([
+        {
+          left: `${restore.left}px`,
+          top: `${restore.top}px`,
+          width: `${restore.width}px`,
+          height: `${restore.height}px`,
+          borderRadius: "12px",
+        },
+        {
+          left: `${target.left}px`,
+          top: `${target.top}px`,
+          width: `${target.width}px`,
+          height: `${target.height}px`,
+          borderRadius: "0px",
+        },
+      ], {
+        duration: 520,
+        easing: "cubic-bezier(.2,.8,.2,1)",
+      });
+    }
+    requestAnimationFrame(() => videoCloseButtonRef.current?.focus({ preventScroll: true }));
+  }, [videoExpanded]);
+
+  useEffect(() => {
+    if (!videoExpanded) return;
+    document.body.classList.add("video-lightbox-open");
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        collapseVideo();
+      } else if (event.key === "Tab") {
+        event.preventDefault();
+        videoCloseButtonRef.current?.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.body.classList.remove("video-lightbox-open");
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [collapseVideo, videoExpanded]);
   const quoteToComposer = (selection: CodeQuoteSelection) => {
     const key = draftKeyForSession(file.sessionId);
     const result = appendCodeQuote(composerTextStore.getText(key), selection);
@@ -222,7 +331,13 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
       setRetry(n => n + 1);
     }} /> : <>
     {info?.image && <img src={info.image} alt={name} />}
-    {info?.video && <div className="file-video-preview">
+    {info?.video && <div
+      ref={videoPreviewRef}
+      className={`ux u061 file-video-preview ${videoExpanded ? "is-expanded" : ""}`}
+      role={videoExpanded ? "dialog" : undefined}
+      aria-modal={videoExpanded || undefined}
+      aria-label={videoExpanded ? `全屏播放 ${name}` : undefined}
+    >
       {videoError ? <div className="file-video-error" role="alert">
         <strong>无法在应用内播放此视频</strong>
         <span>文件可能已变动，或视频编码不受当前系统支持。</span>
@@ -235,22 +350,46 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
           }}><RefreshCw size={13} />重试播放</button>
           <button type="button" onClick={() => run(file, "openWith")}><AppWindow size={13} />使用其他应用打开</button>
         </div>
-      </div> : <video
-        key={`${info.path}:${info.revision}:${videoAttempt}`}
-        className="file-video"
-        src={videoUrl}
-        controls
-        playsInline
-        preload="metadata"
-        aria-label={`播放视频 ${name}`}
-        onLoadedMetadata={event => {
-          const resume = resumeVideoTime(videoPosition.current, event.currentTarget.duration);
-          if (resume > 0) event.currentTarget.currentTime = resume;
-          setVideoError(false);
-        }}
-        onTimeUpdate={event => { videoPosition.current = event.currentTarget.currentTime; }}
-        onError={() => setVideoError(true)}
-      />}
+      </div> : <>
+        <div className="u061-bar">
+          <span className="file-video-title"><FileVideo size={15} aria-hidden /><strong>{name}</strong></span>
+          {videoExpanded ? <button
+            ref={videoCloseButtonRef}
+            type="button"
+            className="u061-x"
+            aria-label="退出全屏播放"
+            title="退出全屏（Esc）"
+            onClick={collapseVideo}
+          ><Minimize2 size={18} aria-hidden /></button> : <button
+            ref={videoExpandButtonRef}
+            type="button"
+            className="u061-x file-video-expand"
+            aria-label="全屏播放视频"
+            title="全屏播放"
+            onClick={expandVideo}
+          ><Maximize2 size={18} aria-hidden /></button>}
+        </div>
+        <video
+          key={`${info.path}:${info.revision}:${videoAttempt}`}
+          className="file-video"
+          src={videoUrl}
+          controls
+          controlsList="nofullscreen"
+          playsInline
+          preload="metadata"
+          aria-label={`播放视频 ${name}`}
+          onLoadedMetadata={event => {
+            const resume = resumeVideoTime(videoPosition.current, event.currentTarget.duration);
+            if (resume > 0) event.currentTarget.currentTime = resume;
+            setVideoError(false);
+          }}
+          onTimeUpdate={event => { videoPosition.current = event.currentTarget.currentTime; }}
+          onError={() => {
+            setVideoExpanded(false);
+            setVideoError(true);
+          }}
+        />
+      </>}
     </div>}
     {info?.notice && <div role="status">{info.notice}
       <button type="button" onClick={() => { setSheet(undefined); setRetry(n => n + 1); }}><RefreshCw size={13} />重试</button>

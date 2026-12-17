@@ -26,6 +26,10 @@ import {
   type NodeRuntimeStatus,
   type WorkflowRunVisualProjection
 } from "../../utils/workflowGraph";
+import {
+  minimapPointToWorld,
+  projectWorkflowMinimap,
+} from "../../utils/workflowMinimap";
 
 export type StudioSelection =
   | { kind: "node"; id: string }
@@ -127,6 +131,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   const lastFocusedSeqRef = useRef<number>(0);
 
   const [viewport, setViewport] = useState({ x: 38, y: 64, zoom: 0.84 });
+  const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0 });
   const [isPanning, setIsPanning] = useState(false);
   const [connectFrom, setConnectFrom] = useState<string | null>(null);
 
@@ -171,9 +176,17 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
-    const observer = new ResizeObserver(() => {
+    const syncCanvas = () => {
+      const rect = el.getBoundingClientRect();
+      setCanvasSize(current => (
+        Math.abs(current.width - rect.width) < 1 && Math.abs(current.height - rect.height) < 1
+          ? current
+          : { width: rect.width, height: rect.height }
+      ));
       if (autoFit.current && !dragRef.current) handleFitView();
-    });
+    };
+    syncCanvas();
+    const observer = new ResizeObserver(syncCanvas);
     observer.observe(el);
     return () => observer.disconnect();
   }, [handleFitView]);
@@ -222,6 +235,33 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   }, []);
 
   const isOverview = viewport.zoom < OVERVIEW_ZOOM_THRESHOLD;
+  const minimapProjection = useMemo(() => {
+    const statusById = Object.fromEntries(
+      Object.values(runtimeProjection?.nodeVisuals ?? {}).map(visual => [visual.nodeId, visual.status])
+    );
+    return projectWorkflowMinimap(nodes, viewport, canvasSize, statusById);
+  }, [canvasSize, nodes, runtimeProjection, viewport]);
+
+  const navigateMinimap = useCallback((worldX: number, worldY: number) => {
+    const rect = viewportRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    autoFit.current = false;
+    setViewport(previous => ({
+      ...previous,
+      x: rect.width / 2 - worldX * previous.zoom,
+      y: rect.height / 2 - worldY * previous.zoom,
+    }));
+  }, []);
+
+  const navigateFromMinimap = (event: React.PointerEvent<HTMLButtonElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    const point = minimapPointToWorld(
+      minimapProjection,
+      event.clientX - rect.left,
+      event.clientY - rect.top
+    );
+    navigateMinimap(point.x, point.y);
+  };
 
   // 保存最新缩放值供原生非 passive wheel 监听器同步读取
   const zoomRef = useRef(viewport.zoom);
@@ -724,6 +764,89 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           );
         })}
       </div>
+
+      {/* 右上角画布缩略导航：点击或拖动定位，方向键移动，Home / Esc 回到适应视图 */}
+      <button
+        type="button"
+        className="u104 studio-minimap"
+        aria-label="画布缩略导航，拖动定位，方向键移动，Home 适应视图"
+        title="画布缩略导航：拖动定位，方向键移动，Home 适应视图"
+        onPointerDown={(event) => {
+          event.stopPropagation();
+          event.currentTarget.setPointerCapture(event.pointerId);
+          navigateFromMinimap(event);
+        }}
+        onPointerMove={(event) => {
+          if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          event.stopPropagation();
+          navigateFromMinimap(event);
+        }}
+        onPointerUp={(event) => {
+          event.stopPropagation();
+          if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+            event.currentTarget.releasePointerCapture(event.pointerId);
+          }
+        }}
+        onDoubleClick={handleFitView}
+        onKeyDown={(event) => {
+          const center = minimapPointToWorld(
+            minimapProjection,
+            minimapProjection.viewport.x + minimapProjection.viewport.width / 2,
+            minimapProjection.viewport.y + minimapProjection.viewport.height / 2
+          );
+          const step = 72;
+          if (event.key === "ArrowLeft") {
+            event.preventDefault();
+            navigateMinimap(center.x - step, center.y);
+          } else if (event.key === "ArrowRight") {
+            event.preventDefault();
+            navigateMinimap(center.x + step, center.y);
+          } else if (event.key === "ArrowUp") {
+            event.preventDefault();
+            navigateMinimap(center.x, center.y - step);
+          } else if (event.key === "ArrowDown") {
+            event.preventDefault();
+            navigateMinimap(center.x, center.y + step);
+          } else if (event.key === "Home" || event.key === "Escape") {
+            event.preventDefault();
+            handleFitView();
+          }
+        }}
+      >
+        <svg
+          viewBox={`0 0 ${minimapProjection.width} ${minimapProjection.height}`}
+          aria-hidden="true"
+        >
+          <rect
+            className="u104-surface"
+            x="0.5"
+            y="0.5"
+            width={minimapProjection.width - 1}
+            height={minimapProjection.height - 1}
+            rx="9"
+          />
+          {minimapProjection.nodes.map(node => (
+            <rect
+              key={node.id}
+              className={`u104-node status-${node.status}`}
+              x={node.x}
+              y={node.y}
+              width={Math.max(5, node.width)}
+              height={Math.max(3, node.height)}
+              rx="2"
+            />
+          ))}
+          <rect
+            className="u104-viewport"
+            x={minimapProjection.viewport.x}
+            y={minimapProjection.viewport.y}
+            width={minimapProjection.viewport.width}
+            height={minimapProjection.viewport.height}
+            rx="4"
+          />
+        </svg>
+        <span className="u104-label">缩略导航</span>
+      </button>
 
       {/* 左下角缩放与排版控制浮层 */}
       <div

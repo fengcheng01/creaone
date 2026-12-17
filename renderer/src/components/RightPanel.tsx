@@ -648,7 +648,7 @@ export const RightPanel: React.FC = () => {
 
   return (
     <>
-      <aside className="right-panel">
+      <aside id="right-work-panel" className="right-panel">
         {/* 工作面板导航 */}
         <div className="right-tabs">
           {RIGHT_TABS.map((tab) => {

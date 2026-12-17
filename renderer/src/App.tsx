@@ -3,7 +3,7 @@
  * 组装自定义标题栏、三栏工作台、设置弹窗与全局 Toast 容器
  */
 
-import React, { lazy, Suspense, useEffect, useState } from "react";
+import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { WorkbenchProvider, useWorkbench } from "./stores/workbench";
 import { TitleBar } from "./components/TitleBar";
 import { TaskCenter } from "./components/TaskCenter";
@@ -12,10 +12,26 @@ import { Sidebar } from "./components/Sidebar";
 import { DeliverableProvider } from "./components/Deliverable";
 import { ChatStage } from "./components/ChatStage";
 import { ToastContainer } from "./components/ToastContainer";
+import {
+  clampRightPanelWidth,
+  defaultRightPanelWidth,
+  rightPanelWidthBounds,
+} from "./utils/panelLayout";
 
 const SettingsModal = lazy(() => import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })));
 const OrchestratorStudio = lazy(() => import("./components/studio/OrchestratorStudio").then((m) => ({ default: m.OrchestratorStudio })));
 const RightPanel = lazy(() => import("./components/RightPanel").then((m) => ({ default: m.RightPanel })));
+
+const RIGHT_PANEL_WIDTH_KEY = "creaone:right-panel-width";
+
+function readStoredRightPanelWidth(): number | null {
+  try {
+    const stored = Number(window.localStorage.getItem(RIGHT_PANEL_WIDTH_KEY));
+    return Number.isFinite(stored) && stored > 0 ? stored : null;
+  } catch {
+    return null;
+  }
+}
 
 const WorkbenchShell: React.FC = () => {
   const { settingsOpen, rightCollapsed, mainView, toggleRightPanel, createSession, runtimeStatus } = useWorkbench();
@@ -26,6 +42,8 @@ const WorkbenchShell: React.FC = () => {
   }, [rightCollapsed]);
   const [hidden, setHidden] = useState(false);
   const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width: 1120px)").matches);
+  const [rightPanelWidth, setRightPanelWidth] = useState<number | null>(readStoredRightPanelWidth);
+  const panelResizeRef = useRef<{ pointerId: number; startX: number; width: number } | null>(null);
   const leftCollapsed = hidden || (narrow && !rightCollapsed);
 
   useEffect(() => {
@@ -34,6 +52,85 @@ const WorkbenchShell: React.FC = () => {
     media.addEventListener("change", resize);
     return () => media.removeEventListener("change", resize);
   }, []);
+
+  useEffect(() => {
+    if (rightPanelWidth === null) return;
+    try {
+      window.localStorage.setItem(RIGHT_PANEL_WIDTH_KEY, String(rightPanelWidth));
+    } catch {
+      // 存储不可用时仍允许本次调整宽度。
+    }
+  }, [rightPanelWidth]);
+
+  useEffect(() => {
+    const fitWidth = () => {
+      setRightPanelWidth(current => current === null ? null : clampRightPanelWidth(window.innerWidth, current));
+    };
+    window.addEventListener("resize", fitWidth);
+    fitWidth();
+    return () => window.removeEventListener("resize", fitWidth);
+  }, []);
+
+  const setPanelWidth = (requested: number) => {
+    setRightPanelWidth(clampRightPanelWidth(window.innerWidth, requested));
+  };
+
+  const resetPanelWidth = () => {
+    setRightPanelWidth(null);
+    try {
+      window.localStorage.removeItem(RIGHT_PANEL_WIDTH_KEY);
+    } catch {
+      // 忽略存储不可用。
+    }
+  };
+
+  const handlePanelResizeStart = (event: React.PointerEvent<HTMLButtonElement>) => {
+    const panel = document.getElementById("right-work-panel");
+    const width = rightPanelWidth ??
+      panel?.getBoundingClientRect().width ??
+      defaultRightPanelWidth(window.innerWidth);
+    panelResizeRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      width,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const handlePanelResizeMove = (event: React.PointerEvent<HTMLButtonElement>) => {
+    const resize = panelResizeRef.current;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+    setPanelWidth(resize.width + resize.startX - event.clientX);
+  };
+
+  const handlePanelResizeEnd = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (panelResizeRef.current?.pointerId !== event.pointerId) return;
+    panelResizeRef.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  const handlePanelResizeKey = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    const { min, max } = rightPanelWidthBounds(window.innerWidth);
+    const current = rightPanelWidth ?? defaultRightPanelWidth(window.innerWidth);
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      setPanelWidth(current + 32);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      setPanelWidth(current - 32);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setPanelWidth(min);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setPanelWidth(max);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      resetPanelWidth();
+    }
+  };
 
   const showSidebar = () => {
     if (narrow && !rightCollapsed) toggleRightPanel();
@@ -78,11 +175,37 @@ const WorkbenchShell: React.FC = () => {
       {mainView === "studio" ? (
         <Suspense fallback={<div className="empty-stage">正在加载编排画布…</div>}><OrchestratorStudio /></Suspense>
       ) : (
-        <div className={`workspace-layout ${rightCollapsed ? "right-collapsed" : ""} ${leftCollapsed ? "left-collapsed" : ""}`}>
+        <div
+          className={`workspace-layout ${rightCollapsed ? "right-collapsed" : ""} ${leftCollapsed ? "left-collapsed" : ""}`}
+          style={rightPanelWidth === null
+            ? undefined
+            : ({ "--panel-width": `${rightPanelWidth}px` } as React.CSSProperties)}
+        >
           <Sidebar />
           <DeliverableProvider>
             <ChatStage />
-            {(panelOpened || !rightCollapsed) && <Suspense fallback={null}><RightPanel /></Suspense>}
+            {(panelOpened || !rightCollapsed) && <>
+              {!rightCollapsed && <button
+                type="button"
+                className="u101-sep right-panel-resizer"
+                role="separator"
+                aria-label="调整右侧面板宽度"
+                aria-controls="right-work-panel"
+                aria-orientation="vertical"
+                aria-valuemin={rightPanelWidthBounds(window.innerWidth).min}
+                aria-valuemax={rightPanelWidthBounds(window.innerWidth).max}
+                aria-valuenow={rightPanelWidth ?? defaultRightPanelWidth(window.innerWidth)}
+                title="拖动调整右侧面板宽度，双击恢复默认，方向键微调"
+                onPointerDown={handlePanelResizeStart}
+                onPointerMove={handlePanelResizeMove}
+                onPointerUp={handlePanelResizeEnd}
+                onPointerCancel={handlePanelResizeEnd}
+                onLostPointerCapture={() => { panelResizeRef.current = null; }}
+                onDoubleClick={resetPanelWidth}
+                onKeyDown={handlePanelResizeKey}
+              ><span aria-hidden="true">⋮</span></button>}
+              <Suspense fallback={null}><RightPanel /></Suspense>
+            </>}
           </DeliverableProvider>
         </div>
       )}
