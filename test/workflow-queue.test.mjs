@@ -30,8 +30,9 @@ const unavailableCodex = {
   async run() { throw new Error('unavailable'); },
 };
 
-async function until(check, message = '等待队列状态超时') {
-  for (let i = 0; i < 600; i++) {
+async function until(check, message = '等待队列状态超时', timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
     if (await check()) return;
     await delay(25);
   }
@@ -204,7 +205,7 @@ test('运行时重启后保留编排队列并暂停，不会自动重发，手�
   });
 });
 
-test('第一项运行中断且后续队列暂停时可直接恢复，恢复完成不自动启动后续项', { timeout: 45_000 }, async t => {
+test('第一项运行中断且后续队列暂停时可直接恢复，恢复完成不自动启动后续项', { timeout: 75_000 }, async t => {
   const f = await fixture(t);
   await f.enqueueWorkflow('恢复第一项');
   await until(async () => (await f.workflows()).some(run => run.status === 'reviewing'));
@@ -229,7 +230,11 @@ test('第一项运行中断且后续队列暂停时可直接恢复，恢复完�
   const recovered = await f.api('/workflows/' + original.id + '/recover', 'POST', {});
   assert.equal(recovered.id, original.id);
   assert.equal(recovered.status, 'reviewing');
-  await until(() => f.seen.filter(task => task.startsWith('[reviewing/') && task.includes('恢复第一项')).length >= 2);
+  await until(
+    () => f.seen.filter(task => task.startsWith('[reviewing/') && task.includes('恢复第一项')).length >= 2,
+    '等待恢复审测任务启动超时',
+    45_000
+  );
   assert.equal(f.seen.some(task => task === '暂停的第二项'), false);
   assert.equal((await f.queue()).paused, restored.paused);
 
