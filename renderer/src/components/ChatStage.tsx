@@ -23,6 +23,7 @@ import {
   type HarnessInfo,
   type OrchestrationPreflightResult,
   type PendingApprovalRecord,
+  type PublicAgentModelConnection,
   type SceneConfig,
   type SessionHandoffAttachment,
   type SessionHandoffCard,
@@ -1406,6 +1407,7 @@ export const ChatStage: React.FC = () => {
     activeHarnessInfo,
     switchingHarness,
     selectedHarnessModelId,
+    selectedHarnessProviderId,
     setSelectedHarnessModelId,
     switchSessionHarness,
     cacheDirty,
@@ -1491,6 +1493,12 @@ export const ChatStage: React.FC = () => {
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
+  const [agentModelConnections, setAgentModelConnections] = useState<PublicAgentModelConnection[]>([]);
+
+  useEffect(() => {
+    if (!modelPopoverOpen || activeHarness === "creaone-native") return;
+    void apiClient.listAgentModelConnections().then(setAgentModelConnections).catch(() => {});
+  }, [modelPopoverOpen, activeHarness]);
   const [slashSubView, setSlashSubView] = useState<"skill" | null>(null);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
@@ -1913,6 +1921,24 @@ export const ChatStage: React.FC = () => {
       (m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q)
     );
   }, [activeHarness, activeHarnessInfo.models, modelSearchQuery]);
+
+  const sharedHarnessConnections = useMemo(() => {
+    const q = modelSearchQuery.trim().toLowerCase();
+    return agentModelConnections.filter(connection =>
+      connection.supportedHarnesses.includes(activeHarness) &&
+      (!q || connection.name.toLowerCase().includes(q) || connection.providerName.toLowerCase().includes(q) ||
+        connection.models.some(model => model.toLowerCase().includes(q)))
+    ).map(connection => ({
+      connection,
+      models: connection.models.filter(model => !q || model.toLowerCase().includes(q) ||
+        connection.name.toLowerCase().includes(q) || connection.providerName.toLowerCase().includes(q)),
+    })).filter(item => item.models.length > 0);
+  }, [activeHarness, agentModelConnections, modelSearchQuery]);
+
+  const selectedSharedConnection = useMemo(
+    () => agentModelConnections.find(connection => connection.id === selectedHarnessProviderId) ?? null,
+    [agentModelConnections, selectedHarnessProviderId]
+  );
 
   const selectedExternalModelOption = useMemo(() => {
     if (activeHarness === "creaone-native") return null;
@@ -3570,7 +3596,9 @@ export const ChatStage: React.FC = () => {
                     <>
                       <span className={`harness-dot ${activeHarnessInfo.available ? "ready" : "offline"}`} />
                       <span className="model-trigger-name">
-                        {selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}
+                        {selectedSharedConnection
+                          ? `${selectedSharedConnection.name} · ${selectedHarnessModelId}`
+                          : selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}
                       </span>
                       <span className="model-trigger-ctx">
                         {formatContextWindowTag(
@@ -3638,7 +3666,7 @@ export const ChatStage: React.FC = () => {
 
                     {activeHarness !== "creaone-native" ? (
                       <>
-                        {(activeHarnessInfo.models ?? []).length === 0 ? (
+                        {(activeHarnessInfo.models ?? []).length === 0 && sharedHarnessConnections.length === 0 ? (
                           <div className="model-popover-empty">
                             <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                               未检测到 {activeHarnessMeta.shortLabel} 预置模型清单，将使用默认配置
@@ -3656,7 +3684,7 @@ export const ChatStage: React.FC = () => {
                               前往设置 → Agent 引擎
                             </button>
                           </div>
-                        ) : externalHarnessModels.length === 0 ? (
+                        ) : externalHarnessModels.length === 0 && sharedHarnessConnections.length === 0 ? (
                           <div className="model-popover-empty">
                             <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                               未匹配到相关模型，请尝试其他关键词。
@@ -3664,7 +3692,7 @@ export const ChatStage: React.FC = () => {
                           </div>
                         ) : (
                           <div className="model-popover-list">
-                            <div className="model-group">
+                            {externalHarnessModels.length > 0 && <div className="model-group">
                               <div className="model-group-label">{activeHarnessMeta.name} 模型</div>
                               {externalHarnessModels.map((opt) => {
                                 const active = selectedHarnessModelId === opt.id;
@@ -3674,7 +3702,7 @@ export const ChatStage: React.FC = () => {
                                     type="button"
                                     className={`composer-model-opt ${active ? "active" : ""}`}
                                     onClick={() => {
-                                      setSelectedHarnessModelId(activeHarness, opt.id);
+                                      setSelectedHarnessModelId(activeHarness, opt.id, "");
                                       setModelPopoverOpen(false);
                                       textareaRef.current?.focus();
                                     }}
@@ -3699,7 +3727,40 @@ export const ChatStage: React.FC = () => {
                                   </button>
                                 );
                               })}
-                            </div>
+                            </div>}
+                            {sharedHarnessConnections.map(({ connection, models: connectionModels }) => (
+                              <div className="model-group" key={connection.id}>
+                                <div className="model-group-label">
+                                  {connection.name} · {connection.providerName}（CreaOne 模型）
+                                </div>
+                                {connectionModels.map(modelId => {
+                                  const active = selectedHarnessProviderId === connection.id &&
+                                    selectedHarnessModelId === modelId;
+                                  return (
+                                    <button
+                                      key={connection.id + ":" + modelId}
+                                      type="button"
+                                      className={`composer-model-opt ${active ? "active" : ""}`}
+                                      title="使用短期本机票据转发，真实 API Key 不会进入 Agent 进程"
+                                      onClick={() => {
+                                        setSelectedHarnessModelId(activeHarness, modelId, connection.id);
+                                        setModelPopoverOpen(false);
+                                        textareaRef.current?.focus();
+                                      }}
+                                    >
+                                      <div className="model-opt-left">
+                                        <div className="model-opt-title">
+                                          <span className="routing-badge">CreaOne</span>
+                                          <span className="model-opt-name">{modelId}</span>
+                                        </div>
+                                        <div className="model-opt-sub">{connection.name}</div>
+                                      </div>
+                                      <div className="model-opt-right">{active && <span className="model-check">✓</span>}</div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ))}
                           </div>
                         )}
 

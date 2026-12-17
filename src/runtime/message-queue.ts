@@ -101,6 +101,7 @@ export class MessageQueues {
       ...(input.providerId ? { providerId: input.providerId } : {}),
       ...(input.modelId ? { modelId: input.modelId } : {}),
       ...(input.harnessId ? { harnessId: input.harnessId } : {}),
+      ...(input.modelSource ? { modelSource: input.modelSource } : {}),
       ...(input.reasoning ? { reasoning: input.reasoning } : {}),
     };
     if (!agent.supportsSteering(id, input.turnId)) {

@@ -9,11 +9,13 @@ import { remainingRevisions } from "../../../../common/workflow-routing";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { MarkdownRenderer } from "../MarkdownRenderer";
+import { apiClient } from "../../api/client";
 import type {
   GitCheckpoint,
   HarnessId,
   HarnessInfo,
   ModelProvider,
+  PublicAgentModelConnection,
   ReasoningLevel,
   WorkflowGraphEdge,
   WorkflowGraphEdgeKind,
@@ -178,6 +180,10 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   onClose
 }) => {
   const [runtimeTab, setRuntimeTab] = useState<RuntimeDrawerTab>("trace");
+  const [agentModelConnections, setAgentModelConnections] = useState<PublicAgentModelConnection[]>([]);
+  useEffect(() => {
+    void apiClient.listAgentModelConnections().then(setAgentModelConnections).catch(() => {});
+  }, []);
   const [selectedTraceIdx, setSelectedTraceIdx] = useState(0);
   const [gateFeedback, setGateFeedback] = useState("");
   const drawerBodyRef = useRef<HTMLDivElement | null>(null);
@@ -984,6 +990,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                   onClick={() =>
                     (onSaveNodeConfig ?? onUpdateNode)(selectedNode.id, {
                       harnessId: retryEngine,
+                      ...(retryEngine !== selectedNode.harnessId ? { sharedConnectionId: undefined } : {}),
                       modelId: retryModel,
                       reasoning: retryReasoning === "auto" ? undefined : retryReasoning
                     })
@@ -1183,6 +1190,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                   const info = harnesses.find((h) => h.id === nextHarnessId);
                   onUpdateNode(selectedNode.id, {
                     harnessId: nextHarnessId,
+                    sharedConnectionId: undefined,
                     modelId:
                       nextHarnessId === "creaone-native"
                         ? nativeModels[0]?.id ?? ""
@@ -1200,9 +1208,15 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
 
             {(() => {
               const selectedHarnessInfo = harnesses.find((h) => h.id === selectedNode.harnessId);
+              const sharedConnections = agentModelConnections.filter(connection =>
+                connection.supportedHarnesses.includes(selectedNode.harnessId));
+              const selectedSharedConnection = sharedConnections.find(connection =>
+                connection.id === selectedNode.sharedConnectionId);
               const modelOptions =
                 selectedNode.harnessId === "creaone-native"
                   ? nativeModels
+                  : selectedSharedConnection
+                    ? selectedSharedConnection.models.map(id => ({ id, label: id }))
                   : (selectedHarnessInfo?.models ?? []).map((m) => ({
                       id: m.id,
                       label: m.label && m.label !== m.id ? `${m.label} (${m.id})` : m.id
@@ -1210,8 +1224,37 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               const datalistId = `studio-models-${selectedNode.id}`;
               return (
                 <div className="studio-form-group">
+                  {(sharedConnections.length > 0 || Boolean(selectedNode.sharedConnectionId)) && (
+                    <>
+                      <label className="studio-form-label" htmlFor="studio-node-model-source">
+                        模型来源
+                      </label>
+                      <select
+                        id="studio-node-model-source"
+                        className="studio-form-select"
+                        value={selectedNode.sharedConnectionId ?? ""}
+                        onChange={e => {
+                          const connection = sharedConnections.find(item => item.id === e.target.value);
+                          onUpdateNode(selectedNode.id, {
+                            sharedConnectionId: connection?.id ?? "",
+                            modelId: connection?.models[0] ?? selectedHarnessInfo?.defaultModel ?? ""
+                          });
+                        }}
+                      >
+                        <option value="">跟随 {selectedHarnessInfo?.name ?? selectedNode.harnessId} 的默认模型来源</option>
+                        {selectedNode.sharedConnectionId && !selectedSharedConnection && (
+                          <option value={selectedNode.sharedConnectionId} disabled>
+                            已失效的连接 · {selectedNode.sharedConnectionId}
+                          </option>
+                        )}
+                        {sharedConnections.map(connection => (
+                          <option key={connection.id} value={connection.id}>CreaOne · {connection.name}</option>
+                        ))}
+                      </select>
+                    </>
+                  )}
                   <label className="studio-form-label" htmlFor="studio-node-model">
-                    指定模型（跟随引擎自动联动）
+                    {selectedSharedConnection ? "共享模型" : "指定模型（跟随引擎自动联动）"}
                   </label>
                   <input
                     id="studio-node-model"

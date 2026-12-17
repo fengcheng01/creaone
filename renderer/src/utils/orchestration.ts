@@ -335,7 +335,8 @@ export function applyOrchestrationPreset(
       next.roles[role] = {
         ...next.roles[role],
         harnessId: presetRole.harnessId,
-        modelId: presetRole.modelId ?? ""
+        modelId: presetRole.modelId ?? "",
+        sharedConnectionId: presetRole.sharedConnectionId ?? ""
       };
     }
   }

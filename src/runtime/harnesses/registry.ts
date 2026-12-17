@@ -26,6 +26,8 @@ export interface HarnessRegistryOptions {
   probeCache?: HarnessProbeCache;
   /** 缓存在此间隔内直接复用，过期后先返回缓存并在后台复检。 */
   refreshAfterMs?: number;
+  /** 显式绑定到兼容 CreaOne 模型连接时，不需要 Agent 自己的登录态。 */
+  sharedModelReady?: (id: HarnessId, config: UpdateHarnessConfigInput) => boolean;
 }
 
 const defaultRefreshAfterMs = 10 * 60_000;
@@ -147,7 +149,10 @@ export class HarnessRegistry {
         stamp = 'missing';
       }
     }
-    return JSON.stringify([VERSION, process.platform, id, stableValue(config), executable, stamp]);
+    const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
+    const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
+      this.options.sharedModelReady?.(id, config));
+    return JSON.stringify([VERSION, process.platform, id, stableValue(config), executable, stamp, sharedReady]);
   }
 
   private persisted(id: HarnessId, config = this.configFor(id)): HarnessInfo | undefined {
@@ -224,7 +229,17 @@ export class HarnessRegistry {
           if (sameAdapter && this.adapters.has(id)) return this.probe(id, true);
           return info;
         }
-        const resolved = { ...info, kind: info.kind ?? adapter.kind ?? 'builtin' as const };
+        const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
+        const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
+          this.options.sharedModelReady?.(id, config));
+        const resolved = {
+          ...info, kind: info.kind ?? adapter.kind ?? 'builtin' as const,
+          ...(sharedReady ? { authenticated: true, reason: null } : {}),
+          ...(sharedConfig.sharedConnectionId ? {
+            sharedConnectionId: sharedConfig.sharedConnectionId,
+            sharedModelId: sharedConfig.sharedModelId ?? '',
+          } : {}),
+        };
         this.rememberModelWindows(id, resolved, fingerprint);
         const enriched = this.withKnownContextWindows(id, resolved);
         if (id !== NATIVE_HARNESS && this.options.probeCache) {

@@ -21,7 +21,7 @@ import { assessShellCommand } from '../tools/shell-tool.ts';
 import { resolveHarnessExecutable } from './harnesses/registry.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
 import { object, string } from './harnesses/types.ts';
-import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessUsage } from './harnesses/types.ts';
+import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, HarnessUsage } from './harnesses/types.ts';
 import type { IslandBridge } from './island-bridge.ts';
 import { buildMemoryContext } from './memory-context.ts';
 import { PausableTimeout } from './pausable-timeout.ts';
@@ -32,6 +32,7 @@ import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts
 import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from './worker-approval.ts';
 import { bindValidationGrantsToRoot, matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
 import { isNpmProjectAction, npmProjectActionContext } from '../tools/project-actions.ts';
+import type { SharedModelRouter, SharedModelLease } from './shared-model-router.ts';
 
 export interface OrchestratorContext {
   sessionId: string;
@@ -78,6 +79,7 @@ type Work = {
   repo: string | null;
   captureWorkspaceDiff?: boolean;
   executablePath?: string;
+  providerId?: string;
   controller: AbortController;
   detachParentAbort?: () => void;
   reasoning?: ReasoningLevel;
@@ -109,6 +111,7 @@ interface Options {
   workerAbortGraceMs?: number;
   /** 后台 Worker 的审批等待上限，0 表示挂起到用户处理或运行被中止。 */
   workerApprovalTimeoutMs?: number;
+  sharedModels?: SharedModelRouter;
   isMasterActive(context: OrchestratorContext): boolean;
   onTaskRunning?(task: AgentTaskRecord): void;
   onTaskTrace?(task: AgentTaskRecord, trace: WorkflowTraceEntry, output?: string): void;
@@ -269,9 +272,14 @@ export class OrchestratorEngine {
     return task;
   }
 
-  dispatchTask(ctx: OrchestratorContext, raw: DispatchInput, authorization?: { validationGrants?: readonly WorkerValidationGrant[] }) {
+  dispatchTask(ctx: OrchestratorContext, raw: DispatchInput, authorization?: {
+    validationGrants?: readonly WorkerValidationGrant[];
+    /** 仅由服务器侧冻结的编排计划传入，不能从派单工具参数设置。 */
+    modelConnectionId?: string;
+  }) {
     this.assertMaster(ctx);
-    const { workerHarness, role, taskPrompt, mode, modelId, useWorktree, reasoning } = dispatchTaskSchema.parse(raw);
+    const { workerHarness, role, taskPrompt, mode, modelId: requestedModelId, useWorktree, reasoning } = dispatchTaskSchema.parse(raw);
+    let modelId = requestedModelId;
     const adapter = this.options.registry.get(workerHarness);
     const session = this.store.session(ctx.sessionId);
     const { rootPath } = this.store.workspace(session.workspaceId);
@@ -279,6 +287,10 @@ export class OrchestratorEngine {
     const repo = mode === 'workspace_write' && useWorktree !== false && session.workspaceKind === 'coding'
       ? detectGitRepo(rootPath) : null;
     const config = this.store.harnessConfig(workerHarness);
+    const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
+    const providerId = workerHarness === NATIVE_HARNESS ? undefined
+      : authorization?.modelConnectionId ?? sharedConfig?.sharedConnectionId;
+    if (providerId && !modelId && sharedConfig?.sharedConnectionId === providerId) modelId = sharedConfig.sharedModelId;
     const executablePath = workerHarness !== NATIVE_HARNESS
       ? resolveHarnessExecutable(workerHarness, config) : undefined;
     if (workerHarness !== NATIVE_HARNESS && !executablePath) throw new ApiError(40001, '未找到 Worker 引擎程序，请检查引擎设置');
@@ -292,6 +304,7 @@ export class OrchestratorEngine {
     });
     const controller = new AbortController();
     const work: Work = { task, session, cwd, workspaceRoot: rootPath, repo, adapter, executablePath: executablePath ?? undefined,
+      providerId,
       captureWorkspaceDiff: ctx.captureWorkspaceDiff, reasoning,
       validationGrants: authorization?.validationGrants ? [...authorization.validationGrants] : undefined,
       releaseAdapter: adapter.kind === 'acp' ? this.options.registry.retain(adapter) : undefined,
@@ -590,12 +603,12 @@ export class OrchestratorEngine {
           ] : []),
         ].join('\n');
       })();
-      const run = () => work.adapter.run({
+      const request: HarnessTurnRequest = {
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
         worker: { taskId: id, role, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath), approvalTimeoutMs: workerApprovalTimeoutMs,
           validationGrants: [...(work.validationGrants ?? [])] },
-        modelId: modelId || undefined, executablePath: work.executablePath,
+        modelId: modelId || undefined, providerId: work.providerId, executablePath: work.executablePath,
         reasoning: work.reasoning,
         systemAppend: ['你是独立 Worker，角色为「' + role + '」。仅执行本任务，完成后汇报结果。' +
           (mode === 'read_only'
@@ -606,7 +619,21 @@ export class OrchestratorEngine {
           validationGuidance,
           work.task.workerHarness !== NATIVE_HARNESS && buildMemoryContext(this.store, work.session.workspaceId),
         ].filter(Boolean).join('\n\n'),
-      }, callbacks);
+      };
+      const run = async () => {
+        let modelLease: SharedModelLease | undefined;
+        try {
+          if (work.providerId) {
+            if (!this.options.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
+            modelLease = await this.options.sharedModels.issue(work.adapter.id, work.providerId, request.modelId);
+            request.modelRoute = modelLease;
+          }
+          await work.adapter.run(request, callbacks);
+        } finally {
+          if (modelLease) this.options.sharedModels?.revoke(modelLease);
+          delete request.modelRoute;
+        }
+      };
       const external = workerHarness !== NATIVE_HARNESS;
       const runWithUsage = async () => {
         if (external) this.options.usage?.before({ sessionId, turnId }, 'worker');

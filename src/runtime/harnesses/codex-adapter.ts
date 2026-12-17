@@ -9,7 +9,7 @@ import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './regi
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
 import type { HarnessUsage, HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
 
-type CodexProcessFactory = (executable: string) => ChildProcessWithoutNullStreams;
+type CodexProcessFactory = (executable: string, options?: { env?: NodeJS.ProcessEnv }) => ChildProcessWithoutNullStreams;
 const turnTimeoutMs = 25 * 60_000;
 type Item = Record<string, unknown>;
 type ActiveTurn = {
@@ -88,29 +88,48 @@ class CodexConnection {
     };
   }
 
-  async run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
+  async run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks, routeEnvKey?: string) {
     const { cwd, modelId, externalSessionId, signal } = request;
     await this.waitForReady(signal);
     signal.throwIfAborted();
     const method = externalSessionId ? 'thread/resume' : 'thread/start';
     const worker = (request.depth ?? 0) > 0 ? request.worker ?? { mode: 'read_only' as const, hasWorkspace: true } : undefined;
     const mcp = !worker ? request.mcpServers?.[ORCHESTRATOR_MCP_NAME] : undefined;
-    const config = mcp ? { mcp_servers: { [ORCHESTRATOR_MCP_NAME]: {
+    const route = request.modelRoute;
+    if (route && route.protocol !== 'openai-responses') {
+      throw new ApiError(40001, 'Codex 需要 OpenAI Responses 协议连接');
+    }
+    const routeBaseUrl = route?.baseUrl.replace(/\/+$/u, '') ?? '';
+    const providerBaseUrl = routeBaseUrl
+      ? routeBaseUrl.endsWith('/v1') ? routeBaseUrl : routeBaseUrl + '/v1'
+      : '';
+    const routeConfig = route ? {
+      model_provider: 'creaone_shared',
+      model: route.modelId,
+      model_providers: { creaone_shared: {
+        name: 'CreaOne 共享模型', base_url: providerBaseUrl, wire_api: 'responses',
+        env_key: routeEnvKey!, requires_openai_auth: false,
+      } },
+    } : {};
+    const baseMcp = mcp ? { mcp_servers: { [ORCHESTRATOR_MCP_NAME]: {
       url: mcp.url, http_headers: mcp.headers, default_tools_approval_mode: 'approve', required: false, tool_timeout_sec: 130,
     } } } : worker ? await this.workerConfig(cwd, signal) : undefined;
+    const config = { ...(baseMcp ?? {}), ...routeConfig };
     const parameters = {
-      cwd, model: modelId || undefined, threadId: externalSessionId, sandbox: 'read-only',
+      cwd, model: (route?.modelId ?? modelId) || undefined, threadId: externalSessionId, sandbox: 'read-only',
       approvalPolicy: worker?.mode === 'read_only' ? 'never' : 'on-request',
       ...(worker && { approvalsReviewer: 'user', ephemeral: true }),
     };
     let response: unknown;
     let orchestratorMcp = Boolean(mcp);
     try {
-      response = await this.rpc.request(method, { ...parameters, config }, signal);
+      response = await this.rpc.request(method, { ...parameters, ...(Object.keys(config).length ? { config } : {}) }, signal);
     } catch (error) {
       if (!mcp || signal.aborted || !this.alive) throw error;
       orchestratorMcp = false;
-      response = await this.rpc.request(method, parameters, signal);
+      response = await this.rpc.request(method, {
+        ...parameters, ...(route ? { config: routeConfig } : {}),
+      }, signal);
     }
     const thread = object(object(response).thread);
     const threadId = string(thread.id);
@@ -149,7 +168,7 @@ class CodexConnection {
     signal.addEventListener('abort', abort, { once: true });
     try {
       const start = this.rpc.request('turn/start', {
-        threadId, input: [{ type: 'text', text: turnPrompt(request), text_elements: [] }], model: modelId || undefined,
+        threadId, input: [{ type: 'text', text: turnPrompt(request), text_elements: [] }], model: (route?.modelId ?? modelId) || undefined,
       }).then(value => {
         const remote = object(object(value).turn);
         turn.remoteId = string(remote.id) || turn.remoteId;
@@ -316,7 +335,7 @@ export class CodexAdapter implements HarnessAdapter {
   private stopped = false;
   private readonly isolated = new Set<CodexConnection>();
 
-  constructor(spawn: CodexProcessFactory = executable => spawnCliProcess(executable, ['app-server'])) {
+  constructor(spawn: CodexProcessFactory = (executable, options) => spawnCliProcess(executable, ['app-server'], options)) {
     this.spawn = spawn;
   }
 
@@ -360,6 +379,22 @@ export class CodexAdapter implements HarnessAdapter {
 
   async run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
     if (!request.executablePath) throw new ApiError(40001, '未找到 Codex 可执行文件，请检查引擎设置');
+    if (request.modelRoute) {
+      if (request.modelRoute.protocol !== 'openai-responses') {
+        throw new ApiError(40001, 'Codex 需要 OpenAI Responses 协议连接');
+      }
+      if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
+      const env: NodeJS.ProcessEnv = { ...process.env, CREAONE_MODEL_TOKEN: request.modelRoute.token };
+      for (const name of ['OPENAI_API_KEY', 'CODEX_API_KEY']) delete env[name];
+      const connection = new CodexConnection(this.spawn(request.executablePath, { env }));
+      this.isolated.add(connection);
+      try { await connection.run(request, callbacks, 'CREAONE_MODEL_TOKEN'); }
+      finally {
+        this.isolated.delete(connection);
+        await connection.close();
+      }
+      return;
+    }
     if (request.mcpServers?.[ORCHESTRATOR_MCP_NAME] || (request.depth ?? 0) > 0) {
       if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
       // 已加载的线程续接时可能沿用旧 MCP 配置。进程随本轮结束，避免复用旧令牌。

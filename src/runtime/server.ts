@@ -12,7 +12,7 @@ import { resolveDeliverableWithJobs } from './deliverables.ts';
 import { listenLoopback } from '../platform/loopback.ts';
 import { dataHome, fileInfo, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
 import {
-  agentConfigPatchSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
+  agentConfigPatchSchema, agentModelConnectionSchema, agentModelConnectionTestSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
   checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, desktopConfigPatchSchema, emptyBodySchema, mergeTaskSchema,
   previewTicketsSchema, revertCheckpointSchema, saveWorkspaceProjectActionsSchema, setModelContextWindowSchema,
   maxAttachmentFileBytes, NATIVE_HARNESS, orchestrationPreflightSchema, orchestrationProfilePatchSchema, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
@@ -53,6 +53,7 @@ import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { scanSkills } from '../tools/skill-scanner.ts';
 import { TaskUsageTracker } from './task-usage.ts';
 import { MessageQueues } from './message-queue.ts';
+import { startLocalModelRelay } from './local-model-relay.ts';
 import { AgentLoop } from './agent-loop.ts';
 import { AttachmentStore } from './attachments.ts';
 import { BrowserManager } from './browser-manager.ts';
@@ -74,6 +75,7 @@ import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
 import { SessionHostTools } from './session-host-tools.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
+import { SharedModelRouter } from './shared-model-router.ts';
 import { checkUpdate } from './updater.ts';
 import type { UpdateFetcher } from './updater.ts';
 import { ORCHESTRATION_PRESETS, WorkflowPipelineEngine } from './workflow-pipeline.ts';
@@ -293,6 +295,8 @@ export async function startRuntime({
   mkdirSync(home, { recursive: true, mode: 0o700 });
   home = realpathSync.native(home);
   const store = new Store(home);
+  const modelRelay = await startLocalModelRelay();
+  const sharedModels = new SharedModelRouter(store, host, modelRelay);
   const jobs = new DatabaseJobs(home);
   const largePreviewCache = new Map<string, boolean>();
   function isLargePreview(sessionId: string, kind: 'args' | 'output' | 'diff' | 'table', id: string, query: string) {
@@ -427,6 +431,8 @@ export async function startRuntime({
   const registry = new HarnessRegistry(
     [native, ...externalHarnesses, ...Object.values(store.customAcpHarnesses()).map(acpAdapter)], id => store.harnessConfig(id) ?? {},
     {
+      sharedModelReady: (id, config) => Boolean(config.sharedConnectionId && config.sharedModelId &&
+        sharedModels.canUse(id, config.sharedConnectionId, config.sharedModelId)),
       probeCache: {
         get: id => storedHarnessProbes[id],
         set: (id, record) => {
@@ -505,6 +511,7 @@ export async function startRuntime({
   const titles = new SessionTitleService({ store, models, publish: publishTurn, signal: shutdown.signal });
   const orchestrator: OrchestratorEngine = new OrchestratorEngine({
     store, registry, checkpoints, gate, usage: taskUsage, publish: publishAll, home, island,
+    sharedModels,
     ...(Number(process.env.CREAONE_WORKER_TIMEOUT_MS) > 0 ? { workerTimeoutMs: Number(process.env.CREAONE_WORKER_TIMEOUT_MS) } : {}),
     ...(Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) > 0 ? { workerIdleTimeoutMs: Number(process.env.CREAONE_WORKER_IDLE_TIMEOUT_MS) } : {}),
     isMasterActive: context => agent.isMasterActive(context) ||
@@ -522,6 +529,7 @@ export async function startRuntime({
     orchestrator, context => agent.isMasterActive(context), sessionHostTools);
   const agent: SessionRouter = new SessionRouter({
     store, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
+    sharedModels,
     onSettled(id) {
       if (!shutdown.signal.aborted) queues.advance(id);
     },
@@ -1577,6 +1585,30 @@ export async function startRuntime({
       }
     }
 
+    if (resource === 'agent-model-connections') {
+      if (count === 1 && method === 'GET') return send(res, sharedModels.publicConnections());
+      if (count === 1 && method === 'POST') {
+        const input = await readBody(req, agentModelConnectionSchema);
+        store.provider(input.providerId);
+        const saved = store.saveAgentModelConnection(input);
+        return send(res, sharedModels.publicConnections().find(connection => connection.id === saved.id));
+      }
+      if (count === 2 && id && method === 'PUT') {
+        const input = await readBody(req, agentModelConnectionSchema);
+        store.provider(input.providerId);
+        const saved = store.saveAgentModelConnection(input, id);
+        return send(res, sharedModels.publicConnections().find(connection => connection.id === saved.id));
+      }
+      if (count === 2 && id && method === 'DELETE') {
+        store.deleteAgentModelConnection(id);
+        return send(res, { deleted: true });
+      }
+      if (count === 3 && id && action === 'test' && method === 'POST') {
+        const { modelId } = await readBody(req, agentModelConnectionTestSchema);
+        return send(res, await sharedModels.test(id, modelId, shutdown.signal));
+      }
+    }
+
     if (resource === 'magpie' && count === 2) {
       if (id === 'status' && method === 'GET') {
         return send(res, await magpie.status(url.searchParams.get('refresh') === '1'));
@@ -1693,7 +1725,7 @@ export async function startRuntime({
   } catch (error) {
     island.close();
     await pipeline.close();
-    await Promise.allSettled([magpie.close(), orchestratorMcp.close(), agent.close(), mcp.close(), browser.close()]);
+    await Promise.allSettled([magpie.close(), orchestratorMcp.close(), agent.close(), mcp.close(), browser.close(), modelRelay.close()]);
     store.close();
     throw error;
   }
@@ -1830,6 +1862,7 @@ export async function startRuntime({
             orchestratorMcp.close(),
             mcp.close(),
             browser.close(),
+            modelRelay.close(),
             ...requests,
           ]);
           await closed;

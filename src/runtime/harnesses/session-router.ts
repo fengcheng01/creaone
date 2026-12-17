@@ -31,6 +31,7 @@ import type { HarnessRegistry } from './registry.ts';
 import { turnPrompt } from './types.ts';
 import type { HarnessAdapter, HarnessSteer, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, TurnSignal } from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
+import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 
 const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
 const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务，并调用 read_session_history 回查当前会话。' +
@@ -66,6 +67,7 @@ export class SessionRouter {
   private readonly orchestratorMcp?: OrchestratorMcpServer;
   private readonly attachments?: AttachmentStore;
   private readonly titles: SessionTitleService;
+  private readonly sharedModels?: SharedModelRouter;
   private readonly onSettled?: (id: string) => void;
   readonly gate: PermissionGate;
 
@@ -74,6 +76,7 @@ export class SessionRouter {
     snapshots: Snapshots; gate: PermissionGate; publish: Publish;
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
     titles?: SessionTitleService; onSettled?: (id: string) => void;
+    sharedModels?: SharedModelRouter;
   }) {
     this.onSettled = options.onSettled;
     this.store = options.store;
@@ -87,6 +90,7 @@ export class SessionRouter {
     this.orchestratorMcp = options.orchestratorMcp;
     this.attachments = options.attachments;
     this.titles = options.titles ?? new SessionTitleService({ store: options.store, publish: options.publish, signal: this.shutdown.signal });
+    this.sharedModels = options.sharedModels;
   }
 
   isActive(id: string) {
@@ -206,29 +210,31 @@ export class SessionRouter {
 
   private switching(session: Session, target: HarnessId, modelId: string, history: HistoryEvent[],
     handoffMode = this.handoff.mode(session, this.binding(session.id, target, history), history),
-    receiverChanged = false): HarnessSwitchedPayload | undefined {
+    receiverChanged = false, providerId?: string): HarnessSwitchedPayload | undefined {
     const fromHarness = session.activeHarness ?? NATIVE_HARNESS;
     if (fromHarness === target && !receiverChanged) return;
     return {
       sessionId: session.id, fromHarness, toHarness: target, modelId,
+      providerId: providerId ?? '',
       handoffMode,
       ...(receiverChanged ? { receiverChanged: true as const } : {}),
     };
   }
 
-  private receiverChanged(id: string, harness: HarnessId) {
+  private receiverChanged(id: string, harness: HarnessId, routeId = '') {
     const current = this.store.harnessBinding(id, harness);
-    return Boolean(current && current.receiverVersion !== this.store.harnessReceiverVersion(harness));
+    return Boolean(current && (current.receiverVersion !== this.store.harnessReceiverVersion(harness) ||
+      (current.routeId || '') !== routeId));
   }
 
-  private binding(id: string, harness: HarnessId, history: HistoryEvent[]) {
+  private binding(id: string, harness: HarnessId, history: HistoryEvent[], routeId = '') {
     const current = this.store.harnessBinding(id, harness);
     const receiverVersion = this.store.harnessReceiverVersion(harness);
-    if (current) return current.receiverVersion === receiverVersion ? current : undefined;
+    if (current) return current.receiverVersion === receiverVersion && (current.routeId || '') === routeId ? current : undefined;
     if (harness !== NATIVE_HARNESS || !history.some(event => event.type === 'user_message')) return undefined;
     // 旧版会话的内置历史直接从事件重建，无需再作为交接文本注入一次。
     if (!this.store.hasExternalTurnStarted(id)) {
-      return { externalSessionId: id, lastSyncedSeq: history.at(-1)!.seq, receiverVersion };
+      return { externalSessionId: id, lastSyncedSeq: history.at(-1)!.seq, receiverVersion, routeId };
     }
   }
 
@@ -245,10 +251,15 @@ export class SessionRouter {
   handoffOptions(id: string): SessionHandoffOption[] {
     const session = this.store.session(id);
     const history = this.store.conversationEvents(id);
-    return this.registry.ids().map(harnessId => ({
-      harnessId,
-      mode: this.handoff.mode(session, this.binding(id, harnessId, history), history),
-    }));
+    return this.registry.ids().map(harnessId => {
+      const routeId = harnessId === (session.activeHarness ?? NATIVE_HARNESS) && harnessId !== NATIVE_HARNESS
+        ? (() => {
+            const connectionId = this.store.sessionProvider(id);
+            return connectionId ? this.sharedModels?.routeIdentity(connectionId || '', session.activeModel || '') ?? '' : '';
+          })()
+        : '';
+      return { harnessId, mode: this.handoff.mode(session, this.binding(id, harnessId, history, routeId), history) };
+    });
   }
 
   switchHarness(id: string, input: SwitchSessionHarnessInput): SwitchSessionHarnessResult {
@@ -257,14 +268,31 @@ export class SessionRouter {
     this.registry.get(input.harnessId);
     const current = input.harnessId === session.activeHarness;
     const config = this.store.harnessConfig(input.harnessId);
+    const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
     let modelId = input.modelId ?? (input.providerId ? '' : current ? session.activeModel || config?.defaultModel : config?.defaultModel) ?? '';
-    let providerId = input.harnessId === NATIVE_HARNESS ? input.providerId ?? (current && !input.modelId ? this.store.sessionProvider(id) : undefined) : undefined;
+    let providerId = input.harnessId === NATIVE_HARNESS
+      ? input.providerId ?? (current && !input.modelId ? this.store.sessionProvider(id) : undefined)
+      : input.modelSource === 'native' ? undefined
+      : input.providerId ?? (current && input.modelSource !== 'creaone' &&
+          (!input.modelId || input.modelId === session.activeModel)
+          ? this.store.sessionProvider(id) : sharedConfig?.sharedConnectionId);
     if (input.harnessId === NATIVE_HARNESS && (input.modelId || input.providerId)) {
       const selection = this.native.select(providerId, modelId || undefined);
       modelId = selection.id;
       providerId = selection.provider.id;
+    } else if (input.harnessId !== NATIVE_HARNESS && providerId && !modelId) {
+      modelId = sharedConfig?.sharedConnectionId === providerId ? sharedConfig.sharedModelId ?? '' : '';
+    } else if (input.harnessId !== NATIVE_HARNESS && !providerId) {
+      modelId = input.modelId ?? (input.modelSource === 'native' ? config?.defaultModel : current ? session.activeModel : config?.defaultModel) ?? '';
     }
-    const event = this.switching(session, input.harnessId, modelId, this.store.conversationEvents(id));
+    const history = this.store.conversationEvents(id);
+    const routeId = input.harnessId !== NATIVE_HARNESS && providerId
+      ? this.sharedModels?.routeIdentity(providerId, modelId) ?? `unavailable:${providerId}:${modelId}` : '';
+    const binding = this.binding(id, input.harnessId, history, routeId);
+    const receiverChanged = input.harnessId === (session.activeHarness ?? NATIVE_HARNESS) &&
+      this.receiverChanged(id, input.harnessId, routeId);
+    const event = this.switching(session, input.harnessId, modelId, history,
+      this.handoff.mode(session, binding, history), receiverChanged, providerId);
     const next = this.store.transaction(() => this.saveSelection(session, input.harnessId, modelId, providerId, event));
     if (event) this.publish('harness_switched', event);
     return { session: next, switched: Boolean(event), fromHarness: session.activeHarness ?? NATIVE_HARNESS, toHarness: input.harnessId };
@@ -276,6 +304,7 @@ export class SessionRouter {
     const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
     const adapter = this.registry.get(target);
     const config = this.store.harnessConfig(target);
+    const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
     const same = target === session.activeHarness;
     let modelId = input.modelId ?? (input.providerId ? '' : same ? session.activeModel || config?.defaultModel : config?.defaultModel) ?? '';
     let providerId: string | undefined;
@@ -283,6 +312,14 @@ export class SessionRouter {
       const selected = this.native.select(input.providerId ?? (same && !input.modelId ? this.store.sessionProvider(id) : undefined), modelId || undefined);
       modelId = selected.id;
       providerId = selected.provider.id;
+    } else {
+      providerId = input.modelSource === 'native' ? undefined
+        : input.providerId ?? (same && input.modelSource !== 'creaone' &&
+            (!input.modelId || input.modelId === session.activeModel)
+            ? this.store.sessionProvider(id) : sharedConfig?.sharedConnectionId);
+      if (providerId && !modelId) modelId = sharedConfig?.sharedConnectionId === providerId ? sharedConfig.sharedModelId ?? '' : '';
+      if (!providerId) modelId = input.modelId ??
+        (input.modelSource === 'native' ? config?.defaultModel : same ? session.activeModel : config?.defaultModel) ?? '';
     }
     const { rootPath } = this.store.workspace(session.workspaceId);
     const repo = session.workspaceKind === 'coding' && rootPath ? detectGitRepo(rootPath) : null;
@@ -292,15 +329,20 @@ export class SessionRouter {
     if (pendingWorkspaceWrites.length) {
       throw new ApiError(40901, '仍有可写后台任务在执行，请等待完成或停止后再发送新消息');
     }
+    const external = target !== NATIVE_HARNESS;
     const history = this.store.conversationEvents(id);
-    const receiverChanged = target === (session.activeHarness ?? NATIVE_HARNESS) && this.receiverChanged(id, target);
-    const binding = this.binding(id, target, history);
+    const routeId = external && providerId
+      ? this.sharedModels?.routeIdentity(providerId, modelId) ?? `unavailable:${providerId}:${modelId}` : '';
+    const receiverChanged = target === (session.activeHarness ?? NATIVE_HARNESS) && this.receiverChanged(id, target, routeId);
+    const binding = this.binding(id, target, history, routeId);
     const controller = new AbortController();
     const turnId = randomUUID();
     const cwd = rootPath ?? hostHomeDirectory();
-    const external = target !== NATIVE_HARNESS;
     const executablePath = external ? resolveHarnessExecutable(target, config) : null;
     if (external && !executablePath) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
+    if (external && providerId && !this.sharedModels?.canUse(target, providerId, modelId)) {
+      throw new ApiError(40901, '当前 CreaOne 模型连接已失效或与引擎协议不兼容，请重新选择模型来源');
+    }
 
     const pendingSelections = this.store.pendingHandoffSelections(id, target);
     const selectedInputs: AttachmentInput[] = [];
@@ -366,7 +408,11 @@ export class SessionRouter {
     const plannedMode = this.handoff.mode(session, binding, history);
     let workflowOrigins: WorkflowReportOrigin[] | undefined;
     const origins = () => workflowOrigins ??= this.workflowReportOrigins(id);
-    const targetModel = this.registry.modelContextWindow(target, modelId || undefined, providerId);
+    const sharedWindow = external && providerId && modelId
+      ? this.sharedModels?.contextWindow(providerId, modelId) : undefined;
+    const targetModel = sharedWindow
+      ? { modelId, tokens: sharedWindow }
+      : this.registry.modelContextWindow(target, modelId || undefined, providerId);
     const contextWindow = targetModel?.tokens;
     const targetStats = session.activeHarness === target ? session.stats : session.stats.otherContexts?.[target];
     const planningSession: Session = input.scene ? { ...session, scene: input.scene } : session;
@@ -407,7 +453,7 @@ export class SessionRouter {
     }
     const needsFallbackHandoff = adapter.kind === 'acp' && Boolean(binding?.externalSessionId) && !contextFallback;
     const fallbackRequiresHandoff = needsFallbackHandoff && fullHandoffBytes === 0;
-    const event = this.switching(session, target, modelId, history, actualMode, receiverChanged);
+    const event = this.switching(session, target, modelId, history, actualMode, receiverChanged, providerId);
     // 内置引擎恒有 read_session_history；外部引擎须支持注入 MCP 才提示按序号回查，ACP 要到建会话后才知道，不提示。
     const historyLookup = !external ||
       (adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp));
@@ -489,6 +535,7 @@ export class SessionRouter {
     const request: HarnessTurnRequest = {
       sessionId: id, turnId, cwd, input: turnInput,
       modelId, executablePath: executablePath ?? undefined, signal: controller.signal,
+      providerId: providerId ?? undefined,
       externalSessionId,
       depth: 0,
     };
@@ -496,6 +543,7 @@ export class SessionRouter {
     const synchronize = (externalSessionId: string) => this.store.saveHarnessBinding(id, target, {
       externalSessionId, lastSyncedSeq: this.store.latestEventSeq(id),
       receiverVersion: this.store.harnessReceiverVersion(target),
+      routeId: request.modelRoute?.identity ?? routeId,
     });
     const effectiveScene = input.scene ?? session.scene;
     const effectivePermissionMode = input.permissionMode ?? session.permissionMode;
@@ -742,9 +790,17 @@ export class SessionRouter {
       const run = async () => {
         meter.begin(turnPrompt(request), request.externalSessionId ? session.stats.lastContextTokens : 0);
         publishMetrics(true);
+        let modelLease: SharedModelLease | undefined;
         try {
+          if (request.providerId) {
+            if (!this.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
+            modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId);
+            request.modelRoute = modelLease;
+          }
           await adapter.run(request, callbacks);
         } finally {
+          if (modelLease) this.sharedModels?.revoke(modelLease);
+          delete request.modelRoute;
           // 任务用量仅计入引擎实际报告的数据，估计值只用于会话状态栏。
           const usage = meter.reportedUsage();
           if (usage.inputTokens !== undefined || usage.outputTokens !== undefined) taskUsage?.record(scope, 'external', usage);

@@ -79,18 +79,23 @@ export function syncGraphWithProfile(graph: WorkflowGraphRecord, profile: Orches
   for (const role of orchestrationRoles) {
     const node = workflowRoleNode(graph, role);
     if (!node) continue;
-    const { harnessId, modelId, extraPrompt, reasoning } = profile.roles[role];
-    settings.set(node, { harnessId, modelId, prompt: extraPrompt, ...(reasoning ? { reasoning } : {}),
+    const { harnessId, modelId, sharedConnectionId, extraPrompt, reasoning } = profile.roles[role];
+    settings.set(node, { harnessId, modelId, sharedConnectionId: sharedConnectionId || '', prompt: extraPrompt, ...(reasoning ? { reasoning } : {}),
       ...(role === 'reviewer' && { maxRounds: profile.maxReviewRounds }) });
   }
   return { ...graph, nodes: graph.nodes.map(node => {
     if (graph.execution && node.role === 'custom') {
-      const { harnessId, modelId, reasoning } = profile.roles.reviewer;
-      return { ...node, harnessId, modelId, reasoning };
+      const { harnessId, modelId, sharedConnectionId, reasoning } = profile.roles.reviewer;
+      const next = { ...node, harnessId, modelId, ...(sharedConnectionId ? { sharedConnectionId } : {}), reasoning };
+      if (!sharedConnectionId) delete next.sharedConnectionId;
+      return next;
     }
     if (node === gate) return { ...node, requireApproval: profile.requirePlanApproval };
     const config = settings.get(node);
-    return config ? { ...node, ...config } : node;
+    if (!config) return node;
+    const next = { ...node, ...config };
+    if (!next.sharedConnectionId) delete next.sharedConnectionId;
+    return next;
   }) };
 }
 
@@ -99,7 +104,8 @@ export function extractProfilePatchFromGraph(graph: WorkflowGraphRecord, current
     presetId: graph.presetId ?? graph.id,
     roles: mapOrchestrationRoles(role => {
       const node = workflowRoleNode(graph, role);
-      return node ? { harnessId: node.harnessId, modelId: node.modelId, extraPrompt: node.prompt ?? '',
+      return node ? { harnessId: node.harnessId, modelId: node.modelId,
+        ...(node.sharedConnectionId ? { sharedConnectionId: node.sharedConnectionId } : {}), extraPrompt: node.prompt ?? '',
         ...(node.reasoning ? { reasoning: node.reasoning } : {}) } : currentProfile.roles[role];
     }),
     requirePlanApproval: workflowControlNode(graph, 'gate')?.requireApproval ?? currentProfile.requirePlanApproval,

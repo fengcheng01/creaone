@@ -7,7 +7,7 @@ import {
   PERSONAL_WORKSPACE_ID, reviewChecklistSchema, schemas, updateConfigSchema, workflowGraphsStateSchema,
 } from '../shared/contract.ts';
 import type {
-  AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent, HistoryPage,
+  AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent, HistoryPage,
   HarnessInfo, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
@@ -107,7 +107,7 @@ const workspaceColumns = 'id, name, kind, root_path AS rootPath, last_opened_at 
 const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspaceName, w.kind AS workspaceKind, s.scene, s.title, ' +
   's.permission_mode AS permissionMode, s.updated_at AS updatedAt, s.summary_text AS summaryText, ' +
   's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson, ' +
-  's.active_harness AS activeHarness, s.active_model AS activeModel';
+  's.active_harness AS activeHarness, s.active_model AS activeModel, s.active_provider AS activeProvider';
 const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id';
 const memoryColumns = 'id, scope, workspace_id AS workspaceId, title, content, enabled, pinned, updated_at AS updatedAt';
 type MemoryRow = Omit<Memory, 'enabled' | 'pinned'> & { enabled: number; pinned: number };
@@ -131,6 +131,7 @@ export type SessionHarnessBinding = {
   externalSessionId: string | null;
   lastSyncedSeq: number;
   receiverVersion: number;
+  routeId?: string;
 };
 export type StoredHandoffSelection = SessionHandoffSelection & { payload: Record<string, unknown> };
 type HandoffSelectionRow = Omit<StoredHandoffSelection, 'payload'> & { payloadJson: string };
@@ -408,18 +409,25 @@ export class Store extends DatabaseConnection {
     return this.get<{ providerId: string }>('SELECT active_provider AS providerId FROM sessions WHERE id=?', id)?.providerId || undefined;
   }
 
-  harnessBinding(sessionId: string, harnessId: HarnessId) {
-    return this.get<SessionHarnessBinding>('SELECT external_session_id AS externalSessionId, last_synced_seq AS lastSyncedSeq, ' +
-      'receiver_version AS receiverVersion ' +
+  harnessBinding(sessionId: string, harnessId: HarnessId): SessionHarnessBinding | undefined {
+    const row = this.get<Required<SessionHarnessBinding>>(
+      'SELECT external_session_id AS externalSessionId, last_synced_seq AS lastSyncedSeq, ' +
+      'receiver_version AS receiverVersion, route_id AS routeId ' +
       'FROM session_harness_bindings WHERE session_id=? AND harness_id=?', sessionId, harnessId);
+    if (!row || !row.routeId) return row ? {
+      externalSessionId: row.externalSessionId,
+      lastSyncedSeq: row.lastSyncedSeq,
+      receiverVersion: row.receiverVersion,
+    } : undefined;
+    return row;
   }
 
   saveHarnessBinding(sessionId: string, harnessId: HarnessId, binding: SessionHarnessBinding) {
     this.run('INSERT INTO session_harness_bindings ' +
-      '(session_id,harness_id,external_session_id,last_synced_seq,updated_at,receiver_version) VALUES (?,?,?,?,?,?) ' +
+      '(session_id,harness_id,external_session_id,last_synced_seq,updated_at,receiver_version,route_id) VALUES (?,?,?,?,?,?,?) ' +
       'ON CONFLICT(session_id,harness_id) DO UPDATE SET external_session_id=excluded.external_session_id, ' +
-      'last_synced_seq=excluded.last_synced_seq, updated_at=excluded.updated_at, receiver_version=excluded.receiver_version',
-      sessionId, harnessId, binding.externalSessionId, binding.lastSyncedSeq, now(), binding.receiverVersion);
+      'last_synced_seq=excluded.last_synced_seq, updated_at=excluded.updated_at, receiver_version=excluded.receiver_version, route_id=excluded.route_id',
+      sessionId, harnessId, binding.externalSessionId, binding.lastSyncedSeq, now(), binding.receiverVersion, binding.routeId ?? '');
   }
 
   private handoffSelectionValue({ payloadJson, ...row }: HandoffSelectionRow): StoredHandoffSelection {
@@ -519,6 +527,47 @@ export class Store extends DatabaseConnection {
     return (id.startsWith('acp-') ? this.customAcpHarnesses()[id] : undefined) ?? this.harnessConfigs()[id];
   }
 
+  agentModelConnections(): AgentModelConnection[] {
+    const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='agent_model_connections'");
+    if (!row) return [];
+    try {
+      const parsed = JSON.parse(row.value) as unknown;
+      return Array.isArray(parsed) ? parsed as AgentModelConnection[] : [];
+    } catch {
+      return [];
+    }
+  }
+
+  agentModelConnection(id: string) {
+    return this.agentModelConnections().find(connection => connection.id === id);
+  }
+
+  saveAgentModelConnection(input: AgentModelConnectionInput, fixedId?: string) {
+    const connections = this.agentModelConnections();
+    const id = fixedId ?? randomUUID();
+    const previous = connections.find(connection => connection.id === id);
+    if (fixedId && !previous) throw new ApiError(40401, 'Agent 模型连接不存在');
+    const sameRoute = previous && previous.providerId === input.providerId && previous.protocol === input.protocol &&
+      previous.baseUrl === input.baseUrl && previous.authMode === input.authMode;
+    const next: AgentModelConnection = { ...input, id, revision: sameRoute ? previous.revision : randomUUID() };
+    const saved = previous
+      ? connections.map(connection => connection.id === id ? next : connection)
+      : [...connections, next];
+    this.saveAgentModelConnections(saved);
+    return next;
+  }
+
+  deleteAgentModelConnection(id: string) {
+    const connections = this.agentModelConnections();
+    if (!connections.some(connection => connection.id === id)) throw new ApiError(40401, 'Agent 模型连接不存在');
+    this.saveAgentModelConnections(connections.filter(connection => connection.id !== id));
+  }
+
+  private saveAgentModelConnections(connections: AgentModelConnection[]) {
+    this.run("INSERT INTO app_settings VALUES ('agent_model_connections',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify(connections));
+  }
+
   harnessProbes(): Record<string, StoredHarnessProbe> {
     const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='harness_probe_cache'");
     if (!row) return {};
@@ -536,9 +585,12 @@ export class Store extends DatabaseConnection {
       JSON.stringify(records));
   }
 
-  saveHarnessConfig(id: HarnessId, patch: Pick<UpdateHarnessConfigInput, 'executablePath' | 'defaultModel'>) {
+  saveHarnessConfig(id: HarnessId, patch: Pick<UpdateHarnessConfigInput,
+    'executablePath' | 'defaultModel' | 'sharedConnectionId' | 'sharedModelId'>) {
     const configs = this.harnessConfigs();
     const config = { ...configs[id], ...patch };
+    if (config.sharedConnectionId === '') delete config.sharedConnectionId;
+    if (config.sharedModelId === '') delete config.sharedModelId;
     this.run("INSERT INTO app_settings VALUES ('harness_configs',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
       JSON.stringify({ ...configs, [id]: config }));
     return config;
@@ -764,11 +816,19 @@ export class Store extends DatabaseConnection {
       const preset = patch.presetId !== current.presetId && ORCHESTRATION_PRESETS.find(item => item.id === patch.presetId);
       const baseRoles = preset ? presetRoleConfigs(preset) : current.roles;
       const next = orchestrationProfileSchema.parse({
-        ...current, ...patch, roles: mapOrchestrationRoles(role => ({
-          ...baseRoles[role],
-          ...(roles?.[role]?.harnessId && roles[role].harnessId !== baseRoles[role].harnessId ? { modelId: '' } : {}),
-          ...roles?.[role],
-        })),
+        ...current, ...patch, roles: mapOrchestrationRoles(role => {
+          const rolePatch = roles?.[role];
+          const harnessChanged = Boolean(rolePatch?.harnessId && rolePatch.harnessId !== baseRoles[role].harnessId);
+          const nextRole = {
+            ...baseRoles[role],
+            ...(harnessChanged ? { modelId: '' } : {}),
+            ...rolePatch,
+          };
+          if (rolePatch?.sharedConnectionId === '' || (harnessChanged && rolePatch?.sharedConnectionId === undefined)) {
+            delete nextRole.sharedConnectionId;
+          }
+          return nextRole;
+        }),
       });
       const graph = this.findWorkflowGraph(state, state.activeGraphId);
       this.saveOrchestrationProfile(next);

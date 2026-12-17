@@ -265,6 +265,8 @@ export interface HarnessInfo {
   executablePath: string | null;
   configuredPath: string;
   defaultModel: string;
+  sharedConnectionId?: string;
+  sharedModelId?: string;
   reason: string | null;
   models: HarnessModelOption[];
   capabilities: HarnessCapabilities;
@@ -372,6 +374,8 @@ export const acpHarnessIdSchema = z.string().regex(/^acp-[a-z0-9][a-z0-9-]{1,40}
 export const updateHarnessConfigSchema = z.strictObject({
   executablePath: z.string().trim().max(4096).optional(),
   defaultModel: harnessDefaultModel.optional(),
+  sharedConnectionId: z.union([id, z.literal('')]).optional(),
+  sharedModelId: z.union([label, z.literal('')]).optional(),
   name: acpName.optional(),
   command: acpCommand.optional(),
   args: acpArgs.optional(),
@@ -398,6 +402,7 @@ export type CreateAcpHarnessInput = z.infer<typeof createAcpHarnessSchema>;
 export type DeleteAcpHarnessResult = { deleted: true; id: string };
 export const switchSessionHarnessSchema = z.strictObject({
   harnessId: id, modelId: label.optional(), providerId: id.optional(),
+  modelSource: z.enum(['native', 'creaone']).optional(),
 });
 export const revertCheckpointSchema = z.strictObject({
   filePath: z.string().min(1).max(4096).optional(), force: z.boolean().optional(),
@@ -445,7 +450,7 @@ export interface GitCheckpoint {
 }
 
 export type HarnessSwitchedPayload = {
-  sessionId: string; fromHarness: HarnessId; toHarness: HarnessId; modelId: string; handoffMode: HandoffMode;
+  sessionId: string; fromHarness: HarnessId; toHarness: HarnessId; modelId: string; providerId?: string; handoffMode: HandoffMode;
   /** 同一引擎的命令、参数或账号身份已变化，下一条消息需要发给新的接收方。 */
   receiverChanged?: true;
 };
@@ -508,6 +513,7 @@ export type WorkflowHaltReason =
 
 const orchestrationRoleConfigSchema = z.strictObject({
   harnessId: z.string().trim().min(1).max(128), modelId: harnessDefaultModel, extraPrompt: z.string().max(4000),
+  sharedConnectionId: z.union([id, z.literal('')]).optional(),
   reasoning: reasoningLevelSchema.optional(),
 });
 export type OrchestrationRoleConfig = z.infer<typeof orchestrationRoleConfigSchema>;
@@ -530,7 +536,7 @@ export interface OrchestrationPreset {
   id: string;
   name: string;
   description: string;
-  roles: Record<OrchestrationRoleId, { harnessId: HarnessId; modelId?: string }>;
+  roles: Record<OrchestrationRoleId, { harnessId: HarnessId; modelId?: string; sharedConnectionId?: string }>;
 }
 
 export const workflowGraphNodeTypeSchema = z.enum(['role', 'gate', 'merge']);
@@ -545,6 +551,7 @@ export const workflowGraphNodeSchema = z.strictObject({
   role: orchestrationRoleIdSchema.or(z.enum(['custom', 'gate', 'merge', 'delivery'])),
   title: z.string(), icon: z.string(), x: z.number(), y: z.number(),
   harnessId: orchestrationRoleConfigSchema.shape.harnessId, modelId: harnessDefaultModel,
+  sharedConnectionId: orchestrationRoleConfigSchema.shape.sharedConnectionId,
   permission: workflowGraphPermissionSchema, worktreeGroup: z.boolean().optional(),
   prompt: orchestrationRoleConfigSchema.shape.extraPrompt.optional(), requireApproval: z.boolean().optional(),
   reasoning: reasoningLevelSchema.optional(),
@@ -1008,6 +1015,7 @@ export const schemas = {
   message: z.object({
     content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
     providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
+    modelSource: z.enum(['native', 'creaone']).optional(),
     skillIds: z.array(id).max(64).optional(),
     reasoning: reasoningLevelSchema.optional(),
     attachments: z.array(attachmentInputSchema).max(maxMessageAttachments).optional(),
@@ -1020,6 +1028,7 @@ export const schemas = {
     content: z.string().trim().min(1).max(1_000_000),
     scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
     providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
+    modelSource: z.enum(['native', 'creaone']).optional(),
     reasoning: reasoningLevelSchema.optional(),
   }),
   handoffConfirm: z.discriminatedUnion('kind', [
@@ -1161,6 +1170,7 @@ export interface Session {
   compactedBeforeSeq?: number;
   activeHarness?: HarnessId;
   activeModel?: string;
+  activeProvider?: string;
 }
 
 export interface HarnessContextStats {
@@ -1226,6 +1236,30 @@ export interface ModelProvider {
   isDefault: boolean;
   isUtility: boolean;
   keyCipher: string | null;
+}
+
+export const agentModelProtocolSchema = z.enum(['anthropic-messages', 'openai-responses', 'openai-chat-completions']);
+export type AgentModelProtocol = z.infer<typeof agentModelProtocolSchema>;
+export const agentModelAuthModeSchema = z.enum(['x-api-key', 'bearer']);
+export type AgentModelAuthMode = z.infer<typeof agentModelAuthModeSchema>;
+export const agentModelConnectionSchema = z.strictObject({
+  providerId: id,
+  name: label,
+  protocol: agentModelProtocolSchema,
+  baseUrl,
+  authMode: agentModelAuthModeSchema,
+});
+export const agentModelConnectionTestSchema = z.strictObject({ modelId: label });
+export type AgentModelConnectionInput = z.infer<typeof agentModelConnectionSchema>;
+export interface AgentModelConnection extends AgentModelConnectionInput {
+  id: string;
+  revision: string;
+}
+export interface PublicAgentModelConnection extends AgentModelConnection {
+  providerName: string;
+  models: string[];
+  hasApiKey: boolean;
+  supportedHarnesses: HarnessId[];
 }
 
 export type PublicModelProvider = Omit<ModelProvider, 'keyCipher'> & { hasApiKey: boolean; maskedKey: string };

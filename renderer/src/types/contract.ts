@@ -5,7 +5,8 @@ import type {
   DesktopConfig, OrchestrationProfile, RightTabType, SceneConfig, SceneType, SessionStats, WorkflowGraphRecord, WorkflowRun,
 } from "../../../src/shared/contract.ts";
 export type {
-  AcpHarnessPreset, AgentRuntimeConfig, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, ApiType,
+  AcpHarnessPreset, AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, PublicAgentModelConnection,
+  AgentRuntimeConfig, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, ApiType,
   ApprovalApplicant,
   AttachmentInput, AttachmentKind, AttachmentMeta, BrowserActionType, BrowserElementInfo, BrowserMode,
   BrowserSessionState, CancelTaskResult, CheckUpdateInput, CheckpointCreatedPayload, CompactSessionResult,

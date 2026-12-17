@@ -17,6 +17,7 @@ import {
 } from "../../utils/harness";
 import { formatContextWindowTag } from "../../utils/telemetry";
 import { useWorkbench } from "../../stores/workbench";
+import { AgentModelSharing } from "./AgentModelSharing";
 
 interface NewAcpFormState {
   presetId: AcpHarnessPreset["id"] | "";
@@ -440,6 +441,8 @@ export const HarnessesTab: React.FC = () => {
           </div>
         </div>
       </div>
+
+      <AgentModelSharing />
 
       {/* 折叠/展开：添加自定义本地 ACP 引擎表单区 */}
       {addFormOpen && (

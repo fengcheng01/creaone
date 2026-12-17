@@ -52,7 +52,7 @@ const schema = /* sql */ `
   CREATE TABLE IF NOT EXISTS session_harness_bindings (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     harness_id TEXT NOT NULL, external_session_id TEXT, last_synced_seq INTEGER NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL, receiver_version INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL, receiver_version INTEGER NOT NULL DEFAULT 0, route_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(session_id, harness_id)
   );
   CREATE TABLE IF NOT EXISTS session_handoff_selections (
@@ -441,6 +441,7 @@ export function migrate(db: DatabaseSync): void {
     });
     addMissingColumns(db, 'session_harness_bindings', {
       receiver_version: 'INTEGER NOT NULL DEFAULT 0',
+      route_id: "TEXT NOT NULL DEFAULT ''",
     });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });

@@ -807,7 +807,9 @@ export class WorkflowPipelineEngine {
       const saved = profile.roles[role];
       const override = roleOverrides?.[role];
       const harnessId = override?.harnessId ?? saved.harnessId;
-      return { ...saved, harnessId, modelId: override?.modelId ?? (harnessId === saved.harnessId ? saved.modelId : '') };
+      const roleConfig = { ...saved, harnessId, modelId: override?.modelId ?? (harnessId === saved.harnessId ? saved.modelId : '') };
+      if (harnessId !== saved.harnessId) delete roleConfig.sharedConnectionId;
+      return roleConfig;
     }) };
   }
 
@@ -984,12 +986,15 @@ export class WorkflowPipelineEngine {
     if (!participatingRoles(run.mode, run.graphSnapshot).includes(role)) throw new ApiError(40001, '该阶段不属于本次运行，无法重跑');
     const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
     if (override) {
+      const harnessChanged = Boolean(override.harnessId && override.harnessId !== profile.roles[role].harnessId);
+      const modelChanged = override.modelId !== undefined && override.modelId !== profile.roles[role].modelId;
       profile.roles[role] = {
         ...profile.roles[role],
         ...(override.harnessId ? { harnessId: override.harnessId } : {}),
         ...(override.modelId !== undefined ? { modelId: override.modelId } : {}),
         ...(override.reasoning ? { reasoning: override.reasoning } : {}),
       };
+      if (harnessChanged || modelChanged) delete profile.roles[role].sharedConnectionId;
     }
     const workspace = this.store.workspace(run.workspaceId);
     const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
@@ -1616,7 +1621,7 @@ export class WorkflowPipelineEngine {
     meta: Pick<WorkflowStageRecord, 'nodeId' | 'trigger'> = {}) {
     execution.controller.signal.throwIfAborted();
     const run = execution.run;
-    const { harnessId, modelId, extraPrompt, reasoning } = run.profileSnapshot.roles[role];
+    const { harnessId, modelId, sharedConnectionId, extraPrompt, reasoning } = run.profileSnapshot.roles[role];
     const stage: WorkflowStageRecord = {
       id: randomUUID(), attemptId: execution.attemptId, phase, role, round: run.round,
       harnessId, modelId, status: 'queued', summary: '', nodeId: roleNodeId(run, role), ...meta,
@@ -1637,7 +1642,7 @@ export class WorkflowPipelineEngine {
         modelId, useWorktree, mode: phase === 'planning' || phase === 'reviewing' ? 'read_only' : 'workspace_write',
         ...(reasoning ? { reasoning } : {}),
         taskPrompt,
-      }, { validationGrants: execution.validationGrants });
+      }, { validationGrants: execution.validationGrants, modelConnectionId: sharedConnectionId });
       this.updateStage(execution, stage.id, { taskId: task.id });
       do {
         [task] = await this.orchestrator.waitTasks(execution.context, { taskIds: [task.id], timeoutMs: 120_000 });

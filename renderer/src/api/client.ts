@@ -13,6 +13,8 @@ import type {
   ActivateWorkflowGraphResult,
   AgentRuntimeConfig,
   AgentTaskRecord,
+  AgentModelConnectionInput,
+  PublicAgentModelConnection,
   ApiResponse,
   ApproveWorkflowInput,
   AttachmentMeta,
@@ -790,6 +792,34 @@ class CreaOneApiClient {
   /* -------------------- 接口 10：模型配置 -------------------- */
   public listModels(): Promise<ModelProvider[]> {
     return this.request<ModelProvider[]>("/models");
+  }
+
+  public listAgentModelConnections(): Promise<PublicAgentModelConnection[]> {
+    return this.request<PublicAgentModelConnection[]>("/agent-model-connections");
+  }
+
+  public saveAgentModelConnection(
+    input: AgentModelConnectionInput,
+    id?: string
+  ): Promise<PublicAgentModelConnection> {
+    return this.request<PublicAgentModelConnection>(
+      id ? `/agent-model-connections/${encodeURIComponent(id)}` : "/agent-model-connections",
+      { method: id ? "PUT" : "POST", body: JSON.stringify(input) }
+    );
+  }
+
+  public deleteAgentModelConnection(id: string): Promise<{ deleted: boolean }> {
+    return this.request<{ deleted: boolean }>(`/agent-model-connections/${encodeURIComponent(id)}`, {
+      method: "DELETE"
+    });
+  }
+
+  public testAgentModelConnection(id: string, modelId: string): Promise<{
+    modelId: string; protocol: "anthropic-messages" | "openai-responses"; toolRoundTrip: true;
+  }> {
+    return this.request(`/agent-model-connections/${encodeURIComponent(id)}/test`, {
+      method: "POST", body: JSON.stringify({ modelId })
+    });
   }
 
   public upsertModel(input: UpsertModelProviderInput): Promise<ModelProvider> {

@@ -16,10 +16,26 @@ import type { HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from '.
 
 type RunnerOptions = {
   cwd: string; prompt: string; model?: string; resume?: string; signal: AbortSignal; includePartialMessages: true;
+  modelRoute?: HarnessTurnRequest['modelRoute'];
   mcpServers?: HarnessTurnRequest['mcpServers'];
   tools?: string[];
   approve: (name: string, input: Record<string, unknown>, callId: string, signal?: AbortSignal, blockedPath?: string) => Promise<boolean>;
 };
+
+export function buildClaudeSharedModelEnvironment(route: NonNullable<HarnessTurnRequest['modelRoute']>, base: NodeJS.ProcessEnv = process.env) {
+  if (route.protocol !== 'anthropic-messages') {
+    throw new ApiError(40001, 'Claude Code 需要 Anthropic Messages 协议连接');
+  }
+  const env = { ...base };
+  for (const name of [
+    'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK',
+    'CLAUDE_CODE_USE_VERTEX', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
+  ]) delete env[name];
+  env.ANTHROPIC_BASE_URL = route.baseUrl;
+  env.ANTHROPIC_AUTH_TOKEN = route.token;
+  env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+  return env;
+}
 type Runner = (path: string, options: RunnerOptions) => AsyncIterable<unknown>;
 // 引擎返回的失败按统一分类给出原因（限流、鉴权、上下文超限等），无法归类时沿用兜底文案。
 const resultError = (detail?: unknown) => providerFailure(detail,
@@ -93,11 +109,19 @@ async function* runSdk(executable: string, options: RunnerOptions) {
   const settings = permissionSettings(options);
   const children = new Set<ChildProcessWithoutNullStreams>();
   let session: ReturnType<typeof query> | undefined;
+  const baseOptions = buildClaudeSdkOptions(executable, controller, children);
+  if (options.modelRoute) {
+    const env = buildClaudeSharedModelEnvironment(options.modelRoute);
+    baseOptions.env = env;
+    const spawn = baseOptions.spawnClaudeCodeProcess!;
+    baseOptions.spawnClaudeCodeProcess = context => spawn({ ...context, env: buildClaudeSharedModelEnvironment(options.modelRoute!, env as NodeJS.ProcessEnv) });
+  }
   try {
     async function* input() { yield userMessage(options.prompt); }
     session = query({ prompt: input(), options: {
-      ...buildClaudeSdkOptions(executable, controller, children), settings: settings.path, cwd: options.cwd,
-      model: options.model, resume: options.resume,
+      ...baseOptions, settings: settings.path, cwd: options.cwd,
+      model: options.modelRoute?.modelId ?? options.model, resume: options.resume,
+      ...(options.modelRoute ? { settingSources: [] } : {}),
       mcpServers: options.mcpServers, tools: options.tools,
       ...(options.tools && { persistSession: false }),
       canUseTool: (name, input, context) => approvalResponse(
@@ -121,12 +145,15 @@ async function* runCli(executable: string, options: RunnerOptions) {
   try {
     const args = ['-p', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose',
       '--include-partial-messages', '--permission-mode', 'default', '--permission-prompt-tool', 'stdio',
-      '--setting-sources', 'user', '--strict-mcp-config', '--settings', settings.path];
+      ...(options.modelRoute ? ['--setting-sources', ''] : ['--setting-sources', 'user']),
+      '--strict-mcp-config', '--settings', settings.path];
     if (options.resume) args.push('--resume', options.resume);
     if (options.model) args.push('--model', options.model);
     if (options.mcpServers && Object.keys(options.mcpServers).length) args.push('--mcp-config', settings.mcp);
     if (options.tools) args.push('--tools', options.tools.join(','), '--no-session-persistence');
-    const running = child = spawnCliProcess(executable, args, { cwd: options.cwd });
+    const running = child = spawnCliProcess(executable, args, {
+      cwd: options.cwd, ...(options.modelRoute ? { env: buildClaudeSharedModelEnvironment(options.modelRoute) } : {}),
+    });
     running.stderr.resume();
     const exited = new Promise<number | null>((resolve, reject) => {
       running.once('error', reject);
@@ -261,6 +288,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     const tools = worker ? (request.worker?.mode === 'workspace_write' ? [...readTools, ...writeTools, ...shellTools] : readTools) : undefined;
     const run = this.runner(request.executablePath, {
       cwd: request.cwd, prompt: turnPrompt(request), model: request.modelId && request.modelId !== 'default' ? request.modelId : undefined,
+      modelRoute: request.modelRoute,
       signal: request.signal, resume: request.externalSessionId, includePartialMessages: true, mcpServers, tools,
       approve: async (name, input, callId, signal, blockedPath) => {
         if (mcpServers?.[ORCHESTRATOR_MCP_NAME] && name.startsWith('mcp__' + ORCHESTRATOR_MCP_NAME + '__')) return true;

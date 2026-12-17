@@ -417,3 +417,34 @@ test('旧库升级回填编排计数，撤回和编排出队始终同步 workflo
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('不支持实时引导时转为队列仍保留显式模型来源', async () => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-guide-source-')));
+  const store = new Store(dir);
+  try {
+    const session = store.createSession({
+      workspaceId: 'personal', title: '引导来源', permissionMode: 'workspace',
+    });
+    const queues = new MessageQueues({
+      store,
+      publish() {},
+      agent: { activeTurnId: () => 'turn-1', supportsSteering: () => false },
+      hasPending: () => false,
+      acceptsInstruction: () => false,
+      checkAvailable() {},
+      isBusy: () => true,
+      async startWorkflow() {},
+    });
+    const result = await queues.guide(session.id, {
+      turnId: 'turn-1', content: '继续补充要求', harnessId: 'codex', providerId: 'connection-a',
+      modelId: 'shared-model', modelSource: 'creaone',
+    });
+    assert.equal(result.mode, 'queued');
+    assert.equal(result.queue.items[0].input.modelSource, 'creaone');
+    assert.equal(result.queue.items[0].input.providerId, 'connection-a');
+    assert.equal(result.queue.items[0].input.modelId, 'shared-model');
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -65,6 +65,30 @@ test('引擎探测缓存新鲜时跨实例复用，不重新拉起外部探测',
   assert.equal(calls, 1);
 });
 
+test('共享模型连接失效后不会继续复用“已就绪”的探测缓存', async () => {
+  const { cache } = memoryProbeCache();
+  let calls = 0;
+  let ready = true;
+  const config = () => ({ sharedConnectionId: 'connection-a', sharedModelId: 'shared-model' });
+  const create = () => new HarnessRegistry(
+    [fakeAdapter(async () => {
+      calls++;
+      return { ...harnessInfo('1.0.0'), authenticated: false, reason: '需要登录' };
+    })],
+    config,
+    { probeCache: cache, sharedModelReady: () => ready },
+  );
+  const first = await create().list();
+  assert.equal(first[0].authenticated, true);
+  assert.equal(calls, 1);
+
+  ready = false;
+  const second = await create().list();
+  assert.equal(second[0].authenticated, false);
+  assert.equal(second[0].reason, '需要登录');
+  assert.equal(calls, 2);
+});
+
 test('引擎实时上报的上下文窗口写入探测缓存并在复检后保留', async () => {
   const { records, cache } = memoryProbeCache();
   const first = new HarnessRegistry(

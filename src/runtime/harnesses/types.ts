@@ -21,7 +21,13 @@ export interface HarnessTurnRequest {
   signal: AbortSignal;
   executablePath?: string;
   modelId?: string;
+  providerId?: string;
   reasoning?: ReasoningLevel;
+  /** 宿主生成的短期回环路由；真实上游密钥不会传给 Adapter 或子进程。 */
+  modelRoute?: {
+    baseUrl: string; token: string; protocol: 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';
+    modelId: string; identity: string; expiresAt: number;
+  };
   externalSessionId?: string;
   handoffPrefix?: string;
   resumeFallbackPrefix?: string;
