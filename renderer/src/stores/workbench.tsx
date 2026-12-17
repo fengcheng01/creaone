@@ -635,6 +635,7 @@ export interface WorkbenchContextValue {
   // Toast 通知
   toasts: ToastMessage[];
   pushToast: (text: string, kind?: "info" | "error") => void;
+  dismissToast: (id: string) => void;
 }
 
 type HistoryState = { before: number | null; pages: ChatEntry[][]; loading: boolean };
@@ -881,13 +882,13 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
   }, []);
 
-  /** 发送全局 Toast */
+  /** 发送全局 Toast；计时与悬停暂停由 ToastContainer 管理。 */
   const pushToast = useCallback((text: string, kind: "info" | "error" = "info") => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev, { id, text, kind }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 3200);
+    setToasts((prev) => [...prev, { id, text, kind }].slice(-3));
+  }, []);
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
   const { usage, updateUsage, loadUsage } = useUsageFeed(activeSessionIdRef, pushToast);
@@ -5834,7 +5835,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     saveTrayLowMemory,
 
     toasts,
-    pushToast
+    pushToast,
+    dismissToast
   };
 
   return (

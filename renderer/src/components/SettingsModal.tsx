@@ -2,7 +2,7 @@
  * 设置与扩展中心模态弹窗组件
  */
 
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import {
   Bot, Boxes, Brain, Cable, CircleHelp, KeyRound, Puzzle,
   ShieldCheck, SlidersHorizontal, X, type LucideIcon
@@ -32,15 +32,23 @@ const MODAL_TABS: Array<{ id: SettingsTabType; label: string; icon: LucideIcon }
 
 export const SettingsModal: React.FC = () => {
   const { settingsOpen, settingsTab, closeSettings, setSettingsTab, updateCheckResult } = useWorkbench();
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!settingsOpen) return;
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented &&
-          document.querySelectorAll(".modal-backdrop").length === 1) closeSettings();
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== document.body && !dialog.contains(active)) {
+      returnFocusRef.current = active;
+    }
+    if (!dialog.open) dialog.showModal();
+    dialog.querySelector<HTMLElement>(".modal-tab.active")?.focus();
+    return () => {
+      if (dialog.open) dialog.close();
+      if (returnFocusRef.current?.isConnected) returnFocusRef.current.focus();
     };
-    window.addEventListener("keydown", escape);
-    return () => window.removeEventListener("keydown", escape);
   }, [settingsOpen, closeSettings]);
 
   if (!settingsOpen) return null;
@@ -48,16 +56,28 @@ export const SettingsModal: React.FC = () => {
   const currentTabMeta = MODAL_TABS.find((t) => t.id === settingsTab) ?? MODAL_TABS[0];
 
   return (
-    <div className="modal-backdrop" onClick={closeSettings}>
-      <div className="modal-shell" role="dialog" aria-modal="true" aria-label="设置" onClick={(e) => e.stopPropagation()}>
+    <dialog
+      ref={dialogRef}
+      className="settings-dialog"
+      aria-labelledby="settings-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        closeSettings();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) closeSettings();
+      }}
+    >
+      <div className="modal-shell">
         {/* 左侧导航 Tab */}
-        <nav className="modal-nav">
-          <div className="modal-nav-title">CreaOne 设置中心</div>
+        <nav className="modal-nav" aria-label="设置分类">
+          <h2 id="settings-title" className="modal-nav-title">CreaOne 设置中心</h2>
           {MODAL_TABS.map((tab) => (
             <button
               key={tab.id}
               type="button"
               className={`modal-tab ${settingsTab === tab.id ? "active" : ""}`}
+              aria-current={settingsTab === tab.id ? "page" : undefined}
               onClick={() => setSettingsTab(tab.id)}
             >
               <tab.icon size={15} /><span>{tab.label}</span>
@@ -89,6 +109,6 @@ export const SettingsModal: React.FC = () => {
           </div>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 };

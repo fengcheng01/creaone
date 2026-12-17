@@ -11,6 +11,7 @@ import {
 } from "../../types/contract";
 import { computeSkillSourceCounts } from "../../utils/skills";
 import { useWorkbench } from "../../stores/workbench";
+import { Switch } from "../ui/Switch";
 
 type SkillSourceFilter = "all" | "builtin" | "discovered" | "local";
 
@@ -331,10 +332,9 @@ export const PluginsSkillsTab: React.FC = () => {
                 {errored ? (
                   <span className="risk-pill no">已隔离</span>
                 ) : (
-                  <button
-                    type="button"
-                    className={`switch ${p.enabled ? "on" : ""}`}
-                    aria-label={`切换插件 ${p.name}`}
+                  <Switch
+                    checked={p.enabled}
+                    label={`切换插件 ${p.name}`}
                     onClick={() => void togglePlugin(p.id, !p.enabled)}
                   />
                 )}
@@ -448,10 +448,9 @@ export const PluginsSkillsTab: React.FC = () => {
                       编辑
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className={`switch ${sk.enabled ? "on" : ""}`}
-                    aria-label={`切换 Skill ${sk.name} 启用状态`}
+                  <Switch
+                    checked={sk.enabled}
+                    label={`切换 Skill ${sk.name} 启用状态`}
                     title={sk.enabled ? "点击停用此 Skill" : "点击在 CreaOne 中启用此 Skill"}
                     onClick={() => void toggleSkill(sk.id, !sk.enabled)}
                   />

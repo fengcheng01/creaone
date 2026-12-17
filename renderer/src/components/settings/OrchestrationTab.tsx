@@ -14,6 +14,7 @@ import type {
 } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
 import { resolveHarnessDisplayMeta } from "../../utils/harness";
+import { Switch } from "../ui/Switch";
 import {
   ORCHESTRATION_ROLE_META,
   ORCHESTRATION_ROLE_ORDER,
@@ -466,11 +467,9 @@ export const OrchestrationTab: React.FC = () => {
                 规划阶段产出架构规格与任务拆解后暂停，等待点击「确认开始实现」或提交修改意见重规划。
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={draft.requirePlanApproval}
-              className={`switch ${draft.requirePlanApproval ? "on" : ""}`}
+            <Switch
+              checked={draft.requirePlanApproval}
+              label="规划完成后等待人工确认门禁"
               onClick={() => handleTogglePolicy("requirePlanApproval")}
             />
           </div>
@@ -482,11 +481,9 @@ export const OrchestrationTab: React.FC = () => {
                 在 Git 代码仓库中并行执行前后端任务时隔离工作树，全部完成后自动合并回主工作区并保留检查点。
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={draft.useWorktreeForParallel}
-              className={`switch ${draft.useWorktreeForParallel ? "on" : ""}`}
+            <Switch
+              checked={draft.useWorktreeForParallel}
+              label="前后端并行使用 Git Worktree 并自动合并"
               onClick={() => handleTogglePolicy("useWorktreeForParallel")}
             />
           </div>
@@ -498,11 +495,9 @@ export const OrchestrationTab: React.FC = () => {
                 审测发现 `owner = contract` 的严重契约冲突时立即熔断交由人工裁决，避免盲目改写。
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={draft.haltOnContractConflict}
-              className={`switch ${draft.haltOnContractConflict ? "on" : ""}`}
+            <Switch
+              checked={draft.haltOnContractConflict}
+              label="跨端接口契约冲突自动熔断"
               onClick={() => handleTogglePolicy("haltOnContractConflict")}
             />
           </div>
@@ -514,11 +509,9 @@ export const OrchestrationTab: React.FC = () => {
                 连续两轮审测出现完全一致的主要问题指纹时停止循环并生成诊断摘要。
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={draft.haltOnRepeatedError}
-              className={`switch ${draft.haltOnRepeatedError ? "on" : ""}`}
+            <Switch
+              checked={draft.haltOnRepeatedError}
+              label="连续同错自动熔断保护"
               onClick={() => handleTogglePolicy("haltOnRepeatedError")}
             />
           </div>
@@ -530,11 +523,9 @@ export const OrchestrationTab: React.FC = () => {
                 开启后，日常自由对话中的主引擎（Master）在调用协同派单工具时，将自动感知并遵循以上四角色分工策略。
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={draft.injectIntoMasterPrompt}
-              className={`switch ${draft.injectIntoMasterPrompt ? "on" : ""}`}
+            <Switch
+              checked={draft.injectIntoMasterPrompt}
+              label="同步注入日常对话 Master 提示词"
               onClick={() => handleTogglePolicy("injectIntoMasterPrompt")}
             />
           </div>

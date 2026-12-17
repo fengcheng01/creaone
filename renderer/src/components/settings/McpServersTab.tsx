@@ -11,6 +11,7 @@ import type {
   TeamBundleSyncResult
 } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
+import { Switch } from "../ui/Switch";
 
 const TRANSPORT_LABELS: Record<McpTransport, string> = {
   stdio: "stdio 本地进程",
@@ -421,10 +422,9 @@ export const McpServersTab: React.FC = () => {
                   </span>
                 </div>
 
-                <button
-                  type="button"
-                  className={`switch ${srv.enabled ? "on" : ""}`}
-                  aria-label={`切换 MCP 服务 ${srv.name}`}
+                <Switch
+                  checked={srv.enabled}
+                  label={`切换 MCP 服务 ${srv.name}`}
                   onClick={() => void toggleMcpServer(srv.id, !srv.enabled)}
                 />
               </div>

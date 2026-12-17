@@ -1,0 +1,360 @@
+/* Lucian UX/UI Prompt #433 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#433
+   Lucian UX/UI Prompt #435 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#435 */
+
+/* Lucian .ux base rules, mapped to CreaOne's own theme and font stacks. */
+.ux,
+.ux *,
+.ux *::before,
+.ux *::after {
+  box-sizing: border-box;
+}
+
+.ux {
+  font-family: inherit;
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  letter-spacing: normal;
+  -webkit-tap-highlight-color: transparent;
+  overflow-wrap: anywhere;
+}
+
+:where(.ux) :is(button, input, textarea, select) {
+  font: inherit;
+  color: inherit;
+}
+
+:where(.ux) button {
+  cursor: pointer;
+}
+
+.ux :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.ux [hidden] {
+  display: none !important;
+}
+
+/* Lucian #433: switch thumb stretches under press, then springs across. */
+.u433-sw {
+  --ux-accent: var(--accent);
+  --ux-line: var(--border-hairline);
+  --ux-surface-3: var(--bg-muted);
+  position: relative;
+  flex: none;
+  width: 54px;
+  height: 32px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--ux-surface-3);
+  box-shadow: inset 0 0 0 1px var(--ux-line);
+  transition: background-color 0.3s var(--ease);
+}
+
+.u433-sw::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  width: 26px;
+  height: 26px;
+  border-radius: 13px;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), 0 3px 8px -2px rgba(0, 0, 0, 0.25);
+  transition:
+    transform 0.55s cubic-bezier(0.3, 1.5, 0.5, 1),
+    width 0.3s cubic-bezier(0.3, 1.5, 0.5, 1);
+}
+
+.u433-sw[aria-checked="true"] {
+  background: var(--ux-accent);
+}
+
+.u433-sw[aria-checked="true"]::after {
+  transform: translateX(22px);
+}
+
+.u433-sw.is-press::after {
+  width: 33px;
+}
+
+.u433-sw.is-press[aria-checked="true"]::after {
+  transform: translateX(15px);
+}
+
+.u433-sw:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+/* Lucian #435: stacked, swipeable toasts with a time bar that pauses while open. */
+.u435 {
+  --ux-surface: var(--bg-panel);
+  --ux-surface-2: var(--bg-muted);
+  --ux-surface-3: var(--border-strong);
+  --ux-ink: var(--text-primary);
+  --ux-ink-2: var(--text-secondary);
+  --ux-ink-3: var(--text-muted);
+  --ux-line-2: var(--border-strong);
+  --ux-accent: var(--accent);
+  --ux-mint: var(--green);
+  --ux-danger: var(--red);
+  --ux-shadow: rgba(24, 23, 21, 0.12);
+  --ux-shadow-strong: rgba(24, 23, 21, 0.26);
+  --ux-ease: var(--ease);
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 200;
+  width: min(380px, calc(100vw - 40px));
+  height: 76px;
+  pointer-events: none;
+  transition: height 0.35s var(--ux-ease);
+}
+
+.u435[popover] {
+  inset: auto 20px 20px auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+}
+
+html[data-theme="dark"] .u435 {
+  --ux-shadow: rgba(0, 0, 0, 0.42);
+  --ux-shadow-strong: rgba(0, 0, 0, 0.68);
+}
+
+.u435-rg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.u435-t {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0 8px 0 14px;
+  border-radius: 16px;
+  background: var(--ux-surface);
+  box-shadow:
+    0 0 0 1px var(--ux-line-2),
+    0 14px 30px -14px var(--ux-shadow-strong),
+    0 2px 6px -2px var(--ux-shadow);
+  transform-origin: 50% 100%;
+  transform: translate3d(var(--x, 0px), var(--y, 0px), 0) scale(var(--s, 1)) rotate(var(--r, 0deg));
+  opacity: var(--o, 1);
+  transition:
+    transform 0.62s cubic-bezier(0.3, 1.42, 0.52, 1),
+    opacity 0.3s var(--ux-ease);
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+  pointer-events: auto;
+}
+
+.u435-t.is-in {
+  animation: u435-enter 0.62s cubic-bezier(0.3, 1.42, 0.52, 1);
+}
+
+.u435-t.is-drag {
+  transition: opacity 0.3s var(--ux-ease);
+  cursor: grabbing;
+}
+
+.u435-t > * {
+  transition: opacity 0.25s var(--ux-ease);
+}
+
+.u435-t.is-back > * {
+  opacity: 0;
+}
+
+.u435-t.is-leaving {
+  pointer-events: none;
+  transition:
+    transform 0.26s cubic-bezier(0.4, 0, 0.6, 1),
+    opacity 0.26s cubic-bezier(0.4, 0, 0.6, 1);
+}
+
+.u435-t.is-leaving.is-leaving-x {
+  transition:
+    transform 0.28s cubic-bezier(0.2, 0.7, 0.3, 1),
+    opacity 0.28s cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+.u435-ic {
+  position: relative;
+  flex: none;
+  width: 22px;
+  height: 22px;
+}
+
+.u435-ic > span {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: var(--ux-surface);
+}
+
+.u435-ic .ok {
+  background: var(--ux-mint);
+}
+
+.u435-ic .err {
+  background: var(--ux-danger);
+}
+
+.u435-ic svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.u435-ic path {
+  stroke-dasharray: 20;
+  stroke-dashoffset: 20;
+  animation: u435-draw 0.4s var(--ux-ease) 0.22s forwards;
+}
+
+.u435-t.is-in .u435-ic > span {
+  animation: u435-pop 0.5s cubic-bezier(0.34, 1.7, 0.5, 1) 0.08s both;
+}
+
+.u435-tx {
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--ux-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.u435-x {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  background: none;
+  color: var(--ux-ink-3);
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.u435-x:hover {
+  background: var(--ux-surface-2);
+  color: var(--ux-ink);
+}
+
+.u435-x svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+
+.u435-x:focus-visible {
+  outline: 2px solid var(--ux-accent);
+  outline-offset: 1px;
+}
+
+.u435-pb {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.u435-pb i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--ux-mint);
+  opacity: 0.75;
+  transform-origin: 0 50%;
+  animation: u435-pb linear forwards;
+}
+
+.u435-t.is-error .u435-pb i {
+  background: var(--ux-danger);
+}
+
+.u435.is-paused .u435-pb i {
+  animation-play-state: paused;
+}
+
+@keyframes u435-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 84px, 0) scale(0.9);
+  }
+}
+
+@keyframes u435-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes u435-pop {
+  from {
+    transform: scale(0.3);
+  }
+}
+
+@keyframes u435-pb {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .u435-t,
+  .u435-t.is-leaving,
+  .u435-t.is-leaving.is-leaving-x,
+  .u435-t.is-in,
+  .u435-t.is-in .u435-ic > span,
+  .u435-ic path {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .u435-ic path {
+    stroke-dashoffset: 0;
+  }
+
+  .u435-pb {
+    display: none;
+  }
+}
