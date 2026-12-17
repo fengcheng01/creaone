@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   clampRightPanelWidth,
   defaultRightPanelWidth,
+  expandedSidebarWidth,
   rightPanelWidthBounds,
 } from "../src/utils/panelLayout.ts";
 import {
@@ -17,9 +18,16 @@ const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 test("右侧面板宽度保留聊天区可用空间，并记住用户调整值", () => {
   assert.equal(defaultRightPanelWidth(1440), 418);
   assert.deepEqual(rightPanelWidthBounds(1440), { min: 360, max: 1020 });
+  assert.equal(expandedSidebarWidth(1440), 244);
+  assert.equal(expandedSidebarWidth(1360), 228);
+  assert.equal(expandedSidebarWidth(1120), 212);
+  assert.deepEqual(rightPanelWidthBounds(1440, expandedSidebarWidth(1440)), { min: 360, max: 776 });
+  assert.equal(1440 - expandedSidebarWidth(1440) - 776, 420);
   assert.equal(clampRightPanelWidth(1440, 1600), 1020);
+  assert.equal(clampRightPanelWidth(1440, 1600, 244), 776);
   assert.equal(clampRightPanelWidth(1440, 180), 360);
   assert.equal(clampRightPanelWidth(1000, 999), 600);
+  assert.equal(clampRightPanelWidth(840, 999, 0), 504);
   assert.equal(clampRightPanelWidth(640, 999), 384);
 
   const app = read("../src/App.tsx");
@@ -30,7 +38,9 @@ test("右侧面板宽度保留聊天区可用空间，并记住用户调整值",
   assert.match(app, /onDoubleClick=\{resetPanelWidth\}/);
   assert.match(app, /event\.key === "ArrowLeft"/);
   assert.match(app, /window\.localStorage\.setItem\(RIGHT_PANEL_WIDTH_KEY/);
-  assert.match(app, /const currentPanelWidth = rightPanelWidth === null[\s\S]*clampRightPanelWidth\(viewportWidth, rightPanelWidth\)/);
+  assert.match(app, /const activeSidebarWidth = leftCollapsed \? 0 : expandedSidebarWidth\(viewportWidth\)/);
+  assert.match(app, /rightPanelWidthBounds\(viewportWidth, activeSidebarWidth\)/);
+  assert.match(app, /clampRightPanelWidth\(viewportWidth, rightPanelWidth, activeSidebarWidth\)/);
   assert.match(app, /const updateViewportWidth = \(\) => setViewportWidth\(window\.innerWidth\)/);
   assert.match(app, /rightCollapsed\s*\? \(\{ "--panel-width": "0px" \}/);
   assert.doesNotMatch(app, /setRightPanelWidth\(current => current === null \? null : clampRightPanelWidth/);

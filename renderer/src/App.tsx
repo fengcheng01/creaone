@@ -15,6 +15,7 @@ import { ToastContainer } from "./components/ToastContainer";
 import {
   clampRightPanelWidth,
   defaultRightPanelWidth,
+  expandedSidebarWidth,
   rightPanelWidthBounds,
 } from "./utils/panelLayout";
 
@@ -46,9 +47,11 @@ const WorkbenchShell: React.FC = () => {
   const [rightPanelWidth, setRightPanelWidth] = useState<number | null>(readStoredRightPanelWidth);
   const panelResizeRef = useRef<{ pointerId: number; startX: number; width: number } | null>(null);
   const leftCollapsed = hidden || (narrow && !rightCollapsed);
+  const activeSidebarWidth = leftCollapsed ? 0 : expandedSidebarWidth(viewportWidth);
+  const panelWidthBounds = rightPanelWidthBounds(viewportWidth, activeSidebarWidth);
   const currentPanelWidth = rightPanelWidth === null
     ? null
-    : clampRightPanelWidth(viewportWidth, rightPanelWidth);
+    : clampRightPanelWidth(viewportWidth, rightPanelWidth, activeSidebarWidth);
 
   useEffect(() => {
     const media = window.matchMedia("(max-width: 1120px)");
@@ -73,7 +76,7 @@ const WorkbenchShell: React.FC = () => {
   }, []);
 
   const setPanelWidth = (requested: number) => {
-    setRightPanelWidth(clampRightPanelWidth(viewportWidth, requested));
+    setRightPanelWidth(clampRightPanelWidth(viewportWidth, requested, activeSidebarWidth));
   };
 
   const resetPanelWidth = () => {
@@ -113,7 +116,7 @@ const WorkbenchShell: React.FC = () => {
   };
 
   const handlePanelResizeKey = (event: React.KeyboardEvent<HTMLButtonElement>) => {
-    const { min, max } = rightPanelWidthBounds(viewportWidth);
+    const { min, max } = panelWidthBounds;
     const current = currentPanelWidth ?? defaultRightPanelWidth(viewportWidth);
     if (event.key === "ArrowLeft") {
       event.preventDefault();
@@ -195,8 +198,8 @@ const WorkbenchShell: React.FC = () => {
                 aria-label="调整右侧面板宽度"
                 aria-controls="right-work-panel"
                 aria-orientation="vertical"
-                aria-valuemin={rightPanelWidthBounds(viewportWidth).min}
-                aria-valuemax={rightPanelWidthBounds(viewportWidth).max}
+                aria-valuemin={panelWidthBounds.min}
+                aria-valuemax={panelWidthBounds.max}
                 aria-valuenow={currentPanelWidth ?? defaultRightPanelWidth(viewportWidth)}
                 title="拖动调整右侧面板宽度，双击恢复默认，方向键微调"
                 onPointerDown={handlePanelResizeStart}
