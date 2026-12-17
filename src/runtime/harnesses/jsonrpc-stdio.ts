@@ -81,8 +81,13 @@ export class JsonRpcStdio {
           ).catch(closed);
         }
       } else if (requestId !== undefined) {
+        const errorCode = error && typeof error === 'object'
+          ? (error as Record<string, unknown>).code : undefined;
         this.pending.get(requestId)?.(error
-          ? providerFailure(error, '引擎拒绝请求，请检查模型、会话和引擎配置') : null, result);
+          ? errorCode === -32601
+            ? new ApiError(40001, '当前引擎不支持该请求')
+            : providerFailure(error, '引擎拒绝请求，请检查模型、会话和引擎配置')
+          : null, result);
       }
     });
   }

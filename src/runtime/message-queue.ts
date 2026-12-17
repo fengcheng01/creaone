@@ -235,11 +235,21 @@ export class MessageQueues {
         throw new ApiError(40301, '会话权限已变更，请确认后按当前权限继续');
       }
       agent.start(id, { ...input, permissionMode: undefined }, () => {
+        const current = this.get(id);
+        if (current.paused || current.revision !== q.revision || current.items[0]?.id !== head.id) {
+          throw new ApiError(40301, '队列项已在启动前变化，请确认后继续');
+        }
         // 与 user_message 在同一事务提交。校验失败或写入回滚时保留队首。
-        q.items.shift();
-        this.save(q, false);
+        current.items.shift();
+        this.save(current, false);
+        queueMicrotask(() => this.notify(this.get(id)));
+      }, error => {
+        // 外部会话续接的最终核对在启动微任务内完成；未落用户消息时暂停同一队首，
+        // 避免本轮结束后自动推进又把必然失败的请求连续重试。
+        const current = this.get(id);
+        if (current.items[0]?.id === head.id) this.pause(id, apiError(error).message);
       });
-      this.notify(q);
+      this.notify(this.get(id));
     } catch (error) {
       this.pause(id, apiError(error).message);
     }

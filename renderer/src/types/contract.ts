@@ -1,7 +1,7 @@
 /** Wire types come from the runtime contract. The remaining models describe renderer state. */
 import type * as Wire from "../../../src/shared/contract.ts";
 import type {
-  AgentRuntimeConfig, ApprovalApplicant, AttachmentMeta, CreaOneHostBridge, HandoffMode, HarnessId,
+  AgentRuntimeConfig, ApprovalApplicant, AttachmentMeta, CreaOneHostBridge, ExternalSessionHarness, HandoffMode, HarnessId,
   DesktopConfig, OrchestrationProfile, RightTabType, SceneConfig, SceneType, SessionStats, WorkflowGraphRecord, WorkflowRun,
 } from "../../../src/shared/contract.ts";
 export type {
@@ -22,6 +22,8 @@ export type {
   WorkbookDiffPage, DeliverableAction, DeliverableInfo, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
   ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
+  ExternalSessionHarness, ExternalSessionImportResult, ExternalSessionMessage, ExternalSessionPreview,
+  ExternalSessionRef, ExternalSessionSummary,
   GitCheckpoint, GitCheckpointFile, GuidanceResult, HandoffFallbackReason, HandoffMode, HarnessCapabilities, HarnessId, HarnessInfo,
   HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, MagpieModelItem,
   MagpieStatusData, McpStatus,
@@ -325,6 +327,13 @@ export interface ChatEntry {
     modelId?: string;
     handoffMode: HandoffMode;
     receiverChanged?: boolean;
+  };
+  /** 来自外部 Agent 历史导入；只展示，不参与本轮统计或自动执行。 */
+  imported?: boolean;
+  importSource?: {
+    harnessId: ExternalSessionHarness;
+    externalId: string;
+    sourceCreatedAt?: string;
   };
   toolCalls: ToolTraceItem[];
   subagents?: SubagentTraceItem[];

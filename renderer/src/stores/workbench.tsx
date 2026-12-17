@@ -55,6 +55,8 @@ import {
   type ExportExcelInput,
   type ExportWordInput,
   type ExportWorkflowResult,
+  type ExternalSessionImportResult,
+  type ExternalSessionRef,
   type ExtensionPlugin,
   type ExtensionSkill,
   type FileSnapshot,
@@ -436,6 +438,11 @@ export interface WorkbenchContextValue {
   deleteWorkspace: (id: string) => Promise<void>;
   selectSession: (sessionId: string) => Promise<void>;
   createSession: (workspaceId?: string, scene?: SceneType, permissionMode?: PermissionMode) => Promise<Session | null>;
+  importExternalSession: (input: ExternalSessionRef & {
+    workspaceId?: string;
+    createWorkspace?: boolean;
+    mode: "resume" | "history";
+  }) => Promise<ExternalSessionImportResult | null>;
   renameSession: (sessionId: string, title: string) => Promise<Session | null>;
   deleteSession: (sessionId: string) => Promise<void>;
   switchScene: (scene: SceneType) => Promise<void>;
@@ -2831,6 +2838,67 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       pushToast,
       resetActiveSessionData,
       resolvePendingDraftHarness
+    ]
+  );
+
+  /** 只读导入外部 Agent 历史，并在本地直接打开结果会话；不会触发模型请求。 */
+  const importExternalSession = useCallback(
+    async (input: ExternalSessionRef & {
+      workspaceId?: string;
+      createWorkspace?: boolean;
+      mode: "resume" | "history";
+    }): Promise<ExternalSessionImportResult | null> => {
+      try {
+        const result = await apiClient.importExternalSession(input);
+        const { session, workspace } = result;
+        setSearchQuery("");
+        setWorkspaces((prev) => {
+          const exists = prev.some((item) => item.id === workspace.id);
+          return exists
+            ? prev.map((item) => item.id === workspace.id ? workspace : item)
+            : [workspace, ...prev];
+        });
+        setSessions((prev) => [session, ...prev.filter((item) => item.id !== session.id)]);
+        setActiveWorkspaceId(workspace.id);
+        setActiveSessionId(session.id);
+        setActiveScene(session.scene);
+        setActivePermissionMode(normalizePermissionMode(session.permissionMode));
+        setDraftHarnessId(session.activeHarness ?? "creaone-native");
+        draftHarnessManualRef.current = false;
+        setCollapsedSpaces((prev) => ({ ...prev, [workspace.id]: false }));
+        setRightTab(resolveSceneMeta(session.scene, scenesRef.current).defaultRightTab);
+        resetActiveSessionData();
+        setCacheDirty(false);
+        setStudioSelectedNodeId(null);
+        setStudioSelectedRunId(null);
+        setSessionStatsMap((prev) => ({
+          ...prev,
+          [session.id]: session.stats ?? createEmptySessionStats(currentModelContextWindow)
+        }));
+        await loadSessionDetail(session.id);
+        const count = result.createdSession ? result.totalImported : result.importedMessages;
+        pushToast(
+          result.truncated
+            ? input.mode === "resume"
+              ? `已导入 ${count} 条消息；历史尚未完整，原线程暂未绑定，请再次导入剩余内容`
+              : `已导入 ${count} 条消息，仍有后续历史可再次导入`
+            : result.createdSession
+              ? `已导入 ${count} 条可见历史${result.resumeBound ? "，并绑定原线程" : ""}`
+              : result.importedMessages
+                ? `已补充 ${result.importedMessages} 条新消息`
+                : "来源会话没有新增消息"
+        );
+        return result;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : "导入 Agent 会话失败", "error");
+        return null;
+      }
+    },
+    [
+      currentModelContextWindow,
+      loadSessionDetail,
+      pushToast,
+      resetActiveSessionData,
     ]
   );
 
@@ -5811,6 +5879,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     deleteWorkspace,
     selectSession,
     createSession,
+    importExternalSession,
     renameSession,
     deleteSession,
     switchScene,

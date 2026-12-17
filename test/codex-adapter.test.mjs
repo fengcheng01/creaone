@@ -3,6 +3,101 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import test from 'node:test';
 import { CodexAdapter } from '../src/runtime/harnesses/codex-adapter.ts';
+import { externalProfileIdentity } from '../src/runtime/harnesses/external-sessions-util.ts';
+
+test('Codex 会话发现和历史分页只调用 thread/list、thread/read、thread/turns/list', { timeout: 30000 }, async () => {
+  const stub = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const methods = [];
+const thread = {
+  id: 'thread-history', createdAt: 1765900000, updatedAt: 1765903600,
+  preview: '历史会话', name: '历史会话', model: 'gpt-test', cwd: ${JSON.stringify(process.cwd())},
+  status: { type: 'idle' }, source: 'cli', gitInfo: { branch: 'main' },
+};
+const turn = {
+  id: 'turn-1', startedAt: 1765900100, completedAt: 1765900200, status: 'completed',
+  items: [
+    { id: 'item-1', type: 'userMessage', content: [{ type: 'text', text: '旧问题' }] },
+    { id: 'item-2', type: 'agentMessage', text: '旧回答' },
+    { id: 'item-3', type: 'commandExecution', command: 'echo hidden' },
+  ],
+};
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  methods.push(method);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/list') return send({ id, result: { data: [thread], nextCursor: null } });
+  if (method === 'thread/read') return send({ id, result: { thread } });
+  if (method === 'thread/turns/list') return send({ id, result: { data: [turn], nextCursor: null } });
+  if (method === 'thread/resume' || method === 'turn/start') {
+    send({ id, error: { code: -32601, message: '只读预览不得启动会话' } });
+    return;
+  }
+  if (method === 'debug/methods') return send({ id, result: { methods } });
+  send({ id, result: {} });
+});
+`;
+  const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', stub], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+  }));
+  try {
+    const signal = new AbortController().signal;
+    const listed = await adapter.externalSessions.list(
+      { executablePath: process.execPath }, { limit: 10 }, signal);
+    assert.equal(listed.sessions.length, 1);
+    assert.equal(listed.sessions[0].title, '历史会话');
+    assert.equal(listed.sessions[0].active, false);
+    const preview = await adapter.externalSessions.read(
+      { executablePath: process.execPath },
+      { profileKey: listed.sessions[0].profileKey, externalId: 'thread-history', limit: 10 },
+      signal,
+    );
+    assert.deepEqual(preview.messages.map(message => [message.role, message.content]), [
+      ['user', '旧问题'],
+      ['assistant', '旧回答'],
+    ]);
+    assert.ok(preview.sourceRevision);
+    assert.equal(preview.summary.cwdAvailable, true);
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('Codex 只把缺失的只读方法归为版本不支持，会话不存在和连接错误保持真实原因', { timeout: 30000 }, async () => {
+  const stub = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+rl.on('line', line => {
+  const { id, method } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/list') return send({ id, error: { code: -32601, message: 'Method not found' } });
+  if (method === 'thread/read') return send({ id, result: { thread: {} } });
+  return send({ id, result: {} });
+});
+`;
+  const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', stub], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+  }));
+  try {
+    const signal = new AbortController().signal;
+    await assert.rejects(
+      adapter.externalSessions.list(
+        { executablePath: process.execPath }, { limit: 10 }, signal),
+      error => error.code === 40001 && /当前 Codex 版本不支持只读会话发现/u.test(error.message),
+    );
+    await assert.rejects(
+      adapter.externalSessions.read(
+        { executablePath: process.execPath },
+        { profileKey: externalProfileIdentity('codex').profileKey, externalId: 'missing-thread', limit: 10 },
+        signal,
+      ),
+      error => error.code === 40401 && /会话不存在或已移动/u.test(error.message),
+    );
+  } finally {
+    await adapter.close();
+  }
+});
 
 test('Codex 对新建和恢复线程传递带授权头的 MCP 配置', { timeout: 30000 }, async () => {
   const stub = String.raw`

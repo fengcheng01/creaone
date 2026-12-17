@@ -1,5 +1,6 @@
 import type {
-  AgentTaskMode, HarnessCapabilities, HarnessId, HarnessInfo, Input, ReasoningLevel, StreamEvents, UpdateHarnessConfigInput,
+  AgentTaskMode, ExternalSessionHarness, ExternalSessionMessage, ExternalSessionSummary, HarnessCapabilities, HarnessId,
+  HarnessInfo, Input, ReasoningLevel, StreamEvents, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from '../worker-approval.ts';
@@ -12,6 +13,28 @@ export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0],
 };
 export type TurnSignal = 'text_delta' | 'reasoning_delta' | 'tool_call' | 'tool_result';
 export type HarnessSteer = (content: string) => Promise<void>;
+
+export interface ExternalSessionReadResult {
+  summary: ExternalSessionSummary;
+  profileLabel: string;
+  messages: ExternalSessionMessage[];
+  nextCursor?: string;
+  sourceRevision: string;
+}
+
+export interface HarnessExternalSessionSource {
+  harnessId: ExternalSessionHarness;
+  list(
+    config: UpdateHarnessConfigInput,
+    options: { query?: string; cursor?: string; limit: number },
+    signal: AbortSignal,
+  ): Promise<{ sessions: ExternalSessionSummary[]; nextCursor?: string }>;
+  read(
+    config: UpdateHarnessConfigInput,
+    input: { profileKey: string; externalId: string; cursor?: string; limit: number },
+    signal: AbortSignal,
+  ): Promise<ExternalSessionReadResult>;
+}
 
 export interface HarnessTurnRequest {
   sessionId: string;
@@ -88,6 +111,8 @@ export interface HarnessAdapter {
   /** 本地可直接解析目标模型窗口时提供，无法判断则返回 undefined。 */
   contextWindow?(modelId?: string, providerId?: string): number | undefined;
   probe(config: UpdateHarnessConfigInput, signal: AbortSignal): Promise<HarnessInfo>;
+  /** 只读发现和预览外部 Agent 原生会话，不启动模型轮次。 */
+  externalSessions?: HarnessExternalSessionSource;
   run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks): Promise<void>;
   close?(): Promise<void>;
 }

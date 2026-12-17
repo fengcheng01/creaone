@@ -8,7 +8,7 @@ import {
 } from '../shared/contract.ts';
 import type {
   AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent, HistoryPage,
-  HarnessInfo, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
+  ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
@@ -148,6 +148,50 @@ export type StoredAcpHarness = {
   envCipher: Record<string, string>;
   receiverVersion: number;
 };
+
+export interface StoredExternalSessionImport {
+  sessionId: string;
+  sourceHarness: ExternalSessionHarness;
+  sourceProfileKey: string;
+  sourceExternalId: string;
+  sourceCwd?: string;
+  sourceRevision: string;
+  importedThrough?: string;
+  importedCount: number;
+  resumeBound: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ImportExternalSessionInput {
+  sourceHarness: ExternalSessionHarness;
+  profileKey: string;
+  externalId: string;
+  sourceCwd?: string;
+  sourceRevision: string;
+  importedThrough?: string;
+  complete: boolean;
+  mode: 'resume' | 'history';
+  title: string;
+  permissionMode: Session['permissionMode'];
+  model?: string;
+  sourceUpdatedAt: string;
+  workspaceId?: string;
+  newWorkspace?: { name: string; rootPath: string };
+  messages: ExternalSessionMessage[];
+  receiverVersion: number;
+  routeId?: string;
+}
+
+export interface ImportExternalSessionResult {
+  sessionId: string;
+  workspaceId: string;
+  importedMessages: number;
+  totalImported: number;
+  resumeBound: boolean;
+  createdSession: boolean;
+  createdWorkspace: boolean;
+}
 export type CheckpointRecord = Omit<GitCheckpoint, 'afterTree'> & {
   repoRoot: string; beforeRef: string; afterRef: string | null; afterTree: string | null;
 };
@@ -428,6 +472,162 @@ export class Store extends DatabaseConnection {
       'ON CONFLICT(session_id,harness_id) DO UPDATE SET external_session_id=excluded.external_session_id, ' +
       'last_synced_seq=excluded.last_synced_seq, updated_at=excluded.updated_at, receiver_version=excluded.receiver_version, route_id=excluded.route_id',
       sessionId, harnessId, binding.externalSessionId, binding.lastSyncedSeq, now(), binding.receiverVersion, binding.routeId ?? '');
+  }
+
+  private externalSessionImportValue(row: {
+    sessionId: string; sourceHarness: ExternalSessionHarness; sourceProfileKey: string; sourceExternalId: string;
+    sourceCwd: string | null; sourceRevision: string; importedThrough: string | null; importedCount: number;
+    resumeBound: number; createdAt: string; updatedAt: string;
+  }): StoredExternalSessionImport {
+    return {
+      sessionId: row.sessionId,
+      sourceHarness: row.sourceHarness,
+      sourceProfileKey: row.sourceProfileKey,
+      sourceExternalId: row.sourceExternalId,
+      ...(row.sourceCwd ? { sourceCwd: row.sourceCwd } : {}),
+      sourceRevision: row.sourceRevision,
+      ...(row.importedThrough ? { importedThrough: row.importedThrough } : {}),
+      importedCount: Number(row.importedCount),
+      resumeBound: row.resumeBound === 1,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
+  private externalSessionImportSelect = 'SELECT session_id AS sessionId, source_harness AS sourceHarness, ' +
+    'source_profile_key AS sourceProfileKey, source_external_id AS sourceExternalId, source_cwd AS sourceCwd, ' +
+    'source_revision AS sourceRevision, imported_through AS importedThrough, imported_count AS importedCount, ' +
+    'resume_bound AS resumeBound, created_at AS createdAt, updated_at AS updatedAt FROM external_session_imports';
+
+  externalSessionImportBySource(harness: ExternalSessionHarness, profileKey: string, externalId: string) {
+    const row = this.get<Parameters<Store['externalSessionImportValue']>[0]>(
+      this.externalSessionImportSelect + ' WHERE source_harness=? AND source_profile_key=? AND source_external_id=?',
+      harness, profileKey, externalId);
+    return row ? this.externalSessionImportValue(row) : undefined;
+  }
+
+  externalSessionImport(sessionId: string) {
+    const row = this.get<Parameters<Store['externalSessionImportValue']>[0]>(
+      this.externalSessionImportSelect + ' WHERE session_id=?', sessionId);
+    return row ? this.externalSessionImportValue(row) : undefined;
+  }
+
+  externalSessionMessageIds(sessionId: string): Set<string> {
+    return new Set(this.all<{ id: string }>(
+      'SELECT source_item_id AS id FROM external_session_messages WHERE session_id=?', sessionId).map(row => row.id));
+  }
+
+  updateExternalSessionRevision(sessionId: string, sourceRevision: string, sourceCwd?: string) {
+    this.run('UPDATE external_session_imports SET source_revision=?, source_cwd=coalesce(?,source_cwd), updated_at=? WHERE session_id=?',
+      sourceRevision, sourceCwd ?? null, now(), sessionId);
+  }
+
+  /**
+   * 在一个事务中创建工作区/会话（或复用已导入的来源）并追加去重后的可见文字历史。
+   * 导入消息保留来源时间与标记，不写 turn_started、任务用量或审批。
+   */
+  importExternalSession(input: ImportExternalSessionInput): ImportExternalSessionResult {
+    return this.transaction(() => {
+      const existing = this.externalSessionImportBySource(
+        input.sourceHarness, input.profileKey, input.externalId);
+      let createdSession = false;
+      let createdWorkspace = false;
+      let sessionId: string;
+      let workspaceId: string;
+      if (existing) {
+        sessionId = existing.sessionId;
+        workspaceId = this.session(sessionId).workspaceId;
+      } else {
+        if (input.workspaceId) {
+          workspaceId = this.workspace(input.workspaceId).id;
+        } else if (input.newWorkspace) {
+          workspaceId = randomUUID();
+          this.run('INSERT INTO workspaces(id,name,kind,root_path,last_opened_at) VALUES (?,?,?,?,?)',
+            workspaceId, input.newWorkspace.name, 'coding', input.newWorkspace.rootPath, now());
+          createdWorkspace = true;
+        } else {
+          throw new ApiError(40901, '未找到匹配的工作区，请确认复用现有工作区或登记原目录');
+        }
+        const workspace = this.workspace(workspaceId);
+        sessionId = randomUUID();
+        const timestamp = now();
+        const boundNow = input.mode === 'resume' && input.complete;
+        this.run('INSERT INTO sessions(id,workspace_id,scene,permission_mode,title,title_auto,updated_at,' +
+          'active_harness,active_model,active_provider) VALUES (?,?,?,?,?,?,?,?,?,?)',
+        sessionId, workspace.id, workspace.kind === 'coding' ? 'coding' : 'office', input.permissionMode,
+        input.title, 0, input.sourceUpdatedAt || timestamp,
+        boundNow ? input.sourceHarness : NATIVE_HARNESS, boundNow ? input.model ?? '' : '', '');
+        this.run('INSERT INTO external_session_imports(session_id,source_harness,source_profile_key,' +
+          'source_external_id,source_cwd,source_revision,imported_through,imported_count,resume_bound,created_at,updated_at) ' +
+          'VALUES (?,?,?,?,?,?,?,0,0,?,?)',
+        sessionId, input.sourceHarness, input.profileKey, input.externalId, input.sourceCwd ?? null,
+        input.sourceRevision, input.complete ? null : input.importedThrough ?? null, timestamp, timestamp);
+        createdSession = true;
+      }
+
+      let seq = Number(this.get<{ seq: number }>(
+        'SELECT coalesce(max(seq),0) AS seq FROM events WHERE session_id=?', sessionId)?.seq ?? 0);
+      const insertSource = this.db.prepare('INSERT OR IGNORE INTO external_session_messages ' +
+        '(session_id,source_item_id,role,created_at) VALUES (?,?,?,?)');
+      const insertEvent = this.db.prepare('INSERT INTO events(id,session_id,seq,role,type,payload_json,created_at) ' +
+        'VALUES (?,?,?,?,?,?,?)');
+      const fallbackTime = input.sourceUpdatedAt || now();
+      let importedMessages = 0;
+      for (const message of input.messages) {
+        const content = message.content.trim();
+        if (!content || !message.id) continue;
+        const createdAt = message.createdAt && !Number.isNaN(Date.parse(message.createdAt))
+          ? new Date(message.createdAt).toISOString() : fallbackTime;
+        const inserted = insertSource.run(sessionId, message.id, message.role, createdAt).changes;
+        if (!inserted) continue;
+        seq++;
+        const role = message.role === 'user' ? 'user' : 'assistant';
+        const type = role === 'user' ? 'user_message' : 'assistant_message';
+        const payload = JSON.stringify({
+          content,
+          imported: true,
+          importSource: {
+            harnessId: input.sourceHarness,
+            profileKey: input.profileKey,
+            externalId: input.externalId,
+            sourceItemId: message.id,
+            ...(message.turnKey ? { sourceTurnKey: message.turnKey } : {}),
+            ...(message.createdAt ? { sourceCreatedAt: createdAt } : {}),
+          },
+        });
+        insertEvent.run(randomUUID(), sessionId, seq, role, type, payload, createdAt);
+        importedMessages++;
+      }
+
+      let resumeBound = existing?.resumeBound ?? false;
+      const bindNow = input.mode === 'resume' && input.complete;
+      if (bindNow) {
+        this.saveHarnessBinding(sessionId, input.sourceHarness, {
+          externalSessionId: input.externalId,
+          lastSyncedSeq: seq,
+          receiverVersion: input.receiverVersion,
+          routeId: input.routeId ?? '',
+        });
+        resumeBound = true;
+      }
+      if (bindNow || existing) {
+        this.run('UPDATE sessions SET updated_at=?, active_harness=?, active_model=?, active_provider=? WHERE id=?',
+          existing ? now() : input.sourceUpdatedAt || now(),
+          bindNow || existing?.resumeBound ? input.sourceHarness : this.session(sessionId).activeHarness ?? NATIVE_HARNESS,
+          bindNow ? input.model ?? '' : this.session(sessionId).activeModel ?? '',
+          bindNow ? '' : this.sessionProvider(sessionId) ?? '', sessionId);
+      }
+      this.run('UPDATE external_session_imports SET source_cwd=?, source_revision=?, imported_through=?, ' +
+        'imported_count=imported_count+?, resume_bound=?, updated_at=? WHERE session_id=?',
+      input.sourceCwd ?? null, input.sourceRevision, input.complete ? null : input.importedThrough ?? null,
+      importedMessages, resumeBound ? 1 : 0, now(), sessionId);
+      return {
+        sessionId, workspaceId, importedMessages,
+        totalImported: Number(this.get<{ count: number }>(
+          'SELECT count(*) AS count FROM external_session_messages WHERE session_id=?', sessionId)?.count ?? 0),
+        resumeBound, createdSession, createdWorkspace,
+      };
+    });
   }
 
   private handoffSelectionValue({ payloadJson, ...row }: HandoffSelectionRow): StoredHandoffSelection {
@@ -1925,6 +2125,7 @@ export class Store extends DatabaseConnection {
     type Row = {
       id: string; seq: number; role: Role; type: HistoryEvent['type']; createdAt: string; content: string | null; turnId: string | null;
       sourceKind: string | null; workflowRunId: string | null; runRevision: number | null;
+      imported: number | null; importSourceJson: string | null;
       attachmentsJson: string | null; attachedFilesJson: string | null; filePath: string | null; filesJson: string | null;
       ok: number | null; summary: string | null; outputSummary: string | null; mergedFilesJson: string | null;
       taskSummary: string | null; taskRole: string | null;
@@ -1937,6 +2138,8 @@ export class Store extends DatabaseConnection {
         CASE WHEN type='assistant_message' THEN json_extract(payload_json,'$.sourceKind') END AS sourceKind,
         CASE WHEN type='assistant_message' THEN json_extract(payload_json,'$.workflowRunId') END AS workflowRunId,
         CASE WHEN type='assistant_message' THEN json_extract(payload_json,'$.runRevision') END AS runRevision,
+        CASE WHEN type IN ('user_message','assistant_message') THEN json_extract(payload_json,'$.imported') END AS imported,
+        CASE WHEN type IN ('user_message','assistant_message') THEN json_extract(payload_json,'$.importSource') END AS importSourceJson,
         CASE WHEN type='user_message' THEN (
           SELECT json_group_array(json_object(
             'id', json_extract(value,'$.id'), 'kind', json_extract(value,'$.kind'),
@@ -1965,14 +2168,20 @@ export class Store extends DatabaseConnection {
         if (!value) return [];
         try { return JSON.parse(value) as unknown[]; } catch { return []; }
       };
+      const importSource = row.importSourceJson
+        ? (() => { try { return JSON.parse(row.importSourceJson!) as Record<string, unknown>; } catch { return undefined; } })()
+        : undefined;
+      const imported = row.imported === 1 && importSource ? { imported: true, importSource } : {};
       const payload: HistoryEvent['payload'] = row.type === 'user_message' ? {
         content: row.content ?? '', ...(row.turnId && { turnId: row.turnId }),
         attachments: parsed(row.attachmentsJson), attachedFiles: parsed(row.attachedFilesJson),
+        ...imported,
       } : row.type === 'turn_instruction' || row.type === 'assistant_message' ? {
         content: row.content ?? '', ...(row.turnId && { turnId: row.turnId }),
         ...(row.sourceKind && { sourceKind: row.sourceKind }),
         ...(row.workflowRunId && { workflowRunId: row.workflowRunId }),
         ...(typeof row.runRevision === 'number' && { runRevision: row.runRevision }),
+        ...imported,
       } : row.type === 'snapshot_created' ? {
         snapshot: { filePath: row.filePath ?? '' },
       } : row.type === 'checkpoint_created' ? {

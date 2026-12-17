@@ -284,3 +284,29 @@ test("过程可折叠，历史回放保留分界，不折叠中止、代码或�
     ({ type, seq, payload: { turnId: "turn", content, ...(seq === 2 && { answerStart: progress.length }) } })));
   assert.deepEqual(splitAssistantOutput(restored), { progress, answer });
 });
+
+test("外部导入消息保留来源且不会合并成正在流式回复的助手轮次", async () => {
+  const { projectEventsToChatEntries } = await import("../src/utils/harness.ts");
+  const source = {
+    harnessId: "codex",
+    profileKey: "a".repeat(32),
+    externalId: "thread-1",
+    sourceItemId: "item-1"
+  };
+  const events = [
+    { id: "u1", seq: 1, role: "user", type: "user_message", payload: { content: "旧问题", imported: true, importSource: source }, createdAt: "2026-12-16T08:00:00Z" },
+    { id: "a1", seq: 2, role: "assistant", type: "assistant_message", payload: { content: "旧回答一", imported: true, importSource: source }, createdAt: "2026-12-16T08:01:00Z" },
+    { id: "a2", seq: 3, role: "assistant", type: "assistant_message", payload: { content: "旧回答二", imported: true, importSource: source }, createdAt: "2026-12-16T08:02:00Z" }
+  ];
+  const entries = projectEventsToChatEntries(events, []);
+  assert.equal(entries.length, 3);
+  assert.equal(entries[0].imported, true);
+  assert.deepEqual(entries[0].importSource, {
+    harnessId: "codex",
+    externalId: "thread-1"
+  });
+  assert.deepEqual(entries.slice(1).map((entry) => entry.content), ["旧回答一", "旧回答二"]);
+  assert.equal(entries.slice(1).every((entry) => entry.harnessId === "codex"), true);
+  assert.equal(entries.slice(1).some((entry) => entry.isStreaming), false);
+  assert.equal(entries.slice(1).some((entry) => entry.turnId), false);
+});

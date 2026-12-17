@@ -14,6 +14,7 @@ import { dataHome, fileInfo, isPortablePathSegment, resolveHostPath, sessionFile
 import {
   agentConfigPatchSchema, agentModelConnectionSchema, agentModelConnectionTestSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
   checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, desktopConfigPatchSchema, emptyBodySchema, mergeTaskSchema,
+  externalSessionHarnessSchema,
   previewTicketsSchema, revertCheckpointSchema, saveWorkspaceProjectActionsSchema, setModelContextWindowSchema,
   maxAttachmentFileBytes, NATIVE_HARNESS, orchestrationPreflightSchema, orchestrationProfilePatchSchema, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
   updateCheckSchema, updateHarnessConfigSchema, updatePatchSchema, updateWorkflowGraphSchema, VERSION,
@@ -58,6 +59,7 @@ import { AgentLoop } from './agent-loop.ts';
 import { AttachmentStore } from './attachments.ts';
 import { BrowserManager } from './browser-manager.ts';
 import { EventStreams } from './event-stream.ts';
+import { ExternalSessions } from './external-sessions.ts';
 import { AcpAdapter, ACP_HARNESS_PRESETS, createBuiltinAcpHarnesses } from './harnesses/acp-adapter.ts';
 import { ClaudeCodeAdapter } from './harnesses/claude-code-adapter.ts';
 import { CodexAdapter } from './harnesses/codex-adapter.ts';
@@ -447,6 +449,7 @@ export async function startRuntime({
     },
   );
   const shutdown = new AbortController();
+  const externalSessions = new ExternalSessions({ store, registry, signal: shutdown.signal });
   const magpie = new MagpieStatusMonitor(models);
   let indexTimer: NodeJS.Timeout | undefined;
   let storageTimer: NodeJS.Timeout | undefined;
@@ -530,6 +533,7 @@ export async function startRuntime({
   const agent: SessionRouter = new SessionRouter({
     store, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
     sharedModels,
+    externalSessionContinuity: externalSessions,
     onSettled(id) {
       if (!shutdown.signal.aborted) queues.advance(id);
     },
@@ -1021,6 +1025,36 @@ export async function startRuntime({
       return send(res, await pipeline.retryStage(id, nested as Parameters<typeof pipeline.retryStage>[1], await readBody(req, workflowRetryStageSchema)));
     }
 
+    if (resource === 'external-sessions') {
+      if (count === 1 && method === 'GET') {
+        const parsed = externalSessionHarnessSchema.safeParse(url.searchParams.get('harnessId'));
+        if (!parsed.success) throw badRequest();
+        const query = url.searchParams.get('q') ?? '';
+        const cursor = url.searchParams.get('cursor') ?? undefined;
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit === null ? undefined : Number(rawLimit);
+        if (query.length > 512 || (cursor?.length ?? 0) > 4096 ||
+            (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100))) throw badRequest();
+        return send(res, await externalSessions.list(parsed.data, {
+          ...(query.trim() ? { query } : {}),
+          ...(cursor ? { cursor } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        }, shutdown.signal));
+      }
+      if (count === 2 && id === 'preview' && method === 'POST') {
+        const input = await readBody(req, schemas.externalSessionPreview);
+        return send(res, await externalSessions.preview({
+          harnessId: input.harnessId, profileKey: input.profileKey, externalId: input.externalId,
+        }, {
+          ...(input.cursor ? { cursor: input.cursor } : {}),
+          ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        }, shutdown.signal));
+      }
+      if (count === 2 && id === 'import' && method === 'POST') return send(res, await externalSessions.import(
+        await readBody(req, schemas.externalSessionImport), shutdown.signal));
+      throw new ApiError(40401, '接口不存在');
+    }
+
     if (resource === 'harnesses') {
       if (count === 1 && method === 'GET') {
         return send(res, url.searchParams.get('refresh') === '1' ? await registry.listFresh() : await registry.list());
@@ -1299,6 +1333,17 @@ export async function startRuntime({
           // 队列暂停时仍可单独处理当前轮未完成的步骤，不会连带恢复后续指令。
           const queue = queues.get(id);
           if (queue.items.length && !queue.paused) throw new ApiError(40301, '请加入队列，或先处理待发送指令');
+          const session = store.session(id);
+          const imported = store.externalSessionImport(id);
+          const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
+          const keepsNativeRoute = input.modelSource !== 'creaone' && !input.providerId && !store.sessionProvider(id);
+          if (imported?.resumeBound && keepsNativeRoute && target === imported.sourceHarness &&
+              (target === 'claude-code' || target === 'codex')) {
+            const binding = store.harnessBinding(id, target);
+            if (binding?.externalSessionId) {
+              await externalSessions.verifyResume(id, target, binding.externalSessionId, shutdown.signal);
+            }
+          }
           return send(res, agent.start(id, input));
         }
         if (method === 'POST' && action === 'guidance') {

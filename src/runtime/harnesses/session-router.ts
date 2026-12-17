@@ -32,6 +32,7 @@ import { turnPrompt } from './types.ts';
 import type { HarnessAdapter, HarnessSteer, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, TurnSignal } from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
+import type { ExternalSessionContinuity } from '../external-sessions.ts';
 
 const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
 const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务，并调用 read_session_history 回查当前会话。' +
@@ -68,6 +69,7 @@ export class SessionRouter {
   private readonly attachments?: AttachmentStore;
   private readonly titles: SessionTitleService;
   private readonly sharedModels?: SharedModelRouter;
+  private readonly externalSessionContinuity?: ExternalSessionContinuity;
   private readonly onSettled?: (id: string) => void;
   readonly gate: PermissionGate;
 
@@ -77,6 +79,7 @@ export class SessionRouter {
     orchestrator?: OrchestratorEngine; orchestratorMcp?: OrchestratorMcpServer; attachments?: AttachmentStore;
     titles?: SessionTitleService; onSettled?: (id: string) => void;
     sharedModels?: SharedModelRouter;
+    externalSessionContinuity?: ExternalSessionContinuity;
   }) {
     this.onSettled = options.onSettled;
     this.store = options.store;
@@ -91,6 +94,7 @@ export class SessionRouter {
     this.attachments = options.attachments;
     this.titles = options.titles ?? new SessionTitleService({ store: options.store, publish: options.publish, signal: this.shutdown.signal });
     this.sharedModels = options.sharedModels;
+    this.externalSessionContinuity = options.externalSessionContinuity;
   }
 
   isActive(id: string) {
@@ -231,7 +235,8 @@ export class SessionRouter {
     const current = this.store.harnessBinding(id, harness);
     const receiverVersion = this.store.harnessReceiverVersion(harness);
     if (current) return current.receiverVersion === receiverVersion && (current.routeId || '') === routeId ? current : undefined;
-    if (harness !== NATIVE_HARNESS || !history.some(event => event.type === 'user_message')) return undefined;
+    if (harness !== NATIVE_HARNESS || !history.some(event => event.type === 'user_message') ||
+        this.store.externalSessionImport(id)) return undefined;
     // 旧版会话的内置历史直接从事件重建，无需再作为交接文本注入一次。
     if (!this.store.hasExternalTurnStarted(id)) {
       return { externalSessionId: id, lastSyncedSeq: history.at(-1)!.seq, receiverVersion, routeId };
@@ -269,10 +274,12 @@ export class SessionRouter {
     const current = input.harnessId === session.activeHarness;
     const config = this.store.harnessConfig(input.harnessId);
     const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
+    const importedNativeDefault = Boolean(this.store.externalSessionImport(id) &&
+      input.modelSource === undefined && !input.providerId && !this.store.sessionProvider(id));
     let modelId = input.modelId ?? (input.providerId ? '' : current ? session.activeModel || config?.defaultModel : config?.defaultModel) ?? '';
     let providerId = input.harnessId === NATIVE_HARNESS
       ? input.providerId ?? (current && !input.modelId ? this.store.sessionProvider(id) : undefined)
-      : input.modelSource === 'native' ? undefined
+      : input.modelSource === 'native' || importedNativeDefault ? undefined
       : input.providerId ?? (current && input.modelSource !== 'creaone' &&
           (!input.modelId || input.modelId === session.activeModel)
           ? this.store.sessionProvider(id) : sharedConfig?.sharedConnectionId);
@@ -283,7 +290,11 @@ export class SessionRouter {
     } else if (input.harnessId !== NATIVE_HARNESS && providerId && !modelId) {
       modelId = sharedConfig?.sharedConnectionId === providerId ? sharedConfig.sharedModelId ?? '' : '';
     } else if (input.harnessId !== NATIVE_HARNESS && !providerId) {
-      modelId = input.modelId ?? (input.modelSource === 'native' ? config?.defaultModel : current ? session.activeModel : config?.defaultModel) ?? '';
+      modelId = input.modelId ?? (input.modelSource === 'native'
+        ? config?.defaultModel
+        : importedNativeDefault && current
+          ? session.activeModel || config?.defaultModel
+          : current ? session.activeModel : config?.defaultModel) ?? '';
     }
     const history = this.store.conversationEvents(id);
     const routeId = input.harnessId !== NATIVE_HARNESS && providerId
@@ -298,14 +309,18 @@ export class SessionRouter {
     return { session: next, switched: Boolean(event), fromHarness: session.activeHarness ?? NATIVE_HARNESS, toHarness: input.harnessId };
   }
 
-  start(id: string, input: Input<'message'>, acceptQueued?: () => void) {
+  start(id: string, input: Input<'message'>, acceptQueued?: () => void, rejectQueued?: (error: unknown) => void) {
     this.ensureIdle(id);
     const session = this.store.session(id);
     const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
     const adapter = this.registry.get(target);
+    const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
+      : adapter.id === 'codex' ? 'codex' as const : undefined;
     const config = this.store.harnessConfig(target);
     const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
     const same = target === session.activeHarness;
+    const importedNativeDefault = Boolean(this.store.externalSessionImport(id) &&
+      input.modelSource === undefined && !input.providerId && !this.store.sessionProvider(id));
     let modelId = input.modelId ?? (input.providerId ? '' : same ? session.activeModel || config?.defaultModel : config?.defaultModel) ?? '';
     let providerId: string | undefined;
     if (target === NATIVE_HARNESS) {
@@ -313,13 +328,17 @@ export class SessionRouter {
       modelId = selected.id;
       providerId = selected.provider.id;
     } else {
-      providerId = input.modelSource === 'native' ? undefined
+      providerId = input.modelSource === 'native' || importedNativeDefault ? undefined
         : input.providerId ?? (same && input.modelSource !== 'creaone' &&
             (!input.modelId || input.modelId === session.activeModel)
             ? this.store.sessionProvider(id) : sharedConfig?.sharedConnectionId);
       if (providerId && !modelId) modelId = sharedConfig?.sharedConnectionId === providerId ? sharedConfig.sharedModelId ?? '' : '';
       if (!providerId) modelId = input.modelId ??
-        (input.modelSource === 'native' ? config?.defaultModel : same ? session.activeModel : config?.defaultModel) ?? '';
+        (input.modelSource === 'native'
+          ? config?.defaultModel
+          : importedNativeDefault && same
+            ? session.activeModel || config?.defaultModel
+            : same ? session.activeModel : config?.defaultModel) ?? '';
     }
     const { rootPath } = this.store.workspace(session.workspaceId);
     const repo = session.workspaceKind === 'coding' && rootPath ? detectGitRepo(rootPath) : null;
@@ -566,6 +585,32 @@ export class SessionRouter {
     let release: (() => void) | undefined;
     let releaseWorkspace: (() => void) | undefined;
     let materializedTemps: ReturnType<AttachmentStore['materializeTemps']> | undefined;
+    const runExternalTurn = (next: Session) => this.runExternal(
+      adapter, next, request, beforeTurn, afterTurn, synchronize,
+      path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
+        selectedIds, declaredWrites,
+        ...(contextFallback ? {
+          contextFallback: {
+            reason: 'context_window',
+            message: '目标模型无法容纳原会话上下文，已改用新会话并发送精简交接上下文。',
+          },
+        } : {}),
+      },
+    );
+    let committed = false;
+    const commitUserMessage = () => {
+      const next = this.store.transaction(() => {
+        const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas };
+        onAccept(message);
+        this.store.claimPendingHandoffSelections(id, target, selectedIds, turnId);
+        const updated = input.scene || input.permissionMode
+          ? this.store.updateSession(id, { scene: input.scene, permissionMode: input.permissionMode }) : this.store.session(id);
+        this.store.append(id, 'user', 'user_message', message);
+        return updated;
+      });
+      committed = true;
+      return next;
+    };
     try {
       releaseWorkspace = workspaceKey
         ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
@@ -576,26 +621,34 @@ export class SessionRouter {
           materializedTemps = this.attachments.materializeTemps(id, tempAttachmentIds);
         }
         request.systemAppend = planningSystem;
-        const next = this.store.transaction(() => {
-          const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas };
-          onAccept(message);
-          this.store.claimPendingHandoffSelections(id, target, selectedIds, turnId);
-          const updated = input.scene || input.permissionMode
-            ? this.store.updateSession(id, { scene: input.scene, permissionMode: input.permissionMode }) : this.store.session(id);
-          this.store.append(id, 'user', 'user_message', message);
-          return updated;
-        });
         if (adapter.kind === 'acp') release = this.registry.retain(adapter);
-        task = Promise.resolve().then(() => this.runExternal(adapter, next, request, beforeTurn, afterTurn, synchronize,
-          path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
-            selectedIds, declaredWrites,
-            ...(contextFallback ? {
-              contextFallback: {
-                reason: 'context_window',
-                message: '目标模型无法容纳原会话上下文，已改用新会话并发送精简交接上下文。',
-              },
-            } : {}),
-          }));
+        const importedSessionId = request.externalSessionId;
+        if (importedSessionId && importedHarness) {
+          task = Promise.resolve().then(async () => {
+            try {
+              // 导入来源的续接必须在落用户消息和启动模型前再次核对源时间线、cwd 与运行状态。
+              await this.externalSessionContinuity?.verifyResume(
+                id, importedHarness, importedSessionId, controller.signal);
+              const next = commitUserMessage();
+              if (queuedMessage) this.publish('user_message', queuedMessage);
+              return await runExternalTurn(next);
+            } catch (error) {
+              if (!committed) {
+                try {
+                  rejectQueued?.(error);
+                } catch {
+                  // 队列状态写入失败不能覆盖本轮真实错误；原队列项仍会保留。
+                }
+                materializedTemps?.cleanup();
+              }
+              throw error;
+            }
+          });
+        } else {
+          // 普通外部轮次继续保持原有同步提交，只把导入来源的额外核对放入启动任务。
+          const next = commitUserMessage();
+          task = Promise.resolve().then(() => runExternalTurn(next));
+        }
       } else {
         task = this.native.run(request, {
           bind: synchronize,
@@ -612,6 +665,7 @@ export class SessionRouter {
     } catch (error) {
       // 仅回收本次预检后新建且尚未交给适配器的副本；已有副本与会话附件保持不动。
       materializedTemps?.cleanup();
+      release?.();
       releaseWorkspace?.();
       throw error;
     }
@@ -661,6 +715,8 @@ export class SessionRouter {
     coveredByCheckpoint: (path: string) => boolean, active: Active,
     options: { selectedIds: string[]; declaredWrites: Set<string>; contextFallback?: { reason: HandoffFallbackReason; message: string } }) {
     const sessionId = session.id;
+    const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
+      : adapter.id === 'codex' ? 'codex' as const : undefined;
     const scope = { sessionId, turnId: request.turnId };
     const { signal } = request;
     const started = { ...scope, scene: session.scene, modelId: request.modelId ?? '', harnessId: adapter.id };
@@ -849,6 +905,11 @@ export class SessionRouter {
     if (failure) this.publish('turn_error', { ...scope, ...failure });
     else this.publish('turn_completed', terminal);
     if (!failure && !signal.aborted) {
+      const completedExternalId = externalId || deliveredExternalId || request.externalSessionId;
+      if (delivered && completedExternalId && importedHarness) {
+        await this.externalSessionContinuity?.recordCompletedTurn(sessionId, importedHarness, completedExternalId)
+          .catch(() => {});
+      }
       // 外部引擎轮次成功完成后异步总结会话标题（默认「新会话」且用户未改名时），失败降级从首条需求提炼。
       const prompt = request.input.content ?? '';
       this.titles.schedule(sessionId, {

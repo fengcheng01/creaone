@@ -129,6 +129,23 @@
 }
 .new-chat-btn svg { color: var(--accent); }
 .new-chat-btn:hover { border-color: var(--border-strong); }
+.sidebar-import-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 34px;
+  padding: 0 10px;
+  flex: none;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  color: var(--text-secondary);
+  background: transparent;
+}
+.sidebar-import-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-elevated);
+}
 .search-box input {
   flex: 1;
   min-width: 0;

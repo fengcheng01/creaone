@@ -2594,6 +2594,11 @@ export const ChatStage: React.FC = () => {
     ) : entry.role === "user" ? (
       <div key={entry.id} className="msg-row anim-in" data-message-id={entry.id}>
         <div className="msg-user-wrap">
+          {entry.imported && (
+            <div className="imported-message-note" role="note">
+              导入历史 · {entry.importSource?.harnessId === "claude-code" ? "Claude Code" : "Codex"} · 不参与本轮统计
+            </div>
+          )}
           <div className="msg-user">
             <div>{renderInlineCodeText(entry.content)}</div>
             <MessageAttachments
@@ -2622,37 +2627,45 @@ export const ChatStage: React.FC = () => {
             >
               {copiedUserEntryId === entry.id ? "✓ 已复制" : "复制"}
             </button>
-            <button
-              type="button"
-              className={`msg-action-btn ${editingMessageMeta?.entryId === entry.id ? "active" : ""}`}
-              onClick={() => handleEditUserMessage(entry)}
-              title="回填到输入框修改后重新发送"
-            >
-              编辑
-            </button>
+            {!entry.imported && (
+              <button
+                type="button"
+                className={`msg-action-btn ${editingMessageMeta?.entryId === entry.id ? "active" : ""}`}
+                onClick={() => handleEditUserMessage(entry)}
+                title="回填到输入框修改后重新发送"
+              >
+                编辑
+              </button>
+            )}
           </div>
         </div>
       </div>
     ) : (
-      <AssistantMessageCard
-        sourceCall={sourceCall}
-        sessionId={activeSession?.id}
-        key={entry.id}
-        entry={entry}
-        scenes={scenes}
-        harnesses={harnesses}
-        tasks={entry.turnId ? (tasksByTurnId.get(entry.turnId) ?? EMPTY_TASKS) : EMPTY_TASKS}
-        taskProgressMap={taskProgressMap}
-        streamingBusy={isStreaming || sending}
-        onDraftRecovery={entry === latestMessage && !sourceCall && !isStreaming && !sending && !editingMessageMeta &&
-          !orchestrateBarOpen && !pendingApprovals.length && !loadingSessionData ? handleDraftRecovery : undefined}
-        onContinueSteps={handleContinueRemainingSteps}
-        onLinkError={handleLinkError}
-        onQuoteReply={quoteReplyToComposer}
-        onResolveApproval={resolveApproval}
-        onCancelTask={cancelAgentTask}
-        onViewDiff={handleOpenTaskDiffPanel}
-      />
+      <React.Fragment key={entry.id}>
+        {entry.imported && (
+          <div className="imported-message-note assistant" role="note">
+            导入历史 · {entry.importSource?.harnessId === "claude-code" ? "Claude Code" : "Codex"} · 原工具活动未导入
+          </div>
+        )}
+        <AssistantMessageCard
+          sourceCall={sourceCall}
+          sessionId={activeSession?.id}
+          entry={entry}
+          scenes={scenes}
+          harnesses={harnesses}
+          tasks={entry.turnId ? (tasksByTurnId.get(entry.turnId) ?? EMPTY_TASKS) : EMPTY_TASKS}
+          taskProgressMap={taskProgressMap}
+          streamingBusy={isStreaming || sending}
+          onDraftRecovery={entry === latestMessage && !sourceCall && !isStreaming && !sending && !editingMessageMeta &&
+            !orchestrateBarOpen && !pendingApprovals.length && !loadingSessionData ? handleDraftRecovery : undefined}
+          onContinueSteps={handleContinueRemainingSteps}
+          onLinkError={handleLinkError}
+          onQuoteReply={quoteReplyToComposer}
+          onResolveApproval={resolveApproval}
+          onCancelTask={cancelAgentTask}
+          onViewDiff={handleOpenTaskDiffPanel}
+        />
+      </React.Fragment>
     );
   };
 

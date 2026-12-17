@@ -55,6 +55,27 @@ const schema = /* sql */ `
     updated_at TEXT NOT NULL, receiver_version INTEGER NOT NULL DEFAULT 0, route_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(session_id, harness_id)
   );
+  CREATE TABLE IF NOT EXISTS external_session_imports (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    source_harness TEXT NOT NULL,
+    source_profile_key TEXT NOT NULL,
+    source_external_id TEXT NOT NULL,
+    source_cwd TEXT,
+    source_revision TEXT NOT NULL DEFAULT '',
+    imported_through TEXT,
+    imported_count INTEGER NOT NULL DEFAULT 0,
+    resume_bound INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(source_harness, source_profile_key, source_external_id)
+  );
+  CREATE TABLE IF NOT EXISTS external_session_messages (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    source_item_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    created_at TEXT,
+    PRIMARY KEY(session_id, source_item_id)
+  );
   CREATE TABLE IF NOT EXISTS session_handoff_selections (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,

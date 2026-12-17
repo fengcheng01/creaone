@@ -41,6 +41,11 @@ import type {
   ExportExcelInput,
   ExportWordInput,
   ExportWorkflowResult,
+  ExternalSessionHarness,
+  ExternalSessionImportResult,
+  ExternalSessionPreview,
+  ExternalSessionRef,
+  ExternalSessionSummary,
   ExtensionPlugin,
   ExtensionSkill,
   ExtensionsData,
@@ -419,6 +424,41 @@ class CreaOneApiClient {
 
   public createSession(input: CreateSessionInput): Promise<Session> {
     return this.request<Session>("/sessions", {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public listExternalSessions(input: {
+    harnessId: ExternalSessionHarness;
+    q?: string;
+    cursor?: string;
+    limit?: number;
+  }, signal?: AbortSignal): Promise<{ sessions: ExternalSessionSummary[]; nextCursor?: string }> {
+    const query = new URLSearchParams({ harnessId: input.harnessId });
+    if (input.q?.trim()) query.set("q", input.q.trim());
+    if (input.cursor) query.set("cursor", input.cursor);
+    if (input.limit) query.set("limit", String(input.limit));
+    return this.request(`/external-sessions?${query.toString()}`, { signal });
+  }
+
+  public previewExternalSession(
+    input: ExternalSessionRef & { cursor?: string; limit?: number },
+    signal?: AbortSignal
+  ): Promise<ExternalSessionPreview> {
+    return this.request<ExternalSessionPreview>("/external-sessions/preview", {
+      method: "POST",
+      body: JSON.stringify(input),
+      signal
+    });
+  }
+
+  public importExternalSession(input: ExternalSessionRef & {
+    workspaceId?: string;
+    createWorkspace?: boolean;
+    mode: "resume" | "history";
+  }): Promise<ExternalSessionImportResult> {
+    return this.request<ExternalSessionImportResult>("/external-sessions/import", {
       method: "POST",
       body: JSON.stringify(input)
     });

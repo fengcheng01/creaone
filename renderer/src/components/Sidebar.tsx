@@ -7,13 +7,14 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { resolveSceneMeta, type Session, type WorkspaceKind } from "../types/contract";
 import {
   ArrowDownWideNarrow, ChevronRight, Folder, FolderPlus, Folders, Pencil, Plus,
-  Search, Settings2, SquarePen, Trash2, UserRound, X
+  History, Search, Settings2, SquarePen, Trash2, UserRound, X
 } from "lucide-react";
 import { TaskButton, SessionStatus } from "./TaskCenter";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
 import { formatVersionTag, shouldShowUpdateBanner } from "../utils/browserUpdate";
+import { ExternalSessionImportDialog } from "./ExternalSessionImportDialog";
 
 /** 格式化相对时间展示 */
 function formatRelativeTime(isoString: string, compact = false): string {
@@ -225,6 +226,7 @@ export const Sidebar: React.FC = () => {
   const [spaceName, setSpaceName] = useState("");
   const [spaceRootPath, setSpaceRootPath] = useState("");
   const [submittingSpace, setSubmittingSpace] = useState(false);
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<
     | { kind: "session"; id: string; title: string }
     | { kind: "workspace"; id: string; name: string }
@@ -346,6 +348,15 @@ export const Sidebar: React.FC = () => {
         <button className="new-chat-btn" disabled={runtimeStatus !== "online"}
           onClick={() => void startChat()} title="在当前空间新建对话">
           <SquarePen size={16} /> 新建对话 <kbd>{modifier}N</kbd>
+        </button>
+        <button
+          type="button"
+          className="sidebar-import-btn"
+          disabled={runtimeStatus !== "online"}
+          onClick={() => setImportDialogOpen(true)}
+          title="导入 Claude Code 或 Codex 的本机会话"
+        >
+          <History size={15} /> 导入 Agent 会话
         </button>
         <div className="search-box">
           <Search size={16} />
@@ -473,6 +484,8 @@ export const Sidebar: React.FC = () => {
           }}
         />
       )}
+
+      <ExternalSessionImportDialog open={importDialogOpen} onClose={() => setImportDialogOpen(false)} />
 
       {/* 新建工作空间弹窗 */}
       {spaceModalOpen && (

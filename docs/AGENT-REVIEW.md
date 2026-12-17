@@ -1755,3 +1755,15 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [共享模型集成回归](../test/shared-model-integration.test.mjs)、[配置持久化回归](../test/shared-agent-models.test.mjs)、[编排流水线回归](../test/workflow-pipeline.test.mjs)和[前端规范化回归](../renderer/test/orchestration-ui.test.mjs)覆盖三态保存与清除、显式原生不被默认共享连接覆盖、共享角色在原生未登录时通过预检、审批期间改地址会暂停、轮换 API Key 可继续、完成后改地址不能重跑阶段，以及冻结绑定缺少字段时拒绝派单。
 
 后端的 `687` 项测试中 `683` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `291` 项测试全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和 `git diff --check` 均通过。本轮使用本地模拟供应商、模拟适配器和真实本地 HTTP 接口验证路由与审批时序，没有调用真实模型供应商、真实 Codex 或 Claude Code CLI，也没有进行 Windows 桌面或正式安装包验收。
+
+## 2026-12-18 导入并继续 Claude Code / Codex 本机会话
+
+- [只读发现适配器](../src/runtime/harnesses/external-sessions-util.ts)为 Claude Code 与 Codex 提供统一的列表、预览和分页结果。Claude Code 使用 Agent SDK 的 `listSessions`、`getSessionInfo` 和 `getSessionMessages`；Codex 使用 App Server 的 `thread/list`、`thread/read` 和 `thread/turns/list`。发现与预览不调用模型、`resume`、`query` 或工具执行入口，也不修改源会话和仓库。
+- [导入服务](../src/runtime/external-sessions.ts)把「仅导入历史」和「继续原会话」分开。历史导入按来源引擎、配置目录哈希和原会话 ID 建立稳定身份，按来源事件 ID 去重并保留可见角色、正文、时间与来源；不更新轮次、Token、任务、审批、项目记忆或交付记录。原目录通过真实路径精确匹配，未匹配时可显式登记，不创建目录、复制仓库、建立 Worktree 或检出分支。
+- 继续原会话只接受完整历史导入，并保留原引擎会话 ID。发送前通过运行时和会话路由两次核对来源目录、运行状态和时间线版本；产物尚未完整导入、来源已新增或改写、目录失效或原会话明确仍在运行时拒绝静默续接。Codex 的运行状态取自 App Server；Claude Code SDK 没有跨进程运行锁信息，因此界面明确提示先关闭原窗口。导入会话默认使用原生模型配置，不因引擎有默认共享连接而静默改走 CreaOne 模型路由。
+- [导入弹窗](../renderer/src/components/ExternalSessionImportDialog.tsx)提供搜索、分页、消息预览、工作区选择和两种导入方式；导入消息在对话中标为历史来源且不能从导入用户消息直接编辑重发，助手历史保持独立消息，不拼入当前流式回复。静态检查失败时显示真实原因；只有 Codex 明确返回 JSON-RPC `-32601` 才提示当前版本不支持只读会话接口。快速切换来源或搜索时会丢弃较晚返回的旧列表、旧预览结果。
+- [集成与适配器回归](../test/external-sessions.test.mjs)验证列表和预览不启动模型、历史导入不绑定原线程且不写统计、重复导入去重、分页未完成期间源会话新增后从头核对并补齐、续接绑定原 ID 且不重发历史、源时间线变化或原会话运行中时拒绝继续，以及默认不套用引擎共享连接。[Codex 适配器回归](../test/codex-adapter.test.mjs)和 [Claude 适配器回归](../test/claude-code-adapter.test.mjs)分别校验只读调用边界与错误分类。
+
+首版只支持读取 Claude Code 与 Codex 当前本机配置目录中可发现的文字历史，不包含工具轨迹、附件正文、原权限、审批、MCP、插件、跨机器历史或其他 ACP 引擎。验证使用隔离目录、真实本地 HTTP/SQLite 与模拟适配器，没有读取本机个人历史、调用真实 Claude Code 或 Codex CLI、执行真实模型续接，也没有进行 Windows 桌面或正式安装包验收。
+
+本轮后端 `694` 项测试通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `292` 项测试全部通过。Lint、前后端类型检查、生产构建、SQLite 阅读器校验、运行时冒烟和 `git diff --check` 均通过。

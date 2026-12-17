@@ -1,18 +1,28 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import type { Options, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type {
+  GetSessionInfoOptions, GetSessionMessagesOptions, ListSessionsOptions, Options, SDKSessionInfo, SDKUserMessage,
+  SessionMessage,
+} from '@anthropic-ai/claude-agent-sdk';
 import { runProcess, spawnCliProcess } from '../../platform/process.ts';
-import type { UpdateHarnessConfigInput } from '../../shared/contract.ts';
+import type {
+  ExternalSessionMessage, ExternalSessionSummary, UpdateHarnessConfigInput,
+} from '../../shared/contract.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { stopCli } from './jsonrpc-stdio.ts';
 import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
-import type { HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
+import type { HarnessAdapter, HarnessExternalSessionSource, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
+import {
+  externalCwdAvailable, externalIsoTime, externalMessageKey, externalProfileIdentity, externalTextBlocks,
+  normalizeExternalMessages,
+} from './external-sessions-util.ts';
 
 type RunnerOptions = {
   cwd: string; prompt: string; model?: string; resume?: string; signal: AbortSignal; includePartialMessages: true;
@@ -37,6 +47,137 @@ export function buildClaudeSharedModelEnvironment(route: NonNullable<HarnessTurn
   return env;
 }
 type Runner = (path: string, options: RunnerOptions) => AsyncIterable<unknown>;
+
+type ClaudeSessionReader = {
+  listSessions(options?: ListSessionsOptions): Promise<SDKSessionInfo[]>;
+  getSessionInfo(sessionId: string, options?: GetSessionInfoOptions): Promise<SDKSessionInfo | undefined>;
+  getSessionMessages(sessionId: string, options?: GetSessionMessagesOptions): Promise<SessionMessage[]>;
+};
+
+async function defaultClaudeSessionReader(): Promise<ClaudeSessionReader> {
+  const sdk = await import('@anthropic-ai/claude-agent-sdk');
+  return {
+    listSessions: options => sdk.listSessions(options),
+    getSessionInfo: (sessionId, options) => sdk.getSessionInfo(sessionId, options),
+    getSessionMessages: (sessionId, options) => sdk.getSessionMessages(sessionId, options),
+  };
+}
+
+function claudeSourceRevision(info: SDKSessionInfo) {
+  return createHash('sha256').update(JSON.stringify([
+    info.sessionId, info.lastModified, info.fileSize, info.summary, info.customTitle, info.cwd,
+    info.gitBranch, info.archived, info.createdAt,
+  ])).digest('hex');
+}
+
+function claudeSummary(
+  info: SDKSessionInfo,
+  profileKey: string,
+): ExternalSessionSummary {
+  const title = (info.customTitle || info.summary || info.firstPrompt || 'Claude Code 会话').replace(/\s+/gu, ' ').trim().slice(0, 160);
+  const cwd = info.cwd ?? '';
+  const createdAt = externalIsoTime(info.createdAt);
+  return {
+    harnessId: 'claude-code',
+    profileKey,
+    externalId: info.sessionId,
+    title: title || 'Claude Code 会话',
+    cwd,
+    cwdAvailable: externalCwdAvailable(cwd),
+    ...(info.gitBranch ? { branch: info.gitBranch } : {}),
+    source: 'Claude Code',
+    ...(createdAt ? { createdAt } : {}),
+    updatedAt: externalIsoTime(info.lastModified) ?? new Date().toISOString(),
+    // SDK 提供只读记录，但不提供跨进程的权威运行锁状态。
+    active: null,
+  };
+}
+
+function claudeMessages(raw: SessionMessage[], externalId: string, offset: number): ExternalSessionMessage[] {
+  const messages: ExternalSessionMessage[] = [];
+  for (let index = 0; index < raw.length; index++) {
+    const item = raw[index];
+    if (item.type !== 'user' && item.type !== 'assistant') continue;
+    const message = item.message && typeof item.message === 'object'
+      ? item.message as Record<string, unknown> : { content: item.message };
+    const content = externalTextBlocks(message.content);
+    if (!content.trim()) continue;
+    // SDK 声明类型未列出 transcript 顶层 timestamp，但运行时转换会保留该字段。
+    const timestamp = externalIsoTime((item as SessionMessage & { timestamp?: unknown }).timestamp ??
+      message.timestamp ?? message.created_at);
+    const digest = createHash('sha256').update(content).digest('hex').slice(0, 12);
+    const id = item.uuid?.trim() || externalMessageKey('claude', externalId, offset + index, digest);
+    messages.push({
+      id,
+      role: item.type,
+      content,
+      ...(timestamp ? { createdAt: timestamp } : {}),
+    });
+  }
+  return normalizeExternalMessages(messages);
+}
+
+function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>): HarnessExternalSessionSource {
+  return {
+    harnessId: 'claude-code',
+    async list(_config, options, signal) {
+      signal.throwIfAborted();
+      const identity = externalProfileIdentity('claude-code');
+      const sdk = await reader();
+      signal.throwIfAborted();
+      const offset = options.cursor ? Number(options.cursor) : 0;
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new ApiError(40001, 'Claude Code 会话游标无效');
+      const limit = Math.max(1, Math.min(100, options.limit));
+      const rawLimit = Math.max(limit, Math.min(200, limit * 3 + 20));
+      const page = await sdk.listSessions({ limit: rawLimit, offset });
+      signal.throwIfAborted();
+      const query = options.query?.trim().toLocaleLowerCase();
+      const sessions: ExternalSessionSummary[] = [];
+      let nextCursor: string | undefined;
+      for (let index = 0; index < page.length; index++) {
+        const info = page[index];
+        const summary = claudeSummary(info, identity.profileKey);
+        if (query) {
+          const haystack = [summary.title, info.firstPrompt, summary.cwd, summary.branch, summary.externalId]
+            .filter(Boolean).join('\n').toLocaleLowerCase();
+          if (!haystack.includes(query)) continue;
+        }
+        if (sessions.length >= limit) {
+          nextCursor = String(offset + index);
+          break;
+        }
+        sessions.push(summary);
+      }
+      if (!nextCursor && page.length === rawLimit) nextCursor = String(offset + page.length);
+      return { sessions, ...(nextCursor ? { nextCursor } : {}) };
+    },
+    async read(_config, input, signal) {
+      signal.throwIfAborted();
+      const identity = externalProfileIdentity('claude-code');
+      if (identity.profileKey !== input.profileKey) {
+        throw new ApiError(40901, 'Claude Code 配置目录已变化，请重新选择来源会话');
+      }
+      const sdk = await reader();
+      const info = await sdk.getSessionInfo(input.externalId);
+      signal.throwIfAborted();
+      if (!info) throw new ApiError(40401, 'Claude Code 会话不存在或已移动');
+      const offset = input.cursor ? Number(input.cursor) : 0;
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new ApiError(40001, 'Claude Code 会话游标无效');
+      const limit = Math.max(1, Math.min(100, input.limit));
+      const raw = await sdk.getSessionMessages(input.externalId, { limit: limit + 1, offset });
+      signal.throwIfAborted();
+      const hasMore = raw.length > limit;
+      const messages = claudeMessages(raw.slice(0, limit), input.externalId, offset);
+      return {
+        summary: claudeSummary(info, identity.profileKey),
+        profileLabel: identity.profileLabel,
+        messages,
+        ...(hasMore ? { nextCursor: String(offset + limit) } : {}),
+        sourceRevision: claudeSourceRevision(info),
+      };
+    },
+  };
+}
 // 引擎返回的失败按统一分类给出原因（限流、鉴权、上下文超限等），无法归类时沿用兜底文案。
 const resultError = (detail?: unknown) => providerFailure(detail,
   'Claude Code 未成功完成请求，请检查登录态或会话配置');
@@ -216,10 +357,15 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   readonly id = 'claude-code';
   readonly name = 'Claude Code';
   readonly capabilities = { ...externalCapabilities, canInjectMcp: true, supportsOfficeAndBrowser: true };
+  readonly externalSessions: HarnessExternalSessionSource;
   private readonly runner: Runner;
 
-  constructor(runner: Runner = defaultRunner) {
+  constructor(
+    runner: Runner = defaultRunner,
+    sessionReader: () => Promise<ClaudeSessionReader> = defaultClaudeSessionReader,
+  ) {
     this.runner = runner;
+    this.externalSessions = createClaudeExternalSessions(sessionReader);
   }
 
   async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {

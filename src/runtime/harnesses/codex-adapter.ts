@@ -1,13 +1,22 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { spawnCliProcess } from '../../platform/process.ts';
-import type { HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
+import type {
+  ExternalSessionMessage, ExternalSessionSummary, HarnessModelOption, UpdateHarnessConfigInput,
+} from '../../shared/contract.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
-import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
+import { engineConfigFile, hasCredentials, modelOptions, probeCli, resolveHarnessExecutable } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
-import type { HarnessUsage, HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
+import type {
+  HarnessUsage, HarnessAdapter, HarnessExternalSessionSource, HarnessTurnCallbacks, HarnessTurnRequest,
+} from './types.ts';
+import {
+  externalCwdAvailable, externalIsoTime, externalMessageKey, externalProfileIdentity, externalTextBlocks,
+  normalizeExternalMessages,
+} from './external-sessions-util.ts';
 
 type CodexProcessFactory = (executable: string, options?: { env?: NodeJS.ProcessEnv }) => ChildProcessWithoutNullStreams;
 const turnTimeoutMs = 25 * 60_000;
@@ -27,6 +36,96 @@ type ActiveTurn = {
   notify: (params: Item) => void;
   fail: (error: Error) => void;
 };
+
+function codexStatus(value: unknown): boolean | null {
+  const status = object(value);
+  const type = string(status.type);
+  if (type === 'active') return true;
+  if (['idle', 'notLoaded', 'systemError'].includes(type)) return false;
+  return null;
+}
+
+function codexSource(value: unknown) {
+  if (typeof value === 'string') return value;
+  const source = object(value);
+  if (string(source.custom)) return 'custom:' + string(source.custom);
+  if (source.subAgent) return 'subAgent';
+  return undefined;
+}
+
+function codexThreadSummary(thread: Record<string, unknown>, profileKey: string): ExternalSessionSummary {
+  const id = string(thread.id);
+  if (!id) throw new ApiError(50001, 'Codex 返回了缺少标识的会话');
+  const title = (string(thread.name) || string(thread.preview) || 'Codex 会话').replace(/\s+/gu, ' ').trim().slice(0, 160);
+  const cwd = string(thread.cwd);
+  const git = object(thread.gitInfo);
+  const branch = string(git.branch);
+  const model = string(thread.model);
+  const source = codexSource(thread.source);
+  const createdAt = externalIsoTime(thread.createdAt, 'seconds');
+  return {
+    harnessId: 'codex',
+    profileKey,
+    externalId: id,
+    title: title || 'Codex 会话',
+    cwd,
+    cwdAvailable: externalCwdAvailable(cwd),
+    ...(branch ? { branch } : {}),
+    ...(model ? { model } : {}),
+    ...(source ? { source } : {}),
+    ...(createdAt ? { createdAt } : {}),
+    updatedAt: externalIsoTime(thread.updatedAt, 'seconds') ?? new Date().toISOString(),
+    active: codexStatus(thread.status),
+  };
+}
+
+function codexTurnMessages(turns: unknown[], externalId: string): ExternalSessionMessage[] {
+  const messages: ExternalSessionMessage[] = [];
+  for (const rawTurn of turns) {
+    const turn = object(rawTurn);
+    const turnId = string(turn.id);
+    const startedAt = externalIsoTime(turn.startedAt, 'seconds');
+    const items = Array.isArray(turn.items) ? turn.items : [];
+    for (const rawItem of items) {
+      const item = object(rawItem);
+      const type = string(item.type);
+      if (type !== 'userMessage' && type !== 'agentMessage') continue;
+      const content = type === 'userMessage'
+        ? externalTextBlocks(item.content)
+        : string(item.text);
+      if (!content.trim()) continue;
+      const itemId = string(item.id) || createHash('sha256').update(content).digest('hex').slice(0, 16);
+      const createdAt = externalIsoTime(item.startedAtMs) ?? externalIsoTime(item.completedAtMs) ?? startedAt;
+      messages.push({
+        id: externalMessageKey('codex', externalId, turnId, itemId),
+        role: type === 'userMessage' ? 'user' : 'assistant',
+        content,
+        ...(turnId ? { turnKey: turnId } : {}),
+        ...(createdAt ? { createdAt } : {}),
+      });
+    }
+  }
+  return normalizeExternalMessages(messages);
+}
+
+function codexSourceRevision(thread: Record<string, unknown>, latestTurn: Record<string, unknown>) {
+  const latestItems = Array.isArray(latestTurn.items) ? latestTurn.items : [];
+  const itemIds = latestItems.map(item => string(object(item).id)).filter(Boolean);
+  return createHash('sha256').update(JSON.stringify({
+    id: string(thread.id),
+    updatedAt: thread.updatedAt,
+    status: object(thread.status),
+    name: thread.name,
+    preview: thread.preview,
+    cwd: thread.cwd,
+    model: thread.model,
+    gitInfo: thread.gitInfo,
+    latestTurnId: string(latestTurn.id),
+    latestTurnStatus: latestTurn.status,
+    latestTurnCompletedAt: latestTurn.completedAt,
+    itemIds,
+  })).digest('hex');
+}
 
 class CodexConnection {
   private readonly rpc: JsonRpcStdio;
@@ -75,6 +174,61 @@ class CodexConnection {
       cursors.add(cursor);
     } while (cursors.size < 10);
     return models;
+  }
+
+  async listExternalSessions(
+    profileKey: string,
+    options: { query?: string; cursor?: string; limit: number },
+    signal: AbortSignal,
+  ) {
+    await this.waitForReady(signal);
+    const response = object(await this.rpc.request('thread/list', {
+      cursor: options.cursor || null,
+      limit: Math.max(1, Math.min(100, options.limit)),
+      sortKey: 'updated_at',
+      sortDirection: 'desc',
+      ...(options.query?.trim() ? { searchTerm: options.query.trim() } : {}),
+    }, signal, 20_000));
+    const sessions = (Array.isArray(response.data) ? response.data : [])
+      .map(value => codexThreadSummary(object(value), profileKey));
+    const nextCursor = string(response.nextCursor) || undefined;
+    return { sessions, ...(nextCursor ? { nextCursor } : {}) };
+  }
+
+  async readExternalSession(
+    profileKey: string,
+    input: { externalId: string; cursor?: string; limit: number },
+    signal: AbortSignal,
+  ) {
+    await this.waitForReady(signal);
+    const read = object(await this.rpc.request('thread/read', {
+      threadId: input.externalId,
+      includeTurns: false,
+    }, signal, 20_000));
+    const thread = object(read.thread);
+    if (string(thread.id) !== input.externalId) throw new ApiError(40401, 'Codex 会话不存在或已移动');
+    const page = object(await this.rpc.request('thread/turns/list', {
+      threadId: input.externalId,
+      cursor: input.cursor || null,
+      limit: Math.max(1, Math.min(50, input.limit)),
+      sortDirection: 'asc',
+      itemsView: 'full',
+    }, signal, 20_000));
+    const latestPage = object(await this.rpc.request('thread/turns/list', {
+      threadId: input.externalId,
+      limit: 1,
+      sortDirection: 'desc',
+      itemsView: 'full',
+    }, signal, 20_000));
+    const turns = Array.isArray(page.data) ? page.data : [];
+    const latestTurn = object(Array.isArray(latestPage.data) ? latestPage.data[0] : undefined);
+    const nextCursor = string(page.nextCursor) || undefined;
+    return {
+      summary: codexThreadSummary(thread, profileKey),
+      messages: codexTurnMessages(turns, input.externalId),
+      ...(nextCursor ? { nextCursor } : {}),
+      sourceRevision: codexSourceRevision(thread, latestTurn),
+    };
   }
 
   private async workerConfig(cwd: string, signal: AbortSignal) {
@@ -334,9 +488,49 @@ export class CodexAdapter implements HarnessAdapter {
   private latestPath?: string;
   private stopped = false;
   private readonly isolated = new Set<CodexConnection>();
+  readonly externalSessions: HarnessExternalSessionSource;
 
   constructor(spawn: CodexProcessFactory = (executable, options) => spawnCliProcess(executable, ['app-server'], options)) {
     this.spawn = spawn;
+    this.externalSessions = {
+      harnessId: 'codex',
+      list: async (_config, options, signal) => {
+        const executable = resolveHarnessExecutable('codex', _config);
+        if (!executable) throw new ApiError(40001, '未找到 Codex 程序，无法读取本机会话');
+        const identity = externalProfileIdentity('codex');
+        try {
+          const result = await this.usingConnection(executable,
+            connection => connection.listExternalSessions(identity.profileKey, options, signal));
+          return result;
+        } catch (error) {
+          if (signal.aborted) throw error;
+          if (!(error instanceof ApiError && error.code === 40001 &&
+              error.message === '当前引擎不支持该请求')) throw error;
+          throw new ApiError(40001, '当前 Codex 版本不支持只读会话发现，请升级 Codex 后重试');
+        }
+      },
+      read: async (_config, input, signal) => {
+        const executable = resolveHarnessExecutable('codex', _config);
+        if (!executable) throw new ApiError(40001, '未找到 Codex 程序，无法读取本机会话');
+        const identity = externalProfileIdentity('codex');
+        if (identity.profileKey !== input.profileKey) {
+          throw new ApiError(40901, 'Codex 配置目录已变化，请重新选择来源会话');
+        }
+        try {
+          const result = await this.usingConnection(executable, connection => connection.readExternalSession(
+            identity.profileKey,
+            { externalId: input.externalId, ...(input.cursor ? { cursor: input.cursor } : {}), limit: input.limit },
+            signal,
+          ));
+          return { ...result, profileLabel: identity.profileLabel };
+        } catch (error) {
+          if (signal.aborted) throw error;
+          if (!(error instanceof ApiError && error.code === 40001 &&
+              error.message === '当前引擎不支持该请求')) throw error;
+          throw new ApiError(40001, '当前 Codex 版本不支持只读会话历史分页，请升级 Codex 后重试');
+        }
+      },
+    };
   }
 
   private async usingConnection<T>(path: string, work: (connection: CodexConnection) => Promise<T>) {

@@ -764,6 +764,18 @@ function normalizeHandoffMode(raw: unknown): HandoffMode {
   return "none";
 }
 
+function normalizeImportSource(raw: unknown): ChatEntry["importSource"] {
+  if (!raw || typeof raw !== "object") return undefined;
+  const source = raw as Record<string, unknown>;
+  if (source.harnessId !== "claude-code" && source.harnessId !== "codex") return undefined;
+  if (typeof source.externalId !== "string" || !source.externalId.trim()) return undefined;
+  return {
+    harnessId: source.harnessId,
+    externalId: source.externalId,
+    ...(typeof source.sourceCreatedAt === "string" ? { sourceCreatedAt: source.sourceCreatedAt } : {})
+  };
+}
+
 /** 归并历史事件记录为聊天消息流条目（支持多 Harness 徽标与切换分隔卡投影） */
 export function projectEventsToChatEntries(
   events: readonly SessionEventRecord[],
@@ -820,6 +832,8 @@ export function projectEventsToChatEntries(
         ? p.attachedFiles.filter((x): x is string => typeof x === "string")
         : undefined;
       const attachments = normalizeEventAttachments(p.attachments, attachedFiles);
+      const imported = p.imported === true;
+      const importSource = normalizeImportSource(p.importSource);
       entries.push({
         id: ev.id,
         role: "user",
@@ -827,6 +841,8 @@ export function projectEventsToChatEntries(
         content,
         ...(attachments ? { attachments } : {}),
         attachedFiles,
+        ...(imported ? { imported: true } : {}),
+        ...(importSource ? { importSource } : {}),
         toolCalls: [],
         approvals: [],
         createdAt: ev.createdAt
@@ -887,6 +903,20 @@ export function projectEventsToChatEntries(
     }
 
     if (ev.type === "text_delta" || ev.type === "assistant_message" || ev.type === "message") {
+      if (p.imported === true && ev.type === "assistant_message") {
+        const importSource = normalizeImportSource(p.importSource);
+        entries.push({
+          id: ev.id,
+          role: "assistant",
+          content: typeof p.content === "string" ? p.content : typeof p.text === "string" ? p.text : "",
+          imported: true,
+          ...(importSource ? { harnessId: importSource.harnessId, importSource } : {}),
+          toolCalls: [],
+          approvals: [],
+          createdAt: ev.createdAt
+        });
+        continue;
+      }
       const entry = ensureAssistantEntry(turnId, ev.createdAt);
       const chunk =
         typeof p.delta === "string"

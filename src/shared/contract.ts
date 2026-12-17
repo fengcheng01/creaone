@@ -244,6 +244,63 @@ export interface SessionHandoffOption {
   mode: HandoffMode;
 }
 
+export const externalSessionHarnessSchema = z.enum(['claude-code', 'codex']);
+export type ExternalSessionHarness = z.infer<typeof externalSessionHarnessSchema>;
+export const externalSessionRefSchema = z.strictObject({
+  harnessId: externalSessionHarnessSchema,
+  profileKey: z.string().regex(/^[a-f0-9]{32,64}$/u),
+  externalId: z.string().trim().min(1).max(256).regex(/^[^\0\r\n]+$/u),
+});
+export type ExternalSessionRef = z.infer<typeof externalSessionRefSchema>;
+
+export interface ExternalSessionSummary {
+  harnessId: ExternalSessionHarness;
+  profileKey: string;
+  externalId: string;
+  title: string;
+  cwd: string;
+  cwdAvailable: boolean;
+  branch?: string;
+  model?: string;
+  source?: string;
+  createdAt?: string;
+  updatedAt: string;
+  active: boolean | null;
+  importedSessionId?: string;
+}
+
+export interface ExternalSessionMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  turnKey?: string;
+  createdAt?: string;
+}
+
+export interface ExternalSessionPreview extends ExternalSessionSummary {
+  profileLabel: string;
+  sourceRevision: string;
+  messages: ExternalSessionMessage[];
+  nextCursor?: string;
+  canResume: boolean;
+  resumeReason?: string;
+  matchedWorkspaceId?: string;
+  warnings: string[];
+}
+
+export interface ExternalSessionImportResult {
+  session: Session;
+  workspace: Workspace;
+  importedMessages: number;
+  totalImported: number;
+  truncated: boolean;
+  nextCursor?: string;
+  resumeBound: boolean;
+  createdSession: boolean;
+  createdWorkspace: boolean;
+  warnings: string[];
+}
+
 export interface HarnessCapabilities {
   canBeMaster: boolean;
   canInjectMcp: boolean;
@@ -1026,6 +1083,15 @@ export const schemas = {
   session: z.object({
     workspaceId: id, scene: scene.optional(), title: label.optional(),
     permissionMode: permissionModeSchema.optional(), harnessId: id.optional(),
+  }),
+  externalSessionPreview: externalSessionRefSchema.extend({
+    cursor: z.string().max(4096).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  }),
+  externalSessionImport: externalSessionRefSchema.extend({
+    workspaceId: id.optional(),
+    createWorkspace: z.boolean().optional(),
+    mode: z.enum(['resume', 'history']),
   }),
   sessionUpdate: z.object({ scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(), permissionMode: permissionModeSchema.optional() })
     .refine(input => input.scene !== undefined || input.title !== undefined || input.permissionMode !== undefined, '至少提供一个待更新字段'),

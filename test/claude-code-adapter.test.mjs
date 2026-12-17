@@ -34,6 +34,66 @@ test('Claude 仅给 Master 注入编排 MCP 并放行已配置服务的工具', 
   await adapter.run({ ...request, depth: 1, worker: { mode: 'read_only', hasWorkspace: true } }, callbacks);
 });
 
+test('Claude 会话发现和预览只调用只读 SDK，不启动 runner 或恢复会话', async () => {
+  let runnerCalled = false;
+  const cwd = process.cwd();
+  const info = {
+    sessionId: 'claude-session-1',
+    summary: '整理需求',
+    lastModified: Date.parse('2026-12-17T08:00:00Z'),
+    fileSize: 1234,
+    cwd,
+    gitBranch: 'main',
+    createdAt: Date.parse('2026-12-16T08:00:00Z'),
+  };
+  const rawMessages = [
+    {
+      type: 'user', uuid: 'u1', session_id: info.sessionId, parent_tool_use_id: null, parent_agent_id: null,
+      timestamp: '2026-12-16T08:01:00Z',
+      message: { content: [{ type: 'text', text: '查看这个' }, { type: 'image' }] },
+    },
+    {
+      type: 'assistant', uuid: 'a1', session_id: info.sessionId, parent_tool_use_id: null, parent_agent_id: null,
+      message: { content: [{ type: 'text', text: '已经查看' }, { type: 'tool_use', id: 't1', name: 'Read', input: {} }] },
+    },
+    {
+      type: 'user', uuid: 'u2', session_id: info.sessionId, parent_tool_use_id: null, parent_agent_id: null,
+      message: { content: [{ type: 'text', text: '继续处理' }] },
+    },
+  ];
+  const adapter = new ClaudeCodeAdapter(
+    async function* () { runnerCalled = true; yield { type: 'result', subtype: 'success' }; },
+    async () => ({
+      async listSessions() { return [info, { ...info, sessionId: 'claude-session-2', summary: '另一个会话' }]; },
+      async getSessionInfo() { return info; },
+      async getSessionMessages(_id, options = {}) {
+        const offset = options.offset ?? 0;
+        return rawMessages.slice(offset, offset + (options.limit ?? rawMessages.length));
+      },
+    }),
+  );
+  const signal = new AbortController().signal;
+  const listed = await adapter.externalSessions.list({}, { limit: 1 }, signal);
+  assert.equal(listed.sessions.length, 1);
+  assert.equal(listed.sessions[0].title, '整理需求');
+  assert.equal(listed.sessions[0].active, null);
+  assert.equal(listed.nextCursor, '1');
+
+  const first = await adapter.externalSessions.read({}, {
+    profileKey: listed.sessions[0].profileKey,
+    externalId: info.sessionId,
+    limit: 2,
+  }, signal);
+  assert.equal(first.summary.cwdAvailable, true);
+  assert.equal(first.messages[0].content, '查看这个\n[图片附件未导入]');
+  assert.equal(first.messages[0].createdAt, '2026-12-16T08:01:00.000Z');
+  assert.equal(first.messages[1].content, '已经查看');
+  assert.equal(first.messages[1].id, 'a1');
+  assert.equal(first.nextCursor, '2');
+  assert.ok(first.sourceRevision);
+  assert.equal(runnerCalled, false);
+});
+
 test('Claude 续接流归一化并把工具审批交给调用者', async () => {
   const events = [];
   const ids = [];
