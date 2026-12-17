@@ -3,7 +3,7 @@
  * 仅依赖类型导入，可直接由 Node 单元测试加载验证前后端一致性
  */
 
-import type { ContextWindowResolution, ContextWindowSource } from "../types/contract.ts";
+import type { ContextWindowResolution, ContextWindowSource, HarnessModelOption } from "../types/contract.ts";
 
 export type { ContextWindowResolution, ContextWindowSource };
 
@@ -106,6 +106,23 @@ export function resolveContextWindow(input: ResolveContextWindowInput): ContextW
     source: "fallback",
     detail: "默认估算（未知模型 128K）"
   };
+}
+
+/** 将引擎实际上报的窗口写回当前模型清单，后续会话无需重新退回默认猜测。 */
+export function withReportedModelContextWindow(
+  models: HarnessModelOption[],
+  modelId: string,
+  contextWindow: unknown
+): HarnessModelOption[] {
+  const tokens = normalizePositiveTokens(contextWindow);
+  if (!modelId || tokens === undefined) return models;
+  let found = false;
+  const next = models.map(model => {
+    if (model.id !== modelId) return model;
+    found = true;
+    return model.contextWindow === tokens ? model : { ...model, contextWindow: tokens };
+  });
+  return found ? next : [...next, { id: modelId, label: modelId, contextWindow: tokens }];
 }
 
 /** 将上下文窗口数值格式化为紧凑标签（0 或非法值返回 "—" 而非伪造 128K） */

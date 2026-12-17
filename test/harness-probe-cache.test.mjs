@@ -65,6 +65,52 @@ test('引擎探测缓存新鲜时跨实例复用，不重新拉起外部探测',
   assert.equal(calls, 1);
 });
 
+test('引擎实时上报的上下文窗口写入探测缓存并在复检后保留', async () => {
+  const { records, cache } = memoryProbeCache();
+  const first = new HarnessRegistry(
+    [fakeAdapter(async () => harnessInfo('1.0.0'))],
+    () => ({}),
+    { probeCache: cache },
+  );
+  await first.list();
+  first.rememberContextWindow('fake-agent', 'fake-model', 1_000_000);
+  first.rememberContextWindow('fake-agent', 'group/routed', 1_000_000);
+
+  assert.deepEqual(
+    records.get('fake-agent').info.models.map(model => [model.id, model.contextWindow]),
+    [['fake-model', 1_000_000], ['group/routed', 1_000_000]],
+  );
+  assert.deepEqual(first.modelContextWindow('fake-agent', 'group/routed'), {
+    modelId: 'group/routed',
+    tokens: 1_000_000,
+  });
+
+  const second = new HarnessRegistry(
+    [fakeAdapter(async () => harnessInfo('2.0.0'))],
+    () => ({}),
+    { probeCache: cache },
+  );
+  const reopened = (await second.list())[0];
+  assert.equal(reopened.models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
+  assert.equal(reopened.models.find(model => model.id === 'group/routed').contextWindow, 1_000_000);
+
+  const refreshed = await second.probe('fake-agent', true);
+  assert.equal(refreshed.version, '2.0.0');
+  assert.equal(refreshed.models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
+  assert.equal(refreshed.models.find(model => model.id === 'group/routed').contextWindow, 1_000_000);
+  assert.equal(records.get('fake-agent').info.version, '2.0.0');
+
+  const changedConfig = new HarnessRegistry(
+    [fakeAdapter(async () => harnessInfo('3.0.0'))],
+    () => ({ defaultModel: 'other-model' }),
+    { probeCache: cache },
+  );
+  const reconfigured = (await changedConfig.list())[0];
+  assert.equal(reconfigured.version, '3.0.0');
+  assert.equal(reconfigured.models.find(model => model.id === 'fake-model').contextWindow, undefined);
+  assert.equal(reconfigured.models.find(model => model.id === 'group/routed'), undefined);
+});
+
 test('过期缓存先返回旧结果并在后台复检，复检完成后更新缓存', async () => {
   const { records, cache } = memoryProbeCache();
   const old = harnessInfo('1.0.0', new Date(Date.now() - 11 * 60_000).toISOString());

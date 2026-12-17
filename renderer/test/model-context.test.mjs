@@ -4,6 +4,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   DISCOVERED_CTX_TTL_MS,
   FALLBACK_CONTEXT_WINDOW,
@@ -14,9 +15,12 @@ import {
   parseContextWindowOverrideInput,
   parseDiscoveredContextCacheV2,
   resolveContextWindow,
-  serializeDiscoveredContextCacheV2
+  serializeDiscoveredContextCacheV2,
+  withReportedModelContextWindow
 } from "../src/utils/modelContext.ts";
 import { resolveModelOptionMeta } from "../src/utils/telemetry.ts";
+
+const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 
 test("resolveContextWindow 严格遵循 user > discovered > provider > builtin > fallback 优先级且不再强制 group/* 为 1M", () => {
   // 1. user 最高优先级，覆盖 discovered、provider 与 builtin
@@ -75,6 +79,34 @@ test("resolveContextWindow 严格遵循 user > discovered > provider > builtin >
   assert.equal(fallbackWin.tokens, FALLBACK_CONTEXT_WINDOW);
   assert.equal(fallbackWin.source, "fallback");
   assert.match(fallbackWin.detail, /默认估算/);
+});
+
+test("引擎上报的模型窗口写回模型清单，并支持探测清单里未列出的路由模型", () => {
+  const models = [
+    { id: "gpt-5-codex", label: "GPT-5 Codex" },
+    { id: "claude-main", label: "Claude", contextWindow: 200_000 },
+  ];
+  const updated = withReportedModelContextWindow(models, "gpt-5-codex", 1_000_000);
+  assert.equal(updated.find(model => model.id === "gpt-5-codex")?.contextWindow, 1_000_000);
+  assert.equal(updated.find(model => model.id === "claude-main")?.contextWindow, 200_000);
+  assert.equal(models[0].contextWindow, undefined, "不得原地修改模型清单");
+
+  const withRoute = withReportedModelContextWindow(updated, "group/routed", 1_000_000);
+  assert.deepEqual(withRoute.at(-1), {
+    id: "group/routed",
+    label: "group/routed",
+    contextWindow: 1_000_000,
+  });
+  assert.equal(withReportedModelContextWindow(updated, "gpt-5-codex", 0), updated);
+});
+
+test("外部引擎未上报窗口时保持未知，不用 128K 兜底值计算占用比例", () => {
+  const workbench = read("../src/stores/workbench.tsx");
+  const chat = read("../src/components/ChatStage.tsx");
+  assert.match(workbench, /withReportedModelContextWindow\(/);
+  assert.match(workbench, /return matched\?\.contextWindow[\s\S]{0,120}: null;/);
+  assert.match(workbench, /activeHarness === "creaone-native" && raw\.contextWindow > 0/);
+  assert.match(chat, /上下文窗口：等待引擎上报/);
 });
 
 test("resolveContextWindow 防御 0、负数、小数、NaN 与超限值", () => {

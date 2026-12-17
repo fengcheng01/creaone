@@ -40,7 +40,11 @@ export class HarnessRegistry {
   private readonly installing = new Set<HarnessId>();
   private readonly adapters: Map<HarnessId, HarnessAdapter>;
   private readonly cache = new Map<HarnessId, Promise<HarnessInfo>>();
-  private readonly contextWindows = new Map<HarnessId, { defaultModel: string; models: Map<string, number> }>();
+  private readonly contextWindows = new Map<HarnessId, {
+    fingerprint: string;
+    defaultModel: string;
+    models: Map<string, number>;
+  }>();
   private readonly configFor: (id: HarnessId) => UpdateHarnessConfigInput;
   private readonly options: HarnessRegistryOptions;
   private readonly shutdown = new AbortController();
@@ -144,7 +148,7 @@ export class HarnessRegistry {
       if (!record || record.info?.id !== id) return;
       if (record.fingerprint !== this.cacheFingerprint(id, config)) return;
       if (!this.contextWindows.has(id)) this.rememberModelWindows(id, record.info);
-      return record.info;
+      return this.withKnownContextWindows(id, record.info);
     } catch {
       return;
     }
@@ -174,14 +178,15 @@ export class HarnessRegistry {
       .then(info => {
         const resolved = { ...info, kind: info.kind ?? adapter.kind ?? 'builtin' as const };
         this.rememberModelWindows(id, resolved);
+        const enriched = this.withKnownContextWindows(id, resolved);
         if (id !== NATIVE_HARNESS && this.options.probeCache && this.cacheFingerprint(id, this.configFor(id)) === fingerprint) {
           try {
-            this.options.probeCache.set(id, { fingerprint, info: resolved });
+            this.options.probeCache.set(id, { fingerprint, info: enriched });
           } catch {
             // 缓存写入失败不影响本轮探测结果。
           }
         }
-        return resolved;
+        return enriched;
       });
     this.cache.set(id, pending);
     void pending.catch(() => {
@@ -191,27 +196,74 @@ export class HarnessRegistry {
   }
 
   private rememberModelWindows(id: HarnessId, info: HarnessInfo) {
-    const models = new Map<string, number>();
+    const fingerprint = this.cacheFingerprint(id, this.configFor(id));
+    const existing = this.contextWindows.get(id);
+    const current = existing?.fingerprint === fingerprint
+      ? existing
+      : { fingerprint, defaultModel: '', models: new Map<string, number>() };
+    if (info.defaultModel) current.defaultModel = info.defaultModel;
     if (Array.isArray(info.models)) {
       for (const model of info.models) {
         const contextWindow = normalizeContextWindowTokens(model.contextWindow);
-        if (contextWindow !== undefined) models.set(model.id, contextWindow);
+        if (contextWindow !== undefined) current.models.set(model.id, contextWindow);
       }
     }
-    this.contextWindows.set(id, { defaultModel: info.defaultModel ?? '', models });
+    this.contextWindows.set(id, current);
+  }
+
+  private withKnownContextWindows(id: HarnessId, info: HarnessInfo): HarnessInfo {
+    const known = this.contextWindows.get(id);
+    if (!known?.models.size || !Array.isArray(info.models)) return info;
+    let changed = false;
+    const models = info.models.map(model => {
+      const contextWindow = normalizeContextWindowTokens(model.contextWindow) ?? known.models.get(model.id);
+      if (contextWindow === undefined || contextWindow === model.contextWindow) return model;
+      changed = true;
+      return { ...model, contextWindow };
+    });
+    const listed = new Set(models.map(model => model.id));
+    for (const [modelId, contextWindow] of known.models) {
+      if (listed.has(modelId)) continue;
+      changed = true;
+      models.push({ id: modelId, label: modelId, contextWindow });
+    }
+    return changed ? { ...info, models } : info;
   }
 
   rememberContextWindow(id: HarnessId, modelId: string, contextWindow: unknown) {
     const tokens = normalizeContextWindowTokens(contextWindow);
     if (!modelId || tokens === undefined) return;
-    const current = this.contextWindows.get(id) ?? { defaultModel: '', models: new Map<string, number>() };
+    const fingerprint = this.cacheFingerprint(id, this.configFor(id));
+    const existing = this.contextWindows.get(id);
+    const current = existing?.fingerprint === fingerprint
+      ? existing
+      : { fingerprint, defaultModel: '', models: new Map<string, number>() };
     current.models.set(modelId, tokens);
     this.contextWindows.set(id, current);
+    try {
+      const record = this.options.probeCache?.get(id);
+      if (!record || record.info?.id !== id ||
+        record.fingerprint !== this.cacheFingerprint(id, this.configFor(id))) return;
+      let found = false;
+      const models = record.info.models.map(model => {
+        if (model.id !== modelId) return model;
+        found = true;
+        return { ...model, contextWindow: tokens };
+      });
+      if (!found) models.push({ id: modelId, label: modelId, contextWindow: tokens });
+      this.options.probeCache?.set(id, {
+        ...record,
+        info: { ...record.info, models },
+      });
+    } catch {
+      // 引擎已经上报的窗口仍保留在本次运行内，缓存写入失败不影响下一轮。
+    }
   }
 
   modelContextWindow(id: HarnessId, modelId?: string, providerId?: string): { modelId: string; tokens: number } | undefined {
     const adapter = this.lookup(id);
-    const cached = this.contextWindows.get(id);
+    const entry = this.contextWindows.get(id);
+    const cached = entry?.fingerprint === this.cacheFingerprint(id, this.configFor(id)) ? entry : undefined;
     const resolvedModelId = modelId || cached?.defaultModel || '';
     const local = normalizeContextWindowTokens(adapter.contextWindow?.(resolvedModelId || undefined, providerId));
     const tokens = local ?? (resolvedModelId ? cached?.models.get(resolvedModelId) : undefined);

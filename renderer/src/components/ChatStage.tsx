@@ -2466,7 +2466,9 @@ export const ChatStage: React.FC = () => {
     ? formatContextWindowTooltip(currentModelContextResolution, {
         offlineEstimated: activeHarness === "creaone-native" && !modelContextWindowsLoaded
       })
-    : "上下文窗口：未知（尚未配置模型）";
+    : activeHarness !== "creaone-native" && selectedHarnessModelId
+      ? "上下文窗口：等待引擎上报"
+      : "上下文窗口：未知（尚未配置模型）";
   const telemetryDetailTooltip = [
     hasValidContextWindow
       ? `当前上下文占用：${contextTokens.toLocaleString()} / ${safeContextWindow.toLocaleString()} tokens (${percentLabel})`

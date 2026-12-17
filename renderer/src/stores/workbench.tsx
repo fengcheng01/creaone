@@ -134,6 +134,7 @@ import {
   parseDiscoveredContextCacheV2,
   resolveContextWindow,
   serializeDiscoveredContextCacheV2,
+  withReportedModelContextWindow,
   type DiscoveredContextCacheEntryV2
 } from "../utils/modelContext";
 import {
@@ -2004,6 +2005,24 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (p.stats.tokensPerSec > 0) {
           streamHasServerMetricsRef.current = true;
         }
+        if (p.stats.contextWindowSource === "discovered" && p.stats.contextWindow > 0 && p.stats.windowModelId) {
+          const session = sessionsRef.current.find(item => item.id === p.sessionId);
+          const harnessId = session?.activeHarness;
+          if (harnessId && harnessId !== "creaone-native") {
+            setHarnesses(prev => prev.map(harness =>
+              harness.id === harnessId
+                ? {
+                    ...harness,
+                    models: withReportedModelContextWindow(
+                      harness.models,
+                      p.stats.windowModelId!,
+                      p.stats.contextWindow
+                    )
+                  }
+                : harness
+            ));
+          }
+        }
         setSessionStatsMap((prev) => ({
           ...prev,
           [p.sessionId]: p.stats
@@ -2475,10 +2494,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return { tokens: raw.contextWindow, source: "discovered", detail: "当前引擎实时上报" };
       }
       const matched = activeHarnessInfo.models.find((m) => m.id === selectedHarnessModelId);
-      return resolveContextWindow({
-        modelId: selectedHarnessModelId || activeHarness,
-        discovered: matched?.contextWindow
-      });
+      return matched?.contextWindow
+        ? { tokens: matched.contextWindow, source: "discovered", detail: "引擎模型清单上报" }
+        : null;
     }
     const parsed = parseModelKey(selectedModelKey);
     if (!parsed) return null;
@@ -2536,13 +2554,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
     }
     const effectiveWindow =
-      resolvedTokens > 0 ? resolvedTokens : raw.contextWindow > 0 ? raw.contextWindow : 0;
+      resolvedTokens > 0
+        ? resolvedTokens
+        : activeHarness === "creaone-native" && raw.contextWindow > 0
+          ? raw.contextWindow
+          : 0;
     return {
       ...raw,
       contextWindow: effectiveWindow,
-      ...(resolvedTokens > 0 && resolvedSource ? { contextWindowSource: resolvedSource } : {})
+      contextWindowSource:
+        resolvedTokens > 0 && resolvedSource
+          ? resolvedSource
+          : activeHarness === "creaone-native" && raw.contextWindow > 0
+            ? raw.contextWindowSource
+            : undefined
     };
-  }, [activeSessionId, sessionStatsMap, activeSession, currentModelContextResolution]);
+  }, [activeSessionId, sessionStatsMap, activeSession, currentModelContextResolution, activeHarness]);
 
   /** 选择会话 */
   const selectSession = useCallback(
