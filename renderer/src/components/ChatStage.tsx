@@ -3055,7 +3055,7 @@ export const ChatStage: React.FC = () => {
           {showPersonalHarnessHint && (
             <div className="composer-harness-hint">
               <span>
-                💡 当前为个人办公空间，外部编码引擎（{activeHarnessMeta.shortLabel}）暂不支持内置办公文档导出与工作浏览器工具；处理表格/Word/网页任务建议切回 CreaOne 内置。
+                💡 当前外部引擎（{activeHarnessMeta.shortLabel}）未接入 CreaOne 的办公文档导出与工作浏览器工具通道；如需处理表格、Word 或网页任务，可切回 CreaOne 内置。
               </span>
               <button
                 type="button"

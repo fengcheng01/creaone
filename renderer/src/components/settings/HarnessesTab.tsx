@@ -769,7 +769,7 @@ export const HarnessesTab: React.FC = () => {
                   {h.capabilities.canInjectMcp ? "✓" : "✕"} MCP 注入
                 </span>
                 <span className={`harness-cap-pill ${h.capabilities.supportsOfficeAndBrowser ? "on" : ""}`}>
-                  {h.capabilities.supportsOfficeAndBrowser ? "✓ 办公与工作浏览器" : "仅编码与终端工具"}
+                  {h.capabilities.supportsOfficeAndBrowser ? "✓ CreaOne 办公与工作浏览器" : "未接入办公与工作浏览器工具"}
                 </span>
               </div>
 

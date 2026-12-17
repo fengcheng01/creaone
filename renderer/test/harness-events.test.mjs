@@ -232,9 +232,9 @@ test("引擎元数据解析、模型兜底、Handoff 文案与个人空间提示
   assert.equal(resolveHarnessEffectiveModel(mockClaude, "claude-haiku-4-5"), "claude-haiku-4-5");
   assert.equal(resolveHarnessEffectiveModel(mockClaude, "missing-model"), "claude-sonnet-4-5");
 
-  // 个人办公空间选外部引擎触发提示，选内置或编码空间不触发
-  assert.equal(shouldShowPersonalHarnessHint("personal", "claude-code", DEFAULT_HARNESS_LIST), true);
-  assert.equal(shouldShowPersonalHarnessHint("personal", "codex", DEFAULT_HARNESS_LIST), true);
+  // Codex、Claude Code 已接入会话 MCP 的办公与浏览器工具，个人空间不再提示切回内置。
+  assert.equal(shouldShowPersonalHarnessHint("personal", "claude-code", DEFAULT_HARNESS_LIST), false);
+  assert.equal(shouldShowPersonalHarnessHint("personal", "codex", DEFAULT_HARNESS_LIST), false);
   assert.equal(shouldShowPersonalHarnessHint("personal", "creaone-native", DEFAULT_HARNESS_LIST), false);
   assert.equal(shouldShowPersonalHarnessHint("coding", "claude-code", DEFAULT_HARNESS_LIST), false);
 });

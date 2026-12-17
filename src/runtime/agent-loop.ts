@@ -1313,11 +1313,13 @@ export class AgentLoop {
           officeInputs.office_read_spreadsheet, input => readSpreadsheet(root, this.snapshots.home, input, worktreeRoot), pathRisk('L1'));
         tools.office_read_document = define('office_read_document', '读取 Word 或 PDF 文本，PDF 按页返回',
           officeInputs.office_read_document, input => readDocument(root, this.snapshots.home, input, signal, worktreeRoot), pathRisk('L1'));
-        tools.office_export_spreadsheet = define('office_export_spreadsheet', '导出带格式的 Excel 工作簿，并对文件创建快照',
-          officeInputs.office_export_spreadsheet, input => exportSpreadsheet(root, input, exportContext), pathRisk('L2'));
-        tools.office_export_word = define('office_export_word', '导出带标题、正文和表格的 Word 文档，并对文件创建快照',
-          officeInputs.office_export_word, input => exportWord(root, input, exportContext), pathRisk('L2'));
       }
+      tools.office_export_spreadsheet = define('office_export_spreadsheet',
+        root ? '导出带格式的 Excel 工作簿，并对文件创建快照' : '在个人空间导出带格式的 Excel 工作簿，并对文件创建快照',
+        officeInputs.office_export_spreadsheet, input => exportSpreadsheet(root, input, exportContext), pathRisk('L2'));
+      tools.office_export_word = define('office_export_word',
+        root ? '导出带标题、正文和表格的 Word 文档，并对文件创建快照' : '在个人空间导出带标题、正文和表格的 Word 文档，并对文件创建快照',
+        officeInputs.office_export_word, input => exportWord(root, input, exportContext), pathRisk('L2'));
     }
     if (enabledPlugins.has('review-triage-kit')) {
       tools.emit_review_checklist = define('emit_review_checklist', '将按高危、中危、边界与测试分组的清单发送到右侧预览',

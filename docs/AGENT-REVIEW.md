@@ -1662,3 +1662,16 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - macOS 合成数据使用 1,500 条产物连续查找 7 次。每次裸文件名查询总耗时约 199–207ms，主线程定时器最大延迟约 0.18–0.47ms；同文件带目录路径约 0.23ms。这是本机 Node/SQLite 合成测量，不是 Windows 安装包或真实磁盘性能保证。
 
 后端的 `659` 项测试中 `655` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；仓库已跟踪的前端 `278` 项测试全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟与差异检查均通过。本轮没有调用外部 Agent，也没有进行 Windows 桌面或正式安装包实测。
+
+## 2026-12-17 项目内并发会话与外部引擎办公工具
+
+- [工作区写锁](../src/runtime/workspace-write-lock.ts)把普通对话轮次与独占操作分开。同一项目的不同会话可同时持有普通轮次租约，整轮回滚仍要求没有普通轮次和 Worker 占用。未隔离的直接写入 Worker 不受其他会话父轮次阻挡，但不同 Worker 之间继续串行。这样既能避免两个会话各自等待对方父轮次形成等待环，也保留主工作区写入和回滚的边界。
+- [会话路由](../src/runtime/harnesses/session-router.ts)的普通轮次改用共享租约。会话级忙碌状态、附件交接、检查点和快照逻辑不变。隔离 Worktree 的编排任务仍按各自工作区运行，未隔离写入与整轮回滚仍保持独占保护。
+- 新增[会话宿主工具](../src/runtime/session-host-tools.ts)，把当前会话的办公导出、表格预览、文档读取与工作浏览器工具注册到同一个 CreaOne MCP 服务。[编排 MCP](../src/runtime/orchestrator-mcp.ts)按当前有效会话和轮次令牌动态提供工具，工具执行继续使用当前会话的权限模式、插件开关、文件快照和浏览器状态。Codex、Claude Code 与握手声明 HTTP MCP 的 ACP 引擎不需要切回内置。
+- [办公工具](../src/tools/office-tools.ts)允许个人空间在没有项目根目录时导出 Word 和 Excel，文件仍只写入当前会话的 `exports` 目录，并拒绝带目录的导出文件名。[内置 Agent Loop](../src/runtime/agent-loop.ts)在个人空间也注册导出工具，工作区文件读取仍要求项目根目录。
+- [浏览器工具](../src/tools/browser-tools.ts)拆出可复用的工具规格，内置 Agent 与会话 MCP 共用同一组参数、风险和浏览器管理器入口。工作浏览器继续只在插件启用且桌面宿主支持时出现，个人空间的本机端口保护仍生效。
+- [能力元数据](../renderer/src/utils/harness.ts)与设置页按实际工具通道显示“CreaOne 办公与工作浏览器”。[对话提示](../renderer/src/components/ChatStage.tsx)只对没有接入 MCP 的引擎显示切换建议，Codex、Claude Code 和已声明 HTTP MCP 的 ACP 引擎不再出现“暂不支持”的误提示。
+- [写锁回归](../test/workspace-write-lock.test.mjs)覆盖两个会话的父轮次同时持有共享租约、两个直接写入 Worker 仍串行、回滚在普通轮次或 Worker 未结束时被拒绝，以及等待取消。[会话路由回归](../test/session-router.test.mjs)通过真实接口让同一项目的两个会话同时运行轮次。
+- [宿主工具回归](../test/session-host-tools.test.mjs)使用模拟 Codex 适配器连接真实本地会话 MCP，实际生成 `.docx`、发出快照事件并打开和观察工作浏览器。另一用例确认标准模式的导出仍需审批，完整访问路径不重复询问，关闭相应插件后不再暴露工具。[办公回归](../test/office-plugins.test.mjs)覆盖个人空间中的内置主代理直接导出 Word 与 Excel。前端回归确认 Codex 和 Claude Code 在个人空间不再显示旧提示。
+
+后端的 `663` 项测试中 `659` 项通过，`4` 项 Windows 专用用例在 macOS 跳过。前端 `278` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和 `git diff --check` 通过。外部引擎验证使用模拟适配器、真实本地 MCP 与 HTTP 调用，没有调用真实 Codex、Claude Code、ACP CLI 或真实模型，也没有进行 Windows 桌面实测。

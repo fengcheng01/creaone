@@ -280,6 +280,7 @@ export class AcpAdapter implements HarnessAdapter {
     const capabilities = {
       ...externalCapabilities, supportsResume: canLoad || canResume,
       canInjectMcp: object(agent.mcpCapabilities).http === true,
+      supportsOfficeAndBrowser: object(agent.mcpCapabilities).http === true,
     };
     this.capabilities = capabilities;
     return { capabilities, version: string(object(result.agentInfo).version) || null, canLoad, canResume, canClose };

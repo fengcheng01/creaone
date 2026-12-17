@@ -86,7 +86,7 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsResume: true,
       supportsApprovals: true,
       supportsStreaming: true,
-      supportsOfficeAndBrowser: false,
+      supportsOfficeAndBrowser: true,
       supportsSteering: false
     },
     checkedAt: ""
@@ -109,7 +109,7 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsResume: true,
       supportsApprovals: true,
       supportsStreaming: true,
-      supportsOfficeAndBrowser: false,
+      supportsOfficeAndBrowser: true,
       supportsSteering: true
     },
     checkedAt: ""
@@ -134,7 +134,7 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsResume: true,
       supportsApprovals: true,
       supportsStreaming: true,
-      supportsOfficeAndBrowser: false
+      supportsOfficeAndBrowser: true
     },
     checkedAt: ""
   },
@@ -158,7 +158,7 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsResume: true,
       supportsApprovals: true,
       supportsStreaming: true,
-      supportsOfficeAndBrowser: false
+      supportsOfficeAndBrowser: true
     },
     checkedAt: ""
   },
@@ -182,7 +182,7 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsResume: true,
       supportsApprovals: true,
       supportsStreaming: true,
-      supportsOfficeAndBrowser: false
+      supportsOfficeAndBrowser: true
     },
     checkedAt: ""
   },
@@ -230,7 +230,7 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsResume: true,
       supportsApprovals: true,
       supportsStreaming: true,
-      supportsOfficeAndBrowser: false
+      supportsOfficeAndBrowser: true
     },
     checkedAt: ""
   },

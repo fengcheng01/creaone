@@ -34,7 +34,9 @@ import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
 
 const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
 const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务，并调用 read_session_history 回查当前会话。' +
-  '需要处理 Word/Excel/PDF 或工作浏览器时，可派单给 creaone-native。' +
+  '当前连通的 CreaOne 工具还会直接提供 office_read_*、office_export_*、emit_table_preview 与 browser_*；' +
+  '它们由当前会话执行并遵守当前审批权限，工具以本次实际提供的列表为准。' +
+  '需要处理 Word/Excel/PDF 或工作浏览器时可直接调用这些工具，也可派单给 creaone-native。' +
   '编码写入任务默认在独立 Git 工作树完成，由用户在 Diff 面板采纳。';
 type Active = {
   turnId: string;
@@ -518,7 +520,7 @@ export class SessionRouter {
     let materializedTemps: ReturnType<AttachmentStore['materializeTemps']> | undefined;
     try {
       releaseWorkspace = workspaceKey
-        ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
+        ? this.workspaceWrites.acquireTurn(workspaceKey, id, `turn:${turnId}`) : undefined;
       if (external) {
         // 上下文与交接预检全部通过后才落临时副本；拒绝发送不会在 tmpdir 留下本次附件。
         if (tempAttachmentIds.length) {

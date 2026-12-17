@@ -188,7 +188,7 @@ async function* defaultRunner(executable: string, options: RunnerOptions) {
 export class ClaudeCodeAdapter implements HarnessAdapter {
   readonly id = 'claude-code';
   readonly name = 'Claude Code';
-  readonly capabilities = { ...externalCapabilities, canInjectMcp: true };
+  readonly capabilities = { ...externalCapabilities, canInjectMcp: true, supportsOfficeAndBrowser: true };
   private readonly runner: Runner;
 
   constructor(runner: Runner = defaultRunner) {

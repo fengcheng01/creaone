@@ -344,12 +344,24 @@ function officePath(root: string, input: string, extension: string, context: Exp
   return resolveHostPath(root, input, { allowMissing: true, protectedHome: context.snapshots.home, worktreeRoot: context.worktreeRoot }).target;
 }
 
-export async function exportSpreadsheet(root: string, input: z.infer<typeof officeInputs.office_export_spreadsheet>, context: ExportContext) {
+function personalOfficePath(input: string, extension: string) {
+  if (extname(input).toLowerCase() !== extension) throw new ApiError(40001, '导出路径必须以 ' + extension + ' 结尾');
+  if (!isPortablePathSegment(input)) throw new ApiError(40301, '个人空间导出文件只能填写文件名');
+  return input;
+}
+
+export async function exportSpreadsheet(root: string | null, input: z.infer<typeof officeInputs.office_export_spreadsheet>, context: ExportContext) {
+  if (!root) {
+    return saveExport(null, personalOfficePath(input.path, '.xlsx'), await makeExcel(input.sheets, context.signal), context);
+  }
   const file = officePath(root, input.path, '.xlsx', context);
   return saveExport(root, relative(root, file), await makeExcel(input.sheets, context.signal), context);
 }
 
-export async function exportWord(root: string, input: z.infer<typeof officeInputs.office_export_word>, context: ExportContext) {
+export async function exportWord(root: string | null, input: z.infer<typeof officeInputs.office_export_word>, context: ExportContext) {
+  if (!root) {
+    return saveExport(null, personalOfficePath(input.path, '.docx'), await makeWord(input.title, input.sections), context);
+  }
   const file = officePath(root, input.path, '.docx', context);
   return saveExport(root, relative(root, file), await makeWord(input.title, input.sections), context);
 }

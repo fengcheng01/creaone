@@ -273,6 +273,48 @@ test('主代理读取办公文件，并在用户批准后导出文件和快照',
   assert.match((await readDocument(project, home, { path: 'report.docx' })).text, /办公用品合计 30 元/u);
 });
 
+test('个人空间主代理无需工作区也可直接导出 Word 和 Excel', { timeout: 12_000 }, async t => {
+  const { start, home } = sandbox(t);
+  const { api } = await start();
+  const fake = await startFakeModel({
+    respond({ toolCount, write }) {
+      if (toolCount === 0) writeToolCalls(write, ['office_export_word', {
+        path: '个人报告.docx', title: '个人报告', sections: [{ paragraphs: ['来自个人办公空间'] }],
+      }]);
+      else if (toolCount === 1) writeToolCalls(write, ['office_export_spreadsheet', {
+        path: '个人清单.xlsx', sheets: [{ name: '清单', columns: ['事项'], rows: [{ 事项: '导出完成' }] }],
+      }]);
+      else write({ content: '个人空间报告已生成' }, 'stop');
+      return true;
+    },
+  });
+  t.after(() => fake.close());
+  await api('/models', 'POST', {
+    name: '个人空间模拟模型', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret', models: ['primary'],
+  });
+  const session = await api('/sessions', 'POST', {
+    workspaceId: 'personal', scene: 'office', permissionMode: 'full', title: '个人空间办公导出',
+  });
+  const route = '/sessions/' + session.id;
+  const started = await api(route + '/messages', 'POST', { content: '生成个人报告和清单' });
+  let terminal;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const events = await api(route + '/events');
+    terminal = events.find(event => event.payload.turnId === started.turnId &&
+      ['turn_completed', 'turn_error'].includes(event.type));
+    if (terminal) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(terminal?.type, 'turn_completed', JSON.stringify(terminal));
+  assert.ok(existsSync(join(home, 'exports', session.id, '个人报告.docx')));
+  assert.ok(existsSync(join(home, 'exports', session.id, '个人清单.xlsx')));
+  const { files } = await api(route + '/files');
+  assert.deepEqual(files.map(file => file.path).sort(), ['个人报告.docx', '个人清单.xlsx'].sort());
+  const events = await api(route + '/events');
+  assert.equal(events.filter(event => event.type === 'snapshot_created' &&
+    event.payload.turnId === started.turnId).length, 2);
+});
+
 function saveManifest(path, manifest) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify(manifest));

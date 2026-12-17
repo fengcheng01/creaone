@@ -596,7 +596,7 @@ test('普通快照单文件和整轮回滚都遵守同会话及同目录写锁',
   mkdirSync(root);
   const file = join(root, 'note.txt');
   writeFileSync(file, '原文');
-  let holding = Promise.withResolvers();
+  const holding = new Map();
   const fake = {
     id: 'codex', name: 'Codex',
     async probe() { return { id: 'codex' }; },
@@ -611,7 +611,7 @@ test('普通快照单文件和整轮回滚都遵守同会话及同目录写锁',
         callbacks.emit('text_delta', { delta: '已修改' });
         return;
       }
-      holding.resolve();
+      holding.get(request.input.content)?.resolve();
       await new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true }));
     },
   };
@@ -645,28 +645,34 @@ test('普通快照单文件和整轮回滚都遵守同会话及同目录写锁',
   assert.equal(snapshots.length, 1);
   assert.equal(readFileSync(file, 'utf8'), 'Agent 修改');
 
-  const hold = async sessionId => {
-    holding = Promise.withResolvers();
-    const message = await api('/sessions/' + sessionId + '/messages', 'POST', { harnessId: 'codex', content: '保持运行' });
+  const hold = async (sessionId, label) => {
+    const gate = Promise.withResolvers();
+    holding.set(label, gate);
+    const message = await api('/sessions/' + sessionId + '/messages', 'POST', { harnessId: 'codex', content: label });
     assert.equal(message.code, 0, message.message);
-    await holding.promise;
+    await gate.promise;
     return message.data.turnId;
   };
   // 同一会话的普通轮次占用工作区时，两条回滚入口都必须等待轮次结束。
-  const sameSessionTurn = await hold(first.id);
+  const sameSessionTurn = await hold(first.id, '保持运行');
   assert.equal((await api(path + '/turns/' + written.data.turnId + '/revert', 'POST', {})).code, 40301);
   assert.equal((await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {})).code, 40301);
   assert.equal(readFileSync(file, 'utf8'), 'Agent 修改');
   assert.equal((await api(path + '/abort', 'POST', {})).data.aborted, true);
   await waitTerminal(first.id, sameSessionTurn);
 
-  // 同目录的另一个会话持有 Worker 写锁时，原会话也不能绕过。
-  const otherSessionTurn = await hold(second.id);
+  // 同一项目的两个会话可以同时运行普通轮次；整轮回滚仍等待这些轮次全部结束。
+  const firstConcurrent = await hold(first.id, '并行 A');
+  const secondConcurrent = await hold(second.id, '并行 B');
   assert.equal((await api(path + '/turns/' + written.data.turnId + '/revert', 'POST', {})).code, 40301);
   assert.equal((await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {})).code, 40301);
   assert.equal(readFileSync(file, 'utf8'), 'Agent 修改');
+  assert.equal((await api('/sessions/' + first.id + '/abort', 'POST', {})).data.aborted, true);
   assert.equal((await api('/sessions/' + second.id + '/abort', 'POST', {})).data.aborted, true);
-  await waitTerminal(second.id, otherSessionTurn);
+  await Promise.all([
+    waitTerminal(first.id, firstConcurrent),
+    waitTerminal(second.id, secondConcurrent),
+  ]);
 
   assert.equal((await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {})).data.reverted, true);
   assert.equal(readFileSync(file, 'utf8'), '原文');
@@ -680,7 +686,7 @@ test('普通快照单文件和整轮回滚都遵守同会话及同目录写锁',
   assert.equal(exported.code, 0, exported.message);
   const { data: personalSnapshots } = await api(personalPath + '/snapshots');
   assert.equal(personalSnapshots.length, 1);
-  const personalTurn = await hold(personal.id);
+  const personalTurn = await hold(personal.id, '个人保持运行');
   assert.equal((await api('/snapshots/' + personalSnapshots[0].id + '/revert', 'POST', {})).code, 40301);
   assert.equal((await api(personalPath + '/abort', 'POST', {})).data.aborted, true);
   await waitTerminal(personal.id, personalTurn);

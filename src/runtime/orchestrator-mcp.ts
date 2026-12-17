@@ -9,6 +9,7 @@ import { emptyBodySchema } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { dispatchTaskSchema, taskIdSchema, waitTasksSchema } from './orchestrator.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
+import type { SessionHostTools } from './session-host-tools.ts';
 import { sessionHistoryDescription, sessionHistorySchema } from './session-history.ts';
 
 export const ORCHESTRATOR_MCP_NAME = 'creaone-orchestrator';
@@ -55,6 +56,7 @@ type Ticket = {
 export class OrchestratorMcpServer {
   private readonly engine: Services;
   private readonly isActive: (context: OrchestratorContext) => boolean;
+  private readonly hostTools?: SessionHostTools;
   private readonly tickets = new Map<string, Ticket>();
   private readonly lifetime = new AbortController();
   private readonly requests = new Set<Promise<void>>();
@@ -66,9 +68,10 @@ export class OrchestratorMcpServer {
     this.requests.add(request);
   });
 
-  constructor(engine: Services, isActive: (context: OrchestratorContext) => boolean) {
+  constructor(engine: Services, isActive: (context: OrchestratorContext) => boolean, hostTools?: SessionHostTools) {
     this.engine = engine;
     this.isActive = isActive;
+    this.hostTools = hostTools;
   }
 
   async start() {
@@ -168,6 +171,13 @@ export class OrchestratorMcpServer {
       input => reply(() => tools.cancel_task.run(input)));
     server.registerTool('read_session_history', { description: tools.read_session_history.description, inputSchema: tools.read_session_history.schema },
       input => reply(() => tools.read_session_history.run(input)));
+    for (const hostTool of this.hostTools?.tools({
+      ...ticket.context,
+      signal,
+    }) ?? []) {
+      server.registerTool(hostTool.name, { description: hostTool.description, inputSchema: hostTool.schema },
+        input => reply(() => hostTool.run(input)));
+    }
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     try {
       await server.connect(transport);

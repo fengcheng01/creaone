@@ -307,7 +307,9 @@ class CodexConnection {
 export class CodexAdapter implements HarnessAdapter {
   readonly id = 'codex';
   readonly name = 'Codex';
-  readonly capabilities = { ...externalCapabilities, canInjectMcp: true, supportsSteering: true };
+  readonly capabilities = {
+    ...externalCapabilities, canInjectMcp: true, supportsOfficeAndBrowser: true, supportsSteering: true,
+  };
   private readonly spawn: CodexProcessFactory;
   private readonly connections = new Map<string, { value: CodexConnection; users: number }>();
   private latestPath?: string;

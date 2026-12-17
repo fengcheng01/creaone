@@ -1,0 +1,182 @@
+import { randomUUID } from 'node:crypto';
+import type { z } from 'zod';
+import type { ArtifactPreviewPayload, Publish, Snapshot } from '../shared/contract.ts';
+import { ApiError } from '../shared/errors.ts';
+import type { Store } from '../storage/db.ts';
+import type { Snapshots } from '../storage/snapshots.ts';
+import { browserToolSpecs } from '../tools/browser-tools.ts';
+import type { BrowserToolSpec } from '../tools/browser-tools.ts';
+import {
+  exportSpreadsheet, exportWord, officeInputs, readDocument, readSpreadsheet,
+} from '../tools/office-tools.ts';
+import type { BrowserManager } from './browser-manager.ts';
+import type { OrchestratorContext } from './orchestrator.ts';
+import type { PermissionGate } from './permission-gate.ts';
+
+type HostToolContext = Pick<OrchestratorContext, 'sessionId' | 'turnId' | 'masterHarness' | 'depth'> & {
+  signal: AbortSignal;
+};
+
+export type SessionHostTool = {
+  name: string;
+  description: string;
+  schema: z.ZodType;
+  run(input: unknown): Promise<unknown>;
+};
+
+type Risk = 'L1' | 'L2' | 'L3';
+
+function hostTool<I extends object>(
+  name: string,
+  description: string,
+  schema: z.ZodType<I>,
+  run: (input: I) => Promise<unknown>,
+): SessionHostTool {
+  return { name, description, schema, run: input => run(schema.parse(input)) };
+}
+
+/**
+ * 把 CreaOne 会话拥有的办公导出与工作浏览器能力挂到当前外部 Master 的 MCP 通道。
+ * 工具仍使用原会话的 turn、插件开关、文件快照和审批入口，外部引擎不能绕过现有边界。
+ */
+export class SessionHostTools {
+  private readonly store: Store;
+  private readonly snapshots: Snapshots;
+  private readonly browser: BrowserManager;
+  private readonly gate: PermissionGate;
+  private readonly publish: Publish;
+
+  constructor(options: {
+    store: Store;
+    snapshots: Snapshots;
+    browser: BrowserManager;
+    gate: PermissionGate;
+    publish: Publish;
+  }) {
+    this.store = options.store;
+    this.snapshots = options.snapshots;
+    this.browser = options.browser;
+    this.gate = options.gate;
+    this.publish = options.publish;
+  }
+
+  private readyPlugins() {
+    return new Set(this.store.extensions().plugins
+      .filter(plugin => plugin.enabled && plugin.status === 'ready')
+      .map(plugin => plugin.id));
+  }
+
+  private async authorize(context: HostToolContext, toolName: string,
+    riskLevel: Risk, commandOrPath: string) {
+    const session = this.store.session(context.sessionId);
+    const permissionMode = toolName.startsWith('browser_') && session.permissionMode !== 'full'
+      ? 'standard' : session.permissionMode;
+    const approved = await this.gate.wait({
+      sessionId: session.id, turnId: context.turnId, workspaceId: session.workspaceId,
+      callId: randomUUID(), toolName, riskLevel, commandOrPath, permissionMode,
+    }, context.signal, { rejectOnTimeout: true });
+    if (!approved) throw new ApiError(40301, '用户拒绝了该操作');
+    context.signal.throwIfAborted();
+  }
+
+  private recordSnapshot(context: HostToolContext, snapshot: Snapshot) {
+    const event = {
+      sessionId: context.sessionId, turnId: context.turnId, source: 'export' as const,
+      snapshot: {
+        id: snapshot.id, filePath: snapshot.filePath, isNew: snapshot.isNew,
+        additions: snapshot.additions, deletions: snapshot.deletions, diffText: snapshot.diffText,
+      },
+    };
+    this.store.append(context.sessionId, 'tool', 'snapshot_created', event);
+    this.publish('snapshot_created', event);
+  }
+
+  private preview(event: ArtifactPreviewPayload) {
+    const eventId = this.store.append(event.sessionId, 'tool', 'artifact_preview', event);
+    this.publish('artifact_preview', { ...event, eventId });
+    return { title: event.payload.title, kind: event.kind };
+  }
+
+  private browserTool<I extends object>(
+    name: string,
+    spec: BrowserToolSpec<I>,
+    context: HostToolContext,
+    root: string | null,
+    plugins: Set<string>,
+  ): SessionHostTool {
+    return hostTool(name, spec.description, spec.schema, async input => {
+      const assessment = spec.assess(input);
+      if (name === 'browser_open' && !root && !plugins.has('coding-essentials')) {
+        const value = (input as { url: string }).url;
+        const hostname = new URL(value).hostname.replace(/\.$/u, '');
+        if (hostname === 'localhost' || hostname.endsWith('.localhost') ||
+            /^127(?:\.\d{1,3}){3}$/u.test(hostname) || hostname === '[::1]') {
+          throw new ApiError(40301, '个人空间未启用「编码基础」插件，禁止通过浏览器探测本机端口');
+        }
+      }
+      await this.authorize(context, name, assessment.riskLevel, assessment.commandOrPath);
+      return spec.run(input);
+    });
+  }
+
+  tools(context: HostToolContext): SessionHostTool[] {
+    const session = this.store.session(context.sessionId);
+    const root = this.store.workspace(session.workspaceId).rootPath;
+    const plugins = this.readyPlugins();
+    const tools: SessionHostTool[] = [];
+    const exportContext = {
+      sessionId: context.sessionId,
+      turnId: context.turnId,
+      snapshots: this.snapshots,
+      signal: context.signal,
+      onSnapshot: (snapshot: Snapshot) => this.recordSnapshot(context, snapshot),
+    };
+
+    if (plugins.has('office-suite')) {
+      tools.push(hostTool('emit_table_preview', '将结构化表格及可选图表发送到右侧预览',
+        officeInputs.emit_table_preview, async input => {
+          await this.authorize(context, 'emit_table_preview', 'L1', '发送表格预览');
+          return this.preview({
+            sessionId: context.sessionId, turnId: context.turnId,
+            kind: 'table', payload: { ...input, kind: 'table' },
+          });
+        }));
+      tools.push(hostTool('office_export_spreadsheet', '导出带格式的 Excel 工作簿并对文件创建快照',
+        officeInputs.office_export_spreadsheet, async input => {
+          await this.authorize(context, 'office_export_spreadsheet', 'L2', input.path);
+          return exportSpreadsheet(root, input, exportContext);
+        }));
+      tools.push(hostTool('office_export_word', '导出带标题、正文和表格的 Word 文档并对文件创建快照',
+        officeInputs.office_export_word, async input => {
+          await this.authorize(context, 'office_export_word', 'L2', input.path);
+          return exportWord(root, input, exportContext);
+        }));
+      if (root) {
+        tools.push(hostTool('office_read_spreadsheet', '读取工作区中的 Excel 或 CSV，返回工作表、行样本和数值汇总',
+          officeInputs.office_read_spreadsheet, async input => {
+            await this.authorize(context, 'office_read_spreadsheet', 'L1', input.path);
+            return readSpreadsheet(root, this.snapshots.home, input);
+          }));
+        tools.push(hostTool('office_read_document', '读取工作区中的 Word 或 PDF 文本，PDF 按页返回',
+          officeInputs.office_read_document, async input => {
+            await this.authorize(context, 'office_read_document', 'L1', input.path);
+            return readDocument(root, this.snapshots.home, input, context.signal);
+          }));
+      }
+    }
+
+    if (plugins.has('work-browser') && this.browser.get(context.sessionId).supported) {
+      const specs = browserToolSpecs(this.browser, {
+        sessionId: context.sessionId, turnId: context.turnId, signal: context.signal,
+      });
+      tools.push(this.browserTool('browser_open', specs.browser_open, context, root, plugins));
+      tools.push(this.browserTool('browser_observe', specs.browser_observe, context, root, plugins));
+      tools.push(this.browserTool('browser_read', specs.browser_read, context, root, plugins));
+      tools.push(this.browserTool('browser_scroll_to', specs.browser_scroll_to, context, root, plugins));
+      tools.push(this.browserTool('browser_act', specs.browser_act, context, root, plugins));
+      tools.push(this.browserTool('browser_request_human_handoff',
+        specs.browser_request_human_handoff, context, root, plugins));
+    }
+    return tools;
+  }
+}

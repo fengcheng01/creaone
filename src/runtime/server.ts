@@ -71,6 +71,7 @@ import { MagpieStatusMonitor, syncToStore } from './magpie.ts';
 import { Models, publicProvider } from './models.ts';
 import { OrchestratorEngine, summarizeToolAction } from './orchestrator.ts';
 import { OrchestratorMcpServer } from './orchestrator-mcp.ts';
+import { SessionHostTools } from './session-host-tools.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
 import { checkUpdate } from './updater.ts';
@@ -516,7 +517,9 @@ export async function startRuntime({
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
     acquireWorkspaceLock: (id, rootPath, taskId, signal) => agent.acquireWorkspaceWriteLock(id, rootPath, taskId, signal),
   });
-  const orchestratorMcp = new OrchestratorMcpServer(orchestrator, context => agent.isMasterActive(context));
+  const sessionHostTools = new SessionHostTools({ store, snapshots, browser, gate, publish: publishAll });
+  const orchestratorMcp = new OrchestratorMcpServer(
+    orchestrator, context => agent.isMasterActive(context), sessionHostTools);
   const agent: SessionRouter = new SessionRouter({
     store, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
     onSettled(id) {
