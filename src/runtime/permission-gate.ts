@@ -366,6 +366,13 @@ export class PermissionGate {
     return { approvalId: id, decision };
   }
 
+  /** 会话切到完整访问后，等待中的非红线操作立即按新权限放行。 */
+  allowPendingForFullAccess(sessionId: string) {
+    for (const entry of [...this.pending.values()]) {
+      if (entry.request.sessionId === sessionId) this.completeEntry(entry.id, 'allow_once');
+    }
+  }
+
   hasPending(sessionId: string) {
     return [...this.pending.values()].some(({ record }) => record.sessionId === sessionId);
   }

@@ -103,6 +103,25 @@ test('标准与工作区模式保留分级审批，完整访问直接放行并�
   assert.equal(events.length, beforeFull);
 });
 
+test('切换到完整访问后立即放行同会话挂起审批，不影响其他会话', async () => {
+  const events = [];
+  const gate = new PermissionGate((type, data) => events.push({ type, ...data }), 0);
+  const signal = new AbortController().signal;
+  const base = {
+    turnId: 't', workspaceId: 'w', callId: 'c', toolName: 'run_shell',
+    riskLevel: 'L3', commandOrPath: 'git reset --hard HEAD~1', permissionMode: 'workspace',
+  };
+  const first = gate.wait({ ...base, sessionId: 's1' }, signal);
+  const other = gate.wait({ ...base, sessionId: 's2' }, signal);
+  gate.allowPendingForFullAccess('s1');
+  assert.equal(await first, true);
+  assert.equal(gate.hasPending('s1'), false);
+  assert.equal(gate.hasPending('s2'), true);
+  assert.deepEqual(events.filter(event => event.type === 'approval_resolved').map(event => event.sessionId), ['s1']);
+  gate.resolve(gate.listPending('s2')[0].approvalId, 'allow_once');
+  assert.equal(await other, true);
+});
+
 test('旧库完整访问会话升级后直接沿用现行免审规则，无需再次确认', async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-legacy-full-')));
   const old = new DatabaseSync(join(home, 'creaone.sqlite'));
@@ -511,6 +530,73 @@ test('完整访问的 SSE 自动放行非红线操作，硬拒绝后仍执行后
   assert.equal(readFileSync(outside, 'utf8'), '降级后禁止执行');
   await api(route + '/turns/' + turnId + '/revert', 'POST', {});
   assert.equal(readFileSync(outside, 'utf8'), '写入前');
+});
+
+test('内置 Agent 等待审批时切到完整访问，立即放行当前工具并完成轮次', { timeout: 12_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-permission-live-')));
+  const root = join(home, 'root');
+  const data = join(home, 'data');
+  const outside = join(home, 'outside.txt');
+  mkdirSync(root);
+  writeFileSync(outside, '切换权限后可读取');
+  let runtime;
+  let fake;
+  t.after(async () => {
+    await runtime?.close();
+    await fake?.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  fake = await startFakeModel({ respond({ toolCount, write }) {
+    if (!toolCount) writeToolCalls(write, ['read_file', { path: outside }]);
+    else write({ content: '读取完成' }, 'stop');
+    return true;
+  } });
+  runtime = await startRuntime({ host: createKeychain(), home: data });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => {
+    const response = await fetch(baseUrl + path, {
+      method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(8000),
+    });
+    const result = await response.json();
+    assert.equal(result.code, 0, result.message);
+    return result.data;
+  };
+  await api('/models', 'POST', { name: '测试模型', apiType: 'openai-compatible', baseUrl: fake.baseUrl,
+    apiKey: 'smoke-secret', models: ['primary'], isDefault: true });
+  const workspace = await api('/workspaces', 'POST', { name: '实时权限', kind: 'coding', rootPath: root });
+  const session = await api('/sessions', 'POST', { workspaceId: workspace.id, permissionMode: 'workspace' });
+  const route = '/sessions/' + session.id;
+  const { turnId } = await api(route + '/messages', 'POST', { content: '读取外部文件' });
+
+  let pending = [];
+  let terminal;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    pending = await api(route + '/approvals');
+    const events = await api(route + '/events');
+    terminal = events.find(event => event.payload.turnId === turnId &&
+      ['turn_completed', 'turn_error'].includes(event.type));
+    if (pending.length) break;
+    if (terminal) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(pending.length, 1, JSON.stringify(terminal));
+  await api(route, 'PATCH', { permissionMode: 'full' });
+
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const events = await api(route + '/events');
+    terminal = events.find(event => event.payload.turnId === turnId &&
+      ['turn_completed', 'turn_error'].includes(event.type));
+    if (terminal) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(terminal?.type, 'turn_completed', terminal?.payload?.message);
+  const results = (await api(route + '/events')).filter(event =>
+    event.type === 'tool_result' && event.payload.turnId === turnId);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].payload.ok, true);
+  assert.equal(results[0].payload.output.content, '切换权限后可读取');
+  assert.deepEqual(await api(route + '/approvals'), []);
 });
 
 test('运行时启动按会话补写拒绝事件，重复启动不会重复闭合历史审批', async t => {

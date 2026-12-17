@@ -1088,6 +1088,7 @@ export async function startRuntime({
       if (count === 2 && method === 'PATCH' && id) {
         const input = await readBody(req, schemas.sessionUpdate);
         const updated = store.updateSession(id, input);
+        if (input.permissionMode === 'full') agent.gate.allowPendingForFullAccess(id);
         if (input.title !== undefined) {
           // 手动改名（title_auto 已置 0）写入时间线并广播，异步自动总结此后不得覆盖。
           const event = { sessionId: id, title: updated.title };

@@ -809,6 +809,66 @@ test('外部引擎命令按权限模式分级，工作区免除常规审批，�
   ]);
 });
 
+test('外部主对话任务中切到完整访问，当前回合立即放行挂起审批和后续请求', { timeout: 20000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-live-permission-'));
+  const root = join(home, 'workspace');
+  mkdirSync(root);
+  const approvals = [];
+  const fake = {
+    id: 'codex', name: 'Codex',
+    async probe(config) { return { id: 'codex', defaultModel: config.defaultModel }; },
+    async run(_request, callbacks) {
+      callbacks.bind('live-permission-thread');
+      callbacks.delivered?.();
+      approvals.push(await callbacks.approve({
+        callId: 'before-switch', toolName: 'run_shell', riskLevel: 'L3',
+        commandOrPath: 'git reset --hard HEAD~1', allowSession: true,
+      }));
+      approvals.push(await callbacks.approve({
+        callId: 'after-switch', toolName: 'run_shell', riskLevel: 'L3',
+        commandOrPath: 'git clean -fdx', allowSession: true,
+      }));
+      callbacks.emit('text_delta', { delta: '完成' });
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home: join(home, 'data'), externalHarnesses: [fake] });
+  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const raw = (path, method = 'GET', body) => fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(15000),
+  });
+  const api = async (...args) => (await raw(...args)).json();
+  await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
+  const { data: workspace } = await api('/workspaces', 'POST', { name: '实时权限', kind: 'coding', rootPath: root });
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id, permissionMode: 'workspace' });
+  const path = '/sessions/' + session.id;
+  const { data: sent } = await api(path + '/messages', 'POST', { harnessId: 'codex', content: '先审批再切换权限' });
+  assert.equal(sent.accepted, true);
+
+  let pending = [];
+  for (let attempt = 0; attempt < 100; attempt++) {
+    pending = (await api(path + '/approvals')).data;
+    if (pending.length) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].callId, 'before-switch');
+  assert.equal((await api(path, 'PATCH', { permissionMode: 'full' })).data.permissionMode, 'full');
+
+  let terminal;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const events = (await api(path + '/events')).data;
+    terminal = events.find(event => event.payload.turnId === sent.turnId &&
+      ['turn_completed', 'turn_error'].includes(event.type));
+    if (terminal) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(terminal?.type, 'turn_completed', terminal?.payload?.message);
+  assert.deepEqual(approvals, [true, true]);
+  assert.deepEqual((await api(path + '/approvals')).data, []);
+});
+
 test('手动修改会话标题锁定 title_auto=0 防止覆盖，外部引擎无内置模型时自动降级总结标题', { timeout: 20_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-titles-'));
   const fake = {

@@ -1176,7 +1176,10 @@ export class AgentLoop {
             }
           }
           signal.throwIfAborted();
-          if (currentMode() !== permissionMode) throw new ApiError(40301, '会话权限已切换，请重新发起操作');
+          const latestMode = currentMode();
+          if (latestMode !== permissionMode && latestMode !== 'full') {
+            throw new ApiError(40301, '会话权限已切换，请重新发起操作');
+          }
           if (name === 'run_shell' || Object.hasOwn(fsInputs, name) || remoteMcp) {
             const current = assess(input);
             if (current.guardrail === 'hard_deny' || current.guardrail !== guardrail ||
