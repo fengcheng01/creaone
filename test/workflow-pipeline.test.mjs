@@ -471,6 +471,100 @@ test('删除工作区先检查全部会话，后置忙碌 Worker 阻断时保留
   assert.equal(existsSync(preservedTree.worktreePath), false);
 });
 
+test('删除工作区先停止聊天直派 Worker，后置子任务阻断时保留前面会话的工作树', { timeout: 45000 }, async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const dispatched = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const external = {
+    id: 'codex', name: '聊天直派删除顺序 Worker',
+    capabilities: { canBeMaster: true, canInjectMcp: false, supportsResume: false, supportsApprovals: true,
+      supportsStreaming: true, supportsOfficeAndBrowser: false },
+    async probe() { return { id: this.id, name: this.name, available: true, authenticated: true, defaultModel: 'primary' }; },
+    async run(_request, callbacks) {
+      callbacks.bind('chat-dispatch-busy-worker');
+      entered.resolve();
+      await release.promise;
+    },
+  };
+  const f = await fixture(t, ({ task, toolCount, body }) => {
+    if (!task?.includes('聊天直派删除验证')) return false;
+    if (!toolCount) return [['orchestrator_dispatch_task', {
+      workerHarness: 'codex', role: '后台修改', taskPrompt: '保持聊天子任务运行', mode: 'workspace_write',
+    }]];
+    const toolMessage = [...body.messages].reverse().find(message => message.role === 'tool');
+    dispatched.resolve(toolMessage ? JSON.parse(toolMessage.content) : null);
+    return '已派发后台修改';
+  }, { externalHarnesses: [external] });
+  const completedSessionId = f.path.split('/').pop();
+  const store = new Store(f.data);
+  let preservedTree;
+  try {
+    const task = store.createAgentTask({
+      id: 'chat-workspace-delete-completed', sessionId: completedSessionId, parentTurnId: 'completed-turn',
+      masterHarness: 'creaone-native', workerHarness: 'creaone-native', role: 'backend', taskPrompt: '已完成后未合入',
+      mode: 'workspace_write', modelId: 'primary',
+    });
+    const trees = new GitWorktrees(f.data);
+    const created = await trees.createWorktree(f.root, completedSessionId, task.id);
+    store.updateAgentTask(task.id, { ...created, status: 'completed' });
+    preservedTree = { id: task.id, sessionId: completedSessionId, worktreePath: created.worktreePath };
+  } finally {
+    store.close();
+  }
+  const { data: busySession } = await f.api('/sessions', 'POST', { workspaceId: f.workspace.id, title: '聊天派单会话' });
+  const busyPath = '/sessions/' + busySession.id;
+  const switched = await f.api(busyPath + '/harness', 'POST', { harnessId: 'creaone-native', modelId: 'primary' });
+  assert.equal(switched.code, 0, switched.message);
+  const accepted = await f.api(busyPath + '/messages', 'POST', { content: '聊天直派删除验证' });
+  assert.equal(accepted.code, 0, accepted.message);
+  const dispatchResult = await Promise.race([
+    dispatched.promise,
+    delay(10_000).then(() => assert.fail('内置主 Agent 未返回派单工具结果')),
+  ]);
+  assert.ok(dispatchResult?.output?.id, JSON.stringify(dispatchResult));
+  const deadline = Date.now() + 10_000;
+  let completed = false;
+  while (Date.now() < deadline) {
+    const history = await f.api(busyPath + '/events');
+    assert.equal(history.code, 0, history.message);
+    const error = history.data.find(event =>
+      event.type === 'turn_error' && event.payload?.turnId === accepted.data.turnId);
+    if (error) assert.fail(JSON.stringify(error.payload));
+    completed = history.data.some(event =>
+      event.type === 'turn_completed' && event.payload?.turnId === accepted.data.turnId);
+    if (completed) break;
+    await delay(25);
+  }
+  assert.equal(completed, true, '等待内置主 Agent 回复结束超时');
+  await Promise.race([
+    entered.promise,
+    delay(10_000).then(() => assert.fail('聊天直派 Worker 未进入运行态')),
+  ]);
+  const { data: busyTasks } = await f.api(busyPath + '/tasks');
+  const busyWorker = busyTasks.find(task => task.workerHarness === 'codex' && task.mode === 'workspace_write');
+  assert.equal(busyWorker?.status, 'running');
+  assert.ok(busyWorker?.worktreePath && existsSync(busyWorker.worktreePath));
+
+  const blocked = await f.api('/workspaces/' + f.workspace.id, 'DELETE');
+  assert.equal(blocked.code, 40901);
+  assert.match(blocked.message, /Worker 仍在退出/u);
+  assert.equal(existsSync(preservedTree.worktreePath), true, '聊天直派 Worker 阻断时不能提前删除前面会话的工作树');
+  const { data: preservedTasks } = await f.api('/sessions/' + completedSessionId + '/tasks');
+  assert.equal(preservedTasks.find(task => task.id === preservedTree.id)?.worktreePath, preservedTree.worktreePath);
+
+  release.resolve();
+  const cleanupDeadline = Date.now() + 10_000;
+  while (Date.now() < cleanupDeadline) {
+    const { data: current } = await f.api(busyPath + '/tasks');
+    if (!current.find(task => task.id === busyWorker.id)?.worktreePath) break;
+    await delay(25);
+  }
+  const removed = await f.api('/workspaces/' + f.workspace.id, 'DELETE');
+  assert.equal(removed.code, 0, removed.message);
+  assert.equal(existsSync(preservedTree.worktreePath), false);
+});
+
 test('Master 注入配置，关闭同步后移除编排分工', async t => {
   let externalPrompt;
   const external = {
