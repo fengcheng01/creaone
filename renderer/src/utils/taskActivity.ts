@@ -242,10 +242,30 @@ export function queueActivitySummary(row: SessionActivity) {
     workflows ? `${workflows} 个编排` : "",
     messages ? `${messages} 条消息` : ""
   ].filter(Boolean).join(" · ");
+  const workflowActive = row.workflowStatus === "planning"
+    || row.workflowStatus === "awaiting_approval"
+    || row.workflowStatus === "implementing"
+    || row.workflowStatus === "reviewing"
+    || row.workflowStatus === "fixing";
+  const waitingReason = !row.queuePaused && row.status === "pending"
+    ? row.approvalIds.length
+      ? `等待处理 ${row.approvalIds.length} 项审批后开始`
+      : "等待处理审批后开始"
+    : !row.queuePaused && row.status === "running"
+      ? row.activeWorkers
+        ? `${workflowActive ? "等待当前编排的" : "等待"} ${row.activeWorkers} 个协同任务结束`
+        : workflowActive
+          ? "等待当前编排结束后开始"
+          : "等待当前轮结束后开始"
+      : !row.queuePaused && row.status === "interrupted" && row.recoveryCount
+        ? "等待核对当前写入后开始"
+        : !row.queuePaused
+          ? "等待可用执行时机"
+          : "";
   return {
     label: `${row.queueCount} 条${row.queuePaused ? "已暂停" : "待发送"}`,
     composition,
-    reason: row.queuePaused ? (row.queuePausedReason?.trim() || "") : ""
+    reason: row.queuePaused ? (row.queuePausedReason?.trim() || "") : waitingReason
   };
 }
 

@@ -111,7 +111,7 @@ test("任务中心打开时实时刷新，关闭面板后桌面端的事件通�
   assert.equal(taskActivityPollInterval(false, false), TASK_ACTIVITY_FALLBACK_POLL_MS);
 });
 
-test("任务中心显示后台队列组成与暂停原因，并按审批状态控制继续操作", () => {
+test("任务中心显示后台队列组成、暂停原因和未开始时的当前占用", () => {
   const base = {
     sessionId: "s1", status: "paused", updatedAt: "2026-12-15T10:00:00.000Z",
     recoveryCount: 0, approvalIds: [], activeWorkers: 0, queueRevision: 4
@@ -123,6 +123,27 @@ test("任务中心显示后台队列组成与暂停原因，并按审批状态�
     label: "3 条已暂停", composition: "2 个编排 · 1 条消息", reason: "编排已停止"
   });
   assert.equal(queueActivitySummary({ ...base, queueCount: 0 }), null);
+  const waiting = {
+    ...base, status: "running", queueCount: 2, queueWorkflowCount: 1, queuePaused: false
+  };
+  assert.deepEqual(queueActivitySummary(waiting), {
+    label: "2 条待发送", composition: "1 个编排 · 1 条消息", reason: "等待当前轮结束后开始"
+  });
+  assert.equal(queueActivitySummary({
+    ...waiting, approvalIds: ["a1"], status: "pending"
+  }).reason, "等待处理 1 项审批后开始");
+  assert.equal(queueActivitySummary({
+    ...waiting, workflowStatus: "implementing", activeWorkers: 2
+  }).reason, "等待当前编排的 2 个协同任务结束");
+  assert.equal(queueActivitySummary({
+    ...waiting, workflowStatus: "reviewing"
+  }).reason, "等待当前编排结束后开始");
+  assert.equal(queueActivitySummary({
+    ...waiting, activeWorkers: 1
+  }).reason, "等待 1 个协同任务结束");
+  assert.equal(queueActivitySummary({
+    ...waiting, status: "interrupted", recoveryCount: 2
+  }).reason, "等待核对当前写入后开始");
   assert.deepEqual(queueActionMeta(paused), {
     op: "resume", label: "继续队列", disabled: false, title: "编排已停止"
   });
