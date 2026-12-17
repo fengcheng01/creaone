@@ -105,8 +105,7 @@ function promptExcerpt(value: string | null): string {
 const now = () => new Date().toISOString();
 const workspaceColumns = 'id, name, kind, root_path AS rootPath, last_opened_at AS lastOpenedAt';
 const sessionColumns = 's.id, s.workspace_id AS workspaceId, w.name AS workspaceName, w.kind AS workspaceKind, s.scene, s.title, ' +
-  's.permission_mode AS permissionMode, s.full_access_policy_version AS fullAccessPolicyVersion, ' +
-  's.updated_at AS updatedAt, s.summary_text AS summaryText, ' +
+  's.permission_mode AS permissionMode, s.updated_at AS updatedAt, s.summary_text AS summaryText, ' +
   's.compacted_before_seq AS compactedBeforeSeq, s.stats_json AS statsJson, ' +
   's.active_harness AS activeHarness, s.active_model AS activeModel';
 const sessionJoin = ' FROM sessions s JOIN workspaces w ON s.workspace_id=w.id';
@@ -367,17 +366,11 @@ export class Store extends DatabaseConnection {
     const workspace = this.workspace(input.workspaceId);
     const id = randomUUID();
     const timestamp = now();
-    const permissionMode = input.permissionMode ?? this.agentConfig().defaultPermissionMode;
-    if (input.fullAccessPolicyVersion !== undefined && permissionMode !== 'full') {
-      throw new ApiError(40001, '完整访问规则版本仅适用于完整访问会话');
-    }
-    const fullAccessPolicyVersion = permissionMode === 'full'
-      ? input.fullAccessPolicyVersion ?? 2 : 1;
     this.transaction(() => {
-      this.run('INSERT INTO sessions(id,workspace_id,scene,permission_mode,full_access_policy_version,title,title_auto,updated_at,active_harness) ' +
-        'VALUES (?,?,?,?,?,?,?,?,?)',
+      this.run('INSERT INTO sessions(id,workspace_id,scene,permission_mode,title,title_auto,updated_at,active_harness) ' +
+        'VALUES (?,?,?,?,?,?,?,?)',
         id, workspace.id, input.scene ?? (workspace.kind === 'coding' ? 'coding' : 'office'),
-        permissionMode, fullAccessPolicyVersion, input.title ?? DEFAULT_TITLE, Number(!input.title), timestamp,
+        input.permissionMode ?? this.agentConfig().defaultPermissionMode, input.title ?? DEFAULT_TITLE, Number(!input.title), timestamp,
         input.harnessId ?? 'creaone-native');
       this.run('UPDATE workspaces SET last_opened_at=? WHERE id=?', timestamp, workspace.id);
     });
@@ -385,20 +378,10 @@ export class Store extends DatabaseConnection {
   }
 
   updateSession(id: string, update: Input<'sessionUpdate'>) {
-    const current = this.session(id);
-    const nextPermissionMode = update.permissionMode ?? current.permissionMode;
-    if (update.fullAccessPolicyVersion !== undefined && nextPermissionMode !== 'full') {
-      throw new ApiError(40001, '完整访问规则版本仅适用于完整访问会话');
-    }
-    const nextFullAccessPolicyVersion = update.fullAccessPolicyVersion !== undefined
-      ? update.fullAccessPolicyVersion
-      : nextPermissionMode !== 'full' ? 1
-        : current.permissionMode !== 'full' ? 2 : current.fullAccessPolicyVersion;
-    this.run('UPDATE sessions SET scene=coalesce(?,scene), permission_mode=coalesce(?,permission_mode), ' +
-      'full_access_policy_version=?, title=coalesce(?,title), ' +
+    this.session(id);
+    this.run('UPDATE sessions SET scene=coalesce(?,scene), permission_mode=coalesce(?,permission_mode), title=coalesce(?,title), ' +
       'title_auto=CASE WHEN ? IS NULL THEN title_auto ELSE 0 END, updated_at=? WHERE id=?',
-      update.scene ?? null, update.permissionMode ?? null, nextFullAccessPolicyVersion,
-      update.title ?? null, update.title ?? null, now(), id);
+      update.scene ?? null, update.permissionMode ?? null, update.title ?? null, update.title ?? null, now(), id);
     return this.session(id);
   }
 

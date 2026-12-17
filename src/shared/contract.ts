@@ -159,7 +159,6 @@ const sceneFields = z.object({
 export const sceneCreateSchema = sceneFields.extend({ id: scene.optional() });
 export const sceneUpdateSchema = sceneFields.partial();
 export const permissionModeSchema = z.enum(['standard', 'workspace', 'full']);
-export const fullAccessPolicyVersionSchema = z.union([z.literal(1), z.literal(2)]);
 export const defaultPermissionModeSchema = z.enum(['standard', 'workspace']);
 export const defaultHarnessIdSchema = z.string().trim().max(128)
   .regex(/^[^\p{Cc}]*$/u, '默认 Agent 标识不能包含控制字符');
@@ -987,14 +986,11 @@ export const schemas = {
   ]),
   workspace: z.object({ name: label, kind, rootPath: z.string().min(1).optional() }),
   session: z.object({
-    workspaceId: id, scene: scene.optional(), title: label.optional(), permissionMode: permissionModeSchema.optional(),
-    harnessId: id.optional(), fullAccessPolicyVersion: fullAccessPolicyVersionSchema.optional(),
+    workspaceId: id, scene: scene.optional(), title: label.optional(),
+    permissionMode: permissionModeSchema.optional(), harnessId: id.optional(),
   }),
-  sessionUpdate: z.object({
-    scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(),
-    permissionMode: permissionModeSchema.optional(), fullAccessPolicyVersion: fullAccessPolicyVersionSchema.optional(),
-  }).refine(input => input.scene !== undefined || input.title !== undefined ||
-    input.permissionMode !== undefined || input.fullAccessPolicyVersion !== undefined, '至少提供一个待更新字段'),
+  sessionUpdate: z.object({ scene: scene.optional(), title: z.string().trim().min(1).max(80).optional(), permissionMode: permissionModeSchema.optional() })
+    .refine(input => input.scene !== undefined || input.title !== undefined || input.permissionMode !== undefined, '至少提供一个待更新字段'),
   compact: z.object({ providerId: id.optional(), modelId: label.optional() }),
   queueEdit: z.discriminatedUnion('op', [
     z.object({ op: z.literal('supplement'), id, turnId: id }),
@@ -1077,7 +1073,6 @@ export type SceneCreateInput = z.infer<typeof sceneCreateSchema>;
 export type SceneUpdateInput = z.infer<typeof sceneUpdateSchema>;
 export type AgentRuntimeConfig = z.infer<typeof agentConfigSchema>;
 export type PermissionMode = z.infer<typeof permissionModeSchema>;
-export type FullAccessPolicyVersion = z.infer<typeof fullAccessPolicyVersionSchema>;
 export type DefaultPermissionMode = z.infer<typeof defaultPermissionModeSchema>;
 
 export interface SceneConfig {
@@ -1155,8 +1150,6 @@ export interface Session {
   workspaceKind: WorkspaceKind;
   scene: Scene;
   permissionMode: PermissionMode;
-  /** 1 为旧版完整访问规则；2 表示用户已确认当前“除硬拒绝外不再审批”的扩展授权。 */
-  fullAccessPolicyVersion: FullAccessPolicyVersion;
   title: string;
   updatedAt: string;
   stats: SessionStats;

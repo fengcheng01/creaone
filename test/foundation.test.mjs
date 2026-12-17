@@ -112,7 +112,6 @@ test('旧会话迁移后保留历史摘要，忽略旧执行限制并还原压�
   try {
     const session = initial.session('old-session');
     assert.equal(session.permissionMode, 'standard');
-    assert.equal(session.fullAccessPolicyVersion, 1);
     assert.deepEqual(initial.agentConfig(), { defaultPermissionMode: 'standard', defaultHarnessId: '' });
     assert.equal(session.summaryText, '旧摘要');
     assert.equal(session.compactedBeforeSeq, 0);
@@ -131,40 +130,6 @@ test('旧会话迁移后保留历史摘要，忽略旧执行限制并还原压�
     assert.deepEqual([session.summaryText, session.compactedBeforeSeq, session.stats.rounds, session.stats.lastContextTokens],
       ['新摘要', 3, 1, 2]);
   } finally { reopened.close(); }
-});
-
-test('升级保留旧版完整访问授权范围，只有明确确认或新会话才启用 v2 规则', async t => {
-  const { Store } = await import('../src/storage/db.ts');
-  const home = fixture(t);
-  const old = new DatabaseSync(join(home, 'creaone.sqlite'));
-  old.exec(`
-    CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL);
-    INSERT INTO workspaces VALUES ('personal', '个人助手空间', 'personal', NULL, '2026-01-01');
-    CREATE TABLE sessions (
-      id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-      scene TEXT NOT NULL, permission_mode TEXT NOT NULL DEFAULT 'standard', title TEXT NOT NULL, title_auto INTEGER NOT NULL,
-      summary_text TEXT, updated_at TEXT NOT NULL
-    );
-    INSERT INTO sessions VALUES ('legacy-full', 'personal', 'office', 'full', '旧完整访问', 0, NULL, '2026-01-01');
-  `);
-  old.close();
-  const store = new Store(home);
-  try {
-    const legacy = store.session('legacy-full');
-    assert.equal(legacy.permissionMode, 'full');
-    assert.equal(legacy.fullAccessPolicyVersion, 1);
-    assert.equal(store.updateSession('legacy-full', { fullAccessPolicyVersion: 2 }).fullAccessPolicyVersion, 2);
-    assert.equal(store.updateSession('legacy-full', { permissionMode: 'standard' }).fullAccessPolicyVersion, 1);
-    const fresh = store.createSession({ workspaceId: 'personal', permissionMode: 'full' });
-    assert.equal(fresh.fullAccessPolicyVersion, 2);
-    const explicitLegacy = store.createSession({
-      workspaceId: 'personal', permissionMode: 'full', fullAccessPolicyVersion: 1,
-    });
-    assert.equal(explicitLegacy.fullAccessPolicyVersion, 1);
-    assert.throws(() => store.createSession({
-      workspaceId: 'personal', permissionMode: 'standard', fullAccessPolicyVersion: 2,
-    }), { code: 40001 });
-  } finally { store.close(); }
 });
 
 test('默认技能目录区分用户与项目来源，并跳过指向项目外的链接', t => {

@@ -757,9 +757,7 @@ export class OrchestratorEngine {
     }
     const outside = Boolean(tool.outsideWorkspace || assessment?.outsideWorkspace || !within(cwd, toolCwd) ||
       resolved.some(path => !within(cwd, path)));
-    const currentSession = this.store.session(sessionId);
-    const permissionMode = currentSession.permissionMode;
-    const fullAccessPolicyVersion = currentSession.fullAccessPolicyVersion;
+    const permissionMode = this.store.session(sessionId).permissionMode;
     let dynamicRetry = false;
     const probe = shell && tool.guardrail !== 'force_confirm'
       ? dynamicProbeGuidance(tool.commandOrPath)
@@ -803,7 +801,6 @@ export class OrchestratorEngine {
     const decision = decideWorkerApproval({
       mode,
       permissionMode,
-      fullAccessPolicyVersion,
       worktreeRoot,
       cwd,
       toolName: tool.toolName,
@@ -841,7 +838,6 @@ export class OrchestratorEngine {
       applicant: { taskId: work.task.id, role: work.task.role, cwd: toolCwd },
       workspaceId: work.session.workspaceId,
       permissionMode,
-      fullAccessPolicyVersion,
       riskLevel: decision.riskLevel,
       outsideWorkspace: decision.outsideWorkspace,
       ...(decision.guardrail ? { guardrail: decision.guardrail } : {}),

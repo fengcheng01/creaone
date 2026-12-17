@@ -1028,21 +1028,17 @@ export class AgentLoop {
         const common = { sessionId: session.id, turnId, callId, toolName: name };
         const started = Date.now();
         const remoteMcp = name.startsWith('mcp__');
-        // 工作浏览器与已启用 MCP 只在完整访问下跳过独立隔离；同时读取会话授权版本，
-        // 防止旧版完整访问同意被新版更宽的规则静默继承。
-        const currentAccess = () => {
-          const latest = this.store.session(session.id);
-          const mode = remoteMcp || name.startsWith('browser_')
-            ? (latest.permissionMode === 'full' ? 'full' : 'standard')
-            : latest.permissionMode;
-          return { mode, fullAccessPolicyVersion: mode === 'full' ? latest.fullAccessPolicyVersion : undefined };
+        // 完整访问模式下放行工作浏览器与已启用 MCP 工具，其余模式维持隔离。
+        const currentMode = () => {
+          const mode = this.store.session(session.id).permissionMode;
+          return remoteMcp || name.startsWith('browser_') ? (mode === 'full' ? 'full' : 'standard') : mode;
         };
         let output: unknown = null;
         let summary: string;
         let ok = false;
         let code: number | undefined;
         try {
-          const { mode: permissionMode, fullAccessPolicyVersion } = currentAccess();
+          const permissionMode = currentMode();
           let assessment: ToolAssessment | undefined;
           try {
             assessment = assess(input);
@@ -1084,7 +1080,6 @@ export class AgentLoop {
             const decision = decideWorkerApproval({
               mode: worker.mode,
               permissionMode,
-              fullAccessPolicyVersion,
               worktreeRoot,
               cwd: shellRoot,
               toolName: name,
@@ -1154,7 +1149,6 @@ export class AgentLoop {
                 applicant: { taskId: worker.taskId, role: worker.role, cwd: shellRoot },
               } : {}),
               workspaceId: session.workspaceId, permissionMode, kind: remoteMcp ? 'mcp' : undefined,
-              fullAccessPolicyVersion,
               mcpServerId: remoteMcp ? mcpServerId : undefined }, signal,
             { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
             // 审批真正挂起时才通知编排器重新计时，自动放行不重置 Worker 的总时限。
@@ -1182,11 +1176,7 @@ export class AgentLoop {
             }
           }
           signal.throwIfAborted();
-          const latestAccess = currentAccess();
-          if (latestAccess.mode !== permissionMode ||
-              latestAccess.fullAccessPolicyVersion !== fullAccessPolicyVersion) {
-            throw new ApiError(40301, '会话权限或完整访问规则已切换，请重新发起操作');
-          }
+          if (currentMode() !== permissionMode) throw new ApiError(40301, '会话权限已切换，请重新发起操作');
           if (name === 'run_shell' || Object.hasOwn(fsInputs, name) || remoteMcp) {
             const current = assess(input);
             if (current.guardrail === 'hard_deny' || current.guardrail !== guardrail ||
@@ -1420,7 +1410,7 @@ export class AgentLoop {
     if (mcp) {
       tools.mcp_list = define('mcp_list', '查看 CreaOne 当前已配置的 MCP 服务列表与脱敏元信息', emptyBodySchema,
         () => ({ servers: mcp.listPublicServers() }), () => ({ riskLevel: 'L1', commandOrPath: 'MCP 服务列表' }));
-      tools.mcp_upsert = define('mcp_upsert', '新增或更新 CreaOne 的 MCP 服务配置并测试连接（未确认新版完整访问规则时须用户确认）。' +
+      tools.mcp_upsert = define('mcp_upsert', '新增或更新 CreaOne 的 MCP 服务配置并测试连接（非完整访问模式下须用户确认）。' +
         'stdio 模式的连接字段仅传 command/args/env（勿传 url/headers），streamable-http/sse 模式传 url/headers；env 与 headers 的值须为字符串。',
         mcpUpsertSchema,
         ({ testConnection, ...input }) => mcp.upsertAndMaybeTest(input, testConnection, signal),
@@ -1506,8 +1496,7 @@ export class AgentLoop {
               : `准备动作：${currentNpm.scriptCommand}`
             : 'JDK ' + (jdkHome || '未配置'),
         ].join('\n');
-        const currentSession = this.store.session(sessionId);
-        const permissionMode = currentSession.permissionMode;
+        const permissionMode = this.store.session(sessionId).permissionMode;
         let approved: boolean;
         let queued = false;
         try {
@@ -1517,7 +1506,6 @@ export class AgentLoop {
               applicant: { taskId: worker.taskId, role: worker.role, cwd: workingDir },
             } : {}),
             workspaceId, permissionMode, riskLevel: 'L3', commandOrPath, guardrail: 'force_confirm', allowSession: false,
-            fullAccessPolicyVersion: currentSession.fullAccessPolicyVersion,
           }, signal, { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
           queued = Boolean(worker?.taskId && this.gate.hasPendingTask(worker.taskId));
           if (queued) worker?.callbacks.approvalPending?.();

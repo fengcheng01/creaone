@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
@@ -69,7 +70,7 @@ test('会话继承安全默认值，局部配置保留其他字段', t => {
   assert.equal(store.agentConfig().defaultPermissionMode, 'workspace');
 });
 
-test('标准与工作区保留分级审批，完整访问 v2 免审而旧 v1 会话继续保留原护栏', async () => {
+test('标准与工作区模式保留分级审批，完整访问直接放行并取消逐次确认', async () => {
   const events = [];
   const gate = new PermissionGate((type, data) => { if (type === 'approval_required') events.push(data); });
   const signal = new AbortController().signal;
@@ -97,15 +98,39 @@ test('标准与工作区保留分级审批，完整访问 v2 免审而旧 v1 会
   }
   const beforeFull = events.length;
   assert.equal(await gate.wait({
-    ...base, riskLevel: 'L3', permissionMode: 'full', fullAccessPolicyVersion: 2,
-    guardrail: 'force_confirm', guardrailReason: '高危操作',
+    ...base, riskLevel: 'L3', permissionMode: 'full', guardrail: 'force_confirm', guardrailReason: '高危操作',
   }, signal), true);
   assert.equal(events.length, beforeFull);
-  await ask({
-    riskLevel: 'L3', permissionMode: 'full', fullAccessPolicyVersion: 1,
-    guardrail: 'force_confirm', guardrailReason: '旧版完整访问仍须确认',
-  });
-  assert.equal(events.at(-1).guardrailReason, '旧版完整访问仍须确认');
+});
+
+test('旧库完整访问会话升级后直接沿用现行免审规则，无需再次确认', async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-legacy-full-')));
+  const old = new DatabaseSync(join(home, 'creaone.sqlite'));
+  old.exec(`
+    CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, root_path TEXT, last_opened_at TEXT NOT NULL);
+    INSERT INTO workspaces VALUES ('personal', '个人助手空间', 'personal', NULL, '2026-01-01');
+    CREATE TABLE sessions (
+      id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      scene TEXT NOT NULL, permission_mode TEXT NOT NULL DEFAULT 'standard', title TEXT NOT NULL, title_auto INTEGER NOT NULL,
+      summary_text TEXT, updated_at TEXT NOT NULL
+    );
+    INSERT INTO sessions VALUES ('legacy-full', 'personal', 'office', 'full', '旧完整访问', 0, NULL, '2026-01-01');
+  `);
+  old.close();
+  const store = new Store(home);
+  t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  const session = store.session('legacy-full');
+  assert.equal(session.permissionMode, 'full');
+
+  const approvals = [];
+  const gate = new PermissionGate((type, event) => { if (type === 'approval_required') approvals.push(event); });
+  const allowed = await gate.wait({
+    sessionId: session.id, turnId: 't', workspaceId: session.workspaceId, callId: 'c',
+    toolName: 'run_shell', commandOrPath: '测试', riskLevel: 'L3',
+    permissionMode: session.permissionMode, guardrail: 'force_confirm', guardrailReason: '高危操作',
+  }, new AbortController().signal);
+  assert.equal(allowed, true);
+  assert.equal(approvals.length, 0);
 });
 
 test('审批超时、主动拒绝和中止分别发布终态，每项仅结算一次', async t => {
@@ -317,7 +342,7 @@ test('完整访问中的包装提权与 Git 破坏命令直接放行，不创建
   for (const [index, command] of wrappedConfirmations.entries()) {
     const assessment = shell.assessShellCommand(command, root, data);
     assert.equal(assessment.guardrail, 'force_confirm', command);
-    const allowed = await gate.wait({ ...assessment, permissionMode: 'full', fullAccessPolicyVersion: 2, commandOrPath: command,
+    const allowed = await gate.wait({ ...assessment, permissionMode: 'full', commandOrPath: command,
       sessionId: 's', turnId: 't', workspaceId: 'w', callId: String(index), toolName: 'run_shell' }, controller.signal);
     assert.equal(allowed, true, command);
     assert.equal(approvals.length, 0, command);

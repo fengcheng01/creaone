@@ -277,21 +277,6 @@ test('完整访问直接执行 MCP 管理操作，脱敏持久化并保留测试
     else write({ content: '已处理 MCP 配置。' }, 'stop');
     return true;
   }, () => rmSync(temp, { recursive: true, force: true }));
-  const legacy = await api('/sessions', 'POST', {
-    workspaceId: 'personal', title: '旧完整访问规则验证',
-    permissionMode: 'full', fullAccessPolicyVersion: 1,
-  });
-  assert.equal(legacy.fullAccessPolicyVersion, 1);
-  const legacyEvents = await turn('/sessions/' + legacy.id, { content: '新增服务' }, event => {
-    assert.equal(event.toolName, 'mcp_upsert');
-    assert.match(event.guardrailReason, /新增或更新 MCP 服务/u);
-    return 'allow_once';
-  });
-  assert.equal(toolEvents(legacyEvents, 'approval_required').length, 1);
-  const [legacyResult] = toolEvents(legacyEvents, 'tool_result');
-  assert.equal(legacyResult.ok, true);
-  await api('/mcp/' + legacyResult.output.server.id, 'DELETE');
-
   const session = await api('/sessions', 'POST', { workspaceId: 'personal', title: 'MCP 管理验证' });
   const route = '/sessions/' + session.id;
   const results = [];

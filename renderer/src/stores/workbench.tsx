@@ -2759,8 +2759,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           workspaceId: targetWsId,
           scene: targetScene,
           harnessId: targetHarness,
-          ...(targetPermissionMode ? { permissionMode: targetPermissionMode } : {}),
-          ...(targetPermissionMode === "full" ? { fullAccessPolicyVersion: 2 } : {})
+          ...(targetPermissionMode ? { permissionMode: targetPermissionMode } : {})
         });
         if (wasEmptySession) {
           moveDraftsForNewSession(NEW_SESSION_DRAFT_KEY, created.id);
@@ -2880,23 +2879,16 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const switchPermissionMode = useCallback(
     async (mode: PermissionMode) => {
       const prevMode = activePermissionMode;
-      const wasLegacyFull = activeSession?.permissionMode === "full" &&
-        activeSession.fullAccessPolicyVersion !== 2;
       setActivePermissionMode(mode);
       const meta = resolvePermissionModeMeta(mode);
       if (activeSessionId) {
         try {
-          const updated = await apiClient.updateSession(activeSessionId, {
-            permissionMode: mode,
-            ...(mode === "full" ? { fullAccessPolicyVersion: 2 } : {})
-          });
+          const updated = await apiClient.updateSession(activeSessionId, { permissionMode: mode });
           setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
           setActivePermissionMode(normalizePermissionMode(updated.permissionMode));
           pushToast(
             mode === "full"
-              ? wasLegacyFull
-                ? "已确认新版完整访问规则；本次授权仅应用于当前会话"
-                : "已为当前会话开启完整访问权限（非红线操作不再审批）"
+              ? "已为当前会话开启完整访问权限（非红线操作不再审批）"
               : `当前会话已切换为「${meta.shortLabel}」模式`
           );
         } catch (err) {
@@ -2912,7 +2904,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         );
       }
     },
-    [activePermissionMode, activeSession, activeSessionId, pushToast]
+    [activePermissionMode, activeSessionId, pushToast]
   );
 
   /** 新增自定义工作场景 */

@@ -744,7 +744,7 @@ test('支持注入 MCP 的外部引擎能拿到历史回查工具，交接提示
   }
 });
 
-test('外部引擎保留旧完整访问规则，重新确认后才按新版范围免审', { timeout: 30000 }, async t => {
+test('外部引擎命令按权限模式分级，工作区免除常规审批，完整访问不再拦截非红线护栏', { timeout: 30000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-risk-'));
   const root = join(home, 'workspace');
   mkdirSync(root);
@@ -765,13 +765,8 @@ test('外部引擎保留旧完整访问规则，重新确认后才按新版范�
         callId: 'c-dev', toolName: 'run_shell', riskLevel: 'L3',
         commandOrPath: 'npm test', allowSession: true,
       }), true);
-      // 3. 旧 v1 完整访问仍为护栏创建审批；重新确认 v2 后才直接放行
-      if (request.input.content === '旧规则校验') {
-        assert.equal(await callbacks.approve({
-          callId: 'c-legacy', toolName: 'run_shell', riskLevel: 'L3',
-          commandOrPath: 'git reset --hard HEAD~1', allowSession: true,
-        }), true);
-      } else if (request.input.content === '新规则校验') {
+      // 3. 非红线护栏命令在 full 模式下同样直接放行，不再创建审批
+      if (request.input.content === '护栏校验') {
         assert.equal(await callbacks.approve({
           callId: 'c-guard', toolName: 'run_shell', riskLevel: 'L3',
           commandOrPath: 'git reset --hard HEAD~1', allowSession: true,
@@ -792,9 +787,9 @@ test('外部引擎保留旧完整访问规则，重新确认后才按新版范�
   const { data: workspace } = await api('/workspaces', 'POST', { name: '分级测试工程', kind: 'coding', rootPath: root });
   const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id });
   const path = '/sessions/' + session.id;
-  const runTurn = async (targetPath, permissionMode, content) => {
-    const response = await raw(targetPath + '/stream');
-    const { data } = await api(targetPath + '/messages', 'POST', { harnessId: 'claude-code', permissionMode, content });
+  const runTurn = async (permissionMode, content) => {
+    const response = await raw(path + '/stream');
+    const { data } = await api(path + '/messages', 'POST', { harnessId: 'claude-code', permissionMode, content });
     assert.equal(data.accepted, true);
     for await (const frame of stream(response)) {
       if (frame.data.turnId !== data.turnId) continue;
@@ -806,23 +801,11 @@ test('外部引擎保留旧完整访问规则，重新确认后才按新版范�
       if (frame.type === 'turn_completed') return;
     }
   };
-  await runTurn(path, 'workspace', '工作区自动测试');
-  await runTurn(path, 'standard', '标准审批测试');
-  await runTurn(path, 'full', '新规则校验');
-  assert.equal((await api('/sessions')).data.find(item => item.id === session.id)?.fullAccessPolicyVersion, 2);
-
-  const legacy = await api('/sessions', 'POST', {
-    workspaceId: workspace.id, permissionMode: 'full', fullAccessPolicyVersion: 1,
-  });
-  const legacyPath = '/sessions/' + legacy.data.id;
-  assert.equal(legacy.data.fullAccessPolicyVersion, 1);
-  await runTurn(legacyPath, 'full', '旧规则校验');
-  const upgraded = await api(legacyPath, 'PATCH', { fullAccessPolicyVersion: 2 });
-  assert.equal(upgraded.data.fullAccessPolicyVersion, 2);
-  await runTurn(legacyPath, 'full', '新规则校验');
+  await runTurn('workspace', '工作区自动测试');
+  await runTurn('standard', '标准审批测试');
+  await runTurn('full', '护栏校验');
   assert.deepEqual(approvals, [
     { mode: 'standard', callId: 'c-dev', riskLevel: 'L2', allowSession: true },
-    { mode: 'full', callId: 'c-legacy', riskLevel: 'L3', allowSession: false },
   ]);
 });
 
