@@ -781,6 +781,10 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             const labelW = Math.max(54, edge.label.length * 9 + 18);
             const loopLabel =
               edge.kind === "loop" && (mode === "design" || isLoopFlow);
+            const edgeLabelTone = [
+              loopLabel ? "loop" : "",
+              isWaitingFlow ? "waiting" : ""
+            ].filter(Boolean).join(" ");
 
             return (
               <g key={edge.id} className={`studio-edge-group ${isSelected ? "selected" : ""}`}>
@@ -789,7 +793,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                 {edge.label && (
                   <>
                     <rect
-                      className={`studio-edge-label-bg ${loopLabel ? "loop" : ""}`}
+                      className={`studio-edge-label-bg ${edgeLabelTone}`}
                       x={labelPos.x - labelW / 2}
                       y={labelPos.y - 10}
                       width={labelW}
@@ -797,7 +801,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                       rx={9}
                     />
                     <text
-                      className={`studio-edge-label-text ${loopLabel ? "loop" : ""}`}
+                      className={`studio-edge-label-text ${edgeLabelTone}`}
                       x={labelPos.x}
                       y={labelPos.y + 3}
                       textAnchor="middle"

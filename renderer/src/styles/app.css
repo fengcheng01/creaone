@@ -8319,6 +8319,56 @@ svg.studio-edge-layer {
   fill: var(--text-secondary);
 }
 
+.studio-canvas-viewport.is-runtime .studio-edge-label-bg.waiting {
+  fill: var(--amber-soft);
+  stroke: var(--amber);
+}
+
+.studio-canvas-viewport.is-runtime .studio-edge-label-text.waiting {
+  fill: var(--amber);
+  font-weight: 600;
+}
+
+.studio-edge-runtime-card {
+  display: grid;
+  gap: 8px;
+  border-left: 3px solid var(--text-muted);
+}
+
+.studio-edge-runtime-card.active { border-left-color: var(--accent); }
+.studio-edge-runtime-card.waiting { border-left-color: var(--amber); }
+.studio-edge-runtime-card.loop { border-left-color: var(--red); }
+.studio-edge-runtime-card.done { border-left-color: var(--text-muted); }
+
+.studio-edge-runtime-card .studio-runtime-chip.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.studio-edge-runtime-card .studio-runtime-chip.loop {
+  color: var(--red);
+  background: var(--red-soft);
+}
+
+.studio-edge-runtime-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.studio-edge-runtime-route {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.studio-edge-runtime-hint {
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
 .studio-flow-signal-geometry {
   fill: none;
   stroke: none;

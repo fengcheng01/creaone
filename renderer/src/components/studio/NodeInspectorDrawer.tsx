@@ -253,8 +253,9 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   const runtimeNode = useMemo(() => {
     if (mode !== "runtime") return null;
     if (selectedNode) return selectedNode;
+    if (selected?.kind === "edge") return null;
     return nodes[0] ?? null;
-  }, [mode, nodes, selectedNode]);
+  }, [mode, nodes, selected, selectedNode]);
 
   // 4B：运行态「最后活动时间/心跳」——即便引擎不上报工具事件，也能看出 worker 是否还在动、是否静默过久。
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -378,12 +379,31 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
   } else if (selectedEdge) {
     const fromN = nodes.find((n) => n.id === selectedEdge.from);
     const toN = nodes.find((n) => n.id === selectedEdge.to);
-    headerTitle = "连线属性配置";
+    headerTitle = mode === "runtime" ? "连线运行状态" : "连线属性配置";
     headerSubtitle = `${fromN?.title || selectedEdge.from} → ${toN?.title || selectedEdge.to}`;
   } else if (selectedNode) {
     headerTitle = `${selectedNode.icon} ${selectedNode.title}`;
     headerSubtitle = `节点 ID：${selectedNode.id}`;
   }
+
+  const selectedEdgeState = selectedEdge
+    ? runtimeProjection?.edgeStates[selectedEdge.id] ?? "idle"
+    : null;
+  const selectedEdgeStatus = selectedEdgeState === "active"
+    ? { label: "执行中", tone: "active", detail: "信号正在沿这条边流向目标节点。" }
+    : selectedEdgeState === "waiting"
+      ? { label: "等待审批", tone: "waiting", detail: "目标节点正在等待人工审批，这条入边已暂停；批准后会恢复流转并触发一次信号。" }
+      : selectedEdgeState === "loop-active"
+        ? { label: "返工进行中", tone: "loop", detail: "审测判定需要返工，当前改动正沿这条回路送回负责节点。" }
+        : selectedEdgeState === "done"
+          ? { label: "已完成", tone: "done", detail: "这条边已完成本轮流转。" }
+          : {
+              label: "未触发",
+              tone: "idle",
+              detail: selectedEdge?.kind === "loop"
+                ? "这条返工回路尚未在本轮触发。"
+                : "这条连线当前没有活动中的流转。"
+            };
 
   return (
     <aside className="studio-right-drawer" style={{ width: drawerWidth }}>
@@ -490,6 +510,28 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 onRecoverRun={onRecoverRun} recoveringRun={recoveringRun}
                 onInspectOutput={onInspectNodeOutput} />
             : <div className="diagnosis-empty">当前会话还没有可对照的运行记录。</div>
+        )}
+        {mode === "runtime" && runtimeTab !== "diagnosis" && !runtimeNode && selectedEdge && selectedEdgeStatus && (
+          <div
+            className={`node-reason studio-edge-runtime-card ${selectedEdgeStatus.tone}`}
+            data-edge-runtime-state={selectedEdgeState}
+          >
+            <div className="studio-edge-runtime-head">
+              <strong>{selectedEdge.label || "未命名连线"}</strong>
+              <span className={`studio-runtime-chip ${selectedEdgeStatus.tone}`}>
+                {selectedEdgeStatus.label}
+              </span>
+            </div>
+            <div>{selectedEdgeStatus.detail}</div>
+            <div className="studio-edge-runtime-route">
+              {nodes.find((node) => node.id === selectedEdge.from)?.title || selectedEdge.from}
+              <span aria-hidden="true"> → </span>
+              {nodes.find((node) => node.id === selectedEdge.to)?.title || selectedEdge.to}
+            </div>
+            <div className="studio-edge-runtime-hint">
+              选择节点可查看该节点的轨迹、输出与变更；「对照」查看整轮路径。
+            </div>
+          </div>
         )}
         {mode === "runtime" && runtimeTab !== "diagnosis" && runtimeNode && (
           <>

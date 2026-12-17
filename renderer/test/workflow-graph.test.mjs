@@ -760,10 +760,85 @@ test("运行态实时活动提取：running/completed 工具轨迹、流式输�
   assert.equal(proj.nodeVisuals["n-be"].liveStepCount, 2);
   assert.equal(proj.edgeStates["e2"], "active", "未阻塞的前端分支继续使用执行态");
   assert.equal(proj.edgeStates["e3"], "waiting", "后端分支等待审批时改为静态琥珀色");
+  assert.equal(proj.edgeStates["e10"], "idle", "首次实现等待审批不应点亮尚未触发的后端返工回路");
+  assert.equal(proj.edgeStates["e8"], "idle", "首次实现等待审批不应点亮尚未触发的前端返工回路");
+  assert.equal(proj.edgeStates["e9"], "idle", "首次实现等待审批不应点亮门禁驳回回路");
   assert.equal(proj.sortedMonitorNodes[0].node.id, "n-be");
 
   const resumed = projectWorkflowRunVisuals(parallelRun, graph, { nowMs, pendingApprovals: [] });
   assert.equal(resumed.edgeStates["e3"], "active", "批准解除阻塞后恢复执行态");
+});
+
+test("运行态状态投影：返工回路真实等待审批时仅对应回路变为等待态", () => {
+  const { nodes, edges } = buildDefaultStandardGraphElements();
+  const graph = { nodes, edges };
+  const fixingRun = createSampleRun({
+    turnId: "turn-wf-fix",
+    status: "fixing",
+    round: 2,
+    loopTriggered: true,
+    activeEdgeIds: ["e10"],
+    stages: [
+      {
+        id: "st-be-fix",
+        phase: "fixing",
+        role: "backend",
+        round: 2,
+        harnessId: "codex",
+        modelId: "gpt-5.3-codex",
+        nodeId: "n-be",
+        status: "running",
+        summary: "",
+        startedAt: "2026-12-07T10:01:00.000Z",
+        traces: [
+          {
+            id: "call-be-fix",
+            lane: "tool",
+            title: "run_command",
+            status: "running",
+            payload: "npm test",
+            startedAt: "2026-12-07T10:01:01.000Z",
+            durationMs: 0
+          }
+        ]
+      },
+      {
+        id: "st-fe-fix-done",
+        phase: "fixing",
+        role: "frontend",
+        round: 2,
+        harnessId: "antigravity",
+        modelId: "gemini-4-neon-high",
+        nodeId: "n-fe",
+        status: "completed",
+        summary: "前端返工完成",
+        startedAt: "2026-12-07T10:00:30.000Z",
+        finishedAt: "2026-12-07T10:00:50.000Z"
+      }
+    ]
+  });
+
+  const projected = projectWorkflowRunVisuals(fixingRun, graph, {
+    nowMs: Date.parse("2026-12-07T10:01:10.000Z"),
+    pendingApprovals: [
+      {
+        approvalId: "appr-be-fix",
+        sessionId: "sess-1",
+        turnId: "turn-wf-fix",
+        callId: "call-be-fix",
+        toolName: "run_command",
+        riskLevel: "L3",
+        commandOrPath: "npm test",
+        title: "执行测试命令",
+        detail: "需要批准"
+      }
+    ]
+  });
+
+  assert.equal(projected.nodeVisuals["n-be"].waitingApproval, true);
+  assert.equal(projected.edgeStates["e10"], "waiting", "实际触发且正在等待审批的后端返工回路保持阻塞提示");
+  assert.equal(projected.edgeStates["e8"], "idle", "未分配给前端且未触发的返工回路不误着色");
+  assert.equal(projected.edgeStates["e3"], "idle", "返工期间不重新点亮首次实现的正常入边");
 });
 
 test("节点状态只跟随自己的当前阶段，不因整轮仍在实现或返工而常亮", () => {

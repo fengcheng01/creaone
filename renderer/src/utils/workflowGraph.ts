@@ -1320,43 +1320,38 @@ export function projectWorkflowRunVisuals(
       .filter(Boolean)
   );
   for (const edge of graph.edges) {
-    const targetVisual = nodeVisuals[edge.to];
-    // 审批等待是一条已阻塞的静态分支，既不是仍在执行，也不能继续播放流转信号。
-    if (targetVisual?.waitingApproval || targetVisual?.status === "waiting") {
-      edgeStates[edge.id] = "waiting";
-      continue;
-    }
+    let edgeState: EdgeRuntimeState = "idle";
     if (edge.kind === "loop") {
       if (activeEdgeSet.has(edge.id)) {
-        edgeStates[edge.id] = "loop-active";
+        edgeState = "loop-active";
       } else if (
         run.loopTriggered &&
         !hasExplicitLoopEdge &&
         fixingTargets.size > 0 &&
         fixingTargets.has(edge.to)
       ) {
-        edgeStates[edge.id] = "loop-active";
-      } else {
-        edgeStates[edge.id] = "idle";
+        edgeState = "loop-active";
       }
-      continue;
+    } else if (activeEdgeSet.has(edge.id)) {
+      edgeState = "active";
+    } else if (run.status !== "fixing" && !run.loopTriggered) {
+      // 返工(fixing)阶段只应高亮「审测失败回跳」loop 边；否则「批准实施」这类正常入边会因下游节点在跑被误点亮。
+      const fromVis = nodeVisuals[edge.from];
+      const toVis = nodeVisuals[edge.to];
+      if (fromVis?.status === "done" && toVis && toVis.status !== "idle") {
+        edgeState = toVis.status === "running" || toVis.status === "waiting" ? "active" : "done";
+      }
     }
-    if (activeEdgeSet.has(edge.id)) {
-      edgeStates[edge.id] = "active";
-      continue;
+    // 审批等待是一条已阻塞的静态分支：只把真正流入该节点的那条边从执行态降为等待态，
+    // 同一目标历史上可能存在的返工回路仍保持未触发。
+    const targetVisual = nodeVisuals[edge.to];
+    if (
+      (targetVisual?.waitingApproval || targetVisual?.status === "waiting") &&
+      (edgeState === "active" || edgeState === "loop-active")
+    ) {
+      edgeState = "waiting";
     }
-    // 返工(fixing)阶段只应高亮「审测失败回跳」loop 边；否则「批准实施」这类正常入边会因下游节点在跑被误点亮。
-    if (run.status === "fixing" || run.loopTriggered) {
-      edgeStates[edge.id] = "idle";
-      continue;
-    }
-    const fromVis = nodeVisuals[edge.from];
-    const toVis = nodeVisuals[edge.to];
-    if (fromVis?.status === "done" && toVis && toVis.status !== "idle") {
-      edgeStates[edge.id] = toVis.status === "running" || toVis.status === "waiting" ? "active" : "done";
-    } else {
-      edgeStates[edge.id] = "idle";
-    }
+    edgeStates[edge.id] = edgeState;
   }
 
   // 运行已进入终态（完成/熔断/失败/中止）后，任何活动边一律降级，避免完成后线条仍在流动

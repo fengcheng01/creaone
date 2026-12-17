@@ -73,7 +73,14 @@ test("运行视图用单次流转信号替换无限虚线，并尊重减少动�
   )?.[0] ?? "";
   assert.match(runtimeWaiting, /animation: none;/);
   assert.match(runtimeWaiting, /stroke: var\(--amber\)/);
+  assert.match(graph, /isWaitingFlow \? "waiting" : ""/);
+  assert.match(appCss, /\.studio-edge-label-bg\.waiting[\s\S]*?fill: var\(--amber-soft\)/);
+  assert.match(appCss, /\.studio-edge-label-text\.waiting[\s\S]*?fill: var\(--amber\)/);
   assert.match(graph, /studio-arrow-waiting/);
+  const drawer = read("../src/components/studio/NodeInspectorDrawer.tsx");
+  assert.match(drawer, /if \(selected\?\.kind === "edge"\) return null;/);
+  assert.match(drawer, /selectedEdgeState === "waiting"[\s\S]*?目标节点正在等待人工审批/);
+  assert.match(drawer, /className=\{`node-reason studio-edge-runtime-card \$\{selectedEdgeStatus\.tone\}`\}/);
   assert.match(appCss, /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-done[\s\S]*?stroke: var\(--text-muted\)/);
   assert.match(appCss, /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-idle[\s\S]*?stroke-dasharray: 5 5/);
 });
