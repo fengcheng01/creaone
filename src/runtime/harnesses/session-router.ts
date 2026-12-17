@@ -800,6 +800,7 @@ export class SessionRouter {
   }
 
   private approve(session: Session, turnId: string, cwd: string, tool: HarnessToolApproval, signal: AbortSignal) {
+    const currentSession = this.store.session(session.id);
     const toolCwd = resolve(cwd, tool.cwd || '.');
     if ((tool.cwd && hostPathProtection(toolCwd, this.snapshots.home)) ||
         (tool.blockedPath && hostPathProtection(resolve(toolCwd, tool.blockedPath), this.snapshots.home))) return false;
@@ -828,8 +829,11 @@ export class SessionRouter {
       if (paths.some(path => hostPathProtection(path, this.snapshots.home))) return false;
       if (outside || paths.some(path => !within(cwd, path))) tool = { ...tool, outsideWorkspace: true, allowSession: false };
     }
-    return this.gate.wait({ ...tool, sessionId: session.id, turnId, workspaceId: session.workspaceId, permissionMode: session.permissionMode },
-      signal, { rejectOnTimeout: true });
+    return this.gate.wait({
+      ...tool, sessionId: session.id, turnId, workspaceId: session.workspaceId,
+      permissionMode: currentSession.permissionMode,
+      fullAccessPolicyVersion: currentSession.fullAccessPolicyVersion,
+    }, signal, { rejectOnTimeout: true });
   }
 
   compactSession(id: string, input: Input<'compact'>) {

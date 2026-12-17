@@ -16,6 +16,7 @@ const schema = /* sql */ `
   CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     scene TEXT NOT NULL, permission_mode TEXT NOT NULL DEFAULT 'standard', title TEXT NOT NULL, title_auto INTEGER NOT NULL,
+    full_access_policy_version INTEGER NOT NULL DEFAULT 1,
     summary_text TEXT, updated_at TEXT NOT NULL,
     compacted_before_seq INTEGER NOT NULL DEFAULT 0, stats_json TEXT NOT NULL DEFAULT '{}'
   );
@@ -424,6 +425,7 @@ export function migrate(db: DatabaseSync): void {
     const now = new Date().toISOString();
     addMissingColumns(db, 'sessions', {
       permission_mode: "TEXT NOT NULL DEFAULT 'standard'",
+      full_access_policy_version: 'INTEGER NOT NULL DEFAULT 1',
       compacted_before_seq: 'INTEGER NOT NULL DEFAULT 0', stats_json: "TEXT NOT NULL DEFAULT '{}'",
       active_harness: "TEXT NOT NULL DEFAULT 'creaone-native'", active_model: "TEXT NOT NULL DEFAULT ''",
       active_provider: "TEXT NOT NULL DEFAULT ''",

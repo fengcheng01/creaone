@@ -69,7 +69,7 @@ test('会话继承安全默认值，局部配置保留其他字段', t => {
   assert.equal(store.agentConfig().defaultPermissionMode, 'workspace');
 });
 
-test('标准与工作区模式保留分级审批，完整访问直接放行并取消逐次确认', async () => {
+test('标准与工作区保留分级审批，完整访问 v2 免审而旧 v1 会话继续保留原护栏', async () => {
   const events = [];
   const gate = new PermissionGate((type, data) => { if (type === 'approval_required') events.push(data); });
   const signal = new AbortController().signal;
@@ -97,9 +97,15 @@ test('标准与工作区模式保留分级审批，完整访问直接放行并�
   }
   const beforeFull = events.length;
   assert.equal(await gate.wait({
-    ...base, riskLevel: 'L3', permissionMode: 'full', guardrail: 'force_confirm', guardrailReason: '高危操作',
+    ...base, riskLevel: 'L3', permissionMode: 'full', fullAccessPolicyVersion: 2,
+    guardrail: 'force_confirm', guardrailReason: '高危操作',
   }, signal), true);
   assert.equal(events.length, beforeFull);
+  await ask({
+    riskLevel: 'L3', permissionMode: 'full', fullAccessPolicyVersion: 1,
+    guardrail: 'force_confirm', guardrailReason: '旧版完整访问仍须确认',
+  });
+  assert.equal(events.at(-1).guardrailReason, '旧版完整访问仍须确认');
 });
 
 test('审批超时、主动拒绝和中止分别发布终态，每项仅结算一次', async t => {
@@ -311,7 +317,7 @@ test('完整访问中的包装提权与 Git 破坏命令直接放行，不创建
   for (const [index, command] of wrappedConfirmations.entries()) {
     const assessment = shell.assessShellCommand(command, root, data);
     assert.equal(assessment.guardrail, 'force_confirm', command);
-    const allowed = await gate.wait({ ...assessment, permissionMode: 'full', commandOrPath: command,
+    const allowed = await gate.wait({ ...assessment, permissionMode: 'full', fullAccessPolicyVersion: 2, commandOrPath: command,
       sessionId: 's', turnId: 't', workspaceId: 'w', callId: String(index), toolName: 'run_shell' }, controller.signal);
     assert.equal(allowed, true, command);
     assert.equal(approvals.length, 0, command);

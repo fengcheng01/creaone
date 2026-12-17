@@ -102,6 +102,13 @@ export function resolveSessionGrantLabel(approval: { sessionGrantLabel?: string 
   return custom || "本会话项目放行";
 }
 
+/** 旧版完整访问会话必须由用户再次确认，才可启用当前更宽的免审批范围。 */
+export function needsFullAccessPolicyUpgrade(
+  session: { permissionMode?: PermissionMode; fullAccessPolicyVersion?: number } | null | undefined
+): boolean {
+  return session?.permissionMode === "full" && session.fullAccessPolicyVersion !== 2;
+}
+
 /**
  * 解析通过侧边栏 / /new / 首条消息新建会话时应携带的权限模式：
  * - 显式指定了模式时以显式值为准；

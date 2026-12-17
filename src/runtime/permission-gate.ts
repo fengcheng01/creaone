@@ -43,6 +43,8 @@ interface Request {
   kind?: 'mcp' | 'budget';
   mcpServerId?: string;
   permissionMode?: PermissionMode;
+  /** 缺省按旧完整访问规则处理；只有用户确认的新规则版本才跳过全部非硬拒绝审批。 */
+  fullAccessPolicyVersion?: 1 | 2;
   outsideWorkspace?: boolean;
   guardrail?: 'none' | 'force_confirm';
   guardrailReason?: string;
@@ -162,8 +164,10 @@ export class PermissionGate {
     const { sessionId, workspaceId, grantDirectory, permissionMode = 'standard', outsideWorkspace = false } = request;
     const scope = grantScopeOf(request);
     const isGuardrailForced = request.guardrail === 'force_confirm';
-    // 调用方已先执行不可绕过的硬拒绝与角色限制；完整访问下不再把其他操作变成审批。
-    if (permissionMode === 'full') return Promise.resolve(true);
+    // 调用方已先执行不可绕过的硬拒绝与角色限制。v1 完整访问保留旧护栏；
+    // v2 是用户在新版中重新确认过的扩展授权，非硬拒绝操作全部自动放行。
+    if (permissionMode === 'full' &&
+        (request.fullAccessPolicyVersion === 2 || !isGuardrailForced)) return Promise.resolve(true);
     const forced = isGuardrailForced || request.allowSession === false;
     const hasGrant = this.grants.get(sessionId)?.get(scope) === workspaceId;
     let riskLevel = request.riskLevel === 'L1' ? 'L3' as const : request.riskLevel;

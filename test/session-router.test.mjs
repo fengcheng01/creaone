@@ -176,6 +176,48 @@ test('HTTP 切换引擎持久化会话字段和时间线，校验请求和不存
   }
 });
 
+test('创建会话即保存默认 Agent，首条消息沿用且重启后仍保持', { timeout: 20000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-default-harness-'));
+  const received = [];
+  const fake = {
+    id: 'codex', name: 'Codex',
+    async probe(config) { return { id: 'codex', defaultModel: config.defaultModel || 'fake-codex' }; },
+    async run(request, callbacks) {
+      callbacks.bind('default-agent-thread');
+      callbacks.delivered?.();
+      received.push(request.input.content);
+      callbacks.emit('text_delta', { delta: '首条消息已收到' });
+    },
+  };
+  let runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { await runtime?.close(); rmSync(home, { recursive: true, force: true }); });
+  const api = async (path, method = 'GET', body) => {
+    const { baseUrl, token } = runtime.config;
+    return (await fetch(baseUrl + path, {
+      method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+    })).json();
+  };
+  await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
+  await api('/app/agent/config', 'PATCH', { defaultHarnessId: 'codex' });
+  const created = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'codex' });
+  assert.equal(created.data.activeHarness, 'codex');
+  const path = '/sessions/' + created.data.id;
+  const accepted = await api(path + '/messages', 'POST', { content: '点新建后的第一条消息' });
+  assert.equal(accepted.data.accepted, true);
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const events = await api(path + '/events');
+    if (events.data.some(event => event.type === 'turn_completed')) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(received, ['点新建后的第一条消息']);
+
+  await runtime.close();
+  runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  const sessions = await api('/sessions', 'GET');
+  assert.equal(sessions.data.find(session => session.id === created.data.id)?.activeHarness, 'codex');
+});
+
 test('按目标模型窗口裁剪全量交接，并返回各引擎可续接或首次交接模式', { timeout: 30000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-budget-'));
   const requests = [];
@@ -702,7 +744,7 @@ test('支持注入 MCP 的外部引擎能拿到历史回查工具，交接提示
   }
 });
 
-test('外部引擎命令按权限模式分级，工作区免除常规审批，完整访问不再拦截非红线护栏', { timeout: 30000 }, async t => {
+test('外部引擎保留旧完整访问规则，重新确认后才按新版范围免审', { timeout: 30000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-risk-'));
   const root = join(home, 'workspace');
   mkdirSync(root);
@@ -723,8 +765,13 @@ test('外部引擎命令按权限模式分级，工作区免除常规审批，�
         callId: 'c-dev', toolName: 'run_shell', riskLevel: 'L3',
         commandOrPath: 'npm test', allowSession: true,
       }), true);
-      // 3. 非红线护栏命令在 full 模式下同样直接放行，不再创建审批
-      if (request.input.content === '护栏校验') {
+      // 3. 旧 v1 完整访问仍为护栏创建审批；重新确认 v2 后才直接放行
+      if (request.input.content === '旧规则校验') {
+        assert.equal(await callbacks.approve({
+          callId: 'c-legacy', toolName: 'run_shell', riskLevel: 'L3',
+          commandOrPath: 'git reset --hard HEAD~1', allowSession: true,
+        }), true);
+      } else if (request.input.content === '新规则校验') {
         assert.equal(await callbacks.approve({
           callId: 'c-guard', toolName: 'run_shell', riskLevel: 'L3',
           commandOrPath: 'git reset --hard HEAD~1', allowSession: true,
@@ -745,9 +792,9 @@ test('外部引擎命令按权限模式分级，工作区免除常规审批，�
   const { data: workspace } = await api('/workspaces', 'POST', { name: '分级测试工程', kind: 'coding', rootPath: root });
   const { data: session } = await api('/sessions', 'POST', { workspaceId: workspace.id });
   const path = '/sessions/' + session.id;
-  const runTurn = async (permissionMode, content) => {
-    const response = await raw(path + '/stream');
-    const { data } = await api(path + '/messages', 'POST', { harnessId: 'claude-code', permissionMode, content });
+  const runTurn = async (targetPath, permissionMode, content) => {
+    const response = await raw(targetPath + '/stream');
+    const { data } = await api(targetPath + '/messages', 'POST', { harnessId: 'claude-code', permissionMode, content });
     assert.equal(data.accepted, true);
     for await (const frame of stream(response)) {
       if (frame.data.turnId !== data.turnId) continue;
@@ -759,11 +806,23 @@ test('外部引擎命令按权限模式分级，工作区免除常规审批，�
       if (frame.type === 'turn_completed') return;
     }
   };
-  await runTurn('workspace', '工作区自动测试');
-  await runTurn('standard', '标准审批测试');
-  await runTurn('full', '护栏校验');
+  await runTurn(path, 'workspace', '工作区自动测试');
+  await runTurn(path, 'standard', '标准审批测试');
+  await runTurn(path, 'full', '新规则校验');
+  assert.equal((await api('/sessions')).data.find(item => item.id === session.id)?.fullAccessPolicyVersion, 2);
+
+  const legacy = await api('/sessions', 'POST', {
+    workspaceId: workspace.id, permissionMode: 'full', fullAccessPolicyVersion: 1,
+  });
+  const legacyPath = '/sessions/' + legacy.data.id;
+  assert.equal(legacy.data.fullAccessPolicyVersion, 1);
+  await runTurn(legacyPath, 'full', '旧规则校验');
+  const upgraded = await api(legacyPath, 'PATCH', { fullAccessPolicyVersion: 2 });
+  assert.equal(upgraded.data.fullAccessPolicyVersion, 2);
+  await runTurn(legacyPath, 'full', '新规则校验');
   assert.deepEqual(approvals, [
     { mode: 'standard', callId: 'c-dev', riskLevel: 'L2', allowSession: true },
+    { mode: 'full', callId: 'c-legacy', riskLevel: 'L3', allowSession: false },
   ]);
 });
 

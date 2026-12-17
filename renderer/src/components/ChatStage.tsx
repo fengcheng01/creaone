@@ -69,6 +69,7 @@ import {
   HARD_DENY_GUARDRAILS,
   PERMISSION_MODE_OPTIONS,
   canAllowSessionForApproval,
+  needsFullAccessPolicyUpgrade,
   resolvePermissionModeMeta,
   resolveSessionGrantLabel
 } from "../utils/permissions";
@@ -1478,6 +1479,7 @@ export const ChatStage: React.FC = () => {
   }, [record, sourceTask]);
   const historyStart = history.before !== null && chatEntries[0]?.createdAt ? Date.parse(chatEntries[0].createdAt) : 0;
   const activeDraftSessionId = activeSession?.id ?? null;
+  const fullAccessPolicyNeedsUpgrade = needsFullAccessPolicyUpgrade(activeSession);
   const visibleSession = useRef(activeDraftSessionId);
   visibleSession.current = activeDraftSessionId;
   const [inputText, setInputText] = useComposerText(activeDraftSessionId);
@@ -3368,7 +3370,9 @@ export const ChatStage: React.FC = () => {
                   {activePermissionMode === "full" ? <ShieldAlert size={15} /> : <ShieldCheck size={15} />}
                   <span className="perm-trigger-name">{activePermMeta.shortLabel}</span>
                   {activePermissionMode === "full" && (
-                    <span className="perm-trigger-warn">护栏</span>
+                    <span className="perm-trigger-warn">
+                      {fullAccessPolicyNeedsUpgrade ? "旧规则" : "非红线"}
+                    </span>
                   )}
                   <ChevronDown className="model-trigger-caret" size={12} />
                 </button>
@@ -3392,9 +3396,16 @@ export const ChatStage: React.FC = () => {
 
                     {pendingFullConfirm ? (
                       <div className="perm-confirm-box">
-                        <div className="perm-confirm-title">⚡ 确认开启「完整访问」权限？</div>
+                        <div className="perm-confirm-title">
+                          {fullAccessPolicyNeedsUpgrade
+                            ? "⚡ 确认启用新版完整访问规则？"
+                            : "⚡ 确认开启「完整访问」权限？"}
+                        </div>
                         <div className="perm-confirm-desc">
-                          开启后仅对当前会话生效。除下方<strong>绝对红线</strong>外，工具与命令将直接执行，
+                          {fullAccessPolicyNeedsUpgrade
+                            ? "该会话来自旧版，目前仍沿用原有审批范围，新版本没有自动扩大授权。确认后，"
+                            : "开启后仅对当前会话生效。"}
+                          除下方<strong>绝对红线</strong>外，工具与命令将直接执行，
                           不再逐次弹出审批，包括跨目录文件访问、依赖缓存、临时目录、复合命令、构建测试、网络、Git 与已启用 MCP（当前为本机非沙箱执行环境）：
                         </div>
                         <ul className="perm-confirm-list">
@@ -3414,7 +3425,7 @@ export const ChatStage: React.FC = () => {
                               textareaRef.current?.focus();
                             }}
                           >
-                            确认开启完整访问
+                            {fullAccessPolicyNeedsUpgrade ? "确认新版规则" : "确认开启完整访问"}
                           </button>
                           <button
                             type="button"
@@ -3429,6 +3440,7 @@ export const ChatStage: React.FC = () => {
                       <div className="scene-popover-list">
                         {PERMISSION_MODE_OPTIONS.map((opt) => {
                           const isCur = opt.id === activePermissionMode;
+                          const needsUpgrade = opt.id === "full" && fullAccessPolicyNeedsUpgrade;
                           return (
                             <button
                               key={opt.id}
@@ -3437,7 +3449,7 @@ export const ChatStage: React.FC = () => {
                                 opt.id === "full" ? "perm-opt-full" : ""
                               }`}
                               onClick={() => {
-                                if (opt.id === "full" && activePermissionMode !== "full") {
+                                if (opt.id === "full" && (activePermissionMode !== "full" || needsUpgrade)) {
                                   setPendingFullConfirm(true);
                                   return;
                                 }
@@ -3462,9 +3474,15 @@ export const ChatStage: React.FC = () => {
                                     {opt.badge}
                                   </span>
                                 </div>
-                                <div className="scene-opt-desc">{opt.description}</div>
+                                <div className="scene-opt-desc">
+                                  {needsUpgrade
+                                    ? "当前仍按旧版完整访问规则处理。点击并重新确认后，才启用新版“除绝对红线外不再审批”的范围。"
+                                    : opt.description}
+                                </div>
                               </div>
-                              {isCur && <span className="model-check">✓</span>}
+                              {needsUpgrade
+                                ? <span className="source-tag perm-full-badge">需重新确认</span>
+                                : isCur && <span className="model-check">✓</span>}
                             </button>
                           );
                         })}

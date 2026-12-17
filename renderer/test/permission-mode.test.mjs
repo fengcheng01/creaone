@@ -10,6 +10,7 @@ import {
   HARD_DENY_GUARDRAILS,
   PERMISSION_MODE_OPTIONS,
   canAllowSessionForApproval,
+  needsFullAccessPolicyUpgrade,
   normalizeDefaultPermissionMode,
   normalizePermissionMode,
   resolveNewSessionPermissionMode,
@@ -89,4 +90,20 @@ test("resolveNewSessionPermissionMode 仅在无活动会话时继承草稿权限
     }),
     "workspace"
   );
+});
+
+test("旧版完整访问会话需要单独确认后才启用新版免审批范围", () => {
+  assert.equal(needsFullAccessPolicyUpgrade({
+    permissionMode: "full",
+    fullAccessPolicyVersion: 1
+  }), true);
+  assert.equal(needsFullAccessPolicyUpgrade({
+    permissionMode: "full",
+    fullAccessPolicyVersion: 2
+  }), false);
+  assert.equal(needsFullAccessPolicyUpgrade({
+    permissionMode: "standard",
+    fullAccessPolicyVersion: 1
+  }), false);
+  assert.equal(needsFullAccessPolicyUpgrade(null), false);
 });

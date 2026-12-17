@@ -805,6 +805,7 @@ export const ModelsSecurityTab: React.FC = () => {
 
         <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
           完整访问只能在单个会话内手动确认开启，开启后该会话不再逐次弹审批；绝对红线仍直接拒绝。
+          从旧版本升级的完整访问会话会继续保留原审批范围，需在会话权限菜单重新确认一次。
         </div>
 
         <div className="default-perm-options">
