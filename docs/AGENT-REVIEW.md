@@ -1736,3 +1736,12 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [流水线回归](../test/workflow-pipeline.test.mjs)模拟首轮写入 40 个文件、返工只改第 41 个文件，确认新一轮审测提示包含最新文件、39 个旧文件并注明其余 1 个未列出；[前端回归](../renderer/test/workflow-graph.test.mjs)和[界面回归](../renderer/test/ui-hierarchy.test.mjs)覆盖连线徽标映射及缩略图审批接线。
 
 后端的 `668` 项测试中 `664` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `289` 项全部通过。Lint、前后端类型检查和生产构建通过。本轮使用本地模拟模型和测试夹具验证审批投影与审测提示，没有调用真实外部引擎，也没有进行 Electron 实窗或 Windows 桌面实测。
+
+## 2026-12-17 编排待审批提示覆盖运行中的工具审批
+
+- [编排状态工具](../renderer/src/utils/orchestration.ts)新增统一的 `resolveWorkflowApprovalAttention()`。规划门禁显示“待审批”，实现、审测或返工中的工具审批按当前会话的待审批数量显示“待审批 N”；终态运行不会借用新会话的待审批记录。
+- [标题栏](../renderer/src/components/TitleBar.tsx)的收起面板状态在运行中工具等待审批时同样显示待审批并指向编排面板，不再只识别规划门禁。任务中心与聊天审批入口的原有计数保持不变。
+- [右侧编排面板](../renderer/src/components/RightPanel.tsx)的标签页在工具审批期间用待审批提示替换普通轮次标记，面板头部同时保留真实运行阶段并增加琥珀色待审批徽标，用户可以分辨“流程仍在执行”与“某个 Worker 等人确认”。
+- [状态与界面回归](../renderer/test/orchestration-ui.test.mjs)覆盖无运行、规划门禁、实现或返工中的工具审批和终态隔离；[界面回归](../renderer/test/ui-hierarchy.test.mjs)确认标题栏与右侧面板使用同一判断。
+
+前端 `290` 项测试全部通过，Lint、前后端类型检查和生产构建通过。本轮只统一前端审批提醒口径，未修改后端审批队列、工具执行或工作区保护，也没有进行 Electron 实窗、真实外部引擎或 Windows 桌面实测。

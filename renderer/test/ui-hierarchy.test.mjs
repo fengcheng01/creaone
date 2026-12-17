@@ -6,6 +6,7 @@ const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 const graph = read("../src/components/studio/GraphCanvas.tsx");
 const orchestrator = read("../src/components/studio/OrchestratorStudio.tsx");
 const rightPanel = read("../src/components/RightPanel.tsx");
+const titleBar = read("../src/components/TitleBar.tsx");
 const chat = read("../src/components/ChatStage.tsx");
 const taskCenter = read("../src/components/TaskCenter.tsx");
 const modelsSecurity = read("../src/components/settings/ModelsSecurityTab.tsx");
@@ -117,4 +118,9 @@ test("右侧编排缩略图复用待审批投影，不把等审批显示成运�
   assert.match(rightPanel, /isWaitingApproval\s*\?\s*"⏳ 审批"/);
   assert.match(rightPanel, /mini-node \$\{isWaitingApproval \? "waiting" : st\}/);
   assert.match(rightPanel, /studio-runtime-chip \$\{isWaitingApproval \? "waiting" : st\}/);
+  assert.match(rightPanel, /resolveWorkflowApprovalAttention\(\s*latestWorkflowRun,\s*pendingApprovals\.length/);
+  assert.match(rightPanel, /workflowApprovalAttention\.active[\s\S]*?workflowApprovalAttention\.label/);
+  assert.match(titleBar, /pendingApprovals,/);
+  assert.match(titleBar, /resolveWorkflowApprovalAttention\(\s*latestWorkflow,\s*pendingApprovals\.length/);
+  assert.match(titleBar, /workflowApprovalAttention\.active \? "orchestration" : null/);
 });

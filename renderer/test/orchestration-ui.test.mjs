@@ -19,6 +19,7 @@ import {
   parseOrchestrateCommand,
   resolveMatchingPresetId,
   resolveModeRequiredRoles,
+  resolveWorkflowApprovalAttention,
   resolveWorkflowCurrentPhaseLabel,
   resolveWorkflowHaltReasonLabel,
   resolveWorkflowPhaseSteps,
@@ -233,6 +234,30 @@ test("流水线步骤条投影覆盖规划门禁、按责返工、只读模式�
   const doneSteps = resolveWorkflowPhaseSteps(completedRun);
   assert.equal(doneSteps.every((s) => s.state === "done"), true);
   assert.equal(resolveWorkflowStatusMeta("completed").isActive, false);
+});
+
+test("编排待审批提示统一覆盖规划门禁与运行中的工具审批", () => {
+  assert.deepEqual(resolveWorkflowApprovalAttention(null, 2), { active: false, label: "" });
+  assert.deepEqual(
+    resolveWorkflowApprovalAttention({ status: "awaiting_approval" }, 0),
+    { active: true, label: "待审批" }
+  );
+  assert.deepEqual(
+    resolveWorkflowApprovalAttention({ status: "implementing" }, 0),
+    { active: false, label: "" }
+  );
+  assert.deepEqual(
+    resolveWorkflowApprovalAttention({ status: "implementing" }, 2),
+    { active: true, label: "待审批 2" }
+  );
+  assert.deepEqual(
+    resolveWorkflowApprovalAttention({ status: "fixing" }, 1),
+    { active: true, label: "待审批 1" }
+  );
+  assert.deepEqual(
+    resolveWorkflowApprovalAttention({ status: "completed" }, 3),
+    { active: false, label: "" }
+  );
 });
 
 test("流水线列表增量归并、时间线排序、活跃检测与 /orchestrate 命令解析", () => {

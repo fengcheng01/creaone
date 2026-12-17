@@ -465,6 +465,25 @@ export function resolveWorkflowStatusMeta(status: WorkflowRunStatus, haltReason?
   }
 }
 
+/** 统一标题栏、右侧标签与侧栏的编排待审批提示口径。 */
+export function resolveWorkflowApprovalAttention(
+  run: Pick<WorkflowRun, "status"> | null | undefined,
+  pendingApprovalCount = 0
+): { active: boolean; label: string } {
+  if (!run) return { active: false, label: "" };
+  if (run.status === "awaiting_approval") {
+    return { active: true, label: "待审批" };
+  }
+  const active = run.status === "planning" ||
+    run.status === "implementing" ||
+    run.status === "reviewing" ||
+    run.status === "fixing";
+  if (active && pendingApprovalCount > 0) {
+    return { active: true, label: `待审批 ${pendingApprovalCount}` };
+  }
+  return { active: false, label: "" };
+}
+
 /** 解析熔断原因中文说明 */
 export function resolveWorkflowHaltReasonLabel(reason: WorkflowHaltReason | null): string {
   switch (reason) {

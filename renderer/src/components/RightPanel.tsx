@@ -23,6 +23,7 @@ import {
 import { mergeDiffTimeline, type UnifiedDiffFileItem } from "../utils/diffTimeline";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
 import {
+  resolveWorkflowApprovalAttention,
   resolveWorkflowCurrentPhaseLabel,
   resolveWorkflowStatusMeta
 } from "../utils/orchestration";
@@ -613,6 +614,10 @@ export const RightPanel: React.FC = () => {
 
   /** 右侧「⚡ 实时编排」Tab 所需状态与投影 */
   const latestWorkflowRun = sessionWorkflows[0] ?? null;
+  const workflowApprovalAttention = resolveWorkflowApprovalAttention(
+    latestWorkflowRun,
+    pendingApprovals.length
+  );
   const activeOrFallbackGraph = useMemo(() => {
     const fallback = createFallbackWorkflowGraphsState(
       orchestrationPresets,
@@ -667,8 +672,8 @@ export const RightPanel: React.FC = () => {
                 badge = " · 运行中";
               }
             } else if (tab.id === "orchestration" && latestWorkflowRun) {
-              if (latestWorkflowRun.status === "awaiting_approval") {
-                badge = " · 待审批";
+              if (workflowApprovalAttention.active) {
+                badge = ` · ${workflowApprovalAttention.label}`;
               } else if (hasActiveWorkflow) {
                 badge = ` · R${latestWorkflowRun.round}/${latestWorkflowRun.maxRounds}`;
               }
@@ -1677,11 +1682,18 @@ export const RightPanel: React.FC = () => {
                   <span>⚡ 实时编排拓扑</span>
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     {latestWorkflowRun && (
-                      <span
-                        className={`workflow-status-pill tone-${resolveWorkflowStatusMeta(latestWorkflowRun.status, latestWorkflowRun.haltReason).tone}`}
-                      >
-                        {resolveWorkflowStatusMeta(latestWorkflowRun.status, latestWorkflowRun.haltReason).label}
-                      </span>
+                      <>
+                        <span
+                          className={`workflow-status-pill tone-${resolveWorkflowStatusMeta(latestWorkflowRun.status, latestWorkflowRun.haltReason).tone}`}
+                        >
+                          {resolveWorkflowStatusMeta(latestWorkflowRun.status, latestWorkflowRun.haltReason).label}
+                        </span>
+                        {workflowApprovalAttention.active && (
+                          <span className="workflow-status-pill tone-approval">
+                            {workflowApprovalAttention.label}
+                          </span>
+                        )}
+                      </>
                     )}
                     <button
                       type="button"

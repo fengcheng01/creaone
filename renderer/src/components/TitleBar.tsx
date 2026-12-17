@@ -8,6 +8,7 @@ import { ChevronRight, MessageSquare, Moon, PanelLeft, PanelRight, Settings2, Su
 import { TaskButton, confirmLeaveStudio } from "./TaskCenter";
 import brandIcon from "../../../build/icon.png";
 import { useWorkbench } from "../stores/workbench";
+import { resolveWorkflowApprovalAttention } from "../utils/orchestration";
 
 export const TitleBar: React.FC<{
   leftCollapsed: boolean;
@@ -20,6 +21,7 @@ export const TitleBar: React.FC<{
     openOrchestratorStudio,
     hasActiveWorkflow,
     sessionWorkflows,
+    pendingApprovals,
     rightCollapsed,
     rightTab,
     runtimeStatus,
@@ -41,10 +43,14 @@ export const TitleBar: React.FC<{
   } = useWorkbench();
 
   const latestWorkflow = sessionWorkflows[0] ?? null;
+  const workflowApprovalAttention = resolveWorkflowApprovalAttention(
+    latestWorkflow,
+    pendingApprovals.length
+  );
   const attention = browserState?.handoffRequired ? "browser"
-    : latestWorkflow?.status === "awaiting_approval" ? "orchestration" : null;
+    : workflowApprovalAttention.active ? "orchestration" : null;
   const panelLabel = attention === "browser" ? "待接管"
-    : attention === "orchestration" ? "待审批"
+    : attention === "orchestration" ? (workflowApprovalAttention.label || "待审批")
     : deliveryCard.changedFiles.length ? `${deliveryCard.changedFiles.length} 个文件`
     : tablePreviews.length || reviewChecklists.length ? "查看产物" : "工作面板";
 
