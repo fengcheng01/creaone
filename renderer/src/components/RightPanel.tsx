@@ -122,6 +122,7 @@ export const RightPanel: React.FC = () => {
     resolveBrowserHandoff,
     clearWorkBrowserStorage,
     sessionWorkflows,
+    pendingApprovals,
     hasActiveWorkflow,
     workflowGraphsState,
     orchestrationPresets,
@@ -627,8 +628,8 @@ export const RightPanel: React.FC = () => {
 
   const miniDisplayGraph = latestWorkflowRun?.graphSnapshot ?? activeOrFallbackGraph;
   const miniVisualProjection = useMemo(
-    () => projectWorkflowRunVisuals(latestWorkflowRun, miniDisplayGraph),
-    [latestWorkflowRun, miniDisplayGraph]
+    () => projectWorkflowRunVisuals(latestWorkflowRun, miniDisplayGraph, { pendingApprovals }),
+    [latestWorkflowRun, miniDisplayGraph, pendingApprovals]
   );
 
   const handleMiniGateDecision = async (decision: "approve" | "revise" | "reject") => {
@@ -1738,22 +1739,27 @@ export const RightPanel: React.FC = () => {
                     if (!node) return null;
                     const vis = miniVisualProjection.nodeVisuals[node.id];
                     const st = vis?.status ?? "idle";
+                    const isWaitingApproval = Boolean(vis?.waitingApproval);
                     const eng = resolveStudioEngineColor(node.harnessId, harnesses);
                     const badge =
-                      st === "running"
-                        ? "● 运行"
-                        : st === "waiting"
-                          ? "⏳ 审批"
-                          : st === "done"
-                            ? "✓"
-                            : st === "failed"
-                              ? "✕ 问题"
-                              : "待命";
+                      isWaitingApproval
+                        ? "⏳ 审批"
+                        : vis?.queued
+                          ? "○ 排队"
+                          : st === "running"
+                            ? "● 运行"
+                            : st === "waiting"
+                              ? "⏳ 审批"
+                              : st === "done"
+                                ? "✓"
+                                : st === "failed"
+                                  ? "✕ 问题"
+                                  : "待命";
                     return (
                       <button
                         key={node.id}
                         type="button"
-                        className={`mini-node ${st}`}
+                        className={`mini-node ${isWaitingApproval ? "waiting" : st}`}
                         onClick={() =>
                           openOrchestratorStudio(latestWorkflowRun ? "runtime" : "design", node.id)
                         }
@@ -1770,7 +1776,7 @@ export const RightPanel: React.FC = () => {
                           >
                             {eng.shortLabel}
                           </span>
-                          <span className={`studio-runtime-chip ${st}`}>{badge}</span>
+                          <span className={`studio-runtime-chip ${isWaitingApproval ? "waiting" : st}`}>{badge}</span>
                         </div>
                       </button>
                     );

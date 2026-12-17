@@ -489,6 +489,28 @@ export interface RuntimeActivityBadge {
   title: string;
 }
 
+/** 将连线运行状态映射为抽屉顶部徽标，避免选中连线时回落到空节点提示。 */
+export function describeWorkflowEdgeActivityBadge(
+  edge: Pick<WorkflowGraphEdge, "kind">,
+  state: EdgeRuntimeState
+): RuntimeActivityBadge {
+  const description = describeWorkflowEdgeRuntime(edge, state);
+  const tone: RuntimeActivityBadgeTone = description.tone === "active"
+    ? "live"
+    : description.tone === "waiting"
+      ? "waiting"
+      : description.tone === "loop"
+        ? "failed"
+        : description.tone === "done"
+          ? "done"
+          : "ended";
+  return {
+    tone,
+    text: description.label,
+    title: description.detail
+  };
+}
+
 function recentActivityLabel(lastActivityAt: number, nowMs: number) {
   if (!Number.isFinite(lastActivityAt) || lastActivityAt <= 0 || !Number.isFinite(nowMs)) {
     return { label: "", stale: false };

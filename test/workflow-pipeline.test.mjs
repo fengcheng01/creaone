@@ -1072,6 +1072,40 @@ test('审测提示列出本轮改动文件，返工重新合并前合并状态�
   }
 });
 
+test('返工时最新改动文件排在审测优先清单前面', { timeout: 60_000 }, async t => {
+  const oldFiles = Array.from({ length: 40 }, (_, index) =>
+    `old-${String(index + 1).padStart(2, '0')}.txt`);
+  const reviewPrompts = [];
+  const f = await fixture(t, ({ task }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      return oldFiles.map(path => ['write_file', { path, content: '首轮实现' }]);
+    }
+    if (task.startsWith('[reviewing/')) {
+      reviewPrompts.push(task);
+      return task.startsWith('[reviewing/reviewer/1]') ? review(issue('frontend', '修复最新文件')) : review();
+    }
+    if (task.startsWith('[fixing/frontend/')) {
+      return [['write_file', { path: 'latest.txt', content: '返工修复' }]];
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 2 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('最新返工文件优先审测清单', { mode: 'frontend_only' });
+  assert.equal(started.code, 0, started.message);
+
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.ok(reviewPrompts.length >= 2);
+  const rerunPrompt = reviewPrompts.at(-1);
+  assert.match(rerunPrompt, /本次实现阶段记录的改动文件（共 41 个）/u);
+  assert.match(rerunPrompt, /- `latest\.txt`/u, '最新返工文件必须进入优先清单');
+  assert.equal(oldFiles.filter(file => rerunPrompt.includes(`- \`${file}\``)).length, 39);
+  assert.doesNotMatch(rerunPrompt, /- `old-40\.txt`/u, '40 个上限由最新文件优先占用');
+  assert.match(rerunPrompt, /其余 1 个文件未列出/u);
+});
+
 test('计划批准写库失败可原样重试，发布事件失败也不阻止唤醒执行', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-approval-failure-'));
   const store = new Store(home);

@@ -19,6 +19,7 @@ import {
   createDraftGraphEdge,
   createDraftGraphNode,
   createFallbackWorkflowGraphsState,
+  describeWorkflowEdgeActivityBadge,
   describeWorkflowEdgeRuntime,
   describeRuntimeActivityBadge,
   extractLiveNodeActivity,
@@ -956,6 +957,14 @@ test("连线运行状态说明统一用于详情与无障碍名称", () => {
   assert.equal(describeWorkflowEdgeRuntime({ kind: "normal" }, "done").label, "已完成");
   assert.match(describeWorkflowEdgeRuntime({ kind: "loop" }, "idle").detail, /返工回路尚未/u);
   assert.match(describeWorkflowEdgeRuntime({ kind: "normal" }, "idle").detail, /没有活动中的流转/u);
+  assert.deepEqual(describeWorkflowEdgeActivityBadge({ kind: "normal" }, "waiting"), {
+    tone: "waiting",
+    text: "等待审批",
+    title: "目标节点正在等待人工审批，这条入边已暂停；批准后会恢复流转并触发一次信号。"
+  });
+  assert.equal(describeWorkflowEdgeActivityBadge({ kind: "normal" }, "active").tone, "live");
+  assert.equal(describeWorkflowEdgeActivityBadge({ kind: "loop" }, "loop-active").tone, "failed");
+  assert.equal(describeWorkflowEdgeActivityBadge({ kind: "normal" }, "idle").tone, "ended");
 });
 
 test("节点状态只跟随自己的当前阶段，不因整轮仍在实现或返工而常亮", () => {

@@ -239,7 +239,8 @@ async function captureReviewWorkspaceSnapshot(
 }
 
 function changedWorkspaceFiles(run: Pick<WorkflowRun, 'stages'>, rootPath: string | null) {
-  const files = run.stages
+  const files = [...run.stages]
+    .reverse()
     .filter(stage => stage.status === 'completed' && (stage.phase === 'implementing' || stage.phase === 'fixing'))
     .flatMap(stage => (stage.files ?? []).map(file => file.filePath));
   return workspaceRelativeFiles(rootPath, files) ?? [];

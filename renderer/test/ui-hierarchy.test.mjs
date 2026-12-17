@@ -5,6 +5,7 @@ import test from "node:test";
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 const graph = read("../src/components/studio/GraphCanvas.tsx");
 const orchestrator = read("../src/components/studio/OrchestratorStudio.tsx");
+const rightPanel = read("../src/components/RightPanel.tsx");
 const chat = read("../src/components/ChatStage.tsx");
 const taskCenter = read("../src/components/TaskCenter.tsx");
 const modelsSecurity = read("../src/components/settings/ModelsSecurityTab.tsx");
@@ -80,6 +81,7 @@ test("运行视图用单次流转信号替换无限虚线，并尊重减少动�
   assert.match(graph, /studio-arrow-waiting/);
   const drawer = read("../src/components/studio/NodeInspectorDrawer.tsx");
   assert.match(drawer, /if \(selected\?\.kind === "edge"\) return null;/);
+  assert.match(drawer, /describeWorkflowEdgeActivityBadge\(selectedEdge, selectedEdgeState \?\? "idle"\)/);
   assert.match(drawer, /describeWorkflowEdgeRuntime\(selectedEdge, selectedEdgeState\)/);
   assert.match(drawer, /className=\{`node-reason studio-edge-runtime-card \$\{selectedEdgeStatus\.tone\}`\}/);
   assert.match(graph, /role=\{mode === "runtime" \? "button" : undefined\}/);
@@ -103,4 +105,16 @@ test("运行节点只保留任务名、Agent 与状态，设计态信息继续�
     graph.match(/className="studio-node-runtime-row"[\s\S]*?<\/div>\s*\)/u)?.[0] ?? "",
     /durationText|subtitle|liveStepCount/u
   );
+});
+
+test("右侧编排缩略图复用待审批投影，不把等审批显示成运行中", () => {
+  assert.match(rightPanel, /sessionWorkflows,\s*pendingApprovals,/);
+  assert.match(
+    rightPanel,
+    /projectWorkflowRunVisuals\(latestWorkflowRun, miniDisplayGraph, \{ pendingApprovals \}\)/
+  );
+  assert.match(rightPanel, /const isWaitingApproval = Boolean\(vis\?\.waitingApproval\);/);
+  assert.match(rightPanel, /isWaitingApproval\s*\?\s*"⏳ 审批"/);
+  assert.match(rightPanel, /mini-node \$\{isWaitingApproval \? "waiting" : st\}/);
+  assert.match(rightPanel, /studio-runtime-chip \$\{isWaitingApproval \? "waiting" : st\}/);
 });

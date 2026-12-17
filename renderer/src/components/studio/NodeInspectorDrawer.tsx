@@ -26,6 +26,7 @@ import type { StudioSelection } from "./GraphCanvas";
 import {
   DISPLAY_ONLY_GRAPH_EDITABLE,
   computeTraceTimelineMetrics,
+  describeWorkflowEdgeActivityBadge,
   describeWorkflowEdgeRuntime,
   describeRuntimeActivityBadge,
   isExecutionNode,
@@ -340,17 +341,22 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     () => (selected?.kind === "edge" ? edges.find((e) => e.id === selected.id) ?? null : null),
     [edges, selected]
   );
+  const selectedEdgeState = selectedEdge
+    ? runtimeProjection?.edgeStates[selectedEdge.id] ?? "idle"
+    : null;
 
   const runtimeVisual = runtimeNode ? runtimeProjection?.nodeVisuals[runtimeNode.id] ?? null : null;
   const heartbeatScope = runtimeTab === "diagnosis" ? "run" : "node";
   const heartbeatBadge = activeRun
-    ? describeRuntimeActivityBadge({
-        scope: heartbeatScope,
-        visual: heartbeatScope === "node" ? runtimeVisual : null,
-        runActive: runIsActive,
-        lastActivityAt: heartbeatScope === "run" ? activityTimes.run : activityTimes.node,
-        nowMs: nowTick
-      })
+    ? runtimeTab !== "diagnosis" && selectedEdge && !runtimeNode
+      ? describeWorkflowEdgeActivityBadge(selectedEdge, selectedEdgeState ?? "idle")
+      : describeRuntimeActivityBadge({
+          scope: heartbeatScope,
+          visual: heartbeatScope === "node" ? runtimeVisual : null,
+          runActive: runIsActive,
+          lastActivityAt: heartbeatScope === "run" ? activityTimes.run : activityTimes.node,
+          nowMs: nowTick
+        })
     : null;
   const triggerHistory = activeRun?.stages.filter(stage => stage.nodeId === runtimeNode?.id && stage.trigger) ?? [];
   const traceMetrics = useMemo(
@@ -387,9 +393,6 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     headerSubtitle = `节点 ID：${selectedNode.id}`;
   }
 
-  const selectedEdgeState = selectedEdge
-    ? runtimeProjection?.edgeStates[selectedEdge.id] ?? "idle"
-    : null;
   const selectedEdgeStatus = selectedEdge && selectedEdgeState
     ? describeWorkflowEdgeRuntime(selectedEdge, selectedEdgeState)
     : null;
