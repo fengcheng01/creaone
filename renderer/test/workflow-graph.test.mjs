@@ -1290,6 +1290,55 @@ test("Worktree 合并读取显式进度，首个 Checkpoint 或 2/2 都不得冒
   );
 });
 
+test("返工开始后显式合并状态回到未触发，不沿用上一轮已完成和检查点", () => {
+  const graph = buildDefaultStandardGraphElements();
+  const stage = (id, phase, role, status, extra = {}) => ({
+    id,
+    phase,
+    role,
+    round: 1,
+    harnessId: "creaone-native",
+    modelId: "primary",
+    nodeId: role === "frontend" ? "n-fe" : role === "backend" ? "n-be" : "n-review",
+    status,
+    summary: "阶段记录",
+    ...extra
+  });
+  const reviewRound = {
+    round: 1,
+    planVersion: 1,
+    passed: false,
+    summary: "后端需要返工",
+    issues: [{ id: "issue-1", severity: "major", owner: "backend", summary: "修复接口校验" }],
+    finishedAt: "2026-12-07T10:05:00.000Z"
+  };
+  const stages = [
+    stage("impl-fe", "implementing", "frontend", "completed", { finishedAt: "2026-12-07T10:02:00.000Z" }),
+    stage("impl-be", "implementing", "backend", "completed", { finishedAt: "2026-12-07T10:02:00.000Z" }),
+    stage("review-1", "reviewing", "reviewer", "completed", { finishedAt: "2026-12-07T10:05:00.000Z" }),
+    stage("fix-be", "fixing", "backend", "running", { startedAt: "2026-12-07T10:06:00.000Z" })
+  ];
+  const fixing = createSampleRun({
+    status: "fixing",
+    currentPhase: "fixing",
+    round: 1,
+    loopTriggered: true,
+    mergeState: "idle",
+    mergeCompleted: 0,
+    mergeTotal: 0,
+    reviews: [reviewRound],
+    checkpointIds: ["checkpoint-round-1"],
+    stages
+  });
+
+  const fixingVisuals = projectWorkflowRunVisuals(fixing, graph);
+  assert.equal(fixingVisuals.nodeVisuals["n-merge"].status, "idle");
+  assert.doesNotMatch(fixingVisuals.nodeVisuals["n-merge"].subtitle, /已完成|Checkpoint/u);
+  const fixingReadiness = computeWorkflowMergeReadiness(fixing, graph, fixingVisuals)["n-merge"];
+  assert.notEqual(fixingReadiness.state, "done");
+  assert.doesNotMatch(fixingReadiness.text, /已完成/u);
+});
+
 test("流转信号只在实际返工开始时触发一次，审批、重渲染和终态不补播", () => {
   const graph = buildDefaultStandardGraphElements();
   const visual = (status, stageId, extra = {}) => ({

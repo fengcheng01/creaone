@@ -57,6 +57,7 @@ const haltMessages: Record<WorkflowHaltReason, string> = {
 const now = () => new Date().toISOString();
 const unresolved = (issue: WorkflowReviewIssue) => issue.severity !== 'minor';
 const taskPromptLimit = 63_800;
+const clearedMergeProgress = { mergeState: 'idle' as const, mergeCompleted: 0, mergeTotal: 0 };
 const fingerprintChunkSize = 1024 * 1024;
 const workspaceFingerprintIgnored = new Set([
   '.git', 'node_modules', '.orchestrator', '.creaone',
@@ -242,6 +243,22 @@ function changedWorkspaceFiles(run: Pick<WorkflowRun, 'stages'>, rootPath: strin
     .filter(stage => stage.status === 'completed' && (stage.phase === 'implementing' || stage.phase === 'fixing'))
     .flatMap(stage => (stage.files ?? []).map(file => file.filePath));
   return workspaceRelativeFiles(rootPath, files) ?? [];
+}
+
+const reviewScopeFileLimit = 40;
+
+/**
+ * 把本轮实现阶段已经记录到的改动文件交给审测代理，减少它在大仓库里从头搜索的范围。
+ * 这里只提供检查顺序提示，不限制代理在发现直接调用方或回归风险时继续扩大检查范围。
+ */
+function reviewScopeHint(files: readonly string[]) {
+  if (!files.length) return '';
+  const shown = files.slice(0, reviewScopeFileLimit).map(file =>
+    file.replace(/[\r\n`]/g, ' ').trim().slice(0, 160));
+  const remaining = files.length - shown.length;
+  return '\n\n本次实现阶段记录的改动文件（共 ' + files.length + ' 个），请优先从这些文件及其直接调用方开始核对，' +
+    '发现关联影响时再扩大范围：\n' + shown.map(file => '- `' + file + '`').join('\n') +
+    (remaining > 0 ? '\n- 其余 ' + remaining + ' 个文件未列出，可结合工作区状态继续核对。' : '');
 }
 
 function workspaceVerification(
@@ -991,7 +1008,9 @@ export class WorkflowPipelineEngine {
     const runningStatus: WorkflowRunStatus = phase === 'planning' ? 'planning' : phase === 'reviewing' ? 'reviewing' : 'implementing';
     try {
       // 标记运行中与后续阶段执行同在清理块内：这里的写库一旦失败，也不能把会话留在「有活跃流水线」的状态。
-      this.update(execution, { profileSnapshot: profile, status: runningStatus, currentPhase: runningStatus, loopTriggered: false });
+      this.update(execution, {
+        profileSnapshot: profile, status: runningStatus, currentPhase: runningStatus, loopTriggered: false,
+      });
       if (role === 'frontend' || role === 'backend') {
         this.assertPlanApproved(execution.run);
         const outcome = await this.implement(execution, 'fixing', [role], isolated);
@@ -1191,7 +1210,7 @@ export class WorkflowPipelineEngine {
           const fixRoles = fixTargets(graph, mode, pendingIssues.map(issue => issue.owner));
           if (!fixRoles) { outcome = { status: 'halted', haltReason: 'route_blocked' }; break; }
           if (fixRoles.length) {
-            this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
+            this.update(execution, { ...clearedMergeProgress, status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
               activeEdgeIds: edgeIds(r, 'loop', [roleNodeId(r, 'reviewer')], implementationGroups(graph, fixRoles)[0].map(role => roleNodeId(r, role))) });
             const oc = await this.implement(execution, 'fixing', fixRoles, isolated, pendingIssues);
             if (oc) { outcome = oc; break; }
@@ -1694,7 +1713,7 @@ export class WorkflowPipelineEngine {
     isolated: boolean, issues: WorkflowReviewIssue[], upstream?: ImplementationRole) {
     const run = execution.run;
     // 新一轮编码或返工尚未产生可合并的工作树，不能沿用上一轮的完成状态。
-    this.update(execution, { mergeState: 'idle', mergeCompleted: 0, mergeTotal: 0 });
+    this.update(execution, clearedMergeProgress);
     // 单角色失败不再立即中止整条流水线：每个角色最多自动重试 1 次，仍失败则仅标记该阶段失败并继续推进审测/返工。
     const retryHint = (error: unknown) => {
       const detail = error instanceof EmptyImplementationOutput ? error.detail : apiError(error).message;
@@ -1843,6 +1862,7 @@ export class WorkflowPipelineEngine {
     }));
     this.update(execution, {
       ...plan,
+      ...clearedMergeProgress,
       planVersion: (execution.run.planVersion ?? 0) + 1,
       planApproval: null,
       finalReportMd: '',
@@ -1927,6 +1947,7 @@ export class WorkflowPipelineEngine {
         this.planContext(execution.run);
     for (let attempt = 1; attempt <= 2; attempt++) {
       const changedFiles = changedWorkspaceFiles(execution.run, rootPath);
+      const attemptReviewInstructions = reviewInstructions + reviewScopeHint(changedFiles);
       const startingSnapshot = await captureReviewWorkspaceSnapshot(rootPath, changedFiles);
       const startingFingerprint = startingSnapshot.fingerprint;
       if (!startingFingerprint || startingSnapshot.scope === 'none') {
@@ -2006,7 +2027,7 @@ export class WorkflowPipelineEngine {
           continue;
         }
         const instructions = (check ? '只读专项审查【' + title + '】。只针对以下要求报告问题，禁止修改工作区。\n' +
-          check.prompt + '\n\n' : '') + reviewInstructions;
+          check.prompt + '\n\n' : '') + attemptReviewInstructions;
         let task;
         try {
           task = await this.runReadOnlyStageWithRetry(execution, 'reviewing', 'reviewer', instructions,
@@ -2223,7 +2244,7 @@ export class WorkflowPipelineEngine {
       hasPlan = false;
     }
     const run = execution.run;
-    this.update(execution, { status: 'implementing', currentPhase: 'implementing', loopTriggered: false,
+    this.update(execution, { ...clearedMergeProgress, status: 'implementing', currentPhase: 'implementing', loopTriggered: false,
       activeEdgeIds: edgeIds(run, 'normal', [controlNodeId(run, 'gate')], implementationGroups(run.graphSnapshot, participants(mode))[0].map(role => roleNodeId(run, role))) });
     return undefined;
   }
@@ -2289,7 +2310,7 @@ export class WorkflowPipelineEngine {
       }
       if (resumeInitialImplementation && !alreadyImplemented) {
         const run = execution.run;
-        this.update(execution, { status: 'implementing', currentPhase: 'implementing', loopTriggered: false,
+        this.update(execution, { ...clearedMergeProgress, status: 'implementing', currentPhase: 'implementing', loopTriggered: false,
           activeEdgeIds: edgeIds(run, 'normal', [controlNodeId(run, 'gate')],
             implementationGroups(run.graphSnapshot, initialRoles)[0].map(role => roleNodeId(run, role))) });
         const outcome = await this.implement(execution, 'implementing', initialRoles, isolated, [], true);
@@ -2326,7 +2347,7 @@ export class WorkflowPipelineEngine {
         this.noteRecoveryFixChecks(execution, decision.roles, last.round);
         const run = execution.run;
         const targets = implementationGroups(graph, decision.roles)[0].map(role => roleNodeId(run, role));
-        this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
+        this.update(execution, { ...clearedMergeProgress, status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
           activeEdgeIds: edgeIds(run, 'loop', [roleNodeId(run, 'reviewer')], targets) });
         const outcome = await this.implement(execution, 'fixing', decision.roles, isolated, last.issues, true);
         if (outcome) return outcome;
@@ -2345,7 +2366,7 @@ export class WorkflowPipelineEngine {
         if (decision.roles.length && !decision.roles.every(role => this.stageApplied(execution, 'fixing', role, last.round))) {
           const run = execution.run;
           const targets = implementationGroups(graph, decision.roles)[0].map(role => roleNodeId(run, role));
-          this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
+          this.update(execution, { ...clearedMergeProgress, status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
             activeEdgeIds: edgeIds(run, 'loop', [roleNodeId(run, 'reviewer')], targets) });
           const outcome = await this.implement(execution, 'fixing', decision.roles, isolated, last.issues, true);
           if (outcome) return outcome;
@@ -2368,7 +2389,7 @@ export class WorkflowPipelineEngine {
       if (decision.roles.length) {
         const run = execution.run;
         const targets = implementationGroups(graph, decision.roles)[0].map(role => roleNodeId(run, role));
-        this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
+        this.update(execution, { ...clearedMergeProgress, status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
           activeEdgeIds: edgeIds(run, 'loop', [roleNodeId(run, 'reviewer')], targets) });
         const outcome = await this.implement(execution, 'fixing', decision.roles, isolated, review.issues, true);
         if (outcome) return outcome;
@@ -2397,7 +2418,7 @@ export class WorkflowPipelineEngine {
       const roles = decision.roles;
       if (roles.length) {
         const targets = implementationGroups(graph, roles)[0].map(role => roleNodeId(run, role));
-        this.update(execution, { status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
+        this.update(execution, { ...clearedMergeProgress, status: 'fixing', currentPhase: 'fixing', loopTriggered: true,
           activeEdgeIds: edgeIds(run, 'loop', [roleNodeId(run, 'reviewer')], targets) });
         const outcome = await this.implement(execution, 'fixing', roles, isolated, review.issues);
         if (outcome) return outcome;

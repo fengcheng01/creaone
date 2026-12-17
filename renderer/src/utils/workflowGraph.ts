@@ -1117,8 +1117,8 @@ export function projectWorkflowRunVisuals(
         // 兼容升级前已经开始、但尚未写入 mergeState 的旧运行。
         status = "running";
         subtitle = "正在合并 Worktree…";
-      } else if (hasEnteredReview || run.status === "completed") {
-        // 兼容旧记录：只有流程确实已进入审测，才说明合并阶段已经结束。
+      } else if (run.mergeState === undefined && (hasEnteredReview || run.status === "completed")) {
+        // 兼容升级前缺少 mergeState 的旧记录：保留原口径，只把已进入审测视为合并结束。
         status = "done";
         subtitle =
           run.checkpointIds.length > 0

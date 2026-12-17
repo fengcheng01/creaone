@@ -1011,6 +1011,7 @@ test('已交付运行重跑规划并改变内容时归档旧审测并要求重�
   const completed = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(completed.status, 'completed', completed.errorMessage);
   assert.equal(completed.reviews.at(-1).passed, true);
+  assert.equal(completed.mergeState, 'completed');
 
   const retried = await f.api(f.workflow + completed.id + '/stages/planner/retry', 'POST', {});
   assert.equal(retried.code, 0, retried.message);
@@ -1020,9 +1021,55 @@ test('已交付运行重跑规划并改变内容时归档旧审测并要求重�
   assert.equal(changed.planVersion, (completed.planVersion ?? 0) + 1);
   assert.equal(changed.planApproval, null);
   assert.deepEqual(changed.reviews, []);
+  assert.equal(changed.mergeState, 'idle');
+  assert.equal(changed.mergeCompleted, 0);
+  assert.equal(changed.mergeTotal, 0);
   assert.equal(changed.reviewAttempts?.at(-1)?.passed, true);
   assert.match(changed.reviewAttempts?.at(-1)?.reason ?? '', /旧审测结论作废/u);
   assert.match(changed.finalReportMd, /重新确认计划/u);
+});
+
+test('审测提示列出本轮改动文件，返工重新合并前合并状态回到未触发', { timeout: 60_000 }, async t => {
+  let releaseFix;
+  const fixGate = new Promise(resolve => { releaseFix = resolve; });
+  const reviewPrompts = [];
+  const f = await fixture(t, async ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      const path = task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt';
+      return [['write_file', { path, content: '初版实现' }]];
+    }
+    if (task.startsWith('[reviewing/')) {
+      reviewPrompts.push(task);
+      return task.startsWith('[reviewing/reviewer/1]') ? review(issue('backend')) : review();
+    }
+    if (task.startsWith('[fixing/backend/')) {
+      if (!toolCount) await fixGate;
+      return [['write_file', { path: 'backend.txt', content: '修复结果' }]];
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 2 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('审测范围与返工合并状态');
+  assert.equal(started.code, 0, started.message);
+
+  // 返工 Worker 仍在运行，上一轮完成的合并不能继续显示为当前轮次已完成。
+  const fixing = await f.latest(run => run.id === started.data.id && run.status === 'fixing');
+  assert.equal(fixing.mergeState, 'idle');
+  assert.equal(fixing.mergeCompleted, 0);
+  assert.equal(fixing.mergeTotal, 0);
+  releaseFix();
+
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(done.mergeState, 'completed');
+  assert.ok(reviewPrompts.length >= 2);
+  for (const prompt of reviewPrompts) {
+    assert.match(prompt, /本次实现阶段记录的改动文件（共 2 个）/u);
+    assert.match(prompt, /- `frontend\.txt`/u);
+    assert.match(prompt, /- `backend\.txt`/u);
+  }
 });
 
 test('计划批准写库失败可原样重试，发布事件失败也不阻止唤醒执行', async t => {
