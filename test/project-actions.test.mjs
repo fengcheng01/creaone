@@ -459,7 +459,7 @@ async function runTurn(env, route, content, onEvent) {
   assert.fail('未收到轮次完成事件');
 }
 
-test('各权限模式逐次审批，拒绝落盘，假模型读取断言修复代码并重跑通过', async t => {
+test('标准与工作区模式逐次审批并拒绝落盘，完整访问直接执行，修复后重跑通过', async t => {
   let probes = 0;
   let builds = 0;
   const run = executor((_program, _args, cwd) => {
@@ -499,10 +499,11 @@ test('各权限模式逐次审批，拒绝落盘，假模型读取断言修复�
     assert.ok(data.commandOrPath.includes(env.config.jdkHome));
     return '/approvals/' + data.approvalId + '/resolve';
   };
-  let route;
-  for (const permissionMode of ['standard', 'workspace', 'full']) {
+  let workspaceRoute;
+  for (const permissionMode of ['standard', 'workspace']) {
     const session = await env.api('/sessions', 'POST', { workspaceId: env.workspaceId, permissionMode });
-    route = '/sessions/' + session.id;
+    const route = '/sessions/' + session.id;
+    if (permissionMode === 'workspace') workspaceRoute = route;
     const before = probes;
     const events = await runTurn(env, route, '拒绝验证', async ({ type, data }) => {
       if (type !== 'approval_required') return;
@@ -519,11 +520,23 @@ test('各权限模式逐次审批，拒绝落盘，假模型读取断言修复�
     assert.deepEqual((await env.api(route + '/events')).find(event => event.type === 'tool_result').payload, outputs[0].data);
     assert.equal(probes, before);
   }
+  const fullSession = await env.api('/sessions', 'POST', {
+    workspaceId: env.workspaceId, permissionMode: 'full',
+  });
+  const buildsBeforeFull = builds;
+  const fullEvents = await runTurn(env, '/sessions/' + fullSession.id, '拒绝验证', ({ type }) => {
+    if (type === 'approval_required') assert.fail('完整访问不应为项目验证动作弹出审批');
+  });
+  const fullOutput = fullEvents.find(event => event.type === 'tool_result')?.data.output;
+  assert.equal(fullOutput?.status, 'failed');
+  assert.equal(builds, buildsBeforeFull + 1);
+
+  const buildsBeforeRepair = builds;
   let approvals = 0;
-  const events = await runTurn(env, route, '修复验证', async ({ type, data }) => {
+  const events = await runTurn(env, workspaceRoute, '修复验证', async ({ type, data }) => {
     if (type !== 'approval_required') return;
     approvals++;
-    assert.equal(builds, approvals - 1);
+    assert.equal(builds, buildsBeforeRepair + approvals - 1);
     await env.api(approval(data), 'POST', { decision: 'allow_once' });
   });
   assert.equal(approvals, 2);

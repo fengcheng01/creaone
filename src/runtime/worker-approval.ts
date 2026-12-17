@@ -40,7 +40,7 @@ export interface WorkerApprovalInput {
   command?: string;
   shell?: ShellAssessment;
   writePaths?: readonly string[];
-  /** 适配器或引擎明确要求逐次确认时不得被静态只读规则覆盖。 */
+  /** 适配器或引擎要求逐次确认；静态只读规则和标准/工作区模式不得覆盖。 */
   engineGuardrail?: 'force_confirm';
   engineGuardrailReason?: string;
   allowSession?: boolean;
@@ -125,7 +125,7 @@ function safeWorktreeFileWriteSequence(command: string | undefined) {
 /**
  * 内置 Worker 与外部 Worker 共用的审批决策。
  * 先处理硬拒绝、越界和角色限制，再允许静态安全命令链与隔离 Worktree 内的常规操作；
- * 其余情况交给 PermissionGate。引擎明确要求的审批始终保留。
+ * 其余情况交给 PermissionGate。完整访问直接放行非红线操作；标准与工作区模式保留引擎要求的审批。
  */
 export function decideWorkerApproval(input: WorkerApprovalInput): WorkerApprovalDecision {
   const shell = input.shell;
@@ -164,6 +164,12 @@ export function decideWorkerApproval(input: WorkerApprovalInput): WorkerApproval
     return { action: 'allow', reason: '只读 Worker 的工作空间内只读操作' };
   }
 
+  // 完整访问是用户对当前会话的明确授权。硬拒绝与只读角色边界仍在上面处理，
+  // 其余操作不再经过审批闸门，避免静态复合命令、依赖缓存或临时目录反复打断。
+  if (input.permissionMode === 'full') {
+    return { action: 'allow', reason: '完整访问模式自动放行非红线操作' };
+  }
+
   const confirm = engineForce || shell?.guardrail === 'force_confirm';
   if (!outside && !confirm && input.authorizedValidation) {
     return { action: 'allow', reason: `本次运行已批准验证动作：${input.authorizedValidation.label}` };
@@ -174,18 +180,14 @@ export function decideWorkerApproval(input: WorkerApprovalInput): WorkerApproval
     return { action: 'allow', reason: '静态只读命令链已通过安全校验' };
   }
 
-  if (input.permissionMode === 'full' && !confirm && !outside) {
-    return { action: 'allow', reason: '完整访问模式放行工作空间内的非强制确认操作' };
-  }
-
   if (input.worktreeRoot && !outside && shell?.compoundOnly && !engineForce) {
-    if (input.permissionMode === 'full' || safeWorktreeFileWriteSequence(input.command)) {
+    if (safeWorktreeFileWriteSequence(input.command)) {
       return { action: 'allow', reason: '隔离 Worktree 内的静态文件写入序列' };
     }
   }
 
   if (input.worktreeRoot && !outside && !confirm && !executesProjectCode &&
-      (riskLevel !== 'L3' || input.permissionMode === 'full')) {
+      riskLevel !== 'L3') {
     return { action: 'allow', reason: '隔离 Worktree 内的常规操作' };
   }
 

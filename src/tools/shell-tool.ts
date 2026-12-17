@@ -56,7 +56,7 @@ type Assessment = {
   guardrail: 'none' | 'hard_deny' | 'force_confirm';
   guardrailReason?: string;
   outsideWorkspace: boolean;
-  /** 工作树内仅因“复合命令”被标记须确认，各段自身均无强制确认项；审批方可在完整访问模式下据此放行。 */
+  /** 工作树内仅因“复合命令”被标记须确认，各段自身均无强制确认项。 */
   compoundOnly?: boolean;
   /** 隔离工作树中可自动放行的静态命令链；read_only 仅含只读阶段，workspace 还含常规研发阶段。 */
   workerSafeCompound?: 'read_only' | 'workspace';

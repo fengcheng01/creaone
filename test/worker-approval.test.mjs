@@ -55,6 +55,31 @@ test('静态只读命令链只读 Worker 和可写 Worker 都免审，静态研�
   assert.equal(writable.action, 'gate');
 });
 
+test('完整访问放行可写 Worker 的非红线操作，但保留只读角色和硬拒绝边界', () => {
+  const full = base({
+    permissionMode: 'full',
+    outsideWorkspace: true,
+    shell: shell({
+      riskLevel: 'L3',
+      guardrail: 'force_confirm',
+      guardrailReason: '工作树内复合命令',
+      outsideWorkspace: true,
+      compoundOnly: true,
+    }),
+    command: 'find /opt/deps -name "*.jar" | head -20',
+  });
+  assert.equal(decideWorkerApproval(full).action, 'allow');
+  assert.equal(decideWorkerApproval({
+    ...full,
+    shell: { ...full.shell, guardrail: 'force_confirm', guardrailReason: '高危操作', compoundOnly: false },
+  }).action, 'allow');
+  assert.equal(decideWorkerApproval({
+    ...full,
+    shell: { ...full.shell, guardrail: 'hard_deny', guardrailReason: '禁止破坏系统' },
+  }).action, 'deny');
+  assert.equal(decideWorkerApproval({ ...full, mode: 'read_only', toolName: 'write_file' }).action, 'deny');
+});
+
 test('运行级验证授权不覆盖引擎要求、越界、只读角色或模糊参数', () => {
   const grant = { actionId: 'compile', label: '编译', command: 'mvn -B -Dstyle.color=never test-compile' };
   assert.equal(decideWorkerApproval(base({

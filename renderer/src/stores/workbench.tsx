@@ -167,10 +167,12 @@ import {
   DEFAULT_HARNESS_LIST,
   extractTurnHarnessMap,
   harnessResumeFallbackEntry,
+  normalizeDefaultHarnessId,
   normalizeEventAttachments,
   normalizeHarnessId,
   preserveStreamingTurns,
   projectEventsToChatEntries,
+  resolveDefaultHarnessId,
   resolveHarnessDisplayMeta,
   resolveHarnessEffectiveModel
 } from "../utils/harness";
@@ -743,6 +745,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [probingHarnessId, setProbingHarnessId] = useState<HarnessId | null>(null);
   const [switchingHarness, setSwitchingHarness] = useState(false);
   const [draftHarnessId, setDraftHarnessId] = useState<HarnessId>("creaone-native");
+  const draftHarnessIdRef = useRef<HarnessId>("creaone-native");
+  draftHarnessIdRef.current = draftHarnessId;
   const [harnessModelsMap, setHarnessModelsMap] = useState<Record<string, string>>({});
   const [orchestrationPresets, setOrchestrationPresets] = useState<OrchestrationPreset[]>(
     DEFAULT_ORCHESTRATION_PRESETS
@@ -848,6 +852,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   runtimeStatusRef.current = runtimeStatus;
   const harnessesRef = useRef<HarnessInfo[]>(harnesses);
   harnessesRef.current = harnesses;
+  const draftHarnessManualRef = useRef(false);
   const streamFirstDeltaAtRef = useRef<number | null>(null);
   const streamDeltaCharsRef = useRef<number>(0);
   const streamLastEstimateAtRef = useRef<number>(0);
@@ -855,6 +860,21 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   approvalSnapshotRef.current ??= new ApprovalSnapshotCoordinator();
   const markPendingApprovalsChanged = useCallback(() => {
     approvalSnapshotRef.current!.markChanged();
+  }, []);
+  const resolvePendingDraftHarness = useCallback(() => {
+    const preferred = draftHarnessManualRef.current
+      ? draftHarnessIdRef.current
+      : agentConfigRef.current.defaultHarnessId;
+    return resolveDefaultHarnessId(preferred, harnessesRef.current);
+  }, []);
+  const resetPendingDraftHarness = useCallback(() => {
+    draftHarnessManualRef.current = false;
+    const resolved = resolveDefaultHarnessId(
+      agentConfigRef.current.defaultHarnessId,
+      harnessesRef.current
+    );
+    draftHarnessIdRef.current = resolved;
+    setDraftHarnessId(resolved);
   }, []);
   const streamHasServerMetricsRef = useRef<boolean>(false);
   /** 当前会话的流式增量攒批器；会话之外的动作（如中断）要先把它攒下的增量应用掉 */
@@ -1143,11 +1163,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const harnessListRequest = useRef(0);
   const applyHarnessList = useCallback((list: HarnessInfo[]) => {
+    harnessesRef.current = list;
     setHarnesses(list);
-    setDraftHarnessId((cur) =>
-      cur !== "creaone-native" && !list.some((h) => h.id === cur) ? "creaone-native" : cur
-    );
-  }, []);
+    if (!activeSessionIdRef.current) {
+      const resolved = resolvePendingDraftHarness();
+      draftHarnessIdRef.current = resolved;
+      setDraftHarnessId(resolved);
+      return;
+    }
+    setDraftHarnessId((cur) => {
+      const resolved = cur !== "creaone-native" && !list.some((h) => h.id === cur)
+        ? resolveDefaultHarnessId(agentConfigRef.current.defaultHarnessId, list)
+        : cur;
+      draftHarnessIdRef.current = resolved;
+      return resolved;
+    });
+  }, [resolvePendingDraftHarness]);
 
   /** 先应用上次探测缓存，再等待后台复检结果；启动阶段不阻塞其他全局配置。 */
   const loadHarnessList = useCallback(async (options?: { silent?: boolean }): Promise<HarnessInfo[]> => {
@@ -1252,12 +1283,18 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (agentCfg) {
       const normalizedConfig: AgentRuntimeConfig = {
         ...agentCfg,
-        defaultPermissionMode: normalizeDefaultPermissionMode(agentCfg.defaultPermissionMode)
+        defaultPermissionMode: normalizeDefaultPermissionMode(agentCfg.defaultPermissionMode),
+        defaultHarnessId: normalizeDefaultHarnessId(agentCfg.defaultHarnessId)
       };
       agentConfigRef.current = normalizedConfig;
       setAgentConfig(normalizedConfig);
       if (!activeSessionIdRef.current) {
         setActivePermissionMode(normalizedConfig.defaultPermissionMode);
+        if (!draftHarnessManualRef.current) {
+          const resolved = resolveDefaultHarnessId(normalizedConfig.defaultHarnessId, harnessesRef.current);
+          draftHarnessIdRef.current = resolved;
+          setDraftHarnessId(resolved);
+        }
       }
     }
     if (orchPresets && orchPresets.length > 0) {
@@ -2581,6 +2618,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setActiveWorkspaceId(target.workspaceId);
       setActiveScene(target.scene);
       setActivePermissionMode(normalizePermissionMode(target.permissionMode));
+      draftHarnessManualRef.current = false;
       setRightTab(resolveSceneMeta(target.scene, scenesRef.current).defaultRightTab);
       setCollapsedSpaces((prev) => ({ ...prev, [target.workspaceId]: false }));
       setCacheDirty(false);
@@ -2627,11 +2665,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const nextScene: SceneType = ws.kind === "personal" ? "office" : "coding";
         setActiveScene(nextScene);
         setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
+        resetPendingDraftHarness();
         setRightTab(resolveSceneMeta(nextScene, scenesRef.current).defaultRightTab);
         resetActiveSessionData();
       }
     },
-    [workspaces, sessions, selectSession, resetActiveSessionData]
+    [workspaces, sessions, selectSession, resetActiveSessionData, resetPendingDraftHarness]
   );
 
   /** 创建工作空间 */
@@ -2646,6 +2685,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const nextScene: SceneType = created.kind === "personal" ? "office" : "coding";
         setActiveScene(nextScene);
         setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
+        resetPendingDraftHarness();
         setRightTab(resolveSceneMeta(nextScene, scenesRef.current).defaultRightTab);
         resetActiveSessionData();
         pushToast(`已创建${created.kind === "coding" ? "项目" : "个人"}空间「${created.name}」`);
@@ -2656,7 +2696,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return null;
       }
     },
-    [pushToast, resetActiveSessionData]
+    [pushToast, resetActiveSessionData, resetPendingDraftHarness]
   );
 
   /** 删除工作空间 */
@@ -2680,6 +2720,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             setActiveWorkspaceId(null);
             setActiveSessionId(null);
             setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
+            resetPendingDraftHarness();
             resetActiveSessionData();
           }
         }
@@ -2689,7 +2730,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pushToast(msg, "error");
       }
     },
-    [activeWorkspaceId, dropSessionDrafts, pushToast, resetActiveSessionData, selectWorkspace, workspaces]
+    [activeWorkspaceId, dropSessionDrafts, pushToast, resetActiveSessionData, resetPendingDraftHarness, selectWorkspace, workspaces]
   );
 
   /** 创建新会话 */
@@ -2710,6 +2751,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         explicitPermissionMode: permissionMode
       });
       const wasEmptySession = activeSessionIdRef.current === null && targetWsId === activeWorkspaceId;
+      const targetHarness = !activeSessionIdRef.current && draftHarnessManualRef.current
+        ? resolvePendingDraftHarness()
+        : resolveDefaultHarnessId(agentConfigRef.current.defaultHarnessId, harnessesRef.current);
       try {
         const created = await apiClient.createSession({
           workspaceId: targetWsId,
@@ -2725,6 +2769,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setActiveSessionId(created.id);
         setActiveScene(created.scene);
         setActivePermissionMode(normalizePermissionMode(created.permissionMode));
+        draftHarnessManualRef.current = false;
+        draftHarnessIdRef.current = targetHarness;
+        setDraftHarnessId(targetHarness);
         setRightTab(resolveSceneMeta(created.scene, scenesRef.current).defaultRightTab);
         setCollapsedSpaces((prev) => ({ ...prev, [created.workspaceId]: false }));
         resetActiveSessionData();
@@ -2748,7 +2795,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       currentModelContextWindow,
       moveDraftsForNewSession,
       pushToast,
-      resetActiveSessionData
+      resetActiveSessionData,
+      resolvePendingDraftHarness
     ]
   );
 
@@ -2795,6 +2843,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             setActiveScene(scene);
             setRightTab(resolveSceneMeta(scene, scenesRef.current).defaultRightTab);
             setActivePermissionMode(normalizeDefaultPermissionMode(agentConfigRef.current.defaultPermissionMode));
+            resetPendingDraftHarness();
             resetActiveSessionData();
           }
         }
@@ -2804,7 +2853,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         pushToast(msg, "error");
       }
     },
-    [activeWorkspace, activeWorkspaceId, dropSessionDrafts, selectSession, pushToast, resetActiveSessionData]
+    [activeWorkspace, activeWorkspaceId, dropSessionDrafts, resetPendingDraftHarness, selectSession, pushToast, resetActiveSessionData]
   );
 
   /** 切换工作场景并持久化到当前会话 */
@@ -2838,7 +2887,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           setActivePermissionMode(normalizePermissionMode(updated.permissionMode));
           pushToast(
             mode === "full"
-              ? "已为当前会话开启完整访问权限（仍受命令与路径级安全护栏约束）"
+              ? "已为当前会话开启完整访问权限（非红线操作不再审批）"
               : `当前会话已切换为「${meta.shortLabel}」模式`
           );
         } catch (err) {
@@ -2849,7 +2898,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       } else {
         pushToast(
           mode === "full"
-            ? "已为即将创建的新对话开启完整访问权限（仍受命令与路径级安全护栏约束）"
+            ? "已为即将创建的新对话开启完整访问权限（非红线操作不再审批）"
             : `已选择「${meta.shortLabel}」权限模式`
         );
       }
@@ -2958,16 +3007,29 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const saved = await apiClient.saveAgentConfig(input);
         const normalized: AgentRuntimeConfig = {
           ...saved,
-          defaultPermissionMode: normalizeDefaultPermissionMode(saved.defaultPermissionMode)
+          defaultPermissionMode: normalizeDefaultPermissionMode(saved.defaultPermissionMode),
+          defaultHarnessId: normalizeDefaultHarnessId(saved.defaultHarnessId)
         };
         agentConfigRef.current = normalized;
         setAgentConfig(normalized);
         if (!activeSessionIdRef.current && input.defaultPermissionMode !== undefined) {
           setActivePermissionMode(normalized.defaultPermissionMode);
         }
+        if (!activeSessionIdRef.current && input.defaultHarnessId !== undefined) {
+          draftHarnessManualRef.current = false;
+          const resolved = resolveDefaultHarnessId(normalized.defaultHarnessId, harnessesRef.current);
+          draftHarnessIdRef.current = resolved;
+          setDraftHarnessId(resolved);
+        }
         if (input.defaultPermissionMode !== undefined) {
           const meta = resolvePermissionModeMeta(normalized.defaultPermissionMode);
           pushToast(`已将新会话默认权限模式设为「${meta.shortLabel}」`);
+        } else if (input.defaultHarnessId !== undefined) {
+          const label = resolveHarnessDisplayMeta(
+            resolveDefaultHarnessId(normalized.defaultHarnessId, harnessesRef.current),
+            harnessesRef.current
+          ).shortLabel;
+          pushToast(`已将新会话默认 Agent 设为「${label}」`);
         } else {
           pushToast("已保存 Agent 配置");
         }
@@ -3416,6 +3478,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         return false;
       }
 
+      const currentHarness = activeSessionId
+        ? activeHarness
+        : resolvePendingDraftHarness();
       let targetSessionId = activeSessionId;
       let effectiveDraftKey = initialDraftKey;
       if (!targetSessionId) {
@@ -3431,7 +3496,6 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       const content = trimmedContent || DEFAULT_ATTACHMENT_PROMPT;
       const modelParsed = parseModelKey(selectedModelKey);
-      const currentHarness = activeHarness;
       const effectiveModelId =
         currentHarness === "creaone-native"
           ? modelParsed?.modelId
@@ -3561,6 +3625,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       moveDraftsForNewSession,
       pushToast,
       reasoningLevel,
+      resolvePendingDraftHarness,
       selectedHarnessModelId,
       selectedModelKey,
       selectedSkillId,
@@ -4132,6 +4197,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const resolvedProviderId = harnessId === "creaone-native" ? parsedNative?.providerId : undefined;
 
       if (!activeSessionId) {
+        draftHarnessManualRef.current = true;
+        draftHarnessIdRef.current = harnessId;
         setDraftHarnessId(harnessId);
         if (harnessId !== "creaone-native" && resolvedModelId) {
           setHarnessModelsMap((prev) => ({ ...prev, [harnessId]: resolvedModelId }));

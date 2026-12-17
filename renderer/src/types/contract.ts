@@ -132,7 +132,8 @@ export type SettingsTabType =
 
 /** 默认 Agent 运行时配置 */
 export const DEFAULT_AGENT_CONFIG: AgentRuntimeConfig = {
-  defaultPermissionMode: "standard"
+  defaultPermissionMode: "standard",
+  defaultHarnessId: ""
 };
 
 /** 默认全局唤起快捷键，与运行时契约保持一致 */

@@ -66,7 +66,6 @@ import {
   shouldShowPersonalHarnessHint
 } from "../utils/harness";
 import {
-  FORCE_CONFIRM_GUARDRAILS,
   HARD_DENY_GUARDRAILS,
   PERMISSION_MODE_OPTIONS,
   canAllowSessionForApproval,
@@ -3395,16 +3394,13 @@ export const ChatStage: React.FC = () => {
                       <div className="perm-confirm-box">
                         <div className="perm-confirm-title">⚡ 确认开启「完整访问」权限？</div>
                         <div className="perm-confirm-desc">
-                          开启后仅对当前会话生效。常规及跨目录文件读写（写前自动保存快照）、常规命令与已启用 MCP 工具将自动放行，但以下<strong>安全护栏不受完整访问开关跳过</strong>（当前为本机非沙箱执行环境）：
+                          开启后仅对当前会话生效。除下方<strong>绝对红线</strong>外，工具与命令将直接执行，
+                          不再逐次弹出审批，包括跨目录文件访问、依赖缓存、临时目录、复合命令、构建测试、网络、Git 与已启用 MCP（当前为本机非沙箱执行环境）：
                         </div>
                         <ul className="perm-confirm-list">
                           <li>
                             <strong>绝对红线（直接拒绝）：</strong>
                             {HARD_DENY_GUARDRAILS[0]}；{HARD_DENY_GUARDRAILS[1]}
-                          </li>
-                          <li>
-                            <strong>高危操作（强制二次确认）：</strong>
-                            {FORCE_CONFIRM_GUARDRAILS[0]}、{FORCE_CONFIRM_GUARDRAILS[2]}，以及{FORCE_CONFIRM_GUARDRAILS[3]}
                           </li>
                         </ul>
                         <div className="perm-confirm-actions">

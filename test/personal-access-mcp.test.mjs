@@ -251,7 +251,7 @@ test('个人空间跨权限模式读写与运行终端，子代理保持只读�
   assert.match(fake.contexts.at(-1).messages[0].content, /未启用「编码基础」插件/);
 });
 
-test('MCP 管理工具逐次审批、脱敏并持久化，测试失败保留配置', { timeout: 20_000 }, async t => {
+test('完整访问直接执行 MCP 管理操作，脱敏持久化并保留测试失败配置', { timeout: 20_000 }, async t => {
   const { temp, data } = fixture(t);
   const secret = '模拟环境凭证-123';
   const arg = '模拟参数凭证-456';
@@ -281,15 +281,9 @@ test('MCP 管理工具逐次审批、脱敏并持久化，测试失败保留配�
   const route = '/sessions/' + session.id;
   const results = [];
   for (const content of ['新增服务', '列出服务', '跳过连接', '连接失效']) {
-    const events = await turn(route, { content, permissionMode: 'full' }, async event => {
-      assert.equal(event.toolName, 'mcp_upsert');
-      assert.equal(event.riskLevel, 'L3');
-      assert.equal(event.allowSession, false);
-      assert.ok(event.guardrailReason);
-      if (content === '新增服务') assert.deepEqual(await api('/mcp'), []);
-      return 'allow_once';
-    });
-    assert.equal(toolEvents(events, 'approval_required').length, content === '列出服务' ? 0 : 1);
+    const events = await turn(route, { content, permissionMode: 'full' },
+      () => assert.fail('完整访问不应为 MCP 管理操作弹出审批'));
+    assert.equal(toolEvents(events, 'approval_required').length, 0);
     const [result] = toolEvents(events, 'tool_result');
     assert.equal(result.ok, true);
     results.push(result.output);
@@ -318,7 +312,7 @@ test('MCP 管理工具逐次审批、脱敏并持久化，测试失败保留配�
   }
 });
 
-test('完整访问自动放行非高危已启用 MCP 工具并拦截危险 MCP 命令，standard 模式按服务隔离放行', { timeout: 15_000 }, async t => {
+test('完整访问自动放行已启用 MCP 工具并保留硬拒绝，standard 模式按服务隔离放行', { timeout: 15_000 }, async t => {
   const { temp, data } = fixture(t);
   const store = new Store(data);
   const host = createKeychain();
@@ -396,7 +390,7 @@ test('完整访问自动放行非高危已启用 MCP 工具并拦截危险 MCP �
     rmSync(temp, { recursive: true, force: true });
   });
 
-  // 1) full 模式：L3 只读 MCP 自动放行，rm -rf / 硬拒绝，curl | sh 强制二次确认（不可会话放行）
+  // 1) full 模式：L3 只读、终端 MCP 均自动放行，只有 rm -rf / 硬拒绝，不弹审批。
   const required = [];
   emitter.on('approval_required', req => {
     required.push(req);
@@ -406,10 +400,7 @@ test('完整访问自动放行非高危已启用 MCP 工具并拦截危险 MCP �
   agent.start(session.id, { content: '测试完整访问 MCP 护栏' });
   const [term1] = await done1;
   assert.equal(term1.type, 'turn_completed');
-  assert.equal(required.length, 1);
-  assert.equal(required[0].toolName, `mcp__${sA.id}__execute_terminal_command`);
-  assert.equal(required[0].allowSession, false);
-  assert.match(required[0].guardrailReason, /脚本管道/);
+  assert.equal(required.length, 0);
   const resultsByCall = new Map(events.filter(e => e.type === 'tool_result').map(e => [e.payload.callId, e.payload]));
   assert.deepEqual(['c1', 'c2', 'c3'].map(id => resultsByCall.get(id)?.code ?? resultsByCall.get(id)?.ok), [true, 40301, true]);
   assert.equal(executed.length, 2);

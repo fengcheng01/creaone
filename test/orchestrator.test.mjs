@@ -277,7 +277,7 @@ test('历史回查限定当前会话、按序分页，只返回对话与脱敏�
   assert.doesNotMatch(JSON.stringify(next), /example-value|原始输出|argument|其他会话/u);
 });
 
-test('Worktree 自动放行静态只读复合命令，完整访问放行普通命令，强制确认项仍逐次审批', async t => {
+test('Worktree 自动放行静态只读复合命令，完整访问自动放行非红线命令', async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worker-permissions-')));
   const store = new Store(home);
   const root = join(home, 'repo');
@@ -314,9 +314,8 @@ test('Worktree 自动放行静态只读复合命令，完整访问放行普通�
     const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 15_000 });
     assert.equal(done.status, 'completed', done.errorMessage);
   }
-  // 两轮依次为 full、standard：dir /b（L1）与静态只读的 pwd && pwd 两轮均放行；git config 仅完整访问放行；
-  // node -e 属强制确认项，完整访问下同样逐次审批；rm -rf / 触及硬性红线，直接拒绝且不进入审批。
-  assert.deepEqual(results, [true, true, true, false, false, true, false, true, false, false]);
+  // 两轮依次为 full、standard：完整访问除硬拒绝外全部自动放行；标准模式仍按既有规则审批。
+  assert.deepEqual(results, [true, true, true, true, false, true, false, true, false, false]);
   assert.equal(approvals.some(item => item.commandOrPath === 'dir /b'), false);
   const ordinary = approvals.filter(item => item.commandOrPath === 'git config user.name');
   assert.equal(ordinary.length, 1);
@@ -325,7 +324,7 @@ test('Worktree 自动放行静态只读复合命令，完整访问放行普通�
   assert.equal(ordinary[0].allowSession, undefined);
   assert.ok(approvals.filter(item => item !== ordinary[0]).every(item => item.guardrail === 'force_confirm'));
   const inline = approvals.filter(item => item.commandOrPath === 'node -e "console.log(1)"');
-  assert.deepEqual(inline.map(item => item.permissionMode), ['full', 'standard']);
+  assert.deepEqual(inline.map(item => item.permissionMode), ['standard']);
   assert.deepEqual(traces.slice(0, 3).map(trace => [trace.status, trace.payload]),
     [['running', '读取 文件'], ['running', '读取 example.ts'], ['ok', '读取 example.ts · 完成']]);
   assert.match(traces[0].id, /^[\w-]+:read$/u);
@@ -562,7 +561,7 @@ test('外部 Worker 的动态只读探查首次不弹窗，原样重试才审批
   assert.equal(approvalTraces[0].reason.includes(first), false);
 });
 
-test('工作树内借 iex 写文件不再自动放行；完整访问下强制确认项在工作树内外均逐次审批', async t => {
+test('工作树内借 iex 写文件不再自动放行；完整访问下非红线操作在工作树内外均自动放行', async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worker-guardrail-')));
   const external = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-worker-guardrail-outside-')));
   const store = new Store(home);
@@ -621,18 +620,20 @@ test('工作树内借 iex 写文件不再自动放行；完整访问下强制确
   assert.equal(standard.results.get(pureWrite), true);
   prompted(standard, [link]);
 
-  // 完整访问：强制确认项（强制推送、内联代码、动态求值、管道喂给解释器）不再因工作树而被跳过；普通复合命令仍放行。
+  // 完整访问：硬拒绝之外全部直接放行，包含强制推送、内联代码、动态求值、管道喂给解释器和工作空间外写入。
   const protectedCommands = ['git push -f origin main', 'git reset --hard',
     'node -e "console.log(1)"', 'iex "Get-Date"', 'echo "a;b" | sh', 'Set-Content -Path "' + victim + '" -Value x'];
   const worktreeFull = await scenario('工作树完整访问', root, 'full', undefined,
     [...protectedCommands, 'git status && git log', 'git config user.name']);
-  prompted(worktreeFull, protectedCommands, true);
+  for (const command of protectedCommands) assert.equal(worktreeFull.results.get(command), true, command);
+  assert.deepEqual(worktreeFull.approvals, []);
   assert.equal(worktreeFull.results.get('git status && git log'), true);
   assert.equal(worktreeFull.results.get('git config user.name'), true);
-  // 不使用工作树时同样不得跳过强制确认。
+  // 不使用工作树时完整访问的放行语义保持一致。
   const plainCommands = ['git push -f origin main', 'node -e "console.log(1)"', 'iex "Get-Date"', 'python -c pass'];
   const plainFull = await scenario('主工作区完整访问', plain, 'full', false, [...plainCommands, 'git status']);
-  prompted(plainFull, plainCommands, true);
+  for (const command of plainCommands) assert.equal(plainFull.results.get(command), true, command);
+  assert.deepEqual(plainFull.approvals, []);
   assert.equal(plainFull.results.get('git status'), true);
 });
 

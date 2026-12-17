@@ -260,6 +260,35 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
   }
 ];
 
+/** 读取用户保存的新会话默认 Agent；空字符串表示自动选择。 */
+export function normalizeDefaultHarnessId(raw: unknown): string {
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+/**
+ * 解析新会话默认 Agent。
+ * 已明确选择且当前可用的 Agent 优先；未选择或当前不可用时，优先使用可用的外部 Agent，
+ * 全部外部 Agent 都不可用才回退内置。
+ */
+export function resolveDefaultHarnessId(
+  preferred: unknown,
+  harnesses: readonly HarnessInfo[] = DEFAULT_HARNESS_LIST
+): HarnessId {
+  const list = harnesses.length > 0 ? harnesses : DEFAULT_HARNESS_LIST;
+  const ready = (item: HarnessInfo) => item.available && item.authenticated;
+  const selected = normalizeDefaultHarnessId(preferred);
+  if (selected) {
+    const match = list.find(item => item.id === selected);
+    if (match && (match.id === "creaone-native" || ready(match))) {
+      return match.id;
+    }
+  }
+  const external = list.find(item => item.id !== "creaone-native" && ready(item));
+  if (external) return external.id;
+  const native = list.find(item => item.id === "creaone-native");
+  return native && ready(native) ? native.id : "creaone-native";
+}
+
 export interface HarnessDisplayMeta {
   id: HarnessId;
   name: string;

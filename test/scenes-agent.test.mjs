@@ -63,7 +63,7 @@ test('场景 CRUD 与默认权限配置按契约校验并跨重启保存', async
   const builtins = await api('/scenes');
   assert.deepEqual(new Set(builtins.map(scene => scene.id)), new Set(['coding', 'triage', 'review', 'office']));
   assert.ok(builtins.every(scene => scene.isBuiltin && scene.instruction));
-  assert.deepEqual(await api(config), { defaultPermissionMode: 'standard' });
+  assert.deepEqual(await api(config), { defaultPermissionMode: 'standard', defaultHarnessId: '' });
 
   const create = { id: ' report_2 ', label: '报告整理', instruction: '梳理关键证据。' };
   const report = await api('/scenes', 'POST', create);
@@ -94,9 +94,13 @@ test('场景 CRUD 与默认权限配置按契约校验并跨重启保存', async
   await expectError(400, 40001, config, 'PATCH', { defaultPermissionMode: 'workspace', unexpected: true });
   await expectError(400, 40001, config, 'PATCH', {});
   await expectError(400, 40001, config, 'PATCH', { defaultPermissionMode: 'full' });
-  assert.deepEqual(await api(config, 'PATCH', { defaultPermissionMode: 'workspace' }), { defaultPermissionMode: 'workspace' });
+  await expectError(400, 40001, config, 'PATCH', { defaultHarnessId: '\u0000' });
+  assert.deepEqual(await api(config, 'PATCH', { defaultPermissionMode: 'workspace' }),
+    { defaultPermissionMode: 'workspace', defaultHarnessId: '' });
+  assert.deepEqual(await api(config, 'PATCH', { defaultHarnessId: 'codex' }),
+    { defaultPermissionMode: 'workspace', defaultHarnessId: 'codex' });
   await restart();
-  assert.deepEqual(await api(config), { defaultPermissionMode: 'workspace' });
+  assert.deepEqual(await api(config), { defaultPermissionMode: 'workspace', defaultHarnessId: 'codex' });
   const saved = await api('/scenes');
   assert.deepEqual(saved.find(scene => scene.id === 'coding'), coding);
   assert.deepEqual(saved.find(scene => scene.id === report.id), updated);

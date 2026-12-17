@@ -62,13 +62,14 @@ test('会话继承安全默认值，局部配置保留其他字段', t => {
   assert.equal(session.permissionMode, 'standard');
   assert.deepEqual(store.patchAgentConfig({ defaultPermissionMode: 'workspace' }), {
     defaultPermissionMode: 'workspace',
+    defaultHarnessId: '',
   });
   assert.equal(store.createSession({ workspaceId: workspace.id }).permissionMode, 'workspace');
   assert.equal(store.updateSession(session.id, { permissionMode: 'full' }).permissionMode, 'full');
   assert.equal(store.agentConfig().defaultPermissionMode, 'workspace');
 });
 
-test('权限模式按风险和越界状态审批，强制确认优先于完整访问和会话放行', async () => {
+test('标准与工作区模式保留分级审批，完整访问直接放行并取消逐次确认', async () => {
   const events = [];
   const gate = new PermissionGate((type, data) => { if (type === 'approval_required') events.push(data); });
   const signal = new AbortController().signal;
@@ -89,11 +90,16 @@ test('权限模式按风险和越界状态审批，强制确认优先于完整�
   await ask({ riskLevel: 'L2', outsideWorkspace: true, permissionMode: 'workspace' });
   await ask({ riskLevel: 'L3', permissionMode: 'workspace' });
   assert.equal(await gate.wait({ ...base, riskLevel: 'L3', outsideWorkspace: true, permissionMode: 'full' }, signal), true);
-  for (const permissionMode of ['standard', 'workspace', 'full']) {
+  for (const permissionMode of ['standard', 'workspace']) {
     await ask({ riskLevel: 'L2', permissionMode, guardrail: 'force_confirm', guardrailReason: '逐次确认' });
     assert.equal(events.at(-1).allowSession, false);
     assert.equal(events.at(-1).guardrailReason, '逐次确认');
   }
+  const beforeFull = events.length;
+  assert.equal(await gate.wait({
+    ...base, riskLevel: 'L3', permissionMode: 'full', guardrail: 'force_confirm', guardrailReason: '高危操作',
+  }, signal), true);
+  assert.equal(events.length, beforeFull);
 });
 
 test('审批超时、主动拒绝和中止分别发布终态，每项仅结算一次', async t => {
@@ -296,7 +302,7 @@ test('包装层和命令替换中的绝对红线在执行入口硬拒绝', async
   }
 });
 
-test('完整访问中的包装提权与 Git 破坏命令逐次确认', async t => {
+test('完整访问中的包装提权与 Git 破坏命令直接放行，不创建审批', async t => {
   const { root, data } = fixture(t);
   const approvals = [];
   const gate = new PermissionGate((type, event) => { if (type === 'approval_required') approvals.push(event); });
@@ -305,15 +311,10 @@ test('完整访问中的包装提权与 Git 破坏命令逐次确认', async t =
   for (const [index, command] of wrappedConfirmations.entries()) {
     const assessment = shell.assessShellCommand(command, root, data);
     assert.equal(assessment.guardrail, 'force_confirm', command);
-    const pending = gate.wait({ ...assessment, permissionMode: 'full', commandOrPath: command,
+    const allowed = await gate.wait({ ...assessment, permissionMode: 'full', commandOrPath: command,
       sessionId: 's', turnId: 't', workspaceId: 'w', callId: String(index), toolName: 'run_shell' }, controller.signal);
-    pending.catch(() => {});
-    assert.equal(approvals.length, index + 1, command);
-    const approval = approvals[index];
-    assert.equal(approval.allowSession, false, command);
-    assert.throws(() => gate.resolve(approval.approvalId, 'allow_session'), { code: 40001 }, command);
-    gate.resolve(approval.approvalId, 'reject');
-    assert.equal(await pending, false);
+    assert.equal(allowed, true, command);
+    assert.equal(approvals.length, 0, command);
   }
   assert.equal(shell.assessShellCommand('timeout 5 git push --force-with-lease', root, data).guardrail, 'none');
 });
@@ -391,7 +392,7 @@ test('文件工具保持工作区限制，完整访问可读取普通外部文�
   assert.throws(() => readFileSync(created), { code: 'ENOENT' });
 });
 
-test('完整访问的 SSE 保留逐次确认，硬拒绝后仍执行后续工具并完成轮次', { timeout: 12_000 }, async t => {
+test('完整访问的 SSE 自动放行非红线操作，硬拒绝后仍执行后续工具并完成轮次', { timeout: 12_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-permission-api-')));
   const root = join(home, 'root');
   const data = join(home, 'data');
@@ -457,49 +458,26 @@ test('完整访问的 SSE 保留逐次确认，硬拒绝后仍执行后续工具
   for await (const { type, data: event } of live) {
     if (event.turnId !== turnId) continue;
     if (type === 'turn_error') assert.fail(event.message);
-    if (type === 'approval_required') {
-      approvals.push(event);
-      assert.deepEqual(await api(route + '/approvals'), [event]);
-      const resolveRoute = '/approvals/' + event.approvalId + '/resolve';
-      if (event.toolName === 'read_file') {
-        assert.equal(event.sessionGrantLabel, '本会话放行该目录');
-        await api(resolveRoute, 'POST', { decision: 'reject' });
-        continue;
-      }
-      assert.equal(event.allowSession, false);
-      if (event.toolName === 'run_shell') assert.ok(event.guardrailReason);
-      const res = await request(resolveRoute, 'POST', { decision: 'allow_session' });
-      assert.equal(res.status, 400);
-      assert.equal((await res.json()).code, 40001);
-      assert.equal(readFileSync(outside, 'utf8'), approvals.length === 1 ? '写入前' : '写入后');
-      if (approvals.length === 2) {
-        assert.equal((await api('/sessions?workspaceId=' + workspaceId))[0].permissionMode, 'full');
-        await api('/sessions/' + session.id, 'PATCH', { permissionMode: 'standard' });
-      }
-      await api(resolveRoute, 'POST', { decision: 'reject' });
-    }
+    if (type === 'approval_required') approvals.push(event);
     if (type === 'tool_result') results.push(event);
     if (type === 'turn_completed') { completed = true; break; }
   }
   assert.equal(completed, true);
   assert.deepEqual(await api(route + '/approvals'), []);
-  const expired = await request('/approvals/' + approvals[0].approvalId + '/resolve', 'POST', { decision: 'reject' });
-  assert.equal(expired.status, 404);
-  assert.deepEqual(await expired.json(), { code: 40401, message: '审批不存在或已结束', data: null });
-  assert.deepEqual(approvals.map(event => [event.toolName, event.riskLevel]),
-    [['run_shell', 'L3'], ['run_shell', 'L3'], ['write_file', 'L2'], ['read_file', 'L2']]);
+  assert.deepEqual(approvals, []);
+  assert.equal(readFileSync(outside, 'utf8'), '降级后禁止执行');
   assert.deepEqual(results.map(result => [result.toolName, result.ok, result.code]), [
-    ['run_shell', false, 40301], ['run_shell', false, 40301], ['read_file', false, 40301],
-    ['read_file', true, undefined], ['write_file', true, undefined], ['run_shell', false, 40301],
-    ['write_file', false, 40301], ['read_file', false, 40301],
+    ['run_shell', false, 40301], ['run_shell', false, undefined], ['read_file', false, 40301],
+    ['read_file', true, undefined], ['write_file', true, undefined], ['run_shell', false, undefined],
+    ['write_file', true, undefined], ['read_file', true, undefined],
   ]);
   assert.equal(results[3].output.content, '写入前');
-  assert.equal((await api('/sessions?workspaceId=' + workspaceId))[0].permissionMode, 'standard');
+  assert.equal((await api('/sessions?workspaceId=' + workspaceId))[0].permissionMode, 'full');
   const history = await api(route + '/events');
   assert.deepEqual(history.filter(event => event.type === 'approval_required').map(event => event.payload), approvals);
   const [snapshot] = await api(route + '/snapshots');
   assert.equal(snapshot.filePath, outside);
-  assert.equal(readFileSync(outside, 'utf8'), '写入后');
+  assert.equal(readFileSync(outside, 'utf8'), '降级后禁止执行');
   await api(route + '/turns/' + turnId + '/revert', 'POST', {});
   assert.equal(readFileSync(outside, 'utf8'), '写入前');
 });

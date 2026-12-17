@@ -702,7 +702,7 @@ test('支持注入 MCP 的外部引擎能拿到历史回查工具，交接提示
   }
 });
 
-test('外部引擎命令按 L1/L2/L3 与护栏分级，工作区自动模式下免除 L1/L2 确认弹窗', { timeout: 30000 }, async t => {
+test('外部引擎命令按权限模式分级，工作区免除常规审批，完整访问不再拦截非红线护栏', { timeout: 30000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-risk-'));
   const root = join(home, 'workspace');
   mkdirSync(root);
@@ -723,7 +723,7 @@ test('外部引擎命令按 L1/L2/L3 与护栏分级，工作区自动模式下�
         callId: 'c-dev', toolName: 'run_shell', riskLevel: 'L3',
         commandOrPath: 'npm test', allowSession: true,
       }), true);
-      // 3. 护栏高危命令在 full 模式下仍须逐次确认且禁止本会话放行
+      // 3. 非红线护栏命令在 full 模式下同样直接放行，不再创建审批
       if (request.input.content === '护栏校验') {
         assert.equal(await callbacks.approve({
           callId: 'c-guard', toolName: 'run_shell', riskLevel: 'L3',
@@ -764,7 +764,6 @@ test('外部引擎命令按 L1/L2/L3 与护栏分级，工作区自动模式下�
   await runTurn('full', '护栏校验');
   assert.deepEqual(approvals, [
     { mode: 'standard', callId: 'c-dev', riskLevel: 'L2', allowSession: true },
-    { mode: 'full', callId: 'c-guard', riskLevel: 'L3', allowSession: false },
   ]);
 });
 

@@ -1028,7 +1028,7 @@ export class AgentLoop {
         const common = { sessionId: session.id, turnId, callId, toolName: name };
         const started = Date.now();
         const remoteMcp = name.startsWith('mcp__');
-        // 完整访问模式下同样放行非护栏触发的工作浏览器与已启用 MCP 工具，其余模式维持隔离。
+        // 完整访问模式下放行工作浏览器与已启用 MCP 工具，其余模式维持隔离。
         const currentMode = () => {
           const mode = this.store.session(session.id).permissionMode;
           return remoteMcp || name.startsWith('browser_') ? (mode === 'full' ? 'full' : 'standard') : mode;
@@ -1410,7 +1410,7 @@ export class AgentLoop {
     if (mcp) {
       tools.mcp_list = define('mcp_list', '查看 CreaOne 当前已配置的 MCP 服务列表与脱敏元信息', emptyBodySchema,
         () => ({ servers: mcp.listPublicServers() }), () => ({ riskLevel: 'L1', commandOrPath: 'MCP 服务列表' }));
-      tools.mcp_upsert = define('mcp_upsert', '新增或更新 CreaOne 的 MCP 服务配置并测试连接（须用户逐次确认）。' +
+      tools.mcp_upsert = define('mcp_upsert', '新增或更新 CreaOne 的 MCP 服务配置并测试连接（非完整访问模式下须用户确认）。' +
         'stdio 模式的连接字段仅传 command/args/env（勿传 url/headers），streamable-http/sse 模式传 url/headers；env 与 headers 的值须为字符串。',
         mcpUpsertSchema,
         ({ testConnection, ...input }) => mcp.upsertAndMaybeTest(input, testConnection, signal),

@@ -33,6 +33,11 @@ import {
 } from "../../utils/modelContext";
 import { buildModelKey, useWorkbench } from "../../stores/workbench";
 import { formatProcessMemoryDiagnostic } from "../../../../common/process-diagnostics";
+import {
+  normalizeDefaultHarnessId,
+  resolveDefaultHarnessId,
+  resolveHarnessDisplayMeta
+} from "../../utils/harness";
 
 /** 判断 API Base URL 是否为本机回环地址（Magpie / Ollama 等可免真实 Key） */
 function isLoopbackBaseUrl(rawUrl: string): boolean {
@@ -198,6 +203,7 @@ export const ModelsSecurityTab: React.FC = () => {
     magpieStatus,
     refreshMagpieStatus,
     syncMagpieModels,
+    harnesses,
     agentConfig,
     saveAgentConfig,
     desktopConfig,
@@ -214,6 +220,10 @@ export const ModelsSecurityTab: React.FC = () => {
 
   const [savingDefaultPerm, setSavingDefaultPerm] = useState(false);
   const currentDefaultPermission = normalizeDefaultPermissionMode(agentConfig.defaultPermissionMode);
+  const [savingDefaultHarness, setSavingDefaultHarness] = useState(false);
+  const currentDefaultHarness = normalizeDefaultHarnessId(agentConfig.defaultHarnessId);
+  const resolvedDefaultHarness = resolveDefaultHarnessId(currentDefaultHarness, harnesses);
+  const resolvedDefaultHarnessLabel = resolveHarnessDisplayMeta(resolvedDefaultHarness, harnesses).shortLabel;
 
   const handleSelectDefaultPermission = async (mode: DefaultPermissionMode) => {
     if (savingDefaultPerm || mode === currentDefaultPermission) return;
@@ -734,8 +744,53 @@ export const ModelsSecurityTab: React.FC = () => {
     }
   };
 
+  const handleSelectDefaultHarness = async (harnessId: string) => {
+    const normalized = normalizeDefaultHarnessId(harnessId);
+    if (savingDefaultHarness || normalized === currentDefaultHarness) return;
+    setSavingDefaultHarness(true);
+    try {
+      await saveAgentConfig({ defaultHarnessId: normalized });
+    } finally {
+      setSavingDefaultHarness(false);
+    }
+  };
+
   if (settingsTab === "preferences") return (
     <>
+      <div className="ext-card">
+        <div className="ext-top">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong>新会话默认 Agent</strong>
+            <span className="source-tag builtin">
+              当前将使用：{resolvedDefaultHarnessLabel}
+            </span>
+          </div>
+          <span className="source-tag">{savingDefaultHarness ? "保存中…" : "新对话生效"}</span>
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55, marginBottom: 10 }}>
+          新建对话和从空白空间发起任务时使用。自动选择会优先使用已就绪的外部 Agent，没有可用外部 Agent 时才回退内置。
+        </div>
+        <label className="form-field" style={{ maxWidth: 420 }}>
+          <span className="form-label">默认执行引擎</span>
+          <select
+            className="form-input"
+            value={currentDefaultHarness}
+            disabled={savingDefaultHarness}
+            onChange={(event) => void handleSelectDefaultHarness(event.target.value)}
+          >
+            <option value="">自动选择（优先外部 Agent）</option>
+            {harnesses.map(item => {
+              const ready = item.available && item.authenticated;
+              return (
+                <option key={item.id} value={item.id} disabled={!ready}>
+                  {item.name}{ready ? "" : "（当前不可用）"}
+                </option>
+              );
+            })}
+          </select>
+        </label>
+      </div>
+
       {/* 顶部：默认会话权限模式与分级安全护栏 */}
       <div className="ext-card security-guardrail-card">
         <div className="ext-top">
@@ -749,7 +804,7 @@ export const ModelsSecurityTab: React.FC = () => {
         </div>
 
         <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          完整访问只能在单个会话内手动确认开启。
+          完整访问只能在单个会话内手动确认开启，开启后该会话不再逐次弹审批；绝对红线仍直接拒绝。
         </div>
 
         <div className="default-perm-options">
@@ -782,7 +837,7 @@ export const ModelsSecurityTab: React.FC = () => {
             <span>
               <strong>查看全部安全护栏</strong>
               <small>
-                强制拒绝 {HARD_DENY_GUARDRAILS.length} 条 · 二次确认 {FORCE_CONFIRM_GUARDRAILS.length} 条
+                强制拒绝 {HARD_DENY_GUARDRAILS.length} 条 · 标准/工作区二次确认 {FORCE_CONFIRM_GUARDRAILS.length} 条
               </small>
             </span>
           </summary>
@@ -796,7 +851,7 @@ export const ModelsSecurityTab: React.FC = () => {
               </ul>
             </div>
             <div className="guardrail-box confirm">
-              <div className="guardrail-box-title">⚠ 次高危红线（强制二次确认，禁止本会话放行）</div>
+              <div className="guardrail-box-title">⚠ 次高危操作（标准/工作区强制二次确认，禁止本会话放行）</div>
               <ul>
                 {FORCE_CONFIRM_GUARDRAILS.map((item) => (
                   <li key={item}>{item}</li>

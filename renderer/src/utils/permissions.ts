@@ -40,9 +40,9 @@ export const PERMISSION_MODE_OPTIONS: readonly PermissionModeMeta[] = [
     label: "完整访问",
     shortLabel: "完整访问",
     icon: "⚡",
-    badge: "受护栏约束",
-    description: "自动放行常规及跨目录文件读写（写前自动保存快照）、常规命令与已启用 MCP 工具；绝对红线直接硬拒绝，远程脚本管道、提权、强制推送及新增/修改 MCP 仍强制二次确认。",
-    guardrailSummary: "仅当前会话生效，命令与路径解析层安全护栏强制生效"
+    badge: "仅当前会话",
+    description: "自动执行会话内所有未触及绝对红线的工具和命令，包括跨目录读写、复合命令、构建测试、网络、Git 与已启用 MCP；绝对红线直接硬拒绝，不再逐次弹审批。",
+    guardrailSummary: "仅当前会话生效，破坏性系统操作与受保护凭据仍直接拒绝"
   }
 ];
 
@@ -57,7 +57,7 @@ export const HARD_DENY_GUARDRAILS: readonly string[] = [
   "访问或篡改 CreaOne 自身运行时目录与密钥库（~/.creaone / CREAONE_HOME）"
 ];
 
-/** 次高危红线示例（Force Confirm，全模式强制二次确认且禁止本会话放行） */
+/** 次高危操作示例（标准与工作区模式强制二次确认且禁止本会话放行；完整访问仍放行） */
 export const FORCE_CONFIRM_GUARDRAILS: readonly string[] = [
   "远程与混淆脚本管道/动态求值：curl | sh、iwr | iex、base64 -d | sh、eval、-EncodedCommand 等",
   "提权与系统级修改：sudo、su、reg delete、chmod 777 /、Set-ExecutionPolicy 等",

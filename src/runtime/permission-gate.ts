@@ -162,7 +162,8 @@ export class PermissionGate {
     const { sessionId, workspaceId, grantDirectory, permissionMode = 'standard', outsideWorkspace = false } = request;
     const scope = grantScopeOf(request);
     const isGuardrailForced = request.guardrail === 'force_confirm';
-    if (!isGuardrailForced && permissionMode === 'full') return Promise.resolve(true);
+    // 调用方已先执行不可绕过的硬拒绝与角色限制；完整访问下不再把其他操作变成审批。
+    if (permissionMode === 'full') return Promise.resolve(true);
     const forced = isGuardrailForced || request.allowSession === false;
     const hasGrant = this.grants.get(sessionId)?.get(scope) === workspaceId;
     let riskLevel = request.riskLevel === 'L1' ? 'L3' as const : request.riskLevel;
