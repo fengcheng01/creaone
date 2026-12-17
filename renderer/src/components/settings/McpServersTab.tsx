@@ -12,6 +12,11 @@ import type {
 } from "../../types/contract";
 import { useWorkbench } from "../../stores/workbench";
 import { Switch } from "../ui/Switch";
+import {
+  validateMcpServerForm,
+  type McpFormErrors,
+  type McpFormErrorField
+} from "../../utils/mcpForm";
 
 const TRANSPORT_LABELS: Record<McpTransport, string> = {
   stdio: "stdio 本地进程",
@@ -97,10 +102,26 @@ export const McpServersTab: React.FC = () => {
   const [riskLevel, setRiskLevel] = useState<RiskLevel>("L3");
   const [enabled, setEnabled] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [formErrors, setFormErrors] = useState<McpFormErrors>({});
+  const [savedNotice, setSavedNotice] = useState("");
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const commandInputRef = useRef<HTMLInputElement | null>(null);
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
+  const formErrorRef = useRef<HTMLDivElement | null>(null);
 
   // 测试与工具列表折叠状态
   const [testingId, setTestingId] = useState<string | null>(null);
   const [expandedToolsMap, setExpandedToolsMap] = useState<Record<string, boolean>>({});
+
+  const clearFormError = (field: McpFormErrorField) => {
+    setFormErrors(previous => {
+      if (!previous[field] && !previous.form) return previous;
+      const next = { ...previous };
+      delete next[field];
+      delete next.form;
+      return next;
+    });
+  };
 
   const openNewForm = () => {
     setEditingId(undefined);
@@ -113,6 +134,8 @@ export const McpServersTab: React.FC = () => {
     setHeadersText("");
     setRiskLevel("L3");
     setEnabled(true);
+    setFormErrors({});
+    setSavedNotice("");
     setFormOpen(true);
   };
 
@@ -127,33 +150,30 @@ export const McpServersTab: React.FC = () => {
     setHeadersText("");
     setRiskLevel(srv.riskLevel);
     setEnabled(srv.enabled);
+    setFormErrors({});
+    setSavedNotice("");
     setFormOpen(true);
   };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSavedNotice("");
     const trimmedName = name.trim();
-    if (!trimmedName) {
-      pushToast("请填写 MCP 服务名称", "error");
+    const nextErrors = validateMcpServerForm({ name, transport, command, url });
+    if (Object.keys(nextErrors).length > 0) {
+      setFormErrors(nextErrors);
+      requestAnimationFrame(() => {
+        if (nextErrors.name) nameInputRef.current?.focus();
+        else if (nextErrors.command) commandInputRef.current?.focus();
+        else if (nextErrors.url) urlInputRef.current?.focus();
+      });
       return;
     }
 
-    if (transport === "stdio") {
-      if (!command.trim()) {
-        pushToast("stdio 模式必须填写启动命令（例如 npx、node、uvx）", "error");
-        return;
-      }
-    } else {
-      const trimmedUrl = url.trim();
-      if (!/^https?:\/\/.+/i.test(trimmedUrl)) {
-        pushToast("请填写合法的 HTTP(S) 服务地址", "error");
-        return;
-      }
-    }
-
+    setFormErrors({});
     setSaving(true);
     try {
-      const ok = await upsertMcpServer({
+      const result = await upsertMcpServer({
         id: editingId,
         name: trimmedName,
         transport,
@@ -164,9 +184,13 @@ export const McpServersTab: React.FC = () => {
         headers: transport !== "stdio" ? parseKeyValueLines(headersText, ":") : undefined,
         riskLevel,
         enabled
-      });
-      if (ok) {
+      }, { silent: true });
+      if (result.ok) {
+        setSavedNotice(`已保存 MCP 服务「${trimmedName}」`);
         setFormOpen(false);
+      } else {
+        setFormErrors({ form: result.error || "保存 MCP 服务失败" });
+        requestAnimationFrame(() => formErrorRef.current?.focus());
       }
     } finally {
       setSaving(false);
@@ -260,26 +284,68 @@ export const McpServersTab: React.FC = () => {
         </button>
       </div>
 
+      {savedNotice && <div className="mcp-inline-notice" role="status">
+        <span>{savedNotice}</span>
+        <button
+          type="button"
+          aria-label="关闭保存提示"
+          onClick={() => setSavedNotice("")}
+        >关闭</button>
+      </div>}
+
       {formOpen && (
-        <form className="ext-card" onSubmit={handleSave} style={{ borderColor: "var(--accent)" }}>
+        <form className="ext-card" noValidate onSubmit={handleSave} style={{ borderColor: "var(--accent)" }}>
           <div className="ext-top">
             <strong>{editingId ? "编辑 MCP 服务" : "新增 MCP 服务"}</strong>
-            <button type="button" className="icon-btn" onClick={() => setFormOpen(false)}>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => {
+                setFormOpen(false);
+                setFormErrors({});
+              }}
+            >
               取消
             </button>
           </div>
+
+          {formErrors.form && <div
+            ref={formErrorRef}
+            id="mcp-form-error"
+            className="mcp-inline-error"
+            role="alert"
+            tabIndex={-1}
+          >
+            <span>{formErrors.form}</span>
+            <button
+              type="button"
+              aria-label="关闭错误提示"
+              onClick={() => clearFormError("form")}
+            >关闭</button>
+          </div>}
 
           <div className="form-grid">
             <div style={{ display: "grid", gridTemplateColumns: "1fr 160px 150px", gap: 8 }}>
               <label className="form-field">
                 <span className="form-label">服务名称</span>
                 <input
+                  ref={nameInputRef}
                   className="form-input"
                   value={name}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    clearFormError("name");
+                  }}
                   placeholder="例如：filesystem / github"
-                  required
+                  aria-required="true"
+                  aria-invalid={Boolean(formErrors.name)}
+                  aria-describedby={formErrors.name ? "mcp-name-error" : undefined}
                 />
+                {formErrors.name && <span
+                  id="mcp-name-error"
+                  className="form-field-error"
+                  role="alert"
+                >{formErrors.name}</span>}
               </label>
 
               <label className="form-field">
@@ -287,7 +353,11 @@ export const McpServersTab: React.FC = () => {
                 <select
                   className="form-select"
                   value={transport}
-                  onChange={(e) => setTransport(e.target.value as McpTransport)}
+                  onChange={(e) => {
+                    setTransport(e.target.value as McpTransport);
+                    clearFormError("command");
+                    clearFormError("url");
+                  }}
                 >
                   <option value="stdio">stdio</option>
                   <option value="streamable-http">streamable-http</option>
@@ -314,12 +384,23 @@ export const McpServersTab: React.FC = () => {
                 <label className="form-field">
                   <span className="form-label">启动命令 (command)</span>
                   <input
+                    ref={commandInputRef}
                     className="form-input"
                     value={command}
-                    onChange={(e) => setCommand(e.target.value)}
+                    onChange={(e) => {
+                      setCommand(e.target.value);
+                      clearFormError("command");
+                    }}
                     placeholder="例如：npx 或 node 或 uvx"
-                    required
+                    aria-required="true"
+                    aria-invalid={Boolean(formErrors.command)}
+                    aria-describedby={formErrors.command ? "mcp-command-error" : undefined}
                   />
+                  {formErrors.command && <span
+                    id="mcp-command-error"
+                    className="form-field-error"
+                    role="alert"
+                  >{formErrors.command}</span>}
                 </label>
 
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
@@ -350,12 +431,23 @@ export const McpServersTab: React.FC = () => {
                 <label className="form-field">
                   <span className="form-label">MCP 服务端点 URL</span>
                   <input
+                    ref={urlInputRef}
                     className="form-input"
                     value={url}
-                    onChange={(e) => setUrl(e.target.value)}
+                    onChange={(e) => {
+                      setUrl(e.target.value);
+                      clearFormError("url");
+                    }}
                     placeholder="http://127.0.0.1:8080/mcp"
-                    required
+                    aria-required="true"
+                    aria-invalid={Boolean(formErrors.url)}
+                    aria-describedby={formErrors.url ? "mcp-url-error" : undefined}
                   />
+                  {formErrors.url && <span
+                    id="mcp-url-error"
+                    className="form-field-error"
+                    role="alert"
+                  >{formErrors.url}</span>}
                 </label>
                 <label className="form-field">
                   <span className="form-label">自定义请求头（可选，每行 Header-Name: Value）</span>

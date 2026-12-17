@@ -575,7 +575,10 @@ export interface WorkbenchContextValue {
   refreshMagpieStatus: (silent?: boolean, force?: boolean) => Promise<MagpieStatusData | null>;
   syncMagpieModels: (input: SyncMagpieInput) => Promise<boolean>;
   mcpServers: McpServer[];
-  upsertMcpServer: (input: UpsertMcpServerInput) => Promise<boolean>;
+  upsertMcpServer: (
+    input: UpsertMcpServerInput,
+    options?: { silent?: boolean }
+  ) => Promise<{ ok: boolean; error?: string }>;
   toggleMcpServer: (id: string, enabled: boolean) => Promise<void>;
   deleteMcpServer: (id: string) => Promise<void>;
   testMcpServer: (id: string) => Promise<TestMcpServerResult | null>;
@@ -4808,7 +4811,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 新增或更新 MCP 服务 */
   const upsertMcpServer = useCallback(
-    async (input: UpsertMcpServerInput): Promise<boolean> => {
+    async (
+      input: UpsertMcpServerInput,
+      options?: { silent?: boolean }
+    ): Promise<{ ok: boolean; error?: string }> => {
       try {
         const saved = await apiClient.upsertMcpServer(input);
         setMcpServers((prev) => {
@@ -4816,12 +4822,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           return exists ? prev.map((s) => (s.id === saved.id ? saved : s)) : [saved, ...prev];
         });
         if (chatEntries.length > 0) setCacheDirty(true);
-        pushToast(`已保存 MCP 服务「${saved.name}」`);
-        return true;
+        if (!options?.silent) pushToast(`已保存 MCP 服务「${saved.name}」`);
+        return { ok: true };
       } catch (err) {
         const msg = err instanceof Error ? err.message : "保存 MCP 服务失败";
-        pushToast(msg, "error");
-        return false;
+        if (!options?.silent) pushToast(msg, "error");
+        return { ok: false, error: msg };
       }
     },
     [chatEntries.length, pushToast]
