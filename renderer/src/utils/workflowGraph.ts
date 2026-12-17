@@ -392,7 +392,7 @@ export function computeWorktreePodBounds(
 export type NodeRuntimeStatus = "idle" | "running" | "waiting" | "done" | "failed";
 
 /** 运行态边视觉状态 */
-export type EdgeRuntimeState = "idle" | "active" | "done" | "loop-active";
+export type EdgeRuntimeState = "idle" | "active" | "waiting" | "done" | "loop-active";
 
 /** 单个节点运行态视觉投影数据 */
 export interface NodeRuntimeVisual {
@@ -1079,25 +1079,52 @@ export function projectWorkflowRunVisuals(
       const allImplFiles = mergeStageFiles(
         run.stages.filter((s) => s.phase === "implementing" || s.phase === "fixing")
       );
+      const mergeCompleted = Math.max(0, run.mergeCompleted ?? 0);
+      const mergeTotal = Math.max(0, run.mergeTotal ?? 0);
+      const mergeProgress = mergeTotal > 0 ? ` · ${Math.min(mergeCompleted, mergeTotal)}/${mergeTotal}` : "";
+      const activeMergeEdge = graph.edges.some(
+        (edge) => edge.to === node.id && Boolean(run.activeEdgeIds?.includes(edge.id))
+      );
       if (nodeFiles.length === 0) nodeFiles = allImplFiles;
       if (run.mode === "review_only" && !run.stages.some(stage => stage.phase === "fixing")) {
+        status = "done";
         subtitle = "仅审测，跳过合并";
-      } else if (run.haltReason === "merge_conflict") {
+      } else if (run.haltReason === "merge_conflict" || run.mergeState === "conflict") {
         status = "failed";
-        subtitle = "合并发生文件冲突";
-      } else if (run.checkpointIds.length > 0 || hasEnteredReview) {
+        subtitle = `合并发生文件冲突${mergeProgress}`;
+      } else if (run.mergeState === "failed") {
+        status = "failed";
+        subtitle = `合并未完成${mergeProgress}`;
+      } else if (run.mergeState === "merging" && runTerminal) {
+        status = "failed";
+        subtitle = `流程中止，合并未完成${mergeProgress}`;
+      } else if (
+        run.mergeState === "merging" &&
+        !runTerminal
+      ) {
+        status = "running";
+        subtitle = `正在合并 Worktree${mergeProgress}`;
+      } else if (run.mergeState === "completed") {
+        status = "done";
+        subtitle =
+          mergeTotal > 0
+            ? `已合并全部 Worktree${mergeProgress}`
+            : "无需合并，改动已在工作区生效";
+        durationText = mergeTotal > 0
+          ? run.checkpointIds[run.checkpointIds.length - 1]?.slice(0, 8) ?? ""
+          : "";
+      } else if (!runTerminal && activeMergeEdge && (run.status === "implementing" || run.status === "fixing")) {
+        // 兼容升级前已经开始、但尚未写入 mergeState 的旧运行。
+        status = "running";
+        subtitle = "正在合并 Worktree…";
+      } else if (hasEnteredReview || run.status === "completed") {
+        // 兼容旧记录：只有流程确实已进入审测，才说明合并阶段已经结束。
         status = "done";
         subtitle =
           run.checkpointIds.length > 0
             ? `已留存 ${run.checkpointIds.length} 个 Checkpoint`
             : "已汇总工作区改动";
         durationText = run.checkpointIds[run.checkpointIds.length - 1]?.slice(0, 8) ?? "";
-      } else if (
-        run.status === "implementing" &&
-        run.currentPhase.toLowerCase().includes("merge")
-      ) {
-        status = "running";
-        subtitle = "正在合并 Worktree…";
       }
       if (!output) {
         output =
@@ -1293,6 +1320,12 @@ export function projectWorkflowRunVisuals(
       .filter(Boolean)
   );
   for (const edge of graph.edges) {
+    const targetVisual = nodeVisuals[edge.to];
+    // 审批等待是一条已阻塞的静态分支，既不是仍在执行，也不能继续播放流转信号。
+    if (targetVisual?.waitingApproval || targetVisual?.status === "waiting") {
+      edgeStates[edge.id] = "waiting";
+      continue;
+    }
     if (edge.kind === "loop") {
       if (activeEdgeSet.has(edge.id)) {
         edgeStates[edge.id] = "loop-active";
@@ -1330,7 +1363,7 @@ export function projectWorkflowRunVisuals(
   if (run.status === "completed" || run.status === "halted" || run.status === "failed" || run.status === "cancelled") {
     for (const edgeId of Object.keys(edgeStates)) {
       if (edgeStates[edgeId] === "active") edgeStates[edgeId] = "done";
-      else if (edgeStates[edgeId] === "loop-active") edgeStates[edgeId] = "idle";
+      else if (edgeStates[edgeId] === "loop-active" || edgeStates[edgeId] === "waiting") edgeStates[edgeId] = "idle";
     }
   }
 
@@ -1425,15 +1458,20 @@ export function computeWorkflowMergeReadiness(
     }
 
     const ratio = total > 0 ? ` · ${ready}/${total}` : "";
+    const mergeTotal = Math.max(0, run.mergeTotal ?? 0);
+    const mergeCompleted = mergeTotal > 0 ? Math.min(mergeTotal, Math.max(0, run.mergeCompleted ?? 0)) : 0;
+    const mergeRatio = mergeTotal > 0 ? ` · ${mergeCompleted}/${mergeTotal}` : ratio;
     const text =
       state === "waiting"
         ? `○ 等待上游${ratio}`
         : state === "running"
-          ? `● 运行中${ratio}`
+          ? `● 合并中${mergeRatio}`
           : state === "done"
             ? `✓ 已完成${ratio}`
             : state === "failed"
-              ? `× 失败${ratio}`
+              ? run.mergeState === "conflict"
+                ? `× 合并冲突${mergeRatio}`
+                : `× 合并失败${mergeRatio}`
               : state === "ready"
                 ? `○ 已就绪${ratio}`
                 : `○ 未触发${ratio}`;
@@ -1441,11 +1479,13 @@ export function computeWorkflowMergeReadiness(
       state === "waiting"
         ? `等待上游依赖${total > 0 ? `，已到位 ${ready}/${total}` : ""}`
         : state === "running"
-          ? "合并验证正在运行"
+          ? `正在合并 Worktree${mergeTotal > 0 ? `，已完成 ${mergeCompleted}/${mergeTotal}` : ""}`
           : state === "done"
             ? "合并验证已完成"
             : state === "failed"
-              ? "合并验证失败"
+              ? run.mergeState === "conflict"
+                ? `合并发生文件冲突${mergeTotal > 0 ? `，已完成 ${mergeCompleted}/${mergeTotal}` : ""}`
+                : "合并验证失败"
               : state === "ready"
                 ? `合并验证依赖已到位，${ready}/${total}`
                 : `合并验证未触发${total > 0 ? `，当前 ${ready}/${total}` : ""}`;

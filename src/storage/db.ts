@@ -171,7 +171,8 @@ const mutableTaskColumns = {
 } as const;
 
 type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'reviewAttempts' | 'stages' | 'checkpointIds' | 'recoveryRecords' | 'planApproval' | 'attachments';
-type WorkflowVisual = Pick<WorkflowRun, 'activeEdgeIds' | 'loopTriggered'>;
+type WorkflowVisual = Pick<WorkflowRun,
+  'activeEdgeIds' | 'loopTriggered' | 'mergeState' | 'mergeCompleted' | 'mergeTotal'>;
 type WorkflowRow = Omit<WorkflowRun, WorkflowJsonKey | keyof WorkflowVisual | 'graphSnapshot'> & Record<WorkflowJsonKey, string> & {
   graphSnapshot: string | null; runtimeVisual: string | null;
 };
@@ -905,13 +906,17 @@ export class Store extends DatabaseConnection {
   createWorkflowRun(input: CreateWorkflowRun) {
     const id = randomUUID();
     const timestamp = now();
-    const { graphSnapshot, activeEdgeIds, loopTriggered } = input;
+    const { graphSnapshot, activeEdgeIds, loopTriggered, mergeState, mergeCompleted, mergeTotal } = input;
+    const runtimeVisual = activeEdgeIds !== undefined || loopTriggered !== undefined ||
+      mergeState !== undefined || mergeCompleted !== undefined || mergeTotal !== undefined
+      ? JSON.stringify({ activeEdgeIds, loopTriggered, mergeState, mergeCompleted, mergeTotal })
+      : null;
     this.run('INSERT INTO workflow_runs (id,session_id,workspace_id,turn_id,mode,prompt,status,current_phase,max_rounds,' +
       'profile_snapshot_json,graph_snapshot_json,attachments_json,runtime_visual_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     id, input.sessionId, input.workspaceId, input.turnId, input.mode, input.prompt, input.status, input.currentPhase,
     input.maxRounds, JSON.stringify(input.profileSnapshot), graphSnapshot ? JSON.stringify(graphSnapshot) : null,
     JSON.stringify(input.attachments ?? []),
-    activeEdgeIds !== undefined || loopTriggered !== undefined ? JSON.stringify({ activeEdgeIds, loopTriggered }) : null, timestamp, timestamp);
+    runtimeVisual, timestamp, timestamp);
     return this.workflowRun(id);
   }
 
@@ -964,16 +969,19 @@ export class Store extends DatabaseConnection {
     });
   }
 
-  updateWorkflowRun(id: string, { activeEdgeIds, loopTriggered, ...patch }: WorkflowRunPatch) {
+  updateWorkflowRun(id: string, {
+    activeEdgeIds, loopTriggered, mergeState, mergeCompleted, mergeTotal, ...patch
+  }: WorkflowRunPatch) {
     const keys = (Object.keys(mutableWorkflowColumns) as (keyof typeof patch)[]).filter(key => patch[key] !== undefined);
     const setters = keys.map(key => mutableWorkflowColumns[key] + '=?');
     const values: SQLInputValue[] = keys.map(key => {
       const value = patch[key]!;
       return (Array.isArray(value) || key === 'profileSnapshot' || key === 'planApproval' ? JSON.stringify(value) : value) as SQLInputValue;
     });
-    if (activeEdgeIds !== undefined || loopTriggered !== undefined) {
+    if (activeEdgeIds !== undefined || loopTriggered !== undefined ||
+      mergeState !== undefined || mergeCompleted !== undefined || mergeTotal !== undefined) {
       setters.push("runtime_visual_json=json_patch(COALESCE(runtime_visual_json,'{}'), ?)");
-      values.push(JSON.stringify({ activeEdgeIds, loopTriggered }));
+      values.push(JSON.stringify({ activeEdgeIds, loopTriggered, mergeState, mergeCompleted, mergeTotal }));
     }
     if (setters.length) {
       this.run('UPDATE workflow_runs SET ' + setters.join(',') + ',revision=revision+1,updated_at=? WHERE id=?', ...values, now(), id);

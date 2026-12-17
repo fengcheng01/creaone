@@ -682,6 +682,17 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--accent)" />
             </marker>
             <marker
+              id="studio-arrow-waiting"
+              viewBox="0 0 10 10"
+              refX="8"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--amber)" />
+            </marker>
+            <marker
               id="studio-arrow-done"
               viewBox="0 0 10 10"
               refX="8"
@@ -728,6 +739,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
             const isLoopFlow = rtState === "loop-active";
             const isActiveFlow = rtState === "active";
+            const isWaitingFlow = rtState === "waiting";
             const isDoneFlow = rtState === "done";
 
             const cls = [
@@ -739,9 +751,11 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                 ? "loop-flow"
                 : isActiveFlow
                   ? "active-flow"
-                  : isDoneFlow
-                    ? "done-flow"
-                    : ""
+                  : isWaitingFlow
+                    ? "waiting-flow"
+                    : isDoneFlow
+                      ? "done-flow"
+                      : ""
             ]
               .filter(Boolean)
               .join(" ");
@@ -751,9 +765,11 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
                 ? "url(#studio-arrow-loop)"
                 : isActiveFlow
                   ? "url(#studio-arrow-active)"
-                  : isDoneFlow
-                    ? "url(#studio-arrow-runtime-done)"
-                    : "url(#studio-arrow-normal)"
+                  : isWaitingFlow
+                    ? "url(#studio-arrow-waiting)"
+                    : isDoneFlow
+                      ? "url(#studio-arrow-runtime-done)"
+                      : "url(#studio-arrow-normal)"
               : edge.kind === "loop"
                 ? "url(#studio-arrow-loop)"
                 : isActiveFlow || isSelected

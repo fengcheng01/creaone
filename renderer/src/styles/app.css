@@ -8289,6 +8289,14 @@ svg.studio-edge-layer {
   animation: none;
 }
 
+.studio-canvas-viewport.is-runtime .studio-edge-path.runtime-waiting {
+  stroke: var(--amber);
+  stroke-width: 2.4px;
+  stroke-dasharray: none;
+  opacity: 0.92;
+  animation: none;
+}
+
 .studio-canvas-viewport.is-runtime .studio-edge-path.runtime-loop-active {
   stroke: var(--red);
   stroke-width: 2.8px;
@@ -8297,7 +8305,7 @@ svg.studio-edge-layer {
   animation: none;
 }
 
-.studio-canvas-viewport.is-runtime .studio-edge-path.selected:not(.runtime-active):not(.runtime-loop-active) {
+.studio-canvas-viewport.is-runtime .studio-edge-path.selected:not(.runtime-active):not(.runtime-loop-active):not(.runtime-waiting) {
   stroke: var(--text-secondary);
   stroke-width: 3px;
 }

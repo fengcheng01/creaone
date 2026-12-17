@@ -630,10 +630,56 @@ test('并行改动冲突时保留已合并的检查点并清理其余工作树',
   assert.equal(stopped.status, 'halted', stopped.errorMessage);
   assert.equal(stopped.haltReason, 'merge_conflict');
   assert.equal(stopped.checkpointIds.length, 1);
+  assert.equal(stopped.mergeState, 'conflict');
+  assert.equal(stopped.mergeCompleted, 1);
+  assert.equal(stopped.mergeTotal, 2);
   assert.equal(readFileSync(join(f.root, 'shared.txt'), 'utf8'), '前端改动');
   const { data: tasks } = await f.api(f.path + '/tasks');
   assert.equal(tasks.find(task => task.role === 'backend').status, 'discarded');
   assert.ok(tasks.every(task => !task.worktreePath || !existsSync(task.worktreePath)));
+});
+
+test('首个 Worktree 合并后保持合并中，全部完成后才进入已完成', { timeout: 60_000 }, async t => {
+  const originalMerge = GitWorktrees.prototype.mergeWorktree;
+  const secondMergeStarted = Promise.withResolvers();
+  const releaseSecondMerge = Promise.withResolvers();
+  let mergeCalls = 0;
+  t.mock.method(GitWorktrees.prototype, 'mergeWorktree', async function (...args) {
+    mergeCalls += 1;
+    if (mergeCalls === 2) {
+      secondMergeStarted.resolve();
+      await releaseSecondMerge.promise;
+    }
+    return originalMerge.apply(this, args);
+  });
+  const f = await fixture(t, ({ task }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/')) {
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '实现结果',
+      }]];
+    }
+    if (task.startsWith('[reviewing/')) return review();
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: true });
+  const started = await f.launch('确认合并进行态');
+  assert.equal(started.code, 0, started.message);
+
+  await secondMergeStarted.promise;
+  const merging = await f.latest(run => run.id === started.data.id &&
+    run.mergeState === 'merging' && run.mergeCompleted === 1);
+  assert.equal(merging.mergeTotal, 2);
+  assert.equal(merging.checkpointIds.length, 1);
+  assert.equal(merging.status, 'implementing');
+
+  releaseSecondMerge.resolve();
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  assert.equal(completed.mergeState, 'completed');
+  assert.equal(completed.mergeCompleted, 2);
+  assert.equal(completed.mergeTotal, 2);
 });
 
 test('工作树合并遇到非冲突错误时报告真实原因', { timeout: 30000 }, async t => {
@@ -646,6 +692,7 @@ test('工作树合并遇到非冲突错误时报告真实原因', { timeout: 300
   const stopped = await f.latest(terminal);
   assert.equal(stopped.status, 'failed');
   assert.equal(stopped.haltReason, null);
+  assert.equal(stopped.mergeState, 'failed');
   assert.equal(stopped.errorMessage, reason);
 });
 

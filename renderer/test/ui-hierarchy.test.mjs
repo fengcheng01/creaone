@@ -68,6 +68,12 @@ test("运行视图用单次流转信号替换无限虚线，并尊重减少动�
   )?.[0] ?? "";
   assert.match(runtimeActive, /animation: none;/);
   assert.match(runtimeActive, /stroke: var\(--accent\)/);
+  const runtimeWaiting = appCss.match(
+    /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-waiting \{[\s\S]*?\}/
+  )?.[0] ?? "";
+  assert.match(runtimeWaiting, /animation: none;/);
+  assert.match(runtimeWaiting, /stroke: var\(--amber\)/);
+  assert.match(graph, /studio-arrow-waiting/);
   assert.match(appCss, /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-done[\s\S]*?stroke: var\(--text-muted\)/);
   assert.match(appCss, /\.studio-canvas-viewport\.is-runtime \.studio-edge-path\.runtime-idle[\s\S]*?stroke-dasharray: 5 5/);
 });

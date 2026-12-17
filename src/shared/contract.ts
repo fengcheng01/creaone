@@ -846,6 +846,10 @@ export interface WorkflowRun {
   graphSnapshot?: WorkflowGraphRecord;
   activeEdgeIds?: string[];
   loopTriggered?: boolean;
+  /** Worktree 合并是独立的后端状态，不能由节点就绪数或首个 Checkpoint 推断。 */
+  mergeState?: 'idle' | 'merging' | 'completed' | 'conflict' | 'failed';
+  mergeCompleted?: number;
+  mergeTotal?: number;
   recoveryRecords?: WorkflowRecoveryRecord[];
   /** 每次持久化更新递增；实时增量据此发现断档并回源完整快照。 */
   revision?: number;

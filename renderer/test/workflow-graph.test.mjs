@@ -191,7 +191,7 @@ test("运行态状态投影：门禁挂起、Worktree 并行亮绿、回跳流�
   const awaitingProj = projectWorkflowRunVisuals(awaitingRun, graph);
   assert.equal(awaitingProj.nodeVisuals["n-plan"].status, "done");
   assert.equal(awaitingProj.nodeVisuals["n-gate"].status, "waiting");
-  assert.equal(awaitingProj.edgeStates["e1"], "active");
+  assert.equal(awaitingProj.edgeStates["e1"], "waiting");
   assert.equal(awaitingProj.worktreePodActive, false);
   assert.equal(awaitingProj.sortedMonitorNodes[0].node.id, "n-gate");
 
@@ -758,7 +758,12 @@ test("运行态实时活动提取：running/completed 工具轨迹、流式输�
   assert.equal(proj.nodeVisuals["n-be"].subtitle, "⏳ 等待审批：npm test");
   assert.equal(proj.nodeVisuals["n-be"].durationText, "24s");
   assert.equal(proj.nodeVisuals["n-be"].liveStepCount, 2);
+  assert.equal(proj.edgeStates["e2"], "active", "未阻塞的前端分支继续使用执行态");
+  assert.equal(proj.edgeStates["e3"], "waiting", "后端分支等待审批时改为静态琥珀色");
   assert.equal(proj.sortedMonitorNodes[0].node.id, "n-be");
+
+  const resumed = projectWorkflowRunVisuals(parallelRun, graph, { nowMs, pendingApprovals: [] });
+  assert.equal(resumed.edgeStates["e3"], "active", "批准解除阻塞后恢复执行态");
 });
 
 test("节点状态只跟随自己的当前阶段，不因整轮仍在实现或返工而常亮", () => {
@@ -1145,7 +1150,7 @@ test("合并就绪度只读取真实依赖与节点状态，审批等待不提�
     }
   )["n-merge"];
   assert.equal(actuallyRunning.state, "running");
-  assert.equal(actuallyRunning.text, "● 运行中 · 2/2");
+  assert.equal(actuallyRunning.text, "● 合并中 · 2/2");
 
   // 返工轮仍有上一轮 checkpoint 时，不得把旧的 merge done 当成当前轮验证完成。
   const reworkReady = computeWorkflowMergeReadiness(
@@ -1173,6 +1178,116 @@ test("合并就绪度只读取真实依赖与节点状态，审批等待不提�
     }
   )["n-merge"];
   assert.deepEqual([backendOnly.ready, backendOnly.total], [1, 1]);
+});
+
+test("Worktree 合并读取显式进度，首个 Checkpoint 或 2/2 都不得冒充全部完成", () => {
+  const graph = buildDefaultStandardGraphElements();
+  const stage = (role, nodeId) => ({
+    id: `stage-${role}`,
+    phase: "implementing",
+    role,
+    round: 1,
+    harnessId: "creaone-native",
+    modelId: "primary",
+    nodeId,
+    status: "completed",
+    summary: "实现完成"
+  });
+  const base = createSampleRun({
+    status: "implementing",
+    currentPhase: "implementing",
+    activeEdgeIds: ["e4", "e5"],
+    checkpointIds: ["checkpoint-first"],
+    mergeState: "merging",
+    mergeCompleted: 1,
+    mergeTotal: 2,
+    stages: [stage("frontend", "n-fe"), stage("backend", "n-be")]
+  });
+
+  const merging = projectWorkflowRunVisuals(base, graph);
+  assert.equal(merging.nodeVisuals["n-merge"].status, "running");
+  assert.match(merging.nodeVisuals["n-merge"].subtitle, /1\/2/u);
+  assert.equal(merging.edgeStates["e4"], "active");
+  assert.equal(merging.edgeStates["e5"], "active");
+  const readiness = computeWorkflowMergeReadiness(base, graph, merging)["n-merge"];
+  assert.equal(readiness.state, "running");
+  assert.equal(readiness.text, "● 合并中 · 1/2");
+  assert.deepEqual(
+    collectWorkflowFlowTokens(base, graph, merging).map((item) => item.edgeId).sort(),
+    ["e4", "e5"]
+  );
+
+  const completed = projectWorkflowRunVisuals({
+    ...base,
+    checkpointIds: ["checkpoint-first", "checkpoint-second"],
+    mergeState: "completed",
+    mergeCompleted: 2,
+    mergeTotal: 2,
+    activeEdgeIds: []
+  }, graph);
+  assert.equal(completed.nodeVisuals["n-merge"].status, "done");
+  assert.match(completed.nodeVisuals["n-merge"].subtitle, /2\/2/u);
+  assert.equal(
+    computeWorkflowMergeReadiness(
+      { ...base, mergeState: "completed", mergeCompleted: 2, mergeTotal: 2 },
+      graph,
+      completed
+    )["n-merge"].state,
+    "done"
+  );
+
+  const conflict = projectWorkflowRunVisuals({
+    ...base,
+    status: "halted",
+    haltReason: "merge_conflict",
+    mergeState: "conflict",
+    mergeCompleted: 1,
+    mergeTotal: 2,
+    activeEdgeIds: []
+  }, graph);
+  assert.equal(conflict.nodeVisuals["n-merge"].status, "failed");
+  assert.match(conflict.nodeVisuals["n-merge"].subtitle, /1\/2/u);
+  assert.match(
+    computeWorkflowMergeReadiness({
+      ...base,
+      status: "halted",
+      haltReason: "merge_conflict",
+      mergeState: "conflict",
+      mergeCompleted: 1,
+      mergeTotal: 2
+    }, graph, conflict)["n-merge"].text,
+    /合并冲突/u
+  );
+
+  // 升级前在合并中的运行只在存在指向合并节点的活动边时推断为运行中。
+  const legacyMerging = projectWorkflowRunVisuals({
+    ...base,
+    mergeState: undefined,
+    mergeCompleted: undefined,
+    mergeTotal: undefined,
+    activeEdgeIds: ["e4"]
+  }, graph);
+  assert.equal(legacyMerging.nodeVisuals["n-merge"].status, "running");
+
+  // 只有首个 Checkpoint 而没有合并活动边或审测记录时，只能显示依赖已就绪。
+  const legacyCheckpointOnly = projectWorkflowRunVisuals({
+    ...base,
+    mergeState: undefined,
+    mergeCompleted: undefined,
+    mergeTotal: undefined,
+    activeEdgeIds: []
+  }, graph);
+  assert.equal(legacyCheckpointOnly.nodeVisuals["n-merge"].status, "idle");
+  assert.equal(
+    computeWorkflowMergeReadiness({
+      ...base,
+      mergeState: undefined,
+      mergeCompleted: undefined,
+      mergeTotal: undefined,
+      activeEdgeIds: []
+    }, graph, legacyCheckpointOnly)["n-merge"].state,
+    "ready"
+  );
 });
 
 test("流转信号只在实际返工开始时触发一次，审批、重渲染和终态不补播", () => {

@@ -1693,6 +1693,8 @@ export class WorkflowPipelineEngine {
   private async implementGroup(execution: Execution, phase: 'implementing' | 'fixing', roles: ImplementationRole[],
     isolated: boolean, issues: WorkflowReviewIssue[], upstream?: ImplementationRole) {
     const run = execution.run;
+    // 新一轮编码或返工尚未产生可合并的工作树，不能沿用上一轮的完成状态。
+    this.update(execution, { mergeState: 'idle', mergeCompleted: 0, mergeTotal: 0 });
     // 单角色失败不再立即中止整条流水线：每个角色最多自动重试 1 次，仍失败则仅标记该阶段失败并继续推进审测/返工。
     const retryHint = (error: unknown) => {
       const detail = error instanceof EmptyImplementationOutput ? error.detail : apiError(error).message;
@@ -1731,6 +1733,7 @@ export class WorkflowPipelineEngine {
     };
     const failures: unknown[] = [];
     let succeeded = 0;
+    let completedMergeTasks = 0;
     const tasks: AgentTaskRecord[] = [];
     if (!isolated) {
       // 顺序实现：某角色失败不阻断其余角色，交由审测/返工继续处理。
@@ -1752,10 +1755,17 @@ export class WorkflowPipelineEngine {
         else if (result.status === 'rejected') failures.push(result.reason);
       }
       const mergeTasks = tasks.filter(task => task.worktreePath && task.files.length);
+      completedMergeTasks = mergeTasks.length;
       if (mergeTasks.length) {
         const from = roles.filter(role => mergeTasks.some(task => task.role === role)).map(role => roleNodeId(run, role));
-        this.update(execution, { activeEdgeIds: edgeIds(run, 'normal', from, [controlNodeId(run, 'merge')]) });
+        this.update(execution, {
+          activeEdgeIds: edgeIds(run, 'normal', from, [controlNodeId(run, 'merge')]),
+          mergeState: 'merging',
+          mergeCompleted: 0,
+          mergeTotal: mergeTasks.length,
+        });
       }
+      let mergedCount = 0;
       for (const task of mergeTasks) {
         execution.controller.signal.throwIfAborted();
         let merged;
@@ -1764,10 +1774,28 @@ export class WorkflowPipelineEngine {
         } catch (error) {
           execution.controller.signal.throwIfAborted();
           const problem = apiError(error);
-          if (problem.code !== 40901) throw problem;
+          if (problem.code !== 40901) {
+            this.update(execution, {
+              mergeState: 'failed',
+              mergeCompleted: mergedCount,
+              mergeTotal: mergeTasks.length,
+            });
+            throw problem;
+          }
+          this.update(execution, {
+            mergeState: 'conflict',
+            mergeCompleted: mergedCount,
+            mergeTotal: mergeTasks.length,
+          });
           return { status: 'halted', haltReason: 'merge_conflict', errorMessage: problem.message } satisfies RunEnd;
         }
-        if (merged.checkpointId) this.update(execution, { checkpointIds: [...execution.run.checkpointIds, merged.checkpointId] });
+        mergedCount += 1;
+        this.update(execution, {
+          ...(merged.checkpointId && { checkpointIds: [...execution.run.checkpointIds, merged.checkpointId] }),
+          mergeState: 'merging',
+          mergeCompleted: mergedCount,
+          mergeTotal: mergeTasks.length,
+        });
         const stage = execution.run.stages.find(item => item.taskId === task.id);
         if (stage) {
           const fileFingerprints = await captureFileFingerprints(
@@ -1775,6 +1803,17 @@ export class WorkflowPipelineEngine {
           this.updateStage(execution, stage.id, { changeApplied: true, fileFingerprints });
         }
       }
+      if (mergeTasks.length) {
+        this.update(execution, {
+          mergeState: 'completed',
+          mergeCompleted: mergeTasks.length,
+          mergeTotal: mergeTasks.length,
+        });
+      }
+    }
+    if (succeeded > 0 && completedMergeTasks === 0) {
+      // 未启用隔离时不创建 Worktree，编码结果直接留在工作区。
+      this.update(execution, { mergeState: 'completed', mergeCompleted: 0, mergeTotal: 0 });
     }
     // 所有参与角色均未成功产出时，直接以首个错误判定失败，避免「实现全失败却被审测放行」而误报完成。
     if (succeeded === 0 && failures.length > 0) throw failures[0];
