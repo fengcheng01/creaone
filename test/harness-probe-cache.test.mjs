@@ -111,7 +111,7 @@ test('引擎实时上报的上下文窗口写入探测缓存并在复检后保�
   assert.equal(reconfigured.models.find(model => model.id === 'group/routed'), undefined);
 });
 
-test('刷新引擎列表不会把实时上报的上下文窗口刷回探测旧值', async () => {
+test('刷新引擎列表复用新鲜缓存并保留实时上报的上下文窗口', async () => {
   const { records, cache } = memoryProbeCache();
   let calls = 0;
   const registry = new HarnessRegistry(
@@ -130,11 +130,15 @@ test('刷新引擎列表不会把实时上报的上下文窗口刷回探测旧�
   registry.rememberContextWindow('fake-agent', 'fake-model', 1_000_000);
 
   const refreshed = await registry.listFresh();
-  assert.equal(calls, 2, '刷新列表必须发起新一轮探测');
+  assert.equal(calls, 1, '缓存新鲜时刷新列表不应重新探测');
   assert.equal(refreshed[0].models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
   assert.equal(records.get('fake-agent').info.models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
   assert.equal(records.get('fake-agent').reportedContextWindows['fake-model'], 1_000_000);
   assert.equal(registry.modelContextWindow('fake-agent', 'fake-model').tokens, 1_000_000);
+
+  const explicit = await registry.probe('fake-agent', true);
+  assert.equal(calls, 2, '显式重新探测必须发起新一轮探测');
+  assert.equal(explicit.models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
 
   const reopened = new HarnessRegistry(
     [fakeAdapter(async () => {
@@ -150,6 +154,41 @@ test('刷新引擎列表不会把实时上报的上下文窗口刷回探测旧�
   const reopenedRefresh = await reopened.probe('fake-agent', true);
   assert.equal(reopenedRefresh.models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
   assert.equal(reopened.modelContextWindow('fake-agent', 'fake-model').tokens, 1_000_000);
+});
+
+test('连续普通刷新只探测一次，过期刷新共用正在进行的探测', async () => {
+  const { records, cache } = memoryProbeCache();
+  let calls = 0;
+  let pending;
+  const registry = new HarnessRegistry(
+    [fakeAdapter(async () => {
+      calls++;
+      return pending ? pending.promise : harnessInfo(`${calls}.0.0`);
+    })],
+    () => ({}),
+    { probeCache: cache },
+  );
+
+  assert.equal((await registry.list())[0].version, '1.0.0');
+  assert.equal((await registry.listFresh())[0].version, '1.0.0');
+  assert.equal((await registry.listFresh())[0].version, '1.0.0');
+  assert.equal(calls, 1, '连续普通刷新应复用同一份新鲜缓存');
+
+  records.get('fake-agent').info.checkedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+  pending = Promise.withResolvers();
+  const duringRecheck = await registry.list();
+  assert.equal(duringRecheck[0].version, '1.0.0');
+  assert.equal(calls, 2, '过期缓存应启动一次后台复检');
+
+  const refreshed = Promise.all([registry.listFresh(), registry.listFresh()]);
+  await delay(0);
+  assert.equal(calls, 2, '过期刷新应共用正在进行的复检');
+  pending.resolve(harnessInfo('2.0.0'));
+  assert.deepEqual((await refreshed).map(([info]) => info.version), ['2.0.0', '2.0.0']);
+
+  pending = undefined;
+  assert.equal((await registry.probe('fake-agent', true)).version, '3.0.0');
+  assert.equal(calls, 3, '显式重新探测可以绕过新鲜缓存');
 });
 
 test('升级前缓存里已写回的上下文窗口按实时值迁移，不被首次刷新覆盖', async () => {

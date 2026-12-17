@@ -42,6 +42,11 @@ export class HarnessRegistry {
   private readonly installing = new Set<HarnessId>();
   private readonly adapters: Map<HarnessId, HarnessAdapter>;
   private readonly cache = new Map<HarnessId, Promise<HarnessInfo>>();
+  private readonly activeProbes = new Map<HarnessId, {
+    promise: Promise<HarnessInfo>;
+    adapter: HarnessAdapter;
+    fingerprint: string;
+  }>();
   private readonly contextWindows = new Map<HarnessId, {
     fingerprint: string;
     defaultModel: string;
@@ -188,8 +193,15 @@ export class HarnessRegistry {
   inspect(id: HarnessId): Promise<HarnessInfo> {
     const cached = this.persisted(id);
     if (!cached) return this.probe(id);
-    if (this.isStale(cached) && !this.cache.has(id)) void this.probe(id, true).catch(() => {});
+    if (this.isStale(cached) && !this.currentProbe(id)) void this.probe(id, true).catch(() => {});
     return Promise.resolve(cached);
+  }
+
+  private currentProbe(id: HarnessId, adapter = this.lookup(id), fingerprint?: string) {
+    const active = this.activeProbes.get(id);
+    if (!active || active.adapter !== adapter) return;
+    const currentFingerprint = fingerprint ?? this.cacheFingerprint(id, this.configFor(id));
+    return active.fingerprint === currentFingerprint ? active.promise : undefined;
   }
 
   probe(id: HarnessId, force = false): Promise<HarnessInfo> {
@@ -233,7 +245,11 @@ export class HarnessRegistry {
         return enriched;
       });
     this.cache.set(id, pending);
-    void pending.catch(() => {
+    this.activeProbes.set(id, { promise: pending, adapter, fingerprint });
+    void pending.then(() => {
+      if (this.activeProbes.get(id)?.promise === pending) this.activeProbes.delete(id);
+    }, () => {
+      if (this.activeProbes.get(id)?.promise === pending) this.activeProbes.delete(id);
       if (this.cache.get(id) === pending) this.cache.delete(id);
     });
     return pending;
@@ -333,7 +349,10 @@ export class HarnessRegistry {
   listFresh() {
     return Promise.all([...this.adapters.keys()].map(id => {
       const cached = this.persisted(id);
-      return cached && !this.isStale(cached) && !this.cache.has(id) ? cached : this.probe(id, true);
+      if (cached && !this.isStale(cached)) return Promise.resolve(cached);
+      const adapter = this.lookup(id);
+      const fingerprint = this.cacheFingerprint(id, this.configFor(id));
+      return this.currentProbe(id, adapter, fingerprint) ?? this.probe(id, true);
     }));
   }
 
