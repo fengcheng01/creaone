@@ -1618,3 +1618,11 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [回归](../test/workflow-pipeline.test.mjs)使用本地模拟 Agent 覆盖后端返工后旧前端复核不能放行，以及新一轮重新确认后可以交付。[项目动作回归](../test/project-actions.test.mjs)覆盖缺依赖不启动脚本、补齐依赖后执行、`npm ci` 命令与 lockfile 摘要；[授权回归](../test/worker-approval.test.mjs)确认只选择 test 时不会生成 `npm_ci` 授权。[趋势回归](../renderer/test/workflow-diagnosis.test.mjs)使用一条已核验、一条依据缺口和一条历史未核验记录，确认中位数只采用已核验样本。
 
 后端的 `641` 项测试中 `637` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `255` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和差异检查均通过。macOS 额外使用临时项目与真实本机 Node/npm 完成 `REAL_NPM_PREFLIGHT_PASS`，确认缺少依赖时不执行脚本，补齐依赖后 `npm run test` 成功，独立的 `npm ci` 成功完成。本轮使用本地模拟 Agent 验证返工门禁，没有调用真实 Codex、Claude Code 或 ACP 回合，也没有进行 Windows 桌面实机测试。
+
+## 2026-12-17 发布冒烟订阅顺序
+
+- 发布审查指出的竞态成立。模拟模型可能在消息提交接口返回前就完成轮次，验证脚本原先先发送消息、后连接 SSE，因此可能漏掉完成事件，只收到心跳并最终超时。同类的扩展验证轮次和主流程审批写入两处入口都已修复，不只修改审查举例的单一位置。
+- [运行时冒烟脚本](../scripts/verify-smoke.mjs)新增 `subscribeBeforeSend()`，先确认 `/stream` 返回 200 并取得可读事件流，再调用消息提交接口。调用方仍拿到消息响应和同一个事件流，原有断言与超时边界保持不变。
+- [顺序回归](../test/verify-smoke-order.test.mjs)使用真实本地 HTTP 服务模拟快速轮次：服务端在收到消息后立即发送 `turn_completed` 并结束事件流，测试同时断言 `/stream` 已先建立、消息响应成功且完成事件没有丢失。完整 `npm run verify:smoke` 连续通过 3 次，原先偶发超时的“本地模型跑通 HTTP”用例也单独通过。
+
+后端的 `642` 项测试中 `638` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `256` 项全部通过。Lint、前后端类型检查、生产构建、运行时冒烟和差异检查均通过。本轮修复的是发布验证脚本的订阅时序，没有改变运行时消息协议、SSE 持久化或产品轮次执行；验证使用本地模拟模型，没有调用真实外部 Agent，也没有进行 Windows 桌面或正式安装包实测。

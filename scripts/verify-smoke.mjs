@@ -30,6 +30,15 @@ export async function* stream(response) {
   }
 }
 
+/** 快速模拟模型可能在消息 POST 返回前结束轮次，验证脚本必须先拿到 SSE 响应再发送。 */
+export async function subscribeBeforeSend(openStream, send) {
+  const response = await openStream();
+  assert.equal(response.status, 200);
+  const frames = stream(response);
+  const sent = await send();
+  return { sent, frames };
+}
+
 async function verifyScenesAndAgent({ api, raw, fake, workspace }) {
   const builtin = await api('/scenes');
   assert.equal(builtin.filter(scene => scene.isBuiltin).length, 4);
@@ -195,12 +204,14 @@ async function verifyExtensions({ api, raw, fake, temp, workspace, endpoint, tok
 
   const session = await api('/sessions', 'POST', { workspaceId: 'personal', title: '扩展验证' });
   async function runTurn(content, options = {}, onApproval) {
-    const { turnId } = await api(`/sessions/${session.id}/messages`, 'POST', { content, ...options });
-    const response = await fetch(`${endpoint}/sessions/${session.id}/stream`, {
-      headers: { Authorization: `Bearer ${token}` }, signal: timeout,
-    });
+    const { sent: { turnId }, frames } = await subscribeBeforeSend(
+      () => fetch(`${endpoint}/sessions/${session.id}/stream`, {
+        headers: { Authorization: `Bearer ${token}` }, signal: timeout,
+      }),
+      () => api(`/sessions/${session.id}/messages`, 'POST', { content, ...options }),
+    );
     const events = [];
-    for await (const frame of stream(response)) {
+    for await (const frame of frames) {
       const { type, data } = frame;
       if (data.turnId !== turnId) continue;
       events.push(frame);
@@ -412,12 +423,14 @@ export async function verifySmoke() {
     const pinnedMemory = await api('/memories/' + memory.id, 'PATCH', { title: '常驻约定', pinned: true });
     assert.deepEqual(pinnedMemory, { ...memory, title: '常驻约定', pinned: true, updatedAt: pinnedMemory.updatedAt });
     assert.equal((await api('/memories?workspaceId=' + workspace.id))[0].title, '常驻约定');
-    const { turnId, accepted } = await api('/sessions/' + id + '/messages', 'POST', { content: '请验证写入', skillIds: [skill.id] });
+    const { sent: { turnId, accepted }, frames: live } = await subscribeBeforeSend(
+      () => fetch(endpoint + '/sessions/' + id + '/stream', {
+        headers: { Authorization: 'Bearer ' + token },
+        signal: AbortSignal.any([timeout, subscription.signal]),
+      }),
+      () => api('/sessions/' + id + '/messages', 'POST', { content: '请验证写入', skillIds: [skill.id] }),
+    );
     assert.equal(accepted, true);
-    const response = await fetch(endpoint + '/sessions/' + id + '/stream', {
-      headers: { Authorization: 'Bearer ' + token },
-      signal: AbortSignal.any([timeout, subscription.signal]),
-    });
     stage = '处理 L2/L3 审批并等待会话标题';
     let completed = false;
     let snapshotId;
@@ -426,7 +439,6 @@ export async function verifySmoke() {
     let stats;
     let liveMetrics = false;
     const risks = [];
-    const live = stream(response);
     for await (const { type, data } of live) {
       if (type === 'turn_error') assert.fail(JSON.stringify(data));
       if (type === 'turn_started') started = data.turnId === turnId;
