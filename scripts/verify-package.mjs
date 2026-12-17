@@ -10,7 +10,7 @@ const builderRequire = createRequire(require.resolve('app-builder-lib'));
 const { listPackage, statFile } = builderRequire('@electron/asar');
 const archive = join(resources, 'app.asar');
 const paths = listPackage(archive).map(path => path.replaceAll('\\', '/'));
-for (const file of ['assets/brand/trayTemplate.png', 'assets/brand/trayTemplate@2x.png', 'assets/brand/tray.png',
+for (const file of ['assets/brand/trayTemplate.png', 'assets/brand/trayTemplate@2x.png', 'assets/brand/tray.png', 'assets/brand/tray-win.ico',
   'electron/dist/electron/main.js', 'electron/dist/electron/preload.cjs',
   'electron/dist/src/storage/database-worker.js', 'electron/dist/src/storage/log-search.js',
   'electron/dist/src/storage/artifact-bytes.js', 'electron/dist/src/storage/artifact-text.js', 'electron/dist/src/storage/json-segments.js', 'renderer/dist/index.html']) {

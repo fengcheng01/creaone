@@ -647,7 +647,7 @@ Mac arm64 打包版使用隔离的项目和会话。两份测试工作簿检出 
 - [执行规则](../common/workflow-routing.ts)按标准七节点的角色解析连线。可单向指定前后端实现依赖、分别关闭前后端返工、设置规划修订次数与审测轮次。保存、激活、启动时校验依赖和受限回跳。旧图的展示线不自动参与调度。
 - [运行时](../src/runtime/workflow-pipeline.ts)在依赖方完成工作树合并后才派发下游任务。规则随启动快照冻结，继续运行时仍按原规则分配问题。仅审测模式下，禁用的返工分支不再要求对应引擎可用。工具权限仍由原阶段控制。
 - [试运行](../renderer/src/components/studio/ExecutionRules.tsx)和真实调度共用实现分组及问题归属判断。模拟结果用于检查路径，不能预测模型的具体输出、工具执行或 Git 合并结果。当前只支持标准节点与预设条件，不执行任意脚本或任意新增节点。
-- [纸燕图标](../assets/brand/creaone.svg)为可编辑矢量母版，使用 [图标生成脚本](../scripts/generate-icons.mjs)生成 512 px PNG、7 档 Windows ICO、彩色托盘及 macOS 单色模板。标题栏与会话头像共用应用图标。
+- [纸燕图标](../assets/brand/creaone.svg)为可编辑矢量母版，使用 [图标生成脚本](../scripts/generate-icons.mjs)生成 512 px PNG、9 档 Windows 应用 ICO、Windows 独立托盘 ICO、彩色托盘及 macOS 单色模板。Windows 任务栏的 16–40 px 档收紧留白并放大纸燕，48 px 以上保持原始造型。标题栏与会话头像共用应用图标。
 
 ### 自定义只读专项审查与执行依据
 

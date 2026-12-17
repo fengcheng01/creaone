@@ -709,7 +709,8 @@ function setupIpc() {
 }
 
 function trayIcon() {
-  const file = process.platform === 'darwin' ? 'trayTemplate.png' : 'tray.png';
+  const file = process.platform === 'darwin' ? 'trayTemplate.png'
+    : process.platform === 'win32' ? 'tray-win.ico' : 'tray.png';
   const icon = nativeImage.createFromPath(join(app.getAppPath(), 'assets', 'brand', file));
   if (process.platform === 'darwin') icon.setTemplateImage(true);
   return icon;
