@@ -50,6 +50,32 @@ test('产物按会话授权，支持反斜线和中文，安装包只返回元�
   assert.equal((await inspectDeliverable(file('binary.md'))).text, undefined);
 });
 
+test('回复只写裸文件名时按本会话记录定位子目录，同名冲突时不猜测', t => {
+  const { root, home, store, file, id } = fixture(t);
+  const snapshots = new Snapshots(store, home);
+  mkdirSync(join(root, 'web', 'nested'), { recursive: true });
+  writeFileSync(join(root, 'web', 'nested', 'PFD_Edit.html'), '<html></html>');
+  snapshots.write(id, 'edit', root, 'web/nested/PFD_Edit.html', '<html></html>');
+  store.append(id, 'assistant', 'assistant_message', { turnId: 'edit', content: '修复 `PFD_Edit.html`' });
+  assert.equal(file('PFD_Edit.html').target, join(root, 'web', 'nested', 'PFD_Edit.html'));
+
+  writeFileSync(join(root, 'root.txt'), 'root');
+  mkdirSync(join(root, 'other'));
+  writeFileSync(join(root, 'other', 'root.txt'), 'nested');
+  snapshots.write(id, 'other', root, 'other/root.txt', 'nested');
+  assert.equal(file('root.txt').target, join(root, 'root.txt'));
+
+  mkdirSync(join(root, 'one'));
+  mkdirSync(join(root, 'two'));
+  for (const directory of ['one', 'two']) {
+    const path = `${directory}/report.txt`;
+    writeFileSync(join(root, path), directory);
+    snapshots.write(id, directory, root, path, directory);
+  }
+  assert.throws(() => file('report.txt'), error => error?.code === 40901 && /多个同名文件/u.test(error.message));
+  assert.throws(() => file('missing/report.txt'), { code: 40401 });
+});
+
 test('拒绝越界、运行时、设备、链接、目录与其他会话的导出文件', t => {
   const { root, home, store, file } = fixture(t);
   const a = store.createSession({ workspaceId: 'personal' });

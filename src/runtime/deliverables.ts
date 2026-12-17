@@ -6,14 +6,34 @@ import { resolveSessionFile } from '../platform/paths.ts';
 import type { DeliverableInfo } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
+import { sessionFiles } from '../storage/session-files.ts';
 import { imageInfo } from './attachments.ts';
 import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
+
+function resolveBareSessionFile(store: Store, home: string, sessionId: string, input: string) {
+  if (input.includes('/') || input.includes('\\')) return undefined;
+  const key = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
+  const matches = sessionFiles(store, home, sessionId).files
+    .filter(file => key(basename(file.path)) === key(input));
+  if (matches.length > 1) {
+    throw new ApiError(40901, '会话中存在多个同名文件，请从产物列表选择完整路径');
+  }
+  return matches[0]?.path;
+}
 
 // 路径来自模型回复，只有会话和桌面宿主能决定可访问的目录。
 export function resolveDeliverable(store: Store, home: string, sessionId: string, input: string) {
   const session = store.session(sessionId);
   const rootPath = store.workspace(session.workspaceId).rootPath;
-  const file = resolveSessionFile(rootPath, home, sessionId, input);
+  let file;
+  try {
+    file = resolveSessionFile(rootPath, home, sessionId, input);
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.code !== 40401) throw error;
+    const resolved = resolveBareSessionFile(store, home, sessionId, input);
+    if (!resolved) throw error;
+    file = resolveSessionFile(rootPath, home, sessionId, resolved);
+  }
   const base = rootPath ?? join(home, 'exports', sessionId);
   return {
     ...file,

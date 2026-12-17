@@ -119,3 +119,11 @@ test("工作台侧栏、视频放大与缩略导航保留 Lucian 许可证和减
   assert.match(css, /\.u104\.studio-minimap/);
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)/);
 });
+
+test("工作台三列锁定在同一网格行，右栏拖动手柄不会把右栏挤到第二行", () => {
+  const css = read("../src/styles/navigation.css");
+  assert.match(css, /\.workspace-layout\s*\{[^}]*grid-template-rows:\s*minmax\(0,\s*1fr\)/s);
+  assert.match(css, /\.sidebar\s*\{[^}]*grid-row:\s*1/s);
+  assert.match(css, /\.main-stage\s*\{[^}]*grid-row:\s*1/s);
+  assert.match(css, /\.right-panel\s*\{[^}]*grid-row:\s*1/s);
+});

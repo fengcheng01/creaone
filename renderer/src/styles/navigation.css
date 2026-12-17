@@ -68,13 +68,15 @@
   min-height: 0;
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--panel-width);
+  grid-template-rows: minmax(0, 1fr);
 }
 
 .workspace-layout.left-collapsed { --sidebar-width: 0px; }
 .workspace-layout.right-collapsed { --panel-width: 0px; }
 .left-collapsed .sidebar, .right-collapsed .right-panel { display: none; }
-.main-stage { grid-column: 2; }
-.right-panel { grid-column: 3; }
+.sidebar { grid-row: 1; }
+.main-stage { grid-column: 2; grid-row: 1; }
+.right-panel { grid-column: 3; grid-row: 1; }
 
 @media (max-width: 1360px) {
   .app-shell { --sidebar-width: 228px; }
