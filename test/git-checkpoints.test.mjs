@@ -61,16 +61,19 @@ function sha256(value) {
 
 async function checkpointFixture(t, prefix) {
   const home = mkdtempSync(join(tmpdir(), prefix));
-  t.after(() => rmSync(home, { force: true, recursive: true }));
   const root = join(home, 'repo');
   mkdirSync(root);
   const git = (...args) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
   git('init', '-q');
+  git('config', 'core.autocrlf', 'false');
   writeFileSync(join(root, 'draft.txt'), '原始\n');
   git('add', '.');
   git('-c', 'user.name=测试', '-c', 'user.email=test@example.com', 'commit', '-qm', '初始');
   const store = new Store(join(home, 'data'));
-  t.after(() => store.close());
+  t.after(() => {
+    store.close();
+    rmSync(home, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 });
+  });
   const workspace = store.createWorkspace({ name: '项目', kind: 'coding', rootPath: root });
   const session = store.createSession({ workspaceId: workspace.id });
   const repo = detectGitRepo(workspace.rootPath);

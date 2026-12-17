@@ -150,9 +150,10 @@ test('不同会话直接写入同一非 Git 工作区时串行执行，写前采
   const home = mkdtempSync(join(tmpdir(), 'creaone-direct-write-lock-'));
   const root = join(home, 'workspace');
   mkdirSync(root);
+  const workspaceRoot = realpathSync.native(root);
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('codex', { executablePath: process.execPath });
-  const workspace = store.createWorkspace({ name: '直接写入', kind: 'coding', rootPath: root });
+  const workspace = store.createWorkspace({ name: '直接写入', kind: 'coding', rootPath: workspaceRoot });
   const firstSession = store.createSession({ workspaceId: workspace.id }).id;
   const secondSession = store.createSession({ workspaceId: workspace.id }).id;
   const lock = new WorkspaceWriteLock();
@@ -161,7 +162,7 @@ test('不同会话直接写入同一非 Git 工作区时串行执行，写前采
   const engine = new OrchestratorEngine({
     store, home, publish: () => {}, isMasterActive: () => true, withRepoLock: (_id, _repo, work) => work(),
     acquireWorkspaceLock: (sessionId, rootPath, taskId, signal) => {
-      assert.equal(realpathSync(rootPath), realpathSync(root));
+      assert.equal(realpathSync.native(rootPath), workspaceRoot);
       return lock.acquireWorker(rootPath, sessionId, taskId, signal);
     },
     registry: { get: () => ({ async run() {
@@ -1350,9 +1351,10 @@ test('宽限期后未确认退出的可写 Worker 保留工作区锁，直到适
   const home = mkdtempSync(join(tmpdir(), 'creaone-abort-lock-'));
   const root = join(home, 'workspace');
   mkdirSync(root);
+  const workspaceRoot = realpathSync.native(root);
   const store = new Store(join(home, 'data'));
   store.saveHarnessConfig('antigravity', { executablePath: process.execPath });
-  const workspace = store.createWorkspace({ name: '写锁回归', kind: 'coding', rootPath: root });
+  const workspace = store.createWorkspace({ name: '写锁回归', kind: 'coding', rootPath: workspaceRoot });
   const sessionId = store.createSession({ workspaceId: workspace.id }).id;
   const otherSession = store.createSession({ workspaceId: workspace.id }).id;
   const lock = new WorkspaceWriteLock();
@@ -1387,7 +1389,7 @@ test('宽限期后未确认退出的可写 Worker 保留工作区锁，直到适
   assert.equal(releases, 0, '未确认退出时不能释放写锁');
 
   let acquired = false;
-  const next = lock.acquireWorker(realpathSync(root), otherSession, 'next-task').then(release => {
+  const next = lock.acquireWorker(workspaceRoot, otherSession, 'next-task').then(release => {
     acquired = true;
     release();
   });
