@@ -67,7 +67,7 @@ function makeVerifyEvent(seq, result) {
   };
 }
 
-test("交付卡状态机覆盖全部 11 种状态、全量撤销、事件兜底与超时真实摘要", () => {
+test("交付卡状态机覆盖验证、依赖准备、撤销、事件兜底与超时真实摘要", () => {
   // 0. 空会话无改动无验证 -> empty
   const empty = deriveDeliveryCardState([], []);
   assert.equal(empty.status, "empty");
@@ -145,6 +145,37 @@ test("交付卡状态机覆盖全部 11 种状态、全量撤销、事件兜底�
   assert.equal(npmTest.status, "verified");
   assert.equal(npmTest.badgeText, "npm 测试脚本通过");
   assert.match(npmTest.detail, /未解析测试框架统计/u);
+
+  const dependenciesReady = deriveDeliveryCardState(
+    [makeEditEvent(1), makeVerifyEvent(2, {
+      actionId: "npm_ci",
+      actionLabel: "安装依赖（npm ci）",
+      testStats: undefined,
+      jdkHome: "",
+      jdkVersion: null,
+      summary: "npm ci 已成功完成"
+    })],
+    [makeSnapshot("s1", "src/App.tsx")]
+  );
+  assert.equal(dependenciesReady.status, "dependencies_ready");
+  assert.equal(dependenciesReady.badgeText, "依赖已准备");
+
+  const dependenciesMissing = deriveDeliveryCardState(
+    [makeEditEvent(1), makeVerifyEvent(2, {
+      actionId: "npm_test",
+      actionLabel: "测试（npm run test）",
+      status: "dependencies_missing",
+      exitCode: null,
+      summary: "当前工作目录尚未准备 npm 依赖；请单独批准并运行 npm ci",
+      testStats: undefined,
+      jdkHome: "",
+      jdkVersion: null
+    })],
+    [makeSnapshot("s1", "src/App.tsx")]
+  );
+  assert.equal(dependenciesMissing.status, "dependencies_missing");
+  assert.equal(dependenciesMissing.badgeText, "依赖未准备");
+  assert.match(dependenciesMissing.headline, /尚未准备 npm 依赖/u);
 
   // 定向测试失败 -> 返回 failed 并保留失败摘要
   const failed = deriveDeliveryCardState(

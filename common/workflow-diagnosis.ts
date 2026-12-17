@@ -53,12 +53,14 @@ export interface WorkflowTrendEntry {
   durationMs: number | null;
   reworked: boolean;
   deliveryState: WorkflowDeliveryEvidenceState | 'unverified';
-  delivered: boolean;
+  verifiedDelivery: boolean;
+  legacyUnverified: boolean;
 }
 
 export interface WorkflowTrend {
   entries: WorkflowTrendEntry[];
-  delivered: number;
+  verifiedDeliveries: number;
+  legacyUnverified: number;
   reworked: number;
   medianMs: number | null;
   longestMs: number;
@@ -70,7 +72,8 @@ export interface WorkflowRuleVersionGroup {
   version: string;
   current: boolean;
   entries: WorkflowTrendEntry[];
-  delivered: number;
+  verifiedDeliveries: number;
+  legacyUnverified: number;
   reworked: number;
   medianMs: number | null;
   longestMs: number;
@@ -337,10 +340,11 @@ export function recentWorkflowTrend(selected: WorkflowRun, runs: readonly Workfl
   if (recent.length < 2 && otherRuleRuns === 0) return null;
 
   const entries = recent.map(trendEntry);
-  const delivered = entries.filter(entry => entry.delivered);
+  const verifiedDeliveries = entries.filter(entry => entry.verifiedDelivery);
   return {
     entries,
-    delivered: delivered.length,
+    verifiedDeliveries: verifiedDeliveries.length,
+    legacyUnverified: entries.filter(entry => entry.legacyUnverified).length,
     reworked: entries.filter(entry => entry.reworked).length,
     medianMs: medianDuration(entries),
     longestMs: Math.max(...entries.map(entry => entry.durationMs ?? 0)),
@@ -378,12 +382,13 @@ function trendEntry(run: WorkflowRun): WorkflowTrendEntry {
     durationMs: end !== undefined && end >= createdAt ? totalRunDuration(run, end) : null,
     reworked: run.stages.some(stage => stage.phase === 'fixing' && stage.status !== 'queued'),
     deliveryState,
-    delivered: run.status === 'completed' && deliveryState !== 'blocked'
+    verifiedDelivery: run.status === 'completed' && deliveryState === 'ready',
+    legacyUnverified: run.status === 'completed' && deliveryState === 'unverified'
   };
 }
 
 function medianDuration(entries: WorkflowTrendEntry[]) {
-  const durations = entries.filter(entry => entry.delivered)
+  const durations = entries.filter(entry => entry.verifiedDelivery)
     .flatMap(entry => entry.durationMs === null ? [] : [entry.durationMs])
     .sort((left, right) => left - right);
   const middle = Math.floor(durations.length / 2);
@@ -393,12 +398,12 @@ function medianDuration(entries: WorkflowTrendEntry[]) {
 
 function buildRuleVersionGroup(signature: string, runs: WorkflowRun[], current: boolean): WorkflowRuleVersionGroup {
   const entries = runs.slice(0, 10).map(trendEntry);
-  const delivered = entries.filter(entry => entry.delivered).length;
   return {
     version: shortFingerprint(signature),
     current,
     entries,
-    delivered,
+    verifiedDeliveries: entries.filter(entry => entry.verifiedDelivery).length,
+    legacyUnverified: entries.filter(entry => entry.legacyUnverified).length,
     reworked: entries.filter(entry => entry.reworked).length,
     medianMs: medianDuration(entries),
     longestMs: entries.length ? Math.max(...entries.map(entry => entry.durationMs ?? 0)) : 0

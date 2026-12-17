@@ -117,6 +117,8 @@ test("审测问题与测试失败从原始输出中独立展示，横幅可直�
   assert.match(diagnosisSource, /最近一轮审测问题/u);
   assert.match(diagnosisSource, /entry\.status === "completed" && entry\.deliveryState === "blocked"/u);
   assert.match(diagnosisSource, /run-trend-delivery-gap[\s\S]*依据有缺口/u);
+  assert.match(diagnosisSource, /已核验交付耗时中位数/u);
+  assert.match(diagnosisSource, /entry\.legacyUnverified[\s\S]*历史未核验/u);
   assert.match(issueListSource, /workflow-issue-panel/u);
   assert.match(issueListSource, /修复建议/u);
 });

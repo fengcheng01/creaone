@@ -143,6 +143,9 @@ test('npm 授权绑定工作树脚本与运行时，改动后失效且固定命�
   writeFileSync(join(root, 'package.json'), JSON.stringify({
     scripts: { build: 'node build.js', test: 'node test.js' },
   }));
+  writeFileSync(join(root, 'package-lock.json'), JSON.stringify({
+    name: 'demo', lockfileVersion: 3, packages: {},
+  }));
   const previousPath = process.env.PATH;
   process.env.PATH = bin + delimiter + (previousPath ?? '');
   t.after(() => {
@@ -153,26 +156,31 @@ test('npm 授权绑定工作树脚本与运行时，改动后失效且固定命�
   const config = {
     trusted: false, jdkHome: '', mavenHome: '', modulePath: '', testClass: '', timeoutSec: 180,
   };
-  const grants = createValidationGrants(['npm_build', 'npm_test'], config, root);
-  assert.deepEqual(grants.map(grant => grant.actionId), ['npm_build', 'npm_test']);
+  const testOnly = createValidationGrants(['npm_test'], config, root);
+  assert.deepEqual(testOnly.map(grant => grant.actionId), ['npm_test']);
+  const grants = createValidationGrants(['npm_ci', 'npm_build', 'npm_test'], config, root);
+  assert.deepEqual(grants.map(grant => grant.actionId), ['npm_ci', 'npm_build', 'npm_test']);
   const bound = bindValidationGrantsToRoot(grants, root);
   assert.ok(bound.every(grant => grant.command && grant.npmConfiguration));
-  assert.equal(matchValidationGrant(bound[0].command, bound)?.actionId, 'npm_build');
-  assert.equal(matchValidationGrant(bound[0].command + ' --verbose', bound), undefined);
+  assert.equal(matchValidationGrant(bound[0].command, bound)?.actionId, 'npm_ci');
+  assert.equal(matchValidationGrant(bound[1].command, bound)?.actionId, 'npm_build');
+  assert.equal(matchValidationGrant(bound[1].command + ' --verbose', bound), undefined);
+  assert.equal(matchValidationGrant(bound[2].command, bound)?.actionId, 'npm_test');
+  assert.equal(bound.find(grant => grant.actionId === 'npm_ci')?.npmConfiguration?.lockfileDigest?.length, 64);
   assert.equal(decideWorkerApproval(base({
     shell: shell({ riskLevel: 'L3' }),
-    command: bound[0].command,
-    authorizedValidation: bound[0],
+    command: bound[1].command,
+    authorizedValidation: bound[1],
   })).action, 'allow');
   assert.equal(decideWorkerApproval(base({
     mode: 'read_only',
     shell: shell({ riskLevel: 'L3' }),
-    authorizedValidation: bound[0],
+    authorizedValidation: bound[1],
   })).action, 'deny');
   assert.equal(decideWorkerApproval(base({
     engineGuardrail: 'force_confirm',
     shell: shell({ riskLevel: 'L3' }),
-    authorizedValidation: bound[0],
+    authorizedValidation: bound[1],
   })).action, 'gate');
 
   writeFileSync(join(root, 'package.json'), JSON.stringify({

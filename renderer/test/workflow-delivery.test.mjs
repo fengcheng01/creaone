@@ -102,6 +102,56 @@ test("必要角色没有落盘时，只接受当前计划之后明确的无需�
   assert.equal(workflowDeliveryEvidence(run).state, "ready");
 });
 
+test("后端返工后，旧的前端无需变更复核失效，本轮回核后才能交付", () => {
+  const firstReview = passedReview({
+    passed: false,
+    summary: "后端接口需要修改",
+    issues: [{ id: "api", severity: "major", owner: "backend", summary: "接口不兼容" }],
+    finishedAt: "2026-12-17T08:07:00.000Z",
+    roleReviews: [{
+      role: "frontend",
+      decision: "no_change_required",
+      reason: "第一版接口与现有前端兼容"
+    }]
+  });
+  const backendRework = implementation("backend", {
+    id: "backend-rework",
+    phase: "fixing",
+    round: 2,
+    summary: "后端按审测意见修改接口",
+    finishedAt: "2026-12-17T08:08:00.000Z"
+  });
+  const secondReview = passedReview({
+    round: 2,
+    summary: "后端返工完成",
+    finishedAt: "2026-12-17T08:10:00.000Z"
+  });
+  const run = sampleRun({
+    stages: [implementation("backend"), backendRework],
+    reviews: [firstReview, secondReview]
+  });
+  const evidence = workflowDeliveryEvidence(run);
+  const frontend = evidence.roles.find(role => role.role === "frontend");
+  assert.equal(frontend?.state, "unresolved");
+  assert.match(frontend?.reason ?? "", /旧复核结论已失效/u);
+  assert.equal(evidence.state, "blocked");
+  assert.ok(evidence.blockers.some(blocker => blocker.includes("前端尚未交付可核验结果")));
+
+  const reconfirmed = workflowDeliveryEvidence(sampleRun({
+    stages: run.stages,
+    reviews: [firstReview, {
+      ...secondReview,
+      roleReviews: [{
+        role: "frontend",
+        decision: "no_change_required",
+        reason: "已重新核对第二版接口，现有前端无需修改"
+      }]
+    }]
+  }));
+  assert.equal(reconfirmed.roles.find(role => role.role === "frontend")?.state, "reviewed-no-change");
+  assert.equal(reconfirmed.state, "ready");
+});
+
 test("规划更新、旧审测和未合入工作树都会列为交付缺口", () => {
   const run = sampleRun({
     status: "halted",

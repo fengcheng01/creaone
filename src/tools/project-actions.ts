@@ -19,15 +19,19 @@ const probeTimeoutMs = 5_000;
 const presets = {
   compile: { label: '编译（test-compile）', description: '编译主代码与测试代码。' },
   test_class: { label: '运行指定测试类（test）', description: '运行本机配置中固定的测试类或方法。' },
+  npm_ci: { label: '安装依赖（npm ci）', description: '按项目根 package-lock.json 安装依赖；需要与构建或测试分开批准。' },
   npm_build: { label: '构建（npm run build）', description: '运行项目根 package.json 中的 build 脚本。' },
   npm_test: { label: '测试（npm run test）', description: '运行项目根 package.json 中的 test 脚本。' },
 } as const;
 
+export type NpmProjectActionId = 'npm_ci' | 'npm_build' | 'npm_test';
+
 export interface NpmProjectActionContext {
-  actionId: 'npm_build' | 'npm_test';
-  script: 'build' | 'test';
+  actionId: NpmProjectActionId;
+  script: 'build' | 'test' | null;
   scriptCommand: string;
   packageDigest: string;
+  lockfileDigest?: string;
   configurationDigest: string;
   nodePath: string;
   npmCliPath: string;
@@ -36,8 +40,8 @@ export interface NpmProjectActionContext {
   timeoutSec: number;
 }
 
-export const isNpmProjectAction = (actionId: ProjectActionId) =>
-  actionId === 'npm_build' || actionId === 'npm_test';
+export const isNpmProjectAction = (actionId: ProjectActionId): actionId is NpmProjectActionId =>
+  actionId === 'npm_ci' || actionId === 'npm_build' || actionId === 'npm_test';
 
 function isFile(path: string) {
   return statSync(path, { throwIfNoEntry: false })?.isFile() === true;
@@ -357,38 +361,107 @@ function npmActionScript(actionId: ProjectActionId) {
   return actionId === 'npm_build' ? 'build' as const : actionId === 'npm_test' ? 'test' as const : null;
 }
 
-/** 读取项目根 package.json 的固定构建/测试脚本。脚本正文只做展示，执行仍由 npm 按冻结摘要核对。 */
+const npmPackageName = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/iu;
+
+function requiredNpmDependencies(root: string) {
+  try {
+    const bytes = readFileSync(workspacePath(root, 'package.json'));
+    const parsed = parseJsonObject(bytes);
+    if (!parsed) return [];
+    const names = new Set<string>();
+    for (const field of ['dependencies', 'devDependencies'] as const) {
+      const values = parsed[field];
+      if (!values || typeof values !== 'object' || Array.isArray(values)) continue;
+      for (const name of Object.keys(values)) {
+        if (npmPackageName.test(name)) names.add(name);
+      }
+    }
+    return [...names];
+  } catch {
+    return [];
+  }
+}
+
+/** 只核对声明的直接依赖，并遵循 Node 的向上 node_modules 解析；不根据脚本名猜测依赖是否必需。 */
+function missingNpmDependencies(root: string) {
+  const missing: string[] = [];
+  for (const name of requiredNpmDependencies(root)) {
+    let current = resolve(root);
+    let installed = false;
+    while (true) {
+      try {
+        if (statSync(join(current, 'node_modules', ...name.split('/'))).isDirectory()) {
+          installed = true;
+          break;
+        }
+      } catch {
+        // 继续按 Node 的模块解析顺序检查父目录。
+      }
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+    if (!installed) missing.push(name);
+  }
+  return missing;
+}
+
+function parseJsonObject(bytes: Buffer) {
+  const parsed = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/u, '')) as unknown;
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown>
+    : undefined;
+}
+
+/** 读取项目根固定 npm 动作。npm ci 额外冻结 package-lock.json，构建/测试则冻结脚本正文。 */
 export function npmProjectActionContext(
   actionId: ProjectActionId, root: string | null, env: NodeJS.ProcessEnv = process.env,
 ): NpmProjectActionContext | undefined {
+  if (!isNpmProjectAction(actionId)) return undefined;
   const script = npmActionScript(actionId);
-  if (!root || !script) return undefined;
+  if (!root) return undefined;
   try {
     const packagePath = workspacePath(root, 'package.json');
     const info = fileInfo(packagePath);
     if (!info?.isFile() || info.size > 512 * 1024) return undefined;
     const bytes = readFileSync(packagePath);
-    const parsed = JSON.parse(bytes.toString('utf8')) as { scripts?: Record<string, unknown> };
-    const scriptCommand = parsed.scripts && Object.hasOwn(parsed.scripts, script) ? parsed.scripts[script] : null;
-    if (typeof scriptCommand !== 'string' || !scriptCommand.trim() || scriptCommand.length > 2_000 ||
-        /[\0\r\n]/u.test(scriptCommand)) return undefined;
+    const parsed = parseJsonObject(bytes);
+    if (!parsed) return undefined;
+    const scripts = parsed.scripts && typeof parsed.scripts === 'object' && !Array.isArray(parsed.scripts)
+      ? parsed.scripts as Record<string, unknown>
+      : {};
+    const scriptCommand = script && Object.hasOwn(scripts, script) ? scripts[script] : null;
+    if (script && (typeof scriptCommand !== 'string' || !scriptCommand.trim() || scriptCommand.length > 2_000 ||
+        /[\0\r\n]/u.test(scriptCommand))) return undefined;
+    let lockfileDigest: string | undefined;
+    if (actionId === 'npm_ci') {
+      const lockPath = workspacePath(root, 'package-lock.json');
+      const lockInfo = fileInfo(lockPath);
+      if (!lockInfo?.isFile() || lockInfo.size > 16 * 1024 * 1024) return undefined;
+      const lockBytes = readFileSync(lockPath);
+      const lock = parseJsonObject(lockBytes);
+      if (!lock || !(typeof lock.lockfileVersion === 'number' || typeof lock.lockfileVersion === 'string')) return undefined;
+      lockfileDigest = createHash('sha256').update(lockBytes).digest('hex');
+    }
     const launcher = npmLauncher(root, env);
     if (!launcher) return undefined;
     const packageDigest = createHash('sha256').update(bytes).digest('hex');
     const configurationDigest = createHash('sha256').update(JSON.stringify([
-      actionId, packageDigest, launcher.nodePath, launcher.npmCliPath, script,
+      actionId, packageDigest, lockfileDigest ?? '', launcher.nodePath, launcher.npmCliPath, script ?? '',
     ])).digest('hex');
-    const preview = `npm run ${script}`;
+    const preview = script ? `npm run ${script}` : 'npm ci';
     return {
-      actionId: actionId as NpmProjectActionContext['actionId'],
+      actionId,
       script,
-      scriptCommand: scriptCommand.trim(),
+      scriptCommand: typeof scriptCommand === 'string' ? scriptCommand.trim() : 'npm ci',
       packageDigest,
+      ...(lockfileDigest && { lockfileDigest }),
       configurationDigest,
       nodePath: launcher.nodePath,
       npmCliPath: launcher.npmCliPath,
       preview,
-      command: commandPreview(launcher.nodePath, [launcher.npmCliPath, 'run', script]),
+      command: commandPreview(launcher.nodePath,
+        script ? [launcher.npmCliPath, 'run', script] : [launcher.npmCliPath, 'ci']),
       timeoutSec: 180,
     };
   } catch {
@@ -398,7 +471,12 @@ export function npmProjectActionContext(
 
 function projectActionCommand(actionId: ProjectActionId, config: SaveWorkspaceProjectActionsInput, root: string) {
   const npm = npmProjectActionContext(actionId, root);
-  if (isNpmProjectAction(actionId)) return { jdkHome: '', preview: npm?.preview ?? `npm run ${npmActionScript(actionId) ?? ''}` };
+  if (isNpmProjectAction(actionId)) {
+    return {
+      jdkHome: '',
+      preview: npm?.preview ?? (actionId === 'npm_ci' ? 'npm ci' : `npm run ${npmActionScript(actionId) ?? ''}`),
+    };
+  }
   const jdkHome = installationPath(config.jdkHome);
   let launcher: ReturnType<typeof mavenLauncher> = null;
   try { launcher = mavenLauncher(installationPath(normalizeMavenHome(config.mavenHome))); } catch { /* 环境检测会报告安装错误。 */ }
@@ -432,7 +510,7 @@ export function projectActionExecutionCommand(
 export function projectActionPresets(config: SaveWorkspaceProjectActionsInput, root: string | null): ProjectActionPresetSummary[] {
   return projectActionIdSchema.options.map(id => {
     const npm = npmProjectActionContext(id, root);
-    const description = npm
+    const description = npm && id !== 'npm_ci'
       ? `${presets[id].description} package.json: ${npm.script} = ${npm.scriptCommand.slice(0, 180)}`
       : presets[id].description;
     return {
@@ -476,6 +554,7 @@ export function parseSurefireSummary(output: string): ProjectActionTestStats | u
 
 const statusSummary = {
   passed: '项目验证通过', failed: '项目编译或测试失败', no_tests: '未命中指定测试',
+  dependencies_missing: '当前工作目录尚未准备 npm 依赖',
   timed_out: '项目验证超时', aborted: '项目验证已取消',
 };
 
@@ -491,9 +570,19 @@ async function executeNpmProjectAction(
   });
   if (signal.aborted) return result('aborted', statusSummary.aborted);
   if (!context) {
-    return result('env_error', `项目根 package.json 缺少可用的 ${actionId === 'npm_build' ? 'build' : 'test'} 脚本，或本机 Node/npm 不可用`);
+    return result('env_error', actionId === 'npm_ci'
+      ? '项目根 package.json/package-lock.json 不可用，或本机 Node/npm 不可用'
+      : `项目根 package.json 缺少可用的 ${actionId === 'npm_build' ? 'build' : 'test'} 脚本，或本机 Node/npm 不可用`);
   }
   if (!isCurrent(context.preview)) return result('env_error', 'package.json、Node 或 npm 已变化，请重新批准验证动作');
+  if (actionId !== 'npm_ci') {
+    const missing = missingNpmDependencies(root);
+    if (missing.length) {
+      const sample = missing.slice(0, 3).join('、') + (missing.length > 3 ? ` 等 ${missing.length} 个依赖` : '');
+      return result('dependencies_missing',
+        `当前工作目录尚未准备 npm 依赖（缺少 ${sample}）；请单独批准并运行 npm ci 后再执行 npm run ${context.script}`);
+    }
+  }
   try {
     const env = {
       ...projectEnvironment('', '', process.env),
@@ -501,7 +590,8 @@ async function executeNpmProjectAction(
       NPM_CONFIG_UPDATE_NOTIFIER: 'false',
       NO_UPDATE_NOTIFIER: '1',
     };
-    const output = await run(context.nodePath, [context.npmCliPath, 'run', context.script], root, signal,
+    const args = context.script ? [context.npmCliPath, 'run', context.script] : [context.npmCliPath, 'ci'];
+    const output = await run(context.nodePath, args, root, signal,
       context.timeoutSec * 1000, env, { outputPolicy: 'head_tail' });
     const fields = {
       commandPreview: context.preview,
@@ -512,11 +602,12 @@ async function executeNpmProjectAction(
     if (signal.aborted) return result('aborted', statusSummary.aborted, fields);
     if (output.timedOut) return result('timed_out', output.treeTerminated === false
       ? '项目验证超时，未能确认子进程树已全部回收' : statusSummary.timed_out, fields);
-    return output.exitCode === 0
-      ? result('passed', context.script === 'test'
+    if (output.exitCode === 0) {
+      return result('passed', context.script === 'test'
         ? 'npm run test 已成功退出，未解析测试框架统计'
-        : 'npm run build 已成功退出', fields)
-      : result('failed', `npm run ${context.script} 失败`, fields);
+        : context.script === 'build' ? 'npm run build 已成功退出' : 'npm ci 已成功完成', fields);
+    }
+    return result('failed', context.script ? `npm run ${context.script} 失败` : 'npm ci 失败', fields);
   } catch (error) {
     return signal.aborted ? result('aborted', statusSummary.aborted)
       : result('env_error', error instanceof ApiError ? error.message : '无法启动本机 Node/npm 验证，请检查 Node 和 npm 安装');

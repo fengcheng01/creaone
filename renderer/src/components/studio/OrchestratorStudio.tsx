@@ -1158,7 +1158,7 @@ export const OrchestratorStudio: React.FC = () => {
                       <small>
                         {validationPresets.some((preset) => preset.enabled)
                           ? "仅勾选的项目验证预设在本运行及失败重跑中免重复确认；脚本、参数、目录或运行时变化，以及重启恢复后不继承。"
-                          : "未找到已信任的 Maven 预设，或项目根 package.json 中可用的 npm build/test 预设；构建和测试仍会按需单独确认。"}
+                          : "未找到已信任的 Maven 预设，或项目根可用的 npm ci / build / test 预设；安装依赖、构建和测试仍会分别按需确认。"}
                       </small>
                     </div>
                   </div>

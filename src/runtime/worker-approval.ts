@@ -18,9 +18,10 @@ export interface WorkerValidationGrant {
   /** npm 预设冻结 package.json、Node/npm 入口和脚本名；这些内容变化后授权失效。 */
   npmConfiguration?: {
     packageDigest: string;
+    lockfileDigest?: string;
     nodePath: string;
     npmCliPath: string;
-    script: 'build' | 'test';
+    script: 'build' | 'test' | null;
     timeoutSec: number;
   };
   /** 配置的 JDK/Maven 不可用时记录原因；该授权不得匹配裸 mvn 或回退系统 PATH。 */

@@ -102,6 +102,40 @@ function sampleRun(graph, overrides = {}) {
   };
 }
 
+function verifiedRun(graph, id, createdAt, updatedAt, overrides = {}) {
+  const stages = ["frontend", "backend"].map(role => ({
+    id: `${id}-${role}`,
+    phase: "implementing",
+    role,
+    round: 1,
+    harnessId: "creaone-native",
+    modelId: "primary",
+    status: "completed",
+    summary: `${role} 已完成`,
+    files: [{ filePath: `${role}.txt`, additions: 1, deletions: 0 }],
+    changeApplied: true,
+    finishedAt: updatedAt
+  }));
+  return sampleRun(graph, {
+    id,
+    status: "completed",
+    planVersion: 1,
+    planApproval: { version: 1, digest: "a".repeat(64), approvedAt: createdAt },
+    stages,
+    reviews: [{
+      round: 1,
+      planVersion: 1,
+      passed: true,
+      summary: "当前版本通过",
+      issues: [],
+      finishedAt: updatedAt
+    }],
+    createdAt,
+    updatedAt,
+    ...overrides
+  });
+}
+
 test("近期趋势只取同会话、同图、同模式最近十次终态，保留历史顺序", () => {
   const graph = sampleGraph();
   const history = Array.from({ length: 12 }, (_, index) => sampleRun(graph, {
@@ -124,7 +158,7 @@ test("近期趋势只取同会话、同图、同模式最近十次终态，保�
   assert.equal(recentWorkflowTrend(sampleRun(undefined), runs), null);
 });
 
-test("近期趋势只把交付依据齐全或无法重查的历史完成记录计入交付", () => {
+test("近期趋势拆分已核验交付与历史未核验，中位数只使用已核验样本", () => {
   const graph = sampleGraph();
   const stages = [
     {
@@ -188,7 +222,7 @@ test("近期趋势只把交付依据齐全或无法重查的历史完成记录�
   const legacy = sampleRun(graph, {
     id: "legacy",
     createdAt: "2026-12-15T09:02:00.000Z",
-    updatedAt: "2026-12-15T09:07:00.000Z"
+    updatedAt: "2026-12-15T09:17:00.000Z"
   });
   const selected = sampleRun(graph, { id: "selected", status: "reviewing" });
   const trend = recentWorkflowTrend(selected, [ready, blocked, legacy]);
@@ -197,32 +231,40 @@ test("近期趋势只把交付依据齐全或无法重查的历史完成记录�
   const blockedEntry = trend.entries.find(entry => entry.id === "blocked");
   const legacyEntry = trend.entries.find(entry => entry.id === "legacy");
   assert.equal(readyEntry?.deliveryState, "ready");
-  assert.equal(readyEntry?.delivered, true);
+  assert.equal(readyEntry?.verifiedDelivery, true);
   assert.equal(blockedEntry?.deliveryState, "blocked");
-  assert.equal(blockedEntry?.delivered, false);
+  assert.equal(blockedEntry?.verifiedDelivery, false);
   assert.equal(legacyEntry?.deliveryState, "unverified");
-  assert.equal(legacyEntry?.delivered, true);
-  assert.equal(trend.delivered, 2);
+  assert.equal(legacyEntry?.verifiedDelivery, false);
+  assert.equal(legacyEntry?.legacyUnverified, true);
+  assert.equal(trend.verifiedDeliveries, 1);
+  assert.equal(trend.legacyUnverified, 1);
   assert.equal(trend.medianMs, 300_000);
 });
 
 test("返工按任务去重，交付中位数排除异常时间、熔断、失败和取消", () => {
   const graph = sampleGraph();
   const stage = stageFactory();
-  const completed = sampleRun(graph, { id: "done", stages: [
-    stage({ phase: "fixing", role: "frontend" }),
-    stage({ phase: "fixing", role: "backend" })
-  ] });
+  const verifiedCompleted = verifiedRun(graph, "done", "2026-12-15T10:00:00.000Z", "2026-12-15T10:01:00.000Z");
+  const completed = {
+    ...verifiedCompleted,
+    stages: [
+      stage({ phase: "fixing", role: "frontend" }),
+      stage({ phase: "fixing", role: "backend" }),
+      ...verifiedCompleted.stages
+    ]
+  };
   const runs = [
     completed,
-    sampleRun(graph, { id: "second", updatedAt: "2026-12-15T10:00:30Z" }),
+    verifiedRun(graph, "second", "2026-12-15T10:00:00.000Z", "2026-12-15T10:00:30.000Z"),
     sampleRun(graph, { id: "legacy", updatedAt: "invalid" }),
     sampleRun(graph, { id: "halted", status: "halted", updatedAt: "2026-12-15T10:05:00Z" }),
     sampleRun(graph, { id: "failed", status: "failed", stages: [stage({ phase: "fixing", status: "failed" })] }),
     sampleRun(graph, { id: "cancelled", status: "cancelled", stages: [stage({ phase: "fixing", status: "queued" })] })
   ];
   const trend = recentWorkflowTrend(completed, runs);
-  assert.equal(trend.delivered, 3);
+  assert.equal(trend.verifiedDeliveries, 2);
+  assert.equal(trend.legacyUnverified, 1);
   assert.equal(trend.reworked, 2);
   assert.equal(trend.medianMs, 45_000);
   assert.equal(trend.longestMs, 300_000);
@@ -347,14 +389,16 @@ test("跨规则版本对比按版本汇总指标，并列出冻结配置的具�
   assert.equal(groups[0].current, true);
   assert.equal(groups[0].version, workflowRuleVersion(selected));
   assert.equal(groups[0].entries.length, 3);
-  assert.equal(groups[0].delivered, 2);
+  assert.equal(groups[0].verifiedDeliveries, 0);
+  assert.equal(groups[0].legacyUnverified, 2);
   assert.equal(groups[0].reworked, 1);
-  assert.equal(groups[0].medianMs, 30_000);
+  assert.equal(groups[0].medianMs, null);
   assert.equal(groups[1].current, false);
   assert.equal(groups[1].version, workflowRuleVersion(oldRuns[0]));
   assert.equal(groups[1].entries.length, 2);
-  assert.equal(groups[1].delivered, 1);
-  assert.equal(groups[1].medianMs, 60_000);
+  assert.equal(groups[1].verifiedDeliveries, 0);
+  assert.equal(groups[1].legacyUnverified, 1);
+  assert.equal(groups[1].medianMs, null);
 
   const comparison = compareWorkflowRuleVersions(selected, runs);
   assert.equal(comparison.current.version, workflowRuleVersion(selected));

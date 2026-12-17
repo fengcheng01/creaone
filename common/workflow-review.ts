@@ -458,6 +458,7 @@ export function classifyWorkflowToolOperation(toolName: string, args: unknown): 
   const name = executableName(toolName.replace(/([a-z])([A-Z])/gu, '$1_$2')).replace(/_/gu, '');
   if (/^(?:run)?projectaction$/u.test(name)) {
     const actionId = textField(args, ['actionId', 'action_id']).toLowerCase();
+    if (actionId === 'npm_ci') return 'install';
     if (actionId === 'compile' || actionId === 'npm_build') return 'build';
     if (actionId === 'test_class' || actionId === 'npm_test') return 'test';
     return 'unknown';

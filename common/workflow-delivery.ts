@@ -78,22 +78,40 @@ function latestRoleStage(run: WorkflowRun, role: Implementer) {
     stage.role === role && (stage.phase === 'implementing' || stage.phase === 'fixing'));
 }
 
+function latestImplementationFinish(run: WorkflowRun) {
+  return [...run.stages].reverse().find(stage =>
+    (stage.phase === 'implementing' || stage.phase === 'fixing') && stage.finishedAt)?.finishedAt;
+}
+
 function stageSummary(stage?: WorkflowStageRecord) {
   return stage
     ? stage.summary.trim() || stage.output?.trim() || '未产出可交付的实现结果'
     : '尚未执行实现阶段，没有可核验的落盘或合并记录';
 }
 
-function reviewedWithoutChange(run: WorkflowRun, evidence: {
-  role: Implementer;
-  stage?: WorkflowStageRecord;
-}) {
-  const latestFinished = evidence.stage?.finishedAt;
-  return run.reviews.some(review =>
+function reviewWithoutChangeDecision(run: WorkflowRun, role: Implementer) {
+  // 任意实现角色返工都会改变审测所依据的工作区。此前的“无需变更”只能留在历史里，
+  // 不能继续替返工后尚未重新核对的角色放行。
+  const latestFinished = latestImplementationFinish(run);
+  for (const review of [...run.reviews].reverse()) {
+    if (!reviewBelongsToCurrentPlan(run, review) ||
+        (latestFinished && review.finishedAt < latestFinished)) continue;
+    const decision = [...(review.roleReviews ?? [])].reverse().find(item =>
+      item.role === role && item.decision === 'no_change_required' && item.reason.trim());
+    if (decision) return { review, decision };
+  }
+  return undefined;
+}
+
+function reviewedWithoutChange(run: WorkflowRun, role: Implementer) {
+  return Boolean(reviewWithoutChangeDecision(run, role));
+}
+
+function hasStaleReviewWithoutChange(run: WorkflowRun, role: Implementer) {
+  return !reviewedWithoutChange(run, role) && run.reviews.some(review =>
     reviewBelongsToCurrentPlan(run, review) &&
-    (!latestFinished || review.finishedAt >= latestFinished) &&
     (review.roleReviews ?? []).some(decision =>
-      decision.role === evidence.role && decision.decision === 'no_change_required' && decision.reason.trim()));
+      decision.role === role && decision.decision === 'no_change_required' && decision.reason.trim()));
 }
 
 /** 按必要角色核对真实交付证据，前后端的交付门禁和运行抽屉共用这一份判断。 */
@@ -117,10 +135,8 @@ export function workflowRoleEvidence(run: WorkflowRun): WorkflowRoleEvidence[] {
         reason: stage.changeApplied === true ? `${files} 个文件已应用或合入` : `${files} 个文件已形成可核验交付`,
       };
     }
-    if (reviewedWithoutChange(run, { role, stage })) {
-      const reason = [...run.reviews].reverse().flatMap(review => review.roleReviews ?? [])
-        .find(decision => decision.role === role && decision.decision === 'no_change_required' && decision.reason.trim())
-        ?.reason.trim() ?? '审测确认无需变更';
+    if (reviewedWithoutChange(run, role)) {
+      const reason = reviewWithoutChangeDecision(run, role)?.decision.reason.trim() ?? '审测确认无需变更';
       return { ...base, state: 'reviewed-no-change' as const, reason };
     }
     if (stage?.status === 'running' || stage?.status === 'queued') {
@@ -129,7 +145,11 @@ export function workflowRoleEvidence(run: WorkflowRun): WorkflowRoleEvidence[] {
     return {
       ...base,
       state: 'unresolved' as const,
-      reason: stage?.changeApplied === false && files > 0 ? `${files} 个文件尚未合入` : '尚无落盘或无需变更的明确复核结论',
+      reason: stage?.changeApplied === false && files > 0
+        ? `${files} 个文件尚未合入`
+        : hasStaleReviewWithoutChange(run, role)
+          ? '后续实现或返工改变了工作区，旧复核结论已失效，需要本轮重新确认无需变更'
+          : '尚无落盘或无需变更的明确复核结论',
     };
   });
 }

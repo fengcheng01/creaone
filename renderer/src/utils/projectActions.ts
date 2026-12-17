@@ -14,7 +14,7 @@ export function isWorkflowValidationPresetAvailable(
   projectTrusted: boolean
 ) {
   return preset.enabled && (
-    projectTrusted || preset.id === "npm_build" || preset.id === "npm_test"
+    projectTrusted || preset.id === "npm_ci" || preset.id === "npm_build" || preset.id === "npm_test"
   );
 }
 

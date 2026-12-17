@@ -50,6 +50,7 @@ test("项目验证动作预览与表单保存载荷符合契约约束", () => {
   assert.equal(isWorkflowValidationPresetAvailable(previews[0], false), false);
   assert.equal(isWorkflowValidationPresetAvailable(previews[0], true), true);
   assert.equal(isWorkflowValidationPresetAvailable(npmPreset, false), true);
+  assert.equal(isWorkflowValidationPresetAvailable({ ...npmPreset, id: "npm_ci" }, false), true);
   assert.equal(isWorkflowValidationPresetAvailable({ ...npmPreset, enabled: false }, true), false);
 
   const deniedTrust = prepareProjectActionsPayload({

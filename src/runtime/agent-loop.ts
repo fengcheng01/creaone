@@ -1285,7 +1285,7 @@ export class AgentLoop {
     if (projectActionEnabled) {
       tools.run_project_action = tool({
         description: worker
-          ? '按预设 ID 运行本次编排计划已经批准的 Maven 编译、指定测试类或 npm build/test 验证动作，使用当前 Worktree 和冻结预设。未获批动作仍需用户确认。'
+          ? '按预设 ID 运行本次编排计划已经批准的 Maven 编译、指定测试类或 npm ci/build/test 准备与验证动作，使用当前 Worktree 和冻结预设。未获批动作仍需用户确认。'
           : '运行本机配置中的 Maven 编译或指定测试类验证预设。已信任项目的每次执行均须获得用户批准。',
         inputSchema: projectActionInputSchema,
         execute: ({ actionId }, { toolCallId }) => trackTool(toolCallId,
@@ -1491,7 +1491,9 @@ export class AgentLoop {
           commandPreview,
           '工作目录 ' + workingDir,
           npmAction && currentNpm
-            ? `脚本 ${currentNpm.script}: ${currentNpm.scriptCommand}`
+            ? currentNpm.script
+              ? `脚本 ${currentNpm.script}: ${currentNpm.scriptCommand}`
+              : `准备动作：${currentNpm.scriptCommand}`
             : 'JDK ' + (jdkHome || '未配置'),
         ].join('\n');
         const permissionMode = this.store.session(sessionId).permissionMode;

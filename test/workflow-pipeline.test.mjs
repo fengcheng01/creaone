@@ -1893,6 +1893,89 @@ test('必要角色只返工文字、没有落盘证据时，第二轮普通通�
   )));
 });
 
+test('后端返工后，旧的前端无需变更结论不能替新工作区放行', { timeout: 60_000 }, async t => {
+  let reviewCount = 0;
+  const firstReview = JSON.stringify({
+    passed: false,
+    summary: '第一版接口需要后端修改',
+    issues: [issue('backend', '修正接口契约')],
+    roleReviews: [{
+      role: 'frontend',
+      decision: 'no_change_required',
+      reason: '第一版接口与现有前端兼容',
+    }],
+  });
+  const f = await fixture(t, async ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      return toolCount ? '' : [['write_file', { path: '../越界前端.txt', content: '不应写入' }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      return [['write_file', { path: 'backend.txt', content: '第一版接口' }]];
+    }
+    if (task.startsWith('[fixing/backend/')) {
+      return [['write_file', { path: 'backend.txt', content: '第二版接口' }]];
+    }
+    if (task.startsWith('[reviewing/')) return ++reviewCount === 1 ? firstReview : review();
+    return review();
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 2 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('后端返工后旧前端复核失效');
+  assert.equal(started.code, 0, started.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'halted');
+  assert.notEqual(done.status, 'completed');
+  assert.ok(done.reviews.at(-1).issues.some(item => (
+    item.owner === 'frontend' && item.id === 'required-role/frontend' && /无需变更/u.test(item.summary)
+  )));
+});
+
+test('后端返工后在本轮重新确认前端无需变更，可以交付新工作区', { timeout: 60_000 }, async t => {
+  let reviewCount = 0;
+  const firstReview = JSON.stringify({
+    passed: false,
+    summary: '第一版接口需要后端修改',
+    issues: [issue('backend', '修正接口契约')],
+    roleReviews: [{
+      role: 'frontend',
+      decision: 'no_change_required',
+      reason: '第一版接口与现有前端兼容',
+    }],
+  });
+  const secondReview = JSON.stringify({
+    passed: true,
+    summary: '已重新核对第二版接口',
+    issues: [],
+    roleReviews: [{
+      role: 'frontend',
+      decision: 'no_change_required',
+      reason: '第二版接口仍与现有前端兼容',
+    }],
+  });
+  const f = await fixture(t, async ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      return toolCount ? '' : [['write_file', { path: '../越界前端.txt', content: '不应写入' }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      return [['write_file', { path: 'backend.txt', content: '第一版接口' }]];
+    }
+    if (task.startsWith('[fixing/backend/')) {
+      return [['write_file', { path: 'backend.txt', content: '第二版接口' }]];
+    }
+    if (task.startsWith('[reviewing/')) return ++reviewCount === 1 ? firstReview : secondReview;
+    return secondReview;
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 2 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('后端返工后重新确认前端兼容');
+  assert.equal(started.code, 0, started.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(done.reviews.at(-1).roleReviews?.find(item => item.role === 'frontend')?.reason, '第二版接口仍与现有前端兼容');
+});
+
 test('审测逐项复核未完成角色且确认无需变更后，可记录依据并交付现有成果', { timeout: 60_000 }, async t => {
   const accepted = JSON.stringify({
     passed: true,

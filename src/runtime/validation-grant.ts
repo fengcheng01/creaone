@@ -45,6 +45,7 @@ export function bindValidationGrantsToRoot(grants: readonly WorkerValidationGran
         ...(matched ? {
           npmConfiguration: {
             packageDigest: current.packageDigest,
+            ...(current.lockfileDigest && { lockfileDigest: current.lockfileDigest }),
             nodePath: current.nodePath,
             npmCliPath: current.npmCliPath,
             script: current.script,
@@ -64,7 +65,7 @@ export function bindValidationGrantsToRoot(grants: readonly WorkerValidationGran
   });
 }
 
-/** 只把用户在当前运行中明确勾选的固定预设转为授权；npm 仅接受项目根的 build/test。 */
+/** 只把用户在当前运行中明确勾选的固定预设转为授权；npm ci、build、test 各自绑定，不互相继承。 */
 export function createValidationGrants(
   actions: readonly ProjectActionId[] | undefined,
   config: SaveWorkspaceProjectActionsInput & { readonly trusted?: boolean },
@@ -100,17 +101,20 @@ export function createValidationGrants(
       configurationDigest,
     });
   }
-  for (const actionId of ['npm_build', 'npm_test'] as const) {
+  for (const actionId of ['npm_ci', 'npm_build', 'npm_test'] as const) {
     if (!unique.has(actionId) || !root) continue;
     const current = npmProjectActionContext(actionId, root);
     if (!current) continue;
     grants.push({
       actionId,
-      label: actionId === 'npm_build' ? '构建（npm run build）' : '测试（npm run test）',
+      label: actionId === 'npm_ci'
+        ? '安装依赖（npm ci）'
+        : actionId === 'npm_build' ? '构建（npm run build）' : '测试（npm run test）',
       command: current.command,
       configurationDigest: current.configurationDigest,
       npmConfiguration: {
         packageDigest: current.packageDigest,
+        ...(current.lockfileDigest && { lockfileDigest: current.lockfileDigest }),
         nodePath: current.nodePath,
         npmCliPath: current.npmCliPath,
         script: current.script,

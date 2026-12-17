@@ -16,10 +16,12 @@ export type DeliveryStatus =
   | "empty"
   | "unverified"
   | "compile_only"
+  | "dependencies_ready"
   | "verified"
   | "stale"
   | "failed"
   | "no_tests"
+  | "dependencies_missing"
   | "env_error"
   | "rejected"
   | "approval_timeout"
@@ -51,11 +53,12 @@ export function parseProjectActionResult(raw: unknown): ProjectActionResult | nu
   const obj = raw as Record<string, unknown>;
   if (obj.kind !== "project_action_result") return null;
   const actionId = obj.actionId;
-  if (!["compile", "test_class", "npm_build", "npm_test"].includes(String(actionId))) return null;
+  if (!["compile", "test_class", "npm_ci", "npm_build", "npm_test"].includes(String(actionId))) return null;
   const validStatuses: ProjectActionStatus[] = [
     "passed",
     "failed",
     "no_tests",
+    "dependencies_missing",
     "env_error",
     "rejected",
     "approval_timeout",
@@ -176,7 +179,7 @@ export function deriveDeliveryCardState(
         if (parsed) {
           latestAction = parsed;
           lastVerifySeq = ev.seq;
-          if (parsed.status === "passed") {
+          if (parsed.status === "passed" && parsed.actionId !== "npm_ci") {
             previousPassedAction = parsed;
           }
         }
@@ -263,6 +266,21 @@ export function deriveDeliveryCardState(
   // 最新验证动作发生在最新修改之后（或未发生写入直接验证）
   const metaLine = formatActionMeta(latestAction);
   if (latestAction.status === "passed") {
+    if (latestAction.actionId === "npm_ci") {
+      return {
+        status: "dependencies_ready",
+        tone: "info",
+        badgeText: "依赖已准备",
+        headline: "npm 依赖已安装，尚未验证代码",
+        detail: `${metaLine}。npm ci 已成功完成；还需要单独运行构建或测试预设。`,
+        changedFiles,
+        latestAction,
+        previousPassedAction,
+        staleAfterEdit: false,
+        failureExcerpt: "",
+        externalEditNote: EXTERNAL_EDIT_NOTE
+      };
+    }
     if (latestAction.actionId === "compile") {
       return {
         status: "compile_only",
@@ -329,6 +347,11 @@ export function deriveDeliveryCardState(
   > = {
     failed: { badgeText: "验证失败", headline: "项目构建或测试失败", tone: "error" },
     no_tests: { badgeText: "未命中测试", headline: "未检测到实际执行的测试，不能视为通过", tone: "error" },
+    dependencies_missing: {
+      badgeText: "依赖未准备",
+      headline: "当前工作目录尚未准备 npm 依赖",
+      tone: "warn"
+    },
     env_error: { badgeText: "环境异常", headline: "验证环境或项目配置异常", tone: "error" },
     rejected: { badgeText: "审批已拒绝", headline: "用户拒绝了本次验证审批", tone: "warn" },
     approval_timeout: { badgeText: "审批超时", headline: "本次验证等待审批超时", tone: "warn" },

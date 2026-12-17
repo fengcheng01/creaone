@@ -1608,3 +1608,13 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - 每个 Worker 仍在各自等待返回后写入独立审批轨迹，记录自己的任务、角色、工具和处理结果。合并只减少人工确认卡数量，不合并审计日志。普通对话和无 Worker 身份的既有审批保持原有行为。
 
 后端的 `637` 项测试中 `633` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；仓库已跟踪的前端 `251` 项测试全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟与差异检查均通过。回归覆盖相同审批合并，不同目录、命令和风险不合并，单个 Worker 取消与最后一个退出，历史回放原地更新，以及两个并行只读 Worker 经真实 `OrchestratorEngine` 和 `PermissionGate` 共用一张卡后分别留下人工允许轨迹。本阶段使用本地模拟适配器和模型，没有调用真实 Codex、Claude Code 或 ACP 回合，也没有在 Windows 桌面安装包上实测。
+
+## 2026-12-17 返工复核、npm 依赖准备与趋势核验
+
+- [交付依据](../common/workflow-delivery.ts)把“无需变更”复核绑定到最新一次实现或返工后的工作区。任一实现角色完成后，此前审测给出的 `no_change_required` 都只保留为历史记录。尚未留下可交付文件的其他角色必须在后续审测中重新确认并说明理由，否则界面显示复核已失效，运行时交付门禁也会阻断。内置 Worker、外部 Worker、界面和 Markdown 导出继续共用同一份 `workflowRoleEvidence()`，没有另起一套判断。
+- [项目动作](../src/tools/project-actions.ts)新增独立的 `npm_ci` 预设和 `dependencies_missing` 结果。`npm ci` 只在项目根存在可解析的 `package-lock.json` 时启用，并冻结 package.json、lockfile、Node/npm 路径和超时。计划确认卡可以单独勾选它，只选择 build 或 test 不会自动获得安装授权。
+- `npm_build` 与 `npm_test` 在启动脚本前核对 `package.json` 中声明的直接依赖，并按 Node 的向上 `node_modules` 解析顺序检查安装结果。缺少依赖时直接返回“依赖未准备”和缺失包摘要，不启动项目脚本，也不把它归为代码构建或测试失败。交付卡会把 `npm ci` 成功显示为“依赖已准备”，把缺失依赖显示为“依赖未准备”，失败证据将 `npm_ci` 归入安装相关操作。
+- [运行趋势](../common/workflow-diagnosis.ts)把完成记录拆成“已核验交付”和“历史未核验”。只有计划、必要角色和当前审测均能对应的记录才进入已核验交付数，交付耗时中位数也只使用这些记录。缺少审测、批准和文件证据可重查的旧版完成记录继续保留在样本、总耗时和返工统计中，但单独计数，不再冒充已核验交付。[趋势界面](../renderer/src/components/studio/RunDiagnosisPanel.tsx)和跨规则版本对比同步显示两组数量及新的中位数口径。
+- [回归](../test/workflow-pipeline.test.mjs)使用本地模拟 Agent 覆盖后端返工后旧前端复核不能放行，以及新一轮重新确认后可以交付。[项目动作回归](../test/project-actions.test.mjs)覆盖缺依赖不启动脚本、补齐依赖后执行、`npm ci` 命令与 lockfile 摘要；[授权回归](../test/worker-approval.test.mjs)确认只选择 test 时不会生成 `npm_ci` 授权。[趋势回归](../renderer/test/workflow-diagnosis.test.mjs)使用一条已核验、一条依据缺口和一条历史未核验记录，确认中位数只采用已核验样本。
+
+后端的 `641` 项测试中 `637` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `255` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和差异检查均通过。macOS 额外使用临时项目与真实本机 Node/npm 完成 `REAL_NPM_PREFLIGHT_PASS`，确认缺少依赖时不执行脚本，补齐依赖后 `npm run test` 成功，独立的 `npm ci` 成功完成。本轮使用本地模拟 Agent 验证返工门禁，没有调用真实 Codex、Claude Code 或 ACP 回合，也没有进行 Windows 桌面实机测试。

@@ -51,10 +51,11 @@ function RuleVersionCard({ group, label }: { group: WorkflowRuleVersionGroup; la
       </div>
       <div className="run-compare-card-metrics">
         <span>样本 <strong>{group.entries.length}</strong></span>
-        <span>交付 <strong>{group.delivered}/{group.entries.length}</strong></span>
+        <span>已核验交付 <strong>{group.verifiedDeliveries}</strong></span>
+        <span>历史未核验 <strong>{group.legacyUnverified}</strong></span>
         <span>返工 <strong>{group.reworked}</strong></span>
       </div>
-      <p>交付耗时中位数 {group.medianMs === null ? "—" : formatWorkflowDuration(group.medianMs)}</p>
+      <p>已核验交付耗时中位数 {group.medianMs === null ? "—" : formatWorkflowDuration(group.medianMs)}</p>
     </article>
   );
 }
@@ -124,7 +125,10 @@ function RunTrend({ run, sessionRuns, onSelectRun }: RunDiagnosisPanelProps) {
     <details className="run-trend">
       <summary>
         <strong>近期趋势</strong>
-        <span>当前规则近 {trend.entries.length} 次 · 交付 {trend.delivered} · 返工 {trend.reworked}</span>
+        <span>
+          当前规则近 {trend.entries.length} 次 · 已核验交付 {trend.verifiedDeliveries}
+          {" "}· 历史未核验 {trend.legacyUnverified} · 返工 {trend.reworked}
+        </span>
       </summary>
       <div className="run-trend-body">
         <p>
@@ -133,7 +137,7 @@ function RunTrend({ run, sessionRuns, onSelectRun }: RunDiagnosisPanelProps) {
           {trend.otherRuleRuns > 0 && ` 同图另有 ${trend.otherRuleRuns} 次运行使用不同规则，未混入本组。`}
         </p>
         <div className="diagnosis-section-head">
-          <strong>交付耗时中位数</strong>
+          <strong>已核验交付耗时中位数</strong>
           <strong>{trend.medianMs === null ? "—" : formatWorkflowDuration(trend.medianMs)}</strong>
         </div>
         <RunRuleComparison run={run} sessionRuns={sessionRuns} />
@@ -165,6 +169,14 @@ function RunTrend({ run, sessionRuns, onSelectRun }: RunDiagnosisPanelProps) {
                     依据有缺口
                   </span>
                 )}
+                {entry.legacyUnverified && (
+                  <span
+                    className="run-trend-delivery-gap"
+                    title="这条旧版完成记录没有审测、批准或文件证据可供核验；保留在历史中，但不计入已核验交付数或耗时中位数。"
+                  >
+                    历史未核验
+                  </span>
+                )}
                 {entry.reworked && <span>有返工</span>}
               </span>
               <span className="run-trend-track" aria-hidden="true"><i style={{ width: width + "%" }} /></span>
@@ -173,6 +185,7 @@ function RunTrend({ run, sessionRuns, onSelectRun }: RunDiagnosisPanelProps) {
         })}
         <p>
           规则指纹 {trend.ruleVersion}。横条表示运行总耗时，含等待时间。
+          已核验交付与历史未核验分开统计，交付耗时中位数只使用已核验交付。
           返工按发生过返工的任务计数。点击记录可查看该次运行的路径。
           {trend.otherRuleRuns > 0 && " 其他规则版本可在上方展开对比。"}
         </p>

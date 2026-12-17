@@ -182,6 +182,63 @@ test('npm 预设只读取项目根 build/test 脚本，并冻结运行时与 pac
   }
 });
 
+test('隔离工作目录缺 npm 依赖时返回依赖未准备，不启动构建或测试脚本', async t => {
+  const { root, config } = npmFixture(t);
+  writeFileSync(join(root, 'package.json'), JSON.stringify({
+    dependencies: { 'demo-runtime': '1.0.0' },
+    scripts: { build: 'node scripts/build.mjs', test: 'node scripts/test.mjs' },
+  }));
+  const run = t.mock.fn(async () => processResult('不应启动'));
+  const missing = await executeProjectAction('npm_test', config, root, signal, run);
+  assert.equal(missing.status, 'dependencies_missing');
+  assert.match(missing.summary, /尚未准备 npm 依赖/u);
+  assert.match(missing.summary, /demo-runtime/u);
+  assert.match(missing.summary, /npm ci/u);
+  assert.equal(run.mock.callCount(), 0);
+
+  mkdirSync(join(root, 'node_modules', 'demo-runtime'), { recursive: true });
+  const ready = await executeProjectAction('npm_test', config, root, signal, run);
+  assert.equal(ready.status, 'passed');
+  assert.equal(run.mock.callCount(), 1);
+});
+
+test('npm ci 是独立准备动作，冻结 lockfile 并只执行安装命令', async t => {
+  const { root, config, env, nodePath, npmCliPath } = npmFixture(t);
+  const previousPath = process.env.PATH;
+  process.env.PATH = env.PATH;
+  t.after(() => {
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+  });
+  writeFileSync(join(root, 'package-lock.json'), JSON.stringify({
+    name: 'demo', lockfileVersion: 3, packages: {},
+  }));
+  const ci = npmProjectActionContext('npm_ci', root, env);
+  assert.equal(ci?.script, null);
+  assert.equal(ci?.preview, 'npm ci');
+  assert.match(ci?.lockfileDigest ?? '', /^[a-f0-9]{64}$/u);
+
+  let invocation;
+  const run = t.mock.fn(async (program, args, cwd, activeSignal, timeoutMs, childEnv, options) => {
+    invocation = { program, args, cwd, activeSignal, timeoutMs, childEnv, options };
+    return processResult('added 1 package');
+  });
+  const result = await executeProjectAction('npm_ci', config, root, signal, run);
+  assert.equal(result.status, 'passed', result.summary);
+  assert.equal(result.summary, 'npm ci 已成功完成');
+  assert.equal(invocation.program, realpathSync.native(nodePath));
+  assert.deepEqual(invocation.args, [realpathSync.native(npmCliPath), 'ci']);
+  assert.equal(invocation.cwd, root);
+  assert.equal(invocation.activeSignal, signal);
+  assert.equal(invocation.timeoutMs, 180_000);
+  assert.equal(invocation.childEnv.OPENAI_API_KEY, undefined);
+  assert.equal(invocation.options.outputPolicy, 'head_tail');
+
+  writeFileSync(join(root, 'package-lock.json'), JSON.stringify({
+    name: 'demo', lockfileVersion: 3, packages: { changed: true },
+  }));
+  assert.notEqual(npmProjectActionContext('npm_ci', root, env)?.configurationDigest, ci?.configurationDigest);
+});
+
 test('npm 预设使用固定 Node/npm 和脱敏环境，并准确返回成功、失败与超时', async t => {
   const { root, config, env, nodePath, npmCliPath } = npmFixture(t);
   const previousPath = process.env.PATH;
@@ -362,7 +419,7 @@ test('REST 读写默认值、校验模块和参数、检测时读取覆盖值且
   const result = await api(path);
   assert.deepEqual(result.config, defaults(workspaceId));
   assert.deepEqual(result.presets.map(preset => [preset.id, preset.enabled]),
-    [['compile', false], ['test_class', false], ['npm_build', false], ['npm_test', false]]);
+    [['compile', false], ['test_class', false], ['npm_ci', false], ['npm_build', false], ['npm_test', false]]);
   assert.ok(Object.hasOwn(result.detected, 'jdkHome') && Object.hasOwn(result.detected, 'mavenHome'));
   await api('/workspaces/missing/project-actions', 'GET', undefined, 40401);
   await api('/workspaces/personal/project-actions', 'PATCH', config, 40001);
