@@ -1760,9 +1760,9 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 
 - [只读发现适配器](../src/runtime/harnesses/external-sessions-util.ts)为 Claude Code 与 Codex 提供统一的列表、预览和分页结果。Claude Code 使用 Agent SDK 的 `listSessions`、`getSessionInfo` 和 `getSessionMessages`；Codex 使用 App Server 的 `thread/list`、`thread/read` 和 `thread/turns/list`。发现与预览不调用模型、`resume`、`query` 或工具执行入口，也不修改源会话和仓库。
 - [导入服务](../src/runtime/external-sessions.ts)把「仅导入历史」和「继续原会话」分开。历史导入按来源引擎、配置目录哈希和原会话 ID 建立稳定身份，按来源事件 ID 去重并保留可见角色、正文、时间与来源；不更新轮次、Token、任务、审批、项目记忆或交付记录。原目录通过真实路径精确匹配，未匹配时可显式登记，不创建目录、复制仓库、建立 Worktree 或检出分支。
-- 继续原会话只接受完整历史导入，并保留原引擎会话 ID。发送前通过运行时和会话路由两次核对来源目录、运行状态和时间线版本；产物尚未完整导入、来源已新增或改写、目录失效或原会话明确仍在运行时拒绝静默续接。Codex 的运行状态取自 App Server；Claude Code SDK 没有跨进程运行锁信息，因此界面明确提示先关闭原窗口。导入会话默认使用原生模型配置，不因引擎有默认共享连接而静默改走 CreaOne 模型路由。
+- 继续原会话只接受完整历史导入，并保留原引擎会话 ID。续接必须使用存在真实目录、且真实路径与来源目录完全一致的编码工作区；发送前通过运行时和会话路由两次核对实际传入 Agent 的 cwd、来源目录、运行状态和时间线版本。来源仅追加消息时，可重新导入同一会话并选择“继续原会话”同步新增历史；旧历史被改写或截断、新增历史尚未同步完整、目录失效或原会话明确仍在运行时拒绝静默续接。Codex 的运行状态取自 App Server；Claude Code SDK 没有跨进程运行锁信息，因此界面明确提示先关闭原窗口。导入会话默认使用原生模型配置，不因引擎有默认共享连接而静默改走 CreaOne 模型路由。
 - [导入弹窗](../renderer/src/components/ExternalSessionImportDialog.tsx)提供搜索、分页、消息预览、工作区选择和两种导入方式；导入消息在对话中标为历史来源且不能从导入用户消息直接编辑重发，助手历史保持独立消息，不拼入当前流式回复。静态检查失败时显示真实原因；只有 Codex 明确返回 JSON-RPC `-32601` 才提示当前版本不支持只读会话接口。快速切换来源或搜索时会丢弃较晚返回的旧列表、旧预览结果。
-- [集成与适配器回归](../test/external-sessions.test.mjs)验证列表和预览不启动模型、历史导入不绑定原线程且不写统计、重复导入去重、分页未完成期间源会话新增后从头核对并补齐、续接绑定原 ID 且不重发历史、源时间线变化或原会话运行中时拒绝继续，以及默认不套用引擎共享连接。[Codex 适配器回归](../test/codex-adapter.test.mjs)和 [Claude 适配器回归](../test/claude-code-adapter.test.mjs)分别校验只读调用边界与错误分类。
+- [集成与适配器回归](../test/external-sessions.test.mjs)验证列表和预览不启动模型、历史导入不绑定原线程且不写统计、重复导入去重、分页未完成期间源会话新增后从头核对并补齐、续接绑定原 ID 且不重发历史、错误工作区与历史改写或截断时拒绝继续、安全追加后同步历史并恢复续接，以及默认不套用引擎共享连接。[Codex 适配器回归](../test/codex-adapter.test.mjs)和 [Claude 适配器回归](../test/claude-code-adapter.test.mjs)分别校验只读调用边界与错误分类。
 
 首版只支持读取 Claude Code 与 Codex 当前本机配置目录中可发现的文字历史，不包含工具轨迹、附件正文、原权限、审批、MCP、插件、跨机器历史或其他 ACP 引擎。验证使用隔离目录、真实本地 HTTP/SQLite 与模拟适配器，没有读取本机个人历史、调用真实 Claude Code 或 Codex CLI、执行真实模型续接，也没有进行 Windows 桌面或正式安装包验收。
 
@@ -1790,3 +1790,13 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [前端回归](../renderer/test/workflow-graph.test.mjs)、[交付回归](../renderer/test/workflow-delivery.test.mjs)、[恢复回归](../renderer/test/workflow-recovery.test.mjs)和[界面接线回归](../renderer/test/orchestration-ui.test.mjs)覆盖真实时间戳拆分、缺失时间、复用证据门禁、旧证据下的历史未核验口径，以及节点派发材料和耗时拆解展示。
 
 后端全量 `705` 项中 `701` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `294` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 阅读器校验、运行时冒烟和 `git diff --check` 均通过。本轮复用现有编排图、运行记录、审批、权限、模型路由绑定和 Worktree 保护，没有新增调度器或 Agent 接入。验收使用本地模拟 Agent，没有调用真实 Codex、Claude Code、ACP 或其他外部模型，也没有进行 Windows 桌面实机测试。
+
+## 2026-12-18 收紧外部会话续接与编排路由中断边界
+
+- [外部会话导入](../src/runtime/external-sessions.ts)的“继续原会话”只允许已存在真实目录、且真实路径与来源 cwd 一致的编码工作区。运行时消息入口和会话路由在真正落用户消息、启动 Agent 前都会再次传入实际工作目录核对；空根目录的个人空间、目录已变化或实际 cwd 与来源不一致时直接拒绝，不再回退到用户主目录。
+- 已绑定原线程的会话可以重新导入同一来源，从固定分页开头重扫并按来源事件 ID 去重，只追加安全新增的历史后重新绑定原线程，保留当前 CreaOne 会话。旧事件正文或角色被改写时会保留本地历史并拒绝；旧事件被删除或截断时继续使用原有保护。新增消息超过单次导入上限时先解除旧绑定与游标，完整同步后再恢复，避免只导入一部分却继续使用原线程。[导入数据库](../src/storage/db.ts)同步清理旧接收方绑定。
+- [阶段重跑](../src/runtime/workflow-pipeline.ts)只修改模型时会复制原 `modelBinding` 并仅替换 `modelId`，保留连接 ID、版本、协议、地址和鉴权方式。同一连接中切换模型正常生效；连接版本已变化时由现有校验以 `model_route_changed` 暂停。旧运行缺少冻结连接版本时也不能用当前配置补算，必须重新启动并确认路由。
+- 实现阶段遇到模型路由变化会立即停止自动重试和后续角色调度。顺序实现不再把该错误收集成普通单角色失败，并行实现会在合并与审测前优先重抛，整轮以 `model_route_changed` 暂停；已经落盘的改动保留，未派发角色不生成执行记录，也不会进入终审或显示完成。
+- [会话导入回归](../test/external-sessions.test.mjs)覆盖空工作区拒绝、安全追加后同会话恢复续接、旧历史改写保护，以及超过单次上限后先解绑再完整同步；[编排回归](../test/workflow-pipeline.test.mjs)覆盖只改模型继续沿用原连接、连接地址变更时暂停，以及前端完成后、后端派发前改路由会暂停整轮并保留前端文件。
+
+后端全量 `708` 项中 `704` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `294` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 阅读器校验、运行时冒烟和 `git diff --check` 均通过。验证使用隔离临时目录、模拟适配器、本地 HTTP/SQLite 与模拟模型，没有使用真实 Codex/Claude Code 账号或真实模型供应商，也没有进行 Windows 桌面实机验收。

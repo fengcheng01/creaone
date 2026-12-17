@@ -447,7 +447,11 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
               disabled={!preview || importing || (mode === "resume" && resumeDisabled)}
               onClick={() => void submitImport()}
             >
-              {importing ? <><LoaderCircle className="spin" size={14} /> 导入中…</> : mode === "resume" ? "导入并继续原会话" : "仅导入历史"}
+              {importing
+                ? <><LoaderCircle className="spin" size={14} /> 导入中…</>
+                : mode === "resume"
+                  ? preview?.importedSessionId ? "同步历史并恢复续接" : "导入并继续原会话"
+                  : "仅导入历史"}
             </button>
           </div>
         </footer>

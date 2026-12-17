@@ -212,6 +212,78 @@ test('继续原会话绑定原 ID，不重发旧历史，并在源时间线变�
   assert.equal(history.data.events.filter(event => event.type === 'user_message').length, 2);
 });
 
+test('续接必须使用有真实目录且与来源 cwd 一致的编码工作区', { timeout: 30000 }, async t => {
+  const { source, request } = await fixture(t, baseMessages);
+  const workspaces = (await request('/workspaces')).data;
+  const personal = workspaces.find(workspace => workspace.kind !== 'coding' || !workspace.rootPath);
+  assert.ok(personal, '缺少无根目录的个人空间');
+  const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+
+  const resume = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: personal.id,
+  });
+  assert.equal(resume.code, 40901);
+  assert.match(resume.message, /工作目录与所选工作区不一致/u);
+  assert.equal(source.state.runCalls, 0);
+
+  const history = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'history', workspaceId: personal.id,
+  });
+  assert.equal(history.code, 0, history.message);
+  assert.equal(history.data.resumeBound, false);
+});
+
+test('已绑定会话可同步追加历史并恢复续接，历史被改写时保留本地内容并拒绝', { timeout: 30000 }, async t => {
+  const { cwd, source, request } = await fixture(t, baseMessages);
+  const workspace = await request('/workspaces', 'POST', { name: '同步续接项目', kind: 'coding', rootPath: cwd });
+  assert.equal(workspace.code, 0, workspace.message);
+  const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+  const imported = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(imported.code, 0, imported.message);
+  assert.equal(imported.data.resumeBound, true);
+  const sessionId = imported.data.session.id;
+
+  source.state.messages = [...source.state.messages, {
+    id: 'm3', role: 'user', content: '原窗口新增一条', createdAt: '2026-12-17T10:00:00.000Z',
+  }];
+  source.state.revision = 'revision-2';
+  const blocked = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '暂时不能直接续接' });
+  assert.equal(blocked.code, 40901);
+  assert.match(blocked.message, /源会话在导入后已有变化/u);
+  assert.equal(source.state.runCalls, 0);
+
+  const synchronized = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(synchronized.code, 0, synchronized.message);
+  assert.equal(synchronized.data.session.id, sessionId);
+  assert.equal(synchronized.data.createdSession, false);
+  assert.equal(synchronized.data.importedMessages, 1);
+  assert.equal(synchronized.data.totalImported, 3);
+  assert.equal(synchronized.data.resumeBound, true);
+
+  const continued = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '同步后继续' });
+  assert.equal(continued.code, 0, continued.message);
+  for (let attempt = 0; attempt < 100 && source.state.runCalls < 1; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(source.state.runCalls, 1);
+  assert.equal(source.state.seenRequests[0].externalSessionId, 'source-thread-1');
+
+  source.state.messages[1] = { ...source.state.messages[1], content: '已改写的旧回复' };
+  source.state.revision = 'revision-3';
+  const rewritten = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(rewritten.code, 40901);
+  assert.match(rewritten.message, /改写了?已导入历史/u);
+  const history = await request(`/sessions/${sessionId}/history`);
+  assert.ok(history.data.events.some(event => event.payload.content === '已经检查完成'));
+  assert.equal(source.state.runCalls, 1);
+});
+
 test('原会话运行中只允许历史导入，续接会被拒绝', { timeout: 30000 }, async t => {
   const { cwd, source, request } = await fixture(t, baseMessages, {
     mutate(state) { state.active = true; },
@@ -320,6 +392,31 @@ test('续接所需历史分页未完成时保持内置占位，源会话新增�
   assert.equal(continued.data.truncated, false);
   assert.equal(continued.data.resumeBound, true);
   assert.equal(continued.data.session.activeHarness, 'codex');
+
+  source.state.messages = [...source.state.messages, ...Array.from({ length: 2_001 }, (_, index) => ({
+    id: `late-bulk-${index}`,
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    content: `后续消息 ${index}`,
+    createdAt: new Date(Date.UTC(2026, 11, 18, 8, 0, index)).toISOString(),
+  }))];
+  source.state.revision = 'revision-3';
+  const partialSync = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(partialSync.code, 0, partialSync.message);
+  assert.equal(partialSync.data.importedMessages, 2_000);
+  assert.equal(partialSync.data.truncated, true);
+  assert.equal(partialSync.data.resumeBound, false);
+  assert.equal(partialSync.data.session.activeHarness, 'creaone-native');
+  const fullySynced = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(fullySynced.code, 0, fullySynced.message);
+  assert.equal(fullySynced.data.importedMessages, 1);
+  assert.equal(fullySynced.data.totalImported, 4_003);
+  assert.equal(fullySynced.data.truncated, false);
+  assert.equal(fullySynced.data.resumeBound, true);
+  assert.equal(fullySynced.data.session.activeHarness, 'codex');
 });
 
 test('排队的原线程续接在源会话变化后暂停队首，不自动循环重试或写入用户消息', { timeout: 30000 }, async t => {

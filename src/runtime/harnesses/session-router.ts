@@ -661,7 +661,7 @@ export class SessionRouter {
             try {
               // 导入来源的续接必须在落用户消息和启动模型前再次核对源时间线、cwd 与运行状态。
               await this.externalSessionContinuity?.verifyResume(
-                id, importedHarness, importedSessionId, controller.signal);
+                id, importedHarness, importedSessionId, cwd, controller.signal);
               const next = commitUserMessage();
               if (queuedMessage) this.publish('user_message', queuedMessage);
               return await runExternalTurn(next);

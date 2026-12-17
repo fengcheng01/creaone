@@ -14,7 +14,13 @@ const importPageLimit = 100;
 const importPageCap = 400;
 
 export interface ExternalSessionContinuity {
-  verifyResume(sessionId: string, harnessId: ExternalSessionHarness, externalId: string, signal: AbortSignal): Promise<void>;
+  verifyResume(
+    sessionId: string,
+    harnessId: ExternalSessionHarness,
+    externalId: string,
+    actualCwd: string,
+    signal: AbortSignal,
+  ): Promise<void>;
   recordCompletedTurn(sessionId: string, harnessId: ExternalSessionHarness, externalId: string): Promise<void>;
 }
 
@@ -139,13 +145,15 @@ export class ExternalSessions implements ExternalSessionContinuity {
   ): Promise<ExternalSessionImportResult> {
     const existing = this.store.externalSessionImportBySource(
       input.harnessId, input.profileKey, input.externalId);
-    if (existing?.resumeBound) {
-      throw new ApiError(40901, '该会话已绑定原 Agent 线程，后续消息直接在原线程继续，无需重复导入');
+    if (existing?.resumeBound && input.mode !== 'resume') {
+      throw new ApiError(40901, '该会话已绑定原 Agent 线程；如需同步原窗口新增历史，请选择「继续原会话」再导入');
     }
     const source = this.source(input.harnessId);
     const combinedSignal = AbortSignal.any([signal, this.signal]);
     let cursor = existing?.importedThrough;
     const known = new Set(existing ? this.store.externalSessionMessageIds(existing.sessionId) : []);
+    const importedMessages = existing
+      ? this.store.externalSessionImportedMessages(existing.sessionId) : new Map();
     const previousIds = new Set(known);
     let restartedForNewRevision = !cursor;
     const scannedIds = new Set<string>();
@@ -180,7 +188,13 @@ export class ExternalSessions implements ExternalSessionContinuity {
         throw new ApiError(40901, '源会话在导入过程中发生变化，已停止写入，请重新预览后再导入');
       }
       const fresh = page.messages.filter(message => !known.has(message.id));
-      for (const message of page.messages) scannedIds.add(message.id);
+      for (const message of page.messages) {
+        scannedIds.add(message.id);
+        const imported = importedMessages.get(message.id);
+        if (imported && (imported.role !== message.role || imported.content !== message.content.trim())) {
+          throw new ApiError(40901, '源会话已改写已导入历史，已停止续接；请保留本地历史并改从历史交接');
+        }
+      }
       let pageLimited = false;
       for (const message of fresh) {
         if (known.has(message.id)) continue;
@@ -239,8 +253,9 @@ export class ExternalSessions implements ExternalSessionContinuity {
       if (summary.active === true) {
         throw new ApiError(40901, '原会话仍在运行，请先关闭原窗口后再继续');
       }
-      const workspaceRoot = workspace?.rootPath ? canonicalOptional(workspace.rootPath) : canonicalCwd;
-      if (workspaceRoot !== canonicalCwd) {
+      const workspaceRoot = workspace?.kind === 'coding' && workspace.rootPath
+        ? canonicalOptional(workspace.rootPath) : undefined;
+      if (!workspaceRoot || workspaceRoot !== canonicalCwd) {
         throw new ApiError(40901, '原会话工作目录与所选工作区不一致，不能继续原线程');
       }
     }
@@ -295,6 +310,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
     sessionId: string,
     harnessId: ExternalSessionHarness,
     externalId: string,
+    actualCwd: string,
     signal: AbortSignal = this.signal,
   ) {
     const imported = this.store.externalSessionImport(sessionId);
@@ -314,11 +330,15 @@ export class ExternalSessions implements ExternalSessionContinuity {
     }
     const cwd = canonicalOptional(result.summary.cwd);
     const importedCwd = canonicalOptional(imported.sourceCwd);
-    if (!cwd || (importedCwd && cwd !== importedCwd)) {
+    if (!cwd || !importedCwd || cwd !== importedCwd) {
       throw new ApiError(40901, '原 Agent 会话的工作目录已变化，无法静默续接；请重新导入或改从历史交接');
     }
+    const sentCwd = canonicalOptional(actualCwd);
+    if (!sentCwd || sentCwd !== cwd) {
+      throw new ApiError(40901, '当前会话工作区与原 Agent 会话目录不一致，已停止续接；请在原目录的编码工作区打开该会话');
+    }
     if (result.sourceRevision !== imported.sourceRevision) {
-      throw new ApiError(40901, '源会话在导入后已有变化，已停止续接；请重新导入最新历史或改从历史交接');
+      throw new ApiError(40901, '源会话在导入后已有变化，已停止续接；请重新导入同一会话并选择「继续原会话」同步新增历史，若历史已被改写或截断则改从历史交接');
     }
   }
 

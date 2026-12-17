@@ -1144,6 +1144,7 @@ export class WorkflowPipelineEngine {
     this.assertIdle(sessionId);
     if (!participatingRoles(run.mode, run.graphSnapshot).includes(role)) throw new ApiError(40001, '该阶段不属于本次运行，无法重跑');
     const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
+    let retryRouteProblem: string | undefined;
     if (override) {
       const previous = profile.roles[role];
       const harnessChanged = Boolean(override.harnessId && override.harnessId !== previous.harnessId);
@@ -1159,7 +1160,25 @@ export class WorkflowPipelineEngine {
         profile.roles[role].modelSource = previousSource === 'native' ? 'native' : 'inherit';
         delete profile.roles[role].sharedConnectionId;
       }
-      if (harnessChanged || modelChanged) {
+      // 只切换模型时沿用原连接版本。连接地址、协议或鉴权方式若已变化，由后续冻结绑定校验暂停本次重跑；
+      // “换模型”不是用户对另一条连接地址的确认。
+      const retainedBinding = !harnessChanged && modelChanged ? previous.modelBinding : undefined;
+      if (retainedBinding) {
+        const binding: WorkflowModelBinding = {
+          ...retainedBinding,
+          modelId: profile.roles[role].modelId,
+        };
+        profile.roles[role].modelBinding = binding;
+        profile.roles[role].modelSource = binding.source;
+        if (binding.source === 'creaone' && binding.connectionId) {
+          profile.roles[role].sharedConnectionId = binding.connectionId;
+        } else {
+          delete profile.roles[role].sharedConnectionId;
+        }
+      } else if (!harnessChanged && modelChanged && previousSource !== 'native') {
+        // 旧运行没有可核对的连接版本时，不能用当前配置补一个看似相等的绑定。
+        retryRouteProblem = '原阶段缺少冻结的模型连接版本，无法只切换模型重跑；请重新启动任务并确认当前路由';
+      } else if (harnessChanged || modelChanged) {
         delete profile.roles[role].modelBinding;
         const binding = this.roleModelBinding(profile.roles[role]);
         profile.roles[role].modelBinding = binding;
@@ -1193,6 +1212,7 @@ export class WorkflowPipelineEngine {
       this.update(execution, {
         profileSnapshot: profile, status: runningStatus, currentPhase: runningStatus, loopTriggered: false,
       });
+      if (retryRouteProblem) throw new ModelRouteChangedError(retryRouteProblem);
       if (role === 'frontend' || role === 'backend') {
         this.assertPlanApproved(execution.run);
         const outcome = await this.implement(execution, 'fixing', [role], isolated);
@@ -2189,7 +2209,7 @@ export class WorkflowPipelineEngine {
     const run = execution.run;
     // 新一轮编码或返工尚未产生可合并的工作树，不能沿用上一轮的完成状态。
     this.update(execution, clearedMergeProgress);
-    // 单角色失败不再立即中止整条流水线：每个角色最多自动重试 1 次，仍失败则仅标记该阶段失败并继续推进审测/返工。
+    // 普通单角色失败最多自动重试 1 次后继续推进；模型路由变化属于整轮暂停，必须立即向上抛出。
     const retryHint = (error: unknown) => {
       const detail = error instanceof EmptyImplementationOutput ? error.detail : apiError(error).message;
       return error instanceof EmptyImplementationOutput
@@ -2219,6 +2239,7 @@ export class WorkflowPipelineEngine {
             { trigger: attempt > 1 ? '上次实现失败，自动重试。' + trigger : trigger });
         } catch (error) {
           execution.controller.signal.throwIfAborted();
+          if (error instanceof ModelRouteChangedError) throw error;
           lastError = error;
           if (attempt >= 2) throw error;
         }
@@ -2237,6 +2258,7 @@ export class WorkflowPipelineEngine {
           if (task) { tasks.push(task); succeeded++; }
         } catch (error) {
           execution.controller.signal.throwIfAborted();
+          if (error instanceof ModelRouteChangedError) throw error;
           failures.push(error);
         }
       }
@@ -2244,6 +2266,10 @@ export class WorkflowPipelineEngine {
       // 并行实现：等待全部角色各自完成（含自动重试），不做「一个失败全部中止」，保留成功角色的工作树用于合并。
       const settled = await Promise.allSettled(roles.map(role => dispatch(role)));
       execution.controller.signal.throwIfAborted();
+      const routeError = settled.find(
+        (result): result is PromiseRejectedResult =>
+          result.status === 'rejected' && result.reason instanceof ModelRouteChangedError);
+      if (routeError) throw routeError.reason;
       for (const result of settled) {
         if (result.status === 'fulfilled' && result.value) { tasks.push(result.value); succeeded++; }
         else if (result.status === 'rejected') failures.push(result.reason);

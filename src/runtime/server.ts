@@ -10,7 +10,7 @@ import { TaskResultTracker } from './activity-results.ts';
 import type { TaskResultSignal } from './activity-results.ts';
 import { resolveDeliverableWithJobs } from './deliverables.ts';
 import { listenLoopback } from '../platform/loopback.ts';
-import { dataHome, fileInfo, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
+import { dataHome, fileInfo, hostHomeDirectory, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
 import {
   agentConfigPatchSchema, agentModelConnectionSchema, agentModelConnectionTestSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
   checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, desktopConfigPatchSchema, emptyBodySchema, mergeTaskSchema,
@@ -1341,7 +1341,8 @@ export async function startRuntime({
               (target === 'claude-code' || target === 'codex')) {
             const binding = store.harnessBinding(id, target);
             if (binding?.externalSessionId) {
-              await externalSessions.verifyResume(id, target, binding.externalSessionId, shutdown.signal);
+              const cwd = store.workspace(session.workspaceId).rootPath ?? hostHomeDirectory();
+              await externalSessions.verifyResume(id, target, binding.externalSessionId, cwd, shutdown.signal);
             }
           }
           return send(res, agent.start(id, input));

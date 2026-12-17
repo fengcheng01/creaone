@@ -2967,7 +2967,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
               ? `已导入 ${count} 条可见历史${result.resumeBound ? "，并绑定原线程" : ""}`
               : result.importedMessages
                 ? `已补充 ${result.importedMessages} 条新消息`
-                : "来源会话没有新增消息"
+                : input.mode === "resume" && result.resumeBound
+                  ? "来源会话没有新增消息，原线程续接已恢复"
+                  : "来源会话没有新增消息"
         );
         return result;
       } catch (err) {

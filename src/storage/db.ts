@@ -484,6 +484,10 @@ export class Store extends DatabaseConnection {
       sessionId, harnessId, binding.externalSessionId, binding.lastSyncedSeq, now(), binding.receiverVersion, binding.routeId ?? '');
   }
 
+  clearHarnessBinding(sessionId: string, harnessId: HarnessId) {
+    this.run('DELETE FROM session_harness_bindings WHERE session_id=? AND harness_id=?', sessionId, harnessId);
+  }
+
   private externalSessionImportValue(row: {
     sessionId: string; sourceHarness: ExternalSessionHarness; sourceProfileKey: string; sourceExternalId: string;
     sourceCwd: string | null; sourceRevision: string; importedThrough: string | null; importedCount: number;
@@ -525,6 +529,28 @@ export class Store extends DatabaseConnection {
   externalSessionMessageIds(sessionId: string): Set<string> {
     return new Set(this.all<{ id: string }>(
       'SELECT source_item_id AS id FROM external_session_messages WHERE session_id=?', sessionId).map(row => row.id));
+  }
+
+  externalSessionImportedMessages(sessionId: string) {
+    const imported = new Map<string, { role: 'user' | 'assistant'; content: string }>();
+    const rows = this.all<{ payloadJson: string; role: 'user' | 'assistant' }>(
+      "SELECT payload_json AS payloadJson, role FROM events WHERE session_id=? " +
+      "AND type IN ('user_message','assistant_message') ORDER BY seq", sessionId);
+    for (const row of rows) {
+      try {
+        const payload = JSON.parse(row.payloadJson) as {
+          imported?: boolean;
+          content?: string;
+          importSource?: { sourceItemId?: string };
+        };
+        if (payload.imported && payload.importSource?.sourceItemId && typeof payload.content === 'string') {
+          imported.set(payload.importSource.sourceItemId, { role: row.role, content: payload.content });
+        }
+      } catch {
+        // 忽略损坏的历史事件；来源消息 ID 的截断保护仍由 external_session_messages 负责。
+      }
+    }
+    return imported;
   }
 
   updateExternalSessionRevision(sessionId: string, sourceRevision: string, sourceCwd?: string) {
@@ -612,6 +638,12 @@ export class Store extends DatabaseConnection {
 
       let resumeBound = existing?.resumeBound ?? false;
       const bindNow = input.mode === 'resume' && input.complete;
+      const pauseIncompleteResume = Boolean(existing?.resumeBound && input.mode === 'resume' && !input.complete);
+      if (pauseIncompleteResume) {
+        resumeBound = false;
+        // 未同步完整的新历史不能继续沿用旧游标或原线程绑定。
+        this.clearHarnessBinding(sessionId, input.sourceHarness);
+      }
       if (bindNow) {
         this.saveHarnessBinding(sessionId, input.sourceHarness, {
           externalSessionId: input.externalId,
@@ -622,12 +654,15 @@ export class Store extends DatabaseConnection {
         resumeBound = true;
       }
       if (bindNow || existing) {
+        const keepCurrentHarness = Boolean(existing && !existing.resumeBound && input.mode === 'history');
+        const current = this.session(sessionId);
         this.run('UPDATE sessions SET updated_at=?, active_harness=?, active_model=?, active_provider=?, active_model_source=? WHERE id=?',
           existing ? now() : input.sourceUpdatedAt || now(),
-          bindNow || existing?.resumeBound ? input.sourceHarness : this.session(sessionId).activeHarness ?? NATIVE_HARNESS,
-          bindNow ? input.model ?? '' : this.session(sessionId).activeModel ?? '',
-          bindNow ? '' : this.sessionProvider(sessionId) ?? '',
-          bindNow ? input.model ? 'native' : 'default' : this.session(sessionId).activeModelSource ?? 'native', sessionId);
+          resumeBound ? input.sourceHarness : keepCurrentHarness ? current.activeHarness ?? NATIVE_HARNESS : NATIVE_HARNESS,
+          resumeBound ? input.model ?? '' : keepCurrentHarness ? current.activeModel ?? '' : '',
+          resumeBound ? '' : keepCurrentHarness ? this.sessionProvider(sessionId) ?? '' : '',
+          resumeBound ? input.model ? 'native' : 'default' : keepCurrentHarness ? current.activeModelSource ?? 'native' : 'native',
+          sessionId);
       }
       this.run('UPDATE external_session_imports SET source_cwd=?, source_revision=?, imported_through=?, ' +
         'imported_count=imported_count+?, resume_bound=?, updated_at=? WHERE session_id=?',
