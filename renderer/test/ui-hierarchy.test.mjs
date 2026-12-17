@@ -26,6 +26,11 @@ test("编排画布保留可读缩放下限，低缩放切换概览并保留键�
 test("未配置模型时首页直接引导连接模型，并暂不显示不可执行的任务示例", () => {
   assert.match(chat, /className="welcome-model-setup"/);
   assert.match(chat, /先连接一个模型/);
+  assert.match(chat, /添加模型供应商并选择可用模型后即可开始对话。/);
+  assert.doesNotMatch(
+    chat,
+    /className="welcome-model-setup"[\s\S]*?添加模型供应商，或同步本机 Magpie 路由模型后即可开始对话。/
+  );
   assert.match(chat, /openSettings\("models"\)/);
   assert.match(chat, /!needsModel && !inputText\.trim\(\) && !selectedSkill/);
   assert.match(appCss, /\.welcome-model-setup\s*\{/);

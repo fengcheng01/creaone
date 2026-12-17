@@ -2650,7 +2650,7 @@ export const ChatStage: React.FC = () => {
                   </span>
                   <span className="welcome-model-setup-copy">
                     <strong>先连接一个模型</strong>
-                    <small>添加模型供应商，或同步本机 Magpie 路由模型后即可开始对话。</small>
+                    <small>添加模型供应商并选择可用模型后即可开始对话。</small>
                   </span>
                   <button
                     type="button"
