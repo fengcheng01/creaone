@@ -1039,12 +1039,19 @@ export class OrchestratorEngine {
     return this.awaitingWorkerExit.has(taskId);
   }
 
-  async cleanupSession(sessionId: string) {
-    await this.abortSessionTasks(sessionId);
+  /** 只检查删除前置条件，供批量删除在开始清理前先确认所有会话。 */
+  assertSessionCleanupReady(sessionId: string) {
     const tasks = this.store.agentTasks(sessionId);
     if (tasks.some(task => this.awaitingWorkerExit.has(task.id))) {
       throw new ApiError(40901, 'Worker 仍在退出，请确认退出后再删除会话或工作区');
     }
+  }
+
+  async cleanupSession(sessionId: string) {
+    this.assertSessionCleanupReady(sessionId);
+    await this.abortSessionTasks(sessionId);
+    this.assertSessionCleanupReady(sessionId);
+    const tasks = this.store.agentTasks(sessionId);
     const repo = detectGitRepo(this.scope(sessionId));
     await Promise.allSettled(tasks.map(task => this.discarding.get(task.id)));
     const trees = tasks.flatMap(({ worktreePath, worktreeBranch }) => worktreePath && worktreeBranch

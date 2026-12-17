@@ -1101,68 +1101,80 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                     : searching || filter !== "all"
                       ? `已显示当前筛选的全部 ${history.records.length} 条已结束任务`
                       : `已显示所选范围内全部 ${history.records.length} 条已结束任务`}</span>
-            <div className="task-notification-options">
-              {window.creaoneHost?.setApprovalNotifications && <label>
-                <input type="checkbox" checked={notify} onChange={(event) => {
-                  setNotify(event.target.checked);
-                  localStorage.setItem(notificationKey, event.target.checked ? "1" : "0");
-                }} />后台待确认时发送桌面通知
-              </label>}
-              {window.creaoneHost?.setTaskNotifications && <label>
-                <input type="checkbox" checked={taskNotify.failed}
-                  onChange={(event) => updateTaskNotify({ failed: event.target.checked })} />
-                后台任务失败时发送桌面通知
-              </label>}
-              {window.creaoneHost?.setTaskNotifications && <label>
-                <input type="checkbox" checked={taskNotify.completed}
-                  onChange={(event) => updateTaskNotify({ completed: event.target.checked })} />
-                后台任务完成时发送桌面通知
-              </label>}
-              {window.creaoneHost?.setTaskNotifications && <label>
-                <input type="checkbox" checked={taskNotify.quietHours?.enabled ?? false}
-                  onChange={(event) => updateTaskQuietHours({ enabled: event.target.checked })} />
-                勿扰时段不发送任务结果通知
-              </label>}
-              {window.creaoneHost?.setTaskNotifications && taskNotify.quietHours?.enabled && (
-                <span className="task-quiet-hours">
-                  <input type="time" aria-label="勿扰开始时间" value={taskNotify.quietHours.start}
-                    onChange={(event) => {
-                      if (/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(event.target.value)) {
-                        updateTaskQuietHours({ start: event.target.value });
-                      }
-                    }} />
-                  <span>至</span>
-                  <input type="time" aria-label="勿扰结束时间" value={taskNotify.quietHours.end}
-                    onChange={(event) => {
-                      if (/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(event.target.value)) {
-                        updateTaskQuietHours({ end: event.target.value });
-                      }
-                    }} />
-                  <small className={taskNotify.quietHours.start === taskNotify.quietHours.end
-                    ? "task-notification-warning" : ""}>
-                    {taskNotify.quietHours.start === taskNotify.quietHours.end
-                      ? "开始和结束相同，勿扰时段不会生效"
-                      : "按本机时间生效，跨午夜可用，静默期间不补发"}
+            {(window.creaoneHost?.setApprovalNotifications || window.creaoneHost?.setTaskNotifications) && (
+              <details className="task-notification-disclosure">
+                <summary>
+                  <span>通知设置</span>
+                  <small>
+                    审批提醒{notify ? "开" : "关"} · 任务结果{taskNotify.failed || taskNotify.completed ? "开" : "关"}
                   </small>
-                </span>
-              )}
-              {window.creaoneHost?.setTaskNotifications && mutedSessionIds.length > 0 && (
-                <button type="button" className="task-notification-clear"
-                  onClick={() => updateTaskNotify({ mutedSessionIds: [] })}>
-                  清除会话静音（{mutedSessionIds.length}）
-                </button>
-              )}
-            </div>
-            {(window.creaoneHost?.notifyTest || notificationSupported === false) && (
-              <div className="task-notification-actions">
-                <span role="status" className={notificationSupported === false || notificationDenied
-                  ? "task-notification-warning" : ""}>{notificationHint}</span>
-                {window.creaoneHost?.notifyTest && <button type="button"
-                  disabled={notificationSupported === false || testingNotification}
-                  onClick={() => void sendTestNotification()}>
-                  {testingNotification ? "发送中…" : "发送测试通知"}
-                </button>}
-              </div>
+                </summary>
+                <div className="task-notification-panel">
+                  <div className="task-notification-options">
+                    {window.creaoneHost?.setApprovalNotifications && <label>
+                      <input type="checkbox" checked={notify} onChange={(event) => {
+                        setNotify(event.target.checked);
+                        localStorage.setItem(notificationKey, event.target.checked ? "1" : "0");
+                      }} />后台待确认时发送桌面通知
+                    </label>}
+                    {window.creaoneHost?.setTaskNotifications && <label>
+                      <input type="checkbox" checked={taskNotify.failed}
+                        onChange={(event) => updateTaskNotify({ failed: event.target.checked })} />
+                      后台任务失败时发送桌面通知
+                    </label>}
+                    {window.creaoneHost?.setTaskNotifications && <label>
+                      <input type="checkbox" checked={taskNotify.completed}
+                        onChange={(event) => updateTaskNotify({ completed: event.target.checked })} />
+                      后台任务完成时发送桌面通知
+                    </label>}
+                    {window.creaoneHost?.setTaskNotifications && <label>
+                      <input type="checkbox" checked={taskNotify.quietHours?.enabled ?? false}
+                        onChange={(event) => updateTaskQuietHours({ enabled: event.target.checked })} />
+                      勿扰时段不发送任务结果通知
+                    </label>}
+                    {window.creaoneHost?.setTaskNotifications && taskNotify.quietHours?.enabled && (
+                      <span className="task-quiet-hours">
+                        <input type="time" aria-label="勿扰开始时间" value={taskNotify.quietHours.start}
+                          onChange={(event) => {
+                            if (/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(event.target.value)) {
+                              updateTaskQuietHours({ start: event.target.value });
+                            }
+                          }} />
+                        <span>至</span>
+                        <input type="time" aria-label="勿扰结束时间" value={taskNotify.quietHours.end}
+                          onChange={(event) => {
+                            if (/^(?:[01]\d|2[0-3]):[0-5]\d$/u.test(event.target.value)) {
+                              updateTaskQuietHours({ end: event.target.value });
+                            }
+                          }} />
+                        <small className={taskNotify.quietHours.start === taskNotify.quietHours.end
+                          ? "task-notification-warning" : ""}>
+                          {taskNotify.quietHours.start === taskNotify.quietHours.end
+                            ? "开始和结束相同，勿扰时段不会生效"
+                            : "按本机时间生效，跨午夜可用，静默期间不补发"}
+                        </small>
+                      </span>
+                    )}
+                    {window.creaoneHost?.setTaskNotifications && mutedSessionIds.length > 0 && (
+                      <button type="button" className="task-notification-clear"
+                        onClick={() => updateTaskNotify({ mutedSessionIds: [] })}>
+                        清除会话静音（{mutedSessionIds.length}）
+                      </button>
+                    )}
+                  </div>
+                  {(window.creaoneHost?.notifyTest || notificationSupported === false) && (
+                    <div className="task-notification-actions">
+                      <span role="status" className={notificationSupported === false || notificationDenied
+                        ? "task-notification-warning" : ""}>{notificationHint}</span>
+                      {window.creaoneHost?.notifyTest && <button type="button"
+                        disabled={notificationSupported === false || testingNotification}
+                        onClick={() => void sendTestNotification()}>
+                        {testingNotification ? "发送中…" : "发送测试通知"}
+                      </button>}
+                    </div>
+                  )}
+                </div>
+              </details>
             )}
           </footer>
         </div>}

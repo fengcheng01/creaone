@@ -34,13 +34,80 @@
 }
 .task-dialog header, .task-dialog footer { justify-content: space-between; padding: 14px 20px; }
 .task-dialog footer { flex-wrap: wrap; row-gap: 8px; }
-.task-notification-options {
+.task-notification-disclosure {
+  margin-left: auto;
+}
+
+.task-notification-disclosure[open] {
+  flex: 1 0 100%;
+}
+
+.task-notification-disclosure > summary {
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  gap: 7px;
+  padding: 5px 9px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background: var(--bg-shell);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+
+.task-notification-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.task-notification-disclosure > summary::after {
+  content: "⌄";
+  color: var(--text-muted);
+  transform: translateY(-1px);
+  transition: transform 140ms ease-out;
+}
+
+.task-notification-disclosure[open] > summary::after {
+  transform: rotate(180deg) translateY(1px);
+}
+
+.task-notification-disclosure > summary:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.task-notification-disclosure > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.task-notification-disclosure > summary small {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.task-notification-panel {
+  width: 100%;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background: var(--bg-shell);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.task-notification-options {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  flex-direction: column;
   flex-wrap: wrap;
   gap: 6px 12px;
-  margin-left: auto;
+  margin-left: 0;
 }
 .task-notification-options label { white-space: nowrap; }
 .task-quiet-hours {
@@ -480,7 +547,7 @@
 .task-row strong, .task-row small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .task-row strong { font-weight: 550; font-size: 14px; }
 .task-row small { margin-top: 4px; }
-.task-row small, .task-row time, .task-row svg, .task-dialog footer { color: var(--text-secondary); font-size: 12px; }
+.task-row small, .task-row time, .task-row svg, .task-dialog footer { color: var(--text-secondary); font-size: 12.5px; }
 .task-dialog label { cursor: pointer; }
 .task-dialog input { accent-color: var(--accent); }
 .approval-card:focus { outline: 2px solid var(--accent); outline-offset: 3px; }

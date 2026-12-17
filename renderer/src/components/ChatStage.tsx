@@ -2643,6 +2643,24 @@ export const ChatStage: React.FC = () => {
           welcome && (
             <div className="empty-stage anim-in">
               <h1>今天想完成什么？</h1>
+              {needsModel && (
+                <div className="welcome-model-setup" role="status">
+                  <span className="welcome-model-setup-icon" aria-hidden="true">
+                    <Brain size={18} />
+                  </span>
+                  <span className="welcome-model-setup-copy">
+                    <strong>先连接一个模型</strong>
+                    <small>添加模型供应商，或同步本机 Magpie 路由模型后即可开始对话。</small>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-accent"
+                    onClick={() => openSettings("models")}
+                  >
+                    配置模型
+                  </button>
+                </div>
+              )}
               {runtimeStatus === "offline" && (
                 <button className="connection-retry" onClick={() => void reconnectRuntime()}>
                   本地服务离线，点击重新连接
@@ -3836,7 +3854,7 @@ export const ChatStage: React.FC = () => {
 
         {welcome && (
           <div className="task-starters" aria-label="任务示例">
-            {runtimeStatus === "online" && !inputText.trim() && !selectedSkill && starters.map(({ scene, icon: Icon, title, text }) => (
+            {runtimeStatus === "online" && !needsModel && !inputText.trim() && !selectedSkill && starters.map(({ scene, icon: Icon, title, text }) => (
               <button key={scene} title={text} onClick={() => {
                 if (scene !== activeScene) void switchScene(scene);
                 handleInputChange(text);

@@ -777,24 +777,34 @@ export const ModelsSecurityTab: React.FC = () => {
           })}
         </div>
 
-        <div className="security-guardrail-grid">
-          <div className="guardrail-box deny">
-            <div className="guardrail-box-title">⛔ 绝对红线（全模式硬拒绝 40301）</div>
-            <ul>
-              {HARD_DENY_GUARDRAILS.map((item) => (
-                <li key={item}>{item}</li>
-              ))}
-            </ul>
+        <details className="security-guardrail-details">
+          <summary>
+            <span>
+              <strong>查看全部安全护栏</strong>
+              <small>
+                强制拒绝 {HARD_DENY_GUARDRAILS.length} 条 · 二次确认 {FORCE_CONFIRM_GUARDRAILS.length} 条
+              </small>
+            </span>
+          </summary>
+          <div className="security-guardrail-grid">
+            <div className="guardrail-box deny">
+              <div className="guardrail-box-title">⛔ 绝对红线（全模式硬拒绝 40301）</div>
+              <ul>
+                {HARD_DENY_GUARDRAILS.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </div>
+            <div className="guardrail-box confirm">
+              <div className="guardrail-box-title">⚠ 次高危红线（强制二次确认，禁止本会话放行）</div>
+              <ul>
+                {FORCE_CONFIRM_GUARDRAILS.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </div>
           </div>
-          <div className="guardrail-box confirm">
-            <div className="guardrail-box-title">⚠ 次高危红线（强制二次确认，禁止本会话放行）</div>
-            <ul>
-              {FORCE_CONFIRM_GUARDRAILS.map((item) => (
-                <li key={item}>{item}</li>
-              ))}
-            </ul>
-          </div>
-        </div>
+        </details>
       </div>
 
       {/* 全局唤起快捷键 */}

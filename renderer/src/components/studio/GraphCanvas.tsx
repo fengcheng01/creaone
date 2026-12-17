@@ -71,6 +71,11 @@ type DragSession =
       moved: boolean;
     };
 
+const MANUAL_MIN_ZOOM = 0.56;
+const FIT_MIN_ZOOM = 0.72;
+const OVERVIEW_ZOOM_THRESHOLD = 0.8;
+const KEYBOARD_NODE_STEP = 16;
+
 /** 格式化节点运行态状态徽章文案 */
 function renderStatusChipText(
   mode: "design" | "runtime",
@@ -148,7 +153,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     const contentH = Math.max(300, maxY - minY);
     const zoom = Math.min(
       1.05,
-      Math.max(0.12, Math.min((rect.width - 68) / contentW, (rect.height - 124) / contentH))
+      Math.max(FIT_MIN_ZOOM, Math.min((rect.width - 68) / contentW, (rect.height - 124) / contentH))
     );
 
     setViewport({
@@ -197,7 +202,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   /** 围绕指定视口坐标缩放画布 */
   const applyZoom = useCallback((nextZoom: number, centerX?: number, centerY?: number) => {
     autoFit.current = false;
-    const clamped = Math.min(1.5, Math.max(0.12, Number(nextZoom.toFixed(2))));
+    const clamped = Math.min(1.5, Math.max(MANUAL_MIN_ZOOM, Number(nextZoom.toFixed(2))));
     const rect = viewportRef.current?.getBoundingClientRect();
     if (rect) {
       centerX ??= rect.width / 2;
@@ -215,6 +220,8 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       return { ...prev, zoom: clamped };
     });
   }, []);
+
+  const isOverview = viewport.zoom < OVERVIEW_ZOOM_THRESHOLD;
 
   // 保存最新缩放值供原生非 passive wheel 监听器同步读取
   const zoomRef = useRef(viewport.zoom);
@@ -370,7 +377,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   return (
     <div
       ref={viewportRef}
-      className={`studio-canvas-viewport ${isPanning ? "panning" : ""} ${connectFrom ? "connecting" : ""}`}
+      className={`studio-canvas-viewport ${isPanning ? "panning" : ""} ${connectFrom ? "connecting" : ""} ${isOverview ? "is-overview" : ""}`}
       onPointerDown={handleViewportPointerDown}
       onPointerMove={handleViewportPointerMove}
       onPointerUp={handleViewportPointerUp}
@@ -510,7 +517,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             const labelW = Math.max(54, edge.label.length * 9 + 18);
 
             return (
-              <g key={edge.id}>
+              <g key={edge.id} className={`studio-edge-group ${isSelected ? "selected" : ""}`}>
                 <path className="studio-edge-hit" d={d} data-edge-hit={edge.id} />
                 <path className={cls} d={d} markerEnd={marker} />
                 {edge.label && (
@@ -565,6 +572,37 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               data-node-id={node.id}
               className={`studio-node-card ${isSelected ? "selected" : ""} ${stateClass} ${isWaitingApproval ? "waiting-approval" : ""}`}
               style={{ left: node.x, top: node.y }}
+              role={showInlineGateActions ? "group" : "button"}
+              tabIndex={0}
+              aria-pressed={showInlineGateActions ? undefined : isSelected}
+              aria-label={`${node.title}，${kindLabel}，${engMeta.shortLabel}，${renderStatusChipText(
+                mode,
+                rtStatus,
+                visual?.durationText ?? "",
+                isWaitingApproval
+              )}。按 Enter 或空格选择节点${isDesign && onMoveNode ? "，方向键移动节点" : ""}`}
+              onKeyDown={(event) => {
+                if (event.target !== event.currentTarget) return;
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  onSelect({ kind: "node", id: node.id });
+                  return;
+                }
+                if (!isDesign || !onMoveNode) return;
+                const step = event.shiftKey ? KEYBOARD_NODE_STEP * 3 : KEYBOARD_NODE_STEP;
+                const delta = event.key === "ArrowLeft"
+                  ? [-step, 0]
+                  : event.key === "ArrowRight"
+                    ? [step, 0]
+                    : event.key === "ArrowUp"
+                      ? [0, -step]
+                      : event.key === "ArrowDown"
+                        ? [0, step]
+                        : null;
+                if (!delta) return;
+                event.preventDefault();
+                onMoveNode(node.id, node.x + delta[0], node.y + delta[1], true);
+              }}
             >
               <div className="studio-node-stripe" style={{ background: engMeta.color }} />
 
@@ -701,6 +739,14 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           －
         </button>
         <span className="studio-zoom-readout">{Math.round(viewport.zoom * 100)}%</span>
+        {isOverview && (
+          <span
+            className="studio-overview-badge"
+            title="已隐藏次要标签，放大后恢复完整信息"
+          >
+            概览
+          </span>
+        )}
         <button
           type="button"
           className="btn btn-subtle studio-btn-sm"

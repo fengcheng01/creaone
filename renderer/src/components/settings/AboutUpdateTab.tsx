@@ -290,41 +290,43 @@ export const AboutUpdateTab: React.FC = () => {
       </form>
 
       {/* 4. Win / Mac 无商业签名首次安装放行指引 */}
-      <div className="ext-card">
-        <div className="ext-top">
+      <details className="ext-card about-install-details">
+        <summary className="ext-top">
           <strong>首次安装无签名放行指引（团队内测版）</strong>
           <span className="source-tag builtin">Win / Mac 两步放行</span>
-        </div>
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-          当前内测包暂未购买商业代码签名证书，首次运行若被系统安全策略拦截，请按对应平台两步放行即可正常使用：
-        </div>
-        <div className="about-guide-grid">
-          <div className="about-guide-box">
-            <strong>🪟 Windows（SmartScreen 筛选器）</strong>
-            <ol>
-              <li>
-                双击 <code>.exe</code> 安装包弹出蓝框提示“Windows 已保护你的电脑”时，点击左侧{" "}
-                <b>更多信息（More info）</b>。
-              </li>
-              <li>
-                随后点击底部出现的 <b>仍要运行（Run anyway）</b> 按钮即可完成安装。
-              </li>
-            </ol>
+        </summary>
+        <div className="about-install-details-body">
+          <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+            当前内测包暂未购买商业代码签名证书，首次运行若被系统安全策略拦截，请按对应平台两步放行即可正常使用：
           </div>
-          <div className="about-guide-box">
-            <strong>🍎 macOS（Apple 芯片 arm64 / Intel x64）</strong>
-            <ol>
-              <li>
-                分别下载对应芯片包：<code>CreaOne-&lt;版本&gt;-mac-arm64.dmg</code> 或{" "}
-                <code>CreaOne-&lt;版本&gt;-mac-x64.dmg</code>；将 <code>CreaOne.app</code> 拖入「应用程序」后首次双击若提示无法验证开发者，先点「完成/取消」。
-              </li>
-              <li>
-                打开 <b>系统设置 → 隐私与安全性</b>，在下方点击 <b>仍要打开（Open Anyway）</b> 并输入开机密码确认。
-              </li>
-            </ol>
+          <div className="about-guide-grid">
+            <div className="about-guide-box">
+              <strong>🪟 Windows（SmartScreen 筛选器）</strong>
+              <ol>
+                <li>
+                  双击 <code>.exe</code> 安装包弹出蓝框提示“Windows 已保护你的电脑”时，点击左侧{" "}
+                  <b>更多信息（More info）</b>。
+                </li>
+                <li>
+                  随后点击底部出现的 <b>仍要运行（Run anyway）</b> 按钮即可完成安装。
+                </li>
+              </ol>
+            </div>
+            <div className="about-guide-box">
+              <strong>🍎 macOS（Apple 芯片 arm64 / Intel x64）</strong>
+              <ol>
+                <li>
+                  分别下载对应芯片包：<code>CreaOne-&lt;版本&gt;-mac-arm64.dmg</code> 或{" "}
+                  <code>CreaOne-&lt;版本&gt;-mac-x64.dmg</code>；将 <code>CreaOne.app</code> 拖入「应用程序」后首次双击若提示无法验证开发者，先点「完成/取消」。
+                </li>
+                <li>
+                  打开 <b>系统设置 → 隐私与安全性</b>，在下方点击 <b>仍要打开（Open Anyway）</b> 并输入开机密码确认。
+                </li>
+              </ol>
+            </div>
           </div>
         </div>
-      </div>
+      </details>
     </>
   );
 };

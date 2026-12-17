@@ -938,9 +938,11 @@ export class SessionRouter {
 
   async forget(ids: string[], remove: () => void) {
     for (const id of ids) this.ensureIdle(id);
-    const sessions = ids.map(id => this.store.session(id));
     for (const id of ids) this.exclusive.add(id);
     try {
+      const sessions = ids.map(id => this.store.session(id));
+      // 先确认全部会话都能清理，避免后面的忙碌 Worker 阻断时，前面的工作树已经被删除。
+      for (const session of sessions) this.orchestrator?.assertSessionCleanupReady(session.id);
       for (const session of sessions) {
         await this.orchestrator?.cleanupSession(session.id);
         const root = session.workspaceKind === 'coding' ? this.store.workspace(session.workspaceId).rootPath : null;

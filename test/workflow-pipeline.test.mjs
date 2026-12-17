@@ -403,6 +403,74 @@ test('整条编排停止后等待未退出 Worker，确认退出后再自动清�
   assert.equal(existsSync(worker.worktreePath), false);
 });
 
+test('删除工作区先检查全部会话，后置忙碌 Worker 阻断时保留前面会话的工作树', { timeout: 45000 }, async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  const external = {
+    id: 'codex', name: '工作区删除顺序 Worker',
+    capabilities: { canBeMaster: true, canInjectMcp: false, supportsResume: false, supportsApprovals: true,
+      supportsStreaming: true, supportsOfficeAndBrowser: false },
+    async probe() { return { id: this.id, name: this.name, available: true, authenticated: true, defaultModel: 'primary' }; },
+    async run(_request, callbacks) {
+      callbacks.bind('workspace-delete-busy-worker');
+      entered.resolve();
+      await release.promise;
+    },
+  };
+  const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review(), { externalHarnesses: [external] });
+  const completedSessionId = f.path.split('/').pop();
+  const store = new Store(f.data);
+  let preservedTree;
+  try {
+    const task = store.createAgentTask({
+      id: 'workspace-delete-completed', sessionId: completedSessionId, parentTurnId: 'completed-turn',
+      masterHarness: 'creaone-native', workerHarness: 'creaone-native', role: 'backend', taskPrompt: '已完成后未合入',
+      mode: 'workspace_write', modelId: 'primary',
+    });
+    const trees = new GitWorktrees(f.data);
+    const created = await trees.createWorktree(f.root, completedSessionId, task.id);
+    store.updateAgentTask(task.id, { ...created, status: 'completed' });
+    preservedTree = { id: task.id, sessionId: completedSessionId, worktreePath: created.worktreePath };
+  } finally {
+    store.close();
+  }
+  const { data: busySession } = await f.api('/sessions', 'POST', { workspaceId: f.workspace.id, title: '忙碌会话' });
+  assert.equal((await f.configure({
+    requirePlanApproval: false,
+    roles: {
+      planner: { harnessId: 'creaone-native' },
+      backend: { harnessId: 'codex', modelId: 'primary' },
+      reviewer: { harnessId: 'creaone-native' },
+    },
+  })).code, 0);
+  const busyPath = '/sessions/' + busySession.id;
+  const { data: started } = await f.api(busyPath + '/workflows', 'POST', { prompt: '删除工作区顺序验证', mode: 'backend_only' });
+  assert.equal(started.status, 'planning');
+  await entered.promise;
+  const { data: busyTasks } = await f.api(busyPath + '/tasks');
+  const busyWorker = busyTasks.find(task => task.mode === 'workspace_write');
+  assert.ok(busyWorker?.worktreePath && existsSync(busyWorker.worktreePath));
+
+  const blocked = await f.api('/workspaces/' + f.workspace.id, 'DELETE');
+  assert.equal(blocked.code, 40901);
+  assert.match(blocked.message, /Worker 仍在退出/u);
+  assert.equal(existsSync(preservedTree.worktreePath), true, '忙碌 Worker 阻断时不能提前删除前面会话的工作树');
+  const { data: preservedTasks } = await f.api('/sessions/' + completedSessionId + '/tasks');
+  assert.equal(preservedTasks.find(task => task.id === preservedTree.id)?.worktreePath, preservedTree.worktreePath);
+
+  release.resolve();
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const { data: current } = await f.api(busyPath + '/tasks');
+    if (!current.find(task => task.id === busyWorker.id)?.worktreePath) break;
+    await delay(25);
+  }
+  const removed = await f.api('/workspaces/' + f.workspace.id, 'DELETE');
+  assert.equal(removed.code, 0, removed.message);
+  assert.equal(existsSync(preservedTree.worktreePath), false);
+});
+
 test('Master 注入配置，关闭同步后移除编排分工', async t => {
   let externalPrompt;
   const external = {

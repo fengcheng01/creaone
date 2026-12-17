@@ -4375,6 +4375,39 @@ html[data-theme="dark"] .model-source-badge.builtin {
   cursor: pointer;
 }
 
+.about-install-details > summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.about-install-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.about-install-details > summary::after {
+  content: "⌄";
+  color: var(--text-muted);
+  transition: transform 140ms ease-out;
+}
+
+.about-install-details[open] > summary::after {
+  transform: rotate(180deg);
+}
+
+.about-install-details > summary:focus-visible,
+.security-guardrail-details > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.about-install-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding-top: 2px;
+}
+
 .about-guide-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -4386,7 +4419,7 @@ html[data-theme="dark"] .model-source-badge.builtin {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-sm);
   padding: 9px 11px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--text-secondary);
   line-height: 1.55;
 }
@@ -4699,15 +4732,66 @@ html[data-theme="dark"] .model-source-badge.builtin {
 }
 
 .default-perm-desc {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--text-secondary);
   line-height: 1.45;
+}
+
+.security-guardrail-details {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-shell);
+}
+
+.security-guardrail-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.security-guardrail-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.security-guardrail-details > summary::after {
+  content: "⌄";
+  color: var(--text-muted);
+  transition: transform 140ms ease-out;
+}
+
+.security-guardrail-details[open] > summary::after {
+  transform: rotate(180deg);
+}
+
+.security-guardrail-details > summary > span {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+}
+
+.security-guardrail-details > summary strong {
+  font-size: 12.5px;
+}
+
+.security-guardrail-details > summary small {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.security-guardrail-details[open] > summary {
+  border-bottom: 1px solid var(--border-hairline);
 }
 
 .security-guardrail-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+  padding: 10px;
 }
 
 .process-diagnostic-grid {
@@ -4761,7 +4845,7 @@ html[data-theme="dark"] .model-source-badge.builtin {
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-hairline);
   background: var(--bg-shell);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.5;
 }
 
@@ -6308,7 +6392,7 @@ html[data-theme="dark"] .acp-preset-btn.active {
 }
 
 .orch-preset-desc {
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.45;
   color: var(--text-secondary);
 }
@@ -6320,7 +6404,7 @@ html[data-theme="dark"] .acp-preset-btn.active {
 }
 
 .orch-preset-role-chip {
-  font-size: 10.5px;
+  font-size: 11.5px;
   padding: 1px 6px;
   border-radius: 4px;
   background: var(--bg-elevated);
@@ -6505,7 +6589,7 @@ html[data-theme="dark"] .acp-preset-btn.active {
 }
 
 .orch-policy-desc {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--text-secondary);
   line-height: 1.45;
   margin-top: 2px;
@@ -8113,7 +8197,7 @@ svg.studio-edge-layer {
 }
 
 .studio-edge-label-text {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   fill: var(--text-secondary);
   font-family: var(--font-sans);
@@ -8122,6 +8206,22 @@ svg.studio-edge-layer {
 
 .studio-edge-label-text.loop {
   fill: var(--red);
+}
+
+.studio-canvas-viewport.is-overview .studio-edge-group:not(.selected) .studio-edge-label-bg,
+.studio-canvas-viewport.is-overview .studio-edge-group:not(.selected) .studio-edge-label-text,
+.studio-canvas-viewport.is-overview .studio-worktree-pod-header > span:nth-child(2),
+.studio-canvas-viewport.is-overview .studio-model-tag,
+.studio-canvas-viewport.is-overview .studio-perm-tag {
+  display: none;
+}
+
+.studio-canvas-viewport.is-overview .studio-node-title {
+  font-size: 15px;
+}
+
+.studio-canvas-viewport.is-overview .studio-node-kind-pill {
+  font-size: 10.5px;
 }
 
 /* 节点卡片 */
@@ -8139,6 +8239,11 @@ svg.studio-edge-layer {
 .studio-node-card:hover {
   border-color: var(--border-strong);
   box-shadow: var(--shadow-md);
+}
+
+.studio-node-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
 }
 
 .studio-node-card.selected {
@@ -8202,7 +8307,7 @@ svg.studio-edge-layer {
 }
 
 .studio-node-title {
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 700;
   white-space: nowrap;
   overflow: hidden;
@@ -8413,6 +8518,15 @@ svg.studio-edge-layer {
   text-align: center;
   font-family: var(--font-mono);
   font-weight: 600;
+}
+
+.studio-overview-badge {
+  padding: 2px 6px;
+  border-radius: 99px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 700;
 }
 
 .studio-canvas-hint-pill {
@@ -9757,6 +9871,65 @@ svg.studio-edge-layer {
 .welcome .composer-input { min-height: 58px; font-size: 15px; }
 .composer-input::placeholder { color: var(--text-muted); }
 .connection-retry { color: var(--red); }
+.welcome-model-setup {
+  width: min(560px, 100%);
+  margin-top: 8px;
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  text-align: left;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.welcome-model-setup-icon {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.welcome-model-setup-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.welcome-model-setup-copy strong {
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.welcome-model-setup-copy small {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.welcome-model-setup > button {
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .welcome-model-setup {
+    flex-wrap: wrap;
+  }
+
+  .welcome-model-setup > button {
+    width: 100%;
+  }
+}
+
 .task-starters {
   display: flex;
   flex-wrap: wrap;
