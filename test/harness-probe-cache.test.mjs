@@ -111,6 +111,155 @@ test('引擎实时上报的上下文窗口写入探测缓存并在复检后保�
   assert.equal(reconfigured.models.find(model => model.id === 'group/routed'), undefined);
 });
 
+test('刷新引擎列表不会把实时上报的上下文窗口刷回探测旧值', async () => {
+  const { records, cache } = memoryProbeCache();
+  let calls = 0;
+  const registry = new HarnessRegistry(
+    [fakeAdapter(async () => {
+      calls++;
+      return {
+        ...harnessInfo('1.0.0'),
+        models: [{ id: 'fake-model', label: 'Fake Model', contextWindow: 128_000 }],
+      };
+    })],
+    () => ({}),
+    { probeCache: cache },
+  );
+
+  assert.equal((await registry.list())[0].models[0].contextWindow, 128_000);
+  registry.rememberContextWindow('fake-agent', 'fake-model', 1_000_000);
+
+  const refreshed = await registry.listFresh();
+  assert.equal(calls, 2, '刷新列表必须发起新一轮探测');
+  assert.equal(refreshed[0].models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
+  assert.equal(records.get('fake-agent').info.models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
+  assert.equal(records.get('fake-agent').reportedContextWindows['fake-model'], 1_000_000);
+  assert.equal(registry.modelContextWindow('fake-agent', 'fake-model').tokens, 1_000_000);
+
+  const reopened = new HarnessRegistry(
+    [fakeAdapter(async () => {
+      calls++;
+      return {
+        ...harnessInfo('3.0.0'),
+        models: [{ id: 'fake-model', label: 'Fake Model', contextWindow: 128_000 }],
+      };
+    })],
+    () => ({}),
+    { probeCache: cache },
+  );
+  const reopenedRefresh = await reopened.probe('fake-agent', true);
+  assert.equal(reopenedRefresh.models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
+  assert.equal(reopened.modelContextWindow('fake-agent', 'fake-model').tokens, 1_000_000);
+});
+
+test('升级前缓存里已写回的上下文窗口按实时值迁移，不被首次刷新覆盖', async () => {
+  const { records, cache } = memoryProbeCache();
+  const first = new HarnessRegistry(
+    [fakeAdapter(async () => ({
+      ...harnessInfo('1.0.0'),
+      models: [{ id: 'fake-model', label: 'Fake Model', contextWindow: 1_000_000 }],
+    }))],
+    () => ({}),
+    { probeCache: cache },
+  );
+  await first.list();
+  delete records.get('fake-agent').reportedContextWindows;
+
+  const reopened = new HarnessRegistry(
+    [fakeAdapter(async () => ({
+      ...harnessInfo('2.0.0'),
+      models: [{ id: 'fake-model', label: 'Fake Model', contextWindow: 128_000 }],
+    }))],
+    () => ({}),
+    { probeCache: cache },
+  );
+  const refreshed = await reopened.probe('fake-agent', true);
+  assert.equal(refreshed.models[0].contextWindow, 1_000_000);
+  assert.equal(reopened.modelContextWindow('fake-agent', 'fake-model').tokens, 1_000_000);
+  assert.equal(records.get('fake-agent').reportedContextWindows['fake-model'], 1_000_000);
+});
+
+test('旧配置的迟到探测不能覆盖新配置确认的上下文窗口', async () => {
+  const { records, cache } = memoryProbeCache();
+  const oldProbe = Promise.withResolvers();
+  let config = { defaultModel: 'old-model' };
+  let calls = 0;
+  const registry = new HarnessRegistry(
+    [fakeAdapter(async () => {
+      calls++;
+      return calls === 1 ? oldProbe.promise : harnessInfo('2.0.0');
+    })],
+    () => config,
+    { probeCache: cache },
+  );
+
+  const stale = registry.probe('fake-agent', true);
+  config = { defaultModel: 'new-model' };
+  await registry.probe('fake-agent', true);
+  registry.rememberContextWindow('fake-agent', 'fake-model', 1_000_000);
+  oldProbe.resolve({
+    ...harnessInfo('1.0.0'),
+    models: [{ id: 'fake-model', label: 'Fake Model', contextWindow: 128_000 }],
+  });
+  await stale;
+
+  assert.equal(registry.modelContextWindow('fake-agent', 'fake-model').tokens, 1_000_000);
+  assert.equal(records.get('fake-agent').info.models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
+});
+
+test('旧探测请求晚回来不能覆盖同配置最新请求的结果', async () => {
+  const { records, cache } = memoryProbeCache();
+  const firstProbe = Promise.withResolvers();
+  const secondProbe = Promise.withResolvers();
+  let calls = 0;
+  const registry = new HarnessRegistry(
+    [fakeAdapter(async () => calls++ === 0 ? firstProbe.promise : secondProbe.promise)],
+    () => ({}),
+    { probeCache: cache },
+  );
+
+  const first = registry.probe('fake-agent', true);
+  const second = registry.probe('fake-agent', true);
+  secondProbe.resolve({
+    ...harnessInfo('2.0.0'),
+    models: [{ id: 'fake-model', label: 'Fake Model', contextWindow: 1_000_000 }],
+  });
+  assert.equal((await second).models[0].contextWindow, 1_000_000);
+  firstProbe.resolve({
+    ...harnessInfo('1.0.0'),
+    models: [{ id: 'fake-model', label: 'Fake Model', contextWindow: 128_000 }],
+  });
+  assert.equal((await first).version, '2.0.0');
+
+  assert.equal(registry.modelContextWindow('fake-agent', 'fake-model').tokens, 1_000_000);
+  assert.equal(records.get('fake-agent').info.models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
+});
+
+test('替换引擎实例后旧实例的迟到探测不能覆盖新实例结果', async () => {
+  const { records, cache } = memoryProbeCache();
+  const oldProbe = Promise.withResolvers();
+  const first = new HarnessRegistry(
+    [fakeAdapter(async () => oldProbe.promise)],
+    () => ({}),
+    { probeCache: cache },
+  );
+
+  const stale = first.probe('fake-agent', true);
+  first.replace(fakeAdapter(async () => ({
+    ...harnessInfo('2.0.0'),
+    models: [{ id: 'fake-model', label: 'Fake Model', contextWindow: 1_000_000 }],
+  })));
+  assert.equal((await first.probe('fake-agent', true)).models[0].contextWindow, 1_000_000);
+  oldProbe.resolve({
+    ...harnessInfo('1.0.0'),
+    models: [{ id: 'fake-model', label: 'Fake Model', contextWindow: 128_000 }],
+  });
+  assert.equal((await stale).version, '2.0.0');
+
+  assert.equal(first.modelContextWindow('fake-agent', 'fake-model').tokens, 1_000_000);
+  assert.equal(records.get('fake-agent').info.models.find(model => model.id === 'fake-model').contextWindow, 1_000_000);
+});
+
 test('过期缓存先返回旧结果并在后台复检，复检完成后更新缓存', async () => {
   const { records, cache } = memoryProbeCache();
   const old = harnessInfo('1.0.0', new Date(Date.now() - 11 * 60_000).toISOString());

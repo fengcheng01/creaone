@@ -12,6 +12,8 @@ import type { HarnessAdapter } from './types.ts';
 export interface HarnessProbeCacheRecord {
   fingerprint: string;
   info: HarnessInfo;
+  /** 外部引擎在真实回合中上报的窗口，优先于随后返回的模型清单旧值。 */
+  reportedContextWindows?: Record<string, number>;
 }
 
 export interface HarnessProbeCache {
@@ -44,6 +46,7 @@ export class HarnessRegistry {
     fingerprint: string;
     defaultModel: string;
     models: Map<string, number>;
+    reported: Map<string, number>;
   }>();
   private readonly configFor: (id: HarnessId) => UpdateHarnessConfigInput;
   private readonly options: HarnessRegistryOptions;
@@ -147,7 +150,28 @@ export class HarnessRegistry {
       const record = this.options.probeCache?.get(id);
       if (!record || record.info?.id !== id) return;
       if (record.fingerprint !== this.cacheFingerprint(id, config)) return;
-      if (!this.contextWindows.has(id)) this.rememberModelWindows(id, record.info);
+      if (!this.contextWindows.has(id)) {
+        this.rememberModelWindows(id, record.info);
+        const current = this.contextWindows.get(id);
+        const legacy = record.reportedContextWindows === undefined;
+        const reported = record.reportedContextWindows ?? Object.fromEntries(
+          record.info.models.flatMap(model => {
+            const tokens = normalizeContextWindowTokens(model.contextWindow);
+            return tokens === undefined ? [] : [[model.id, tokens]];
+          }),
+        );
+        for (const [modelId, value] of Object.entries(reported)) {
+          const tokens = normalizeContextWindowTokens(value);
+          if (tokens !== undefined) current?.reported.set(modelId, tokens);
+        }
+        if (legacy) {
+          try {
+            this.options.probeCache?.set(id, { ...record, reportedContextWindows: reported });
+          } catch {
+            // 旧缓存迁移写入失败时仍保留本次已恢复的窗口信息。
+          }
+        }
+      }
       return this.withKnownContextWindows(id, record.info);
     } catch {
       return;
@@ -174,14 +198,34 @@ export class HarnessRegistry {
     if (cached) return cached;
     const config = this.configFor(id);
     const fingerprint = this.cacheFingerprint(id, config);
-    const pending = adapter.probe(config, this.shutdown.signal)
+    // 首次直接探测前也先恢复上次已确认的实时上报值，避免新进程用旧清单覆盖它。
+    this.persisted(id, config);
+    let pending!: Promise<HarnessInfo>;
+    pending = adapter.probe(config, this.shutdown.signal)
       .then(info => {
+        const current = this.cache.get(id);
+        const sameRequest = current === pending;
+        const sameAdapter = this.adapters.get(id) === adapter;
+        const sameConfig = this.cacheFingerprint(id, this.configFor(id)) === fingerprint;
+        if (!sameRequest || !sameAdapter || !sameConfig) {
+          if (current && !sameRequest) return current;
+          if (sameAdapter && this.adapters.has(id)) return this.probe(id, true);
+          return info;
+        }
         const resolved = { ...info, kind: info.kind ?? adapter.kind ?? 'builtin' as const };
-        this.rememberModelWindows(id, resolved);
+        this.rememberModelWindows(id, resolved, fingerprint);
         const enriched = this.withKnownContextWindows(id, resolved);
-        if (id !== NATIVE_HARNESS && this.options.probeCache && this.cacheFingerprint(id, this.configFor(id)) === fingerprint) {
+        if (id !== NATIVE_HARNESS && this.options.probeCache) {
           try {
-            this.options.probeCache.set(id, { fingerprint, info: enriched });
+            const previous = this.options.probeCache.get(id);
+            const reportedContextWindows = previous?.fingerprint === fingerprint
+              ? previous.reportedContextWindows
+              : undefined;
+            this.options.probeCache.set(id, {
+              fingerprint,
+              info: enriched,
+              reportedContextWindows: reportedContextWindows ?? {},
+            });
           } catch {
             // 缓存写入失败不影响本轮探测结果。
           }
@@ -195,12 +239,11 @@ export class HarnessRegistry {
     return pending;
   }
 
-  private rememberModelWindows(id: HarnessId, info: HarnessInfo) {
-    const fingerprint = this.cacheFingerprint(id, this.configFor(id));
+  private rememberModelWindows(id: HarnessId, info: HarnessInfo, fingerprint = this.cacheFingerprint(id, this.configFor(id))) {
     const existing = this.contextWindows.get(id);
     const current = existing?.fingerprint === fingerprint
       ? existing
-      : { fingerprint, defaultModel: '', models: new Map<string, number>() };
+      : { fingerprint, defaultModel: '', models: new Map<string, number>(), reported: new Map<string, number>() };
     if (info.defaultModel) current.defaultModel = info.defaultModel;
     if (Array.isArray(info.models)) {
       for (const model of info.models) {
@@ -213,10 +256,12 @@ export class HarnessRegistry {
 
   private withKnownContextWindows(id: HarnessId, info: HarnessInfo): HarnessInfo {
     const known = this.contextWindows.get(id);
-    if (!known?.models.size || !Array.isArray(info.models)) return info;
+    if ((!known?.models.size && !known?.reported.size) || !Array.isArray(info.models)) return info;
     let changed = false;
     const models = info.models.map(model => {
-      const contextWindow = normalizeContextWindowTokens(model.contextWindow) ?? known.models.get(model.id);
+      const contextWindow = known.reported.get(model.id) ??
+        normalizeContextWindowTokens(model.contextWindow) ??
+        known.models.get(model.id);
       if (contextWindow === undefined || contextWindow === model.contextWindow) return model;
       changed = true;
       return { ...model, contextWindow };
@@ -237,8 +282,9 @@ export class HarnessRegistry {
     const existing = this.contextWindows.get(id);
     const current = existing?.fingerprint === fingerprint
       ? existing
-      : { fingerprint, defaultModel: '', models: new Map<string, number>() };
+      : { fingerprint, defaultModel: '', models: new Map<string, number>(), reported: new Map<string, number>() };
     current.models.set(modelId, tokens);
+    current.reported.set(modelId, tokens);
     this.contextWindows.set(id, current);
     try {
       const record = this.options.probeCache?.get(id);
@@ -254,6 +300,10 @@ export class HarnessRegistry {
       this.options.probeCache?.set(id, {
         ...record,
         info: { ...record.info, models },
+        reportedContextWindows: {
+          ...record.reportedContextWindows,
+          [modelId]: tokens,
+        },
       });
     } catch {
       // 引擎已经上报的窗口仍保留在本次运行内，缓存写入失败不影响下一轮。
@@ -266,7 +316,8 @@ export class HarnessRegistry {
     const cached = entry?.fingerprint === this.cacheFingerprint(id, this.configFor(id)) ? entry : undefined;
     const resolvedModelId = modelId || cached?.defaultModel || '';
     const local = normalizeContextWindowTokens(adapter.contextWindow?.(resolvedModelId || undefined, providerId));
-    const tokens = local ?? (resolvedModelId ? cached?.models.get(resolvedModelId) : undefined);
+    const tokens = (resolvedModelId ? cached?.reported.get(resolvedModelId) : undefined) ??
+      local ?? (resolvedModelId ? cached?.models.get(resolvedModelId) : undefined);
     return tokens !== undefined && tokens > 0 ? { modelId: resolvedModelId, tokens } : undefined;
   }
 
@@ -282,7 +333,7 @@ export class HarnessRegistry {
   listFresh() {
     return Promise.all([...this.adapters.keys()].map(id => {
       const cached = this.persisted(id);
-      return cached && !this.isStale(cached) && !this.cache.has(id) ? cached : this.probe(id);
+      return cached && !this.isStale(cached) && !this.cache.has(id) ? cached : this.probe(id, true);
     }));
   }
 
