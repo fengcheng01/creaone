@@ -5,6 +5,7 @@
 
 import type {
   AcpHarnessPreset,
+  ApprovalApplicant,
   AttachmentMeta,
   ChatEntry,
   HandoffFallbackReason,
@@ -975,7 +976,20 @@ export function projectEventsToChatEntries(
     if (ev.type === "approval_required") {
       const entry = ensureAssistantEntry(turnId, ev.createdAt);
       const approvalId = typeof p.approvalId === "string" ? p.approvalId : ev.id;
-      if (!entry.approvals.some((a) => a.approvalId === approvalId)) {
+      const applicants = Array.isArray(p.applicants)
+        ? p.applicants.flatMap((item): ApprovalApplicant[] => {
+            if (!item || typeof item !== "object") return [];
+            const value = item as Record<string, unknown>;
+            return typeof value.taskId === "string" && typeof value.role === "string" && typeof value.cwd === "string"
+              ? [{ taskId: value.taskId, role: value.role, cwd: value.cwd }]
+              : [];
+          })
+        : undefined;
+      const existing = entry.approvals.find((a) => a.approvalId === approvalId);
+      if (existing) {
+        existing.callId = typeof p.callId === "string" ? p.callId : existing.callId;
+        existing.applicants = applicants;
+      } else {
         entry.approvals.push({
           approvalId,
           callId: typeof p.callId === "string" ? p.callId : "",
@@ -988,6 +1002,7 @@ export function projectEventsToChatEntries(
           guardrailReason: typeof p.guardrailReason === "string" ? p.guardrailReason : undefined,
           allowSession: typeof p.allowSession === "boolean" ? p.allowSession : undefined,
           sessionGrantLabel: typeof p.sessionGrantLabel === "string" ? p.sessionGrantLabel : undefined,
+          ...(applicants ? { applicants } : {}),
           status: "pending"
         });
       }

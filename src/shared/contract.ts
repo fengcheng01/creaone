@@ -1686,11 +1686,20 @@ export interface TaskNotificationSettings {
   mutedSessionIds?: string[];
 }
 
+/** 请求同一人工审批的 Worker。卡片只在完整动作、目录和风险均相同时合并。 */
+export interface ApprovalApplicant {
+  taskId: string;
+  role: string;
+  cwd: string;
+}
+
 export interface PendingApprovalRecord extends Turn {
   budget?: true;
   approvalId: string; callId: string; toolName: string; riskLevel: 'L2' | 'L3';
   title: string; detail: string; commandOrPath: string;
   guardrailReason?: string; allowSession: boolean; sessionGrantLabel?: string;
+  /** 普通对话省略；后台 Worker 会列出全部申请者，单 Worker 时也保留其身份与实际目录。 */
+  applicants?: ApprovalApplicant[];
 }
 
 export interface GuidanceResult {

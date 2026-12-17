@@ -4,7 +4,8 @@ import type {
 import type { PermissionGate } from '../permission-gate.ts';
 import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from '../worker-approval.ts';
 
-export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0], 'sessionId' | 'workspaceId' | 'turnId' | 'taskId' | 'permissionMode'> & {
+export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0],
+  'sessionId' | 'workspaceId' | 'turnId' | 'taskId' | 'permissionMode' | 'applicant'> & {
   writePaths?: string[];
   cwd?: string;
   blockedPath?: string;
@@ -32,6 +33,8 @@ export interface HarnessTurnRequest {
   enableMcp?: () => HarnessTurnRequest['mcpServers'];
   worker?: {
     taskId?: string;
+    /** 编排计划中的职责名称，用于人工审批时标识申请者。 */
+    role?: string;
     mode: AgentTaskMode;
     worktreeRoot?: string;
     repoRoot?: string;

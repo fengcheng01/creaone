@@ -36,7 +36,8 @@ import {
   resolveStudioEngineColor,
   validateWorkflowGraphDraft
 } from "../../utils/workflowGraph";
-import { selectStudioPendingApprovals } from "../../utils/approvals";
+import { approvalButtonLabel, selectStudioPendingApprovals } from "../../utils/approvals";
+import { ApprovalApplicants } from "../ApprovalApplicants";
 import { canAllowSessionForApproval, resolveSessionGrantLabel } from "../../utils/permissions";
 import { isWorkflowValidationPresetAvailable } from "../../utils/projectActions";
 import { GraphCanvas, type StudioSelection } from "./GraphCanvas";
@@ -1331,25 +1332,33 @@ export const OrchestratorStudio: React.FC = () => {
                         {appr.detail && (
                           <div className="studio-runtime-approval-detail">{appr.detail}</div>
                         )}
+                        <ApprovalApplicants applicants={appr.applicants} />
                         {appr.guardrailReason && (
                           <div className="studio-runtime-approval-guardrail">
                             🛡 安全护栏：{appr.guardrailReason}
                           </div>
                         )}
                         {appr.commandOrPath && (
-                          <div className="studio-runtime-approval-cmd" title={appr.commandOrPath}>
+                          <div
+                            className="studio-runtime-approval-cmd"
+                            title={appr.commandOrPath}
+                            style={{ whiteSpace: "pre-wrap", overflow: "visible", textOverflow: "clip", wordBreak: "break-all" }}
+                          >
                             {appr.commandOrPath}
                           </div>
                         )}
                       </div>
-                      <div className="studio-runtime-approval-actions">
+                      <div
+                        className="studio-runtime-approval-actions"
+                        style={{ flexWrap: "wrap", justifyContent: "flex-end", flexShrink: 1 }}
+                      >
                         <button
                           type="button"
                           className="btn btn-accent studio-btn-sm"
                           disabled={busy}
                           onClick={() => void resolveApproval(appr.approvalId, "allow_once")}
                         >
-                          {budget ? "追加并继续" : "允许本次"}
+                          {approvalButtonLabel("allow_once", appr.applicants, { budget })}
                         </button>
                         {canAllowSessionForApproval(appr) && (
                           <button
@@ -1358,7 +1367,9 @@ export const OrchestratorStudio: React.FC = () => {
                             disabled={busy}
                             onClick={() => void resolveApproval(appr.approvalId, "allow_session")}
                           >
-                            {resolveSessionGrantLabel(appr)}
+                            {approvalButtonLabel("allow_session", appr.applicants, {
+                              sessionGrantLabel: resolveSessionGrantLabel(appr),
+                            })}
                           </button>
                         )}
                         <button
@@ -1367,7 +1378,7 @@ export const OrchestratorStudio: React.FC = () => {
                           disabled={busy}
                           onClick={() => void resolveApproval(appr.approvalId, "reject")}
                         >
-                          {budget ? "停止任务" : "拒绝"}
+                          {approvalButtonLabel("reject", appr.applicants, { budget })}
                         </button>
                       </div>
                     </div>

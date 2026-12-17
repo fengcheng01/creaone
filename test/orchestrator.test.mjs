@@ -993,6 +993,64 @@ test('后台 Worker 的审批挂起到用户处理，等待期间不计入空闲
   assert.equal(done.summary, '审批后完成');
 });
 
+test('并行只读 Worker 的相同人工审批共用一张卡，并各自保留审批日志', { timeout: 15_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-parallel-approval-')));
+  const data = join(home, 'data');
+  const root = join(home, 'repo');
+  const outside = join(home, 'shared-notes.txt');
+  mkdirSync(root);
+  writeFileSync(outside, '并行读取');
+  const store = new Store(data);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id });
+  const approvals = [];
+  const approvalTraces = [];
+  const gate = new PermissionGate((type, payload) => {
+    if (type === 'approval_required') approvals.push(payload);
+  });
+  const engine = new OrchestratorEngine({
+    store, home: data, gate, isMasterActive: () => true, publish: () => {},
+    onTaskTrace: (_task, trace) => { if (trace.approvalAudit) approvalTraces.push(trace.approvalAudit); },
+    registry: { get: () => ({ async run(_request, callbacks) {
+      assert.equal(await callbacks.approve({
+        callId: 'same-read', toolName: 'Read', commandOrPath: outside, riskLevel: 'L1',
+      }), true);
+    } }) },
+  });
+  t.after(async () => {
+    await engine.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const context = { sessionId: session.id, turnId: 'turn-parallel', masterHarness: 'codex', depth: 0 };
+  const frontend = engine.dispatchTask(context, {
+    workerHarness: 'codex', role: '前端', taskPrompt: '读取共享说明', mode: 'read_only',
+  });
+  const backend = engine.dispatchTask(context, {
+    workerHarness: 'codex', role: '后端', taskPrompt: '读取共享说明', mode: 'read_only',
+  });
+
+  for (let round = 0; round < 200 && approvals.at(-1)?.applicants?.length !== 2; round++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(gate.listPending().length, 1);
+  const grouped = gate.listPending()[0];
+  assert.equal(grouped.approvalId, approvals[0].approvalId);
+  assert.deepEqual(grouped.applicants.map(item => [item.taskId, item.role, item.cwd]), [
+    [frontend.id, '前端', root],
+    [backend.id, '后端', root],
+  ]);
+
+  gate.resolve(grouped.approvalId, 'allow_once');
+  const done = await engine.waitTasks(context, { taskIds: [frontend.id, backend.id], timeoutMs: 8_000 });
+  assert.deepEqual(done.map(task => task.status), ['completed', 'completed']);
+  assert.deepEqual(
+    approvalTraces.filter(item => item.outcome === 'manual_allow').map(item => item.workerTaskId).sort(),
+    [frontend.id, backend.id].sort()
+  );
+});
+
 test('审批只暂停总执行预算，批准后继续使用此前剩余额度', { timeout: 10_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-approval-budget-')));
   const store = new Store(home);

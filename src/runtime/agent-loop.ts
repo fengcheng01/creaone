@@ -1145,6 +1145,9 @@ export class AgentLoop {
           }
           if (!autoApprove) {
             const approval = this.gate.wait({ ...common, ...gateRequest, taskId: worker?.taskId,
+              ...(worker?.taskId && worker.role ? {
+                applicant: { taskId: worker.taskId, role: worker.role, cwd: shellRoot },
+              } : {}),
               workspaceId: session.workspaceId, permissionMode, kind: remoteMcp ? 'mcp' : undefined,
               mcpServerId: remoteMcp ? mcpServerId : undefined }, signal,
             { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
@@ -1497,6 +1500,9 @@ export class AgentLoop {
         try {
           const approval = this.gate.wait({
             ...common, ...(worker?.taskId ? { taskId: worker.taskId } : {}),
+            ...(worker?.taskId && worker.role ? {
+              applicant: { taskId: worker.taskId, role: worker.role, cwd: workingDir },
+            } : {}),
             workspaceId, permissionMode, riskLevel: 'L3', commandOrPath, guardrail: 'force_confirm', allowSession: false,
           }, signal, { rejectOnTimeout: true, ...(worker ? { timeoutMs: worker.approvalTimeoutMs ?? 0 } : {}) });
           queued = Boolean(worker?.taskId && this.gate.hasPendingTask(worker.taskId));

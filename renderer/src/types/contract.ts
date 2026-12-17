@@ -1,11 +1,12 @@
 /** Wire types come from the runtime contract. The remaining models describe renderer state. */
 import type * as Wire from "../../../src/shared/contract.ts";
 import type {
-  AgentRuntimeConfig, AttachmentMeta, CreaOneHostBridge, HandoffMode, HarnessId,
+  AgentRuntimeConfig, ApprovalApplicant, AttachmentMeta, CreaOneHostBridge, HandoffMode, HarnessId,
   DesktopConfig, OrchestrationProfile, RightTabType, SceneConfig, SceneType, SessionStats, WorkflowGraphRecord, WorkflowRun,
 } from "../../../src/shared/contract.ts";
 export type {
   AcpHarnessPreset, AgentRuntimeConfig, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, ApiType,
+  ApprovalApplicant,
   AttachmentInput, AttachmentKind, AttachmentMeta, BrowserActionType, BrowserElementInfo, BrowserMode,
   BrowserSessionState, CancelTaskResult, CheckUpdateInput, CheckpointCreatedPayload, CompactSessionResult,
   VersionStorage, VersionStorageFile, VersionStorageSession, VersionCleanupRecord, VersionStorageSelection,
@@ -292,6 +293,7 @@ export interface ApprovalCardItem {
   guardrailReason?: string;
   allowSession?: boolean;
   sessionGrantLabel?: string;
+  applicants?: ApprovalApplicant[];
   status: "pending" | ApprovalDecision;
   resolutionReason?: ApprovalResolutionReason;
   submitting?: boolean;

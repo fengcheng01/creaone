@@ -4,6 +4,7 @@
  */
 
 import type {
+  ApprovalApplicant,
   ApprovalCardItem,
   ApprovalDecision,
   ApprovalResolutionReason,
@@ -11,6 +12,23 @@ import type {
   PendingApprovalRecord,
   WorkflowRun
 } from "../types/contract.ts";
+
+/** 多 Worker 合并卡必须直接写明批量决定，不能沿用单卡的“允许本次”。 */
+export function approvalButtonLabel(
+  decision: "allow_once" | "allow_session" | "reject",
+  applicants: readonly ApprovalApplicant[] | undefined,
+  options: { budget?: boolean; sessionGrantLabel?: string } = {}
+) {
+  const count = applicants?.length ?? 0;
+  const shared = count > 1;
+  if (options.budget) return decision === "allow_once" ? "追加并继续" : "停止任务";
+  if (decision === "reject") return shared ? `拒绝全部（${count} 项）` : "拒绝";
+  if (decision === "allow_session") {
+    const label = options.sessionGrantLabel || "本会话放行";
+    return shared ? `${label}（同时允许 ${count} 项）` : label;
+  }
+  return shared ? `同时允许全部（${count} 项）` : "允许本次";
+}
 
 /** 审批状态更新选项 */
 export interface ReconcileApprovalStatusOptions {
@@ -153,20 +171,33 @@ export function reconcileChatEntriesWithActiveApprovals(
   entries: readonly ChatEntry[],
   activeApprovals: readonly PendingApprovalRecord[]
 ): ChatEntry[] {
-  const activeIds = new Set(activeApprovals.map((item) => item.approvalId));
+  const activeById = new Map(activeApprovals.map((item) => [item.approvalId, item]));
   return entries.map((entry) => {
     if (entry.role !== "assistant" || entry.approvals.length === 0) return entry;
-    const hasStalePending = entry.approvals.some(
-      (a) => a.status === "pending" && !activeIds.has(a.approvalId)
-    );
-    if (!hasStalePending) return entry;
+    if (!entry.approvals.some((a) => a.status === "pending")) return entry;
     return {
       ...entry,
-      approvals: entry.approvals.map((a): ApprovalCardItem =>
-        a.status === "pending" && !activeIds.has(a.approvalId)
-          ? { ...a, status: "reject", submitting: false, expired: true }
-          : a
-      )
+      approvals: entry.approvals.map((a): ApprovalCardItem => {
+        if (a.status !== "pending") return a;
+        const active = activeById.get(a.approvalId);
+        if (!active) return { ...a, status: "reject", submitting: false, expired: true };
+        // 同一审批 ID 会因新 Worker 加入或退出而更新申请者；用服务端活跃记录刷新原卡，
+        // 避免续用一个仅含首位 Worker 的旧快照。
+        return {
+          ...a,
+          callId: active.callId,
+          toolName: active.toolName,
+          riskLevel: active.riskLevel,
+          title: active.title,
+          detail: active.detail,
+          commandOrPath: active.commandOrPath,
+          budget: active.budget,
+          guardrailReason: active.guardrailReason,
+          allowSession: active.allowSession,
+          sessionGrantLabel: active.sessionGrantLabel,
+          applicants: active.applicants,
+        };
+      })
     };
   });
 }

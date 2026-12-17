@@ -624,6 +624,86 @@ test('工作浏览器审批文案、作用域隔离、并发同域放行、脱�
   assert.equal(apiError(new ApiError(40301, '透传业务错误')).message, '透传业务错误');
 });
 
+test('并行 Worker 的完全一致审批合并为一张卡，目录、命令或风险不同仍独立确认', async () => {
+  const events = [];
+  const gate = new PermissionGate((type, payload) => events.push({ type, payload }), 0);
+  const base = {
+    sessionId: 's1', turnId: 't1', workspaceId: 'w1', toolName: 'write_file',
+    riskLevel: 'L2', commandOrPath: 'a.txt', allowSession: true,
+  };
+  const request = (taskId, role, cwd, overrides = {}) => ({
+    ...base, taskId, callId: taskId, applicant: { taskId, role, cwd }, ...overrides,
+  });
+  const signal = new AbortController().signal;
+  const backend = gate.wait(request('w1', '后端', '/repo'), signal);
+  const frontend = gate.wait(request('w2', '前端', '/repo'), signal);
+  const otherDirectory = gate.wait(request('w3', '后端', '/repo/frontend'), signal);
+  const otherCommand = gate.wait(request('w4', '后端', '/repo', { commandOrPath: 'b.txt' }), signal);
+  const otherRisk = gate.wait(request('w5', '后端', '/repo', { riskLevel: 'L3' }), signal);
+
+  const required = events.filter(event => event.type === 'approval_required').map(event => event.payload);
+  assert.equal(required.length, 5, '首发及一次合并更新复用同一审批 ID');
+  assert.equal(new Set(required.map(record => record.approvalId)).size, 4);
+  const merged = required.find(record => record.applicants?.length === 2);
+  assert.ok(merged);
+  assert.deepEqual(merged.applicants.map(item => [item.role, item.cwd]), [
+    ['后端', '/repo'], ['前端', '/repo'],
+  ]);
+  assert.equal(gate.listPending().length, 4);
+  assert.equal(gate.hasPendingTask('w1'), true);
+  assert.equal(gate.hasPendingTask('w2'), true);
+  assert.equal(gate.hasPendingTask('w3'), true);
+
+  gate.resolve(merged.approvalId, 'allow_once');
+  assert.deepEqual(await Promise.all([backend, frontend]), [true, true]);
+  assert.equal(gate.hasPendingTask('w1'), false);
+  assert.equal(gate.hasPendingTask('w2'), false);
+  for (const record of gate.listPending()) gate.resolve(record.approvalId, 'allow_once');
+  assert.deepEqual(await Promise.all([otherDirectory, otherCommand, otherRisk]), [true, true, true]);
+
+  const resolved = events.filter(event => event.type === 'approval_resolved');
+  assert.equal(new Set(resolved.map(event => event.payload.approvalId)).size, 4);
+});
+
+test('合并审批中单个 Worker 取消只移除自己，最后等待者退出后才闭合卡片', async () => {
+  const events = [];
+  const gate = new PermissionGate((type, payload) => events.push({ type, payload }), 0);
+  const request = (taskId, role) => ({
+    sessionId: 's1', turnId: 't1', taskId, workspaceId: 'w1', callId: taskId,
+    applicant: { taskId, role, cwd: '/repo' }, toolName: 'run_shell',
+    riskLevel: 'L3', commandOrPath: 'npm run build', allowSession: false,
+  });
+  const firstController = new AbortController();
+  const secondController = new AbortController();
+  const first = gate.wait(request('w1', '前端'), firstController.signal);
+  const second = gate.wait(request('w2', '后端'), secondController.signal);
+  const [approvalId] = gate.listPending().map(record => record.approvalId);
+
+  firstController.abort(new Error('worker-one-cancelled'));
+  await assert.rejects(first, /worker-one-cancelled/u);
+  assert.equal(gate.hasPendingTask('w1'), false);
+  assert.equal(gate.hasPendingTask('w2'), true);
+  assert.equal(gate.listPending()[0].applicants.length, 1);
+  assert.equal(gate.listPending()[0].applicants[0].taskId, 'w2');
+  assert.equal(events.filter(event => event.type === 'approval_resolved' && event.payload.approvalId === approvalId).length, 0);
+
+  gate.resolve(approvalId, 'allow_once');
+  assert.equal(await second, true);
+  assert.equal(events.filter(event => event.type === 'approval_resolved' && event.payload.approvalId === approvalId).length, 1);
+
+  const thirdController = new AbortController();
+  const fourthController = new AbortController();
+  const third = gate.wait(request('w3', '前端'), thirdController.signal);
+  const fourth = gate.wait(request('w4', '后端'), fourthController.signal);
+  const lastId = gate.listPending()[0].approvalId;
+  thirdController.abort(new Error('third-cancelled'));
+  fourthController.abort(new Error('fourth-cancelled'));
+  await assert.rejects(third, /third-cancelled/u);
+  await assert.rejects(fourth, /fourth-cancelled/u);
+  assert.equal(gate.listPending().length, 0);
+  assert.equal(events.filter(event => event.type === 'approval_resolved' && event.payload.approvalId === lastId).length, 1);
+});
+
 test('个人助手空间挂载本机工具且提示词禁止通过 browser_open 探测 localhost', { timeout: 12_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-personal-')));
   const data = join(home, 'data');

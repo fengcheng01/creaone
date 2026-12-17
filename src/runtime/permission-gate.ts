@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { within } from '../platform/paths.ts';
-import type { ApprovalResolutionReason, Decision, PendingApprovalRecord, PermissionMode, Publish, ResolveApprovalResult, Risk } from '../shared/contract.ts';
+import type {
+  ApprovalApplicant, ApprovalResolutionReason, Decision, PendingApprovalRecord, PermissionMode, Publish,
+  ResolveApprovalResult, Risk,
+} from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { IslandPendingApproval } from './island-bridge.ts';
@@ -46,13 +49,53 @@ interface Request {
   allowSession?: boolean;
   grantDirectory?: string;
   sessionGrantLabel?: string;
+  /** 仅由可信的 Worker 执行入口填写，不接受外部适配器直接声明。 */
+  applicant?: ApprovalApplicant;
+  writePaths?: string[];
+  cwd?: string;
+  blockedPath?: string;
 }
+
+type PendingWaiter = {
+  request: Request;
+  complete: (decision: Decision, completion?: ApprovalCompletion) => void;
+};
+
+type PendingEntry = {
+  id: string;
+  groupKey?: string;
+  request: Request;
+  record: PendingApprovalRecord;
+  waiters: Map<symbol, PendingWaiter>;
+};
 
 function grantScopeOf(request: Request) {
   if (request.kind === 'mcp') return request.mcpServerId ? `mcp:${request.mcpServerId}` : 'mcp';
   if (request.toolName.startsWith('browser_')) return 'browser';
   if (request.toolName === 'run_shell' && request.outsideWorkspace) return 'shell_outside';
   return 'workspace';
+}
+
+function trustedApplicant(request: Request) {
+  const applicant = request.applicant;
+  if (!request.taskId || !applicant || applicant.taskId !== request.taskId ||
+      !applicant.role.trim() || !applicant.cwd.trim()) return undefined;
+  return { taskId: applicant.taskId, role: applicant.role.trim(), cwd: applicant.cwd };
+}
+
+/**
+ * 并行 Worker 只能合并完全相同的操作。目录、命令、写入范围、风险、护栏或授权作用域
+ * 有任何差异就保留独立卡片，避免一个“允许本次”意外跨动作、跨目录或提高权限。
+ */
+function approvalGroupKey(request: Request) {
+  if (!trustedApplicant(request) || request.kind === 'budget') return undefined;
+  return JSON.stringify([
+    request.sessionId, request.workspaceId, request.toolName, request.riskLevel, request.commandOrPath,
+    request.kind ?? '', request.mcpServerId ?? '', request.permissionMode ?? '',
+    request.outsideWorkspace ?? false, request.guardrail ?? '', request.guardrailReason ?? '',
+    request.allowSession ?? false, request.grantDirectory ?? '', request.sessionGrantLabel ?? '',
+    request.writePaths ?? [], request.cwd ?? '', request.blockedPath ?? '', request.applicant?.cwd ?? '',
+  ]);
 }
 
 function approvalCopy(request: Request, allowSession: boolean) {
@@ -104,11 +147,7 @@ export class PermissionGate {
   private readonly publish: Publish;
   private readonly timeoutMs: number;
   private readonly onPendingChanged?: PendingObserver;
-  private readonly pending = new Map<string, {
-    request: Request;
-    record: PendingApprovalRecord;
-    complete: (decision: Decision, completion?: ApprovalCompletion) => void;
-  }>();
+  private readonly pending = new Map<string, PendingEntry>();
   private readonly grants = new Map<string, Map<string, string>>();
   private readonly fsReadGrants = new Map<string, Set<string>>();
 
@@ -120,8 +159,7 @@ export class PermissionGate {
 
   wait(request: Request, signal: AbortSignal, { timeoutMs = this.timeoutMs, rejectOnTimeout = false } = {}): Promise<boolean> {
     signal.throwIfAborted();
-    const { sessionId, turnId, workspaceId, callId, toolName, commandOrPath, guardrailReason, grantDirectory,
-      permissionMode = 'standard', outsideWorkspace = false } = request;
+    const { sessionId, workspaceId, grantDirectory, permissionMode = 'standard', outsideWorkspace = false } = request;
     const scope = grantScopeOf(request);
     const isGuardrailForced = request.guardrail === 'force_confirm';
     if (!isGuardrailForced && permissionMode === 'full') return Promise.resolve(true);
@@ -154,50 +192,137 @@ export class PermissionGate {
     if (request.kind === 'mcp' && allowSession && !sessionGrantLabel) {
       sessionGrantLabel = '本会话放行该 MCP';
     }
-    const { title, detail } = approvalCopy(request, allowSession);
+    const pendingRequest: Request = {
+      ...request, riskLevel, allowSession, grantDirectory: request.grantDirectory,
+      ...(sessionGrantLabel ? { sessionGrantLabel } : {}),
+      ...(trustedApplicant(request) ? { applicant: trustedApplicant(request) } : { applicant: undefined }),
+    };
+    const groupKey = approvalGroupKey(pendingRequest);
+    const joinable = groupKey
+      ? [...this.pending.values()].find(entry => entry.groupKey === groupKey &&
+        ![...entry.waiters.values()].some(waiter => waiter.request.taskId === pendingRequest.taskId))
+      : undefined;
+    const approvalId = joinable?.id ?? randomUUID();
 
     return new Promise((resolve, reject) => {
-      const approvalId = randomUUID();
-      const record: PendingApprovalRecord = {
-        sessionId, turnId, approvalId, callId: request.taskId ? workerToolCallId(request.taskId, callId) : callId,
-        toolName, riskLevel, commandOrPath, guardrailReason, allowSession,
-        ...(request.kind === 'budget' ? { budget: true as const } : {}),
-        title, detail, sessionGrantLabel: allowSession ? sessionGrantLabel : undefined,
-      };
-      const complete = (decision: Decision, { reason, error, recordGrant = true }: ApprovalCompletion = {}) => {
-        if (!this.pending.delete(approvalId)) return;
+      const waiterId = Symbol('approval-waiter');
+      let settled = false;
+      const complete = (decision: Decision, { error }: ApprovalCompletion = {}) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         signal.removeEventListener('abort', abort);
-        this.notifyPendingChanged();
-        try {
-          this.publish('approval_resolved', { sessionId, turnId, approvalId, decision, ...(reason && { reason }) });
-        } catch (publishError) {
-          reject(publishError);
-          return;
-        }
-        if (decision === 'allow_session' && allowSession && recordGrant) this.grant(request);
         if (error !== undefined) reject(error);
         else resolve(decision !== 'reject');
       };
-      const abort = () => complete('reject', { reason: 'cancelled', error: signal.reason });
-      const timer = timeoutMs > 0 ? setTimeout(() => complete('reject', { reason: 'timeout',
-        error: rejectOnTimeout ? new ApprovalTimeoutError() : undefined }), timeoutMs) : undefined;
+      const abort = () => this.leaveWaiter(approvalId, waiterId, 'reject', { reason: 'cancelled', error: signal.reason });
+      const timer = timeoutMs > 0 ? setTimeout(() => this.leaveWaiter(approvalId, waiterId, 'reject', {
+        reason: 'timeout', error: rejectOnTimeout ? new ApprovalTimeoutError() : undefined,
+      }), timeoutMs) : undefined;
       signal.addEventListener('abort', abort, { once: true });
-      this.pending.set(approvalId, { request: { ...request }, record, complete });
+      const waiter: PendingWaiter = { request: { ...pendingRequest }, complete };
+      if (joinable) {
+        const previousRecord = joinable.record;
+        joinable.waiters.set(waiterId, waiter);
+        joinable.record = this.approvalRecord(joinable);
+        try {
+          this.publish('approval_required', joinable.record);
+          this.notifyPendingChanged();
+        } catch (error) {
+          joinable.waiters.delete(waiterId);
+          joinable.record = previousRecord;
+          complete('reject', { error });
+        }
+        return;
+      }
+      const entryBase = {
+        id: approvalId, groupKey, request: { ...pendingRequest }, waiters: new Map([[waiterId, waiter]]),
+      };
+      const entry: PendingEntry = { ...entryBase, record: this.approvalRecord(entryBase) };
+      this.pending.set(approvalId, entry);
       try {
-        this.publish('approval_required', record);
+        this.publish('approval_required', entry.record);
         this.notifyPendingChanged();
       } catch (error) {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', abort);
         this.pending.delete(approvalId);
-        reject(error);
+        complete('reject', { error });
       }
     });
   }
 
+  private approvalRecord(entry: Pick<PendingEntry, 'id' | 'request' | 'waiters'>): PendingApprovalRecord {
+    const { request } = entry;
+    const { title, detail } = approvalCopy(request, Boolean(request.allowSession));
+    const applicants = [...entry.waiters.values()].flatMap(({ request: waiterRequest }) => {
+      const applicant = trustedApplicant(waiterRequest);
+      return applicant ? [applicant] : [];
+    });
+    return {
+      sessionId: request.sessionId, turnId: request.turnId, approvalId: entry.id,
+      callId: request.taskId ? workerToolCallId(request.taskId, request.callId) : request.callId,
+      toolName: request.toolName, riskLevel: request.riskLevel === 'L1' ? 'L3' : request.riskLevel,
+      commandOrPath: request.commandOrPath, guardrailReason: request.guardrailReason,
+      allowSession: Boolean(request.allowSession),
+      ...(request.kind === 'budget' ? { budget: true as const } : {}),
+      title, detail, sessionGrantLabel: request.allowSession ? request.sessionGrantLabel : undefined,
+      ...(applicants.length ? { applicants } : {}),
+    };
+  }
+
+  private completeEntry(approvalId: string, decision: Decision, { reason, error, recordGrant = true }: ApprovalCompletion = {}) {
+    const entry = this.pending.get(approvalId);
+    if (!entry) return;
+    this.pending.delete(approvalId);
+    this.notifyPendingChanged();
+    const waiters = [...entry.waiters.values()];
+    try {
+      this.publish('approval_resolved', {
+        sessionId: entry.request.sessionId, turnId: entry.request.turnId, approvalId, decision,
+        ...(reason && { reason }),
+      });
+    } catch (publishError) {
+      for (const waiter of waiters) waiter.complete(decision, { error: publishError });
+      return;
+    }
+    if (decision === 'allow_session' && entry.request.allowSession && recordGrant) this.grant(entry.request);
+    for (const waiter of waiters) waiter.complete(decision, { error });
+  }
+
+  /** 单个等待者超时或取消只退出自己；同组最后一个退出后才闭合整张审批卡。 */
+  private leaveWaiter(approvalId: string, waiterId: symbol, decision: Decision, completion: ApprovalCompletion) {
+    const entry = this.pending.get(approvalId);
+    const waiter = entry?.waiters.get(waiterId);
+    if (!entry || !waiter) return;
+    if (entry.waiters.size === 1) {
+      this.completeEntry(approvalId, decision, completion);
+      return;
+    }
+    entry.waiters.delete(waiterId);
+    entry.request = { ...([...entry.waiters.values()][0].request) };
+    entry.record = this.approvalRecord(entry);
+    try {
+      // 复用同一审批标识表示申请者发生变化，界面与历史投影会更新原卡而不是新增一张。
+      this.publish('approval_required', entry.record);
+      this.notifyPendingChanged();
+    } catch {
+      // 超时/取消必须结束当前等待者，不能因为一次更新通知失败让它继续悬挂。
+    }
+    waiter.complete(decision, { error: completion.error });
+  }
+
   private notifyPendingChanged() {
-    this.onPendingChanged?.([...this.pending.values()].map(({ request: { turnId, taskId } }) => ({ turnId, taskId })));
+    const seen = new Set<string>();
+    const pending: IslandPendingApproval[] = [];
+    for (const entry of this.pending.values()) {
+      for (const { request } of entry.waiters.values()) {
+        const taskId = trustedApplicant(request)?.taskId ?? request.taskId;
+        const key = taskId ?? 'turn:' + request.turnId;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        pending.push({ turnId: request.turnId, ...(taskId ? { taskId } : {}) });
+      }
+    }
+    this.onPendingChanged?.(pending);
   }
 
   private grant(request: Request) {
@@ -213,12 +338,13 @@ export class PermissionGate {
       this.grants.set(sessionId, scopes);
     }
     // 同目录树或同作用域内的并行审批共享此次授权。
-    for (const { request: other, record, complete } of [...this.pending.values()]) {
+    for (const entry of [...this.pending.values()]) {
+      const { request: other, record } = entry;
       if (other.sessionId !== sessionId || other.workspaceId !== workspaceId || !record.allowSession) continue;
       const matches = grantDirectory
         ? other.grantDirectory && within(grantDirectory, other.grantDirectory)
         : !other.grantDirectory && grantScopeOf(other) === scope;
-      if (matches) complete('allow_session', { recordGrant: false });
+      if (matches) this.completeEntry(entry.id, 'allow_session', { recordGrant: false });
     }
   }
 
@@ -230,10 +356,12 @@ export class PermissionGate {
     }
     if (decision === 'reject') {
       const note = reason?.trim();
-      entry.complete(decision, { reason: 'user_rejected', error: note ? new ApiError(40301, '用户拒绝了该操作：' + note) : undefined });
+      this.completeEntry(id, decision, {
+        reason: 'user_rejected', error: note ? new ApiError(40301, '用户拒绝了该操作：' + note) : undefined,
+      });
       return { approvalId: id, decision, reason: 'user_rejected' };
     }
-    entry.complete(decision);
+    this.completeEntry(id, decision);
     return { approvalId: id, decision };
   }
 
@@ -243,7 +371,9 @@ export class PermissionGate {
 
   /** 供编排器判断后台任务是否正在等待人工审批。 */
   hasPendingTask(taskId: string) {
-    return [...this.pending.values()].some(({ request }) => request.taskId === taskId);
+    return [...this.pending.values()].some(entry =>
+      [...entry.waiters.values()].some(({ request }) =>
+        (trustedApplicant(request)?.taskId ?? request.taskId) === taskId));
   }
 
   listPending(sessionId?: string): PendingApprovalRecord[] {

@@ -592,7 +592,7 @@ export class OrchestratorEngine {
       })();
       const run = () => work.adapter.run({
         sessionId, turnId, cwd, input: { content: work.task.taskPrompt }, signal, depth: 1,
-        worker: { taskId: id, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
+        worker: { taskId: id, role, mode, worktreeRoot: isolated ? isolated.worktreePath : undefined, repoRoot: work.repo ?? undefined,
           hasWorkspace: Boolean(this.store.workspace(work.session.workspaceId).rootPath), approvalTimeoutMs: workerApprovalTimeoutMs,
           validationGrants: [...(work.validationGrants ?? [])] },
         modelId: modelId || undefined, executablePath: work.executablePath,
@@ -835,6 +835,7 @@ export class OrchestratorEngine {
       sessionId,
       turnId,
       taskId: work.task.id,
+      applicant: { taskId: work.task.id, role: work.task.role, cwd: toolCwd },
       workspaceId: work.session.workspaceId,
       permissionMode,
       riskLevel: decision.riskLevel,

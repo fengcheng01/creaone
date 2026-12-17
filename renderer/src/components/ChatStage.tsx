@@ -47,6 +47,7 @@ import { UsageBadge } from "./UsageBadge";
 import { MessageQueueBar } from "./MessageQueueBar";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { CodeQuoteLink, FileLink } from "./Deliverable";
+import { ApprovalApplicants } from "./ApprovalApplicants";
 import { AnswerProse, MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
 import { parseCodeQuoteReference } from "../utils/codeQuote";
@@ -136,7 +137,7 @@ import {
   sortWorkflowRunsForTimeline
 } from "../utils/orchestration";
 import { projectEventsToChatEntries, useWorkbench } from "../stores/workbench";
-import { reconcileChatEntriesWithActiveApprovals } from "../utils/approvals";
+import { approvalButtonLabel, reconcileChatEntriesWithActiveApprovals } from "../utils/approvals";
 
 type SlashCommandId = "/orchestrate" | "/compact" | "/skill" | "/new" | "/model" | "/mcp" | "/settings";
 
@@ -895,6 +896,7 @@ const PendingApprovalCard: React.FC<{
     | "guardrailReason"
     | "allowSession"
     | "sessionGrantLabel"
+    | "applicants"
   >;
   badgeText: string;
   submitting: boolean;
@@ -919,6 +921,8 @@ const PendingApprovalCard: React.FC<{
       {approval.detail && (
         <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{approval.detail}</div>
       )}
+
+      <ApprovalApplicants applicants={approval.applicants} />
 
       {approval.guardrailReason && (
         <div className="approval-guardrail-note">
@@ -946,7 +950,7 @@ const PendingApprovalCard: React.FC<{
             disabled={submitting}
             onClick={() => void onResolveApproval(approval.approvalId, "allow_once")}
           >
-            {budget ? "追加并继续" : "允许本次"}
+            {approvalButtonLabel("allow_once", approval.applicants, { budget })}
           </button>
           {canAllowSessionForApproval(approval) && (
             <button
@@ -955,7 +959,9 @@ const PendingApprovalCard: React.FC<{
               disabled={submitting}
               onClick={() => void onResolveApproval(approval.approvalId, "allow_session")}
             >
-              {resolveSessionGrantLabel(approval)}
+              {approvalButtonLabel("allow_session", approval.applicants, {
+                sessionGrantLabel: resolveSessionGrantLabel(approval),
+              })}
             </button>
           )}
           <button
@@ -970,7 +976,7 @@ const PendingApprovalCard: React.FC<{
               )
             }
           >
-            {budget ? "停止任务" : "拒绝"}
+            {approvalButtonLabel("reject", approval.applicants, { budget })}
           </button>
         </div>
       </div>

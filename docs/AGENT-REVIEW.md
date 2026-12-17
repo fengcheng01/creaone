@@ -1529,7 +1529,7 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 
 后端的 `556` 项测试中 `552` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `218` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟与 `git diff --check` 均通过。审批回归使用本地模拟适配器和模拟模型，覆盖首次引导、原样重试、拒绝后改写、只读与可写 Worker、运行级授权、恢复不继承、未信任预设、同名启动器拒绝以及审批摘要导出；没有调用真实 Codex、Claude Code 或 ACP 模型回合。
 
-这一阶段没有实现 npm 验证预设，也没有合并并行 Worker 的“可复用审批”卡片；npm 的白名单边界在后续“项目级 npm 验证预设”中补齐。外部 Worker 继续使用各自的原生读取工具，受控 `search_dependency` 与首次结构化引导目前由 CreaOne 内置 Worker 直接使用；外部适配器只复用审批判定与护栏。Windows 的 PowerShell、junction、Java 8 与 Maven 组合未在本机实测。
+这一阶段当时没有实现 npm 验证预设，也没有合并并行 Worker 的审批卡；npm 的白名单边界在后续“项目级 npm 验证预设”中补齐，并行 Worker 审批合并见后续专节。外部 Worker 继续使用各自的原生读取工具，受控 `search_dependency` 与首次结构化引导目前由 CreaOne 内置 Worker 直接使用；外部适配器只复用审批判定与护栏。Windows 的 PowerShell、junction、Java 8 与 Maven 组合未在本机实测。
 
 ## 2026-12-16 编排问题单与耗时拆解
 
@@ -1598,3 +1598,13 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [项目动作回归](../test/project-actions.test.mjs)覆盖脚本发现、无 PATH 时的宿主运行时发现、固定命令、脱敏环境、成功、失败、超时以及更新后的预设列表；[授权回归](../test/worker-approval.test.mjs)覆盖脚本改变后失效和参数追加拒绝；[流水线回归](../test/workflow-pipeline.test.mjs)验证不启用 Maven 信任也能仅在本次计划勾选 npm build/test 并传入 Worker。前端回归覆盖 npm 交付卡和失败分类。
 
 后端的 `634` 项测试中 `630` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；仓库已跟踪的前端 `245` 项测试全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和差异检查均通过。macOS arm64 额外使用临时项目和真实本机 Node/npm 执行 `build` / `test` 脚本，两个动作均以退出码 0 返回且构建产物实际写入，确认宿主探测和固定命令不依赖模拟执行器。本轮没有增加通用 npm、任意 `package.json` 脚本或终端白名单，也没有运行真实外部 Agent；Windows 的 Node/npm 探测按平台路径实现并进入自动化分支，但未在 Windows 桌面安装包上实测。
+
+## 2026-12-17 并行 Worker 审批合并
+
+- [统一审批闸门](../src/runtime/permission-gate.ts)现在按完整操作合并并行 Worker 的相同人工审批。分组键包含会话、工作区、实际目录、工具、完整命令或路径、写入范围、最终风险、护栏、可用的会话授权方式和授权作用域；预算审批不合并，同一 Worker 的重复调用也不互相合并。目录、动作、参数或风险稍有不同就继续显示独立卡片。
+- Worker 申请者只由 CreaOne 的可信执行入口填写。[编排器](../src/runtime/orchestrator.ts)分别记录外部 Worker 的任务、角色和解析后的实际工具目录；[内置 Worker](../src/runtime/agent-loop.ts)使用当前工作根或项目动作的真实工作目录。外部适配器不能自行传入申请者身份来影响合并。审批记录仍只有一个稳定的 `approvalId`，新 Worker 加入或退出时用该 ID 原地更新申请者和代表调用，不会生成第二张待审批卡。
+- 一个 Worker 超时或取消时只从组内移除自己；组内仍有等待者时不发布整卡已解决，最后一个退出或用于用户决定之后才闭合。待审批任务查询、桌面灵动岛同步与会话恢复快照覆盖组内全部任务，已解决审批不会因迟到响应复活。
+- [对话审批卡](../renderer/src/components/ChatStage.tsx)和[编排工作台审批条](../renderer/src/components/studio/OrchestratorStudio.tsx)显示所有申请 Worker 的角色、实际目录和完整命令。多 Worker 卡片的按钮明确写为「同时允许全部（N 项）」「拒绝全部（N 项）」或「本会话放行……（同时允许 N 项）」，不会把单独的“允许本次”悄悄变成批量放行。历史事件回放和活跃审批对齐时也会刷新同一 ID 的申请者清单。
+- 每个 Worker 仍在各自等待返回后写入独立审批轨迹，记录自己的任务、角色、工具和处理结果。合并只减少人工确认卡数量，不合并审计日志。普通对话和无 Worker 身份的既有审批保持原有行为。
+
+后端的 `637` 项测试中 `633` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；仓库已跟踪的前端 `251` 项测试全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟与差异检查均通过。回归覆盖相同审批合并，不同目录、命令和风险不合并，单个 Worker 取消与最后一个退出，历史回放原地更新，以及两个并行只读 Worker 经真实 `OrchestratorEngine` 和 `PermissionGate` 共用一张卡后分别留下人工允许轨迹。本阶段使用本地模拟适配器和模型，没有调用真实 Codex、Claude Code 或 ACP 回合，也没有在 Windows 桌面安装包上实测。

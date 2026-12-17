@@ -6,6 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { projectEventsToChatEntries } from "../src/utils/harness.ts";
 import {
+  approvalButtonLabel,
   collectOrphanPendingApprovals,
   isApprovalExpiredOrNotFoundError,
   reconcileChatEntriesWithActiveApprovals,
@@ -316,4 +317,46 @@ test("权威活跃列表收敛僵尸卡片、Studio 审批排序与孤立审批�
     orphans.map((item) => item.approvalId),
     ["appr-wf-worker"]
   );
+});
+
+test("同一审批 ID 的 Worker 更新会刷新历史卡片并保留最新申请者", () => {
+  const first = makePendingRecord({
+    approvalId: "shared",
+    applicants: [{ taskId: "w1", role: "后端", cwd: "/repo" }],
+  });
+  const grouped = makePendingRecord({
+    approvalId: "shared",
+    applicants: [
+      { taskId: "w1", role: "后端", cwd: "/repo" },
+      { taskId: "w2", role: "前端", cwd: "/repo" },
+    ],
+  });
+  const shared = { role: "system", sessionId: first.sessionId, createdAt: "2026-12-17T10:00:00.000Z" };
+  const entries = projectEventsToChatEntries([
+    { ...shared, id: "req-1", seq: 1, type: "approval_required", payload: first },
+    { ...shared, id: "req-2", seq: 2, type: "approval_required", payload: grouped },
+  ]);
+  assert.equal(entries[0].approvals.length, 1);
+  assert.deepEqual(entries[0].approvals[0].applicants.map(item => item.taskId), ["w1", "w2"]);
+
+  const reconciled = reconcileChatEntriesWithActiveApprovals(entries, [{
+    ...grouped,
+    applicants: [{ taskId: "w2", role: "前端", cwd: "/repo" }],
+  }]);
+  assert.deepEqual(reconciled[0].approvals[0].applicants.map(item => item.taskId), ["w2"]);
+});
+
+test("多 Worker 审批按钮明确说明会同时处理全部申请", () => {
+  const applicants = [
+    { taskId: "w1", role: "后端", cwd: "/repo" },
+    { taskId: "w2", role: "前端", cwd: "/repo" },
+  ];
+  assert.equal(approvalButtonLabel("allow_once", applicants), "同时允许全部（2 项）");
+  assert.equal(approvalButtonLabel("reject", applicants), "拒绝全部（2 项）");
+  assert.equal(
+    approvalButtonLabel("allow_session", applicants, { sessionGrantLabel: "本会话放行该目录" }),
+    "本会话放行该目录（同时允许 2 项）",
+  );
+  assert.equal(approvalButtonLabel("allow_once", applicants.slice(0, 1)), "允许本次");
+  assert.equal(approvalButtonLabel("reject", undefined, { budget: true }), "停止任务");
 });
