@@ -1188,8 +1188,11 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 onChange={(e) => {
                   const nextHarnessId = e.target.value as HarnessId;
                   const info = harnesses.find((h) => h.id === nextHarnessId);
+                  const previousSource = selectedNode.modelSource ??
+                    (selectedNode.sharedConnectionId ? "creaone" : "inherit");
                   onUpdateNode(selectedNode.id, {
                     harnessId: nextHarnessId,
+                    modelSource: previousSource === "native" ? "native" : "inherit",
                     sharedConnectionId: undefined,
                     modelId:
                       nextHarnessId === "creaone-native"
@@ -1210,8 +1213,12 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               const selectedHarnessInfo = harnesses.find((h) => h.id === selectedNode.harnessId);
               const sharedConnections = agentModelConnections.filter(connection =>
                 connection.supportedHarnesses.includes(selectedNode.harnessId));
+              const modelSource = selectedNode.modelSource ??
+                (selectedNode.sharedConnectionId ? "creaone" : "inherit");
               const selectedSharedConnection = sharedConnections.find(connection =>
-                connection.id === selectedNode.sharedConnectionId);
+                connection.id === (modelSource === "creaone"
+                  ? selectedNode.sharedConnectionId
+                  : modelSource === "inherit" ? selectedHarnessInfo?.sharedConnectionId : undefined));
               const modelOptions =
                 selectedNode.harnessId === "creaone-native"
                   ? nativeModels
@@ -1224,7 +1231,7 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
               const datalistId = `studio-models-${selectedNode.id}`;
               return (
                 <div className="studio-form-group">
-                  {(sharedConnections.length > 0 || Boolean(selectedNode.sharedConnectionId)) && (
+                  {selectedNode.harnessId !== "creaone-native" && (
                     <>
                       <label className="studio-form-label" htmlFor="studio-node-model-source">
                         模型来源
@@ -1232,16 +1239,49 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                       <select
                         id="studio-node-model-source"
                         className="studio-form-select"
+                        value={modelSource}
+                        onChange={e => {
+                          const nextSource = e.target.value as "inherit" | "native" | "creaone";
+                          const connection = nextSource === "creaone"
+                            ? sharedConnections.find(item => item.id === selectedNode.sharedConnectionId) ??
+                              sharedConnections[0]
+                            : undefined;
+                          onUpdateNode(selectedNode.id, {
+                            modelSource: nextSource,
+                            sharedConnectionId: connection?.id,
+                            modelId: connection?.models[0] ?? ""
+                          });
+                        }}
+                      >
+                        <option value="inherit">继承 {selectedHarnessInfo?.name ?? selectedNode.harnessId} 的默认模型来源</option>
+                        <option value="native">使用 Agent 自己的配置（原生）</option>
+                        <option
+                          value="creaone"
+                          disabled={sharedConnections.length === 0 && !selectedNode.sharedConnectionId}
+                        >
+                          指定 CreaOne 共享模型
+                        </option>
+                      </select>
+                    </>
+                  )}
+                  {selectedNode.harnessId !== "creaone-native" && modelSource === "creaone" && (
+                    <>
+                      <label className="studio-form-label" htmlFor="studio-node-shared-connection">
+                        共享连接
+                      </label>
+                      <select
+                        id="studio-node-shared-connection"
+                        className="studio-form-select"
                         value={selectedNode.sharedConnectionId ?? ""}
                         onChange={e => {
                           const connection = sharedConnections.find(item => item.id === e.target.value);
                           onUpdateNode(selectedNode.id, {
-                            sharedConnectionId: connection?.id ?? "",
+                            modelSource: "creaone",
+                            sharedConnectionId: connection?.id,
                             modelId: connection?.models[0] ?? selectedHarnessInfo?.defaultModel ?? ""
                           });
                         }}
                       >
-                        <option value="">跟随 {selectedHarnessInfo?.name ?? selectedNode.harnessId} 的默认模型来源</option>
                         {selectedNode.sharedConnectionId && !selectedSharedConnection && (
                           <option value={selectedNode.sharedConnectionId} disabled>
                             已失效的连接 · {selectedNode.sharedConnectionId}
@@ -1254,7 +1294,11 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                     </>
                   )}
                   <label className="studio-form-label" htmlFor="studio-node-model">
-                    {selectedSharedConnection ? "共享模型" : "指定模型（跟随引擎自动联动）"}
+                    {selectedSharedConnection
+                      ? "共享模型"
+                      : modelSource === "native"
+                        ? "Agent 原生模型（留空使用默认）"
+                        : "指定模型（留空跟随默认来源）"}
                   </label>
                   <input
                     id="studio-node-model"

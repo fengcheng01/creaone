@@ -14,6 +14,12 @@ const scene = z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,47}$/u);
 export const RightTab = z.enum(['diff', 'files', 'table', 'review', 'browser', 'orchestration']);
 const kind = z.enum(['coding', 'personal']);
 const apiType = z.enum(['openai', 'anthropic', 'openai-compatible']);
+export const agentModelProtocolSchema = z.enum(['anthropic-messages', 'openai-responses', 'openai-chat-completions']);
+export type AgentModelProtocol = z.infer<typeof agentModelProtocolSchema>;
+export const agentModelAuthModeSchema = z.enum(['x-api-key', 'bearer']);
+export type AgentModelAuthMode = z.infer<typeof agentModelAuthModeSchema>;
+export const orchestrationModelSourceSchema = z.enum(['inherit', 'native', 'creaone']);
+export type OrchestrationModelSource = z.infer<typeof orchestrationModelSourceSchema>;
 /** 思考等级：auto 跟随模型默认；low/medium/high 映射到 provider 的推理强度 */
 export const reasoningLevelSchema = z.enum(['auto', 'low', 'medium', 'high']);
 export type ReasoningLevel = z.infer<typeof reasoningLevelSchema>;const decision = z.enum(['allow_once', 'allow_session', 'reject']);
@@ -261,6 +267,8 @@ export interface HarnessInfo {
   name: string;
   available: boolean;
   authenticated: boolean;
+  /** 引擎自身的原生认证结果，不包含共享模型连接带来的“已就绪”覆盖。 */
+  nativeAuthenticated?: boolean;
   version: string | null;
   executablePath: string | null;
   configuredPath: string;
@@ -509,11 +517,25 @@ export const activeWorkflowStatuses = ['planning', 'awaiting_approval', 'impleme
 export type WorkflowRunStatus = typeof activeWorkflowStatuses[number] | 'completed' | 'halted' | 'failed' | 'cancelled';
 export type WorkflowHaltReason =
   'contract_conflict' | 'repeated_error' | 'max_rounds_exceeded' | 'merge_conflict' | 'user_rejected' | 'revision_limit' | 'route_blocked' |
-  'review_workspace_changed' | 'review_not_passed' | 'plan_changed';
+  'review_workspace_changed' | 'review_not_passed' | 'plan_changed' | 'model_route_changed';
+
+export const workflowModelBindingSchema = z.strictObject({
+  source: z.enum(['native', 'creaone']),
+  modelId: z.string().trim().max(256),
+  connectionId: id.optional(),
+  connectionRevision: label.optional(),
+  protocol: agentModelProtocolSchema.optional(),
+  baseUrl: baseUrl.optional(),
+  authMode: agentModelAuthModeSchema.optional(),
+});
+export type WorkflowModelBinding = z.infer<typeof workflowModelBindingSchema>;
 
 const orchestrationRoleConfigSchema = z.strictObject({
   harnessId: z.string().trim().min(1).max(128), modelId: harnessDefaultModel, extraPrompt: z.string().max(4000),
+  modelSource: orchestrationModelSourceSchema.optional(),
   sharedConnectionId: z.union([id, z.literal('')]).optional(),
+  /** 仅由运行计划快照写入，记录已解析的实际模型来源和连接版本。 */
+  modelBinding: workflowModelBindingSchema.optional(),
   reasoning: reasoningLevelSchema.optional(),
 });
 export type OrchestrationRoleConfig = z.infer<typeof orchestrationRoleConfigSchema>;
@@ -529,14 +551,16 @@ export const orchestrationProfileSchema = z.strictObject({
 });
 export type OrchestrationProfile = z.infer<typeof orchestrationProfileSchema>;
 export const orchestrationProfilePatchSchema = orchestrationProfileSchema.partial().extend({
-  roles: z.partialRecord(orchestrationRoleIdSchema, orchestrationRoleConfigSchema.partial()).optional(),
+  roles: z.partialRecord(orchestrationRoleIdSchema, orchestrationRoleConfigSchema.omit({ modelBinding: true }).partial()).optional(),
 });
 export type OrchestrationProfilePatch = z.infer<typeof orchestrationProfilePatchSchema>;
 export interface OrchestrationPreset {
   id: string;
   name: string;
   description: string;
-  roles: Record<OrchestrationRoleId, { harnessId: HarnessId; modelId?: string; sharedConnectionId?: string }>;
+  roles: Record<OrchestrationRoleId, {
+    harnessId: HarnessId; modelId?: string; modelSource?: OrchestrationModelSource; sharedConnectionId?: string;
+  }>;
 }
 
 export const workflowGraphNodeTypeSchema = z.enum(['role', 'gate', 'merge']);
@@ -551,6 +575,7 @@ export const workflowGraphNodeSchema = z.strictObject({
   role: orchestrationRoleIdSchema.or(z.enum(['custom', 'gate', 'merge', 'delivery'])),
   title: z.string(), icon: z.string(), x: z.number(), y: z.number(),
   harnessId: orchestrationRoleConfigSchema.shape.harnessId, modelId: harnessDefaultModel,
+  modelSource: orchestrationRoleConfigSchema.shape.modelSource,
   sharedConnectionId: orchestrationRoleConfigSchema.shape.sharedConnectionId,
   permission: workflowGraphPermissionSchema, worktreeGroup: z.boolean().optional(),
   prompt: orchestrationRoleConfigSchema.shape.extraPrompt.optional(), requireApproval: z.boolean().optional(),
@@ -591,6 +616,8 @@ export interface OrchestrationPreflightRole {
   role: OrchestrationRoleId;
   harnessId: HarnessId;
   modelId: string;
+  modelSource?: 'native' | 'creaone';
+  sharedConnectionId?: string;
   available: boolean;
   authenticated: boolean;
   name: string;
@@ -605,7 +632,7 @@ export interface OrchestrationPreflightResult {
 export const orchestrationPreflightSchema = z.strictObject({
   mode: workflowRunModeSchema.optional(),
   roleOverrides: z.partialRecord(orchestrationRoleIdSchema,
-    orchestrationRoleConfigSchema.pick({ harnessId: true, modelId: true }).partial()).optional(),
+    orchestrationRoleConfigSchema.pick({ harnessId: true, modelId: true, modelSource: true, sharedConnectionId: true }).partial()).optional(),
 });
 export type OrchestrationPreflightInput = z.infer<typeof orchestrationPreflightSchema>;
 export const attachmentIdPattern = /^[a-f0-9]{24}$/u;
@@ -1238,10 +1265,6 @@ export interface ModelProvider {
   keyCipher: string | null;
 }
 
-export const agentModelProtocolSchema = z.enum(['anthropic-messages', 'openai-responses', 'openai-chat-completions']);
-export type AgentModelProtocol = z.infer<typeof agentModelProtocolSchema>;
-export const agentModelAuthModeSchema = z.enum(['x-api-key', 'bearer']);
-export type AgentModelAuthMode = z.infer<typeof agentModelAuthModeSchema>;
 export const agentModelConnectionSchema = z.strictObject({
   providerId: id,
   name: label,

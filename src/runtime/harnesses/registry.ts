@@ -159,6 +159,10 @@ export class HarnessRegistry {
     try {
       const record = this.options.probeCache?.get(id);
       if (!record || record.info?.id !== id) return;
+      // 旧缓存可能把“默认共享连接已就绪”覆盖成 authenticated，无法还原引擎原生认证状态。
+      // 配了默认共享连接的引擎不使用这类旧记录，避免明确原生角色被误判为已登录。
+      if (id !== NATIVE_HARNESS && (config as { sharedConnectionId?: string }).sharedConnectionId &&
+          record.info.nativeAuthenticated === undefined) return;
       if (record.fingerprint !== this.cacheFingerprint(id, config)) return;
       if (!this.contextWindows.has(id)) {
         this.rememberModelWindows(id, record.info);
@@ -232,8 +236,10 @@ export class HarnessRegistry {
         const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
         const sharedReady = Boolean(sharedConfig.sharedConnectionId && sharedConfig.sharedModelId &&
           this.options.sharedModelReady?.(id, config));
+        const nativeAuthenticated = info.nativeAuthenticated ?? info.authenticated;
         const resolved = {
           ...info, kind: info.kind ?? adapter.kind ?? 'builtin' as const,
+          nativeAuthenticated,
           ...(sharedReady ? { authenticated: true, reason: null } : {}),
           ...(sharedConfig.sharedConnectionId ? {
             sharedConnectionId: sharedConfig.sharedConnectionId,

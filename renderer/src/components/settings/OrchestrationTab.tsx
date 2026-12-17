@@ -116,6 +116,8 @@ export const OrchestrationTab: React.FC = () => {
 
   const handleRoleHarnessChange = (role: OrchestrationRoleId, harnessId: HarnessId) => {
     setDraft((prev) => {
+      const previousSource = prev.roles[role].modelSource ??
+        (prev.roles[role].sharedConnectionId ? "creaone" : "inherit");
       const next: OrchestrationProfile = {
         ...prev,
         roles: {
@@ -123,6 +125,7 @@ export const OrchestrationTab: React.FC = () => {
           [role]: {
             ...prev.roles[role],
             harnessId,
+            modelSource: previousSource === "native" ? "native" : "inherit",
             modelId: "",
             sharedConnectionId: ""
           }
@@ -148,6 +151,29 @@ export const OrchestrationTab: React.FC = () => {
     }));
   };
 
+  const handleRoleModelSourceChange = (role: OrchestrationRoleId, modelSource: "inherit" | "native" | "creaone") => {
+    setDraft((prev) => {
+      const current = prev.roles[role];
+      const connections = agentModelConnections.filter(item =>
+        item.supportedHarnesses.includes(current.harnessId));
+      const connection = modelSource === "creaone"
+        ? connections.find(item => item.id === current.sharedConnectionId) ?? connections[0]
+        : undefined;
+      return {
+        ...prev,
+        roles: {
+          ...prev.roles,
+          [role]: {
+            ...current,
+            modelSource,
+            sharedConnectionId: connection?.id ?? "",
+            modelId: connection?.models[0] ?? ""
+          }
+        }
+      };
+    });
+  };
+
   const handleRoleSharedConnectionChange = (role: OrchestrationRoleId, connectionId: string) => {
     const connection = agentModelConnections.find(item => item.id === connectionId);
     setDraft(prev => ({
@@ -156,6 +182,7 @@ export const OrchestrationTab: React.FC = () => {
         ...prev.roles,
         [role]: {
           ...prev.roles[role],
+          modelSource: "creaone",
           sharedConnectionId: connection ? connection.id : "",
           modelId: connection ? connection.models[0] ?? "" : "",
         }
@@ -286,11 +313,30 @@ export const OrchestrationTab: React.FC = () => {
           const roleMeta = ORCHESTRATION_ROLE_META[roleId];
           const roleCfg = draft.roles[roleId];
           const selectedHarnessInfo = harnesses.find((h) => h.id === roleCfg.harnessId);
-          const readyMeta = resolveHarnessReadyMeta(selectedHarnessInfo);
           const sharedConnections = agentModelConnections.filter(connection =>
             connection.supportedHarnesses.includes(roleCfg.harnessId));
+          const roleModelSource = roleCfg.modelSource ??
+            (roleCfg.sharedConnectionId ? "creaone" : "inherit");
           const selectedSharedConnection = sharedConnections.find(connection =>
-            connection.id === roleCfg.sharedConnectionId);
+            connection.id === (roleModelSource === "creaone"
+              ? roleCfg.sharedConnectionId
+              : roleModelSource === "inherit" ? selectedHarnessInfo?.sharedConnectionId : undefined));
+          const nativeReady = Boolean(selectedHarnessInfo?.available &&
+            (selectedHarnessInfo.nativeAuthenticated ?? selectedHarnessInfo.authenticated));
+          const roleReady = Boolean(selectedHarnessInfo?.available && (
+            roleModelSource === "native"
+              ? nativeReady
+              : roleModelSource === "creaone"
+                ? Boolean(selectedSharedConnection)
+                : selectedHarnessInfo?.sharedConnectionId
+                  ? Boolean(selectedSharedConnection)
+                  : nativeReady
+          ));
+          const readyMeta = roleReady
+            ? { label: "已就绪", tone: "ready" as const }
+            : roleModelSource === "creaone" && !selectedSharedConnection
+              ? { label: "连接不可用", tone: "unauth" as const }
+            : resolveHarnessReadyMeta(selectedHarnessInfo);
           const modelSuggestions =
             roleCfg.harnessId === "creaone-native"
               ? nativeModelIds.map((id) => ({ id, label: id }))
@@ -352,10 +398,34 @@ export const OrchestrationTab: React.FC = () => {
                 </div>
 
                 <div className="form-field">
-                  {(sharedConnections.length > 0 || Boolean(roleCfg.sharedConnectionId)) && (
+                  {roleCfg.harnessId !== "creaone-native" && (
+                    <>
+                      <label className="form-label" htmlFor={`orch-model-source-${roleId}`}>
+                        模型来源
+                      </label>
+                      <select
+                        id={`orch-model-source-${roleId}`}
+                        className="form-select"
+                        value={roleModelSource}
+                        onChange={e => handleRoleModelSourceChange(
+                          roleId, e.target.value as "inherit" | "native" | "creaone"
+                        )}
+                      >
+                        <option value="inherit">继承 {selectedHarnessInfo?.name ?? roleCfg.harnessId} 的默认模型来源</option>
+                        <option value="native">使用 Agent 自己的配置（原生）</option>
+                        <option
+                          value="creaone"
+                          disabled={sharedConnections.length === 0 && !roleCfg.sharedConnectionId}
+                        >
+                          指定 CreaOne 共享模型
+                        </option>
+                      </select>
+                    </>
+                  )}
+                  {roleCfg.harnessId !== "creaone-native" && roleModelSource === "creaone" && (
                     <>
                       <label className="form-label" htmlFor={`orch-shared-${roleId}`}>
-                        模型来源
+                        共享连接
                       </label>
                       <select
                         id={`orch-shared-${roleId}`}
@@ -363,7 +433,6 @@ export const OrchestrationTab: React.FC = () => {
                         value={roleCfg.sharedConnectionId ?? ""}
                         onChange={e => handleRoleSharedConnectionChange(roleId, e.target.value)}
                       >
-                        <option value="">跟随 {selectedHarnessInfo?.name ?? roleCfg.harnessId} 的默认模型来源</option>
                         {roleCfg.sharedConnectionId && !selectedSharedConnection && (
                           <option value={roleCfg.sharedConnectionId} disabled>
                             已失效的连接 · {roleCfg.sharedConnectionId}
@@ -378,7 +447,11 @@ export const OrchestrationTab: React.FC = () => {
                     </>
                   )}
                   <label className="form-label" htmlFor={`orch-model-${roleId}`}>
-                    {selectedSharedConnection ? "共享模型" : "指定模型（留空使用引擎默认）"}
+                    {selectedSharedConnection
+                      ? "共享模型"
+                      : roleModelSource === "native"
+                        ? "Agent 原生模型（留空使用默认）"
+                        : "指定模型（留空跟随默认来源）"}
                   </label>
                   <div className="orch-model-input-wrap">
                     <input

@@ -6,7 +6,7 @@ import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../pl
 import { agentTaskModeSchema, NATIVE_HARNESS, reasoningLevelSchema } from '../shared/contract.ts';
 import type {
   AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeTaskResult, Publish, ReasoningLevel, Session,
-  WorkflowTraceEntry,
+  WorkflowModelBinding, WorkflowTraceEntry,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
@@ -32,6 +32,7 @@ import { decideWorkerApproval, dynamicProbeGuidance } from './worker-approval.ts
 import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from './worker-approval.ts';
 import { bindValidationGrantsToRoot, matchValidationGrant, validationGrantConfigDigest } from './validation-grant.ts';
 import { isNpmProjectAction, npmProjectActionContext } from '../tools/project-actions.ts';
+import { ModelRouteChangedError } from './shared-model-router.ts';
 import type { SharedModelRouter, SharedModelLease } from './shared-model-router.ts';
 
 export interface OrchestratorContext {
@@ -80,6 +81,7 @@ type Work = {
   captureWorkspaceDiff?: boolean;
   executablePath?: string;
   providerId?: string;
+  modelBinding?: WorkflowModelBinding;
   controller: AbortController;
   detachParentAbort?: () => void;
   reasoning?: ReasoningLevel;
@@ -276,6 +278,7 @@ export class OrchestratorEngine {
     validationGrants?: readonly WorkerValidationGrant[];
     /** 仅由服务器侧冻结的编排计划传入，不能从派单工具参数设置。 */
     modelConnectionId?: string;
+    modelBinding?: WorkflowModelBinding;
   }) {
     this.assertMaster(ctx);
     const { workerHarness, role, taskPrompt, mode, modelId: requestedModelId, useWorktree, reasoning } = dispatchTaskSchema.parse(raw);
@@ -288,9 +291,21 @@ export class OrchestratorEngine {
       ? detectGitRepo(rootPath) : null;
     const config = this.store.harnessConfig(workerHarness);
     const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
-    const providerId = workerHarness === NATIVE_HARNESS ? undefined
-      : authorization?.modelConnectionId ?? sharedConfig?.sharedConnectionId;
-    if (providerId && !modelId && sharedConfig?.sharedConnectionId === providerId) modelId = sharedConfig.sharedModelId;
+    const frozenBinding = workerHarness === NATIVE_HARNESS ? undefined : authorization?.modelBinding;
+    let providerId: string | undefined;
+    if (workerHarness !== NATIVE_HARNESS && frozenBinding) {
+      if (frozenBinding.source === 'creaone') {
+        if (!this.options.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
+        const problem = this.options.sharedModels.validateBinding(workerHarness, frozenBinding);
+        if (problem) throw new ModelRouteChangedError(problem);
+        providerId = frozenBinding.connectionId;
+      }
+      modelId = frozenBinding.modelId || modelId;
+    } else {
+      providerId = workerHarness === NATIVE_HARNESS ? undefined
+        : authorization?.modelConnectionId ?? sharedConfig?.sharedConnectionId;
+      if (providerId && !modelId && sharedConfig?.sharedConnectionId === providerId) modelId = sharedConfig.sharedModelId;
+    }
     const executablePath = workerHarness !== NATIVE_HARNESS
       ? resolveHarnessExecutable(workerHarness, config) : undefined;
     if (workerHarness !== NATIVE_HARNESS && !executablePath) throw new ApiError(40001, '未找到 Worker 引擎程序，请检查引擎设置');
@@ -304,7 +319,7 @@ export class OrchestratorEngine {
     });
     const controller = new AbortController();
     const work: Work = { task, session, cwd, workspaceRoot: rootPath, repo, adapter, executablePath: executablePath ?? undefined,
-      providerId,
+      providerId, modelBinding: frozenBinding,
       captureWorkspaceDiff: ctx.captureWorkspaceDiff, reasoning,
       validationGrants: authorization?.validationGrants ? [...authorization.validationGrants] : undefined,
       releaseAdapter: adapter.kind === 'acp' ? this.options.registry.retain(adapter) : undefined,
@@ -625,7 +640,9 @@ export class OrchestratorEngine {
         try {
           if (work.providerId) {
             if (!this.options.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
-            modelLease = await this.options.sharedModels.issue(work.adapter.id, work.providerId, request.modelId);
+            modelLease = await this.options.sharedModels.issue(
+              work.adapter.id, work.providerId, request.modelId, work.modelBinding,
+            );
             request.modelRoute = modelLease;
           }
           await work.adapter.run(request, callbacks);

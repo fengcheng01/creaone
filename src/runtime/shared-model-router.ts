@@ -1,6 +1,7 @@
 import type {
-  AgentModelProtocol, HarnessId, HostBridge, PublicAgentModelConnection,
+  AgentModelProtocol, HarnessId, HostBridge, OrchestrationModelSource, PublicAgentModelConnection, WorkflowModelBinding,
 } from '../shared/contract.ts';
+import { NATIVE_HARNESS } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { resolveContextWindow as resolveContextWindowResolution } from '../shared/context-window.ts';
 import { isLoopbackUrl } from '../shared/contract.ts';
@@ -20,6 +21,19 @@ export interface SharedModelLease {
   modelId: string;
   identity: string;
   expiresAt: number;
+}
+
+export class ModelRouteChangedError extends Error {
+  constructor(message = '模型连接的地址、协议或鉴权方式已变更，本次计划已暂停；请重新启动任务并确认新路由') {
+    super(message);
+    this.name = 'ModelRouteChangedError';
+  }
+}
+
+export interface ModelBindingResolution {
+  binding?: WorkflowModelBinding;
+  reason?: string;
+  requestedSource: OrchestrationModelSource;
 }
 
 /** 宿主侧唯一的 CreaOne 模型解析入口；密钥只在这里解密并交给回环转发器。 */
@@ -61,16 +75,90 @@ export class SharedModelRouter {
     return JSON.stringify([connection.id, connection.revision, connection.protocol, connection.baseUrl.replace(/\/+$/u, ''), modelId]);
   }
 
-  canUse(harness: HarnessId, connectionId: string, modelId: string) {
+  private sharedProblem(harness: HarnessId, connectionId: string, modelId: string) {
     const expected = supportedProtocols[harness];
     const connection = this.store.agentModelConnection(connectionId);
-    if (!expected || !connection || connection.protocol !== expected) return false;
+    if (!expected) return '该 Agent 暂不支持选择 CreaOne 模型连接';
+    if (!connection) return '所选 CreaOne 模型连接不存在，请重新选择模型来源';
+    if (connection.protocol !== expected) {
+      return `该模型连接不支持 ${harness}，请选择 ${expected} 协议连接`;
+    }
+    let provider;
     try {
-      const provider = this.store.provider(connection.providerId);
-      return provider.models.includes(modelId) &&
-        (Boolean(provider.keyCipher) || isLoopbackUrl(connection.baseUrl));
+      provider = this.store.provider(connection.providerId);
     } catch {
-      return false;
+      return '模型连接关联的供应商已删除，请重新选择模型来源';
+    }
+    if (!modelId || !provider.models.includes(modelId)) return '所选模型不在该模型连接已启用的模型列表中';
+    if (!provider.keyCipher && !isLoopbackUrl(connection.baseUrl)) return '远程模型连接没有可用的 API Key';
+    return null;
+  }
+
+  canUse(harness: HarnessId, connectionId: string, modelId: string) {
+    return this.sharedProblem(harness, connectionId, modelId) === null;
+  }
+
+  /** 预检与派单共用：把角色三态选择解析成可冻结的实际模型来源。 */
+  resolveModelBinding(
+    harness: HarnessId,
+    input: { modelSource?: OrchestrationModelSource; sharedConnectionId?: string; modelId?: string },
+    defaultModel = '',
+  ): ModelBindingResolution {
+    const requestedSource = input.modelSource ?? (input.sharedConnectionId ? 'creaone' : 'inherit');
+    if (harness === NATIVE_HARNESS || requestedSource === 'native') {
+      return { requestedSource, binding: { source: 'native', modelId: input.modelId || defaultModel } };
+    }
+    const config = this.store.harnessConfig(harness) as {
+      sharedConnectionId?: string; sharedModelId?: string; defaultModel?: string;
+    } | undefined;
+    const connectionId = requestedSource === 'creaone' ? input.sharedConnectionId : config?.sharedConnectionId;
+    if (!connectionId) {
+      if (requestedSource === 'inherit') {
+        return { requestedSource, binding: { source: 'native', modelId: input.modelId || config?.defaultModel || defaultModel } };
+      }
+      return { requestedSource, reason: '尚未选择 CreaOne 模型连接' };
+    }
+    const configuredModel = config?.sharedConnectionId === connectionId ? config.sharedModelId ?? '' : '';
+    const modelId = input.modelId || configuredModel;
+    if (!modelId) return { requestedSource, reason: '尚未选择该共享连接中的模型' };
+    const problem = this.sharedProblem(harness, connectionId, modelId);
+    if (problem) return { requestedSource, reason: problem };
+    const connection = this.store.agentModelConnection(connectionId)!;
+    return {
+      requestedSource,
+      binding: {
+        source: 'creaone', modelId, connectionId, connectionRevision: connection.revision,
+        protocol: connection.protocol, baseUrl: connection.baseUrl, authMode: connection.authMode,
+      },
+    };
+  }
+
+  private bindingMismatch(connection: { revision: string; protocol: AgentModelProtocol; baseUrl: string; authMode: string },
+    binding: WorkflowModelBinding) {
+    if (binding.connectionRevision && connection.revision !== binding.connectionRevision) return true;
+    if (binding.protocol && connection.protocol !== binding.protocol) return true;
+    if (binding.baseUrl && connection.baseUrl !== binding.baseUrl) return true;
+    return Boolean(binding.authMode && connection.authMode !== binding.authMode);
+  }
+
+  validateBinding(harness: HarnessId, binding: WorkflowModelBinding): string | null {
+    if (binding.source === 'native') return null;
+    if (!binding.connectionId || !binding.connectionRevision || !binding.protocol || !binding.baseUrl || !binding.authMode) {
+      return '本次计划缺少完整的模型连接版本，请重新启动任务并确认模型来源';
+    }
+    const connection = this.store.agentModelConnection(binding.connectionId);
+    if (!connection) return '模型连接已删除，本次计划已暂停；请重新启动任务并确认模型来源';
+    if (this.bindingMismatch(connection, binding)) return new ModelRouteChangedError().message;
+    return this.sharedProblem(harness, binding.connectionId, binding.modelId);
+  }
+
+  private assertExpectedBinding(connection: { revision: string; protocol: AgentModelProtocol; baseUrl: string; authMode: string },
+    expected?: WorkflowModelBinding) {
+    if (!expected || expected.source !== 'creaone') return;
+    if (!expected.connectionId || connection.revision !== expected.connectionRevision ||
+        connection.protocol !== expected.protocol || connection.baseUrl !== expected.baseUrl ||
+        connection.authMode !== expected.authMode) {
+      throw new ModelRouteChangedError();
     }
   }
 
@@ -86,7 +174,9 @@ export class SharedModelRouter {
     }).tokens;
   }
 
-  async issue(harness: HarnessId, connectionId: string, modelId: string | undefined): Promise<SharedModelLease> {
+  async issue(
+    harness: HarnessId, connectionId: string, modelId: string | undefined, expectedBinding?: WorkflowModelBinding,
+  ): Promise<SharedModelLease> {
     const now = Date.now();
     for (const [id, lease] of this.leases) {
       if (lease.expiresAt > now) continue;
@@ -97,6 +187,7 @@ export class SharedModelRouter {
     if (!expected) throw new ApiError(40001, '该 Agent 暂不支持选择 CreaOne 模型连接');
     const connection = this.store.agentModelConnection(connectionId);
     if (!connection) throw new ApiError(40401, 'Agent 模型连接不存在，请重新选择模型来源');
+    this.assertExpectedBinding(connection, expectedBinding);
     if (connection.protocol !== expected) {
       throw new ApiError(40001, `该模型连接不支持 ${harness}，请选择 ${expected} 协议连接`);
     }

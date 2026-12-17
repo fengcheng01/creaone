@@ -1745,3 +1745,13 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [状态与界面回归](../renderer/test/orchestration-ui.test.mjs)覆盖无运行、规划门禁、实现或返工中的工具审批和终态隔离；[界面回归](../renderer/test/ui-hierarchy.test.mjs)确认标题栏与右侧面板使用同一判断。
 
 前端 `290` 项测试全部通过，Lint、前后端类型检查和生产构建通过。本轮只统一前端审批提醒口径，未修改后端审批队列、工具执行或工作区保护，也没有进行 Electron 实窗、真实外部引擎或 Windows 桌面实测。
+
+## 2026-12-17 编排模型来源三态与连接版本冻结
+
+- [模型共享路由](../src/runtime/shared-model-router.ts)增加统一的 `resolveModelBinding()` 与 `validateBinding()`。编排角色现在区分“继承引擎默认来源”“明确使用 Agent 原生配置”和“指定 CreaOne 共享连接”。继承会读取引擎当前的默认模型来源，明确原生不会再被引擎默认共享连接覆盖，指定共享则必须解析到有效的协议、模型和连接。
+- 运行计划启动时会把实际模型来源冻结到角色快照，保存连接 ID、连接版本、协议、地址、鉴权方式和模型。派单前、审批批准前、阶段重试前及 Orchestrator 发放临时模型票据前都会重新校验。地址、协议、鉴权方式、供应商或连接归属发生变化时，流水线以 `model_route_changed` 暂停且不派发 Worker。只轮换供应商 API Key 不改变连接版本，已经批准的计划可以继续执行。
+- [模型来源契约与配置](../src/shared/contract.ts)、[编排配置](../src/shared/orchestration-profile.ts)、[图谱同步](../src/shared/workflow-graph.ts)、[数据库持久化](../src/storage/db.ts)以及[设置页](../renderer/src/components/settings/OrchestrationTab.tsx)和[节点检查器](../renderer/src/components/studio/NodeInspectorDrawer.tsx)全程保留三态。旧记录存在共享连接但没有新字段时继续推断为指定共享，明确选择原生时会清除遗留的共享连接。
+- [引擎注册表](../src/runtime/harnesses/registry.ts)单独保留 `nativeAuthenticated`，共享模型就绪不再改写原生登录事实。[编排预检](../src/runtime/workflow-pipeline.ts)和实际派单共用同一模型来源解析器，因此角色已有有效共享连接时不再要求 Claude Code、Codex 等外部引擎完成原生登录，明确原生或继承原生时仍检查真实登录状态。
+- [共享模型集成回归](../test/shared-model-integration.test.mjs)、[配置持久化回归](../test/shared-agent-models.test.mjs)、[编排流水线回归](../test/workflow-pipeline.test.mjs)和[前端规范化回归](../renderer/test/orchestration-ui.test.mjs)覆盖三态保存与清除、显式原生不被默认共享连接覆盖、共享角色在原生未登录时通过预检、审批期间改地址会暂停、轮换 API Key 可继续、完成后改地址不能重跑阶段，以及冻结绑定缺少字段时拒绝派单。
+
+后端的 `687` 项测试中 `683` 项通过，`4` 项 Windows 专用用例在 macOS 跳过；前端 `291` 项测试全部通过。Lint、前后端类型检查、生产构建、SQLite 读取器校验、运行时冒烟和 `git diff --check` 均通过。本轮使用本地模拟供应商、模拟适配器和真实本地 HTTP 接口验证路由与审批时序，没有调用真实模型供应商、真实 Codex 或 Claude Code CLI，也没有进行 Windows 桌面或正式安装包验收。

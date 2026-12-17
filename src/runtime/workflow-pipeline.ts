@@ -7,6 +7,7 @@ import { NATIVE_HARNESS } from '../shared/contract.ts';
 import type {
   AgentTaskRecord, AttachmentInput, HarnessId, OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole,
   OrchestrationProfile, OrchestrationRoleId, Publish, WorkflowApproveInput, WorkflowHaltReason, WorkflowReviewIssue,
+  WorkflowModelBinding,
   WorkflowFileFingerprint, WorkflowGraphEdgeKind, WorkflowRetryStageInput, WorkflowRetryStageResult,
   WorkflowRecoveryCheck, WorkflowRecoveryOutcome, WorkflowRecoveryRecord, WorkflowReviewRound,
   WorkflowReviewAttempt,
@@ -14,7 +15,9 @@ import type {
   WorkflowTraceEntry, WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, WorkflowAttachmentRef,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
-import { mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles } from '../shared/orchestration-profile.ts';
+import {
+  effectiveOrchestrationModelSource, mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles,
+} from '../shared/orchestration-profile.ts';
 import { fixTargets, implementationGroups, participants, remainingRevisions, reviewChecks, type Implementer as ImplementationRole } from '../../common/workflow-routing.ts';
 import { workflowRunAuditMarkdown } from '../../common/workflow-diagnosis.ts';
 import { workflowRoleEvidence } from '../../common/workflow-delivery.ts';
@@ -33,6 +36,8 @@ import { deliverWorkflowChatResult, recoverWorkflowChatDeliveries } from './work
 import { isNpmProjectAction, projectActionPresets } from '../tools/project-actions.ts';
 import { createValidationGrants } from './validation-grant.ts';
 import type { WorkerValidationGrant } from './worker-approval.ts';
+import { ModelRouteChangedError } from './shared-model-router.ts';
+import type { SharedModelRouter } from './shared-model-router.ts';
 
 export { DEFAULT_ORCHESTRATION_PROFILE, ORCHESTRATION_PRESETS } from '../shared/orchestration-profile.ts';
 
@@ -52,6 +57,7 @@ const haltMessages: Record<WorkflowHaltReason, string> = {
   review_workspace_changed: '审测期间工作区持续变化，已暂停交付；请完成编辑后重新审测',
   review_not_passed: '审测仍发现待处理问题，已暂停交付',
   plan_changed: '规划已更新，原审测结论已作废；请重新确认计划后执行',
+  model_route_changed: '模型连接的地址、协议或鉴权方式已变更，本次计划已暂停；请重新启动任务并确认新路由',
 };
 
 const now = () => new Date().toISOString();
@@ -657,6 +663,11 @@ function deliveryBlockers(run: WorkflowRun, review?: WorkflowReviewRound) {
 }
 
 type RunEnd = { status: 'completed' | 'halted' | 'failed' | 'cancelled'; haltReason?: WorkflowHaltReason; errorMessage?: string };
+type ResolvedProfileRole = OrchestrationPreflightRole & { binding: WorkflowModelBinding };
+type ResolvedProfile = Omit<OrchestrationPreflightResult, 'resolvedRoles'> & {
+  resolvedRoles: Record<OrchestrationRoleId, ResolvedProfileRole>;
+};
+type InternalApprovalDecision = WorkflowApproveInput | { decision: 'model_route_changed'; message: string };
 class ReviewWorkspaceChangedError extends Error {
   constructor(message = '审测期间工作区连续发生变化，已暂停交付；请完成编辑后重新审测') {
     super(message);
@@ -666,6 +677,9 @@ class ReviewWorkspaceChangedError extends Error {
 
 function failedRunEnd(error: unknown, aborted: boolean): RunEnd {
   if (aborted) return { status: 'cancelled' };
+  if (error instanceof ModelRouteChangedError) {
+    return { status: 'halted', haltReason: 'model_route_changed', errorMessage: error.message };
+  }
   if (error instanceof ReviewWorkspaceChangedError) {
     return { status: 'halted', haltReason: 'review_workspace_changed', errorMessage: error.message };
   }
@@ -702,7 +716,7 @@ type Execution = {
   run: WorkflowRun;
   context: OrchestratorContext;
   controller: AbortController;
-  approval?: PromiseWithResolvers<WorkflowApproveInput | undefined>;
+  approval?: PromiseWithResolvers<InternalApprovalDecision | undefined>;
   done: PromiseWithResolvers<void>;
   /** 是否为真实 coding 工作区：为真时实现/返工阶段必须产生文件改动，否则视为空产出（避免零改动进入审测） */
   requireImplementationFiles?: boolean;
@@ -734,6 +748,7 @@ interface Options {
   traceFlushIntervalMs?: number;
   /** 跨引擎统一的会话标题自动总结服务（缺省时自建降级实例） */
   titles?: SessionTitleService;
+  sharedModels?: SharedModelRouter;
   assertSessionIdle(sessionId: string, ignoreQueue?: boolean): void;
   /** 一次由队列自动推进的编排真正进入终态后通知队列。 */
   onSettled?(sessionId: string, status: WorkflowRunStatus): void;
@@ -778,21 +793,50 @@ export class WorkflowPipelineEngine {
       if (registry.has(id)) return { ...info, defaultModel: info.defaultModel || info.models?.find(model => model.isDefault)?.id || '' };
     } catch {
       if (registry.has(id)) return { name: registry.get(id).name, defaultModel: '', available: false,
-        authenticated: false, reason: '引擎探测失败，请检查设置' };
+        authenticated: false, nativeAuthenticated: false, reason: '引擎探测失败，请检查设置' };
     }
-    return { name: id, defaultModel: '', available: false, authenticated: false, reason: '引擎未注册' };
+    return { name: id, defaultModel: '', available: false, authenticated: false, nativeAuthenticated: false, reason: '引擎未注册' };
   }
 
-  private async resolveProfile(profile: OrchestrationProfile, mode: WorkflowRunMode, graph?: WorkflowRun['graphSnapshot']): Promise<OrchestrationPreflightResult> {
+  private async resolveProfile(
+    profile: OrchestrationProfile, mode: WorkflowRunMode, graph?: WorkflowRun['graphSnapshot'],
+  ): Promise<ResolvedProfile> {
     const ids = [...new Set(orchestrationRoles.map(role => profile.roles[role].harnessId))];
     const probes = new Map(await Promise.all(ids.map(async id => [id, await this.probe(id)] as const)));
-    const resolvedRoles = mapOrchestrationRoles<OrchestrationPreflightRole>(role => {
-      const { harnessId, modelId } = profile.roles[role];
+    const resolvedRoles = mapOrchestrationRoles<ResolvedProfileRole>(role => {
+      const config = profile.roles[role];
+      const { harnessId, modelId } = config;
       const info = probes.get(harnessId)!;
       const available = info.available && this.options.registry.has(harnessId);
-      const authenticated = available && info.authenticated;
-      const reason = available && authenticated ? null : info.reason || (available ? '引擎尚未认证' : '引擎不可用');
-      return { role, harnessId, modelId: modelId || info.defaultModel, name: info.name, available, authenticated, reason };
+      const requestedSource = effectiveOrchestrationModelSource(config);
+      const harnessConfig = this.store.harnessConfig(harnessId) as { sharedConnectionId?: string; sharedModelId?: string } | undefined;
+      const needsShared = requestedSource === 'creaone' ||
+        (requestedSource === 'inherit' && Boolean(harnessConfig?.sharedConnectionId));
+      const resolution = this.options.sharedModels
+        ? this.options.sharedModels.resolveModelBinding(harnessId, config, info.defaultModel)
+        : needsShared
+          ? { requestedSource, reason: '共享模型路由尚未初始化' }
+          : { requestedSource, binding: { source: 'native' as const, modelId: modelId || info.defaultModel } };
+      const binding: WorkflowModelBinding = resolution.binding ?? {
+        source: requestedSource === 'creaone' ? 'creaone' : 'native',
+        modelId: modelId || info.defaultModel,
+        ...(requestedSource === 'creaone' && config.sharedConnectionId
+          ? { connectionId: config.sharedConnectionId } : {}),
+      };
+      const authenticated = available && !resolution.reason && (
+        binding.source === 'creaone'
+          ? true
+          : Boolean(info.nativeAuthenticated ?? info.authenticated)
+      );
+      const reason = available && authenticated
+        ? null
+        : resolution.reason || info.reason || (available ? '引擎尚未认证' : '引擎不可用');
+      return {
+        role, harnessId, modelId: binding.modelId || modelId || info.defaultModel,
+        modelSource: binding.source,
+        ...(binding.source === 'creaone' && binding.connectionId ? { sharedConnectionId: binding.connectionId } : {}),
+        name: info.name, available, authenticated, reason, binding,
+      };
     });
     const missing = participatingRoles(mode, graph).flatMap(role => {
       const { available, authenticated, harnessId, name, reason } = resolvedRoles[role];
@@ -807,8 +851,24 @@ export class WorkflowPipelineEngine {
       const saved = profile.roles[role];
       const override = roleOverrides?.[role];
       const harnessId = override?.harnessId ?? saved.harnessId;
-      const roleConfig = { ...saved, harnessId, modelId: override?.modelId ?? (harnessId === saved.harnessId ? saved.modelId : '') };
-      if (harnessId !== saved.harnessId) delete roleConfig.sharedConnectionId;
+      const harnessChanged = harnessId !== saved.harnessId;
+      const savedSource = effectiveOrchestrationModelSource(saved);
+      let modelSource = override?.modelSource ?? (harnessChanged
+        ? (savedSource === 'native' ? 'native' : 'inherit')
+        : savedSource);
+      if (override?.modelSource === undefined && override?.sharedConnectionId !== undefined) {
+        modelSource = override.sharedConnectionId ? 'creaone' : 'inherit';
+      }
+      const sharedConnectionId = modelSource !== 'creaone'
+        ? ''
+        : override?.sharedConnectionId ?? (harnessChanged ? '' : saved.sharedConnectionId ?? '');
+      const roleConfig = {
+        ...saved, harnessId, modelSource,
+        modelId: override?.modelId ?? (harnessChanged ? '' : saved.modelId),
+        ...(sharedConnectionId ? { sharedConnectionId } : {}),
+      };
+      delete roleConfig.modelBinding;
+      if (!sharedConnectionId) delete roleConfig.sharedConnectionId;
       return roleConfig;
     }) };
   }
@@ -820,8 +880,15 @@ export class WorkflowPipelineEngine {
     return graph;
   }
 
-  preflight(input: OrchestrationPreflightInput) {
-    return this.resolveProfile(this.configuredProfile(input), input.mode ?? 'full', this.activeGraph());
+  async preflight(input: OrchestrationPreflightInput): Promise<OrchestrationPreflightResult> {
+    const resolved = await this.resolveProfile(this.configuredProfile(input), input.mode ?? 'full', this.activeGraph());
+    return {
+      ...resolved,
+      resolvedRoles: mapOrchestrationRoles(role => {
+        const { binding: _binding, ...roleInfo } = resolved.resolvedRoles[role];
+        return roleInfo;
+      }),
+    };
   }
 
   private assertIdle(sessionId: string, ignoreQueue = false) {
@@ -852,7 +919,19 @@ export class WorkflowPipelineEngine {
       throw new ApiError(40001, '以下角色的引擎不可用：' + missing.map(role =>
         orchestrationRoleNames[role.role] + '（' + role.role + '，' + role.name + '）：' + role.reason).join('；'));
     }
-    for (const role of orchestrationRoles) profileSnapshot.roles[role].modelId = resolvedRoles[role].modelId;
+    for (const role of orchestrationRoles) {
+      const resolved = resolvedRoles[role];
+      const binding = resolved.binding;
+      profileSnapshot.roles[role] = {
+        ...profileSnapshot.roles[role],
+        modelId: resolved.modelId,
+        modelSource: binding.source,
+        modelBinding: binding,
+        ...(binding.source === 'creaone' && binding.connectionId
+          ? { sharedConnectionId: binding.connectionId } : {}),
+      };
+      if (binding.source !== 'creaone') delete profileSnapshot.roles[role].sharedConnectionId;
+    }
     if (missing.length) {
       const native = await this.probe(NATIVE_HARNESS);
       this.assertIdle(sessionId, fromQueue);
@@ -860,7 +939,11 @@ export class WorkflowPipelineEngine {
         throw new ApiError(40001, 'CreaOne 内置引擎无法用于回退：' + (native.reason || '请检查内置引擎设置'));
       }
       for (const { role } of missing) {
-        profileSnapshot.roles[role] = { ...profileSnapshot.roles[role], harnessId: NATIVE_HARNESS, modelId: native.defaultModel };
+        profileSnapshot.roles[role] = {
+          ...profileSnapshot.roles[role], harnessId: NATIVE_HARNESS, modelId: native.defaultModel,
+          modelSource: 'native', modelBinding: { source: 'native', modelId: native.defaultModel },
+        };
+        delete profileSnapshot.roles[role].sharedConnectionId;
       }
     }
     for (const role of participatingRoles(mode, graphSnapshot)) {
@@ -986,15 +1069,32 @@ export class WorkflowPipelineEngine {
     if (!participatingRoles(run.mode, run.graphSnapshot).includes(role)) throw new ApiError(40001, '该阶段不属于本次运行，无法重跑');
     const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
     if (override) {
-      const harnessChanged = Boolean(override.harnessId && override.harnessId !== profile.roles[role].harnessId);
-      const modelChanged = override.modelId !== undefined && override.modelId !== profile.roles[role].modelId;
+      const previous = profile.roles[role];
+      const harnessChanged = Boolean(override.harnessId && override.harnessId !== previous.harnessId);
+      const modelChanged = override.modelId !== undefined && override.modelId !== previous.modelId;
+      const previousSource = effectiveOrchestrationModelSource(previous);
       profile.roles[role] = {
-        ...profile.roles[role],
+        ...previous,
         ...(override.harnessId ? { harnessId: override.harnessId } : {}),
         ...(override.modelId !== undefined ? { modelId: override.modelId } : {}),
         ...(override.reasoning ? { reasoning: override.reasoning } : {}),
       };
-      if (harnessChanged || modelChanged) delete profile.roles[role].sharedConnectionId;
+      if (harnessChanged) {
+        profile.roles[role].modelSource = previousSource === 'native' ? 'native' : 'inherit';
+        delete profile.roles[role].sharedConnectionId;
+      }
+      if (harnessChanged || modelChanged) {
+        delete profile.roles[role].modelBinding;
+        const binding = this.roleModelBinding(profile.roles[role]);
+        profile.roles[role].modelBinding = binding;
+        profile.roles[role].modelSource = binding.source;
+        profile.roles[role].modelId = binding.modelId;
+        if (binding.source === 'creaone' && binding.connectionId) {
+          profile.roles[role].sharedConnectionId = binding.connectionId;
+        } else {
+          delete profile.roles[role].sharedConnectionId;
+        }
+      }
     }
     const workspace = this.store.workspace(run.workspaceId);
     const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
@@ -1105,6 +1205,15 @@ export class WorkflowPipelineEngine {
         });
         return { run: execution.run, retryError: haltMessage };
       }
+      if (!controller.signal.aborted && error instanceof ModelRouteChangedError) {
+        const retryError = error.message;
+        this.commitTerminalReport(execution, {
+          status: 'halted', currentPhase: 'halted', haltReason: 'model_route_changed',
+          errorMessage: retryError, activeEdgeIds: [], loopTriggered: false,
+          finalReportMd: '## 终审报告\n\n' + retryError,
+        });
+        return { run: execution.run, retryError };
+      }
       if (execution.reviewInvalidated) {
         const retryError = controller.signal.aborted ? '重跑已中止' : apiError(error).message;
         const detail = retryError + '；本轮审测结论已作废，请稳定工作区后重新审测';
@@ -1170,6 +1279,9 @@ export class WorkflowPipelineEngine {
       }
     }
     const reviewManualChanges = pendingIssues.length > 0 && reviewReuseState !== 'unchanged';
+    if (run.haltReason === 'model_route_changed') {
+      throw new ApiError(40001, '模型连接已变化，本次计划已暂停；请重新启动任务并确认新路由');
+    }
     if (run.graphSnapshot?.execution) {
       validateWorkflowGraph(run.graphSnapshot);
       if (run.haltReason === 'revision_limit' || run.haltReason === 'user_rejected' || run.haltReason === 'plan_changed') {
@@ -1417,6 +1529,16 @@ export class WorkflowPipelineEngine {
     if (run.status !== 'awaiting_approval' || execution?.run.id !== id || !approval || execution.controller.signal.aborted) {
       throw new ApiError(40301, '此流水线当前不在等待审批');
     }
+    if (input.decision === 'approve') {
+      const problem = this.workflowModelProblem(execution.run);
+      if (problem) {
+        execution.approval = undefined;
+        this.options.island?.clearWorkflowGate(id);
+        approval.resolve({ decision: 'model_route_changed', message: problem });
+        await execution.done.promise;
+        return execution.run;
+      }
+    }
     const validationActions = input.decision === 'approve'
       ? [...new Set(input.validationActions ?? [])]
       : [];
@@ -1460,6 +1582,16 @@ export class WorkflowPipelineEngine {
     approval.resolve(input);
     if (input.decision === 'reject' || exhausted) await execution.done.promise;
     return execution.run;
+  }
+
+  private workflowModelProblem(run: WorkflowRun) {
+    for (const role of participatingRoles(run.mode, run.graphSnapshot)) {
+      const config = run.profileSnapshot.roles[role];
+      const binding = this.roleModelBinding(config);
+      const problem = this.modelBindingProblem(config, binding);
+      if (problem) return orchestrationRoleNames[role] + '：' + problem;
+    }
+    return null;
   }
 
   async abort(id: string) {
@@ -1616,12 +1748,42 @@ export class WorkflowPipelineEngine {
     };
   }
 
+  private roleModelBinding(config: OrchestrationProfile['roles'][OrchestrationRoleId]): WorkflowModelBinding {
+    if (config.modelBinding) return config.modelBinding;
+    if (config.harnessId === NATIVE_HARNESS) return { source: 'native', modelId: config.modelId };
+    if (!this.options.sharedModels) {
+      const harnessConfig = this.store.harnessConfig(config.harnessId) as { sharedConnectionId?: string } | undefined;
+      if (effectiveOrchestrationModelSource(config) === 'inherit' && !harnessConfig?.sharedConnectionId) {
+        return { source: 'native', modelId: config.modelId };
+      }
+      throw new ModelRouteChangedError('共享模型路由尚未初始化，无法确认本阶段的模型来源');
+    }
+    const resolved = this.options.sharedModels.resolveModelBinding(config.harnessId, config, config.modelId);
+    if (!resolved.binding) throw new ModelRouteChangedError(resolved.reason || '无法解析本阶段的模型来源');
+    return resolved.binding;
+  }
+
+  private modelBindingProblem(config: OrchestrationProfile['roles'][OrchestrationRoleId], binding: WorkflowModelBinding) {
+    if (binding.source === 'native') return null;
+    if (!this.options.sharedModels) return '共享模型路由尚未初始化，无法确认模型连接版本';
+    return this.options.sharedModels.validateBinding(config.harnessId, binding);
+  }
+
+  private assertRoleModelBinding(config: OrchestrationProfile['roles'][OrchestrationRoleId], binding: WorkflowModelBinding) {
+    const problem = this.modelBindingProblem(config, binding);
+    if (problem) throw new ModelRouteChangedError(problem);
+  }
+
   private async stage(execution: Execution, phase: WorkflowStageRecord['phase'], role: OrchestrationRoleId,
     instructions: string, useWorktree = false, previousToolFailure = '',
     meta: Pick<WorkflowStageRecord, 'nodeId' | 'trigger'> = {}) {
     execution.controller.signal.throwIfAborted();
     const run = execution.run;
-    const { harnessId, modelId, sharedConnectionId, extraPrompt, reasoning } = run.profileSnapshot.roles[role];
+    const roleConfig = run.profileSnapshot.roles[role];
+    const { harnessId, extraPrompt, reasoning } = roleConfig;
+    const binding = this.roleModelBinding(roleConfig);
+    this.assertRoleModelBinding(roleConfig, binding);
+    const modelId = binding.modelId || roleConfig.modelId;
     const stage: WorkflowStageRecord = {
       id: randomUUID(), attemptId: execution.attemptId, phase, role, round: run.round,
       harnessId, modelId, status: 'queued', summary: '', nodeId: roleNodeId(run, role), ...meta,
@@ -1642,7 +1804,7 @@ export class WorkflowPipelineEngine {
         modelId, useWorktree, mode: phase === 'planning' || phase === 'reviewing' ? 'read_only' : 'workspace_write',
         ...(reasoning ? { reasoning } : {}),
         taskPrompt,
-      }, { validationGrants: execution.validationGrants, modelConnectionId: sharedConnectionId });
+      }, { validationGrants: execution.validationGrants, modelBinding: binding });
       this.updateStage(execution, stage.id, { taskId: task.id });
       do {
         [task] = await this.orchestrator.waitTasks(execution.context, { taskIds: [task.id], timeoutMs: 120_000 });
@@ -1653,8 +1815,12 @@ export class WorkflowPipelineEngine {
       // 非隔离(串行)或返工阶段沿用原判定（无文字且无改动才算空产出），避免误伤“经核对无需改动”等场景。
       const strictImplement = phase === 'implementing' && useWorktree;
       // 任务本身失败（如超时、引擎报错）时先透出真实原因，不被下方的空产出提示盖住；重试提示也因此带上真实原因。
-      if (task.status !== 'completed') throw new ApiError(50001,
-        orchestrationRoleNames[role] + '任务未完成：' + (task.errorMessage || task.status));
+      if (task.status !== 'completed') {
+        const routeProblem = this.modelBindingProblem(roleConfig, binding);
+        if (routeProblem) throw new ModelRouteChangedError(routeProblem);
+        throw new ApiError(50001,
+          orchestrationRoleNames[role] + '任务未完成：' + (task.errorMessage || task.status));
+      }
       const missingWork = implementationPhase && task.files.length === 0 &&
         (strictImplement || !task.summary?.trim());
       if (missingWork) {
@@ -2221,7 +2387,7 @@ export class WorkflowPipelineEngine {
         hasPlan = true;
       }
       if (!profile.requirePlanApproval) break;
-      const gate = Promise.withResolvers<WorkflowApproveInput | undefined>();
+      const gate = Promise.withResolvers<InternalApprovalDecision | undefined>();
       execution.approval = gate;
       this.update(execution, { status: 'awaiting_approval', currentPhase: 'awaiting_approval', loopTriggered: false,
         activeEdgeIds: edgeIds(execution.run, 'normal', [roleNodeId(execution.run, 'planner')], [controlNodeId(execution.run, 'gate')]) });
@@ -2235,7 +2401,7 @@ export class WorkflowPipelineEngine {
       const onAbort = () => cancelled.resolve(undefined);
       execution.controller.signal.addEventListener('abort', onAbort, { once: true });
       if (execution.controller.signal.aborted) onAbort();
-      let decision: WorkflowApproveInput | undefined;
+      let decision: InternalApprovalDecision | undefined;
       try {
         decision = await Promise.race([gate.promise, cancelled.promise.then(() => undefined)]);
       } finally {
@@ -2243,6 +2409,9 @@ export class WorkflowPipelineEngine {
       }
       execution.approval = undefined;
       execution.controller.signal.throwIfAborted();
+      if (decision?.decision === 'model_route_changed') {
+        return { status: 'halted', haltReason: 'model_route_changed', errorMessage: decision.message };
+      }
       if (decision?.decision === 'reject') return { status: 'halted', haltReason: 'user_rejected' };
       if (decision?.decision === 'approve') break;
       if (remainingRevisions(execution.run) === 0) return { status: 'halted', haltReason: 'revision_limit' };

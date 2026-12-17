@@ -663,6 +663,7 @@ function actualOutcomeLabel(run: WorkflowRun) {
     case 'revision_limit': return '达到重规划上限，停止';
     case 'route_blocked': return '需要人工处理，停止';
     case 'review_workspace_changed': return '工作区持续变化，暂停';
+    case 'model_route_changed': return '模型连接已变化，暂停确认';
     default: return '已暂停';
   }
 }
@@ -956,6 +957,7 @@ function haltDetail(run: WorkflowRun) {
     case 'max_rounds_exceeded': return '已达到当前审测轮次上限。';
     case 'merge_conflict': return '工作树合并发生文件冲突。';
     case 'user_rejected': return '用户拒绝了规划方案。';
+    case 'model_route_changed': return '模型连接的地址、协议或鉴权方式已变化，本次计划已暂停，需要重新确认模型来源。';
     default: return run.status === 'cancelled' ? '运行已中止。' : '运行提前结束。';
   }
 }

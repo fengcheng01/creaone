@@ -152,6 +152,31 @@ test("编排配置规范化与参数边界校验（maxReviewRounds 1..5 与引�
   assert.ok(resHarness.errors.some((e) => e.includes("后端实现")));
 });
 
+test("编排配置规范化保留模型三态与显式共享连接", () => {
+  const normalized = normalizeOrchestrationProfile({
+    roles: {
+      planner: {
+        harnessId: "claude-code",
+        modelId: "native-model",
+        modelSource: "native",
+        sharedConnectionId: "stale-shared-connection",
+        extraPrompt: ""
+      },
+      reviewer: {
+        harnessId: "claude-code",
+        modelId: "shared-model",
+        modelSource: "creaone",
+        sharedConnectionId: "connection-a",
+        extraPrompt: ""
+      }
+    }
+  });
+  assert.equal(normalized.roles.planner.modelSource, "native");
+  assert.equal(Object.hasOwn(normalized.roles.planner, "sharedConnectionId"), false);
+  assert.equal(normalized.roles.reviewer.modelSource, "creaone");
+  assert.equal(normalized.roles.reviewer.sharedConnectionId, "connection-a");
+});
+
 test("流水线步骤条投影覆盖规划门禁、按责返工、只读模式与熔断完成态", () => {
   // 1. 等待人工确认状态
   const awaitingRun = createWorkflowRun({

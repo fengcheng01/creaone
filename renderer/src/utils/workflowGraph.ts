@@ -127,6 +127,18 @@ export function resolveNodePermissionMeta(permission: WorkflowGraphPermission): 
 export function buildDefaultStandardGraphElements(
   profile: OrchestrationProfile = DEFAULT_ORCHESTRATION_PROFILE
 ): { nodes: WorkflowGraphNode[]; edges: WorkflowGraphEdge[] } {
+  const roleModel = (role: "planner" | "frontend" | "backend" | "reviewer") => {
+    const config = profile.roles[role];
+    const source = config.modelSource ?? (config.sharedConnectionId ? "creaone" : "inherit");
+    return {
+      harnessId: config.harnessId,
+      modelId: config.modelId,
+      modelSource: source,
+      ...(source === "creaone" && config.sharedConnectionId
+        ? { sharedConnectionId: config.sharedConnectionId }
+        : {})
+    };
+  };
   const nodes: WorkflowGraphNode[] = [
     {
       id: "n-plan",
@@ -136,8 +148,7 @@ export function buildDefaultStandardGraphElements(
       icon: "🧭",
       x: STANDARD_NODE_POSITIONS["n-plan"].x,
       y: STANDARD_NODE_POSITIONS["n-plan"].y,
-      harnessId: profile.roles.planner.harnessId,
-      modelId: profile.roles.planner.modelId,
+      ...roleModel("planner"),
       permission: "read_only",
       prompt:
         profile.roles.planner.extraPrompt ||
@@ -167,8 +178,7 @@ export function buildDefaultStandardGraphElements(
       icon: "🎨",
       x: STANDARD_NODE_POSITIONS["n-fe"].x,
       y: STANDARD_NODE_POSITIONS["n-fe"].y,
-      harnessId: profile.roles.frontend.harnessId,
-      modelId: profile.roles.frontend.modelId,
+      ...roleModel("frontend"),
       permission: "worktree_write",
       worktreeGroup: profile.useWorktreeForParallel,
       prompt:
@@ -183,8 +193,7 @@ export function buildDefaultStandardGraphElements(
       icon: "⚙️",
       x: STANDARD_NODE_POSITIONS["n-be"].x,
       y: STANDARD_NODE_POSITIONS["n-be"].y,
-      harnessId: profile.roles.backend.harnessId,
-      modelId: profile.roles.backend.modelId,
+      ...roleModel("backend"),
       permission: "worktree_write",
       worktreeGroup: profile.useWorktreeForParallel,
       prompt:
@@ -212,8 +221,7 @@ export function buildDefaultStandardGraphElements(
       icon: "🔍",
       x: STANDARD_NODE_POSITIONS["n-review"].x,
       y: STANDARD_NODE_POSITIONS["n-review"].y,
-      harnessId: profile.roles.reviewer.harnessId,
-      modelId: profile.roles.reviewer.modelId,
+      ...roleModel("reviewer"),
       permission: "read_only",
       onFail: "loop-to:n-fe",
       maxRounds: profile.maxReviewRounds,
@@ -268,30 +276,37 @@ export function createFallbackWorkflowGraphsState(
 ): WorkflowGraphsState {
   const sourcePresets = presets.length > 0 ? presets : DEFAULT_ORCHESTRATION_PRESETS;
   const graphs: WorkflowGraphRecord[] = sourcePresets.map((preset) => {
+    const roleConfig = (role: "planner" | "frontend" | "backend" | "reviewer") => {
+      if (preset.id === profile.presetId) {
+        const current = profile.roles[role];
+        const source = current.modelSource ?? (current.sharedConnectionId ? "creaone" : "inherit");
+        const { sharedConnectionId: _sharedConnectionId, ...currentWithoutShared } = current;
+        return {
+          ...currentWithoutShared,
+          modelSource: source,
+          ...(source === "creaone" && current.sharedConnectionId
+            ? { sharedConnectionId: current.sharedConnectionId } : {})
+        };
+      }
+      const presetRole = preset.roles[role];
+      const source = presetRole.modelSource ?? (presetRole.sharedConnectionId ? "creaone" : "inherit");
+      return {
+        harnessId: presetRole.harnessId,
+        modelId: presetRole.modelId ?? "",
+        modelSource: source,
+        ...(source === "creaone" && presetRole.sharedConnectionId
+          ? { sharedConnectionId: presetRole.sharedConnectionId } : {}),
+        extraPrompt: ""
+      };
+    };
     const mergedProfile: OrchestrationProfile = {
       ...profile,
       presetId: preset.id,
       roles: {
-        planner: {
-          harnessId: preset.roles.planner.harnessId,
-          modelId: preset.roles.planner.modelId ?? "",
-          extraPrompt: preset.id === profile.presetId ? profile.roles.planner.extraPrompt : ""
-        },
-        frontend: {
-          harnessId: preset.roles.frontend.harnessId,
-          modelId: preset.roles.frontend.modelId ?? "",
-          extraPrompt: preset.id === profile.presetId ? profile.roles.frontend.extraPrompt : ""
-        },
-        backend: {
-          harnessId: preset.roles.backend.harnessId,
-          modelId: preset.roles.backend.modelId ?? "",
-          extraPrompt: preset.id === profile.presetId ? profile.roles.backend.extraPrompt : ""
-        },
-        reviewer: {
-          harnessId: preset.roles.reviewer.harnessId,
-          modelId: preset.roles.reviewer.modelId ?? "",
-          extraPrompt: preset.id === profile.presetId ? profile.roles.reviewer.extraPrompt : ""
-        }
+        planner: roleConfig("planner"),
+        frontend: roleConfig("frontend"),
+        backend: roleConfig("backend"),
+        reviewer: roleConfig("reviewer")
       }
     };
     const { nodes, edges } = buildDefaultStandardGraphElements(mergedProfile);
@@ -1118,10 +1133,12 @@ export function projectWorkflowRunVisuals(
         status = "waiting";
         subtitle = "等待人工批准放行";
         durationText = "待审批";
-      } else if (run.haltReason === "user_rejected" || run.haltReason === "revision_limit" || run.haltReason === "plan_changed") {
+      } else if (run.haltReason === "user_rejected" || run.haltReason === "revision_limit" ||
+        run.haltReason === "plan_changed" || run.haltReason === "model_route_changed") {
         status = "failed";
         subtitle = run.haltReason === "revision_limit" ? "修订已达上限"
-          : run.haltReason === "plan_changed" ? "规划已更新，等待重新确认" : "用户已拒绝规划";
+          : run.haltReason === "plan_changed" ? "规划已更新，等待重新确认"
+            : run.haltReason === "model_route_changed" ? "模型连接已变化，等待重新确认" : "用户已拒绝规划";
       } else if (hasEnteredImplement) {
         status = "done";
         subtitle = node.requireApproval === false ? "自动放行" : "人工门禁已批准";
@@ -1229,7 +1246,7 @@ export function projectWorkflowRunVisuals(
           (run.haltReason === "contract_conflict" ||
             run.haltReason === "repeated_error" ||
             run.haltReason === "route_blocked" || run.haltReason === "max_rounds_exceeded" ||
-            run.haltReason === "review_workspace_changed"))
+            run.haltReason === "review_workspace_changed" || run.haltReason === "model_route_changed"))
       ) {
         status = "failed";
         subtitle =

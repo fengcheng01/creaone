@@ -1268,7 +1268,8 @@ export const OrchestratorStudio: React.FC = () => {
                       ? "最近阶段已重跑完成，可继续重跑其他阶段，或从失败处继续流水线"
                       : haltText || observedRun.errorMessage || "已暂停（可重跑单个阶段后继续）"}
                   </span>
-                  {(observedRun.specMd || observedRun.mode === "review_only") && (
+                  {(observedRun.specMd || observedRun.mode === "review_only") &&
+                    observedRun.haltReason !== "model_route_changed" && (
                     <>
                       <button
                         type="button"

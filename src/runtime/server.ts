@@ -535,7 +535,7 @@ export async function startRuntime({
     },
   });
   const pipeline = new WorkflowPipelineEngine({
-    store, registry, orchestrator, publish: publishAll, island, titles, attachments,
+    store, registry, orchestrator, publish: publishAll, island, titles, attachments, sharedModels,
     assertSessionIdle(id, ignoreQueue = false) {
       assertSessionAvailable(id);
       if (!ignoreQueue && queues.get(id).items.length) throw new ApiError(40301, '请先处理待发送指令再启动流水线');

@@ -79,15 +79,20 @@ export function syncGraphWithProfile(graph: WorkflowGraphRecord, profile: Orches
   for (const role of orchestrationRoles) {
     const node = workflowRoleNode(graph, role);
     if (!node) continue;
-    const { harnessId, modelId, sharedConnectionId, extraPrompt, reasoning } = profile.roles[role];
-    settings.set(node, { harnessId, modelId, sharedConnectionId: sharedConnectionId || '', prompt: extraPrompt, ...(reasoning ? { reasoning } : {}),
+    const { harnessId, modelId, modelSource, sharedConnectionId, extraPrompt, reasoning } = profile.roles[role];
+    const source = modelSource ?? (sharedConnectionId ? 'creaone' : 'inherit');
+    settings.set(node, { harnessId, modelId, modelSource: source,
+      sharedConnectionId: source === 'creaone' ? sharedConnectionId || '' : '',
+      prompt: extraPrompt, ...(reasoning ? { reasoning } : {}),
       ...(role === 'reviewer' && { maxRounds: profile.maxReviewRounds }) });
   }
   return { ...graph, nodes: graph.nodes.map(node => {
     if (graph.execution && node.role === 'custom') {
-      const { harnessId, modelId, sharedConnectionId, reasoning } = profile.roles.reviewer;
-      const next = { ...node, harnessId, modelId, ...(sharedConnectionId ? { sharedConnectionId } : {}), reasoning };
-      if (!sharedConnectionId) delete next.sharedConnectionId;
+      const { harnessId, modelId, modelSource, sharedConnectionId, reasoning } = profile.roles.reviewer;
+      const source = modelSource ?? (sharedConnectionId ? 'creaone' : 'inherit');
+      const next = { ...node, harnessId, modelId, modelSource: source,
+        ...(source === 'creaone' && sharedConnectionId ? { sharedConnectionId } : {}), reasoning };
+      if (source !== 'creaone' || !sharedConnectionId) delete next.sharedConnectionId;
       return next;
     }
     if (node === gate) return { ...node, requireApproval: profile.requirePlanApproval };
@@ -105,6 +110,7 @@ export function extractProfilePatchFromGraph(graph: WorkflowGraphRecord, current
     roles: mapOrchestrationRoles(role => {
       const node = workflowRoleNode(graph, role);
       return node ? { harnessId: node.harnessId, modelId: node.modelId,
+        modelSource: node.modelSource ?? (node.sharedConnectionId ? 'creaone' : 'inherit'),
         ...(node.sharedConnectionId ? { sharedConnectionId: node.sharedConnectionId } : {}), extraPrompt: node.prompt ?? '',
         ...(node.reasoning ? { reasoning: node.reasoning } : {}) } : currentProfile.roles[role];
     }),

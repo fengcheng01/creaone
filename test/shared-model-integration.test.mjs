@@ -198,3 +198,98 @@ test('编排 Worker 使用授权时冻结的共享连接并在结束后撤销票
   });
   assert.equal(revoked.status, 404);
 });
+
+test('编排角色明确选择原生时不会套用引擎默认共享连接', { timeout: 30000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-shared-native-worker-'));
+  const store = new Store(home);
+  const host = createKeychain();
+  const relay = await startLocalModelRelay();
+  const shared = new SharedModelRouter(store, host, relay);
+  const provider = store.saveProvider({
+    name: '默认共享上游', apiType: 'anthropic', baseUrl: 'http://127.0.0.1:9/v1',
+    apiKey: 'sk-real-default-shared', models: ['shared-model'],
+  }, host);
+  const connection = store.saveAgentModelConnection({
+    providerId: provider.id, name: '默认共享连接', protocol: 'anthropic-messages',
+    baseUrl: 'http://127.0.0.1:9/v1', authMode: 'x-api-key',
+  });
+  store.saveHarnessConfig('claude-code', {
+    executablePath: process.execPath, sharedConnectionId: connection.id, sharedModelId: 'shared-model',
+  });
+  const requests = [];
+  const adapter = {
+    id: 'claude-code', name: 'Claude Code', kind: 'builtin',
+    async run(request) {
+      requests.push({
+        providerId: request.providerId,
+        modelId: request.modelId,
+        modelRoute: request.modelRoute,
+      });
+    },
+  };
+  const engine = new OrchestratorEngine({
+    store, home, publish() {}, sharedModels: shared, isMasterActive: () => true,
+    registry: { get: () => adapter },
+  });
+  t.after(async () => {
+    await engine.close();
+    await relay.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const context = { sessionId, turnId: 'turn-native', masterHarness: 'codex', depth: 0 };
+  const task = engine.dispatchTask(context, {
+    workerHarness: 'claude-code', role: '调研', taskPrompt: '使用原生配置', mode: 'read_only',
+    modelId: 'native-model',
+  }, { modelBinding: { source: 'native', modelId: 'native-model' } });
+  const [done] = await engine.waitTasks(context, { taskIds: [task.id], timeoutMs: 5_000 });
+  assert.equal(done.status, 'completed');
+  assert.deepEqual(requests, [{ providerId: undefined, modelId: 'native-model', modelRoute: undefined }]);
+});
+
+test('冻结的共享连接只对路由变更失效，轮换供应商密钥仍可沿用计划', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-shared-binding-'));
+  const store = new Store(home);
+  const host = createKeychain();
+  const relay = await startLocalModelRelay();
+  const shared = new SharedModelRouter(store, host, relay);
+  t.after(async () => {
+    await relay.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const provider = store.saveProvider({
+    name: '共享上游', apiType: 'anthropic', baseUrl: 'http://127.0.0.1:9/v1',
+    apiKey: 'sk-first', models: ['shared-model'],
+  }, host);
+  const connection = store.saveAgentModelConnection({
+    providerId: provider.id, name: '连接 A', protocol: 'anthropic-messages',
+    baseUrl: 'http://127.0.0.1:9/v1', authMode: 'x-api-key',
+  });
+  const resolved = shared.resolveModelBinding('claude-code', {
+    modelSource: 'creaone', sharedConnectionId: connection.id, modelId: 'shared-model',
+  });
+  assert.equal(resolved.reason, undefined);
+  assert.equal(resolved.binding.source, 'creaone');
+  assert.equal(resolved.binding.connectionRevision, connection.revision);
+  assert.equal(resolved.binding.baseUrl, connection.baseUrl);
+
+  store.saveProvider({
+    id: provider.id, name: '共享上游', apiType: 'anthropic', baseUrl: provider.baseUrl,
+    apiKey: 'sk-rotated', models: ['shared-model'],
+  }, host);
+  assert.equal(store.agentModelConnection(connection.id).revision, connection.revision);
+  assert.equal(shared.validateBinding('claude-code', resolved.binding), null);
+  assert.equal(
+    shared.routeIdentity(connection.id, 'shared-model'),
+    JSON.stringify([connection.id, connection.revision, connection.protocol, connection.baseUrl, 'shared-model']),
+  );
+
+  const changed = store.saveAgentModelConnection({
+    providerId: provider.id, name: '连接 B', protocol: 'anthropic-messages',
+    baseUrl: 'http://127.0.0.1:10/v1', authMode: 'x-api-key',
+  }, connection.id);
+  assert.notEqual(changed.revision, connection.revision);
+  assert.match(shared.validateBinding('claude-code', resolved.binding), /地址|协议|鉴权方式|变更/u);
+});

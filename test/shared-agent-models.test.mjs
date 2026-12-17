@@ -35,14 +35,28 @@ test('编排配置可显式清除共享连接并同步清除画布节点', t => 
   const graphWithShared = store.workflowGraphs();
   const plannerWithShared = graphWithShared.graphs
     .find(graph => graph.id === graphWithShared.activeGraphId).nodes.find(node => node.role === 'planner');
+  assert.equal(store.orchestrationProfile().roles.planner.modelSource, 'creaone');
   assert.equal(plannerWithShared.sharedConnectionId, 'connection-a');
+  assert.equal(plannerWithShared.modelSource, 'creaone');
 
   store.patchOrchestrationProfile({ roles: { planner: { sharedConnectionId: '' } } });
   assert.equal(store.orchestrationProfile().roles.planner.sharedConnectionId, undefined);
+  assert.equal(store.orchestrationProfile().roles.planner.modelSource, 'inherit');
   const graphAfterClear = store.workflowGraphs();
   const plannerAfterClear = graphAfterClear.graphs
     .find(graph => graph.id === graphAfterClear.activeGraphId).nodes.find(node => node.role === 'planner');
   assert.equal(Object.hasOwn(plannerAfterClear, 'sharedConnectionId'), false);
+  assert.equal(plannerAfterClear.modelSource, 'inherit');
+
+  store.patchOrchestrationProfile({ roles: { planner: { sharedConnectionId: 'connection-b' } } });
+  store.patchOrchestrationProfile({ roles: { planner: { modelSource: 'native' } } });
+  assert.equal(store.orchestrationProfile().roles.planner.modelSource, 'native');
+  assert.equal(store.orchestrationProfile().roles.planner.sharedConnectionId, undefined);
+  const graphNative = store.workflowGraphs();
+  const plannerNative = graphNative.graphs
+    .find(graph => graph.id === graphNative.activeGraphId).nodes.find(node => node.role === 'planner');
+  assert.equal(plannerNative.modelSource, 'native');
+  assert.equal(Object.hasOwn(plannerNative, 'sharedConnectionId'), false);
 
   store.patchOrchestrationProfile({ roles: { planner: { sharedConnectionId: 'connection-b' } } });
   store.patchOrchestrationProfile({ roles: { planner: { harnessId: 'creaone-native' } } });

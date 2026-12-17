@@ -30,6 +30,41 @@ const reviewWithoutChanges = (...roles) => '审测结果\n```json\n' + JSON.stri
 }) + '\n```';
 const plan = '# 规格书\n实现工作流。\n\n# 任务拆解\n各端实现独立文件。';
 
+function sharedReviewHarness() {
+  const calls = [];
+  const capabilities = {
+    canBeMaster: true, canInjectMcp: false, supportsResume: true, supportsApprovals: true,
+    supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: false,
+  };
+  return {
+    calls,
+    adapter: {
+      id: 'claude-code',
+      name: 'Claude Code',
+      kind: 'builtin',
+      capabilities,
+      async probe() {
+        return {
+          id: 'claude-code', name: 'Claude Code', kind: 'builtin', available: true, authenticated: false,
+          version: 'test', executablePath: process.execPath, configuredPath: process.execPath,
+          defaultModel: 'native-model', reason: '未检测到引擎登录态', models: [{ id: 'native-model', label: 'Native' }],
+          capabilities, checkedAt: new Date().toISOString(),
+        };
+      },
+      async run(request, callbacks) {
+        calls.push({
+          providerId: request.providerId,
+          modelId: request.modelId,
+          modelRoute: request.modelRoute ? { ...request.modelRoute } : undefined,
+        });
+        callbacks.bind('shared-review-session');
+        callbacks.delivered?.();
+        callbacks.emit('text_delta', { delta: review() });
+      },
+    },
+  };
+}
+
 async function fixture(t, respond = () => '已完成', options = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-workflow-')));
   const root = join(home, 'repo');
@@ -118,6 +153,166 @@ test('编排预设、配置校验与持久化，预检按模式拦截并仅对�
   const config = (await f.api('/orchestration/profile')).data;
   assert.equal(config.maxReviewRounds, 2);
   assert.equal(config.roles.planner.extraPrompt, '补充规则');
+});
+
+test('编排预检按角色模型来源判断认证，显式共享连接不要求 Agent 原生登录', async t => {
+  const harness = sharedReviewHarness();
+  const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review(), {
+    externalHarnesses: [harness.adapter],
+  });
+  assert.equal((await f.configure({})).code, 0);
+  const provider = await f.api('/models', 'POST', {
+    name: '角色共享上游', apiType: 'anthropic', baseUrl: 'http://127.0.0.1:9/v1',
+    apiKey: 'sk-shared-preflight', models: ['shared-model'],
+  });
+  assert.equal(provider.code, 0, provider.message);
+  const connection = await f.api('/agent-model-connections', 'POST', {
+    providerId: provider.data.id, name: '审测共享连接', protocol: 'anthropic-messages',
+    baseUrl: 'http://127.0.0.1:9/v1', authMode: 'x-api-key',
+  });
+  assert.equal(connection.code, 0, connection.message);
+
+  const shared = await f.api('/orchestration/preflight', 'POST', {
+    mode: 'review_only',
+    roleOverrides: {
+      reviewer: {
+        harnessId: 'claude-code', modelSource: 'creaone',
+        sharedConnectionId: connection.data.id, modelId: 'shared-model',
+      },
+    },
+  });
+  assert.equal(shared.code, 0, shared.message);
+  assert.equal(shared.data.ok, true, JSON.stringify(shared.data.missing));
+  assert.equal(shared.data.resolvedRoles.reviewer.modelSource, 'creaone');
+  assert.equal(shared.data.resolvedRoles.reviewer.sharedConnectionId, connection.data.id);
+  assert.equal(shared.data.resolvedRoles.reviewer.authenticated, true);
+
+  const native = await f.api('/orchestration/preflight', 'POST', {
+    mode: 'review_only',
+    roleOverrides: {
+      reviewer: {
+        harnessId: 'claude-code', modelSource: 'native', modelId: 'native-model',
+      },
+    },
+  });
+  assert.equal(native.code, 0, native.message);
+  assert.equal(native.data.ok, false);
+  assert.deepEqual(native.data.missing.map(item => item.role), ['reviewer']);
+  assert.match(native.data.missing[0].reason, /未认证|登录/u);
+});
+
+test('待审批期间模型连接地址变化会暂停计划，不把新地址派给审测 Worker', { timeout: 65_000 }, async t => {
+  const harness = sharedReviewHarness();
+  const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review(), {
+    externalHarnesses: [harness.adapter],
+  });
+  const provider = await f.api('/models', 'POST', {
+    name: '编排共享上游', apiType: 'anthropic', baseUrl: 'http://127.0.0.1:9/v1',
+    apiKey: 'sk-shared-workflow', models: ['shared-model'],
+  });
+  assert.equal(provider.code, 0, provider.message);
+  const connection = await f.api('/agent-model-connections', 'POST', {
+    providerId: provider.data.id, name: '连接 A', protocol: 'anthropic-messages',
+    baseUrl: 'http://127.0.0.1:9/v1', authMode: 'x-api-key',
+  });
+  assert.equal(connection.code, 0, connection.message);
+  assert.equal((await f.configure({
+    roles: {
+      reviewer: {
+        harnessId: 'claude-code', modelSource: 'creaone',
+        sharedConnectionId: connection.data.id, modelId: 'shared-model',
+      },
+    },
+  })).code, 0);
+
+  const started = await f.launch('验证审批前后的模型路由冻结');
+  assert.equal(started.code, 0, started.message);
+  const gate = await f.latest(run => run.id === started.data.id && run.status === 'awaiting_approval');
+  const frozen = gate.profileSnapshot.roles.reviewer.modelBinding;
+  assert.equal(frozen.source, 'creaone');
+  assert.equal(frozen.connectionId, connection.data.id);
+  assert.equal(frozen.connectionRevision, connection.data.revision);
+  assert.equal(frozen.baseUrl, connection.data.baseUrl);
+
+  const changed = await f.api(`/agent-model-connections/${connection.data.id}`, 'PUT', {
+    providerId: provider.data.id, name: '连接 B', protocol: 'anthropic-messages',
+    baseUrl: 'http://127.0.0.1:10/v1', authMode: 'x-api-key',
+  });
+  assert.equal(changed.code, 0, changed.message);
+  assert.notEqual(changed.data.revision, connection.data.revision);
+
+  const approved = await f.api(f.workflow + gate.id + '/approve', 'POST', { decision: 'approve' });
+  assert.equal(approved.code, 0, approved.message);
+  assert.equal(approved.data.status, 'halted');
+  assert.equal(approved.data.haltReason, 'model_route_changed');
+  assert.equal(harness.calls.length, 0, '路由变化后不得派发使用新地址的审测 Worker');
+  assert.equal(approved.data.stages.some(stage => stage.phase === 'reviewing'), false);
+});
+
+test('审批期间只轮换供应商密钥不会让已冻结的共享连接计划失效', { timeout: 65_000 }, async t => {
+  const harness = sharedReviewHarness();
+  const f = await fixture(t, async ({ task }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      return [['write_file', { path: 'frontend.txt', content: '前端完成' }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      return [['write_file', { path: 'backend.txt', content: '后端完成' }]];
+    }
+    return review();
+  }, { externalHarnesses: [harness.adapter] });
+  const provider = await f.api('/models', 'POST', {
+    name: '密钥轮换上游', apiType: 'anthropic', baseUrl: 'http://127.0.0.1:9/v1',
+    apiKey: 'sk-before-rotation', models: ['shared-model'],
+  });
+  assert.equal(provider.code, 0, provider.message);
+  const connection = await f.api('/agent-model-connections', 'POST', {
+    providerId: provider.data.id, name: '稳定连接', protocol: 'anthropic-messages',
+    baseUrl: 'http://127.0.0.1:9/v1', authMode: 'x-api-key',
+  });
+  assert.equal(connection.code, 0, connection.message);
+  assert.equal((await f.configure({
+    roles: {
+      reviewer: {
+        harnessId: 'claude-code', modelSource: 'creaone',
+        sharedConnectionId: connection.data.id, modelId: 'shared-model',
+      },
+    },
+  })).code, 0);
+
+  const started = await f.launch('验证密钥轮换不重做计划');
+  assert.equal(started.code, 0, started.message);
+  const gate = await f.latest(run => run.id === started.data.id && run.status === 'awaiting_approval');
+  assert.equal(gate.profileSnapshot.roles.reviewer.modelBinding.connectionRevision, connection.data.revision);
+
+  const rotated = await f.api('/models', 'POST', {
+    id: provider.data.id, name: provider.data.name, apiType: provider.data.apiType,
+    baseUrl: provider.data.baseUrl, apiKey: 'sk-after-rotation', models: ['shared-model'],
+  });
+  assert.equal(rotated.code, 0, rotated.message);
+  const connections = await f.api('/agent-model-connections');
+  assert.equal(connections.data.find(item => item.id === connection.data.id).revision, connection.data.revision);
+
+  const approved = await f.api(f.workflow + gate.id + '/approve', 'POST', { decision: 'approve' });
+  assert.equal(approved.code, 0, approved.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(harness.calls.length, 1);
+  assert.equal(harness.calls[0].providerId, connection.data.id);
+  assert.equal(harness.calls[0].modelRoute.modelId, 'shared-model');
+  assert.match(harness.calls[0].modelRoute.identity, new RegExp(connection.data.revision, 'u'));
+
+  const changed = await f.api(`/agent-model-connections/${connection.data.id}`, 'PUT', {
+    providerId: provider.data.id, name: '已变更连接', protocol: 'anthropic-messages',
+    baseUrl: 'http://127.0.0.1:10/v1', authMode: 'x-api-key',
+  });
+  assert.equal(changed.code, 0, changed.message);
+  const retried = await f.api(f.workflow + started.data.id + '/stages/reviewer/retry', 'POST', {});
+  assert.equal(retried.code, 0, retried.message);
+  assert.equal(retried.data.run.status, 'halted');
+  assert.equal(retried.data.run.haltReason, 'model_route_changed');
+  assert.match(retried.data.retryError, /模型连接|地址|协议|鉴权方式/u);
+  assert.equal(harness.calls.length, 1, '重跑也必须复用冻结绑定，不能改用变更后的连接');
 });
 
 test('规划修订后审批，前后端并行合并并对后端返工，SSE 与 Markdown 含最终结果', { timeout: 65_000 }, async t => {

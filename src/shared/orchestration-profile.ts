@@ -1,5 +1,7 @@
 import { NATIVE_HARNESS, orchestrationRoleIdSchema } from './contract.ts';
-import type { HarnessId, OrchestrationPreset, OrchestrationProfile, OrchestrationRoleId } from './contract.ts';
+import type {
+  HarnessId, OrchestrationModelSource, OrchestrationPreset, OrchestrationProfile, OrchestrationRoleConfig, OrchestrationRoleId,
+} from './contract.ts';
 
 export const orchestrationRoles = orchestrationRoleIdSchema.options;
 export const orchestrationRoleNames: Record<OrchestrationRoleId, string> = {
@@ -29,10 +31,23 @@ export function mapOrchestrationRoles<T>(map: (role: OrchestrationRoleId) => T):
   return { planner: map('planner'), frontend: map('frontend'), backend: map('backend'), reviewer: map('reviewer') };
 }
 
+export function effectiveOrchestrationModelSource(
+  role: Pick<OrchestrationRoleConfig, 'modelSource' | 'sharedConnectionId'>,
+): OrchestrationModelSource {
+  return role.modelSource ?? (role.sharedConnectionId ? 'creaone' : 'inherit');
+}
+
 export function presetRoleConfigs(preset: OrchestrationPreset): OrchestrationProfile['roles'] {
-  return mapOrchestrationRoles(role => ({
-    harnessId: preset.roles[role].harnessId, modelId: preset.roles[role].modelId ?? '', extraPrompt: '',
-  }));
+  return mapOrchestrationRoles(role => {
+    const config = preset.roles[role];
+    const modelSource = config.modelSource ?? (config.sharedConnectionId ? 'creaone' : 'inherit');
+    return {
+      harnessId: config.harnessId, modelId: config.modelId ?? '', modelSource,
+      ...(modelSource === 'creaone' && config.sharedConnectionId
+        ? { sharedConnectionId: config.sharedConnectionId } : {}),
+      extraPrompt: '',
+    };
+  });
 }
 
 export const DEFAULT_ORCHESTRATION_PROFILE: OrchestrationProfile = {

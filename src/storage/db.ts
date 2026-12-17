@@ -818,13 +818,28 @@ export class Store extends DatabaseConnection {
       const next = orchestrationProfileSchema.parse({
         ...current, ...patch, roles: mapOrchestrationRoles(role => {
           const rolePatch = roles?.[role];
-          const harnessChanged = Boolean(rolePatch?.harnessId && rolePatch.harnessId !== baseRoles[role].harnessId);
+          const baseRole = baseRoles[role];
+          const harnessChanged = Boolean(rolePatch?.harnessId && rolePatch.harnessId !== baseRole.harnessId);
+          const baseSource = baseRole.modelSource ?? (baseRole.sharedConnectionId ? 'creaone' : 'inherit');
+          let modelSource = rolePatch?.modelSource ?? (harnessChanged
+            ? (baseSource === 'native' ? 'native' : 'inherit')
+            : baseSource);
+          const explicitShared = rolePatch?.sharedConnectionId && rolePatch.sharedConnectionId !== ''
+            ? rolePatch.sharedConnectionId : undefined;
+          if (rolePatch?.modelSource === undefined && rolePatch?.sharedConnectionId !== undefined) {
+            modelSource = explicitShared ? 'creaone' : 'inherit';
+          }
           const nextRole = {
-            ...baseRoles[role],
+            ...baseRole,
             ...(harnessChanged ? { modelId: '' } : {}),
             ...rolePatch,
+            modelSource,
           };
-          if (rolePatch?.sharedConnectionId === '' || (harnessChanged && rolePatch?.sharedConnectionId === undefined)) {
+          if (modelSource !== 'creaone' || rolePatch?.sharedConnectionId === '') {
+            delete nextRole.sharedConnectionId;
+          } else if (explicitShared) {
+            nextRole.sharedConnectionId = explicitShared;
+          } else if (harnessChanged) {
             delete nextRole.sharedConnectionId;
           }
           return nextRole;

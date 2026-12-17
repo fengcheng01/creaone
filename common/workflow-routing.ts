@@ -29,10 +29,17 @@ export function withReviewChecks(graph: WorkflowGraphRecord, checks: WorkflowGra
   const shift = (checks.length - previous.length) * 300;
   const nodes = graph.nodes.filter(node => node.role !== 'custom').map(node =>
     node.role === 'reviewer' || node.role === 'delivery' ? { ...node, x: node.x + shift } : node);
-  const custom = checks.map((node, index) => ({
-    ...node, harnessId: reviewer.harnessId, modelId: reviewer.modelId, reasoning: reviewer.reasoning,
-    ...(previous[index]?.id === node.id ? {} : { x: reviewer.x + (index - previous.length) * 300, y: reviewer.y }),
-  }));
+  const reviewerSource = reviewer.modelSource ?? (reviewer.sharedConnectionId ? 'creaone' : 'inherit');
+  const custom = checks.map((node, index) => {
+    const { sharedConnectionId: _sharedConnectionId, ...base } = node;
+    return {
+      ...base, harnessId: reviewer.harnessId, modelId: reviewer.modelId, modelSource: reviewerSource,
+      ...(reviewerSource === 'creaone' && reviewer.sharedConnectionId
+        ? { sharedConnectionId: reviewer.sharedConnectionId } : {}),
+      reasoning: reviewer.reasoning,
+      ...(previous[index]?.id === node.id ? {} : { x: reviewer.x + (index - previous.length) * 300, y: reviewer.y }),
+    };
+  });
   const ids = new Set(previous.map(node => node.id));
   const edges = graph.edges.filter(edge => !ids.has(edge.from) && !ids.has(edge.to)
     && !(edge.from === merge.id && edge.to === reviewer.id));

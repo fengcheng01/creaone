@@ -162,10 +162,10 @@ export const DEFAULT_ORCHESTRATION_PRESETS: OrchestrationPreset[] = [
 export const DEFAULT_ORCHESTRATION_PROFILE: OrchestrationProfile = {
   presetId: "all-star",
   roles: {
-    planner: { harnessId: "antigravity", modelId: "", extraPrompt: "" },
-    frontend: { harnessId: "antigravity", modelId: "", extraPrompt: "" },
-    backend: { harnessId: "codex", modelId: "", extraPrompt: "" },
-    reviewer: { harnessId: "claude-code", modelId: "", extraPrompt: "" }
+    planner: { harnessId: "antigravity", modelId: "", modelSource: "inherit", extraPrompt: "" },
+    frontend: { harnessId: "antigravity", modelId: "", modelSource: "inherit", extraPrompt: "" },
+    backend: { harnessId: "codex", modelId: "", modelSource: "inherit", extraPrompt: "" },
+    reviewer: { harnessId: "claude-code", modelId: "", modelSource: "inherit", extraPrompt: "" }
   },
   requirePlanApproval: true,
   useWorktreeForParallel: true,
@@ -229,12 +229,22 @@ export function normalizeOrchestrationProfile(
   for (const role of ORCHESTRATION_ROLE_ORDER) {
     const incoming = raw.roles?.[role];
     if (incoming) {
+      const modelSource =
+        incoming.modelSource === "native" || incoming.modelSource === "creaone"
+          ? incoming.modelSource
+          : incoming.sharedConnectionId
+            ? "creaone"
+            : "inherit";
       roles[role] = {
         harnessId:
           typeof incoming.harnessId === "string" && incoming.harnessId.trim()
             ? (incoming.harnessId.trim() as HarnessId)
             : base.roles[role].harnessId,
         modelId: typeof incoming.modelId === "string" ? incoming.modelId : base.roles[role].modelId,
+        modelSource,
+        ...(modelSource === "creaone" && typeof incoming.sharedConnectionId === "string"
+          ? { sharedConnectionId: incoming.sharedConnectionId }
+          : {}),
         extraPrompt:
           typeof incoming.extraPrompt === "string"
             ? incoming.extraPrompt
@@ -292,6 +302,14 @@ export function validateOrchestrationProfile(profile: OrchestrationProfile): {
     const cfg: OrchestrationRoleConfig | undefined = profile.roles[role];
     if (!cfg || typeof cfg.harnessId !== "string" || !cfg.harnessId.trim()) {
       errors.push(`角色「${ORCHESTRATION_ROLE_META[role].label}」必须指定执行引擎`);
+      continue;
+    }
+    const source = cfg.modelSource ?? (cfg.sharedConnectionId ? "creaone" : "inherit");
+    if (source === "creaone" && !cfg.sharedConnectionId) {
+      errors.push(`角色「${ORCHESTRATION_ROLE_META[role].label}」选择共享模型时必须指定连接`);
+    }
+    if (source === "creaone" && !cfg.modelId.trim()) {
+      errors.push(`角色「${ORCHESTRATION_ROLE_META[role].label}」选择共享模型时必须指定模型`);
     }
   }
 
@@ -332,11 +350,13 @@ export function applyOrchestrationPreset(
   for (const role of ORCHESTRATION_ROLE_ORDER) {
     const presetRole = preset.roles[role];
     if (presetRole) {
+      const modelSource = presetRole.modelSource ?? (presetRole.sharedConnectionId ? "creaone" : "inherit");
       next.roles[role] = {
         ...next.roles[role],
         harnessId: presetRole.harnessId,
         modelId: presetRole.modelId ?? "",
-        sharedConnectionId: presetRole.sharedConnectionId ?? ""
+        modelSource,
+        sharedConnectionId: modelSource === "creaone" ? presetRole.sharedConnectionId ?? "" : ""
       };
     }
   }
@@ -455,7 +475,7 @@ export function resolveWorkflowStatusMeta(status: WorkflowRunStatus, haltReason?
     case "completed":
       return { label: "已完成交付", tone: "completed", isActive: false };
     case "halted":
-      if (haltReason === "review_workspace_changed") {
+      if (haltReason === "review_workspace_changed" || haltReason === "model_route_changed") {
         return { label: "已暂停待复查", tone: "halted", isActive: false };
       }
       return { label: "已触发熔断", tone: "halted", isActive: false };
@@ -494,6 +514,8 @@ export function resolveWorkflowHaltReasonLabel(reason: WorkflowHaltReason | null
       return "本轮问题需要人工处理，已停止自动返工";
     case "review_workspace_changed":
       return "审测期间检测到工作区持续变化，已暂停交付，请完成编辑后重新审测";
+    case "model_route_changed":
+      return "模型连接的地址、协议或鉴权方式已变化，本次计划已暂停，请重新启动并确认模型来源";
     case "contract_conflict":
       return "审测发现跨端接口契约冲突，已自动熔断并交由人工裁决";
     case "repeated_error":
@@ -667,7 +689,8 @@ export function resolveWorkflowPhaseSteps(run: WorkflowRun): WorkflowPhaseStepIt
     approvalState = "skipped";
   } else if (run.status === "awaiting_approval") {
     approvalState = "active";
-  } else if (run.haltReason === "user_rejected" || run.haltReason === "revision_limit" || run.haltReason === "plan_changed") {
+  } else if (run.haltReason === "user_rejected" || run.haltReason === "revision_limit" ||
+    run.haltReason === "plan_changed" || run.haltReason === "model_route_changed") {
     approvalState = "warning";
   } else if (hasImplemented || (hasPlanned && (run.status === "implementing" || run.status === "reviewing" || run.status === "fixing" || run.status === "completed"))) {
     approvalState = "done";
@@ -686,7 +709,8 @@ export function resolveWorkflowPhaseSteps(run: WorkflowRun): WorkflowPhaseStepIt
   } else if (run.haltReason === "merge_conflict") {
     implementingState = "error";
   } else if (!isWorkflowRunActive(run.status) && !hasReviewed && (hasPlanned || skipPlanning) &&
-    run.haltReason !== "user_rejected" && run.haltReason !== "revision_limit" && run.haltReason !== "plan_changed") {
+    run.haltReason !== "user_rejected" && run.haltReason !== "revision_limit" &&
+    run.haltReason !== "plan_changed" && run.haltReason !== "model_route_changed") {
     implementingState = terminalFailState;
   }
 
@@ -703,7 +727,7 @@ export function resolveWorkflowPhaseSteps(run: WorkflowRun): WorkflowPhaseStepIt
     (run.haltReason === "contract_conflict" ||
       run.haltReason === "repeated_error" ||
       run.haltReason === "route_blocked" || run.haltReason === "max_rounds_exceeded" ||
-      run.haltReason === "review_workspace_changed")
+      run.haltReason === "review_workspace_changed" || run.haltReason === "model_route_changed")
   ) {
     reviewingState = "warning";
   } else if (hasReviewed && run.status === "failed") {
