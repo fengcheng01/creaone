@@ -4,6 +4,8 @@
  */
 
 import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { Quote } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { CodeQuoteLink, FileLink } from "./Deliverable";
@@ -16,6 +18,82 @@ interface MarkdownRendererProps {
   files?: boolean;
   localPreview?: boolean;
   onLinkError?: (message: string) => void;
+}
+
+interface ReplyQuoteTarget {
+  text: string;
+  x: number;
+  y: number;
+}
+
+function ReplyQuoteMenu({
+  target,
+  onQuote,
+  close,
+}: {
+  target: ReplyQuoteTarget;
+  onQuote(text: string): void;
+  close(restoreFocus?: boolean): void;
+}) {
+  const menu = useRef<HTMLDivElement>(null);
+  const normalized = target.text.replace(/\s+/gu, " ").trim();
+  const characters = Array.from(normalized);
+  const preview = characters.slice(0, 44).join("") + (characters.length > 44 ? "…" : "");
+
+  useLayoutEffect(() => {
+    const element = menu.current!;
+    element.style.left = Math.max(6, Math.min(target.x, innerWidth - element.offsetWidth - 6)) + "px";
+    element.style.top = Math.max(6, Math.min(target.y, innerHeight - element.offsetHeight - 6)) + "px";
+    element.querySelector("button")?.focus({ preventScroll: true });
+    const dismiss = () => close();
+    const outside = (event: Event) => {
+      if (!element.contains(event.target as Node)) close();
+    };
+    document.addEventListener("pointerdown", outside, true);
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
+    window.addEventListener("blur", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("blur", dismiss);
+    };
+  }, [target, close]);
+
+  const quote = () => {
+    const text = target.text;
+    close();
+    window.getSelection()?.removeAllRanges();
+    onQuote(text);
+  };
+
+  return createPortal(
+    <div
+      ref={menu}
+      role="menu"
+      aria-label="回复引用操作"
+      className="file-menu reply-quote-menu"
+      onKeyDown={event => {
+        if (event.key === "Escape" || event.key === "Tab") {
+          event.preventDefault();
+          close(true);
+        } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          event.preventDefault();
+          event.currentTarget.querySelector("button")?.focus();
+        }
+      }}
+    >
+      <button type="button" role="menuitem" aria-label="引用到对话" className="reply-quote-action" onClick={quote}>
+        <Quote size={15} aria-hidden />
+        <span className="reply-quote-copy">
+          <strong>引用到对话</strong>
+          <small aria-hidden>{preview}</small>
+        </span>
+      </button>
+    </div>,
+    document.body,
+  );
 }
 
 /** 递归提取 React 子节点中的纯文本内容（用于代码块复制） */
@@ -97,9 +175,19 @@ const InLink = React.createContext(false);
 const InlineCodeContext = React.createContext(false);
 const remarkPlugins = [remarkGfm];
 
-export function AnswerProse({ content, streaming, onLinkError }: MarkdownRendererProps & { streaming?: boolean }) {
+export function AnswerProse({
+  content,
+  streaming,
+  onLinkError,
+  onQuote,
+}: MarkdownRendererProps & { streaming?: boolean; onQuote?: (text: string) => void }) {
   const body = useRef<HTMLDivElement>(null);
   const [headings, setHeadings] = useState<HTMLElement[]>([]);
+  const [quoteTarget, setQuoteTarget] = useState<ReplyQuoteTarget | null>(null);
+  const closeQuoteMenu = React.useCallback((restoreFocus = false) => {
+    setQuoteTarget(null);
+    if (restoreFocus) body.current?.focus({ preventScroll: true });
+  }, []);
   useLayoutEffect(() => {
     if (streaming || !body.current) return;
     const nodes = Array.from(body.current.querySelectorAll<HTMLElement>(":scope > :is(h1,h2,h3,h4,h5,h6)"))
@@ -108,7 +196,38 @@ export function AnswerProse({ content, streaming, onLinkError }: MarkdownRendere
   }, [content, streaming]);
   const level = headings.reduce((min, node) => Math.min(min, Number(node.tagName[1])), 6);
   return (
-    <div ref={body} className="msg-prose answer-prose">
+    <div
+      ref={body}
+      className="msg-prose answer-prose"
+      tabIndex={-1}
+      onContextMenu={event => {
+        if (!onQuote || !body.current) return;
+        const selection = window.getSelection();
+        if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
+        const range = selection.getRangeAt(0);
+        if (!body.current.contains(range.startContainer) || !body.current.contains(range.endContainer)) return;
+        const startElement = range.startContainer instanceof Element
+          ? range.startContainer
+          : range.startContainer.parentElement;
+        const endElement = range.endContainer instanceof Element
+          ? range.endContainer
+          : range.endContainer.parentElement;
+        if (
+          startElement?.closest(".answer-outline, .md-code-head")
+          || endElement?.closest(".answer-outline, .md-code-head")
+        ) return;
+        const text = selection.toString().trim();
+        if (!text) return;
+        event.preventDefault();
+        const rect = range.getBoundingClientRect();
+        const fromPointer = event.button === 2 && (event.clientX !== 0 || event.clientY !== 0);
+        setQuoteTarget({
+          text,
+          x: fromPointer ? event.clientX : rect.left,
+          y: fromPointer ? event.clientY : rect.bottom,
+        });
+      }}
+    >
       {!streaming && headings.length > 0 && (
         <details className="answer-outline" onKeyDown={event => {
           if (event.key !== "Escape") return;
@@ -134,6 +253,9 @@ export function AnswerProse({ content, streaming, onLinkError }: MarkdownRendere
         </details>
       )}
       <MarkdownRenderer files content={content} onLinkError={onLinkError} />
+      {quoteTarget && onQuote && (
+        <ReplyQuoteMenu target={quoteTarget} onQuote={onQuote} close={closeQuoteMenu} />
+      )}
     </div>
   );
 }

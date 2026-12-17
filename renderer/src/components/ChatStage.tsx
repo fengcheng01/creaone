@@ -51,6 +51,7 @@ import { ApprovalApplicants } from "./ApprovalApplicants";
 import { AnswerProse, MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
 import { parseCodeQuoteReference } from "../utils/codeQuote";
+import { appendMessageQuote } from "../utils/messageQuote";
 import {
   FILE_INPUT_ACCEPT,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -999,6 +1000,7 @@ const AssistantMessageCard: React.FC<{
   onDraftRecovery?: (text: string) => void;
   onContinueSteps: () => void;
   onLinkError: (msg: string) => void;
+  onQuoteReply: (text: string) => void;
   onResolveApproval: (approvalId: string, decision: "allow_once" | "allow_session" | "reject", reason?: string) => Promise<void>;
   onCancelTask: (taskId: string) => Promise<boolean>;
   onViewDiff: () => void;
@@ -1014,6 +1016,7 @@ const AssistantMessageCard: React.FC<{
   onDraftRecovery,
   onContinueSteps,
   onLinkError,
+  onQuoteReply,
   onResolveApproval,
   onCancelTask,
   onViewDiff
@@ -1286,7 +1289,7 @@ const AssistantMessageCard: React.FC<{
 
         {/* 正文文本渲染（全功能 GFM Markdown） */}
         {answer && (
-          <AnswerProse content={answer} streaming={entry.isStreaming} onLinkError={onLinkError} />
+          <AnswerProse content={answer} streaming={entry.isStreaming} onLinkError={onLinkError} onQuote={onQuoteReply} />
         )}
 
         {showActivity && (
@@ -1698,6 +1701,27 @@ export const ChatStage: React.FC = () => {
   const modelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  /** 把 Agent 回复选区写入当前会话草稿，并等输入框刷新后定位到追问位置。 */
+  const quoteReplyToComposer = useCallback((selectedText: string) => {
+    const sessionId = activeDraftSessionId;
+    const key = draftKeyForSession(sessionId);
+    const result = appendMessageQuote(composerTextStore.getText(key), selectedText);
+    if (!result.inserted) {
+      pushToast("当前草稿接近 20,000 字上限，未加入回复引用", "error");
+      return;
+    }
+    composerTextStore.setText(key, result.text);
+    pushToast(result.truncated ? "已引用 Agent 回复（内容已按长度截断），可继续输入追问" : "已引用 Agent 回复，可继续输入追问");
+    window.requestAnimationFrame(() => {
+      if (visibleSession.current !== sessionId) return;
+      const textarea = textareaRef.current;
+      if (!textarea) return;
+      textarea.focus({ preventScroll: true });
+      textarea.setSelectionRange(result.text.length, result.text.length);
+      textarea.scrollTop = textarea.scrollHeight;
+    });
+  }, [activeDraftSessionId, pushToast]);
 
   /** 切换会话时重置用户消息编辑提示与草稿暂存，并清理复制定时器 */
   useEffect(() => {
@@ -2598,6 +2622,7 @@ export const ChatStage: React.FC = () => {
           !orchestrateBarOpen && !pendingApprovals.length && !loadingSessionData ? handleDraftRecovery : undefined}
         onContinueSteps={handleContinueRemainingSteps}
         onLinkError={handleLinkError}
+        onQuoteReply={quoteReplyToComposer}
         onResolveApproval={resolveApproval}
         onCancelTask={cancelAgentTask}
         onViewDiff={handleOpenTaskDiffPanel}
