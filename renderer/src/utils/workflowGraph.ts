@@ -1241,6 +1241,7 @@ export function projectWorkflowRunVisuals(
         status = latestStage.reviewPassed === false || latestStage.reviewInvalidated ? "failed" : "done";
         subtitle = sanitizeNodeSubtitle(latestStage.summary) || "阶段已完成";
       } else if (
+        !latestStage &&
         !graph.execution && run.status === "implementing" &&
         (node.role === "frontend" || node.role === "backend")
       ) {
@@ -1321,18 +1322,21 @@ export function projectWorkflowRunVisuals(
   );
   for (const edge of graph.edges) {
     let edgeState: EdgeRuntimeState = "idle";
+    const targetVisual = nodeVisuals[edge.to];
+    const targetActive = targetVisual?.status === "running" || targetVisual?.status === "waiting";
     if (edge.kind === "loop") {
-      if (activeEdgeSet.has(edge.id)) {
+      if (activeEdgeSet.has(edge.id) && targetActive) {
         edgeState = "loop-active";
       } else if (
         run.loopTriggered &&
         !hasExplicitLoopEdge &&
         fixingTargets.size > 0 &&
-        fixingTargets.has(edge.to)
+        fixingTargets.has(edge.to) &&
+        targetActive
       ) {
         edgeState = "loop-active";
       }
-    } else if (activeEdgeSet.has(edge.id)) {
+    } else if (activeEdgeSet.has(edge.id) && targetActive) {
       edgeState = "active";
     } else if (run.status !== "fixing" && !run.loopTriggered) {
       // 返工(fixing)阶段只应高亮「审测失败回跳」loop 边；否则「批准实施」这类正常入边会因下游节点在跑被误点亮。
@@ -1344,7 +1348,6 @@ export function projectWorkflowRunVisuals(
     }
     // 审批等待是一条已阻塞的静态分支：只把真正流入该节点的那条边从执行态降为等待态，
     // 同一目标历史上可能存在的返工回路仍保持未触发。
-    const targetVisual = nodeVisuals[edge.to];
     if (
       (targetVisual?.waitingApproval || targetVisual?.status === "waiting") &&
       (edgeState === "active" || edgeState === "loop-active")

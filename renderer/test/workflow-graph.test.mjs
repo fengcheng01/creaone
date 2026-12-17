@@ -841,6 +841,102 @@ test("运行态状态投影：返工回路真实等待审批时仅对应回路�
   assert.equal(projected.edgeStates["e3"], "idle", "返工期间不重新点亮首次实现的正常入边");
 });
 
+test("运行态状态投影：活动边写入早于 Worker 启动时不提前显示执行中", () => {
+  const { nodes, edges } = buildDefaultStandardGraphElements();
+  const graph = { nodes, edges };
+  const baseStage = {
+    round: 1,
+    harnessId: "codex",
+    modelId: "gpt-5.3-codex",
+    summary: ""
+  };
+  const queuedRun = createSampleRun({
+    status: "implementing",
+    activeEdgeIds: ["e2", "e3"],
+    stages: [
+      {
+        ...baseStage,
+        id: "fe-running",
+        phase: "implementing",
+        role: "frontend",
+        nodeId: "n-fe",
+        status: "running"
+      },
+      {
+        ...baseStage,
+        id: "be-queued",
+        phase: "implementing",
+        role: "backend",
+        nodeId: "n-be",
+        status: "queued"
+      }
+    ]
+  });
+
+  const queued = projectWorkflowRunVisuals(queuedRun, graph);
+  assert.equal(queued.nodeVisuals["n-fe"].status, "running");
+  assert.equal(queued.nodeVisuals["n-be"].status, "idle");
+  assert.equal(queued.edgeStates["e2"], "active", "已启动的前端分支正常显示执行中");
+  assert.equal(queued.edgeStates["e3"], "idle", "后端仍在排队时不因 activeEdgeIds 提前变蓝");
+
+  const started = projectWorkflowRunVisuals(
+    {
+      ...queuedRun,
+      stages: queuedRun.stages.map(stage =>
+        stage.nodeId === "n-be" ? { ...stage, status: "running" } : stage
+      )
+    },
+    graph
+  );
+  assert.equal(started.edgeStates["e3"], "active", "Worker 真正启动后才显示执行态");
+
+  const queuedFix = projectWorkflowRunVisuals(
+    createSampleRun({
+      status: "fixing",
+      round: 2,
+      loopTriggered: true,
+      activeEdgeIds: ["e10"],
+      stages: [
+        {
+          ...baseStage,
+          id: "be-fix-queued",
+          phase: "fixing",
+          role: "backend",
+          round: 2,
+          nodeId: "n-be",
+          status: "queued"
+        }
+      ]
+    }),
+    graph
+  );
+  assert.equal(queuedFix.edgeStates["e10"], "idle", "返工阶段排队时也不提前点亮回路");
+
+  const legacyQueuedFix = projectWorkflowRunVisuals(
+    {
+      ...createSampleRun({
+        status: "fixing",
+        round: 2,
+        loopTriggered: true,
+        stages: [
+          {
+            ...baseStage,
+            id: "be-fix-legacy-queued",
+            phase: "fixing",
+            role: "backend",
+            round: 2,
+            nodeId: "n-be",
+            status: "queued"
+          }
+        ]
+      }),
+      activeEdgeIds: []
+    },
+    graph
+  );
+  assert.equal(legacyQueuedFix.edgeStates["e10"], "idle", "缺少显式边 ID 时也不按排队目标点亮返工回路");
+});
+
 test("节点状态只跟随自己的当前阶段，不因整轮仍在实现或返工而常亮", () => {
   const { nodes, edges } = buildDefaultStandardGraphElements();
   const graph = { nodes, edges };
