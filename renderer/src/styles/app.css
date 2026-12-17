@@ -637,6 +637,7 @@ html[data-os="win"] .win-controls {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  user-select: none;
   padding: 5px 10px;
   background: var(--bg-muted);
   border-bottom: 1px solid var(--border-hairline);

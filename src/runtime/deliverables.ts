@@ -13,10 +13,14 @@ import { deliverableFileRevision, deliverableVideoMime } from '../../common/deli
 function resolveBareSessionFile(store: Store, home: string, sessionId: string, input: string) {
   if (input.includes('/') || input.includes('\\')) return undefined;
   const key = (value: string) => process.platform === 'win32' ? value.toLowerCase() : value;
-  const matches = sessionFiles(store, home, sessionId).files
+  const catalog = sessionFiles(store, home, sessionId);
+  const matches = catalog.files
     .filter(file => key(basename(file.path)) === key(input));
   if (matches.length > 1) {
     throw new ApiError(40901, '会话中存在多个同名文件，请从产物列表选择完整路径');
+  }
+  if (catalog.limited) {
+    throw new ApiError(40901, '会话产物清单不完整，无法确认唯一文件，请从产物列表选择完整路径');
   }
   return matches[0]?.path;
 }

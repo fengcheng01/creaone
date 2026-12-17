@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   MAX_MESSAGE_QUOTE_CHARS,
+  MESSAGE_QUOTE_FOLLOW_UP_RESERVE,
   appendMessageQuote,
   formatMessageQuote,
 } from "../src/utils/messageQuote.ts";
+import { MAX_DRAFT_TEXT_LENGTH } from "../src/utils/composerDraft.ts";
 
 test("Agent 回复引用保留多行结构并统一换行", () => {
   const quote = formatMessageQuote("  第一行\r\n\r\n第二行\r\n  ");
@@ -52,10 +54,10 @@ test("引用追加到已有草稿末尾、保留追问空行，空间不足时�
   assert.equal(appended.truncated, false);
   assert.match(appended.text, /^请结合前面的结论继续检查\n\n> 引用 Agent 回复\n>\n> 这里需要兼容 Java 8\n\n$/u);
 
-  const trimmed = appendMessageQuote("", "x".repeat(1_000), 220);
+  const trimmed = appendMessageQuote("", "x".repeat(1_500), 1_200);
   assert.equal(trimmed.inserted, true);
   assert.equal(trimmed.truncated, true);
-  assert.ok(trimmed.text.length <= 220);
+  assert.ok(trimmed.text.length <= 1_200 - MESSAGE_QUOTE_FOLLOW_UP_RESERVE);
   assert.match(trimmed.text, /引用已按长度截断/u);
   assert.ok(trimmed.text.endsWith("\n\n"));
 
@@ -65,11 +67,31 @@ test("引用追加到已有草稿末尾、保留追问空行，空间不足时�
   assert.equal(rejected.text, full);
 });
 
+test("接近草稿上限时仍为追问预留空间，剩余空间不足则不改写草稿", () => {
+  const existing = "字".repeat(19_008);
+  const appended = appendMessageQuote(existing, "需要修改的说明".repeat(300));
+  assert.equal(appended.inserted, true);
+  assert.equal(appended.truncated, true);
+  assert.ok(appended.text.length <= MAX_DRAFT_TEXT_LENGTH - MESSAGE_QUOTE_FOLLOW_UP_RESERVE);
+
+  const followUp = "怎么改？";
+  const withFollowUp = appended.text + followUp;
+  assert.ok(withFollowUp.length <= MAX_DRAFT_TEXT_LENGTH);
+  assert.ok(withFollowUp.endsWith(followUp));
+
+  const nearlyFull = "x".repeat(MAX_DRAFT_TEXT_LENGTH - MESSAGE_QUOTE_FOLLOW_UP_RESERVE - 80);
+  const blocked = appendMessageQuote(nearlyFull, "这段引用不应插入");
+  assert.equal(blocked.inserted, false);
+  assert.equal(blocked.text, nearlyFull);
+});
+
 test("回复正文已接入选区右键菜单并写回当前会话草稿", () => {
   const markdown = readFileSync(new URL("../src/components/MarkdownRenderer.tsx", import.meta.url), "utf8");
   const chat = readFileSync(new URL("../src/components/ChatStage.tsx", import.meta.url), "utf8");
   assert.match(markdown, /onContextMenu=\{event =>/u);
   assert.match(markdown, /body\.current\.contains\(range\.startContainer\)/u);
+  assert.match(markdown, /range\.cloneContents\(\)/u);
+  assert.match(markdown, /quoteIgnoredSelector = "\.answer-outline, \.md-code-head"/u);
   assert.match(markdown, /role="menu"[\s\S]*aria-label="引用到对话"/u);
   assert.match(markdown, /event\.key === "Escape"[\s\S]*close\(true\)/u);
   assert.match(chat, /appendMessageQuote\(composerTextStore\.getText\(key\), selectedText\)/u);

@@ -26,6 +26,40 @@ interface ReplyQuoteTarget {
   y: number;
 }
 
+const quoteIgnoredSelector = ".answer-outline, .md-code-head";
+const quoteBlockTags = new Set([
+  "ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "DD", "DETAILS", "DIV", "DL", "DT",
+  "FIGCAPTION", "FIGURE", "FOOTER", "FORM", "H1", "H2", "H3", "H4", "H5", "H6",
+  "HEADER", "HR", "LI", "MAIN", "NAV", "OL", "P", "PRE", "SECTION", "SUMMARY",
+  "TABLE", "TBODY", "TFOOT", "THEAD", "TR", "UL",
+]);
+
+/** 从当选区片段提取纯正文，跳过代码块语言栏、复制按钮和回复目录等界面控件。 */
+function selectedFragmentText(node: Node): string {
+  if (node.nodeType === 3) return node.nodeValue ?? "";
+  const element = node.nodeType === 1 ? node as Element : null;
+  if (!element && node.nodeType !== 11) return "";
+  if (element?.matches(quoteIgnoredSelector)) return "";
+  const tag = element?.tagName ?? "";
+  if (tag === "BR") return "\n";
+
+  let text = "";
+  for (let index = 0; index < node.childNodes.length; index++) {
+    const child = node.childNodes[index];
+    const childTag = child.nodeType === 1 ? (child as Element).tagName : "";
+    if (quoteBlockTags.has(childTag) && text && !text.endsWith("\n")) text += "\n";
+    text += selectedFragmentText(child);
+  }
+  if (tag === "TD" || tag === "TH") {
+    return text && !text.endsWith("\t") && !text.endsWith("\n") ? text + "\t" : text;
+  }
+  if (quoteBlockTags.has(tag)) {
+    if (tag === "TR") text = text.replace(/[ \t]+$/u, "");
+    if (text && !text.endsWith("\n")) text += "\n";
+  }
+  return text;
+}
+
 function ReplyQuoteMenu({
   target,
   onQuote,
@@ -213,10 +247,10 @@ export function AnswerProse({
           ? range.endContainer
           : range.endContainer.parentElement;
         if (
-          startElement?.closest(".answer-outline, .md-code-head")
-          || endElement?.closest(".answer-outline, .md-code-head")
+          startElement?.closest(quoteIgnoredSelector)
+          || endElement?.closest(quoteIgnoredSelector)
         ) return;
-        const text = selection.toString().trim();
+        const text = selectedFragmentText(range.cloneContents()).replace(/\r\n?/gu, "\n").trim();
         if (!text) return;
         event.preventDefault();
         const rect = range.getBoundingClientRect();

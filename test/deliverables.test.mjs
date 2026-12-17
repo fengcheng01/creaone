@@ -76,6 +76,43 @@ test('回复只写裸文件名时按本会话记录定位子目录，同名冲�
   assert.throws(() => file('missing/report.txt'), { code: 40401 });
 });
 
+test('产物清单被截断时，裸文件名不会把不完整清单中的唯一命中当成唯一文件', t => {
+  const { root, home, store, file, id } = fixture(t);
+  const one = join(root, 'one', 'report.txt');
+  const two = join(root, 'two', 'report.txt');
+  mkdirSync(join(root, 'one'));
+  mkdirSync(join(root, 'two'));
+  mkdirSync(join(root, 'fillers'));
+  writeFileSync(one, 'one');
+  writeFileSync(two, 'two');
+  for (let index = 0; index < 1_999; index++) {
+    writeFileSync(join(root, 'fillers', `f-${index}.txt`), 'x');
+  }
+
+  const insert = store.db.prepare(`INSERT INTO file_snapshots
+    (id,session_id,turn_id,file_path,is_new,before_hash,after_hash,snapshot_path,mode,additions,deletions,diff_text,reverted,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+  const add = (index, path) => insert.run(
+    `limited-${index}`, id, 'limited', path, 1, '', '', null, null, 0, 0, '', 0,
+    new Date(1_700_000_000_000 + index).toISOString(),
+  );
+  store.transaction(() => {
+    add(0, join('two', 'report.txt'));
+    for (let index = 0; index < 1_999; index++) add(index + 1, join('fillers', `f-${index}.txt`));
+    add(2_000, join('one', 'report.txt'));
+  });
+
+  const catalog = sessionFiles(store, home, id);
+  assert.equal(catalog.limited, true);
+  assert.equal(catalog.files.length, 2_000);
+  assert.ok(catalog.files.some(item => item.path === join('one', 'report.txt')));
+  assert.ok(!catalog.files.some(item => item.path === join('two', 'report.txt')));
+  assert.throws(() => file('report.txt'), error =>
+    error?.code === 40901 && /清单不完整/u.test(error.message) && /完整路径/u.test(error.message));
+  assert.equal(file('one/report.txt').target, one);
+  assert.equal(file('two/report.txt').target, two);
+});
+
 test('拒绝越界、运行时、设备、链接、目录与其他会话的导出文件', t => {
   const { root, home, store, file } = fixture(t);
   const a = store.createSession({ workspaceId: 'personal' });

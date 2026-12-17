@@ -1,6 +1,7 @@
 import { MAX_DRAFT_TEXT_LENGTH } from "./composerDraft.ts";
 
 export const MAX_MESSAGE_QUOTE_CHARS = 8_000;
+export const MESSAGE_QUOTE_FOLLOW_UP_RESERVE = 512;
 
 export interface FormattedMessageQuote {
   text: string;
@@ -54,7 +55,7 @@ export function formatMessageQuote(
 
 /**
  * 把 Agent 回复摘录追加到当前草稿末尾。保留用户已有内容，并为接下来的追问
- * 留出空行；空间不足时拒绝插入，避免静默丢内容。
+ * 留出空行和 512 字额度的输入空间；空间不足时拒绝插入，避免追问被草稿上限静默裁掉。
  */
 export function appendMessageQuote(
   existing: string,
@@ -70,7 +71,8 @@ export function appendMessageQuote(
       : existing.endsWith("\n")
         ? "\n"
         : "\n\n";
-  const available = maxLength - existing.length - separator.length - FOLLOW_UP_GAP.length;
+  const available =
+    maxLength - existing.length - separator.length - FOLLOW_UP_GAP.length - MESSAGE_QUOTE_FOLLOW_UP_RESERVE;
   if (available < MIN_APPEND_SPACE) {
     return { text: existing, inserted: false, truncated: false };
   }
