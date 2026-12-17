@@ -102,6 +102,17 @@ function sampleRun(graph, overrides = {}) {
   };
 }
 
+function verifiedStageEvidence() {
+  return {
+    version: 1,
+    inputDigest: "a".repeat(64),
+    contractDigest: "b".repeat(64),
+    upstream: [],
+    productDigest: "c".repeat(64),
+    capturedAt: "2026-12-15T09:05:00.000Z"
+  };
+}
+
 function verifiedRun(graph, id, createdAt, updatedAt, overrides = {}) {
   const stages = ["frontend", "backend"].map(role => ({
     id: `${id}-${role}`,
@@ -114,6 +125,7 @@ function verifiedRun(graph, id, createdAt, updatedAt, overrides = {}) {
     summary: `${role} 已完成`,
     files: [{ filePath: `${role}.txt`, additions: 1, deletions: 0 }],
     changeApplied: true,
+    reuseEvidence: verifiedStageEvidence(),
     finishedAt: updatedAt
   }));
   return sampleRun(graph, {
@@ -172,6 +184,7 @@ test("近期趋势拆分已核验交付与历史未核验，中位数只使用�
       summary: "前端已完成",
       files: [{ filePath: "frontend.txt", additions: 2, deletions: 0 }],
       changeApplied: true,
+      reuseEvidence: verifiedStageEvidence(),
       finishedAt: "2026-12-15T09:04:00.000Z"
     },
     {
@@ -185,6 +198,7 @@ test("近期趋势拆分已核验交付与历史未核验，中位数只使用�
       summary: "后端已完成",
       files: [{ filePath: "backend.txt", additions: 2, deletions: 0 }],
       changeApplied: true,
+      reuseEvidence: verifiedStageEvidence(),
       finishedAt: "2026-12-15T09:04:30.000Z"
     }
   ];

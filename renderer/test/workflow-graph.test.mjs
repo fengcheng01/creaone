@@ -15,6 +15,7 @@ import {
   computeCenteredViewportPosition,
   computeTraceTimelineMetrics,
   computeWorkflowMergeReadiness,
+  computeWorkflowNodeTiming,
   computeWorktreePodBounds,
   createDraftGraphEdge,
   createDraftGraphNode,
@@ -1658,4 +1659,81 @@ test("审批拒绝或运行取消后不再保留可流转信号", () => {
     }
   );
   assert.deepEqual(afterCancel, []);
+});
+
+test("节点耗时只按真实事件拆分等待、执行、审批、合并与验证", () => {
+  const stage = {
+    id: "frontend-fix-1",
+    phase: "fixing",
+    role: "frontend",
+    status: "completed",
+    queuedAt: "2026-12-18T10:00:00.000Z",
+    startedAt: "2026-12-18T10:01:00.000Z",
+    finishedAt: "2026-12-18T10:03:00.000Z"
+  };
+  assert.deepEqual(
+    computeWorkflowNodeTiming(createSampleRun(), { role: "frontend" }, stage),
+    {
+      waitingDependencyMs: null,
+      waitingApprovalMs: null,
+      waitingConcurrencyMs: 60_000,
+      executionMs: 120_000,
+      mergeMs: null,
+      verificationMs: null
+    }
+  );
+
+  const gate = computeWorkflowNodeTiming(
+    createSampleRun({
+      status: "completed",
+      approvalWaitStartedAt: "2026-12-18T10:00:00.000Z",
+      approvalWaitFinishedAt: "2026-12-18T10:00:45.000Z"
+    }),
+    { role: "gate" },
+    undefined
+  );
+  assert.equal(gate.waitingApprovalMs, 45_000);
+
+  const merging = computeWorkflowNodeTiming(
+    createSampleRun({
+      status: "implementing",
+      mergeState: "merging",
+      mergeStartedAt: "2026-12-18T10:00:00.000Z"
+    }),
+    { role: "merge" },
+    undefined,
+    Date.parse("2026-12-18T10:00:12.000Z")
+  );
+  assert.equal(merging.mergeMs, 12_000);
+
+  const reviewing = computeWorkflowNodeTiming(
+    createSampleRun(),
+    { role: "reviewer" },
+    {
+      phase: "reviewing",
+      status: "running",
+      queuedAt: "2026-12-18T10:00:00.000Z",
+      startedAt: "2026-12-18T10:00:05.000Z"
+    },
+    Date.parse("2026-12-18T10:00:35.000Z")
+  );
+  assert.equal(reviewing.waitingConcurrencyMs, 5_000);
+  assert.equal(reviewing.verificationMs, 30_000);
+  assert.equal(reviewing.executionMs, null);
+
+  // 历史记录没有事件时明确返回空，不拿节点总时长反推。
+  assert.deepEqual(
+    computeWorkflowNodeTiming(null, { role: "frontend" }, {
+      phase: "implementing",
+      status: "completed"
+    }),
+    {
+      waitingDependencyMs: null,
+      waitingApprovalMs: null,
+      waitingConcurrencyMs: null,
+      executionMs: null,
+      mergeMs: null,
+      verificationMs: null
+    }
+  );
 });

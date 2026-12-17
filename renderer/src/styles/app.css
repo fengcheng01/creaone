@@ -11949,6 +11949,59 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .review-checks p[role=alert] { color: var(--red); }
 .node-reason { display: grid; gap: 4px; font-size: 12px; line-height: 1.65; padding: 10px 12px; border-radius: 8px; color: var(--text-secondary); background: var(--bg-shell); overflow-wrap: anywhere; }
 .node-reason strong { color: var(--text-primary); }
+.studio-node-handoff, .studio-node-timing {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 9px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.studio-node-handoff-head, .studio-node-timing-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.studio-node-handoff-head strong, .studio-node-timing-head strong { color: var(--text-primary); font-size: 12px; }
+.studio-node-handoff-head span, .studio-node-timing-head span { color: var(--text-muted); font-size: 10.5px; }
+.studio-node-handoff-grid {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  gap: 6px 10px;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.studio-node-handoff-grid > span { color: var(--text-muted); }
+.studio-node-handoff-grid > div { min-width: 0; color: var(--text-primary); white-space: pre-wrap; }
+.studio-node-handoff-grid code {
+  display: block;
+  margin: 0 0 4px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  color: var(--text-secondary);
+  background: var(--bg-shell);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: pre-wrap;
+}
+.studio-node-handoff-empty { color: var(--text-muted); font-size: 11.5px; line-height: 1.55; }
+.studio-node-timing-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.studio-node-timing-grid > div {
+  display: grid;
+  gap: 2px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: var(--bg-shell);
+}
+.studio-node-timing-grid span { color: var(--text-muted); font-size: 10.5px; }
+.studio-node-timing-grid strong { color: var(--text-primary); font-family: var(--font-mono); font-size: 11.5px; font-weight: 600; }
 
 /* 让长路径、工具进度与最终答复各自保持清楚的层次。 */
 .msg-head { flex-wrap: wrap; row-gap: 5px; overflow-wrap: anywhere; }

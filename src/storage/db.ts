@@ -218,7 +218,8 @@ const mutableTaskColumns = {
 
 type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'reviewAttempts' | 'stages' | 'checkpointIds' | 'recoveryRecords' | 'planApproval' | 'attachments';
 type WorkflowVisual = Pick<WorkflowRun,
-  'activeEdgeIds' | 'loopTriggered' | 'mergeState' | 'mergeCompleted' | 'mergeTotal'>;
+  'activeEdgeIds' | 'loopTriggered' | 'mergeState' | 'mergeCompleted' | 'mergeTotal' |
+  'mergeStartedAt' | 'mergeFinishedAt' | 'approvalWaitStartedAt' | 'approvalWaitFinishedAt'>;
 type WorkflowRow = Omit<WorkflowRun, WorkflowJsonKey | keyof WorkflowVisual | 'graphSnapshot'> & Record<WorkflowJsonKey, string> & {
   graphSnapshot: string | null; runtimeVisual: string | null;
 };
@@ -1256,7 +1257,8 @@ export class Store extends DatabaseConnection {
   }
 
   updateWorkflowRun(id: string, {
-    activeEdgeIds, loopTriggered, mergeState, mergeCompleted, mergeTotal, ...patch
+    activeEdgeIds, loopTriggered, mergeState, mergeCompleted, mergeTotal,
+    mergeStartedAt, mergeFinishedAt, approvalWaitStartedAt, approvalWaitFinishedAt, ...patch
   }: WorkflowRunPatch) {
     const keys = (Object.keys(mutableWorkflowColumns) as (keyof typeof patch)[]).filter(key => patch[key] !== undefined);
     const setters = keys.map(key => mutableWorkflowColumns[key] + '=?');
@@ -1265,9 +1267,14 @@ export class Store extends DatabaseConnection {
       return (Array.isArray(value) || key === 'profileSnapshot' || key === 'planApproval' ? JSON.stringify(value) : value) as SQLInputValue;
     });
     if (activeEdgeIds !== undefined || loopTriggered !== undefined ||
-      mergeState !== undefined || mergeCompleted !== undefined || mergeTotal !== undefined) {
+      mergeState !== undefined || mergeCompleted !== undefined || mergeTotal !== undefined ||
+      mergeStartedAt !== undefined || mergeFinishedAt !== undefined ||
+      approvalWaitStartedAt !== undefined || approvalWaitFinishedAt !== undefined) {
       setters.push("runtime_visual_json=json_patch(COALESCE(runtime_visual_json,'{}'), ?)");
-      values.push(JSON.stringify({ activeEdgeIds, loopTriggered, mergeState, mergeCompleted, mergeTotal }));
+      values.push(JSON.stringify({
+        activeEdgeIds, loopTriggered, mergeState, mergeCompleted, mergeTotal,
+        mergeStartedAt, mergeFinishedAt, approvalWaitStartedAt, approvalWaitFinishedAt,
+      }));
     }
     if (setters.length) {
       this.run('UPDATE workflow_runs SET ' + setters.join(',') + ',revision=revision+1,updated_at=? WHERE id=?', ...values, now(), id);

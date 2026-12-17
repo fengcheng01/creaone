@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createKeychain } from '../electron/keychain.ts';
 import { stream } from '../scripts/verify-smoke.mjs';
+import { workflowDeliveryEvidence } from '../common/workflow-delivery.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { WorkflowPipelineEngine } from '../src/runtime/workflow-pipeline.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
@@ -16,7 +17,10 @@ import { Store } from '../src/storage/db.ts';
 import { GitWorktrees } from '../src/storage/git-worktrees.ts';
 import { startFakeModel, writeToolCalls } from './fixtures/fake-model.mjs';
 
-const issue = (owner, summary = '补齐校验') => ({ id: 'check', owner, severity: 'major', file: 'backend.txt', summary });
+const issue = (owner, summary = '补齐校验', impact) => ({
+  id: 'check', owner, severity: 'major', file: 'backend.txt',
+  summary, ...(impact ? { impact } : {}),
+});
 const review = (...issues) => '审测结果\n```json\n' + JSON.stringify({ passed: !issues.length, summary: '审测结果', issues }) + '\n```';
 const reviewWithoutChanges = (...roles) => '审测结果\n```json\n' + JSON.stringify({
   passed: true,
@@ -2001,6 +2005,190 @@ test('执行规则按依赖先合并后端，前端读到上游结果，运行�
   assert.deepEqual(done.graphSnapshot, graph);
 });
 
+test('只改前端样式时定向返工，后端不重跑且终审读取本轮前端 Diff 与验证结果', { timeout: 60_000 }, async t => {
+  let frontendStarts = 0;
+  let backendStarts = 0;
+  let reviewCalls = 0;
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[reviewing/')) {
+      reviewCalls += 1;
+      return reviewCalls === 1
+        ? review({
+            id: 'style-only', owner: 'frontend', severity: 'major', impact: 'style',
+            file: 'frontend.css', summary: '只调整卡片间距，接口不变化',
+          })
+        : review();
+    }
+    if (task.startsWith('[implementing/frontend/')) {
+      if (!toolCount) frontendStarts += 1;
+      if (toolCount) return '已完成写入';
+      return [['write_file', { path: 'frontend.css', content: frontendStarts === 1 ? '.card{padding:8px}' : '.card{padding:12px}' }]];
+    }
+    if (task.startsWith('[fixing/frontend/')) {
+      if (!toolCount) frontendStarts += 1;
+      if (toolCount) return '已完成写入';
+      return [['write_file', { path: 'frontend.css', content: '.card{padding:12px}' }]];
+    }
+    if (task.startsWith('[implementing/backend/') || task.startsWith('[fixing/backend/')) {
+      if (!toolCount) backendStarts += 1;
+      if (toolCount) return '已完成写入';
+      return [['write_file', { path: 'backend.txt', content: '接口保持不变' }]];
+    }
+    return '完成';
+  });
+  await saveRoute(f, { first: 'frontend' });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 2 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('前端样式定向返工');
+  assert.equal(started.code, 0, started.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(backendStarts, 1, '接口不变的纯样式返工不得再次启动后端');
+  assert.equal(frontendStarts, 2);
+  assert.deepEqual(done.stages.filter(stage => stage.phase === 'fixing').map(stage => stage.role), ['frontend']);
+  const initialFrontend = done.stages.find(stage => stage.phase === 'implementing' && stage.role === 'frontend');
+  const initialBackend = done.stages.find(stage => stage.phase === 'implementing' && stage.role === 'backend');
+  assert.ok(initialFrontend.invalidatedAt);
+  assert.equal(initialBackend.invalidatedAt, undefined);
+  assert.equal(initialBackend.reuseEvidence.version, 1);
+
+  const finalReview = done.stages.filter(stage => stage.phase === 'reviewing' && stage.role === 'reviewer').at(-1);
+  assert.match(finalReview.handoff.contract, /前端实现返工：已完成写入/u);
+  assert.match(finalReview.handoff.contract, /frontend\.css/u);
+  assert.equal(finalReview.reuseEvidence.version, 1);
+});
+
+test('接口契约变化会使前后端旧结果失效，并在新一轮终审通过前保持不可交付', { timeout: 60_000 }, async t => {
+  let reviewCalls = 0;
+  const fixStarts = [];
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[reviewing/')) {
+      reviewCalls += 1;
+      return reviewCalls === 1
+        ? review({
+            id: 'contract-change', owner: 'backend', severity: 'major', impact: 'contract',
+            file: 'backend.txt', summary: '响应字段必须从前端旧名称切换为新契约',
+          })
+        : review();
+    }
+    if (task.startsWith('[fixing/')) {
+      if (!toolCount) fixStarts.push(task.split('\n', 1)[0]);
+      if (toolCount) return '已完成写入';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '按新契约更新',
+      }]];
+    }
+    if (task.startsWith('[implementing/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '旧契约实现',
+      }]];
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 2 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('接口契约定向返工');
+  assert.equal(started.code, 0, started.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.deepEqual(new Set(fixStarts), new Set([
+    '[fixing/frontend/1]',
+    '[fixing/backend/1]',
+  ]));
+  for (const role of ['frontend', 'backend']) {
+    const initial = done.stages.find(stage => stage.phase === 'implementing' && stage.role === role);
+    assert.ok(initial.invalidatedAt, role + ' 旧实现必须因契约变化失效');
+    assert.match(initial.invalidatedReason, /定向返工|契约/u);
+  }
+  assert.equal(done.reviews[0].passed, false);
+  assert.equal(done.reviews.at(-1).passed, true);
+  const roles = workflowDeliveryEvidence(done).roles;
+  assert.ok(roles.every(role => role.state === 'delivered'), JSON.stringify(roles));
+});
+
+test('并行返工恢复跳过我已验证分支，迟到的旧记录不会覆盖当前结果', { timeout: 65_000 }, async t => {
+  let reviewCalls = 0;
+  let fixingStarts = 0;
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[reviewing/')) {
+      reviewCalls += 1;
+      return reviewCalls === 1
+        ? review({ id: 'contract', owner: 'backend', severity: 'major', impact: 'contract', summary: '接口契约变化' })
+        : review();
+    }
+    if (task.startsWith('[fixing/')) {
+      if (!toolCount) fixingStarts += 1;
+      if (toolCount) return '已完成写入';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '并行返工-' + (task.includes('/frontend/') ? 'frontend' : 'backend'),
+      }]];
+    }
+    if (task.startsWith('[implementing/')) {
+      if (toolCount) return '已完成写入';
+      return [['write_file', {
+        path: task.includes('/frontend/') ? 'frontend.txt' : 'backend.txt',
+        content: '初始实现',
+      }]];
+    }
+    return '完成';
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: true, maxReviewRounds: 2 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('并行返工恢复');
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  const currentFixes = completed.stages.filter(stage => stage.phase === 'fixing');
+  assert.equal(currentFixes.length, 2);
+  const stale = {
+    ...currentFixes.find(stage => stage.role === 'backend'),
+    id: 'late-stale-backend-fix',
+    taskId: undefined,
+    attemptId: 'stale-attempt',
+    summary: '迟到旧尝试不得覆盖',
+    invalidatedAt: new Date().toISOString(),
+    invalidatedReason: '被本轮并行返工替代',
+  };
+  const snapshot = {
+    ...completed,
+    status: 'fixing',
+    currentPhase: 'fixing',
+    round: 1,
+    reviews: completed.reviews.slice(0, 1),
+    stages: [
+      ...completed.stages.filter(stage => stage.phase !== 'reviewing' || stage.round === 1),
+      stale,
+    ],
+    finalReportMd: '',
+    haltReason: null,
+    errorMessage: null,
+    activeEdgeIds: [],
+  };
+  await restoreInterruptedRun(f, snapshot);
+  const callsAtResume = fixingStarts;
+  const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', JSON.stringify({
+    haltReason: done.haltReason, errorMessage: done.errorMessage, reviewCalls, fixingStarts,
+    reviews: done.reviews.map(item => ({ round: item.round, passed: item.passed, summary: item.summary, issues: item.issues })),
+    checks: done.recoveryRecords.at(-1)?.checks,
+  }));
+  assert.equal(fixingStarts, callsAtResume, '已核验的并行返工分支不得重复启动');
+  assert.equal(done.stages.find(stage => stage.id === stale.id)?.invalidatedReason, '被本轮并行返工替代');
+  for (const current of currentFixes) {
+    assert.equal(done.stages.find(stage => stage.id === current.id)?.summary, '已完成写入');
+  }
+  const checks = done.recoveryRecords.at(-1).checks;
+  assert.ok(checks.some(check => check.kind === 'fix' && check.decision === 'reused'), JSON.stringify(checks));
+});
+
 test('执行规则在上游重试失败后不会启动下游或审测', { timeout: 30000 }, async t => {
   const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : '没有产生改动');
   await saveRoute(f, { first: 'frontend' });
@@ -2222,6 +2410,59 @@ test('实现中断只补未应用角色，已完成且文件未变的阶段不�
   assert.equal(resumedRequests.some(task => task.startsWith('[implementing/frontend/0]')), false);
   assert.equal(readFileSync(join(f.root, 'frontend.txt'), 'utf8'), '前端首版');
   assert.equal(readFileSync(join(f.root, 'backend.txt'), 'utf8'), '后端恢复版');
+});
+
+test('旧运行缺少复用证据时恢复会重跑该阶段，不把旧完成状态当作已核验结果', { timeout: 60_000 }, async t => {
+  let frontendCalls = 0;
+  let backendCalls = 0;
+  const requests = [];
+  const f = await fixture(t, ({ task, toolCount }) => {
+    requests.push(task.split('\n', 1)[0]);
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      if (toolCount) return '已完成写入';
+      frontendCalls += 1;
+      return [['write_file', { path: 'frontend.txt', content: '前端恢复版-' + frontendCalls }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      if (toolCount) return '已完成写入';
+      backendCalls += 1;
+      return [['write_file', { path: 'backend.txt', content: '后端恢复版' }]];
+    }
+    return review();
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('旧运行复用证据恢复');
+  assert.equal(started.code, 0, started.message);
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  const snapshot = {
+    ...completed,
+    status: 'implementing', currentPhase: 'implementing', round: 0, reviews: [],
+    stages: completed.stages.flatMap(stage => {
+      if (stage.phase === 'reviewing' || stage.phase === 'fixing') return [];
+      if (stage.phase === 'implementing' && stage.role === 'frontend') {
+        return [{ ...stage, reuseEvidence: undefined }];
+      }
+      return [stage];
+    }),
+    finalReportMd: '', haltReason: null, errorMessage: null, checkpointIds: [], activeEdgeIds: []
+  };
+  await restoreInterruptedRun(f, snapshot);
+  const fromResume = requests.length;
+  const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(frontendCalls, 2, '缺少证据的前端阶段必须重新执行');
+  assert.equal(backendCalls, 1, '证据完整且文件未变的后端阶段应继续复用');
+  const resumedRequests = requests.slice(fromResume);
+  assert.ok(resumedRequests.some(task => task.startsWith('[implementing/frontend/0]')));
+  assert.equal(resumedRequests.some(task => task.startsWith('[implementing/backend/0]')), false);
+  const checks = done.recoveryRecords.at(-1).checks;
+  assert.ok(checks.some(check => check.kind === 'implement' && check.label.includes('前端') && check.decision === 'rerun'));
+  assert.ok(checks.some(check => check.kind === 'implement' && check.label.includes('后端') && check.decision === 'reused'));
 });
 
 test('恢复前发现已落盘文件被外部修改时会重跑对应阶段', { timeout: 60_000 }, async t => {
@@ -3141,7 +3382,7 @@ test('旧审测记录缺少工作区摘要时恢复会保守重跑只读审测',
     /无法确认/u.test(check.detail)));
 });
 
-test('返工中断恢复会记录审测重跑与已完成返工复用', { timeout: 60_000 }, async t => {
+test('返工中断恢复保留有效失败审测作为返工依据，并复用已完成返工', { timeout: 60_000 }, async t => {
   let firstRoundReviews = 0;
   const f = await fixture(t, ({ task, toolCount }) => {
     if (task.startsWith('[planning/')) return plan;
@@ -3186,11 +3427,11 @@ test('返工中断恢复会记录审测重跑与已完成返工复用', { timeou
   assert.equal(recovered.code, 0, recovered.message);
   const done = await f.latest(run => run.id === started.data.id && terminal(run));
   assert.equal(done.status, 'completed', done.errorMessage);
-  assert.equal(firstRoundReviews, 2);
+  assert.equal(firstRoundReviews, 1, '返工后的文件变化不得让原失败审测重复执行');
   assert.equal(done.reviews.length, 2);
   assert.equal(readFileSync(join(f.root, 'backend.txt'), 'utf8'), '修复版本');
   const record = done.recoveryRecords?.at(-1);
-  assert.ok(record?.checks.some(check => check.kind === 'review' && check.decision === 'rerun'));
+  assert.ok(record?.checks.some(check => check.kind === 'review' && check.decision === 'reused'));
   assert.ok(record?.checks.some(check => check.kind === 'fix' && check.decision === 'reused'));
 });
 
@@ -3204,7 +3445,7 @@ test('只读专项逐一执行，综合审测不能覆盖专项阻塞，返工�
   const done = await f.latest(terminal);
   assert.equal(done.status, 'completed', done.errorMessage);
   assert.deepEqual(done.stages.map(stage => stage.nodeId),
-    ['check-0', 'check-1', 'n-review', 'n-be', 'check-0', 'check-1', 'n-review']);
+    ['check-0', 'check-1', 'n-review', 'n-be', 'n-fe', 'check-0', 'check-1', 'n-review']);
   assert.equal(done.reviews.length, 2);
   assert.equal(done.reviews[0].passed, false);
   assert.equal(done.reviews[0].issues[0].sourceTitle, '文档检查');

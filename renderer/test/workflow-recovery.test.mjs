@@ -54,6 +54,14 @@ const stage = overrides => ({
   modelId: "primary",
   status: "completed",
   summary: "已完成",
+  reuseEvidence: {
+    version: 1,
+    inputDigest: "a".repeat(64),
+    contractDigest: "b".repeat(64),
+    upstream: [],
+    productDigest: "c".repeat(64),
+    capturedAt: "2026-12-15T10:00:00.000Z"
+  },
   ...overrides
 });
 

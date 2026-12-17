@@ -757,6 +757,8 @@ export interface WorkflowReviewIssue {
   id: string;
   severity: 'blocker' | 'major' | 'minor';
   owner: 'frontend' | 'backend' | 'contract';
+  /** 问题影响面；旧记录缺失时按未知处理，沿真实实现依赖保守扩大返工范围。 */
+  impact?: 'style' | 'behavior' | 'contract' | 'unknown';
   file?: string;
   summary: string;
   suggestion?: string;
@@ -866,6 +868,28 @@ export interface WorkflowStageFileDiff {
   deletions: number;
   diffText?: string;
 }
+export interface WorkflowStageReuseDependency {
+  stageId: string;
+  productDigest: string;
+}
+/**
+ * 可核对的阶段复用依据。摘要只包含任务输入、计划/契约版本和上游产物版本，
+ * 不保存新的正文副本。旧阶段缺少该字段时不得被当成已验证结果跳过。
+ */
+export interface WorkflowStageReuseEvidence {
+  version: 1;
+  inputDigest: string;
+  contractDigest: string;
+  upstream: WorkflowStageReuseDependency[];
+  productDigest: string;
+  capturedAt: string;
+}
+export interface WorkflowStageHandoff {
+  task: string;
+  contract: string;
+  writeScope: string;
+  verificationCommands: string[];
+}
 export interface WorkflowStageRecord {
   /** 所属执行尝试；取消与恢复按该标识隔离旧尝试留下的阶段。 */
   attemptId?: string;
@@ -883,6 +907,8 @@ export interface WorkflowStageRecord {
   taskId?: string;
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
   summary: string;
+  /** 阶段进入调度队列的真实时间，用于拆分等待并发名额与实际执行耗时。 */
+  queuedAt?: string;
   startedAt?: string;
   finishedAt?: string;
   nodeId?: string;
@@ -891,6 +917,14 @@ export interface WorkflowStageRecord {
   files?: WorkflowStageFileDiff[];
   changeApplied?: boolean;
   fileFingerprints?: WorkflowFileFingerprint[];
+  /** 本次派发实际接收的任务、契约、修改范围与获批验证命令。 */
+  handoff?: WorkflowStageHandoff;
+  /** 完成时冻结的输入与产物版本；恢复复用和定向返工共同核对这份依据。 */
+  reuseEvidence?: WorkflowStageReuseEvidence;
+  /** 被更新的上游、契约或返工结果替代后，旧尝试仍保留但不得再复用或放行。 */
+  invalidatedAt?: string;
+  invalidatedReason?: string;
+  invalidatedByRound?: number;
   reviewResult?: WorkflowStageReviewResult;
   reviewWorkspaceFingerprint?: WorkflowWorkspaceFingerprint;
 }
@@ -942,6 +976,12 @@ export interface WorkflowRun {
   mergeState?: 'idle' | 'merging' | 'completed' | 'conflict' | 'failed';
   mergeCompleted?: number;
   mergeTotal?: number;
+  /** 由真实合并事件记录，供节点详情独立展示合并耗时，不与 Worker 执行时间相加。 */
+  mergeStartedAt?: string;
+  mergeFinishedAt?: string;
+  /** 由审批门禁事件记录；没有数据的历史运行保持缺省。 */
+  approvalWaitStartedAt?: string;
+  approvalWaitFinishedAt?: string;
   recoveryRecords?: WorkflowRecoveryRecord[];
   /** 每次持久化更新递增；实时增量据此发现断档并回源完整快照。 */
   revision?: number;

@@ -27,6 +27,7 @@ import type {
 import type { StudioSelection } from "./GraphCanvas";
 import {
   DISPLAY_ONLY_GRAPH_EDITABLE,
+  computeWorkflowNodeTiming,
   computeTraceTimelineMetrics,
   describeWorkflowEdgeActivityBadge,
   describeWorkflowEdgeRuntime,
@@ -83,6 +84,16 @@ interface NodeInspectorDrawerProps {
 }
 
 export type RuntimeDrawerTab = "trace" | "output" | "diff" | "diagnosis";
+
+function formatRecordedDuration(value: number | null, applicable = true) {
+  if (!applicable) return "不适用";
+  if (value === null) return "未记录";
+  if (value < 1000) return `${Math.max(0, Math.round(value))} ms`;
+  if (value < 60_000) return `${(value / 1000).toFixed(1)} s`;
+  const minutes = Math.floor(value / 60_000);
+  const seconds = Math.floor((value % 60_000) / 1000);
+  return seconds ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分钟`;
+}
 
 function ReviewWorkspaceVerificationBadge({ verification }: { verification: WorkflowWorkspaceVerification }) {
   const status = verification.status === "consistent"
@@ -352,6 +363,11 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
     : null;
 
   const runtimeVisual = runtimeNode ? runtimeProjection?.nodeVisuals[runtimeNode.id] ?? null : null;
+  const runtimeStage = runtimeVisual?.stage ?? null;
+  const nodeTiming = useMemo(
+    () => computeWorkflowNodeTiming(activeRun, runtimeNode, runtimeStage, nowTick),
+    [activeRun, nowTick, runtimeNode, runtimeStage]
+  );
   const heartbeatScope = runtimeTab === "diagnosis" ? "run" : "node";
   const heartbeatBadge = activeRun
     ? runtimeTab !== "diagnosis" && selectedEdge && !runtimeNode
@@ -540,6 +556,82 @@ export const NodeInspectorDrawer: React.FC<NodeInspectorDrawerProps> = ({
                 {triggerHistory.map((stage, index) => <div key={stage.id}>{index + 1}. {stage.trigger}</div>)}
               </details>}
             </div>}
+            <div className="studio-node-handoff" data-runtime-section="handoff">
+              <div className="studio-node-handoff-head">
+                <strong>交给该节点的材料</strong>
+                <span>{runtimeStage?.handoff ? "实际派发快照" : "尚未派发或历史记录未保存"}</span>
+              </div>
+              {runtimeStage?.handoff ? (
+                <div className="studio-node-handoff-grid">
+                  <span>任务</span>
+                  <div>{runtimeStage.handoff.task}</div>
+                  <span>接口与验收约定</span>
+                  <div>{runtimeStage.handoff.contract || "未记录"}</div>
+                  <span>可修改范围</span>
+                  <div>{runtimeStage.handoff.writeScope}</div>
+                  <span>已授权验证</span>
+                  <div>
+                    {runtimeStage.handoff.verificationCommands.length
+                      ? runtimeStage.handoff.verificationCommands.map((command) => (
+                          <code key={command}>{command}</code>
+                        ))
+                      : "本次未附加获批命令"}
+                  </div>
+                </div>
+              ) : (
+                <div className="studio-node-handoff-empty">
+                  该节点还没有可展示的派发记录；任务、契约和修改范围只从真实派发快照读取。
+                </div>
+              )}
+            </div>
+            <div className="studio-node-timing" data-runtime-section="timing">
+              <div className="studio-node-timing-head">
+                <strong>耗时拆解</strong>
+                <span>只读真实事件，不按总时长猜测</span>
+              </div>
+              <div className="studio-node-timing-grid">
+                <div>
+                  <span>等依赖</span>
+                  <strong>{formatRecordedDuration(nodeTiming.waitingDependencyMs)}</strong>
+                </div>
+                <div>
+                  <span>等审批</span>
+                  <strong>{formatRecordedDuration(
+                    nodeTiming.waitingApprovalMs,
+                    runtimeNode.role === "gate"
+                  )}</strong>
+                </div>
+                <div>
+                  <span>等并发名额</span>
+                  <strong>{formatRecordedDuration(
+                    nodeTiming.waitingConcurrencyMs,
+                    Boolean(runtimeStage)
+                  )}</strong>
+                </div>
+                <div>
+                  <span>实际执行</span>
+                  <strong>{formatRecordedDuration(
+                    nodeTiming.executionMs,
+                    runtimeNode.role !== "gate" &&
+                      runtimeNode.role !== "merge" &&
+                      runtimeNode.role !== "reviewer" &&
+                      runtimeNode.role !== "custom"
+                  )}</strong>
+                </div>
+                {runtimeNode.role === "merge" && (
+                  <div>
+                    <span>合并</span>
+                    <strong>{formatRecordedDuration(nodeTiming.mergeMs)}</strong>
+                  </div>
+                )}
+                {(runtimeNode.role === "reviewer" || runtimeNode.role === "custom") && (
+                  <div>
+                    <span>审测与验证</span>
+                    <strong>{formatRecordedDuration(nodeTiming.verificationMs)}</strong>
+                  </div>
+                )}
+              </div>
+            </div>
             {/* 门禁节点处于等待确认时，提供完整审批操作与重规划意见输入 */}
             {runtimeVisual?.status === "waiting" &&
               activeRun?.status === "awaiting_approval" &&

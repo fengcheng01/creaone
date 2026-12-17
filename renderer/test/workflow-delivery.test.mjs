@@ -37,6 +37,14 @@ function implementation(role, overrides = {}) {
     summary: `${role} 实现完成`,
     files: [{ filePath: `${role}.txt`, additions: 2, deletions: 0 }],
     changeApplied: true,
+    reuseEvidence: {
+      version: 1,
+      inputDigest: "a".repeat(64),
+      contractDigest: "b".repeat(64),
+      upstream: [],
+      productDigest: "c".repeat(64),
+      capturedAt: "2026-12-17T08:05:00.000Z"
+    },
     nodeId: `${role}-node`,
     finishedAt: "2026-12-17T08:05:00.000Z",
     ...overrides

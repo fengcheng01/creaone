@@ -124,6 +124,18 @@ test("审测问题与测试失败从原始输出中独立展示，横幅可直�
   assert.match(issueListSource, /修复建议/u);
 });
 
+test("节点详情展示实际派发材料和按真实事件记录的耗时拆解", () => {
+  assert.match(drawerSource, /data-runtime-section="handoff"/u);
+  assert.match(drawerSource, /交给该节点的材料/u);
+  assert.match(drawerSource, /runtimeStage\?\.handoff/u);
+  assert.match(drawerSource, /接口与验收约定/u);
+  assert.match(drawerSource, /已授权验证/u);
+  assert.match(drawerSource, /data-runtime-section="timing"/u);
+  assert.match(drawerSource, /computeWorkflowNodeTiming/u);
+  assert.match(drawerSource, /等依赖[\s\S]*等审批[\s\S]*等并发名额[\s\S]*实际执行/u);
+  assert.match(drawerSource, /只读真实事件，不按总时长猜测/u);
+});
+
 test("编排配置规范化与参数边界校验（maxReviewRounds 1..5 与引擎非空）", () => {
   const normalized = normalizeOrchestrationProfile({
     maxReviewRounds: 99,

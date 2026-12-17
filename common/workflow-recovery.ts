@@ -6,7 +6,7 @@ import {
   type WorkflowRun,
   type WorkflowStageRecord
 } from '../src/shared/contract.ts';
-import { fixTargets, participants, reviewChecks, type Implementer } from './workflow-routing.ts';
+import { fixTargetsForIssues, participants, reviewChecks, type Implementer } from './workflow-routing.ts';
 
 export type { WorkflowRecoveryAction };
 export type WorkflowRecoveryItemState = 'completed' | 'pending';
@@ -101,7 +101,7 @@ function completedStage(stage?: WorkflowStageRecord) {
 }
 
 function appliedStage(run: WorkflowRun, stage?: WorkflowStageRecord) {
-  if (!completedStage(stage) || stage?.changeApplied === false) return false;
+  if (!completedStage(stage) || stage?.changeApplied === false || !stage?.reuseEvidence || stage.invalidatedAt) return false;
   if (run.profileSnapshot.useWorktreeForParallel && stage?.files?.length && stage.changeApplied !== true) return false;
   return true;
 }
@@ -241,7 +241,7 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
       lastIssues.some(issue => issue.owner === 'contract');
     const repeatedStopped = run.profileSnapshot.haltOnRepeatedError && previousReview !== undefined &&
       Boolean(reviewFingerprint(lastIssues)) && reviewFingerprint(lastIssues) === reviewFingerprint(previousReview.issues);
-    const targets = fixTargets(graph, run.mode, lastIssues.map(issue => issue.owner));
+    const targets = fixTargetsForIssues(graph, run.mode, lastIssues);
     const routeBlocked = targets === null || Boolean(graph?.execution && targets.length === 0);
     const passed = lastReview.passed && lastIssues.length === 0;
     const canAttemptFix = !passed && !reviewerBlocked && !contractStopped && !repeatedStopped && !routeBlocked &&

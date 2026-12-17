@@ -699,6 +699,72 @@ function formatStageDuration(stage: WorkflowStageRecord | null, nowMs?: number):
 }
 
 /**
+ * 节点详情耗时全部来自真实事件时间戳。未记录的事件返回 null，不拿节点总时长反推。
+ */
+export interface WorkflowNodeTimingSummary {
+  waitingDependencyMs: number | null;
+  waitingApprovalMs: number | null;
+  waitingConcurrencyMs: number | null;
+  executionMs: number | null;
+  mergeMs: number | null;
+  verificationMs: number | null;
+}
+
+export function computeWorkflowNodeTiming(
+  run: WorkflowRun | null | undefined,
+  node: Pick<WorkflowGraphNode, "role"> | null | undefined,
+  stage: WorkflowStageRecord | null | undefined,
+  nowMs: number = Date.now()
+): WorkflowNodeTimingSummary {
+  const elapsed = (
+    startValue: string | undefined,
+    endValue: string | undefined,
+    active: boolean
+  ): number | null => {
+    const start = startValue ? Date.parse(startValue) : NaN;
+    if (!Number.isFinite(start)) return null;
+    const end = endValue ? Date.parse(endValue) : active ? nowMs : NaN;
+    return Number.isFinite(end) ? Math.max(0, end - start) : null;
+  };
+  const stageActive = Boolean(stage && ["queued", "running"].includes(stage.status));
+  const executionMs = stage && stage.phase !== "reviewing"
+    ? elapsed(stage.startedAt, stage.finishedAt, stage.status === "running")
+    : null;
+  const verificationMs = stage?.phase === "reviewing"
+    ? elapsed(stage.startedAt, stage.finishedAt, stage.status === "running")
+    : null;
+  const waitingConcurrencyMs = stage
+    ? elapsed(
+        stage.queuedAt,
+        stage.startedAt,
+        stage.status === "queued" && stageActive
+      )
+    : null;
+  const waitingApprovalMs = run && node?.role === "gate"
+    ? elapsed(
+        run.approvalWaitStartedAt,
+        run.approvalWaitFinishedAt || undefined,
+        run.status === "awaiting_approval"
+      )
+    : null;
+  const mergeMs = run && node?.role === "merge"
+    ? elapsed(
+        run.mergeStartedAt,
+        run.mergeFinishedAt || undefined,
+        run.mergeState === "merging"
+      )
+    : null;
+  return {
+    waitingDependencyMs: null,
+    waitingApprovalMs,
+    waitingConcurrencyMs,
+    executionMs,
+    mergeMs,
+    verificationMs
+  };
+}
+
+/**
  * 清洗节点展示摘要：剥离 Markdown 围栏代码块标识、标题井号并压缩冗余空白
  * 若输入为审测原始 JSON 块则尽量提取其中的 summary 字段，避免把截断 JSON 直接暴露到卡片上
  */

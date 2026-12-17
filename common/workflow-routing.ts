@@ -1,4 +1,6 @@
-import type { WorkflowGraphRecord, WorkflowGraphNode, WorkflowGraphEdge, WorkflowRun, WorkflowRunMode } from '../src/shared/contract.ts';
+import type {
+  WorkflowGraphRecord, WorkflowGraphNode, WorkflowGraphEdge, WorkflowReviewIssue, WorkflowRun, WorkflowRunMode,
+} from '../src/shared/contract.ts';
 
 export type Implementer = 'frontend' | 'backend';
 export type Routing = {
@@ -157,6 +159,51 @@ export function fixTargets(graph: WorkflowGraphRecord | undefined, mode: Workflo
     if (owners.some(owner => owner !== 'contract' && !active.includes(owner)) || targets.some(role => !rules[role])) return null;
   }
   return targets;
+}
+
+/**
+ * 把审测责任扩展到真实下游依赖。样式问题在接口不变时只改所属端；行为变化沿正常依赖传播；
+ * 契约变化影响当前模式内的全部实现端。旧问题没有 impact 时按未知保守处理。
+ */
+export function fixTargetsForIssues(graph: WorkflowGraphRecord | undefined, mode: WorkflowRunMode,
+  issues: readonly WorkflowReviewIssue[]): Implementer[] | null {
+  const active = participants(mode);
+  const owners = new Set<'frontend' | 'backend' | 'contract'>();
+  const affected = new Set<Implementer>();
+  for (const issue of issues) {
+    if (issue.severity === 'minor') continue;
+    owners.add(issue.owner);
+    if (issue.owner !== 'contract' && active.includes(issue.owner)) affected.add(issue.owner);
+    if (issue.impact === 'contract' || issue.owner === 'contract') {
+      for (const role of active) {
+        affected.add(role);
+        owners.add(role);
+      }
+    }
+  }
+  if (!affected.size) return fixTargets(graph, mode, [...owners]);
+
+  const roleByNode = new Map<string, Implementer>();
+  for (const node of graph?.nodes ?? []) {
+    if (node.role === 'frontend' || node.role === 'backend') roleByNode.set(node.id, node.role);
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const edge of graph?.edges ?? []) {
+      if (edge.kind !== 'normal') continue;
+      const from = roleByNode.get(edge.from);
+      const to = roleByNode.get(edge.to);
+      if (!from || !to || !affected.has(from) || !active.includes(to) || affected.has(to)) continue;
+      // 明确标成纯样式的问题不因实现先后顺序连带重跑下游。
+      if (issues.some(issue => issue.owner === from && issue.severity !== 'minor' && issue.impact === 'style') &&
+          !issues.some(issue => issue.owner === from && issue.severity !== 'minor' && issue.impact !== 'style')) continue;
+      affected.add(to);
+      changed = true;
+    }
+  }
+  for (const role of affected) owners.add(role);
+  return fixTargets(graph, mode, [...owners]);
 }
 
 export type Trial = 'pass' | Implementer | 'both' | 'contract' | 'repeat' | 'revise';

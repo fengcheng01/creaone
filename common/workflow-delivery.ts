@@ -74,13 +74,14 @@ function roleNodeId(run: WorkflowRun, role: Implementer) {
 }
 
 function latestRoleStage(run: WorkflowRun, role: Implementer) {
-  return [...run.stages].reverse().find(stage =>
+  const stages = [...run.stages].reverse().filter(stage =>
     stage.role === role && (stage.phase === 'implementing' || stage.phase === 'fixing'));
+  return stages.find(stage => !stage.invalidatedAt) ?? stages[0];
 }
 
 function latestImplementationFinish(run: WorkflowRun) {
   return [...run.stages].reverse().find(stage =>
-    (stage.phase === 'implementing' || stage.phase === 'fixing') && stage.finishedAt)?.finishedAt;
+    !stage.invalidatedAt && (stage.phase === 'implementing' || stage.phase === 'fixing') && stage.finishedAt)?.finishedAt;
 }
 
 function stageSummary(stage?: WorkflowStageRecord) {
@@ -127,7 +128,8 @@ export function workflowRoleEvidence(run: WorkflowRun): WorkflowRoleEvidence[] {
       ...(stage?.id && { stageId: stage.id }),
       ...(stage?.finishedAt && { finishedAt: stage.finishedAt }),
     };
-    const delivered = stage?.status === 'completed' && files > 0 && stage.changeApplied !== false;
+    const evidenceReady = Boolean(stage && !stage.invalidatedAt && stage.reuseEvidence?.version === 1);
+    const delivered = stage?.status === 'completed' && files > 0 && stage.changeApplied !== false && evidenceReady;
     if (delivered) {
       return {
         ...base,
@@ -145,7 +147,11 @@ export function workflowRoleEvidence(run: WorkflowRun): WorkflowRoleEvidence[] {
     return {
       ...base,
       state: 'unresolved' as const,
-      reason: stage?.changeApplied === false && files > 0
+      reason: stage?.invalidatedAt
+        ? `该阶段已被新的上游或契约版本作废：${stage.invalidatedReason || '需要重新执行'}`
+        : stage?.status === 'completed' && files > 0 && !evidenceReady
+          ? '旧阶段缺少可核对的输入与产物版本，不能继续放行交付'
+          : stage?.changeApplied === false && files > 0
         ? `${files} 个文件尚未合入`
         : hasStaleReviewWithoutChange(run, role)
           ? '后续实现或返工改变了工作区，旧复核结论已失效，需要本轮重新确认无需变更'
@@ -226,8 +232,11 @@ function workflowReviewEvidence(run: WorkflowRun): WorkflowReviewEvidence {
     };
   }
   const latestImplementation = [...run.stages].reverse().find(stage =>
-    stage.phase === 'implementing' || stage.phase === 'fixing');
-  if (latestImplementation?.finishedAt && review.finishedAt < latestImplementation.finishedAt) {
+    !stage.invalidatedAt && (stage.phase === 'implementing' || stage.phase === 'fixing'));
+  const invalidatedAfterReview = run.stages.some(stage =>
+    stage.invalidatedAt && stage.invalidatedAt >= review.finishedAt);
+  if (invalidatedAfterReview ||
+      (latestImplementation?.finishedAt && review.finishedAt < latestImplementation.finishedAt)) {
     return {
       ...base,
       state: 'stale-implementation',
