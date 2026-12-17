@@ -164,6 +164,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
   const [videoExpanded, setVideoExpanded] = useState(false);
   const videoPosition = useRef(0);
   const videoPreviewRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
   const videoExpandButtonRef = useRef<HTMLButtonElement>(null);
   const videoCloseButtonRef = useRef<HTMLButtonElement>(null);
   const videoRestoreRectRef = useRef<DOMRect | null>(null);
@@ -280,15 +281,28 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
       if (event.key === "Escape") {
         event.preventDefault();
         collapseVideo();
-      } else if (event.key === "Tab") {
+      } else if (
+        event.key === "Tab" &&
+        event.shiftKey &&
+        document.activeElement === videoCloseButtonRef.current
+      ) {
         event.preventDefault();
+        videoRef.current?.focus({ preventScroll: true });
+      }
+    };
+    const keepFocusInside = (event: FocusEvent) => {
+      const preview = videoPreviewRef.current;
+      const target = event.target;
+      if (preview && target instanceof Node && !preview.contains(target)) {
         videoCloseButtonRef.current?.focus({ preventScroll: true });
       }
     };
     document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", keepFocusInside, true);
     return () => {
       document.body.classList.remove("video-lightbox-open");
       document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", keepFocusInside, true);
     };
   }, [collapseVideo, videoExpanded]);
   const quoteToComposer = (selection: CodeQuoteSelection) => {
@@ -370,6 +384,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
           ><Maximize2 size={18} aria-hidden /></button>}
         </div>
         <video
+          ref={videoRef}
           key={`${info.path}:${info.revision}:${videoAttempt}`}
           className="file-video"
           src={videoUrl}
@@ -377,6 +392,7 @@ export function DeliverablePanel({ file, close }: { file: Selection; close(): vo
           controlsList="nofullscreen"
           playsInline
           preload="metadata"
+          tabIndex={0}
           aria-label={`播放视频 ${name}`}
           onLoadedMetadata={event => {
             const resume = resumeVideoTime(videoPosition.current, event.currentTarget.duration);

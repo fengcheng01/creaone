@@ -42,9 +42,13 @@ const WorkbenchShell: React.FC = () => {
   }, [rightCollapsed]);
   const [hidden, setHidden] = useState(false);
   const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width: 1120px)").matches);
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const [rightPanelWidth, setRightPanelWidth] = useState<number | null>(readStoredRightPanelWidth);
   const panelResizeRef = useRef<{ pointerId: number; startX: number; width: number } | null>(null);
   const leftCollapsed = hidden || (narrow && !rightCollapsed);
+  const currentPanelWidth = rightPanelWidth === null
+    ? null
+    : clampRightPanelWidth(viewportWidth, rightPanelWidth);
 
   useEffect(() => {
     const media = window.matchMedia("(max-width: 1120px)");
@@ -63,16 +67,13 @@ const WorkbenchShell: React.FC = () => {
   }, [rightPanelWidth]);
 
   useEffect(() => {
-    const fitWidth = () => {
-      setRightPanelWidth(current => current === null ? null : clampRightPanelWidth(window.innerWidth, current));
-    };
-    window.addEventListener("resize", fitWidth);
-    fitWidth();
-    return () => window.removeEventListener("resize", fitWidth);
+    const updateViewportWidth = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", updateViewportWidth);
+    return () => window.removeEventListener("resize", updateViewportWidth);
   }, []);
 
   const setPanelWidth = (requested: number) => {
-    setRightPanelWidth(clampRightPanelWidth(window.innerWidth, requested));
+    setRightPanelWidth(clampRightPanelWidth(viewportWidth, requested));
   };
 
   const resetPanelWidth = () => {
@@ -86,9 +87,9 @@ const WorkbenchShell: React.FC = () => {
 
   const handlePanelResizeStart = (event: React.PointerEvent<HTMLButtonElement>) => {
     const panel = document.getElementById("right-work-panel");
-    const width = rightPanelWidth ??
+    const width = currentPanelWidth ??
       panel?.getBoundingClientRect().width ??
-      defaultRightPanelWidth(window.innerWidth);
+      defaultRightPanelWidth(viewportWidth);
     panelResizeRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -112,8 +113,8 @@ const WorkbenchShell: React.FC = () => {
   };
 
   const handlePanelResizeKey = (event: React.KeyboardEvent<HTMLButtonElement>) => {
-    const { min, max } = rightPanelWidthBounds(window.innerWidth);
-    const current = rightPanelWidth ?? defaultRightPanelWidth(window.innerWidth);
+    const { min, max } = rightPanelWidthBounds(viewportWidth);
+    const current = currentPanelWidth ?? defaultRightPanelWidth(viewportWidth);
     if (event.key === "ArrowLeft") {
       event.preventDefault();
       setPanelWidth(current + 32);
@@ -177,9 +178,11 @@ const WorkbenchShell: React.FC = () => {
       ) : (
         <div
           className={`workspace-layout ${rightCollapsed ? "right-collapsed" : ""} ${leftCollapsed ? "left-collapsed" : ""}`}
-          style={rightPanelWidth === null
-            ? undefined
-            : ({ "--panel-width": `${rightPanelWidth}px` } as React.CSSProperties)}
+          style={rightCollapsed
+            ? ({ "--panel-width": "0px" } as React.CSSProperties)
+            : currentPanelWidth === null
+              ? undefined
+              : ({ "--panel-width": `${currentPanelWidth}px` } as React.CSSProperties)}
         >
           <Sidebar />
           <DeliverableProvider>
@@ -192,9 +195,9 @@ const WorkbenchShell: React.FC = () => {
                 aria-label="调整右侧面板宽度"
                 aria-controls="right-work-panel"
                 aria-orientation="vertical"
-                aria-valuemin={rightPanelWidthBounds(window.innerWidth).min}
-                aria-valuemax={rightPanelWidthBounds(window.innerWidth).max}
-                aria-valuenow={rightPanelWidth ?? defaultRightPanelWidth(window.innerWidth)}
+                aria-valuemin={rightPanelWidthBounds(viewportWidth).min}
+                aria-valuemax={rightPanelWidthBounds(viewportWidth).max}
+                aria-valuenow={currentPanelWidth ?? defaultRightPanelWidth(viewportWidth)}
                 title="拖动调整右侧面板宽度，双击恢复默认，方向键微调"
                 onPointerDown={handlePanelResizeStart}
                 onPointerMove={handlePanelResizeMove}

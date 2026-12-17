@@ -9,6 +9,7 @@ import {
 import {
   minimapPointToWorld,
   projectWorkflowMinimap,
+  workflowViewportWorldCenter,
 } from "../src/utils/workflowMinimap.ts";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
@@ -29,6 +30,12 @@ test("右侧面板宽度保留聊天区可用空间，并记住用户调整值",
   assert.match(app, /onDoubleClick=\{resetPanelWidth\}/);
   assert.match(app, /event\.key === "ArrowLeft"/);
   assert.match(app, /window\.localStorage\.setItem\(RIGHT_PANEL_WIDTH_KEY/);
+  assert.match(app, /const currentPanelWidth = rightPanelWidth === null[\s\S]*clampRightPanelWidth\(viewportWidth, rightPanelWidth\)/);
+  assert.match(app, /const updateViewportWidth = \(\) => setViewportWidth\(window\.innerWidth\)/);
+  assert.match(app, /rightCollapsed\s*\? \(\{ "--panel-width": "0px" \}/);
+  assert.doesNotMatch(app, /setRightPanelWidth\(current => current === null \? null : clampRightPanelWidth/);
+  assert.equal(clampRightPanelWidth(980, 1000), 588);
+  assert.equal(clampRightPanelWidth(1440, 1000), 1000);
 });
 
 test("视频全屏层保留播放位置，支持 Esc、焦点恢复与减弱动效", () => {
@@ -41,6 +48,11 @@ test("视频全屏层保留播放位置，支持 Esc、焦点恢复与减弱动�
   assert.match(source, /prefers-reduced-motion: reduce/);
   assert.match(source, /videoCloseButtonRef\.current\?\.focus/);
   assert.match(source, /videoExpandButtonRef\.current\?\.focus/);
+  assert.match(source, /event\.shiftKey &&[\s\S]*document\.activeElement === videoCloseButtonRef\.current/);
+  assert.match(source, /videoRef\.current\?\.focus/);
+  assert.match(source, /document\.addEventListener\("focusin", keepFocusInside, true\)/);
+  assert.match(source, /ref=\{videoRef\}[\s\S]*tabIndex=\{0\}/);
+  assert.doesNotMatch(source, /event\.key === "Tab"[\s\S]{0,80}videoCloseButtonRef\.current\?\.focus/);
 });
 
 test("编排缩略导航按世界坐标映射节点，并支持点击、拖动和键盘定位", () => {
@@ -69,9 +81,19 @@ test("编排缩略导航按世界坐标映射节点，并支持点击、拖动�
   );
   assert.ok(Math.abs(center.x - (projection.minX + projection.worldWidth / 2)) < 0.01);
   assert.ok(Math.abs(center.y - (projection.minY + projection.worldHeight / 2)) < 0.01);
+  const worldCenter = workflowViewportWorldCenter(
+    { x: -500, y: -200, zoom: 0.8 },
+    { width: 1200, height: 800 }
+  );
+  assert.equal(worldCenter.x, 1375);
+  assert.equal(worldCenter.y, 750);
+  const rightStep = { x: 600 - (worldCenter.x + 72) * 0.8, y: 400 - worldCenter.y * 0.8 };
+  assert.ok(rightStep.x < -500, "right movement must advance the viewport into larger world X");
+  assert.equal(rightStep.y, -200, "right movement must not jump vertically");
 
   const graph = read("../src/components/studio/GraphCanvas.tsx");
   assert.match(graph, /className="u104 studio-minimap"/);
+  assert.match(graph, /workflowViewportWorldCenter\(viewport, canvasSize\)/);
   assert.match(graph, /event\.key === "ArrowLeft"/);
   assert.match(graph, /onDoubleClick=\{handleFitView\}/);
   assert.match(graph, /event\.currentTarget\.setPointerCapture/);

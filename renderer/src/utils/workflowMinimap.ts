@@ -116,3 +116,14 @@ export function minimapPointToWorld(
     ),
   };
 }
+
+export function workflowViewportWorldCenter(
+  viewport: { x: number; y: number; zoom: number },
+  canvas: { width: number; height: number }
+): { x: number; y: number } {
+  const zoom = Math.max(0.1, viewport.zoom);
+  return {
+    x: (-viewport.x + canvas.width / 2) / zoom,
+    y: (-viewport.y + canvas.height / 2) / zoom,
+  };
+}

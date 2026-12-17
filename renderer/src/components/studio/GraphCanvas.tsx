@@ -29,6 +29,7 @@ import {
 import {
   minimapPointToWorld,
   projectWorkflowMinimap,
+  workflowViewportWorldCenter,
 } from "../../utils/workflowMinimap";
 
 export type StudioSelection =
@@ -789,11 +790,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         }}
         onDoubleClick={handleFitView}
         onKeyDown={(event) => {
-          const center = minimapPointToWorld(
-            minimapProjection,
-            minimapProjection.viewport.x + minimapProjection.viewport.width / 2,
-            minimapProjection.viewport.y + minimapProjection.viewport.height / 2
-          );
+          const center = workflowViewportWorldCenter(viewport, canvasSize);
           const step = 72;
           if (event.key === "ArrowLeft") {
             event.preventDefault();
