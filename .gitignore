@@ -27,3 +27,6 @@ Thumbs.db
 creaone-showreel/
 creaone-flight/
 qa-tmp/
+
+# 本地计划与复审文档
+/docs/PRODUCTION-REVIEW-*.md
