@@ -186,6 +186,7 @@ test('不同会话直接写入同一非 Git 工作区时串行执行，写前采
 test('Worker 工具轨迹保存真实操作类型与脱敏失败摘要', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-trace-operation-'));
   const store = new Store(home);
+  store.saveHarnessConfig('codex', { executablePath: process.execPath });
   const traces = new Map();
   const engine = new OrchestratorEngine({
     store, home, publish: () => {}, isMasterActive: () => true,
