@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,6 +14,15 @@ function replaceFile(path, content) {
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, content);
   renameSync(temporary, path);
+}
+
+async function unusedLocalPort() {
+  const server = createNetServer();
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  await new Promise(resolve => server.close(resolve));
+  return address.port;
 }
 
 test('Codex 会话发现和历史分页只调用 thread/list、thread/read、thread/turns/list', { timeout: 30000 }, async () => {
@@ -437,7 +447,7 @@ test('Codex turn/start 送达后注册 turn/steer，实时插入引导并校验�
   }
 });
 
-test('Codex 原生配置变化后换进程，不中断旧轮且新进程续接原线程', { timeout: 30000 }, async t => {
+test('Codex 原生配置变化先等旧轮结束，再用新默认模型续接原线程', { timeout: 30000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-codex-config-'));
   const config = join(directory, 'config.toml');
   const log = join(directory, 'methods.jsonl');
@@ -457,7 +467,7 @@ rl.on('line', line => {
   const { id, method, params } = JSON.parse(line);
   if (['thread/start', 'thread/resume', 'turn/start'].includes(method)) {
     fs.appendFileSync(process.env.CODEX_TEST_LOG, JSON.stringify({
-      pid: process.pid, method, threadId: params.threadId || 'thread-1',
+      pid: process.pid, method, threadId: params.threadId || 'thread-1', model: params.model,
     }) + '\n');
   }
   if (method === 'initialize') return send({ id, result: {} });
@@ -466,10 +476,15 @@ rl.on('line', line => {
   }
   if (method === 'turn/start') {
     send({ id, result: { turn: { id: 'turn-' + process.pid } } });
-    setTimeout(() => send({
-      method: 'turn/completed',
-      params: { threadId: params.threadId, turn: { id: 'turn-' + process.pid, status: 'completed' } },
-    }), 350);
+    setTimeout(() => {
+      fs.appendFileSync(process.env.CODEX_TEST_LOG, JSON.stringify({
+        pid: process.pid, event: 'turn-completed', threadId: params.threadId,
+      }) + '\n');
+      send({
+        method: 'turn/completed',
+        params: { threadId: params.threadId, turn: { id: 'turn-' + process.pid, status: 'completed' } },
+      });
+    }, 350);
     return;
   }
   send({ id, result: {} });
@@ -511,11 +526,164 @@ rl.on('line', line => {
     assert.equal(calls.filter(call => call.method === 'thread/start').length, 1);
     const resumed = calls.find(call => call.method === 'thread/resume');
     assert.equal(resumed?.threadId, 'thread-1');
+    assert.equal(resumed?.model, 'model-b');
+    const resumedTurn = calls.find(call => call.method === 'turn/start' && call.pid === resumed?.pid);
+    assert.equal(resumedTurn?.model, 'model-b');
+    const firstCompleted = calls.findIndex(call => call.event === 'turn-completed');
+    assert.ok(firstCompleted >= 0 && firstCompleted < calls.indexOf(resumed),
+      '旧进程上的轮次结束后，新进程才能续接被加载的线程');
     assert.notEqual(
       calls.find(call => call.method === 'thread/start')?.pid,
       resumed?.pid,
       '配置版本变化后应使用新进程，但保留原线程 ID',
     );
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('Codex 外部切默认模型后无需检测，空闲旧进程释放写锁且第一条续接立即使用新模型', { timeout: 30000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-codex-switch-'));
+  const config = join(directory, 'config.toml');
+  const log = join(directory, 'methods.jsonl');
+  const port = await unusedLocalPort();
+  writeFileSync(config, 'model = "model-a"\n');
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = directory;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const stub = String.raw`
+const fs = require('node:fs');
+const net = require('node:net');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const port = Number(process.argv[1]);
+const record = value => fs.appendFileSync(process.env.CODEX_TEST_LOG, JSON.stringify(value) + '\n');
+let writer;
+function loadThread(id, method, params) {
+  const server = net.createServer();
+  server.once('error', error => send({
+    id,
+    error: {
+      code: -32000,
+      message: error.code === 'EADDRINUSE' ? 'already has an active writer' : error.message,
+    },
+  }));
+  server.listen(port, '127.0.0.1', () => {
+    writer = server;
+    record({ pid: process.pid, method, threadId: params.threadId || 'thread-1', model: params.model });
+    send({ id, result: { thread: { id: params.threadId || 'thread-1' } } });
+  });
+}
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/start' || method === 'thread/resume') return loadThread(id, method, params);
+  if (method === 'turn/start') {
+    record({
+      pid: process.pid, method, threadId: params.threadId, model: params.model,
+    });
+    send({ id, result: { turn: { id: 'turn-' + process.pid } } });
+    send({
+      method: 'turn/completed',
+      params: { threadId: params.threadId, turn: { id: 'turn-' + process.pid, status: 'completed' } },
+    });
+    return;
+  }
+  send({ id, result: {} });
+});
+`;
+  const spawned = [];
+  const adapter = new CodexAdapter(executable => {
+    const child = spawn(executable, ['-e', stub, String(port)], {
+      detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+      env: { ...process.env, CODEX_TEST_LOG: log },
+    });
+    spawned.push(child.pid);
+    return child;
+  });
+  const callbacks = { bind: () => {}, delivered: () => {}, emit: () => {}, approve: () => true };
+  try {
+    await adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      input: { content: 'A 上完成一轮' }, cwd: process.cwd(),
+    }, callbacks);
+    replaceFile(config, 'model = "model-b"\n');
+    // 模拟 CC Switch 切完立即发送：不先探测，直接让原线程继续“跟随默认”。
+    await adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      externalSessionId: 'thread-1', input: { content: '继续' }, cwd: process.cwd(),
+    }, callbacks);
+    assert.equal(new Set(spawned).size, 2);
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const resumed = calls.find(call => call.method === 'thread/resume');
+    assert.equal(resumed?.threadId, 'thread-1');
+    assert.equal(resumed?.model, 'model-b');
+    assert.notEqual(resumed?.pid, calls.find(call => call.method === 'thread/start')?.pid);
+    const resumedTurn = calls.find(call => call.method === 'turn/start' && call.pid === resumed?.pid);
+    assert.equal(resumedTurn?.model, 'model-b');
+  } finally {
+    await adapter.close();
+  }
+});
+
+test('Codex 带编排 MCP 的隔离进程续接默认模型时也显式传递当前默认值', { timeout: 30000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-codex-mcp-default-'));
+  const config = join(directory, 'config.toml');
+  const log = join(directory, 'methods.jsonl');
+  writeFileSync(config, 'model = "model-b"\n');
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = directory;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const stub = String.raw`
+const fs = require('node:fs');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/resume') {
+    fs.appendFileSync(process.env.CODEX_TEST_LOG,
+      JSON.stringify({ method, threadId: params.threadId, model: params.model }) + '\n');
+    return send({ id, result: { thread: { id: params.threadId } } });
+  }
+  if (method === 'turn/start') {
+    fs.appendFileSync(process.env.CODEX_TEST_LOG,
+      JSON.stringify({ method, threadId: params.threadId, model: params.model }) + '\n');
+    send({ id, result: { turn: { id: 'turn-mcp' } } });
+    send({
+      method: 'turn/completed',
+      params: { threadId: params.threadId, turn: { id: 'turn-mcp', status: 'completed' } },
+    });
+    return;
+  }
+  send({ id, result: {} });
+});
+`;
+  const adapter = new CodexAdapter(executable => spawn(executable, ['-e', stub], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+    env: { ...process.env, CODEX_TEST_LOG: log },
+  }));
+  try {
+    await adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      externalSessionId: 'thread-mcp', input: { content: '继续' }, cwd: process.cwd(),
+      mcpServers: {
+        'creaone-orchestrator': { type: 'http', url: 'http://127.0.0.1:1/mcp' },
+      },
+    }, { bind: () => {}, delivered: () => {}, emit: () => {}, approve: () => true });
+    const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(calls.map(call => [call.method, call.threadId, call.model]), [
+      ['thread/resume', 'thread-mcp', 'model-b'],
+      ['turn/start', 'thread-mcp', 'model-b'],
+    ]);
   } finally {
     await adapter.close();
   }

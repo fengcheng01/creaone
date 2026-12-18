@@ -485,7 +485,13 @@ export class CodexAdapter implements HarnessAdapter {
     ...externalCapabilities, canInjectMcp: true, supportsOfficeAndBrowser: true, supportsSteering: true,
   };
   private readonly spawn: CodexProcessFactory;
-  private readonly connections = new Map<string, { value: CodexConnection; users: number }>();
+  private readonly connections = new Map<string, {
+    value: CodexConnection;
+    users: number;
+    idleWaiters: Set<() => void>;
+    closing?: Promise<void>;
+  }>();
+  private readonly retiring = new Set<Promise<void>>();
   private latestKey?: string;
   private stopped = false;
   private readonly isolated = new Set<CodexConnection>();
@@ -501,7 +507,7 @@ export class CodexAdapter implements HarnessAdapter {
         const identity = externalProfileIdentity('codex');
         try {
           const result = await this.usingConnection(executable, nativeConfigRevision(this.id),
-            connection => connection.listExternalSessions(identity.profileKey, options, signal));
+            connection => connection.listExternalSessions(identity.profileKey, options, signal), { signal });
           return result;
         } catch (error) {
           if (signal.aborted) throw error;
@@ -522,7 +528,7 @@ export class CodexAdapter implements HarnessAdapter {
             identity.profileKey,
             { externalId: input.externalId, ...(input.cursor ? { cursor: input.cursor } : {}), limit: input.limit },
             signal,
-          ));
+          ), { signal });
           return { ...result, profileLabel: identity.profileLabel };
         } catch (error) {
           if (signal.aborted) throw error;
@@ -542,14 +548,76 @@ export class CodexAdapter implements HarnessAdapter {
     return path + '\0' + revision;
   }
 
-  private async usingConnection<T>(path: string, revision: string, work: (connection: CodexConnection) => Promise<T>) {
+  private async waitForConnectionIdle(
+    connection: { users: number; idleWaiters: Set<() => void> },
+    signal?: AbortSignal,
+  ) {
+    if (!connection.users) return;
+    signal?.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const wake = () => { cleanup(); resolve(); };
+      const abort = () => { cleanup(); reject(signal?.reason); };
+      const cleanup = () => {
+        connection.idleWaiters.delete(wake);
+        signal?.removeEventListener('abort', abort);
+      };
+      connection.idleWaiters.add(wake);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+  }
+
+  private closeConnection(
+    key: string,
+    connection: {
+      value: CodexConnection; users: number; idleWaiters: Set<() => void>; closing?: Promise<void>;
+    },
+  ) {
+    if (this.connections.get(key) === connection) this.connections.delete(key);
+    if (!connection.closing) {
+      const closing = connection.value.close().catch(() => {});
+      connection.closing = closing;
+      this.retiring.add(closing);
+      void closing.finally(() => this.retiring.delete(closing));
+    }
+    return connection.closing;
+  }
+
+  /**
+   * 续接已有 Codex 线程前必须释放旧配置进程持有的写入锁。旧轮次仍在运行时不强关，
+   * 等这一连接上的任务自然结束后再回收；没有待续接线程时，不阻塞新的独立任务。
+   */
+  private async retireConnections(keepKey: string, waitForBusy: boolean, signal?: AbortSignal) {
+    await Promise.all([...this.connections].flatMap(([key, connection]) => {
+      if (key === keepKey) return [];
+      return [(async () => {
+        if (connection.closing) {
+          if (waitForBusy) await connection.closing;
+          return;
+        }
+        if (connection.users > 0) {
+          if (!waitForBusy) return;
+          await this.waitForConnectionIdle(connection, signal);
+        }
+        await this.closeConnection(key, connection);
+      })()];
+    }));
+  }
+
+  private async usingConnection<T>(
+    path: string,
+    revision: string,
+    work: (connection: CodexConnection) => Promise<T>,
+    options: { signal?: AbortSignal; waitForBusyConnections?: boolean } = {},
+  ) {
     if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
     const key = this.connectionKey(path, revision);
     this.latestKey = key;
+    await this.retireConnections(key, Boolean(options.waitForBusyConnections), options.signal);
+    if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
     let connection = this.connections.get(key);
     if (!connection?.value.alive) {
       const value = new CodexConnection(this.spawn(path));
-      connection = { value, users: 0 };
+      connection = { value, users: 0, idleWaiters: new Set() };
       this.connections.set(key, connection);
       void value.ready.catch(() => value.close());
     }
@@ -558,13 +626,31 @@ export class CodexAdapter implements HarnessAdapter {
       return await work(connection.value);
     } finally {
       connection.users--;
+      if (!connection.users) {
+        for (const wake of [...connection.idleWaiters]) wake();
+        connection.idleWaiters.clear();
+      }
       for (const [key, old] of this.connections) {
         if (key !== this.latestKey && !old.users) {
-          this.connections.delete(key);
-          await old.value.close();
+          await this.closeConnection(key, old);
         }
       }
     }
+  }
+
+  private async runnableRequest(connection: CodexConnection, request: HarnessTurnRequest) {
+    if (request.modelRoute || request.modelId || !request.externalSessionId) return request;
+    // “跟随默认”在路由层不固定模型 ID，但 Codex 恢复旧线程会沿用线程上次的模型。
+    // 在当前配置对应的进程里解析明确默认值，同时传给 thread/resume 和 turn/start。
+    let modelId = nativeConfiguredDefaultModel(this.id);
+    if (!modelId) {
+      const models = await connection.models(request.signal);
+      modelId = models.find(model => model.isDefault)?.id ?? '';
+    }
+    if (!modelId) {
+      throw new ApiError(40901, '无法确认 Codex 当前默认模型，请先在模型菜单选择模型再继续原线程');
+    }
+    return { ...request, modelId };
   }
 
   async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {
@@ -605,14 +691,19 @@ export class CodexAdapter implements HarnessAdapter {
       // 已加载的线程续接时可能沿用旧 MCP 配置。进程随本轮结束，避免复用旧令牌。
       const connection = new CodexConnection(this.spawn(request.executablePath));
       this.isolated.add(connection);
-      try { await connection.run(request, callbacks); }
+      try { await connection.run(await this.runnableRequest(connection, request), callbacks); }
       finally {
         this.isolated.delete(connection);
         await connection.close();
       }
       return;
     }
-    await this.usingConnection(request.executablePath, nativeConfigRevision(this.id), connection => connection.run(request, callbacks));
+    await this.usingConnection(
+      request.executablePath,
+      nativeConfigRevision(this.id),
+      async connection => connection.run(await this.runnableRequest(connection, request), callbacks),
+      { signal: request.signal, waitForBusyConnections: Boolean(request.externalSessionId) },
+    );
   }
 
   async close() {
@@ -620,5 +711,6 @@ export class CodexAdapter implements HarnessAdapter {
     const connections = [...this.connections.values()];
     this.connections.clear();
     await Promise.allSettled([...connections.map(({ value }) => value), ...this.isolated].map(value => value.close()));
+    await Promise.allSettled([...this.retiring]);
   }
 }
