@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { PERSONAL_WORKSPACE_ID } from '../shared/contract.ts';
+import { isClaudeCodeInternalTranscriptMessage } from '../../common/claude-transcript.ts';
 
 const logThreshold = 64 * 1024;
 
@@ -78,6 +79,7 @@ const schema = /* sql */ `
     content TEXT,
     body_synced INTEGER NOT NULL DEFAULT 0,
     event_id TEXT,
+    source_position INTEGER,
     PRIMARY KEY(session_id, source_item_id)
   );
   CREATE TABLE IF NOT EXISTS external_session_pending_turns (
@@ -457,6 +459,47 @@ function addMissingColumns(db: DatabaseSync, table: string, definitions: Record<
   }
 }
 
+function removeImportedClaudeTaskNotifications(db: DatabaseSync): void {
+  const candidates = db.prepare(`SELECT id,session_id AS sessionId,payload_json AS payloadJson
+    FROM events
+    WHERE type IN ('user_message','assistant_message')
+      AND json_valid(payload_json)
+      AND json_extract(payload_json,'$.imported')=1
+      AND json_extract(payload_json,'$.importSource.harnessId')='claude-code'`).all() as Array<{
+      id: string; sessionId: string; payloadJson: string;
+    }>;
+  const linkedRows = db.prepare(`SELECT role,origin,content
+    FROM external_session_messages WHERE session_id=? AND event_id=?`);
+  const detach = db.prepare(`UPDATE external_session_messages
+    SET origin='internal',body_synced=1,event_id=NULL
+    WHERE session_id=? AND event_id=?`);
+  const remove = db.prepare('DELETE FROM events WHERE id=?');
+
+  for (const candidate of candidates) {
+    let payload: {
+      content?: unknown;
+      importSource?: { harnessId?: unknown };
+    };
+    try {
+      payload = JSON.parse(candidate.payloadJson) as typeof payload;
+    } catch {
+      continue;
+    }
+    if (payload.importSource?.harnessId !== 'claude-code' ||
+        typeof payload.content !== 'string' ||
+        !isClaudeCodeInternalTranscriptMessage(payload.content)) continue;
+    const linked = linkedRows.all(candidate.sessionId, candidate.id) as Array<{
+      role: string; origin: string; content: string | null;
+    }>;
+    if (!linked.length || linked.some(row =>
+      row.origin !== 'imported' ||
+      typeof row.content !== 'string' ||
+      !isClaudeCodeInternalTranscriptMessage(row.content))) continue;
+    detach.run(candidate.sessionId, candidate.id);
+    remove.run(candidate.id);
+  }
+}
+
 export function migrate(db: DatabaseSync): void {
   db.exec('PRAGMA journal_size_limit=8388608; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
   try {
@@ -512,6 +555,7 @@ export function migrate(db: DatabaseSync): void {
       content: 'TEXT',
       body_synced: 'INTEGER NOT NULL DEFAULT 0',
       event_id: 'TEXT',
+      source_position: 'INTEGER',
     });
     addMissingColumns(db, 'external_session_scans', {
       complete: 'INTEGER NOT NULL DEFAULT 1',
@@ -522,6 +566,7 @@ export function migrate(db: DatabaseSync): void {
       // 不能证明对应的本地正文仍完整；升级后需与来源正文做一次保守核对。
       db.exec("UPDATE external_session_messages SET body_synced=CASE WHEN origin='imported' THEN 1 ELSE 0 END");
     }
+    removeImportedClaudeTaskNotifications(db);
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });
     addMissingColumns(db, 'session_queues', { workflow_count: 'INTEGER NOT NULL DEFAULT 0' });

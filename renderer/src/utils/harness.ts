@@ -18,6 +18,7 @@ import type {
   SceneType,
   WorkspaceKind
 } from "../types/contract.ts";
+import { isClaudeCodeInternalTranscriptMessage } from "../../../common/claude-transcript.ts";
 import { settleEndedTurnApprovals } from "./approvals.ts";
 import { settleEndedTurnTraces } from "./chatUi.ts";
 
@@ -920,6 +921,8 @@ export function projectEventsToChatEntries(
       const attachments = normalizeEventAttachments(p.attachments, attachedFiles);
       const imported = p.imported === true;
       const importSource = normalizeImportSource(p.importSource);
+      if (imported && importSource?.harnessId === "claude-code" &&
+          isClaudeCodeInternalTranscriptMessage(content)) continue;
       entries.push({
         id: ev.id,
         role: "user",
@@ -991,10 +994,13 @@ export function projectEventsToChatEntries(
     if (ev.type === "text_delta" || ev.type === "assistant_message" || ev.type === "message") {
       if (p.imported === true && ev.type === "assistant_message") {
         const importSource = normalizeImportSource(p.importSource);
+        const content = typeof p.content === "string" ? p.content : typeof p.text === "string" ? p.text : "";
+        if (importSource?.harnessId === "claude-code" &&
+            isClaudeCodeInternalTranscriptMessage(content)) continue;
         const importedEntry = {
           id: ev.id,
           role: "assistant",
-          content: typeof p.content === "string" ? p.content : typeof p.text === "string" ? p.text : "",
+          content,
           imported: true,
           ...(importSource ? { harnessId: importSource.harnessId, importSource } : {}),
           toolCalls: [],

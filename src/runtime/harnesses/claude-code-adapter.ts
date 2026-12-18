@@ -26,6 +26,7 @@ import {
   externalCwdAvailable, externalIsoTime, externalMessageKey, externalProfileIdentity, externalTextBlocks,
   externalHistoryRevision, normalizeExternalMessages,
 } from './external-sessions-util.ts';
+import { isClaudeCodeInternalTranscriptMessage } from '../../../common/claude-transcript.ts';
 
 type RunnerOptions = {
   cwd: string; prompt: string; model?: string; resume?: string; signal: AbortSignal; includePartialMessages: true;
@@ -235,7 +236,8 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
       if (!info) throw new ApiError(40401, 'Claude Code 会话不存在或已移动');
       const raw = await sdk.getSessionMessages(input.externalId);
       signal.throwIfAborted();
-      const visible = claudeMessages(raw, input.externalId, 0);
+      const visible = claudeMessages(raw, input.externalId, 0)
+        .filter(message => !isClaudeCodeInternalTranscriptMessage(message.content));
       const evidence = new Map((input.evidence.messages ?? []).map(message => [message.id, message.role]));
       const known = new Set(input.knownMessageIds);
       const local = visible.filter(message => evidence.get(message.id) === message.role);

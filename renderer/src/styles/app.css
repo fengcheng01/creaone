@@ -3210,8 +3210,18 @@ html[data-theme="dark"] .model-source-badge.builtin {
 }
 .external-import-shell {
   height: 100%;
-  display: grid;
-  grid-template-rows: auto auto auto auto minmax(0, 1fr) auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.external-import-header,
+.external-import-tabs,
+.external-import-search,
+.external-import-error,
+.external-import-notice,
+.external-import-footer {
+  flex: 0 0 auto;
 }
 .external-import-header {
   display: flex;
@@ -3288,6 +3298,7 @@ html[data-theme="dark"] .model-source-badge.builtin {
   background: var(--green-soft);
 }
 .external-import-body {
+  flex: 1 1 0;
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(280px, 0.85fr) minmax(0, 1.15fr);
@@ -3538,6 +3549,7 @@ html[data-theme="dark"] .model-source-badge.builtin {
   margin-top: 2px;
 }
 .external-import-footer {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3551,6 +3563,7 @@ html[data-theme="dark"] .model-source-badge.builtin {
   font-size: 11.5px;
 }
 .external-import-footer > div {
+  flex: 0 0 auto;
   display: flex;
   gap: 8px;
 }

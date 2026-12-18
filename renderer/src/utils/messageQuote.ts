@@ -215,23 +215,23 @@ export function parseMessageQuoteBlocks(content: string): ParsedMessageQuoteCont
 
   while (cursor < lines.length && lines[cursor].trim().length === 0) cursor += 1;
   while (cursor < lines.length && lines[cursor].trim() === MESSAGE_QUOTE_TITLE) {
-    cursor += 1;
+    let candidate = cursor + 1;
     let versioned = false;
-    if (cursor < lines.length && lines[cursor].trim() === MESSAGE_QUOTE_VERSION_LINE) {
+    if (candidate < lines.length && lines[candidate].trim() === MESSAGE_QUOTE_VERSION_LINE) {
       versioned = true;
-      cursor += 1;
+      candidate += 1;
     }
     let truncated = false;
-    if (cursor < lines.length && lines[cursor].trim() === MESSAGE_QUOTE_METADATA_LINE) {
+    if (candidate < lines.length && lines[candidate].trim() === MESSAGE_QUOTE_METADATA_LINE) {
       truncated = true;
-      cursor += 1;
+      candidate += 1;
     }
-    if (cursor < lines.length && lines[cursor].trim() === ">") cursor += 1;
+    if (candidate < lines.length && lines[candidate].trim() === ">") candidate += 1;
     const quotedLines: string[] = [];
-    while (cursor < lines.length && lines[cursor].startsWith(">")) {
-      const line = lines[cursor];
+    while (candidate < lines.length && lines[candidate].startsWith(">")) {
+      const line = lines[candidate];
       quotedLines.push(line === ">" ? "" : line.startsWith("> ") ? line.slice(2) : line.slice(1));
-      cursor += 1;
+      candidate += 1;
     }
     while (quotedLines.at(-1) === "") quotedLines.pop();
     // 未带版本且没有明确截断元数据的旧引用一律按原始正文解析。旧版截断标记
@@ -242,6 +242,7 @@ export function parseMessageQuoteBlocks(content: string): ParsedMessageQuoteCont
       .trim();
     if (!text) break;
     quotes.push({ text, truncated });
+    cursor = candidate;
 
     let lookahead = cursor;
     while (lookahead < lines.length && lines[lookahead].trim().length === 0) lookahead += 1;

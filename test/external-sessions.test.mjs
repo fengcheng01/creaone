@@ -270,6 +270,228 @@ const baseMessages = [
   { id: 'm2', role: 'assistant', content: '已经检查完成', createdAt: '2026-12-16T08:02:00.000Z' },
 ];
 
+const claudeTaskNotification = `<task-notification>
+<task-id>task-1</task-id>
+<tool-use-id>tool-1</tool-use-id>
+<output-file>C:\\Temp\\task-1.output</output-file>
+<status>completed</status>
+<summary>Background command completed</summary>
+</task-notification>`;
+
+test('Claude 内部任务通知保留来源核对，但不进入可见聊天和导入计数', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-claude-internal-import-'));
+  const cwd = mkdtempSync(join(tmpdir(), 'creaone-claude-internal-cwd-'));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  const store = new Store(home);
+  try {
+    const workspace = store.createWorkspace({ name: 'Claude 导入', kind: 'coding', rootPath: cwd });
+    const imported = store.importExternalSession({
+      sourceHarness: 'claude-code',
+      profileKey,
+      externalId: 'claude-source-1',
+      sourceCwd: realpathSync.native(cwd),
+      sourceRevision: 'claude-revision-1',
+      complete: true,
+      mode: 'history',
+      title: 'Claude 导入',
+      permissionMode: 'standard',
+      sourceUpdatedAt: '2026-12-17T08:00:00.000Z',
+      workspaceId: workspace.id,
+      receiverVersion: 0,
+      messages: [
+        { id: 'u1', role: 'user', content: '请修复这个问题', createdAt: '2026-12-17T08:01:00.000Z' },
+        { id: 'n1', role: 'user', content: claudeTaskNotification, createdAt: '2026-12-17T08:02:00.000Z' },
+        { id: 'n2', role: 'assistant', content: claudeTaskNotification, createdAt: '2026-12-17T08:03:00.000Z' },
+        { id: 'a1', role: 'assistant', content: '已经修复并验证', createdAt: '2026-12-17T08:04:00.000Z' },
+      ],
+    });
+    assert.equal(imported.importedMessages, 2);
+    assert.equal(imported.totalImported, 2);
+    assert.deepEqual(store.events(imported.sessionId).map(event => event.payload.content), [
+      '请修复这个问题',
+      '已经修复并验证',
+    ]);
+    const records = store.externalSessionMessageRecords(imported.sessionId);
+    assert.equal(records.get('n1')?.origin, 'internal');
+    assert.equal(records.get('n1')?.bodySynced, true);
+    assert.equal(records.get('n1')?.eventId, undefined);
+    assert.equal(records.get('n2')?.origin, 'internal');
+    assert.equal(records.get('n2')?.eventId, undefined);
+  } finally {
+    store.close();
+  }
+});
+
+test('Claude 导入预览不显示内部任务通知', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-claude-internal-preview-'));
+  const cwd = mkdtempSync(join(tmpdir(), 'creaone-claude-internal-preview-cwd-'));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  const store = new Store(home);
+  try {
+    const summary = {
+      harnessId: 'claude-code',
+      profileKey,
+      externalId: 'claude-preview',
+      title: 'Claude 预览',
+      cwd: realpathSync.native(cwd),
+      cwdAvailable: true,
+      source: 'Claude Code',
+      updatedAt: '2026-12-17T08:00:00.000Z',
+      active: null,
+    };
+    const source = {
+      harnessId: 'claude-code',
+      async read() {
+        return {
+          summary,
+          profileLabel: 'Claude Code（预览测试）',
+          sourceRevision: 'claude-preview-revision',
+          messages: [
+            { id: 'u1', role: 'user', content: '请检查问题' },
+            { id: 'n1', role: 'user', content: claudeTaskNotification },
+            { id: 'a1', role: 'assistant', content: '检查完成' },
+          ],
+        };
+      },
+    };
+    const sessions = new ExternalSessions({
+      store,
+      registry: { get: () => ({ externalSessions: source }) },
+      signal: new AbortController().signal,
+    });
+    const preview = await sessions.preview({
+      harnessId: 'claude-code',
+      profileKey,
+      externalId: 'claude-preview',
+    });
+    assert.deepEqual(preview.messages.map(message => message.content), ['请检查问题', '检查完成']);
+  } finally {
+    store.close();
+  }
+});
+
+test('Claude 内部任务通知不占用可见消息的导入额度', { timeout: 30000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-claude-internal-capacity-'));
+  const cwd = mkdtempSync(join(tmpdir(), 'creaone-claude-internal-capacity-cwd-'));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  const store = new Store(home);
+  try {
+    const workspace = store.createWorkspace({ name: 'Claude 额度', kind: 'coding', rootPath: cwd });
+    const summary = {
+      harnessId: 'claude-code',
+      profileKey,
+      externalId: 'claude-capacity',
+      title: 'Claude 额度',
+      cwd: realpathSync.native(cwd),
+      cwdAvailable: true,
+      source: 'Claude Code',
+      updatedAt: '2026-12-17T08:00:00.000Z',
+      active: null,
+    };
+    const messages = [
+      ...Array.from({ length: 2001 }, (_, index) => ({
+        id: `internal-${index}`,
+        role: index % 2 ? 'assistant' : 'user',
+        content: claudeTaskNotification.replaceAll('task-1', `task-${index}`),
+      })),
+      { id: 'u-last', role: 'user', content: '尾部的真实问题' },
+      { id: 'a-last', role: 'assistant', content: '尾部的真实回答' },
+    ];
+    const source = {
+      harnessId: 'claude-code',
+      async read(_config, input) {
+        const offset = input.cursor ? Number(input.cursor) : 0;
+        const page = messages.slice(offset, offset + input.limit);
+        const next = offset + page.length;
+        return {
+          summary,
+          profileLabel: 'Claude Code（额度测试）',
+          sourceRevision: 'claude-capacity-revision',
+          messages: page,
+          ...(next < messages.length ? { nextCursor: String(next) } : {}),
+        };
+      },
+    };
+    const sessions = new ExternalSessions({
+      store,
+      registry: { get: () => ({ externalSessions: source }) },
+      signal: new AbortController().signal,
+    });
+    const imported = await sessions.import({
+      harnessId: 'claude-code',
+      profileKey,
+      externalId: 'claude-capacity',
+      mode: 'history',
+      workspaceId: workspace.id,
+    });
+    assert.equal(imported.importedMessages, 2);
+    assert.deepEqual(
+      store.events(imported.session.id).map(event => event.payload.content),
+      ['尾部的真实问题', '尾部的真实回答'],
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test('旧版已导入的 Claude 任务通知升级后从聊天事件移除并保留来源记录', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-claude-internal-upgrade-'));
+  const cwd = mkdtempSync(join(tmpdir(), 'creaone-claude-internal-upgrade-cwd-'));
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  const initial = new Store(home);
+  let sessionId;
+  let internalEventId;
+  let normalEventId;
+  try {
+    const workspace = initial.createWorkspace({ name: '升级测试', kind: 'coding', rootPath: cwd });
+    const session = initial.createSession({ workspaceId: workspace.id, title: '升级测试' });
+    sessionId = session.id;
+    const importSource = {
+      harnessId: 'claude-code', profileKey, externalId: 'legacy-claude',
+      sourceItemId: 'legacy-internal',
+    };
+    internalEventId = initial.append(sessionId, 'user', 'user_message', {
+      content: claudeTaskNotification, imported: true, importSource,
+    });
+    normalEventId = initial.append(sessionId, 'assistant', 'assistant_message', {
+      content: `解释如下：\n${claudeTaskNotification}`, imported: true,
+      importSource: { ...importSource, sourceItemId: 'legacy-normal' },
+    });
+    const insert = initial.db.prepare(`INSERT INTO external_session_messages
+      (session_id,source_item_id,role,origin,content,body_synced,event_id)
+      VALUES (?,?,?,?,?,1,?)`);
+    insert.run(sessionId, 'legacy-internal', 'user', 'imported', claudeTaskNotification, internalEventId);
+    insert.run(sessionId, 'legacy-normal', 'assistant', 'imported',
+      `解释如下：\n${claudeTaskNotification}`, normalEventId);
+  } finally {
+    initial.close();
+  }
+
+  const upgraded = new Store(home);
+  try {
+    assert.deepEqual(upgraded.events(sessionId).map(event => event.id), [normalEventId]);
+    const internal = upgraded.externalSessionMessageRecords(sessionId).get('legacy-internal');
+    assert.equal(internal?.origin, 'internal');
+    assert.equal(internal?.eventId, undefined);
+    assert.equal(internal?.content, claudeTaskNotification);
+    assert.equal(upgraded.externalSessionMessageRecords(sessionId).get('legacy-normal')?.eventId, normalEventId);
+  } finally {
+    upgraded.close();
+  }
+});
+
 test('旧库来源消息表升级后保留已导入与本地续聊记录，不重复导入旧消息', t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-external-session-migration-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -2178,4 +2400,125 @@ test('受可靠版本保护的长会话分批同步复用已核对前缀，五�
   assert.equal(repeated.data.importedMessages, 0);
   assert.equal(repeated.data.resumeBound, true);
   assert.equal(source.state.readCalls, 105);
+});
+
+async function recoveryFixture(t) {
+  const f = await fixture(t, [
+    { id: 'm1', role: 'user', content: '先检查项目', createdAt: '2026-12-16T08:01:00.000Z' },
+    { id: 'm2', role: 'assistant', content: '已经检查完成', createdAt: '2026-12-16T08:02:00.000Z' },
+  ]);
+  const sync = () => f.request('/external-sessions/import', 'POST', {
+    harnessId: 'codex', profileKey, externalId: 'source-thread-1',
+    mode: 'resume', createWorkspace: true,
+  });
+  const first = await sync();
+  assert.equal(first.code, 0, first.message);
+  const path = '/sessions/' + first.data.session.id;
+  const history = async () => (await f.request(path + '/history')).data.events;
+  const send = async (content, answer) => {
+    f.source.state.streamText = f.source.state.replyText = answer;
+    const response = await f.request(path + '/messages', 'POST', { content });
+    assert.equal(response.code, 0, response.message);
+    for (let attempt = 0; attempt < 200; attempt++) {
+      if ((await history()).some(event => event.type === 'turn_completed' &&
+          event.payload.turnId === response.data.turnId)) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('未完成本轮发送');
+  };
+  f.source.state.recordRunMessages = true;
+  return { ...f, sync, send, history };
+}
+
+test('旧库重复提问有歧义时同时隔离该轮回答，同步和重启后不串轮', { timeout: 30000 }, async t => {
+  const f = await recoveryFixture(t);
+  await f.send('第一问', '第一答');
+  await f.send('继续', '第二答');
+  await f.send('继续', '第三答');
+  const answers = async () => (await f.history())
+    .filter(event => event.type === 'assistant_message')
+    .map(event => [event.payload.content, event.payload.turnId]);
+  const before = await answers();
+
+  await f.stop();
+  downgradeExternalSessionMessages(f.home);
+  await f.start();
+  const synchronized = await f.sync();
+  assert.equal(synchronized.code, 0, synchronized.message);
+  assert.equal(synchronized.data.resumeBound, false);
+  assert.match(synchronized.data.warnings.join('\n'), /无法可靠判断对应关系/u);
+  assert.doesNotMatch(synchronized.data.warnings.join('\n'), /达到导入上限/u);
+  assert.deepEqual(await answers(), before);
+
+  assert.equal((await f.sync()).code, 0);
+  assert.deepEqual(await answers(), before);
+  await f.restart();
+  assert.deepEqual(await answers(), before);
+});
+
+test('旧库带系统前缀的重复提问同样不会跨轮复制回答', { timeout: 30000 }, async t => {
+  const f = await recoveryFixture(t);
+  f.source.state.promptPrefix = 'Codex 系统提示\n\n只在当前线程生效的规则';
+  await f.send('第一问', '第一答');
+  await f.send('继续', '第二答');
+  await f.send('继续', '第三答');
+  const answers = async () => (await f.history())
+    .filter(event => event.type === 'assistant_message')
+    .map(event => [event.payload.content, event.payload.turnId]);
+  const before = await answers();
+
+  await f.stop();
+  downgradeExternalSessionMessages(f.home);
+  await f.start();
+  const synchronized = await f.sync();
+  assert.equal(synchronized.code, 0, synchronized.message);
+  assert.match(synchronized.data.warnings.join('\n'), /无法可靠判断对应关系/u);
+  assert.deepEqual(await answers(), before);
+});
+
+test('同步补入中间整轮历史后按来源位置展示，并能连续续聊和重启', { timeout: 30000 }, async t => {
+  const f = await recoveryFixture(t);
+  await f.send('第三问', '第三答');
+  f.source.state.messages.splice(2, 0,
+    { id: 'q2', role: 'user', content: '第二问' },
+    { id: 'a2', role: 'assistant', content: '第二答' });
+  f.source.state.revision = 'recovered-middle-turn';
+  const synchronized = await f.sync();
+  assert.equal(synchronized.code, 0, synchronized.message);
+  assert.equal(synchronized.data.resumeBound, true);
+
+  const visible = async () => (await f.history())
+    .filter(event => event.type === 'user_message' || event.type === 'assistant_message')
+    .map(event => event.payload.content);
+  assert.deepEqual(await visible(), [
+    '先检查项目', '已经检查完成', '第二问', '第二答', '第三问', '第三答',
+  ]);
+
+  await f.send('第四问', '第四答');
+  await f.restart();
+  await f.send('第五问', '第五答');
+  assert.equal((await f.sync()).code, 0);
+});
+
+test('同步补入中间缺失回答时保留本轮归属，后续发送顺序校验仍通过', { timeout: 30000 }, async t => {
+  const f = await recoveryFixture(t);
+  await f.send('第三问', '第三答');
+  f.source.state.messages.splice(2, 0,
+    { id: 'middle-answer', role: 'assistant', content: '补回的中间回答' });
+  f.source.state.revision = 'recovered-middle-answer';
+  const synchronized = await f.sync();
+  assert.equal(synchronized.code, 0, synchronized.message);
+  assert.equal(synchronized.data.importedMessages, 1);
+
+  const visible = await f.history();
+  const contents = visible
+    .filter(event => event.type === 'user_message' || event.type === 'assistant_message')
+    .map(event => event.payload.content);
+  assert.deepEqual(contents, [
+    '先检查项目', '已经检查完成', '补回的中间回答', '第三问', '第三答',
+  ]);
+  await f.send('第四问', '第四答');
+  await f.restart();
+  await f.send('第五问', '第五答');
+  assert.equal((await f.sync()).code, 0);
 });

@@ -186,6 +186,67 @@ test('Chat 协议桥接拒绝声称工具调用却没有工具块的响应，并
   assert.match(streaming, /event: message_stop/u);
 });
 
+test('Chat 流式桥接显式拒绝非法工具参数类型，保留空对象和分片参数', async () => {
+  for (const invalid of [42, false, []]) {
+    for (const mode of ['tool_calls', 'function_call']) {
+      const frames = [];
+      const chunk = mode === 'tool_calls'
+        ? {
+            choices: [{
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: 'call-invalid',
+                  type: 'function',
+                  function: { name: 'read_file', arguments: invalid },
+                }],
+              },
+              finish_reason: 'tool_calls',
+            }],
+          }
+        : {
+            choices: [{
+              delta: {
+                function_call: { name: 'read_file', arguments: invalid },
+              },
+              finish_reason: 'function_call',
+            }],
+          };
+      await assert.rejects(async () => {
+        for await (const frame of anthropicSseFromChatResponse(
+          chatStream(chunk, '[DONE]'),
+          'bridge-model',
+          new AbortController().signal,
+          64 * 1024,
+        )) {
+          frames.push(frame);
+        }
+      }, /工具参数格式无效/u);
+      assert.equal(frames.some(frame => frame.includes('event: message_stop')), false);
+    }
+  }
+
+  const emptyObject = await translatedFrames(chatStream(
+    {
+      choices: [{
+        delta: {
+          tool_calls: [{
+            index: 0,
+            id: 'call-empty',
+            type: 'function',
+            function: { name: 'list_files', arguments: {} },
+          }],
+        },
+        finish_reason: 'tool_calls',
+      }],
+    },
+    '[DONE]',
+  ));
+  assert.match(emptyObject, /"partial_json":"\{\}"/u);
+  assert.match(emptyObject, /"stop_reason":"tool_use"/u);
+  assert.match(emptyObject, /event: message_stop/u);
+});
+
 test('本机模型转发把空完成和内容过滤作为流式错误交给 Claude Code', async t => {
   const upstreamBodies = [
     'data: [DONE]\n\n',

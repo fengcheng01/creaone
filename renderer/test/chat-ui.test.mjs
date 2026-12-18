@@ -310,3 +310,31 @@ test("外部导入消息保留来源且不会合并成正在流式回复的助�
   assert.equal(entries.slice(1).some((entry) => entry.isStreaming), false);
   assert.equal(entries.slice(1).some((entry) => entry.turnId), false);
 });
+
+test("Claude Code 导入历史隐藏内部任务通知，但保留普通人话和标签讨论", async () => {
+  const { projectEventsToChatEntries } = await import("../src/utils/harness.ts");
+  const notification = `<task-notification>
+<task-id>task-1</task-id>
+<status>completed</status>
+<summary>Background command completed</summary>
+</task-notification>`;
+  const source = {
+    harnessId: "claude-code",
+    profileKey: "b".repeat(32),
+    externalId: "claude-session-1",
+    sourceItemId: "notification-1"
+  };
+  const events = [
+    { id: "u1", seq: 1, role: "user", type: "user_message", payload: { content: "修复这个问题", imported: true, importSource: source }, createdAt: "2026-12-16T08:00:00Z" },
+    { id: "n1", seq: 2, role: "user", type: "user_message", payload: { content: notification, imported: true, importSource: source }, createdAt: "2026-12-16T08:01:00Z" },
+    { id: "n2", seq: 3, role: "assistant", type: "assistant_message", payload: { content: notification, imported: true, importSource: source }, createdAt: "2026-12-16T08:02:00Z" },
+    { id: "a1", seq: 4, role: "assistant", type: "assistant_message", payload: { content: "已经修复并完成验证", imported: true, importSource: source }, createdAt: "2026-12-16T08:03:00Z" },
+    { id: "u2", seq: 5, role: "user", type: "user_message", payload: { content: "请解释 <task-notification> 标签", imported: true, importSource: source }, createdAt: "2026-12-16T08:04:00Z" }
+  ];
+  const entries = projectEventsToChatEntries(events, []);
+  assert.deepEqual(entries.map((entry) => entry.content), [
+    "修复这个问题",
+    "已经修复并完成验证",
+    "请解释 <task-notification> 标签"
+  ]);
+});

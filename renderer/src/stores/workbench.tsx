@@ -3045,19 +3045,22 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }));
         await loadSessionDetail(session.id);
         const count = result.createdSession ? result.totalImported : result.importedMessages;
-        pushToast(
-          result.truncated
-            ? input.mode === "resume"
+        const pauseWarning = result.warnings.find((warning) =>
+          /无法可靠判断对应关系|缺少可核实/u.test(warning));
+        const message = result.truncated
+          ? pauseWarning ?? (
+            input.mode === "resume"
               ? `已导入 ${count} 条消息；历史尚未完整，原线程暂未绑定，请再次导入剩余内容`
               : `已导入 ${count} 条消息，仍有后续历史可再次导入`
-            : result.createdSession
-              ? `已导入 ${count} 条可见历史${result.resumeBound ? "，并绑定原线程" : ""}`
-              : result.importedMessages
-                ? `已补充 ${result.importedMessages} 条新消息`
-                : input.mode === "resume" && result.resumeBound
-                  ? "来源会话没有新增消息，原线程续接已恢复"
-                  : "来源会话没有新增消息"
-        );
+          )
+          : result.createdSession
+            ? `已导入 ${count} 条可见历史${result.resumeBound ? "，并绑定原线程" : ""}`
+            : result.importedMessages
+              ? `已补充 ${result.importedMessages} 条新消息`
+              : input.mode === "resume" && result.resumeBound
+                ? "来源会话没有新增消息，原线程续接已恢复"
+                : "来源会话没有新增消息";
+        pushToast(message, pauseWarning ? "error" : "info");
         return result;
       } catch (err) {
         pushToast(err instanceof Error ? err.message : "导入 Agent 会话失败", "error");

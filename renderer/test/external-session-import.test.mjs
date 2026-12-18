@@ -45,3 +45,10 @@ test("等待引擎刷新时切换会话，不会把 A 的乐观消息追加到 B
     /if \(!options\?\.queue && activeSessionIdRef\.current === targetSessionId\) setChatEntries/u,
   );
 });
+
+test("导入窗口的可选提示不会挤掉内容区或底栏按钮", () => {
+  const css = readFileSync(new URL("../src/styles/app.css", import.meta.url), "utf8");
+  assert.match(css, /\.external-import-shell\s*\{[\s\S]*?display:\s*flex;[\s\S]*?flex-direction:\s*column;/u);
+  assert.match(css, /\.external-import-body\s*\{[\s\S]*?flex:\s*1 1 0;[\s\S]*?min-height:\s*0;/u);
+  assert.match(css, /\.external-import-footer\s*\{[\s\S]*?flex:\s*0 0 auto;/u);
+});

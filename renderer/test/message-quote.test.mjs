@@ -243,6 +243,42 @@ test("普通消息不改变正文，单独引用也可生成有效消息", () =>
   });
 });
 
+test("引用后的正文首行与引用标题同名时完整保留，编辑重发不丢行", () => {
+  const content = [
+    "> 引用 Agent 回复",
+    "> <!-- creaone-quote:v1 -->",
+    ">",
+    "> a",
+    "",
+    "> 引用 Agent 回复",
+    "我的问题",
+  ].join("\n");
+  const parsed = parseMessageQuoteBlocks(content);
+  assert.deepEqual(parsed.quotes, [{ text: "a", truncated: false }]);
+  assert.equal(parsed.body, "> 引用 Agent 回复\n我的问题");
+  assert.deepEqual(parseMessageQuoteBlocks(
+    composeMessageWithQuotes(parsed.body, parsed.quotes),
+  ), parsed);
+
+  const plain = "> 引用 Agent 回复\n这不是引用内容";
+  assert.deepEqual(parseMessageQuoteBlocks(plain), {
+    quotes: [],
+    body: plain,
+  });
+
+  const contiguous = composeMessageWithQuotes("追问", [
+    { text: "第一段", truncated: false },
+    { text: "第二段", truncated: false },
+  ]);
+  assert.deepEqual(parseMessageQuoteBlocks(contiguous), {
+    quotes: [
+      { text: "第一段", truncated: false },
+      { text: "第二段", truncated: false },
+    ],
+    body: "追问",
+  });
+});
+
 test("结构化引用限制数量和总长度，并始终保留追问空间", () => {
   const existing = Array.from({ length: DRAFT_MAX_COMPOSER_REPLY_QUOTES }, (_, index) => ({
     text: `引用 ${index}`,

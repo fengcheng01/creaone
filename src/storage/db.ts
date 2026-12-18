@@ -23,6 +23,7 @@ import {
   taskHistoryTrendLayout, taskIssueLabels, type TaskHistoryCursor,
 } from '../../common/task-history.ts';
 import { WORKFLOW_INTERRUPTED_MESSAGE } from '../../common/workflow-recovery.ts';
+import { isClaudeCodeInternalTranscriptMessage } from '../../common/claude-transcript.ts';
 import { DISCOVERED_CTX_TTL_MS, isContextWindowSource, normalizeContextWindowTokens } from '../shared/context-window.ts';
 import { DEFAULT_ORCHESTRATION_PROFILE, mapOrchestrationRoles, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../shared/orchestration-profile.ts';
 import { createBuiltinWorkflowGraph, extractProfilePatchFromGraph, syncGraphWithProfile, validateWorkflowGraph } from '../shared/workflow-graph.ts';
@@ -180,6 +181,7 @@ export interface ImportExternalSessionInput {
   workspaceId?: string;
   newWorkspace?: { name: string; rootPath: string };
   messages: ExternalSessionMessage[];
+  sourcePositions?: ReadonlyMap<string, number>;
   repairEventIds?: string[];
   receiverVersion: number;
   routeId?: string;
@@ -207,9 +209,11 @@ export interface ExternalSessionMessageRecord {
   id: string;
   role: 'user' | 'assistant';
   content: string;
-  origin: 'imported' | 'local';
+  origin: 'imported' | 'local' | 'internal';
   bodySynced: boolean;
   eventId?: string;
+  sourcePosition?: number;
+  eventSeq?: number;
 }
 export interface ExternalSessionLocalTurn {
   userEventId: string;
@@ -571,10 +575,14 @@ export class Store extends DatabaseConnection {
 
   externalSessionMessageRecords(sessionId: string): Map<string, ExternalSessionMessageRecord> {
     const rows = this.all<{
-      id: string; role: 'user' | 'assistant'; content: string | null; origin: 'imported' | 'local';
-      bodySynced: number; eventId: string | null;
-    }>(`SELECT source_item_id AS id,role,content,origin,body_synced AS bodySynced,event_id AS eventId
-      FROM external_session_messages WHERE session_id=? ORDER BY rowid`, sessionId);
+      id: string; role: 'user' | 'assistant'; content: string | null; origin: 'imported' | 'local' | 'internal';
+      bodySynced: number; eventId: string | null; sourcePosition: number | null; eventSeq: number | null;
+    }>(`SELECT m.source_item_id AS id,m.role,m.content,m.origin,m.body_synced AS bodySynced,
+        m.event_id AS eventId,m.source_position AS sourcePosition,e.seq AS eventSeq
+      FROM external_session_messages m
+      LEFT JOIN events e ON e.id=m.event_id AND e.session_id=m.session_id
+      WHERE m.session_id=?
+      ORDER BY m.source_position IS NULL,m.source_position,m.rowid`, sessionId);
     return new Map(rows.map(row => [row.id, {
       id: row.id,
       role: row.role,
@@ -582,6 +590,8 @@ export class Store extends DatabaseConnection {
       origin: row.origin,
       bodySynced: row.bodySynced === 1,
       ...(row.eventId ? { eventId: row.eventId } : {}),
+      ...(row.sourcePosition !== null ? { sourcePosition: Number(row.sourcePosition) } : {}),
+      ...(row.eventSeq !== null ? { eventSeq: Number(row.eventSeq) } : {}),
     }]));
   }
 
@@ -653,6 +663,25 @@ export class Store extends DatabaseConnection {
       scan.messages.forEach((message, position) => insert.run(
         harness, profileKey, externalId, position, message.id, message.role, message.content,
         message.turnKey ?? null, message.createdAt ?? null));
+      // 已在本地登记的消息可能在扫描缓存更新前追加。扫描核对通过后，把持久化
+      // 来源位置推进到本次可信顺序；校验旧顺序发生在调用这里之前。
+      this.run(`UPDATE external_session_messages AS m
+        SET source_position=(
+          SELECT s.position FROM external_session_scan_items AS s
+          WHERE s.source_harness=? AND s.source_profile_key=? AND s.source_external_id=?
+            AND s.source_item_id=m.source_item_id
+        )
+        WHERE m.session_id=(
+          SELECT i.session_id FROM external_session_imports AS i
+          WHERE i.source_harness=? AND i.source_profile_key=? AND i.source_external_id=?
+        )
+          AND EXISTS (
+            SELECT 1 FROM external_session_scan_items AS s
+            WHERE s.source_harness=? AND s.source_profile_key=? AND s.source_external_id=?
+              AND s.source_item_id=m.source_item_id
+          )`,
+      harness, profileKey, externalId, harness, profileKey, externalId,
+      harness, profileKey, externalId);
     });
   }
 
@@ -708,6 +737,68 @@ export class Store extends DatabaseConnection {
     return ((previous?.seq ?? user.seq) + next.seq) / 2;
   }
 
+  /**
+   * 给按来源位置补入的可见消息分配事件序号。优先落在前后已映射事件之间；
+   * 只有一侧锚点时向对应方向延伸。无法得到唯一有序序号时停止写入，避免
+   * 静默把历史插到错误的轮次里。
+   */
+  private importedSourceEventSequence(
+    harness: ExternalSessionHarness,
+    profileKey: string,
+    externalId: string,
+    sourceMessageId: string,
+    sessionId: string,
+    knownPosition?: number,
+  ) {
+    const current = knownPosition === undefined
+      ? this.get<{ position: number }>(
+        `SELECT position FROM external_session_scan_items
+         WHERE source_harness=? AND source_profile_key=? AND source_external_id=? AND source_item_id=?`,
+        harness, profileKey, externalId, sourceMessageId,
+      )
+      : { position: knownPosition };
+    if (!current) {
+      return Number(this.get<{ seq: number }>(
+        'SELECT coalesce(max(seq),0) AS seq FROM events WHERE session_id=?', sessionId)?.seq ?? 0) + 1;
+    }
+    const mapped = (operator: '<' | '>') => this.get<{ seq: number | null }>(
+      `SELECT ${operator === '<' ? 'max' : 'min'}(e.seq) AS seq
+       FROM external_session_scan_items AS s
+       JOIN external_session_messages AS m
+         ON m.session_id=? AND m.source_item_id=s.source_item_id
+       JOIN events AS e ON e.id=m.event_id AND e.session_id=m.session_id
+       WHERE s.source_harness=? AND s.source_profile_key=? AND s.source_external_id=?
+         AND s.position ${operator} ?`,
+      sessionId, harness, profileKey, externalId, current.position,
+    )?.seq;
+    const previous = mapped('<');
+    const next = mapped('>');
+    const used = (seq: number) => Boolean(this.get<{ found: number }>(
+      'SELECT 1 AS found FROM events WHERE session_id=? AND seq=? LIMIT 1', sessionId, seq));
+    if (previous !== null && previous !== undefined && next !== null && next !== undefined) {
+      let candidate = (Number(previous) + Number(next)) / 2;
+      for (let attempt = 0; attempt < 24; attempt++) {
+        if (!(candidate > Number(previous) && candidate < Number(next))) break;
+        if (!used(candidate)) return candidate;
+        candidate = (candidate + Number(next)) / 2;
+      }
+      throw new ApiError(40901, '来源历史中间位置缺少可用的时间线编号，已暂停写入并保留现有事件');
+    }
+    if (next !== null && next !== undefined) {
+      let candidate = Number(next) / 2;
+      for (let attempt = 0; attempt < 24 && candidate < Number(next); attempt++) {
+        if (!used(candidate)) return candidate;
+        candidate /= 2;
+      }
+      candidate = Number(next) - 1;
+      while (used(candidate)) candidate -= 1;
+      return candidate;
+    }
+    const maximum = Number(this.get<{ seq: number }>(
+      'SELECT coalesce(max(seq),0) AS seq FROM events WHERE session_id=?', sessionId)?.seq ?? 0);
+    return Math.max(maximum, previous ?? maximum) + 1;
+  }
+
   private externalSessionSourceUserEvent(
     harness: ExternalSessionHarness,
     profileKey: string,
@@ -721,15 +812,20 @@ export class Store extends DatabaseConnection {
       harness, profileKey, externalId, sourceMessageId,
     );
     if (!current) return undefined;
+    // 只允许沿最近的前一个来源用户消息确认所属轮次。该用户尚未绑定或归属
+    // 有歧义时必须停止，不能越过它把回答挂到更早的一轮。
+    const sourceUser = this.get<{ id: string }>(
+      `SELECT source_item_id AS id FROM external_session_scan_items
+       WHERE source_harness=? AND source_profile_key=? AND source_external_id=?
+         AND role='user' AND position<?
+       ORDER BY position DESC LIMIT 1`,
+      harness, profileKey, externalId, current.position,
+    );
+    if (!sourceUser) return undefined;
     return this.get<{ eventId: string }>(
-      `SELECT m.event_id AS eventId
-       FROM external_session_scan_items s
-       JOIN external_session_messages m ON m.session_id=?
-        AND m.source_item_id=s.source_item_id
-       WHERE s.source_harness=? AND s.source_profile_key=? AND s.source_external_id=?
-         AND s.position<? AND s.role='user' AND m.event_id IS NOT NULL
-       ORDER BY s.position DESC LIMIT 1`,
-      sessionId, harness, profileKey, externalId, current.position,
+      `SELECT event_id AS eventId FROM external_session_messages
+       WHERE session_id=? AND source_item_id=? AND event_id IS NOT NULL`,
+      sessionId, sourceUser.id,
     )?.eventId;
   }
 
@@ -815,6 +911,12 @@ export class Store extends DatabaseConnection {
         sessionId, local.userEventId, sourceIsComplete ? combinedAssistant : assistantContent) : undefined)
       : local.assistantEventId;
     this.transaction(() => {
+      const positionState = this.get<{ count: number; maximum: number | null }>(
+        `SELECT count(source_position) AS count,max(source_position) AS maximum
+         FROM external_session_messages WHERE session_id=?`, sessionId);
+      let nextSourcePosition = Number(positionState?.count ?? 0) > 0 &&
+        positionState?.maximum !== null && positionState?.maximum !== undefined
+        ? Number(positionState!.maximum) + 1 : null;
       if (mappedAssistantEvent && sourceIsComplete && combinedAssistant) {
         this.updateAssistantEvent(mappedAssistantEvent, combinedAssistant);
       } else if (!mappedAssistantEvent && sourceIsComplete && assistantMessages.length) {
@@ -828,6 +930,8 @@ export class Store extends DatabaseConnection {
         const isMappedAssistant = assistantMessages.includes(message);
         const eventId = isMappedUser ? local.userEventId : isMappedAssistant ? mappedAssistantEvent : undefined;
         const bodySynced = isMappedUser || isMappedAssistant && assistantComplete && Boolean(mappedAssistantEvent);
+        const sourcePosition = nextSourcePosition;
+        if (nextSourcePosition !== null) nextSourcePosition += 1;
         const existing = this.get<{ bodySynced: number; origin: string }>(`SELECT body_synced AS bodySynced,origin
           FROM external_session_messages WHERE session_id=? AND source_item_id=?`, sessionId, message.id);
         if (existing?.bodySynced === 1) {
@@ -838,14 +942,15 @@ export class Store extends DatabaseConnection {
           continue;
         }
         this.run(`INSERT INTO external_session_messages
-          (session_id,source_item_id,role,created_at,origin,content,body_synced,event_id)
-          VALUES (?,?,?,?,?,?,?,?)
+          (session_id,source_item_id,role,created_at,origin,content,body_synced,event_id,source_position)
+          VALUES (?,?,?,?,?,?,?,?,?)
           ON CONFLICT(session_id,source_item_id) DO UPDATE SET
             role=excluded.role,created_at=coalesce(excluded.created_at,created_at),
             content=excluded.content,body_synced=excluded.body_synced,
-            event_id=coalesce(excluded.event_id,event_id)`,
+            event_id=coalesce(excluded.event_id,event_id),
+            source_position=coalesce(excluded.source_position,source_position)`,
         sessionId, message.id, message.role, createdAt, 'local', message.content.trim(), Number(bodySynced),
-        eventId ?? null);
+        eventId ?? null, sourcePosition);
       }
       if (sourceRevision) this.updateExternalSessionRevision(sessionId, sourceRevision, sourceCwd);
     });
@@ -957,6 +1062,20 @@ export class Store extends DatabaseConnection {
 
       let seq = Number(this.get<{ seq: number }>(
         'SELECT coalesce(max(seq),0) AS seq FROM events WHERE session_id=?', sessionId)?.seq ?? 0);
+      const sourcePositions = input.sourcePositions ?? new Map<string, number>(this.all<{ id: string; position: number }>(
+        `SELECT source_item_id AS id,position FROM external_session_scan_items
+         WHERE source_harness=? AND source_profile_key=? AND source_external_id=?`,
+        input.sourceHarness, input.profileKey, input.externalId,
+      ).map(row => [row.id, row.position] as const));
+      let appendAfterPosition = this.get<{ position: number | null }>(
+        `SELECT max(s.position) AS position
+         FROM external_session_scan_items AS s
+         JOIN external_session_messages AS m
+           ON m.session_id=? AND m.source_item_id=s.source_item_id
+         JOIN events AS e ON e.id=m.event_id AND e.session_id=m.session_id
+         WHERE s.source_harness=? AND s.source_profile_key=? AND s.source_external_id=?`,
+        sessionId, input.sourceHarness, input.profileKey, input.externalId,
+      )?.position ?? -1;
       const insertEvent = this.db.prepare('INSERT INTO events(id,session_id,seq,role,type,payload_json,created_at) ' +
         'VALUES (?,?,?,?,?,?,?)');
       const fallbackTime = input.sourceUpdatedAt || now();
@@ -1002,18 +1121,31 @@ export class Store extends DatabaseConnection {
       for (const message of input.messages) {
         const content = message.content.trim();
         if (!content || !message.id) continue;
+        const createdAt = message.createdAt && !Number.isNaN(Date.parse(message.createdAt))
+          ? new Date(message.createdAt).toISOString() : fallbackTime;
+        const role = message.role === 'user' ? 'user' : 'assistant';
+        const sourcePosition = sourcePositions.get(message.id);
         const current = this.get<{ bodySynced: number; eventId: string | null }>(`SELECT body_synced AS bodySynced,
           event_id AS eventId
           FROM external_session_messages WHERE session_id=? AND source_item_id=?`, sessionId, message.id);
         if (current?.bodySynced === 1 || repairedSourceIds.has(message.id)) continue;
+        if (input.sourceHarness === 'claude-code' && isClaudeCodeInternalTranscriptMessage(content)) {
+          // 保留来源 ID 和正文用于后续完整性核对，但不生成聊天事件，也不计入可见导入量。
+          this.run(`INSERT INTO external_session_messages
+            (session_id,source_item_id,role,created_at,origin,content,body_synced,event_id,source_position)
+            VALUES (?,?,?,?,?,?,1,NULL,?)
+            ON CONFLICT(session_id,source_item_id) DO UPDATE SET
+              role=excluded.role,created_at=coalesce(excluded.created_at,created_at),
+              origin='internal',content=excluded.content,body_synced=1,event_id=NULL,
+              source_position=coalesce(excluded.source_position,source_position)`,
+          sessionId, message.id, role, createdAt, 'internal', content, sourcePosition ?? null);
+          continue;
+        }
         if (current?.eventId) {
           this.run(`UPDATE external_session_messages SET content=?,body_synced=0
             WHERE session_id=? AND source_item_id=?`, content, sessionId, message.id);
           continue;
         }
-        const createdAt = message.createdAt && !Number.isNaN(Date.parse(message.createdAt))
-          ? new Date(message.createdAt).toISOString() : fallbackTime;
-        const role = message.role === 'user' ? 'user' : 'assistant';
         const type = role === 'user' ? 'user_message' : 'assistant_message';
         let eventSeq: number | undefined;
         let anchoredUserEvent: string | undefined;
@@ -1022,16 +1154,25 @@ export class Store extends DatabaseConnection {
             input.sourceHarness, input.profileKey, input.externalId, message.id, sessionId);
           if (anchoredUserEvent) eventSeq = this.assistantEventSequence(anchoredUserEvent, sessionId);
         }
+        if (eventSeq === undefined) {
+          if (sourcePosition !== undefined && sourcePosition > appendAfterPosition) {
+            eventSeq = seq + 1;
+            appendAfterPosition = sourcePosition;
+          } else {
+            eventSeq = this.importedSourceEventSequence(
+              input.sourceHarness, input.profileKey, input.externalId, message.id, sessionId, sourcePosition);
+          }
+        }
         const localTurnId = this.eventTurnId(anchoredUserEvent);
         const eventId = randomUUID();
         this.run(`INSERT INTO external_session_messages
-          (session_id,source_item_id,role,created_at,origin,content,body_synced,event_id)
-          VALUES (?,?,?,?,?,?,1,?)
+          (session_id,source_item_id,role,created_at,origin,content,body_synced,event_id,source_position)
+          VALUES (?,?,?,?,?,?,1,?,?)
           ON CONFLICT(session_id,source_item_id) DO UPDATE SET
             role=excluded.role,created_at=coalesce(excluded.created_at,created_at),origin='imported',
-            content=excluded.content,body_synced=1,event_id=coalesce(excluded.event_id,event_id)`,
-        sessionId, message.id, message.role, createdAt, 'imported', content, eventId);
-        seq++;
+            content=excluded.content,body_synced=1,event_id=coalesce(excluded.event_id,event_id),
+            source_position=coalesce(excluded.source_position,source_position)`,
+        sessionId, message.id, message.role, createdAt, 'imported', content, eventId, sourcePosition ?? null);
         const payload = JSON.stringify({
           content,
           ...(localTurnId ? { turnId: localTurnId } : { imported: true }),
@@ -1044,8 +1185,8 @@ export class Store extends DatabaseConnection {
               ...(message.createdAt ? { sourceCreatedAt: createdAt } : {}),
             } }),
         });
-        insertEvent.run(eventId, sessionId, eventSeq ?? seq, role, type, payload, createdAt);
-        if (eventSeq === undefined || eventSeq > seq) seq = Math.ceil(eventSeq ?? seq);
+        insertEvent.run(eventId, sessionId, eventSeq, role, type, payload, createdAt);
+        if (eventSeq > seq) seq = eventSeq;
         importedMessages++;
       }
 

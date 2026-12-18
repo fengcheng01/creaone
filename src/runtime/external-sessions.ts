@@ -4,6 +4,7 @@ import type {
   ExternalSessionHarness, ExternalSessionImportResult, ExternalSessionMessage, ExternalSessionPreview,
   ExternalSessionRef, ExternalSessionSummary, Input,
 } from '../shared/contract.ts';
+import { isClaudeCodeInternalTranscriptMessage } from '../../common/claude-transcript.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { ExternalSessionMessageRecord, ExternalSessionScan, Store } from '../storage/db.ts';
 import type {
@@ -145,6 +146,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
     read: (cursor?: string) => Promise<ExternalSessionReadResult>,
     first: ExternalSessionReadResult,
     input: {
+      sourceHarness: ExternalSessionHarness;
       knownIds: Set<string>;
       records: Map<string, ExternalSessionMessageRecord>;
       cached?: ExternalSessionScan;
@@ -179,7 +181,9 @@ export class ExternalSessions implements ExternalSessionContinuity {
         return;
       }
       collected.set(message.id, message);
-      const needsImport = input.records.get(message.id)?.bodySynced !== true;
+      const internalClaudeEvent = input.sourceHarness === 'claude-code' &&
+        isClaudeCodeInternalTranscriptMessage(message.content);
+      const needsImport = !internalClaudeEvent && input.records.get(message.id)?.bodySynced !== true;
       if (!needsImport || plannedIds.has(message.id)) return;
       const messageBytes = Buffer.byteLength(message.content);
       if (capacityClosed ||
@@ -253,14 +257,40 @@ export class ExternalSessions implements ExternalSessionContinuity {
     previous: ExternalSessionScan | undefined,
     current: ExternalSessionMessage[],
   ) {
-    const confirmed = [...records.values()].filter(record => record.bodySynced).map(record => record.id);
-    if (confirmed.length < 2) return;
-    const confirmedIds = new Set(confirmed);
+    const confirmedRecords = [...records.values()].filter(record => record.bodySynced);
+    if (confirmedRecords.length < 2) return;
+    const confirmedIds = new Set(confirmedRecords.map(record => record.id));
     const cachedOrder = previous?.messages
       .filter(message => confirmedIds.has(message.id))
       .map(message => message.id) ?? [];
-    const previousOrder = cachedOrder.length === confirmed.length
-      ? cachedOrder : confirmed;
+    let previousOrder: string[];
+    if (confirmedRecords.every(record => record.sourcePosition !== undefined)) {
+      previousOrder = [...confirmedRecords]
+        .sort((left, right) => left.sourcePosition! - right.sourcePosition!)
+        .map(record => record.id);
+    } else if (cachedOrder.length > 0) {
+      // 扫描缓存之后本地捕获的新轮次通常还没有进入旧缓存。保留已核实的
+      // 缓存顺序，再按来源位置或对应事件顺序追加，不能退回数据库 rowid。
+      const ordered = [...cachedOrder];
+      const seen = new Set(ordered);
+      const remaining = confirmedRecords
+        .filter(record => !seen.has(record.id))
+        .sort((left, right) => {
+          const leftPosition = left.sourcePosition ?? left.eventSeq ?? Number.POSITIVE_INFINITY;
+          const rightPosition = right.sourcePosition ?? right.eventSeq ?? Number.POSITIVE_INFINITY;
+          return leftPosition - rightPosition;
+        });
+      ordered.push(...remaining.map(record => record.id));
+      previousOrder = ordered;
+    } else {
+      previousOrder = [...confirmedRecords]
+        .sort((left, right) => {
+          const leftPosition = left.sourcePosition ?? left.eventSeq ?? Number.POSITIVE_INFINITY;
+          const rightPosition = right.sourcePosition ?? right.eventSeq ?? Number.POSITIVE_INFINITY;
+          return leftPosition - rightPosition;
+        })
+        .map(record => record.id);
+    }
     const positions = new Map(current.map((message, position) => [message.id, position]));
     let lastPosition = -1;
     for (const id of previousOrder) {
@@ -446,7 +476,9 @@ export class ExternalSessions implements ExternalSessionContinuity {
       ...imported,
       profileLabel: result.profileLabel,
       sourceRevision: result.sourceRevision,
-      messages: result.messages,
+      messages: ref.harnessId === 'claude-code'
+        ? result.messages.filter(message => !isClaudeCodeInternalTranscriptMessage(message.content))
+        : result.messages,
       ...(result.nextCursor ? { nextCursor: result.nextCursor } : {}),
       canResume,
       ...(resumeReason ? { resumeReason } : {}),
@@ -520,6 +552,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
         firstMatchesCachedPrefix &&
         (exactWholeHistory || revisionCoversHistory));
       const collected = await this.collectImportHistory(read, first, {
+        sourceHarness: input.harnessId,
         knownIds: new Set(initialRecords.keys()),
         records: initialRecords,
         cached,
@@ -730,6 +763,17 @@ export class ExternalSessions implements ExternalSessionContinuity {
             if (best[0]) bindLegacy(record, sourceMessage, best[0], 'user');
           }
 
+          // 用户提问有歧义时，它之后直到下一个用户提问前的回答都属于该轮。
+          // 这些回答也必须整体保留为待核对状态，不能绕开未绑定提问继续导入。
+          let owningSourceUser: string | undefined;
+          for (const message of scanMessages) {
+            if (message.role === 'user') {
+              owningSourceUser = message.id;
+            } else if (owningSourceUser && legacyReview.blockedIds.has(owningSourceUser)) {
+              legacyReview.blockedIds.add(message.id);
+            }
+          }
+
           const previousSourceUser = new Map<string, string>();
           let sourceUserId: string | undefined;
           for (const message of scanMessages) {
@@ -741,6 +785,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
           }
           for (const record of records.values()) {
             if (!needsLegacyBinding(record) || record.role !== 'assistant') continue;
+            if (legacyReview.blockedIds.has(record.id)) continue;
             const sourceMessage = scanById.get(record.id);
             if (!sourceMessage) continue;
             const sourceUserRecord = previousSourceUser.has(record.id)
@@ -769,6 +814,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
         const messages: ExternalSessionMessage[] = [];
         let collectionClosed = false;
         let limited = false;
+        let visibleCount = 0;
         let bytes = 0;
         for (const message of scanMessages) {
           if (legacyReview.blockedIds.has(message.id)) {
@@ -780,19 +826,24 @@ export class ExternalSessions implements ExternalSessionContinuity {
           if (record?.eventId && record.content &&
               mergeContent(message.content).length < mergeContent(record.content).length) continue;
           if (plannedIds.has(message.id)) continue;
-          if (collectionClosed) {
-            limited = true;
-            continue;
-          }
-          const messageBytes = Buffer.byteLength(message.content);
-          if (messages.length >= importMessageLimit || bytes + messageBytes > importByteLimit) {
-            collectionClosed = true;
-            limited = true;
-            continue;
+          const internalClaudeEvent = input.harnessId === 'claude-code' &&
+            isClaudeCodeInternalTranscriptMessage(message.content);
+          if (!internalClaudeEvent) {
+            if (collectionClosed) {
+              limited = true;
+              continue;
+            }
+            const messageBytes = Buffer.byteLength(message.content);
+            if (visibleCount >= importMessageLimit || bytes + messageBytes > importByteLimit) {
+              collectionClosed = true;
+              limited = true;
+              continue;
+            }
+            visibleCount++;
+            bytes += messageBytes;
           }
           plannedIds.add(message.id);
           messages.push(message);
-          bytes += messageBytes;
         }
         const repairGroups = new Map<string, ExternalSessionMessageRecord[]>();
         for (const record of records.values()) {
@@ -832,13 +883,16 @@ export class ExternalSessions implements ExternalSessionContinuity {
           ...(workspace ? { workspaceId: workspace.id } : {}),
           ...(newWorkspace ? { newWorkspace } : {}),
           messages,
+          sourcePositions: new Map(scanMessages.map(
+            (message, position) => [message.id, position] as const,
+          )),
           repairEventIds,
           receiverVersion: this.store.harnessReceiverVersion(input.harnessId),
           routeId: '',
         });
         return { stored, complete, limited, legacyReview };
       });
-      const { stored, complete } = committed;
+      const { stored, complete, limited } = committed;
       const workspaceName = newWorkspace?.name;
       const nextCursor = !complete ? '0' : undefined;
       const warnings: string[] = [];
@@ -848,14 +902,15 @@ export class ExternalSessions implements ExternalSessionContinuity {
       if (legacyReview.unverifiableIds.size > 0) {
         warnings.push('旧版本地消息缺少可核实的原生正文，已保留原记录并暂停续接，请核对后改从历史交接');
       }
+      const reviewPaused = legacyReview.ambiguous > 0 || legacyReview.unverifiableIds.size > 0;
       if (input.mode === 'history') {
         warnings.push('已导入可见文字历史；未继承原 CLI 的工具、权限、附件、MCP 或插件配置。');
-      } else if (!complete) {
+      } else if (!complete && !reviewPaused) {
         warnings.push('历史尚未导入完整，暂未绑定原线程；再次导入同一会话完成剩余历史后再继续。');
       } else if (summary.active === null) {
         warnings.push('已绑定原会话；原 CLI 若仍打开，请先关闭它，避免两个应用同时写入。');
       }
-      if (!complete) warnings.push('本次达到导入上限，可再次导入同一会话继续读取后续历史。');
+      if (limited) warnings.push('本次达到导入上限，可再次导入同一会话继续读取后续历史。');
       if (workspaceName && stored.createdWorkspace) {
         warnings.push(`已登记工作区「${workspaceName}」，未创建目录、复制仓库或检出分支。`);
       }

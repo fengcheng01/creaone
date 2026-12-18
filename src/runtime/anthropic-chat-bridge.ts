@@ -332,6 +332,14 @@ function toolInput(value: unknown): JsonObject {
   }
 }
 
+function streamingToolArguments(value: unknown) {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value === 'string') return value;
+  const result = object(value);
+  if (result) return JSON.stringify(result);
+  throw new ModelProtocolBridgeError('上游工具参数格式无效', 502, 'api_error');
+}
+
 function finishReason(value: unknown, hasTools: boolean) {
   if (hasTools && value === 'length') {
     throw new ModelProtocolBridgeError('模型输出达到长度限制，工具调用未完成，请缩短请求后重试', 502, 'api_error');
@@ -709,9 +717,7 @@ export async function* anthropicSseFromChatResponse(
         const fn = object(call.function);
         if (state.id === undefined && string(call.id)) state.id = string(call.id);
         if (!state.name && string(fn?.name)) state.name = string(fn?.name);
-        let argumentsText = '';
-        if (typeof fn?.arguments === 'string') argumentsText = fn.arguments;
-        else if (fn?.arguments && typeof fn.arguments === 'object') argumentsText = JSON.stringify(fn.arguments);
+        const argumentsText = streamingToolArguments(fn?.arguments);
         if (argumentsText) state.argumentText += argumentsText;
         if (!state.started) {
           if (argumentsText) state.pendingArguments.push(argumentsText);
@@ -735,9 +741,7 @@ export async function* anthropicSseFromChatResponse(
       const id = string(delta.function_call_id) || string(delta.tool_call_id);
       if (state.id === undefined && id) state.id = id;
       if (!state.name && string(fn.name)) state.name = string(fn.name);
-      let argumentsText = '';
-      if (typeof fn.arguments === 'string') argumentsText = fn.arguments;
-      else if (fn.arguments && typeof fn.arguments === 'object') argumentsText = JSON.stringify(fn.arguments);
+      const argumentsText = streamingToolArguments(fn.arguments);
       if (argumentsText) state.argumentText += argumentsText;
       if (!state.started) {
         if (argumentsText) state.pendingArguments.push(argumentsText);
