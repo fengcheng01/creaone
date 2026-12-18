@@ -227,6 +227,7 @@ test('Codex 通过本地 JSONL 续接线程、流式输出并回复审批', { ti
   }));
   const events = [];
   const usage = [];
+  const sourceEvidence = [];
   try {
     const evidence = await adapter.run({
       executablePath: process.execPath, signal: new AbortController().signal, externalSessionId: 'saved',
@@ -234,6 +235,7 @@ test('Codex 通过本地 JSONL 续接线程、流式输出并回复审批', { ti
     }, {
       usage: value => usage.push(value),
       bind: id => assert.equal(id, 'saved'),
+      sourceEvidence: value => sourceEvidence.push(value),
       emit: (type, data) => events.push([type, data]),
       approve: input => { assert.equal(input.callId, 'command-1'); return true; },
     });
@@ -241,6 +243,7 @@ test('Codex 通过本地 JSONL 续接线程、流式输出并回复审批', { ti
     assert.deepEqual(usage.at(-1), { inputTokens: 1500, outputTokens: 120, cachedInputTokens: 20, contextTokens: 1000, contextWindow: 250000 });
     assert.deepEqual(events, [['text_delta', { delta: '答复' }]]);
     assert.deepEqual(evidence, { externalSessionId: 'saved', nativeTurnId: 'turn-2' });
+    assert.deepEqual(sourceEvidence, [{ externalSessionId: 'saved', nativeTurnId: 'turn-2' }]);
   } finally {
     await adapter.close();
   }

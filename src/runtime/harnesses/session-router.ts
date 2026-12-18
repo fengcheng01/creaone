@@ -838,6 +838,9 @@ export class SessionRouter {
         emitFallback();
         publishMetrics(true);
       },
+      sourceEvidence: evidence => {
+        sourceEvidence = evidence;
+      },
       setSteer: steer => {
         active.steer = steer;
       },
@@ -890,7 +893,8 @@ export class SessionRouter {
             modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId);
             request.modelRoute = modelLease;
           }
-          sourceEvidence = await adapter.run(request, callbacks) || undefined;
+          const completedSource = await adapter.run(request, callbacks);
+          if (completedSource) sourceEvidence = completedSource;
         } finally {
           if (modelLease) this.sharedModels?.revoke(modelLease);
           delete request.modelRoute;
@@ -927,8 +931,8 @@ export class SessionRouter {
     const terminal = { ...scope, stats: committedStats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
     const completedExternalId = externalId || deliveredExternalId || request.externalSessionId;
     let completedSource: ExternalSessionCompletedTurn | undefined;
-    if (!failure && !signal.aborted && delivered && completedExternalId && importedHarness && sourceEvidence) {
-      // 只按本次发送返回的原生轮次或消息 ID 核对归属，再随本地终态同一事务登记。
+    if (delivered && completedExternalId && importedHarness && sourceEvidence) {
+      // 送达后即持有原生轮次或消息 ID，即使随后停止或断线，也核对原线程已经落盘的内容。
       // 原线程出现并发外部消息时不推进来源版本，后续同步会保留并补导这些消息。
       completedSource = await this.externalSessionContinuity
         ?.captureCompletedTurn(sessionId, importedHarness, completedExternalId, sourceEvidence)

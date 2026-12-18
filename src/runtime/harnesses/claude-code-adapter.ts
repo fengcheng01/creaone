@@ -498,6 +498,10 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       },
     });
     let pendingSessionId = '';
+    const reportSource = () => callbacks.sourceEvidence?.({
+      externalSessionId: sessionId || pendingSessionId || request.externalSessionId || '',
+      messages: [...sourceMessages.values()],
+    });
     for await (const value of run) {
       request.signal.throwIfAborted();
       const event = object(value);
@@ -523,6 +527,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
         callbacks.bind(pendingSessionId);
         sessionId = pendingSessionId;
       }
+      if (delivered) reportSource();
       if (event.type === 'stream_event') {
         if (stream.type === 'message_start') {
           resetMessageState(string(object(stream.message).id));
@@ -552,6 +557,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
             role: 'assistant',
             ...(createdAt ? { createdAt } : {}),
           });
+          if (delivered) reportSource();
         }
       }
       if (event.type === 'assistant' || event.type === 'result') {

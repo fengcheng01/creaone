@@ -197,19 +197,29 @@ test('Claude 零轮次错误终帧不确认送达也不绑定新会话', async (
 test('Claude 已有助手响应后失败仍保留送达证据和新会话绑定', async () => {
   const bound = [];
   let delivered = 0;
+  const sourceEvidence = [];
   const adapter = new ClaudeCodeAdapter(async function* () {
     yield { type: 'system', session_id: 'accepted-session' };
-    yield { type: 'assistant', session_id: 'accepted-session', message: { content: [{ type: 'text', text: '已开始' }] } };
+    yield {
+      type: 'assistant', uuid: 'partial-assistant', session_id: 'accepted-session',
+      message: { content: [{ type: 'text', text: '已开始' }] },
+    };
     yield { type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 1, session_id: 'accepted-session' };
   });
   await assert.rejects(adapter.run({
     executablePath: process.execPath, signal: new AbortController().signal,
     input: { content: '继续' }, cwd: process.cwd(),
   }, {
-    bind: id => bound.push(id), delivered: () => delivered++, emit: () => {}, approve: () => false,
+    bind: id => bound.push(id), delivered: () => delivered++,
+    sourceEvidence: value => sourceEvidence.push(value),
+    emit: () => {}, approve: () => false,
   }));
   assert.deepEqual(bound, ['accepted-session']);
   assert.equal(delivered, 1);
+  assert.deepEqual(sourceEvidence.at(-1)?.messages.map(message => [message.id, message.role]), [
+    [sourceEvidence[0].messages[0].id, 'user'],
+    ['partial-assistant', 'assistant'],
+  ]);
 });
 
 test('Claude 终端审批同时保留原始命令和越界提示', async () => {

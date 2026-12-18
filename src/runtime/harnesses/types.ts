@@ -119,6 +119,8 @@ export interface HarnessTurnCallbacks {
   bind(externalSessionId: string): void;
   /** 目标引擎已真正接收本轮用户输入；仅完成会话绑定不代表已经送达。 */
   delivered?(): void;
+  /** 送达后持续上报本次发送对应的原生轮次或消息 ID，失败和主动停止时仍可用于核对已落盘内容。 */
+  sourceEvidence?(evidence: HarnessTurnSourceEvidence): void;
   /** 支持安全插入时注册实时引导处理器；不支持则保持缺省，界面必须明确降级为排队。 */
   setSteer?(steer: HarnessSteer | undefined): void;
   resumeFallback?(): void;

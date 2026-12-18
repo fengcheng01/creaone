@@ -387,6 +387,7 @@ class CodexConnection {
         if (signal.aborted) abort();
         if (!turn.remoteId) throw new ApiError(50001, 'Codex 未返回有效的轮次标识');
         // RPC 成功后才代表目标轮次已接收本轮的交接与用户输入。
+        callbacks.sourceEvidence?.({ externalSessionId: threadId, nativeTurnId: turn.remoteId });
         callbacks.delivered?.();
         callbacks.setSteer?.(async content => {
           const expectedTurnId = turn.remoteId;

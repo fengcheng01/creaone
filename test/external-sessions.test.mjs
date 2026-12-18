@@ -23,8 +23,10 @@ function createSource(cwd, initialMessages) {
     captureCalls: 0,
     readWait: undefined,
     runCalls: 0,
+    delivered: false,
     recordRunMessages: false,
     interleaveExternal: false,
+    interruptRun: '',
     latestTurnId: '',
     seenRequests: [],
   };
@@ -98,11 +100,17 @@ function createSource(cwd, initialMessages) {
       state.runCalls++;
       state.seenRequests.push(request);
       callbacks.bind(request.externalSessionId || 'new-thread');
+      const turnId = `turn-local-${state.runCalls}`;
+      if (state.interruptRun === 'before-delivery') {
+        callbacks.sourceEvidence?.({ externalSessionId: 'source-thread-1', nativeTurnId: turnId });
+        throw new Error('模拟发送前断线');
+      }
+      callbacks.sourceEvidence?.({ externalSessionId: 'source-thread-1', nativeTurnId: turnId });
       callbacks.delivered?.();
+      state.delivered = true;
       callbacks.emit('text_delta', { delta: '已继续' });
       if (state.recordRunMessages) {
         const timestamp = `2026-12-17T11:${String(state.runCalls).padStart(2, '0')}:00.000Z`;
-        const turnId = `turn-local-${state.runCalls}`;
         state.latestTurnId = turnId;
         const localMessages = [
           {
@@ -132,8 +140,16 @@ function createSource(cwd, initialMessages) {
         }
         state.revision = `revision-local-${state.runCalls}`;
         state.updatedAt = timestamp;
+        callbacks.sourceEvidence?.({ externalSessionId: 'source-thread-1', nativeTurnId: turnId });
       }
-      return { externalSessionId: 'source-thread-1', nativeTurnId: `turn-local-${state.runCalls}` };
+      if (state.interruptRun === 'disconnect') throw new Error('模拟连接断开');
+      if (state.interruptRun === 'stop') {
+        await new Promise((_, reject) => {
+          if (request.signal.aborted) reject(request.signal.reason);
+          else request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true });
+        });
+      }
+      return { externalSessionId: 'source-thread-1', nativeTurnId: turnId };
     },
   };
   return { state, adapter };
@@ -399,6 +415,109 @@ test('原线程没有并发变化时推进到本次精确轮次版本，下一�
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   assert.equal(source.state.runCalls, 2);
+});
+
+test('送达后停止或断线仍登记已落盘的本轮消息，后续同步只补外部新增', { timeout: 30000 }, async t => {
+  for (const mode of ['stop', 'disconnect']) {
+    const { cwd, source, request } = await fixture(t, baseMessages, {
+      mutate(state) {
+        state.recordRunMessages = true;
+        state.interruptRun = mode;
+      },
+    });
+    const workspace = await request('/workspaces', 'POST', {
+      name: mode === 'stop' ? '停止后同步项目' : '断线后同步项目',
+      kind: 'coding',
+      rootPath: cwd,
+    });
+    assert.equal(workspace.code, 0, workspace.message);
+    const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+    const imported = await request('/external-sessions/import', 'POST', {
+      ...ref, mode: 'resume', workspaceId: workspace.data.id,
+    });
+    assert.equal(imported.code, 0, imported.message);
+    const sessionId = imported.data.session.id;
+
+    const sent = await request(`/sessions/${sessionId}/messages`, 'POST', { content: `${mode} 后发送` });
+    assert.equal(sent.code, 0, sent.message);
+    if (mode === 'stop') {
+      for (let attempt = 0; attempt < 100 && !source.state.delivered; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.equal(source.state.delivered, true);
+      assert.equal((await request(`/sessions/${sessionId}/abort`, 'POST', {})).data.aborted, true);
+    }
+    for (let attempt = 0; attempt < 100 && source.state.captureCalls === 0; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(source.state.captureCalls, 1);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const history = await request(`/sessions/${sessionId}/history`);
+      if (history.data.events.some(event => event.type === 'turn_error' || event.type === 'turn_completed')) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+
+    source.state.messages = [...source.state.messages, {
+      id: `external-after-${mode}`,
+      role: 'user',
+      content: `${mode} 后原 CLI 新增`,
+      createdAt: '2026-12-17T12:00:00.000Z',
+    }];
+    source.state.revision = `revision-external-after-${mode}`;
+    source.state.updatedAt = '2026-12-17T12:00:00.000Z';
+    const blocked = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '继续前先同步' });
+    assert.equal(blocked.code, 40901);
+
+    const synchronized = await request('/external-sessions/import', 'POST', {
+      ...ref, mode: 'resume', workspaceId: workspace.data.id,
+    });
+    assert.equal(synchronized.code, 0, synchronized.message);
+    assert.equal(synchronized.data.importedMessages, 1);
+    assert.equal(synchronized.data.totalImported, 3);
+    const history = await request(`/sessions/${sessionId}/history`);
+    const importedHistory = history.data.events.filter(event => event.payload.imported === true);
+    assert.deepEqual(importedHistory.map(event => event.payload.content), [
+      '先检查项目',
+      '已经检查完成',
+      `${mode} 后原 CLI 新增`,
+    ]);
+    assert.equal(history.data.events.filter(event =>
+      event.type === 'user_message' && event.payload.content === `${mode} 后发送`).length, 1);
+    assert.equal(history.data.events.filter(event =>
+      event.type === 'assistant_message' && event.payload.content === '已继续').length, 1);
+  }
+});
+
+test('发送前断线即使拿到候选轮次 ID 也不会登记为本地消息', { timeout: 30000 }, async t => {
+  const { cwd, source, request } = await fixture(t, baseMessages, {
+    mutate(state) { state.interruptRun = 'before-delivery'; },
+  });
+  const workspace = await request('/workspaces', 'POST', { name: '发送前断线项目', kind: 'coding', rootPath: cwd });
+  assert.equal(workspace.code, 0, workspace.message);
+  const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+  const imported = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(imported.code, 0, imported.message);
+  const sessionId = imported.data.session.id;
+  const sent = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '尚未送达' });
+  assert.equal(sent.code, 0, sent.message);
+  for (let attempt = 0; attempt < 100 && source.state.runCalls < 1; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const history = await request(`/sessions/${sessionId}/history`);
+    if (history.data.events.some(event => event.type === 'turn_error')) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(source.state.runCalls, 1);
+  assert.equal(source.state.captureCalls, 0);
+  const synchronized = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(synchronized.code, 0, synchronized.message);
+  assert.equal(synchronized.data.importedMessages, 0);
+  assert.equal(synchronized.data.totalImported, 2);
 });
 
 test('已绑定会话可同步追加历史并恢复续接，历史被改写时保留本地内容并拒绝', { timeout: 30000 }, async t => {
