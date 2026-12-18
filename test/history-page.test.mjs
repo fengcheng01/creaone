@@ -92,7 +92,7 @@ test('历史接口校验授权、会话和游标，并保持全量 events 接口
     assert.deepEqual(older.usage.map(item => item.turnId), ['turn-1']);
     assert.equal((await read(id + '/events')).data.length, count);
     assert.equal((await read(other + '/history?before=' + page.before)).code, 40001);
-    for (const bad of ['', '0', '2', '-1', '2.5', '9999999999999999999', 'abc']) {
+    for (const bad of ['', '0', '2', '-1', '9999999999999999999', 'abc']) {
       assert.equal((await read(id + '/history?before=' + bad)).code, 40001);
     }
   } finally {

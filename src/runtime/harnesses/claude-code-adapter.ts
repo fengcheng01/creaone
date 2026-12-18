@@ -236,7 +236,9 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
       if (!info) throw new ApiError(40401, 'Claude Code 会话不存在或已移动');
       const raw = await sdk.getSessionMessages(input.externalId);
       signal.throwIfAborted();
-      const visible = claudeMessages(raw, input.externalId, 0)
+      const captured = claudeMessages(raw, input.externalId, 0)
+        .map((message, index) => ({ ...message, sourcePosition: index }));
+      const visible = captured
         .filter(message => !isClaudeCodeInternalTranscriptMessage(message.content));
       const evidence = new Map((input.evidence.messages ?? []).map(message => [message.id, message.role]));
       const known = new Set(input.knownMessageIds);
@@ -247,6 +249,24 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
       const hasForeignMessages = visible.some(message => !known.has(message.id) && !localIds.has(message.id));
       const userMessageId = input.evidence.messages
         ?.find(message => message.role === 'user' && localIds.has(message.id))?.id;
+      const evidencePositions = captured
+        .filter(message => evidence.has(message.id) && !isClaudeCodeInternalTranscriptMessage(message.content))
+        .map(message => message.sourcePosition);
+      const internalStart = evidencePositions.length ? Math.min(...evidencePositions) : undefined;
+      const internalEnd = evidencePositions.length ? Math.max(...evidencePositions) : undefined;
+      const internal = internalStart === undefined || internalEnd === undefined
+        ? []
+        : captured.filter(message =>
+          !known.has(message.id) &&
+          message.sourcePosition >= internalStart && message.sourcePosition <= internalEnd &&
+          isClaudeCodeInternalTranscriptMessage(message.content))
+          .map(message => ({ ...message, internal: true }));
+      const capturedInternalIds = new Set(internal.map(message => message.id));
+      const hasForeignInternal = captured.some(message =>
+        !known.has(message.id) && !capturedInternalIds.has(message.id) &&
+        isClaudeCodeInternalTranscriptMessage(message.content));
+      const messages = [...local, ...internal]
+        .sort((left, right) => (left.sourcePosition ?? 0) - (right.sourcePosition ?? 0));
       const resolvedHistoryPath = historyPath(input.externalId);
       const historyRevision = resolvedHistoryPath
         ? externalHistoryRevision(resolvedHistoryPath) : undefined;
@@ -255,9 +275,9 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
       }
       return {
         summary: claudeSummary(info, identity.profileKey),
-        messages: local,
+        messages,
         ...(userMessageId ? { userMessageId } : {}),
-        ...(evidence.size && allEvidenceFound && anchored && !hasForeignMessages
+        ...(evidence.size && allEvidenceFound && anchored && !hasForeignMessages && !hasForeignInternal
           ? { sourceRevision: claudeSourceRevision(info, historyRevision) } : {}),
       };
     },

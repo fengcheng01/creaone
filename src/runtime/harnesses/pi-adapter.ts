@@ -127,9 +127,17 @@ function sharedConfig(directory: string, route: NonNullable<HarnessTurnRequest['
       env[key] = value;
     }
   }
+  const model = {
+    id: route.modelId,
+    name: route.modelId,
+    ...(typeof route.contextWindow === 'number' && Number.isSafeInteger(route.contextWindow) && route.contextWindow > 0
+      ? { contextWindow: route.contextWindow } : {}),
+    ...(typeof route.maxOutputTokens === 'number' && Number.isSafeInteger(route.maxOutputTokens) && route.maxOutputTokens > 0
+      ? { maxTokens: route.maxOutputTokens } : {}),
+  };
   writeFileSync(join(directory, 'models.json'), JSON.stringify({
     providers: { creaone: { baseUrl: route.baseUrl, api: route.protocol, apiKey: '$CREAONE_PI_TOKEN',
-      models: [{ id: route.modelId, name: route.modelId }] } },
+      models: [model] } },
   }), { mode: 0o600 });
   return env;
 }

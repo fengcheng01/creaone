@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import { canonicalDirectory } from '../platform/paths.ts';
 import type {
-  ExternalSessionHarness, ExternalSessionImportResult, ExternalSessionMessage, ExternalSessionPreview,
+  ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionImportResult, ExternalSessionMessage, ExternalSessionPreview,
   ExternalSessionRef, ExternalSessionSummary, Input,
 } from '../shared/contract.ts';
 import { isClaudeCodeInternalTranscriptMessage } from '../../common/claude-transcript.ts';
@@ -37,7 +37,7 @@ export interface ExternalSessionContinuity {
 }
 
 export interface ExternalSessionCompletedTurn {
-  messages: ExternalSessionMessage[];
+  messages: ExternalSessionCapturedMessage[];
   userMessageId?: string;
   sourceRevision?: string;
   sourceCwd?: string;
@@ -351,7 +351,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
     imported: NonNullable<ReturnType<Store['externalSessionImport']>>,
     captured: {
       summary: ExternalSessionSummary;
-      messages: ExternalSessionMessage[];
+      messages: ExternalSessionCapturedMessage[];
       userMessageId?: string;
       sourceRevision?: string;
     },
@@ -907,7 +907,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
         warnings.push('已导入可见文字历史；未继承原 CLI 的工具、权限、附件、MCP 或插件配置。');
       } else if (!complete && !reviewPaused) {
         warnings.push('历史尚未导入完整，暂未绑定原线程；再次导入同一会话完成剩余历史后再继续。');
-      } else if (summary.active === null) {
+      } else if (stored.resumeBound && summary.active === null) {
         warnings.push('已绑定原会话；原 CLI 若仍打开，请先关闭它，避免两个应用同时写入。');
       }
       if (limited) warnings.push('本次达到导入上限，可再次导入同一会话继续读取后续历史。');

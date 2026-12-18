@@ -5,7 +5,7 @@ import { generateText } from 'ai';
 import type { LanguageModel } from 'ai';
 import { isLoopbackUrl } from '../shared/contract.ts';
 import type {
-  ApiType, ContextWindowResolution, HostBridge, Input, ListModelContextWindowsResult, ModelContextWindowItem,
+  AgentModelProtocol, ApiType, ContextWindowResolution, HostBridge, Input, ListModelContextWindowsResult, ModelContextWindowItem,
   ModelDiscoverItem, ModelProvider, PublicModelProvider, ReasoningLevel,
 } from '../shared/contract.ts';
 import { resolveContextWindow as resolveContextWindowResolution } from '../shared/context-window.ts';
@@ -142,9 +142,13 @@ export function resolveContextWindow(modelId: string, explicitWindow?: number) {
 
 /** 解析 Anthropic 协议下显式传给 AI SDK 的最大输出 token 上限，避免未知模型回退 4096 截断 */
 export function resolveDefaultMaxOutputTokens({
-  id, provider,
-}: { id: string; provider: Pick<ModelProvider, 'apiType'> }): number | undefined {
-  if (provider.apiType !== 'anthropic') return undefined;
+  id, provider, protocol,
+}: {
+  id: string; provider: Pick<ModelProvider, 'apiType'>; protocol?: AgentModelProtocol;
+}): number | undefined {
+  const resolvedProtocol = protocol ??
+    (provider.apiType === 'anthropic' ? 'anthropic-messages' : undefined);
+  if (resolvedProtocol !== 'anthropic-messages') return undefined;
   const modelId = id.trim();
   if (/^claude-3-(?:haiku|opus|sonnet)(?:[-@]|$)/iu.test(modelId)) return 4096;
   if (/^claude-3-5-/iu.test(modelId)) return 8192;
@@ -204,9 +208,12 @@ export async function discoverModelList(baseUrl: string, apiType: ApiType, key: 
         const displayName = nonEmptyString(entry.display_name) || nonEmptyString(entry.displayName) || nonEmptyString(entry.name) || label;
         const ownedBy = nonEmptyString(entry.owned_by) || nonEmptyString(entry.ownedBy);
         const contextWindow = positiveInteger(entry.context_window) ?? positiveInteger(entry.context_length) ?? positiveInteger(entry.max_input_tokens);
+        const maxOutputTokens = positiveInteger(entry.max_output_tokens) ??
+          positiveInteger(entry.max_completion_tokens) ?? positiveInteger(entry.max_tokens);
         models.set(id, { id, label: isSecret(label) ? '' : label, displayName: !displayName || isSecret(displayName) ? id : displayName,
           ownedBy: isSecret(ownedBy) ? '' : ownedBy,
-          isRoutingGroup: /^(group|auto)\//u.test(id) || /routing group/iu.test(label), contextWindow });
+          isRoutingGroup: /^(group|auto)\//u.test(id) || /routing group/iu.test(label),
+          contextWindow, maxOutputTokens });
       }
       if (apiType !== 'anthropic' || body.has_more !== true) break;
       const cursor = nonEmptyString(body.last_id);
@@ -225,6 +232,7 @@ export class Models {
   private readonly store: Store;
   private readonly host: HostBridge;
   private readonly contextWindows = new Map<string, Map<string, number>>();
+  private readonly outputLimits = new Map<string, Map<string, number>>();
   private readonly requestLimiter: ProviderRequestLimiter;
 
   constructor(store: Store, host: HostBridge, requestConcurrency: Partial<ModelRequestConcurrency> = {}) {
@@ -256,14 +264,25 @@ export class Models {
 
   rememberContextWindows(baseUrl: string, apiType: ApiType, models: ModelDiscoverItem[]) {
     const windows = new Map(models.flatMap(({ id, contextWindow }) => contextWindow === undefined ? [] : [[id, contextWindow]]));
-    this.contextWindows.set(apiType + ':' + baseUrl.replace(/\/+$/u, ''), windows);
+    const outputs = new Map(models.flatMap(({ id, maxOutputTokens }) =>
+      maxOutputTokens === undefined ? [] : [[id, maxOutputTokens]]));
+    const key = apiType + ':' + baseUrl.replace(/\/+$/u, '');
+    this.contextWindows.set(key, windows);
+    this.outputLimits.set(key, outputs);
     // 发现值落库持久化，重启后仍保留上次 /v1/models 真实上报值。
-    this.store.saveDiscoveredContextWindows(apiType, baseUrl, Object.fromEntries(windows));
+    this.store.saveDiscoveredContextWindows(
+      apiType, baseUrl, Object.fromEntries(windows), Object.fromEntries(outputs));
   }
 
   private discoveredWindow(provider: ModelProvider, modelId: string) {
     const key = provider.apiType + ':' + provider.baseUrl.replace(/\/+$/u, '');
     return this.contextWindows.get(key)?.get(modelId) ?? this.store.discoveredContextWindows()[key]?.windows[modelId];
+  }
+
+  private discoveredOutputLimit(provider: ModelProvider, modelId: string) {
+    const key = provider.apiType + ':' + provider.baseUrl.replace(/\/+$/u, '');
+    return this.outputLimits.get(key)?.get(modelId) ??
+      this.store.discoveredContextWindows()[key]?.outputLimits[modelId];
   }
 
   /** 统一解析单模型上下文窗口（用户覆盖 > 发现缓存 > 供应商默认 > 内置规则 > 默认估算），携带来源说明 */
@@ -305,8 +324,10 @@ export class Models {
       : { providerId, modelId, ...this.resolveContextWindow({ id: modelId, provider }) };
   }
 
-  maxOutputTokens(selection: ModelSelection) {
-    return resolveDefaultMaxOutputTokens(selection);
+  maxOutputTokens(selection: ModelSelection, protocol?: AgentModelProtocol) {
+    const discovered = this.discoveredOutputLimit(selection.provider, selection.id);
+    const resolved = discovered ?? resolveDefaultMaxOutputTokens({ ...selection, protocol });
+    return resolved === undefined ? undefined : Math.min(resolved, this.contextWindow(selection));
   }
 
   connect({ id, provider }: ModelSelection): LanguageModel {
@@ -339,8 +360,9 @@ export class Models {
     const usePlaceholder = saved?.id === 'magpie-router' || (new URL(baseUrl).port === '3425' && isLoopbackUrl(baseUrl));
     const models = await discoverModelList(baseUrl, apiType, key, signal, usePlaceholder);
     this.rememberContextWindows(baseUrl, apiType, models);
-    return { models: models.map(({ id, displayName, ownedBy, isRoutingGroup, contextWindow }) => ({
-      id, displayName, ...(ownedBy && { ownedBy }), ...(isRoutingGroup && { isRoutingGroup }), contextWindow,
+    return { models: models.map(({ id, displayName, ownedBy, isRoutingGroup, contextWindow, maxOutputTokens }) => ({
+      id, displayName, ...(ownedBy && { ownedBy }), ...(isRoutingGroup && { isRoutingGroup }),
+      contextWindow, maxOutputTokens,
     })) };
   }
 

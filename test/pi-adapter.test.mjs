@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { PiAdapter } from '../src/runtime/harnesses/pi-adapter.ts';
 import { agentPackage } from '../src/runtime/harnesses/install.ts';
+import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
+import { Models } from '../src/runtime/models.ts';
+import { SharedModelRouter } from '../src/runtime/shared-model-router.ts';
 import { createKeychain } from '../electron/keychain.ts';
 import { startRuntime } from '../src/runtime/server.ts';
+import { Store } from '../src/storage/db.ts';
 
 // 独立进程模拟 Pi JSONL 协议。只加载适配器明确传入的审批扩展，无需安装 Pi 或登录。
 const fixture = String.raw`
@@ -21,6 +28,7 @@ const emit = (type, fields = {}) => send({ type, ...fields });
 const nativeModel = { provider: 'demo', id: 'series/mini', contextWindow: 32000 };
 const handlers = {};
 let confirm;
+let sharedModel;
 const ctx = { ui: {
   notify: message => emit('extension_ui_request', { method: 'notify', message }),
   confirm: (title, message) => new Promise(resolve => {
@@ -42,14 +50,24 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', as
   else if (type === 'set_model') {
     if (provider === 'creaone') {
       const json = fs.readFileSync(path.join(option('--agent-dir'), 'models.json'), 'utf8');
-      if (json.includes('mock-ticket') || process.env.CREAONE_PI_TOKEN !== 'mock-ticket' ||
-          JSON.parse(json).providers.creaone.apiKey !== '$CREAONE_PI_TOKEN') process.exit(2);
+      const parsed = JSON.parse(json);
+      sharedModel = parsed.providers.creaone.models.find(model => model.id === modelId);
+      if (!process.env.CREAONE_PI_TOKEN || json.includes(process.env.CREAONE_PI_TOKEN) ||
+          parsed.providers.creaone.apiKey !== '$CREAONE_PI_TOKEN' ||
+          (modelId === 'shared-small' && (sharedModel?.contextWindow !== 4096 || sharedModel?.maxTokens !== 2048)))
+        process.exit(2);
     }
     ok({ provider, id: modelId });
   } else if (type === 'extension_ui_response') confirm(confirmed);
   else if (type === 'prompt') {
-    if (args.includes('--session-dir')) fs.writeFileSync(path.join(option('--session-dir'), 'test_pi-123.jsonl'), '{}');
-    fs.writeFileSync('submitted.json', JSON.stringify({ message, args }));
+    if (args.includes('--session-dir')) {
+      const session = path.join(option('--session-dir'), 'test_pi-123.jsonl');
+      if (!fs.existsSync(session)) fs.writeFileSync(session, '{}');
+    }
+    const resumed = args.includes('--session');
+    if (resumed && sharedModel && fs.statSync(option('--session')).size > sharedModel.contextWindow * 0.75)
+      fs.writeFileSync('compacted.json', JSON.stringify({ sharedModel, resumed }));
+    fs.writeFileSync('submitted.json', JSON.stringify({ message, args, sharedModel, resumed }));
     ok({ disposition: 'started' });
     if (message === 'hold') return;
     const tool = { toolName: 'write', toolCallId: 'x', input: { path: 'note.txt' } };
@@ -88,6 +106,44 @@ function setup(t) {
   };
   return { home, adapter: new PiAdapter(home), request, callbacks, events,
     submitted: () => JSON.parse(readFileSync(join(home, 'submitted.json'), 'utf8')) };
+}
+
+async function sharedPiLease(home) {
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({
+      data: [{ id: 'shared-small', context_window: 4096, max_output_tokens: 2048 }],
+    }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const store = new Store(home);
+  const host = createKeychain();
+  const provider = store.saveProvider({
+    name: '小输出模型', apiType: 'openai-compatible',
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiKey: 'sk-small-output', models: ['shared-small'],
+  }, host);
+  const models = new Models(store, host);
+  await models.discover({ providerId: provider.id }, AbortSignal.timeout(5000));
+  const relay = await startLocalModelRelay();
+  const shared = new SharedModelRouter(store, host, relay, models);
+  const connection = shared.publicConnections().find(item =>
+    item.providerId === provider.id && item.supportedHarnesses.includes('pi'));
+  assert.ok(connection);
+  const lease = await shared.issue('pi', connection.id, 'shared-small');
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    shared.revoke(lease);
+    await relay.close();
+    await new Promise(resolve => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    });
+    store.close();
+  };
+  return { lease, close };
 }
 
 test('Pi 作为内置引擎注册，并通过 RPC 读取原生模型及上下文窗口', async t => {
@@ -150,4 +206,44 @@ test('Pi 等待模型时响应停止请求', async t => {
   await assert.rejects(adapter.run({ ...request, input: { content: 'hold' },
     signal: AbortSignal.any([controller.signal, request.signal]) },
   { ...callbacks, delivered: () => controller.abort() }), { name: 'AbortError' });
+});
+
+test('Pi 共享模型首条消息使用发现的上限，输出上限 2048 时不会默认发 16384', async t => {
+  const { home, adapter, request, callbacks, events } = setup(t);
+  const shared = await sharedPiLease(home);
+  try {
+    assert.equal(shared.lease.contextWindow, 4096);
+    assert.equal(shared.lease.maxOutputTokens, 2048);
+    await adapter.run({ ...request, modelRoute: shared.lease }, callbacks);
+    assert.equal(events.some(([type]) => type === 'delivered'), true);
+    assert.deepEqual(JSON.parse(readFileSync(join(home, 'submitted.json'), 'utf8')).sharedModel, {
+      id: 'shared-small', name: 'shared-small', contextWindow: 4096, maxTokens: 2048,
+    });
+  } finally {
+    await shared.close();
+  }
+});
+
+test('Pi 长会话续接仍携带真实窗口，并按该窗口触发压缩', async t => {
+  const { home, adapter, request, callbacks } = setup(t);
+  const shared = await sharedPiLease(home);
+  try {
+    await adapter.run({ ...request, modelRoute: shared.lease }, callbacks);
+    const sessionDirectory = join(home, 'pi-sessions', request.sessionId);
+    const sessionFile = readdirSync(sessionDirectory).find(name => name.endsWith('_pi-123.jsonl'));
+    assert.ok(sessionFile);
+    appendFileSync(join(sessionDirectory, sessionFile), 'x'.repeat(4000));
+    await adapter.run({ ...request, externalSessionId: 'pi-123', modelRoute: shared.lease }, callbacks);
+    const submitted = JSON.parse(readFileSync(join(home, 'submitted.json'), 'utf8'));
+    assert.equal(submitted.resumed, true);
+    assert.deepEqual(submitted.sharedModel, {
+      id: 'shared-small', name: 'shared-small', contextWindow: 4096, maxTokens: 2048,
+    });
+    assert.deepEqual(JSON.parse(readFileSync(join(home, 'compacted.json'), 'utf8')), {
+      sharedModel: { id: 'shared-small', name: 'shared-small', contextWindow: 4096, maxTokens: 2048 },
+      resumed: true,
+    });
+  } finally {
+    await shared.close();
+  }
 });

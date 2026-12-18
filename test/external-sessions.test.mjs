@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { ExternalSessions } from '../src/runtime/external-sessions.ts';
+import { ClaudeCodeAdapter } from '../src/runtime/harnesses/claude-code-adapter.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
 
@@ -2522,3 +2523,212 @@ test('同步补入中间缺失回答时保留本轮归属，后续发送顺序�
   await f.send('第五问', '第五答');
   assert.equal((await f.sync()).code, 0);
 });
+
+function reviewTurns(start, count) {
+  return Array.from({ length: count }, (_, index) => [
+    { id: 'q' + (index + start), role: 'user', content: '问题' + (index + start) },
+    { id: 'a' + (index + start), role: 'assistant', content: '答案' + (index + start) },
+  ]).flat();
+}
+
+test('中间补入的提问恰好位于历史分页边界，返回的小数游标可以读取上一页', { timeout: 30000 }, async t => {
+  const f = await recoveryFixture(t);
+  const state = f.source.state;
+  state.messages.push(...reviewTurns(3, 23));
+  state.revision = 'r2';
+  assert.equal((await f.sync()).code, 0);
+  state.messages.splice(2, 0, ...reviewTurns(2, 1));
+  state.revision = 'r3';
+  const added = await f.sync();
+  assert.equal(added.code, 0, added.message);
+  const path = '/sessions/' + added.data.session.id + '/history';
+  const latest = (await f.request(path + '?view=compact')).data;
+  assert.equal(latest.events[0].payload.content, '问题2');
+  assert.equal(latest.before, 2.3333333333333335);
+  const older = await f.request(path + '?view=compact&before=' + latest.before);
+  assert.equal(older.code, 0, older.message);
+  assert.deepEqual(older.data.events.map(event => event.payload.content), ['先检查项目', '已经检查完成']);
+
+  const readAll = async (view) => {
+    const pages = [];
+    let before;
+    do {
+      const response = await f.request(path + '?' + view + (before === undefined ? '' : '&before=' + before));
+      assert.equal(response.code, 0, response.message);
+      pages.push(response.data.events);
+      before = response.data.before;
+    } while (before !== null);
+    return pages.reverse().flat();
+  };
+  const expected = (await f.request(path.replace('/history', '/events'))).data;
+  for (const view of ['view=full', 'view=compact']) {
+    const events = await readAll(view);
+    assert.deepEqual(events.map(event => event.id), expected.map(event => event.id));
+    assert.equal(new Set(events.map(event => event.id)).size, events.length);
+  }
+  await f.restart();
+  const restarted = await readAll('view=compact');
+  assert.deepEqual(restarted.map(event => event.id), expected.map(event => event.id));
+});
+
+test('补回 30 轮有效历史，应当能同步', { timeout: 30000 }, async t => {
+  const f = await recoveryFixture(t);
+  await f.send('第32问', '第32答');
+  f.source.state.messages.splice(2, 0, ...reviewTurns(2, 30));
+  f.source.state.revision = 'r3';
+  const added = await f.sync();
+  assert.equal(added.code, 0, added.message);
+  assert.equal(added.data.importedMessages, 60);
+  await f.restart();
+  await f.send('第33问', '第33答');
+  assert.equal((await f.sync()).code, 0);
+});
+
+test('已续聊轮次中新补的首段回答应在原末段之前', { timeout: 30000 }, async t => {
+  const f = await recoveryFixture(t);
+  await f.send('第二问', '第二答末段');
+  await f.send('第三问', '第三答');
+  const state = f.source.state;
+  state.messages.splice(3, 0, { id: 'start', role: 'assistant', content: '第二答首段' });
+  state.revision = 'r4';
+  const synchronized = await f.sync();
+  assert.equal(synchronized.code, 0, synchronized.message);
+  assert.equal(synchronized.data.resumeBound, true);
+  const entries = (await f.history()).filter(event =>
+    event.type === 'user_message' || event.type === 'assistant_message');
+  assert.deepEqual(entries.map(event => event.payload.content), state.messages.map(message => message.content));
+  assert.equal(entries.find(event => event.payload.content === '第二答首段').payload.turnId,
+    entries.find(event => event.payload.content === '第二问').payload.turnId);
+  state.messages.splice(5, 0, { id: 'end', role: 'assistant', content: '第二答尾段' });
+  state.revision = 'r4b';
+  const tailAdded = await f.sync();
+  assert.equal(tailAdded.code, 0, tailAdded.message);
+  const tailEntries = (await f.history()).filter(event =>
+    event.type === 'user_message' || event.type === 'assistant_message');
+  assert.deepEqual(tailEntries.map(event => event.payload.content),
+    state.messages.map(message => message.content));
+});
+
+test('已合并回答中间补回片段时按来源顺序重建同一助手事件', { timeout: 30000 }, async t => {
+  const f = await recoveryFixture(t);
+  f.source.state.assistantSegments = ['第二答首段', '第二答末段'];
+  await f.send('第二问', '第二答首段第二答末段');
+  f.source.state.assistantSegments = [];
+  f.source.state.messages.splice(4, 0, {
+    id: 'middle', role: 'assistant', content: '第二答中段',
+  });
+  f.source.state.revision = 'r5';
+  const synchronized = await f.sync();
+  assert.equal(synchronized.code, 0, synchronized.message);
+  assert.equal(synchronized.data.importedMessages, 1);
+  const entries = (await f.history()).filter(event =>
+    event.type === 'user_message' || event.type === 'assistant_message');
+  const answer = entries.find(event => event.payload.turnId ===
+    entries.find(inner => inner.payload.content === '第二问')?.payload.turnId &&
+    event.type === 'assistant_message');
+  assert.equal(answer?.payload.content, '第二答首段\n\n第二答中段\n\n第二答末段');
+  await f.restart();
+  await f.send('第三问', '第三答');
+  assert.equal((await f.sync()).code, 0);
+});
+
+test('来源活动状态未知时，暂停绑定不应提示已绑定', { timeout: 30000 }, async t => {
+  const f = await recoveryFixture(t);
+  f.source.state.active = null;
+  await f.send('继续', '第一答');
+  await f.send('继续', '第二答');
+  await f.stop();
+  downgradeExternalSessionMessages(f.home);
+  await f.start();
+  const synchronized = await f.sync();
+  assert.equal(synchronized.code, 0, synchronized.message);
+  assert.equal(synchronized.data.resumeBound, false);
+  assert.doesNotMatch(synchronized.data.warnings.join('\n'), /已绑定原会话/u);
+});
+
+for (const withNotice of [false, true]) {
+  test('Claude 续聊时登记内部任务通知但不误拦下一次发送 ' + withNotice, { timeout: 30000 }, async t => {
+    const home = mkdtempSync(join(tmpdir(), 'creaone-notify-'));
+    const cwd = realpathSync.native(home);
+    const sessionId = 'test-notification';
+    const info = { sessionId, cwd, summary: 'Claude', lastModified: Date.now(), fileSize: 150 };
+    const message = (type, uuid, content) => ({
+      type, uuid, session_id: sessionId, message: { content: [{ type: 'text', text: content }] },
+    });
+    const rows = [message('user', 'u1', '第一问'), message('assistant', 'a1', '第一答')];
+    let runs = 0;
+    const adapter = new ClaudeCodeAdapter(async function* (_file, options) {
+      runs++;
+      rows.push(message('user', options.messageUuid, options.prompt));
+      if (withNotice && runs === 1) rows.push(message('user', 'notice', claudeTaskNotification));
+      const answer = message('assistant', 'a' + (runs + 1), '回答' + runs);
+      rows.push(answer);
+      info.lastModified += 2000;
+      info.fileSize += 256;
+      yield answer;
+      yield { type: 'result', subtype: 'success', session_id: sessionId, num_turns: 1 };
+    }, async () => ({
+      async listSessions() { return [info]; },
+      async getSessionInfo() { return info; },
+      async getSessionMessages(_id, { offset = 0, limit = rows.length } = {}) {
+        return rows.slice(offset, offset + limit);
+      },
+    }));
+    adapter.probe = async () => ({
+      id: 'claude-code', name: 'Claude Code', available: true, authenticated: true,
+      version: 'test', executablePath: process.execPath, configuredPath: process.execPath,
+      defaultModel: '', reason: null, models: [], capabilities: adapter.capabilities,
+      checkedAt: new Date().toISOString(),
+    });
+    const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [adapter] });
+    t.after(async () => {
+      await runtime.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+    const api = async (path, method = 'GET', body) => (await fetch(runtime.config.baseUrl + path, {
+      method,
+      headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })).json();
+    await api('/harnesses/claude-code/config', 'PATCH', { executablePath: process.execPath });
+    const signal = new AbortController().signal;
+    const ref = (await adapter.externalSessions.list({}, { limit: 1 }, signal)).sessions[0];
+    const sync = () => api('/external-sessions/import', 'POST', {
+      harnessId: ref.harnessId, profileKey: ref.profileKey, externalId: ref.externalId,
+      mode: 'resume', createWorkspace: true,
+    });
+    const imported = await sync();
+    assert.equal(imported.code, 0, imported.message);
+    const path = '/sessions/' + imported.data.session.id;
+    const send = async (content) => {
+      const response = await api(path + '/messages', 'POST', { content });
+      if (response.code) return response;
+      for (let attempt = 0; attempt < 150; attempt++) {
+        const history = (await api(path + '/history')).data.events;
+        const end = history.find(event =>
+          ['turn_completed', 'turn_error'].includes(event.type) &&
+          event.payload.turnId === response.data.turnId);
+        if (end) {
+          assert.equal(end.type, 'turn_completed', JSON.stringify(end.payload));
+          return response;
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.fail('没有收到终态');
+    };
+    assert.equal((await send('第二问')).code, 0);
+    const next = await send('第三问');
+    assert.equal(next.code, 0, next.message);
+    assert.equal(runs, 2);
+    if (withNotice) {
+      const database = new DatabaseSync(join(home, 'creaone.sqlite'));
+      try {
+        const row = database.prepare(`SELECT origin,body_synced AS bodySynced,source_position AS sourcePosition
+          FROM external_session_messages WHERE source_item_id='notice'`).get();
+        assert.deepEqual({ ...row }, { origin: 'internal', bodySynced: 1, sourcePosition: 3 });
+      } finally {
+        database.close();
+      }
+    }
+  });
+}

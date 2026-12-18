@@ -8,7 +8,7 @@ import {
 } from '../shared/contract.ts';
 import type {
   AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent, HistoryPage,
-  ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HarnessRuntimeConfig, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
+  ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HarnessRuntimeConfig, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
@@ -138,7 +138,12 @@ export type SessionHarnessBinding = {
 export type StoredHandoffSelection = SessionHandoffSelection & { payload: Record<string, unknown> };
 type HandoffSelectionRow = Omit<StoredHandoffSelection, 'payload'> & { payloadJson: string };
 /** /v1/models 发现的上下文窗口持久化记录 */
-export type DiscoveredContextWindowRecord = { at: number; baseUrl: string; windows: Record<string, number> };
+export type DiscoveredContextWindowRecord = {
+  at: number;
+  baseUrl: string;
+  windows: Record<string, number>;
+  outputLimits: Record<string, number>;
+};
 export type StoredAcpHarness = {
   id: string;
   name: string;
@@ -799,6 +804,158 @@ export class Store extends DatabaseConnection {
     return Math.max(maximum, previous ?? maximum) + 1;
   }
 
+  /**
+   * 给同一缺口内的历史消息一次性分配位置，避免逐条取中点很快耗尽双精度。
+   * 来源位置只决定消息之间的顺序，实际事件编号仍落在前后已映射事件之间，
+   * 不会改变本地工具活动和错误事件。
+   */
+  private planImportedSourceEventSequences(
+    input: ImportExternalSessionInput,
+    sessionId: string,
+    sourcePositions: ReadonlyMap<string, number>,
+    skippedIds: Set<string>,
+    maximumSeq: number,
+  ) {
+    const sequences = new Map<string, number>();
+    const mergedEvents = new Map<string, string>();
+    const positions = new Map(sourcePositions);
+    for (const row of this.all<{ id: string; position: number }>(
+      `SELECT source_item_id AS id,position FROM external_session_scan_items
+       WHERE source_harness=? AND source_profile_key=? AND source_external_id=?`,
+      input.sourceHarness, input.profileKey, input.externalId,
+    )) {
+      if (!positions.has(row.id)) positions.set(row.id, Number(row.position));
+    }
+
+    const candidates: Array<{ id: string; position: number }> = [];
+    const seen = new Set<string>();
+    for (const message of input.messages) {
+      if (!message.id || !message.content.trim() || seen.has(message.id) || skippedIds.has(message.id)) continue;
+      if (input.sourceHarness === 'claude-code' &&
+          isClaudeCodeInternalTranscriptMessage(message.content)) continue;
+      const current = this.get<{ bodySynced: number; eventId: string | null }>(
+        `SELECT body_synced AS bodySynced,event_id AS eventId
+         FROM external_session_messages WHERE session_id=? AND source_item_id=?`,
+        sessionId, message.id,
+      );
+      if (current?.bodySynced === 1 || current?.eventId) continue;
+      const position = positions.get(message.id);
+      if (position === undefined || !Number.isFinite(position)) continue;
+      seen.add(message.id);
+      candidates.push({ id: message.id, position });
+    }
+    if (!candidates.length) return { sequences, mergedEvents };
+
+    const anchors = this.all<{
+      id: string; position: number | null; seq: number; eventId: string; type: string;
+    }>(
+      `SELECT m.source_item_id AS id,coalesce(m.source_position,s.position) AS position,e.seq AS seq,
+        e.id AS eventId,e.type AS type
+       FROM external_session_messages AS m
+       JOIN events AS e ON e.id=m.event_id AND e.session_id=m.session_id
+       LEFT JOIN external_session_scan_items AS s
+         ON s.source_harness=? AND s.source_profile_key=? AND s.source_external_id=?
+        AND s.source_item_id=m.source_item_id
+       WHERE m.session_id=? AND m.event_id IS NOT NULL`,
+      input.sourceHarness, input.profileKey, input.externalId, sessionId,
+    ).flatMap(row => {
+      const position = positions.get(row.id) ?? (row.position === null ? undefined : Number(row.position));
+      return position !== undefined && Number.isFinite(position) && Number.isFinite(row.seq)
+        ? [{ position, seq: Number(row.seq), eventId: row.eventId, type: row.type }] : [];
+    }).sort((left, right) => left.position - right.position || left.seq - right.seq);
+    const unordered = anchors.some((anchor, index) =>
+      index > 0 && (anchor.seq < anchors[index - 1].seq ||
+        (anchor.position === anchors[index - 1].position && anchor.seq !== anchors[index - 1].seq)));
+    if (unordered) {
+      throw new ApiError(40901, '来源历史位置与现有事件顺序冲突，已暂停写入并保留当前历史');
+    }
+
+    const used = new Set(this.all<{ seq: number }>(
+      'SELECT seq FROM events WHERE session_id=?', sessionId,
+    ).map(row => Number(row.seq)).filter(Number.isFinite));
+    candidates.sort((left, right) => left.position - right.position || left.id.localeCompare(right.id));
+    const groups = new Map<string, {
+      lower?: { position: number; seq: number; eventId: string; type: string };
+      upper?: { position: number; seq: number; eventId: string; type: string };
+      messages: Array<{ id: string; position: number }>;
+    }>();
+    for (const candidate of candidates) {
+      let upperIndex = 0;
+      while (upperIndex < anchors.length && anchors[upperIndex].position <= candidate.position) upperIndex++;
+      const lower = upperIndex > 0 ? anchors[upperIndex - 1] : undefined;
+      const upper = anchors[upperIndex];
+      if (lower?.position === candidate.position || upper?.position === candidate.position) {
+        throw new ApiError(40901, '来源历史位置与已绑定消息重复，已暂停写入并保留当前历史');
+      }
+      const key = (lower ? String(lower.position) : '') + ':' + (upper ? String(upper.position) : '');
+      const group = groups.get(key) ?? { ...(lower ? { lower } : {}), ...(upper ? { upper } : {}), messages: [] };
+      group.messages.push(candidate);
+      groups.set(key, group);
+    }
+
+    let appended = maximumSeq;
+    for (const group of groups.values()) {
+      const messages = group.messages.sort((left, right) =>
+        left.position - right.position || left.id.localeCompare(right.id));
+      if (!group.upper) {
+        for (const message of messages) {
+          appended += 1;
+          if (!Number.isFinite(appended)) {
+            throw new ApiError(40901, '来源历史已超过可用的时间线编号范围，已暂停写入并保留当前历史');
+          }
+          sequences.set(message.id, appended);
+          used.add(appended);
+        }
+        continue;
+      }
+
+      if (group.lower && group.lower.seq === group.upper.seq) {
+        if (group.lower.eventId !== group.upper.eventId ||
+            group.lower.type !== 'assistant_message' || group.upper.type !== 'assistant_message') {
+          throw new ApiError(40901, '来源历史补入位置与现有事件顺序冲突，已暂停写入并保留当前历史');
+        }
+        // 同一轮的多个回答片段可能曾合并到一张助手事件。中间补回片段时按来源
+        // 位置重建这张事件，避免把它硬插到同一个序号或拆成顺序错误的卡片。
+        for (const message of messages) mergedEvents.set(message.id, group.upper.eventId);
+        continue;
+      }
+
+      const low = group.lower?.seq ?? 0;
+      const high = group.upper.seq;
+      if (!(high > low)) {
+        throw new ApiError(40901, '来源历史补入位置与现有事件顺序冲突，已暂停写入并保留当前历史');
+      }
+      const bounds = [low, ...[...used].filter(seq => seq > low && seq < high).sort((left, right) => left - right), high];
+      const intervals = bounds.slice(1).map((right, index) => ({
+        left: bounds[index], right, width: right - bounds[index],
+      })).filter(interval => interval.width > 0)
+        .sort((left, right) => right.width - left.width);
+      let allocated: number[] | undefined;
+      for (const interval of intervals) {
+        const values: number[] = [];
+        let previous = interval.left;
+        for (let index = 1; index <= messages.length; index++) {
+          const value = interval.left + interval.width * index / (messages.length + 1);
+          if (!Number.isFinite(value) || !(value > previous) || !(value < interval.right) || used.has(value)) break;
+          values.push(value);
+          previous = value;
+        }
+        if (values.length === messages.length) {
+          allocated = values;
+          break;
+        }
+      }
+      if (!allocated) {
+        throw new ApiError(40901, '来源历史中间位置缺少可用的时间线编号，已暂停写入并保留现有事件');
+      }
+      messages.forEach((message, index) => {
+        sequences.set(message.id, allocated[index]);
+        used.add(allocated[index]);
+      });
+    }
+    return { sequences, mergedEvents };
+  }
+
   private externalSessionSourceUserEvent(
     harness: ExternalSessionHarness,
     profileKey: string,
@@ -886,7 +1043,7 @@ export class Store extends DatabaseConnection {
    */
   recordExternalSessionTurn(
     sessionId: string,
-    messages: Array<{ id: string; role: 'user' | 'assistant'; content: string; createdAt?: string }>,
+    messages: ExternalSessionCapturedMessage[],
     local: ExternalSessionLocalTurn,
     sourceRevision?: string,
     sourceCwd?: string,
@@ -894,7 +1051,8 @@ export class Store extends DatabaseConnection {
     const normalize = (value: string) => value.replace(/\r\n?/gu, '\n').trim();
     const comparable = (value: string) => normalize(value).replace(/\n+/gu, '');
     const assistantContent = normalize(local.assistantContent ?? '');
-    const assistantMessages = messages.filter(message => message.role === 'assistant' && message.content.trim());
+    const assistantMessages = messages.filter(message =>
+      !message.internal && message.role === 'assistant' && message.content.trim());
     const combinedAssistant = normalize(assistantMessages.map(message => message.content).join('\n\n'));
     const localComparable = comparable(assistantContent);
     const sourceComparable = comparable(combinedAssistant);
@@ -903,7 +1061,7 @@ export class Store extends DatabaseConnection {
     const relatedAssistant = Boolean(sourceComparable) && (
       sourceIsComplete || localComparable.startsWith(sourceComparable));
     const userMatch = local.userSourceMessageId
-      ? messages.find(message => message.role === 'user' && message.id === local.userSourceMessageId)
+      ? messages.find(message => !message.internal && message.role === 'user' && message.id === local.userSourceMessageId)
       : undefined;
     let assistantComplete = sourceIsComplete;
     let mappedAssistantEvent = relatedAssistant
@@ -926,12 +1084,21 @@ export class Store extends DatabaseConnection {
         if (!message.id) continue;
         const createdAt = message.createdAt && !Number.isNaN(Date.parse(message.createdAt))
           ? new Date(message.createdAt).toISOString() : null;
-        const isMappedUser = message === userMatch;
-        const isMappedAssistant = assistantMessages.includes(message);
-        const eventId = isMappedUser ? local.userEventId : isMappedAssistant ? mappedAssistantEvent : undefined;
-        const bodySynced = isMappedUser || isMappedAssistant && assistantComplete && Boolean(mappedAssistantEvent);
-        const sourcePosition = nextSourcePosition;
-        if (nextSourcePosition !== null) nextSourcePosition += 1;
+        const internal = message.internal === true;
+        const isMappedUser = !internal && message === userMatch;
+        const isMappedAssistant = !internal && assistantMessages.includes(message);
+        const eventId = internal ? undefined
+          : isMappedUser ? local.userEventId : isMappedAssistant ? mappedAssistantEvent : undefined;
+        const bodySynced = internal ||
+          isMappedUser || isMappedAssistant && assistantComplete && Boolean(mappedAssistantEvent);
+        const explicitPosition = typeof message.sourcePosition === 'number' &&
+          Number.isFinite(message.sourcePosition) && message.sourcePosition >= 0
+          ? message.sourcePosition : undefined;
+        const sourcePosition = explicitPosition ?? nextSourcePosition;
+        if (sourcePosition !== null) {
+          nextSourcePosition = nextSourcePosition === null
+            ? sourcePosition + 1 : Math.max(nextSourcePosition, sourcePosition + 1);
+        }
         const existing = this.get<{ bodySynced: number; origin: string }>(`SELECT body_synced AS bodySynced,origin
           FROM external_session_messages WHERE session_id=? AND source_item_id=?`, sessionId, message.id);
         if (existing?.bodySynced === 1) {
@@ -949,7 +1116,7 @@ export class Store extends DatabaseConnection {
             content=excluded.content,body_synced=excluded.body_synced,
             event_id=coalesce(excluded.event_id,event_id),
             source_position=coalesce(excluded.source_position,source_position)`,
-        sessionId, message.id, message.role, createdAt, 'local', message.content.trim(), Number(bodySynced),
+        sessionId, message.id, message.role, createdAt, internal ? 'internal' : 'local', message.content.trim(), Number(bodySynced),
         eventId ?? null, sourcePosition);
       }
       if (sourceRevision) this.updateExternalSessionRevision(sessionId, sourceRevision, sourceCwd);
@@ -1118,6 +1285,11 @@ export class Store extends DatabaseConnection {
         }
         importedMessages++;
       }
+      // 先把整批来源消息映射到已有事件之间的空位，再写入事件。逐条取中点会
+      // 在几十条中间历史后耗尽浮点数精度；预先按缺口分配可保持来源顺序。
+      const plannedSources = this.planImportedSourceEventSequences(
+        input, sessionId, sourcePositions, repairedSourceIds, seq);
+      const plannedSourceSequences = plannedSources.sequences;
       for (const message of input.messages) {
         const content = message.content.trim();
         if (!content || !message.id) continue;
@@ -1146,13 +1318,28 @@ export class Store extends DatabaseConnection {
             WHERE session_id=? AND source_item_id=?`, content, sessionId, message.id);
           continue;
         }
+        const mergedEventId = plannedSources.mergedEvents.get(message.id);
+        if (mergedEventId) {
+          this.run(`INSERT INTO external_session_messages
+            (session_id,source_item_id,role,created_at,origin,content,body_synced,event_id,source_position)
+            VALUES (?,?,?,?,?,?,1,?,?)
+            ON CONFLICT(session_id,source_item_id) DO UPDATE SET
+              role=excluded.role,created_at=coalesce(excluded.created_at,created_at),
+              origin='imported',content=excluded.content,body_synced=1,
+              event_id=excluded.event_id,source_position=coalesce(excluded.source_position,source_position)`,
+          sessionId, message.id, message.role, createdAt, 'imported', content, mergedEventId, sourcePosition ?? null);
+          importedMessages++;
+          continue;
+        }
         const type = role === 'user' ? 'user_message' : 'assistant_message';
-        let eventSeq: number | undefined;
+        let eventSeq = plannedSourceSequences.get(message.id);
         let anchoredUserEvent: string | undefined;
         if (role === 'assistant') {
           anchoredUserEvent = this.externalSessionSourceUserEvent(
             input.sourceHarness, input.profileKey, input.externalId, message.id, sessionId);
-          if (anchoredUserEvent) eventSeq = this.assistantEventSequence(anchoredUserEvent, sessionId);
+          if (eventSeq === undefined && anchoredUserEvent) {
+            eventSeq = this.assistantEventSequence(anchoredUserEvent, sessionId);
+          }
         }
         if (eventSeq === undefined) {
           if (sourcePosition !== undefined && sourcePosition > appendAfterPosition) {
@@ -1188,6 +1375,14 @@ export class Store extends DatabaseConnection {
         insertEvent.run(eventId, sessionId, eventSeq, role, type, payload, createdAt);
         if (eventSeq > seq) seq = eventSeq;
         importedMessages++;
+      }
+      for (const eventId of new Set(plannedSources.mergedEvents.values())) {
+        const rows = this.all<{ content: string }>(
+          `SELECT content FROM external_session_messages
+           WHERE session_id=? AND event_id=? AND body_synced=1
+           ORDER BY source_position,rowid`, sessionId, eventId);
+        const content = rows.map(row => row.content.trim()).filter(Boolean).join('\n\n');
+        if (content) this.updateAssistantEvent(eventId, content);
       }
 
       let resumeBound = existing?.resumeBound ?? false;
@@ -2959,7 +3154,7 @@ export class Store extends DatabaseConnection {
     });
   }
 
-  /** 发现缓存（/v1/models 真实上报值）：endpointKey -> { at, baseUrl, windows }，30 天 TTL */
+  /** 发现缓存（/v1/models 真实上报值）：endpointKey -> 上下文窗口与最大输出限制，30 天 TTL */
   discoveredContextWindows(): Record<string, DiscoveredContextWindowRecord> {
     const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='discovered_context_windows'");
     const clean: Record<string, DiscoveredContextWindowRecord> = {};
@@ -2969,7 +3164,9 @@ export class Store extends DatabaseConnection {
       const now = Date.now();
       for (const [key, entry] of Object.entries(parsed)) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-        const record = entry as { at?: unknown; baseUrl?: unknown; windows?: unknown };
+        const record = entry as {
+          at?: unknown; baseUrl?: unknown; windows?: unknown; outputLimits?: unknown;
+        };
         const at = typeof record.at === 'number' && Number.isFinite(record.at) ? record.at : 0;
         if (at <= 0 || now - at > DISCOVERED_CTX_TTL_MS) continue;
         const windows: Record<string, number> = {};
@@ -2977,7 +3174,14 @@ export class Store extends DatabaseConnection {
           const value = normalizeContextWindowTokens(tokens);
           if (modelId && value !== undefined) windows[modelId] = value;
         }
-        clean[key] = { at, baseUrl: typeof record.baseUrl === 'string' ? record.baseUrl : '', windows };
+        const outputLimits: Record<string, number> = {};
+        for (const [modelId, tokens] of Object.entries((record.outputLimits ?? {}) as Record<string, unknown>)) {
+          const value = normalizeContextWindowTokens(tokens);
+          if (modelId && value !== undefined) outputLimits[modelId] = value;
+        }
+        clean[key] = {
+          at, baseUrl: typeof record.baseUrl === 'string' ? record.baseUrl : '', windows, outputLimits,
+        };
       }
     } catch {
       // 损坏的发现缓存按空处理。
@@ -2986,7 +3190,12 @@ export class Store extends DatabaseConnection {
   }
 
   /** 落库持久化 /v1/models 发现的上下文窗口（带时间戳与 baseUrl，重启后仍可采信真实上报值） */
-  saveDiscoveredContextWindows(apiType: string, baseUrl: string, windows: Record<string, number>) {
+  saveDiscoveredContextWindows(
+    apiType: string,
+    baseUrl: string,
+    windows: Record<string, number>,
+    outputLimits: Record<string, number> = {},
+  ) {
     return this.transaction(() => {
       const cache = this.discoveredContextWindows();
       const key = apiType + ':' + baseUrl.replace(/\/+$/u, '');
@@ -2995,7 +3204,14 @@ export class Store extends DatabaseConnection {
         const value = normalizeContextWindowTokens(tokens);
         if (modelId && value !== undefined) clean[modelId] = value;
       }
-      if (Object.keys(clean).length) cache[key] = { at: Date.now(), baseUrl, windows: clean };
+      const cleanOutputs: Record<string, number> = {};
+      for (const [modelId, tokens] of Object.entries(outputLimits)) {
+        const value = normalizeContextWindowTokens(tokens);
+        if (modelId && value !== undefined) cleanOutputs[modelId] = value;
+      }
+      if (Object.keys(clean).length || Object.keys(cleanOutputs).length) {
+        cache[key] = { at: Date.now(), baseUrl, windows: clean, outputLimits: cleanOutputs };
+      }
       else delete cache[key];
       this.run("INSERT INTO app_settings VALUES ('discovered_context_windows',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
         JSON.stringify(cache));

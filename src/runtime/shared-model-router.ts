@@ -5,10 +5,10 @@ import type {
 } from '../shared/contract.ts';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
-import { resolveContextWindow as resolveContextWindowResolution } from '../shared/context-window.ts';
 import { isLoopbackUrl } from '../shared/contract.ts';
 import type { Store } from '../storage/db.ts';
 import type { LocalModelRelay, RelayLease } from './local-model-relay.ts';
+import { Models } from './models.ts';
 import { probeSharedModel } from './shared-model-probe.ts';
 
 const supportedProtocols: Partial<Record<HarnessId, AgentModelProtocol>> = {
@@ -33,6 +33,9 @@ export interface SharedModelLease {
   modelId: string;
   identity: string;
   expiresAt: number;
+  /** 共享供应商已经解析出的模型边界，供 Pi 等原生引擎生成模型配置。 */
+  contextWindow: number;
+  maxOutputTokens?: number;
 }
 
 export class ModelRouteChangedError extends Error {
@@ -53,13 +56,20 @@ export class SharedModelRouter {
   private readonly store: Store;
   private readonly host: HostBridge;
   private readonly relay: LocalModelRelay;
+  private readonly modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'>;
   private readonly leases = new Map<string, RelayLease>();
   private readonly leaseIds = new Map<string, string>();
 
-  constructor(store: Store, host: HostBridge, relay: LocalModelRelay) {
+  constructor(
+    store: Store,
+    host: HostBridge,
+    relay: LocalModelRelay,
+    modelLimits: Pick<Models, 'contextWindow' | 'maxOutputTokens'> = new Models(store, host),
+  ) {
     this.store = store;
     this.host = host;
     this.relay = relay;
+    this.modelLimits = modelLimits;
   }
 
   private automaticConnections(): ResolvedAgentModelConnection[] {
@@ -252,12 +262,7 @@ export class SharedModelRouter {
     const connection = this.resolveConnection(connectionId);
     if (!connection) return undefined;
     const provider = this.store.provider(connection.providerId);
-    const overrides = this.store.modelContextOverrides()[provider.id] ?? {};
-    const key = provider.apiType + ':' + provider.baseUrl.replace(/\/+$/u, '');
-    return resolveContextWindowResolution({
-      modelId, userOverride: overrides[modelId], providerDefault: overrides['*'],
-      discovered: this.store.discoveredContextWindows()[key]?.windows[modelId],
-    }).tokens;
+    return this.modelLimits.contextWindow({ id: modelId, provider });
   }
 
   async issue(
@@ -306,9 +311,13 @@ export class SharedModelRouter {
     });
     this.leases.set(relayLease.id, relayLease);
     this.leaseIds.set(relayLease.token, relayLease.id);
+    const selection = { id: modelId, provider };
+    const contextWindow = this.modelLimits.contextWindow(selection);
+    const maxOutputTokens = this.modelLimits.maxOutputTokens(selection, connection.protocol);
     return {
       baseUrl: relayLease.baseUrl, token: relayLease.token, protocol: relayLease.protocol,
       modelId: relayLease.modelId, identity: relayLease.identity, expiresAt: relayLease.expiresAt,
+      contextWindow, ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     };
   }
 

@@ -277,6 +277,12 @@ export interface ExternalSessionMessage {
   createdAt?: string;
 }
 
+/** 收尾核对时同时保留可见消息与不应进入聊天的引擎内部消息。 */
+export interface ExternalSessionCapturedMessage extends ExternalSessionMessage {
+  internal?: boolean;
+  sourcePosition?: number;
+}
+
 export interface ExternalSessionPreview extends ExternalSessionSummary {
   profileLabel: string;
   sourceRevision: string;
@@ -1422,6 +1428,7 @@ export interface ModelDiscoverItem {
   ownedBy?: string;
   isRoutingGroup?: boolean;
   contextWindow?: number;
+  maxOutputTokens?: number;
 }
 
 /** 模型上下文窗口解析来源（优先级：user > discovered > provider > builtin > fallback） */

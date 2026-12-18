@@ -1,5 +1,6 @@
 import type {
-  AgentTaskMode, ExternalSessionHarness, ExternalSessionMessage, ExternalSessionSummary, HarnessCapabilities, HarnessId,
+  AgentTaskMode, ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, ExternalSessionSummary,
+  HarnessCapabilities, HarnessId,
   HarnessInfo, Input, ReasoningLevel, StreamEvents, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import type { PermissionGate } from '../permission-gate.ts';
@@ -76,7 +77,7 @@ export interface HarnessExternalSessionSource {
     signal: AbortSignal,
   ): Promise<{
     summary: ExternalSessionSummary;
-    messages: ExternalSessionMessage[];
+    messages: ExternalSessionCapturedMessage[];
     /** 本次原生轮次最初的用户输入所对应的来源消息 ID。 */
     userMessageId?: string;
     sourceRevision?: string;
@@ -97,6 +98,9 @@ export interface HarnessTurnRequest {
   modelRoute?: {
     baseUrl: string; token: string; protocol: 'anthropic-messages' | 'openai-responses' | 'openai-chat-completions';
     modelId: string; identity: string; expiresAt: number;
+    /** 共享连接解析后的真实模型边界，供需要写入原生模型配置的引擎使用。 */
+    contextWindow?: number;
+    maxOutputTokens?: number;
   };
   externalSessionId?: string;
   handoffPrefix?: string;

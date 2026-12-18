@@ -300,7 +300,8 @@ export async function startRuntime({
   externalHarnesses ??= [new ClaudeCodeAdapter(), new CodexAdapter(), new PiAdapter(home), ...createBuiltinAcpHarnesses()];
   const store = new Store(home);
   const modelRelay = await startLocalModelRelay();
-  const sharedModels = new SharedModelRouter(store, host, modelRelay);
+  const models = new Models(store, host);
+  const sharedModels = new SharedModelRouter(store, host, modelRelay, models);
   const jobs = new DatabaseJobs(home);
   const largePreviewCache = new Map<string, boolean>();
   function isLargePreview(sessionId: string, kind: 'args' | 'output' | 'diff' | 'table', id: string, query: string) {
@@ -361,7 +362,6 @@ export async function startRuntime({
   };
   const snapshots = new Snapshots(store, home);
   const checkpoints = new GitCheckpoints(store, home);
-  const models = new Models(store, host);
   const plugins = new PluginLoader(store, host, home, appPath);
   let mcp: McpManager;
   try {
@@ -1250,10 +1250,16 @@ export async function startRuntime({
         }
         if (method === 'GET' && action === 'history') {
           const cursor = url.searchParams.get('before');
-          if (cursor !== null && (!/^[1-9]\d*$/u.test(cursor) || !Number.isSafeInteger(Number(cursor)))) throw badRequest();
+          let before: number | undefined;
+          if (cursor !== null) {
+            const parsed = Number(cursor);
+            if (cursor.length > 128 || !Number.isFinite(parsed) || parsed <= 0 ||
+                String(parsed) !== cursor) throw badRequest();
+            before = parsed;
+          }
           // 用户打开会话（首次页）时补偿此前写入时间线失败的编排总结；失败记录保留脱敏错误码与重试次数。
           if (cursor === null) pipeline.recoverWorkflowChatDeliveries(id);
-          const page = store.historyPage(id, cursor === null ? undefined : Number(cursor), compact);
+          const page = store.historyPage(id, before, compact);
           const turnIds = new Set<string>();
           for (const { payload } of page.events) {
             if (typeof payload.turnId === 'string') turnIds.add(payload.turnId);
