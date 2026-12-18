@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 export const screenshot = 'data:image/png;base64,c2NyZWVuc2hvdA==';
 
-export function memoryBrowser() {
+export function memoryBrowser(options = {}) {
   const states = new Map();
   const work = new Map();
   const temporary = new Map();
@@ -64,7 +64,17 @@ export function memoryBrowser() {
       revealed.push({ id, ...options });
       return save(id, { lastObservationId: null, screenshotDataUrl: null, elements: [] });
     },
-    async act(id) { return save(id, { lastObservationId: null, screenshotDataUrl: null, elements: [] }); },
+    async act(id, _mode, action) {
+      // 默认视为输入已交给页面；用例可以通过 act 选项把结果改写成结果未知、未发出或直接抛错。
+      const outcome = await options.act?.(id, action, states.get(id));
+      if (outcome instanceof Error) throw outcome;
+      // page：随这次动作一起变化的页面状态（例如需要人工处理的原因）。
+      const { page = {}, ...receipt } = outcome ?? { state: 'dispatched' };
+      return save(id, {
+        lastObservationId: null, screenshotDataUrl: null, elements: [], ...page,
+        lastAction: { action: action.action, at: new Date().toISOString(), ...receipt },
+      });
+    },
     async setVisibility(id, _mode, visible) { return save(id, { isVisible: visible }); },
     async requestHumanHandoff(id) { return save(id, { isVisible: true, lastObservationId: null, screenshotDataUrl: null, elements: [] }); },
     async resolveHandoff(id) { return save(id, { handoffReason: null }); },
@@ -72,7 +82,7 @@ export function memoryBrowser() {
     async closePage(id, mode) {
       const closed = save(id, {
         mode, isOpen: false, isVisible: false, url: '', title: '', handoffReason: null,
-        lastObservationId: null, screenshotDataUrl: null, elements: [], error: null,
+        lastObservationId: null, screenshotDataUrl: null, elements: [], error: null, lastAction: undefined,
       });
       if (mode === 'ephemeral') temporary.delete(id);
       return closed;

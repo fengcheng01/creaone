@@ -2,13 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { BrowserWindow, session } from 'electron';
 import type { Session } from 'electron';
 import { browserActSchema, emptyBrowserState, isHttpUrl } from '../src/shared/contract.ts';
-import type { BrowserHostBridge, BrowserMode, BrowserSessionState } from '../src/shared/contract.ts';
+import type {
+  BrowserActionReceipt, BrowserHostBridge, BrowserMode, BrowserSessionState,
+} from '../src/shared/contract.ts';
 import { ApiError, staleObservation } from '../src/shared/errors.ts';
 import {
-  captureScreenshot, collectPageSnapshot, collectTargets, detectChallenge, dispatchBrowserAction,
+  captureScreenshot, collectPageSnapshot, collectTargets, detectChallenge, dispatchBrowserAction, markDispatch,
   pageContentFromSnapshot, scrollSnapshotIntoView, urlChallenge,
 } from './browser-cdp.ts';
-import type { BrowserTarget, CollectedPageSnapshot, SendCommand } from './browser-cdp.ts';
+import type { BrowserDispatchReceipt, BrowserTarget, CollectedPageSnapshot, SendCommand } from './browser-cdp.ts';
 import {
   clearBlockedWindow, consumeBlockedWindow, markBlockedWindow, shouldReclaimHiddenWindow,
 } from './browser-host-lifecycle.ts';
@@ -23,6 +25,8 @@ type BrowserEntry = {
   readSnapshot?: { id: string; createdAt: number; value: CollectedPageSnapshot };
   reason: string | null;
   error: string | null;
+  /** 最近一次动作是否真的发给了页面；保留到下一次动作，供上层判断能否重放。 */
+  lastAction?: BrowserActionReceipt;
   interaction: number;
   windowBlocked: boolean;
   handoffPending: boolean;
@@ -67,13 +71,23 @@ function command(entry: BrowserEntry, revision?: number): SendCommand {
   const debuggerApi = entry.window.webContents.debugger;
   if (!debuggerApi.isAttached()) debuggerApi.attach('1.3');
   return async <T>(method: string, params?: object) => {
-    if (entry.window.isDestroyed() || (revision !== undefined && entry.revision !== revision)) throw staleObservation();
+    // 发出前就被拒绝：页面没有收到这条命令。
+    if (entry.window.isDestroyed() || (revision !== undefined && entry.revision !== revision)) {
+      throw markDispatch(staleObservation(), 'not_dispatched');
+    }
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        debuggerApi.sendCommand(method, params) as Promise<T>,
+        (async () => {
+          try {
+            return await debuggerApi.sendCommand(method, params) as T;
+          } catch (error) {
+            // 命令已经交给 Chromium 才失败（调试连接断开、页面被关闭）：无法确认页面是否处理。
+            throw markDispatch(error, 'unknown');
+          }
+        })(),
         new Promise<never>((_resolve, reject) => {
-          timeout = setTimeout(() => reject(new ApiError(50001, '工作浏览器页面响应超时')), 5000);
+          timeout = setTimeout(() => reject(markDispatch(new ApiError(50001, '工作浏览器页面响应超时'), 'unknown')), 5000);
         }),
       ]);
     } finally {
@@ -101,6 +115,7 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
       screenshotDataUrl: entry.observation?.screenshotDataUrl ?? null,
       elements: entry.observation ? [...entry.observation.targets.values()].map(target => target.element) : [],
       error: entry.error,
+      ...(entry.lastAction ? { lastAction: entry.lastAction } : {}),
     };
   }
 
@@ -297,6 +312,7 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
         clearBlockedWindow(entry);
         entry.error = null;
         entry.reason = null;
+        entry.lastAction = undefined;
         const contents = entry.window.webContents;
         const timeout = setTimeout(() => { if (!contents.isDestroyed()) contents.stop(); }, 15_000);
         try {
@@ -418,24 +434,32 @@ export function createBrowserHost(options: { hiddenWindowIdleMs?: number } = {})
         if (priorBlocked) throw priorBlocked;
         const send = command(entry, entry.revision);
         clearBlockedWindow(entry);
+        let receipt: BrowserDispatchReceipt;
         try {
           await challenge(entry, send);
-          if (!entry.reason) {
+          if (entry.reason) receipt = { state: 'not_dispatched', error: '页面需要人工处理后才能操作' };
+          else {
             if (action.data.action !== 'scroll') clearReadSnapshot(entry);
-            await dispatchBrowserAction(entry.window.webContents, send, action.data, target);
-            await new Promise<void>(resolve => setImmediate(resolve));
-            const latestBlocked = takeBlockedWindow(entry);
-            if (latestBlocked) {
-              entry.error = blockedWindowMessage;
-              throw latestBlocked;
-            }
+            receipt = await dispatchBrowserAction(entry.window.webContents, send, action.data, target);
           }
-          return state(id, mode, entry);
         } catch (error) {
+          // 输入事件开始发出之前就失败：页面没有收到任何输入，照原样报错，由上层记为「未发出」。
           emit(entry);
           if (error instanceof ApiError) throw error;
           throw new ApiError(40001, '工作浏览器无法对当前页面执行该动作');
         }
+        // 输入事件已经开始发出：之后无论页面跳转、超时还是断线，都只记在回执里，不再当作动作失败。
+        entry.lastAction = {
+          ...receipt, action: action.data.action,
+          ...(target?.element.name ? { targetName: target.element.name } : {}),
+          at: new Date().toISOString(),
+        };
+        if (receipt.state !== 'not_dispatched') {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          // 点击打开的新窗口被拦截：动作已经发出，只附带提示，不回滚成失败。
+          if (takeBlockedWindow(entry)) entry.error = blockedWindowMessage;
+        }
+        return state(id, mode, entry);
       });
     },
     async setVisibility(id, mode, visible) {

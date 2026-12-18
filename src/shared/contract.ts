@@ -133,6 +133,8 @@ export const browserActSchema = z.object({
   observationId: id, action: browserAction, targetId: id.optional(),
   text: z.string().max(32_768).optional(), key: z.string().min(1).max(32).optional(),
   deltaY: z.number().min(-100_000).max(100_000).optional(),
+  /** 显式重试：上一个相同动作已发出或结果未知时，重新观察并确认未生效后才能带上。 */
+  retry: z.boolean().optional(),
 }).strict().refine(input => {
   if (input.action === 'click') return input.targetId !== undefined;
   if (input.action === 'type' || input.action === 'select') return input.targetId !== undefined && input.text !== undefined;
@@ -1696,6 +1698,23 @@ export interface BrowserElementInfo {
   box?: { x: number; y: number; width: number; height: number };
 }
 
+/**
+ * 动作回执：这次动作是否真的发给了页面。
+ * - not_dispatched：发出前就被拒绝，页面没有收到任何输入，刷新目标后可以重试；
+ * - dispatched：输入事件已被页面接收，效果需要重新观察确认；
+ * - unknown：可能已经发出（超时、断线或页面跳转打断了确认），不能直接算失败也不能算成功。
+ */
+export type BrowserActionReceiptState = 'not_dispatched' | 'dispatched' | 'unknown';
+export interface BrowserActionReceipt {
+  state: BrowserActionReceiptState;
+  action: BrowserActionType;
+  /** 目标元素的名称（点击、输入、选择时）。 */
+  targetName?: string;
+  /** 未发出或结果未知时的原因；是固定文案，不含页面内容。 */
+  error?: string;
+  at: string;
+}
+
 export interface BrowserSessionState {
   sessionId: string;
   supported: boolean;
@@ -1710,6 +1729,8 @@ export interface BrowserSessionState {
   screenshotDataUrl: string | null;
   elements: BrowserElementInfo[];
   error: string | null;
+  /** 最近一次动作的回执；没有执行过动作时缺省。 */
+  lastAction?: BrowserActionReceipt;
   updatedAt: string;
 }
 

@@ -1,13 +1,29 @@
 import { emptyBrowserState, isHttpUrl, withoutObservation } from '../shared/contract.ts';
-import type { BrowserAction, BrowserHandoffAction, BrowserHostBridge, BrowserMode, BrowserSessionState, Publish } from '../shared/contract.ts';
-import { ApiError, staleObservation } from '../shared/errors.ts';
+import type {
+  BrowserAction, BrowserActionReceipt, BrowserHandoffAction, BrowserHostBridge, BrowserMode, BrowserSessionState, Publish,
+} from '../shared/contract.ts';
+import { ApiError, replayBlockedAction, staleObservation } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 
 type SessionBrowser = {
   state: BrowserSessionState;
   queue: Promise<unknown>;
   pending?: Handoff;
+  /** 最近一次动作的回执；fingerprint 用来识别「同一个动作」。 */
+  tracked?: { receipt: BrowserActionReceipt; fingerprint?: string };
 };
+
+/**
+ * 会提交或发送内容的动作（同一页面上的同一次点击、同一个按键、同一段输入）才需要防重放；
+ * 滚动、返回、刷新和重复选择同一个选项不会造成重复提交。
+ */
+function actionFingerprint(state: BrowserSessionState, input: BrowserAction): string | undefined {
+  const page = state.url.split('#')[0];
+  if (input.action === 'press') return JSON.stringify(['press', page, input.key]);
+  if (input.action !== 'click' && input.action !== 'type') return undefined;
+  const element = state.elements.find(item => item.targetId === input.targetId);
+  return JSON.stringify([input.action, page, element?.tag, element?.role, element?.name, input.action === 'type' ? input.text : null]);
+}
 type Handoff = {
   reason: string;
   turnId: string;
@@ -154,9 +170,36 @@ export class BrowserManager {
       const { mode, lastObservationId } = context.state;
       if (input.observationId !== lastObservationId) throw staleObservation();
       this.ensureAvailable(context);
+      // 上一个相同动作已经交给页面或结果未知：不替模型重放，先重新观察，再由调用方显式重试。
+      const fingerprint = actionFingerprint(context.state, input);
+      const previous = context.tracked;
+      if (fingerprint && previous?.fingerprint === fingerprint && previous.receipt.state !== 'not_dispatched' && input.retry !== true) {
+        throw replayBlockedAction();
+      }
       this.update(context, withoutObservation(context.state), scope?.turnId);
-      return this.update(context, await host.act(id, mode, input), scope?.turnId);
+      try {
+        const next = await host.act(id, mode, input);
+        // 宿主没有给出回执（旧桥接）时，返回即视为已经发出。
+        const receipt = next.lastAction ?? { state: 'dispatched' as const, action: input.action, at: new Date().toISOString() };
+        context.tracked = { receipt, fingerprint };
+        return this.update(context, next, scope?.turnId);
+      } catch (error) {
+        // 宿主只在页面收到任何输入之前报错：这次动作没有发出，刷新目标后可以重试。
+        context.tracked = {
+          receipt: {
+            state: 'not_dispatched', action: input.action,
+            error: error instanceof Error ? error.message : String(error), at: new Date().toISOString(),
+          },
+          fingerprint,
+        };
+        throw error;
+      }
     });
+  }
+
+  /** 最近一次动作的回执；没有执行过动作时缺省。 */
+  receipt(id: string) {
+    return this.context(id).tracked?.receipt;
   }
 
   setVisibility(id: string, visible: boolean) {

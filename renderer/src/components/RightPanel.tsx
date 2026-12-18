@@ -22,6 +22,7 @@ import {
 } from "../../../common/table-view";
 import { mergeDiffTimeline, type UnifiedDiffFileItem } from "../utils/diffTimeline";
 import { resolveHarnessDisplayMeta } from "../utils/harness";
+import { browserReceiptText } from "../utils/browserUpdate";
 import {
   resolveWorkflowApprovalAttention,
   resolveWorkflowCurrentPhaseLabel,
@@ -1551,6 +1552,16 @@ export const RightPanel: React.FC = () => {
                   <div className="browser-error-box">
                     <strong>最近错误：</strong>
                     {browserState.error}
+                  </div>
+                )}
+
+                {browserState?.lastAction && (
+                  <div
+                    className={`browser-receipt-box ${browserState.lastAction.state}`}
+                    data-testid="browser-action-receipt"
+                  >
+                    <strong>最近动作回执：</strong>
+                    {browserReceiptText(browserState.lastAction)}
                   </div>
                 )}
               </div>

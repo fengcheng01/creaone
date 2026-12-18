@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { app, BrowserWindow, session } from 'electron';
 import { createBrowserHost } from '../electron/dist/electron/browser-host.js';
 import { listenLoopback } from '../electron/dist/src/platform/loopback.js';
+import { BrowserManager } from '../electron/dist/src/runtime/browser-manager.js';
 
 const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-browser-host-')));
 app.setPath('userData', home);
@@ -17,8 +18,19 @@ app.on('web-contents-created', (_event, contents) => {
 });
 const dynamicPageText = Array.from({ length: 12 }, (_, index) =>
   `动态段落 ${index} ${'甲'.repeat(60)}`).join('\n');
+// 页面真正收到的提交次数：验证回执丢失时不会重复提交。
+let submissions = 0;
 const server = createServer((req, res) => {
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  if (req.url.startsWith('/submitted')) {
+    submissions += 1;
+    return res.end('<title>Submitted</title><p>已提交</p>');
+  }
+  if (req.url === '/lost-receipt') {
+    // 按下后页面主线程卡住 6 秒再提交：宿主等不到确认（5 秒超时），但提交确实会成功；页面地址不变。
+    return res.end(`<title>Lost Receipt</title><button id="submit" onmousedown="const end = Date.now() + 6000;
+      while (Date.now() < end) {} fetch('/submitted');">提交</button>`);
+  }
   if (req.url === '/login') return res.end('<input type="password">');
   if (req.url.startsWith('/next')) return res.end('<title>Next</title><button>Back</button>');
   if (req.url.startsWith('/clicked')) {
@@ -115,9 +127,11 @@ async function verifyBrowserHost() {
   observed = await host.observe('one', 'work');
   stage = '选择下拉选项';
   const combo = observed.elements.find(element => element.tag === 'select');
-  await assert.rejects(host.act('one', 'work', {
+  const notSelected = await host.act('one', 'work', {
     action: 'select', targetId: combo.targetId, observationId: observed.lastObservationId, text: 'Disabled',
-  }), { code: 40001 });
+  });
+  assert.equal(notSelected.lastAction.state, 'not_dispatched');
+  assert.match(notSelected.lastAction.error, /未找到可用选项|选择未生效/u);
   observed = await host.observe('one', 'work');
   await host.act('one', 'work', { action: 'select', targetId: observed.elements.find(element => element.tag === 'select').targetId,
     observationId: observed.lastObservationId, text: 'Second' });
@@ -127,6 +141,8 @@ async function verifyBrowserHost() {
   const unlisten = host.onStateChanged(state => { if (state.title === 'Next') next.resolve(state); });
   const submit = observed.elements.find(element => element.role === 'button');
   const clicked = await host.act('one', 'work', { action: 'click', targetId: submit.targetId, observationId: observed.lastObservationId });
+  assert.equal(clicked.lastAction.state, 'dispatched');
+  assert.equal(clicked.lastAction.targetName, 'Go');
   if (clicked.title === 'Next') next.resolve(clicked);
   assert.equal((await next.promise).url, base + '/next?name=Hello&pick=Dos');
   unlisten();
@@ -283,14 +299,47 @@ async function verifyBrowserHost() {
   assert.ok(based.links.some(link => link.text === '查看详情' && link.url === base + '/wiki/details'),
     JSON.stringify(based.links));
 
-  stage = '新窗口请求返回明确错误';
+  stage = '新窗口被拦截时点击仍记为已发出';
   await host.open('one', 'work', base + '/popup');
   observed = await host.observe('one', 'work');
   const popupButton = observed.elements.find(element => element.name === '打开新窗口');
-  await assert.rejects(host.act('one', 'work', {
+  const popupClick = await host.act('one', 'work', {
     action: 'click', targetId: popupButton.targetId, observationId: observed.lastObservationId,
-  }), error => error.code === 40001 && /新窗口已拦截/u.test(error.message));
+  });
+  assert.equal(popupClick.lastAction.state, 'dispatched');
+  assert.match(popupClick.error ?? '', /新窗口已拦截/u);
   assert.equal((await host.observe('one', 'work')).url, base + '/popup');
+
+  stage = '提交成功但回执丢失：记为结果未知，同一个提交不会被自动重放';
+  const manager = new BrowserManager({ session: id => ({ id }), append() {} }, () => {}, host);
+  const countUntil = async expected => {
+    for (let i = 0; i < 90 && submissions < expected; i++) await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(submissions, expected);
+  };
+  try {
+    await manager.open('two', base + '/lost-receipt', 'work');
+    let seen = await manager.observe('two');
+    const submitAgain = extra => ({
+      action: 'click', targetId: seen.elements.find(element => element.name === '提交').targetId, observationId: seen.lastObservationId, ...extra,
+    });
+    const lost = await manager.act('two', submitAgain());
+    assert.equal(lost.lastAction.state, 'unknown');
+    assert.match(lost.lastAction.error, /响应超时/u);
+    assert.equal(submissions, 0, '按下尚未处理完，提交还没发生');
+    await countUntil(1);
+    // 页面恢复后重新观察，原样再点两次都被拦下：提交不会重复。
+    seen = await manager.observe('two');
+    await assert.rejects(manager.act('two', submitAgain()), error => error.code === 40902 && /^action_replay_blocked:/u.test(error.message));
+    await assert.rejects(manager.act('two', submitAgain()), error => /^action_replay_blocked:/u.test(error.message));
+    assert.equal(manager.receipt('two').state, 'unknown');
+    assert.equal(submissions, 1);
+    // 确认未生效后显式重试：才会发出第二次。
+    const retried = await manager.act('two', submitAgain({ retry: true }));
+    assert.equal(retried.lastAction.state, 'unknown');
+    await countUntil(2);
+  } finally {
+    await manager.close();
+  }
 
   stage = '延迟的新窗口请求保留到下一次读取';
   await host.open('one', 'work', base + '/delayed-popup');
@@ -355,7 +404,7 @@ let stage = '启动 Electron';
 const timeout = setTimeout(() => {
   console.error('Electron 实窗浏览器验证超时：' + stage);
   app.exit(124);
-}, 25_000);
+}, 45_000);
 void app.whenReady().then(verifyBrowserHost).then(() => 0, error => {
   console.error(error);
   return 1;

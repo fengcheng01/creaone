@@ -6,6 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
+  browserReceiptText,
   formatAssetPlatformLabel,
   formatReleaseNotes,
   formatPlatformLabel,
@@ -244,4 +245,32 @@ test("formatUpdateProgress 在总长度未知时只报到已下载量", () => {
   // 服务端返回的 Content-Length 与实际字节数不一致时，百分比不越界。
   assert.deepEqual(formatUpdateProgress(4096, 2048).percent, 100);
   assert.deepEqual(formatUpdateProgress(-1, 2048).percent, 0);
+});
+
+test("动作回执在面板上区分已发出、未发出与结果未知，不把未知说成失败或成功", () => {
+  const at = "2026-12-19T00:00:00.000Z";
+  assert.equal(
+    browserReceiptText({ state: "dispatched", action: "click", targetName: "提交", at }),
+    "点击「提交」：输入已交给页面，效果需要重新观察确认；不要重复提交或发送"
+  );
+  assert.equal(
+    browserReceiptText({ state: "unknown", action: "click", targetName: "提交", error: "页面在动作执行途中跳转或变化，无法确认动作是否完整执行", at }),
+    "点击「提交」：可能已经发出但无法确认，不要重复；先重新观察确认结果，无法确认时请人工检查"
+      + "（页面在动作执行途中跳转或变化，无法确认动作是否完整执行）"
+  );
+  assert.equal(
+    browserReceiptText({ state: "not_dispatched", action: "reload", error: "stale_observation: 页面观察已过期，动作没有发出，请先重新执行 browser_observe 定位目标", at }),
+    "刷新：页面没有收到输入，修正原因并重新观察后可以重试"
+      + "（stale_observation: 页面观察已过期，动作没有发出，请先重新执行 browser_observe 定位目标）"
+  );
+  assert.match(browserReceiptText({ state: "dispatched", action: "press", at }), /^按键：输入已交给页面/u);
+  assert.match(browserReceiptText({ state: "dispatched", action: "some-new-action", at }), /^some-new-action：/u);
+
+  const panel = readFileSync(new URL("../src/components/RightPanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /data-testid="browser-action-receipt"/u);
+  assert.match(panel, /className=\{`browser-receipt-box \$\{browserState\.lastAction\.state\}`\}/u);
+  const styles = readFileSync(new URL("../src/styles/app.css", import.meta.url), "utf8");
+  for (const state of ["dispatched", "not_dispatched", "unknown"]) {
+    assert.match(styles, new RegExp(`\\.browser-receipt-box\\.${state} \\{`, "u"));
+  }
 });

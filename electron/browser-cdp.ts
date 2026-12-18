@@ -557,7 +557,7 @@ export async function collectPageContent(
   return pageContentFromSnapshot(await collectPageSnapshot(send, page, options), options);
 }
 
-async function press(send: SendCommand, key: string) {
+function keyEvents(key: string): Array<[string, object]> {
   const code = Object.hasOwn(keys, key) ? keys[key] : undefined;
   if (code === undefined && !/^[a-zA-Z0-9]$/u.test(key)) {
     throw new ApiError(40001, '该按键不在工作浏览器的支持范围内');
@@ -565,33 +565,99 @@ async function press(send: SendCommand, key: string) {
   const windowsVirtualKeyCode = code ?? key.toUpperCase().charCodeAt(0);
   const text = code === undefined || key === ' ' ? key : key === 'Enter' ? '\r' : undefined;
   const options = { key, windowsVirtualKeyCode };
-  await send('Input.dispatchKeyEvent', { ...options, type: text === undefined ? 'rawKeyDown' : 'keyDown', text });
-  await send('Input.dispatchKeyEvent', { ...options, type: 'keyUp' });
+  return [
+    ['Input.dispatchKeyEvent', { ...options, type: text === undefined ? 'rawKeyDown' : 'keyDown', text }],
+    ['Input.dispatchKeyEvent', { ...options, type: 'keyUp' }],
+  ];
+}
+
+/**
+ * 一次动作的派发回执：输入事件确认已交给页面，或带着原因结束。
+ * 发出前的检查失败仍然抛错（页面没有收到任何输入）；一旦开始发送输入事件，就只返回回执，不再抛“动作失败”。
+ */
+export type BrowserDispatchReceipt =
+  | { state: 'dispatched' }
+  | { state: 'not_dispatched' | 'unknown'; error: string };
+
+const dispatchOutcome = 'browserDispatchOutcome';
+
+/** 标记一次发送：发出前就被拒绝（页面没有收到），或已交给浏览器但没有拿到确认。 */
+export function markDispatch<T>(error: T, outcome: 'not_dispatched' | 'unknown'): T {
+  if (error && typeof error === 'object' && !(dispatchOutcome in error)) {
+    Object.defineProperty(error, dispatchOutcome, { value: outcome });
+  }
+  return error;
+}
+
+export function dispatchOutcomeOf(error: unknown): 'not_dispatched' | 'unknown' | undefined {
+  return error && typeof error === 'object' && dispatchOutcome in error
+    ? (error as Record<string, unknown>)[dispatchOutcome] as 'not_dispatched' | 'unknown'
+    : undefined;
+}
+
+/** 回执里的原因只用固定文案或协议错误文本，不带页面内容。 */
+function failureText(error: unknown) {
+  if (error instanceof Error) return error.message;
+  return typeof error === 'string' ? error : '工作浏览器页面没有确认这次输入';
+}
+
+function dispatchFailure(error: unknown, sent: boolean): BrowserDispatchReceipt {
+  const message = failureText(error);
+  // 第一步发出前就被拒绝才算未发出；已经发出一部分、超时或断线都算结果未知。
+  if (!sent && dispatchOutcomeOf(error) === 'not_dispatched') return { state: 'not_dispatched', error: message };
+  return {
+    state: 'unknown',
+    error: sent && dispatchOutcomeOf(error) === 'not_dispatched'
+      ? '页面在动作执行途中跳转或变化，无法确认动作是否完整执行'
+      : message,
+  };
+}
+
+/** 依次发送输入事件，按实际发出到哪一步给出回执。 */
+async function sendInput(send: SendCommand, steps: Array<[method: string, params: object]>): Promise<BrowserDispatchReceipt> {
+  let sent = false;
+  for (const [method, params] of steps) {
+    try {
+      await send(method, params);
+      sent = true;
+    } catch (error) {
+      return dispatchFailure(error, sent);
+    }
+  }
+  return { state: 'dispatched' };
 }
 
 // macOS 的原生菜单不会可靠响应后台窗口的方向键。只在已观察到的 select 上
 // 执行固定动作，选项文本始终作为 CDP 数据传递，不拼接到函数中。
-async function selectOption(send: SendCommand, backendNodeId: number, text: string) {
+async function selectOption(send: SendCommand, backendNodeId: number, text: string): Promise<BrowserDispatchReceipt> {
   const { object } = await send<{ object: { objectId?: string } }>('DOM.resolveNode', { backendNodeId });
   const objectId = object.objectId;
   if (!objectId) throw new ApiError(40001, '下拉元素已失效');
   try {
-    const { result } = await send<{ result: { value?: boolean } }>('Runtime.callFunctionOn', {
-      objectId, arguments: [{ value: text }], returnByValue: true,
-      functionDeclaration: `function (text) {
-        if (!this.isConnected || this.matches(':disabled')) return false;
-        const option = Array.from(this.options).find(item =>
-          !item.matches(':disabled') && (item.value === text || item.label === text));
-        if (!option) return false;
-        this.focus();
-        if (!this.isConnected || !this.contains(option) || option.matches(':disabled')) return false;
-        this.selectedIndex = option.index;
-        this.dispatchEvent(new Event('input', { bubbles: true }));
-        this.dispatchEvent(new Event('change', { bubbles: true }));
-        return option.selected;
-      }`,
-    });
-    if (result.value !== true) throw new ApiError(40001, '下拉元素中未找到可用选项或选择未生效');
+    let outcome: { result: { value?: boolean } };
+    try {
+      outcome = await send('Runtime.callFunctionOn', {
+        objectId, arguments: [{ value: text }], returnByValue: true,
+        functionDeclaration: `function (text) {
+          if (!this.isConnected || this.matches(':disabled')) return false;
+          const option = Array.from(this.options).find(item =>
+            !item.matches(':disabled') && (item.value === text || item.label === text));
+          if (!option) return false;
+          this.focus();
+          if (!this.isConnected || !this.contains(option) || option.matches(':disabled')) return false;
+          this.selectedIndex = option.index;
+          this.dispatchEvent(new Event('input', { bubbles: true }));
+          this.dispatchEvent(new Event('change', { bubbles: true }));
+          return option.selected;
+        }`,
+      });
+    } catch (error) {
+      return dispatchFailure(error, false);
+    }
+    // 选择由页面脚本完成并带回结果：没有选中就是没有生效，可以重试。
+    return outcome.result.value === true
+      ? { state: 'dispatched' }
+      : { state: 'not_dispatched', error: '下拉元素中未找到可用选项或选择未生效' };
   } finally {
     await send('Runtime.releaseObject', { objectId }).catch(() => {});
   }
@@ -649,24 +715,28 @@ async function pointHitsTarget(send: SendCommand, backendNodeId: number, point: 
   }
 }
 
-export async function dispatchBrowserAction(contents: WebContents, send: SendCommand, action: BrowserAction, target?: BrowserTarget) {
+export async function dispatchBrowserAction(
+  contents: WebContents, send: SendCommand, action: BrowserAction, target?: BrowserTarget,
+): Promise<BrowserDispatchReceipt> {
   const { nodeId: backendNodeId, element } = target ?? {};
   if (action.targetId && (!backendNodeId || element?.disabled)) throw new ApiError(40001, '观察中没有可操作的目标元素');
   if (action.action === 'back') {
-    if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
-    return;
+    if (!contents.navigationHistory.canGoBack()) return { state: 'not_dispatched', error: '没有可以返回的历史页面' };
+    contents.navigationHistory.goBack();
+    return { state: 'dispatched' };
   }
-  if (action.action === 'reload') { contents.reload(); return; }
+  if (action.action === 'reload') { contents.reload(); return { state: 'dispatched' }; }
   if (action.action === 'scroll') {
     const { cssVisualViewport } = await send<{ cssVisualViewport: { clientWidth: number; clientHeight: number } }>('Page.getLayoutMetrics');
-    await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: cssVisualViewport.clientWidth / 2, y: cssVisualViewport.clientHeight / 2,
-      deltaX: 0, deltaY: action.deltaY });
-    return;
+    return sendInput(send, [['Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x: cssVisualViewport.clientWidth / 2, y: cssVisualViewport.clientHeight / 2,
+      deltaX: 0, deltaY: action.deltaY,
+    }]]);
   }
   if (action.action === 'press') {
+    const events = keyEvents(action.key!);
     if (backendNodeId) await send('DOM.focus', { backendNodeId });
-    await press(send, action.key!);
-    return;
+    return sendInput(send, events);
   }
   if (!backendNodeId) throw new ApiError(40001, '该动作需要有效的目标元素');
   if (action.action === 'click') {
@@ -688,9 +758,11 @@ export async function dispatchBrowserAction(contents: WebContents, send: SendCom
     }
     if (!clickPoint) throw new ApiError(40001, '目标被遮挡，未执行点击');
     const mouse = { x: clickPoint.x, y: clickPoint.y, button: 'left', clickCount: 1 };
-    await send('Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed', buttons: 1 });
-    await send('Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased', buttons: 0 });
-    return;
+    // 按下后页面可能立刻跳转（例如提交），松开事件发不出去：这时点击已经到达页面，按结果未知返回。
+    return sendInput(send, [
+      ['Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed', buttons: 1 }],
+      ['Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased', buttons: 0 }],
+    ]);
   }
   const { node } = await send<{ node: DomNode }>('DOM.describeNode', { backendNodeId });
   if (action.action === 'type') {
@@ -699,9 +771,8 @@ export async function dispatchBrowserAction(contents: WebContents, send: SendCom
       throw new ApiError(40001, '目标元素不支持自动输入，请使用人工接管');
     }
     await send('DOM.focus', { backendNodeId });
-    await send('Input.insertText', { text: action.text });
-    return;
+    return sendInput(send, [['Input.insertText', { text: action.text }]]);
   }
   if (node.localName !== 'select') throw new ApiError(40001, 'select 动作需要原生下拉选择元素');
-  await selectOption(send, backendNodeId, action.text!);
+  return selectOption(send, backendNodeId, action.text!);
 }

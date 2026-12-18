@@ -4750,6 +4750,25 @@ html[data-theme="dark"] .model-source-badge.builtin {
   line-height: 1.5;
   word-break: break-word;
 }
+/* 动作回执：已发出、未发出、结果未知三种状态分别着色；结果未知不显示成失败，也不显示成成功。 */
+.browser-receipt-box {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.browser-receipt-box.dispatched { border-color: color-mix(in srgb, var(--green) 35%, var(--border)); color: var(--text-primary); }
+.browser-receipt-box.not_dispatched { border-color: color-mix(in srgb, var(--red) 35%, var(--border)); }
+.browser-receipt-box.unknown {
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--border));
+  background: var(--amber-soft);
+  color: var(--text-primary);
+}
 
 .browser-obs-chip {
   font-family: var(--font-mono);

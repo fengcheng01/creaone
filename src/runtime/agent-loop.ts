@@ -6,8 +6,8 @@ import { extname, relative, resolve } from 'node:path';
 import { fileInfo, hostHomeDirectory, resolveHostPath, within } from '../platform/paths.ts';
 import { emptyBodySchema, mcpUpsertSchema, NATIVE_HARNESS, projectActionInputSchema } from '../shared/contract.ts';
 import type {
-  ArtifactPreviewPayload, AttachmentMeta, StreamEvents, CompactSessionResult, HistoryEvent, Input, ProjectActionId, ProjectActionResult,
-  Publish, Risk, Session, SessionStats, Snapshot, WorkspaceProjectActionsConfig,
+  ArtifactPreviewPayload, AttachmentMeta, BrowserActionReceipt, StreamEvents, CompactSessionResult, HistoryEvent, Input,
+  ProjectActionId, ProjectActionResult, Publish, Risk, Session, SessionStats, Snapshot, WorkspaceProjectActionsConfig,
 } from '../shared/contract.ts';
 import { ApiError, apiError, classifyProviderError, toolFailureSummary } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
@@ -1214,8 +1214,18 @@ export class AgentLoop {
             if (name === 'run_shell') {
               const status = output as { exitCode: number; timedOut: boolean };
               ok = status.exitCode === 0 && !status.timedOut;
-            } else ok = !remoteMcp || !(output as { isError?: boolean }).isError;
-            summary = ok ? '操作完成' : remoteMcp ? 'MCP 工具报告执行失败' : '命令执行失败或超时';
+              summary = ok ? '操作完成' : '命令执行失败或超时';
+            } else if (name === 'browser_act') {
+              // 动作回执：已发出才算完成；结果未知不算成功，也不能让模型当成失败去重试。
+              const receipt = (output as { receipt: BrowserActionReceipt }).receipt;
+              ok = receipt.state === 'dispatched';
+              summary = receipt.state === 'dispatched' ? '动作已发出，待重新观察确认结果'
+                : receipt.state === 'unknown' ? '动作可能已发出，结果未知；先重新观察，不要重复'
+                  : `动作未发出：${receipt.error ?? '原因未知'}`;
+            } else {
+              ok = !remoteMcp || !(output as { isError?: boolean }).isError;
+              summary = ok ? '操作完成' : remoteMcp ? 'MCP 工具报告执行失败' : '命令执行失败或超时';
+            }
           }
         } catch (error) {
           if (!signal.aborted && error instanceof WorkerGuidanceError) {

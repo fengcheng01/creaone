@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  collectPageContent, collectPageSnapshot, collectTargets, dispatchBrowserAction, pageContentFromSnapshot,
+  collectPageContent, collectPageSnapshot, collectTargets, dispatchBrowserAction, markDispatch, pageContentFromSnapshot,
   scrollSnapshotIntoView,
 } from '../electron/browser-cdp.ts';
 import { browserReadSchema } from '../src/shared/contract.ts';
@@ -679,4 +679,150 @@ test('继续读取正文的接口参数必须携带 snapshotId', () => {
   assert.equal(browserReadSchema.safeParse({ includeValues: 'yes' }).success, false);
   assert.equal(browserReadSchema.safeParse({ matchOffset: 20 }).success, false);
   assert.equal(browserReadSchema.safeParse({ query: '登录', matchOffset: 20 }).success, true);
+});
+
+/** 可编排的 CDP 应答：pageInput 记录真正发给页面的输入事件，failIn 决定某条输入命令如何失败。 */
+function scriptableSend({ failIn, onCommand } = {}) {
+  const pageInput = [];
+  const send = async (method, params) => {
+    // 点击前的命中测试也走 Runtime.callFunctionOn，但不是输入；只有下拉选择真正改动了页面。
+    const input = method.startsWith('Input.') ||
+      (method === 'Runtime.callFunctionOn' && params.functionDeclaration.includes('selectedIndex'));
+    if (input) {
+      const failure = await failIn?.(method, params, pageInput);
+      if (failure) throw failure;
+      pageInput.push({ method, params });
+      return method === 'Runtime.callFunctionOn' ? { result: { value: true } } : {};
+    }
+    if (method === 'DOM.describeNode') return { node: { localName: 'button', attributes: [] } };
+    if (method === 'DOM.scrollIntoViewIfNeeded' || method === 'DOM.focus' || method === 'Runtime.releaseObject') return {};
+    if (method === 'DOM.getBoxModel') return { model: { border: border(100, 100, 160, 60) } };
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600 } };
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'object-' + params.backendNodeId } };
+    if (method === 'Runtime.callFunctionOn') return { result: { value: true } };
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  return { send, pageInput };
+}
+
+const submitTarget = { nodeId: 10, element: { targetId: 'observation:1', role: 'button', name: '提交', tag: 'button' } };
+const click = { observationId: 'observation', action: 'click', targetId: 'observation:1' };
+
+test('点击已发出后页面跳转：回执为结果未知，不当作失败，也不声称成功', async () => {
+  let navigated = false;
+  const { send, pageInput } = scriptableSend({
+    // 按下已经到达页面并触发了提交跳转，松开时页面版本已变：宿主在发出前拒绝这条命令。
+    failIn: async (method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') navigated = true;
+      if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') {
+        return markDispatch(new Error('stale_observation: 页面观察已过期'), 'not_dispatched');
+      }
+      return undefined;
+    },
+  });
+  const receipt = await dispatchBrowserAction(contents(), send, click, submitTarget);
+  assert.equal(receipt.state, 'unknown');
+  assert.match(receipt.error, /页面在动作执行途中跳转/u);
+  // 页面确实收到了按下事件，且没有多发任何输入。
+  assert.deepEqual(pageInput.map(event => event.params.type), ['mousePressed']);
+  assert.equal(navigated, true);
+});
+
+test('第一条输入发出前就被拒绝：回执为未发出，页面没有收到任何输入', async () => {
+  for (const failure of [
+    markDispatch(new Error('stale_observation: 页面观察已过期'), 'not_dispatched'),
+    markDispatch({ code: 'WINDOW_DESTROYED' }, 'not_dispatched'),
+  ]) {
+    const { send, pageInput } = scriptableSend({ failIn: method => method === 'Input.dispatchMouseEvent' ? failure : undefined });
+    const receipt = await dispatchBrowserAction(contents(), send, click, submitTarget);
+    assert.equal(receipt.state, 'not_dispatched');
+    assert.equal(receipt.error, failure.message ?? '工作浏览器页面没有确认这次输入');
+    assert.deepEqual(pageInput, []);
+  }
+});
+
+test('输入已交给浏览器但没有拿到确认（超时、断线）：回执为结果未知', async () => {
+  const timeout = markDispatch(new Error('工作浏览器页面响应超时'), 'unknown');
+  const detached = markDispatch(new Error('Debugger is not attached to the target.'), 'unknown');
+  for (const failure of [timeout, detached, new Error('没有标记的失败')]) {
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      const { send, pageInput } = scriptableSend({
+        failIn: (method, params) => method === 'Input.dispatchMouseEvent' && params.type === type ? failure : undefined,
+      });
+      const receipt = await dispatchBrowserAction(contents(), send, click, submitTarget);
+      assert.equal(receipt.state, 'unknown', type);
+      assert.equal(pageInput.length, type === 'mousePressed' ? 0 : 1);
+    }
+  }
+});
+
+test('按键、输入、滚动与选择按实际发出到哪一步给出回执', async () => {
+  // 回车：按下已发出、松开前页面跳转。
+  const enter = scriptableSend({
+    failIn: (method, params) => method === 'Input.dispatchKeyEvent' && params.type === 'keyUp'
+      ? markDispatch(new Error('stale_observation'), 'not_dispatched') : undefined,
+  });
+  assert.deepEqual(
+    await dispatchBrowserAction(contents(), enter.send, { observationId: 'o', action: 'press', key: 'Enter' }),
+    { state: 'unknown', error: '页面在动作执行途中跳转或变化，无法确认动作是否完整执行' });
+  assert.deepEqual(enter.pageInput.map(event => event.params.type), ['keyDown']);
+
+  const keyBlocked = scriptableSend({
+    failIn: method => method === 'Input.dispatchKeyEvent' ? markDispatch(new Error('stale_observation'), 'not_dispatched') : undefined,
+  });
+  assert.deepEqual(
+    await dispatchBrowserAction(contents(), keyBlocked.send, { observationId: 'o', action: 'press', key: 'Enter' }),
+    { state: 'not_dispatched', error: 'stale_observation' });
+  const keyOk = scriptableSend();
+  assert.deepEqual(
+    await dispatchBrowserAction(contents(), keyOk.send, { observationId: 'o', action: 'press', key: 'Enter' }, submitTarget),
+    { state: 'dispatched' });
+  assert.deepEqual(keyOk.pageInput.map(event => event.params.type), ['keyDown', 'keyUp']);
+
+  // 输入文本：发出后超时算未知，发出前被拒算未发出。
+  const textbox = { nodeId: 11, element: { targetId: 'o:2', role: 'textbox', name: '留言', tag: 'input' } };
+  const type = { observationId: 'o', action: 'type', targetId: 'o:2', text: '你好' };
+  const typeLost = scriptableSend({
+    failIn: method => method === 'Input.insertText' ? markDispatch(new Error('工作浏览器页面响应超时'), 'unknown') : undefined,
+  });
+  assert.deepEqual(await dispatchBrowserAction(contents(), typeLost.send, type, textbox), { state: 'unknown', error: '工作浏览器页面响应超时' });
+  const typeRefused = scriptableSend({
+    failIn: method => method === 'Input.insertText' ? markDispatch(new Error('stale_observation'), 'not_dispatched') : undefined,
+  });
+  assert.deepEqual(await dispatchBrowserAction(contents(), typeRefused.send, type, textbox), { state: 'not_dispatched', error: 'stale_observation' });
+
+  const scrollOk = scriptableSend();
+  assert.deepEqual(
+    await dispatchBrowserAction(contents(), scrollOk.send, { observationId: 'o', action: 'scroll', deltaY: 300 }),
+    { state: 'dispatched' });
+  assert.equal(scrollOk.pageInput[0].params.type, 'mouseWheel');
+
+  // 下拉选择由页面脚本带回结果：没有选中就是没有生效，可以重试；调用本身超时才算未知。
+  const select = { observationId: 'o', action: 'select', targetId: 'o:3', text: 'Dos' };
+  const combo = { nodeId: 12, element: { targetId: 'o:3', role: 'combobox', name: 'Pick', tag: 'select' } };
+  const selectSend = (value, failure) => async (method, params) => {
+    if (method === 'DOM.describeNode') return { node: { localName: 'select', attributes: [] } };
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'object-12' } };
+    if (method === 'Runtime.releaseObject') return {};
+    if (method === 'Runtime.callFunctionOn') {
+      if (failure) throw failure;
+      return { result: { value } };
+    }
+    throw new Error('Unexpected CDP command ' + method);
+  };
+  assert.deepEqual(await dispatchBrowserAction(contents(), selectSend(false), select, combo),
+    { state: 'not_dispatched', error: '下拉元素中未找到可用选项或选择未生效' });
+  assert.deepEqual(
+    await dispatchBrowserAction(contents(), selectSend(true, markDispatch(new Error('工作浏览器页面响应超时'), 'unknown')), select, combo),
+    { state: 'unknown', error: '工作浏览器页面响应超时' });
+  assert.deepEqual(await dispatchBrowserAction(contents(), selectSend(true), select, combo), { state: 'dispatched' });
+
+  // 返回与刷新：没有历史页面时如实说明未发出。
+  assert.deepEqual(await dispatchBrowserAction(contents(), scriptableSend().send, { observationId: 'o', action: 'back' }),
+    { state: 'not_dispatched', error: '没有可以返回的历史页面' });
+  let reloaded = 0;
+  assert.deepEqual(
+    await dispatchBrowserAction({ ...contents(), reload: () => { reloaded++; } }, scriptableSend().send, { observationId: 'o', action: 'reload' }),
+    { state: 'dispatched' });
+  assert.equal(reloaded, 1);
 });
