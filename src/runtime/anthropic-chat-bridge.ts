@@ -360,6 +360,26 @@ function responseContent(value: unknown) {
   }).join('');
 }
 
+function rejectFilteredCompletion(value: unknown) {
+  if (value === 'content_filter') {
+    throw new ModelProtocolBridgeError(
+      '模型服务因内容过滤中止了响应，未返回完整内容',
+      502,
+      'api_error',
+    );
+  }
+}
+
+function assertCompletionOutput(hasText: boolean, hasCompleteTools: boolean) {
+  if (!hasText && !hasCompleteTools) {
+    throw new ModelProtocolBridgeError(
+      '模型服务返回了空回复，未包含正文或完整工具调用',
+      502,
+      'api_error',
+    );
+  }
+}
+
 /** 把非流式 Chat Completions 响应转换为 Anthropic Messages。 */
 export function chatCompletionToAnthropic(
   input: unknown,
@@ -373,12 +393,14 @@ export function chatCompletionToAnthropic(
   const choice = object(choices[0]);
   const message = object(choice?.message);
   if (!choice || !message) throw new ModelProtocolBridgeError('模型服务响应缺少 choices[0].message', 502, 'api_error');
+  rejectFilteredCompletion(choice.finish_reason);
   const content: JsonObject[] = [];
   const reasoning = string(message.reasoning_content);
   if (reasoning) {
     content.push({ type: 'thinking', thinking: reasoning, signature: chatReasoningSignature });
   }
   const text = responseContent(message.content);
+  const hasText = /\S/u.test(text);
   if (text) content.push({ type: 'text', text });
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const toolCallIds: string[] = [];
@@ -396,6 +418,7 @@ export function chatCompletionToAnthropic(
       input: toolInput(fn.arguments),
     });
   }
+  assertCompletionOutput(hasText, toolCalls.length > 0);
   if (reasoning) reasoningCache?.remember(toolCallIds, reasoning);
   if (!content.length) content.push({ type: 'text', text: '' });
   return {
@@ -488,6 +511,7 @@ type ToolState = {
   name: string;
   started: boolean;
   pendingArguments: string[];
+  argumentText: string;
 };
 
 /** 把 Chat Completions SSE 逐块转换为 Claude Code 使用的 Anthropic Messages SSE。 */
@@ -526,6 +550,7 @@ export async function* anthropicSseFromChatResponse(
   let reasoningBlock: number | undefined;
   let reasoningText = '';
   let textBlock: number | undefined;
+  let hasText = false;
   const tools = new Map<number, ToolState>();
   const openedTools: ToolState[] = [];
   let started = false;
@@ -616,7 +641,10 @@ export async function* anthropicSseFromChatResponse(
     const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
     const choice = object(choices[0]);
     if (!choice) return frames;
-    if (choice.finish_reason !== undefined && choice.finish_reason !== null) finish = choice.finish_reason;
+    if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
+      finish = choice.finish_reason;
+      rejectFilteredCompletion(finish);
+    }
     const delta = object(choice.delta) ?? {};
     const reasoningDelta = string(delta.reasoning_content);
     if (reasoningDelta && (reasoningBlock !== undefined || !openedTools.length)) {
@@ -639,6 +667,7 @@ export async function* anthropicSseFromChatResponse(
     }
     const contentDelta = responseContent(delta.content);
     if (contentDelta) {
+      hasText ||= /\S/u.test(contentDelta);
       frames.push(...closeReasoning());
       if (textBlock === undefined) {
         textBlock = nextBlockIndex++;
@@ -659,7 +688,7 @@ export async function* anthropicSseFromChatResponse(
         const index = Number.isSafeInteger(call.index) ? Number(call.index) : position;
         let state = tools.get(index);
         if (!state) {
-          state = { name: '', started: false, pendingArguments: [] };
+          state = { name: '', started: false, pendingArguments: [], argumentText: '' };
           tools.set(index, state);
         }
         const fn = object(call.function);
@@ -668,6 +697,7 @@ export async function* anthropicSseFromChatResponse(
         let argumentsText = '';
         if (typeof fn?.arguments === 'string') argumentsText = fn.arguments;
         else if (fn?.arguments && typeof fn.arguments === 'object') argumentsText = JSON.stringify(fn.arguments);
+        if (argumentsText) state.argumentText += argumentsText;
         if (!state.started) {
           if (argumentsText) state.pendingArguments.push(argumentsText);
           frames.push(...startTool(state));
@@ -718,8 +748,12 @@ export async function* anthropicSseFromChatResponse(
       throw new ModelProtocolBridgeError('模型服务在完成信号前中断了响应', 502, 'api_error');
     }
     for (const state of tools.values()) {
+      if (!state.name) throw new ModelProtocolBridgeError('模型服务返回了缺少名称的工具调用', 502, 'api_error');
+      toolInput(state.argumentText);
+    }
+    assertCompletionOutput(hasText, tools.size > 0);
+    for (const state of tools.values()) {
       if (!state.started) {
-        if (!state.name) throw new ModelProtocolBridgeError('模型服务返回了缺少名称的工具调用', 502, 'api_error');
         for (const frame of startTool(state)) yield frame;
       }
     }
