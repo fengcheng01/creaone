@@ -3,11 +3,17 @@
  * 仅运行内置白名单命令，不接受任何用户拼接参数；安装完成后由调用方重新探测。
  */
 import { homedir } from 'node:os';
+import { posix, win32 } from 'node:path';
 import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
 import type { HarnessInstallResult } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
+import { cliVersion } from './cli-version.ts';
 
 type InstallSpec = { packages: string[]; bin: string; label: string; ignoreScripts?: boolean };
+
+function isWindowsAbsolutePath(value: string) {
+  return win32.isAbsolute(value) && /^(?:[a-z]:[\\/]|\\\\)/iu.test(value);
+}
 
 /** 各引擎对应的 npm 包与可执行名（与前端可安装清单保持一致） */
 const installSpecs: Record<string, InstallSpec> = {
@@ -19,6 +25,7 @@ const installSpecs: Record<string, InstallSpec> = {
   'gemini-cli': { packages: ['@google/gemini-cli'], bin: 'gemini', label: 'Gemini CLI' },
   // Qoder 官方推荐安装脚本，npm 包保留为兼容安装渠道，提供 qoder / qodercli 两个入口。
   qoder: { packages: ['@qoder-ai/qodercli'], bin: 'qoder', label: 'Qoder CLI', ignoreScripts: false },
+  'qoder-cn': { packages: ['@qodercn-ai/qoderclicn'], bin: 'qodercn', label: 'Qoder CN CLI', ignoreScripts: false },
   // ZCode 通过 ACP 桥接接入：acp-extension-zcode 提供 acp-extension-zcode / zcode-acp 等 bin。
   // 该桥接会调用本机已安装并登录的 ZCode CLI（或经 ZCODE_BIN 指定）。
   zcode: { packages: ['acp-extension-zcode'], bin: 'acp-extension-zcode', label: 'ZCode ACP 桥接' },
@@ -33,7 +40,58 @@ export function agentPackage(id: string) {
   return id !== 'zcode' && isInstallableHarness(id) ? installSpecs[id].packages[0] : null;
 }
 
-export async function installHarness(id: string, signal: AbortSignal): Promise<HarnessInstallResult> {
+/** npm 全局 bin 的固定候选；Windows 不接受 bin 目录或 PATH，防止命中另一个同名旧入口。 */
+export function npmGlobalExecutableCandidates(
+  prefix: string,
+  bin: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const root = prefix.trim().replace(/^"(.*)"$/u, '$1');
+  if (!root) return [];
+  if (platform === 'win32') {
+    return isWindowsAbsolutePath(root) ? [win32.join(root, bin.toLowerCase().endsWith('.cmd') ? bin : bin + '.cmd')] : [];
+  }
+  return posix.isAbsolute(root) ? [posix.join(root, 'bin', bin)] : [];
+}
+
+/** 只读取实际前缀，不接受 npm 警告或相对路径冒充安装目录。 */
+export function parseNpmGlobalPrefix(stdout: string, platform: NodeJS.Platform = process.platform): string | null {
+  for (const raw of stdout.split(/\r?\n/u).reverse()) {
+    const candidate = raw.trim().replace(/^"(.*)"$/u, '$1');
+    if (!candidate) continue;
+    if (platform === 'win32' ? isWindowsAbsolutePath(candidate) : posix.isAbsolute(candidate)) return candidate;
+  }
+  return null;
+}
+
+function commandOutput(stdout: string, stderr: string, fallback: string) {
+  return (stdout.trim() || stderr.trim() || fallback).slice(-800);
+}
+
+/** MiMo 的 npm 包首次运行才下载真实程序，必须与 12 秒 ACP 握手分离并允许取消。 */
+const MIMO_FIRST_RUN_TIMEOUT_MS = 120_000;
+
+async function validateMimoFirstRun(executablePath: string, signal: AbortSignal, timeoutMs: number) {
+  const result = await runProcess(executablePath, ['--version'], homedir(), signal, timeoutMs, process.env,
+    { outputPolicy: 'head_tail' });
+  const output = [result.stdout, result.stderr].filter(Boolean).join('\n').trim();
+  const detail = output.slice(-800);
+  if (result.timedOut) {
+    throw new ApiError(50001,
+      `MiMo Code 首次下载超时：${Math.max(1, Math.round(timeoutMs / 1000))} 秒内没有完成。请检查网络后重试安装`);
+  }
+  if (result.exitCode !== 0 || !cliVersion(output)) {
+    throw new ApiError(50001,
+      `MiMo Code 首次下载失败：${detail || `版本检查退出码 ${result.exitCode}`}。请检查网络后重试安装`);
+  }
+  return output;
+}
+
+export async function installHarness(
+  id: string,
+  signal: AbortSignal,
+  options: { mimoFirstRunTimeoutMs?: number } = {},
+): Promise<HarnessInstallResult> {
   const spec = installSpecs[id];
   if (!spec) throw new ApiError(40001, '该引擎暂不支持一键安装，请参考官方文档手动安装');
   const npm = resolveCliExecutable('npm');
@@ -49,6 +107,22 @@ export async function installHarness(id: string, signal: AbortSignal): Promise<H
     const detail = output.slice(-800) || ('npm 退出码 ' + result.exitCode);
     throw new ApiError(50001, (result.timedOut ? '安装超时：' : '安装失败：') + detail);
   }
-  const executablePath = resolveCliExecutable(spec.bin);
-  return { installed: Boolean(executablePath), command, output: output.slice(-2000), executablePath };
+  // 必须继续使用执行安装的同一个 npm；安装后的 PATH 没有刷新，也不能拿 PATH 中同名旧版本代替。
+  const prefixResult = await runProcess(npm, ['prefix', '-g'], homedir(), signal, 10_000);
+  if (prefixResult.timedOut || prefixResult.exitCode !== 0) {
+    throw new ApiError(50001, '安装已完成，但无法确认 npm 全局安装目录：' +
+      commandOutput(prefixResult.stdout, prefixResult.stderr, `npm prefix 退出码 ${prefixResult.exitCode}`));
+  }
+  const prefix = parseNpmGlobalPrefix(prefixResult.stdout);
+  if (!prefix) {
+    throw new ApiError(50001, '安装已完成，但 npm 没有返回有效的全局安装目录：' +
+      commandOutput(prefixResult.stdout, prefixResult.stderr, '空输出'));
+  }
+  const candidates = npmGlobalExecutableCandidates(prefix, spec.bin);
+  const executablePath = candidates.map(candidate => resolveCliExecutable(spec.bin, candidate)).find(Boolean) ?? null;
+  if (!executablePath) return { installed: false, command, output: output.slice(-2000), executablePath };
+  if (id === 'mimo-code') {
+    await validateMimoFirstRun(executablePath, signal, options.mimoFirstRunTimeoutMs ?? MIMO_FIRST_RUN_TIMEOUT_MS);
+  }
+  return { installed: true, command, output: output.slice(-2000), executablePath };
 }

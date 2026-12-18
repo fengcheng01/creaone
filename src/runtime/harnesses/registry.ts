@@ -3,7 +3,9 @@ import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
 import { NATIVE_HARNESS, VERSION } from '../../shared/contract.ts';
-import type { HarnessCapabilities, HarnessId, HarnessInfo, HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
+import type {
+  HarnessCapabilities, HarnessId, HarnessInfo, HarnessModelOption, HarnessRuntimeConfig, UpdateHarnessConfigInput,
+} from '../../shared/contract.ts';
 import { normalizeContextWindowTokens } from '../../shared/context-window.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
@@ -56,7 +58,7 @@ export class HarnessRegistry {
     models: Map<string, number>;
     reported: Map<string, number>;
   }>();
-  private readonly configFor: (id: HarnessId) => UpdateHarnessConfigInput;
+  private readonly configFor: (id: HarnessId) => HarnessRuntimeConfig;
   private readonly options: HarnessRegistryOptions;
   private readonly shutdown = new AbortController();
   private readonly users = new Map<HarnessAdapter, { count: number; idle: PromiseWithResolvers<void> }>();
@@ -64,7 +66,7 @@ export class HarnessRegistry {
 
   constructor(
     adapters: HarnessAdapter[],
-    configFor: (id: HarnessId) => UpdateHarnessConfigInput,
+    configFor: (id: HarnessId) => HarnessRuntimeConfig,
     options: HarnessRegistryOptions = {},
   ) {
     this.adapters = new Map(adapters.map(adapter => [adapter.id, adapter]));
@@ -140,7 +142,7 @@ export class HarnessRegistry {
     this.retiring.add(closed);
   }
 
-  private cacheFingerprint(id: HarnessId, config: UpdateHarnessConfigInput) {
+  private cacheFingerprint(id: HarnessId, config: HarnessRuntimeConfig) {
     const executable = id === NATIVE_HARNESS ? null : resolveHarnessExecutable(id, config);
     const nativeConfig = id === NATIVE_HARNESS ? '' : this.adapters.get(id)?.nativeConfigRevision?.(config) ?? '';
     let stamp = '';
@@ -423,11 +425,16 @@ const BUILTIN_COMMANDS: Record<string, string> = {
   'mimo-code': 'mimo',
   antigravity: 'agy',
   qoder: 'qoder',
+  'qoder-cn': 'qodercn',
   zcode: 'acp-extension-zcode',
 };
 
-export function resolveHarnessExecutable(id: HarnessId, config?: UpdateHarnessConfigInput) {
-  return resolveCliExecutable(config?.command ?? BUILTIN_COMMANDS[id] ?? id, config?.executablePath);
+export function resolveHarnessExecutable(id: HarnessId, config?: HarnessRuntimeConfig) {
+  const command = config?.command ?? BUILTIN_COMMANDS[id] ?? id;
+  // 手动路径和安装器确认的入口都不能在失效后回退 PATH，否则会静默切到同名旧程序。
+  if (config?.executablePath?.trim()) return resolveCliExecutable(command, config.executablePath);
+  if (config?.installedExecutablePath?.trim()) return resolveCliExecutable(command, config.installedExecutablePath);
+  return resolveCliExecutable(command);
 }
 
 export function modelOptions(models: HarnessModelOption[], defaultModel: string) {
@@ -447,10 +454,10 @@ export function hasCredentials(filename: string, matches: (auth: Record<string, 
 
 export async function probeCli(
   adapter: { id: HarnessId; name: string; capabilities: HarnessCapabilities }, command: string,
-  config: UpdateHarnessConfigInput, authenticated: boolean, signal: AbortSignal,
+  config: HarnessRuntimeConfig, authenticated: boolean, signal: AbortSignal,
 ): Promise<HarnessInfo> {
   const configuredPath = config.executablePath ?? '';
-  const executablePath = resolveCliExecutable(command, configuredPath);
+  const executablePath = resolveHarnessExecutable(adapter.id, { ...config, command });
   let output = '';
   try {
     if (executablePath) {

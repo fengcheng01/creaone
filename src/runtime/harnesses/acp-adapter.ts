@@ -6,14 +6,16 @@ import { join } from 'node:path';
 import { dataHome } from '../../platform/paths.ts';
 import { resolveCliExecutable, runProcess, spawnCliProcess } from '../../platform/process.ts';
 import { VERSION } from '../../shared/contract.ts';
-import type { AcpHarnessPreset, HarnessInfo, HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
+import type {
+  AcpHarnessPreset, HarnessInfo, HarnessModelOption, HarnessRuntimeConfig, UpdateHarnessConfigInput,
+} from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { assessShellCommand } from '../../tools/shell-tool.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { nativeConfigRevision } from './native-config.ts';
-import { modelOptions } from './registry.ts';
+import { modelOptions, resolveHarnessExecutable } from './registry.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
@@ -29,6 +31,8 @@ export const ACP_HARNESS_PRESETS: AcpHarnessPreset[] = [
     command: 'agy', args: ['acp'], defaultModel: '' },
   { id: 'qoder', name: 'Qoder (ACP)', description: 'Qoder 官方编程 Agent（qoder --acp）',
     command: 'qoder', args: ['--acp'], defaultModel: '' },
+  { id: 'qoder-cn', name: 'Qoder CN (ACP)', description: 'Qoder 中国版编程 Agent（qodercn --acp）',
+    command: 'qodercn', args: ['--acp'], defaultModel: '' },
   { id: 'zcode', name: 'ZCode (ACP)', description: '智谱 Z.AI ZCode CLI（GLM 模型，经 acp-extension-zcode 桥接为 ACP）',
     command: 'acp-extension-zcode', args: [], defaultModel: '' },
   { id: 'gemini-cli', name: 'Gemini CLI (ACP)', description: 'Google Gemini CLI（通过 ACP 协议接入）',
@@ -64,6 +68,33 @@ const records = (value: unknown) => Array.isArray(value) ? value.map(object) : [
 /** 是否为引擎握手超时（冷启动慢）：这类失败换个新进程重试一次通常就能成功。 */
 function isHandshakeTimeout(error: unknown): boolean {
   return error instanceof ApiError && error.code === 50001 && error.message.startsWith('等待引擎响应超时');
+}
+
+function qoderLogin(presetId?: string) {
+  return presetId === 'qoder-cn'
+    ? { command: 'qodercn login', token: 'QODERCN_PERSONAL_ACCESS_TOKEN' }
+    : { command: 'qoder login', token: 'QODER_PERSONAL_ACCESS_TOKEN' };
+}
+
+function sanitizeProbeError(error: unknown) {
+  const rpcDetail = error && typeof error === 'object'
+    ? (error as { rpcDetail?: unknown }).rpcDetail : undefined;
+  const message = typeof rpcDetail === 'string' && rpcDetail
+    ? rpcDetail
+    : error instanceof Error ? error.message : typeof error === 'string' ? error : '未知错误';
+  return message
+    .replace(/\b(Bearer)\s+[^\s"']+/giu, '$1 [已脱敏]')
+    .replace(/\b(api[-_ ]?key|access[-_ ]?token|authorization|password|secret)\b(\s*[:=]\s*)[^\s,;]+/giu,
+      '$1$2[已脱敏]')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/gu, '[已脱敏]')
+    .slice(0, 300);
+}
+
+function isQoderCredentialFailure(error: unknown) {
+  const rpcDetail = error && typeof error === 'object' ? (error as { rpcDetail?: unknown }).rpcDetail : undefined;
+  const message = `${typeof rpcDetail === 'string' ? rpcDetail : ''} ${error instanceof Error ? error.message : String(error ?? '')}`;
+  return /鉴权|认证|登录|凭据|credential|unauthori[sz]ed|not\s+logged|api[-_ ]?key|personal\s+access\s+token|oauth/iu
+    .test(message);
 }
 
 /** 从 ACP session/new 或 session/load 响应中提取模型列表（兼容分组/扁平 configOptions 与 models.availableModels）。 */
@@ -109,6 +140,7 @@ export function createBuiltinAcpHarnesses(): AcpAdapter[] {
     new AcpAdapter({ id: 'mimo-code', name: 'MiMo Code', command: 'mimo', args: ['acp'], presetId: 'mimo-code' }),
     new AcpAdapter({ id: 'antigravity', name: 'Antigravity', command: 'agy', args: ['acp'], presetId: 'antigravity' }),
     new AcpAdapter({ id: 'qoder', name: 'Qoder', command: 'qoder', args: ['--acp'], presetId: 'qoder' }),
+    new AcpAdapter({ id: 'qoder-cn', name: 'Qoder CN', command: 'qodercn', args: ['--acp'], presetId: 'qoder-cn' }),
     new AcpAdapter({ id: 'zcode', name: 'ZCode', command: 'acp-extension-zcode', args: [], presetId: 'zcode' }),
   ];
 }
@@ -311,52 +343,80 @@ export class AcpAdapter implements HarnessAdapter {
     signal.throwIfAborted();
     const configuredPath = config.executablePath ?? '';
     const defaultModel = config.defaultModel ?? '';
-    const executablePath = resolveCliExecutable(this.config.command, configuredPath);
+    const executablePath = resolveHarnessExecutable(this.id, {
+      ...config, command: this.config.command,
+    } as HarnessRuntimeConfig);
+    const qoderPreset = this.config.presetId === 'qoder' || this.config.presetId === 'qoder-cn';
+    const qoder = qoderLogin(this.config.presetId);
     let result: Awaited<ReturnType<AcpAdapter['initialize']>> | undefined;
     let discoveredModels: HarnessModelOption[] = [];
     let currentModel = '';
     let authenticated = false;
+    let verifiedQoderVersion: string | null | undefined;
     let reason: string | null = '未找到 ACP 引擎程序，请检查命令和路径';
     if (executablePath) {
-      let rpc: JsonRpcStdio | undefined;
-      try {
-        rpc = this.connect(executablePath, homedir(), { notify: () => {}, request: async () => cancelled, closed: () => {} });
-        result = await this.initialize(rpc, signal);
-        reason = null;
-        // 协议握手只能确认引擎可运行，能创建会话才表示当前可执行任务。
-        try {
-          const session = object(await rpc.request('session/new', { cwd: homedir(), mcpServers: [] }, signal, probeSessionTimeout));
-          const extracted = extractAcpModels(session);
-          discoveredModels = extracted.models;
-          currentModel = extracted.currentModel;
-          const sid = string(session.sessionId);
-          authenticated = Boolean(sid);
-          if (result.canClose && sid) {
-            await rpc.request('session/close', { sessionId: sid }, signal, closeTimeout).catch(() => {});
-          }
-        } catch {
-          signal.throwIfAborted();
+      let canConnect = true;
+      // Qoder 必须先确认已安装的真实 CLI 能运行；--version 通过后再单独判断 ACP 握手和登录态。
+      if (qoderPreset) {
+        verifiedQoderVersion = await this.cliVersion(executablePath, signal);
+        if (!verifiedQoderVersion) {
+          canConnect = false;
+          reason = `${this.name} 已找到可执行文件，但 --version 检查失败；请检查安装是否完整，或重新一键安装`;
         }
-        if (!authenticated) reason = this.config.presetId === 'qoder'
-          ? 'Qoder 无法创建会话，请先在终端运行 qoder login，或通过自定义 ACP 引擎配置 QODER_PERSONAL_ACCESS_TOKEN'
-          : 'ACP 引擎无法创建会话，请检查登录状态与引擎设置';
-      } catch {
-        signal.throwIfAborted();
-        reason = 'ACP 引擎握手失败，请检查命令、参数和协议版本' +
-          (this.config.presetId === 'zcode'
-            ? '；ZCode 需先安装官方 ZCode CLI 并登录（凭证位于 ~/.zcode/v2/config.json），或设置环境变量 ZCODE_BIN 指向其入口'
-            : this.config.presetId === 'qoder'
-              ? '；Qoder 需先安装官方 Qoder CLI 并登录，或通过自定义 ACP 引擎配置 QODER_PERSONAL_ACCESS_TOKEN'
-              : '');
-      } finally {
-        if (rpc) await this.disconnect(rpc);
+      }
+      if (canConnect) {
+        let rpc: JsonRpcStdio | undefined;
+        try {
+          rpc = this.connect(executablePath, homedir(), { notify: () => {}, request: async () => cancelled, closed: () => {} });
+          result = await this.initialize(rpc, signal);
+          reason = null;
+          let sessionError: unknown;
+          // 协议握手只能确认引擎可运行，能创建会话才表示当前可执行任务。
+          try {
+            const session = object(await rpc.request('session/new', { cwd: homedir(), mcpServers: [] }, signal, probeSessionTimeout));
+            const extracted = extractAcpModels(session);
+            discoveredModels = extracted.models;
+            currentModel = extracted.currentModel;
+            const sid = string(session.sessionId);
+            authenticated = Boolean(sid);
+            if (result.canClose && sid) {
+              await rpc.request('session/close', { sessionId: sid }, signal, closeTimeout).catch(() => {});
+            }
+          } catch (error) {
+            signal.throwIfAborted();
+            sessionError = error;
+          }
+          if (!authenticated) {
+            if (qoderPreset) {
+              reason = isQoderCredentialFailure(sessionError)
+                ? `${this.name} 已安装并完成 ACP 握手，但尚未登录。请在终端运行 ${qoder.command}，或配置 ${qoder.token}`
+                : `${this.name} 已安装并完成 ACP 握手，但无法创建会话：${sanitizeProbeError(sessionError)}`;
+            } else {
+              reason = 'ACP 引擎无法创建会话，请检查登录状态与引擎设置';
+            }
+          }
+        } catch (error) {
+          signal.throwIfAborted();
+          if (qoderPreset) {
+            reason = `${this.name} 已安装，但 ACP 握手失败：${sanitizeProbeError(error)}`;
+          } else {
+            reason = 'ACP 引擎握手失败，请检查命令、参数和协议版本' +
+              (this.config.presetId === 'zcode'
+                ? '；ZCode 需先安装官方 ZCode CLI 并登录（凭证位于 ~/.zcode/v2/config.json），或设置环境变量 ZCODE_BIN 指向其入口'
+                : '');
+          }
+        } finally {
+          if (rpc) await this.disconnect(rpc);
+        }
       }
       signal.throwIfAborted();
     }
     const reportedVersion = result?.version ?? null;
     const placeholderVersion = !reportedVersion || /^0\.0\.[01]$/u.test(reportedVersion);
     const knownPreset = Boolean(this.config.presetId) && this.config.presetId !== 'custom';
-    const version = this.config.presetId === 'zcode'
+    const version = qoderPreset
+      ? verifiedQoderVersion ?? null
+      : this.config.presetId === 'zcode'
       ? await zcodeVersion(environment(this.config.readEnv?.() ?? {}), signal)
       : executablePath && (knownPreset || placeholderVersion)
         ? await this.cliVersion(executablePath, signal) : reportedVersion;

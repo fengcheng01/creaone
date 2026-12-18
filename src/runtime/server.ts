@@ -1094,7 +1094,11 @@ export async function startRuntime({
             const current = await registry.version(id);
             return send(res, await upgradeHarness(current, shutdown.signal, () => registry.probe(id, true)));
           }
+          // 失败或取消时清掉上次自动入口，让界面继续提供“一键安装/重试”；手动路径不受影响。
+          store.saveInstalledHarnessExecutable(id, '');
           const result = await installHarness(id, shutdown.signal);
+          // 保存安装器确认的绝对入口；用户手动路径仍保存在 executablePath 中并保持更高优先级。
+          store.saveInstalledHarnessExecutable(id, result.installed ? result.executablePath ?? '' : '');
           const harness = await registry.probe(id, true);
           return send(res, { result, harness } satisfies HarnessInstallResponse);
         });

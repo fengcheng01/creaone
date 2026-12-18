@@ -93,7 +93,11 @@ test('场景 CRUD 与默认权限配置按契约校验并跨重启保存', async
   await expectError(400, 40001, config, 'PATCH', { taskTimeLimitMinutes: 5 });
   await expectError(400, 40001, config, 'PATCH', { defaultPermissionMode: 'workspace', unexpected: true });
   await expectError(400, 40001, config, 'PATCH', {});
-  await expectError(400, 40001, config, 'PATCH', { defaultPermissionMode: 'full' });
+  assert.deepEqual(await api(config, 'PATCH', { defaultPermissionMode: 'full' }),
+    { defaultPermissionMode: 'full', defaultHarnessId: '' });
+  const fullWorkspace = await api('/workspaces', 'POST', { name: '完整访问默认值', kind: 'coding', rootPath: env.home });
+  const fullDefaultSession = await api('/sessions', 'POST', { workspaceId: fullWorkspace.id });
+  assert.equal(fullDefaultSession.permissionMode, 'full');
   await expectError(400, 40001, config, 'PATCH', { defaultHarnessId: '\u0000' });
   assert.deepEqual(await api(config, 'PATCH', { defaultPermissionMode: 'workspace' }),
     { defaultPermissionMode: 'workspace', defaultHarnessId: '' });

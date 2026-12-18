@@ -4498,8 +4498,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           pushToast(`${harness.name} 已升级到 v${harness.version}${harness.available ? "" : "，请重新检查连接"}`);
         } else if (harness?.id === "zcode" && res.result.installed) {
           pushToast("ZCode ACP 桥接已安装，CLI 需由官方渠道安装和更新");
-        } else if (harness?.id === "qoder" && res.result.installed) {
-          pushToast("Qoder CLI 已通过 npm 兼容渠道安装；也可按官方文档使用安装脚本，登录后即可接入");
+        } else if ((harness?.id === "qoder" || harness?.id === "qoder-cn") && res.result.installed) {
+          const login = harness.id === "qoder-cn" ? "qodercn login" : "qoder login";
+          if (!harness.available) {
+            pushToast(`${harness.name} 已安装，但暂时无法连接：${harness.reason || "请查看检测详情"}`, "error");
+          } else {
+            pushToast(harness.authenticated
+              ? `${harness.name} 已安装并完成检测`
+              : `${harness.name} 已安装，尚未登录；请在终端运行 ${login}`);
+          }
         } else if (harness?.available) {
           pushToast(`${harness.name} 安装并检测就绪${harness.version ? `（v${harness.version}）` : ""}`);
         } else {

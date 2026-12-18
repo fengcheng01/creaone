@@ -126,6 +126,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
       send({ id, error: { code: -32000, message: '需要登录' } });
       return;
     }
+    if (method === 'session/new' && flag('session-failed')) {
+      send({ id, error: { code: -32000, message: '配置版本不兼容 engine-session-build-1234567890abcdefghijklmnopqrstuvwxyz' } });
+      return;
+    }
     if (params.sessionId === 'disconnected') process.exit(1);
     if (params.sessionId === 'invalid') {
       send({ id, error: { code: -32002, message: '会话不存在' } });

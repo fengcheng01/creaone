@@ -165,7 +165,7 @@ const sceneFields = z.object({
 export const sceneCreateSchema = sceneFields.extend({ id: scene.optional() });
 export const sceneUpdateSchema = sceneFields.partial();
 export const permissionModeSchema = z.enum(['standard', 'workspace', 'full']);
-export const defaultPermissionModeSchema = z.enum(['standard', 'workspace']);
+export const defaultPermissionModeSchema = z.enum(['standard', 'workspace', 'full']);
 export const defaultHarnessIdSchema = z.string().trim().max(128)
   .regex(/^[^\p{Cc}]*$/u, '默认 Agent 标识不能包含控制字符');
 const agentConfigFields = {
@@ -236,7 +236,7 @@ export type ProjectActionTestStats = z.infer<typeof projectActionTestStatsSchema
 export type ProjectActionResult = z.infer<typeof projectActionResultSchema>;
 
 export const NATIVE_HARNESS = 'creaone-native';
-export type HarnessId = 'creaone-native' | 'claude-code' | 'codex' | 'deepseek-harness' | 'opencode' | 'mimo-code' | 'antigravity' | 'qoder' | (string & {});
+export type HarnessId = 'creaone-native' | 'claude-code' | 'codex' | 'deepseek-harness' | 'opencode' | 'mimo-code' | 'antigravity' | 'qoder' | 'qoder-cn' | (string & {});
 export type HandoffMode = 'resume' | 'full_handoff' | 'delta_handoff' | 'none';
 
 export interface SessionHandoffOption {
@@ -454,7 +454,7 @@ export const createAcpHarnessSchema = z.strictObject({
   args: acpArgs.optional(),
   env: acpEnv.optional(),
   defaultModel: harnessDefaultModel.optional(),
-  presetId: z.enum(['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'gemini-cli', 'zcode', 'custom']).optional(),
+  presetId: z.enum(['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'gemini-cli', 'zcode', 'custom']).optional(),
 });
 export interface AcpHarnessPreset {
   id: NonNullable<CreateAcpHarnessInput['presetId']>;
@@ -474,6 +474,8 @@ export const revertCheckpointSchema = z.strictObject({
   filePath: z.string().min(1).max(4096).optional(), force: z.boolean().optional(),
 });
 export type UpdateHarnessConfigInput = z.infer<typeof updateHarnessConfigSchema>;
+/** 宿主内部保存的一键安装入口；不通过设置接口写入，手动 executablePath 始终优先。 */
+export type HarnessRuntimeConfig = UpdateHarnessConfigInput & { installedExecutablePath?: string };
 export type SwitchSessionHarnessInput = z.infer<typeof switchSessionHarnessSchema>;
 export type RevertCheckpointInput = z.infer<typeof revertCheckpointSchema>;
 export type SwitchSessionHarnessResult = { session: Session; switched: boolean; fromHarness: HarnessId; toHarness: HarnessId };

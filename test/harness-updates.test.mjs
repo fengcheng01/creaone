@@ -69,6 +69,7 @@ test('checkHarnessUpdates 联网核对最新版本并给出升级命令，跳过
     if (target.includes('deepseek-ai')) return { ok: true, json: async () => ({ 'dist-tags': { latest: '0.2.2-rc.6' } }) };
     if (target.includes('mimo-ai')) return { ok: true, json: async () => ({ 'dist-tags': { latest: '0.3.0' } }) };
     if (target.includes('qoder-ai')) return { ok: true, json: async () => ({ 'dist-tags': { latest: '1.1.112' } }) };
+    if (target.includes('qodercn-ai')) return { ok: true, json: async () => ({ 'dist-tags': { latest: '1.2.0' } }) };
     if (target.includes('google')) return { ok: true, json: async () => ({ 'dist-tags': { latest: '0.9.0' } }) };
     throw new Error('network down');
   };
@@ -83,6 +84,7 @@ test('checkHarnessUpdates 联网核对最新版本并给出升级命令，跳过
       { id: 'acp-gemini-local', name: 'Gemini 自定义', version: '0.8.0', presetId: 'gemini-cli' },
       { id: 'antigravity', name: 'Antigravity', version: '2.0.0', executablePath: '/bin/agy' },
       { id: 'qoder', name: 'Qoder', version: '1.1.100', executablePath: '/usr/local/bin/qoder' },
+      { id: 'qoder-cn', name: 'Qoder CN', version: '1.1.0', executablePath: '/usr/local/bin/qodercn' },
       { id: 'zcode', name: 'ZCode', version: '0.18.4' },
       { id: 'claude-code', name: 'Claude', version: null, executablePath: null },
       { id: 'acp-custom', name: '自定义', version: '1.0.0' },
@@ -119,6 +121,11 @@ test('checkHarnessUpdates 联网核对最新版本并给出升级命令，跳过
     assert.equal(byId.qoder.latestVersion, '1.1.112');
     assert.equal(byId.qoder.upgradeCommand, 'qoder update');
     assert.equal(byId.qoder.canUpgrade, true);
+    assert.equal(byId['qoder-cn'].status, 'update-available');
+    assert.equal(byId['qoder-cn'].packageName, '@qodercn-ai/qoderclicn');
+    assert.equal(byId['qoder-cn'].latestVersion, '1.2.0');
+    assert.equal(byId['qoder-cn'].upgradeCommand, 'qodercn update');
+    assert.equal(byId['qoder-cn'].canUpgrade, true);
     assert.equal(byId.zcode.packageName, null);
     assert.equal(byId.zcode.status, 'manual');
     assert.equal(byId.zcode.upgradeCommand, null);

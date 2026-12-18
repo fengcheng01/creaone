@@ -17,7 +17,8 @@ import {
   DEFAULT_PERMISSION_MODE_OPTIONS,
   FORCE_CONFIRM_GUARDRAILS,
   HARD_DENY_GUARDRAILS,
-  normalizeDefaultPermissionMode
+  normalizeDefaultPermissionMode,
+  resolvePermissionModeMeta
 } from "../../utils/permissions";
 import { DEFAULT_GLOBAL_SHORTCUT, DEFAULT_TRAY_LOW_MEMORY } from "../../types/contract";
 import {
@@ -797,14 +798,14 @@ export const ModelsSecurityTab: React.FC = () => {
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <strong>新会话默认权限</strong>
             <span className="source-tag builtin">
-              当前默认：{currentDefaultPermission === "workspace" ? "工作区自动" : "标准审批"}
+              当前默认：{resolvePermissionModeMeta(currentDefaultPermission).shortLabel}
             </span>
           </div>
           <span className="risk-pill ok">命令与路径安全护栏已启用</span>
         </div>
 
         <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          完整访问只能在单个会话内手动确认开启，开启后该会话不再逐次弹审批；绝对红线仍直接拒绝。
+          新会话会沿用这里的选择；只有显式选择「完整访问」才会默认放行常规操作，绝对红线仍直接拒绝。
         </div>
 
         <div className="default-perm-options">

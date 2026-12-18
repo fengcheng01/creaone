@@ -40,15 +40,16 @@ export const PERMISSION_MODE_OPTIONS: readonly PermissionModeMeta[] = [
     label: "完整访问",
     shortLabel: "完整访问",
     icon: "⚡",
-    badge: "仅当前会话",
+    badge: "高风险",
     description: "自动执行会话内所有未触及绝对红线的工具和命令，包括跨目录读写、复合命令、构建测试、网络、Git 与已启用 MCP；绝对红线直接硬拒绝，不再逐次弹审批。",
-    guardrailSummary: "仅当前会话生效，破坏性系统操作与受保护凭据仍直接拒绝"
+    guardrailSummary: "可在设置中显式设为新会话默认；破坏性系统操作与受保护凭据仍直接拒绝"
   }
 ];
 
-/** 设置中心允许作为新会话默认值的两档权限模式（严禁包含 full） */
+/** 设置中心允许作为新会话默认值的权限模式；默认启用完整访问必须由用户显式选择。 */
 export const DEFAULT_PERMISSION_MODE_OPTIONS = PERMISSION_MODE_OPTIONS.filter(
-  (item): item is PermissionModeMeta & { id: DefaultPermissionMode } => item.id !== "full"
+  (item): item is PermissionModeMeta & { id: DefaultPermissionMode } =>
+    item.id === "standard" || item.id === "workspace" || item.id === "full"
 );
 
 /** 绝对红线示例（Hard Deny，全模式直接拒绝） */
@@ -75,10 +76,10 @@ export function normalizePermissionMode(raw: unknown): PermissionMode {
 
 /**
  * 将任意输入规范化为合法的新会话默认权限模式
- * 安全不变量：即使收到 "full" 或非法值，也绝不允许默认开启完整访问，一律回退 standard
+ * 只有用户显式保存的合法值才会保留；缺失或非法值仍回退 standard。
  */
 export function normalizeDefaultPermissionMode(raw: unknown): DefaultPermissionMode {
-  return raw === "workspace" ? "workspace" : "standard";
+  return raw === "workspace" || raw === "full" ? raw : "standard";
 }
 
 /** 解析权限模式显示元数据 */
@@ -106,7 +107,8 @@ export function resolveSessionGrantLabel(approval: { sessionGrantLabel?: string 
  * 解析通过侧边栏 / /new / 首条消息新建会话时应携带的权限模式：
  * - 显式指定了模式时以显式值为准；
  * - 仅在当前尚无活跃会话（空白草稿态）时保留用户刚选定的草稿权限模式；
- * - 已有活跃会话再开新会话时返回 undefined，交由后端读取 defaultPermissionMode，防止 full 模式跨会话传染。
+ * - 已有活跃会话再开新会话时返回 undefined，交由后端读取用户显式保存的 defaultPermissionMode，
+ *   避免把当前会话临时切到的 full 自动带给后续会话。
  */
 export function resolveNewSessionPermissionMode(params: {
   activeSessionId: string | null;

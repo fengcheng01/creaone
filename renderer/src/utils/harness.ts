@@ -235,6 +235,30 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
     checkedAt: ""
   },
   {
+    id: "qoder-cn",
+    name: "Qoder CN",
+    kind: "acp",
+    command: "qodercn",
+    args: ["--acp"],
+    available: false,
+    authenticated: false,
+    version: null,
+    executablePath: null,
+    configuredPath: "",
+    defaultModel: "",
+    reason: "正在检测本机 Qoder CN CLI 状态…",
+    models: [],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: true,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: true
+    },
+    checkedAt: ""
+  },
+  {
     id: "zcode",
     name: "ZCode",
     kind: "acp",
@@ -338,6 +362,14 @@ export const DEFAULT_ACP_PRESETS: AcpHarnessPreset[] = [
     name: "Qoder (ACP)",
     description: "Qoder 官方编程 Agent（qoder --acp）",
     command: "qoder",
+    args: ["--acp"],
+    defaultModel: ""
+  },
+  {
+    id: "qoder-cn",
+    name: "Qoder CN (ACP)",
+    description: "Qoder 中国版编程 Agent（qodercn --acp）",
+    command: "qodercn",
     args: ["--acp"],
     defaultModel: ""
   },
@@ -481,6 +513,18 @@ export function resolveHarnessDisplayMeta(
       id,
       name: found?.name || "Qoder",
       shortLabel: "Qoder",
+      badgeTone: "acp",
+      available: found?.available ?? false,
+      authenticated: found?.authenticated ?? false,
+      reason: found?.reason ?? null
+    };
+  }
+
+  if (id === "qoder-cn") {
+    return {
+      id,
+      name: found?.name || "Qoder CN",
+      shortLabel: "Qoder CN",
       badgeTone: "acp",
       available: found?.available ?? false,
       authenticated: found?.authenticated ?? false,

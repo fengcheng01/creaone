@@ -8,7 +8,7 @@ import {
 } from '../shared/contract.ts';
 import type {
   AgentModelConnection, AgentModelConnectionInput, AgentRuntimeConfig, AgentTaskRecord, CreateAcpHarnessInput, DesktopConfig, DiscoveredSkill, ExtensionsData, GitCheckpoint, GitCheckpointFile, HarnessId, HistoryEvent, HistoryPage,
-  ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
+  ExternalSessionHarness, ExternalSessionMessage, HarnessInfo, HarnessRuntimeConfig, HostBridge, Input, McpConnection, McpServer, Memory, MemoryPatch, ModelProvider,
   Plugin, Role, SavedReview, SaveWorkspaceProjectActionsInput, ScanSkillsResult, Scene, SceneConfig, SceneCreateInput, SceneUpdateInput, Session, SessionActivity, SessionStats, WorkflowRunStatus, PendingApprovalRecord,
   Skill, TeamBundleConfig, UpdateConfig, UpdateHarnessConfigInput, Workspace, WorkspaceProjectActionsConfig,
   CreateWorkflowGraphInput, OrchestrationProfile, OrchestrationProfilePatch, UpdateWorkflowGraphInput,
@@ -1169,9 +1169,9 @@ export class Store extends DatabaseConnection {
     });
   }
 
-  harnessConfigs(): Record<string, UpdateHarnessConfigInput> {
+  harnessConfigs(): Record<string, HarnessRuntimeConfig> {
     const row = this.get<{ value: string }>("SELECT value_json AS value FROM app_settings WHERE key='harness_configs'");
-    return row ? JSON.parse(row.value) as Record<string, UpdateHarnessConfigInput> : {};
+    return row ? JSON.parse(row.value) as Record<string, HarnessRuntimeConfig> : {};
   }
 
   harnessConfig(id: HarnessId) {
@@ -1242,6 +1242,17 @@ export class Store extends DatabaseConnection {
     const config = { ...configs[id], ...patch };
     if (config.sharedConnectionId === '') delete config.sharedConnectionId;
     if (config.sharedModelId === '') delete config.sharedModelId;
+    this.run("INSERT INTO app_settings VALUES ('harness_configs',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+      JSON.stringify({ ...configs, [id]: config }));
+    return config;
+  }
+
+  /** 一键安装器定位到的真实入口，与用户手动配置分开保存，避免相互覆盖。 */
+  saveInstalledHarnessExecutable(id: HarnessId, executablePath: string) {
+    const configs = this.harnessConfigs();
+    const config = { ...configs[id] };
+    if (executablePath) config.installedExecutablePath = executablePath;
+    else delete config.installedExecutablePath;
     this.run("INSERT INTO app_settings VALUES ('harness_configs',?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
       JSON.stringify({ ...configs, [id]: config }));
     return config;

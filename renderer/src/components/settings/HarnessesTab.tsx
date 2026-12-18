@@ -32,7 +32,7 @@ interface NewAcpFormState {
 const ACP_ID_PATTERN = /^acp-[a-z0-9][a-z0-9-]{1,40}$/;
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** 支持一键安装的外部引擎（与后端 install.ts 白名单保持一致） */
-const INSTALLABLE_HARNESS_IDS = new Set(["claude-code", "codex", "deepseek-harness", "opencode", "mimo-code", "qoder", "zcode"]);
+const INSTALLABLE_HARNESS_IDS = new Set(["claude-code", "codex", "deepseek-harness", "opencode", "mimo-code", "qoder", "qoder-cn", "zcode"]);
 
 /** 将参数输入文本解析为字符串数组（含换行按行拆分，单行按空白拆分） */
 function parseArgsInput(raw: string): string[] {
@@ -602,7 +602,9 @@ export const HarnessesTab: React.FC = () => {
           ? h.executablePath ? "连接异常" : h.id === "zcode" && h.version ? "未安装桥接" : "未检测到"
           : h.authenticated
             ? "已就绪"
-            : "未认证";
+            : h.id === "qoder" || h.id === "qoder-cn"
+              ? "已安装，未登录"
+              : "未认证";
 
         return (
           <div key={h.id} className={`ext-card harness-card ${isCurrent ? "active-harness" : ""}`}>
@@ -654,7 +656,7 @@ export const HarnessesTab: React.FC = () => {
                     type="button"
                     className="btn btn-accent"
                     style={{ fontSize: 11.5, padding: "4px 9px" }}
-                    title={h.id === "qoder" ? "Qoder 官方推荐安装脚本；此处使用 npm 兼容安装渠道" : undefined}
+                    title={(h.id === "qoder" || h.id === "qoder-cn") ? "通过 npm 安装对应版本的 Qoder CLI，不会自动切换国际版或中国版" : undefined}
                     disabled={checkingUpdates || installingId !== null || isProbing || isDeleting}
                     onClick={() => void handleInstall(h.id)}
                   >
@@ -836,6 +838,8 @@ export const HarnessesTab: React.FC = () => {
                                   ? "例如 C:\\Users\\...\\agy\\bin\\agy.EXE 或 agy"
                                   : h.id === "qoder"
                                     ? "例如 C:\\Users\\...\\npm\\qoder.cmd 或 qoder"
+                                    : h.id === "qoder-cn"
+                                      ? "例如 C:\\Users\\...\\npm\\qodercn.cmd 或 qodercn"
                                     : "可选：覆盖默认探测到的可执行文件绝对路径"
                       }
                     />

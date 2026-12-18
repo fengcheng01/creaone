@@ -84,6 +84,60 @@ test('ACP 探测优先显示 CLI 真实版本，而不是桥接硬编码的占�
   }
 });
 
+test('Qoder 探测区分版本、ACP 握手、未登录和普通建会话错误', { timeout: 30000 }, async t => {
+  const probeQoder = async (flags = [], presetId = 'qoder') => {
+    const engine = new AcpAdapter({
+      id: presetId, name: presetId === 'qoder-cn' ? 'Qoder CN' : 'Qoder',
+      command: process.execPath, args: [fixture, ...flags], presetId, initializeTimeoutMs: 150,
+    });
+    return engine.probe({ executablePath: process.execPath }, AbortSignal.timeout(15000));
+  };
+  const ready = await probeQoder();
+  assert.equal(ready.available, true);
+  assert.equal(ready.authenticated, true);
+  assert.match(ready.version, /^\d+\.\d+\.\d+/u);
+
+  const signedOut = await probeQoder(['--auth-required']);
+  assert.equal(signedOut.available, true);
+  assert.equal(signedOut.authenticated, false);
+  assert.match(signedOut.reason, /已安装并完成 ACP 握手，但尚未登录/u);
+  assert.match(signedOut.reason, /qoder login/u);
+
+  const signedOutCn = await probeQoder(['--auth-required'], 'qoder-cn');
+  assert.equal(signedOutCn.available, true);
+  assert.equal(signedOutCn.authenticated, false);
+  assert.match(signedOutCn.reason, /qodercn login/u);
+  assert.doesNotMatch(signedOutCn.reason, /运行 qoder login/u);
+
+  const sessionFailed = await probeQoder(['--session-failed']);
+  assert.equal(sessionFailed.available, true);
+  assert.equal(sessionFailed.authenticated, false);
+  assert.match(sessionFailed.reason, /无法创建会话/u);
+  assert.match(sessionFailed.reason, /配置版本不兼容/u);
+  assert.doesNotMatch(sessionFailed.reason, /尚未登录|undefined/u);
+  assert.doesNotMatch(sessionFailed.reason, /engine-session-build-1234567890abcdefghijklmnopqrstuvwxyz/u);
+  assert.match(sessionFailed.reason, /已脱敏/u);
+
+  const handshakeFailed = await probeQoder(['--no-initialize']);
+  assert.equal(handshakeFailed.available, false);
+  assert.match(handshakeFailed.reason, /已安装，但 ACP 握手失败/u);
+
+  if (process.platform !== 'win32') {
+    const dir = mkdtempSync(join(tmpdir(), 'creaone-qoder-version-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const wrapper = join(dir, 'qoder');
+    writeFileSync(wrapper, `#!/bin/sh\n` +
+      `if [ "$1" = "--version" ]; then echo "download failed" >&2; exit 1; fi\n` +
+      `exec "${process.execPath}" "${fixture}" "$@"\n`, { mode: 0o755 });
+    const engine = new AcpAdapter({ id: 'qoder', name: 'Qoder', command: 'qoder', args: ['--acp'], presetId: 'qoder' });
+    const versionFailed = await engine.probe({ executablePath: wrapper }, AbortSignal.timeout(15000));
+    assert.equal(versionFailed.available, false);
+    assert.equal(versionFailed.authenticated, false);
+    assert.equal(versionFailed.executablePath, realpathSync.native(wrapper));
+    assert.match(versionFailed.reason, /--version 检查失败/u);
+  }
+});
+
 test('ACP 续接时注入 HTTP MCP，归一化流与审批并屏蔽历史回放', { timeout: 20000 }, async t => {
   const { engine } = adapter(t, ['--master-mcp']);
   const events = [], approvals = [];
@@ -264,7 +318,7 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
     return res.json();
   };
   const presets = await api('/harnesses/acp/presets');
-  assert.deepEqual(presets.data.map(item => item.id), ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'zcode', 'gemini-cli', 'custom']);
+  assert.deepEqual(presets.data.map(item => item.id), ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'zcode', 'gemini-cli', 'custom']);
   assert.deepEqual(
     presets.data.find(item => item.id === 'qoder'),
     {
@@ -272,6 +326,10 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
       command: 'qoder', args: ['--acp'], defaultModel: '',
     },
   );
+  assert.deepEqual(presets.data.find(item => item.id === 'qoder-cn'), {
+    id: 'qoder-cn', name: 'Qoder CN (ACP)', description: 'Qoder 中国版编程 Agent（qodercn --acp）',
+    command: 'qodercn', args: ['--acp'], defaultModel: '',
+  });
   assert.equal((await api('/harnesses')).data[0].kind, 'builtin');
   const plain = '仅供测试的值';
   const input = { name: '测试引擎', command: process.execPath, args: [fixture, '--env-added'],
@@ -533,18 +591,20 @@ test('ACP 模型解析兼容分组、扁平与 models.availableModels，且支�
 test('内置 ACP 引擎受删除保护、支持配置默认模型，且命令映射解析正确', { timeout: 20000 }, async t => {
   // 校验命令映射（指向一个明确存在的系统可执行路径测试配置覆盖与默认映射一致性）
   const builtins = createBuiltinAcpHarnesses();
-  assert.deepEqual(builtins.map(item => item.id), ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'zcode']);
+  assert.deepEqual(builtins.map(item => item.id), ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'zcode']);
   const realExec = realpathSync.native(process.execPath);
   assert.equal(resolveHarnessExecutable('deepseek-harness', { executablePath: process.execPath }), realExec);
   assert.equal(resolveHarnessExecutable('opencode', { executablePath: process.execPath }), realExec);
   assert.equal(resolveHarnessExecutable('mimo-code', { executablePath: process.execPath }), realExec);
   assert.equal(resolveHarnessExecutable('antigravity', { executablePath: process.execPath }), realExec);
   assert.equal(resolveHarnessExecutable('qoder', { executablePath: process.execPath }), realExec);
+  assert.equal(resolveHarnessExecutable('qoder-cn', { executablePath: process.execPath }), realExec);
   assert.equal(resolveHarnessExecutable('deepseek-harness'), resolveCliExecutable('dsh'));
   assert.equal(resolveHarnessExecutable('opencode'), resolveCliExecutable('opencode'));
   assert.equal(resolveHarnessExecutable('mimo-code'), resolveCliExecutable('mimo'));
   assert.equal(resolveHarnessExecutable('antigravity'), resolveCliExecutable('agy'));
   assert.equal(resolveHarnessExecutable('qoder'), resolveCliExecutable('qoder'));
+  assert.equal(resolveHarnessExecutable('qoder-cn'), resolveCliExecutable('qodercn'));
   assert.equal(resolveHarnessExecutable('zcode'), resolveCliExecutable('acp-extension-zcode'));
 
   const home = mkdtempSync(join(tmpdir(), 'creaone-builtin-acp-'));

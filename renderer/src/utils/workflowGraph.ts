@@ -61,6 +61,7 @@ const BUILTIN_ENGINE_COLORS: Record<string, { color: string; softBg: string }> =
   opencode: { color: "var(--studio-copper)", softBg: "var(--studio-copper-soft)" },
   "mimo-code": { color: "var(--studio-copper)", softBg: "var(--studio-copper-soft)" },
   qoder: { color: "var(--studio-blue)", softBg: "var(--studio-blue-soft)" },
+  "qoder-cn": { color: "var(--studio-blue)", softBg: "var(--studio-blue-soft)" },
   "creaone-native": { color: "var(--studio-slate)", softBg: "var(--studio-slate-soft)" }
 };
 

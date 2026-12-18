@@ -74,6 +74,7 @@ function upgradePlan(h: HarnessInfo, packageName: string | null) {
   }
   if (h.id === 'antigravity') return { method: 'native', command: 'agy update' };
   if (h.id === 'qoder') return { method: 'native', command: 'qoder update' };
+  if (h.id === 'qoder-cn') return { method: 'native', command: 'qodercn update' };
   if (h.id === 'claude-code') return { method: 'native', command: 'claude update' };
   if (h.id === 'opencode') return { method: 'native', command: 'opencode upgrade' };
   return null;

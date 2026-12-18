@@ -18,19 +18,19 @@ import {
 } from "../src/utils/permissions.ts";
 import { DEFAULT_AGENT_CONFIG } from "../src/types/contract.ts";
 
-test("DEFAULT_AGENT_CONFIG 与默认权限归一化严禁默认开启 full 模式", () => {
+test("DEFAULT_AGENT_CONFIG 安全回退，显式保存的完整访问可以成为新会话默认", () => {
   assert.equal(DEFAULT_AGENT_CONFIG.defaultPermissionMode, "standard");
   assert.equal("maxModelSteps" in DEFAULT_AGENT_CONFIG, false);
 
   assert.equal(normalizeDefaultPermissionMode("standard"), "standard");
   assert.equal(normalizeDefaultPermissionMode("workspace"), "workspace");
-  assert.equal(normalizeDefaultPermissionMode("full"), "standard");
+  assert.equal(normalizeDefaultPermissionMode("full"), "full");
   assert.equal(normalizeDefaultPermissionMode("invalid"), "standard");
   assert.equal(normalizeDefaultPermissionMode(undefined), "standard");
 
   assert.deepEqual(
     DEFAULT_PERMISSION_MODE_OPTIONS.map((item) => item.id),
-    ["standard", "workspace"]
+    ["standard", "workspace", "full"]
   );
   assert.deepEqual(
     PERMISSION_MODE_OPTIONS.map((item) => item.id),

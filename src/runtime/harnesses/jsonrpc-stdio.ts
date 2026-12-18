@@ -83,11 +83,19 @@ export class JsonRpcStdio {
       } else if (requestId !== undefined) {
         const errorCode = error && typeof error === 'object'
           ? (error as Record<string, unknown>).code : undefined;
-        this.pending.get(requestId)?.(error
-          ? errorCode === -32601
+        let failure: ApiError | null = null;
+        if (error) {
+          failure = errorCode === -32601
             ? new ApiError(40001, '当前引擎不支持该请求')
-            : providerFailure(error, '引擎拒绝请求，请检查模型、会话和引擎配置')
-          : null, result);
+            : providerFailure(error, '引擎拒绝请求，请检查模型、会话和引擎配置');
+          const detail = error && typeof error === 'object'
+            ? (error as Record<string, unknown>).message : undefined;
+          // 仅供探测层读取并脱敏展示；常规请求仍只暴露稳定、已分类的 message，避免密钥进入日志。
+          if (typeof detail === 'string' && detail) {
+            Object.defineProperty(failure, 'rpcDetail', { value: detail, enumerable: false });
+          }
+        }
+        this.pending.get(requestId)?.(failure, result);
       }
     });
   }
