@@ -43,7 +43,7 @@ export type {
   TaskCompletedPayload, TaskDiscardedPayload, TaskDispatchedPayload, TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryStatus,
   TaskHistorySummary, TaskHistoryTrendPoint,
   TaskMergedPayload, TaskProgressPayload,
-  TeamBundleConfig, TeamBundleSyncResult, UpdateCheckResult, UpdateConfig, UpdateConfigPatch,
+  TeamBundleConfig, TeamBundleSyncResult, TurnInputOperation, TurnInputOperationState, TurnInputSnapshot, UpdateCheckResult, UpdateConfig, UpdateConfigPatch,
   UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult,
   UpdateHarnessConfigInput, UpdateInstallResult, UpdateWorkflowGraphInput, WorkflowGraphEdge,
   WorkflowGraphEdgeKind, WorkflowGraphNode, WorkflowGraphNodeType, WorkflowGraphPermission,

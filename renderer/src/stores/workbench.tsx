@@ -1,5 +1,5 @@
 import { UsageContext, useUsageFeed } from "./usage";
-import type { GuidanceResult, Input, MessageQueue, SavedReview } from "../../../src/shared/contract.ts";
+import type { GuidanceResult, Input, MessageQueue, SavedReview, TurnInputSnapshot } from "../../../src/shared/contract.ts";
 import type { CodeLocation } from "../utils/codeQuote";
 import {
   nextDeliverableSelection,
@@ -221,6 +221,7 @@ import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
 import { changeGlobalShortcut } from "../utils/globalShortcut";
 import { sharedConnectionModelError } from "../utils/modelConnection";
 import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
+import type { TurnInputAction } from "../utils/turnInput";
 
 export { projectEventsToChatEntries };
 
@@ -545,6 +546,19 @@ export interface WorkbenchContextValue {
     }
   ) => Promise<boolean>;
   abortGeneration: () => Promise<void>;
+  /** 当前会话的轮次能力与「停止当前轮并发送」操作记录；非当前会话时为空。 */
+  turnInput: TurnInputSnapshot | null;
+  /** 登记停止当前轮并发送；任何拒绝都把原文留在输入框，由用户决定下一步。 */
+  stopAndSend: (
+    content: string,
+    options?: {
+      restoreTextOnFailure?: boolean;
+      restoreText?: string;
+      restoreQuotes?: readonly ComposerReplyQuote[];
+    }
+  ) => Promise<boolean>;
+  /** 处理一条操作记录：取消待发、重试、转为排队、撤回、放回输入框或确认结果。 */
+  resolveTurnInput: (requestId: string, revision: number, action: TurnInputAction) => Promise<boolean>;
   pendingApprovals: PendingApprovalRecord[];
   resolvingApprovalIds: Record<string, boolean>;
   resolveApproval: (approvalId: string, decision: ApprovalDecision, reason?: string) => Promise<void>;
@@ -1031,6 +1045,33 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (sid === activeSessionIdRef.current) pushToast("无法同步指令队列", "error");
     }
   }, [applyQueue, pushToast]);
+  const [turnInput, setTurnInput] = useState<TurnInputSnapshot | null>(null);
+  const turnInputRequestRef = useRef(0);
+  /** 响应丢失、尚未确认是否登记的那一次请求；相同内容重试时复用同一标识，保证只登记一条。 */
+  const unconfirmedRequests = useRef(new Map<string, { key: string; requestId: string }>());
+  const requestIdFor = useCallback((kind: "stop" | "guide", key: string) => {
+    const previous = unconfirmedRequests.current.get(kind);
+    if (previous?.key === key) return previous.requestId;
+    const requestId = `${kind}-${typeof globalThis.crypto?.randomUUID === "function"
+      ? globalThis.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`}`;
+    unconfirmedRequests.current.set(kind, { key, requestId });
+    return requestId;
+  }, []);
+  /** 成功或被运行时明确拒绝都算有了结论；只有连接失败才保留标识，供相同内容的重试复用。 */
+  const confirmRequest = useCallback((kind: "stop" | "guide", error?: unknown) => {
+    if (!(error instanceof ApiError) || error.reason) unconfirmedRequests.current.delete(kind);
+  }, []);
+  /** 只采用最近一次查询的结果；事件频繁时较早的响应不能覆盖较新的状态。 */
+  const refreshTurnInput = useCallback(async (sid: string) => {
+    const request = ++turnInputRequestRef.current;
+    try {
+      const next = await apiClient.getTurnInput(sid);
+      if (request !== turnInputRequestRef.current || activeSessionIdRef.current !== sid) return;
+      setTurnInput(next);
+    } catch {
+      // 轮次状态同步失败不打断对话；下一次事件、重连或打开菜单时会重新读取。
+    }
+  }, []);
   const editQueue = useCallback(async (sid: string, change: Input<"queueEdit">) => {
     try {
       applyQueue(await apiClient.editQueue(sid, change));
@@ -1727,6 +1768,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const unsubscribe = apiClient.subscribeSessionStream(sid, {
       onOpen: () => {
         void refreshQueue(sid);
+        void refreshTurnInput(sid);
         // REST 详情与 SSE 建连之间可能恰好产生审批；建连后立即以服务端挂起集合补齐。
         void syncPendingApprovals(sid);
         if (connected) void loadUsage(sid);
@@ -1734,6 +1776,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTaskUsage: (row) => updateUsage(sid, [row]),
       onQueueChanged: () => void refreshQueue(sid),
+      onTurnInputCapabilitiesChanged: () => void refreshTurnInput(sid),
+      onTurnInputChanged: () => void refreshTurnInput(sid),
       beforeEvent: () => streamBatch.flush(),
       onHeartbeat: (p) => {
         if (!p.replayGap) return;
@@ -2545,7 +2589,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
       if (streamBatchRef.current === streamBatch) streamBatchRef.current = null;
     };
-  }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, syncPendingApprovals, loadUsage, updateUsage,
+  }, [activeSessionId, runtimeStatus, loadSessionDetail, refreshQueue, refreshTurnInput, syncPendingApprovals, loadUsage, updateUsage,
     commitWorkflowRuns,
     pushToast, bumpLocalStreamRate, mergeSessionsStats, appendTurnInstruction, markPendingApprovalsChanged]);
 
@@ -2554,7 +2598,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (runtimeStatus !== "online" || !activeSessionId) return;
     const sessionId = activeSessionId;
     const refreshOnResume = () => {
-      if (!document.hidden) void syncPendingApprovals(sessionId);
+      if (!document.hidden) {
+        void syncPendingApprovals(sessionId);
+        // 另一个窗口可能已登记或处理了「停止当前轮并发送」，回到窗口时重新读取。
+        void refreshTurnInput(sessionId);
+      }
     };
     window.addEventListener("focus", refreshOnResume);
     document.addEventListener("visibilitychange", refreshOnResume);
@@ -2567,7 +2615,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       document.removeEventListener("visibilitychange", refreshOnResume);
       unsubscribe?.();
     };
-  }, [activeSessionId, runtimeStatus, syncPendingApprovals]);
+  }, [activeSessionId, runtimeStatus, syncPendingApprovals, refreshTurnInput]);
 
   /** CC Switch 等外部工具切完模型后，回到窗口即可刷新对应引擎，无需手动重新检测。 */
   useEffect(() => {
@@ -3644,7 +3692,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeWorkspace?.rootPath, addAttachmentsForKey, pushToast, uploadDraftFile]
   );
 
-  /** 向正在执行的轮次直接发送引导；内置引擎在下一个安全步骤注入，Codex 直接实时插入 */
+  /**
+   * 向正在执行的轮次直接发送引导；内置引擎在下一个安全步骤注入，Codex 注入即送达，
+   * Pi 先受理排队、送达后才写入对话记录，进度由状态条展示。
+   */
   const sendGuidance = useCallback(
     async (
       rawContent: string,
@@ -3692,18 +3743,26 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         reasoning: reasoningLevel,
         ...(effectiveProviderId ? { providerId: effectiveProviderId } : {}),
         ...(effectiveModelSource ? { modelSource: effectiveModelSource } : {}),
-        ...(effectiveModelId ? { modelId: effectiveModelId } : {})
+        ...(effectiveModelId ? { modelId: effectiveModelId } : {}),
+        // 断线重试复用同一标识，运行时按真实进度更新记录；引擎不支持时直接拒绝，不静默排到下一轮。
+        requestId: requestIdFor("guide", `${targetSessionId}\n${targetTurnId}\n${content}`),
+        fallback: "reject"
       };
       try {
         const result = await apiClient.sendGuidance(targetSessionId, input);
+        confirmRequest("guide");
         if (result.queue) applyQueue(result.queue);
         if (result.instruction && activeSessionIdRef.current === targetSessionId) {
           appendTurnInstruction(targetTurnId, result.instruction.id, result.instruction.content);
         }
+        // 受理不等于送达：送达、未送达或无法确认的结果随后由状态条展示。
+        void refreshTurnInput(targetSessionId);
         return result;
       } catch (error) {
+        confirmRequest("guide", error);
         pushToast(error instanceof Error ? error.message : "引导本轮失败", "error");
         restoreTextIfNeeded();
+        void refreshTurnInput(targetSessionId);
         return null;
       }
     },
@@ -3715,8 +3774,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       activeSessionId,
       appendTurnInstruction,
       applyQueue,
+      confirmRequest,
       pushToast,
       reasoningLevel,
+      refreshTurnInput,
+      requestIdFor,
       selectedHarnessModelId,
       selectedHarnessModelSource,
       selectedHarnessProviderId,
@@ -3724,6 +3786,134 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       sessionWorkflows,
       streamingTurnId
     ]
+  );
+
+  /**
+   * 登记停止当前轮并发送。请求标识在一次用户操作内保持不变：响应丢失时先按标识核对是否已登记，
+   * 核对不到才恢复草稿并在下次提交相同内容时复用标识，保证同一次操作最多登记一条。
+   */
+  const stopAndSend = useCallback(
+    async (
+      rawContent: string,
+      options?: {
+        restoreTextOnFailure?: boolean;
+        restoreText?: string;
+        restoreQuotes?: readonly ComposerReplyQuote[];
+      }
+    ): Promise<boolean> => {
+      const targetSessionId = activeSessionId;
+      const targetTurnId = streamingTurnId;
+      const content = rawContent.trim();
+      const initialDraftKey = draftKeyForSession(targetSessionId);
+      const restoreTextIfNeeded = () => {
+        if (!options?.restoreTextOnFailure) return;
+        const text = options.restoreText ?? (options.restoreQuotes?.length ? "" : content);
+        const quotes = options.restoreQuotes ?? [];
+        // 等待响应期间用户又写了内容：不覆盖新草稿，把原文接在后面，两者都保留。
+        const current = composerTextStore.getText(initialDraftKey);
+        const currentQuotes = composerTextStore.getQuotes(initialDraftKey);
+        if (!current.trim() && !currentQuotes.length) {
+          composerTextStore.restore(initialDraftKey, { text, quotes });
+        } else if (current.trim() !== text) {
+          composerTextStore.restore(initialDraftKey, {
+            text: [current, text].filter(Boolean).join("\n\n"),
+            quotes: [...currentQuotes, ...quotes]
+          });
+        }
+      };
+      const snapshot = turnInput?.sessionId === targetSessionId ? turnInput : null;
+      if (!targetSessionId || !targetTurnId || !content || !snapshot) {
+        restoreTextIfNeeded();
+        return false;
+      }
+      const modelParsed = parseModelKey(selectedModelKey);
+      const currentHarness = activeHarness;
+      const effectiveModelSource = currentHarness === "creaone-native" ? undefined : selectedHarnessModelSource;
+      const effectiveModelId =
+        currentHarness === "creaone-native"
+          ? modelParsed?.modelId
+          : effectiveModelSource === "default" ? undefined : selectedHarnessModelId || undefined;
+      const effectiveProviderId =
+        currentHarness === "creaone-native" ? modelParsed?.providerId : selectedHarnessProviderId || undefined;
+      // 目标轮次与队列版本取自用户看到的那一份：期间有任何变化都不登记，原文留在输入框。
+      const requestId = requestIdFor("stop", `${targetSessionId}\n${targetTurnId}\n${content}`);
+      try {
+        const operation = await apiClient.stopAndSend(targetSessionId, {
+          requestId,
+          expectedTurnId: targetTurnId,
+          expectedQueueRevision: snapshot.queueRevision,
+          input: {
+            content,
+            scene: activeScene,
+            permissionMode: activePermissionMode,
+            harnessId: currentHarness,
+            reasoning: reasoningLevel,
+            ...(effectiveProviderId ? { providerId: effectiveProviderId } : {}),
+            ...(effectiveModelSource ? { modelSource: effectiveModelSource } : {}),
+            ...(effectiveModelId ? { modelId: effectiveModelId } : {})
+          }
+        }).catch(async (error: unknown) => {
+          // 连接失败只说明没有收到响应：按标识核对，已登记就当作受理，避免再次提交造成重复。
+          if (!(error instanceof ApiError) || error.status !== 0) throw error;
+          const found = await apiClient.getTurnInputOperation(targetSessionId, requestId).catch(() => null);
+          if (!found) throw error;
+          return found;
+        });
+        confirmRequest("stop");
+        // 停止请求已发出：界面按「正在停止」展示，直到旧轮收尾。
+        if (activeSessionIdRef.current === targetSessionId && operation.state !== "blocked") {
+          setStoppingTurnId(targetTurnId);
+        }
+        void refreshTurnInput(targetSessionId);
+        return true;
+      } catch (error) {
+        confirmRequest("stop", error);
+        pushToast(error instanceof Error ? error.message : "停止当前轮并发送登记失败", "error");
+        restoreTextIfNeeded();
+        // 多数拒绝意味着状态已被别处改变（另一个窗口、队列或轮次变化），刷新后由状态条说明。
+        void refreshTurnInput(targetSessionId);
+        return false;
+      }
+    },
+    [
+      activeHarness, activePermissionMode, activeScene, activeSessionId, pushToast, reasoningLevel,
+      selectedHarnessModelId, selectedHarnessModelSource, selectedHarnessProviderId, selectedModelKey,
+      streamingTurnId, turnInput, refreshTurnInput, requestIdFor, confirmRequest
+    ]
+  );
+
+  /** 处理一条操作记录；撤回或放回输入框时原文回到草稿，输入框已有新内容时不覆盖。 */
+  const resolveTurnInput = useCallback(
+    async (requestId: string, revision: number, action: TurnInputAction): Promise<boolean> => {
+      const sid = activeSessionId;
+      if (!sid) return false;
+      const draftKey = draftKeyForSession(sid);
+      try {
+        if (action === "restore") {
+          // 引导未送达：原文放回输入框，随后确认结果。输入框已有内容时不覆盖，记录保留供复制。
+          const recorded = turnInput?.operations.find(item => item.requestId === requestId && item.revision === revision);
+          if (recorded?.content) {
+            if (composerTextStore.getText(draftKey).trim()) {
+              pushToast("输入框已有内容，这条原文保留在提示里，没有覆盖输入框", "info");
+              return false;
+            }
+            composerTextStore.restore(draftKey, { text: recorded.content, quotes: [] });
+          }
+          action = "acknowledge";
+        }
+        const operation = await apiClient.resolveTurnInputOperation(sid, requestId, { revision, action });
+        if (action === "cancel" && operation.content && !composerTextStore.getText(draftKey).trim()) {
+          composerTextStore.restore(draftKey, { text: operation.content, quotes: [] });
+        }
+        void refreshTurnInput(sid);
+        return true;
+      } catch (error) {
+        pushToast(error instanceof Error ? error.message : "处理失败，请刷新后查看最新进度", "error");
+        void refreshTurnInput(sid);
+        return false;
+      }
+    },
+    [activeSessionId, pushToast, refreshTurnInput, turnInput]
   );
 
   /** 发送消息并触发 Agent Loop（按捕获会话键清空与回滚草稿，切会话互不串扰） */
@@ -3986,7 +4176,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     // 先写入已收到但还没应用到的增量，正在停止时继续保留流式态，直到后端确认旧轮收尾。
     streamBatchRef.current?.flush();
     try {
-      const result = await apiClient.abortSession(activeSessionId);
+      // 带上正在展示的轮次：迟到的停止请求不会波及后来启动的轮次。
+      const result = await apiClient.abortSession(activeSessionId, targetTurnId);
       if (!result.aborted) {
         setStoppingTurnId((current) => current === targetTurnId ? null : current);
         pushToast("当前任务已收尾，无需重复停止");
@@ -3995,6 +4186,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       pushToast("正在停止当前生成与工具执行，收尾完成后即可继续发送");
     } catch (err) {
       setStoppingTurnId((current) => current === targetTurnId ? null : current);
+      if (err instanceof ApiError && err.reason === "TURN_CHANGED") {
+        pushToast("当前任务已收尾，无需重复停止");
+        return;
+      }
       const msg = err instanceof Error ? err.message : "中断请求失败";
       pushToast(msg, "error");
     }
@@ -6202,6 +6397,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     sendGuidance,
     sendMessage,
     abortGeneration,
+    turnInput: turnInput?.sessionId === activeSessionId ? turnInput : null,
+    stopAndSend,
+    resolveTurnInput,
     pendingApprovals,
     resolvingApprovalIds,
     resolveApproval,

@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { PERSONAL_WORKSPACE_ID } from '../shared/contract.ts';
+import { PERSONAL_WORKSPACE_ID, unresolvedStopAndSend } from '../shared/contract.ts';
 import { isClaudeCodeInternalTranscriptMessage } from '../../common/claude-transcript.ts';
 
 const logThreshold = 64 * 1024;
@@ -457,6 +457,21 @@ const schema = /* sql */ `
   CREATE INDEX IF NOT EXISTS idx_workflow_runs_session ON workflow_runs(session_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS workflow_history_range ON workflow_runs(updated_at DESC, id DESC)
     WHERE status IN ('completed','halted','failed','cancelled');
+  -- 执行中改方向的操作记录。停止当前轮并发送在同一会话最多一条未了结记录，由部分唯一索引保证；
+  -- 状态只经带版本条件的更新改变，已提交记录与新用户消息在同一事务写入。
+  CREATE TABLE IF NOT EXISTS turn_input_operations (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    kind TEXT NOT NULL, target_turn_id TEXT NOT NULL, state TEXT NOT NULL,
+    revision INTEGER NOT NULL, input_json TEXT NOT NULL, payload_hash TEXT NOT NULL,
+    queue_revision INTEGER NOT NULL, route_revision TEXT NOT NULL,
+    new_turn_id TEXT, reason_code TEXT, message TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    PRIMARY KEY(session_id, request_id)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS turn_input_operations_unresolved ON turn_input_operations(session_id)
+    WHERE kind='stop_and_send' AND state IN (${unresolvedStopAndSend.map(state => `'${state}'`).join(',')});
+  CREATE INDEX IF NOT EXISTS turn_input_operations_updated ON turn_input_operations(updated_at);
 `;
 
 const plugins = [

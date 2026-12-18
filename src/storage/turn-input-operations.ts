@@ -1,0 +1,165 @@
+import { createHash } from 'node:crypto';
+import type { SQLInputValue } from 'node:sqlite';
+import { settledTurnInputStates, unresolvedStopAndSend } from '../shared/contract.ts';
+import type {
+  Input, TurnInputOperation, TurnInputOperationState, TurnInputReasonCode,
+} from '../shared/contract.ts';
+import type { Store } from './db.ts';
+
+export type StoredTurnInputOperation = Omit<TurnInputOperation, 'content'> & {
+  /** 登记时冻结的输入快照；启动前复核、重启对账和转为排队都读取这一份。 */
+  input: Input<'message'>;
+  payloadHash: string;
+  routeRevision: string;
+};
+
+/** null 表示清除原值，缺省表示保持不变。 */
+export interface TurnInputOperationPatch {
+  state: TurnInputOperationState;
+  newTurnId?: string;
+  routeRevision?: string;
+  reasonCode?: TurnInputReasonCode | null;
+  message?: string | null;
+}
+
+type Row = Omit<StoredTurnInputOperation, 'input'> & { inputJson: string };
+
+const columns = `session_id AS sessionId,request_id AS requestId,kind,target_turn_id AS targetTurnId,state,revision,
+  input_json AS inputJson,payload_hash AS payloadHash,queue_revision AS queueRevision,route_revision AS routeRevision,
+  new_turn_id AS newTurnId,reason_code AS reasonCode,message,created_at AS createdAt,updated_at AS updatedAt`;
+const settledStates = settledTurnInputStates;
+const unresolvedStates = [...unresolvedStopAndSend, 'pending', 'accepted', 'uncertain'];
+const placeholders = (count: number) => Array.from({ length: count }, () => '?').join(',');
+
+export function payloadDigest(value: unknown) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+/**
+ * 执行中改方向的操作记录。状态只经带版本条件的更新改变：调用方先在内存中完成判定，
+ * 再用 revision 与允许的来源状态做条件更新，受影响行数为 0 说明记录已被其他请求改变。
+ */
+export class TurnInputOperations {
+  private readonly store: Store;
+
+  constructor(store: Store) {
+    this.store = store;
+  }
+
+  private decode(row: Row | undefined): StoredTurnInputOperation | undefined {
+    if (!row) return undefined;
+    const { inputJson, newTurnId, reasonCode, message, ...rest } = row;
+    // 空列按缺省值返回，调用方与界面不需要区分「未设置」和数据库里的 NULL。
+    return { ...rest, newTurnId: newTurnId ?? undefined, reasonCode: reasonCode ?? undefined,
+      message: message ?? undefined, input: JSON.parse(inputJson) as Input<'message'> };
+  }
+
+  get(sessionId: string, requestId: string) {
+    return this.decode(this.store.get<Row>(
+      `SELECT ${columns} FROM turn_input_operations WHERE session_id=? AND request_id=?`, sessionId, requestId));
+  }
+
+  list(sessionId: string) {
+    return this.store.all<Row>(`SELECT ${columns} FROM turn_input_operations WHERE session_id=? ORDER BY rowid`, sessionId)
+      .map(row => this.decode(row)!);
+  }
+
+  /** 同一会话未了结的停止当前轮并发送；部分唯一索引保证最多一条。 */
+  pending(sessionId: string) {
+    return this.decode(this.store.get<Row>(`SELECT ${columns} FROM turn_input_operations
+      WHERE session_id=? AND kind='stop_and_send' AND state IN (${placeholders(unresolvedStopAndSend.length)})
+      ORDER BY updated_at DESC LIMIT 1`, sessionId, ...unresolvedStopAndSend));
+  }
+
+  /** 已登记但还没有最终结果的引导；同一时间只允许一条，避免送达事件无法按内容对应。 */
+  pendingGuidance(sessionId: string) {
+    return this.decode(this.store.get<Row>(`SELECT ${columns} FROM turn_input_operations
+      WHERE session_id=? AND kind='guidance' AND state IN ('pending','accepted') ORDER BY updated_at DESC LIMIT 1`,
+    sessionId));
+  }
+
+  hasUnresolved(sessionIds?: string[]) {
+    const filter = sessionIds?.length ? ` AND session_id IN (${placeholders(sessionIds.length)})` : '';
+    return Boolean(this.store.get(`SELECT 1 FROM turn_input_operations WHERE state IN (${placeholders(unresolvedStates.length)})${filter} LIMIT 1`,
+      ...unresolvedStates, ...(sessionIds ?? [])));
+  }
+
+  insert(operation: StoredTurnInputOperation) {
+    this.store.run(`INSERT INTO turn_input_operations(session_id,request_id,kind,target_turn_id,state,revision,input_json,
+        payload_hash,queue_revision,route_revision,new_turn_id,reason_code,message,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    operation.sessionId, operation.requestId, operation.kind, operation.targetTurnId, operation.state, operation.revision,
+    JSON.stringify(operation.input), operation.payloadHash, operation.queueRevision, operation.routeRevision,
+    operation.newTurnId ?? null, operation.reasonCode ?? null, operation.message ?? null,
+    operation.createdAt, operation.updatedAt);
+  }
+
+  /** 仅当版本与来源状态都匹配时生效；未命中返回 undefined，调用方不得当作已完成。 */
+  transition(sessionId: string, requestId: string, revision: number, states: TurnInputOperationState[],
+    patch: TurnInputOperationPatch) {
+    const sets: string[] = ['state=?', 'revision=revision+1', 'updated_at=?'];
+    const values: SQLInputValue[] = [patch.state, new Date().toISOString()];
+    if (Object.hasOwn(patch, 'newTurnId')) {
+      sets.push('new_turn_id=?');
+      values.push(patch.newTurnId ?? null);
+    }
+    if (Object.hasOwn(patch, 'routeRevision')) {
+      sets.push('route_revision=?');
+      values.push(patch.routeRevision!);
+    }
+    if (Object.hasOwn(patch, 'reasonCode')) {
+      sets.push('reason_code=?');
+      values.push(patch.reasonCode ?? null);
+    }
+    if (Object.hasOwn(patch, 'message')) {
+      sets.push('message=?');
+      values.push(patch.message ?? null);
+    }
+    const result = this.store.run(`UPDATE turn_input_operations SET ${sets.join(',')}
+      WHERE session_id=? AND request_id=? AND revision=? AND state IN (${placeholders(states.length)})`,
+    ...values, sessionId, requestId, revision, ...states);
+    return Number(result.changes) === 1 ? this.get(sessionId, requestId) : undefined;
+  }
+
+  /** 用户确认已看到结果后移除终态记录；只允许删除已了结的版本。 */
+  acknowledge(sessionId: string, requestId: string, revision: number) {
+    const result = this.store.run(`DELETE FROM turn_input_operations
+      WHERE session_id=? AND request_id=? AND revision=? AND state IN (${placeholders(settledStates.length)})`,
+    sessionId, requestId, revision, ...settledStates);
+    return Number(result.changes) === 1;
+  }
+
+  /** 引擎拒绝了引导：移除仍停在登记状态的记录，同一请求标识可以重试。 */
+  forgetPendingGuidance(sessionId: string, requestId: string, revision: number) {
+    return Number(this.store.run(`DELETE FROM turn_input_operations
+      WHERE session_id=? AND request_id=? AND revision=? AND kind='guidance' AND state='pending'`,
+    sessionId, requestId, revision).changes) === 1;
+  }
+
+  /**
+   * 运行时重启后的对账。已提交记录与新用户消息在同一事务写入，不需要重放；
+   * 仍在停止、收尾或启动中的记录必然没有写出用户消息，一律转为待核对，由用户决定下一步。
+   * 已登记或已被引擎受理的引导无法再观察到送达事件，转为结果未知，不自动重发。
+   */
+  recoverInterrupted() {
+    const states = ['stopping', 'settling', 'starting'];
+    const interrupted = Number(this.store.run(`UPDATE turn_input_operations SET state='blocked',reason_code='RESTART_INTERRUPTED',
+        message='运行时已重启，没有自动发送这条消息。请核对上一轮的结果，再重试、转为排队或撤回。',
+        revision=revision+1,updated_at=?
+      WHERE kind='stop_and_send' AND state IN (${placeholders(states.length)})`,
+    new Date().toISOString(), ...states).changes);
+    const guidance = Number(this.store.run(`UPDATE turn_input_operations SET state='uncertain',reason_code='DELIVERY_UNKNOWN',
+        message='运行时已重启，无法确认这条引导是否已送达。请查看本轮回复，需要时重新发送。',
+        revision=revision+1,updated_at=?
+      WHERE kind='guidance' AND state IN ('pending','accepted')`,
+    new Date().toISOString()).changes);
+    return interrupted + guidance;
+  }
+
+  /** 终态记录只保留最近 7 天的去重信息；未决记录不参与清理。 */
+  prune(now = Date.now()) {
+    return Number(this.store.run(`DELETE FROM turn_input_operations
+      WHERE state IN (${placeholders(settledStates.length)}) AND updated_at<?`, ...settledStates,
+    new Date(now - 7 * 24 * 60 * 60_000).toISOString()).changes);
+  }
+}

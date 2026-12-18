@@ -9,7 +9,7 @@ import brandIcon from "../../../build/icon.png";
 
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Brain, CircleCheck, CircleAlert, CirclePause, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, Paperclip,
+  Brain, CircleCheck, CircleAlert, CirclePause, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, MoreVertical, Paperclip,
   Quote, RefreshCw, ShieldCheck, ShieldAlert, Square, Workflow, X
 } from "lucide-react";
 import { ToolDetail } from "./ArtifactDetail";
@@ -47,6 +47,7 @@ import { HistoryBlock } from "./HistoryBlock";
 import { MessageFinder } from "./MessageFinder";
 import { UsageBadge } from "./UsageBadge";
 import { MessageQueueBar } from "./MessageQueueBar";
+import { TurnInputBar } from "./TurnInputBar";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { CodeQuoteLink, FileLink } from "./Deliverable";
 import { ApprovalApplicants } from "./ApprovalApplicants";
@@ -59,6 +60,7 @@ import {
   parseMessageQuoteBlocks
 } from "../utils/messageQuote";
 import { resolveOutgoingMessageMode } from "../utils/messageQueue";
+import { pendingStopAndSend, resolveStopAndSendGate } from "../utils/turnInput";
 import type { ComposerReplyQuote } from "../utils/composerDraft";
 import {
   FILE_INPUT_ACCEPT,
@@ -1470,6 +1472,9 @@ export const ChatStage: React.FC = () => {
     messageQueue,
     editQueue,
     abortGeneration,
+    turnInput,
+    stopAndSend,
+    resolveTurnInput,
     pendingApprovals,
     resolvingApprovalIds,
     resolveApproval,
@@ -1546,6 +1551,8 @@ export const ChatStage: React.FC = () => {
   const [permPopoverOpen, setPermPopoverOpen] = useState(false);
   const [pendingFullConfirm, setPendingFullConfirm] = useState(false);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [stoppingAndSending, setStoppingAndSending] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState("");
   const [agentModelConnections, setAgentModelConnections] = useState<PublicAgentModelConnection[]>([]);
 
@@ -1761,6 +1768,7 @@ export const ChatStage: React.FC = () => {
   const harnessPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const permPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const modelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -1929,6 +1937,9 @@ export const ChatStage: React.FC = () => {
       }
       if (modelPopoverWrapRef.current && !modelPopoverWrapRef.current.contains(target)) {
         setModelPopoverOpen(false);
+      }
+      if (moreMenuWrapRef.current && !moreMenuWrapRef.current.contains(target)) {
+        setMoreMenuOpen(false);
       }
     };
     document.addEventListener("click", handleClickOutside);
@@ -2328,7 +2339,8 @@ export const ChatStage: React.FC = () => {
     !selectedSkillId &&
     Boolean(inputText.trim() || hasReplyQuotes) &&
     !inputText.trim().startsWith("/");
-  const canGuide = guidanceReady && steeringSupported;
+  // 引擎是否真的能接收引导以运行时按当前连接给出的结果为准（如 Pi 要等它确认启动本轮）。
+  const canGuide = guidanceReady && steeringSupported && (turnInput?.turn?.guidanceReady ?? true);
 
   const handleGuide = async () => {
     if (guiding) return;
@@ -2353,7 +2365,11 @@ export const ChatStage: React.FC = () => {
       restoreQuotes: restoredQuotes
     });
     if (result) {
-      if (result.mode === "queued") {
+      if (result.operation?.state === "accepted") {
+        pushToast("引擎已受理这条引导，本轮下个步骤送达；送达后才显示在对话里", "info");
+      } else if (result.operation?.state === "delivered") {
+        pushToast("引导已送达当前轮次", "info");
+      } else if (result.mode === "queued") {
         pushToast("当前引擎不支持中途引导，已加入下一轮队列", "info");
       } else if (activeHarness === "creaone-native") {
         pushToast("已安排引导当前轮次，将在下个工具节点安全注入", "info");
@@ -2364,6 +2380,49 @@ export const ChatStage: React.FC = () => {
     setGuiding(false);
     textareaRef.current?.focus();
   };
+
+  /** 本地判定只用于菜单项置灰与说明；受理时运行时会按真实状态再核对一次。 */
+  const stopAndSendGate = resolveStopAndSendGate({
+    snapshot: turnInput,
+    streaming: isStreaming,
+    stopping: isStopping || stoppingAndSending,
+    contentReady: Boolean(inputText.trim() || hasReplyQuotes),
+    plainText: !hasAttachments && !selectedSkillId,
+    orchestrationFree: !hasActiveWorkflow && !orchestrateBarOpen && !orchestrating,
+    interactive: runtimeStatus === "online" && !loadingSessionData && !sending && !guiding && !editingMessageMeta
+  });
+  const stopAndSendHint = stopAndSendGate.reason ?? "旧轮完全收尾后发送这条消息，原有队列保持暂停";
+
+  /** 停止当前轮并发送只从「更多」菜单显式选择，不绑定快捷键，也不占主按钮。 */
+  const handleStopAndSend = async () => {
+    setMoreMenuOpen(false);
+    if (!stopAndSendGate.allowed) {
+      pushToast(stopAndSendHint, "info");
+      return;
+    }
+    if (!isStreaming || !streamingTurnId) return;
+    const content = composeMessageWithQuotes(inputText, replyQuotes);
+    const restoredText = inputText;
+    const restoredQuotes = [...replyQuotes];
+    const draftKey = draftKeyForSession(activeDraftSessionId);
+    setStoppingAndSending(true);
+    composerTextStore.clear(draftKey);
+    setInputText("");
+    setSlashSubView(null);
+    setSlashDismissed(false);
+    // 被拒绝时原文留在输入框；受理后由上方状态条显示进度，真正发送时才出现用户消息。
+    await stopAndSend(content, {
+      restoreTextOnFailure: true,
+      restoreText: restoredText,
+      restoreQuotes: restoredQuotes
+    });
+    setStoppingAndSending(false);
+    textareaRef.current?.focus();
+  };
+
+  useEffect(() => {
+    if (!isStreaming) setMoreMenuOpen(false);
+  }, [isStreaming]);
 
   const handleSend = async () => {
     if (sending || orchestrating || guiding) return;
@@ -2948,10 +3007,14 @@ export const ChatStage: React.FC = () => {
             </button>
           </div>
         )}
+        {turnInput && (
+          <TurnInputBar key={turnInput.sessionId} snapshot={turnInput} resolve={resolveTurnInput} />
+        )}
         {messageQueue && messageQueue.items.length > 0 && (
           <MessageQueueBar key={messageQueue.sessionId} queue={messageQueue}
             turnId={streamingTurnId}
-            pending={!!pendingApprovals.length} edit={editQueue} />
+            pending={!!pendingApprovals.length}
+            priorityPending={Boolean(pendingStopAndSend(turnInput))} edit={editQueue} />
         )}
         {pendingApprovals.length > 0 && !loadingSessionData && (
           <button className="pending-jump" onClick={() => {
@@ -4143,7 +4206,9 @@ export const ChatStage: React.FC = () => {
                   title={
                     activeHarness === "creaone-native"
                       ? "在下一个安全工具节点注入当前轮；未进入工具步骤时会等待本轮结束（Alt + Enter）"
-                      : "立即向当前轮次插入引导（Alt + Enter）"
+                      : activeHarness === "pi"
+                        ? "Pi 先受理排队，本轮下个步骤送达后才显示在对话里（Alt + Enter）"
+                        : "立即向当前轮次插入引导（Alt + Enter）"
                   }
                   disabled={!canGuide}
                   onClick={() => void handleGuide()}
@@ -4151,6 +4216,47 @@ export const ChatStage: React.FC = () => {
                   <CornerDownRight size={14} />
                   {guiding ? "引导中…" : "引导本轮"}
                 </button>
+              )}
+              {isStreaming && (
+                <div className="composer-more" ref={moreMenuWrapRef}>
+                  <button
+                    type="button"
+                    className="more-btn"
+                    aria-label="更多发送方式"
+                    aria-haspopup="menu"
+                    aria-expanded={moreMenuOpen}
+                    title="更多发送方式"
+                    disabled={isStopping || stoppingAndSending}
+                    onClick={() => setMoreMenuOpen((v) => !v)}
+                  >
+                    <MoreVertical size={15} />
+                  </button>
+                  {moreMenuOpen && (
+                    <div
+                      className="composer-more-menu"
+                      role="menu"
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.stopPropagation();
+                          setMoreMenuOpen(false);
+                          textareaRef.current?.focus();
+                        }
+                      }}
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!stopAndSendGate.allowed || stoppingAndSending}
+                        title={stopAndSendHint}
+                        onClick={() => void handleStopAndSend()}
+                      >
+                        停止当前轮并发送
+                        <small>{stopAndSendHint}</small>
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
               {isStreaming && (
                 <button type="button" className="stop-btn" disabled={isStopping} onClick={() => void abortGeneration()}>

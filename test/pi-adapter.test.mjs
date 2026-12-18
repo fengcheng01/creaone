@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {
-  appendFileSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -36,6 +36,8 @@ const ctx = { ui: {
     emit('extension_ui_request', { method: 'confirm', id: 'tool', title, message });
   }),
 } };
+// 进程存活期间持续写入心跳，用例据此确认停止后旧进程确已退出。
+setInterval(() => { try { fs.writeFileSync('beat', String(Date.now())); } catch {} }, 20);
 require('node:readline').createInterface({ input: process.stdin }).on('line', async line => {
   const { type, id, message, confirmed, provider, modelId } = JSON.parse(line);
   const ok = data => emit('response', { id, success: true, command: type, data });
@@ -59,7 +61,21 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', as
     }
     ok({ provider, id: modelId });
   } else if (type === 'extension_ui_response') confirm(confirmed);
-  else if (type === 'prompt') {
+  else if (type === 'steer') {
+    // 与 Pi 一致：回执只表示已排队；引导进入上下文时才会补发一条用户消息事件。
+    fs.writeFileSync('steer.json', JSON.stringify({ message }));
+    if (fs.existsSync('steer-fail')) {
+      send({ type: 'response', id, success: false, command: 'steer', error: { message: 'queue is closed' } });
+      return;
+    }
+    ok({ disposition: fs.existsSync('steer-handled') ? 'handled' : 'queued' });
+    if (fs.existsSync('steer-crash')) process.exit(3);
+    if (fs.existsSync('steer-deliver')) {
+      const user = { role: 'user', content: [{ type: 'text', text: message }], timestamp: 1 };
+      emit('message_start', { message: user });
+      emit('message_end', { message: user });
+    }
+  } else if (type === 'prompt') {
     if (args.includes('--session-dir')) {
       const session = path.join(option('--session-dir'), 'test_pi-123.jsonl');
       if (!fs.existsSync(session)) fs.writeFileSync(session, '{}');
@@ -70,6 +86,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', as
     fs.writeFileSync('submitted.json', JSON.stringify({ message, args, sharedModel, resumed }));
     ok({ disposition: 'started' });
     if (message === 'hold') return;
+    // slow：等到用例放行后才继续，用来在主轮执行期间引导或制造失败。
+    while (message === 'slow' && !fs.existsSync('release')) await new Promise(resolve => setTimeout(resolve, 10));
     const tool = { toolName: 'write', toolCallId: 'x', input: { path: 'note.txt' } };
     emit('tool_execution_start', { ...tool, args: tool.input });
     const blocked = Boolean((await handlers.tool_call(tool, ctx))?.block);
@@ -246,4 +264,90 @@ test('Pi 长会话续接仍携带真实窗口，并按该窗口触发压缩', as
   } finally {
     await shared.close();
   }
+});
+
+/** 启动一个停在模型等待中的 Pi 轮次，等到适配器注册引导处理器。 */
+async function heldTurn(t, prompt = 'hold') {
+  const f = setup(t);
+  const controller = new AbortController();
+  let handler;
+  const steerings = [];
+  const run = f.adapter.run({ ...f.request, input: { content: prompt },
+    signal: AbortSignal.any([controller.signal, f.request.signal]) },
+  { ...f.callbacks, setSteer: value => { steerings.push(typeof value); if (value) handler = value; } });
+  void run.catch(() => {});
+  for (let i = 0; i < 500 && !handler; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(typeof handler, 'function', '适配器未注册引导处理器');
+  return { ...f, controller, run, steerings, steer: content => handler(content) };
+}
+
+test('Pi 确认启动本轮后才注册引导；steer 回执不算送达，用户消息事件出现后才算送达', async t => {
+  const f = await heldTurn(t);
+  assert.ok(f.events.findIndex(([type]) => type === 'delivered') >= 0);
+  writeFileSync(join(f.home, 'steer-deliver'), '');
+  const receipt = await f.steer('改用本地缓存');
+  assert.equal(receipt.receipt, 'accepted');
+  assert.equal(await receipt.settled, 'delivered');
+  assert.deepEqual(JSON.parse(readFileSync(join(f.home, 'steer.json'), 'utf8')), { message: '改用本地缓存' });
+  // 回执只是入队时，最终结果仍是未送达，不能当作已送达。
+  rmSync(join(f.home, 'steer-deliver'));
+  const queued = await f.steer('还没送达');
+  assert.equal(queued.receipt, 'accepted');
+  f.controller.abort();
+  await assert.rejects(f.run, { name: 'AbortError' });
+  assert.equal(await queued.settled, 'missed');
+  assert.equal(f.steerings.at(-1), 'undefined');
+});
+
+test('停止时仍在 Pi 队列里的引导按未送达了结，旧进程退出后不会再被续接', async t => {
+  const f = await heldTurn(t);
+  const receipt = await f.steer('稍后处理');
+  assert.equal(receipt.receipt, 'accepted');
+  const beat = join(f.home, 'beat');
+  for (let i = 0; i < 200 && !existsSync(beat); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(existsSync(beat), '模拟 Pi 未写入心跳');
+  f.controller.abort();
+  await assert.rejects(f.run, { name: 'AbortError' });
+  assert.equal(await receipt.settled, 'missed');
+  // CreaOne 每轮新起一个 Pi 进程，停止即结束整棵进程树：心跳不再更新，队列里的引导没有被处理。
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const last = statSync(beat).mtimeMs;
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(statSync(beat).mtimeMs, last, '旧 Pi 进程仍在运行');
+  assert.ok(!existsSync(join(f.home, 'steer-deliver')));
+  // 本轮结束后不再接收引导。
+  await assert.rejects(f.steer('再来一条'), error => error.code === 40901 && /已结束/u.test(error.message));
+});
+
+test('引导被 Pi 拒绝时只了结这一条，主轮继续执行到结束', async t => {
+  const f = await heldTurn(t, 'slow');
+  writeFileSync(join(f.home, 'steer-fail'), '');
+  await assert.rejects(f.steer('会被拒绝'), error => error.code === 50001 && /未接受这条引导/u.test(error.message));
+  assert.equal(f.events.some(([type]) => type === 'text_delta'), false);
+  writeFileSync(join(f.home, 'release'), '');
+  await f.run;
+  assert.deepEqual(f.events.filter(([type]) => type === 'text_delta'), [['text_delta', { delta: 'allowed\u2028中文' }]]);
+  assert.equal(f.steerings.at(-1), 'undefined');
+});
+
+test('本轮结束时仍未送达的引导按未送达了结；被输入处理器消费或进程异常退出时无法确认', async t => {
+  const missed = await heldTurn(t, 'slow');
+  const queued = await missed.steer('没有等到');
+  assert.equal(queued.receipt, 'accepted');
+  writeFileSync(join(missed.home, 'release'), '');
+  await missed.run;
+  assert.equal(await queued.settled, 'missed');
+  // handled：引擎的输入处理器消费了这条引导，不会再出现用户消息事件。
+  const handled = await heldTurn(t, 'slow');
+  writeFileSync(join(handled.home, 'steer-handled'), '');
+  const consumed = await handled.steer('被处理器消费');
+  writeFileSync(join(handled.home, 'release'), '');
+  await handled.run;
+  assert.equal(await consumed.settled, 'uncertain');
+  // 进程异常退出：送达事件可能丢失，不能断言未送达。
+  const crashed = await heldTurn(t);
+  writeFileSync(join(crashed.home, 'steer-crash'), '');
+  const lost = await crashed.steer('无法确认');
+  await assert.rejects(crashed.run, error => error.code === 50001);
+  assert.equal(await lost.settled, 'uncertain');
 });

@@ -1039,6 +1039,17 @@ export const setModelContextWindowSchema = z.strictObject({
 
 const movePath = z.string().min(1).max(4096);
 const moveDigest = z.string().regex(/^[a-f0-9]{64}$/u);
+/** 普通消息输入；停止当前轮并发送复用同一组字段，再在运行时收窄为纯文本。 */
+const messageInput = z.object({
+  content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
+  providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
+  modelSource: sessionModelSourceSchema.optional(),
+  skillIds: z.array(id).max(64).optional(),
+  reasoning: reasoningLevelSchema.optional(),
+  attachments: z.array(attachmentInputSchema).max(maxMessageAttachments).optional(),
+  /** @deprecated Use attachments. */
+  attachedFiles: z.array(attachmentPath).max(32).optional(),
+});
 export const schemas = {
   versionStorage: z.strictObject({
     keep: z.number().int().min(0).max(1000).optional(),
@@ -1169,16 +1180,8 @@ export const schemas = {
     z.object({ op: z.literal('pause') }),
     z.object({ op: z.literal('resume') }),
   ]).and(z.object({ revision: z.number().int().nonnegative() })),
-  message: z.object({
-    content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
-    providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
-    modelSource: sessionModelSourceSchema.optional(),
-    skillIds: z.array(id).max(64).optional(),
-    reasoning: reasoningLevelSchema.optional(),
-    attachments: z.array(attachmentInputSchema).max(maxMessageAttachments).optional(),
-    /** @deprecated Use attachments. */
-    attachedFiles: z.array(attachmentPath).max(32).optional(),
-  }).refine(input => Boolean(input.content.trim() || input.attachments?.length || input.attachedFiles?.length),
+  message: messageInput.refine(
+    input => Boolean(input.content.trim() || input.attachments?.length || input.attachedFiles?.length),
     '消息内容与附件不能同时为空'),
   guidance: z.strictObject({
     turnId: id,
@@ -1187,7 +1190,23 @@ export const schemas = {
     providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
     modelSource: sessionModelSourceSchema.optional(),
     reasoning: reasoningLevelSchema.optional(),
+    /** 新版客户端提供：断线重试复用同一标识，并按标识查询操作进度。 */
+    requestId: id.optional(),
+    /** 显式拒绝降级：未送达时返回操作记录，而不是静默加入下一轮队列。 */
+    fallback: z.literal('reject').optional(),
   }),
+  /** 停止当前轮并发送：目标轮次与队列版本都匹配才登记，同一次请求最多提交一条用户消息。 */
+  stopAndSend: z.strictObject({
+    requestId: id, expectedTurnId: id,
+    expectedQueueRevision: z.number().int().nonnegative(),
+    input: messageInput,
+  }),
+  turnInputResolve: z.strictObject({
+    revision: z.number().int().positive(),
+    action: z.enum(['cancel', 'retry', 'requeue', 'acknowledge']),
+  }),
+  /** 只停止；带上预期轮次时拒绝迟到的停止请求。 */
+  sessionAbort: z.strictObject({ turnId: id.optional() }),
   handoffConfirm: z.discriminatedUnion('kind', [
     z.strictObject({
       harnessId: id, kind: z.literal('attachment'),
@@ -1303,6 +1322,8 @@ export interface ApiResponse<T> {
   code: number;
   message: string;
   data: T;
+  /** 轮次输入类接口的稳定原因码，界面据此给出可执行的下一步；其他接口省略。 */
+  reason?: TurnInputReasonCode;
 }
 
 export interface Workspace {
@@ -1916,12 +1937,99 @@ export interface PendingApprovalRecord extends Turn {
   applicants?: ApprovalApplicant[];
 }
 
+/** 执行中改方向相关接口的稳定原因码；文案可以调整，原因码保持不变。 */
+export const turnInputReasonCodes = [
+  'TURN_CHANGED', 'QUEUE_CHANGED', 'GUIDANCE_UNAVAILABLE', 'OPERATION_ACTIVE', 'REQUEST_ID_CONFLICT',
+  'SETTLEMENT_BLOCKED', 'ROUTE_CHANGED', 'DELIVERY_UNKNOWN', 'UNSUPPORTED_INPUT', 'RESTART_INTERRUPTED', 'START_FAILED',
+] as const;
+export type TurnInputReasonCode = (typeof turnInputReasonCodes)[number];
+
+export type TurnInputOperationKind = 'stop_and_send' | 'guidance';
+/**
+ * 停止当前轮并发送：stopping → settling → starting → committed，或进入 blocked / cancelled / requeued。
+ * 引导：pending → accepted → delivered；本轮结束仍未送达为 missed，无法确认时为 uncertain，引擎拒绝为 rejected。
+ * accepted 只表示引擎已受理或排队（如 Pi 的 steer 回执），不等于送达。
+ */
+export type TurnInputOperationState =
+  | 'stopping' | 'settling' | 'starting' | 'committed' | 'blocked' | 'cancelled' | 'requeued'
+  | 'pending' | 'accepted' | 'delivered' | 'missed' | 'uncertain' | 'rejected';
+/** 停止当前轮并发送尚未了结的状态；同一会话最多存在一条。 */
+export const unresolvedStopAndSend: readonly TurnInputOperationState[] = ['stopping', 'settling', 'starting', 'blocked'];
+/** 已有结果、用户确认后即可清除的状态。 */
+export const settledTurnInputStates: readonly TurnInputOperationState[] =
+  ['committed', 'cancelled', 'requeued', 'rejected', 'delivered', 'missed', 'uncertain'];
+
+export interface TurnInputOperation {
+  requestId: string;
+  sessionId: string;
+  kind: TurnInputOperationKind;
+  targetTurnId: string;
+  state: TurnInputOperationState;
+  revision: number;
+  /** 尚未提交或仍在核对中的原文，供展示与恢复草稿；已提交或已转入队列后省略。 */
+  content?: string;
+  queueRevision: number;
+  newTurnId?: string;
+  reasonCode?: TurnInputReasonCode;
+  message?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** step：内置引擎在下一个安全步骤注入；native：引擎提供受限在本轮内的引导通道；none：只能排队。 */
+export type TurnInputGuidance = 'step' | 'native' | 'none';
+
+/** 当前活动轮次对执行中改方向的能力，由会话路由按实际连接计算。 */
+export interface TurnInputTurnState {
+  turnId: string;
+  harnessId: HarnessId;
+  guidance: TurnInputGuidance;
+  guidanceReady: boolean;
+  /** 已请求停止；此后不再接收引导，也不能再次登记停止并发送。 */
+  stopping: boolean;
+}
+
+export interface TurnInputCapabilities {
+  sessionId: string;
+  turnId: string;
+  revision: number;
+  guidance: TurnInputGuidance;
+  guidanceReady: boolean;
+  canStopAndSend: boolean;
+  canQueue: boolean;
+  reason?: TurnInputReasonCode;
+}
+
+export interface TurnInputSnapshot {
+  sessionId: string;
+  revision: number;
+  /** 空闲时为空；未决操作仍会返回。 */
+  turn: TurnInputCapabilities | null;
+  queueRevision: number;
+  queueCount: number;
+  queuePaused: string | null;
+  operations: TurnInputOperation[];
+  /** 优先消息仍在等待的收尾事项；没有等待中的操作时省略。 */
+  blocking?: string;
+}
+
+export interface TurnInputChangedPayload {
+  sessionId: string;
+  requestId: string;
+  kind: TurnInputOperationKind;
+  revision: number;
+  state: TurnInputOperationState;
+  reasonCode?: TurnInputReasonCode;
+}
+
 export interface GuidanceResult {
   sessionId: string;
   turnId: string;
   mode: 'live' | 'queued';
   instruction?: { id: string; content: string };
   queue?: MessageQueue;
+  /** 带 requestId 的引导返回真实进度，mode 只表示选择了本轮处理还是普通排队。 */
+  operation?: TurnInputOperation;
 }
 
 export interface SessionHandoffAttachment {
@@ -2039,6 +2147,9 @@ export interface StreamEvents {
   browser_handoff_resolved: { sessionId: string; action: BrowserHandoffAction; url: string };
   turn_completed: SseTurnMetricsPayload & { answerStart?: number; finishReason: 'stop' | 'aborted'; stepLimitReached?: boolean };
   turn_error: Turn & { code: number; message: string; recoverable?: boolean };
+  /** 轮次能力或未决操作发生变化；只带标识、状态与版本，界面按版本重新查询，不携带正文。 */
+  turn_input_capabilities_changed: { sessionId: string; turnId?: string; revision: number };
+  turn_input_changed: TurnInputChangedPayload;
   heartbeat: { ts: number; replayGap?: boolean };
 }
 

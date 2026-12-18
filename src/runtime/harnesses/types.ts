@@ -13,7 +13,18 @@ export type HarnessToolApproval = Omit<Parameters<PermissionGate['wait']>[0],
   blockedPath?: string;
 };
 export type TurnSignal = 'text_delta' | 'reasoning_delta' | 'tool_call' | 'tool_result';
-export type HarnessSteer = (content: string) => Promise<void>;
+/** 引导的最终结果：进入本轮上下文为 delivered；本轮结束仍未送达为 missed；无法确认为 uncertain。 */
+export type HarnessSteerOutcome = 'delivered' | 'missed' | 'uncertain';
+/**
+ * 引擎受理引导后的回执。accepted 只表示引擎已排队（如 Pi 的 steer），不等于送达；
+ * delivered 表示已进入本轮上下文。settled 在送达、本轮结束仍未送达或无法确认时给出最终结果。
+ */
+export interface HarnessSteerReceipt {
+  receipt: 'accepted' | 'delivered';
+  settled: Promise<HarnessSteerOutcome>;
+}
+/** 处理器正常返回即视为已送达；返回回执的引擎由 settled 报告真实结果。抛错表示引擎拒绝了这条引导。 */
+export type HarnessSteer = (content: string) => Promise<HarnessSteerReceipt | void>;
 
 export interface ExternalSessionReadResult {
   summary: ExternalSessionSummary;

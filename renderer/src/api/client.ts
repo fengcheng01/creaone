@@ -1,5 +1,5 @@
 import { readArtifactStream } from "./artifact-stream.ts";
-import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery } from "../../../src/shared/contract.ts";
+import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot } from "../../../src/shared/contract.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
  * 统一处理鉴权请求头注入、标准错误码解包、Preload 配置读取及浏览器开发态回退
@@ -165,12 +165,15 @@ const DEV_STORAGE_KEY = "creaone.devRuntimeConfig";
 export class ApiError extends Error {
   public readonly code: number;
   public readonly status: number;
+  /** 执行中改方向相关接口的稳定原因码；界面按它区分处理，不依赖文案。 */
+  public readonly reason?: TurnInputReasonCode;
 
-  constructor(code: number, message: string, status = 500) {
+  constructor(code: number, message: string, status = 500, reason?: TurnInputReasonCode) {
     super(message);
     this.name = "ApiError";
     this.code = code;
     this.status = status;
+    if (reason) this.reason = reason;
   }
 }
 
@@ -323,7 +326,7 @@ class CreaOneApiClient {
     if (!response.ok || !payload || payload.code !== 0) {
       const code = payload?.code ?? (response.status === 409 ? 40901 : 50001);
       const message = payload?.message || `请求失败（HTTP ${response.status}）`;
-      throw new ApiError(code, message, response.status);
+      throw new ApiError(code, message, response.status, payload?.reason);
     }
 
     return payload.data;
@@ -608,10 +611,41 @@ class CreaOneApiClient {
     });
   }
 
-  public abortSession(sessionId: string): Promise<AbortSessionResult> {
+  /** 只停止；带上正在展示的轮次时，迟到的停止不会波及后来启动的轮次。 */
+  public abortSession(sessionId: string, turnId?: string): Promise<AbortSessionResult> {
     return this.request<AbortSessionResult>(`/sessions/${encodeURIComponent(sessionId)}/abort`, {
-      method: "POST"
+      method: "POST",
+      ...(turnId ? { body: JSON.stringify({ turnId }) } : {})
     });
+  }
+
+  /* -------------------- 执行中改方向：停止当前轮并发送 -------------------- */
+  public getTurnInput(sessionId: string): Promise<TurnInputSnapshot> {
+    return this.request<TurnInputSnapshot>(`/sessions/${encodeURIComponent(sessionId)}/turn-input`);
+  }
+
+  public stopAndSend(sessionId: string, input: Input<"stopAndSend">): Promise<TurnInputOperation> {
+    return this.request<TurnInputOperation>(`/sessions/${encodeURIComponent(sessionId)}/turn-input`, {
+      method: "POST",
+      body: JSON.stringify(input)
+    });
+  }
+
+  public getTurnInputOperation(sessionId: string, requestId: string): Promise<TurnInputOperation> {
+    return this.request<TurnInputOperation>(
+      `/sessions/${encodeURIComponent(sessionId)}/turn-input/operations/${encodeURIComponent(requestId)}`
+    );
+  }
+
+  public resolveTurnInputOperation(
+    sessionId: string,
+    requestId: string,
+    input: Input<"turnInputResolve">
+  ): Promise<TurnInputOperation> {
+    return this.request<TurnInputOperation>(
+      `/sessions/${encodeURIComponent(sessionId)}/turn-input/operations/${encodeURIComponent(requestId)}/resolve`,
+      { method: "POST", body: JSON.stringify(input) }
+    );
   }
 
   /* -------------------- 接口 8：风险审批 -------------------- */
@@ -1379,6 +1413,9 @@ class CreaOneApiClient {
        */
       beforeEvent?: (eventName: keyof StreamEvents) => void;
       onQueueChanged?: (p: StreamEvents["queue_changed"]) => void;
+      /** 轮次能力或未决操作有变化：只带标识与版本，界面据此重新查询。 */
+      onTurnInputCapabilitiesChanged?: (p: StreamEvents["turn_input_capabilities_changed"]) => void;
+      onTurnInputChanged?: (p: StreamEvents["turn_input_changed"]) => void;
       onUserMessage?: (p: SseUserMessagePayload) => void;
       onTurnInstruction?: (p: StreamEvents["turn_instruction"]) => void;
       onTurnStarted?: (p: SseTurnStartedPayload) => void;
@@ -1434,6 +1471,8 @@ class CreaOneApiClient {
       if (cb) bindings.set(eventName, payload => cb(payload as StreamEvents[K]));
     };
     bind("queue_changed", handlers.onQueueChanged);
+    bind("turn_input_capabilities_changed", handlers.onTurnInputCapabilitiesChanged);
+    bind("turn_input_changed", handlers.onTurnInputChanged);
     bind("user_message", handlers.onUserMessage);
     bind("turn_instruction", handlers.onTurnInstruction);
     bind("turn_started", handlers.onTurnStarted);

@@ -134,7 +134,7 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsApprovals: true,
       supportsStreaming: true,
       supportsOfficeAndBrowser: false,
-      supportsSteering: false
+      supportsSteering: true
     },
     checkedAt: ""
   },

@@ -40,6 +40,7 @@ import type { StoredAcpHarness } from '../storage/db.ts';
 import { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { hash, replaceFile } from '../storage/file-state.ts';
 import { Snapshots } from '../storage/snapshots.ts';
+import { TurnInputOperations } from '../storage/turn-input-operations.ts';
 import {
   recordVersionScheduleOutcome, versionSchedule, versionScheduleAttemptTiming,
 } from '../storage/version-storage.ts';
@@ -54,6 +55,7 @@ import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { scanSkills } from '../tools/skill-scanner.ts';
 import { TaskUsageTracker } from './task-usage.ts';
 import { MessageQueues } from './message-queue.ts';
+import { GuidanceTracker, TurnInputCoordinator } from './turn-input.ts';
 import { startLocalModelRelay } from './local-model-relay.ts';
 import { AgentLoop } from './agent-loop.ts';
 import { AttachmentStore } from './attachments.ts';
@@ -133,7 +135,10 @@ export interface ActivityChange {
 function send(res: ServerResponse, data: unknown, error?: ApiError, status = error?.status ?? 200) {
   if (res.destroyed) return;
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  const response: ApiResponse<unknown> = { code: error?.code ?? 0, message: error?.message ?? 'ok', data: data ?? null };
+  const response: ApiResponse<unknown> = {
+    code: error?.code ?? 0, message: error?.message ?? 'ok', data: data ?? null,
+    ...(error?.reason ? { reason: error.reason } : {}),
+  };
   res.end(JSON.stringify(response));
 }
 
@@ -422,6 +427,10 @@ export async function startRuntime({
     }
     if (type === 'tool_result') scheduleIndex();
     publishAll(type, data, replayTurnId, eventId);
+    // 新轮开始后引导与停止并发送的能力随之变化，只通知界面重新查询。
+    if (type === 'turn_started' && 'sessionId' in data) {
+      turnInput.capabilitiesChanged(data.sessionId, 'turnId' in data ? data.turnId : undefined);
+    }
   };
   const taskUsage = new TaskUsageTracker({ store, publish: publishAll });
   const loop = new AgentLoop(store, snapshots, models, publishTurn, mcp, browser, projectActionExecutor, gate, attachments, taskUsage,
@@ -523,9 +532,7 @@ export async function startRuntime({
       (context.masterHarness === NATIVE_HARNESS && pipeline.isTurnActive(context.sessionId, context.turnId)),
     onTaskRunning: task => pipeline.taskRunning(task),
     onTaskTrace: (task, trace, output) => pipeline.taskTrace(task, trace, output),
-    onSettled: id => {
-      if (!shutdown.signal.aborted) queues.advance(id);
-    },
+    onSettled: id => advanceSession(id),
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
     acquireWorkspaceLock: (id, rootPath, taskId, signal) => agent.acquireWorkspaceWriteLock(id, rootPath, taskId, signal),
   });
@@ -536,9 +543,7 @@ export async function startRuntime({
     store, native, registry, checkpoints, snapshots, gate, publish: publishTurn, orchestrator, orchestratorMcp, attachments, titles,
     sharedModels,
     externalSessionContinuity: externalSessions,
-    onSettled(id) {
-      if (!shutdown.signal.aborted) queues.advance(id);
-    },
+    onSettled: id => advanceSession(id),
   });
   const pipeline = new WorkflowPipelineEngine({
     store, registry, orchestrator, publish: publishAll, island, titles, attachments, sharedModels,
@@ -549,12 +554,14 @@ export async function startRuntime({
     },
     onSettled(id, status) {
       if (shutdown.signal.aborted) return;
-      if (status === 'completed') queues.advance(id);
+      if (status === 'completed') advanceSession(id);
       else if (status === 'cancelled') queues.pause(id, '编排已停止');
       else if (status === 'halted') queues.pause(id, '编排已暂停，请核对后继续');
       else queues.pause(id, '编排执行失败');
     },
   });
+  const turnInputOperations = new TurnInputOperations(store);
+  const guidance = new GuidanceTracker({ operations: turnInputOperations, publish: publishAll });
   const queues: MessageQueues = new MessageQueues({
     store, agent, publish: publishAll, hasPending: id => gate.hasPending(id),
     acceptsInstruction: (id, turnId, input) => agent.acceptsInstruction(id, turnId, input),
@@ -568,7 +575,40 @@ export async function startRuntime({
     startWorkflow: async (id, input, consumeQueueItem) => {
       await pipeline.startQueued(id, input, consumeQueueItem);
     },
+    priority: { pending: id => turnInput.hasPending(id), settle: id => { turnInput.advance(id); } },
+    guidance,
   });
+  const turnInput = new TurnInputCoordinator({
+    store, operations: turnInputOperations, queues, publish: publishAll,
+    activeTurn: id => agent.turnState(id),
+    abortTurn: (id, turnId) => agent.abort(id, turnId),
+    busyReason(id) {
+      if (shutdown.signal.aborted) return '运行时正在关闭';
+      const { workspaceId } = store.session(id);
+      if (updatingVersions.has(id)) return '正在更新历史版本，请稍后再试';
+      if (deletingSessions.has(id) || deletingWorkspaces.has(workspaceId)) return '会话或工作空间正在删除';
+      if (pipeline.hasActiveRun(id)) return '编排运行中，目前只能停止编排或加入队列';
+      if (orchestrator.hasActiveTasks(id)) return '仍有协同任务在执行，目前只能停止或加入队列';
+      return undefined;
+    },
+    waitingReason(id) {
+      if (shutdown.signal.aborted) return '运行时正在关闭';
+      if (agent.isActive(id)) return '当前轮次仍在收尾';
+      if (pipeline.hasActiveRun(id)) return '编排仍在运行';
+      if (orchestrator.hasActiveTasks(id)) return '协同任务仍在收尾';
+      if (gate.hasPending(id)) return '仍有待处理的审批';
+      return undefined;
+    },
+    checkAvailable: id => assertSessionAvailable(id),
+    startTurn: (id, input, accept, reject) => agent.start(id, input, accept, reject),
+  });
+
+  /** 主轮、协同任务与流水线收尾后的唯一调度入口：未了结的优先操作先接管，空闲时才推进普通队列。 */
+  function advanceSession(id: string) {
+    if (shutdown.signal.aborted) return;
+    turnInput.capabilitiesChanged(id);
+    if (!turnInput.advance(id)) queues.advance(id);
+  }
 
   function storageCleanupExclusive() {
     return compacting || storageCleanupPending || updatingVersions.size > 0;
@@ -577,7 +617,8 @@ export async function startRuntime({
   function storageWorkBusy() {
     return store.sessions().some(session =>
       agent.isActive(session.id) || orchestrator.hasActiveTasks(session.id) ||
-      pipeline.hasActiveRun(session.id) || queues.get(session.id).items.length > 0);
+      pipeline.hasActiveRun(session.id) || queues.get(session.id).items.length > 0 ||
+      turnInput.hasPending(session.id));
   }
 
   function storageCleanupBusy() {
@@ -1218,6 +1259,13 @@ export async function startRuntime({
         if (action === 'table') return send(res, tableDetail(store, id, nested));
         if (action === 'diff') return send(res, diffDetail(store, id, nested, url.searchParams));
       }
+      // 停止当前轮并发送的操作进度：断线重试、重复提交与重连时按请求标识查询和处理。
+      if (id && action === 'turn-input' && nested === 'operations' && operation) {
+        if (method === 'GET' && count === 5) return send(res, turnInput.operation(id, operation));
+        if (method === 'POST' && count === 6 && parts[5] === 'resolve') {
+          return send(res, turnInput.resolve(id, operation, await readBody(req, schemas.turnInputResolve)));
+        }
+      }
       if (count === 3 && id) {
         if (method === 'POST' && action === 'previews') {
           store.session(id);
@@ -1343,6 +1391,10 @@ export async function startRuntime({
         if (method === 'POST' && action === 'messages') {
           const input = await readBody(req, schemas.message);
           assertSessionAvailable(id);
+          // 优先消息登记后到新轮提交前，不允许普通直发插到中间；排队仍然可以。
+          if (turnInput.hasPending(id)) {
+            throw new ApiError(40901, '请先处理「停止当前轮并发送」；也可以把新要求加入队列', 'OPERATION_ACTIVE');
+          }
           // 队列暂停时仍可单独处理当前轮未完成的步骤，不会连带恢复后续指令。
           const queue = queues.get(id);
           if (queue.items.length && !queue.paused) throw new ApiError(40301, '请加入队列，或先处理待发送指令');
@@ -1384,12 +1436,21 @@ export async function startRuntime({
           return send(res, await agent.compactSession(id, input));
         }
         if (method === 'POST' && action === 'abort') {
+          // 旧客户端不带请求体；新版带上预期轮次，迟到的停止不会波及后来启动的轮次。
+          const { turnId } = await readBody(req, schemas.sessionAbort);
           store.session(id);
+          if (turnId && (agent.activeTurnId(id) ?? pipeline.activeTurnId(id)) !== turnId) {
+            throw new ApiError(40901, '当前轮次已变化，没有发送停止请求', 'TURN_CHANGED');
+          }
           if (pipeline.hasActiveRun(id)) {
             await pipeline.abortSessionRuns(id);
             return send(res, { aborted: true });
           }
           return send(res, { aborted: await agent.abort(id) });
+        }
+        if (action === 'turn-input' && method === 'GET') return send(res, turnInput.snapshot(id));
+        if (action === 'turn-input' && method === 'POST' && count === 3) {
+          return send(res, await turnInput.stopAndSend(id, await readBody(req, schemas.stopAndSend)));
         }
       }
       if (id && action === 'tasks' && nested && count === 5 && method === 'POST') {
@@ -1780,6 +1841,9 @@ export async function startRuntime({
   try {
     snapshots.recover();
     await orchestrator.recoverInterruptedTasks();
+    // 停止当前轮并发送：重启前没有提交的操作转为待核对，不自动补发；终态记录按保留期清理。
+    turnInputOperations.recoverInterrupted();
+    turnInputOperations.prune();
     store.recoverInterruptedWorkflowRuns();
     pipeline.recoverWorkflowChatDeliveries();
     store.recoverInterruptedApprovals();

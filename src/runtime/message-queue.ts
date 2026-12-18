@@ -6,6 +6,7 @@ import type {
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import type { SessionRouter } from './harnesses/session-router.ts';
+import type { GuidanceTracker } from './turn-input.ts';
 
 interface Options {
   store: Store;
@@ -16,6 +17,10 @@ interface Options {
   checkAvailable: (id: string) => void;
   isBusy: (id: string) => boolean;
   startWorkflow: (id: string, input: WorkflowStartInput, consumeQueueItem: () => void) => Promise<void>;
+  /** 已登记未了结的「停止当前轮并发送」时由优先操作接管推进，普通队列保持暂停。 */
+  priority?: { pending(id: string): boolean; settle(id: string): void };
+  /** 带请求标识的外部引擎引导：登记并了结真实进度，受理不等于送达。 */
+  guidance?: GuidanceTracker;
 }
 
 const approval = '需要审批，处理后请手动继续';
@@ -105,6 +110,10 @@ export class MessageQueues {
       ...(input.reasoning ? { reasoning: input.reasoning } : {}),
     };
     if (!agent.supportsSteering(id, input.turnId)) {
+      // 新版客户端明确要求不降级：不支持时直接拒绝，由界面保留原文，而不是静默排到下一轮。
+      if (input.fallback === 'reject') {
+        throw new ApiError(40901, '当前引擎不支持中途引导；这条内容没有加入队列', 'GUIDANCE_UNAVAILABLE');
+      }
       return {
         sessionId: id, turnId: input.turnId, mode: 'queued',
         queue: this.add(id, messageInput),
@@ -114,8 +123,37 @@ export class MessageQueues {
       throw new ApiError(40301, '当前引导的模型、场景、权限或引擎与本轮不一致，请改为发送下一轮');
     }
     if (agent.canSteer(id, input.turnId)) {
-      const instruction = await agent.steer(id, input.turnId, input.content);
-      return { sessionId: id, turnId: input.turnId, mode: 'live', instruction };
+      const { guidance } = this.options;
+      const live = (patch: Partial<GuidanceResult>): GuidanceResult =>
+        ({ sessionId: id, turnId: input.turnId, mode: 'live', ...patch });
+      // 不带请求标识的旧客户端沿用原语义：处理器正常返回即按已送达返回。
+      if (!input.requestId || !guidance) {
+        const sent = await agent.steer(id, input.turnId, input.content);
+        return sent.instruction ? live({ instruction: sent.instruction }) : live({});
+      }
+      const registered = guidance.register(id, input, messageInput);
+      const { requestId, revision } = registered.operation;
+      if (!registered.created) return live({ operation: registered.operation });
+      try {
+        const sent = await agent.steer(id, input.turnId, input.content);
+        if (sent.instruction) {
+          return live({ instruction: sent.instruction,
+            operation: guidance.settle(id, requestId, revision, ['pending'], { state: 'delivered', reasonCode: null, message: null }) });
+        }
+        const accepted = guidance.settle(id, requestId, revision, ['pending'], { state: 'accepted', reasonCode: null, message: null });
+        if (!accepted) return live({ operation: registered.operation });
+        // 受理不等于送达：最终结果由引擎报告。未送达时保留原文，供用户取回后重新发送。
+        void sent.settled.then(outcome => guidance.settle(id, requestId, accepted.revision, ['accepted'], {
+          state: outcome,
+          reasonCode: outcome === 'uncertain' ? 'DELIVERY_UNKNOWN' : null,
+          message: outcome === 'uncertain' ? '无法确认这条引导是否已送达，请查看本轮回复'
+            : outcome === 'missed' ? '本轮已结束，这条引导没有送达' : null,
+        })).catch(() => {});
+        return live({ operation: accepted });
+      } catch (error) {
+        guidance.discard(id, requestId, revision);
+        throw error;
+      }
     }
     if (!agent.usesStepSteering(id, input.turnId)) {
       throw new ApiError(40901, '目标引擎尚未准备好接收中途引导，请稍后重试或加入下一轮队列');
@@ -174,6 +212,9 @@ export class MessageQueues {
       if (!q.paused) throw new ApiError(40301, '队列正在运行');
       if (q.items.some(item => item.kind === 'message' && item.targetTurnId)) throw new ApiError(40301, missed);
       if (this.options.hasPending(id)) throw new ApiError(40301, '请先处理待审批操作');
+      if (this.options.priority?.pending(id)) {
+        throw new ApiError(40901, '请先处理「停止当前轮并发送」，再继续原有队列', 'OPERATION_ACTIVE');
+      }
       q.paused = null;
       this.save(q);
       if (!this.isBusy(id)) this.advance(id, true);
@@ -220,6 +261,7 @@ export class MessageQueues {
 
   // 仅在上一轮释放会话与仓库锁后，或用户主动继续时尝试一次。
   advance(id: string, manual = false) {
+    if (this.options.priority?.pending(id)) return void this.options.priority.settle(id);
     const q = this.get(id);
     if (q.paused || !q.items.length) return;
     if (q.items.some(item => item.kind === 'message' && item.targetTurnId)) return this.pause(id, missed);

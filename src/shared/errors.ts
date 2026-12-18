@@ -1,14 +1,19 @@
+import type { TurnInputReasonCode } from './contract.ts';
+
 const statuses = {
   40001: 400, 40100: 401, 40301: 403, 40302: 403, 40401: 404, 40901: 409, 40902: 409, 50001: 500, 50201: 502,
 } as const;
 
 export class ApiError extends Error {
   readonly code: keyof typeof statuses;
+  /** 执行中改方向相关接口的稳定原因码，界面据此给出可执行的下一步；其他接口保持缺省。 */
+  readonly reason?: TurnInputReasonCode;
 
-  constructor(code: keyof typeof statuses, message: string) {
+  constructor(code: keyof typeof statuses, message: string, reason?: TurnInputReasonCode) {
     super(message);
     this.name = 'ApiError';
     this.code = code;
+    this.reason = reason;
   }
 
   get status(): number {

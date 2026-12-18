@@ -9,7 +9,9 @@ import { nativeConfigRevision } from './native-config.ts';
 import { stopCli } from './jsonrpc-stdio.ts';
 import { modelOptions, probeCli } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
-import type { HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
+import type {
+  HarnessAdapter, HarnessSteer, HarnessSteerOutcome, HarnessSteerReceipt, HarnessTurnCallbacks, HarnessTurnRequest,
+} from './types.ts';
 
 const rpcArgs = ['--mode', 'rpc', '--offline', '--no-approve', '--no-extensions', '--no-mcp',
   '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files'];
@@ -36,7 +38,7 @@ type Frame = Record<string, unknown>;
 type Send = (frame: Frame) => void;
 
 async function rpc(executable: string, cwd: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal,
-  handle: (event: Frame, send: Send) => Promise<boolean>) {
+  handle: (event: Frame, send: Send) => Promise<boolean>, softFail?: (id: unknown) => boolean) {
   signal.throwIfAborted();
   const child = spawnCliProcess(executable, [...rpcArgs, ...args], { cwd, env });
   const failed = () => new ApiError(50001, 'Pi RPC 已中断，请检查 Pi 版本、配置和会话后重试');
@@ -66,7 +68,8 @@ async function rpc(executable: string, cwd: string, args: string[], env: NodeJS.
         if (!line) continue;
         let event: Frame;
         try { event = object(JSON.parse(line)); } catch { throw failed(); }
-        if (event.type === 'response' && event.success !== true) {
+        // 失败的辅助请求（如引导）交给处理器了结，不中断正在执行的主轮。
+        if (event.type === 'response' && event.success !== true && !softFail?.(event.id)) {
           throw providerFailure(event.error, 'Pi 拒绝了请求，请检查登录状态与所选模型');
         }
         if (event.type === 'response' && event.id === 'prompt') clearTimeout(timer);
@@ -86,6 +89,22 @@ async function rpc(executable: string, cwd: string, args: string[], env: NodeJS.
 function modelKey(model: Frame) {
   return model.provider && model.id ? string(model.provider) + '/' + string(model.id) : '';
 }
+
+/** Pi 的消息正文可能是字符串或内容块数组；引导送达时以一条用户消息事件出现。 */
+function messageText(message: Frame) {
+  const content = message.content;
+  if (typeof content === 'string') return content;
+  return (Array.isArray(content) ? content : [])
+    .map(block => object(block).type === 'text' ? string(block.text) : '').join('');
+}
+
+type PendingSteer = {
+  content: string;
+  /** 被输入处理器消费的引导不会再出现用户消息事件，无法按送达确认。 */
+  consumed: boolean;
+  settled: PromiseWithResolvers<HarnessSteerOutcome>;
+  reply?: { resolve: (receipt: HarnessSteerReceipt) => void; reject: (error: unknown) => void };
+};
 
 function toolMeta(name: string) {
   if (name === 'bash') return { toolName: 'run_shell', riskLevel: 'L3' as const };
@@ -145,7 +164,7 @@ function sharedConfig(directory: string, route: NonNullable<HarnessTurnRequest['
 export class PiAdapter implements HarnessAdapter {
   readonly id = 'pi';
   readonly name = 'Pi Agent';
-  readonly capabilities = { ...externalCapabilities };
+  readonly capabilities = { ...externalCapabilities, supportsSteering: true };
   private readonly home: string;
 
   constructor(home: string) {
@@ -189,6 +208,30 @@ export class PiAdapter implements HarnessAdapter {
   async run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
     if (!request.executablePath) throw new ApiError(40001, '未找到 Pi，请先安装或配置可执行文件');
     const directory = mkdtempSync(join(tmpdir(), 'creaone-pi-'));
+    // Pi 的 steer 只是把消息排进它的队列，回执 queued / handled 都不代表送达；引导进入上下文时
+    // Pi 会补发一条用户消息事件，看到它才算送达。每轮都是一个新进程，停止时整棵进程树被结束，
+    // 本轮结束时仍在队列里的引导不会被续接，按未送达了结。
+    const steers = new Map<string, PendingSteer>();
+    let steerSender: Send | undefined;
+    const finishSteers = (outcome: HarnessSteerOutcome) => {
+      for (const pending of steers.values()) {
+        pending.reply?.reject(request.signal.reason ?? new ApiError(50001, 'Pi 本轮已中断，这条引导未被受理'));
+        pending.settled.resolve(pending.consumed ? 'uncertain' : outcome);
+      }
+      steers.clear();
+    };
+    let steerSequence = 0;
+    const steer: HarnessSteer = content => new Promise((resolve, reject) => {
+      if (!steerSender) return void reject(new ApiError(40901, 'Pi 本轮已结束，无法继续接收引导'));
+      const id = 'steer-' + (++steerSequence);
+      steers.set(id, { content, consumed: false, settled: Promise.withResolvers<HarnessSteerOutcome>(), reply: { resolve, reject } });
+      try {
+        steerSender({ type: 'steer', id, message: content });
+      } catch (error) {
+        steers.delete(id);
+        reject(error);
+      }
+    });
     try {
       const extension = join(directory, 'approval.mjs');
       writeFileSync(extension, approvalExtension, { mode: 0o600 });
@@ -231,8 +274,22 @@ export class PiAdapter implements HarnessAdapter {
       let answered = false;
       const submit = (send: Send) => send({ type: 'prompt', id: 'prompt', message: prompt });
       await rpc(request.executablePath, request.cwd, args, env, request.signal, async (event, send) => {
+        steerSender = send;
         const data = object(event.data);
-        if (event.type === 'extension_ui_request') {
+        if (event.type === 'response' && typeof event.id === 'string' && event.id.startsWith('steer-')) {
+          const pending = steers.get(event.id);
+          if (!pending) return false;
+          if (event.success !== true) {
+            // 引导被拒绝只了结这一条，主轮继续执行。
+            steers.delete(event.id);
+            pending.reply?.reject(providerFailure(event.error, 'Pi 未接受这条引导'));
+            pending.settled.resolve('missed');
+            return false;
+          }
+          pending.consumed = data.disposition === 'handled';
+          pending.reply?.resolve({ receipt: 'accepted', settled: pending.settled.promise });
+          pending.reply = undefined;
+        } else if (event.type === 'extension_ui_request') {
           if (event.method === 'notify' && event.message === ready) approvedBridge = true;
           if (event.method === 'confirm') {
             send({ type: 'extension_ui_response', id: event.id, confirmed: await approve(event, request, callbacks) });
@@ -256,6 +313,8 @@ export class PiAdapter implements HarnessAdapter {
           accepted = true;
           if (!request.worker && !request.depth) callbacks.bind(sessionId);
           callbacks.delivered?.();
+          // Pi 确认启动本轮后才注册引导：此前排入的引导会被留到下一次提示，跨轮消费。
+          callbacks.setSteer?.(steer);
         } else if (event.type === 'message_update') {
           const part = object(event.assistantMessageEvent);
           const delta = string(part.delta);
@@ -283,6 +342,15 @@ export class PiAdapter implements HarnessAdapter {
             ? new ApiError(50001, 'Pi 模型达到输出长度限制，本轮回复不完整')
             : ['error', 'aborted'].includes(string(message.stopReason))
               ? providerFailure(message.errorMessage, 'Pi 模型请求失败，请检查模型和凭据') : undefined;
+        } else if (event.type === 'message_end' && object(event.message).role === 'user') {
+          const text = messageText(object(event.message));
+          for (const [id, pending] of steers) {
+            if (pending.consumed || pending.content !== text) continue;
+            steers.delete(id);
+            pending.settled.resolve('delivered');
+            pending.reply?.resolve({ receipt: 'delivered', settled: Promise.resolve('delivered') });
+            break;
+          }
         } else if (event.type === 'tool_execution_start') {
           callbacks.emit('tool_call', { callId: string(event.toolCallId), ...toolMeta(string(event.toolName)), args: object(event.args) });
         } else if (event.type === 'tool_execution_end') {
@@ -290,13 +358,19 @@ export class PiAdapter implements HarnessAdapter {
           callbacks.emit('tool_result', { callId: string(event.toolCallId), toolName: toolMeta(string(event.toolName)).toolName,
             ok, summary: ok ? '工具执行完成' : '工具执行未完成', output: event.result, durationMs: Number(event.durationMs) || 0 });
         } else if (event.type === 'agent_settled') {
+          // Pi 不会再自动处理队列：仍未出现送达事件的引导就是未送达。
+          finishSteers('missed');
           if (failure) throw failure;
           if (event.aborted || !answered) throw new ApiError(50001, 'Pi 本轮已结束，但未返回完整回答');
           settled = true;
         }
         return accepted && settled;
-      });
+      }, id => typeof id === 'string' && id.startsWith('steer-'));
     } finally {
+      // 主动停止时进程随即被结束，队列里的引导不会被续接；其他中断无法确认，交由用户核对。
+      callbacks.setSteer?.(undefined);
+      steerSender = undefined;
+      finishSteers(request.signal.aborted ? 'missed' : 'uncertain');
       rmSync(directory, { recursive: true, force: true });
     }
   }

@@ -5,6 +5,7 @@ import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentInput, AttachmentMeta, HandoffFallbackReason, HarnessId, HarnessSwitchedPayload, Input, Publish, RevertCheckpointInput,
   HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents, SwitchSessionHarnessInput, SwitchSessionHarnessResult,
+  TurnInputTurnState,
 } from '../../shared/contract.ts';
 import { ApiError, apiError } from '../../shared/errors.ts';
 import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
@@ -30,7 +31,7 @@ import { resolveHarnessExecutable } from './registry.ts';
 import type { HarnessRegistry } from './registry.ts';
 import { turnPrompt } from './types.ts';
 import type {
-  HarnessAdapter, HarnessSteer, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest,
+  HarnessAdapter, HarnessSteer, HarnessSteerReceipt, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest,
   HarnessTurnSourceEvidence, TurnSignal,
 } from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
@@ -149,6 +150,19 @@ export class SessionRouter {
     return this.active.get(id)?.turnId;
   }
 
+  /** 当前轮次对执行中改方向的能力；引导通道是否就绪以实际连接为准，不使用静态能力。 */
+  turnState(id: string): TurnInputTurnState | undefined {
+    const active = this.active.get(id);
+    if (!active) return undefined;
+    const native = active.harnessId === NATIVE_HARNESS;
+    const stopping = active.controller.signal.aborted;
+    return {
+      turnId: active.turnId, harnessId: active.harnessId, stopping,
+      guidance: native ? 'step' : active.supportsSteering ? 'native' : 'none',
+      guidanceReady: !stopping && (native || this.canSteer(id, active.turnId)),
+    };
+  }
+
   supportsSteering(id: string, turnId: string) {
     const active = this.active.get(id);
     return active?.turnId === turnId && active.supportsSteering;
@@ -173,7 +187,12 @@ export class SessionRouter {
     return active?.turnId === turnId && active.harnessId === NATIVE_HARNESS;
   }
 
-  async steer(id: string, turnId: string, content: string): Promise<{ id: string; content: string }> {
+  /**
+   * 向当前轮次注入引导。只有送达才写入对话记录并返回 instruction；
+   * 引擎只受理、尚未送达时由 settled 报告最终结果，送达后再补写记录。
+   */
+  async steer(id: string, turnId: string, content: string): Promise<
+    HarnessSteerReceipt & { instruction?: { id: string; content: string } }> {
     const active = this.active.get(id);
     if (!active || active.turnId !== turnId) throw new ApiError(40301, '当前轮次已结束，请改为发送下一轮');
     if (!active.delivered || !active.steer) {
@@ -181,13 +200,24 @@ export class SessionRouter {
       throw new ApiError(40901, '目标引擎尚未准备好接收引导，请稍后重试');
     }
     const handler = active.steer;
-    const operation = active.steerQueue.then(() => handler(content));
-    active.steerQueue = operation.then(() => undefined, () => undefined);
-    await operation;
-    const event = { sessionId: id, turnId, id: randomUUID(), content };
-    this.store.append(id, 'user', 'turn_instruction', event);
-    this.publish('turn_instruction', event);
-    return { id: event.id, content };
+    // 同一轮的多条引导按先后顺序串行送达，后一条不能插到前一条前面。
+    const sending = active.steerQueue.then(() => handler(content));
+    active.steerQueue = sending.then(() => undefined, () => undefined);
+    const result = await sending;
+    const record = () => {
+      const event = { sessionId: id, turnId, id: randomUUID(), content };
+      this.store.append(id, 'user', 'turn_instruction', event);
+      this.publish('turn_instruction', event);
+      return { id: event.id, content };
+    };
+    // 处理器正常返回但没有回执的引擎，按注入即送达处理。
+    if (!result) return { receipt: 'delivered', settled: Promise.resolve('delivered'), instruction: record() };
+    if (result.receipt === 'delivered') return { ...result, instruction: record() };
+    // 受理不等于送达：送达前不写入对话记录，避免界面显示一条模型没有看到的补充。
+    void result.settled.then(outcome => {
+      if (outcome === 'delivered') record();
+    });
+    return result;
   }
 
   handoffCard(id: string, harnessId: HarnessId): SessionHandoffCard {
@@ -351,7 +381,7 @@ export class SessionRouter {
     return { session: next, switched: Boolean(event), fromHarness: session.activeHarness ?? NATIVE_HARNESS, toHarness: input.harnessId };
   }
 
-  start(id: string, input: Input<'message'>, acceptQueued?: () => void, rejectQueued?: (error: unknown) => void) {
+  start(id: string, input: Input<'message'>, acceptQueued?: (turnId: string) => void, rejectQueued?: (error: unknown) => void) {
     this.ensureIdle(id);
     const session = this.store.session(id);
     const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
@@ -604,7 +634,8 @@ export class SessionRouter {
     let queuedMessage: StreamEvents['user_message'] | undefined;
     const onAccept = (message: Omit<StreamEvents['user_message'], 'sessionId'>) => {
       if (acceptQueued) {
-        acceptQueued();
+        // 在写入用户消息的同一事务内回调：调用方借此把操作标记为已提交，失败时整笔回滚。
+        acceptQueued(turnId);
         queuedMessage = { sessionId: id, ...message };
       }
       // 旧消息接口只为本轮选择供应商。显式切换和带引擎的模型选择才更新会话选项。
@@ -1093,8 +1124,11 @@ export class SessionRouter {
     return this.native.loop.compactSession(id, input);
   }
 
-  async abort(id: string) {
-    const turn = this.active.get(id);
+  /** 停止当前轮次及其派生的协同任务；指定 turnId 时该轮已变化则不停止其他轮次。 */
+  async abort(id: string, turnId?: string) {
+    const current = this.active.get(id);
+    const turn = turnId && current?.turnId !== turnId ? undefined : current;
+    if (turnId && !turn) return false;
     const aborted = Boolean(turn && !turn.controller.signal.aborted) || Boolean(this.orchestrator?.hasActiveTasks(id));
     if (turn && !turn.controller.signal.aborted) this.native.loop.usage?.markStopping(id, turn.turnId);
     turn?.controller.abort();

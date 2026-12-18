@@ -1138,6 +1138,124 @@ test('支持实时引导的外部引擎在送达后通过 turn/steer 插入当�
   assert.fail('轮次未结束');
 });
 
+test('只受理未送达的引导按真实进度记录：送达后才写入对话记录，未送达保留原文', { timeout: 20_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-guidance-'));
+  const steerReady = Promise.withResolvers();
+  const finishTurn = Promise.withResolvers();
+  const sent = [];
+  let rejectNext = false;
+  const fake = {
+    id: 'codex', name: 'Codex',
+    capabilities: {
+      canBeMaster: true, canInjectMcp: false, supportsResume: true, supportsApprovals: true,
+      supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: true,
+    },
+    async probe(config) { return { id: 'codex', defaultModel: config.defaultModel || 'small' }; },
+    async run(_request, callbacks) {
+      callbacks.bind('steer-thread');
+      callbacks.delivered?.();
+      callbacks.setSteer?.(content => {
+        if (rejectNext) {
+          rejectNext = false;
+          throw new Error('引擎未接受这条引导');
+        }
+        // 与 Pi 一致：受理只表示已排队，送达与否稍后才知道。
+        const settled = Promise.withResolvers();
+        sent.push({ content, settled });
+        return { receipt: 'accepted', settled: settled.promise };
+      });
+      steerReady.resolve();
+      await finishTurn.promise;
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { finishTurn.resolve(); await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  const until = async check => {
+    for (let attempt = 0; attempt < 150; attempt++) {
+      const value = await check();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('等待状态超时');
+  };
+  await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const path = '/sessions/' + session.id;
+  const accepted = await api(path + '/messages', 'POST', { harnessId: 'codex', content: '先做任务' });
+  assert.equal(accepted.code, 0, accepted.message);
+  const { turnId } = accepted.data;
+  await steerReady.promise;
+  const instructionEvents = async () => (await api(path + '/events')).data
+    .filter(event => event.type === 'turn_instruction');
+  const operation = requestId => api(path + '/turn-input/operations/' + requestId);
+
+  const body = { turnId, content: '只列名称', harnessId: 'codex', requestId: 'guide-1' };
+  const first = await api(path + '/guidance', 'POST', body);
+  assert.equal(first.code, 0, first.message);
+  assert.equal(first.data.mode, 'live');
+  assert.equal(first.data.instruction, undefined);
+  assert.equal(first.data.operation.state, 'accepted');
+  assert.equal(first.data.operation.content, '只列名称');
+  assert.deepEqual(await instructionEvents(), []);
+  // 断线重试命中原记录：不再次发送，版本不变。
+  const again = await api(path + '/guidance', 'POST', body);
+  assert.equal(again.data.operation.revision, first.data.operation.revision);
+  assert.equal(sent.length, 1);
+  const conflict = await api(path + '/guidance', 'POST', { ...body, content: '改写后的内容' });
+  assert.equal(conflict.code, 40901);
+  assert.equal(conflict.reason, 'REQUEST_ID_CONFLICT');
+  // 送达事件按内容对应，前一条了结前不接受并行引导。
+  const parallel = await api(path + '/guidance', 'POST', { ...body, requestId: 'guide-2', content: '另一条' });
+  assert.equal(parallel.code, 40901);
+  assert.equal(parallel.reason, 'OPERATION_ACTIVE');
+
+  sent[0].settled.resolve('delivered');
+  const delivered = await until(async () => (await operation('guide-1')).data.state === 'delivered' &&
+    (await instructionEvents()).length === 1);
+  assert.equal(delivered, true);
+  const instruction = (await instructionEvents())[0];
+  assert.equal(instruction.payload.turnId, turnId);
+  assert.equal(instruction.payload.content, '只列名称');
+  assert.equal((await operation('guide-1')).data.content, undefined);
+  sent[0].settled.resolve('delivered');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal((await instructionEvents()).length, 1, '送达结果重复到达时只记录一次');
+
+  // 本轮结束仍未送达：保留原文和原因，不写入对话记录。
+  const second = await api(path + '/guidance', 'POST', { ...body, requestId: 'guide-3', content: '补充说明' });
+  assert.equal(second.data.operation.state, 'accepted');
+  sent[1].settled.resolve('missed');
+  const missed = await until(async () => (await operation('guide-3')).data.state === 'missed' &&
+    (await operation('guide-3')).data);
+  assert.match(missed.message, /没有送达/u);
+  assert.equal(missed.content, '补充说明');
+  assert.equal((await instructionEvents()).length, 1);
+  assert.equal((await api(path + '/turn-input')).data.operations.map(item => item.state).join(), 'delivered,missed');
+  // 结果确认后清除；未了结的记录不能被清除。
+  assert.equal((await api(path + '/turn-input/operations/guide-3/resolve', 'POST',
+    { revision: missed.revision, action: 'acknowledge' })).code, 0);
+  assert.equal((await operation('guide-3')).code, 40401);
+
+  // 引擎拒绝引导：返回错误，登记被移除，同一标识可以重试。
+  rejectNext = true;
+  const failed = await api(path + '/guidance', 'POST', { ...body, requestId: 'guide-4', content: '会被拒绝' });
+  assert.equal(failed.code, 50001);
+  assert.equal((await operation('guide-4')).code, 40401);
+  assert.equal((await instructionEvents()).length, 1);
+  const retried = await api(path + '/guidance', 'POST', { ...body, requestId: 'guide-4', content: '会被拒绝' });
+  assert.equal(retried.data.operation.state, 'accepted');
+
+  finishTurn.resolve();
+  await until(async () => (await api(path + '/events')).data
+    .some(event => event.type === 'turn_completed' && event.payload.turnId === turnId));
+  assert.deepEqual((await api(path + '/queue')).data.items, []);
+});
+
 test('不支持实时引导的外部引擎会明确降级，将引导排到下一轮执行', { timeout: 20_000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-steer-queue-'));
   const hold = Promise.withResolvers();
@@ -1179,6 +1297,13 @@ test('不支持实时引导的外部引擎会明确降级，将引导排到下�
   assert.equal(guided.data.mode, 'queued');
   assert.equal(guided.data.queue.items[0].input.content, '下一轮要求');
   assert.equal(guided.data.queue.items[0].targetTurnId, undefined);
+  // 新版客户端明确要求不降级：不支持时直接拒绝并说明没有入队，由界面保留原文。
+  const rejected = await api(path + '/guidance', 'POST', {
+    turnId: accepted.data.turnId, content: '不要排队', harnessId: 'claude-code', requestId: 'guide-x', fallback: 'reject',
+  });
+  assert.equal(rejected.code, 40901);
+  assert.equal(rejected.reason, 'GUIDANCE_UNAVAILABLE');
+  assert.equal((await api(path + '/queue')).data.items.length, 1);
   hold.resolve();
   for (let attempt = 0; attempt < 100 && seen.length < 2; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 20));

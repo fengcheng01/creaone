@@ -505,12 +505,17 @@ test("续接失败与上下文不足使用不同的恢复提示，默认引擎�
   );
 });
 
-test("Pi Agent 作为内置 RPC 引擎展示，可审批和续接，不宣称提供 MCP 或实时引导", () => {
+test("Pi Agent 作为内置 RPC 引擎展示，可审批、续接和实时引导，不宣称提供 MCP", () => {
   const pi = DEFAULT_HARNESS_LIST.find(item => item.id === "pi");
   assert.equal(pi.kind, "builtin");
   assert.equal(resolveHarnessDisplayMeta("pi", DEFAULT_HARNESS_LIST).name, "Pi Agent");
   assert.equal(pi.capabilities.supportsApprovals, true);
   assert.equal(pi.capabilities.supportsResume, true);
   assert.equal(pi.capabilities.canInjectMcp, false);
-  assert.equal(pi.capabilities.supportsSteering, false);
+  // 与适配器一致：Pi 确认启动本轮后可以受理引导，送达与否由运行时按引擎事件报告。
+  assert.equal(pi.capabilities.supportsSteering, true);
+  // 其他引擎保持默认关闭，不因为 Pi 开放而一并宣称支持。
+  for (const id of ["claude-code", "deepseek-harness"]) {
+    assert.notEqual(DEFAULT_HARNESS_LIST.find(item => item.id === id)?.capabilities.supportsSteering, true, id);
+  }
 });

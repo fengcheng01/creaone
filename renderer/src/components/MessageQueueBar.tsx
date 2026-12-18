@@ -14,10 +14,12 @@ type Props = {
   queue: MessageQueue;
   turnId: string | null;
   pending: boolean;
+  /** 有未了结的「停止当前轮并发送」时原队列必须保持暂停，继续按钮置灰。 */
+  priorityPending?: boolean;
   edit: (sid: string, change: Input<"queueEdit">) => Promise<boolean>;
 };
 
-export function MessageQueueBar({ queue, pending, turnId, edit }: Props) {
+export function MessageQueueBar({ queue, pending, turnId, priorityPending = false, edit }: Props) {
   const [expanded, setExpanded] = useState(false);
   const [editing, setEditing] = useState<{ id: string; content: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -46,8 +48,10 @@ export function MessageQueueBar({ queue, pending, turnId, edit }: Props) {
           <span title={summary}>{summary}</span>
           {expanded ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
         </button>
-        <button type="button" className="queue-switch" disabled={busy || !!draft || (!!paused && (pending || !!instruction))}
-          title={pending ? "请先处理审批" : paused ? "按当前会话权限继续队列" : "暂停队列，当前轮继续运行"}
+        <button type="button" className="queue-switch"
+          disabled={busy || !!draft || priorityPending || (!!paused && (pending || !!instruction))}
+          title={priorityPending ? "请先处理上方的「停止当前轮并发送」，原队列会继续保持暂停"
+            : pending ? "请先处理审批" : paused ? "按当前会话权限继续队列" : "暂停队列，当前轮继续运行"}
           onClick={() => void change({ op: paused ? "resume" : "pause", revision })}>
           {paused ? <><Play size={13} />继续队列</> : <><Pause size={13} />暂停队列</>}
         </button>
