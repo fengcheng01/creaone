@@ -1,6 +1,6 @@
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
-import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
+import { agentCliEnvironment, resolveCliExecutable, runProcess } from '../../platform/process.ts';
 import type { HarnessInfo, HarnessUpgradeInfo, HarnessInstallResult } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { cliVersion } from './cli-version.ts';
@@ -141,7 +141,8 @@ export async function upgradeHarness(h: HarnessInfo, signal: AbortSignal, reprob
   const executable = plan.method === 'native' ? h.executablePath : resolveCliExecutable(bin);
   if (!executable) throw new ApiError(40001, '未找到 ' + bin + '，请检查原安装渠道');
   if (plan.method === 'npm') {
-    const prefix = await runProcess(executable, ['prefix', '-g'], homedir(), signal, 10_000);
+    const prefix = await runProcess(executable, ['prefix', '-g'], homedir(), signal, 10_000,
+      agentCliEnvironment(process.env));
     const root = prefix.stdout.trim();
     const expected = join(root, process.platform === 'win32' ? '' : 'lib', 'node_modules', info.packageName!);
     const binName = h.command || (h.id === 'claude-code' ? 'claude' : h.id);
@@ -150,7 +151,8 @@ export async function upgradeHarness(h: HarnessInfo, signal: AbortSignal, reprob
       : h.executablePath.startsWith(expected + sep);
     if (prefix.exitCode !== 0 || !root || !matches) throw new ApiError(40001, '当前 npm 全局目录与 Agent 安装位置不一致，请使用原安装渠道');
   }
-  const result = await runProcess(executable, args, homedir(), signal, 5 * 60_000, process.env, { outputPolicy: 'head_tail' });
+  const result = await runProcess(executable, args, homedir(), signal, 5 * 60_000,
+    agentCliEnvironment(process.env), { outputPolicy: 'head_tail' });
   const output = (result.combinedOutput || result.stdout || result.stderr).trim().slice(-800);
   if (result.timedOut || result.exitCode !== 0) {
     throw new ApiError(50001, result.timedOut ? '升级超时，请重新检查版本' : '升级失败：' + (output || result.exitCode));

@@ -4,7 +4,9 @@
  */
 import { homedir } from 'node:os';
 import { posix, win32 } from 'node:path';
-import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
+import {
+  agentCliEnvironment, refreshAgentCliEnvironment, rememberAgentNpmPrefix, resolveCliExecutable, runProcess,
+} from '../../platform/process.ts';
 import type { HarnessInstallResult } from '../../shared/contract.ts';
 import { ApiError } from '../../shared/errors.ts';
 import { cliVersion } from './cli-version.ts';
@@ -73,7 +75,8 @@ function commandOutput(stdout: string, stderr: string, fallback: string) {
 const MIMO_FIRST_RUN_TIMEOUT_MS = 120_000;
 
 async function validateMimoFirstRun(executablePath: string, signal: AbortSignal, timeoutMs: number) {
-  const result = await runProcess(executablePath, ['--version'], homedir(), signal, timeoutMs, process.env,
+  const result = await runProcess(executablePath, ['--version'], homedir(), signal, timeoutMs,
+    agentCliEnvironment(process.env),
     { outputPolicy: 'head_tail' });
   const output = [result.stdout, result.stderr].filter(Boolean).join('\n').trim();
   const detail = output.slice(-800);
@@ -95,6 +98,7 @@ export async function installHarness(
 ): Promise<HarnessInstallResult> {
   const spec = installSpecs[id];
   if (!spec) throw new ApiError(40001, '该引擎暂不支持一键安装，请参考官方文档手动安装');
+  await refreshAgentCliEnvironment();
   const npm = resolveCliExecutable('npm');
   if (!npm) throw new ApiError(40001, '未找到 npm，请先安装 Node.js / npm 后再试');
   // --force 覆盖历史残留的同名 bin shim（如旧 @brokkai/zcode-acp 遗留导致的 EEXIST）。
@@ -102,14 +106,16 @@ export async function installHarness(
   const scripts = spec.ignoreScripts === false ? [] : ['--ignore-scripts'];
   const args = ['install', '-g', '--force', ...scripts, '--no-audit', '--no-fund', ...spec.packages.map(pkg => pkg + '@latest')];
   const command = 'npm ' + args.join(' ');
-  const result = await runProcess(npm, args, homedir(), signal, 5 * 60_000, process.env, { outputPolicy: 'head_tail' });
+  const result = await runProcess(npm, args, homedir(), signal, 5 * 60_000,
+    agentCliEnvironment(process.env), { outputPolicy: 'head_tail' });
   const output = (result.combinedOutput || [result.stdout, result.stderr].filter(Boolean).join('\n')).trim();
   if (result.timedOut || result.exitCode !== 0) {
     const detail = output.slice(-800) || ('npm 退出码 ' + result.exitCode);
     throw new ApiError(50001, (result.timedOut ? '安装超时：' : '安装失败：') + detail);
   }
   // 必须继续使用执行安装的同一个 npm；安装后的 PATH 没有刷新，也不能拿 PATH 中同名旧版本代替。
-  const prefixResult = await runProcess(npm, ['prefix', '-g'], homedir(), signal, 10_000);
+  const prefixResult = await runProcess(npm, ['prefix', '-g'], homedir(), signal, 10_000,
+    agentCliEnvironment(process.env));
   if (prefixResult.timedOut || prefixResult.exitCode !== 0) {
     throw new ApiError(50001, '安装已完成，但无法确认 npm 全局安装目录：' +
       commandOutput(prefixResult.stdout, prefixResult.stderr, `npm prefix 退出码 ${prefixResult.exitCode}`));
@@ -119,6 +125,7 @@ export async function installHarness(
     throw new ApiError(50001, '安装已完成，但 npm 没有返回有效的全局安装目录：' +
       commandOutput(prefixResult.stdout, prefixResult.stderr, '空输出'));
   }
+  rememberAgentNpmPrefix(prefix);
   const candidates = npmGlobalExecutableCandidates(prefix, spec.bin);
   const executablePath = candidates.map(candidate => resolveCliExecutable(spec.bin, candidate)).find(Boolean) ?? null;
   if (!executablePath) return { installed: false, command, output: output.slice(-2000), executablePath };

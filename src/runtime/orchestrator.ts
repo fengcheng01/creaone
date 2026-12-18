@@ -307,7 +307,7 @@ export class OrchestratorEngine {
       if (providerId && !modelId && sharedConfig?.sharedConnectionId === providerId) modelId = sharedConfig.sharedModelId;
     }
     const executablePath = workerHarness !== NATIVE_HARNESS
-      ? resolveHarnessExecutable(workerHarness, config) : undefined;
+      ? resolveHarnessExecutable(workerHarness, config, { excludedRoots: rootPath ? [rootPath] : [] }) : undefined;
     if (workerHarness !== NATIVE_HARNESS && !executablePath) throw new ApiError(40001, '未找到 Worker 引擎程序，请检查引擎设置');
     const task = this.store.transaction(() => {
       const record = this.store.createAgentTask({

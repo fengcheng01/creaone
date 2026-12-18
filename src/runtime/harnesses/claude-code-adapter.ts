@@ -9,7 +9,7 @@ import type {
   GetSessionInfoOptions, GetSessionMessagesOptions, ListSessionsOptions, Options, SDKSessionInfo, SDKUserMessage,
   SessionMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import { runProcess, spawnCliProcess } from '../../platform/process.ts';
+import { agentCliEnvironment, runProcess, spawnCliProcess } from '../../platform/process.ts';
 import type {
   ExternalSessionMessage, ExternalSessionSummary, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
@@ -493,7 +493,8 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     const executable = info.executablePath;
     if (!authenticated) {
       try {
-        const result = await runProcess(executable, ['auth', 'status', '--json'], homedir(), signal, 2500);
+        const result = await runProcess(executable, ['auth', 'status', '--json'], homedir(), signal, 2500,
+          agentCliEnvironment());
         authenticated = object(JSON.parse(result.stdout)).loggedIn === true;
         if (authenticated) info = { ...info, authenticated, reason: null };
       } catch {

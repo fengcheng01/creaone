@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import test from 'node:test';
+import {
+  agentCliEnvironment, refreshAgentCliEnvironment, resolveCliExecutable, runProcess, spawnCliProcess,
+} from '../src/platform/process.ts';
+import { within } from '../src/platform/paths.ts';
+import { probeCli } from '../src/runtime/harnesses/registry.ts';
+
+const finderPath = '/usr/bin:/bin:/usr/sbin:/sbin';
+const systemBrewDirs = ['/opt/homebrew/bin', '/usr/local/bin'];
+const macOnly = { skip: process.platform === 'win32' };
+
+function sandbox(t) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-agent-cli-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  return home;
+}
+
+function executable(path, source) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, source, { mode: 0o755 });
+  return path;
+}
+
+test('macOS 补全保留继承 PATH，只补充存在目录并过滤空项、相对项与工作区', macOnly, (t) => {
+  const home = sandbox(t);
+  const localBin = join(home, '.local', 'bin');
+  const npmBin = join(home, '.npm-global', 'bin');
+  const extraBin = join(home, 'homebrew-sim');
+  const missingBin = join(home, 'does-not-exist');
+  const workspace = join(home, 'workspace');
+  for (const directory of [localBin, npmBin, extraBin, workspace]) mkdirSync(directory, { recursive: true });
+  const input = { HOME: home, PATH: `:relative/bin:${workspace}:/usr/bin:/usr/bin:/bin:` };
+  const result = agentCliEnvironment(input, {
+    platform: 'darwin', home, excludedRoots: [workspace], extraDirs: [extraBin, missingBin],
+  });
+  const entries = result.PATH.split(delimiter);
+  assert.ok(!entries.includes(''));
+  assert.ok(!entries.includes('relative/bin'));
+  assert.ok(!entries.some((entry) => within(workspace, entry)));
+  assert.ok(!entries.includes(missingBin));
+  assert.equal(entries.filter((entry) => entry === '/usr/bin').length, 1);
+  assert.ok(entries.includes(localBin));
+  assert.ok(entries.includes(npmBin));
+  assert.ok(entries.includes(extraBin));
+  // 继承 PATH 优先于补充目录
+  assert.ok(entries.indexOf('/usr/bin') < entries.indexOf(localBin));
+  // 不修改调用方传入的环境对象
+  assert.equal(input.PATH, `:relative/bin:${workspace}:/usr/bin:/usr/bin:/bin:`);
+});
+
+test('非 macOS 平台保持原有环境不变', () => {
+  const env = { PATH: finderPath, HOME: '/tmp/example' };
+  assert.equal(agentCliEnvironment(env, { platform: 'linux' }), env);
+});
+
+test('Finder PATH 下可找到 npm 全局脚本，并由补全 PATH 中的 Node 启动 Codex', macOnly, async (t) => {
+  const home = sandbox(t);
+  const localBin = join(home, '.local', 'bin');
+  const npmBin = join(home, '.npm-global', 'bin');
+  mkdirSync(localBin, { recursive: true });
+  mkdirSync(npmBin, { recursive: true });
+  symlinkSync(process.execPath, join(localBin, 'node'));
+  const codex = executable(join(npmBin, 'codex'), '#!/usr/bin/env node\nconsole.log("codex 1.2.3")\n');
+  const options = {
+    platform: 'darwin', home, excludedRoots: [...systemBrewDirs],
+  };
+  const env = agentCliEnvironment({ HOME: home, PATH: finderPath }, options);
+  assert.equal(resolveCliExecutable('codex', '', { HOME: home, PATH: finderPath }, options), codex);
+  const result = await runProcess(codex, ['--version'], home, AbortSignal.timeout(5000), 3000, env);
+  assert.equal(result.exitCode, 0);
+  assert.match(result.stdout, /codex 1\.2\.3/u);
+});
+
+test('Codex 子进程同时获得补全 PATH、Node 与原有凭据环境', macOnly, async (t) => {
+  const home = sandbox(t);
+  const localBin = join(home, '.local', 'bin');
+  const npmBin = join(home, '.npm-global', 'bin');
+  mkdirSync(localBin, { recursive: true });
+  mkdirSync(npmBin, { recursive: true });
+  symlinkSync(process.execPath, join(localBin, 'node'));
+  const codex = executable(join(npmBin, 'codex'),
+    '#!/usr/bin/env node\nprocess.stdout.write(process.env.CREAONE_TEST_CREDENTIAL ?? "missing")\n');
+  const child = spawnCliProcess(codex, [], {
+    env: { HOME: home, PATH: '', CREAONE_TEST_CREDENTIAL: 'preserved' },
+  });
+  let output = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => { output += chunk; });
+  const exitCode = await new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+  assert.equal(exitCode, 0);
+  assert.equal(output, 'preserved');
+});
+
+test('工作区目录即使出现在 PATH 中也不会替换 Agent 脚本的解释器', macOnly, async (t) => {
+  const home = sandbox(t);
+  const workspace = join(home, 'project');
+  const localBin = join(home, '.local', 'bin');
+  const npmBin = join(home, '.npm-global', 'bin');
+  const workspaceBin = join(workspace, 'bin');
+  mkdirSync(localBin, { recursive: true });
+  mkdirSync(npmBin, { recursive: true });
+  mkdirSync(workspaceBin, { recursive: true });
+  symlinkSync(process.execPath, join(localBin, 'node'));
+  executable(join(workspaceBin, 'node'), '#!/bin/sh\necho hijacked\nexit 99\n');
+  const codex = executable(join(npmBin, 'codex'), '#!/usr/bin/env node\nprocess.stdout.write("safe")\n');
+  const child = spawnCliProcess(codex, [], {
+    cwd: workspace,
+    env: { HOME: home, PATH: `${workspaceBin}:${finderPath}` },
+  });
+  let output = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => { output += chunk; });
+  const exitCode = await new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('close', resolve);
+  });
+  assert.equal(exitCode, 0);
+  assert.equal(output, 'safe');
+});
+
+test('移除 Node 后仍能找到 Codex，但启动失败而非误报未安装', macOnly, async (t) => {
+  const home = sandbox(t);
+  const localBin = join(home, '.local', 'bin');
+  const npmBin = join(home, '.npm-global', 'bin');
+  mkdirSync(localBin, { recursive: true });
+  mkdirSync(npmBin, { recursive: true });
+  const node = join(localBin, 'node');
+  symlinkSync(process.execPath, node);
+  const codex = executable(join(npmBin, 'codex'), '#!/usr/bin/env node\nconsole.log("codex 1.2.3")\n');
+  const options = {
+    platform: 'darwin', home,
+    excludedRoots: [...systemBrewDirs, '/usr/bin', '/bin', '/usr/sbin', '/sbin'],
+  };
+  const input = { HOME: home, PATH: '' };
+  const present = agentCliEnvironment(input, options);
+  assert.equal((await runProcess(codex, ['--version'], home, AbortSignal.timeout(5000), 3000, present)).exitCode, 0);
+  rmSync(node);
+  const missing = agentCliEnvironment(input, options);
+  // 仍然找得到脚本，因此不是“没找到 CLI”。
+  assert.equal(resolveCliExecutable('codex', '', input, options), codex);
+  const result = await runProcess(codex, ['--version'], home, AbortSignal.timeout(5000), 3000, missing);
+  assert.notEqual(result.exitCode, 0);
+  assert.match(result.stdout + result.stderr, /node/iu);
+});
+
+test('手填可执行文件路径优先于 PATH 中的同名入口', macOnly, (t) => {
+  const home = sandbox(t);
+  const npmBin = join(home, '.npm-global', 'bin');
+  mkdirSync(npmBin, { recursive: true });
+  executable(join(npmBin, 'codex'), '#!/bin/sh\necho from-path\n');
+  const manual = executable(join(home, 'custom-bin', 'codex'), '#!/bin/sh\necho manual\n');
+  const options = { platform: 'darwin', home, excludedRoots: [...systemBrewDirs] };
+  const resolved = resolveCliExecutable('codex', manual, { HOME: home, PATH: finderPath }, options);
+  assert.equal(resolved, manual);
+});
+
+test('临时目录中的 Homebrew 原生二进制可被解析并运行', macOnly, async (t) => {
+  const home = sandbox(t);
+  const extraBin = join(home, 'opt-homebrew-sim', 'bin');
+  mkdirSync(extraBin, { recursive: true });
+  const tool = executable(join(extraBin, 'native-tool'), '#!/bin/sh\necho 2.0.0\n');
+  const options = { platform: 'darwin', home, extraDirs: [extraBin], excludedRoots: [...systemBrewDirs] };
+  const env = agentCliEnvironment({ HOME: home, PATH: finderPath }, options);
+  assert.equal(resolveCliExecutable('native-tool', '', { HOME: home, PATH: finderPath }, options), tool);
+  const result = await runProcess(tool, ['--version'], home, AbortSignal.timeout(5000), 3000, env);
+  assert.equal(result.exitCode, 0);
+  assert.match(result.stdout, /2\.0\.0/u);
+});
+
+test('带自定义 npm 前缀时按限时探测结果补充全局 bin', macOnly, async (t) => {
+  const home = sandbox(t);
+  const localBin = join(home, '.local', 'bin');
+  mkdirSync(localBin, { recursive: true });
+  const prefix = join(home, 'custom-npm-prefix');
+  mkdirSync(join(prefix, 'bin'), { recursive: true });
+  const tool = executable(join(prefix, 'bin', 'creaone-test-tool'), '#!/bin/sh\necho ok\n');
+  executable(join(localBin, 'npm'), `#!/bin/sh\necho "${prefix}"\n`);
+  const env = { HOME: home, PATH: finderPath };
+  await refreshAgentCliEnvironment({
+    env, home, platform: 'darwin', force: true, excludedRoots: [...systemBrewDirs],
+  });
+  const options = { platform: 'darwin', home, excludedRoots: [...systemBrewDirs] };
+  const resolved = agentCliEnvironment(env, options);
+  assert.ok(resolved.PATH.split(delimiter).includes(join(prefix, 'bin')));
+  assert.equal(resolveCliExecutable('creaone-test-tool', '', env, options), tool);
+});
+
+test('已找到可执行文件但解释器缺失时给出启动失败而非未安装', macOnly, async (t) => {
+  const home = sandbox(t);
+  const broken = executable(join(home, 'broken-cli'), '#!/usr/bin/env creaone-missing-node-xyz\n');
+  const info = await probeCli(
+    { id: 'codex', name: 'Codex', capabilities: {} },
+    'codex',
+    { executablePath: broken },
+    false,
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(info.executablePath, realpathSync.native(broken));
+  assert.equal(info.available, false);
+  assert.match(info.reason, /无法启动/u);
+  assert.doesNotMatch(info.reason, /未找到/u);
+});

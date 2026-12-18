@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
+import { agentCliEnvironment, resolveCliExecutable, runProcess } from '../../platform/process.ts';
 
 export function cliVersion(output?: string | null) {
   return /(?:^|[\s(=:])v?(\d+\.\d+\.\d+(?:-[\da-z-]+(?:\.[\da-z-]+)*)?(?:\+[\da-z.-]+)?)(?=$|[\s),])/iu
@@ -21,7 +21,8 @@ export async function zcodeVersion(env: NodeJS.ProcessEnv, signal: AbortSignal) 
   const executable = resolveCliExecutable(script ? 'node' : path, '', env);
   if (!executable) return null;
   try {
-    const result = await runProcess(executable, script ? [path, '--version'] : ['--version'], homedir(), signal, 5000, env);
+    const result = await runProcess(executable, script ? [path, '--version'] : ['--version'], homedir(), signal, 5000,
+      agentCliEnvironment(env));
     return result.exitCode === 0 ? cliVersion(result.stdout + '\n' + result.stderr) : null;
   } catch {
     signal.throwIfAborted();

@@ -1124,7 +1124,7 @@ export async function startRuntime({
       }
       if (count === 3 && id && action === 'probe' && method === 'POST') {
         await readBody(req, emptyBodySchema);
-        return send(res, await registry.probe(id, true));
+        return send(res, await registry.refreshProbe(id));
       }
       if (count === 3 && id && (action === 'install' || action === 'upgrade') && method === 'POST') {
         await readBody(req, emptyBodySchema);

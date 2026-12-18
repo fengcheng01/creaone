@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
-import { delimiter, extname, isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
+import { delimiter, extname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { expandHostPath, within } from './paths.ts';
 
 const MAX_OUTPUT_BYTES = 64 * 1024;
@@ -8,6 +9,159 @@ const HEAD_BYTES = 8 * 1024;
 const TAIL_BYTES = MAX_OUTPUT_BYTES - HEAD_BYTES;
 const truncationMarker = Buffer.from('\n... [日志已截断，已保留首部与尾部] ...\n');
 const windows = process.platform === 'win32';
+
+export type AgentCliEnvironmentOptions = {
+  platform?: NodeJS.Platform;
+  home?: string;
+  /** 解析命令时排除的工作区目录，避免从项目目录启动同名程序。 */
+  excludedRoots?: readonly string[];
+  /** 额外候选目录（仅补充已存在的绝对路径）。 */
+  extraDirs?: readonly string[];
+};
+
+const npmPrefixTtlMs = 30_000;
+const npmPrefixTimeoutMs = 1_500;
+const agentNpmBinCache = new Map<string, { bin: string | null; expiresAt: number }>();
+const npmPrefixRefresh = new Map<string, Promise<void>>();
+
+function environmentPath(env: NodeJS.ProcessEnv) {
+  return Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? '';
+}
+
+function agentCliHome(env: NodeJS.ProcessEnv, options: AgentCliEnvironmentOptions) {
+  return options.home ?? env.HOME?.trim() ?? env.USERPROFILE?.trim() ?? homedir();
+}
+
+function canonicalExistingDirectory(directory: string | null | undefined): string | null {
+  if (!directory || !isAbsolute(directory)) return null;
+  try {
+    if (!statSync(directory).isDirectory()) return null;
+    return realpathSync.native(directory);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 桌面端从 Finder / Dock 启动时拿不到登录 shell 的 PATH。仅用于 Agent 子进程环境：
+ * 保留应用继承的 PATH，按优先级补充 macOS 常见且实际存在的绝对目录并去重。
+ * 不修改 process.env，也不从工作区目录解析命令；其他平台原样返回。
+ */
+export function agentCliEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+  options: AgentCliEnvironmentOptions = {},
+): NodeJS.ProcessEnv {
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'darwin') return env;
+  const home = agentCliHome(env, options);
+  const excluded = (options.excludedRoots ?? []).filter(isAbsolute).map((value) => {
+    const resolved = resolvePath(value);
+    try {
+      return realpathSync.native(resolved);
+    } catch {
+      return resolved;
+    }
+  });
+  const directories: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    const value = raw.replace(/^"|"$/gu, '').trim();
+    if (!value || !isAbsolute(value)) return;
+    const normalized = canonicalExistingDirectory(resolvePath(value));
+    if (!normalized) return;
+    if (excluded.some(root => within(root, normalized))) return;
+    if (seen.has(normalized)) return;
+    seen.add(normalized);
+    directories.push(normalized);
+  };
+  for (const entry of environmentPath(env).split(delimiter)) add(entry);
+
+  const npmBin = agentNpmBinCache.get(home)?.bin ?? null;
+  const fallback = [
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    npmBin,
+    join(home, '.local', 'bin'),
+    join(home, '.npm-global', 'bin'),
+    ...(options.extraDirs ?? []),
+  ];
+  for (const directory of fallback) add(directory ?? '');
+  return { ...env, PATH: directories.join(delimiter) };
+}
+
+function parseMacNpmPrefix(stdout: string) {
+  for (const raw of stdout.split(/\r?\n/u).reverse()) {
+    const candidate = raw.trim().replace(/^"(.*)"$/u, '$1');
+    if (candidate && isAbsolute(candidate)) return candidate;
+  }
+  return null;
+}
+
+async function discoverNpmPrefixBin(
+  env: NodeJS.ProcessEnv,
+  options: AgentCliEnvironmentOptions & { home: string },
+) {
+  const cached = agentNpmBinCache.get(options.home);
+  if (cached && cached.expiresAt > Date.now()) return;
+  const base = agentCliEnvironment(env, options);
+  const npm = resolveCliExecutable('npm', '', base, options);
+  if (!npm) {
+    agentNpmBinCache.set(options.home, { bin: null, expiresAt: Date.now() + npmPrefixTtlMs });
+    return;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), npmPrefixTimeoutMs);
+  timer.unref();
+  try {
+    const result = await runProcess(npm, ['prefix', '-g'], options.home, controller.signal,
+      npmPrefixTimeoutMs, base);
+    const prefix = result.exitCode === 0 ? parseMacNpmPrefix(result.stdout) : null;
+    const bin = canonicalExistingDirectory(prefix ? join(prefix, 'bin') : null);
+    agentNpmBinCache.set(options.home, {
+      bin,
+      expiresAt: Date.now() + npmPrefixTtlMs,
+    });
+  } catch {
+    agentNpmBinCache.set(options.home, {
+      bin: cached?.bin ?? null,
+      expiresAt: Date.now() + npmPrefixTtlMs,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 限时读取 `npm prefix -g` 以支持非默认全局前缀。结果按 home 缓存并合并并发调用；
+ * 不启动交互式 shell。非 macOS 不做任何事。
+ */
+export function refreshAgentCliEnvironment(
+  options: AgentCliEnvironmentOptions & { env?: NodeJS.ProcessEnv; force?: boolean } = {},
+): Promise<void> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'darwin') return Promise.resolve();
+  const env = options.env ?? process.env;
+  const home = agentCliHome(env, options);
+  if (options.force) agentNpmBinCache.delete(home);
+  const running = npmPrefixRefresh.get(home);
+  if (running) return running;
+  const pending = discoverNpmPrefixBin(env, { ...options, home })
+    .finally(() => { if (npmPrefixRefresh.get(home) === pending) npmPrefixRefresh.delete(home); });
+  npmPrefixRefresh.set(home, pending);
+  return pending;
+}
+
+/** 安装器拿到 npm 实际前缀后立即登记，安装后的复检即可直接复用。 */
+export function rememberAgentNpmPrefix(
+  prefix: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: AgentCliEnvironmentOptions = {},
+) {
+  if ((options.platform ?? process.platform) !== 'darwin' || !isAbsolute(prefix)) return;
+  const bin = canonicalExistingDirectory(join(prefix, 'bin'));
+  if (!bin) return;
+  agentNpmBinCache.set(agentCliHome(env, options), { bin, expiresAt: Date.now() + npmPrefixTtlMs });
+}
 
 const windowsTreeFallback = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -209,10 +363,15 @@ export function findExecutable(name: string, excludedRoot: string, env: NodeJS.P
   throw error;
 }
 
-export function resolveCliExecutable(name: string, configuredPath = '', env: NodeJS.ProcessEnv = process.env): string | null {
+export function resolveCliExecutable(
+  name: string,
+  configuredPath = '',
+  env: NodeJS.ProcessEnv = process.env,
+  options: AgentCliEnvironmentOptions = {},
+): string | null {
   const commandPath = expandHostPath(name);
   const configured = expandHostPath(configuredPath) || (isAbsolute(commandPath) ? commandPath : '');
-  const path = Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH')?.[1] ?? '';
+  const path = environmentPath(agentCliEnvironment(env, options));
   if (!configured && /[\\/]/u.test(name)) return null;
   const names = windows && !/\.(?:exe|cmd|bat)$/iu.test(name) ? [name + '.exe', name + '.cmd', name + '.bat'] : [name];
   const candidates = configured ? [configured] : path.split(delimiter)
@@ -251,10 +410,27 @@ function cliCommand(executable: string, args: string[]) {
   };
 }
 
-export function spawnCliProcess(executable: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) {
+export function spawnCliProcess(executable: string, args: string[], options: {
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  excludedRoots?: readonly string[];
+} = {}) {
   const command = cliCommand(executable, args);
+  // Agent 适配器都走这里：补全后的 PATH 随子进程生效，不改动 Electron 自身的 process.env。
+  const sourceEnv = options.env ?? process.env;
+  const excludedRoots = [...(options.excludedRoots ?? [])];
+  const cwd = options.cwd && isAbsolute(options.cwd) ? resolvePath(options.cwd) : null;
+  const homePath = resolvePath(agentCliHome(sourceEnv, {}));
+  const home = canonicalExistingDirectory(homePath) ?? homePath;
+  if (cwd && cwd !== home && cwd !== resolvePath('/')) excludedRoots.push(cwd);
+  const env = agentCliEnvironment(sourceEnv, { excludedRoots });
+  const processOptions = {
+    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    ...(options.env === undefined ? {} : { env: options.env }),
+  };
   return spawn(command.executable, command.args, {
-    ...options, detached: !windows, windowsHide: true, windowsVerbatimArguments: command.windowsVerbatimArguments, stdio: 'pipe',
+    ...processOptions, env, detached: !windows, windowsHide: true,
+    windowsVerbatimArguments: command.windowsVerbatimArguments, stdio: 'pipe',
   });
 }
 

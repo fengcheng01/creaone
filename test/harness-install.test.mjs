@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
+import { resolveCliExecutable } from '../src/platform/process.ts';
 import { installHarness, npmGlobalExecutableCandidates, parseNpmGlobalPrefix } from '../src/runtime/harnesses/install.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 
@@ -118,6 +119,9 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
   mkdirSync(bin);
   mkdirSync(join(global, 'bin'), { recursive: true });
   mkdirSync(empty);
+  const fallbackEnv = { ...process.env, PATH: '' };
+  const finderNpm = process.platform === 'darwin' ? resolveCliExecutable('npm', '', fallbackEnv) : null;
+  const finderCodex = process.platform === 'darwin' ? resolveCliExecutable('codex', '', fallbackEnv) : null;
   const marker = join(bin, 'fail');
   fakeCli(bin, 'npm', {
     batch: [
@@ -157,16 +161,21 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
   assert.equal((await install('creaone-native')).code, 40001);
   assert.equal((await install('missing')).code, 40401);
   assert.equal((await install('codex', { package: 'anything' })).code, 40001);
-  const noNpm = await install('codex', {}, empty);
-  assert.equal(noNpm.code, 40001);
-  assert.equal(noNpm.message, '未找到 npm，请先安装 Node.js / npm 后再试');
+  // macOS 安装版会按 Finder 启动场景补入 Homebrew 等系统目录；本机存在这些 npm 时，
+  // 空 PATH 不再代表“未安装 npm”，也不能让测试调用真实全局安装。
+  if (!finderNpm) {
+    const noNpm = await install('codex', {}, empty);
+    assert.equal(noNpm.code, 40001);
+    assert.equal(noNpm.message, '未找到 npm，请先安装 Node.js / npm 后再试');
+  }
 
   // npm 正常结束但目标可执行文件没有出现：如实报告未安装。
   const absent = await install('codex');
   assert.equal(absent.code, 0, absent.message);
   assert.deepEqual(absent.data.result, { installed: false, command: npmCommand, output: 'npm warn deprecated', executablePath: null });
   assert.equal(absent.data.harness.id, 'codex');
-  assert.equal(absent.data.harness.available, false);
+  if (finderCodex) assert.equal(absent.data.harness.executablePath, finderCodex);
+  else assert.equal(absent.data.harness.available, false);
 
   // npm 失败且目标未就位：以安装失败返回，并带上输出末尾作为原因。
   writeFileSync(marker, '');

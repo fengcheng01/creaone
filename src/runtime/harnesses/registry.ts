@@ -1,7 +1,10 @@
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { resolve } from 'node:path';
-import { resolveCliExecutable, runProcess } from '../../platform/process.ts';
+import {
+  agentCliEnvironment, refreshAgentCliEnvironment, resolveCliExecutable, runProcess,
+  type AgentCliEnvironmentOptions,
+} from '../../platform/process.ts';
 import { NATIVE_HARNESS, VERSION } from '../../shared/contract.ts';
 import type {
   HarnessCapabilities, HarnessId, HarnessInfo, HarnessModelOption, HarnessRuntimeConfig, UpdateHarnessConfigInput,
@@ -207,7 +210,7 @@ export class HarnessRegistry {
   inspect(id: HarnessId): Promise<HarnessInfo> {
     const cached = this.persisted(id);
     if (!cached) return this.probe(id);
-    if (this.isStale(cached) && !this.currentProbe(id)) void this.probe(id, true).catch(() => {});
+    if (this.isStale(cached) && !this.currentProbe(id)) void this.startProbe(id, true).catch(() => {});
     return Promise.resolve(cached);
   }
 
@@ -219,6 +222,16 @@ export class HarnessRegistry {
   }
 
   probe(id: HarnessId, force = false): Promise<HarnessInfo> {
+    return this.startProbe(id, force);
+  }
+
+  /** 用户显式重新检测：先强制刷新 macOS 的 npm 前缀，再绕过探测缓存。 */
+  refreshProbe(id: HarnessId): Promise<HarnessInfo> {
+    if (process.platform !== 'darwin') return this.startProbe(id, true);
+    return refreshAgentCliEnvironment({ force: true }).then(() => this.startProbe(id, true));
+  }
+
+  private startProbe(id: HarnessId, force: boolean): Promise<HarnessInfo> {
     const adapter = this.lookup(id);
     const config = this.configFor(id);
     const fingerprint = this.cacheFingerprint(id, config);
@@ -235,7 +248,7 @@ export class HarnessRegistry {
         const sameConfig = this.cacheFingerprint(id, this.configFor(id)) === fingerprint;
         if (!sameRequest || !sameAdapter || !sameConfig) {
           if (current && !sameRequest) return current;
-          if (sameAdapter && this.adapters.has(id)) return this.probe(id, true);
+          if (sameAdapter && this.adapters.has(id)) return this.startProbe(id, true);
           return info;
         }
         const sharedConfig = config as { sharedConnectionId?: string; sharedModelId?: string };
@@ -372,39 +385,41 @@ export class HarnessRegistry {
   }
 
   list() {
+    void refreshAgentCliEnvironment();
     return Promise.all([...this.adapters.keys()].map(id => this.inspect(id)));
   }
 
   /** 等待已过期或缺失的探测完成；仍新鲜的缓存直接返回，不重新拉起外部进程。 */
   listFresh() {
-    return Promise.all([...this.adapters.keys()].map(id => {
-      const cached = this.persisted(id);
-      if (cached && !this.isStale(cached)) return Promise.resolve(cached);
-      const adapter = this.lookup(id);
-      const fingerprint = this.cacheFingerprint(id, this.configFor(id));
-      return this.currentProbe(id, adapter, fingerprint) ?? this.probe(id, true);
-    }));
+    return refreshAgentCliEnvironment().then(() =>
+      Promise.all([...this.adapters.keys()].map(id => {
+        const cached = this.persisted(id);
+        if (cached && !this.isStale(cached)) return Promise.resolve(cached);
+        const adapter = this.lookup(id);
+        const fingerprint = this.cacheFingerprint(id, this.configFor(id));
+        return this.currentProbe(id, adapter, fingerprint) ?? this.startProbe(id, true);
+      })));
   }
 
   // 检查更新不为每个已连接的 ACP 引擎重复创建会话。实际路径或版本变动时再刷新连接状态。
   async version(id: HarnessId) {
     const info = await this.probe(id);
-    if (id.startsWith('acp-')) return info.presetId && info.presetId !== 'custom' ? this.probe(id, true) : info;
+    if (id.startsWith('acp-')) return info.presetId && info.presetId !== 'custom' ? this.startProbe(id, true) : info;
     if (!Object.hasOwn(BUILTIN_COMMANDS, id)) return info;
     const path = resolveHarnessExecutable(id, this.configFor(id));
-    if (path !== info.executablePath) return this.probe(id, true);
+    if (path !== info.executablePath) return this.startProbe(id, true);
     const signal = this.shutdown.signal;
     let version: string | null = null;
     if (id === 'zcode') version = await zcodeVersion(process.env, signal);
     else if (path) {
       try {
-        const result = await runProcess(path, ['--version'], homedir(), signal, 3500);
+        const result = await runProcess(path, ['--version'], homedir(), signal, 3500, agentCliEnvironment());
         if (result.exitCode === 0) version = cliVersion(result.stdout + '\n' + result.stderr);
       } catch {
         signal.throwIfAborted();
       }
     }
-    return version === info.version ? info : this.probe(id, true);
+    return version === info.version ? info : this.startProbe(id, true);
   }
 
   versions() {
@@ -430,12 +445,16 @@ const BUILTIN_COMMANDS: Record<string, string> = {
   zcode: 'acp-extension-zcode',
 };
 
-export function resolveHarnessExecutable(id: HarnessId, config?: HarnessRuntimeConfig) {
+export function resolveHarnessExecutable(
+  id: HarnessId,
+  config?: HarnessRuntimeConfig,
+  options: AgentCliEnvironmentOptions = {},
+) {
   const command = config?.command ?? BUILTIN_COMMANDS[id] ?? id;
   // 手动路径和安装器确认的入口都不能在失效后回退 PATH，否则会静默切到同名旧程序。
-  if (config?.executablePath?.trim()) return resolveCliExecutable(command, config.executablePath);
-  if (config?.installedExecutablePath?.trim()) return resolveCliExecutable(command, config.installedExecutablePath);
-  return resolveCliExecutable(command);
+  if (config?.executablePath?.trim()) return resolveCliExecutable(command, config.executablePath, process.env, options);
+  if (config?.installedExecutablePath?.trim()) return resolveCliExecutable(command, config.installedExecutablePath, process.env, options);
+  return resolveCliExecutable(command, '', process.env, options);
 }
 
 export function modelOptions(models: HarnessModelOption[], defaultModel: string) {
@@ -460,19 +479,24 @@ export async function probeCli(
   const configuredPath = config.executablePath ?? '';
   const executablePath = resolveHarnessExecutable(adapter.id, { ...config, command });
   let output = '';
+  let startupFailed = false;
   try {
     if (executablePath) {
-      const result = await runProcess(executablePath, ['--version'], homedir(), signal, 3500);
+      const result = await runProcess(executablePath, ['--version'], homedir(), signal, 3500, agentCliEnvironment());
       if (result.exitCode === 0) output = result.stdout.trim() || result.stderr.trim();
+      else if (result.exitCode === 126 || result.exitCode === 127) startupFailed = true;
     }
-  } catch {
+  } catch (error) {
     signal.throwIfAborted();
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'EACCES' || code === 'ENOEXEC') startupFailed = true;
   }
   const defaultModel = config.defaultModel ?? '';
   return {
     id: adapter.id, name: adapter.name, capabilities: adapter.capabilities, executablePath, configuredPath, defaultModel,
     available: Boolean(output), authenticated, version: cliVersion(output),
     reason: !executablePath ? '未找到可执行文件，请安装引擎或设置路径'
+      : startupFailed ? '已找到可执行文件但无法启动，请检查 Node 等运行环境'
       : !output ? '无法运行引擎，请检查可执行文件' : !authenticated ? '未检测到引擎登录态' : null,
     models: modelOptions([], defaultModel), checkedAt: new Date().toISOString(),
   };

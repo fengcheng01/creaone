@@ -423,7 +423,8 @@ export class SessionRouter {
     const controller = new AbortController();
     const turnId = randomUUID();
     const cwd = rootPath ?? hostHomeDirectory();
-    const executablePath = external ? resolveHarnessExecutable(target, config) : null;
+    const executablePath = external
+      ? resolveHarnessExecutable(target, config, { excludedRoots: rootPath ? [rootPath] : [] }) : null;
     if (external && !executablePath) throw new ApiError(40001, '未找到可用的引擎程序，请检查引擎设置');
     if (external && providerId && !this.sharedModels?.canUse(target, providerId, modelId)) {
       throw new ApiError(40901, '当前 CreaOne 模型连接已失效或与引擎协议不兼容，请重新选择模型来源');

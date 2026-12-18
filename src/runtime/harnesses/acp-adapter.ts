@@ -4,7 +4,9 @@ import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dataHome } from '../../platform/paths.ts';
-import { resolveCliExecutable, runProcess, spawnCliProcess } from '../../platform/process.ts';
+import {
+  agentCliEnvironment, resolveCliExecutable, runProcess, spawnCliProcess,
+} from '../../platform/process.ts';
 import { VERSION } from '../../shared/contract.ts';
 import type {
   AcpHarnessPreset, HarnessInfo, HarnessModelOption, HarnessRuntimeConfig, UpdateHarnessConfigInput,
@@ -248,7 +250,7 @@ function toolDetails(tool: Record<string, unknown>, defaultCwd?: string, worktre
 }
 
 function environment(overrides: Record<string, string>): NodeJS.ProcessEnv {
-  if (process.platform !== 'win32') return { ...process.env, ...overrides };
+  if (process.platform !== 'win32') return agentCliEnvironment({ ...process.env, ...overrides });
   const entries = [...Object.entries(process.env), ...Object.entries(overrides)];
   return Object.fromEntries(new Map(entries.map(entry => [entry[0].toUpperCase(), entry])).values());
 }
@@ -399,6 +401,8 @@ export class AcpAdapter implements HarnessAdapter {
           signal.throwIfAborted();
           if (qoderPreset) {
             reason = `${this.name} 已安装，但 ACP 握手失败：${sanitizeProbeError(error)}`;
+          } else if (error instanceof ApiError && /无法启动/u.test(error.message)) {
+            reason = '已找到 ACP 引擎程序但无法启动，请检查 Node 等运行环境';
           } else {
             reason = 'ACP 引擎握手失败，请检查命令、参数和协议版本' +
               (this.config.presetId === 'zcode'
