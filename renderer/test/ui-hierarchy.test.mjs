@@ -35,7 +35,7 @@ test("未配置模型时首页直接引导连接模型，并暂不显示不可�
     /className="welcome-model-setup"[\s\S]*?添加模型供应商，或同步本机 Magpie 路由模型后即可开始对话。/
   );
   assert.match(chat, /openSettings\("models"\)/);
-  assert.match(chat, /!needsModel && !inputText\.trim\(\) && !selectedSkill/);
+  assert.match(chat, /!needsModel && !hasComposerContent && !selectedSkill/);
   assert.match(appCss, /\.welcome-model-setup\s*\{/);
 });
 

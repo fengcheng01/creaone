@@ -1,9 +1,18 @@
-import { MAX_DRAFT_TEXT_LENGTH } from "./composerDraft.ts";
+import {
+  MAX_COMPOSER_REPLY_QUOTES,
+  MAX_DRAFT_QUOTE_CHARS,
+  MAX_DRAFT_TEXT_LENGTH
+} from "./composerDraft.ts";
 
-export const MAX_MESSAGE_QUOTE_CHARS = 8_000;
+export const MAX_MESSAGE_QUOTE_CHARS = MAX_DRAFT_QUOTE_CHARS;
 export const MESSAGE_QUOTE_FOLLOW_UP_RESERVE = 512;
 
 export interface FormattedMessageQuote {
+  text: string;
+  truncated: boolean;
+}
+
+export interface MessageQuoteBlock {
   text: string;
   truncated: boolean;
 }
@@ -14,8 +23,22 @@ export interface MessageQuoteAppendResult {
   truncated: boolean;
 }
 
+export interface ComposerReplyQuoteFitResult {
+  inserted: boolean;
+  text: string;
+  truncated: boolean;
+  reason?: "empty" | "quote-limit" | "draft-full";
+}
+
+export interface ParsedMessageQuoteContent {
+  quotes: MessageQuoteBlock[];
+  body: string;
+}
+
 const FOLLOW_UP_GAP = "\n\n";
 const MIN_APPEND_SPACE = 120;
+const MESSAGE_QUOTE_TITLE = "> 引用 Agent 回复";
+const MESSAGE_QUOTE_TRUNCATED_LINE = "> _（引用已按长度截断）_";
 
 function normalizeSelection(text: string): string {
   return text.replace(/\r\n?/gu, "\n").trim();
@@ -51,6 +74,135 @@ export function formatMessageQuote(
     ...(truncated ? [">", "> _（引用已按长度截断）_"] : []),
   ].join("\n");
   return { text, truncated };
+}
+
+/** 把输入框中的结构化引用还原为可存档的 Markdown 引用块。 */
+function formatComposerReplyQuote(quote: MessageQuoteBlock): string {
+  const formatted = formatMessageQuote(quote.text, MAX_MESSAGE_QUOTE_CHARS);
+  if (!formatted.text) return "";
+  if (!quote.truncated || formatted.truncated) return formatted.text;
+  return [formatted.text, ">", MESSAGE_QUOTE_TRUNCATED_LINE].join("\n");
+}
+
+/** 把输入框里的引用卡片与追问正文组合成后端兼容的消息文本。 */
+export function composeMessageWithQuotes(
+  body: string,
+  quotes: readonly MessageQuoteBlock[],
+): string {
+  const blocks = quotes
+    .map(formatComposerReplyQuote)
+    .filter(Boolean);
+  const normalizedBody = body.trim();
+  return [...blocks, ...(normalizedBody ? [normalizedBody] : [])].join("\n\n");
+}
+
+/**
+ * 在发送前为引用卡片寻找可容纳的最长摘录。引用不占 textarea 的正文额度，
+ * 但仍共用 20,000 字消息草稿范围，并保留 512 字供用户继续输入追问。
+ */
+export function fitComposerReplyQuote(
+  existingBody: string,
+  existingQuotes: readonly MessageQuoteBlock[],
+  selection: string,
+  maxLength = MAX_DRAFT_TEXT_LENGTH,
+): ComposerReplyQuoteFitResult {
+  const normalized = normalizeSelection(selection);
+  if (!normalized) return { inserted: false, text: "", truncated: false, reason: "empty" };
+  if (existingQuotes.length >= MAX_COMPOSER_REPLY_QUOTES) {
+    return { inserted: false, text: "", truncated: false, reason: "quote-limit" };
+  }
+
+  const limit = Math.min(MAX_MESSAGE_QUOTE_CHARS, normalized.length);
+  const maxComposedLength = Math.max(0, maxLength - MESSAGE_QUOTE_FOLLOW_UP_RESERVE);
+  const baseLength = composeMessageWithQuotes(existingBody, existingQuotes).length;
+  const separator = baseLength > 0 ? FOLLOW_UP_GAP.length : 0;
+  if (maxComposedLength - baseLength - separator < MIN_APPEND_SPACE) {
+    return { inserted: false, text: "", truncated: false, reason: "draft-full" };
+  }
+
+  const fits = (chars: number) => {
+    const snippet = safeSlice(normalized, chars);
+    const candidate: MessageQuoteBlock = {
+      text: snippet,
+      truncated: chars < normalized.length
+    };
+    return composeMessageWithQuotes(existingBody, [...existingQuotes, candidate]).length <=
+      maxComposedLength;
+  };
+
+  let chosen = 0;
+  let low = 1;
+  let high = limit;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    if (fits(middle)) {
+      chosen = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  if (chosen <= 0) {
+    return { inserted: false, text: "", truncated: false, reason: "draft-full" };
+  }
+
+  const continuesLine = chosen < normalized.length &&
+    normalized[chosen] !== "\n" && normalized[chosen - 1] !== "\n";
+  if (continuesLine) {
+    const lineBoundary = normalized.lastIndexOf("\n", chosen - 1);
+    if (lineBoundary > 0) chosen = lineBoundary;
+  }
+  const text = safeSlice(normalized, chosen);
+  return {
+    inserted: true,
+    text,
+    truncated: chosen < normalized.length
+  };
+}
+
+/** 从已发送消息中拆出结构化引用块，供用户消息气泡按卡片显示。 */
+export function parseMessageQuoteBlocks(content: string): ParsedMessageQuoteContent {
+  const normalized = content.replace(/\r\n?/gu, "\n");
+  const lines = normalized.split("\n");
+  const quotes: MessageQuoteBlock[] = [];
+  let cursor = 0;
+
+  while (cursor < lines.length && lines[cursor].trim().length === 0) cursor += 1;
+  while (cursor < lines.length && lines[cursor].trim() === MESSAGE_QUOTE_TITLE) {
+    cursor += 1;
+    if (cursor < lines.length && lines[cursor].trim() === ">") cursor += 1;
+    const quotedLines: string[] = [];
+    while (cursor < lines.length && lines[cursor].startsWith(">")) {
+      const line = lines[cursor];
+      quotedLines.push(line === ">" ? "" : line.startsWith("> ") ? line.slice(2) : line.slice(1));
+      cursor += 1;
+    }
+    while (quotedLines.at(-1) === "") quotedLines.pop();
+    let truncated = false;
+    if (quotedLines.at(-1) === MESSAGE_QUOTE_TRUNCATED_LINE.slice(2)) {
+      truncated = true;
+      quotedLines.pop();
+      while (quotedLines.at(-1) === "") quotedLines.pop();
+    }
+    const text = quotedLines.join("\n").trim();
+    if (!text) break;
+    quotes.push({ text, truncated });
+
+    let lookahead = cursor;
+    while (lookahead < lines.length && lines[lookahead].trim().length === 0) lookahead += 1;
+    if (lines[lookahead]?.trim() === MESSAGE_QUOTE_TITLE) {
+      cursor = lookahead;
+    } else {
+      break;
+    }
+  }
+
+  if (quotes.length === 0) return { quotes: [], body: content };
+  while (cursor < lines.length && lines[cursor].trim().length === 0) cursor += 1;
+  return {
+    quotes,
+    body: lines.slice(cursor).join("\n").trim()
+  };
 }
 
 /**

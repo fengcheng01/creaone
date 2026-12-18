@@ -21,10 +21,24 @@ export const MAX_DRAFT_SESSIONS = 30;
 /** 单条文本草稿字符上限 */
 export const MAX_DRAFT_TEXT_LENGTH = 20_000;
 
+/** 单条消息最多携带的 Agent 回复引用数 */
+export const MAX_COMPOSER_REPLY_QUOTES = 4;
+
+/** 每条 Agent 回复引用的正文上限 */
+export const MAX_DRAFT_QUOTE_CHARS = 8_000;
+
+/** 输入框内独立于正文保存的 Agent 回复引用 */
+export interface ComposerReplyQuote {
+  id: string;
+  text: string;
+  truncated: boolean;
+}
+
 /** 文本草稿记录 */
 export interface ComposerTextDraft {
   text: string;
   updatedAt: number;
+  quotes?: ComposerReplyQuote[];
 }
 
 /** 仅存储可重建的就绪附件元数据（绝不含 previewUrl / File 字节 / 密钥） */
@@ -48,6 +62,57 @@ export function draftKeyForSession(sessionId: string | null | undefined): string
   return trimmed ? trimmed : NEW_SESSION_DRAFT_KEY;
 }
 
+function safeQuoteSlice(text: string, end: number): string {
+  let safeEnd = Math.max(0, Math.min(text.length, Math.floor(end)));
+  if (safeEnd > 0 && safeEnd < text.length) {
+    const previous = text.charCodeAt(safeEnd - 1);
+    if (previous >= 0xd800 && previous <= 0xdbff) safeEnd -= 1;
+  }
+  return text.slice(0, safeEnd);
+}
+
+/** 规范化持久化引用，拒绝空 ID、空正文和重复项，并限制数量与正文长度。 */
+export function normalizeComposerReplyQuotes(raw: unknown): ComposerReplyQuote[] {
+  if (!Array.isArray(raw)) return [];
+  const result: ComposerReplyQuote[] = [];
+  const seenIds = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const value = item as Record<string, unknown>;
+    const id = typeof value.id === "string" ? value.id.trim() : "";
+    const normalizedText =
+      typeof value.text === "string"
+        ? value.text.replace(/\r\n?/gu, "\n").trim()
+        : "";
+    if (!id || !normalizedText || seenIds.has(id)) continue;
+    const exceeded = normalizedText.length > MAX_DRAFT_QUOTE_CHARS;
+    const text = exceeded
+      ? safeQuoteSlice(normalizedText, MAX_DRAFT_QUOTE_CHARS)
+      : normalizedText;
+    result.push({
+      id,
+      text,
+      truncated: value.truncated === true || exceeded
+    });
+    seenIds.add(id);
+    if (result.length >= MAX_COMPOSER_REPLY_QUOTES) break;
+  }
+  return result;
+}
+
+function sameComposerReplyQuotes(
+  left: readonly ComposerReplyQuote[],
+  right: readonly ComposerReplyQuote[]
+): boolean {
+  return left.length === right.length && left.every((quote, index) => {
+    const other = right[index];
+    return Boolean(other) &&
+      quote.id === other.id &&
+      quote.text === other.text &&
+      quote.truncated === other.truncated;
+  });
+}
+
 /** 规范化并限额裁剪文本草稿映射 */
 export function normalizeTextDraftMap(
   input: Record<string, ComposerTextDraft>
@@ -55,18 +120,25 @@ export function normalizeTextDraftMap(
   const entries: Array<[string, ComposerTextDraft]> = [];
   for (const [rawKey, draft] of Object.entries(input)) {
     const key = rawKey.trim();
-    if (!key || !draft || typeof draft.text !== "string" || draft.text.length === 0) {
+    if (!key || !draft) {
       continue;
     }
-    const text =
-      draft.text.length > MAX_DRAFT_TEXT_LENGTH
-        ? draft.text.slice(0, MAX_DRAFT_TEXT_LENGTH)
-        : draft.text;
+    const sourceText = typeof draft.text === "string" ? draft.text : "";
+    const text = sourceText.length > MAX_DRAFT_TEXT_LENGTH
+      ? sourceText.slice(0, MAX_DRAFT_TEXT_LENGTH)
+      : sourceText;
+    const quotes = normalizeComposerReplyQuotes(draft.quotes);
+    if (text.length === 0 && quotes.length === 0) continue;
     const updatedAt =
       typeof draft.updatedAt === "number" && Number.isFinite(draft.updatedAt) && draft.updatedAt >= 0
         ? Math.floor(draft.updatedAt)
         : 0;
-    entries.push([key, { text, updatedAt }]);
+    entries.push([
+      key,
+      quotes.length > 0
+        ? { text, updatedAt, quotes }
+        : { text, updatedAt }
+    ]);
   }
 
   // 按最近更新时间降序保留最多 MAX_DRAFT_SESSIONS 条
@@ -96,12 +168,16 @@ export function parseTextDrafts(raw: string | null): Record<string, ComposerText
     for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
       if (!val || typeof val !== "object" || Array.isArray(val)) continue;
       const obj = val as Record<string, unknown>;
-      if (typeof obj.text !== "string" || obj.text.length === 0) continue;
+      const text = typeof obj.text === "string" ? obj.text : "";
+      const quotes = normalizeComposerReplyQuotes(obj.quotes);
+      if (text.length === 0 && quotes.length === 0) continue;
       const updatedAt =
         typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) && obj.updatedAt >= 0
           ? Math.floor(obj.updatedAt)
           : 0;
-      candidate[key] = { text: obj.text, updatedAt };
+      candidate[key] = quotes.length > 0
+        ? { text, updatedAt, quotes }
+        : { text, updatedAt };
     }
     return normalizeTextDraftMap(candidate);
   } catch {
@@ -249,9 +325,19 @@ export interface DraftStorageLike {
   removeItem(key: string): void;
 }
 
+export interface ComposerDraftRestoreInput {
+  text: string;
+  quotes?: readonly ComposerReplyQuote[];
+}
+
 export interface ComposerTextStoreInstance {
   getText(key: string): string;
+  getQuotes(key: string): readonly ComposerReplyQuote[];
   setText(key: string, text: string): void;
+  setQuotes(key: string, quotes: readonly ComposerReplyQuote[]): void;
+  addQuote(key: string, quote: ComposerReplyQuote): boolean;
+  removeQuote(key: string, quoteId: string): boolean;
+  restore(key: string, draft: ComposerDraftRestoreInput): void;
   move(from: string, to: string): string;
   clear(key: string): void;
   drop(key: string): void;
@@ -262,6 +348,7 @@ export interface ComposerTextStoreInstance {
 }
 
 const DEFAULT_PERSIST_DEBOUNCE_MS = 200;
+const EMPTY_COMPOSER_REPLY_QUOTES: readonly ComposerReplyQuote[] = Object.freeze([]);
 
 function getDefaultBrowserStorage(): DraftStorageLike | null {
   try {
@@ -334,30 +421,97 @@ export function createComposerTextStore(options?: {
     return drafts[key]?.text ?? "";
   };
 
-  const setText = (key: string, text: string): void => {
-    const prev = drafts[key]?.text ?? "";
-    const normalized =
+  const getQuotes = (key: string): readonly ComposerReplyQuote[] => {
+    return drafts[key]?.quotes ?? EMPTY_COMPOSER_REPLY_QUOTES;
+  };
+
+  const storeDraft = (
+    key: string,
+    text: string,
+    quotes: readonly ComposerReplyQuote[]
+  ): void => {
+    const normalizedText =
       text.length > MAX_DRAFT_TEXT_LENGTH ? text.slice(0, MAX_DRAFT_TEXT_LENGTH) : text;
-    if (prev === normalized) return;
-    if (normalized.length === 0) {
+    const normalizedQuotes = normalizeComposerReplyQuotes(quotes);
+    const previous = drafts[key];
+    const previousText = previous?.text ?? "";
+    const previousQuotes = previous?.quotes ?? EMPTY_COMPOSER_REPLY_QUOTES;
+    if (
+      previousText === normalizedText &&
+      sameComposerReplyQuotes(previousQuotes, normalizedQuotes)
+    ) {
+      return;
+    }
+    if (normalizedText.length === 0 && normalizedQuotes.length === 0) {
       delete drafts[key];
     } else {
       drafts[key] = {
-        text: normalized,
-        updatedAt: Date.now()
+        text: normalizedText,
+        updatedAt: Date.now(),
+        ...(normalizedQuotes.length > 0 ? { quotes: normalizedQuotes } : {})
       };
     }
     notifyKey(key);
     schedulePersist();
   };
 
+  const setText = (key: string, text: string): void => {
+    storeDraft(key, text, getQuotes(key));
+  };
+
+  const setQuotes = (key: string, quotes: readonly ComposerReplyQuote[]): void => {
+    storeDraft(key, getText(key), quotes);
+  };
+
+  const addQuote = (key: string, quote: ComposerReplyQuote): boolean => {
+    const normalized = normalizeComposerReplyQuotes([quote]);
+    if (normalized.length === 0) return false;
+    const current = getQuotes(key);
+    if (current.length >= MAX_COMPOSER_REPLY_QUOTES) return false;
+    if (current.some(item => item.id === normalized[0].id)) return false;
+    storeDraft(key, getText(key), [...current, normalized[0]]);
+    return true;
+  };
+
+  const removeQuote = (key: string, quoteId: string): boolean => {
+    const current = getQuotes(key);
+    if (!current.some(item => item.id === quoteId)) return false;
+    storeDraft(key, getText(key), current.filter(item => item.id !== quoteId));
+    return true;
+  };
+
+  const restore = (key: string, draft: ComposerDraftRestoreInput): void => {
+    const currentText = getText(key);
+    const currentQuotes = getQuotes(key);
+    const restoredText = draft.text;
+    const mergedText = [restoredText, currentText].filter(Boolean).join(
+      restoredText && currentText ? "\n" : ""
+    );
+    const mergedQuotes = normalizeComposerReplyQuotes([
+      ...(draft.quotes ?? []),
+      ...currentQuotes
+    ]);
+    storeDraft(key, mergedText, mergedQuotes);
+  };
+
   const move = (from: string, to: string): string => {
     if (!from || !to || from === to) return to;
     const source = drafts[from];
-    if (!source || !source.text) return to;
+    if (!source || (!source.text && !(source.quotes && source.quotes.length > 0))) return to;
+    const target = drafts[to];
+    const sourceText = source.text;
+    const targetText = target?.text ?? "";
+    const mergedText = [sourceText, targetText].filter(Boolean).join(
+      sourceText && targetText ? "\n" : ""
+    );
+    const mergedQuotes = normalizeComposerReplyQuotes([
+      ...(source.quotes ?? []),
+      ...(target?.quotes ?? [])
+    ]);
     drafts[to] = {
-      text: source.text,
-      updatedAt: Date.now()
+      text: mergedText,
+      updatedAt: Date.now(),
+      ...(mergedQuotes.length > 0 ? { quotes: mergedQuotes } : {})
     };
     delete drafts[from];
     notifyKey(from);
@@ -434,7 +588,12 @@ export function createComposerTextStore(options?: {
 
   return {
     getText,
+    getQuotes,
     setText,
+    setQuotes,
+    addQuote,
+    removeQuote,
+    restore,
     move,
     clear,
     drop,

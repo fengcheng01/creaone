@@ -9,6 +9,7 @@ import {
   NEW_SESSION_DRAFT_KEY,
   createComposerTextStore,
   draftKeyForSession,
+  type ComposerReplyQuote,
   type ComposerTextDraft,
   type ComposerTextStoreInstance
 } from "../utils/composerDraft.ts";
@@ -18,6 +19,7 @@ export {
   NEW_SESSION_DRAFT_KEY,
   createComposerTextStore,
   draftKeyForSession,
+  type ComposerReplyQuote,
   type ComposerTextDraft,
   type ComposerTextStoreInstance
 };
@@ -59,4 +61,24 @@ export function useComposerText(sessionId: string | null): [string, (next: strin
   );
 
   return [text, setText];
+}
+
+const EMPTY_COMPOSER_REPLY_QUOTES: readonly ComposerReplyQuote[] = Object.freeze([]);
+
+/** 按会话键订阅独立的 Agent 回复引用，确保切换会话和发送失败恢复时与正文一致。 */
+export function useComposerQuotes(sessionId: string | null): readonly ComposerReplyQuote[] {
+  const key = draftKeyForSession(sessionId);
+
+  const subscribe = useCallback(
+    (listener: () => void) => composerTextStore.subscribe(key, listener),
+    [key]
+  );
+
+  const getSnapshot = useCallback(() => composerTextStore.getQuotes(key), [key]);
+
+  return useSyncExternalStore(
+    subscribe,
+    getSnapshot,
+    () => EMPTY_COMPOSER_REPLY_QUOTES
+  );
 }

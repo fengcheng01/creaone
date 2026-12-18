@@ -378,8 +378,68 @@ html[data-os="win"] .win-controls {
   padding: 10px 14px;
   border-radius: 12px 12px 3px 12px;
   font-size: 13.5px;
-  white-space: pre-wrap;
+  white-space: normal;
   word-break: break-word;
+}
+
+.msg-user-content {
+  white-space: normal;
+}
+
+.msg-user-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.msg-user-quotes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.msg-user-quote {
+  min-width: 0;
+  padding: 7px 10px 8px;
+  border: 1px solid var(--border-hairline);
+  border-left: 2px solid color-mix(in srgb, var(--accent) 72%, var(--border-strong));
+  border-radius: 8px;
+  background: var(--bg-elevated);
+}
+
+.msg-user-quote-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.msg-user-quote-head svg {
+  color: var(--accent);
+  flex: none;
+}
+
+.msg-user-quote-truncated {
+  margin-left: auto;
+  color: var(--amber);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.msg-user-quote p {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
 }
 
 .msg-user-actions {
@@ -1318,6 +1378,116 @@ html[data-os="win"] .win-controls {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+/* Lucian UX/UI Prompt #078 · 输入框上方的回复引用条，结构与入场节奏移植到 CreaOne 主题 */
+.composer-quote-reveal {
+  min-width: 0;
+  overflow: hidden;
+  animation: composerQuoteReveal 0.35s var(--ease) both;
+}
+
+@keyframes composerQuoteReveal {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.composer-quote-reveal-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.composer-quotes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 190px;
+  overflow-y: auto;
+  padding: 2px 2px 3px;
+}
+
+.composer-quote-card {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) 26px;
+  align-items: start;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 7px 8px 9px;
+  border: 1px solid var(--border-hairline);
+  border-left: 3px solid color-mix(in srgb, var(--accent) 78%, var(--border-strong));
+  border-radius: 10px;
+  background: var(--bg-shell);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--bg-elevated) 70%, transparent);
+}
+
+.composer-quote-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: var(--accent-soft);
+  flex: none;
+}
+
+.composer-quote-body {
+  min-width: 0;
+}
+
+.composer-quote-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.composer-quote-badge {
+  padding: 0 5px;
+  border-radius: 4px;
+  color: var(--amber);
+  background: var(--amber-soft);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.composer-quote-body p {
+  margin-top: 3px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.composer-quote-remove {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  flex: none;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.composer-quote-remove:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.composer-quote-remove:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .tag-chip {

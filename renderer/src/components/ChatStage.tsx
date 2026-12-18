@@ -1,3 +1,4 @@
+// Lucian UX/UI Prompt #078 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#078
 /**
  * 中间主对话交互区组件
  * 包含 4 大场景切换、Prompt Cache 提示条、流式消息与思考渲染、工具轨迹折叠卡、
@@ -9,7 +10,7 @@ import brandIcon from "../../../build/icon.png";
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Brain, CircleCheck, CircleAlert, CirclePause, CornerDownRight, LoaderCircle, ArrowUp, Bug, ChevronDown, ChevronUp, ClipboardCheck, CodeXml, FileText, ListPlus, Paperclip,
-  RefreshCw, ShieldCheck, ShieldAlert, Square, Workflow
+  Quote, RefreshCw, ShieldCheck, ShieldAlert, Square, Workflow, X
 } from "lucide-react";
 import { ToolDetail } from "./ArtifactDetail";
 import { apiClient } from "../api/client";
@@ -52,8 +53,13 @@ import { ApprovalApplicants } from "./ApprovalApplicants";
 import { AnswerProse, MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
 import { parseCodeQuoteReference } from "../utils/codeQuote";
-import { appendMessageQuote } from "../utils/messageQuote";
+import {
+  composeMessageWithQuotes,
+  fitComposerReplyQuote,
+  parseMessageQuoteBlocks
+} from "../utils/messageQuote";
 import { resolveOutgoingMessageMode } from "../utils/messageQueue";
+import type { ComposerReplyQuote } from "../utils/composerDraft";
 import {
   FILE_INPUT_ACCEPT,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -94,6 +100,7 @@ import {
 import {
   composerTextStore,
   draftKeyForSession,
+  useComposerQuotes,
   useComposerText
 } from "../stores/composerDrafts";
 import {
@@ -222,6 +229,18 @@ function filterSlashSkills(enabledSkills: ExtensionSkill[], scenes: SceneConfig[
 /** 没有协同任务的回合共用同一个空数组，保证传给消息卡片的引用稳定 */
 const EMPTY_TASKS: AgentTaskRecord[] = [];
 
+interface ComposerEditDraft {
+  text: string;
+  quotes: readonly ComposerReplyQuote[];
+}
+
+function createReplyQuoteId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `quote-${globalThis.crypto.randomUUID()}`;
+  }
+  return `quote-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 /** 将普通文本中的行内反引号片段转为 <code> 元素渲染 */
 function renderInlineCodeText(text: string): React.ReactNode {
   const parts = text.split(/(`[^`\n]+`)/g);
@@ -235,6 +254,33 @@ function renderInlineCodeText(text: string): React.ReactNode {
     }
     return <React.Fragment key={idx}>{part}</React.Fragment>;
   });
+}
+
+/** 用户消息中发送前选择的 Agent 回复，在时间线里继续显示为只读引用卡片。 */
+function UserMessageContent({ content }: { content: string }) {
+  const parsed = useMemo(() => parseMessageQuoteBlocks(content), [content]);
+  if (parsed.quotes.length === 0) {
+    return <div className="msg-user-text">{renderInlineCodeText(content)}</div>;
+  }
+  return (
+    <div className="msg-user-content">
+      <div className="msg-user-quotes" role="group" aria-label={`引用 Agent 回复 ${parsed.quotes.length} 段`}>
+        {parsed.quotes.map((quote, index) => (
+          <blockquote className="msg-user-quote" key={index}>
+            <div className="msg-user-quote-head">
+              <Quote size={13} aria-hidden />
+              <span>引用 Agent 回复</span>
+              {quote.truncated && <span className="msg-user-quote-truncated">已截断</span>}
+            </div>
+            <p>{quote.text}</p>
+          </blockquote>
+        ))}
+      </div>
+      {parsed.body && (
+        <div className="msg-user-text">{renderInlineCodeText(parsed.body)}</div>
+      )}
+    </div>
+  );
 }
 
 /** 会话压缩摘要分割卡片组件（区分自动换窗摘要与手动 /compact 压缩） */
@@ -1491,6 +1537,9 @@ export const ChatStage: React.FC = () => {
   const visibleSession = useRef(activeDraftSessionId);
   visibleSession.current = activeDraftSessionId;
   const [inputText, setInputText] = useComposerText(activeDraftSessionId);
+  const replyQuotes = useComposerQuotes(activeDraftSessionId);
+  const hasReplyQuotes = replyQuotes.length > 0;
+  const hasComposerContent = Boolean(inputText.trim() || hasReplyQuotes || attachments.length > 0);
   const [scenePopoverOpen, setScenePopoverOpen] = useState(false);
   const [harnessPopoverOpen, setHarnessPopoverOpen] = useState(false);
   const [sessionHandoffOptions, setSessionHandoffOptions] = useState<SessionHandoffOption[] | null>(null);
@@ -1545,7 +1594,7 @@ export const ChatStage: React.FC = () => {
   };
   const [copiedUserEntryId, setCopiedUserEntryId] = useState<string | null>(null);
   const [editingMessageMeta, setEditingMessageMeta] = useState<{ entryId: string; preview: string } | null>(null);
-  const [draftBeforeEdit, setDraftBeforeEdit] = useState<string | null>(null);
+  const [draftBeforeEdit, setDraftBeforeEdit] = useState<ComposerEditDraft | null>(null);
   const [orchestrateBarOpen, setOrchestrateBarOpen] = useState(false);
   const [compactConfirmOpen, setCompactConfirmOpen] = useState(false);
   const [orchestrateMode, setOrchestrateMode] = useState<WorkflowRunMode>("full");
@@ -1715,26 +1764,52 @@ export const ChatStage: React.FC = () => {
   const modelSearchInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  /** 把 Agent 回复选区写入当前会话草稿，并等输入框刷新后定位到追问位置。 */
+  /** 把 Agent 回复选区加入当前会话的引用卡片，并聚焦输入框继续写追问。 */
   const quoteReplyToComposer = useCallback((selectedText: string) => {
     const sessionId = activeDraftSessionId;
     const key = draftKeyForSession(sessionId);
-    const result = appendMessageQuote(composerTextStore.getText(key), selectedText);
-    if (!result.inserted) {
-      pushToast("当前草稿接近 20,000 字上限，未加入回复引用", "error");
+    const currentText = composerTextStore.getText(key);
+    const fit = fitComposerReplyQuote(currentText, composerTextStore.getQuotes(key), selectedText);
+    if (!fit.inserted) {
+      if (fit.reason === "quote-limit") {
+        pushToast("一条消息最多引用 4 段回复，可先移除一条再添加", "info");
+      } else if (fit.reason === "empty") {
+        pushToast("没有可引用的选区内容", "info");
+      } else {
+        pushToast("当前草稿接近 20,000 字上限，未加入回复引用", "error");
+      }
       return;
     }
-    composerTextStore.setText(key, result.text);
-    pushToast(result.truncated ? "已引用 Agent 回复（内容已按长度截断），可继续输入追问" : "已引用 Agent 回复，可继续输入追问");
+    const added = composerTextStore.addQuote(key, {
+      id: createReplyQuoteId(),
+      text: fit.text,
+      truncated: fit.truncated
+    });
+    if (!added) {
+      pushToast("未加入回复引用，请重试", "error");
+      return;
+    }
+    pushToast(
+      fit.truncated
+        ? "已加入引用卡片（内容已按长度截断），可继续输入追问"
+        : "已加入引用卡片，可继续输入追问"
+    );
     window.requestAnimationFrame(() => {
       if (visibleSession.current !== sessionId) return;
       const textarea = textareaRef.current;
       if (!textarea) return;
       textarea.focus({ preventScroll: true });
-      textarea.setSelectionRange(result.text.length, result.text.length);
+      textarea.setSelectionRange(currentText.length, currentText.length);
       textarea.scrollTop = textarea.scrollHeight;
     });
   }, [activeDraftSessionId, pushToast]);
+
+  const removeReplyQuote = useCallback((quoteId: string) => {
+    const key = draftKeyForSession(activeDraftSessionId);
+    if (composerTextStore.removeQuote(key, quoteId)) {
+      window.requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
+    }
+  }, [activeDraftSessionId]);
 
   /** 切换会话时重置用户消息编辑提示与草稿暂存，并清理复制定时器 */
   useEffect(() => {
@@ -2167,6 +2242,7 @@ export const ChatStage: React.FC = () => {
 
   /** 执行一级斜杠命令 */
   const executeSlashCommand = (cmdId: SlashCommandId) => {
+    composerTextStore.setQuotes(draftKeyForSession(activeDraftSessionId), []);
     if (cmdId === "/orchestrate") {
       setInputText("");
       setSlashSubView(null);
@@ -2207,6 +2283,7 @@ export const ChatStage: React.FC = () => {
   const handlePickSlashSkill = (skill: ExtensionSkill) => {
     setSelectedSkillId(skill.id);
     setInputText("");
+    composerTextStore.setQuotes(draftKeyForSession(activeDraftSessionId), []);
     setSlashSubView(null);
     setSlashDismissed(false);
     setSlashActiveIndex(0);
@@ -2249,7 +2326,7 @@ export const ChatStage: React.FC = () => {
     !editingMessageMeta &&
     !hasAttachments &&
     !selectedSkillId &&
-    Boolean(inputText.trim()) &&
+    Boolean(inputText.trim() || hasReplyQuotes) &&
     !inputText.trim().startsWith("/");
   const canGuide = guidanceReady && steeringSupported;
 
@@ -2261,14 +2338,20 @@ export const ChatStage: React.FC = () => {
       return;
     }
     if (!guidanceReady) return;
-    const content = inputText.trim();
+    const content = composeMessageWithQuotes(inputText, replyQuotes);
+    const restoredText = inputText;
+    const restoredQuotes = [...replyQuotes];
     const draftKey = draftKeyForSession(activeDraftSessionId);
     setGuiding(true);
     composerTextStore.clear(draftKey);
     setInputText("");
     setSlashSubView(null);
     setSlashDismissed(false);
-    const result = await sendGuidance(content, { restoreTextOnFailure: true });
+    const result = await sendGuidance(content, {
+      restoreTextOnFailure: true,
+      restoreText: restoredText,
+      restoreQuotes: restoredQuotes
+    });
     if (result) {
       if (result.mode === "queued") {
         pushToast("当前引擎不支持中途引导，已加入下一轮队列", "info");
@@ -2288,6 +2371,7 @@ export const ChatStage: React.FC = () => {
     if (cmdMatch.matched) {
       if (!cmdMatch.prompt && orchestrateMode !== "review_only") {
         setInputText("");
+        composerTextStore.setQuotes(draftKeyForSession(activeDraftSessionId), []);
         setSlashSubView(null);
         setSlashDismissed(false);
         setOrchestrateBarOpen(true);
@@ -2295,12 +2379,12 @@ export const ChatStage: React.FC = () => {
         textareaRef.current?.focus();
         return;
       }
-      await launchOrchestration(cmdMatch.prompt, orchestrateMode);
+      await launchOrchestration(composeMessageWithQuotes(cmdMatch.prompt, replyQuotes), orchestrateMode);
       return;
     }
 
     if (orchestrateBarOpen) {
-      await launchOrchestration(inputText, orchestrateMode);
+      await launchOrchestration(composeMessageWithQuotes(inputText, replyQuotes), orchestrateMode);
       return;
     }
 
@@ -2312,10 +2396,12 @@ export const ChatStage: React.FC = () => {
       pushToast("存在上传失败的附件，请先重试或移除", "error");
       return;
     }
-    if (!inputText.trim() && !hasAttachments) return;
+    if (!inputText.trim() && !hasReplyQuotes && !hasAttachments) return;
     setSending(true);
     const draftKey = draftKeyForSession(activeDraftSessionId);
-    const content = inputText;
+    const restoredText = inputText;
+    const restoredQuotes = [...replyQuotes];
+    const content = composeMessageWithQuotes(inputText, restoredQuotes);
     const prevEditingMeta = editingMessageMeta;
     const prevDraft = draftBeforeEdit;
     composerTextStore.clear(draftKey);
@@ -2323,7 +2409,12 @@ export const ChatStage: React.FC = () => {
     setDraftBeforeEdit(null);
     setSlashSubView(null);
     setSlashDismissed(false);
-    const ok = await sendMessage(content, { restoreTextOnFailure: true, queue: shouldQueue });
+    const ok = await sendMessage(content, {
+      restoreTextOnFailure: true,
+      restoreText: restoredText,
+      restoreQuotes: restoredQuotes,
+      queue: shouldQueue
+    });
     if (ok && preservePausedQueue) {
       pushToast("已单独发送这条，原暂停队列保持不变", "info");
     }
@@ -2355,9 +2446,22 @@ export const ChatStage: React.FC = () => {
   /** 将历史用户消息回填至底部输入框，支持就地修改后作为新指令发送 */
   const handleEditUserMessage = (entry: ChatEntry) => {
     if (!editingMessageMeta) {
-      setDraftBeforeEdit(inputText.trim() ? inputText : null);
+      setDraftBeforeEdit({
+        text: inputText,
+        quotes: [...replyQuotes]
+      });
     }
-    setInputText(entry.content);
+    const parsed = parseMessageQuoteBlocks(entry.content);
+    const draftKey = draftKeyForSession(activeDraftSessionId);
+    setInputText(parsed.body);
+    composerTextStore.setQuotes(
+      draftKey,
+      parsed.quotes.map((quote) => ({
+        id: createReplyQuoteId(),
+        text: quote.text,
+        truncated: quote.truncated
+      }))
+    );
     if (entry.attachments && entry.attachments.length > 0) {
       const restoredDrafts: DraftAttachment[] = entry.attachments.map((att) => ({
         ...att,
@@ -2402,7 +2506,12 @@ export const ChatStage: React.FC = () => {
   /** 取消编辑历史消息并按需恢复原有草稿 */
   const handleCancelEditMessage = () => {
     if (!editingMessageMeta) return;
-    setInputText(draftBeforeEdit ?? "");
+    const previous = draftBeforeEdit;
+    setInputText(previous?.text ?? "");
+    composerTextStore.setQuotes(
+      draftKeyForSession(activeDraftSessionId),
+      previous?.quotes ?? []
+    );
     setEditingMessageMeta(null);
     setDraftBeforeEdit(null);
     setSlashDismissed(false);
@@ -2572,7 +2681,7 @@ export const ChatStage: React.FC = () => {
 
   const starters = activeWorkspace?.kind === "personal" ? personalStarters : projectStarters;
   const empty = !loadingSessionData && !timelineItems.length && !orphanTasks.length && !orphanApprovals.length && !isStreaming;
-  const welcome = empty && !orchestrateBarOpen && !preflightBlocker && !hasAttachments;
+  const welcome = empty && !orchestrateBarOpen && !preflightBlocker && !hasAttachments && !hasReplyQuotes;
   const needsModel = runtimeStatus === "online" && activeHarness === "creaone-native" && !selectedModelMeta;
   const handleSubmit = () => {
     if (runtimeStatus !== "online" || loadingSessionData) return;
@@ -2627,7 +2736,7 @@ export const ChatStage: React.FC = () => {
             </div>
           )}
           <div className="msg-user">
-            <div>{renderInlineCodeText(entry.content)}</div>
+            <UserMessageContent content={entry.content} />
             <MessageAttachments
               attachments={entry.attachments}
               attachedFiles={entry.attachedFiles}
@@ -3093,7 +3202,7 @@ export const ChatStage: React.FC = () => {
                     hasActiveWorkflow ||
                     (orchestrateMode !== "review_only" && !inputText.trim())
                   }
-                  onClick={() => void launchOrchestration(inputText, orchestrateMode)}
+                  onClick={() => void launchOrchestration(composeMessageWithQuotes(inputText, replyQuotes), orchestrateMode)}
                 >
                   {orchestrating ? "预检中…" : "⚡ 发起闭环编排"}
                 </button>
@@ -3143,6 +3252,39 @@ export const ChatStage: React.FC = () => {
                   ✕
                 </button>
               </span>
+            </div>
+          )}
+
+          {/* Agent 回复引用卡片：独立于正文，不把选区写成输入框里的原始 Markdown */}
+          {hasReplyQuotes && (
+            <div className="composer-quote-reveal">
+              <div className="composer-quote-reveal-inner">
+                <div className="composer-quotes" role="group" aria-label="已引用的 Agent 回复">
+                  {replyQuotes.map((quote, index) => (
+                    <div className="composer-quote-card" key={quote.id}>
+                      <span className="composer-quote-icon" aria-hidden="true">
+                        <Quote size={15} />
+                      </span>
+                      <div className="composer-quote-body">
+                        <div className="composer-quote-head">
+                          <span>引用 Agent 回复</span>
+                          {quote.truncated && <span className="composer-quote-badge">已截断</span>}
+                        </div>
+                        <p>{quote.text}</p>
+                      </div>
+                      <button
+                        type="button"
+                        className="composer-quote-remove"
+                        aria-label={`移除第 ${index + 1} 条引用`}
+                        title="移除引用"
+                        onClick={() => removeReplyQuote(quote.id)}
+                      >
+                        <X size={14} aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
           )}
 
@@ -4017,7 +4159,7 @@ export const ChatStage: React.FC = () => {
                     : <Square size={12} fill="currentColor" />} {isStopping ? "正在停止" : "停止"}
                 </button>
               )}
-              {(!isStreaming || (shouldQueue && (inputText.trim() || hasAttachments))) && (
+              {(!isStreaming || (shouldQueue && hasComposerContent)) && (
                 <button
                   type="button"
                   className="send-btn"
@@ -4031,7 +4173,7 @@ export const ChatStage: React.FC = () => {
                     hasUploadingAttachments ||
                     (orchestrateBarOpen
                       ? orchestrateMode !== "review_only" && !inputText.trim()
-                      : !inputText.trim() && !hasAttachments)
+                      : !hasComposerContent)
                   }
                   onClick={handleSubmit}
                 >
@@ -4054,7 +4196,7 @@ export const ChatStage: React.FC = () => {
 
         {welcome && (
           <div className="task-starters" aria-label="任务示例">
-            {runtimeStatus === "online" && !needsModel && !inputText.trim() && !selectedSkill && starters.map(({ scene, icon: Icon, title, text }) => (
+            {runtimeStatus === "online" && !needsModel && !hasComposerContent && !selectedSkill && starters.map(({ scene, icon: Icon, title, text }) => (
               <button key={scene} title={text} onClick={() => {
                 if (scene !== activeScene) void switchScene(scene);
                 handleInputChange(text);

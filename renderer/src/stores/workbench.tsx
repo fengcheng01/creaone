@@ -147,7 +147,8 @@ import {
   draftKeyForSession,
   parseAttachmentDrafts,
   serializeAttachmentDrafts,
-  type AttachmentDraftMap
+  type AttachmentDraftMap,
+  type ComposerReplyQuote
 } from "../utils/composerDraft";
 import { clearTraySnapshot, patchTraySnapshot, readTraySnapshot } from "../utils/traySnapshot";
 import { composerTextStore } from "./composerDrafts";
@@ -528,9 +529,21 @@ export interface WorkbenchContextValue {
   editQueue: (sessionId: string, input: Input<"queueEdit">) => Promise<boolean>;
   sendGuidance: (
     content: string,
-    options?: { restoreTextOnFailure?: boolean }
+    options?: {
+      restoreTextOnFailure?: boolean;
+      restoreText?: string;
+      restoreQuotes?: readonly ComposerReplyQuote[];
+    }
   ) => Promise<GuidanceResult | null>;
-  sendMessage: (content: string, options?: { restoreTextOnFailure?: boolean; queue?: boolean }) => Promise<boolean>;
+  sendMessage: (
+    content: string,
+    options?: {
+      restoreTextOnFailure?: boolean;
+      restoreText?: string;
+      restoreQuotes?: readonly ComposerReplyQuote[];
+      queue?: boolean;
+    }
+  ) => Promise<boolean>;
   abortGeneration: () => Promise<void>;
   pendingApprovals: PendingApprovalRecord[];
   resolvingApprovalIds: Record<string, boolean>;
@@ -3632,7 +3645,11 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const sendGuidance = useCallback(
     async (
       rawContent: string,
-      options?: { restoreTextOnFailure?: boolean }
+      options?: {
+        restoreTextOnFailure?: boolean;
+        restoreText?: string;
+        restoreQuotes?: readonly ComposerReplyQuote[];
+      }
     ): Promise<GuidanceResult | null> => {
       const targetSessionId = activeSessionId;
       const targetTurnId = streamingTurnId;
@@ -3640,8 +3657,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const initialDraftKey = draftKeyForSession(targetSessionId);
       const restoreTextIfNeeded = () => {
         if (!options?.restoreTextOnFailure) return;
-        const newer = composerTextStore.getText(initialDraftKey);
-        composerTextStore.setText(initialDraftKey, [content, newer].filter(Boolean).join("\n"));
+        composerTextStore.restore(initialDraftKey, {
+          text: options.restoreText ?? (options.restoreQuotes?.length ? "" : content),
+          quotes: options.restoreQuotes
+        });
       };
       if (!targetSessionId || !targetTurnId || !content) {
         restoreTextIfNeeded();
@@ -3708,13 +3727,20 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const sendMessage = useCallback(
     async (
       rawContent: string,
-      options?: { restoreTextOnFailure?: boolean; queue?: boolean }
+      options?: {
+        restoreTextOnFailure?: boolean;
+        restoreText?: string;
+        restoreQuotes?: readonly ComposerReplyQuote[];
+        queue?: boolean;
+      }
     ): Promise<boolean> => {
       const initialDraftKey = draftKeyForSession(activeSessionIdRef.current);
       const restoreTextIfNeeded = (targetKey: string) => {
         if (options?.restoreTextOnFailure) {
-          const newer = composerTextStore.getText(targetKey);
-          composerTextStore.setText(targetKey, [rawContent, newer].filter(Boolean).join("\n"));
+          composerTextStore.restore(targetKey, {
+            text: options.restoreText ?? (options.restoreQuotes?.length ? "" : rawContent),
+            quotes: options.restoreQuotes
+          });
         }
       };
 

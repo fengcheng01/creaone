@@ -5,9 +5,15 @@ import {
   MAX_MESSAGE_QUOTE_CHARS,
   MESSAGE_QUOTE_FOLLOW_UP_RESERVE,
   appendMessageQuote,
+  composeMessageWithQuotes,
+  fitComposerReplyQuote,
   formatMessageQuote,
+  parseMessageQuoteBlocks,
 } from "../src/utils/messageQuote.ts";
-import { MAX_DRAFT_TEXT_LENGTH } from "../src/utils/composerDraft.ts";
+import {
+  MAX_COMPOSER_REPLY_QUOTES as DRAFT_MAX_COMPOSER_REPLY_QUOTES,
+  MAX_DRAFT_TEXT_LENGTH
+} from "../src/utils/composerDraft.ts";
 
 test("Agent 回复引用保留多行结构并统一换行", () => {
   const quote = formatMessageQuote("  第一行\r\n\r\n第二行\r\n  ");
@@ -100,16 +106,95 @@ test("多行短句按格式化后的长度保留最长可行前缀，不因首�
   assert.ok(rows.every(row => /^> [A-Z]$/u.test(row)), "截断应停在完整行边界");
 });
 
-test("回复正文已接入选区右键菜单并写回当前会话草稿", () => {
+test("结构化引用可组合多个摘录并保持正文和截断标记，解析后内容不变", () => {
+  const quotes = [
+    { id: "q1", text: "第一段\n\n含 > 引用", truncated: false },
+    { id: "q2", text: "第二段".repeat(20), truncated: true },
+  ];
+  const content = composeMessageWithQuotes("  请按这个方向继续修改  ", quotes);
+  assert.equal(
+    content,
+    [
+      "> 引用 Agent 回复",
+      ">",
+      "> 第一段",
+      ">",
+      "> 含 > 引用",
+      "",
+      "> 引用 Agent 回复",
+      ">",
+      `> ${"第二段".repeat(20)}`,
+      ">",
+      "> _（引用已按长度截断）_",
+      "",
+      "请按这个方向继续修改",
+    ].join("\n"),
+  );
+
+  const parsed = parseMessageQuoteBlocks(content);
+  assert.deepEqual(parsed.quotes, [
+    { text: "第一段\n\n含 > 引用", truncated: false },
+    { text: "第二段".repeat(20), truncated: true },
+  ]);
+  assert.equal(parsed.body, "请按这个方向继续修改");
+});
+
+test("普通消息不改变正文，单独引用也可生成有效消息", () => {
+  assert.deepEqual(parseMessageQuoteBlocks("普通用户消息\n> 普通引用"), {
+    quotes: [],
+    body: "普通用户消息\n> 普通引用",
+  });
+  const quoteOnly = composeMessageWithQuotes("", [
+    { id: "q1", text: "只需要引用这段", truncated: false },
+  ]);
+  assert.deepEqual(parseMessageQuoteBlocks(quoteOnly), {
+    quotes: [{ text: "只需要引用这段", truncated: false }],
+    body: "",
+  });
+});
+
+test("结构化引用限制数量和总长度，并始终保留追问空间", () => {
+  const existing = Array.from({ length: DRAFT_MAX_COMPOSER_REPLY_QUOTES }, (_, index) => ({
+    text: `引用 ${index}`,
+    truncated: false,
+  }));
+  assert.equal(
+    fitComposerReplyQuote("", existing, "不能再加").reason,
+    "quote-limit",
+  );
+
+  const fitted = fitComposerReplyQuote("已有追问", [], "很长".repeat(5_000));
+  assert.equal(fitted.inserted, true);
+  assert.equal(fitted.truncated, true);
+  const composed = composeMessageWithQuotes("已有追问", [{
+    id: "fit",
+    text: fitted.text,
+    truncated: fitted.truncated,
+  }]);
+  assert.ok(composed.length <= MAX_DRAFT_TEXT_LENGTH - MESSAGE_QUOTE_FOLLOW_UP_RESERVE);
+
+  const nearlyFull = "字".repeat(MAX_DRAFT_TEXT_LENGTH - MESSAGE_QUOTE_FOLLOW_UP_RESERVE - 80);
+  const rejected = fitComposerReplyQuote(nearlyFull, [], "这段不应插入");
+  assert.equal(rejected.inserted, false);
+  assert.equal(rejected.reason, "draft-full");
+});
+
+test("回复正文以结构化卡片接入选区右键菜单、输入区和已发送消息", () => {
   const markdown = readFileSync(new URL("../src/components/MarkdownRenderer.tsx", import.meta.url), "utf8");
   const chat = readFileSync(new URL("../src/components/ChatStage.tsx", import.meta.url), "utf8");
+  const workbench = readFileSync(new URL("../src/stores/workbench.tsx", import.meta.url), "utf8");
   assert.match(markdown, /onContextMenu=\{event =>/u);
   assert.match(markdown, /body\.current\.contains\(range\.startContainer\)/u);
   assert.match(markdown, /range\.cloneContents\(\)/u);
   assert.match(markdown, /quoteIgnoredSelector = "\.answer-outline, \.md-code-head"/u);
   assert.match(markdown, /role="menu"[\s\S]*aria-label="引用到对话"/u);
   assert.match(markdown, /event\.key === "Escape"[\s\S]*close\(true\)/u);
-  assert.match(chat, /appendMessageQuote\(composerTextStore\.getText\(key\), selectedText\)/u);
-  assert.match(chat, /textarea\.setSelectionRange\(result\.text\.length, result\.text\.length\)/u);
+  assert.match(chat, /fitComposerReplyQuote\(currentText, composerTextStore\.getQuotes\(key\), selectedText\)/u);
+  assert.match(chat, /composerTextStore\.addQuote\(key,[\s\S]*truncated: fit\.truncated/u);
+  assert.match(chat, /className="composer-quote-card"/u);
+  assert.match(chat, /className="msg-user-quote"/u);
+  assert.match(chat, /restoreText: restoredText,\s*restoreQuotes: restoredQuotes/u);
+  assert.doesNotMatch(chat, /appendMessageQuote/u);
   assert.match(chat, /onQuoteReply=\{quoteReplyToComposer\}/u);
+  assert.match(workbench, /composerTextStore\.restore\(targetKey,[\s\S]*?quotes: options\.restoreQuotes/u);
 });

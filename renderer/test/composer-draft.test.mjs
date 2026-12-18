@@ -6,6 +6,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   COMPOSER_TEXT_STORAGE_KEY,
+  MAX_COMPOSER_REPLY_QUOTES,
+  MAX_DRAFT_QUOTE_CHARS,
   MAX_DRAFT_SESSIONS,
   MAX_DRAFT_TEXT_LENGTH,
   NEW_SESSION_DRAFT_KEY,
@@ -69,6 +71,43 @@ test("serializeTextDrafts / parseTextDrafts 容错解析、截断超长文本并
   assert.equal(keys.length, MAX_DRAFT_SESSIONS);
   assert.equal(parsedMany[`sess-${MAX_DRAFT_SESSIONS + 9}`].text, `msg-${MAX_DRAFT_SESSIONS + 9}`);
   assert.equal("sess-0" in parsedMany, false);
+});
+
+test("旧草稿无需迁移即可读取，引用卡片可单独持久化并限制数量和长度", () => {
+  const legacy = parseTextDrafts(JSON.stringify({
+    legacy: { text: "旧版正文", updatedAt: 10 }
+  }));
+  assert.equal(legacy.legacy.text, "旧版正文");
+  assert.equal(legacy.legacy.quotes, undefined);
+
+  const overlong = "引用😀".repeat(MAX_DRAFT_QUOTE_CHARS);
+  const drafts = {
+    quoted: {
+      text: "",
+      updatedAt: 20,
+      quotes: [
+        { id: "same", text: "第一段\r\n第二行", truncated: false },
+        { id: "same", text: "重复 ID 应丢弃", truncated: false },
+        { id: "long", text: overlong, truncated: false },
+        ...Array.from({ length: MAX_COMPOSER_REPLY_QUOTES + 2 }, (_, index) => ({
+          id: `extra-${index}`,
+          text: `补充 ${index}`,
+          truncated: false
+        }))
+      ]
+    }
+  };
+  const parsed = parseTextDrafts(serializeTextDrafts(drafts));
+  assert.equal(parsed.quoted.text, "");
+  assert.equal(parsed.quoted.quotes.length, MAX_COMPOSER_REPLY_QUOTES);
+  assert.deepEqual(parsed.quoted.quotes[0], {
+    id: "same",
+    text: "第一段\n第二行",
+    truncated: false
+  });
+  assert.equal(parsed.quoted.quotes[1].id, "long");
+  assert.equal(parsed.quoted.quotes[1].text.length <= MAX_DRAFT_QUOTE_CHARS, true);
+  assert.equal(parsed.quoted.quotes[1].truncated, true);
 });
 
 test("serializeAttachmentDrafts / parseAttachmentDrafts 仅持久化 ready 元数据并剔除 previewUrl 与非就绪项", () => {
@@ -234,4 +273,44 @@ test("createComposerTextStore 支持按会话隔离订阅、迁移、清理、�
   safeStore.setText("sess-x", "不受存储异常影响");
   safeStore.flush();
   assert.equal(safeStore.getText("sess-x"), "不受存储异常影响");
+});
+
+test("回复引用与正文保持同键生命周期，迁移和失败恢复都不会丢掉卡片", () => {
+  const storage = makeMemoryStorage();
+  const store = createComposerTextStore({ storage, debounceMs: 10 });
+  const first = { id: "quote-1", text: "需要保留的后端结论", truncated: false };
+  const second = { id: "quote-2", text: "最新要求", truncated: true };
+
+  assert.equal(store.addQuote("sess-a", first), true);
+  assert.equal(store.getText("sess-a"), "");
+  assert.deepEqual(store.getQuotes("sess-a"), [first]);
+
+  store.setText("sess-a", "请解释");
+  assert.deepEqual(store.getQuotes("sess-a"), [first]);
+  store.setText("sess-a", "");
+  assert.deepEqual(store.getQuotes("sess-a"), [first], "清空正文不应删除独立引用");
+
+  store.restore("sess-a", {
+    text: "原追问",
+    quotes: [second]
+  });
+  assert.equal(store.getText("sess-a"), "原追问");
+  assert.deepEqual(store.getQuotes("sess-a").map(quote => quote.id), ["quote-2", "quote-1"]);
+
+  store.move("sess-a", "sess-b");
+  assert.deepEqual(store.getQuotes("sess-a"), []);
+  assert.equal(store.getText("sess-b"), "原追问");
+  assert.equal(store.getQuotes("sess-b").length, 2);
+
+  store.flush();
+  const rehydrated = createComposerTextStore({ storage, debounceMs: 10 });
+  assert.equal(rehydrated.getText("sess-b"), "原追问");
+  assert.deepEqual(rehydrated.getQuotes("sess-b").map(quote => quote.id), ["quote-2", "quote-1"]);
+
+  assert.equal(rehydrated.removeQuote("sess-b", "quote-2"), true);
+  assert.equal(rehydrated.removeQuote("sess-b", "quote-1"), true);
+  assert.equal(rehydrated.getText("sess-b"), "原追问");
+  rehydrated.setText("sess-b", "");
+  rehydrated.flush();
+  assert.equal(storage.getItem(COMPOSER_TEXT_STORAGE_KEY), null);
 });
