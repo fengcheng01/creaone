@@ -39,6 +39,9 @@ const FOLLOW_UP_GAP = "\n\n";
 const MIN_APPEND_SPACE = 120;
 const MESSAGE_QUOTE_TITLE = "> 引用 Agent 回复";
 const MESSAGE_QUOTE_TRUNCATED_LINE = "> _（引用已按长度截断）_";
+const MESSAGE_QUOTE_LEGACY_MARKER = MESSAGE_QUOTE_TRUNCATED_LINE.slice(2);
+const MESSAGE_QUOTE_METADATA = "<!-- creaone-quote:truncated:v1 引用已按长度截断 -->";
+const MESSAGE_QUOTE_METADATA_LINE = `> ${MESSAGE_QUOTE_METADATA}`;
 
 function normalizeSelection(text: string): string {
   return text.replace(/\r\n?/gu, "\n").trim();
@@ -54,6 +57,52 @@ function safeSlice(text: string, end: number): string {
   return text.slice(0, safeEnd);
 }
 
+/**
+ * 新格式用独立元数据行说明截断，避免正文里恰好出现旧提示文字时被误删。
+ * 正文中本来就长得像元数据的行统一多转义一个反斜杠；解析时再还原一次。
+ */
+function isEscapableQuoteMarker(line: string) {
+  return [MESSAGE_QUOTE_METADATA, MESSAGE_QUOTE_LEGACY_MARKER].some(marker => {
+    if (!line.endsWith(marker)) return false;
+    const prefix = line.slice(0, -marker.length);
+    return prefix.length === 0 || /^\\+$/u.test(prefix);
+  });
+}
+
+function escapeQuoteLine(line: string) {
+  return isEscapableQuoteMarker(line) ? `\\${line}` : line;
+}
+
+function unescapeQuoteLine(line: string) {
+  return line.startsWith("\\") && isEscapableQuoteMarker(line) ? line.slice(1) : line;
+}
+
+function formatQuoteText(
+  normalized: string,
+  limit: number,
+  forceTruncated = false,
+): FormattedMessageQuote {
+  const truncated = forceTruncated || normalized.length > limit;
+  const sliced = normalized.length > limit ? safeSlice(normalized, limit) : normalized;
+  const snippet = truncated ? sliced.replace(/\n+$/u, "") : sliced;
+  const quoted = snippet
+    .split("\n")
+    .map(line => {
+      if (!line.trim()) return ">";
+      return `> ${escapeQuoteLine(line)}`;
+    })
+    .join("\n");
+  return {
+    text: [
+      MESSAGE_QUOTE_TITLE,
+      ...(truncated ? [MESSAGE_QUOTE_METADATA_LINE] : []),
+      ">",
+      quoted,
+    ].join("\n"),
+    truncated,
+  };
+}
+
 export function formatMessageQuote(
   selection: string,
   maxChars = MAX_MESSAGE_QUOTE_CHARS,
@@ -61,27 +110,14 @@ export function formatMessageQuote(
   const normalized = normalizeSelection(selection);
   if (!normalized) return { text: "", truncated: false };
   const limit = Math.max(0, Math.floor(maxChars));
-  const truncated = normalized.length > limit;
-  const snippet = truncated ? safeSlice(normalized, limit) : normalized;
-  const quoted = snippet
-    .split("\n")
-    .map(line => line.trim() ? `> ${line}` : ">")
-    .join("\n");
-  const text = [
-    "> 引用 Agent 回复",
-    ">",
-    quoted,
-    ...(truncated ? [">", "> _（引用已按长度截断）_"] : []),
-  ].join("\n");
-  return { text, truncated };
+  return formatQuoteText(normalized, limit);
 }
 
 /** 把输入框中的结构化引用还原为可存档的 Markdown 引用块。 */
 function formatComposerReplyQuote(quote: MessageQuoteBlock): string {
-  const formatted = formatMessageQuote(quote.text, MAX_MESSAGE_QUOTE_CHARS);
-  if (!formatted.text) return "";
-  if (!quote.truncated || formatted.truncated) return formatted.text;
-  return [formatted.text, ">", MESSAGE_QUOTE_TRUNCATED_LINE].join("\n");
+  const normalized = normalizeSelection(quote.text);
+  if (!normalized) return "";
+  return formatQuoteText(normalized, MAX_MESSAGE_QUOTE_CHARS, quote.truncated).text;
 }
 
 /** 把输入框里的引用卡片与追问正文组合成后端兼容的消息文本。 */
@@ -118,6 +154,13 @@ export function fitComposerReplyQuote(
   const separator = baseLength > 0 ? FOLLOW_UP_GAP.length : 0;
   if (maxComposedLength - baseLength - separator < MIN_APPEND_SPACE) {
     return { inserted: false, text: "", truncated: false, reason: "draft-full" };
+  }
+
+  const fullCandidate: MessageQuoteBlock = { text: normalized, truncated: false };
+  if (normalized.length <= limit &&
+      composeMessageWithQuotes(existingBody, [...existingQuotes, fullCandidate]).length <=
+        maxComposedLength) {
+    return { inserted: true, text: normalized, truncated: false };
   }
 
   const fits = (chars: number) => {
@@ -170,6 +213,11 @@ export function parseMessageQuoteBlocks(content: string): ParsedMessageQuoteCont
   while (cursor < lines.length && lines[cursor].trim().length === 0) cursor += 1;
   while (cursor < lines.length && lines[cursor].trim() === MESSAGE_QUOTE_TITLE) {
     cursor += 1;
+    let truncated = false;
+    if (cursor < lines.length && lines[cursor].trim() === MESSAGE_QUOTE_METADATA_LINE) {
+      truncated = true;
+      cursor += 1;
+    }
     if (cursor < lines.length && lines[cursor].trim() === ">") cursor += 1;
     const quotedLines: string[] = [];
     while (cursor < lines.length && lines[cursor].startsWith(">")) {
@@ -178,13 +226,14 @@ export function parseMessageQuoteBlocks(content: string): ParsedMessageQuoteCont
       cursor += 1;
     }
     while (quotedLines.at(-1) === "") quotedLines.pop();
-    let truncated = false;
-    if (quotedLines.at(-1) === MESSAGE_QUOTE_TRUNCATED_LINE.slice(2)) {
+    if (!truncated && quotedLines.length >= 2 &&
+        quotedLines.at(-2) === "" &&
+        quotedLines.at(-1) === MESSAGE_QUOTE_LEGACY_MARKER) {
       truncated = true;
       quotedLines.pop();
       while (quotedLines.at(-1) === "") quotedLines.pop();
     }
-    const text = quotedLines.join("\n").trim();
+    const text = quotedLines.map(unescapeQuoteLine).join("\n").trim();
     if (!text) break;
     quotes.push({ text, truncated });
 

@@ -34,6 +34,11 @@ export interface HarnessTurnSourceEvidence {
 
 export interface HarnessExternalSessionSource {
   harnessId: ExternalSessionHarness;
+  /**
+   * 仅当任意历史正文或顺序变化都会改变 sourceRevision 时才设为 true。
+   * 默认 false，同步和续接会核对完整历史，不能只相信元数据版本号。
+   */
+  sourceRevisionCoversHistory?: boolean;
   list(
     config: UpdateHarnessConfigInput,
     options: { query?: string; cursor?: string; limit: number },

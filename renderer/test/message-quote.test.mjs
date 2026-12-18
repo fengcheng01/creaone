@@ -100,7 +100,9 @@ test("多行短句按格式化后的长度保留最长可行前缀，不因首�
   assert.ok(appended.text.length <= MAX_DRAFT_TEXT_LENGTH - MESSAGE_QUOTE_FOLLOW_UP_RESERVE);
   assert.match(appended.text, /> [A-Z]\n> [A-Z]/u);
   assert.match(appended.text, /引用已按长度截断/u);
-  const quotedBody = appended.text.split("> 引用 Agent 回复\n>\n")[1]?.split("\n>\n> _（引用已按长度截断）_")[0] ?? "";
+  const quotedBody = appended.text.split(
+    "> 引用 Agent 回复\n> <!-- creaone-quote:truncated:v1 引用已按长度截断 -->\n>\n",
+  )[1]?.split("\n\n")[0] ?? "";
   const rows = quotedBody.split("\n");
   assert.ok(rows.length > 100, `应保留大量完整短行，实际 ${rows.length}`);
   assert.ok(rows.every(row => /^> [A-Z]$/u.test(row)), "截断应停在完整行边界");
@@ -122,10 +124,9 @@ test("结构化引用可组合多个摘录并保持正文和截断标记，解�
       "> 含 > 引用",
       "",
       "> 引用 Agent 回复",
+      "> <!-- creaone-quote:truncated:v1 引用已按长度截断 -->",
       ">",
       `> ${"第二段".repeat(20)}`,
-      ">",
-      "> _（引用已按长度截断）_",
       "",
       "请按这个方向继续修改",
     ].join("\n"),
@@ -137,6 +138,70 @@ test("结构化引用可组合多个摘录并保持正文和截断标记，解�
     { text: "第二段".repeat(20), truncated: true },
   ]);
   assert.equal(parsed.body, "请按这个方向继续修改");
+});
+
+test("引用刚好完整放得下时不截断，差一个字符才进入截断分支", () => {
+  const selection = "a".repeat(500);
+  const exact = fitComposerReplyQuote("字".repeat(18_968), [], selection);
+  assert.equal(exact.inserted, true);
+  assert.equal(exact.truncated, false);
+  assert.equal(exact.text, selection);
+  assert.equal(
+    composeMessageWithQuotes("字".repeat(18_968), [{
+      text: exact.text,
+      truncated: exact.truncated,
+    }]).length,
+    MAX_DRAFT_TEXT_LENGTH - MESSAGE_QUOTE_FOLLOW_UP_RESERVE,
+  );
+
+  const oneShort = fitComposerReplyQuote("字".repeat(18_969), [], selection);
+  assert.equal(oneShort.inserted, true);
+  assert.equal(oneShort.truncated, true);
+  assert.ok(oneShort.text.length < selection.length);
+
+  const emoji = fitComposerReplyQuote("字".repeat(18_968), [], "a".repeat(498) + "😀😀");
+  assert.equal(emoji.inserted, true);
+  assert.equal(emoji.truncated, true);
+  assert.equal(/[\uD800-\uDFFF]$/u.test(emoji.text), false);
+});
+
+test("原文明写截断提示时仍保留，编辑重发不会改变正文和截断状态", () => {
+  const original = "第一段\n_（引用已按长度截断）_";
+  const content = composeMessageWithQuotes("请看这里", [{
+    text: original,
+    truncated: false,
+  }]);
+  const parsed = parseMessageQuoteBlocks(content);
+  assert.deepEqual(parsed.quotes, [{ text: original, truncated: false }]);
+  assert.equal(parsed.body, "请看这里");
+
+  const resent = composeMessageWithQuotes(parsed.body, parsed.quotes);
+  assert.deepEqual(parseMessageQuoteBlocks(resent), parsed);
+
+  const blankBeforeMarker = "第一段\n\n_（引用已按长度截断）_";
+  const blankContent = composeMessageWithQuotes("", [{
+    text: blankBeforeMarker,
+    truncated: false,
+  }]);
+  const blankParsed = parseMessageQuoteBlocks(blankContent);
+  assert.deepEqual(blankParsed.quotes, [{
+    text: blankBeforeMarker,
+    truncated: false,
+  }]);
+  assert.deepEqual(
+    parseMessageQuoteBlocks(composeMessageWithQuotes(blankParsed.body, blankParsed.quotes)),
+    blankParsed,
+  );
+
+  const metadataLike = "<!-- creaone-quote:truncated:v1 引用已按长度截断 -->";
+  const escaped = composeMessageWithQuotes("", [{
+    text: metadataLike,
+    truncated: false,
+  }]);
+  assert.deepEqual(parseMessageQuoteBlocks(escaped).quotes, [{
+    text: metadataLike,
+    truncated: false,
+  }]);
 });
 
 test("普通消息不改变正文，单独引用也可生成有效消息", () => {
