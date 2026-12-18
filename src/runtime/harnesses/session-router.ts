@@ -649,7 +649,6 @@ export class SessionRouter {
     let localUserEventId = '';
     const localTurn = () => ({
       userEventId: localUserEventId,
-      userContent: effectiveContent,
     });
     const runExternalTurn = (next: Session, local: ReturnType<typeof localTurn>) => this.runExternal(
       adapter, next, request, beforeTurn, afterTurn, synchronize,
@@ -793,7 +792,7 @@ export class SessionRouter {
     coveredByCheckpoint: (path: string) => boolean, active: Active,
     options: {
       selectedIds: string[]; declaredWrites: Set<string>;
-      localTurn: { userEventId: string; userContent: string };
+      localTurn: { userEventId: string };
       contextFallback?: { reason: HandoffFallbackReason; message: string };
     }) {
     const sessionId = session.id;
@@ -1013,6 +1012,7 @@ export class SessionRouter {
       if (completedSource) {
         const local = {
           ...options.localTurn,
+          ...(completedSource.userMessageId ? { userSourceMessageId: completedSource.userMessageId } : {}),
           ...(assistantEventId ? { assistantEventId, assistantContent: text } : {}),
         };
         this.store.recordExternalSessionTurn(sessionId, completedSource.messages,

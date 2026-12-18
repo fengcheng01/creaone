@@ -60,6 +60,8 @@ export interface HarnessExternalSessionSource {
   ): Promise<{
     summary: ExternalSessionSummary;
     messages: ExternalSessionMessage[];
+    /** 本次原生轮次最初的用户输入所对应的来源消息 ID。 */
+    userMessageId?: string;
     sourceRevision?: string;
   }>;
 }

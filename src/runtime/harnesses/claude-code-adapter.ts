@@ -200,9 +200,12 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
       const anchored = visible.some(message => known.has(message.id));
       const localIds = new Set(local.map(message => message.id));
       const hasForeignMessages = visible.some(message => !known.has(message.id) && !localIds.has(message.id));
+      const userMessageId = input.evidence.messages
+        ?.find(message => message.role === 'user' && localIds.has(message.id))?.id;
       return {
         summary: claudeSummary(info, identity.profileKey),
         messages: local,
+        ...(userMessageId ? { userMessageId } : {}),
         ...(evidence.size && allEvidenceFound && anchored && !hasForeignMessages
           ? { sourceRevision: claudeSourceRevision(info) } : {}),
       };

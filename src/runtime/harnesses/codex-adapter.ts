@@ -251,6 +251,7 @@ class CodexConnection {
     let latestTurn: Record<string, unknown> = {};
     let cursor: string | undefined;
     let targetFound = false;
+    let userMessageId = '';
     let anchored = false;
     let hasForeignMessages = false;
     // 目标轮次通常就在最近一页。若另一窗口恰好插入了新轮次，继续向前找到本次返回的原生
@@ -271,6 +272,7 @@ class CodexConnection {
         const entries = codexTurnMessages([turn], externalId);
         if (turnId === nativeTurnId) {
           targetFound = true;
+          userMessageId = entries.find(message => message.role === 'user')?.id ?? userMessageId;
           messages.push(...entries.filter(message => !known.has(message.id)));
         }
         for (const message of entries) {
@@ -284,6 +286,7 @@ class CodexConnection {
     return {
       summary: codexThreadSummary(thread, profileKey),
       messages,
+      ...(userMessageId ? { userMessageId } : {}),
       ...(targetFound && anchored && !hasForeignMessages
         ? { sourceRevision: codexSourceRevision(thread, latestTurn) } : {}),
     };

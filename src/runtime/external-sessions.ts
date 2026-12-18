@@ -33,6 +33,7 @@ export interface ExternalSessionContinuity {
 
 export interface ExternalSessionCompletedTurn {
   messages: ExternalSessionMessage[];
+  userMessageId?: string;
   sourceRevision?: string;
   sourceCwd?: string;
 }
@@ -118,10 +119,26 @@ export class ExternalSessions implements ExternalSessionContinuity {
         captured.summary.externalId !== imported.sourceExternalId) {
       throw new ApiError(40901, '来源会话标识不一致，已停止登记本次续聊');
     }
+    return this.completedTurn(imported, captured);
+  }
+
+  private completedTurn(
+    imported: NonNullable<ReturnType<Store['externalSessionImport']>>,
+    captured: {
+      summary: ExternalSessionSummary;
+      messages: ExternalSessionMessage[];
+      userMessageId?: string;
+      sourceRevision?: string;
+    },
+  ): ExternalSessionCompletedTurn | undefined {
     if (!captured.messages.length) return undefined;
+    const userMessageId = captured.userMessageId &&
+      captured.messages.some(message => message.role === 'user' && message.id === captured.userMessageId)
+      ? captured.userMessageId : undefined;
     const sourceCwd = canonicalOptional(captured.summary.cwd) ?? imported.sourceCwd;
     return {
       messages: captured.messages,
+      ...(userMessageId ? { userMessageId } : {}),
       ...(captured.sourceRevision ? { sourceRevision: captured.sourceRevision } : {}),
       ...(sourceCwd ? { sourceCwd } : {}),
     };
@@ -150,7 +167,10 @@ export class ExternalSessions implements ExternalSessionContinuity {
       if (!captured?.messages.length) {
         throw new ApiError(40901, '上一轮原线程消息尚未完整落盘，请稍后重新同步');
       }
-      this.store.recordExternalSessionTurn(sessionId, captured.messages, local,
+      this.store.recordExternalSessionTurn(sessionId, captured.messages, {
+        ...local,
+        ...(captured.userMessageId ? { userSourceMessageId: captured.userMessageId } : {}),
+      },
         captured.sourceRevision, captured.sourceCwd);
       this.store.deletePendingExternalSessionTurn(pending.id);
     }
@@ -481,12 +501,6 @@ export class ExternalSessions implements ExternalSessionContinuity {
     if (captured.summary.harnessId !== harnessId || captured.summary.externalId !== externalId) {
       throw new ApiError(40901, '来源会话标识不一致，已停止登记本次续聊');
     }
-    if (!captured.messages.length) return undefined;
-    const sourceCwd = canonicalOptional(captured.summary.cwd) ?? imported.sourceCwd;
-    return {
-      messages: captured.messages,
-      ...(captured.sourceRevision ? { sourceRevision: captured.sourceRevision } : {}),
-      ...(sourceCwd ? { sourceCwd } : {}),
-    };
+    return this.completedTurn(imported, captured);
   }
 }

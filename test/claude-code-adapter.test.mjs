@@ -116,6 +116,7 @@ test('Claude 会话发现和预览只调用只读 SDK，不启动 runner 或恢�
     ['u2', '继续处理'],
     ['a2', '处理完成'],
   ]);
+  assert.equal(captured.userMessageId, 'u2');
   assert.equal(captured.sourceRevision, undefined);
 });
 

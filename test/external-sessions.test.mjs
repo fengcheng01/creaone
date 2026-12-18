@@ -28,6 +28,7 @@ function createSource(cwd, initialMessages) {
     runCalls: 0,
     delivered: false,
     recordRunMessages: false,
+    promptPrefix: '',
     streamText: '已继续',
     replyText: '已继续',
     interleaveExternal: false,
@@ -103,9 +104,12 @@ function createSource(cwd, initialMessages) {
         const local = state.messages.filter(message => message.turnId === input.evidence.nativeTurnId);
         const localIds = new Set(local.map(message => message.id));
         const hasForeign = state.messages.some(message => !known.has(message.id) && !localIds.has(message.id));
+        const capturedMessages = local.map(({ turnId: _turnId, ...message }) => message);
+        const userMessageId = capturedMessages.find(message => message.role === 'user')?.id;
         return {
           summary: summary(),
-          messages: local.map(({ turnId: _turnId, ...message }) => message),
+          messages: capturedMessages,
+          ...(userMessageId ? { userMessageId } : {}),
           ...(local.length && !hasForeign ? { sourceRevision: state.revision } : {}),
         };
       },
@@ -130,7 +134,7 @@ function createSource(cwd, initialMessages) {
           {
             id: `local-${state.runCalls}-user`,
             role: 'user',
-            content: request.input.content,
+            content: [state.promptPrefix, request.input.content].filter(Boolean).join('\n\n'),
             createdAt: timestamp,
             turnId,
           },
@@ -412,6 +416,73 @@ test('续聊只登记本次原生轮次，回读前交错的另一窗口消息�
     event.type === 'user_message' && event.payload.content === '在 CreaOne 里续聊').length, 1);
   assert.equal(history.data.events.filter(event =>
     event.type === 'assistant_message' && event.payload.content === '已继续').length, 1);
+});
+
+test('续聊提问带系统前缀时仍按原生用户消息 ID 关联，后续同步只补外部新增', { timeout: 30000 }, async t => {
+  const prefix = 'Codex 系统提示\n\n只在当前线程生效的规则';
+  const { cwd, source, request } = await fixture(t, baseMessages, {
+    mutate(state) {
+      state.recordRunMessages = true;
+      state.promptPrefix = prefix;
+    },
+  });
+  const workspace = await request('/workspaces', 'POST', {
+    name: '带前缀续聊项目', kind: 'coding', rootPath: cwd,
+  });
+  assert.equal(workspace.code, 0, workspace.message);
+  const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+  const imported = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(imported.code, 0, imported.message);
+  const sessionId = imported.data.session.id;
+
+  const sent = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '在 CreaOne 里继续处理' });
+  assert.equal(sent.code, 0, sent.message);
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const history = await request(`/sessions/${sessionId}/history`);
+    if (source.state.captureCalls > 0 &&
+        history.data.events.some(event => event.type === 'turn_completed')) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(source.state.captureCalls, 1);
+  assert.ok(source.state.messages.some(message =>
+    message.turnId?.startsWith('turn-local-') && message.content === prefix + '\n\n在 CreaOne 里继续处理'));
+
+  source.state.messages.push({
+    id: 'external-after-local',
+    role: 'user',
+    content: '原 CLI 随后只新增这一条',
+    createdAt: '2026-12-17T12:00:00.000Z',
+    turnId: 'turn-external-after-local',
+  });
+  source.state.revision = 'revision-external-after-local';
+  source.state.updatedAt = '2026-12-17T12:00:00.000Z';
+
+  const synchronized = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(synchronized.code, 0, synchronized.message);
+  const history = await request(`/sessions/${sessionId}/history`);
+  const importedContents = history.data.events
+    .filter(event => event.payload.imported === true)
+    .map(event => event.payload.content);
+  assert.equal(synchronized.data.importedMessages, 1, JSON.stringify(importedContents));
+  assert.equal(synchronized.data.totalImported, 3);
+  assert.deepEqual(importedContents, [
+    '先检查项目',
+    '已经检查完成',
+    '原 CLI 随后只新增这一条',
+  ], JSON.stringify(importedContents));
+  assert.equal(history.data.events.filter(event =>
+    event.type === 'user_message' && event.payload.content === '在 CreaOne 里继续处理').length, 1);
+  assert.equal(history.data.events.some(event => event.payload.content?.includes(prefix)), false);
+
+  const repeated = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(repeated.code, 0, repeated.message);
+  assert.equal(repeated.data.importedMessages, 0);
 });
 
 test('原线程没有并发变化时推进到本次精确轮次版本，下一条可直接续聊', { timeout: 30000 }, async t => {

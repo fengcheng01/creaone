@@ -109,6 +109,7 @@ rl.on('line', line => {
       ['user', '旧问题'],
       ['assistant', '旧回答'],
     ]);
+    assert.equal(captured.userMessageId, captured.messages[0].id);
     assert.equal(captured.sourceRevision, undefined);
   } finally {
     await adapter.close();

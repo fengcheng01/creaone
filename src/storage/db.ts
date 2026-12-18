@@ -204,7 +204,7 @@ export interface ExternalSessionMessageRecord {
 }
 export interface ExternalSessionLocalTurn {
   userEventId: string;
-  userContent: string;
+  userSourceMessageId?: string;
   assistantEventId?: string;
   assistantContent?: string;
 }
@@ -586,7 +586,6 @@ export class Store extends DatabaseConnection {
     sourceCwd?: string,
   ) {
     const normalize = (value: string) => value.replace(/\r\n?/gu, '\n').trim();
-    const userContent = normalize(local.userContent);
     const assistantContent = normalize(local.assistantContent ?? '');
     const assistantMessages = messages.filter(message => message.role === 'assistant' && message.content.trim());
     const combinedAssistant = normalize(assistantMessages.map(message => message.content).join('\n\n'));
@@ -595,7 +594,9 @@ export class Store extends DatabaseConnection {
       combinedAssistant.startsWith(assistantContent);
     const mappedAssistantEvent = local.assistantEventId && assistantMessages.length &&
       (assistantComplete || assistantPartial) ? local.assistantEventId : undefined;
-    const userMatch = messages.find(message => message.role === 'user' && normalize(message.content) === userContent);
+    const userMatch = local.userSourceMessageId
+      ? messages.find(message => message.role === 'user' && message.id === local.userSourceMessageId)
+      : undefined;
     this.transaction(() => {
       for (const message of messages) {
         if (!message.id) continue;
