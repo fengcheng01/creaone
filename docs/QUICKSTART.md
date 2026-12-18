@@ -218,7 +218,7 @@ Codex、Claude Code 和支持 HTTP MCP 的 ACP 引擎无需切回内置，会通
 
 - 使用内置引擎时，引导会绑定当前轮次，在下一个安全工具节点注入。它不会打断正在生成的一段文字，也不会额外启动模型步骤。已接收的内容可在回复顶部「你的本轮补充」中查看。
 - Codex 在目标轮次确认接收输入后，通过 `turn/steer` 把引导送入当前轮。目标引擎尚未就绪时会提示稍后重试，不会提前记为已送达。
-- Claude Code 和 ACP 引擎当前不支持实时引导。提交后界面会明确提示已降级到下一轮队列，不会显示成已插入当前轮。
+- Claude Code、Pi Agent 和 ACP 引擎当前不支持实时引导。提交后界面会明确提示已降级到下一轮队列，不会显示成已插入当前轮。
 - 附件、指定技能、模型、推理设置、场景、权限或引擎变化仍按下一轮排队。内置引擎本轮直接结束、没有后续安全工具节点、触发审批或重启时，未接收的引导会保留在队列中，可以先「转为排队」再继续队列，也可以直接撤回。
 - 队列条会区分「待引导本轮」「将在本轮下个安全步骤注入」和「未送达」。普通排队指令继续支持编辑、调序、撤回和暂停。
 
@@ -257,9 +257,17 @@ Codex、Claude Code 和支持 HTTP MCP 的 ACP 引擎无需切回内置，会通
 
 ## 选择 Agent 引擎
 
-「设置 → Agent 引擎」列出内置引擎、Claude Code、Codex 以及通过 ACP 接入的 Agent。点「详情」可查看启动路径、连接状态和能力，设置默认模型。自定义 ACP 引擎还可修改启动命令、参数和环境变量。
+「设置 → Agent 引擎」列出内置引擎、Claude Code、Codex、Pi Agent 以及通过 ACP 接入的 Agent。点「详情」可查看启动路径、连接状态和能力，设置默认模型。自定义 ACP 引擎还可修改启动命令、参数和环境变量。
 
 「设置 → 权限与偏好」可指定新会话默认 Agent。自动选择会优先使用当前已就绪的外部 Agent，没有可用外部 Agent 时回退内置。点「新建会话」时会把最终选中的 Agent 直接保存到会话，因此创建后、发送首条消息时和重启后都保持一致；也可以在创建新对话后随时切换。
+
+### 使用 Pi Agent
+
+1. 打开「设置 → Agent 引擎 → Pi Agent」，点击安装。已安装 [Pi Coding Agent](https://pi.dev/) 时可直接重新检测，或填写本机可执行文件的绝对路径。手动安装可运行 `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`。本次使用 Pi 1.10.0 验证。
+2. 使用原生模型时，先在终端运行 `pi` 并通过 `/login` 登录，再回到引擎设置重新检测。模型名使用 `provider/model` 格式。使用共享模型时，在「设置 → 模型服务」配置供应商，再选择 Pi Agent 的默认共享模型或在会话模型菜单选择「CreaOne」分组。
+3. 在聊天输入框的引擎菜单选择 Pi Agent，或在编排角色中选择它。主会话在 CreaOne 本地保存独立的 Pi 会话文件，后续轮次自动续接。删除 CreaOne 会话时会清理所属 Pi 会话文件。编排 Worker 使用临时会话。
+
+接入使用 [Pi RPC](https://docs.pi.dev/latest/rpc)。CreaOne 在发送前检查审批扩展是否就绪。文件、目录、搜索和终端工具由宿主审批，只读 Worker 仅开放读取和搜索。当前禁用项目自动加载、其他扩展和 MCP，不提供办公工具、工作浏览器或外部 Pi 历史导入。运行中补充的消息排到下一轮。
 
 ### 导入并继续外部 Agent 会话
 
@@ -273,11 +281,11 @@ CreaOne 会保存最近一次探测结果与模型列表。重新打开应用时
 
 外部 Agent 的模型选择器会区分三种来源：「跟随 Agent 默认」由引擎每次启动时读取最新原生配置，检测到的模型名只用于展示；Codex 续接已有线程时会把当前默认模型显式传给原线程和新轮，避免沿用线程上次的模型。「固定原生模型」继续发送明确模型 ID，若模型已消失会提示重选；「使用 CreaOne 共享模型」不跟随原生配置变化。升级前无法判断来源的会话会保留原来的模型选择，可手动改为跟随默认。运行中的轮次不会因检测到新配置而中止；Codex 换进程前会等旧连接上的任务结束并释放线程写锁，再由新进程续接原线程。首版原生配置自动刷新覆盖 Claude Code、Codex 和 OpenCode；其他 ACP 引擎仍需从设置页重新检测。
 
-模型菜单中的「CreaOne」分组会直接读取「设置 → 模型服务」里已经保存的供应商，不需要再到 Agent 引擎设置中重复创建协议连接。Claude Code 可以直接使用 Anthropic 供应商，也可以使用 MiMo、DeepSeek 等 OpenAI Chat Completions 供应商，由宿主完成协议和流式工具调用转换；DeepSeek 思考模式返回的 `reasoning_content` 会映射为 Claude Code 的 thinking 块，并在下一轮工具结果请求中回传，不再在工具调用后的第二步丢失。Codex 自动使用 OpenAI Responses。旧网关需要单独指定协议地址时，才展开「高级兼容连接」。CC Switch、Agent 原生配置和 Magpie 仍保持各自的工作方式。
+模型菜单中的「CreaOne」分组会直接读取「设置 → 模型服务」里已经保存的供应商，不需要再到 Agent 引擎设置中重复创建协议连接。Claude Code 和 Pi Agent 可以直接使用 Anthropic 供应商，也可以使用 MiMo、DeepSeek 等 OpenAI Chat Completions 供应商，由宿主完成协议和流式工具调用转换；DeepSeek 思考模式返回的 `reasoning_content` 会映射为 Claude Code 的 thinking 块，并在下一轮工具结果请求中回传，不再在工具调用后的第二步丢失。Codex 自动使用 OpenAI Responses。旧网关需要单独指定协议地址时，才展开「高级兼容连接」。CC Switch、Agent 原生配置和 Magpie 仍保持各自的工作方式。
 
 点击「检查 Agent 更新」，核对每个外部 Agent 的 CLI 版本。发现更新时，名称下方显示「当前版本 → 新版本」。点击「一键升级」后，CreaOne 会再次检测实际运行的 CLI，确认它已达到目标版本。正在使用该引擎的任务结束后才能升级。CreaOne 应用自身和内置引擎通过「版本与更新」升级。
 
-- 通过 npm 全局安装的 Claude Code、Codex、DeepSeek Harness、OpenCode、MiMo Code 和 Qoder 会先核对 npm 全局目录。识别为 Homebrew 安装的 Claude Code、Codex 和 OpenCode 通过对应的 Homebrew 渠道升级。
+- 通过 npm 全局安装的 Claude Code、Codex、Pi Agent、DeepSeek Harness、OpenCode、MiMo Code 和 Qoder 会先核对 npm 全局目录。识别为 Homebrew 安装的 Claude Code、Codex 和 OpenCode 通过对应的 Homebrew 渠道升级。
 - Antigravity 使用官方平台版本清单和 `agy update`，Qoder 使用 `qoder update`。原生安装的 Claude Code 和 OpenCode 可使用自带更新命令。
 - ZCode 优先读取 `ZCODE_BIN` 指向的 CLI，然后查找 PATH 和桌面应用内置 CLI。该版本可能与桌面应用版本不同。请从原安装渠道更新 ZCode，「安装 ACP 桥接」仅安装用于连接的程序。
 - 自定义 ACP 引擎及无法确认升级渠道的安装需手动更新。「重新检测连接」会重新检查启动和登录状态。

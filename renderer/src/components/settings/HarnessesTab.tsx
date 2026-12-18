@@ -1,6 +1,6 @@
 /**
  * 设置中心「Agent 引擎」Tab
- * 展示 CreaOne 内置、Claude Code、Codex、内置 ACP（DeepSeek Harness / OpenCode / Antigravity / Qoder）与自定义本地 ACP 引擎的探测状态、版本号、认证状态与能力标签，
+ * 展示 CreaOne 内置、Claude Code、Codex、Pi Agent、内置 ACP（DeepSeek Harness / OpenCode / Antigravity / Qoder）与自定义本地 ACP 引擎的探测状态、版本号、认证状态与能力标签，
  * 支持内置 ACP 预设一键填表、新增/编辑/环境变量脱敏与增量更新、重新探测及二次确认删除自定义引擎。
  */
 
@@ -32,7 +32,7 @@ interface NewAcpFormState {
 const ACP_ID_PATTERN = /^acp-[a-z0-9][a-z0-9-]{1,40}$/;
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /** 支持一键安装的外部引擎（与后端 install.ts 白名单保持一致） */
-const INSTALLABLE_HARNESS_IDS = new Set(["claude-code", "codex", "deepseek-harness", "opencode", "mimo-code", "qoder", "qoder-cn", "zcode"]);
+const INSTALLABLE_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "deepseek-harness", "opencode", "mimo-code", "qoder", "qoder-cn", "zcode"]);
 
 /** 将参数输入文本解析为字符串数组（含换行按行拆分，单行按空白拆分） */
 function parseArgsInput(raw: string): string[] {
@@ -778,6 +778,10 @@ export const HarnessesTab: React.FC = () => {
                 </span>
               </div>
 
+              {h.id === "pi" && (
+                <p className="form-hint">使用 Pi 的 RPC 模式。可选择 CreaOne 共享模型，或先在终端运行 pi 登录。原生模型填写 provider/model，工具调用由 CreaOne 审批。</p>
+              )}
+
               {/* 外部引擎配置表单 */}
               {!isNative && (
                 <div className="harness-form-grid">
@@ -826,6 +830,7 @@ export const HarnessesTab: React.FC = () => {
                       value={draft.executablePath}
                       onChange={(e) => handleDraftFieldChange(h.id, "executablePath", e.target.value)}
                       placeholder={
+                        h.id === "pi" ? "例如 /usr/local/bin/pi 或 pi.cmd" :
                         h.id === "claude-code"
                           ? "例如 C:\\Users\\...\\npm\\claude.cmd 或 claude"
                           : h.id === "codex"

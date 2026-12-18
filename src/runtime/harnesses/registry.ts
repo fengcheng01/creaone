@@ -420,6 +420,7 @@ export class HarnessRegistry {
 const BUILTIN_COMMANDS: Record<string, string> = {
   'claude-code': 'claude',
   codex: 'codex',
+  pi: 'pi',
   'deepseek-harness': 'dsh',
   opencode: 'opencode',
   'mimo-code': 'mimo',

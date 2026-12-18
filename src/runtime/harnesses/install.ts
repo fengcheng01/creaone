@@ -19,6 +19,7 @@ function isWindowsAbsolutePath(value: string) {
 const installSpecs: Record<string, InstallSpec> = {
   'claude-code': { packages: ['@anthropic-ai/claude-code'], bin: 'claude', label: 'Claude Code' },
   codex: { packages: ['@openai/codex'], bin: 'codex', label: 'Codex' },
+  pi: { packages: ['@earendil-works/pi-coding-agent'], bin: 'pi', label: 'Pi Agent' },
   'deepseek-harness': { packages: ['@deepseek-ai/dsh'], bin: 'dsh', label: 'DeepSeek Harness' },
   opencode: { packages: ['opencode-ai'], bin: 'opencode', label: 'OpenCode' },
   'mimo-code': { packages: ['@mimo-ai/cli'], bin: 'mimo', label: 'MiMo Code' },

@@ -9,6 +9,7 @@ import type {
 const harnessProtocol: Partial<Record<HarnessId, AgentModelProtocol>> = {
   "claude-code": "anthropic-messages",
   codex: "openai-responses",
+  pi: "anthropic-messages",
 };
 
 const protocolLabels: Record<AgentModelProtocol, string> = {
@@ -147,13 +148,13 @@ export const AgentModelSharing: React.FC = () => {
     <section className="ext-card agent-model-sharing">
       <div className="ext-top">
         <div>
-          <strong>Claude Code / Codex 使用 CreaOne 模型</strong>
+          <strong>Claude Code / Codex / Pi Agent 使用 CreaOne 模型</strong>
           <span className="source-tag" style={{ marginLeft: 8 }}>密钥仅留在宿主</span>
         </div>
       </div>
       <div className="agent-model-sharing-note">
         直接使用「设置 → 模型服务」中已经配置并启用的供应商，不需要在这里重复创建连接。
-        MiMo、DeepSeek 等 Chat Completions 模型会自动转换为 Claude Code 可用的协议。
+        MiMo、DeepSeek 等 Chat Completions 模型会自动转换为 Claude Code 和 Pi Agent 可用的协议。
         原生配置和 Magpie 仍按原方式工作；每次运行使用独立短票据，结束后撤销。
       </div>
       <div className="agent-model-sharing-auto">
@@ -169,15 +170,16 @@ export const AgentModelSharing: React.FC = () => {
 
       <div className="agent-model-binding-grid">
         {(Object.keys(harnessProtocol) as HarnessId[]).map(id => {
+          const agentName = harnesses.find(item => item.id === id)?.name ?? id;
           const expected = harnessProtocol[id];
           const selection = bindings[id] ?? { connectionId: "", modelId: "" };
           const options = connections.filter(item => item.protocol === expected);
           const selected = options.find(item => item.id === selection.connectionId);
           return (
             <div className="agent-model-binding" key={id}>
-              <strong>{id === "codex" ? "Codex 默认模型来源" : "Claude Code 默认模型来源"}</strong>
+              <strong>{agentName} 默认模型来源</strong>
               <select
-                aria-label={(id === "codex" ? "Codex" : "Claude Code") + " 默认模型连接"}
+                aria-label={agentName + " 默认模型连接"}
                 value={selection.connectionId}
                 onChange={event => setBindings(prev => ({ ...prev, [id]: {
                   connectionId: event.target.value, modelId: ""
@@ -196,7 +198,7 @@ export const AgentModelSharing: React.FC = () => {
                 ))}
               </select>
               <select
-                aria-label={(id === "codex" ? "Codex" : "Claude Code") + " 默认共享模型"}
+                aria-label={agentName + " 默认共享模型"}
                 disabled={!selected}
                 value={selection.modelId}
                 onChange={event => setBindings(prev => ({ ...prev, [id]: { ...selection, modelId: event.target.value } }))}

@@ -99,6 +99,10 @@ export function nativeConfigRevision(id: HarnessId, env: NodeJS.ProcessEnv = pro
       ...references.flatMap(path => [path, stamp(path)]),
     ]);
   }
+  if (id === 'pi') {
+    const dir = resolve(env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), '.pi', 'agent'));
+    return digest(['pi', dir, ...['settings.json', 'models.json', 'auth.json'].map(file => stamp(join(dir, file)))]);
+  }
   if (id === 'opencode') {
     const files = openCodeConfigFiles(env);
     return digest([

@@ -62,6 +62,7 @@ import { EventStreams } from './event-stream.ts';
 import { ExternalSessions } from './external-sessions.ts';
 import { AcpAdapter, ACP_HARNESS_PRESETS, createBuiltinAcpHarnesses } from './harnesses/acp-adapter.ts';
 import { ClaudeCodeAdapter } from './harnesses/claude-code-adapter.ts';
+import { PiAdapter } from './harnesses/pi-adapter.ts';
 import { CodexAdapter } from './harnesses/codex-adapter.ts';
 import { NativeAdapter } from './harnesses/native-adapter.ts';
 import { HarnessRegistry } from './harnesses/registry.ts';
@@ -292,10 +293,11 @@ function subdirectories(path: string): string[] {
 export async function startRuntime({
   host, home = dataHome(), port = 0, appPath = process.cwd(), version = VERSION, projectActionExecutor, islandBridgePath,
   updateFetch,
-  externalHarnesses = [new ClaudeCodeAdapter(), new CodexAdapter(), ...createBuiltinAcpHarnesses()],
+  externalHarnesses,
 }: RuntimeOptions): Promise<Runtime> {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   home = realpathSync.native(home);
+  externalHarnesses ??= [new ClaudeCodeAdapter(), new CodexAdapter(), new PiAdapter(home), ...createBuiltinAcpHarnesses()];
   const store = new Store(home);
   const modelRelay = await startLocalModelRelay();
   const sharedModels = new SharedModelRouter(store, host, modelRelay);
@@ -373,7 +375,7 @@ export async function startRuntime({
     const sessions = new Set(store.sessions().map(session => session.id));
     attachments.sweep(30, id => sessions.has(id));
     // 删除会话时清理快照与导出目录是后来才补的：启动时清扫历史残留，只动会话已不存在的目录。
-    for (const kind of ['snapshots', 'exports', 'version-content']) {
+    for (const kind of ['snapshots', 'exports', 'version-content', 'pi-sessions']) {
       for (const name of subdirectories(join(home, kind))) {
         if (isPortablePathSegment(name) && !sessions.has(name)) removeSessionFiles(name);
       }
@@ -706,7 +708,7 @@ export async function startRuntime({
   /** 仅清理运行时目录下属于该会话的快照备份与导出文件。 */
   function removeSessionFiles(id: string) {
     if (!isPortablePathSegment(id)) return;
-    for (const kind of ['snapshots', 'exports', 'version-content']) {
+    for (const kind of ['snapshots', 'exports', 'version-content', 'pi-sessions']) {
       try {
         const directory = workspacePath(home, join(kind, id), true);
         if (fileInfo(directory)?.isDirectory()) rmSync(directory, { recursive: true, force: true });

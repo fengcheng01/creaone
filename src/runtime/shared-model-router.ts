@@ -14,12 +14,16 @@ import { probeSharedModel } from './shared-model-probe.ts';
 const supportedProtocols: Partial<Record<HarnessId, AgentModelProtocol>> = {
   'claude-code': 'anthropic-messages',
   codex: 'openai-responses',
+  pi: 'anthropic-messages',
 };
+
+function compatibleHarnesses(protocol: AgentModelProtocol): HarnessId[] {
+  return Object.keys(supportedProtocols).filter(id => supportedProtocols[id] === protocol);
+}
 
 type ResolvedAgentModelConnection = AgentModelConnection & {
   automatic?: boolean;
   upstreamProtocol: AgentModelProtocol;
-  automaticHarness?: HarnessId;
 };
 
 export interface SharedModelLease {
@@ -71,7 +75,7 @@ export class SharedModelRouter {
       const revision = createHash('sha256').update(JSON.stringify([
         'provider-model-connection', provider.id, provider.apiType, provider.baseUrl.replace(/\/+$/u, ''),
       ])).digest('hex').slice(0, 32);
-      // Claude Code 可直接使用 Anthropic，也可由本机转发器桥接 MiMo、DeepSeek 等 Chat Completions 供应商。
+      // Claude Code 和 Pi 可直接使用 Anthropic，也可由本机转发器桥接 MiMo、DeepSeek 等 Chat Completions 供应商。
       connections.push({
         id: `automatic:claude-code:${provider.id}`,
         providerId: provider.id,
@@ -82,7 +86,6 @@ export class SharedModelRouter {
         authMode,
         revision,
         automatic: true,
-        automaticHarness: 'claude-code',
       });
       // 只有 OpenAI 官方类型按 Responses 自动提供给 Codex；Chat 兼容供应商不能冒充 Responses。
       if (provider.apiType === 'openai') {
@@ -96,7 +99,6 @@ export class SharedModelRouter {
           authMode: 'bearer',
           revision,
           automatic: true,
-          automaticHarness: 'codex',
         });
       }
     }
@@ -118,13 +120,12 @@ export class SharedModelRouter {
     const automatic = this.automaticConnections().flatMap(connection => {
       try {
         const provider = this.store.provider(connection.providerId);
-        const { automaticHarness, ...publicConnection } = connection;
         return [{
-          ...publicConnection,
+          ...connection,
           providerName: provider.name,
           models: [...provider.models],
           hasApiKey: Boolean(provider.keyCipher),
-          supportedHarnesses: automaticHarness ? [automaticHarness] : [],
+          supportedHarnesses: compatibleHarnesses(connection.protocol),
           upstreamProtocol: connection.upstreamProtocol,
         }];
       } catch {
@@ -139,9 +140,7 @@ export class SharedModelRouter {
           providerName: provider.name,
           models: [...provider.models],
           hasApiKey: Boolean(provider.keyCipher),
-          supportedHarnesses: Object.entries(supportedProtocols)
-            .filter(([, protocol]) => protocol === connection.protocol)
-            .map(([harness]) => harness as HarnessId),
+          supportedHarnesses: compatibleHarnesses(connection.protocol),
           upstreamProtocol: connection.protocol,
         }];
       } catch {
@@ -318,7 +317,7 @@ export class SharedModelRouter {
     if (!connection) throw new ApiError(40401, 'Agent 模型连接不存在');
     const harness = connection.protocol === 'anthropic-messages' ? 'claude-code'
       : connection.protocol === 'openai-responses' ? 'codex' : undefined;
-    if (!harness) throw new ApiError(40001, '首版只支持 Claude Code 和 Codex 使用的协议连接');
+    if (!harness) throw new ApiError(40001, '仅支持 Anthropic Messages 和 OpenAI Responses 协议连接');
     const lease = await this.issue(harness, connectionId, modelId);
     try {
       return await probeSharedModel(lease, signal);

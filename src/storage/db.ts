@@ -447,14 +447,18 @@ export class Store extends DatabaseConnection {
     this.transaction(() => {
       const harnessId = input.harnessId ?? 'creaone-native';
       const tracksNativeConfig = harnessId === 'claude-code' || harnessId === 'codex' || harnessId === 'opencode';
+      const config: UpdateHarnessConfigInput | undefined = harnessId === NATIVE_HARNESS ? undefined : this.harnessConfig(harnessId);
+      const shared = config?.sharedConnectionId && config.sharedModelId
+        ? { providerId: config.sharedConnectionId, modelId: config.sharedModelId } : undefined;
       const modelSource = harnessId === NATIVE_HARNESS ? 'native'
+        : shared ? 'creaone'
         : tracksNativeConfig ? 'default'
-        : this.harnessConfig(harnessId)?.defaultModel ? 'native' : 'default';
+        : config?.defaultModel ? 'native' : 'default';
       this.run('INSERT INTO sessions(id,workspace_id,scene,permission_mode,title,title_auto,updated_at,active_harness,' +
-        'active_model_source) VALUES (?,?,?,?,?,?,?,?,?)',
+        'active_model_source,active_provider,active_model) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
         id, workspace.id, input.scene ?? (workspace.kind === 'coding' ? 'coding' : 'office'),
         input.permissionMode ?? this.agentConfig().defaultPermissionMode, input.title ?? DEFAULT_TITLE, Number(!input.title), timestamp,
-        harnessId, modelSource);
+        harnessId, modelSource, shared?.providerId ?? '', shared?.modelId ?? '');
       this.run('UPDATE workspaces SET last_opened_at=? WHERE id=?', timestamp, workspace.id);
     });
     return this.session(id);

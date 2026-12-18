@@ -115,6 +115,29 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
     checkedAt: ""
   },
   {
+    id: "pi",
+    name: "Pi Agent",
+    kind: "builtin",
+    available: false,
+    authenticated: false,
+    version: null,
+    executablePath: null,
+    configuredPath: "",
+    defaultModel: "",
+    reason: "正在检测本机 Pi Agent CLI 状态…",
+    models: [],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: false,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: false,
+      supportsSteering: false
+    },
+    checkedAt: ""
+  },
+  {
     id: "deepseek-harness",
     name: "DeepSeek Harness",
     kind: "acp",
@@ -519,7 +542,6 @@ export function resolveHarnessDisplayMeta(
       reason: found?.reason ?? null
     };
   }
-
   if (id === "qoder-cn") {
     return {
       id,

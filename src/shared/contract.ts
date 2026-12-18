@@ -236,7 +236,7 @@ export type ProjectActionTestStats = z.infer<typeof projectActionTestStatsSchema
 export type ProjectActionResult = z.infer<typeof projectActionResultSchema>;
 
 export const NATIVE_HARNESS = 'creaone-native';
-export type HarnessId = 'creaone-native' | 'claude-code' | 'codex' | 'deepseek-harness' | 'opencode' | 'mimo-code' | 'antigravity' | 'qoder' | 'qoder-cn' | (string & {});
+export type HarnessId = 'creaone-native' | 'claude-code' | 'codex' | 'pi' | 'deepseek-harness' | 'opencode' | 'mimo-code' | 'antigravity' | 'qoder' | 'qoder-cn' | (string & {});
 export type HandoffMode = 'resume' | 'full_handoff' | 'delta_handoff' | 'none';
 
 export interface SessionHandoffOption {

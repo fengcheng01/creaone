@@ -333,6 +333,9 @@ function toolInput(value: unknown): JsonObject {
 }
 
 function finishReason(value: unknown, hasTools: boolean) {
+  if (hasTools && value === 'length') {
+    throw new ModelProtocolBridgeError('模型输出达到长度限制，工具调用未完成，请缩短请求后重试', 502, 'api_error');
+  }
   if (!hasTools && (value === 'tool_calls' || value === 'function_call')) {
     throw new ModelProtocolBridgeError('模型服务声明了工具调用终态，但未返回完整工具调用', 502, 'api_error');
   }
@@ -345,10 +348,13 @@ function usageFromChat(value: unknown) {
   const usage = object(value);
   if (!usage) return { input_tokens: 0, output_tokens: 0 };
   const details = object(usage.prompt_tokens_details);
-  const cacheRead = positiveInteger(details?.cached_tokens) ??
+  // Chat 的 prompt_tokens 包含缓存命中，Messages 将命中部分单列。
+  const total = positiveInteger(usage.prompt_tokens) ?? positiveInteger(usage.input_tokens);
+  const reported = positiveInteger(details?.cached_tokens) ??
     positiveInteger(usage.prompt_cache_hit_tokens);
+  const cacheRead = reported === undefined ? undefined : Math.min(reported, total ?? reported);
   return {
-    input_tokens: positiveInteger(usage.prompt_tokens) ?? positiveInteger(usage.input_tokens) ?? 0,
+    input_tokens: total === undefined ? 0 : total - (cacheRead ?? 0),
     output_tokens: positiveInteger(usage.completion_tokens) ?? positiveInteger(usage.output_tokens) ?? 0,
     ...(cacheRead !== undefined ? { cache_read_input_tokens: cacheRead } : {}),
   };

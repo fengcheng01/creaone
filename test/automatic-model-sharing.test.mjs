@@ -82,6 +82,16 @@ test('模型服务供应商会自动提供给 Claude Code，不需要另建协�
   assert.equal(claude.some(connection => connection.providerId === 'magpie-router'), false);
   const xiaomiConnection = claude.find(connection => connection.providerId === xiaomi.id);
   assert.equal(xiaomiConnection.automatic, true);
+  assert.ok(xiaomiConnection.supportedHarnesses.includes('pi'));
+  assert.equal(shared.canUse('pi', xiaomiConnection.id, 'mimo-v2.6-pro'), true);
+  store.saveHarnessConfig('pi', { sharedConnectionId: xiaomiConnection.id, sharedModelId: 'mimo-v2.6-pro' });
+  const session = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'pi' });
+  assert.equal(session.activeModelSource, 'creaone');
+  assert.equal(session.activeProvider, xiaomiConnection.id);
+  assert.equal(session.activeModel, 'mimo-v2.6-pro');
+  store.saveHarnessConfig('pi', { sharedConnectionId: '', sharedModelId: '' });
+  assert.equal(store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID, harnessId: 'pi' }).activeModelSource, 'default');
+  assert.equal(store.session(session.id).activeProvider, xiaomiConnection.id);
   assert.equal(xiaomiConnection.name, '小米 MiMo');
   assert.equal(xiaomiConnection.protocol, 'anthropic-messages');
   assert.equal(xiaomiConnection.upstreamProtocol, 'openai-chat-completions');
@@ -562,4 +572,38 @@ test('会话不创建手工连接也能自动选择模型服务中的模型并�
   assert.equal(bridged[0].body.model, 'deepseek-chat');
   assert.equal(bridged[0].body.messages[0].content, '你好');
   assert.equal(JSON.stringify(upstreamRequests).includes(adapterCalls[0].token), false);
+});
+
+test('Pi 和 Claude Code 使用共享 Chat 模型时输入用量不重复累加缓存命中', async () => {
+  const counts = { input_tokens: 40, cache_read_input_tokens: 60, output_tokens: 10 };
+  const converted = chatCompletionToAnthropic({
+    choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 100, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 60 } },
+  }, 'demo');
+  assert.deepEqual(converted.usage, counts);
+  const payload = {
+    choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 100, completion_tokens: 10, prompt_cache_hit_tokens: 60 },
+  };
+  const response = new Response('data: ' + JSON.stringify(payload) + '\n\ndata: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream' } });
+  const frames = await Array.fromAsync(anthropicSseFromChatResponse(response, 'demo', new AbortController().signal, 10000));
+  const delta = frames.find(frame => frame.includes('event: message_delta'));
+  assert.deepEqual(JSON.parse(delta.split('data: ')[1]).usage, { ...counts, cache_creation_input_tokens: 0 });
+});
+
+test('Pi 和 Claude Code 的共享模型遇到输出截断时，不把残缺参数当作已完成的工具调用', async () => {
+  const call = { index: 0, id: 'call', type: 'function', function: { name: 'demo', arguments: '{"text":"hal' } };
+  const payload = { choices: [{ delta: { tool_calls: [call] }, finish_reason: 'length' }] };
+  const response = new Response('data: ' + JSON.stringify(payload) + '\n\ndata: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream' } });
+  await assert.rejects(Array.fromAsync(anthropicSseFromChatResponse(
+    response, 'demo', new AbortController().signal, 10000)), /长度限制/u);
+  assert.throws(() => chatCompletionToAnthropic({
+    choices: [{ message: { role: 'assistant', tool_calls: [{ ...call, function: { name: 'demo', arguments: '{}' } }] },
+      finish_reason: 'length' }],
+  }, 'demo'), /长度限制/u);
+  assert.equal(chatCompletionToAnthropic({
+    choices: [{ message: { role: 'assistant', content: 'text' }, finish_reason: 'length' }],
+  }, 'demo').stop_reason, 'max_tokens');
 });

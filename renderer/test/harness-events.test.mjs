@@ -504,3 +504,13 @@ test("续接失败与上下文不足使用不同的恢复提示，默认引擎�
     "自定义恢复说明",
   );
 });
+
+test("Pi Agent 作为内置 RPC 引擎展示，可审批和续接，不宣称提供 MCP 或实时引导", () => {
+  const pi = DEFAULT_HARNESS_LIST.find(item => item.id === "pi");
+  assert.equal(pi.kind, "builtin");
+  assert.equal(resolveHarnessDisplayMeta("pi", DEFAULT_HARNESS_LIST).name, "Pi Agent");
+  assert.equal(pi.capabilities.supportsApprovals, true);
+  assert.equal(pi.capabilities.supportsResume, true);
+  assert.equal(pi.capabilities.canInjectMcp, false);
+  assert.equal(pi.capabilities.supportsSteering, false);
+});

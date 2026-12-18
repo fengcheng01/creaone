@@ -1,0 +1,295 @@
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { isPortablePathSegment, workspacePath } from '../../platform/paths.ts';
+import { spawnCliProcess } from '../../platform/process.ts';
+import type { HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
+import { ApiError, providerFailure } from '../../shared/errors.ts';
+import { nativeConfigRevision } from './native-config.ts';
+import { stopCli } from './jsonrpc-stdio.ts';
+import { modelOptions, probeCli } from './registry.ts';
+import { externalCapabilities, object, string, turnPrompt } from './types.ts';
+import type { HarnessAdapter, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
+
+const rpcArgs = ['--mode', 'rpc', '--offline', '--no-approve', '--no-extensions', '--no-mcp',
+  '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files'];
+const ready = 'creaone-pi-approval-ready';
+const reads = ['read', 'ls', 'find', 'grep'];
+const writes = ['edit', 'write'];
+const tools = [...reads, ...writes, 'bash'];
+
+// Pi 的 tool_execution_start 只是通知。必须在 tool_call 中等待宿主审批，并在发送提示前确认扩展已加载。
+const approvalExtension = `
+export default function (pi) {
+  pi.on('session_start', (_event, ctx) => ctx.ui.notify('${ready}', 'info'));
+  pi.on('tool_call', async (event, ctx) => {
+    try {
+      const { toolName, toolCallId, input } = event;
+      const detail = JSON.stringify({ toolName, toolCallId, path: input.path, command: input.command });
+      if (await ctx.ui.confirm('creaone-tool', detail)) return;
+    } catch {}
+    return { block: true, reason: '操作未获批准' };
+  });
+}`;
+
+type Frame = Record<string, unknown>;
+type Send = (frame: Frame) => void;
+
+async function rpc(executable: string, cwd: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal,
+  handle: (event: Frame, send: Send) => Promise<boolean>) {
+  signal.throwIfAborted();
+  const child = spawnCliProcess(executable, [...rpcArgs, ...args], { cwd, env });
+  const failed = () => new ApiError(50001, 'Pi RPC 已中断，请检查 Pi 版本、配置和会话后重试');
+  const fail = () => child.stdout.destroy(failed());
+  const timer = setTimeout(fail, 20_000);
+  const abort = () => child.stdout.destroy(signal.reason);
+  const send: Send = frame => {
+    signal.throwIfAborted();
+    child.stdin.write(JSON.stringify(frame) + '\n');
+  };
+  child.once('error', fail);
+  child.stdin.on('error', fail);
+  child.stderr.resume();
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    send({ type: 'get_state', id: 'state' });
+    // Pi 只以 LF 分帧，JSON 字符串内允许出现 U+2028 / U+2029。
+    let buffer = '';
+    for await (const chunk of child.stdout.setEncoding('utf8')) {
+      buffer += chunk;
+      let offset = 0;
+      for (;;) {
+        const end = buffer.indexOf('\n', offset);
+        if (end < 0) break;
+        const line = buffer.slice(offset, end).trim();
+        offset = end + 1;
+        if (!line) continue;
+        let event: Frame;
+        try { event = object(JSON.parse(line)); } catch { throw failed(); }
+        if (event.type === 'response' && event.success !== true) {
+          throw providerFailure(event.error, 'Pi 拒绝了请求，请检查登录状态与所选模型');
+        }
+        if (event.type === 'response' && event.id === 'prompt') clearTimeout(timer);
+        if (await handle(event, send)) return;
+      }
+      buffer = buffer.slice(offset);
+      if (buffer.length > 32 * 1024 * 1024) throw failed();
+    }
+    throw failed();
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', abort);
+    await stopCli(child);
+  }
+}
+
+function modelKey(model: Frame) {
+  return model.provider && model.id ? string(model.provider) + '/' + string(model.id) : '';
+}
+
+function toolMeta(name: string) {
+  if (name === 'bash') return { toolName: 'run_shell', riskLevel: 'L3' as const };
+  return { toolName: name, riskLevel: reads.includes(name) ? 'L1' as const : 'L2' as const };
+}
+
+async function approve(event: Frame, request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
+  if (event.method !== 'confirm' || event.title !== 'creaone-tool') return false;
+  try {
+    const tool = object(JSON.parse(string(event.message)));
+    const name = string(tool.toolName);
+    const callId = string(tool.toolCallId);
+    if (!callId || !tools.includes(name) || (request.worker?.mode === 'read_only' && !reads.includes(name))) return false;
+    const shell = name === 'bash';
+    let path = string(tool.path);
+    if (!shell) {
+      if (!path && ['ls', 'find', 'grep'].includes(name)) path = '.';
+      // 与 Pi 的路径展开一致，避免审批和实际执行指向不同文件。
+      path = path.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/gu, ' ').replace(/^@/u, '')
+        .replace(/^~(?=\/|$)/u, () => homedir());
+      if (!path || /[\r\n\0]/u.test(path)) return false;
+    }
+    const commandOrPath = shell ? string(tool.command) : path;
+    if (!commandOrPath) return false;
+    return await callbacks.approve({
+      callId, ...toolMeta(name), commandOrPath, allowSession: true, outsideWorkspace: false,
+      ...(writes.includes(name) ? { writePaths: [path] } : {}),
+    }, request.signal);
+  } catch {
+    return false;
+  }
+}
+
+function sharedConfig(directory: string, route: NonNullable<HarnessTurnRequest['modelRoute']>) {
+  if (route.protocol !== 'anthropic-messages') throw new ApiError(40001, 'Pi 需要 Anthropic Messages 模型连接');
+  const env: NodeJS.ProcessEnv = { CREAONE_PI_TOKEN: route.token };
+  for (const [key, value] of Object.entries(process.env)) {
+    if (/^(?:PATH|PATHEXT|HOME|USERPROFILE|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|TMPDIR|LANG|LC_\w+|APPDATA|LOCALAPPDATA|SHELL)$/iu.test(key)) {
+      env[key] = value;
+    }
+  }
+  writeFileSync(join(directory, 'models.json'), JSON.stringify({
+    providers: { creaone: { baseUrl: route.baseUrl, api: route.protocol, apiKey: '$CREAONE_PI_TOKEN',
+      models: [{ id: route.modelId, name: route.modelId }] } },
+  }), { mode: 0o600 });
+  return env;
+}
+
+export class PiAdapter implements HarnessAdapter {
+  readonly id = 'pi';
+  readonly name = 'Pi Agent';
+  readonly capabilities = { ...externalCapabilities };
+  private readonly home: string;
+
+  constructor(home: string) {
+    this.home = home;
+  }
+
+  nativeConfigRevision() {
+    return nativeConfigRevision(this.id);
+  }
+
+  async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {
+    const info = await probeCli(this, 'pi', config, false, signal);
+    if (!info.available || !info.executablePath) return info;
+    const models: HarnessModelOption[] = [];
+    let current = '';
+    try {
+      await rpc(info.executablePath, homedir(), ['--no-session', '--no-tools'], process.env, signal, async (event, send) => {
+        if (event.type !== 'response') return false;
+        const data = object(event.data);
+        if (event.id === 'state') {
+          current = modelKey(object(data.model));
+          send({ type: 'get_available_models', id: 'models' });
+        }
+        if (event.id !== 'models') return false;
+        for (const raw of Array.isArray(data.models) ? data.models : []) {
+          const model = object(raw);
+          const id = modelKey(model);
+          if (id) models.push({ id, label: id, ...(typeof model.contextWindow === 'number' ? { contextWindow: model.contextWindow } : {}) });
+        }
+        return true;
+      });
+    } catch {
+      signal.throwIfAborted();
+      return { ...info, available: false, reason: '无法连接 Pi RPC，请检查 CLI 路径并更新 Pi' };
+    }
+    const defaultModel = config.defaultModel || models.find(model => model.id === current)?.id || models[0]?.id || '';
+    return { ...info, defaultModel, authenticated: models.length > 0, models: modelOptions(models, defaultModel),
+      reason: models.length ? null : '请在 Pi 中登录或选择 CreaOne 共享模型' };
+  }
+
+  async run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks) {
+    if (!request.executablePath) throw new ApiError(40001, '未找到 Pi，请先安装或配置可执行文件');
+    const directory = mkdtempSync(join(tmpdir(), 'creaone-pi-'));
+    try {
+      const extension = join(directory, 'approval.mjs');
+      writeFileSync(extension, approvalExtension, { mode: 0o600 });
+      const args = ['--extension', extension, '--tools', (request.worker?.mode === 'read_only' ? reads : tools).join(',')];
+      const route = request.modelRoute;
+      const env = route ? sharedConfig(directory, route) : process.env;
+      if (route) args.push('--agent-dir', directory);
+      if (request.reasoning && request.reasoning !== 'auto') args.push('--thinking', request.reasoning);
+      let resume = request.externalSessionId;
+      let prompt = turnPrompt(request);
+      if (request.worker || request.depth) {
+        args.push('--no-session');
+        resume = undefined;
+      } else {
+        if (!isPortablePathSegment(request.sessionId)) throw new ApiError(40001, '无效的 Pi 会话标识');
+        const sessions = workspacePath(this.home, join('pi-sessions', request.sessionId), true);
+        mkdirSync(sessions, { recursive: true, mode: 0o700 });
+        args.push('--session-dir', sessions);
+        if (resume) {
+          const file = readdirSync(sessions).find(name => name.endsWith('_' + resume + '.jsonl'));
+          if (file) args.push('--session', workspacePath(sessions, file));
+          else {
+            if (request.fallbackRequiresHandoff && !request.resumeFallbackPrefix) {
+              throw new ApiError(40901, 'Pi 会话文件已丢失，当前模型无法容纳交接上下文');
+            }
+            callbacks.resumeFallback?.();
+            prompt = turnPrompt({ ...request, handoffPrefix: request.resumeFallbackPrefix ?? request.handoffPrefix });
+            resume = undefined;
+          }
+        }
+      }
+      const model = route ? 'creaone/' + route.modelId : request.modelId;
+      let approvedBridge = false;
+      let sessionId = '';
+      let accepted = false;
+      let settled = false;
+      let failure: ApiError | undefined;
+      let inputTokens = 0, outputTokens = 0, cachedInputTokens = 0;
+      let streamed = false;
+      let answered = false;
+      const submit = (send: Send) => send({ type: 'prompt', id: 'prompt', message: prompt });
+      await rpc(request.executablePath, request.cwd, args, env, request.signal, async (event, send) => {
+        const data = object(event.data);
+        if (event.type === 'extension_ui_request') {
+          if (event.method === 'notify' && event.message === ready) approvedBridge = true;
+          if (event.method === 'confirm') {
+            send({ type: 'extension_ui_response', id: event.id, confirmed: await approve(event, request, callbacks) });
+          } else if (['input', 'select', 'editor'].includes(string(event.method))) {
+            send({ type: 'extension_ui_response', id: event.id, cancelled: true });
+          }
+        } else if (event.type === 'response' && event.id === 'state') {
+          if (!approvedBridge) throw new ApiError(40301, 'Pi 审批扩展未就绪，已停止发送');
+          sessionId = string(data.sessionId);
+          if (!sessionId || (resume && sessionId !== resume)) throw new ApiError(40901, 'Pi 会话标识不一致');
+          if (model && model !== 'default') {
+            const slash = model.indexOf('/');
+            if (slash <= 0) throw new ApiError(40001, 'Pi 原生模型请使用 provider/model 格式');
+            send({ type: 'set_model', id: 'model', provider: model.slice(0, slash), modelId: model.slice(slash + 1) });
+          } else submit(send);
+        } else if (event.type === 'response' && event.id === 'model') {
+          if (modelKey(data) !== model) throw new ApiError(40901, 'Pi 未选中指定模型');
+          submit(send);
+        } else if (event.type === 'response' && event.id === 'prompt') {
+          if (data.disposition !== 'started') throw new ApiError(40901, 'Pi 未启动本轮对话，请检查 CLI 版本');
+          accepted = true;
+          if (!request.worker && !request.depth) callbacks.bind(sessionId);
+          callbacks.delivered?.();
+        } else if (event.type === 'message_update') {
+          const part = object(event.assistantMessageEvent);
+          const delta = string(part.delta);
+          if (part.type === 'text_delta' && delta) {
+            callbacks.emit('text_delta', { delta });
+            streamed = true;
+          }
+          if (part.type === 'thinking_delta' && delta) callbacks.emit('reasoning_delta', { delta });
+        } else if (event.type === 'message_end' && object(event.message).role === 'assistant') {
+          const message = object(event.message);
+          const usage = object(message.usage);
+          const count = (n: unknown) => typeof n === 'number' && n >= 0 ? n : 0;
+          if (message.usage) {
+            cachedInputTokens += count(usage.cacheRead);
+            inputTokens += count(usage.input) + count(usage.cacheWrite) + count(usage.cacheRead);
+            outputTokens += count(usage.output);
+            callbacks.usage?.({ inputTokens, outputTokens, cachedInputTokens, contextTokens: count(usage.totalTokens) });
+          }
+          const text = (Array.isArray(message.content) ? message.content : [])
+            .filter(block => block.type === 'text').map(block => string(block.text)).join('');
+          if (!streamed && text) callbacks.emit('text_delta', { delta: text });
+          answered = streamed || Boolean(text.trim());
+          streamed = false;
+          failure = message.stopReason === 'length'
+            ? new ApiError(50001, 'Pi 模型达到输出长度限制，本轮回复不完整')
+            : ['error', 'aborted'].includes(string(message.stopReason))
+              ? providerFailure(message.errorMessage, 'Pi 模型请求失败，请检查模型和凭据') : undefined;
+        } else if (event.type === 'tool_execution_start') {
+          callbacks.emit('tool_call', { callId: string(event.toolCallId), ...toolMeta(string(event.toolName)), args: object(event.args) });
+        } else if (event.type === 'tool_execution_end') {
+          const ok = event.isError !== true;
+          callbacks.emit('tool_result', { callId: string(event.toolCallId), toolName: toolMeta(string(event.toolName)).toolName,
+            ok, summary: ok ? '工具执行完成' : '工具执行未完成', output: event.result, durationMs: Number(event.durationMs) || 0 });
+        } else if (event.type === 'agent_settled') {
+          if (failure) throw failure;
+          if (event.aborted || !answered) throw new ApiError(50001, 'Pi 本轮已结束，但未返回完整回答');
+          settled = true;
+        }
+        return accepted && settled;
+      });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+}

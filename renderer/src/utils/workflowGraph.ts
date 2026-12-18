@@ -57,6 +57,7 @@ const BUILTIN_ENGINE_COLORS: Record<string, { color: string; softBg: string }> =
   antigravity: { color: "var(--studio-blue)", softBg: "var(--studio-blue-soft)" },
   "claude-code": { color: "var(--accent)", softBg: "var(--accent-soft)" },
   codex: { color: "var(--green)", softBg: "var(--green-soft)" },
+  pi: { color: "var(--studio-indigo)", softBg: "var(--studio-indigo-soft)" },
   "deepseek-harness": { color: "var(--studio-indigo)", softBg: "var(--studio-indigo-soft)" },
   opencode: { color: "var(--studio-copper)", softBg: "var(--studio-copper-soft)" },
   "mimo-code": { color: "var(--studio-copper)", softBg: "var(--studio-copper-soft)" },
