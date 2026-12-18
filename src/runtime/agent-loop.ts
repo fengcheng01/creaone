@@ -1195,6 +1195,9 @@ export class AgentLoop {
             const configStillCurrent = () => isNpmProjectAction(grant.actionId)
               ? npmProjectActionContext(grant.actionId, projectRoot)?.configurationDigest === grant.configurationDigest
               : approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(session.workspaceId));
+            if (configStillCurrent()) {
+              await worker?.callbacks.prepareValidation?.({ actionId: grant.actionId, callId });
+            }
             output = configStillCurrent()
               ? await executeProjectAction(grant.actionId, config, projectRoot, signal, this.projectActionExecutor,
                 () => configStillCurrent())
@@ -1485,10 +1488,12 @@ export class AgentLoop {
         const configStillCurrent = () => npmAction
           ? npmProjectActionContext(actionId, projectRoot)?.configurationDigest === approvedNpmDigest
           : approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(workspaceId));
+        await worker?.callbacks.prepareValidation?.({ actionId, callId });
         output = await executeProjectAction(actionId, config, projectRoot, signal, this.projectActionExecutor,
           () => configStillCurrent());
       } else if ((npmAction && !currentNpm) ||
           (!npmAction && (!config.trusted || (actionId === 'test_class' && !config.testClass)))) {
+        await worker?.callbacks.prepareValidation?.({ actionId, callId });
         output = await executeProjectAction(actionId, config, projectRoot, signal, this.projectActionExecutor);
       } else {
         const result = projectActionResult(actionId, config, projectRoot, 'rejected', '用户拒绝了项目验证', started);
@@ -1547,6 +1552,9 @@ export class AgentLoop {
             ? Boolean(approvedNpmDigest) &&
               npmProjectActionContext(actionId, projectRoot)?.configurationDigest === approvedNpmDigest
             : approvedConfig === JSON.stringify(this.store.getWorkspaceProjectActions(workspaceId));
+          if (configStillCurrent()) {
+            await worker?.callbacks.prepareValidation?.({ actionId, callId });
+          }
           output = configStillCurrent()
             ? await executeProjectAction(actionId, config, projectRoot, signal, this.projectActionExecutor,
               preview => preview === commandPreview && configStillCurrent())

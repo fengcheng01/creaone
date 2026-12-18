@@ -25,7 +25,8 @@ import {
   type WorkflowDeliveryEvidenceState,
   type WorkflowPlanEvidence,
   type WorkflowReviewEvidence,
-  type WorkflowRoleEvidenceState
+  type WorkflowRoleEvidenceState,
+  type WorkflowValidationEvidence
 } from "../../../../common/workflow-delivery";
 
 interface RunDiagnosisPanelProps {
@@ -235,6 +236,17 @@ function roleEvidenceLabel(state: WorkflowRoleEvidenceState) {
   }
 }
 
+function validationEvidenceLabel(state: WorkflowValidationEvidence["state"]) {
+  switch (state) {
+    case "passed": return "通过（当前内容）";
+    case "failed": return "未通过";
+    case "missing": return "未执行";
+    case "stale": return "旧候选结果";
+    case "expired": return "验证已过期";
+    default: return "待确认";
+  }
+}
+
 function planEvidenceDetail(plan: WorkflowPlanEvidence) {
   if (plan.state === "approved") {
     const digest = plan.digest ? ` · 凭证 ${plan.digest.slice(0, 8)}` : "";
@@ -328,6 +340,24 @@ function DeliveryEvidence({
             </article>
           ))}
         </div>
+      )}
+      {evidence.validations.length > 0 ? (
+        <div className="delivery-validation-list" aria-label="必需验证结果">
+          <strong>必需验证</strong>
+          {evidence.validations.map(item => (
+            <article key={item.actionId} className={`delivery-validation-row is-${item.state}`}>
+              <span className="delivery-validation-state">{validationEvidenceLabel(item.state)}</span>
+              <div>
+                <strong>{item.label}</strong>
+                <p>{item.summary}</p>
+              </div>
+            </article>
+          ))}
+        </div>
+      ) : (
+        <p className="delivery-validation-note">
+          本次运行未在审批时勾选必需验证；需求文字里的“必须测试”等表述不会自动成为系统强制门禁。
+        </p>
       )}
       {evidence.blockers.length > 0 && evidence.state !== "ready" && (
         <ul className="delivery-blockers" aria-label="交付依据缺口">

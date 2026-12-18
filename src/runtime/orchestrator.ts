@@ -34,6 +34,7 @@ import { bindValidationGrantsToRoot, matchValidationGrant, validationGrantConfig
 import { isNpmProjectAction, npmProjectActionContext } from '../tools/project-actions.ts';
 import { ModelRouteChangedError } from './shared-model-router.ts';
 import type { SharedModelRouter, SharedModelLease } from './shared-model-router.ts';
+import { captureWorkspaceFingerprint } from './workflow-workspace-fingerprint.ts';
 
 export interface OrchestratorContext {
   sessionId: string;
@@ -87,7 +88,8 @@ type Work = {
   reasoning?: ReasoningLevel;
   validationGrants?: readonly WorkerValidationGrant[];
   validationCwd?: string;
-  pendingValidationCalls: Map<string, ProjectActionId>;
+  pendingValidationCalls: Map<string, { actionId: ProjectActionId; testedContentDigest?: string }>;
+  validationResults: WorkflowValidationResult[];
   dynamicProbes: { seen: Set<string>; locked: boolean };
   done: PromiseWithResolvers<void>;
   persistenceError?: TaskPersistenceError;
@@ -326,7 +328,8 @@ export class OrchestratorEngine {
       captureWorkspaceDiff: ctx.captureWorkspaceDiff, reasoning,
       validationGrants: authorization?.validationGrants ? [...authorization.validationGrants] : undefined,
       releaseAdapter: adapter.kind === 'acp' ? this.options.registry.retain(adapter) : undefined,
-      controller, pendingValidationCalls: new Map(), dynamicProbes: { seen: new Set(), locked: false },
+      controller, pendingValidationCalls: new Map(), validationResults: [],
+      dynamicProbes: { seen: new Set(), locked: false },
       done: Promise.withResolvers<void>() };
     // 父级执行尝试的取消信号就是全部 Worker 的停止信号。断开时等待 Worker 自己的
     // 宽限退出流程收尾，避免上层已经返回“已取消”，后台模型或可写工具还在继续。
@@ -400,6 +403,14 @@ export class OrchestratorEngine {
       islandSummary: string;
       operationKind: WorkflowTraceEntry['operationKind'];
     }>();
+    // 验证结果先暂存在 work.validationResults，等 Worker 真正收尾时再补上最终内容摘要并统一上报，
+    // 避免“测试通过后又改文件”时拿旧结论放行。
+    const recordValidationResult = (result: WorkflowValidationResult) => {
+      const existingIndex = work.validationResults.findIndex(item =>
+        Boolean(result.callId) && item.callId === result.callId && item.actionId === result.actionId);
+      if (existingIndex >= 0) work.validationResults[existingIndex] = result;
+      else work.validationResults.push(result);
+    };
     let text = '', progress = '', lastProgress = 0, liveOutput = '';
     let outputOverflow = false;
     const reportedUsage: HarnessUsage = {};
@@ -555,6 +566,9 @@ export class OrchestratorEngine {
         },
         approvalPending: pauseWatchdogs,
         approvalSettled: resumeWatchdogs,
+        prepareValidation: async ({ actionId, callId: validationCallId }) => {
+          await this.captureValidationContent(work, actionId, validationCallId, cwd);
+        },
         approvalAudit: auditApproval,
         emit: (type, data) => {
           if (signal.aborted) return;
@@ -585,17 +599,19 @@ export class OrchestratorEngine {
               const callId = 'callId' in data && typeof data.callId === 'string' ? data.callId : undefined;
               const parsedAction = data.toolName === 'run_project_action' && 'output' in data
                 ? projectActionResultSchema.safeParse(data.output) : undefined;
-              const pendingAction = callId ? work.pendingValidationCalls.get(callId) : undefined;
-              if (callId && pendingAction) {
+              const pendingValidation = callId ? work.pendingValidationCalls.get(callId) : undefined;
+              if (callId && pendingValidation) {
                 work.pendingValidationCalls.delete(callId);
-                const structured = parsedAction?.success && parsedAction.data.actionId === pendingAction
+                const testedContent = pendingValidation.testedContentDigest
+                  ? { testedContentDigest: pendingValidation.testedContentDigest } : {};
+                const structured = parsedAction?.success && parsedAction.data.actionId === pendingValidation.actionId
                   ? parsedAction.data : undefined;
                 const timestamp = now();
                 const rawOutput = object('output' in data ? data.output : undefined);
                 const exitCode = Number.isInteger(rawOutput.exitCode) ? rawOutput.exitCode as number : undefined;
                 const result: WorkflowValidationResult = structured
                   ? {
-                      actionId: pendingAction,
+                      actionId: pendingValidation.actionId,
                       status: structured.status === 'passed' &&
                         (data.ok !== true || rawOutput.timedOut === true ||
                           (structured.exitCode !== null && structured.exitCode !== 0))
@@ -605,9 +621,10 @@ export class OrchestratorEngine {
                       executedAt: structured.executedAt,
                       recordedAt: timestamp,
                       callId,
+                      ...testedContent,
                     }
                   : {
-                      actionId: pendingAction,
+                      actionId: pendingValidation.actionId,
                       status: data.ok && rawOutput.timedOut !== true &&
                         (exitCode === undefined || exitCode === 0) ? 'passed' : 'failed',
                       summary: data.ok && rawOutput.timedOut !== true &&
@@ -620,13 +637,14 @@ export class OrchestratorEngine {
                       executedAt: timestamp,
                       recordedAt: timestamp,
                       callId,
+                      ...testedContent,
                     };
-                this.options.onTaskValidationResult?.(publicAgentTask(work.task), result);
+                recordValidationResult(result);
               } else if (work.task.workerHarness === NATIVE_HARNESS && callId &&
                   parsedAction?.success) {
                 const structured = parsedAction.data;
                 const timestamp = now();
-                this.options.onTaskValidationResult?.(publicAgentTask(work.task), {
+                recordValidationResult({
                   actionId: structured.actionId,
                   status: structured.status === 'passed' &&
                     (data.ok !== true || (structured.exitCode !== null && structured.exitCode !== 0))
@@ -767,6 +785,17 @@ export class OrchestratorEngine {
         ? await captureTree(repo, cwd, { fromCurrentIndex: true }).then(after =>
           changedFiles(repo, before, after, '二进制文件内容未预览')).catch(() => []) : [];
       signal.throwIfAborted();
+      // Worker 收尾时冻结最终内容摘要并补进每条验证结果；与测试启动前的摘要不一致即视为验证已过期。
+      if (work.validationResults.length) {
+        const finalCapture = await captureWorkspaceFingerprint(this.validationContentRoot(work, cwd))
+          .catch(() => ({ fingerprint: undefined, reason: '无法读取工作区内容' }));
+        const finalContentDigest = finalCapture.fingerprint?.digest;
+        for (const result of work.validationResults) {
+          if (finalContentDigest) result.finalContentDigest = finalContentDigest;
+          this.options.onTaskValidationResult?.(publicAgentTask(work.task), result);
+        }
+        work.validationResults = [];
+      }
       if (isolated && !files.length) await this.remove(work.task, work.repo);
       signal.throwIfAborted();
       try {
@@ -820,6 +849,22 @@ export class OrchestratorEngine {
       }
       releaseWorkspaceLock?.();
     }
+  }
+
+  /** 验证命令启动前冻结被测内容；隔离工作树用完整 Worktree 根，普通工作区回退到工作区根。 */
+  private validationContentRoot(work: Work, cwd?: string) {
+    return work.task.worktreePath ?? work.workspaceRoot ?? work.validationCwd ?? cwd ?? null;
+  }
+
+  private async captureValidationContent(work: Work, actionId: ProjectActionId, callId: string, cwd?: string) {
+    const existing = work.pendingValidationCalls.get(callId);
+    if (existing?.actionId === actionId && existing.testedContentDigest) return;
+    const capture = await captureWorkspaceFingerprint(this.validationContentRoot(work, cwd))
+      .catch(() => ({ fingerprint: undefined, reason: '无法读取工作区内容' }));
+    work.pendingValidationCalls.set(callId, {
+      actionId,
+      ...(capture.fingerprint ? { testedContentDigest: capture.fingerprint.digest } : {}),
+    });
   }
 
   private async approve(
@@ -922,7 +967,7 @@ export class OrchestratorEngine {
       authorizedValidation,
     });
     if (decision.action === 'allow') {
-      if (authorizedValidation) work.pendingValidationCalls.set(tool.callId, authorizedValidation.actionId);
+      if (authorizedValidation) await this.captureValidationContent(work, authorizedValidation.actionId, tool.callId, cwd);
       audit?.({
         toolName: tool.toolName, outcome: 'auto_allow', reason: decision.reason,
         ...(tool.riskLevel !== 'L1' ? { riskLevel: tool.riskLevel } : {}),
@@ -963,7 +1008,7 @@ export class OrchestratorEngine {
       ...(decision.riskLevel !== 'L1' ? { riskLevel: decision.riskLevel } : {}),
     });
     if (!approved && dynamicRetry) work.dynamicProbes.locked = true;
-    if (approved && authorizedValidation) work.pendingValidationCalls.set(tool.callId, authorizedValidation.actionId);
+    if (approved && authorizedValidation) await this.captureValidationContent(work, authorizedValidation.actionId, tool.callId, cwd);
     return approved;
   }
 

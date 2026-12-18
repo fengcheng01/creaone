@@ -51,7 +51,7 @@ export interface WorkflowUnmergedEvidence {
 export interface WorkflowValidationEvidence {
   actionId: ProjectActionId;
   label: string;
-  state: 'passed' | 'failed' | 'missing' | 'stale';
+  state: 'passed' | 'failed' | 'missing' | 'stale' | 'expired';
   status?: ProjectActionStatus;
   summary: string;
   executedAt?: string;
@@ -347,6 +347,22 @@ export function workflowValidationEvidence(
       };
     }
     if (latest.status === 'passed') {
+      // 结果必须绑定到最终交付内容：测试启动前与 Worker 收尾时的摘要需一致，
+      // 否则说明通过后又改了文件，旧结论不再适用。
+      if (!latest.testedContentDigest || !latest.finalContentDigest) {
+        return {
+          actionId, label, state: 'expired' as const, status: latest.status,
+          summary: '无法确认验证结果对应最终交付内容，需重新执行',
+          executedAt: latest.executedAt,
+        };
+      }
+      if (latest.testedContentDigest !== latest.finalContentDigest) {
+        return {
+          actionId, label, state: 'expired' as const, status: latest.status,
+          summary: '验证通过后工作区内容又发生变化，验证已过期',
+          executedAt: latest.executedAt,
+        };
+      }
       return {
         actionId, label, state: 'passed' as const, status: latest.status,
         summary: latest.summary || '验证通过',
@@ -369,6 +385,7 @@ export function workflowValidationBlockers(
     if (item.state === 'passed') return [];
     if (item.state === 'missing') return [`必需验证「${item.label}」尚未在当前候选上执行`];
     if (item.state === 'stale') return [`必需验证「${item.label}」缺少属于当前候选和本轮审测的结果`];
+    if (item.state === 'expired') return [`必需验证「${item.label}」${item.summary}`];
     return [`必需验证「${item.label}」未通过（${item.summary}）`];
   });
 }
@@ -455,7 +472,8 @@ export function workflowDeliveryMarkdown(evidence: WorkflowDeliveryEvidence) {
     lines.push('', '**必需验证**', ...evidence.validations.map(item => {
       const state = item.state === 'passed' ? '通过'
         : item.state === 'missing' ? '尚未执行'
-          : item.state === 'stale' ? '旧候选结果，不计入本轮' : '未通过';
+          : item.state === 'stale' ? '旧候选结果，不计入本轮'
+            : item.state === 'expired' ? '验证已过期' : '未通过';
       return `- ${item.label}：${state}${item.summary ? ' · ' + markdownCell(item.summary) : ''}`;
     }));
   }

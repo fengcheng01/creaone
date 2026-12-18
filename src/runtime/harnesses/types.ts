@@ -1,7 +1,7 @@
 import type {
   AgentTaskMode, ExternalSessionCapturedMessage, ExternalSessionHarness, ExternalSessionMessage, ExternalSessionSummary,
   HarnessCapabilities, HarnessId,
-  HarnessInfo, Input, ReasoningLevel, StreamEvents, UpdateHarnessConfigInput,
+  HarnessInfo, Input, ProjectActionId, ReasoningLevel, StreamEvents, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 import type { WorkerApprovalAuditEvent, WorkerValidationGrant } from '../worker-approval.ts';
@@ -168,6 +168,8 @@ export interface HarnessTurnCallbacks {
   approvalSettled?(): void;
   /** 记录自动处理、结构化引导和人工确认的结果，不包含命令正文。 */
   approvalAudit?(event: WorkerApprovalAuditEvent): void;
+  /** 在获批的项目验证命令真正启动前冻结被测内容。 */
+  prepareValidation?(input: { actionId: ProjectActionId; callId: string }): Promise<void> | void;
   approve(input: HarnessToolApproval, signal?: AbortSignal): Promise<boolean> | boolean;
 }
 

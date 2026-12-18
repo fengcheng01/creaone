@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
-import { open, readdir, readlink } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
@@ -43,6 +43,9 @@ import { createValidationGrants } from './validation-grant.ts';
 import type { WorkerValidationGrant } from './worker-approval.ts';
 import { ModelRouteChangedError } from './shared-model-router.ts';
 import type { SharedModelRouter } from './shared-model-router.ts';
+import {
+  captureWorkspaceFingerprint, digestRegularFile, type WorkspaceFingerprintCapture,
+} from './workflow-workspace-fingerprint.ts';
 
 export { DEFAULT_ORCHESTRATION_PROFILE, ORCHESTRATION_PRESETS } from '../shared/orchestration-profile.ts';
 
@@ -90,45 +93,6 @@ const clearedMergeProgress = {
   mergeState: 'idle' as const, mergeCompleted: 0, mergeTotal: 0,
   mergeStartedAt: '', mergeFinishedAt: '',
 };
-const fingerprintChunkSize = 1024 * 1024;
-const workspaceFingerprintIgnored = new Set([
-  '.git', 'node_modules', '.orchestrator', '.creaone',
-  '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache',
-  '.cache', 'coverage', '.nyc_output', '.DS_Store', 'Thumbs.db',
-]);
-const workspaceFingerprintLimits = { files: 8_000, bytes: 256 * 1024 * 1024 };
-
-async function digestOpenFile(handle: Awaited<ReturnType<typeof open>>, expectedSize?: number) {
-  const before = await handle.stat({ bigint: true });
-  if (!before.isFile()) return null;
-  const hash = createHash('sha256');
-  const buffer = Buffer.allocUnsafe(fingerprintChunkSize);
-  let size = 0n;
-  for (;;) {
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-    if (!bytesRead) break;
-    size += BigInt(bytesRead);
-    hash.update(buffer.subarray(0, bytesRead));
-  }
-  const after = await handle.stat({ bigint: true });
-  if (size !== before.size || before.size !== after.size ||
-      before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || before.mode !== after.mode ||
-      (expectedSize !== undefined && size !== BigInt(expectedSize))) return null;
-  return { size: Number(size), mode: Number(before.mode), sha256: hash.digest('hex') };
-}
-
-async function digestRegularFile(target: string, expectedSize?: number) {
-  try {
-    const handle = await open(target, 'r');
-    try {
-      return await digestOpenFile(handle, expectedSize);
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    return null;
-  }
-}
 
 async function readFilePrefix(target: string, size: number, limit = 8_192) {
   if (size <= 0) return Buffer.alloc(0);
@@ -140,78 +104,6 @@ async function readFilePrefix(target: string, size: number, limit = 8_192) {
   } finally {
     await handle.close();
   }
-}
-
-type WorkspaceFingerprintCapture =
-  | { fingerprint: WorkflowWorkspaceFingerprint; reason?: string }
-  | { fingerprint?: undefined; reason: string };
-
-/**
- * 汇总工作区源文件的路径、类型与内容摘要，用于判断只读审测后是否有人改动。
- * 跳过依赖和运行时目录；超出扫描上限或遇到无法读取的条目时返回可持久化的具体原因。
- */
-async function captureWorkspaceFingerprint(rootPath: string | null): Promise<WorkspaceFingerprintCapture> {
-  if (!rootPath) return { reason: '未配置工作区目录' };
-  const summary = createHash('sha256');
-  let files = 0;
-  let bytes = 0;
-  const walk = async (directory: string, prefix: string): Promise<string | undefined> => {
-    let entries;
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch {
-      return '存在无法读取的工作区目录';
-    }
-    entries.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
-    for (const entry of entries) {
-      if (workspaceFingerprintIgnored.has(entry.name) && (entry.isDirectory() || entry.isSymbolicLink() ||
-          entry.name === '.git' || entry.name === '.DS_Store' || entry.name === 'Thumbs.db')) continue;
-      const relative = prefix ? prefix + '/' + entry.name : entry.name;
-      const target = join(directory, entry.name);
-      if (entry.isDirectory()) {
-        const failure = await walk(target, relative);
-        if (failure) return failure;
-      } else if (entry.isSymbolicLink()) {
-        let link;
-        try {
-          link = await readlink(target);
-        } catch {
-          return '存在无法读取的符号链接';
-        }
-        files += 1;
-        if (files > workspaceFingerprintLimits.files) {
-          return `超过 ${workspaceFingerprintLimits.files} 个文件的扫描上限`;
-        }
-        summary.update('link\0' + relative + '\0' + link + '\n');
-      } else if (entry.isFile()) {
-        const info = fileInfo(target);
-        if (!info || !info.isFile()) return '存在无法读取的工作区文件';
-        bytes += info.size;
-        files += 1;
-        if (files > workspaceFingerprintLimits.files) {
-          return `超过 ${workspaceFingerprintLimits.files} 个文件的扫描上限`;
-        }
-        if (bytes > workspaceFingerprintLimits.bytes) {
-          return `超过 ${Math.floor(workspaceFingerprintLimits.bytes / 1024 / 1024)} MiB 的扫描上限`;
-        }
-        const digest = await digestRegularFile(target, info.size);
-        if (!digest) return '存在无法读取或读取期间发生变化的工作区文件';
-        summary.update('file\0' + relative + '\0' + (digest.mode & 0o7777).toString(8) + '\0' +
-          digest.size + '\0' + digest.sha256 + '\n');
-      } else {
-        return '工作区包含无法核验的特殊文件';
-      }
-    }
-    return undefined;
-  };
-  const failure = await walk(rootPath, '');
-  return failure ? { reason: failure } : {
-    fingerprint: {
-      digest: summary.digest('hex'),
-      files,
-      bytes,
-    }
-  };
 }
 
 function workspaceFingerprintsEqual(left?: WorkflowWorkspaceFingerprint, right?: WorkflowWorkspaceFingerprint) {
@@ -1929,12 +1821,18 @@ export class WorkflowPipelineEngine {
     const stage = execution.run.stages.find(item => item.taskId === task.id);
     if (!stage || stage.invalidatedAt || (stage.phase !== 'implementing' && stage.phase !== 'fixing')) return;
     const existing = stage.validationResults ?? [];
-    if (result.callId && existing.some(item => item.callId === result.callId && item.actionId === result.actionId)) return;
     const next: WorkflowValidationResult = {
       ...result,
       summary: result.summary.replace(/\s+/gu, ' ').trim().slice(0, 500),
     };
-    this.updateStage(execution, stage.id, { validationResults: [...existing, next].slice(-24) });
+    // 同一 callId 的结果可能先以未绑定最终内容摘要的形式到达，随后再补上；以最新一次为准。
+    const replacedIndex = result.callId
+      ? existing.findIndex(item => item.callId === result.callId && item.actionId === result.actionId)
+      : -1;
+    const merged = replacedIndex >= 0
+      ? existing.map((item, index) => index === replacedIndex ? next : item)
+      : [...existing, next];
+    this.updateStage(execution, stage.id, { validationResults: merged.slice(-24) });
   }
 
   /** 在创建运行记录前固化附件身份与内容摘要；后续恢复、继续和重跑只引用这份快照。 */

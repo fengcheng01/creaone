@@ -138,6 +138,10 @@ function adapter(id, state) {
           });
         }
       }
+      // 模拟“测试通过后又改了文件”：收尾前再写一次，被测内容与最终交付内容就不一致了。
+      if (state.writeAfterValidation) {
+        writeFileSync(join(request.cwd, 'post-validation.txt'), 'changed after validation\n');
+      }
       callbacks.emit('text_delta', { delta: '统一实现已完成并写入实际修改。' });
     },
   };
@@ -155,6 +159,7 @@ async function fixture(t, configure = {}) {
     reviews: configure.reviews ?? [],
     defaultReview: configure.defaultReview ?? passedReview,
     writeFrontend: configure.writeFrontend ?? false,
+    writeAfterValidation: configure.writeAfterValidation ?? false,
     failFirstImplementation: configure.failFirstImplementation ?? false,
     holdFirstImplementation: configure.holdFirstImplementation ?? false,
     maxReviewRounds: configure.maxReviewRounds ?? 3,
@@ -435,6 +440,35 @@ test('返工后旧候选上的验证通过不能替新候选放行', { timeout: 
   const evidence = workflowDeliveryEvidence(finished);
   assert.equal(evidence.state, 'blocked');
   assert.equal(evidence.validations[0].state, 'stale');
+});
+
+test('必需测试通过后 Worker 又改文件，验证已过期且不能交付', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, {
+    requirePlanApproval: true,
+    useWorktree: true,
+    writeAfterValidation: true,
+    validationOutcomes: { npm_test: ['passed'] },
+  });
+  commitPackageManifest(f.root, 'node -e "process.exit(0)"');
+  const started = await f.launch('测试通过后仍继续改动文件');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_test'],
+  });
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.equal(finished.haltReason, 'review_not_passed');
+  assert.match(finished.errorMessage, /验证已过期/u);
+  const validation = finished.stages.flatMap(stage => stage.validationResults ?? []).at(-1);
+  assert.equal(validation?.status, 'passed');
+  assert.ok(validation?.testedContentDigest);
+  assert.ok(validation?.finalContentDigest);
+  assert.notEqual(validation.testedContentDigest, validation.finalContentDigest);
+  const evidence = workflowDeliveryEvidence(finished);
+  assert.equal(evidence.state, 'blocked');
+  assert.equal(evidence.validations[0].state, 'expired');
+  assert.ok(evidence.blockers.some(item => /验证已过期/u.test(item)));
 });
 
 test('手动选择旧模板后仍按前后端两个节点执行', { timeout: 30_000 }, async t => {

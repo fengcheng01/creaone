@@ -7711,6 +7711,7 @@ html[data-theme="dark"] .acp-preset-btn.active {
   color: var(--text-muted);
   font-size: 10.5px;
 }
+.workflow-approval-validation .workflow-approval-validation-note { color: var(--amber); }
 
 .workflow-approval-actions {
   display: flex;
@@ -8580,6 +8581,7 @@ html[data-theme="dark"] {
   color: var(--text-muted);
   font-size: 10.5px;
 }
+.studio-plan-policy .studio-plan-validation-note { color: var(--amber); }
 
 .studio-runtime-banner.looping {
   background: linear-gradient(90deg, var(--red-soft), var(--bg-elevated) 55%);
@@ -12669,6 +12671,48 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
   overflow-wrap: anywhere;
 }
 .delivery-blockers li::marker { color: var(--amber); }
+.delivery-validation-list { display: grid; gap: 5px; min-width: 0; }
+.delivery-validation-list > strong { font-size: 10.5px; color: var(--text-primary); }
+.delivery-validation-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 6px 7px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+.delivery-validation-state {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--amber) 14%, transparent);
+  color: var(--amber);
+  font-size: 9px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.delivery-validation-row.is-passed .delivery-validation-state {
+  color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+.delivery-validation-row.is-expired .delivery-validation-state,
+.delivery-validation-row.is-failed .delivery-validation-state {
+  color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+.delivery-validation-row > div { min-width: 0; }
+.delivery-validation-row strong { display: block; font-size: 10.5px; color: var(--text-primary); }
+.delivery-validation-row p { margin: 1px 0 0; font-size: 9.8px; line-height: 1.45; color: var(--text-muted); overflow-wrap: anywhere; }
+.delivery-validation-note {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
 .diagnosis-notes, .diagnosis-checks { display: grid; gap: 6px; }
 .diagnosis-note {
   display: grid; gap: 3px; padding: 8px 9px; border-radius: 7px;

@@ -826,6 +826,10 @@ export interface WorkflowValidationResult {
   status: ProjectActionStatus;
   summary: string;
   exitCode?: number | null;
+  /** 验证命令启动前的完整工作区内容摘要，用来绑定实际被测内容。 */
+  testedContentDigest?: string;
+  /** Worker 结束写文件时的工作区内容摘要；与测试摘要不一致时结论立即过期。 */
+  finalContentDigest?: string;
   executedAt: string;
   recordedAt: string;
   callId?: string;

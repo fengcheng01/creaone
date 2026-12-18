@@ -105,6 +105,11 @@ test("编排工作台右侧抽屉提供关闭按钮与 Escape，计划审批可�
   assert.match(runCardSource, /workflow-approval-validation/u);
   assert.match(runCardSource, /validationPresets\.filter\(\(preset\) => preset\.enabled\)/u);
   assert.match(runCardSource, /\?\s*\{\s*validationActions\s*\}/u);
+  // 审批卡需说明“勾选即必需验证”，并澄清需求文字不会自动成为系统门禁。
+  assert.match(studioSource, /studio-plan-validation-note/u);
+  assert.match(studioSource, /不会自动成为系统强制门禁/u);
+  assert.match(runCardSource, /workflow-approval-validation-note/u);
+  assert.match(runCardSource, /不会自动成为系统强制门禁/u);
 });
 
 test("审测问题与测试失败从原始输出中独立展示，横幅可直接打开问题单", () => {
@@ -122,6 +127,10 @@ test("审测问题与测试失败从原始输出中独立展示，横幅可直�
   assert.match(diagnosisSource, /entry\.legacyUnverified[\s\S]*历史未核验/u);
   assert.match(issueListSource, /workflow-issue-panel/u);
   assert.match(issueListSource, /修复建议/u);
+  // 结果页展示必需验证结果，并对未勾选场景说明自然语言不自动成为门禁。
+  assert.match(diagnosisSource, /delivery-validation-list/u);
+  assert.match(diagnosisSource, /验证已过期/u);
+  assert.match(diagnosisSource, /不会自动成为系统强制门禁/u);
 });
 
 test("节点详情展示实际派发材料和按真实事件记录的耗时拆解", () => {
