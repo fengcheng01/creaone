@@ -33,6 +33,25 @@ async function buildCellXlsx(setup) {
   return new Uint8Array(await book.xlsx.writeBuffer());
 }
 
+async function buildMinimalXlsx() {
+  const zip = new JSZip();
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`);
+  zip.file('xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`);
+  zip.file('xl/_rels/workbook.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`);
+  zip.file('xl/worksheets/sheet1.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>名称</t></is></c><c r="B1" t="inlineStr"><is><t>金额</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>苹果</t></is></c><c r="B2"><v>12</v></c></row></sheetData></worksheet>`);
+  const buffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  return new Uint8Array(buffer);
+}
+
+test('受限解析：小于 4 KB 的合法 XLSX 通过独立缓冲区传输给 Worker', async () => {
+  const xlsx = await buildMinimalXlsx();
+  assert.ok(xlsx.byteLength < 4096, '样本需落在 Node Buffer 共享池阈值内');
+  const parsed = await readSpreadsheetBytes(xlsx, '.xlsx', undefined, 10);
+  assert.deepEqual(parsed.columns, ['名称', '金额']);
+  assert.equal(parsed.rows[0]['名称'], '苹果');
+  assert.equal(parsed.rows[0]['金额'], 12);
+});
+
 test('受限解析：第 1 行留空时仍保留全部数据行', async () => {
   const xlsx = await buildCellXlsx((sheet) => {
     sheet.getCell('A2').value = 'Alice';

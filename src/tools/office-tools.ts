@@ -81,7 +81,9 @@ function parseInSpreadsheetWorker(
   if (spreadsheetWorkers.size >= 2) {
     return Promise.reject(new ApiError(40001, '其他表格正在解析，请稍后重试'));
   }
-  const copy = Buffer.from(bytes);
+  // Uint8Array.from 总是分配独立的可转移 ArrayBuffer；Buffer.from 在小尺寸时可能落在
+  // Node 的共享内存池里，其底层 ArrayBuffer 不能放入 transferList。
+  const copy = Uint8Array.from(bytes);
   const url = new URL(import.meta.url.endsWith('.ts')
     ? '../runtime/office-spreadsheet-worker.ts'
     : '../runtime/office-spreadsheet-worker.js', import.meta.url);
