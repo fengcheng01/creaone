@@ -1347,8 +1347,12 @@ export async function startRuntime({
             if (binding?.externalSessionId) {
               const externalSessionId = binding.externalSessionId;
               const cwd = store.workspace(session.workspaceId).rootPath ?? hostHomeDirectory();
+              // HTTP 入口先做轻量预检，保留同步拒绝；session-router 在真正派发前
+              // 再做一次完整核验，不能为了省一次分页就跳过最终内容校验。
               await externalSessions.withResumeCheck(id, () =>
-                externalSessions.verifyResume(id, target, externalSessionId, cwd, shutdown.signal));
+                externalSessions.verifyResume(id, target, externalSessionId, cwd, shutdown.signal, {
+                  fullHistory: false,
+                }));
             }
           }
           const started = agent.start(id, input);

@@ -40,6 +40,8 @@ const MIN_APPEND_SPACE = 120;
 const MESSAGE_QUOTE_TITLE = "> 引用 Agent 回复";
 const MESSAGE_QUOTE_TRUNCATED_LINE = "> _（引用已按长度截断）_";
 const MESSAGE_QUOTE_LEGACY_MARKER = MESSAGE_QUOTE_TRUNCATED_LINE.slice(2);
+const MESSAGE_QUOTE_VERSION = "<!-- creaone-quote:v1 -->";
+const MESSAGE_QUOTE_VERSION_LINE = `> ${MESSAGE_QUOTE_VERSION}`;
 const MESSAGE_QUOTE_METADATA = "<!-- creaone-quote:truncated:v1 引用已按长度截断 -->";
 const MESSAGE_QUOTE_METADATA_LINE = `> ${MESSAGE_QUOTE_METADATA}`;
 
@@ -95,6 +97,7 @@ function formatQuoteText(
   return {
     text: [
       MESSAGE_QUOTE_TITLE,
+      MESSAGE_QUOTE_VERSION_LINE,
       ...(truncated ? [MESSAGE_QUOTE_METADATA_LINE] : []),
       ">",
       quoted,
@@ -213,6 +216,11 @@ export function parseMessageQuoteBlocks(content: string): ParsedMessageQuoteCont
   while (cursor < lines.length && lines[cursor].trim().length === 0) cursor += 1;
   while (cursor < lines.length && lines[cursor].trim() === MESSAGE_QUOTE_TITLE) {
     cursor += 1;
+    let versioned = false;
+    if (cursor < lines.length && lines[cursor].trim() === MESSAGE_QUOTE_VERSION_LINE) {
+      versioned = true;
+      cursor += 1;
+    }
     let truncated = false;
     if (cursor < lines.length && lines[cursor].trim() === MESSAGE_QUOTE_METADATA_LINE) {
       truncated = true;
@@ -226,14 +234,12 @@ export function parseMessageQuoteBlocks(content: string): ParsedMessageQuoteCont
       cursor += 1;
     }
     while (quotedLines.at(-1) === "") quotedLines.pop();
-    if (!truncated && quotedLines.length >= 2 &&
-        quotedLines.at(-2) === "" &&
-        quotedLines.at(-1) === MESSAGE_QUOTE_LEGACY_MARKER) {
-      truncated = true;
-      quotedLines.pop();
-      while (quotedLines.at(-1) === "") quotedLines.pop();
-    }
-    const text = quotedLines.map(unescapeQuoteLine).join("\n").trim();
+    // 未带版本且没有明确截断元数据的旧引用一律按原始正文解析。旧版截断标记
+    // 与用户原文可能完全相同，不能为了显示“已截断”而改掉历史内容。
+    const text = quotedLines
+      .map(line => versioned || truncated ? unescapeQuoteLine(line) : line)
+      .join("\n")
+      .trim();
     if (!text) break;
     quotes.push({ text, truncated });
 

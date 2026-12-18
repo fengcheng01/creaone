@@ -20,6 +20,11 @@ export interface ExternalSessionReadResult {
   messages: ExternalSessionMessage[];
   nextCursor?: string;
   sourceRevision: string;
+  /**
+   * 仅当本次 sourceRevision 能发现完整有序历史的大小、内容或顺序变化时才为 true。
+   * 调用方只在这类来源上跨批复用已核对前缀。
+   */
+  sourceRevisionCoversHistory?: boolean;
 }
 
 export interface HarnessTurnSourceEvidence {
@@ -46,7 +51,14 @@ export interface HarnessExternalSessionSource {
   ): Promise<{ sessions: ExternalSessionSummary[]; nextCursor?: string }>;
   read(
     config: UpdateHarnessConfigInput,
-    input: { profileKey: string; externalId: string; cursor?: string; limit: number },
+    input: {
+      profileKey: string;
+      externalId: string;
+      cursor?: string;
+      limit: number;
+      /** 同一顺序扫描的后续页可复用首屏元数据，但仍须返回当前版本供调用方核对。 */
+      baselineRevision?: string;
+    },
     signal: AbortSignal,
   ): Promise<ExternalSessionReadResult>;
   /**

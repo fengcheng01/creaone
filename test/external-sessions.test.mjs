@@ -215,9 +215,11 @@ async function fixture(t, messages, options = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'creaone-external-session-cwd-'));
   const source = createSource(cwd, messages);
   if (options.mutate) options.mutate(source.state);
+  if (options.beforeStart) await options.beforeStart({ home, cwd, source });
   let runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [source.adapter] });
+  let running = true;
   t.after(async () => {
-    await runtime.close();
+    if (running) await runtime.close();
     rmSync(home, { recursive: true, force: true });
     rmSync(cwd, { recursive: true, force: true });
   });
@@ -228,12 +230,39 @@ async function fixture(t, messages, options = {}) {
     signal: AbortSignal.timeout(15000),
   })).json();
   await request('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
-  const restart = async () => {
+  const stop = async () => {
     await runtime.close();
+    running = false;
+  };
+  const start = async () => {
     runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [source.adapter] });
+    running = true;
     await request('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
   };
-  return { home, cwd, source, request, restart };
+  const restart = async () => {
+    await stop();
+    await start();
+  };
+  return { home, cwd, source, request, stop, start, restart };
+}
+
+function downgradeExternalSessionMessages(home) {
+  const database = new DatabaseSync(join(home, 'creaone.sqlite'));
+  try {
+    database.exec('ALTER TABLE external_session_messages RENAME TO external_session_messages_current');
+    database.exec(`CREATE TABLE external_session_messages (
+      session_id TEXT NOT NULL, source_item_id TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT,
+      origin TEXT NOT NULL DEFAULT 'imported',
+      PRIMARY KEY(session_id, source_item_id)
+    )`);
+    database.exec(`INSERT INTO external_session_messages
+      (session_id,source_item_id,role,created_at,origin)
+      SELECT session_id,source_item_id,role,created_at,origin
+      FROM external_session_messages_current`);
+    database.exec('DROP TABLE external_session_messages_current');
+  } finally {
+    database.close();
+  }
 }
 
 const baseMessages = [
@@ -741,7 +770,7 @@ test('已绑定会话可同步追加历史并恢复续接，历史被改写时�
 });
 
 test('版本号不变但来源历史缩短时，同步、直接续接和排队的原线程续接都会停止', { timeout: 30000 }, async t => {
-  const messages = Array.from({ length: 101 }, (_, index) => ({
+  const messages = Array.from({ length: 202 }, (_, index) => ({
     id: `integrity-${index}`,
     role: index % 2 === 0 ? 'user' : 'assistant',
     content: `历史正文 ${index}`,
@@ -768,9 +797,9 @@ test('版本号不变但来源历史缩短时，同步、直接续接和排队�
   assert.equal(synchronized.code, 40901);
   assert.match(synchronized.message, /删除或截断了已导入历史/u);
 
-  // 恢复首屏边界后改写第二页中段：只相信版本号会漏掉这次历史变化。
+  // 恢复首屏边界后改写第二页中段：只核对首屏或只相信版本号都会漏掉这次变化。
   source.state.messages = messages.map((message, index) =>
-    index === 75 ? { ...message, content: '中段已被改写' } : message);
+    index === 151 ? { ...message, content: '第二页中段已被改写' } : message);
   const rewritten = await request('/external-sessions/import', 'POST', {
     ...ref, mode: 'resume', workspaceId: workspace.data.id,
   });
@@ -1557,7 +1586,7 @@ test('并发首次导入在读取来源前互斥，后到请求不会把历史�
   assert.equal(sessions.data.filter(session => session.id === first.data.session.id).length, 1);
 });
 
-test('超过 400 页的来源可分批完成，重启后复用已核对扫描而不重读全部页', { timeout: 60000 }, async t => {
+test('超过 400 页的来源可按导入额度分批完成，重启后从保存的游标继续', { timeout: 60000 }, async t => {
   const messages = Array.from({ length: 2_005 }, (_, index) => ({
     id: `long-${index}`,
     role: index % 2 === 0 ? 'user' : 'assistant',
@@ -1580,7 +1609,7 @@ test('超过 400 页的来源可分批完成，重启后复用已核对扫描而
   assert.equal(first.code, 0, first.message);
   assert.equal(first.data.importedMessages, 2_000);
   assert.equal(first.data.truncated, true);
-  assert.ok(source.state.readCalls > 400);
+  assert.equal(source.state.readCalls, 400);
   const readsAfterScan = source.state.readCalls;
   await restart();
   const second = await request('/external-sessions/import', 'POST', {
@@ -1590,7 +1619,7 @@ test('超过 400 页的来源可分批完成，重启后复用已核对扫描而
   assert.equal(second.data.importedMessages, 5);
   assert.equal(second.data.truncated, false);
   assert.equal(second.data.resumeBound, true);
-  assert.equal(source.state.readCalls - readsAfterScan, 1);
+  assert.equal(source.state.readCalls - readsAfterScan, 2);
 });
 
 test('分页游标自循环或 A-B-A 重复时明确失败并释放来源锁，修正后可重新导入', { timeout: 30000 }, async t => {
@@ -1621,7 +1650,7 @@ test('分页游标自循环或 A-B-A 重复时明确失败并释放来源锁，�
   }
 });
 
-test('持续产生新游标的异常来源会触发资源上限，不再无限占用导入锁', { timeout: 60000 }, async t => {
+test('异常长来源达到单批导入额度即停止，释放导入锁后可从已核对前缀继续', { timeout: 60000 }, async t => {
   const messages = Array.from({ length: 10_001 }, (_, index) => ({
     id: `endless-${index}`,
     role: index % 2 === 0 ? 'user' : 'assistant',
@@ -1633,18 +1662,19 @@ test('持续产生新游标的异常来源会触发资源上限，不再无限�
   const workspace = await request('/workspaces', 'POST', {
     name: '分页资源上限', kind: 'coding', rootPath: cwd,
   });
-  const failed = await request('/external-sessions/import', 'POST', {
+  const first = await request('/external-sessions/import', 'POST', {
     harnessId: 'codex',
     profileKey,
     externalId: 'source-thread-1',
     mode: 'history',
     workspaceId: workspace.data.id,
   });
-  assert.equal(failed.code, 40901);
-  assert.match(failed.message, /安全读取上限/u);
-  assert.equal(source.state.readCalls, 10_000);
+  assert.equal(first.code, 0, first.message);
+  assert.equal(first.data.importedMessages, 2_000);
+  assert.equal(first.data.truncated, true);
+  assert.equal(source.state.readCalls, 2_000);
 
-  // 失败路径已释放互斥锁，后续合法导入还能进入。
+  // 导入锁在达到额度后已经释放，后续合法批次可以继续。
   source.state.pageSize = 100;
   const retried = await request('/external-sessions/import', 'POST', {
     harnessId: 'codex',
@@ -1654,8 +1684,10 @@ test('持续产生新游标的异常来源会触发资源上限，不再无限�
     workspaceId: workspace.data.id,
   });
   assert.equal(retried.code, 0, retried.message);
-  assert.equal(retried.data.totalImported, 2_000);
+  assert.equal(retried.data.importedMessages, 2_000);
+  assert.equal(retried.data.totalImported, 4_000);
   assert.equal(retried.data.truncated, true);
+  assert.equal(source.state.readCalls, 2_040);
 });
 
 test('来源分页中途失败时首批也不落库，重试不会留下半截导入会话', { timeout: 30000 }, async t => {
@@ -1943,4 +1975,207 @@ test('旧库多轮同步按提问轮次补齐回答，不把同文回答写到�
       rmSync(base, { recursive: true, force: true });
     }
   }
+});
+
+test('旧库已标记同步但缺少正文时会先核实并回填，直接发送、排队和重启后都可续聊', { timeout: 30000 }, async t => {
+  const { home, cwd, source, request, stop, start } = await fixture(t, baseMessages);
+  const originalMessages = baseMessages.map(message => ({ ...message }));
+  const workspace = await request('/workspaces', 'POST', {
+    name: '旧库正文回填', kind: 'coding', rootPath: cwd,
+  });
+  const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+  const imported = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(imported.code, 0, imported.message);
+  const sessionId = imported.data.session.id;
+
+  await stop();
+  downgradeExternalSessionMessages(home);
+  await start();
+
+  const blocked = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '尚未修复不能发送' });
+  assert.equal(blocked.code, 40901);
+  assert.equal(source.state.runCalls, 0);
+
+  source.state.messages[0] = { ...source.state.messages[0], content: '来源改写后的提问' };
+  source.state.revision = 'revision-legacy-rewritten';
+  const rewritten = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(rewritten.code, 40901);
+  assert.match(rewritten.message, /改写了?已导入历史/u);
+
+  source.state.messages = originalMessages.map(message => ({ ...message }));
+  source.state.revision = 'revision-legacy-recovered';
+  const synchronized = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(synchronized.code, 0, synchronized.message);
+  assert.equal(synchronized.data.resumeBound, true);
+
+  const readDatabase = () => {
+    const database = new DatabaseSync(join(home, 'creaone.sqlite'));
+    try {
+      return database.prepare(`SELECT source_item_id AS id,content,body_synced AS bodySynced
+        FROM external_session_messages WHERE session_id=? ORDER BY rowid`).all(sessionId);
+    } finally {
+      database.close();
+    }
+  };
+  assert.deepEqual(readDatabase().map(row => ({
+    id: row.id, content: row.content, bodySynced: row.bodySynced,
+  })), [
+    { id: 'm1', content: originalMessages[0].content, bodySynced: 1 },
+    { id: 'm2', content: originalMessages[1].content, bodySynced: 1 },
+  ]);
+
+  const direct = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '回填后直接续聊' });
+  assert.equal(direct.code, 0, direct.message);
+  for (let attempt = 0; attempt < 100 && source.state.runCalls < 1; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(source.state.runCalls, 1);
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const history = await request(`/sessions/${sessionId}/history`);
+    if (history.data.events.some(event => event.type === 'turn_completed')) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+
+  await stop();
+  await start();
+  const queued = await request(`/sessions/${sessionId}/queue`, 'POST', { content: '重启后排队续聊' });
+  assert.equal(queued.code, 0, queued.message);
+  const resumed = await request(`/sessions/${sessionId}/queue`, 'PATCH', {
+    revision: queued.data.revision, op: 'resume',
+  });
+  assert.equal(resumed.code, 0, resumed.message);
+  for (let attempt = 0; attempt < 100 && source.state.runCalls < 2; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(source.state.runCalls, 2);
+  assert.equal(readDatabase().every(row => row.bodySynced === 1 && row.content), true);
+});
+
+test('旧库本地提问与原生系统前缀唯一对应时恢复原回答，不重复导入整轮问答', { timeout: 30000 }, async t => {
+  const prefix = 'Codex 系统提示\n\n只在当前线程生效的规则';
+  const sourceMessages = [
+    { id: 'legacy-prefix-q', role: 'user', content: `${prefix}\n\n旧版本地提问`, createdAt: '2026-12-17T08:00:00.000Z' },
+    { id: 'legacy-prefix-a', role: 'assistant', content: '旧版本地回答', createdAt: '2026-12-17T08:01:00.000Z' },
+  ];
+  const { cwd, source, request } = await fixture(t, sourceMessages, {
+    beforeStart({ home, cwd: sourceCwd }) {
+      const store = new Store(home);
+      const workspace = store.createWorkspace({
+        name: '旧库前缀核对', kind: 'coding', rootPath: realpathSync.native(sourceCwd),
+      });
+      const session = store.createSession({ workspaceId: workspace.id });
+      const timestamp = '2026-12-17T08:00:00.000Z';
+      store.run(`INSERT INTO external_session_imports
+        (session_id,source_harness,source_profile_key,source_external_id,source_cwd,source_revision,
+         imported_through,imported_count,resume_bound,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      session.id, 'codex', profileKey, 'source-thread-1', realpathSync.native(sourceCwd), 'revision-1',
+      null, 2, 1, timestamp, timestamp);
+      store.append(session.id, 'user', 'user_message', {
+        content: '旧版本地提问', turnId: 'legacy-prefix-turn',
+      });
+      store.append(session.id, 'assistant', 'assistant_message', {
+        content: '旧版本地回答', turnId: 'legacy-prefix-turn',
+      });
+      const insert = store.db.prepare(`INSERT INTO external_session_messages
+        (session_id,source_item_id,role,created_at,origin) VALUES (?,?,?,?,?)`);
+      insert.run(session.id, 'legacy-prefix-q', 'user', timestamp, 'local');
+      insert.run(session.id, 'legacy-prefix-a', 'assistant', timestamp, 'local');
+      store.close();
+      downgradeExternalSessionMessages(home);
+    },
+  });
+  const workspace = await request('/workspaces', 'POST', {
+    name: '前缀旧库工作区', kind: 'coding', rootPath: cwd,
+  });
+  const imported = await request('/external-sessions/import', 'POST', {
+    harnessId: 'codex', profileKey, externalId: 'source-thread-1',
+    mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(imported.code, 0, imported.message);
+  assert.equal(imported.data.importedMessages, 0);
+
+  const history = await request(`/sessions/${imported.data.session.id}/history`);
+  const visible = history.data.events.filter(event =>
+    event.type === 'user_message' || event.type === 'assistant_message');
+  assert.deepEqual(visible.map(event => [event.role, event.payload.content, event.payload.turnId]), [
+    ['user', '旧版本地提问', 'legacy-prefix-turn'],
+    ['assistant', '旧版本地回答', 'legacy-prefix-turn'],
+  ]);
+});
+
+test('来源仅对调已确认的整轮顺序时，同步和发送都会拒绝且不启动模型', { timeout: 30000 }, async t => {
+  const messages = [
+    { id: 'order-q1', role: 'user', content: '第一问' },
+    { id: 'order-a1', role: 'assistant', content: '第一答' },
+    { id: 'order-q2', role: 'user', content: '第二问' },
+    { id: 'order-a2', role: 'assistant', content: '第二答' },
+  ];
+  const { cwd, source, request } = await fixture(t, messages);
+  const workspace = await request('/workspaces', 'POST', {
+    name: '历史顺序核对', kind: 'coding', rootPath: cwd,
+  });
+  const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+  const imported = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(imported.code, 0, imported.message);
+  const sessionId = imported.data.session.id;
+
+  source.state.messages = [
+    source.state.messages[2], source.state.messages[3],
+    source.state.messages[0], source.state.messages[1],
+  ];
+  // 版本、更新时间和正文都不变，确保验证命中相对顺序规则而不是普通版本变化。
+  const synchronized = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(synchronized.code, 40901);
+  assert.match(synchronized.message, /重排了?已导入历史/u);
+
+  const sent = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '不能继续发送' });
+  assert.equal(sent.code, 40901);
+  assert.match(sent.message, /重排了?已导入历史/u);
+  assert.equal(source.state.runCalls, 0);
+});
+
+test('受可靠版本保护的长会话分批同步复用已核对前缀，五批读取 104 页且零新增只读 1 页', { timeout: 60000 }, async t => {
+  const content = '长历史正文 '.repeat(120);
+  const messages = Array.from({ length: 10_000 }, (_, index) => ({
+    id: `perf-${index}`,
+    role: index % 2 === 0 ? 'user' : 'assistant',
+    content: `${content}${index}`,
+    createdAt: new Date(Date.UTC(2026, 11, 16, 8, 0, index)).toISOString(),
+  }));
+  const { cwd, source, request } = await fixture(t, messages, {
+    mutate(state) {
+      state.pageSize = 100;
+      state.revisionCoversHistory = true;
+    },
+  });
+  const workspace = await request('/workspaces', 'POST', {
+    name: '长会话读取优化', kind: 'coding', rootPath: cwd,
+  });
+  const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+  for (let batch = 0; batch < 5; batch++) {
+    const imported = await request('/external-sessions/import', 'POST', {
+      ...ref, mode: 'resume', workspaceId: workspace.data.id,
+    });
+    assert.equal(imported.code, 0, `${batch + 1}: ${imported.message}`);
+    assert.equal(imported.data.importedMessages, 2_000);
+  }
+  assert.equal(source.state.readCalls, 104);
+  const repeated = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(repeated.code, 0, repeated.message);
+  assert.equal(repeated.data.importedMessages, 0);
+  assert.equal(repeated.data.resumeBound, true);
+  assert.equal(source.state.readCalls, 105);
 });

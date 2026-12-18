@@ -16,7 +16,7 @@ import type {
 } from './types.ts';
 import {
   externalCwdAvailable, externalIsoTime, externalMessageKey, externalProfileIdentity, externalTextBlocks,
-  normalizeExternalMessages,
+  externalHistoryRevision, normalizeExternalMessages,
 } from './external-sessions-util.ts';
 
 type CodexProcessFactory = (executable: string, options?: { env?: NodeJS.ProcessEnv }) => ChildProcessWithoutNullStreams;
@@ -109,7 +109,17 @@ function codexTurnMessages(turns: unknown[], externalId: string): ExternalSessio
   return normalizeExternalMessages(messages);
 }
 
-function codexSourceRevision(thread: Record<string, unknown>, latestTurn: Record<string, unknown>) {
+function codexHistoryRevision(thread: Record<string, unknown>) {
+  const path = string(thread.path);
+  return externalHistoryRevision(path) ??
+    externalHistoryRevision(path ? `${path}.zst` : undefined);
+}
+
+function codexSourceRevision(
+  thread: Record<string, unknown>,
+  latestTurn: Record<string, unknown>,
+  historyRevision = codexHistoryRevision(thread),
+) {
   const latestItems = Array.isArray(latestTurn.items) ? latestTurn.items : [];
   const itemIds = latestItems.map(item => string(object(item).id)).filter(Boolean);
   return createHash('sha256').update(JSON.stringify({
@@ -125,12 +135,14 @@ function codexSourceRevision(thread: Record<string, unknown>, latestTurn: Record
     latestTurnStatus: latestTurn.status,
     latestTurnCompletedAt: latestTurn.completedAt,
     itemIds,
+    historyRevision,
   })).digest('hex');
 }
 
 class CodexConnection {
   private readonly rpc: JsonRpcStdio;
   private readonly turns = new Map<string, ActiveTurn>();
+  private readonly externalRevisionSnapshots = new Map<string, Record<string, unknown>>();
   readonly ready: Promise<unknown>;
 
   constructor(child: ChildProcessWithoutNullStreams) {
@@ -198,7 +210,7 @@ class CodexConnection {
 
   async readExternalSession(
     profileKey: string,
-    input: { externalId: string; cursor?: string; limit: number },
+    input: { externalId: string; cursor?: string; limit: number; baselineRevision?: string },
     signal: AbortSignal,
   ) {
     await this.waitForReady(signal);
@@ -208,6 +220,11 @@ class CodexConnection {
     }, signal, 20_000));
     const thread = object(read.thread);
     if (string(thread.id) !== input.externalId) throw new ApiError(40401, 'Codex 会话不存在或已移动');
+    const historyRevisionBefore = codexHistoryRevision(thread);
+    const snapshotKey = input.baselineRevision
+      ? `${input.externalId}\0${input.baselineRevision}` : '';
+    let latestTurn = snapshotKey
+      ? this.externalRevisionSnapshots.get(snapshotKey) : undefined;
     const page = object(await this.rpc.request('thread/turns/list', {
       threadId: input.externalId,
       cursor: input.cursor || null,
@@ -215,20 +232,35 @@ class CodexConnection {
       sortDirection: 'asc',
       itemsView: 'full',
     }, signal, 20_000));
-    const latestPage = object(await this.rpc.request('thread/turns/list', {
-      threadId: input.externalId,
-      limit: 1,
-      sortDirection: 'desc',
-      itemsView: 'full',
-    }, signal, 20_000));
+    if (!latestTurn) {
+      const latestPage = object(await this.rpc.request('thread/turns/list', {
+        threadId: input.externalId,
+        limit: 1,
+        sortDirection: 'desc',
+        itemsView: 'full',
+      }, signal, 20_000));
+      latestTurn = object(Array.isArray(latestPage.data) ? latestPage.data[0] : undefined);
+    }
     const turns = Array.isArray(page.data) ? page.data : [];
-    const latestTurn = object(Array.isArray(latestPage.data) ? latestPage.data[0] : undefined);
+    const historyRevision = codexHistoryRevision(thread);
+    if (historyRevisionBefore !== historyRevision) {
+      throw new ApiError(40901, 'Codex 本地历史在读取期间发生变化，请重新同步');
+    }
+    const revision = codexSourceRevision(thread, latestTurn, historyRevision);
+    if (!input.baselineRevision) {
+      if (this.externalRevisionSnapshots.size >= 64) {
+        const oldest = this.externalRevisionSnapshots.keys().next().value;
+        if (oldest) this.externalRevisionSnapshots.delete(oldest);
+      }
+      this.externalRevisionSnapshots.set(`${input.externalId}\0${revision}`, latestTurn);
+    }
     const nextCursor = string(page.nextCursor) || undefined;
     return {
       summary: codexThreadSummary(thread, profileKey),
       messages: codexTurnMessages(turns, input.externalId),
       ...(nextCursor ? { nextCursor } : {}),
-      sourceRevision: codexSourceRevision(thread, latestTurn),
+      sourceRevision: revision,
+      ...(historyRevision ? { sourceRevisionCoversHistory: true } : {}),
     };
   }
 
@@ -536,6 +568,7 @@ class CodexConnection {
   }
 
   close() {
+    this.externalRevisionSnapshots.clear();
     for (const turn of this.turns.values()) turn.fail(new ApiError(50001, 'Codex 引擎连接已关闭'));
     return this.rpc.close();
   }
@@ -589,7 +622,12 @@ export class CodexAdapter implements HarnessAdapter {
         try {
           const result = await this.usingConnection(executable, nativeConfigRevision(this.id), connection => connection.readExternalSession(
             identity.profileKey,
-            { externalId: input.externalId, ...(input.cursor ? { cursor: input.cursor } : {}), limit: input.limit },
+            {
+              externalId: input.externalId,
+              ...(input.cursor ? { cursor: input.cursor } : {}),
+              ...(input.baselineRevision ? { baselineRevision: input.baselineRevision } : {}),
+              limit: input.limit,
+            },
             signal,
           ), { signal });
           return { ...result, profileLabel: identity.profileLabel };

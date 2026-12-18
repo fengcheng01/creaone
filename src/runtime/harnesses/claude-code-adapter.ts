@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,7 +24,7 @@ import type {
 } from './types.ts';
 import {
   externalCwdAvailable, externalIsoTime, externalMessageKey, externalProfileIdentity, externalTextBlocks,
-  normalizeExternalMessages,
+  externalHistoryRevision, normalizeExternalMessages,
 } from './external-sessions-util.ts';
 
 type RunnerOptions = {
@@ -67,10 +67,10 @@ async function defaultClaudeSessionReader(): Promise<ClaudeSessionReader> {
   };
 }
 
-function claudeSourceRevision(info: SDKSessionInfo) {
+function claudeSourceRevision(info: SDKSessionInfo, historyRevision?: string) {
   return createHash('sha256').update(JSON.stringify([
     info.sessionId, info.lastModified, info.fileSize, info.summary, info.customTitle, info.cwd,
-    info.gitBranch, info.archived, info.createdAt,
+    info.gitBranch, info.archived, info.createdAt, historyRevision,
   ])).digest('hex');
 }
 
@@ -122,6 +122,40 @@ function claudeMessages(raw: SessionMessage[], externalId: string, offset: numbe
 }
 
 function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>): HarnessExternalSessionSource {
+  const historyPaths = new Map<string, string>();
+  const historyPath = (sessionId: string) => {
+    if (!/^[A-Za-z0-9._-]+$/u.test(sessionId) || sessionId === '.' || sessionId === '..') return undefined;
+    const saved = historyPaths.get(sessionId);
+    if (saved && externalHistoryRevision(saved)) return saved;
+    if (saved) historyPaths.delete(sessionId);
+    const configRoot = process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), '.claude');
+    const projects = join(configRoot, 'projects');
+    const names: string[] = [];
+    try {
+      for (const entry of readdirSync(projects, { withFileTypes: true })) {
+        if (entry.isDirectory()) names.push(entry.name);
+      }
+    } catch {
+      // 非本地 JSONL 存储没有可直接校验的文件，仍走完整历史核对。
+    }
+    const matches: string[] = [];
+    for (const name of names) {
+      for (const candidate of [
+        join(projects, name, `${sessionId}.jsonl`),
+        join(projects, name, `${sessionId}.jsonl.zst`),
+      ]) {
+        if (externalHistoryRevision(candidate)) matches.push(candidate);
+      }
+    }
+    // SDK 没给出文件路径；同名转录出现多份时无法确认是哪一份，继续保守全量核对。
+    if (matches.length !== 1) return undefined;
+    if (historyPaths.size >= 128) {
+      const oldest = historyPaths.keys().next().value;
+      if (oldest) historyPaths.delete(oldest);
+    }
+    historyPaths.set(sessionId, matches[0]);
+    return matches[0];
+  };
   return {
     harnessId: 'claude-code',
     async list(_config, options, signal) {
@@ -162,6 +196,7 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
         throw new ApiError(40901, 'Claude Code 配置目录已变化，请重新选择来源会话');
       }
       const sdk = await reader();
+      const historyRevisionBefore = externalHistoryRevision(historyPath(input.externalId));
       const info = await sdk.getSessionInfo(input.externalId);
       signal.throwIfAborted();
       if (!info) throw new ApiError(40401, 'Claude Code 会话不存在或已移动');
@@ -172,12 +207,19 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
       signal.throwIfAborted();
       const hasMore = raw.length > limit;
       const messages = claudeMessages(raw.slice(0, limit), input.externalId, offset);
+      const resolvedHistoryPath = historyPath(input.externalId);
+      const historyRevision = resolvedHistoryPath
+        ? externalHistoryRevision(resolvedHistoryPath) : undefined;
+      if (historyRevisionBefore !== historyRevision) {
+        throw new ApiError(40901, 'Claude Code 本地历史在读取期间发生变化，请重新同步');
+      }
       return {
         summary: claudeSummary(info, identity.profileKey),
         profileLabel: identity.profileLabel,
         messages,
         ...(hasMore ? { nextCursor: String(offset + limit) } : {}),
-        sourceRevision: claudeSourceRevision(info),
+        sourceRevision: claudeSourceRevision(info, historyRevision),
+        ...(historyRevision ? { sourceRevisionCoversHistory: true } : {}),
       };
     },
     async captureTurn(_config, input, signal) {
@@ -187,6 +229,7 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
         throw new ApiError(40901, 'Claude Code 配置目录已变化，请重新选择来源会话');
       }
       const sdk = await reader();
+      const historyRevisionBefore = externalHistoryRevision(historyPath(input.externalId));
       const info = await sdk.getSessionInfo(input.externalId);
       signal.throwIfAborted();
       if (!info) throw new ApiError(40401, 'Claude Code 会话不存在或已移动');
@@ -202,12 +245,18 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
       const hasForeignMessages = visible.some(message => !known.has(message.id) && !localIds.has(message.id));
       const userMessageId = input.evidence.messages
         ?.find(message => message.role === 'user' && localIds.has(message.id))?.id;
+      const resolvedHistoryPath = historyPath(input.externalId);
+      const historyRevision = resolvedHistoryPath
+        ? externalHistoryRevision(resolvedHistoryPath) : undefined;
+      if (historyRevisionBefore !== historyRevision) {
+        throw new ApiError(40901, 'Claude Code 本地历史在读取期间发生变化，请重新同步');
+      }
       return {
         summary: claudeSummary(info, identity.profileKey),
         messages: local,
         ...(userMessageId ? { userMessageId } : {}),
         ...(evidence.size && allEvidenceFound && anchored && !hasForeignMessages
-          ? { sourceRevision: claudeSourceRevision(info) } : {}),
+          ? { sourceRevision: claudeSourceRevision(info, historyRevision) } : {}),
       };
     },
   };

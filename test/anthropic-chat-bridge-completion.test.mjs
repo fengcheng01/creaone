@@ -131,6 +131,61 @@ test('Chat 协议桥接只有在工具参数完整时才结束工具调用', asy
   )), /工具参数不是合法 JSON 对象/u);
 });
 
+test('Chat 协议桥接拒绝声称工具调用却没有工具块的响应，并转换旧式 function_call', async () => {
+  assert.throws(() => chatCompletionToAnthropic({
+    choices: [{
+      message: { role: 'assistant', content: '准备读取' },
+      finish_reason: 'tool_calls',
+    }],
+  }, 'bridge-model'), /未返回完整工具调用/u);
+
+  const frames = [];
+  await assert.rejects(async () => {
+    for await (const frame of anthropicSseFromChatResponse(
+      chatStream(
+        { choices: [{ delta: { content: '准备读取' }, finish_reason: null }] },
+        { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+        '[DONE]',
+      ),
+      'bridge-model',
+      new AbortController().signal,
+      64 * 1024,
+    )) {
+      frames.push(frame);
+    }
+  }, /未返回完整工具调用/u);
+  assert.equal(frames.some(frame => frame.includes('event: message_stop')), false);
+
+  const nonStreaming = chatCompletionToAnthropic({
+    choices: [{
+      message: {
+        role: 'assistant',
+        content: '准备读取',
+        function_call: { name: 'read_file', arguments: '{"path":"README.md"}' },
+      },
+      finish_reason: 'function_call',
+    }],
+  }, 'bridge-model');
+  assert.equal(nonStreaming.stop_reason, 'tool_use');
+  assert.deepEqual(
+    nonStreaming.content.filter(block => block.type === 'tool_use').map(block => ({
+      name: block.name,
+      input: block.input,
+    })),
+    [{ name: 'read_file', input: { path: 'README.md' } }],
+  );
+
+  const streaming = await translatedFrames(chatStream(
+    { choices: [{ delta: { function_call: { name: 'read_file' } }, finish_reason: null }] },
+    { choices: [{ delta: { function_call: { arguments: '{"path":"README.md"}' } }, finish_reason: 'function_call' }] },
+    '[DONE]',
+  ));
+  assert.match(streaming, /"type":"tool_use","id":"toolu_/u);
+  assert.match(streaming, /"partial_json":"\{\\"path\\":\\"README.md\\"\}"/u);
+  assert.match(streaming, /"stop_reason":"tool_use"/u);
+  assert.match(streaming, /event: message_stop/u);
+});
+
 test('本机模型转发把空完成和内容过滤作为流式错误交给 Claude Code', async t => {
   const upstreamBodies = [
     'data: [DONE]\n\n',

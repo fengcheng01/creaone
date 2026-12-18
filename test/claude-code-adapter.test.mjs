@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -118,6 +118,71 @@ test('Claude 会话发现和预览只调用只读 SDK，不启动 runner 或恢�
   ]);
   assert.equal(captured.userMessageId, 'u2');
   assert.equal(captured.sourceRevision, undefined);
+});
+
+test('Claude 本地 JSONL 的完整历史指纹会随转录文件变化', async t => {
+  const previous = process.env.CLAUDE_CONFIG_DIR;
+  const config = mkdtempSync(join(tmpdir(), 'creaone-claude-history-'));
+  const project = join(config, 'projects', '-tmp-project');
+  mkdirSync(project, { recursive: true });
+  process.env.CLAUDE_CONFIG_DIR = config;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previous;
+    rmSync(config, { recursive: true, force: true });
+  });
+  const sessionId = 'claude-history-session';
+  const transcript = join(project, `${sessionId}.jsonl`);
+  writeFileSync(transcript, '{"type":"user"}\n');
+  const info = {
+    sessionId,
+    summary: '历史指纹',
+    lastModified: Date.parse('2026-12-17T08:00:00Z'),
+    fileSize: 16,
+    cwd: process.cwd(),
+    createdAt: Date.parse('2026-12-16T08:00:00Z'),
+  };
+  let mutateDuringRead = false;
+  const adapter = new ClaudeCodeAdapter(
+    async function* () { yield { type: 'result', subtype: 'success' }; },
+    async () => ({
+      async listSessions() { return [info]; },
+      async getSessionInfo() { return info; },
+      async getSessionMessages() {
+        if (mutateDuringRead) writeFileSync(transcript, '{"type":"assistant","during":true}\n');
+        return [{
+          type: 'assistant', uuid: 'assistant-history', session_id: sessionId,
+          parent_tool_use_id: null, parent_agent_id: null,
+          message: { content: [{ type: 'text', text: '完整历史' }] },
+        }];
+      },
+    }),
+  );
+  const signal = new AbortController().signal;
+  const listed = await adapter.externalSessions.list({}, { limit: 1 }, signal);
+  const first = await adapter.externalSessions.read({}, {
+    profileKey: listed.sessions[0].profileKey,
+    externalId: sessionId,
+    limit: 10,
+  }, signal);
+  assert.equal(first.sourceRevisionCoversHistory, true);
+  writeFileSync(transcript, '{"type":"assistant","changed":true}\n');
+  const second = await adapter.externalSessions.read({}, {
+    profileKey: listed.sessions[0].profileKey,
+    externalId: sessionId,
+    limit: 10,
+  }, signal);
+  assert.equal(second.sourceRevisionCoversHistory, true);
+  assert.notEqual(second.sourceRevision, first.sourceRevision);
+  mutateDuringRead = true;
+  await assert.rejects(
+    adapter.externalSessions.read({}, {
+      profileKey: listed.sessions[0].profileKey,
+      externalId: sessionId,
+      limit: 10,
+    }, signal),
+    /读取期间发生变化/u,
+  );
 });
 
 test('Claude 续接流归一化并把工具审批交给调用者', async () => {

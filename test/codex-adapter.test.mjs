@@ -116,6 +116,98 @@ rl.on('line', line => {
   }
 });
 
+test('Codex 历史续页复用首屏版本所需的末轮元数据，不逐页重复查询最新轮次', { timeout: 30000 }, async t => {
+  const historyDirectory = mkdtempSync(join(tmpdir(), 'creaone-codex-history-'));
+  const historyFile = join(historyDirectory, 'rollout.jsonl');
+  writeFileSync(historyFile, '{"type":"session_meta"}\n');
+  t.after(() => rmSync(historyDirectory, { recursive: true, force: true }));
+  const stub = String.raw`
+const rl = require('node:readline').createInterface({ input: process.stdin });
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+let latestCalls = 0;
+const thread = {
+  id: 'thread-pages', createdAt: 1765900000, updatedAt: 1765903600,
+  preview: '分页会话', name: '分页会话', model: 'gpt-test', cwd: ${JSON.stringify(process.cwd())},
+  status: { type: 'idle' }, source: 'cli', gitInfo: { branch: 'main' },
+  path: ${JSON.stringify(historyFile)},
+};
+const first = {
+  id: 'turn-first', status: 'completed',
+  items: [{ id: 'item-first', type: 'userMessage', content: [{ type: 'text', text: '第一页' }] }],
+};
+const second = {
+  id: 'turn-latest', status: 'completed',
+  items: [{ id: 'item-latest', type: 'agentMessage', text: '最后一页' }],
+};
+rl.on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: {} });
+  if (method === 'thread/read') return send({ id, result: { thread } });
+  if (method === 'thread/turns/list' && params.sortDirection === 'desc') {
+    latestCalls++;
+    if (latestCalls > 1) {
+      send({ id, error: { code: -32601, message: '最新轮次元数据不应逐页重复读取' } });
+      return;
+    }
+    return send({ id, result: { data: [second], nextCursor: null } });
+  }
+  if (method === 'thread/turns/list') {
+    if (!params.cursor) return send({ id, result: { data: [first], nextCursor: 'page-2' } });
+    if (params.cursor === 'page-2') return send({ id, result: { data: [second], nextCursor: null } });
+    if (params.cursor === 'mutate-page') {
+      require('node:fs').writeFileSync(${JSON.stringify(historyFile)}, '{"type":"changed"}\n');
+      return send({ id, result: { data: [second], nextCursor: null } });
+    }
+  }
+  send({ id, result: {} });
+});
+`;
+  const adapter = new CodexAdapter(() => spawn(process.execPath, ['-e', stub], {
+    detached: process.platform !== 'win32', windowsHide: true, stdio: 'pipe',
+  }));
+  try {
+    const signal = new AbortController().signal;
+    const profileKey = externalProfileIdentity('codex').profileKey;
+    const first = await adapter.externalSessions.read(
+      { executablePath: process.execPath },
+      { profileKey, externalId: 'thread-pages', limit: 1 },
+      signal,
+    );
+    assert.equal(first.nextCursor, 'page-2');
+    assert.equal(first.sourceRevisionCoversHistory, true);
+    const second = await adapter.externalSessions.read(
+      { executablePath: process.execPath },
+      {
+        profileKey,
+        externalId: 'thread-pages',
+        cursor: first.nextCursor,
+        baselineRevision: first.sourceRevision,
+        limit: 1,
+      },
+      signal,
+    );
+    assert.equal(second.sourceRevision, first.sourceRevision);
+    assert.equal(second.sourceRevisionCoversHistory, true);
+    assert.deepEqual(second.messages.map(message => message.content), ['最后一页']);
+    await assert.rejects(
+      adapter.externalSessions.read(
+        { executablePath: process.execPath },
+        {
+          profileKey,
+          externalId: 'thread-pages',
+          cursor: 'mutate-page',
+          baselineRevision: first.sourceRevision,
+          limit: 1,
+        },
+        signal,
+      ),
+      /读取期间发生变化/u,
+    );
+  } finally {
+    await adapter.close();
+  }
+});
+
 test('Codex 只把缺失的只读方法归为版本不支持，会话不存在和连接错误保持真实原因', { timeout: 30000 }, async () => {
   const stub = String.raw`
 const rl = require('node:readline').createInterface({ input: process.stdin });

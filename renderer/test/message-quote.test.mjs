@@ -19,7 +19,7 @@ test("Agent 回复引用保留多行结构并统一换行", () => {
   const quote = formatMessageQuote("  第一行\r\n\r\n第二行\r\n  ");
   assert.equal(
     quote.text,
-    "> 引用 Agent 回复\n>\n> 第一行\n>\n> 第二行",
+    "> 引用 Agent 回复\n> <!-- creaone-quote:v1 -->\n>\n> 第一行\n>\n> 第二行",
   );
   assert.equal(quote.truncated, false);
 });
@@ -30,6 +30,7 @@ test("回复中的 Markdown 标记仍留在同一个引用块中", () => {
     quote.text,
     [
       "> 引用 Agent 回复",
+      "> <!-- creaone-quote:v1 -->",
       ">",
       "> ## 结论",
       "> - 第一项",
@@ -58,7 +59,7 @@ test("引用追加到已有草稿末尾、保留追问空行，空间不足时�
   const appended = appendMessageQuote(existing, "这里需要兼容 Java 8");
   assert.equal(appended.inserted, true);
   assert.equal(appended.truncated, false);
-  assert.match(appended.text, /^请结合前面的结论继续检查\n\n> 引用 Agent 回复\n>\n> 这里需要兼容 Java 8\n\n$/u);
+  assert.match(appended.text, /^请结合前面的结论继续检查\n\n> 引用 Agent 回复\n> <!-- creaone-quote:v1 -->\n>\n> 这里需要兼容 Java 8\n\n$/u);
 
   const trimmed = appendMessageQuote("", "x".repeat(1_500), 1_200);
   assert.equal(trimmed.inserted, true);
@@ -101,10 +102,10 @@ test("多行短句按格式化后的长度保留最长可行前缀，不因首�
   assert.match(appended.text, /> [A-Z]\n> [A-Z]/u);
   assert.match(appended.text, /引用已按长度截断/u);
   const quotedBody = appended.text.split(
-    "> 引用 Agent 回复\n> <!-- creaone-quote:truncated:v1 引用已按长度截断 -->\n>\n",
+    "> 引用 Agent 回复\n> <!-- creaone-quote:v1 -->\n> <!-- creaone-quote:truncated:v1 引用已按长度截断 -->\n>\n",
   )[1]?.split("\n\n")[0] ?? "";
   const rows = quotedBody.split("\n");
-  assert.ok(rows.length > 100, `应保留大量完整短行，实际 ${rows.length}`);
+  assert.ok(rows.length > 80, `应保留大量完整短行，实际 ${rows.length}`);
   assert.ok(rows.every(row => /^> [A-Z]$/u.test(row)), "截断应停在完整行边界");
 });
 
@@ -118,12 +119,14 @@ test("结构化引用可组合多个摘录并保持正文和截断标记，解�
     content,
     [
       "> 引用 Agent 回复",
+      "> <!-- creaone-quote:v1 -->",
       ">",
       "> 第一段",
       ">",
       "> 含 > 引用",
       "",
       "> 引用 Agent 回复",
+      "> <!-- creaone-quote:v1 -->",
       "> <!-- creaone-quote:truncated:v1 引用已按长度截断 -->",
       ">",
       `> ${"第二段".repeat(20)}`,
@@ -140,26 +143,48 @@ test("结构化引用可组合多个摘录并保持正文和截断标记，解�
   assert.equal(parsed.body, "请按这个方向继续修改");
 });
 
+test("旧存档引用保留字面截断提示和反斜杠，重新编辑不会改写原文", () => {
+  const archived = [
+    "> 引用 Agent 回复",
+    ">",
+    "> 第一段",
+    "> \\_（引用已按长度截断）_",
+  ].join("\n");
+  const parsed = parseMessageQuoteBlocks(archived);
+  assert.deepEqual(parsed.quotes, [{
+    text: "第一段\n\\_（引用已按长度截断）_",
+    truncated: false,
+  }]);
+  const resent = composeMessageWithQuotes(parsed.body, parsed.quotes);
+  assert.deepEqual(parseMessageQuoteBlocks(resent), parsed);
+});
+
 test("引用刚好完整放得下时不截断，差一个字符才进入截断分支", () => {
   const selection = "a".repeat(500);
-  const exact = fitComposerReplyQuote("字".repeat(18_968), [], selection);
+  const fullQuoteLength = composeMessageWithQuotes("", [{
+    text: selection,
+    truncated: false,
+  }]).length;
+  const exactBodyLength =
+    MAX_DRAFT_TEXT_LENGTH - MESSAGE_QUOTE_FOLLOW_UP_RESERVE - fullQuoteLength - 2;
+  const exact = fitComposerReplyQuote("字".repeat(exactBodyLength), [], selection);
   assert.equal(exact.inserted, true);
   assert.equal(exact.truncated, false);
   assert.equal(exact.text, selection);
   assert.equal(
-    composeMessageWithQuotes("字".repeat(18_968), [{
+    composeMessageWithQuotes("字".repeat(exactBodyLength), [{
       text: exact.text,
       truncated: exact.truncated,
     }]).length,
     MAX_DRAFT_TEXT_LENGTH - MESSAGE_QUOTE_FOLLOW_UP_RESERVE,
   );
 
-  const oneShort = fitComposerReplyQuote("字".repeat(18_969), [], selection);
+  const oneShort = fitComposerReplyQuote("字".repeat(exactBodyLength + 1), [], selection);
   assert.equal(oneShort.inserted, true);
   assert.equal(oneShort.truncated, true);
   assert.ok(oneShort.text.length < selection.length);
 
-  const emoji = fitComposerReplyQuote("字".repeat(18_968), [], "a".repeat(498) + "😀😀");
+  const emoji = fitComposerReplyQuote("字".repeat(exactBodyLength), [], "a".repeat(498) + "😀😀");
   assert.equal(emoji.inserted, true);
   assert.equal(emoji.truncated, true);
   assert.equal(/[\uD800-\uDFFF]$/u.test(emoji.text), false);

@@ -333,7 +333,10 @@ function toolInput(value: unknown): JsonObject {
 }
 
 function finishReason(value: unknown, hasTools: boolean) {
-  if (hasTools || value === 'tool_calls' || value === 'function_call') return 'tool_use';
+  if (!hasTools && (value === 'tool_calls' || value === 'function_call')) {
+    throw new ModelProtocolBridgeError('模型服务声明了工具调用终态，但未返回完整工具调用', 502, 'api_error');
+  }
+  if (hasTools) return 'tool_use';
   if (value === 'length') return 'max_tokens';
   return 'end_turn';
 }
@@ -402,7 +405,12 @@ export function chatCompletionToAnthropic(
   const text = responseContent(message.content);
   const hasText = /\S/u.test(text);
   if (text) content.push({ type: 'text', text });
-  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  const toolCalls = Array.isArray(message.tool_calls) && message.tool_calls.length
+    ? message.tool_calls
+    : object(message.function_call) ? [{
+        id: string(message.tool_call_id),
+        function: message.function_call,
+      }] : [];
   const toolCallIds: string[] = [];
   for (const raw of toolCalls) {
     const call = object(raw);
@@ -419,6 +427,7 @@ export function chatCompletionToAnthropic(
     });
   }
   assertCompletionOutput(hasText, toolCalls.length > 0);
+  const stopReason = finishReason(choice.finish_reason, toolCalls.length > 0);
   if (reasoning) reasoningCache?.remember(toolCallIds, reasoning);
   if (!content.length) content.push({ type: 'text', text: '' });
   return {
@@ -427,7 +436,7 @@ export function chatCompletionToAnthropic(
     role: 'assistant',
     model: modelId,
     content,
-    stop_reason: finishReason(choice.finish_reason, toolCalls.length > 0),
+    stop_reason: stopReason,
     stop_sequence: null,
     usage: usageFromChat(body.usage),
   };
@@ -708,6 +717,31 @@ export async function* anthropicSseFromChatResponse(
           }));
         }
       });
+    } else if (object(delta.function_call)) {
+      // OpenAI 旧式 function_call 与正文可以同时出现；只要名称和参数完整，
+      // 同样转换成可校验的 tool_use 块，不能在缺少块时保留 tool_use 终态。
+      const fn = object(delta.function_call)!;
+      let state = tools.get(0);
+      if (!state) {
+        state = { name: '', started: false, pendingArguments: [], argumentText: '' };
+        tools.set(0, state);
+      }
+      const id = string(delta.function_call_id) || string(delta.tool_call_id);
+      if (state.id === undefined && id) state.id = id;
+      if (!state.name && string(fn.name)) state.name = string(fn.name);
+      let argumentsText = '';
+      if (typeof fn.arguments === 'string') argumentsText = fn.arguments;
+      else if (fn.arguments && typeof fn.arguments === 'object') argumentsText = JSON.stringify(fn.arguments);
+      if (argumentsText) state.argumentText += argumentsText;
+      if (!state.started) {
+        if (argumentsText) state.pendingArguments.push(argumentsText);
+        frames.push(...startTool(state));
+      } else if (argumentsText && state.blockIndex !== undefined) {
+        frames.push(sseFrame('content_block_delta', {
+          type: 'content_block_delta', index: state.blockIndex,
+          delta: { type: 'input_json_delta', partial_json: argumentsText },
+        }));
+      }
     }
     return frames;
   };
@@ -747,11 +781,12 @@ export async function* anthropicSseFromChatResponse(
     if (!sawDone && finish === undefined) {
       throw new ModelProtocolBridgeError('模型服务在完成信号前中断了响应', 502, 'api_error');
     }
+    assertCompletionOutput(hasText, tools.size > 0);
+    const stopReason = finishReason(finish, tools.size > 0);
     for (const state of tools.values()) {
       if (!state.name) throw new ModelProtocolBridgeError('模型服务返回了缺少名称的工具调用', 502, 'api_error');
       toolInput(state.argumentText);
     }
-    assertCompletionOutput(hasText, tools.size > 0);
     for (const state of tools.values()) {
       if (!state.started) {
         for (const frame of startTool(state)) yield frame;
@@ -776,7 +811,7 @@ export async function* anthropicSseFromChatResponse(
     const finalUsage = usageFromChat(usage);
     yield sseFrame('message_delta', {
       type: 'message_delta',
-      delta: { stop_reason: finishReason(finish, tools.size > 0), stop_sequence: null },
+      delta: { stop_reason: stopReason, stop_sequence: null },
       usage: {
         output_tokens: finalUsage.output_tokens,
         input_tokens: finalUsage.input_tokens,

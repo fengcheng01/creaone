@@ -99,6 +99,8 @@ const schema = /* sql */ `
     source_updated_at TEXT NOT NULL,
     message_count INTEGER NOT NULL,
     byte_count INTEGER NOT NULL,
+    complete INTEGER NOT NULL DEFAULT 1,
+    next_cursor TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY(source_harness, source_profile_key, source_external_id)
   );
@@ -510,6 +512,10 @@ export function migrate(db: DatabaseSync): void {
       content: 'TEXT',
       body_synced: 'INTEGER NOT NULL DEFAULT 0',
       event_id: 'TEXT',
+    });
+    addMissingColumns(db, 'external_session_scans', {
+      complete: 'INTEGER NOT NULL DEFAULT 1',
+      next_cursor: 'TEXT',
     });
     if (!externalMessageColumns.includes('body_synced')) {
       // imported 记录正文已在导入时完整写入。旧 local 记录只能证明曾见过来源 ID，

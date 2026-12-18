@@ -45,6 +45,28 @@ export function externalCwdAvailable(cwd: string | undefined) {
   }
 }
 
+/**
+ * 本地转录文件的可变元数据指纹。大小、mtime、ctime、inode 任意变化都会产生
+ * 新值；仅返回摘要，不把来源文件路径写入扫描缓存。
+ */
+export function externalHistoryRevision(path: string | undefined) {
+  if (!path) return undefined;
+  try {
+    const stat = statSync(path, { bigint: true });
+    if (!stat.isFile()) return undefined;
+    return createHash('sha256').update(JSON.stringify([
+      stat.dev.toString(),
+      stat.ino.toString(),
+      stat.size.toString(),
+      stat.mtimeNs.toString(),
+      stat.ctimeNs.toString(),
+      stat.birthtimeNs.toString(),
+    ])).digest('hex');
+  } catch {
+    return undefined;
+  }
+}
+
 export function externalIsoTime(value: unknown, unit: 'seconds' | 'milliseconds' = 'milliseconds') {
   const number = typeof value === 'number' && Number.isFinite(value)
     ? value : typeof value === 'string' && value.trim() ? Number(value) : Number.NaN;

@@ -59,6 +59,14 @@ function normalizedLineEndings(value: string) {
   return value.replace(/\r\n?/gu, '\n');
 }
 
+function hasPrefixedPrompt(source: string, local: string) {
+  const incoming = normalizedLineEndings(source);
+  const visible = normalizedLineEndings(local);
+  return Boolean(visible) &&
+    incoming.length > visible.length + 2 &&
+    incoming.endsWith(`\n\n${visible}`);
+}
+
 export class ExternalSessions implements ExternalSessionContinuity {
   private readonly store: Store;
   private readonly registry: HarnessRegistry;
@@ -126,6 +134,142 @@ export class ExternalSessions implements ExternalSessionContinuity {
       }
     }
     return [...collected.values()];
+  }
+
+  /**
+   * 导入只需要核对已登记消息并收集本次额度内的新消息，不要求每批都重读
+   * 尚未导入的尾部。只有来源声明版本覆盖完整历史且版本未变时，才复用上次
+   * 保存的前缀和游标；其余来源仍会逐页核对全部已登记消息。
+   */
+  private async collectImportHistory(
+    read: (cursor?: string) => Promise<ExternalSessionReadResult>,
+    first: ExternalSessionReadResult,
+    input: {
+      knownIds: Set<string>;
+      records: Map<string, ExternalSessionMessageRecord>;
+      cached?: ExternalSessionScan;
+      trustCachedPrefix: boolean;
+    },
+  ): Promise<{
+    messages: ExternalSessionMessage[];
+    complete: boolean;
+    scanComplete: boolean;
+    nextCursor?: string;
+    reused: boolean;
+  }> {
+    const collected = new Map<string, ExternalSessionMessage>();
+    const seenCursors = new Set<string>();
+    const plannedIds = new Set<string>();
+    let plannedCount = 0;
+    let plannedBytes = 0;
+    let capacityClosed = false;
+    let skippedForCapacity = false;
+    let scannedPages = 1;
+    let sourceEnded = false;
+
+    const addMessage = (message: ExternalSessionMessage) => {
+      if (Buffer.byteLength(message.content) > importByteLimit) {
+        throw new ApiError(40001, '来源会话包含超过 8 MiB 的单条消息，暂不支持直接导入');
+      }
+      const previous = collected.get(message.id);
+      if (previous) {
+        if (previous.role !== message.role || previous.content !== message.content) {
+          throw new ApiError(40901, '源会话对同一条消息返回了不同内容，已停止写入');
+        }
+        return;
+      }
+      collected.set(message.id, message);
+      const needsImport = input.records.get(message.id)?.bodySynced !== true;
+      if (!needsImport || plannedIds.has(message.id)) return;
+      const messageBytes = Buffer.byteLength(message.content);
+      if (capacityClosed ||
+          plannedCount >= importMessageLimit ||
+          plannedBytes + messageBytes > importByteLimit) {
+        capacityClosed = true;
+        skippedForCapacity = true;
+        return;
+      }
+      plannedIds.add(message.id);
+      plannedCount += 1;
+      plannedBytes += messageBytes;
+      if (plannedCount >= importMessageLimit || plannedBytes >= importByteLimit) capacityClosed = true;
+    };
+    const allKnownScanned = () =>
+      input.knownIds.size === 0 || [...input.knownIds].every(id => collected.has(id));
+
+    let cursor: string | undefined;
+    if (input.cached && input.trustCachedPrefix && input.cached.complete !== false) {
+      for (const message of input.cached.messages) addMessage(message);
+      // 完整且受版本保护的缓存不需要继续追尾；调用方已核对首屏前缀和元数据。
+      return {
+        messages: [...collected.values()],
+        complete: !skippedForCapacity,
+        scanComplete: true,
+        reused: true,
+      };
+    }
+    if (input.cached && input.trustCachedPrefix && input.cached.nextCursor) {
+      for (const message of input.cached.messages) addMessage(message);
+      cursor = input.cached.nextCursor;
+    } else {
+      for (const message of first.messages) addMessage(message);
+      cursor = first.nextCursor;
+    }
+    if (!cursor) sourceEnded = true;
+
+    while (cursor && !(capacityClosed && allKnownScanned())) {
+      if (seenCursors.has(cursor)) {
+        throw new ApiError(40901, '源会话分页游标发生循环，已停止读取并保留当前历史');
+      }
+      if (scannedPages >= importScanPageLimit) {
+        throw new ApiError(40901, '源会话分页超过安全读取上限，已停止同步并保留当前历史');
+      }
+      seenCursors.add(cursor);
+      scannedPages += 1;
+      const page = await read(cursor);
+      if (page.sourceRevision !== first.sourceRevision) {
+        throw new ApiError(40901, '源会话在导入过程中发生变化，已停止写入，请重新预览后再导入');
+      }
+      for (const message of page.messages) addMessage(message);
+      cursor = page.nextCursor;
+      if (cursor && seenCursors.has(cursor)) {
+        throw new ApiError(40901, '源会话分页游标发生循环，已停止读取并保留当前历史');
+      }
+      if (!cursor) sourceEnded = true;
+    }
+
+    const complete = sourceEnded && !skippedForCapacity;
+    return {
+      messages: [...collected.values()],
+      complete,
+      scanComplete: sourceEnded,
+      ...(!complete && cursor && !skippedForCapacity ? { nextCursor: cursor } : {}),
+      reused: false,
+    };
+  }
+
+  private assertConfirmedHistoryOrder(
+    records: Map<string, ExternalSessionMessageRecord>,
+    previous: ExternalSessionScan | undefined,
+    current: ExternalSessionMessage[],
+  ) {
+    const confirmed = [...records.values()].filter(record => record.bodySynced).map(record => record.id);
+    if (confirmed.length < 2) return;
+    const confirmedIds = new Set(confirmed);
+    const cachedOrder = previous?.messages
+      .filter(message => confirmedIds.has(message.id))
+      .map(message => message.id) ?? [];
+    const previousOrder = cachedOrder.length === confirmed.length
+      ? cachedOrder : confirmed;
+    const positions = new Map(current.map((message, position) => [message.id, position]));
+    let lastPosition = -1;
+    for (const id of previousOrder) {
+      const position = positions.get(id);
+      if (position === undefined || position < lastPosition) {
+        throw new ApiError(40901, '源会话已重排已导入历史，已停止续接；请保留本地历史并改从历史交接');
+      }
+      lastPosition = position;
+    }
   }
 
   beginTurn(sessionId: string) {
@@ -341,20 +485,23 @@ export class ExternalSessions implements ExternalSessionContinuity {
       const combinedSignal = AbortSignal.any([signal, this.signal]);
       const config = this.config(input.harnessId);
       const cached = this.store.externalSessionScan(input.harnessId, input.profileKey, input.externalId);
+      let baselineRevision = '';
       const read = (cursor: string | undefined, limit = importPageLimit) => source.read(config, {
         profileKey: input.profileKey,
         externalId: input.externalId,
         ...(cursor ? { cursor } : {}),
         limit,
+        ...(cursor && baselineRevision ? { baselineRevision } : {}),
       }, combinedSignal);
       const first = await read(undefined);
-      const baselineRevision = first.sourceRevision;
+      baselineRevision = first.sourceRevision;
       const summary = first.summary;
       if (summary.harnessId !== input.harnessId || summary.externalId !== input.externalId) {
         throw new ApiError(40901, '来源会话标识不一致，请重新选择');
       }
-      let scanMessages: ExternalSessionMessage[];
-      let reusedScan = false;
+      const initialRecords = existing
+        ? this.store.externalSessionMessageRecords(existing.sessionId)
+        : new Map<string, ExternalSessionMessageRecord>();
       const cacheMetadataMatches = Boolean(cached && baselineRevision &&
         cached.sourceRevision === baselineRevision &&
         cached.sourceUpdatedAt === summary.updatedAt &&
@@ -367,32 +514,44 @@ export class ExternalSessions implements ExternalSessionContinuity {
         }));
       const exactWholeHistory = Boolean(cached && !first.nextCursor &&
         first.messages.length === cached.messages.length && firstMatchesCachedPrefix);
-      const trustedHistoryRevision = source.sourceRevisionCoversHistory === true &&
-        firstMatchesCachedPrefix;
-      if (cached && cacheMetadataMatches && (exactWholeHistory || trustedHistoryRevision)) {
-        scanMessages = [...cached.messages];
-        reusedScan = true;
-      } else {
-        scanMessages = await this.collectSourceHistory(read, first);
-      }
-      if (scanMessages.some(message =>
-        Buffer.byteLength(message.content) > importByteLimit)) {
-        throw new ApiError(40001, '来源会话包含超过 8 MiB 的单条消息，暂不支持直接导入');
-      }
+      const revisionCoversHistory = first.sourceRevisionCoversHistory === true ||
+        source.sourceRevisionCoversHistory === true;
+      const trustCachedPrefix = Boolean(cached && cacheMetadataMatches &&
+        firstMatchesCachedPrefix &&
+        (exactWholeHistory || revisionCoversHistory));
+      const collected = await this.collectImportHistory(read, first, {
+        knownIds: new Set(initialRecords.keys()),
+        records: initialRecords,
+        cached,
+        trustCachedPrefix,
+      });
+      const {
+        messages: scanMessages,
+        complete: collectedComplete,
+        scanComplete,
+        nextCursor: scanNextCursor,
+        reused: reusedScan,
+      } = collected;
       const baselineScan: ExternalSessionScan = {
         sourceRevision: baselineRevision,
         sourceUpdatedAt: summary.updatedAt,
         ...(canonicalOptional(summary.cwd) ? { sourceCwd: canonicalOptional(summary.cwd) } : {}),
         messages: scanMessages,
+        complete: scanComplete,
+        ...(scanNextCursor ? { nextCursor: scanNextCursor } : {}),
       };
-      const expectedIds = existing
-        ? new Set(this.store.externalSessionMessageRecords(existing.sessionId).keys())
-        : new Set<string>();
+      const expectedIds = new Set(initialRecords.keys());
       const scannedIds = new Set(scanMessages.map(message => message.id));
       const scanById = new Map(scanMessages.map(message => [message.id, message]));
       if ([...expectedIds].some(id => !scannedIds.has(id))) {
         throw new ApiError(40901, '源会话已删除或截断了已导入历史，已停止续接；请保留本地历史并改从历史交接');
       }
+      this.assertConfirmedHistoryOrder(initialRecords, cached, scanMessages);
+      const legacyReview = {
+        blockedIds: new Set<string>(),
+        unverifiableIds: new Set<string>(),
+        ambiguous: 0,
+      };
       const mergeContent = (value: string) => normalizedLineEndings(value).trim().replace(/\n+/gu, '');
       const validateRecords = () => {
         if (!existing) return;
@@ -400,7 +559,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
         const legacyImported = this.store.externalSessionImportedMessages(existing.sessionId);
         for (const record of records.values()) {
           const legacy = legacyImported.get(record.id);
-          if (!record.content && legacy) record.content = legacy.content;
+          if (!record.content && legacy && legacy.role === record.role) record.content = legacy.content;
           const current = scanById.get(record.id);
           if (!current) {
             throw new ApiError(40901, '源会话已删除或截断了已导入历史，已停止续接；请保留本地历史并改从历史交接');
@@ -408,7 +567,10 @@ export class ExternalSessions implements ExternalSessionContinuity {
           if (current.role !== record.role) {
             throw new ApiError(40901, '源会话已改写已导入历史，已停止续接；请保留本地历史并改从历史交接');
           }
-          if (!record.content) continue;
+          if (!record.content) {
+            if (record.bodySynced) legacyReview.unverifiableIds.add(record.id);
+            continue;
+          }
           const stored = normalizedLineEndings(record.content);
           const incoming = normalizedLineEndings(current.content);
           const same = stored === incoming;
@@ -449,7 +611,6 @@ export class ExternalSessions implements ExternalSessionContinuity {
       // 补核待处理轮次、重新校验历史和提交导入必须在同一事务中完成。
       // 任何失败都回滚，来源版本和待核对状态不会只推进一半。
       const pendingCaptures = syncSessionId ? await this.capturePendingTurns(syncSessionId) : [];
-      const legacyReview = { blockedIds: new Set<string>(), ambiguous: 0 };
       const committed = this.store.transaction(() => {
         for (const { pending, local, captured } of pendingCaptures) {
           if (captured.sourceRevision && captured.sourceRevision !== baselineRevision) {
@@ -466,6 +627,13 @@ export class ExternalSessions implements ExternalSessionContinuity {
           this.store.deletePendingExternalSessionTurn(pending.id);
         }
         validateRecords();
+        if (existing) {
+          this.assertConfirmedHistoryOrder(
+            this.store.externalSessionMessageRecords(existing.sessionId),
+            cached,
+            scanMessages,
+          );
+        }
 
         let records = existing
           ? this.store.externalSessionMessageRecords(existing.sessionId) : new Map<string, ExternalSessionMessageRecord>();
@@ -473,7 +641,14 @@ export class ExternalSessions implements ExternalSessionContinuity {
           ? this.store.externalSessionImportedMessages(existing.sessionId) : new Map();
         for (const record of records.values()) {
           const legacy = legacyImported.get(record.id);
-          if (!record.content && legacy) record.content = legacy.content;
+          if (!record.content && legacy && legacy.role === record.role) {
+            record.content = legacy.content;
+            // 旧版本迁移只补了“已同步”标记，没有把已核实正文留在消息表。
+            // 发送前的最终核验会直接读这张表，因此校验成功后必须在事务内回填。
+            this.store.run(`UPDATE external_session_messages SET content=?
+              WHERE session_id=? AND source_item_id=? AND content IS NULL AND body_synced=1`,
+            legacy.content, existing!.sessionId, record.id);
+          }
         }
         if (existing) {
           const localEvents = this.store.externalSessionLocalEvents(existing.sessionId).flatMap(event => {
@@ -507,7 +682,8 @@ export class ExternalSessions implements ExternalSessionContinuity {
               throw new ApiError(40901, '源会话回复尚未完整落盘，已保留本地正文，请稍后重新同步');
             }
             const complete = role === 'user'
-              ? localContent === sourceContent
+              ? normalizedLineEndings(sourceMessage.content) === normalizedLineEndings(candidate.content) ||
+                hasPrefixedPrompt(sourceMessage.content, candidate.content)
               : localContent === sourceContent || sourceContent.startsWith(localContent);
             if (!complete) return false;
             this.store.bindLegacyExternalSessionMessage(
@@ -527,7 +703,9 @@ export class ExternalSessions implements ExternalSessionContinuity {
             if (sourceMessage.role !== localEvent.role) return false;
             const sourceContent = mergeContent(sourceMessage.content);
             const localContent = mergeContent(localEvent.content);
-            return localContent === sourceContent ||
+            return normalizedLineEndings(sourceMessage.content) === normalizedLineEndings(localEvent.content) ||
+              (sourceMessage.role === 'user' &&
+                hasPrefixedPrompt(sourceMessage.content, localEvent.content)) ||
               (sourceMessage.role === 'assistant' && localContent.length > 0 &&
                 (sourceContent.startsWith(localContent) || localContent.startsWith(sourceContent)));
           };
@@ -537,9 +715,19 @@ export class ExternalSessions implements ExternalSessionContinuity {
             if (!needsLegacyBinding(record) || record.role !== 'user') continue;
             const sourceMessage = scanById.get(record.id);
             if (!sourceMessage) continue;
-            const candidate = localEvents.find(event =>
+            const candidates = localEvents.filter(event =>
               !mapped.has(event.id) && compatible(sourceMessage, event));
-            if (candidate) bindLegacy(record, sourceMessage, candidate, 'user');
+            const exact = candidates.filter(event =>
+              normalizedLineEndings(event.content) === normalizedLineEndings(sourceMessage.content));
+            const prefixed = candidates.filter(event =>
+              hasPrefixedPrompt(sourceMessage.content, event.content));
+            const best = exact.length ? exact : prefixed;
+            if (best.length > 1) {
+              legacyReview.ambiguous += 1;
+              legacyReview.blockedIds.add(record.id);
+              continue;
+            }
+            if (best[0]) bindLegacy(record, sourceMessage, best[0], 'user');
           }
 
           const previousSourceUser = new Map<string, string>();
@@ -617,7 +805,8 @@ export class ExternalSessions implements ExternalSessionContinuity {
           group.every(record => record.content.trim() ||
             Boolean(scanById.get(record.id)?.content.trim())))
           .map(([eventId]) => eventId);
-        const complete = !limited && legacyReview.ambiguous === 0;
+        const complete = collectedComplete && !limited &&
+          legacyReview.ambiguous === 0 && legacyReview.unverifiableIds.size === 0;
         if (!reusedScan) {
           this.store.saveExternalSessionScan(input.harnessId, input.profileKey, input.externalId, baselineScan);
         }
@@ -626,7 +815,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
           this.store.run(`UPDATE external_session_messages SET content=?,body_synced=0
             WHERE session_id=? AND source_item_id=?`, message.content.trim(), existing!.sessionId, message.id);
         }
-        const nextCursor = limited ? '0' : undefined;
+        const nextCursor = !complete ? '0' : undefined;
         const stored = this.store.importExternalSession({
           sourceHarness: input.harnessId,
           profileKey: input.profileKey,
@@ -649,12 +838,15 @@ export class ExternalSessions implements ExternalSessionContinuity {
         });
         return { stored, complete, limited, legacyReview };
       });
-      const { stored, complete, limited } = committed;
+      const { stored, complete } = committed;
       const workspaceName = newWorkspace?.name;
-      const nextCursor = limited ? '0' : undefined;
+      const nextCursor = !complete ? '0' : undefined;
       const warnings: string[] = [];
       if (legacyReview.ambiguous > 0) {
         warnings.push('旧版本地消息存在多个同轮候选，无法可靠判断对应关系；已保留原记录并暂停续接，请核对后改从历史交接');
+      }
+      if (legacyReview.unverifiableIds.size > 0) {
+        warnings.push('旧版本地消息缺少可核实的原生正文，已保留原记录并暂停续接，请核对后改从历史交接');
       }
       if (input.mode === 'history') {
         warnings.push('已导入可见文字历史；未继承原 CLI 的工具、权限、附件、MCP 或插件配置。');
@@ -691,19 +883,23 @@ export class ExternalSessions implements ExternalSessionContinuity {
     externalId: string,
     actualCwd: string,
     signal: AbortSignal = this.signal,
+    options: { fullHistory?: boolean } = {},
   ) {
     const imported = this.store.externalSessionImport(sessionId);
     if (!imported || !imported.resumeBound || imported.sourceHarness !== harnessId ||
         imported.sourceExternalId !== externalId) return;
     const source = this.source(harnessId);
     const config = this.config(harnessId);
+    let baselineRevision = '';
     const read = (cursor?: string) => source.read(config, {
       profileKey: imported.sourceProfileKey,
       externalId: imported.sourceExternalId,
       ...(cursor ? { cursor } : {}),
       limit: importPageLimit,
+      ...(cursor && baselineRevision ? { baselineRevision } : {}),
     }, AbortSignal.any([signal, this.signal]));
     const result = await read();
+    baselineRevision = result.sourceRevision;
     if (result.summary.active === true) {
       throw new ApiError(40901, '原 Agent 会话正在运行，请先关闭原窗口后再继续');
     }
@@ -722,12 +918,18 @@ export class ExternalSessions implements ExternalSessionContinuity {
     if (result.sourceRevision !== imported.sourceRevision) {
       throw new ApiError(40901, '源会话在导入后已有变化，已停止续接；请重新导入同一会话并选择「继续原会话」同步新增历史，若历史已被改写或截断则改从历史交接');
     }
-    if (source.sourceRevisionCoversHistory === true) return;
+    if (source.sourceRevisionCoversHistory === true || options.fullHistory === false) return;
 
     // Codex/Claude 的版本号目前主要来自元数据摘要。版本相同也可能隐藏历史
     // 缩短或中段改写，因此直接续接和排队续接前都重新顺序核对完整历史。
     const currentMessages = await this.collectSourceHistory(read, result);
-    const records = [...this.store.externalSessionMessageRecords(sessionId).values()];
+    const recordMap = this.store.externalSessionMessageRecords(sessionId);
+    this.assertConfirmedHistoryOrder(
+      recordMap,
+      this.store.externalSessionScan(imported.sourceHarness, imported.sourceProfileKey, imported.sourceExternalId),
+      currentMessages,
+    );
+    const records = [...recordMap.values()];
     if (records.length !== currentMessages.length) {
       throw new ApiError(40901, '源会话历史与已导入记录不一致或已截断，已停止续接；请重新同步并核对后再继续');
     }

@@ -190,6 +190,8 @@ export interface ExternalSessionScan {
   sourceCwd?: string;
   sourceUpdatedAt: string;
   messages: ExternalSessionMessage[];
+  complete?: boolean;
+  nextCursor?: string;
 }
 
 export interface ImportExternalSessionResult {
@@ -592,8 +594,9 @@ export class Store extends DatabaseConnection {
   ): ExternalSessionScan | undefined {
     const scan = this.get<{
       sourceRevision: string; sourceCwd: string | null; sourceUpdatedAt: string;
+      complete: number; nextCursor: string | null;
     }>(`SELECT source_revision AS sourceRevision,source_cwd AS sourceCwd,
-      source_updated_at AS sourceUpdatedAt FROM external_session_scans
+      source_updated_at AS sourceUpdatedAt,complete,next_cursor AS nextCursor FROM external_session_scans
       WHERE source_harness=? AND source_profile_key=? AND source_external_id=?`,
     harness, profileKey, externalId);
     if (!scan) return undefined;
@@ -614,6 +617,8 @@ export class Store extends DatabaseConnection {
       sourceUpdatedAt: scan.sourceUpdatedAt,
       ...(scan.sourceCwd ? { sourceCwd: scan.sourceCwd } : {}),
       messages,
+      complete: scan.complete === 1,
+      ...(scan.nextCursor ? { nextCursor: scan.nextCursor } : {}),
     };
   }
 
@@ -630,13 +635,14 @@ export class Store extends DatabaseConnection {
         WHERE source_harness=? AND source_profile_key=? AND source_external_id=?`, harness, profileKey, externalId);
       this.run(`INSERT INTO external_session_scans
         (source_harness,source_profile_key,source_external_id,source_revision,source_cwd,source_updated_at,
-         message_count,byte_count,updated_at) VALUES (?,?,?,?,?,?,?,?,?)
+         message_count,byte_count,complete,next_cursor,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(source_harness,source_profile_key,source_external_id) DO UPDATE SET
           source_revision=excluded.source_revision,source_cwd=excluded.source_cwd,
           source_updated_at=excluded.source_updated_at,message_count=excluded.message_count,
-          byte_count=excluded.byte_count,updated_at=excluded.updated_at`,
+          byte_count=excluded.byte_count,complete=excluded.complete,
+          next_cursor=excluded.next_cursor,updated_at=excluded.updated_at`,
       harness, profileKey, externalId, scan.sourceRevision, scan.sourceCwd ?? null, scan.sourceUpdatedAt,
-      scan.messages.length, bytes, timestamp);
+      scan.messages.length, bytes, Number(scan.complete !== false), scan.nextCursor ?? null, timestamp);
       const insert = this.db.prepare(`INSERT INTO external_session_scan_items
         (source_harness,source_profile_key,source_external_id,position,source_item_id,role,content,
          source_turn_key,created_at) VALUES (?,?,?,?,?,?,?,?,?)`);
