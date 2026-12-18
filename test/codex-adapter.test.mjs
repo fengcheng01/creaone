@@ -159,6 +159,7 @@ const send = value => process.stdout.write(JSON.stringify(value) + '\n');
 rl.on('line', line => {
   const { id, method, params, result } = JSON.parse(line);
   if (method === 'initialize') send({ id, result: {} });
+  if (method === 'model/list') send({ id, result: { data: [{ id: 'gpt-test', isDefault: true }] } });
   if (method === 'thread/start' || method === 'thread/resume') {
     const cfg = params.config.mcp_servers['creaone-orchestrator'];
     assert.equal(cfg.url, 'http://127.0.0.1:1/mcp');
@@ -202,6 +203,7 @@ rl.on('line', line => {
   const { id, method, params, result } = JSON.parse(line);
   const reply = result => send({ id, result });
   if (method === 'initialize') reply({});
+  if (method === 'model/list') reply({ data: [{ id: 'gpt-test', isDefault: true }] });
   if (method === 'initialized') initialized = true;
   if (method === 'thread/resume' && initialized) reply({ thread: { id: params.threadId } });
   if (method === 'turn/start') {
