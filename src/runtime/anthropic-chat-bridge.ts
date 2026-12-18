@@ -1,0 +1,636 @@
+import { randomUUID } from 'node:crypto';
+
+type JsonObject = Record<string, unknown>;
+
+export class ModelProtocolBridgeError extends Error {
+  readonly status: number;
+  readonly type: string;
+
+  constructor(message: string, status = 400, type = 'invalid_request_error') {
+    super(message);
+    this.name = 'ModelProtocolBridgeError';
+    this.status = status;
+    this.type = type;
+  }
+}
+
+function object(value: unknown): JsonObject | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : undefined;
+}
+
+function string(value: unknown) {
+  return typeof value === 'string' ? value : '';
+}
+
+function number(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function positiveInteger(value: unknown) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function sseFrame(event: string, data: unknown) {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function sseData(block: string) {
+  return block.split(/\r?\n/u).filter(line => line.startsWith('data:'))
+    .map(line => line.slice(5).trimStart()).join('\n');
+}
+
+function textFromAnthropicSystem(value: unknown) {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) {
+    if (value === undefined || value === null) return '';
+    throw new ModelProtocolBridgeError('Claude Code 请求中的系统提示格式不受支持');
+  }
+  const text: string[] = [];
+  for (const raw of value) {
+    const block = object(raw);
+    if (!block) throw new ModelProtocolBridgeError('Claude Code 请求中的系统提示格式不受支持');
+    if (block.type === 'text') text.push(string(block.text));
+    else if (block.type !== 'cache_control') {
+      throw new ModelProtocolBridgeError(`协议转换暂不支持系统提示块「${String(block.type || '未知')}」`);
+    }
+  }
+  return text.join('\n');
+}
+
+function imagePart(block: JsonObject): JsonObject | undefined {
+  const source = object(block.source);
+  if (!source) throw new ModelProtocolBridgeError('Claude Code 请求中的图片格式不受支持');
+  if (source.type === 'base64') {
+    const mediaType = string(source.media_type);
+    const data = string(source.data);
+    if (!mediaType || !data) throw new ModelProtocolBridgeError('Claude Code 请求中的图片数据不完整');
+    return { type: 'image_url', image_url: { url: `data:${mediaType};base64,${data}` } };
+  }
+  if (source.type === 'url' && string(source.url)) {
+    return { type: 'image_url', image_url: { url: string(source.url) } };
+  }
+  throw new ModelProtocolBridgeError('Claude Code 请求中的图片地址格式不受支持');
+}
+
+function toolResultText(content: unknown) {
+  if (typeof content === 'string') return content;
+  if (content === undefined || content === null) return '';
+  if (!Array.isArray(content)) return JSON.stringify(content);
+  const parts: string[] = [];
+  for (const raw of content) {
+    const block = object(raw);
+    if (!block) continue;
+    if (block.type === 'text') parts.push(string(block.text));
+    else if (block.type === 'image') parts.push('[图片工具结果未转换为文本]');
+    else if (block.type === 'document') parts.push('[文档工具结果未转换为文本]');
+  }
+  return parts.join('\n');
+}
+
+type ChatMessage = {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content?: string | JsonObject[] | null;
+  tool_calls?: JsonObject[];
+  tool_call_id?: string;
+};
+
+function userChatContent(blocks: JsonObject[]): string | JsonObject[] {
+  if (!blocks.some(block => block.type === 'image')) {
+    return blocks.map(block => block.type === 'text' ? string(block.text) : '').join('\n');
+  }
+  const parts: JsonObject[] = [];
+  for (const block of blocks) {
+    if (block.type === 'text') {
+      const text = string(block.text);
+      if (text) parts.push({ type: 'text', text });
+    } else if (block.type === 'image') {
+      const image = imagePart(block);
+      if (image) parts.push(image);
+    }
+  }
+  return parts;
+}
+
+function appendAnthropicMessage(target: ChatMessage[], raw: unknown) {
+  const message = object(raw);
+  if (!message) throw new ModelProtocolBridgeError('Claude Code 请求消息格式无效');
+  const role = message.role;
+  if (role !== 'user' && role !== 'assistant' && role !== 'system') {
+    throw new ModelProtocolBridgeError('Claude Code 请求只能包含 user、assistant 或 system 消息');
+  }
+  if (typeof message.content === 'string') {
+    if (role !== 'system' || message.content) target.push({ role, content: message.content });
+    return;
+  }
+  if (!Array.isArray(message.content)) {
+    throw new ModelProtocolBridgeError('Claude Code 请求消息正文格式无效');
+  }
+  const blocks = message.content.map((block, index) => {
+    const parsed = object(block);
+    if (!parsed) throw new ModelProtocolBridgeError(`Claude Code 请求第 ${index + 1} 个内容块格式无效`);
+    return parsed;
+  });
+  if (role === 'system') {
+    const text = blocks.flatMap(block => {
+      if (block.type === 'text') return [string(block.text)];
+      if (block.type === 'cache_control') return [];
+      throw new ModelProtocolBridgeError(
+        `协议转换暂不支持系统消息内容块「${String(block.type || '未知')}」`,
+      );
+    }).filter(Boolean).join('\n');
+    if (text) target.push({ role: 'system', content: text });
+    return;
+  }
+  if (role === 'assistant') {
+    const text: string[] = [];
+    const toolCalls: JsonObject[] = [];
+    for (const block of blocks) {
+      if (block.type === 'text') text.push(string(block.text));
+      else if (block.type === 'tool_use') {
+        const id = string(block.id);
+        const name = string(block.name);
+        if (!id || !name) throw new ModelProtocolBridgeError('Claude Code 工具调用缺少 ID 或名称');
+        toolCalls.push({
+          id, type: 'function', function: { name, arguments: JSON.stringify(block.input ?? {}) },
+        });
+      } else if (block.type !== 'thinking' && block.type !== 'redacted_thinking') {
+        throw new ModelProtocolBridgeError(`协议转换暂不支持助手内容块「${String(block.type || '未知')}」`);
+      }
+    }
+    if (!text.length && !toolCalls.length) return;
+    target.push({
+      role: 'assistant', content: text.length ? text.join('\n') : null,
+      ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
+    });
+    return;
+  }
+  const toolMessages: ChatMessage[] = [];
+  const userBlocks: JsonObject[] = [];
+  for (const block of blocks) {
+    if (block.type === 'tool_result') {
+      const id = string(block.tool_use_id);
+      if (!id) throw new ModelProtocolBridgeError('Claude Code 工具结果缺少 tool_use_id');
+      const result = toolResultText(block.content);
+      toolMessages.push({
+        role: 'tool', tool_call_id: id,
+        content: block.is_error === true ? `[工具执行失败]\n${result}` : result,
+      });
+    } else if (block.type === 'text' || block.type === 'image') {
+      userBlocks.push(block);
+    } else if (block.type !== 'thinking' && block.type !== 'redacted_thinking') {
+      throw new ModelProtocolBridgeError(`协议转换暂不支持用户内容块「${String(block.type || '未知')}」`);
+    }
+  }
+  target.push(...toolMessages);
+  if (userBlocks.length) target.push({ role: 'user', content: userChatContent(userBlocks) });
+}
+
+function translateTools(body: JsonObject) {
+  if (!Array.isArray(body.tools)) return undefined;
+  const tools: JsonObject[] = [];
+  const names = new Set<string>();
+  for (const raw of body.tools) {
+    const tool = object(raw);
+    if (!tool) continue;
+    const name = string(tool.name);
+    const schema = object(tool.input_schema);
+    // Anthropic 服务端工具无法在仅提供 Chat Completions 的供应商上执行，明确忽略它们而不伪造工具能力。
+    if (!name || !schema) continue;
+    names.add(name);
+    tools.push({
+      type: 'function',
+      function: {
+        name,
+        ...(string(tool.description) ? { description: string(tool.description) } : {}),
+        parameters: schema,
+      },
+    });
+  }
+  return { tools, names };
+}
+
+function translateToolChoice(value: unknown, available: Set<string>) {
+  const choice = object(value);
+  if (!choice) return undefined;
+  if (choice.type === 'auto') return 'auto';
+  if (choice.type === 'any') return 'required';
+  if (choice.type === 'none') return 'none';
+  if (choice.type === 'tool') {
+    const name = string(choice.name);
+    return name && available.has(name) ? { type: 'function', function: { name } } : undefined;
+  }
+  return undefined;
+}
+
+/** 把 Claude Code 的 Anthropic Messages 请求转换为供应商可执行的 Chat Completions 请求。 */
+export function anthropicToChatCompletionRequest(input: unknown, modelId: string): JsonObject {
+  const body = object(input);
+  if (!body) throw new ModelProtocolBridgeError('Claude Code 请求正文无效');
+  if (!Array.isArray(body.messages)) throw new ModelProtocolBridgeError('Claude Code 请求缺少 messages');
+  const messages: ChatMessage[] = [];
+  const system = textFromAnthropicSystem(body.system);
+  if (system) messages.push({ role: 'system', content: system });
+  for (const message of body.messages) appendAnthropicMessage(messages, message);
+  // Chat Completions 供应商普遍要求 system 位于对话开头。Claude Code 会把动态系统提示
+  // 放在消息序列中，这里按原顺序并入同一条 system，避免不兼容的“user 后再出现 system”。
+  const systemParts = messages.flatMap(message => message.role === 'system' && typeof message.content === 'string'
+    ? [message.content] : []);
+  const conversation = messages.filter(message => message.role !== 'system');
+  if (!conversation.length) throw new ModelProtocolBridgeError('Claude Code 请求没有可发送的消息');
+  const chatMessages = systemParts.length
+    ? [{ role: 'system' as const, content: systemParts.join('\n\n') }, ...conversation]
+    : conversation;
+  const stream = body.stream === true;
+  const request: JsonObject = { model: modelId, messages: chatMessages, stream };
+  const maxTokens = positiveInteger(body.max_tokens);
+  if (maxTokens) request.max_tokens = maxTokens;
+  const temperature = number(body.temperature);
+  if (temperature !== undefined) request.temperature = temperature;
+  const topP = number(body.top_p);
+  if (topP !== undefined) request.top_p = topP;
+  if (Array.isArray(body.stop_sequences)) {
+    const stops = body.stop_sequences.filter((value): value is string => typeof value === 'string');
+    if (stops.length) request.stop = stops;
+  }
+  const translatedTools = translateTools(body);
+  if (translatedTools?.tools.length) {
+    request.tools = translatedTools.tools;
+    const choice = translateToolChoice(body.tool_choice, translatedTools.names);
+    if (choice !== undefined) request.tool_choice = choice;
+  }
+  if (stream) request.stream_options = { include_usage: true };
+  return request;
+}
+
+function toolInput(value: unknown): JsonObject {
+  if (object(value)) return object(value)!;
+  if (value === undefined || value === null || value === '') return {};
+  if (typeof value !== 'string') throw new ModelProtocolBridgeError('上游工具参数格式无效', 502, 'api_error');
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    const result = object(parsed);
+    if (!result) throw new Error('not object');
+    return result;
+  } catch {
+    throw new ModelProtocolBridgeError('上游返回的工具参数不是合法 JSON 对象', 502, 'api_error');
+  }
+}
+
+function finishReason(value: unknown, hasTools: boolean) {
+  if (hasTools || value === 'tool_calls' || value === 'function_call') return 'tool_use';
+  if (value === 'length') return 'max_tokens';
+  return 'end_turn';
+}
+
+function usageFromChat(value: unknown) {
+  const usage = object(value);
+  if (!usage) return { input_tokens: 0, output_tokens: 0 };
+  const details = object(usage.prompt_tokens_details);
+  const cacheRead = positiveInteger(details?.cached_tokens) ??
+    positiveInteger(usage.prompt_cache_hit_tokens);
+  return {
+    input_tokens: positiveInteger(usage.prompt_tokens) ?? positiveInteger(usage.input_tokens) ?? 0,
+    output_tokens: positiveInteger(usage.completion_tokens) ?? positiveInteger(usage.output_tokens) ?? 0,
+    ...(cacheRead !== undefined ? { cache_read_input_tokens: cacheRead } : {}),
+  };
+}
+
+function responseContent(value: unknown) {
+  if (typeof value === 'string') return value;
+  if (!Array.isArray(value)) return '';
+  return value.map(raw => {
+    const part = object(raw);
+    return part?.type === 'text' ? string(part.text) : '';
+  }).join('');
+}
+
+/** 把非流式 Chat Completions 响应转换为 Anthropic Messages。 */
+export function chatCompletionToAnthropic(input: unknown, modelId: string): JsonObject {
+  const body = object(input);
+  if (!body) throw new ModelProtocolBridgeError('模型服务返回了无效响应', 502, 'api_error');
+  if (body.error) throw chatError(body.error);
+  const choices = Array.isArray(body.choices) ? body.choices : [];
+  const choice = object(choices[0]);
+  const message = object(choice?.message);
+  if (!choice || !message) throw new ModelProtocolBridgeError('模型服务响应缺少 choices[0].message', 502, 'api_error');
+  const content: JsonObject[] = [];
+  const text = responseContent(message.content);
+  if (text) content.push({ type: 'text', text });
+  const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  for (const raw of toolCalls) {
+    const call = object(raw);
+    const fn = object(call?.function);
+    const name = string(fn?.name);
+    if (!call || !fn || !name) throw new ModelProtocolBridgeError('模型服务返回了不完整的工具调用', 502, 'api_error');
+    content.push({
+      type: 'tool_use',
+      id: string(call.id) || `toolu_${randomUUID()}`,
+      name,
+      input: toolInput(fn.arguments),
+    });
+  }
+  if (!content.length) content.push({ type: 'text', text: '' });
+  return {
+    id: typeof body.id === 'string' && body.id ? body.id : `msg_${randomUUID()}`,
+    type: 'message',
+    role: 'assistant',
+    model: modelId,
+    content,
+    stop_reason: finishReason(choice.finish_reason, toolCalls.length > 0),
+    stop_sequence: null,
+    usage: usageFromChat(body.usage),
+  };
+}
+
+function chatError(value: unknown): ModelProtocolBridgeError {
+  const error = object(value) ?? {};
+  const message = string(error.message) || string(object(error.error)?.message) || string(value) || '模型服务返回错误';
+  return new ModelProtocolBridgeError(message, 502, 'api_error');
+}
+
+function anthropicSseFromMessage(message: JsonObject) {
+  const frames: string[] = [];
+  const content = Array.isArray(message.content) ? message.content : [];
+  const usage = object(message.usage) ?? {};
+  frames.push(sseFrame('message_start', {
+    type: 'message_start',
+    message: {
+      id: message.id, type: 'message', role: 'assistant', model: message.model,
+      content: [], stop_reason: null, stop_sequence: null,
+      usage: {
+        input_tokens: number(usage.input_tokens) ?? 0,
+        output_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: number(usage.cache_read_input_tokens) ?? 0,
+      },
+    },
+  }));
+  content.forEach((raw, index) => {
+    const block = object(raw) ?? {};
+    if (block.type === 'tool_use') {
+      frames.push(sseFrame('content_block_start', {
+        type: 'content_block_start', index,
+        content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} },
+      }));
+      frames.push(sseFrame('content_block_delta', {
+        type: 'content_block_delta', index,
+        delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input ?? {}) },
+      }));
+    } else {
+      frames.push(sseFrame('content_block_start', {
+        type: 'content_block_start', index, content_block: { type: 'text', text: '' },
+      }));
+      frames.push(sseFrame('content_block_delta', {
+        type: 'content_block_delta', index, delta: { type: 'text_delta', text: string(block.text) },
+      }));
+    }
+    frames.push(sseFrame('content_block_stop', { type: 'content_block_stop', index }));
+  });
+  frames.push(sseFrame('message_delta', {
+    type: 'message_delta',
+    delta: { stop_reason: message.stop_reason, stop_sequence: null },
+    usage: {
+      output_tokens: number(usage.output_tokens) ?? 0,
+      ...(number(usage.input_tokens) !== undefined ? { input_tokens: number(usage.input_tokens) } : {}),
+      cache_creation_input_tokens: 0,
+      ...(number(usage.cache_read_input_tokens) !== undefined
+        ? { cache_read_input_tokens: number(usage.cache_read_input_tokens) } : {}),
+    },
+  }));
+  frames.push(sseFrame('message_stop', { type: 'message_stop' }));
+  return frames;
+}
+
+type ToolState = {
+  blockIndex?: number;
+  id?: string;
+  name: string;
+  started: boolean;
+  pendingArguments: string[];
+};
+
+/** 把 Chat Completions SSE 逐块转换为 Claude Code 使用的 Anthropic Messages SSE。 */
+export async function* anthropicSseFromChatResponse(
+  response: Response, modelId: string, signal: AbortSignal, maxResponseBytes: number,
+): AsyncGenerator<string> {
+  signal.throwIfAborted();
+  const contentType = response.headers.get('content-type') || '';
+  if (!/text\/event-stream/iu.test(contentType)) {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > maxResponseBytes) {
+      throw new ModelProtocolBridgeError('模型响应超过协议转换大小上限', 502, 'api_error');
+    }
+    let parsed: unknown;
+    try { parsed = JSON.parse(text); } catch {
+      throw new ModelProtocolBridgeError('模型服务返回了无法解析的响应', 502, 'api_error');
+    }
+    for (const frame of anthropicSseFromMessage(chatCompletionToAnthropic(parsed, modelId))) yield frame;
+    return;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new ModelProtocolBridgeError('模型服务返回了空响应', 502, 'api_error');
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let bytes = 0;
+  let sawDone = false;
+  let finish: unknown;
+  let usage: unknown;
+  let nextBlockIndex = 0;
+  let textBlock: number | undefined;
+  const tools = new Map<number, ToolState>();
+  const openedTools: ToolState[] = [];
+  let started = false;
+  const start = () => {
+    if (started) return '';
+    started = true;
+    return sseFrame('message_start', {
+      type: 'message_start',
+      message: {
+        id: `msg_${randomUUID()}`, type: 'message', role: 'assistant', model: modelId,
+        content: [], stop_reason: null, stop_sequence: null,
+        usage: {
+          input_tokens: 0, output_tokens: 0,
+          cache_creation_input_tokens: 0, cache_read_input_tokens: 0,
+        },
+      },
+    });
+  };
+  const startTool = (state: ToolState) => {
+    if (state.started || !state.name) return [];
+    if (textBlock !== undefined) {
+      const frames = [sseFrame('content_block_stop', { type: 'content_block_stop', index: textBlock })];
+      textBlock = undefined;
+      const blockIndex = nextBlockIndex++;
+      state.blockIndex = blockIndex;
+      state.started = true;
+      frames.push(sseFrame('content_block_start', {
+        type: 'content_block_start', index: blockIndex,
+        content_block: { type: 'tool_use', id: state.id || `toolu_${randomUUID()}`, name: state.name, input: {} },
+      }));
+      for (const argumentsText of state.pendingArguments) {
+        if (argumentsText) frames.push(sseFrame('content_block_delta', {
+          type: 'content_block_delta', index: blockIndex,
+          delta: { type: 'input_json_delta', partial_json: argumentsText },
+        }));
+      }
+      state.pendingArguments.length = 0;
+      openedTools.push(state);
+      return frames;
+    }
+    const blockIndex = nextBlockIndex++;
+    state.blockIndex = blockIndex;
+    state.started = true;
+    const frames = [sseFrame('content_block_start', {
+      type: 'content_block_start', index: blockIndex,
+      content_block: { type: 'tool_use', id: state.id || `toolu_${randomUUID()}`, name: state.name, input: {} },
+    })];
+    for (const argumentsText of state.pendingArguments) {
+      if (argumentsText) frames.push(sseFrame('content_block_delta', {
+        type: 'content_block_delta', index: blockIndex,
+        delta: { type: 'input_json_delta', partial_json: argumentsText },
+      }));
+    }
+    state.pendingArguments.length = 0;
+    openedTools.push(state);
+    return frames;
+  };
+  const consume = (payload: string) => {
+    if (payload === '[DONE]') {
+      sawDone = true;
+      return [];
+    }
+    let parsed: JsonObject | undefined;
+    try { parsed = object(JSON.parse(payload)); } catch {
+      throw new ModelProtocolBridgeError('模型服务返回了无法解析的流式事件', 502, 'api_error');
+    }
+    if (!parsed) throw new ModelProtocolBridgeError('模型服务返回了无效的流式事件', 502, 'api_error');
+    if (parsed.error) throw chatError(parsed.error);
+    const frames: string[] = [];
+    const startFrame = start();
+    if (startFrame) frames.push(startFrame);
+    if (object(parsed.usage)) usage = parsed.usage;
+    const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+    const choice = object(choices[0]);
+    if (!choice) return frames;
+    if (choice.finish_reason !== undefined && choice.finish_reason !== null) finish = choice.finish_reason;
+    const delta = object(choice.delta) ?? {};
+    const contentDelta = responseContent(delta.content);
+    if (contentDelta) {
+      if (textBlock === undefined) {
+        textBlock = nextBlockIndex++;
+        frames.push(sseFrame('content_block_start', {
+          type: 'content_block_start', index: textBlock,
+          content_block: { type: 'text', text: '' },
+        }));
+      }
+      frames.push(sseFrame('content_block_delta', {
+        type: 'content_block_delta', index: textBlock,
+        delta: { type: 'text_delta', text: contentDelta },
+      }));
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      delta.tool_calls.forEach((raw, position) => {
+        const call = object(raw);
+        if (!call) return;
+        const index = Number.isSafeInteger(call.index) ? Number(call.index) : position;
+        let state = tools.get(index);
+        if (!state) {
+          state = { name: '', started: false, pendingArguments: [] };
+          tools.set(index, state);
+        }
+        const fn = object(call.function);
+        if (state.id === undefined && string(call.id)) state.id = string(call.id);
+        if (!state.name && string(fn?.name)) state.name = string(fn?.name);
+        let argumentsText = '';
+        if (typeof fn?.arguments === 'string') argumentsText = fn.arguments;
+        else if (fn?.arguments && typeof fn.arguments === 'object') argumentsText = JSON.stringify(fn.arguments);
+        if (!state.started) {
+          if (argumentsText) state.pendingArguments.push(argumentsText);
+          frames.push(...startTool(state));
+        } else if (argumentsText && state.blockIndex !== undefined) {
+          frames.push(sseFrame('content_block_delta', {
+            type: 'content_block_delta', index: state.blockIndex,
+            delta: { type: 'input_json_delta', partial_json: argumentsText },
+          }));
+        }
+      });
+    }
+    return frames;
+  };
+  try {
+    const initial = start();
+    if (initial) yield initial;
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > maxResponseBytes) {
+        throw new ModelProtocolBridgeError('模型响应超过协议转换大小上限', 502, 'api_error');
+      }
+      buffer += decoder.decode(value, { stream: true });
+      for (;;) {
+        const separator = /\r?\n\r?\n/u.exec(buffer);
+        if (!separator) break;
+        const block = buffer.slice(0, separator.index);
+        buffer = buffer.slice(separator.index + separator[0].length);
+        const data = sseData(block);
+        if (!data) continue;
+        for (const frame of consume(data)) yield frame;
+      }
+    }
+    buffer += decoder.decode();
+    for (;;) {
+      const separator = /\r?\n\r?\n/u.exec(buffer);
+      if (!separator) break;
+      const block = buffer.slice(0, separator.index);
+      buffer = buffer.slice(separator.index + separator[0].length);
+      const data = sseData(block);
+      if (data) for (const frame of consume(data)) yield frame;
+    }
+    const data = sseData(buffer);
+    if (data) for (const frame of consume(data)) yield frame;
+    if (!sawDone && finish === undefined) {
+      throw new ModelProtocolBridgeError('模型服务在完成信号前中断了响应', 502, 'api_error');
+    }
+    for (const state of tools.values()) {
+      if (!state.started) {
+        if (!state.name) throw new ModelProtocolBridgeError('模型服务返回了缺少名称的工具调用', 502, 'api_error');
+        for (const frame of startTool(state)) yield frame;
+      }
+    }
+    if (textBlock !== undefined) {
+      yield sseFrame('content_block_stop', { type: 'content_block_stop', index: textBlock });
+      textBlock = undefined;
+    }
+    for (const state of openedTools) {
+      if (state.blockIndex !== undefined) {
+        yield sseFrame('content_block_stop', { type: 'content_block_stop', index: state.blockIndex });
+      }
+    }
+    const finalUsage = usageFromChat(usage);
+    yield sseFrame('message_delta', {
+      type: 'message_delta',
+      delta: { stop_reason: finishReason(finish, tools.size > 0), stop_sequence: null },
+      usage: {
+        output_tokens: finalUsage.output_tokens,
+        input_tokens: finalUsage.input_tokens,
+        cache_creation_input_tokens: 0,
+        ...(finalUsage.cache_read_input_tokens !== undefined
+          ? { cache_read_input_tokens: finalUsage.cache_read_input_tokens } : {}),
+      },
+    });
+    yield sseFrame('message_stop', { type: 'message_stop' });
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+/** Claude Code 的字数接口由宿主按请求体估算，不向只支持 Chat Completions 的上游发送不兼容请求。 */
+export function estimateAnthropicInputTokens(input: unknown) {
+  try {
+    return Math.max(1, Math.ceil(Buffer.byteLength(JSON.stringify(input), 'utf8') / 4));
+  } catch {
+    return 1;
+  }
+}

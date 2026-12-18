@@ -2,6 +2,10 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { AgentModelAuthMode, AgentModelProtocol } from '../shared/contract.ts';
+import {
+  anthropicSseFromChatResponse, anthropicToChatCompletionRequest, chatCompletionToAnthropic,
+  estimateAnthropicInputTokens, ModelProtocolBridgeError,
+} from './anthropic-chat-bridge.ts';
 
 const maxRequestBytes = 16 * 1024 * 1024;
 const maxResponseBytes = 128 * 1024 * 1024;
@@ -10,6 +14,8 @@ export interface RelayGrantInput {
   connectionId: string;
   revision: string;
   protocol: AgentModelProtocol;
+  /** 上游实际协议；省略时与 protocol 相同。Claude Code 的 Chat Completions 转换会在这里区分。 */
+  upstreamProtocol?: AgentModelProtocol;
   baseUrl: string;
   apiKey: string;
   authMode: AgentModelAuthMode;
@@ -35,7 +41,8 @@ export interface LocalModelRelay {
   close(): Promise<void>;
 }
 
-type Grant = RelayGrantInput & {
+type Grant = Omit<RelayGrantInput, 'upstreamProtocol'> & {
+  upstreamProtocol: AgentModelProtocol;
   lease: RelayLease;
   tokenHash: Buffer;
   expiresAt: number;
@@ -51,6 +58,43 @@ function sendError(response: ServerResponse, status: number, code: string, messa
   }
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   response.end(JSON.stringify({ error: { type: 'creaone_model_relay', code, message } }));
+}
+
+function safeErrorMessage(message: string, apiKey: string) {
+  return apiKey ? message.replaceAll(apiKey, '••••••••') : message;
+}
+
+function errorMessage(text: string, apiKey: string, fallback: string) {
+  try {
+    const parsed = JSON.parse(text) as {
+      error?: { message?: unknown } | string; message?: unknown;
+    } | null;
+    const value = typeof parsed?.error === 'string' ? parsed.error
+      : typeof parsed?.error?.message === 'string' ? parsed.error.message
+        : typeof parsed?.message === 'string' ? parsed.message : '';
+    if (value.trim()) return safeErrorMessage(value.trim().slice(0, 2_000), apiKey);
+  } catch {
+    if (text.trim()) return safeErrorMessage(text.trim().slice(0, 2_000), apiKey);
+  }
+  return fallback;
+}
+
+function anthropicErrorType(status: number) {
+  if (status === 400 || status === 404 || status === 413 || status === 422) return 'invalid_request_error';
+  if (status === 401) return 'authentication_error';
+  if (status === 403) return 'permission_error';
+  if (status === 429) return 'rate_limit_error';
+  if (status === 529) return 'overloaded_error';
+  return 'api_error';
+}
+
+function sendAnthropicError(response: ServerResponse, status: number, message: string, type = anthropicErrorType(status)) {
+  if (response.headersSent) {
+    response.end();
+    return;
+  }
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  response.end(JSON.stringify({ type: 'error', error: { type, message } }));
 }
 
 function sameToken(left: string, expected: Buffer) {
@@ -84,6 +128,15 @@ function upstreamUrl(baseUrl: string, path: string, search: string) {
   return upstream;
 }
 
+function providerEndpoint(baseUrl: string, endpoint: string) {
+  const upstream = new URL(baseUrl);
+  const basePath = upstream.pathname.replace(/\/+$/u, '');
+  upstream.pathname = basePath + '/' + endpoint.replace(/^\/+|\/+$/gu, '');
+  upstream.search = '';
+  upstream.hash = '';
+  return upstream;
+}
+
 async function requestBody(request: IncomingMessage) {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -113,6 +166,148 @@ function upstreamHeaders(protocol: AgentModelProtocol, grant: Grant, incoming: I
     else headers.authorization = 'Bearer ' + grant.apiKey;
   }
   return headers;
+}
+
+function chatUpstreamHeaders(grant: Grant) {
+  const headers: Record<string, string> = {
+    accept: 'text/event-stream, application/json',
+    'content-type': 'application/json',
+  };
+  if (grant.apiKey) {
+    if (grant.authMode === 'x-api-key') headers['x-api-key'] = grant.apiKey;
+    else headers.authorization = 'Bearer ' + grant.apiKey;
+  }
+  return headers;
+}
+
+async function boundedText(response: Response, maxBytes: number) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new Error('RESPONSE_TOO_LARGE');
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map(chunk => Buffer.from(chunk)), total).toString('utf8');
+}
+
+async function writeResponseBody(response: ServerResponse, body: AsyncIterable<string>) {
+  for await (const chunk of body) {
+    if (!response.write(chunk)) await new Promise<void>(resolve => response.once('drain', resolve));
+  }
+}
+
+async function forwardAnthropicToChat(
+  grant: Grant, response: ServerResponse, baseUrl: string,
+  parsedBody: Record<string, unknown>, suffix: string, controller: AbortController,
+) {
+  if (suffix === '/v1/messages/count_tokens') {
+    const body = JSON.stringify({ input_tokens: estimateAnthropicInputTokens(parsedBody) });
+    response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    response.end(body);
+    return;
+  }
+  let chatBody: Record<string, unknown>;
+  try {
+    chatBody = anthropicToChatCompletionRequest(parsedBody, grant.modelId);
+  } catch (error) {
+    if (error instanceof ModelProtocolBridgeError) {
+      sendAnthropicError(response, error.status, error.message, error.type);
+      return;
+    }
+    sendAnthropicError(response, 400, '无法转换 Claude Code 模型请求');
+    return;
+  }
+  const destination = providerEndpoint(grant.baseUrl, 'chat/completions');
+  if (destination.origin === new URL(baseUrl).origin) {
+    sendAnthropicError(response, 400, '模型连接不能指向 CreaOne 的本机模型转发地址');
+    return;
+  }
+  try {
+    const upstream = await fetch(destination, {
+      method: 'POST', headers: chatUpstreamHeaders(grant), redirect: 'manual',
+      body: JSON.stringify(chatBody), signal: controller.signal,
+    });
+    if (upstream.status >= 300 && upstream.status < 400) {
+      await upstream.body?.cancel();
+      sendAnthropicError(response, 502, '上游要求重定向，已阻止以免把凭据发送到其他地址');
+      return;
+    }
+    if (!upstream.ok) {
+      let text = '';
+      try { text = await boundedText(upstream, 256 * 1024); } catch {
+        await upstream.body?.cancel();
+      }
+      sendAnthropicError(
+        response, upstream.status,
+        errorMessage(text, grant.apiKey, `模型服务返回 HTTP ${upstream.status}`),
+        anthropicErrorType(upstream.status),
+      );
+      return;
+    }
+    if (parsedBody.stream !== true) {
+      let text: string;
+      try {
+        text = await boundedText(upstream, maxResponseBytes);
+      } catch {
+        sendAnthropicError(response, 502, '模型响应超过协议转换大小上限');
+        return;
+      }
+      let parsed: unknown;
+      try { parsed = JSON.parse(text); } catch {
+        sendAnthropicError(response, 502, '模型服务返回了无法解析的响应');
+        return;
+      }
+      let translated: Record<string, unknown>;
+      try { translated = chatCompletionToAnthropic(parsed, grant.modelId); } catch (error) {
+        sendAnthropicError(
+          response, error instanceof ModelProtocolBridgeError ? error.status : 502,
+          error instanceof Error ? safeErrorMessage(error.message, grant.apiKey) : '模型服务响应转换失败',
+        );
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+      response.end(JSON.stringify(translated));
+      return;
+    }
+    response.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store',
+      'x-creaone-model-relay': '1',
+    });
+    response.flushHeaders();
+    try {
+      await writeResponseBody(response, anthropicSseFromChatResponse(
+        upstream, grant.modelId, controller.signal, maxResponseBytes,
+      ));
+      response.end();
+    } catch (error) {
+      if (controller.signal.aborted || response.destroyed) {
+        response.destroy();
+        return;
+      }
+      const message = safeErrorMessage(
+        error instanceof Error ? error.message : '模型响应转换失败', grant.apiKey,
+      );
+      response.write(`event: error\ndata: ${JSON.stringify({
+        type: 'error', error: { type: 'api_error', message },
+      })}\n\n`);
+      response.end();
+    }
+  } catch {
+    if (controller.signal.aborted || response.destroyed) {
+      response.destroy();
+      return;
+    }
+    sendAnthropicError(response, 502, '无法连接配置的模型服务');
+  }
 }
 
 async function forward(grant: Grant, request: IncomingMessage, response: ServerResponse, baseUrl: string) {
@@ -167,6 +362,7 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
     return;
   }
   let body: Buffer;
+  let parsedBody: Record<string, unknown> | undefined;
   try {
     body = await requestBody(request);
   } catch (error) {
@@ -184,6 +380,7 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
         sendError(response, 403, 'model_not_allowed', '该模型路由只允许已确认的模型');
         return;
       }
+      parsedBody = parsed;
     } catch {
       sendError(response, 400, 'invalid_json', '模型请求正文无效或缺少模型名');
       return;
@@ -193,6 +390,15 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
     if (!response.writableEnded) controller.abort();
   });
   request.once('aborted', () => controller.abort());
+  if (grant.upstreamProtocol !== grant.protocol) {
+    if (grant.protocol === 'anthropic-messages' && grant.upstreamProtocol === 'openai-chat-completions' &&
+        parsedBody) {
+      await forwardAnthropicToChat(grant, response, baseUrl, parsedBody, suffix, controller);
+      return;
+    }
+    sendError(response, 400, 'protocol_bridge_unsupported', '该模型连接暂不支持此协议转换');
+    return;
+  }
   try {
     const upstream = await fetch(destination, {
       method: request.method, headers: upstreamHeaders(grant.protocol, grant, request),
@@ -270,13 +476,19 @@ export async function startLocalModelRelay(): Promise<LocalModelRelay> {
       const id = randomUUID();
       const token = randomBytes(32).toString('base64url');
       const expiresAt = Date.now() + Math.max(60_000, Math.min(input.ttlMs ?? 2 * 60 * 60_000, 12 * 60 * 60_000));
+      const upstreamProtocol = input.upstreamProtocol ?? input.protocol;
       const lease: RelayLease = {
         id, token, baseUrl: `${baseUrl}/creaone-model/${id}`,
-        identity: JSON.stringify([input.connectionId, input.revision, input.protocol, input.baseUrl.replace(/\/+$/u, ''), input.modelId]),
+        identity: JSON.stringify([
+          input.connectionId, input.revision, input.protocol,
+          ...(upstreamProtocol === input.protocol ? [] : [upstreamProtocol]),
+          input.baseUrl.replace(/\/+$/u, ''), input.modelId,
+        ]),
         protocol: input.protocol, modelId: input.modelId, expiresAt,
       };
       grants.set(id, {
-        ...input, lease, expiresAt, requests: 0, activeRequests: 0, controllers: new Set(),
+        ...input, upstreamProtocol,
+        lease, expiresAt, requests: 0, activeRequests: 0, controllers: new Set(),
         tokenHash: Buffer.from(randomUUID()), // replaced immediately below so the raw token is never retained
       });
       const grant = grants.get(id)!;

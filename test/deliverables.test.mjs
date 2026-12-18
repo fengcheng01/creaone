@@ -9,6 +9,7 @@ import { DatabaseJobs } from '../src/storage/database-jobs.ts';
 import { indexFileSources, indexCheckpointPaths } from '../src/storage/file-sources.ts';
 import { replaceFile } from '../src/storage/file-state.ts';
 import { sessionFiles } from '../src/storage/session-files.ts';
+import { lookupSessionFile } from '../src/storage/session-file-lookup.ts';
 import { Snapshots } from '../src/storage/snapshots.ts';
 import { exportSpreadsheet, exportWord } from '../src/tools/office-tools.ts';
 import { Store } from '../src/storage/db.ts';
@@ -92,10 +93,67 @@ test('回复只写裸文件名时按本会话记录定位子目录，同名冲�
     });
     assert.equal(direct.target, join(root, 'one', 'report.txt'));
     assert.equal(scans, 0);
-    assert.throws(() => file('missing/report.txt'), { code: 40401 });
+    assert.throws(() => file('missing/report.txt'), error =>
+      error?.code === 40901 && /多个同名文件/u.test(error.message));
+    assert.throws(() => file('missing/unique.txt'), { code: 40401 });
   } finally {
     await jobs.close();
   }
+});
+
+test('带目录引用可按规范化路径和唯一文件名定位，Windows 分隔符与大小写不产生误判', async t => {
+  const { root, home, store, file, id } = fixture(t);
+  const nested = join(root, 'archive', 'Q40', '需求澄清与资料核对.md');
+  mkdirSync(join(root, 'archive', 'Q40'), { recursive: true });
+  writeFileSync(nested, '核对稿');
+  const snapshots = new Snapshots(store, home);
+  snapshots.write(id, 'nested', root, 'archive/Q40/需求澄清与资料核对.md', '核对稿');
+
+  assert.equal(file('archive/Q40/需求澄清与资料核对.md').target, nested);
+  assert.equal(file('Q40/需求澄清与资料核对.md').target, nested);
+
+  const jobs = new DatabaseJobs(home);
+  try {
+    assert.equal(
+      (await resolveDeliverableWithJobs(store, home, id, 'Q40/需求澄清与资料核对.md', jobs)).target,
+      nested,
+    );
+  } finally {
+    await jobs.close();
+  }
+
+  const windowsCatalog = {
+    files: [{ path: 'Q40\\需求澄清与资料核对.md' }],
+    limited: false,
+  };
+  assert.deepEqual(
+    lookupSessionFile(windowsCatalog, 'q40/需求澄清与资料核对.md', true),
+    { status: 'found', path: 'Q40\\需求澄清与资料核对.md' },
+  );
+  assert.deepEqual(
+    lookupSessionFile({
+      files: [
+        { path: 'one\\report.txt' },
+        { path: 'two\\report.txt' },
+      ],
+      limited: false,
+    }, 'old/report.txt', true),
+    { status: 'ambiguous' },
+  );
+  assert.deepEqual(
+    lookupSessionFile({
+      files: [{ path: 'one\\report.txt' }],
+      limited: true,
+    }, 'old/report.txt', true),
+    { status: 'incomplete' },
+  );
+  assert.deepEqual(
+    lookupSessionFile({
+      files: [{ path: 'one\\report.txt' }],
+      limited: true,
+    }, 'one\\report.txt', true),
+    { status: 'found', path: 'one\\report.txt' },
+  );
 });
 
 test('产物清单被截断时，裸文件名在工作线程查找且不阻塞主线程', async t => {
@@ -139,6 +197,10 @@ test('产物清单被截断时，裸文件名在工作线程查找且不阻塞�
       resolveDeliverableWithJobs(store, home, id, 'report.txt', jobs),
       error => error?.code === 40901 && /清单不完整/u.test(error.message),
     );
+  await assert.rejects(
+    resolveDeliverableWithJobs(store, home, id, 'old/report.txt', jobs),
+    error => error?.code === 40901 && /清单不完整/u.test(error.message),
+  );
   } finally {
     clearInterval(timer);
     await jobs.close();

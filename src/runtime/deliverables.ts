@@ -8,18 +8,18 @@ import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { sessionFiles } from '../storage/session-files.ts';
 import {
-  isBareSessionFileName,
-  lookupBareSessionFile,
-  type BareSessionFileLookup,
+  isSessionFileLookupInput,
+  lookupSessionFile,
+  type SessionFileLookup,
 } from '../storage/session-file-lookup.ts';
 import { imageInfo } from './attachments.ts';
 import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
 
 export interface DeliverableLookupJobs {
-  run(job: { type: 'deliverableLookup'; sessionId: string; name: string }): Promise<unknown>;
+  run(job: { type: 'deliverableLookup'; sessionId: string; input: string }): Promise<unknown>;
 }
 
-function resolveBareLookup(lookup: BareSessionFileLookup): string | undefined {
+function resolveSessionLookup(lookup: SessionFileLookup): string | undefined {
   switch (lookup.status) {
     case 'ambiguous':
       throw new ApiError(40901, '会话中存在多个同名文件，请从产物列表选择完整路径');
@@ -32,12 +32,12 @@ function resolveBareLookup(lookup: BareSessionFileLookup): string | undefined {
   }
 }
 
-function resolveBareSessionFile(store: Store, home: string, sessionId: string, input: string) {
-  if (!isBareSessionFileName(input)) return undefined;
-  return resolveBareLookup(lookupBareSessionFile(sessionFiles(store, home, sessionId), input));
+function resolveCatalogSessionFile(store: Store, home: string, sessionId: string, input: string) {
+  if (!isSessionFileLookupInput(input)) return undefined;
+  return resolveSessionLookup(lookupSessionFile(sessionFiles(store, home, sessionId), input));
 }
 
-function isBareSessionFileLookup(value: unknown): value is BareSessionFileLookup {
+function isSessionFileLookup(value: unknown): value is SessionFileLookup {
   if (!value || typeof value !== 'object') return false;
   const result = value as { status?: unknown; path?: unknown };
   if (result.status === 'found') return typeof result.path === 'string' && result.path.length > 0;
@@ -67,7 +67,7 @@ export function resolveDeliverable(store: Store, home: string, sessionId: string
     file = resolveSessionFile(rootPath, home, sessionId, input);
   } catch (error) {
     if (!(error instanceof ApiError) || error.code !== 40401) throw error;
-    const resolved = resolveBareSessionFile(store, home, sessionId, input);
+    const resolved = resolveCatalogSessionFile(store, home, sessionId, input);
     if (!resolved) throw error;
     file = resolveSessionFile(rootPath, home, sessionId, resolved);
   }
@@ -75,8 +75,8 @@ export function resolveDeliverable(store: Store, home: string, sessionId: string
 }
 
 /**
- * 公开的定位入口。完整路径保持主线程快路径；裸文件名扫描交给数据库工作线程，
- * 返回的候选路径仍会在主线程按当前会话和工作区重新做授权校验。
+ * 公开的定位入口。能直接打开的路径保持主线程快路径；其他相对引用交给数据库工作线程，
+ * 按规范化路径或唯一文件名查找。返回的候选仍会在主线程重新做授权校验。
  */
 export async function resolveDeliverableWithJobs(
   store: Store,
@@ -92,10 +92,10 @@ export async function resolveDeliverableWithJobs(
     file = resolveSessionFile(rootPath, home, sessionId, input);
   } catch (error) {
     if (!(error instanceof ApiError) || error.code !== 40401) throw error;
-    if (!isBareSessionFileName(input)) throw error;
-    const lookedUp = await jobs.run({ type: 'deliverableLookup', sessionId, name: input });
-    if (!isBareSessionFileLookup(lookedUp)) throw new Error('数据库工作线程返回了无效的产物查找结果');
-    const resolved = resolveBareLookup(lookedUp);
+    if (!isSessionFileLookupInput(input)) throw error;
+    const lookedUp = await jobs.run({ type: 'deliverableLookup', sessionId, input });
+    if (!isSessionFileLookup(lookedUp)) throw new Error('数据库工作线程返回了无效的产物查找结果');
+    const resolved = resolveSessionLookup(lookedUp);
     if (!resolved) throw error;
     const currentRootPath = store.workspace(store.session(sessionId).workspaceId).rootPath;
     if (currentRootPath !== rootPath) throw new ApiError(40901, '会话工作区已变动，请重新打开文件');

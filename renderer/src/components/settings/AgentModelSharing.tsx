@@ -18,7 +18,7 @@ const protocolLabels: Record<AgentModelProtocol, string> = {
 };
 
 export const AgentModelSharing: React.FC = () => {
-  const { models, harnesses, updateHarnessConfig, pushToast } = useWorkbench();
+  const { models, harnesses, updateHarnessConfig, pushToast, openSettings } = useWorkbench();
   const [connections, setConnections] = useState<PublicAgentModelConnection[]>([]);
   const [editingId, setEditingId] = useState("");
   const [providerId, setProviderId] = useState("");
@@ -48,6 +48,10 @@ export const AgentModelSharing: React.FC = () => {
   }, [harnesses]);
 
   const compatible = useMemo(() => connections.filter(item => item.protocol === protocol), [connections, protocol]);
+  const automaticConnections = connections.filter(item => item.automatic);
+  const automaticProviderNames = [...new Set(automaticConnections.map(item => item.providerName))];
+  const automaticProviders = automaticProviderNames.length;
+  const legacyConnections = connections.filter(item => !item.automatic);
   const resetForm = () => {
     setEditingId("");
     setProviderId("");
@@ -148,8 +152,19 @@ export const AgentModelSharing: React.FC = () => {
         </div>
       </div>
       <div className="agent-model-sharing-note">
-        原生配置和 Magpie 仍按原方式工作。只有在这里或会话中明确选择共享连接时才启用本机转发。
-        连接必须与 Agent 协议一致，CreaOne 不翻译协议。每次运行使用独立短票据，结束后撤销。
+        直接使用「设置 → 模型服务」中已经配置并启用的供应商，不需要在这里重复创建连接。
+        MiMo、DeepSeek 等 Chat Completions 模型会自动转换为 Claude Code 可用的协议。
+        原生配置和 Magpie 仍按原方式工作；每次运行使用独立短票据，结束后撤销。
+      </div>
+      <div className="agent-model-sharing-auto">
+        <span>
+          {automaticProviders > 0
+            ? `已自动接入：${automaticProviderNames.slice(0, 4).join("、")}${automaticProviders > 4 ? ` 等 ${automaticProviders} 个供应商` : ""}。可在下方或会话模型菜单直接选择。`
+            : "还没有可用的模型供应商。先在模型服务中添加模型和 API Key，这里会自动出现。"}
+        </span>
+        <button type="button" className="btn" onClick={() => openSettings("models")}>
+          {automaticProviders > 0 ? "管理模型服务" : "前往模型服务"}
+        </button>
       </div>
 
       <div className="agent-model-binding-grid">
@@ -172,7 +187,13 @@ export const AgentModelSharing: React.FC = () => {
                 {selection.connectionId && !selected && (
                   <option value={selection.connectionId} disabled>已失效的连接 · {selection.connectionId}</option>
                 )}
-                {options.map(item => <option key={item.id} value={item.id}>{item.name} · {item.providerName}</option>)}
+                {options.map(item => (
+                  <option key={item.id} value={item.id}>
+                    {item.automatic
+                      ? `${item.providerName} · ${item.upstreamProtocol && item.upstreamProtocol !== item.protocol ? "自动转换" : "直连"}`
+                      : `${item.name} · ${item.providerName}`}
+                  </option>
+                ))}
               </select>
               <select
                 aria-label={(id === "codex" ? "Codex" : "Claude Code") + " 默认共享模型"}
@@ -194,49 +215,54 @@ export const AgentModelSharing: React.FC = () => {
         })}
       </div>
 
-      <div className="agent-model-connections">
-        {connections.map(connection => (
-          <div className="agent-model-connection" key={connection.id}>
-            <div>
-              <strong>{connection.name}</strong>
-              <span>{protocolLabels[connection.protocol]} · {connection.providerName}</span>
-              <small>{connection.models.slice(0, 3).join("、")}{connection.models.length > 3 ? ` 等 ${connection.models.length} 个模型` : ""}</small>
-              {connection.supportedHarnesses.length === 0 && (
-                <small className="agent-model-test-fail">当前版本没有 Agent 使用此协议，保存后暂不能选择。</small>
-              )}
-              {testResults[connection.id] && (
-                <small className={testResults[connection.id] === "passed" ? "agent-model-test-pass" : "agent-model-test-fail"}>
-                  {testResults[connection.id] === "passed"
-                    ? "测试通过 · SSE 与工具结果回传正常"
-                    : `测试未通过 · ${testResults[connection.id]}`}
-                </small>
-              )}
-            </div>
-            <div>
-              <select
-                aria-label={connection.name + " 待测试模型"}
-                value={testModels[connection.id] || connection.models[0] || ""}
-                onChange={event => setTestModels(prev => ({ ...prev, [connection.id]: event.target.value }))}
-              >
-                {connection.models.map(model => <option key={model} value={model}>{model}</option>)}
-              </select>
-              <button
-                type="button" className="btn"
-                disabled={testingId === connection.id || !connection.models.length || !connection.supportedHarnesses.length}
-                onClick={() => void testConnection(connection)}
-                title="会向上游发送极短文本并完成一次无副作用工具往返，可能产生少量 API 费用"
-              >
-                {testingId === connection.id ? "测试中…" : connection.supportedHarnesses.length ? "测试协议与工具" : "暂不支持"}
-              </button>
-              <button type="button" className="btn" onClick={() => edit(connection)}>编辑</button>
-              <button type="button" className="btn btn-danger" onClick={() => void removeConnection(connection)}>删除</button>
-            </div>
+      <details className="agent-model-connection-form agent-model-advanced">
+        <summary>高级兼容连接（通常不需要）</summary>
+        <div className="agent-model-form-help">
+          仅当同一供应商需要改用独立协议地址、不同鉴权方式或旧版手工连接时使用。
+          普通供应商会按模型服务里的地址和协议自动接入。
+        </div>
+        {legacyConnections.length > 0 && (
+          <div className="agent-model-connections">
+            {legacyConnections.map(connection => (
+              <div className="agent-model-connection" key={connection.id}>
+                <div>
+                  <strong>{connection.name}</strong>
+                  <span>{protocolLabels[connection.protocol]} · {connection.providerName}</span>
+                  <small>{connection.models.slice(0, 3).join("、")}{connection.models.length > 3 ? ` 等 ${connection.models.length} 个模型` : ""}</small>
+                  {connection.supportedHarnesses.length === 0 && (
+                    <small className="agent-model-test-fail">当前版本没有 Agent 使用此协议，保存后暂不能选择。</small>
+                  )}
+                  {testResults[connection.id] && (
+                    <small className={testResults[connection.id] === "passed" ? "agent-model-test-pass" : "agent-model-test-fail"}>
+                      {testResults[connection.id] === "passed"
+                        ? "测试通过 · SSE 与工具结果回传正常"
+                        : `测试未通过 · ${testResults[connection.id]}`}
+                    </small>
+                  )}
+                </div>
+                <div>
+                  <select
+                    aria-label={connection.name + " 待测试模型"}
+                    value={testModels[connection.id] || connection.models[0] || ""}
+                    onChange={event => setTestModels(prev => ({ ...prev, [connection.id]: event.target.value }))}
+                  >
+                    {connection.models.map(model => <option key={model} value={model}>{model}</option>)}
+                  </select>
+                  <button
+                    type="button" className="btn"
+                    disabled={testingId === connection.id || !connection.models.length || !connection.supportedHarnesses.length}
+                    onClick={() => void testConnection(connection)}
+                    title="会向上游发送极短文本并完成一次无副作用工具往返，可能产生少量 API 费用"
+                  >
+                    {testingId === connection.id ? "测试中…" : connection.supportedHarnesses.length ? "测试协议与工具" : "暂不支持"}
+                  </button>
+                  <button type="button" className="btn" onClick={() => edit(connection)}>编辑</button>
+                  <button type="button" className="btn btn-danger" onClick={() => void removeConnection(connection)}>删除</button>
+                </div>
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
-
-      <details className="agent-model-connection-form">
-        <summary>{editingId ? "编辑协议连接" : "添加协议连接"}</summary>
+        )}
         <div className="agent-model-form-grid">
           <label>
             已配置供应商
@@ -278,8 +304,8 @@ export const AgentModelSharing: React.FC = () => {
           </label>
         </div>
         <div className="agent-model-form-help">
-          这里不能只靠“OpenAI 兼容”猜协议。Claude Code 需要 Anthropic Messages，Codex 需要 OpenAI Responses。
-          {compatible.length === 0 && protocol === "openai-chat-completions" ? " Chat Completions 暂不支持这两个 Agent。" : ""}
+          只有旧网关需要把“推理接口”和“鉴权地址”拆开配置时才使用这里。
+          {compatible.length === 0 && protocol === "openai-chat-completions" ? " 普通 Chat Completions 供应商已由上面的自动接入处理。" : ""}
         </div>
         <div className="agent-model-form-actions">
           {editingId && <button type="button" className="btn" onClick={resetForm}>取消编辑</button>}

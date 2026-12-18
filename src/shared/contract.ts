@@ -1406,6 +1406,10 @@ export interface PublicAgentModelConnection extends AgentModelConnection {
   models: string[];
   hasApiKey: boolean;
   supportedHarnesses: HarnessId[];
+  /** 由「模型服务」中的供应商自动派生，不需要用户另外配置协议连接。 */
+  automatic?: boolean;
+  /** 上游实际协议；与 protocol 不同时由 CreaOne 本机转发器完成协议转换。 */
+  upstreamProtocol?: AgentModelProtocol;
 }
 
 export type PublicModelProvider = Omit<ModelProvider, 'keyCipher'> & { hasApiKey: boolean; maskedKey: string };

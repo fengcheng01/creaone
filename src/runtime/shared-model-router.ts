@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import type {
-  AgentModelProtocol, HarnessId, HostBridge, OrchestrationModelSource, PublicAgentModelConnection, WorkflowModelBinding,
+  AgentModelConnection, AgentModelProtocol, HarnessId, HostBridge, OrchestrationModelSource,
+  PublicAgentModelConnection, WorkflowModelBinding,
 } from '../shared/contract.ts';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -12,6 +14,12 @@ import { probeSharedModel } from './shared-model-probe.ts';
 const supportedProtocols: Partial<Record<HarnessId, AgentModelProtocol>> = {
   'claude-code': 'anthropic-messages',
   codex: 'openai-responses',
+};
+
+type ResolvedAgentModelConnection = AgentModelConnection & {
+  automatic?: boolean;
+  upstreamProtocol: AgentModelProtocol;
+  automaticHarness?: HarnessId;
 };
 
 export interface SharedModelLease {
@@ -50,8 +58,80 @@ export class SharedModelRouter {
     this.relay = relay;
   }
 
+  private automaticConnections(): ResolvedAgentModelConnection[] {
+    const connections: ResolvedAgentModelConnection[] = [];
+    for (const provider of this.store.providers()) {
+      // Magpie 继续走原有内置路由；不能因为模型服务里保存了它，就自动暴露成外部 Agent 共享连接。
+      if (provider.id === 'magpie-router' || provider.baseUrl.includes('127.0.0.1:3425') ||
+          provider.baseUrl.includes('localhost:3425')) continue;
+      const upstream = provider.apiType === 'anthropic'
+        ? 'anthropic-messages' as const
+        : 'openai-chat-completions' as const;
+      const authMode = upstream === 'anthropic-messages' ? 'x-api-key' as const : 'bearer' as const;
+      const revision = createHash('sha256').update(JSON.stringify([
+        'provider-model-connection', provider.id, provider.apiType, provider.baseUrl.replace(/\/+$/u, ''),
+      ])).digest('hex').slice(0, 32);
+      // Claude Code 可直接使用 Anthropic，也可由本机转发器桥接 MiMo、DeepSeek 等 Chat Completions 供应商。
+      connections.push({
+        id: `automatic:claude-code:${provider.id}`,
+        providerId: provider.id,
+        name: provider.name,
+        protocol: 'anthropic-messages',
+        upstreamProtocol: upstream,
+        baseUrl: provider.baseUrl,
+        authMode,
+        revision,
+        automatic: true,
+        automaticHarness: 'claude-code',
+      });
+      // 只有 OpenAI 官方类型按 Responses 自动提供给 Codex；Chat 兼容供应商不能冒充 Responses。
+      if (provider.apiType === 'openai') {
+        connections.push({
+          id: `automatic:codex:${provider.id}`,
+          providerId: provider.id,
+          name: provider.name,
+          protocol: 'openai-responses',
+          upstreamProtocol: 'openai-responses',
+          baseUrl: provider.baseUrl,
+          authMode: 'bearer',
+          revision,
+          automatic: true,
+          automaticHarness: 'codex',
+        });
+      }
+    }
+    return connections;
+  }
+
+  private resolveConnection(connectionId: string): ResolvedAgentModelConnection | undefined {
+    const saved = this.store.agentModelConnection(connectionId);
+    if (saved) return { ...saved, upstreamProtocol: saved.protocol };
+    return this.automaticConnections().find(connection => connection.id === connectionId);
+  }
+
+  private canBridge(connection: ResolvedAgentModelConnection) {
+    return connection.upstreamProtocol === connection.protocol ||
+      (connection.protocol === 'anthropic-messages' && connection.upstreamProtocol === 'openai-chat-completions');
+  }
+
   publicConnections(): PublicAgentModelConnection[] {
-    return this.store.agentModelConnections().flatMap(connection => {
+    const automatic = this.automaticConnections().flatMap(connection => {
+      try {
+        const provider = this.store.provider(connection.providerId);
+        const { automaticHarness, ...publicConnection } = connection;
+        return [{
+          ...publicConnection,
+          providerName: provider.name,
+          models: [...provider.models],
+          hasApiKey: Boolean(provider.keyCipher),
+          supportedHarnesses: automaticHarness ? [automaticHarness] : [],
+          upstreamProtocol: connection.upstreamProtocol,
+        }];
+      } catch {
+        return [];
+      }
+    });
+    const saved = this.store.agentModelConnections().flatMap(connection => {
       try {
         const provider = this.store.provider(connection.providerId);
         return [{
@@ -62,27 +142,34 @@ export class SharedModelRouter {
           supportedHarnesses: Object.entries(supportedProtocols)
             .filter(([, protocol]) => protocol === connection.protocol)
             .map(([harness]) => harness as HarnessId),
+          upstreamProtocol: connection.protocol,
         }];
       } catch {
         return [];
       }
     });
+    return [...automatic, ...saved];
   }
 
   routeIdentity(connectionId: string, modelId: string) {
-    const connection = this.store.agentModelConnection(connectionId);
+    const connection = this.resolveConnection(connectionId);
     if (!connection) return undefined;
-    return JSON.stringify([connection.id, connection.revision, connection.protocol, connection.baseUrl.replace(/\/+$/u, ''), modelId]);
+    return JSON.stringify([
+      connection.id, connection.revision, connection.protocol,
+      ...(connection.upstreamProtocol === connection.protocol ? [] : [connection.upstreamProtocol]),
+      connection.baseUrl.replace(/\/+$/u, ''), modelId,
+    ]);
   }
 
   private sharedProblem(harness: HarnessId, connectionId: string, modelId: string) {
     const expected = supportedProtocols[harness];
-    const connection = this.store.agentModelConnection(connectionId);
+    const connection = this.resolveConnection(connectionId);
     if (!expected) return '该 Agent 暂不支持选择 CreaOne 模型连接';
     if (!connection) return '所选 CreaOne 模型连接不存在，请重新选择模型来源';
     if (connection.protocol !== expected) {
       return `该模型连接不支持 ${harness}，请选择 ${expected} 协议连接`;
     }
+    if (!this.canBridge(connection)) return `当前版本不能把 ${connection.upstreamProtocol} 转换为 ${connection.protocol}`;
     let provider;
     try {
       provider = this.store.provider(connection.providerId);
@@ -123,7 +210,7 @@ export class SharedModelRouter {
     if (!modelId) return { requestedSource, reason: '尚未选择该共享连接中的模型' };
     const problem = this.sharedProblem(harness, connectionId, modelId);
     if (problem) return { requestedSource, reason: problem };
-    const connection = this.store.agentModelConnection(connectionId)!;
+    const connection = this.resolveConnection(connectionId)!;
     return {
       requestedSource,
       binding: {
@@ -146,7 +233,7 @@ export class SharedModelRouter {
     if (!binding.connectionId || !binding.connectionRevision || !binding.protocol || !binding.baseUrl || !binding.authMode) {
       return '本次计划缺少完整的模型连接版本，请重新启动任务并确认模型来源';
     }
-    const connection = this.store.agentModelConnection(binding.connectionId);
+    const connection = this.resolveConnection(binding.connectionId);
     if (!connection) return '模型连接已删除，本次计划已暂停；请重新启动任务并确认模型来源';
     if (this.bindingMismatch(connection, binding)) return new ModelRouteChangedError().message;
     return this.sharedProblem(harness, binding.connectionId, binding.modelId);
@@ -163,7 +250,7 @@ export class SharedModelRouter {
   }
 
   contextWindow(connectionId: string, modelId: string) {
-    const connection = this.store.agentModelConnection(connectionId);
+    const connection = this.resolveConnection(connectionId);
     if (!connection) return undefined;
     const provider = this.store.provider(connection.providerId);
     const overrides = this.store.modelContextOverrides()[provider.id] ?? {};
@@ -185,11 +272,14 @@ export class SharedModelRouter {
     }
     const expected = supportedProtocols[harness];
     if (!expected) throw new ApiError(40001, '该 Agent 暂不支持选择 CreaOne 模型连接');
-    const connection = this.store.agentModelConnection(connectionId);
+    const connection = this.resolveConnection(connectionId);
     if (!connection) throw new ApiError(40401, 'Agent 模型连接不存在，请重新选择模型来源');
     this.assertExpectedBinding(connection, expectedBinding);
     if (connection.protocol !== expected) {
       throw new ApiError(40001, `该模型连接不支持 ${harness}，请选择 ${expected} 协议连接`);
+    }
+    if (!this.canBridge(connection)) {
+      throw new ApiError(40001, `当前版本不能把 ${connection.upstreamProtocol} 转换为 ${connection.protocol}`);
     }
     let provider;
     try {
@@ -212,6 +302,7 @@ export class SharedModelRouter {
     }
     const relayLease = this.relay.issue({
       connectionId: connection.id, revision: connection.revision, protocol: connection.protocol,
+      upstreamProtocol: connection.upstreamProtocol,
       baseUrl: connection.baseUrl, apiKey, authMode: connection.authMode, modelId,
     });
     this.leases.set(relayLease.id, relayLease);
@@ -223,7 +314,7 @@ export class SharedModelRouter {
   }
 
   async test(connectionId: string, modelId: string, signal: AbortSignal) {
-    const connection = this.store.agentModelConnection(connectionId);
+    const connection = this.resolveConnection(connectionId);
     if (!connection) throw new ApiError(40401, 'Agent 模型连接不存在');
     const harness = connection.protocol === 'anthropic-messages' ? 'claude-code'
       : connection.protocol === 'openai-responses' ? 'codex' : undefined;

@@ -2166,6 +2166,41 @@ html[data-os="win"] .win-controls {
   gap: 8px;
 }
 
+.model-source-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.model-source-section + .model-source-section {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.model-source-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 7px 3px;
+}
+
+.model-source-title {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.model-source-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
 .model-group {
   display: flex;
   flex-direction: column;
@@ -12714,6 +12749,9 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .run-compare-same { margin: 0; font-size: 10.5px; line-height: 1.5; color: var(--text-muted); }
 
 .agent-model-sharing-note { font-size: 12px; line-height: 1.6; color: var(--text-secondary); }
+.agent-model-sharing-auto { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border)); border-radius: 9px; background: color-mix(in srgb, var(--accent) 7%, var(--bg-subtle)); color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
+.agent-model-connection-form.agent-model-advanced { padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg-subtle); }
+.agent-model-advanced[open] { padding-bottom: 12px; }
 .agent-model-binding-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .agent-model-binding { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: end; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-subtle); }
 .agent-model-binding > strong { grid-column: 1 / -1; font-size: 12px; }
@@ -12733,6 +12771,7 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .agent-model-form-help { margin-top: 9px; font-size: 11px; line-height: 1.55; color: var(--text-muted); }
 .agent-model-form-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 @media (max-width: 900px) {
+  .agent-model-sharing-auto { align-items: flex-start; flex-direction: column; }
   .agent-model-binding-grid, .agent-model-form-grid { grid-template-columns: minmax(0, 1fr); }
   .agent-model-binding { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .agent-model-binding > button { grid-column: 1 / -1; }

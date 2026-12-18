@@ -87,8 +87,8 @@ async function execute(job: DatabaseJob, check: () => void, yieldIndex: () => bo
     }
     case 'deliverableLookup': {
       const { sessionFiles } = await import('./session-files.ts');
-      const { lookupBareSessionFile } = await import('./session-file-lookup.ts');
-      return lookupBareSessionFile(sessionFiles(store, workerData, job.sessionId, check), job.name);
+      const { lookupSessionFile } = await import('./session-file-lookup.ts');
+      return lookupSessionFile(sessionFiles(store, workerData, job.sessionId, check), job.input);
     }
     case 'search': return store.sessions(job.workspaceId, job.query, check);
     case 'page': {

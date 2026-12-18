@@ -1801,3 +1801,16 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [会话导入回归](../test/external-sessions.test.mjs)覆盖空工作区拒绝、安全追加后同会话恢复续接、旧历史改写保护，以及超过单次上限后先解绑再完整同步；[编排回归](../test/workflow-pipeline.test.mjs)覆盖只改模型继续沿用原连接、连接地址变更时暂停，以及前端完成后、后端派发前改路由会暂停整轮并保留前端文件。
 
 后端全量 `708` 项中 `704` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `294` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 阅读器校验、运行时冒烟和 `git diff --check` 均通过。验证使用隔离临时目录、模拟适配器、本地 HTTP/SQLite 与模拟模型，没有使用真实 Codex/Claude Code 账号或真实模型供应商，也没有进行 Windows 桌面实机验收。
+
+## 2026-12-18 自动接入模型服务与 Windows 相对路径定位
+
+- [共享模型路由](../src/runtime/shared-model-router.ts)会从「设置 → 模型服务」的供应商自动派生外部 Agent 连接，用户不必再为同一供应商重复填写协议地址。Claude Code 对 Anthropic 供应商同协议转发，对 MiMo、DeepSeek 等 OpenAI 兼容供应商自动转换协议；Codex 只把 `openai` 类型自动用于 Responses，不把 Chat Completions 冒充 Responses。手工协议连接保留在“高级兼容连接”中，旧配置继续有效。
+- 自动连接版本由供应商 ID、接口类型和地址构成。只轮换 API Key 不会改变版本，修改地址或协议会使旧编排计划暂停确认。Magpie 供应商不进入自动连接列表，原有内置 Magpie 探测、同步和路由保持原状。
+- [Anthropic / Chat Completions 桥接](../src/runtime/anthropic-chat-bridge.ts)覆盖真实 Claude Code 请求中的顶层系统提示、消息序列中的 `system` 块、文本、图片、工具定义、工具调用增量、工具结果、停止原因与 Token 用量，并兼容跨网络块拆开的 CRLF SSE 分隔符。`count_tokens` 在宿主按请求体估算，不向上游发送不兼容接口。未知内容块和不支持的服务端工具会明确报错，不伪造能力。
+- [会话模型菜单](../renderer/src/components/ChatStage.tsx)把共享模型与原生模型分成两个顶层区域；共享区域继续按供应商显示自动转换或直连状态，原生区域明确由 Agent 自己的配置提供。搜索与失效提示沿用原有行为，切换后仍写入同一套 `default / native / creaone` 模型来源。
+- [产物定位](../src/storage/session-file-lookup.ts)把后台查找从裸文件名扩展到带目录的相对路径。先匹配规范化分隔符、Windows 大小写和 Unicode 规范形式后的完整相对路径，再在完整清单中匹配唯一文件名；Windows 目录前缀与产物记录不一致时仍能定位。多个同名候选返回歧义，截断清单不会用唯一可见项猜测，候选返回主线程后继续经过当前会话、工作区和链接安全校验。
+- [模型共享回归](../test/automatic-model-sharing.test.mjs)覆盖自动接入、Magpie 隔离、协议转换、CRLF 分块、工具往返和真实本地会话入口；[产物回归](../test/deliverables.test.mjs)覆盖带目录引用的唯一回退、Windows 分隔符与大小写、同名歧义、截断清单和授权边界。
+
+使用真实 Claude Code `2.1.337`、本机模拟 Chat Completions 上游和临时配置目录验证了应用真实适配器路径：普通文本回合与一次真实 `Read` 工具调用均完成，工具结果能够回到桥接后的第二轮并得到最终回答。验证没有调用真实 MiMo、DeepSeek 或其他云账号。Windows 行为使用跨平台路径语义与模拟 Windows 大小写规则验证，没有进行 Windows 桌面实机验收。
+
+后端全量 `760` 项中 `756` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `302` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 阅读器校验、运行时冒烟与差异检查均通过。

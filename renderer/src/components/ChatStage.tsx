@@ -3687,7 +3687,7 @@ export const ChatStage: React.FC = () => {
                         onChange={(e) => setModelSearchQuery(e.target.value)}
                         placeholder={
                           activeHarness !== "creaone-native"
-                            ? `搜索 ${activeHarnessMeta.shortLabel} 模型…`
+                            ? `搜索 CreaOne 或 ${activeHarnessMeta.shortLabel} 模型…`
                             : "搜索模型名称、路由组或供应商…"
                         }
                       />
@@ -3774,77 +3774,106 @@ export const ChatStage: React.FC = () => {
                           </div>
                         ) : (
                           <div className="model-popover-list">
-                            {externalHarnessModels.length > 0 && <div className="model-group">
-                              <div className="model-group-label">{activeHarnessMeta.name} 模型</div>
-                              {externalHarnessModels.map((opt) => {
-                                const active = selectedHarnessModelSource === "native"
-                                  && selectedHarnessModelId === opt.id;
-                                return (
-                                  <button
-                                    key={opt.id}
-                                    type="button"
-                                    className={`composer-model-opt ${active ? "active" : ""}`}
-                                    onClick={() => {
-                                      setSelectedHarnessModelId(activeHarness, opt.id, "", "native");
-                                      setModelPopoverOpen(false);
-                                      textareaRef.current?.focus();
-                                    }}
-                                  >
-                                    <div className="model-opt-left">
-                                      <div className="model-opt-title">
-                                        {opt.isDefault && <span className="routing-badge">默认</span>}
-                                        <span className="model-opt-name">{opt.label || opt.id}</span>
-                                      </div>
-                                      {opt.label && opt.label !== opt.id && (
-                                        <div className="model-opt-sub">{opt.id}</div>
-                                      )}
-                                    </div>
-                                    <div className="model-opt-right">
-                                      {typeof opt.contextWindow === "number" && opt.contextWindow > 0 && (
-                                        <span className="model-ctx-tag">
-                                          {formatContextWindowTag(opt.contextWindow)}
-                                        </span>
-                                      )}
-                                      {active && <span className="model-check">✓</span>}
-                                    </div>
-                                  </button>
-                                );
-                              })}
-                            </div>}
-                            {sharedHarnessConnections.map(({ connection, models: connectionModels }) => (
-                              <div className="model-group" key={connection.id}>
-                                <div className="model-group-label">
-                                  {connection.name} · {connection.providerName}（CreaOne 模型）
+                            {sharedHarnessConnections.length > 0 && (
+                              <section
+                                className="model-source-section"
+                                data-model-source="creaone"
+                                aria-label="CreaOne 模型"
+                              >
+                                <div className="model-source-head">
+                                  <span className="model-source-title">CreaOne 模型</span>
+                                  <span className="model-source-hint">来自模型服务，密钥留在本机</span>
                                 </div>
-                                {connectionModels.map(modelId => {
-                                  const active = selectedHarnessModelSource === "creaone" &&
-                                    selectedHarnessProviderId === connection.id &&
-                                    selectedHarnessModelId === modelId;
-                                  return (
-                                    <button
-                                      key={connection.id + ":" + modelId}
-                                      type="button"
-                                      className={`composer-model-opt ${active ? "active" : ""}`}
-                                      title="使用短期本机票据转发，真实 API Key 不会进入 Agent 进程"
-                                      onClick={() => {
-                                        setSelectedHarnessModelId(activeHarness, modelId, connection.id, "creaone");
-                                        setModelPopoverOpen(false);
-                                        textareaRef.current?.focus();
-                                      }}
-                                    >
-                                      <div className="model-opt-left">
-                                        <div className="model-opt-title">
-                                          <span className="routing-badge">CreaOne</span>
-                                          <span className="model-opt-name">{modelId}</span>
+                                {sharedHarnessConnections.map(({ connection, models: connectionModels }) => (
+                                  <div className="model-group" key={connection.id}>
+                                    <div className="model-group-label">
+                                      {connection.automatic
+                                        ? `${connection.providerName} · ${connection.upstreamProtocol && connection.upstreamProtocol !== connection.protocol ? "自动转换" : "直连"}`
+                                        : `${connection.name} · ${connection.providerName}`}
+                                    </div>
+                                    {connectionModels.map(modelId => {
+                                      const active = selectedHarnessModelSource === "creaone" &&
+                                        selectedHarnessProviderId === connection.id &&
+                                        selectedHarnessModelId === modelId;
+                                      return (
+                                        <button
+                                          key={connection.id + ":" + modelId}
+                                          type="button"
+                                          className={`composer-model-opt ${active ? "active" : ""}`}
+                                          title={connection.automatic && connection.upstreamProtocol && connection.upstreamProtocol !== connection.protocol
+                                            ? "CreaOne 会自动转换协议并以短期本机票据转发，真实 API Key 不会进入 Agent 进程"
+                                            : "使用短期本机票据转发，真实 API Key 不会进入 Agent 进程"}
+                                          onClick={() => {
+                                            setSelectedHarnessModelId(activeHarness, modelId, connection.id, "creaone");
+                                            setModelPopoverOpen(false);
+                                            textareaRef.current?.focus();
+                                          }}
+                                        >
+                                          <div className="model-opt-left">
+                                            <div className="model-opt-title">
+                                              <span className="routing-badge">CreaOne</span>
+                                              <span className="model-opt-name">{modelId}</span>
+                                            </div>
+                                            <div className="model-opt-sub">
+                                              {connection.automatic ? "由模型服务提供" : connection.name}
+                                            </div>
+                                          </div>
+                                          <div className="model-opt-right">{active && <span className="model-check">✓</span>}</div>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ))}
+                              </section>
+                            )}
+                            {externalHarnessModels.length > 0 && (
+                              <section
+                                className="model-source-section"
+                                data-model-source="native"
+                                aria-label={`${activeHarnessMeta.name} 原生模型`}
+                              >
+                                <div className="model-source-head">
+                                  <span className="model-source-title">{activeHarnessMeta.name} 原生模型</span>
+                                  <span className="model-source-hint">由 Agent 自己的配置提供</span>
+                                </div>
+                                <div className="model-group">
+                                  {externalHarnessModels.map((opt) => {
+                                    const active = selectedHarnessModelSource === "native"
+                                      && selectedHarnessModelId === opt.id;
+                                    return (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        className={`composer-model-opt ${active ? "active" : ""}`}
+                                        onClick={() => {
+                                          setSelectedHarnessModelId(activeHarness, opt.id, "", "native");
+                                          setModelPopoverOpen(false);
+                                          textareaRef.current?.focus();
+                                        }}
+                                      >
+                                        <div className="model-opt-left">
+                                          <div className="model-opt-title">
+                                            {opt.isDefault && <span className="routing-badge">默认</span>}
+                                            <span className="model-opt-name">{opt.label || opt.id}</span>
+                                          </div>
+                                          {opt.label && opt.label !== opt.id && (
+                                            <div className="model-opt-sub">{opt.id}</div>
+                                          )}
                                         </div>
-                                        <div className="model-opt-sub">{connection.name}</div>
-                                      </div>
-                                      <div className="model-opt-right">{active && <span className="model-check">✓</span>}</div>
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            ))}
+                                        <div className="model-opt-right">
+                                          {typeof opt.contextWindow === "number" && opt.contextWindow > 0 && (
+                                            <span className="model-ctx-tag">
+                                              {formatContextWindowTag(opt.contextWindow)}
+                                            </span>
+                                          )}
+                                          {active && <span className="model-check">✓</span>}
+                                        </div>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </section>
+                            )}
                           </div>
                         )}
 
