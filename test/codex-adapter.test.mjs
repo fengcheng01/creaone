@@ -43,13 +43,29 @@ const turn = {
     { id: 'item-3', type: 'commandExecution', command: 'echo hidden' },
   ],
 };
+const older = {
+  id: 'turn-older', status: 'completed',
+  items: [{ id: 'item-old', type: 'userMessage', content: [{ type: 'text', text: '更早的已知消息' }] }],
+};
+const external = {
+  id: 'turn-external', status: 'completed',
+  items: [{ id: 'item-external', type: 'userMessage', content: [{ type: 'text', text: '另一窗口交错写入' }] }],
+};
 rl.on('line', line => {
   const { id, method, params } = JSON.parse(line);
   methods.push(method);
   if (method === 'initialize') return send({ id, result: {} });
   if (method === 'thread/list') return send({ id, result: { data: [thread], nextCursor: null } });
   if (method === 'thread/read') return send({ id, result: { thread } });
-  if (method === 'thread/turns/list') return send({ id, result: { data: [turn], nextCursor: null } });
+  if (method === 'thread/turns/list') {
+    if (params.sortDirection === 'desc' && !params.cursor) {
+      return send({ id, result: { data: [external], nextCursor: 'older' } });
+    }
+    if (params.sortDirection === 'desc') {
+      return send({ id, result: { data: [turn, older], nextCursor: null } });
+    }
+    return send({ id, result: { data: [turn], nextCursor: null } });
+  }
   if (method === 'thread/resume' || method === 'turn/start') {
     send({ id, error: { code: -32601, message: '只读预览不得启动会话' } });
     return;
@@ -79,16 +95,21 @@ rl.on('line', line => {
     ]);
     assert.ok(preview.sourceRevision);
     assert.equal(preview.summary.cwdAvailable, true);
-    const latest = await adapter.externalSessions.readLatestTurn(
+    const captured = await adapter.externalSessions.captureTurn(
       { executablePath: process.execPath },
-      { profileKey: listed.sessions[0].profileKey, externalId: 'thread-history' },
+      {
+        profileKey: listed.sessions[0].profileKey,
+        externalId: 'thread-history',
+        knownMessageIds: ['codex:thread-history:turn-older:item-old'],
+        evidence: { externalSessionId: 'thread-history', nativeTurnId: 'turn-1' },
+      },
       signal,
     );
-    assert.deepEqual(latest.messages.map(message => [message.role, message.content]), [
+    assert.deepEqual(captured.messages.map(message => [message.role, message.content]), [
       ['user', '旧问题'],
       ['assistant', '旧回答'],
     ]);
-    assert.equal(latest.sourceRevision, preview.sourceRevision);
+    assert.equal(captured.sourceRevision, undefined);
   } finally {
     await adapter.close();
   }
@@ -207,7 +228,7 @@ test('Codex 通过本地 JSONL 续接线程、流式输出并回复审批', { ti
   const events = [];
   const usage = [];
   try {
-    await adapter.run({
+    const evidence = await adapter.run({
       executablePath: process.execPath, signal: new AbortController().signal, externalSessionId: 'saved',
       input: { content: '测试' }, cwd: process.cwd(),
     }, {
@@ -219,6 +240,7 @@ test('Codex 通过本地 JSONL 续接线程、流式输出并回复审批', { ti
     assert.equal(usage.length, 2);
     assert.deepEqual(usage.at(-1), { inputTokens: 1500, outputTokens: 120, cachedInputTokens: 20, contextTokens: 1000, contextWindow: 250000 });
     assert.deepEqual(events, [['text_delta', { delta: '答复' }]]);
+    assert.deepEqual(evidence, { externalSessionId: 'saved', nativeTurnId: 'turn-2' });
   } finally {
     await adapter.close();
   }

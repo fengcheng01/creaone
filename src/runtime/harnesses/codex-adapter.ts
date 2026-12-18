@@ -232,7 +232,13 @@ class CodexConnection {
     };
   }
 
-  async readLatestTurn(profileKey: string, externalId: string, signal: AbortSignal) {
+  async captureTurn(
+    profileKey: string,
+    externalId: string,
+    knownMessageIds: string[],
+    nativeTurnId: string,
+    signal: AbortSignal,
+  ) {
     await this.waitForReady(signal);
     const read = object(await this.rpc.request('thread/read', {
       threadId: externalId,
@@ -240,17 +246,46 @@ class CodexConnection {
     }, signal, 20_000));
     const thread = object(read.thread);
     if (string(thread.id) !== externalId) throw new ApiError(40401, 'Codex 会话不存在或已移动');
-    const latestPage = object(await this.rpc.request('thread/turns/list', {
-      threadId: externalId,
-      limit: 1,
-      sortDirection: 'desc',
-      itemsView: 'full',
-    }, signal, 20_000));
-    const latestTurn = object(Array.isArray(latestPage.data) ? latestPage.data[0] : undefined);
+    const known = new Set(knownMessageIds);
+    const messages: ExternalSessionMessage[] = [];
+    let latestTurn: Record<string, unknown> = {};
+    let cursor: string | undefined;
+    let targetFound = false;
+    let anchored = false;
+    let hasForeignMessages = false;
+    // 目标轮次通常就在最近一页。若另一窗口恰好插入了新轮次，继续向前找到本次返回的原生
+    // turnId，并把途中未登记的消息视为并发外部消息，不能把它们误记成本地续聊。
+    for (let page = 0; page < 20 && (!targetFound || !anchored); page++) {
+      const listed = object(await this.rpc.request('thread/turns/list', {
+        threadId: externalId,
+        cursor: cursor ?? null,
+        limit: 50,
+        sortDirection: 'desc',
+        itemsView: 'full',
+      }, signal, 20_000));
+      const turns = Array.isArray(listed.data) ? listed.data : [];
+      if (!page && turns.length) latestTurn = object(turns[0]);
+      for (const raw of turns) {
+        const turn = object(raw);
+        const turnId = string(turn.id);
+        const entries = codexTurnMessages([turn], externalId);
+        if (turnId === nativeTurnId) {
+          targetFound = true;
+          messages.push(...entries.filter(message => !known.has(message.id)));
+        }
+        for (const message of entries) {
+          if (known.has(message.id)) anchored = true;
+          else if (turnId !== nativeTurnId) hasForeignMessages = true;
+        }
+      }
+      cursor = string(listed.nextCursor) || undefined;
+      if (!cursor) break;
+    }
     return {
       summary: codexThreadSummary(thread, profileKey),
-      messages: codexTurnMessages(latestTurn && latestTurn.id ? [latestTurn] : [], externalId),
-      sourceRevision: codexSourceRevision(thread, latestTurn),
+      messages,
+      ...(targetFound && anchored && !hasForeignMessages
+        ? { sourceRevision: codexSourceRevision(thread, latestTurn) } : {}),
     };
   }
 
@@ -384,6 +419,8 @@ class CodexConnection {
       callbacks.setSteer?.(undefined);
       this.turns.delete(threadId);
     }
+    if (!turn.remoteId) throw new ApiError(50001, 'Codex 未返回本轮的原生轮次标识');
+    return { externalSessionId: threadId, nativeTurnId: turn.remoteId };
   }
 
   private async approve(method: string, params: Item): Promise<unknown> {
@@ -559,21 +596,25 @@ export class CodexAdapter implements HarnessAdapter {
           throw new ApiError(40001, '当前 Codex 版本不支持只读会话历史分页，请升级 Codex 后重试');
         }
       },
-      readLatestTurn: async (_config, input, signal) => {
+      captureTurn: async (_config, input, signal) => {
         const executable = resolveHarnessExecutable('codex', _config);
-        if (!executable) throw new ApiError(40001, '未找到 Codex 程序，无法读取本机会话');
+        if (!executable) throw new ApiError(40001, '未找到 Codex 程序，无法核对本次续聊');
         const identity = externalProfileIdentity('codex');
         if (identity.profileKey !== input.profileKey) {
           throw new ApiError(40901, 'Codex 配置目录已变化，请重新选择来源会话');
         }
+        const nativeTurnId = input.evidence.nativeTurnId;
+        if (!nativeTurnId) throw new ApiError(40001, 'Codex 未提供本次轮次标识，无法确认消息归属');
         try {
           return await this.usingConnection(executable, nativeConfigRevision(this.id),
-            connection => connection.readLatestTurn(identity.profileKey, input.externalId, signal), { signal });
+            connection => connection.captureTurn(
+              identity.profileKey, input.externalId, input.knownMessageIds, nativeTurnId, signal,
+            ), { signal });
         } catch (error) {
           if (signal.aborted) throw error;
           if (!(error instanceof ApiError && error.code === 40001 &&
               error.message === '当前引擎不支持该请求')) throw error;
-          throw new ApiError(40001, '当前 Codex 版本不支持只读会话发现，请升级 Codex 后重试');
+          throw new ApiError(40001, '当前 Codex 版本不支持核对本轮消息，请升级 Codex 后重试');
         }
       },
     };
@@ -718,26 +759,28 @@ export class CodexAdapter implements HarnessAdapter {
       for (const name of ['OPENAI_API_KEY', 'CODEX_API_KEY']) delete env[name];
       const connection = new CodexConnection(this.spawn(request.executablePath, { env }));
       this.isolated.add(connection);
-      try { await connection.run(request, callbacks, 'CREAONE_MODEL_TOKEN'); }
+      let evidence;
+      try { evidence = await connection.run(request, callbacks, 'CREAONE_MODEL_TOKEN'); }
       finally {
         this.isolated.delete(connection);
         await connection.close();
       }
-      return;
+      return evidence;
     }
     if (request.mcpServers?.[ORCHESTRATOR_MCP_NAME] || (request.depth ?? 0) > 0) {
       if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
       // 已加载的线程续接时可能沿用旧 MCP 配置。进程随本轮结束，避免复用旧令牌。
       const connection = new CodexConnection(this.spawn(request.executablePath));
       this.isolated.add(connection);
-      try { await connection.run(await this.runnableRequest(connection, request), callbacks); }
+      let evidence;
+      try { evidence = await connection.run(await this.runnableRequest(connection, request), callbacks); }
       finally {
         this.isolated.delete(connection);
         await connection.close();
       }
-      return;
+      return evidence;
     }
-    await this.usingConnection(
+    return this.usingConnection(
       request.executablePath,
       nativeConfigRevision(this.id),
       async connection => connection.run(await this.runnableRequest(connection, request), callbacks),

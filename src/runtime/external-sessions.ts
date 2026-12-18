@@ -6,6 +6,7 @@ import type {
 } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
+import type { HarnessTurnSourceEvidence } from './harnesses/types.ts';
 import type { HarnessRegistry } from './harnesses/registry.ts';
 
 const importMessageLimit = 2_000;
@@ -25,12 +26,13 @@ export interface ExternalSessionContinuity {
     sessionId: string,
     harnessId: ExternalSessionHarness,
     externalId: string,
+    evidence: HarnessTurnSourceEvidence,
   ): Promise<ExternalSessionCompletedTurn | undefined>;
 }
 
 export interface ExternalSessionCompletedTurn {
   messages: ExternalSessionMessage[];
-  sourceRevision: string;
+  sourceRevision?: string;
   sourceCwd?: string;
 }
 
@@ -357,25 +359,29 @@ export class ExternalSessions implements ExternalSessionContinuity {
     sessionId: string,
     harnessId: ExternalSessionHarness,
     externalId: string,
+    evidence: HarnessTurnSourceEvidence,
   ): Promise<ExternalSessionCompletedTurn | undefined> {
     const imported = this.store.externalSessionImport(sessionId);
     if (!imported || !imported.resumeBound || imported.sourceHarness !== harnessId ||
-        imported.sourceExternalId !== externalId) return undefined;
+        imported.sourceExternalId !== externalId ||
+        evidence.externalSessionId !== externalId) return undefined;
+    if (!evidence.nativeTurnId && !evidence.messages?.length) return undefined;
     const source = this.source(harnessId);
-    const input = {
+    if (!source.captureTurn) return undefined;
+    const captured = await source.captureTurn(this.config(harnessId), {
       profileKey: imported.sourceProfileKey,
       externalId: imported.sourceExternalId,
-    };
-    const latest = source.readLatestTurn
-      ? await source.readLatestTurn(this.config(harnessId), input, this.signal) : undefined;
-    const result = latest ?? await source.read(this.config(harnessId), { ...input, limit: 1 }, this.signal);
-    if (result.summary.harnessId !== harnessId || result.summary.externalId !== externalId) {
+      knownMessageIds: [...this.store.externalSessionMessageIds(sessionId)],
+      evidence,
+    }, this.signal);
+    if (captured.summary.harnessId !== harnessId || captured.summary.externalId !== externalId) {
       throw new ApiError(40901, '来源会话标识不一致，已停止登记本次续聊');
     }
-    const sourceCwd = canonicalOptional(result.summary.cwd) ?? imported.sourceCwd;
+    if (!captured.messages.length) return undefined;
+    const sourceCwd = canonicalOptional(captured.summary.cwd) ?? imported.sourceCwd;
     return {
-      messages: latest?.messages ?? [],
-      sourceRevision: result.sourceRevision,
+      messages: captured.messages,
+      ...(captured.sourceRevision ? { sourceRevision: captured.sourceRevision } : {}),
       ...(sourceCwd ? { sourceCwd } : {}),
     };
   }

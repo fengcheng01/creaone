@@ -20,11 +20,12 @@ function createSource(cwd, initialMessages) {
     messages: initialMessages,
     listCalls: 0,
     readCalls: 0,
-    readLatestCalls: 0,
+    captureCalls: 0,
     readWait: undefined,
     runCalls: 0,
     recordRunMessages: false,
-    latestTurn: [],
+    interleaveExternal: false,
+    latestTurnId: '',
     seenRequests: [],
   };
   const summary = () => ({
@@ -80,12 +81,16 @@ function createSource(cwd, initialMessages) {
           sourceRevision: state.revision,
         };
       },
-      async readLatestTurn() {
-        state.readLatestCalls++;
+      async captureTurn(_config, input) {
+        state.captureCalls++;
+        const known = new Set(input.knownMessageIds);
+        const local = state.messages.filter(message => message.turnId === input.evidence.nativeTurnId);
+        const localIds = new Set(local.map(message => message.id));
+        const hasForeign = state.messages.some(message => !known.has(message.id) && !localIds.has(message.id));
         return {
           summary: summary(),
-          messages: state.latestTurn,
-          sourceRevision: state.revision,
+          messages: local.map(({ turnId: _turnId, ...message }) => message),
+          ...(local.length && !hasForeign ? { sourceRevision: state.revision } : {}),
         };
       },
     },
@@ -97,24 +102,38 @@ function createSource(cwd, initialMessages) {
       callbacks.emit('text_delta', { delta: '已继续' });
       if (state.recordRunMessages) {
         const timestamp = `2026-12-17T11:${String(state.runCalls).padStart(2, '0')}:00.000Z`;
-        state.latestTurn = [
+        const turnId = `turn-local-${state.runCalls}`;
+        state.latestTurnId = turnId;
+        const localMessages = [
           {
             id: `local-${state.runCalls}-user`,
             role: 'user',
             content: request.input.content,
             createdAt: timestamp,
+            turnId,
           },
           {
             id: `local-${state.runCalls}-assistant`,
             role: 'assistant',
             content: '已继续',
             createdAt: timestamp,
+            turnId,
           },
         ];
-        state.messages = [...state.messages, ...state.latestTurn];
+        state.messages = [...state.messages, ...localMessages];
+        if (state.interleaveExternal) {
+          state.messages = [...state.messages, {
+            id: 'external-interleaved',
+            role: 'user',
+            content: '原 CLI 在回读前插入',
+            createdAt: timestamp,
+            turnId: 'turn-external-interleaved',
+          }];
+        }
         state.revision = `revision-local-${state.runCalls}`;
         state.updatedAt = timestamp;
       }
+      return { externalSessionId: 'source-thread-1', nativeTurnId: `turn-local-${state.runCalls}` };
     },
   };
   return { state, adapter };
@@ -309,9 +328,12 @@ test('首次导入可在同一步登记原目录并继续原会话', { timeout: 
   assert.equal(source.state.runCalls, 0);
 });
 
-test('续聊写回原线程的消息按来源 ID 登记，后续同步只导入外部新增', { timeout: 30000 }, async t => {
+test('续聊只登记本次原生轮次，回读前交错的另一窗口消息仍会在后续同步补入', { timeout: 30000 }, async t => {
   const { cwd, source, request } = await fixture(t, baseMessages, {
-    mutate(state) { state.recordRunMessages = true; },
+    mutate(state) {
+      state.recordRunMessages = true;
+      state.interleaveExternal = true;
+    },
   });
   const workspace = await request('/workspaces', 'POST', { name: '续聊去重项目', kind: 'coding', rootPath: cwd });
   assert.equal(workspace.code, 0, workspace.message);
@@ -324,21 +346,13 @@ test('续聊写回原线程的消息按来源 ID 登记，后续同步只导入�
 
   const sent = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '在 CreaOne 里续聊' });
   assert.equal(sent.code, 0, sent.message);
-  for (let attempt = 0; attempt < 100 && source.state.readLatestCalls === 0; attempt++) {
+  for (let attempt = 0; attempt < 100 && source.state.captureCalls === 0; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   assert.equal(source.state.runCalls, 1);
-  assert.equal(source.state.readLatestCalls, 1);
-  assert.equal(source.state.messages.length, 4);
+  assert.equal(source.state.captureCalls, 1);
+  assert.equal(source.state.messages.length, 5);
 
-  source.state.messages = [...source.state.messages, {
-    id: 'external-after-local',
-    role: 'user',
-    content: '回到原 CLI 新增一条',
-    createdAt: '2026-12-17T12:00:00.000Z',
-  }];
-  source.state.revision = 'revision-external-after-local';
-  source.state.updatedAt = '2026-12-17T12:00:00.000Z';
   const synchronized = await request('/external-sessions/import', 'POST', {
     ...ref, mode: 'resume', workspaceId: workspace.data.id,
   });
@@ -351,12 +365,40 @@ test('续聊写回原线程的消息按来源 ID 登记，后续同步只导入�
   assert.deepEqual(importedHistory.map(event => event.payload.content), [
     '先检查项目',
     '已经检查完成',
-    '回到原 CLI 新增一条',
+    '原 CLI 在回读前插入',
   ]);
   assert.equal(history.data.events.filter(event =>
     event.type === 'user_message' && event.payload.content === '在 CreaOne 里续聊').length, 1);
   assert.equal(history.data.events.filter(event =>
     event.type === 'assistant_message' && event.payload.content === '已继续').length, 1);
+});
+
+test('原线程没有并发变化时推进到本次精确轮次版本，下一条可直接续聊', { timeout: 30000 }, async t => {
+  const { cwd, source, request } = await fixture(t, baseMessages, {
+    mutate(state) { state.recordRunMessages = true; },
+  });
+  const workspace = await request('/workspaces', 'POST', { name: '连续续聊项目', kind: 'coding', rootPath: cwd });
+  assert.equal(workspace.code, 0, workspace.message);
+  const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+  const imported = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(imported.code, 0, imported.message);
+  const sessionId = imported.data.session.id;
+
+  const first = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '第一条续聊' });
+  assert.equal(first.code, 0, first.message);
+  for (let attempt = 0; attempt < 100 && source.state.captureCalls === 0; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(source.state.captureCalls, 1);
+
+  const second = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '第二条续聊' });
+  assert.equal(second.code, 0, second.message);
+  for (let attempt = 0; attempt < 100 && source.state.runCalls < 2; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(source.state.runCalls, 2);
 });
 
 test('已绑定会话可同步追加历史并恢复续接，历史被改写时保留本地内容并拒绝', { timeout: 30000 }, async t => {

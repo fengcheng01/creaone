@@ -64,6 +64,10 @@ test('Claude 会话发现和预览只调用只读 SDK，不启动 runner 或恢�
       type: 'assistant', uuid: 'a2', session_id: info.sessionId, parent_tool_use_id: null, parent_agent_id: null,
       message: { content: [{ type: 'text', text: '处理完成' }] },
     },
+    {
+      type: 'user', uuid: 'u-external', session_id: info.sessionId, parent_tool_use_id: null, parent_agent_id: null,
+      message: { content: [{ type: 'text', text: '另一窗口交错写入' }] },
+    },
   ];
   const adapter = new ClaudeCodeAdapter(
     async function* () { runnerCalled = true; yield { type: 'result', subtype: 'success' }; },
@@ -96,32 +100,49 @@ test('Claude 会话发现和预览只调用只读 SDK，不启动 runner 或恢�
   assert.equal(first.nextCursor, '2');
   assert.ok(first.sourceRevision);
   assert.equal(runnerCalled, false);
-  const latest = await adapter.externalSessions.readLatestTurn({}, {
+  const captured = await adapter.externalSessions.captureTurn({}, {
     profileKey: listed.sessions[0].profileKey,
     externalId: info.sessionId,
+    knownMessageIds: ['u1', 'a1'],
+    evidence: {
+      externalSessionId: info.sessionId,
+      messages: [
+        { id: 'u2', role: 'user' },
+        { id: 'a2', role: 'assistant' },
+      ],
+    },
   }, signal);
-  assert.deepEqual(latest.messages.map(message => [message.id, message.content]), [
+  assert.deepEqual(captured.messages.map(message => [message.id, message.content]), [
     ['u2', '继续处理'],
     ['a2', '处理完成'],
   ]);
-  assert.equal(latest.sourceRevision, first.sourceRevision);
+  assert.equal(captured.sourceRevision, undefined);
 });
 
 test('Claude 续接流归一化并把工具审批交给调用者', async () => {
   const events = [];
   const ids = [];
+  let inputUuid = '';
   const adapter = new ClaudeCodeAdapter(async function* (_path, options) {
     assert.equal(options.resume, 'previous');
     assert.equal(options.includePartialMessages, true);
     assert.match(options.prompt, /^交接/u);
+    inputUuid = options.messageUuid;
+    assert.match(inputUuid, /^[0-9a-f-]{36}$/u);
     assert.equal(await options.approve('Bash', { command: 'echo ok' }, 'use-1'), false);
     yield { type: 'system', session_id: 'previous' };
+    yield {
+      type: 'user', uuid: inputUuid, session_id: 'previous', message: { content: [{ type: 'text', text: '问题' }] },
+    };
     yield { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '答复' } } };
-    yield { type: 'assistant', message: { content: [{ type: 'text', text: '答复' }, { type: 'tool_use', id: 'use-1', name: 'Bash', input: {} }] } };
+    yield {
+      type: 'assistant', uuid: 'assistant-local', session_id: 'previous',
+      message: { content: [{ type: 'text', text: '答复' }, { type: 'tool_use', id: 'use-1', name: 'Bash', input: {} }] },
+    };
     yield { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'use-1', is_error: true, content: '已拒绝' }] } };
     yield { type: 'result', subtype: 'success' };
   });
-  await adapter.run({
+  const evidence = await adapter.run({
     executablePath: process.execPath, signal: new AbortController().signal, externalSessionId: 'previous',
     input: { content: '问题' }, handoffPrefix: '交接', cwd: process.cwd(),
   }, {
@@ -131,6 +152,13 @@ test('Claude 续接流归一化并把工具审批交给调用者', async () => {
   assert.deepEqual(ids, ['previous']);
   assert.deepEqual(events.map(([type]) => type), ['text_delta', 'tool_call', 'tool_result']);
   assert.equal(events.at(-1)[1].ok, false);
+  assert.deepEqual(evidence, {
+    externalSessionId: 'previous',
+    messages: [
+      { id: inputUuid, role: 'user' },
+      { id: 'assistant-local', role: 'assistant' },
+    ],
+  });
 });
 
 test('Claude Code 失败结果按统一分类给出原因，未知失败沿用兜底文案', async () => {

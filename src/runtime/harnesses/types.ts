@@ -22,6 +22,16 @@ export interface ExternalSessionReadResult {
   sourceRevision: string;
 }
 
+export interface HarnessTurnSourceEvidence {
+  externalSessionId: string;
+  nativeTurnId?: string;
+  messages?: Array<{
+    id: string;
+    role: 'user' | 'assistant';
+    createdAt?: string;
+  }>;
+}
+
 export interface HarnessExternalSessionSource {
   harnessId: ExternalSessionHarness;
   list(
@@ -35,17 +45,22 @@ export interface HarnessExternalSessionSource {
     signal: AbortSignal,
   ): Promise<ExternalSessionReadResult>;
   /**
-   * 读取原线程最近一轮写入的消息 ID，供续聊完成后登记本会话已处理的消息。
-   * 可选：旧适配器没有该能力时只更新来源版本，不能退回按正文猜测去重。
+   * 按本次发送持有的原生轮次或消息 ID 取回精确归属，供同步跳过 CreaOne 自己写回的消息。
+   * 无法确认归属或发现未纳入本轮的并发消息时，不推进来源版本。
    */
-  readLatestTurn?(
+  captureTurn?(
     config: UpdateHarnessConfigInput,
-    input: { profileKey: string; externalId: string },
+    input: {
+      profileKey: string;
+      externalId: string;
+      knownMessageIds: string[];
+      evidence: HarnessTurnSourceEvidence;
+    },
     signal: AbortSignal,
   ): Promise<{
     summary: ExternalSessionSummary;
     messages: ExternalSessionMessage[];
-    sourceRevision: string;
+    sourceRevision?: string;
   }>;
 }
 
@@ -128,7 +143,7 @@ export interface HarnessAdapter {
   probe(config: UpdateHarnessConfigInput, signal: AbortSignal): Promise<HarnessInfo>;
   /** 只读发现和预览外部 Agent 原生会话，不启动模型轮次。 */
   externalSessions?: HarnessExternalSessionSource;
-  run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks): Promise<void>;
+  run(request: HarnessTurnRequest, callbacks: HarnessTurnCallbacks): Promise<HarnessTurnSourceEvidence | void>;
   close?(): Promise<void>;
 }
 

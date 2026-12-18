@@ -29,7 +29,10 @@ import type { NativeAdapter } from './native-adapter.ts';
 import { resolveHarnessExecutable } from './registry.ts';
 import type { HarnessRegistry } from './registry.ts';
 import { turnPrompt } from './types.ts';
-import type { HarnessAdapter, HarnessSteer, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, TurnSignal } from './types.ts';
+import type {
+  HarnessAdapter, HarnessSteer, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest,
+  HarnessTurnSourceEvidence, TurnSignal,
+} from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
 import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
@@ -758,6 +761,7 @@ export class SessionRouter {
     let externalId = '';
     let delivered = false;
     let deliveredExternalId = '';
+    let sourceEvidence: HarnessTurnSourceEvidence | undefined;
     let fallbackNotice = options.contextFallback;
     let fallbackEmitted = false;
     let textGap = false;
@@ -886,7 +890,7 @@ export class SessionRouter {
             modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId);
             request.modelRoute = modelLease;
           }
-          await adapter.run(request, callbacks);
+          sourceEvidence = await adapter.run(request, callbacks) || undefined;
         } finally {
           if (modelLease) this.sharedModels?.revoke(modelLease);
           delete request.modelRoute;
@@ -923,10 +927,11 @@ export class SessionRouter {
     const terminal = { ...scope, stats: committedStats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
     const completedExternalId = externalId || deliveredExternalId || request.externalSessionId;
     let completedSource: ExternalSessionCompletedTurn | undefined;
-    if (!failure && !signal.aborted && delivered && completedExternalId && importedHarness) {
-      // 先读取原线程刚写入的消息 ID，再随本地终态同一事务登记；界面看到完成时即可安全同步。
+    if (!failure && !signal.aborted && delivered && completedExternalId && importedHarness && sourceEvidence) {
+      // 只按本次发送返回的原生轮次或消息 ID 核对归属，再随本地终态同一事务登记。
+      // 原线程出现并发外部消息时不推进来源版本，后续同步会保留并补导这些消息。
       completedSource = await this.externalSessionContinuity
-        ?.captureCompletedTurn(sessionId, importedHarness, completedExternalId)
+        ?.captureCompletedTurn(sessionId, importedHarness, completedExternalId, sourceEvidence)
         .catch(() => undefined);
     }
     this.store.transaction(() => {

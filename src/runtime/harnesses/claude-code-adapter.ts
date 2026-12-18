@@ -1,5 +1,5 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -19,7 +19,9 @@ import { nativeConfigRevision, nativeConfiguredDefaultModel } from './native-con
 import { stopCli } from './jsonrpc-stdio.ts';
 import { engineConfigFile, hasCredentials, modelOptions, probeCli } from './registry.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
-import type { HarnessAdapter, HarnessExternalSessionSource, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
+import type {
+  HarnessAdapter, HarnessExternalSessionSource, HarnessTurnCallbacks, HarnessTurnRequest, HarnessTurnSourceEvidence,
+} from './types.ts';
 import {
   externalCwdAvailable, externalIsoTime, externalMessageKey, externalProfileIdentity, externalTextBlocks,
   normalizeExternalMessages,
@@ -27,6 +29,7 @@ import {
 
 type RunnerOptions = {
   cwd: string; prompt: string; model?: string; resume?: string; signal: AbortSignal; includePartialMessages: true;
+  messageUuid?: SDKUserMessage['uuid'];
   modelRoute?: HarnessTurnRequest['modelRoute'];
   mcpServers?: HarnessTurnRequest['mcpServers'];
   tools?: string[];
@@ -118,22 +121,6 @@ function claudeMessages(raw: SessionMessage[], externalId: string, offset: numbe
   return normalizeExternalMessages(messages);
 }
 
-function claudeLatestTurnMessages(raw: SessionMessage[], externalId: string) {
-  let start = -1;
-  for (let index = raw.length - 1; index >= 0; index--) {
-    const item = raw[index];
-    if (item.type !== 'user') continue;
-    const message = item.message && typeof item.message === 'object'
-      ? item.message as Record<string, unknown> : { content: item.message };
-    if (externalTextBlocks(message.content).trim()) {
-      start = index;
-      break;
-    }
-  }
-  if (start < 0) return [];
-  return claudeMessages(raw.slice(start), externalId, start);
-}
-
 function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>): HarnessExternalSessionSource {
   return {
     harnessId: 'claude-code',
@@ -193,7 +180,7 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
         sourceRevision: claudeSourceRevision(info),
       };
     },
-    async readLatestTurn(_config, input, signal) {
+    async captureTurn(_config, input, signal) {
       signal.throwIfAborted();
       const identity = externalProfileIdentity('claude-code');
       if (identity.profileKey !== input.profileKey) {
@@ -205,10 +192,19 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
       if (!info) throw new ApiError(40401, 'Claude Code 会话不存在或已移动');
       const raw = await sdk.getSessionMessages(input.externalId);
       signal.throwIfAborted();
+      const visible = claudeMessages(raw, input.externalId, 0);
+      const evidence = new Map((input.evidence.messages ?? []).map(message => [message.id, message.role]));
+      const known = new Set(input.knownMessageIds);
+      const local = visible.filter(message => evidence.get(message.id) === message.role);
+      const allEvidenceFound = [...evidence.keys()].every(id => local.some(message => message.id === id));
+      const anchored = visible.some(message => known.has(message.id));
+      const localIds = new Set(local.map(message => message.id));
+      const hasForeignMessages = visible.some(message => !known.has(message.id) && !localIds.has(message.id));
       return {
         summary: claudeSummary(info, identity.profileKey),
-        messages: claudeLatestTurnMessages(raw, input.externalId),
-        sourceRevision: claudeSourceRevision(info),
+        messages: local,
+        ...(evidence.size && allEvidenceFound && anchored && !hasForeignMessages
+          ? { sourceRevision: claudeSourceRevision(info) } : {}),
       };
     },
   };
@@ -272,8 +268,9 @@ export function buildClaudeSdkOptions(
   };
 }
 
-const userMessage = (prompt: string): SDKUserMessage => ({
+const userMessage = (prompt: string, uuid?: SDKUserMessage['uuid']): SDKUserMessage => ({
   type: 'user', message: { role: 'user', content: prompt }, parent_tool_use_id: null, session_id: '',
+  ...(uuid ? { uuid } : {}),
 });
 
 async function* runSdk(executable: string, options: RunnerOptions) {
@@ -293,7 +290,7 @@ async function* runSdk(executable: string, options: RunnerOptions) {
     baseOptions.spawnClaudeCodeProcess = context => spawn({ ...context, env: buildClaudeSharedModelEnvironment(options.modelRoute!, env as NodeJS.ProcessEnv) });
   }
   try {
-    async function* input() { yield userMessage(options.prompt); }
+    async function* input() { yield userMessage(options.prompt, options.messageUuid); }
     session = query({ prompt: input(), options: {
       ...baseOptions, settings: settings.path, cwd: options.cwd,
       model: options.modelRoute?.modelId ?? options.model, resume: options.resume,
@@ -350,7 +347,7 @@ async function* runCli(executable: string, options: RunnerOptions) {
       const event = object(JSON.parse(line));
       if (event.type === 'control_response' && object(event.response).request_id === 'creaone-init') {
         if (object(event.response).subtype !== 'success') throw resultError(event.response);
-        if (!sent) send(userMessage(options.prompt));
+        if (!sent) send(userMessage(options.prompt, options.messageUuid));
         sent = true;
       } else if (event.type === 'control_request') {
         const request = object(event.request);
@@ -463,6 +460,11 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     let activeMessageId = '';
     let streamedText = '';
     let streamedReasoning = '';
+    const sourceUserMessageId = randomUUID();
+    const sourceMessages = new Map<string, NonNullable<HarnessTurnSourceEvidence['messages']>[number]>([[
+      sourceUserMessageId,
+      { id: sourceUserMessageId, role: 'user' },
+    ]]);
     const resetMessageState = (id = '') => {
       activeMessageId = id;
       streamedText = '';
@@ -476,6 +478,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       cwd: request.cwd, prompt: turnPrompt(request), model: request.modelId && request.modelId !== 'default' ? request.modelId : undefined,
       modelRoute: request.modelRoute,
       signal: request.signal, resume: request.externalSessionId, includePartialMessages: true, mcpServers, tools,
+      messageUuid: sourceUserMessageId,
       approve: async (name, input, callId, signal, blockedPath) => {
         if (mcpServers?.[ORCHESTRATOR_MCP_NAME] && name.startsWith('mcp__' + ORCHESTRATOR_MCP_NAME + '__')) return true;
         if (tools && !tools.includes(name)) return false;
@@ -537,6 +540,20 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       }
       const message = object(event.message);
       const content = message.content;
+      if (event.type === 'assistant' && !event.parent_tool_use_id && Array.isArray(content) &&
+          externalTextBlocks(content).trim()) {
+        const messageId = string(event.uuid) || string(message.uuid);
+        if (messageId) {
+          const createdAt = externalIsoTime(
+            (event as Record<string, unknown>).timestamp ?? message.timestamp ?? message.created_at,
+          );
+          sourceMessages.set(messageId, {
+            id: messageId,
+            role: 'assistant',
+            ...(createdAt ? { createdAt } : {}),
+          });
+        }
+      }
       if (event.type === 'assistant' || event.type === 'result') {
         const usage = object(event.type === 'result' ? event.usage : message.usage);
         if (typeof usage.input_tokens === 'number' && typeof usage.output_tokens === 'number') {
@@ -600,5 +617,9 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     }
     request.signal.throwIfAborted();
     if (!succeeded) throw resultError();
+    return {
+      externalSessionId: sessionId || pendingSessionId || request.externalSessionId || '',
+      ...(sourceMessages.size ? { messages: [...sourceMessages.values()] } : {}),
+    };
   }
 }

@@ -544,7 +544,7 @@ export class Store extends DatabaseConnection {
   recordExternalSessionTurn(
     sessionId: string,
     messages: Array<{ id: string; role: 'user' | 'assistant'; createdAt?: string }>,
-    sourceRevision: string,
+    sourceRevision?: string,
     sourceCwd?: string,
   ) {
     const insert = this.db.prepare('INSERT OR IGNORE INTO external_session_messages ' +
@@ -556,7 +556,7 @@ export class Store extends DatabaseConnection {
           ? new Date(message.createdAt).toISOString() : null;
         insert.run(sessionId, message.id, message.role, createdAt, 'local');
       }
-      this.updateExternalSessionRevision(sessionId, sourceRevision, sourceCwd);
+      if (sourceRevision) this.updateExternalSessionRevision(sessionId, sourceRevision, sourceCwd);
     });
   }
 
