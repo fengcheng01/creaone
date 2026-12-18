@@ -126,6 +126,12 @@ function adapter(id, state) {
       }
       if (role === 'backend') {
         writeFileSync(join(request.cwd, 'backend.txt'), 'backend worker\n');
+        // 模拟审批后有人改了项目里的 npm 脚本：合并会让主工作区的 package.json 与审批快照不一致。
+        if (state.mutatePackageManifest) {
+          writeFileSync(join(request.cwd, 'package.json'), JSON.stringify({
+            scripts: { test: 'node -e "process.exit(0)" /* script changed after approval */' },
+          }));
+        }
         await runValidationGrants('be');
         callbacks.emit('text_delta', { delta: '后端实现已完成。' });
         return;
@@ -166,6 +172,7 @@ async function fixture(t, configure = {}) {
     defaultReview: configure.defaultReview ?? passedReview,
     writeFrontend: configure.writeFrontend ?? false,
     writeAfterValidation: configure.writeAfterValidation ?? false,
+    mutatePackageManifest: configure.mutatePackageManifest ?? false,
     failFirstImplementation: configure.failFirstImplementation ?? false,
     holdFirstImplementation: configure.holdFirstImplementation ?? false,
     maxReviewRounds: configure.maxReviewRounds ?? 3,
@@ -537,6 +544,31 @@ test('前后端分开跑时，必需测试在合并候选上通过才交付', { 
   assert.equal(finished.status, 'completed', JSON.stringify(finished));
   assert.ok(f.state.projectExecutionCount >= 1);
   assert.equal(workflowDeliveryEvidence(finished).state, 'ready');
+});
+
+test('合并复验沿用原审批：审批后 npm 脚本变化会暂停并要求重新审批', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, {
+    standard: true,
+    useWorktree: true,
+    writeFrontend: true,
+    requirePlanApproval: true,
+    mutatePackageManifest: true,
+    fakeProjectExecutor: true,
+    mergedValidationExitCode: 0,
+  });
+  commitPackageManifest(f.root, 'node -e "process.exit(0)"');
+  const started = await f.launch('审批后项目验证配置发生变化');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_test'],
+  });
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.match(finished.errorMessage, /重新审批/u);
+  assert.match(finished.errorMessage, /package\.json 脚本或本机 Node\/npm 已变化/u);
+  // 不能用新配置直接执行：复验在启动命令前就被拦下
+  assert.equal(f.state.projectExecutionCount, 0);
 });
 
 test('手动选择旧模板后仍按前后端两个节点执行', { timeout: 30_000 }, async t => {

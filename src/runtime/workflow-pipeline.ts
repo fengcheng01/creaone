@@ -38,9 +38,11 @@ import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts'
 import type { IslandBridge } from './island-bridge.ts';
 import { SessionTitleService } from './session-title.ts';
 import { deliverWorkflowChatResult, recoverWorkflowChatDeliveries } from './workflow-chat-delivery.ts';
-import { executeProjectAction, isNpmProjectAction, projectActionPresets } from '../tools/project-actions.ts';
+import {
+  executeProjectAction, isNpmProjectAction, npmProjectActionContext, projectActionPresets,
+} from '../tools/project-actions.ts';
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
-import { createValidationGrants } from './validation-grant.ts';
+import { createValidationGrants, validationGrantConfigDigest } from './validation-grant.ts';
 import type { WorkerValidationGrant } from './worker-approval.ts';
 import { ModelRouteChangedError } from './shared-model-router.ts';
 import type { SharedModelRouter } from './shared-model-router.ts';
@@ -122,6 +124,14 @@ function validationActionOrder(actionId: ProjectActionId) {
     default: return 5;
   }
 }
+
+const validationActionLabels: Record<ProjectActionId, string> = {
+  compile: '编译（test-compile）',
+  test_class: '运行指定测试类（test）',
+  npm_ci: '安装依赖（npm ci）',
+  npm_build: '构建（npm run build）',
+  npm_test: '测试（npm run test）',
+};
 
 async function captureChangedFileFingerprint(
   rootPath: string | null,
@@ -2521,7 +2531,8 @@ export class WorkflowPipelineEngine {
         const requiredActions = execution.run.planApproval?.validationActions ?? [];
         if (!isUnifiedWorkflow(execution.run.graphSnapshot) &&
             requiredActions.length > 0 && mergedFiles.length && mergedStageIds.length) {
-          await this.revalidateMergedCandidate(execution, mergedFiles, mergedStageIds);
+          const reapproval = await this.revalidateMergedCandidate(execution, mergedFiles, mergedStageIds);
+          if (reapproval) return reapproval;
         }
       }
     }
@@ -2537,17 +2548,41 @@ export class WorkflowPipelineEngine {
    * 在合并后的交付候选上重新执行必需验证。前后端分开的工作树合并后，
    * 单个工作树里的通过结果不能代表合并结果，必须在真实合并内容上复验。
    * 结果绑定到合并改动文件的内容摘要，测试通过后又改动这些文件会被判为过期。
+   * 复验沿用审批时冻结的验证快照：命令或配置在审批后变化、或恢复后拿不到快照时，
+   * 暂停并要求重新审批，不用当前配置偷偷放大授权。
    */
   private async revalidateMergedCandidate(
     execution: Execution, changedFiles: string[], stageIds: string[],
-  ) {
+  ): Promise<RunEnd | undefined> {
     const run = execution.run;
     const actions = [...new Set(run.planApproval?.validationActions ?? [])]
       .sort((left, right) => validationActionOrder(left) - validationActionOrder(right));
-    if (!actions.length) return;
+    if (!actions.length) return undefined;
     const rootPath = this.store.workspace(run.workspaceId).rootPath;
-    if (!rootPath) return;
+    if (!rootPath) return undefined;
     const config = this.store.getWorkspaceProjectActions(run.workspaceId);
+    const grants = execution.validationGrants ?? [];
+    const reapproval = (actionId: ProjectActionId, reason: string): RunEnd => ({
+      status: 'halted', haltReason: 'review_not_passed',
+      errorMessage: `必需验证「${validationActionLabels[actionId]}」的授权在审批后不再有效（${reason}），` +
+        '合并复验需要重新审批验证动作后再交付。',
+    });
+    // 启动命令前先用审批时冻结的快照核对：快照缺失（如恢复后）或当前配置已变化，
+    // 都不能拿新配置直接执行，必须暂停让用户重新确认。
+    for (const actionId of actions) {
+      const grant = grants.find(item => item.actionId === actionId);
+      if (!grant || grant.unavailableReason || !grant.command) {
+        return reapproval(actionId, '未找到审批时冻结的验证快照');
+      }
+      if (isNpmProjectAction(actionId)) {
+        const current = npmProjectActionContext(actionId, rootPath);
+        if (!current || current.configurationDigest !== grant.configurationDigest) {
+          return reapproval(actionId, 'package.json 脚本或本机 Node/npm 已变化');
+        }
+      } else if (validationGrantConfigDigest(config) !== grant.configurationDigest) {
+        return reapproval(actionId, 'Maven 或 JDK 配置已变化');
+      }
+    }
     const uniqueFiles = [...new Set(changedFiles)];
     const before = await captureChangedFileFingerprint(rootPath, uniqueFiles);
     const testedContentDigest = before.fingerprint?.digest;
@@ -2580,11 +2615,12 @@ export class WorkflowPipelineEngine {
     const target = [...stageIds].reverse()
       .map(id => execution.run.stages.find(stage => stage.id === id))
       .find((stage): stage is WorkflowStageRecord => Boolean(stage));
-    if (!target) return;
+    if (!target) return undefined;
     const existing = target.validationResults ?? [];
     this.updateStage(execution, target.id, {
       validationResults: [...existing, ...results].slice(-24),
     });
+    return undefined;
   }
 
   private planContext(run: WorkflowRun) {
