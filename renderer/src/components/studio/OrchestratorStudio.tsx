@@ -925,21 +925,25 @@ export const OrchestratorStudio: React.FC = () => {
               <div className="studio-preset-list">
                 {allGraphs.map((g) => {
                   const isActive = g.id === workflowGraphsState.activeGraphId;
-                  const roleSummary = (["planner", "frontend", "backend", "reviewer"] as const).map(
-                    (roleId) => {
-                      const n = g.nodes.find((item) => item.role === roleId);
+                  const roleSummary = g.nodes
+                    .filter((item) => ["planner", "frontend", "backend", "reviewer"].includes(item.role))
+                    .sort((left, right) => {
+                      const order = ["planner", "frontend", "backend", "reviewer"];
+                      return order.indexOf(left.role) - order.indexOf(right.role);
+                    })
+                    .map((n) => {
+                      const roleId = n.role;
                       const label =
                         roleId === "planner"
                           ? "规"
                           : roleId === "frontend"
-                            ? "前"
+                            ? g.execution?.implementationMode === "unified" ? "统" : "前"
                             : roleId === "backend"
                               ? "后"
                               : "审";
                       const eng = resolveStudioEngineColor(n?.harnessId, harnesses);
                       return `${label}:${eng.shortLabel}`;
-                    }
-                  );
+                    });
                   return (
                     <button
                       key={g.id}
@@ -1248,7 +1252,8 @@ export const OrchestratorStudio: React.FC = () => {
                     {observedRun.currentPhase !== "cancelled" &&
                       ` · 中断前：${resolveWorkflowCurrentPhaseLabel(observedRun.currentPhase)}`}
                     {observedRun.stages.filter((stage) => stage.status === "cancelled").map((stage) =>
-                      <span key={stage.id}> · {{ planner: "规划", frontend: "前端", backend: "后端", reviewer: "审测" }[stage.role]}未完成</span>)}
+                      <span key={stage.id}> · {observedRun.graphSnapshot?.nodes.find(node => node.id === stage.nodeId)?.title
+                        ?? { planner: "规划", frontend: "前端", backend: "后端", reviewer: "审测" }[stage.role]}未完成</span>)}
                     {observedRun.specMd && " · 已保存规格书"}
                     {observedRun.tasksMd && " · 已保存任务拆解"}
                     {observedRun.checkpointIds.length > 0 && ` · 最新检查点 ${observedRun.checkpointIds.at(-1)?.slice(0, 8)}`}

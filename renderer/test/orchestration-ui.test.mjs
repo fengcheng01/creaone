@@ -63,11 +63,11 @@ function createWorkflowRun(overrides = {}) {
   };
 }
 
-test("内置 4 套编排预设匹配与一键填充逻辑准确", () => {
-  assert.equal(DEFAULT_ORCHESTRATION_PRESETS.length, 4);
+test("内置 5 套编排预设匹配与一键填充逻辑准确", () => {
+  assert.equal(DEFAULT_ORCHESTRATION_PRESETS.length, 5);
   assert.equal(
     resolveMatchingPresetId(DEFAULT_ORCHESTRATION_PROFILE, DEFAULT_ORCHESTRATION_PRESETS),
-    "all-star"
+    "unified-implementation"
   );
 
   // 切换为 Claude + Codex 双核预设
@@ -331,6 +331,9 @@ test("流水线列表增量归并、时间线排序、活跃检测与 /orchestra
   assert.deepEqual(resolveModeRequiredRoles("frontend_only"), ["planner", "frontend", "reviewer"]);
   assert.deepEqual(resolveModeRequiredRoles("backend_only"), ["planner", "backend", "reviewer"]);
   assert.deepEqual(resolveModeRequiredRoles("review_only"), ["reviewer", "frontend", "backend"]);
+  assert.deepEqual(resolveModeRequiredRoles("full", "unified"), ["planner", "frontend", "reviewer"]);
+  assert.deepEqual(resolveModeRequiredRoles("backend_only", "unified"), ["planner", "frontend", "reviewer"]);
+  assert.deepEqual(resolveModeRequiredRoles("review_only", "unified"), ["reviewer", "frontend"]);
 
   // /orchestrate 斜杠命令解析
   assert.deepEqual(parseOrchestrateCommand("/orchestrate 新增用户设置页"), {

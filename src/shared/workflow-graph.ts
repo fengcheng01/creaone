@@ -23,6 +23,38 @@ export function workflowControlNode(graph: WorkflowGraphRecord, role: 'gate' | '
 
 export function createBuiltinWorkflowGraph(preset: OrchestrationPreset, updatedAt = ''): WorkflowGraphRecord {
   const native = { harnessId: NATIVE_HARNESS, modelId: '' };
+  if (preset.implementationMode === 'unified') {
+    const nodes: WorkflowGraphNode[] = [
+      { ...native, id: 'n-plan', type: 'role', role: 'planner', title: '需求分析', icon: '🧭',
+        x: 56, y: 184, permission: 'read_only' },
+      { ...native, id: 'n-gate', type: 'gate', role: 'gate', title: '确认需求与验收条件', icon: '🛡️',
+        x: 356, y: 184, permission: 'approval', onFail: 'loop-to:n-plan',
+        invariant: '改动范围、接口约定与验收条件已明确并获用户确认' },
+      { ...native, id: 'n-unified', type: 'role', role: 'frontend', title: '统一实现', icon: '🛠️',
+        x: 678, y: 184, permission: 'worktree_write', worktreeGroup: true },
+      { ...native, id: 'n-merge', type: 'merge', role: 'merge', title: '汇总统一实现', icon: '🌿',
+        x: 992, y: 184, permission: 'checkpoint' },
+      { ...native, id: 'n-review', type: 'role', role: 'reviewer', title: '审查验收', icon: '🔍',
+        x: 1292, y: 184, permission: 'read_only', onFail: 'loop-to:n-unified' },
+      { ...native, id: 'n-done', type: 'gate', role: 'delivery', title: '交付结果', icon: '✅',
+        x: 1592, y: 184, permission: 'read_only', requireApproval: false, onFail: 'block',
+        invariant: '实际 Diff、接口与必需测试均通过审查验收' },
+    ];
+    const edges: WorkflowGraphEdge[] = [
+      { id: 'e1', from: 'n-plan', to: 'n-gate', kind: 'normal', label: '提交需求与验收条件' },
+      { id: 'e2', from: 'n-gate', to: 'n-unified', kind: 'normal', label: '批准统一实现' },
+      { id: 'e3', from: 'n-unified', to: 'n-merge', kind: 'normal', label: '统一实现产物' },
+      { id: 'e4', from: 'n-merge', to: 'n-review', kind: 'normal', label: '提请审查验收' },
+      { id: 'e5', from: 'n-review', to: 'n-done', kind: 'normal', label: '审查验收通过' },
+      { id: 'e6', from: 'n-review', to: 'n-unified', kind: 'loop', label: '验收失败回跳' },
+      { id: 'e7', from: 'n-gate', to: 'n-plan', kind: 'loop', label: '需求分析驳回回跳' },
+    ];
+    return syncGraphWithProfile({
+      id: preset.id, name: preset.name, description: preset.description, builtin: true, presetId: preset.id,
+      execution: { maxRevisions: 2, implementationMode: 'unified' },
+      nodes, edges, updatedAt,
+    }, { ...DEFAULT_ORCHESTRATION_PROFILE, implementationMode: 'unified', roles: presetRoleConfigs(preset) });
+  }
   const nodes: WorkflowGraphNode[] = [
     { ...native, id: 'n-plan', type: 'role', role: 'planner', title: '规划与架构', icon: '🧭', x: 56, y: 184, permission: 'read_only' },
     { ...native, id: 'n-gate', type: 'gate', role: 'gate', title: '人工确认门禁', icon: '🛡️', x: 356, y: 184,
@@ -107,6 +139,7 @@ export function syncGraphWithProfile(graph: WorkflowGraphRecord, profile: Orches
 export function extractProfilePatchFromGraph(graph: WorkflowGraphRecord, currentProfile: OrchestrationProfile) {
   return {
     presetId: graph.presetId ?? graph.id,
+    implementationMode: graph.execution?.implementationMode ?? 'standard',
     roles: mapOrchestrationRoles(role => {
       const node = workflowRoleNode(graph, role);
       return node ? { harnessId: node.harnessId, modelId: node.modelId,

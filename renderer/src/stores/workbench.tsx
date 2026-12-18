@@ -190,6 +190,7 @@ import {
   applyTaskProgress,
   applyWorktreeReady,
   formatCancelTaskFeedback,
+  resolveAgentTaskRoleLabel,
   type AgentTaskProgressMeta
 } from "../utils/agentTasks";
 import {
@@ -4500,7 +4501,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (res.checkpointId || res.mergedFiles.length > 0) {
           await refreshCheckpoints();
         }
-        pushToast(`已将「${res.task.role}」的 ${res.mergedFiles.length} 个文件改动合并到主工作区`);
+        pushToast(`已将「${resolveAgentTaskRoleLabel(res.task.role)}」的 ${res.mergedFiles.length} 个文件改动合并到主工作区`);
         return { merged: res.merged };
       } catch (err) {
         if (err instanceof ApiError && (err.code === 40901 || err.status === 409)) {
@@ -4527,7 +4528,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             task: res.task
           })
         );
-        pushToast(`已丢弃「${res.task.role}」的 Worktree 改动并清理隔离工作树`);
+        pushToast(`已丢弃「${resolveAgentTaskRoleLabel(res.task.role)}」的 Worktree 改动并清理隔离工作树`);
         return res.discarded;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "丢弃 Worktree 改动失败";

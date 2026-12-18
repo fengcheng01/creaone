@@ -24,7 +24,12 @@ import type {
   WorkflowTraceLane
 } from "../types/contract.ts";
 import { DEFAULT_HARNESS_LIST, resolveHarnessDisplayMeta } from "./harness.ts";
-import { resolveWorkflowHaltReasonLabel, DEFAULT_ORCHESTRATION_PRESETS, DEFAULT_ORCHESTRATION_PROFILE } from "./orchestration.ts";
+import {
+  resolveWorkflowHaltReasonLabel,
+  DEFAULT_ORCHESTRATION_PRESETS,
+  DEFAULT_ORCHESTRATION_PROFILE,
+  orchestrationImplementationMode
+} from "./orchestration.ts";
 
 /** 画布节点标准尺寸（与 CSS .studio-node-card 严格对齐） */
 export const GRAPH_NODE_WIDTH = 242;
@@ -36,6 +41,7 @@ export const STANDARD_NODE_POSITIONS: Record<string, { x: number; y: number }> =
   "n-gate": { x: 356, y: 184 },
   "n-fe": { x: 678, y: 84 },
   "n-be": { x: 678, y: 290 },
+  "n-unified": { x: 678, y: 184 },
   "n-merge": { x: 992, y: 184 },
   "n-review": { x: 1292, y: 184 },
   "n-done": { x: 1592, y: 184 }
@@ -271,6 +277,76 @@ export function buildDefaultStandardGraphElements(
   return { nodes, edges };
 }
 
+/** 生成「需求分析 → 统一实现 → 审查验收」模板的六节点图；只保留一个可写实现节点。 */
+export function buildUnifiedGraphElements(
+  profile: OrchestrationProfile = DEFAULT_ORCHESTRATION_PROFILE
+): { nodes: WorkflowGraphNode[]; edges: WorkflowGraphEdge[] } {
+  const roleModel = (role: "planner" | "frontend" | "reviewer") => {
+    const config = profile.roles[role];
+    const source = config.modelSource ?? (config.sharedConnectionId ? "creaone" : "inherit");
+    return {
+      harnessId: config.harnessId,
+      modelId: config.modelId,
+      modelSource: source,
+      ...(source === "creaone" && config.sharedConnectionId
+        ? { sharedConnectionId: config.sharedConnectionId }
+        : {})
+    };
+  };
+  const nodes: WorkflowGraphNode[] = [
+    {
+      id: "n-plan", type: "role", role: "planner", title: "需求分析", icon: "🧭",
+      x: STANDARD_NODE_POSITIONS["n-plan"].x, y: STANDARD_NODE_POSITIONS["n-plan"].y,
+      ...roleModel("planner"), permission: "read_only",
+      prompt: profile.roles.planner.extraPrompt ||
+        "梳理改动范围、接口约定与验收条件；兼容只改前端或只改后端的任务。"
+    },
+    {
+      id: "n-gate", type: "gate", role: "gate", title: "确认需求与验收条件", icon: "🛡️",
+      x: STANDARD_NODE_POSITIONS["n-gate"].x, y: STANDARD_NODE_POSITIONS["n-gate"].y,
+      harnessId: "creaone-native", modelId: "人机协同门禁", permission: "approval",
+      requireApproval: profile.requirePlanApproval, onFail: "loop-to:n-plan",
+      invariant: "改动范围、接口约定与验收条件已明确并获用户确认"
+    },
+    {
+      id: "n-unified", type: "role", role: "frontend", title: "统一实现", icon: "🛠️",
+      x: STANDARD_NODE_POSITIONS["n-unified"].x, y: STANDARD_NODE_POSITIONS["n-unified"].y,
+      ...roleModel("frontend"), permission: "worktree_write", worktreeGroup: profile.useWorktreeForParallel,
+      prompt: profile.roles.frontend.extraPrompt ||
+        "在同一个执行工作区内完成实际需要的前端、后端与联调改动，不强制修改无关技术栈。"
+    },
+    {
+      id: "n-merge", type: "merge", role: "merge", title: "汇总统一实现", icon: "🌿",
+      x: STANDARD_NODE_POSITIONS["n-merge"].x, y: STANDARD_NODE_POSITIONS["n-merge"].y,
+      harnessId: "creaone-native", modelId: "GitCheckpoint", permission: "checkpoint"
+    },
+    {
+      id: "n-review", type: "role", role: "reviewer", title: "审查验收", icon: "🔍",
+      x: STANDARD_NODE_POSITIONS["n-review"].x, y: STANDARD_NODE_POSITIONS["n-review"].y,
+      ...roleModel("reviewer"), permission: "read_only", onFail: "loop-to:n-unified",
+      maxRounds: profile.maxReviewRounds,
+      prompt: profile.roles.reviewer.extraPrompt ||
+        "只读检查统一实现的实际 Diff、接口和测试结果；未通过或必需测试失败时不得交付。"
+    },
+    {
+      id: "n-done", type: "gate", role: "delivery", title: "交付结果", icon: "✅",
+      x: STANDARD_NODE_POSITIONS["n-done"].x, y: STANDARD_NODE_POSITIONS["n-done"].y,
+      harnessId: "creaone-native", modelId: "Markdown 报告", permission: "read_only",
+      requireApproval: false, onFail: "block", invariant: "实际 Diff、接口与必需测试均通过审查验收"
+    }
+  ];
+  const edges: WorkflowGraphEdge[] = [
+    { id: "e1", from: "n-plan", to: "n-gate", kind: "normal", label: "提交需求与验收条件" },
+    { id: "e2", from: "n-gate", to: "n-unified", kind: "normal", label: "批准统一实现" },
+    { id: "e3", from: "n-unified", to: "n-merge", kind: "normal", label: "统一实现产物" },
+    { id: "e4", from: "n-merge", to: "n-review", kind: "normal", label: "提请审查验收" },
+    { id: "e5", from: "n-review", to: "n-done", kind: "normal", label: "审查验收通过" },
+    { id: "e6", from: "n-review", to: "n-unified", kind: "loop", label: "验收失败回跳" },
+    { id: "e7", from: "n-gate", to: "n-plan", kind: "loop", label: "需求分析驳回回跳" }
+  ];
+  return { nodes, edges };
+}
+
 /** 构造前端离线/初始化兜底的编排图集合状态 */
 export function createFallbackWorkflowGraphsState(
   presets: readonly OrchestrationPreset[] = DEFAULT_ORCHESTRATION_PRESETS,
@@ -304,6 +380,7 @@ export function createFallbackWorkflowGraphsState(
     const mergedProfile: OrchestrationProfile = {
       ...profile,
       presetId: preset.id,
+      implementationMode: preset.implementationMode ?? "standard",
       roles: {
         planner: roleConfig("planner"),
         frontend: roleConfig("frontend"),
@@ -311,13 +388,17 @@ export function createFallbackWorkflowGraphsState(
         reviewer: roleConfig("reviewer")
       }
     };
-    const { nodes, edges } = buildDefaultStandardGraphElements(mergedProfile);
+    const mode = orchestrationImplementationMode(mergedProfile, sourcePresets);
+    const { nodes, edges } = mode === "unified"
+      ? buildUnifiedGraphElements(mergedProfile)
+      : buildDefaultStandardGraphElements(mergedProfile);
     return {
       id: preset.id,
       name: preset.name,
       description: preset.description,
       builtin: true,
       presetId: preset.id,
+      ...(mode === "unified" ? { execution: { maxRevisions: 2, implementationMode: "unified" as const } } : {}),
       nodes,
       edges,
       updatedAt: ""
@@ -1039,8 +1120,10 @@ function mergeStageFiles(stages: readonly WorkflowStageRecord[]): WorkflowStageF
 /** 判断 run.mode 是否包含指定研发角色 */
 function isRoleIncludedInMode(
   mode: WorkflowRun["mode"],
-  role: OrchestrationRoleId | string
+  role: OrchestrationRoleId | string,
+  graph?: Pick<WorkflowGraphRecord, "execution">
 ): boolean {
+  if (graph?.execution?.implementationMode === "unified" && role === "frontend") return true;
   if (mode === "frontend_only") return role !== "backend";
   if (mode === "backend_only") return role !== "frontend";
   if (mode === "review_only") return role !== "planner";
@@ -1154,7 +1237,7 @@ export function projectWorkflowRunVisuals(
       isNodeRunning =
         run.mode !== "review_only" &&
         (Boolean(activeStage) || (!latestStage && run.status === "planning"));
-    } else if (isRoleIncludedInMode(run.mode, node.role)) {
+    } else if (isRoleIncludedInMode(run.mode, node.role, graph)) {
       isNodeRunning =
         Boolean(activeStage) ||
         (!latestStage &&
@@ -1371,7 +1454,7 @@ export function projectWorkflowRunVisuals(
       }
     } else {
       // 前端 / 后端 / 自定义角色节点
-      const roleIncluded = isRoleIncludedInMode(run.mode, node.role);
+      const roleIncluded = isRoleIncludedInMode(run.mode, node.role, graph);
       if (!roleIncluded) {
         status = "idle";
         subtitle = "当前模式跳过";
@@ -1446,8 +1529,10 @@ export function projectWorkflowRunVisuals(
     } else if (node.role === "custom" && latestStage?.reviewPassed !== undefined) {
       reason += latestStage.reviewPassed ? " · 专项通过" : " · 专项未通过";
     }
+    const unifiedImplementation = graph.execution?.implementationMode === "unified";
     if (run.status === "fixing" && (node.role === "frontend" || node.role === "backend") &&
-      !latestReview?.issues.some(issue => issue.severity !== "minor" && (issue.owner === node.role || issue.owner === "contract"))) {
+      !latestReview?.issues.some(issue => issue.severity !== "minor" &&
+        (unifiedImplementation || issue.owner === node.role || issue.owner === "contract"))) {
       reason = "本轮没有分配给该端的阻塞或严重问题，跳过返工";
     }
     nodeVisuals[node.id] = {
@@ -1563,14 +1648,16 @@ export function projectWorkflowRunVisuals(
  */
 export function computeWorkflowMergeReadiness(
   run: WorkflowRun | null | undefined,
-  graph: Pick<WorkflowGraphRecord, "nodes" | "edges">,
+  graph: Pick<WorkflowGraphRecord, "nodes" | "edges" | "execution">,
   projection: Pick<WorkflowRunVisualProjection, "nodeVisuals"> | null | undefined
 ): Record<string, WorkflowMergeReadiness> {
   const result: Record<string, WorkflowMergeReadiness> = {};
   if (!run || !projection) return result;
 
   const includedImplementers = new Set<OrchestrationRoleId>();
-  if (run.mode === "full") {
+  if (graph.execution?.implementationMode === "unified") {
+    includedImplementers.add("frontend");
+  } else if (run.mode === "full") {
     includedImplementers.add("frontend");
     includedImplementers.add("backend");
   } else if (run.mode === "frontend_only") {

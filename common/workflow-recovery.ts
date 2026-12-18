@@ -6,7 +6,7 @@ import {
   type WorkflowRun,
   type WorkflowStageRecord
 } from '../src/shared/contract.ts';
-import { fixTargetsForIssues, participants, reviewChecks, type Implementer } from './workflow-routing.ts';
+import { fixTargetsForIssues, isUnifiedWorkflow, participants, reviewChecks, type Implementer } from './workflow-routing.ts';
 
 export type { WorkflowRecoveryAction };
 export type WorkflowRecoveryItemState = 'completed' | 'pending';
@@ -77,6 +77,13 @@ export function workflowRecoveryHistoryMarkdown(run: WorkflowRun) {
 }
 
 const roleLabels: Record<Implementer, string> = { frontend: '前端', backend: '后端' };
+
+function roleLabel(run: WorkflowRun, role: Implementer) {
+  if (isUnifiedWorkflow(run.graphSnapshot) && role === 'frontend') {
+    return run.graphSnapshot?.nodes.find(node => node.role === 'frontend')?.title || '统一实现';
+  }
+  return roleLabels[role];
+}
 const phaseLabels: Record<string, string> = {
   planning: '规划',
   awaiting_approval: '等待规划确认',
@@ -183,7 +190,7 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
     }
   }
 
-  const initialRoles = participants(run.mode);
+  const initialRoles = participants(run.mode, run.graphSnapshot);
   if (run.mode !== 'review_only' && !reachedReview) {
     const missingRoles: Implementer[] = [];
     for (const role of initialRoles) {
@@ -191,18 +198,18 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
       if (appliedStage(run, stage)) {
         completed.push({
           id: 'implementing-' + role,
-          label: roleLabels[role] + '实现',
+          label: roleLabel(run, role) + (isUnifiedWorkflow(run.graphSnapshot) ? '' : '实现'),
           detail: stageFiles(stage) ? `已完成并记录 ${stageFiles(stage)} 个文件` : '已完成且无需记录文件',
           state: 'completed'
         });
         if (stage?.changeApplied === undefined && stageFiles(stage)) {
-          warnings.push(roleLabels[role] + '实现来自旧版记录，恢复前会核对文件摘要，无法确认时会重新执行该阶段。');
+          warnings.push(roleLabel(run, role) + '来自旧版记录，恢复前会核对文件摘要，无法确认时会重新执行该阶段。');
         }
       } else {
         missingRoles.push(role);
         pending.push({
           id: 'implementing-' + role,
-          label: roleLabels[role] + '实现',
+          label: roleLabel(run, role) + (isUnifiedWorkflow(run.graphSnapshot) ? '' : '实现'),
           detail: stage?.status === 'completed'
             ? '中断时尚未确认改动合入，需要重新执行以生成可用改动'
             : '尚未完成或未通过文件状态核对',
@@ -279,7 +286,7 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
       if (appliedStage(run, stage)) {
         completed.push({
           id: `fixing-${lastReview.round}-${role}`,
-          label: `第 ${lastReview.round} 轮${roleLabels[role]}返工`,
+          label: `第 ${lastReview.round} 轮${roleLabel(run, role)}返工`,
           detail: stageFiles(stage) ? `已完成并记录 ${stageFiles(stage)} 个文件` : '已完成且无需记录文件',
           state: 'completed'
         });
@@ -287,7 +294,7 @@ export function workflowRecoveryPlan(run: WorkflowRun): WorkflowRecoveryPlan | n
         missingFix = true;
         pending.push({
           id: `fixing-${lastReview.round}-${role}`,
-          label: `第 ${lastReview.round} 轮${roleLabels[role]}返工`,
+          label: `第 ${lastReview.round} 轮${roleLabel(run, role)}返工`,
           detail: '按上一轮审测责任继续修复，已完成的其他角色不会重复执行',
           state: 'pending'
         });

@@ -362,7 +362,7 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = ({
                           {stage.round > 0 ? ` · R${stage.round}` : ""}
                         </span>
                         <span className="workflow-stage-role">
-                          {node?.icon ?? roleMeta.icon} {node?.role === "custom" ? node.title : roleMeta.shortLabel}
+                          {node?.icon ?? roleMeta.icon} {node?.title || roleMeta.shortLabel}
                         </span>
                         <span className={`harness-badge tone-${harnessMeta.badgeTone}`}>
                           {harnessMeta.shortLabel}

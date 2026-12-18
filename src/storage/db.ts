@@ -1821,7 +1821,9 @@ export class Store extends DatabaseConnection {
     return this.transaction(() => {
       const current = this.orchestrationProfile();
       const state = this.workflowGraphs();
-      const preset = patch.presetId !== current.presetId && ORCHESTRATION_PRESETS.find(item => item.id === patch.presetId);
+      const preset = patch.presetId !== current.presetId
+        ? ORCHESTRATION_PRESETS.find(item => item.id === patch.presetId)
+        : undefined;
       const baseRoles = preset ? presetRoleConfigs(preset) : current.roles;
       const next = orchestrationProfileSchema.parse({
         ...current, ...patch, roles: mapOrchestrationRoles(role => {
@@ -1853,10 +1855,24 @@ export class Store extends DatabaseConnection {
           return nextRole;
         }),
       });
-      const graph = this.findWorkflowGraph(state, state.activeGraphId);
-      this.saveOrchestrationProfile(next);
-      this.saveWorkflowGraph(state, syncGraphWithProfile({ ...graph, updatedAt: now() }, next), false, false);
-      return next;
+      const requestedMode = preset?.implementationMode ?? patch.implementationMode ?? next.implementationMode;
+      const profile = orchestrationProfileSchema.parse({
+        ...next,
+        ...(requestedMode && { implementationMode: requestedMode }),
+      });
+      const currentGraph = this.findWorkflowGraph(state, state.activeGraphId);
+      const currentMode = currentGraph.execution?.implementationMode ?? 'standard';
+      const targetMode = profile.implementationMode ?? 'standard';
+      const targetGraph = preset && currentMode !== targetMode
+        ? this.findWorkflowGraph(state, preset.id)
+        : currentGraph;
+      if (targetGraph !== currentGraph) {
+        validateWorkflowGraph(targetGraph);
+        state.activeGraphId = targetGraph.id;
+      }
+      this.saveOrchestrationProfile(profile);
+      this.saveWorkflowGraph(state, syncGraphWithProfile({ ...targetGraph, updatedAt: now() }, profile), false, false);
+      return profile;
     });
   }
 
@@ -1888,7 +1904,9 @@ export class Store extends DatabaseConnection {
       ] };
     }
     const profile = this.orchestrationProfile();
-    const activeGraphId = builtins.find(graph => graph.id === profile.presetId)?.id ?? 'all-star';
+    const activeGraphId = builtins.find(graph => graph.id === profile.presetId)?.id
+      ?? builtins.find(graph => graph.id === DEFAULT_ORCHESTRATION_PROFILE.presetId)?.id
+      ?? builtins[0].id;
     return { activeGraphId, graphs: builtins.map(graph => graph.id === activeGraphId ? syncGraphWithProfile(graph, profile) : graph) };
   }
 
@@ -1930,7 +1948,8 @@ export class Store extends DatabaseConnection {
       let id: string;
       do { id = 'custom-' + slug + '-' + randomUUID().slice(0, 8); } while (state.graphs.some(graph => graph.id === id));
       const graph = { id, name, description: description ?? source.description, builtin: false,
-        nodes: nodes ?? source.nodes, edges: edges ?? source.edges, execution: execution ?? source.execution, updatedAt: now() };
+        nodes: nodes ?? source.nodes, edges: edges ?? source.edges,
+        execution: execution ?? (nodes || edges ? undefined : source.execution), updatedAt: now() };
       validateWorkflowGraph(graph);
       return this.saveWorkflowGraph(state, graph, activate === true);
     });
@@ -1978,7 +1997,7 @@ export class Store extends DatabaseConnection {
       if (graph.builtin) throw new ApiError(40301, '内置编排图不可删除');
       state.graphs = state.graphs.filter(item => item.id !== id);
       if (state.activeGraphId === id) {
-        state.activeGraphId = 'all-star';
+        state.activeGraphId = DEFAULT_ORCHESTRATION_PROFILE.presetId;
         this.syncProfileFromGraph(this.findWorkflowGraph(state, state.activeGraphId));
       }
       this.saveWorkflowGraphs(state);

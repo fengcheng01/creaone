@@ -1,6 +1,6 @@
 /**
  * 内置多 Agent 闭环编排流水线纯逻辑工具
- * 包含内置 4 套预设兜底、角色与状态文案映射、配置校验、进度条投影及斜杠命令解析
+ * 包含内置 5 套预设兜底、角色与状态文案映射、配置校验、进度条投影及斜杠命令解析
  * 无 React / DOM 强依赖，供前端组件、Store 与 Node 单元测试共用
  */
 
@@ -11,6 +11,7 @@ import type {
   OrchestrationRoleConfig,
   OrchestrationRoleId,
   WorkflowHaltReason,
+  WorkflowImplementationMode,
   WorkflowReviewIssue,
   WorkflowRun,
   WorkflowRunMode,
@@ -110,8 +111,20 @@ export const WORKFLOW_MODE_OPTIONS: Array<{
   }
 ];
 
-/** 内置 4 套多 Agent 编排预设模板（与后端契约严格一致） */
+/** 内置 5 套编排预设模板（与后端契约严格一致） */
 export const DEFAULT_ORCHESTRATION_PRESETS: OrchestrationPreset[] = [
+  {
+    id: "unified-implementation",
+    name: "统一实现",
+    description: "需求分析后由一个 Agent 在同一执行工作区完成所需改动，再进入只读审查验收（默认推荐）",
+    implementationMode: "unified",
+    roles: {
+      planner: { harnessId: "antigravity" },
+      frontend: { harnessId: "antigravity" },
+      backend: { harnessId: "antigravity" },
+      reviewer: { harnessId: "claude-code" }
+    }
+  },
   {
     id: "all-star",
     name: "全明星多引擎",
@@ -158,13 +171,14 @@ export const DEFAULT_ORCHESTRATION_PRESETS: OrchestrationPreset[] = [
   }
 ];
 
-/** 默认全局编排配置（对应 all-star 预设） */
+/** 默认全局编排配置（对应 unified-implementation 预设） */
 export const DEFAULT_ORCHESTRATION_PROFILE: OrchestrationProfile = {
-  presetId: "all-star",
+  presetId: "unified-implementation",
+  implementationMode: "unified",
   roles: {
     planner: { harnessId: "antigravity", modelId: "", modelSource: "inherit", extraPrompt: "" },
     frontend: { harnessId: "antigravity", modelId: "", modelSource: "inherit", extraPrompt: "" },
-    backend: { harnessId: "codex", modelId: "", modelSource: "inherit", extraPrompt: "" },
+    backend: { harnessId: "antigravity", modelId: "", modelSource: "inherit", extraPrompt: "" },
     reviewer: { harnessId: "claude-code", modelId: "", modelSource: "inherit", extraPrompt: "" }
   },
   requirePlanApproval: true,
@@ -203,6 +217,7 @@ export function clampMaxReviewRounds(value: number | undefined): number {
 export function cloneOrchestrationProfile(profile: OrchestrationProfile): OrchestrationProfile {
   return {
     presetId: profile.presetId,
+    ...(profile.implementationMode ? { implementationMode: profile.implementationMode } : {}),
     roles: {
       planner: { ...profile.roles.planner },
       frontend: { ...profile.roles.frontend },
@@ -258,6 +273,14 @@ export function normalizeOrchestrationProfile(
       typeof raw.presetId === "string" && raw.presetId.trim()
         ? raw.presetId.trim()
         : base.presetId,
+    implementationMode:
+      raw.implementationMode === "standard" || raw.implementationMode === "unified"
+        ? raw.implementationMode
+        : raw.presetId === "unified-implementation"
+          ? "unified"
+          : raw.presetId
+            ? "standard"
+            : base.implementationMode,
     roles,
     requirePlanApproval:
       typeof raw.requirePlanApproval === "boolean"
@@ -324,8 +347,10 @@ export function resolveMatchingPresetId(
   profile: OrchestrationProfile,
   presets: readonly OrchestrationPreset[] = DEFAULT_ORCHESTRATION_PRESETS
 ): string {
+  const profileMode = orchestrationImplementationMode(profile, presets);
   for (const preset of presets) {
-    const matched = ORCHESTRATION_ROLE_ORDER.every((role) => {
+    if ((preset.implementationMode ?? "standard") !== profileMode) continue;
+    const matched = presetRoleIds(preset).every((role) => {
       const current = profile.roles[role];
       const expected = preset.roles[role];
       if (!current || !expected) return false;
@@ -347,7 +372,8 @@ export function applyOrchestrationPreset(
 ): OrchestrationProfile {
   const next = cloneOrchestrationProfile(profile);
   next.presetId = preset.id;
-  for (const role of ORCHESTRATION_ROLE_ORDER) {
+  next.implementationMode = preset.implementationMode ?? "standard";
+  for (const role of presetRoleIds(preset)) {
     const presetRole = preset.roles[role];
     if (presetRole) {
       const modelSource = presetRole.modelSource ?? (presetRole.sharedConnectionId ? "creaone" : "inherit");
@@ -363,8 +389,46 @@ export function applyOrchestrationPreset(
   return next;
 }
 
+/** 模板实际使用的配置槽；统一实现复用 frontend 槽承载唯一实现 Worker。 */
+export function presetRoleIds(preset?: Pick<OrchestrationPreset, "implementationMode"> | null): OrchestrationRoleId[] {
+  return preset?.implementationMode === "unified"
+    ? ["planner", "frontend", "reviewer"]
+    : [...ORCHESTRATION_ROLE_ORDER];
+}
+
+export function orchestrationImplementationMode(
+  profile: Pick<OrchestrationProfile, "implementationMode" | "presetId">,
+  presets: readonly OrchestrationPreset[] = DEFAULT_ORCHESTRATION_PRESETS
+): WorkflowImplementationMode {
+  if (profile.implementationMode) return profile.implementationMode;
+  return presets.find(preset => preset.id === profile.presetId)?.implementationMode ?? "standard";
+}
+
+export function orchestrationRoleMeta(
+  role: OrchestrationRoleId,
+  mode: WorkflowImplementationMode
+): (typeof ORCHESTRATION_ROLE_META)[OrchestrationRoleId] {
+  if (mode !== "unified" || role !== "frontend") return ORCHESTRATION_ROLE_META[role];
+  return {
+    id: "frontend",
+    label: "统一实现",
+    shortLabel: "统一实现",
+    icon: "🛠️",
+    description: "由同一个 Agent 在同一执行工作区完成实际需要的前端、后端与联调改动",
+    constraintTag: "同一执行工作区 / 读写"
+  };
+}
+
 /** 获取指定流水线执行模式涉及的角色列表 */
-export function resolveModeRequiredRoles(mode: WorkflowRunMode): OrchestrationRoleId[] {
+export function resolveModeRequiredRoles(
+  mode: WorkflowRunMode,
+  implementationMode: WorkflowImplementationMode = "standard"
+): OrchestrationRoleId[] {
+  if (implementationMode === "unified") {
+    return mode === "review_only"
+      ? ["reviewer", "frontend"]
+      : ["planner", "frontend", "reviewer"];
+  }
   const found = WORKFLOW_MODE_OPTIONS.find((item) => item.id === mode);
   return found ? [...found.involvedRoles] : [...ORCHESTRATION_ROLE_ORDER];
 }

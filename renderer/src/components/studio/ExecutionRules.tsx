@@ -1,6 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, Route, X } from "lucide-react";
-import { applyRouting, maxReviewChecks, reviewChecks, withReviewChecks, readRouting, routingError, trialRoute, type Routing, type Trial } from "../../../../common/workflow-routing";
+import {
+  applyRouting,
+  isUnifiedWorkflow,
+  maxReviewChecks,
+  reviewChecks,
+  withReviewChecks,
+  readRouting,
+  routingError,
+  trialRoute,
+  type Routing,
+  type Trial
+} from "../../../../common/workflow-routing";
 import type { OrchestrationProfile, WorkflowGraphRecord, WorkflowRunMode } from "../../types/contract";
 import { WORKFLOW_MODE_OPTIONS } from "../../utils/orchestration";
 
@@ -23,6 +34,7 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
   const approval = graph.nodes.find(n => n.role === "gate")?.requireApproval ?? profile.requirePlanApproval;
   const [checks, setChecks] = useState(() => reviewChecks(graph));
   const [editing, setEditing] = useState("");
+  const unified = isUnifiedWorkflow(graph);
   const error = routingError(graph);
   const routed = error ? null : applyRouting(graph, rules, rounds);
   const draft = routed && (checks.length || reviewChecks(graph).length) ? withReviewChecks(routed, checks) : routed;
@@ -45,22 +57,22 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
       </header>
       {error ? <p role="alert">{error}</p> : <>
         <fieldset disabled={busy}>
-          <label>实现依赖
+          {!unified && <label>实现依赖
             <select value={rules.first} onChange={event => setRules({ ...rules, first: event.target.value as Routing["first"] })}>
               <option value="independent">前后端独立</option>
               <option value="backend">后端完成后再做前端</option>
               <option value="frontend">前端完成后再做后端</option>
             </select>
-          </label>
+          </label>}
           <label>重新规划上限
             <select value={rules.maxRevisions} disabled={!approval}
               onChange={event => setRules({ ...rules, maxRevisions: Number(event.target.value) })}>
               {[0, 1, 2, 3, 4, 5].map(n => <option value={n} key={n}>{!approval ? "已跳过规划确认" : n + " 次"}</option>)}
             </select>
           </label>
-          {(["frontend", "backend"] as const).map(role => <label key={role}>{role === "frontend" ? "前端" : "后端"}阻塞问题
+          {(unified ? ["frontend"] as const : ["frontend", "backend"] as const).map(role => <label key={role}>{unified ? "审查未通过" : `${role === "frontend" ? "前端" : "后端"}阻塞问题`}
             <select value={rules[role] ? "fix" : "halt"} onChange={event => setRules({ ...rules, [role]: event.target.value === "fix" })}>
-              <option value="fix">交给{role === "frontend" ? "前端" : "后端"}返工</option>
+              <option value="fix">交给{unified ? "统一实现" : role === "frontend" ? "前端" : "后端"}返工</option>
               <option value="halt">停止，交由人工处理</option>
             </select>
           </label>)}
@@ -69,7 +81,9 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
               {[1, 2, 3, 4, 5].map(n => <option key={n} value={n}>{n} 轮（含首次）</option>)}
             </select>
           </label>
-          <p>{rules.first === "independent" ? "开启隔离且项目支持 Git 工作树时可并行。" : "上游失败或合并冲突时，下游不会启动。"}</p>
+          <p>{unified
+            ? "统一实现始终只派发一个写 Worker；审查问题回到同一执行节点，不产生前后端并发分支。"
+            : rules.first === "independent" ? "开启隔离且项目支持 Git 工作树时可并行。" : "上游失败或合并冲突时，下游不会启动。"}</p>
         </fieldset>
         <section className="review-checks">
           <strong>专项审查 · {checks.length}/{maxReviewChecks}</strong>

@@ -57,9 +57,15 @@ test('图管理接口校验拓扑并持久化激活图与双向同步结果', as
   const { api, data, ok, restart } = await fixture(t);
   assert.equal((await api(graphPath, 'GET', undefined, undefined, false)).code, 40100);
   const initial = await ok(graphPath);
-  assert.equal(initial.activeGraphId, 'all-star');
-  assert.deepEqual(initial.graphs.map(graph => graph.id), ['all-star', 'claude-codex', 'deepseek-opencode', 'creaone-native-only']);
-  for (const graph of initial.graphs) {
+  assert.equal(initial.activeGraphId, 'unified-implementation');
+  assert.deepEqual(initial.graphs.map(graph => graph.id), [
+    'unified-implementation', 'all-star', 'claude-codex', 'deepseek-opencode', 'creaone-native-only',
+  ]);
+  const unified = initial.graphs[0];
+  assert.deepEqual(unified.nodes.map(node => node.id), ['n-plan', 'n-gate', 'n-unified', 'n-merge', 'n-review', 'n-done']);
+  assert.deepEqual(unified.nodes.filter(node => node.permission === 'worktree_write').map(node => node.id), ['n-unified']);
+  assert.equal(unified.execution?.implementationMode, 'unified');
+  for (const graph of initial.graphs.slice(1)) {
     assert.equal(graph.builtin, true);
     assert.deepEqual(graph.nodes.map(node => node.id), ['n-plan', 'n-gate', 'n-fe', 'n-be', 'n-merge', 'n-review', 'n-done']);
     assert.deepEqual(graph.edges.map(edge => edge.id), ['e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7', 'e8', 'e9', 'e10']);
@@ -73,7 +79,7 @@ test('图管理接口校验拓扑并持久化激活图与双向同步结果', as
   assert.equal((await api(graphPath + '/all-star', 'PATCH', { name: '改名' })).code, 40001);
   assert.equal((await api(graphPath + '/all-star', 'DELETE')).code, 40301);
   assert.equal((await api(graphPath + '/all-star/activate', 'POST', { extra: true })).code, 40001);
-  const { nodes, edges } = initial.graphs[0];
+  const { nodes, edges } = initial.graphs.find(graph => graph.id === 'all-star');
   for (const draft of [
     { nodes: [] }, { nodes: Array.from({ length: 33 }, (_, i) => ({ ...nodes[0], id: 'r' + i })), edges: [] },
     { nodes: [nodes[1]], edges: [] }, { nodes: [...nodes, nodes[0]] },
@@ -127,9 +133,10 @@ test('图管理接口校验拓扑并持久化激活图与双向同步结果', as
   assert.equal(graph.nodes.find(node => node.role === 'reviewer').maxRounds, 4);
   assert.deepEqual(graph.edges, customEdges);
   assert.equal((await api(item + '/reset', 'POST')).code, 40001);
-  assert.deepEqual(await ok(item, 'DELETE'), { deleted: true, id: clone.id, activeGraphId: 'all-star' });
+  assert.deepEqual(await ok(item, 'DELETE'), { deleted: true, id: clone.id, activeGraphId: 'unified-implementation' });
   assert.equal((await ok(profilePath)).roles.planner.harnessId, 'antigravity');
   const builtin = graphPath + '/all-star';
+  await ok(builtin + '/activate', 'POST');
   await ok(builtin, 'PATCH', { nodes: nodes.map(node => node.role === 'gate' ? { ...node, requireApproval: false } : node) });
   assert.equal((await ok(profilePath)).requirePlanApproval, false);
   const reset = await ok(builtin + '/reset', 'POST');
@@ -292,7 +299,7 @@ test('旧库内置图补齐回跳边且保留用户配置，自建图原样返�
   const data = mkdtempSync(join(tmpdir(), 'creaone-graph-legacy-loops-'));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   const original = new Store(data);
-  const builtin = structuredClone(original.workflowGraphs().graphs[0]);
+  const builtin = structuredClone(original.workflowGraphs().graphs.find(graph => graph.id === 'all-star'));
   original.close();
   builtin.updatedAt = '2026-01-01T00:00:00.000Z';
   builtin.nodes = builtin.nodes.map(node => ({ ...node, x: node.x + 37, y: node.y + 19,
@@ -336,18 +343,20 @@ test('内置图自愈不恢复普通边、不覆盖已有回跳边，也不恢�
   const original = new Store(data);
   const graphs = structuredClone(original.workflowGraphs().graphs);
   original.close();
-  const edited = graphs[0];
+  const edited = graphs.find(graph => graph.id === 'all-star');
   edited.edges = edited.edges.filter(edge => !['e2', 'e9'].includes(edge.id))
     .map(edge => edge.id === 'e10' ? { ...edge, label: '用户回跳标签', to: 'n-plan' } : edge);
-  for (const graph of graphs.slice(1)) {
+  for (const graph of graphs.filter(graph => graph.id !== 'all-star')) {
     graph.nodes = graph.nodes.map(node => ({ ...node,
-      ...(node.role === 'gate' && { onFail: graph === graphs[1] ? 'block' : 'loop-to:n-be' }),
-      ...(node.role === 'reviewer' && { onFail: graph === graphs[1] ? 'block' : 'loop-to:n-plan' }),
+      ...(node.role === 'gate' && { onFail: graph.id === 'claude-codex' ? 'block' : 'loop-to:n-be' }),
+      ...(node.role === 'reviewer' && { onFail: graph.id === 'claude-codex' ? 'block' : 'loop-to:n-plan' }),
     }));
     graph.edges = graph.edges.filter(edge => edge.kind !== 'loop');
   }
   const expected = structuredClone(graphs);
-  expected[0].edges.push({ id: 'e9', from: 'n-gate', to: 'n-plan', kind: 'loop', label: '门禁驳回回跳' });
+  expected.find(graph => graph.id === 'all-star').edges.push({
+    id: 'e9', from: 'n-gate', to: 'n-plan', kind: 'loop', label: '门禁驳回回跳',
+  });
   const legacy = new DatabaseSync(join(data, 'creaone.sqlite'));
   legacy.prepare("INSERT INTO app_settings VALUES ('orchestration_graphs', ?)").run(JSON.stringify({
     activeGraphId: edited.id, graphs,

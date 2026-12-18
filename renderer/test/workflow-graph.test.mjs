@@ -10,6 +10,7 @@ import {
   STANDARD_NODE_POSITIONS,
   autoLayoutStandardGraph,
   buildDefaultStandardGraphElements,
+  buildUnifiedGraphElements,
   buildGraphEdgePath,
   collectWorkflowFlowTokens,
   computeCenteredViewportPosition,
@@ -69,7 +70,7 @@ function createSampleRun(overrides = {}) {
   };
 }
 
-test("标准 7 节点 10 边生成与 4 套离线兜底图集符合规格坐标", () => {
+test("标准 7 节点、统一实现 6 节点与 5 套离线兜底图集符合规格", () => {
   const { nodes, edges } = buildDefaultStandardGraphElements(DEFAULT_ORCHESTRATION_PROFILE);
   assert.equal(nodes.length, 7);
   assert.equal(edges.length, 10);
@@ -78,7 +79,8 @@ test("标准 7 节点 10 边生成与 4 套离线兜底图集符合规格坐标"
     ["e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "e10"]
   );
 
-  for (const [id, pos] of Object.entries(STANDARD_NODE_POSITIONS)) {
+  for (const id of ["n-plan", "n-gate", "n-fe", "n-be", "n-merge", "n-review", "n-done"]) {
+    const pos = STANDARD_NODE_POSITIONS[id];
     const found = nodes.find((n) => n.id === id);
     assert.ok(found, `应包含标准节点 ${id}`);
     assert.equal(found.x, pos.x);
@@ -107,12 +109,17 @@ test("标准 7 节点 10 边生成与 4 套离线兜底图集符合规格坐标"
     DEFAULT_ORCHESTRATION_PRESETS,
     DEFAULT_ORCHESTRATION_PROFILE
   );
-  assert.equal(fallbackState.activeGraphId, "all-star");
-  assert.equal(fallbackState.graphs.length, 4);
-  assert.equal(
-    fallbackState.graphs.every((g) => g.builtin && g.nodes.length === 7 && g.edges.length === 10),
-    true
-  );
+  assert.equal(fallbackState.activeGraphId, "unified-implementation");
+  assert.equal(fallbackState.graphs.length, 5);
+  const unified = fallbackState.graphs.find(graph => graph.id === "unified-implementation");
+  assert.equal(unified.nodes.length, 6);
+  assert.equal(unified.edges.length, 7);
+  assert.equal(unified.execution?.implementationMode, "unified");
+  assert.deepEqual(unified.nodes.filter(node => node.permission === "worktree_write").map(node => node.id), ["n-unified"]);
+  assert.equal(fallbackState.graphs.filter(graph => graph.id !== "unified-implementation")
+    .every((g) => g.builtin && g.nodes.length === 7 && g.edges.length === 10), true);
+  const built = buildUnifiedGraphElements(DEFAULT_ORCHESTRATION_PROFILE);
+  assert.deepEqual(built.nodes.map(node => node.title).slice(0, 3), ["需求分析", "确认需求与验收条件", "统一实现"]);
 });
 
 test("SVG 贝塞尔连线与底部 loop-to 回跳弧线几何计算准确", () => {
@@ -1226,6 +1233,14 @@ test("试运行按实际依赖和责任方推演，单端与只审测模式不�
   assert.match(run("full", "both").at(-1), /人工处理/);
   assert.match(run("review_only", "contract").at(-1), /契约冲突/);
   assert.match(run("full", "revise").at(-1), /重规划上限/);
+  const unified = {
+    ...buildUnifiedGraphElements(),
+    execution: { maxRevisions: 2, implementationMode: "unified" }
+  };
+  assert.deepEqual(trialRoute(unified, "backend_only", "pass", profile),
+    ["规划", "人工确认", "统一实现", "汇总改动", "审测 1", "交付"]);
+  assert.deepEqual(trialRoute(unified, "full", "backend", profile),
+    ["规划", "人工确认", "统一实现", "汇总改动", "审测 1", "统一实现返工", "汇总改动", "审测 2", "交付"]);
   const stage = { phase: "planning", status: "completed" };
   assert.equal(remainingRevisions({ graphSnapshot: routed, stages: [stage, { ...stage, status: "failed" }] }), 1);
   assert.equal(remainingRevisions({ graphSnapshot: routed, stages: [stage, stage] }), 0);
@@ -1280,6 +1295,38 @@ test("专项审查独立投影，试运行逐轮检查，移除后恢复原路�
   const removed = withReviewChecks(next, []);
   assert.equal(routingError(removed), undefined);
   assert.deepEqual(removed.nodes, graph.nodes);
+});
+
+test("统一实现返工按唯一节点投影，不因问题责任方是后端而误报跳过", () => {
+  const graph = {
+    ...buildUnifiedGraphElements(),
+    execution: { maxRevisions: 2, implementationMode: "unified" }
+  };
+  const run = createSampleRun({
+    status: "fixing",
+    currentPhase: "fixing",
+    graphSnapshot: graph,
+    reviews: [{
+      round: 1,
+      passed: false,
+      summary: "后端接口需要修复",
+      issues: [{ id: "backend", severity: "major", owner: "backend", summary: "修正接口" }],
+      finishedAt: "2026-12-17T10:01:00.000Z"
+    }],
+    stages: [{
+      phase: "fixing",
+      role: "frontend",
+      nodeId: "n-unified",
+      status: "running",
+      round: 1,
+      trigger: "返工依据 · 后端接口需要修复",
+      startedAt: "2026-12-17T10:01:01.000Z"
+    }]
+  });
+  const { nodeVisuals } = projectWorkflowRunVisuals(run, graph);
+  assert.equal(nodeVisuals["n-unified"].status, "running");
+  assert.match(nodeVisuals["n-unified"].reason, /返工依据/u);
+  assert.doesNotMatch(nodeVisuals["n-unified"].reason, /跳过返工/u);
 });
 
 test("合并就绪度只读取真实依赖与节点状态，审批等待不提前点亮验证节点", () => {

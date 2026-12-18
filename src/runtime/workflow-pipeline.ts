@@ -20,7 +20,7 @@ import {
   effectiveOrchestrationModelSource, mapOrchestrationRoles, orchestrationRoleNames, orchestrationRoles,
 } from '../shared/orchestration-profile.ts';
 import {
-  fixTargets, fixTargetsForIssues, implementationGroups, participants, remainingRevisions, reviewChecks,
+  fixTargets, fixTargetsForIssues, implementationGroups, isUnifiedWorkflow, participants, remainingRevisions, reviewChecks,
   type Implementer as ImplementationRole,
 } from '../../common/workflow-routing.ts';
 import { workflowRunAuditMarkdown } from '../../common/workflow-diagnosis.ts';
@@ -46,8 +46,8 @@ import type { SharedModelRouter } from './shared-model-router.ts';
 export { DEFAULT_ORCHESTRATION_PROFILE, ORCHESTRATION_PRESETS } from '../shared/orchestration-profile.ts';
 
 function participatingRoles(mode: WorkflowRunMode, graph?: WorkflowRun['graphSnapshot']): OrchestrationRoleId[] {
-  if (mode !== 'review_only') return ['planner', ...participants(mode), 'reviewer'];
-  return ['reviewer', ...participants(mode).filter(role => fixTargets(graph, mode, [role]) !== null)];
+  if (mode !== 'review_only') return ['planner', ...participants(mode, graph), 'reviewer'];
+  return ['reviewer', ...participants(mode, graph).filter(role => fixTargets(graph, mode, [role]) !== null)];
 }
 
 const haltMessages: Record<WorkflowHaltReason, string> = {
@@ -326,8 +326,6 @@ function reviewRerunDetail(state: Exclude<ReviewReuseState, 'unchanged'>) {
     : '无法确认审测后的工作区未变化，保守地重新只读审测';
 }
 
-const recoveryRoleNames: Record<ImplementationRole, string> = { frontend: '前端', backend: '后端' };
-
 function clipPromptSection(text: string, budget: number) {
   if (!text || budget <= 0) return '';
   if (text.length <= budget) return text;
@@ -498,6 +496,25 @@ function refreshCompletedStageEvidence(stage: WorkflowStageRecord, capturedAt = 
 
 function roleNodeId(run: WorkflowRun, role: OrchestrationRoleId) {
   return run.graphSnapshot && workflowRoleNode(run.graphSnapshot, role)?.id;
+}
+
+function implementationRoleLabel(run: WorkflowRun, role: ImplementationRole | OrchestrationRoleId) {
+  if (isUnifiedWorkflow(run.graphSnapshot) && role === 'frontend') {
+    return run.graphSnapshot?.nodes.find(node => node.id === 'n-unified')?.title
+      ?? workflowRoleNode(run.graphSnapshot!, 'frontend')?.title
+      ?? '统一实现';
+  }
+  return orchestrationRoleNames[role];
+}
+
+function implementationStageLabel(
+  run: WorkflowRun,
+  role: ImplementationRole | OrchestrationRoleId,
+  phase: WorkflowStageRecord['phase'],
+) {
+  const name = implementationRoleLabel(run, role);
+  if (phase === 'fixing') return name + '返工';
+  return isUnifiedWorkflow(run.graphSnapshot) ? name : name + '实现';
 }
 
 function controlNodeId(run: WorkflowRun, role: Parameters<typeof workflowControlNode>[1]) {
@@ -687,7 +704,7 @@ function enforceRequiredRoleReview(run: WorkflowRun, review: WorkflowReviewRound
       id: 'required-role/' + item.role,
       severity: 'major',
       owner: item.role,
-      summary: `${orchestrationRoleNames[item.role]}实现阶段未完成，且审测没有明确给出“无需变更”的复核结论：${item.summary.slice(0, 300)}`,
+      summary: `${implementationStageLabel(run, item.role, 'implementing')}阶段未完成，且审测没有明确给出“无需变更”的复核结论：${item.summary.slice(0, 300)}`,
       suggestion: '重新运行该角色，或在审测 JSON 的 roleReviews 中逐项说明为何当前工作区已无需该角色变更。',
     });
   }
@@ -1787,7 +1804,7 @@ export class WorkflowPipelineEngine {
     // 先提交批准结果，再清除内存中的等待对象。写库失败时保留原审批，调用方可以原样重试或停止。
     if (input.decision === 'approve') {
       const approvedPlan = { version: execution.run.planVersion ?? 0, digest: planDigest(execution.run), approvedAt: now() };
-      const targets = implementationGroups(run.graphSnapshot, participants(run.mode))[0];
+      const targets = implementationGroups(run.graphSnapshot, participants(run.mode, run.graphSnapshot))[0];
       this.update(execution, {
         status, currentPhase: status, loopTriggered: false, planApproval: approvedPlan,
         activeEdgeIds: edgeIds(run, 'normal', [controlNodeId(run, 'gate')], targets.map(role => roleNodeId(run, role))),
@@ -2038,7 +2055,7 @@ export class WorkflowPipelineEngine {
     phase: WorkflowStageRecord['phase'],
   ): WorkflowStageReuseDependency[] {
     const dependencies: ImplementationRole[] = phase === 'reviewing'
-      ? participants(run.mode)
+      ? participants(run.mode, run.graphSnapshot)
       : phase === 'implementing' || phase === 'fixing'
         ? this.implementationDependencies(run, role)
         : [];
@@ -2187,6 +2204,15 @@ export class WorkflowPipelineEngine {
 
   private rolePlanContext(run: WorkflowRun, role: OrchestrationRoleId) {
     if (role === 'planner' || role === 'reviewer') return this.planContext(run);
+    const unified = isUnifiedWorkflow(run.graphSnapshot);
+    if (unified && role === 'frontend') {
+      return [
+        '## 与统一实现相关的材料',
+        '可修改范围：根据实际需求修改前端、后端、接口联调及相关测试。只改实际需要的一侧或两处，不强制生成无关技术栈的文件。',
+        this.contractMaterial(run) ? '### 接口与验收约定\n' + this.contractMaterial(run) : '',
+        run.tasksMd.trim() ? '### 需求分析与任务\n' + run.tasksMd.trim() : '',
+      ].filter(Boolean).join('\n\n');
+    }
     const rolePattern = role === 'frontend' ? /前端|页面|界面|组件|样式|frontend|web|ui/iu : /后端|服务|接口|数据库|API|backend|server/iu;
     const otherPattern = role === 'frontend' ? /仅后端|后端负责|backend/iu : /仅前端|前端负责|frontend/iu;
     const taskLines = run.tasksMd.split(/\r?\n/u);
@@ -2215,8 +2241,7 @@ export class WorkflowPipelineEngine {
     const lines: string[] = ['## 最近实现与实际验证记录（优先核对 Diff 与这些结果）'];
     for (const stage of recent) {
       const files = [...new Set((stage.files ?? []).map(file => file.filePath))].slice(0, 12);
-      lines.push('- ' + orchestrationRoleNames[stage.role] +
-        (stage.phase === 'fixing' ? '返工' : '实现') + '：' +
+      lines.push('- ' + implementationStageLabel(run, stage.role, stage.phase) + '：' +
         (stage.summary.trim().replace(/\s+/gu, ' ').slice(0, 360) || '未提供新增摘要'));
       if (files.length) lines.push('  - Diff 文件：' + files.map(file => '`' + file.replace(/`/gu, '') + '`').join('、'));
       for (const trace of (stage.traces ?? []).filter(item =>
@@ -2234,9 +2259,12 @@ export class WorkflowPipelineEngine {
   private stageHandoff(execution: Execution, phase: WorkflowStageRecord['phase'], role: OrchestrationRoleId,
     instructions: string, trigger: string): WorkflowStageHandoff {
     const readOnly = phase === 'planning' || phase === 'reviewing';
+    const unified = isUnifiedWorkflow(execution.run.graphSnapshot);
     const writeScope = readOnly
       ? '只读：不得修改工作区文件'
-      : role === 'frontend'
+      : unified && role === 'frontend'
+        ? '统一实现：在同一执行工作区内修改实际需要的前端、后端与联调文件，不强制改动无关技术栈'
+        : role === 'frontend'
         ? '仅修改前端负责的文件；接口和后端实现不在本次修改范围内'
         : '仅修改后端负责的文件；前端页面不在本次修改范围内';
     const contract = role === 'reviewer'
@@ -2287,8 +2315,10 @@ export class WorkflowPipelineEngine {
         extraPrompt: extraPrompt ?? '', attachments: attachmentsContext,
       });
       const handoff = this.stageHandoff(execution, phase, role, instructions, meta.trigger ?? '');
+      const unified = isUnifiedWorkflow(run.graphSnapshot);
+      const workerRole = unified && role === 'frontend' ? 'unified' : role;
       const taskPrompt = composeStagePrompt({
-        tag: '[' + phase + '/' + role + '/' + run.round + ']',
+        tag: '[' + phase + '/' + workerRole + '/' + run.round + ']',
         requirement: run.prompt,
         roleInstructions,
         attachments: attachmentsContext,
@@ -2296,7 +2326,7 @@ export class WorkflowPipelineEngine {
       });
       this.updateStage(execution, stage.id, { handoff });
       task = this.orchestrator.dispatchTask(execution.context, {
-        workerHarness: harnessId, role,
+        workerHarness: harnessId, role: workerRole,
         modelId, useWorktree, mode: phase === 'planning' || phase === 'reviewing' ? 'read_only' : 'workspace_write',
         ...(reasoning ? { reasoning } : {}),
         taskPrompt,
@@ -2316,7 +2346,7 @@ export class WorkflowPipelineEngine {
         const routeProblem = this.modelBindingProblem(roleConfig, binding);
         if (routeProblem) throw new ModelRouteChangedError(routeProblem);
         throw new ApiError(50001,
-          orchestrationRoleNames[role] + '任务未完成：' + (task.errorMessage || task.status));
+          implementationRoleLabel(run, role) + '任务未完成：' + (task.errorMessage || task.status));
       }
       const missingWork = implementationPhase && task.files.length === 0 &&
         (strictImplement || !task.summary?.trim());
@@ -2384,7 +2414,7 @@ export class WorkflowPipelineEngine {
         const previouslyVerified = execution.verifiedAppliedStages;
         const currentVerified = await this.verifyAppliedStages(execution, isolated);
         execution.verifiedAppliedStages = currentVerified;
-        for (const role of participants(execution.run.mode)) {
+        for (const role of participants(execution.run.mode, execution.run.graphSnapshot)) {
           const wasVerified = execution.run.stages.some(stage =>
             (stage.phase === 'implementing' || stage.phase === 'fixing') &&
             stage.role === role && stage.round === execution.run.round &&
@@ -2392,8 +2422,8 @@ export class WorkflowPipelineEngine {
           if (wasVerified) {
             this.noteRecoveryCheck(execution, {
               kind: phase === 'fixing' ? 'fix' : 'implement',
-              label: (phase === 'fixing' ? `第 ${execution.run.round} 轮` : '') + recoveryRoleNames[role] +
-                (phase === 'fixing' ? '返工' : '实现'),
+              label: (phase === 'fixing' ? `第 ${execution.run.round} 轮` : '') +
+                implementationStageLabel(execution.run, role, phase),
               decision: 'rerun',
               detail: '上游阶段已重新执行，原产物依赖不再匹配，本阶段一并重跑',
             });
@@ -2422,9 +2452,13 @@ export class WorkflowPipelineEngine {
         : '\n\n上次执行未成功（' + detail + '）。如遇超时或工具受限，请精简步骤、优先完成核心改动并汇报结果，避免长耗时操作。';
     };
     const dispatch = async (role: ImplementationRole) => {
-      const scope = role === 'frontend' ? '仅修改前端负责的文件' : '仅修改后端负责的文件';
-      const assigned = issues.filter(issue => unresolved(issue) && (issue.owner === role || issue.owner === 'contract'));
-      const dependency = upstream ? orchestrationRoleNames[upstream] + '已完成，依赖已满足。' : '';
+      const unified = isUnifiedWorkflow(run.graphSnapshot);
+      const scope = unified
+        ? '根据实际需求在同一执行工作区内修改所需的前端、后端和联调文件；只改实际需要的一侧或两处，不强制生成无关技术栈文件'
+        : role === 'frontend' ? '仅修改前端负责的文件' : '仅修改后端负责的文件';
+      const assigned = issues.filter(issue => unresolved(issue) &&
+        (unified || issue.owner === role || issue.owner === 'contract'));
+      const dependency = upstream ? implementationRoleLabel(run, upstream) + '已完成，依赖已满足。' : '';
       const trigger = dependency + (phase === 'fixing'
         ? assigned.length ? '返工依据 · ' + assigned.map(issue => (issue.sourceTitle ? issue.sourceTitle + ' · ' : '') + issue.summary).join('、').slice(0, 300)
           : '手动重跑实现'
@@ -2482,7 +2516,10 @@ export class WorkflowPipelineEngine {
       const mergeTasks = tasks.filter(task => task.worktreePath && task.files.length);
       completedMergeTasks = mergeTasks.length;
       if (mergeTasks.length) {
-        const from = roles.filter(role => mergeTasks.some(task => task.role === role)).map(role => roleNodeId(run, role));
+        const from = roles.filter(role => mergeTasks.some(task =>
+          task.role === role ||
+          (isUnifiedWorkflow(run.graphSnapshot) && role === 'frontend' && task.role === 'unified')
+        )).map(role => roleNodeId(run, role));
         this.update(execution, {
           activeEdgeIds: edgeIds(run, 'normal', from, [controlNodeId(run, 'merge')]),
           mergeState: 'merging',
@@ -2693,11 +2730,15 @@ export class WorkflowPipelineEngine {
     const requiredRoleContext = requiredRoleNotice.length
       ? '\n\n以下必要实现角色最近一次执行未完成。你必须核对当前工作区并逐项在 roleReviews 中给出结论；' +
         '只有确认当前成果已无需该角色变更，才可填 no_change_required 并说明具体依据，否则填 change_required：\n' +
-        requiredRoleNotice.map(item => '- ' + orchestrationRoleNames[item.role] + '：' + item.summary.slice(0, 500)).join('\n')
+        requiredRoleNotice.map(item => '- ' + implementationRoleLabel(run, item.role) + '：' + item.summary.slice(0, 500)).join('\n')
       : '';
+    const unifiedImplementation = isUnifiedWorkflow(run.graphSnapshot);
+    const ownershipInstructions = unifiedImplementation
+      ? '按实际根因填写 owner（frontend、backend 或 contract）用于说明问题落在页面、服务或契约；本模板的所有非契约问题都会交给唯一统一实现 Worker 返工。contract 仍表示规格本身存在无法由单端裁决的矛盾。'
+      : '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。';
     const reviewInstructions =
         '只读审查当前工作区代码与测试，核对用户需求和规格。先用 git status / git diff 或 rg 聚焦本次改动文件，避免通读全仓无关模块，快速收敛并输出 JSON。' +
-        '按实际责任分配问题：若规格书已明确契约而某端未按规格落实、漏接或实现有误，必须归责给未落实方（frontend 或 backend）以触发自动返工；仅当规格书本身存在前后端契约矛盾、或双方对未约定契约产生冲突且无法由单端自行裁决时，才使用 contract（将触发人工熔断）。' +
+        ownershipInstructions +
         '最后输出 JSON 对象，包含 passed（布尔值）、summary 和 issues（数组）。每个问题包含 id、severity（blocker、major 或 minor）、owner（frontend、backend 或 contract）、impact（style、behavior、contract 或 unknown）、summary，以及可选的 file 和 suggestion。只改视觉样式且接口不变时填 style；会影响运行时行为或接口消费时填 behavior；会改变接口字段、协议、错误码或兼容约束时填 contract。' +
         '若存在未完成的必要角色，还必须输出 roleReviews 数组，每项包含 role、decision（change_required 或 no_change_required）和 reason。' +
         requiredRoleContext + '\n\n' +
@@ -3047,7 +3088,8 @@ export class WorkflowPipelineEngine {
     }
     const run = execution.run;
     this.update(execution, { ...clearedMergeProgress, status: 'implementing', currentPhase: 'implementing', loopTriggered: false,
-      activeEdgeIds: edgeIds(run, 'normal', [controlNodeId(run, 'gate')], implementationGroups(run.graphSnapshot, participants(mode))[0].map(role => roleNodeId(run, role))) });
+      activeEdgeIds: edgeIds(run, 'normal', [controlNodeId(run, 'gate')],
+        implementationGroups(run.graphSnapshot, participants(mode, run.graphSnapshot))[0].map(role => roleNodeId(run, role))) });
     return undefined;
   }
 
@@ -3083,7 +3125,7 @@ export class WorkflowPipelineEngine {
         const planned = await this.planningPhase(execution, false);
         if (planned) return planned;
       }
-      const initialRoles = participants(mode);
+      const initialRoles = participants(mode, execution.run.graphSnapshot);
       const alreadyImplemented = initialRoles.every(role => this.stageApplied(execution, 'implementing', role, 0));
       const resumeInitialImplementation = interruptedPhase === 'planning' || interruptedPhase === 'awaiting_approval' ||
         interruptedPhase === 'implementing';
@@ -3092,7 +3134,7 @@ export class WorkflowPipelineEngine {
           const reused = this.stageApplied(execution, 'implementing', role, 0);
           this.noteRecoveryCheck(execution, {
             kind: 'implement',
-            label: recoveryRoleNames[role] + '实现',
+            label: implementationStageLabel(execution.run, role, 'implementing'),
             decision: reused ? 'reused' : 'rerun',
             detail: reused ? '文件摘要一致，跳过已完成实现' : '实现未完成、文件已变化或无法确认，重新执行',
           });
@@ -3115,7 +3157,7 @@ export class WorkflowPipelineEngine {
       const reused = this.stageApplied(execution, 'fixing', role, round);
       this.noteRecoveryCheck(execution, {
         kind: 'fix',
-        label: '第 ' + round + ' 轮' + recoveryRoleNames[role] + '返工',
+        label: '第 ' + round + ' 轮' + implementationStageLabel(execution.run, role, 'fixing'),
         decision: reused ? 'reused' : 'rerun',
         detail: reused ? '文件摘要一致，跳过已完成返工' : '返工未完成、文件已变化或无法确认，重新执行',
       });
@@ -3210,7 +3252,7 @@ export class WorkflowPipelineEngine {
     if (mode !== 'review_only') {
       const planned = await this.planningPhase(execution, false);
       if (planned) return planned;
-      const outcome = await this.implement(execution, 'implementing', participants(mode), isolated);
+      const outcome = await this.implement(execution, 'implementing', participants(mode, execution.run.graphSnapshot), isolated);
       if (outcome) return outcome;
     }
     const graph = execution.run.graphSnapshot;

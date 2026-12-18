@@ -1,5 +1,5 @@
 import type { WorkflowReviewRound, WorkflowRun, WorkflowStageRecord } from '../src/shared/contract.ts';
-import { participants, type Implementer } from './workflow-routing.ts';
+import { isUnifiedWorkflow, participants, type Implementer } from './workflow-routing.ts';
 
 export type WorkflowRoleEvidenceState = 'delivered' | 'reviewed-no-change' | 'running' | 'unresolved';
 export type WorkflowReviewEvidenceState = 'passed' | 'failed' | 'missing' | 'stale-plan' | 'unstable-workspace' | 'stale-implementation';
@@ -73,6 +73,13 @@ function roleNodeId(run: WorkflowRun, role: Implementer) {
   return run.graphSnapshot?.nodes.find(node => node.role === role)?.id;
 }
 
+function roleLabel(run: WorkflowRun, role: Implementer) {
+  if (isUnifiedWorkflow(run.graphSnapshot) && role === 'frontend') {
+    return run.graphSnapshot?.nodes.find(node => node.role === 'frontend')?.title || '统一实现';
+  }
+  return roleNames[role];
+}
+
 function latestRoleStage(run: WorkflowRun, role: Implementer) {
   const stages = [...run.stages].reverse().filter(stage =>
     stage.role === role && (stage.phase === 'implementing' || stage.phase === 'fixing'));
@@ -118,13 +125,13 @@ function hasStaleReviewWithoutChange(run: WorkflowRun, role: Implementer) {
 /** 按必要角色核对真实交付证据，前后端的交付门禁和运行抽屉共用这一份判断。 */
 export function workflowRoleEvidence(run: WorkflowRun): WorkflowRoleEvidence[] {
   if (run.mode === 'review_only') return [];
-  return participants(run.mode).map(role => {
+  return participants(run.mode, run.graphSnapshot).map(role => {
     const stage = latestRoleStage(run, role);
     const files = stage?.files?.length ?? 0;
     const summary = stageSummary(stage);
     const nodeId = stage?.nodeId ?? roleNodeId(run, role);
     const base = {
-      role, label: roleNames[role], summary, files, nodeId,
+      role, label: roleLabel(run, role), summary, files, nodeId,
       ...(stage?.id && { stageId: stage.id }),
       ...(stage?.finishedAt && { finishedAt: stage.finishedAt }),
     };

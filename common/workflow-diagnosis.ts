@@ -5,7 +5,7 @@ import type {
   WorkflowRun,
   WorkflowStageRecord
 } from '../src/shared/contract.ts';
-import { implementationGroups, trialRoute, type Implementer, type Trial } from './workflow-routing.ts';
+import { implementationGroups, isUnifiedWorkflow, trialRoute, type Implementer, type Trial } from './workflow-routing.ts';
 import {
   summarizeWorkflowReviewIssues,
   toWorkflowReviewIssueView,
@@ -248,6 +248,23 @@ function compareText(left: string, right: string) {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
+function implementationRoleName(graph: WorkflowGraphRecord | undefined, role: Implementer) {
+  if (isUnifiedWorkflow(graph) && role === 'frontend') {
+    return graph?.nodes.find(node => node.role === 'frontend')?.title || '统一实现';
+  }
+  return roleNames[role];
+}
+
+function implementationPhaseName(
+  graph: WorkflowGraphRecord | undefined,
+  role: Implementer,
+  phase: 'implementing' | 'fixing'
+) {
+  const name = implementationRoleName(graph, role);
+  if (isUnifiedWorkflow(graph) && phase === 'implementing') return name;
+  return `${name}${phase === 'fixing' ? '返工' : '实现'}`;
+}
+
 function shortFingerprint(value: string) {
   let hash = 0x811c9dc5;
   for (let index = 0; index < value.length; index++) {
@@ -293,9 +310,12 @@ export function workflowRuleSignature(run: WorkflowRun) {
   })).sort((left, right) => compareText(left.from, right.from) || compareText(left.to, right.to)
     || compareText(left.kind, right.kind));
   const profile = run.profileSnapshot;
+  const roleIds = (['planner', 'frontend', 'backend', 'reviewer'] as const).filter(role =>
+    graph.nodes.some(node => node.role === role));
   return JSON.stringify({
     graph: {
       maxRevisions: graph.execution?.maxRevisions ?? null,
+      implementationMode: graph.execution?.implementationMode ?? null,
       nodes,
       edges
     },
@@ -306,7 +326,7 @@ export function workflowRuleSignature(run: WorkflowRun) {
       haltOnContractConflict: profile.haltOnContractConflict,
       haltOnRepeatedError: profile.haltOnRepeatedError,
       injectIntoMasterPrompt: profile.injectIntoMasterPrompt,
-      roles: (['planner', 'frontend', 'backend', 'reviewer'] as const).map(role => {
+      roles: roleIds.map(role => {
         const config = profile.roles[role];
         return {
           role,
@@ -453,6 +473,7 @@ function ruleNodeSettingLabel(node: WorkflowGraphRecord['nodes'][number]) {
   if (node.role === 'gate') return '人工门禁';
   if (node.role === 'merge') return '汇总改动';
   if (node.role === 'delivery') return '交付节点';
+  if (node.id === 'n-unified') return node.title;
   return ruleRoleNames[node.role] ?? node.title ?? node.role;
 }
 
@@ -566,7 +587,9 @@ function workflowRuleDifferences(current: WorkflowRun, other: WorkflowRun): Work
   add('重复问题熔断', ruleBoolean(profiles.left.haltOnRepeatedError), ruleBoolean(profiles.right.haltOnRepeatedError));
   add('注入主提示词', ruleBoolean(profiles.left.injectIntoMasterPrompt), ruleBoolean(profiles.right.injectIntoMasterPrompt));
   for (const role of ['planner', 'frontend', 'backend', 'reviewer'] as const) {
-    const label = ruleRoleNames[role];
+    if (!leftGraph?.nodes.some(node => node.role === role) ||
+        !rightGraph?.nodes.some(node => node.role === role)) continue;
+    const label = role === 'frontend' && isUnifiedWorkflow(leftGraph) ? '统一实现' : ruleRoleNames[role];
     const leftRole = profiles.left.roles[role];
     const rightRole = profiles.right.roles[role];
     add(label + ' · 引擎', compactRuleText(leftRole.harnessId), compactRuleText(rightRole.harnessId));
@@ -640,7 +663,10 @@ function comparisonGraph(run: WorkflowRun): WorkflowGraphRecord | undefined {
   const graph = run.graphSnapshot;
   if (!graph) return undefined;
   const standardRoles = ['planner', 'gate', 'frontend', 'backend', 'merge', 'reviewer', 'delivery'];
-  if (standardRoles.some(role => !graph.nodes.some(node => node.role === role))) return undefined;
+    const requiredRoles = isUnifiedWorkflow(graph)
+      ? standardRoles.filter(role => role !== 'backend')
+      : standardRoles;
+    if (requiredRoles.some(role => !graph.nodes.some(node => node.role === role))) return undefined;
   return {
     ...graph,
     nodes: graph.nodes.map(node => {
@@ -717,23 +743,24 @@ export function buildActualWorkflowPath(run: WorkflowRun) {
       const roles = [...new Set(block.map(item => item.role))]
         .filter((role): role is Implementer => role === 'frontend' || role === 'backend');
       const groups = roles.length < 2 ? [roles] : implementationGroups(graph, roles);
-      const phaseName = phase === 'fixing' ? '返工' : '实现';
-
       for (const group of groups) {
         const present = group.filter(role => roles.includes(role));
         if (!present.length) continue;
         const normalRoles = present.filter(role =>
           block.some(stageItem => stageItem.role === role && retryKind(stageItem) === 'normal'));
         if (normalRoles.length) {
-          steps.push(normalRoles.map(role => roleNames[role]).join('、') + phaseName);
+          const phaseName = phase === 'fixing' ? '返工' : '实现';
+          steps.push(isUnifiedWorkflow(graph)
+            ? normalRoles.map(role => implementationPhaseName(graph, role, phase)).join('、')
+            : normalRoles.map(role => implementationRoleName(graph, role)).join('、') + phaseName);
         }
         for (const role of present) {
           const roleStages = block.filter(stageItem => stageItem.role === role);
           for (let attempt = 0; attempt < roleStages.filter(item => retryKind(item) === 'auto').length; attempt += 1) {
-            steps.push(`自动重试 · ${roleNames[role]}${phaseName}`);
+            steps.push(`自动重试 · ${implementationPhaseName(graph, role, phase)}`);
           }
           for (let attempt = 0; attempt < roleStages.filter(item => retryKind(item) === 'manual').length; attempt += 1) {
-            steps.push(`手动重跑 · ${roleNames[role]}${phaseName}`);
+            steps.push(`手动重跑 · ${implementationPhaseName(graph, role, phase)}`);
           }
         }
       }
@@ -836,8 +863,10 @@ function stageRoleLabel(stage: WorkflowStageRecord, graph?: WorkflowGraphRecord)
     return node?.role === 'custom' ? node.title : `审测 ${Math.max(1, stage.round)}`;
   }
   if (stage.phase === 'planning') return '规划';
-  const role = stage.role === 'frontend' ? '前端' : stage.role === 'backend' ? '后端' : stage.role;
-  return `${role}${stage.phase === 'fixing' ? '返工' : '实现'}`;
+  if (stage.role === 'frontend' || stage.role === 'backend') {
+    return implementationPhaseName(graph, stage.role, stage.phase === 'fixing' ? 'fixing' : 'implementing');
+  }
+  return `${stage.role}${stage.phase === 'fixing' ? '返工' : '实现'}`;
 }
 
 type TimeInterval = [number, number];
@@ -1049,7 +1078,8 @@ export function diagnoseWorkflowRun(run: WorkflowRun, options: { scenario?: Tria
     if (!blocking.length) continue;
     const sources = [...new Set(blocking.map(issue => issue.sourceTitle).filter((value): value is string => Boolean(value)))];
     const fixes = run.stages.filter(stage => stage.phase === 'fixing' && stage.round === review.round);
-    const fixRoles = [...new Set(fixes.map(stage => stage.role === 'frontend' ? '前端' : stage.role === 'backend' ? '后端' : ''))]
+    const fixRoles = [...new Set(fixes.map(stage =>
+      stage.role === 'frontend' || stage.role === 'backend' ? implementationRoleName(run.graphSnapshot, stage.role) : ''))]
       .filter(Boolean);
     notes.push({
       tone: 'warn',

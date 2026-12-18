@@ -1,6 +1,6 @@
 /**
  * 设置中心「多 Agent 编排」Tab
- * 支持一键切换 4 套内置预设、配置四大研发角色（规划/前端/后端/审测）的引擎与模型及补充提示词、
+ * 支持一键切换 5 套内置预设，并按当前模板配置实际执行步骤的引擎与模型及补充提示词。
  * 调节闭环门禁/Worktree/熔断策略与最大审测轮次，并支持同步注入日常对话 Master 提示词。
  */
 
@@ -18,10 +18,12 @@ import { useWorkbench } from "../../stores/workbench";
 import { resolveHarnessDisplayMeta } from "../../utils/harness";
 import { Switch } from "../ui/Switch";
 import {
-  ORCHESTRATION_ROLE_META,
   ORCHESTRATION_ROLE_ORDER,
   applyOrchestrationPreset,
   cloneOrchestrationProfile,
+  orchestrationImplementationMode,
+  orchestrationRoleMeta,
+  presetRoleIds,
   resolveMatchingPresetId,
   validateOrchestrationProfile
 } from "../../utils/orchestration";
@@ -89,6 +91,16 @@ export const OrchestrationTab: React.FC = () => {
     () => resolveMatchingPresetId(draft, orchestrationPresets),
     [draft, orchestrationPresets]
   );
+  const implementationMode = useMemo(
+    () => orchestrationImplementationMode(draft, orchestrationPresets),
+    [draft, orchestrationPresets]
+  );
+  const configuredRoles = useMemo(
+    () => implementationMode === "unified"
+      ? ["planner", "frontend", "reviewer"] as OrchestrationRoleId[]
+      : [...ORCHESTRATION_ROLE_ORDER],
+    [implementationMode]
+  );
 
   const isDirty = useMemo(
     () => JSON.stringify(draft) !== JSON.stringify(orchestrationProfile),
@@ -120,6 +132,7 @@ export const OrchestrationTab: React.FC = () => {
         (prev.roles[role].sharedConnectionId ? "creaone" : "inherit");
       const next: OrchestrationProfile = {
         ...prev,
+        presetId: prev.presetId,
         roles: {
           ...prev.roles,
           [role]: {
@@ -131,10 +144,7 @@ export const OrchestrationTab: React.FC = () => {
           }
         }
       };
-      return {
-        ...next,
-        presetId: resolveMatchingPresetId(next, orchestrationPresets)
-      };
+      return next;
     });
   };
 
@@ -235,7 +245,8 @@ export const OrchestrationTab: React.FC = () => {
     try {
       const payload: OrchestrationProfile = {
         ...draft,
-        presetId: matchingPresetId
+        presetId: matchingPresetId === "custom" ? draft.presetId : matchingPresetId,
+        implementationMode
       };
       await updateOrchestrationProfile(payload);
     } finally {
@@ -251,7 +262,7 @@ export const OrchestrationTab: React.FC = () => {
           <div>
             <strong>编排规则预设模板</strong>
             <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
-              点击预设一键填充「规划 / 前端 / 后端 / 只读审测」四角色执行引擎；也可在下方自由微调形成自定义组合。
+              点击预设一键选择流程拓扑和各步骤执行引擎；也可在下方自由微调形成自定义组合。
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -290,8 +301,8 @@ export const OrchestrationTab: React.FC = () => {
                 </div>
                 <div className="orch-preset-desc">{preset.description}</div>
                 <div className="orch-preset-roles">
-                  {ORCHESTRATION_ROLE_ORDER.map((roleId) => {
-                    const roleMeta = ORCHESTRATION_ROLE_META[roleId];
+                  {presetRoleIds(preset).map((roleId) => {
+                    const roleMeta = orchestrationRoleMeta(roleId, preset.implementationMode ?? "standard");
                     const hId = preset.roles[roleId]?.harnessId ?? "creaone-native";
                     const hMeta = resolveHarnessDisplayMeta(hId, harnesses);
                     return (
@@ -307,10 +318,10 @@ export const OrchestrationTab: React.FC = () => {
         </div>
       </div>
 
-      {/* 2. 四大研发角色独立配置卡片 */}
+      {/* 2. 当前模板实际执行的步骤配置 */}
       <div className="orch-roles-grid">
-        {ORCHESTRATION_ROLE_ORDER.map((roleId) => {
-          const roleMeta = ORCHESTRATION_ROLE_META[roleId];
+        {configuredRoles.map((roleId) => {
+          const roleMeta = orchestrationRoleMeta(roleId, implementationMode);
           const roleCfg = draft.roles[roleId];
           const selectedHarnessInfo = harnesses.find((h) => h.id === roleCfg.harnessId);
           const sharedConnections = agentModelConnections.filter(connection =>

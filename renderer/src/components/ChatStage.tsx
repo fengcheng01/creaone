@@ -134,15 +134,17 @@ import {
   hasAgentTaskDiffFiles,
   isAgentTaskActive,
   resolveAgentTaskModeLabel,
+  resolveAgentTaskRoleLabel,
   resolveAgentTaskStatusMeta,
   summarizeAgentTaskFiles,
   type AgentTaskProgressMeta
 } from "../utils/agentTasks";
 import {
-  ORCHESTRATION_ROLE_META,
   WORKFLOW_MODE_OPTIONS,
   filterWorkflowRunsBySession,
   isWorkflowRunActive,
+  orchestrationImplementationMode,
+  orchestrationRoleMeta,
   parseOrchestrateCommand,
   resolveModeRequiredRoles,
   sortWorkflowRunsForTimeline
@@ -826,7 +828,7 @@ const AgentTaskCardsBlock: React.FC<{
             <div key={task.id} className={`agent-task-card tone-${statusMeta.tone}`}>
               <div className="agent-task-head">
                 <div className="agent-task-title-wrap">
-                  <strong className="agent-task-role">{task.role}</strong>
+                  <strong className="agent-task-role">{resolveAgentTaskRoleLabel(task.role)}</strong>
                   <span className={`harness-badge tone-${workerMeta.badgeTone}`}>
                     {workerMeta.shortLabel}
                   </span>
@@ -3162,7 +3164,10 @@ export const ChatStage: React.FC = () => {
               </div>
               <div className="orch-preflight-missing">
                 {preflightBlocker.result.missing.map((item) => {
-                  const roleMeta = ORCHESTRATION_ROLE_META[item.role];
+                  const roleMeta = orchestrationRoleMeta(
+                    item.role,
+                    orchestrationImplementationMode(orchestrationProfile)
+                  );
                   return (
                     <div key={`${item.role}-${item.harnessId}`} className="orch-preflight-missing-item">
                       <span className="orch-preflight-role">
@@ -3239,8 +3244,14 @@ export const ChatStage: React.FC = () => {
               </div>
 
               <div className="orch-launch-roles">
-                {resolveModeRequiredRoles(orchestrateMode).map((roleId) => {
-                  const roleMeta = ORCHESTRATION_ROLE_META[roleId];
+                {resolveModeRequiredRoles(
+                  orchestrateMode,
+                  orchestrationImplementationMode(orchestrationProfile)
+                ).map((roleId) => {
+                  const roleMeta = orchestrationRoleMeta(
+                    roleId,
+                    orchestrationImplementationMode(orchestrationProfile)
+                  );
                   const cfg = orchestrationProfile.roles[roleId];
                   const hInfo = harnesses.find((h) => h.id === cfg.harnessId);
                   const hMeta = resolveHarnessDisplayMeta(cfg.harnessId, harnesses);

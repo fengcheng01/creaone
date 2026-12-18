@@ -48,6 +48,7 @@ export type {
   UpdateHarnessConfigInput, UpdateInstallResult, UpdateWorkflowGraphInput, WorkflowGraphEdge,
   WorkflowGraphEdgeKind, WorkflowGraphNode, WorkflowGraphNodeType, WorkflowGraphPermission,
   WorkflowGraphRecord, WorkflowGraphsState, WorkflowHaltReason, WorkflowRetryStageInput, WorkflowRetryStageResult, WorkflowReviewIssue,
+  WorkflowImplementationMode,
   WorkflowRecoveryAction, WorkflowRecoveryCheck, WorkflowRecoveryDecision, WorkflowRecoveryOutcome, WorkflowRecoveryRecord,
   WorkflowReviewRound, WorkflowRun, WorkflowRunMode, WorkflowRunStatus, WorkflowStageFileDiff,
   WorkflowFileFingerprint, WorkflowOperationKind, WorkflowStageRecord, WorkflowStageReviewResult,

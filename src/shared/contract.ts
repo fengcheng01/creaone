@@ -592,6 +592,8 @@ export const orchestrationRoleIdSchema = z.enum(['planner', 'frontend', 'backend
 export type OrchestrationRoleId = z.infer<typeof orchestrationRoleIdSchema>;
 export const workflowRunModeSchema = z.enum(['full', 'frontend_only', 'backend_only', 'review_only']);
 export type WorkflowRunMode = z.infer<typeof workflowRunModeSchema>;
+export const workflowImplementationModeSchema = z.enum(['standard', 'unified']);
+export type WorkflowImplementationMode = z.infer<typeof workflowImplementationModeSchema>;
 export const activeWorkflowStatuses = ['planning', 'awaiting_approval', 'implementing', 'reviewing', 'fixing'] as const;
 export type WorkflowRunStatus = typeof activeWorkflowStatuses[number] | 'completed' | 'halted' | 'failed' | 'cancelled';
 export type WorkflowHaltReason =
@@ -620,6 +622,7 @@ const orchestrationRoleConfigSchema = z.strictObject({
 export type OrchestrationRoleConfig = z.infer<typeof orchestrationRoleConfigSchema>;
 export const orchestrationProfileSchema = z.strictObject({
   presetId: z.string().trim().min(1).max(128),
+  implementationMode: workflowImplementationModeSchema.optional(),
   roles: z.record(orchestrationRoleIdSchema, orchestrationRoleConfigSchema),
   requirePlanApproval: z.boolean(),
   useWorktreeForParallel: z.boolean(),
@@ -637,6 +640,7 @@ export interface OrchestrationPreset {
   id: string;
   name: string;
   description: string;
+  implementationMode?: WorkflowImplementationMode;
   roles: Record<OrchestrationRoleId, {
     harnessId: HarnessId; modelId?: string; modelSource?: OrchestrationModelSource; sharedConnectionId?: string;
   }>;
@@ -671,7 +675,10 @@ export const workflowGraphEdgeSchema = z.strictObject({
 export type WorkflowGraphEdge = z.infer<typeof workflowGraphEdgeSchema>;
 
 export const workflowGraphRecordSchema = z.strictObject({
-  execution: z.strictObject({ maxRevisions: z.number().int().min(0).max(5) }).optional(),
+  execution: z.strictObject({
+    maxRevisions: z.number().int().min(0).max(5),
+    implementationMode: workflowImplementationModeSchema.optional(),
+  }).optional(),
   id: z.string().min(1), name: z.string().trim().min(1).max(120), description: z.string().max(500),
   builtin: z.boolean(), presetId: z.string().optional(), updatedAt: z.string(),
   nodes: z.array(workflowGraphNodeSchema).min(1).max(32), edges: z.array(workflowGraphEdgeSchema),

@@ -197,4 +197,8 @@ test("ISS-001: formatCancelTaskFeedback 根据 cancelled 真值区分取消提�
     formatCancelTaskFeedback({ role: "  " }, false),
     "协同任务「协同任务」已结束，无需中止"
   );
+  assert.equal(
+    formatCancelTaskFeedback({ role: "unified" }, false),
+    "协同任务「统一实现」已结束，无需中止"
+  );
 });

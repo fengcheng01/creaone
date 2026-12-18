@@ -133,8 +133,8 @@ const terminal = run => ['completed', 'halted', 'failed', 'cancelled'].includes(
 test('编排预设、配置校验与持久化，预检按模式拦截并仅对本次运行回退', async t => {
   const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review(), { bridge: true });
   assert.deepEqual((await f.api('/orchestration/presets')).data?.map(p => p.id),
-    ['all-star', 'claude-codex', 'deepseek-opencode', 'creaone-native-only']);
-  assert.equal((await f.api('/orchestration/profile')).data.presetId, 'all-star');
+    ['unified-implementation', 'all-star', 'claude-codex', 'deepseek-opencode', 'creaone-native-only']);
+  assert.equal((await f.api('/orchestration/profile')).data.presetId, 'unified-implementation');
   assert.equal((await f.configure({ maxReviewRounds: 6 })).code, 40001);
   assert.equal((await f.configure({ roles: { backend: { harnessId: ' ' } } })).code, 40001);
   const overrides = { frontend: { harnessId: 'creaone-native' }, reviewer: { harnessId: 'creaone-native' } };
@@ -146,7 +146,7 @@ test('编排预设、配置校验与持久化，预检按模式拦截并仅对�
   assert.equal(accepted.code, 0, accepted.message);
   assert.equal(accepted.data.profileSnapshot.roles.planner.harnessId, 'creaone-native');
   assert.equal(accepted.data.profileSnapshot.roles.planner.modelId, 'primary');
-  assert.equal(accepted.data.profileSnapshot.roles.backend.harnessId, 'codex');
+  assert.equal(accepted.data.profileSnapshot.roles.backend.harnessId, 'antigravity');
   const gate = await f.latest(run => run.status === 'awaiting_approval');
   const readIsland = () => JSON.parse(readFileSync(f.islandBridgePath, 'utf8')).agents;
   assert.ok(readIsland().some(agent => agent.id === 'gate-' + gate.id && agent.phase === 'waiting' && agent.needsApproval));

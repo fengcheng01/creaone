@@ -187,12 +187,16 @@ export function summarizeAgentTaskFiles(task: Pick<AgentTaskRecord, "files">): {
   };
 }
 
+export function resolveAgentTaskRoleLabel(role: string): string {
+  return role === "unified" ? "统一实现" : role;
+}
+
 /** 格式化中止协同任务的反馈提示文案（ISS-001：依据后端 cancelled 真值区分已中止与已结束） */
 export function formatCancelTaskFeedback(
   task: Pick<AgentTaskRecord, "role">,
   cancelled: boolean
 ): string {
-  const roleName = (task.role || "").trim() || "协同任务";
+  const roleName = resolveAgentTaskRoleLabel((task.role || "").trim()) || "协同任务";
   return cancelled
     ? `已中止协同任务「${roleName}」`
     : `协同任务「${roleName}」已结束，无需中止`;

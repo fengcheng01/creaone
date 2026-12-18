@@ -483,7 +483,8 @@ export class OrchestratorEngine {
         signal.throwIfAborted();
       }
       work.validationCwd = cwd;
-      work.validationGrants = isolated && mode === 'workspace_write' && (role === 'frontend' || role === 'backend')
+      work.validationGrants = isolated && mode === 'workspace_write' &&
+        (role === 'frontend' || role === 'backend' || role === 'unified')
         ? [...(work.validationGrants ?? [])]
         : [];
       if (isolated && work.validationGrants?.length) {

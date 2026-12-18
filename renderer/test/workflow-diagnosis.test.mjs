@@ -22,11 +22,18 @@ import {
 } from "../src/utils/orchestration.ts";
 import { createFallbackWorkflowGraphsState } from "../src/utils/workflowGraph.ts";
 
+const standardProfile = {
+  ...DEFAULT_ORCHESTRATION_PROFILE,
+  presetId: "all-star",
+  implementationMode: "standard"
+};
+
 function sampleGraph() {
   const base = createFallbackWorkflowGraphsState(
     DEFAULT_ORCHESTRATION_PRESETS,
-    DEFAULT_ORCHESTRATION_PROFILE
-  ).graphs[0];
+    standardProfile
+  ).graphs.find(graph => graph.id === "all-star");
+  assert.ok(base);
   const routed = applyRouting(base, {
     first: "independent",
     maxRevisions: 1,
@@ -86,7 +93,7 @@ function sampleRun(graph, overrides = {}) {
     currentPhase: "completed",
     round: 1,
     maxRounds: 2,
-    profileSnapshot: { ...DEFAULT_ORCHESTRATION_PROFILE, maxReviewRounds: 2 },
+    profileSnapshot: { ...standardProfile, maxReviewRounds: 2 },
     specMd: "# 规格书\n核对文档",
     tasksMd: "# 任务拆解\n执行检查",
     reviews: [],
@@ -339,7 +346,7 @@ test("趋势按执行规则分组，忽略布局变化并隔离规则修改前�
 test("跨规则版本对比按版本汇总指标，并列出冻结配置的具体差异", () => {
   const base = sampleGraph();
   const currentProfile = {
-    ...DEFAULT_ORCHESTRATION_PROFILE,
+    ...standardProfile,
     maxReviewRounds: 2,
     haltOnRepeatedError: true,
     roles: {
@@ -535,7 +542,7 @@ test("专项阻塞触发返工后按前端假设对齐，解释来源、责任�
   const makeStage = stageFactory();
   const run = sampleRun(graph, {
     round: 2,
-    profileSnapshot: { ...DEFAULT_ORCHESTRATION_PROFILE, requirePlanApproval: false, maxReviewRounds: 2 },
+    profileSnapshot: { ...standardProfile, requirePlanApproval: false, maxReviewRounds: 2 },
     stages: [
       makeStage({ phase: "planning", role: "planner", trigger: "已关闭人工确认，按规划实现" }),
       makeStage({ phase: "implementing", role: "frontend", trigger: "已关闭人工确认，按规划实现" }),

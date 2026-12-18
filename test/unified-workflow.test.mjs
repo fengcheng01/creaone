@@ -1,0 +1,383 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createKeychain } from '../electron/keychain.ts';
+import { workflowDeliveryEvidence } from '../common/workflow-delivery.ts';
+import { diagnoseWorkflowRun } from '../common/workflow-diagnosis.ts';
+import { WORKFLOW_INTERRUPTED_MESSAGE, workflowRecoveryPlan } from '../common/workflow-recovery.ts';
+import { startRuntime } from '../src/runtime/server.ts';
+import { DEFAULT_ORCHESTRATION_PROFILE, ORCHESTRATION_PRESETS, presetRoleConfigs } from '../src/shared/orchestration-profile.ts';
+import { createBuiltinWorkflowGraph } from '../src/shared/workflow-graph.ts';
+
+const plan = [
+  '<spec>',
+  '# 规格书',
+  '修改 backend.txt；如果用户要求前端改动，再同步修改 frontend.txt。',
+  '</spec>',
+  '<tasks>',
+  '# 任务拆解',
+  '- 按实际需求完成所需代码并验证。',
+  '</tasks>',
+].join('\n');
+
+const passedReview = '```json\n' + JSON.stringify({
+  passed: true,
+  summary: '已核对实际 Diff、接口和测试结果',
+  issues: [],
+}) + '\n```';
+
+const failedReview = '```json\n' + JSON.stringify({
+  passed: false,
+  summary: '后端接口仍需修正',
+  issues: [{
+    id: 'backend-contract',
+    severity: 'major',
+    owner: 'backend',
+    impact: 'behavior',
+    file: 'backend.txt',
+    summary: '修正后端实现',
+  }],
+}) + '\n```';
+
+function adapter(id, state) {
+  const capabilities = {
+    canBeMaster: true,
+    canInjectMcp: false,
+    supportsResume: true,
+    supportsApprovals: true,
+    supportsStreaming: true,
+    supportsOfficeAndBrowser: false,
+    supportsSteering: false,
+  };
+  return {
+    id,
+    name: id,
+    kind: 'builtin',
+    capabilities,
+    async probe() {
+      return {
+        id,
+        name: id,
+        kind: 'builtin',
+        available: true,
+        authenticated: true,
+        nativeAuthenticated: true,
+        version: '1.0.0',
+        executablePath: process.execPath,
+        configuredPath: process.execPath,
+        defaultModel: '',
+        models: [],
+        capabilities,
+        checkedAt: new Date().toISOString(),
+      };
+    },
+    async run(request, callbacks) {
+      const role = request.worker?.role ?? 'unknown';
+      state.calls.push({ role, modelId: request.modelId ?? '' });
+      callbacks.bind(id + '-' + state.calls.length);
+      callbacks.delivered?.();
+      if (role === 'planner') {
+        callbacks.emit('text_delta', { delta: plan });
+        return;
+      }
+      if (role === 'reviewer') {
+        const index = state.reviewIndex++;
+        const response = state.reviews[index] ?? state.defaultReview ?? passedReview;
+        callbacks.emit('text_delta', { delta: response });
+        return;
+      }
+      if (role === 'frontend') {
+        writeFileSync(join(request.cwd, 'frontend.txt'), 'frontend worker\n');
+        callbacks.emit('text_delta', { delta: '前端实现已完成。' });
+        return;
+      }
+      if (role === 'backend') {
+        writeFileSync(join(request.cwd, 'backend.txt'), 'backend worker\n');
+        callbacks.emit('text_delta', { delta: '后端实现已完成。' });
+        return;
+      }
+      if (role !== 'unified') throw new Error('unexpected worker role: ' + role);
+      const attempt = state.implementationCalls++;
+      if (state.failFirstImplementation && attempt === 0) throw new Error('模拟首次实现失败');
+      if (state.holdFirstImplementation && attempt === 0) {
+        writeFileSync(join(request.cwd, 'backend.txt'), 'partial implementation\n');
+        await new Promise((_, reject) => {
+          const abort = () => reject(new DOMException('Aborted', 'AbortError'));
+          if (request.signal.aborted) abort();
+          else request.signal.addEventListener('abort', abort, { once: true });
+        });
+      }
+      writeFileSync(join(request.cwd, 'backend.txt'), `backend implementation ${attempt + 1}\n`);
+      if (state.writeFrontend) writeFileSync(join(request.cwd, 'frontend.txt'), `frontend implementation ${attempt + 1}\n`);
+      callbacks.emit('text_delta', { delta: '统一实现已完成并写入实际修改。' });
+    },
+  };
+}
+
+async function fixture(t, configure = {}) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-unified-')));
+  const root = join(home, 'repo');
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  const state = {
+    calls: [],
+    reviewIndex: 0,
+    implementationCalls: 0,
+    reviews: configure.reviews ?? [],
+    defaultReview: configure.defaultReview ?? passedReview,
+    writeFrontend: configure.writeFrontend ?? false,
+    failFirstImplementation: configure.failFirstImplementation ?? false,
+    holdFirstImplementation: configure.holdFirstImplementation ?? false,
+    maxReviewRounds: configure.maxReviewRounds ?? 3,
+    useWorktree: configure.useWorktree ?? false,
+  };
+  const adapters = [
+    adapter('test-plan', state),
+    adapter('test-unified', state),
+    adapter('test-review', state),
+  ];
+  let runtime;
+  const start = async () => {
+    runtime = await startRuntime({
+      host: createKeychain(),
+      home: join(home, 'data'),
+      externalHarnesses: adapters,
+    });
+  };
+  t.after(async () => {
+    await runtime?.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  await start();
+  const api = async (path, method = 'GET', body) => (await fetch(runtime.config.baseUrl + path, {
+    method,
+    headers: {
+      Authorization: 'Bearer ' + runtime.config.token,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  })).json();
+  const ok = async (...args) => {
+    const result = await api(...args);
+    assert.equal(result.code, 0, result.message);
+    return result.data;
+  };
+  const workspace = await ok('/workspaces', 'POST', { name: '统一实现测试', kind: 'coding', rootPath: root });
+  const session = await ok('/sessions', 'POST', { workspaceId: workspace.id });
+  for (const item of adapters) {
+    await ok('/harnesses/' + item.id + '/config', 'PATCH', { executablePath: process.execPath });
+  }
+  await ok('/orchestration/profile', 'PATCH', {
+    presetId: configure.standard ? 'all-star' : 'unified-implementation',
+    implementationMode: configure.standard ? 'standard' : 'unified',
+    requirePlanApproval: false,
+    useWorktreeForParallel: state.useWorktree,
+    maxReviewRounds: state.maxReviewRounds,
+    roles: {
+      planner: { harnessId: 'test-plan', modelId: 'model-plan', modelSource: 'native' },
+      frontend: { harnessId: 'test-unified', modelId: 'model-unified', modelSource: 'native' },
+      ...(configure.standard
+        ? { backend: { harnessId: 'test-unified', modelId: 'model-backend', modelSource: 'native' } }
+        : {}),
+      reviewer: { harnessId: 'test-review', modelId: 'model-review', modelSource: 'native' },
+    },
+  });
+  const sessionPath = '/sessions/' + session.id;
+  const launch = prompt => ok(sessionPath + '/workflows', 'POST', { prompt, mode: 'full' });
+  const latestRun = async predicate => {
+    const deadline = Date.now() + 30_000;
+    let run;
+    do {
+      run = (await ok(sessionPath + '/workflows'))[0];
+      if (run && predicate(run)) return run;
+      await delay(20);
+    } while (Date.now() < deadline);
+    assert.fail(JSON.stringify(run));
+  };
+  return { home, root, state, adapters, ok, api, sessionPath, launch, latestRun };
+}
+
+test('统一实现模板默认拓扑与执行路由只有一个写节点', async t => {
+  const f = await fixture(t);
+  const presets = await f.ok('/orchestration/presets');
+  assert.equal(presets[0].id, 'unified-implementation');
+  const profile = await f.ok('/orchestration/profile');
+  assert.equal(profile.presetId, 'unified-implementation');
+  assert.equal(profile.implementationMode, 'unified');
+  const graphs = await f.ok('/orchestration/graphs');
+  assert.equal(graphs.activeGraphId, 'unified-implementation');
+  assert.deepEqual(graphs.activeGraphId, graphs.graphs[0].id);
+  assert.deepEqual(graphs.graphs[0].nodes.map(node => node.id),
+    ['n-plan', 'n-gate', 'n-unified', 'n-merge', 'n-review', 'n-done']);
+  assert.deepEqual(graphs.graphs[0].nodes.filter(node => node.permission === 'worktree_write').map(node => node.id),
+    ['n-unified']);
+  const legacy = graphs.graphs.find(graph => graph.id === 'all-star');
+  assert.deepEqual(legacy.nodes.map(node => node.id),
+    ['n-plan', 'n-gate', 'n-fe', 'n-be', 'n-merge', 'n-review', 'n-done']);
+});
+
+test('默认模板切换后，升级前冻结的旧运行仍按原前后端节点恢复', () => {
+  const preset = ORCHESTRATION_PRESETS.find(item => item.id === 'all-star');
+  const graphSnapshot = createBuiltinWorkflowGraph(preset);
+  const plan = workflowRecoveryPlan({
+    id: 'legacy-run',
+    sessionId: 'legacy-session',
+    workspaceId: 'legacy-workspace',
+    turnId: 'legacy-turn',
+    mode: 'full',
+    prompt: '继续升级前的旧任务',
+    status: 'cancelled',
+    currentPhase: 'implementing',
+    round: 0,
+    maxRounds: 3,
+    profileSnapshot: {
+      ...DEFAULT_ORCHESTRATION_PROFILE,
+      presetId: 'all-star',
+      implementationMode: 'standard',
+      roles: presetRoleConfigs(preset),
+      requirePlanApproval: false,
+    },
+    graphSnapshot,
+    specMd: '# 规格书',
+    tasksMd: '# 任务拆解',
+    reviews: [],
+    stages: [],
+    finalReportMd: '',
+    haltReason: null,
+    checkpointIds: [],
+    errorMessage: WORKFLOW_INTERRUPTED_MESSAGE,
+    createdAt: '2026-12-17T10:00:00.000Z',
+    updatedAt: '2026-12-17T10:01:00.000Z',
+  });
+  assert.ok(plan);
+  assert.deepEqual(plan.pending
+    .filter(item => item.id.startsWith('implementing-'))
+    .map(item => item.label), ['前端实现', '后端实现']);
+  assert.deepEqual(graphSnapshot.nodes.map(node => node.id),
+    ['n-plan', 'n-gate', 'n-fe', 'n-be', 'n-merge', 'n-review', 'n-done']);
+});
+
+test('三个步骤各用不同 Agent，审查失败由唯一统一实现 Worker 返工并重新验收', { timeout: 40_000 }, async t => {
+  const f = await fixture(t, { reviews: [failedReview, passedReview], writeFrontend: true });
+  const started = await f.launch('同时修改前后端接口，并完成联调');
+  assert.equal(started.graphSnapshot.id, 'unified-implementation');
+  const done = await f.latestRun(run => ['completed', 'halted', 'failed', 'cancelled'].includes(run.status)
+    && run.id === started.id);
+  assert.equal(done.status, 'completed', JSON.stringify(done));
+  assert.equal(done.round, 2);
+  assert.deepEqual(f.state.calls.map(item => item.role),
+    ['planner', 'unified', 'reviewer', 'unified', 'reviewer']);
+  assert.deepEqual(f.state.calls.map(item => item.modelId),
+    ['model-plan', 'model-unified', 'model-review', 'model-unified', 'model-review']);
+  assert.ok(done.stages
+    .filter(stage => stage.phase === 'implementing' || stage.phase === 'fixing')
+    .every(stage => stage.nodeId === 'n-unified'));
+  const tasks = await f.ok(f.sessionPath + '/tasks');
+  assert.equal(tasks.filter(task => task.role === 'unified').length, 2);
+  assert.equal(tasks.some(task => task.role === 'frontend' || task.role === 'backend'), false);
+  assert.equal(workflowDeliveryEvidence(done).state, 'ready');
+  const diagnosis = diagnoseWorkflowRun(done, { scenario: 'backend' });
+  assert.deepEqual(diagnosis.actualPath, diagnosis.expectedPath);
+});
+
+test('仅后端任务只派一个统一实现 Worker，不创建前端改动', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, { writeFrontend: false });
+  const started = await f.launch('仅修改后端接口');
+  const done = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(done.status, 'completed', JSON.stringify(done));
+  assert.equal(f.state.calls.filter(item => item.role === 'unified').length, 1);
+  assert.equal(existsSync(join(f.root, 'backend.txt')), true);
+  assert.equal(existsSync(join(f.root, 'frontend.txt')), false);
+  assert.deepEqual(readdirSync(f.root).filter(name => !name.startsWith('.')).sort(), ['backend.txt']);
+  assert.equal((await f.ok(f.sessionPath + '/tasks')).some(task => task.role === 'frontend' || task.role === 'backend'), false);
+});
+
+test('隔离工作树模式仍只创建一个统一实现工作树并合入实际改动', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, { useWorktree: true, writeFrontend: true });
+  const started = await f.launch('在隔离工作区完成前后端与联调改动');
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'completed', JSON.stringify(finished));
+  const tasks = (await f.ok(f.sessionPath + '/tasks')).filter(task => task.role !== 'planner' && task.role !== 'reviewer');
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0].role, 'unified');
+  assert.ok(tasks[0].worktreeBranch);
+  assert.equal(existsSync(join(f.root, 'frontend.txt')), true);
+  assert.equal(existsSync(join(f.root, 'backend.txt')), true);
+});
+
+test('审查验收未通过时，统一实现流程不会误报交付', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, { defaultReview: failedReview, maxReviewRounds: 1 });
+  const started = await f.launch('实现后接受验收');
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.equal(finished.haltReason, 'max_rounds_exceeded');
+  assert.equal(finished.reviews.at(-1)?.passed, false);
+  assert.notEqual(workflowDeliveryEvidence(finished).state, 'ready');
+  assert.equal(f.state.calls.filter(item => item.role === 'unified').length, 1);
+});
+
+test('手动选择旧模板后仍按前后端两个节点执行', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, { standard: true, writeFrontend: true });
+  const graph = await f.ok('/orchestration/graphs');
+  assert.equal(graph.activeGraphId, 'all-star');
+  assert.equal((await f.ok('/orchestration/profile')).implementationMode, 'standard');
+  const started = await f.launch('按旧模板分别实现前后端');
+  assert.deepEqual(started.graphSnapshot.nodes.map(node => node.id),
+    ['n-plan', 'n-gate', 'n-fe', 'n-be', 'n-merge', 'n-review', 'n-done']);
+  const done = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(done.status, 'completed', JSON.stringify(done));
+  assert.deepEqual(f.state.calls.map(item => item.role),
+    ['planner', 'frontend', 'backend', 'reviewer']);
+  const tasks = await f.ok(f.sessionPath + '/tasks');
+  assert.equal(tasks.filter(task => task.role === 'frontend').length, 1);
+  assert.equal(tasks.filter(task => task.role === 'backend').length, 1);
+  assert.equal(tasks.some(task => task.role === 'unified'), false);
+});
+
+test('统一实现失败自动重试，停止后继续以及手动重试都会回到新审查', { timeout: 65_000 }, async t => {
+  const failed = await fixture(t, { failFirstImplementation: true });
+  const failedStart = await failed.launch('验证实现失败后自动重试');
+  const recovered = await failed.latestRun(run => run.id === failedStart.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(recovered.status, 'completed', JSON.stringify(recovered));
+  assert.equal(failed.state.calls.filter(item => item.role === 'planner').length, 1);
+  assert.equal(failed.state.calls.filter(item => item.role === 'unified').length, 2);
+
+  const stopped = await fixture(t, { holdFirstImplementation: true });
+  const stoppedStart = await stopped.launch('验证停止后继续');
+  await stopped.latestRun(run => run.id === stoppedStart.id && run.stages.some(stage =>
+    stage.phase === 'implementing' && stage.status === 'running'));
+  await stopped.ok('/workflows/' + stoppedStart.id + '/abort', 'POST', {});
+  const cancelled = await stopped.latestRun(run => run.id === stoppedStart.id && run.status === 'cancelled');
+  assert.equal(cancelled.status, 'cancelled');
+  await stopped.ok('/workflows/' + stoppedStart.id + '/continue', 'POST', { extraRounds: 0 });
+  const continued = await stopped.latestRun(run => run.id === stoppedStart.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(continued.status, 'completed', JSON.stringify(continued));
+  assert.equal(stopped.state.calls.filter(item => item.role === 'unified').length, 2);
+  assert.equal(stopped.state.calls.filter(item => item.role === 'reviewer').length, 2);
+
+  const retried = await fixture(t);
+  const first = await retried.launch('验证手动重试后重新审查');
+  const firstDone = await retried.latestRun(run => run.id === first.id && run.status === 'completed');
+  assert.equal(firstDone.status, 'completed');
+  const beforeRetry = retried.state.calls.length;
+  await retried.ok('/workflows/' + first.id + '/stages/frontend/retry', 'POST', {});
+  const afterRetry = await retried.latestRun(run => run.id === first.id && run.status === 'halted');
+  assert.equal(afterRetry.reviews.length, 0);
+  assert.ok(afterRetry.reviewAttempts?.length >= 1);
+  await retried.ok('/workflows/' + first.id + '/continue', 'POST', { extraRounds: 0 });
+  const afterContinue = await retried.latestRun(run => run.id === first.id && run.status === 'completed');
+  assert.equal(afterContinue.status, 'completed');
+  assert.equal(retried.state.calls.slice(beforeRetry).filter(item => item.role).length, 2);
+  assert.equal(retried.state.calls.filter(item => item.role === 'unified').length, 2);
+  assert.equal(retried.state.calls.filter(item => item.role === 'reviewer').length, 2);
+});
