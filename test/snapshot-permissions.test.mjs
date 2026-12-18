@@ -162,3 +162,26 @@ test('进程掩码不会改变已有文件权限，新建文件仍遵守掩码',
     process.umask(previousUmask);
   }
 });
+
+test('普通快照撤销已删除文件时按原权限恢复', {
+  skip: process.platform === 'win32',
+}, t => {
+  const previousUmask = process.umask(0o022);
+  try {
+    const { root, session, snapshots } = fixture(t);
+    const path = join(root, 'deleted.txt');
+    writeFileSync(path, '原始\n');
+    chmodSync(path, 0o664);
+    const capture = snapshots.watchExternal(session.id, 'delete-turn', root, path);
+    rmSync(path);
+    const snapshot = capture();
+    assert.ok(snapshot?.id);
+
+    const result = snapshots.revert(snapshot.id, false);
+    assert.equal(result.reverted, true);
+    assert.equal(readFileSync(path, 'utf8'), '原始\n');
+    assert.equal(mode(path), 0o664);
+  } finally {
+    process.umask(previousUmask);
+  }
+});

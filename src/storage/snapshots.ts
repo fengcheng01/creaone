@@ -236,7 +236,7 @@ export class Snapshots {
       this.journal.prepare(sessionId, turnId, filePath, before, after, { id, json: JSON.stringify(row), checkpoint });
       this.store.transaction(() => {
         if (!checkpoint) this.insert(row);
-        replaceFile(path, after, check, version?.currentHash === '');
+        replaceFile(path, after, check, { exclusive: version?.currentHash === '' });
         changed = true;
         this.journal.finish(id, 'applied', checkpoint);
       });
@@ -403,14 +403,14 @@ export class Snapshots {
             if (!sameFileState(readFileState(checked, 20 * 1024 * 1024), plan.original)) {
               throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + plan.label);
             }
-            replaceFile(checked, plan.next);
+            replaceFile(checked, plan.next, undefined, { preserveMode: true });
             applied.push(path);
           }
         } catch (error) {
           for (const path of applied.reverse()) {
             const plan = plans.get(path)!;
             if (sameFileState(readFileState(resolvePath(path, true), 20 * 1024 * 1024), plan.next)) {
-              replaceFile(resolvePath(path, true), plan.original);
+              replaceFile(resolvePath(path, true), plan.original, undefined, { preserveMode: true });
             }
           }
           applied.length = 0;
@@ -421,7 +421,7 @@ export class Snapshots {
         for (const path of applied.reverse()) {
           const plan = plans.get(path)!;
           if (sameFileState(readFileState(resolvePath(path, true), 20 * 1024 * 1024), plan.next)) {
-            replaceFile(resolvePath(path, true), plan.original);
+            replaceFile(resolvePath(path, true), plan.original, undefined, { preserveMode: true });
           }
         }
         applied.length = 0;
@@ -473,7 +473,7 @@ export class Snapshots {
         for (const [path, plan] of plans) {
           const checked = resolvePath(path, true);
           if (!sameFileState(readFileState(checked, 20 * 1024 * 1024), plan.original)) throw conflict();
-          replaceFile(checked, plan.next);
+          replaceFile(checked, plan.next, undefined, { preserveMode: true });
           applied.push(checked);
         }
         for (const plan of plans.values()) {
@@ -485,7 +485,7 @@ export class Snapshots {
         const plan = plans.get(path)!;
         // 外部进程此时写入的新内容应保留。
         if (sameFileState(readFileState(resolvePath(path, true), 20 * 1024 * 1024), plan.next)) {
-          replaceFile(path, plan.original);
+          replaceFile(path, plan.original, undefined, { preserveMode: true });
         }
       }
       throw error;

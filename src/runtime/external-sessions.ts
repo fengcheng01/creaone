@@ -353,7 +353,8 @@ export class ExternalSessions implements ExternalSessionContinuity {
       if ([...expectedIds].some(id => !scannedIds.has(id))) {
         throw new ApiError(40901, '源会话已删除或截断了已导入历史，已停止续接；请保留本地历史并改从历史交接');
       }
-      const compare = (value: string) => value.replace(/\r\n?/gu, '\n').trim().replace(/\n+/gu, '');
+      const integrityContent = (value: string) => value.replace(/\r\n?/gu, '\n');
+      const mergeContent = (value: string) => integrityContent(value).trim().replace(/\n+/gu, '');
       const validateRecords = () => {
         if (!existing) return;
         const records = this.store.externalSessionMessageRecords(existing.sessionId);
@@ -369,8 +370,8 @@ export class ExternalSessions implements ExternalSessionContinuity {
             throw new ApiError(40901, '源会话已改写已导入历史，已停止续接；请保留本地历史并改从历史交接');
           }
           if (!record.content) continue;
-          const stored = compare(record.content);
-          const incoming = compare(current.content);
+          const stored = integrityContent(record.content);
+          const incoming = integrityContent(current.content);
           const same = stored === incoming;
           // 只允许明确的同 ID 前缀补全；把正文换成另一个前缀或无关内容仍是历史改写。
           const completion = !record.bodySynced && incoming.startsWith(stored);
@@ -449,16 +450,16 @@ export class ExternalSessions implements ExternalSessionContinuity {
             if (record.origin !== 'local' || record.bodySynced || record.eventId || record.content) continue;
             const sourceMessage = scanById.get(record.id);
             if (!sourceMessage) continue;
-            const sourceContent = compare(sourceMessage.content);
+            const sourceContent = mergeContent(sourceMessage.content);
             const candidate = localEvents.find(event => {
               if (mapped.has(event.id) || event.role !== sourceMessage.role) return false;
-              const localContent = compare(event.content);
+              const localContent = mergeContent(event.content);
               return localContent === sourceContent ||
                 (sourceMessage.role === 'assistant' && localContent.length > 0 &&
                   (sourceContent.startsWith(localContent) || localContent.startsWith(sourceContent)));
             });
             if (!candidate || !sourceContent) continue;
-            const localContent = compare(candidate.content);
+            const localContent = mergeContent(candidate.content);
             if (localContent.length > sourceContent.length && localContent.startsWith(sourceContent)) {
               // 本地正文比来源当前返回值完整。它可能是来源尚未写完的半段，
               // 不能把现有完整事件截短，也不能凭这份残缺回读推进版本。
@@ -484,7 +485,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
           const record = records.get(message.id);
           if (record?.bodySynced) continue;
           if (record?.eventId && record.content &&
-              compare(message.content).length < compare(record.content).length) continue;
+              mergeContent(message.content).length < mergeContent(record.content).length) continue;
           if (plannedIds.has(message.id)) continue;
           if (collectionClosed) {
             limited = true;

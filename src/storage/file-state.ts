@@ -37,16 +37,27 @@ export function readFileState(file: string, limit = maxFileBytes): FileState {
   }
 }
 
-export function replaceFile(path: string, next: FileState, check?: () => void, exclusive = false): void {
+export function replaceFile(
+  path: string,
+  next: FileState,
+  check?: () => void,
+  options: { exclusive?: boolean; preserveMode?: boolean } = {},
+): void {
   if (!next) {
     check?.();
     rmSync(path, { force: true });
     return;
   }
+  const { exclusive = false, preserveMode = false } = options;
   const staging = join(dirname(path), '.creaone-' + randomUUID() + '.tmp');
   try {
     writeFileSync(staging, next.bytes, { flag: 'wx', mode: next.mode, flush: true });
     check?.();
+    // 新文件的 mode 应继续遵循进程 umask。恢复已有快照或回滚旧文件时，
+    // 即使目标已被删除，也要精确恢复记录中的原权限。
+    if (process.platform !== 'win32' && (preserveMode || fileInfo(path)?.isFile())) {
+      chmodSync(staging, next.mode);
+    }
     if (exclusive) {
       // 发布完全写好的文件。即使在最后一次校验后出现同名目标，也不能替换。
       try { linkSync(staging, path); } catch (error) {
@@ -54,9 +65,6 @@ export function replaceFile(path: string, next: FileState, check?: () => void, e
         throw error;
       }
     } else {
-      // writeFileSync 的 mode 会先经过 umask。它适用于新建文件，但替换已有文件时必须
-      // 保留调用方明确给出的权限；否则 0664 在 umask 022 下会悄悄退化成 0644。
-      if (process.platform !== 'win32' && fileInfo(path)?.isFile()) chmodSync(staging, next.mode);
       renameSync(staging, path);
     }
   } finally {

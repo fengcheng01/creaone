@@ -417,6 +417,6 @@ test('找回只新建文件，校验后出现的同名文件也不会被替换',
   const { root, file } = fixture(t);
   const path = join(root, 'race.txt');
   assert.throws(() => replaceFile(path, { bytes: Buffer.from('new'), mode: 0o600 },
-    () => writeFileSync(path, 'keep me'), true), { code: 40901 });
+    () => writeFileSync(path, 'keep me'), { exclusive: true }), { code: 40901 });
   assert.equal(file('race.txt').stat.size, 7);
 });

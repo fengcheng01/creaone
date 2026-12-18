@@ -262,6 +262,38 @@ test('整轮回滚保留精确文件权限，并识别检查点后的单独 chmo
   }
 });
 
+test('整轮回滚恢复已删除文件时保留原权限', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const previousUmask = process.umask(0o022);
+  try {
+    const { root, session, repo, checkpoints } = await checkpointFixture(t, 'creaone-git-restore-deleted-');
+    const path = join(root, 'draft.txt');
+    chmodSync(path, 0o664);
+    const beforeMode = statSync(path).mode & 0o777;
+    const original = readFileSync(path, 'utf8');
+    const before = await checkpoints.captureBefore(session.id, 'restore-deleted', 'codex', repo);
+    rmSync(path);
+    const checkpoint = await checkpoints.captureAfter(before, repo, [], [{
+      filePath: 'draft.txt',
+      writes: [{
+        beforeHash: sha256(original),
+        afterHash: '',
+        beforeMode,
+        afterMode: null,
+      }],
+    }]);
+    assert.equal(checkpoint.files[0].ownership, 'confirmed');
+
+    const result = await checkpoints.revertTurn(session.id, 'restore-deleted', false);
+    assert.equal(result.reverted, true);
+    assert.equal(readFileSync(path, 'utf8'), original);
+    assert.equal(statSync(path).mode & 0o777, beforeMode);
+  } finally {
+    process.umask(previousUmask);
+  }
+});
+
 test('改动文件的差异预览按总耗时封顶，超出预算的文件保留增删统计并注明预览已省略', async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-git-preview-'));
   t.after(() => rmSync(home, { force: true, recursive: true }));

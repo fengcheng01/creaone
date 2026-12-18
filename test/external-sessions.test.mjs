@@ -800,6 +800,43 @@ test('源会话删除已导入历史时保留本地内容并拒绝静默续接',
   assert.equal(history.data.events.filter(event => event.payload.imported === true).length, 2);
 });
 
+test('来源历史只插入正文换行时拒绝续接，CRLF/LF 等价仍可同步', { timeout: 30000 }, async t => {
+  const messages = [
+    { id: 'm1', role: 'user', content: '第一行\n第二行', createdAt: '2026-12-16T08:01:00.000Z' },
+    { id: 'm2', role: 'assistant', content: '已经检查完成', createdAt: '2026-12-16T08:02:00.000Z' },
+  ];
+  const { cwd, source, request } = await fixture(t, messages);
+  const workspace = await request('/workspaces', 'POST', { name: '换行完整性项目', kind: 'coding', rootPath: cwd });
+  const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+  const imported = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(imported.code, 0, imported.message);
+
+  source.state.messages[0].content = '第一行\r\n第二行';
+  source.state.revision = 'revision-crlf';
+  const equivalent = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(equivalent.code, 0, equivalent.message);
+  assert.equal(equivalent.data.importedMessages, 0);
+
+  source.state.messages[0].content = '第一行\n\n第二行';
+  source.state.revision = 'revision-extra-line';
+  const rejected = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(rejected.code, 40901);
+  assert.match(rejected.message, /改写已导入历史/u);
+
+  const sent = await request(`/sessions/${imported.data.session.id}/messages`, 'POST', { content: '不应继续原线程' });
+  assert.equal(sent.code, 40901);
+  assert.equal(source.state.runCalls, 0);
+  const history = await request(`/sessions/${imported.data.session.id}/history`);
+  assert.equal(history.data.events.find(event =>
+    event.payload.importSource?.sourceItemId === 'm1')?.payload.content, '第一行\n第二行');
+});
+
 test('续接所需历史分页未完成时保持内置占位，源会话新增后重扫去重，补齐后再绑定原线程', { timeout: 30000 }, async t => {
   const messages = Array.from({ length: 2_001 }, (_, index) => ({
     id: `bulk-${index}`,

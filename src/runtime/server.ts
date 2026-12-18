@@ -1810,7 +1810,7 @@ export async function startRuntime({
       if (fileInfo(target)) throw new ApiError(40901, '所选文件已存在，请更换文件名');
       replaceFile(target, { bytes, mode: 0o600 }, () => {
         if (checked() !== target) throw new ApiError(40901, '目标目录已变化');
-      }, true);
+      }, { exclusive: true });
     },
     async saveDiffAs(sid, path, version, versionHash, currentHash, destination, base, sheet, query, fields, kinds) {
       const { workspaceId } = store.session(sid);
@@ -1833,7 +1833,7 @@ export async function startRuntime({
       if (fileInfo(target)) throw new ApiError(40901, '所选文件已存在，请更换文件名');
       replaceFile(target, { bytes: Buffer.from(result.csv, 'utf8'), mode: 0o600 }, () => {
         if (checked() !== target) throw new ApiError(40901, '目标目录已变化');
-      }, true);
+      }, { exclusive: true });
       return { truncated: result.truncated, rows: result.rows };
     },
     async saveWorkbookFilters(destination, presets) {

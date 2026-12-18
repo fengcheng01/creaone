@@ -246,7 +246,7 @@ function applyFile(path: string, state: FileState, created: Set<string>) {
       rmSync(temporary, { force: true });
     }
   } else {
-    replaceFile(path, state);
+    replaceFile(path, state, undefined, { preserveMode: true });
   }
 }
 
