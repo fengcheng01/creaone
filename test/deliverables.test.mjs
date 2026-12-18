@@ -93,24 +93,36 @@ test('回复只写裸文件名时按本会话记录定位子目录，同名冲�
     });
     assert.equal(direct.target, join(root, 'one', 'report.txt'));
     assert.equal(scans, 0);
-    assert.throws(() => file('missing/report.txt'), error =>
-      error?.code === 40901 && /多个同名文件/u.test(error.message));
+    assert.throws(() => file('missing/report.txt'), { code: 40401 });
     assert.throws(() => file('missing/unique.txt'), { code: 40401 });
   } finally {
     await jobs.close();
   }
 });
 
-test('带目录引用可按规范化路径和唯一文件名定位，Windows 分隔符与大小写不产生误判', async t => {
+test('带目录引用只按完整路径或唯一目录后缀定位，不误开其他目录的同名文件', async t => {
   const { root, home, store, file, id } = fixture(t);
   const nested = join(root, 'archive', 'Q40', '需求澄清与资料核对.md');
   mkdirSync(join(root, 'archive', 'Q40'), { recursive: true });
   writeFileSync(nested, '核对稿');
   const snapshots = new Snapshots(store, home);
   snapshots.write(id, 'nested', root, 'archive/Q40/需求澄清与资料核对.md', '核对稿');
+  mkdirSync(join(root, 'archive', 'Q39'), { recursive: true });
+  writeFileSync(join(root, 'archive', 'Q39', 'report.md'), 'Q39');
+  snapshots.write(id, 'q39', root, 'archive/Q39/report.md', 'Q39');
 
   assert.equal(file('archive/Q40/需求澄清与资料核对.md').target, nested);
   assert.equal(file('Q40/需求澄清与资料核对.md').target, nested);
+  assert.throws(() => file('Q40/report.md'), { code: 40401 });
+  mkdirSync(join(root, 'archive', 'Q40'), { recursive: true });
+  writeFileSync(join(root, 'archive', 'Q40', 'report.md'), 'Q40');
+  snapshots.write(id, 'q40', root, 'archive/Q40/report.md', 'Q40');
+  assert.equal(file('Q40/report.md').target, join(root, 'archive', 'Q40', 'report.md'));
+  mkdirSync(join(root, 'other', 'Q40'), { recursive: true });
+  writeFileSync(join(root, 'other', 'Q40', 'report.md'), 'other Q40');
+  snapshots.write(id, 'other-q40', root, 'other/Q40/report.md', 'other Q40');
+  assert.throws(() => file('Q40/report.md'), error =>
+    error?.code === 40901 && /多个同名文件/u.test(error.message));
 
   const jobs = new DatabaseJobs(home);
   try {
@@ -137,14 +149,24 @@ test('带目录引用可按规范化路径和唯一文件名定位，Windows 分
         { path: 'two\\report.txt' },
       ],
       limited: false,
-    }, 'old/report.txt', true),
+    }, 'archive\\Q39\\report.txt', true),
+    { status: 'missing' },
+  );
+  assert.deepEqual(
+    lookupSessionFile({
+      files: [
+        { path: 'first\\Q40\\report.md' },
+        { path: 'second\\Q40\\report.md' },
+      ],
+      limited: false,
+    }, 'q40/report.md', true),
     { status: 'ambiguous' },
   );
   assert.deepEqual(
     lookupSessionFile({
-      files: [{ path: 'one\\report.txt' }],
+      files: [{ path: 'archive\\Q40\\report.md' }],
       limited: true,
-    }, 'old/report.txt', true),
+    }, 'q40/report.md', true),
     { status: 'incomplete' },
   );
   assert.deepEqual(

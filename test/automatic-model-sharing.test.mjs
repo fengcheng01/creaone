@@ -8,6 +8,8 @@ import { createKeychain } from '../electron/keychain.ts';
 import {
   anthropicSseFromChatResponse,
   anthropicToChatCompletionRequest,
+  BoundedChatReasoningCache,
+  chatCompletionToAnthropic,
 } from '../src/runtime/anthropic-chat-bridge.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { SharedModelRouter } from '../src/runtime/shared-model-router.ts';
@@ -156,6 +158,215 @@ test('桥接兼容跨数据块拆开的 CRLF SSE 分隔符', async () => {
   }
   assert.match(translated, /跨块换行正常/u);
   assert.match(translated, /event: message_stop/u);
+});
+
+test('桥接把 Chat Completions 思考内容转换为 Anthropic thinking，并在工具回传时恢复', async () => {
+  const reasoning = '先确认需要读取文件，再决定工具参数。';
+  const converted = chatCompletionToAnthropic({
+    id: 'reasoning-non-stream',
+    choices: [{
+      message: {
+        role: 'assistant',
+        reasoning_content: reasoning,
+        content: null,
+        tool_calls: [{
+          id: 'call-non-stream', type: 'function',
+          function: { name: 'read_file', arguments: '{"path":"README.md"}' },
+        }],
+      },
+      finish_reason: 'tool_calls',
+    }],
+  }, 'deepseek-reasoner');
+  assert.deepEqual(converted.content[0], {
+    type: 'thinking', thinking: reasoning,
+    signature: 'creaone-chat-completions-reasoning-v1',
+  });
+  assert.equal(converted.content[1].type, 'tool_use');
+  const roundTrip = anthropicToChatCompletionRequest({
+    model: 'deepseek-reasoner',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '读取说明' }] },
+      { role: 'assistant', content: converted.content },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'call-non-stream', content: '读取完成' }],
+      },
+    ],
+  }, 'deepseek-reasoner');
+  assert.equal(roundTrip.messages[1].role, 'assistant');
+  assert.equal(roundTrip.messages[1].reasoning_content, reasoning);
+  assert.equal(roundTrip.messages[1].tool_calls[0].id, 'call-non-stream');
+  assert.equal(roundTrip.messages[2].role, 'tool');
+
+  const cache = new BoundedChatReasoningCache();
+  const streamedReasoning = '流式思考：下一步调用读取工具。';
+  const frames = [
+    `data: ${JSON.stringify({
+      id: 'reasoning-stream',
+      choices: [{ index: 0, delta: { reasoning_content: streamedReasoning }, finish_reason: null }],
+    })}`,
+    `data: ${JSON.stringify({
+      id: 'reasoning-stream',
+      choices: [{
+        index: 0,
+        delta: {
+          tool_calls: [{
+            index: 0, id: 'call-stream', type: 'function',
+            function: { name: 'read_file', arguments: '{"path":"package.json"}' },
+          }],
+        },
+        finish_reason: null,
+      }],
+    })}`,
+    `data: ${JSON.stringify({
+      id: 'reasoning-stream',
+      choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+    })}`,
+    'data: [DONE]',
+    '',
+  ].join('\n\n');
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(frames));
+      controller.close();
+    },
+  });
+  let translated = '';
+  for await (const frame of anthropicSseFromChatResponse(
+    new Response(stream, { headers: { 'content-type': 'text/event-stream' } }),
+    'deepseek-reasoner',
+    new AbortController().signal,
+    64 * 1024,
+    cache,
+  )) {
+    translated += frame;
+  }
+  assert.match(translated, /"type":"thinking_delta","thinking":"流式思考/u);
+  assert.match(translated, /"type":"signature_delta"/u);
+  assert.ok(translated.indexOf('"type":"thinking_delta"') < translated.indexOf('"type":"tool_use"'));
+
+  const fallback = anthropicToChatCompletionRequest({
+    model: 'deepseek-reasoner',
+    messages: [
+      { role: 'assistant', content: [{
+        type: 'tool_use', id: 'call-stream', name: 'read_file', input: { path: 'package.json' },
+      }] },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', tool_use_id: 'call-stream', content: '{"name":"creaone"}' }],
+      },
+    ],
+  }, 'deepseek-reasoner', cache);
+  assert.equal(fallback.messages[0].reasoning_content, streamedReasoning);
+});
+
+test('Claude 协议桥接在 DeepSeek 思考工具往返中回传 reasoning_content', async t => {
+  const requests = [];
+  const up = await upstream(async (request, response) => {
+    const body = await requestJson(request);
+    requests.push(body);
+    if (requests.length === 1) {
+      chatSse(response, [
+        {
+          index: 0,
+          delta: { reasoning_content: '需要先读取文件确认配置。' },
+          finish_reason: null,
+        },
+        {
+          index: 0,
+          delta: { tool_calls: [{
+            index: 0, id: 'call-deepseek-read', type: 'function',
+            function: { name: 'read_file', arguments: '{"path":"README.md"}' },
+          }] },
+          finish_reason: null,
+        },
+        { index: 0, delta: {}, finish_reason: 'tool_calls' },
+      ], { prompt_tokens: 40, completion_tokens: 12 });
+      return;
+    }
+    const assistant = body.messages.find(message => message.role === 'assistant');
+    if (!assistant?.reasoning_content) {
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        error: { message: 'Missing reasoning_content for assistant message in thinking mode' },
+      }));
+      return;
+    }
+    chatSse(response, [
+      { index: 0, delta: { content: '已读取说明。' }, finish_reason: null },
+      { index: 0, delta: {}, finish_reason: 'stop' },
+    ], { prompt_tokens: 55, completion_tokens: 6 });
+  });
+  const relay = await startLocalModelRelay();
+  t.after(async () => {
+    await relay.close();
+    await up.close();
+  });
+  const lease = relay.issue({
+    connectionId: 'deepseek', revision: 'r1',
+    protocol: 'anthropic-messages', upstreamProtocol: 'openai-chat-completions',
+    baseUrl: up.url, apiKey: 'sk-deepseek-reasoning', authMode: 'bearer',
+    modelId: 'deepseek-reasoner',
+  });
+  const headers = {
+    authorization: 'Bearer ' + lease.token,
+    'content-type': 'application/json',
+  };
+  const first = await fetch(lease.baseUrl + '/v1/messages', {
+    method: 'POST', headers,
+    body: JSON.stringify({
+      model: 'deepseek-reasoner', max_tokens: 128, stream: true,
+      tools: [{
+        name: 'read_file', description: '读取文件',
+        input_schema: { type: 'object', properties: { path: { type: 'string' } } },
+      }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: '读取说明' }] }],
+    }),
+  });
+  assert.equal(first.status, 200);
+  const firstBody = await first.text();
+  assert.match(firstBody, /event: content_block_delta/u);
+  assert.match(firstBody, /"type":"thinking_delta"/u);
+  assert.match(firstBody, /"type":"tool_use"/u);
+
+  const second = await fetch(lease.baseUrl + '/v1/messages', {
+    method: 'POST', headers,
+    body: JSON.stringify({
+      model: 'deepseek-reasoner', max_tokens: 128, stream: true,
+      tools: [{
+        name: 'read_file', description: '读取文件',
+        input_schema: { type: 'object', properties: { path: { type: 'string' } } },
+      }],
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '读取说明' }] },
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: 'thinking', thinking: '需要先读取文件确认配置。',
+              signature: 'creaone-chat-completions-reasoning-v1',
+            },
+            {
+              type: 'tool_use', id: 'call-deepseek-read', name: 'read_file',
+              input: { path: 'README.md' },
+            },
+          ],
+        },
+        {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'call-deepseek-read', content: '读取完成' }],
+        },
+      ],
+    }),
+  });
+  assert.equal(second.status, 200);
+  assert.match(await second.text(), /已读取说明/u);
+  assert.equal(requests.length, 2);
+  const assistant = requests[1].messages.find(message => message.role === 'assistant');
+  assert.equal(assistant.reasoning_content, '需要先读取文件确认配置。');
+  assert.equal(assistant.tool_calls[0].id, 'call-deepseek-read');
+  assert.equal(requests[1].messages.at(-1).role, 'tool');
+  relay.revoke(lease.id);
 });
 
 test('自动连接通过 Claude 协议测试并完成 Chat Completions 流式工具往返', async t => {

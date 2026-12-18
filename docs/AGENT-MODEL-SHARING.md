@@ -19,7 +19,7 @@ Claude Code 和 Codex 默认继续读取各自的原生配置。用户在 **设�
 | Codex | OpenAI | 自动使用 OpenAI Responses |
 | Codex | 其他协议 | 需在「高级兼容连接」中明确提供 Responses 地址；Chat Completions 不会冒充 Responses |
 
-协议转换覆盖 Claude Code 常用的系统提示、用户和助手文本、图片、工具定义、工具调用增量、工具结果回传、流式结束原因与 Token 用量。`count_tokens` 由宿主按请求体估算，不会向只支持 Chat Completions 的上游发送不兼容请求。
+协议转换覆盖 Claude Code 常用的系统提示、用户和助手文本、图片、工具定义、工具调用增量、工具结果回传、流式结束原因与 Token 用量。Chat Completions 响应里的 `reasoning_content` 会转换为 Anthropic `thinking` 块，Claude Code 在下一轮工具请求中回传后重新写入 `reasoning_content`。本机票据内还会按工具调用 ID 暂存思考内容作为兜底，票据撤销时一起释放，不写入日志或导出。`count_tokens` 由宿主按请求体估算，不会向只支持 Chat Completions 的上游发送不兼容请求。
 
 Anthropic 服务端工具、文档块和未知内容块不会伪造为 Chat Completions 能力。需要这些能力时仍应选择原生 Anthropic 协议；转换暂不支持的内容会明确报错，不会把压缩包或二进制内容当正文发送。
 
@@ -37,4 +37,4 @@ Anthropic 服务端工具、文档块和未知内容块不会伪造为 Chat Comp
 - 原生配置、CC Switch 自动刷新和正在执行的原生轮次不受 CreaOne 共享模型配置影响。
 - Magpie 的探测、同步和内置模型路由保持原方式。只有用户在模型菜单中明确选择某个 CreaOne 模型时才会经过本机共享模型票据。
 - ACP 引擎暂不自动接入共享模型连接。
-- 协议兼容性由真实流式运行和连接测试共同验证。第三方供应商对图片、工具调用、工具选择、思考字段或 `stream_options` 的支持存在差异，遇到不支持的参数时应以该供应商的协议能力为准。
+- 协议兼容性由真实流式运行和连接测试共同验证。Claude Code 的 Chat Completions 桥接会保留 DeepSeek 思考模式所需的 `reasoning_content`；其他第三方供应商对图片、工具调用、工具选择或其他思考字段的支持仍有差异，遇到不支持的参数时应以该供应商的协议能力为准。

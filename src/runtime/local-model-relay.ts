@@ -3,8 +3,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net';
 import type { AgentModelAuthMode, AgentModelProtocol } from '../shared/contract.ts';
 import {
-  anthropicSseFromChatResponse, anthropicToChatCompletionRequest, chatCompletionToAnthropic,
-  estimateAnthropicInputTokens, ModelProtocolBridgeError,
+  anthropicSseFromChatResponse, anthropicToChatCompletionRequest, BoundedChatReasoningCache,
+  chatCompletionToAnthropic, estimateAnthropicInputTokens, ModelProtocolBridgeError,
 } from './anthropic-chat-bridge.ts';
 
 const maxRequestBytes = 16 * 1024 * 1024;
@@ -49,6 +49,7 @@ type Grant = Omit<RelayGrantInput, 'upstreamProtocol'> & {
   requests: number;
   activeRequests: number;
   controllers: Set<AbortController>;
+  reasoningCache: BoundedChatReasoningCache;
 };
 
 function sendError(response: ServerResponse, status: number, code: string, message: string) {
@@ -217,7 +218,7 @@ async function forwardAnthropicToChat(
   }
   let chatBody: Record<string, unknown>;
   try {
-    chatBody = anthropicToChatCompletionRequest(parsedBody, grant.modelId);
+    chatBody = anthropicToChatCompletionRequest(parsedBody, grant.modelId, grant.reasoningCache);
   } catch (error) {
     if (error instanceof ModelProtocolBridgeError) {
       sendAnthropicError(response, error.status, error.message, error.type);
@@ -267,7 +268,9 @@ async function forwardAnthropicToChat(
         return;
       }
       let translated: Record<string, unknown>;
-      try { translated = chatCompletionToAnthropic(parsed, grant.modelId); } catch (error) {
+      try {
+        translated = chatCompletionToAnthropic(parsed, grant.modelId, grant.reasoningCache);
+      } catch (error) {
         sendAnthropicError(
           response, error instanceof ModelProtocolBridgeError ? error.status : 502,
           error instanceof Error ? safeErrorMessage(error.message, grant.apiKey) : '模型服务响应转换失败',
@@ -285,7 +288,7 @@ async function forwardAnthropicToChat(
     response.flushHeaders();
     try {
       await writeResponseBody(response, anthropicSseFromChatResponse(
-        upstream, grant.modelId, controller.signal, maxResponseBytes,
+        upstream, grant.modelId, controller.signal, maxResponseBytes, grant.reasoningCache,
       ));
       response.end();
     } catch (error) {
@@ -489,6 +492,7 @@ export async function startLocalModelRelay(): Promise<LocalModelRelay> {
       grants.set(id, {
         ...input, upstreamProtocol,
         lease, expiresAt, requests: 0, activeRequests: 0, controllers: new Set(),
+        reasoningCache: new BoundedChatReasoningCache(),
         tokenHash: Buffer.from(randomUUID()), // replaced immediately below so the raw token is never retained
       });
       const grant = grants.get(id)!;

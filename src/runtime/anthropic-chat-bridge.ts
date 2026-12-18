@@ -2,6 +2,44 @@ import { randomUUID } from 'node:crypto';
 
 type JsonObject = Record<string, unknown>;
 
+const chatReasoningSignature = 'creaone-chat-completions-reasoning-v1';
+const maxReasoningCacheEntries = 128;
+const maxReasoningCacheCharacters = 2_000_000;
+
+/**
+ * 在当前本机模型票据内保留上游返回的思考内容。正常往返依赖 Anthropic thinking 块；
+ * 这份映射只作为 Claude Code 未回传 thinking 块时的兜底，票据撤销后随授权一起释放。
+ */
+export class BoundedChatReasoningCache {
+  private readonly entries = new Map<string, { value: string; characters: number }>();
+  private characters = 0;
+
+  remember(toolCallIds: readonly string[], reasoning: string) {
+    if (!reasoning || reasoning.length > maxReasoningCacheCharacters) return;
+    const ids = [...new Set(toolCallIds.filter(Boolean))];
+    const missing = ids.filter(id => !this.entries.has(id));
+    if (!missing.length) return;
+    const added = missing.length * reasoning.length;
+    if (this.entries.size + missing.length > maxReasoningCacheEntries ||
+        this.characters + added > maxReasoningCacheCharacters) return;
+    for (const id of missing) {
+      this.entries.set(id, { value: reasoning, characters: reasoning.length });
+    }
+    this.characters += added;
+  }
+
+  recall(toolCallIds: readonly string[]) {
+    let reasoning: string | undefined;
+    for (const id of toolCallIds) {
+      const value = this.entries.get(id)?.value;
+      if (!value) continue;
+      if (reasoning !== undefined && reasoning !== value) return undefined;
+      reasoning = value;
+    }
+    return reasoning;
+  }
+}
+
 export class ModelProtocolBridgeError extends Error {
   readonly status: number;
   readonly type: string;
@@ -90,6 +128,7 @@ function toolResultText(content: unknown) {
 type ChatMessage = {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content?: string | JsonObject[] | null;
+  reasoning_content?: string;
   tool_calls?: JsonObject[];
   tool_call_id?: string;
 };
@@ -111,7 +150,11 @@ function userChatContent(blocks: JsonObject[]): string | JsonObject[] {
   return parts;
 }
 
-function appendAnthropicMessage(target: ChatMessage[], raw: unknown) {
+function appendAnthropicMessage(
+  target: ChatMessage[],
+  raw: unknown,
+  reasoningCache?: BoundedChatReasoningCache,
+) {
   const message = object(raw);
   if (!message) throw new ModelProtocolBridgeError('Claude Code 请求消息格式无效');
   const role = message.role;
@@ -143,6 +186,7 @@ function appendAnthropicMessage(target: ChatMessage[], raw: unknown) {
   }
   if (role === 'assistant') {
     const text: string[] = [];
+    const reasoning: string[] = [];
     const toolCalls: JsonObject[] = [];
     for (const block of blocks) {
       if (block.type === 'text') text.push(string(block.text));
@@ -153,13 +197,21 @@ function appendAnthropicMessage(target: ChatMessage[], raw: unknown) {
         toolCalls.push({
           id, type: 'function', function: { name, arguments: JSON.stringify(block.input ?? {}) },
         });
+      } else if (block.type === 'thinking') {
+        const thinking = string(block.thinking);
+        if (thinking) reasoning.push(thinking);
       } else if (block.type !== 'thinking' && block.type !== 'redacted_thinking') {
         throw new ModelProtocolBridgeError(`协议转换暂不支持助手内容块「${String(block.type || '未知')}」`);
       }
     }
     if (!text.length && !toolCalls.length) return;
+    const toolCallIds = toolCalls.map(call => string(call.id));
+    let reasoningContent = reasoning.join('');
+    if (reasoningContent) reasoningCache?.remember(toolCallIds, reasoningContent);
+    else reasoningContent = reasoningCache?.recall(toolCallIds) ?? '';
     target.push({
       role: 'assistant', content: text.length ? text.join('\n') : null,
+      ...(reasoningContent ? { reasoning_content: reasoningContent } : {}),
       ...(toolCalls.length ? { tool_calls: toolCalls } : {}),
     });
     return;
@@ -223,14 +275,18 @@ function translateToolChoice(value: unknown, available: Set<string>) {
 }
 
 /** 把 Claude Code 的 Anthropic Messages 请求转换为供应商可执行的 Chat Completions 请求。 */
-export function anthropicToChatCompletionRequest(input: unknown, modelId: string): JsonObject {
+export function anthropicToChatCompletionRequest(
+  input: unknown,
+  modelId: string,
+  reasoningCache?: BoundedChatReasoningCache,
+): JsonObject {
   const body = object(input);
   if (!body) throw new ModelProtocolBridgeError('Claude Code 请求正文无效');
   if (!Array.isArray(body.messages)) throw new ModelProtocolBridgeError('Claude Code 请求缺少 messages');
   const messages: ChatMessage[] = [];
   const system = textFromAnthropicSystem(body.system);
   if (system) messages.push({ role: 'system', content: system });
-  for (const message of body.messages) appendAnthropicMessage(messages, message);
+  for (const message of body.messages) appendAnthropicMessage(messages, message, reasoningCache);
   // Chat Completions 供应商普遍要求 system 位于对话开头。Claude Code 会把动态系统提示
   // 放在消息序列中，这里按原顺序并入同一条 system，避免不兼容的“user 后再出现 system”。
   const systemParts = messages.flatMap(message => message.role === 'system' && typeof message.content === 'string'
@@ -305,7 +361,11 @@ function responseContent(value: unknown) {
 }
 
 /** 把非流式 Chat Completions 响应转换为 Anthropic Messages。 */
-export function chatCompletionToAnthropic(input: unknown, modelId: string): JsonObject {
+export function chatCompletionToAnthropic(
+  input: unknown,
+  modelId: string,
+  reasoningCache?: BoundedChatReasoningCache,
+): JsonObject {
   const body = object(input);
   if (!body) throw new ModelProtocolBridgeError('模型服务返回了无效响应', 502, 'api_error');
   if (body.error) throw chatError(body.error);
@@ -314,21 +374,29 @@ export function chatCompletionToAnthropic(input: unknown, modelId: string): Json
   const message = object(choice?.message);
   if (!choice || !message) throw new ModelProtocolBridgeError('模型服务响应缺少 choices[0].message', 502, 'api_error');
   const content: JsonObject[] = [];
+  const reasoning = string(message.reasoning_content);
+  if (reasoning) {
+    content.push({ type: 'thinking', thinking: reasoning, signature: chatReasoningSignature });
+  }
   const text = responseContent(message.content);
   if (text) content.push({ type: 'text', text });
   const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  const toolCallIds: string[] = [];
   for (const raw of toolCalls) {
     const call = object(raw);
     const fn = object(call?.function);
     const name = string(fn?.name);
     if (!call || !fn || !name) throw new ModelProtocolBridgeError('模型服务返回了不完整的工具调用', 502, 'api_error');
+    const id = string(call.id) || `toolu_${randomUUID()}`;
+    toolCallIds.push(id);
     content.push({
       type: 'tool_use',
-      id: string(call.id) || `toolu_${randomUUID()}`,
+      id,
       name,
       input: toolInput(fn.arguments),
     });
   }
+  if (reasoning) reasoningCache?.remember(toolCallIds, reasoning);
   if (!content.length) content.push({ type: 'text', text: '' });
   return {
     id: typeof body.id === 'string' && body.id ? body.id : `msg_${randomUUID()}`,
@@ -367,7 +435,20 @@ function anthropicSseFromMessage(message: JsonObject) {
   }));
   content.forEach((raw, index) => {
     const block = object(raw) ?? {};
-    if (block.type === 'tool_use') {
+    if (block.type === 'thinking') {
+      frames.push(sseFrame('content_block_start', {
+        type: 'content_block_start', index,
+        content_block: { type: 'thinking', thinking: '', signature: '' },
+      }));
+      frames.push(sseFrame('content_block_delta', {
+        type: 'content_block_delta', index,
+        delta: { type: 'thinking_delta', thinking: string(block.thinking) },
+      }));
+      frames.push(sseFrame('content_block_delta', {
+        type: 'content_block_delta', index,
+        delta: { type: 'signature_delta', signature: string(block.signature) || chatReasoningSignature },
+      }));
+    } else if (block.type === 'tool_use') {
       frames.push(sseFrame('content_block_start', {
         type: 'content_block_start', index,
         content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} },
@@ -411,7 +492,11 @@ type ToolState = {
 
 /** 把 Chat Completions SSE 逐块转换为 Claude Code 使用的 Anthropic Messages SSE。 */
 export async function* anthropicSseFromChatResponse(
-  response: Response, modelId: string, signal: AbortSignal, maxResponseBytes: number,
+  response: Response,
+  modelId: string,
+  signal: AbortSignal,
+  maxResponseBytes: number,
+  reasoningCache?: BoundedChatReasoningCache,
 ): AsyncGenerator<string> {
   signal.throwIfAborted();
   const contentType = response.headers.get('content-type') || '';
@@ -424,7 +509,9 @@ export async function* anthropicSseFromChatResponse(
     try { parsed = JSON.parse(text); } catch {
       throw new ModelProtocolBridgeError('模型服务返回了无法解析的响应', 502, 'api_error');
     }
-    for (const frame of anthropicSseFromMessage(chatCompletionToAnthropic(parsed, modelId))) yield frame;
+    for (const frame of anthropicSseFromMessage(
+      chatCompletionToAnthropic(parsed, modelId, reasoningCache),
+    )) yield frame;
     return;
   }
   const reader = response.body?.getReader();
@@ -436,6 +523,8 @@ export async function* anthropicSseFromChatResponse(
   let finish: unknown;
   let usage: unknown;
   let nextBlockIndex = 0;
+  let reasoningBlock: number | undefined;
+  let reasoningText = '';
   let textBlock: number | undefined;
   const tools = new Map<number, ToolState>();
   const openedTools: ToolState[] = [];
@@ -455,17 +544,31 @@ export async function* anthropicSseFromChatResponse(
       },
     });
   };
+  const closeReasoning = () => {
+    if (reasoningBlock === undefined) return [];
+    const frames = [
+      sseFrame('content_block_delta', {
+        type: 'content_block_delta', index: reasoningBlock,
+        delta: { type: 'signature_delta', signature: chatReasoningSignature },
+      }),
+      sseFrame('content_block_stop', { type: 'content_block_stop', index: reasoningBlock }),
+    ];
+    reasoningBlock = undefined;
+    return frames;
+  };
   const startTool = (state: ToolState) => {
     if (state.started || !state.name) return [];
+    const frames = closeReasoning();
     if (textBlock !== undefined) {
-      const frames = [sseFrame('content_block_stop', { type: 'content_block_stop', index: textBlock })];
+      frames.push(sseFrame('content_block_stop', { type: 'content_block_stop', index: textBlock }));
       textBlock = undefined;
       const blockIndex = nextBlockIndex++;
       state.blockIndex = blockIndex;
       state.started = true;
+      state.id ||= `toolu_${randomUUID()}`;
       frames.push(sseFrame('content_block_start', {
         type: 'content_block_start', index: blockIndex,
-        content_block: { type: 'tool_use', id: state.id || `toolu_${randomUUID()}`, name: state.name, input: {} },
+        content_block: { type: 'tool_use', id: state.id, name: state.name, input: {} },
       }));
       for (const argumentsText of state.pendingArguments) {
         if (argumentsText) frames.push(sseFrame('content_block_delta', {
@@ -480,10 +583,11 @@ export async function* anthropicSseFromChatResponse(
     const blockIndex = nextBlockIndex++;
     state.blockIndex = blockIndex;
     state.started = true;
-    const frames = [sseFrame('content_block_start', {
+    state.id ||= `toolu_${randomUUID()}`;
+    frames.push(sseFrame('content_block_start', {
       type: 'content_block_start', index: blockIndex,
-      content_block: { type: 'tool_use', id: state.id || `toolu_${randomUUID()}`, name: state.name, input: {} },
-    })];
+      content_block: { type: 'tool_use', id: state.id, name: state.name, input: {} },
+    }));
     for (const argumentsText of state.pendingArguments) {
       if (argumentsText) frames.push(sseFrame('content_block_delta', {
         type: 'content_block_delta', index: blockIndex,
@@ -514,8 +618,28 @@ export async function* anthropicSseFromChatResponse(
     if (!choice) return frames;
     if (choice.finish_reason !== undefined && choice.finish_reason !== null) finish = choice.finish_reason;
     const delta = object(choice.delta) ?? {};
+    const reasoningDelta = string(delta.reasoning_content);
+    if (reasoningDelta && (reasoningBlock !== undefined || !openedTools.length)) {
+      if (reasoningBlock === undefined) {
+        if (textBlock !== undefined) {
+          frames.push(sseFrame('content_block_stop', { type: 'content_block_stop', index: textBlock }));
+          textBlock = undefined;
+        }
+        reasoningBlock = nextBlockIndex++;
+        frames.push(sseFrame('content_block_start', {
+          type: 'content_block_start', index: reasoningBlock,
+          content_block: { type: 'thinking', thinking: '', signature: '' },
+        }));
+      }
+      reasoningText += reasoningDelta;
+      frames.push(sseFrame('content_block_delta', {
+        type: 'content_block_delta', index: reasoningBlock,
+        delta: { type: 'thinking_delta', thinking: reasoningDelta },
+      }));
+    }
     const contentDelta = responseContent(delta.content);
     if (contentDelta) {
+      frames.push(...closeReasoning());
       if (textBlock === undefined) {
         textBlock = nextBlockIndex++;
         frames.push(sseFrame('content_block_start', {
@@ -599,6 +723,7 @@ export async function* anthropicSseFromChatResponse(
         for (const frame of startTool(state)) yield frame;
       }
     }
+    yield* closeReasoning();
     if (textBlock !== undefined) {
       yield sseFrame('content_block_stop', { type: 'content_block_stop', index: textBlock });
       textBlock = undefined;
@@ -607,6 +732,12 @@ export async function* anthropicSseFromChatResponse(
       if (state.blockIndex !== undefined) {
         yield sseFrame('content_block_stop', { type: 'content_block_stop', index: state.blockIndex });
       }
+    }
+    if (reasoningText && reasoningCache) {
+      reasoningCache.remember(
+        [...tools.values()].flatMap(state => state.id ? [state.id] : []),
+        reasoningText,
+      );
     }
     const finalUsage = usageFromChat(usage);
     yield sseFrame('message_delta', {

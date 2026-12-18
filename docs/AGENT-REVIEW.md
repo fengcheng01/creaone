@@ -1814,3 +1814,13 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 使用真实 Claude Code `2.1.337`、本机模拟 Chat Completions 上游和临时配置目录验证了应用真实适配器路径：普通文本回合与一次真实 `Read` 工具调用均完成，工具结果能够回到桥接后的第二轮并得到最终回答。验证没有调用真实 MiMo、DeepSeek 或其他云账号。Windows 行为使用跨平台路径语义与模拟 Windows 大小写规则验证，没有进行 Windows 桌面实机验收。
 
 后端全量 `760` 项中 `756` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `302` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 阅读器校验、运行时冒烟与差异检查均通过。
+
+## 2026-12-18 精确目录后缀产物定位与 DeepSeek 思考工具往返
+
+- [产物查找](../src/storage/session-file-lookup.ts)此前把带目录引用在完整路径未命中后继续降级为任意同名文件，导致 `Q40/report.md` 可能打开 `archive/Q39/report.md`。现在先匹配规范化完整路径；只有输入是不含目录的裸文件名时，才在完整清单中按唯一文件名回退。带目录引用只接受完整路径或按路径分段匹配的唯一目录后缀，例如 `Q40/report.md` 可匹配 `archive/Q40/report.md`，不能匹配 `archive/Q39/report.md`。多个目录后缀命中返回歧义；截断清单只接受精确路径，目录后缀或裸文件名候选都返回清单不完整。主线程返回后的会话、工作区和链接安全校验保持不变。
+- [协议桥接](../src/runtime/anthropic-chat-bridge.ts)现在把 Chat Completions 非流式 `message.reasoning_content` 和流式 `delta.reasoning_content` 转换为 Anthropic `thinking` 内容块，并在 Claude Code 下一轮请求回传 `thinking` 块时重新写入 `reasoning_content`。流式转换会先完成 `thinking_delta`、签名增量与块结束，再开始正文或工具调用，工具结果回传不会被丢弃。思考内容不写入日志、错误摘要或导出。
+- [本机模型票据](../src/runtime/local-model-relay.ts)内增加按工具调用 ID 暂存的思考内容兜底，覆盖 Claude Code 未回传 thinking 块的情况。缓存只在当前短期票据内存在，最多 128 个工具调用、总共 200 万字符，值超限时跳过缓存而不截断；轮次结束、取消或票据撤销时随授权一起释放。
+- [产物回归](../test/deliverables.test.mjs)覆盖只存在 `archive/Q39/report.md` 时查询 `Q40/report.md` 返回不存在、存在 `archive/Q40/report.md` 时只打开该文件、两个目录后缀同时命中返回歧义、截断清单只接受精确路径，以及原有裸文件名、Windows 分隔符和大小写行为。
+- [桥接回归](../test/automatic-model-sharing.test.mjs)覆盖非流式与流式思考块往返、工具调用后缺失 thinking 块时的票据缓存恢复，以及模拟 DeepSeek 上游在第二轮缺少 `reasoning_content` 时返回 `400` 的完整失败门槛。另使用真实 Claude Code `2.1.337` 和本机模拟 Chat Completions 上游完成一次真实 `Read` 工具往返：第二次请求收到原始 `reasoning_content`，最终回复成功。再用新的模型票据重新打开同一 Claude 会话时，历史工具助手消息仍携带原始 `reasoning_content`。
+
+后端全量 `762` 项中 `758` 项通过、`4` 项 Windows 专用用例在 macOS 跳过；前端 `302` 项全部通过。Lint、前后端类型检查、生产构建、SQLite 阅读器校验、运行时冒烟与 `git diff --check` 均通过。本轮没有调用真实 DeepSeek 或其他云账号，也没有进行 Windows 桌面安装包实机验收；真实 Claude Code 验证使用本机模拟上游，不代表真实供应商的账号、限流或协议差异已经全部覆盖。
