@@ -1,5 +1,6 @@
 import type {
-  Input, TurnInputOperation, TurnInputOperationKind, TurnInputOperationState, TurnInputReasonCode, TurnInputSnapshot,
+  GuidanceResult, Input, TurnInputOperation, TurnInputOperationKind, TurnInputOperationState, TurnInputReasonCode,
+  TurnInputSnapshot,
 } from "../../../src/shared/contract.ts";
 
 /** 与运行时契约中的未了结状态保持一致；渲染层只能以 `import type` 引用契约，故在此重复列出。 */
@@ -92,6 +93,37 @@ export function turnInputStatus(operation: TurnInputOperation, snapshot: TurnInp
     default:
       return { title: "处理中" };
   }
+}
+
+/**
+ * 重试命中原记录时，原请求的正文是否已无处可取：内置引导看队列里是否还留着那条指令，
+ * 实时引导看记录是否还保留原文（用户确认结果后正文会清除）。取不到时把原文放回输入框。
+ */
+export function replayedGuidanceOriginalLost(result: GuidanceResult, requestId: string, now = Date.now()): boolean {
+  const operation = result.operation;
+  if (!result.replayed || !operation) return false;
+  if (operation.state !== "missed" && operation.state !== "uncertain") return false;
+  if (operation.channel === "step") return !result.queue?.items.some((item) => item.id === requestId);
+  // 实时引导的原文靠状态条的「放回输入框」取回：用户确认后正文清除，或提示已过展示时限，状态条都不再提供。
+  const settledAt = Date.parse(operation.updatedAt);
+  return !operation.content || !Number.isFinite(settledAt) || now - settledAt >= SETTLED_NOTICE_MS;
+}
+
+/** 重试命中原记录时的提示：如实说明原结果，并说明本次没有重复发送。 */
+export function replayedGuidanceNotice(operation: TurnInputOperation, restored: boolean): string {
+  if (operation.state === "delivered") return "这条引导之前已送达，本次没有重复发送";
+  if (operation.state === "missed") {
+    if (restored) return "这条引导之前没有送达，本次没有重复加入；原文已放回输入框，可以编辑后重新引导";
+    return operation.channel === "step"
+      ? "这条引导之前没有送达，仍保留在队列中，可以转为排队或撤回；本次没有重复加入"
+      : "这条引导之前没有送达，原文可在上方提示中取回；本次没有重复发送";
+  }
+  if (operation.state === "uncertain") {
+    return restored
+      ? "无法确认这条引导之前是否送达，本次没有重复发送；原文已放回输入框，请先查看本轮回复"
+      : "无法确认这条引导之前是否送达，请查看本轮回复；本次没有重复发送";
+  }
+  return "这条引导之前已提交，仍在等待送达；本次没有重复发送";
 }
 
 /** 每种状态下允许的处理；与运行时 resolve 的来源状态一致。引导被引擎受理后不能撤回。 */

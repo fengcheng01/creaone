@@ -12,6 +12,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   pendingStopAndSend,
+  replayedGuidanceNotice,
+  replayedGuidanceOriginalLost,
   resolveStopAndSendGate,
   turnInputActionLabel,
   turnInputActions,
@@ -223,6 +225,35 @@ test("引导带请求标识并要求不降级；引导按钮以运行时给出�
   // 引擎读到引导后断开：不当作被拒绝，提示核对，原文留在状态条。
   assert.match(guide, /steered\?\.state === "uncertain"[\s\S]{0,200}无法确认这条引导是否已送达/u);
   assert.match(guide, /activeHarness === "creaone-native"[\s\S]{0,120}已安排引导当前轮次/u);
+  // 重试命中原记录时不按「已安排引导」提示，由 sendGuidance 如实说明原结果。
+  assert.match(guide, /if \(result && !result\.replayed\) \{/u);
+  assert.match(body, /if \(result\.replayed && result\.operation\) \{[\s\S]{0,260}replayedGuidanceNotice\(result\.operation, lost\), "info"\)/u);
+});
+
+test("重试命中原记录：原文已无处可取时放回输入框，否则指向仍在展示它的位置", () => {
+  const record = (overrides) => ({ requestId: "req-1", sessionId: "session-1", kind: "guidance", targetTurnId: "turn-old",
+    state: "missed", revision: 3, queueRevision: 4, createdAt: at(60), updatedAt: at(30), ...overrides });
+  const queue = (ids) => ({ sessionId: "session-1", revision: 4, paused: null,
+    items: ids.map((id) => ({ id, kind: "message", input: { content: "只列名称" } })) });
+  const result = (operation, ids = [], replayed = true) =>
+    ({ sessionId: "session-1", turnId: "turn-old", mode: "live", operation, queue: queue(ids), ...(replayed ? { replayed: true } : {}) });
+  // 撤回并确认后：记录已无正文，队列条也已移除，原文只能回到输入框。
+  assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "step", content: undefined })), "req-1"), true);
+  // 内置引导未送达且队列条仍在：从队列处理，不放回输入框，避免重复。
+  assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "step" }), ["req-1"]), "req-1"), false);
+  // 实时引导：记录仍带原文且提示还在展示时限内时由状态条提供「放回输入框」。
+  assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "steer", content: "只列名称" })), "req-1", NOW), false);
+  // 确认后正文清除，或提示已过展示时限（状态条不再显示）时，同样放回输入框。
+  assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "steer", content: undefined, state: "uncertain" })), "req-1", NOW), true);
+  assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "steer", content: "只列名称", updatedAt: at(3600) })), "req-1", NOW), true);
+  // 已送达或不是重试：没有需要取回的原文。
+  assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "steer", state: "delivered", content: undefined })), "req-1", NOW), false);
+  assert.equal(replayedGuidanceOriginalLost(result(record({ channel: "steer" }), [], false), "req-1", NOW), false);
+  assert.match(replayedGuidanceNotice(record({ channel: "step", content: undefined }), true), /没有重复加入；原文已放回输入框/u);
+  assert.match(replayedGuidanceNotice(record({ channel: "step" }), false), /仍保留在队列中/u);
+  assert.match(replayedGuidanceNotice(record({ channel: "steer" }), false), /上方提示中取回/u);
+  assert.match(replayedGuidanceNotice(record({ channel: "steer", state: "uncertain" }), false), /请查看本轮回复；本次没有重复发送/u);
+  assert.match(replayedGuidanceNotice(record({ state: "delivered", content: undefined }), false), /之前已送达，本次没有重复发送/u);
 });
 
 test("轮次能力与操作变化都有订阅，重连与回到窗口时重新读取；未了结时原队列不能继续", () => {

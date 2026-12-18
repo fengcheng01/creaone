@@ -380,11 +380,19 @@ test('重启对账覆盖停止、收尾与启动中的记录，其他状态与�
   for (const { sessionId, requestId } of [...interrupted, ...untouched, waitingGuidance]) {
     assert.ok(operations.get(sessionId, requestId));
   }
-  // 终态记录在用户确认后删除，且只认当前版本；引导的结果记录同样可以确认清除。
+  // 终态记录在用户确认后只隐藏并清掉正文：请求标识、摘要与终态保留，迟到的同一请求仍能查到结果。
   const settled = untouched[1];
   assert.equal(operations.acknowledge(settled.sessionId, settled.requestId, 2), false);
   assert.equal(operations.acknowledge(settled.sessionId, settled.requestId, 1), true);
-  assert.equal(operations.get(settled.sessionId, settled.requestId), undefined);
+  const hidden = operations.get(settled.sessionId, settled.requestId);
+  assert.equal(hidden.state, 'committed');
+  assert.equal(hidden.payloadHash, 'hash');
+  assert.deepEqual(hidden.input, { content: '' });
+  assert.equal(hidden.revision, 2);
+  assert.ok(hidden.acknowledgedAt);
+  assert.deepEqual(operations.list(settled.sessionId), []);
+  // 只生效一次：重复确认不命中。
+  assert.equal(operations.acknowledge(settled.sessionId, settled.requestId, 2), false);
   assert.equal(operations.acknowledge(decided.sessionId, decided.requestId, 1), true);
   // 引导被引擎拒绝时移除登记，同一请求标识可以重试；只移除仍停在登记状态的记录。
   const rejected = seed('pending', 'guidance');
@@ -399,6 +407,11 @@ test('重启对账覆盖停止、收尾与启动中的记录，其他状态与�
   assert.equal(operations.settle(stepped.sessionId, stepped.requestId, ['pending', 'accepted'], { state: 'delivered' }).state, 'delivered');
   assert.equal(operations.settle(stepped.sessionId, stepped.requestId, ['accepted'], { state: 'missed' }), undefined);
   assert.equal(operations.get(stepped.sessionId, stepped.requestId).state, 'delivered');
+  // 已确认的记录同样按 7 天清理；清理之后同一请求标识才可以重新登记。
+  store.run('UPDATE turn_input_operations SET updated_at=? WHERE session_id=? AND request_id=?',
+    new Date(Date.now() - 8 * 24 * 60 * 60_000).toISOString(), settled.sessionId, settled.requestId);
+  assert.equal(operations.prune(), 1);
+  assert.equal(operations.get(settled.sessionId, settled.requestId), undefined);
 });
 
 test('只停止可以带预期轮次，迟到的停止不会波及后来启动的轮次', async t => {
@@ -429,6 +442,8 @@ function unitFixture(t) {
   const state = {
     turn: undefined, starts: [], aborts: [], events: [], waiting: undefined, busy: undefined,
     endBeforeAbort: false, deferCommit: false, failStart: undefined, accept: undefined, startError: undefined,
+    // 停止请求已受理但原轮仍在收尾，用来在原轮未结束时撤回或重试。
+    keepTurn: false,
     // 路由身份由桩控制，模拟等待期间执行配置发生变化；真实计算见路由身份用例。
     route: 'route-a',
   };
@@ -472,7 +487,7 @@ function unitFixture(t) {
         state.turn = undefined;
         return false;
       }
-      state.turn = undefined;
+      if (!state.keepTurn) state.turn = undefined;
       return true;
     },
     busyReason: () => state.busy,
@@ -643,7 +658,7 @@ test('编排或协同任务执行中不受理，旧队列已有的暂停原因�
   assert.deepEqual(f.state.starts, ['改方向']);
 });
 
-test('转为排队把原文放到普通队列末尾且不自动启动，确认后清除终态记录', async t => {
+test('转为排队把原文放到普通队列末尾且不自动启动，确认后隐藏终态记录', async t => {
   const f = unitFixture(t);
   f.turn();
   f.state.waiting = '协同任务仍在收尾';
@@ -664,7 +679,62 @@ test('转为排队把原文放到普通队列末尾且不自动启动，确认�
   assert.deepEqual(queue.items.map(item => item.input.content), ['稍后再发']);
   assert.ok(queue.paused);
   f.resolve('req-requeue', moved.revision, 'acknowledge');
-  assert.equal(f.operations.get(f.session, 'req-requeue'), undefined);
+  assert.equal(f.coordinator.snapshot(f.session).operations.length, 0);
+  assert.deepEqual(f.operations.get(f.session, 'req-requeue').input, { content: '' });
+  // 迟到的同一请求只查到已转为排队的结果，不会再次停止或启动。
+  const replay = await f.stopAndSend(f.request('稍后再发', 'req-requeue'));
+  assert.equal(replay.state, 'requeued');
+  assert.deepEqual(f.state.aborts, ['old']);
+  assert.deepEqual(f.state.starts, []);
+});
+
+test('撤回并确认后，迟到的同一请求只查到已撤回的结果：不再停止当前轮，也不重新登记', async t => {
+  const f = unitFixture(t);
+  f.turn();
+  // 停止请求已受理，但原轮仍在收尾：此时可以撤回，撤回后原轮继续留在「运行中」供重试核对。
+  f.state.keepTurn = true;
+  f.state.waiting = '协同任务仍在收尾';
+  const settling = await f.stopAndSend(f.request('先不发', 'req-late'));
+  assert.equal(settling.state, 'settling');
+  assert.equal(f.agent.activeTurnId(f.session), 'old');
+  const cancelled = f.resolve('req-late', settling.revision, 'cancel');
+  assert.equal(cancelled.state, 'cancelled');
+  f.resolve('req-late', cancelled.revision, 'acknowledge');
+  assert.equal(f.coordinator.snapshot(f.session).operations.length, 0);
+  // 原轮仍在运行：迟到的重试带着同一标识与同一轮次，只得到已撤回的结果。
+  const replay = await f.stopAndSend(f.request('先不发', 'req-late'));
+  assert.equal(replay.state, 'cancelled');
+  assert.equal(replay.content, undefined);
+  assert.deepEqual(f.state.aborts, ['old']);
+  assert.deepEqual(f.state.starts, []);
+  // 换了内容却沿用旧标识：拒绝，不停止当前轮。
+  await assert.rejects(f.stopAndSend(f.request('改了内容', 'req-late')), error => error.reason === 'REQUEST_ID_CONFLICT');
+  assert.equal(f.agent.activeTurnId(f.session), 'old');
+  assert.deepEqual(f.state.aborts, ['old']);
+  // 新的一次操作照常受理。
+  f.state.keepTurn = false;
+  f.state.waiting = undefined;
+  const fresh = await f.stopAndSend(f.request('现在就发', 'req-fresh'));
+  assert.equal(fresh.state, 'committed');
+  assert.deepEqual(f.state.starts, ['现在就发']);
+});
+
+test('队列非空时登记会改变队列版本：同一标识的重试仍命中原记录，不误报内容冲突', async t => {
+  const f = unitFixture(t);
+  f.turn();
+  f.queues.add(f.session, { content: '旧消息' });
+  const before = f.queues.get(f.session).revision;
+  const committed = await f.stopAndSend(f.request('先不发', 'req-lost'));
+  assert.equal(committed.state, 'committed');
+  assert.ok(f.queues.get(f.session).revision > before, '登记时暂停了原队列，队列版本已变化');
+  // 响应丢失后的重试带的是用户看到的最新队列版本：命中原记录，而不是被判成换了内容。
+  const retried = await f.stopAndSend(f.request('先不发', 'req-lost'));
+  assert.equal(retried.state, 'committed');
+  assert.deepEqual(f.state.aborts, ['old']);
+  assert.deepEqual(f.state.starts, ['先不发']);
+  // 内容不同仍然是冲突。
+  await assert.rejects(f.stopAndSend(f.request('改写后的内容', 'req-lost')), error => error.reason === 'REQUEST_ID_CONFLICT');
+  assert.deepEqual(f.queues.get(f.session).items.map(item => item.input.content), ['旧消息']);
 });
 
 

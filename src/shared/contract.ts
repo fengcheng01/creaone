@@ -2034,6 +2034,8 @@ export interface GuidanceResult {
   queue?: MessageQueue;
   /** 带 requestId 的引导返回真实进度，mode 只表示选择了本轮处理还是普通排队。 */
   operation?: TurnInputOperation;
+  /** 命中了同一 requestId 的原记录：本次没有再次发送或入队，operation 是原请求当前的结果。 */
+  replayed?: boolean;
 }
 
 export interface SessionHandoffAttachment {

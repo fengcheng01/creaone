@@ -38,12 +38,15 @@ const resolveActions: Record<Input<'turnInputResolve'>['action'], TurnInputOpera
   acknowledge: [],
 };
 
-/** 对外返回的操作记录：已提交、已转入队列或已送达后不再带原文，界面从用户消息、队列或引导记录读取。 */
+/**
+ * 对外返回的操作记录。已提交、已转入队列或已送达后不再带原文，界面从用户消息、队列或引导记录读取；
+ * 用户确认过结果的记录正文已清除，只作为同一请求标识的去重依据被查到。
+ */
 export function turnInputView(operation: StoredTurnInputOperation): TurnInputOperation {
-  const { input, payloadHash, routeRevision, channel, ...rest } = operation;
+  const { input, payloadHash, routeRevision, channel, acknowledgedAt, ...rest } = operation;
   const settled = rest.state === 'committed' || rest.state === 'requeued' || rest.state === 'delivered';
   const guidance = rest.kind === 'guidance' && channel ? { channel } : {};
-  return settled ? { ...rest, ...guidance } : { ...rest, ...guidance, content: input.content };
+  return settled || acknowledgedAt ? { ...rest, ...guidance } : { ...rest, ...guidance, content: input.content };
 }
 
 /**
@@ -227,10 +230,13 @@ export class TurnInputCoordinator {
   async stopAndSend(sessionId: string, input: Input<'stopAndSend'>): Promise<TurnInputOperation> {
     const { operations, store } = this.options;
     store.session(sessionId);
-    const payloadHash = payloadDigest([input.expectedTurnId, input.expectedQueueRevision, input.input]);
+    // 摘要只覆盖意图（目标轮次与要发送的内容）。队列版本是受理时的前提，登记本身就会因暂停队列而改变它；
+    // 响应丢失后的重试带的是最新版本，不能因此被误判成同一标识换了内容。
+    const payloadHash = payloadDigest([input.expectedTurnId, input.input]);
     const existing = operations.get(sessionId, input.requestId);
     if (existing) {
       // 超时重试命中原记录：返回当前进度，不再次停止，也不重复登记。
+      // 用户已确认结果的记录同样保留，迟到或已被撤回的同一请求只会查到原结果。
       if (existing.kind !== 'stop_and_send' || existing.payloadHash !== payloadHash) {
         throw new ApiError(40901, '同一请求标识已用于不同的内容，请刷新后重新操作', 'REQUEST_ID_CONFLICT');
       }
@@ -356,7 +362,8 @@ export class TurnInputCoordinator {
     if (operation.revision !== input.revision) throw changedState();
     if (input.action === 'acknowledge') {
       if (!operations.acknowledge(sessionId, requestId, operation.revision)) throw changedState();
-      return this.view(operation);
+      // 记录只是不再展示：同一请求标识之后的重试仍会得到这个结果，而不会重新登记。
+      return this.view(operations.get(sessionId, requestId)!);
     }
     if (!resolveActions[input.action].includes(operation.state)) throw changedState();
     if (input.action === 'requeue') {

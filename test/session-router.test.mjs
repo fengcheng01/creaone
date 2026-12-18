@@ -1246,10 +1246,17 @@ test('只受理未送达的引导按真实进度记录：送达后才写入对�
   assert.equal(missed.content, '补充说明');
   assert.equal((await instructionEvents()).length, 1);
   assert.equal((await api(path + '/turn-input')).data.operations.map(item => item.state).join(), 'delivered,missed');
-  // 结果确认后清除；未了结的记录不能被清除。
+  // 结果确认后不再展示，但记录保留：同一标识的重试只查到结果，不会再次发送。
   assert.equal((await api(path + '/turn-input/operations/guide-3/resolve', 'POST',
     { revision: missed.revision, action: 'acknowledge' })).code, 0);
-  assert.equal((await operation('guide-3')).code, 40401);
+  const hidden = (await operation('guide-3')).data;
+  assert.equal(hidden.state, 'missed');
+  assert.equal(hidden.content, undefined);
+  assert.equal((await api(path + '/turn-input')).data.operations.some(item => item.requestId === 'guide-3'), false);
+  const replayed = await api(path + '/guidance', 'POST', { ...body, requestId: 'guide-3', content: '补充说明' });
+  assert.equal(replayed.data.replayed, true);
+  assert.equal(replayed.data.operation.state, 'missed');
+  assert.equal(sent.length, 2);
 
   // 引擎拒绝引导：返回错误，登记被移除，同一标识可以重试。
   rejectNext = true;
@@ -1284,7 +1291,13 @@ test('只受理未送达的引导按真实进度记录：送达后才写入对�
   // 未知结果与未送达一样可以取回原文或确认，不能在未知时被当作已送达。
   assert.equal((await api(path + '/turn-input/operations/guide-5/resolve', 'POST',
     { revision: unknown.data.operation.revision, action: 'acknowledge' })).code, 0);
-  assert.equal((await operation('guide-5')).code, 40401);
+  const hiddenUnknown = (await operation('guide-5')).data;
+  assert.equal(hiddenUnknown.state, 'uncertain');
+  assert.equal(hiddenUnknown.content, undefined);
+  const replayedUnknown = await api(path + '/guidance', 'POST', { ...body, requestId: 'guide-5', content: '回执前断开' });
+  assert.equal(replayedUnknown.data.replayed, true);
+  assert.equal(replayedUnknown.data.operation.state, 'uncertain');
+  assert.equal(lost.length, 1);
   assert.equal((await instructionEvents()).length, 1);
 
   await until(async () => (await api(path + '/events')).data

@@ -13,6 +13,8 @@ export type StoredTurnInputOperation = Omit<TurnInputOperation, 'content' | 'cha
   routeRevision: string;
   /** 引导进入本轮的通道；其他操作为空串。 */
   channel: TurnInputGuidanceChannel | '';
+  /** 用户确认已看到结果的时间。此后记录不再展示、不保留正文，只作为同一请求标识的去重依据。 */
+  acknowledgedAt?: string;
 };
 
 /** null 表示清除原值，缺省表示保持不变。 */
@@ -28,7 +30,8 @@ type Row = Omit<StoredTurnInputOperation, 'input'> & { inputJson: string };
 
 const columns = `session_id AS sessionId,request_id AS requestId,kind,target_turn_id AS targetTurnId,state,revision,
   input_json AS inputJson,payload_hash AS payloadHash,queue_revision AS queueRevision,route_revision AS routeRevision,
-  new_turn_id AS newTurnId,reason_code AS reasonCode,message,channel,created_at AS createdAt,updated_at AS updatedAt`;
+  new_turn_id AS newTurnId,reason_code AS reasonCode,message,channel,created_at AS createdAt,updated_at AS updatedAt,
+  acknowledged_at AS acknowledgedAt`;
 const settledStates = settledTurnInputStates;
 const unresolvedStates = [...unresolvedStopAndSend, 'pending', 'accepted', 'uncertain'];
 const placeholders = (count: number) => Array.from({ length: count }, () => '?').join(',');
@@ -50,10 +53,11 @@ export class TurnInputOperations {
 
   private decode(row: Row | undefined): StoredTurnInputOperation | undefined {
     if (!row) return undefined;
-    const { inputJson, newTurnId, reasonCode, message, ...rest } = row;
+    const { inputJson, newTurnId, reasonCode, message, acknowledgedAt, ...rest } = row;
     // 空列按缺省值返回，调用方与界面不需要区分「未设置」和数据库里的 NULL。
     return { ...rest, newTurnId: newTurnId ?? undefined, reasonCode: reasonCode ?? undefined,
-      message: message ?? undefined, input: JSON.parse(inputJson) as Input<'message'> };
+      message: message ?? undefined, acknowledgedAt: acknowledgedAt ?? undefined,
+      input: JSON.parse(inputJson) as Input<'message'> };
   }
 
   get(sessionId: string, requestId: string) {
@@ -61,9 +65,10 @@ export class TurnInputOperations {
       `SELECT ${columns} FROM turn_input_operations WHERE session_id=? AND request_id=?`, sessionId, requestId));
   }
 
+  /** 仍需展示给用户的记录；用户已确认结果的不在其中，但可以按请求标识单独查到。 */
   list(sessionId: string) {
-    return this.store.all<Row>(`SELECT ${columns} FROM turn_input_operations WHERE session_id=? ORDER BY rowid`, sessionId)
-      .map(row => this.decode(row)!);
+    return this.store.all<Row>(`SELECT ${columns} FROM turn_input_operations
+      WHERE session_id=? AND acknowledged_at IS NULL ORDER BY rowid`, sessionId).map(row => this.decode(row)!);
   }
 
   /** 同一会话未了结的停止当前轮并发送；部分唯一索引保证最多一条。 */
@@ -147,11 +152,17 @@ export class TurnInputOperations {
     return Number(result.changes) === 1 ? this.get(sessionId, requestId) : undefined;
   }
 
-  /** 用户确认已看到结果后移除终态记录；只允许删除已了结的版本。 */
+  /**
+   * 用户确认已看到结果。只隐藏记录并清掉正文，不删除行：请求标识、内容摘要与终态继续保留，
+   * 迟到的同一请求只能查到这个结果，不能再次入队或发送。只对已了结的版本生效，且只生效一次。
+   */
   acknowledge(sessionId: string, requestId: string, revision: number) {
-    const result = this.store.run(`DELETE FROM turn_input_operations
-      WHERE session_id=? AND request_id=? AND revision=? AND state IN (${placeholders(settledStates.length)})`,
-    sessionId, requestId, revision, ...settledStates);
+    const now = new Date().toISOString();
+    const result = this.store.run(`UPDATE turn_input_operations
+      SET input_json='{"content":""}', acknowledged_at=?, revision=revision+1, updated_at=?
+      WHERE session_id=? AND request_id=? AND revision=? AND acknowledged_at IS NULL
+        AND state IN (${placeholders(settledStates.length)})`,
+    now, now, sessionId, requestId, revision, ...settledStates);
     return Number(result.changes) === 1;
   }
 
@@ -182,7 +193,7 @@ export class TurnInputOperations {
     return interrupted + guidance;
   }
 
-  /** 终态记录只保留最近 7 天的去重信息；未决记录不参与清理。 */
+  /** 终态记录（含用户已确认、只剩去重信息的记录）只保留最近 7 天；未决记录不参与清理。 */
   prune(now = Date.now()) {
     return Number(this.store.run(`DELETE FROM turn_input_operations
       WHERE state IN (${placeholders(settledStates.length)}) AND updated_at<?`, ...settledStates,

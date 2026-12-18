@@ -207,6 +207,59 @@ test('内置引导在队列中被撤回或转为排队时，对应记录按未�
   release();
 });
 
+test('撤回并确认结果后，迟到的同一请求只查到结果：不会重新加入队列', async t => {
+  const { api, path, get, edit, release } = await fixture(t);
+  const { turnId } = await api(path + '/messages', { content: '等待' });
+  const body = { turnId, content: '只列名称', requestId: 'guide-late' };
+  await api(path + '/guidance', body);
+  const q = await edit(await get(), 'remove', { id: 'guide-late' });
+  assert.equal(q.items.length, 0);
+  const missed = await api(path + '/turn-input/operations/guide-late');
+  assert.equal(missed.state, 'missed');
+  // 确认结果后记录不再展示，但同一请求标识仍能查到结果。
+  const resolved = await api(path + '/turn-input/operations/guide-late/resolve',
+    { revision: missed.revision, action: 'acknowledge' });
+  assert.equal(resolved.state, 'missed');
+  assert.equal(resolved.content, undefined);
+  assert.deepEqual((await api(path + '/turn-input')).operations, []);
+  // 原轮仍在运行：迟到的重试不会再入队。
+  const replay = await api(path + '/guidance', body);
+  assert.equal(replay.mode, 'live');
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.operation.state, 'missed');
+  assert.equal((await get()).items.length, 0);
+  await api(path + '/guidance', { ...body, content: '改写后的内容' }, 'POST', 40901);
+  assert.equal((await get()).items.length, 0);
+  // 新的一次引导照常受理。
+  const fresh = await api(path + '/guidance', { ...body, requestId: 'guide-fresh' });
+  assert.equal(fresh.operation.state, 'accepted');
+  assert.equal(fresh.replayed, undefined);
+  assert.equal((await get()).items.length, 1);
+  release();
+  await until(async () => (await api(path + '/events')).some(event => event.type === 'turn_completed'));
+  assert.ok(!(await api(path + '/events')).some(event => event.type === 'turn_instruction'));
+});
+
+test('送达并确认结果后，迟到的同一请求只查到已送达，不会再次注入', async t => {
+  const { api, path, seen, requests, get, release } = await fixture(t);
+  const { turnId } = await api(path + '/messages', { content: '查看目录' });
+  const body = { turnId, content: '只列名称', requestId: 'guide-delivered' };
+  await api(path + '/guidance', body);
+  release();
+  await until(async () => (await get()).items.length === 0 &&
+    (await api(path + '/events')).some(event => event.type === 'turn_completed'));
+  const delivered = await api(path + '/turn-input/operations/guide-delivered');
+  assert.equal(delivered.state, 'delivered');
+  await api(path + '/turn-input/operations/guide-delivered/resolve',
+    { revision: delivered.revision, action: 'acknowledge' });
+  const replay = await api(path + '/guidance', body);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.operation.state, 'delivered');
+  assert.deepEqual(seen, ['查看目录', '只列名称']);
+  assert.equal(requests.length, 2);
+  assert.equal((await api(path + '/events')).filter(event => event.type === 'turn_instruction').length, 1);
+});
+
 test('重启前仍在等待注入的内置引导转为待核对：不重复入队，也不会被注入到下一轮', async t => {
   const { api, path, get, restart } = await fixture(t);
   const { turnId } = await api(path + '/messages', { content: '等待' });

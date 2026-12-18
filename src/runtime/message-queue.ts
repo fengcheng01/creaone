@@ -117,9 +117,10 @@ export class MessageQueues {
     const live = (patch: Partial<GuidanceResult>): GuidanceResult =>
       ({ sessionId: id, turnId: input.turnId, mode: 'live', ...patch });
     // 断线重试命中原记录时直接返回当前进度，不再检查轮次：这条引导可能已经送达，而轮次已经结束。
+    // 用户确认过结果的记录同样保留：迟到的同一请求只能查到结果，不会再次入队。
     if (input.requestId && guidance) {
       const existing = guidance.find(id, input);
-      if (existing) return live({ queue: this.get(id), operation: existing });
+      if (existing) return live({ queue: this.get(id), operation: existing, replayed: true });
     }
     if (agent.activeTurnId(id) !== input.turnId) {
       throw new ApiError(40301, '当前轮次已结束，请改为发送下一轮');

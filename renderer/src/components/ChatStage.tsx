@@ -2364,7 +2364,8 @@ export const ChatStage: React.FC = () => {
       restoreText: restoredText,
       restoreQuotes: restoredQuotes
     });
-    if (result) {
+    // 重试命中原记录的提示（含原文放回输入框）由 sendGuidance 统一给出。
+    if (result && !result.replayed) {
       // 只有实时引导按回执报告进度；内置引擎的引导经指令队列注入，记录仅用于去重，进度看队列栏。
       const steered = result.operation?.channel === "steer" ? result.operation : undefined;
       if (steered?.state === "accepted") {

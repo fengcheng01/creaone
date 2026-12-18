@@ -221,7 +221,7 @@ import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
 import { changeGlobalShortcut } from "../utils/globalShortcut";
 import { sharedConnectionModelError } from "../utils/modelConnection";
 import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
-import type { TurnInputAction } from "../utils/turnInput";
+import { replayedGuidanceNotice, replayedGuidanceOriginalLost, type TurnInputAction } from "../utils/turnInput";
 
 export { projectEventsToChatEntries };
 
@@ -3754,6 +3754,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (result.queue) applyQueue(result.queue);
         if (result.instruction && activeSessionIdRef.current === targetSessionId) {
           appendTurnInstruction(targetTurnId, result.instruction.id, result.instruction.content);
+        }
+        // 重试命中原记录时没有重复发送：如实提示原结果；原文已无处可取时放回输入框，由用户决定是否重新引导。
+        if (result.replayed && result.operation) {
+          const lost = replayedGuidanceOriginalLost(result, input.requestId ?? "");
+          if (lost) restoreTextIfNeeded();
+          pushToast(replayedGuidanceNotice(result.operation, lost), "info");
         }
         // 受理不等于送达：送达、未送达或无法确认的结果随后由状态条展示。
         void refreshTurnInput(targetSessionId);
