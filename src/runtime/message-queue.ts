@@ -234,7 +234,7 @@ export class MessageQueues {
       if (!manual && input.permissionMode !== store.session(id).permissionMode) {
         throw new ApiError(40301, '会话权限已变更，请确认后按当前权限继续');
       }
-      agent.start(id, { ...input, permissionMode: undefined }, () => {
+      const started = agent.start(id, { ...input, permissionMode: undefined }, () => {
         const current = this.get(id);
         if (current.paused || current.revision !== q.revision || current.items[0]?.id !== head.id) {
           throw new ApiError(40301, '队列项已在启动前变化，请确认后继续');
@@ -249,6 +249,8 @@ export class MessageQueues {
         const current = this.get(id);
         if (current.items[0]?.id === head.id) this.pause(id, apiError(error).message);
       });
+      // 续接最终核对失败时由 reject 回调暂停队首；这里消费同一 Promise，避免冒泡为未处理拒绝。
+      void started.ready.catch(() => {});
       this.notify(this.get(id));
     } catch (error) {
       this.pause(id, apiError(error).message);

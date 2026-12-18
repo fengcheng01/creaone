@@ -146,7 +146,16 @@ export async function changedFiles(repo: string, beforeTree: string, afterTree: 
 }
 
 type FileState = { bytes: Buffer; mode: number; link?: true } | null;
-export type CheckpointOwnership = { filePath: string; afterHash?: string };
+export type CheckpointOwnership = {
+  filePath: string;
+  afterHash?: string;
+  writes?: Array<{
+    beforeHash: string;
+    afterHash: string;
+    beforeMode: number | null;
+    afterMode: number | null;
+  }>;
+};
 export type RevertCompanion = {
   revertedFiles: string[];
   skippedFiles: { filePath: string; reason: RevertSkippedReason }[];
@@ -196,6 +205,25 @@ function sameState(a: FileState, b: FileState, checkMode = true) {
   return !a || !b ? a === b : a.link === b.link && (!checkMode || a.mode === b.mode) && a.bytes.equals(b.bytes);
 }
 
+const fileDigest = (state: FileState) =>
+  state ? createHash('sha256').update(state.bytes).digest('hex') : '';
+
+function recordedMode(state: FileState) {
+  return state ? state.link ? null : state.mode : null;
+}
+
+async function treeFileState(repo: string, filePath: string, entry?: Entry): Promise<FileState> {
+  if (!entry || entry.mode === '160000') return null;
+  const link = entry.mode === '120000' ? true as const : undefined;
+  const bytes = await git(repo, ['cat-file', ...(link ? ['blob'] : ['--filters', '--path=' + filePath]),
+    entry.hash]);
+  return {
+    bytes,
+    mode: link ? 0 : entry.mode === '100755' ? 0o755 : 0o644,
+    ...(link ? { link } : {}),
+  };
+}
+
 function applyFile(path: string, state: FileState, created: Set<string>) {
   const info = pathInfo(path);
   if (!state) {
@@ -218,6 +246,18 @@ function applyFile(path: string, state: FileState, created: Set<string>) {
   } else {
     replaceFile(path, state);
   }
+}
+
+function restoredMode(originalExecutable: boolean, current: FileState, exact?: number | null) {
+  if (typeof exact === 'number') return exact;
+  // 旧检查点只记录 Git 可执行位。保留当前更细的权限宽度，只调整可执行位，
+  // 避免把 0600、0640 等文件扩大到 0644/0755。
+  if (current && !current.link) {
+    return originalExecutable
+      ? current.mode | ((current.mode & 0o444) >> 2)
+      : current.mode & ~0o111;
+  }
+  return originalExecutable ? 0o755 : 0o644;
 }
 
 export class GitCheckpoints {
@@ -261,7 +301,8 @@ export class GitCheckpoints {
       const afterTree = await this.captureCheckpointTree(repoRoot, scope, mergeFiles);
       if (beforeTree !== afterTree) {
         const files = await changedFiles(repoRoot, beforeTree, afterTree);
-        if (ownership !== undefined) this.annotateOwnership(repoRoot, scope, files, ownership);
+        if (ownership !== undefined) await this.annotateOwnership(
+          repoRoot, scope, files, ownership, beforeTree);
         if (files.length) {
           await git(repoRoot, ['update-ref', afterRef, afterTree]);
           return this.store.completeCheckpoint(id, afterRef, afterTree, files);
@@ -278,19 +319,23 @@ export class GitCheckpoints {
     }
   }
 
-  private annotateOwnership(repoRoot: string, scope: string, files: GitCheckpointFile[], ownership: CheckpointOwnership[]) {
+  private async annotateOwnership(repoRoot: string, scope: string, files: GitCheckpointFile[],
+    ownership: CheckpointOwnership[], beforeTree: string) {
     const roots = new Map(ownership.map(item => {
       const absolute = resolve(scope, item.filePath);
       const repoPath = within(repoRoot, absolute) ? relative(repoRoot, absolute).split(sep).join('/') : item.filePath;
       return [repoPath, item] as const;
     }));
+    const before = await entries(repoRoot, beforeTree);
     for (const file of files) {
       const proof = roots.get(file.filePath);
       if (!proof) {
         file.ownership = 'unowned';
         continue;
       }
-      if (proof.afterHash === undefined) {
+      const writes = proof.writes ?? [];
+      const expectedAfter = proof.afterHash ?? writes.at(-1)?.afterHash;
+      if (expectedAfter === undefined) {
         // 外部引擎只申报“可能写过”不能证明当前内容确实来自本轮。缺少写后摘要时保留文件，
         // 等用户核对差异后再明确选择逐文件恢复。
         file.ownership = 'unverified';
@@ -299,10 +344,20 @@ export class GitCheckpoints {
       try {
         const target = safeTarget(repoRoot, scope, file.filePath, this.home);
         const state = fileState(target);
-        const digest = !state ? '' : state.link
-          ? createHash('sha256').update(state.bytes).digest('hex')
-          : createHash('sha256').update(state.bytes).digest('hex');
-        file.ownership = digest === proof.afterHash ? 'confirmed' : 'changed';
+        const baseline = await treeFileState(repoRoot, file.filePath, before.get(file.filePath));
+        const chainMatches = !writes.length || fileDigest(baseline) === writes[0].beforeHash &&
+          writes.every((write, index) => index === 0 || writes[index - 1].afterHash === write.beforeHash);
+        const modesMatch = process.platform === 'win32' || !writes.length ||
+          writes.every((write, index) => {
+            if (index === 0) return true;
+            return writes[index - 1].afterMode === write.beforeMode;
+          }) && writes.at(-1)?.afterMode === recordedMode(state);
+        const confirmed = chainMatches && fileDigest(state) === expectedAfter && modesMatch;
+        file.ownership = confirmed ? 'confirmed' : 'changed';
+        if (confirmed && writes.length) {
+          file.modeBefore = writes[0].beforeMode;
+          file.modeAfter = writes.at(-1)!.afterMode;
+        }
       } catch {
         file.ownership = 'changed';
       }
@@ -384,6 +439,10 @@ export class GitCheckpoints {
       const expected = after.get(key);
       const original = before.get(key);
       if (expected?.mode === '160000' || original?.mode === '160000') throw new ApiError(40301, '检查点无法回滚 Git 子模块');
+      if (!force && process.platform !== 'win32' && typeof file.modeAfter === 'number' &&
+          (!current || current.link || current.mode !== file.modeAfter)) {
+        throw new ApiError(40901, '文件权限已被外部修改，是否确认覆盖回滚？' + key);
+      }
       if (!force) {
         const actual = current?.link ? createHash(expected?.hash.length === 64 ? 'sha256' : 'sha1')
           .update('blob ' + current.bytes.length + '\0').update(current.bytes).digest('hex')
@@ -396,7 +455,7 @@ export class GitCheckpoints {
       const next = original ? {
         bytes: await git(repo, link ? ['cat-file', 'blob', original.hash]
           : ['cat-file', '--filters', '--path=' + key, original.hash]),
-        mode: original.mode === '100755' ? 0o755 : 0o644, link,
+        mode: restoredMode(original.mode === '100755', current, file.modeBefore), link,
       } : null;
       plan.push({ key, path, current, next });
     }

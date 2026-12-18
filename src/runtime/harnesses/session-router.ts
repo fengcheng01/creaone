@@ -509,6 +509,7 @@ export class SessionRouter {
     const needsFallbackHandoff = adapter.kind === 'acp' && Boolean(binding?.externalSessionId) && !contextFallback;
     const fallbackRequiresHandoff = needsFallbackHandoff && fullHandoffBytes === 0;
     const event = this.switching(session, target, modelId, history, actualMode, receiverChanged, providerId);
+    const importedSource = this.store.externalSessionImport(id);
     // 内置引擎恒有 read_session_history；外部引擎须支持注入 MCP 才提示按序号回查，ACP 要到建会话后才知道，不提示。
     const historyLookup = !external ||
       (adapter.kind !== 'acp' && Boolean(adapter.capabilities?.canInjectMcp && this.orchestratorMcp));
@@ -559,14 +560,37 @@ export class SessionRouter {
       if (controller.signal.aborted) await this.orchestrator?.abortSessionTasks(id);
       stopTracking?.();
       if (!checkpoint || !rootPath) return;
-      const journaled = this.store.all<{ filePath: string; afterHash: string }>(`SELECT w.file_path AS filePath,w.after_hash AS afterHash
+      const journaled = this.store.all<{
+        filePath: string; beforeHash: string; afterHash: string;
+        beforeMode: number | null; afterMode: number | null;
+      }>(`SELECT w.file_path AS filePath,w.before_hash AS beforeHash,w.after_hash AS afterHash,
+        w.before_mode AS beforeMode,w.after_mode AS afterMode
         FROM file_writes w WHERE w.session_id=? AND w.turn_id=? AND w.status='applied' AND w.source IN ('file','checkpoint')
-        AND w.rowid=(SELECT max(n.rowid) FROM file_writes n WHERE n.session_id=w.session_id AND n.turn_id=w.turn_id AND n.file_path=w.file_path)`,
-      id, turnId);
-      const ownership = new Map<string, string | undefined>(journaled.map(item => [item.filePath, item.afterHash]));
-      for (const filePath of declaredWrites) ownership.set(filePath, undefined);
+        ORDER BY w.rowid`, id, turnId);
+      const ownership = new Map<string, {
+        filePath: string;
+        writes: Array<{
+          beforeHash: string; afterHash: string;
+          beforeMode: number | null; afterMode: number | null;
+        }>;
+      }>();
+      for (const item of journaled) {
+        const entry = ownership.get(item.filePath) ?? { filePath: item.filePath, writes: [] };
+        entry.writes.push({
+          beforeHash: item.beforeHash,
+          afterHash: item.afterHash,
+          beforeMode: item.beforeMode,
+          afterMode: item.afterMode,
+        });
+        ownership.set(item.filePath, entry);
+      }
+      for (const filePath of declaredWrites) {
+        if (!ownership.has(filePath)) ownership.set(filePath, { filePath, writes: [] });
+      }
       const result = await this.checkpoints.captureAfter(checkpoint, rootPath, [],
-        [...ownership].map(([filePath, afterHash]) => ({ filePath, ...(afterHash === undefined ? {} : { afterHash }) }))).catch(error => {
+        [...ownership.values()].map(item => item.writes.length
+          ? item
+          : { filePath: item.filePath })).catch(error => {
         if (stopTracking) this.snapshots.settleCheckpoint(id, turnId, false);
         throw error;
       });
@@ -620,11 +644,17 @@ export class SessionRouter {
     let task: Promise<void>;
     let release: (() => void) | undefined;
     let releaseWorkspace: (() => void) | undefined;
+    let releaseExternalTurn: (() => void) | undefined;
     let materializedTemps: ReturnType<AttachmentStore['materializeTemps']> | undefined;
-    const runExternalTurn = (next: Session) => this.runExternal(
+    let localUserEventId = '';
+    const localTurn = () => ({
+      userEventId: localUserEventId,
+      userContent: effectiveContent,
+    });
+    const runExternalTurn = (next: Session, local: ReturnType<typeof localTurn>) => this.runExternal(
       adapter, next, request, beforeTurn, afterTurn, synchronize,
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
-        selectedIds, declaredWrites,
+        selectedIds, declaredWrites, localTurn: local,
         ...(contextFallback ? {
           contextFallback: {
             reason: 'context_window',
@@ -634,6 +664,8 @@ export class SessionRouter {
       },
     );
     let committed = false;
+    const readiness = Promise.withResolvers<void>();
+    void readiness.promise.catch(() => {});
     const commitUserMessage = () => {
       const next = this.store.transaction(() => {
         const message = { turnId, content: effectiveContent, attachedFiles, attachments: attachmentMetas };
@@ -641,7 +673,7 @@ export class SessionRouter {
         this.store.claimPendingHandoffSelections(id, target, selectedIds, turnId);
         const updated = input.scene || input.permissionMode
           ? this.store.updateSession(id, { scene: input.scene, permissionMode: input.permissionMode }) : this.store.session(id);
-        this.store.append(id, 'user', 'user_message', message);
+        localUserEventId = this.store.append(id, 'user', 'user_message', message);
         return updated;
       });
       committed = true;
@@ -650,6 +682,9 @@ export class SessionRouter {
     try {
       releaseWorkspace = workspaceKey
         ? this.workspaceWrites.acquireSession(workspaceKey, id, `turn:${turnId}`) : undefined;
+      if (importedSource) {
+        releaseExternalTurn = this.externalSessionContinuity?.beginTurn(id);
+      }
       if (external) {
         // 上下文与交接预检全部通过后才落临时副本；拒绝发送不会在 tmpdir 留下本次附件。
         if (tempAttachmentIds.length) {
@@ -666,10 +701,12 @@ export class SessionRouter {
               await this.externalSessionContinuity?.verifyResume(
                 id, importedHarness, importedSessionId, cwd, controller.signal);
               const next = commitUserMessage();
+              readiness.resolve();
               if (queuedMessage) this.publish('user_message', queuedMessage);
-              return await runExternalTurn(next);
+              return await runExternalTurn(next, localTurn());
             } catch (error) {
               if (!committed) {
+                readiness.reject(error);
                 try {
                   rejectQueued?.(error);
                 } catch {
@@ -683,7 +720,8 @@ export class SessionRouter {
         } else {
           // 普通外部轮次继续保持原有同步提交，只把导入来源的额外核对放入启动任务。
           const next = commitUserMessage();
-          task = Promise.resolve().then(() => runExternalTurn(next));
+          readiness.resolve();
+          task = Promise.resolve().then(() => runExternalTurn(next, localTurn()));
         }
       } else {
         task = this.native.run(request, {
@@ -697,10 +735,13 @@ export class SessionRouter {
         },
           { controller, onAccept, beforeTurn, afterTurn, history,
             orchestration: this.orchestrator && adapter.capabilities.canBeMaster ? { engine: this.orchestrator, context } : undefined });
+        readiness.resolve();
       }
     } catch (error) {
       // 仅回收本次预检后新建且尚未交给适配器的副本；已有副本与会话附件保持不动。
+      readiness.reject(error);
       materializedTemps?.cleanup();
+      releaseExternalTurn?.();
       release?.();
       releaseWorkspace?.();
       throw error;
@@ -713,6 +754,7 @@ export class SessionRouter {
         this.store.releaseSendingHandoffSelections(id, selectedIds, turnId);
       }
       release?.();
+      releaseExternalTurn?.();
       releaseWorkspace?.();
       this.active.delete(id);
       this.onSettled?.(id);
@@ -721,7 +763,7 @@ export class SessionRouter {
     this.active.set(id, active);
     if (queuedMessage) this.publish('user_message', queuedMessage);
     if (event) this.publish('harness_switched', event, turnId);
-    return { turnId, accepted: true as const };
+    return { turnId, accepted: true as const, ready: readiness.promise };
   }
 
   private errorPayload(error: unknown) {
@@ -749,7 +791,11 @@ export class SessionRouter {
   private async runExternal(adapter: HarnessAdapter, session: Session, request: HarnessTurnRequest,
     before: () => Promise<string | undefined>, after: () => Promise<void>, synchronize: (id: string) => void,
     coveredByCheckpoint: (path: string) => boolean, active: Active,
-    options: { selectedIds: string[]; declaredWrites: Set<string>; contextFallback?: { reason: HandoffFallbackReason; message: string } }) {
+    options: {
+      selectedIds: string[]; declaredWrites: Set<string>;
+      localTurn: { userEventId: string; userContent: string };
+      contextFallback?: { reason: HandoffFallbackReason; message: string };
+    }) {
     const sessionId = session.id;
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
       : adapter.id === 'codex' ? 'codex' as const : undefined;
@@ -930,17 +976,31 @@ export class SessionRouter {
     const boundary = answerStart && answerStart < text.length ? { answerStart } : {};
     const terminal = { ...scope, stats: committedStats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
     const completedExternalId = externalId || deliveredExternalId || request.externalSessionId;
+    const imported = this.store.externalSessionImport(sessionId);
+    const trackedHarness = importedHarness;
+    const trackedExternalId = completedExternalId;
+    const trackedEvidence = sourceEvidence;
+    const shouldCheckImportedTurn = Boolean(delivered && trackedExternalId && trackedHarness && trackedEvidence &&
+      this.externalSessionContinuity && imported?.resumeBound &&
+      imported.sourceHarness === trackedHarness && imported.sourceExternalId === trackedExternalId);
     let completedSource: ExternalSessionCompletedTurn | undefined;
-    if (delivered && completedExternalId && importedHarness && sourceEvidence) {
+    let sourceCheckDeferred = false;
+    if (shouldCheckImportedTurn) {
       // 送达后即持有原生轮次或消息 ID，即使随后停止或断线，也核对原线程已经落盘的内容。
       // 原线程出现并发外部消息时不推进来源版本，后续同步会保留并补导这些消息。
-      completedSource = await this.externalSessionContinuity
-        ?.captureCompletedTurn(sessionId, importedHarness, completedExternalId, sourceEvidence)
-        .catch(() => undefined);
+      try {
+        completedSource = await this.externalSessionContinuity!.captureCompletedTurn(
+          sessionId, trackedHarness!, trackedExternalId!, trackedEvidence!);
+        sourceCheckDeferred = !completedSource?.messages.length;
+      } catch {
+        sourceCheckDeferred = true;
+      }
     }
     this.store.transaction(() => {
       if (reasoning) this.store.append(sessionId, 'assistant', 'reasoning_delta', { turnId: scope.turnId, delta: reasoning });
-      if (text.trim()) this.store.append(sessionId, 'assistant', 'assistant_message', { turnId: scope.turnId, content: text });
+      const assistantEventId = text.trim()
+        ? this.store.append(sessionId, 'assistant', 'assistant_message', { turnId: scope.turnId, content: text })
+        : undefined;
       if (delivered) this.store.updateSessionStats(sessionId, stats);
       if (failure) this.store.append(sessionId, 'system', 'turn_error', { ...scope, ...failure });
       else this.store.append(sessionId, 'system', 'turn_completed', terminal);
@@ -951,8 +1011,20 @@ export class SessionRouter {
         this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
       }
       if (completedSource) {
+        const local = {
+          ...options.localTurn,
+          ...(assistantEventId ? { assistantEventId, assistantContent: text } : {}),
+        };
         this.store.recordExternalSessionTurn(sessionId, completedSource.messages,
-          completedSource.sourceRevision, completedSource.sourceCwd);
+          local, completedSource.sourceRevision, completedSource.sourceCwd);
+      } else if (sourceCheckDeferred && shouldCheckImportedTurn) {
+        const local = {
+          ...options.localTurn,
+          ...(assistantEventId ? { assistantEventId, assistantContent: text } : {}),
+        };
+        // 收尾回读失败、超时或暂时为空时保留精确轮次证据，下次同步先补核再扫描。
+        this.store.recordPendingExternalSessionTurn(sessionId, scope.turnId, trackedHarness!,
+          trackedExternalId!, trackedEvidence, local);
       }
     });
     this.publish('turn_metrics', { ...scope, stats: committedStats });

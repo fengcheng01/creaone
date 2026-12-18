@@ -1341,11 +1341,15 @@ export async function startRuntime({
               (target === 'claude-code' || target === 'codex')) {
             const binding = store.harnessBinding(id, target);
             if (binding?.externalSessionId) {
+              const externalSessionId = binding.externalSessionId;
               const cwd = store.workspace(session.workspaceId).rootPath ?? hostHomeDirectory();
-              await externalSessions.verifyResume(id, target, binding.externalSessionId, cwd, shutdown.signal);
+              await externalSessions.withResumeCheck(id, () =>
+                externalSessions.verifyResume(id, target, externalSessionId, cwd, shutdown.signal));
             }
           }
-          return send(res, agent.start(id, input));
+          const started = agent.start(id, input);
+          await started.ready;
+          return send(res, { turnId: started.turnId, accepted: started.accepted });
         }
         if (method === 'POST' && action === 'guidance') {
           const input = await readBody(req, schemas.guidance);

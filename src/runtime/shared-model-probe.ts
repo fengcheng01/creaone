@@ -18,7 +18,7 @@ async function responseEvents(response: Response, signal: AbortSignal): Promise<
   const reader = response.body?.getReader();
   if (!reader) throw new ApiError(50201, '模型服务返回了空响应');
   const decoder = new TextDecoder();
-  let buffer = '';
+  let complete = '';
   let bytes = 0;
   try {
     for (;;) {
@@ -27,30 +27,26 @@ async function responseEvents(response: Response, signal: AbortSignal): Promise<
       if (done) break;
       bytes += value.byteLength;
       if (bytes > 2 * 1024 * 1024) throw new ApiError(50201, '模型连接测试响应过大');
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/gu, '\n');
-      let boundary = buffer.indexOf('\n\n');
-      while (boundary >= 0) {
-        const block = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        let event = 'message';
-        const data: string[] = [];
-        for (const line of block.split('\n')) {
-          if (line.startsWith('event:')) event = line.slice(6).trim();
-          if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
-        }
-        if (data.length) {
-          const text = data.join('\n');
-          if (text !== '[DONE]') {
-            try { events.push({ event, data: object(JSON.parse(text)) }); } catch {
-              throw new ApiError(50201, '模型服务返回了无法解析的流式事件');
-            }
-          }
-        }
-        boundary = buffer.indexOf('\n\n');
-      }
+      complete += decoder.decode(value, { stream: true });
     }
+    complete += decoder.decode();
   } finally {
     reader.releaseLock();
+  }
+  // 响应最多 2 MiB，统一在完整字节解码后再切事件，CR 与 LF 跨网络分块也不会破坏边界。
+  for (const block of complete.replace(/\r\n?/gu, '\n').split('\n\n')) {
+    let event = 'message';
+    const data: string[] = [];
+    for (const line of block.split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+    }
+    if (!data.length) continue;
+    const text = data.join('\n');
+    if (text === '[DONE]') continue;
+    try { events.push({ event, data: object(JSON.parse(text)) }); } catch {
+      throw new ApiError(50201, '模型服务返回了无法解析的流式事件');
+    }
   }
   return events;
 }
@@ -85,6 +81,9 @@ async function probeAnthropic(lease: SharedModelLease, signal: AbortSignal) {
     model: lease.modelId, max_tokens: 128, stream: true, tools, tool_choice: { type: 'any' },
     messages: [{ role: 'user', content: prompt }],
   }, signal);
+  if (first.some(frame => frame.event === 'error' || frame.data.type === 'error')) {
+    throw new ApiError(40001, '连接返回了失败的 Anthropic 事件');
+  }
   let toolId = '';
   let argumentsText = '';
   for (const frame of first) {
@@ -108,8 +107,19 @@ async function probeAnthropic(lease: SharedModelLease, signal: AbortSignal) {
       { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolId, content: '{"ok":true}' }] },
     ],
   }, signal);
+  if (second.some(frame => frame.event === 'error' || frame.data.type === 'error')) {
+    throw new ApiError(40001, '连接返回了失败的 Anthropic 事件');
+  }
   if (!second.some(frame => frame.event === 'message_stop' || frame.data.type === 'message_stop')) {
     throw new ApiError(40001, '连接在工具结果回传后未正常结束 Anthropic 流');
+  }
+  const text = second.map(frame => {
+    const delta = object(frame.data.delta);
+    const block = object(frame.data.content_block);
+    return typeof delta.text === 'string' ? delta.text : typeof block.text === 'string' ? block.text : '';
+  }).join('');
+  if (!text.trim()) {
+    throw new ApiError(40001, '连接在工具结果回传后没有返回可用的文本回复');
   }
 }
 
@@ -125,6 +135,38 @@ function responseFailure(events: SseEvent[]) {
   const error = events.find(frame => frame.event === 'error' || frame.data.type === 'error' ||
     frame.data.type === 'response.failed');
   if (error) throw new ApiError(40001, '连接返回了失败的 OpenAI Responses 事件');
+}
+
+function responseText(events: SseEvent[]) {
+  const chunks: string[] = [];
+  const contentText = (value: unknown) => {
+    if (!Array.isArray(value)) return;
+    for (const raw of value) {
+      const item = object(raw);
+      if ((item.type === 'output_text' || item.type === 'text') && typeof item.text === 'string') {
+        chunks.push(item.text);
+      } else if (Array.isArray(item.content)) {
+        contentText(item.content);
+      }
+    }
+  };
+  const output = (value: unknown) => {
+    if (!Array.isArray(value)) return;
+    for (const raw of value) {
+      const item = object(raw);
+      if (item.type === 'message') contentText(item.content);
+    }
+  };
+  for (const frame of events) {
+    const delta = frame.data.delta;
+    if ((frame.event === 'response.output_text.delta' || frame.data.type === 'response.output_text.delta') &&
+        typeof delta === 'string') chunks.push(delta);
+    const item = object(frame.data.item);
+    if (item.type === 'message') contentText(item.content);
+    const completed = object(frame.data.response);
+    output(completed.output);
+  }
+  return chunks.join('');
 }
 
 async function probeResponses(lease: SharedModelLease, signal: AbortSignal) {
@@ -165,6 +207,9 @@ async function probeResponses(lease: SharedModelLease, signal: AbortSignal) {
   responseFailure(second);
   const completed = second.some(frame => frame.event === 'response.completed' || frame.data.type === 'response.completed');
   if (!completed) throw new ApiError(40001, '连接在工具结果回传后未正常结束 Responses 流');
+  if (!responseText(second).trim()) {
+    throw new ApiError(40001, '连接在工具结果回传后没有返回可用的文本回复');
+  }
 }
 
 export async function probeSharedModel(lease: SharedModelLease, signal: AbortSignal): Promise<SharedModelProbeResult> {

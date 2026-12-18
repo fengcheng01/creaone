@@ -501,6 +501,10 @@ export interface GitCheckpointFile {
    * changed 表示归属记录的写后摘要与当前检查点不一致。
    */
   ownership?: 'confirmed' | 'unowned' | 'unverified' | 'changed';
+  /** 写入前的精确工作区权限；旧记录和外部引擎只声明路径时不猜细粒度权限。 */
+  modeBefore?: number | null;
+  /** 最后一笔已确认写入后的权限，用于识别检查点生成后的单独 chmod。 */
+  modeAfter?: number | null;
 }
 
 export interface GitCheckpoint {

@@ -14,6 +14,7 @@ import {
   resolveHandoffModeLabel,
   resolveHarnessDisplayMeta,
   resolveHarnessEffectiveModel,
+  resolveSelectedHarnessModel,
   shouldShowPersonalHarnessHint,
   syncHarnessDrafts
 } from "../src/utils/harness.ts";
@@ -231,6 +232,24 @@ test("引擎元数据解析、模型兜底、Handoff 文案与个人空间提示
   assert.equal(resolveHarnessEffectiveModel(mockClaude), "claude-sonnet-4-5");
   assert.equal(resolveHarnessEffectiveModel(mockClaude, "claude-haiku-4-5"), "claude-haiku-4-5");
   assert.equal(resolveHarnessEffectiveModel(mockClaude, "missing-model"), "claude-sonnet-4-5");
+  assert.equal(resolveSelectedHarnessModel(mockClaude, "creaone", {
+    preferredModelId: "shared-x",
+    sharedModels: ["native", "shared-x"]
+  }), "shared-x");
+  assert.equal(resolveSelectedHarnessModel(mockClaude, "creaone", {
+    preferredModelId: "removed-shared",
+    sharedModels: ["native", "shared-x"]
+  }), "removed-shared");
+  assert.equal(resolveSelectedHarnessModel(mockClaude, "default", {
+    preferredModelId: "shared-x",
+    sharedModels: ["shared-x"]
+  }), "claude-sonnet-4-5");
+  assert.equal(resolveSelectedHarnessModel(mockClaude, "native", {
+    preferredModelId: "removed-native"
+  }), "removed-native");
+  assert.equal(resolveSelectedHarnessModel({ ...mockClaude, models: [], sharedModelId: "shared-default" }, "creaone", {
+    sharedModels: ["shared-default", "shared-other"]
+  }), "shared-default");
 
   // Codex、Claude Code 已接入会话 MCP 的办公与浏览器工具，个人空间不再提示切回内置。
   assert.equal(shouldShowPersonalHarnessHint("personal", "claude-code", DEFAULT_HARNESS_LIST), false);

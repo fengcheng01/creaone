@@ -1601,10 +1601,14 @@ export class WorkflowPipelineEngine {
     const index = records.findLastIndex(record => record.id === execution.recoveryRecordId);
     if (index < 0) return;
     const record = records[index];
-    if (record.checks.some(item => item.kind === check.kind && item.label === check.label &&
-        item.decision === check.decision && item.detail === check.detail)) return;
+    const existingIndex = record.checks.findLastIndex(item => item.kind === check.kind && item.label === check.label);
+    const existing = existingIndex >= 0 ? record.checks[existingIndex] : undefined;
+    if (existing?.decision === check.decision && existing.detail === check.detail) return;
     const next = [...records];
-    next[index] = { ...record, checks: [...record.checks, { ...check, id: randomUUID() }].slice(-80) };
+    const checks = [...record.checks];
+    if (existingIndex >= 0) checks[existingIndex] = { ...check, id: existing!.id };
+    else checks.push({ ...check, id: randomUUID() });
+    next[index] = { ...record, checks: checks.slice(-80) };
     this.update(execution, { recoveryRecords: next });
   }
 
@@ -2195,6 +2199,26 @@ export class WorkflowPipelineEngine {
       if (!targets.length) continue;
       const outcome = await this.implementGroup(execution, phase, targets, isolated, issues, index > 0 ? groups[index - 1][0] : undefined);
       if (outcome) return outcome;
+      if (skipApplied) {
+        const previouslyVerified = execution.verifiedAppliedStages;
+        const currentVerified = await this.verifyAppliedStages(execution, isolated);
+        execution.verifiedAppliedStages = currentVerified;
+        for (const role of participants(execution.run.mode)) {
+          const wasVerified = execution.run.stages.some(stage =>
+            (stage.phase === 'implementing' || stage.phase === 'fixing') &&
+            stage.role === role && stage.round === execution.run.round &&
+            previouslyVerified?.has(stage.id) && !currentVerified.has(stage.id));
+          if (wasVerified) {
+            this.noteRecoveryCheck(execution, {
+              kind: phase === 'fixing' ? 'fix' : 'implement',
+              label: (phase === 'fixing' ? `第 ${execution.run.round} 轮` : '') + recoveryRoleNames[role] +
+                (phase === 'fixing' ? '返工' : '实现'),
+              decision: 'rerun',
+              detail: '上游阶段已重新执行，原产物依赖不再匹配，本阶段一并重跑',
+            });
+          }
+        }
+      }
     }
   }
 

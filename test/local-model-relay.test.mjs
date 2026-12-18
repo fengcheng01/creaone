@@ -168,6 +168,16 @@ function sse(response, frames) {
   response.end();
 }
 
+function sseChunked(response, frames, chunkSize = 1) {
+  const body = Buffer.from(frames.map(([event, data]) =>
+    `event: ${event}\r\ndata: ${JSON.stringify(data)}\r\n\r\n`).join(''));
+  response.writeHead(200, { 'content-type': 'text/event-stream' });
+  for (let offset = 0; offset < body.length; offset += chunkSize) {
+    response.write(body.subarray(offset, offset + chunkSize));
+  }
+  response.end();
+}
+
 test('连接探测确认 Anthropic 流式工具调用和工具结果回传', async t => {
   const received = [];
   const up = await upstream(async (request, response) => {
@@ -175,13 +185,16 @@ test('连接探测确认 Anthropic 流式工具调用和工具结果回传', asy
     for await (const chunk of request) chunks.push(chunk);
     received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
     if (received.length === 1) {
-      sse(response, [
+      sseChunked(response, [
         ['content_block_start', { type: 'content_block_start', content_block: { type: 'tool_use', id: 'tool-1', name: 'creaone_ping', input: {} } }],
         ['content_block_delta', { type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: '{"ok":true}' } }],
         ['message_stop', { type: 'message_stop' }],
       ]);
     } else {
-      sse(response, [['message_stop', { type: 'message_stop' }]]);
+      sseChunked(response, [
+        ['content_block_delta', { type: 'content_block_delta', delta: { type: 'text_delta', text: '连接正常' } }],
+        ['message_stop', { type: 'message_stop' }],
+      ]);
     }
   });
   const relay = await startLocalModelRelay();
@@ -205,14 +218,17 @@ test('连接探测确认 Responses 工具调用和后续 completed 事件', asyn
     for await (const chunk of request) chunks.push(chunk);
     received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
     if (received.length === 1) {
-      sse(response, [
+      sseChunked(response, [
         ['response.output_item.done', { type: 'response.output_item.done', item: {
           type: 'function_call', call_id: 'call-1', name: 'creaone_ping', arguments: '{"ok":true}',
         } }],
         ['response.completed', { type: 'response.completed', response: { status: 'completed', output: [] } }],
       ]);
     } else {
-      sse(response, [['response.completed', { type: 'response.completed', response: { status: 'completed', output: [] } }]]);
+      sseChunked(response, [
+        ['response.output_text.delta', { type: 'response.output_text.delta', delta: '连接正常' }],
+        ['response.completed', { type: 'response.completed', response: { status: 'completed', output: [] } }],
+      ]);
     }
   });
   const relay = await startLocalModelRelay();
@@ -227,4 +243,50 @@ test('连接探测确认 Responses 工具调用和后续 completed 事件', asyn
   assert.equal(received.length, 2);
   assert.equal(received[1].input.at(-1).type, 'function_call_output');
   assert.equal(received[1].input.at(-1).call_id, 'call-1');
+});
+
+test('连接探测拒绝只有结束帧、没有文本回复的工具回传', async t => {
+  for (const protocol of ['anthropic-messages', 'openai-responses']) {
+    const received = [];
+    const up = await upstream(async (request, response) => {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      if (received.length === 1) {
+        sse(response, protocol === 'anthropic-messages' ? [
+          ['content_block_start', { type: 'content_block_start', content_block: {
+            type: 'tool_use', id: 'empty-tool', name: 'creaone_ping', input: {}
+          } }],
+          ['content_block_delta', { type: 'content_block_delta', delta: {
+            type: 'input_json_delta', partial_json: '{"ok":true}'
+          } }],
+        ] : [
+          ['response.output_item.done', { type: 'response.output_item.done', item: {
+            type: 'function_call', call_id: 'empty-call', name: 'creaone_ping', arguments: '{"ok":true}'
+          } }],
+        ]);
+      } else {
+        sse(response, protocol === 'anthropic-messages'
+          ? [['message_stop', { type: 'message_stop' }]]
+          : [['response.completed', {
+            type: 'response.completed', response: { status: 'completed', output: [] }
+          }]]);
+      }
+    });
+    const relay = await startLocalModelRelay();
+    t.after(async () => { await relay.close(); await up.close(); });
+    const lease = relay.issue({
+      connectionId: 'empty-' + protocol,
+      revision: 'rev',
+      protocol,
+      baseUrl: up.url,
+      apiKey: 'secret',
+      authMode: protocol === 'anthropic-messages' ? 'x-api-key' : 'bearer',
+      modelId: 'probe-model',
+    });
+    await assert.rejects(
+      probeSharedModel(lease, new AbortController().signal),
+      /工具结果回传后没有返回可用的文本回复/u,
+    );
+  }
 });

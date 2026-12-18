@@ -164,9 +164,11 @@ export interface WorkflowApprovalSummary {
 
 export const workflowTrialScenarios: ReadonlyArray<{ id: Trial; label: string }> = [
   { id: 'pass', label: '首次审测通过' },
-  { id: 'frontend', label: '前端有问题' },
-  { id: 'backend', label: '后端有问题' },
-  { id: 'both', label: '两端都有问题' },
+  { id: 'frontend-style', label: '前端仅样式问题' },
+  { id: 'backend-style', label: '后端仅样式问题' },
+  { id: 'frontend', label: '前端行为变化（影响依赖）' },
+  { id: 'backend', label: '后端行为变化（影响依赖）' },
+  { id: 'both', label: '两端都有行为问题' },
   { id: 'contract', label: '契约冲突' },
   { id: 'repeat', label: '每轮出现相同问题' },
   { id: 'revise', label: '每次要求修改方案' }

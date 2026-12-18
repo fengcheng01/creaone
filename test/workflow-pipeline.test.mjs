@@ -2505,6 +2505,104 @@ test('实现中断只补未应用角色，已完成且文件未变的阶段不�
   assert.equal(readFileSync(join(f.root, 'backend.txt'), 'utf8'), '后端恢复版');
 });
 
+test('恢复时上游实现重新执行后，依赖它的下游会重新核对并重跑', { timeout: 90_000 }, async t => {
+  for (const first of ['backend', 'frontend']) {
+    const downstream = first === 'backend' ? 'frontend' : 'backend';
+    const calls = { frontend: 0, backend: 0 };
+    const upstreamFile = first + '.txt';
+    const downstreamFile = downstream + '.txt';
+    const f = await fixture(t, ({ task, toolCount }) => {
+      if (task.startsWith('[planning/')) return plan;
+      if (task.startsWith('[reviewing/')) return review();
+      const role = task.includes('/frontend/') ? 'frontend' : task.includes('/backend/') ? 'backend' : undefined;
+      if (!role || !task.startsWith('[implementing/')) return '完成';
+      if (toolCount) return '已完成写入';
+      calls[role]++;
+      if (role === first) {
+        return [['write_file', { path: upstreamFile, content: `上游第 ${calls[first]} 版` }]];
+      }
+      const source = readFileSync(join(f.root, upstreamFile), 'utf8');
+      return [['write_file', { path: downstreamFile, content: `消费 ${source}` }]];
+    });
+    await saveRoute(f, { first, frontend: true, backend: true });
+    await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+    assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+    const started = await f.launch(`${first} 先行依赖恢复`);
+    assert.equal(started.code, 0, started.message);
+    const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+    assert.equal(completed.status, 'completed', completed.errorMessage);
+    assert.equal(readFileSync(join(f.root, downstreamFile), 'utf8'), `消费 上游第 1 版`);
+    const snapshot = {
+      ...completed,
+      status: 'implementing',
+      currentPhase: 'implementing',
+      round: 0,
+      reviews: [],
+      stages: completed.stages.filter(stage => stage.phase === 'implementing'),
+      finalReportMd: '',
+      haltReason: null,
+      errorMessage: null,
+      checkpointIds: [],
+      activeEdgeIds: [],
+    };
+    await restoreInterruptedRun(f, snapshot);
+    writeFileSync(join(f.root, upstreamFile), '恢复前人工修改');
+    const fromResume = { ...calls };
+    const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+    assert.equal(recovered.code, 0, recovered.message);
+    const done = await f.latest(run => run.id === started.data.id && terminal(run));
+    assert.equal(done.status, 'completed', done.errorMessage);
+    assert.equal(calls[first], fromResume[first] + 1, `${first} 应重新执行`);
+    assert.equal(calls[downstream], fromResume[downstream] + 1, `${downstream} 的旧上游依赖已失效`);
+    assert.equal(readFileSync(join(f.root, downstreamFile), 'utf8'), `消费 上游第 2 版`);
+    const checks = done.recoveryRecords.at(-1)?.checks ?? [];
+    assert.ok(checks.some(check =>
+      check.kind === 'implement' && check.decision === 'rerun' && check.label.includes(
+        downstream === 'frontend' ? '前端' : '后端'
+      )), JSON.stringify(checks));
+  }
+});
+
+test('恢复时独立分支不会因另一分支重跑而扩大返工', { timeout: 60_000 }, async t => {
+  const calls = { frontend: 0, backend: 0 };
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[reviewing/')) return review();
+    const role = task.includes('/frontend/') ? 'frontend' : task.includes('/backend/') ? 'backend' : undefined;
+    if (!role || !task.startsWith('[implementing/')) return '完成';
+    if (toolCount) return '已完成写入';
+    calls[role]++;
+    return [['write_file', { path: role + '.txt', content: `${role} 第 ${calls[role]} 版` }]];
+  });
+  await saveRoute(f, { first: 'independent', frontend: true, backend: true });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  const started = await f.launch('独立分支恢复');
+  const completed = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(completed.status, 'completed', completed.errorMessage);
+  const snapshot = {
+    ...completed,
+    status: 'implementing',
+    currentPhase: 'implementing',
+    round: 0,
+    reviews: [],
+    stages: completed.stages.filter(stage => stage.phase === 'implementing'),
+    finalReportMd: '',
+    haltReason: null,
+    errorMessage: null,
+    checkpointIds: [],
+    activeEdgeIds: [],
+  };
+  await restoreInterruptedRun(f, snapshot);
+  writeFileSync(join(f.root, 'backend.txt'), '恢复前人工修改后端');
+  const recovered = await f.api(f.workflow + started.data.id + '/recover', 'POST', {});
+  assert.equal(recovered.code, 0, recovered.message);
+  const done = await f.latest(run => run.id === started.data.id && terminal(run));
+  assert.equal(done.status, 'completed', done.errorMessage);
+  assert.equal(calls.backend, 2);
+  assert.equal(calls.frontend, 1, '独立前端分支不应被后端重跑连带执行');
+});
+
 test('旧运行缺少复用证据时恢复会重跑该阶段，不把旧完成状态当作已核验结果', { timeout: 60_000 }, async t => {
   let frontendCalls = 0;
   let backendCalls = 0;

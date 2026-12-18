@@ -77,9 +77,31 @@ export function appendMessageQuote(
     return { text: existing, inserted: false, truncated: false };
   }
 
-  let maxChars = Math.min(MAX_MESSAGE_QUOTE_CHARS, normalized.length);
-  while (maxChars > 0) {
-    const formatted = formatMessageQuote(normalized, maxChars);
+  const quoteLimit = Math.min(MAX_MESSAGE_QUOTE_CHARS, normalized.length);
+  const fits = (chars: number) => formatMessageQuote(normalized, chars).text.length <= available;
+  let fit = fits(quoteLimit);
+  let low = 1;
+  let high = quoteLimit;
+  let chosen = fit ? quoteLimit : 0;
+  // 多行引用的格式化长度包含每行前缀，不能按原始长度直接扣减溢出量。
+  while (!fit && low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    if (fits(middle)) {
+      chosen = middle;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  if (chosen > 0) {
+    // 优先收在完整行边界；只有单行本身超过可容纳范围时才退到字符边界。
+    const continuesLine = chosen < normalized.length &&
+      normalized[chosen] !== "\n" && normalized[chosen - 1] !== "\n";
+    if (continuesLine) {
+      const lineBoundary = normalized.lastIndexOf("\n", chosen - 1);
+      if (lineBoundary > 0) chosen = lineBoundary;
+    }
+    const formatted = formatMessageQuote(normalized, chosen);
     if (formatted.text.length <= available) {
       return {
         text: existing + separator + formatted.text + FOLLOW_UP_GAP,
@@ -87,10 +109,6 @@ export function appendMessageQuote(
         truncated: formatted.truncated,
       };
     }
-    const overflow = formatted.text.length - available;
-    const next = Math.min(maxChars - 1, maxChars - overflow);
-    if (next < 1) break;
-    maxChars = next;
   }
   return { text: existing, inserted: false, truncated: false };
 }

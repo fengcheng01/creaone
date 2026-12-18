@@ -577,6 +577,26 @@ export function resolveHarnessEffectiveModel(
   return harness.models[0]?.id ?? "";
 }
 
+/**
+ * 按模型来源解析外部 Agent 的实际模型。
+ * 原生默认只参考 Agent 清单，共享连接只参考该连接的模型；固定选择即使暂时缺失也原样保留，
+ * 让界面提示用户重选，避免静默换成清单中的另一个模型。
+ */
+export function resolveSelectedHarnessModel(
+  harness: HarnessInfo | undefined,
+  source: "default" | "native" | "creaone",
+  options: { preferredModelId?: string; sharedModels?: readonly string[]; sharedDefaultModelId?: string } = {}
+): string {
+  const preferred = (options.preferredModelId ?? "").trim();
+  if (source === "default") return resolveHarnessEffectiveModel(harness);
+  if (source === "native") return preferred || resolveHarnessEffectiveModel(harness);
+  if (preferred) return preferred;
+  const shared = (options.sharedModels ?? []).map((model) => model.trim()).filter(Boolean);
+  const sharedDefault = (options.sharedDefaultModelId ?? harness?.sharedModelId ?? "").trim();
+  if (sharedDefault && (!shared.length || shared.includes(sharedDefault))) return sharedDefault;
+  return shared[0] ?? sharedDefault;
+}
+
 /** 判断在当前工作空间下选择外部编码引擎时是否需要展示轻量提示 */
 export function shouldShowPersonalHarnessHint(
   workspaceKind: WorkspaceKind | undefined,

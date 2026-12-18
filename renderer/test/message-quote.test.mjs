@@ -85,6 +85,21 @@ test("接近草稿上限时仍为追问预留空间，剩余空间不足则不�
   assert.equal(blocked.text, nearlyFull);
 });
 
+test("多行短句按格式化后的长度保留最长可行前缀，不因首行溢出而整体拒绝", () => {
+  const existing = "字".repeat(19_008);
+  const selection = Array.from({ length: 500 }, (_, index) => String.fromCharCode(65 + (index % 26))).join("\n");
+  const appended = appendMessageQuote(existing, selection);
+  assert.equal(appended.inserted, true);
+  assert.equal(appended.truncated, true);
+  assert.ok(appended.text.length <= MAX_DRAFT_TEXT_LENGTH - MESSAGE_QUOTE_FOLLOW_UP_RESERVE);
+  assert.match(appended.text, /> [A-Z]\n> [A-Z]/u);
+  assert.match(appended.text, /引用已按长度截断/u);
+  const quotedBody = appended.text.split("> 引用 Agent 回复\n>\n")[1]?.split("\n>\n> _（引用已按长度截断）_")[0] ?? "";
+  const rows = quotedBody.split("\n");
+  assert.ok(rows.length > 100, `应保留大量完整短行，实际 ${rows.length}`);
+  assert.ok(rows.every(row => /^> [A-Z]$/u.test(row)), "截断应停在完整行边界");
+});
+
 test("回复正文已接入选区右键菜单并写回当前会话草稿", () => {
   const markdown = readFileSync(new URL("../src/components/MarkdownRenderer.tsx", import.meta.url), "utf8");
   const chat = readFileSync(new URL("../src/components/ChatStage.tsx", import.meta.url), "utf8");

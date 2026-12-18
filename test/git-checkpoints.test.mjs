@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -57,6 +57,18 @@ test('检查点保护 Git index，整轮回滚先检测所有文件，再恢复�
 
 function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
+}
+
+function writeEvidence(before, after, mode) {
+  return [{
+    filePath: 'draft.txt',
+    writes: [{
+      beforeHash: sha256(before),
+      afterHash: sha256(after),
+      beforeMode: mode,
+      afterMode: mode,
+    }],
+  }];
 }
 
 async function checkpointFixture(t, prefix) {
@@ -178,6 +190,66 @@ test('外部引擎只声明路径而没有写后摘要时不会覆盖同文件�
   assert.equal(result.partial, true);
   assert.deepEqual(result.skippedFiles, [{ filePath: 'draft.txt', reason: 'unverified' }]);
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户同文件手工编辑\n');
+});
+
+test('首次工具写入前的人工修改会打断归属证据，普通整轮回滚保留现场', async t => {
+  const { root, session, repo, checkpoints } = await checkpointFixture(t, 'creaone-pre-write-edit-');
+  const before = await checkpoints.captureBefore(session.id, 'pre-write-edit', 'codex', repo);
+  writeFileSync(join(root, 'draft.txt'), '用户工具前编辑\n');
+  writeFileSync(join(root, 'draft.txt'), 'Agent 写入\n');
+  const checkpoint = await checkpoints.captureAfter(before, repo, [],
+    writeEvidence('用户工具前编辑\n', 'Agent 写入\n', 0o644));
+  assert.equal(checkpoint.files[0].ownership, 'changed');
+  const result = await checkpoints.revertTurn(session.id, 'pre-write-edit', true);
+  assert.equal(result.reverted, false);
+  assert.deepEqual(result.skippedFiles, [{ filePath: 'draft.txt', reason: 'changed' }]);
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), 'Agent 写入\n');
+});
+
+test('同轮两次工具写入之间有人工修改时不会用整轮回滚覆盖', async t => {
+  const { root, session, repo, checkpoints } = await checkpointFixture(t, 'creaone-between-writes-');
+  const before = await checkpoints.captureBefore(session.id, 'between-writes', 'codex', repo);
+  writeFileSync(join(root, 'draft.txt'), '第一次 Agent 写入\n');
+  writeFileSync(join(root, 'draft.txt'), '用户中间编辑\n');
+  writeFileSync(join(root, 'draft.txt'), '第二次 Agent 写入\n');
+  const checkpoint = await checkpoints.captureAfter(before, repo, [], [{
+    filePath: 'draft.txt',
+    writes: [
+      { beforeHash: sha256('原始\n'), afterHash: sha256('第一次 Agent 写入\n'), beforeMode: 0o644, afterMode: 0o644 },
+      { beforeHash: sha256('用户中间编辑\n'), afterHash: sha256('第二次 Agent 写入\n'), beforeMode: 0o644, afterMode: 0o644 },
+    ],
+  }]);
+  assert.equal(checkpoint.files[0].ownership, 'changed');
+  const result = await checkpoints.revertTurn(session.id, 'between-writes', true);
+  assert.equal(result.reverted, false);
+  assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '第二次 Agent 写入\n');
+});
+
+test('整轮回滚保留精确文件权限，并识别检查点后的单独 chmod', async t => {
+  for (const mode of [0o600, 0o640, 0o700]) {
+    const { root, session, repo, checkpoints } = await checkpointFixture(
+      t, `creaone-mode-${mode.toString(8)}-`);
+    const file = join(root, 'draft.txt');
+    chmodSync(file, mode);
+    const beforeMode = statSync(file).mode & 0o777;
+    const before = await checkpoints.captureBefore(session.id, 'mode-turn-' + mode, 'codex', repo);
+    writeFileSync(file, 'Agent 保留权限\n');
+    chmodSync(file, beforeMode);
+    const checkpoint = await checkpoints.captureAfter(before, repo, [],
+      writeEvidence('原始\n', 'Agent 保留权限\n', beforeMode));
+    assert.equal(checkpoint.files[0].ownership, 'confirmed');
+    assert.equal(checkpoint.files[0].modeBefore, beforeMode);
+    assert.equal(checkpoint.files[0].modeAfter, beforeMode);
+    chmodSync(file, 0o600);
+    if (beforeMode !== 0o600) {
+      await assert.rejects(checkpoints.revertTurn(session.id, 'mode-turn-' + mode, false), { code: 40901 });
+      chmodSync(file, beforeMode);
+    }
+    const result = await checkpoints.revertTurn(session.id, 'mode-turn-' + mode, false);
+    assert.equal(result.reverted, true);
+    assert.equal(statSync(file).mode & 0o777, beforeMode);
+    assert.equal(readFileSync(file, 'utf8'), '原始\n');
+  }
 });
 
 test('改动文件的差异预览按总耗时封顶，超出预算的文件保留增删统计并注明预览已省略', async t => {

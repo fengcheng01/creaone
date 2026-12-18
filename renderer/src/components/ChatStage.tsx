@@ -1951,6 +1951,11 @@ export const ChatStage: React.FC = () => {
     && Boolean(selectedHarnessModelId)
     && activeHarnessInfo.models.length > 0
     && !activeHarnessInfo.models.some((model) => model.id === selectedHarnessModelId);
+  const selectedSharedModelMissing = activeHarness !== "creaone-native"
+    && selectedHarnessModelSource === "creaone"
+    && Boolean(selectedHarnessModelId)
+    && Boolean(selectedSharedConnection?.models.length)
+    && !selectedSharedConnection?.models.includes(selectedHarnessModelId);
 
   /** 仅展示已启用且所属插件未停用/未隔离的 Skills */
   const enabledSkills = useMemo(
@@ -3617,7 +3622,9 @@ export const ChatStage: React.FC = () => {
                       <span className="model-trigger-name">
                         {selectedNativeModelMissing
                           ? "固定模型已不可用 · 重选"
-                          : selectedSharedConnection
+                          : selectedSharedModelMissing
+                            ? "共享模型已不可用 · 重选"
+                            : selectedSharedConnection
                           ? `${selectedSharedConnection.name} · ${selectedHarnessModelId}`
                           : selectedExternalModelOption?.label || selectedHarnessModelId || "默认模型"}
                       </span>
@@ -3714,6 +3721,13 @@ export const ChatStage: React.FC = () => {
                           <div className="model-popover-empty">
                             <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
                               固定模型「{selectedHarnessModelId}」已不在当前清单中。请重选模型，或改为跟随 Agent 默认。
+                            </div>
+                          </div>
+                        )}
+                        {selectedSharedModelMissing && (
+                          <div className="model-popover-empty">
+                            <div style={{ fontSize: 12, color: "var(--warning, #d97706)" }}>
+                              共享模型「{selectedHarnessModelId}」已不在所选连接的清单中。请重选模型或连接。
                             </div>
                           </div>
                         )}

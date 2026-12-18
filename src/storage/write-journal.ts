@@ -12,6 +12,15 @@ type Entry = Pick<WriteRecovery, 'id' | 'turnId' | 'filePath' | 'beforeHash' | '
   beforeMode: number | null; afterMode: number | null; status: 'prepared' | 'applied';
   hasProposal: number; backup: string | null; preview: string | null; superseded: number;
 };
+export interface WriteOwnershipEvidence {
+  filePath: string;
+  writes: Array<{
+    beforeHash: string;
+    afterHash: string;
+    beforeMode: number | null;
+    afterMode: number | null;
+  }>;
+}
 const columns = `w.id,w.turn_id AS turnId,w.file_path AS filePath,w.created_at AS createdAt,w.source,
   w.before_hash AS beforeHash,w.after_hash AS afterHash,w.before_mode AS beforeMode,w.after_mode AS afterMode,
   w.snapshot_json ->> 'snapshotPath' AS backup, w.status,w.proposed IS NOT NULL AS hasProposal,substr(w.snapshot_json ->> 'diffText',1,16000) AS preview,
@@ -47,11 +56,27 @@ export class WriteJournal {
       snapshot_json=CASE WHEN ? THEN snapshot_json ELSE NULL END WHERE id=?`, result, Number(waitForCheckpoint), id);
   }
 
-  /** 返回待确认写入的写后摘要，供检查点证明当前文件确实来自这次合并。 */
-  ownership(ids: readonly string[]) {
+  /** 返回完整写入链，供检查点证明轮前、逐次写入间和最终内容都没有断点。 */
+  ownership(ids: readonly string[]): WriteOwnershipEvidence[] {
     if (!ids.length) return [];
-    return this.store.all<{ filePath: string; afterHash: string }>(`SELECT file_path AS filePath, after_hash AS afterHash
-      FROM file_writes WHERE id IN (${ids.map(() => '?').join(',')})`, ...ids);
+    const rows = this.store.all<{
+      filePath: string; beforeHash: string; afterHash: string;
+      beforeMode: number | null; afterMode: number | null;
+    }>(`SELECT file_path AS filePath,before_hash AS beforeHash,after_hash AS afterHash,
+      before_mode AS beforeMode,after_mode AS afterMode
+      FROM file_writes WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY rowid`, ...ids);
+    const grouped = new Map<string, WriteOwnershipEvidence['writes']>();
+    for (const row of rows) {
+      const writes = grouped.get(row.filePath) ?? [];
+      writes.push({
+        beforeHash: row.beforeHash,
+        afterHash: row.afterHash,
+        beforeMode: row.beforeMode,
+        afterMode: row.afterMode,
+      });
+      grouped.set(row.filePath, writes);
+    }
+    return [...grouped].map(([filePath, writes]) => ({ filePath, writes }));
   }
 
   private markInterruptedTurn(sessionId: string, turnId: string) {

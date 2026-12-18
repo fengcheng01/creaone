@@ -1233,12 +1233,42 @@ test("试运行按实际依赖和责任方推演，单端与只审测模式不�
   assert.match(trialRoute(bounded, "full", "repeat", { ...profile, haltOnRepeatedError: false }).at(-1), /审测上限/);
 });
 
+test("返工试运行区分样式、行为与契约影响，并阻断未授权的依赖返工", async () => {
+  const {
+    applyRouting, fixTargetsForIssues, trialIssues, trialRoute
+  } = await import("../../common/workflow-routing.ts");
+  const profile = { ...DEFAULT_ORCHESTRATION_PROFILE, haltOnContractConflict: true };
+  const backendFirst = applyRouting(buildDefaultStandardGraphElements(), {
+    first: "backend", frontend: false, backend: true, maxRevisions: 1
+  }, 2);
+
+  const style = trialRoute(backendFirst, "full", "backend-style", profile);
+  assert.ok(style.indexOf("审测 1") < style.indexOf("后端返工"));
+  assert.ok(style.indexOf("后端返工") < style.lastIndexOf("汇总改动"));
+  assert.ok(style.lastIndexOf("汇总改动") < style.indexOf("审测 2"));
+  assert.equal(style.at(-1), "交付");
+  assert.equal(
+    fixTargetsForIssues(backendFirst, "full", trialIssues("backend", ["frontend", "backend"])),
+    null,
+    "后端行为变化必须沿依赖传给前端，前端返工未启用时实际规则会阻断"
+  );
+  assert.match(trialRoute(backendFirst, "full", "backend", profile).at(-1), /人工处理/u);
+  assert.match(trialRoute(backendFirst, "full", "contract", profile).at(-1), /契约冲突/u);
+
+  const frontendFirst = applyRouting(buildDefaultStandardGraphElements(), {
+    first: "frontend", frontend: true, backend: false, maxRevisions: 1
+  }, 2);
+  const frontendStyle = trialRoute(frontendFirst, "full", "frontend-style", profile);
+  assert.equal(frontendStyle.at(-1), "交付");
+  assert.equal(frontendStyle.includes("后端返工"), false);
+});
+
 test("专项审查独立投影，试运行逐轮检查，移除后恢复原路径", async () => {
   const { withReviewChecks, applyRouting, trialRoute, routingError } = await import("../../common/workflow-routing.ts");
   const graph = applyRouting(buildDefaultStandardGraphElements(), { first: "frontend", frontend: true, backend: true, maxRevisions: 1 }, 2);
   const next = withReviewChecks(graph, [{ role: "custom", id: "docs", title: "文档检查", type: "role", permission: "read_only", prompt: "检查示例" }]);
   assert.equal(routingError(next), undefined);
-  assert.deepEqual(trialRoute(next, "review_only", "frontend", DEFAULT_ORCHESTRATION_PROFILE),
+  assert.deepEqual(trialRoute(next, "review_only", "frontend-style", DEFAULT_ORCHESTRATION_PROFILE),
     ["文档检查", "审测 1", "前端返工", "汇总改动", "文档检查", "审测 2", "交付"]);
   const run = createSampleRun({ mode: "review_only", status: "reviewing", graphSnapshot: next, reviews: [],
     stages: [{ phase: "reviewing", role: "reviewer", nodeId: "docs", status: "running", trigger: "已进入专项" }] });

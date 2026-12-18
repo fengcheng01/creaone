@@ -4,6 +4,9 @@ import {
 } from "lucide-react";
 import { apiClient } from "../api/client";
 import { useWorkbench } from "../stores/workbench";
+import {
+  effectiveExternalImportWorkspace, externalImportPreviewCurrent, externalSessionSourceKey
+} from "../utils/externalSessionImport";
 import type {
   ExternalSessionHarness, ExternalSessionPreview, ExternalSessionSummary
 } from "../types/contract";
@@ -37,6 +40,7 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
   const dialogRef = useRef<HTMLDialogElement>(null);
   const listRequestRef = useRef(0);
   const previewRequestRef = useRef(0);
+  const selectedSourceRef = useRef("");
   const { workspaces, activeWorkspace, importExternalSession } = useWorkbench();
   const [harnessId, setHarnessId] = useState<ExternalSessionHarness>("claude-code");
   const [query, setQuery] = useState("");
@@ -47,6 +51,7 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<ExternalSessionPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [selectedSourceKey, setSelectedSourceKey] = useState("");
   const [mode, setMode] = useState<"history" | "resume">("history");
   const [workspaceId, setWorkspaceId] = useState("");
   const [createWorkspace, setCreateWorkspace] = useState(false);
@@ -58,6 +63,8 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
     if (!open) {
       listRequestRef.current++;
       previewRequestRef.current++;
+      selectedSourceRef.current = "";
+      setSelectedSourceKey("");
       if (dialog?.open) dialog.close();
       setSessions([]);
       setNextCursor(undefined);
@@ -109,6 +116,8 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
     setSessions([]);
     setNextCursor(undefined);
     setPreview(null);
+    setSelectedSourceKey("");
+    selectedSourceRef.current = "";
     setNotice(null);
     setError(null);
     setMode("history");
@@ -125,6 +134,8 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
     if (next === harnessId) return;
     listRequestRef.current++;
     previewRequestRef.current++;
+    selectedSourceRef.current = "";
+    setSelectedSourceKey("");
     setHarnessId(next);
     setSessions([]);
     setNextCursor(undefined);
@@ -137,6 +148,10 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
 
   const openPreview = async (session: ExternalSessionSummary) => {
     const requestId = ++previewRequestRef.current;
+    const sourceKey = externalSessionSourceKey(session);
+    selectedSourceRef.current = sourceKey;
+    setSelectedSourceKey(sourceKey);
+    setPreview(null);
     setPreviewLoading(true);
     setError(null);
     setNotice(null);
@@ -147,7 +162,7 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
         externalId: session.externalId,
         limit: 30
       });
-      if (requestId !== previewRequestRef.current) return;
+      if (requestId !== previewRequestRef.current || selectedSourceRef.current !== sourceKey) return;
       setPreview(next);
       setMode("history");
       const matched = next.matchedWorkspaceId ||
@@ -156,10 +171,12 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
       setWorkspaceId(matched);
       setCreateWorkspace(Boolean(next.cwdAvailable && !next.matchedWorkspaceId));
     } catch (cause) {
-      if (requestId !== previewRequestRef.current) return;
+      if (requestId !== previewRequestRef.current || selectedSourceRef.current !== sourceKey) return;
       setError(cause instanceof Error ? cause.message : "预览来源会话失败");
     } finally {
-      if (requestId === previewRequestRef.current) setPreviewLoading(false);
+      if (requestId === previewRequestRef.current && selectedSourceRef.current === sourceKey) {
+        setPreviewLoading(false);
+      }
     }
   };
 
@@ -190,9 +207,12 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
   };
 
   const submitImport = async () => {
-    if (!preview || importing) return;
+    if (!preview || importing || !externalImportPreviewCurrent(selectedSourceKey, preview, previewLoading)) return;
     if (mode === "resume" && !preview.canResume) return;
-    if (!createWorkspace && !workspaceId) {
+    const selection = effectiveExternalImportWorkspace(mode, preview, { workspaceId, createWorkspace });
+    const effectiveWorkspaceId = selection.workspaceId;
+    const effectiveCreateWorkspace = selection.createWorkspace;
+    if (!effectiveCreateWorkspace && !effectiveWorkspaceId) {
       setError("请选择要复用或登记的工作区");
       return;
     }
@@ -204,7 +224,7 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
         profileKey: preview.profileKey,
         externalId: preview.externalId,
         mode,
-        ...(createWorkspace ? { createWorkspace: true } : { workspaceId })
+        ...(effectiveCreateWorkspace ? { createWorkspace: true } : { workspaceId: effectiveWorkspaceId })
       });
       if (!result) return;
       setNotice(result.truncated
@@ -222,6 +242,9 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
 
   const matched = Boolean(preview?.matchedWorkspaceId);
   const resumeDisabled = !preview?.canResume;
+  const workspaceSelection = effectiveExternalImportWorkspace(mode, preview, { workspaceId, createWorkspace });
+  const effectiveWorkspaceId = workspaceSelection.workspaceId;
+  const effectiveCreateWorkspace = workspaceSelection.createWorkspace;
 
   return (
     <dialog
@@ -265,6 +288,8 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
           onSubmit={(event) => {
             event.preventDefault();
             previewRequestRef.current++;
+            selectedSourceRef.current = "";
+            setSelectedSourceKey("");
             setPreviewLoading(false);
             setPreview(null);
             setAppliedQuery(query.trim());
@@ -308,7 +333,9 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
               <button
                 key={`${session.profileKey}:${session.externalId}`}
                 type="button"
-                className={`external-session-row ${preview?.externalId === session.externalId ? "active" : ""}`}
+                className={`external-session-row ${
+                  selectedSourceKey === externalSessionSourceKey(session) ? "active" : ""
+                }`}
                 onClick={() => void openPreview(session)}
               >
                 <div className="external-session-title">
@@ -407,8 +434,8 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
                   <label>
                     <span>导入到工作区</span>
                     <select
-                      value={workspaceId}
-                      disabled={createWorkspace || (mode === "resume" && matched)}
+                      value={effectiveWorkspaceId}
+                      disabled={effectiveCreateWorkspace || (mode === "resume" && matched)}
                       onChange={(event) => setWorkspaceId(event.target.value)}
                     >
                       <option value="">请选择工作区</option>
@@ -423,7 +450,7 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
                     <label className="external-import-check">
                       <input
                         type="checkbox"
-                        checked={createWorkspace}
+                        checked={effectiveCreateWorkspace}
                         onChange={(event) => setCreateWorkspace(event.target.checked)}
                       />
                       <span>把原目录登记为工作区（不创建目录、不复制仓库、不检出分支）</span>
@@ -444,7 +471,8 @@ export const ExternalSessionImportDialog: React.FC<ExternalSessionImportDialogPr
             <button
               type="button"
               className="btn btn-accent"
-              disabled={!preview || importing || (mode === "resume" && resumeDisabled)}
+              disabled={!externalImportPreviewCurrent(selectedSourceKey, preview, previewLoading) ||
+                importing || (mode === "resume" && resumeDisabled)}
               onClick={() => void submitImport()}
             >
               {importing

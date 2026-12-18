@@ -206,7 +206,29 @@ export function fixTargetsForIssues(graph: WorkflowGraphRecord | undefined, mode
   return fixTargets(graph, mode, [...owners]);
 }
 
-export type Trial = 'pass' | Implementer | 'both' | 'contract' | 'repeat' | 'revise';
+export type Trial = 'pass' | Implementer | `${Implementer}-style` | 'both' | 'contract' | 'repeat' | 'revise';
+
+/**
+ * 试运行使用的结构化问题假设。行为变化沿正常实现依赖传播，纯样式只返工所属端；
+ * 与运行时审测使用同一个 fixTargetsForIssues，避免预演与真实调度分叉。
+ */
+export function trialIssues(trial: Trial, active: Implementer[]): WorkflowReviewIssue[] {
+  const issue = (owner: 'frontend' | 'backend' | 'contract', impact: WorkflowReviewIssue['impact'], index: number) => ({
+    id: `trial-${index}`,
+    severity: 'major' as const,
+    owner,
+    impact,
+    summary: '试运行问题假设',
+  });
+  if (trial === 'contract') return [issue('contract', 'contract', 0)];
+  if (trial === 'both') return implementers.map((owner, index) => issue(owner, 'behavior', index));
+  if (trial === 'repeat') return active.map((owner, index) => issue(owner, 'behavior', index));
+  if (trial === 'frontend-style') return [issue('frontend', 'style', 0)];
+  if (trial === 'backend-style') return [issue('backend', 'style', 0)];
+  if (trial === 'frontend' || trial === 'backend') return [issue(trial, 'behavior', 0)];
+  return [];
+}
+
 export function trialRoute(graph: WorkflowGraphRecord, mode: WorkflowRunMode, trial: Trial,
   profile: { requirePlanApproval: boolean; maxReviewRounds: number; haltOnContractConflict: boolean; haltOnRepeatedError: boolean }) {
   const steps: string[] = [];
@@ -236,7 +258,7 @@ export function trialRoute(graph: WorkflowGraphRecord, mode: WorkflowRunMode, tr
     if (trial === 'pass' || trial === 'revise' || (round > 1 && trial !== 'repeat')) return [...steps, '交付'];
     if (trial === 'contract' && profile.haltOnContractConflict) return [...steps, '契约冲突，停止'];
     if (round > 1 && trial === 'repeat' && profile.haltOnRepeatedError) return [...steps, '问题重复，停止'];
-    const roles = fixTargets(graph, mode, trial === 'both' ? implementers : trial === 'repeat' ? participants(mode) : [trial]);
+    const roles = fixTargetsForIssues(graph, mode, trialIssues(trial, participants(mode)));
     if (!roles) return [...steps, '需要人工处理，停止'];
     if (round === rounds) return [...steps, '达到审测上限，停止'];
     implement(roles, '返工');

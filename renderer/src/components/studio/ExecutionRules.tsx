@@ -113,8 +113,9 @@ export function ExecutionRules({ graph, profile, onSave, onClose, busy }: {
             </select>
             <select aria-label="模拟结果" value={trial} onChange={event => setTrial(event.target.value as Trial)}>
               <option value="pass">首次审测通过</option>
-              <option value="frontend">前端有问题</option><option value="backend">后端有问题</option>
-              <option value="both">两端都有问题</option><option value="contract">契约冲突</option>
+              <option value="frontend-style">前端仅样式问题</option><option value="backend-style">后端仅样式问题</option>
+              <option value="frontend">前端行为变化（影响依赖）</option><option value="backend">后端行为变化（影响依赖）</option>
+              <option value="both">两端都有行为问题</option><option value="contract">契约冲突</option>
               <option value="repeat">每轮出现相同问题</option>
               {approval && mode !== "review_only" && <option value="revise">每次要求修改方案</option>}
             </select>

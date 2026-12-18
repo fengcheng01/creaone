@@ -75,7 +75,20 @@ const schema = /* sql */ `
     role TEXT NOT NULL,
     created_at TEXT,
     origin TEXT NOT NULL DEFAULT 'imported',
+    content TEXT,
+    body_synced INTEGER NOT NULL DEFAULT 0,
+    event_id TEXT,
     PRIMARY KEY(session_id, source_item_id)
+  );
+  CREATE TABLE IF NOT EXISTS external_session_pending_turns (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_id TEXT NOT NULL,
+    source_harness TEXT NOT NULL,
+    source_external_id TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    local_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS session_handoff_selections (
     id TEXT PRIMARY KEY,
@@ -465,9 +478,18 @@ export function migrate(db: DatabaseSync): void {
       receiver_version: 'INTEGER NOT NULL DEFAULT 0',
       route_id: "TEXT NOT NULL DEFAULT ''",
     });
+    const externalMessageColumns = db.prepare('PRAGMA table_info(external_session_messages)').all().map(column => column.name);
     addMissingColumns(db, 'external_session_messages', {
       origin: "TEXT NOT NULL DEFAULT 'imported'",
+      content: 'TEXT',
+      body_synced: 'INTEGER NOT NULL DEFAULT 0',
+      event_id: 'TEXT',
     });
+    if (!externalMessageColumns.includes('body_synced')) {
+      // 旧版登记表没有正文同步状态，但也只有 imported 和已经完成本地续聊的 local 两类。
+      // 两者在升级前都已按已登记消息跳过；保留这个语义，升级后首次同步才不会重复导入旧续聊。
+      db.exec('UPDATE external_session_messages SET body_synced=1');
+    }
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });
     addMissingColumns(db, 'session_queues', { workflow_count: 'INTEGER NOT NULL DEFAULT 0' });
