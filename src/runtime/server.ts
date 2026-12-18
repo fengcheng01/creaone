@@ -532,6 +532,7 @@ export async function startRuntime({
       (context.masterHarness === NATIVE_HARNESS && pipeline.isTurnActive(context.sessionId, context.turnId)),
     onTaskRunning: task => pipeline.taskRunning(task),
     onTaskTrace: (task, trace, output) => pipeline.taskTrace(task, trace, output),
+    onTaskValidationResult: (task, result) => pipeline.taskValidationResult(task, result),
     onSettled: id => advanceSession(id),
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
     acquireWorkspaceLock: (id, rootPath, taskId, signal) => agent.acquireWorkspaceWriteLock(id, rootPath, taskId, signal),

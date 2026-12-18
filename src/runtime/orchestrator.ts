@@ -3,10 +3,10 @@ import { mkdirSync } from 'node:fs';
 import { relative } from 'node:path';
 import { z } from 'zod';
 import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../platform/paths.ts';
-import { agentTaskModeSchema, NATIVE_HARNESS, reasoningLevelSchema } from '../shared/contract.ts';
+import { agentTaskModeSchema, NATIVE_HARNESS, projectActionResultSchema, reasoningLevelSchema } from '../shared/contract.ts';
 import type {
-  AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeTaskResult, Publish, ReasoningLevel, Session,
-  WorkflowModelBinding, WorkflowTraceEntry,
+  AgentTaskRecord, CancelTaskResult, DiscardTaskResult, HarnessId, MergeTaskResult, ProjectActionId, Publish,
+  ReasoningLevel, Session, WorkflowModelBinding, WorkflowTraceEntry, WorkflowValidationResult,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
@@ -87,6 +87,7 @@ type Work = {
   reasoning?: ReasoningLevel;
   validationGrants?: readonly WorkerValidationGrant[];
   validationCwd?: string;
+  pendingValidationCalls: Map<string, ProjectActionId>;
   dynamicProbes: { seen: Set<string>; locked: boolean };
   done: PromiseWithResolvers<void>;
   persistenceError?: TaskPersistenceError;
@@ -117,6 +118,8 @@ interface Options {
   isMasterActive(context: OrchestratorContext): boolean;
   onTaskRunning?(task: AgentTaskRecord): void;
   onTaskTrace?(task: AgentTaskRecord, trace: WorkflowTraceEntry, output?: string): void;
+  /** 仅记录真实执行返回的项目验证结果，供编排交付门禁使用。 */
+  onTaskValidationResult?(task: AgentTaskRecord, result: WorkflowValidationResult): void;
   /** 最后一个后台 Worker 退出后通知会话空闲；只应在没有 queued/running Worker 时调用。 */
   onSettled?(sessionId: string): void;
   withRepoLock<T>(sessionId: string, repo: string, callback: () => Promise<T>): Promise<T>;
@@ -323,7 +326,8 @@ export class OrchestratorEngine {
       captureWorkspaceDiff: ctx.captureWorkspaceDiff, reasoning,
       validationGrants: authorization?.validationGrants ? [...authorization.validationGrants] : undefined,
       releaseAdapter: adapter.kind === 'acp' ? this.options.registry.retain(adapter) : undefined,
-      controller, dynamicProbes: { seen: new Set(), locked: false }, done: Promise.withResolvers<void>() };
+      controller, pendingValidationCalls: new Map(), dynamicProbes: { seen: new Set(), locked: false },
+      done: Promise.withResolvers<void>() };
     // 父级执行尝试的取消信号就是全部 Worker 的停止信号。断开时等待 Worker 自己的
     // 宽限退出流程收尾，避免上层已经返回“已取消”，后台模型或可写工具还在继续。
     const stopWithParent = () => { void this.cancel(work); };
@@ -578,6 +582,62 @@ export class OrchestratorEngine {
             } else if (type === 'tool_result' && 'ok' in data && typeof data.ok === 'boolean') {
               const elapsed = 'durationMs' in data && typeof data.durationMs === 'number' ? data.durationMs : 0;
               const summary = 'summary' in data && typeof data.summary === 'string' ? data.summary : undefined;
+              const callId = 'callId' in data && typeof data.callId === 'string' ? data.callId : undefined;
+              const parsedAction = data.toolName === 'run_project_action' && 'output' in data
+                ? projectActionResultSchema.safeParse(data.output) : undefined;
+              const pendingAction = callId ? work.pendingValidationCalls.get(callId) : undefined;
+              if (callId && pendingAction) {
+                work.pendingValidationCalls.delete(callId);
+                const structured = parsedAction?.success && parsedAction.data.actionId === pendingAction
+                  ? parsedAction.data : undefined;
+                const timestamp = now();
+                const rawOutput = object('output' in data ? data.output : undefined);
+                const exitCode = Number.isInteger(rawOutput.exitCode) ? rawOutput.exitCode as number : undefined;
+                const result: WorkflowValidationResult = structured
+                  ? {
+                      actionId: pendingAction,
+                      status: structured.status === 'passed' &&
+                        (data.ok !== true || rawOutput.timedOut === true ||
+                          (structured.exitCode !== null && structured.exitCode !== 0))
+                        ? 'failed' : structured.status,
+                      summary: structured.summary,
+                      exitCode: structured.exitCode,
+                      executedAt: structured.executedAt,
+                      recordedAt: timestamp,
+                      callId,
+                    }
+                  : {
+                      actionId: pendingAction,
+                      status: data.ok && rawOutput.timedOut !== true &&
+                        (exitCode === undefined || exitCode === 0) ? 'passed' : 'failed',
+                      summary: data.ok && rawOutput.timedOut !== true &&
+                        (exitCode === undefined || exitCode === 0)
+                        ? '项目验证命令执行通过'
+                        : exitCode !== undefined
+                          ? `项目验证命令执行失败（退出码 ${exitCode}）`
+                          : '项目验证命令执行失败',
+                      ...(exitCode !== undefined ? { exitCode } : {}),
+                      executedAt: timestamp,
+                      recordedAt: timestamp,
+                      callId,
+                    };
+                this.options.onTaskValidationResult?.(publicAgentTask(work.task), result);
+              } else if (work.task.workerHarness === NATIVE_HARNESS && callId &&
+                  parsedAction?.success) {
+                const structured = parsedAction.data;
+                const timestamp = now();
+                this.options.onTaskValidationResult?.(publicAgentTask(work.task), {
+                  actionId: structured.actionId,
+                  status: structured.status === 'passed' &&
+                    (data.ok !== true || (structured.exitCode !== null && structured.exitCode !== 0))
+                    ? 'failed' : structured.status,
+                  summary: structured.summary,
+                  exitCode: structured.exitCode,
+                  executedAt: structured.executedAt,
+                  recordedAt: timestamp,
+                  callId,
+                });
+              }
               const action = tools.get(data.callId);
               tools.delete(data.callId);
               report(toolResultSummary(action?.detail, data.ok, summary),
@@ -862,6 +922,7 @@ export class OrchestratorEngine {
       authorizedValidation,
     });
     if (decision.action === 'allow') {
+      if (authorizedValidation) work.pendingValidationCalls.set(tool.callId, authorizedValidation.actionId);
       audit?.({
         toolName: tool.toolName, outcome: 'auto_allow', reason: decision.reason,
         ...(tool.riskLevel !== 'L1' ? { riskLevel: tool.riskLevel } : {}),
@@ -902,6 +963,7 @@ export class OrchestratorEngine {
       ...(decision.riskLevel !== 'L1' ? { riskLevel: decision.riskLevel } : {}),
     });
     if (!approved && dynamicRetry) work.dynamicProbes.locked = true;
+    if (approved && authorizedValidation) work.pendingValidationCalls.set(tool.callId, authorizedValidation.actionId);
     return approved;
   }
 

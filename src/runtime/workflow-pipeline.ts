@@ -14,6 +14,7 @@ import type {
   WorkflowRun, WorkflowRunMode, WorkflowRunStatus, WorkflowStageRecord, WorkflowStageReviewResult, WorkflowStartInput,
   WorkflowStageHandoff, WorkflowStageReuseDependency,
   WorkflowTraceEntry, WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, WorkflowAttachmentRef,
+  WorkflowValidationResult,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import {
@@ -24,7 +25,7 @@ import {
   type Implementer as ImplementationRole,
 } from '../../common/workflow-routing.ts';
 import { workflowRunAuditMarkdown } from '../../common/workflow-diagnosis.ts';
-import { workflowRoleEvidence } from '../../common/workflow-delivery.ts';
+import { workflowRoleEvidence, workflowValidationBlockers } from '../../common/workflow-delivery.ts';
 import { workflowRecoveryHistoryMarkdown, workflowRecoveryPlan } from '../../common/workflow-recovery.ts';
 import { validateWorkflowGraph, workflowControlNode, workflowRoleNode } from '../shared/workflow-graph.ts';
 import type { Store, WorkflowRunPatch } from '../storage/db.ts';
@@ -783,6 +784,7 @@ function deliveryBlockers(run: WorkflowRun, review?: WorkflowReviewRound) {
       blockers.push('实现阶段在本轮审测后发生了变化');
     }
   }
+  blockers.push(...workflowValidationBlockers(run, review));
   return blockers;
 }
 
@@ -1803,7 +1805,12 @@ export class WorkflowPipelineEngine {
     const exhausted = input.decision === 'revise' && remainingRevisions(run) === 0;
     // 先提交批准结果，再清除内存中的等待对象。写库失败时保留原审批，调用方可以原样重试或停止。
     if (input.decision === 'approve') {
-      const approvedPlan = { version: execution.run.planVersion ?? 0, digest: planDigest(execution.run), approvedAt: now() };
+      const approvedPlan = {
+        version: execution.run.planVersion ?? 0,
+        digest: planDigest(execution.run),
+        approvedAt: now(),
+        ...(validationActions.length ? { validationActions } : {}),
+      };
       const targets = implementationGroups(run.graphSnapshot, participants(run.mode, run.graphSnapshot))[0];
       this.update(execution, {
         status, currentPhase: status, loopTriggered: false, planApproval: approvedPlan,
@@ -1914,6 +1921,20 @@ export class WorkflowPipelineEngine {
       execution.traceFlushTimer = setTimeout(() => this.flushPendingTraces(execution), Math.max(1, interval - elapsed));
       execution.traceFlushTimer.unref();
     }
+  }
+
+  taskValidationResult(task: AgentTaskRecord, result: WorkflowValidationResult) {
+    const execution = this.active.get(task.sessionId);
+    if (execution?.run.turnId !== task.parentTurnId) return;
+    const stage = execution.run.stages.find(item => item.taskId === task.id);
+    if (!stage || stage.invalidatedAt || (stage.phase !== 'implementing' && stage.phase !== 'fixing')) return;
+    const existing = stage.validationResults ?? [];
+    if (result.callId && existing.some(item => item.callId === result.callId && item.actionId === result.actionId)) return;
+    const next: WorkflowValidationResult = {
+      ...result,
+      summary: result.summary.replace(/\s+/gu, ' ').trim().slice(0, 500),
+    };
+    this.updateStage(execution, stage.id, { validationResults: [...existing, next].slice(-24) });
   }
 
   /** 在创建运行记录前固化附件身份与内容摘要；后续恢复、继续和重跑只引用这份快照。 */

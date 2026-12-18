@@ -821,6 +821,15 @@ export interface WorkflowStageReviewResult {
   summary: string;
   issues: WorkflowReviewIssue[];
 }
+export interface WorkflowValidationResult {
+  actionId: ProjectActionId;
+  status: ProjectActionStatus;
+  summary: string;
+  exitCode?: number | null;
+  executedAt: string;
+  recordedAt: string;
+  callId?: string;
+}
 export interface WorkflowWorkspaceFingerprint {
   digest: string;
   files: number;
@@ -928,6 +937,8 @@ export interface WorkflowStageRecord {
   reviewInvalidated?: boolean;
   /** 生成该审测阶段结果时实际核验的工作区范围。 */
   reviewWorkspaceVerification?: WorkflowWorkspaceVerification;
+  /** 本阶段真实执行过的项目验证动作；交付门禁只采信当前候选阶段中的最新结果。 */
+  validationResults?: WorkflowValidationResult[];
   id: string;
   phase: 'planning' | 'implementing' | 'reviewing' | 'fixing';
   role: OrchestrationRoleId;
@@ -1021,6 +1032,8 @@ export interface WorkflowPlanApproval {
   version: number;
   digest: string;
   approvedAt: string;
+  /** 批准计划时选定的必需验收动作；执行授权仍只绑定当前执行实例，不随恢复继承。 */
+  validationActions?: ProjectActionId[];
 }
 
 export type PreviewResource =

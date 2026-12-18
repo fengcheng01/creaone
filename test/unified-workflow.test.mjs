@@ -43,6 +43,13 @@ const failedReview = '```json\n' + JSON.stringify({
   }],
 }) + '\n```';
 
+function commitPackageManifest(root, testScript) {
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts: { test: testScript } }));
+  execFileSync('git', ['-C', root, 'add', 'package.json']);
+  execFileSync('git', ['-C', root, '-c', 'user.name=CreaOne Test', '-c', 'user.email=test@example.invalid',
+    'commit', '-m', 'add package manifest'], { stdio: 'ignore' });
+}
+
 function adapter(id, state) {
   const capabilities = {
     canBeMaster: true,
@@ -113,6 +120,24 @@ function adapter(id, state) {
       }
       writeFileSync(join(request.cwd, 'backend.txt'), `backend implementation ${attempt + 1}\n`);
       if (state.writeFrontend) writeFileSync(join(request.cwd, 'frontend.txt'), `frontend implementation ${attempt + 1}\n`);
+      for (const grant of request.worker?.validationGrants ?? []) {
+        const outcomes = state.validationOutcomes[grant.actionId];
+        if (!outcomes?.length || !grant.command) continue;
+        for (let index = 0; outcomes.length; index += 1) {
+          const status = outcomes.shift();
+          const callId = `validation-${state.calls.length}-${attempt + 1}-${grant.actionId}-${index}`;
+          const allowed = await callbacks.approve({
+            callId, toolName: 'run_shell', commandOrPath: grant.command, riskLevel: 'L3',
+          }, request.signal);
+          if (!allowed) continue;
+          callbacks.emit('tool_result', {
+            callId, toolName: 'run_shell', ok: status === 'passed',
+            output: { exitCode: status === 'passed' ? 0 : 1 },
+            summary: status === 'passed' ? '项目验证命令执行通过' : '项目验证命令执行失败',
+            durationMs: 1,
+          });
+        }
+      }
       callbacks.emit('text_delta', { delta: '统一实现已完成并写入实际修改。' });
     },
   };
@@ -134,6 +159,9 @@ async function fixture(t, configure = {}) {
     holdFirstImplementation: configure.holdFirstImplementation ?? false,
     maxReviewRounds: configure.maxReviewRounds ?? 3,
     useWorktree: configure.useWorktree ?? false,
+    validationOutcomes: Object.fromEntries(
+      Object.entries(configure.validationOutcomes ?? {}).map(([id, values]) => [id, [...values]]),
+    ),
   };
   const adapters = [
     adapter('test-plan', state),
@@ -174,7 +202,7 @@ async function fixture(t, configure = {}) {
   await ok('/orchestration/profile', 'PATCH', {
     presetId: configure.standard ? 'all-star' : 'unified-implementation',
     implementationMode: configure.standard ? 'standard' : 'unified',
-    requirePlanApproval: false,
+    requirePlanApproval: configure.requirePlanApproval ?? false,
     useWorktreeForParallel: state.useWorktree,
     maxReviewRounds: state.maxReviewRounds,
     roles: {
@@ -321,6 +349,92 @@ test('审查验收未通过时，统一实现流程不会误报交付', { timeou
   assert.equal(finished.reviews.at(-1)?.passed, false);
   assert.notEqual(workflowDeliveryEvidence(finished).state, 'ready');
   assert.equal(f.state.calls.filter(item => item.role === 'unified').length, 1);
+});
+
+test('必需 npm 测试失败时，审查通过也不能交付', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, {
+    requirePlanApproval: true,
+    useWorktree: true,
+    validationOutcomes: { npm_test: ['failed'] },
+  });
+  commitPackageManifest(f.root, 'node -e "process.exit(1)"');
+  const started = await f.launch('实现后运行必需测试');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  const approved = await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_test'],
+  });
+  assert.deepEqual(approved.planApproval.validationActions, ['npm_test']);
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.equal(finished.haltReason, 'review_not_passed');
+  assert.match(finished.errorMessage, /必需验证「测试（npm run test）」未通过/u);
+  assert.equal(f.state.calls.filter(item => item.role === 'reviewer').length, 1);
+  const validation = finished.stages.flatMap(stage => stage.validationResults ?? []).at(-1);
+  assert.equal(validation?.status, 'failed');
+  assert.equal(validation?.exitCode, 1);
+  const evidence = workflowDeliveryEvidence(finished);
+  assert.equal(evidence.state, 'blocked');
+  assert.ok(evidence.blockers.some(item => /必需验证「测试（npm run test）」未通过/u.test(item)));
+  assert.equal(evidence.validations[0].state, 'failed');
+});
+
+test('必需 npm 测试未执行时，审查文字不能替代验证结果', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, { requirePlanApproval: true, useWorktree: true });
+  commitPackageManifest(f.root, 'node -e "process.exit(0)"');
+  const started = await f.launch('实现后必须运行测试');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_test'],
+  });
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.match(finished.errorMessage, /尚未在当前候选上执行/u);
+  assert.equal(workflowDeliveryEvidence(finished).validations[0].state, 'missing');
+});
+
+test('同一候选先失败后重跑通过，才解除必需验证阻塞', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, {
+    requirePlanApproval: true,
+    useWorktree: true,
+    validationOutcomes: { npm_test: ['failed', 'passed'] },
+  });
+  commitPackageManifest(f.root, 'node -e "process.exit(0)"');
+  const started = await f.launch('失败后在同一候选重跑验证');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_test'],
+  });
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'completed', JSON.stringify(finished));
+  assert.deepEqual(finished.stages.flatMap(stage => stage.validationResults ?? [])
+    .map(result => result.status), ['failed', 'passed']);
+  assert.equal(workflowDeliveryEvidence(finished).state, 'ready');
+});
+
+test('返工后旧候选上的验证通过不能替新候选放行', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, {
+    requirePlanApproval: true,
+    useWorktree: true,
+    reviews: [failedReview, passedReview],
+    validationOutcomes: { npm_test: ['passed'] },
+  });
+  commitPackageManifest(f.root, 'node -e "process.exit(0)"');
+  const started = await f.launch('首轮验证通过但审查失败，返工后必须重新验证');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_test'],
+  });
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.equal(finished.stages.filter(stage => stage.phase === 'fixing').length, 1);
+  assert.match(finished.errorMessage, /缺少属于当前候选和本轮审测的结果/u);
+  const evidence = workflowDeliveryEvidence(finished);
+  assert.equal(evidence.state, 'blocked');
+  assert.equal(evidence.validations[0].state, 'stale');
 });
 
 test('手动选择旧模板后仍按前后端两个节点执行', { timeout: 30_000 }, async t => {

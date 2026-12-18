@@ -88,7 +88,10 @@ async function fixture(t, respond = () => '已完成', options = {}) {
   } });
   let runtime;
   const start = async () => {
-    runtime = await startRuntime({ host: createKeychain(), home: data, externalHarnesses: options.externalHarnesses ?? [], islandBridgePath });
+    runtime = await startRuntime({
+      host: createKeychain(), home: data, externalHarnesses: options.externalHarnesses ?? [], islandBridgePath,
+      ...(options.projectActionExecutor && { projectActionExecutor: options.projectActionExecutor }),
+    });
   };
   t.after(async () => { await runtime?.close(); await fake.close(); rmSync(home, { recursive: true, force: true }); });
   await start();
@@ -129,6 +132,21 @@ async function fixture(t, respond = () => '已完成', options = {}) {
 }
 
 const terminal = run => ['completed', 'halted', 'failed', 'cancelled'].includes(run.status);
+const successfulProjectAction = async (_command, args) => {
+  if (args.length === 1 && args[0] === '-version') {
+    return {
+      stdout: '', stderr: 'openjdk version "1.8.0_402"', exitCode: 0, timedOut: false,
+      truncated: false, treeTerminated: null,
+    };
+  }
+  if (args.at(-1) === '--version') {
+    return {
+      stdout: 'Apache Maven 3.9.9', stderr: '', exitCode: 0, timedOut: false,
+      truncated: false, treeTerminated: null,
+    };
+  }
+  return { stdout: '', stderr: '', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null };
+};
 
 test('编排预设、配置校验与持久化，预检按模式拦截并仅对本次运行回退', async t => {
   const f = await fixture(t, ({ task }) => task.startsWith('[planning/') ? plan : review(), { bridge: true });
@@ -474,10 +492,13 @@ test('计划批准选定的 Maven 验证授权随自动重试保留，未启用�
     if (task.startsWith('[reviewing/')) return review();
     if (task.startsWith('[implementing/frontend/')) {
       grantsSeen.push(body.messages.find(message => message.role === 'system')?.content ?? '');
-      return grantsSeen.length === 1 ? '暂未写入' : [['write_file', { path: 'frontend.txt', content: '完成' }]];
+      return grantsSeen.length === 1 ? '暂未写入' : [
+        ['write_file', { path: 'frontend.txt', content: '完成' }],
+        ['run_project_action', { actionId: 'compile' }],
+      ];
     }
     return '已完成';
-  });
+  }, { projectActionExecutor: successfulProjectAction });
   const jdkHome = join(f.data, 'JDK 8');
   const mavenHome = join(f.data, 'Maven');
   for (const directory of [join(jdkHome, 'bin'), join(mavenHome, 'bin'), join(mavenHome, 'boot')]) {
@@ -519,6 +540,9 @@ test('计划批准选定的 Maven 验证授权随自动重试保留，未启用�
   assert.ok(grantsSeen.every(prompt => prompt.includes('本次编排计划已获得下列验证动作授权')));
   assert.ok(grantsSeen.every(prompt => prompt.includes('-Dstyle.color=never test-compile')));
   assert.ok(grantsSeen.every(prompt => prompt.includes('Maven')));
+  assert.equal(done.stages
+    .flatMap(stage => stage.validationResults ?? [])
+    .find(result => result.actionId === 'compile')?.status, 'passed');
 });
 
 test('计划批准可仅绑定 npm build/test，不要求 Maven 信任且授权只指向项目根固定脚本', { timeout: 65_000 }, async t => {
@@ -528,11 +552,15 @@ test('计划批准可仅绑定 npm build/test，不要求 Maven 信任且授权�
     if (task.startsWith('[reviewing/')) return review();
     if (task.startsWith('[implementing/frontend/')) {
       grantsSeen.push(body.messages.find(message => message.role === 'system')?.content ?? '');
-      return [['write_file', { path: 'frontend.txt', content: '完成' }]];
+      return [
+        ['write_file', { path: 'frontend.txt', content: '完成' }],
+        ['run_project_action', { actionId: 'npm_build' }],
+        ['run_project_action', { actionId: 'npm_test' }],
+      ];
     }
     if (task.startsWith('[implementing/backend/')) return [['write_file', { path: 'backend.txt', content: '完成' }]];
     return '已完成';
-  });
+  }, { projectActionExecutor: successfulProjectAction });
   writeFileSync(join(f.root, 'package.json'), JSON.stringify({
     scripts: { build: 'node scripts/build.mjs', test: 'node scripts/test.mjs' },
   }));
@@ -567,6 +595,8 @@ test('计划批准可仅绑定 npm build/test，不要求 Maven 信任且授权�
   assert.ok(grantsSeen.every(prompt => prompt.includes('npm_test')));
   assert.ok(grantsSeen.every(prompt => /npm-cli\.js run build/u.test(prompt)));
   assert.ok(grantsSeen.every(prompt => /npm-cli\.js run test/u.test(prompt)));
+  assert.deepEqual(done.stages.flatMap(stage => stage.validationResults ?? [])
+    .map(result => result.actionId).sort(), ['npm_build', 'npm_test']);
 });
 
 test('规划拒绝、契约冲突、重复问题与达到轮次上限均生成报告', async t => {

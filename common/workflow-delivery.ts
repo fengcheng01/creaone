@@ -1,4 +1,6 @@
-import type { WorkflowReviewRound, WorkflowRun, WorkflowStageRecord } from '../src/shared/contract.ts';
+import type {
+  ProjectActionId, ProjectActionStatus, WorkflowReviewRound, WorkflowRun, WorkflowStageRecord,
+} from '../src/shared/contract.ts';
 import { isUnifiedWorkflow, participants, type Implementer } from './workflow-routing.ts';
 
 export type WorkflowRoleEvidenceState = 'delivered' | 'reviewed-no-change' | 'running' | 'unresolved';
@@ -46,6 +48,15 @@ export interface WorkflowUnmergedEvidence {
   nodeId?: string;
 }
 
+export interface WorkflowValidationEvidence {
+  actionId: ProjectActionId;
+  label: string;
+  state: 'passed' | 'failed' | 'missing' | 'stale';
+  status?: ProjectActionStatus;
+  summary: string;
+  executedAt?: string;
+}
+
 export interface WorkflowDeliveryEvidence {
   state: WorkflowDeliveryEvidenceState;
   label: string;
@@ -54,10 +65,29 @@ export interface WorkflowDeliveryEvidence {
   roles: WorkflowRoleEvidence[];
   review: WorkflowReviewEvidence;
   unmerged: WorkflowUnmergedEvidence[];
+  validations: WorkflowValidationEvidence[];
   blockers: string[];
 }
 
 const roleNames: Record<Implementer, string> = { frontend: '前端', backend: '后端' };
+const validationActionNames: Record<ProjectActionId, string> = {
+  compile: '编译（test-compile）',
+  test_class: '运行指定测试类（test）',
+  npm_ci: '安装依赖（npm ci）',
+  npm_build: '构建（npm run build）',
+  npm_test: '测试（npm run test）',
+};
+const validationStatusNames: Record<ProjectActionStatus, string> = {
+  passed: '通过',
+  failed: '失败',
+  no_tests: '没有实际执行测试',
+  dependencies_missing: '依赖未准备',
+  env_error: '运行环境错误',
+  rejected: '未获准执行',
+  approval_timeout: '等待审批超时',
+  timed_out: '执行超时',
+  aborted: '执行被取消',
+};
 const terminalStatuses = new Set<WorkflowRun['status']>(['completed', 'halted', 'failed', 'cancelled']);
 
 function currentPlanVersion(run: WorkflowRun) {
@@ -277,12 +307,79 @@ function workflowUnmergedEvidence(run: WorkflowRun, roles: WorkflowRoleEvidence[
   });
 }
 
+function currentImplementationCandidate(run: WorkflowRun) {
+  const stages = run.stages.filter(stage =>
+    !stage.invalidatedAt && (stage.phase === 'implementing' || stage.phase === 'fixing') &&
+    stage.status === 'completed');
+  const latest = stages.at(-1);
+  if (!latest) return [];
+  return stages.filter(stage => stage.round === latest.round &&
+    (!stage.attemptId || !latest.attemptId || stage.attemptId === latest.attemptId));
+}
+
+/** 必需验证只认当前候选阶段中、当前审测前最后一次真实执行结果。 */
+export function workflowValidationEvidence(
+  run: WorkflowRun,
+  review: WorkflowReviewRound | undefined = run.reviews.at(-1),
+): WorkflowValidationEvidence[] {
+  const actions = [...new Set(run.planApproval?.validationActions ?? [])];
+  if (!actions.length) return [];
+  const candidateStages = currentImplementationCandidate(run);
+  const reviewTime = review ? Date.parse(review.finishedAt) : Number.POSITIVE_INFINITY;
+  return actions.map(actionId => {
+    const candidates = candidateStages.flatMap(stage => (stage.validationResults ?? [])
+      .filter(result => result.actionId === actionId)
+      .map((result, index) => ({ result, order: index })));
+    const current = review
+      ? candidates.filter(item => Number.isFinite(Date.parse(item.result.executedAt)) &&
+        Date.parse(item.result.executedAt) <= reviewTime)
+      : candidates;
+    const latest = [...current].sort((left, right) =>
+      Date.parse(left.result.executedAt) - Date.parse(right.result.executedAt) ||
+      left.order - right.order).at(-1)?.result;
+    const label = validationActionNames[actionId];
+    if (!latest) {
+      const old = run.stages.some(stage => (stage.validationResults ?? [])
+        .some(result => result.actionId === actionId));
+      return {
+        actionId, label, state: old ? 'stale' as const : 'missing' as const,
+        summary: old ? '已有结果不属于当前实现候选或当前审测' : '尚未在当前实现候选上执行',
+      };
+    }
+    if (latest.status === 'passed') {
+      return {
+        actionId, label, state: 'passed' as const, status: latest.status,
+        summary: latest.summary || '验证通过',
+        executedAt: latest.executedAt,
+      };
+    }
+    return {
+      actionId, label, state: 'failed' as const, status: latest.status,
+      summary: validationStatusNames[latest.status] + (latest.summary ? '：' + latest.summary : ''),
+      executedAt: latest.executedAt,
+    };
+  });
+}
+
+export function workflowValidationBlockers(
+  run: WorkflowRun,
+  review: WorkflowReviewRound | undefined = run.reviews.at(-1),
+) {
+  return workflowValidationEvidence(run, review).flatMap(item => {
+    if (item.state === 'passed') return [];
+    if (item.state === 'missing') return [`必需验证「${item.label}」尚未在当前候选上执行`];
+    if (item.state === 'stale') return [`必需验证「${item.label}」缺少属于当前候选和本轮审测的结果`];
+    return [`必需验证「${item.label}」未通过（${item.summary}）`];
+  });
+}
+
 /** 汇总当前运行真正可用于交付核对的依据；历史尝试仍留作诊断，不参与这里。 */
 export function workflowDeliveryEvidence(run: WorkflowRun): WorkflowDeliveryEvidence {
   const plan = workflowPlanEvidence(run);
   const roles = workflowRoleEvidence(run);
   const review = workflowReviewEvidence(run);
   const unmerged = workflowUnmergedEvidence(run, roles);
+  const validations = workflowValidationEvidence(run);
   const blockers: string[] = [];
   if (plan.state === 'pending') blockers.push(plan.label);
   for (const role of roles) {
@@ -291,6 +388,7 @@ export function workflowDeliveryEvidence(run: WorkflowRun): WorkflowDeliveryEvid
     }
   }
   if (review.state !== 'passed') blockers.push(review.label);
+  blockers.push(...workflowValidationBlockers(run));
   const terminal = terminalStatuses.has(run.status);
   const state: WorkflowDeliveryEvidenceState = !terminal
     ? 'in-progress'
@@ -304,7 +402,7 @@ export function workflowDeliveryEvidence(run: WorkflowRun): WorkflowDeliveryEvid
       ? blockers.length ? '运行结束后会再次核对下列依据；等待审批或阶段执行期间出现缺口属于正常过程。'
         : '当前可核对的依据已经齐全，等待运行完成最终结算。'
       : `尚有 ${blockers.length} 项依据不满足交付条件，先核对缺失阶段或重新审测。`;
-  return { state, label, summary, plan, roles, review, unmerged, blockers };
+  return { state, label, summary, plan, roles, review, unmerged, validations, blockers };
 }
 
 function markdownCell(value: string) {
@@ -352,6 +450,14 @@ export function workflowDeliveryMarkdown(evidence: WorkflowDeliveryEvidence) {
       ...evidence.roles.map(role =>
         `| ${role.label} | ${roleStateLabel(role.state)} | ${markdownCell(role.reason)} | ${role.files} |`)
     );
+  }
+  if (evidence.validations.length) {
+    lines.push('', '**必需验证**', ...evidence.validations.map(item => {
+      const state = item.state === 'passed' ? '通过'
+        : item.state === 'missing' ? '尚未执行'
+          : item.state === 'stale' ? '旧候选结果，不计入本轮' : '未通过';
+      return `- ${item.label}：${state}${item.summary ? ' · ' + markdownCell(item.summary) : ''}`;
+    }));
   }
   if (evidence.unmerged.length) {
     lines.push(
