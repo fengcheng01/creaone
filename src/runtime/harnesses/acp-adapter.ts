@@ -93,7 +93,7 @@ function sanitizeProbeError(error: unknown) {
 function isQoderCredentialFailure(error: unknown) {
   const rpcDetail = error && typeof error === 'object' ? (error as { rpcDetail?: unknown }).rpcDetail : undefined;
   const message = `${typeof rpcDetail === 'string' ? rpcDetail : ''} ${error instanceof Error ? error.message : String(error ?? '')}`;
-  return /鉴权|认证|登录|凭据|credential|unauthori[sz]ed|not\s+logged|api[-_ ]?key|personal\s+access\s+token|oauth/iu
+  return /鉴权|认证|登录|凭据|credential|authentication\s+(?:required|failed)|unauthori[sz]ed|not\s+(?:logged|authenticated)|api[-_ ]?key|personal\s+access\s+token|oauth/iu
     .test(message);
 }
 

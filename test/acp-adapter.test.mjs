@@ -109,6 +109,12 @@ test('Qoder 探测区分版本、ACP 握手、未登录和普通建会话错误'
   assert.match(signedOutCn.reason, /qodercn login/u);
   assert.doesNotMatch(signedOutCn.reason, /运行 qoder login/u);
 
+  const signedOutEnglish = await probeQoder(['--authentication-required'], 'qoder-cn');
+  assert.equal(signedOutEnglish.available, true);
+  assert.equal(signedOutEnglish.authenticated, false);
+  assert.match(signedOutEnglish.reason, /已安装并完成 ACP 握手，但尚未登录/u);
+  assert.match(signedOutEnglish.reason, /qodercn login/u);
+
   const sessionFailed = await probeQoder(['--session-failed']);
   assert.equal(sessionFailed.available, true);
   assert.equal(sessionFailed.authenticated, false);

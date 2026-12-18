@@ -122,6 +122,10 @@ createInterface({ input: process.stdin }).on('line', async line => {
       agentCapabilities: { loadSession: !flag('no-resume'), mcpCapabilities: { http: !flag('no-mcp') } } });
   } else if (method === 'session/new' || method === 'session/load') {
     assert.ok(Array.isArray(params.mcpServers));
+    if (method === 'session/new' && flag('authentication-required')) {
+      send({ id, error: { code: -32000, message: 'Authentication required' } });
+      return;
+    }
     if (method === 'session/new' && flag('auth-required')) {
       send({ id, error: { code: -32000, message: '需要登录' } });
       return;

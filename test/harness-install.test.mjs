@@ -231,8 +231,23 @@ test('引擎一键安装只执行固定的 npm 命令，按目标可执行文件
     realpathSync.native(join(global, 'bin', windows ? 'qodercn.cmd' : 'qodercn')));
   assert.equal(qoderCn.data.harness.id, 'qoder-cn');
 
+  // 清除手动路径后，后续重装失败必须保留安装器上次验证成功的自动入口。
+  const automatic = await api('/harnesses/codex/config', { executablePath: '' }, 'PATCH');
+  assert.equal(automatic.code, 0, automatic.message);
+  assert.equal(automatic.data.executablePath, realpathSync.native(join(global, 'bin', windows ? 'codex.cmd' : 'codex')));
   writeFileSync(marker, 'failed');
   assert.equal((await install('codex')).code, 50001, '旧版本仍在时，安装失败不能报成功');
+  process.env[pathKey] = empty;
+  try {
+    const afterFailure = await api('/harnesses', undefined, 'GET');
+    const preserved = afterFailure.data.find(item => item.id === 'codex');
+    assert.equal(preserved.available, true);
+    assert.equal(preserved.version, '0.50.0');
+    assert.equal(preserved.executablePath,
+      realpathSync.native(join(global, 'bin', windows ? 'codex.cmd' : 'codex')));
+  } finally {
+    process.env[pathKey] = originalPath;
+  }
   assert.equal((await api('/harnesses/codex/upgrade', { command: 'anything' })).code, 40001);
   assert.equal(process.env[pathKey], originalPath);
 });
