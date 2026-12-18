@@ -21,6 +21,14 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * 路由身份与登记时不一致。这条输入没有发出，原文保留，等用户核对后再决定；
+ * 协调器、会话路由与共享连接派发前共用同一原因码。
+ */
+export function routeChanged(message = '等待期间执行配置、模型连接或权限已变化，没有发送这条消息。请核对后重试、转为排队或撤回') {
+  return new ApiError(40901, message, 'ROUTE_CHANGED');
+}
+
 const timeoutCodes = new Set(['ETIMEDOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT']);
 const interruptedCodes = new Set(['UND_ERR_SOCKET', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE', 'ECONNABORTED']);
 const networkCodes = new Set(['ECONNREFUSED', 'ENOTFOUND', 'ECONNRESET', 'EAI_AGAIN', 'EHOSTUNREACH']);

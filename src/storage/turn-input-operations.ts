@@ -2,15 +2,17 @@ import { createHash } from 'node:crypto';
 import type { SQLInputValue } from 'node:sqlite';
 import { settledTurnInputStates, unresolvedStopAndSend } from '../shared/contract.ts';
 import type {
-  Input, TurnInputOperation, TurnInputOperationState, TurnInputReasonCode,
+  Input, TurnInputGuidanceChannel, TurnInputOperation, TurnInputOperationState, TurnInputReasonCode,
 } from '../shared/contract.ts';
 import type { Store } from './db.ts';
 
-export type StoredTurnInputOperation = Omit<TurnInputOperation, 'content'> & {
+export type StoredTurnInputOperation = Omit<TurnInputOperation, 'content' | 'channel'> & {
   /** 登记时冻结的输入快照；启动前复核、重启对账和转为排队都读取这一份。 */
   input: Input<'message'>;
   payloadHash: string;
   routeRevision: string;
+  /** 引导进入本轮的通道；其他操作为空串。 */
+  channel: TurnInputGuidanceChannel | '';
 };
 
 /** null 表示清除原值，缺省表示保持不变。 */
@@ -26,7 +28,7 @@ type Row = Omit<StoredTurnInputOperation, 'input'> & { inputJson: string };
 
 const columns = `session_id AS sessionId,request_id AS requestId,kind,target_turn_id AS targetTurnId,state,revision,
   input_json AS inputJson,payload_hash AS payloadHash,queue_revision AS queueRevision,route_revision AS routeRevision,
-  new_turn_id AS newTurnId,reason_code AS reasonCode,message,created_at AS createdAt,updated_at AS updatedAt`;
+  new_turn_id AS newTurnId,reason_code AS reasonCode,message,channel,created_at AS createdAt,updated_at AS updatedAt`;
 const settledStates = settledTurnInputStates;
 const unresolvedStates = [...unresolvedStopAndSend, 'pending', 'accepted', 'uncertain'];
 const placeholders = (count: number) => Array.from({ length: count }, () => '?').join(',');
@@ -71,11 +73,14 @@ export class TurnInputOperations {
       ORDER BY updated_at DESC LIMIT 1`, sessionId, ...unresolvedStopAndSend));
   }
 
-  /** 已登记但还没有最终结果的引导；同一时间只允许一条，避免送达事件无法按内容对应。 */
-  pendingGuidance(sessionId: string) {
+  /**
+   * 已受理、还没有最终结果的实时引导。同一时间只允许一条：送达事件按内容对应，多条并行时无法可靠区分。
+   * 内置引擎的引导经指令队列逐条注入，不在此列。
+   */
+  pendingSteer(sessionId: string) {
     return this.decode(this.store.get<Row>(`SELECT ${columns} FROM turn_input_operations
-      WHERE session_id=? AND kind='guidance' AND state IN ('pending','accepted') ORDER BY updated_at DESC LIMIT 1`,
-    sessionId));
+      WHERE session_id=? AND kind='guidance' AND channel='steer' AND state IN ('pending','accepted')
+      ORDER BY updated_at DESC LIMIT 1`, sessionId));
   }
 
   hasUnresolved(sessionIds?: string[]) {
@@ -86,11 +91,11 @@ export class TurnInputOperations {
 
   insert(operation: StoredTurnInputOperation) {
     this.store.run(`INSERT INTO turn_input_operations(session_id,request_id,kind,target_turn_id,state,revision,input_json,
-        payload_hash,queue_revision,route_revision,new_turn_id,reason_code,message,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        payload_hash,queue_revision,route_revision,new_turn_id,reason_code,message,channel,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     operation.sessionId, operation.requestId, operation.kind, operation.targetTurnId, operation.state, operation.revision,
     JSON.stringify(operation.input), operation.payloadHash, operation.queueRevision, operation.routeRevision,
-    operation.newTurnId ?? null, operation.reasonCode ?? null, operation.message ?? null,
+    operation.newTurnId ?? null, operation.reasonCode ?? null, operation.message ?? null, operation.channel ?? '',
     operation.createdAt, operation.updatedAt);
   }
 
@@ -118,6 +123,27 @@ export class TurnInputOperations {
     const result = this.store.run(`UPDATE turn_input_operations SET ${sets.join(',')}
       WHERE session_id=? AND request_id=? AND revision=? AND state IN (${placeholders(states.length)})`,
     ...values, sessionId, requestId, revision, ...states);
+    return Number(result.changes) === 1 ? this.get(sessionId, requestId) : undefined;
+  }
+
+  /**
+   * 由引擎事件驱动的了结（送达、未送达），调用方不持有版本号：只要求记录仍处于给定的来源状态。
+   * 与带版本的 transition 互斥生效，谁先到谁了结，另一方不命中。
+   */
+  settle(sessionId: string, requestId: string, states: TurnInputOperationState[], patch: TurnInputOperationPatch) {
+    const sets: string[] = ['state=?', 'revision=revision+1', 'updated_at=?'];
+    const values: SQLInputValue[] = [patch.state, new Date().toISOString()];
+    if (Object.hasOwn(patch, 'reasonCode')) {
+      sets.push('reason_code=?');
+      values.push(patch.reasonCode ?? null);
+    }
+    if (Object.hasOwn(patch, 'message')) {
+      sets.push('message=?');
+      values.push(patch.message ?? null);
+    }
+    const result = this.store.run(`UPDATE turn_input_operations SET ${sets.join(',')}
+      WHERE session_id=? AND request_id=? AND state IN (${placeholders(states.length)})`,
+    ...values, sessionId, requestId, ...states);
     return Number(result.changes) === 1 ? this.get(sessionId, requestId) : undefined;
   }
 
@@ -149,7 +175,7 @@ export class TurnInputOperations {
       WHERE kind='stop_and_send' AND state IN (${placeholders(states.length)})`,
     new Date().toISOString(), ...states).changes);
     const guidance = Number(this.store.run(`UPDATE turn_input_operations SET state='uncertain',reason_code='DELIVERY_UNKNOWN',
-        message='运行时已重启，无法确认这条引导是否已送达。请查看本轮回复，需要时重新发送。',
+        message='运行时已重启，无法确认这条引导是否已送达。请查看本轮回复或队列中的补充指令，需要时重新发送。',
         revision=revision+1,updated_at=?
       WHERE kind='guidance' AND state IN ('pending','accepted')`,
     new Date().toISOString()).changes);

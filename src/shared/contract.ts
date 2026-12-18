@@ -1968,6 +1968,8 @@ export interface TurnInputOperation {
   revision: number;
   /** 尚未提交或仍在核对中的原文，供展示与恢复草稿；已提交或已转入队列后省略。 */
   content?: string;
+  /** 引导记录进入本轮的通道；其他操作省略。 */
+  channel?: TurnInputGuidanceChannel;
   queueRevision: number;
   newTurnId?: string;
   reasonCode?: TurnInputReasonCode;
@@ -1978,6 +1980,8 @@ export interface TurnInputOperation {
 
 /** step：内置引擎在下一个安全步骤注入；native：引擎提供受限在本轮内的引导通道；none：只能排队。 */
 export type TurnInputGuidance = 'step' | 'native' | 'none';
+/** 引导记录进入本轮的通道：step 经指令队列在安全步骤注入（队列条即它的进度）；steer 为外部引擎的实时引导。 */
+export type TurnInputGuidanceChannel = 'step' | 'steer';
 
 /** 当前活动轮次对执行中改方向的能力，由会话路由按实际连接计算。 */
 export interface TurnInputTurnState {

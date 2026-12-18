@@ -3,15 +3,16 @@ import { join, relative, resolve, sep } from 'node:path';
 import { canonicalDirectory, fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
-  AttachmentInput, AttachmentMeta, HandoffFallbackReason, HarnessId, HarnessSwitchedPayload, Input, Publish, RevertCheckpointInput,
-  HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents, SwitchSessionHarnessInput, SwitchSessionHarnessResult,
-  TurnInputTurnState,
+  AttachmentInput, AttachmentMeta, HandoffFallbackReason, HarnessId, HarnessSwitchedPayload, Input, ModelProvider, Publish,
+  RevertCheckpointInput, HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents,
+  SwitchSessionHarnessInput, SwitchSessionHarnessResult, TurnInputTurnState,
 } from '../../shared/contract.ts';
-import { ApiError, apiError } from '../../shared/errors.ts';
+import { ApiError, apiError, routeChanged } from '../../shared/errors.ts';
 import type { CheckpointRecord, Store, StoredHandoffSelection } from '../../storage/db.ts';
 import { detectGitRepo, gitStatus } from '../../storage/git-checkpoints.ts';
 import type { GitCheckpoints } from '../../storage/git-checkpoints.ts';
 import type { Snapshots } from '../../storage/snapshots.ts';
+import { payloadDigest } from '../../storage/turn-input-operations.ts';
 import { assessShellCommand } from '../../tools/shell-tool.ts';
 import type { PermissionGate } from '../permission-gate.ts';
 import type { AttachmentStore } from '../attachments.ts';
@@ -381,7 +382,54 @@ export class SessionRouter {
     return { session: next, switched: Boolean(event), fromHarness: session.activeHarness ?? NATIVE_HARNESS, toHarness: input.harnessId };
   }
 
-  start(id: string, input: Input<'message'>, acceptQueued?: (turnId: string) => void, rejectQueued?: (error: unknown) => void) {
+  /** 解析一条输入实际会走到的引擎、模型与供应商。冻结路由身份与正式启动共用同一份解析，避免两处口径不一。 */
+  private resolveRoute(session: Session, input: Input<'message'>): {
+    target: HarnessId; config: ReturnType<Store['harnessConfig']>; modelId: string; providerId: string | undefined;
+    modelSource: SessionModelSource; provider?: ModelProvider;
+  } {
+    const id = session.id;
+    const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
+    const same = target === session.activeHarness;
+    const config = this.store.harnessConfig(target);
+    if (target === NATIVE_HARNESS) {
+      const selected = this.native.select(
+        input.providerId ?? (same && !input.modelId ? this.store.sessionProvider(id) : undefined),
+        input.modelId || (same && !input.providerId ? session.activeModel : undefined) || config?.defaultModel,
+      );
+      return { target, config, modelId: selected.id, providerId: selected.provider.id, modelSource: 'native', provider: selected.provider };
+    }
+    const selection = externalModelSelection(session, target, input, config);
+    return { target, config, modelId: selection.modelId, providerId: selection.providerId, modelSource: selection.source };
+  }
+
+  /**
+   * 解析后的路由身份。除了引擎、模型、推理级别、场景与权限，还包含实际发起请求的那条连接：
+   * 内置引擎的供应商地址与协议、共享连接的版本与地址、外部引擎的原生配置。
+   * 供「停止当前轮并发送」在登记时冻结、派发前核对；任一项变化都应回到用户确认。
+   */
+  routeIdentity(id: string, input: Input<'message'>): string {
+    const session = this.store.session(id);
+    const route = this.resolveRoute(session, input);
+    const { target, modelId, providerId } = route;
+    let connection: string;
+    if (target === NATIVE_HARNESS) {
+      // 同一供应商只改地址或协议，对模型来说就是另一条路由。
+      const provider = route.provider;
+      connection = provider
+        ? JSON.stringify([provider.id, provider.apiType, provider.baseUrl.replace(/\/+$/u, '')])
+        : `unavailable:${providerId}:${modelId}`;
+    } else if (providerId) {
+      connection = this.sharedModels?.routeIdentity(providerId, modelId) ?? `unavailable:${providerId}:${modelId}`;
+    } else {
+      // 引擎自带模型：连接就是它的原生配置（可执行文件、默认模型等），只取摘要，不含配置正文。
+      connection = JSON.stringify([route.config ?? null, this.registry.get(target).nativeConfigRevision?.(route.config ?? {}) ?? null]);
+    }
+    return payloadDigest([target, modelId, route.modelSource, connection, input.reasoning ?? '',
+      input.scene ?? session.scene, input.permissionMode ?? session.permissionMode]);
+  }
+
+  start(id: string, input: Input<'message'>, acceptQueued?: (turnId: string) => void, rejectQueued?: (error: unknown) => void,
+    expectedRoute?: string) {
     this.ensureIdle(id);
     const session = this.store.session(id);
     const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
@@ -389,23 +437,14 @@ export class SessionRouter {
     const adapter = this.registry.get(target);
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
       : adapter.id === 'codex' ? 'codex' as const : undefined;
-    const config = this.store.harnessConfig(target);
-    let modelId = '';
-    let providerId: string | undefined;
-    let modelSource: SessionModelSource = 'native';
-    if (target === NATIVE_HARNESS) {
-      const selected = this.native.select(
-        input.providerId ?? (same && !input.modelId ? this.store.sessionProvider(id) : undefined),
-        input.modelId || (same && !input.providerId ? session.activeModel : undefined) || config?.defaultModel,
-      );
-      modelId = selected.id;
-      providerId = selected.provider.id;
-    } else {
-      const selection = externalModelSelection(session, target, input, config);
-      modelId = selection.modelId;
-      providerId = selection.providerId;
-      modelSource = selection.source;
-    }
+    const { config, modelId, providerId, modelSource } = this.resolveRoute(session, input);
+    // 调用方已冻结路由身份时（停止当前轮并发送），解析结果与冻结值不一致就不发：用户看到的那条连接才是要发往的地方。
+    const verifyRoute = expectedRoute === undefined ? undefined : () => {
+      if (this.routeIdentity(id, input) !== expectedRoute) {
+        throw routeChanged('发送前执行配置、模型连接或权限已变化，没有发送这条消息。请核对后重试、转为排队或撤回');
+      }
+    };
+    verifyRoute?.();
     const { rootPath } = this.store.workspace(session.workspaceId);
     const repo = session.workspaceKind === 'coding' && rootPath ? detectGitRepo(rootPath) : null;
     const workspaceKey = rootPath ? repo ?? canonicalDirectory(rootPath) : null;
@@ -685,7 +724,7 @@ export class SessionRouter {
     const runExternalTurn = (next: Session, local: ReturnType<typeof localTurn>) => this.runExternal(
       adapter, next, request, beforeTurn, afterTurn, synchronize,
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
-        selectedIds, declaredWrites, localTurn: local,
+        selectedIds, declaredWrites, localTurn: local, verifyRoute,
         ...(contextFallback ? {
           contextFallback: {
             reason: 'context_window',
@@ -826,6 +865,8 @@ export class SessionRouter {
       selectedIds: string[]; declaredWrites: Set<string>;
       localTurn: { userEventId: string };
       contextFallback?: { reason: HandoffFallbackReason; message: string };
+      /** 调用方冻结的路由身份：向共享连接正式派发前再核对，期间改过连接就不发。 */
+      verifyRoute?: () => void;
     }) {
     const sessionId = session.id;
     const importedHarness = adapter.id === 'claude-code' ? 'claude-code' as const
@@ -967,6 +1008,8 @@ export class SessionRouter {
         try {
           if (request.providerId) {
             if (!this.sharedModels) throw new ApiError(50001, '共享模型路由尚未初始化');
+            // 用户消息落库到正式派发之间有异步准备：派发前再核对一次，期间改过地址、协议或连接版本就不发。
+            options.verifyRoute?.();
             modelLease = await this.sharedModels.issue(adapter.id, request.providerId, request.modelId);
             request.modelRoute = modelLease;
           }

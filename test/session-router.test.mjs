@@ -1143,7 +1143,9 @@ test('只受理未送达的引导按真实进度记录：送达后才写入对�
   const steerReady = Promise.withResolvers();
   const finishTurn = Promise.withResolvers();
   const sent = [];
+  const lost = [];
   let rejectNext = false;
+  let loseNext = false;
   const fake = {
     id: 'codex', name: 'Codex',
     capabilities: {
@@ -1159,6 +1161,13 @@ test('只受理未送达的引导按真实进度记录：送达后才写入对�
           rejectNext = false;
           throw new Error('引擎未接受这条引导');
         }
+        if (loseNext) {
+          loseNext = false;
+          // 与 Pi 丢回执一致：引导已写入引擎输入通道，回执要等本轮结束才给出，且结果未知。
+          const reply = Promise.withResolvers();
+          lost.push({ content, reply });
+          return reply.promise;
+        }
         // 与 Pi 一致：受理只表示已排队，送达与否稍后才知道。
         const settled = Promise.withResolvers();
         sent.push({ content, settled });
@@ -1166,6 +1175,7 @@ test('只受理未送达的引导按真实进度记录：送达后才写入对�
       });
       steerReady.resolve();
       await finishTurn.promise;
+      for (const { reply } of lost) reply.resolve({ receipt: 'unknown', settled: Promise.resolve('uncertain') });
     },
   };
   const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
@@ -1249,11 +1259,121 @@ test('只受理未送达的引导按真实进度记录：送达后才写入对�
   assert.equal((await instructionEvents()).length, 1);
   const retried = await api(path + '/guidance', 'POST', { ...body, requestId: 'guide-4', content: '会被拒绝' });
   assert.equal(retried.data.operation.state, 'accepted');
+  sent[2].settled.resolve('missed');
+  await until(async () => (await operation('guide-4')).data.state === 'missed');
 
+  // 引擎读到引导后、回执前断开：不按拒绝删除记录，保留原文并标记待核对，也不写入对话记录。
+  loseNext = true;
+  const pending = api(path + '/guidance', 'POST', { ...body, requestId: 'guide-5', content: '回执前断开' });
+  await until(async () => lost.length === 1);
+  assert.equal((await operation('guide-5')).data.state, 'pending');
   finishTurn.resolve();
+  const unknown = await pending;
+  assert.equal(unknown.code, 0, unknown.message);
+  assert.equal(unknown.data.operation.state, 'uncertain');
+  assert.equal(unknown.data.operation.reasonCode, 'DELIVERY_UNKNOWN');
+  assert.match(unknown.data.operation.message, /无法确认/u);
+  assert.equal(unknown.data.operation.content, '回执前断开');
+  assert.equal(unknown.data.instruction, undefined);
+  // 相同标识的重试命中原记录：不再发送，也不自动重发。
+  loseNext = true;
+  const afterLost = await api(path + '/guidance', 'POST', { ...body, requestId: 'guide-5', content: '回执前断开' });
+  assert.equal(afterLost.data.operation.state, 'uncertain');
+  assert.equal(afterLost.data.operation.revision, unknown.data.operation.revision);
+  assert.equal(lost.length, 1);
+  // 未知结果与未送达一样可以取回原文或确认，不能在未知时被当作已送达。
+  assert.equal((await api(path + '/turn-input/operations/guide-5/resolve', 'POST',
+    { revision: unknown.data.operation.revision, action: 'acknowledge' })).code, 0);
+  assert.equal((await operation('guide-5')).code, 40401);
+  assert.equal((await instructionEvents()).length, 1);
+
   await until(async () => (await api(path + '/events')).data
     .some(event => event.type === 'turn_completed' && event.payload.turnId === turnId));
   assert.deepEqual((await api(path + '/queue')).data.items, []);
+});
+
+test('等待收尾期间改了引擎配置：停止当前轮并发送不启动新轮，转为待核对，用户确认后才按新配置发送', { timeout: 20_000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-router-route-'));
+  const adapterReady = Promise.withResolvers();
+  const finishTurn = Promise.withResolvers();
+  const runs = [];
+  const fake = {
+    id: 'codex', name: 'Codex',
+    capabilities: {
+      canBeMaster: true, canInjectMcp: false, supportsResume: true, supportsApprovals: true,
+      supportsStreaming: true, supportsOfficeAndBrowser: false, supportsSteering: false,
+    },
+    async probe(config) { return { id: 'codex', defaultModel: config.defaultModel || 'small' }; },
+    async run(request, callbacks) {
+      runs.push({ content: request.input.content, modelId: request.modelId });
+      callbacks.bind('route-thread');
+      callbacks.delivered?.();
+      if (request.input.content === '先做任务') {
+        // 适配器收到停止后需要一段时间才收尾。
+        adapterReady.resolve();
+        await finishTurn.promise;
+        return;
+      }
+      callbacks.emit('text_delta', { delta: '已完成' });
+    },
+  };
+  const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
+  t.after(async () => { finishTurn.resolve(); await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  const { baseUrl, token } = runtime.config;
+  const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  })).json();
+  const until = async check => {
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const value = await check();
+      if (value) return value;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.fail('等待状态超时');
+  };
+  await api('/harnesses/codex/config', 'PATCH', { executablePath: process.execPath });
+  const { data: session } = await api('/sessions', 'POST', { workspaceId: PERSONAL_WORKSPACE_ID });
+  const path = '/sessions/' + session.id;
+  const accepted = await api(path + '/messages', 'POST', { harnessId: 'codex', content: '先做任务' });
+  assert.equal(accepted.code, 0, accepted.message);
+  const { turnId } = accepted.data;
+  await adapterReady.promise;
+  const registered = await api(path + '/turn-input', 'POST', {
+    requestId: 'req-route', expectedTurnId: turnId, expectedQueueRevision: 0, input: { content: '改用本地缓存' },
+  });
+  assert.equal(registered.code, 0, registered.message);
+  assert.equal(registered.data.state, 'settling');
+  assert.equal((await api(path + '/turn-input')).data.blocking, '当前轮次仍在收尾');
+  // 等待收尾期间改了引擎的默认模型，属于执行配置变化。
+  const changed = await api('/harnesses/codex/config', 'PATCH', { defaultModel: 'large' });
+  assert.equal(changed.code, 0, changed.message);
+  finishTurn.resolve();
+  const blocked = await until(async () => {
+    const { data } = await api(path + '/turn-input/operations/req-route');
+    return data.state === 'blocked' && data;
+  });
+  assert.equal(blocked.reasonCode, 'ROUTE_CHANGED');
+  assert.equal(blocked.content, '改用本地缓存');
+  // 没有启动新轮，也没有多出一条用户消息。
+  assert.deepEqual(runs.map(run => run.content), ['先做任务']);
+  assert.deepEqual((await api(path + '/events')).data.filter(event => event.type === 'user_message')
+    .map(event => event.payload.content), ['先做任务']);
+  // 用户核对后重试：按当前配置重新冻结路由身份，新轮带着新的默认模型启动。
+  const retried = await api(path + '/turn-input/operations/req-route/resolve', 'POST',
+    { revision: blocked.revision, action: 'retry' });
+  assert.equal(retried.code, 0, retried.message);
+  assert.equal(retried.data.state, 'settling');
+  const committed = await until(async () => {
+    const { data } = await api(path + '/turn-input/operations/req-route');
+    return data.state === 'committed' && data;
+  });
+  assert.ok(committed.newTurnId && committed.newTurnId !== turnId);
+  assert.deepEqual(runs.map(run => run.content), ['先做任务', '改用本地缓存']);
+  assert.deepEqual((await api(path + '/events')).data.filter(event => event.type === 'user_message')
+    .map(event => event.payload.content), ['先做任务', '改用本地缓存']);
+  await until(async () => (await api(path + '/events')).data
+    .some(event => event.type === 'turn_completed' && event.payload.turnId === committed.newTurnId));
 });
 
 test('不支持实时引导的外部引擎会明确降级，将引导排到下一轮执行', { timeout: 20_000 }, async t => {

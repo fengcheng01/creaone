@@ -4,9 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { createServer } from 'node:http';
 import { createKeychain } from '../electron/keychain.ts';
 import { MessageQueues } from '../src/runtime/message-queue.ts';
+import { Models } from '../src/runtime/models.ts';
+import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { startRuntime } from '../src/runtime/server.ts';
+import { SharedModelRouter } from '../src/runtime/shared-model-router.ts';
+import { SessionRouter } from '../src/runtime/harnesses/session-router.ts';
 import { TurnInputCoordinator } from '../src/runtime/turn-input.ts';
 import { ApiError } from '../src/shared/errors.ts';
 import { Store } from '../src/storage/db.ts';
@@ -322,12 +327,12 @@ test('重启对账覆盖停止、收尾与启动中的记录，其他状态与�
   const operations = new TurnInputOperations(store);
   const now = new Date().toISOString();
   let sequence = 0;
-  const seed = (state, kind = 'stop_and_send', updatedAt = now) => {
+  const seed = (state, kind = 'stop_and_send', updatedAt = now, channel = 'steer') => {
     const session = store.createSession({ workspaceId: workspace.id, scene: 'coding', title: String(++sequence) });
     const record = {
       requestId: 'req-' + sequence, sessionId: session.id, kind, targetTurnId: 'turn-' + sequence, state, revision: 1,
       input: { content: '内容 ' + sequence }, payloadHash: 'hash', queueRevision: 0, routeRevision: 'route',
-      createdAt: now, updatedAt,
+      channel: kind === 'guidance' ? channel : '', createdAt: now, updatedAt,
     };
     operations.insert(record);
     return record;
@@ -337,7 +342,7 @@ test('重启对账覆盖停止、收尾与启动中的记录，其他状态与�
   // 引导在重启后无法再观察到送达事件：已登记或已被引擎受理的转为结果未知，不自动重发。
   const guidance = ['pending', 'accepted'].map(state => seed(state, 'guidance'));
   const decided = seed('delivered', 'guidance');
-  assert.equal(operations.pendingGuidance(guidance[0].sessionId).requestId, guidance[0].requestId);
+  assert.equal(operations.pendingSteer(guidance[0].sessionId).requestId, guidance[0].requestId);
   assert.equal(operations.recoverInterrupted(), 5);
   for (const { sessionId, requestId } of interrupted) {
     const operation = operations.get(sessionId, requestId);
@@ -353,7 +358,7 @@ test('重启对账覆盖停止、收尾与启动中的记录，其他状态与�
     assert.equal(operation.reasonCode, 'DELIVERY_UNKNOWN');
     assert.match(operation.message, /无法确认/u);
     assert.equal(operation.revision, 2);
-    assert.equal(operations.pendingGuidance(sessionId), undefined);
+    assert.equal(operations.pendingSteer(sessionId), undefined);
   }
   assert.equal(operations.get(decided.sessionId, decided.requestId).revision, 1);
   assert.equal(operations.recoverInterrupted(), 0);
@@ -386,6 +391,14 @@ test('重启对账覆盖停止、收尾与启动中的记录，其他状态与�
   assert.equal(operations.forgetPendingGuidance(decided.sessionId, decided.requestId, 2), false);
   assert.equal(operations.forgetPendingGuidance(rejected.sessionId, rejected.requestId, 1), true);
   assert.equal(operations.get(rejected.sessionId, rejected.requestId), undefined);
+  // 内置引擎经指令队列注入的引导逐条了结，不占用「同一时间只允许一条」的名额。
+  const stepped = seed('accepted', 'guidance', now, 'step');
+  assert.equal(operations.pendingSteer(stepped.sessionId), undefined);
+  // 引擎事件驱动的了结不要求版本号：仍处于给定来源状态才生效，重复报告不会再次改写。
+  assert.equal(operations.settle(stepped.sessionId, stepped.requestId, ['pending'], { state: 'delivered' }), undefined);
+  assert.equal(operations.settle(stepped.sessionId, stepped.requestId, ['pending', 'accepted'], { state: 'delivered' }).state, 'delivered');
+  assert.equal(operations.settle(stepped.sessionId, stepped.requestId, ['accepted'], { state: 'missed' }), undefined);
+  assert.equal(operations.get(stepped.sessionId, stepped.requestId).state, 'delivered');
 });
 
 test('只停止可以带预期轮次，迟到的停止不会波及后来启动的轮次', async t => {
@@ -416,6 +429,8 @@ function unitFixture(t) {
   const state = {
     turn: undefined, starts: [], aborts: [], events: [], waiting: undefined, busy: undefined,
     endBeforeAbort: false, deferCommit: false, failStart: undefined, accept: undefined, startError: undefined,
+    // 路由身份由桩控制，模拟等待期间执行配置发生变化；真实计算见路由身份用例。
+    route: 'route-a',
   };
   // 模拟会话路由：提交回调成功才记为一次启动，与真实实现里整笔事务回滚一致。
   const agent = {
@@ -463,7 +478,11 @@ function unitFixture(t) {
     busyReason: () => state.busy,
     waitingReason: () => state.waiting,
     checkAvailable: () => {},
-    startTurn: (id, input, accept, reject) => agent.start(id, input, accept, reject),
+    routeRevision: () => state.route,
+    startTurn: (id, input, accept, reject, expectedRoute) => {
+      assert.equal(expectedRoute, state.route, '启动时带上冻结的路由身份');
+      return agent.start(id, input, accept, reject);
+    },
   });
   const turn = (turnId = 'old') => {
     state.turn = { turnId, harnessId: 'creaone-native', guidance: 'step', guidanceReady: true, stopping: false };
@@ -572,7 +591,7 @@ test('等待期间权限或执行配置变化时转为待核对并保留原文�
   f.turn();
   f.state.waiting = '当前轮次仍在收尾';
   const operation = await f.stopAndSend(f.request());
-  f.store.updateSession(f.session, { permissionMode: 'full' });
+  f.state.route = 'route-b';
   f.state.turn = undefined;
   f.state.waiting = undefined;
   f.coordinator.advance(f.session);
@@ -631,7 +650,7 @@ test('转为排队把原文放到普通队列末尾且不自动启动，确认�
   await f.stopAndSend(f.request('稍后再发', 'req-requeue'));
   f.state.turn = undefined;
   f.state.waiting = undefined;
-  f.store.updateSession(f.session, { permissionMode: 'workspace' });
+  f.state.route = 'route-b';
   f.coordinator.advance(f.session);
   const blocked = f.pending();
   assert.equal(blocked.state, 'blocked');
@@ -648,3 +667,213 @@ test('转为排队把原文放到普通队列末尾且不自动启动，确认�
   assert.equal(f.operations.get(f.session, 'req-requeue'), undefined);
 });
 
+
+/** 两个模拟上游：记录各自收到的消息，用来核对一条输入最终发往了哪个地址。 */
+async function upstream() {
+  const seen = [];
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    seen.push(body.messages.filter(message => message.role === 'user').at(-1)?.content);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ id: 'fake', created: 1, model: body.model, object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: '已完成' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return {
+    baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1', seen,
+    close: () => new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); }),
+  };
+}
+
+/**
+ * 真实的存储、模型选择、共享连接与路由身份计算，配上两个模拟上游。
+ * 新轮一旦提交就按供应商当前登记的地址发出请求，两个上游收到的内容即「谁收到了这条消息」。
+ */
+async function routeFixture(t) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-turn-input-route-')));
+  const store = new Store(join(home, 'data'));
+  const a = await upstream();
+  const b = await upstream();
+  const relay = await startLocalModelRelay();
+  const host = createKeychain();
+  const models = new Models(store, host);
+  const shared = new SharedModelRouter(store, host, relay, models);
+  const provider = store.saveProvider({ name: '模拟', apiType: 'openai-compatible', baseUrl: a.baseUrl,
+    apiKey: 'secret', models: ['test'] }, host);
+  const workspace = store.createWorkspace({ name: '项目', kind: 'coding', rootPath: home });
+  const session = store.createSession({ workspaceId: workspace.id, scene: 'coding', title: '路由' });
+  const revisions = {};
+  const router = new SessionRouter({
+    store, native: { select: (providerId, modelId) => models.select(providerId, modelId) },
+    registry: { get: id => ({ id, nativeConfigRevision: () => revisions[id] ?? '' }) },
+    checkpoints: {}, snapshots: {}, gate: {}, publish: () => {}, sharedModels: shared,
+    titles: { schedule() {} },
+  });
+  t.after(async () => {
+    await relay.close();
+    await a.close();
+    await b.close();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const state = {
+    turn: undefined, starts: [], events: [], waiting: undefined, deferCommit: false, accept: undefined, startError: undefined,
+  };
+  const dispatch = async (content) => {
+    const response = await fetch(models.select().provider.baseUrl + '/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'test', messages: [{ role: 'user', content }] }),
+    });
+    await response.json();
+  };
+  const queues = new MessageQueues({
+    store, agent: {}, publish: () => {}, hasPending: () => false, acceptsInstruction: () => false,
+    checkAvailable: () => {}, isBusy: () => Boolean(state.turn), startWorkflow: async () => {},
+    priority: { pending: () => false, settle: () => {} },
+  });
+  const operations = new TurnInputOperations(store);
+  const coordinator = new TurnInputCoordinator({
+    store, operations, queues, publish: (type, data) => state.events.push([type, data.state ?? data.revision]),
+    activeTurn: () => state.turn,
+    async abortTurn() {
+      state.turn = undefined;
+      return true;
+    },
+    busyReason: () => undefined,
+    waitingReason: () => state.waiting,
+    checkAvailable: () => {},
+    routeRevision: (id, input) => router.routeIdentity(id, input),
+    // 与真实路由一致：受理回调与用户消息同一事务；提交成功后才向供应商当前地址发出请求。
+    startTurn(id, input, accept, reject) {
+      const turnId = 'new-' + (state.starts.length + 1);
+      const commit = () => {
+        try {
+          store.transaction(() => accept(turnId));
+        } catch (error) {
+          state.startError = error;
+          reject(error);
+          return;
+        }
+        state.starts.push(input.content);
+        void dispatch(input.content);
+      };
+      if (state.deferCommit) state.accept = commit; else commit();
+      return { turnId, accepted: true, ready: Promise.resolve() };
+    },
+  });
+  const turn = () => {
+    state.turn = { turnId: 'old', harnessId: 'creaone-native', guidance: 'step', guidanceReady: true, stopping: false };
+  };
+  return {
+    state, session: session.id, store, host, router, models, shared, operations, coordinator, queues, a, b, turn,
+    provider, revisions,
+    moveProvider: patch => store.saveProvider({ id: provider.id, name: provider.name, apiType: provider.apiType,
+      baseUrl: a.baseUrl, models: [...provider.models], ...patch }, host),
+    stopAndSend: (content, requestId = 'req-route') => coordinator.stopAndSend(session.id,
+      { requestId, expectedTurnId: 'old', expectedQueueRevision: 0, input: { content } }),
+    operation: requestId => operations.get(session.id, requestId),
+    resolve: (requestId, revision, action) => coordinator.resolve(session.id, requestId, { revision, action }),
+  };
+}
+
+test('等待收尾期间同一供应商改了地址：不发往新地址，转为待核对；用户确认重试后才发送', async t => {
+  const f = await routeFixture(t);
+  f.turn();
+  f.state.waiting = '当前轮次仍在收尾';
+  const operation = await f.stopAndSend('改用本地缓存');
+  assert.equal(operation.state, 'settling');
+  // 供应商 ID 不变，只把模拟地址 A 换成 B。
+  f.moveProvider({ baseUrl: f.b.baseUrl });
+  f.state.turn = undefined;
+  f.state.waiting = undefined;
+  f.coordinator.advance(f.session);
+  const blocked = f.operation('req-route');
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.reasonCode, 'ROUTE_CHANGED');
+  assert.equal(blocked.input.content, '改用本地缓存');
+  assert.deepEqual(f.state.starts, []);
+  // 留出请求发出所需的时间：两个上游都不应收到任何消息。
+  await delay(80);
+  assert.deepEqual([f.a.seen, f.b.seen], [[], []]);
+  // 用户核对后选择重试：按当前连接重新冻结路由身份，这一次才发往 B。
+  f.resolve('req-route', blocked.revision, 'retry');
+  assert.equal(f.operation('req-route').state, 'committed');
+  await until(() => f.b.seen.length === 1);
+  assert.deepEqual([f.a.seen, f.b.seen], [[], ['改用本地缓存']]);
+});
+
+test('只换密钥或显示名称不算路由变化：照常发往原地址，不打扰用户', async t => {
+  const f = await routeFixture(t);
+  f.turn();
+  f.state.waiting = '当前轮次仍在收尾';
+  await f.stopAndSend('改用本地缓存');
+  f.moveProvider({ apiKey: 'rotated', name: '改名后的供应商' });
+  f.state.turn = undefined;
+  f.state.waiting = undefined;
+  f.coordinator.advance(f.session);
+  assert.equal(f.operation('req-route').state, 'committed');
+  await until(() => f.a.seen.length === 1);
+  assert.deepEqual([f.a.seen, f.b.seen], [['改用本地缓存'], []]);
+});
+
+test('同一供应商改了接口协议同样视为路由变化，不会被静默发往新协议', async t => {
+  const f = await routeFixture(t);
+  f.turn();
+  f.state.waiting = '当前轮次仍在收尾';
+  await f.stopAndSend('改用本地缓存');
+  f.moveProvider({ apiType: 'anthropic' });
+  f.state.turn = undefined;
+  f.state.waiting = undefined;
+  f.coordinator.advance(f.session);
+  const blocked = f.operation('req-route');
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.reasonCode, 'ROUTE_CHANGED');
+  assert.deepEqual([f.state.starts, f.a.seen, f.b.seen], [[], [], []]);
+});
+
+test('受理之后、写入用户消息之前改了地址：提交前的复核拦下，不发往任何地址', async t => {
+  const f = await routeFixture(t);
+  f.turn();
+  f.state.deferCommit = true;
+  const operation = await f.stopAndSend('改用本地缓存');
+  assert.equal(operation.state, 'starting');
+  f.moveProvider({ baseUrl: f.b.baseUrl });
+  f.state.accept();
+  const blocked = f.operation('req-route');
+  assert.equal(blocked.state, 'blocked');
+  assert.equal(blocked.reasonCode, 'ROUTE_CHANGED');
+  assert.match(f.state.startError.message, /已变化/u);
+  assert.equal(f.state.startError.reason, 'ROUTE_CHANGED');
+  assert.deepEqual([f.state.starts, f.a.seen, f.b.seen], [[], [], []]);
+});
+
+test('路由身份覆盖共享连接的版本与地址、外部引擎的原生配置；重复计算结果稳定', async t => {
+  const f = await routeFixture(t);
+  const native = { content: 'x' };
+  const first = f.router.routeIdentity(f.session, native);
+  assert.equal(f.router.routeIdentity(f.session, { ...native }), first);
+  // 换模型、换推理级别、换权限都是路由变化。
+  assert.notEqual(f.router.routeIdentity(f.session, { ...native, reasoning: 'high' }), first);
+  f.store.updateSession(f.session, { permissionMode: 'full' });
+  assert.notEqual(f.router.routeIdentity(f.session, native), first);
+  // 外部引擎使用共享连接：连接的版本、协议与地址来自 SharedModelRouter，供应商改地址即换了一条连接。
+  const connection = f.shared.publicConnections().find(item => item.providerId === f.provider.id);
+  assert.ok(connection);
+  f.store.saveHarnessConfig('codex', { sharedConnectionId: connection.id, sharedModelId: 'test' });
+  const sharedInput = { content: 'x', harnessId: 'codex', modelSource: 'creaone' };
+  const sharedIdentity = f.router.routeIdentity(f.session, sharedInput);
+  assert.notEqual(sharedIdentity, first);
+  f.moveProvider({ baseUrl: f.b.baseUrl });
+  assert.notEqual(f.router.routeIdentity(f.session, sharedInput), sharedIdentity);
+  // 外部引擎自带模型：连接就是它的原生配置。
+  f.store.saveHarnessConfig('codex', { sharedConnectionId: '', sharedModelId: '', defaultModel: 'small' });
+  const ownInput = { content: 'x', harnessId: 'codex' };
+  const ownIdentity = f.router.routeIdentity(f.session, ownInput);
+  f.store.saveHarnessConfig('codex', { defaultModel: 'large' });
+  assert.notEqual(f.router.routeIdentity(f.session, ownInput), ownIdentity);
+  f.revisions.codex = 'config-v2';
+  assert.notEqual(f.router.routeIdentity(f.session, ownInput), ownIdentity);
+});

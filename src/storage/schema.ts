@@ -466,6 +466,8 @@ const schema = /* sql */ `
     revision INTEGER NOT NULL, input_json TEXT NOT NULL, payload_hash TEXT NOT NULL,
     queue_revision INTEGER NOT NULL, route_revision TEXT NOT NULL,
     new_turn_id TEXT, reason_code TEXT, message TEXT,
+    -- 引导进入本轮的通道：step 为内置引擎经指令队列在安全步骤注入，steer 为外部引擎实时引导。
+    channel TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
     PRIMARY KEY(session_id, request_id)
   );
@@ -624,6 +626,7 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });
     addMissingColumns(db, 'session_queues', { workflow_count: 'INTEGER NOT NULL DEFAULT 0' });
+    addMissingColumns(db, 'turn_input_operations', { channel: "TEXT NOT NULL DEFAULT ''" });
     if (upgradeQueueWorkflowCount) {
       db.exec(`UPDATE session_queues SET workflow_count = CASE
         WHEN item_count > 0 AND json_valid(items_json)

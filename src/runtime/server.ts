@@ -561,7 +561,9 @@ export async function startRuntime({
     },
   });
   const turnInputOperations = new TurnInputOperations(store);
-  const guidance = new GuidanceTracker({ operations: turnInputOperations, publish: publishAll });
+  const guidance = new GuidanceTracker({
+    operations: turnInputOperations, publish: publishAll, transaction: work => store.transaction(work),
+  });
   const queues: MessageQueues = new MessageQueues({
     store, agent, publish: publishAll, hasPending: id => gate.hasPending(id),
     acceptsInstruction: (id, turnId, input) => agent.acceptsInstruction(id, turnId, input),
@@ -600,7 +602,9 @@ export async function startRuntime({
       return undefined;
     },
     checkAvailable: id => assertSessionAvailable(id),
-    startTurn: (id, input, accept, reject) => agent.start(id, input, accept, reject),
+    // 路由身份由会话路由按实际解析结果计算：引擎、模型、供应商地址与协议或共享连接版本。
+    routeRevision: (id, input) => agent.routeIdentity(id, input),
+    startTurn: (id, input, accept, reject, route) => agent.start(id, input, accept, reject, route),
   });
 
   /** 主轮、协同任务与流水线收尾后的唯一调度入口：未了结的优先操作先接管，空闲时才推进普通队列。 */

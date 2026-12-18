@@ -1,9 +1,9 @@
-import { NATIVE_HARNESS, unresolvedStopAndSend } from '../shared/contract.ts';
+import { unresolvedStopAndSend } from '../shared/contract.ts';
 import type {
-  Input, Publish, Session, TurnInputCapabilities, TurnInputOperation, TurnInputOperationState,
-  TurnInputReasonCode, TurnInputSnapshot, TurnInputTurnState,
+  Input, Publish, TurnInputCapabilities, TurnInputGuidanceChannel, TurnInputOperation, TurnInputOperationState,
+  TurnInputSnapshot, TurnInputTurnState,
 } from '../shared/contract.ts';
-import { ApiError, apiError } from '../shared/errors.ts';
+import { ApiError, apiError, routeChanged } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
 import { payloadDigest } from '../storage/turn-input-operations.ts';
 import type { StoredTurnInputOperation, TurnInputOperationPatch, TurnInputOperations } from '../storage/turn-input-operations.ts';
@@ -22,13 +22,14 @@ export interface TurnInputOptions {
   /** 仍在收尾、尚未释放的事项；返回空表示可以启动新轮。 */
   waitingReason(sessionId: string): string | undefined;
   checkAvailable(sessionId: string): void;
+  /** 解析后的路由身份。登记时冻结，启动前与提交前各核对一次；等待期间改了连接就必须回到用户确认。 */
+  routeRevision(sessionId: string, input: Input<'message'>): string;
+  /** 启动新轮。expectedRoute 是冻结的路由身份，会话路由在正式派发前再核对一次。 */
   startTurn(sessionId: string, input: Input<'message'>, accept: (turnId: string) => void,
-    reject: (error: unknown) => void): { ready: Promise<void> };
+    reject: (error: unknown) => void, expectedRoute: string): { ready: Promise<void> };
 }
 
 const queuePauseReason = '已登记「停止当前轮并发送」，原有队列保持暂停，请核对后继续';
-const routeChanged = () => new ApiError(40901,
-  '等待期间执行配置或权限已变化，没有发送这条消息。请核对后重试、转为排队或撤回', 'ROUTE_CHANGED');
 const changedState = () => new ApiError(40901, '这条操作的状态已变化，请刷新后查看最新进度', 'OPERATION_ACTIVE');
 const resolveActions: Record<Input<'turnInputResolve'>['action'], TurnInputOperationState[]> = {
   cancel: ['stopping', 'settling', 'starting', 'blocked'],
@@ -39,19 +40,23 @@ const resolveActions: Record<Input<'turnInputResolve'>['action'], TurnInputOpera
 
 /** 对外返回的操作记录：已提交、已转入队列或已送达后不再带原文，界面从用户消息、队列或引导记录读取。 */
 export function turnInputView(operation: StoredTurnInputOperation): TurnInputOperation {
-  const { input, payloadHash, routeRevision, ...rest } = operation;
+  const { input, payloadHash, routeRevision, channel, ...rest } = operation;
   const settled = rest.state === 'committed' || rest.state === 'requeued' || rest.state === 'delivered';
-  return settled ? rest : { ...rest, content: input.content };
+  const guidance = rest.kind === 'guidance' && channel ? { channel } : {};
+  return settled ? { ...rest, ...guidance } : { ...rest, ...guidance, content: input.content };
 }
 
 /**
  * 引导操作记录。引擎受理（如 Pi 的 steer 回执）只说明已排队，不等于送达；
- * 状态只经带版本条件的更新改变，送达与否以引擎随后报告的结果为准。
+ * 送达与否以引擎随后报告的结果为准。内置引擎的引导经指令队列在安全步骤注入，
+ * 登记与入队在同一事务内完成，队列条本身就是它的进度。
  */
 export class GuidanceTracker {
-  private readonly options: { operations: TurnInputOperations; publish: Publish };
+  private readonly options: {
+    operations: TurnInputOperations; publish: Publish; transaction?: <T>(work: () => T) => T;
+  };
 
-  constructor(options: { operations: TurnInputOperations; publish: Publish }) {
+  constructor(options: { operations: TurnInputOperations; publish: Publish; transaction?: <T>(work: () => T) => T }) {
     this.options = options;
   }
 
@@ -63,30 +68,52 @@ export class GuidanceTracker {
     });
   }
 
-  /** 同一请求标识只登记一次；重试命中原记录时返回当前进度，不再次发送。 */
-  register(sessionId: string, input: Input<'guidance'>, snapshot: Input<'message'>) {
-    const { operations } = this.options;
-    const payloadHash = payloadDigest([input.turnId, input.content]);
-    const existing = operations.get(sessionId, input.requestId!);
-    if (existing) {
-      if (existing.kind !== 'guidance' || existing.payloadHash !== payloadHash) {
-        throw new ApiError(40901, '同一请求标识已用于不同的内容，请刷新后重新操作', 'REQUEST_ID_CONFLICT');
-      }
-      return { created: false, operation: turnInputView(existing) };
+  /** 同一请求标识已有记录：内容一致时返回当前进度（轮次可能已结束），内容不同则拒绝。 */
+  find(sessionId: string, input: Input<'guidance'>) {
+    const existing = this.options.operations.get(sessionId, input.requestId!);
+    if (!existing) return undefined;
+    if (existing.kind !== 'guidance' || existing.payloadHash !== payloadDigest([input.turnId, input.content])) {
+      throw new ApiError(40901, '同一请求标识已用于不同的内容，请刷新后重新操作', 'REQUEST_ID_CONFLICT');
     }
-    // 同一时间只保留一条未了结的引导：送达事件按内容对应，多条并行时无法可靠区分。
-    const pending = operations.pendingGuidance(sessionId);
-    if (pending) {
+    return turnInputView(existing);
+  }
+
+  /** 查重与排他检查后生成待写入的记录；不产生副作用。 */
+  private prepare(sessionId: string, input: Input<'guidance'>, snapshot: Input<'message'>, channel: TurnInputGuidanceChannel) {
+    if (this.find(sessionId, input)) throw new Error('登记前必须先按请求标识查重');
+    // 实时引导同一时间只保留一条未了结记录：送达事件按内容对应，多条并行时无法可靠区分。
+    if (channel === 'steer' && this.options.operations.pendingSteer(sessionId)) {
       throw new ApiError(40901, '已有一条引导等待送达，请等它了结后再引导', 'OPERATION_ACTIVE');
     }
     const now = new Date().toISOString();
     const created: StoredTurnInputOperation = {
       requestId: input.requestId!, sessionId, kind: 'guidance', targetTurnId: input.turnId, state: 'pending',
-      revision: 1, input: snapshot, payloadHash, queueRevision: 0, routeRevision: '', createdAt: now, updatedAt: now,
+      revision: 1, input: snapshot, payloadHash: payloadDigest([input.turnId, input.content]),
+      queueRevision: 0, routeRevision: '', channel, createdAt: now, updatedAt: now,
     };
-    operations.insert(created);
+    return created;
+  }
+
+  /** 登记一条引导并广播；同一请求标识只登记一次。 */
+  register(sessionId: string, input: Input<'guidance'>, snapshot: Input<'message'>, channel: TurnInputGuidanceChannel) {
+    const created = this.prepare(sessionId, input, snapshot, channel);
+    this.options.operations.insert(created);
     this.changed(created);
-    return { created: true, operation: turnInputView(created) };
+    return turnInputView(created);
+  }
+
+  /** 登记与 enqueue（如把指令放进本轮队列）在同一事务内生效：要么都成功，要么都不留痕迹。 */
+  registerWith<T>(sessionId: string, input: Input<'guidance'>, snapshot: Input<'message'>, channel: TurnInputGuidanceChannel,
+    enqueue: (created: StoredTurnInputOperation) => T) {
+    const created = this.prepare(sessionId, input, snapshot, channel);
+    const write = () => {
+      this.options.operations.insert(created);
+      return enqueue(created);
+    };
+    const transaction = this.options.transaction;
+    const result = transaction ? transaction(write) : write();
+    this.changed(created);
+    return { operation: turnInputView(created), result };
   }
 
   /** 仅当版本与来源状态都匹配时生效；未命中返回 undefined，说明记录已被其他结果改变。 */
@@ -97,7 +124,14 @@ export class GuidanceTracker {
     return next && turnInputView(next);
   }
 
-  /** 引擎拒绝了这条引导：记录没有保留价值，删除后同一标识可以重试。 */
+  /** 引擎事件驱动的了结（已注入、本轮已结束）：不要求版本号，只要求记录仍在给定的来源状态。 */
+  report(sessionId: string, requestId: string, states: TurnInputOperationState[], patch: TurnInputOperationPatch) {
+    const next = this.options.operations.settle(sessionId, requestId, states, patch);
+    if (next) this.changed(next);
+    return next && turnInputView(next);
+  }
+
+  /** 引擎明确拒绝了这条引导：记录没有保留价值，删除后同一标识可以重试。 */
   discard(sessionId: string, requestId: string, revision: number) {
     return this.options.operations.forgetPendingGuidance(sessionId, requestId, revision);
   }
@@ -185,18 +219,14 @@ export class TurnInputCoordinator {
     return rest;
   }
 
-  /** 登记时解析出的执行配置与权限摘要；启动前重新计算，不一致说明等待期间有人改过。 */
-  private routeRevision(session: Session, input: Input<'message'>) {
-    return payloadDigest([
-      session.activeHarness ?? NATIVE_HARNESS, session.activeModel, session.activeModelSource ?? '',
-      this.options.store.sessionProvider(session.id) ?? '', session.permissionMode, session.scene,
-      input.harnessId ?? '', input.modelId ?? '', input.providerId ?? '', input.modelSource ?? '', input.reasoning ?? '',
-    ]);
+  /** 登记时冻结解析后的路由身份（引擎、模型、供应商地址与协议或共享连接版本、权限与场景）；启动前与会话路由复核。 */
+  private freezeRoute(sessionId: string, input: Input<'message'>) {
+    return this.options.routeRevision(sessionId, input);
   }
 
   async stopAndSend(sessionId: string, input: Input<'stopAndSend'>): Promise<TurnInputOperation> {
     const { operations, store } = this.options;
-    const session = store.session(sessionId);
+    store.session(sessionId);
     const payloadHash = payloadDigest([input.expectedTurnId, input.expectedQueueRevision, input.input]);
     const existing = operations.get(sessionId, input.requestId);
     if (existing) {
@@ -233,7 +263,7 @@ export class TurnInputCoordinator {
       const created: StoredTurnInputOperation = {
         requestId: input.requestId, sessionId, kind: 'stop_and_send', targetTurnId: input.expectedTurnId,
         state: 'stopping', revision: 1, input: frozen, payloadHash, queueRevision: queue.revision,
-        routeRevision: this.routeRevision(session, frozen), createdAt: now, updatedAt: now,
+        routeRevision: this.freezeRoute(sessionId, frozen), channel: '', createdAt: now, updatedAt: now,
       };
       operations.insert(created);
       // 暂停已有队列并保留原暂停原因、顺序与全部条目；原队列为空时只登记这条优先消息。
@@ -283,21 +313,25 @@ export class TurnInputCoordinator {
 
   private start(operation: StoredTurnInputOperation) {
     const { sessionId, requestId, revision } = operation;
-    const { operations, queues, store } = this.options;
-    const block = (error: unknown, reason: TurnInputReasonCode) => {
-      // 撤回或状态变化先发生时条件更新不命中，保留用户已经选择的结果。
-      const blocked = operations.transition(sessionId, requestId, revision, ['starting'], {
-        state: 'blocked', reasonCode: reason, message: apiError(error).message,
-      });
+    const { operations, queues } = this.options;
+    // 撤回或状态变化先发生时条件更新不命中，保留用户已经选择的结果。路由变化单独标记，提示用户核对连接。
+    const block = (error: unknown) => {
+      const reason = error instanceof ApiError && error.reason === 'ROUTE_CHANGED' ? 'ROUTE_CHANGED' : 'START_FAILED';
+      const blocked = operations.transition(sessionId, requestId, revision, ['starting'],
+        { state: 'blocked', reasonCode: reason, message: apiError(error).message });
       if (blocked) this.changed(sessionId, blocked);
     };
+    // 冻结的是解析后的路由身份：引擎、模型，以及实际发起请求的供应商地址与协议或共享连接版本。
+    const routeUnchanged = () => this.options.routeRevision(sessionId, operation.input) === operation.routeRevision;
     try {
       this.options.checkAvailable(sessionId);
-      if (this.routeRevision(store.session(sessionId), operation.input) !== operation.routeRevision) throw routeChanged();
+      if (!routeUnchanged()) throw routeChanged();
       // 等待期间旧队列新增了条目时，再次确认它保持暂停，不随新轮结束自动恢复。
       if (queues.get(sessionId).items.length) queues.pause(sessionId, queuePauseReason);
       const started = this.options.startTurn(sessionId, operation.input, turnId => {
-        // 与新用户消息在同一事务提交。之后到达的撤回不再生效；撤回先发生时这里不命中，整笔事务回滚。
+        // 与新用户消息在同一事务提交，提交前再核对一次路由：导入会话等路径在受理与提交之间有异步等待。
+        if (!routeUnchanged()) throw routeChanged();
+        // 之后到达的撤回不再生效；撤回先发生时这里不命中，整笔事务回滚。
         const committed = operations.transition(sessionId, requestId, revision, ['starting'],
           { state: 'committed', newTurnId: turnId, reasonCode: null, message: null });
         if (!committed) throw new ApiError(40901, '「停止当前轮并发送」的操作已变化，没有发送这条消息', 'OPERATION_ACTIVE');
@@ -306,11 +340,11 @@ export class TurnInputCoordinator {
           const current = operations.get(sessionId, requestId);
           if (current) this.changed(sessionId, current);
         });
-      }, error => block(error, 'START_FAILED'));
+      }, block, operation.routeRevision);
       // 外部续接的最终核对失败由 reject 回调记录；这里消费同一 Promise，避免冒泡为未处理拒绝。
       void started.ready.catch(() => {});
     } catch (error) {
-      block(error, error instanceof ApiError && error.reason === 'ROUTE_CHANGED' ? 'ROUTE_CHANGED' : 'START_FAILED');
+      block(error);
     }
   }
 
@@ -341,9 +375,9 @@ export class TurnInputCoordinator {
     const next = operations.transition(sessionId, requestId, operation.revision, resolveActions[input.action],
       input.action === 'cancel'
         ? { state: 'cancelled', reasonCode: null, message: '已撤回，没有发送这条消息' }
-        // 用户核对过变化后选择重试：按当前配置重新冻结执行配置与权限，再走一次收尾检查。
+        // 用户核对过变化后选择重试：按当前配置重新冻结路由身份，再走一次收尾检查。
         : { state: 'settling', reasonCode: null, message: null,
-          routeRevision: this.routeRevision(store.session(sessionId), operation.input) });
+          routeRevision: this.freezeRoute(sessionId, operation.input) });
     if (!next) throw changedState();
     this.changed(sessionId, next);
     if (retrying) this.advance(sessionId);

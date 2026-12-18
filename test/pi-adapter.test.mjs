@@ -68,6 +68,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', as
       send({ type: 'response', id, success: false, command: 'steer', error: { message: 'queue is closed' } });
       return;
     }
+    // 读到引导、没回回执就退出：适配器不知道 Pi 是否已经处理。
+    if (fs.existsSync('steer-silent')) process.exit(4);
     ok({ disposition: fs.existsSync('steer-handled') ? 'handled' : 'queued' });
     if (fs.existsSync('steer-crash')) process.exit(3);
     if (fs.existsSync('steer-deliver')) {
@@ -289,17 +291,17 @@ test('Pi 确认启动本轮后才注册引导；steer 回执不算送达，用�
   assert.equal(receipt.receipt, 'accepted');
   assert.equal(await receipt.settled, 'delivered');
   assert.deepEqual(JSON.parse(readFileSync(join(f.home, 'steer.json'), 'utf8')), { message: '改用本地缓存' });
-  // 回执只是入队时，最终结果仍是未送达，不能当作已送达。
+  // 回执只是入队时，最终结果不能当作已送达；主动停止后不再读取 Pi 的事件，按无法确认了结。
   rmSync(join(f.home, 'steer-deliver'));
   const queued = await f.steer('还没送达');
   assert.equal(queued.receipt, 'accepted');
   f.controller.abort();
   await assert.rejects(f.run, { name: 'AbortError' });
-  assert.equal(await queued.settled, 'missed');
+  assert.equal(await queued.settled, 'uncertain');
   assert.equal(f.steerings.at(-1), 'undefined');
 });
 
-test('停止时仍在 Pi 队列里的引导按未送达了结，旧进程退出后不会再被续接', async t => {
+test('停止时仍在 Pi 队列里的引导不会被续接：旧进程退出，送达结果按无法确认了结', async t => {
   const f = await heldTurn(t);
   const receipt = await f.steer('稍后处理');
   assert.equal(receipt.receipt, 'accepted');
@@ -308,7 +310,7 @@ test('停止时仍在 Pi 队列里的引导按未送达了结，旧进程退出�
   assert.ok(existsSync(beat), '模拟 Pi 未写入心跳');
   f.controller.abort();
   await assert.rejects(f.run, { name: 'AbortError' });
-  assert.equal(await receipt.settled, 'missed');
+  assert.equal(await receipt.settled, 'uncertain');
   // CreaOne 每轮新起一个 Pi 进程，停止即结束整棵进程树：心跳不再更新，队列里的引导没有被处理。
   await new Promise(resolve => setTimeout(resolve, 120));
   const last = statSync(beat).mtimeMs;
@@ -317,6 +319,19 @@ test('停止时仍在 Pi 队列里的引导按未送达了结，旧进程退出�
   assert.ok(!existsSync(join(f.home, 'steer-deliver')));
   // 本轮结束后不再接收引导。
   await assert.rejects(f.steer('再来一条'), error => error.code === 40901 && /已结束/u.test(error.message));
+});
+
+test('Pi 读到引导后、回执前退出：按结果未知返回而不是拒绝，由用户核对', async t => {
+  const f = await heldTurn(t);
+  writeFileSync(join(f.home, 'steer-silent'), '');
+  const lost = await f.steer('回执前断开');
+  assert.equal(lost.receipt, 'unknown');
+  assert.deepEqual(JSON.parse(readFileSync(join(f.home, 'steer.json'), 'utf8')), { message: '回执前断开' });
+  assert.equal(await lost.settled, 'uncertain');
+  await assert.rejects(f.run, error => error.code === 50001);
+  assert.equal(f.steerings.at(-1), 'undefined');
+  // 轮次结束后才到达的引导没有写入输入通道，仍然明确拒绝。
+  await assert.rejects(f.steer('轮次已结束'), error => error.code === 40901 && /已结束/u.test(error.message));
 });
 
 test('引导被 Pi 拒绝时只了结这一条，主轮继续执行到结束', async t => {

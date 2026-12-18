@@ -22,6 +22,9 @@ export function visibleTurnInputOperations(
   now = Date.now(),
 ): TurnInputOperation[] {
   return (snapshot?.operations ?? []).filter((operation) => {
+    // 内置引擎的引导经指令队列注入：进度与「转为排队 / 撤回」都在队列栏，这里不再重复一份，
+    // 也不提供「放回输入框」，避免原文回到输入框后与保留的队列条重复发送。
+    if (operation.channel === "step") return false;
     if (operation.state === "pending" || operation.state === "accepted") return true;
     if (operation.kind === "stop_and_send" && unresolvedStates.includes(operation.state)) return true;
     const updatedAt = Date.parse(operation.updatedAt);
@@ -56,11 +59,11 @@ function guidanceStatus(operation: TurnInputOperation): TurnInputStatus {
       return { title: "引导已送达本轮" };
     case "missed":
       return { title: "本轮已结束，这条引导没有送达" };
-    case "uncertain":
-      return {
-        title: "无法确认这条引导是否送达",
-        detail: operation.reasonCode === "DELIVERY_UNKNOWN" ? "运行时已重启，请查看本轮回复" : "请查看本轮回复",
-      };
+    case "uncertain": {
+      // 原因由运行时给出（重启、引擎在回执前断开等）；没有说明时只提示核对。
+      const fallback = operation.reasonCode === "DELIVERY_UNKNOWN" ? "运行时已重启，请查看本轮回复" : "请查看本轮回复";
+      return { title: "无法确认这条引导是否送达", detail: operation.message ?? fallback };
+    }
     default:
       return { title: "引导未被受理", detail: operation.message };
   }

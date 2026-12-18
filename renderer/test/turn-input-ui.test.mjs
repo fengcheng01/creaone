@@ -67,6 +67,10 @@ test("状态条展示未了结的、等待送达的与刚有结果的记录，�
   assert.deepEqual(visibleTurnInputOperations(snapshot([waiting, committed, stale, accepted, delivered, oldDelivered]), NOW)
     .map((item) => item.requestId), ["req-1", "req-2", "req-4", "req-5"]);
   assert.deepEqual(visibleTurnInputOperations(null), []);
+  // 内置引擎的引导在队列栏展示与处理，状态条不重复一份，也不提供「放回输入框」。
+  const stepped = ["accepted", "delivered", "missed", "uncertain"].map((state) =>
+    operation({ requestId: `step-${state}`, kind: "guidance", channel: "step", state, updatedAt: at(30) }));
+  assert.deepEqual(visibleTurnInputOperations(snapshot([...stepped, accepted]), NOW).map((item) => item.requestId), ["req-4"]);
 });
 
 test("停止当前轮并发送的状态文案区分等待收尾、待核对与已了结，并带上需要核对的原因", () => {
@@ -94,6 +98,9 @@ test("引导按真实进度展示：受理只是排队，未送达与无法确�
   assert.deepEqual(guidance({ state: "uncertain", reasonCode: "DELIVERY_UNKNOWN" }),
     { title: "无法确认这条引导是否送达", detail: "运行时已重启，请查看本轮回复" });
   assert.deepEqual(guidance({ state: "uncertain" }), { title: "无法确认这条引导是否送达", detail: "请查看本轮回复" });
+  // 引擎在回执前断开：说明具体原因，而不是误报成运行时重启。
+  assert.deepEqual(guidance({ state: "uncertain", reasonCode: "DELIVERY_UNKNOWN", message: "引擎在回执前断开，无法确认这条引导是否已送达。" }),
+    { title: "无法确认这条引导是否送达", detail: "引擎在回执前断开，无法确认这条引导是否已送达。" });
   // 受理后不能撤回；有结果后可以放回输入框或确认。
   assert.deepEqual(turnInputActions("accepted", "guidance"), []);
   assert.deepEqual(turnInputActions("pending", "guidance"), []);
@@ -207,8 +214,15 @@ test("引导带请求标识并要求不降级；引导按钮以运行时给出�
   // 受理不等于送达：失败时恢复草稿，结果由状态条展示。
   assert.match(body, /catch \(error\) \{\s*confirmRequest\("guide", error\);[\s\S]{0,200}restoreTextIfNeeded\(\);/u);
   assert.match(chatStage, /const canGuide = guidanceReady && steeringSupported && \(turnInput\?\.turn\?\.guidanceReady \?\? true\)/u);
-  assert.match(chatStage, /result\.operation\?\.state === "accepted"[\s\S]{0,200}本轮下个步骤送达/u);
-  assert.match(chatStage, /result\.operation\?\.state === "delivered"[\s\S]{0,120}引导已送达当前轮次/u);
+  // 只有实时引导按回执报告进度；内置引擎仍按「已安排引导」提示，进度看队列栏。
+  const guide = chatStage.slice(chatStage.indexOf("const handleGuide = async () => {"),
+    chatStage.indexOf("const stopAndSendGate = resolveStopAndSendGate("));
+  assert.match(guide, /const steered = result\.operation\?\.channel === "steer" \? result\.operation : undefined;/u);
+  assert.match(guide, /steered\?\.state === "accepted"[\s\S]{0,200}本轮下个步骤送达/u);
+  assert.match(guide, /steered\?\.state === "delivered"[\s\S]{0,120}引导已送达当前轮次/u);
+  // 引擎读到引导后断开：不当作被拒绝，提示核对，原文留在状态条。
+  assert.match(guide, /steered\?\.state === "uncertain"[\s\S]{0,200}无法确认这条引导是否已送达/u);
+  assert.match(guide, /activeHarness === "creaone-native"[\s\S]{0,120}已安排引导当前轮次/u);
 });
 
 test("轮次能力与操作变化都有订阅，重连与回到窗口时重新读取；未了结时原队列不能继续", () => {

@@ -18,12 +18,16 @@ export type HarnessSteerOutcome = 'delivered' | 'missed' | 'uncertain';
 /**
  * 引擎受理引导后的回执。accepted 只表示引擎已排队（如 Pi 的 steer），不等于送达；
  * delivered 表示已进入本轮上下文。settled 在送达、本轮结束仍未送达或无法确认时给出最终结果。
+ * unknown 表示引导已写入引擎输入通道、却没有等到回执：引擎可能已经处理，不能按拒绝处理。
  */
 export interface HarnessSteerReceipt {
-  receipt: 'accepted' | 'delivered';
+  receipt: 'accepted' | 'delivered' | 'unknown';
   settled: Promise<HarnessSteerOutcome>;
 }
-/** 处理器正常返回即视为已送达；返回回执的引擎由 settled 报告真实结果。抛错表示引擎拒绝了这条引导。 */
+/**
+ * 处理器正常返回即视为已送达；返回回执的引擎由 settled 报告真实结果。
+ * 抛错表示引擎明确拒绝了这条引导（或尚未写入输入通道）。
+ */
 export type HarnessSteer = (content: string) => Promise<HarnessSteerReceipt | void>;
 
 export interface ExternalSessionReadResult {

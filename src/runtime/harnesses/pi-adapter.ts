@@ -210,13 +210,19 @@ export class PiAdapter implements HarnessAdapter {
     const directory = mkdtempSync(join(tmpdir(), 'creaone-pi-'));
     // Pi 的 steer 只是把消息排进它的队列，回执 queued / handled 都不代表送达；引导进入上下文时
     // Pi 会补发一条用户消息事件，看到它才算送达。每轮都是一个新进程，停止时整棵进程树被结束，
-    // 本轮结束时仍在队列里的引导不会被续接，按未送达了结。
+    // 本轮结束时仍在队列里的引导不会被续接：正常收尾按未送达了结，中途断开则无法确认。
     const steers = new Map<string, PendingSteer>();
     let steerSender: Send | undefined;
     const finishSteers = (outcome: HarnessSteerOutcome) => {
       for (const pending of steers.values()) {
-        pending.reply?.reject(request.signal.reason ?? new ApiError(50001, 'Pi 本轮已中断，这条引导未被受理'));
-        pending.settled.resolve(pending.consumed ? 'uncertain' : outcome);
+        if (pending.reply) {
+          // 已写入 Pi 的输入通道却没有等到回执：Pi 可能已经读到并处理了这条引导，不能按拒绝处理。
+          // 按结果未知返回，原文交由用户核对，不自动重发。
+          pending.settled.resolve('uncertain');
+          pending.reply.resolve({ receipt: 'unknown', settled: pending.settled.promise });
+        } else {
+          pending.settled.resolve(pending.consumed ? 'uncertain' : outcome);
+        }
       }
       steers.clear();
     };
@@ -367,10 +373,11 @@ export class PiAdapter implements HarnessAdapter {
         return accepted && settled;
       }, id => typeof id === 'string' && id.startsWith('steer-'));
     } finally {
-      // 主动停止时进程随即被结束，队列里的引导不会被续接；其他中断无法确认，交由用户核对。
+      // 主动停止后不再读取 Pi 的事件，进程随即被结束，队列里的引导不会被续接；停止前是否已送达无法确认。
+      // 其他中断同样可能丢失送达事件。两者都交由用户核对，不按未送达或被拒绝处理。
       callbacks.setSteer?.(undefined);
       steerSender = undefined;
-      finishSteers(request.signal.aborted ? 'missed' : 'uncertain');
+      finishSteers('uncertain');
       rmSync(directory, { recursive: true, force: true });
     }
   }

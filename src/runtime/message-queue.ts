@@ -5,7 +5,9 @@ import type {
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
+import type { TurnInputOperationPatch } from '../storage/turn-input-operations.ts';
 import type { SessionRouter } from './harnesses/session-router.ts';
+import { turnInputView } from './turn-input.ts';
 import type { GuidanceTracker } from './turn-input.ts';
 
 interface Options {
@@ -25,6 +27,23 @@ interface Options {
 
 const approval = '需要审批，处理后请手动继续';
 const missed = '本轮补充未送达，请转为排队或撤回';
+const missedRecord: TurnInputOperationPatch = {
+  state: 'missed', reasonCode: null, message: '本轮已结束，这条引导没有送达；可在队列中转为排队或撤回',
+};
+const withdrawnRecord: TurnInputOperationPatch = {
+  state: 'missed', reasonCode: null, message: '这条引导已在队列中撤回，没有送达',
+};
+const requeuedRecord: TurnInputOperationPatch = {
+  state: 'missed', reasonCode: null, message: '这条引导没有送达本轮，已转为排队',
+};
+const unknownRecord: TurnInputOperationPatch = {
+  state: 'uncertain', reasonCode: 'DELIVERY_UNKNOWN',
+  message: '引擎在回执前断开，无法确认这条引导是否已送达。请查看本轮回复，需要时取回原文',
+};
+const settledUnknown: TurnInputOperationPatch = {
+  state: 'uncertain', reasonCode: 'DELIVERY_UNKNOWN',
+  message: '本轮结束前引擎没有报告送达结果，无法确认这条引导是否已送达。请查看本轮回复，需要时取回原文',
+};
 
 export class MessageQueues {
   private readonly options: Options;
@@ -94,7 +113,14 @@ export class MessageQueues {
   }
 
   async guide(id: string, input: Input<'guidance'>): Promise<GuidanceResult> {
-    const { store, agent } = this.options;
+    const { store, agent, guidance } = this.options;
+    const live = (patch: Partial<GuidanceResult>): GuidanceResult =>
+      ({ sessionId: id, turnId: input.turnId, mode: 'live', ...patch });
+    // 断线重试命中原记录时直接返回当前进度，不再检查轮次：这条引导可能已经送达，而轮次已经结束。
+    if (input.requestId && guidance) {
+      const existing = guidance.find(id, input);
+      if (existing) return live({ queue: this.get(id), operation: existing });
+    }
     if (agent.activeTurnId(id) !== input.turnId) {
       throw new ApiError(40301, '当前轮次已结束，请改为发送下一轮');
     }
@@ -123,30 +149,30 @@ export class MessageQueues {
       throw new ApiError(40301, '当前引导的模型、场景、权限或引擎与本轮不一致，请改为发送下一轮');
     }
     if (agent.canSteer(id, input.turnId)) {
-      const { guidance } = this.options;
-      const live = (patch: Partial<GuidanceResult>): GuidanceResult =>
-        ({ sessionId: id, turnId: input.turnId, mode: 'live', ...patch });
       // 不带请求标识的旧客户端沿用原语义：处理器正常返回即按已送达返回。
       if (!input.requestId || !guidance) {
         const sent = await agent.steer(id, input.turnId, input.content);
         return sent.instruction ? live({ instruction: sent.instruction }) : live({});
       }
-      const registered = guidance.register(id, input, messageInput);
-      const { requestId, revision } = registered.operation;
-      if (!registered.created) return live({ operation: registered.operation });
+      const { requestId, revision } = guidance.register(id, input, messageInput, 'steer');
       try {
         const sent = await agent.steer(id, input.turnId, input.content);
         if (sent.instruction) {
           return live({ instruction: sent.instruction,
             operation: guidance.settle(id, requestId, revision, ['pending'], { state: 'delivered', reasonCode: null, message: null }) });
         }
+        // 引擎已写入输入通道却没有给出回执：可能已经送达。保留原文并标记待核对，
+        // 不按明确拒绝删除记录，也不自动重发；同一标识的重试只会命中原记录。
+        if (sent.receipt === 'unknown') {
+          return live({ operation: guidance.settle(id, requestId, revision, ['pending'], unknownRecord) ?? guidance.find(id, input)! });
+        }
         const accepted = guidance.settle(id, requestId, revision, ['pending'], { state: 'accepted', reasonCode: null, message: null });
-        if (!accepted) return live({ operation: registered.operation });
+        if (!accepted) return live({ operation: guidance.find(id, input)! });
         // 受理不等于送达：最终结果由引擎报告。未送达时保留原文，供用户取回后重新发送。
         void sent.settled.then(outcome => guidance.settle(id, requestId, accepted.revision, ['accepted'], {
           state: outcome,
           reasonCode: outcome === 'uncertain' ? 'DELIVERY_UNKNOWN' : null,
-          message: outcome === 'uncertain' ? '无法确认这条引导是否已送达，请查看本轮回复'
+          message: outcome === 'uncertain' ? settledUnknown.message
             : outcome === 'missed' ? '本轮已结束，这条引导没有送达' : null,
         })).catch(() => {});
         return live({ operation: accepted });
@@ -161,11 +187,24 @@ export class MessageQueues {
     // 内置引擎不能改变正在生成的一段文本，但在下一个安全模型步骤前注入本轮指令。
     const q = this.get(id);
     if (q.paused) throw new ApiError(40301, '指令队列已暂停，请先处理后再引导本轮');
-    q.items.push({
-      id: randomUUID(), kind: 'message', targetTurnId: input.turnId,
+    const item: MessageQueueMessageItem = {
+      id: input.requestId ?? randomUUID(), kind: 'message', targetTurnId: input.turnId,
       input: { ...messageInput, permissionMode: session.permissionMode },
+    };
+    if (!input.requestId || !guidance) {
+      q.items.push(item);
+      return { sessionId: id, turnId: input.turnId, mode: 'live', queue: this.save(q) };
+    }
+    // 带请求标识时，登记与入队在同一事务内完成，队列条以请求标识为 ID：
+    // 同一标识的重试在前面已按记录返回原结果，不会走到这里再追加一条。
+    const { result } = guidance.registerWith(id, input, messageInput, 'step', created => {
+      q.items.push(item);
+      const queue = this.save(q, false);
+      return live({ queue, operation: guidance.settle(id, created.requestId, created.revision, ['pending'],
+        { state: 'accepted', reasonCode: null, message: null }) ?? turnInputView(created) });
     });
-    return { sessionId: id, turnId: input.turnId, mode: 'live', queue: this.save(q) };
+    this.notify(q);
+    return result;
   }
 
   pause(id: string, reason: string) {
@@ -173,6 +212,17 @@ export class MessageQueues {
     if (!q.items.length || q.paused) return;
     q.paused = reason;
     this.save(q);
+  }
+
+  /** 本轮已经结束却仍未注入的引导：了结它们的记录。队列条保留，由用户转为排队或撤回。 */
+  private missInstructions(sessionId: string, q: MessageQueue) {
+    const { agent, guidance } = this.options;
+    if (!guidance) return;
+    const active = agent.activeTurnId(sessionId);
+    for (const item of q.items) {
+      if (item.kind !== 'message' || !item.targetTurnId || item.targetTurnId === active) continue;
+      guidance.report(sessionId, item.id, ['pending', 'accepted'], missedRecord);
+    }
   }
 
   private canDeliver(id: string, turnId: string, input: Input<'message'>) {
@@ -188,8 +238,10 @@ export class MessageQueues {
     const item = q.items[index] as MessageQueueMessageItem;
     const { id, input } = item;
     if (!this.canDeliver(sessionId, turnId, input)) {
+      // 本轮内已无法再注入（如权限或模型变化）：队列条保留，记录按未送达了结。
       q.paused = missed;
       this.save(q);
+      this.options.guidance?.report(sessionId, id, ['pending', 'accepted'], missedRecord);
       return;
     }
     const event = { sessionId, turnId, id, content: input.content };
@@ -201,6 +253,9 @@ export class MessageQueues {
     });
     publish('turn_instruction', event);
     this.notify(q);
+    // 带请求标识的引导：注入后了结记录，之后到达的相同请求只返回原结果，不会再入队。
+    this.options.guidance?.report(sessionId, id, ['pending', 'accepted'],
+      { state: 'delivered', reasonCode: null, message: null });
     return input.content;
   }
 
@@ -238,7 +293,11 @@ export class MessageQueues {
         item.targetTurnId = change.turnId;
       }
       if (change.op === 'requeue' || change.op === 'remove') {
-        if (item.kind === 'message' && item.targetTurnId && q.paused === missed) q.paused = '请确认后继续队列';
+        if (item.kind === 'message' && item.targetTurnId) {
+          if (q.paused === missed) q.paused = '请确认后继续队列';
+          // 对应的引导记录按未送达了结；之后到达的相同请求只返回这个结果，不会再入队。
+          this.options.guidance?.report(id, item.id, ['pending', 'accepted'], change.op === 'remove' ? withdrawnRecord : requeuedRecord);
+        }
         if (item.kind === 'message') delete item.targetTurnId;
       }
       if (change.op === 'edit') {
@@ -263,6 +322,7 @@ export class MessageQueues {
   advance(id: string, manual = false) {
     if (this.options.priority?.pending(id)) return void this.options.priority.settle(id);
     const q = this.get(id);
+    this.missInstructions(id, q);
     if (q.paused || !q.items.length) return;
     if (q.items.some(item => item.kind === 'message' && item.targetTurnId)) return this.pause(id, missed);
     if (this.isBusy(id)) return;

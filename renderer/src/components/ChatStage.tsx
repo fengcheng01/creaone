@@ -2365,10 +2365,14 @@ export const ChatStage: React.FC = () => {
       restoreQuotes: restoredQuotes
     });
     if (result) {
-      if (result.operation?.state === "accepted") {
+      // 只有实时引导按回执报告进度；内置引擎的引导经指令队列注入，记录仅用于去重，进度看队列栏。
+      const steered = result.operation?.channel === "steer" ? result.operation : undefined;
+      if (steered?.state === "accepted") {
         pushToast("引擎已受理这条引导，本轮下个步骤送达；送达后才显示在对话里", "info");
-      } else if (result.operation?.state === "delivered") {
+      } else if (steered?.state === "delivered") {
         pushToast("引导已送达当前轮次", "info");
+      } else if (steered?.state === "uncertain") {
+        pushToast("无法确认这条引导是否已送达，请查看本轮回复；需要时从状态条取回原文", "info");
       } else if (result.mode === "queued") {
         pushToast("当前引擎不支持中途引导，已加入下一轮队列", "info");
       } else if (activeHarness === "creaone-native") {
