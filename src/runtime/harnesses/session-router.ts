@@ -990,14 +990,18 @@ export class SessionRouter {
       try {
         completedSource = await this.externalSessionContinuity!.captureCompletedTurn(
           sessionId, trackedHarness!, trackedExternalId!, trackedEvidence!);
-        sourceCheckDeferred = !completedSource?.messages.length;
+        sourceCheckDeferred = !completedSource?.messages.length ||
+          (Boolean(text.trim()) && !completedSource.messages.some(message =>
+            message.role === 'assistant' && message.content.trim()));
       } catch {
         sourceCheckDeferred = true;
       }
     }
     this.store.transaction(() => {
       if (reasoning) this.store.append(sessionId, 'assistant', 'reasoning_delta', { turnId: scope.turnId, delta: reasoning });
-      const assistantEventId = text.trim()
+      // 送达后的原线程可能稍后才落盘正文。先保留本轮助手事件位置，
+      // 恢复正文时原位更新，避免回答排到后续轮次之后或拆成独立导入卡。
+      const assistantEventId = text.trim() || shouldCheckImportedTurn
         ? this.store.append(sessionId, 'assistant', 'assistant_message', { turnId: scope.turnId, content: text })
         : undefined;
       if (delivered) this.store.updateSessionStats(sessionId, stats);
@@ -1009,14 +1013,23 @@ export class SessionRouter {
         if (boundId) synchronize(boundId);
         this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
       }
-      if (completedSource) {
+      let recordedIncomplete = false;
+      if (completedSource && !sourceCheckDeferred) {
         const local = {
           ...options.localTurn,
           ...(completedSource.userMessageId ? { userSourceMessageId: completedSource.userMessageId } : {}),
           ...(assistantEventId ? { assistantEventId, assistantContent: text } : {}),
         };
-        this.store.recordExternalSessionTurn(sessionId, completedSource.messages,
-          local, completedSource.sourceRevision, completedSource.sourceCwd);
+        const recorded = this.store.recordExternalSessionTurn(sessionId, completedSource.messages, local);
+        recordedIncomplete = Boolean(text.trim()) && !recorded.assistantComplete;
+        if (!recordedIncomplete && completedSource.sourceRevision) {
+          this.store.updateExternalSessionRevision(
+            sessionId, completedSource.sourceRevision, completedSource.sourceCwd);
+        }
+        if (recordedIncomplete) {
+          this.store.recordPendingExternalSessionTurn(sessionId, scope.turnId, trackedHarness!,
+            trackedExternalId!, trackedEvidence, local);
+        }
       } else if (sourceCheckDeferred && shouldCheckImportedTurn) {
         const local = {
           ...options.localTurn,

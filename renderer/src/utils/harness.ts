@@ -925,7 +925,7 @@ export function projectEventsToChatEntries(
     if (ev.type === "text_delta" || ev.type === "assistant_message" || ev.type === "message") {
       if (p.imported === true && ev.type === "assistant_message") {
         const importSource = normalizeImportSource(p.importSource);
-        entries.push({
+        const importedEntry = {
           id: ev.id,
           role: "assistant",
           content: typeof p.content === "string" ? p.content : typeof p.text === "string" ? p.text : "",
@@ -934,7 +934,19 @@ export function projectEventsToChatEntries(
           toolCalls: [],
           approvals: [],
           createdAt: ev.createdAt
-        });
+        } as ChatEntry;
+        // 旧版补救逻辑可能给已有本地轮次事件补了 imported 标记。
+        // 有 turnId 时仍归属原卡片，避免错误状态和补回正文被拆成两张。
+        const existing = turnId
+          ? entries.find((item) => item.role === "assistant" && item.turnId === turnId)
+          : undefined;
+        if (existing) {
+          existing.content = importedEntry.content;
+          existing.imported = true;
+          if (importedEntry.importSource) existing.importSource = importedEntry.importSource;
+        } else {
+          entries.push(importedEntry);
+        }
         continue;
       }
       const entry = ensureAssistantEntry(turnId, ev.createdAt);

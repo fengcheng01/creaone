@@ -201,7 +201,18 @@ export interface RevertSnapshotResult {
   revertedIds?: string[];
   checkpointId?: string;
   revertedFiles?: string[];
-  skippedFiles?: { filePath: string; reason: "unowned" | "unverified" | "changed" | "conflict" }[];
+  skippedFiles?: {
+    filePath: string;
+    reason: "unowned" | "unverified" | "changed" | "conflict";
+    detail?:
+      | "content_changed"
+      | "permission_changed"
+      | "write_chain_changed"
+      | "missing_after_digest"
+      | "legacy_snapshot_lacks_permission"
+      | "legacy_snapshot_lacks_evidence"
+      | "verification_failed";
+  }[];
   partial?: boolean;
 }
 

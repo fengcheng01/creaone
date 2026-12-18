@@ -297,3 +297,44 @@ test('停止请求冻结执行耗时，等底层任务真正退出后才结束�
   assert.equal(finished.stopping, false);
   assert.equal(finished.elapsedMs, 5_000);
 });
+
+test('停止遥测写入或发布失败不会阻断取消与最终收尾', async t => {
+  for (const failure of ['write', 'publish']) {
+    const dir = mkdtempSync(join(tmpdir(), `usage-stop-${failure}-`));
+    const store = new Store(dir);
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const sessionId = store.createSession({ workspaceId: store.workspaces()[0].id }).id;
+    const scope = { sessionId, turnId: `stop-${failure}` };
+    let failWrites = false;
+    const originalRun = store.run.bind(store);
+    t.mock.method(store, 'run', (sql, ...args) => {
+      if (failWrites && sql.includes('INSERT INTO task_usage')) throw new Error('模拟统计落库失败');
+      return originalRun(sql, ...args);
+    });
+    const tracker = new TaskUsageTracker({
+      store,
+      publish() {
+        if (failure === 'publish' && failWrites) throw new Error('模拟统计事件发布失败');
+      },
+    });
+    const gate = Promise.withResolvers();
+    const running = tracker.track(scope, false, async () => {
+      await gate.promise;
+    });
+    failWrites = true;
+    assert.doesNotThrow(() => tracker.markStopping(sessionId, scope.turnId));
+    gate.resolve();
+    await running;
+    if (failure === 'write') {
+      // 即使首次落库失败且数据库里完全没有记录，读取仍应展示冻结后的内存终态。
+      store.run('DELETE FROM task_usage WHERE session_id=? AND turn_id=?', sessionId, scope.turnId);
+    }
+    assert.equal(tracker.list(sessionId)[0].running, false);
+    assert.equal(tracker.list(sessionId)[0].stopping, false);
+    failWrites = false;
+    assert.equal(tracker.list(sessionId)[0].running, false);
+    const persisted = store.get('SELECT usage_json AS json FROM task_usage WHERE session_id=? AND turn_id=?',
+      sessionId, scope.turnId);
+    assert.equal(JSON.parse(persisted.json).running, false);
+  }
+});

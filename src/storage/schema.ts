@@ -90,6 +90,31 @@ const schema = /* sql */ `
     local_json TEXT NOT NULL,
     created_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS external_session_scans (
+    source_harness TEXT NOT NULL,
+    source_profile_key TEXT NOT NULL,
+    source_external_id TEXT NOT NULL,
+    source_revision TEXT NOT NULL,
+    source_cwd TEXT,
+    source_updated_at TEXT NOT NULL,
+    message_count INTEGER NOT NULL,
+    byte_count INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(source_harness, source_profile_key, source_external_id)
+  );
+  CREATE TABLE IF NOT EXISTS external_session_scan_items (
+    source_harness TEXT NOT NULL,
+    source_profile_key TEXT NOT NULL,
+    source_external_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    source_item_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    source_turn_key TEXT,
+    created_at TEXT,
+    PRIMARY KEY(source_harness, source_profile_key, source_external_id, position),
+    UNIQUE(source_harness, source_profile_key, source_external_id, source_item_id)
+  );
   CREATE TABLE IF NOT EXISTS session_handoff_selections (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -487,9 +512,9 @@ export function migrate(db: DatabaseSync): void {
       event_id: 'TEXT',
     });
     if (!externalMessageColumns.includes('body_synced')) {
-      // 旧版登记表没有正文同步状态，但也只有 imported 和已经完成本地续聊的 local 两类。
-      // 两者在升级前都已按已登记消息跳过；保留这个语义，升级后首次同步才不会重复导入旧续聊。
-      db.exec('UPDATE external_session_messages SET body_synced=1');
+      // imported 记录正文已在导入时完整写入。旧 local 记录只能证明曾见过来源 ID，
+      // 不能证明对应的本地正文仍完整；升级后需与来源正文做一次保守核对。
+      db.exec("UPDATE external_session_messages SET body_synced=CASE WHEN origin='imported' THEN 1 ELSE 0 END");
     }
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });

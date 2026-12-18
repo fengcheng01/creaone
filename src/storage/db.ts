@@ -185,6 +185,13 @@ export interface ImportExternalSessionInput {
   routeId?: string;
 }
 
+export interface ExternalSessionScan {
+  sourceRevision: string;
+  sourceCwd?: string;
+  sourceUpdatedAt: string;
+  messages: ExternalSessionMessage[];
+}
+
 export interface ImportExternalSessionResult {
   sessionId: string;
   workspaceId: string;
@@ -207,6 +214,10 @@ export interface ExternalSessionLocalTurn {
   userSourceMessageId?: string;
   assistantEventId?: string;
   assistantContent?: string;
+}
+export interface RecordExternalSessionTurnResult {
+  hasAssistant: boolean;
+  assistantComplete: boolean;
 }
 export type CheckpointRecord = Omit<GitCheckpoint, 'afterTree'> & {
   repoRoot: string; beforeRef: string; afterRef: string | null; afterTree: string | null;
@@ -574,6 +585,195 @@ export class Store extends DatabaseConnection {
       sessionId).map(row => row.id));
   }
 
+  externalSessionScan(
+    harness: ExternalSessionHarness,
+    profileKey: string,
+    externalId: string,
+  ): ExternalSessionScan | undefined {
+    const scan = this.get<{
+      sourceRevision: string; sourceCwd: string | null; sourceUpdatedAt: string;
+    }>(`SELECT source_revision AS sourceRevision,source_cwd AS sourceCwd,
+      source_updated_at AS sourceUpdatedAt FROM external_session_scans
+      WHERE source_harness=? AND source_profile_key=? AND source_external_id=?`,
+    harness, profileKey, externalId);
+    if (!scan) return undefined;
+    const messages = this.all<{
+      id: string; role: 'user' | 'assistant'; content: string; turnKey: string | null; createdAt: string | null;
+    }>(`SELECT source_item_id AS id,role,content,source_turn_key AS turnKey,created_at AS createdAt
+      FROM external_session_scan_items
+      WHERE source_harness=? AND source_profile_key=? AND source_external_id=? ORDER BY position`,
+    harness, profileKey, externalId).map(row => ({
+      id: row.id,
+      role: row.role,
+      content: row.content,
+      ...(row.turnKey ? { turnKey: row.turnKey } : {}),
+      ...(row.createdAt ? { createdAt: row.createdAt } : {}),
+    }));
+    return {
+      sourceRevision: scan.sourceRevision,
+      sourceUpdatedAt: scan.sourceUpdatedAt,
+      ...(scan.sourceCwd ? { sourceCwd: scan.sourceCwd } : {}),
+      messages,
+    };
+  }
+
+  saveExternalSessionScan(
+    harness: ExternalSessionHarness,
+    profileKey: string,
+    externalId: string,
+    scan: ExternalSessionScan,
+  ) {
+    const timestamp = now();
+    const bytes = scan.messages.reduce((sum, message) => sum + Buffer.byteLength(message.content), 0);
+    this.transaction(() => {
+      this.run(`DELETE FROM external_session_scan_items
+        WHERE source_harness=? AND source_profile_key=? AND source_external_id=?`, harness, profileKey, externalId);
+      this.run(`INSERT INTO external_session_scans
+        (source_harness,source_profile_key,source_external_id,source_revision,source_cwd,source_updated_at,
+         message_count,byte_count,updated_at) VALUES (?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(source_harness,source_profile_key,source_external_id) DO UPDATE SET
+          source_revision=excluded.source_revision,source_cwd=excluded.source_cwd,
+          source_updated_at=excluded.source_updated_at,message_count=excluded.message_count,
+          byte_count=excluded.byte_count,updated_at=excluded.updated_at`,
+      harness, profileKey, externalId, scan.sourceRevision, scan.sourceCwd ?? null, scan.sourceUpdatedAt,
+      scan.messages.length, bytes, timestamp);
+      const insert = this.db.prepare(`INSERT INTO external_session_scan_items
+        (source_harness,source_profile_key,source_external_id,position,source_item_id,role,content,
+         source_turn_key,created_at) VALUES (?,?,?,?,?,?,?,?,?)`);
+      scan.messages.forEach((message, position) => insert.run(
+        harness, profileKey, externalId, position, message.id, message.role, message.content,
+        message.turnKey ?? null, message.createdAt ?? null));
+    });
+  }
+
+  externalSessionLocalEvents(sessionId: string) {
+    return this.all<{ id: string; role: 'user' | 'assistant'; seq: number; payloadJson: string }>(
+      `SELECT id,role,seq,payload_json AS payloadJson FROM events
+       WHERE session_id=? AND type IN ('user_message','assistant_message')
+         AND (json_extract(payload_json,'$.imported') IS NULL OR json_extract(payload_json,'$.imported')=0)
+       ORDER BY seq`, sessionId);
+  }
+
+  bindLegacyExternalSessionMessage(
+    sessionId: string,
+    messageId: string,
+    eventId: string,
+    content: string,
+    synced = true,
+  ) {
+    const role = this.get<{ role: string }>(
+      'SELECT role FROM external_session_messages WHERE session_id=? AND source_item_id=?',
+      sessionId, messageId)?.role;
+    if (synced && role === 'assistant') this.updateAssistantEvent(eventId, content);
+    this.run(`UPDATE external_session_messages SET content=?,body_synced=?,event_id=?
+      WHERE session_id=? AND source_item_id=? AND origin='local' AND body_synced=0`,
+    content, Number(synced), eventId, sessionId, messageId);
+  }
+
+  private assistantEventSequence(userEventId: string, sessionId: string) {
+    const user = this.get<{ seq: number; payloadJson: string }>(
+      `SELECT seq,payload_json AS payloadJson FROM events WHERE session_id=? AND id=?`,
+      sessionId, userEventId);
+    if (!user) return undefined;
+    let turnId = '';
+    try {
+      const payload = JSON.parse(user.payloadJson) as { turnId?: unknown };
+      if (typeof payload.turnId === 'string') turnId = payload.turnId;
+    } catch {
+      return undefined;
+    }
+    if (!turnId) return undefined;
+    const next = this.get<{ seq: number }>(
+      `SELECT seq FROM events WHERE session_id=? AND seq>? AND type='user_message'
+         AND json_valid(payload_json) AND json_extract(payload_json,'$.turnId')<>?
+       ORDER BY seq LIMIT 1`,
+      sessionId, user.seq, turnId,
+    );
+    if (!next) return undefined;
+    const previous = this.get<{ seq: number }>(
+      `SELECT coalesce(max(seq),?) AS seq FROM events
+       WHERE session_id=? AND seq>=? AND seq<?`,
+      user.seq, sessionId, user.seq, next.seq,
+    );
+    return ((previous?.seq ?? user.seq) + next.seq) / 2;
+  }
+
+  private externalSessionSourceUserEvent(
+    harness: ExternalSessionHarness,
+    profileKey: string,
+    externalId: string,
+    sourceMessageId: string,
+    sessionId: string,
+  ) {
+    const current = this.get<{ position: number }>(
+      `SELECT position FROM external_session_scan_items
+       WHERE source_harness=? AND source_profile_key=? AND source_external_id=? AND source_item_id=?`,
+      harness, profileKey, externalId, sourceMessageId,
+    );
+    if (!current) return undefined;
+    return this.get<{ eventId: string }>(
+      `SELECT m.event_id AS eventId
+       FROM external_session_scan_items s
+       JOIN external_session_messages m ON m.session_id=?
+        AND m.source_item_id=s.source_item_id
+       WHERE s.source_harness=? AND s.source_profile_key=? AND s.source_external_id=?
+         AND s.position<? AND s.role='user' AND m.event_id IS NOT NULL
+       ORDER BY s.position DESC LIMIT 1`,
+      sessionId, harness, profileKey, externalId, current.position,
+    )?.eventId;
+  }
+
+  private eventTurnId(eventId: string | undefined) {
+    if (!eventId) return undefined;
+    const row = this.get<{ payloadJson: string }>(
+      'SELECT payload_json AS payloadJson FROM events WHERE id=?', eventId);
+    if (!row) return undefined;
+    try {
+      const value = JSON.parse(row.payloadJson) as { turnId?: unknown };
+      return typeof value.turnId === 'string' && value.turnId ? value.turnId : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private insertAssistantEventForTurn(
+    sessionId: string,
+    userEventId: string | undefined,
+    content: string,
+  ) {
+    const user = userEventId ? this.get<{ seq: number; payloadJson: string }>(
+      `SELECT seq,payload_json AS payloadJson FROM events WHERE session_id=? AND id=?`,
+      sessionId, userEventId) : undefined;
+    let seq = Number(this.get<{ seq: number }>(
+      'SELECT coalesce(max(seq),0) AS seq FROM events WHERE session_id=?', sessionId)?.seq ?? 0) + 1;
+    if (user) {
+      seq = this.assistantEventSequence(userEventId!, sessionId) ?? seq;
+    }
+    const id = randomUUID();
+    const payload: Record<string, unknown> = { content };
+    if (user) {
+      try {
+        const parsed = JSON.parse(user.payloadJson) as { turnId?: unknown };
+        if (typeof parsed.turnId === 'string') payload.turnId = parsed.turnId;
+      } catch {
+        // 沿用无法解析历史事件的普通助手消息形态。
+      }
+    }
+    this.run(`INSERT INTO events(id,session_id,seq,role,type,payload_json,created_at)
+      VALUES (?,?,?,?,?,?,?)`, id, sessionId, seq, 'assistant', 'assistant_message', JSON.stringify(payload), now());
+    return id;
+  }
+
+  private updateAssistantEvent(eventId: string, content: string) {
+    const event = this.get<{ payloadJson: string }>(
+      'SELECT payload_json AS payloadJson FROM events WHERE id=?', eventId);
+    if (!event) return;
+    let payload: Record<string, unknown> = {};
+    try { payload = JSON.parse(event.payloadJson) as Record<string, unknown>; } catch { /* 重建有效载荷 */ }
+    this.run('UPDATE events SET payload_json=? WHERE id=?',
+      JSON.stringify({ ...payload, content }), eventId);
+  }
+
   /**
    * 登记本轮原生消息与本地可见事件的对应关系。完整落盘的消息不再重复导入；
    * 原生端已有但本地缺失或只显示部分正文的消息保留待补齐状态。
@@ -584,20 +784,32 @@ export class Store extends DatabaseConnection {
     local: ExternalSessionLocalTurn,
     sourceRevision?: string,
     sourceCwd?: string,
-  ) {
+  ): RecordExternalSessionTurnResult {
     const normalize = (value: string) => value.replace(/\r\n?/gu, '\n').trim();
+    const comparable = (value: string) => normalize(value).replace(/\n+/gu, '');
     const assistantContent = normalize(local.assistantContent ?? '');
     const assistantMessages = messages.filter(message => message.role === 'assistant' && message.content.trim());
     const combinedAssistant = normalize(assistantMessages.map(message => message.content).join('\n\n'));
-    const assistantComplete = Boolean(assistantContent) && combinedAssistant === assistantContent;
-    const assistantPartial = Boolean(assistantContent) && Boolean(combinedAssistant) &&
-      combinedAssistant.startsWith(assistantContent);
-    const mappedAssistantEvent = local.assistantEventId && assistantMessages.length &&
-      (assistantComplete || assistantPartial) ? local.assistantEventId : undefined;
+    const localComparable = comparable(assistantContent);
+    const sourceComparable = comparable(combinedAssistant);
+    const sourceIsComplete = Boolean(sourceComparable) &&
+      (!localComparable || sourceComparable.startsWith(localComparable));
+    const relatedAssistant = Boolean(sourceComparable) && (
+      sourceIsComplete || localComparable.startsWith(sourceComparable));
     const userMatch = local.userSourceMessageId
       ? messages.find(message => message.role === 'user' && message.id === local.userSourceMessageId)
       : undefined;
+    let assistantComplete = sourceIsComplete;
+    let mappedAssistantEvent = relatedAssistant
+      ? local.assistantEventId ?? (local.userEventId ? this.insertAssistantEventForTurn(
+        sessionId, local.userEventId, sourceIsComplete ? combinedAssistant : assistantContent) : undefined)
+      : local.assistantEventId;
     this.transaction(() => {
+      if (mappedAssistantEvent && sourceIsComplete && combinedAssistant) {
+        this.updateAssistantEvent(mappedAssistantEvent, combinedAssistant);
+      } else if (!mappedAssistantEvent && sourceIsComplete && assistantMessages.length) {
+        mappedAssistantEvent = this.insertAssistantEventForTurn(sessionId, local.userEventId, combinedAssistant);
+      }
       for (const message of messages) {
         if (!message.id) continue;
         const createdAt = message.createdAt && !Number.isNaN(Date.parse(message.createdAt))
@@ -605,10 +817,16 @@ export class Store extends DatabaseConnection {
         const isMappedUser = message === userMatch;
         const isMappedAssistant = assistantMessages.includes(message);
         const eventId = isMappedUser ? local.userEventId : isMappedAssistant ? mappedAssistantEvent : undefined;
-        const bodySynced = isMappedUser || isMappedAssistant && assistantComplete;
+        const bodySynced = isMappedUser || isMappedAssistant && assistantComplete && Boolean(mappedAssistantEvent);
         const existing = this.get<{ bodySynced: number; origin: string }>(`SELECT body_synced AS bodySynced,origin
           FROM external_session_messages WHERE session_id=? AND source_item_id=?`, sessionId, message.id);
-        if (existing?.bodySynced === 1) continue;
+        if (existing?.bodySynced === 1) {
+          if (eventId) {
+            this.run(`UPDATE external_session_messages SET event_id=coalesce(event_id,?)
+              WHERE session_id=? AND source_item_id=?`, eventId, sessionId, message.id);
+          }
+          continue;
+        }
         this.run(`INSERT INTO external_session_messages
           (session_id,source_item_id,role,created_at,origin,content,body_synced,event_id)
           VALUES (?,?,?,?,?,?,?,?)
@@ -621,6 +839,11 @@ export class Store extends DatabaseConnection {
       }
       if (sourceRevision) this.updateExternalSessionRevision(sessionId, sourceRevision, sourceCwd);
     });
+    if (!sourceIsComplete && localComparable.startsWith(sourceComparable)) assistantComplete = false;
+    return {
+      hasAssistant: assistantMessages.length > 0,
+      assistantComplete: Boolean(assistantComplete && mappedAssistantEvent),
+    };
   }
 
   recordPendingExternalSessionTurn(
@@ -742,10 +965,10 @@ export class Store extends DatabaseConnection {
         let payload: Record<string, unknown> = {};
         try { payload = JSON.parse(event.payloadJson) as Record<string, unknown>; } catch { /* 重建有效载荷 */ }
         const first = rows[0];
-        const nextPayload = JSON.stringify({
+        const localTurnEvent = typeof payload.turnId === 'string' && payload.turnId.length > 0;
+        const repairedPayload: Record<string, unknown> = {
           ...payload,
           content,
-          imported: true,
           importSource: {
             harnessId: input.sourceHarness,
             profileKey: input.profileKey,
@@ -753,11 +976,15 @@ export class Store extends DatabaseConnection {
             sourceItemId: first.id,
             ...(first.createdAt ? { sourceCreatedAt: first.createdAt } : {}),
           },
-        });
+        };
+        if (!localTurnEvent) repairedPayload.imported = true;
+        else delete repairedPayload.imported;
+        const nextPayload = JSON.stringify(repairedPayload);
         this.run('UPDATE events SET payload_json=? WHERE session_id=? AND id=?', nextPayload, sessionId, eventId);
         for (const row of rows) {
-          this.run(`UPDATE external_session_messages SET origin='imported',body_synced=1,content=?
-            WHERE session_id=? AND source_item_id=?`, row.content.trim(), sessionId, row.id);
+          this.run(`UPDATE external_session_messages SET origin=?,body_synced=1,content=?
+            WHERE session_id=? AND source_item_id=?`,
+          localTurnEvent ? 'local' : 'imported', row.content.trim(), sessionId, row.id);
           repairedSourceIds.add(row.id);
         }
         importedMessages++;
@@ -765,34 +992,50 @@ export class Store extends DatabaseConnection {
       for (const message of input.messages) {
         const content = message.content.trim();
         if (!content || !message.id) continue;
-        const current = this.get<{ bodySynced: number }>(`SELECT body_synced AS bodySynced
+        const current = this.get<{ bodySynced: number; eventId: string | null }>(`SELECT body_synced AS bodySynced,
+          event_id AS eventId
           FROM external_session_messages WHERE session_id=? AND source_item_id=?`, sessionId, message.id);
         if (current?.bodySynced === 1 || repairedSourceIds.has(message.id)) continue;
+        if (current?.eventId) {
+          this.run(`UPDATE external_session_messages SET content=?,body_synced=0
+            WHERE session_id=? AND source_item_id=?`, content, sessionId, message.id);
+          continue;
+        }
         const createdAt = message.createdAt && !Number.isNaN(Date.parse(message.createdAt))
           ? new Date(message.createdAt).toISOString() : fallbackTime;
-        this.run(`INSERT INTO external_session_messages
-          (session_id,source_item_id,role,created_at,origin,content,body_synced,event_id)
-          VALUES (?,?,?,?,?,?,1,NULL)
-          ON CONFLICT(session_id,source_item_id) DO UPDATE SET
-            role=excluded.role,created_at=coalesce(excluded.created_at,created_at),origin='imported',
-            content=excluded.content,body_synced=1,event_id=NULL`,
-        sessionId, message.id, message.role, createdAt, 'imported', content);
-        seq++;
         const role = message.role === 'user' ? 'user' : 'assistant';
         const type = role === 'user' ? 'user_message' : 'assistant_message';
+        let eventSeq: number | undefined;
+        let anchoredUserEvent: string | undefined;
+        if (role === 'assistant') {
+          anchoredUserEvent = this.externalSessionSourceUserEvent(
+            input.sourceHarness, input.profileKey, input.externalId, message.id, sessionId);
+          if (anchoredUserEvent) eventSeq = this.assistantEventSequence(anchoredUserEvent, sessionId);
+        }
+        const localTurnId = this.eventTurnId(anchoredUserEvent);
+        const eventId = randomUUID();
+        this.run(`INSERT INTO external_session_messages
+          (session_id,source_item_id,role,created_at,origin,content,body_synced,event_id)
+          VALUES (?,?,?,?,?,?,1,?)
+          ON CONFLICT(session_id,source_item_id) DO UPDATE SET
+            role=excluded.role,created_at=coalesce(excluded.created_at,created_at),origin='imported',
+            content=excluded.content,body_synced=1,event_id=coalesce(excluded.event_id,event_id)`,
+        sessionId, message.id, message.role, createdAt, 'imported', content, eventId);
+        seq++;
         const payload = JSON.stringify({
           content,
-          imported: true,
-          importSource: {
-            harnessId: input.sourceHarness,
-            profileKey: input.profileKey,
-            externalId: input.externalId,
-            sourceItemId: message.id,
-            ...(message.turnKey ? { sourceTurnKey: message.turnKey } : {}),
-            ...(message.createdAt ? { sourceCreatedAt: createdAt } : {}),
-          },
+          ...(localTurnId ? { turnId: localTurnId } : { imported: true }),
+          ...(!localTurnId && { importSource: {
+              harnessId: input.sourceHarness,
+              profileKey: input.profileKey,
+              externalId: input.externalId,
+              sourceItemId: message.id,
+              ...(message.turnKey ? { sourceTurnKey: message.turnKey } : {}),
+              ...(message.createdAt ? { sourceCreatedAt: createdAt } : {}),
+            } }),
         });
-        insertEvent.run(randomUUID(), sessionId, seq, role, type, payload, createdAt);
+        insertEvent.run(eventId, sessionId, eventSeq ?? seq, role, type, payload, createdAt);
+        if (eventSeq === undefined || eventSeq > seq) seq = Math.ceil(eventSeq ?? seq);
         importedMessages++;
       }
 
@@ -2168,7 +2411,17 @@ export class Store extends DatabaseConnection {
 
   deleteSession(id: string) {
     this.session(id);
-    this.run('DELETE FROM sessions WHERE id=?', id);
+    this.transaction(() => {
+      const imported = this.externalSessionImport(id);
+      if (imported) {
+        const scanKeys = [imported.sourceHarness, imported.sourceProfileKey, imported.sourceExternalId] as const;
+        this.run(`DELETE FROM external_session_scan_items
+          WHERE source_harness=? AND source_profile_key=? AND source_external_id=?`, ...scanKeys);
+        this.run(`DELETE FROM external_session_scans
+          WHERE source_harness=? AND source_profile_key=? AND source_external_id=?`, ...scanKeys);
+      }
+      this.run('DELETE FROM sessions WHERE id=?', id);
+    });
   }
 
   /** 预览调度只需要体量档位，不读取正文；调用方会按产物键缓存结果。 */

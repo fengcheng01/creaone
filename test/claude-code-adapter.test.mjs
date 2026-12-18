@@ -223,6 +223,40 @@ test('Claude 已有助手响应后失败仍保留送达证据和新会话绑定'
   ]);
 });
 
+test('Claude 流式正文增量不重复上报相同消息集，停止时仍保留最新证据', async () => {
+  const counts = [];
+  for (const deltaCount of [2, 80]) {
+    const adapter = new ClaudeCodeAdapter(async function* () {
+      yield { type: 'system', session_id: 'stream-session' };
+      yield { type: 'stream_event', session_id: 'stream-session', event: {
+        type: 'message_start', message: { id: 'assistant-stream', role: 'assistant', content: [] },
+      } };
+      for (let index = 0; index < deltaCount; index++) {
+        yield { type: 'stream_event', session_id: 'stream-session', event: {
+          type: 'content_block_delta', delta: { type: 'text_delta', text: String(index % 10) },
+        } };
+      }
+      yield {
+        type: 'assistant', uuid: 'assistant-stream', session_id: 'stream-session',
+        message: { id: 'assistant-stream', content: [{ type: 'text', text: '最终回答' }] },
+      };
+      yield { type: 'result', subtype: 'success', session_id: 'stream-session' };
+    });
+    const evidence = [];
+    await adapter.run({
+      executablePath: process.execPath, signal: new AbortController().signal,
+      input: { content: '流式输出' }, cwd: process.cwd(),
+    }, {
+      bind: () => {}, delivered: () => {}, emit: () => {}, approve: () => false,
+      sourceEvidence: value => evidence.push(value),
+    });
+    counts.push(evidence.length);
+    assert.ok(evidence.at(-1)?.messages.some(message => message.id === 'assistant-stream'));
+  }
+  assert.equal(counts[0], counts[1]);
+  assert.ok(counts[0] <= 3, String(counts[0]));
+});
+
 test('Claude 终端审批同时保留原始命令和越界提示', async () => {
   const cwd = process.cwd();
   const blockedPath = join(cwd, '..', 'outside.txt');

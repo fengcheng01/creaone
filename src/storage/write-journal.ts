@@ -46,7 +46,8 @@ export class WriteJournal {
       (id,session_id,turn_id,file_path,source,before_hash,after_hash,before_mode,after_mode,status,proposed,snapshot_json,created_at)
       VALUES (?,?,?,?,?,?,?,?,?,'prepared',?,?,?)`,
     id, sessionId, turnId, filePath, snapshot ? snapshot.checkpoint ? 'checkpoint' : 'file' : 'merge',
-    hash(before), hash(after), before?.mode ?? null, after ? after.mode & ~process.umask() : null,
+    hash(before), hash(after), before?.mode ?? null,
+    after ? before ? after.mode : after.mode & ~process.umask() : null,
     snapshot && !isAbsolute(filePath) && after ? after.bytes : null, snapshot?.json ?? null, new Date().toISOString());
     return id;
   }

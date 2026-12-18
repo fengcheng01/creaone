@@ -196,9 +196,9 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
       const evidence = new Map((input.evidence.messages ?? []).map(message => [message.id, message.role]));
       const known = new Set(input.knownMessageIds);
       const local = visible.filter(message => evidence.get(message.id) === message.role);
-      const allEvidenceFound = [...evidence.keys()].every(id => local.some(message => message.id === id));
-      const anchored = visible.some(message => known.has(message.id));
       const localIds = new Set(local.map(message => message.id));
+      const allEvidenceFound = [...evidence.keys()].every(id => localIds.has(id));
+      const anchored = visible.some(message => known.has(message.id));
       const hasForeignMessages = visible.some(message => !known.has(message.id) && !localIds.has(message.id));
       const userMessageId = input.evidence.messages
         ?.find(message => message.role === 'user' && localIds.has(message.id))?.id;
@@ -501,10 +501,19 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       },
     });
     let pendingSessionId = '';
-    const reportSource = () => callbacks.sourceEvidence?.({
-      externalSessionId: sessionId || pendingSessionId || request.externalSessionId || '',
-      messages: [...sourceMessages.values()],
-    });
+    let reportedSessionId = '';
+    let reportedSignature = '';
+    const reportSource = () => {
+      const externalSessionId = sessionId || pendingSessionId || request.externalSessionId || '';
+      const signature = [...sourceMessages.keys()].join('\0');
+      if (externalSessionId === reportedSessionId && signature === reportedSignature) return;
+      reportedSessionId = externalSessionId;
+      reportedSignature = signature;
+      callbacks.sourceEvidence?.({
+        externalSessionId,
+        messages: [...sourceMessages.values()],
+      });
+    };
     for await (const value of run) {
       request.signal.throwIfAborted();
       const event = object(value);
@@ -525,12 +534,13 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       if (!delivered && acceptanceEvidence) {
         delivered = true;
         callbacks.delivered?.();
+        reportSource();
       }
       if (delivered && pendingSessionId && sessionId !== pendingSessionId) {
         callbacks.bind(pendingSessionId);
         sessionId = pendingSessionId;
+        reportSource();
       }
-      if (delivered) reportSource();
       if (event.type === 'stream_event') {
         if (stream.type === 'message_start') {
           resetMessageState(string(object(stream.message).id));

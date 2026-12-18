@@ -104,12 +104,16 @@ test('旧检查点缺少归属证据时默认保留草稿并列出，确认覆�
   const skipped = await checkpoints.revertTurn(session.id, 'legacy-turn', false);
   assert.equal(skipped.reverted, false);
   assert.equal(skipped.partial, true);
-  assert.deepEqual(skipped.skippedFiles, [{ filePath: 'draft.txt', reason: 'unverified' }]);
+  assert.deepEqual(skipped.skippedFiles, [
+    { filePath: 'draft.txt', reason: 'unverified', detail: 'legacy_snapshot_lacks_evidence' },
+  ]);
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户后续草稿\n');
 
   const forcedTurn = await checkpoints.revertTurn(session.id, 'legacy-turn', true);
   assert.equal(forcedTurn.reverted, false);
-  assert.deepEqual(forcedTurn.skippedFiles, [{ filePath: 'draft.txt', reason: 'unverified' }]);
+  assert.deepEqual(forcedTurn.skippedFiles, [
+    { filePath: 'draft.txt', reason: 'unverified', detail: 'legacy_snapshot_lacks_evidence' },
+  ]);
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户后续草稿\n');
 
   const one = await checkpoints.revertFile(checkpoint.id, 'draft.txt', true);
@@ -168,7 +172,9 @@ test('整轮强制回滚跳过检查点生成前已被手改的文件，只覆�
   assert.equal(forcedTurn.reverted, true);
   assert.equal(forcedTurn.partial, true);
   assert.deepEqual(forcedTurn.revertedFiles, ['a.txt']);
-  assert.deepEqual(forcedTurn.skippedFiles, [{ filePath: 'draft.txt', reason: 'changed' }]);
+  assert.deepEqual(forcedTurn.skippedFiles, [
+    { filePath: 'draft.txt', reason: 'changed', detail: 'content_changed' },
+  ]);
   assert.equal(readFileSync(join(root, 'a.txt'), 'utf8'), 'A 原始\n');
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户检查点前手改 B\n');
 
@@ -188,7 +194,9 @@ test('外部引擎只声明路径而没有写后摘要时不会覆盖同文件�
   const result = await checkpoints.revertFile(checkpoint.id, 'draft.txt', false);
   assert.equal(result.reverted, false);
   assert.equal(result.partial, true);
-  assert.deepEqual(result.skippedFiles, [{ filePath: 'draft.txt', reason: 'unverified' }]);
+  assert.deepEqual(result.skippedFiles, [
+    { filePath: 'draft.txt', reason: 'unverified', detail: 'missing_after_digest' },
+  ]);
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '用户同文件手工编辑\n');
 });
 
@@ -202,7 +210,9 @@ test('首次工具写入前的人工修改会打断归属证据，普通整轮�
   assert.equal(checkpoint.files[0].ownership, 'changed');
   const result = await checkpoints.revertTurn(session.id, 'pre-write-edit', true);
   assert.equal(result.reverted, false);
-  assert.deepEqual(result.skippedFiles, [{ filePath: 'draft.txt', reason: 'changed' }]);
+  assert.deepEqual(result.skippedFiles, [
+    { filePath: 'draft.txt', reason: 'changed', detail: 'write_chain_changed' },
+  ]);
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), 'Agent 写入\n');
 });
 
@@ -226,7 +236,7 @@ test('同轮两次工具写入之间有人工修改时不会用整轮回滚覆�
 });
 
 test('整轮回滚保留精确文件权限，并识别检查点后的单独 chmod', async t => {
-  for (const mode of [0o600, 0o640, 0o700]) {
+  for (const mode of [0o600, 0o640, 0o664, 0o700, 0o775]) {
     const { root, session, repo, checkpoints } = await checkpointFixture(
       t, `creaone-mode-${mode.toString(8)}-`);
     const file = join(root, 'draft.txt');

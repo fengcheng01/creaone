@@ -48,14 +48,18 @@ test('普通快照记录写后权限，用户收紧权限后普通和强制撤�
 
   const ordinary = snapshots.revert(snapshot.id, false);
   assert.equal(ordinary.reverted, false);
-  assert.deepEqual(ordinary.skippedFiles, [{ filePath: 'note.txt', reason: 'changed' }]);
+  assert.deepEqual(ordinary.skippedFiles, [
+    { filePath: 'note.txt', reason: 'changed', detail: 'permission_changed' },
+  ]);
   assert.equal(ordinary.partial, true);
   assert.equal(readFileSync(path, 'utf8'), 'Agent 修改\n');
   assert.equal(mode(path), 0o600);
 
   const forced = snapshots.revert(snapshot.id, true);
   assert.equal(forced.reverted, false);
-  assert.deepEqual(forced.skippedFiles, [{ filePath: 'note.txt', reason: 'changed' }]);
+  assert.deepEqual(forced.skippedFiles, [
+    { filePath: 'note.txt', reason: 'changed', detail: 'permission_changed' },
+  ]);
   assert.equal(readFileSync(path, 'utf8'), 'Agent 修改\n');
   assert.equal(mode(path), 0o600);
 });
@@ -78,7 +82,9 @@ test('整轮强制撤销只跳过权限已变化的文件，其余文件照常�
   assert.equal(result.reverted, true);
   assert.equal(result.partial, true);
   assert.deepEqual(result.revertedFiles, ['unchanged.txt']);
-  assert.deepEqual(result.skippedFiles, [{ filePath: 'changed.txt', reason: 'changed' }]);
+  assert.deepEqual(result.skippedFiles, [
+    { filePath: 'changed.txt', reason: 'changed', detail: 'permission_changed' },
+  ]);
   assert.equal(readFileSync(changed, 'utf8'), '修改一\n');
   assert.equal(mode(changed), 0o600);
   assert.equal(readFileSync(unchanged, 'utf8'), '原始\n');
@@ -127,5 +133,32 @@ test('旧数据库升级后普通快照表获得写后权限字段，既有记�
     assert.equal(store.get('SELECT after_mode AS afterMode FROM file_snapshots WHERE id=?', 'legacy').afterMode, null);
   } finally {
     store.close();
+  }
+});
+
+test('进程掩码不会改变已有文件权限，新建文件仍遵守掩码', {
+  skip: process.platform === 'win32',
+}, t => {
+  const previousUmask = process.umask(0o022);
+  try {
+    const { root, store, session, snapshots } = fixture(t);
+    const existing = join(root, 'existing.txt');
+    writeFileSync(existing, '原始\n');
+    chmodSync(existing, 0o664);
+    const snapshot = snapshots.write(session.id, 'umask-existing', root, existing, 'Agent 修改\n');
+    if (snapshot.id === null) assert.fail('应生成普通快照');
+    assert.equal(mode(existing), 0o664);
+    assert.equal(store.get('SELECT after_mode AS afterMode FROM file_snapshots WHERE id=?', snapshot.id).afterMode, 0o664);
+    assert.equal(store.get("SELECT after_mode AS afterMode FROM file_writes WHERE session_id=? AND file_path='existing.txt' ORDER BY rowid DESC LIMIT 1",
+      session.id).afterMode, 0o664);
+    assert.equal(snapshots.revert(snapshot.id, false).reverted, true);
+    assert.equal(mode(existing), 0o664);
+
+    process.umask(0o077);
+    const created = join(root, 'created.txt');
+    snapshots.write(session.id, 'umask-created', root, created, '新建内容\n');
+    assert.equal(mode(created), 0o600);
+  } finally {
+    process.umask(previousUmask);
   }
 });

@@ -106,6 +106,7 @@ function verifiedStageEvidence() {
   return {
     version: 1,
     inputDigest: "a".repeat(64),
+    inputContextDigest: "d".repeat(64),
     contractDigest: "b".repeat(64),
     upstream: [],
     productDigest: "c".repeat(64),

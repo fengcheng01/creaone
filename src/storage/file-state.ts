@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, linkSync, openSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, fstatSync, linkSync, openSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileInfo } from '../platform/paths.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -53,7 +53,12 @@ export function replaceFile(path: string, next: FileState, check?: () => void, e
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new ApiError(40901, '目标已存在，请更换文件名');
         throw error;
       }
-    } else renameSync(staging, path);
+    } else {
+      // writeFileSync 的 mode 会先经过 umask。它适用于新建文件，但替换已有文件时必须
+      // 保留调用方明确给出的权限；否则 0664 在 umask 022 下会悄悄退化成 0644。
+      if (process.platform !== 'win32' && fileInfo(path)?.isFile()) chmodSync(staging, next.mode);
+      renameSync(staging, path);
+    }
   } finally {
     rmSync(staging, { force: true });
   }

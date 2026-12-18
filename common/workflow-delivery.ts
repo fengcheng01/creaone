@@ -128,7 +128,8 @@ export function workflowRoleEvidence(run: WorkflowRun): WorkflowRoleEvidence[] {
       ...(stage?.id && { stageId: stage.id }),
       ...(stage?.finishedAt && { finishedAt: stage.finishedAt }),
     };
-    const evidenceReady = Boolean(stage && !stage.invalidatedAt && stage.reuseEvidence?.version === 1);
+    const evidenceReady = Boolean(stage && !stage.invalidatedAt && stage.reuseEvidence?.version === 1 &&
+      stage.reuseEvidence.inputContextDigest);
     const delivered = stage?.status === 'completed' && files > 0 && stage.changeApplied !== false && evidenceReady;
     if (delivered) {
       return {

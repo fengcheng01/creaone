@@ -78,6 +78,7 @@ import {
   type OrchestrationProfile,
   type OrchestrationProfilePatch,
   type PendingApprovalRecord,
+  type PublicAgentModelConnection,
   type PermissionMode,
   type ReasoningLevel,
   type RevertSnapshotResult,
@@ -217,6 +218,7 @@ import { ApprovalSnapshotCoordinator } from "../utils/approvalSync";
 import { settleEndedTurnTraces } from "../utils/chatUi";
 import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
 import { changeGlobalShortcut } from "../utils/globalShortcut";
+import { sharedConnectionModelError } from "../utils/modelConnection";
 import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
 
 export { projectEventsToChatEntries };
@@ -228,17 +230,47 @@ function skippedRevertToast(skipped: NonNullable<RevertSnapshotResult["skippedFi
   const unverified = count("unverified");
   const unowned = count("unowned");
   const conflict = count("conflict");
-  if (changed === skipped.length) return `已保留 ${skipped.length} 个文件：文件权限已被后续修改`;
-  if (unverified === skipped.length) return `已保留 ${skipped.length} 个文件：旧记录缺少写后权限，无法安全恢复`;
+  if (changed === skipped.length && skipped.every(item => item.detail === "permission_changed")) {
+    return `已保留 ${skipped.length} 个文件：文件权限已被后续修改`;
+  }
+  if (changed === skipped.length && skipped.every(item => item.detail === "content_changed")) {
+    return `已保留 ${skipped.length} 个文件：文件内容已被后续修改`;
+  }
+  if (unverified === skipped.length && skipped.every(item => item.detail === "missing_after_digest")) {
+    return `已保留 ${skipped.length} 个文件：外部引擎只申报了路径，缺少写后内容摘要`;
+  }
+  if (unverified === skipped.length && skipped.every(item =>
+    item.detail === "legacy_snapshot_lacks_permission" || item.detail === "legacy_snapshot_lacks_evidence")) {
+    return `已保留 ${skipped.length} 个文件：旧记录缺少写后证据，无法安全恢复`;
+  }
   if (unowned === skipped.length) return `已保留 ${skipped.length} 个文件：无法确认它们来自本轮 Agent 修改`;
   if (conflict === skipped.length) return `已保留 ${skipped.length} 个文件：文件内容已被后续修改`;
+  const detail = (value: NonNullable<typeof skipped[number]["detail"]>) =>
+    skipped.filter(item => item.detail === value).length;
+  const contentChanged = detail("content_changed");
+  const permissionChanged = detail("permission_changed");
+  const chainChanged = detail("write_chain_changed");
+  const missingDigest = detail("missing_after_digest");
+  const legacyEvidence =
+    detail("legacy_snapshot_lacks_permission") + detail("legacy_snapshot_lacks_evidence");
+  const verificationFailed = detail("verification_failed");
+  const otherChanged = Math.max(0, changed - contentChanged - permissionChanged - chainChanged - verificationFailed);
+  const otherUnverified = Math.max(0, unverified - missingDigest - legacyEvidence);
   const details = [
-    changed ? `权限已变化 ${changed}` : "",
-    unverified ? `缺少写后证据 ${unverified}` : "",
+    contentChanged ? `内容已变化 ${contentChanged}` : "",
+    permissionChanged ? `权限已变化 ${permissionChanged}` : "",
+    chainChanged ? `写入归属已变化 ${chainChanged}` : "",
+    verificationFailed ? `写后状态无法核验 ${verificationFailed}` : "",
+    otherChanged ? `检测到其他修改 ${otherChanged}` : "",
+    missingDigest ? `外部引擎只申报路径 ${missingDigest}` : "",
+    legacyEvidence ? `旧记录缺少写后证据 ${legacyEvidence}` : "",
+    otherUnverified ? `缺少写后依据 ${otherUnverified}` : "",
     unowned ? `无法确认归属 ${unowned}` : "",
     conflict ? `内容已变化 ${conflict}` : ""
   ].filter(Boolean).join("，");
-  return `已保留 ${skipped.length} 个文件（${details}）`;
+  return details
+    ? `已保留 ${skipped.length} 个文件：${details}`
+    : `已保留 ${skipped.length} 个文件：检测到其他修改，请核对差异`;
 }
 
 const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
@@ -807,6 +839,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [savingReview, setSavingReview] = useState(false);
   const [reviewChecklists, setReviewChecklists] = useState<SavedReview[]>([]);
   const [models, setModels] = useState<ModelProvider[]>([]);
+  const [agentModelConnections, setAgentModelConnections] = useState<PublicAgentModelConnection[]>([]);
+  const [agentModelConnectionsLoaded, setAgentModelConnectionsLoaded] = useState(false);
   const [discoveredContextCacheV2, setDiscoveredContextCacheV2] = useState<
     Record<string, DiscoveredContextCacheEntryV2>
   >(() => loadSavedDiscoveredContextCacheV2());
@@ -1189,9 +1223,17 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const modelRequest = useRef(0);
   const loadModels = useCallback(async () => {
     const request = ++modelRequest.current;
-    const modelList = await apiClient.listModels().catch(() => null);
-    if (modelRequest.current !== request || !modelList) return;
-    setModels(modelList);
+    const [modelList, connections] = await Promise.all([
+      apiClient.listModels().catch(() => null),
+      apiClient.listAgentModelConnections().catch(() => null),
+    ]);
+    if (modelRequest.current !== request) return;
+    if (modelList) setModels(modelList);
+    if (connections) {
+      setAgentModelConnections(connections);
+      setAgentModelConnectionsLoaded(true);
+    }
+    if (!modelList) return;
     setSelectedModelKeyState((prev) => {
       if (prev) {
         const parsed = parseModelKey(prev);
@@ -2641,7 +2683,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       ? harnessModelsMap[activeHarness].modelId : undefined;
     const preferred = explicitModel ??
       (activeSession?.activeHarness === activeHarness ? activeSession.activeModel : undefined);
-    const sharedModels = models.find((provider) => provider.id === selectedHarnessProviderId)?.models ?? [];
+    const sharedModels = agentModelConnections.find(
+      (connection) => connection.id === selectedHarnessProviderId
+    )?.models ?? [];
     return resolveSelectedHarnessModel(activeHarnessInfo, selectedHarnessModelSource, {
       preferredModelId: preferred,
       sharedModels,
@@ -2653,7 +2697,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     activeSession,
     activeSessionId,
     harnessModelsMap,
-    models,
+    agentModelConnections,
     selectedHarnessModelSource,
     selectedHarnessProviderId,
     selectedModelKey
@@ -3702,20 +3746,38 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ? activeHarness
         : resolvePendingDraftHarness();
       if (currentHarness !== "creaone-native") {
-        const sharedModels = models.find((provider) => provider.id === selectedHarnessProviderId)?.models ?? [];
+        let effectiveConnections = agentModelConnections;
+        let effectiveConnectionsLoaded = agentModelConnectionsLoaded;
+        if (selectedHarnessModelSource === "creaone") {
+          const latestConnections = await apiClient.listAgentModelConnections().catch(() => null);
+          if (latestConnections) {
+            effectiveConnections = latestConnections;
+            effectiveConnectionsLoaded = true;
+            setAgentModelConnections(latestConnections);
+            setAgentModelConnectionsLoaded(true);
+          } else {
+            // 不能在发送前读取最新连接时，即使内存里有旧清单也不能据此放行；
+            // 连接可能已删除或模型已被移出，保留草稿让用户稍后重试。
+            effectiveConnectionsLoaded = false;
+          }
+        }
         const nativeMissing = selectedHarnessModelSource === "native" &&
           Boolean(selectedHarnessModelId) && activeHarnessInfo.models.length > 0 &&
           !activeHarnessInfo.models.some((model) => model.id === selectedHarnessModelId);
-        const sharedMissing = selectedHarnessModelSource === "creaone" && (
-          !selectedHarnessProviderId ||
-          (sharedModels.length > 0 && Boolean(selectedHarnessModelId) &&
-            !sharedModels.includes(selectedHarnessModelId))
-        );
+        const sharedReason = selectedHarnessModelSource === "creaone"
+          ? sharedConnectionModelError(
+            effectiveConnections,
+            effectiveConnectionsLoaded,
+            selectedHarnessProviderId,
+            selectedHarnessModelId
+          )
+          : null;
+        const sharedMissing = Boolean(sharedReason);
         if (nativeMissing || sharedMissing) {
           pushToast(
             nativeMissing
               ? `固定模型「${selectedHarnessModelId}」已不可用，请先重选模型`
-              : `共享模型「${selectedHarnessModelId || "未知"}」已不可用，请先重选模型或连接`,
+              : sharedReason ?? "共享模型不可用，请先重选模型",
             "error"
           );
           restoreTextIfNeeded(initialDraftKey);
@@ -3873,7 +3935,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       pushToast,
       reasoningLevel,
       resolvePendingDraftHarness,
-      models,
+      agentModelConnections,
+      agentModelConnectionsLoaded,
       selectedHarnessModelId,
       selectedHarnessModelSource,
       selectedHarnessProviderId,

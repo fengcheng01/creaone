@@ -478,12 +478,20 @@ export type SwitchSessionHarnessInput = z.infer<typeof switchSessionHarnessSchem
 export type RevertCheckpointInput = z.infer<typeof revertCheckpointSchema>;
 export type SwitchSessionHarnessResult = { session: Session; switched: boolean; fromHarness: HarnessId; toHarness: HarnessId };
 export type RevertSkippedReason = 'unowned' | 'unverified' | 'changed' | 'conflict';
+export type RevertSkippedDetail =
+  | 'content_changed'
+  | 'permission_changed'
+  | 'write_chain_changed'
+  | 'missing_after_digest'
+  | 'legacy_snapshot_lacks_permission'
+  | 'legacy_snapshot_lacks_evidence'
+  | 'verification_failed';
 export type RevertCheckpointResult = {
   reverted: boolean;
   checkpointId: string;
   filePath?: string;
   revertedFiles: string[];
-  skippedFiles?: { filePath: string; reason: RevertSkippedReason }[];
+  skippedFiles?: { filePath: string; reason: RevertSkippedReason; detail?: RevertSkippedDetail }[];
   partial?: boolean;
 };
 
@@ -501,6 +509,7 @@ export interface GitCheckpointFile {
    * changed 表示归属记录的写后摘要与当前检查点不一致。
    */
   ownership?: 'confirmed' | 'unowned' | 'unverified' | 'changed';
+  ownershipDetail?: RevertSkippedDetail;
   /** 写入前的精确工作区权限；旧记录和外部引擎只声明路径时不猜细粒度权限。 */
   modeBefore?: number | null;
   /** 最后一笔已确认写入后的权限，用于识别检查点生成后的单独 chmod。 */
@@ -883,6 +892,8 @@ export interface WorkflowStageReuseDependency {
 export interface WorkflowStageReuseEvidence {
   version: 1;
   inputDigest: string;
+  /** 恢复时可由当前计划、角色要求和附件重新计算的输入摘要；旧记录缺此项时保守重跑。 */
+  inputContextDigest?: string;
   contractDigest: string;
   upstream: WorkflowStageReuseDependency[];
   productDigest: string;

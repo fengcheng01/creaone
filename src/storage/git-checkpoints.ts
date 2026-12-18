@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileInfo, hostPathProtection, isPortablePathSegment, within } from '../platform/paths.ts';
 import { resolveCliExecutable } from '../platform/process.ts';
-import type { GitCheckpointFile, HarnessId, RevertCheckpointResult, RevertSkippedReason } from '../shared/contract.ts';
+import type {
+  GitCheckpointFile, HarnessId, RevertCheckpointResult, RevertSkippedDetail, RevertSkippedReason,
+} from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import type { CheckpointRecord, Store } from './db.ts';
 import { readFileState, replaceFile } from './snapshots.ts';
@@ -158,7 +160,7 @@ export type CheckpointOwnership = {
 };
 export type RevertCompanion = {
   revertedFiles: string[];
-  skippedFiles: { filePath: string; reason: RevertSkippedReason }[];
+  skippedFiles: { filePath: string; reason: RevertSkippedReason; detail?: RevertSkippedDetail }[];
   revertedIds?: string[];
   apply(): void;
   rollback(): void;
@@ -339,6 +341,7 @@ export class GitCheckpoints {
         // 外部引擎只申报“可能写过”不能证明当前内容确实来自本轮。缺少写后摘要时保留文件，
         // 等用户核对差异后再明确选择逐文件恢复。
         file.ownership = 'unverified';
+        file.ownershipDetail = 'missing_after_digest';
         continue;
       }
       try {
@@ -352,14 +355,20 @@ export class GitCheckpoints {
             if (index === 0) return true;
             return writes[index - 1].afterMode === write.beforeMode;
           }) && writes.at(-1)?.afterMode === recordedMode(state);
-        const confirmed = chainMatches && fileDigest(state) === expectedAfter && modesMatch;
+        const contentMatches = fileDigest(state) === expectedAfter;
+        const confirmed = chainMatches && contentMatches && modesMatch;
         file.ownership = confirmed ? 'confirmed' : 'changed';
+        if (!confirmed) {
+          file.ownershipDetail = !chainMatches ? 'write_chain_changed'
+            : !contentMatches ? 'content_changed' : 'permission_changed';
+        }
         if (confirmed && writes.length) {
           file.modeBefore = writes[0].beforeMode;
           file.modeAfter = writes.at(-1)!.afterMode;
         }
       } catch {
         file.ownership = 'changed';
+        file.ownershipDetail = 'verification_failed';
       }
     }
   }
@@ -401,7 +410,7 @@ export class GitCheckpoints {
     companion?: RevertCompanion): Promise<RevertCheckpointResult> {
     if (filePath !== undefined && !record.files.some(file => file.filePath === filePath)) throw new ApiError(40401, '检查点文件不存在');
     const active = record.files.filter(file => !file.reverted && (filePath === undefined || file.filePath === filePath));
-    const skippedFiles: { filePath: string; reason: RevertSkippedReason }[] = [];
+    const skippedFiles: { filePath: string; reason: RevertSkippedReason; detail?: RevertSkippedDetail }[] = [];
     const result = { reverted: false, checkpointId: record.id, ...(filePath !== undefined && { filePath }),
       revertedFiles: [] as string[], ...(skippedFiles.length ? { skippedFiles } : {}) };
     if (!active.length) {
@@ -431,7 +440,9 @@ export class GitCheckpoints {
       // 整轮强制只处理写入证据已确认的文件。检查点生成前已被手改（changed）、无归属、
       // 缺少证据或旧记录都必须由用户明确选中该文件后再覆盖，不能在整轮请求中一并恢复。
       if (ownership !== 'confirmed' && !(force && filePath !== undefined)) {
-        skippedFiles.push({ filePath: key, reason: ownership });
+        const detail = file.ownershipDetail ?? (file.ownership === undefined
+          ? 'legacy_snapshot_lacks_evidence' : undefined);
+        skippedFiles.push({ filePath: key, reason: ownership, ...(detail ? { detail } : {}) });
         continue;
       }
       const path = safeTarget(repo, scope, key, this.home);

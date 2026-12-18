@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -2654,6 +2655,112 @@ test('旧运行缺少复用证据时恢复会重跑该阶段，不把旧完成�
   const checks = done.recoveryRecords.at(-1).checks;
   assert.ok(checks.some(check => check.kind === 'implement' && check.label.includes('前端') && check.decision === 'rerun'));
   assert.ok(checks.some(check => check.kind === 'implement' && check.label.includes('后端') && check.decision === 'reused'));
+});
+
+test('恢复时重算角色补充要求和附件内容，只复用输入仍一致的实现分支', { timeout: 90_000 }, async t => {
+  let frontendCalls = 0;
+  let backendCalls = 0;
+  const f = await fixture(t, ({ task, toolCount }) => {
+    if (task.startsWith('[planning/')) return plan;
+    if (task.startsWith('[implementing/frontend/')) {
+      if (toolCount) return '前端已完成写入';
+      frontendCalls += 1;
+      return [['write_file', { path: 'frontend.txt', content: '前端实现 ' + frontendCalls }]];
+    }
+    if (task.startsWith('[implementing/backend/')) {
+      if (toolCount) return '后端已完成写入';
+      backendCalls += 1;
+      return [['write_file', { path: 'backend.txt', content: '后端实现 ' + backendCalls }]];
+    }
+    return review();
+  });
+  await f.configure({ requirePlanApproval: false, useWorktreeForParallel: false, maxReviewRounds: 1 });
+  assert.equal((await f.api(f.path, 'PATCH', { permissionMode: 'full' })).code, 0);
+  writeFileSync(join(f.root, 'requirements.txt'), '需求附件版本 A');
+
+  const restoreImplementing = async (completed, patch = {}) => {
+    const snapshot = {
+      ...completed,
+      status: 'implementing',
+      currentPhase: 'implementing',
+      round: 0,
+      reviews: [],
+      stages: completed.stages.filter(stage => stage.phase === 'implementing'),
+      finalReportMd: '',
+      haltReason: null,
+      errorMessage: null,
+      checkpointIds: [],
+      activeEdgeIds: [],
+    };
+    await f.restart(() => {
+      const store = new Store(f.data);
+      try {
+        const attachments = patch.attachments;
+        const { attachments: _attachments, ...runPatch } = patch;
+        store.updateWorkflowRun(snapshot.id, {
+          status: snapshot.status,
+          currentPhase: snapshot.currentPhase,
+          round: snapshot.round,
+          maxRounds: snapshot.maxRounds,
+          specMd: snapshot.specMd,
+          tasksMd: snapshot.tasksMd,
+          reviews: snapshot.reviews,
+          stages: snapshot.stages,
+          finalReportMd: '',
+          haltReason: null,
+          checkpointIds: snapshot.checkpointIds,
+          errorMessage: null,
+          activeEdgeIds: [],
+          loopTriggered: false,
+          ...runPatch,
+        });
+        if (attachments) {
+          store.run('UPDATE workflow_runs SET attachments_json=? WHERE id=?', JSON.stringify(attachments), snapshot.id);
+        }
+      } finally {
+        store.close();
+      }
+    });
+  };
+
+  const first = await f.launch('角色要求变化', {
+    attachments: [{ kind: 'file', path: 'requirements.txt' }],
+  });
+  assert.equal(first.code, 0, first.message);
+  const firstDone = await f.latest(run => run.id === first.data.id && terminal(run));
+  assert.equal(firstDone.status, 'completed', firstDone.errorMessage);
+  const beforeRoleChange = { frontendCalls, backendCalls };
+  const changedProfile = structuredClone(firstDone.profileSnapshot);
+  changedProfile.roles.backend.extraPrompt = '恢复前新增的后端输入';
+  await restoreImplementing(firstDone, { profileSnapshot: changedProfile });
+  assert.equal((await f.api(f.workflow + firstDone.id + '/recover', 'POST', {})).code, 0);
+  const afterRoleChange = await f.latest(run => run.id === firstDone.id && terminal(run));
+  assert.equal(afterRoleChange.status, 'completed', afterRoleChange.errorMessage);
+  assert.equal(frontendCalls, beforeRoleChange.frontendCalls, '角色补充要求未变的前端分支应继续复用');
+  assert.equal(backendCalls, beforeRoleChange.backendCalls + 1, '角色补充要求变化的后端分支必须重跑');
+
+  writeFileSync(join(f.root, 'requirements.txt'), '需求附件版本 A');
+  const second = await f.launch('附件内容变化', {
+    attachments: [{ kind: 'file', path: 'requirements.txt' }],
+  });
+  assert.equal(second.code, 0, second.message);
+  const secondDone = await f.latest(run => run.id === second.data.id && terminal(run));
+  assert.equal(secondDone.status, 'completed', secondDone.errorMessage);
+  const beforeAttachmentChange = { frontendCalls, backendCalls };
+  writeFileSync(join(f.root, 'requirements.txt'), '需求附件版本 B');
+  const bytes = Buffer.from('需求附件版本 B');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const changedAttachments = [{
+    ...secondDone.attachments[0],
+    size: bytes.length,
+    sha256,
+  }];
+  await restoreImplementing(secondDone, { attachments: changedAttachments });
+  assert.equal((await f.api(f.workflow + secondDone.id + '/recover', 'POST', {})).code, 0);
+  const afterAttachmentChange = await f.latest(run => run.id === secondDone.id && terminal(run));
+  assert.equal(afterAttachmentChange.status, 'completed', afterAttachmentChange.errorMessage);
+  assert.equal(frontendCalls, beforeAttachmentChange.frontendCalls + 1);
+  assert.equal(backendCalls, beforeAttachmentChange.backendCalls + 1);
 });
 
 test('恢复前发现已落盘文件被外部修改时会重跑对应阶段', { timeout: 60_000 }, async t => {

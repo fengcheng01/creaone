@@ -101,7 +101,8 @@ function completedStage(stage?: WorkflowStageRecord) {
 }
 
 function appliedStage(run: WorkflowRun, stage?: WorkflowStageRecord) {
-  if (!completedStage(stage) || stage?.changeApplied === false || !stage?.reuseEvidence || stage.invalidatedAt) return false;
+  if (!completedStage(stage) || stage?.changeApplied === false || !stage?.reuseEvidence ||
+      !stage.reuseEvidence.inputContextDigest || stage.invalidatedAt) return false;
   if (run.profileSnapshot.useWorktreeForParallel && stage?.files?.length && stage.changeApplied !== true) return false;
   return true;
 }

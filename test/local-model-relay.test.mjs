@@ -286,7 +286,10 @@ test('连接探测拒绝只有结束帧、没有文本回复的工具回传', as
     });
     await assert.rejects(
       probeSharedModel(lease, new AbortController().signal),
-      /工具结果回传后没有返回可用的文本回复/u,
+      protocol === 'openai-responses'
+        ? /工具调用返回前未正常结束/u
+        : /工具结果回传后没有返回可用的文本回复/u,
     );
+    if (protocol === 'openai-responses') assert.equal(received.length, 1);
   }
 });

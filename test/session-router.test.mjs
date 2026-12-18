@@ -713,7 +713,9 @@ test('普通快照单文件和整轮回滚都遵守同会话及同目录写锁',
     const permissionChanged = await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {});
     assert.equal(permissionChanged.code, 0);
     assert.equal(permissionChanged.data.reverted, false);
-    assert.deepEqual(permissionChanged.data.skippedFiles, [{ filePath: 'note.txt', reason: 'changed' }]);
+    assert.deepEqual(permissionChanged.data.skippedFiles, [
+      { filePath: 'note.txt', reason: 'changed', detail: 'permission_changed' },
+    ]);
     assert.equal(permissionChanged.data.partial, true);
     assert.equal(readFileSync(file, 'utf8'), 'Agent 修改');
     assert.equal(statSync(file).mode & 0o777, 0o600);

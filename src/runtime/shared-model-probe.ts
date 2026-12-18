@@ -190,6 +190,9 @@ async function probeResponses(lease: SharedModelLease, signal: AbortSignal) {
       }
     }
   }
+  if (!first.some(frame => frame.event === 'response.completed' || frame.data.type === 'response.completed')) {
+    throw new ApiError(40001, '连接在工具调用返回前未正常结束 Responses 流');
+  }
   if (!callId) throw new ApiError(40001, '连接未完成 OpenAI Responses 工具调用，不能用于 Codex');
   try {
     if (object(JSON.parse(argumentsText || '{}')).ok !== true) throw new Error('bad args');

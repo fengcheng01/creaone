@@ -26,6 +26,7 @@ function tokens(value: number | undefined) {
 export class TaskUsageTracker {
   private readonly options: Options;
   private readonly active = new Map<string, Active>();
+  private readonly deferred = new Map<string, TaskUsage>();
 
   constructor(options: Options) {
     this.options = options;
@@ -60,19 +61,31 @@ export class TaskUsageTracker {
   }
 
   list(sessionId: string, turnIds?: string[]): TaskUsage[] {
+    this.retryDeferred();
     // 工作流独立于对话分页，运行页始终可以查看它的用量。
     const filter = turnIds ? ` AND turn_id IN (SELECT value FROM json_each(?)
       UNION SELECT turn_id FROM workflow_runs WHERE session_id=?)` : '';
     const params = turnIds ? [JSON.stringify(turnIds), sessionId] : [];
-    return this.options.store.all<{ json: string }>('SELECT usage_json AS json FROM task_usage WHERE session_id=?' + filter,
+    const stored = this.options.store.all<{ json: string }>('SELECT usage_json AS json FROM task_usage WHERE session_id=?' + filter,
       sessionId, ...params)
       .map(({ json }) => {
         const usage: TaskUsage = JSON.parse(json);
+        const deferred = this.deferred.get(this.key(usage));
+        if (deferred && deferred.sessionId === sessionId) return { ...deferred };
         const state = this.active.get(this.key(usage));
         return state
           ? { ...state.usage, elapsedMs: this.elapsed(state) }
           : { ...usage, running: false, stopping: false, waiting: false };
       });
+    const present = new Set(stored.map(usage => this.key(usage)));
+    for (const usage of this.deferred.values()) {
+      if (usage.sessionId !== sessionId || present.has(this.key(usage))) continue;
+      if (turnIds && !turnIds.includes(usage.turnId) &&
+          !this.options.store.get('SELECT 1 AS present FROM workflow_runs WHERE session_id=? AND turn_id=?',
+            sessionId, usage.turnId)) continue;
+      stored.push({ ...usage });
+    }
+    return stored;
   }
 
   private persist(state: Active) {
@@ -84,12 +97,40 @@ export class TaskUsageTracker {
     this.options.publish('task_usage', usage);
   }
 
+  private persistStopping(state: Active) {
+    try {
+      this.persist(state);
+      this.deferred.delete(this.key(state.usage));
+    } catch {
+      // 停止动作优先于遥测。内存已冻结耗时；数据库或事件通道恢复后再由后续写入校正，
+      // 不能因为统计故障让主轮或子任务继续运行。
+      this.deferred.set(this.key(state.usage), structuredClone(state.usage));
+    }
+  }
+
+  private retryDeferred() {
+    for (const [key, current] of this.deferred) {
+      const next = { ...current, revision: current.revision + 1 };
+      try {
+        this.options.store.run(`INSERT INTO task_usage(session_id,turn_id,usage_json) VALUES(?,?,?)
+          ON CONFLICT(session_id,turn_id) DO UPDATE SET usage_json=excluded.usage_json`,
+        next.sessionId, next.turnId, JSON.stringify(next));
+        this.options.publish('task_usage', next);
+        this.deferred.delete(key);
+      } catch {
+        // 保留最后一次终态，下一次读取或正常统计写入继续尝试；界面仍从内存读正确状态。
+        this.deferred.set(key, next);
+      }
+    }
+  }
+
   private save(state: Active) {
     if (!state.usage.stopping) {
       state.usage.elapsedMs = this.elapsed(state);
       state.tick = performance.now();
     }
-    this.persist(state);
+    if (state.usage.stopping) this.persistStopping(state);
+    else this.persist(state);
   }
 
   /** 停止请求先冻结耗时并保留运行引用，等底层任务确认退出后再结束任务。 */
@@ -101,7 +142,7 @@ export class TaskUsageTracker {
     state.usage.running = true;
     state.usage.stopping = true;
     state.usage.waiting = false;
-    this.persist(state);
+    this.persistStopping(state);
   }
 
   async track(scope: Scope, external: boolean, run: () => Promise<void>) {
@@ -120,7 +161,7 @@ export class TaskUsageTracker {
           state.usage.running = false;
           state.usage.stopping = false;
           state.usage.waiting = false;
-          this.persist(state);
+          this.persistStopping(state);
         } else {
           state.usage.running = false;
           state.usage.stopping = false;
