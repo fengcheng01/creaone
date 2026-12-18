@@ -30,6 +30,8 @@ qa-tmp/
 
 # 本地计划与复审文档
 /docs/PRODUCTION-REVIEW-*.md
+/docs/AGENT-FREE-ORCHESTRATION.md
+/docs/AGENT-MID-TURN-GUIDANCE.md
 CreaOne-外部Agent模型共享实施方案.md
 CreaOne-Flow-Neutral.html
 CreaOne-导入与继续外部Agent会话方案.md
