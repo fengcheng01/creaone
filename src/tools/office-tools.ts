@@ -2,11 +2,10 @@ import { mkdirSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
 import { Writable } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
 import { AlignmentType, Document, HeadingLevel, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType } from 'docx';
 import ExcelJS from 'exceljs';
-import type { CellValue } from 'exceljs';
 import mammoth from 'mammoth';
-import Papa from 'papaparse';
 import { getDocumentProxy } from 'unpdf';
 import { z } from 'zod';
 import { isPortablePathSegment, resolveHostPath, workspacePath } from '../platform/paths.ts';
@@ -15,6 +14,9 @@ import type { Input, Snapshot } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
 import { readFileState } from '../storage/snapshots.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
+import { documentMime, inspectOfficeZip } from '../shared/office-format.ts';
+import { parseSpreadsheetBytesSafe } from './spreadsheet-reader.ts';
+import type { SpreadsheetRead } from './spreadsheet-reader.ts';
 
 const maxOfficeBytes = 20 * 1024 * 1024;
 const path = z.string().min(1).max(4096);
@@ -54,105 +56,89 @@ type ExportContext = {
   worktreeRoot?: string;
 };
 
-function excelCell(value: CellValue): PreviewCell {
-  if (value == null) return null;
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value !== 'object') return value;
-  if ('richText' in value) return value.richText.map(part => part.text).join('');
-  if ('text' in value) return value.text;
-  if ('error' in value) return value.error;
-  return excelCell(value.result);
-}
-
-function csvCell(value: string): PreviewCell {
-  if (value === '') return null;
-  if (/^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?$/iu.test(value)) {
-    const number = Number(value);
-    if (Number.isFinite(number) && Math.abs(number) <= Number.MAX_SAFE_INTEGER) return number;
-  }
-  return value;
-}
-
-function summarize(headers: PreviewCell[], rows: Iterable<PreviewCell[]>, maxRows: number) {
-  const used = new Set<string>();
-  const columns = headers.map((value, index) => {
-    const base = String(value ?? '').trim() || '列 ' + (index + 1);
-    let name = base;
-    for (let suffix = 2; used.has(name); suffix++) name = base + ' (' + suffix + ')';
-    used.add(name);
-    return name;
-  });
-  const samples: Record<string, PreviewCell>[] = [];
-  const totals = new Map<string, { count: number; sum: number; min: number; max: number }>();
-  let totalRows = 0;
-  for (const row of rows) {
-    totalRows++;
-    const getValue = (index: number) => row[index] ?? null;
-    if (samples.length < maxRows) samples.push(Object.fromEntries(columns.map((column, index) => [column, getValue(index)])));
-    columns.forEach((column, index) => {
-      const value = getValue(index);
-      if (typeof value !== 'number' || !Number.isFinite(value)) return;
-      const entry = totals.get(column);
-      if (entry) {
-        entry.count++;
-        entry.sum += value;
-        entry.min = Math.min(entry.min, value);
-        entry.max = Math.max(entry.max, value);
-      } else {
-        totals.set(column, { count: 1, sum: value, min: value, max: value });
-      }
-    });
-  }
-  const numericSummary = Object.fromEntries([...totals].map(([column, { count, ...stats }]) =>
-    [column, { ...stats, avg: stats.sum / count }]));
-  return { columns, totalRows, rows: samples, numericSummary };
-}
-
 export function isOfficeFile(path: string) {
   return ['.xlsx', '.csv', '.docx', '.pdf'].includes(extname(path).toLowerCase());
 }
 
 export async function readSpreadsheet(root: string | null, protectedHome: string,
-  input: z.infer<typeof officeInputs.office_read_spreadsheet>, worktreeRoot?: string) {
+  input: z.infer<typeof officeInputs.office_read_spreadsheet>, worktreeRoot?: string, signal?: AbortSignal) {
   const { path, sheet, maxRows = 50 } = input;
   const { target: file } = resolveHostPath(root, path, { protectedHome, worktreeRoot });
   const extension = extname(file).toLowerCase();
   if (extension !== '.xlsx' && extension !== '.csv') throw new ApiError(40001, '仅支持 .xlsx 和 .csv 表格');
   const state = readFileState(file, maxOfficeBytes);
   if (!state) throw new ApiError(40401, '表格文件不存在');
-  return readSpreadsheetBytes(state.bytes, extension, sheet, maxRows);
+  return readSpreadsheetBytes(state.bytes, extension, sheet, maxRows, signal);
 }
 
-export async function readSpreadsheetBytes(bytes: Uint8Array, extension: '.xlsx' | '.csv', sheet?: string, maxRows = 50) {
-  try {
-    if (extension === '.csv') {
-      if (sheet && sheet !== 'CSV') throw new ApiError(40401, '工作表不存在');
-      const parsed = Papa.parse<string[]>(new TextDecoder('utf-8', { fatal: true }).decode(bytes), { skipEmptyLines: 'greedy' });
-      if (parsed.errors.some(error => error.type !== 'Delimiter')) throw new ApiError(40001, 'CSV 表格格式无效');
-      const [headers = [], ...rows] = parsed.data;
-      return { sheets: ['CSV'], sheet: 'CSV', ...summarize(headers, rows.map(row => row.map(csvCell)), maxRows) };
-    }
-    const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(Uint8Array.from(bytes).buffer);
-    const selected = sheet ? workbook.getWorksheet(sheet) : workbook.worksheets[0];
-    if (!selected) throw new ApiError(40401, '工作表不存在');
-    // 按实际单元格数取表头，保留缺失的列名。
-    const headers = Array.from({ length: selected.actualColumnCount ? selected.columnCount : 0 },
-      (_, index) => excelCell(selected.getRow(1).getCell(index + 1).value));
-    function* rows() {
-      if (!selected) return;
-      const numbers: number[] = [];
-      selected.eachRow((_, index) => { if (index > 1) numbers.push(index); });
-      for (const number of numbers) {
-        const row = selected.getRow(number);
-        yield headers.map((_, index) => excelCell(row.findCell(index + 1)?.value));
+const spreadsheetWorkers = new Set<Worker>();
+const spreadsheetWorkerTimeoutMs = 8_000;
+
+function parseInSpreadsheetWorker(
+  bytes: Uint8Array, extension: '.xlsx', sheet: string | undefined, maxRows: number, signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  if (spreadsheetWorkers.size >= 2) {
+    return Promise.reject(new ApiError(40001, '其他表格正在解析，请稍后重试'));
+  }
+  const copy = Buffer.from(bytes);
+  const url = new URL(import.meta.url.endsWith('.ts')
+    ? '../runtime/office-spreadsheet-worker.ts'
+    : '../runtime/office-spreadsheet-worker.js', import.meta.url);
+  return new Promise<SpreadsheetRead>((resolve, reject) => {
+    const worker = new Worker(url, {
+      workerData: { bytes: copy, extension, sheet, maxRows }, transferList: [copy.buffer as ArrayBuffer],
+      resourceLimits: { maxOldGenerationSizeMb: 192, stackSizeMb: 16 },
+    });
+    spreadsheetWorkers.add(worker);
+    let settled = false;
+    const finish = (error?: Error, value?: SpreadsheetRead) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', aborted);
+      spreadsheetWorkers.delete(worker);
+      void worker.terminate();
+      if (error) reject(error);
+      else resolve(value!);
+    };
+    const aborted = () => finish(new ApiError(40901, '表格读取已取消'));
+    const timer = setTimeout(() => finish(new ApiError(40001, '表格解析超时，已停止读取')), spreadsheetWorkerTimeoutMs);
+    signal?.addEventListener('abort', aborted, { once: true });
+    worker.once('message', message => {
+      if (message?.ok) finish(undefined, message.value);
+      else {
+        const rawCode = Number(message?.code);
+        const code = ([40001, 40100, 40301, 40302, 40401, 40901, 40902, 50001, 50201] as number[])
+          .includes(rawCode) ? rawCode as ConstructorParameters<typeof ApiError>[0] : 40001;
+        finish(new ApiError(code,
+          typeof message?.message === 'string' ? message.message : '无法读取表格'));
       }
-    }
-    return { sheets: workbook.worksheets.map(item => item.name), sheet: selected.name, ...summarize(headers, rows(), maxRows) };
+    });
+    worker.once('error', () => finish(new ApiError(40001, '无法读取表格，可能已损坏、加密或过于复杂')));
+    worker.once('exit', code => {
+      if (!settled && code !== 0) finish(new ApiError(40001, '表格解析进程异常退出'));
+      else if (!settled) finish(new ApiError(40001, '表格解析未返回结果'));
+    });
+  });
+}
+
+export async function readSpreadsheetBytes(
+  bytes: Uint8Array, extension: '.xlsx' | '.csv', sheet?: string, maxRows = 50, signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  if (bytes.byteLength > maxOfficeBytes) throw new ApiError(40001, '表格文件超过 20 MiB 上限');
+  if (extension === '.csv') return parseSpreadsheetBytesSafe(bytes, extension, sheet, maxRows, signal);
+  try {
+    const inspection = inspectOfficeZip(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), {
+      maxExpandedBytes: 64 * 1024 * 1024, maxEntries: 5_000, maxEntryBytes: 32 * 1024 * 1024,
+    });
+    if (inspection.mime !== documentMime.xlsx) throw new ApiError(40001, 'Excel 文件格式无效');
   } catch (error) {
     if (error instanceof ApiError) throw error;
-    throw new ApiError(40001, '无法读取表格，请检查文件格式');
+    throw new ApiError(40001, 'Excel 归档结构无效或声明规模超过安全上限');
   }
+  return parseInSpreadsheetWorker(bytes, extension, sheet, maxRows, signal);
 }
 
 export async function readDocument(root: string | null, protectedHome: string,

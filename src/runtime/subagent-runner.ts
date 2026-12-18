@@ -57,7 +57,7 @@ function readOnlyTools({ root, protectedHome, files: sessionFiles, officeEnabled
   }
   if (root && officeEnabled) {
     tools.office_read_spreadsheet = read('读取 Excel 或 CSV 表格', officeInputs.office_read_spreadsheet,
-      input => readSpreadsheet(root, protectedHome, input));
+      input => readSpreadsheet(root, protectedHome, input, undefined, signal));
     tools.office_read_document = read('读取 Word 或 PDF 文档', officeInputs.office_read_document,
       input => readDocument(root, protectedHome, input, signal));
   }

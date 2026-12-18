@@ -22,6 +22,7 @@ export interface RelayGrantInput {
   modelId: string;
   ttlMs?: number;
   maxRequests?: number;
+  maxCountRequests?: number;
   maxConcurrent?: number;
 }
 
@@ -46,7 +47,8 @@ type Grant = Omit<RelayGrantInput, 'upstreamProtocol'> & {
   lease: RelayLease;
   tokenHash: Buffer;
   expiresAt: number;
-  requests: number;
+  generationRequests: number;
+  countRequests: number;
   activeRequests: number;
   controllers: Set<AbortController>;
   reasoningCache: BoundedChatReasoningCache;
@@ -339,10 +341,6 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
     sendError(response, 401, 'invalid_ticket', '模型路由票据无效');
     return;
   }
-  if (++grant.requests > (grant.maxRequests ?? 120)) {
-    sendError(response, 429, 'ticket_request_limit', '本次任务的模型路由请求次数已达上限');
-    return;
-  }
   if (grant.activeRequests >= Math.max(1, grant.maxConcurrent ?? 4)) {
     sendError(response, 429, 'ticket_concurrency_limit', '该模型路由的并发请求已达上限');
     return;
@@ -388,6 +386,20 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
       sendError(response, 400, 'invalid_json', '模型请求正文无效或缺少模型名');
       return;
     }
+  }
+  const isCountRequest = suffix === '/v1/messages/count_tokens';
+  if (isCountRequest) {
+    if (grant.countRequests >= Math.max(1, grant.maxCountRequests ?? 600)) {
+      sendError(response, 429, 'ticket_count_limit', '本次任务的上下文计数请求次数已达上限');
+      return;
+    }
+    grant.countRequests++;
+  } else {
+    if (grant.generationRequests >= Math.max(1, grant.maxRequests ?? 120)) {
+      sendError(response, 429, 'ticket_request_limit', '本次任务的模型生成请求次数已达上限');
+      return;
+    }
+    grant.generationRequests++;
   }
   response.once('close', () => {
     if (!response.writableEnded) controller.abort();
@@ -491,7 +503,7 @@ export async function startLocalModelRelay(): Promise<LocalModelRelay> {
       };
       grants.set(id, {
         ...input, upstreamProtocol,
-        lease, expiresAt, requests: 0, activeRequests: 0, controllers: new Set(),
+        lease, expiresAt, generationRequests: 0, countRequests: 0, activeRequests: 0, controllers: new Set(),
         reasoningCache: new BoundedChatReasoningCache(),
         tokenHash: Buffer.from(randomUUID()), // replaced immediately below so the raw token is never retained
       });

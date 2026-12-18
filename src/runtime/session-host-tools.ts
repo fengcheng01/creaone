@@ -155,7 +155,7 @@ export class SessionHostTools {
         tools.push(hostTool('office_read_spreadsheet', '读取工作区中的 Excel 或 CSV，返回工作表、行样本和数值汇总',
           officeInputs.office_read_spreadsheet, async input => {
             await this.authorize(context, 'office_read_spreadsheet', 'L1', input.path);
-            return readSpreadsheet(root, this.snapshots.home, input);
+            return readSpreadsheet(root, this.snapshots.home, input, undefined, context.signal);
           }));
         tools.push(hostTool('office_read_document', '读取工作区中的 Word 或 PDF 文本，PDF 按页返回',
           officeInputs.office_read_document, async input => {

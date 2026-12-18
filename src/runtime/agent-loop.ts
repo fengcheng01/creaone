@@ -1310,7 +1310,8 @@ export class AgentLoop {
         input => emit({ ...scope, kind: 'table', payload: { ...input, kind: 'table' } }), readOnlyRisk);
       if (root) {
         tools.office_read_spreadsheet = define('office_read_spreadsheet', '读取 Excel 或 CSV，返回工作表、行样本和数值汇总',
-          officeInputs.office_read_spreadsheet, input => readSpreadsheet(root, this.snapshots.home, input, worktreeRoot), pathRisk('L1'));
+          officeInputs.office_read_spreadsheet,
+          input => readSpreadsheet(root, this.snapshots.home, input, worktreeRoot, signal), pathRisk('L1'));
         tools.office_read_document = define('office_read_document', '读取 Word 或 PDF 文本，PDF 按页返回',
           officeInputs.office_read_document, input => readDocument(root, this.snapshots.home, input, signal, worktreeRoot), pathRisk('L1'));
       }
