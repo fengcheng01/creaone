@@ -45,9 +45,16 @@ test('厂商缓存字段兼容且输出用量缺失时按字符估算', async ()
   assert.equal(reportedZero.outputTokens, initial.outputTokens);
 });
 
-test('模型连通测试按统一分类给出鉴权失败原因，无法归类时沿用通用提示', { timeout: 20_000 }, async t => {
+test('模型测试把鉴权失败与连不上分别记在对应阶段，HTTP 200 的纯文本不算工具能力通过', { timeout: 20_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-model-test-')));
-  const fake = await startFakeModel();
+  // 带工具定义的测试请求只回纯文本：能连上、能流式，但模型没有调用工具。
+  const fake = await startFakeModel({
+    respond({ body, write }) {
+      if (!body.tools?.length) return false;
+      write({ content: 'pong' }, 'stop');
+      return true;
+    },
+  });
   let runtime;
   t.after(async () => { await runtime?.close(); await fake.close(); rmSync(home, { recursive: true, force: true }); });
   runtime = await startRuntime({ host: createKeychain(), home });
@@ -59,18 +66,26 @@ test('模型连通测试按统一分类给出鉴权失败原因，无法归类�
     });
     return res.json();
   };
+  const verdicts = report => Object.fromEntries(
+    Object.entries(report.phases).map(([phase, result]) => [phase, result.verdict + (result.error ? ':' + result.error.kind : '')]));
   const denied = (await api('/models', 'POST', {
     name: '密钥错误', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'wrong-key', models: ['group/test'],
   })).data;
   const failure = await api('/models/' + denied.id + '/test', 'POST', {});
-  assert.equal(failure.code, 50001);
-  assert.equal(failure.message, '模型连通测试失败：模型或引擎鉴权失败，请检查 API Key、登录态或权限配置');
+  assert.equal(failure.code, 0, failure.message);
+  assert.deepEqual(verdicts(failure.data), { reachable: 'passed', streaming: 'failed:auth', toolCalling: 'skipped' });
+  assert.match(failure.data.phases.streaming.error.message, /HTTP 401.*鉴权失败/u);
   const unreachable = (await api('/models', 'POST', {
     name: '无法连接', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:1', apiKey: 'key', models: ['m'],
   })).data;
-  const fallback = await api('/models/' + unreachable.id + '/test', 'POST', {});
-  assert.equal(fallback.code, 50001);
-  assert.equal(fallback.message, '模型连通测试失败：请检查地址、模型名称和密钥');
+  const offline = await api('/models/' + unreachable.id + '/test', 'POST', {});
+  assert.equal(offline.code, 0, offline.message);
+  assert.deepEqual(verdicts(offline.data), { reachable: 'failed:network', streaming: 'skipped', toolCalling: 'skipped' });
+  const textOnly = (await api('/models', 'POST', {
+    name: '只回文本', apiType: 'openai-compatible', baseUrl: fake.baseUrl, apiKey: 'smoke-secret', models: ['primary'],
+  })).data;
+  const plain = await api('/models/' + textOnly.id + '/test', 'POST', {});
+  assert.deepEqual(verdicts(plain.data), { reachable: 'passed', streaming: 'passed', toolCalling: 'failed:protocol_incompatible' });
 });
 
 test('压缩期间阻止新轮次，模型失败可重试且无辅助模型时使用主模型', { timeout: 10_000 }, async () => {

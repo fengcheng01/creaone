@@ -1469,6 +1469,53 @@ export interface PublicAgentModelConnection extends AgentModelConnection {
 
 export type PublicModelProvider = Omit<ModelProvider, 'keyCipher'> & { hasApiKey: boolean; maskedKey: string };
 
+// ---------------- 模型验真 ----------------
+/** 「测试连接」依次验证的三个阶段；前一阶段未通过时不再发送后续请求，记为 skipped。 */
+export const modelCheckPhases = ['reachable', 'streaming', 'toolCalling'] as const;
+export type ModelCheckPhase = typeof modelCheckPhases[number];
+export type ModelCheckVerdict = 'passed' | 'failed' | 'skipped';
+/** 未通过原因的稳定类别：界面与排障据此区分，不使用供应商原始报文。 */
+export type ModelCheckErrorKind =
+  | 'auth' | 'model_not_found' | 'rate_limited' | 'protocol_incompatible' | 'invalid_response'
+  | 'timeout' | 'network' | 'server_error' | 'unknown';
+export interface ModelCheckPhaseResult {
+  verdict: ModelCheckVerdict;
+  latencyMs?: number;
+  /** 未通过时的类别与可读原因；原因中不含供应商原始报文、密钥与项目内容。 */
+  error?: { kind: ModelCheckErrorKind; message: string };
+}
+export interface ModelCheckTarget {
+  kind: 'provider' | 'agent_connection';
+  id: string;
+  /** 实际发请求所用的协议。 */
+  protocol: AgentModelProtocol;
+  /** 经本机转发器转换时的上游协议。 */
+  upstreamProtocol?: AgentModelProtocol;
+  modelId: string;
+  /** 去掉查询串与凭证的接口地址。 */
+  endpoint: string;
+}
+export interface ModelCheckClient {
+  harness: HarnessId;
+  /** unverified：这条链路可供该 Agent 使用，但客户端本身未在本次测试中验证；
+   *  unavailable：该 Agent 在当前版本不经这条链路使用模型。 */
+  status: 'unverified' | 'unavailable';
+}
+export type ModelCheckPhases = Record<ModelCheckPhase, ModelCheckPhaseResult>;
+export interface ModelCheckOutcome {
+  phases: ModelCheckPhases;
+  latencyMs: number;
+  /** 文本回复的简短预览，已抹掉密钥。 */
+  replyPreview?: string;
+}
+/** 「测试连接」的结果只对 target 这一份身份有效：同名模型换了连接、协议或地址都不能沿用。 */
+export interface ModelCheckReport extends ModelCheckOutcome {
+  target: ModelCheckTarget;
+  checkedAt: string;
+  /** 上游链路通过不代表这些客户端已通过，分别标记。 */
+  clients: ModelCheckClient[];
+}
+
 export interface ModelDiscoverItem {
   id: string;
   displayName: string;

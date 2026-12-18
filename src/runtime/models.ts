@@ -1,16 +1,19 @@
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText } from 'ai';
 import type { LanguageModel } from 'ai';
 import { isLoopbackUrl } from '../shared/contract.ts';
 import type {
-  AgentModelProtocol, ApiType, ContextWindowResolution, HostBridge, Input, ListModelContextWindowsResult, ModelContextWindowItem,
-  ModelDiscoverItem, ModelProvider, PublicModelProvider, ReasoningLevel,
+  AgentModelProtocol, ApiType, ContextWindowResolution, HostBridge, Input, ListModelContextWindowsResult, ModelCheckReport,
+  ModelContextWindowItem, ModelDiscoverItem, ModelProvider, PublicModelProvider, ReasoningLevel,
 } from '../shared/contract.ts';
 import { resolveContextWindow as resolveContextWindowResolution } from '../shared/context-window.ts';
-import { ApiError, providerFailure } from '../shared/errors.ts';
+import { ApiError } from '../shared/errors.ts';
 import type { Store } from '../storage/db.ts';
+import {
+  checkSdkModel, endpointLabel, maskModelCheckSecret, modelCheckClients, modelCheckReport, providerWireProtocol,
+  sharedHarnessesForProvider,
+} from './model-check.ts';
 
 export function publicProvider({ keyCipher, ...provider }: ModelProvider): PublicModelProvider {
   return { ...provider, hasApiKey: Boolean(keyCipher), maskedKey: keyCipher ? '••••••••' : '' };
@@ -366,20 +369,18 @@ export class Models {
     })) };
   }
 
-  async test(providerId: string, modelId: string | undefined, signal: AbortSignal) {
+  /**
+   * 用户点选后的模型验真：与正式对话相同的 SDK 链路，分别报告连接可达、流式有效与工具调用有效。
+   * 只发固定的测试提示和无副作用的工具定义；失败按类别返回，供应商原始报文与密钥不进入结果。
+   */
+  async test(providerId: string, modelId: string | undefined, signal: AbortSignal): Promise<ModelCheckReport> {
     const selection = this.select(providerId, modelId);
-    const start = Date.now();
-    try {
-      const { text } = await generateText({
-        model: this.connect(selection), prompt: '请回复 pong。', maxOutputTokens: 64,
-        maxRetries: 0, abortSignal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-      });
-      const secret = selection.provider.keyCipher ? this.host.decrypt(selection.provider.keyCipher) : undefined;
-      return { ok: Boolean(text.trim()), latencyMs: Date.now() - start,
-        replyPreview: (secret ? text.replaceAll(secret, '••••••••') : text).trim().slice(0, 160) };
-    } catch (error) {
-      // 鉴权失败、限流、上下文超限等按统一分类给出原因，原始供应商错误不进入返回值。
-      throw new ApiError(50001, '模型连通测试失败：' + providerFailure(error, '请检查地址、模型名称和密钥').message);
-    }
+    const { provider } = selection;
+    const outcome = await checkSdkModel(this.connect(selection), signal);
+    const secret = provider.keyCipher ? this.host.decrypt(provider.keyCipher) : undefined;
+    return modelCheckReport(maskModelCheckSecret(outcome, secret), {
+      kind: 'provider', id: provider.id, protocol: providerWireProtocol(provider.apiType), modelId: selection.id,
+      endpoint: endpointLabel(provider.baseUrl),
+    }, modelCheckClients(sharedHarnessesForProvider(provider)));
   }
 }

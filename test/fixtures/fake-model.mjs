@@ -80,6 +80,10 @@ export async function startFakeModel({ summarize = () => fakeSummary, respond } 
     if (typeof task === 'string' && task.includes('主动停止')) return;
     if (handled) {
       // 自定义用例已输出文本或工具调用，继续发送用量与结束帧。
+    } else if (body.tools?.length === 1 && body.tools[0].function.name === 'creaone_ping') {
+      // 模型验真的固定请求：先回一次 creaone_ping 调用，收到工具结果后回 pong。
+      if (toolCount) write({ content: 'pong' }, 'stop');
+      else writeToolCalls(write, ['creaone_ping', { ok: true }]);
     } else if (typeof task === 'string' && task.includes('发布办公预览')) {
       if (toolCount) write({ content: '办公预览已发布' }, 'stop');
       else {

@@ -28,7 +28,9 @@ export type {
   HarnessModelOption, HarnessSwitchedPayload, HarnessUpgradeInfo, ListModelContextWindowsResult, MagpieModelItem,
   MagpieStatusData, McpStatus,
   ProcessMemoryDiagnostic,
-  MergeTaskInput, MergeTaskResult, ModelContextWindowItem, ObserveBrowserInput, OpenBrowserInput,
+  MergeTaskInput, MergeTaskResult, ModelCheckClient, ModelCheckErrorKind, ModelCheckOutcome, ModelCheckPhase,
+  ModelCheckPhaseResult, ModelCheckReport, ModelCheckTarget, ModelCheckVerdict, ModelContextWindowItem,
+  ObserveBrowserInput, OpenBrowserInput,
   OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole, OrchestrationPreset,
   OrchestrationProfile, OrchestrationProfilePatch, OrchestrationRoleConfig, OrchestrationRoleId,
   PendingApprovalRecord, PermissionMode, ProjectActionEnvironmentCheck, ProjectActionId,
@@ -217,12 +219,6 @@ export interface RevertSnapshotResult {
   partial?: boolean;
 }
 
-/** 模型连通性测试响应 */
-export interface TestModelResult {
-  ok: boolean;
-  latencyMs: number;
-  replyPreview: string;
-}
 
 /** 实时拉取可用模型列表响应 */
 export interface DiscoverModelsResult {

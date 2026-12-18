@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
-  AgentModelConnection, AgentModelProtocol, HarnessId, HostBridge, OrchestrationModelSource,
+  AgentModelConnection, AgentModelProtocol, HarnessId, HostBridge, ModelCheckReport, OrchestrationModelSource,
   PublicAgentModelConnection, WorkflowModelBinding,
 } from '../shared/contract.ts';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
@@ -9,7 +9,10 @@ import { isLoopbackUrl } from '../shared/contract.ts';
 import type { Store } from '../storage/db.ts';
 import type { LocalModelRelay, RelayLease } from './local-model-relay.ts';
 import { Models } from './models.ts';
-import { probeSharedModel } from './shared-model-probe.ts';
+import {
+  endpointLabel, maskModelCheckSecret, modelCheckClients, modelCheckReport, sharedHarnessesForProvider,
+} from './model-check.ts';
+import { checkSharedModel } from './shared-model-probe.ts';
 
 const supportedProtocols: Partial<Record<HarnessId, AgentModelProtocol>> = {
   'claude-code': 'anthropic-messages',
@@ -76,8 +79,8 @@ export class SharedModelRouter {
     const connections: ResolvedAgentModelConnection[] = [];
     for (const provider of this.store.providers()) {
       // Magpie 继续走原有内置路由；不能因为模型服务里保存了它，就自动暴露成外部 Agent 共享连接。
-      if (provider.id === 'magpie-router' || provider.baseUrl.includes('127.0.0.1:3425') ||
-          provider.baseUrl.includes('localhost:3425')) continue;
+      const harnesses = sharedHarnessesForProvider(provider);
+      if (!harnesses.includes('claude-code')) continue;
       const upstream = provider.apiType === 'anthropic'
         ? 'anthropic-messages' as const
         : 'openai-chat-completions' as const;
@@ -98,7 +101,7 @@ export class SharedModelRouter {
         automatic: true,
       });
       // 只有 OpenAI 官方类型按 Responses 自动提供给 Codex；Chat 兼容供应商不能冒充 Responses。
-      if (provider.apiType === 'openai') {
+      if (harnesses.includes('codex')) {
         connections.push({
           id: `automatic:codex:${provider.id}`,
           providerId: provider.id,
@@ -321,7 +324,8 @@ export class SharedModelRouter {
     };
   }
 
-  async test(connectionId: string, modelId: string, signal: AbortSignal) {
+  /** 测实际使用的那条转发链路（含协议转换）。客户端本身是否可用不在这次测试范围内，结果里分别标记。 */
+  async test(connectionId: string, modelId: string, signal: AbortSignal): Promise<ModelCheckReport> {
     const connection = this.resolveConnection(connectionId);
     if (!connection) throw new ApiError(40401, 'Agent 模型连接不存在');
     const harness = connection.protocol === 'anthropic-messages' ? 'claude-code'
@@ -329,7 +333,13 @@ export class SharedModelRouter {
     if (!harness) throw new ApiError(40001, '仅支持 Anthropic Messages 和 OpenAI Responses 协议连接');
     const lease = await this.issue(harness, connectionId, modelId);
     try {
-      return await probeSharedModel(lease, signal);
+      const outcome = await checkSharedModel(lease, signal);
+      const keyCipher = this.store.provider(connection.providerId).keyCipher;
+      return modelCheckReport(maskModelCheckSecret(outcome, keyCipher ? this.host.decrypt(keyCipher) : undefined), {
+        kind: 'agent_connection', id: connection.id, protocol: connection.protocol,
+        ...(connection.upstreamProtocol !== connection.protocol ? { upstreamProtocol: connection.upstreamProtocol } : {}),
+        modelId, endpoint: endpointLabel(connection.baseUrl),
+      }, modelCheckClients(compatibleHarnesses(connection.protocol)));
     } finally {
       this.revoke(lease);
     }

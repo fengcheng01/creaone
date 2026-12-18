@@ -12980,17 +12980,35 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
 .agent-model-connection-form.agent-model-advanced { padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg-subtle); }
 .agent-model-advanced[open] { padding-bottom: 12px; }
 .agent-model-binding-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.agent-model-binding { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: end; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-subtle); }
-.agent-model-binding > strong { grid-column: 1 / -1; font-size: 12px; }
+.agent-model-binding { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-subtle); }
+.agent-model-binding > strong { flex-basis: 100%; font-size: 12px; }
+.agent-model-binding > select { flex: 1 1 160px; }
+.agent-model-binding-check, .agent-model-connection-check { flex-basis: 100%; }
 .agent-model-binding select, .agent-model-form-grid input, .agent-model-form-grid select { min-width: 0; padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-elevated); color: var(--text-primary); }
 .agent-model-connections { display: grid; gap: 7px; }
-.agent-model-connection { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; }
+.agent-model-connection { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; }
 .agent-model-connection > div:first-child { display: grid; gap: 2px; min-width: 0; }
 .agent-model-connection span, .agent-model-connection small { color: var(--text-secondary); font-size: 11px; overflow-wrap: anywhere; }
-.agent-model-connection > div:last-child { display: flex; gap: 6px; flex-shrink: 0; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.agent-model-connection > div:nth-child(2) { display: flex; gap: 6px; flex-shrink: 0; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 .agent-model-connection select { max-width: 180px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-elevated); color: var(--text-primary); }
-.agent-model-test-pass { color: var(--success) !important; }
 .agent-model-test-fail { color: var(--danger) !important; }
+/* 模型测试结果：三个阶段分别显示，客户端只标「未验证」，不跟着上游一起算通过。 */
+.model-check-hint { margin-top: 6px; font-size: 11px; color: var(--text-muted); }
+.model-check-panel { display: grid; gap: 6px; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg-elevated); }
+.model-check-phases { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.model-check-phase { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; font-size: 12px; }
+.model-check-phase-title { font-weight: 600; }
+.model-check-phase.passed .model-check-phase-title { color: var(--green); }
+.model-check-phase.failed .model-check-phase-title { color: var(--red); }
+.model-check-phase.skipped .model-check-phase-title { color: var(--text-muted); }
+.model-check-phase-error { color: var(--text-secondary); overflow-wrap: anywhere; }
+.model-check-reply { font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.model-check-clients { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 11px; }
+.model-check-clients-label { color: var(--text-secondary); }
+.model-check-client { padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-secondary); }
+.model-check-client.unverified { border-color: color-mix(in srgb, var(--amber) 45%, var(--border)); color: var(--text-primary); }
+.model-check-client.unavailable { opacity: 0.7; }
+.model-check-note { font-size: 11px; line-height: 1.5; color: var(--text-muted); }
 .agent-model-connection-form summary { cursor: pointer; font-weight: 600; color: var(--text-primary); }
 .agent-model-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
 .agent-model-form-grid label { display: grid; gap: 5px; font-size: 11px; color: var(--text-secondary); }

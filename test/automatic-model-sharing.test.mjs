@@ -429,10 +429,20 @@ test('自动连接通过 Claude 协议测试并完成 Chat Completions 流式工
   assert.ok((await counted.json()).input_tokens > 0);
   assert.equal(received.length, 0);
   shared.revoke(countLease);
+  const report = await shared.test(connection.id, 'mimo-v2.6-pro', new AbortController().signal);
   assert.deepEqual(
-    await shared.test(connection.id, 'mimo-v2.6-pro', new AbortController().signal),
-    { modelId: 'mimo-v2.6-pro', protocol: 'anthropic-messages', toolRoundTrip: true },
+    Object.fromEntries(Object.entries(report.phases).map(([phase, result]) => [phase, result.verdict])),
+    { reachable: 'passed', streaming: 'passed', toolCalling: 'passed' },
   );
+  assert.equal(report.replyPreview, '连接正常');
+  // 测的是实际使用的那条链路：本机转发并把 Anthropic 请求转换成 Chat Completions。
+  assert.deepEqual(report.target, {
+    kind: 'agent_connection', id: connection.id, protocol: 'anthropic-messages', upstreamProtocol: 'openai-chat-completions',
+    modelId: 'mimo-v2.6-pro', endpoint: up.url.replace('/v1', '/api/paas/v4'),
+  });
+  // 上游通过不代表客户端已通过；OMP 在当前版本不经这条链路，如实标为不可用。
+  assert.deepEqual(report.clients.map(item => item.harness + ':' + item.status),
+    ['claude-code:unverified', 'codex:unavailable', 'pi:unverified', 'omp:unavailable']);
   assert.equal(received.length, 2);
   assert.equal(received[0].url, '/api/paas/v4/chat/completions');
   assert.equal(received[0].headers.authorization, 'Bearer sk-real-bridge');

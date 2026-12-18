@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { AgentModelAuthMode, AgentModelProtocol } from '../shared/contract.ts';
+import type { AgentModelAuthMode, AgentModelProtocol, ModelCheckErrorKind } from '../shared/contract.ts';
 import {
   anthropicSseFromChatResponse, anthropicToChatCompletionRequest, BoundedChatReasoningCache,
   chatCompletionToAnthropic, estimateAnthropicInputTokens, ModelProtocolBridgeError,
@@ -91,13 +91,33 @@ function anthropicErrorType(status: number) {
   return 'api_error';
 }
 
-function sendAnthropicError(response: ServerResponse, status: number, message: string, type = anthropicErrorType(status)) {
+function sendAnthropicError(
+  response: ServerResponse, status: number, message: string, type = anthropicErrorType(status), relayFailure?: RelayFailureCode,
+) {
   if (response.headersSent) {
     response.end();
     return;
   }
-  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  response.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store',
+    ...(relayFailure ? { 'x-creaone-relay-failure': relayFailure } : {}),
+  });
   response.end(JSON.stringify({ type: 'error', error: { type, message } }));
+}
+
+/** 转发器自己判定的失败（不是上游的应答）。连接测试据此还原真实原因，不把它当成上游报错。 */
+export type RelayFailureCode = 'redirect_blocked' | 'upstream_unavailable' | 'invalid_upstream_response' | 'response_too_large' | 'relay_loop';
+
+const relayFailureKinds: Record<RelayFailureCode, ModelCheckErrorKind> = {
+  redirect_blocked: 'protocol_incompatible',
+  upstream_unavailable: 'network',
+  invalid_upstream_response: 'invalid_response',
+  response_too_large: 'invalid_response',
+  relay_loop: 'protocol_incompatible',
+};
+
+export function relayFailureKind(code: string): ModelCheckErrorKind | undefined {
+  return Object.hasOwn(relayFailureKinds, code) ? relayFailureKinds[code as RelayFailureCode] : undefined;
 }
 
 function sameToken(left: string, expected: Buffer) {
@@ -231,7 +251,7 @@ async function forwardAnthropicToChat(
   }
   const destination = providerEndpoint(grant.baseUrl, 'chat/completions');
   if (destination.origin === new URL(baseUrl).origin) {
-    sendAnthropicError(response, 400, '模型连接不能指向 CreaOne 的本机模型转发地址');
+    sendAnthropicError(response, 400, '模型连接不能指向 CreaOne 的本机模型转发地址', 'invalid_request_error', 'relay_loop');
     return;
   }
   try {
@@ -241,7 +261,7 @@ async function forwardAnthropicToChat(
     });
     if (upstream.status >= 300 && upstream.status < 400) {
       await upstream.body?.cancel();
-      sendAnthropicError(response, 502, '上游要求重定向，已阻止以免把凭据发送到其他地址');
+      sendAnthropicError(response, 502, '上游要求重定向，已阻止以免把凭据发送到其他地址', 'api_error', 'redirect_blocked');
       return;
     }
     if (!upstream.ok) {
@@ -261,12 +281,12 @@ async function forwardAnthropicToChat(
       try {
         text = await boundedText(upstream, maxResponseBytes);
       } catch {
-        sendAnthropicError(response, 502, '模型响应超过协议转换大小上限');
+        sendAnthropicError(response, 502, '模型响应超过协议转换大小上限', 'api_error', 'response_too_large');
         return;
       }
       let parsed: unknown;
       try { parsed = JSON.parse(text); } catch {
-        sendAnthropicError(response, 502, '模型服务返回了无法解析的响应');
+        sendAnthropicError(response, 502, '模型服务返回了无法解析的响应', 'api_error', 'invalid_upstream_response');
         return;
       }
       let translated: Record<string, unknown>;
@@ -311,7 +331,7 @@ async function forwardAnthropicToChat(
       response.destroy();
       return;
     }
-    sendAnthropicError(response, 502, '无法连接配置的模型服务');
+    sendAnthropicError(response, 502, '无法连接配置的模型服务', 'api_error', 'upstream_unavailable');
   }
 }
 

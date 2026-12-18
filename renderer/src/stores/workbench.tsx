@@ -70,6 +70,7 @@ import {
   type McpServer,
   type MemoryItem,
   type MemoryPatch,
+  type ModelCheckReport,
   type ModelContextWindowItem,
   type ModelProvider,
   type OrchestrationPreflightInput,
@@ -221,6 +222,7 @@ import { settleEndedTurnTraces } from "../utils/chatUi";
 import { createFallbackWorkflowGraphsState } from "../utils/workflowGraph";
 import { changeGlobalShortcut } from "../utils/globalShortcut";
 import { sharedConnectionModelError } from "../utils/modelConnection";
+import { modelCheckPhaseLabels, modelCheckSummary } from "../utils/modelCheck";
 import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
 import { replayedGuidanceNotice, replayedGuidanceOriginalLost, type TurnInputAction } from "../utils/turnInput";
 
@@ -669,7 +671,7 @@ export interface WorkbenchContextValue {
   setReasoningLevel: (level: ReasoningLevel) => void;
   upsertModel: (input: UpsertModelProviderInput) => Promise<boolean>;
   deleteModel: (id: string) => Promise<void>;
-  testModel: (id: string, modelId?: string) => Promise<{ ok: boolean; latencyMs: number; replyPreview: string } | null>;
+  testModel: (id: string, modelId?: string) => Promise<ModelCheckReport | null>;
   discoverModels: (input: DiscoverModelsInput) => Promise<DiscoverModelsResult | null>;
   magpieStatus: MagpieStatusData | null;
   refreshMagpieStatus: (silent?: boolean, force?: boolean) => Promise<MagpieStatusData | null>;
@@ -5379,14 +5381,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     async (id: string, modelId?: string) => {
       try {
         const res = await apiClient.testModel(id, modelId);
-        if (res.ok) {
-          pushToast(`连通测试成功 (${res.latencyMs}ms)：${res.replyPreview}`);
+        const summary = modelCheckSummary(res);
+        if (summary.passed) {
+          pushToast(`模型测试通过 (${res.latencyMs}ms)：连接可达、流式有效、工具调用有效；各客户端仍需单独确认`);
         } else {
-          pushToast("模型连通测试返回异常", "error");
+          pushToast(`${modelCheckPhaseLabels[summary.phase]}未通过：${summary.result.error?.message ?? "原因无法归类"}`, "error");
         }
         return res;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "连通测试失败";
+        const msg = err instanceof Error ? err.message : "模型测试失败";
         pushToast(msg, "error");
         return null;
       }
