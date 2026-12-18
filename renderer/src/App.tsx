@@ -12,6 +12,7 @@ import { Sidebar } from "./components/Sidebar";
 import { DeliverableProvider } from "./components/Deliverable";
 import { ChatStage } from "./components/ChatStage";
 import { ToastContainer } from "./components/ToastContainer";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import {
   clampRightPanelWidth,
   defaultRightPanelWidth,
@@ -177,7 +178,9 @@ const WorkbenchShell: React.FC = () => {
       <TitleBar leftCollapsed={leftCollapsed} onToggleLeft={() => leftCollapsed ? showSidebar() : setHidden(true)} />
       <StorageReminderWatcher />
       {mainView === "studio" ? (
-        <Suspense fallback={<div className="empty-stage">正在加载编排画布…</div>}><OrchestratorStudio /></Suspense>
+        <ErrorBoundary scope="编排画布">
+          <Suspense fallback={<div className="empty-stage">正在加载编排画布…</div>}><OrchestratorStudio /></Suspense>
+        </ErrorBoundary>
       ) : (
         <div
           className={`workspace-layout ${rightCollapsed ? "right-collapsed" : ""} ${leftCollapsed ? "left-collapsed" : ""}`}
@@ -187,9 +190,9 @@ const WorkbenchShell: React.FC = () => {
               ? undefined
               : ({ "--panel-width": `${currentPanelWidth}px` } as React.CSSProperties)}
         >
-          <Sidebar />
+          <ErrorBoundary scope="会话侧栏"><Sidebar /></ErrorBoundary>
           <DeliverableProvider>
-            <ChatStage />
+            <ErrorBoundary scope="对话"><ChatStage /></ErrorBoundary>
             {(panelOpened || !rightCollapsed) && <>
               {!rightCollapsed && <button
                 type="button"
@@ -210,12 +213,12 @@ const WorkbenchShell: React.FC = () => {
                 onDoubleClick={resetPanelWidth}
                 onKeyDown={handlePanelResizeKey}
               ><span aria-hidden="true">⋮</span></button>}
-              <Suspense fallback={null}><RightPanel /></Suspense>
+              <ErrorBoundary scope="右侧面板"><Suspense fallback={null}><RightPanel /></Suspense></ErrorBoundary>
             </>}
           </DeliverableProvider>
         </div>
       )}
-      {settingsOpen && <Suspense fallback={null}><SettingsModal /></Suspense>}
+      {settingsOpen && <ErrorBoundary scope="设置"><Suspense fallback={null}><SettingsModal /></Suspense></ErrorBoundary>}
       <ToastContainer />
     </div>
   );

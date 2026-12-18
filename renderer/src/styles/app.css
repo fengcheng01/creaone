@@ -12960,3 +12960,29 @@ html[data-theme="dark"] :is(.btn-accent, .send-btn, .agent-avatar) { color: #101
   .agent-model-binding > button { grid-column: 1 / -1; }
   .agent-model-form-url { grid-column: auto; }
 }
+
+/* 渲染边界兜底：单个区块失败时保留其余工作台并允许原地重试 */
+.error-boundary-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+  margin: 12px;
+  padding: 16px;
+  border: 1px solid color-mix(in srgb, var(--danger, #d14343) 35%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--danger, #d14343) 8%, var(--surface, #fff));
+  color: var(--text-primary);
+}
+.error-boundary-fallback.is-root {
+  margin: 24px auto;
+  max-width: 560px;
+}
+.error-boundary-title { margin: 0; }
+.error-boundary-detail {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  word-break: break-word;
+}
+.error-boundary-actions { display: flex; gap: 8px; margin-top: 4px; }

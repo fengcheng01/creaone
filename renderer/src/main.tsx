@@ -9,9 +9,12 @@ import "./styles/lucian-uxui.css";
 import "./styles/app.css";
 import "./styles/navigation.css";
 import { App } from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary root scope="工作台">
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>
 );

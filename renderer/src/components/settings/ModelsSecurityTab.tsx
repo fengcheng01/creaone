@@ -228,6 +228,11 @@ export const ModelsSecurityTab: React.FC = () => {
 
   const handleSelectDefaultPermission = async (mode: DefaultPermissionMode) => {
     if (savingDefaultPerm || mode === currentDefaultPermission) return;
+    // 首次把“完整访问”设为新会话默认时，明确提示作用范围与旧会话不受影响。
+    if (mode === "full" && currentDefaultPermission !== "full" &&
+        !window.confirm("将「完整访问」设为新会话默认后，之后新建的会话会自动放行非红线操作（含常规复合命令、构建测试、跨目录读写与已启用 MCP），绝对红线仍直接拒绝。已存在的会话保持各自当前权限，不会自动升级。确定继续？")) {
+      return;
+    }
     setSavingDefaultPerm(true);
     try {
       await saveAgentConfig({ defaultPermissionMode: mode });
@@ -805,7 +810,7 @@ export const ModelsSecurityTab: React.FC = () => {
         </div>
 
         <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          新会话会沿用这里的选择；只有显式选择「完整访问」才会默认放行常规操作，绝对红线仍直接拒绝。
+          出厂默认是「标准审批」。新会话会沿用这里的选择；只有显式选择「完整访问」才会默认放行常规操作，绝对红线仍直接拒绝。已存在的会话保持各自当前权限，升级后沿用原有完整访问语义，无需重新授权。
         </div>
 
         <div className="default-perm-options">
