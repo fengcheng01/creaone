@@ -235,7 +235,9 @@ test('同轮两次工具写入之间有人工修改时不会用整轮回滚覆�
   assert.equal(readFileSync(join(root, 'draft.txt'), 'utf8'), '第二次 Agent 写入\n');
 });
 
-test('整轮回滚保留精确文件权限，并识别检查点后的单独 chmod', async t => {
+test('整轮回滚保留精确文件权限，并识别检查点后的单独 chmod', {
+  skip: process.platform === 'win32',
+}, async t => {
   for (const mode of [0o600, 0o640, 0o664, 0o700, 0o775]) {
     const { root, session, repo, checkpoints } = await checkpointFixture(
       t, `creaone-mode-${mode.toString(8)}-`);
