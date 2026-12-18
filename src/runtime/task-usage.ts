@@ -43,12 +43,15 @@ export class TaskUsageTracker {
       tokenIncrement: 0, timeIncrementMs: 0, tokenLimit: 0, timeLimitMs: 0,
     };
     usage.running = true;
+    usage.stopping = false;
     usage.waiting = false;
     return { usage, refs: 0, tick: performance.now() };
   }
 
   private elapsed(state: Active) {
-    return state.usage.elapsedMs + Math.max(0, Math.floor(performance.now() - state.tick));
+    return state.usage.stopping
+      ? state.usage.elapsedMs
+      : state.usage.elapsedMs + Math.max(0, Math.floor(performance.now() - state.tick));
   }
 
   activeElapsed(sessionId: string, turnId: string) {
@@ -66,19 +69,39 @@ export class TaskUsageTracker {
       .map(({ json }) => {
         const usage: TaskUsage = JSON.parse(json);
         const state = this.active.get(this.key(usage));
-        return state ? { ...state.usage, elapsedMs: this.elapsed(state) } : { ...usage, running: false, waiting: false };
+        return state
+          ? { ...state.usage, elapsedMs: this.elapsed(state) }
+          : { ...usage, running: false, stopping: false, waiting: false };
       });
   }
 
-  private save(state: Active) {
+  private persist(state: Active) {
     const { usage } = state;
-    usage.elapsedMs = this.elapsed(state);
-    state.tick = performance.now();
     usage.revision++;
     this.options.store.run(`INSERT INTO task_usage(session_id,turn_id,usage_json) VALUES(?,?,?)
       ON CONFLICT(session_id,turn_id) DO UPDATE SET usage_json=excluded.usage_json`,
     usage.sessionId, usage.turnId, JSON.stringify(usage));
     this.options.publish('task_usage', usage);
+  }
+
+  private save(state: Active) {
+    if (!state.usage.stopping) {
+      state.usage.elapsedMs = this.elapsed(state);
+      state.tick = performance.now();
+    }
+    this.persist(state);
+  }
+
+  /** 停止请求先冻结耗时并保留运行引用，等底层任务确认退出后再结束任务。 */
+  markStopping(sessionId: string, turnId: string) {
+    const state = this.active.get(this.key({ sessionId, turnId }));
+    if (!state || state.usage.stopping) return;
+    state.usage.elapsedMs = this.elapsed(state);
+    state.tick = performance.now();
+    state.usage.running = true;
+    state.usage.stopping = true;
+    state.usage.waiting = false;
+    this.persist(state);
   }
 
   async track(scope: Scope, external: boolean, run: () => Promise<void>) {
@@ -93,9 +116,17 @@ export class TaskUsageTracker {
     } finally {
       if (!--state.refs) {
         this.active.delete(key);
-        state.usage.running = false;
-        state.usage.waiting = false;
-        this.save(state);
+        if (state.usage.stopping) {
+          state.usage.running = false;
+          state.usage.stopping = false;
+          state.usage.waiting = false;
+          this.persist(state);
+        } else {
+          state.usage.running = false;
+          state.usage.stopping = false;
+          state.usage.waiting = false;
+          this.save(state);
+        }
       }
     }
   }

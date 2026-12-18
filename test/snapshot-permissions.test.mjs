@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { Store } from '../src/storage/db.ts';
+import { Snapshots } from '../src/storage/snapshots.ts';
+
+function fixture(t) {
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-snapshot-mode-')));
+  const root = join(base, 'workspace');
+  const storage = join(base, 'data');
+  mkdirSync(root);
+  const store = new Store(storage);
+  t.after(() => {
+    store.close();
+    rmSync(base, { recursive: true, force: true });
+  });
+  const workspace = store.createWorkspace({ name: '权限', kind: 'coding', rootPath: root });
+  const session = store.createSession({ workspaceId: workspace.id });
+  return { root, storage, store, session, snapshots: new Snapshots(store, storage) };
+}
+
+const mode = path => statSync(path).mode & 0o777;
+
+test('普通快照记录写后权限，用户收紧权限后普通和强制撤销都保留文件', {
+  skip: process.platform === 'win32',
+}, t => {
+  const { root, store, session, snapshots } = fixture(t);
+  const path = join(root, 'note.txt');
+  writeFileSync(path, '原始\n');
+  chmodSync(path, 0o640);
+
+  const snapshot = snapshots.write(session.id, 'mode-turn', root, path, 'Agent 修改\n');
+  if (snapshot.id === null) assert.fail('应生成普通快照');
+  assert.equal(store.get('SELECT after_mode AS afterMode FROM file_snapshots WHERE id=?', snapshot.id).afterMode, 0o640);
+  chmodSync(path, 0o600);
+
+  const ordinary = snapshots.revert(snapshot.id, false);
+  assert.equal(ordinary.reverted, false);
+  assert.deepEqual(ordinary.skippedFiles, [{ filePath: 'note.txt', reason: 'changed' }]);
+  assert.equal(ordinary.partial, true);
+  assert.equal(readFileSync(path, 'utf8'), 'Agent 修改\n');
+  assert.equal(mode(path), 0o600);
+
+  const forced = snapshots.revert(snapshot.id, true);
+  assert.equal(forced.reverted, false);
+  assert.deepEqual(forced.skippedFiles, [{ filePath: 'note.txt', reason: 'changed' }]);
+  assert.equal(readFileSync(path, 'utf8'), 'Agent 修改\n');
+  assert.equal(mode(path), 0o600);
+});
+
+test('整轮强制撤销只跳过权限已变化的文件，其余文件照常恢复', {
+  skip: process.platform === 'win32',
+}, t => {
+  const { root, session, snapshots } = fixture(t);
+  const changed = join(root, 'changed.txt');
+  const unchanged = join(root, 'unchanged.txt');
+  for (const path of [changed, unchanged]) {
+    writeFileSync(path, '原始\n');
+    chmodSync(path, 0o640);
+  }
+  snapshots.write(session.id, 'turn', root, changed, '修改一\n');
+  snapshots.write(session.id, 'turn', root, unchanged, '修改二\n');
+  chmodSync(changed, 0o600);
+
+  const result = snapshots.revertTurn(session.id, 'turn', true);
+  assert.equal(result.reverted, true);
+  assert.equal(result.partial, true);
+  assert.deepEqual(result.revertedFiles, ['unchanged.txt']);
+  assert.deepEqual(result.skippedFiles, [{ filePath: 'changed.txt', reason: 'changed' }]);
+  assert.equal(readFileSync(changed, 'utf8'), '修改一\n');
+  assert.equal(mode(changed), 0o600);
+  assert.equal(readFileSync(unchanged, 'utf8'), '原始\n');
+  assert.equal(mode(unchanged), 0o640);
+});
+
+test('旧快照缺少写后权限时恢复内容但保留当前权限', {
+  skip: process.platform === 'win32',
+}, t => {
+  const { root, store, session, snapshots } = fixture(t);
+  const path = join(root, 'legacy.txt');
+  writeFileSync(path, '原始\n');
+  chmodSync(path, 0o640);
+  const snapshot = snapshots.write(session.id, 'legacy-turn', root, path, '修改\n');
+  if (snapshot.id === null) assert.fail('应生成普通快照');
+  store.run('UPDATE file_snapshots SET after_mode=NULL WHERE id=?', snapshot.id);
+  chmodSync(path, 0o600);
+
+  const result = snapshots.revert(snapshot.id, false);
+  assert.equal(result.reverted, true);
+  assert.equal(result.skippedFiles, undefined);
+  assert.equal(readFileSync(path, 'utf8'), '原始\n');
+  assert.equal(mode(path), 0o600);
+});
+
+test('旧数据库升级后普通快照表获得写后权限字段，既有记录保持未核验', t => {
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-snapshot-migrate-')));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const database = join(base, 'creaone.sqlite');
+  const old = new DatabaseSync(database);
+  old.exec(`
+    CREATE TABLE file_snapshots (
+      id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT NOT NULL, file_path TEXT NOT NULL,
+      is_new INTEGER NOT NULL, before_hash TEXT NOT NULL, after_hash TEXT NOT NULL, snapshot_path TEXT,
+      mode INTEGER, additions INTEGER NOT NULL, deletions INTEGER NOT NULL, diff_text TEXT NOT NULL,
+      reverted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+    );
+    INSERT INTO file_snapshots VALUES
+      ('legacy','session','turn','note.txt',0,'before','after',NULL,420,0,0,'',0,'2026-01-01T00:00:00Z');
+  `);
+  old.close();
+
+  const store = new Store(base);
+  try {
+    assert.ok(store.db.prepare('PRAGMA table_info(file_snapshots)').all().some(column => column.name === 'after_mode'));
+    assert.equal(store.get('SELECT after_mode AS afterMode FROM file_snapshots WHERE id=?', 'legacy').afterMode, null);
+  } finally {
+    store.close();
+  }
+});

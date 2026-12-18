@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,6 +21,8 @@ import { handoffMaxBytes } from '../src/runtime/harnesses/handoff.ts';
 test('发送前停止不把未送达的用量写入结束事件或会话状态', { timeout: 20000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-router-undelivered-stop-'));
   const started = Promise.withResolvers();
+  const abortObserved = Promise.withResolvers();
+  const finishAbort = Promise.withResolvers();
   const fake = {
     id: 'codex', name: 'Codex',
     async probe() { return { id: 'codex' }; },
@@ -26,10 +37,16 @@ test('发送前停止不把未送达的用量写入结束事件或会话状态',
       callbacks.usage({ inputTokens: 250, outputTokens: 50, contextTokens: 300, contextWindow: 1_000 });
       started.resolve();
       await new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true }));
+      abortObserved.resolve();
+      await finishAbort.promise;
     },
   };
   const runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [fake] });
-  t.after(async () => { await runtime.close(); rmSync(home, { recursive: true, force: true }); });
+  t.after(async () => {
+    finishAbort.resolve();
+    await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
   const { baseUrl, token } = runtime.config;
   const api = async (path, method = 'GET', body) => (await fetch(baseUrl + path, {
     method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
@@ -61,7 +78,20 @@ test('发送前停止不把未送达的用量写入结束事件或会话状态',
   assert.equal(stopped.code, 0, stopped.message);
   await started.promise;
   assert.equal((await api(path + '/abort', 'POST', {})).data.aborted, true);
+  await abortObserved.promise;
+  const stopping = (await api(path + '/usage')).data.find(row => row.turnId === stopped.data.turnId);
+  assert.equal(stopping.running, true);
+  assert.equal(stopping.stopping, true);
+  await new Promise(resolve => setTimeout(resolve, 80));
+  const frozen = (await api(path + '/usage')).data.find(row => row.turnId === stopped.data.turnId);
+  assert.equal(frozen.stopping, true);
+  assert.equal(frozen.elapsedMs, stopping.elapsedMs);
+  finishAbort.resolve();
   const terminal = await waitTerminal(stopped.data.turnId);
+  const finished = (await api(path + '/usage')).data.find(row => row.turnId === stopped.data.turnId);
+  assert.equal(finished.running, false);
+  assert.equal(finished.stopping, false);
+  assert.equal(finished.elapsedMs, stopping.elapsedMs);
   assert.equal(terminal.type, 'turn_completed');
   assert.equal(terminal.payload.finishReason, 'aborted');
   assert.equal(terminal.payload.stats.totalTokens, baseline.totalTokens);
@@ -596,6 +626,7 @@ test('普通快照单文件和整轮回滚都遵守同会话及同目录写锁',
   mkdirSync(root);
   const file = join(root, 'note.txt');
   writeFileSync(file, '原文');
+  const originalMode = statSync(file).mode & 0o777;
   const holding = new Map();
   const fake = {
     id: 'codex', name: 'Codex',
@@ -676,6 +707,22 @@ test('普通快照单文件和整轮回滚都遵守同会话及同目录写锁',
   assert.equal((await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {})).code, 40301);
   assert.equal((await api('/sessions/' + second.id + '/abort', 'POST', {})).data.aborted, true);
   await waitTerminal(second.id, secondTurn);
+
+  if (process.platform !== 'win32') {
+    chmodSync(file, 0o600);
+    const permissionChanged = await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {});
+    assert.equal(permissionChanged.code, 0);
+    assert.equal(permissionChanged.data.reverted, false);
+    assert.deepEqual(permissionChanged.data.skippedFiles, [{ filePath: 'note.txt', reason: 'changed' }]);
+    assert.equal(permissionChanged.data.partial, true);
+    assert.equal(readFileSync(file, 'utf8'), 'Agent 修改');
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    const forced = await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', { force: true });
+    assert.equal(forced.code, 0);
+    assert.equal(forced.data.reverted, false);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    chmodSync(file, originalMode);
+  }
 
   assert.equal((await api('/snapshots/' + snapshots[0].id + '/revert', 'POST', {})).data.reverted, true);
   assert.equal(readFileSync(file, 'utf8'), '原文');

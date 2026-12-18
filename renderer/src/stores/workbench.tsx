@@ -80,6 +80,7 @@ import {
   type PendingApprovalRecord,
   type PermissionMode,
   type ReasoningLevel,
+  type RevertSnapshotResult,
   type ReviewChecklistItem,
   type ReviewChecklistPayload,
   type ReviewItemLevel,
@@ -219,6 +220,26 @@ import { changeGlobalShortcut } from "../utils/globalShortcut";
 import { applyStreamBatches, createStreamBatcher, type StreamBatcher } from "../utils/streamBatch";
 
 export { projectEventsToChatEntries };
+
+function skippedRevertToast(skipped: NonNullable<RevertSnapshotResult["skippedFiles"]>) {
+  const count = (reason: "unowned" | "unverified" | "changed" | "conflict") =>
+    skipped.filter(item => item.reason === reason).length;
+  const changed = count("changed");
+  const unverified = count("unverified");
+  const unowned = count("unowned");
+  const conflict = count("conflict");
+  if (changed === skipped.length) return `已保留 ${skipped.length} 个文件：文件权限已被后续修改`;
+  if (unverified === skipped.length) return `已保留 ${skipped.length} 个文件：旧记录缺少写后权限，无法安全恢复`;
+  if (unowned === skipped.length) return `已保留 ${skipped.length} 个文件：无法确认它们来自本轮 Agent 修改`;
+  if (conflict === skipped.length) return `已保留 ${skipped.length} 个文件：文件内容已被后续修改`;
+  const details = [
+    changed ? `权限已变化 ${changed}` : "",
+    unverified ? `缺少写后证据 ${unverified}` : "",
+    unowned ? `无法确认归属 ${unowned}` : "",
+    conflict ? `内容已变化 ${conflict}` : ""
+  ].filter(Boolean).join("，");
+  return `已保留 ${skipped.length} 个文件（${details}）`;
+}
 
 const EMPTY_ATTACHMENTS: DraftAttachment[] = [];
 /** 流式增量的合并窗口：窗口内的增量合并成一次状态更新，模型输出再快也不逐个增量重渲染 */
@@ -457,6 +478,7 @@ export interface WorkbenchContextValue {
   loadEarlier: () => Promise<void>;
   loadingSessionData: boolean;
   isStreaming: boolean;
+  isStopping: boolean;
   streamingTurnId: string | null;
   sessionStats: SessionStats;
   compactingSession: boolean;
@@ -741,6 +763,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Record<string, boolean>>({});
   const [loadingSessionData, setLoadingSessionData] = useState(false);
   const [streamingTurnId, setStreamingTurnId] = useState<string | null>(null);
+  const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
   const [sessionStatsMap, setSessionStatsMap] = useState<Record<string, SessionStats>>({});
   const [compactingSession, setCompactingSession] = useState(false);
   const [attachmentDrafts, setAttachmentDrafts] = useState<AttachmentDraftMap>(() =>
@@ -1383,6 +1406,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setReviewChecklists([]);
     setBrowserState(null);
     setStreamingTurnId(null);
+    setStoppingTurnId(null);
     setCacheDirty(false);
     setStudioSelectedNodeId(null);
     setStudioSelectedRunId(null);
@@ -1516,6 +1540,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setBrowserState(bState);
       const runningEntry = entries.find((e) => e.isStreaming && e.turnId);
       setStreamingTurnId(runningEntry?.turnId ?? null);
+      if (!runningEntry) setStoppingTurnId(null);
     } catch (err) {
       if (activeSessionIdRef.current !== sessionId || sessionDetailRequestRef.current !== request) return;
       const msg = err instanceof Error ? err.message : "加载会话详情失败";
@@ -2239,6 +2264,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTurnCompleted: (p) => {
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
+        setStoppingTurnId((cur) => (cur === p.turnId ? null : cur));
         if (p.stats) {
           if (p.stats.tokensPerSec > 0) {
             streamHasServerMetricsRef.current = true;
@@ -2298,6 +2324,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onTurnError: (p) => {
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
+        setStoppingTurnId((cur) => (cur === p.turnId ? null : cur));
         markPendingApprovalsChanged();
         setPendingApprovals((prev) => prev.filter((item) => item.turnId !== p.turnId));
         setChatEntries((prev) =>
@@ -3861,23 +3888,25 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 中断当前流式执行 */
   const abortGeneration = useCallback(async () => {
-    if (!activeSessionId) return;
+    if (!activeSessionId || !streamingTurnId || stoppingTurnId === streamingTurnId) return;
+    const targetTurnId = streamingTurnId;
+    setStoppingTurnId(targetTurnId);
+    // 先写入已收到但还没应用到的增量，正在停止时继续保留流式态，直到后端确认旧轮收尾。
+    streamBatchRef.current?.flush();
     try {
-      await apiClient.abortSession(activeSessionId);
-      setStreamingTurnId(null);
-      // 先写入已收到但还没应用到的增量，中断时不丢最后一段文本。
-      streamBatchRef.current?.flush();
-      setChatEntries((prev) =>
-        prev.map((e) =>
-          e.isStreaming ? { ...e, isStreaming: false, finishReason: "aborted" } : e
-        )
-      );
-      pushToast("已请求中断当前生成与工具执行");
+      const result = await apiClient.abortSession(activeSessionId);
+      if (!result.aborted) {
+        setStoppingTurnId((current) => current === targetTurnId ? null : current);
+        pushToast("当前任务已收尾，无需重复停止");
+        return;
+      }
+      pushToast("正在停止当前生成与工具执行，收尾完成后即可继续发送");
     } catch (err) {
+      setStoppingTurnId((current) => current === targetTurnId ? null : current);
       const msg = err instanceof Error ? err.message : "中断请求失败";
       pushToast(msg, "error");
     }
-  }, [activeSessionId, pushToast]);
+  }, [activeSessionId, pushToast, stoppingTurnId, streamingTurnId]);
 
   /** 处理 L2/L3 风险审批（含 40401 失效自动收敛） */
   const resolveApproval = useCallback(
@@ -4036,9 +4065,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const revertSingleSnapshot = useCallback(
     async (snapshotId: string, force = false): Promise<{ conflict?: boolean; message?: string }> => {
       try {
-        await apiClient.revertSnapshot(snapshotId, force);
+        const result = await apiClient.revertSnapshot(snapshotId, force);
         await refreshSnapshots();
-        pushToast("已从写入前快照恢复文件");
+        if (result.skippedFiles?.length) {
+          pushToast(skippedRevertToast(result.skippedFiles));
+        } else if (result.reverted) {
+          pushToast("已从写入前快照恢复文件");
+        } else {
+          pushToast("该快照此前已经回滚");
+        }
         return {};
       } catch (err) {
         if (err instanceof ApiError && (err.code === 40901 || err.status === 409)) {
@@ -4059,9 +4094,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         const result = await apiClient.revertTurn(activeSessionId, turnId, force);
         await Promise.all([refreshSnapshots(), refreshCheckpoints()]);
-        pushToast(result.partial
-          ? `已回滚 ${result.revertedFiles?.length ?? 0} 个文件，${result.skippedFiles?.length ?? 0} 个文件因缺少写入证据或已变化而保留`
-          : "已整轮撤销本轮修改的文件");
+        if (result.skippedFiles?.length) {
+          pushToast(
+            result.revertedFiles?.length
+              ? `已回滚 ${result.revertedFiles.length} 个文件，${skippedRevertToast(result.skippedFiles)}`
+              : skippedRevertToast(result.skippedFiles)
+          );
+        } else {
+          pushToast(result.reverted ? "已整轮撤销本轮修改的文件" : "该轮次此前已经回滚");
+        }
         return {};
       } catch (err) {
         if (err instanceof ApiError && (err.code === 40901 || err.status === 409)) {
@@ -4090,7 +4131,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         });
         await refreshCheckpoints();
         pushToast(result.skippedFiles?.length
-          ? `已保留 ${result.skippedFiles.length} 个文件，请核对差异后再确认覆盖`
+          ? result.revertedFiles?.length
+            ? `已回滚 ${result.revertedFiles.length} 个文件，${skippedRevertToast(result.skippedFiles)}`
+            : skippedRevertToast(result.skippedFiles)
           : filePath ? `已回滚文件 ${filePath}` : result.partial
           ? `已回滚 ${result.revertedFiles?.length ?? 0} 个文件，${result.skippedFiles?.length ?? 0} 个文件已保留`
           : "已整轮回滚 Git Checkpoint 修改");
@@ -6041,6 +6084,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     loadEarlier,
     loadingSessionData,
     isStreaming: streamingTurnId !== null,
+    isStopping: streamingTurnId !== null && stoppingTurnId === streamingTurnId,
     streamingTurnId,
     sessionStats,
     compactingSession,

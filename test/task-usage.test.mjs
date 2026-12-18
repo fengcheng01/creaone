@@ -264,3 +264,36 @@ test('并发执行共享同一任务时钟，缺失用量显式标记为部分�
   assert.equal(usage.tokenLimit, 0);
   assert.equal(usage.timeLimitMs, 0);
 });
+
+test('停止请求冻结执行耗时，等底层任务真正退出后才结束状态', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'usage-stopping-'));
+  const store = new Store(dir);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: store.workspaces()[0].id }).id;
+  const scope = { sessionId, turnId: 'stopping-test' };
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const tracker = new TaskUsageTracker({ store, publish() {} });
+  const finish = Promise.withResolvers();
+  const running = tracker.track(scope, false, async () => {
+    await finish.promise;
+  });
+
+  now = 5_000;
+  tracker.markStopping(sessionId, scope.turnId);
+  assert.deepEqual(
+    tracker.list(sessionId).map(({ running, stopping, elapsedMs }) => ({ running, stopping, elapsedMs })),
+    [{ running: true, stopping: true, elapsedMs: 5_000 }],
+  );
+  now = 9_000;
+  assert.equal(tracker.activeElapsed(sessionId, scope.turnId), 5_000);
+  assert.equal(tracker.list(sessionId)[0].elapsedMs, 5_000);
+
+  finish.resolve();
+  await running;
+  now = 12_000;
+  const [finished] = tracker.list(sessionId);
+  assert.equal(finished.running, false);
+  assert.equal(finished.stopping, false);
+  assert.equal(finished.elapsedMs, 5_000);
+});

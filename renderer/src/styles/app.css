@@ -1842,6 +1842,11 @@ html[data-os="win"] .win-controls {
   white-space: nowrap;
 }
 
+.stop-btn:disabled {
+  cursor: wait;
+  opacity: 0.76;
+}
+
 .guide-btn {
   height: 32px;
   padding: 0 10px;

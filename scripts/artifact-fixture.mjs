@@ -7,7 +7,7 @@ export function seedArtifacts(db, workspaceId) {
   const diffText = Array.from({ length: 6000 }, (_, i) => '+export const item' + i + ' = "history";').join('\n');
   for (let i = 0; i < 30; i++) {
     const snapshot = { id: 'snap-' + i, filePath: 'batch-' + i + '.ts', additions: 6000, deletions: 0, isNew: true, diffText };
-    db.run("INSERT INTO file_snapshots VALUES(?,?,?,?,1,'','test',NULL,NULL,6000,0,?,0,?)",
+    db.run("INSERT INTO file_snapshots VALUES(?,?,?,?,1,'','test',NULL,NULL,6000,0,?,0,?,NULL)",
       snapshot.id, id, turnId, snapshot.filePath, diffText, new Date().toISOString());
     db.append(id, 'tool', 'snapshot_created', { turnId, snapshot });
   }

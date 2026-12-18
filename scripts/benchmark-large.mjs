@@ -21,7 +21,7 @@ function seed() {
     const { id } = db.createSession({ workspaceId, title: '超大单件' });
     const output = db.append(id, 'tool', 'tool_result', { toolName: 'run_shell', output: { stdout: 'hello world\n'.repeat(700000) + 'END' } });
     const diff = '+another line of code\n'.repeat(400000) + '+END';
-    db.run("INSERT INTO file_snapshots VALUES('snap',?,'turn','a.ts',1,'','test',NULL,NULL,400001,0,?,0,?)", id, diff, new Date().toISOString());
+    db.run("INSERT INTO file_snapshots VALUES('snap',?,'turn','a.ts',1,'','test',NULL,NULL,400001,0,?,0,?,NULL)", id, diff, new Date().toISOString());
     const columns = Array.from({ length: 36 }, (_, i) => 'C' + i);
     const rows = Array.from({ length: 1000 }, (_, i) => ({ C0: i, C1: 'row' + i, C2: 'x'.repeat(8000) }));
     const table = db.append(id, 'tool', 'artifact_preview', { kind: 'table', payload: { title: '大表', columns, rows } });

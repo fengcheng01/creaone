@@ -13,10 +13,13 @@ import { WriteJournal } from './write-journal.ts';
 export { readFileState, replaceFile } from './file-state.ts';
 
 type SnapshotRow = Omit<Snapshot, 'isNew' | 'reverted'> & {
-  isNew: number; reverted: number; sessionId: string; snapshotPath: string | null; mode: number | null;
+  isNew: number; reverted: number; sessionId: string; snapshotPath: string | null;
+  mode: number | null; afterMode: number | null;
 };
-const columns = 'id,session_id AS sessionId,turn_id AS turnId,file_path AS filePath,is_new AS isNew,before_hash AS beforeHash,after_hash AS afterHash,snapshot_path AS snapshotPath,mode,additions,deletions,diff_text AS diffText,reverted,created_at AS createdAt';
+const columns = 'id,session_id AS sessionId,turn_id AS turnId,file_path AS filePath,is_new AS isNew,before_hash AS beforeHash,after_hash AS afterHash,snapshot_path AS snapshotPath,mode,additions,deletions,diff_text AS diffText,reverted,created_at AS createdAt,after_mode AS afterMode';
 const conflict = () => new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？');
+const sameFileState = (left: FileState, right: FileState) => hash(left) === hash(right) &&
+  (process.platform === 'win32' ? Boolean(left) === Boolean(right) : left?.mode === right?.mode);
 
 function publicSnapshot(row: SnapshotRow): Snapshot {
   const { id, turnId, filePath, isNew, beforeHash, afterHash, additions, deletions, diffText, reverted, createdAt } = row;
@@ -108,9 +111,9 @@ export class Snapshots {
   }
 
   private insert(row: SnapshotRow) {
-    this.store.run('INSERT INTO file_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+    this.store.run('INSERT INTO file_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
       row.id, row.sessionId, row.turnId, row.filePath, row.isNew, row.beforeHash, row.afterHash, row.snapshotPath, row.mode,
-      row.additions, row.deletions, row.diffText, row.reverted, row.createdAt);
+      row.additions, row.deletions, row.diffText, row.reverted, row.createdAt, row.afterMode ?? null);
   }
 
   watchExternal(sessionId: string, turnId: string, root: string | null, input: string) {
@@ -141,7 +144,7 @@ export class Snapshots {
         id, sessionId, turnId, filePath, isNew: Number(!before), beforeHash, afterHash, snapshotPath: backup, mode: before?.mode ?? null,
         additions: changes.filter(line => line.startsWith('+')).length, deletions: changes.filter(line => line.startsWith('-')).length,
         diffText: preview ? preview.length > 16_000 ? preview.slice(0, 16_000) + '\n… 差异已截断' : preview : '已保存可回滚的文件快照',
-        reverted: 0, createdAt: new Date().toISOString(),
+        reverted: 0, createdAt: new Date().toISOString(), afterMode: after?.mode ?? null,
       };
       try {
         if (before && backup) {
@@ -218,6 +221,7 @@ export class Snapshots {
       snapshotPath: before ? join(backupDirectory, id + '.bak') : null, mode: before?.mode ?? null,
       additions, deletions,
       diffText: patch ? formatPatch(patch) : '二进制文件，已保存可回滚快照', reverted: 0, createdAt: new Date().toISOString(),
+      afterMode: after.mode,
     };
     const checkpoint = Boolean(this.checkpointPaths.get(turnId)?.(path));
     let changed = false;
@@ -299,8 +303,8 @@ export class Snapshots {
   revert(id: string, force: boolean) {
     const row = this.store.get<SnapshotRow>('SELECT ' + columns + ' FROM file_snapshots WHERE id=?', id);
     if (!row) throw new ApiError(40401, '快照不存在');
-    this.restore(row.sessionId, row.reverted ? [] : [row], force);
-    return { reverted: true, snapshotId: id };
+    const result = this.restore(row.sessionId, row.reverted ? [] : [row], force);
+    return { ...result, reverted: Boolean(row.reverted || result.reverted), snapshotId: id };
   }
 
   revertTurn(sessionId: string, turnId: string, force: boolean) {
@@ -308,8 +312,26 @@ export class Snapshots {
     const rows = this.store.all<SnapshotRow>('SELECT ' + columns + ' FROM file_snapshots WHERE session_id=? AND turn_id=? ORDER BY rowid DESC', sessionId, turnId);
     if (!rows.length) throw new ApiError(40401, '该轮次没有快照');
     const active = rows.filter(row => !row.reverted);
-    this.restore(sessionId, active, force);
-    return { reverted: true, turnId, revertedIds: active.map(row => row.id) };
+    const result = this.restore(sessionId, active, force);
+    return { ...result, reverted: active.length === 0 || result.reverted, turnId };
+  }
+
+  private planRestore(row: SnapshotRow, current: FileState, path: string, force: boolean):
+    { kind: 'apply'; next: FileState } | { kind: 'skip'; reason: 'changed' | 'unverified' } | { kind: 'conflict' } {
+    const expectedFile = row.afterHash !== '';
+    // 新快照能证明写后权限。用户之后只改了权限也属于后续修改，不能用整轮 force 静默覆盖。
+    if (expectedFile && process.platform !== 'win32' && typeof row.afterMode === 'number' &&
+        (!current || current.mode !== row.afterMode)) {
+      return { kind: 'skip', reason: 'changed' };
+    }
+    const legacyMode = expectedFile && typeof row.afterMode !== 'number';
+    if (legacyMode && row.snapshotPath && !current) return { kind: 'skip', reason: 'unverified' };
+    if (!force && hash(current) !== row.afterHash) return { kind: 'conflict' };
+    const mode = legacyMode ? current?.mode : row.mode ?? current?.mode ?? 0o644;
+    const backup = row.snapshotPath ? { bytes: readFileSync(row.snapshotPath), mode: mode ?? 0o644 } : null;
+    if (hash(backup) !== row.beforeHash) throw new ApiError(50001, '快照内容损坏');
+    if (backup && !fileInfo(dirname(path))?.isDirectory()) throw new ApiError(40401, '文件的上级目录不存在');
+    return { kind: 'apply', next: backup };
   }
 
   /**
@@ -334,32 +356,30 @@ export class Snapshots {
     const plans = new Map<string, {
       original: FileState; next: FileState; rows: SnapshotRow[]; label: string;
     }>();
-    const conflicts = new Map<string, string>();
+    const skipped = new Map<string, { filePath: string; reason: 'conflict' | 'changed' | 'unverified' }>();
     for (const row of candidates) {
       const path = resolvePath(row.filePath, root === null || isAbsolute(row.filePath));
-      const plan = plans.get(path);
-      const currentPlan = plan ?? (() => {
-        const next = {
-          original: readFileState(path, 20 * 1024 * 1024), next: readFileState(path, 20 * 1024 * 1024),
-          rows: [] as SnapshotRow[], label: row.filePath,
-        };
-        plans.set(path, next);
-        return next;
-      })();
-      if (conflicts.has(path)) continue;
-      if (!force && hash(currentPlan.next) !== row.afterHash) {
-        conflicts.set(path, row.filePath);
+      if (skipped.has(path)) continue;
+      const currentPlan = plans.get(path) ?? {
+        original: readFileState(path, 20 * 1024 * 1024), next: readFileState(path, 20 * 1024 * 1024),
+        rows: [] as SnapshotRow[], label: row.filePath,
+      };
+      plans.set(path, currentPlan);
+      const outcome = this.planRestore(row, currentPlan.next, path, force);
+      if (outcome.kind === 'conflict') {
+        skipped.set(path, { filePath: row.filePath, reason: 'conflict' });
         if (collectConflicts) continue;
         throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + row.filePath);
       }
-      const backup = row.snapshotPath ? { bytes: readFileSync(row.snapshotPath), mode: row.mode ?? 0o644 } : null;
-      if (hash(backup) !== row.beforeHash) throw new ApiError(50001, '快照内容损坏');
-      if (backup && !fileInfo(dirname(path))?.isDirectory()) throw new ApiError(40401, '文件的上级目录不存在');
-      currentPlan.next = backup;
+      if (outcome.kind === 'skip') {
+        skipped.set(path, { filePath: row.filePath, reason: outcome.reason });
+        continue;
+      }
+      currentPlan.next = outcome.next;
       currentPlan.rows.push(row);
     }
-    for (const path of conflicts.keys()) plans.delete(path);
-    const skippedFiles = [...conflicts.values()].map(filePath => ({ filePath, reason: 'conflict' as const }));
+    for (const path of skipped.keys()) plans.delete(path);
+    const skippedFiles = [...skipped.values()];
     const revertedFiles = [...plans.values()].map(plan => plan.label);
     const revertedIds = [...plans.values()].flatMap(plan => plan.rows.map(row => row.id));
     const store = this.store;
@@ -374,7 +394,7 @@ export class Snapshots {
         try {
           for (const [path, plan] of plans) {
             const checked = resolvePath(path, true);
-            if (hash(readFileState(checked, 20 * 1024 * 1024)) !== hash(plan.original)) {
+            if (!sameFileState(readFileState(checked, 20 * 1024 * 1024), plan.original)) {
               throw new ApiError(40901, '文件已被外部修改，是否确认覆盖回滚？' + plan.label);
             }
             replaceFile(checked, plan.next);
@@ -383,7 +403,7 @@ export class Snapshots {
         } catch (error) {
           for (const path of applied.reverse()) {
             const plan = plans.get(path)!;
-            if (hash(readFileState(resolvePath(path, true), 20 * 1024 * 1024)) === hash(plan.next)) {
+            if (sameFileState(readFileState(resolvePath(path, true), 20 * 1024 * 1024), plan.next)) {
               replaceFile(resolvePath(path, true), plan.original);
             }
           }
@@ -394,7 +414,7 @@ export class Snapshots {
       rollback() {
         for (const path of applied.reverse()) {
           const plan = plans.get(path)!;
-          if (hash(readFileState(resolvePath(path, true), 20 * 1024 * 1024)) === hash(plan.next)) {
+          if (sameFileState(readFileState(resolvePath(path, true), 20 * 1024 * 1024), plan.next)) {
             replaceFile(resolvePath(path, true), plan.original);
           }
         }
@@ -410,9 +430,10 @@ export class Snapshots {
     };
   }
 
-  private restore(sessionId: string, rows: SnapshotRow[], force: boolean): void {
+  private restore(sessionId: string, rows: SnapshotRow[], force: boolean) {
     const root = this.store.workspace(this.store.session(sessionId).workspaceId).rootPath;
-    const plans = new Map<string, { original: FileState; next: FileState }>();
+    const plans = new Map<string, { original: FileState; next: FileState; rows: SnapshotRow[]; label: string }>();
+    const skipped = new Map<string, { filePath: string; reason: 'conflict' | 'changed' | 'unverified' }>();
     const resolvePath = (path: string, allowOutside: boolean) => {
       if (!root && within(join(this.home, 'exports', sessionId), path)) return this.exportPath(sessionId, path);
       return resolveHostPath(root, path, {
@@ -422,34 +443,51 @@ export class Snapshots {
     // 先模拟每一步回滚，确保后续文件冲突时尚未改变磁盘。
     for (const row of rows) {
       const path = resolvePath(row.filePath, root === null || isAbsolute(row.filePath));
-      const plan = plans.get(path) ?? (() => {
-        const current = readFileState(path, 20 * 1024 * 1024);
-        return { original: current, next: current };
-      })();
-      if (!force && hash(plan.next) !== row.afterHash) throw conflict();
-      plan.next = row.snapshotPath ? { bytes: readFileSync(row.snapshotPath), mode: row.mode ?? 0o644 } : null;
-      if (hash(plan.next) !== row.beforeHash) throw new ApiError(50001, '快照内容损坏');
-      if (plan.next && !fileInfo(dirname(path))?.isDirectory()) throw new ApiError(40401, '文件的上级目录不存在');
+      if (skipped.has(path)) continue;
+      const plan = plans.get(path) ?? {
+        original: readFileState(path, 20 * 1024 * 1024), next: readFileState(path, 20 * 1024 * 1024),
+        rows: [] as SnapshotRow[], label: row.filePath,
+      };
+      const outcome = this.planRestore(row, plan.next, path, force);
+      if (outcome.kind === 'conflict') throw conflict();
+      if (outcome.kind === 'skip') {
+        skipped.set(path, { filePath: row.filePath, reason: outcome.reason });
+        continue;
+      }
+      plan.next = outcome.next;
+      plan.rows.push(row);
       plans.set(path, plan);
     }
+    for (const path of skipped.keys()) plans.delete(path);
     const applied: string[] = [];
     try {
       this.store.transaction(() => {
         for (const [path, plan] of plans) {
           const checked = resolvePath(path, true);
-          if (hash(readFileState(checked, 20 * 1024 * 1024)) !== hash(plan.original)) throw conflict();
+          if (!sameFileState(readFileState(checked, 20 * 1024 * 1024), plan.original)) throw conflict();
           replaceFile(checked, plan.next);
           applied.push(checked);
         }
-        for (const row of rows) this.store.run('UPDATE file_snapshots SET reverted=1 WHERE id=?', row.id);
+        for (const plan of plans.values()) {
+          for (const row of plan.rows) this.store.run('UPDATE file_snapshots SET reverted=1 WHERE id=?', row.id);
+        }
       });
     } catch (error) {
       for (const path of applied.reverse()) {
         const plan = plans.get(path)!;
         // 外部进程此时写入的新内容应保留。
-        if (hash(readFileState(resolvePath(path, true), 20 * 1024 * 1024)) === hash(plan.next)) replaceFile(path, plan.original);
+        if (sameFileState(readFileState(resolvePath(path, true), 20 * 1024 * 1024), plan.next)) {
+          replaceFile(path, plan.original);
+        }
       }
       throw error;
     }
+    const skippedFiles = [...skipped.values()];
+    return {
+      reverted: plans.size > 0,
+      revertedFiles: [...plans.values()].map(plan => plan.label),
+      revertedIds: [...plans.values()].flatMap(plan => plan.rows.map(row => row.id)),
+      ...(skippedFiles.length ? { skippedFiles, partial: true } : {}),
+    };
   }
 }

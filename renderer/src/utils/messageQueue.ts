@@ -1,6 +1,20 @@
 import type { MessageQueueItem, MessageQueueMessageItem } from "../../../src/shared/contract.ts";
 import { resolveWorkflowModeLabel } from "./orchestration.ts";
 
+export type OutgoingMessageMode = "direct" | "direct-preserve-queue" | "queued";
+
+export function resolveOutgoingMessageMode(input: {
+  isStreaming: boolean;
+  hasActiveWorkflow: boolean;
+  queueItems: number;
+  queuePaused: boolean;
+}): OutgoingMessageMode {
+  if (input.isStreaming || input.hasActiveWorkflow || (input.queueItems > 0 && !input.queuePaused)) {
+    return "queued";
+  }
+  return input.queueItems > 0 ? "direct-preserve-queue" : "direct";
+}
+
 export function queueItemTitle(item: MessageQueueItem): string {
   return item.kind === "workflow" ? item.workflow.prompt : item.input.content || "附件";
 }

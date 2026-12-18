@@ -60,7 +60,7 @@ test('旧快照首次展开生成索引，长单行、CRLF 与多字节文本可
   const { store, id, other, read, count } = fixture(t);
   const path = 'src/项目 + 新.ts';
   const diff = '+a\r\n'.repeat(320) + '-' + 'x'.repeat(16382) + '🌱'.repeat(12000) + '\r\n+完毕';
-  store.run("INSERT INTO file_snapshots VALUES('snap',?,'t',?,1,'','hash',NULL,NULL,1,0,?,0,?)", id, path, diff, new Date().toISOString());
+  store.run("INSERT INTO file_snapshots VALUES('snap',?,'t',?,1,'','hash',NULL,NULL,1,0,?,0,?,NULL)", id, path, diff, new Date().toISOString());
   const params = { source: 'file_snapshot', path };
   assert.equal(count(), 0);
   const { pages } = read('diff', 'snap', 0, params);
@@ -178,7 +178,7 @@ test('大工具流式解码保留跨 128 KiB 边界的 UTF-8、反斜杠、引�
 test('大文件差异可拼回原文，复杂 JSON 及多长字段保留标准格式，取消时不留下分块', t => {
   const { store, id, other, read, count } = fixture(t);
   const text = '+a\r\n'.repeat(32767) + '+b🌱' + 'x'.repeat(20000) + '\r\n+新行🌱\n'.repeat(180000) + '+结束';
-  store.run("INSERT INTO file_snapshots VALUES('big',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?)",
+  store.run("INSERT INTO file_snapshots VALUES('big',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?,NULL)",
     id, text, new Date().toISOString());
   const params = { source: 'file_snapshot', path: 'file.ts' };
   assert.ok(largeText(store, id, params.source, 'big', params.path));
@@ -337,7 +337,7 @@ test('无缓存直达末页保留转义、代理对和命令尾注，精确结�
 test('大差异末尾片段按行截取，取消后释放游标，末页定位不写缓存', t => {
   const { store, id, read, count } = fixture(t);
   const diff = '+日志🌱\r\n'.repeat(260000) + '-END\r\n';
-  store.run("INSERT INTO file_snapshots VALUES('tail',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?)", id, diff, new Date().toISOString());
+  store.run("INSERT INTO file_snapshots VALUES('tail',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?,NULL)", id, diff, new Date().toISOString());
   const params = { source: 'file_snapshot', path: 'file.ts' };
   const get = show => artifactPage(store, id, 'diff', 'tail', new URLSearchParams({ ...params, page: 'last' }), undefined, show);
   assert.throws(() => get(() => { throw new Error('abort'); }), /abort/);
@@ -401,7 +401,7 @@ test('后台索引提交和新消息不影响末页回翻，替换同名快照�
     writer.append(id, 'assistant', 'assistant_message', { content: '消息' });
     assert.ok(read('output', owner, pages - 2).text.includes('构建通过'));
     assert.equal(count(), 0);
-    const replace = end => writer.run("INSERT OR REPLACE INTO file_snapshots VALUES('big',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?)",
+    const replace = end => writer.run("INSERT OR REPLACE INTO file_snapshots VALUES('big',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?,NULL)",
       id, '+line\n'.repeat(400000) + end, new Date().toISOString());
     const params = { source: 'file_snapshot', path: 'file.ts' };
     replace('before');
@@ -418,7 +418,7 @@ test('长行差异回翻跨过环形缓冲区边界，已覆盖的页按字节�
   const capacity = 2 * 1024 * 1024;
   const short = '+\n'.repeat(160);
   const text = short + 'x'.repeat(capacity - short.length - 1) + '🌱' + 'z'.repeat(50 * 16384);
-  store.run("INSERT INTO file_snapshots VALUES('wrap',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?)", id, text, new Date().toISOString());
+  store.run("INSERT INTO file_snapshots VALUES('wrap',?,'t','file.ts',1,'','hash',NULL,NULL,1,0,?,0,?,NULL)", id, text, new Date().toISOString());
   const params = { source: 'file_snapshot', path: 'file.ts' };
   const last = read('diff', 'wrap', 'last', params);
   assert.ok(last.pages < 256);
@@ -437,7 +437,7 @@ test('远页重放使用有界 LRU 缓存，重复回看不重新打开读取游
   const { store, id, read } = fixture(t);
   const lines = Array.from({ length: 120000 }, (_, i) =>
     `+page cache line ${String(i).padStart(6, '0')} abcdefghijklmnopqrstuvwxyz\n`);
-  store.run("INSERT INTO file_snapshots VALUES('cache',?,'t','cache.ts',1,'','hash',NULL,NULL,1,0,?,0,?)",
+  store.run("INSERT INTO file_snapshots VALUES('cache',?,'t','cache.ts',1,'','hash',NULL,NULL,1,0,?,0,?,NULL)",
     id, lines.join(''), new Date().toISOString());
   const params = { source: 'file_snapshot', path: 'cache.ts' };
   const { pages } = read('diff', 'cache', 'last', params);

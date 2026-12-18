@@ -35,7 +35,7 @@ function seed() {
     }
     for (let i = 0; i < 2; i++) {
       db.run(`INSERT INTO file_snapshots SELECT ?,?,'t','file.ts',1,'','hash',NULL,NULL,1000001,0,
-        ${lines} || ?,0,?`,
+        ${lines} || ?,0,?,NULL`,
         'snap' + i, id, '+' + label(i), '+END-' + i, new Date().toISOString());
       requests.push({ kind: 'diff', id: 'snap' + i, query: '&source=file_snapshot&path=file.ts', end: '+END-' + i });
     }

@@ -14,7 +14,7 @@ function duration(ms: number) {
   return sec < 60 ? sec + " 秒" : Math.floor(sec / 60) + " 分 " + sec % 60 + " 秒";
 }
 
-export function UsageBadge({ turnId }: { turnId: string }) {
+export function UsageBadge({ turnId, stopping: stopRequested = false }: { turnId: string; stopping?: boolean }) {
   const row = useContext(UsageContext).get(turnId);
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
@@ -22,16 +22,32 @@ export function UsageBadge({ turnId }: { turnId: string }) {
     if (open) dialog.current?.showModal();
   }, [open]);
   const [now, setNow] = useState(Date.now);
-  const live = row?.running && !row.waiting;
+  const [stopElapsed, setStopElapsed] = useState<number | null>(null);
+  const stopping = Boolean(row?.stopping || stopRequested);
+  const live = row?.running && !row.waiting && !stopping;
   useEffect(() => {
     if (!live) return;
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [live]);
+  useEffect(() => {
+    if (!row) return;
+    if (!stopping) {
+      setStopElapsed(null);
+    } else if (row.stopping) {
+      setStopElapsed(row.elapsedMs);
+    } else {
+      setStopElapsed(current => current ?? row.elapsedMs + Math.max(0, Date.now() - row.receivedAt));
+    }
+  }, [row, row?.elapsedMs, row?.receivedAt, row?.stopping, stopping]);
   if (!row) return null;
   const total = row.inputTokens + row.outputTokens;
-  const elapsed = row.elapsedMs + (live ? Math.max(0, now - row.receivedAt) : 0);
-  const tokens = total ? total.toLocaleString() + " tok" : row.running ? "统计中" : row.partialCalls ? "用量未上报" : "0 tok";
+  const elapsed = row.stopping
+    ? row.elapsedMs
+    : stopping || stopElapsed !== null
+      ? stopElapsed ?? row.elapsedMs
+      : row.elapsedMs + (live ? Math.max(0, now - row.receivedAt) : 0);
+  const tokens = stopping ? "正在停止" : total ? total.toLocaleString() + " tok" : row.running ? "统计中" : row.partialCalls ? "用量未上报" : "0 tok";
   return (
     <>
       <button type="button" className="usage-badge" title="查看本任务的用量"
@@ -47,7 +63,7 @@ export function UsageBadge({ turnId }: { turnId: string }) {
           </header>
           <div className="usage-metrics">
             <div>已记录 Token<strong>{total.toLocaleString()}</strong></div>
-            <div>执行耗时<strong>{duration(elapsed)}</strong></div>
+            <div>{stopping ? "已冻结执行耗时" : "执行耗时"}<strong>{duration(elapsed)}</strong></div>
           </div>
           <table>
             <thead><tr><th>来源</th><th>调用</th><th>输入</th><th>输出</th></tr></thead>

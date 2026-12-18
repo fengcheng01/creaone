@@ -1523,6 +1523,8 @@ export interface TaskUsage extends Turn, UsageTotals {
   sources: Partial<Record<UsageSource, UsageTotals>>;
   elapsedMs: number;
   running: boolean;
+  /** 已接受停止请求但仍等待底层任务退出。执行耗时会在停止请求时冻结。 */
+  stopping?: boolean;
   waiting: boolean;
   /** 旧版本预算字段，仅用于读取已有记录；新任务固定为 0。 */
   tokenLimit: number;

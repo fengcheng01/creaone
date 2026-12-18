@@ -1083,6 +1083,7 @@ export class SessionRouter {
   async abort(id: string) {
     const turn = this.active.get(id);
     const aborted = Boolean(turn && !turn.controller.signal.aborted) || Boolean(this.orchestrator?.hasActiveTasks(id));
+    if (turn && !turn.controller.signal.aborted) this.native.loop.usage?.markStopping(id, turn.turnId);
     turn?.controller.abort();
     await this.orchestrator?.abortSessionTasks(id);
     return aborted;
@@ -1098,8 +1099,7 @@ export class SessionRouter {
     const rootPath = this.store.workspace(session.workspaceId).rootPath;
     const targets = this.snapshots.restoreTargets(id, { snapshotId });
     return this.withRestoreLock(id, rootPath, targets, `snapshot:${snapshotId}`, () => {
-      this.snapshots.revert(snapshotId, force);
-      return { reverted: true, snapshotId };
+      return this.snapshots.revert(snapshotId, force);
     });
   }
 

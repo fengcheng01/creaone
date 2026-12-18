@@ -189,7 +189,7 @@ const schema = /* sql */ `
     turn_id TEXT NOT NULL, file_path TEXT NOT NULL, is_new INTEGER NOT NULL,
     before_hash TEXT NOT NULL, after_hash TEXT NOT NULL, snapshot_path TEXT,
     mode INTEGER, additions INTEGER NOT NULL, deletions INTEGER NOT NULL,
-    diff_text TEXT NOT NULL, reverted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+    diff_text TEXT NOT NULL, reverted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, after_mode INTEGER
   );
   CREATE INDEX IF NOT EXISTS snapshots_session ON file_snapshots(session_id, turn_id);
   CREATE TABLE IF NOT EXISTS memories (
@@ -457,6 +457,7 @@ export function migrate(db: DatabaseSync): void {
         GROUP BY session_id,source,owner_id,path`);
     }
     const now = new Date().toISOString();
+    addMissingColumns(db, 'file_snapshots', { after_mode: 'INTEGER' });
     addMissingColumns(db, 'sessions', {
       permission_mode: "TEXT NOT NULL DEFAULT 'standard'",
       compacted_before_seq: 'INTEGER NOT NULL DEFAULT 0', stats_json: "TEXT NOT NULL DEFAULT '{}'",

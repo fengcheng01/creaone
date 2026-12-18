@@ -112,11 +112,11 @@ test('产物清单被截断时，裸文件名在工作线程查找且不阻塞�
   }
 
   const insert = store.db.prepare(`INSERT INTO file_snapshots
-    (id,session_id,turn_id,file_path,is_new,before_hash,after_hash,snapshot_path,mode,additions,deletions,diff_text,reverted,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    (id,session_id,turn_id,file_path,is_new,before_hash,after_hash,snapshot_path,mode,additions,deletions,diff_text,reverted,created_at,after_mode)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   const add = (index, path) => insert.run(
     `limited-${index}`, id, 'limited', path, 1, '', '', null, null, 0, 0, '', 0,
-    new Date(1_700_000_000_000 + index).toISOString(),
+    new Date(1_700_000_000_000 + index).toISOString(), null,
   );
   store.transaction(() => {
     add(0, join('two', 'report.txt'));

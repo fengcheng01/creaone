@@ -6,6 +6,7 @@ import {
   queueItemMeta,
   queueItemTitle,
   queueMessageInstruction,
+  resolveOutgoingMessageMode,
 } from "../src/utils/messageQueue.ts";
 
 test("队列同时识别普通消息与编排任务，并展示模式、附件和暂停状态", () => {
@@ -41,4 +42,31 @@ test("本轮引导只匹配消息项，编排任务不会被误当成本轮补�
     { id: "w1", kind: "workflow", workflow: { prompt: "审测" } },
     instruction,
   ]), instruction);
+});
+
+test("暂停队列不会再劫持空闲会话的新消息，并明确提供仅发送当前消息的模式", () => {
+  assert.equal(resolveOutgoingMessageMode({
+    isStreaming: false,
+    hasActiveWorkflow: false,
+    queueItems: 2,
+    queuePaused: true,
+  }), "direct-preserve-queue");
+  assert.equal(resolveOutgoingMessageMode({
+    isStreaming: false,
+    hasActiveWorkflow: false,
+    queueItems: 2,
+    queuePaused: false,
+  }), "queued");
+  assert.equal(resolveOutgoingMessageMode({
+    isStreaming: true,
+    hasActiveWorkflow: false,
+    queueItems: 2,
+    queuePaused: true,
+  }), "queued");
+  assert.equal(resolveOutgoingMessageMode({
+    isStreaming: false,
+    hasActiveWorkflow: false,
+    queueItems: 0,
+    queuePaused: false,
+  }), "direct");
 });

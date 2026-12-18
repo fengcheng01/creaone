@@ -53,6 +53,7 @@ import { AnswerProse, MarkdownRenderer } from "./MarkdownRenderer";
 import { WorkflowRunCard } from "./WorkflowRunCard";
 import { parseCodeQuoteReference } from "../utils/codeQuote";
 import { appendMessageQuote } from "../utils/messageQuote";
+import { resolveOutgoingMessageMode } from "../utils/messageQueue";
 import {
   FILE_INPUT_ACCEPT,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -998,6 +999,7 @@ const AssistantMessageCard: React.FC<{
   tasks: AgentTaskRecord[];
   taskProgressMap: Record<string, AgentTaskProgressMeta>;
   streamingBusy: boolean;
+  stopping: boolean;
   onDraftRecovery?: (text: string) => void;
   onContinueSteps: () => void;
   onLinkError: (msg: string) => void;
@@ -1014,6 +1016,7 @@ const AssistantMessageCard: React.FC<{
   tasks,
   taskProgressMap,
   streamingBusy,
+  stopping,
   onDraftRecovery,
   onContinueSteps,
   onLinkError,
@@ -1049,8 +1052,8 @@ const AssistantMessageCard: React.FC<{
   const StateIcon = trace?.state === "running" ? LoaderCircle : trace?.state === "waiting" ? ShieldAlert
     : trace?.state === "error" ? CircleAlert : trace?.state === "interrupted" ? CirclePause : CircleCheck;
   const { progress, answer } = useMemo(() => splitAssistantOutput(entry), [entry]);
-  const thinking = entry.isStreaming && !entry.content && !trace && !waiting;
-  const showActivity = entry.isStreaming && !waiting && trace?.state !== "running" && !(thinking && entry.reasoning);
+  const thinking = entry.isStreaming && !stopping && !entry.content && !trace && !waiting;
+  const showActivity = stopping || (entry.isStreaming && !waiting && trace?.state !== "running" && !(thinking && entry.reasoning));
   const resolvedApprovalsSummary = useMemo(
     () => formatResolvedApprovalsSummary(resolvedApprovals, resolvedCounts),
     [resolvedApprovals, resolvedCounts]
@@ -1290,11 +1293,11 @@ const AssistantMessageCard: React.FC<{
 
         {/* 正文文本渲染（全功能 GFM Markdown） */}
         {answer && (
-          <AnswerProse content={answer} streaming={entry.isStreaming} onLinkError={onLinkError} onQuote={onQuoteReply} />
+          <AnswerProse content={answer} streaming={entry.isStreaming && !stopping} onLinkError={onLinkError} onQuote={onQuoteReply} />
         )}
 
         {showActivity && (
-          <LiveActivity label={entry.content ? "正在生成回复" : "思考中"} />
+          <LiveActivity label={stopping ? "正在停止，等待当前操作收尾" : entry.content ? "正在生成回复" : "思考中"} />
         )}
 
         {/* 兼容旧记录中的安全步数提示与一键继续 */}
@@ -1384,6 +1387,7 @@ export const ChatStage: React.FC = () => {
     loadEarlier,
     loadingSessionData,
     isStreaming,
+    isStopping,
     streamingTurnId,
     sessionStats: reportedStats,
     compactingSession,
@@ -2221,12 +2225,21 @@ export const ChatStage: React.FC = () => {
     }
   };
 
-  const shouldQueue = isStreaming || !!messageQueue?.items.length || hasActiveWorkflow;
+  const outgoingMessageMode = resolveOutgoingMessageMode({
+    isStreaming,
+    hasActiveWorkflow,
+    queueItems: messageQueue?.items.length ?? 0,
+    queuePaused: Boolean(messageQueue?.paused)
+  });
+  const shouldQueue = outgoingMessageMode === "queued";
+  const preservePausedQueue = outgoingMessageMode === "direct-preserve-queue" &&
+    !orchestrateBarOpen && !parseOrchestrateCommand(inputText).matched;
   const steeringSupported = activeHarnessInfo.capabilities.supportsSteering === true;
   const guidanceReady =
     runtimeStatus === "online" &&
     !loadingSessionData &&
     isStreaming &&
+    !isStopping &&
     Boolean(streamingTurnId) &&
     !hasActiveWorkflow &&
     !orchestrateBarOpen &&
@@ -2311,6 +2324,9 @@ export const ChatStage: React.FC = () => {
     setSlashSubView(null);
     setSlashDismissed(false);
     const ok = await sendMessage(content, { restoreTextOnFailure: true, queue: shouldQueue });
+    if (ok && preservePausedQueue) {
+      pushToast("已单独发送这条，原暂停队列保持不变", "info");
+    }
     if (!ok && visibleSession.current === activeDraftSessionId) {
       // 发送失败时恢复编辑上下文（文本草稿已由 sendMessage 按捕获/迁移后的会话键精准回滚）
       setEditingMessageMeta(prevEditingMeta);
@@ -2397,7 +2413,7 @@ export const ChatStage: React.FC = () => {
     // 中文输入法组合输入态期间不拦截键盘导航与回车
     if (e.nativeEvent.isComposing) return;
 
-    if (e.altKey && e.key === "Enter" && !e.shiftKey && isStreaming) {
+    if (e.altKey && e.key === "Enter" && !e.shiftKey && isStreaming && !isStopping) {
       e.preventDefault();
       void handleGuide();
       return;
@@ -2667,6 +2683,7 @@ export const ChatStage: React.FC = () => {
           tasks={entry.turnId ? (tasksByTurnId.get(entry.turnId) ?? EMPTY_TASKS) : EMPTY_TASKS}
           taskProgressMap={taskProgressMap}
           streamingBusy={isStreaming || sending}
+          stopping={isStopping && entry.turnId === streamingTurnId}
           onDraftRecovery={entry === latestMessage && !sourceCall && !isStreaming && !sending && !editingMessageMeta &&
             !orchestrateBarOpen && !pendingApprovals.length && !loadingSessionData ? handleDraftRecovery : undefined}
           onContinueSteps={handleContinueRemainingSteps}
@@ -2797,7 +2814,7 @@ export const ChatStage: React.FC = () => {
         )}
 
         {isStreaming && !pendingApprovals.length && !chatEntries.some(e => e.role === "assistant" && e.isStreaming) && (
-          <div className="msg-row"><LiveActivity label="正在执行" /></div>
+          <div className="msg-row"><LiveActivity label={isStopping ? "正在停止，等待当前操作收尾" : "正在执行"} /></div>
         )}
       </div>
 
@@ -3947,7 +3964,7 @@ export const ChatStage: React.FC = () => {
                 )}
               </div>
 
-              {isStreaming && steeringSupported && !hasActiveWorkflow && (
+              {isStreaming && !isStopping && steeringSupported && !hasActiveWorkflow && (
                 <button
                   type="button"
                   className="guide-btn"
@@ -3965,16 +3982,18 @@ export const ChatStage: React.FC = () => {
                 </button>
               )}
               {isStreaming && (
-                <button type="button" className="stop-btn" onClick={() => void abortGeneration()}>
-                  <Square size={12} fill="currentColor" /> 停止
+                <button type="button" className="stop-btn" disabled={isStopping} onClick={() => void abortGeneration()}>
+                  {isStopping
+                    ? <LoaderCircle className="spin" size={13} />
+                    : <Square size={12} fill="currentColor" />} {isStopping ? "正在停止" : "停止"}
                 </button>
               )}
               {(!isStreaming || (shouldQueue && (inputText.trim() || hasAttachments))) && (
                 <button
                   type="button"
                   className="send-btn"
-                  aria-label={shouldQueue ? "加入队列" : orchestrateBarOpen ? "发起编排" : "发送"}
-                  title={shouldQueue ? "加入队列 (Enter)" : orchestrateBarOpen ? "发起编排" : "发送 (Enter)"}
+                  aria-label={shouldQueue ? "加入队列" : preservePausedQueue ? "仅发送这条，不恢复队列" : orchestrateBarOpen ? "发起编排" : "发送"}
+                  title={shouldQueue ? "加入队列 (Enter)" : preservePausedQueue ? "仅发送这条，原暂停队列保持不变 (Enter)" : orchestrateBarOpen ? "发起编排" : "发送 (Enter)"}
                   disabled={
                     runtimeStatus !== "online" ||
                     loadingSessionData ||
@@ -3994,6 +4013,7 @@ export const ChatStage: React.FC = () => {
                       : sending
                         ? "发送中…"
                         : shouldQueue ? <ListPlus size={18} />
+                        : preservePausedQueue ? "仅发送这条"
                         : orchestrateBarOpen
                           ? "发起编排"
                           : <ArrowUp size={19} strokeWidth={2.4} />}

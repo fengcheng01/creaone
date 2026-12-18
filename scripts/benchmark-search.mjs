@@ -34,7 +34,7 @@ function seed() {
       if (i === 87) target = id;
     }
     const tool = store.append(target, 'tool', 'tool_result', { output: 'hello world\n'.repeat(700000) + 'END' });
-    store.run("INSERT INTO file_snapshots VALUES('snap',?,'turn','a.ts',1,'','test',NULL,NULL,400001,0,?,0,?)",
+    store.run("INSERT INTO file_snapshots VALUES('snap',?,'turn','a.ts',1,'','test',NULL,NULL,400001,0,?,0,?,NULL)",
       target, '+another line of code\n'.repeat(400000) + '+END', new Date().toISOString());
     return { target, tool };
   } finally { store.close(); }
