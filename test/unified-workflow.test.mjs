@@ -87,6 +87,27 @@ function adapter(id, state) {
       state.calls.push({ role, modelId: request.modelId ?? '' });
       callbacks.bind(id + '-' + state.calls.length);
       callbacks.delivered?.();
+      // 模拟 Worker 在自己的工作树里运行已获批的验证命令；split 模板下前端、后端各跑一次。
+      const runValidationGrants = async (tag) => {
+        for (const grant of request.worker?.validationGrants ?? []) {
+          const outcomes = state.validationOutcomes[grant.actionId];
+          if (!outcomes?.length || !grant.command) continue;
+          for (let index = 0; outcomes.length; index += 1) {
+            const status = outcomes.shift();
+            const callId = `validation-${state.calls.length}-${tag}-${grant.actionId}-${index}`;
+            const allowed = await callbacks.approve({
+              callId, toolName: 'run_shell', commandOrPath: grant.command, riskLevel: 'L3',
+            }, request.signal);
+            if (!allowed) continue;
+            callbacks.emit('tool_result', {
+              callId, toolName: 'run_shell', ok: status === 'passed',
+              output: { exitCode: status === 'passed' ? 0 : 1 },
+              summary: status === 'passed' ? '项目验证命令执行通过' : '项目验证命令执行失败',
+              durationMs: 1,
+            });
+          }
+        }
+      };
       if (role === 'planner') {
         callbacks.emit('text_delta', { delta: plan });
         return;
@@ -99,11 +120,13 @@ function adapter(id, state) {
       }
       if (role === 'frontend') {
         writeFileSync(join(request.cwd, 'frontend.txt'), 'frontend worker\n');
+        await runValidationGrants('fe');
         callbacks.emit('text_delta', { delta: '前端实现已完成。' });
         return;
       }
       if (role === 'backend') {
         writeFileSync(join(request.cwd, 'backend.txt'), 'backend worker\n');
+        await runValidationGrants('be');
         callbacks.emit('text_delta', { delta: '后端实现已完成。' });
         return;
       }
@@ -120,24 +143,7 @@ function adapter(id, state) {
       }
       writeFileSync(join(request.cwd, 'backend.txt'), `backend implementation ${attempt + 1}\n`);
       if (state.writeFrontend) writeFileSync(join(request.cwd, 'frontend.txt'), `frontend implementation ${attempt + 1}\n`);
-      for (const grant of request.worker?.validationGrants ?? []) {
-        const outcomes = state.validationOutcomes[grant.actionId];
-        if (!outcomes?.length || !grant.command) continue;
-        for (let index = 0; outcomes.length; index += 1) {
-          const status = outcomes.shift();
-          const callId = `validation-${state.calls.length}-${attempt + 1}-${grant.actionId}-${index}`;
-          const allowed = await callbacks.approve({
-            callId, toolName: 'run_shell', commandOrPath: grant.command, riskLevel: 'L3',
-          }, request.signal);
-          if (!allowed) continue;
-          callbacks.emit('tool_result', {
-            callId, toolName: 'run_shell', ok: status === 'passed',
-            output: { exitCode: status === 'passed' ? 0 : 1 },
-            summary: status === 'passed' ? '项目验证命令执行通过' : '项目验证命令执行失败',
-            durationMs: 1,
-          });
-        }
-      }
+      await runValidationGrants(`impl-${attempt + 1}`);
       // 模拟“测试通过后又改了文件”：收尾前再写一次，被测内容与最终交付内容就不一致了。
       if (state.writeAfterValidation) {
         writeFileSync(join(request.cwd, 'post-validation.txt'), 'changed after validation\n');
@@ -164,6 +170,8 @@ async function fixture(t, configure = {}) {
     holdFirstImplementation: configure.holdFirstImplementation ?? false,
     maxReviewRounds: configure.maxReviewRounds ?? 3,
     useWorktree: configure.useWorktree ?? false,
+    mergedValidationExitCode: configure.mergedValidationExitCode ?? 0,
+    projectExecutionCount: 0,
     validationOutcomes: Object.fromEntries(
       Object.entries(configure.validationOutcomes ?? {}).map(([id, values]) => [id, [...values]]),
     ),
@@ -174,11 +182,20 @@ async function fixture(t, configure = {}) {
     adapter('test-review', state),
   ];
   let runtime;
+  // 合并候选复验用的可控执行器：不真正 spawn 进程，直接返回配置的退出码。
+  const fakeProjectActionExecutor = async () => {
+    state.projectExecutionCount += 1;
+    return {
+      stdout: '', stderr: '', combinedOutput: '', exitCode: state.mergedValidationExitCode,
+      timedOut: false, truncated: false, treeTerminated: true,
+    };
+  };
   const start = async () => {
     runtime = await startRuntime({
       host: createKeychain(),
       home: join(home, 'data'),
       externalHarnesses: adapters,
+      ...(configure.fakeProjectExecutor ? { projectActionExecutor: fakeProjectActionExecutor } : {}),
     });
   };
   t.after(async () => {
@@ -469,6 +486,57 @@ test('必需测试通过后 Worker 又改文件，验证已过期且不能交付
   assert.equal(evidence.state, 'blocked');
   assert.equal(evidence.validations[0].state, 'expired');
   assert.ok(evidence.blockers.some(item => /验证已过期/u.test(item)));
+});
+
+test('前后端分开跑时，合并候选上的必需测试失败不能被单工作树的通过结果放行', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, {
+    standard: true,
+    useWorktree: true,
+    writeFrontend: true,
+    requirePlanApproval: true,
+    validationOutcomes: { npm_test: ['passed', 'passed'] },
+    fakeProjectExecutor: true,
+    mergedValidationExitCode: 1,
+  });
+  commitPackageManifest(f.root, 'node -e "process.exit(1)"');
+  const started = await f.launch('前后端分开实现，合并后再复验必需测试');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_test'],
+  });
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.match(finished.errorMessage, /必需验证「测试（npm run test）」未通过/u);
+  // 合并候选确实执行过复验
+  assert.ok(f.state.projectExecutionCount >= 1);
+  // 工作树里的通过结果不能替代合并候选上的失败结果
+  const evidence = workflowDeliveryEvidence(finished);
+  assert.equal(evidence.state, 'blocked');
+  assert.equal(evidence.validations[0].state, 'failed');
+});
+
+test('前后端分开跑时，必需测试在合并候选上通过才交付', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, {
+    standard: true,
+    useWorktree: true,
+    writeFrontend: true,
+    requirePlanApproval: true,
+    validationOutcomes: { npm_test: ['passed', 'passed'] },
+    fakeProjectExecutor: true,
+    mergedValidationExitCode: 0,
+  });
+  commitPackageManifest(f.root, 'node -e "process.exit(0)"');
+  const started = await f.launch('前后端分开实现，合并后复验通过');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_test'],
+  });
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'completed', JSON.stringify(finished));
+  assert.ok(f.state.projectExecutionCount >= 1);
+  assert.equal(workflowDeliveryEvidence(finished).state, 'ready');
 });
 
 test('手动选择旧模板后仍按前后端两个节点执行', { timeout: 30_000 }, async t => {

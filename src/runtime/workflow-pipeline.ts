@@ -14,7 +14,7 @@ import type {
   WorkflowRun, WorkflowRunMode, WorkflowRunStatus, WorkflowStageRecord, WorkflowStageReviewResult, WorkflowStartInput,
   WorkflowStageHandoff, WorkflowStageReuseDependency,
   WorkflowTraceEntry, WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, WorkflowAttachmentRef,
-  WorkflowValidationResult,
+  WorkflowValidationResult, ProjectActionId,
 } from '../shared/contract.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
 import {
@@ -38,7 +38,8 @@ import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts'
 import type { IslandBridge } from './island-bridge.ts';
 import { SessionTitleService } from './session-title.ts';
 import { deliverWorkflowChatResult, recoverWorkflowChatDeliveries } from './workflow-chat-delivery.ts';
-import { isNpmProjectAction, projectActionPresets } from '../tools/project-actions.ts';
+import { executeProjectAction, isNpmProjectAction, projectActionPresets } from '../tools/project-actions.ts';
+import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { createValidationGrants } from './validation-grant.ts';
 import type { WorkerValidationGrant } from './worker-approval.ts';
 import { ModelRouteChangedError } from './shared-model-router.ts';
@@ -108,6 +109,18 @@ async function readFilePrefix(target: string, size: number, limit = 8_192) {
 
 function workspaceFingerprintsEqual(left?: WorkflowWorkspaceFingerprint, right?: WorkflowWorkspaceFingerprint) {
   return Boolean(left && right && left.digest === right.digest && left.files === right.files && left.bytes === right.bytes);
+}
+
+/** 合并候选复验时的执行顺序：先装依赖，再构建、测试与编译。 */
+function validationActionOrder(actionId: ProjectActionId) {
+  switch (actionId) {
+    case 'npm_ci': return 0;
+    case 'npm_build': return 1;
+    case 'npm_test': return 2;
+    case 'compile': return 3;
+    case 'test_class': return 4;
+    default: return 5;
+  }
 }
 
 async function captureChangedFileFingerprint(
@@ -776,6 +789,8 @@ interface Options {
   /** 跨引擎统一的会话标题自动总结服务（缺省时自建降级实例） */
   titles?: SessionTitleService;
   sharedModels?: SharedModelRouter;
+  /** 在合并候选上复验必需动作时使用的进程执行器；缺省走真实进程。 */
+  projectActionExecutor?: ProjectActionExecutor;
   assertSessionIdle(sessionId: string, ignoreQueue?: boolean): void;
   /** 一次由队列自动推进的编排真正进入终态后通知队列。 */
   onSettled?(sessionId: string, status: WorkflowRunStatus): void;
@@ -2449,6 +2464,8 @@ export class WorkflowPipelineEngine {
         });
       }
       let mergedCount = 0;
+      const mergedFiles: string[] = [];
+      const mergedStageIds: string[] = [];
       for (const task of mergeTasks) {
         execution.controller.signal.throwIfAborted();
         let merged;
@@ -2488,6 +2505,8 @@ export class WorkflowPipelineEngine {
           this.updateStage(execution, stage.id, refreshCompletedStageEvidence({
             ...stage, changeApplied: true, fileFingerprints,
           }));
+          mergedStageIds.push(stage.id);
+          mergedFiles.push(...merged.mergedFiles);
         }
       }
       if (mergeTasks.length) {
@@ -2497,6 +2516,13 @@ export class WorkflowPipelineEngine {
           mergeTotal: mergeTasks.length,
           mergeFinishedAt: now(),
         });
+        // 前后端分开跑时，单个 Worktree 的验证并不等于合并后的交付版本：
+        // 多个 Worktree 一起合入后，必需验证必须在合并候选上重新执行。
+        const requiredActions = execution.run.planApproval?.validationActions ?? [];
+        if (!isUnifiedWorkflow(execution.run.graphSnapshot) &&
+            requiredActions.length > 0 && mergedFiles.length && mergedStageIds.length) {
+          await this.revalidateMergedCandidate(execution, mergedFiles, mergedStageIds);
+        }
       }
     }
     if (succeeded > 0 && completedMergeTasks === 0) {
@@ -2505,6 +2531,60 @@ export class WorkflowPipelineEngine {
     }
     // 所有参与角色均未成功产出时，直接以首个错误判定失败，避免「实现全失败却被审测放行」而误报完成。
     if (succeeded === 0 && failures.length > 0) throw failures[0];
+  }
+
+  /**
+   * 在合并后的交付候选上重新执行必需验证。前后端分开的工作树合并后，
+   * 单个工作树里的通过结果不能代表合并结果，必须在真实合并内容上复验。
+   * 结果绑定到合并改动文件的内容摘要，测试通过后又改动这些文件会被判为过期。
+   */
+  private async revalidateMergedCandidate(
+    execution: Execution, changedFiles: string[], stageIds: string[],
+  ) {
+    const run = execution.run;
+    const actions = [...new Set(run.planApproval?.validationActions ?? [])]
+      .sort((left, right) => validationActionOrder(left) - validationActionOrder(right));
+    if (!actions.length) return;
+    const rootPath = this.store.workspace(run.workspaceId).rootPath;
+    if (!rootPath) return;
+    const config = this.store.getWorkspaceProjectActions(run.workspaceId);
+    const uniqueFiles = [...new Set(changedFiles)];
+    const before = await captureChangedFileFingerprint(rootPath, uniqueFiles);
+    const testedContentDigest = before.fingerprint?.digest;
+    const results: WorkflowValidationResult[] = [];
+    for (const actionId of actions) {
+      execution.controller.signal.throwIfAborted();
+      const output = await executeProjectAction(
+        actionId, config, rootPath, execution.controller.signal, this.options.projectActionExecutor);
+      execution.controller.signal.throwIfAborted();
+      results.push({
+        actionId, status: output.status, summary: output.summary,
+        exitCode: output.exitCode ?? null,
+        ...(testedContentDigest ? { testedContentDigest } : {}),
+        executedAt: output.executedAt, recordedAt: now(),
+      });
+    }
+    const after = await captureChangedFileFingerprint(rootPath, uniqueFiles);
+    const finalContentDigest = after.fingerprint?.digest;
+    if (finalContentDigest) for (const result of results) result.finalContentDigest = finalContentDigest;
+    // 合并候选上的结果才是交付依据：先移除本轮这些动作在单工作树里的旧结果，
+    // 否则“工作树通过 + 合并失败”会被并列记录，无法明确交付判定。
+    const revalidated = new Set(actions);
+    for (const stageId of stageIds) {
+      const stage = execution.run.stages.find(item => item.id === stageId);
+      const existing = stage?.validationResults;
+      if (!existing?.length) continue;
+      const remaining = existing.filter(item => !revalidated.has(item.actionId));
+      if (remaining.length !== existing.length) this.updateStage(execution, stageId, { validationResults: remaining });
+    }
+    const target = [...stageIds].reverse()
+      .map(id => execution.run.stages.find(stage => stage.id === id))
+      .find((stage): stage is WorkflowStageRecord => Boolean(stage));
+    if (!target) return;
+    const existing = target.validationResults ?? [];
+    this.updateStage(execution, target.id, {
+      validationResults: [...existing, ...results].slice(-24),
+    });
   }
 
   private planContext(run: WorkflowRun) {
