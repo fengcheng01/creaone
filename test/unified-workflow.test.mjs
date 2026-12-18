@@ -190,8 +190,14 @@ async function fixture(t, configure = {}) {
   ];
   let runtime;
   // 合并候选复验用的可控执行器：不真正 spawn 进程，直接返回配置的退出码。
-  const fakeProjectActionExecutor = async () => {
+  const fakeProjectActionExecutor = async (executable, args, cwd) => {
     state.projectExecutionCount += 1;
+    // 模拟“前一项命令耗时期间配置被改”：第一条 npm 命令执行到一半时改写 package.json。
+    if (configure.fakeMutatePackageOnBuild && Array.isArray(args) && args.includes('build')) {
+      writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+        scripts: { build: 'node -e "process.exit(0)"', test: 'node -e "process.exit(1)" /* changed mid-run */' },
+      }));
+    }
     return {
       stdout: '', stderr: '', combinedOutput: '', exitCode: state.mergedValidationExitCode,
       timedOut: false, truncated: false, treeTerminated: true,
@@ -569,6 +575,36 @@ test('合并复验沿用原审批：审批后 npm 脚本变化会暂停并要求
   assert.match(finished.errorMessage, /package\.json 脚本或本机 Node\/npm 已变化/u);
   // 不能用新配置直接执行：复验在启动命令前就被拦下
   assert.equal(f.state.projectExecutionCount, 0);
+});
+
+test('合并复验逐条命令核对：前一项执行期间脚本变化会暂停后续命令并提示重新审批', { timeout: 30_000 }, async t => {
+  const f = await fixture(t, {
+    standard: true,
+    useWorktree: true,
+    writeFrontend: true,
+    requirePlanApproval: true,
+    fakeProjectExecutor: true,
+    fakeMutatePackageOnBuild: true,
+    mergedValidationExitCode: 0,
+  });
+  writeFileSync(join(f.root, 'package.json'), JSON.stringify({
+    scripts: { build: 'node -e "process.exit(0)"', test: 'node -e "process.exit(0)"' },
+  }));
+  execFileSync('git', ['-C', f.root, 'add', 'package.json']);
+  execFileSync('git', ['-C', f.root, '-c', 'user.name=CreaOne Test', '-c', 'user.email=test@example.invalid',
+    'commit', '-m', 'add build/test scripts'], { stdio: 'ignore' });
+  const started = await f.launch('多条必需验证，前一命令期间配置变化');
+  const gate = await f.latestRun(run => run.id === started.id && run.status === 'awaiting_approval');
+  await f.ok('/workflows/' + gate.id + '/approve', 'POST', {
+    decision: 'approve', validationActions: ['npm_build', 'npm_test'],
+  });
+  const finished = await f.latestRun(run => run.id === started.id
+    && ['completed', 'halted', 'failed', 'cancelled'].includes(run.status));
+  assert.equal(finished.status, 'halted', JSON.stringify(finished));
+  assert.match(finished.errorMessage, /重新审批/u);
+  assert.match(finished.errorMessage, /package\.json 脚本或本机 Node\/npm 已变化/u);
+  // 只有第一条命令真正执行了，第二条在启动前就被拦下
+  assert.equal(f.state.projectExecutionCount, 1);
 });
 
 test('手动选择旧模板后仍按前后端两个节点执行', { timeout: 30_000 }, async t => {

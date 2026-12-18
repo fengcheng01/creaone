@@ -2560,38 +2560,45 @@ export class WorkflowPipelineEngine {
     if (!actions.length) return undefined;
     const rootPath = this.store.workspace(run.workspaceId).rootPath;
     if (!rootPath) return undefined;
-    const config = this.store.getWorkspaceProjectActions(run.workspaceId);
     const grants = execution.validationGrants ?? [];
+    const freshConfig = () => this.store.getWorkspaceProjectActions(run.workspaceId);
+    const currentDigest = (actionId: ProjectActionId) => isNpmProjectAction(actionId)
+      ? npmProjectActionContext(actionId, rootPath)?.configurationDigest
+      : validationGrantConfigDigest(freshConfig());
+    const driftReason = (actionId: ProjectActionId) => isNpmProjectAction(actionId)
+      ? 'package.json 脚本或本机 Node/npm 已变化' : 'Maven 或 JDK 配置已变化';
     const reapproval = (actionId: ProjectActionId, reason: string): RunEnd => ({
       status: 'halted', haltReason: 'review_not_passed',
       errorMessage: `必需验证「${validationActionLabels[actionId]}」的授权在审批后不再有效（${reason}），` +
         '合并复验需要重新审批验证动作后再交付。',
     });
-    // 启动命令前先用审批时冻结的快照核对：快照缺失（如恢复后）或当前配置已变化，
-    // 都不能拿新配置直接执行，必须暂停让用户重新确认。
-    for (const actionId of actions) {
-      const grant = grants.find(item => item.actionId === actionId);
-      if (!grant || grant.unavailableReason || !grant.command) {
-        return reapproval(actionId, '未找到审批时冻结的验证快照');
-      }
-      if (isNpmProjectAction(actionId)) {
-        const current = npmProjectActionContext(actionId, rootPath);
-        if (!current || current.configurationDigest !== grant.configurationDigest) {
-          return reapproval(actionId, 'package.json 脚本或本机 Node/npm 已变化');
-        }
-      } else if (validationGrantConfigDigest(config) !== grant.configurationDigest) {
-        return reapproval(actionId, 'Maven 或 JDK 配置已变化');
-      }
-    }
     const uniqueFiles = [...new Set(changedFiles)];
     const before = await captureChangedFileFingerprint(rootPath, uniqueFiles);
     const testedContentDigest = before.fingerprint?.digest;
     const results: WorkflowValidationResult[] = [];
     for (const actionId of actions) {
       execution.controller.signal.throwIfAborted();
+      const grant = grants.find(item => item.actionId === actionId);
+      // 每条命令启动前逐条核对审批快照：快照缺失（如恢复后）或已变化都不能执行。
+      if (!grant || grant.unavailableReason || !grant.command || !grant.configurationDigest) {
+        return reapproval(actionId, '未找到审批时冻结的验证快照');
+      }
+      const expected = grant.configurationDigest;
+      if (currentDigest(actionId) !== expected) return reapproval(actionId, driftReason(actionId));
+      // 交给执行器在真正启动前再核对一次，覆盖前一项耗时较长期间发生的配置变化。
+      let drifted = false;
+      const isCurrent = () => {
+        if (currentDigest(actionId) !== expected) {
+          drifted = true;
+          return false;
+        }
+        return true;
+      };
       const output = await executeProjectAction(
-        actionId, config, rootPath, execution.controller.signal, this.options.projectActionExecutor);
+        actionId, freshConfig(), rootPath, execution.controller.signal, this.options.projectActionExecutor, isCurrent);
       execution.controller.signal.throwIfAborted();
+      // 启动前配置被改（含执行器在执行中途发现的变化）也暂停，不把新配置当结果。
+      if (drifted || currentDigest(actionId) !== expected) return reapproval(actionId, driftReason(actionId));
       results.push({
         actionId, status: output.status, summary: output.summary,
         exitCode: output.exitCode ?? null,
