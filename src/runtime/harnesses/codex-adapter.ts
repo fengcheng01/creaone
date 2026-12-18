@@ -232,6 +232,28 @@ class CodexConnection {
     };
   }
 
+  async readLatestTurn(profileKey: string, externalId: string, signal: AbortSignal) {
+    await this.waitForReady(signal);
+    const read = object(await this.rpc.request('thread/read', {
+      threadId: externalId,
+      includeTurns: false,
+    }, signal, 20_000));
+    const thread = object(read.thread);
+    if (string(thread.id) !== externalId) throw new ApiError(40401, 'Codex 会话不存在或已移动');
+    const latestPage = object(await this.rpc.request('thread/turns/list', {
+      threadId: externalId,
+      limit: 1,
+      sortDirection: 'desc',
+      itemsView: 'full',
+    }, signal, 20_000));
+    const latestTurn = object(Array.isArray(latestPage.data) ? latestPage.data[0] : undefined);
+    return {
+      summary: codexThreadSummary(thread, profileKey),
+      messages: codexTurnMessages(latestTurn && latestTurn.id ? [latestTurn] : [], externalId),
+      sourceRevision: codexSourceRevision(thread, latestTurn),
+    };
+  }
+
   private async workerConfig(cwd: string, signal: AbortSignal) {
     const result = object(await this.rpc.request('config/read', { cwd, includeLayers: false }, signal, 4000));
     const config = object(result.config);
@@ -535,6 +557,23 @@ export class CodexAdapter implements HarnessAdapter {
           if (!(error instanceof ApiError && error.code === 40001 &&
               error.message === '当前引擎不支持该请求')) throw error;
           throw new ApiError(40001, '当前 Codex 版本不支持只读会话历史分页，请升级 Codex 后重试');
+        }
+      },
+      readLatestTurn: async (_config, input, signal) => {
+        const executable = resolveHarnessExecutable('codex', _config);
+        if (!executable) throw new ApiError(40001, '未找到 Codex 程序，无法读取本机会话');
+        const identity = externalProfileIdentity('codex');
+        if (identity.profileKey !== input.profileKey) {
+          throw new ApiError(40901, 'Codex 配置目录已变化，请重新选择来源会话');
+        }
+        try {
+          return await this.usingConnection(executable, nativeConfigRevision(this.id),
+            connection => connection.readLatestTurn(identity.profileKey, input.externalId, signal), { signal });
+        } catch (error) {
+          if (signal.aborted) throw error;
+          if (!(error instanceof ApiError && error.code === 40001 &&
+              error.message === '当前引擎不支持该请求')) throw error;
+          throw new ApiError(40001, '当前 Codex 版本不支持只读会话发现，请升级 Codex 后重试');
         }
       },
     };

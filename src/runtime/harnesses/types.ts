@@ -34,6 +34,19 @@ export interface HarnessExternalSessionSource {
     input: { profileKey: string; externalId: string; cursor?: string; limit: number },
     signal: AbortSignal,
   ): Promise<ExternalSessionReadResult>;
+  /**
+   * 读取原线程最近一轮写入的消息 ID，供续聊完成后登记本会话已处理的消息。
+   * 可选：旧适配器没有该能力时只更新来源版本，不能退回按正文猜测去重。
+   */
+  readLatestTurn?(
+    config: UpdateHarnessConfigInput,
+    input: { profileKey: string; externalId: string },
+    signal: AbortSignal,
+  ): Promise<{
+    summary: ExternalSessionSummary;
+    messages: ExternalSessionMessage[];
+    sourceRevision: string;
+  }>;
 }
 
 export interface HarnessTurnRequest {

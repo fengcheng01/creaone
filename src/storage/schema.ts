@@ -74,6 +74,7 @@ const schema = /* sql */ `
     source_item_id TEXT NOT NULL,
     role TEXT NOT NULL,
     created_at TEXT,
+    origin TEXT NOT NULL DEFAULT 'imported',
     PRIMARY KEY(session_id, source_item_id)
   );
   CREATE TABLE IF NOT EXISTS session_handoff_selections (
@@ -463,6 +464,9 @@ export function migrate(db: DatabaseSync): void {
     addMissingColumns(db, 'session_harness_bindings', {
       receiver_version: 'INTEGER NOT NULL DEFAULT 0',
       route_id: "TEXT NOT NULL DEFAULT ''",
+    });
+    addMissingColumns(db, 'external_session_messages', {
+      origin: "TEXT NOT NULL DEFAULT 'imported'",
     });
     addMissingColumns(db, 'mcp_servers', { last_error: 'TEXT', status: "TEXT NOT NULL DEFAULT 'idle'", updated_at: "TEXT NOT NULL DEFAULT ''" });
     addMissingColumns(db, 'memories', { enabled: 'INTEGER NOT NULL DEFAULT 1', pinned: 'INTEGER NOT NULL DEFAULT 0' });

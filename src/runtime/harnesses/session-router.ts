@@ -32,7 +32,7 @@ import { turnPrompt } from './types.ts';
 import type { HarnessAdapter, HarnessSteer, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest, TurnSignal } from './types.ts';
 import { WorkspaceWriteLock } from '../workspace-write-lock.ts';
 import type { SharedModelRouter, SharedModelLease } from '../shared-model-router.ts';
-import type { ExternalSessionContinuity } from '../external-sessions.ts';
+import type { ExternalSessionCompletedTurn, ExternalSessionContinuity } from '../external-sessions.ts';
 
 const busy = () => new ApiError(40301, '请等待当前会话的轮次或压缩任务完成');
 const orchestrationInstructions = '可通过 creaone-orchestrator 查询可用引擎、并发派单、等待、读取或中止任务，并调用 read_session_history 回查当前会话。' +
@@ -921,6 +921,14 @@ export class SessionRouter {
     const committedStats = delivered ? stats : session.stats;
     const boundary = answerStart && answerStart < text.length ? { answerStart } : {};
     const terminal = { ...scope, stats: committedStats, ...boundary, finishReason: signal.aborted ? 'aborted' as const : 'stop' as const };
+    const completedExternalId = externalId || deliveredExternalId || request.externalSessionId;
+    let completedSource: ExternalSessionCompletedTurn | undefined;
+    if (!failure && !signal.aborted && delivered && completedExternalId && importedHarness) {
+      // 先读取原线程刚写入的消息 ID，再随本地终态同一事务登记；界面看到完成时即可安全同步。
+      completedSource = await this.externalSessionContinuity
+        ?.captureCompletedTurn(sessionId, importedHarness, completedExternalId)
+        .catch(() => undefined);
+    }
     this.store.transaction(() => {
       if (reasoning) this.store.append(sessionId, 'assistant', 'reasoning_delta', { turnId: scope.turnId, delta: reasoning });
       if (text.trim()) this.store.append(sessionId, 'assistant', 'assistant_message', { turnId: scope.turnId, content: text });
@@ -933,16 +941,15 @@ export class SessionRouter {
         if (boundId) synchronize(boundId);
         this.store.markHandoffSelectionsDelivered(sessionId, options.selectedIds, scope.turnId);
       }
+      if (completedSource) {
+        this.store.recordExternalSessionTurn(sessionId, completedSource.messages,
+          completedSource.sourceRevision, completedSource.sourceCwd);
+      }
     });
     this.publish('turn_metrics', { ...scope, stats: committedStats });
     if (failure) this.publish('turn_error', { ...scope, ...failure });
     else this.publish('turn_completed', terminal);
     if (!failure && !signal.aborted) {
-      const completedExternalId = externalId || deliveredExternalId || request.externalSessionId;
-      if (delivered && completedExternalId && importedHarness) {
-        await this.externalSessionContinuity?.recordCompletedTurn(sessionId, importedHarness, completedExternalId)
-          .catch(() => {});
-      }
       // 外部引擎轮次成功完成后异步总结会话标题（默认「新会话」且用户未改名时），失败降级从首条需求提炼。
       const prompt = request.input.content ?? '';
       this.titles.schedule(sessionId, {

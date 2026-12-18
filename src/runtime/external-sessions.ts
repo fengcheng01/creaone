@@ -21,7 +21,17 @@ export interface ExternalSessionContinuity {
     actualCwd: string,
     signal: AbortSignal,
   ): Promise<void>;
-  recordCompletedTurn(sessionId: string, harnessId: ExternalSessionHarness, externalId: string): Promise<void>;
+  captureCompletedTurn(
+    sessionId: string,
+    harnessId: ExternalSessionHarness,
+    externalId: string,
+  ): Promise<ExternalSessionCompletedTurn | undefined>;
+}
+
+export interface ExternalSessionCompletedTurn {
+  messages: ExternalSessionMessage[];
+  sourceRevision: string;
+  sourceCwd?: string;
 }
 
 function canonicalOptional(path: string | undefined) {
@@ -152,9 +162,9 @@ export class ExternalSessions implements ExternalSessionContinuity {
     const combinedSignal = AbortSignal.any([signal, this.signal]);
     let cursor = existing?.importedThrough;
     const known = new Set(existing ? this.store.externalSessionMessageIds(existing.sessionId) : []);
+    const importedIds = existing ? this.store.externalSessionImportedMessageIds(existing.sessionId) : new Set<string>();
     const importedMessages = existing
       ? this.store.externalSessionImportedMessages(existing.sessionId) : new Map();
-    const previousIds = new Set(known);
     let restartedForNewRevision = !cursor;
     const scannedIds = new Set<string>();
     const messages: ExternalSessionMessage[] = [];
@@ -212,7 +222,7 @@ export class ExternalSessions implements ExternalSessionContinuity {
       }
       pages++;
       if (!page.nextCursor && !pageLimited) {
-        if (restartedForNewRevision && [...previousIds].some(id => !scannedIds.has(id))) {
+        if (restartedForNewRevision && [...importedIds].some(id => !scannedIds.has(id))) {
           throw new ApiError(40901, '源会话已删除或截断了已导入历史，已停止续接；请保留本地历史并改从历史交接');
         }
         complete = true;
@@ -254,7 +264,8 @@ export class ExternalSessions implements ExternalSessionContinuity {
         throw new ApiError(40901, '原会话仍在运行，请先关闭原窗口后再继续');
       }
       const workspaceRoot = workspace?.kind === 'coding' && workspace.rootPath
-        ? canonicalOptional(workspace.rootPath) : undefined;
+        ? canonicalOptional(workspace.rootPath)
+        : newWorkspace ? canonicalOptional(newWorkspace.rootPath) : undefined;
       if (!workspaceRoot || workspaceRoot !== canonicalCwd) {
         throw new ApiError(40901, '原会话工作目录与所选工作区不一致，不能继续原线程');
       }
@@ -342,16 +353,30 @@ export class ExternalSessions implements ExternalSessionContinuity {
     }
   }
 
-  async recordCompletedTurn(sessionId: string, harnessId: ExternalSessionHarness, externalId: string) {
+  async captureCompletedTurn(
+    sessionId: string,
+    harnessId: ExternalSessionHarness,
+    externalId: string,
+  ): Promise<ExternalSessionCompletedTurn | undefined> {
     const imported = this.store.externalSessionImport(sessionId);
     if (!imported || !imported.resumeBound || imported.sourceHarness !== harnessId ||
-        imported.sourceExternalId !== externalId) return;
-    const result = await this.source(harnessId).read(this.config(harnessId), {
+        imported.sourceExternalId !== externalId) return undefined;
+    const source = this.source(harnessId);
+    const input = {
       profileKey: imported.sourceProfileKey,
       externalId: imported.sourceExternalId,
-      limit: 1,
-    }, this.signal);
-    this.store.updateExternalSessionRevision(sessionId, result.sourceRevision,
-      canonicalOptional(result.summary.cwd) ?? imported.sourceCwd);
+    };
+    const latest = source.readLatestTurn
+      ? await source.readLatestTurn(this.config(harnessId), input, this.signal) : undefined;
+    const result = latest ?? await source.read(this.config(harnessId), { ...input, limit: 1 }, this.signal);
+    if (result.summary.harnessId !== harnessId || result.summary.externalId !== externalId) {
+      throw new ApiError(40901, '来源会话标识不一致，已停止登记本次续聊');
+    }
+    const sourceCwd = canonicalOptional(result.summary.cwd) ?? imported.sourceCwd;
+    return {
+      messages: latest?.messages ?? [],
+      sourceRevision: result.sourceRevision,
+      ...(sourceCwd ? { sourceCwd } : {}),
+    };
   }
 }

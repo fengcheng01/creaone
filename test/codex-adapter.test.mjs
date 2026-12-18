@@ -79,6 +79,16 @@ rl.on('line', line => {
     ]);
     assert.ok(preview.sourceRevision);
     assert.equal(preview.summary.cwdAvailable, true);
+    const latest = await adapter.externalSessions.readLatestTurn(
+      { executablePath: process.execPath },
+      { profileKey: listed.sessions[0].profileKey, externalId: 'thread-history' },
+      signal,
+    );
+    assert.deepEqual(latest.messages.map(message => [message.role, message.content]), [
+      ['user', '旧问题'],
+      ['assistant', '旧回答'],
+    ]);
+    assert.equal(latest.sourceRevision, preview.sourceRevision);
   } finally {
     await adapter.close();
   }

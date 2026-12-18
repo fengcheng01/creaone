@@ -118,6 +118,22 @@ function claudeMessages(raw: SessionMessage[], externalId: string, offset: numbe
   return normalizeExternalMessages(messages);
 }
 
+function claudeLatestTurnMessages(raw: SessionMessage[], externalId: string) {
+  let start = -1;
+  for (let index = raw.length - 1; index >= 0; index--) {
+    const item = raw[index];
+    if (item.type !== 'user') continue;
+    const message = item.message && typeof item.message === 'object'
+      ? item.message as Record<string, unknown> : { content: item.message };
+    if (externalTextBlocks(message.content).trim()) {
+      start = index;
+      break;
+    }
+  }
+  if (start < 0) return [];
+  return claudeMessages(raw.slice(start), externalId, start);
+}
+
 function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>): HarnessExternalSessionSource {
   return {
     harnessId: 'claude-code',
@@ -174,6 +190,24 @@ function createClaudeExternalSessions(reader: () => Promise<ClaudeSessionReader>
         profileLabel: identity.profileLabel,
         messages,
         ...(hasMore ? { nextCursor: String(offset + limit) } : {}),
+        sourceRevision: claudeSourceRevision(info),
+      };
+    },
+    async readLatestTurn(_config, input, signal) {
+      signal.throwIfAborted();
+      const identity = externalProfileIdentity('claude-code');
+      if (identity.profileKey !== input.profileKey) {
+        throw new ApiError(40901, 'Claude Code 配置目录已变化，请重新选择来源会话');
+      }
+      const sdk = await reader();
+      const info = await sdk.getSessionInfo(input.externalId);
+      signal.throwIfAborted();
+      if (!info) throw new ApiError(40401, 'Claude Code 会话不存在或已移动');
+      const raw = await sdk.getSessionMessages(input.externalId);
+      signal.throwIfAborted();
+      return {
+        summary: claudeSummary(info, identity.profileKey),
+        messages: claudeLatestTurnMessages(raw, input.externalId),
         sourceRevision: claudeSourceRevision(info),
       };
     },

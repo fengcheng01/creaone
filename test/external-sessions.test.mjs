@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { startRuntime } from '../src/runtime/server.ts';
+import { Store } from '../src/storage/db.ts';
 
 const profileKey = 'a'.repeat(32);
 
@@ -18,8 +20,11 @@ function createSource(cwd, initialMessages) {
     messages: initialMessages,
     listCalls: 0,
     readCalls: 0,
+    readLatestCalls: 0,
     readWait: undefined,
     runCalls: 0,
+    recordRunMessages: false,
+    latestTurn: [],
     seenRequests: [],
   };
   const summary = () => ({
@@ -75,6 +80,14 @@ function createSource(cwd, initialMessages) {
           sourceRevision: state.revision,
         };
       },
+      async readLatestTurn() {
+        state.readLatestCalls++;
+        return {
+          summary: summary(),
+          messages: state.latestTurn,
+          sourceRevision: state.revision,
+        };
+      },
     },
     async run(request, callbacks) {
       state.runCalls++;
@@ -82,6 +95,26 @@ function createSource(cwd, initialMessages) {
       callbacks.bind(request.externalSessionId || 'new-thread');
       callbacks.delivered?.();
       callbacks.emit('text_delta', { delta: '已继续' });
+      if (state.recordRunMessages) {
+        const timestamp = `2026-12-17T11:${String(state.runCalls).padStart(2, '0')}:00.000Z`;
+        state.latestTurn = [
+          {
+            id: `local-${state.runCalls}-user`,
+            role: 'user',
+            content: request.input.content,
+            createdAt: timestamp,
+          },
+          {
+            id: `local-${state.runCalls}-assistant`,
+            role: 'assistant',
+            content: '已继续',
+            createdAt: timestamp,
+          },
+        ];
+        state.messages = [...state.messages, ...state.latestTurn];
+        state.revision = `revision-local-${state.runCalls}`;
+        state.updatedAt = timestamp;
+      }
     },
   };
   return { state, adapter };
@@ -113,6 +146,29 @@ const baseMessages = [
   { id: 'm1', role: 'user', content: '先检查项目', createdAt: '2026-12-16T08:01:00.000Z' },
   { id: 'm2', role: 'assistant', content: '已经检查完成', createdAt: '2026-12-16T08:02:00.000Z' },
 ];
+
+test('旧库来源消息表升级后保留原导入记录并默认标记为 imported', t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-external-session-migration-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const old = new DatabaseSync(join(home, 'creaone.sqlite'));
+  old.exec(`CREATE TABLE external_session_messages (
+    session_id TEXT NOT NULL, source_item_id TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT,
+    PRIMARY KEY(session_id, source_item_id)
+  )`);
+  old.prepare('INSERT INTO external_session_messages VALUES (?,?,?,?)')
+    .run('old-session', 'old-message', 'user', '2026-12-17T08:00:00.000Z');
+  old.close();
+
+  const store = new Store(home);
+  try {
+    const origin = store.db.prepare('SELECT origin FROM external_session_messages WHERE source_item_id=?')
+      .get('old-message');
+    assert.equal(origin?.origin, 'imported');
+    assert.equal(store.externalSessionImportedMessageIds('old-session').has('old-message'), true);
+  } finally {
+    store.close();
+  }
+});
 
 test('外部会话列表和预览只读，历史导入不绑定原线程也不写任务统计', { timeout: 30000 }, async t => {
   const { cwd, source, request } = await fixture(t, baseMessages);
@@ -231,6 +287,76 @@ test('续接必须使用有真实目录且与来源 cwd 一致的编码工作区
   });
   assert.equal(history.code, 0, history.message);
   assert.equal(history.data.resumeBound, false);
+});
+
+test('首次导入可在同一步登记原目录并继续原会话', { timeout: 30000 }, async t => {
+  const { cwd, source, request } = await fixture(t, baseMessages);
+  const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+  const preview = await request('/external-sessions/preview', 'POST', { ...ref, limit: 10 });
+  assert.equal(preview.code, 0, preview.message);
+  assert.equal(preview.data.matchedWorkspaceId, undefined);
+  assert.ok(preview.data.warnings.some(warning => /原目录尚未登记为工作区/u.test(warning)));
+
+  const imported = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', createWorkspace: true,
+  });
+  assert.equal(imported.code, 0, imported.message);
+  assert.equal(imported.data.createdWorkspace, true);
+  assert.equal(imported.data.workspace.kind, 'coding');
+  assert.equal(imported.data.workspace.rootPath, realpathSync.native(cwd));
+  assert.equal(imported.data.resumeBound, true);
+  assert.equal(imported.data.session.activeHarness, 'codex');
+  assert.equal(source.state.runCalls, 0);
+});
+
+test('续聊写回原线程的消息按来源 ID 登记，后续同步只导入外部新增', { timeout: 30000 }, async t => {
+  const { cwd, source, request } = await fixture(t, baseMessages, {
+    mutate(state) { state.recordRunMessages = true; },
+  });
+  const workspace = await request('/workspaces', 'POST', { name: '续聊去重项目', kind: 'coding', rootPath: cwd });
+  assert.equal(workspace.code, 0, workspace.message);
+  const ref = { harnessId: 'codex', profileKey, externalId: 'source-thread-1' };
+  const imported = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(imported.code, 0, imported.message);
+  const sessionId = imported.data.session.id;
+
+  const sent = await request(`/sessions/${sessionId}/messages`, 'POST', { content: '在 CreaOne 里续聊' });
+  assert.equal(sent.code, 0, sent.message);
+  for (let attempt = 0; attempt < 100 && source.state.readLatestCalls === 0; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(source.state.runCalls, 1);
+  assert.equal(source.state.readLatestCalls, 1);
+  assert.equal(source.state.messages.length, 4);
+
+  source.state.messages = [...source.state.messages, {
+    id: 'external-after-local',
+    role: 'user',
+    content: '回到原 CLI 新增一条',
+    createdAt: '2026-12-17T12:00:00.000Z',
+  }];
+  source.state.revision = 'revision-external-after-local';
+  source.state.updatedAt = '2026-12-17T12:00:00.000Z';
+  const synchronized = await request('/external-sessions/import', 'POST', {
+    ...ref, mode: 'resume', workspaceId: workspace.data.id,
+  });
+  assert.equal(synchronized.code, 0, synchronized.message);
+  assert.equal(synchronized.data.importedMessages, 1);
+  assert.equal(synchronized.data.totalImported, 3);
+
+  const history = await request(`/sessions/${sessionId}/history`);
+  const importedHistory = history.data.events.filter(event => event.payload.imported === true);
+  assert.deepEqual(importedHistory.map(event => event.payload.content), [
+    '先检查项目',
+    '已经检查完成',
+    '回到原 CLI 新增一条',
+  ]);
+  assert.equal(history.data.events.filter(event =>
+    event.type === 'user_message' && event.payload.content === '在 CreaOne 里续聊').length, 1);
+  assert.equal(history.data.events.filter(event =>
+    event.type === 'assistant_message' && event.payload.content === '已继续').length, 1);
 });
 
 test('已绑定会话可同步追加历史并恢复续接，历史被改写时保留本地内容并拒绝', { timeout: 30000 }, async t => {

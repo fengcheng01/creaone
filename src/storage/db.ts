@@ -531,6 +531,35 @@ export class Store extends DatabaseConnection {
       'SELECT source_item_id AS id FROM external_session_messages WHERE session_id=?', sessionId).map(row => row.id));
   }
 
+  externalSessionImportedMessageIds(sessionId: string): Set<string> {
+    return new Set(this.all<{ id: string }>(
+      "SELECT source_item_id AS id FROM external_session_messages WHERE session_id=? AND origin='imported'",
+      sessionId).map(row => row.id));
+  }
+
+  /**
+   * 续聊写回原线程后，只登记来源消息 ID 为当前本地会话已经处理过的消息。
+   * 这些行不生成导入事件，也不计入导入数量；同步原窗口时据此跳过，不比较正文。
+   */
+  recordExternalSessionTurn(
+    sessionId: string,
+    messages: Array<{ id: string; role: 'user' | 'assistant'; createdAt?: string }>,
+    sourceRevision: string,
+    sourceCwd?: string,
+  ) {
+    const insert = this.db.prepare('INSERT OR IGNORE INTO external_session_messages ' +
+      '(session_id,source_item_id,role,created_at,origin) VALUES (?,?,?,?,?)');
+    this.transaction(() => {
+      for (const message of messages) {
+        if (!message.id) continue;
+        const createdAt = message.createdAt && !Number.isNaN(Date.parse(message.createdAt))
+          ? new Date(message.createdAt).toISOString() : null;
+        insert.run(sessionId, message.id, message.role, createdAt, 'local');
+      }
+      this.updateExternalSessionRevision(sessionId, sourceRevision, sourceCwd);
+    });
+  }
+
   externalSessionImportedMessages(sessionId: string) {
     const imported = new Map<string, { role: 'user' | 'assistant'; content: string }>();
     const rows = this.all<{ payloadJson: string; role: 'user' | 'assistant' }>(
@@ -605,7 +634,7 @@ export class Store extends DatabaseConnection {
       let seq = Number(this.get<{ seq: number }>(
         'SELECT coalesce(max(seq),0) AS seq FROM events WHERE session_id=?', sessionId)?.seq ?? 0);
       const insertSource = this.db.prepare('INSERT OR IGNORE INTO external_session_messages ' +
-        '(session_id,source_item_id,role,created_at) VALUES (?,?,?,?)');
+        '(session_id,source_item_id,role,created_at,origin) VALUES (?,?,?,?,?)');
       const insertEvent = this.db.prepare('INSERT INTO events(id,session_id,seq,role,type,payload_json,created_at) ' +
         'VALUES (?,?,?,?,?,?,?)');
       const fallbackTime = input.sourceUpdatedAt || now();
@@ -615,7 +644,7 @@ export class Store extends DatabaseConnection {
         if (!content || !message.id) continue;
         const createdAt = message.createdAt && !Number.isNaN(Date.parse(message.createdAt))
           ? new Date(message.createdAt).toISOString() : fallbackTime;
-        const inserted = insertSource.run(sessionId, message.id, message.role, createdAt).changes;
+        const inserted = insertSource.run(sessionId, message.id, message.role, createdAt, 'imported').changes;
         if (!inserted) continue;
         seq++;
         const role = message.role === 'user' ? 'user' : 'assistant';
@@ -671,7 +700,8 @@ export class Store extends DatabaseConnection {
       return {
         sessionId, workspaceId, importedMessages,
         totalImported: Number(this.get<{ count: number }>(
-          'SELECT count(*) AS count FROM external_session_messages WHERE session_id=?', sessionId)?.count ?? 0),
+          "SELECT count(*) AS count FROM external_session_messages WHERE session_id=? AND origin='imported'",
+          sessionId)?.count ?? 0),
         resumeBound, createdSession, createdWorkspace,
       };
     });

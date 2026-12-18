@@ -60,6 +60,10 @@ test('Claude 会话发现和预览只调用只读 SDK，不启动 runner 或恢�
       type: 'user', uuid: 'u2', session_id: info.sessionId, parent_tool_use_id: null, parent_agent_id: null,
       message: { content: [{ type: 'text', text: '继续处理' }] },
     },
+    {
+      type: 'assistant', uuid: 'a2', session_id: info.sessionId, parent_tool_use_id: null, parent_agent_id: null,
+      message: { content: [{ type: 'text', text: '处理完成' }] },
+    },
   ];
   const adapter = new ClaudeCodeAdapter(
     async function* () { runnerCalled = true; yield { type: 'result', subtype: 'success' }; },
@@ -92,6 +96,15 @@ test('Claude 会话发现和预览只调用只读 SDK，不启动 runner 或恢�
   assert.equal(first.nextCursor, '2');
   assert.ok(first.sourceRevision);
   assert.equal(runnerCalled, false);
+  const latest = await adapter.externalSessions.readLatestTurn({}, {
+    profileKey: listed.sessions[0].profileKey,
+    externalId: info.sessionId,
+  }, signal);
+  assert.deepEqual(latest.messages.map(message => [message.id, message.content]), [
+    ['u2', '继续处理'],
+    ['a2', '处理完成'],
+  ]);
+  assert.equal(latest.sourceRevision, first.sourceRevision);
 });
 
 test('Claude 续接流归一化并把工具审批交给调用者', async () => {
