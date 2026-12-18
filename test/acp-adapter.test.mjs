@@ -10,8 +10,9 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createKeychain } from '../electron/keychain.ts';
 import { resolveCliExecutable, spawnCliProcess } from '../src/platform/process.ts';
-import { AcpAdapter, acpRuntimeArgs, createBuiltinAcpHarnesses, extractAcpModels } from '../src/runtime/harnesses/acp-adapter.ts';
+import { ACP_HARNESS_PRESETS, AcpAdapter, acpRuntimeArgs, createBuiltinAcpHarnesses, extractAcpModels } from '../src/runtime/harnesses/acp-adapter.ts';
 import { JsonRpcStdio } from '../src/runtime/harnesses/jsonrpc-stdio.ts';
+import { OMP_ACP_ARGS, isOmpCommand, ompLaunchPolicy, ompMessages } from '../src/runtime/harnesses/omp-acp.ts';
 import { resolveHarnessExecutable } from '../src/runtime/harnesses/registry.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
@@ -324,7 +325,14 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
     return res.json();
   };
   const presets = await api('/harnesses/acp/presets');
-  assert.deepEqual(presets.data.map(item => item.id), ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'zcode', 'gemini-cli', 'custom']);
+  assert.deepEqual(presets.data.map(item => item.id),
+    ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'zcode', 'gemini-cli', 'omp', 'custom']);
+  // OMP 只作为可选预设出现，不随运行时自动注册为引擎。
+  assert.deepEqual(presets.data.find(item => item.id === 'omp'), {
+    id: 'omp', name: 'Oh My Pi (ACP)', description: 'Oh My Pi 编程 Agent（omp acp；受限参数：写入只经命令审批）',
+    command: 'omp', args: [...OMP_ACP_ARGS], defaultModel: '',
+  });
+  assert.equal((await api('/harnesses')).data.some(item => item.presetId === 'omp'), false);
   assert.deepEqual(
     presets.data.find(item => item.id === 'qoder'),
     {
@@ -855,4 +863,118 @@ test('ACP 分开记录累计 Token 和窗口占用，切换引擎可恢复，任
   const back = (await api(path + '/harness', { harnessId })).session.stats;
   assert.equal(back.lastContextTokens, 2345);
   assert.equal(back.contextWindow, 64000);
+});
+
+/** 以 OMP 的命令与参数构造适配器，进程换成模拟夹具；flags 只供夹具模拟 OMP 的行为。 */
+function ompAdapter(t, args, flags = [], extra = {}) {
+  const exits = [];
+  const engine = new AcpAdapter({ id: 'acp-omp-fixture', name: 'Oh My Pi (ACP)', command: 'omp', args: [...args, ...flags],
+    presetId: 'omp', ...extra }, (exe, args, opts) => {
+    const process = spawnCliProcess(exe, [fixture, ...args], opts);
+    exits.push(once(process, 'close'));
+    return process;
+  });
+  t.after(async () => { await engine.close(); await Promise.all(exits); });
+  return engine;
+}
+
+test('OMP 预设使用受限参数：没有直接落盘的工具，写入只经逐次审批的 bash', () => {
+  const preset = ACP_HARNESS_PRESETS.find(item => item.id === 'omp');
+  assert.equal(preset.command, 'omp');
+  assert.deepEqual(preset.args, [...OMP_ACP_ARGS]);
+  assert.equal(ompLaunchPolicy(preset.command, preset.args), 'gated');
+  assert.deepEqual(OMP_ACP_ARGS[2].split('=')[1].split(','), ['read', 'grep', 'glob', 'todo', 'bash']);
+});
+
+test('按启动参数判断 OMP 写入是否受客户端审批约束：认不出的参数一律按绕过处理', () => {
+  const policy = (args, command = 'omp') => ompLaunchPolicy(command, args);
+  for (const command of ['omp', '/Users/me/.local/bin/omp', 'C:\\Users\\me\\omp.exe', 'omp.CMD']) {
+    assert.equal(isOmpCommand(command), true, command);
+    assert.equal(policy(OMP_ACP_ARGS, command), 'gated', command);
+  }
+  for (const command of ['opencode', 'omp-acp', 'gemini', 'xomp']) assert.equal(isOmpCommand(command), false, command);
+  assert.equal(policy(['--mode=acp', ...OMP_ACP_ARGS.slice(1)]), 'gated');
+  assert.equal(policy(['--mode', 'acp', ...OMP_ACP_ARGS.slice(1)]), 'gated');
+  assert.equal(policy(['acp']), 'bypasses_approval');
+  assert.equal(policy(OMP_ACP_ARGS.map(arg => arg.replace('always-ask', 'yolo'))), 'bypasses_approval');
+  assert.equal(policy(OMP_ACP_ARGS.map(arg => arg.replace('always-ask', 'always-ask-cached'))), 'bypasses_approval');
+  assert.equal(policy([...OMP_ACP_ARGS, '--auto-approve']), 'bypasses_approval');
+  // write、eval、rewind 等以及认不出的工具都能绕过 ACP 闸门直接执行。
+  for (const tool of ['write', 'edit', 'eval', 'ast_edit', 'rewind', 'delete', 'some-extension-tool']) {
+    assert.equal(policy(OMP_ACP_ARGS.map(arg => arg.endsWith('=read,grep,glob,todo,bash') ? arg + ',' + tool : arg)),
+      'bypasses_approval', tool);
+  }
+  assert.equal(policy(OMP_ACP_ARGS.map(arg => arg.replace('--tools=read,grep,glob,todo,bash', '--tools'))), 'bypasses_approval');
+  // 配置覆盖与配置档的内容看不到，不替用户猜。
+  assert.equal(policy([...OMP_ACP_ARGS, '--config', 'extra.yml']), 'bypasses_approval');
+  assert.equal(policy([...OMP_ACP_ARGS, '--profile=work']), 'bypasses_approval');
+  // 不是经 ACP 启动的 omp 与其他引擎不在判断范围内。
+  assert.equal(policy(['--mode', 'print']), undefined);
+  assert.equal(policy(['acp'], 'opencode'), undefined);
+});
+
+test('OMP 探测区分受限参数、绕过审批与未登录；握手失败时给出 OMP 的原因', { timeout: 30000 }, async t => {
+  const gated = await ompAdapter(t, OMP_ACP_ARGS).probe({ executablePath: process.execPath }, AbortSignal.timeout(15000));
+  assert.equal(gated.available, true);
+  assert.equal(gated.authenticated, true);
+  assert.equal(gated.reason, null);
+  assert.equal(gated.presetId, 'omp');
+  assert.equal(gated.capabilities.writesBypassApproval, undefined);
+
+  // 默认参数下 write、edit 直接落盘：已连接也不标为通过，能力里如实标记。
+  const bypass = await ompAdapter(t, ['acp']).probe({ executablePath: process.execPath }, AbortSignal.timeout(15000));
+  assert.equal(bypass.available, true);
+  assert.equal(bypass.authenticated, true);
+  assert.equal(bypass.capabilities.writesBypassApproval, true);
+  assert.equal(bypass.reason, ompMessages.bypassesApproval);
+  assert.match(bypass.reason, /不经过 CreaOne 审批/u);
+
+  // 握手与建会话都成功，但没有可选模型：不能报成就绪。
+  const signedOut = await ompAdapter(t, OMP_ACP_ARGS, ['--omp-no-login'])
+    .probe({ executablePath: process.execPath }, AbortSignal.timeout(15000));
+  assert.equal(signedOut.available, true);
+  assert.equal(signedOut.authenticated, false);
+  assert.match(signedOut.reason, /尚未登录/u);
+  assert.doesNotMatch(signedOut.reason, /undefined/u);
+
+  const failed = await ompAdapter(t, OMP_ACP_ARGS, ['--no-initialize'])
+    .probe({ executablePath: process.execPath }, AbortSignal.timeout(20000));
+  assert.equal(failed.available, false);
+  assert.equal(failed.reason, ompMessages.handshakeFailed);
+
+  const missing = await new AcpAdapter({ id: 'acp-omp-missing', name: 'Oh My Pi (ACP)',
+    command: join(tmpdir(), 'creaone-missing-dir', 'omp'), args: [...OMP_ACP_ARGS], presetId: 'omp' })
+    .probe({}, AbortSignal.timeout(15000));
+  assert.equal(missing.available, false);
+  assert.equal(missing.executablePath, null);
+  assert.equal(missing.reason, ompMessages.notInstalled);
+});
+
+test('续接后提示被拒为会话不存在时重发一次；新会话上的同样拒绝不重试', { timeout: 30000 }, async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-resume-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const collect = () => {
+    const chunks = [];
+    return { emit: (type, data) => { if (type === 'text_delta') chunks.push(data.delta); }, chunks };
+  };
+  const resumed = collect();
+  await ompAdapter(t, OMP_ACP_ARGS, ['--omp', '--omp-load-race']).run(
+    request('继续', { cwd: dir, executablePath: process.execPath, externalSessionId: 'saved' }),
+    { ...emptyCallbacks, emit: resumed.emit });
+  assert.equal(resumed.chunks.join('').startsWith('已续接 '), true);
+  assert.equal(readFileSync(join(dir, 'omp-prompts.txt'), 'utf8'), '继续\n继续\n');
+
+  const fresh = collect();
+  await ompAdapter(t, OMP_ACP_ARGS, ['--omp', '--omp-load-race']).run(
+    request('新会话', { cwd: dir, executablePath: process.execPath }), { ...emptyCallbacks, emit: fresh.emit });
+  assert.equal(fresh.chunks.join('').startsWith('新会话 '), true);
+
+  // 不是刚续接时的会话不存在：按原错误失败，只发一次提示。
+  rmSync(join(dir, 'omp-prompts.txt'));
+  const missing = collect();
+  await assert.rejects(ompAdapter(t, OMP_ACP_ARGS, ['--omp', '--omp-prompt-missing']).run(
+    request('不会开始', { cwd: dir, executablePath: process.execPath }), { ...emptyCallbacks, emit: missing.emit }),
+    { code: 50001 });
+  assert.equal(readFileSync(join(dir, 'omp-prompts.txt'), 'utf8'), '不会开始\n');
+  assert.deepEqual(missing.chunks, []);
 });

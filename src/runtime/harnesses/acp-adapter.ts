@@ -17,6 +17,7 @@ import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { nativeConfigRevision } from './native-config.ts';
+import { OMP_ACP_ARGS, isOmpCommand, ompAuthenticationProblem, ompLaunchPolicy, ompMessages } from './omp-acp.ts';
 import { modelOptions, resolveHarnessExecutable } from './registry.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
 import type { HarnessAdapter, HarnessToolApproval, HarnessTurnCallbacks, HarnessTurnRequest } from './types.ts';
@@ -39,6 +40,10 @@ export const ACP_HARNESS_PRESETS: AcpHarnessPreset[] = [
     command: 'acp-extension-zcode', args: [], defaultModel: '' },
   { id: 'gemini-cli', name: 'Gemini CLI (ACP)', description: 'Google Gemini CLI（通过 ACP 协议接入）',
     command: 'gemini', args: ['--experimental-acp'], defaultModel: '' },
+  // 可选外部引擎：只出现在「添加 ACP 引擎」的预设里，不进默认模板，也不随安装器分发。
+  // 受限参数下没有直接落盘的工具，写入全部经 bash 逐次请求 CreaOne 审批（依据见 omp-acp.ts）。
+  { id: 'omp', name: 'Oh My Pi (ACP)', description: 'Oh My Pi 编程 Agent（omp acp；受限参数：写入只经命令审批）',
+    command: 'omp', args: [...OMP_ACP_ARGS], defaultModel: '' },
   { id: 'custom', name: '自定义本地 ACP Agent', description: '使用本机命令启动支持 ACP 的 Agent',
     command: '', args: [], defaultModel: '' },
 ];
@@ -62,10 +67,30 @@ const cancellationGrace = 1000;
 // 流式文本、工具轨迹或审批请求就继续等待，只有连续 30 分钟毫无输出才判定卡死。
 const promptTimeout = 30 * 60_000;
 const cancelled = { outcome: { outcome: 'cancelled' } } as const;
+const resourceNotFound = -32002;
+// 部分引擎在 session/load 应答后才完成会话登记：紧随其后的提示被拒为「会话不存在」时，稍等后重发一次。
+const resumeGraceDelay = 400;
+const resumeGraceWindow = 3000;
 const toolKindNames = new Map([
   ['read', 'read_file'], ['search', 'search_text'], ['edit', 'edit_file'], ['delete', 'delete_file'], ['move', 'move_file'],
 ]);
 const records = (value: unknown) => Array.isArray(value) ? value.map(object) : [];
+
+/** 等待一小段时间，可被轮次信号打断。 */
+function pause(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    if (signal.aborted) return void abort();
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
 
 /** 是否为引擎握手超时（冷启动慢）：这类失败换个新进程重试一次通常就能成功。 */
 function isHandshakeTimeout(error: unknown): boolean {
@@ -261,6 +286,7 @@ export class AcpAdapter implements HarnessAdapter {
   readonly name: string;
   capabilities = { ...externalCapabilities, supportsResume: false };
   private readonly config: AcpConfig;
+  private readonly omp: boolean;
   private readonly processFactory: ProcessFactory;
   private readonly connections = new Set<JsonRpcStdio>();
   private stopped = false;
@@ -270,6 +296,7 @@ export class AcpAdapter implements HarnessAdapter {
     this.id = config.id;
     this.name = config.name;
     this.processFactory = processFactory;
+    this.omp = isOmpCommand(config.command);
   }
 
   nativeConfigRevision(_config: UpdateHarnessConfigInput) {
@@ -320,6 +347,7 @@ export class AcpAdapter implements HarnessAdapter {
       ...externalCapabilities, supportsResume: canLoad || canResume,
       canInjectMcp: object(agent.mcpCapabilities).http === true,
       supportsOfficeAndBrowser: object(agent.mcpCapabilities).http === true,
+      ...(ompLaunchPolicy(this.config.command, this.config.args) === 'bypasses_approval' ? { writesBypassApproval: true } : {}),
     };
     this.capabilities = capabilities;
     return { capabilities, version: string(object(result.agentInfo).version) || null, canLoad, canResume, canClose };
@@ -354,8 +382,9 @@ export class AcpAdapter implements HarnessAdapter {
     let discoveredModels: HarnessModelOption[] = [];
     let currentModel = '';
     let authenticated = false;
+    let signedOut: string | null = null;
     let verifiedQoderVersion: string | null | undefined;
-    let reason: string | null = '未找到 ACP 引擎程序，请检查命令和路径';
+    let reason: string | null = this.omp ? ompMessages.notInstalled : '未找到 ACP 引擎程序，请检查命令和路径';
     if (executablePath) {
       let canConnect = true;
       // Qoder 必须先确认已安装的真实 CLI 能运行；--version 通过后再单独判断 ACP 握手和登录态。
@@ -380,7 +409,9 @@ export class AcpAdapter implements HarnessAdapter {
             discoveredModels = extracted.models;
             currentModel = extracted.currentModel;
             const sid = string(session.sessionId);
-            authenticated = Boolean(sid);
+            // 握手与建会话成功不代表已登录：有的引擎（如 OMP）要到发提示才报未登录。
+            signedOut = sid && this.omp ? ompAuthenticationProblem(session) : null;
+            authenticated = Boolean(sid) && !signedOut;
             if (result.canClose && sid) {
               await rpc.request('session/close', { sessionId: sid }, signal, closeTimeout).catch(() => {});
             }
@@ -389,7 +420,9 @@ export class AcpAdapter implements HarnessAdapter {
             sessionError = error;
           }
           if (!authenticated) {
-            if (qoderPreset) {
+            if (signedOut) {
+              reason = signedOut;
+            } else if (qoderPreset) {
               reason = isQoderCredentialFailure(sessionError)
                 ? `${this.name} 已安装并完成 ACP 握手，但尚未登录。请在终端运行 ${qoder.command}，或配置 ${qoder.token}`
                 : `${this.name} 已安装并完成 ACP 握手，但无法创建会话：${sanitizeProbeError(sessionError)}`;
@@ -402,9 +435,9 @@ export class AcpAdapter implements HarnessAdapter {
           if (qoderPreset) {
             reason = `${this.name} 已安装，但 ACP 握手失败：${sanitizeProbeError(error)}`;
           } else if (error instanceof ApiError && /无法启动/u.test(error.message)) {
-            reason = '已找到 ACP 引擎程序但无法启动，请检查 Node 等运行环境';
+            reason = this.omp ? ompMessages.startupFailed : '已找到 ACP 引擎程序但无法启动，请检查 Node 等运行环境';
           } else {
-            reason = 'ACP 引擎握手失败，请检查命令、参数和协议版本' +
+            reason = this.omp ? ompMessages.handshakeFailed : 'ACP 引擎握手失败，请检查命令、参数和协议版本' +
               (this.config.presetId === 'zcode'
                 ? '；ZCode 需先安装官方 ZCode CLI 并登录（凭证位于 ~/.zcode/v2/config.json），或设置环境变量 ZCODE_BIN 指向其入口'
                 : '');
@@ -424,6 +457,8 @@ export class AcpAdapter implements HarnessAdapter {
       ? await zcodeVersion(environment(this.config.readEnv?.() ?? {}), signal)
       : executablePath && (knownPreset || placeholderVersion)
         ? await this.cliVersion(executablePath, signal) : reportedVersion;
+    // 已连接但写入不受审批约束：如实说明原因，不把这种配置标为通过。
+    if (reason === null && result?.capabilities.writesBypassApproval) reason = ompMessages.bypassesApproval;
     return {
       id: this.id, name: this.name, kind: this.kind, command: this.config.command, args: this.config.args,
       presetId: this.config.presetId, envKeys: this.config.envKeys ?? [],
@@ -603,12 +638,14 @@ export class AcpAdapter implements HarnessAdapter {
       let setup = setupSession(init.capabilities.canInjectMcp);
       let session: Record<string, unknown> = {};
       let resumed = false;
+      let loadedAt = 0;
       if (externalSessionId && init.capabilities.supportsResume && !(request.depth && request.depth > 0)) {
         try {
           const resumeMethod = init.canLoad ? 'session/load' : 'session/resume';
           session = object(await rpc.request(resumeMethod, { ...setup, sessionId: externalSessionId }, signal, sessionCreateTimeout));
           sessionId = externalSessionId;
           resumed = true;
+          loadedAt = Date.now();
         } catch (error) {
           if (signal.aborted || this.stopped) throw error;
           if (!rpc.alive) {
@@ -650,6 +687,7 @@ export class AcpAdapter implements HarnessAdapter {
         }
       }
       signal.throwIfAborted();
+      const connection = rpc;
       const promptSignal = new AbortController();
       promptIdleTimeout = new PausableTimeout(promptTimeout,
         () => promptSignal.abort(new ApiError(50001,
@@ -672,9 +710,20 @@ export class AcpAdapter implements HarnessAdapter {
       promptIdleTimeout.start();
       try {
         const handoffPrefix = !resumed && externalSessionId ? request.resumeFallbackPrefix ?? request.handoffPrefix : request.handoffPrefix;
-        const promptResult = object(await rpc.request('session/prompt',
+        const sendPrompt = () => connection.request('session/prompt',
           { sessionId, prompt: [{ type: 'text', text: turnPrompt({ ...request, handoffPrefix }) }] },
-          promptSignal.signal, 0, true));
+          promptSignal.signal, 0, true);
+        let accepted: unknown;
+        try {
+          accepted = await sendPrompt();
+        } catch (error) {
+          // 提示尚未开始就被拒为「会话不存在」，且刚续接不久：等引擎完成登记后重发一次，其余情况按原错误处理。
+          const code = (error as { rpcCode?: unknown } | null)?.rpcCode;
+          if (!resumed || code !== resourceNotFound || Date.now() - loadedAt > resumeGraceWindow) throw error;
+          await pause(resumeGraceDelay, promptSignal.signal);
+          accepted = await sendPrompt();
+        }
+        const promptResult = object(accepted);
         signal.throwIfAborted();
         markDelivered();
         const usage = object(promptResult.usage);

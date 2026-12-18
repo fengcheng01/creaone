@@ -289,6 +289,9 @@ export class OrchestratorEngine {
     const { workerHarness, role, taskPrompt, mode, modelId: requestedModelId, useWorktree, reasoning } = dispatchTaskSchema.parse(raw);
     let modelId = requestedModelId;
     const adapter = this.options.registry.get(workerHarness);
+    if (mode === 'workspace_write' && adapter.capabilities?.writesBypassApproval === true) {
+      throw new ApiError(40301, '该引擎的写入工具不经过 CreaOne 审批，不能承担写入型 Worker；请改用受限启动参数，或以只读模式派单');
+    }
     const session = this.store.session(ctx.sessionId);
     const { rootPath } = this.store.workspace(session.workspaceId);
     const cwd = rootPath ?? hostHomeDirectory();

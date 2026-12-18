@@ -316,6 +316,8 @@ export interface HarnessCapabilities {
   supportsOfficeAndBrowser: boolean;
   /** 当前引擎能否安全地把用户新指令送入正在执行的轮次；不支持时必须明确走下一轮队列。 */
   supportsSteering?: boolean;
+  /** 已确认该引擎有写入工具不经过 CreaOne 审批：不能承担写入型 Worker，也不得标为通过写入约束。 */
+  writesBypassApproval?: boolean;
 }
 
 export interface HarnessModelOption {
@@ -460,7 +462,7 @@ export const createAcpHarnessSchema = z.strictObject({
   args: acpArgs.optional(),
   env: acpEnv.optional(),
   defaultModel: harnessDefaultModel.optional(),
-  presetId: z.enum(['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'gemini-cli', 'zcode', 'custom']).optional(),
+  presetId: z.enum(['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'gemini-cli', 'zcode', 'omp', 'custom']).optional(),
 });
 export interface AcpHarnessPreset {
   id: NonNullable<CreateAcpHarnessInput['presetId']>;
