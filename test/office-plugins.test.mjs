@@ -670,3 +670,42 @@ test('已删除的单次 Office 导出可找回、另存并去重，禁止覆盖
   assert.equal(existsSync(copies), false);
   assert.deepEqual(readFileSync(outside), original);
 });
+
+test('Agent 读取保留第 1 行留空、表头缺列与空工作表语义', async (t) => {
+  const { home, project } = sandbox(t);
+  const build = async (name, setup) => {
+    const book = new ExcelJS.Workbook();
+    const sheet = book.addWorksheet('Sheet1');
+    setup(sheet);
+    await book.xlsx.writeFile(join(project, name));
+  };
+  await build('blank-first.xlsx', (sheet) => {
+    sheet.getCell('A2').value = 'Alice';
+    sheet.getCell('B2').value = 30;
+    sheet.getCell('A3').value = 'Bob';
+    sheet.getCell('B3').value = 25;
+  });
+  await build('partial-header.xlsx', (sheet) => {
+    sheet.getCell('A1').value = '姓名';
+    sheet.getCell('A2').value = '张三';
+    sheet.getCell('B2').value = 123;
+  });
+  await build('empty-sheet.xlsx', () => {});
+
+  const blank = await readSpreadsheet(project, home, { path: 'blank-first.xlsx' });
+  assert.equal(blank.totalRows, 2);
+  assert.deepEqual(blank.columns, ['列 1', '列 2']);
+  assert.deepEqual(blank.rows.map((row) => row['列 1']), ['Alice', 'Bob']);
+
+  const partial = await readSpreadsheet(project, home, { path: 'partial-header.xlsx' });
+  assert.deepEqual(partial.columns, ['姓名', '列 2']);
+  assert.equal(partial.totalRows, 1);
+  assert.equal(partial.rows[0]['姓名'], '张三');
+  assert.equal(partial.rows[0]['列 2'], 123);
+  assert.equal(partial.numericSummary['列 2']?.sum, 123);
+
+  const empty = await readSpreadsheet(project, home, { path: 'empty-sheet.xlsx' });
+  assert.equal(empty.totalRows, 0);
+  assert.deepEqual(empty.columns, []);
+  assert.deepEqual(empty.rows, []);
+});

@@ -3,6 +3,7 @@ import { linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, wr
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
+import ExcelJS from 'exceljs';
 import { inspectDeliverable, resolveDeliverable, resolveDeliverableWithJobs } from '../src/runtime/deliverables.ts';
 import { deliverableFileRevision } from '../common/deliverable.ts';
 import { DatabaseJobs } from '../src/storage/database-jobs.ts';
@@ -503,4 +504,40 @@ test('找回只新建文件，校验后出现的同名文件也不会被替换',
   assert.throws(() => replaceFile(path, { bytes: Buffer.from('new'), mode: 0o600 },
     () => writeFileSync(path, 'keep me'), { exclusive: true }), { code: 40901 });
   assert.equal(file('race.txt').stat.size, 7);
+});
+
+test('侧栏预览保留第 1 行留空、表头缺列与空工作表语义', async (t) => {
+  const { root, file } = fixture(t);
+  const build = async (name, setup) => {
+    const book = new ExcelJS.Workbook();
+    const sheet = book.addWorksheet('Sheet1');
+    setup(sheet);
+    await book.xlsx.writeFile(join(root, name));
+  };
+  await build('blank-first.xlsx', (sheet) => {
+    sheet.getCell('A2').value = 'Alice';
+    sheet.getCell('B2').value = 30;
+    sheet.getCell('A3').value = 'Bob';
+    sheet.getCell('B3').value = 25;
+  });
+  await build('partial-header.xlsx', (sheet) => {
+    sheet.getCell('A1').value = '姓名';
+    sheet.getCell('A2').value = '张三';
+    sheet.getCell('B2').value = 123;
+  });
+  await build('empty-sheet.xlsx', () => {});
+
+  const blank = await inspectDeliverable(file('blank-first.xlsx'));
+  assert.equal(blank.table.totalRows, 2);
+  assert.deepEqual(blank.table.columns, ['列 1', '列 2']);
+  assert.deepEqual(blank.table.rows.map((row) => row[0]), ['Alice', 'Bob']);
+
+  const partial = await inspectDeliverable(file('partial-header.xlsx'));
+  assert.deepEqual(partial.table.columns, ['姓名', '列 2']);
+  assert.equal(partial.table.totalRows, 1);
+  assert.equal(partial.table.rows[0][1], '123');
+
+  const empty = await inspectDeliverable(file('empty-sheet.xlsx'));
+  assert.equal(empty.table.totalRows, 0);
+  assert.deepEqual(empty.table.rows, []);
 });

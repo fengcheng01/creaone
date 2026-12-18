@@ -26,6 +26,48 @@ test('受限解析：正常 XLSX 与 CSV 结果保持不变', async () => {
   assert.equal(csvParsed.totalRows, 2);
 });
 
+async function buildCellXlsx(setup) {
+  const book = new ExcelJS.Workbook();
+  const sheet = book.addWorksheet('Sheet1');
+  setup(sheet);
+  return new Uint8Array(await book.xlsx.writeBuffer());
+}
+
+test('受限解析：第 1 行留空时仍保留全部数据行', async () => {
+  const xlsx = await buildCellXlsx((sheet) => {
+    sheet.getCell('A2').value = 'Alice';
+    sheet.getCell('B2').value = 30;
+    sheet.getCell('A3').value = 'Bob';
+    sheet.getCell('B3').value = 25;
+  });
+  const parsed = await parseSpreadsheetBytesSafe(xlsx, '.xlsx', undefined, 10);
+  assert.equal(parsed.totalRows, 2);
+  assert.deepEqual(parsed.columns, ['列 1', '列 2']);
+  assert.deepEqual(parsed.rows.map(row => row['列 1']), ['Alice', 'Bob']);
+});
+
+test('受限解析：表头缺列时按有值最大列号补默认列名并保留数值', async () => {
+  const xlsx = await buildCellXlsx((sheet) => {
+    sheet.getCell('A1').value = '姓名';
+    sheet.getCell('A2').value = '张三';
+    sheet.getCell('B2').value = 123;
+  });
+  const parsed = await parseSpreadsheetBytesSafe(xlsx, '.xlsx', undefined, 10);
+  assert.deepEqual(parsed.columns, ['姓名', '列 2']);
+  assert.equal(parsed.totalRows, 1);
+  assert.equal(parsed.rows[0]['姓名'], '张三');
+  assert.equal(parsed.rows[0]['列 2'], 123);
+  assert.equal(parsed.numericSummary['列 2']?.sum, 123);
+});
+
+test('受限解析：空工作表按 0 行返回而不是报错', async () => {
+  const xlsx = await buildCellXlsx(() => {});
+  const parsed = await parseSpreadsheetBytesSafe(xlsx, '.xlsx', undefined, 10);
+  assert.deepEqual(parsed.columns, []);
+  assert.equal(parsed.totalRows, 0);
+  assert.deepEqual(parsed.rows, []);
+});
+
 test('受限解析：输入字节、条目数与单条目上限', async () => {
   const xlsx = await buildXlsx();
   await assert.rejects(parseSpreadsheetBytesSafe(xlsx, '.xlsx', undefined, 10, undefined, { maxInputBytes: 10 }),

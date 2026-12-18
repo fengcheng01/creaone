@@ -186,11 +186,11 @@ async function readXlsx(bytes: Buffer, sheet: string | undefined, maxRows: numbe
     : undefined;
   if (!entry || !sheetNo) throw new ApiError(40001, 'Excel 工作表路径无效');
   const worksheet = new WorksheetReader({ workbook: reader, id: sheetNo, iterator: entry.nodeStream(), options });
-  const headerCells: SpreadsheetCell[] = [];
+  let headerCells: SpreadsheetCell[] = [];
   const dataRows: SpreadsheetCell[][] = [];
   let sourceRows = 0;
   let cells = 0;
-  let headerSeen = false;
+  let maxColumn = 0;
   for await (const row of worksheet) {
     signal?.throwIfAborted();
     const values = new Map<number, SpreadsheetCell>();
@@ -198,21 +198,25 @@ async function readXlsx(bytes: Buffer, sheet: string | undefined, maxRows: numbe
       if (column > limits.maxColumns) throw new ApiError(40001, '表格列数超过安全上限');
       values.set(column - 1, cellValue(cell.value));
     });
+    // 与 ExcelJS eachRow 行为一致：完全空白的行既不算表头也不算数据行。
+    if (!values.size) continue;
     cells += values.size;
     if (cells > limits.maxCells) throw new ApiError(40001, '表格单元格数量超过安全上限');
-    const width = values.size ? Math.max(...values.keys()) + 1 : 0;
+    const width = Math.max(...values.keys()) + 1;
+    maxColumn = Math.max(maxColumn, width);
     const line = Array.from({ length: width }, (_, index) => values.get(index) ?? null);
-    if (!headerSeen) {
-      headerCells.push(...line);
-      headerSeen = true;
+    if (row.number === 1) {
+      // 表头固定取实际第 1 行；第 1 行留空时不会把首条数据误当表头。
+      headerCells = line;
       continue;
     }
     sourceRows += 1;
     if (sourceRows > limits.maxSourceRows) throw new ApiError(40001, '表格行数超过安全上限');
     dataRows.push(line);
   }
-  if (!headerSeen) throw new ApiError(40001, 'Excel 工作表没有可读取的数据');
-  return { sheets: names, sheet: selected.name, ...summarize(headerCells, dataRows, maxRows) };
+  // 按所选表内有值的最大列号补齐表头，缺失列沿用“列 N”默认名；空表按 0 行返回。
+  const header = Array.from({ length: maxColumn }, (_, index) => headerCells[index] ?? null);
+  return { sheets: names, sheet: selected.name, ...summarize(header, dataRows, maxRows) };
 }
 
 export async function parseSpreadsheetBytesSafe(
