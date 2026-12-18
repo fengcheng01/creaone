@@ -2,6 +2,9 @@ import { z } from 'zod';
 import { httpUrl } from '../shared/contract.ts';
 import type { UpdateCheckResult } from '../shared/contract.ts';
 import { ApiError } from '../shared/errors.ts';
+import {
+  MAX_UPDATE_REDIRECTS, isSecureUpdateUrl, safeUpdateRedirectTarget, secureUpdateUrl,
+} from '../shared/update-url.ts';
 
 const number = '(0|[1-9][0-9]*)';
 const semver = new RegExp(`^${number}\\.${number}\\.${number}(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?(?:\\+([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?$`, 'u');
@@ -57,9 +60,10 @@ function compareVersion(a: ReturnType<typeof parseVersion>, b: ReturnType<typeof
   return compare(BigInt(a.pre.length), BigInt(b.pre.length));
 }
 
+const updateUrl = z.string().trim().max(8192).refine(isSecureUpdateUrl, '更新地址必须使用 HTTPS');
 const asset = z.object({
   fileName: z.string().min(1).max(256),
-  url: httpUrl,
+  url: updateUrl,
   sha256: z.string().regex(/^[a-f0-9]{64}$/iu).optional(),
 });
 const manifestSchema = z.object({
@@ -71,8 +75,23 @@ const manifestSchema = z.object({
 
 /** 内置取数实现：直接使用 Node 内置 fetch，不读取系统代理设置。 */
 const defaultFetcher: UpdateFetcher = async (url, init) => {
-  const response = await fetch(url, { signal: init.signal, headers: { Accept: 'application/json' } });
-  return { ok: response.ok, status: response.status, url: response.url, text: () => response.text() };
+  let current = secureUpdateUrl(url);
+  if (!current) throw new Error('更新源必须使用 HTTPS 地址');
+  for (let hops = 0; hops <= MAX_UPDATE_REDIRECTS; hops++) {
+    const response = await fetch(current, {
+      signal: init.signal, redirect: 'manual', headers: { Accept: 'application/json' },
+    });
+    const location = response.headers.get('location');
+    if (response.status >= 300 && response.status < 400 && location) {
+      if (hops === MAX_UPDATE_REDIRECTS) throw new Error('更新源重定向次数过多');
+      const next = safeUpdateRedirectTarget(location, current);
+      if (!next) throw new Error('更新源重定向地址必须使用 HTTPS');
+      current = next;
+      continue;
+    }
+    return { ok: response.ok, status: response.status, url: current.href, text: () => response.text() };
+  }
+  throw new Error('更新源重定向次数过多');
 };
 
 /** 把取数失败翻译成用户可读的原因，便于区分超时、网络不通与代理拦截。 */
@@ -112,8 +131,12 @@ export async function checkUpdate(
   fetcher: UpdateFetcher = defaultFetcher,
 ): Promise<UpdateCheckResult> {
   const allowed = httpUrl.safeParse(inputUrl);
-  if (!allowed.success) throw new ApiError(40001, '更新清单地址必须使用 HTTP 或 HTTPS');
-  const feedUrl = allowed.data;
+  if (!allowed.success) throw new ApiError(40001, '更新清单地址必须是有效的 HTTPS 地址');
+  const feed = secureUpdateUrl(allowed.data);
+  if (!feed) {
+    throw new ApiError(40001, '旧版 HTTP 更新源不再受支持，请将更新清单迁移到 HTTPS 地址后重试');
+  }
+  const feedUrl = feed.href;
   const signal = AbortSignal.any([shutdown, AbortSignal.timeout(UPDATE_FEED_TIMEOUT_MS)]);
   let response: UpdateManifestResponse;
   try {
@@ -121,8 +144,10 @@ export async function checkUpdate(
   } catch (error) {
     throw new ApiError(50201, describeFeedFailure(error));
   }
-  // fetch 仅跟随 HTTP(S) 重定向。再次校验最终地址，拒绝带凭证的地址。
-  if (response.url && !httpUrl.safeParse(response.url).success) throw new ApiError(50201, '更新清单重定向地址无效');
+  // 注入的桌面取数器会在每一跳校验；这里再次核对最终地址，拒绝降级或带凭证的地址。
+  if (response.url && !secureUpdateUrl(response.url)) {
+    throw new ApiError(50201, '更新清单最终地址必须使用 HTTPS');
+  }
   const { version, notes, publishedAt, downloads } = await readManifest(response);
   let latest: ReturnType<typeof parseVersion>;
   let current: ReturnType<typeof parseVersion>;

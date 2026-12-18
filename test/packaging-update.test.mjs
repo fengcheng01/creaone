@@ -3,14 +3,12 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { createKeychain } from '../electron/keychain.ts';
 import { createUpdateInstaller, safeUpdateFileName, sha256File } from '../electron/update-installer.ts';
-import { listenLoopback } from '../src/platform/loopback.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 
 const read = path => readFileSync(new URL('../' + path, import.meta.url));
@@ -24,34 +22,43 @@ const nextTrainPrerelease = major + '.' + (Number(minor) + 1) + '.0-rc.1';
 
 test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更新', async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-update-')));
+  const digest = createHash('sha256').update('fixture').digest('hex');
   const downloads = {
-    win32: { fileName: 'CreaOne.exe', url: 'https://example.test/win.exe' },
-    darwin: { fileName: 'CreaOne.dmg', url: 'https://example.test/mac.dmg' },
-    [process.platform]: { fileName: 'platform', url: 'https://example.test/platform' },
+    win32: { fileName: 'CreaOne.exe', url: 'https://example.test/win.exe', sha256: digest },
+    darwin: { fileName: 'CreaOne.dmg', url: 'https://example.test/mac.dmg', sha256: digest },
+    [process.platform]: { fileName: 'platform', url: 'https://example.test/platform', sha256: digest },
   };
   const arch = process.platform + '-' + process.arch;
-  const archAsset = { fileName: 'architecture', url: 'https://example.test/architecture' };
-  const manifest = createServer((req, res) => {
-    if (req.url === '/invalid') return res.end('{');
-    if (req.url === '/redirect') return res.writeHead(302, { Location: 'file:///latest.json' }).end();
-    if (req.url === '/bad-download') return res.end(JSON.stringify({ version: '9.0.0',
-      downloads: { [process.platform]: { fileName: 'invalid', url: 'javascript:alert(1)' } } }));
+  const archAsset = { fileName: 'architecture', url: 'https://example.test/architecture', sha256: digest };
+  const base = 'https://updates.example.test';
+  const updateFetch = async url => {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') throw new Error('测试收到了非 HTTPS 更新地址');
+    if (parsed.pathname === '/invalid') return { ok: true, status: 200, url, text: async () => '{' };
+    if (parsed.pathname === '/redirect') {
+      return { ok: true, status: 200, url: 'http://updates.example.test/latest.json',
+        text: async () => JSON.stringify({ version: '9.0.0', downloads }) };
+    }
+    if (parsed.pathname === '/bad-download') {
+      return { ok: true, status: 200, url, text: async () => JSON.stringify({ version: '9.0.0',
+        downloads: { [process.platform]: { fileName: 'invalid', url: 'javascript:alert(1)' } } }) };
+    }
     const versions = { '/older': '0.0.1', '/bad-semver': '009.0.0', '/rc': sameLinePrerelease,
       '/metadata': sameLineMetadata, '/next-rc': nextTrainPrerelease };
-    const version = versions[req.url] ?? '9.0.0';
-    res.end(JSON.stringify({ version, publishedAt: '2026-12-02T12:00:00Z', notes: '修复记录',
-      downloads: req.url === '/arch' ? { ...downloads, [arch]: archAsset } : downloads }));
-  });
-  await listenLoopback(manifest);
-  const base = 'http://127.0.0.1:' + manifest.address().port;
+    const version = versions[parsed.pathname] ?? '9.0.0';
+    return { ok: true, status: 200, url, text: async () => JSON.stringify({
+      version, publishedAt: '2026-12-02T12:00:00Z', notes: '修复记录',
+      downloads: parsed.pathname === '/arch' ? { ...downloads, [arch]: archAsset } : downloads,
+    }) };
+  };
   const previous = process.env.CREAONE_UPDATE_FEED_URL;
   delete process.env.CREAONE_UPDATE_FEED_URL;
-  let runtime = await startRuntime({ host: createKeychain(), home });
+  const start = () => startRuntime({ host: createKeychain(), home, updateFetch });
+  let runtime = await start();
   t.after(async () => {
     if (previous === undefined) delete process.env.CREAONE_UPDATE_FEED_URL;
     else process.env.CREAONE_UPDATE_FEED_URL = previous;
     await runtime.close();
-    await new Promise(resolve => manifest.close(resolve));
     rmSync(home, { recursive: true, force: true });
   });
   async function raw(path, method = 'GET', body) {
@@ -71,10 +78,15 @@ test('更新配置跨重启保存，并按 SemVer、平台和源地址检查更�
     feedUrl: 'https://github.com/fengcheng01/creaone/releases/latest/download/latest.json', autoCheckOnStartup: true,
   });
   assert.equal((await fetch(runtime.config.baseUrl + config)).status, 401);
+  const insecure = { feedUrl: 'http://updates.example.test/latest.json', autoCheckOnStartup: false };
+  assert.deepEqual(await api(config, 'PATCH', insecure), insecure);
+  const migration = await raw(check, 'POST');
+  assert.equal(migration.code, 40001);
+  assert.match(migration.message, /HTTP 更新源.*迁移到 HTTPS/u);
   const settings = { feedUrl: base + '/newer', autoCheckOnStartup: false };
   assert.deepEqual(await api(config, 'PATCH', settings), settings);
   await runtime.close();
-  runtime = await startRuntime({ host: createKeychain(), home });
+  runtime = await start();
   assert.deepEqual(await api(config), settings);
   const current = await api('/health');
   const newer = await api(check, 'POST');
@@ -245,12 +257,17 @@ test('发布清单包含 Windows 安装包、两个 macOS 架构和旧版 macOS 
 });
 
 /** 用事件驱动的假请求模拟 Electron net.request 的响应，让下载流程可以在 Node 里跑通。 */
-function fakeRequest(payload, { status = 200 } = {}) {
+function fakeRequest(payload, { status = 200, redirects = [] } = {}) {
   const request = new EventEmitter();
   request.abort = () => request.emit('error', new Error('aborted'));
   request.setHeader = () => {};
-  request.followRedirect = () => {};
-  request.end = () => {
+  let redirectIndex = 0;
+  const respond = () => {
+    if (redirectIndex < redirects.length) {
+      const target = redirects[redirectIndex++];
+      request.emit('redirect', 302, 'GET', target);
+      return;
+    }
     const response = new EventEmitter();
     response.statusCode = status;
     response.headers = { 'content-length': [String(payload.length)] };
@@ -263,6 +280,8 @@ function fakeRequest(payload, { status = 200 } = {}) {
       response.emit('end');
     });
   };
+  request.followRedirect = () => queueMicrotask(respond);
+  request.end = () => queueMicrotask(respond);
   return request;
 }
 
@@ -306,12 +325,40 @@ test('应用内更新下载在流式写入后校验 SHA-256，并拒绝非法地
   assert.equal(mismatch.ok, false);
   assert.match(mismatch.error, /校验失败/u);
 
+  const missingHash = await installer.download(
+    { fileName: 'missing.exe', url: 'https://example.test/CreaOne.exe' },
+    () => {},
+  );
+  assert.equal(missingHash.ok, false);
+  assert.match(missingHash.error, /缺少合法的 SHA-256/u);
+
   const badScheme = await installer.download({ fileName: 'x.exe', url: 'file:///etc/passwd' }, () => {});
   assert.equal(badScheme.ok, false);
-  assert.match(badScheme.error, /地址无效/u);
+  assert.match(badScheme.error, /必须使用 HTTPS/u);
+
+  const redirected = createUpdateInstaller({
+    request: () => fakeRequest(payload, { redirects: ['https://cdn.example.test/CreaOne.exe'] }),
+    directory, quit: install,
+  });
+  const viaRedirect = await redirected.download(
+    { fileName: 'redirect.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  assert.equal(viaRedirect.ok, true, viaRedirect.error);
+
+  const rejectedRedirect = createUpdateInstaller({
+    request: () => fakeRequest(payload, { redirects: ['http://cdn.example.test/CreaOne.exe'] }),
+    directory, quit: install,
+  });
+  const downgraded = await rejectedRedirect.download(
+    { fileName: 'downgrade.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  assert.equal(downgraded.ok, false);
+  assert.match(downgraded.error, /必须使用 HTTPS/u);
 
   const failing = createUpdateInstaller({ request: () => fakeRequest(payload, { status: 503 }), directory, quit: install });
-  const failed = await failing.download({ fileName: 'x.exe', url: 'https://example.test/x.exe' }, () => {});
+  const failed = await failing.download(
+    { fileName: 'x.exe', url: 'https://example.test/x.exe', sha256: digest }, () => {},
+  );
   assert.equal(failed.ok, false);
   assert.match(failed.error, /503/u);
 });
@@ -329,26 +376,55 @@ test('安装只接受下载目录内的安装包', async t => {
   assert.match(outside.error, /路径无效/u);
   const missing = await installer.install(join(directory, 'CreaOne-9.9.9-win-x64.exe'));
   assert.equal(missing.ok, false);
-  assert.match(missing.error, /不存在/u);
+  assert.match(missing.error, /未完成本次完整性校验/u);
 });
 
 test('Windows 更新静默安装后由安装器钩子拉起新版本', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'creaone-update-win-install-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const filePath = join(directory, 'CreaOne-9.9.9-win-x64.exe');
-  writeFileSync(filePath, 'stub');
+  const payload = Buffer.from('verified installer');
+  const digest = createHash('sha256').update(payload).digest('hex');
   const spawned = [];
   let quit = 0;
   const installer = createUpdateInstaller({
-    request: () => { throw new Error('测试不应发起请求'); },
+    request: () => fakeRequest(payload),
     directory,
     platform: 'win32',
     spawnInstaller: (file, args) => spawned.push({ file, args }),
     quit: () => { quit += 1; },
   });
+  const downloaded = await installer.download(
+    { fileName: 'CreaOne-9.9.9-win-x64.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  assert.equal(downloaded.ok, true, downloaded.error);
+  const filePath = downloaded.filePath;
   assert.deepEqual(await installer.install(filePath), { ok: true });
   assert.equal(spawned.length, 1);
   assert.equal(spawned[0].file, filePath);
   assert.deepEqual(spawned[0].args, ['/S', '--updated']);
   assert.equal(quit, 1);
+});
+
+test('已验证安装包在安装前发生变化时拒绝执行', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'creaone-update-tamper-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const payload = Buffer.from('original verified package');
+  const digest = createHash('sha256').update(payload).digest('hex');
+  let spawned = 0;
+  const installer = createUpdateInstaller({
+    request: () => fakeRequest(payload),
+    directory,
+    platform: 'win32',
+    spawnInstaller: () => { spawned += 1; },
+    quit: () => {},
+  });
+  const downloaded = await installer.download(
+    { fileName: 'tampered.exe', url: 'https://example.test/CreaOne.exe', sha256: digest }, () => {},
+  );
+  assert.equal(downloaded.ok, true, downloaded.error);
+  writeFileSync(downloaded.filePath, 'changed after download');
+  const installed = await installer.install(downloaded.filePath);
+  assert.equal(installed.ok, false);
+  assert.match(installed.error, /下载后发生变化/u);
+  assert.equal(spawned, 0);
 });

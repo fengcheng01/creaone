@@ -14,6 +14,7 @@ import type { IpcMainInvokeEvent, WebContents } from 'electron';
 import { startRuntime } from '../src/runtime/server.ts';
 import type { Runtime } from '../src/runtime/server.ts';
 import { isHttpUrl } from '../src/shared/contract.ts';
+import { isSecureUpdateUrl } from '../src/shared/update-url.ts';
 import { redactSensitiveText } from '../src/shared/redaction.ts';
 import { createBrowserHost } from './browser-host.ts';
 import { appendCrashLog } from './crash-log.ts';
@@ -687,7 +688,7 @@ function setupIpc() {
   ipcMain.handle('creaone:update-download', async (event, asset: unknown) => {
     trusted(event);
     const { url, fileName, sha256 } = (asset ?? {}) as { url?: unknown; fileName?: unknown; sha256?: unknown };
-    if (!installer || !isHttpUrl(url) || typeof fileName !== 'string'
+    if (!installer || !isSecureUpdateUrl(url) || typeof fileName !== 'string'
       || (sha256 !== undefined && typeof sha256 !== 'string')) {
       return { ok: false, error: '更新包参数无效' };
     }

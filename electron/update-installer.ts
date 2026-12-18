@@ -8,17 +8,14 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, createReadStream, createWriteStream } from 'node:fs';
-import { access, chmod, mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import type { ClientRequest } from 'electron';
-import { isHttpUrl } from '../src/shared/contract.ts';
 import type {
   UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult, UpdateInstallResult,
 } from '../src/shared/contract.ts';
+import { MAX_UPDATE_REDIRECTS, secureUpdateUrl } from '../src/shared/update-url.ts';
 import { safeRedirectTarget } from './update-url.ts';
-
-/** 允许跟随的最大重定向跳数。 */
-const maxRedirects = 5;
 
 /** 安装包体积上限，避免异常响应写满磁盘。 */
 const maxPackageBytes = 1024 * 1024 * 1024;
@@ -83,6 +80,7 @@ export interface UpdateInstaller {
 
 export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstaller {
   let active: { abort(): void } | null = null;
+  const verifiedPackages = new Map<string, string>();
   const platform = deps.platform ?? process.platform;
   const launchInstaller = deps.spawnInstaller ?? ((file: string, args: string[]) => spawnDetached(file, args));
 
@@ -92,7 +90,14 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
 
   function download(asset: UpdateDownloadAsset, onProgress: (progress: UpdateDownloadProgress) => void) {
     if (active) return Promise.resolve<UpdateDownloadResult>({ ok: false, error: '已有更新正在下载' });
-    if (!isHttpUrl(asset?.url)) return Promise.resolve<UpdateDownloadResult>({ ok: false, error: '更新包下载地址无效' });
+    if (!secureUpdateUrl(asset?.url)) {
+      return Promise.resolve<UpdateDownloadResult>({ ok: false, error: '更新包下载地址必须使用 HTTPS' });
+    }
+    const expectedSha256 = typeof asset.sha256 === 'string' && /^[a-f0-9]{64}$/iu.test(asset.sha256)
+      ? asset.sha256.toLowerCase() : '';
+    if (!expectedSha256) {
+      return Promise.resolve<UpdateDownloadResult>({ ok: false, error: '更新清单缺少合法的 SHA-256，无法下载安装包' });
+    }
     const filePath = join(deps.directory, safeUpdateFileName(asset.fileName));
     const partPath = filePath + '.part';
 
@@ -101,6 +106,7 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
       let request: ClientRequest | null = null;
       let stream: ReturnType<typeof createWriteStream> | null = null;
       let hops = 0;
+      let currentUrl = asset.url;
       let received = 0;
       let total: number | null = null;
       let lastEmit = 0;
@@ -139,16 +145,16 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
         } catch {
           return fail('无法写入更新包文件');
         }
-        if (asset.sha256) {
-          const digest = await sha256File(partPath).catch(() => null);
-          if (!digest) return fail('无法校验更新包完整性');
-          if (digest.toLowerCase() !== asset.sha256.toLowerCase()) {
-            await discard(partPath);
-            return finish({ ok: false, error: '更新包校验失败，请重新下载' });
-          }
+        const digest = await sha256File(partPath).catch(() => null);
+        if (!digest) return fail('无法校验更新包完整性');
+        if (digest.toLowerCase() !== expectedSha256) {
+          await discard(partPath);
+          verifiedPackages.delete(resolve(filePath));
+          return finish({ ok: false, error: '更新包校验失败，请重新下载' });
         }
         await rm(filePath, { force: true }).catch(() => {});
         if (await rename(partPath, filePath).then(() => true, () => false) === false) return fail('无法保存更新包文件');
+        verifiedPackages.set(resolve(filePath), expectedSha256);
         emit('ready', true);
         finish({ ok: true, filePath });
       };
@@ -160,8 +166,10 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
         active = { abort: () => { cancelled = true; try { req.abort(); } catch { /* 请求已结束。 */ } } };
         req.on('redirect', (_status, _method, redirectUrl) => {
           hops += 1;
-          const target = safeRedirectTarget(redirectUrl);
-          if (!target || hops > maxRedirects) return fail('更新包下载重定向地址无效');
+          const target = safeRedirectTarget(redirectUrl, currentUrl);
+          if (!target) return fail('更新包下载重定向地址必须使用 HTTPS');
+          if (hops > MAX_UPDATE_REDIRECTS) return fail('更新包下载重定向次数过多');
+          currentUrl = target.href;
           req.followRedirect();
         });
         req.on('response', response => {
@@ -197,8 +205,18 @@ export function createUpdateInstaller(deps: UpdateInstallerDeps): UpdateInstalle
   async function install(filePath: string): Promise<UpdateInstallResult> {
     const resolved = resolve(String(filePath ?? ''));
     if (!resolved.startsWith(resolve(deps.directory) + sep)) return { ok: false, error: '安装包路径无效' };
-    if (!(await access(resolved, constants.R_OK).then(() => true, () => false))) {
+    const expectedSha256 = verifiedPackages.get(resolved);
+    if (!expectedSha256) return { ok: false, error: '安装包未完成本次完整性校验，请重新下载' };
+    const goal = await access(resolved, constants.R_OK).then(() => true, () => false);
+    const info = await lstat(resolved).catch(() => null);
+    if (!goal || !info?.isFile()) {
+      verifiedPackages.delete(resolved);
       return { ok: false, error: '安装包不存在，请重新下载' };
+    }
+    const currentSha256 = await sha256File(resolved).catch(() => null);
+    if (!currentSha256 || currentSha256.toLowerCase() !== expectedSha256) {
+      verifiedPackages.delete(resolved);
+      return { ok: false, error: '安装包在下载后发生变化，已阻止安装，请重新下载' };
     }
 
     if (platform === 'win32') {

@@ -174,6 +174,9 @@ const schema = /* sql */ `
   CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     session_id UNINDEXED, entry_id UNINDEXED, content, tokenize='trigram'
   );
+  CREATE TABLE IF NOT EXISTS search_index_migrations (
+    name TEXT PRIMARY KEY, version INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS log_search (
     event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
     session_id TEXT NOT NULL, signature BLOB, sample TEXT, segments TEXT, raw_start INTEGER, raw_bytes INTEGER
@@ -181,6 +184,14 @@ const schema = /* sql */ `
   CREATE TRIGGER IF NOT EXISTS queue_large_log AFTER INSERT ON events
   WHEN new.type='tool_result' AND octet_length(new.payload_json)>=${logThreshold}
   BEGIN INSERT INTO log_search(event_id,session_id) VALUES(new.id,new.session_id); END;
+  CREATE TRIGGER IF NOT EXISTS queue_large_log_update AFTER UPDATE OF id,session_id,type,payload_json ON events
+  WHEN old.type='tool_result' OR new.type='tool_result'
+  BEGIN
+    DELETE FROM log_search WHERE event_id=old.id;
+    INSERT INTO log_search(event_id,session_id)
+      SELECT new.id,new.session_id
+      WHERE new.type='tool_result' AND octet_length(new.payload_json)>=${logThreshold};
+  END;
   DROP TRIGGER IF EXISTS events_index_insert;
   CREATE TRIGGER IF NOT EXISTS events_index_small AFTER INSERT ON events
   WHEN new.type IN ('user_message', 'assistant_message')
@@ -189,6 +200,17 @@ const schema = /* sql */ `
     INSERT INTO events_fts VALUES (new.session_id, new.id,
       coalesce(new.payload_json ->> 'content', new.payload_json ->> 'text',
                new.payload_json -> 'output', new.payload_json ->> 'summary', ''));
+  END;
+  DROP TRIGGER IF EXISTS events_index_update;
+  CREATE TRIGGER IF NOT EXISTS events_index_update AFTER UPDATE OF id,session_id,type,payload_json ON events
+  BEGIN
+    DELETE FROM events_fts WHERE entry_id = old.id;
+    INSERT INTO events_fts(session_id,entry_id,content)
+      SELECT new.session_id,new.id,
+        coalesce(new.payload_json ->> 'content', new.payload_json ->> 'text',
+                 new.payload_json -> 'output', new.payload_json ->> 'summary', '')
+      WHERE new.type IN ('user_message', 'assistant_message')
+        OR (new.type='tool_result' AND octet_length(new.payload_json)<${logThreshold});
   END;
   CREATE TRIGGER IF NOT EXISTS events_index_delete AFTER DELETE ON events
   BEGIN DELETE FROM events_fts WHERE entry_id = old.id; END;
@@ -521,6 +543,23 @@ export function migrate(db: DatabaseSync): void {
       db.exec(`INSERT INTO log_search(event_id,session_id) SELECT id,session_id FROM events
         WHERE type='tool_result' AND octet_length(payload_json)>=${logThreshold};
         DROP INDEX IF EXISTS large_tool_results`);
+    }
+    const searchIndexMigration = db.prepare(
+      "SELECT version FROM search_index_migrations WHERE name='events-fts-v1'",
+    ).get() as { version: number } | undefined;
+    if (Number(searchIndexMigration?.version ?? 0) < 1) {
+      // 旧版在正文更新时只改 events，不刷新 FTS。只重建事件项，保留会话标题索引。
+      // 大日志继续交给 log_search，不因迁移扩大 FTS 体积。
+      db.exec(`DELETE FROM events_fts WHERE entry_id NOT LIKE 'title:%';
+        INSERT INTO events_fts(session_id,entry_id,content)
+          SELECT session_id,id,
+            coalesce(payload_json ->> 'content', payload_json ->> 'text',
+                     payload_json -> 'output', payload_json ->> 'summary', '')
+          FROM events
+          WHERE type IN ('user_message', 'assistant_message')
+             OR (type='tool_result' AND octet_length(payload_json)<${logThreshold});
+        INSERT INTO search_index_migrations(name,version) VALUES('events-fts-v1',1)
+          ON CONFLICT(name) DO UPDATE SET version=excluded.version`);
     }
     if (upgradeCache) {
       db.exec(`INSERT INTO artifact_cache SELECT session_id,source,owner_id,path,sum(length(body)) FROM artifact_blocks

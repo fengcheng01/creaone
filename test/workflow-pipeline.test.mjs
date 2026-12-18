@@ -1187,6 +1187,63 @@ test('继续或重跑进行中可以中止且请求会返回，关闭运行时�
   hold.resolve(review());
 });
 
+test('同一会话的继续、启动和阶段重跑只能有一个执行体', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-workflow-slot-'));
+  const store = new Store(home);
+  t.after(() => { store.close(); rmSync(home, { recursive: true, force: true }); });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  const run = store.createWorkflowRun({
+    sessionId, workspaceId: PERSONAL_WORKSPACE_ID, turnId: 'turn-slot', mode: 'full', prompt: '独占继续',
+    status: 'halted', currentPhase: 'halted', maxRounds: 1,
+    profileSnapshot: store.orchestrationProfile(), graphSnapshot: undefined, activeEdgeIds: [], loopTriggered: false,
+  });
+  store.updateWorkflowRun(run.id, {
+    specMd: '# 规格书\n实现。', tasksMd: '# 任务\n实现。', haltReason: 'max_rounds_exceeded',
+    reviews: [{
+      round: 1, passed: false, summary: '需要返工', issues: [issue('backend')],
+      startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+    }],
+  });
+  const pipeline = new WorkflowPipelineEngine({
+    store, orchestrator: { abortSessionTasks: async () => {} }, assertSessionIdle: () => {},
+    publish: () => {}, registry: { has: () => true },
+  });
+  let pauseReview = true;
+  let reviewEntries = 0;
+  let entered = Promise.withResolvers();
+  let release = Promise.withResolvers();
+  pipeline.reviewReuseState = async () => {
+    reviewEntries += 1;
+    entered.resolve();
+    if (pauseReview) await release.promise;
+    return 'unverified';
+  };
+
+  const first = pipeline.continueRun(run.id, 1);
+  await entered.promise;
+  assert.equal(pipeline.hasActiveRun(sessionId), true);
+  assert.equal(reviewEntries, 1);
+  await assert.rejects(pipeline.continueRun(run.id, 1), error => error.code === 40301);
+  await assert.rejects(pipeline.start(sessionId, { prompt: '竞争启动' }), error => error.code === 40301);
+  await assert.rejects(pipeline.retryStage(run.id, 'reviewer'), error => error.code === 40301);
+  assert.equal(reviewEntries, 1, '竞争请求不能进入第二次前置复核');
+
+  await pipeline.abortSessionRuns(sessionId);
+  await assert.rejects(first, error => error.name === 'AbortError');
+  assert.equal(pipeline.hasActiveRun(sessionId), false);
+
+  // 取消后可以再次占位，旧请求的清理不能释放新请求的槽。
+  pauseReview = true;
+  entered = Promise.withResolvers();
+  release = Promise.withResolvers();
+  const second = pipeline.continueRun(run.id, 1);
+  await entered.promise;
+  assert.equal(pipeline.hasActiveRun(sessionId), true);
+  await pipeline.abortSessionRuns(sessionId);
+  await assert.rejects(second, error => error.name === 'AbortError');
+  assert.equal(pipeline.hasActiveRun(sessionId), false);
+});
+
 test('重跑在标记运行中时写库失败，不会把会话留在有活跃流水线的状态', { timeout: 15000 }, async t => {
   const home = mkdtempSync(join(tmpdir(), 'creaone-retry-write-failure-'));
   const store = new Store(home);

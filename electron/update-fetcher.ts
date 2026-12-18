@@ -7,10 +7,8 @@
  */
 import { net } from 'electron';
 import type { UpdateFetcher, UpdateManifestResponse } from '../src/runtime/updater.ts';
+import { MAX_UPDATE_REDIRECTS } from '../src/shared/update-url.ts';
 import { safeRedirectTarget } from './update-url.ts';
-
-/** 允许跟随的最大重定向跳数。 */
-const maxRedirects = 5;
 
 /** 更新清单允许的最大字节数，与运行时校验保持一致。 */
 const maxBodyBytes = 1024 * 1024;
@@ -49,13 +47,13 @@ export function createUpdateFetcher(): UpdateFetcher {
 
     request.on('redirect', (_status, _method, redirectUrl) => {
       hops += 1;
-      const target = safeRedirectTarget(redirectUrl);
+      const target = safeRedirectTarget(redirectUrl, current);
       if (!target) {
         try { request.abort(); } catch { /* 忽略。 */ }
-        finish(new Error('更新源重定向地址无效'));
+        finish(new Error('更新源重定向地址必须使用 HTTPS'));
         return;
       }
-      if (hops > maxRedirects) {
+      if (hops > MAX_UPDATE_REDIRECTS) {
         try { request.abort(); } catch { /* 忽略。 */ }
         finish(new Error('更新源重定向次数过多'));
         return;

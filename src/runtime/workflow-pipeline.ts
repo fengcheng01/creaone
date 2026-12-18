@@ -67,6 +67,24 @@ const haltMessages: Record<WorkflowHaltReason, string> = {
 const now = () => new Date().toISOString();
 const unresolved = (issue: WorkflowReviewIssue) => issue.severity !== 'minor';
 const taskPromptLimit = 63_800;
+
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  return new Promise<T>((resolvePromise, rejectPromise) => {
+    const aborted = () => rejectPromise(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', aborted, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', aborted);
+        resolvePromise(value);
+      },
+      error => {
+        signal.removeEventListener('abort', aborted);
+        rejectPromise(error);
+      },
+    );
+  });
+}
 const clearedMergeProgress = {
   mergeState: 'idle' as const, mergeCompleted: 0, mergeTotal: 0,
   mergeStartedAt: '', mergeFinishedAt: '',
@@ -801,12 +819,21 @@ function reviewDecision(run: WorkflowRun, review: WorkflowReviewRound, previous?
   return { roles };
 }
 
+type SessionSlot = {
+  token: symbol;
+  controller: AbortController;
+  done: PromiseWithResolvers<void>;
+  runId?: string;
+  execution?: Execution;
+};
+
 type Execution = {
   run: WorkflowRun;
   context: OrchestratorContext;
   controller: AbortController;
-  approval?: PromiseWithResolvers<InternalApprovalDecision | undefined>;
   done: PromiseWithResolvers<void>;
+  slot?: SessionSlot;
+  approval?: PromiseWithResolvers<InternalApprovalDecision | undefined>;
   /** 是否为真实 coding 工作区：为真时实现/返工阶段必须产生文件改动，否则视为空产出（避免零改动进入审测） */
   requireImplementationFiles?: boolean;
   traceFlushTimer?: ReturnType<typeof setTimeout>;
@@ -846,6 +873,8 @@ interface Options {
 export class WorkflowPipelineEngine {
   private readonly options: Options;
   private readonly active = new Map<string, Execution>();
+  /** 从校验开始到运行真正结束占住会话，避免异步前置工作期间被另一入口再次启动。 */
+  private readonly slots = new Map<string, SessionSlot>();
   private readonly titles: SessionTitleService;
   private closed = false;
 
@@ -857,7 +886,7 @@ export class WorkflowPipelineEngine {
   private get store() { return this.options.store; }
   private get orchestrator() { return this.options.orchestrator; }
 
-  hasActiveRun(sessionId: string) { return this.active.has(sessionId); }
+  hasActiveRun(sessionId: string) { return this.slots.has(sessionId); }
   /** 打开会话或启动时补偿未能写入时间线的编排总结。 */
   recoverWorkflowChatDeliveries(sessionId?: string, limit = 20) {
     if (this.closed) return 0;
@@ -982,8 +1011,45 @@ export class WorkflowPipelineEngine {
 
   private assertIdle(sessionId: string, ignoreQueue = false) {
     this.store.session(sessionId);
-    if (this.closed || this.hasActiveRun(sessionId)) throw new ApiError(40301, '该会话已有活跃流水线或运行时正在关闭');
+    if (this.closed || this.slots.has(sessionId)) throw new ApiError(40301, '该会话已有活跃流水线或运行时正在关闭');
     this.options.assertSessionIdle(sessionId, ignoreQueue);
+  }
+
+  private reserveSlot(sessionId: string, ignoreQueue = false, runId?: string) {
+    this.assertIdle(sessionId, ignoreQueue);
+    const slot: SessionSlot = {
+      token: Symbol('workflow-session'),
+      controller: new AbortController(),
+      done: Promise.withResolvers<void>(),
+      ...(runId ? { runId } : {}),
+    };
+    slot.done.promise.catch(() => {});
+    this.slots.set(sessionId, slot);
+    return slot;
+  }
+
+  private releaseSlot(sessionId: string, slot: SessionSlot) {
+    if (this.slots.get(sessionId) !== slot) return;
+    this.slots.delete(sessionId);
+    if (slot.execution && this.active.get(sessionId) === slot.execution) {
+      this.active.delete(sessionId);
+    }
+    slot.done.resolve();
+  }
+
+  private clearExecution(execution: Execution) {
+    if (this.active.get(execution.run.sessionId) === execution) {
+      this.active.delete(execution.run.sessionId);
+    }
+  }
+
+  private async withSlot<T>(sessionId: string, runId: string, work: (slot: SessionSlot) => Promise<T>) {
+    const slot = this.reserveSlot(sessionId, false, runId);
+    try {
+      return await work(slot);
+    } finally {
+      this.releaseSlot(sessionId, slot);
+    }
   }
 
   async start(sessionId: string, input: WorkflowStartInput) {
@@ -998,87 +1064,101 @@ export class WorkflowPipelineEngine {
   private async startRun(
     sessionId: string, input: WorkflowStartInput, fromQueue: boolean, onRunCreated?: () => void
   ) {
-    this.assertIdle(sessionId, fromQueue);
-    const mode = input.mode ?? 'full';
-    const profileSnapshot = this.configuredProfile(input);
-    const graphSnapshot = this.activeGraph();
-    const { resolvedRoles, missing } = await this.resolveProfile(profileSnapshot, mode, graphSnapshot);
-    this.assertIdle(sessionId, fromQueue);
-    if (missing.length && !input.fallbackUnavailableToNative) {
-      throw new ApiError(40001, '以下角色的引擎不可用：' + missing.map(role =>
-        orchestrationRoleNames[role.role] + '（' + role.role + '，' + role.name + '）：' + role.reason).join('；'));
-    }
-    for (const role of orchestrationRoles) {
-      const resolved = resolvedRoles[role];
-      const binding = resolved.binding;
-      profileSnapshot.roles[role] = {
-        ...profileSnapshot.roles[role],
-        modelId: resolved.modelId,
-        modelSource: binding.source,
-        modelBinding: binding,
-        ...(binding.source === 'creaone' && binding.connectionId
-          ? { sharedConnectionId: binding.connectionId } : {}),
-      };
-      if (binding.source !== 'creaone') delete profileSnapshot.roles[role].sharedConnectionId;
-    }
-    if (missing.length) {
-      const native = await this.probe(NATIVE_HARNESS);
-      this.assertIdle(sessionId, fromQueue);
-      if (!native.available || !native.authenticated) {
-        throw new ApiError(40001, 'CreaOne 内置引擎无法用于回退：' + (native.reason || '请检查内置引擎设置'));
-      }
-      for (const { role } of missing) {
-        profileSnapshot.roles[role] = {
-          ...profileSnapshot.roles[role], harnessId: NATIVE_HARNESS, modelId: native.defaultModel,
-          modelSource: 'native', modelBinding: { source: 'native', modelId: native.defaultModel },
-        };
-        delete profileSnapshot.roles[role].sharedConnectionId;
-      }
-    }
-    for (const role of participatingRoles(mode, graphSnapshot)) {
-      if (!this.options.registry.has(profileSnapshot.roles[role].harnessId)) {
-        throw new ApiError(40001, orchestrationRoleNames[role] + '引擎已被移除，请重新预检');
-      }
-    }
-    const controller = new AbortController();
-    const status = mode === 'review_only' ? 'reviewing' : 'planning';
-    const turnId = randomUUID();
-    const { workspaceId } = this.store.session(sessionId);
-    const attachments = this.captureWorkflowAttachments(sessionId, input.attachments);
-    // 队列启动时把创建运行记录和消费队首放在同一事务中，提交后再发布和执行。
-    // 若在两者之间退出，重启后不会同时看到原运行和残留队首而重复启动同一任务。
-    const run = this.store.transaction(() => {
-      const created = this.store.createWorkflowRun({
-        sessionId, workspaceId, turnId, mode, prompt: input.prompt, status, currentPhase: status,
-        maxRounds: profileSnapshot.maxReviewRounds, profileSnapshot, graphSnapshot, attachments,
-        activeEdgeIds: [], loopTriggered: false,
-      });
-      onRunCreated?.();
-      return created;
-    });
-    const context = { sessionId, turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true };
-    const execution = { run, context, controller, done: Promise.withResolvers<void>(),
-      requireImplementationFiles: this.store.workspace(workspaceId).kind === 'coding', attemptId: randomUUID() } satisfies Execution;
-    this.active.set(sessionId, execution);
+    const slot = this.reserveSlot(sessionId, fromQueue);
+    let launched = false;
     try {
+      const mode = input.mode ?? 'full';
+      const profileSnapshot = this.configuredProfile(input);
+      const graphSnapshot = this.activeGraph();
+      const { resolvedRoles, missing } = await abortable(
+        this.resolveProfile(profileSnapshot, mode, graphSnapshot), slot.controller.signal,
+      );
+      slot.controller.signal.throwIfAborted();
+      if (missing.length && !input.fallbackUnavailableToNative) {
+        throw new ApiError(40001, '以下角色的引擎不可用：' + missing.map(role =>
+          orchestrationRoleNames[role.role] + '（' + role.role + '，' + role.name + '）：' + role.reason).join('；'));
+      }
+      for (const role of orchestrationRoles) {
+        const resolved = resolvedRoles[role];
+        const binding = resolved.binding;
+        profileSnapshot.roles[role] = {
+          ...profileSnapshot.roles[role],
+          modelId: resolved.modelId,
+          modelSource: binding.source,
+          modelBinding: binding,
+          ...(binding.source === 'creaone' && binding.connectionId
+            ? { sharedConnectionId: binding.connectionId } : {}),
+        };
+        if (binding.source !== 'creaone') delete profileSnapshot.roles[role].sharedConnectionId;
+      }
+      if (missing.length) {
+        const native = await abortable(this.probe(NATIVE_HARNESS), slot.controller.signal);
+        slot.controller.signal.throwIfAborted();
+        if (!native.available || !native.authenticated) {
+          throw new ApiError(40001, 'CreaOne 内置引擎无法用于回退：' + (native.reason || '请检查内置引擎设置'));
+        }
+        for (const { role } of missing) {
+          profileSnapshot.roles[role] = {
+            ...profileSnapshot.roles[role], harnessId: NATIVE_HARNESS, modelId: native.defaultModel,
+            modelSource: 'native', modelBinding: { source: 'native', modelId: native.defaultModel },
+          };
+          delete profileSnapshot.roles[role].sharedConnectionId;
+        }
+      }
+      for (const role of participatingRoles(mode, graphSnapshot)) {
+        if (!this.options.registry.has(profileSnapshot.roles[role].harnessId)) {
+          throw new ApiError(40001, orchestrationRoleNames[role] + '引擎已被移除，请重新预检');
+        }
+      }
+      const status = mode === 'review_only' ? 'reviewing' : 'planning';
+      const turnId = randomUUID();
+      const { workspaceId } = this.store.session(sessionId);
+      const attachments = this.captureWorkflowAttachments(sessionId, input.attachments);
+      // 队列启动时把创建运行记录和消费队首放在同一事务中，提交后再发布和执行。
+      // 若在两者之间退出，重启后不会同时看到原运行和残留队首而重复启动同一任务。
+      const run = this.store.transaction(() => {
+        const created = this.store.createWorkflowRun({
+          sessionId, workspaceId, turnId, mode, prompt: input.prompt, status, currentPhase: status,
+          maxRounds: profileSnapshot.maxReviewRounds, profileSnapshot, graphSnapshot, attachments,
+          activeEdgeIds: [], loopTriggered: false,
+        });
+        onRunCreated?.();
+        return created;
+      });
+      const context = {
+        sessionId, turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: slot.controller.signal, captureWorkspaceDiff: true,
+      };
+      const execution: Execution = {
+        run, context, controller: slot.controller, done: slot.done, slot,
+        requireImplementationFiles: this.store.workspace(workspaceId).kind === 'coding', attemptId: randomUUID(),
+      };
+      slot.runId = run.id;
+      slot.execution = execution;
+      this.active.set(sessionId, execution);
       this.publish(run);
       // 默认「新会话」且用户未改名时，基于本次编排需求异步总结会话标题（失败降级提炼）。
       this.titles.schedule(sessionId, {
         prompt: run.prompt,
         fallbackLabel: run.mode === 'review_only' ? '工作区代码审测' : '协同编排任务',
       });
+      queueMicrotask(() => {
+        void this.execute(execution).then(execution.done.resolve, execution.done.reject);
+        void execution.done.promise.catch(() => {});
+      });
+      launched = true;
+      return run;
     } catch (error) {
-      // 登记之后的收尾步骤失败时，不能把会话留在「有活跃流水线」：撤销登记并把这次运行标记为失败。
-      this.active.delete(sessionId);
-      execution.controller.abort();
-      this.store.updateWorkflowRun(run.id, { status: 'failed', errorMessage: apiError(error).message });
+      slot.controller.abort();
+      if (slot.execution) {
+        this.options.island?.clearWorkflowGate(slot.execution.run.id);
+        this.store.updateWorkflowRun(slot.execution.run.id, {
+          status: 'failed', errorMessage: apiError(error).message,
+        });
+      }
       throw error;
+    } finally {
+      if (!launched) this.releaseSlot(sessionId, slot);
     }
-    queueMicrotask(() => {
-      void this.execute(execution).then(execution.done.resolve, execution.done.reject);
-      void execution.done.promise.catch(() => {});
-    });
-    return run;
   }
 
   /**
@@ -1092,56 +1172,61 @@ export class WorkflowPipelineEngine {
     const sessionId = original.sessionId;
     // 恢复的是已出队的原运行；重启后保留的后续队列可以继续暂停，不能阻止原任务恢复。
     // 这里只忽略队列，仍会拒绝聊天轮次或其他协同任务正在占用同一会话的情况。
-    this.assertIdle(sessionId, true);
-    if (original.graphSnapshot?.execution) validateWorkflowGraph(original.graphSnapshot);
-    const profile = JSON.parse(JSON.stringify(original.profileSnapshot)) as OrchestrationProfile;
-    const workspace = this.store.workspace(original.workspaceId);
-    const controller = new AbortController();
-    const context: OrchestratorContext = {
-      sessionId, turnId: original.turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true,
-    };
-    const execution: Execution = {
-      run: { ...original, profileSnapshot: profile }, context, controller, done: Promise.withResolvers<void>(),
-      requireImplementationFiles: workspace.kind === 'coding', resumingPhase: original.currentPhase, attemptId: randomUUID(),
-    };
-    const initialStatus: WorkflowRunStatus = recovery.action === 'implement' ? 'implementing'
-      : recovery.action === 'fix' ? 'fixing'
-        : recovery.action === 'review' || recovery.action === 'settle' ? 'reviewing' : 'planning';
-    const recoveryStartedAt = now();
-    const previousRecords = (original.recoveryRecords ?? []).map(record =>
-      record.finishedAt && record.outcome
-        ? record
-        : { ...record, finishedAt: recoveryStartedAt, outcome: 'interrupted' as const });
-    const recoveryRecord: WorkflowRecoveryRecord = {
-      id: randomUUID(),
-      startedAt: recoveryStartedAt,
-      sourcePhase: original.currentPhase,
-      sourcePhaseLabel: recovery.phaseLabel,
-      action: recovery.action,
-      actionLabel: recovery.actionLabel,
-      summary: recovery.summary,
-      warnings: [...recovery.warnings],
-      checks: [],
-    };
-    execution.recoveryRecordId = recoveryRecord.id;
-    this.active.set(sessionId, execution);
+    const slot = this.reserveSlot(sessionId, true, original.id);
+    let launched = false;
     try {
+      if (original.graphSnapshot?.execution) validateWorkflowGraph(original.graphSnapshot);
+      const profile = JSON.parse(JSON.stringify(original.profileSnapshot)) as OrchestrationProfile;
+      const workspace = this.store.workspace(original.workspaceId);
+      const context: OrchestratorContext = {
+        sessionId, turnId: original.turnId, masterHarness: NATIVE_HARNESS, depth: 0,
+        signal: slot.controller.signal, captureWorkspaceDiff: true,
+      };
+      const execution: Execution = {
+        run: { ...original, profileSnapshot: profile }, context, controller: slot.controller, done: slot.done, slot,
+        requireImplementationFiles: workspace.kind === 'coding', resumingPhase: original.currentPhase, attemptId: randomUUID(),
+      };
+      const initialStatus: WorkflowRunStatus = recovery.action === 'implement' ? 'implementing'
+        : recovery.action === 'fix' ? 'fixing'
+          : recovery.action === 'review' || recovery.action === 'settle' ? 'reviewing' : 'planning';
+      const recoveryStartedAt = now();
+      const previousRecords = (original.recoveryRecords ?? []).map(record =>
+        record.finishedAt && record.outcome
+          ? record
+          : { ...record, finishedAt: recoveryStartedAt, outcome: 'interrupted' as const });
+      const recoveryRecord: WorkflowRecoveryRecord = {
+        id: randomUUID(),
+        startedAt: recoveryStartedAt,
+        sourcePhase: original.currentPhase,
+        sourcePhaseLabel: recovery.phaseLabel,
+        action: recovery.action,
+        actionLabel: recovery.actionLabel,
+        summary: recovery.summary,
+        warnings: [...recovery.warnings],
+        checks: [],
+      };
+      execution.recoveryRecordId = recoveryRecord.id;
+      slot.execution = execution;
+      this.active.set(sessionId, execution);
       this.update(execution, {
         status: initialStatus, currentPhase: initialStatus, errorMessage: null, haltReason: null,
         finalReportMd: '', activeEdgeIds: [], loopTriggered: false,
         recoveryRecords: [...previousRecords, recoveryRecord].slice(-20),
       });
-    } catch (error) {
-      this.active.delete(sessionId);
-      controller.abort();
-      throw error;
+      queueMicrotask(() => {
+        void this.resumeExecution(execution)
+          .then(execution.done.resolve, execution.done.reject);
+        void execution.done.promise.catch(() => {});
+      });
+      launched = true;
+      return execution.run;
+    } finally {
+      if (!launched) {
+        slot.controller.abort();
+        this.active.delete(sessionId);
+        this.releaseSlot(sessionId, slot);
+      }
     }
-    queueMicrotask(() => {
-      void this.resumeExecution(execution)
-        .then(execution.done.resolve, execution.done.reject);
-      void execution.done.promise.catch(() => {});
-    });
-    return execution.run;
   }
 
   /**
@@ -1153,8 +1238,16 @@ export class WorkflowPipelineEngine {
   async retryStage(runId: string, role: OrchestrationRoleId, override?: WorkflowRetryStageInput): Promise<WorkflowRetryStageResult> {
     const run = this.store.workflowRun(runId);
     const sessionId = run.sessionId;
-    // 与「启动流水线」一致：会话流水线未结束，或存在进行中的聊天轮次/协同任务时不得重跑，避免并发写同一工作区。
-    this.assertIdle(sessionId);
+    return this.withSlot(sessionId, run.id, slot => this.retryStageReserved(run, role, override, slot));
+  }
+
+  private async retryStageReserved(
+    run: WorkflowRun,
+    role: OrchestrationRoleId,
+    override: WorkflowRetryStageInput | undefined,
+    slot: SessionSlot,
+  ): Promise<WorkflowRetryStageResult> {
+    const sessionId = run.sessionId;
     if (!participatingRoles(run.mode, run.graphSnapshot).includes(role)) throw new ApiError(40001, '该阶段不属于本次运行，无法重跑');
     const profile = JSON.parse(JSON.stringify(run.profileSnapshot)) as OrchestrationProfile;
     let retryRouteProblem: string | undefined;
@@ -1207,17 +1300,21 @@ export class WorkflowPipelineEngine {
     const workspace = this.store.workspace(run.workspaceId);
     const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
     const phase: WorkflowStageRecord['phase'] = role === 'planner' ? 'planning' : role === 'reviewer' ? 'reviewing' : 'implementing';
-    const controller = new AbortController();
+    const controller = slot.controller;
     const context: OrchestratorContext = {
-      sessionId, turnId: run.turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true,
+      sessionId, turnId: run.turnId, masterHarness: NATIVE_HARNESS, depth: 0,
+      signal: slot.controller.signal, captureWorkspaceDiff: true,
     };
     if (run.graphSnapshot?.execution) validateWorkflowGraph(run.graphSnapshot);
     const runForExec: WorkflowRun = { ...run, profileSnapshot: profile };
-    const execution: Execution = { run: runForExec, context, controller, done: Promise.withResolvers<void>(),
-      requireImplementationFiles: workspace.kind === 'coding', attemptId: randomUUID() };
+    const execution: Execution = {
+      run: runForExec, context, controller: slot.controller, done: slot.done, slot,
+      requireImplementationFiles: workspace.kind === 'coding', attemptId: randomUUID(),
+    };
     const priorStatus = run.status;
     const priorPhase = run.currentPhase;
     const activeEdgeIds = run.activeEdgeIds ?? [];
+    slot.execution = execution;
     this.active.set(sessionId, execution);
     const runningStatus: WorkflowRunStatus = phase === 'planning' ? 'planning' : phase === 'reviewing' ? 'reviewing' : 'implementing';
     try {
@@ -1344,9 +1441,10 @@ export class WorkflowPipelineEngine {
       return { run: execution.run, retryError };
     } finally {
       if (controller.signal.aborted) await this.abortAttemptWorkers(execution);
-      this.active.delete(sessionId);
+      this.clearExecution(execution);
+      this.releaseSlot(sessionId, slot);
       this.options.island?.clearWorkflowGate(run.id);
-      this.options.onSettled?.(sessionId, this.store.workflowRun(runId).status);
+      this.options.onSettled?.(sessionId, this.store.workflowRun(run.id).status);
       // 中止与关闭流程会等待这次执行退出，重跑结束后必须给出信号。
       execution.done.resolve();
     }
@@ -1354,10 +1452,17 @@ export class WorkflowPipelineEngine {
 
   /** 从当前进度继续流水线：基于已有规格直接进入「审测→返工→交付」循环（不重新规划/实现）。extraRounds>0 时先提高审测轮次上限。 */
   async continueRun(runId: string, extraRounds = 0): Promise<WorkflowRun> {
-    let run = this.store.workflowRun(runId);
+    const run = this.store.workflowRun(runId);
+    return this.withSlot(run.sessionId, run.id, slot => this.continueRunReserved(run, extraRounds, slot));
+  }
+
+  private async continueRunReserved(
+    initialRun: WorkflowRun,
+    extraRounds: number,
+    slot: SessionSlot,
+  ): Promise<WorkflowRun> {
+    let run = initialRun;
     const sessionId = run.sessionId;
-    // 与「启动流水线」一致：会话流水线未结束，或存在进行中的聊天轮次/协同任务时不得并发继续。
-    this.assertIdle(sessionId);
     if (!run.specMd && !run.tasksMd && run.mode !== 'review_only') {
       throw new ApiError(40001, '该运行尚无规划产物（规格书/任务拆解），无法继续');
     }
@@ -1373,17 +1478,20 @@ export class WorkflowPipelineEngine {
     const plannedRun = extra > 0 ? { ...run, maxRounds: raisedRounds } : run;
     const workspace = this.store.workspace(plannedRun.workspaceId);
     const isolated = profile.useWorktreeForParallel && workspace.kind === 'coding' && Boolean(detectGitRepo(workspace.rootPath));
-    const controller = new AbortController();
+    const controller = slot.controller;
     const context: OrchestratorContext = {
       sessionId, turnId: run.turnId, masterHarness: NATIVE_HARNESS, depth: 0, signal: controller.signal, captureWorkspaceDiff: true,
     };
-    const execution: Execution = { run: { ...plannedRun, profileSnapshot: profile }, context, controller, done: Promise.withResolvers<void>(),
-      requireImplementationFiles: workspace.kind === 'coding', attemptId: randomUUID() };
+    const execution: Execution = {
+      run: { ...plannedRun, profileSnapshot: profile }, context, controller, done: slot.done, slot,
+      requireImplementationFiles: workspace.kind === 'coding', attemptId: randomUUID(),
+    };
     let reviewReuseState: 'unchanged' | 'changed' | 'unverified' = 'unchanged';
     if (pendingIssues.length && lastReview) {
       try {
-        reviewReuseState = await this.reviewReuseState(execution, lastReview);
+        reviewReuseState = await abortable(this.reviewReuseState(execution, lastReview), controller.signal);
       } catch {
+        controller.signal.throwIfAborted();
         reviewReuseState = 'unverified';
       }
     }
@@ -1408,6 +1516,7 @@ export class WorkflowPipelineEngine {
       run = this.store.updateWorkflowRun(run.id, { maxRounds: raisedRounds });
       execution.run = { ...execution.run, maxRounds: run.maxRounds, revision: run.revision };
     }
+    slot.execution = execution;
     this.active.set(sessionId, execution);
     const mode = run.mode;
     const maxRounds = run.maxRounds;
@@ -1476,7 +1585,8 @@ export class WorkflowPipelineEngine {
       return execution.run;
     } finally {
       if (controller.signal.aborted) await this.abortAttemptWorkers(execution);
-      this.active.delete(sessionId);
+      this.clearExecution(execution);
+      this.releaseSlot(sessionId, slot);
       this.options.island?.clearWorkflowGate(run.id);
       this.options.onSettled?.(sessionId, this.store.workflowRun(run.id).status);
       // 中止与关闭流程会等待这次执行退出，继续结束后必须给出信号。
@@ -1714,28 +1824,33 @@ export class WorkflowPipelineEngine {
   async abort(id: string) {
     const run = this.store.workflowRun(id);
     const execution = this.active.get(run.sessionId);
-    if (execution?.run.id !== id) return { aborted: false, run };
-    const aborted = !execution.controller.signal.aborted;
-    await this.stop(execution);
+    const slot = execution?.run.id === id
+      ? execution.slot
+      : [...this.slots.values()].find(item => item.runId === id || item.execution?.run.id === id);
+    if (!slot) return { aborted: false, run };
+    const aborted = !slot.controller.signal.aborted;
+    await this.stop(slot);
     return { aborted, run: this.store.workflowRun(id) };
   }
 
   async abortSessionRuns(sessionId: string) {
-    const execution = this.active.get(sessionId);
-    if (execution) await this.stop(execution);
+    const slot = this.slots.get(sessionId);
+    if (slot) await this.stop(slot);
   }
 
   async close() {
     this.closed = true;
-    await Promise.allSettled([...this.active.values()].map(execution => this.stop(execution)));
+    await Promise.allSettled([...this.slots.values()].map(slot => this.stop(slot)));
     await this.titles.waitIdle();
   }
 
-  private stop(execution: Execution) {
-    execution.controller.abort();
-    this.options.island?.clearWorkflowGate(execution.run.id);
-    execution.approval?.resolve(undefined);
-    return execution.done.promise;
+  private stop(slot: SessionSlot) {
+    slot.controller.abort();
+    if (slot.execution) {
+      this.options.island?.clearWorkflowGate(slot.execution.run.id);
+      slot.execution.approval?.resolve(undefined);
+    }
+    return slot.done.promise;
   }
 
   private updateStage(execution: Execution, id: string, patch: Partial<WorkflowStageRecord>) {
@@ -3167,7 +3282,7 @@ export class WorkflowPipelineEngine {
         ...(haltReason === 'review_workspace_changed' ? [] : [execution.run.reviews.at(-1)?.summary]),
         ...(execution.run.checkpointIds.length ? ['检查点：' + execution.run.checkpointIds.join('、')] : []),
       ].filter(Boolean).join('\n\n');
-      this.active.delete(sessionId);
+      this.clearExecution(execution);
       const run = execution.run;
       const recoveryRecords = this.closeRecoveryRecord(execution, status);
       const committed = this.commitTerminalReport(execution, {
@@ -3183,7 +3298,8 @@ export class WorkflowPipelineEngine {
       execution.traceFlushTimer = undefined;
       execution.dirtyTraceStages = undefined;
       this.options.island?.clearWorkflowGate(execution.run.id);
-      this.active.delete(sessionId);
+      this.clearExecution(execution);
+      if (execution.slot) this.releaseSlot(sessionId, execution.slot);
       // 终态事务失败时不能把内存中的成功结果交给队列，暂停后续任务并保留原记录供恢复核对。
       this.options.onSettled?.(sessionId, committedStatus ?? 'failed');
     }
