@@ -1,30 +1,28 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { dirname, extname, isAbsolute, join, relative } from 'node:path';
-import { allowOrigin, badRequest, parseByteRange, readBody, send, serveDeliverableVideo, validToken } from './http-helpers.ts';
+import { extname, isAbsolute, join } from 'node:path';
+import { allowOrigin, badRequest, parseByteRange, send, serveDeliverableVideo, validToken } from './http-helpers.ts';
 import { handleActivityWorkspaceRoutes } from './routes/activity-workspace-routes.ts';
+import { handleStorageRoutes, handleSystemRoutes } from './routes/app-routes.ts';
 import { handleExtensionsRoutes } from './routes/extensions-routes.ts';
 import { handleHarnessesRoutes } from './routes/harnesses-routes.ts';
 import { handleModelsRoutes } from './routes/models-routes.ts';
 import { handleOrchestrationRoutes } from './routes/orchestration-routes.ts';
+import { handleSessionsRoutes } from './routes/sessions-routes.ts';
 export { parseByteRange };
 import { TaskResultTracker } from './activity-results.ts';
 import { DagWorkflowEngine } from './workflow-dag-engine.ts';
 import type { TaskResultSignal } from './activity-results.ts';
 import { resolveDeliverableWithJobs } from './deliverables.ts';
 import { isLoopbackHostHeader, listenLoopback } from '../platform/loopback.ts';
-import { dataHome, fileInfo, hostHomeDirectory, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
+import { dataHome, fileInfo, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
 import {
-  agentConfigPatchSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
-  desktopConfigPatchSchema, draftSubmitSchema, emptyBodySchema, mergeTaskSchema,
-  previewTicketsSchema, revertCheckpointSchema,
-  maxAttachmentFileBytes, NATIVE_HARNESS, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
-  updateCheckSchema, updatePatchSchema, VERSION,
-  workflowStartSchema, zipBytesLimit,
+  maxAttachmentFileBytes, NATIVE_HARNESS, zipBytesLimit,
 } from '../shared/contract.ts';
+import { VERSION } from '../shared/contract.ts';
 import type {
   ArtifactPreview, DesktopConfig, HostBridge, ModelContextWindowItem, PreviewResource, Publish, RuntimeConfig,
   SessionStats, StreamEvents, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
@@ -35,9 +33,7 @@ import { ApiError, apiError } from '../shared/errors.ts';
 import { startDagWorkflowSchema } from '../shared/workflow-dag.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
 import { DatabaseJobs, LARGE_PREVIEW_BYTES } from '../storage/database-jobs.ts';
-import { cachedTableExport } from '../storage/artifact-blocks.ts';
-import { diffDetail, fileSummaries, tableDetail, toolDetail } from '../storage/artifact-view.ts';
-import { publicAgentTask, Store } from '../storage/db.ts';
+import { Store } from '../storage/db.ts';
 import type { StoredAcpHarness } from '../storage/db.ts';
 import { GitCheckpoints } from '../storage/git-checkpoints.ts';
 import { hash, replaceFile } from '../storage/file-state.ts';
@@ -48,7 +44,6 @@ import {
 } from '../storage/version-storage.ts';
 import { recordStorageRetentionRun, storageRetentionPolicy } from '../storage/maintenance.ts';
 import { McpManager } from '../tools/mcp-manager.ts';
-import { exportExcelToWorkspace, exportWordToWorkspace, officeExportName } from '../tools/office-tools.ts';
 import { PluginLoader } from '../tools/plugin-loader.ts';
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { TaskUsageTracker } from './task-usage.ts';
@@ -77,7 +72,6 @@ import { SessionHostTools } from './session-host-tools.ts';
 import { persistentPermissionGate } from './permission-gate.ts';
 import { SessionTitleService } from './session-title.ts';
 import { SharedModelRouter } from './shared-model-router.ts';
-import { checkUpdate } from './updater.ts';
 import type { UpdateFetcher } from './updater.ts';
 import { WorkflowPipelineEngine } from './workflow-pipeline.ts';
 
@@ -798,78 +792,18 @@ export async function startRuntime({
     }
 
     if (compacting && method !== 'GET') throw new ApiError(40901, '数据库正在整理，请稍后重试');
-    if (resource === 'app' && id === 'storage' && count === 2 && method === 'GET') {
-      return send(res, await jobs.run({ type: 'stats' }));
-    }
-    if (resource === 'app' && id === 'storage' && count === 3 && action === 'overview' && method === 'GET') {
-      if (storageCleanupPending || updatingVersions.size) throw new ApiError(40901, '正在更新存储记录，请稍后刷新');
-      return send(res, await jobs.run({ type: 'storageOverview' }));
-    }
-    if (resource === 'app' && id === 'storage' && count === 3 && action === 'retention' && method === 'GET') {
-      if (storageCleanupExclusive()) throw new ApiError(40901, '正在整理存储空间，请稍后刷新');
-      return send(res, await jobs.run({ type: 'storageRetention', input: { action: 'preview' } }));
-    }
-    if (resource === 'app' && id === 'storage' && count === 3 && action === 'retention' && method === 'POST') {
-      const input = await readBody(req, schemas.storageRetention);
-      if (input.action === 'preview') {
-        if (storageCleanupExclusive()) throw new ApiError(40901, '正在整理存储空间，请稍后重试');
-        return send(res, await jobs.run({ type: 'storageRetention', input }));
-      }
-      if (mutations > 1 || storageCleanupExclusive() || storageWorkBusy()) {
-        throw new ApiError(40901, '请等待当前任务或写入结束后再调整文件保留策略');
-      }
-      storageCleanupPending = true;
-      try {
-        return send(res, await jobs.run({ type: 'storageRetention', input }));
-      } finally {
-        storageCleanupPending = false;
-        scheduleStorageRetention();
-      }
-    }
-    if (resource === 'app' && id === 'storage' && count === 3 && action === 'delete' && method === 'POST') {
-      const input = await readBody(req, schemas.storageDelete);
-      if (mutations > 1 || storageCleanupExclusive() || storageWorkBusy()) {
-        throw new ApiError(40901, '请等待当前任务或写入结束后再删除存储文件');
-      }
-      storageCleanupPending = true;
-      try {
-        return send(res, await jobs.run({ type: 'storageDelete', ...input }));
-      } finally {
-        storageCleanupPending = false;
-      }
-    }
-    if (resource === 'app' && id === 'storage' && count === 3 && action === 'delete-batch' && method === 'POST') {
-      const input = await readBody(req, schemas.storageDeleteBatch);
-      if (mutations > 1 || storageCleanupExclusive() || storageWorkBusy()) {
-        throw new ApiError(40901, '请等待当前任务或写入结束后再删除存储文件');
-      }
-      storageCleanupPending = true;
-      try {
-        return send(res, await jobs.run({ type: 'storageDeleteBatch', ...input }));
-      } finally {
-        storageCleanupPending = false;
-      }
-    }
-    if (resource === 'app' && id === 'storage' && count === 3 && action === 'reminder' && method === 'GET') {
-      return send(res, await jobs.run({ type: 'storageReminder' }));
-    }
-    if (resource === 'app' && id === 'storage' && count === 3 && action === 'reminders' && method === 'POST') {
-      const input = await readBody(req, schemas.versionReminderRecord);
-      return send(res, await jobs.run({ type: 'storageReminderRecord', ...input }));
-    }
-    if (resource === 'app' && id === 'storage' && count === 3 && action === 'compact' && method === 'POST') {
-      await readBody(req, emptyBodySchema);
-      if (compacting || mutations > 1 || store.sessions().some(s =>
-        agent.isActive(s.id) || pipeline.hasActiveRun(s.id) || dag?.hasActiveRun(s.id) || orchestrator.hasActiveTasks(s.id))) {
-        throw new ApiError(40901, '请等待当前任务或写入完成后再整理数据库');
-      }
-      compacting = true;
-      try {
-        return send(res, await jobs.run({ type: 'compact' }));
-      } finally {
-        compacting = false;
-      }
-    }
+    if (await handleStorageRoutes({
+      req, res, method, resource, id, action, count,
+      store, jobs, orchestrator, pipeline, dag, updatingVersions,
+      getCompacting: () => compacting,
+      setCompacting: value => { compacting = value; },
+      getStorageCleanupPending: () => storageCleanupPending,
+      setStorageCleanupPending: value => { storageCleanupPending = value; },
+      getMutations: () => mutations,
+      storageCleanupExclusive, storageWorkBusy,
+      isSessionActive: sessionId => agent.isActive(sessionId),
+      scheduleStorageRetention,
+    })) return;
 
     if (await handleActivityWorkspaceRoutes({
       req, res, url, method, resource, id, action, nested, count,
@@ -894,573 +828,25 @@ export async function startRuntime({
       isHarnessActive: harnessId => agent.isHarnessActive(harnessId),
     })) return;
 
-    if (resource === 'sessions') {
-      if (id && method !== 'GET' && updatingVersions.has(id)) throw new ApiError(40901, '正在更新历史版本，请稍后重试');
-      if (count === 1 && method === 'GET') {
-        const query = url.searchParams.get('q') ?? '';
-        if (query.length > 512) throw badRequest();
-        const workspaceId = url.searchParams.get('workspaceId') || undefined;
-        return send(res, query.trim() ? await queryDatabase(res, { type: 'search', workspaceId, query }) : store.sessions(workspaceId));
-      }
-      if (count === 1 && method === 'POST') {
-        const input = await readBody(req, schemas.session);
-        if (deletingWorkspaces.has(input.workspaceId)) throw new ApiError(40301, '该工作空间正在删除');
-        return send(res, store.createSession(input));
-      }
-      if (count === 2 && method === 'PATCH' && id) {
-        const input = await readBody(req, schemas.sessionUpdate);
-        const updated = store.updateSession(id, input);
-        if (input.permissionMode === 'full') agent.gate.allowPendingForFullAccess(id);
-        if (input.title !== undefined) {
-          // 手动改名（title_auto 已置 0）写入时间线并广播，异步自动总结此后不得覆盖。
-          const event = { sessionId: id, title: updated.title };
-          store.append(id, 'system', 'session_title_updated', event);
-          publishAll('session_title_updated', event);
-        }
-        return send(res, updated);
-      }
-      if (count === 2 && method === 'DELETE' && id) {
-        const { workspaceId } = store.session(id);
-        if (deletingWorkspaces.has(workspaceId) || deletingSessions.has(id) || updatingVersions.has(id) ||
-          (agent.isActive(id) && !pipeline.hasActiveRun(id) && !dag?.hasActiveRun(id))) {
-          throw new ApiError(40301, '请先停止该会话中的任务');
-        }
-        deletingSessions.add(id);
-        try {
-          await Promise.all([pipeline.abortSessionRuns(id), dag?.abortSessionRuns(id)]);
-          await agent.forget([id], () => store.deleteSession(id));
-          await forgetSession(id);
-          return send(res, { deleted: true });
-        } finally {
-          deletingSessions.delete(id);
-        }
-      }
-      if (count === 4 && id && action === 'queue' && nested === 'workflows' && method === 'POST') {
-        const input = await readBody(req, workflowStartSchema);
-        const { workspaceId } = store.session(id);
-        assertSessionNotDeleting(id, workspaceId);
-        return send(res, queues.addWorkflow(id, input));
-      }
-      if (count === 4 && id && action === 'queue' && nested === 'dags' && method === 'POST') {
-        const input = await readBody(req, startDagWorkflowSchema);
-        const { workspaceId } = store.session(id);
-        assertSessionNotDeleting(id, workspaceId);
-        const queued = await enqueueDag(id, input);
-        return send(res, { ...queued.queue, dagRunId: queued.run.id });
-      }
-      if (count === 3 && id && action === 'dags' && method === 'GET') return send(res, dag!.runs(id));
-      if (count === 3 && id && action === 'dags' && method === 'POST') {
-        const input = await readBody(req, startDagWorkflowSchema);
-        const { workspaceId } = store.session(id);
-        assertSessionNotDeleting(id, workspaceId);
-        return send(res, await dag!.start(id, input));
-      }
-      if (attachmentPreview && id) {
-        store.session(id);
-        const meta = attachments.readMeta(id, nested);
-        if (meta.kind !== 'image') return send(res, null, new ApiError(40001, '仅支持预览图片附件'), 415);
-        const bytes = attachments.readBytes(id, nested, meta);
-        res.writeHead(200, {
-          'Content-Type': meta.mime, 'Content-Length': bytes.length,
-          'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff',
-        });
-        res.end(bytes);
-        return;
-      }
-      if (deliverablePreview && id) {
-        const path = url.searchParams.get('path');
-        if (!path || path.length > 4096) throw badRequest();
-        const file = await resolveDeliverableWithJobs(store, home, id, path, jobs);
-        const mime = deliverableVideoMime(file.target);
-        if (!mime) throw new ApiError(40001, '仅支持在应用内预览视频文件');
-        return serveDeliverableVideo(req, res, file, mime, url.searchParams.get('v'));
-      }
-      if (count === 4 && id && nested && method === 'GET') {
-        if (url.searchParams.has('page') && (action === 'args' || action === 'output' || action === 'table' || action === 'diff')) {
-          const query = url.searchParams.toString();
-          const preview = req.headers.accept === 'application/x-ndjson' ? (value: ArtifactPreview) => {
-            if (res.destroyed) return;
-            store.session(id);
-            res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' });
-            res.write(JSON.stringify({ preview: value }) + '\n');
-          } : undefined;
-          try {
-            const result = await queryDatabase(res, {
-              type: 'page', sessionId: id, kind: action, id: nested, query,
-              large: isLargePreview(id, action, nested, query),
-            }, preview);
-            store.session(id);
-            if (!res.headersSent) return send(res, result);
-            res.end(JSON.stringify({ code: 0, message: 'ok', data: result }) + '\n');
-          } catch (cause) {
-            if (!res.headersSent) throw cause;
-            const { code, message } = apiError(cause);
-            if (!res.destroyed) res.end(JSON.stringify({ code, message, data: null }) + '\n');
-          }
-          return;
-        }
-        if (action === 'args' || action === 'output') return send(res, toolDetail(store, id, nested, action));
-        if (action === 'table') return send(res, tableDetail(store, id, nested));
-        if (action === 'diff') return send(res, diffDetail(store, id, nested, url.searchParams));
-      }
-      // 停止当前轮并发送的操作进度：断线重试、重复提交与重连时按请求标识查询和处理。
-      if (id && action === 'turn-input' && nested === 'operations' && operation) {
-        if (method === 'GET' && count === 5) return send(res, turnInput.operation(id, operation));
-        if (method === 'POST' && count === 6 && parts[5] === 'resolve') {
-          return send(res, turnInput.resolve(id, operation, await readBody(req, schemas.turnInputResolve)));
-        }
-      }
-      if (count === 3 && id) {
-        if (method === 'POST' && action === 'previews') {
-          store.session(id);
-          const input = await readBody(req, previewTicketsSchema);
-          return send(res, { tickets: await Promise.all(input.resources.map(resource => issuePreviewTicket(id, resource))) });
-        }
-        if (method === 'POST' && action === 'attachments') {
-          store.session(id);
-          const input = await readBody(req, schemas.attachmentUpload, maxAttachmentBodyBytes);
-          const { workspaceId } = store.session(id);
-          assertSessionNotDeleting(id, workspaceId);
-          return send(res, attachments.save(id, input, store.sentAttachmentIds(id)));
-        }
-        if (method === 'GET' && action === 'browser') return send(res, browser.get(id));
-        if (method === 'GET' && (action === 'versions' || action === 'source-turn')) {
-          store.session(id);
-          const value = url.searchParams.get(action === 'versions' ? 'path' : 'turnId');
-          if (!value || value.length > 4096) throw badRequest();
-          const result = await queryDatabase(res, action === 'versions'
-            ? { type: 'versions', sessionId: id, path: value }
-            : { type: 'sourceTurn', sessionId: id, turnId: value });
-          store.session(id);
-          return send(res, result);
-        }
-        if (method === 'GET' && action === 'files') {
-          store.session(id);
-          const catalog = await queryDatabase(res, { type: 'files', sessionId: id });
-          store.session(id);
-          return send(res, catalog);
-        }
-        if (method === 'GET' && action === 'history') {
-          const cursor = url.searchParams.get('before');
-          let before: number | undefined;
-          if (cursor !== null) {
-            const parsed = Number(cursor);
-            if (cursor.length > 128 || !Number.isFinite(parsed) || parsed <= 0 ||
-                String(parsed) !== cursor) throw badRequest();
-            before = parsed;
-          }
-          // 用户打开会话（首次页）时补偿此前写入时间线失败的编排总结；失败记录保留脱敏错误码与重试次数。
-          if (cursor === null) pipeline.recoverWorkflowChatDeliveries(id);
-          const page = store.historyPage(id, before, compact);
-          const turnIds = new Set<string>();
-          for (const { payload } of page.events) {
-            if (typeof payload.turnId === 'string') turnIds.add(payload.turnId);
-          }
-          send(res, { ...page, usage: taskUsage.list(id, [...turnIds]) });
-          if (compact && cursor === null) warmFileSources(page.before ? id : undefined);
-          if (compact && page.events.some(({ payload }) => payload.argsRef || payload.outputRef)) {
-            // 预热失败不影响历史消息，真正打开产物时仍会正常重试。
-            void jobs.preparePreview().catch(() => {});
-          }
-          return;
-        }
-        if (method === 'GET' && action === 'events') return send(res, store.workbenchEvents(id));
-        if (method === 'GET' && action === 'handoff-options') {
-          assertSessionAvailable(id);
-          return send(res, agent.handoffOptions(id));
-        }
-        if (method === 'GET' && action === 'handoff-card') {
-          assertSessionAvailable(id);
-          const harnessId = url.searchParams.get('harnessId') ?? '';
-          if (!harnessId) throw badRequest();
-          return send(res, agent.handoffCard(id, harnessId));
-        }
-        if (method === 'POST' && action === 'handoff-confirm') {
-          assertSessionAvailable(id);
-          return send(res, agent.confirmHandoff(id, await readBody(req, schemas.handoffConfirm)));
-        }
-        if (method === 'POST' && action === 'handoff-cancel') {
-          assertSessionAvailable(id);
-          return send(res, agent.cancelHandoff(id, await readBody(req, schemas.handoffCancel)));
-        }
-        if (method === 'PATCH' && action === 'reviews') {
-          const input = await readBody(req, schemas.reviewEdit);
-          assertSessionNotDeleting(id, store.session(id).workspaceId);
-          return send(res, store.editReview(id, input));
-        }
-        if (method === 'GET' && action === 'write-recovery') return send(res, snapshots.journal.list(id));
-        if (method === 'GET' && action === 'snapshots') return send(res, snapshots.list(id, compact));
-        if (method === 'GET' && action === 'checkpoints') {
-          const list = store.gitCheckpoints(id);
-          return send(res, compact ? list.map(fileSummaries) : list);
-        }
-        if (method === 'GET' && action === 'approvals') {
-          store.session(id);
-          return send(res, gate.listPending(id));
-        }
-        if (method === 'GET' && action === 'tasks') {
-          const list = store.agentTasks(id).map(publicAgentTask);
-          return send(res, compact ? list.map(fileSummaries) : list);
-        }
-        if (method === 'GET' && action === 'workflows') return send(res, store.workflowRuns(id));
-        if (method === 'POST' && action === 'workflows') return send(res, await pipeline.start(id, await readBody(req, workflowStartSchema)));
-        if (streaming) {
-          store.session(id);
-          // 浏览器 EventSource 不能自定义请求头，重连时通过 after 查询参数带上最后收到的事件 ID，只补发其后的帧。
-          const last = req.headers['last-event-id'] ?? url.searchParams.get('after');
-          return streams.connect(id, res, typeof last === 'string' ? last : undefined,
-            agent.activeTurnId(id) ?? pipeline.activeTurnId(id) ?? dag?.activeTurnId(id), compact);
-        }
-        if (method === 'GET' && action === 'usage') {
-          store.session(id);
-          return send(res, taskUsage.list(id));
-        }
-        if (action === 'queue') {
-          if (method === 'GET') {
-            store.session(id);
-            return send(res, queues.get(id));
-          }
-          if (method === 'POST') {
-            const input = await readBody(req, schemas.message);
-            const { workspaceId } = store.session(id);
-            assertSessionNotDeleting(id, workspaceId);
-            return send(res, queues.add(id, input));
-          }
-          if (method === 'PATCH') {
-            const input = await readBody(req, schemas.queueEdit);
-            const { workspaceId } = store.session(id);
-            assertSessionNotDeleting(id, workspaceId);
-            return send(res, queues.edit(id, input));
-          }
-        }
-        if (method === 'POST' && action === 'messages') {
-          const input = await readBody(req, schemas.message);
-          assertSessionAvailable(id);
-          // 优先消息登记后到新轮提交前，不允许普通直发插到中间；排队仍然可以。
-          if (turnInput.hasPending(id)) {
-            throw new ApiError(40901, '请先处理「停止当前轮并发送」；也可以把新要求加入队列', 'OPERATION_ACTIVE');
-          }
-          // 队列暂停时仍可单独处理当前轮未完成的步骤，不会连带恢复后续指令。
-          const queue = queues.get(id);
-          if (queue.items.length && !queue.paused) throw new ApiError(40301, '请加入队列，或先处理待发送指令');
-          const session = store.session(id);
-          const imported = store.externalSessionImport(id);
-          const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
-          const keepsNativeRoute = input.modelSource !== 'creaone' && !input.providerId && !store.sessionProvider(id);
-          if (imported?.resumeBound && keepsNativeRoute && target === imported.sourceHarness &&
-              (target === 'claude-code' || target === 'codex')) {
-            const binding = store.harnessBinding(id, target);
-            if (binding?.externalSessionId) {
-              const externalSessionId = binding.externalSessionId;
-              const cwd = store.workspace(session.workspaceId).rootPath ?? hostHomeDirectory();
-              // HTTP 入口先做轻量预检，保留同步拒绝；session-router 在真正派发前
-              // 再做一次完整核验，不能为了省一次分页就跳过最终内容校验。
-              await externalSessions.withResumeCheck(id, () =>
-                externalSessions.verifyResume(id, target, externalSessionId, cwd, shutdown.signal, {
-                  fullHistory: false,
-                }));
-              // 异步核验期间可能被删除、启动编排、入队或发起「停止当前轮并发送」，需二次复核。
-              assertSessionAvailable(id);
-              if (turnInputOperations.pending(id)) {
-                throw new ApiError(40901, '请先处理「停止当前轮并发送」；也可以把新要求加入队列', 'OPERATION_ACTIVE');
-              }
-              const latestQueue = queues.get(id);
-              if (latestQueue.items.length && !latestQueue.paused) {
-                throw new ApiError(40301, '请加入队列，或先处理待发送指令');
-              }
-            }
-          }
-          const started = agent.start(id, input);
-          await started.ready;
-          return send(res, { turnId: started.turnId, accepted: started.accepted });
-        }
-        if (method === 'POST' && action === 'guidance') {
-          const input = await readBody(req, schemas.guidance);
-          assertSessionAvailable(id);
-          return send(res, await queues.guide(id, input));
-        }
-        if (method === 'POST' && action === 'harness') {
-          const input = await readBody(req, switchSessionHarnessSchema);
-          assertSessionAvailable(id);
-          return send(res, agent.switchHarness(id, input));
-        }
-        if (method === 'POST' && action === 'compact') {
-          const input = await readBody(req, schemas.compact);
-          assertSessionAvailable(id);
-          return send(res, await agent.compactSession(id, input));
-        }
-        if (method === 'POST' && action === 'abort') {
-          // 旧客户端不带请求体；新版带上预期轮次，迟到的停止不会波及后来启动的轮次。
-          const { turnId } = await readBody(req, schemas.sessionAbort);
-          store.session(id);
-          if (turnId && (agent.activeTurnId(id) ?? pipeline.activeTurnId(id) ?? dag?.activeTurnId(id)) !== turnId) {
-            throw new ApiError(40901, '当前轮次已变化，没有发送停止请求', 'TURN_CHANGED');
-          }
-          if (pipeline.hasActiveRun(id)) {
-            await pipeline.abortSessionRuns(id);
-            return send(res, { aborted: true });
-          }
-          if (dag?.hasActiveRun(id)) {
-            await dag.abortSessionRuns(id);
-            return send(res, { aborted: true });
-          }
-          return send(res, { aborted: await agent.abort(id) });
-        }
-        if (action === 'turn-input' && method === 'GET') return send(res, turnInput.snapshot(id));
-        if (action === 'turn-input' && method === 'POST' && count === 3) {
-          return send(res, await turnInput.stopAndSend(id, await readBody(req, schemas.stopAndSend)));
-        }
-      }
-      if (id && action === 'tasks' && nested && operation === 'draft' && count === 5 && method === 'GET') {
-        return send(res, await orchestrator.draftPreview(id, nested));
-      }
-      if (id && action === 'tasks' && nested && count === 5 && method === 'POST') {
-        if (operation === 'draft') {
-          const input = await readBody(req, draftSubmitSchema);
-          assertSessionAvailable(id);
-          return send(res, await orchestrator.draftSubmit(id, nested, input));
-        }
-        if (operation === 'merge') {
-          const { force } = await readBody(req, mergeTaskSchema);
-          assertSessionAvailable(id);
-          return send(res, await orchestrator.mergeTask(id, nested, force === true));
-        }
-        if (operation === 'cancel') {
-          await readBody(req, emptyBodySchema);
-          assertSessionAvailable(id);
-          return send(res, await orchestrator.cancelSessionTask(id, nested));
-        }
-        if (operation === 'discard') {
-          await readBody(req, emptyBodySchema);
-          assertSessionAvailable(id);
-          return send(res, await orchestrator.discardTask(id, nested));
-        }
-      }
-      if (id && action === 'browser' && method === 'POST') {
-        if (count === 4 && nested === 'open') {
-          const { url, mode } = await readBody(req, browserOpenSchema);
-          return send(res, await browser.open(id, url, mode));
-        }
-        if (count === 4 && nested === 'observe') {
-          const { mode } = await readBody(req, browserObserveSchema);
-          return send(res, await browser.observe(id, mode));
-        }
-        if (count === 4 && nested === 'act') return send(res, await browser.act(id, await readBody(req, browserActSchema)));
-        if (count === 4 && nested === 'visibility') {
-          const { visible } = await readBody(req, browserVisibilitySchema);
-          return send(res, await browser.setVisibility(id, visible));
-        }
-        if (count === 4 && nested === 'close') {
-          await readBody(req, emptyBodySchema);
-          return send(res, await browser.closePage(id));
-        }
-        if (count === 5 && nested === 'handoff' && operation === 'resolve') {
-          const { action } = await readBody(req, browserResolveSchema);
-          return send(res, await browser.resolve(id, action));
-        }
-      }
-      if (count === 4 && id && action === 'export' && method === 'POST' && (nested === 'excel' || nested === 'word' || nested === 'table')) {
-        const session = store.session(id);
-        assertSessionNotDeleting(id, session.workspaceId);
-        const root = store.workspace(session.workspaceId).rootPath;
-        const turnId = randomUUID();
-        const context = {
-          sessionId: id, turnId, snapshots, signal: shutdown.signal,
-          // 生成文档期间会话可能被并发删除：落盘前再次确认会话仍在且未处于删除中，避免留下孤儿快照。
-          beforeSave: () => assertSessionNotDeleting(id, store.session(id).workspaceId),
-          onSnapshot: (snapshot: Parameters<AgentLoop['recordSnapshot']>[2]) => agent.recordSnapshot(id, turnId, snapshot, 'export'),
-        };
-        const target = (name: string) => root
-          ? resolveHostPath(root, name, { allowMissing: true, protectedHome: home }).target
-          : workspacePath(home, join('exports', id, name), true);
-        if (nested === 'table') {
-          const { eventId, indices } = await readBody(req, schemas.exportTableRows);
-          let table = cachedTableExport(store, id, eventId, indices);
-          if (!table) {
-            await queryDatabase(res, { type: 'page', kind: 'table', sessionId: id, id: eventId, query: 'page=0' });
-            table = cachedTableExport(store, id, eventId, indices);
-            if (!table) throw new ApiError(40901, '表格缓存已更新，请重试');
-          }
-          const name = officeExportName(table.title, '.xlsx');
-          return send(res, await agent.withFileTargetLock(id, target(name), () =>
-            exportExcelToWorkspace(root, table!, context)));
-        }
-        let result;
-        if (nested === 'excel') {
-          const payload = await readBody(req, schemas.exportExcel);
-          const name = officeExportName(payload.title, '.xlsx', payload.fileName);
-          result = await agent.withFileTargetLock(id, target(name), () =>
-            exportExcelToWorkspace(root, payload, context));
-        } else {
-          const payload = await readBody(req, schemas.exportWord);
-          const name = officeExportName(payload.title, '.docx', payload.fileName);
-          result = await agent.withFileTargetLock(id, target(name), () =>
-            exportWordToWorkspace(root, payload, context));
-        }
-        return send(res, result);
-      }
-      if (count === 4 && id && action === 'versions' && method === 'POST' && (nested === 'storage' || nested === 'move')) {
-        const job: DatabaseJob = nested === 'storage'
-          ? { type: 'versionStorage', sessionId: id, input: await readBody(req, schemas.versionStorage) }
-          : { type: 'versionMove', sessionId: id, input: await readBody(req, schemas.versionMove) };
-        const { workspaceId } = store.session(id);
-        assertSessionNotDeleting(id, workspaceId);
-        const clean = job.type === 'versionStorage' && (job.input.action === 'clean' || job.input.action === 'run');
-        const cleanSessions = clean && job.type === 'versionStorage' &&
-          (job.input.action === 'run' || job.input.scope === 'all')
-          ? store.sessions().map(session => session.id) : [id];
-        const batch = job.input.action === 'linkBatch';
-        if (clean || batch || job.input.action === 'link' || job.input.action === 'unlink') {
-          if (cleanSessions.some(sessionId => agent.isActive(sessionId) || orchestrator.hasActiveTasks(sessionId) ||
-              pipeline.hasActiveRun(sessionId) || dag?.hasActiveRun(sessionId)) ||
-              ((clean || batch) && (mutations > 1 || cleanSessions.some(sessionId => queues.get(sessionId).items.length)))) {
-            throw new ApiError(40901, '请在任务及文件操作结束后重试');
-          }
-        }
-        if (clean || batch) for (const sessionId of cleanSessions) updatingVersions.add(sessionId);
-        try {
-          const result = await queryDatabase(res, job);
-          store.session(id);
-          return send(res, result);
-        } finally {
-          if (clean || batch) for (const sessionId of cleanSessions) updatingVersions.delete(sessionId);
-          if (job.type === 'versionStorage' && (job.input.action === 'schedule' || job.input.action === 'run')) {
-            scheduleVersionCleanup();
-          }
-        }
-      }
-      if (count === 4 && id && action === 'versions' && method === 'POST' && nested === 'compare') {
-        const input = await readBody(req, schemas.versionFile);
-        store.session(id);
-        const comparison = await queryDatabase(res, { type: 'compare', sessionId: id, ...input });
-        store.session(id);
-        return send(res, comparison);
-      }
-      if (count === 4 && id && action === 'versions' && method === 'POST' && nested === 'copy-diff') {
-        const input = await readBody(req, schemas.versionCopyDiff);
-        store.session(id);
-        const copied = await queryDatabase(res, { type: 'diffCopy', sessionId: id, ...input });
-        store.session(id);
-        return send(res, copied);
-      }
-      if (count === 4 && id && action === 'versions' && method === 'POST' && (nested === 'restore' || nested === 'create')) {
-        const input = nested === 'restore' ? await readBody(req, schemas.restoreVersion) : await readBody(req, schemas.createVersion);
-        const { path, version, versionHash } = input;
-        const currentHash = 'currentHash' in input ? input.currentHash : '';
-        const destination = 'destination' in input ? input.destination : undefined;
-        assertSessionAvailable(id);
-        if (versionHash === currentHash) throw badRequest();
-        const saved = await queryDatabase(res, { type: 'versionBytes', sessionId: id, path, version }) as {
-          target: string; bytes: Uint8Array;
-        };
-        if (res.destroyed) return;
-        assertSessionAvailable(id);
-        const { workspaceId } = store.session(id);
-        if (store.sessions(workspaceId).some(s =>
-          agent.isActive(s.id) || orchestrator.hasActiveTasks(s.id) || pipeline.hasActiveRun(s.id) || dag?.hasActiveRun(s.id))) {
-          throw new ApiError(40301, '工作空间有运行中的任务，请结束后再恢复版本');
-        }
-        const root = store.workspace(workspaceId).rootPath;
-        const source = sessionFileTarget(root, home, id, path);
-        const bytes = Buffer.from(saved.bytes);
-        if (source !== saved.target || hash({ bytes, mode: 0 }) !== versionHash) {
-          throw new ApiError(40901, '文件或历史副本已变化，请重新比较');
-        }
-        const base = root ?? join(home, 'exports', id);
-        if (destination) {
-          const parts = destination.split(/[\\/]/u);
-          if ((!root && parts.length !== 1) || parts.some(part => !isPortablePathSegment(part) || /^\.git$/iu.test(part)) ||
-              extname(destination).toLowerCase() !== extname(source).toLowerCase()) {
-            throw new ApiError(40301, '请输入当前工作空间内的相对路径，保留原文件扩展名');
-          }
-        }
-        const target = destination ? sessionFileTarget(root, home, id, destination) : source;
-        if (nested === 'create') {
-          if (fileInfo(target)) throw new ApiError(40901, '目标已存在，请更换文件名或刷新列表');
-          if (relative(base, target).split(/[\\/]/u).some(part => /^\.git$/iu.test(part))) throw badRequest();
-          if (!fileInfo(dirname(target))) {
-            if (destination) throw new ApiError(40401, '另存目录不存在，请选择已有目录');
-            mkdirSync(dirname(target), { recursive: true });
-            if (sessionFileTarget(root, home, id, path) !== target) throw badRequest();
-          }
-        }
-        const turnId = randomUUID();
-        const snapshot = snapshots.write(id, turnId, root, target,
-          bytes, undefined, false, undefined, { personalExport: !root, currentHash });
-        if (snapshot.id) agent.recordSnapshot(id, turnId, snapshot, destination ? 'copy' : 'restore');
-        return send(res, { restored: true, path: relative(base, target) });
-      }
-      if (count === 4 && id && action === 'write-recovery' && nested && method === 'POST') {
-        const input = await readBody(req, schemas.recoverWrite);
-        assertSessionAvailable(id);
-        const { workspaceId } = store.session(id);
-        const busy = store.sessions(workspaceId).some(s =>
-          agent.isActive(s.id) || orchestrator.hasActiveTasks(s.id) || pipeline.hasActiveRun(s.id) || dag?.hasActiveRun(s.id));
-        if (busy) throw new ApiError(40301, '工作空间有运行中的任务，请结束后再核对写入');
-        const result = snapshots.resolveWrite(id, nested, input);
-        if (result.snapshot) agent.recordSnapshot(id, result.snapshot.turnId, result.snapshot);
-        return send(res, { applied: result.applied });
-      }
-      if (count === 5 && id && action === 'turns' && nested && operation === 'revert' && method === 'POST') {
-        const { force } = await readBody(req, schemas.revert);
-        assertSessionAvailable(id);
-        return send(res, await agent.revertTurn(id, nested, force === true));
-      }
-      if (count === 5 && id && action === 'checkpoints' && nested && operation === 'revert' && method === 'POST') {
-        const input = await readBody(req, revertCheckpointSchema);
-        assertSessionAvailable(id);
-        return send(res, await agent.revertCheckpoint(id, nested, input));
-      }
-    }
+    if (await handleSessionsRoutes({
+      req, res, url, parts, method, resource, id, action, nested, operation, count,
+      compact, streaming, attachmentPreview, deliverablePreview, maxAttachmentBodyBytes,
+      home, store, jobs, snapshots, attachments, browser, streams, gate, taskUsage,
+      externalSessions, queues, turnInputOperations, turnInput, orchestrator, pipeline, dag, agent,
+      deletingWorkspaces, deletingSessions, updatingVersions, shutdownSignal: shutdown.signal,
+      getMutations: () => mutations,
+      isSessionActive: sessionId => agent.isActive(sessionId),
+      publishAll, isLargePreview, issuePreviewTicket, warmFileSources, forgetSession, enqueueDag,
+      assertSessionAvailable, assertSessionNotDeleting, queryDatabase, scheduleVersionCleanup,
+      host: undefined,
+    })) return;
 
-    if (resource === 'scenes') {
-      if (count === 1 && method === 'GET') return send(res, store.scenes());
-      if (count === 1 && method === 'POST') return send(res, store.createScene(await readBody(req, sceneCreateSchema)));
-      if (count === 2 && method === 'PATCH' && id) return send(res, store.updateScene(id, await readBody(req, sceneUpdateSchema)));
-      if (count === 2 && method === 'DELETE' && id) {
-        store.deleteScene(id);
-        return send(res, { deleted: true });
-      }
-    }
-    if (resource === 'app' && count === 3 && id === 'agent' && action === 'config') {
-      if (method === 'GET') return send(res, store.agentConfig());
-      if (method === 'PATCH') return send(res, store.patchAgentConfig(await readBody(req, agentConfigPatchSchema)));
-    }
-    if (resource === 'browser' && count === 3 && id === 'work' && action === 'clear' && method === 'POST') {
-      await readBody(req, emptyBodySchema);
-      return send(res, await browser.clearWorkStorage());
-    }
-    if (resource === 'app' && count === 3 && id === 'update') {
-      if (action === 'config' && method === 'GET') return send(res, store.updateConfig());
-      if (action === 'config' && method === 'PATCH') return send(res, store.patchUpdateConfig(await readBody(req, updatePatchSchema)));
-      if (action === 'check' && method === 'POST') {
-        const { feedUrl } = await readBody(req, updateCheckSchema);
-        const url = feedUrl ?? process.env.CREAONE_UPDATE_FEED_URL ?? store.updateConfig().feedUrl;
-        const checked = await checkUpdate(url, version, shutdown.signal, updateFetch);
-        lastVerifiedUpdateAsset = checked.download
-          ? {
-              url: checked.download.url,
-              fileName: checked.download.fileName,
-              ...(checked.download.sha256 ? { sha256: checked.download.sha256 } : {}),
-            }
-          : null;
-        return send(res, checked);
-      }
-    }
-    if (resource === 'app' && count === 3 && id === 'desktop' && action === 'config') {
-      if (method === 'GET') return send(res, store.desktopConfig());
-      if (method === 'PATCH') return send(res, store.patchDesktopConfig(await readBody(req, desktopConfigPatchSchema)));
-    }
-
-    if (resource === 'approvals' && count === 3 && id && action === 'resolve' && method === 'POST') {
-      const { decision, reason } = await readBody(req, schemas.approval);
-      return send(res, agent.gate.resolve(id, decision, reason));
-    }
-
-    if (resource === 'snapshots' && count === 3 && id && action === 'revert' && method === 'POST') {
-      const { force } = await readBody(req, schemas.revert);
-      return send(res, await agent.revertSnapshot(id, force === true));
-    }
+    if (await handleSystemRoutes({
+      req, res, method, resource, id, action, count,
+      version, store, agent, browser, updateFetch,
+      shutdownSignal: shutdown.signal,
+      setLastVerifiedUpdateAsset: asset => { lastVerifiedUpdateAsset = asset; },
+    })) return;
 
     if (await handleModelsRoutes({
       req, res, url, method, resource, id, action, count,
