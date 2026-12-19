@@ -20,7 +20,7 @@ export type {
   StorageRetentionRunResult, MovePreview, MoveResult, SheetChanges,
   WorkbookFilterField, WorkbookFilterPortable, WorkbookFilterRange,
   WorkbookDiffPage, DeliverableAction, DeliverableInfo, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
-  ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
+  ContextStatusPayload, ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
   DraftPreview, DraftPreviewFile, DraftSubmitInput, DraftSubmitResult,
   ExternalSessionHarness, ExternalSessionImportResult, ExternalSessionMessage, ExternalSessionPreview,
@@ -99,6 +99,7 @@ export type SseBrowserStateUpdatedPayload = Wire.StreamEvents["browser_state_upd
 export type SseHeartbeatPayload = Wire.StreamEvents["heartbeat"];
 export type SseReasoningDeltaPayload = Wire.StreamEvents["reasoning_delta"];
 export type SseSessionCompactedPayload = Wire.StreamEvents["session_compacted"];
+export type SseContextStatusPayload = Wire.StreamEvents["context_status"];
 export type SseSessionTitleUpdatedPayload = Wire.StreamEvents["session_title_updated"];
 export type SseSnapshotCreatedPayload = Wire.StreamEvents["snapshot_created"];
 export type SseSubagentCompletedPayload = Wire.StreamEvents["subagent_completed"];

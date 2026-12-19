@@ -3,7 +3,8 @@ import { join, relative, resolve, sep } from 'node:path';
 import { canonicalDirectory, fileInfo, hostHomeDirectory, hostPathProtection, within, workspacePath } from '../../platform/paths.ts';
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
-  AttachmentInput, AttachmentMeta, HandoffFallbackReason, HarnessId, HarnessSwitchedPayload, Input, ModelProvider, Publish,
+  AttachmentInput, AttachmentMeta, HandoffFallbackReason, HandoffMode, HarnessId, HarnessSwitchedPayload, Input, ModelProvider,
+  Publish,
   RevertCheckpointInput, HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents,
   SwitchSessionHarnessInput, SwitchSessionHarnessResult, TurnInputTurnState,
 } from '../../shared/contract.ts';
@@ -724,7 +725,7 @@ export class SessionRouter {
     const runExternalTurn = (next: Session, local: ReturnType<typeof localTurn>) => this.runExternal(
       adapter, next, request, beforeTurn, afterTurn, synchronize,
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
-        selectedIds, declaredWrites, localTurn: local, verifyRoute,
+        selectedIds, declaredWrites, localTurn: local, verifyRoute, contextMode: actualMode,
         ...(contextFallback ? {
           contextFallback: {
             reason: 'context_window',
@@ -865,6 +866,8 @@ export class SessionRouter {
       selectedIds: string[]; declaredWrites: Set<string>;
       localTurn: { userEventId: string };
       contextFallback?: { reason: HandoffFallbackReason; message: string };
+      /** 本轮与引擎会话的衔接方式，送达后据此报告上下文状态。 */
+      contextMode?: HandoffMode;
       /** 调用方冻结的路由身份：向共享连接正式派发前再核对，期间改过连接就不发。 */
       verifyRoute?: () => void;
     }) {
@@ -927,6 +930,28 @@ export class SessionRouter {
       this.store.append(sessionId, 'system', 'harness_resume_fallback', payload);
       this.publish('harness_resume_fallback', payload);
     };
+    /** 送达后如实报告上下文如何衔接：续接原会话、交接给新会话，或没能按原样衔接。 */
+    const emitContextStatus = () => {
+      const base = { ...scope, harnessId: adapter.id, at: new Date().toISOString() };
+      if (fallbackNotice) {
+        // 续接失败或目标窗口放不下原上下文时都已另起引擎会话，不能算按原样衔接。
+        const resume = fallbackNotice.reason === 'resume_failed';
+        this.publish('context_status', {
+          ...base, kind: resume ? 'resume' : 'handoff', state: 'failed', detail: fallbackNotice.message,
+        });
+        return;
+      }
+      if (options.contextMode === 'resume' && request.externalSessionId) {
+        this.publish('context_status', {
+          ...base, kind: 'resume', state: 'completed', detail: '已在引擎原会话中继续，上下文保持连续',
+        });
+      } else if (options.contextMode === 'delta_handoff' || options.contextMode === 'full_handoff') {
+        this.publish('context_status', {
+          ...base, kind: 'handoff', state: 'completed',
+          detail: options.contextMode === 'delta_handoff' ? '已把上次之后的增量交接给引擎会话' : '已把完整交接上下文交给新的引擎会话',
+        });
+      }
+    };
     const callbacks: HarnessTurnCallbacks = {
       emit,
       startAnswer: () => { textGap = true; },
@@ -954,6 +979,7 @@ export class SessionRouter {
         active.delivered = true;
         deliveredExternalId ||= externalId || request.externalSessionId || '';
         emitFallback();
+        emitContextStatus();
         publishMetrics(true);
       },
       sourceEvidence: evidence => {

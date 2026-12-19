@@ -196,6 +196,8 @@ import {
   type AgentTaskProgressMeta
 } from "../utils/agentTasks";
 import { draftSubmitFeedback } from "../utils/taskDraft";
+import { applyContextStatus, clearContextStatus } from "../utils/contextStatus";
+import type { ContextStatusPayload } from "../types/contract";
 import type { DraftPreview, DraftSubmitInput, DraftSubmitResult } from "../types/contract";
 import {
   DEFAULT_ORCHESTRATION_PRESETS,
@@ -522,6 +524,8 @@ export interface WorkbenchContextValue {
   streamingTurnId: string | null;
   sessionStats: SessionStats;
   compactingSession: boolean;
+  /** 当前会话最近一次上下文衔接状态；没有可靠事件时为空，不显示进度。 */
+  contextStatus: ContextStatusPayload | undefined;
   compactCurrentSession: () => Promise<boolean>;
   attachments: DraftAttachment[];
   addAttachments: (list: DraftAttachment[]) => void;
@@ -835,6 +839,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
   const [sessionStatsMap, setSessionStatsMap] = useState<Record<string, SessionStats>>({});
   const [compactingSession, setCompactingSession] = useState(false);
+  // 每个会话最近一次上下文衔接状态，只由运行时的 context_status 事件改写。
+  const [contextStatusMap, setContextStatusMap] = useState<Record<string, ContextStatusPayload>>({});
   const [attachmentDrafts, setAttachmentDrafts] = useState<AttachmentDraftMap>(() =>
     loadSavedAttachmentDrafts()
   );
@@ -1857,8 +1863,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (activeSessionIdRef.current !== sessionId) return;
         appendTurnInstruction(turnId, id, content);
       },
+      onContextStatus: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setContextStatusMap((prev) => applyContextStatus(prev, p));
+      },
       onTurnStarted: (p) => {
         streamFirstDeltaAtRef.current = null;
+        // 新一轮开始后，上一轮的衔接结论不再代表当前上下文。
+        setContextStatusMap((prev) => clearContextStatus(prev, p.sessionId));
         streamDeltaCharsRef.current = 0;
         streamLastEstimateAtRef.current = 0;
         streamHasServerMetricsRef.current = false;
@@ -6424,6 +6436,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     streamingTurnId,
     sessionStats,
     compactingSession,
+    contextStatus: contextStatusMap[activeSessionId ?? ""],
     compactCurrentSession,
     attachments,
     addAttachments,

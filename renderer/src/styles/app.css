@@ -2732,6 +2732,34 @@ html[data-theme="dark"] .model-source-badge.builtin {
   font-weight: 600;
 }
 
+/* 上下文衔接状态：只显示运行时报告的结果，不显示估算进度 */
+.telemetry-context-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid transparent;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.telemetry-context-status.tone-ok {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.telemetry-context-status.tone-failed {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.telemetry-context-btn[aria-busy="true"] .context-ring-fill {
+  stroke: var(--accent);
+}
+
 /* 会话压缩摘要分割卡片 */
 .compact-divider {
   border: 1px dashed var(--border-strong);

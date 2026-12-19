@@ -1728,6 +1728,23 @@ export interface TaskUsage extends Turn, UsageTotals {
 export type SseTurnMetricsPayload = Turn & { stats: SessionStats };
 type SessionCompactedPayload = { sessionId: string; summaryText: string; compactedBeforeSeq: number; stats: SessionStats; auto?: boolean };
 export type CompactSessionResult = SessionCompactedPayload & { compactedCount: number };
+/** 上下文的衔接方式：同引擎压缩、同会话续接、跨引擎交接。 */
+export type ContextTransitionKind = 'compaction' | 'resume' | 'handoff';
+/**
+ * 上下文状态只随真实事件变化。running 只在 CreaOne 自己执行压缩时出现；
+ * 外部引擎内部的压缩没有可靠事件，不会报告进度。
+ */
+export interface ContextStatusPayload {
+  sessionId: string;
+  turnId?: string;
+  kind: ContextTransitionKind;
+  state: 'running' | 'completed' | 'failed';
+  harnessId: HarnessId;
+  at: string;
+  /** 完成或失败说明，例如压缩后的上下文占用、续接回退的原因。 */
+  detail?: string;
+  stats?: SessionStats;
+}
 export type TablePreviewPayload = { kind: 'table'; eventId?: string; rowCount?: number } & z.infer<typeof tablePreviewSchema>;
 export type ReviewChecklistPayload = { kind: 'review' } & z.infer<typeof reviewChecklistSchema>;
 export type SavedReview = ReviewChecklistPayload & { checklistId: string };
@@ -2312,6 +2329,7 @@ export interface StreamEvents {
   task_usage: TaskUsage;
   turn_metrics: SseTurnMetricsPayload;
   session_compacted: SessionCompactedPayload;
+  context_status: ContextStatusPayload;
   artifact_preview: ArtifactPreviewPayload;
   subagent_started: SubagentEventPayload & { task: string };
   subagent_completed: SubagentEventPayload & { ok: boolean; summary: string; durationMs: number };

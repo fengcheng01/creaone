@@ -108,6 +108,7 @@ import type {
   SseBrowserStateUpdatedPayload,
   SseHeartbeatPayload,
   SseReasoningDeltaPayload,
+  SseContextStatusPayload,
   SseSessionCompactedPayload,
   SseSessionTitleUpdatedPayload,
   SseSnapshotCreatedPayload,
@@ -1462,6 +1463,7 @@ class CreaOneApiClient {
       onTaskUsage?: (p: TaskUsage) => void;
       onTurnMetrics?: (p: SseTurnMetricsPayload) => void;
       onSessionCompacted?: (p: SseSessionCompactedPayload) => void;
+      onContextStatus?: (p: SseContextStatusPayload) => void;
       onArtifactPreview?: (p: SseArtifactPreviewPayload) => void;
       onSubagentStarted?: (p: SseSubagentStartedPayload) => void;
       onSubagentCompleted?: (p: SseSubagentCompletedPayload) => void;
@@ -1519,6 +1521,7 @@ class CreaOneApiClient {
     bind("task_usage", handlers.onTaskUsage);
     bind("turn_metrics", handlers.onTurnMetrics);
     bind("session_compacted", handlers.onSessionCompacted);
+    bind("context_status", handlers.onContextStatus);
     bind("artifact_preview", handlers.onArtifactPreview);
     bind("subagent_started", handlers.onSubagentStarted);
     bind("subagent_completed", handlers.onSubagentCompleted);
