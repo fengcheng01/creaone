@@ -579,7 +579,31 @@ export async function startRuntime({
       modelSource: node.modelSource,
       ...(node.sharedConnectionId ? { sharedConnectionId: node.sharedConnectionId } : {}),
       ...(node.modelId ? { modelId: node.modelId } : {}),
-    }, harnessId === NATIVE_HARNESS ? store.session(sessionId).activeModel : ''),
+    }, harnessId === NATIVE_HARNESS && sessionId ? store.session(sessionId).activeModel : ''),
+    checkNativeModel(modelId) {
+      try {
+        models.select(undefined, modelId || undefined);
+        return { ok: true };
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+      }
+    },
+    async probeHarness(harnessId) {
+      try {
+        const info = await registry.inspect(harnessId);
+        return {
+          name: info.name, available: info.available && registry.has(harnessId),
+          authenticated: info.authenticated, nativeAuthenticated: info.nativeAuthenticated,
+          reason: info.reason,
+        };
+      } catch (error) {
+        return {
+          name: registry.has(harnessId) ? registry.get(harnessId).name : harnessId,
+          available: false, authenticated: false,
+          reason: error instanceof Error ? error.message : '引擎探测失败，请检查设置',
+        };
+      }
+    },
     assertCanStart(id) {
       assertSessionAvailable(id);
       if (agent.isActive(id) || pipeline.hasActiveRun(id) || orchestrator.hasActiveTasks(id) || dag?.hasActiveRun(id)) {
@@ -621,11 +645,12 @@ export async function startRuntime({
     priority: { pending: id => turnInput.hasPending(id), settle: id => { turnInput.advance(id); } },
     guidance,
   });
-  const enqueueDag = (
+  const enqueueDag = async (
     sessionId: string,
     input: ReturnType<typeof startDagWorkflowSchema.parse>,
     beforeCommit?: (runId: string) => void,
   ) => {
+    await dag!.assertRunnable(sessionId, input);
     const run = dag!.queue(sessionId, input, runId => {
       beforeCommit?.(runId);
       queues.addDag(sessionId, runId, {
@@ -1151,13 +1176,18 @@ export async function startRuntime({
       if (count === 3 && action && method === 'DELETE') return send(res, dag!.deleteTemplate(action));
       if (count === 3 && action === 'preview' && method === 'POST') {
         const input = await readBody(req, z.union([
-          z.strictObject({ workflow: dagWorkflowDraftSchema, prompt: z.string().max(24_000).default('') }),
+          z.strictObject({
+            workflow: dagWorkflowDraftSchema,
+            prompt: z.string().max(24_000).default(''),
+            sessionId: z.string().min(1).max(256).optional(),
+          }),
           dagWorkflowDraftSchema,
         ]));
         const workflow = 'workflow' in input ? input.workflow : input;
         const prompt = 'workflow' in input ? input.prompt : '';
+        const sessionId = 'workflow' in input && 'sessionId' in input ? input.sessionId ?? '' : '';
         const normalized = dagWorkflowSchema.parse(workflow);
-        return send(res, { ...dag!.preview(normalized, prompt), workflow: normalized });
+        return send(res, { ...await dag!.preflight(normalized, prompt, sessionId), workflow: normalized });
       }
       if (count === 3 && action === 'trigger' && method === 'POST') {
         const input = await readBody(req, dagTriggerCheckSchema);
@@ -1186,8 +1216,8 @@ export async function startRuntime({
             catch (error) {
               if (!(error instanceof ApiError) || error.code !== 40301 ||
                   !['进行中', '活跃', '协同任务'].some(text => error.message.includes(text))) throw error;
-              run = enqueueDag(input.sessionId, startInput,
-                runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); }).run;
+              run = (await enqueueDag(input.sessionId, startInput,
+                runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); })).run;
             }
             return send(res, { action: 'started', run, candidates: [] });
           } finally { dagTriggersInFlight.delete(key); }
@@ -1219,8 +1249,8 @@ export async function startRuntime({
           catch (error) {
             if (!(error instanceof ApiError) || error.code !== 40301 ||
                 !['进行中', '活跃', '协同任务'].some(text => error.message.includes(text))) throw error;
-            run = enqueueDag(input.sessionId, startInput,
-              runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); }).run;
+            run = (await enqueueDag(input.sessionId, startInput,
+              runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); })).run;
           }
           return send(res, { action: 'started', run, candidates: summary });
         } finally { dagTriggersInFlight.delete(key); }
@@ -1418,7 +1448,7 @@ export async function startRuntime({
         const input = await readBody(req, startDagWorkflowSchema);
         const { workspaceId } = store.session(id);
         assertSessionNotDeleting(id, workspaceId);
-        const queued = enqueueDag(id, input);
+        const queued = await enqueueDag(id, input);
         return send(res, { ...queued.queue, dagRunId: queued.run.id });
       }
       if (count === 3 && id && action === 'dags' && method === 'GET') return send(res, dag!.runs(id));

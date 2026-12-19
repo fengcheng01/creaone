@@ -1828,6 +1828,10 @@ export const OrchestratorStudio: React.FC = () => {
         <DagStudioOverlay
           sessionId={activeSession?.id}
           onClose={closeDagStudio}
+          onOpenSettings={(tab) => {
+            closeDagStudio();
+            openSettings(tab);
+          }}
         />
       )}
     </div>

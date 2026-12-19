@@ -20,6 +20,45 @@ export interface DagValidationNode {
 interface DagValidationEdge { id: string; from: string; to: string }
 interface DagValidationRule { id: string; from: string; to: string; maxReturns: number; label: string }
 
+/**
+ * 返回从 start 到 target 的既有连线路径。新增 target → start 会闭合这条路径，
+ * 因而画布可以在提交前阻止环路并突出真正需要先断开的边。
+ */
+export function dagEdgePath(
+  edges: readonly DagValidationEdge[],
+  start: string,
+  target: string,
+): string[] {
+  if (start === target) return [];
+  const outgoing = new Map<string, Array<{ id: string; to: string }>>();
+  for (const edge of edges) {
+    outgoing.set(edge.from, [...outgoing.get(edge.from) ?? [], { id: edge.id, to: edge.to }]);
+  }
+  const previous = new Map<string, { node: string; edgeId: string }>();
+  const pending = [start];
+  const seen = new Set([start]);
+  while (pending.length) {
+    const current = pending.shift()!;
+    for (const edge of outgoing.get(current) ?? []) {
+      if (seen.has(edge.to)) continue;
+      previous.set(edge.to, { node: current, edgeId: edge.id });
+      if (edge.to === target) {
+        const path = [edge.id];
+        let cursor = current;
+        while (cursor !== start) {
+          const step = previous.get(cursor)!;
+          path.unshift(step.edgeId);
+          cursor = step.node;
+        }
+        return path;
+      }
+      seen.add(edge.to);
+      pending.push(edge.to);
+    }
+  }
+  return [];
+}
+
 export interface DagValidation {
   ok: boolean;
   issues: DagValidationIssue[];

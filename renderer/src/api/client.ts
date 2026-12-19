@@ -1,8 +1,8 @@
 import { readArtifactStream } from "./artifact-stream.ts";
 import type { VersionStorage, VersionStorageReminder, VersionReminderHistoryEntry, MoveResult, FileVersions, VersionDiff, HistoryEvent, FileCatalog, ArtifactPreview, DatabaseStats, StorageDeletion, StorageBatchDeletion, StorageOverview, StorageRetentionState, StorageRetentionRunResult, StreamEvents, TaskUsage, HistoryPage, Input, MessageQueue, SavedReview, SessionActivity, WriteRecovery, TurnInputOperation, TurnInputReasonCode, TurnInputSnapshot } from "../../../src/shared/contract.ts";
 import type {
-  DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowRecord, DagWorkflowRun,
-  StartDagWorkflowInput,
+  DagDecisionInput, DagModule, DagRolePreset, DagWorkflow, DagWorkflowReadinessBlocker,
+  DagWorkflowRecord, DagWorkflowRun, StartDagWorkflowInput,
 } from "../../../src/shared/workflow-dag.ts";
 /**
  * CreaOne 本地 Runtime HTTP 与 SSE 通信客户端
@@ -1310,8 +1310,13 @@ class CreaOneApiClient {
     });
   }
 
-  public previewDagTemplate(workflow: DagWorkflow, prompt = ""): Promise<{
+  public deleteDagTemplate(graphId: string): Promise<{ deleted: true }> {
+    return this.request(`/orchestration/dags/${encodeURIComponent(graphId)}`, { method: "DELETE" });
+  }
+
+  public previewDagTemplate(workflow: DagWorkflow, prompt = "", sessionId = ""): Promise<{
     ok: boolean; issues: Array<{ code: string; message: string; nodeId?: string }>;
+    blockers: DagWorkflowReadinessBlocker[];
     executionHash: string; plan: Array<{ nodeId: string; level: number; title: string }>;
     parallelGroups: string[][];
     inputs: Array<{
@@ -1319,7 +1324,7 @@ class CreaOneApiClient {
     }>;
   }> {
     return this.request(`/orchestration/dags/preview`, {
-      method: "POST", body: JSON.stringify({ workflow, prompt }),
+      method: "POST", body: JSON.stringify({ workflow, prompt, ...(sessionId ? { sessionId } : {}) }),
     });
   }
 

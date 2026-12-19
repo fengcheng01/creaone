@@ -373,6 +373,8 @@ html[data-theme="dark"] .dag-button.is-primary { color: #101935; }
 .dag-primary-row strong { font-size: 12px; }
 .dag-primary-row small { color: inherit; opacity: 0.74; font-size: 10.5px; }
 .dag-resource-list { display: grid; gap: 3px; }
+.dag-template-row { min-width: 0; display: flex; align-items: center; }
+.dag-template-row > .dag-resource-row { min-width: 0; flex: 1; }
 .dag-resource-row {
   position: relative;
   width: 100%;
@@ -422,6 +424,22 @@ button.dag-resource-row:hover,
   transition: color 0.18s, background-color 0.18s, transform 0.18s var(--ease);
 }
 .dag-row-add:hover { color: var(--accent); background: var(--accent-soft); transform: scale(1.05); }
+.dag-row-delete {
+  width: 29px;
+  height: 29px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  margin-left: 2px;
+  border-radius: 9px;
+  color: var(--text-muted);
+  opacity: 0.72;
+  transition: color 0.18s, background-color 0.18s, opacity 0.18s;
+}
+.dag-template-row:hover .dag-row-delete,
+.dag-resource-row:hover .dag-row-delete,
+.dag-row-delete:focus-visible { opacity: 1; }
+.dag-row-delete:hover { color: var(--red); background: color-mix(in srgb, var(--red) 10%, transparent); }
 .dag-inline-empty { min-height: 150px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px; padding: 18px; color: var(--text-muted); font-size: 11.5px; text-align: center; }
 .dag-inline-empty small { max-width: 190px; line-height: 1.5; }
 
@@ -558,8 +576,38 @@ button.dag-resource-row:hover,
   font-size: 10px;
   backdrop-filter: blur(8px);
 }
+.dag-edge-selection {
+  min-height: 36px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--dag-line);
+  background: color-mix(in srgb, var(--accent) 8%, var(--dag-surface));
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.dag-edge-selection > svg { flex: none; color: var(--accent); }
+.dag-edge-selection span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dag-edge-selection strong { color: var(--text-primary); }
+.dag-edge-selection button {
+  height: 27px;
+  flex: none;
+  margin-left: auto;
+  padding: 0 9px;
+  border-radius: 8px;
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 9%, transparent);
+  font-size: 10.5px;
+  font-weight: 680;
+}
+.dag-edge-selection button:hover { background: color-mix(in srgb, var(--red) 16%, transparent); }
 .dag-edge-layer { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
-.dag-edge { fill: none; stroke: var(--border-strong); stroke-width: 1.8; vector-effect: non-scaling-stroke; }
+.dag-edge-hit { fill: none; stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; vector-effect: non-scaling-stroke; }
+.dag-edge { fill: none; stroke: var(--border-strong); stroke-width: 1.8; pointer-events: none; vector-effect: non-scaling-stroke; transition: stroke 0.16s, stroke-width 0.16s, filter 0.16s; }
+.dag-edge.is-selected { stroke: var(--accent); stroke-width: 3; filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent) 35%, transparent)); }
+.dag-edge.is-conflict { stroke: var(--red); stroke-width: 3.2; stroke-dasharray: 8 4; filter: drop-shadow(0 0 4px color-mix(in srgb, var(--red) 40%, transparent)); }
 .dag-edge.is-rework { stroke: var(--red); stroke-dasharray: 7 6; opacity: 0.8; }
 .dag-edge.is-active { stroke: var(--accent); }
 #dag-arrow path { fill: var(--border-strong); }
@@ -636,7 +684,23 @@ button.dag-resource-row:hover,
 .dag-validation-pill { min-width: 0; display: flex; align-items: center; gap: 6px; color: var(--text-muted); font-size: 10.5px; }
 .dag-validation-pill.is-valid svg { color: var(--green); }
 .dag-validation-pill.is-invalid { color: var(--red); }
+.dag-validation-pill button { flex: none; padding: 3px 7px; border-radius: 7px; color: var(--red); background: color-mix(in srgb, var(--red) 8%, transparent); font-size: 10px; font-weight: 680; }
 .dag-validation-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.82; }
+.dag-validation-panel {
+  max-height: 170px;
+  flex: none;
+  overflow: auto;
+  padding: 10px 12px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--red) 24%, var(--dag-line));
+  background: color-mix(in srgb, var(--red) 5%, var(--dag-surface));
+}
+.dag-validation-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.dag-validation-panel-heading strong { color: var(--red); font-size: 12px; }
+.dag-validation-panel-heading button { color: var(--text-muted); font-size: 10.5px; }
+.dag-validation-list { display: grid; gap: 5px; }
+.dag-validation-list button { min-height: 34px; display: flex; align-items: flex-start; gap: 7px; padding: 7px 9px; border-radius: 9px; color: var(--text-secondary); background: var(--dag-surface); text-align: left; font-size: 11px; line-height: 1.5; }
+.dag-validation-list button:hover { color: var(--text-primary); box-shadow: inset 2px 0 0 var(--red); }
+.dag-validation-list svg { flex: none; margin-top: 1px; color: var(--red); }
 .dag-zoom-controls { flex: none; display: flex; align-items: center; gap: 2px; margin-left: auto; padding: 3px; border-radius: 10px; background: var(--bg-muted); }
 .dag-zoom-controls button { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 7px; color: var(--text-secondary); }
 .dag-zoom-controls .dag-focus-node {
@@ -725,6 +789,31 @@ button.dag-resource-row:hover,
 .dag-task-dock-heading span { color: var(--text-muted); font-size: 9.6px; }
 .dag-task-dock textarea { width: 100%; min-height: 68px; max-height: 140px; padding: 8px 9px; border: 1px solid var(--dag-line); border-radius: 10px; background: var(--dag-surface-raised); font-size: 11.5px; line-height: 1.5; resize: vertical; }
 .dag-task-dock textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.dag-preflight-card {
+  max-height: 150px;
+  overflow: auto;
+  display: grid;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--dag-line);
+  border-radius: 11px;
+  background: var(--dag-surface-raised);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+.dag-preflight-card.is-ready { border-color: color-mix(in srgb, var(--green) 34%, var(--dag-line)); background: color-mix(in srgb, var(--green) 5%, var(--dag-surface-raised)); }
+.dag-preflight-card.is-blocked { border-color: color-mix(in srgb, var(--red) 34%, var(--dag-line)); background: color-mix(in srgb, var(--red) 5%, var(--dag-surface-raised)); }
+.dag-preflight-heading { display: flex; align-items: center; gap: 6px; }
+.dag-preflight-heading svg { flex: none; color: var(--green); }
+.dag-preflight-card.is-blocked .dag-preflight-heading svg { color: var(--red); }
+.dag-preflight-heading strong { min-width: 0; flex: 1; font-size: 11px; }
+.dag-preflight-heading code { flex: none; color: var(--text-muted); font-size: 9px; }
+.dag-preflight-card > p { margin: 0; color: var(--red); white-space: normal; }
+.dag-preflight-note { color: var(--text-muted) !important; }
+.dag-preflight-blocker { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding-top: 6px; border-top: 1px solid var(--dag-line); }
+.dag-preflight-blocker > span { min-width: 0; color: var(--text-secondary); }
+.dag-preflight-blocker strong { display: block; margin-bottom: 1px; color: var(--text-primary); font-size: 10.5px; }
+.dag-preflight-blocker button { flex: none; padding: 4px 7px; border-radius: 7px; color: var(--accent); background: var(--accent-soft); font-size: 9.5px; font-weight: 680; }
 .dag-dock-primary { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
 .dag-dock-secondary { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
 .dag-dock-secondary button { padding: 3px 4px; color: var(--text-muted); font-size: 9.8px; font-weight: 620; }

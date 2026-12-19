@@ -9,7 +9,7 @@ import { DAG_BUILTIN_MODULES, DAG_BUILTIN_TEMPLATES } from '../src/shared/workfl
 import {
   composeDagPrompt, invalidatedByRework, matchDagTrigger, validateAssignments, validateDag, validateDagModule,
 } from '../src/shared/workflow-dag.ts';
-import { validateDagStructure } from '../common/workflow-dag.ts';
+import { dagEdgePath, validateDagStructure } from '../common/workflow-dag.ts';
 import { DagWorkflowEngine } from '../src/runtime/workflow-dag-engine.ts';
 import { Store } from '../src/storage/db.ts';
 import { createKeychain } from '../electron/keychain.ts';
@@ -53,6 +53,16 @@ test('普通连线拒绝成环，并行写入必须隔离并显式合并', () =>
     { ...node('m', '合并'), kind: 'merge', access: 'control', prompt: '' },
   ], [['a', 'm'], ['b', 'm']]);
   assert.equal(validateDag(isolated).ok, true);
+});
+
+test('新增连线前可以定位会闭合环路的既有路径', () => {
+  const edges = [
+    { id: 'a-b', from: 'a', to: 'b' },
+    { id: 'b-c', from: 'b', to: 'c' },
+  ];
+  assert.deepEqual(dagEdgePath(edges, 'a', 'c'), ['a-b', 'b-c']);
+  assert.deepEqual(dagEdgePath(edges, 'c', 'a'), []);
+  assert.deepEqual(dagEdgePath(edges, 'a', 'a'), []);
 });
 
 test('模块只放宽可由外部端口补齐的边界，最终图仍执行完整校验', () => {
@@ -332,6 +342,24 @@ test('入队即冻结版本，之后修改模板不影响已入队运行', async
   assert.equal(calls.length, 1);
   assert.equal(finished.graphRevision, 1);
   assert.equal(finished.workflow.nodes.length, 1);
+});
+
+test('启动预检指出缺少模型的节点，失败时不创建运行记录', async t => {
+  const { engine, store } = engineFixture(t, undefined, {
+    checkNativeModel: () => ({ ok: false, reason: '请先在设置中添加模型' }),
+  });
+  const saved = engine.createTemplate(workflow([node('agent', '执行节点')]));
+  const preview = await engine.preflight(saved.workflow, '只回复文本', 'session');
+  assert.equal(preview.ok, false);
+  assert.deepEqual(preview.blockers.map(item => ({
+    nodeId: item.nodeId, code: item.code, settingsTab: item.settingsTab,
+  })), [{ nodeId: 'agent', code: 'model_unavailable', settingsTab: 'models' }]);
+  assert.match(preview.blockers[0].message, /执行节点.*请先在设置中添加模型/);
+  await assert.rejects(engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '只回复文本',
+    triggerSource: 'manual', triggerReason: '预检测试',
+  }), /执行节点.*请先在设置中添加模型/);
+  assert.equal(store.get('SELECT COUNT(*) AS count FROM dag_workflow_runs').count, 0);
 });
 
 test('入队与队列写入同事务，失败不留下孤立运行或用户消息', async t => {
@@ -879,7 +907,9 @@ test('HTTP 接口可管理角色、图版本，并对 B 模式返回待确认候
   assert.equal(saved.code, 0, saved.message);
   assert.equal(saved.data.revision, 1);
   const preview = await request('/orchestration/dags/preview', 'POST', graph);
-  assert.equal(preview.data.ok, true);
+  assert.equal(preview.data.ok, false);
+  assert.deepEqual(preview.data.issues, []);
+  assert.equal(preview.data.blockers[0].code, 'model_unavailable');
   const detailedPreview = await request('/orchestration/dags/preview', 'POST', {
     workflow: graph, prompt: '只核对本次登录改动',
   });

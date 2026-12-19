@@ -6,13 +6,17 @@ import {
   validateDagModule,
   type DagDecisionInput, type DagMergeCredential, type DagMergedFileState, type DagModule,
   type DagNode, type DagRolePreset, type DagRunState,
-  type DagWorkflow, type DagWorkflowRecord, type DagWorkflowRun, type StartDagWorkflowInput,
+  type DagWorkflow, type DagWorkflowReadinessBlocker, type DagWorkflowRecord, type DagWorkflowRun,
+  type StartDagWorkflowInput,
 } from '../shared/workflow-dag.ts';
 import {
   DAG_BUILTIN_MODULES, DAG_BUILTIN_ROLES, DAG_BUILTIN_TEMPLATES,
 } from '../shared/workflow-dag-builtins.ts';
 import { ApiError } from '../shared/errors.ts';
-import type { AgentTaskRecord, ProjectActionId, Publish, WorkflowModelBinding } from '../shared/contract.ts';
+import {
+  NATIVE_HARNESS, type AgentTaskRecord, type HarnessId, type ProjectActionId, type Publish,
+  type WorkflowModelBinding,
+} from '../shared/contract.ts';
 import { fileInfo, workspacePath } from '../platform/paths.ts';
 import { detectGitRepo } from '../storage/git-checkpoints.ts';
 import { redactSensitiveText } from '../shared/redaction.ts';
@@ -97,6 +101,14 @@ interface Options {
     node: Pick<DagNode, 'modelSource' | 'sharedConnectionId' | 'modelId'>,
     sessionId: string,
   ) => { binding?: WorkflowModelBinding; reason?: string };
+  checkNativeModel?: (modelId: string, sessionId: string) => { ok: boolean; reason?: string };
+  probeHarness?: (harnessId: HarnessId) => Promise<{
+    name: string;
+    available: boolean;
+    authenticated: boolean;
+    nativeAuthenticated?: boolean;
+    reason?: string | null;
+  }>;
   onSettled?: (sessionId: string, status: DagWorkflowRun['status']) => void;
   projectActionExecutor?: ProjectActionExecutor;
 }
@@ -301,6 +313,74 @@ export class DagWorkflowEngine {
     };
   }
 
+  /**
+   * 启动前预检与试运行共用。结构校验之外，再按实际派单路径解析每个 Agent 的
+   * 模型连接和引擎状态；缺少可用模型时不会创建一条注定失败的运行记录。
+   */
+  async preflight(workflow: DagWorkflow, userTask = '', sessionId = '') {
+    const base = this.preview(workflow, userTask);
+    const blockers = (await Promise.all(workflow.nodes
+      .filter(node => node.kind === 'agent')
+      .map(async (node): Promise<DagWorkflowReadinessBlocker[]> => {
+        const resolved = this.resolveModelBinding(node.harnessId, node, sessionId);
+        if (!resolved.binding) {
+          return [{
+            nodeId: node.id, nodeTitle: node.title, harnessId: node.harnessId,
+            modelId: node.modelId, code: 'model_binding',
+            message: `${node.title} 的模型来源无法解析：${resolved.reason ?? '请检查模型来源和连接'}`,
+            settingsTab: 'models',
+          }];
+        }
+        const binding = resolved.binding;
+        if (node.harnessId === NATIVE_HARNESS) {
+          const checked = this.options.checkNativeModel?.(binding.modelId ?? '', sessionId);
+          return checked && !checked.ok ? [{
+            nodeId: node.id, nodeTitle: node.title, harnessId: node.harnessId,
+            modelId: binding.modelId ?? '', code: 'model_unavailable',
+            message: `${node.title} 没有可用模型：${checked.reason ?? '请先在设置中添加模型'}`,
+            settingsTab: 'models',
+          }] : [];
+        }
+        if (!this.options.probeHarness) return [];
+        const harness = await this.options.probeHarness(node.harnessId as HarnessId);
+        const name = harness.name || node.harnessId;
+        if (!harness.available) {
+          return [{
+            nodeId: node.id, nodeTitle: node.title, harnessId: node.harnessId,
+            modelId: binding.modelId ?? '', code: 'engine_unavailable',
+            message: `${node.title} 使用的 ${name} 不可用：${harness.reason ?? '请检查命令、路径和引擎配置'}`,
+            settingsTab: 'harnesses',
+          }];
+        }
+        const authenticated = binding.source === 'creaone' ||
+          Boolean(harness.nativeAuthenticated ?? harness.authenticated);
+        return authenticated ? [] : [{
+          nodeId: node.id, nodeTitle: node.title, harnessId: node.harnessId,
+          modelId: binding.modelId ?? '', code: 'engine_unauthenticated',
+          message: `${node.title} 使用的 ${name} 尚未认证，或没有可用的原生模型`,
+          settingsTab: 'harnesses',
+        }];
+      })))
+      .flat();
+    return {
+      ...base,
+      ok: base.ok && blockers.length === 0,
+      blockers,
+    };
+  }
+
+  async assertRunnable(sessionId: string, input: StartDagWorkflowInput) {
+    const record = this.template(input.graphId, input.revision);
+    const checked = await this.preflight(record.workflow, input.prompt, sessionId);
+    if (!checked.ok) {
+      throw new ApiError(40001, [
+        ...checked.issues.map(issue => issue.message),
+        ...checked.blockers.map(blocker => blocker.message),
+      ].join('；') || '编排预检未通过');
+    }
+    return record;
+  }
+
   private saveVersion(workflow: DagWorkflow, graphId = 'dag-' + randomUUID(), expectedRevision?: number) {
     const validation = validateDag(workflow);
     if (!validation.ok) throw new ApiError(40001, validation.issues.map(issue => issue.message).join('；'));
@@ -481,6 +561,12 @@ export class DagWorkflowEngine {
       if (!resolved.binding) {
         throw new ApiError(40001, `${node.title} 的模型无法解析：${resolved.reason ?? '请检查模型来源和连接'}`);
       }
+      if (node.harnessId === NATIVE_HARNESS) {
+        const checked = this.options.checkNativeModel?.(resolved.binding.modelId ?? '', sessionId);
+        if (checked && !checked.ok) {
+          throw new ApiError(40001, `${node.title} 没有可用模型：${checked.reason ?? '请先在设置中添加模型'}`);
+        }
+      }
       bindings[node.id] = { harnessId: node.harnessId, modelBinding: resolved.binding };
     }
     return {
@@ -519,6 +605,7 @@ export class DagWorkflowEngine {
     beforeCommit?: (runId: string) => void,
   ) {
     this.options.assertCanStart(sessionId);
+    await this.assertRunnable(sessionId, input);
     const run = this.buildRun(input, sessionId, false);
     this.store.transaction(() => {
       this.persistNewRun(run);

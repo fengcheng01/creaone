@@ -102,6 +102,16 @@ export const dagWorkflowRecordSchema = z.strictObject({
 });
 export type DagWorkflowRecord = z.infer<typeof dagWorkflowRecordSchema>;
 
+export interface DagWorkflowReadinessBlocker {
+  nodeId: string;
+  nodeTitle: string;
+  harnessId: string;
+  modelId: string;
+  code: 'model_binding' | 'model_unavailable' | 'engine_unavailable' | 'engine_unauthenticated';
+  message: string;
+  settingsTab: 'models' | 'harnesses';
+}
+
 export const dagRolePresetSchema = z.strictObject({
   roleId: id,
   revision: z.number().int().min(1),

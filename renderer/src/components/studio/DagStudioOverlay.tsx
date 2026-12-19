@@ -3,22 +3,31 @@ import { createPortal } from "react-dom";
 import {
   AlertCircle, ArrowLeft, Boxes, CheckCircle2, ChevronRight, FolderOpen,
   Focus, Maximize2, Minus, PanelLeftClose, PanelRightClose, PanelRightOpen, Play, Plus, RefreshCw, Save,
-  Settings2, StopCircle, Users, Workflow, X,
+  Settings2, StopCircle, Trash2, Unlink2, Users, Workflow, X,
 } from "lucide-react";
 import type {
   DagModule, DagNode, DagRolePreset, DagTriggerMode, DagWorkflow, DagWorkflowRecord, DagWorkflowRun,
 } from "../../../../src/shared/workflow-dag";
-import { validateDagStructure as validateDag } from "../../../../common/workflow-dag";
+import { dagEdgePath, validateDagStructure as validateDag } from "../../../../common/workflow-dag";
 import { apiClient } from "../../api/client";
 import { calculateDagFit, findDagNodePosition } from "../../utils/dagGeometry";
 import { ConfirmDialog } from "../ConfirmDialog";
 import "../../styles/dag-studio.css";
 
-type Props = { sessionId?: string; onClose: () => void; onRunStarted?: () => void };
+type Props = {
+  sessionId?: string;
+  onClose: () => void;
+  onRunStarted?: () => void;
+  onOpenSettings?: (tab: "models" | "harnesses") => void;
+};
 type Destination = "close" | "blank" | DagWorkflowRecord;
 
+const BUILTIN_TEMPLATE_IDS = new Set(["analysis", "cross-review", "product-team"]);
 const newId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const validationIssueKey = (issue: ReturnType<typeof validateDag>["issues"][number]) =>
+  [issue.code, issue.nodeId ?? "", issue.edgeId ?? "", issue.ruleId ?? "", issue.message].join("|");
+const noticeIsError = (notice: string) => /请|不能|无法|失败|错误|未通过|已存在|需要/.test(notice);
 const ACCESS_EXPLANATIONS: Record<DagNode["access"], string> = {
   read_only: "只读取任务和上游材料，输出方案、说明或审查意见，不修改工作区文件。",
   serial_write: "在主工作区直接修改文件。与其他写入节点处在同一路径时，必须用连线明确先后顺序。",
@@ -164,7 +173,7 @@ function remapModule(
   return { nodes, edges, rules };
 }
 
-export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunStarted }) => {
+export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunStarted, onOpenSettings }) => {
   const [templates, setTemplates] = useState<DagWorkflowRecord[]>([]);
   const [roles, setRoles] = useState<DagRolePreset[]>([]);
   const [modules, setModules] = useState<DagModule[]>([]);
@@ -178,6 +187,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
   const [selectedRunId, setSelectedRunId] = useState<string>();
   const [recovery, setRecovery] = useState<Awaited<ReturnType<typeof apiClient.getDagRecovery>>>();
   const [preview, setPreview] = useState<Awaited<ReturnType<typeof apiClient.previewDagTemplate>>>();
+  const [previewBusy, setPreviewBusy] = useState(false);
   const [evidence, setEvidence] = useState<Awaited<ReturnType<typeof apiClient.getDagEvidence>>>();
   const [evidenceBusy, setEvidenceBusy] = useState(false);
   const [task, setTask] = useState("");
@@ -193,6 +203,11 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
   const [inspectedModuleId, setInspectedModuleId] = useState<string>();
   const [edgeFrom, setEdgeFrom] = useState("");
   const [edgeTo, setEdgeTo] = useState("");
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string>();
+  const [highlightedEdgeIds, setHighlightedEdgeIds] = useState<Set<string>>(() => new Set());
+  const [showValidationDetails, setShowValidationDetails] = useState(false);
+  const [templateToDelete, setTemplateToDelete] = useState<DagWorkflowRecord | null>(null);
+  const [deletingTemplate, setDeletingTemplate] = useState(false);
   const [dragging, setDragging] = useState<{ nodeId: string; offsetX: number; offsetY: number } | null>(null);
   const [libraryTab, setLibraryTab] = useState<"templates" | "roles" | "modules">("templates");
   const [libraryCollapsed, setLibraryCollapsed] = useState(() => (
@@ -211,8 +226,12 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
   const libraryScrollRef = useRef<HTMLDivElement>(null);
   const dragMovedRef = useRef(false);
   const lastApprovalAttentionRef = useRef("");
+  const previewRequestRef = useRef(0);
   const validation = useMemo(() => validateDag(workflow), [workflow]);
   const selectedNode = workflow.nodes.find(node => node.id === selectedNodeId);
+  const selectedEdge = workflow.edges.find(edge => edge.id === selectedEdgeId);
+  const selectedEdgeFrom = selectedEdge ? workflow.nodes.find(node => node.id === selectedEdge.from) : undefined;
+  const selectedEdgeTo = selectedEdge ? workflow.nodes.find(node => node.id === selectedEdge.to) : undefined;
   const inspectedRole = roles.find(role => role.roleId === inspectedRoleId);
   const inspectedModule = modules.find(module => module.moduleId === inspectedModuleId);
   const selectedRole = selectedNode?.roleRef
@@ -226,6 +245,12 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
   const approvalAttentionKey = selectedRun && awaitingApprovalNodes.length
     ? `${selectedRun.id}:${awaitingApprovalNodes.map(node => node.id).join(",")}`
     : "";
+
+  useEffect(() => {
+    previewRequestRef.current += 1;
+    setPreview(undefined);
+    setPreviewBusy(false);
+  }, [workflow, task, sessionId]);
 
   const refreshRuns = useCallback(async () => {
     if (!sessionId) return;
@@ -412,6 +437,8 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       reworkRules: current.reworkRules.filter(rule => rule.from !== id && rule.to !== id),
     }));
     if (selectedNodeId === id) setSelectedNodeId(undefined);
+    setSelectedEdgeId(undefined);
+    setHighlightedEdgeIds(new Set());
     setModuleNodeIds(current => {
       const next = new Set(current);
       next.delete(id);
@@ -439,8 +466,70 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     if (edgeFrom === edgeTo || workflow.edges.some(edge => edge.from === edgeFrom && edge.to === edgeTo)) {
       setNotice("不能重复连接，也不能连接节点自身"); return;
     }
-    setWorkflow(current => ({ ...current, edges: [...current.edges, { id: newId("edge"), from: edgeFrom, to: edgeTo }] }));
+    const cyclePath = dagEdgePath(workflow.edges, edgeTo, edgeFrom);
+    if (cyclePath.length) {
+      setHighlightedEdgeIds(new Set(cyclePath));
+      setSelectedEdgeId(cyclePath[0]);
+      const conflict = cyclePath.map(id => workflow.nodes.find(node => node.id === workflow.edges.find(edge => edge.id === id)?.from)?.title)
+        .filter(Boolean).join(" → ");
+      setNotice(`无法连接：${from.title} → ${to.title} 会形成环路。请先断开已突出显示的连线（${conflict} → ${from.title}）。`);
+      return;
+    }
+    const edge = { id: newId("edge"), from: edgeFrom, to: edgeTo };
+    const before = new Set(validation.issues.map(validationIssueKey));
+    const candidate = validateDag({ ...workflow, edges: [...workflow.edges, edge] });
+    const introduced = candidate.issues.filter(issue => !before.has(validationIssueKey(issue)));
+    if (introduced.length) {
+      setNotice(`无法连接：${introduced.map(issue => issue.message).join("；")}`);
+      return;
+    }
+    setWorkflow(current => ({ ...current, edges: [...current.edges, edge] }));
+    setSelectedEdgeId(edge.id);
+    setHighlightedEdgeIds(new Set());
     setNotice(`已连接：${from.title} → ${to.title}`);
+  };
+
+  const disconnectEdge = (edgeId: string) => {
+    const edge = workflow.edges.find(item => item.id === edgeId);
+    if (!edge) return;
+    const from = workflow.nodes.find(node => node.id === edge.from);
+    const to = workflow.nodes.find(node => node.id === edge.to);
+    setWorkflow(current => ({ ...current, edges: current.edges.filter(item => item.id !== edgeId) }));
+    setSelectedEdgeId(current => current === edgeId ? undefined : current);
+    setHighlightedEdgeIds(current => {
+      if (!current.has(edgeId)) return current;
+      const next = new Set(current);
+      next.delete(edgeId);
+      return next;
+    });
+    setNotice(`已断开连线：${from?.title ?? edge.from} → ${to?.title ?? edge.to}`);
+  };
+
+  const runPreview = async () => {
+    const requestId = ++previewRequestRef.current;
+    setPreviewBusy(true);
+    try {
+      const result = await apiClient.previewDagTemplate(workflow, task, sessionId);
+      if (requestId !== previewRequestRef.current) return;
+      setPreview(result);
+      setShowValidationDetails(result.issues.length > 0);
+      setNotice(result.ok
+        ? `预检通过：${result.plan.length} 个节点可执行`
+        : `预检未通过：${result.issues.length + result.blockers.length} 项需要处理`);
+    } catch (error) {
+      if (requestId !== previewRequestRef.current) return;
+      setNotice(`试运行预检失败：${message(error)}`);
+    } finally {
+      if (requestId === previewRequestRef.current) setPreviewBusy(false);
+    }
+  };
+
+  const openPreflightSettings = (tab: "models" | "harnesses") => {
+    if (dirty || !record) {
+      setNotice("请先保存当前模板，再从预检结果进入对应设置");
+      return;
+    }
+    onOpenSettings?.(tab);
   };
 
   const insertModule = (module: DagModule) => {
@@ -481,6 +570,35 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     finally { setBusy(false); }
   };
 
+  const deleteSavedTemplate = async () => {
+    const target = templateToDelete;
+    if (!target || deletingTemplate) return;
+    setDeletingTemplate(true);
+    try {
+      await apiClient.deleteDagTemplate(target.graphId);
+      setTemplates(current => current.filter(item => item.graphId !== target.graphId));
+      if (record?.graphId === target.graphId) {
+        const next = blankWorkflow();
+        setRecord(null);
+        setWorkflow(next);
+        setBaseline(JSON.stringify(next));
+        setSelectedNodeId(next.nodes[0]?.id);
+        setEdgeFrom("");
+        setEdgeTo("");
+        setSelectedEdgeId(undefined);
+        setHighlightedEdgeIds(new Set());
+        setPreview(undefined);
+      }
+      setTemplateToDelete(null);
+      setNotice(`已删除模板「${target.workflow.name}」，历史运行不受影响`);
+    } catch (error) {
+      setTemplateToDelete(null);
+      setNotice(`删除模板失败：${message(error)}`);
+    } finally {
+      setDeletingTemplate(false);
+    }
+  };
+
   const saveModule = async () => {
     if (!moduleName.trim()) { setNotice("请填写模块名称"); return; }
     if (moduleNodeIds.size === 0) { setNotice("请先勾选要保存为模块的节点"); return; }
@@ -513,6 +631,13 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     if (!sessionId || !record || !task.trim()) { setNotice("请先保存模板并填写本次任务"); return; }
     setBusy(true);
     try {
+      const checked = await apiClient.previewDagTemplate(workflow, task, sessionId);
+      setPreview(checked);
+      setShowValidationDetails(checked.issues.length > 0);
+      if (!checked.ok) {
+        setNotice(`预检未通过：${checked.blockers[0]?.message ?? checked.issues[0]?.message ?? "请先处理检查结果"}`);
+        return;
+      }
       const input = { graphId: record.graphId, revision: record.revision, prompt: task.trim(), triggerSource: "manual" as const, triggerReason: "Studio 手动启动" };
       let run: DagWorkflowRun | undefined;
       if (queued) {
@@ -745,11 +870,16 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
                 <div className="dag-list-label">已保存模板</div>
                 <div className="dag-resource-list">
                   {templates.map(item => (
-                    <button key={item.graphId} type="button" className={`dag-resource-row ${record?.graphId === item.graphId ? "is-selected" : ""}`} onClick={() => requestNavigation(item)}>
-                      <span className="dag-resource-icon"><Workflow size={15} /></span>
-                      <span className="dag-resource-copy"><strong>{item.workflow.name}</strong><small>{item.workflow.description || `${item.workflow.nodes.length} 个节点`} · v{item.revision}</small></span>
-                      <ChevronRight size={14} className="dag-row-arrow" />
-                    </button>
+                    <div key={item.graphId} className="dag-template-row">
+                      <button type="button" className={`dag-resource-row ${record?.graphId === item.graphId ? "is-selected" : ""}`} onClick={() => requestNavigation(item)}>
+                        <span className="dag-resource-icon"><Workflow size={15} /></span>
+                        <span className="dag-resource-copy"><strong>{item.workflow.name}</strong><small>{item.workflow.description || `${item.workflow.nodes.length} 个节点`} · v{item.revision}</small></span>
+                        <ChevronRight size={14} className="dag-row-arrow" />
+                      </button>
+                      {!BUILTIN_TEMPLATE_IDS.has(item.graphId) && <button type="button" className="dag-row-delete"
+                        title={`删除${item.workflow.name}`} aria-label={`删除模板 ${item.workflow.name}`}
+                        onClick={() => setTemplateToDelete(item)}><Trash2 size={14} /></button>}
+                    </div>
                   ))}
                   {!templates.length && <div className="dag-inline-empty"><FolderOpen size={22} /><span>还没有保存的完整模板</span></div>}
                 </div>
@@ -889,6 +1019,12 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
             <div className="dag-required-actions"><span>最终必需验证</span>{(["npm_ci", "npm_build", "npm_test", "compile", "test_class"] as const).map(action => <label key={action}><input type="checkbox" checked={workflow.requiredActions.includes(action)} onChange={event => setWorkflow({ ...workflow, requiredActions: event.target.checked ? [...workflow.requiredActions, action] : workflow.requiredActions.filter(item => item !== action) })} /><span>{action}</span></label>)}</div>
           </section>}
 
+          {selectedEdge && <div className="dag-edge-selection" role="status">
+            <Unlink2 size={14} />
+            <span>已选中连线：<strong>{selectedEdgeFrom?.title ?? selectedEdge.from} → {selectedEdgeTo?.title ?? selectedEdge.to}</strong>{highlightedEdgeIds.has(selectedEdge.id) ? " · 参与环路冲突" : ""}</span>
+            <button type="button" onClick={() => disconnectEdge(selectedEdge.id)}>断开连接</button>
+          </div>}
+
           <div className="dag-canvas-viewport" ref={canvasViewportRef}>
             <div className="dag-canvas-stage" style={{ width: canvasWidth * zoom, height: canvasHeight * zoom }}>
               <div className="dag-canvas-surface" ref={canvasSurfaceRef} style={{ width: canvasWidth, height: canvasHeight, transform: `scale(${zoom})` }}
@@ -901,7 +1037,13 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
                   {workflow.edges.map(edge => {
                     const from = workflow.nodes.find(node => node.id === edge.from);
                     const to = workflow.nodes.find(node => node.id === edge.to);
-                    return from && to ? <path key={edge.id} className="dag-edge" d={connectorPath(from, to)} markerEnd="url(#dag-arrow)" /> : null;
+                    if (!from || !to) return null;
+                    const path = connectorPath(from, to);
+                    return <g key={edge.id}>
+                      <path className="dag-edge-hit" d={path} onClick={() => setSelectedEdgeId(edge.id)} />
+                      <path className={`dag-edge ${selectedEdgeId === edge.id ? "is-selected" : ""} ${highlightedEdgeIds.has(edge.id) ? "is-conflict" : ""}`}
+                        d={path} markerEnd="url(#dag-arrow)" />
+                    </g>;
                   })}
                   {workflow.reworkRules.map(rule => {
                     const from = workflow.nodes.find(node => node.id === rule.from);
@@ -934,11 +1076,32 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
             <div className="dag-canvas-hint">拖动节点右上角手柄调整位置 · Shift 点击可加入模块选区</div>
           </div>
 
+          {!validation.ok && showValidationDetails && <section className="dag-validation-panel" role="alert" aria-label="编排校验问题">
+            <div className="dag-validation-panel-heading">
+              <strong>{validation.issues.length} 个结构问题需要处理</strong>
+              <button type="button" onClick={() => setShowValidationDetails(false)}>收起</button>
+            </div>
+            <div className="dag-validation-list">
+              {validation.issues.map((issue, index) => <button key={`${validationIssueKey(issue)}-${index}`} type="button"
+                onClick={() => {
+                  if (issue.nodeId) {
+                    setSelectedNodeId(issue.nodeId);
+                    toggleInspector(true);
+                  }
+                  if (issue.edgeId) setSelectedEdgeId(issue.edgeId);
+                }}>
+                <AlertCircle size={14} /><span>{issue.message}</span>
+              </button>)}
+            </div>
+          </section>}
+
           <footer className="dag-canvas-footer">
             <div className={`dag-validation-pill ${validation.ok ? "is-valid" : "is-invalid"}`} role={validation.ok ? "status" : "alert"}>
               {validation.ok ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
               <span>{validation.ok ? dirty || !record ? "校验通过，保存后可启动" : "结构校验通过，可启动" : `${validation.issues.length} 个问题需要处理`}</span>
-              {!validation.ok && <span className="dag-validation-detail">{validation.issues.map(issue => issue.message).join("；")}</span>}
+              {!validation.ok && <button type="button" onClick={() => setShowValidationDetails(current => !current)}>
+                {showValidationDetails ? "收起原因" : "查看完整原因"}
+              </button>}
             </div>
             <div className="dag-zoom-controls" aria-label="画布缩放">
               <button type="button" className="dag-focus-node" disabled={!selectedNode} onClick={focusNode}
@@ -1034,14 +1197,29 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
           <div className="dag-task-dock">
             <div className="dag-task-dock-heading"><strong>本次任务</strong><span>只作用于本次运行，不写回模板</span></div>
             <textarea value={task} onChange={event => setTask(event.target.value)} placeholder="描述这次要完成的任务、范围与验收标准" />
+            {preview && <section className={`dag-preflight-card ${preview.ok ? "is-ready" : "is-blocked"}`} aria-label="试运行预检结果">
+              <div className="dag-preflight-heading">
+                {preview.ok ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
+                <strong>{preview.ok ? `预检通过，${preview.plan.length} 个节点可执行` : "预检未通过，暂不能启动"}</strong>
+                <code>{preview.executionHash.slice(0, 10)}…</code>
+              </div>
+              {preview.issues.map((issue, index) => <p key={`${issue.code}-${index}`}><span>{issue.message}</span></p>)}
+              {preview.blockers.map(blocker => <div key={`${blocker.nodeId}-${blocker.code}`} className="dag-preflight-blocker">
+                <span><strong>{blocker.nodeTitle}</strong>{blocker.message.replace(`${blocker.nodeTitle} `, "")}</span>
+                <button type="button" onClick={() => openPreflightSettings(blocker.settingsTab)}>
+                  {blocker.settingsTab === "models" ? "前往模型服务" : "检查 Agent 引擎"}
+                </button>
+              </div>)}
+              {preview.ok && <p className="dag-preflight-note">模型与引擎已就绪；输入预览可在右侧节点检查器查看。</p>}
+            </section>}
             <div className="dag-dock-primary">
-              <button className="dag-button is-primary" type="button" disabled={busy || dirty || !record || !task.trim()} onClick={() => void start(false)}><Play size={14} fill="currentColor" /> 启动</button>
-              <button className="dag-button is-quiet" type="button" disabled={busy || dirty || !record || !task.trim()} onClick={() => void start(true)}>加入队列</button>
+              <button className="dag-button is-primary" type="button" disabled={busy || dirty || !record || !task.trim() || !validation.ok || preview?.ok === false} onClick={() => void start(false)}><Play size={14} fill="currentColor" /> 启动</button>
+              <button className="dag-button is-quiet" type="button" disabled={busy || dirty || !record || !task.trim() || !validation.ok || preview?.ok === false} onClick={() => void start(true)}>加入队列</button>
             </div>
             <div className="dag-dock-secondary">
               <button type="button" disabled={busy || !validation.ok} onClick={() => void save(false)}>保存新版本</button>
               <button type="button" disabled={busy || !validation.ok} onClick={() => void save(true)}>另存模板</button>
-              <button type="button" onClick={async () => { try { setPreview(await apiClient.previewDagTemplate(workflow, task)); } catch (error) { setNotice(message(error)); } }}>试运行预检</button>
+              <button type="button" disabled={previewBusy || !validation.ok} onClick={() => void runPreview()}>{previewBusy ? "预检中…" : "试运行预检"}</button>
             </div>
           </div>
         </aside>
@@ -1135,6 +1313,12 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       </div>
     )}
 
+    {templateToDelete && <ConfirmDialog title="删除自由编排模板？" tone="danger" confirmLabel="删除模板" busy={deletingTemplate}
+      description={`将永久删除「${templateToDelete.workflow.name}」的全部保存版本。历史运行不受影响。`}
+      detail={record?.graphId === templateToDelete.graphId
+        ? dirty ? "当前画布还有未保存的更改，删除模板也会丢弃这份草稿。" : "当前画布会回到新的空白流程，角色、模块和其他模板不受影响。"
+        : "该模板未在当前画布打开，当前草稿保持不变。"}
+      onCancel={() => setTemplateToDelete(null)} onConfirm={() => void deleteSavedTemplate()} />}
     {pending && <ConfirmDialog title="要保存当前流程的更改吗？"
       description={`「${workflow.name.trim() || "未命名流程"}」有未保存的更改。放弃后将无法恢复这些更改。`}
       detail={validation.ok ? undefined : `暂时无法保存。请取消并修复校验问题：${validation.issues[0]?.message}`}
@@ -1142,8 +1326,8 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       confirmDisabled={!validation.ok} busy={busy}
       discard={{ label: "放弃更改", onClick: () => navigate(pending) }}
       onCancel={() => setPending(null)} onConfirm={() => void save(false, pending)} />}
-    {notice && <div className={`dag-notice ${/请|不能|失败|错误/.test(notice) ? "is-error" : ""}`} role="status">
-      {/请|不能|失败|错误/.test(notice) ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
+    {notice && <div className={`dag-notice ${noticeIsError(notice) ? "is-error" : ""}`} role={noticeIsError(notice) ? "alert" : "status"}>
+      {noticeIsError(notice) ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
       <span>{notice}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice("")}><X size={14} /></button>
     </div>}
   </div>;
