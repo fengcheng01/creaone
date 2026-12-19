@@ -207,3 +207,53 @@ test('已找到可执行文件但解释器缺失时给出启动失败而非未�
   assert.match(info.reason, /无法启动/u);
   assert.doesNotMatch(info.reason, /未找到/u);
 });
+
+test('自动探测到入口但启动失败时区分未安装与无法启动', macOnly, async (t) => {
+  const home = sandbox(t);
+  const bin = join(home, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const saved = { PATH: process.env.PATH, HOME: process.env.HOME };
+  process.env.HOME = home;
+  t.after(() => {
+    process.env.PATH = saved.PATH;
+    process.env.HOME = saved.HOME;
+  });
+  // 126：入口文件存在且可执行，但解释器/运行环境不完整，--version 无法正常退出。
+  const exit126 = executable(join(bin, 'creaone-exit-126'), '#!/bin/sh\nexit 126\n');
+  process.env.PATH = bin;
+  const failed = await probeCli(
+    { id: 'codex', name: 'Codex', capabilities: {} },
+    'creaone-exit-126',
+    {},
+    false,
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(failed.available, false);
+  assert.equal(realpathSync.native(failed.executablePath), realpathSync.native(exit126));
+  assert.match(failed.reason, /已找到可执行文件但无法启动/u);
+  assert.doesNotMatch(failed.reason, /未找到/u);
+  // ENOENT 但脚本本体存在：解释器缺失同样是“无法启动”，不能报未安装。
+  const missingInterpreter = executable(join(bin, 'creaone-missing-node'), '#!/usr/bin/env creaone-missing-node-xyz\n');
+  const broken = await probeCli(
+    { id: 'codex', name: 'Codex', capabilities: {} },
+    'creaone-missing-node',
+    {},
+    false,
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(broken.available, false);
+  assert.equal(realpathSync.native(broken.executablePath), realpathSync.native(missingInterpreter));
+  assert.match(broken.reason, /已找到可执行文件但无法启动/u);
+  assert.doesNotMatch(broken.reason, /未找到/u);
+  // 确实没有入口时仍然报未找到。
+  const missing = await probeCli(
+    { id: 'codex', name: 'Codex', capabilities: {} },
+    'creaone-not-installed-cli',
+    {},
+    false,
+    AbortSignal.timeout(5000),
+  );
+  assert.equal(missing.available, false);
+  assert.equal(missing.executablePath, null);
+  assert.match(missing.reason, /未找到可执行文件/u);
+});

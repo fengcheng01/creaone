@@ -576,6 +576,8 @@ export class AcpAdapter implements HarnessAdapter {
       ? verifiedQoderVersion ?? null
       : this.config.presetId === 'zcode'
       ? await zcodeVersion(environment(this.config.readEnv?.() ?? {}), signal)
+      : this.omp
+      ? ompEntryVersion ?? reportedVersion
       : executablePath && (knownPreset || placeholderVersion)
         ? await this.cliVersion(executablePath, signal) : reportedVersion;
     // 已连接但写入不受审批约束：如实说明原因，不把这种配置标为通过。

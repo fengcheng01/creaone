@@ -516,27 +516,40 @@ export async function probeCli(
   const resolved = resolveHarnessExecutable(adapter.id, { ...config, command });
   const candidates: string[] = resolved ? [resolved] : [];
   let output = '';
-  let startupFailed = false;
-  let ranButEmpty = false;
+  // 自动探测会枚举 PATH 里的所有候选（含不存在的路径）。只有确认磁盘上存在文件却启动失败，
+  // 才算“找到了但不能运行”，不能因为没拿到版本号就退化成“未找到”。
+  let brokenCandidate: string | null = null;
+  let emptyCandidate: string | null = null;
   let foreignReason: string | undefined;
   let adopted: string | null = null;
+  const existingFile = (target: string) => {
+    try {
+      return statSync(target).isFile();
+    } catch {
+      return false;
+    }
+  };
   const inspect = async (target: string): Promise<boolean> => {
     try {
       const result = await runProcess(target, ['--version'], homedir(), signal, 3500, agentCliEnvironment());
       if (result.exitCode === 0) {
         output = result.stdout.trim() || result.stderr.trim();
-        startupFailed = false;
-        if (!output) ranButEmpty = true;
+        if (!output) emptyCandidate ??= target;
         return Boolean(output);
       }
       output = '';
-      startupFailed = result.exitCode === 126 || result.exitCode === 127;
+      if (result.exitCode === 126 || result.exitCode === 127 || existingFile(target)) {
+        brokenCandidate ??= target;
+      }
       return false;
     } catch (error) {
       signal.throwIfAborted();
       output = '';
       const code = (error as NodeJS.ErrnoException)?.code;
-      startupFailed = code === 'ENOENT' || code === 'EACCES' || code === 'ENOEXEC';
+      // 脚本解释器缺失时 spawn 报 ENOENT，但脚本本身是存在的；路径不存在则只是普通未命中。
+      if (code === 'EACCES' || code === 'ENOEXEC' || (code === 'ENOENT' && existingFile(target))) {
+        brokenCandidate ??= target;
+      }
       return false;
     }
   };
@@ -563,16 +576,18 @@ export async function probeCli(
     adopted = candidates[index];
     break;
   }
-  const executablePath = adopted ?? (manual ? resolved : null);
+  const executablePath = adopted ?? (manual ? resolved : brokenCandidate ?? emptyCandidate);
   const defaultModel = config.defaultModel ?? '';
   return {
     id: adapter.id, name: adapter.name, capabilities: adapter.capabilities, executablePath, configuredPath, defaultModel,
     available: Boolean(adopted), authenticated, version: adopted ? cliVersion(output) : null,
     reason: foreignReason !== undefined
-      ? manual ? foreignReason : identity?.foreignOnly?.() ?? foreignReason
+      ? manual ? foreignReason
+        : brokenCandidate ? '已找到可执行文件但无法启动，请检查 Node 等运行环境'
+        : identity?.foreignOnly?.() ?? foreignReason
       : !executablePath ? '未找到可执行文件，请安装引擎或设置路径'
-      : startupFailed ? '已找到可执行文件但无法启动，请检查 Node 等运行环境'
-      : ranButEmpty ? '无法运行引擎，请检查可执行文件'
+      : brokenCandidate ? '已找到可执行文件但无法启动，请检查 Node 等运行环境'
+      : emptyCandidate ? '无法运行引擎，请检查可执行文件'
       : !authenticated ? '未检测到引擎登录态' : null,
     models: modelOptions([], defaultModel), checkedAt: new Date().toISOString(),
   };

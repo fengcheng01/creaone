@@ -1115,7 +1115,8 @@ process.exit(1);
 
 const ompEntryWrapper = `
 const { pathToFileURL } = require('node:url');
-if (process.argv.includes('--version')) {
+// 真实 omp 只在直接执行 --version 时输出版本；omp acp ... --version 不会给出 omp/<版本>。
+if (process.argv.length === 3 && process.argv[2] === '--version') {
   process.stdout.write(process.env.FAKE_OMP_VERSION ?? 'omp/19.3.0');
   process.exit(0);
 }
@@ -1172,6 +1173,7 @@ test('OMP 入口解析：优先 PATH 的 omp；只认 omp 安装目录里的 pi 
   assert.equal(good.authenticated, true);
   assert.equal(good.reason, null);
   assert.equal(good.executablePath, entry);
+  assert.equal(good.version, '19.3.0');
   assert.equal(good.capabilities.supportsWriteWorker, false);
 });
 
