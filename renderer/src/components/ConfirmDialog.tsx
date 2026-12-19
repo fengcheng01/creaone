@@ -13,6 +13,8 @@ export interface ConfirmDialogProps {
   cancelLabel?: string;
   tone?: "danger" | "primary";
   busy?: boolean;
+  confirmDisabled?: boolean;
+  discard?: { label: string; onClick: () => void };
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -25,6 +27,8 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   cancelLabel = "取消",
   tone = "primary",
   busy = false,
+  confirmDisabled = false,
+  discard,
   onConfirm,
   onCancel
 }) => {
@@ -67,13 +71,18 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         {description && <p className="confirm-dialog-desc">{description}</p>}
         {detail && <div className="confirm-dialog-detail">{detail}</div>}
         <div className="confirm-dialog-actions">
+          {discard && (
+            <button type="button" className="btn btn-danger" disabled={busy} onClick={discard.onClick}>
+              {discard.label}
+            </button>
+          )}
           <button type="button" className="btn btn-subtle" autoFocus disabled={busy} onClick={onCancel}>
             {cancelLabel}
           </button>
           <button
             type="button"
             className={`btn ${tone === "danger" ? "btn-danger" : "btn-accent"}`}
-            disabled={busy}
+            disabled={busy || confirmDisabled}
             onClick={onConfirm}
           >
             {busy ? "处理中…" : confirmLabel}

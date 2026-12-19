@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom";
 import {
   AlertCircle, ArrowLeft, Boxes, CheckCircle2, ChevronRight, FolderOpen,
-  Maximize2, Minus, PanelLeftClose, PanelRightClose, PanelRightOpen, Play, Plus, RefreshCw, Save,
+  Focus, Maximize2, Minus, PanelLeftClose, PanelRightClose, PanelRightOpen, Play, Plus, RefreshCw, Save,
   Settings2, StopCircle, Users, Workflow, X,
 } from "lucide-react";
 import type {
@@ -10,10 +10,12 @@ import type {
 } from "../../../../src/shared/workflow-dag";
 import { validateDagStructure as validateDag } from "../../../../common/workflow-dag";
 import { apiClient } from "../../api/client";
-import { calculateDagFit } from "../../utils/dagGeometry";
+import { calculateDagFit, findDagNodePosition } from "../../utils/dagGeometry";
+import { ConfirmDialog } from "../ConfirmDialog";
 import "../../styles/dag-studio.css";
 
 type Props = { sessionId?: string; onClose: () => void; onRunStarted?: () => void };
+type Destination = "close" | "blank" | DagWorkflowRecord;
 
 const newId = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -168,6 +170,9 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
   const [modules, setModules] = useState<DagModule[]>([]);
   const [record, setRecord] = useState<DagWorkflowRecord | null>(null);
   const [workflow, setWorkflow] = useState<DagWorkflow>(() => blankWorkflow());
+  const [baseline, setBaseline] = useState(() => JSON.stringify(workflow));
+  const dirty = useMemo(() => JSON.stringify(workflow) !== baseline, [workflow, baseline]);
+  const [pending, setPending] = useState<Destination | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | undefined>(workflow.nodes[0]?.id);
   const [runs, setRuns] = useState<DagWorkflowRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>();
@@ -247,14 +252,6 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
   }, [refreshRuns, sessionId, tab]);
 
   useEffect(() => {
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onClose]);
-
-  useEffect(() => {
     const appRoot = document.getElementById("root");
     if (!appRoot) return;
     const wasInert = appRoot.hasAttribute("inert");
@@ -322,8 +319,10 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     return () => { cancelled = true; };
   }, [selectedRun?.id, selectedRun?.revision, selectedRun?.status, tab]);
 
-  const loadRecord = (next: DagWorkflowRecord) => {
-    const copy = cloneWorkflow(next.workflow);
+  const loadRecord = (next: DagWorkflowRecord | null) => {
+    const copy = next ? cloneWorkflow(next.workflow) : blankWorkflow();
+    setBaseline(JSON.stringify(copy));
+    setEdgeFrom(""); setEdgeTo(""); setDragging(null);
     setRecord(next); setWorkflow(copy); setSelectedNodeId(copy.nodes[0]?.id);
     setModuleNodeIds(new Set()); setInspectedRoleId(undefined); setInspectedModuleId(undefined); setNotice("");
     if (window.matchMedia("(max-width: 900px)").matches) setLibraryCollapsed(true);
@@ -331,6 +330,29 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       fitCanvas(copy.nodes);
     });
   };
+
+  const navigate = (target: Destination) => {
+    setPending(null);
+    if (target === "close") onClose();
+    else loadRecord(target === "blank" ? null : target);
+  };
+
+  const requestNavigation = (target: Destination) => {
+    if (busy || pending) return;
+    if (dirty) setPending(target);
+    else navigate(target);
+  };
+
+  useEffect(() => {
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.repeat || event.defaultPrevented || pending || busy) return;
+      event.preventDefault();
+      if (dirty) setPending("close");
+      else onClose();
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onClose, pending, busy, dirty]);
 
   const patchNode = (id: string, patch: Partial<DagNode>) => {
     setWorkflow(current => ({ ...current, nodes: current.nodes.map(node => node.id === id ? { ...node, ...patch } : node) }));
@@ -361,7 +383,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       modelSource: role.defaults.modelSource, ...(role.defaults.sharedConnectionId ? { sharedConnectionId: role.defaults.sharedConnectionId } : {}),
       access: role.defaults.access, outputMode: role.defaults.outputMode,
       outputFormat: "", assignmentTargets: [], approvalMessage: "",
-      x: 60 + (workflow.nodes.length % 4) * 220, y: 60 + Math.floor(workflow.nodes.length / 4) * 150,
+      ...findDagNodePosition(workflow.nodes, selectedNode),
     };
     setWorkflow(current => ({ ...current, nodes: [...current.nodes, node] }));
     setSelectedNodeId(id);
@@ -374,7 +396,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       id, kind, title: kind === "approval" ? "人工确认" : "合并改动", modulePrompt: "", prompt: "",
       harnessId: "creaone-native", modelId: "", modelSource: "inherit", access: "control", outputMode: "text",
       outputFormat: "", assignmentTargets: [], approvalMessage: kind === "approval" ? "请核对上游产物和执行范围" : "",
-      x: 60 + (workflow.nodes.length % 4) * 220, y: 60 + Math.floor(workflow.nodes.length / 4) * 150,
+      ...findDagNodePosition(workflow.nodes, selectedNode),
     };
     setWorkflow(current => ({ ...current, nodes: [...current.nodes, node] }));
     setSelectedNodeId(id);
@@ -403,7 +425,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     const copyId = newId(source.kind);
     const copy: DagNode = {
       ...structuredClone(source), id: copyId, title: `${source.title} 副本`,
-      x: source.x + 40, y: source.y + 100,
+      ...findDagNodePosition(workflow.nodes, source),
     };
     setWorkflow(current => ({ ...current, nodes: [...current.nodes, copy] }));
     setSelectedNodeId(copyId);
@@ -411,12 +433,14 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
   };
 
   const addEdge = () => {
-    if (!edgeFrom || !edgeTo) return;
+    const from = workflow.nodes.find(node => node.id === edgeFrom);
+    const to = workflow.nodes.find(node => node.id === edgeTo);
+    if (!from || !to) { setNotice("请选择连接起点和终点"); return; }
     if (edgeFrom === edgeTo || workflow.edges.some(edge => edge.from === edgeFrom && edge.to === edgeTo)) {
       setNotice("不能重复连接，也不能连接节点自身"); return;
     }
     setWorkflow(current => ({ ...current, edges: [...current.edges, { id: newId("edge"), from: edgeFrom, to: edgeTo }] }));
-    setNotice("");
+    setNotice(`已连接：${from.title} → ${to.title}`);
   };
 
   const insertModule = (module: DagModule) => {
@@ -435,7 +459,8 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       : `已插入 ${module.name}`);
   };
 
-  const save = async (copy: boolean) => {
+  const save = async (copy: boolean, destination?: Destination) => {
+    if (busy) return;
     if (!validation.ok) { setNotice("请先修复校验问题"); return; }
     setBusy(true);
     try {
@@ -443,9 +468,16 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
         ? await apiClient.updateDagTemplate(record.graphId, record.revision, workflow)
         : await apiClient.saveDagTemplate(workflow);
       setTemplates(current => [saved, ...current.filter(item => item.graphId !== saved.graphId)]);
+      if (destination) {
+        navigate(typeof destination === "object" && destination.graphId === saved.graphId ? saved : destination);
+        return;
+      }
       loadRecord(saved);
       setNotice(`已保存 ${saved.workflow.name} · v${saved.revision}`);
-    } catch (error) { setNotice(message(error)); }
+    } catch (error) {
+      setPending(null);
+      setNotice("保存失败，草稿已保留。" + message(error));
+    }
     finally { setBusy(false); }
   };
 
@@ -477,6 +509,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
   };
 
   const start = async (queued: boolean) => {
+    if (dirty) { setNotice("请先保存当前更改，再启动或加入队列"); return; }
     if (!sessionId || !record || !task.trim()) { setNotice("请先保存模板并填写本次任务"); return; }
     setBusy(true);
     try {
@@ -584,6 +617,17 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     setZoom(current => clamp(current + amount, Math.min(current, 0.05), 1.25));
   };
 
+  const focusNode = () => {
+    if (!selectedNode) return;
+    autoFitCanvas.current = false;
+    setZoom(1);
+    window.requestAnimationFrame(() => {
+      canvasSurfaceRef.current?.querySelector(".dag-node.is-selected")?.scrollIntoView({
+        block: "center", inline: "center", behavior: "instant",
+      });
+    });
+  };
+
   const openLibrary = (section: typeof libraryTab) => {
     if (window.matchMedia("(max-width: 900px)").matches) setInspectorOpen(false);
     setLibraryTab(section);
@@ -635,10 +679,11 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
     aria-modal="true" aria-label="自由编排 Studio" tabIndex={-1}>
     <header className="dag-topbar">
       <div className="dag-topbar-leading">
-        <button className="dag-back-button" type="button" onClick={onClose} aria-label="返回工作台">
+        <button className="dag-back-button" type="button" onClick={() => requestNavigation("close")} aria-label="返回编排工作台" title="返回编排工作台">
           <ArrowLeft size={16} />
         </button>
         <span className="dag-brand-mark" aria-hidden="true"><Workflow size={17} /></span>
+        {dirty && <span className="dag-dirty" role="status">未保存</span>}
         <div className="dag-topbar-title">
           <strong>自由编排</strong>
           <span>{tab === "design" ? workflow.name || "未命名流程" : selectedRun?.workflow.name || "运行记录"}</span>
@@ -666,12 +711,12 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
           onClick={() => toggleInspector(!inspectorOpen)}>
           {inspectorOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
         </button>
-        <button className="dag-icon-button" type="button" onClick={onClose} aria-label="关闭自由编排"><X size={17} /></button>
+        <button className="dag-icon-button" type="button" onClick={() => requestNavigation("close")} aria-label="关闭自由编排"><X size={17} /></button>
       </div>
     </header>
 
     {tab === "design" ? (
-      <div className="dag-design-layout">
+      <div className="dag-design-layout" inert={busy}>
         <aside className={`dag-resource-pane ${libraryCollapsed ? "is-collapsed" : ""}`} aria-label="流程资源库">
           <div className="dag-rail" aria-label="折叠的资源库">
             <button type="button" className={libraryTab === "templates" ? "is-active" : ""} onClick={() => openLibrary("templates")} title="完整模板" aria-label="完整模板"><FolderOpen size={18} /></button>
@@ -696,14 +741,11 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
 
             <div className="dag-library-scroll" ref={libraryScrollRef}>
               {libraryTab === "templates" && <>
-                <button className="dag-primary-row" type="button" onClick={() => {
-                  setRecord(null); setWorkflow(blankWorkflow()); setSelectedNodeId(undefined); setModuleNodeIds(new Set());
-                  setLibraryCollapsed(window.matchMedia("(max-width: 900px)").matches);
-                }}><Plus size={15} /><span><strong>空白流程</strong><small>从一个 Agent 开始自由连接</small></span></button>
+                <button className="dag-primary-row" type="button" onClick={() => requestNavigation("blank")}><Plus size={15} /><span><strong>空白流程</strong><small>从一个 Agent 开始自由连接</small></span></button>
                 <div className="dag-list-label">已保存模板</div>
                 <div className="dag-resource-list">
                   {templates.map(item => (
-                    <button key={item.graphId} type="button" className={`dag-resource-row ${record?.graphId === item.graphId ? "is-selected" : ""}`} onClick={() => loadRecord(item)}>
+                    <button key={item.graphId} type="button" className={`dag-resource-row ${record?.graphId === item.graphId ? "is-selected" : ""}`} onClick={() => requestNavigation(item)}>
                       <span className="dag-resource-icon"><Workflow size={15} /></span>
                       <span className="dag-resource-copy"><strong>{item.workflow.name}</strong><small>{item.workflow.description || `${item.workflow.nodes.length} 个节点`} · v{item.revision}</small></span>
                       <ChevronRight size={14} className="dag-row-arrow" />
@@ -876,7 +918,7 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
                     <button className="dag-node-main" type="button" aria-pressed={node.id === selectedNodeId} onClick={event => {
                       if (dragMovedRef.current) { dragMovedRef.current = false; return; }
                       setSelectedNodeId(node.id);
-                    toggleInspector(true);
+                      toggleInspector(true);
                       if (event.shiftKey) setModuleNodeIds(current => { const next = new Set(current); if (next.has(node.id)) next.delete(node.id); else next.add(node.id); return next; });
                     }} title={node.kind === "agent" ? "查看职责、权限、提示词和上下游连接" : "查看控制节点的作用和上下游连接"}>
                       <span className="dag-node-icon" aria-hidden="true">{node.kind === "agent" ? (role?.name || node.title).slice(0, 1) : node.kind === "approval" ? "门" : "合"}</span>
@@ -895,14 +937,16 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
           <footer className="dag-canvas-footer">
             <div className={`dag-validation-pill ${validation.ok ? "is-valid" : "is-invalid"}`} role={validation.ok ? "status" : "alert"}>
               {validation.ok ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
-              <span>{validation.ok ? "结构校验通过，可保存或启动" : `${validation.issues.length} 个问题需要处理`}</span>
+              <span>{validation.ok ? dirty || !record ? "校验通过，保存后可启动" : "结构校验通过，可启动" : `${validation.issues.length} 个问题需要处理`}</span>
               {!validation.ok && <span className="dag-validation-detail">{validation.issues.map(issue => issue.message).join("；")}</span>}
             </div>
             <div className="dag-zoom-controls" aria-label="画布缩放">
+              <button type="button" className="dag-focus-node" disabled={!selectedNode} onClick={focusNode}
+                aria-label="聚焦所选节点" title="以 100% 显示所选节点"><Focus size={14} />聚焦节点</button>
               <button type="button" aria-label="缩小画布" onClick={() => adjustZoom(-0.1)}><Minus size={14} /></button>
               <span>{Math.round(zoom * 100)}%</span>
               <button type="button" aria-label="放大画布" onClick={() => adjustZoom(+0.1)}><Plus size={14} /></button>
-              <button type="button" aria-label="适应画布" onClick={() => fitCanvas()}><Maximize2 size={14} /></button>
+              <button type="button" aria-label="适应画布" title="返回全图" onClick={() => fitCanvas()}><Maximize2 size={14} /></button>
             </div>
           </footer>
         </main>
@@ -991,8 +1035,8 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
             <div className="dag-task-dock-heading"><strong>本次任务</strong><span>只作用于本次运行，不写回模板</span></div>
             <textarea value={task} onChange={event => setTask(event.target.value)} placeholder="描述这次要完成的任务、范围与验收标准" />
             <div className="dag-dock-primary">
-              <button className="dag-button is-primary" type="button" disabled={busy || !record || !task.trim()} onClick={() => void start(false)}><Play size={14} fill="currentColor" /> 启动</button>
-              <button className="dag-button is-quiet" type="button" disabled={busy || !record || !task.trim()} onClick={() => void start(true)}>加入队列</button>
+              <button className="dag-button is-primary" type="button" disabled={busy || dirty || !record || !task.trim()} onClick={() => void start(false)}><Play size={14} fill="currentColor" /> 启动</button>
+              <button className="dag-button is-quiet" type="button" disabled={busy || dirty || !record || !task.trim()} onClick={() => void start(true)}>加入队列</button>
             </div>
             <div className="dag-dock-secondary">
               <button type="button" disabled={busy || !validation.ok} onClick={() => void save(false)}>保存新版本</button>
@@ -1091,6 +1135,13 @@ export const DagStudioOverlay: React.FC<Props> = ({ sessionId, onClose, onRunSta
       </div>
     )}
 
+    {pending && <ConfirmDialog title="要保存当前流程的更改吗？"
+      description={`「${workflow.name.trim() || "未命名流程"}」有未保存的更改。放弃后将无法恢复这些更改。`}
+      detail={validation.ok ? undefined : `暂时无法保存。请取消并修复校验问题：${validation.issues[0]?.message}`}
+      confirmLabel={pending === "close" ? "保存并退出" : "保存并切换"}
+      confirmDisabled={!validation.ok} busy={busy}
+      discard={{ label: "放弃更改", onClick: () => navigate(pending) }}
+      onCancel={() => setPending(null)} onConfirm={() => void save(false, pending)} />}
     {notice && <div className={`dag-notice ${/请|不能|失败|错误/.test(notice) ? "is-error" : ""}`} role="status">
       {/请|不能|失败|错误/.test(notice) ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
       <span>{notice}</span><button type="button" aria-label="关闭提示" onClick={() => setNotice("")}><X size={14} /></button>

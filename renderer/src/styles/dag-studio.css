@@ -61,6 +61,7 @@ html[data-theme="dark"] .ux.dag-studio {
 
 /* App frame */
 .dag-topbar {
+  -webkit-app-region: no-drag;
   min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
@@ -74,6 +75,15 @@ html[data-theme="dark"] .ux.dag-studio {
 .dag-topbar-leading,
 .dag-topbar-actions { min-width: 0; display: flex; align-items: center; gap: 9px; }
 .dag-topbar-actions { justify-content: flex-end; }
+.dag-dirty {
+  flex: none;
+  font-size: 11px;
+  color: var(--amber);
+  border-radius: 6px;
+  padding: 3px 7px;
+  background: var(--amber-soft);
+}
+.dag-back-button { -webkit-app-region: no-drag; }
 .dag-icon-button.dag-inspector-toggle { display: none; }
 .dag-back-button,
 .dag-icon-button {
@@ -629,6 +639,16 @@ button.dag-resource-row:hover,
 .dag-validation-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: 0.82; }
 .dag-zoom-controls { flex: none; display: flex; align-items: center; gap: 2px; margin-left: auto; padding: 3px; border-radius: 10px; background: var(--bg-muted); }
 .dag-zoom-controls button { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 7px; color: var(--text-secondary); }
+.dag-zoom-controls .dag-focus-node {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 7px;
+  width: auto;
+  font-size: 11px;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
 .dag-zoom-controls button:hover { background: var(--dag-surface); color: var(--text-primary); }
 .dag-zoom-controls span { min-width: 40px; color: var(--text-secondary); font-size: 10.5px; font-weight: 700; text-align: center; }
 
@@ -937,6 +957,10 @@ button.dag-resource-row:hover,
     pointer-events: none;
     transition: transform 0.28s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.16s ease, visibility 0s 0.28s;
   }
+  .dag-inspector { bottom: 43px; }
+  .dag-canvas-footer { height: 43px; }
+  .dag-validation-pill > span:first-of-type { flex: none; }
+  .dag-canvas-hint { pointer-events: none; }
   .dag-topbar { gap: 9px; }
   .dag-topbar-title { display: none; }
   .dag-tabs button { width: 76px; }
@@ -946,6 +970,10 @@ button.dag-resource-row:hover,
   .dag-run-actions { grid-column: 1; grid-row: auto; flex-direction: row; overflow-x: auto; }
   .dag-approval-attention { margin: 8px 10px 0; }
   .dag-approval-attention small { white-space: normal; }
+}
+
+@media (max-width: 750px) {
+  .dag-version-pill { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {

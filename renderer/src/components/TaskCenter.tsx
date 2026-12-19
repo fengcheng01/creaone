@@ -789,7 +789,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
     setTestingNotification(true);
     try {
       const sent = await window.creaoneHost?.notifyTest?.().catch(() => false);
-      if (sent) pushToast("已发送测试通知，请检查系统通知中心");
+      if (sent) pushToast("已请求系统发送测试通知，请到通知中心确认", "info");
       else pushToast("未能发送桌面通知，请检查系统通知设置", "error");
     } finally {
       setTestingNotification(false);
@@ -801,7 +801,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const notificationHint = notificationSupported === null ? "正在检查系统通知…"
     : notificationSupported === false ? "当前系统不支持系统通知"
       : notificationDenied ? "系统通知权限已被拒绝"
-        : "系统通知可用";
+        : "系统支持通知。未收到时，请检查通知权限和勿扰模式。";
   const mutedSessionIds = taskNotify.mutedSessionIds ?? [];
 
   return (

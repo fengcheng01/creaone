@@ -165,6 +165,119 @@ async function checkUI(width) {
   return results;
 }
 
+async function verifyDagDraft(win) {
+  const web = win.webContents;
+  const evaluate = async code => {
+    try {
+      return await web.executeJavaScript('(() => { const $ = s => document.querySelector(s); return ' + code + '; })()');
+    } catch (error) {
+      throw new Error('自由编排检查失败 ' + code, { cause: error });
+    }
+  };
+  const wait = async condition => {
+    for (let i = 0; i < 100; i++) {
+      if (await evaluate('Boolean(' + condition + ')')) return;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.fail(condition + ' ' + await evaluate('$(".dag-notice")?.textContent || $(".dag-validation-pill")?.textContent || ""'));
+  };
+  const click = async selector => {
+    const target = '$(' + JSON.stringify(selector) + ')';
+    await wait(target + ' && !' + target + '.disabled');
+    await evaluate(target + '.click()');
+  };
+  const loadTemplate = async name => {
+    const template = 'Array.from(document.querySelectorAll(".dag-resource-row")).find(el => el.querySelector("strong").textContent === ' + JSON.stringify(name) + ')';
+    await wait(template);
+    await evaluate(template + '.click()');
+  };
+  const edit = async (selector, value) => {
+    await evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, ${JSON.stringify(value)});
+      el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+    })()`);
+  };
+  const back = async () => {
+    const rect = await evaluate('$(".dag-back-button").getBoundingClientRect().toJSON()');
+    const point = { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
+    for (const type of ['mouseDown', 'mouseUp']) web.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 });
+  };
+  await click('.titlebar-flow-entry');
+  await wait('$(".dag-resource-row")');
+  await click('.dag-toolbar-group button');
+  await wait('$(".dag-dirty") && $(".dag-validation-pill.is-invalid")');
+  const gap = await evaluate('$(".dag-node:last-child").offsetLeft - $(".dag-node:first-of-type").offsetLeft - $(".dag-node:first-of-type").offsetWidth');
+  assert.ok(gap >= 48, '新增节点没有预留连线空间');
+  await click('.dag-resource-row');
+  await wait('$(".confirm-dialog[open] .btn-accent")?.disabled');
+  await click('.confirm-dialog .btn-subtle');
+  await wait('!$(".confirm-dialog") && document.querySelectorAll(".dag-node").length === 2');
+  await edit('.dag-inspector .dag-form-section input', '草稿节点');
+  await edit('.dag-inspector .dag-prompt-area', '读取上游输出并总结');
+  await edit('[aria-label="连接起点"]', await evaluate('$(".is-connector select").options[1].value'));
+  await edit('[aria-label="连接终点"]', await evaluate('$(".is-connector select").options[2].value'));
+  await click('.is-connector button');
+  await wait('$(".dag-edge") && $(".dag-notice")?.textContent.includes("草稿节点")');
+  await back();
+  await wait('$(".confirm-dialog[open]")');
+  await click('.confirm-dialog .btn-subtle');
+  web.session.webRequest.onBeforeRequest({ urls: ['http://*/*'] }, (details, callback) => {
+    callback({ cancel: details.method === 'POST' && new URL(details.url).pathname.endsWith('/orchestration/dags') });
+  });
+  try {
+    await click('.dag-resource-row');
+    await click('.confirm-dialog .btn-accent');
+    await wait('$(".dag-notice")?.textContent.includes("保存失败") && !$(".confirm-dialog")');
+    assert.ok(await evaluate('Boolean($(".dag-dirty") && $(".dag-edge") && $(".dag-node:last-child strong").textContent === "草稿节点")'));
+  } finally {
+    web.session.webRequest.onBeforeRequest(null);
+  }
+  await click('.dag-resource-row');
+  await click('.confirm-dialog .btn-accent');
+  await wait('!$(".dag-dirty") && $(".dag-resource-row.is-selected")');
+  await loadTemplate('未命名自由流程');
+  await wait('$(".dag-node:last-child strong")?.textContent === "草稿节点" && $(".dag-edge")');
+  await edit('.dag-task-dock textarea', '草稿不可启动');
+  await wait('$(".dag-dock-primary button:enabled")');
+  await edit('.dag-inspector .dag-form-section input', '未保存的修改');
+  await wait('$(".dag-dirty") && !$(".dag-dock-primary button:enabled")');
+  await click('.dag-primary-row');
+  await click('.confirm-dialog .btn-subtle');
+  await wait('$(".dag-node:first-of-type strong")?.textContent === "未保存的修改"');
+  await click('[aria-label="关闭自由编排"]');
+  await click('.confirm-dialog .btn-danger');
+  await wait('!$(".dag-studio")');
+  await click('.titlebar-flow-entry');
+  await loadTemplate('未命名自由流程');
+  await wait('$(".dag-node:first-of-type strong")?.textContent === "执行节点" && $(".dag-edge")');
+  await edit('.dag-inspector .dag-form-section input', '保存后退出');
+  await wait('$(".dag-dirty")');
+  for (const type of ['keyDown', 'keyUp']) web.sendInputEvent({ type, keyCode: 'Escape' });
+  await wait('$(".confirm-dialog[open]")');
+  await click('.confirm-dialog .btn-accent');
+  await wait('!$(".dag-studio")');
+  await click('.titlebar-flow-entry');
+  await loadTemplate('未命名自由流程');
+  await wait('$(".dag-node:first-of-type strong")?.textContent === "保存后退出"');
+  await loadTemplate('产品研发团队');
+  await wait('document.querySelectorAll(".dag-node").length > 2');
+  win.setContentSize(666, 454);
+  await wait('innerWidth === 666 && $(".dag-studio.is-inspector-collapsed")');
+  await click('.dag-node:last-child .dag-node-main');
+  await new Promise(resolve => setTimeout(resolve, 400));
+  await wait('$(".dag-focus-node").matches(":enabled")');
+  assert.ok(await evaluate('(() => { const r = $(".dag-focus-node").getBoundingClientRect(); return !!document.elementFromPoint(r.x + 6, r.y + 8)?.closest(".dag-focus-node"); })()'));
+  await click('.dag-focus-node');
+  await wait('$(".dag-zoom-controls span").textContent === "100%"');
+  await wait('(() => { const r = $(".dag-node.is-selected").getBoundingClientRect(), v = $(".dag-canvas-viewport").getBoundingClientRect(); return r.left >= v.left && r.right <= v.right && r.top >= v.top && r.bottom <= v.bottom; })()');
+  await click('[aria-label="适应画布"]');
+  await wait('parseInt($(".dag-zoom-controls span").textContent) < 100');
+  await back();
+  await wait('!$(".dag-studio")');
+  console.log('自由编排草稿、连线、返回和窄窗聚焦检查通过');
+}
+
 let runtime, win;
 void app.whenReady().then(async () => {
   seed();
@@ -197,6 +310,7 @@ void app.whenReady().then(async () => {
   assert.equal(await win.webContents.executeJavaScript(
     'getComputedStyle(document.querySelector(".studio-right-drawer")).transitionDuration'), '0s');
   win.webContents.debugger.detach();
+  await verifyDagDraft(win);
   assert.equal(attempts, 3);
   assert.match(readFileSync(output, 'utf8'), /导出与编排回归/u);
 }).catch(error => {

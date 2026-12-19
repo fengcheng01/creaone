@@ -5,12 +5,28 @@ import {
   DAG_NODE_HEIGHT,
   DAG_NODE_WIDTH,
   calculateDagFit,
+  findDagNodePosition,
   getDagNodeBounds,
 } from "../src/utils/dagGeometry.ts";
 
 const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
 const source = read("../src/components/studio/DagStudioOverlay.tsx");
 const css = read("../src/styles/dag-studio.css");
+
+test("新增和复制节点在锚点右侧留出箭头间距，避开手动移动过的节点", () => {
+  const first = { x: 80, y: 120 };
+  const second = findDagNodePosition([first]);
+  assert.equal(second.y, first.y);
+  assert.ok(second.x - first.x - DAG_NODE_WIDTH >= 48);
+  const nodes = [first, second, { x: second.x + 10, y: second.y + 130 }];
+  for (let i = 0; i < 12; i++) {
+    const next = findDagNodePosition(nodes, first);
+    assert.ok(next.y >= 0);
+    assert.ok(nodes.every(node => Math.abs(node.x - next.x) >= DAG_NODE_WIDTH + 48 ||
+      Math.abs(node.y - next.y) >= DAG_NODE_HEIGHT + 24));
+    nodes.push(next);
+  }
+});
 
 test("适应画布只按真实节点边界计算，并适配超出视口的大图", () => {
   const nodes = [0, 236, 472].flatMap(x => [0, 128, 256].map(y => ({ x, y })));

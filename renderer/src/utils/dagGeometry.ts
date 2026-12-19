@@ -3,6 +3,21 @@ export const DAG_NODE_HEIGHT = 86;
 
 type PositionedNode = { x: number; y: number };
 
+export function findDagNodePosition(nodes: readonly PositionedNode[], anchor = nodes.at(-1)): PositionedNode {
+  if (!anchor) return { x: 80, y: 120 };
+  const stepX = DAG_NODE_WIDTH + 64;
+  const stepY = DAG_NODE_HEIGHT + 48;
+  const available = (x: number, y: number) => x >= 0 && y >= 0 &&
+    nodes.every(node => Math.abs(node.x - x) >= stepX || Math.abs(node.y - y) >= stepY);
+  const right = anchor.x + stepX;
+  for (let row = 0; row <= nodes.length; row++) {
+    for (const y of row ? [anchor.y + row * stepY, anchor.y - row * stepY] : [anchor.y]) {
+      if (available(right, y)) return { x: right, y };
+    }
+  }
+  return { x: Math.max(0, ...nodes.map(node => node.x)) + stepX, y: Math.max(0, anchor.y) };
+}
+
 export type DagNodeBounds = {
   minX: number;
   minY: number;
