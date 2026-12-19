@@ -4,6 +4,7 @@
  */
 
 import type {
+  AgentTaskDraft,
   AgentTaskRecord,
   AgentTaskStatus,
   FileSnapshot,
@@ -52,6 +53,8 @@ export interface UnifiedDiffTurnGroup {
   taskRole?: string;
   worktreeBranch?: string;
   workerHarness?: HarnessId;
+  /** 试改送审后冻结的候选；采纳时只合入这份内容。 */
+  taskDraft?: AgentTaskDraft;
 }
 
 export interface MergedDiffTimeline {
@@ -207,6 +210,7 @@ export function mergeDiffTimeline(
       taskStatus: task.status,
       taskRole: task.role,
       worktreeBranch: task.worktreeBranch ?? undefined,
+      ...(task.draft && { taskDraft: task.draft }),
       createdAt: groupTime,
       items,
       hasActive: task.status === "completed",

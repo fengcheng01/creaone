@@ -572,7 +572,69 @@ export interface AgentTaskRecord {
   startedAt: string | null;
   finishedAt: string | null;
   mergedAt: string | null;
+  /** 试改送审后登记的候选身份；原草稿仍留在工作树里，不被移动、提交或推送。 */
+  draft?: AgentTaskDraft;
 }
+
+/** 试改送审后登记的候选身份。 */
+export interface AgentTaskDraft {
+  /** 送审时冻结的候选内容（Git tree）；采纳合并只认这份内容，试改再变化就需要重新送审。 */
+  candidateTree: string;
+  /** 依据的预览摘要；同一份预览重复提交不会生成新的候选。 */
+  previewDigest: string;
+  submittedAt: string;
+  /** 用户选择排除的试改文件：不进入候选。 */
+  excludeFiles: string[];
+  /** 候选相对工作树当前内容的完整差异（自动排除、用户排除与换回原版本的文件），采纳合并时原样重放。 */
+  overrides: Array<{ path: string; entry: { mode: string; hash: string } | null }>;
+  /** 候选中属于试改的文件数（新增与修改）。 */
+  trialFiles: number;
+}
+
+export interface DraftPreviewFile {
+  filePath: string;
+  additions: number;
+  deletions: number;
+  /** agent：与 Agent 原候选一致；trial：试改新增；trial-modified：试改修改了 Agent 原有或基线文件。 */
+  origin: 'agent' | 'trial' | 'trial-modified';
+  /** 试改文件可以排除出候选：新增的移出候选，修改过的换回 Agent 原版本；Agent 原有内容不可排除。 */
+  excludable: boolean;
+}
+export interface DraftPreview {
+  taskId: string;
+  role: string;
+  worktreeBranch: string | null;
+  /** 候选将要合入的位置：主工作区所在仓库、当前分支与提交。预览后分支或提交变化需要重新预览。 */
+  target: { repoRoot: string; branch: string | null; head: string | null };
+  files: DraftPreviewFile[];
+  additions: number;
+  deletions: number;
+  /** 试改（新增与修改）的文件数与增删行数。 */
+  trial: { files: number; additions: number; deletions: number };
+  /** 自动排除的试改文件及原因（疑似密钥等）：不进入候选，但仍留在工作树里。 */
+  excluded: Array<{ filePath: string; reason: string }>;
+  /** 无法送审的原因；为空时可以送审。 */
+  blockers: string[];
+  /** 送审前需要用户知道的提示，例如候选将换回 Agent 原始内容。 */
+  note?: string;
+  canSubmit: boolean;
+  previewDigest: string;
+  previewedAt: string;
+}
+export const draftSubmitSchema = z.strictObject({
+  confirmed: z.literal(true),
+  previewDigest: label,
+  excludeFiles: z.array(label).max(200).optional(),
+});
+export type DraftSubmitInput = z.infer<typeof draftSubmitSchema>;
+export interface DraftSubmitResult {
+  task: AgentTaskRecord;
+  candidateTree: string;
+  previewDigest: string;
+  /** 同一份预览已经送审过：没有生成新的候选。 */
+  reused: boolean;
+}
+export type TaskDraftSubmittedPayload = DraftSubmitResult & { sessionId: string; taskId: string };
 
 export const mergeTaskSchema = z.strictObject({ force: z.boolean().optional() });
 export type MergeTaskInput = z.infer<typeof mergeTaskSchema>;
@@ -982,6 +1044,8 @@ export interface WorkflowStageRecord {
   invalidatedAt?: string;
   invalidatedReason?: string;
   invalidatedByRound?: number;
+  /** 试改送审时间：晚于它的审测与验证才对应当前候选。 */
+  draftSubmittedAt?: string;
   reviewResult?: WorkflowStageReviewResult;
   reviewWorkspaceFingerprint?: WorkflowWorkspaceFingerprint;
 }
@@ -2230,6 +2294,7 @@ export interface StreamEvents {
   worktree_ready: WorktreeReadyPayload;
   task_merged: TaskMergedPayload;
   task_discarded: TaskDiscardedPayload;
+  task_draft_submitted: TaskDraftSubmittedPayload;
   user_message: Turn & { content: string; attachedFiles: string[]; attachments: AttachmentMeta[] };
   turn_instruction: Turn & { id: string; content: string };
   turn_started: Turn & { scene: Scene; modelId: string; harnessId: HarnessId };

@@ -192,8 +192,11 @@ import {
   applyWorktreeReady,
   formatCancelTaskFeedback,
   resolveAgentTaskRoleLabel,
+  upsertAgentTask,
   type AgentTaskProgressMeta
 } from "../utils/agentTasks";
+import { draftSubmitFeedback } from "../utils/taskDraft";
+import type { DraftPreview, DraftSubmitInput, DraftSubmitResult } from "../types/contract";
 import {
   DEFAULT_ORCHESTRATION_PRESETS,
   DEFAULT_ORCHESTRATION_PROFILE,
@@ -586,6 +589,10 @@ export interface WorkbenchContextValue {
     force?: boolean
   ) => Promise<{ conflict?: boolean; message?: string; merged?: boolean }>;
   discardAgentTask: (taskId: string) => Promise<boolean>;
+  /** 只读预览受管工作树里的试改；不改动工作树或主工作区。 */
+  previewTaskDraft: (taskId: string) => Promise<DraftPreview>;
+  /** 用户确认后把试改冻结为候选；预览过期等错误原样抛出，由对话框提示重新预览。 */
+  submitTaskDraft: (taskId: string, input: DraftSubmitInput) => Promise<DraftSubmitResult>;
   revertSingleSnapshot: (snapshotId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
   revertTurnSnapshots: (turnId: string, force?: boolean) => Promise<{ conflict?: boolean; message?: string }>;
   revertCheckpoint: (
@@ -2539,6 +2546,10 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       onTaskDiscarded: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
         setSessionTasks((prev) => applyTaskDiscarded(prev, p));
+      },
+      onTaskDraftSubmitted: (p) => {
+        if (activeSessionIdRef.current !== p.sessionId) return;
+        setSessionTasks((prev) => upsertAgentTask(prev, p.task));
       },
       onWorkflowUpdated: (p) => {
         if (activeSessionIdRef.current !== p.sessionId) return;
@@ -4541,6 +4552,27 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [activeSessionId, pushToast]
   );
 
+  /** 预览受管工作树里的试改；只读，失败时把原因交给对话框展示 */
+  const previewTaskDraft = useCallback(
+    async (taskId: string): Promise<DraftPreview> => {
+      if (!activeSessionId) throw new Error("没有打开的会话");
+      return apiClient.previewSessionTaskDraft(activeSessionId, taskId);
+    },
+    [activeSessionId]
+  );
+
+  /** 确认后把试改冻结为候选并刷新任务；错误不吞掉，对话框据 40901 提示重新预览 */
+  const submitTaskDraft = useCallback(
+    async (taskId: string, input: DraftSubmitInput): Promise<DraftSubmitResult> => {
+      if (!activeSessionId) throw new Error("没有打开的会话");
+      const res = await apiClient.submitSessionTaskDraft(activeSessionId, taskId, input);
+      setSessionTasks((prev) => upsertAgentTask(prev, res.task));
+      pushToast(draftSubmitFeedback(res));
+      return res;
+    },
+    [activeSessionId, pushToast]
+  );
+
   /* -------------------- 多 Agent Harness 控制面动作 -------------------- */
 
   /** 刷新引擎状态列表 */
@@ -6429,6 +6461,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     cancelAgentTask,
     mergeAgentTask,
     discardAgentTask,
+    previewTaskDraft,
+    submitTaskDraft,
     revertSingleSnapshot,
     revertTurnSnapshots,
     revertCheckpoint,

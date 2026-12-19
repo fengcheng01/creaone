@@ -35,6 +35,9 @@ import type {
   DesktopConfig,
   DesktopConfigPatch,
   DiscardTaskResult,
+  DraftPreview,
+  DraftSubmitInput,
+  DraftSubmitResult,
   DiscoverModelsInput,
   DiscoverModelsResult,
   ExportArtifactResult,
@@ -125,6 +128,7 @@ import type {
   SyncMagpieInput,
   SyncTeamBundleInput,
   TaskCompletedPayload,
+  TaskDraftSubmittedPayload,
   TaskDiscardedPayload,
   TaskDispatchedPayload,
   TaskHistory,
@@ -863,6 +867,28 @@ class CreaOneApiClient {
     );
   }
 
+  /** 只读预览受管工作树里的试改：目标分支、候选范围与不带入的文件。 */
+  public previewSessionTaskDraft(sessionId: string, taskId: string): Promise<DraftPreview> {
+    return this.request<DraftPreview>(
+      `/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/draft`
+    );
+  }
+
+  /** 用户确认预览后把试改冻结为候选；预览过期时返回 40901，需要重新预览。 */
+  public submitSessionTaskDraft(
+    sessionId: string,
+    taskId: string,
+    input: DraftSubmitInput
+  ): Promise<DraftSubmitResult> {
+    return this.request<DraftSubmitResult>(
+      `/sessions/${encodeURIComponent(sessionId)}/tasks/${encodeURIComponent(taskId)}/draft`,
+      {
+        method: "POST",
+        body: JSON.stringify(input)
+      }
+    );
+  }
+
   /* -------------------- 接口 10：模型配置 -------------------- */
   public listModels(): Promise<ModelProvider[]> {
     return this.request<ModelProvider[]>("/models");
@@ -1448,6 +1474,7 @@ class CreaOneApiClient {
       onWorktreeReady?: (p: WorktreeReadyPayload) => void;
       onTaskMerged?: (p: TaskMergedPayload) => void;
       onTaskDiscarded?: (p: TaskDiscardedPayload) => void;
+      onTaskDraftSubmitted?: (p: TaskDraftSubmittedPayload) => void;
       onWorkflowUpdated?: (p: SseWorkflowUpdatedPayload) => void;
       onWorkflowDelta?: (p: SseWorkflowDeltaPayload) => void;
     }
@@ -1504,6 +1531,7 @@ class CreaOneApiClient {
     bind("worktree_ready", handlers.onWorktreeReady);
     bind("task_merged", handlers.onTaskMerged);
     bind("task_discarded", handlers.onTaskDiscarded);
+    bind("task_draft_submitted", handlers.onTaskDraftSubmitted);
     bind("workflow_updated", handlers.onWorkflowUpdated);
     bind("workflow_delta", handlers.onWorkflowDelta);
 

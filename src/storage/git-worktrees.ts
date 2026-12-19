@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, rmdirSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileInfo, hostPathProtection, within, workspacePath } from '../platform/paths.ts';
 import { ApiError } from '../shared/errors.ts';
@@ -16,11 +17,17 @@ function segment(id: string) {
   return id;
 }
 
-function target(root: string, path: string) {
+/** 仓库内相对路径的固定格式：不允许绝对路径、上级跳转、Git 元数据目录与反斜杠。 */
+function relativeKey(path: string) {
   if (isAbsolute(path) || path.split('/').some(part => !part || part === '.' || part === '..' || /^\.git$/iu.test(part)) ||
       path.includes('\\')) {
     throw denied();
   }
+  return path;
+}
+
+function target(root: string, path: string) {
+  relativeKey(path);
   // 上级是待删除文件时，先校验已存在的路径，应用时再验证完整路径。
   try {
     return workspacePath(root, path, true);
@@ -45,6 +52,7 @@ function state(path: string) {
 }
 
 type FileState = ReturnType<typeof state>;
+type TreeEntry = { mode: string; hash: string };
 
 function same(a: FileState, b: FileState) {
   return !a || !b ? a === b : a.mode === b.mode && a.bytes.equals(b.bytes);
@@ -117,6 +125,41 @@ export class GitWorktrees {
     return 'refs/creaone/worktrees/' + segment(basename(dirname(path))) + '/' + segment(basename(path)) + '/ready';
   }
 
+  private async agentCandidateTree(repoRoot: string, worktreePath: string) {
+    // 任务完成时由 diffWorktree 写入的引用，等于 Agent 收尾那一刻的工作树内容。
+    this.pathInPool(worktreePath);
+    return text(await git(repoRoot, ['rev-parse', '--verify', this.readyRef(worktreePath)], { allowFailure: true })) || null;
+  }
+
+  /** 只读预览：工作树当前内容相对基线的改动，以及 Agent 原候选的树；不更新任何引用。 */
+  async previewWorktree(repoRoot: string, worktreePath: string, baseTree: string) {
+    const tree = await this.worktreeTree(worktreePath, baseTree);
+    const agentTree = await this.agentCandidateTree(repoRoot, worktreePath);
+    return { tree, agentTree, files: await changedFiles(worktreePath, baseTree, tree, '二进制文件，可采纳工作树版本') };
+  }
+
+  /**
+   * 候选树：工作树当前内容去掉被排除的试改文件、并把指定文件换回 Agent 原候选的版本。
+   * 只在临时索引里计算，不改动工作树、分支、登记引用或主工作区。
+   */
+  async candidateTree(worktreePath: string, baseTree: string, overrides: ReadonlyArray<{ path: string; entry: TreeEntry | null }>) {
+    const current = await this.worktreeTree(worktreePath, baseTree);
+    if (!overrides.length) return current;
+    const directory = mkdtempSync(join(tmpdir(), 'creaone-draft-'));
+    const options = { index: join(directory, 'index') };
+    try {
+      await git(worktreePath, ['read-tree', current], options);
+      for (const { path, entry } of overrides) {
+        const key = relativeKey(path);
+        if (entry) await git(worktreePath, ['update-index', '--add', '--cacheinfo', entry.mode + ',' + entry.hash + ',' + key], options);
+        else await git(worktreePath, ['update-index', '--force-remove', '--', key], options);
+      }
+      return (await git(worktreePath, ['write-tree'], options)).toString('utf8').trim();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
   async diffWorktree(worktreePath: string, baseTree: string) {
     const after = await this.worktreeTree(worktreePath, baseTree);
     const files = await changedFiles(worktreePath, baseTree, after, '二进制文件，可采纳工作树版本');
@@ -127,11 +170,22 @@ export class GitWorktrees {
   async mergeWorktree(repoRoot: string, worktreePath: string, baseTree: string, force: boolean, options: {
     prepare?: (plan: ReadonlyArray<{ path: string; old: FileState; next: FileState }>) => void;
     scope?: string; expectedFiles?: string[]; finalize?: (files: string[]) => Promise<void>;
+    /**
+     * 试改送审后的候选：采纳只认送审时冻结的内容，被排除的试改文件不进入主工作区。
+     * 登记引用仍指向 Agent 原候选，所以这里不再拿它比对当前内容。
+     */
+    candidate?: { tree: string; overrides: ReadonlyArray<{ path: string; entry: TreeEntry | null }> };
   } = {}) {
     if (detectGitRepo(repoRoot) !== repoRoot) throw denied();
-    const after = await this.worktreeTree(worktreePath, baseTree);
-    const ready = text(await git(repoRoot, ['rev-parse', '--verify', this.readyRef(worktreePath)], { allowFailure: true }));
-    if ((ready && ready !== after) || (options.expectedFiles && !ready)) throw new ApiError(40001, '工作树改动已变化，无法采纳');
+    const after = await this.candidateTree(worktreePath, baseTree, options.candidate?.overrides ?? []);
+    if (options.candidate) {
+      if (after !== options.candidate.tree) {
+        throw new ApiError(40001, '试改在送审后又有变化，无法采纳：请重新预览并送审');
+      }
+    } else {
+      const ready = text(await git(repoRoot, ['rev-parse', '--verify', this.readyRef(worktreePath)], { allowFailure: true }));
+      if ((ready && ready !== after) || (options.expectedFiles && !ready)) throw new ApiError(40001, '工作树改动已变化，无法采纳');
+    }
     const [beforeEntries, afterEntries] = await Promise.all([entries(repoRoot, baseTree), entries(repoRoot, after)]);
     const files = [...new Set([...beforeEntries.keys(), ...afterEntries.keys()])].filter(path => {
       const before = beforeEntries.get(path), next = afterEntries.get(path);

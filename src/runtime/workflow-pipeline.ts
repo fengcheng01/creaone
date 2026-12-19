@@ -5,7 +5,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { NATIVE_HARNESS } from '../shared/contract.ts';
 import type {
-  AgentTaskRecord, AttachmentInput, HarnessId, OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole,
+  AgentTaskDraft, AgentTaskRecord, AttachmentInput, HarnessId, OrchestrationPreflightInput, OrchestrationPreflightResult, OrchestrationPreflightRole,
   OrchestrationProfile, OrchestrationRoleId, Publish, WorkflowApproveInput, WorkflowHaltReason, WorkflowReviewIssue,
   WorkflowModelBinding,
   WorkflowFileFingerprint, WorkflowGraphEdgeKind, WorkflowRetryStageInput, WorkflowRetryStageResult,
@@ -397,6 +397,10 @@ function stageInputContextDigest(input: {
   // 但不作为无法重算的内容参与恢复比较。
   return digestWorkflowValue(input);
 }
+
+const activeWorkflowStatuses = new Set<WorkflowRunStatus>([
+  'planning', 'awaiting_approval', 'implementing', 'reviewing', 'fixing',
+]);
 
 function refreshCompletedStageEvidence(stage: WorkflowStageRecord, capturedAt = now()): WorkflowStageRecord {
   if (!stage.reuseEvidence) return stage;
@@ -1845,11 +1849,71 @@ export class WorkflowPipelineEngine {
     }
   }
 
+  /** 任务所属的编排运行；不是编排派出的任务没有对应运行。 */
+  private owningRun(task: AgentTaskRecord) {
+    return this.store.workflowRuns(task.sessionId).find(item => item.stages.some(stage => stage.taskId === task.id));
+  }
+
+  /** 所属运行尚未结算（执行中或等待审批）的任务不能送审：流水线随后可能直接采纳它的工作树。 */
+  draftBlockers(task: AgentTaskRecord): string[] {
+    const run = this.owningRun(task);
+    if (run && activeWorkflowStatuses.has(run.status)) {
+      return ['该任务所属的编排运行尚未结束，等运行结束或中止后再送审'];
+    }
+    return [];
+  }
+
+  /**
+   * 试改送审后把新候选登记到所属阶段：文件清单换成候选内容，产物版本随之变化，
+   * 旧候选上的验证结果全部移除，早于送审的审测结论不再对应当前实现。不重新派发实现 Agent。
+   * 同一次送审只登记一次：之后重新执行得到的验证结果不会在重复提交时被清掉。
+   */
+  draftSubmitted(task: AgentTaskRecord, draft: AgentTaskDraft) {
+    const run = this.owningRun(task);
+    if (!run || this.active.get(run.sessionId)?.run.id === run.id) return;
+    const stage = run.stages.find(item => item.taskId === task.id);
+    if (!stage || stage.draftSubmittedAt === draft.submittedAt) return;
+    const files = task.files.map(({ filePath, additions, deletions }) => ({ filePath, additions, deletions }));
+    this.publish(this.store.updateWorkflowRun(run.id, {
+      stages: run.stages.map(item => item.taskId !== task.id ? item : refreshCompletedStageEvidence({
+        ...item, files, draftSubmittedAt: draft.submittedAt,
+        // 旧候选上的验证与审测不对应试改后的内容。
+        validationResults: [],
+      }, draft.submittedAt)),
+    }));
+  }
+
+  /** 用户在改动区采纳了任务工作树：把合并事实登记到所属阶段，验收卡不再把它算作待合并。 */
+  async taskMerged(task: AgentTaskRecord, mergedFiles: string[]) {
+    const run = this.owningRun(task);
+    if (!run || this.active.get(run.sessionId)?.run.id === run.id) return;
+    const stage = run.stages.find(item => item.taskId === task.id);
+    if (!stage || stage.changeApplied === true) return;
+    const fileFingerprints = await captureFileFingerprints(
+      this.store.workspace(run.workspaceId).rootPath, mergedFiles);
+    const stages = run.stages.map(item => item.taskId !== task.id ? item :
+      refreshCompletedStageEvidence({ ...item, changeApplied: true, fileFingerprints }));
+    const adoptable = (item: WorkflowStageRecord) => !item.invalidatedAt && item.status === 'completed' &&
+      (item.phase === 'implementing' || item.phase === 'fixing') && Boolean(item.files?.length);
+    const total = stages.filter(adoptable).length;
+    const pending = stages.filter(item => adoptable(item) && item.changeApplied !== true).length;
+    this.publish(this.store.updateWorkflowRun(run.id, {
+      stages,
+      // 运行因合并冲突或失败停下后由用户手动采纳：按阶段里的合并事实重算进度。
+      ...(run.mergeState === 'conflict' || run.mergeState === 'failed' ? {
+        mergeCompleted: total - pending, mergeTotal: total,
+        ...(pending ? {} : { mergeState: 'completed', mergeFinishedAt: now() }),
+      } : {}),
+    }));
+  }
+
   taskValidationResult(task: AgentTaskRecord, result: WorkflowValidationResult) {
     const execution = this.active.get(task.sessionId);
     if (execution?.run.turnId !== task.parentTurnId) return;
     const stage = execution.run.stages.find(item => item.taskId === task.id);
     if (!stage || stage.invalidatedAt || (stage.phase !== 'implementing' && stage.phase !== 'fixing')) return;
+    // 试改送审后到达的旧结果属于之前的候选，不能写回新候选。
+    if (stage.draftSubmittedAt && result.recordedAt && stage.draftSubmittedAt > result.recordedAt) return;
     const existing = stage.validationResults ?? [];
     const next: WorkflowValidationResult = {
       ...result,

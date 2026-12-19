@@ -6,7 +6,7 @@ import type {
 } from "../../../src/shared/contract.ts";
 export type {
   AcpHarnessPreset, AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, PublicAgentModelConnection,
-  AgentRuntimeConfig, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, ApiType,
+  AgentRuntimeConfig, AgentTaskDraft, AgentTaskMode, AgentTaskRecord, AgentTaskStatus, ApiType,
   ApprovalApplicant,
   AttachmentInput, AttachmentKind, AttachmentMeta, BrowserActionReceipt, BrowserActionType, BrowserElementInfo, BrowserMode,
   BrowserSessionState, CancelTaskResult, CheckUpdateInput, CheckpointCreatedPayload, CompactSessionResult,
@@ -22,6 +22,7 @@ export type {
   WorkbookDiffPage, DeliverableAction, DeliverableInfo, SessionFile, FileCatalog, FileVersion, FileVersions, VersionDiff,
   ContextWindowResolution, ContextWindowSource, CreaOneHostBridge, CreateAcpHarnessInput,
   CreateWorkflowGraphInput, DefaultPermissionMode, DeleteAcpHarnessResult, DesktopConfig, DesktopConfigPatch, DiscardTaskResult, DraftAttachment,
+  DraftPreview, DraftPreviewFile, DraftSubmitInput, DraftSubmitResult,
   ExternalSessionHarness, ExternalSessionImportResult, ExternalSessionMessage, ExternalSessionPreview,
   ExternalSessionRef, ExternalSessionSummary,
   GitCheckpoint, GitCheckpointFile, GuidanceResult, HandoffFallbackReason, HandoffMode, HarnessCapabilities, HarnessId, HarnessInfo,
@@ -44,7 +45,7 @@ export type {
   SseTurnMetricsPayload, SwitchSessionHarnessInput, SwitchSessionHarnessResult, TablePreviewPayload,
   TaskCompletedPayload, TaskDiscardedPayload, TaskDispatchedPayload, TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryStatus,
   TaskHistorySummary, TaskHistoryTrendPoint,
-  TaskMergedPayload, TaskProgressPayload,
+  TaskDraftSubmittedPayload, TaskMergedPayload, TaskProgressPayload,
   TeamBundleConfig, TeamBundleSyncResult, TurnInputOperation, TurnInputOperationState, TurnInputSnapshot, UpdateCheckResult, UpdateConfig, UpdateConfigPatch,
   UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult,
   UpdateHarnessConfigInput, UpdateInstallResult, UpdateWorkflowGraphInput, WorkflowGraphEdge,

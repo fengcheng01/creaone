@@ -13,7 +13,7 @@ import { listenLoopback } from '../platform/loopback.ts';
 import { dataHome, fileInfo, hostHomeDirectory, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
 import {
   agentConfigPatchSchema, agentModelConnectionSchema, agentModelConnectionTestSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
-  checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, desktopConfigPatchSchema, emptyBodySchema, mergeTaskSchema,
+  checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, desktopConfigPatchSchema, draftSubmitSchema, emptyBodySchema, mergeTaskSchema,
   externalSessionHarnessSchema,
   previewTicketsSchema, revertCheckpointSchema, saveWorkspaceProjectActionsSchema, setModelContextWindowSchema,
   maxAttachmentFileBytes, NATIVE_HARNESS, orchestrationPreflightSchema, orchestrationProfilePatchSchema, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
@@ -533,6 +533,9 @@ export async function startRuntime({
     onTaskRunning: task => pipeline.taskRunning(task),
     onTaskTrace: (task, trace, output) => pipeline.taskTrace(task, trace, output),
     onTaskValidationResult: (task, result) => pipeline.taskValidationResult(task, result),
+    onDraftSubmitted: (task, draft) => pipeline.draftSubmitted(task, draft),
+    draftBlockers: task => pipeline.draftBlockers(task),
+    onTaskMerged: (task, mergedFiles) => pipeline.taskMerged(task, mergedFiles),
     onSettled: id => advanceSession(id),
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
     acquireWorkspaceLock: (id, rootPath, taskId, signal) => agent.acquireWorkspaceWriteLock(id, rootPath, taskId, signal),
@@ -1459,7 +1462,15 @@ export async function startRuntime({
           return send(res, await turnInput.stopAndSend(id, await readBody(req, schemas.stopAndSend)));
         }
       }
+      if (id && action === 'tasks' && nested && operation === 'draft' && count === 5 && method === 'GET') {
+        return send(res, await orchestrator.draftPreview(id, nested));
+      }
       if (id && action === 'tasks' && nested && count === 5 && method === 'POST') {
+        if (operation === 'draft') {
+          const input = await readBody(req, draftSubmitSchema);
+          assertSessionAvailable(id);
+          return send(res, await orchestrator.draftSubmit(id, nested, input));
+        }
         if (operation === 'merge') {
           const { force } = await readBody(req, mergeTaskSchema);
           assertSessionAvailable(id);

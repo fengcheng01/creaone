@@ -10,12 +10,14 @@ import { implementationGroups, remainingRevisions } from "../../../common/workfl
 
 import React, { useEffect, useMemo, useState } from "react";
 import type {
+  AgentTaskDraft,
   BrowserMode,
   ReviewChecklistItem,
   ReviewItemLevel,
   RightTabType,
   TablePreviewChart
 } from "../types/contract";
+import { draftSubmittedLabel } from "../utils/taskDraft";
 import {
   compareCells, formatCellText, matchesRow, resolveChartSpec, tableNumericColumns, tablePageSize,
   type TableChartRange, type TableChartType, type TablePage
@@ -39,6 +41,7 @@ import { DeliverablePanel, FileLink } from "./Deliverable";
 import { deliverableSelectionKey } from "../utils/deliverableState";
 import { FileCatalogPanel } from "./FileCatalog";
 import { RecoveryPanel } from "./RecoveryPanel";
+import { TaskDraftDialog } from "./TaskDraftDialog";
 
 const EChartsTablePreview = React.lazy(() =>
   import("./TablePreviewChart").then(module => ({ default: module.TablePreviewChart }))
@@ -141,6 +144,12 @@ export const RightPanel: React.FC = () => {
   const [selectedDiffKey, setSelectedDiffKey] = useState<string | null>(null);
   const [busyRevertId, setBusyRevertId] = useState<string | null>(null);
   const [conflictAction, setConflictAction] = useState<ConflictPendingAction | null>(null);
+  const [draftTask, setDraftTask] = useState<{
+    taskId: string;
+    taskRole?: string;
+    worktreeBranch?: string;
+    draft?: AgentTaskDraft;
+  } | null>(null);
   const [deliveryLogExpanded, setDeliveryLogExpanded] = useState(false);
 
   // 表格与图表状态
@@ -472,6 +481,22 @@ export const RightPanel: React.FC = () => {
     } finally {
       setBusyRevertId(null);
     }
+  };
+
+  /** 打开试改送审预览：确认前只读，不改动工作树 */
+  const handleOpenTaskDraft = (grp: {
+    taskId?: string;
+    taskRole?: string;
+    worktreeBranch?: string;
+    taskDraft?: AgentTaskDraft;
+  }) => {
+    if (!grp.taskId) return;
+    setDraftTask({
+      taskId: grp.taskId,
+      taskRole: grp.taskRole,
+      worktreeBranch: grp.worktreeBranch,
+      draft: grp.taskDraft
+    });
   };
 
   /** 执行 Worktree 任务改动丢弃并清理 */
@@ -853,6 +878,15 @@ export const RightPanel: React.FC = () => {
                                   {grp.worktreeBranch}
                                 </span>
                               )}
+                              {isWorktree && grp.taskDraft && (
+                                <span
+                                  className="worktree-draft-pill"
+                                  title="试改已冻结为候选，采纳时只合入这份内容"
+                                  data-testid="worktree-draft-pill"
+                                >
+                                  {draftSubmittedLabel(grp.taskDraft)}
+                                </span>
+                              )}
                               <span style={{ fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>
                                 {grp.turnId.slice(0, 8)} · +{grp.totalAdd} / -{grp.totalDel}
                               </span>
@@ -860,6 +894,16 @@ export const RightPanel: React.FC = () => {
                             {isWorktree ? (
                               grp.taskStatus === "completed" ? (
                                 <div className="worktree-group-actions">
+                                  <button
+                                    type="button"
+                                    className="btn btn-subtle"
+                                    style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
+                                    disabled={isBusyGroup}
+                                    data-testid="task-draft-open"
+                                    onClick={() => handleOpenTaskDraft(grp)}
+                                  >
+                                    将当前试改送审
+                                  </button>
                                   <button
                                     type="button"
                                     className="btn btn-accent"
@@ -1989,6 +2033,17 @@ export const RightPanel: React.FC = () => {
             </div>
           </div>
         </div>
+      )}
+
+      {/* 试改送审：先预览目标分支、范围与排除项，确认后才冻结候选 */}
+      {draftTask && (
+        <TaskDraftDialog
+          taskId={draftTask.taskId}
+          taskRole={draftTask.taskRole}
+          worktreeBranch={draftTask.worktreeBranch}
+          previousDraft={draftTask.draft}
+          onClose={() => setDraftTask(null)}
+        />
       )}
 
       {/* 40901 外部修改冲突强制覆盖确认弹窗 */}

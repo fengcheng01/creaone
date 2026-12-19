@@ -239,18 +239,18 @@ const checkpointColumns = 'id, session_id AS sessionId, turn_id AS turnId, harne
   'files_json AS filesJson, reverted, created_at AS createdAt';
 
 export type StoredAgentTask = AgentTaskRecord & { baseTree: string | null };
-type AgentTaskRow = Omit<StoredAgentTask, 'files'> & { filesJson: string };
+type AgentTaskRow = Omit<StoredAgentTask, 'files' | 'draft'> & { filesJson: string; draftJson: string | null };
 type CreateAgentTask = Pick<StoredAgentTask, 'id' | 'sessionId' | 'parentTurnId' | 'masterHarness' | 'workerHarness' |
   'role' | 'taskPrompt' | 'mode' | 'modelId'>;
 const taskColumns = 'id, session_id AS sessionId, parent_turn_id AS parentTurnId, master_harness AS masterHarness, ' +
   'worker_harness AS workerHarness, role, task_prompt AS taskPrompt, mode, model_id AS modelId, status, ' +
   'worktree_path AS worktreePath, worktree_branch AS worktreeBranch, base_tree AS baseTree, summary, ' +
   'error_message AS errorMessage, files_json AS filesJson, created_at AS createdAt, started_at AS startedAt, ' +
-  'finished_at AS finishedAt, merged_at AS mergedAt';
+  'finished_at AS finishedAt, merged_at AS mergedAt, draft_json AS draftJson';
 const mutableTaskColumns = {
   status: 'status', worktreePath: 'worktree_path', worktreeBranch: 'worktree_branch', baseTree: 'base_tree',
   summary: 'summary', errorMessage: 'error_message', files: 'files_json', startedAt: 'started_at',
-  finishedAt: 'finished_at', mergedAt: 'merged_at',
+  finishedAt: 'finished_at', mergedAt: 'merged_at', draft: 'draft_json',
 } as const;
 
 type WorkflowJsonKey = 'profileSnapshot' | 'reviews' | 'reviewAttempts' | 'stages' | 'checkpointIds' | 'recoveryRecords' | 'planApproval' | 'attachments';
@@ -302,8 +302,9 @@ function workflowValue({ profileSnapshot, reviews, reviewAttempts, stages, check
     ...(graphSnapshot && { graphSnapshot: JSON.parse(graphSnapshot) }), ...(runtimeVisual && JSON.parse(runtimeVisual)) };
 }
 
-function taskValue({ filesJson, ...task }: AgentTaskRow): StoredAgentTask {
-  return { ...task, files: JSON.parse(filesJson) as GitCheckpointFile[] };
+function taskValue({ filesJson, draftJson, ...task }: AgentTaskRow): StoredAgentTask {
+  const draft = draftJson ? JSON.parse(draftJson) as StoredAgentTask['draft'] : undefined;
+  return { ...task, files: JSON.parse(filesJson) as GitCheckpointFile[], ...(draft ? { draft } : {}) };
 }
 
 export function publicAgentTask({ baseTree: _baseTree, ...task }: StoredAgentTask): AgentTaskRecord {
@@ -1801,7 +1802,8 @@ export class Store extends DatabaseConnection {
     const keys = (Object.keys(mutableTaskColumns) as (keyof typeof mutableTaskColumns)[]).filter(key => patch[key] !== undefined);
     if (keys.length) {
       this.run('UPDATE agent_tasks SET ' + keys.map(key => mutableTaskColumns[key] + '=?').join(',') + ' WHERE id=?',
-        ...keys.map(key => key === 'files' ? JSON.stringify(patch.files) : patch[key] as string | null), taskId);
+        ...keys.map(key => key === 'files' ? JSON.stringify(patch.files)
+          : key === 'draft' ? (patch.draft ? JSON.stringify(patch.draft) : null) : patch[key] as string | null), taskId);
     }
     const task = this.agentTask(taskId);
     if (!task) throw new ApiError(40401, '派单任务不存在');

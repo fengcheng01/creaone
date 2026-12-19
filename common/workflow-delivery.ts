@@ -167,9 +167,22 @@ function latestRoleStage(run: WorkflowRun, role: Implementer) {
   return stages.find(stage => !stage.invalidatedAt) ?? stages[0];
 }
 
+function implementationStages(run: WorkflowRun) {
+  return run.stages.filter(stage => !stage.invalidatedAt && (stage.phase === 'implementing' || stage.phase === 'fixing'));
+}
+
+/** 实现或返工阶段的最后落定时间：试改送审晚于阶段结束时，以送审时间为准。 */
+function implementationSettledAt(stage: WorkflowStageRecord) {
+  return [stage.finishedAt, stage.draftSubmittedAt].filter((value): value is string => Boolean(value)).sort().at(-1) ?? '';
+}
+
 function latestImplementationFinish(run: WorkflowRun) {
-  return [...run.stages].reverse().find(stage =>
-    !stage.invalidatedAt && (stage.phase === 'implementing' || stage.phase === 'fixing') && stage.finishedAt)?.finishedAt;
+  return implementationStages(run).map(implementationSettledAt).filter(Boolean).sort().at(-1);
+}
+
+/** 当前实现阶段里最晚的一次试改送审时间；没有送审过试改时为 undefined。 */
+function latestDraftSubmission(run: WorkflowRun) {
+  return implementationStages(run).map(stage => stage.draftSubmittedAt ?? '').filter(Boolean).sort().at(-1) || undefined;
 }
 
 function stageSummary(stage?: WorkflowStageRecord) {
@@ -214,7 +227,7 @@ export function workflowRoleEvidence(run: WorkflowRun): WorkflowRoleEvidence[] {
     const base = {
       role, label: roleLabel(run, role), summary, files, nodeId,
       ...(stage?.id && { stageId: stage.id }),
-      ...(stage?.finishedAt && { finishedAt: stage.finishedAt }),
+      ...(stage?.finishedAt && { finishedAt: implementationSettledAt(stage) }),
     };
     const evidenceReady = Boolean(stage && !stage.invalidatedAt && stage.reuseEvidence?.version === 1 &&
       stage.reuseEvidence.inputContextDigest);
@@ -321,17 +334,17 @@ function workflowReviewEvidence(run: WorkflowRun): WorkflowReviewEvidence {
       summary: review.workspaceVerification.reason ?? '无法确认审测期间工作区保持不变。',
     };
   }
-  const latestImplementation = [...run.stages].reverse().find(stage =>
-    !stage.invalidatedAt && (stage.phase === 'implementing' || stage.phase === 'fixing'));
+  const latestSettled = latestImplementationFinish(run);
   const invalidatedAfterReview = run.stages.some(stage =>
     stage.invalidatedAt && stage.invalidatedAt >= review.finishedAt);
-  if (invalidatedAfterReview ||
-      (latestImplementation?.finishedAt && review.finishedAt < latestImplementation.finishedAt)) {
+  if (invalidatedAfterReview || (latestSettled && review.finishedAt < latestSettled)) {
+    const draftAt = latestDraftSubmission(run);
+    const afterDraft = Boolean(draftAt && review.finishedAt < draftAt);
     return {
       ...base,
       state: 'stale-implementation',
-      label: '结论早于最新实现',
-      summary: '最新实现或返工结束后尚未产生新的审测结论。',
+      label: afterDraft ? '结论早于试改送审' : '结论早于最新实现',
+      summary: afterDraft ? '试改送审后的候选尚未产生新的审测结论。' : '最新实现或返工结束后尚未产生新的审测结论。',
     };
   }
   if (!review.passed || base.issues > 0) {
