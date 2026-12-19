@@ -368,6 +368,51 @@ test('没有试改、没有受管工作树或所属运行未结束时不能送�
   assert.equal((await api('/sessions/other/tasks/plain-task/draft')).code, 40401);
 });
 
+test('所属自由编排尚未结束时预览和送审接口都拒绝单独换候选', { timeout: 60_000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-task-draft-dag-')));
+  const root = join(home, 'repo');
+  const data = join(home, 'data');
+  mkdirSync(root);
+  execFileSync('git', ['-C', root, 'init', '-q']);
+  writeFileSync(join(root, 'note.txt'), '基线');
+  const store = new Store(data);
+  const workspace = store.createWorkspace({ name: '仓库', kind: 'coding', rootPath: root });
+  const sessionId = store.createSession({ workspaceId: workspace.id }).id;
+  const tree = await completedTask(data, root, {
+    sessionId, taskId: 'dag-task', store, agentFiles: { 'note.txt': 'Agent 改动' },
+  });
+  const at = new Date().toISOString();
+  store.run(`INSERT INTO dag_workflow_runs
+    (id,session_id,workspace_id,turn_id,graph_id,graph_revision,graph_snapshot_json,prompt,
+     trigger_source,trigger_reason,status,state_json,revision,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  'dag-run', sessionId, workspace.id, 'turn-dag', 'graph', 1, '{}', '任务',
+  'manual', '测试', 'completed', JSON.stringify({ nodes: { impl: { attempts: [{ taskId: 'dag-task' }] } } }),
+  1, at, at);
+  store.close();
+  let runtime;
+  t.after(async () => { await runtime?.close(); rmSync(home, { recursive: true, force: true }); });
+  runtime = await startRuntime({ host: createKeychain(), home: data });
+  const api = async (path, method = 'GET', body) => (await fetch(runtime.config.baseUrl + path, {
+    method, headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+  })).json();
+  const draftPath = '/sessions/' + sessionId + '/tasks/dag-task/draft';
+  writeFileSync(join(tree.worktreePath, 'note.txt'), 'Agent 改动\n试改');
+  const open = (await api(draftPath)).data;
+  assert.equal(open.canSubmit, true, JSON.stringify(open.blockers));
+  // 用户拿到预览后，运行又进入阻塞态；阻塞态不会触发会话忙碌的通用拦截，必须靠任务归属检查拒绝。
+  const mutator = new Store(data);
+  mutator.run('UPDATE dag_workflow_runs SET status=? WHERE id=?', 'blocked', 'dag-run');
+  mutator.close();
+  const blocked = (await api(draftPath)).data;
+  assert.equal(blocked.canSubmit, false);
+  assert.deepEqual(blocked.blockers, ['该任务所属的自由编排运行尚未结束，等运行结束或中止后再送审']);
+  const submitted = await api(draftPath, 'POST', { confirmed: true, previewDigest: open.previewDigest });
+  assert.equal(submitted.code, 40001);
+  assert.match(submitted.message, /自由编排运行尚未结束/u);
+});
+
 test('试改送审把新候选登记到所属阶段并作废旧验证，手动采纳后合并进度如实更新', { timeout: 60_000 }, async t => {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-task-draft-run-')));
   const root = join(home, 'repo');

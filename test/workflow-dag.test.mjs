@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -422,6 +422,62 @@ test('人工确认只能由用户放行，批准后继续下游', async t => {
   assert.equal(calls.length, 2);
 });
 
+test('平行的人工确认与实现同批登记，批准不会重复派发已经运行的 Worker', async t => {
+  const release = Promise.withResolvers();
+  const { engine, calls } = engineFixture(t, undefined, {
+    async waitTask({ call, result }) {
+      if (call.role === '实现') await release.promise;
+      return [result];
+    },
+  });
+  const graph = workflow([
+    { ...node('gate', '确认', { prompt: '' }), kind: 'approval', access: 'control' },
+    node('impl', '实现'),
+  ]);
+  const saved = engine.createTemplate(graph);
+  const started = await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '确认与实现并行',
+    triggerSource: 'manual', triggerReason: '测试',
+  });
+  const waiting = await until(() => engine.run(started.id), run =>
+    run.status === 'awaiting_approval' && run.state.nodes.impl.status === 'running');
+  assert.equal(calls.length, 1);
+  assert.equal(waiting.state.nodes.impl.attempts.length, 1);
+  const gate = waiting.state.nodes.gate;
+  engine.decide(waiting.id, {
+    nodeId: 'gate', attemptId: gate.attempts.at(-1).id, decision: 'approve', feedback: '',
+    expectedRevision: waiting.revision,
+  });
+  await delay(20);
+  const afterApproval = engine.run(waiting.id);
+  assert.equal(calls.length, 1);
+  assert.equal(afterApproval.state.nodes.impl.attempts.length, 1);
+  release.resolve();
+  await until(() => engine.run(waiting.id), run => run.status === 'completed');
+  assert.equal(calls.length, 1);
+});
+
+test('自由编排尚未结束时任务不能单独送审，结束后再开放', async t => {
+  const { engine, store } = engineFixture(t);
+  const saved = engine.createTemplate(workflow([node('a', '实现')]));
+  const started = await engine.start('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '送审锁定',
+    triggerSource: 'manual', triggerReason: '测试',
+  });
+  const run = await until(() => engine.run(started.id), item =>
+    item.status === 'completed' && item.state.nodes.a.attempts[0]?.taskId);
+  const task = { id: run.state.nodes.a.attempts[0].taskId, sessionId: 'session' };
+  for (const status of ['queued', 'running', 'awaiting_approval', 'blocked']) {
+    store.run('UPDATE dag_workflow_runs SET status=? WHERE id=?', status, run.id);
+    assert.equal(engine.draftBlockers(task).length, 1, status);
+  }
+  for (const status of ['completed', 'failed', 'cancelled']) {
+    store.run('UPDATE dag_workflow_runs SET status=? WHERE id=?', status, run.id);
+    assert.deepEqual(engine.draftBlockers(task), [], status);
+  }
+  assert.deepEqual(engine.draftBlockers({ id: 'another-task', sessionId: 'session' }), []);
+});
+
 function exposeNpmRuntime(t) {
   const bin = mkdtempSync(join(tmpdir(), 'creaone-dag-npm-'));
   const npm = process.platform === 'win32'
@@ -486,6 +542,68 @@ test('最终必需验证在所有节点停止写入后执行，失败结果不�
   const failed = await until(() => failing.engine.run(failingWaiting.id), run => run.status === 'blocked');
   assert.match(failed.error ?? JSON.stringify(failed), /必需验证 npm_test 未通过/);
   assert.equal(storeHasReport(failing.store, failed.id), false);
+});
+
+test('最终验证写出的构建产物按新内容复验一次，持续变化仍不能交付', async t => {
+  exposeNpmRuntime(t);
+  const success = {
+    stdout: 'ok', stderr: '', exitCode: 0, timedOut: false, truncated: false, treeTerminated: null,
+  };
+  const graph = workflow([
+    node('writer', '实现', { access: 'serial_write' }),
+    { ...node('gate', '确认', { prompt: '' }), kind: 'approval', access: 'control' },
+  ], [['writer', 'gate']], { requiredActions: ['npm_test'] });
+  const approve = async fixture => {
+    writeFileSync(join(fixture.home, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
+    const saved = fixture.engine.createTemplate(graph);
+    await fixture.engine.start('session', {
+      graphId: saved.graphId, revision: saved.revision, prompt: '复验构建产物',
+      triggerSource: 'manual', triggerReason: '稳定复验测试',
+    });
+    const waiting = await until(() => fixture.engine.runs('session')[0], run => run.status === 'awaiting_approval');
+    const gate = waiting.state.nodes.gate;
+    fixture.engine.decide(waiting.id, {
+      nodeId: 'gate', attemptId: gate.attempts[0].id, decision: 'approve', feedback: '',
+      expectedRevision: waiting.revision, validationActions: ['npm_test'],
+    });
+    return waiting.id;
+  };
+
+  let stableRuns = 0;
+  let stable;
+  stable = engineFixture(t, undefined, {
+    projectActionExecutor: async () => {
+      stableRuns++;
+      if (stableRuns === 1) {
+        mkdirSync(join(stable.home, 'dist'));
+        writeFileSync(join(stable.home, 'dist', 'bundle.js'), '稳定构建产物');
+      }
+      return success;
+    },
+  });
+  const stableId = await approve(stable);
+  const completed = await until(() => stable.engine.run(stableId), run => ['completed', 'blocked'].includes(run.status));
+  assert.equal(completed.status, 'completed', completed.error);
+  assert.equal(stableRuns, 2);
+  const stableValidation = completed.state.validations.at(-1);
+  assert.match(stableValidation.summary, /已按变化后的内容重新执行/u);
+  assert.equal(stableValidation.contentDigest, stableValidation.finalContentDigest);
+
+  let driftRuns = 0;
+  let drift;
+  drift = engineFixture(t, undefined, {
+    projectActionExecutor: async () => {
+      driftRuns++;
+      mkdirSync(join(drift.home, 'dist'), { recursive: true });
+      writeFileSync(join(drift.home, 'dist', 'bundle.js'), '持续变化 ' + driftRuns);
+      return success;
+    },
+  });
+  const driftId = await approve(drift);
+  const blocked = await until(() => drift.engine.run(driftId), run => ['completed', 'blocked'].includes(run.status));
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(driftRuns, 2);
+  assert.match(blocked.error ?? '', /工作区内容发生变化，结果已过期/u);
 });
 
 test('停止运行会取消在途最终验证，迟到结果不能改成完成或写交付报告', async t => {

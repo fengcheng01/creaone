@@ -542,7 +542,7 @@ export async function startRuntime({
     onTaskTrace: (task, trace, output) => pipeline.taskTrace(task, trace, output),
     onTaskValidationResult: (task, result) => pipeline.taskValidationResult(task, result),
     onDraftSubmitted: (task, draft) => pipeline.draftSubmitted(task, draft),
-    draftBlockers: task => pipeline.draftBlockers(task),
+    draftBlockers: task => [...pipeline.draftBlockers(task), ...(dag?.draftBlockers(task) ?? [])],
     onTaskMerged: (task, mergedFiles) => pipeline.taskMerged(task, mergedFiles),
     onSettled: id => advanceSession(id),
     withRepoLock: (id, repo, work) => agent.withCheckpointLock(id, repo, work),
