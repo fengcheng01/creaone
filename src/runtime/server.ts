@@ -4,10 +4,12 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, extname, isAbsolute, join, relative } from 'node:path';
-import { z } from 'zod';
 import { allowOrigin, badRequest, parseByteRange, readBody, send, serveDeliverableVideo, validToken } from './http-helpers.ts';
+import { handleActivityWorkspaceRoutes } from './routes/activity-workspace-routes.ts';
 import { handleExtensionsRoutes } from './routes/extensions-routes.ts';
+import { handleHarnessesRoutes } from './routes/harnesses-routes.ts';
 import { handleModelsRoutes } from './routes/models-routes.ts';
+import { handleOrchestrationRoutes } from './routes/orchestration-routes.ts';
 export { parseByteRange };
 import { TaskResultTracker } from './activity-results.ts';
 import { DagWorkflowEngine } from './workflow-dag-engine.ts';
@@ -17,28 +19,20 @@ import { isLoopbackHostHeader, listenLoopback } from '../platform/loopback.ts';
 import { dataHome, fileInfo, hostHomeDirectory, isPortablePathSegment, resolveHostPath, sessionFileTarget, workspacePath } from '../platform/paths.ts';
 import {
   agentConfigPatchSchema, browserActSchema, browserObserveSchema, browserOpenSchema, browserResolveSchema, browserVisibilitySchema,
-  checkWorkspaceProjectActionsSchema, createAcpHarnessSchema, createWorkflowGraphSchema, desktopConfigPatchSchema, draftSubmitSchema, emptyBodySchema, mergeTaskSchema,
-  externalSessionHarnessSchema,
-  previewTicketsSchema, revertCheckpointSchema, saveWorkspaceProjectActionsSchema,
-  maxAttachmentFileBytes, NATIVE_HARNESS, orchestrationPreflightSchema, orchestrationProfilePatchSchema, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
-  updateCheckSchema, updateHarnessConfigSchema, updatePatchSchema, updateWorkflowGraphSchema, VERSION,
-  workflowApproveSchema, workflowContinueSchema, workflowRetryStageSchema, workflowStartSchema, zipBytesLimit,
+  desktopConfigPatchSchema, draftSubmitSchema, emptyBodySchema, mergeTaskSchema,
+  previewTicketsSchema, revertCheckpointSchema,
+  maxAttachmentFileBytes, NATIVE_HARNESS, sceneCreateSchema, sceneUpdateSchema, schemas, switchSessionHarnessSchema,
+  updateCheckSchema, updatePatchSchema, VERSION,
+  workflowStartSchema, zipBytesLimit,
 } from '../shared/contract.ts';
 import type {
-  ArtifactPreview, CreateAcpHarnessInput, DeleteAcpHarnessResult, DesktopConfig, HarnessInstallResponse, HostBridge, ModelContextWindowItem, PreviewResource, Publish, RuntimeConfig,
+  ArtifactPreview, DesktopConfig, HostBridge, ModelContextWindowItem, PreviewResource, Publish, RuntimeConfig,
   SessionStats, StreamEvents, VersionDiffCellChange, VersionDiffExportField, WorkbookFilterPortable,
 } from '../shared/contract.ts';
-import {
-  TASK_HISTORY_QUERY_MAX, isTaskHistoryIssue, isTaskHistoryRange, isTaskHistoryStatus, normalizeTaskHistoryQuery,
-  parseTaskHistoryCursor
-} from '../../common/task-history.ts';
 import { deliverableFileRevision, deliverableVideoMime } from '../../common/deliverable.ts';
 import { decodeWorkbookFilterBundle, encodeWorkbookFilterBundle } from '../../common/workbook-filters.ts';
 import { ApiError, apiError } from '../shared/errors.ts';
-import {
-  dagDecisionSchema, dagModuleSchema, dagRolePresetSchema, dagTriggerCheckSchema, dagWorkflowDraftSchema,
-  dagWorkflowSchema, startDagWorkflowSchema,
-} from '../shared/workflow-dag.ts';
+import { startDagWorkflowSchema } from '../shared/workflow-dag.ts';
 import type { DatabaseJob } from '../storage/database-jobs.ts';
 import { DatabaseJobs, LARGE_PREVIEW_BYTES } from '../storage/database-jobs.ts';
 import { cachedTableExport } from '../storage/artifact-blocks.ts';
@@ -56,9 +50,6 @@ import { recordStorageRetentionRun, storageRetentionPolicy } from '../storage/ma
 import { McpManager } from '../tools/mcp-manager.ts';
 import { exportExcelToWorkspace, exportWordToWorkspace, officeExportName } from '../tools/office-tools.ts';
 import { PluginLoader } from '../tools/plugin-loader.ts';
-import {
-  checkProjectActionsEnvironment, detectHostJavaAndMaven, projectActionPresets, validateProjectActionModule,
-} from '../tools/project-actions.ts';
 import type { ProjectActionExecutor } from '../tools/project-actions.ts';
 import { TaskUsageTracker } from './task-usage.ts';
 import { MessageQueues } from './message-queue.ts';
@@ -69,14 +60,12 @@ import { AttachmentStore } from './attachments.ts';
 import { BrowserManager } from './browser-manager.ts';
 import { EventStreams } from './event-stream.ts';
 import { ExternalSessions } from './external-sessions.ts';
-import { AcpAdapter, ACP_HARNESS_PRESETS, createBuiltinAcpHarnesses } from './harnesses/acp-adapter.ts';
+import { AcpAdapter, createBuiltinAcpHarnesses } from './harnesses/acp-adapter.ts';
 import { ClaudeCodeAdapter } from './harnesses/claude-code-adapter.ts';
 import { PiAdapter } from './harnesses/pi-adapter.ts';
 import { CodexAdapter } from './harnesses/codex-adapter.ts';
 import { NativeAdapter } from './harnesses/native-adapter.ts';
 import { HarnessRegistry } from './harnesses/registry.ts';
-import { checkHarnessUpdates, upgradeHarness } from './harnesses/updates.ts';
-import { installHarness } from './harnesses/install.ts';
 import { SessionRouter } from './harnesses/session-router.ts';
 import type { HarnessAdapter } from './harnesses/types.ts';
 import { IslandBridge } from './island-bridge.ts';
@@ -90,7 +79,7 @@ import { SessionTitleService } from './session-title.ts';
 import { SharedModelRouter } from './shared-model-router.ts';
 import { checkUpdate } from './updater.ts';
 import type { UpdateFetcher } from './updater.ts';
-import { ORCHESTRATION_PRESETS, WorkflowPipelineEngine } from './workflow-pipeline.ts';
+import { WorkflowPipelineEngine } from './workflow-pipeline.ts';
 
 const prefix = '/api/v1';
 const maxPluginBodyBytes = Math.ceil(zipBytesLimit / 3) * 4 + 8192;
@@ -137,21 +126,6 @@ export interface Runtime {
 export interface ActivityChange {
   approvalsChanged: boolean;
   taskResult?: TaskResultSignal;
-}
-
-function acpHarnessId(input: CreateAcpHarnessInput, registry: HarnessRegistry, reserved = new Set<string>()) {
-  if (input.id) {
-    if (registry.has(input.id) || reserved.has(input.id)) throw new ApiError(40901, '引擎标识已存在或曾被已删除的实例使用');
-    return input.id;
-  }
-  const slug = input.name.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '');
-  const base = slug.length >= 2 ? slug : input.presetId ?? (slug ? slug + '-agent' : 'agent');
-  let id = 'acp-' + base.slice(0, 41);
-  for (let index = 2; registry.has(id) || reserved.has(id); index++) {
-    const suffix = '-' + index;
-    id = 'acp-' + base.slice(0, 41 - suffix.length) + suffix;
-  }
-  return id;
 }
 
 /** 列出目录下的子目录名（不含链接）；目录不存在或无法读取时视为没有。 */
@@ -897,377 +871,28 @@ export async function startRuntime({
       }
     }
 
-    if (method === 'GET' && resource === 'activity' && count === 1) {
-      return send(res, store.sessionActivity(gate.listPending(), url.searchParams.get('metrics') === '1'
-        ? (sid, tid) => taskUsage.activeElapsed(sid, tid) : undefined));
-    }
-    if (method === 'GET' && resource === 'activity' && id === 'history' && action === 'export' && count === 3) {
-      const range = url.searchParams.get('range') ?? '7d';
-      if (!isTaskHistoryRange(range)) throw badRequest();
-      const rawQuery = url.searchParams.get('q') ?? '';
-      if (rawQuery.length > TASK_HISTORY_QUERY_MAX) throw badRequest();
-      const query = normalizeTaskHistoryQuery(rawQuery);
-      const status = url.searchParams.get('status') ?? 'all';
-      if (status !== 'all' && !isTaskHistoryStatus(status)) throw badRequest();
-      const issue = url.searchParams.get('issue') ?? 'all';
-      if (issue !== 'all' && !isTaskHistoryIssue(issue)) throw badRequest();
-      const exported = store.taskHistoryCsv(range, Date.now(), query, status, issue);
-      res.writeHead(200, {
-        'Content-Type': 'text/csv; charset=utf-8',
-        'Content-Disposition': `attachment; filename="creaone-task-history-${range}.csv"`,
-        'Cache-Control': 'no-store',
-        'Access-Control-Expose-Headers': 'X-Creaone-Export-Records, X-Creaone-Export-Truncated, X-Creaone-Export-Generated-At',
-        'X-Creaone-Export-Records': String(exported.records),
-        'X-Creaone-Export-Truncated': exported.truncated ? '1' : '0',
-        'X-Creaone-Export-Generated-At': exported.generatedAt
-      });
-      res.end(exported.csv);
-      return;
-    }
-    if (method === 'GET' && resource === 'activity' && id === 'history' && count === 2) {
-      const range = url.searchParams.get('range') ?? '7d';
-      if (!isTaskHistoryRange(range)) throw badRequest();
-      const rawQuery = url.searchParams.get('q') ?? '';
-      if (rawQuery.length > TASK_HISTORY_QUERY_MAX) throw badRequest();
-      const query = normalizeTaskHistoryQuery(rawQuery);
-      const status = url.searchParams.get('status') ?? 'all';
-      if (status !== 'all' && !isTaskHistoryStatus(status)) throw badRequest();
-      const issue = url.searchParams.get('issue') ?? 'all';
-      if (issue !== 'all' && !isTaskHistoryIssue(issue)) throw badRequest();
-      const before = url.searchParams.get('before');
-      if (before === null) return send(res, store.taskHistory(range, Date.now(), undefined, query, status, issue));
-      const cursor = parseTaskHistoryCursor(before);
-      if (!cursor || cursor.range !== range || cursor.query !== query
-        || cursor.status !== status || cursor.issue !== issue) throw badRequest();
-      return send(res, store.taskHistory(range, cursor.at, cursor, query, status, issue));
-    }
+    if (await handleActivityWorkspaceRoutes({
+      req, res, url, method, resource, id, action, nested, count,
+      store, gate, taskUsage, pipeline, dag, projectActionExecutor,
+      shutdownSignal: shutdown.signal,
+      deletingWorkspaces, deletingSessions, updatingVersions,
+      isSessionActive: sessionId => agent.isActive(sessionId),
+      forgetAgentSessions: (sessionIds, onDelete) => agent.forget(sessionIds, onDelete),
+      forgetSession,
+    })) return;
 
-    if (resource === 'workspaces') {
-      if (count === 1 && method === 'GET') return send(res, store.workspaces());
-      if (count === 1 && method === 'POST') return send(res, store.createWorkspace(await readBody(req, schemas.workspace)));
-      if (id && action === 'project-actions') {
-        if (count === 3 && (method === 'GET' || method === 'PATCH')) {
-          const { kind, rootPath } = store.workspace(id);
-          if (method === 'PATCH') {
-            if (kind !== 'coding' || !rootPath) throw new ApiError(40001, '仅编码工作空间支持项目验证配置');
-            const input = await readBody(req, saveWorkspaceProjectActionsSchema);
-            validateProjectActionModule(rootPath, input.modulePath ?? '');
-            store.saveWorkspaceProjectActions(id, input);
-          }
-          const config = store.getWorkspaceProjectActions(id);
-          const detected = await detectHostJavaAndMaven(rootPath, shutdown.signal, projectActionExecutor);
-          return send(res, { config, presets: projectActionPresets(config, rootPath), detected });
-        }
-        if (count === 4 && nested === 'check' && method === 'POST') {
-          const { rootPath } = store.workspace(id);
-          const input = await readBody(req, checkWorkspaceProjectActionsSchema);
-          const config = store.getWorkspaceProjectActions(id);
-          return send(res, await checkProjectActionsEnvironment(rootPath, { ...config, ...input }, shutdown.signal, projectActionExecutor));
-        }
-      }
-      if (count === 2 && method === 'DELETE' && id) {
-        if (deletingWorkspaces.has(id)) throw new ApiError(40301, '该工作空间正在删除');
-        store.workspace(id);
-        const sessions = store.sessions(id);
-        if (sessions.some(({ id }) => deletingSessions.has(id) || updatingVersions.has(id) ||
-          (agent.isActive(id) && !pipeline.hasActiveRun(id) && !dag?.hasActiveRun(id)))) {
-          throw new ApiError(40301, '请先停止该工作空间中的任务');
-        }
-        deletingWorkspaces.add(id);
-        try {
-          await Promise.all(sessions.map(async session => {
-            await Promise.all([pipeline.abortSessionRuns(session.id), dag?.abortSessionRuns(session.id)]);
-          }));
-          await agent.forget(sessions.map(session => session.id), () => store.deleteWorkspace(id));
-          await Promise.all(sessions.map(session => forgetSession(session.id)));
-          return send(res, { deleted: true });
-        } finally {
-          deletingWorkspaces.delete(id);
-        }
-      }
-    }
+    if (await handleOrchestrationRoutes({
+      req, res, url, method, resource, id, action, nested, operation, count,
+      store, pipeline, dag, dagTriggersInFlight, enqueueDag,
+    })) return;
 
-    if (resource === 'orchestration' && count === 2) {
-      if (id === 'presets' && method === 'GET') return send(res, ORCHESTRATION_PRESETS);
-      if (id === 'profile' && method === 'GET') return send(res, store.orchestrationProfile());
-      if (id === 'profile' && method === 'PATCH') {
-        return send(res, store.patchOrchestrationProfile(await readBody(req, orchestrationProfilePatchSchema)));
-      }
-      if (id === 'preflight' && method === 'POST') {
-        return send(res, await pipeline.preflight(await readBody(req, orchestrationPreflightSchema)));
-      }
-    }
-    if (resource === 'orchestration' && id === 'graphs') {
-      if (count === 2 && method === 'GET') return send(res, store.workflowGraphs());
-      if (count === 2 && method === 'POST') return send(res, store.createWorkflowGraph(await readBody(req, createWorkflowGraphSchema)));
-      if (count === 3 && action && method === 'PATCH') {
-        return send(res, store.updateWorkflowGraph(action, await readBody(req, updateWorkflowGraphSchema)));
-      }
-      if (count === 3 && action && method === 'DELETE') return send(res, store.deleteWorkflowGraph(action));
-      if (count === 4 && action && method === 'POST' && (nested === 'activate' || nested === 'reset')) {
-        await readBody(req, emptyBodySchema);
-        return send(res, nested === 'activate' ? store.activateWorkflowGraph(action) : store.resetWorkflowGraph(action));
-      }
-    }
-    if (resource === 'orchestration' && id === 'roles') {
-      if (count === 2 && method === 'GET') return send(res, dag!.roles());
-      if (count === 3 && action && (method === 'PUT' || method === 'PATCH')) {
-        const input = await readBody(req, dagRolePresetSchema.omit({ roleId: true, revision: true, origin: true }).strip());
-        return send(res, dag!.saveRole({ ...input, roleId: action }));
-      }
-      if (count === 3 && action && method === 'DELETE') return send(res, dag!.deleteRole(action));
-      if (count === 4 && action && nested === 'reset' && method === 'POST') {
-        await readBody(req, emptyBodySchema);
-        return send(res, dag!.resetRole(action));
-      }
-    }
-    if (resource === 'orchestration' && id === 'modules') {
-      if (count === 2 && method === 'GET') return send(res, dag!.modules());
-      if (count === 3 && action && (method === 'PUT' || method === 'PATCH')) {
-        const input = await readBody(req, dagModuleSchema.omit({ moduleId: true, revision: true, origin: true }).strip());
-        return send(res, dag!.saveModule({ ...input, moduleId: action }));
-      }
-      if (count === 3 && action && method === 'DELETE') return send(res, dag!.deleteModule(action));
-    }
-    if (resource === 'orchestration' && id === 'dags') {
-      if (count === 2 && method === 'GET') return send(res, dag!.templates());
-      if (count === 2 && method === 'POST') {
-        return send(res, dag!.createTemplate(await readBody(req, dagWorkflowSchema)));
-      }
-      if (count === 3 && action && method === 'GET') {
-        const revision = url.searchParams.has('revision') ? Number(url.searchParams.get('revision')) : undefined;
-        if (revision !== undefined && (!Number.isInteger(revision) || revision < 1)) throw badRequest();
-        return send(res, dag!.template(action, revision));
-      }
-      if (count === 3 && action && method === 'PUT') {
-        const input = await readBody(req, z.strictObject({
-          expectedRevision: z.number().int().min(1), workflow: dagWorkflowSchema,
-        }));
-        return send(res, dag!.updateTemplate(action, input.expectedRevision, input.workflow));
-      }
-      if (count === 3 && action && method === 'DELETE') return send(res, dag!.deleteTemplate(action));
-      if (count === 3 && action === 'preview' && method === 'POST') {
-        const input = await readBody(req, z.union([
-          z.strictObject({
-            workflow: dagWorkflowDraftSchema,
-            prompt: z.string().max(24_000).default(''),
-            sessionId: z.string().min(1).max(256).optional(),
-          }),
-          dagWorkflowDraftSchema,
-        ]));
-        const workflow = 'workflow' in input ? input.workflow : input;
-        const prompt = 'workflow' in input ? input.prompt : '';
-        const sessionId = 'workflow' in input && 'sessionId' in input ? input.sessionId ?? '' : '';
-        const normalized = dagWorkflowSchema.parse(workflow);
-        return send(res, { ...await dag!.preflight(normalized, prompt, sessionId), workflow: normalized });
-      }
-      if (count === 3 && action === 'trigger' && method === 'POST') {
-        const input = await readBody(req, dagTriggerCheckSchema);
-        const session = store.session(input.sessionId);
-        const existing = dag!.triggerClaim(input.sessionId, input.messageId);
-        if (existing) return send(res, { action: 'already_claimed', run: existing, candidates: [] });
-        if (input.confirmedGraphId || input.confirmedRevision) {
-          if (!input.confirmedGraphId || !input.confirmedRevision) throw badRequest();
-          const record = dag!.template(input.confirmedGraphId, input.confirmedRevision);
-          if (record.workflow.trigger.mode !== 'recommend') {
-            throw new ApiError(40001, '只有智能推荐模板需要二次确认');
-          }
-          const startInput = {
-            graphId: record.graphId, revision: record.revision, prompt: input.text,
-            triggerSource: 'recommend_confirmed' as const, triggerReason: '用户确认了智能推荐',
-          };
-          const key = input.sessionId + '\u0000' + input.messageId;
-          if (dagTriggersInFlight.has(key)) return send(res, { action: 'in_progress', candidates: [] });
-          dagTriggersInFlight.add(key);
-          try {
-            let run;
-            try {
-              run = await dag!.start(input.sessionId, startInput,
-                runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); });
-            }
-            catch (error) {
-              if (!(error instanceof ApiError) || error.code !== 40301 ||
-                  !['进行中', '活跃', '协同任务'].some(text => error.message.includes(text))) throw error;
-              run = (await enqueueDag(input.sessionId, startInput,
-                runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); })).run;
-            }
-            return send(res, { action: 'started', run, candidates: [] });
-          } finally { dagTriggersInFlight.delete(key); }
-        }
-        const matches = dag!.triggerMatches(input.text, session.workspaceId);
-        if (!matches.length) return send(res, { action: 'none', candidates: [] });
-        const summary = matches.map(match => ({
-          graphId: match.record.graphId, revision: match.record.revision, name: match.record.workflow.name,
-          mode: match.mode, reason: match.reason, explicit: match.explicit,
-          nodes: match.record.workflow.nodes.map(node => ({ id: node.id, title: node.title, kind: node.kind, access: node.access })),
-        }));
-        if (matches.length !== 1 || matches[0].mode !== 'auto') {
-          return send(res, { action: 'confirm', candidates: summary });
-        }
-        const key = input.sessionId + '\u0000' + input.messageId;
-        if (dagTriggersInFlight.has(key)) return send(res, { action: 'in_progress', candidates: summary });
-        dagTriggersInFlight.add(key);
-        try {
-          const match = matches[0];
-          const startInput = {
-            graphId: match.record.graphId, revision: match.record.revision, prompt: input.text,
-            triggerSource: 'auto' as const, triggerReason: match.reason,
-          };
-          let run;
-          try {
-            run = await dag!.start(input.sessionId, startInput,
-              runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); });
-          }
-          catch (error) {
-            if (!(error instanceof ApiError) || error.code !== 40301 ||
-                !['进行中', '活跃', '协同任务'].some(text => error.message.includes(text))) throw error;
-            run = (await enqueueDag(input.sessionId, startInput,
-              runId => { dag!.claimTrigger(input.sessionId, input.messageId, runId); })).run;
-          }
-          return send(res, { action: 'started', run, candidates: summary });
-        } finally { dagTriggersInFlight.delete(key); }
-      }
-    }
-    if (resource === 'dag-runs') {
-      if (count === 1 && method === 'GET') return send(res, dag!.runs());
-      if (count === 2 && id && method === 'GET') return send(res, dag!.run(id));
-      if (count === 3 && id && action === 'recovery' && method === 'GET') {
-        return send(res, dag!.recoveryPreview(id));
-      }
-      if (count === 3 && id && action === 'evidence' && method === 'GET') {
-        return send(res, dag!.runEvidence(id));
-      }
-      if (count === 3 && id && action === 'decision' && method === 'POST') {
-        return send(res, dag!.decide(id, await readBody(req, dagDecisionSchema)));
-      }
-      if (count === 3 && id && action === 'retry' && method === 'POST') {
-        const input = await readBody(req, z.strictObject({
-          nodeId: z.string().min(1), expectedRevision: z.number().int().min(1),
-          feedback: z.string().max(8000).optional(),
-        }));
-        return send(res, dag!.retry(id, input.nodeId, input.expectedRevision, input.feedback));
-      }
-      if (count === 3 && id && action === 'abort' && method === 'POST') {
-        await readBody(req, emptyBodySchema);
-        return send(res, await dag!.abort(id));
-      }
-    }
-    if (resource === 'workflows' && id && count === 3) {
-      if (action === 'approve' && method === 'POST') return send(res, await pipeline.approve(id, await readBody(req, workflowApproveSchema)));
-      if (action === 'abort' && method === 'POST') {
-        await readBody(req, emptyBodySchema);
-        return send(res, await pipeline.abort(id));
-      }
-      if (action === 'recover' && method === 'POST') {
-        await readBody(req, emptyBodySchema);
-        return send(res, await pipeline.resumeInterrupted(id));
-      }
-      if (action === 'export' && method === 'GET') return send(res, pipeline.exportMarkdown(id));
-      if (action === 'continue' && method === 'POST') {
-        const input = await readBody(req, workflowContinueSchema);
-        return send(res, await pipeline.continueRun(id, input.extraRounds ?? 0));
-      }
-    }
-    if (resource === 'workflows' && id && count === 5 && action === 'stages' && nested && operation === 'retry' && method === 'POST') {
-      return send(res, await pipeline.retryStage(id, nested as Parameters<typeof pipeline.retryStage>[1], await readBody(req, workflowRetryStageSchema)));
-    }
-
-    if (resource === 'external-sessions') {
-      if (count === 1 && method === 'GET') {
-        const parsed = externalSessionHarnessSchema.safeParse(url.searchParams.get('harnessId'));
-        if (!parsed.success) throw badRequest();
-        const query = url.searchParams.get('q') ?? '';
-        const cursor = url.searchParams.get('cursor') ?? undefined;
-        const rawLimit = url.searchParams.get('limit');
-        const limit = rawLimit === null ? undefined : Number(rawLimit);
-        if (query.length > 512 || (cursor?.length ?? 0) > 4096 ||
-            (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100))) throw badRequest();
-        return send(res, await externalSessions.list(parsed.data, {
-          ...(query.trim() ? { query } : {}),
-          ...(cursor ? { cursor } : {}),
-          ...(limit !== undefined ? { limit } : {}),
-        }, shutdown.signal));
-      }
-      if (count === 2 && id === 'preview' && method === 'POST') {
-        const input = await readBody(req, schemas.externalSessionPreview);
-        return send(res, await externalSessions.preview({
-          harnessId: input.harnessId, profileKey: input.profileKey, externalId: input.externalId,
-        }, {
-          ...(input.cursor ? { cursor: input.cursor } : {}),
-          ...(input.limit !== undefined ? { limit: input.limit } : {}),
-        }, shutdown.signal));
-      }
-      if (count === 2 && id === 'import' && method === 'POST') return send(res, await externalSessions.import(
-        await readBody(req, schemas.externalSessionImport), shutdown.signal));
-      throw new ApiError(40401, '接口不存在');
-    }
-
-    if (resource === 'harnesses') {
-      if (count === 1 && method === 'GET') {
-        return send(res, url.searchParams.get('refresh') === '1' ? await registry.listFresh() : await registry.list());
-      }
-      if (id === 'updates' && count === 2 && method === 'GET') {
-        return send(res, await checkHarnessUpdates(await registry.versions(), shutdown.signal));
-      }
-      if (id === 'acp' && count === 3 && action === 'presets' && method === 'GET') return send(res, ACP_HARNESS_PRESETS);
-      if (id === 'acp' && count === 2 && method === 'POST') {
-        const input = await readBody(req, createAcpHarnessSchema);
-        const target = acpHarnessId(input, registry, new Set(store.deletedAcpHarnessIds()));
-        registry.register(acpAdapter(store.saveCustomAcpHarness(target, input, host)));
-        return send(res, await registry.probe(target));
-      }
-      if (id === 'acp' && count === 3 && action && method === 'DELETE') {
-        if (!action.startsWith('acp-') || registry.get(action).kind !== 'acp') throw new ApiError(40301, '内置引擎不可删除');
-        if (agent.isHarnessActive(action) || orchestrator.usesHarness(action) || pipeline.usesHarness(action) || dag?.usesHarness(action)) {
-          throw new ApiError(40301, '该引擎仍有运行中的轮次、协同任务或流水线');
-        }
-        store.deleteCustomAcpHarness(action);
-        registry.unregister(action);
-        const result: DeleteAcpHarnessResult = { deleted: true, id: action };
-        return send(res, result);
-      }
-      if (count === 3 && id && action === 'probe' && method === 'POST') {
-        await readBody(req, emptyBodySchema);
-        return send(res, await registry.refreshProbe(id));
-      }
-      if (count === 3 && id && (action === 'install' || action === 'upgrade') && method === 'POST') {
-        await readBody(req, emptyBodySchema);
-        if (!registry.has(id)) throw new ApiError(40401, '引擎不存在');
-        if (agent.isHarnessActive(id) || orchestrator.usesHarness(id) || pipeline.usesHarness(id) || dag?.usesHarness(id)) {
-          throw new ApiError(40301, '该引擎正在执行任务或安装更新，请稍后再试');
-        }
-        return registry.withInstallation(id, async () => {
-          if (action === 'upgrade') {
-            const current = await registry.version(id);
-            return send(res, await upgradeHarness(current, shutdown.signal, () => registry.probe(id, true)));
-          }
-          // 只有新入口验证成功后才替换。失败、取消或 npm 未产出可执行文件时，
-          // 保留上次仍可能可用的自动入口，手动路径仍保持更高优先级。
-          const result = await installHarness(id, shutdown.signal);
-          if (result.installed && result.executablePath) {
-            store.saveInstalledHarnessExecutable(id, result.executablePath);
-          }
-          const harness = await registry.probe(id, true);
-          return send(res, { result, harness } satisfies HarnessInstallResponse);
-        });
-      }
-      if (count === 3 && id && action === 'config' && method === 'PATCH') {
-        const config = await readBody(req, updateHarnessConfigSchema);
-        const adapter = registry.get(id);
-        if (id.startsWith('acp-') && adapter.kind === 'acp') {
-          registry.replace(acpAdapter(store.saveCustomAcpHarness(id, config, host, receiverChanged => {
-            if (receiverChanged && (agent.isHarnessActive(id) || orchestrator.usesHarness(id) || pipeline.usesHarness(id) || dag?.usesHarness(id))) {
-              throw new ApiError(40301, '该 ACP 接收方仍有运行中的轮次或任务，请结束后再修改命令、参数或环境配置');
-            }
-          })));
-        } else {
-          const { name, command, args, env, ...builtin } = config;
-          if (name !== undefined || command !== undefined || args !== undefined || env !== undefined) throw badRequest();
-          store.saveHarnessConfig(id, builtin);
-        }
-        return send(res, await registry.probe(id, true));
-      }
-    }
+    if (await handleHarnessesRoutes({
+      req, res, url, method, resource, id, action, count,
+      store, host, registry, externalSessions, orchestrator, pipeline, dag,
+      shutdownSignal: shutdown.signal,
+      acpAdapter,
+      isHarnessActive: harnessId => agent.isHarnessActive(harnessId),
+    })) return;
 
     if (resource === 'sessions') {
       if (id && method !== 'GET' && updatingVersions.has(id)) throw new ApiError(40901, '正在更新历史版本，请稍后重试');
