@@ -15,7 +15,7 @@
     "highlight.js": "^11.12.0",
     "lowlight": "^3.3.0",
     "lucide-react": "^1.91.0",
-    "pdfjs-dist": "^5.7.284",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",

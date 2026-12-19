@@ -1,0 +1,124 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { schemas } from '../../shared/contract.ts';
+import type { HostBridge } from '../../shared/contract.ts';
+import type { Store } from '../../storage/db.ts';
+import type { McpManager } from '../../tools/mcp-manager.ts';
+import { syncTeamBundle } from '../../tools/plugin-loader.ts';
+import type { PluginLoader } from '../../tools/plugin-loader.ts';
+import { scanSkills } from '../../tools/skill-scanner.ts';
+import { maxBodyBytes, readBody, send } from '../http-helpers.ts';
+
+export interface ExtensionsRouteContext {
+  req: IncomingMessage;
+  res: ServerResponse;
+  url: URL;
+  method: string | undefined;
+  resource: string | undefined;
+  id: string | undefined;
+  action: string | undefined;
+  count: number;
+  store: Store;
+  host: HostBridge;
+  mcp: McpManager;
+  plugins: PluginLoader;
+  maxPluginBodyBytes: number;
+  shutdownSignal: AbortSignal;
+}
+
+/** 处理 MCP 服务、插件与团队配置包、技能及记忆相关路由。 */
+export async function handleExtensionsRoutes(ctx: ExtensionsRouteContext): Promise<boolean> {
+  const { req, res, url, method, resource, id, action, count, store, host, mcp, plugins, maxPluginBodyBytes, shutdownSignal } = ctx;
+
+  if (resource === 'mcp') {
+    if (count === 1 && method === 'GET') { send(res, store.mcpServers().map(server => mcp.publicServer(server))); return true; }
+    if (count === 1 && method === 'POST') {
+      const saved = store.saveMcpServer(await readBody(req, schemas.mcp), host);
+      await mcp.disconnect(saved.id);
+      send(res, mcp.publicServer(saved));
+      return true;
+    }
+    if (count === 2 && id && method === 'PATCH') {
+      const { enabled } = await readBody(req, schemas.mcpToggle);
+      const updated = store.toggleMcpServer(id, enabled);
+      await mcp.disconnect(id);
+      send(res, mcp.publicServer(updated));
+      return true;
+    }
+    if (count === 2 && id && method === 'DELETE') {
+      store.deleteMcpServer(id);
+      await mcp.disconnect(id);
+      send(res, { deleted: true });
+      return true;
+    }
+    if (count === 3 && id && action === 'test' && method === 'POST') {
+      send(res, await mcp.connectAndListTools(store.mcpServer(id)));
+      return true;
+    }
+  }
+
+  if (resource === 'extensions') {
+    if (count === 1 && method === 'GET') { send(res, store.extensions()); return true; }
+    if (count === 3 && id === 'plugins' && action === 'install' && method === 'POST') {
+      const { base64Data } = await readBody(req, schemas.pluginInstall, maxPluginBodyBytes);
+      const installed = await plugins.installPluginFromZip(base64Data);
+      await mcp.reconcileExtensions();
+      send(res, installed);
+      return true;
+    }
+    if (count === 3 && id === 'plugins' && action === 'reload' && method === 'POST') {
+      const loaded = plugins.reload();
+      await mcp.reconcileExtensions();
+      send(res, loaded);
+      return true;
+    }
+    if (count === 3 && id === 'plugins' && action && method === 'PATCH') {
+      const { enabled } = await readBody(req, schemas.plugin);
+      const plugin = store.togglePlugin(action, enabled);
+      await mcp.reconcileExtensions();
+      send(res, plugin);
+      return true;
+    }
+    if (count === 3 && id === 'plugins' && action && method === 'DELETE') {
+      const removed = plugins.uninstall(action);
+      await mcp.reconcileExtensions();
+      send(res, removed);
+      return true;
+    }
+    if (count === 2 && id === 'team-bundle' && method === 'GET') { send(res, store.teamBundleConfig()); return true; }
+    if (count === 3 && id === 'team-bundle' && action === 'sync' && method === 'POST') {
+      const input = await readBody(req, schemas.teamBundleSync, 2 * maxBodyBytes);
+      const result = await syncTeamBundle(store, host, input, shutdownSignal);
+      await mcp.reconcileExtensions();
+      send(res, result);
+      return true;
+    }
+    if (count === 2 && id === 'skills' && method === 'POST') { send(res, store.saveSkill(await readBody(req, schemas.skill))); return true; }
+    if (count === 3 && id === 'skills' && action === 'scan' && method === 'POST') {
+      const { workspaceId } = await readBody(req, schemas.skillScan);
+      const workspaces = workspaceId ? [store.workspace(workspaceId)] : store.workspaces();
+      const roots = workspaces.flatMap(workspace => workspace.rootPath ? [workspace.rootPath] : []);
+      const discovered = await scanSkills(roots, shutdownSignal);
+      shutdownSignal.throwIfAborted();
+      send(res, store.upsertDiscoveredSkills(discovered));
+      return true;
+    }
+    if (count === 3 && id === 'skills' && action && method === 'PATCH') {
+      const { enabled, scene } = await readBody(req, schemas.skillUpdate);
+      send(res, store.setSkillEnabled(action, enabled, scene));
+      return true;
+    }
+  }
+
+  if (resource === 'memories') {
+    if (count === 1 && method === 'GET') { send(res, store.memories(url.searchParams.get('workspaceId') || undefined)); return true; }
+    if (count === 1 && method === 'POST') { send(res, store.createMemory(await readBody(req, schemas.memory))); return true; }
+    if (count === 2 && id && method === 'PATCH') { send(res, store.updateMemory(id, await readBody(req, schemas.memoryPatch))); return true; }
+    if (count === 2 && id && method === 'DELETE') {
+      store.deleteMemory(id);
+      send(res, { deleted: true });
+      return true;
+    }
+  }
+
+  return false;
+}
