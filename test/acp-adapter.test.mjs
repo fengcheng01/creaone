@@ -1288,3 +1288,74 @@ test('内置 omp 与旧 acp-* 实例并存：无 CLI 时 OMP 卡片仍在，配�
   assert.equal((await ok('/harnesses')).some(item => item.id === 'omp'), true);
 });
 
+// ---- MiMo Code：无凭据不标就绪、静默空结束不算成功、结构化鉴权提示 ----
+
+test('MiMo 探测：握手与建会话成功、出现默认模型也不标已登录，显示「已连接，模型凭据未验证」', { timeout: 30000 }, async t => {
+  const { engine } = adapter(t, [], 'mimo-code');
+  const info = await engine.probe({ executablePath: process.execPath }, AbortSignal.timeout(20000));
+  assert.equal(info.available, true);
+  assert.equal(info.authenticated, false, '默认模型出现不代表已鉴权');
+  assert.equal(info.reason, '已连接，模型凭据未验证');
+  assert.ok(info.models.length > 0, '模型清单照常展示');
+});
+
+test('MiMo 正常回复与仅工具产出都算成功', { timeout: 30000 }, async t => {
+  const { engine: textEngine } = adapter(t, [], 'mimo-code');
+  const events = [];
+  await textEngine.run(request('正常回复', { executablePath: process.execPath }),
+    { ...emptyCallbacks, emit: (type, data) => events.push([type, data]) });
+  assert.ok(events.some(([type]) => type === 'text_delta'), '有正文');
+
+  const { engine: toolEngine } = adapter(t, ['--mimo-tool-only'], 'mimo-code');
+  const toolEvents = [];
+  await toolEngine.run(request('仅工具产出', { executablePath: process.execPath }),
+    { ...emptyCallbacks, emit: (type, data) => toolEvents.push([type, data]) });
+  assert.ok(toolEvents.some(([type]) => type === 'tool_call'), '有工具产出');
+  assert.ok(toolEvents.some(([type]) => type === 'tool_result'), '工具有结果');
+});
+
+test('MiMo 无凭据静默结束显示「引擎未返回内容」，不盲猜缺 Key；stderr 只有限长脱敏诊断', { timeout: 30000 }, async t => {
+  const { engine: silent } = adapter(t, ['--mimo-silent'], 'mimo-code');
+  await assert.rejects(() => silent.run(request('没有任何输出', { executablePath: process.execPath }), emptyCallbacks),
+    error => {
+      assert.equal(error.code, 50001);
+      assert.match(error.message, /引擎未返回内容/u);
+      assert.doesNotMatch(error.message, /auth login|凭据无效|API Key/iu);
+      return true;
+    });
+
+  const { engine: withStderr } = adapter(t, ['--mimo-stderr-key'], 'mimo-code');
+  await assert.rejects(() => withStderr.run(request('标准错误里带密钥', { executablePath: process.execPath }), emptyCallbacks),
+    error => {
+      assert.match(error.message, /引擎未返回内容/u);
+      assert.match(error.message, /引擎诊断：.*401/u);
+      assert.doesNotMatch(error.message, /sk-leaky12345678/u);
+      return true;
+    });
+});
+
+test('MiMo 结构化鉴权失败提示 mimo auth login，不展示密钥', { timeout: 30000 }, async t => {
+  const { engine } = adapter(t, ['--mimo-auth-error'], 'mimo-code');
+  await assert.rejects(() => engine.run(request('发送消息', { executablePath: process.execPath }), emptyCallbacks),
+    error => {
+      assert.equal(error.code, 40301);
+      assert.match(error.message, /请运行 mimo auth login，或为当前模型配置凭据/u);
+      assert.doesNotMatch(error.message, /sk-secret1234/u);
+      return true;
+    });
+});
+
+test('MiMo 手动停止按取消处理，不报「引擎未返回内容」', { timeout: 30000 }, async t => {
+  const { engine } = adapter(t, ['--mimo-hold'], 'mimo-code');
+  const controller = new AbortController();
+  const pending = engine.run(request('停止这条', { executablePath: process.execPath, signal: controller.signal }),
+    emptyCallbacks);
+  await delay(80);
+  controller.abort();
+  await assert.rejects(() => pending, error => {
+    assert.match(String(error?.name ?? ''), /AbortError/iu);
+    assert.doesNotMatch(String(error?.message ?? ''), /引擎未返回内容/u);
+    return true;
+  });
+});
+

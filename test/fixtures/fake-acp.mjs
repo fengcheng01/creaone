@@ -52,6 +52,25 @@ async function callMcp(name, args) {
 async function prompt(params) {
   assert.equal(params.sessionId, sessionId);
   const text = params.prompt[0].text;
+  // MiMo 无凭据的几种表现：正常结束却什么都不产出（可先往标准错误写一条会被脱敏的诊断）。
+  if (flag('mimo-silent')) { finish('end_turn'); return; }
+  if (flag('mimo-stderr-key')) {
+    console.error('upstream 401, api_key=sk-leaky12345678');
+    finish('end_turn');
+    return;
+  }
+  if (flag('mimo-auth-error')) {
+    send({ id: promptId, error: { code: -32000, message: 'Upstream auth failed: invalid api key sk-secret1234 for model' } });
+    return;
+  }
+  if (flag('mimo-tool-only')) {
+    notify({ sessionUpdate: 'tool_call', toolCallId: 'grep', title: '查找', kind: 'search', status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: '匹配结果' } }] });
+    finish('end_turn');
+    return;
+  }
+  // 手动停止：一直不回结果，等 CreaOne 发出 session/cancel。
+  if (flag('mimo-hold')) return;
   if (flag('omp')) appendFileSync(join(setup.cwd, 'omp-prompts.txt'), text + '\n');
   const master = text.endsWith('委派工作树写入');
   const worker = !master && text.endsWith('工作树写入');

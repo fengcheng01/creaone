@@ -11,7 +11,7 @@ import { VERSION } from '../../shared/contract.ts';
 import type {
   AcpHarnessPreset, HarnessInfo, HarnessModelOption, HarnessRuntimeConfig, UpdateHarnessConfigInput,
 } from '../../shared/contract.ts';
-import { ApiError } from '../../shared/errors.ts';
+import { ApiError, providerErrorKind } from '../../shared/errors.ts';
 import { assessShellCommand } from '../../tools/shell-tool.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
@@ -112,6 +112,17 @@ function qoderLogin(presetId?: string) {
     : { command: 'qoder login', token: 'QODER_PERSONAL_ACCESS_TOKEN' };
 }
 
+/** 标准错误流只作限长、脱敏后的诊断：不展示密钥，也不作为主要错误来源。 */
+function stderrDiagnostic(text: string, limit = 300) {
+  const cleaned = text
+    .replace(/\b(Bearer)\s+[^\s"']+/giu, '$1 [已脱敏]')
+    .replace(/\b(api[-_ ]?key|access[-_ ]?token|authorization|password|secret)\b(\s*[:=]\s*)[^\s,;]+/giu,
+      '$1$2[已脱敏]')
+    .replace(/\b(?:sk|pk)-[A-Za-z0-9_-]{8,}\b/giu, '[已脱敏]');
+  const trimmed = cleaned.trim();
+  return trimmed.length > limit ? trimmed.slice(0, limit) + '…' : trimmed;
+}
+
 function sanitizeProbeError(error: unknown) {
   const rpcDetail = error && typeof error === 'object'
     ? (error as { rpcDetail?: unknown }).rpcDetail : undefined;
@@ -123,6 +134,7 @@ function sanitizeProbeError(error: unknown) {
     .replace(/\b(api[-_ ]?key|access[-_ ]?token|authorization|password|secret)\b(\s*[:=]\s*)[^\s,;]+/giu,
       '$1$2[已脱敏]')
     .replace(/\b[A-Za-z0-9_-]{32,}\b/gu, '[已脱敏]')
+    .replace(/\b(?:sk|pk)-[A-Za-z0-9_-]{8,}\b/giu, '[已脱敏]')
     .slice(0, 300);
 }
 
@@ -332,6 +344,7 @@ export class AcpAdapter implements HarnessAdapter {
   capabilities = { ...externalCapabilities, supportsResume: false };
   private readonly config: AcpConfig;
   private readonly omp: boolean;
+  private readonly mimo: boolean;
   private readonly processFactory: ProcessFactory;
   private readonly connections = new Set<JsonRpcStdio>();
   private stopped = false;
@@ -342,6 +355,7 @@ export class AcpAdapter implements HarnessAdapter {
     this.name = config.name;
     this.processFactory = processFactory;
     this.omp = isOmpCommand(config.command);
+    this.mimo = config.presetId === 'mimo-code';
     // 写入约束只取决于启动命令与参数，不等探测：重启后尚未探测时也不能把 OMP 派成写入型 Worker。
     this.capabilities = {
       ...this.capabilities,
@@ -442,6 +456,7 @@ export class AcpAdapter implements HarnessAdapter {
     let currentModel = '';
     let authenticated = false;
     let signedOut: string | null = null;
+    let mimoUnverified = false;
     let verifiedQoderVersion: string | null | undefined;
     let reason: string | null = this.omp ? ompMessages.notInstalled : '未找到 ACP 引擎程序，请检查命令和路径';
     // OMP 探测到的 omp/<版本>，供低版本升级提示与版本字段使用。
@@ -506,6 +521,10 @@ export class AcpAdapter implements HarnessAdapter {
             // 握手与建会话成功不代表已登录：有的引擎（如 OMP）要到发提示才报未登录。
             signedOut = sid && this.omp ? ompAuthenticationProblem(session) : null;
             authenticated = Boolean(sid) && !signedOut;
+            // MiMo：握手、建会话甚至出现默认模型都不代表已鉴权。没有可靠证据时不标为就绪，
+            // 等用户真正发送后，按结构化鉴权错误或正常回复再下结论。
+            mimoUnverified = Boolean(sid) && this.mimo;
+            if (mimoUnverified) authenticated = false;
             if (result.canClose && sid) {
               await rpc.request('session/close', { sessionId: sid }, signal, closeTimeout).catch(() => {});
             }
@@ -520,6 +539,8 @@ export class AcpAdapter implements HarnessAdapter {
               reason = isQoderCredentialFailure(sessionError)
                 ? `${this.name} 已安装并完成 ACP 握手，但尚未登录。请在终端运行 ${qoder.command}，或配置 ${qoder.token}`
                 : `${this.name} 已安装并完成 ACP 握手，但无法创建会话：${sanitizeProbeError(sessionError)}`;
+            } else if (mimoUnverified) {
+              reason = '已连接，模型凭据未验证';
             } else {
               reason = 'ACP 引擎无法创建会话，请检查登录状态与引擎设置';
             }
@@ -670,6 +691,7 @@ export class AcpAdapter implements HarnessAdapter {
     let delivered = false;
     let localMcp = false;
     let hasText = false;
+    let sawTool = false;
     let promptIdleTimeout: PausableTimeout | undefined;
     const markDelivered = () => {
       if (delivered) return;
@@ -689,6 +711,7 @@ export class AcpAdapter implements HarnessAdapter {
       },
       emit(type, data) {
         if (type === 'text_delta' && 'delta' in data && data.delta) hasText = true;
+        if (type === 'tool_call' || type === 'tool_result') sawTool = true;
         callbacks.emit(type, data);
       },
     };
@@ -829,6 +852,13 @@ export class AcpAdapter implements HarnessAdapter {
         try {
           accepted = await sendPrompt();
         } catch (error) {
+          // MiMo 的结构化鉴权失败（401/403、invalid api key 等）按固定文案提示；
+          // 原始详情经脱敏限长后仅作诊断，不展示密钥。
+          if (this.mimo && providerErrorKind(error) === 'auth_failed') {
+            const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+            throw new ApiError(40301, '请运行 mimo auth login，或为当前模型配置凭据' +
+              (diagnostic ? '（引擎诊断：' + diagnostic + '）' : ''));
+          }
           // 提示尚未开始就被拒为「会话不存在」，且刚续接不久：等引擎完成登记后重发一次，其余情况按原错误处理。
           const code = (error as { rpcCode?: unknown } | null)?.rpcCode;
           if (!resumed || code !== resourceNotFound || Date.now() - loadedAt > resumeGraceWindow) throw error;
@@ -846,6 +876,13 @@ export class AcpAdapter implements HarnessAdapter {
         const stopReason = string(promptResult.stopReason);
         if (!hasText && stopReason && stopReason !== 'end_turn') {
           throw new ApiError(50001, 'ACP 引擎提前中止（' + stopReason + '），未产出回复内容');
+        }
+        // MiMo 无凭据时会「正常」结束却什么都没产出：不能算成功，也不盲猜缺 Key。
+        // 结构化鉴权失败已在上面单独提示；这里只按事实说明引擎没有返回内容。
+        if (this.mimo && !hasText && !sawTool && (!stopReason || stopReason === 'end_turn')) {
+          const diagnostic = stderrDiagnostic(connection.recentStderr(600));
+          throw new ApiError(50001, '引擎未返回内容：本轮已正常结束，但没有回复正文或工具结果。' +
+            '请检查引擎状态或换用其它引擎重试' + (diagnostic ? '（引擎诊断：' + diagnostic + '）' : ''));
         }
       } catch (error) {
         signal.throwIfAborted();

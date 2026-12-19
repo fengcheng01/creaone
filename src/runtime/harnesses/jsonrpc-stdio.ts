@@ -1,7 +1,7 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { terminateTree } from '../../platform/process.ts';
-import { ApiError, providerFailure } from '../../shared/errors.ts';
+import { ApiError, classifyProviderError, providerFailure } from '../../shared/errors.ts';
 import { object } from './types.ts';
 
 type Params = Record<string, unknown>;
@@ -33,6 +33,7 @@ export class JsonRpcStdio {
   private nextId = 0;
   private closing?: Promise<void>;
   private stopped = false;
+  private stderrTail = '';
 
   constructor(child: ChildProcessWithoutNullStreams, handlers: {
     notify: (method: string, params: Params) => void;
@@ -52,7 +53,10 @@ export class JsonRpcStdio {
       void this.close();
     };
     child.stderr.on('error', () => {});
-    child.stderr.resume();
+    // 只留尾部供限长、脱敏后的诊断；结构化错误优先，标准错误流不作为主要来源。
+    child.stderr.on('data', chunk => {
+      this.stderrTail = (this.stderrTail + chunk).slice(-2000);
+    });
     child.on('error', closed);
     child.on('exit', closed);
     child.on('close', closed);
@@ -97,6 +101,8 @@ export class JsonRpcStdio {
           if (typeof errorCode === 'number') {
             Object.defineProperty(failure, 'rpcCode', { value: errorCode, enumerable: false });
           }
+          const kind = classifyProviderError(error);
+          if (kind) Object.defineProperty(failure, 'providerErrorKind', { value: kind, enumerable: false });
         }
         this.pending.get(requestId)?.(failure, result);
       }
@@ -104,6 +110,11 @@ export class JsonRpcStdio {
   }
 
   get alive() { return !this.stopped; }
+
+  /** 最近写入标准错误的内容尾部；调用方负责限长与脱敏后再展示。 */
+  recentStderr(limit = 400) {
+    return this.stderrTail.slice(-Math.max(0, limit));
+  }
 
   private write(message: object) {
     const stdin = this.child.stdin;

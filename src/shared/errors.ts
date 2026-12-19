@@ -191,6 +191,13 @@ const providerFailureMessages: Record<ProviderErrorKind, string> = {
 };
 
 /** 供应商或引擎的原始失败按统一分类给出可读原因，无法归类时沿用调用方的兜底文案。 */
+/** RPC 层在失败对象上附带的引擎错误分类（非枚举属性）；没有分类时返回 undefined。 */
+export function providerErrorKind(error: unknown): string | undefined {
+  return error && typeof error === 'object'
+    ? (error as { providerErrorKind?: unknown }).providerErrorKind as string | undefined
+    : undefined;
+}
+
 export function providerFailure(error: unknown, fallback: string): ApiError {
   const kind = classifyProviderError(error);
   return new ApiError(50001, kind ? providerFailureMessages[kind] : fallback);
