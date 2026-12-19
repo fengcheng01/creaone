@@ -454,6 +454,44 @@ export function normalizeHarnessId(raw?: string | null): HarnessId {
   return trimmed ? (trimmed as HarnessId) : "creaone-native";
 }
 
+export interface HarnessProbeSummary {
+  ready: string[];
+  issues: Array<{ id: HarnessId; name: string; reason: string }>;
+}
+
+/** 把批量探测结果整理成包含引擎名称的持久摘要，避免只显示最后一条通用错误。 */
+export function summarizeHarnessProbe(
+  expected: readonly HarnessInfo[],
+  results: readonly HarnessInfo[]
+): HarnessProbeSummary {
+  const byId = new Map(results.map((item) => [item.id, item]));
+  const ready: string[] = [];
+  const issues: HarnessProbeSummary["issues"] = [];
+  for (const harness of expected) {
+    const result = byId.get(harness.id);
+    if (!result) {
+      issues.push({
+        id: harness.id,
+        name: harness.name,
+        reason: "检测请求失败，请查看应用日志后重试"
+      });
+      continue;
+    }
+    if (result.available && result.authenticated) {
+      ready.push(result.name);
+      continue;
+    }
+    issues.push({
+      id: result.id,
+      name: result.name,
+      reason: result.available
+        ? `CLI 已安装，但尚未就绪：${result.reason || "请完成登录或选择可用的 CreaOne 模型"}`
+        : result.reason || "未找到可执行文件，请检查命令和路径"
+    });
+  }
+  return { ready, issues };
+}
+
 /** 解析引擎显示名称、简标与语义色调 */
 export function resolveHarnessDisplayMeta(
   harnessId?: string | null,

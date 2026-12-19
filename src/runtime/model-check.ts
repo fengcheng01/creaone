@@ -363,8 +363,6 @@ export function providerWireProtocol(apiType: ApiType): AgentModelProtocol {
 
 /** 供应商在当前版本里经本机转发器供哪些外部 Agent 使用；与自动派生的模型连接一致。 */
 export function sharedHarnessesForProvider(provider: Pick<ModelProvider, 'id' | 'apiType' | 'baseUrl'>): HarnessId[] {
-  if (provider.id === 'magpie-router' || provider.baseUrl.includes('127.0.0.1:3425') ||
-      provider.baseUrl.includes('localhost:3425')) return [];
   return provider.apiType === 'openai' ? ['claude-code', 'codex', 'pi'] : ['claude-code', 'pi'];
 }
 

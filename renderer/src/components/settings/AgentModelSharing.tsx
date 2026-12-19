@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { apiClient } from "../../api/client";
 import { useWorkbench } from "../../stores/workbench";
 import type {
-  AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, HarnessId,
+  AgentModelAuthMode, AgentModelConnectionInput, AgentModelProtocol, HarnessId, HarnessInfo,
   ModelCheckReport, PublicAgentModelConnection
 } from "../../types/contract";
 import { ModelCheckPanel } from "./ModelCheckPanel";
@@ -22,6 +22,16 @@ const protocolLabels: Record<AgentModelProtocol, string> = {
   "openai-chat-completions": "OpenAI Chat Completions",
 };
 
+type Binding = { connectionId: string; modelId: string };
+
+function bindingOf(harness: HarnessInfo): Binding {
+  return { connectionId: harness.sharedConnectionId ?? "", modelId: harness.sharedModelId ?? "" };
+}
+
+function bindingKey(binding: Binding) {
+  return JSON.stringify([binding.connectionId, binding.modelId]);
+}
+
 export const AgentModelSharing: React.FC = () => {
   const { models, harnesses, updateHarnessConfig, pushToast, openSettings } = useWorkbench();
   const [connections, setConnections] = useState<PublicAgentModelConnection[]>([]);
@@ -36,7 +46,9 @@ export const AgentModelSharing: React.FC = () => {
   const [testModels, setTestModels] = useState<Record<string, string>>({});
   // 结果按被测身份（连接、协议、模型、地址）存放：同名模型换一条连接、换一个模型都不会沿用旧结果。
   const [testResults, setTestResults] = useState<Record<string, ModelCheckReport>>({});
-  const [bindings, setBindings] = useState<Record<string, { connectionId: string; modelId: string }>>({});
+  const [bindings, setBindings] = useState<Record<string, Binding>>({});
+  const [savingBinding, setSavingBinding] = useState<HarnessId | null>(null);
+  const bindingBaselineRef = useRef<Record<string, string>>({});
 
   const load = async () => {
     try {
@@ -58,9 +70,26 @@ export const AgentModelSharing: React.FC = () => {
     setTestResults({});
   }
   useEffect(() => {
-    setBindings(Object.fromEntries(harnesses.filter(item => harnessProtocol[item.id]).map(item => [
-      item.id, { connectionId: item.sharedConnectionId ?? "", modelId: item.sharedModelId ?? "" }
-    ])));
+    const serverBindings = Object.fromEntries(
+      harnesses.filter(item => harnessProtocol[item.id]).map(item => [item.id, bindingOf(item)]),
+    ) as Record<string, Binding>;
+    const previousBaseline = bindingBaselineRef.current;
+    setBindings(prev => {
+      const next = { ...prev };
+      for (const [id, server] of Object.entries(serverBindings)) {
+        const baseline = previousBaseline[id];
+        const current = prev[id];
+        const serverKey = bindingKey(server);
+        // 服务端配置变化时更新这一行；其他行尚未保存的编辑保持不动。
+        if (!current || baseline === undefined || baseline !== serverKey || bindingKey(current) === baseline) {
+          next[id] = server;
+        }
+      }
+      return next;
+    });
+    bindingBaselineRef.current = Object.fromEntries(
+      Object.entries(serverBindings).map(([id, binding]) => [id, bindingKey(binding)]),
+    );
   }, [harnesses]);
 
   const compatible = useMemo(() => connections.filter(item => item.protocol === protocol), [connections, protocol]);
@@ -142,96 +171,129 @@ export const AgentModelSharing: React.FC = () => {
 
   const saveBinding = async (harnessId: HarnessId) => {
     const selected = bindings[harnessId] ?? { connectionId: "", modelId: "" };
+    const agentName = harnesses.find(item => item.id === harnessId)?.name ?? harnessId;
+    setSavingBinding(harnessId);
     try {
       await updateHarnessConfig(harnessId, {
         sharedConnectionId: selected.connectionId,
         sharedModelId: selected.connectionId ? selected.modelId : "",
       });
-      pushToast(selected.connectionId ? "默认共享模型已更新" : "已恢复使用 Agent 自己的配置", "info");
+      pushToast(selected.connectionId
+        ? `${agentName} 已改用 CreaOne 模型`
+        : `${agentName} 已恢复使用自身配置`, "info");
     } catch (error) {
       pushToast(error instanceof Error ? error.message : "保存 Agent 模型来源失败", "error");
+    } finally {
+      setSavingBinding(null);
     }
   };
 
   return (
     <section className="ext-card agent-model-sharing">
-      <div className="ext-top">
+      <div className="agent-model-heading">
         <div>
-          <strong>Claude Code / Codex / Pi Agent 使用 CreaOne 模型</strong>
-          <span className="source-tag" style={{ marginLeft: 8 }}>密钥仅留在宿主</span>
+          <div className="agent-model-title">
+            <strong>外部 Agent 使用 CreaOne 模型</strong>
+            <span className="source-tag">密钥仅留在宿主</span>
+          </div>
+          <p>
+            让 Claude Code、Codex 和 Pi Agent 直接复用「模型服务」中的供应商；
+            协议不兼容时由 CreaOne 自动转换，每次运行使用独立短票据。
+          </p>
         </div>
       </div>
-      <div className="agent-model-sharing-note">
-        直接使用「设置 → 模型服务」中已经配置并启用的供应商，不需要在这里重复创建连接。
-        MiMo、DeepSeek 等 Chat Completions 模型会自动转换为 Claude Code 和 Pi Agent 可用的协议。
-        原生配置和 Magpie 仍按原方式工作；每次运行使用独立短票据，结束后撤销。
-      </div>
-      <div className="agent-model-sharing-auto">
-        <span>
-          {automaticProviders > 0
-            ? `已自动接入：${automaticProviderNames.slice(0, 4).join("、")}${automaticProviders > 4 ? ` 等 ${automaticProviders} 个供应商` : ""}。可在下方或会话模型菜单直接选择。`
-            : "还没有可用的模型供应商。先在模型服务中添加模型和 API Key，这里会自动出现。"}
-        </span>
-        <button type="button" className="btn" onClick={() => openSettings("models")}>
-          {automaticProviders > 0 ? "管理模型服务" : "前往模型服务"}
+      <div className={`agent-model-sharing-auto ${automaticProviders > 0 ? "is-ready" : "is-empty"}`}>
+        <div className="agent-model-sharing-status">
+          <span className="agent-model-status-dot" aria-hidden="true" />
+          <span>
+            <strong>{automaticProviders > 0 ? "已接入 CreaOne 模型服务" : "尚未接入模型服务"}</strong>
+            <small>{automaticProviders > 0
+              ? `${automaticProviderNames.slice(0, 4).join("、")}${automaticProviders > 4 ? ` 等 ${automaticProviders} 个供应商` : ""}，可在下方为每个 Agent 选择默认模型。`
+              : "先在模型服务中添加供应商、模型和 API Key，这里会自动出现。"}</small>
+          </span>
+        </div>
+        <button type="button" className="btn btn-subtle btn-compact" onClick={() => openSettings("models")}>
+          {automaticProviders > 0 ? "管理模型服务" : "添加模型服务"}
         </button>
       </div>
 
       <div className="agent-model-binding-grid">
         {(Object.keys(harnessProtocol) as HarnessId[]).map(id => {
-          const agentName = harnesses.find(item => item.id === id)?.name ?? id;
+          const harness = harnesses.find(item => item.id === id);
+          const agentName = harness?.name ?? id;
           const expected = harnessProtocol[id];
           const selection = bindings[id] ?? { connectionId: "", modelId: "" };
           const options = connections.filter(item => item.protocol === expected);
           const selected = options.find(item => item.id === selection.connectionId);
           const checkKey = selected && selection.modelId ? modelCheckKey(connectionCheckTarget(selected, selection.modelId)) : "";
+          const serverBinding = harness ? bindingOf(harness) : { connectionId: "", modelId: "" };
+          const dirty = bindingKey(selection) !== bindingKey(serverBinding);
+          const incomplete = Boolean(selection.connectionId && !selection.modelId);
+          const saving = savingBinding === id;
           return (
-            <div className="agent-model-binding" key={id}>
-              <strong>{agentName} 默认模型来源</strong>
-              <select
-                aria-label={agentName + " 默认模型连接"}
-                value={selection.connectionId}
-                onChange={event => setBindings(prev => ({ ...prev, [id]: {
-                  connectionId: event.target.value, modelId: ""
-                } }))}
-              >
-                <option value="">使用 Agent 自己的配置</option>
-                {selection.connectionId && !selected && (
-                  <option value={selection.connectionId} disabled>已失效的连接 · {selection.connectionId}</option>
+            <div className={`agent-model-binding ${dirty ? "is-dirty" : ""}`} key={id}>
+              <div className="agent-model-agent">
+                <strong>{agentName}</strong>
+                <span>{selection.connectionId
+                  ? selected?.automatic ? "CreaOne 自动接入" : "CreaOne 兼容连接"
+                  : "使用自身配置"}</span>
+              </div>
+              <div className="agent-model-fields">
+                <label>
+                  <span>模型来源</span>
+                  <select
+                    aria-label={agentName + " 默认模型连接"}
+                    value={selection.connectionId}
+                    onChange={event => setBindings(prev => ({ ...prev, [id]: {
+                      connectionId: event.target.value, modelId: ""
+                    } }))}
+                  >
+                    <option value="">Agent 自己的配置</option>
+                    {selection.connectionId && !selected && (
+                      <option value={selection.connectionId} disabled>已失效的连接 · {selection.connectionId}</option>
+                    )}
+                    {options.map(item => (
+                      <option key={item.id} value={item.id}>
+                        {item.automatic
+                          ? `${item.providerName} · ${item.upstreamProtocol && item.upstreamProtocol !== item.protocol ? "自动转换" : "直连"}`
+                          : `${item.name} · ${item.providerName}`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  <span>默认模型</span>
+                  <select
+                    aria-label={agentName + " 默认共享模型"}
+                    disabled={!selected}
+                    value={selection.modelId}
+                    onChange={event => setBindings(prev => ({ ...prev, [id]: { ...selection, modelId: event.target.value } }))}
+                  >
+                    <option value="">{selected ? "选择模型" : "先选择模型来源"}</option>
+                    {selected?.models.map(model => <option key={model} value={model}>{model}</option>)}
+                  </select>
+                </label>
+              </div>
+              <div className="agent-model-row-actions">
+                {selected && selection.modelId && (
+                  <button
+                    type="button" className="btn btn-subtle btn-compact"
+                    disabled={testingKey !== null}
+                    onClick={() => void testConnection(selected, selection.modelId)}
+                    title="点击后才会按该 Agent 实际使用的协议经本机转发器发送最多两次极短的真实请求（可能产生少量 API 费用）；不代表该客户端已验证"
+                  >
+                    {testingKey === checkKey ? "测试中…" : "测试"}
+                  </button>
                 )}
-                {options.map(item => (
-                  <option key={item.id} value={item.id}>
-                    {item.automatic
-                      ? `${item.providerName} · ${item.upstreamProtocol && item.upstreamProtocol !== item.protocol ? "自动转换" : "直连"}`
-                      : `${item.name} · ${item.providerName}`}
-                  </option>
-                ))}
-              </select>
-              <select
-                aria-label={agentName + " 默认共享模型"}
-                disabled={!selected}
-                value={selection.modelId}
-                onChange={event => setBindings(prev => ({ ...prev, [id]: { ...selection, modelId: event.target.value } }))}
-              >
-                <option value="">选择模型</option>
-                {selected?.models.map(model => <option key={model} value={model}>{model}</option>)}
-              </select>
-              <button
-                type="button" className="btn" disabled={Boolean(selection.connectionId && !selection.modelId)}
-                onClick={() => void saveBinding(id)}
-              >
-                保存
-              </button>
-              {selected && selection.modelId && (
                 <button
-                  type="button" className="btn"
-                  disabled={testingKey !== null}
-                  onClick={() => void testConnection(selected, selection.modelId)}
-                  title="点击后才会按该 Agent 实际使用的协议经本机转发器发送最多两次极短的真实请求（可能产生少量 API 费用）；不代表该客户端已验证"
+                  type="button"
+                  className={`btn btn-compact ${dirty && !incomplete ? "btn-accent" : "btn-subtle"}`}
+                  disabled={!dirty || incomplete || saving}
+                  onClick={() => void saveBinding(id)}
                 >
-                  {testingKey === checkKey ? "测试中…" : "测试这条链路"}
+                  {saving ? "保存中…" : dirty ? "保存" : "已保存"}
                 </button>
-              )}
+              </div>
               {checkKey && testResults[checkKey] && (
                 <div className="agent-model-binding-check">
                   <ModelCheckPanel report={testResults[checkKey]} />

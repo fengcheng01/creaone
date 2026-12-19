@@ -161,6 +161,20 @@ function sharedConfig(directory: string, route: NonNullable<HarnessTurnRequest['
   return env;
 }
 
+function piModelFailure(
+  error: unknown,
+  fallback: string,
+  model: string | undefined,
+  route: HarnessTurnRequest['modelRoute'],
+) {
+  const failure = providerFailure(error, fallback);
+  const target = route ? `CreaOne 模型「${route.modelId}」` : `原生模型「${model || '当前模型'}」`;
+  const recovery = !route && failure.message.includes('鉴权')
+    ? '。请检查该模型在 Pi 中的 API Key，或在「设置 → Agent 引擎」将 Pi Agent 的模型来源改为 CreaOne 模型'
+    : '';
+  return new ApiError(failure.code, `Pi Agent 使用${target}失败：${failure.message}${recovery}`);
+}
+
 export class PiAdapter implements HarnessAdapter {
   readonly id = 'pi';
   readonly name = 'Pi Agent';
@@ -347,7 +361,7 @@ export class PiAdapter implements HarnessAdapter {
           failure = message.stopReason === 'length'
             ? new ApiError(50001, 'Pi 模型达到输出长度限制，本轮回复不完整')
             : ['error', 'aborted'].includes(string(message.stopReason))
-              ? providerFailure(message.errorMessage, 'Pi 模型请求失败，请检查模型和凭据') : undefined;
+              ? piModelFailure(message.errorMessage, 'Pi 模型请求失败，请检查模型和凭据', model, request.modelRoute) : undefined;
         } else if (event.type === 'message_end' && object(event.message).role === 'user') {
           const text = messageText(object(event.message));
           for (const [id, pending] of steers) {

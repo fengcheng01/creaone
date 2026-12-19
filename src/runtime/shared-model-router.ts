@@ -78,7 +78,6 @@ export class SharedModelRouter {
   private automaticConnections(): ResolvedAgentModelConnection[] {
     const connections: ResolvedAgentModelConnection[] = [];
     for (const provider of this.store.providers()) {
-      // Magpie 继续走原有内置路由；不能因为模型服务里保存了它，就自动暴露成外部 Agent 共享连接。
       const harnesses = sharedHarnessesForProvider(provider);
       if (!harnesses.includes('claude-code')) continue;
       const upstream = provider.apiType === 'anthropic'

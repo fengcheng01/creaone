@@ -90,6 +90,12 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', as
     if (message === 'hold') return;
     // slow：等到用例放行后才继续，用来在主轮执行期间引导或制造失败。
     while (message === 'slow' && !fs.existsSync('release')) await new Promise(resolve => setTimeout(resolve, 10));
+    if (message === 'auth-error') {
+      emit('message_end', { message: { role: 'assistant', content: [], stopReason: 'error',
+        errorMessage: '401 {"error":{"type":"authentication_error","message":"invalid api key"}}' } });
+      emit('agent_settled');
+      return;
+    }
     const tool = { toolName: 'write', toolCallId: 'x', input: { path: 'note.txt' } };
     emit('tool_execution_start', { ...tool, args: tool.input });
     const blocked = Boolean((await handlers.tool_call(tool, ctx))?.block);
@@ -228,6 +234,19 @@ test('Pi 等待模型时响应停止请求', async t => {
   { ...callbacks, delivered: () => controller.abort() }), { name: 'AbortError' });
 });
 
+test('Pi 原生模型鉴权失败时指出引擎和模型，并提示可改用 CreaOne 模型', async t => {
+  const { adapter, request, callbacks } = setup(t);
+  await assert.rejects(
+    adapter.run({ ...request, input: { content: 'auth-error' } }, callbacks),
+    (error) => {
+      assert.match(error.message, /Pi Agent/u);
+      assert.match(error.message, /demo\/series\/mini/u);
+      assert.match(error.message, /CreaOne 模型/u);
+      return true;
+    },
+  );
+});
+
 test('Pi 共享模型首条消息使用发现的上限，输出上限 2048 时不会默认发 16384', async t => {
   const { home, adapter, request, callbacks, events } = setup(t);
   const shared = await sharedPiLease(home);
@@ -241,6 +260,32 @@ test('Pi 共享模型首条消息使用发现的上限，输出上限 2048 时�
     });
   } finally {
     await shared.close();
+  }
+});
+
+test('Pi 可直接使用本机 Magpie 的自动 CreaOne 连接', async t => {
+  const { home, adapter, request, callbacks, events, submitted } = setup(t);
+  const store = new Store(home);
+  const host = createKeychain();
+  const relay = await startLocalModelRelay();
+  try {
+    store.saveProvider({
+      name: 'Magpie 本地路由', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:3425/v1',
+      apiKey: '', models: ['auto/minimax-m3.1-flash'],
+    }, host, 'magpie-router');
+    const shared = new SharedModelRouter(store, host, relay);
+    const connection = shared.publicConnections().find(item =>
+      item.providerId === 'magpie-router' && item.supportedHarnesses.includes('pi'));
+    assert.ok(connection);
+    assert.equal(shared.canUse('pi', connection.id, 'auto/minimax-m3.1-flash'), true);
+    const lease = await shared.issue('pi', connection.id, 'auto/minimax-m3.1-flash');
+    await adapter.run({ ...request, modelRoute: lease }, callbacks);
+    assert.equal(events.some(([type]) => type === 'delivered'), true);
+    assert.equal(submitted().sharedModel.id, 'auto/minimax-m3.1-flash');
+    shared.revoke(lease);
+  } finally {
+    await relay.close();
+    store.close();
   }
 });
 

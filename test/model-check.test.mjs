@@ -170,7 +170,10 @@ test('结果身份：接口地址去掉查询串与凭证，客户端逐个标�
   assert.deepEqual(sharedHarnessesForProvider({ ...base, apiType: 'openai' }), ['claude-code', 'codex', 'pi']);
   assert.deepEqual(sharedHarnessesForProvider({ ...base, apiType: 'anthropic' }), ['claude-code', 'pi']);
   assert.deepEqual(sharedHarnessesForProvider({ ...base, apiType: 'openai-compatible' }), ['claude-code', 'pi']);
-  assert.deepEqual(sharedHarnessesForProvider({ id: 'magpie-router', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:3425/v1' }), []);
+  assert.deepEqual(
+    sharedHarnessesForProvider({ id: 'magpie-router', apiType: 'openai-compatible', baseUrl: 'http://127.0.0.1:3425/v1' }),
+    ['claude-code', 'pi'],
+  );
   assert.equal(relayFailureKind('upstream_unavailable'), 'network');
   assert.equal(relayFailureKind('redirect_blocked'), 'protocol_incompatible');
   assert.equal(relayFailureKind('ticket_request_limit'), undefined);

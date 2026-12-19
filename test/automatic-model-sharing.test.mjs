@@ -78,8 +78,12 @@ test('模型服务供应商会自动提供给 Claude Code，不需要另建协�
   assert.equal(store.agentModelConnections().length, 0);
   const claude = shared.publicConnections().filter(connection =>
     connection.supportedHarnesses.includes('claude-code'));
-  assert.equal(claude.length, 2);
-  assert.equal(claude.some(connection => connection.providerId === 'magpie-router'), false);
+  assert.equal(claude.length, 3);
+  const magpieConnection = claude.find(connection => connection.providerId === 'magpie-router');
+  assert.ok(magpieConnection);
+  assert.equal(magpieConnection.automatic, true);
+  assert.deepEqual(magpieConnection.supportedHarnesses, ['claude-code', 'pi']);
+  assert.equal(shared.canUse('pi', magpieConnection.id, 'magpie-default'), true);
   const xiaomiConnection = claude.find(connection => connection.providerId === xiaomi.id);
   assert.equal(xiaomiConnection.automatic, true);
   assert.ok(xiaomiConnection.supportedHarnesses.includes('pi'));

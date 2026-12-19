@@ -11,6 +11,7 @@ import {
   formatHarnessArgsInput,
   harnessServerBaseline,
   resolveHarnessDisplayMeta,
+  summarizeHarnessProbe,
   syncHarnessDrafts,
   type HarnessDraftFields,
   type HarnessDraftState
@@ -119,6 +120,10 @@ export const HarnessesTab: React.FC = () => {
   const draftBaselinesRef = useRef<Record<string, HarnessDraftFields>>({});
   const [savingId, setSavingId] = useState<HarnessId | null>(null);
   const [probingAll, setProbingAll] = useState(false);
+  const [probeSummary, setProbeSummary] = useState<{
+    ready: string[];
+    issues: Array<{ id: HarnessId; name: string; reason: string }>;
+  } | null>(null);
 
   // Agent 引擎版本更新探测结果（id -> 更新信息）与进行中状态
   const [harnessUpdates, setHarnessUpdates] = useState<Record<string, HarnessUpgradeInfo>>({});
@@ -356,8 +361,19 @@ export const HarnessesTab: React.FC = () => {
     if (probingAll) return;
     setProbingAll(true);
     try {
+      const results: HarnessInfo[] = [];
       for (const h of harnesses) {
-        await probeHarness(h.id);
+        const result = await probeHarness(h.id, { silent: true });
+        if (result) results.push(result);
+      }
+      const summary = summarizeHarnessProbe(harnesses, results);
+      const { ready, issues } = summary;
+      setProbeSummary(summary);
+      if (issues.length === 0) {
+        pushToast(`重新检测完成：${ready.length} 个 Agent 引擎均已就绪`);
+      } else {
+        const named = issues.slice(0, 3).map((item) => item.name).join("、");
+        pushToast(`${named}${issues.length > 3 ? ` 等 ${issues.length} 个引擎` : ""} 未就绪，具体原因已列在 Agent 引擎页`, "error");
       }
     } finally {
       setProbingAll(false);
@@ -440,6 +456,27 @@ export const HarnessesTab: React.FC = () => {
             </button>
           </div>
         </div>
+        {probeSummary && (
+          <div className={`harness-probe-summary ${probeSummary.issues.length > 0 ? "has-issues" : ""}`} role="status">
+            <div className="harness-probe-summary-head">
+              <strong>重新检测结果</strong>
+              <span>
+                {probeSummary.ready.length} 个就绪
+                {probeSummary.issues.length > 0 ? `，${probeSummary.issues.length} 个需要处理` : ""}
+              </span>
+            </div>
+            {probeSummary.issues.length > 0 && (
+              <div className="harness-probe-issues">
+                {probeSummary.issues.map((item) => (
+                  <div key={item.id}>
+                    <strong>{item.name}</strong>
+                    <span>{item.reason}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <AgentModelSharing />

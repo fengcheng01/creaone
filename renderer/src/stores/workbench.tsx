@@ -637,7 +637,7 @@ export interface WorkbenchContextValue {
   ) => void;
   refreshHarnesses: () => Promise<HarnessInfo[]>;
   refreshAcpPresets: () => Promise<AcpHarnessPreset[]>;
-  probeHarness: (id: HarnessId) => Promise<HarnessInfo | null>;
+  probeHarness: (id: HarnessId, options?: { silent?: boolean }) => Promise<HarnessInfo | null>;
   checkHarnessUpdates: () => Promise<HarnessUpgradeInfo[] | null>;
   installHarness: (id: HarnessId, upgrade?: boolean) => Promise<boolean>;
   updateHarnessConfig: (id: HarnessId, input: UpdateHarnessConfigInput) => Promise<HarnessInfo | null>;
@@ -4741,25 +4741,30 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   /** 强制探测单个引擎 */
   const probeHarness = useCallback(
-    async (id: HarnessId): Promise<HarnessInfo | null> => {
+    async (id: HarnessId, options?: { silent?: boolean }): Promise<HarnessInfo | null> => {
       setProbingHarnessId(id);
+      const name = harnessesRef.current.find((h) => h.id === id)?.name
+        ?? resolveHarnessDisplayMeta(id, harnessesRef.current).name;
       try {
         const info = await apiClient.probeHarness(id);
         setHarnesses((prev) => {
           const exists = prev.some((h) => h.id === info.id);
           return exists ? prev.map((h) => (h.id === info.id ? info : h)) : [...prev, info];
         });
+        if (options?.silent) {
+          return info;
+        }
         if (info.available && info.authenticated) {
           pushToast(`${info.name} 检测就绪${info.version ? `（v${info.version}）` : ""}`);
         } else if (info.available) {
           pushToast(`${info.name} 已检测到 CLI，但尚未登录认证：${info.reason || "请先完成登录"}`, "info");
         } else {
-          pushToast(info.reason || `${info.name} 当前不可用`, "error");
+          pushToast(`${info.name} 不可用：${info.reason || "未找到可执行文件，请检查命令和路径"}`, "error");
         }
         return info;
       } catch (err) {
         const msg = err instanceof Error ? err.message : "探测 Agent 引擎失败";
-        pushToast(msg, "error");
+        if (!options?.silent) pushToast(`${name} 检测失败：${msg}`, "error");
         return null;
       } finally {
         setProbingHarnessId((cur) => (cur === id ? null : cur));
