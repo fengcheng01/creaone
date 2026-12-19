@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Check, CornerUpLeft, ListPlus, LoaderCircle, RotateCcw, TriangleAlert, X } from "lucide-react";
-import type { TurnInputOperation, TurnInputSnapshot } from "../../../src/shared/contract.ts";
+import type { TurnInputOperation, TurnInputSnapshot } from "../types/contract";
 import type { TurnInputAction } from "../utils/turnInput";
 import {
   turnInputActionLabel, turnInputActions, turnInputStatus, visibleTurnInputOperations,

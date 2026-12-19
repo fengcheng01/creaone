@@ -7,7 +7,7 @@ import {
 import type {
   Input, MessageQueue, MessageQueueItem, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord,
   TaskHistoryIssue, TaskHistoryStatus, TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings
-} from "../../../src/shared/contract.ts";
+} from "../types/contract";
 import {
   TASK_HISTORY_EXPORT_MAX_BYTES,
   TASK_HISTORY_EXPORT_MAX_RECORDS,

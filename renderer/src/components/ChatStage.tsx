@@ -151,8 +151,31 @@ import {
   resolveModeRequiredRoles,
   sortWorkflowRunsForTimeline
 } from "../utils/orchestration";
+import { useLocalStreamRate } from "../stores/streamRate";
 import { projectEventsToChatEntries, useWorkbench } from "../stores/workbench";
 import { approvalButtonLabel, reconcileChatEntriesWithActiveApprovals } from "../utils/approvals";
+
+/** 独立订阅实时流式估算速率，避免每 280ms 触发整个工作台与对话列表重渲染。 */
+const StreamRateReadout = memo(function StreamRateReadout({
+  sessionId,
+  isStreaming,
+  serverTokensPerSec,
+  rateEstimated
+}: {
+  sessionId: string | null;
+  isStreaming: boolean;
+  serverTokensPerSec: number;
+  rateEstimated?: boolean;
+}) {
+  const localRate = useLocalStreamRate(isStreaming ? sessionId : null);
+  const effectiveRate = isStreaming && localRate > 0 ? localRate : serverTokensPerSec;
+  const showEstimated = (isStreaming && localRate > 0) || Boolean(rateEstimated);
+  return (
+    <span className={isStreaming ? "telemetry-rate-live" : ""}>
+      {effectiveRate > 0 ? (showEstimated ? "≈" : "") + formatTokensPerSec(effectiveRate) : "—"} tok/s
+    </span>
+  );
+});
 
 type SlashCommandId = "/orchestrate" | "/flow" | "/compact" | "/skill" | "/new" | "/model" | "/mcp" | "/settings";
 
@@ -4384,9 +4407,12 @@ export const ChatStage: React.FC = () => {
                   {sessionStats.rounds} 轮 {sessionStats.steps} 步
                 </span>
                 <span className="telemetry-sep">·</span>
-                <span className={isStreaming ? "telemetry-rate-live" : ""}>
-                  {sessionStats.tokensPerSec > 0 ? (sessionStats.rateEstimated ? "≈" : "") + formatTokensPerSec(sessionStats.tokensPerSec) : "—"} tok/s
-                </span>
+                <StreamRateReadout
+                  sessionId={activeSession?.id ?? null}
+                  isStreaming={isStreaming}
+                  serverTokensPerSec={sessionStats.tokensPerSec}
+                  rateEstimated={sessionStats.rateEstimated}
+                />
               </span>
 
               <span className="telemetry-divider" aria-hidden="true" />

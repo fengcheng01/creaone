@@ -96,4 +96,24 @@ export default [
       ],
     },
   },
+  {
+    files: ['renderer/src/**/*.{ts,tsx,cts}'],
+    ignores: ['renderer/src/types/contract.ts'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [
+          {
+            group: ['**/../src/shared/contract', '**/../src/shared/contract.ts', '**/src/shared/contract', '**/src/shared/contract.ts'],
+            message: '请统一从 renderer/src/types/contract 引入共享契约类型，避免绕过单一出口。',
+          },
+          {
+            group: ['**/../src/**'],
+            allowTypeImports: true,
+            message: '前端只能以 `import type` 引用共享契约，不得在运行时依赖后端代码。',
+          },
+          (({ dynamic: _dynamic, ...pattern }) => pattern)(frontendOnly),
+        ],
+      }],
+    },
+  },
 ];

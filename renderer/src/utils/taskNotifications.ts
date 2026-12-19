@@ -2,7 +2,7 @@ import {
   TASK_NOTIFICATION_MUTED_SESSION_LIMIT,
   TASK_NOTIFICATION_SESSION_ID_LENGTH
 } from "../../../common/task-notifications.ts";
-import type { TaskNotificationQuietHours, TaskNotificationSettings } from "../../../src/shared/contract.ts";
+import type { TaskNotificationQuietHours, TaskNotificationSettings } from "../types/contract";
 
 export { TASK_NOTIFICATION_MUTED_SESSION_LIMIT } from "../../../common/task-notifications.ts";
 

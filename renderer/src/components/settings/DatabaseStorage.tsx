@@ -7,7 +7,7 @@ import { useWorkbench } from "../../stores/workbench";
 import type {
   StorageFileEntry, StorageOverview, StorageRetentionArea, StorageRetentionPolicy,
   StorageRetentionPolicyInput, StorageRetentionReason, StorageRetentionRun, StorageRetentionState,
-} from "../../../../src/shared/contract";
+} from "../../types/contract";
 import {
   retentionAttentionTitle, retentionCompletionMessage, retentionItemPreview, retentionRunStatus,
 } from "../../utils/storageRetention";

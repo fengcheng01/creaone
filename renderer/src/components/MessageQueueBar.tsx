@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, ListOrdered, Pause, Pencil, Play, X } from "lucide-react";
-import type { Input, MessageQueue } from "../../../src/shared/contract.ts";
+import type { Input, MessageQueue } from "../types/contract";
 import {
   queueItemAttachmentCount,
   queueItemEditText,

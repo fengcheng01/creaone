@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { ArtifactPreview } from "../../../src/shared/contract";
+import type { ArtifactPreview } from "../types/contract";
 import { apiClient } from "../api/client";
 import { formatToolText, toolPageOffsets } from "../../../common/tool-text";
 import { copyTextToClipboard } from "../utils/chatUi";

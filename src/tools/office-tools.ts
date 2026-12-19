@@ -5,8 +5,6 @@ import { setImmediate } from 'node:timers/promises';
 import { Worker } from 'node:worker_threads';
 import { AlignmentType, Document, HeadingLevel, Packer, Paragraph, Table, TableCell, TableRow, TextRun, WidthType } from 'docx';
 import ExcelJS from 'exceljs';
-import mammoth from 'mammoth';
-import { getDocumentProxy } from 'unpdf';
 import { z } from 'zod';
 import { isPortablePathSegment, resolveHostPath, workspacePath } from '../platform/paths.ts';
 import { reviewChecklistSchema, tablePreviewSchema } from '../shared/contract.ts';
@@ -15,6 +13,7 @@ import { ApiError } from '../shared/errors.ts';
 import { readFileState } from '../storage/snapshots.ts';
 import type { Snapshots } from '../storage/snapshots.ts';
 import { documentMime, inspectOfficeZip } from '../shared/office-format.ts';
+import type { DocumentRead } from './document-reader.ts';
 import { parseSpreadsheetBytesSafe } from './spreadsheet-reader.ts';
 import type { SpreadsheetRead } from './spreadsheet-reader.ts';
 
@@ -154,55 +153,74 @@ export async function readDocument(root: string | null, protectedHome: string,
   return readDocumentBytes(state.bytes, extension, maxChars, signal);
 }
 
+const documentWorkers = new Set<Worker>();
+const documentWorkerTimeoutMs = 12_000;
+
+function parseInDocumentWorker(
+  bytes: Uint8Array, extension: '.docx' | '.pdf', maxChars: number, signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  if (documentWorkers.size >= 2) {
+    return Promise.reject(new ApiError(40001, '其他文档正在解析，请稍后重试'));
+  }
+  // Uint8Array.from 总是分配独立的可转移 ArrayBuffer，避免共享内存池无法转移。
+  const copy = Uint8Array.from(bytes);
+  const url = new URL(import.meta.url.endsWith('.ts')
+    ? '../runtime/office-document-worker.ts'
+    : '../runtime/office-document-worker.js', import.meta.url);
+  return new Promise<DocumentRead>((resolve, reject) => {
+    const worker = new Worker(url, {
+      workerData: { bytes: copy, extension, maxChars }, transferList: [copy.buffer as ArrayBuffer],
+      resourceLimits: { maxOldGenerationSizeMb: 192, stackSizeMb: 16 },
+    });
+    documentWorkers.add(worker);
+    let settled = false;
+    const finish = (error?: Error, value?: DocumentRead) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', aborted);
+      documentWorkers.delete(worker);
+      void worker.terminate();
+      if (error) reject(error);
+      else resolve(value!);
+    };
+    const aborted = () => finish(new ApiError(40901, '文档读取已取消'));
+    const timer = setTimeout(() => finish(new ApiError(40001, '文档解析超时，已停止读取')), documentWorkerTimeoutMs);
+    signal?.addEventListener('abort', aborted, { once: true });
+    worker.once('message', message => {
+      if (message?.ok) finish(undefined, message.value);
+      else {
+        const rawCode = Number(message?.code);
+        const code = ([40001, 40100, 40301, 40302, 40401, 40901, 40902, 50001, 50201] as number[])
+          .includes(rawCode) ? rawCode as ConstructorParameters<typeof ApiError>[0] : 40001;
+        finish(new ApiError(code,
+          typeof message?.message === 'string' ? message.message : '无法读取文档，请检查文件格式或是否加密'));
+      }
+    });
+    worker.once('error', () => finish(new ApiError(40001, '无法读取文档，可能已损坏、加密或过于复杂')));
+    worker.once('exit', code => {
+      if (!settled && code !== 0) finish(new ApiError(40001, '文档解析进程异常退出'));
+      else if (!settled) finish(new ApiError(40001, '文档解析未返回结果'));
+    });
+  });
+}
+
 export async function readDocumentBytes(bytes: Buffer, extension: '.docx' | '.pdf', maxChars: number, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  try {
-    if (extension === '.docx') {
-      try {
-        const inspection = inspectOfficeZip(bytes, {
-          maxExpandedBytes: 64 * 1024 * 1024, maxEntries: 5_000, maxEntryBytes: 32 * 1024 * 1024,
-        });
-        if (inspection.mime !== documentMime.docx) throw new ApiError(40001, 'Word 文件格式无效');
-      } catch (error) {
-        if (error instanceof ApiError) throw error;
-        throw new ApiError(40001, 'Word 归档结构无效或声明规模超过安全上限');
-      }
-      const { value } = await mammoth.extractRawText({ buffer: bytes });
-      const text = value.trim();
-      return { format: 'docx', text: text.slice(0, maxChars), truncated: text.length > maxChars };
-    }
-    const pdf = await getDocumentProxy(Uint8Array.from(bytes));
+  if (bytes.byteLength > maxOfficeBytes) throw new ApiError(40001, '文档文件超过 20 MiB 上限');
+  if (extension === '.docx') {
     try {
-      const pages: { page: number; text: string }[] = [];
-      let remaining = maxChars;
-      let truncated = false;
-      for (let page = 1; page <= pdf.numPages; page++) {
-        signal?.throwIfAborted();
-        const proxy = await pdf.getPage(page);
-        const { items } = await proxy.getTextContent();
-        const value = items.map(item => 'str' in item ? item.str + (item.hasEOL ? '\n' : ' ') : '').join('').trim();
-        const separator = pages.length ? 2 : 0;
-        if (remaining < separator) {
-          truncated = true;
-          break;
-        }
-        remaining -= separator;
-        const text = value.slice(0, remaining);
-        pages.push({ page, text });
-        remaining -= text.length;
-        if (value.length > text.length || (!remaining && page < pdf.numPages)) {
-          truncated = true;
-          break;
-        }
-      }
-      return { format: 'pdf', totalPages: pdf.numPages, pages, text: pages.map(page => page.text).join('\n\n'), truncated };
-    } finally {
-      await pdf.loadingTask.destroy();
+      const inspection = inspectOfficeZip(bytes, {
+        maxExpandedBytes: 64 * 1024 * 1024, maxEntries: 5_000, maxEntryBytes: 32 * 1024 * 1024,
+      });
+      if (inspection.mime !== documentMime.docx) throw new ApiError(40001, 'Word 文件格式无效');
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      throw new ApiError(40001, 'Word 归档结构无效或声明规模超过安全上限');
     }
-  } catch {
-    signal?.throwIfAborted();
-    throw new ApiError(40001, '无法读取文档，请检查文件格式或是否加密');
   }
+  return parseInDocumentWorker(bytes, extension, maxChars, signal);
 }
 
 function cellText(value: unknown) {

@@ -32,8 +32,9 @@ test('ESLint 模块导入边界规则拦截越界依赖且不误伤合法引用'
     ['src/storage/probe.ts', "import type { AgentLoop } from '../runtime/agent-loop.ts';", false],
     ['src/tools/probe.ts', "import type { BrowserManager } from '../runtime/browser-manager.ts';", false],
     ['src/shared/probe.ts', "import { z } from 'zod';", false],
-    ['renderer/src/api/probe.ts', 'import type { StreamEvents } from "../../../src/shared/contract.ts";', false],
-    ['renderer/src/types/probe.ts', 'export type { HarnessInstallResult } from "../../../src/shared/contract.ts";', false],
+    // 前端共享契约仅允许从单一出口 renderer/src/types/contract.ts 引入类型，其余目录绕过即拦截。
+    ['renderer/src/api/probe.ts', 'import type { StreamEvents } from "../../../src/shared/contract.ts";'],
+    ['renderer/src/types/contract.ts', 'export type { HarnessInstallResult } from "../../../src/shared/contract.ts";', false],
     ['renderer/src/probe.ts', "import { apiClient } from '../api/client.ts';", false],
     ['test/probe.mjs', "import { createKeychain } from '../electron/keychain.ts';", false],
     ['electron/probe.ts', "import { startRuntime } from '../src/runtime/server.ts';", false],

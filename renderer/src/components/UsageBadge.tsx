@@ -1,6 +1,6 @@
 import { useContext, useEffect, useRef, useState } from "react";
 import { Gauge, X } from "lucide-react";
-import type { UsageSource } from "../../../src/shared/contract.ts";
+import type { UsageSource } from "../types/contract";
 import { UsageContext } from "../stores/usage";
 import "../styles/usage.css";
 

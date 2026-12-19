@@ -14,7 +14,7 @@ export type {
   WorkbookFilterDraft, WorkbookFilterImportMode, WorkbookFilterImportPreview,
   WorkbookFilterImportResult, WorkbookFilterMoveDirection, WorkbookFilterPreset,
 } from "../../../common/workbook-filters.ts";
-export type { WorkbookFilterPortable } from "../../../src/shared/contract.ts";
+export type { WorkbookFilterPortable } from "../types/contract";
 
 export type FilterStorage = Pick<Storage, "getItem" | "setItem">;
 

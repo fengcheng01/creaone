@@ -15,6 +15,7 @@ for (const file of ['assets/brand/trayTemplate.png', 'assets/brand/trayTemplate@
   'electron/dist/src/storage/database-worker.js', 'electron/dist/src/storage/log-search.js',
   'electron/dist/src/storage/artifact-bytes.js', 'electron/dist/src/storage/artifact-text.js', 'electron/dist/src/storage/json-segments.js',
   'electron/dist/src/runtime/office-preview-worker.js', 'electron/dist/src/runtime/office-spreadsheet-worker.js',
+  'electron/dist/src/runtime/office-document-worker.js',
   'electron/dist/src/storage/excel-diff-worker.js', 'renderer/dist/index.html']) {
   assert.ok(paths.includes('/' + file), '打包缺少 ' + file);
 }

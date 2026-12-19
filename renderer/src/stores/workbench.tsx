@@ -1,6 +1,7 @@
 import { UsageContext, useUsageFeed } from "./usage";
+import { clearLocalStreamRate, setLocalStreamRate } from "./streamRate";
 import { chooseOption, confirmAction } from "../utils/appDialog";
-import type { GuidanceResult, Input, MessageQueue, SavedReview, TurnInputSnapshot } from "../../../src/shared/contract.ts";
+import type { GuidanceResult, Input, MessageQueue, SavedReview, TurnInputSnapshot } from "../types/contract";
 import type { CodeLocation } from "../utils/codeQuote";
 import {
   nextDeliverableSelection,
@@ -1586,6 +1587,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setSourceTask(null);
     sessionDetailRequestRef.current++;
     setLoadingSessionData(false);
+    clearLocalStreamRate();
     setChatEntries([]);
     pageRequest.current++;
     setHistory(initialHistory);
@@ -1850,16 +1852,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       1,
       Math.round((streamDeltaCharsRef.current / 3) / (elapsedMs / 1000))
     );
-    setSessionStatsMap((prev) => {
-      const base = prev[sessionId] ?? createEmptySessionStats();
-      return {
-        ...prev,
-        [sessionId]: {
-          ...base,
-          tokensPerSec: estimatedRate
-        }
-      };
-    });
+    setLocalStreamRate(sessionId, estimatedRate);
   }, []);
 
   /** 订阅当前活跃会话的 SSE 实时事件流 */
@@ -1993,6 +1986,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         streamDeltaCharsRef.current = 0;
         streamLastEstimateAtRef.current = 0;
         streamHasServerMetricsRef.current = false;
+        clearLocalStreamRate(p.sessionId);
         setStreamingTurnId(p.turnId);
         const turnHarness = p.harnessId ? normalizeHarnessId(p.harnessId) : undefined;
         setChatEntries((prev) => {
@@ -2344,6 +2338,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       onTurnMetrics: (p) => {
         if (p.stats.tokensPerSec > 0) {
           streamHasServerMetricsRef.current = true;
+          clearLocalStreamRate(p.sessionId);
         }
         if (p.stats.contextWindowSource === "discovered" && p.stats.contextWindow > 0 && p.stats.windowModelId) {
           const session = sessionsRef.current.find(item => item.id === p.sessionId);
@@ -2514,6 +2509,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           if (p.stats.tokensPerSec > 0) {
             streamHasServerMetricsRef.current = true;
           }
+          clearLocalStreamRate(p.sessionId);
           setSessionStatsMap((prev) => ({
             ...prev,
             [p.sessionId]: p.stats!
@@ -2571,6 +2567,7 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (activeSessionIdRef.current !== sid) return;
         setStreamingTurnId((cur) => (cur === p.turnId ? null : cur));
         setStoppingTurnId((cur) => (cur === p.turnId ? null : cur));
+        clearLocalStreamRate(p.sessionId);
         markPendingApprovalsChanged();
         setPendingApprovals((prev) => prev.filter((item) => item.turnId !== p.turnId));
         setChatEntries((prev) =>

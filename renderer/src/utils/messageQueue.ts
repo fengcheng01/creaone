@@ -1,4 +1,4 @@
-import type { MessageQueueItem, MessageQueueMessageItem } from "../../../src/shared/contract.ts";
+import type { MessageQueueItem, MessageQueueMessageItem } from "../types/contract";
 import { resolveWorkflowModeLabel } from "./orchestration.ts";
 
 export type OutgoingMessageMode = "direct" | "direct-preserve-queue" | "queued";

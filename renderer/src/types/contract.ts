@@ -58,6 +58,10 @@ export type {
   WorkflowTraceEntry, WorkflowTraceLane,
   WorkflowWorkspaceFingerprint, WorkflowWorkspaceVerification, Workspace, WorkspaceKind,
   WorkspaceProjectActionsConfig, WorkspaceProjectActionsResponse, WorktreeReadyPayload,
+  ArtifactPreview, DatabaseStats, HistoryEvent, HistoryPage, Input, MessageQueue, MessageQueueItem,
+  MessageQueueMessageItem, SavedReview, SessionActivity, StreamEvents, TaskHistoryRecord,
+  TaskNavigationTarget, TaskNotificationQuietHours, TaskNotificationSettings, TaskUsage,
+  TurnInputOperationKind, TurnInputReasonCode, UsageSource, WriteRecovery,
 } from "../../../src/shared/contract.ts";
 
 export type ActBrowserInput = Wire.BrowserAction;

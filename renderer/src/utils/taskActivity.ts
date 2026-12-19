@@ -3,7 +3,7 @@ import {
 } from "../../../common/task-history.ts";
 import type {
   MessageQueue, SessionActivity, TaskHistory, TaskHistoryRange, TaskHistoryRecord
-} from "../../../src/shared/contract.ts";
+} from "../types/contract";
 
 export const TASK_ACTIVITY_POLL_MS = 3000;
 export const TASK_ACTIVITY_FALLBACK_POLL_MS = 15000;

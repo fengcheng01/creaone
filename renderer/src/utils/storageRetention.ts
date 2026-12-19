@@ -2,7 +2,7 @@ import type {
   StorageDeletionItemResult,
   StorageRetentionRun,
   StorageRetentionStatus,
-} from "../../../src/shared/contract.ts";
+} from "../types/contract";
 
 const retentionStatusLabels: Record<StorageRetentionStatus, string> = {
   cleaned: "已清理",

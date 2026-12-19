@@ -1,7 +1,7 @@
 import type {
   GuidanceResult, Input, TurnInputOperation, TurnInputOperationKind, TurnInputOperationState, TurnInputReasonCode,
   TurnInputSnapshot,
-} from "../../../src/shared/contract.ts";
+} from "../types/contract";
 
 /** 与运行时契约中的未了结状态保持一致；渲染层只能以 `import type` 引用契约，故在此重复列出。 */
 const unresolvedStates: readonly TurnInputOperationState[] = ["stopping", "settling", "starting", "blocked"];

@@ -1,6 +1,6 @@
 import type {
   VersionReminderHistoryEntry, VersionScheduleHistoryEntry, VersionScheduleRun,
-} from "../../../src/shared/contract.ts";
+} from "../types/contract";
 
 export type ScheduleHistoryFilter = "all" | VersionScheduleRun["status"] | "retry";
 export type ReminderHistoryFilter = "all" | "system" | "in-app";

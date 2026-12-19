@@ -1,5 +1,5 @@
 import { createContext, useCallback, useState, type RefObject } from "react";
-import type { TaskUsage } from "../../../src/shared/contract.ts";
+import type { TaskUsage } from "../types/contract";
 import { apiClient } from "../api/client";
 
 type UsageRow = TaskUsage & { receivedAt: number };

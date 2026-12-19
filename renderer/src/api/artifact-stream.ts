@@ -1,4 +1,4 @@
-import type { ApiResponse, ArtifactPreview } from "../../../src/shared/contract.ts";
+import type { ApiResponse, ArtifactPreview } from "../types/contract";
 
 // 一条首屏消息，随后是完整分页结果或错误。网络分块可能截断 UTF-8 和 JSON 行。
 export async function readArtifactStream<T>(body: ReadableStream<Uint8Array>, preview: (value: ArtifactPreview) => void) {

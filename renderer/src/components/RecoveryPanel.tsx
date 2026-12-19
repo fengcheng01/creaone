@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { FileCheck2, RefreshCw } from "lucide-react";
-import type { WriteRecovery } from "../../../src/shared/contract.ts";
+import type { WriteRecovery } from "../types/contract";
 import { apiClient } from "../api/client";
 import { confirmAction } from "../utils/appDialog";
 import { useComposerText } from "../stores/composerDrafts";
