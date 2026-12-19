@@ -37,6 +37,7 @@ import type { ImageAttachment, TextAttachment } from './attachment-prompt.ts';
 import type { HarnessTurnCallbacks, HarnessTurnRequest } from './harnesses/types.ts';
 import { buildMemoryContext } from './memory-context.ts';
 import { reasoningProviderOptions, resolveDefaultMaxOutputTokens } from './models.ts';
+import { resolveToolGroups } from './tool-groups.ts';
 import type { Models, ModelRequestSlotKind } from './models.ts';
 import { orchestratorTools } from './orchestrator-mcp.ts';
 import type { OrchestratorContext, OrchestratorEngine } from './orchestrator.ts';
@@ -659,6 +660,8 @@ export class AgentLoop {
       }
       const extensions = this.store.extensions();
       const enabledPlugins = new Set(extensions.plugins.filter(plugin => plugin.enabled && plugin.status === 'ready').map(plugin => plugin.id));
+      // 按需加载的工具组只在本轮并入：工具定义照常经过同一套风险分级与审批，不放宽任何权限。
+      for (const group of resolveToolGroups(extensions.plugins, input.toolGroups)) enabledPlugins.add(group);
       const model = this.models.connect(selection);
       let maxOutputTokens = (this.models as { maxOutputTokens?: Models['maxOutputTokens'] }).maxOutputTokens?.(selection)
         ?? resolveDefaultMaxOutputTokens(selection);

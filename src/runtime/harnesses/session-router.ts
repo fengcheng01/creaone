@@ -4,7 +4,7 @@ import { canonicalDirectory, fileInfo, hostHomeDirectory, hostPathProtection, wi
 import { NATIVE_HARNESS } from '../../shared/contract.ts';
 import type {
   AttachmentInput, AttachmentMeta, HandoffFallbackReason, HandoffMode, HarnessId, HarnessSwitchedPayload, Input, ModelProvider,
-  Publish,
+  Publish, ToolGroupId,
   RevertCheckpointInput, HistoryEvent, Session, SessionHandoffCard, SessionHandoffOption, Snapshot, StreamEvents,
   SwitchSessionHarnessInput, SwitchSessionHarnessResult, TurnInputTurnState,
 } from '../../shared/contract.ts';
@@ -19,6 +19,7 @@ import type { PermissionGate } from '../permission-gate.ts';
 import type { AttachmentStore } from '../attachments.ts';
 import { defaultAttachmentPrompt, normalizeAttachments, pathAttachment } from '../attachment-prompt.ts';
 import { buildMemoryContext } from '../memory-context.ts';
+import { resolveToolGroups } from '../tool-groups.ts';
 import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { ExternalMeter, switchStats } from '../telemetry.ts';
 import type { OrchestratorMcpServer } from '../orchestrator-mcp.ts';
@@ -433,6 +434,8 @@ export class SessionRouter {
     expectedRoute?: string) {
     this.ensureIdle(id);
     const session = this.store.session(id);
+    // 按需加载的工具组在受理前核对：不可用的直接拒绝，不让轮次开始后才发现。
+    const toolGroups = [...resolveToolGroups(this.store.extensions().plugins, input.toolGroups)];
     const target = input.harnessId ?? session.activeHarness ?? NATIVE_HARNESS;
     const same = target === session.activeHarness;
     const adapter = this.registry.get(target);
@@ -725,7 +728,7 @@ export class SessionRouter {
     const runExternalTurn = (next: Session, local: ReturnType<typeof localTurn>) => this.runExternal(
       adapter, next, request, beforeTurn, afterTurn, synchronize,
       path => Boolean(checkpoint && rootPath && this.checkpoints.coversPath(checkpoint, rootPath, path)), active, {
-        selectedIds, declaredWrites, localTurn: local, verifyRoute, contextMode: actualMode,
+        selectedIds, declaredWrites, localTurn: local, verifyRoute, contextMode: actualMode, toolGroups,
         ...(contextFallback ? {
           contextFallback: {
             reason: 'context_window',
@@ -868,6 +871,8 @@ export class SessionRouter {
       contextFallback?: { reason: HandoffFallbackReason; message: string };
       /** 本轮与引擎会话的衔接方式，送达后据此报告上下文状态。 */
       contextMode?: HandoffMode;
+      /** 本轮按需加载的工具组：只影响 CreaOne 提供给引擎的 MCP 工具，引擎自带工具不受约束。 */
+      toolGroups: readonly ToolGroupId[];
       /** 调用方冻结的路由身份：向共享连接正式派发前再核对，期间改过连接就不发。 */
       verifyRoute?: () => void;
     }) {
@@ -1012,7 +1017,10 @@ export class SessionRouter {
       const mcp = this.orchestratorMcp;
       if (request.depth === 0 && adapter.capabilities?.canBeMaster && mcp) {
         const enableMcp = () => {
-          token = mcp.issueSessionToken({ ...scope, masterHarness: adapter.id, depth: 0, signal });
+          token = mcp.issueSessionToken({
+            ...scope, masterHarness: adapter.id, depth: 0, signal,
+            ...(options.toolGroups.length && { toolGroups: options.toolGroups }),
+          });
           return { [ORCHESTRATOR_MCP_NAME]: {
             type: 'http' as const, url: mcp.url, headers: { Authorization: 'Bearer ' + token },
           } };

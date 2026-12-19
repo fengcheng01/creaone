@@ -197,7 +197,8 @@ import {
 } from "../utils/agentTasks";
 import { draftSubmitFeedback } from "../utils/taskDraft";
 import { applyContextStatus, clearContextStatus } from "../utils/contextStatus";
-import type { ContextStatusPayload } from "../types/contract";
+import { onDemandToolGroupOptions, requestedToolGroups, toggleToolGroup } from "../utils/toolGroups";
+import type { ContextStatusPayload, ToolGroupId } from "../types/contract";
 import type { DraftPreview, DraftSubmitInput, DraftSubmitResult } from "../types/contract";
 import {
   DEFAULT_ORCHESTRATION_PRESETS,
@@ -526,6 +527,9 @@ export interface WorkbenchContextValue {
   compactingSession: boolean;
   /** 当前会话最近一次上下文衔接状态；没有可靠事件时为空，不显示进度。 */
   contextStatus: ContextStatusPayload | undefined;
+  /** 下一次发送时按需加载的工具组；只影响 CreaOne 提供的工具，不放宽审批。 */
+  pendingToolGroups: ToolGroupId[];
+  togglePendingToolGroup: (id: ToolGroupId) => void;
   compactCurrentSession: () => Promise<boolean>;
   attachments: DraftAttachment[];
   addAttachments: (list: DraftAttachment[]) => void;
@@ -841,6 +845,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [compactingSession, setCompactingSession] = useState(false);
   // 每个会话最近一次上下文衔接状态，只由运行时的 context_status 事件改写。
   const [contextStatusMap, setContextStatusMap] = useState<Record<string, ContextStatusPayload>>({});
+  // 下一次发送时按需加载的工具组；发送后清空，不改变全局插件开关。
+  const [pendingToolGroups, setPendingToolGroups] = useState<ToolGroupId[]>([]);
   const [attachmentDrafts, setAttachmentDrafts] = useState<AttachmentDraftMap>(() =>
     loadSavedAttachmentDrafts()
   );
@@ -4075,6 +4081,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       );
       const skillObj = skills.find((s) => s.id === selectedSkillId && s.enabled);
       const skillIds = skillObj ? [skillObj.id] : undefined;
+      // 全局已启用的插件本来就会加载，不重复带上门。
+      const toolGroups = requestedToolGroups(pendingToolGroups, onDemandToolGroupOptions(plugins));
 
       // 乐观展示用户消息（发送成功前保留 previewUrl，失败时完整回滚草稿与预览）
       const optimisticId = `user-opt-${Date.now()}`;
@@ -4109,11 +4117,14 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           modelId: effectiveModelId,
           harnessId: currentHarness,
           skillIds,
+          ...(toolGroups ? { toolGroups } : {}),
           reasoning: reasoningLevel,
           attachments: attachmentInputs.length > 0 ? attachmentInputs : undefined
         };
         const res = options?.queue ? null : await apiClient.sendMessage(targetSessionId, input);
         if (options?.queue) applyQueue(await apiClient.enqueue(targetSessionId, input));
+        // 已受理或已排队：按需工具组只对这一次发送生效。
+        setPendingToolGroups([]);
         // 输入框在提交时已清空，保留等待响应期间新写的内容。
         if (res && activeSessionIdRef.current === targetSessionId) {
           setStreamingTurnId(res.turnId);
@@ -4193,6 +4204,8 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       selectedHarnessProviderId,
       selectedModelKey,
       selectedSkillId,
+      pendingToolGroups,
+      plugins,
       applyQueue,
       sessionWorkflows,
       skills,
@@ -6437,6 +6450,9 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     sessionStats,
     compactingSession,
     contextStatus: contextStatusMap[activeSessionId ?? ""],
+    pendingToolGroups,
+    togglePendingToolGroup: (id: ToolGroupId) => setPendingToolGroups((prev) =>
+      toggleToolGroup(prev, id, onDemandToolGroupOptions(plugins))),
     compactCurrentSession,
     attachments,
     addAttachments,

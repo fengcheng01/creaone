@@ -45,7 +45,7 @@ export type {
   SseTurnMetricsPayload, SwitchSessionHarnessInput, SwitchSessionHarnessResult, TablePreviewPayload,
   TaskCompletedPayload, TaskDiscardedPayload, TaskDispatchedPayload, TaskHistory, TaskHistoryIssue, TaskHistoryRange, TaskHistoryStatus,
   TaskHistorySummary, TaskHistoryTrendPoint,
-  TaskDraftSubmittedPayload, TaskMergedPayload, TaskProgressPayload,
+  TaskDraftSubmittedPayload, TaskMergedPayload, TaskProgressPayload, ToolGroupId,
   TeamBundleConfig, TeamBundleSyncResult, TurnInputOperation, TurnInputOperationState, TurnInputSnapshot, UpdateCheckResult, UpdateConfig, UpdateConfigPatch,
   UpdateDownloadAsset, UpdateDownloadPhase, UpdateDownloadProgress, UpdateDownloadResult,
   UpdateHarnessConfigInput, UpdateInstallResult, UpdateWorkflowGraphInput, WorkflowGraphEdge,

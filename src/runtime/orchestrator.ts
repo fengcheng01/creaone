@@ -6,8 +6,8 @@ import { hostHomeDirectory, resolveHostPath, within, workspacePath } from '../pl
 import { agentTaskModeSchema, NATIVE_HARNESS, projectActionResultSchema, reasoningLevelSchema } from '../shared/contract.ts';
 import type {
   AgentTaskDraft, AgentTaskRecord, CancelTaskResult, DiscardTaskResult, DraftPreview, DraftSubmitInput, DraftSubmitResult,
-  HarnessId, MergeTaskResult, ProjectActionId, Publish, ReasoningLevel, Session, WorkflowModelBinding, WorkflowTraceEntry,
-  WorkflowValidationResult,
+  HarnessId, MergeTaskResult, ProjectActionId, Publish, ReasoningLevel, Session, ToolGroupId, WorkflowModelBinding,
+  WorkflowTraceEntry, WorkflowValidationResult,
 } from '../shared/contract.ts';
 import { classifyDraftFiles, detectSecret, draftPreviewDigest, maxSecretScanBytes } from './task-draft.ts';
 import type { TreeEntry } from './task-draft.ts';
@@ -48,6 +48,8 @@ export interface OrchestratorContext {
   /** Master 轮次生命周期。MCP 单次请求的 signal 在响应结束后会中止，不能用来取消其派生的后台 Worker。 */
   parentSignal?: AbortSignal;
   captureWorkspaceDiff?: boolean;
+  /** 本轮按需加载的工具组：只增加 CreaOne 提供的工具，每个工具仍走原有审批。 */
+  toolGroups?: readonly ToolGroupId[];
 }
 
 const idSchema = z.string().min(1).max(128);

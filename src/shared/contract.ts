@@ -1139,12 +1139,19 @@ export const setModelContextWindowSchema = z.strictObject({
 
 const movePath = z.string().min(1).max(4096);
 const moveDigest = z.string().regex(/^[a-f0-9]{64}$/u);
+/** 可按任务加载的工具组：都是 CreaOne 自己提供的可选插件；编码基础属于核心能力，不在此列。 */
+export const toolGroupIds = ['work-browser', 'office-suite', 'review-triage-kit'] as const;
+export const toolGroupIdSchema = z.enum(toolGroupIds);
+export type ToolGroupId = z.infer<typeof toolGroupIdSchema>;
+
 /** 普通消息输入；停止当前轮并发送复用同一组字段，再在运行时收窄为纯文本。 */
 const messageInput = z.object({
   content: z.string().max(1_000_000), scene: scene.optional(), permissionMode: permissionModeSchema.optional(),
   providerId: id.optional(), modelId: label.optional(), harnessId: id.optional(),
   modelSource: sessionModelSourceSchema.optional(),
   skillIds: z.array(id).max(64).optional(),
+  /** 本次任务按需加载的工具组，只对这一轮生效；不改变全局插件开关，也不放宽审批。 */
+  toolGroups: z.array(toolGroupIdSchema).max(toolGroupIds.length).optional(),
   reasoning: reasoningLevelSchema.optional(),
   attachments: z.array(attachmentInputSchema).max(maxMessageAttachments).optional(),
   /** @deprecated Use attachments. */

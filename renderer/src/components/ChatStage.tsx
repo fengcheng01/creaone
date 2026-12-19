@@ -62,6 +62,7 @@ import {
 import { resolveOutgoingMessageMode } from "../utils/messageQueue";
 import { pendingStopAndSend, resolveStopAndSendGate } from "../utils/turnInput";
 import { contextStatusLabel, contextStatusLines, contextStatusTone } from "../utils/contextStatus";
+import { ToolGroupPicker } from "./ToolGroupPicker";
 import type { ComposerReplyQuote } from "../utils/composerDraft";
 import {
   FILE_INPUT_ACCEPT,
@@ -3337,6 +3338,8 @@ export const ChatStage: React.FC = () => {
               </span>
             </div>
           )}
+
+          <ToolGroupPicker disabled={isStreaming} />
 
           {/* Agent 回复引用卡片：独立于正文，不把选区写成输入框里的原始 Markdown */}
           {hasReplyQuotes && (
