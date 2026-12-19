@@ -42,8 +42,10 @@ import {
   triggerCsvDownload
 } from "../utils/taskActivity";
 import {
+  APPROVAL_NOTIFICATION_KEY,
   DEFAULT_TASK_QUIET_HOURS,
   TASK_NOTIFICATION_MUTED_SESSION_LIMIT,
+  readApprovalNotificationEnabled,
   readTaskNotificationSettings,
   writeTaskNotificationSettings
 } from "../utils/taskNotifications";
@@ -52,7 +54,6 @@ import "../styles/tasks.css";
 type Status = SessionActivity["status"];
 const labels = taskStatusLabels;
 const order = Object.keys(labels) as Status[];
-const notificationKey = "creaone.notifyApprovals";
 type TaskCenterView = "current" | "history";
 type TaskFocusTarget = {
   sessionId: string;
@@ -210,7 +211,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
   const [queueDetailError, setQueueDetailError] = useState<string | null>(null);
   const [queueBusy, setQueueBusy] = useState<{ sessionId: string; action: string } | null>(null);
   const [queueEditing, setQueueEditing] = useState<{ sessionId: string; itemId: string; content: string } | null>(null);
-  const [notify, setNotify] = useState(() => localStorage.getItem(notificationKey) === "1");
+  const [notify, setNotify] = useState(() => readApprovalNotificationEnabled());
   const [taskNotify, setTaskNotify] = useState<TaskNotificationSettings>(() => readTaskNotificationSettings());
   const [notificationSupported, setNotificationSupported] = useState<boolean | null>(() =>
     window.creaoneHost?.notificationStatus ? null : window.creaoneHost?.notifyTest ? true : null);
@@ -1151,7 +1152,7 @@ export function TaskCenter({ children }: { children: React.ReactNode }) {
                     {window.creaoneHost?.setApprovalNotifications && <label>
                       <input type="checkbox" checked={notify} onChange={(event) => {
                         setNotify(event.target.checked);
-                        localStorage.setItem(notificationKey, event.target.checked ? "1" : "0");
+                        localStorage.setItem(APPROVAL_NOTIFICATION_KEY, event.target.checked ? "1" : "0");
                       }} />后台待确认时发送桌面通知
                     </label>}
                     {window.creaoneHost?.setTaskNotifications && <label>

@@ -10,7 +10,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { UsageBadge } from "../UsageBadge";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { apiClient } from "../../api/client";
-import { PanelLeft, PanelRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, PanelLeft, PanelRight } from "lucide-react";
 import type {
   OrchestrationPreflightResult,
   ProjectActionId,
@@ -68,6 +68,66 @@ function cloneGraphRecord(graph: WorkflowGraphRecord): WorkflowGraphRecord {
     nodes: graph.nodes.map((n) => ({ ...n })),
     edges: graph.edges.map((e) => ({ ...e }))
   };
+}
+
+function MonitorDock({ children, open, onToggle }: {
+  children: React.ReactNode;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const strip = useRef<HTMLDivElement>(null);
+  const track = useRef<HTMLDivElement>(null);
+  const [canLeft, setCanLeft] = useState(false);
+  const [canRight, setCanRight] = useState(false);
+
+  React.useLayoutEffect(() => {
+    const el = strip.current;
+    if (!el || !track.current) return;
+    const update = () => {
+      setCanLeft(el.scrollLeft > 1);
+      setCanRight(el.scrollWidth - el.clientWidth - el.scrollLeft > 1);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    observer.observe(track.current);
+    el.addEventListener("scroll", update);
+    return () => {
+      observer.disconnect();
+      el.removeEventListener("scroll", update);
+    };
+  }, [open]);
+
+  const page = (direction: number) => {
+    const el = strip.current;
+    if (el) el.scrollBy({ left: direction * el.clientWidth * 0.8 });
+  };
+
+  return (
+    <div className="studio-monitor-dock">
+      <div className="studio-monitor-dock-head">
+        <button type="button" className="studio-monitor-toggle" aria-expanded={open} onClick={onToggle}
+          title="优先显示需人工干预、运行中和检出问题的节点。点击节点可在画布中定位。">
+          <span>节点状态</span>
+          <span>{open ? "▾ 收起" : "▸ 展开"}</span>
+        </button>
+        {open && (canLeft || canRight) && (
+          <div className="studio-monitor-paging" role="group" aria-label="滚动节点状态条">
+            <span>可横向滚动</span>
+            <button type="button" className="icon-btn" aria-label="向左查看更多节点" disabled={!canLeft}
+              onClick={() => page(-1)}><ChevronLeft size={15} /></button>
+            <button type="button" className="icon-btn" aria-label="向右查看更多节点" disabled={!canRight}
+              onClick={() => page(1)}><ChevronRight size={15} /></button>
+          </div>
+        )}
+      </div>
+      {open && (
+        <div className="studio-monitor-strip" ref={strip}>
+          <div className="studio-monitor-track" ref={track}>{children}</div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export const OrchestratorStudio: React.FC = () => {
@@ -1483,68 +1543,54 @@ export const OrchestratorStudio: React.FC = () => {
 
           {/* 底部活跃 Agent 监控停靠条（运行态下按 需人工 > 运行中 > 问题 > 完成 排序） */}
           {studioMode === "runtime" && (
-            <div className="studio-monitor-dock">
-              <button
-                type="button"
-                className="studio-monitor-dock-head"
-                onClick={() => setMonitorOpen((v) => !v)}
-              >
-                <span>
-                  📡 活跃 Agent 监控条（按 需人工干预 &gt; 运行中 &gt; 检出问题 &gt; 已完成 排序，点击定位节点）
-                </span>
-                <span>{monitorOpen ? "▾ 收起" : "▸ 展开"}</span>
-              </button>
-              {monitorOpen && (
-                <div className="studio-monitor-strip">
-                  {runtimeProjection.sortedMonitorNodes.map(({ node, visual }) => {
-                    const isWaitingApproval = Boolean(visual.waitingApproval);
-                    const dotColor =
-                      visual.status === "waiting" || isWaitingApproval
-                        ? "var(--amber)"
-                        : visual.status === "running"
-                          ? "var(--accent)"
-                          : visual.status === "failed"
-                            ? "var(--red)"
-                            : visual.status === "done"
-                              ? "var(--green)"
-                              : "var(--text-muted)";
-                    const isSel = selected?.kind === "node" && selected.id === node.id;
-                    const metaLabel =
-                      visual.status === "running" &&
-                      typeof visual.liveStepCount === "number" &&
-                      visual.liveStepCount > 0
-                        ? `${visual.liveStepCount}步 · ${visual.durationText || "运行中"}`
-                        : visual.queued
-                          ? "已排队"
-                          : visual.durationText || ({ idle: "待命", done: "已完成", failed: "失败", running: "运行中", waiting: "等待审批", rejected: "已拒绝", cancelled: "已取消" }[visual.status]);
-                    const showActivity =
-                      Boolean(visual.subtitle) &&
-                      (visual.status === "running" ||
-                        visual.status === "waiting" ||
-                        visual.status === "failed" ||
-                        isWaitingApproval);
-                    return (
-                      <button
-                        key={node.id}
-                        type="button"
-                        className={`studio-monitor-chip ${isSel ? "selected" : ""} ${isWaitingApproval ? "waiting-approval" : ""}`}
-                        title={visual.liveDetailTitle || visual.subtitle || node.title}
-                        onClick={() => focusCanvasNode(node.id)}
-                      >
-                        <span className="dot" style={{ background: dotColor }} />
-                        <strong>
-                          {node.icon} {node.title}
-                        </strong>
-                        {showActivity && (
-                          <span className="studio-monitor-chip-activity">{visual.subtitle}</span>
-                        )}
-                        <span className="studio-monitor-chip-meta">{metaLabel}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            <MonitorDock open={monitorOpen} onToggle={() => setMonitorOpen(v => !v)}>
+              {monitorOpen && runtimeProjection.sortedMonitorNodes.map(({ node, visual }) => {
+                const isWaitingApproval = Boolean(visual.waitingApproval);
+                const dotColor =
+                  visual.status === "waiting" || isWaitingApproval
+                    ? "var(--amber)"
+                    : visual.status === "running"
+                      ? "var(--accent)"
+                      : visual.status === "failed"
+                        ? "var(--red)"
+                        : visual.status === "done"
+                          ? "var(--green)"
+                          : "var(--text-muted)";
+                const isSel = selected?.kind === "node" && selected.id === node.id;
+                const metaLabel =
+                  visual.status === "running" &&
+                  typeof visual.liveStepCount === "number" &&
+                  visual.liveStepCount > 0
+                    ? `${visual.liveStepCount}步 · ${visual.durationText || "运行中"}`
+                    : visual.queued
+                      ? "已排队"
+                      : visual.durationText || ({ idle: "待命", done: "已完成", failed: "失败", running: "运行中", waiting: "等待审批", rejected: "已拒绝", cancelled: "已取消" }[visual.status]);
+                const showActivity =
+                  Boolean(visual.subtitle) &&
+                  (visual.status === "running" ||
+                    visual.status === "waiting" ||
+                    visual.status === "failed" ||
+                    isWaitingApproval);
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    className={`studio-monitor-chip ${isSel ? "selected" : ""} ${isWaitingApproval ? "waiting-approval" : ""}`}
+                    title={visual.liveDetailTitle || visual.subtitle || node.title}
+                    onClick={() => focusCanvasNode(node.id)}
+                  >
+                    <span className="dot" style={{ background: dotColor }} />
+                    <strong>
+                      {node.icon} {node.title}
+                    </strong>
+                    {showActivity && (
+                      <span className="studio-monitor-chip-activity">{visual.subtitle}</span>
+                    )}
+                    <span className="studio-monitor-chip-meta">{metaLabel}</span>
+                  </button>
+                );
+              })}
+            </MonitorDock>
           )}
         </section>
 

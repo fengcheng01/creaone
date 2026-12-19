@@ -118,6 +118,35 @@ async function checkUI(width) {
     const toggle = $('.studio-topbar-actions button[aria-expanded]');
     if ((toggle.getAttribute('aria-expanded') === 'true') !== open) toggle.click();
     await sleep(380);
+    const strip = $('.studio-monitor-strip');
+    const paging = $('.studio-monitor-paging');
+    const overflow = strip.scrollWidth > strip.clientWidth + 1;
+    check(Boolean(paging) === overflow, '横滚提示未跟随可用宽度更新');
+    if (width <= 660 && open) {
+      check(overflow, '窄窗未覆盖节点溢出场景');
+      const [left, right] = paging.querySelectorAll('button');
+      check(left.disabled && !right.disabled, '起点方向状态错误');
+      const bounds = strip.getBoundingClientRect();
+      check(right.getBoundingClientRect().right <= bounds.right, '右箭头被详情遮挡');
+      const scrollToEnd = async button => {
+        for (let i = 0; !button.disabled && i < 10; i++) {
+          button.click();
+          await sleep(420);
+        }
+        check(button.disabled, '滚动到边界后未禁用对应箭头');
+      };
+      await scrollToEnd(right);
+      const last = $('.studio-monitor-chip:last-child').getBoundingClientRect();
+      check(last.left >= bounds.left && last.right <= bounds.right, '末节点仍被截断');
+      await scrollToEnd(left);
+      const first = $('.studio-monitor-chip:first-child').getBoundingClientRect();
+      check(first.left >= bounds.left && first.right <= bounds.right, '首节点仍被截断');
+      $('.studio-monitor-toggle').click();
+      await wait(() => !$('.studio-monitor-paging') && !$('.studio-monitor-strip'), '收起后仍有横滚提示');
+      $('.studio-monitor-toggle').click();
+      await wait(() => $('.studio-monitor-paging'), '重新展开后缺少横滚提示');
+    }
+    if (width === 1280 && !open) check(!paging, '宽屏仍显示多余的箭头');
     const fit = Array.from(document.querySelectorAll('.studio-canvas-controls button')).find(el => el.textContent.includes('适应视图'));
     fit.click();
     await sleep(200);
@@ -157,7 +186,7 @@ void app.whenReady().then(async () => {
     preload: resolve('electron/dist/electron/preload.cjs'), backgroundThrottling: false, contextIsolation: true, sandbox: true,
   } });
   await win.loadFile(resolve('renderer/dist/index.html'));
-  for (const [width, height] of [[634, 445], [1280, 800]]) {
+  for (const [width, height] of [[634, 445], [639, 454], [660, 454], [1280, 800]]) {
     win.setContentSize(width, height);
     console.log(await win.webContents.executeJavaScript('(' + checkUI.toString() + ')(' + width + ')'));
   }

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  APPROVAL_NOTIFICATION_KEY,
   DEFAULT_TASK_QUIET_HOURS,
   LEGACY_TASK_NOTIFICATION_KEY,
+  readApprovalNotificationEnabled,
   readTaskNotificationSettings,
   TASK_NOTIFICATION_COMPLETED_KEY,
   TASK_NOTIFICATION_FAILED_KEY,
@@ -22,6 +24,27 @@ function storage(initial = {}) {
     value(key) { return this.getItem(key); },
   };
 }
+
+test('未设置时三类系统通知默认开启，保存的关闭与勿扰偏好不被覆盖', () => {
+  const fresh = storage();
+  assert.equal(readApprovalNotificationEnabled(fresh), true);
+  assert.deepEqual(readTaskNotificationSettings(fresh), {
+    completed: true, failed: true, quietHours: DEFAULT_TASK_QUIET_HOURS, mutedSessionIds: [],
+  });
+
+  const saved = storage({
+    [APPROVAL_NOTIFICATION_KEY]: '0',
+    [TASK_NOTIFICATION_COMPLETED_KEY]: '0',
+    [TASK_NOTIFICATION_FAILED_KEY]: '0',
+    [TASK_NOTIFICATION_QUIET_ENABLED_KEY]: '1',
+    [TASK_NOTIFICATION_MUTED_SESSIONS_KEY]: '["s1"]',
+  });
+  assert.equal(readApprovalNotificationEnabled(saved), false);
+  assert.deepEqual(readTaskNotificationSettings(saved), {
+    completed: false, failed: false, quietHours: { ...DEFAULT_TASK_QUIET_HOURS, enabled: true },
+    mutedSessionIds: ['s1'],
+  });
+});
 
 test('旧版合并开关会迁移为成功与失败分别开启或关闭', () => {
   const legacyOn = storage({ [LEGACY_TASK_NOTIFICATION_KEY]: '1' });
@@ -44,9 +67,9 @@ test('新拆分键优先于旧版值，未设置的一类继续沿用旧版选�
     completed: false, failed: true, quietHours: DEFAULT_TASK_QUIET_HOURS, mutedSessionIds: [],
   });
   assert.deepEqual(readTaskNotificationSettings(storage({ [TASK_NOTIFICATION_FAILED_KEY]: '1' })),
-    { completed: false, failed: true, quietHours: DEFAULT_TASK_QUIET_HOURS, mutedSessionIds: [] });
+    { completed: true, failed: true, quietHours: DEFAULT_TASK_QUIET_HOURS, mutedSessionIds: [] });
   assert.deepEqual(readTaskNotificationSettings(storage({ [TASK_NOTIFICATION_COMPLETED_KEY]: 'other' })),
-    { completed: false, failed: false, quietHours: DEFAULT_TASK_QUIET_HOURS, mutedSessionIds: [] });
+    { completed: false, failed: true, quietHours: DEFAULT_TASK_QUIET_HOURS, mutedSessionIds: [] });
 });
 
 test('保存拆分后的偏好与勿扰时段并移除旧版键，存储异常时安全回退', () => {
@@ -70,6 +93,7 @@ test('保存拆分后的偏好与勿扰时段并移除旧版键，存储异常�
     setItem() { throw new Error('storage unavailable'); },
     removeItem() { throw new Error('storage unavailable'); },
   };
+  assert.equal(readApprovalNotificationEnabled(broken), false);
   assert.deepEqual(readTaskNotificationSettings(broken), {
     completed: false, failed: false, quietHours: DEFAULT_TASK_QUIET_HOURS, mutedSessionIds: [],
   });
