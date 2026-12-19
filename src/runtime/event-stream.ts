@@ -3,7 +3,10 @@ import type { Publish, StreamEvents } from '../shared/contract.ts';
 import { compactPayload } from '../storage/artifact-view.ts';
 
 type Frame = { id: number; turnId?: string; text: string; compactText?: string; bytes: number };
+type SessionBucket = { frames: Frame[]; bytes: number };
 const maxBufferedBytes = 2 * 1024 * 1024;
+const maxSessionBytes = 2 * 1024 * 1024;
+const maxSessionFrames = 128;
 const maxReplayBytes = 8 * 1024 * 1024;
 const maxReplayFrames = 512;
 
@@ -11,9 +14,38 @@ export class EventStreams {
   private readonly compactListeners = new WeakSet<ServerResponse>();
   private nextId = 0;
   private recentBytes = 0;
-  private readonly listeners = new Map<string, Set<ServerResponse>>();
+  private recentFrames = 0;
+  private readonly listeners = new Map<string, Map<ServerResponse, () => void>>();
   private readonly droppedThrough = new Map<string, number>();
-  private readonly recent: { sessionId: string; frame: Frame }[] = [];
+  private readonly buckets = new Map<string, SessionBucket>();
+
+  private evictOldest(sessionId: string, bucket: SessionBucket) {
+    const frame = bucket.frames.shift();
+    if (!frame) return;
+    bucket.bytes -= frame.bytes;
+    this.recentBytes -= frame.bytes;
+    this.recentFrames--;
+    this.droppedThrough.set(sessionId, frame.id);
+    if (!bucket.frames.length) this.buckets.delete(sessionId);
+  }
+
+  private evictGlobal() {
+    while (this.recentBytes > maxReplayBytes || this.recentFrames > maxReplayFrames) {
+      // 优先淘汰占用字节最大的会话桶，避免高频大帧会话挤出其余安静会话的重放缓冲。
+      let victimId: string | undefined;
+      let victimBucket: SessionBucket | undefined;
+      for (const [id, bucket] of this.buckets) {
+        if (!bucket.frames.length) continue;
+        if (!victimBucket || bucket.bytes > victimBucket.bytes ||
+            (bucket.bytes === victimBucket.bytes && bucket.frames.length > victimBucket.frames.length)) {
+          victimId = id;
+          victimBucket = bucket;
+        }
+      }
+      if (!victimId || !victimBucket) break;
+      this.evictOldest(victimId, victimBucket);
+    }
+  }
 
   readonly publish: Publish = (type, data, replayTurnId, eventId) => {
     if (!('sessionId' in data)) return;
@@ -24,14 +56,19 @@ export class EventStreams {
     const summary = compactPayload(type, data as Record<string, unknown>, eventId ?? ('eventId' in data ? data.eventId : undefined), json.length);
     const compactText = summary === data ? undefined : prefix + JSON.stringify(summary) + '\n\n';
     const bytes = Buffer.byteLength(text) + (compactText ? Buffer.byteLength(compactText) : 0);
-    this.recent.push({ sessionId: data.sessionId, frame: { id, text, compactText, bytes, turnId: 'turnId' in data ? data.turnId : replayTurnId } });
+    const bucket = this.buckets.get(data.sessionId) ?? { frames: [], bytes: 0 };
+    bucket.frames.push({ id, text, compactText, bytes, turnId: 'turnId' in data ? data.turnId : replayTurnId });
+    bucket.bytes += bytes;
+    this.buckets.set(data.sessionId, bucket);
     this.recentBytes += bytes;
-    while (this.recentBytes > maxReplayBytes || this.recent.length > maxReplayFrames) {
-      const { sessionId, frame } = this.recent.shift()!;
-      this.recentBytes -= frame.bytes;
-      this.droppedThrough.set(sessionId, frame.id);
+    this.recentFrames++;
+    while (bucket.bytes > maxSessionBytes || bucket.frames.length > maxSessionFrames) {
+      this.evictOldest(data.sessionId, bucket);
     }
-    for (const res of this.listeners.get(data.sessionId) ?? []) this.write(res, this.compactListeners.has(res) ? compactText ?? text : text);
+    this.evictGlobal();
+    for (const res of this.listeners.get(data.sessionId)?.keys() ?? []) {
+      this.write(res, this.compactListeners.has(res) ? compactText ?? text : text);
+    }
   };
 
   connect(sessionId: string, res: ServerResponse, after?: string, activeTurnId?: string, compact = false) {
@@ -41,21 +78,28 @@ export class EventStreams {
       'Connection': 'keep-alive', 'X-Accel-Buffering': 'no',
     });
     res.flushHeaders();
-    const list = this.listeners.get(sessionId) ?? new Set<ServerResponse>();
+    const list = this.listeners.get(sessionId) ?? new Map<ServerResponse, () => void>();
     this.listeners.set(sessionId, list);
-    list.add(res);
+    let detached = false;
     const detach = () => {
+      if (detached) return;
+      detached = true;
       clearInterval(timer);
+      res.off('close', detach);
+      res.off('error', detach);
       list.delete(res);
       if (!list.size && this.listeners.get(sessionId) === list) this.listeners.delete(sessionId);
     };
+    list.set(res, detach);
     const sendHeartbeat = (cursor?: number | '', replayGap = false) => {
       const data: StreamEvents['heartbeat'] = { ts: Date.now(), ...(replayGap && { replayGap }) };
       const id = cursor === undefined ? '' : 'id: ' + cursor + '\n';
       this.write(res, id + 'event: heartbeat\ndata: ' + JSON.stringify(data) + '\n\n');
     };
     const timer = setInterval(() => sendHeartbeat(), 15_000);
+    timer.unref?.();
     res.once('close', detach);
+    res.once('error', detach);
     const cursor = after && /^\d+$/u.test(after) ? Number(after) : undefined;
     const restarted = cursor !== undefined && cursor > this.nextId;
     const last = restarted ? undefined : cursor;
@@ -63,9 +107,10 @@ export class EventStreams {
       // 空 id 清除浏览器缓存的游标，允许重放新的运行时或缓冲区中剩余的事件。
       sendHeartbeat('', true);
     }
-    for (const { sessionId: owner, frame } of this.recent) {
-      if (owner !== sessionId) continue;
-      if (last !== undefined ? frame.id > last : activeTurnId && frame.turnId === activeTurnId) this.write(res, compact ? frame.compactText ?? frame.text : frame.text);
+    for (const frame of this.buckets.get(sessionId)?.frames ?? []) {
+      if (last !== undefined ? frame.id > last : activeTurnId && frame.turnId === activeTurnId) {
+        this.write(res, compact ? frame.compactText ?? frame.text : frame.text);
+      }
     }
     // 即使还没有会话事件，也建立续传游标以涵盖首次断线期间开始又结束的回合。
     sendHeartbeat(this.nextId);
@@ -75,22 +120,29 @@ export class EventStreams {
     this.droppedThrough.delete(sessionId);
     const sockets = this.listeners.get(sessionId);
     this.listeners.delete(sessionId);
-    for (const res of sockets ?? []) res.end();
-    for (let i = this.recent.length - 1; i >= 0; i--) {
-      if (this.recent[i].sessionId === sessionId) this.recentBytes -= this.recent.splice(i, 1)[0].frame.bytes;
+    for (const [res, detach] of sockets ?? []) {
+      detach();
+      res.end();
+    }
+    const bucket = this.buckets.get(sessionId);
+    if (bucket) {
+      this.recentBytes -= bucket.bytes;
+      this.recentFrames -= bucket.frames.length;
+      this.buckets.delete(sessionId);
     }
   }
 
   close() {
-    for (const id of this.listeners.keys()) this.forget(id);
-    this.recent.length = 0;
+    for (const id of [...this.listeners.keys()]) this.forget(id);
+    this.buckets.clear();
     this.recentBytes = 0;
+    this.recentFrames = 0;
     this.droppedThrough.clear();
   }
 
   private write(res: ServerResponse, text: string) {
     if (res.destroyed || res.writableEnded) return;
-    if (res.writableLength > maxBufferedBytes) res.destroy();
+    if (res.writableLength + Buffer.byteLength(text) > maxBufferedBytes) res.destroy();
     else res.write(text);
   }
 }

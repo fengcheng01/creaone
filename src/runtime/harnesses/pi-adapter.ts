@@ -44,7 +44,12 @@ async function rpc(executable: string, cwd: string, args: string[], env: NodeJS.
   const child = spawnCliProcess(executable, [...PI_RPC_ARGS, ...args], { cwd, env });
   const failed = () => new ApiError(50001, 'Pi RPC 已中断，请检查 Pi 版本、配置和会话后重试');
   const fail = () => child.stdout.destroy(failed());
-  const timer = setTimeout(fail, 20_000);
+  let timer = setTimeout(fail, 20_000);
+  let promptAccepted = false;
+  const resetIdleTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(fail, 15 * 60_000);
+  };
   const abort = () => child.stdout.destroy(signal.reason);
   const send: Send = frame => {
     signal.throwIfAborted();
@@ -73,7 +78,12 @@ async function rpc(executable: string, cwd: string, args: string[], env: NodeJS.
         if (event.type === 'response' && event.success !== true && !softFail?.(event.id)) {
           throw providerFailure(event.error, 'Pi 拒绝了请求，请检查登录状态与所选模型');
         }
-        if (event.type === 'response' && event.id === 'prompt') clearTimeout(timer);
+        if (event.type === 'response' && event.id === 'prompt') {
+          promptAccepted = true;
+          resetIdleTimer();
+        } else if (promptAccepted) {
+          resetIdleTimer();
+        }
         if (await handle(event, send)) return;
       }
       buffer = buffer.slice(offset);
@@ -369,7 +379,7 @@ export class PiAdapter implements HarnessAdapter {
           const text = (Array.isArray(message.content) ? message.content : [])
             .filter(block => block.type === 'text').map(block => string(block.text)).join('');
           if (!streamed && text) callbacks.emit('text_delta', { delta: text });
-          answered = streamed || Boolean(text.trim());
+          answered = answered || streamed || Boolean(text.trim());
           streamed = false;
           failure = message.stopReason === 'length'
             ? new ApiError(50001, 'Pi 模型达到输出长度限制，本轮回复不完整')

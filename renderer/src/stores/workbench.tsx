@@ -235,6 +235,69 @@ import { replayedGuidanceNotice, replayedGuidanceOriginalLost, type TurnInputAct
 
 export { projectEventsToChatEntries };
 
+const MAX_SESSION_EVENTS = 2000;
+const DELIVERY_EDIT_TOOLS = new Set([
+  "write_file",
+  "patch_file",
+  "office_export_spreadsheet",
+  "office_export_word"
+]);
+
+/** 仅保留 turnHarnessMap 与 deliveryCard 所需的精简元数据，丢弃大体积工具输出正文。 */
+function compactSessionEventForState(ev: SessionEventRecord): SessionEventRecord | null {
+  const p = (ev.payload ?? {}) as Record<string, unknown>;
+  if (ev.type === "turn_started") {
+    const turnId = typeof p.turnId === "string" ? p.turnId : "";
+    const harnessId = typeof p.harnessId === "string" ? p.harnessId.trim() : "";
+    if (!turnId || !harnessId) return null;
+    return { ...ev, payload: { turnId, harnessId } };
+  }
+  if (ev.type === "snapshot_created") {
+    const snapObj = p.snapshot && typeof p.snapshot === "object"
+      ? (p.snapshot as Record<string, unknown>)
+      : null;
+    const filePath = snapObj && typeof snapObj.filePath === "string" ? snapObj.filePath : "";
+    return { ...ev, payload: { snapshot: { filePath } } };
+  }
+  if (ev.type === "checkpoint_created") {
+    const cpObj = p.checkpoint && typeof p.checkpoint === "object"
+      ? (p.checkpoint as Record<string, unknown>)
+      : null;
+    const files = Array.isArray(cpObj?.files)
+      ? cpObj.files
+          .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
+          .map((f) => ({ filePath: typeof f.filePath === "string" ? f.filePath : "" }))
+          .filter((f) => Boolean(f.filePath))
+      : [];
+    return { ...ev, payload: { checkpoint: { files } } };
+  }
+  if (ev.type === "tool_result") {
+    const toolName = typeof p.toolName === "string" ? p.toolName : "";
+    if (toolName === "run_project_action") {
+      return { ...ev, payload: { toolName, ok: Boolean(p.ok), output: p.output } };
+    }
+    if (Boolean(p.ok) && DELIVERY_EDIT_TOOLS.has(toolName)) {
+      const outObj = p.output && typeof p.output === "object"
+        ? (p.output as Record<string, unknown>)
+        : null;
+      const path = outObj && typeof outObj.path === "string" ? outObj.path : "";
+      return { ...ev, payload: { toolName, ok: true, output: path ? { path } : undefined } };
+    }
+    return null;
+  }
+  return null;
+}
+
+function appendCompactSessionEvent(
+  prev: SessionEventRecord[],
+  incoming: SessionEventRecord
+): SessionEventRecord[] {
+  const compact = compactSessionEventForState(incoming);
+  if (!compact) return prev;
+  const next = [...prev, compact];
+  return next.length > MAX_SESSION_EVENTS ? next.slice(-MAX_SESSION_EVENTS) : next;
+}
+
 function skippedRevertToast(skipped: NonNullable<RevertSnapshotResult["skippedFiles"]>) {
   const count = (reason: "unowned" | "unverified" | "changed" | "conflict") =>
     skipped.filter(item => item.reason === reason).length;
@@ -1665,7 +1728,12 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setPendingApprovals(currentApprovals);
         setResolvingApprovalIds({});
       }
-      setSessionEvents(events);
+      setSessionEvents(
+        events
+          .map(compactSessionEventForState)
+          .filter((ev): ev is SessionEventRecord => ev !== null)
+          .slice(-MAX_SESSION_EVENTS)
+      );
       setSnapshots(snaps);
       setCheckpoints(cps);
       setSessionTasks(tasks);
@@ -2039,18 +2107,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (activeSessionIdRef.current !== p.sessionId) return;
         setSessionEvents((prev) => {
           const nextSeq = prev.reduce((max, item) => Math.max(max, item.seq), 0) + 1;
-          return [
-            ...prev,
-            {
-              id: `sse-cp-${p.checkpoint.id}-${nextSeq}`,
-              sessionId: p.sessionId,
-              seq: nextSeq,
-              role: "tool",
-              type: "checkpoint_created",
-              payload: p as unknown as Record<string, unknown>,
-              createdAt: p.checkpoint.createdAt || new Date().toISOString()
-            }
-          ];
+          return appendCompactSessionEvent(prev, {
+            id: `sse-cp-${p.checkpoint.id}-${nextSeq}`,
+            sessionId: p.sessionId,
+            seq: nextSeq,
+            role: "tool",
+            type: "checkpoint_created",
+            payload: p as unknown as Record<string, unknown>,
+            createdAt: p.checkpoint.createdAt || new Date().toISOString()
+          });
         });
         setCheckpoints((prev) => {
           const idx = prev.findIndex((c) => c.id === p.checkpoint.id);
@@ -2110,21 +2175,24 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       },
       onToolResult: (p) => {
         if (activeSessionIdRef.current !== sid) return;
-        setSessionEvents((prev) => {
-          const nextSeq = (prev.reduce((max, item) => Math.max(max, item.seq), 0)) + 1;
-          return [
-            ...prev,
-            {
+        const toolResultPayload = p as unknown as Record<string, unknown>;
+        if (
+          p.toolName === "run_project_action" ||
+          (Boolean(p.ok) && DELIVERY_EDIT_TOOLS.has(p.toolName))
+        ) {
+          setSessionEvents((prev) => {
+            const nextSeq = (prev.reduce((max, item) => Math.max(max, item.seq), 0)) + 1;
+            return appendCompactSessionEvent(prev, {
               id: `sse-tr-${p.callId}-${nextSeq}`,
               sessionId: p.sessionId,
               seq: nextSeq,
               role: "tool",
               type: "tool_result",
-              payload: p as unknown as Record<string, unknown>,
+              payload: toolResultPayload,
               createdAt: new Date().toISOString()
-            }
-          ];
-        });
+            });
+          });
+        }
         if (p.toolName === "mcp_upsert" && p.ok) {
           void apiClient
             .listMcpServers()
@@ -2229,18 +2297,15 @@ export const WorkbenchProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (activeSessionIdRef.current !== sid) return;
         setSessionEvents((prev) => {
           const nextSeq = (prev.reduce((max, item) => Math.max(max, item.seq), 0)) + 1;
-          return [
-            ...prev,
-            {
-              id: `sse-snap-${p.snapshot.id}-${nextSeq}`,
-              sessionId: p.sessionId,
-              seq: nextSeq,
-              role: "tool",
-              type: "snapshot_created",
-              payload: p as unknown as Record<string, unknown>,
-              createdAt: new Date().toISOString()
-            }
-          ];
+          return appendCompactSessionEvent(prev, {
+            id: `sse-snap-${p.snapshot.id}-${nextSeq}`,
+            sessionId: p.sessionId,
+            seq: nextSeq,
+            role: "tool",
+            type: "snapshot_created",
+            payload: p as unknown as Record<string, unknown>,
+            createdAt: new Date().toISOString()
+          });
         });
         // 乐观插入并拉取最新快照表保证完整哈希与状态
         setSnapshots((prev) => {

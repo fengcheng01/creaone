@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -72,4 +72,28 @@ test('附件上传、预览授权、跨会话隔离、重启与删除', async t 
   assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from(png, 'base64'));
   assert.equal((await api('/sessions/' + first, 'DELETE')).code, 0);
   assert.equal(existsSync(join(home, 'attachments', first)), false);
+});
+
+test('单个损坏元数据 JSON 不阻断会话附件列表与新上传', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-attachments-corrupt-'));
+  const host = createKeychain();
+  const runtime = await startRuntime({ host, home });
+  t.after(async () => {
+    await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const api = async (path, method = 'GET', data) => (await fetch(runtime.config.baseUrl + path, {
+    method, headers: {
+      Authorization: 'Bearer ' + runtime.config.token,
+      'Content-Type': 'application/json',
+    },
+    body: data === undefined ? undefined : JSON.stringify(data),
+    signal: AbortSignal.timeout(10_000),
+  })).json();
+  const sessionId = (await api('/sessions', 'POST', { workspaceId: 'personal' })).data.id;
+  const uploaded = await api('/sessions/' + sessionId + '/attachments', 'POST', payload('ok.txt', 'aGVsbG8='));
+  assert.equal(uploaded.code, 0);
+  writeFileSync(join(home, 'attachments', sessionId, '000000000000000000000000.json'), '{broken json');
+  const uploadedAgain = await api('/sessions/' + sessionId + '/attachments', 'POST', payload('ok2.txt', 'd29ybGQ='));
+  assert.equal(uploadedAgain.code, 0);
 });

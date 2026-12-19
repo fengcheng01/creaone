@@ -807,6 +807,7 @@ export class CodexAdapter implements HarnessAdapter {
         throw new ApiError(40001, 'Codex 需要 OpenAI Responses 协议连接');
       }
       if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
+      if (request.externalSessionId) await this.retireConnections('', false, request.signal);
       const env: NodeJS.ProcessEnv = { ...process.env, CREAONE_MODEL_TOKEN: request.modelRoute.token };
       for (const name of ['OPENAI_API_KEY', 'CODEX_API_KEY']) delete env[name];
       const connection = new CodexConnection(this.spawn(request.executablePath, { env }));
@@ -821,6 +822,7 @@ export class CodexAdapter implements HarnessAdapter {
     }
     if (request.mcpServers?.[ORCHESTRATOR_MCP_NAME] || (request.depth ?? 0) > 0) {
       if (this.stopped) throw new ApiError(40301, 'Codex 引擎已关闭');
+      if (request.externalSessionId) await this.retireConnections('', false, request.signal);
       // 已加载的线程续接时可能沿用旧 MCP 配置。进程随本轮结束，避免复用旧令牌。
       const connection = new CodexConnection(this.spawn(request.executablePath));
       this.isolated.add(connection);

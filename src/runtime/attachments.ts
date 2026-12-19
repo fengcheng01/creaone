@@ -281,9 +281,17 @@ export class AttachmentStore {
 
   listSession(sessionId: string): AttachmentMeta[] {
     const directory = this.directory(sessionId);
-    return directory ? readdirSync(directory)
-      .filter(name => /^[a-f0-9]{24}\.json$/u.test(name))
-      .map(name => this.readMeta(sessionId, name.slice(0, -5))) : [];
+    if (!directory) return [];
+    const items: AttachmentMeta[] = [];
+    for (const name of readdirSync(directory)) {
+      if (!/^[a-f0-9]{24}\.json$/u.test(name)) continue;
+      try {
+        items.push(this.readMeta(sessionId, name.slice(0, -5)));
+      } catch {
+        // 单个元数据文件损坏时跳过，避免阻断整会话其他附件读取与新上传。
+      }
+    }
+    return items;
   }
 
   removeSession(sessionId: string): void {

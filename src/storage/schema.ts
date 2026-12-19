@@ -20,6 +20,7 @@ const schema = /* sql */ `
     summary_text TEXT, updated_at TEXT NOT NULL,
     compacted_before_seq INTEGER NOT NULL DEFAULT 0, stats_json TEXT NOT NULL DEFAULT '{}'
   );
+  CREATE INDEX IF NOT EXISTS sessions_workspace ON sessions(workspace_id, updated_at DESC);
   CREATE TABLE IF NOT EXISTS task_usage (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     turn_id TEXT NOT NULL, usage_json TEXT NOT NULL, PRIMARY KEY(session_id, turn_id)
@@ -182,6 +183,7 @@ const schema = /* sql */ `
     event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
     session_id TEXT NOT NULL, signature BLOB, sample TEXT, segments TEXT, raw_start INTEGER, raw_bytes INTEGER
   );
+  CREATE INDEX IF NOT EXISTS log_search_session ON log_search(session_id);
   CREATE TRIGGER IF NOT EXISTS queue_large_log AFTER INSERT ON events
   WHEN new.type='tool_result' AND octet_length(new.payload_json)>=${logThreshold}
   BEGIN INSERT INTO log_search(event_id,session_id) VALUES(new.id,new.session_id); END;
@@ -244,6 +246,7 @@ const schema = /* sql */ `
     diff_text TEXT NOT NULL, reverted INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, after_mode INTEGER
   );
   CREATE INDEX IF NOT EXISTS snapshots_session ON file_snapshots(session_id, turn_id);
+  CREATE INDEX IF NOT EXISTS file_snapshots_file_path ON file_snapshots(file_path);
   CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY, scope TEXT NOT NULL, workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
     title TEXT NOT NULL, content TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
@@ -284,6 +287,7 @@ const schema = /* sql */ `
     graph_snapshot_json TEXT, runtime_visual_json TEXT,
     revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS workflow_runs_session_turn ON workflow_runs(session_id, turn_id);
   CREATE TABLE IF NOT EXISTS workflow_chat_deliveries (
     run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
     attempt_id TEXT NOT NULL,
@@ -328,6 +332,7 @@ const schema = /* sql */ `
     updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS dag_workflow_runs_session ON dag_workflow_runs(session_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS dag_workflow_runs_session_turn ON dag_workflow_runs(session_id, turn_id);
   CREATE INDEX IF NOT EXISTS dag_workflow_runs_active_status ON dag_workflow_runs(status, updated_at);
   CREATE TABLE IF NOT EXISTS dag_trigger_claims (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -432,6 +437,7 @@ const schema = /* sql */ `
     UNIQUE(session_id,origin)
   );
   CREATE INDEX IF NOT EXISTS file_moves_target ON file_moves(session_id,destination);
+  CREATE INDEX IF NOT EXISTS file_moves_destination ON file_moves(destination);
   CREATE TABLE IF NOT EXISTS file_source_progress (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE, seq INTEGER NOT NULL
   );
@@ -550,12 +556,12 @@ function addMissingColumns(db: DatabaseSync, table: string, definitions: Record<
 }
 
 function removeImportedClaudeTaskNotifications(db: DatabaseSync): void {
-  const candidates = db.prepare(`SELECT id,session_id AS sessionId,payload_json AS payloadJson
-    FROM events
-    WHERE type IN ('user_message','assistant_message')
-      AND json_valid(payload_json)
-      AND json_extract(payload_json,'$.imported')=1
-      AND json_extract(payload_json,'$.importSource.harnessId')='claude-code'`).all() as Array<{
+  // 从 external_session_messages 反查关联事件，避免每次冷启动全表扫描 events 并解析无关 JSON。
+  const candidates = db.prepare(`SELECT DISTINCT e.id, e.session_id AS sessionId, e.payload_json AS payloadJson
+    FROM external_session_messages m
+    JOIN events e ON e.id = m.event_id
+    WHERE m.origin='imported' AND m.event_id IS NOT NULL
+      AND e.type IN ('user_message','assistant_message')`).all() as Array<{
       id: string; sessionId: string; payloadJson: string;
     }>;
   const linkedRows = db.prepare(`SELECT role,origin,content

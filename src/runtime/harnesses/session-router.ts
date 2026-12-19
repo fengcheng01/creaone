@@ -219,7 +219,7 @@ export class SessionRouter {
     // 受理不等于送达：送达前不写入对话记录，避免界面显示一条模型没有看到的补充。
     void result.settled.then(outcome => {
       if (outcome === 'delivered') record();
-    });
+    }).catch(() => {});
     return result;
   }
 
@@ -1070,7 +1070,7 @@ export class SessionRouter {
       try {
         await after();
       } catch (error) {
-        failure = this.errorPayload(error);
+        failure ??= this.errorPayload(error);
       }
       for (const finish of watched.values()) {
         try {

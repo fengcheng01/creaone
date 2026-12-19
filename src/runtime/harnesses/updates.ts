@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, sep } from 'node:path';
 import { agentCliEnvironment, resolveCliExecutable, runProcess } from '../../platform/process.ts';
@@ -143,15 +144,28 @@ export async function upgradeHarness(h: HarnessInfo, signal: AbortSignal, reprob
   if (plan.method === 'npm') {
     const prefix = await runProcess(executable, ['prefix', '-g'], homedir(), signal, 10_000,
       agentCliEnvironment(process.env));
-    const root = prefix.stdout.trim();
+    const root = prefix.stdout.split(/\r?\n/u).map(line => line.trim()).filter(Boolean).at(-1) ?? '';
     const expected = join(root, process.platform === 'win32' ? '' : 'lib', 'node_modules', info.packageName!);
     const binName = h.command || (h.id === 'claude-code' ? 'claude' : h.id);
-    const matches = process.platform === 'win32'
-      ? h.executablePath.toLowerCase() === join(root, binName + '.cmd').toLowerCase()
-      : h.executablePath.startsWith(expected + sep);
+    let matches = false;
+    if (process.platform === 'win32') {
+      matches = h.executablePath.toLowerCase() === join(root, binName + '.cmd').toLowerCase();
+    } else {
+      matches = h.executablePath.startsWith(expected + sep);
+      if (!matches && root) {
+        try {
+          const realExecutable = realpathSync.native(h.executablePath);
+          const realExpected = realpathSync.native(expected);
+          matches = realExecutable.startsWith(realExpected + sep);
+        } catch {
+          matches = false;
+        }
+      }
+    }
     if (prefix.exitCode !== 0 || !root || !matches) throw new ApiError(40001, '当前 npm 全局目录与 Agent 安装位置不一致，请使用原安装渠道');
   }
-  const result = await runProcess(executable, args, homedir(), signal, 5 * 60_000,
+  const execArgs = plan.method === 'npm' ? [...args, '--ignore-scripts'] : args;
+  const result = await runProcess(executable, execArgs, homedir(), signal, 5 * 60_000,
     agentCliEnvironment(process.env), { outputPolicy: 'head_tail' });
   const output = (result.combinedOutput || result.stdout || result.stderr).trim().slice(-800);
   if (result.timedOut || result.exitCode !== 0) {

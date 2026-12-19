@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import JSZip from 'jszip';
 import { createKeychain } from '../electron/keychain.ts';
+import { estimateTokens } from '../common/token-estimate.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { memoryBrowser, screenshot } from '../test/fixtures/browser-bridge.mjs';
 import { fakeMagpieModels, fakeSummary, startFakeModel, writeToolCalls } from '../test/fixtures/fake-model.mjs';
@@ -518,7 +519,7 @@ export async function verifySmoke() {
     const compacted = await api('/sessions/' + id + '/compact', 'POST');
     assert.deepEqual(compacted, {
       sessionId: id, summaryText: fakeSummary, compactedBeforeSeq: beforeCompact.at(-1).seq, compactedCount: 2,
-      stats: { ...stats, lastContextTokens: Math.ceil(fakeSummary.length / 2) },
+      stats: { ...stats, lastContextTokens: estimateTokens(fakeSummary) },
     });
     assert.equal(fake.contexts.at(-1).model, 'utility');
     assert.deepEqual((await api('/sessions?workspaceId=' + workspace.id))[0].stats, compacted.stats);

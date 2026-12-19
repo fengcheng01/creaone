@@ -89,7 +89,36 @@ const defaultFetcher: UpdateFetcher = async (url, init) => {
       current = next;
       continue;
     }
-    return { ok: response.ok, status: response.status, url: current.href, text: () => response.text() };
+    return {
+      ok: response.ok, status: response.status, url: current.href,
+      text: async () => {
+        if (!response.body) return response.text();
+        const reader = response.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        let finished = false;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) {
+              finished = true;
+              break;
+            }
+            if (!value) continue;
+            total += value.byteLength;
+            if (total > maxManifestBytes) {
+              await reader.cancel().catch(() => {});
+              throw new ApiError(50201, '更新清单过大');
+            }
+            chunks.push(value);
+          }
+          return Buffer.concat(chunks, total).toString('utf8');
+        } finally {
+          if (!finished) await reader.cancel().catch(() => {});
+          reader.releaseLock();
+        }
+      },
+    };
   }
   throw new Error('更新源重定向次数过多');
 };

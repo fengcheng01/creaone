@@ -1,7 +1,7 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { isLoopbackHostHeader, isLoopbackOrUnspecifiedHost } from '../platform/loopback.ts';
+import { isLoopbackHostHeader, isLoopbackOrUnspecifiedHost, listenLoopback } from '../platform/loopback.ts';
 import type { AgentModelAuthMode, AgentModelProtocol, ModelCheckErrorKind } from '../shared/contract.ts';
 import {
   anthropicSseFromChatResponse, anthropicToChatCompletionRequest, BoundedChatReasoningCache,
@@ -145,7 +145,8 @@ export function relayFailureKind(code: string): ModelCheckErrorKind | undefined 
 }
 
 function sameToken(left: string, expected: Buffer) {
-  const actual = Buffer.from(left || '');
+  if (!left) return false;
+  const actual = createHash('sha256').update(left).digest();
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
@@ -438,7 +439,7 @@ async function forward(grant: Grant, request: IncomingMessage, response: ServerR
       ? '模型请求超过本机转发大小上限' : '无法读取模型请求');
     return;
   }
-  if (body.length && (request.method === 'POST' || request.method === 'PUT')) {
+  if (request.method === 'POST' || request.method === 'PUT') {
     try {
       const parsed = JSON.parse(body.toString('utf8')) as Record<string, unknown>;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || typeof parsed.model !== 'string') {
@@ -548,13 +549,7 @@ export async function startLocalModelRelay(): Promise<LocalModelRelay> {
   });
   server.requestTimeout = 0;
   server.headersTimeout = 30_000;
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.off('error', reject);
-      resolve();
-    });
-  });
+  await listenLoopback(server);
   listeningPort = (server.address() as AddressInfo).port;
   baseUrl = `http://127.0.0.1:${listeningPort}`;
   const cleanup = setInterval(() => {
@@ -585,10 +580,8 @@ export async function startLocalModelRelay(): Promise<LocalModelRelay> {
         ...input, upstreamProtocol,
         lease, expiresAt, generationRequests: 0, countRequests: 0, activeRequests: 0, controllers: new Set(),
         reasoningCache: new BoundedChatReasoningCache(),
-        tokenHash: Buffer.from(randomUUID()), // replaced immediately below so the raw token is never retained
+        tokenHash: createHash('sha256').update(token).digest(),
       });
-      const grant = grants.get(id)!;
-      grant.tokenHash = Buffer.from(token);
       return lease;
     },
     revoke(id) {

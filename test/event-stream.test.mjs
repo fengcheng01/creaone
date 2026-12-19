@@ -84,10 +84,26 @@ test('游标超出缓冲范围时通知客户端补拉已落库事件', () => {
   }
   const [gap, first] = replay(streams, '2');
   assert.match(gap, /^id: \nevent: heartbeat\ndata:.*"replayGap":true/u);
-  assert.match(first, /^id: 9\nevent: text_delta/u);
+  assert.match(first, /^id: 393\nevent: text_delta/u);
   const [reset, active] = replay(streams, '9999', 't');
   assert.match(reset, /"replayGap":true/u);
-  assert.match(active, /^id: 9\nevent: text_delta/u);
+  assert.match(active, /^id: 393\nevent: text_delta/u);
+});
+
+test('按会话分桶隔离：高频会话刷屏不会挤出安静会话的重放缓冲', () => {
+  const streams = new EventStreams();
+  streams.publish('text_delta', { sessionId: 'quiet', turnId: 'q1', delta: '保留消息' });
+  for (let i = 0; i < 200; i++) {
+    streams.publish('text_delta', { sessionId: 'noisy', turnId: 'n1', delta: '刷屏-' + i });
+  }
+  const frames = [];
+  const response = Object.assign(new EventEmitter(), {
+    writeHead() {}, flushHeaders() {}, write(frame) { frames.push(frame); },
+  });
+  streams.connect('quiet', response, '0');
+  response.emit('close');
+  assert.match(frames[0], /^id: 1\nevent: text_delta/u);
+  assert.match(frames[0], /保留消息/u);
 });
 
 test('会话 SSE 路由以 after 补发离线事件，优先使用 Last-Event-ID 请求头', async t => {

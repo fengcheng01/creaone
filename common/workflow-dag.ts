@@ -247,12 +247,20 @@ export function validateDagStructure<
         issues.push({ code: 'assignment_self', nodeId: node.id, message: `${node.title} 不能给自己分配任务` });
         continue;
       }
-      if (!nodes.has(targetId)) {
+      const targetNode = nodes.get(targetId);
+      if (!targetNode) {
         issues.push({ code: 'assignment_unknown', nodeId: node.id, message: `${node.title} 的分配目标 ${targetId} 不存在` });
         continue;
       }
+      if (targetNode.kind !== 'agent') {
+        issues.push({
+          code: 'assignment_target_kind', nodeId: node.id,
+          message: `${node.title} 只能给 Agent 节点分配任务，不能指向 ${targetNode.title}`,
+        });
+        continue;
+      }
       if (assignmentOwners.has(targetId)) {
-        issues.push({ code: 'assignment_duplicate', nodeId: node.id, message: `${nodes.get(targetId)!.title} 同时被两个规划节点分配任务` });
+        issues.push({ code: 'assignment_duplicate', nodeId: node.id, message: `${targetNode.title} 同时被两个规划节点分配任务` });
       } else assignmentOwners.set(targetId, node.id);
       if (!descendantReachable(targetId, node.id, outgoing, nodes)) {
         issues.push({

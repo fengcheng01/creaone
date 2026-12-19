@@ -152,9 +152,13 @@ function send(res: ServerResponse, data: unknown, error?: ApiError, status = err
 async function readBody<T extends z.ZodType>(req: IncomingMessage, schema: T, limit = maxBodyBytes): Promise<z.output<T>> {
   let total = 0;
   const chunks: Buffer[] = [];
-  // 超限时排空并丢弃剩余字节，保留返回结构化错误的连接。
+  // 适度超限时排空并丢弃剩余字节以返回结构化错误；超过 2 倍上限直接断开避免无限排空。
   for await (const chunk of req as AsyncIterable<Buffer>) {
     total += chunk.length;
+    if (total > limit * 2) {
+      req.destroy();
+      throw new ApiError(40001, '请求体过大');
+    }
     if (total <= limit) chunks.push(chunk);
   }
   if (total > limit) throw new ApiError(40001, '请求体过大');
@@ -2114,7 +2118,7 @@ export async function startRuntime({
 
   const requests = new Set<Promise<void>>();
   const server = createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (req, res) => {
-    const mutating = req.method !== 'GET' && req.method !== 'OPTIONS';
+    const mutating = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
     if (mutating) mutations++;
     const task = route(req, res).catch(error => {
       if (res.headersSent) res.destroy();

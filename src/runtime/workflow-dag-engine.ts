@@ -432,6 +432,16 @@ export class DagWorkflowEngine {
     return rows.map(row => this.rowToRun(row));
   }
 
+  /** 仅查询仍处于活跃/排队状态的运行，避免全量反序列化历史终态记录。 */
+  private activeRuns(sessionId?: string) {
+    const rows = sessionId
+      ? this.store.all<RunRow>(`SELECT ${runColumns} FROM dag_workflow_runs
+          WHERE session_id=? AND status IN ('queued','running','awaiting_approval') ORDER BY updated_at DESC`, sessionId)
+      : this.store.all<RunRow>(`SELECT ${runColumns} FROM dag_workflow_runs
+          WHERE status IN ('queued','running','awaiting_approval') ORDER BY updated_at DESC`);
+    return rows.map(row => this.rowToRun(row));
+  }
+
   run(id: string) {
     const row = this.store.get<RunRow>(`SELECT ${runColumns} FROM dag_workflow_runs WHERE id=?`, id);
     if (!row) throw new ApiError(40401, '自由编排运行不存在');
@@ -469,10 +479,18 @@ export class DagWorkflowEngine {
   }
 
   private save(run: DagWorkflowRun, notify = true) {
-    run.revision++;
-    run.updatedAt = now();
-    this.store.run(`UPDATE dag_workflow_runs SET status=?,state_json=?,error=?,revision=?,updated_at=? WHERE id=?`,
-      run.status, JSON.stringify(run.state), run.error ?? null, run.revision, run.updatedAt, run.id);
+    const expectedRevision = run.revision;
+    const nextRevision = expectedRevision + 1;
+    const updatedAt = now();
+    const result = this.store.run(
+      `UPDATE dag_workflow_runs SET status=?,state_json=?,error=?,revision=?,updated_at=? WHERE id=? AND revision=?`,
+      run.status, JSON.stringify(run.state), run.error ?? null, nextRevision, updatedAt, run.id, expectedRevision,
+    );
+    if (Number(result.changes) !== 1) {
+      throw new ApiError(40901, '自由编排运行状态已变化，请刷新后重试');
+    }
+    run.revision = nextRevision;
+    run.updatedAt = updatedAt;
     if (notify) this.publishRun(run);
     return run;
   }
@@ -718,7 +736,7 @@ export class DagWorkflowEngine {
   }
 
   usesHarness(id: string) {
-    return this.runs().some(run => ['running', 'awaiting_approval'].includes(run.status) &&
+    return this.activeRuns().some(run => ['running', 'awaiting_approval'].includes(run.status) &&
       run.workflow.nodes.some(node => node.kind === 'agent' && node.harnessId === id));
   }
 
@@ -1864,14 +1882,14 @@ export class DagWorkflowEngine {
   }
 
   async abortSessionRuns(sessionId: string) {
-    const active = this.runs(sessionId).filter(run => ['running', 'awaiting_approval', 'queued'].includes(run.status));
+    const active = this.activeRuns(sessionId);
     await Promise.all(active.map(run => this.abort(run.id)));
   }
 
   /** 重启时不在未知写入状态下自动重派。恢复接口核对证据后才应重新调用 retry。 */
   recoverInterrupted() {
     let paused = 0;
-    for (const run of this.runs()) {
+    for (const run of this.activeRuns()) {
       if (!['running', 'awaiting_approval'].includes(run.status)) continue;
       let blockedNonApproval = false;
       for (const node of run.workflow.nodes) {

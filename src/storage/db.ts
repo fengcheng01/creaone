@@ -2198,13 +2198,15 @@ export class Store extends DatabaseConnection {
    * 判断该运行尝试是否已经写入过聊天总结。
    * 旧版报告没有 attempt 标识，按运行 ID 或 turnId 识别，避免升级后的补偿重复插入。
    */
-  hasWorkflowChatDeliveryEvent(runId: string, attemptId: string, turnId: string) {
+  hasWorkflowChatDeliveryEvent(runId: string, attemptId: string, turnId: string, sessionId?: string) {
+    const scope = sessionId ? 'session_id=? AND ' : '';
+    const params = sessionId ? [sessionId, runId, attemptId, turnId] : [runId, attemptId, turnId];
     return Boolean(this.get(`SELECT 1 AS found FROM events
-      WHERE type='assistant_message' AND json_valid(payload_json) AND (
+      WHERE ${scope}type='assistant_message' AND json_valid(payload_json) AND (
         (json_extract(payload_json,'$.workflowRunId')=?
           AND (json_extract(payload_json,'$.workflowAttemptId')=? OR json_extract(payload_json,'$.workflowAttemptId') IS NULL))
         OR (json_extract(payload_json,'$.turnId')=? AND json_extract(payload_json,'$.workflowAttemptId') IS NULL)
-      ) LIMIT 1`, runId, attemptId, turnId));
+      ) LIMIT 1`, ...params));
   }
 
   markWorkflowChatDeliveryDelivered(runId: string, attemptId: string) {
@@ -2232,6 +2234,7 @@ export class Store extends DatabaseConnection {
       turnUsage?: string; workflowUsage?: string;
       aborted: number; interrupted: number; limited: number; workflowId: string | null;
       workflowAt: string | null; workflowStatus: WorkflowRunStatus | null; workflowTurn: string | null;
+      dagId: string | null; dagAt: string | null; dagStatus: string | null; dagTurn: string | null; dagError: string | null;
       queueCount: number | null; queueRevision: number | null; queuePausedReason: string | null;
       queueWorkflowCount: number; workflowInterrupted: number; activeWorkers: number; recoveryCount: number; updatedAt: string;
     };
@@ -2241,6 +2244,7 @@ export class Store extends DatabaseConnection {
         e.payload_json ->> 'interrupted' AS interrupted, e.payload_json ->> 'stepLimitReached' AS limited,
         w.id AS workflowId, w.updated_at AS workflowAt, w.status AS workflowStatus, w.turn_id AS workflowTurn,
         w.round AS round, w.error_message AS workflowMessage, e.payload_json ->> 'message' AS message,
+        d.id AS dagId, d.updated_at AS dagAt, d.status AS dagStatus, d.turn_id AS dagTurn, d.error AS dagError,
         ${activeElapsed ? 'tu.usage_json AS turnUsage, wu.usage_json AS workflowUsage,' : ''}
         w.error_message = ? AS workflowInterrupted, q.item_count AS queueCount, q.revision AS queueRevision,
         q.paused AS queuePausedReason, q.workflow_count AS queueWorkflowCount,
@@ -2252,21 +2256,34 @@ export class Store extends DatabaseConnection {
         AND type IN ('turn_started','turn_completed','turn_error') ORDER BY seq DESC LIMIT 1)
       LEFT JOIN workflow_runs w ON w.id=(SELECT id FROM workflow_runs WHERE session_id=s.id
         ORDER BY updated_at DESC,rowid DESC LIMIT 1)
+      LEFT JOIN dag_workflow_runs d ON d.id=(SELECT id FROM dag_workflow_runs WHERE session_id=s.id
+        ORDER BY updated_at DESC,rowid DESC LIMIT 1)
       ${activeElapsed ? `LEFT JOIN task_usage tu ON tu.session_id=s.id AND tu.turn_id=(e.payload_json ->> 'turnId')
       LEFT JOIN task_usage wu ON wu.session_id=s.id AND wu.turn_id=w.turn_id` : ''}
       ORDER BY s.updated_at DESC`, interruptedWorkflow);
     const result: SessionActivity[] = [];
     for (const row of rows) {
-      const { sessionId, activeWorkers, eventType, workflowStatus } = row;
+      const { sessionId, activeWorkers, eventType, workflowStatus, dagStatus } = row;
       const approvalIds = approvals.get(sessionId) ?? [];
       const workflowActive = activeWorkflowStatuses.some(status => status === workflowStatus);
+      const dagActive = dagStatus === 'running' || dagStatus === 'awaiting_approval';
       const workflow = row.workflowId && (workflowActive || row.workflowTurn === row.turnId || !row.eventAt ||
         (row.workflowAt && row.workflowAt > row.eventAt && eventType !== 'turn_started'));
+      const dag = Boolean(row.dagId && !workflowActive && (
+        dagActive || (
+          !workflow && (row.dagTurn === row.turnId || !row.eventAt ||
+            (row.dagAt && row.dagAt > row.eventAt && eventType !== 'turn_started'))
+        ) || (
+          workflow && row.dagAt && row.workflowAt && row.dagAt > row.workflowAt && eventType !== 'turn_started'
+        )
+      ));
       let status: SessionActivity['status'];
-      if (approvalIds.length || workflowStatus === 'awaiting_approval') status = 'pending';
-      else if (activeWorkers || workflowActive) status = 'running';
+      if (approvalIds.length || workflowStatus === 'awaiting_approval' || dagStatus === 'awaiting_approval') status = 'pending';
+      else if (activeWorkers || workflowActive || dagStatus === 'running') status = 'running';
       else if (row.recoveryCount && eventType !== 'turn_started') status = 'interrupted';
-      else if (workflow) {
+      else if (dag) {
+        status = dagStatus === 'cancelled' ? 'cancelled' : dagStatus === 'completed' ? 'completed' : 'failed';
+      } else if (workflow) {
         status = workflowStatus === 'cancelled' ? (row.workflowInterrupted ? 'interrupted' : 'cancelled')
           : workflowStatus === 'completed' ? 'completed' : 'failed';
       } else if (eventType === 'turn_started') status = 'running';
@@ -2275,8 +2292,8 @@ export class Store extends DatabaseConnection {
       else if (row.queueCount) status = 'paused';
       else continue;
       if (row.queuePausedReason && status === 'completed') status = 'paused';
-      const turnId = workflow ? row.workflowTurn : row.turnId;
-      const json = workflow ? row.workflowUsage : row.turnUsage;
+      const turnId = dag ? row.dagTurn : workflow ? row.workflowTurn : row.turnId;
+      const json = dag ? undefined : workflow ? row.workflowUsage : row.turnUsage;
       let usage: SessionActivity['usage'];
       if (json && turnId && activeElapsed) {
         const { calls, inputTokens, outputTokens, elapsedMs, partialCalls, tokenLimit, timeLimitMs } = JSON.parse(json);
@@ -2284,8 +2301,9 @@ export class Store extends DatabaseConnection {
           elapsedMs: activeElapsed(sessionId, turnId) ?? elapsedMs };
       }
       const issue = status === 'interrupted' ? (row.recoveryCount ? 'writes' : 'interrupted')
-        : status !== 'failed' ? undefined : !workflow && row.limited ? 'steps'
-          : activityIssue(workflow ? row.workflowMessage : row.message, Boolean(workflow));
+        : status !== 'failed' ? undefined : dag ? activityIssue(row.dagError, true)
+          : !workflow && row.limited ? 'steps'
+            : activityIssue(workflow ? row.workflowMessage : row.message, Boolean(workflow));
       result.push({ sessionId, status, approvalIds, activeWorkers, recoveryCount: row.recoveryCount,
         ...(issue ? { issue } : {}), ...(usage ? { usage } : {}),
         ...(row.queueCount ? {
@@ -2295,8 +2313,8 @@ export class Store extends DatabaseConnection {
           queueWorkflowCount: row.queueWorkflowCount,
           ...(row.queuePausedReason ? { queuePausedReason: row.queuePausedReason } : {})
         } : {}),
-        ...(workflow && row.workflowId && workflowStatus ? { workflowId: row.workflowId, workflowStatus, round: row.round } : {}),
-        updatedAt: (workflow ? row.workflowAt : row.eventAt) ?? row.updatedAt });
+        ...(!dag && workflow && row.workflowId && workflowStatus ? { workflowId: row.workflowId, workflowStatus, round: row.round } : {}),
+        updatedAt: (dag ? row.dagAt : workflow ? row.workflowAt : row.eventAt) ?? row.updatedAt });
     }
     return result;
   }

@@ -1690,31 +1690,38 @@ export const ChatStage: React.FC = () => {
     [activeSession?.id, attachmentImageUrls, attachments]
   );
 
-  /** 将会话多 Agent 任务按 parentTurnId 归类（无匹配 turnId 的归入汇总区） */
-  const { tasksByTurnId, orphanTasks } = useMemo(() => {
+  /** 将会话多 Agent 任务按 parentTurnId 归类，仅在 sessionTasks 变动时重建以稳定历史卡片引用。 */
+  const { chronologicalTasks, tasksByTurnId } = useMemo(() => {
+    const chronological = [...sessionTasks].sort(
+      (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+    );
+    const grouped = new Map<string, AgentTaskRecord[]>();
+    for (const task of chronological) {
+      if (!task.parentTurnId) continue;
+      const list = grouped.get(task.parentTurnId) ?? [];
+      list.push(task);
+      grouped.set(task.parentTurnId, list);
+    }
+    return { chronologicalTasks: chronological, tasksByTurnId: grouped };
+  }, [sessionTasks]);
+
+  /** 未挂到当前可见对话轮次上的会话级任务 */
+  const orphanTasks = useMemo(() => {
     const turnIds = new Set<string>();
     for (const entry of chatEntries) {
       if (entry.role === "assistant" && entry.turnId) {
         turnIds.add(entry.turnId);
       }
     }
-    const grouped = new Map<string, AgentTaskRecord[]>();
     const orphans: AgentTaskRecord[] = [];
-    // 在单轮内按派单先后正序展示
-    const chronological = [...sessionTasks].sort(
-      (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
-    );
-    for (const task of chronological) {
-      if (task.parentTurnId && turnIds.has(task.parentTurnId)) {
-        const list = grouped.get(task.parentTurnId) ?? [];
-        list.push(task);
-        grouped.set(task.parentTurnId, list);
-      } else if (isAgentTaskActive(task.status) || !(Date.parse(task.createdAt) < historyStart)) {
+    for (const task of chronologicalTasks) {
+      if (task.parentTurnId && turnIds.has(task.parentTurnId)) continue;
+      if (isAgentTaskActive(task.status) || !(Date.parse(task.createdAt) < historyStart)) {
         orphans.push(task);
       }
     }
-    return { tasksByTurnId: grouped, orphanTasks: orphans };
-  }, [chatEntries, sessionTasks, historyStart]);
+    return orphans;
+  }, [chronologicalTasks, chatEntries, historyStart]);
 
   /** 未挂到任何对话轮次上的会话级孤立审批（例如编排流水线 Worker 触发的审批） */
   const orphanApprovals = useMemo<PendingApprovalRecord[]>(
@@ -2771,10 +2778,14 @@ export const ChatStage: React.FC = () => {
   }, [activeDraftSessionId, setInputText]);
 
   const latestMessage = chatEntries.at(-1);
-  const handleContinueRemainingSteps = useCallback(() => {
+  const continueStepsRef = useRef<() => void>(() => {});
+  continueStepsRef.current = () => {
     if (isStreaming || sending) return;
     void sendMessage("请继续执行上面尚未完成的剩余步骤，并在完成后汇总最终结果。");
-  }, [isStreaming, sending, sendMessage]);
+  };
+  const handleContinueRemainingSteps = useCallback(() => {
+    continueStepsRef.current();
+  }, []);
 
   const starters = activeWorkspace?.kind === "personal" ? personalStarters : projectStarters;
   const empty = !loadingSessionData && !timelineItems.length && !orphanTasks.length && !orphanApprovals.length && !isStreaming;

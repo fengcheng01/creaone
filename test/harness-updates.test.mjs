@@ -179,7 +179,7 @@ test('npm 升级核对安装前缀，不修改另一份同名 CLI', { skip: proc
   const harness = { id: 'codex', executablePath: join(bin, 'codex.js'), version: '1.0.0' };
   process.env[key] = dir;
   const npm = join(dir, 'npm');
-  writeFileSync(npm, '#!/bin/sh\nif [ "$1" = prefix ]; then echo "' + dir + '"; exit 0; fi\n[ "$*" = "install -g @openai/codex@latest" ]');
+  writeFileSync(npm, '#!/bin/sh\nif [ "$1" = prefix ]; then echo "' + dir + '"; exit 0; fi\n[ "$*" = "install -g @openai/codex@latest --ignore-scripts" ]');
   chmodSync(npm, 0o755);
   const signal = AbortSignal.timeout(10000);
   const fresh = async () => ({ ...harness, version: '1.1.0' });

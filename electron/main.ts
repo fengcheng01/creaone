@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { closeSync, constants as fsConstants, openSync, writeSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { ApiError } from '../src/shared/errors.ts';
@@ -707,8 +707,8 @@ function setupIpc() {
           // 选择应用期间文件和会话可能已变化，重新验证后才交给系统。
           const { target } = await runtime!.deliverable(sessionId, path);
           const application = pick.filePaths[0];
-          if (mac) await promisify(execFile)('/usr/bin/open', ['-a', application, target]);
-          else await promisify(execFile)(application, [target]);
+          if (mac) await promisify(execFile)('/usr/bin/open', ['-a', application, '--', target]);
+          else spawn(application, [target], { detached: true, stdio: 'ignore' }).unref();
         }
       } else return { ok: false, message: '未知的文件操作' };
       return { ok: true };

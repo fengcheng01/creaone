@@ -583,7 +583,7 @@ export class AgentLoop {
       throw new ApiError(50001, '模型未能生成会话摘要，请重试');
     }
     const sessionId = session.id;
-    const stats = { ...session.stats, lastContextTokens: Math.ceil(summaryText.length / 2) };
+    const stats = { ...session.stats, lastContextTokens: estimateTokens(summaryText) };
     const event = { sessionId, summaryText, compactedBeforeSeq, stats, ...(autoTurnId ? { auto: true } : {}) };
     this.store.transaction(() => {
       this.store.saveSessionCompaction(sessionId, summaryText, compactedBeforeSeq, stats);
@@ -748,8 +748,11 @@ export class AgentLoop {
           // 仅在工具返回后的正常模型步骤接收。网络重试沿用同一份消息，步数耗尽后的汇总不接收。
           if (afterTools && step < maxSteps) {
             afterTools = false;
-            const instruction = this.takeInstruction?.(sessionId, turnId);
-            if (instruction) messages.push({ role: 'user', content: instruction });
+            for (let pulled = 0; pulled < 32; pulled++) {
+              const instruction = this.takeInstruction?.(sessionId, turnId);
+              if (!instruction) break;
+              messages.push({ role: 'user', content: instruction });
+            }
           }
           // 多步工具循环中动态监控上下文占用，接近窗口上限时裁剪较早的大工具输出，避免中途 context_overflow。
           if (step > 0 && contextWindow > 0) {
@@ -1350,7 +1353,8 @@ export class AgentLoop {
     if (!worker) tools.read_session_history = tool({
       description: sessionHistoryDescription,
       inputSchema: sessionHistorySchema,
-      execute: input => readSessionHistory(this.store, session.id, input, signal),
+      execute: (input, { toolCallId }) => trackTool(toolCallId,
+        async () => readSessionHistory(this.store, session.id, input, signal)),
     });
     const projectActionEnabled = root && files && session.workspaceKind === 'coding' &&
       enabledPlugins.has('coding-essentials') &&

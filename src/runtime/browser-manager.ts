@@ -259,7 +259,21 @@ export class BrowserManager {
       this.publish('browser_handoff_required', event);
       return handoff;
     });
-    const result = await pending.done;
+    let onAbort: (() => void) | undefined;
+    const result = await (async () => {
+      signal.throwIfAborted();
+      try {
+        return await Promise.race([
+          pending.done,
+          new Promise<never>((_, reject) => {
+            onAbort = () => reject(signal.reason);
+            signal.addEventListener('abort', onAbort, { once: true });
+          }),
+        ]);
+      } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort);
+      }
+    })();
     signal.throwIfAborted();
     if (result.action === 'cancel') throw new ApiError(40301, '工作浏览器人工接管已取消');
     return result.state;

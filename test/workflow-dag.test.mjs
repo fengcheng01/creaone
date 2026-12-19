@@ -967,3 +967,40 @@ test('DAG 并行写入校验不漏检 z-serial 与 a-worktree 配对，且 editQ
   );
   assert.equal(JSON.parse(row.payload_json).content, '新需求');
 });
+
+test('DAG assignmentTargets 拒绝非 agent 节点，sessionActivity 聚合活跃 DAG 状态', t => {
+  const targetValidation = validateDagStructure({
+    schemaVersion: 1,
+    graphId: 'g-assign-kind',
+    name: '分工目标检查',
+    description: '',
+    execution: { maxConcurrency: 2, failStrategy: 'stop' },
+    triggers: { mode: 'manual', keywords: [], excludeKeywords: [], workspaceKinds: [] },
+    reworkRules: [],
+    nodes: [
+      { id: 'plan', kind: 'agent', title: '规划', role: '规划师', prompt: '分工', access: 'read_only',
+        outputMode: 'assignments', moduleRef: null, harnessId: null, modelId: null, x: 0, y: 0,
+        assignmentTargets: ['gate'] },
+      { id: 'gate', kind: 'approval', title: '人工门禁', role: '审批', prompt: '确认', access: 'read_only',
+        moduleRef: null, harnessId: null, modelId: null, x: 200, y: 0, assignmentTargets: [] },
+    ],
+    edges: [{ id: 'e1', from: 'plan', to: 'gate' }],
+  });
+  assert.equal(targetValidation.ok, false);
+  assert.ok(targetValidation.issues.some(issue => issue.code === 'assignment_target_kind'));
+
+  const { engine, store } = engineFixture(t);
+  const saved = engine.createTemplate(workflow([node('a', 'A')]));
+  const queued = engine.queue('session', {
+    graphId: saved.graphId, revision: saved.revision, prompt: '活动投影测试',
+    triggerSource: 'manual', triggerReason: '活动投影',
+  });
+  store.run(`UPDATE dag_workflow_runs SET status='awaiting_approval', updated_at=? WHERE id=?`,
+    new Date().toISOString(), queued.id);
+  const activity = store.sessionActivity().find(item => item.sessionId === 'session');
+  assert.equal(activity?.status, 'pending');
+  store.run(`UPDATE dag_workflow_runs SET status='running', updated_at=? WHERE id=?`,
+    new Date().toISOString(), queued.id);
+  const runningActivity = store.sessionActivity().find(item => item.sessionId === 'session');
+  assert.equal(runningActivity?.status, 'running');
+});

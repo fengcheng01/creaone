@@ -448,6 +448,7 @@ export class FileTools {
             throw new ApiError(40301, '依赖目录中的链接指向批准根之外，已停止检索');
           }
           if (entry.isDirectory() || entry.isSymbolicLink() && fileInfo(canonicalPath)?.isDirectory()) {
+            if (entry.isSymbolicLink() && dependencyIgnoredDirectories.has(basename(canonicalPath))) continue;
             if (!visited.has(canonicalPath)) {
               visited.add(canonicalPath);
               pending.push({ directory: canonicalPath, relativePath });

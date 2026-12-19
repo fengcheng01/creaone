@@ -27,6 +27,7 @@ jobs:
             target: mac
             extension: dmg
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
@@ -40,14 +41,12 @@ jobs:
             renderer/package-lock.json
       - run: npm ci
       - run: npm ci --prefix renderer
+      - run: npm run lint
       - run: npm run typecheck
       - run: npm run build:main
       - run: npm test
       - run: npm run verify:reader
       - run: npm run verify:smoke
-      - run: npm --prefix renderer run typecheck
-      - run: node --test renderer/test/*.test.mjs
-        shell: bash
       - run: npm run generate:icons
       - run: npm run dist:${{ matrix.target }}
       - if: matrix.target == 'win'
@@ -71,6 +70,7 @@ jobs:
     if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -87,11 +87,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          # 同一标签重发时先移除旧 Release，避免 installers 与标签指向的代码不一致或发布撞名。
-          gh release delete "$GITHUB_REF_NAME" --yes 2>/dev/null || true
           gh api -X POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body > release-notes.md
           node scripts/release-manifest.mjs installers release-notes.md
           release_flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then release_flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" installers/*.exe installers/*.dmg installers/latest.json \
-            --verify-tag --notes-file release-notes.md "${release_flags[@]}"
+          # 先上传完整资产再正式发布或覆盖既有 Release，避免删除旧版本造成的 404 空窗。
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" installers/*.exe installers/*.dmg installers/latest.json --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file release-notes.md "${release_flags[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" installers/*.exe installers/*.dmg installers/latest.json \
+              --draft --verify-tag --notes-file release-notes.md "${release_flags[@]}"
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          fi

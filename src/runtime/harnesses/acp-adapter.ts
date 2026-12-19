@@ -468,12 +468,17 @@ export class AcpAdapter implements HarnessAdapter {
       if (this.omp) {
         const aliased = /(?:^|[/\\])pi(?:\.(?:exe|cmd|bat))?$/iu.test(executablePath);
         try {
-          const probe = await runProcess(executablePath, ['--version'], homedir(), signal, 3500, agentCliEnvironment());
+          const probe = await runProcess(executablePath, ['--version'], homedir(), signal, 3500, environment(this.config.readEnv?.() ?? {}));
           const raw = (probe.stdout + '\n' + probe.stderr).trim();
-          ompEntryVersion = probe.exitCode === 0 ? ompVersionFromOutput(raw) : null;
-          if (aliased && !ompEntryVersion) {
+          if (probe.exitCode === 126 || probe.exitCode === 127) {
             canConnect = false;
-            reason = raw ? ompMessages.wrongEntry : ompMessages.startupFailed;
+            reason = ompMessages.startupFailed;
+          } else {
+            ompEntryVersion = probe.exitCode === 0 ? ompVersionFromOutput(raw) : null;
+            if (aliased && !ompEntryVersion) {
+              canConnect = false;
+              reason = raw ? ompMessages.wrongEntry : ompMessages.startupFailed;
+            }
           }
         } catch (error) {
           signal.throwIfAborted();

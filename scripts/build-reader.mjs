@@ -39,7 +39,7 @@ if (process.platform === 'darwin') {
   const candidate = join(dir, 'artifact-reader.dylib');
   try {
     execFileSync('xcrun', ['clang', '-O2', '-Wall', '-Wextra', '-dynamiclib', '-arch', 'arm64', '-arch', 'x86_64',
-      source, '-install_name', target, '-o', candidate], { stdio: 'inherit' });
+      source, '-install_name', '@loader_path/artifact-reader.dylib', '-o', candidate], { stdio: 'inherit' });
     if (!existsSync(target) || !readFileSync(candidate).equals(readFileSync(target))) renameSync(candidate, target);
   } finally { rmSync(dir, { force: true, recursive: true }); }
 } else if (process.platform === 'win32') {

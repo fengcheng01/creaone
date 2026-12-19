@@ -418,6 +418,11 @@ export class PermissionGate {
   }
 
   forget(sessionId: string) {
+    for (const [approvalId, entry] of [...this.pending]) {
+      if (entry.record.sessionId === sessionId) {
+        this.completeEntry(approvalId, 'reject', { reason: 'cancelled', recordGrant: false });
+      }
+    }
     this.grants.delete(sessionId);
     this.fsReadGrants.delete(sessionId);
   }
