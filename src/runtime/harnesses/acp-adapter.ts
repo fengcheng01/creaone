@@ -42,7 +42,7 @@ export const ACP_HARNESS_PRESETS: AcpHarnessPreset[] = [
     command: 'gemini', args: ['--experimental-acp'], defaultModel: '' },
   // 可选外部引擎：只出现在「添加 ACP 引擎」的预设里，不进默认模板，也不随安装器分发。
   // 受限参数下没有直接落盘的工具，写入全部经 bash 逐次请求 CreaOne 审批（依据见 omp-acp.ts）。
-  { id: 'omp', name: 'Oh My Pi (ACP)', description: 'Oh My Pi 编程 Agent（omp acp；受限参数：写入只经命令审批）',
+  { id: 'omp', name: 'Oh My Pi (ACP)', description: 'Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）',
     command: 'omp', args: [...OMP_ACP_ARGS], defaultModel: '' },
   { id: 'custom', name: '自定义本地 ACP Agent', description: '使用本机命令启动支持 ACP 的 Agent',
     command: '', args: [], defaultModel: '' },
@@ -297,6 +297,12 @@ export class AcpAdapter implements HarnessAdapter {
     this.name = config.name;
     this.processFactory = processFactory;
     this.omp = isOmpCommand(config.command);
+    // 写入约束只取决于启动命令与参数，不等探测：重启后尚未探测时也不能把 OMP 派成写入型 Worker。
+    this.capabilities = {
+      ...this.capabilities,
+      ...(ompLaunchPolicy(config.command, config.args) === 'bypasses_approval' ? { writesBypassApproval: true } : {}),
+      ...(this.omp ? { supportsWriteWorker: false } : {}),
+    };
   }
 
   nativeConfigRevision(_config: UpdateHarnessConfigInput) {
@@ -348,6 +354,8 @@ export class AcpAdapter implements HarnessAdapter {
       canInjectMcp: object(agent.mcpCapabilities).http === true,
       supportsOfficeAndBrowser: object(agent.mcpCapabilities).http === true,
       ...(ompLaunchPolicy(this.config.command, this.config.args) === 'bypasses_approval' ? { writesBypassApproval: true } : {}),
+      // 受限预设不是沙箱：与启动参数无关，OMP 一律不承担写入型 Worker。
+      ...(this.omp ? { supportsWriteWorker: false } : {}),
     };
     this.capabilities = capabilities;
     return { capabilities, version: string(object(result.agentInfo).version) || null, canLoad, canResume, canClose };

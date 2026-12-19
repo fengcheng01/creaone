@@ -14,6 +14,7 @@ import { ACP_HARNESS_PRESETS, AcpAdapter, acpRuntimeArgs, createBuiltinAcpHarnes
 import { JsonRpcStdio } from '../src/runtime/harnesses/jsonrpc-stdio.ts';
 import { OMP_ACP_ARGS, isOmpCommand, ompLaunchPolicy, ompMessages } from '../src/runtime/harnesses/omp-acp.ts';
 import { resolveHarnessExecutable } from '../src/runtime/harnesses/registry.ts';
+import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
 import { Store } from '../src/storage/db.ts';
@@ -329,7 +330,7 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
     ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'zcode', 'gemini-cli', 'omp', 'custom']);
   // OMP 只作为可选预设出现，不随运行时自动注册为引擎。
   assert.deepEqual(presets.data.find(item => item.id === 'omp'), {
-    id: 'omp', name: 'Oh My Pi (ACP)', description: 'Oh My Pi 编程 Agent（omp acp；受限参数：写入只经命令审批）',
+    id: 'omp', name: 'Oh My Pi (ACP)', description: 'Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）',
     command: 'omp', args: [...OMP_ACP_ARGS], defaultModel: '',
   });
   assert.equal((await api('/harnesses')).data.some(item => item.presetId === 'omp'), false);
@@ -878,11 +879,13 @@ function ompAdapter(t, args, flags = [], extra = {}) {
   return engine;
 }
 
-test('OMP 预设使用受限参数：没有直接落盘的工具，写入只经逐次审批的 bash', () => {
+test('OMP 预设使用受限参数：没有直接落盘的工具，写入只经逐次审批的 bash，并注明暂不承担写入型 Worker', () => {
   const preset = ACP_HARNESS_PRESETS.find(item => item.id === 'omp');
   assert.equal(preset.command, 'omp');
   assert.deepEqual(preset.args, [...OMP_ACP_ARGS]);
   assert.equal(ompLaunchPolicy(preset.command, preset.args), 'gated');
+  assert.match(preset.description, /暂不承担写入型 Worker/u);
+  assert.doesNotMatch(preset.description, /工作区内只读/u);
   assert.deepEqual(OMP_ACP_ARGS[2].split('=')[1].split(','), ['read', 'grep', 'glob', 'todo', 'bash']);
 });
 
@@ -920,12 +923,15 @@ test('OMP 探测区分受限参数、绕过审批与未登录；握手失败时�
   assert.equal(gated.reason, null);
   assert.equal(gated.presetId, 'omp');
   assert.equal(gated.capabilities.writesBypassApproval, undefined);
+  // 受限预设不是沙箱：即使写入都经审批，OMP 也不承担写入型 Worker。
+  assert.equal(gated.capabilities.supportsWriteWorker, false);
 
   // 默认参数下 write、edit 直接落盘：已连接也不标为通过，能力里如实标记。
   const bypass = await ompAdapter(t, ['acp']).probe({ executablePath: process.execPath }, AbortSignal.timeout(15000));
   assert.equal(bypass.available, true);
   assert.equal(bypass.authenticated, true);
   assert.equal(bypass.capabilities.writesBypassApproval, true);
+  assert.equal(bypass.capabilities.supportsWriteWorker, false);
   assert.equal(bypass.reason, ompMessages.bypassesApproval);
   assert.match(bypass.reason, /不经过 CreaOne 审批/u);
 
@@ -948,6 +954,45 @@ test('OMP 探测区分受限参数、绕过审批与未登录；握手失败时�
   assert.equal(missing.available, false);
   assert.equal(missing.executablePath, null);
   assert.equal(missing.reason, ompMessages.notInstalled);
+});
+
+test('OMP 的写入约束不等探测：尚未探测时写入型派单同样被拒绝，只读派单不受影响', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-omp-unprobed-'));
+  const store = new Store(home);
+  // 重启后引擎还没有被探测过：能力只来自启动命令与参数。
+  const gated = new AcpAdapter({ id: 'acp-omp-unprobed', name: 'Oh My Pi (ACP)', command: 'omp', args: [...OMP_ACP_ARGS], presetId: 'omp' });
+  const bypassing = new AcpAdapter({ id: 'acp-omp-unprobed-default', name: 'Oh My Pi (ACP)', command: 'omp', args: ['acp'], presetId: 'custom' });
+  assert.equal(gated.capabilities.supportsWriteWorker, false);
+  assert.equal(gated.capabilities.writesBypassApproval, undefined);
+  assert.equal(bypassing.capabilities.writesBypassApproval, true);
+  assert.equal(bypassing.capabilities.supportsWriteWorker, false);
+  const other = new AcpAdapter({ id: 'acp-other-unprobed', name: 'Other (ACP)', command: 'opencode', args: ['acp'], presetId: 'custom' });
+  assert.equal(other.capabilities.supportsWriteWorker, undefined);
+  assert.equal(other.capabilities.writesBypassApproval, undefined);
+  const adapters = { 'acp-omp-unprobed': gated, 'acp-omp-unprobed-default': bypassing, 'acp-other-unprobed': other };
+  let runs = 0;
+  const engine = new OrchestratorEngine({
+    store, home, publish: () => {}, isMasterActive: () => true,
+    registry: { get: id => ({ capabilities: adapters[id].capabilities, async run() { runs++; } }) },
+  });
+  t.after(async () => {
+    await engine.close();
+    await Promise.all(Object.values(adapters).map(adapter => adapter.close()));
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  const sessionId = store.createSession({ workspaceId: PERSONAL_WORKSPACE_ID }).id;
+  for (const id of Object.keys(adapters)) store.saveHarnessConfig(id, { executablePath: process.execPath });
+  const context = { sessionId, turnId: 'turn', masterHarness: 'codex', depth: 0 };
+  const write = workerHarness => engine.dispatchTask(context, { workerHarness, role: '编辑', taskPrompt: '修改文件', mode: 'workspace_write' });
+  assert.throws(() => write('acp-omp-unprobed'), error => error.code === 40301 && /暂不承担写入型 Worker/u.test(error.message));
+  assert.throws(() => write('acp-omp-unprobed-default'), error => error.code === 40301 && /不经过 CreaOne 审批/u.test(error.message));
+  assert.deepEqual(store.agentTasks(sessionId), []);
+  // 不是 omp 的 ACP 引擎不受这两条约束影响。
+  write('acp-other-unprobed');
+  engine.dispatchTask(context, { workerHarness: 'acp-omp-unprobed', role: '审阅', taskPrompt: '只读检查', mode: 'read_only' });
+  for (let i = 0; i < 200 && runs < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(runs, 2);
 });
 
 test('续接后提示被拒为会话不存在时重发一次；新会话上的同样拒绝不重试', { timeout: 30000 }, async t => {

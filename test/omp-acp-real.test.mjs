@@ -117,6 +117,8 @@ test('探测：最小 PATH 下仍能找到 omp，受限预设、默认参数与�
   assert.ok(gated.models.length > 0);
   assert.equal(gated.presetId, 'omp');
   assert.equal(gated.capabilities.writesBypassApproval, undefined);
+  // 受限预设不是沙箱：即使写入都经审批，OMP 也不承担写入型 Worker。
+  assert.equal(gated.capabilities.supportsWriteWorker, false);
   assert.equal(gated.capabilities.supportsResume, true);
 
   // 默认参数：write、edit 直接落盘。已连接也不标为通过。
@@ -124,6 +126,7 @@ test('探测：最小 PATH 下仍能找到 omp，受限预设、默认参数与�
   assert.equal(bypass.available, true);
   assert.equal(bypass.authenticated, true);
   assert.equal(bypass.capabilities.writesBypassApproval, true);
+  assert.equal(bypass.capabilities.supportsWriteWorker, false);
   assert.match(bypass.reason, /不经过 CreaOne 审批/u);
 
   // 指向一个空的 OMP 数据目录：握手与建会话成功，但没有登录态和可选模型。

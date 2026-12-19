@@ -6,7 +6,9 @@
  *   所以只有「只读工具 + bash」的白名单能让全部写入经过 CreaOne 审批：bash 在 ACP 下逐次请求客户端确认。
  * - 未登录时握手与建会话都成功，只是不返回 model 配置项，要到发提示才报 No model selected。
  * - session/load 应答后约 50ms 才完成会话登记，紧随其后的提示会被拒为「会话不存在」。
- * 用户自己的 OMP 全局设置（如 tools.approval 覆盖）、扩展与钩子不在此处约束之内。
+ * 受限参数只约束 OMP 自带的写入工具，不是沙箱：read 等工具读取工作区外的文件不会请求确认，
+ * 用户自己的 OMP 全局设置（如 tools.approval 覆盖）、扩展与钩子也不在此处约束之内。
+ * 所以 OMP 暂不承担写入型 Worker，与启动参数无关；主对话与只读角色不受影响。
  */
 import { basename } from 'node:path';
 
@@ -22,7 +24,7 @@ export const ompMessages = {
   startupFailed: '已找到 omp，但无法启动，请检查安装是否完整',
   handshakeFailed: '已找到 omp，但 ACP 握手失败。请确认版本支持 omp acp 后重试',
   bypassesApproval: '已连接，但当前启动参数下 OMP 的 write、edit 等工具不经过 CreaOne 审批，未通过写入约束验收，'
-    + '不能承担写入型 Worker。可改用预设「Oh My Pi (ACP)」的受限参数',
+    + '不会标为就绪。可改用预设「Oh My Pi (ACP)」的受限参数，让写入逐次经命令审批',
 };
 
 export function isOmpCommand(command: string) {

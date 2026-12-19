@@ -416,7 +416,7 @@ export const DEFAULT_ACP_PRESETS: AcpHarnessPreset[] = [
   {
     id: "omp",
     name: "Oh My Pi (ACP)",
-    description: "Oh My Pi 编程 Agent（omp acp；受限参数：写入只经命令审批）",
+    description: "Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）",
     command: "omp",
     args: ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash"],
     defaultModel: ""

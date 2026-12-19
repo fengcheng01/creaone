@@ -371,7 +371,7 @@ test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () =
   assert.deepEqual(DEFAULT_ACP_PRESETS.find((p) => p.id === "omp"), {
     id: "omp",
     name: "Oh My Pi (ACP)",
-    description: "Oh My Pi 编程 Agent（omp acp；受限参数：写入只经命令审批）",
+    description: "Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）",
     command: "omp",
     args: ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash"],
     defaultModel: ""
@@ -379,6 +379,10 @@ test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () =
   // 写入不经过审批的引擎不显示为就绪，原因栏如实说明。
   assert.match(harnessesTab, /h\.capabilities\.writesBypassApproval === true/u);
   assert.match(harnessesTab, /bypassesApproval\s*\? "写入未受审批约束"/u);
+  // 受限预设不是沙箱：引擎卡片如实标出暂不承担写入型 Worker，不标成「工作区内只读」。
+  assert.match(harnessesTab, /supportsWriteWorker === false/u);
+  assert.match(harnessesTab, /暂不承担写入型 Worker/u);
+  assert.doesNotMatch(harnessesTab, /工作区内只读/u);
 
   // zcode 作为内置 ACP 预设接入，兜底元信息解析为 acp 色调且命名正确
   assert.equal(resolveHarnessDisplayMeta("zcode", DEFAULT_HARNESS_LIST).badgeTone, "acp");

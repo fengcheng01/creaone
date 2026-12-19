@@ -620,6 +620,12 @@ export const HarnessesTab: React.FC = () => {
                   {isAcpProtocol && <span className="harness-badge tone-acp">ACP</span>}
                   <span className={`harness-status-pill ${statusTone}`}>{statusLabel}</span>
                   {isCurrent && <span className="source-tag local">当前会话使用中</span>}
+                  {h.capabilities.supportsWriteWorker === false && (
+                    <span className="source-tag"
+                      title="受限预设只约束引擎自带的写入工具，不是沙箱：OMP 读取工作区外的文件不会请求确认。主对话与只读角色不受影响。">
+                      暂不承担写入型 Worker
+                    </span>
+                  )}
                 </div>
                 {!isNative && (h.version || update || h.id === "zcode") && (
                   <div className="harness-version">

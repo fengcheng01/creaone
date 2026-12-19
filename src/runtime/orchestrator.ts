@@ -305,6 +305,11 @@ export class OrchestratorEngine {
     if (mode === 'workspace_write' && adapter.capabilities?.writesBypassApproval === true) {
       throw new ApiError(40301, '该引擎的写入工具不经过 CreaOne 审批，不能承担写入型 Worker；请改用受限启动参数，或以只读模式派单');
     }
+    // 受限预设不是沙箱的引擎（目前是 OMP）在任何启动参数下都不承担写入型 Worker，只读派单不受影响。
+    if (mode === 'workspace_write' && adapter.capabilities?.supportsWriteWorker === false) {
+      throw new ApiError(40301, '该引擎暂不承担写入型 Worker：受限预设只约束引擎自带的写入工具，不是沙箱。'
+        + '请以只读模式派单，或改用其它引擎');
+    }
     const session = this.store.session(ctx.sessionId);
     const { rootPath } = this.store.workspace(session.workspaceId);
     const cwd = rootPath ?? hostHomeDirectory();

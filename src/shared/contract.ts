@@ -320,6 +320,8 @@ export interface HarnessCapabilities {
   supportsSteering?: boolean;
   /** 已确认该引擎有写入工具不经过 CreaOne 审批：不能承担写入型 Worker，也不得标为通过写入约束。 */
   writesBypassApproval?: boolean;
+  /** 为 false 表示该引擎暂不承担写入型 Worker（受限预设只约束引擎自带的写入工具，不是沙箱）；主对话与只读角色不受影响。 */
+  supportsWriteWorker?: boolean;
 }
 
 export interface HarnessModelOption {
