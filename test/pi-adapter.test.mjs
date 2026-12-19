@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import {
-  appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
+  appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
+  writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { AcpAdapter } from '../src/runtime/harnesses/acp-adapter.ts';
 import { PI_RPC_ARGS, PiAdapter } from '../src/runtime/harnesses/pi-adapter.ts';
 import { agentPackage } from '../src/runtime/harnesses/install.ts';
+import { OMP_ACP_ARGS, ompForeignPiEntryMessage, ompMessages } from '../src/runtime/harnesses/omp-acp.ts';
 import { startLocalModelRelay } from '../src/runtime/local-model-relay.ts';
 import { Models } from '../src/runtime/models.ts';
 import { SharedModelRouter } from '../src/runtime/shared-model-router.ts';
@@ -15,11 +19,72 @@ import { createKeychain } from '../electron/keychain.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { Store } from '../src/storage/db.ts';
 
+const acpFixture = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url));
+
+function writeCli(directory, name, body) {
+  const file = join(directory, name);
+  writeFileSync(file, '#!/usr/bin/env node\n' + body, { mode: 0o700 });
+  return file;
+}
+
+/** PATH 上的 pi 实际是 OMP 的别名：--version 输出 omp/<版本>；一旦按 Pi RPC 启动就写标记供断言。 */
+const ompAliasBody = marker => `
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.includes('--version')) { process.stdout.write('omp/18.20.3'); process.exit(0); }
+fs.writeFileSync(${marker}, 'rpc');
+process.exit(1);
+`;
+
+/** 官方 Pi 的最小 JSONL 协议：--version 与 RPC 的 get_state / get_available_models。 */
+const officialPiBody = `
+const args = process.argv.slice(2);
+if (args.includes('--version')) { process.stdout.write('1.10.0'); process.exit(0); }
+const send = value => process.stdout.write(JSON.stringify(value) + String.fromCharCode(10));
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const frame = JSON.parse(line);
+  if (frame.type === 'get_state') {
+    send({ type: 'response', id: frame.id, success: true,
+      data: { model: { provider: 'demo', id: 'series/mini', contextWindow: 32000 }, sessionId: 'official-pi' } });
+  } else if (frame.type === 'get_available_models') {
+    send({ type: 'response', id: frame.id, success: true,
+      data: { models: [{ provider: 'demo', id: 'series/mini', contextWindow: 32000 }] } });
+  }
+});
+`;
+
+/** OMP 入口包装：--version 由环境变量 FAKE_OMP_VERSION 控制；其余参数原样交给 ACP fixture。 */
+const ompEntryBody = `
+const { pathToFileURL } = require('node:url');
+if (process.argv.includes('--version')) {
+  process.stdout.write(process.env.FAKE_OMP_VERSION ?? 'omp/19.3.0');
+  process.exit(0);
+}
+process.argv = [process.argv[0], 'omp', ...process.argv.slice(2)];
+import(pathToFileURL(${JSON.stringify(acpFixture)}).href);
+`;
+
+/** 测试期间只看得到给定 PATH 与 HOME（HOME 用来屏蔽真实 ~/.local/bin 等候选目录）。 */
+function isolateCliEnv(t, { path: pathValue, home, localappdata }) {
+  const saved = { PATH: process.env.PATH, HOME: process.env.HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
+  process.env.PATH = pathValue ?? saved.PATH;
+  process.env.HOME = home ?? saved.HOME;
+  if (localappdata === undefined) delete process.env.LOCALAPPDATA;
+  else process.env.LOCALAPPDATA = localappdata;
+  t.after(() => {
+    process.env.PATH = saved.PATH;
+    process.env.HOME = saved.HOME;
+    if (saved.LOCALAPPDATA === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = saved.LOCALAPPDATA;
+  });
+}
+
 test('Pi 托管 RPC 不发现用户扩展，只加载 CreaOne 自身的审批扩展', () => {
   assert.ok(PI_RPC_ARGS.includes('--no-extensions'));
   assert.ok(PI_RPC_ARGS.includes('--no-mcp'));
   assert.equal(PI_RPC_ARGS.includes('--extension'), false);
 });
+
 
 // 独立进程模拟 Pi JSONL 协议。只加载适配器明确传入的审批扩展，无需安装 Pi 或登录。
 const fixture = String.raw`
@@ -417,3 +482,74 @@ test('本轮结束时仍未送达的引导按未送达了结；被输入处理�
   await assert.rejects(crashed.run, error => error.code === 50001);
   assert.equal(await lost.settled, 'uncertain');
 });
+
+test('PATH 上的 pi 实际是 Oh My Pi 时不启动 Pi RPC，也不误报成 Pi', { timeout: 20000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pi-omp-alias-')));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  writeCli(bin, 'pi', ompAliasBody(JSON.stringify(join(bin, 'rpc-started'))));
+  isolateCliEnv(t, { path: bin, home });
+  const info = await new PiAdapter(home).probe({}, AbortSignal.timeout(15000));
+  assert.equal(info.available, false);
+  assert.equal(info.executablePath, null);
+  assert.equal(info.reason, ompForeignPiEntryMessage('18.20.3'));
+  assert.equal(existsSync(join(bin, 'rpc-started')), false);
+});
+
+test('只装官方 Pi 时 Pi 探测正常；没有 OMP 入口时如实报未找到', { timeout: 20000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pi-only-')));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  writeCli(bin, 'pi', officialPiBody);
+  isolateCliEnv(t, { path: bin, home });
+  const pi = await new PiAdapter(home).probe({}, AbortSignal.timeout(15000));
+  assert.equal(pi.available, true);
+  assert.equal(pi.authenticated, true);
+  assert.equal(pi.reason, null);
+  assert.equal(pi.defaultModel, 'demo/series/mini');
+  assert.ok(pi.executablePath?.startsWith(bin), pi.executablePath);
+  // PATH 与常见目录里都没有 omp：内置 OMP 入口如实显示未找到。
+  const omp = await new AcpAdapter(
+    { id: 'omp', name: 'Oh My Pi (ACP)', command: 'omp', args: [...OMP_ACP_ARGS], presetId: 'omp' },
+  ).probe({}, AbortSignal.timeout(15000));
+  assert.equal(omp.available, false);
+  assert.equal(omp.reason, ompMessages.notInstalled);
+});
+
+test('OMP 别名排在 PATH 前面时各走各的协议：Pi 用官方入口的 RPC，OMP 用受限 ACP', { timeout: 30000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pi-omp-both-')));
+  const aliasDir = join(home, 'alias');
+  const officialDir = join(home, 'official');
+  mkdirSync(aliasDir);
+  mkdirSync(officialDir);
+  writeCli(aliasDir, 'pi', ompAliasBody(JSON.stringify(join(aliasDir, 'rpc-started'))));
+  writeCli(aliasDir, 'omp', ompEntryBody);
+  writeCli(officialDir, 'pi', officialPiBody);
+  isolateCliEnv(t, { path: aliasDir + ':' + officialDir, home });
+  const pi = await new PiAdapter(home).probe({}, AbortSignal.timeout(20000));
+  assert.equal(pi.available, true, pi.reason);
+  assert.equal(pi.authenticated, true);
+  assert.ok(pi.executablePath?.startsWith(officialDir), pi.executablePath);
+  assert.equal(existsSync(join(aliasDir, 'rpc-started')), false);
+  const omp = await new AcpAdapter(
+    { id: 'omp', name: 'Oh My Pi (ACP)', command: 'omp', args: [...OMP_ACP_ARGS], presetId: 'omp' },
+  ).probe({}, AbortSignal.timeout(20000));
+  assert.equal(omp.available, true, omp.reason);
+  assert.equal(omp.authenticated, true);
+  assert.equal(omp.reason, null);
+  assert.ok(omp.executablePath?.startsWith(aliasDir), omp.executablePath);
+  assert.equal(omp.capabilities.supportsWriteWorker, false);
+});
+
+test('手动把 OMP 路径填给 Pi 时明确报选错，不静默换路径也不发 RPC', { timeout: 20000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-pi-wrong-entry-')));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  const shim = writeCli(bin, 'pi', ompAliasBody(JSON.stringify(join(bin, 'rpc-started'))));
+  const info = await new PiAdapter(home).probe({ executablePath: shim }, AbortSignal.timeout(15000));
+  assert.equal(info.available, false);
+  assert.equal(info.reason, ompMessages.piEntryIsOmp);
+  assert.equal(info.configuredPath, shim);
+  assert.equal(existsSync(join(bin, 'rpc-started')), false);
+});
+

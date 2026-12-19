@@ -1911,3 +1911,13 @@ CreaOne 已有多引擎、权限审批、文件快照、工作树和阶段重跑
 - [OpenCode 隔离](../src/runtime/harnesses/opencode-isolation.ts)只作用于 CreaOne 启动的子进程：复制并清理全局/显式 JSONC 配置中的 `plugin`，不复制 `plugin`、`plugins` 与依赖目录；认证仍使用原 `XDG_DATA_HOME`，供应商和模型配置保留。项目含自动发现的插件时关闭项目执行配置；临时目录在探测、轮次、握手重试和异常退出路径都会清理。该处理针对通知归属，不把 OpenCode 变成安全沙箱。
 
 相关回归覆盖桌面标题/正文与图标配置、各引擎启动参数、旧配置补齐、OpenCode JSONC 清理、认证目录隔离、项目插件拦截和临时目录回收。全量后端 `1000` 项中 `991` 项通过、`8` 个平台跳过，唯一失败仍是既有的旧 HTTP 更新源被 HTTPS 校验拒绝；前后端类型检查、Lint 与生产构建通过。本机 OpenCode `1.2.15` 实测隔离后解析到 `plugins: []`，同时保留原供应商配置；Codex `0.179.0` 接受禁用 hooks 与空 notify 的启动参数，OMP `19.3.0` 接受 `--no-extensions` 启动。Qoder、Gemini CLI、MiMo 和 Windows 原生通知中心未在本机实机复测，对应回归验证了约定的参数与配置；macOS/Windows 最终气泡外观仍以真实安装版为准。
+
+## 2026-12-19 复审修复：Oh My Pi 独立引擎入口，Pi 按实际 CLI 身份识别
+
+- Windows 上 OMP 的安装目录会提供 `pi.cmd` 别名，CreaOne 找到名为 `pi` 的入口就尝试 Pi RPC，失败只显示「无法连接 Pi RPC」；同时 OMP 只藏在「添加 ACP 引擎」的预设里。现在 OMP 是与 Pi Agent 并列的内置引擎入口（ID `omp`）：没安装也显示卡片，支持重新检测、详情与填写绝对路径，未安装、已安装未登录、握手失败、就绪分别显示；就绪后可主动设为当前引擎，不自动替换默认引擎，不进默认编排模板，不自动安装。复用现有 AcpAdapter 与受限启动参数，不解除写入审批、不开放写入型 Worker（`supportsWriteWorker: false` 在构造时就写入，不等探测）。
+- [Pi 探测](../src/runtime/harnesses/pi-adapter.ts)只认 `--version` 原始输出里的 `omp/<版本>`，不认文件名：发现 OMP 别名时不启动 Pi RPC；没有手动路径就继续在其余候选入口里找官方 Pi，找不到如实报告；手动路径选错则按原文提示「当前路径是 Oh My Pi，请切换至 Oh My Pi (ACP)，或选择官方 Pi 路径」，不静默换路径。入口未找到、CLI 无法启动、选错引擎、RPC 握手失败分别显示；诊断只使用固定文案与版本号，不写凭据或环境变量值。
+- [OMP 入口解析](../src/runtime/harnesses/registry.ts)顺序：手动路径 → PATH 与常见目录里的 `omp` → OMP 安装目录（`%LOCALAPPDATA%\omp`、`%APPDATA%\omp`）里的别名入口。安装目录别名必须先用 `--version` 确认输出是 `omp/<版本>` 才用同一入口启动受限 ACP；不拿 PATH 上任意 `pi` 当 OMP，不改 PATH，不覆盖用户安装。受限参数在 omp/19.3.0 验收（官方文档未给出 ACP 最低版本，`acp` 与 `--approval-mode` 在文档中有记载，`--tools` 未记载）；更低版本握手失败时提示升级 OMP 并说明不会去掉受限参数，不会删掉限制参数换取握手成功。
+- 旧版手动添加的 `acp-*` 实例、会话绑定与配置原样保留：仍按原 ID 注册、探测、删除，与内置入口互不影响；历史上经 API 指定过内置 ID 的自定义实例以内置引擎为准，配置保留在库里不迁移。设置页兜底清单加入 OMP 卡片（排在内置引擎末位，不改变默认引擎的自动选择顺序），添加 ACP 引擎的预设保持不变。
+- [回归](../test/pi-adapter.test.mjs)覆盖：只装 OMP（Pi 不误报、不发 RPC）；只装官方 Pi（Pi 正常、OMP 如实报未找到）；两者共存且 OMP 别名排在 PATH 前面（Pi 走官方入口的 RPC、OMP 走受限 ACP）；手动把 OMP 路径填给 Pi（明确报选错，不发 RPC）；[入口与版本回归](../test/acp-adapter.test.mjs)覆盖安装目录别名解析、`omp/<版本>` 验证门槛、低版本升级提示（受限参数原样保留）、内置卡片未安装状态与旧实例共存（配置互不影响、删除保护、预设保留）；[前端回归](../renderer/test/harness-events.test.mjs)覆盖兜底卡片与默认引擎选择顺序。把源码还原到修复前，这些用例会复现「Pi 对 OMP 别名发 RPC」「OMP 没有独立卡片」「安装目录别名不可用」「低版本只给笼统握手失败」。
+- 实测与未验证：以上全部为模拟测试（假 CLI 与 ACP fixture）；真实 OMP 19.3.0 在 macOS 上重跑了探测（握手与登录态，未发送模型请求），通过；omp 18.20.3 与 Windows 安装版实机（OMP 卡片、真实检测、进入会话）这轮没有验证，待验。
+

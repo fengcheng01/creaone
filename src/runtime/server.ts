@@ -446,8 +446,10 @@ export async function startRuntime({
     readEnv: () => Object.fromEntries(Object.entries(envCipher).map(([key, value]) => [key, host.decrypt(value)])),
   });
   const storedHarnessProbes = store.harnessProbes();
+  // 自定义 ACP 实例排在内置引擎之后：正常情况下 id 由 acp- 前缀保证不冲突，
+  // 历史上经 API 手动指定的内置 id（如 omp）以内置引擎为准，配置原样保留在库里，不静默迁移。
   const registry = new HarnessRegistry(
-    [native, ...externalHarnesses, ...Object.values(store.customAcpHarnesses()).map(acpAdapter)], id => store.harnessConfig(id) ?? {},
+    [native, ...Object.values(store.customAcpHarnesses()).map(acpAdapter), ...externalHarnesses], id => store.harnessConfig(id) ?? {},
     {
       sharedModelReady: (id, config) => Boolean(config.sharedConnectionId && config.sharedModelId &&
         sharedModels.canUse(id, config.sharedConnectionId, config.sharedModelId)),

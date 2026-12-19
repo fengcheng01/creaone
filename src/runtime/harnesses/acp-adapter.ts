@@ -17,7 +17,10 @@ import { ORCHESTRATOR_MCP_NAME } from '../orchestrator-mcp.ts';
 import { PausableTimeout } from '../pausable-timeout.ts';
 import { JsonRpcStdio } from './jsonrpc-stdio.ts';
 import { nativeConfigRevision } from './native-config.ts';
-import { OMP_ACP_ARGS, isOmpCommand, ompAuthenticationProblem, ompLaunchPolicy, ompMessages } from './omp-acp.ts';
+import {
+  OMP_ACP_ARGS, isOmpCommand, ompAuthenticationProblem, ompLaunchPolicy, ompMessages,
+  ompUpgradeMessage, ompVersionFromOutput, ompVersionOlderThan,
+} from './omp-acp.ts';
 import { prepareOpenCodeNotificationIsolation } from './opencode-isolation.ts';
 import { modelOptions, resolveHarnessExecutable } from './registry.ts';
 import { cliVersion, zcodeVersion } from './cli-version.ts';
@@ -176,6 +179,9 @@ export function createBuiltinAcpHarnesses(): AcpAdapter[] {
     new AcpAdapter({ id: 'qoder-cn', name: 'Qoder CN', command: 'qodercn', args: ['--acp', '--settings', QODER_NOTIFICATION_SETTINGS],
       presetId: 'qoder-cn' }),
     new AcpAdapter({ id: 'zcode', name: 'ZCode', command: 'acp-extension-zcode', args: [], presetId: 'zcode' }),
+    // Oh My Pi：与 Pi Agent 并列的独立入口，未安装也保留卡片（未安装、未登录、握手失败、就绪分别显示）。
+    // 不进默认编排模板，不自动安装，不替代手动添加的 acp-* 实例。
+    new AcpAdapter({ id: 'omp', name: 'Oh My Pi (ACP)', command: 'omp', args: [...OMP_ACP_ARGS], presetId: 'omp' }),
   ];
 }
 
@@ -438,8 +444,31 @@ export class AcpAdapter implements HarnessAdapter {
     let signedOut: string | null = null;
     let verifiedQoderVersion: string | null | undefined;
     let reason: string | null = this.omp ? ompMessages.notInstalled : '未找到 ACP 引擎程序，请检查命令和路径';
+    // OMP 探测到的 omp/<版本>，供低版本升级提示与版本字段使用。
+    let ompEntryVersion: string | null = null;
     if (executablePath) {
       let canConnect = true;
+      // OMP：先用 --version 核对入口身份与版本。安装目录里的 pi 别名必须确认是 omp/<版本> 才继续
+      // 启动受限 ACP；不是 omp 的入口不做握手。核对失败不尝试其它入口，也不去掉限制参数。
+      if (this.omp) {
+        const aliased = /(?:^|[/\\])pi(?:\.(?:exe|cmd|bat))?$/iu.test(executablePath);
+        try {
+          const probe = await runProcess(executablePath, ['--version'], homedir(), signal, 3500, agentCliEnvironment());
+          const raw = (probe.stdout + '\n' + probe.stderr).trim();
+          ompEntryVersion = probe.exitCode === 0 ? ompVersionFromOutput(raw) : null;
+          if (aliased && !ompEntryVersion) {
+            canConnect = false;
+            reason = raw ? ompMessages.wrongEntry : ompMessages.startupFailed;
+          }
+        } catch (error) {
+          signal.throwIfAborted();
+          const code = (error as NodeJS.ErrnoException)?.code;
+          if (code === 'ENOENT' || code === 'EACCES' || code === 'ENOEXEC') {
+            canConnect = false;
+            reason = ompMessages.startupFailed;
+          }
+        }
+      }
       // Qoder 必须先确认已安装的真实 CLI 能运行；--version 通过后再单独判断 ACP 握手和登录态。
       if (qoderPreset) {
         verifiedQoderVersion = await this.cliVersion(executablePath, signal);
@@ -502,7 +531,11 @@ export class AcpAdapter implements HarnessAdapter {
           } else if (error instanceof ApiError && /无法启动/u.test(error.message)) {
             reason = this.omp ? ompMessages.startupFailed : '已找到 ACP 引擎程序但无法启动，请检查 Node 等运行环境';
           } else {
-            reason = this.omp ? ompMessages.handshakeFailed : 'ACP 引擎握手失败，请检查命令、参数和协议版本' +
+            reason = this.omp
+              ? ompEntryVersion && ompVersionOlderThan(ompEntryVersion)
+                ? ompUpgradeMessage(ompEntryVersion)
+                : ompMessages.handshakeFailed
+              : 'ACP 引擎握手失败，请检查命令、参数和协议版本' +
               (this.config.presetId === 'zcode'
                 ? '；ZCode 需先安装官方 ZCode CLI 并登录（凭证位于 ~/.zcode/v2/config.json），或设置环境变量 ZCODE_BIN 指向其入口'
                 : '');
@@ -531,7 +564,8 @@ export class AcpAdapter implements HarnessAdapter {
       presetId: this.config.presetId, envKeys: this.config.envKeys ?? [],
       executablePath, configuredPath, defaultModel, models: modelOptions(discoveredModels, defaultModel || currentModel),
       available: Boolean(result), authenticated, reason, version,
-      capabilities: result?.capabilities ?? { ...externalCapabilities, supportsResume: false },
+      // 探测未完成握手时返回适配器自身的能力：OMP 的写入约束在构造时就已确定，不因未安装而丢失。
+      capabilities: result?.capabilities ?? this.capabilities,
       checkedAt: new Date().toISOString(),
     };
   }

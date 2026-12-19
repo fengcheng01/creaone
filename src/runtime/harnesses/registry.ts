@@ -1,6 +1,6 @@
-import { readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   agentCliEnvironment, refreshAgentCliEnvironment, resolveCliExecutable, runProcess,
   type AgentCliEnvironmentOptions,
@@ -436,6 +436,7 @@ const BUILTIN_COMMANDS: Record<string, string> = {
   'claude-code': 'claude',
   codex: 'codex',
   pi: 'pi',
+  omp: 'omp',
   'deepseek-harness': 'dsh',
   opencode: 'opencode',
   'mimo-code': 'mimo',
@@ -444,6 +445,31 @@ const BUILTIN_COMMANDS: Record<string, string> = {
   'qoder-cn': 'qodercn',
   zcode: 'acp-extension-zcode',
 };
+
+/**
+ * OMP 安装目录里的入口。Windows 安装版可能只提供 %LOCALAPPDATA%\omp\pi.cmd 一类别名，
+ * PATH 上没有 omp 命令。只认目录名为 omp 的安装目录，不拿 PATH 上任意 pi 当 OMP；
+ * 这样找到的入口是否真的是 Oh My Pi，由探测用 --version（omp/<版本>）确认。只读检查，不改 PATH。
+ */
+function ompInstallDirEntry(env: NodeJS.ProcessEnv = process.env): string | null {
+  const isWindows = process.platform === 'win32';
+  const entries = ['omp', 'pi', 'omp.exe', 'omp.cmd', 'omp.bat', 'pi.exe', 'pi.cmd', 'pi.bat'];
+  for (const base of [env.LOCALAPPDATA, env.APPDATA]) {
+    if (!base) continue;
+    for (const name of entries) {
+      const candidate = join(base, 'omp', name);
+      try {
+        const file = realpathSync.native(candidate);
+        if (!statSync(file).isFile()) continue;
+        accessSync(file, isWindows ? constants.F_OK : constants.X_OK);
+        return file;
+      } catch {
+        // 下一个候选。
+      }
+    }
+  }
+  return null;
+}
 
 export function resolveHarnessExecutable(
   id: HarnessId,
@@ -454,7 +480,7 @@ export function resolveHarnessExecutable(
   // 手动路径和安装器确认的入口都不能在失效后回退 PATH，否则会静默切到同名旧程序。
   if (config?.executablePath?.trim()) return resolveCliExecutable(command, config.executablePath, process.env, options);
   if (config?.installedExecutablePath?.trim()) return resolveCliExecutable(command, config.installedExecutablePath, process.env, options);
-  return resolveCliExecutable(command, '', process.env, options);
+  return resolveCliExecutable(command, '', process.env, options) ?? (command === 'omp' ? ompInstallDirEntry() : null);
 }
 
 export function modelOptions(models: HarnessModelOption[], defaultModel: string) {
@@ -472,32 +498,82 @@ export function hasCredentials(filename: string, matches: (auth: Record<string, 
   }
 }
 
+export interface CliIdentityCheck {
+  /** 入口的 --version 输出显示它是其它引擎时返回提示文案；undefined 表示身份正常。 */
+  foreign: (rawVersionOutput: string) => string | undefined;
+  /** 未配置手动路径而入口是其它引擎时，继续尝试的候选（可返回全部候选，这里会跳过已试过的）。 */
+  moreCandidates?: () => Promise<string[]>;
+  /** 所有入口都是其它引擎时的最终提示；缺省沿用第一条提示。 */
+  foreignOnly?: () => string;
+}
+
 export async function probeCli(
   adapter: { id: HarnessId; name: string; capabilities: HarnessCapabilities }, command: string,
-  config: HarnessRuntimeConfig, authenticated: boolean, signal: AbortSignal,
+  config: HarnessRuntimeConfig, authenticated: boolean, signal: AbortSignal, identity?: CliIdentityCheck,
 ): Promise<HarnessInfo> {
   const configuredPath = config.executablePath ?? '';
-  const executablePath = resolveHarnessExecutable(adapter.id, { ...config, command });
+  const manual = Boolean(config.executablePath?.trim());
+  const resolved = resolveHarnessExecutable(adapter.id, { ...config, command });
+  const candidates: string[] = resolved ? [resolved] : [];
   let output = '';
   let startupFailed = false;
-  try {
-    if (executablePath) {
-      const result = await runProcess(executablePath, ['--version'], homedir(), signal, 3500, agentCliEnvironment());
-      if (result.exitCode === 0) output = result.stdout.trim() || result.stderr.trim();
-      else if (result.exitCode === 126 || result.exitCode === 127) startupFailed = true;
+  let ranButEmpty = false;
+  let foreignReason: string | undefined;
+  let adopted: string | null = null;
+  const inspect = async (target: string): Promise<boolean> => {
+    try {
+      const result = await runProcess(target, ['--version'], homedir(), signal, 3500, agentCliEnvironment());
+      if (result.exitCode === 0) {
+        output = result.stdout.trim() || result.stderr.trim();
+        startupFailed = false;
+        if (!output) ranButEmpty = true;
+        return Boolean(output);
+      }
+      output = '';
+      startupFailed = result.exitCode === 126 || result.exitCode === 127;
+      return false;
+    } catch (error) {
+      signal.throwIfAborted();
+      output = '';
+      const code = (error as NodeJS.ErrnoException)?.code;
+      startupFailed = code === 'ENOENT' || code === 'EACCES' || code === 'ENOEXEC';
+      return false;
     }
-  } catch (error) {
-    signal.throwIfAborted();
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === 'ENOENT' || code === 'EACCES' || code === 'ENOEXEC') startupFailed = true;
+  };
+  const extend = async () => {
+    if (!identity?.moreCandidates || manual) return;
+    for (const next of await identity.moreCandidates()) {
+      if (!candidates.includes(next)) candidates.push(next);
+    }
+  };
+  if (!candidates.length && !manual) await extend();
+  for (let index = 0; index < candidates.length; index++) {
+    if (!await inspect(candidates[index])) {
+      if (index === candidates.length - 1) await extend();
+      continue;
+    }
+    const foreign = identity?.foreign(output);
+    if (foreign !== undefined) {
+      foreignReason ??= foreign;
+      // 手动路径不静默换：如实报告选错了引擎，由用户切换或改路径。
+      if (manual) break;
+      if (index === candidates.length - 1) await extend();
+      continue;
+    }
+    adopted = candidates[index];
+    break;
   }
+  const executablePath = adopted ?? (manual ? resolved : null);
   const defaultModel = config.defaultModel ?? '';
   return {
     id: adapter.id, name: adapter.name, capabilities: adapter.capabilities, executablePath, configuredPath, defaultModel,
-    available: Boolean(output), authenticated, version: cliVersion(output),
-    reason: !executablePath ? '未找到可执行文件，请安装引擎或设置路径'
+    available: Boolean(adopted), authenticated, version: adopted ? cliVersion(output) : null,
+    reason: foreignReason !== undefined
+      ? manual ? foreignReason : identity?.foreignOnly?.() ?? foreignReason
+      : !executablePath ? '未找到可执行文件，请安装引擎或设置路径'
       : startupFailed ? '已找到可执行文件但无法启动，请检查 Node 等运行环境'
-      : !output ? '无法运行引擎，请检查可执行文件' : !authenticated ? '未检测到引擎登录态' : null,
+      : ranButEmpty ? '无法运行引擎，请检查可执行文件'
+      : !authenticated ? '未检测到引擎登录态' : null,
     models: modelOptions([], defaultModel), checkedAt: new Date().toISOString(),
   };
 }

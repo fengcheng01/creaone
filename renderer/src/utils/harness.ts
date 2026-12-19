@@ -305,6 +305,32 @@ export const DEFAULT_HARNESS_LIST: HarnessInfo[] = [
       supportsOfficeAndBrowser: false
     },
     checkedAt: ""
+  },
+  {
+    id: "omp",
+    name: "Oh My Pi (ACP)",
+    kind: "acp",
+    command: "omp",
+    args: ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash", "--no-extensions"],
+    available: false,
+    authenticated: false,
+    version: null,
+    executablePath: null,
+    configuredPath: "",
+    defaultModel: "",
+    reason: "正在检测本机 Oh My Pi CLI 状态…",
+    models: [],
+    capabilities: {
+      canBeMaster: true,
+      canInjectMcp: true,
+      supportsResume: true,
+      supportsApprovals: true,
+      supportsStreaming: true,
+      supportsOfficeAndBrowser: true,
+      supportsSteering: false,
+      supportsWriteWorker: false
+    },
+    checkedAt: ""
   }
 ];
 
@@ -418,7 +444,7 @@ export const DEFAULT_ACP_PRESETS: AcpHarnessPreset[] = [
     name: "Oh My Pi (ACP)",
     description: "Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）",
     command: "omp",
-    args: ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash"],
+    args: ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash", "--no-extensions"],
     defaultModel: ""
   },
   {

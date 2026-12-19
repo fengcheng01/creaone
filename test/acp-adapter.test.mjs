@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -14,8 +14,10 @@ import {
   ACP_HARNESS_PRESETS, AcpAdapter, QODER_NOTIFICATION_SETTINGS, acpRuntimeArgs, createBuiltinAcpHarnesses, extractAcpModels,
 } from '../src/runtime/harnesses/acp-adapter.ts';
 import { JsonRpcStdio } from '../src/runtime/harnesses/jsonrpc-stdio.ts';
-import { OMP_ACP_ARGS, isOmpCommand, ompLaunchPolicy, ompMessages } from '../src/runtime/harnesses/omp-acp.ts';
-import { resolveHarnessExecutable } from '../src/runtime/harnesses/registry.ts';
+import {
+  OMP_ACP_ARGS, isOmpCommand, ompLaunchPolicy, ompMessages, ompUpgradeMessage, ompVersionFromOutput, ompVersionOlderThan,
+} from '../src/runtime/harnesses/omp-acp.ts';
+import { HarnessRegistry, resolveHarnessExecutable } from '../src/runtime/harnesses/registry.ts';
 import { OrchestratorEngine } from '../src/runtime/orchestrator.ts';
 import { startRuntime } from '../src/runtime/server.ts';
 import { PERSONAL_WORKSPACE_ID } from '../src/shared/contract.ts';
@@ -330,7 +332,7 @@ test('ACP REST 预设、校验、加密持久化、配置更新和删除回退',
   const presets = await api('/harnesses/acp/presets');
   assert.deepEqual(presets.data.map(item => item.id),
     ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'zcode', 'gemini-cli', 'omp', 'custom']);
-  // OMP 只作为可选预设出现，不随运行时自动注册为引擎。
+  // 本测试以空外部引擎清单启动：这份清单里没有内置实例；默认清单下的内置 OMP 入口由下面的用例覆盖。
   assert.deepEqual(presets.data.find(item => item.id === 'omp'), {
     id: 'omp', name: 'Oh My Pi (ACP)', description: 'Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）',
     command: 'omp', args: [...OMP_ACP_ARGS], defaultModel: '',
@@ -611,7 +613,8 @@ test('ACP 模型解析兼容分组、扁平与 models.availableModels，且支�
 test('内置 ACP 引擎受删除保护、支持配置默认模型，且命令映射解析正确', { timeout: 20000 }, async t => {
   // 校验命令映射（指向一个明确存在的系统可执行路径测试配置覆盖与默认映射一致性）
   const builtins = createBuiltinAcpHarnesses();
-  assert.deepEqual(builtins.map(item => item.id), ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'zcode']);
+  assert.deepEqual(builtins.map(item => item.id),
+    ['deepseek-harness', 'opencode', 'mimo-code', 'antigravity', 'qoder', 'qoder-cn', 'zcode', 'omp']);
   const realExec = realpathSync.native(process.execPath);
   assert.equal(resolveHarnessExecutable('deepseek-harness', { executablePath: process.execPath }), realExec);
   assert.equal(resolveHarnessExecutable('opencode', { executablePath: process.execPath }), realExec);
@@ -626,6 +629,7 @@ test('内置 ACP 引擎受删除保护、支持配置默认模型，且命令映
   assert.equal(resolveHarnessExecutable('qoder'), resolveCliExecutable('qoder'));
   assert.equal(resolveHarnessExecutable('qoder-cn'), resolveCliExecutable('qodercn'));
   assert.equal(resolveHarnessExecutable('zcode'), resolveCliExecutable('acp-extension-zcode'));
+  assert.equal(resolveHarnessExecutable('omp'), resolveCliExecutable('omp'));
 
   const home = mkdtempSync(join(tmpdir(), 'creaone-builtin-acp-'));
   const fakeBuiltin = new AcpAdapter({ id: 'opencode', name: 'OpenCode', command: process.execPath, args: [fixture], presetId: 'opencode' });
@@ -1094,3 +1098,193 @@ test('续接后提示被拒为会话不存在时重发一次；新会话上的�
   assert.equal(readFileSync(join(dir, 'omp-prompts.txt'), 'utf8'), '不会开始\n');
   assert.deepEqual(missing.chunks, []);
 });
+
+// ---- OMP 独立引擎入口：测试夹具与工具（与 pi-adapter.test.mjs 同一套假设） ----
+
+function ompWriteCli(directory, name, body) {
+  const file = join(directory, name);
+  writeFileSync(file, '#!/usr/bin/env node\n' + body, { mode: 0o700 });
+  return file;
+}
+
+const ompOfficialPiBody = `
+const args = process.argv.slice(2);
+if (args.includes('--version')) { process.stdout.write('1.10.0'); process.exit(0); }
+process.exit(1);
+`;
+
+const ompEntryWrapper = `
+const { pathToFileURL } = require('node:url');
+if (process.argv.includes('--version')) {
+  process.stdout.write(process.env.FAKE_OMP_VERSION ?? 'omp/19.3.0');
+  process.exit(0);
+}
+process.argv = [process.argv[0], 'omp', ...process.argv.slice(2)];
+import(pathToFileURL(${JSON.stringify(fixture)}).href);
+`;
+
+test('默认外部引擎清单包含与 Pi Agent 并列的内置 OMP 入口', () => {
+  const builtin = createBuiltinAcpHarnesses().map(adapter => ({ id: adapter.id, capabilities: adapter.capabilities }));
+  assert.equal(builtin.some(item => item.id === 'pi'), false, 'Pi 由独立适配器提供');
+  const omp = builtin.find(item => item.id === 'omp');
+  assert.ok(omp, JSON.stringify(builtin));
+  assert.equal(omp.capabilities.supportsWriteWorker, false);
+});
+
+test('OMP 入口解析：优先 PATH 的 omp；只认 omp 安装目录里的 pi 别名并验证 omp/<版本>', { timeout: 30000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-entry-')));
+  const bin = join(home, 'bin');
+  mkdirSync(bin);
+  // PATH 上只有官方 Pi：它不是 OMP，不能拿来当 OMP 入口。
+  ompWriteCli(bin, 'pi', ompOfficialPiBody);
+  const saved = { PATH: process.env.PATH, HOME: process.env.HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
+  process.env.PATH = bin;
+  process.env.HOME = home;
+  delete process.env.LOCALAPPDATA;
+  t.after(() => {
+    process.env.PATH = saved.PATH;
+    process.env.HOME = saved.HOME;
+    if (saved.LOCALAPPDATA === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = saved.LOCALAPPDATA;
+    delete process.env.FAKE_OMP_VERSION;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const config = { command: 'omp' };
+  assert.equal(resolveHarnessExecutable('omp', config), null);
+  // Windows 安装目录里的 pi 别名（%LOCALAPPDATA%\\omp\\pi.cmd）：解析到同一入口，是否 OMP 由 --version 验证。
+  const local = join(home, 'LocalAppData');
+  mkdirSync(join(local, 'omp'), { recursive: true });
+  const alias = ompWriteCli(join(local, 'omp'), 'pi.cmd', ompEntryWrapper);
+  process.env.LOCALAPPDATA = local;
+  const entry = resolveHarnessExecutable('omp', config);
+  assert.equal(entry, realpathSync.native(alias));
+  const adapter = new AcpAdapter(
+    { id: 'omp', name: 'Oh My Pi (ACP)', command: 'omp', args: [...OMP_ACP_ARGS], presetId: 'omp' });
+  // 入口的 --version 不是 omp/<版本>：不做 ACP 握手，提示填写 omp 绝对路径。
+  process.env.FAKE_OMP_VERSION = 'pi/9.9.9';
+  const wrong = await adapter.probe({}, AbortSignal.timeout(20000));
+  assert.equal(wrong.available, false);
+  assert.equal(wrong.reason, ompMessages.wrongEntry);
+  // 确认是 omp/<版本>：用同一入口启动受限 ACP 并握手成功。
+  process.env.FAKE_OMP_VERSION = 'omp/19.3.0';
+  const good = await adapter.probe({}, AbortSignal.timeout(25000));
+  assert.equal(good.available, true, good.reason);
+  assert.equal(good.authenticated, true);
+  assert.equal(good.reason, null);
+  assert.equal(good.executablePath, entry);
+  assert.equal(good.capabilities.supportsWriteWorker, false);
+});
+
+test('低版本 OMP 握手失败时提示升级，不去掉受限参数', { timeout: 30000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-old-')));
+  mkdirSync(join(home, 'omp'), { recursive: true });
+  const wrapper = ompWriteCli(join(home, 'omp'), 'pi.cmd', ompEntryWrapper);
+  process.env.FAKE_OMP_VERSION = 'omp/18.20.3';
+  t.after(() => {
+    delete process.env.FAKE_OMP_VERSION;
+    rmSync(home, { recursive: true, force: true });
+  });
+  // 版本判定是纯函数：18.20.3 低于验收基线 19.3.0；更高版本与官方 Pi 的输出不误判。
+  assert.equal(ompVersionFromOutput('omp/18.20.3\nsome log'), '18.20.3');
+  assert.equal(ompVersionFromOutput('1.10.0\n官方 Pi'), null);
+  assert.equal(ompVersionOlderThan('18.20.3'), true);
+  assert.equal(ompVersionOlderThan('19.3.0'), false);
+  assert.equal(ompVersionOlderThan('20.1.0'), false);
+  const adapter = new AcpAdapter({ id: 'omp-old', name: 'Oh My Pi (ACP)', command: 'omp',
+    args: [...OMP_ACP_ARGS, '--omp-acp-unsupported'], presetId: 'omp' });
+  const info = await adapter.probe({ executablePath: wrapper }, AbortSignal.timeout(25000));
+  assert.equal(info.available, false);
+  assert.equal(info.reason, ompUpgradeMessage('18.20.3'));
+  assert.match(info.reason, /请升级 OMP/u);
+  assert.match(info.reason, /不会去掉受限参数/u);
+  // 受限参数原样保留。
+  assert.deepEqual(info.args, [...OMP_ACP_ARGS, '--omp-acp-unsupported']);
+});
+
+test('OMP 作为内置引擎入口：未安装也保留卡片，状态、受限参数与写入约束如实显示', { timeout: 20000 }, async t => {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'creaone-omp-card-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const registry = new HarnessRegistry(
+    [new AcpAdapter({ id: 'omp', name: 'Oh My Pi (ACP)', command: 'omp', args: [...OMP_ACP_ARGS], presetId: 'omp' })],
+    () => ({ executablePath: join(home, 'no-omp') }),
+  );
+  const list = await registry.list();
+  assert.deepEqual(list.map(item => item.id), ['omp']);
+  assert.equal(list[0].kind, 'acp');
+  assert.equal(list[0].presetId, 'omp');
+  assert.equal(list[0].available, false);
+  assert.equal(list[0].reason, ompMessages.notInstalled);
+  assert.deepEqual(list[0].args, [...OMP_ACP_ARGS]);
+  assert.equal(list[0].capabilities.supportsWriteWorker, false);
+});
+
+test('内置 omp 与旧 acp-* 实例并存：无 CLI 时 OMP 卡片仍在，配置互不影响，旧 ID 仍是独立引擎', { timeout: 60000 }, async t => {
+  const home = mkdtempSync(join(tmpdir(), 'creaone-omp-legacy-'));
+  // 只给运行时看到本仓库的 node/npm：这台机器真实的 omp、官方 Pi 与其它 CLI 一律不可见。
+  const saved = { PATH: process.env.PATH, HOME: process.env.HOME, LOCALAPPDATA: process.env.LOCALAPPDATA };
+  process.env.PATH = join(dirname(process.execPath), 'node') + ':/usr/bin:/bin';
+  process.env.HOME = join(home, 'home');
+  mkdirSync(process.env.HOME, { recursive: true });
+  delete process.env.LOCALAPPDATA;
+  let runtime;
+  const builtinOmp = new AcpAdapter(
+    { id: 'omp', name: 'Oh My Pi (ACP)', command: 'omp', args: [...OMP_ACP_ARGS], presetId: 'omp' });
+  t.after(async () => {
+    await runtime?.close();
+    process.env.PATH = saved.PATH;
+    process.env.HOME = saved.HOME;
+    if (saved.LOCALAPPDATA === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = saved.LOCALAPPDATA;
+    rmSync(home, { recursive: true, force: true });
+  });
+  runtime = await startRuntime({ host: createKeychain(), home, externalHarnesses: [builtinOmp] });
+  const api = async (path, method = 'GET', body) => {
+    const res = await fetch(runtime.config.baseUrl + path, { method,
+      headers: { Authorization: 'Bearer ' + runtime.config.token, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20000) });
+    return res.json();
+  };
+  const ok = async (...args) => {
+    const result = await api(...args);
+    assert.equal(result.code, 0, result.message);
+    return result.data;
+  };
+  // 没有任何 CLI：OMP 卡片仍然显示「未找到」，其它引擎清单互不混入。
+  const initial = await ok('/harnesses');
+  const ompCard = initial.find(item => item.id === 'omp');
+  assert.ok(ompCard);
+  assert.equal(ompCard.available, false);
+  assert.equal(ompCard.reason, ompMessages.notInstalled);
+  assert.equal(initial.some(item => item.id === 'pi'), false);
+  // 手动添加的旧实例保持 acp- 前缀 ID；「添加 ACP 引擎」的 omp 预设仍在。
+  const legacy = await ok('/harnesses/acp', 'POST',
+    { name: 'Oh My Pi 旧实例', command: 'omp', args: [...OMP_ACP_ARGS], presetId: 'omp' });
+  assert.match(legacy.id, /^acp-/u);
+  assert.notEqual(legacy.id, 'omp');
+  assert.equal((await api('/harnesses/acp/presets')).data.some(item => item.id === 'omp'), true);
+  // 两张卡片各自保存配置，互不覆盖。
+  const ompPatched = await ok('/harnesses/omp/config', 'PATCH',
+    { executablePath: join(home, 'no-omp'), defaultModel: 'omp-model' });
+  assert.equal(ompPatched.id, 'omp');
+  assert.equal(ompPatched.defaultModel, 'omp-model');
+  const legacyPatched = await ok('/harnesses/' + legacy.id + '/config', 'PATCH',
+    { executablePath: join(home, 'no-old'), defaultModel: 'old-model' });
+  assert.equal(legacyPatched.id, legacy.id);
+  assert.equal(legacyPatched.defaultModel, 'old-model');
+  const listed = await ok('/harnesses');
+  const ompAgain = listed.find(item => item.id === 'omp');
+  const legacyCard = listed.find(item => item.id === legacy.id);
+  assert.ok(ompAgain && legacyCard);
+  assert.equal(ompAgain.defaultModel, 'omp-model');
+  assert.equal(legacyCard.defaultModel, 'old-model');
+  // 旧实例按原 ID 继续存在：仍可探测、可删除；内置 omp 不可删除。
+  const probed = await ok('/harnesses/' + legacy.id + '/probe', 'POST', {});
+  assert.equal(probed.id, legacy.id);
+  assert.equal(probed.available, false);
+  assert.equal((await api('/harnesses/acp/omp', 'DELETE')).code, 40301);
+  const removed = await ok('/harnesses/acp/' + legacy.id, 'DELETE');
+  assert.equal(removed.deleted, true);
+  assert.equal((await ok('/harnesses')).some(item => item.id === legacy.id), false);
+  assert.equal((await ok('/harnesses')).some(item => item.id === 'omp'), true);
+});
+

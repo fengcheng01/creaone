@@ -8,7 +8,7 @@ import { createInterface } from 'node:readline';
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
 const flag = name => process.argv.includes('--' + name);
 if (flag('version')) {
-  process.stdout.write('0.2.2-rc.5\n');
+  process.stdout.write(flag('omp-version') ? 'omp/19.3.0\n' : '0.2.2-rc.5\n');
   process.exit(0);
 }
 const options = [
@@ -125,6 +125,11 @@ createInterface({ input: process.stdin }).on('line', async line => {
     approvals.delete(id);
   } else if (method === 'initialize') {
     assert.equal(params.protocolVersion, 1);
+    // 模拟低版本 OMP：initialize 方法不存在，握手失败；提示应指向升级而不是去掉受限参数。
+    if (flag('omp-acp-unsupported')) {
+      send({ id, error: { code: -32601, message: 'Method not found: initialize' } });
+      return;
+    }
     if (!flag('no-initialize')) reply({ protocolVersion: flag('bad-version') ? 2 : 1,
       agentInfo: { version: flag('placeholder-version') ? '0.0.1' : '1.2.3', ...(flag('omp') ? { name: 'omp' } : {}) },
       agentCapabilities: { loadSession: !flag('no-resume'), mcpCapabilities: { http: !flag('no-mcp') } } });

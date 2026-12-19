@@ -2,12 +2,13 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isPortablePathSegment, workspacePath } from '../../platform/paths.ts';
-import { spawnCliProcess } from '../../platform/process.ts';
+import { cliCandidateEntries, spawnCliProcess } from '../../platform/process.ts';
 import type { HarnessModelOption, UpdateHarnessConfigInput } from '../../shared/contract.ts';
 import { ApiError, providerFailure } from '../../shared/errors.ts';
 import { nativeConfigRevision } from './native-config.ts';
 import { stopCli } from './jsonrpc-stdio.ts';
 import { modelOptions, probeCli } from './registry.ts';
+import { ompForeignPiEntryMessage, ompMessages, ompVersionFromOutput } from './omp-acp.ts';
 import { externalCapabilities, object, string, turnPrompt } from './types.ts';
 import type {
   HarnessAdapter, HarnessSteer, HarnessSteerOutcome, HarnessSteerReceipt, HarnessTurnCallbacks, HarnessTurnRequest,
@@ -190,7 +191,19 @@ export class PiAdapter implements HarnessAdapter {
   }
 
   async probe(config: UpdateHarnessConfigInput, signal: AbortSignal) {
-    const info = await probeCli(this, 'pi', config, false, signal);
+    // Pi 只按实际 CLI 身份判断：--version 输出 omp/<版本> 的入口是 Oh My Pi，不启动 Pi RPC。
+    // 没有手动路径时继续在其余候选里找官方 Pi；手动路径选错则如实报告，不静默换路径。
+    let foreignVersion: string | null = null;
+    const info = await probeCli(this, 'pi', config, false, signal, {
+      foreign: raw => {
+        const version = ompVersionFromOutput(raw);
+        if (!version) return undefined;
+        foreignVersion ??= version;
+        return ompMessages.piEntryIsOmp;
+      },
+      moreCandidates: async () => cliCandidateEntries('pi'),
+      foreignOnly: () => ompForeignPiEntryMessage(foreignVersion ?? '未知版本'),
+    });
     if (!info.available || !info.executablePath) return info;
     const models: HarnessModelOption[] = [];
     let current = '';

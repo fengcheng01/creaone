@@ -878,6 +878,8 @@ export const HarnessesTab: React.FC = () => {
                       onChange={(e) => handleDraftFieldChange(h.id, "executablePath", e.target.value)}
                       placeholder={
                         h.id === "pi" ? "例如 /usr/local/bin/pi 或 pi.cmd" :
+                        h.id === "omp"
+                          ? "例如 C:\\Users\\...\\omp\\omp.exe，或填写 omp 可执行文件绝对路径" :
                         h.id === "claude-code"
                           ? "例如 C:\\Users\\...\\npm\\claude.cmd 或 claude"
                           : h.id === "codex"

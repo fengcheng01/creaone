@@ -12,6 +12,7 @@ import {
   groupHarnessChoices,
   harnessResumeFallbackEntry,
   projectEventsToChatEntries,
+  resolveDefaultHarnessId,
   resolveHandoffModeLabel,
   resolveHarnessDisplayMeta,
   resolveHarnessEffectiveModel,
@@ -373,7 +374,7 @@ test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () =
     name: "Oh My Pi (ACP)",
     description: "Oh My Pi 编程 Agent（omp acp；受限预设：写入只经命令审批，暂不承担写入型 Worker）",
     command: "omp",
-    args: ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash"],
+    args: ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash", "--no-extensions"],
     defaultModel: ""
   });
   // 写入不经过审批的引擎不显示为就绪，原因栏如实说明。
@@ -387,6 +388,20 @@ test("动态 acp-* 引擎元数据解析、预设列表与事件流投影", () =
   // zcode 作为内置 ACP 预设接入，兜底元信息解析为 acp 色调且命名正确
   assert.equal(resolveHarnessDisplayMeta("zcode", DEFAULT_HARNESS_LIST).badgeTone, "acp");
   assert.equal(resolveHarnessDisplayMeta("zcode", DEFAULT_HARNESS_LIST).shortLabel, "ZCode");
+
+  // OMP 是与 Pi Agent 并列的内置引擎入口：兜底列表保留卡片（未安装也显示），受限参数与写入约束如实标注。
+  const ompEntry = DEFAULT_HARNESS_LIST.at(-1);
+  assert.equal(ompEntry.id, "omp");
+  assert.equal(ompEntry.kind, "acp");
+  assert.deepEqual(ompEntry.args, ["acp", "--approval-mode=always-ask", "--tools=read,grep,glob,todo,bash", "--no-extensions"]);
+  assert.equal(ompEntry.capabilities.supportsWriteWorker, false);
+  assert.equal(resolveHarnessDisplayMeta("omp", DEFAULT_HARNESS_LIST).name, "Oh My Pi (ACP)");
+  assert.equal(resolveHarnessDisplayMeta("omp", DEFAULT_HARNESS_LIST).badgeTone, "acp");
+  // 新增 OMP 入口不抢占默认引擎：已有可用引擎保持不变，只有 OMP 可用时才会自动选它。
+  const codexReady = DEFAULT_HARNESS_LIST.map((h) => h.id === "codex" ? { ...h, available: true, authenticated: true } : h);
+  const ompReady = DEFAULT_HARNESS_LIST.map((h) => h.id === "omp" ? { ...h, available: true, authenticated: true } : h);
+  assert.equal(resolveDefaultHarnessId("", codexReady.concat(ompReady)), "codex");
+  assert.equal(resolveDefaultHarnessId("", ompReady), "omp");
 
   // 内置 ACP 引擎（DeepSeek Harness / OpenCode / Antigravity）在兜底列表和元信息解析中保持完整展示
   assert.equal(resolveHarnessDisplayMeta("deepseek-harness", DEFAULT_HARNESS_LIST).badgeTone, "acp");

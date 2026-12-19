@@ -363,6 +363,25 @@ export function findExecutable(name: string, excludedRoot: string, env: NodeJS.P
   throw error;
 }
 
+/**
+ * 一个命令名在当前环境里的全部候选入口（PATH 目录 × 平台可执行后缀），不做存在性过滤。
+ * 供探测在第一个入口是其它程序（如 OMP 占用 pi 名）时继续往后找官方入口。
+ */
+export function cliCandidateEntries(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: AgentCliEnvironmentOptions = {},
+): string[] {
+  const commandPath = expandHostPath(name);
+  if (!commandPath || /[\\/]/u.test(commandPath)) return [];
+  const path = environmentPath(agentCliEnvironment(env, options));
+  const suffixes = windows && !/\.(?:exe|cmd|bat)$/iu.test(commandPath)
+    ? [commandPath + '.exe', commandPath + '.cmd', commandPath + '.bat'] : [commandPath];
+  return path.split(delimiter)
+    .map(directory => directory.replace(/^"|"$/gu, ''))
+    .filter(isAbsolute).flatMap(directory => suffixes.map(file => join(directory, file)));
+}
+
 export function resolveCliExecutable(
   name: string,
   configuredPath = '',
@@ -371,12 +390,8 @@ export function resolveCliExecutable(
 ): string | null {
   const commandPath = expandHostPath(name);
   const configured = expandHostPath(configuredPath) || (isAbsolute(commandPath) ? commandPath : '');
-  const path = environmentPath(agentCliEnvironment(env, options));
   if (!configured && /[\\/]/u.test(name)) return null;
-  const names = windows && !/\.(?:exe|cmd|bat)$/iu.test(name) ? [name + '.exe', name + '.cmd', name + '.bat'] : [name];
-  const candidates = configured ? [configured] : path.split(delimiter)
-    .map(directory => directory.replace(/^"|"$/gu, ''))
-    .filter(isAbsolute).flatMap(directory => names.map(file => join(directory, file)));
+  const candidates = configured ? [configured] : cliCandidateEntries(name, env, options);
   for (const candidate of candidates) {
     if (!isAbsolute(candidate)) continue;
     try {
